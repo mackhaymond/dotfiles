@@ -90,6 +90,14 @@ yabai_is_browser_app() {
   return 1
 }
 
+# yabai_repin_browsers: re-pin the browsers' main windows (Hammerspoon's arcSync, which
+# schedules the pass and returns at once). Call it wherever the pinned apps get their
+# `rule --apply`: those rules never cover Arc/Zen, so without this a main window that
+# macOS put back on the external on reconnect stayed there through home-all.
+yabai_repin_browsers() {
+  /opt/homebrew/bin/hs -c "arcSync()" >/dev/null 2>&1 || true
+}
+
 # --- pinned apps: app -> home space label ---------------------------------------
 # The single SHELL-side source of the pinned-app home map, in the same `|`-delimited
 # no-eval-no-regex shape as YABAI_AGENT_APPS (so names with spaces need no quoting

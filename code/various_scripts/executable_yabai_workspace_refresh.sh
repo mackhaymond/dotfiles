@@ -380,6 +380,7 @@ mkdir -p "$(dirname "$CACHE_FILE")" 2>/dev/null || true
 # id at rule-add time; see yabai_pin_rules_add), then apply them.
 yabai_pin_rules_add
 yabai -m rule --apply >/dev/null 2>&1 || true
+yabai_repin_browsers
 
 # Keep the labeled spaces in their canonical order on each display.
 "$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/yabai_reorder_spaces.sh" >/dev/null 2>&1 || true

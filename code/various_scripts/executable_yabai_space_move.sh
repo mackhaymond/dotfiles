@@ -144,6 +144,7 @@ case "$ACTION" in
     master=$(_yabai_role_display master "$master")
     yabai -m display --focus "$master" >/dev/null 2>&1 || true
     yabai -m rule --apply >/dev/null 2>&1 || true
+    yabai_repin_browsers
     "$SCRIPT_DIR/yabai_reorder_spaces.sh" >/dev/null 2>&1 || true
     exit 0
     ;;
