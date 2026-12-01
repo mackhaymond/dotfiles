@@ -37,6 +37,7 @@ import ipaddress
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import select
@@ -83,6 +84,9 @@ PRESETS = {
 }
 ALIASES = {"bloomberg": "preset:bbtv", "b": "preset:bbtv", "btv": "preset:bbtv", "youtube": "837", "yt": "837",
            "prime": "13", "amazon": "13", "live": "tvinput.dtv", "antenna": "tvinput.dtv"}
+# Favorites in `tv --json apps`, after presets and the TV's recent apps (when installed):
+# YouTube, ESPN, Live TV, Netflix, HBO Max, Hulu.
+COMMON = ["837", "34376", "tvinput.dtv", "12", "61322", "2285"]
 POWER_WAIT = 8
 BLOCKED = ("app list blocked — set TV Settings › System › Advanced system settings › "
            "Control by mobile apps › Network access to Default")
@@ -118,7 +122,7 @@ def http(host, path, method="GET", timeout=REQUEST_TIMEOUT):
             if reused and attempt == 0:
                 continue
             raise urllib.error.URLError(error)
-        except (OSError, httpclient.HTTPException) as error:
+        except (OSError, httpclient.HTTPException, ValueError) as error:  # ValueError: unencodable path
             connection.close()
             raise urllib.error.URLError(error)
         if pooled and not response.will_close:
@@ -153,6 +157,11 @@ def post(host, path):
 
 def reason(error):
     return str(getattr(error, "reason", None) or error)
+
+
+def keypath(name):
+    """keypress/<name>, URL-quoted ('%' kept, so pre-encoded Lit_%20 still works)."""
+    return "keypress/" + urllib.parse.quote(name, safe="_%.-")
 
 
 def xml(data):
@@ -253,25 +262,46 @@ def discover(timeout=DISCOVER_TIMEOUT, want=None, extra=()):
 
 # ---------------------------------------------------------------- network key
 
-def network_key():
-    """gw-mac:<mac> of the default gateway, gw-ip:<ip> when its MAC is unknown, else none."""
+def command(*args, timeout=3):
     try:
-        route = subprocess.run(["/sbin/route", "-n", "get", "default"], capture_output=True, text=True,
-                               timeout=3).stdout
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError):
-        return "none"
-    gateway = re.search(r"^\s*gateway:\s*(\S+)", route, re.M)
+        return ""
+
+
+def lan_gateway():
+    """The router of the Wi-Fi/Ethernet interface: the default route's own when it goes out
+    a hardware (en*) interface, else the first en* interface with a DHCP/static router,
+    so a VPN or tunnel default route doesn't hide the LAN."""
+    route = command("/sbin/route", "-n", "get", "default")
+    gateway = re.search(r"^\s*gateway:\s*([0-9.]+)\s*$", route, re.M)
+    interface = re.search(r"^\s*interface:\s*(\S+)", route, re.M)
+    if gateway and interface and interface.group(1).startswith("en"):
+        return gateway.group(1)
+    for name in command("/sbin/ifconfig", "-l").split():
+        if re.fullmatch(r"en\d+", name):
+            router = command("/usr/sbin/ipconfig", "getoption", name, "router").strip()
+            if is_ip(router):
+                return router
+    return gateway.group(1) if gateway else None
+
+
+def gateway_mac(gateway):
+    pattern = re.compile(r" at ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5}) ")
+    mac = pattern.search(command("/usr/sbin/arp", "-n", gateway))
+    if not mac:  # Not in the ARP cache yet: one quick ping fills it.
+        command("/sbin/ping", "-c1", "-t1", "-q", gateway, timeout=2)
+        mac = pattern.search(command("/usr/sbin/arp", "-n", gateway))
+    return ":".join(part.zfill(2) for part in mac.group(1).lower().split(":")) if mac else None
+
+
+def network_key():
+    """gw-mac:<mac> of the LAN router, gw-ip:<ip> when its MAC is unknown, else none."""
+    gateway = lan_gateway()
     if not gateway:
         return "none"
-    gateway = gateway.group(1)
-    try:
-        arp = subprocess.run(["/usr/sbin/arp", "-n", gateway], capture_output=True, text=True, timeout=3).stdout
-    except (OSError, subprocess.SubprocessError):
-        arp = ""
-    mac = re.search(r" at ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5}) ", arp)
-    if mac:
-        return "gw-mac:" + ":".join(part.zfill(2) for part in mac.group(1).lower().split(":"))
-    return f"gw-ip:{gateway}"
+    mac = gateway_mac(gateway)
+    return f"gw-mac:{mac}" if mac else f"gw-ip:{gateway}"
 
 
 # ---------------------------------------------------------------- state
@@ -279,7 +309,7 @@ def network_key():
 def load_state():
     try:
         state = json.loads(STATE_FILE.read_text())
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):  # Missing, unreadable or damaged: start over.
         state = {}
     if not isinstance(state, dict):
         state = {}
@@ -326,7 +356,36 @@ def remember(net, tvs, last=None, app=None):
             recent = state["tvs"].setdefault(last, {}).setdefault("recent_apps", [])
             recent[:] = ([app] + [a for a in recent if a != app])[:RECENT_MAX]
     if net != "none" or last:
-        update_state(change)
+        try:
+            update_state(change)
+        except OSError as error:  # The TV already did it; a state we can't save isn't a failure.
+            if not _unsaved:
+                print(f"tv: couldn't save {STATE_FILE}: {error.strerror or error}", file=sys.stderr)
+            _unsaved.append(error)
+
+
+_unsaved = []  # Warn about an unwritable state file once per run.
+
+
+def global_last(state):
+    """The TV that is last_tv on every network that has one, if it is a single TV:
+    (serial, its last cached host). Covers an unknown network key (no LAN router found)."""
+    lasts = {entry.get("last_tv") for entry in state["networks"].values()} - {None}
+    if len(lasts) != 1:
+        return None, None
+    serial = lasts.pop()
+    hosts = [(entry["tvs"][serial].get("seen", 0), entry["tvs"][serial].get("host"))
+             for entry in state["networks"].values() if serial in entry.get("tvs", {})]
+    return serial, max(hosts)[1] if hosts else None
+
+
+@contextmanager
+def run_lock(serial):
+    """One preset at a time per TV: a second waits, then finds the first's result."""
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with (STATE_FILE.parent / f"{serial}.run.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 # ---------------------------------------------------------------- TV selection
@@ -340,14 +399,12 @@ def is_ip(text):
 
 
 def matches(spec, tvs):
-    """Serials in tvs ({serial: {name,...}}) matching spec: serial exactly, else name substring."""
+    """Serials in tvs ({serial: {name,...}}) matching spec, best tier only: serial exactly,
+    else name exactly (case-insensitive), else name substring."""
     low = spec.lower()
-    exact = [s for s in tvs if s.lower() == low]
-    if exact:
-        return exact
-    hits = [s for s, tv in tvs.items() if low in (tv.get("name") or "").lower()]
-    named = [s for s in hits if (tvs[s].get("name") or "").lower() == low]
-    return named if len(named) == 1 else hits
+    name = lambda s: (tvs[s].get("name") or "").lower()
+    return ([s for s in tvs if s.lower() == low] or [s for s in tvs if name(s) == low]
+            or [s for s in tvs if low in name(s)])
 
 
 def listing(tvs):
@@ -403,9 +460,11 @@ class Context:
             if hits:
                 fail(f"'{self.spec}' matches several TVs:\n" + listing({s: found[s] for s in hits}))
             fail(f"no TV matches '{self.spec}'" + (":\n" + listing(found) if found else " (none found on this network)"))
-        last = entry.get("last_tv")
-        if last and last in cached:
-            tv = probe(cached[last].get("host"))
+        last, last_host = entry.get("last_tv"), (cached.get(entry.get("last_tv")) or {}).get("host")
+        if not last:  # Unknown network: the one TV used everywhere else, if it answers here.
+            last, last_host = global_last(load_state())
+        if last and last_host:
+            tv = probe(last_host)
             if tv and tv["id"] == last:
                 return tv
         found = discover(want=last, extra=extra)
@@ -447,17 +506,18 @@ def app_id(ctx, query):
         if preset not in PRESETS:
             fail(f"no preset '{preset}' (presets: {', '.join(PRESETS)})")
         return f"preset:{preset}", PRESETS[preset]["name"]
+    host = ctx.host  # Resolved once, outside: "no TV matches" etc. must get through as is.
     if alias or re.fullmatch(r"\d+", query) or query.startswith("tvinput."):
         target = alias or query
         try:
-            name = next((n for i, n, _ in app_list(ctx.host) if i == target), None)
+            name = next((n for i, n, _ in app_list(host) if i == target), None)
         except TVError:
             name = None
         return target, name
     try:
-        apps = app_list(ctx.host)
-    except TVError:
-        fail("can't read the app list (Control by mobile apps set to Limited?)")
+        apps = app_list(host)
+    except TVError as error:
+        fail(f"can't read the app list: {error}")
     low = query.lower()
     hits = [(i, n) for i, n, _ in apps if low in n.lower()]
     exact = [(i, n) for i, n in hits if n.lower() == low]
@@ -480,6 +540,7 @@ def ordered_apps(ctx):
     recent = [a for a in load_state()["tvs"].get(tv["id"], {}).get("recent_apps", []) if a in by_id]
     order = list(presets)
     order += [a for a in recent if a not in order]
+    order += [a for a in COMMON if a in by_id and a not in order]
     rest = [a for a in by_id if a not in order]
     order += sorted((a for a in rest if by_id[a]["kind"] == "app"), key=lambda a: by_id[a]["name"].lower())
     order += [a for a in rest if by_id[a]["kind"] == "input"]
@@ -491,10 +552,11 @@ def ordered_apps(ctx):
 # ---------------------------------------------------------------- commands
 
 def keys(ctx, *names):
+    host = ctx.host
     for i, name in enumerate(names):
         if i:
             time.sleep(0.12)
-        post(ctx.host, f"keypress/{name}")
+        post(host, keypath(name))
     ctx.did()
 
 
@@ -548,7 +610,7 @@ def send_steps(host, steps):
         if isinstance(step, (int, float)):
             time.sleep(step)
         else:
-            post(host, f"keypress/{step}")
+            post(host, keypath(step))
             time.sleep(0.4)
 
 
@@ -596,12 +658,16 @@ def run_preset(ctx, key):
 
 
 def launch(ctx, target, name=None):
-    ensure_on(ctx)
     extra = {}
     if target.startswith("preset:"):
-        extra = run_preset(ctx, target[7:])
+        # Held for the whole run; remote commands never take it. A second run waits, then
+        # run_preset's "already live?" check makes it a no-op instead of keys into a loading app.
+        with run_lock(ctx.resolve()["id"]):
+            ensure_on(ctx)
+            extra = run_preset(ctx, target[7:])
     else:
-        post(ctx.host, f"launch/{target}")
+        ensure_on(ctx)
+        post(ctx.host, "launch/" + urllib.parse.quote(target, safe="."))
     ctx.did(app=target)
     return {"ok": True, "tv": ctx.tv["id"], "app": target, "name": name, **extra}
 
@@ -627,7 +693,7 @@ def discovery(ctx, timeout):
     env = os.environ.get("TV_HOST")
     found = discover(timeout, extra=[tv.get("host") for tv in cached.values()] + [env])
     remember(net, found.values())
-    last = entry.get("last_tv")
+    last = entry.get("last_tv") or global_last(load_state())[0]
     tvs = [dict(tv, online=True) for tv in found.values()]
     tvs += [{"id": s, "name": tv.get("name"), "model": tv.get("model"), "host": tv.get("host"),
              "power": None, "online": False} for s, tv in cached.items() if s not in found]
@@ -656,7 +722,9 @@ def launch_picker():
             print(f"tv: picker rebuild failed ({type(error).__name__}: {error})", file=sys.stderr)
     if not app.exists():
         fail("picker not built (missing ~/.config/tv/picker/build.py?)")
-    os.execv(OPEN, [OPEN, "-a", str(app)])
+    # run, not exec, so `--json picker` can still answer {"ok": true}.
+    if subprocess.run([OPEN, "-a", str(app)], stdin=subprocess.DEVNULL).returncode != 0:
+        fail(f"couldn't open {app}")
 
 
 BUTTONS = {"home": "Home", "back": "Back", "ok": "Select", "select": "Select", "play": "Play", "pause": "Play",
@@ -694,8 +762,8 @@ def run(ctx, cmd, args):
         return ok() if ctx.json else None
     elif cmd in ("vol", "volume"):
         n = args[0] if args else "+1"
-        if not re.fullmatch(r"[+-]?\d+", n):
-            fail("usage: tv vol +N|-N")
+        if not re.fullmatch(r"[+-]?\d+", n) or int(n.lstrip("+-")) < 1:
+            fail("usage: tv vol +N|-N (N ≥ 1)")
         keys(ctx, *["VolumeDown" if n.startswith("-") else "VolumeUp"] * int(n.lstrip("+-")))
         return ok() if ctx.json else None
     elif cmd == "input":
@@ -705,11 +773,12 @@ def run(ctx, cmd, args):
         keys(ctx, key)
         return ok() if ctx.json else None
     elif cmd == "type":
-        if not args:
-            fail('usage: tv type "text"')
         text = " ".join(args)
+        if not text:
+            fail('usage: tv type "text"')
+        host = ctx.host
         for c in text:
-            post(ctx.host, "keypress/Lit_" + urllib.parse.quote(c, safe=""))
+            post(host, "keypress/Lit_" + urllib.parse.quote(c, safe=""))
         ctx.did()
         return ok() if ctx.json else None
     elif cmd == "key":
@@ -726,13 +795,15 @@ def run(ctx, cmd, args):
         return out({"tv": ctx.resolve()["id"], "host": ctx.host}, ctx.host)
     elif cmd in ("discover", "tvs"):
         timeout = DISCOVER_TIMEOUT
-        if args[:1] == ["--timeout"] and len(args) > 1:
+        if args[:1] and args[0].startswith("--timeout="):
+            args = ["--timeout", args[0].partition("=")[2]] + args[1:]
+        if args[:1] != ["--timeout"] and args or len(args) not in (0, 2):
+            fail("usage: tv discover [--timeout S]")
+        if args:
             try:
                 timeout = max(0.2, float(args[1]))
             except ValueError:
                 fail("usage: tv discover [--timeout S]")
-        elif args:
-            fail("usage: tv discover [--timeout S]")
         data = discovery(ctx, timeout)
         if ctx.json:
             return data
@@ -752,8 +823,9 @@ def run(ctx, cmd, args):
                    f"default TV on this network: {tv['name']} ({tv['id']}, {tv['host']})")
     elif cmd == "picker":
         launch_picker()
+        return {"ok": True} if ctx.json else None
     elif cmd in ("-h", "--help", "help"):
-        print(__doc__.strip())
+        return out({"ok": True, "help": __doc__.strip()}, __doc__.strip())
     else:
         fail(f"unknown command '{cmd}' (tv help)")
     return None
@@ -798,6 +870,13 @@ def main():
         return 1
     except KeyboardInterrupt:
         return 130
+    except Exception as error:  # Anything unforeseen still answers in the promised shape.
+        message = f"{type(error).__name__}: {error}"
+        if as_json:
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+        else:
+            print(f"tv: {message}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
