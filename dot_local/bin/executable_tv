@@ -17,6 +17,7 @@
   tv tvs                  list the TVs on this network (* = default)
   tv use <tv>             make <tv> the default TV on this network
   tv discover [--timeout S]   look for TVs (SSDP); mostly for --json
+  tv session [--cached]   what this network's last launch is still playing (--cached: no TV I/O)
   tv picker               open the TV Picker window
 
 Options (before or after the command):
@@ -286,22 +287,35 @@ def lan_gateway():
     return gateway.group(1) if gateway else None
 
 
-def gateway_mac(gateway):
+def gateway_mac(gateway, ping=True):
     pattern = re.compile(r" at ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5}) ")
     mac = pattern.search(command("/usr/sbin/arp", "-n", gateway))
-    if not mac:  # Not in the ARP cache yet: one quick ping fills it.
+    if not mac and ping:  # Not in the ARP cache yet: one quick ping fills it.
         command("/sbin/ping", "-c1", "-t1", "-q", gateway, timeout=2)
         mac = pattern.search(command("/usr/sbin/arp", "-n", gateway))
     return ":".join(part.zfill(2) for part in mac.group(1).lower().split(":")) if mac else None
 
 
-def network_key():
-    """gw-mac:<mac> of the LAN router, gw-ip:<ip> when its MAC is unknown, else none."""
+_gateway = []  # The LAN router network_key() found, recorded with its network.
+
+
+def network_key(ping=True):
+    """gw-mac:<mac> of the LAN router, gw-ip:<ip> when its MAC is unknown, else none.
+    ping=False (fast path): with the MAC not in the ARP cache, a known network whose
+    router had this IP stands in for gw-ip."""
     gateway = lan_gateway()
     if not gateway:
         return "none"
-    mac = gateway_mac(gateway)
-    return f"gw-mac:{mac}" if mac else f"gw-ip:{gateway}"
+    _gateway[:] = [gateway]
+    mac = gateway_mac(gateway, ping=ping)
+    if mac:
+        return f"gw-mac:{mac}"
+    if not ping:
+        known = [key for key, entry in load_state()["networks"].items()
+                 if key.startswith("gw-mac:") and entry.get("gateway") == gateway]
+        if len(known) == 1:
+            return known[0]
+    return f"gw-ip:{gateway}"
 
 
 # ---------------------------------------------------------------- state
@@ -343,10 +357,17 @@ def network_state(state, net):
     return entry
 
 
-def remember(net, tvs, last=None, app=None):
-    """Cache answering TVs for this network; optionally set last_tv and a recent app."""
+def remember(net, tvs, last=None, app=None, session=False):
+    """Cache answering TVs for this network; optionally set last_tv and a recent app, and
+    the network's session (a dict sets it, None clears it, False leaves it alone)."""
     def change(state):
         entry = network_state(state, net)
+        if net.startswith("gw-mac:") and _gateway:
+            entry["gateway"] = _gateway[0]
+        if session is None:
+            entry.pop("session", None)
+        elif session:
+            entry["session"] = session
         for tv in tvs:
             entry["tvs"][tv["id"]] = {"name": tv["name"], "model": tv["model"], "host": tv["host"],
                                       "seen": int(time.time())}
@@ -476,9 +497,9 @@ class Context:
             fail("can't find a Roku TV — is it on and on this Wi-Fi?")
         fail("several TVs on this network — pick one with --tv or `tv use`:\n" + listing(found))
 
-    def did(self, app=None):
+    def did(self, app=None, session=False):
         """A launch/keypress went through: this TV becomes the default here."""
-        remember(self.net, [], last=self.tv["id"], app=app)
+        remember(self.net, [], last=self.tv["id"], app=app, session=session)
 
 
 def fail(message):
@@ -578,13 +599,21 @@ def ensure_on(ctx):
     # Still not reporting PowerOn: try the launch anyway, which also wakes most Rokus.
 
 
-def active_app(host):
+def active_app_info(host):
+    """{"id", "name"} of the active app ({"id": None, "name": "Home"} on the home screen);
+    None when the TV doesn't answer."""
     try:
         root = xml(get(host, "query/active-app", timeout=PROBE_TIMEOUT))
     except TVError:
         return None
     app = root.find("app") if root is not None else None
-    return app.get("id") if app is not None else None
+    if app is None or not app.get("id"):
+        return {"id": None, "name": "Home"}
+    return {"id": app.get("id"), "name": " ".join((app.text or "").split()) or None}
+
+
+def active_app(host):
+    return (active_app_info(host) or {}).get("id")
 
 
 def player(host):
@@ -668,7 +697,9 @@ def launch(ctx, target, name=None):
     else:
         ensure_on(ctx)
         post(ctx.host, "launch/" + urllib.parse.quote(target, safe="."))
-    ctx.did(app=target)
+    player_app = PRESETS[target[7:]]["app"] if target.startswith("preset:") else target
+    ctx.did(app=target, session={"tv": ctx.tv["id"], "tv_name": ctx.tv["name"], "app": target, "app_name": name,
+                                 "player_app": player_app, "started": int(time.time())})
     return {"ok": True, "tv": ctx.tv["id"], "app": target, "name": name, **extra}
 
 
@@ -684,6 +715,59 @@ def status(ctx):
         app_info = {"id": None, "name": "Home"}
     return {"tv": tv["id"], "name": tv["name"], "app": app_info,
             "power": info.get("power") or tv.get("power"), "state": state, "live": bool(live)}
+
+
+def current_session(net):
+    return network_state(load_state(), net).get("session")
+
+
+def session_check(ctx):
+    """The network's session, validated against its TV. Kept while the TV is on with the
+    session's app active; ended (and cleared) when the TV is off or showing something else;
+    kept but "unreachable" when the TV doesn't answer (off-network, flaky Wi-Fi)."""
+    net = ctx.net
+    session = current_session(net)
+    result = {"network": net, "session": session, "status": None, "live": None, "power": None,
+              "active_app": None}
+    if not session:
+        return result
+    serial = session.get("tv")
+    host = (network_state(load_state(), net)["tvs"].get(serial) or {}).get("host")
+    tv = probe(host) if host else None
+    if not tv or tv["id"] != serial:
+        tv = discover(want=serial, extra=[host] if host else []).get(serial)
+    if not tv:
+        return dict(result, status="unreachable")
+    remember(net, [tv])
+    active = active_app_info(tv["host"]) if tv.get("power") == "PowerOn" else None
+    result.update(power=tv.get("power"), active_app=active)
+    if active is None and tv.get("power") == "PowerOn":
+        return dict(result, status="unreachable")
+    if tv.get("power") != "PowerOn" or active["id"] != session.get("player_app"):
+        def clear(state):  # Only this session: a launch meanwhile has started a new one.
+            entry = network_state(state, net)
+            if entry.get("session", {}).get("started") == session.get("started"):
+                entry.pop("session", None)
+        try:
+            update_state(clear)
+        except OSError:
+            pass
+        return dict(result, session=None, ended_session=session, status="ended")
+    plugin, state, live = player(tv["host"])
+    status = "paused" if state == "pause" else "playing"
+    return dict(result, status=status, live=bool(live) if plugin == session.get("player_app") else False)
+
+
+def session_line(data):
+    """"Session: Bloomberg TV Live on Beta Theta TV since 9:08 · live", or None."""
+    session = data.get("session")
+    if not session:
+        return None
+    since = time.strftime("%-H:%M", time.localtime(session.get("started") or 0))
+    extra = [w for w in ("live" if data.get("live") else None,
+                         data.get("status") if data.get("status") in ("paused", "unreachable") else None) if w]
+    return (f"Session: {session.get('app_name') or session.get('app')} on {session.get('tv_name') or session.get('tv')}"
+            f" since {since}" + "".join(f" · {w}" for w in extra))
 
 
 def discovery(ctx, timeout):
@@ -748,6 +832,10 @@ def run(ctx, cmd, args):
         app = "Home" if not app or not app["id"] else f"{app['name']} ({app['id']})"
         state = "" if data["state"] in (None, "close") else f" · {data['state']}"
         print(f"{app} · {data['power'] or '?'}{state}")
+        if current_session(ctx.net):
+            line = session_line(session_check(ctx))
+            if line:
+                print(line)
     elif cmd in ("bloomberg", "b", "btv"):
         result = launch(ctx, "preset:bbtv", PRESETS["bbtv"]["name"])
         return result if ctx.json else None
@@ -759,7 +847,20 @@ def run(ctx, cmd, args):
         return result if ctx.json else None
     elif cmd in BUTTONS:
         keys(ctx, BUTTONS[cmd])
+        if cmd == "off" and (current_session(ctx.net) or {}).get("tv") == ctx.tv["id"]:
+            remember(ctx.net, [], session=None)
         return ok() if ctx.json else None
+    elif cmd == "session":
+        if args not in ([], ["--cached"]):
+            fail("usage: tv session [--cached]")
+        if args:  # No TV I/O: just this network's stored session.
+            net = network_key(ping=False)
+            data = {"network": net, "session": current_session(net)}
+        else:
+            data = session_check(ctx)
+        if ctx.json:
+            return data
+        print(session_line(data) or "no session on this network")
     elif cmd in ("vol", "volume"):
         n = args[0] if args else "+1"
         if not re.fullmatch(r"[+-]?\d+", n) or int(n.lstrip("+-")) < 1:
