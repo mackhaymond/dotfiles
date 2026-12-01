@@ -3,7 +3,7 @@
 #
 #   tv                      status (what's on + power state)
 #   tv bloomberg | b        launch Bloomberg
-#   tv app <name|id>        launch an app (aliases below, or a numeric Roku app id)
+#   tv app <name|id>        launch an app or input by name ("hbo", "xbox", "live") or id
 #   tv on | off | power     power on / standby / toggle
 #   tv mute                 mute toggle
 #   tv vol +N | -N          volume up/down N steps (default 1)
@@ -50,17 +50,22 @@ get() { curl -s -m 5 "http://$(host):8060/$1"; }
 
 key() { local k; for k in "$@"; do post "keypress/$k"; sleep 0.12; done; }
 
-app_id() {
+app_id() { # short alias → id; else numeric/tvinput id as-is; else case-insensitive match on the installed app list
   case "$(tr '[:upper:]' '[:lower:]' <<<"$1")" in
-    bloomberg|b|btv) echo 54000 ;;
-    youtube|yt)      echo 837 ;;
-    netflix)         echo 12 ;;
-    prime|amazon)    echo 13 ;;
-    hulu)            echo 2285 ;;
-    disney|disney+)  echo 291097 ;;
-    roku|rokuchannel) echo 151908 ;;
-    spotify)         echo 22297 ;;
-    *) [[ "$1" =~ ^[0-9]+$ ]] && echo "$1" || die "unknown app '$1' (use a numeric id, or: tv apps)" ;;
+    bloomberg|b|btv) echo 54000; return ;;
+    youtube|yt)      echo 837; return ;;
+    prime|amazon)    echo 13; return ;;
+    live|antenna)    echo tvinput.dtv; return ;;
+  esac
+  if [[ "$1" =~ ^[0-9]+$ || "$1" == tvinput.* ]]; then echo "$1"; return; fi
+  local list hits
+  list="$(get query/apps | sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\1\t\2:p')"
+  [[ -n "$list" ]] || die "can't read the app list (Control by mobile apps set to Limited?)"
+  hits="$(awk -F'\t' -v q="$(tr '[:upper:]' '[:lower:]' <<<"$1")" 'index(tolower($2), q) {print}' <<<"$list")"
+  case "$(grep -c . <<<"$hits")" in
+    0) die "no installed app matches '$1' (tv apps)" ;;
+    1) cut -f1 <<<"$hits" ;;
+    *) die "'$1' matches several apps:"$'\n'"$hits" ;;
   esac
 }
 
@@ -70,17 +75,19 @@ urlenc() { # one char → ECP Lit_ payload
 }
 
 status() {
-  local app power
+  local app power state
   app="$(get query/active-app | sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\2 (\1):p')"
   power="$(get query/device-info | sed -n 's:.*<power-mode>\(.*\)</power-mode>.*:\1:p')"
-  printf '%s · %s\n' "${app:-Home}" "${power:-?}"
+  state="$(get query/media-player | sed -n 's:.*<player[^>]* state="\([^"]*\)".*:\1:p')"
+  [[ "$state" == close || -z "$state" ]] && state="" || state=" · $state"
+  printf '%s · %s%s\n' "${app:-Home}" "${power:-?}" "$state"
 }
 
 cmd="${1:-status}"; shift || true
 case "$cmd" in
   status|s)           status ;;
   bloomberg|b|btv)    post "launch/54000" ;;
-  app|launch)         [[ $# -ge 1 ]] || die "usage: tv app <name|id>"; post "launch/$(app_id "$1")" ;;
+  app|launch)         [[ $# -ge 1 ]] || die "usage: tv app <name|id>"; id="$(app_id "$1")"; post "launch/$id" ;;
   on)                 key PowerOn ;;
   off)                key PowerOff ;;
   power)              key Power ;;
@@ -107,7 +114,7 @@ case "$cmd" in
   apps)
     out="$(get query/apps)"
     grep -q '<apps>' <<<"$out" || die "app list blocked — set TV Settings › System › Advanced system settings › Control by mobile apps › Network access to Default"
-    sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\1\t\2:p' <<<"$out" ;;
+    sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\1\t\2:p' <<<"$out" | sed 's/&amp;/\&/g' ;;
   host)   host; echo ;;
   -h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)      die "unknown command '$cmd' (tv help)" ;;
