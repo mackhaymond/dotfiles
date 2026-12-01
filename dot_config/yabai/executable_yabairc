@@ -156,6 +156,17 @@ yabai -m signal --add event=window_title_changed label=granola_nub_title   app="
 yabai -m signal --add event=window_focused       label=granola_nub_focused app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB'"
 "$YABAI_GRANOLA_NUB" &
 
+# Zen 1.25b keeps a 2x1 untitled window on EVERY space while it is not the active app
+# (made 0.1-0.6s after it loses activation, destroyed when it is activated again). A
+# space switch then activated Zen through it and Zen keyed its last-used window, so
+# macOS swooshed to main/school from anywhere (2026-12-01). yabai_zen_ghost.sh orders
+# it out through the scripting addition (it has no AX role, so no yabai command can
+# touch it). Log: ~/Library/Logs/yabai/zen_ghost.log.
+YABAI_ZEN_GHOST="${HOME}/code/various_scripts/yabai_zen_ghost.sh"
+yabai -m signal --add event=application_deactivated label=zen_ghost_deactivated app="^Zen$" action="'$YABAI_ZEN_GHOST' --settle"
+yabai -m signal --add event=space_changed           label=zen_ghost_space_changed           action="'$YABAI_ZEN_GHOST'"
+"$YABAI_ZEN_GHOST" &
+
 # Re-apply rules to currently-open windows on yabai (re)start.
 # Catches windows whose creation events were missed (login race, crash-restart).
 yabai -m rule --apply
