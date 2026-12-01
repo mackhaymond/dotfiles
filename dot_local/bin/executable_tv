@@ -1,121 +1,792 @@
-#!/usr/bin/env bash
-# tv — control the Roku TV over Wi-Fi via Roku ECP (External Control Protocol, HTTP :8060).
-#
-#   tv                      status (what's on + power state)
-#   tv bloomberg | b        launch Bloomberg
-#   tv app <name|id>        launch an app or input by name ("hbo", "xbox", "live") or id
-#   tv on | off | power     power on / standby / toggle
-#   tv mute                 mute toggle
-#   tv vol +N | -N          volume up/down N steps (default 1)
-#   tv home|back|ok|play|up|down|left|right|info|rev|fwd|replay   remote buttons
-#   tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner
-#   tv type "text"          type into an on-screen text field
-#   tv key <Key> [Key...]   raw ECP keys (Home, Select, VolumeUp, InputHDMI1, ...)
-#   tv apps                 list installed apps (needs "Control by mobile apps" != Limited)
-#   tv host                 print the resolved TV address
-#
-# Env: TV_HOST (IP, skips discovery), TV_MDNS (mDNS name; default below).
-# The TV refuses requests whose Host header is a hostname (DNS-rebinding guard → 403),
-# so the mDNS name is resolved to an IP and all requests go to the IP. Cached.
-set -euo pipefail
+#!/opt/homebrew/bin/python3
+"""tv — control a Roku TV over Wi-Fi via Roku ECP (External Control Protocol, HTTP :8060).
 
-TV_MDNS="${TV_MDNS:-X00000FE1D9U.local}"
-CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tv/host"
+  tv                      status (what's on + power state)
+  tv bloomberg | b        Bloomberg TV Live (the preset:bbtv preset)
+  tv app <name|id>        launch an app, input or preset by name ("hbo", "xbox", "live"), id
+                          or preset id (preset:bbtv); wakes the TV first if it's off
+  tv on | off | power     power on / standby / toggle
+  tv mute                 mute toggle
+  tv vol +N | -N          volume up/down N steps (default 1)
+  tv home|back|ok|play|up|down|left|right|info|rev|fwd|replay   remote buttons
+  tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner
+  tv type "text"          type into an on-screen text field
+  tv key <Key> [Key...]   raw ECP keys (Home, Select, VolumeUp, InputHDMI1, ...)
+  tv apps                 list installed apps (needs "Control by mobile apps" != Limited)
+  tv host                 print the resolved TV address
+  tv tvs                  list the TVs on this network (* = default)
+  tv use <tv>             make <tv> the default TV on this network
+  tv discover [--timeout S]   look for TVs (SSDP); mostly for --json
+  tv picker               open the TV Picker window
 
-die() { printf 'tv: %s\n' "$*" >&2; exit 1; }
+Options (before or after the command):
+  --tv <serial|name|ip>   which TV (default: the last one used on this network, if
+                          it answers; else the only TV found; else an error)
+  --json                  machine-readable output; errors are {"ok":false,"error":...}
 
-alive() { curl -s -m 1.5 -o /dev/null -w '%{http_code}' "http://$1:8060/query/active-app" 2>/dev/null | grep -q '^200$'; }
+TVs are found by SSDP (ST: roku:ecp) and remembered per network (keyed by the default
+gateway's MAC) in ~/.local/state/tv/state.json, with each TV's recently launched apps.
+The TV refuses requests whose Host header is a hostname (DNS-rebinding guard -> 403),
+so every request goes to an IP.
 
-resolve_host() {
-  if [[ -n "${TV_HOST:-}" ]]; then printf '%s' "$TV_HOST"; return; fi
-  local ip=""
-  [[ -r "$CACHE" ]] && ip="$(<"$CACHE")"
-  if [[ -n "$ip" ]] && alive "$ip"; then printf '%s' "$ip"; return; fi
-  ip="$(dscacheutil -q host -a name "$TV_MDNS" 2>/dev/null | awk '/^ip_address:/ && $2 ~ /^[0-9.]+$/ {print $2; exit}')"
-  [[ -n "$ip" ]] || die "can't find the TV ($TV_MDNS) — is it on and on this Wi-Fi?"
-  alive "$ip" || die "TV at $ip isn't answering on :8060"
-  mkdir -p "${CACHE%/*}"; printf '%s' "$ip" >"$CACHE"
-  printf '%s' "$ip"
+Env: TV_HOST (IP: use that TV, skip discovery), TV_STATE (alternate state file).
+"""
+import fcntl
+import http.client as httpclient
+import ipaddress
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
+
+HOME = Path.home()
+STATE_FILE = Path(os.environ.get("TV_STATE") or HOME / ".local/state/tv/state.json")
+PICKER_APP = HOME / ".local/share/tv/TV Picker.app"
+OPEN = "/usr/bin/open"
+PORT = 8060
+SSDP_ADDR = ("239.255.255.250", 1900)
+DISCOVER_TIMEOUT = 1.5
+PROBE_TIMEOUT = 1.5
+REQUEST_TIMEOUT = 5
+RECENT_MAX = 8
+BLOOMBERG = "54000"
+# Presets: recipes that land on specific content, listed first in `tv --json apps` as
+# {"id": "preset:<key>", "kind": "preset"}. Running one (run_preset):
+#   0. verify "live": already playing live in <app>? Then done, nothing is touched.
+#   1. <app> not the active app: POST /launch/<app>?<params> (Roku deep link, may be {}),
+#      poll /query/active-app until it is (up to `load` s), then settle `wait` s (the app's
+#      UI loads well after active-app flips; env TV_<KEY>_WAIT overrides). <app> already
+#      active: settle `warm_wait` s instead.
+#   2. send `keys` (a number is an extra pause in seconds; keys are 0.4 s apart).
+#   3. verify "live": poll /query/media-player for state=play and <is_live>true for
+#      `verify_timeout` s; if not, send `retry_keys` once and poll `retry_timeout` s more;
+#      still not: error `fail`.
+PRESETS = {
+    "bbtv": {"name": "Bloomberg TV Live", "app": BLOOMBERG, "params": {},
+             # Measured on the house TV: no deep link reaches live TV; Down, Select on the
+             # app's home row does. 5 s settle lost the keys, 12 s worked.
+             "load": 15, "wait": 11, "warm_wait": 1.5,
+             "keys": ["Down", 0.8, "Select"], "retry_keys": ["Down", 0.8, "Select"],
+             "verify": "live", "verify_timeout": 10, "retry_timeout": 8,
+             "fail": "Bloomberg opened but live TV didn't start — check the TV"},
 }
+ALIASES = {"bloomberg": "preset:bbtv", "b": "preset:bbtv", "btv": "preset:bbtv", "youtube": "837", "yt": "837",
+           "prime": "13", "amazon": "13", "live": "tvinput.dtv", "antenna": "tvinput.dtv"}
+POWER_WAIT = 8
+BLOCKED = ("app list blocked — set TV Settings › System › Advanced system settings › "
+           "Control by mobile apps › Network access to Default")
 
-HOST=""
-host() { [[ -n "$HOST" ]] || HOST="$(resolve_host)"; printf '%s' "$HOST"; }
 
-post() { # post <path>
-  local code
-  code="$(curl -s -m 5 -X POST -o /dev/null -w '%{http_code}' "http://$(host):8060/$1")" || die "request failed: $1"
-  [[ "$code" == 200 || "$code" == 204 ]] || die "TV refused /$1 (HTTP $code)"
-}
-get() { curl -s -m 5 "http://$(host):8060/$1"; }
+class TVError(Exception):
+    pass
 
-key() { local k; for k in "$@"; do post "keypress/$k"; sleep 0.12; done; }
 
-app_id() { # short alias → id; else numeric/tvinput id as-is; else case-insensitive match on the installed app list
-  case "$(tr '[:upper:]' '[:lower:]' <<<"$1")" in
-    bloomberg|b|btv) echo 54000; return ;;
-    youtube|yt)      echo 837; return ;;
-    prime|amazon)    echo 13; return ;;
-    live|antenna)    echo tvinput.dtv; return ;;
-  esac
-  if [[ "$1" =~ ^[0-9]+$ || "$1" == tvinput.* ]]; then echo "$1"; return; fi
-  local list hits
-  list="$(get query/apps | sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\1\t\2:p')"
-  [[ -n "$list" ]] || die "can't read the app list (Control by mobile apps set to Limited?)"
-  hits="$(awk -F'\t' -v q="$(tr '[:upper:]' '[:lower:]' <<<"$1")" 'index(tolower($2), q) {print}' <<<"$list")"
-  case "$(grep -c . <<<"$hits")" in
-    0) die "no installed app matches '$1' (tv apps)" ;;
-    1) cut -f1 <<<"$hits" ;;
-    *) die "'$1' matches several apps:"$'\n'"$hits" ;;
-  esac
-}
+# ---------------------------------------------------------------- HTTP (ECP)
 
-urlenc() { # one char → ECP Lit_ payload
-  local c="$1"
-  if [[ "$c" =~ ^[A-Za-z0-9._~-]$ ]]; then printf '%s' "$c"; else printf '%%%02X' "'$c"; fi
-}
+_connections = {}  # host -> keep-alive HTTPConnection, main thread only
 
-status() {
-  local app power state
-  app="$(get query/active-app | sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\2 (\1):p')"
-  power="$(get query/device-info | sed -n 's:.*<power-mode>\(.*\)</power-mode>.*:\1:p')"
-  state="$(get query/media-player | sed -n 's:.*<player[^>]* state="\([^"]*\)".*:\1:p')"
-  [[ "$state" == close || -z "$state" ]] && state="" || state=" · $state"
-  printf '%s · %s%s\n' "${app:-Home}" "${power:-?}" "$state"
-}
 
-cmd="${1:-status}"; shift || true
-case "$cmd" in
-  status|s)           status ;;
-  bloomberg|b|btv)    post "launch/54000" ;;
-  app|launch)         [[ $# -ge 1 ]] || die "usage: tv app <name|id>"; id="$(app_id "$1")"; post "launch/$id" ;;
-  on)                 key PowerOn ;;
-  off)                key PowerOff ;;
-  power)              key Power ;;
-  mute)               key VolumeMute ;;
-  vol|volume)
-    n="${1:-+1}"; [[ "$n" =~ ^[+-]?[0-9]+$ ]] || die "usage: tv vol +N|-N"
-    k=VolumeUp; [[ "$n" == -* ]] && k=VolumeDown; n="${n#[+-]}"
-    for ((i = 0; i < n; i++)); do key "$k"; done ;;
-  home)   key Home ;;    back)  key Back ;;   ok|select) key Select ;;
-  play|pause) key Play ;; info) key Info ;;    replay) key InstantReplay ;;
-  rev)    key Rev ;;     fwd)   key Fwd ;;
-  up)     key Up ;;      down)  key Down ;;   left) key Left ;;  right) key Right ;;
-  input)
-    case "$(tr '[:upper:]' '[:lower:]' <<<"${1:-}")" in
-      hdmi1|hdmi2|hdmi3|hdmi4) key "InputHDMI${1: -1}" ;;
-      av)    key InputAV1 ;;
-      tuner) key InputTuner ;;
-      *) die "usage: tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner" ;;
-    esac ;;
-  type)
-    [[ $# -ge 1 ]] || die "usage: tv type \"text\""
-    s="$*"; for ((i = 0; i < ${#s}; i++)); do post "keypress/Lit_$(urlenc "${s:i:1}")"; done ;;
-  key)    [[ $# -ge 1 ]] || die "usage: tv key <Key> [Key...]"; key "$@" ;;
-  apps)
-    out="$(get query/apps)"
-    grep -q '<apps>' <<<"$out" || die "app list blocked — set TV Settings › System › Advanced system settings › Control by mobile apps › Network access to Default"
-    sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\1\t\2:p' <<<"$out" | sed 's/&amp;/\&/g' ;;
-  host)   host; echo ;;
-  -h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *)      die "unknown command '$cmd' (tv help)" ;;
-esac
+def http(host, path, method="GET", timeout=REQUEST_TIMEOUT):
+    """(status, body). The main thread keeps one connection per host, so a burst of
+    keypresses is one TCP connection; a reused connection the TV dropped is redialed
+    once (it failed before the TV read the request, so nothing is sent twice)."""
+    pooled = threading.current_thread() is threading.main_thread()
+    for attempt in range(2):
+        reused = pooled and host in _connections
+        connection = _connections.pop(host, None) if pooled else None
+        connection = connection or httpclient.HTTPConnection(host, PORT, timeout=timeout)
+        connection.timeout = timeout
+        if connection.sock is not None:
+            connection.sock.settimeout(timeout)
+        try:
+            connection.request(method, "/" + path, body=b"" if method == "POST" else None)
+            response = connection.getresponse()
+            body = response.read()
+        except (httpclient.RemoteDisconnected, BrokenPipeError, ConnectionResetError) as error:
+            connection.close()
+            if reused and attempt == 0:
+                continue
+            raise urllib.error.URLError(error)
+        except (OSError, httpclient.HTTPException) as error:
+            connection.close()
+            raise urllib.error.URLError(error)
+        if pooled and not response.will_close:
+            _connections[host] = connection
+        else:
+            connection.close()
+        if response.status >= 400:
+            raise urllib.error.HTTPError(f"http://{host}:{PORT}/{path}", response.status, response.reason,
+                                         response.headers, None)
+        return response.status, body
+
+
+def get(host, path, timeout=REQUEST_TIMEOUT):
+    try:
+        return http(host, path, timeout=timeout)[1]
+    except urllib.error.HTTPError as error:
+        raise TVError(f"TV refused /{path} (HTTP {error.code})")
+    except (urllib.error.URLError, OSError) as error:
+        raise TVError(f"TV at {host} isn't answering on :{PORT} ({reason(error)})")
+
+
+def post(host, path):
+    try:
+        status = http(host, path, method="POST")[0]
+    except urllib.error.HTTPError as error:
+        raise TVError(f"TV refused /{path} (HTTP {error.code})")
+    except (urllib.error.URLError, OSError) as error:
+        raise TVError(f"request failed: {path} ({reason(error)})")
+    if status not in (200, 204):
+        raise TVError(f"TV refused /{path} (HTTP {status})")
+
+
+def reason(error):
+    return str(getattr(error, "reason", None) or error)
+
+
+def xml(data):
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError:
+        return None
+
+
+def probe(host, timeout=PROBE_TIMEOUT):
+    """device-info of the Roku at host, as a TV dict, or None."""
+    try:
+        root = xml(http(host, "query/device-info", timeout=timeout)[1])
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    if root is None or not (root.findtext("serial-number") or "").strip():
+        return None
+    text = lambda tag: (root.findtext(tag) or "").strip() or None
+    return {"id": text("serial-number"), "host": host,
+            "name": text("user-device-name") or text("friendly-device-name") or text("default-device-name"),
+            "model": text("friendly-model-name") or text("model-name"), "power": text("power-mode")}
+
+
+# ---------------------------------------------------------------- discovery
+
+def ssdp(timeout, want=None, on_found=None):
+    """{host: serial or None} of Rokus answering M-SEARCH ST: roku:ecp within timeout.
+    Stops early once `want` (a serial) answers."""
+    message = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
+               "ST: roku:ecp\r\nMX: 1\r\n\r\n").encode()
+    found = {}
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    except OSError:
+        return found
+    with sock:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        start = time.monotonic()
+        deadline = start + timeout
+        sends = [start + timeout * i / 3 for i in range(3)]
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            while sends and sends[0] <= now:
+                sends.pop(0)
+                try:
+                    sock.sendto(message, SSDP_ADDR)
+                except OSError:
+                    pass
+            wait = min([deadline] + sends[:1]) - now
+            if not select.select([sock], [], [], max(0, wait))[0]:
+                continue
+            try:
+                data, (address, _) = sock.recvfrom(4096)
+            except OSError:
+                continue
+            headers = {}
+            for line in data.decode("latin-1").split("\r\n")[1:]:
+                name, sep, value = line.partition(":")
+                if sep:
+                    headers[name.strip().lower()] = value.strip()
+            match = re.match(r"https?://([0-9.]+):\d+", headers.get("location", ""))
+            usn = re.search(r"roku:ecp:([A-Za-z0-9]+)", headers.get("usn", ""))
+            host = match.group(1) if match else address
+            if host in found:
+                continue
+            found[host] = usn.group(1) if usn else None
+            if on_found:
+                on_found(host)
+            if want and found[host] == want:
+                break
+    return found
+
+
+def discover(timeout=DISCOVER_TIMEOUT, want=None, extra=()):
+    """{serial: tv} for every Roku that answers: SSDP plus `extra` hosts probed directly
+    (cached addresses, TV_HOST), all device-infos fetched in parallel as answers arrive."""
+    pool = ThreadPoolExecutor(max_workers=8)
+    futures = {}
+
+    def fetch(host):
+        if host not in futures:
+            futures[host] = pool.submit(probe, host)
+
+    for host in extra:
+        if host:
+            fetch(host)
+    ssdp(timeout, want=want, on_found=fetch)
+    tvs = {}
+    for host, future in futures.items():
+        tv = future.result()
+        if tv and tv["id"] not in tvs:
+            tvs[tv["id"]] = tv
+    pool.shutdown(wait=False)
+    return tvs
+
+
+# ---------------------------------------------------------------- network key
+
+def network_key():
+    """gw-mac:<mac> of the default gateway, gw-ip:<ip> when its MAC is unknown, else none."""
+    try:
+        route = subprocess.run(["/sbin/route", "-n", "get", "default"], capture_output=True, text=True,
+                               timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "none"
+    gateway = re.search(r"^\s*gateway:\s*(\S+)", route, re.M)
+    if not gateway:
+        return "none"
+    gateway = gateway.group(1)
+    try:
+        arp = subprocess.run(["/usr/sbin/arp", "-n", gateway], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        arp = ""
+    mac = re.search(r" at ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5}) ", arp)
+    if mac:
+        return "gw-mac:" + ":".join(part.zfill(2) for part in mac.group(1).lower().split(":"))
+    return f"gw-ip:{gateway}"
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    state.setdefault("networks", {})
+    state.setdefault("tvs", {})
+    return state
+
+
+def update_state(change):
+    """Read-modify-write under a lock, written atomically."""
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with STATE_FILE.with_name(STATE_FILE.name + ".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        change(state)
+        temporary = STATE_FILE.with_name(f".{STATE_FILE.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temporary.open("x") as output:
+                os.chmod(temporary, 0o600)
+                json.dump(state, output, indent=1, ensure_ascii=False)
+                output.write("\n")
+            temporary.replace(STATE_FILE)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def network_state(state, net):
+    entry = state["networks"].setdefault(net, {})
+    entry.setdefault("last_tv", None)
+    entry.setdefault("tvs", {})
+    return entry
+
+
+def remember(net, tvs, last=None, app=None):
+    """Cache answering TVs for this network; optionally set last_tv and a recent app."""
+    def change(state):
+        entry = network_state(state, net)
+        for tv in tvs:
+            entry["tvs"][tv["id"]] = {"name": tv["name"], "model": tv["model"], "host": tv["host"],
+                                      "seen": int(time.time())}
+        if last:
+            entry["last_tv"] = last
+        if last and app:
+            recent = state["tvs"].setdefault(last, {}).setdefault("recent_apps", [])
+            recent[:] = ([app] + [a for a in recent if a != app])[:RECENT_MAX]
+    if net != "none" or last:
+        update_state(change)
+
+
+# ---------------------------------------------------------------- TV selection
+
+def is_ip(text):
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def matches(spec, tvs):
+    """Serials in tvs ({serial: {name,...}}) matching spec: serial exactly, else name substring."""
+    low = spec.lower()
+    exact = [s for s in tvs if s.lower() == low]
+    if exact:
+        return exact
+    hits = [s for s, tv in tvs.items() if low in (tv.get("name") or "").lower()]
+    named = [s for s in hits if (tvs[s].get("name") or "").lower() == low]
+    return named if len(named) == 1 else hits
+
+
+def listing(tvs):
+    return "\n".join(f"  {tv.get('name') or '?'}  ({serial}, {tv.get('host')})"
+                     for serial, tv in sorted(tvs.items(), key=lambda item: ((item[1].get("name") or "").lower(), item[0])))
+
+
+class Context:
+    def __init__(self, spec, as_json):
+        self.spec, self.json = spec, as_json
+        self._net = None
+        self.tv = None
+
+    @property
+    def net(self):
+        if self._net is None:
+            self._net = network_key()
+        return self._net
+
+    def cached(self):
+        return network_state(load_state(), self.net)
+
+    def resolve(self):
+        if self.tv is None:
+            self.tv = self._resolve()
+            remember(self.net, [self.tv])
+        return self.tv
+
+    @property
+    def host(self):
+        return self.resolve()["host"]
+
+    def _resolve(self):
+        env = os.environ.get("TV_HOST")
+        if not self.spec and env:
+            return probe(env, timeout=3) or fail(f"no Roku TV answering at TV_HOST={env}")
+        if self.spec and is_ip(self.spec):
+            return probe(self.spec, timeout=3) or fail(f"no Roku TV answering at {self.spec}")
+        entry = self.cached()
+        cached = entry["tvs"]
+        extra = [tv.get("host") for tv in cached.values()]
+        if self.spec:
+            hits = matches(self.spec, cached)
+            want = hits[0] if len(hits) == 1 else None
+            if want:
+                tv = probe(cached[want].get("host"))
+                if tv and tv["id"] == want:
+                    return tv
+            found = discover(want=want, extra=extra)
+            hits = matches(self.spec, found)
+            if len(hits) == 1:
+                return found[hits[0]]
+            if hits:
+                fail(f"'{self.spec}' matches several TVs:\n" + listing({s: found[s] for s in hits}))
+            fail(f"no TV matches '{self.spec}'" + (":\n" + listing(found) if found else " (none found on this network)"))
+        last = entry.get("last_tv")
+        if last and last in cached:
+            tv = probe(cached[last].get("host"))
+            if tv and tv["id"] == last:
+                return tv
+        found = discover(want=last, extra=extra)
+        if last in found:
+            return found[last]
+        if len(found) == 1:
+            return next(iter(found.values()))
+        if not found:
+            fail("can't find a Roku TV — is it on and on this Wi-Fi?")
+        fail("several TVs on this network — pick one with --tv or `tv use`:\n" + listing(found))
+
+    def did(self, app=None):
+        """A launch/keypress went through: this TV becomes the default here."""
+        remember(self.net, [], last=self.tv["id"], app=app)
+
+
+def fail(message):
+    raise TVError(message)
+
+
+# ---------------------------------------------------------------- apps
+
+def app_list(host):
+    """[(id, name, kind)] in the TV's order."""
+    data = get(host, "query/apps")
+    root = xml(data)
+    if root is None or root.tag != "apps":
+        fail(BLOCKED)
+    # " ".join(split()) also turns the TV's no-break spaces ("Live TV") into plain ones.
+    return [(app.get("id"), " ".join((app.text or "").split()), "input" if app.get("type") == "tvin" else "app")
+            for app in root.iter("app") if app.get("id")]
+
+
+def app_id(ctx, query):
+    """(id, name or None): short alias -> id; numeric/tvinput ids as-is; else a match on installed names."""
+    alias = ALIASES.get(query.lower())
+    preset = (alias or query).lower().removeprefix("preset:")
+    if (alias or query).lower().startswith("preset:") or query.lower() in PRESETS:
+        if preset not in PRESETS:
+            fail(f"no preset '{preset}' (presets: {', '.join(PRESETS)})")
+        return f"preset:{preset}", PRESETS[preset]["name"]
+    if alias or re.fullmatch(r"\d+", query) or query.startswith("tvinput."):
+        target = alias or query
+        try:
+            name = next((n for i, n, _ in app_list(ctx.host) if i == target), None)
+        except TVError:
+            name = None
+        return target, name
+    try:
+        apps = app_list(ctx.host)
+    except TVError:
+        fail("can't read the app list (Control by mobile apps set to Limited?)")
+    low = query.lower()
+    hits = [(i, n) for i, n, _ in apps if low in n.lower()]
+    exact = [(i, n) for i, n in hits if n.lower() == low]
+    if len(exact) == 1:
+        hits = exact
+    if not hits:
+        fail(f"no installed app matches '{query}' (tv apps)")
+    if len(hits) > 1:
+        fail(f"'{query}' matches several apps:\n" + "\n".join(f"{i}\t{n}" for i, n in hits))
+    return hits[0]
+
+
+def ordered_apps(ctx):
+    tv = ctx.resolve()
+    apps = app_list(tv["host"])
+    by_id = {i: {"id": i, "name": n, "kind": k} for i, n, k in apps}
+    presets = [f"preset:{key}" for key, preset in PRESETS.items() if preset["app"] in by_id]
+    for pid in presets:
+        by_id[pid] = {"id": pid, "name": PRESETS[pid[7:]]["name"], "kind": "preset"}
+    recent = [a for a in load_state()["tvs"].get(tv["id"], {}).get("recent_apps", []) if a in by_id]
+    order = list(presets)
+    order += [a for a in recent if a not in order]
+    rest = [a for a in by_id if a not in order]
+    order += sorted((a for a in rest if by_id[a]["kind"] == "app"), key=lambda a: by_id[a]["name"].lower())
+    order += [a for a in rest if by_id[a]["kind"] == "input"]
+    first_app = next((a for a in recent if by_id[a]["kind"] != "input"), None)
+    default = first_app or ("preset:bbtv" if "preset:bbtv" in by_id else (order[0] if order else None))
+    return {"tv": tv["id"], "host": tv["host"], "default_app": default, "apps": [by_id[a] for a in order]}
+
+
+# ---------------------------------------------------------------- commands
+
+def keys(ctx, *names):
+    for i, name in enumerate(names):
+        if i:
+            time.sleep(0.12)
+        post(ctx.host, f"keypress/{name}")
+    ctx.did()
+
+
+def power_mode(host):
+    return (probe(host, timeout=PROBE_TIMEOUT) or {}).get("power")
+
+
+def ensure_on(ctx):
+    """Wake a TV that isn't PowerOn before launching on it (waits up to POWER_WAIT s)."""
+    tv = ctx.resolve()
+    if tv.get("power") == "PowerOn":  # Fresh: resolve() just read device-info.
+        return
+    post(tv["host"], "keypress/PowerOn")
+    deadline = time.monotonic() + POWER_WAIT
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        if power_mode(tv["host"]) == "PowerOn":
+            return
+    # Still not reporting PowerOn: try the launch anyway, which also wakes most Rokus.
+
+
+def active_app(host):
+    try:
+        root = xml(get(host, "query/active-app", timeout=PROBE_TIMEOUT))
+    except TVError:
+        return None
+    app = root.find("app") if root is not None else None
+    return app.get("id") if app is not None else None
+
+
+def player(host):
+    """(plugin id, state, is_live) from /query/media-player; Nones when unreadable."""
+    try:
+        root = xml(get(host, "query/media-player", timeout=PROBE_TIMEOUT))
+    except TVError:
+        root = None
+    if root is None:
+        return None, None, None
+    plugin = root.find("plugin")
+    return (plugin.get("id") if plugin is not None else None, root.get("state"),
+            (root.findtext("is_live") or "").strip() == "true")
+
+
+def playing_live(host, app):
+    plugin, state, live = player(host)
+    return plugin == app and state == "play" and live
+
+
+def send_steps(host, steps):
+    for step in steps:
+        if isinstance(step, (int, float)):
+            time.sleep(step)
+        else:
+            post(host, f"keypress/{step}")
+            time.sleep(0.4)
+
+
+def wait_for(check, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        if check():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def run_preset(ctx, key):
+    """Run a preset (see PRESETS); extra fields for the launch result."""
+    preset = PRESETS[key]
+    host, app = ctx.host, preset["app"]
+    live = preset.get("verify") == "live"
+    if live and playing_live(host, app):
+        return {"live": True}
+    if active_app(host) == app:
+        settle = preset.get("warm_wait", 1.5)
+    else:
+        query = urllib.parse.urlencode(preset.get("params") or {})
+        post(host, f"launch/{app}" + (f"?{query}" if query else ""))
+        if not wait_for(lambda: active_app(host) == app, preset.get("load", 15)):
+            fail(f"{preset['name']}: the app didn't come up within {preset.get('load', 15)} s")
+        settle = preset.get("wait", 0)
+        try:
+            settle = float(os.environ.get(f"TV_{key.upper()}_WAIT") or settle)
+        except ValueError:
+            pass
+    if preset.get("keys"):
+        time.sleep(settle)
+        send_steps(host, preset["keys"])
+    if not live:
+        return {}
+    if wait_for(lambda: playing_live(host, app), preset.get("verify_timeout", 10)):
+        return {"live": True}
+    if preset.get("retry_keys"):
+        send_steps(host, preset["retry_keys"])
+        if wait_for(lambda: playing_live(host, app), preset.get("retry_timeout", 8)):
+            return {"live": True}
+    fail(preset.get("fail") or f"{preset['name']} didn't start")
+
+
+def launch(ctx, target, name=None):
+    ensure_on(ctx)
+    extra = {}
+    if target.startswith("preset:"):
+        extra = run_preset(ctx, target[7:])
+    else:
+        post(ctx.host, f"launch/{target}")
+    ctx.did(app=target)
+    return {"ok": True, "tv": ctx.tv["id"], "app": target, "name": name, **extra}
+
+
+def status(ctx):
+    tv = ctx.resolve()
+    host = tv["host"]
+    active = xml(get(host, "query/active-app"))
+    app = active.find("app") if active is not None else None
+    info = probe(host, timeout=REQUEST_TIMEOUT) or {}
+    _, state, live = player(host)
+    app_info = {"id": app.get("id"), "name": (app.text or "").strip() or None} if app is not None else None
+    if app_info and not app_info["id"]:  # The home screen reports <app>Roku</app> with no id.
+        app_info = {"id": None, "name": "Home"}
+    return {"tv": tv["id"], "name": tv["name"], "app": app_info,
+            "power": info.get("power") or tv.get("power"), "state": state, "live": bool(live)}
+
+
+def discovery(ctx, timeout):
+    net = ctx.net
+    entry = ctx.cached()
+    cached = entry["tvs"]
+    env = os.environ.get("TV_HOST")
+    found = discover(timeout, extra=[tv.get("host") for tv in cached.values()] + [env])
+    remember(net, found.values())
+    last = entry.get("last_tv")
+    tvs = [dict(tv, online=True) for tv in found.values()]
+    tvs += [{"id": s, "name": tv.get("name"), "model": tv.get("model"), "host": tv.get("host"),
+             "power": None, "online": False} for s, tv in cached.items() if s not in found]
+    for tv in tvs:
+        tv["last_used"] = tv["id"] == last
+    tvs.sort(key=lambda tv: (not tv["last_used"], not tv["online"], (tv["name"] or "").lower()))
+    online = [tv["id"] for tv in tvs if tv["online"]]
+    default = last if last in online else (online[0] if len(online) == 1 else None)
+    keys_order = ("id", "name", "model", "host", "power", "online", "last_used")
+    return {"network": net, "default": default, "tvs": [{k: tv.get(k) for k in keys_order} for tv in tvs]}
+
+
+def launch_picker():
+    """Open the TV Picker window. (U2: building the app from source goes here.)"""
+    if not PICKER_APP.exists():
+        fail("picker not built yet")
+    os.execv(OPEN, [OPEN, "-a", str(PICKER_APP)])
+
+
+BUTTONS = {"home": "Home", "back": "Back", "ok": "Select", "select": "Select", "play": "Play", "pause": "Play",
+           "info": "Info", "replay": "InstantReplay", "rev": "Rev", "fwd": "Fwd", "up": "Up", "down": "Down",
+           "left": "Left", "right": "Right", "on": "PowerOn", "off": "PowerOff", "power": "Power",
+           "mute": "VolumeMute"}
+INPUTS = {"hdmi1": "InputHDMI1", "hdmi2": "InputHDMI2", "hdmi3": "InputHDMI3", "hdmi4": "InputHDMI4",
+          "av": "InputAV1", "tuner": "InputTuner"}
+
+
+def run(ctx, cmd, args):
+    """The command's JSON-mode result (dict), or None when it printed its own human output."""
+    out = lambda data, text: data if ctx.json else print(text)
+    ok = lambda: {"ok": True, "tv": ctx.tv["id"]}
+
+    if cmd in ("status", "s"):
+        data = status(ctx)
+        if ctx.json:
+            return data
+        app = data["app"]
+        app = "Home" if not app or not app["id"] else f"{app['name']} ({app['id']})"
+        state = "" if data["state"] in (None, "close") else f" · {data['state']}"
+        print(f"{app} · {data['power'] or '?'}{state}")
+    elif cmd in ("bloomberg", "b", "btv"):
+        result = launch(ctx, "preset:bbtv", PRESETS["bbtv"]["name"])
+        return result if ctx.json else None
+    elif cmd in ("app", "launch"):
+        if not args:
+            fail("usage: tv app <name|id>")
+        target, name = app_id(ctx, args[0])
+        result = launch(ctx, target, name)
+        return result if ctx.json else None
+    elif cmd in BUTTONS:
+        keys(ctx, BUTTONS[cmd])
+        return ok() if ctx.json else None
+    elif cmd in ("vol", "volume"):
+        n = args[0] if args else "+1"
+        if not re.fullmatch(r"[+-]?\d+", n):
+            fail("usage: tv vol +N|-N")
+        keys(ctx, *["VolumeDown" if n.startswith("-") else "VolumeUp"] * int(n.lstrip("+-")))
+        return ok() if ctx.json else None
+    elif cmd == "input":
+        key = INPUTS.get((args[0] if args else "").lower())
+        if not key:
+            fail("usage: tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner")
+        keys(ctx, key)
+        return ok() if ctx.json else None
+    elif cmd == "type":
+        if not args:
+            fail('usage: tv type "text"')
+        text = " ".join(args)
+        for c in text:
+            post(ctx.host, "keypress/Lit_" + urllib.parse.quote(c, safe=""))
+        ctx.did()
+        return ok() if ctx.json else None
+    elif cmd == "key":
+        if not args:
+            fail("usage: tv key <Key> [Key...]")
+        keys(ctx, *args)
+        return ok() if ctx.json else None
+    elif cmd == "apps":
+        if ctx.json:
+            return ordered_apps(ctx)
+        for i, n, _ in app_list(ctx.host):
+            print(f"{i}\t{n}")
+    elif cmd == "host":
+        return out({"tv": ctx.resolve()["id"], "host": ctx.host}, ctx.host)
+    elif cmd in ("discover", "tvs"):
+        timeout = DISCOVER_TIMEOUT
+        if args[:1] == ["--timeout"] and len(args) > 1:
+            try:
+                timeout = max(0.2, float(args[1]))
+            except ValueError:
+                fail("usage: tv discover [--timeout S]")
+        elif args:
+            fail("usage: tv discover [--timeout S]")
+        data = discovery(ctx, timeout)
+        if ctx.json:
+            return data
+        if not data["tvs"]:
+            fail("no Roku TVs found on this network")
+        for tv in data["tvs"]:
+            mark = "*" if tv["id"] == data["default"] or tv["last_used"] else " "
+            power = tv["power"] if tv["online"] else "offline"
+            print(f"{mark} {tv['name'] or '?'}  ·  {tv['model'] or '?'}  ·  {tv['host']}  ·  {tv['id']}  ·  {power}")
+    elif cmd == "use":
+        if not args:
+            fail("usage: tv use <serial|name|ip>")
+        ctx.spec = " ".join(args)
+        tv = ctx.resolve()
+        ctx.did()
+        return out({"ok": True, "tv": tv["id"], "name": tv["name"], "host": tv["host"]},
+                   f"default TV on this network: {tv['name']} ({tv['id']}, {tv['host']})")
+    elif cmd == "picker":
+        launch_picker()
+    elif cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    else:
+        fail(f"unknown command '{cmd}' (tv help)")
+    return None
+
+
+def parse(argv):
+    """(spec, json, command, args). --json/--tv are global; after `type`/`key` they are text."""
+    spec, as_json, rest = None, False, []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        literal = rest and rest[0] in ("type", "key")
+        if not literal and arg == "--json":
+            as_json = True
+        elif not literal and arg == "--tv":
+            if i + 1 >= len(argv):
+                raise TVError("usage: --tv <serial|name|ip>")
+            spec = argv[i + 1]
+            i += 1
+        elif not literal and arg.startswith("--tv="):
+            spec = arg[5:]
+        else:
+            rest.append(arg)
+        i += 1
+    return spec, as_json, (rest[0] if rest else "status"), rest[1:]
+
+
+def main():
+    as_json = "--json" in sys.argv[1:]
+    try:
+        spec, as_json, cmd, args = parse(sys.argv[1:])
+        ctx = Context(spec, as_json)
+        result = run(ctx, cmd, args)
+        if as_json and result is not None:
+            print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except TVError as error:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        else:
+            print(f"tv: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
