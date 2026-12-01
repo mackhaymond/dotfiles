@@ -8,7 +8,7 @@
 # run_onchange: re-runs when this rendered text changes. The Swift sources'
 # hash is included below so a source change also re-runs it (build.py then
 # rebuilds and kickstarts the job itself).
-# sources: {{ range (glob (joinPath .chezmoi.sourceDir "dot_config/tv/picker/*.swift")) }}{{ include . | sha256sum | trunc 12 }} {{ end }}
+# sources: {{ range (glob (joinPath .chezmoi.sourceDir "dot_config/tv/picker/*.swift")) }}{{ include . | sha256sum | trunc 12 }} {{ end }}{{ include (joinPath .chezmoi.sourceDir "dot_config/tv/picker/executable_build.py") | sha256sum | trunc 12 }}
 #
 # Off by hand: launchctl bootout gui/$(id -u)/co.mackhaymond.tv-picker
 {{- if ne .chezmoi.os "darwin" }}
