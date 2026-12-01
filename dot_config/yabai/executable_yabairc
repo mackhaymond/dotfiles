@@ -68,8 +68,10 @@ yabai -m rule --add app="^Antidote$" manage=off
 # Granola became the front app, its main window took key, and macOS swooshed to
 # `schedule` on nearly every space change (diagnosed 2026-12-01, Granola 7.891.1:
 # application_activated within ~2ms of space_changed, no yabai script involved).
-# Un-sticking it stops that; the Nub then lives on one space (schedule, via the pin
-# rule) instead of following you. Re-applied to existing windows by every rule --apply.
+# Un-sticking it stops that. Instead of every space, the Nub now lives on the space
+# of the meeting it records: yabai_granola_nub.sh moves it there (pin_Granola skips
+# it, title!=^Nub$ in yabai_pin_rules_add). A Nub sharing the meeting's space does not
+# pull (verified live: Zoom stays in front). Re-applied by every rule --apply.
 yabai -m rule --add label=granola_nub app="^Granola$" title="^Nub$" sticky=off
 
 # window_created hook. The "terminal" space is NOT reserved -- other windows may
@@ -141,6 +143,18 @@ yabai -m signal --add event=space_changed label=reopen_pin action="$HOME/code/va
 # label. Arc is pinned by Hammerspoon's arcSync(), not by a rule.
 . "${HOME}/code/various_scripts/yabai_common.sh"
 yabai_pin_rules_add
+
+# Granola's meeting Nub follows the meeting window (yabai_granola_nub.sh; see the
+# granola_nub rule above). window_created settles over ~11s, since Granola shows the
+# Nub a few seconds after the call window appears; a title change catches Zoom turning
+# into "Zoom Meeting" or a Meet tab coming to the front; focus catches a meeting window
+# sent to another space. Filtered in yabai to $YABAI_NUB_APPS_RE (yabai_common.sh).
+# Log: ~/Library/Logs/yabai/granola_nub.log.
+YABAI_GRANOLA_NUB="${HOME}/code/various_scripts/yabai_granola_nub.sh"
+yabai -m signal --add event=window_created       label=granola_nub_created app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB' --settle"
+yabai -m signal --add event=window_title_changed label=granola_nub_title   app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB'"
+yabai -m signal --add event=window_focused       label=granola_nub_focused app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB'"
+"$YABAI_GRANOLA_NUB" &
 
 # Re-apply rules to currently-open windows on yabai (re)start.
 # Catches windows whose creation events were missed (login race, crash-restart).

@@ -81,6 +81,12 @@ YABAI_AGENT_APPS_RE="^($(printf '%s' "$YABAI_AGENT_APPS" | sed 's/[()]/\\&/g'))$
 # rule, so never in YABAI_PINNED_HOMES. Exact app names, `|`-separated.
 YABAI_BROWSER_APPS="Arc|Zen"
 
+# --- Granola Nub follows the meeting (yabai_granola_nub.sh) ------------------------
+# Browsers whose front tab may be a Google Meet call, and the apps whose window events
+# re-run the script (Granola itself, for the Nub's own creation). Exact app names.
+YABAI_NUB_BROWSERS="Arc|Zen|Google Chrome|Safari|Firefox|Brave Browser|Microsoft Edge|Dia"
+YABAI_NUB_APPS_RE="^(Granola|zoom\.us|Microsoft Teams.*|Slack|Webex.*|${YABAI_NUB_BROWSERS})\$"
+
 # yabai_is_browser_app <app>: exact match against the list above.
 yabai_is_browser_app() {
   [ -n "$1" ] || return 1
@@ -161,15 +167,17 @@ yabai_is_pinned_at() {
 # whose label is missing right now fails to parse and leaves the old one in place.
 # Called by yabairc (startup) and yabai_workspace_refresh.sh (after any relabel).
 yabai_pin_rules_add() {
-  local pair app label manage
+  local pair app label manage skip
   local IFS='|'
   for pair in $YABAI_PINNED_HOMES; do
     app=${pair%%:*}; label=${pair#*:}
     case "|$YABAI_PINNED_MANAGED|" in *"|$app|"*) manage="manage=on" ;; *) manage="" ;; esac
-    # $manage unquoted on purpose: it is one word or nothing (IFS is `|` here).
+    # Granola's meeting Nub follows the meeting, not the app (yabai_granola_nub.sh).
+    case "$app" in Granola) skip='title!=^Nub$' ;; *) skip="" ;; esac
+    # $manage/$skip unquoted on purpose: one word or nothing each (IFS is `|` here).
     # shellcheck disable=SC2086
     yabai -m rule --add label="pin_$(printf '%s' "$app" | tr -cd 'A-Za-z0-9')" \
-      app="^${app}\$" space="$label" $manage >/dev/null 2>&1
+      app="^${app}\$" $skip space="$label" $manage >/dev/null 2>&1
   done
   yabai -m rule --add label=pin_agent app="$YABAI_AGENT_APPS_RE" \
     space="${YABAI_AGENT_LABEL:-agent}" >/dev/null 2>&1
