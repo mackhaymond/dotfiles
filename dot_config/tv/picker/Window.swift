@@ -95,7 +95,9 @@ final class PickerController: NSObject, NSWindowDelegate {
         for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(button)?.isHidden = true
         }
-        window.isMovableByWindowBackground = true
+        // Locked where it opens: no dragging by the background or the (hidden) title bar.
+        window.isMovable = false
+        window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.hidesOnDeactivate = false
@@ -151,7 +153,7 @@ final class PickerController: NSObject, NSWindowDelegate {
             if frame.maxY > area.maxY { frame.origin.y = max(area.minY, area.maxY - size.height) }
         }
         if !bench, NSApp.isHidden { NSApp.unhideWithoutActivation() }  // hide() hid the app.
-        window.setFrame(frame, display: false)
+        place(frame, display: false)
         window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         let token = model.showToken
@@ -221,7 +223,25 @@ final class PickerController: NSObject, NSWindowDelegate {
         if !bench, let area = window.screen?.visibleFrame, frame.minY < area.minY {
             frame.origin.y = area.minY  // Keep it on screen on a short display.
         }
-        window.setFrame(frame, display: true, animate: !bench && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        place(frame, display: true, animate: !bench && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    /// Where the picker last put itself; anything else moving it is undone.
+    private var placed: NSRect?
+    private var placing = false
+
+    private func place(_ frame: NSRect, display: Bool, animate: Bool = false) {
+        placed = frame
+        placing = true
+        window.setFrame(frame, display: display, animate: animate)  // Returns once an animation is done.
+        placing = false
+    }
+
+    /// The window is locked: a move from outside (a window manager's mouse drag, a
+    /// script) springs back.
+    func windowDidMove(_ notification: Notification) {
+        guard !placing, !bench, shown, let placed, window.frame.origin != placed.origin else { return }
+        window.setFrameOrigin(placed.origin)
     }
 
     // MARK: Keys

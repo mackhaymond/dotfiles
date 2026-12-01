@@ -12,7 +12,7 @@ enum Metrics {
         switch step {
         case .tvs: 488
         case .pairing: 372
-        case .playing: 352
+        case .playing: 382
         }
     }
     static func size(_ step: Step) -> NSSize { NSSize(width: width, height: height(step)) }
@@ -473,6 +473,68 @@ struct RemoteButton: View {
     }
 }
 
+/// The TV's volume: a bar and the number, moving the moment a key is pressed (the TV's own
+/// answer follows a few tens of ms later). Click or drag along it to set a level.
+struct VolumeMeter: View {
+    let audio: Audio
+    /// Presses are still on their way to the TV.
+    let moving: Bool
+    let set: (Int) -> Void
+
+    var body: some View {
+        let fraction = CGFloat(audio.volume) / 100
+        HStack(spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(audio.muted ? AnyShapeStyle(Color.live) : AnyShapeStyle(.secondary))
+                .frame(width: 20)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.primary.opacity(0.09))
+                    Capsule().fill(audio.muted ? AnyShapeStyle(.secondary.opacity(0.5))
+                                   : AnyShapeStyle(Color.accent.opacity(moving ? 1 : 0.8)))
+                        .frame(width: max(6, geometry.size.width * fraction))
+                }
+                .frame(height: 6)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    set(Int((value.location.x / max(1, geometry.size.width) * 100).rounded()))
+                })
+            }
+            .frame(height: 18)
+            .animation(.easeOut(duration: 0.12), value: audio.volume)
+            Text(audio.muted ? "Muted" : "\(audio.volume)")
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(audio.muted ? AnyShapeStyle(Color.live) : AnyShapeStyle(.primary))
+                .contentTransition(.numericText(value: Double(audio.volume)))
+                .animation(.snappy(duration: 0.15), value: audio.volume)
+                .frame(width: 44, alignment: .trailing)
+        }
+        .padding(.horizontal, 4)
+        .help("Volume \(audio.volume)\(audio.muted ? ", muted" : "") — ↑↓, or click along the bar")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Volume")
+        .accessibilityValue(audio.muted ? "Muted, \(audio.volume)" : "\(audio.volume)")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: set(audio.volume + 1)
+            case .decrement: set(audio.volume - 1)
+            @unknown default: break
+            }
+        }
+    }
+
+    private var symbol: String {
+        if audio.muted { return "speaker.slash.fill" }
+        switch audio.volume {
+        case 0: return "speaker.fill"
+        case ..<34: return "speaker.wave.1.fill"
+        case ..<67: return "speaker.wave.2.fill"
+        default: return "speaker.wave.3.fill"
+        }
+    }
+}
+
 /// What is on: Bloomberg's artwork, LIVE, how it is going, where and since when, and
 /// the remote right under it.
 struct NowPlayingCard: View {
@@ -512,6 +574,12 @@ struct NowPlayingCard: View {
                 Spacer(minLength: 0)
             }
             Divider().opacity(0.6)
+            if let audio = model.shownAudio {
+                VolumeMeter(audio: audio, moving: model.volumeTarget != nil || model.muteTarget != nil,
+                            set: model.setVolume)
+                    .opacity(dim ? 0.45 : 1)
+                    .allowsHitTesting(!dim)
+            }
             ControlBar(model: model)
         }
         .padding(14)

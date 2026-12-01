@@ -71,6 +71,13 @@ func renderCard(to out: String) -> Never {
     case "ack":
         model.ack = "Volume up"
         model.flash = .volumeUp
+    case "volume", "volume-moving", "muted":
+        backend.answersAudio = false
+        model.setAudio(Audio(volume: 19, muted: state == "muted"), for: tv.id)
+        if state == "volume-moving" {
+            model.volumeTarget = 24
+            model.flash = .volumeUp
+        }
     case "group":
         model.groupSelected = true
     case "expanded":

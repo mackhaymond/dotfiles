@@ -163,16 +163,38 @@ final class PickerModel: ObservableObject {
     @Published var groupSelected = false
     private var pairGeneration = 0
 
+    /// The speaker level of `audioTV`, as the TV last said.
+    @Published var audio: Audio?
+    /// Where the volume and mute presses still on their way will leave it, drawn at once.
+    @Published var volumeTarget: Int?
+    @Published var muteTarget: Bool?
+    private(set) var audioTV: String?
+    /// Bumped by each volume or mute press: a level read before it is stale.
+    private var audioGeneration = 0
+    private var lastRepeat = Date.distantPast
+
     private struct Command {
         let tv: String
         let remote: Remote
         let arguments: [String]
         let ack: String
+
+        /// Volume and mute: these answer with the level they left.
+        var adjusts: Bool { remote.repeats || remote == .mute }
+        /// A volume command's steps (+ up, − down).
+        var steps: Int? { remote.repeats ? Int(arguments.last ?? "") : nil }
+
+        static func volume(tv: String, _ steps: Int) -> Command {
+            let remote: Remote = steps > 0 ? .volumeUp : .volumeDown
+            return Command(tv: tv, remote: remote, arguments: ["vol", (steps > 0 ? "+" : "") + String(steps)],
+                           ack: remote.acknowledgment)
+        }
     }
 
     /// Remote commands go out one at a time, in order.
     private var queue: [Command] = []
     private var sending = false
+    private var inFlight: Command?
     private var flashGeneration = 0
     private var ackGeneration = 0
     private var armGeneration = 0
@@ -742,6 +764,7 @@ final class PickerModel: ObservableObject {
     func startPolling() {
         guard poll == nil, visible else { return }
         poll = Timer.scheduledTimer(withTimeInterval: pollEvery, repeats: true) { [weak self] _ in self?.refresh() }
+        if step == .playing { refreshAudio() }
     }
 
     func stopPolling() {
@@ -752,6 +775,7 @@ final class PickerModel: ObservableObject {
     /// Asks the TV how the session is doing: at once on opening, then every few seconds
     /// while its card is in view.
     func refresh() {
+        if step == .playing { refreshAudio() }  // Its own quick read: the remote on the TV moves it too.
         guard let nowPlaying, !polling, !starting, !nowPlaying.starting else { return }
         guard nowPlaying.status == nil || (visible && step == .playing) else { return }
         polling = true
@@ -830,8 +854,79 @@ final class PickerModel: ObservableObject {
             if tv.isOff { send(Command(tv: tv.id, remote: .power, arguments: ["on"], ack: "\(tv.name) turned on")) } else { requestPowerOff() }
             return
         }
-        if repeating, queue.filter({ $0.remote == remote }).count >= 2 { return }
+        if remote.repeats { return nudgeVolume(tv, remote == .volumeUp ? 1 : -1, repeating: repeating) }
+        if remote == .mute, let shown = shownAudio { muteTarget = !shown.muted }
+        if remote == .mute { audioGeneration += 1 }
         send(Command(tv: tv.id, remote: remote, arguments: remote.command, ack: remote.acknowledgment))
+    }
+
+    /// One volume step. The level shown moves at once; steps pressed while one is out
+    /// join the volume command waiting behind it, so a held key costs one trip per
+    /// answer, not one per repeat, and stops as soon as it is let go. Repeats (key
+    /// auto-repeat, a held button) count at most 10 a second.
+    private func nudgeVolume(_ tv: TV, _ step: Int, repeating: Bool = false) {
+        if repeating {
+            guard Date().timeIntervalSince(lastRepeat) >= 0.1 else { return }
+            lastRepeat = Date()
+        }
+        var step = step
+        let shown = shownAudio
+        if let shown { step = max(0, min(100, shown.volume + step)) - shown.volume }  // Not past 0 or 100.
+        guard step != 0 else { return }
+        if case .failed = activity { activity = .idle }
+        light(step > 0 ? .volumeUp : .volumeDown)
+        audioGeneration += 1
+        if let shown { volumeTarget = shown.volume + step }
+        if let last = queue.last, last.tv == tv.id, let steps = last.steps {
+            queue.removeLast()
+            if steps + step != 0 { queue.append(.volume(tv: tv.id, steps + step)) }
+        } else {
+            queue.append(.volume(tv: tv.id, step))
+        }
+        sendNext()
+    }
+
+    /// A click or drag on the level: the steps from where it is shown to `level`.
+    func setVolume(_ level: Int) {
+        guard let tv, tv.online, !tv.needsPairing, let shown = shownAudio else { return }
+        nudgeVolume(tv, max(0, min(100, level)) - shown.volume)
+    }
+
+    /// The level the card shows for the remote's TV: where the presses on their way will
+    /// leave it. nil: not known (a Fire TV, or not read yet).
+    var shownAudio: Audio? {
+        guard let audio, let tv, audioTV == tv.id else { return nil }
+        return Audio(volume: volumeTarget ?? audio.volume, muted: muteTarget ?? audio.muted)
+    }
+
+    /// Volume or mute presses for `tv` still queued or out.
+    private func adjusting(_ tv: String) -> Bool {
+        (inFlight.map { $0.tv == tv && $0.adjusts } ?? false) || queue.contains { $0.tv == tv && $0.adjusts }
+    }
+
+    /// Reads the remote's TV's level (a Roku says; a Fire TV doesn't). Skipped while
+    /// presses are on their way: their own answers carry it.
+    func refreshAudio() {
+        guard visible, let tv, tv.online, !tv.isFireTV, !adjusting(tv.id) else { return }
+        let generation = audioGeneration, id = tv.id
+        backend.audio(tv: tv) { [weak self] audio in
+            guard let self, let audio, self.audioGeneration == generation, !self.adjusting(id) else { return }
+            self.setAudio(audio, for: id)
+        }
+    }
+
+    /// The TV's word on its level. Once nothing more is on its way, it replaces what was
+    /// drawn ahead of it.
+    func setAudio(_ audio: Audio, for tv: String) {
+        if self.audio != audio { self.audio = audio }
+        audioTV = tv
+        settleTargets(tv)
+    }
+
+    private func settleTargets(_ tv: String) {
+        guard !adjusting(tv) else { return }
+        if volumeTarget != nil { volumeTarget = nil }
+        if muteTarget != nil { muteTarget = nil }
     }
 
     /// The power button on a TV row in step 1.
@@ -869,9 +964,35 @@ final class PickerModel: ObservableObject {
         guard !sending, !queue.isEmpty else { return }
         sending = true
         let command = queue.removeFirst()
+        inFlight = command
+        if command.adjusts, let target = tvs.first(where: { $0.id == command.tv }) {
+            backend.adjust(tv: target, command.arguments) { [weak self] result in
+                guard let self else { return }
+                self.sending = false
+                self.inFlight = nil
+                switch result {
+                case .success(let audio):
+                    if let audio {
+                        self.setAudio(audio, for: command.tv)
+                    } else {  // Sent another way (a Fire TV, or the CLI after ECP refused): ask.
+                        self.settleTargets(command.tv)
+                        self.refreshAudio()
+                    }
+                    // The level drawn says it; the words are for a TV that can't.
+                    if self.audioTV != command.tv || self.audio == nil { self.acknowledge(command.ack) }
+                    self.sendNext()
+                case .failure(let error):
+                    self.failed(command, error)
+                    self.settleTargets(command.tv)
+                    self.refreshAudio()
+                }
+            }
+            return
+        }
         backend.control(tv: command.tv, command.arguments) { [weak self] result in
             guard let self else { return }
             self.sending = false
+            self.inFlight = nil
             switch result {
             case .success:
                 switch command.arguments {
@@ -885,14 +1006,18 @@ final class PickerModel: ObservableObject {
                 self.acknowledge(command.ack)
                 self.sendNext()
             case .failure(let error):
-                // The rest were meant for a TV that just refused; don't pile on.
-                self.queue.removeAll()
-                if error.pairRequired, !self.starting, let tv = self.tvs.first(where: { $0.id == command.tv }) {
-                    self.enterPairing(tv)
-                } else if !self.starting {
-                    self.activity = .failed(error.message)
-                }
+                self.failed(command, error)
             }
+        }
+    }
+
+    private func failed(_ command: Command, _ error: BackendError) {
+        // The rest were meant for a TV that just refused; don't pile on.
+        queue.removeAll()
+        if error.pairRequired, !starting, let tv = tvs.first(where: { $0.id == command.tv }) {
+            enterPairing(tv)
+        } else if !starting {
+            activity = .failed(error.message)
         }
     }
 

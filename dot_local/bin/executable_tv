@@ -7,7 +7,7 @@
                           or preset id (preset:bbtv); wakes the TV first if it's off
   tv on | off | power     power on / standby / toggle
   tv mute                 mute toggle
-  tv vol +N | -N          volume up/down N steps (default 1)
+  tv vol +N | -N          volume up/down N steps (default 1), then the level
   tv home|back|ok|play|up|down|left|right|info|rev|fwd|replay   remote buttons
   tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner
   tv type "text"          type into an on-screen text field
@@ -1447,6 +1447,24 @@ def active_app(host):
     return (active_app_info(host) or {}).get("id")
 
 
+def audio(host):
+    """{"volume": 0-100, "muted": bool} from a Roku's /query/audio-device (the speakers'
+    level, in <global>); None when unreadable."""
+    try:
+        root = xml(get(host, "query/audio-device", timeout=PROBE_TIMEOUT))
+    except TVError:
+        root = None
+    level = root.find("global") if root is not None else None
+    volume = (level.findtext("volume") or "").strip() if level is not None else ""
+    if not volume.isdigit():
+        return None
+    return {"volume": int(volume), "muted": (level.findtext("muted") or "").strip() == "true"}
+
+
+def audio_line(level):
+    return "" if not level else "muted" if level["muted"] else f"volume {level['volume']}"
+
+
 def player(host):
     """(plugin id, state, is_live) from /query/media-player; Nones when unreadable."""
     try:
@@ -1602,7 +1620,8 @@ def status(ctx):
     if app_info and not app_info["id"]:  # The home screen reports <app>Roku</app> with no id.
         app_info = {"id": None, "name": "Home"}
     return {"tv": tv["id"], "name": tv["name"], "app": app_info,
-            "power": info.get("power") or tv.get("power"), "state": state, "live": bool(live)}
+            "power": info.get("power") or tv.get("power"), "state": state, "live": bool(live),
+            "audio": audio(host)}
 
 
 def current_session(net):
@@ -1761,6 +1780,16 @@ INPUTS = {"hdmi1": "InputHDMI1", "hdmi2": "InputHDMI2", "hdmi3": "InputHDMI3", "
           "av": "InputAV1", "tuner": "InputTuner"}
 
 
+def level_result(ctx, result):
+    """After a volume or mute key: the level it left (a Roku says; a Fire TV doesn't)."""
+    level = None if is_fire(ctx.tv["id"]) else audio(ctx.host)
+    if ctx.json:
+        return dict(result, audio=level)
+    if level:
+        print(audio_line(level))
+    return None
+
+
 def run(ctx, cmd, args):
     """The command's JSON-mode result (dict), or None when it printed its own human output."""
     out = lambda data, text: data if ctx.json else print(text)
@@ -1776,7 +1805,8 @@ def run(ctx, cmd, args):
         app = data["app"]
         app = "Home" if not app or not app["id"] else f"{app['name']} ({app['id']})"
         state = "" if data["state"] in (None, "close") else f" · {data['state']}"
-        print(f"{app} · {data['power'] or '?'}{state}")
+        level = audio_line(data.get("audio"))
+        print(f"{app} · {data['power'] or '?'}{state}{' · ' + level if level else ''}")
         if current_session(ctx.net):
             line = session_line(session_check(ctx))
             if line:
@@ -1815,6 +1845,8 @@ def run(ctx, cmd, args):
         return ok() if ctx.json else None
     elif cmd in BUTTONS:
         keys(ctx, BUTTONS[cmd])
+        if cmd == "mute":
+            return level_result(ctx, ok())
         return ok() if ctx.json else None
     elif cmd == "session":
         if args not in ([], ["--cached"]):
@@ -1834,7 +1866,7 @@ def run(ctx, cmd, args):
         if not re.fullmatch(r"[+-]?\d+", n) or int(n.lstrip("+-")) < 1:
             fail("usage: tv vol +N|-N (N ≥ 1)")
         keys(ctx, *["VolumeDown" if n.startswith("-") else "VolumeUp"] * int(n.lstrip("+-")))
-        return ok() if ctx.json else None
+        return level_result(ctx, ok())
     elif cmd == "input":
         key = INPUTS.get((args[0] if args else "").lower())
         if not key:

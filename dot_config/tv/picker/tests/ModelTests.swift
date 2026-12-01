@@ -15,6 +15,10 @@ final class FakeBackend: Backend {
     func session(_ done: @escaping Done<SessionReply>) { sessions.append(done) }
     func startBloomberg(tv: String, _ done: @escaping Done<Started>) { starts.append((tv, done)) }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) { controls.append((tv, command)) }
+    var adjusts: [(tv: String, command: [String], done: Done<Audio?>)] = []
+    var audios: [(tv: String, done: (Audio?) -> Void)] = []
+    func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>) { adjusts.append((tv.id, command, done)) }
+    func audio(tv: TV, _ done: @escaping (Audio?) -> Void) { audios.append((tv.id, done)) }
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) { pairs.append((tv, pin, done)) }
     func cachedSession() -> SessionReply? { nil }
 
@@ -287,6 +291,108 @@ enum ModelTests {
             backend.pairs.removeLast().done(.failure(BackendError(message: "bad", code: "bad_pin")))
             check(model.tvs.first { $0.id == "den" }?.needsPairing == true, "Den is still to pair")
             check(model.pairing == nil && model.step == .tvs, "no pairing card comes back")
+        }
+
+        // MARK: 5. Volume
+
+        /// Now playing on `target`, its first level read (if any) still out.
+        func playing(on target: TV) -> (PickerModel, FakeBackend) {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([target]))
+            let session = Session(tv: target.id, tvName: target.name, app: Bloomberg.preset, appName: Bloomberg.title,
+                                  playerApp: Bloomberg.app, started: 1_700_000_000)
+            backend.sessions.removeLast()(.success(SessionReply(network: "test", session: session, status: "playing")))
+            return (model, backend)
+        }
+
+        test("the level is read on opening Now playing") {
+            let (model, backend) = playing(on: roku)
+            check(model.step == .playing, "Now playing")
+            check(backend.audios.map(\.tv) == ["roku"], "the Roku's level is asked for")
+            backend.audios.removeLast().done(Audio(volume: 19, muted: false))
+            check(model.shownAudio == Audio(volume: 19, muted: false), "and shown")
+        }
+
+        test("volume presses move the level at once and join the command waiting") {
+            let (model, backend) = playing(on: roku)
+            backend.audios.removeLast().done(Audio(volume: 19, muted: false))
+            model.press(.volumeUp)
+            check(model.shownAudio?.volume == 20, "shown 20 before the TV answers")
+            check(backend.adjusts.map(\.command) == [["vol", "+1"]], "one step out")
+            model.press(.volumeUp); model.press(.volumeUp); model.press(.volumeUp)
+            check(model.shownAudio?.volume == 23, "shown 23")
+            check(backend.adjusts.count == 1, "the rest wait, merged")
+            model.refresh()
+            check(backend.audios.isEmpty, "no level read while presses are out")
+            backend.adjusts.removeFirst().done(.success(Audio(volume: 20, muted: false)))
+            check(backend.adjusts.map(\.command) == [["vol", "+3"]], "the three waiting go as one +3")
+            check(model.shownAudio?.volume == 23, "still drawn where they will leave it")
+            backend.adjusts.removeFirst().done(.success(Audio(volume: 23, muted: false)))
+            check(model.volumeTarget == nil && model.shownAudio?.volume == 23, "settled on the TV's word")
+            check(model.ack == nil, "no words: the level says it")
+        }
+
+        test("down after a waiting up cancels it") {
+            let (model, backend) = playing(on: roku)
+            backend.audios.removeLast().done(Audio(volume: 19, muted: false))
+            model.press(.volumeUp)
+            model.press(.volumeUp)
+            model.press(.volumeDown)
+            check(model.shownAudio?.volume == 20, "back to 20")
+            backend.adjusts.removeFirst().done(.success(Audio(volume: 20, muted: false)))
+            check(backend.adjusts.isEmpty, "nothing more sent")
+            check(model.volumeTarget == nil, "settled")
+        }
+
+        test("auto-repeat counts at most 10 a second; the ends hold") {
+            let (model, backend) = playing(on: roku)
+            backend.audios.removeLast().done(Audio(volume: 99, muted: false))
+            for _ in 0..<5 { model.press(.volumeUp, repeating: true) }
+            check(model.shownAudio?.volume == 100, "one repeat counted")
+            model.press(.volumeUp)
+            check(model.shownAudio?.volume == 100, "not past 100")
+            check(backend.adjusts.count == 1 && backend.adjusts.first?.command == ["vol", "+1"], "one step sent")
+        }
+
+        test("a level read before a press is dropped") {
+            let (model, backend) = playing(on: roku)
+            let first = backend.audios.removeLast()
+            first.done(Audio(volume: 19, muted: false))
+            model.refresh()
+            let stale = backend.audios.removeLast()
+            model.press(.volumeUp)
+            stale.done(Audio(volume: 19, muted: false))
+            check(model.shownAudio?.volume == 20, "the press's level stands")
+        }
+
+        test("a click on the bar sets a level in one command") {
+            let (model, backend) = playing(on: roku)
+            backend.audios.removeLast().done(Audio(volume: 19, muted: false))
+            model.setVolume(40)
+            check(model.shownAudio?.volume == 40, "shown 40")
+            check(backend.adjusts.map(\.command) == [["vol", "+21"]], "+21 sent")
+        }
+
+        test("mute shows at once") {
+            let (model, backend) = playing(on: roku)
+            backend.audios.removeLast().done(Audio(volume: 19, muted: false))
+            model.press(.mute)
+            check(model.shownAudio?.muted == true, "shown muted")
+            check(backend.adjusts.map(\.command) == [["mute"]], "mute sent")
+            backend.adjusts.removeFirst().done(.success(Audio(volume: 19, muted: true)))
+            check(model.muteTarget == nil && model.shownAudio?.muted == true, "settled")
+        }
+
+        test("a Fire TV has no level: presses go out one by one, with words") {
+            let (model, backend) = playing(on: livingRoom)
+            check(backend.audios.isEmpty, "not asked")
+            model.press(.volumeUp)
+            model.press(.volumeUp)
+            check(model.shownAudio == nil, "no level drawn")
+            check(backend.adjusts.map(\.command) == [["vol", "+1"]], "one out")
+            backend.adjusts.removeFirst().done(.success(nil))
+            check(backend.adjusts.map(\.command) == [["vol", "+1"]], "the next")
+            check(model.ack == "Volume up", "acknowledged in words")
         }
 
         Busy.clear()

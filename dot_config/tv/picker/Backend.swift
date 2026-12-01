@@ -170,6 +170,13 @@ struct BackendError: Error, Equatable {
 
 typealias Done<T> = (Result<T, BackendError>) -> Void
 
+/// The TV's speaker level (0-100) and mute, from a Roku's `/query/audio-device`. Fire
+/// TVs don't say.
+struct Audio: Equatable {
+    var volume: Int
+    var muted: Bool
+}
+
 protocol Backend {
     func discover(_ done: @escaping Done<Discovery>)
     /// Bloomberg TV Live on `tv` (`tv b`: wakes the TV, installs the app if missing,
@@ -178,6 +185,11 @@ protocol Backend {
     func startBloomberg(tv: String, _ done: @escaping Done<Started>)
     /// A quick remote command: ["vol", "+1"], ["mute"], ["play"], ["home"], ["on"], ["off"].
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>)
+    /// Volume (["vol", "±N"]) or ["mute"], answering with the level it left; nil when the
+    /// TV can't say. Answers on the main thread.
+    func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>)
+    /// The level now; nil when the TV can't say or doesn't answer. Answers on the main thread.
+    func audio(tv: TV, _ done: @escaping (Audio?) -> Void)
     /// Fire TV pairing: without a PIN the TV shows one; with it, pairs.
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>)
     /// The cached session, no TV I/O. Blocks; call it off the main thread.
@@ -208,6 +220,29 @@ final class CLIBackend: Backend {
     }
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) {
         decode(["--tv", tv, "pair"] + (pin.map { ["--pin", $0] } ?? []), timeout: 30, done)
+    }
+
+    /// A Roku is driven straight over ECP (~40 ms a key, no process to start), so held
+    /// volume keeps up; what ECP couldn't send (a new IP, a TV gone quiet) goes through
+    /// the CLI, which finds the TV again. A Fire TV always goes through the CLI.
+    func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>) {
+        guard !tv.isFireTV, let host = tv.host, let keys = ECP.keys(for: command) else {
+            return control(tv: tv.id, command) { done($0.map { nil }) }
+        }
+        let (key, count) = keys
+        ECP.press(host: host, key, count: count) { sent in
+            let left = count - sent
+            guard left > 0 else {
+                return ECP.audio(host: host) { audio in DispatchQueue.main.async { done(.success(audio)) } }
+            }
+            let rest = key == "VolumeMute" ? ["mute"] : ["vol", (key == "VolumeUp" ? "+" : "-") + String(left)]
+            DispatchQueue.main.async { self.control(tv: tv.id, rest) { done($0.map { nil }) } }
+        }
+    }
+
+    func audio(tv: TV, _ done: @escaping (Audio?) -> Void) {
+        guard !tv.isFireTV, let host = tv.host else { return DispatchQueue.main.async { done(nil) } }
+        ECP.audio(host: host) { audio in DispatchQueue.main.async { done(audio) } }
     }
 
     func cachedSession() -> SessionReply? {
@@ -429,10 +464,93 @@ final class FixtureBackend: Backend {
         later(0.25, done) { .success(()) }
     }
 
+    /// A Roku's level starts at 19; a Fire TV can't say.
+    private var level = Audio(volume: 19, muted: false)
+
+    func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>) {
+        FileHandle.standardError.write(Data("fixture: would send \(command.joined(separator: " ")) to \(tv.id)\n".utf8))
+        if unpaired(tv.id) { return later(0.3, done) { .failure(FixtureBackend.pairRequired) } }
+        later(0.06, done) {
+            guard !tv.isFireTV, let keys = ECP.keys(for: command) else { return .success(nil) }
+            let (key, count) = keys
+            switch key {
+            case "VolumeMute": self.level.muted.toggle()
+            default:
+                self.level.volume = max(0, min(100, self.level.volume + (key == "VolumeUp" ? count : -count)))
+                self.level.muted = false
+            }
+            return .success(self.level)
+        }
+    }
+
+    /// --render sets the level itself: the fixture's reads stay unanswered.
+    var answersAudio = true
+
+    func audio(tv: TV, _ done: @escaping (Audio?) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard self.answersAudio else { return }
+            done(tv.isFireTV ? nil : self.level)
+        }
+    }
+
     private func fakeAction() -> Result<Void, BackendError> {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("launch.json")),
               let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.ok == false else { return .success(()) }
         return .failure(BackendError(message: reply.error ?? "Fixture failure", code: reply.code))
+    }
+}
+
+// MARK: - Roku ECP, direct
+
+/// The few Roku calls the picker makes itself, for speed. Addressed by IP (the TV refuses
+/// hostname Host headers). Answers on a background queue.
+enum ECP {
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 1.5
+        configuration.timeoutIntervalForResource = 3
+        return URLSession(configuration: configuration)
+    }()
+
+    /// ["vol", "+3"] → ("VolumeUp", 3); ["mute"] → ("VolumeMute", 1); else nil.
+    static func keys(for command: [String]) -> (String, Int)? {
+        if command == ["mute"] { return ("VolumeMute", 1) }
+        guard command.count == 2, command[0] == "vol", let n = Int(command[1]), n != 0 else { return nil }
+        return (n > 0 ? "VolumeUp" : "VolumeDown", abs(n))
+    }
+
+    /// Presses `key` `count` times in order, stopping at the first refusal; answers how
+    /// many went through.
+    static func press(host: String, _ key: String, count: Int, sent: Int = 0, _ done: @escaping (Int) -> Void) {
+        guard sent < count, let url = URL(string: "http://\(host):8060/keypress/\(key)") else { return done(sent) }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        session.dataTask(with: request) { _, response, error in
+            guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200 else { return done(sent) }
+            press(host: host, key, count: count, sent: sent + 1, done)
+        }.resume()
+    }
+
+    static func audio(host: String, _ done: @escaping (Audio?) -> Void) {
+        guard let url = URL(string: "http://\(host):8060/query/audio-device") else { return done(nil) }
+        session.dataTask(with: url) { data, response, _ in
+            guard let data, (response as? HTTPURLResponse)?.statusCode == 200 else { return done(nil) }
+            done(parseAudio(String(decoding: data, as: UTF8.self)))
+        }.resume()
+    }
+
+    /// The <global> block's volume and mute (the speakers'; the others are pass-through).
+    static func parseAudio(_ xml: String) -> Audio? {
+        guard let start = xml.range(of: "<global>"), let end = xml.range(of: "</global>", range: start.upperBound..<xml.endIndex)
+        else { return nil }
+        let global = xml[start.upperBound..<end.lowerBound]
+        func tag(_ name: String) -> String? {
+            guard let open = global.range(of: "<\(name)>"),
+                  let close = global.range(of: "</\(name)>", range: open.upperBound..<global.endIndex) else { return nil }
+            return global[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespaces)
+        }
+        guard let volume = tag("volume").flatMap(Int.init) else { return nil }
+        return Audio(volume: max(0, min(100, volume)), muted: tag("muted") == "true")
     }
 }
 
