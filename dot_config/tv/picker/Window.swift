@@ -33,9 +33,20 @@ extension NSApplication: LegacyActivation {}
 protocol HostingSizing: AnyObject { var sizingOptions: NSHostingSizingOptions { get set } }
 extension NSHostingView: HostingSizing {}
 
+/// Appends to ~/.local/state/tv/picker.log while TV_PICKER_TRACE is set or
+/// ~/.local/state/tv/picker.trace exists (checked per line: it can be turned on live).
 func trace(_ message: @autoclosure () -> String) {
-    guard ProcessInfo.processInfo.environment["TV_PICKER_TRACE"] != nil else { return }
-    FileHandle.standardError.write(Data("[\(String(format: "%.3f", Date().timeIntervalSince1970))] \(message())\n".utf8))
+    let state = NSHomeDirectory() + "/.local/state/tv"
+    guard ProcessInfo.processInfo.environment["TV_PICKER_TRACE"] != nil
+            || FileManager.default.fileExists(atPath: state + "/picker.trace") else { return }
+    let line = Data("[\(String(format: "%.3f", Date().timeIntervalSince1970))] \(message())\n".utf8)
+    try? FileManager.default.createDirectory(atPath: state, withIntermediateDirectories: true)
+    let path = state + "/picker.log"
+    if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+    guard let log = FileHandle(forWritingAtPath: path) else { return }
+    log.seekToEndOfFile()
+    log.write(line)
+    try? log.close()
 }
 
 final class PickerController: NSObject, NSWindowDelegate {
@@ -60,6 +71,9 @@ final class PickerController: NSObject, NSWindowDelegate {
         window.contentView = PickerController.root(model: model, layout: layout)
         window.delegate = self
         model.finish = { [weak self] in self?.hide() }
+        model.onSettled = { [weak self] in
+            DispatchQueue.main.async { self?.restartIfPending() }
+        }
         // Step 2 is the taller card; grow downward so the heading stays put.
         watch = model.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.relayout() }
@@ -141,28 +155,62 @@ final class PickerController: NSObject, NSWindowDelegate {
         window.setFrame(frame, display: false)
         window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
+        let token = model.showToken
         if bench {
             window.orderFrontRegardless()
         } else {
             window.alphaValue = 1
             window.orderFrontRegardless()
-            NSApp.activate()
-            (NSApp as LegacyActivation).activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            takeKeys()
         }
         onShown(DispatchTime.now().uptimeNanoseconds)
         trace("show: fronted")
-        DispatchQueue.main.async { [weak self] in self?.model.refreshOnShow() }
+        DispatchQueue.main.async { [weak self] in self?.model.refreshOnShow(token: token) }
+        guard !bench else { return }
+        // Did it really get the keys? Logged, and if not after 150 ms, asked once more.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.shown, self.model.showToken == token else { return }
+            trace("show +100ms: active=\(NSApp.isActive) key=\(self.window.isKeyWindow)")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.shown, self.model.showToken == token, !self.window.isKeyWindow else { return }
+            trace("show +150ms: not key; activating again")
+            self.takeKeys()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self, self.shown else { return }
+                trace("show retry +100ms: active=\(NSApp.isActive) key=\(self.window.isKeyWindow)")
+            }
+        }
     }
 
-    /// Off screen in this very call. Hands the keys back to whatever was in front.
+    private func takeKeys() {
+        NSApp.activate()
+        (NSApp as LegacyActivation).activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Off screen in this very call. Hands the keys back to whatever was in front, and
+    /// always hides the app: an activation still on its way (a show then a hide within
+    /// milliseconds) must not leave it active with no window, swallowing keystrokes.
     func hide() {
         guard shown else { return }
         shown = false
         window.orderOut(nil)
         model.didHide()
-        if !bench, NSApp.isActive { NSApp.hide(nil) }
+        if !bench { NSApp.hide(nil) }
         trace("hide")
+        restartIfPending()
+    }
+
+    /// build.py left ~/.local/state/tv/picker.restart because a launch was out when it
+    /// rebuilt: once hidden and idle, exit non-zero so launchd starts the new binary.
+    func restartIfPending() {
+        guard !bench, !shown, !model.launching else { return }
+        let flag = NSHomeDirectory() + "/.local/state/tv/picker.restart"
+        guard FileManager.default.fileExists(atPath: flag) else { return }
+        try? FileManager.default.removeItem(atPath: flag)
+        trace("restarting for a new build")
+        exit(75)
     }
 
     private func relayout() {
@@ -307,7 +355,18 @@ final class PickerDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = PickerDelegate.menu()
-        if showAtLaunch { controller.show() }
+        guard showAtLaunch else { return }
+        // Opened cold: show once the cached session has landed (about 60 ms), so the
+        // first frame is the right card, but never wait long for it.
+        var shown = false
+        let showOnce = { [controller] in
+            guard !shown else { return }
+            shown = true
+            controller.show()
+        }
+        controller.model.onBooted = showOnce
+        if controller.model.booted { showOnce() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: showOnce)
     }
 
     /// Opened again (`open -a`, `tv picker`): toggles, like SIGUSR1. A press arriving
@@ -319,6 +378,13 @@ final class PickerDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         if controller.shown, !controller.bench { controller.hide() }
+    }
+
+    /// A late activation from a show that has since been hidden: give the keys back.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard !controller.shown, !controller.bench else { return }
+        trace("became active while hidden; hiding the app")
+        NSApp.hide(nil)
     }
 
     @objc func closePicker(_ sender: Any?) { controller.hide() }
@@ -377,26 +443,36 @@ func handOffToRunningCopy(resident: Bool) {
 }
 
 /// `resident`: start hidden (the LaunchAgent). Otherwise (opened by hand or `tv picker`
-/// with no copy running) show at once. Either way the app then stays up.
-func runPicker(backend: Backend, resident: Bool, cached: @escaping () -> SessionReply?) -> Never {
+/// with no copy running) show once warm. Either way the app then stays up.
+func runPicker(backend: Backend, resident: Bool) -> Never {
     signal(SIGPIPE, SIG_IGN)
+    Busy.clear()  // Whatever a previous run left: no launch of ours is out yet.
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let model = PickerModel(backend: backend)
-    model.boot(cached: cached())
     let controller = PickerController(model: model)
+
+    // SIGUSR1 is already ignored (main.swift's first line); from here it toggles,
+    // before anything slow. Signals that arrive together coalesce into one event:
+    // an odd count toggles once, an even count cancels out.
+    let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+    source.setEventHandler {
+        let count = source.data
+        trace("SIGUSR1 x\(count)")
+        if count % 2 == 1 { controller.toggle() }
+    }
+    source.resume()
+    toggleSignal = source
+
     let delegate = PickerDelegate(controller, showAtLaunch: !resident)
     appDelegate = delegate
     app.delegate = delegate
 
-    signal(SIGUSR1, SIG_IGN)
-    let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-    source.setEventHandler {
-        trace("SIGUSR1")
-        controller.toggle()
+    // The cached session is a Python call: read it off the main thread, boot with it.
+    DispatchQueue.global(qos: .userInteractive).async {
+        let cached = backend.cachedSession()
+        DispatchQueue.main.async { model.boot(cached: cached) }
     }
-    source.resume()
-    toggleSignal = source
 
     let watch = NetworkWatch()
     watch.start { [weak model] in

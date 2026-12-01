@@ -212,7 +212,11 @@ final class CLIBackend: Backend {
     func discover(_ done: @escaping Done<Discovery>) { decode(["discover"], timeout: 20, done) }
     func apps(tv: String, _ done: @escaping Done<AppList>) { decode(["--tv", tv, "apps"], timeout: 20, done) }
     func session(_ done: @escaping Done<SessionReply>) { decode(["session"], timeout: 20, done) }
-    func launch(tv: String, app: String, _ done: @escaping Done<Void>) { act(["--tv", tv, "app", app], timeout: nil, done) }
+    /// In a session of its own: a restart of the app (build.py's kickstart takes the
+    /// job's process group) never cuts a preset's key sequence short.
+    func launch(tv: String, app: String, _ done: @escaping Done<Void>) {
+        act(["--tv", tv, "app", app], timeout: nil, detached: true, done)
+    }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         act(["--tv", tv] + command, timeout: 15, done)
     }
@@ -222,8 +226,8 @@ final class CLIBackend: Backend {
         return try? JSONDecoder().decode(SessionReply.self, from: data)
     }
 
-    private func act(_ arguments: [String], timeout: TimeInterval?, _ done: @escaping Done<Void>) {
-        run(arguments, timeout: timeout) { result in
+    private func act(_ arguments: [String], timeout: TimeInterval?, detached: Bool = false, _ done: @escaping Done<Void>) {
+        run(arguments, timeout: timeout, detached: detached) { result in
             done(result.flatMap { _ in .success(()) })
         }
     }
@@ -240,12 +244,21 @@ final class CLIBackend: Backend {
 
     /// Runs `tv --json …` off the main thread; answers on the main thread with stdout,
     /// or the error the CLI reported.
-    private func run(_ arguments: [String], timeout: TimeInterval?, _ done: @escaping Done<Data>) {
+    private func run(_ arguments: [String], timeout: TimeInterval?, detached: Bool = false, _ done: @escaping Done<Data>) {
         let path = self.path
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = CLIBackend.execute(path, ["--json"] + arguments, timeout: timeout)
+            let result = detached ? CLIBackend.spawnDetached(path, ["--json"] + arguments)
+                : CLIBackend.execute(path, ["--json"] + arguments, timeout: timeout)
             DispatchQueue.main.async { done(result) }
         }
+    }
+
+    /// Started by launchd, a hotkey or Finder, the PATH is the bare system one.
+    private static var environment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        return env
     }
 
     /// `timeout` nil: wait as long as it takes.
@@ -253,11 +266,7 @@ final class CLIBackend: Backend {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
-        var env = ProcessInfo.processInfo.environment
-        // Started by launchd, a hotkey or Finder, the PATH is the bare system one.
-        let home = NSHomeDirectory()
-        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
-        process.environment = env
+        process.environment = environment
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
@@ -267,7 +276,52 @@ final class CLIBackend: Backend {
         }
         let timer = DispatchWorkItem { if process.isRunning { process.terminate() } }
         if let timeout { DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer) }
-        // Drain stderr alongside stdout so neither pipe can fill and stall the CLI.
+        let (data, errData) = drain(out, err)
+        process.waitUntilExit()
+        timer.cancel()
+        return interpret(data, errData, status: process.terminationStatus,
+                         signaled: process.terminationReason == .uncaughtSignal)
+    }
+
+    /// Like `execute` with no timeout, but the child gets a session (and process group)
+    /// of its own, so it outlives this process if launchd stops the job meanwhile.
+    private static func spawnDetached(_ path: String, _ arguments: [String]) -> Result<Data, BackendError> {
+        let out = Pipe(), err = Pipe()
+        var actions: posix_spawn_file_actions_t?
+        var attributes: posix_spawnattr_t?
+        posix_spawn_file_actions_init(&actions)
+        posix_spawnattr_init(&attributes)
+        defer {
+            posix_spawn_file_actions_destroy(&actions)
+            posix_spawnattr_destroy(&attributes)
+        }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, out.fileHandleForWriting.fileDescriptor, 1)
+        posix_spawn_file_actions_adddup2(&actions, err.fileHandleForWriting.fileDescriptor, 2)
+        // Its own session, and only 0-2 inherited (nothing else of ours leaks into it).
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        let argv = ([path] + arguments).map { strdup($0) } + [nil]
+        let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer {
+            argv.forEach { free($0) }
+            envp.forEach { free($0) }
+        }
+        var pid: pid_t = 0
+        let spawned = posix_spawn(&pid, path, &actions, &attributes, argv, envp)
+        try? out.fileHandleForWriting.close()
+        try? err.fileHandleForWriting.close()
+        guard spawned == 0 else {
+            return .failure(BackendError(message: "Couldn’t run \(path): \(String(cString: strerror(spawned)))"))
+        }
+        let (data, errData) = drain(out, err)
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1, errno == EINTR {}
+        let signal = status & 0x7f
+        return interpret(data, errData, status: (status >> 8) & 0xff, signaled: signal != 0 && signal != 0x7f)
+    }
+
+    /// Reads stdout and stderr together so neither pipe can fill and stall the CLI.
+    private static func drain(_ out: Pipe, _ err: Pipe) -> (Data, Data) {
         var errData = Data()
         let group = DispatchGroup()
         group.enter()
@@ -277,19 +331,18 @@ final class CLIBackend: Backend {
         }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         group.wait()
-        process.waitUntilExit()
-        timer.cancel()
+        return (data, errData)
+    }
 
+    private static func interpret(_ data: Data, _ errData: Data, status: Int32, signaled: Bool) -> Result<Data, BackendError> {
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
-        if process.terminationReason == .uncaughtSignal {
-            return .failure(BackendError(message: "The TV took too long to answer."))
-        }
-        if process.terminationStatus == 0, reply?.ok != false { return .success(data) }
+        if signaled { return .failure(BackendError(message: "The TV took too long to answer.")) }
+        if status == 0, reply?.ok != false { return .success(data) }
         if let message = reply?.error, !message.isEmpty { return .failure(BackendError(message: message)) }
         let stderr = String(decoding: errData, as: UTF8.self)
             .split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
         let message = stderr.hasPrefix("tv: ") ? String(stderr.dropFirst(4)) : stderr
-        return .failure(BackendError(message: message.isEmpty ? "tv failed (exit \(process.terminationStatus))." : message))
+        return .failure(BackendError(message: message.isEmpty ? "tv failed (exit \(status))." : message))
     }
 }
 

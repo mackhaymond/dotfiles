@@ -19,8 +19,15 @@
 //                         NAME: fixtures/session-NAME.json (playing, paused, ended,
 //                         unreachable)
 //
-// TV_PICKER_TRACE=1 logs show/hide/signal timestamps to stderr.
+// Tracing (show/hide/signals, and whether the window really got the keys) goes to
+// ~/.local/state/tv/picker.log when TV_PICKER_TRACE=1 is set or the file
+// ~/.local/state/tv/picker.trace exists.
 import Foundation
+
+// First of all: SIGUSR1's default action is to terminate, and the hotkey may send it
+// at any moment from here on (login warm-up, a kickstart, a double tap). The handler
+// that turns it into a toggle is installed in runPicker before anything slow runs.
+signal(SIGUSR1, SIG_IGN)
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 
@@ -43,16 +50,4 @@ if let rounds = option("--bench-show").flatMap(Int.init) {
 
 let resident = arguments.contains("--resident")
 handOffToRunningCopy(resident: resident)
-
-// Opened cold, the cached session (about 60 ms of Python) is read while AppKit starts,
-// so the first frame is already the now-playing card.
-var cachedReply: SessionReply?
-let cachedRead = DispatchSemaphore(value: 0)
-DispatchQueue.global(qos: .userInteractive).async {
-    cachedReply = backend.cachedSession()
-    cachedRead.signal()
-}
-runPicker(backend: backend, resident: resident) {
-    _ = cachedRead.wait(timeout: .now() + 0.8)
-    return cachedReply
-}
+runPicker(backend: backend, resident: resident)

@@ -3,6 +3,20 @@
 import AppKit
 import Foundation
 
+/// ~/.local/state/tv/picker.busy ("<pid> <epoch>") exists while a launch is out, so
+/// build.py holds off restarting the resident copy in the middle of one.
+enum Busy {
+    static let file = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/state/tv/picker.busy")
+
+    static func mark() {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let line = "\(ProcessInfo.processInfo.processIdentifier) \(Int(Date().timeIntervalSince1970))\n"
+        try? line.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    static func clear() { try? FileManager.default.removeItem(at: file) }
+}
+
 enum Loading<T: Equatable>: Equatable {
     case loading
     case loaded(T)
@@ -236,6 +250,14 @@ final class PickerModel: ObservableObject {
     /// The app stays running with the window hidden; all of this is kept between shows,
     /// so a show draws what is known at once and refreshes behind it.
     private(set) var visible = false
+    /// Bumped by every hide: a session check started before a hide doesn't land after
+    /// it, and held remote buttons stop repeating.
+    @Published private(set) var hides = 0
+    /// Bumped by every show and hide: names one stretch of the window being up.
+    private(set) var showToken = 0
+    /// Called once, when the first boot has landed.
+    var onBooted: () -> Void = {}
+    private(set) var booted = false
     private var discovering = false
     /// A launch failed while hidden: the next show keeps the error up.
     private var failedUnseen = false
@@ -248,17 +270,26 @@ final class PickerModel: ObservableObject {
             refresh()
         }
         discover()
+        booted = true
+        let then = onBooted
+        onBooted = {}
+        then()
     }
 
-    /// Synchronous and cheap: the card as the next show should draw it.
-    func prepareForShow() {
+    /// Synchronous and cheap: the card as the next show should draw it. Returns the
+    /// token naming this show.
+    @discardableResult
+    func prepareForShow() -> Int {
         reset()
         failedUnseen = false
         visible = true
+        showToken += 1
+        return showToken
     }
 
-    /// Background work for a show that is already on screen.
-    func refreshOnShow() {
+    /// Background work for a show that is on screen: only if that show still is.
+    func refreshOnShow(token: Int) {
+        guard visible, token == showToken else { return }
         if nowPlaying != nil {
             refresh()
             startPolling()
@@ -271,6 +302,8 @@ final class PickerModel: ObservableObject {
 
     func didHide() {
         visible = false
+        showToken += 1
+        hides += 1
         stopPolling()
         reset()
     }
@@ -352,8 +385,9 @@ final class PickerModel: ObservableObject {
     /// Shown without a session: if one is playing after all (started from the CLI, or
     /// this network again), switch to it unless the person has already begun.
     private func lookForSession() {
+        let hides = self.hides
         backend.session { [weak self] result in
-            guard let self, self.nowPlaying == nil, !self.touched, !self.activity.busy,
+            guard let self, self.hides == hides, self.nowPlaying == nil, !self.touched, !self.activity.busy,
                   case .success(let reply) = result, let session = reply.session,
                   ["playing", "paused", "unreachable"].contains(reply.status ?? "") else { return }
             self.adopt(session, network: reply.network)
@@ -660,7 +694,9 @@ final class PickerModel: ObservableObject {
             self.activity = .working(entry: app.id, label: "Still starting on \(tv.name)…")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + (app.isPreset ? 20 : 10), execute: slow)
+        Busy.mark()
         backend.launch(tv: tv.id, app: app.id) { [weak self] result in
+            Busy.clear()
             guard let self else { return }
             slow.cancel()
             switch result {
@@ -680,19 +716,36 @@ final class PickerModel: ObservableObject {
         }
     }
 
+    /// Shows `done` for a moment, then hides the window: only that same showing of it,
+    /// still on the confirmation. Finished while hidden, there is nobody to confirm to.
     private func confirm(_ done: Activity, then: @escaping () -> Void) {
-        activity = done
         stopPolling()
-        DispatchQueue.main.asyncAfter(deadline: .now() + confirmFor) { [weak self] in
+        guard visible else {
             then()
-            self?.finish()
+            activity = .idle
+            reset()
+            return
+        }
+        activity = done
+        let token = showToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + confirmFor) { [weak self] in
+            guard let self else { return }
+            then()
+            guard self.activity == done else { return }
+            if self.visible, self.showToken == token {
+                self.finish()
+            } else {
+                self.activity = .idle
+                if !self.visible { self.reset() }
+            }
         }
     }
 
     // MARK: Session
 
+    /// Only while the window is up; hiding stops it.
     func startPolling() {
-        guard poll == nil else { return }
+        guard poll == nil, visible else { return }
         poll = Timer.scheduledTimer(withTimeInterval: pollEvery, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
@@ -708,10 +761,12 @@ final class PickerModel: ObservableObject {
         guard nowPlaying.status == nil || (visible && showsNowPlaying) else { return }
         polling = true
         let started = nowPlaying.session.started
+        let hides = self.hides  // A hide in between drops the answer (the next show asks again).
         backend.session { [weak self] result in
             guard let self else { return }
             self.polling = false
-            guard self.nowPlaying?.session.started == started, case .success(let reply) = result else { return }
+            guard self.hides == hides, self.nowPlaying?.session.started == started,
+                  case .success(let reply) = result else { return }
             self.apply(reply)
         }
     }

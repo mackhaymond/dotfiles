@@ -301,7 +301,7 @@ struct ControlBar: View {
         let armed = tv != nil && model.powerArmed == tv?.id
         HStack(spacing: 2) {
             ForEach(Remote.allCases) { remote in
-                RemoteButton(remote: remote, lit: model.flash == remote, armed: remote == .power && armed,
+                RemoteButton(remote: remote, lit: model.flash == remote, armed: remote == .power && armed, hides: model.hides,
                              label: remote == .power ? (armed ? "Confirm" : on ? "Turn off" : "Turn on") : remote.label,
                              tint: remote == .power && on ? Color.live : nil,
                              tip: remote == .power ? (on ? "Turn off the TV: press twice (⌘⌫)" : "Turn on the TV")
@@ -323,6 +323,8 @@ struct RemoteButton: View {
     let remote: Remote
     let lit: Bool
     var armed = false
+    /// The window's hide count: a hide while held ends the hold (no mouse-up comes).
+    var hides = 0
     let label: String
     let tint: Color?
     let tip: String
@@ -360,6 +362,7 @@ struct RemoteButton: View {
             }
             .onEnded { _ in stop() })
         .onDisappear { stop() }
+        .onChange(of: hides) { _, _ in stop() }
         .help(tip)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)

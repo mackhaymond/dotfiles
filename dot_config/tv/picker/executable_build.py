@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent
@@ -40,6 +41,11 @@ RECORD = STATE / "picker-build.json"
 FAILED = STATE / "picker-build-failed.json"
 SWIFTC_FLAGS = ["-O", "-wmo"]
 UNKNOWN = "unknown"  # `security` couldn't say which identities there are.
+# The app writes BUSY ("<pid> <epoch>") while a launch is out; a restart then would
+# cut a preset's key sequence short. RESTART asks it to restart itself once idle.
+RUNSTATE = Path.home() / ".local/state/tv"
+BUSY = RUNSTATE / "picker.busy"
+RESTART = RUNSTATE / "picker.restart"
 
 
 class BuildError(Exception):
@@ -155,9 +161,33 @@ def swap_in(bundle):
             shutil.rmtree(backup, ignore_errors=True)
 
 
-def restart_resident():
+def launch_in_flight():
+    """True while the app reports a launch out: its pid alive, the mark under 3 minutes."""
+    try:
+        pid, stamp = BUSY.read_text().split()[:2]
+        if time.time() - int(stamp) > 180:
+            return False
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def restart_resident(wait=10):
     """The resident copy still runs the old binary: have launchd restart it, or (a copy
-    opened by hand, no agent loaded) stop it so the next open starts the new one."""
+    opened by hand, no agent loaded) stop it so the next open starts the new one. Not
+    in the middle of a launch: wait a little, else leave RESTART for the app, which
+    restarts itself (exit non-zero; launchd's KeepAlive starts the new binary) the
+    next time it hides with nothing out."""
+    deadline = time.monotonic() + wait
+    while launch_in_flight() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if launch_in_flight():
+        RUNSTATE.mkdir(parents=True, exist_ok=True)
+        RESTART.touch()
+        print("TV Picker: a launch is in progress; the new build takes over when it is done.", file=sys.stderr)
+        return
+    RESTART.unlink(missing_ok=True)
     target = f"gui/{os.getuid()}/{AGENT}"
     try:
         loaded = subprocess.run(["/bin/launchctl", "print", target], capture_output=True,
