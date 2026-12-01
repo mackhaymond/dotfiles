@@ -1,4 +1,4 @@
-// What both windows share: the login URL gate, the look, and the pipe to seasnet-vpn.
+// What both windows share: the login and IdP URL gates, the look, and the pipe to seasnet-vpn.
 import Cocoa
 import SwiftUI
 
@@ -25,6 +25,33 @@ enum Contract {
               let url = URLComponents(string: raw), url.scheme?.lowercased() == "https",
               isGateway(url.host?.lowercased() ?? ""), url.percentEncodedPath == loginPath,
               url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return false }
+        return true
+    }
+
+    /// UCLA's IdP, where the gateway sends a login with its SAML request.
+    static let idpHost = "shb.ais.ucla.edu"
+    static let idpPath = "/shibboleth-idp/profile/SAML2/Redirect/SSO"
+    static let idpQuery: Set<String> = ["SAMLRequest", "RelayState", "SigAlg", "Signature"]
+
+    /// A navigation to the IdP's SSO endpoint, well formed or not.
+    static func isIdP(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.host?.lowercased() == idpHost && url.path == idpPath
+    }
+
+    /// Same gate as seasnet-vpn's idp_url_ok: the gateway's SAML request to the IdP and
+    /// nothing else. The card signs over it and vlt opens it, so it is held to one shape.
+    static func acceptsIdP(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.utf8.count <= 4096,
+              raw.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 }), !raw.contains("#"),
+              let url = URLComponents(string: raw), url.scheme == "https", url.host == idpHost,
+              url.port == nil, url.user == nil, url.password == nil, url.percentEncodedPath == idpPath,
+              let items = url.percentEncodedQueryItems else { return false }
+        let names = items.map(\.name)
+        // SAMLRequest, not empty; RelayState, SigAlg and Signature at most once each, and
+        // may be empty. vlt holds it to the same.
+        guard Set(names).count == names.count, Set(names).isSubset(of: idpQuery),
+              items.allSatisfy({ $0.value != nil }),
+              items.first(where: { $0.name == "SAMLRequest" })?.value?.isEmpty == false else { return false }
         return true
     }
 }

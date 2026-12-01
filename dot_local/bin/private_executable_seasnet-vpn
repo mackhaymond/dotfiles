@@ -16,8 +16,6 @@ sessions are paused before the disconnect, and also when Mutagen finds the
 tunnel gone, so Mutagen never retries in a loop. The next start resumes exactly
 the sessions this helper paused.
 """
-import base64
-import binascii
 import fcntl
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
@@ -38,7 +36,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 HOME = Path.home()
 STATE = Path(os.environ.get("SEASNET_VPN_STATE") or HOME / ".local/state/seasnet-vpn")
@@ -56,15 +54,22 @@ VLT = str(HOME / ".local/bin/vlt")
 # UCLA spreads VPN logins over numbered gateways (v2, v5, v6 … seen): an attempt's
 # gateway is the host of its own login URL.
 GATEWAY, LOGIN_PATH = re.compile(r"v[1-9][0-9]?\.ssl\.vpn\.ucla\.edu"), "/+CSCOE+/saml/sp/login"
-RETURN_HOST = "ssl.vpn.ucla.edu"  # The closing page may also be on the common host.
 CALLBACK_PORT = 29786  # openconnect's external-browser listener, on ::1 only.
+# Where the gateway sends a login: UCLA's IdP, with its SAML request. The hidden web
+# window stops there; the card signs that URL and vlt signs in at it.
+IDP_HOST, IDP_PATH = "shb.ais.ucla.edu", "/shibboleth-idp/profile/SAML2/Redirect/SSO"
+IDP_QUERY = {"SAMLRequest", "RelayState", "SigAlg", "Signature"}
+# vlt's answer: the IdP's signed-in form, for the gateway's ACS.
+ACS_PREFIX, FORM_FIELDS, FIELD_MAX = "/+CSCOE+/", ("SAMLResponse", "RelayState"), 256 * 1024
+VLT_OUTPUT_MAX = 1024 * 1024  # Room for both fields at their limit.
 SIGNIN_SOURCE = HOME / ".config/seasnet-vpn/signin"
 SIGNIN_APP = HOME / ".local/share/seasnet-vpn/UCLA VPN Sign-In.app"
 SIGNIN_NAME = "UCLA VPN Sign-In"
 SIGNIN_BUNDLE = "co.mackhaymond.seasnet-vpn-signin"
 APPROVE_KEY = HOME / ".local/share/seasnet-vpn/approve-key.json"
 SIGNIN_CANCELLED, SIGNIN_READY_SECONDS = 1, 15
-CHALLENGE_TIMEOUT, VLT_LOGIN_TIMEOUT, CALLBACK_TIMEOUT = 12, 100, 10
+CHALLENGE_TIMEOUT, VLT_LOGIN_TIMEOUT = 12, 100
+IDP_SECONDS = 15  # How long a touch waits for the hidden window to reach the IdP.
 SIGN_SECONDS, PROCEED_SECONDS = 10, 5
 CHALLENGE_MARGIN = 20  # Seconds a challenge must still have when it is signed.
 MUTAGEN = "/opt/homebrew/bin/mutagen"
@@ -880,9 +885,10 @@ class SignInTrace:
     attempts. Only these fields in these shapes get in, so no query, token or page text
     can, whatever the window says."""
     FIELDS = {
-        "ms": r"\d{1,7}", "kind": "load|nav|redirect|response|loaded|failed|answer|lost",
+        "ms": r"\d{1,7}", "kind": "load|nav|redirect|response|loaded|failed|answer|lost|idp|noidp|post|show",
         "verdict": "allow|callback|finished|handoff|block|closed", "method": "GET|POST|other", "frame": "main|sub|new",
-        "by": "link|form|history|reload|other|server", "status": r"-?\d{1,5}|none", "lost": "refused|silent|closed|gone|unknown",
+        "by": "link|form|history|reload|other|server", "status": r"-?\d{1,5}|none",
+        "lost": "refused|silent|closed|gone|unknown|blocked|failed",
         "origin": r"(?:https?|about|other)://(?:none|other|duo|localhost|127\.0\.0\.1|(?:[a-z0-9-]{1,30}\.){0,5}ucla\.edu)(?::29786|:other)?",
         "path": r"other|/|/api/sso|/\+CSCOE\+/(?:saml/sp/(?:login|acs)|saml_ac_login\.html|message\.html|logon\.html|portal\.html|blank\.html)"
                 r"|/\+webvpn\+/index\.html|/shibboleth-idp/profile/SAML2/(?:Redirect|POST)/SSO"
@@ -921,6 +927,13 @@ class SignInWindow:
         self.wanted, self.events, self.buffer = wanted, [], b""
         self.card = not arguments
         self.trace = None if self.card else SignInTrace()
+        # Windows read along with this one: the hidden web window, beside the card.
+        self.companions = []
+        # The last event of each kind, kept: the web window's idp, noidp, lost …
+        self.seen = {}
+        self.dead = False
+        # The card's: vlt may have taken the IdP URL to UCLA, which would refuse it again.
+        self.idp_used = False
         self.process = subprocess.Popen([str(binary), *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL)
 
@@ -929,31 +942,56 @@ class SignInWindow:
             self.process.stdin.write(json.dumps(message).encode() + b"\n")
             self.process.stdin.flush()  # And left open: EOF would close the window.
         except OSError:
+            self.dead = True
             raise WindowClosed
 
+    def read(self):
+        """Take in what the window said. False when it has closed its end."""
+        data = os.read(self.process.stdout.fileno(), 4096)
+        if not data:
+            self.dead = True
+            return False
+        *lines, self.buffer = (self.buffer + data).split(b"\n")
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") == "trace":
+                if self.trace:
+                    self.trace.add(event)
+                continue
+            if not self.card and event.get("event") == "idp":
+                # Checked here, so nothing downstream ever sees another shape.
+                ok = idp_url_ok(event.get("url"))
+                log_event("sign-in: the hidden window reached UCLA's IdP" if ok
+                          else "sign-in: refused the hidden window's IdP URL")
+                event = event if ok else {"event": "noidp"}
+            elif not self.card and event.get("event") == "noidp":
+                log_event("sign-in: the hidden window did not reach UCLA's IdP")
+            self.events.append(event)
+            if isinstance(event.get("event"), str):
+                self.seen[event["event"]] = event
+            if self.card and event.get("event") == "web":
+                raise UseWeb(event.get("why"))
+        return True
+
     def pump(self, *others, timeout=0.2):
-        """Collect the window's events for a moment; the others that are readable."""
+        """Collect this window's events, and its companions', for a moment; the
+        others that are readable. A companion that closes is only marked dead."""
         if not self.wanted():
             raise NotWanted
-        ready = select.select([self.process.stdout, *others], [], [], timeout)[0]
-        if self.process.stdout in ready:
-            data = os.read(self.process.stdout.fileno(), 4096)
-            if not data:
-                raise WindowClosed
-            *lines, self.buffer = (self.buffer + data).split(b"\n")
-            for line in lines:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict) and event.get("event") == "trace":
-                    if self.trace:
-                        self.trace.add(event)
-                elif isinstance(event, dict):
-                    self.events.append(event)
-                    if self.card and event.get("event") == "web":
-                        raise UseWeb(event.get("why"))
-        return [other for other in ready if other is not self.process.stdout]
+        companions = [window for window in self.companions if not window.dead]
+        mine = {window.process.stdout: window for window in companions}
+        ready = select.select([self.process.stdout, *mine, *others], [], [], timeout)[0]
+        for stream in ready:
+            if stream in mine:
+                mine[stream].read()
+        if self.process.stdout in ready and not self.read():
+            raise WindowClosed
+        return [other for other in ready if other is not self.process.stdout and other not in mine]
 
     def next(self, *names, timeout=None):
         """The next event with one of these names; None after the timeout."""
@@ -1012,7 +1050,7 @@ def vlt(window, *args, payload=None, timeout):
             for stream in window.pump(*streams):
                 data = os.read(stream.fileno(), 65536)
                 output[stream] += data
-                if not data or len(output[stream]) > 262144:
+                if not data or len(output[stream]) > VLT_OUTPUT_MAX:
                     streams.remove(stream)
         # Closed streams do not promise an exit; keep to the same deadline.
         while call.poll() is None:
@@ -1051,56 +1089,63 @@ def vpn_challenge(window):
     return challenge, asked + lifetime
 
 
-# vlt's own rule (src/vpn/policy.ts), so neither side accepts what the other refuses.
-CALLBACK = re.compile(r"/api/sso/((?:[A-Za-z0-9+/=]|%[0-9A-Fa-f]{2})+)"
-                      r"\?return=((?:[A-Za-z0-9._~:/?=+,;@!*()-]|%[0-9A-Fa-f]{2}){1,1024})")
+def query_items(query):
+    """name=value pairs of a query as written, or None when any part isn't one."""
+    items = []
+    for part in query.split("&"):
+        name, equals, value = part.partition("=")
+        if not name or not equals:
+            return None
+        items.append((name, value))
+    return items
 
 
-def callback_ok(callback, gateway):
-    """Exactly what openconnect accepts: /api/sso/<base64>?return=<closing page>, the
-    page being an https one on this attempt's gateway or ssl.vpn.ucla.edu. It is never opened."""
-    if not isinstance(gateway, str) or not GATEWAY.fullmatch(gateway):
-        return False
-    match = CALLBACK.fullmatch(callback) if isinstance(callback, str) and len(callback) <= 4000 else None
-    if not match:
+def idp_url_ok(url):
+    """Same gate as the windows' Contract.acceptsIdP: the gateway's SAML request to UCLA's
+    IdP, the URL the card signs and vlt signs in at, and nothing else."""
+    if not isinstance(url, str) or not url or len(url) > 4096 or not all(32 < ord(c) < 127 for c in url) or "#" in url:
         return False
     try:
-        token, page = (unquote(part, errors="strict") for part in match.groups())
-        back = urlsplit(page)
-        return (len(base64.b64decode(token, validate=True)) >= 16
-                and page.startswith("https://") and all(32 < ord(c) != 127 and c not in "\\#" for c in page)
-                and back.hostname in (gateway, RETURN_HOST) and "@" not in back.netloc
-                and back.netloc.lower() in (back.hostname, f"{back.hostname}:", f"{back.hostname}:443"))
-    except (ValueError, binascii.Error):
+        parts = urlsplit(url)
+    except ValueError:
         return False
+    items = query_items(parts.query)
+    if (parts.scheme != "https" or parts.netloc != IDP_HOST or parts.path != IDP_PATH or items is None):
+        return False
+    # SAMLRequest, not empty; RelayState, SigAlg and Signature at most once each, and may
+    # be empty. vlt holds it to the same.
+    names = [name for name, _ in items]
+    return len(set(names)) == len(names) and set(names) <= IDP_QUERY and bool(dict(items).get("SAMLRequest"))
 
 
-def deliver_callback(callback):
-    """The one GET openconnect waits for, redirects not followed. 'gone': nobody was
-    listening, nothing was sent. 'refused': openconnect said no. 'unknown': it may have it."""
-    request = f"GET {callback} HTTP/1.1\r\nHost: localhost:{CALLBACK_PORT}\r\nConnection: close\r\n\r\n"
+def gateway_path_ok(path):
+    """A path under /+CSCOE+/ with no dot segment, however it is spelled."""
+    segments = path.split("/")
+    return (path.startswith(ACS_PREFIX) and len(path) > len(ACS_PREFIX) and "\\" not in path
+            and "%2e" not in path.lower() and not any(segment in (".", "..") for segment in segments))
+
+
+def form_ok(answer, gateway):
+    """vlt's answer is the IdP's signed-in form, and only for this attempt's gateway:
+    {"action": https://<gateway>/+CSCOE+/…, "fields": {"SAMLResponse", "RelayState"?}}.
+    vlt pins the exact ACS path and query (its owner configures them), so this checks only
+    what the Mac must: the host, and a path on the gateway's own pages. The hidden
+    window posts it, so nothing else may get through."""
+    if not isinstance(answer, dict) or not isinstance(gateway, str) or not GATEWAY.fullmatch(gateway):
+        return False
+    action, fields = answer.get("action"), answer.get("fields")
+    if (not isinstance(action, str) or len(action) > 4096 or not all(32 < ord(c) < 127 for c in action)
+            or "#" in action):
+        return False
     try:
-        listener = socket.create_connection(("::1", CALLBACK_PORT), timeout=CALLBACK_TIMEOUT)
-    except OSError:
-        return "gone"
-    answer = b""
-    with listener:
-        try:
-            listener.sendall(request.encode())
-            while b"\r\n" not in answer and len(answer) < 4096:
-                data = listener.recv(4096)
-                if not data:
-                    break
-                answer += data
-        except OSError:
-            pass
-    if not answer.startswith(b"HTTP/1.") or b"\r\n" not in answer:
-        return "unknown"
-    status = re.match(rb"HTTP/1\.[01] (\d{3})\b", answer)
-    if not status:
-        return "unknown"
-    log_event(f"openconnect answered {int(status[1])}")
-    return "ok" if status[1] in (b"302", b"200") else "refused"
+        parts = urlsplit(action)
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.netloc != gateway or not gateway_path_ok(parts.path):
+        return False
+    return (isinstance(fields, dict) and set(fields) <= set(FORM_FIELDS) and "SAMLResponse" in fields
+            and all(isinstance(value, str) and len(value.encode()) <= FIELD_MAX for value in fields.values())
+            and bool(fields["SAMLResponse"]))
 
 
 def callback_listeners():
@@ -1135,6 +1180,7 @@ HAND_OVER = {
     "key": ("The approval key no longer works", f"fingerprints changed or it is damaged; make a new one: {REPLACE_KEY}"),
     "keyfile": ("The approval key file isn’t private", "it must be a regular file of yours with mode 600"),
     "refused": ("The approval key refused the touch", ""),
+    "noidp": ("UCLA’s sign-in page couldn’t be prepared for Touch ID", ""),
     "vlt_unreachable": ("vlt couldn’t be reached", ""),
     "transport_error": ("vlt couldn’t be reached", ""),
     "unavailable": ("vlt is unavailable", ""),
@@ -1155,7 +1201,18 @@ HAND_OVER = {
     "vpn_action_required": ("UCLA needs you to sign in yourself", "then clear it with vlt vpn reset"),
     "vpn_signature_invalid": ("vlt doesn’t know this Mac’s key", "enroll the one seasnet-vpn approve-key --show prints"),
     "vpn_url_denied": ("vlt refused this sign-in", ""),
+    "vpn_form_unrecognized": ("vlt’s answer wasn’t a sign-in for this VPN server", ""),
+    # From a vlt that still finished at the gateway; this one never asks for that.
     "vpn_callback_unrecognized": ("vlt didn’t recognize UCLA’s answer", ""),
+}
+# A posted form that went nowhere (the hidden window's "lost"). It was this login's one
+# use at the gateway, so there is no retry and no web window: start over.
+HANDOFF_LOST = {
+    "refused": ("The VPN refused the sign-in", "It answered UCLA’s result with an error. Run the command again to start fresh."),
+    "silent": ("UCLA’s VPN server went quiet", "It took the sign-in but never sent a result. Run the command again to start fresh."),
+    "closed": ("UCLA finished without a result", "Its closing page sent nothing to the VPN. Run the command again to start fresh."),
+    "gone": ("The VPN stopped waiting", "Start it again from the terminal."),
+    None: ("The sign-in didn’t reach the VPN", "UCLA signed you in, but the VPN server didn’t take it. Run the command again to start fresh."),
 }
 # Not for the web window by itself, but always with it as a button. Retry is only for
 # what another touch can fix: a UCLA login that has started has used its URL up.
@@ -1168,6 +1225,24 @@ PROBLEMS = {
 }
 # vlt's client_error details with a reason of their own; the rest stay client_error.
 CLIENT_DETAILS = ("keychain_unreadable", "credentials_invalid", "credentials_missing", "access_blocked")
+# What vlt's login answers before it contacts UCLA, so the IdP URL it was given is still
+# unused. Anything else (a form, vpn_login_failed, a lost or late answer, a code this
+# version doesn't know) may have taken it to the IdP, whose replay check would then
+# refuse it in the web window.
+VLT_BEFORE_UCLA = {
+    "vpn_action_required", "vpn_rate_limited", "vpn_not_configured", "vpn_challenge_invalid", "vpn_signature_invalid",
+    "vpn_url_denied", "vpn_policy_changed", "unauthorized", "forbidden", "not_found", "credentials_invalid",
+    "credentials_missing", "access_blocked", "keychain_unreadable", "vpn_private_state_unavailable", "bad_request",
+    "too_large", "unsupported_media_type",
+}
+
+
+def before_ucla(result):
+    """Whether this answer to `vlt vpn login` came before vlt contacted UCLA."""
+    code = result.get("code") if isinstance(result, dict) else None
+    if code == "client_error" and result.get("detail") in CLIENT_DETAILS:
+        code = result["detail"]
+    return code in VLT_BEFORE_UCLA
 RATE_WAIT_MAX = 120  # Longer than this, and the login itself runs out first.
 
 
@@ -1192,9 +1267,10 @@ def show_problem(window, failure):
     window.tell(**message)
 
 
-def signed_login(window, url, challenge, approval):
+def signed_login(window, idp, challenge, approval):
     """vlt's answer to this approval, or None when the window has moved on from it.
-    A challenge that ran out is replaced once."""
+    `idp` is the IdP URL the hidden window stopped at: what is signed, and where vlt
+    signs in. A challenge that ran out is replaced once."""
     for attempt in range(2):
         if isinstance(challenge, dict):
             return challenge
@@ -1202,7 +1278,7 @@ def signed_login(window, url, challenge, approval):
             challenge = vpn_challenge(window)
             if isinstance(challenge, dict):
                 return challenge
-        window.tell(do="sign", challenge=challenge[0], n=approval)
+        window.tell(do="sign", challenge=challenge[0], n=approval, url=idp)
         # "unsigned" means the card already shows why, with a retry.
         until = time.monotonic() + SIGN_SECONDS
         while True:
@@ -1224,9 +1300,14 @@ def signed_login(window, url, challenge, approval):
         # Hanging up does not stop vlt, so a cancel from here on has more to say.
         sent = STATE / "login-sent"
         write_text_atomic(sent, os.environ.get("SEASNET_VPN_LOGIN_ATTEMPT", "") + "\n")
+        # Used from the moment it leaves, should this call never come back (a closed card,
+        # a crash); unused again only if vlt says it stopped before UCLA.
+        used_before, window.idp_used = window.idp_used, True
         result = vlt(window, "login", "--input-stdin", timeout=VLT_LOGIN_TIMEOUT,
-                     payload={"url": url, "challenge": challenge[0], "signature": signature})
+                     payload={"url": idp, "challenge": challenge[0], "signature": signature})
         sent.unlink(missing_ok=True)
+        if before_ucla(result):
+            window.idp_used = used_before
         # "unavailable" here is a 5xx after the request left: vlt may still finish.
         if (result.get("code") in ("vlt_unreachable", "transport_error", "unavailable")
                 or result.get("code") == "client_error" and result.get("detail") in ("invalid_response", "other", None)):
@@ -1239,42 +1320,81 @@ def signed_login(window, url, challenge, approval):
     return result
 
 
-def approve_and_login(window, url):
-    """Until the callback is delivered. Each pass is one Touch ID approval."""
+def await_idp(card, helper):
+    """The IdP URL the hidden web window stopped at, waiting a little for it; None when
+    there is none to be had (no window, it died, it went elsewhere, or too slow)."""
+    deadline = time.monotonic() + IDP_SECONDS
+    while True:
+        # Gone first: a window that stopped at the IdP and then died has nobody to post
+        # vlt's form, so no login is sent for it.
+        if helper is None or helper.dead or helper.process.poll() is not None or "noidp" in helper.seen:
+            return None
+        if "idp" in helper.seen:
+            return helper.seen["idp"]["url"]
+        if time.monotonic() >= deadline:
+            return None
+        card.pump()
+
+
+def post_form(card, helper, form):
+    """Hand vlt's form to the hidden window, which posts it to the gateway and carries
+    the gateway's answer to openconnect. 'delivered', 'unknown', or why it was lost."""
+    try:
+        helper.tell(do="post", action=form["action"], fields=form["fields"])
+    except WindowClosed:
+        return None
+    log_event("sign-in: vlt's form went to the hidden window")
+    while True:
+        for name in ("delivered", "unknown", "lost"):
+            if name in helper.seen:
+                return helper.seen[name].get("lost") if name == "lost" else name
+        if helper.dead:
+            # Its exit says whether it delivered, should the last line have gone missing.
+            return "delivered" if helper.process.poll() == 0 else None
+        card.pump()
+
+
+def approve_and_login(card, helper, url):
+    """Until the hidden window has delivered the result. Each pass is one Touch ID approval.
+    The gateway sees only this Mac: the hidden window opened its login, and posts vlt's
+    answer back to it. vlt sees only the IdP."""
+    gateway = urlsplit(url).hostname
     # Asked for while the window waits, so a vlt that cannot help is known early
     # and a quick touch signs at once. One that ages out is replaced before use.
-    challenge = vpn_challenge(window)
+    challenge = vpn_challenge(card)
     if isinstance(challenge, dict) and challenge.get("code") != "vpn_challenge_invalid":
-        show_problem(window, challenge)
+        show_problem(card, challenge)
         challenge = None
     while True:
-        approval = window.next("approved").get("n")
-        result = signed_login(window, url, challenge or vpn_challenge(window), approval)
+        approval = card.next("approved").get("n")
+        idp = await_idp(card, helper)
+        if idp is None:
+            raise UseWeb("noidp")
+        result = signed_login(card, idp, challenge or vpn_challenge(card), approval)
         challenge = None
         if result is None:
             continue
         if "code" in result:
-            show_problem(window, result)
+            show_problem(card, result)
             continue
-        if not callback_ok(result.get("callback"), urlsplit(url).hostname):
-            show_problem(window, {"code": "vpn_callback_unrecognized"})
+        if not form_ok(result, gateway):
+            show_problem(card, {"code": "vpn_form_unrecognized"})
             continue
-        window.pump(timeout=0)  # A cancel that came with vlt's answer wins.
-        delivered = deliver_callback(result["callback"])
-        if delivered == "ok":
+        card.pump(timeout=0)  # A cancel that came with vlt's answer wins.
+        outcome = post_form(card, helper, result)
+        known = ("delivered", "unknown", "refused", "silent", "closed", "gone", "blocked", "failed")
+        log_event(f"sign-in: the hidden window's hand-off: {outcome if outcome in known else 'lost'}")
+        if outcome == "delivered":
             try:
-                window.tell(do="done")
+                card.tell(do="done")
             except WindowClosed:
                 pass  # Closed in the same moment; openconnect has its answer.
             return
-        log_event(f"openconnect's listener: {delivered}")
-        if delivered == "unknown":
+        if outcome == "unknown":
             raise ResultUnknown
-        if delivered == "gone":
-            window.tell(do="problem", title="The VPN stopped waiting", detail="Start it again from the terminal.",
-                        retry=False, web=False)
-        else:
-            show_problem(window, {"code": "vpn_callback_unrecognized"})
+        # Not again, and not in the web window: the login was used up at the gateway.
+        title, detail = HANDOFF_LOST.get(outcome) or HANDOFF_LOST[None]
+        card.tell(do="problem", title=title, detail=detail, retry=False, web=False)
 
 
 def notify(text):
@@ -1297,7 +1417,7 @@ def run_signin(url, attempt, asker):
     except (OSError, subprocess.SubprocessError) as error:
         log_event(f"building the sign-in window failed: {type(error).__name__}")
         raise UseZen from None
-    card = None
+    card = helper = None
     try:
         why = "nokey"
         if APPROVE_KEY.exists():
@@ -1305,8 +1425,13 @@ def run_signin(url, attempt, asker):
             try:
                 card = SignInWindow(binary, wanted)
                 card.tell(url=url, key=str(APPROVE_KEY), **asker)
+                # Beside the card, unseen: the web window opens the gateway's login
+                # from this Mac and stops at the IdP, for the card to sign.
+                helper = start_helper(binary, url, wanted)
+                if helper is not None:
+                    card.companions.append(helper)
                 if card.next("ready", timeout=SIGNIN_READY_SECONDS) is not None:
-                    approve_and_login(card, url)
+                    approve_and_login(card, helper, url)
                     return "done"
                 log_event("approval card did not open in time")
             except UseWeb as hand_over:
@@ -1326,18 +1451,37 @@ def run_signin(url, attempt, asker):
             elif card is not None and card.close() == SIGNIN_CANCELLED:
                 return "cancelled"
         log_event(f"web sign-in: {why}")
-        return web_login(binary, url, why, card, wanted)
+        return web_login(binary, url, why, card, wanted, helper)
     except NotWanted:
         return "stale"
     except Cancelled:
         return "cancelled"
     finally:
-        if card is not None:
-            card.close()
+        for window in (card, helper):
+            if window is not None:
+                window.close()
 
 
-def web_login(binary, url, why, card, wanted):
-    """UCLA's own pages, in a process that has neither the approval key nor vlt."""
+def start_helper(binary, url, wanted):
+    """The web window, hidden, opening the gateway's login and stopping at the IdP.
+    None when it can't start; the card then hands over by itself."""
+    try:
+        helper = SignInWindow(binary, wanted, "--web")
+    except OSError as error:
+        log_event(f"the hidden web window failed: {type(error).__name__}")
+        return None
+    try:
+        helper.tell(url=url, capture=True)
+    except WindowClosed:
+        helper.close()
+        return None
+    return helper
+
+
+def web_login(binary, url, why, card, wanted, helper=None):
+    """UCLA's own pages, in a process that has neither the approval key nor vlt: the
+    hidden window of the Touch ID path when it is still there (on from the IdP it
+    stopped at, unless vlt has used that), or a new one from the gateway's login."""
     reason, more = HAND_OVER[why]
 
     def still_wanted():
@@ -1352,13 +1496,19 @@ def web_login(binary, url, why, card, wanted):
             raise Cancelled
         raise UseZen from None
 
+    if helper is not None and not helper.dead and helper.process.poll() is None:
+        window = helper
+        window.wanted = still_wanted
+        log_event("web sign-in: in the hidden window")
+    else:
+        try:
+            window = SignInWindow(binary, still_wanted, "--web")
+        except OSError as error:
+            use_zen(f"web sign-in failed: {type(error).__name__}")
     try:
-        window = SignInWindow(binary, still_wanted, "--web")
-    except OSError as error:
-        use_zen(f"web sign-in failed: {type(error).__name__}")
-    try:
-        window.tell(url=url, reason=f"{reason}, so sign in here." if reason else "")
-        if window.next("prepared", timeout=SIGNIN_READY_SECONDS) is None:
+        if window is not helper:
+            window.tell(url=url, capture=False)
+        if "prepared" not in window.seen and window.next("prepared", timeout=SIGNIN_READY_SECONDS) is None:
             use_zen("web sign-in did not open in time")
         # The card goes first: once it is gone it can't be cancelled any more, so a
         # cancelled hand-over never shows the web window.
@@ -1366,7 +1516,12 @@ def web_login(binary, url, why, card, wanted):
             raise Cancelled
         if reason:
             notify(f"{reason}{f' ({more})' if more else ''}; sign in in the window.")
-        window.tell(do="show")
+        # On from the IdP URL only while vlt never took it to UCLA; else the gateway's login
+        # again, in the same window with its cookies, for a fresh SAML request.
+        from_idp = card is None or not card.idp_used
+        if window is helper and "idp" in helper.seen:
+            log_event("web sign-in: " + ("from UCLA's IdP" if from_idp else "from the VPN login again; vlt used the IdP request"))
+        window.tell(do="show", reason=f"{reason}, so sign in here." if reason else "", from_idp=from_idp)
         if window.next("ready", timeout=SIGNIN_READY_SECONDS) is None:
             use_zen("web sign-in did not open in time")
         if window.next("delivered", "unknown")["event"] == "unknown":

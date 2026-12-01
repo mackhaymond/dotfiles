@@ -1,6 +1,7 @@
 // The approval card: who is asking, Touch ID in the window itself, and the Secure
 // Enclave signature vlt checks. It runs in a process of its own, which never
-// creates a web view; seasnet-vpn starts the web window separately, without the key.
+// creates a web view; seasnet-vpn starts the web window separately, without the key,
+// and hands this card only the IdP URL that window stopped at, to sign.
 //
 // The enclave enforces the approval, not this window: the key is made with
 // [.privateKeyUsage, .biometryCurrentSet], so without a matching fingerprint it
@@ -14,12 +15,14 @@ import SwiftUI
 // MARK: - What gets signed
 
 extension Contract {
-    /// The exact bytes vlt verifies: a purpose, its one-time challenge, this URL.
+    /// The exact bytes vlt verifies: a purpose, its one-time challenge, and the IdP URL
+    /// (with the gateway's SAML request) that vlt is to sign in at. v1, over the
+    /// gateway's login URL, is retired: vlt no longer touches the gateway.
     static func message(challenge: String, url: String) -> Data? {
         guard challenge.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
-              !challenge.contains("\n") else { return nil }
+              !challenge.contains("\n"), acceptsIdP(url) else { return nil }
         let digest = SHA256.hash(data: Data(url.utf8)).map { String(format: "%02x", $0) }.joined()
-        return Data("vlt-vpn-login-v1\n\(challenge)\n\(digest)".utf8)
+        return Data("vlt-vpn-login-v2\n\(challenge)\n\(digest)".utf8)
     }
 }
 
@@ -604,9 +607,11 @@ final class ApprovalController: NSObject, NSWindowDelegate {
         switch command["do"] as? String {
         case "sign":
             // One touch covers one login: its challenge, and one replacement if that expired.
+            // What is signed is the IdP URL the hidden web window stopped at, for this
+            // attempt's login; the card itself never loads it.
             guard approved, signatures < 2, let approver, command["n"] as? String == String(generation),
-                  let challenge = command["challenge"] as? String,
-                  let message = Contract.message(challenge: challenge, url: url) else {
+                  let challenge = command["challenge"] as? String, let idp = command["url"] as? String,
+                  let message = Contract.message(challenge: challenge, url: idp) else {
                 emit(["event": "unsigned"])
                 if approved, command["n"] as? String == String(generation) {
                     fail(Problem(title: "The sign-in couldn’t be signed", detail: "Nothing was sent. Touch again to retry."))

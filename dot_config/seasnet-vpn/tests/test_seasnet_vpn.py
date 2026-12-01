@@ -2,6 +2,7 @@
 import contextlib
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -84,16 +85,22 @@ class LifecycleTests(unittest.TestCase):
 
     LOGIN = "https://v2.ssl.vpn.ucla.edu/+CSCOE+/saml/sp/login?tgname=x&acsamlcap=v2"
     CHALLENGE = {"challenge": "A" * 42 + "_", "expires_in": 60}
-    CALLBACK = ("/api/sso/AAEAAQBbMFkwEwYHKoZIzj0CAQYI%2BA%3D%3D"
-                "?return=https%3A%2F%2Fv2.ssl.vpn.ucla.edu%2F%2BCSCOE%2B%2Fsaml_ac_login.html")
+    IDP = ("https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO"
+           "?SAMLRequest=fZJBb4MwDIX%2FCsodQkJL&RelayState=ss%3Amem%3Aabc")
+    SAML = "PHNhbWxwOlJlc3BvbnNlIFNFQ1JFVEFTU0VSVElPTg=="
+    FORM = {"action": "https://v2.ssl.vpn.ucla.edu/+CSCOE+/saml/sp/acs?tgname=x",
+            "fields": {"SAMLResponse": SAML, "RelayState": "ss:mem:abc"}}
 
     # A stand-in for the sign-in window, speaking its protocol from a list of steps.
+    # "auto" is the hidden web window that goes along: at the IdP, then delivers after a
+    # post or a show, whichever it is told.
     WINDOW = r"""#!PYTHON
 import json, os, sys, time
 D = os.path.dirname(sys.argv[0])
 W = "-web" if "--web" in sys.argv else ""
 json.dump(sys.argv[1:], open(D + "/argv" + W, "w")); open(D + "/pid" + W, "w").write(str(os.getpid()))
 said = open(D + "/told" + W, "a")
+IDP = open(D + "/idp-url").read()
 def emit(**e): print(json.dumps(e), flush=True)
 def listen():
     line = sys.stdin.readline()
@@ -108,13 +115,24 @@ for n, step in enumerate(json.load(open(D + "/steps" + W))):
     elif isinstance(step, (int, float)): time.sleep(step)
     elif step == "cancel": sys.exit(1)
     elif step == "prepared": emit(event="prepared")
-    elif step == "show": assert listen() == {"do": "show"}; open(D + "/shown", "w")
+    elif step == "show": assert listen()["do"] == "show"; open(D + "/shown", "w")
+    elif step == "post": assert listen()["do"] == "post"
+    elif step == "idp": emit(event="idp", url=IDP)
+    elif step == "noidp": emit(event="noidp")
+    elif isinstance(step, str) and step.startswith("idp:"): emit(event="idp", url=step[4:])
+    elif isinstance(step, str) and step.startswith("lost:"): emit(event="lost", lost=step[5:]); hang()
+    elif step == "auto":
+        emit(event="idp", url=IDP)
+        told = listen()
+        if told["do"] == "show": open(D + "/shown", "w"); emit(event="ready")
+        emit(event="delivered"); sys.exit(0)
     elif isinstance(step, dict): emit(**step)
     elif step == "unknown": emit(event="unknown"); hang()
     elif step == "late": time.sleep(1); emit(event="signed", challenge="A" * 42 + "_", signature="S" * 86); hang()
     elif step == "deliver": emit(event="delivered"); sys.exit(0)
     elif isinstance(step, str) and step.startswith("web:"): emit(event="web", why=step[4:]); hang()
     elif step == "crash": os.kill(os.getpid(), 11)
+    elif step == "crash-once" and not os.path.exists(D + "/crashed"): open(D + "/crashed", "w"); os.kill(os.getpid(), 11)
     elif step == "hang": hang()
     elif step == "problem": listen()
     elif step in ("approve", "refuse", "mute"):
@@ -146,18 +164,22 @@ if answer == "old": sys.stderr.write('vlt: unknown command "vpn"\n'); sys.exit(2
 sys.exit(1 if "code" in answer else 0)
 """
 
-    def signin(self, steps, answers=(), url=LOGIN, before=None, listener="302 Found", key=True, web=("deliver",), proceeds=False, **constants):
-        """browser_login against a stand-in window, vlt and openconnect."""
+    def signin(self, steps, answers=(), url=LOGIN, before=None, listener="302 Found", key=True, web=("auto",), proceeds=False,
+               idp=IDP, **constants):
+        """browser_login against a stand-in card, web window, vlt and openconnect."""
         for name, text in (("window", self.WINDOW), ("vlt", self.VLT)):
             (self.state / name).write_text(text.replace("PYTHON", sys.executable))
             (self.state / name).chmod(0o700)
-        for name in ("told", "told-web", "vlt-calls", "pid", "pid-web", "shown", "login-notice"):
+        for name in ("told", "told-web", "vlt-calls", "pid", "pid-web", "shown", "login-notice", "crashed"):
             (self.state / name).unlink(missing_ok=True)
+        (self.state / "idp-url").write_text(idp)
         (self.state / "steps").write_text(json.dumps(["ready", *steps] if steps and steps[0] != "silent" else steps[1:]))
-        (self.state / "steps-web").write_text(json.dumps(["prepared", "show", "ready", *web] if web and web[0] != "silent" else web[1:]))
+        (self.state / "steps-web").write_text(json.dumps(["prepared", *web] if web and web[0] != "silent" else web[1:]))
         (self.state / "answers").write_text(json.dumps(list(answers)))
         if key:
             (self.state / "approve-key.json").write_text("{}")
+        else:
+            (self.state / "approve-key.json").unlink(missing_ok=True)
         vpn.write_json(self.state / "login-attempt.json",
                        {"id": "a", "pid": os.getpid(), "asker": {"command": "ssh seasnet", "by": "", "agent": False}})
         self.received = []
@@ -234,58 +256,134 @@ sys.exit(1 if "code" in answer else 0)
         line, = self.notice()
         self.assertIn("could not run, so UCLA login opened in Zen", line)
 
-    def assert_web(self, run, words):
-        """The web window took over: told only the URL and why, and no Zen."""
+    def assert_web(self, run, words, hidden=True, from_idp=None):
+        """The web window took over: told only the login URL, then to show itself and why,
+        and no Zen. `hidden`: the Touch ID path's own hidden window, already at the IdP.
+        `from_idp`: whether it may go on from that IdP URL (vlt never sent it to UCLA)."""
         told, show = self.told_web
-        self.assertEqual(show, {"do": "show"})
-        self.assertEqual(set(told), {"url", "reason"})
-        self.assertEqual(told["url"], self.LOGIN)
+        self.assertEqual(set(show), {"do", "reason", "from_idp"})
+        self.assertEqual(show["do"], "show")
+        if from_idp is not None:
+            self.assertIs(show["from_idp"], from_idp)
+        self.assertEqual(told, {"url": self.LOGIN, "capture": hidden})
         self.assertEqual(json.loads((self.state / "argv-web").read_text()), ["--web"])
+        self.assertTrue((self.state / "shown").exists())
         run.assert_not_called()
         lines = self.notice()
         if words:
-            self.assertIn(words, told["reason"])
-            self.assertLessEqual(len(told["reason"]), 90)
+            self.assertIn(words, show["reason"])
+            self.assertLessEqual(len(show["reason"]), 90)
             self.assertEqual(len(lines), 1)
             self.assertIn(words, lines[0])
         else:
-            self.assertEqual((told["reason"], lines), ("", []))
+            self.assertEqual((show["reason"], lines), ("", []))
         return lines
 
-    def test_approved_login_is_delivered_once(self):
-        code, run = self.signin(["approve"], [self.CHALLENGE, {"callback": self.CALLBACK}])
+    def posted(self):
+        return [told for told in self.told_web if told.get("do") == "post"]
+
+    def test_approved_login_goes_through_the_hidden_window(self):
+        code, run = self.signin(["approve"], [self.CHALLENGE, self.FORM])
         self.assertEqual(code, 0)
-        self.assertEqual([r.split("\r\n")[0] for r in self.received], [f"GET {self.CALLBACK} HTTP/1.1"])
+        self.assertEqual(self.received, [])  # openconnect's GET is the hidden window's to send.
         self.assertEqual([call[0] for call in self.calls], [["vpn", "challenge"], ["vpn", "login", "--input-stdin"]])
-        self.assertEqual(json.loads(self.calls[1][1]), {"url": self.LOGIN, "challenge": self.CHALLENGE["challenge"],
+        # vlt is given the IdP URL the hidden window stopped at, never the gateway's login.
+        self.assertEqual(json.loads(self.calls[1][1]), {"url": self.IDP, "challenge": self.CHALLENGE["challenge"],
                                                         "signature": "S" * 86})
         self.assertEqual(self.told[0], {"url": self.LOGIN, "key": str(self.state / "approve-key.json"),
                                         "command": "ssh seasnet", "by": "", "agent": False})
-        self.assertEqual([told["do"] for told in self.told[1:]], ["sign", "done"])
+        sign, done = self.told[1:]
+        self.assertEqual(sign, {"do": "sign", "challenge": self.CHALLENGE["challenge"], "n": "1", "url": self.IDP})
+        self.assertEqual(done, {"do": "done"})
+        # The web window: started hidden with the login URL, then handed vlt's form as is.
+        self.assertEqual(self.told_web, [{"url": self.LOGIN, "capture": True}, {"do": "post", **self.FORM}])
+        self.assertFalse((self.state / "shown").exists())
         self.assertEqual(json.loads((self.state / "argv").read_text()), [])  # No URL on a command line.
+        self.assertEqual(json.loads((self.state / "argv-web").read_text()), ["--web"])
         run.assert_not_called()
         self.assertFalse(vpn.login_cancelled())
         self.assertFalse(self.alive())
-        for name in ("events.log", "login-request.json", "login-attempt.json"):  # Nor in logs or state.
+        for name in ("events.log", "login-request.json", "login-attempt.json", "signin-trace.log"):  # Nor in logs or state.
             text = (self.state / name).read_text()
-            for secret in ("saml", "/api/sso", self.CHALLENGE["challenge"], "SSSS"):
+            for secret in ("saml", "/api/sso", "shibboleth", "tgname", self.SAML[:12], "ss:mem", self.CHALLENGE["challenge"], "SSSS"):
                 self.assertNotIn(secret, text)
+
+    def test_a_touch_waits_briefly_for_the_idp(self):
+        # Reached a moment after the touch: signed then. Never reached: the web window.
+        code, _ = self.signin([0.2, "approve"], [self.CHALLENGE, self.FORM], web=(1, "idp", "post", "deliver"))
+        self.assertEqual(code, 0)
+        self.assertEqual([told["url"] for told in self.told if told.get("do") == "sign"], [self.IDP])
+        for web, constants in ((("noidp", "show", "ready", "deliver"), {}), (("show", "ready", "deliver"), {"IDP_SECONDS": 0.5}),
+                               ((f"idp:{self.IDP}&evil=1", "show", "ready", "deliver"), {}),
+                               ((f"idp:{self.LOGIN}", "show", "ready", "deliver"), {})):
+            with self.subTest(web=web):
+                code, run = self.signin(["approve"], [self.CHALLENGE], web=web, **constants)
+                self.assertEqual(code, 0)
+                self.assert_web(run, "prepared for Touch ID", from_idp=True)
+                self.assertEqual([call[0] for call in self.calls], [["vpn", "challenge"]])  # Nothing for vlt to sign in at.
+                self.assertFalse([told for told in self.told if told.get("do") == "sign"])
+                self.assertFalse(self.alive())
+
+    def test_a_hidden_window_that_died_after_the_idp_gets_no_login(self):
+        # It reached the IdP, then died: nobody could post vlt's form, so vlt is not asked,
+        # and a new web window starts from the VPN login.
+        code, run = self.signin([0.8, "approve"], [self.CHALLENGE, self.FORM], web=("idp", "crash-once", "show", "ready", "deliver"))
+        self.assertEqual(code, 0)
+        self.assertEqual([call[0] for call in self.calls], [["vpn", "challenge"]])
+        self.assertFalse([told for told in self.told if told.get("do") == "sign"])
+        hidden, fresh, show = self.told_web
+        self.assertEqual((hidden, fresh), ({"url": self.LOGIN, "capture": True}, {"url": self.LOGIN, "capture": False}))
+        self.assertEqual(show["do"], "show")
+        self.assertIn("prepared for Touch ID", show["reason"])
+        self.assertTrue((self.state / "shown").exists())
+        run.assert_not_called()
+        self.assertFalse(self.alive())
+
+    def test_a_card_lost_during_vlts_login_never_reuses_the_idp_url(self):
+        # vlt may have taken the IdP URL to UCLA before the card went: the web window
+        # starts from the VPN login, not from that URL.
+        real = vpn.vlt
+
+        def vlt(window, *args, **kw):
+            if args[0] == "login":
+                self.later(0.8, lambda: os.kill(int((self.state / "pid").read_text()), signal.SIGKILL))
+            return real(window, *args, **kw)
+        with patch.object(vpn, "vlt", side_effect=vlt):
+            code, run = self.signin(["approve"], [self.CHALLENGE, "hang"], web=("idp", "show", "ready", "deliver"))
+        self.assertEqual(code, 0)
+        self.assert_web(run, "couldn’t run", from_idp=False)
+        self.assertEqual(len([call for call in self.calls if call[0][1] == "login"]), 1)
+        self.assertFalse(self.alive())
+
+    def test_a_hidden_window_that_cannot_start(self):
+        real = subprocess.Popen
+
+        def popen(args, *rest, **kw):
+            if "--web" in args and not popen.failed:
+                popen.failed = True
+                raise OSError("cannot start")
+            return real(args, *rest, **kw)
+        popen.failed = False
+        with patch.object(vpn.subprocess, "Popen", side_effect=popen):
+            code, run = self.signin(["approve"], [self.CHALLENGE], web=("show", "ready", "deliver"))
+        self.assertEqual(code, 0)
+        self.assert_web(run, "prepared for Touch ID", hidden=False)  # A new web window, from the login.
 
     def test_stale_challenge_is_replaced_before_signing(self):
         code, _ = self.signin(["approve"], [{**self.CHALLENGE, "expires_in": 1}, {"challenge": "B" * 43, "expires_in": 60},
-                                            {"callback": self.CALLBACK}])
+                                            self.FORM])
         self.assertEqual(code, 0)
         self.assertEqual([told["challenge"] for told in self.told if told.get("do") == "sign"], ["B" * 43])
 
     def test_expired_challenge_is_replaced_once(self):
         expired = {"code": "vpn_challenge_invalid"}
         code, _ = self.signin(["approve"], [self.CHALLENGE, dict(expired), {"challenge": "B" * 43, "expires_in": 60},
-                                            {"callback": self.CALLBACK}])
+                                            self.FORM])
         self.assertEqual(code, 0)
         self.assertEqual([told["challenge"][0] for told in self.told if told.get("do") == "sign"], ["A", "B"])
         # Twice in a row is an error, and the retry is a new approval.
         code, _ = self.signin(["approve", "approve"], [
-            self.CHALLENGE, dict(expired), self.CHALLENGE, dict(expired), self.CHALLENGE, {"callback": self.CALLBACK}])
+            self.CHALLENGE, dict(expired), self.CHALLENGE, dict(expired), self.CHALLENGE, self.FORM])
         self.assertEqual(code, 0)
         self.assertEqual([p["title"] for p in self.problems()], ["The approval expired"])
         self.assertEqual(len({told["n"] for told in self.told if told.get("do") == "sign"}), 2)
@@ -307,7 +405,8 @@ sys.exit(1 if "code" in answer else 0)
                     self.assertEqual(result, 1)  # Cancelled from the problem.
                     self.assertTrue(vpn.login_cancelled())
                     run.assert_not_called()
-                    self.assertEqual((self.received, self.told_web), ([], []))
+                    self.assertEqual((self.received, self.posted()), ([], []))
+                    self.assertFalse((self.state / "shown").exists())
                     self.assertEqual(len([call for call in self.calls if call[0][1] == "login"]), 1)  # Never sent twice.
                     problem, = self.problems()
                     self.assertEqual((problem["retry"], problem["web"]), (retry, True))
@@ -344,7 +443,8 @@ sys.exit(1 if "code" in answer else 0)
     def test_error_codes_that_hand_over(self):
         for code, words in {"vpn_not_configured": "no VPN login", "vpn_action_required": "sign in yourself",
                             "vpn_signature_invalid": "know this Mac", "vpn_url_denied": "refused",
-                            "vpn_callback_unrecognized": "recognize", "bad_request": "refused the request",
+                            "vpn_callback_unrecognized": "recognize", "vpn_form_unrecognized": "wasn’t a sign-in",
+                            "bad_request": "refused the request",
                             "too_large": "refused the request", "unsupported_media_type": "refused the request", "unauthorized": "grant",
                             "forbidden": "grant", "not_found": "no VPN login", "unavailable": "unavailable",
                             "vpn_private_state_unavailable": "UCLA login"}.items():
@@ -354,7 +454,9 @@ sys.exit(1 if "code" in answer else 0)
                 with self.subTest(code=code, answers=len(answers)):
                     result, run = self.signin(["approve"], answers)
                     self.assertEqual(result, 0)
-                    lines = self.assert_web(run, words)
+                    # vlt's refusals before it contacts UCLA leave the IdP URL unused.
+                    used = len(answers) == 2 and code in ("vpn_callback_unrecognized", "vpn_form_unrecognized")
+                    lines = self.assert_web(run, words, from_idp=not used)
                     self.assertEqual("approve-key --show" in lines[0], code == "vpn_signature_invalid")
                     self.assertEqual("vlt vpn reset" in lines[0], code == "vpn_action_required")
                     self.assertEqual((self.received, self.problems()), ([], []))
@@ -365,7 +467,8 @@ sys.exit(1 if "code" in answer else 0)
                 with self.subTest(detail=detail, answers=len(answers)):
                     result, run = self.signin(["approve"], [*answers, {"code": "client_error", "detail": detail}])
                     self.assertEqual(result, 0)
-                    self.assert_web(run, words)
+                    used = bool(answers) and detail in ("invalid_input", "invalid_arguments")
+                    self.assert_web(run, words, from_idp=not used)
         for detail in ("invalid_response", "other"):  # Nothing was signed yet, so nothing is lost.
             result, run = self.signin(["approve"], [{"code": "client_error", "detail": detail}])
             self.assertEqual(result, 0)
@@ -374,14 +477,48 @@ sys.exit(1 if "code" in answer else 0)
         self.assertEqual(code, 0)
         self.assert_web(run, "be reached")
 
+    def test_the_web_window_goes_on_from_the_idp_only_while_vlt_never_used_it(self):
+        """Shibboleth refuses a SAML request it has seen, so once vlt may have taken the IdP
+        URL to UCLA, the window starts again from the VPN login (fresh request, same Mac)."""
+        expired = {"code": "vpn_challenge_invalid"}
+        # Answers vlt gives before contacting UCLA, then "Sign in here instead".
+        for answers in ([self.CHALLENGE, {"code": "vpn_rate_limited", "retry_after_s": 300}], [self.CHALLENGE, {"code": "vpn_policy_changed"}],
+                        [self.CHALLENGE, dict(expired), self.CHALLENGE, dict(expired)],
+                        [self.CHALLENGE, {"code": "vpn_rate_limited"}], [{"code": "vpn_rate_limited"}]):
+            with self.subTest(answers=answers[1:]):
+                code, run = self.signin(["approve", "web:chosen"], answers)
+                self.assertEqual(code, 0)
+                self.assert_web(run, "", from_idp=True)
+        code, run = self.signin(["approve"], [self.CHALLENGE, {"code": "client_error", "detail": "credentials_missing"}])
+        self.assert_web(run, "no VPN credentials", from_idp=True)  # Handed over by itself, before UCLA.
+        # Answers after which UCLA may have the request: failed, lost, late, unknown, or a
+        # form that wasn't one.
+        for answers, constants in (([self.CHALLENGE, {"code": "vpn_login_failed"}], {}), ([self.CHALLENGE, "no-json"], {}),
+                                   ([self.CHALLENGE, {"code": "transport_error"}], {}), ([self.CHALLENGE, {"code": "unavailable"}], {}),
+                                   ([self.CHALLENGE, {"code": "client_error", "detail": "other"}], {}),
+                                   ([self.CHALLENGE, "hang"], {"VLT_LOGIN_TIMEOUT": 0.5}),
+                                   ([self.CHALLENGE, {"code": "vpn_new_code"}], {}),
+                                   ([self.CHALLENGE, dict(expired), self.CHALLENGE, {"code": "vpn_login_failed"}], {})):
+            with self.subTest(answers=answers[1:]):
+                code, run = self.signin(["approve", "web:chosen"], answers, **constants)
+                self.assertEqual(code, 0)
+                self.assert_web(run, "", from_idp=False)
+        code, run = self.signin(["approve"], [self.CHALLENGE, {"ok": True}])  # Not a form: handed over by itself.
+        self.assert_web(run, "wasn’t a sign-in", from_idp=False)
+        # A new window, with nothing captured, is told the same; it has only the login URL.
+        code, run = self.signin(["approve"], key=False)
+        self.assert_web(run, "No Touch ID approval key", hidden=False, from_idp=True)
+        self.assertNotIn("SAMLRequest", (self.state / "events.log").read_text())
+
     def test_retry_after_a_rate_limit_is_a_new_approval(self):
         code, _ = self.signin(["approve", "approve"], [self.CHALLENGE, {"code": "vpn_rate_limited", "retry_after_s": 1},
-                                                       self.CHALLENGE, {"callback": self.CALLBACK}])
+                                                       self.CHALLENGE, self.FORM])
         self.assertEqual(code, 0)
         self.assertEqual(len({told["n"] for told in self.told if told.get("do") == "sign"}), 2)
+        self.assertEqual(len(self.posted()), 1)
 
     def test_a_signature_that_never_comes_is_a_problem_not_a_hang(self):
-        code, run = self.signin(["mute", "approve"], [self.CHALLENGE, self.CHALLENGE, {"callback": self.CALLBACK}], SIGN_SECONDS=0.5, LOGIN_TIMEOUT=5)
+        code, run = self.signin(["mute", "approve"], [self.CHALLENGE, self.CHALLENGE, self.FORM], SIGN_SECONDS=0.5, LOGIN_TIMEOUT=5)
         self.assertEqual(code, 0)
         problem, = self.problems()
         self.assertIn("didn’t answer", problem["title"])
@@ -391,9 +528,9 @@ sys.exit(1 if "code" in answer else 0)
         self.assertEqual([call for call in self.calls if call[0][1] == "login"], [])
 
     def test_refused_signature_waits_for_the_next_approval(self):
-        code, _ = self.signin(["refuse", "approve"], [self.CHALLENGE, self.CHALLENGE, {"callback": self.CALLBACK}])
+        code, _ = self.signin(["refuse", "approve"], [self.CHALLENGE, self.CHALLENGE, self.FORM])
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.received), 1)
+        self.assertEqual(len(self.posted()), 1)
 
     def test_vlt_that_cannot_help_hands_over(self):
         for answers, words, constants in ((["old"], "no VPN login", {}), (["garbage"], "be reached", {}),
@@ -410,7 +547,7 @@ sys.exit(1 if "code" in answer else 0)
     def test_no_key_goes_straight_to_the_web_window(self):
         code, run = self.signin(["approve"], key=False)
         self.assertEqual(code, 0)
-        line, = self.assert_web(run, "No Touch ID approval key")
+        line, = self.assert_web(run, "No Touch ID approval key", hidden=False)
         self.assertIn("approve-key --create", line)
         self.assertEqual((self.told, self.calls), ([], []))  # No card, no vlt.
 
@@ -422,7 +559,7 @@ sys.exit(1 if "code" in answer else 0)
                 with self.subTest(why=why, answers=answers):
                     code, run = self.signin([0.1, f"web:{why}"], answers)
                     self.assertEqual(code, 0)
-                    self.assert_web(run, words)
+                    self.assert_web(run, words, from_idp=True)  # vlt never had it.
                     self.assertFalse(self.alive())
                     self.assertFalse([told for told in self.told if told.get("do") == "sign"])
 
@@ -439,7 +576,7 @@ sys.exit(1 if "code" in answer else 0)
 
     def test_cancel_during_the_hand_over_always_wins(self):
         # However the web window then fares: ready, slow, never ready, or dead.
-        for web in (("deliver",), ("silent", 0.8, "prepared", "show", "ready", "deliver"), ("silent", 30), ("silent",), ("crash",)):
+        for web in (("show", "ready", "deliver"), ("silent", 0.8, "prepared", "show", "ready", "deliver"), ("silent", 30), ("silent",), ("crash",)):
             with self.subTest(web=web):
                 began = time.monotonic()
                 code, run = self.signin(["problem", "cancel"], [{"code": "vpn_action_required"}], web=web, SIGNIN_READY_SECONDS=2)
@@ -466,7 +603,7 @@ sys.exit(1 if "code" in answer else 0)
         run.assert_not_called()
 
     def test_cancel_in_the_web_window(self):
-        code, run = self.signin(["web:touchid"], [self.CHALLENGE], web=("cancel",))
+        code, run = self.signin(["web:touchid"], [self.CHALLENGE], web=("show", "cancel"))
         self.assertEqual(code, 1)
         self.assertTrue(vpn.login_cancelled())
         run.assert_not_called()
@@ -484,7 +621,7 @@ sys.exit(1 if "code" in answer else 0)
         self.WINDOW = self.WINDOW.replace('if step == "ready": emit(event="ready")', """if step == "ready":
         emit(event="ready")
         if W: emit(event="approved", n="1"); emit(event="signed", challenge="A" * 43, signature="S" * 86); emit(event="web", why="chosen")""")
-        code, run = self.signin(["web:key"], [self.CHALLENGE], web=("deliver",))
+        code, run = self.signin(["web:key"], [self.CHALLENGE], web=("show", "ready", "deliver"))
         self.assertEqual(code, 0)
         self.assert_web(run, "no longer works")
         self.assertFalse(vpn.login_cancelled())
@@ -518,10 +655,10 @@ sys.exit(1 if "code" in answer else 0)
         self.assertFalse(self.alive())
         run.assert_not_called()
 
-    def test_nothing_is_delivered_after_the_attempt_ended(self):
-        with patch.object(vpn, "callback_ok", side_effect=lambda c, g: (self.state / "login-attempt.json").unlink() or True):
-            code, run = self.signin(["approve"], [self.CHALLENGE, {"callback": self.CALLBACK}])
-        self.assertEqual((code, self.received), (1, []))
+    def test_nothing_is_posted_after_the_attempt_ended(self):
+        with patch.object(vpn, "form_ok", side_effect=lambda f, g: (self.state / "login-attempt.json").unlink() or True):
+            code, run = self.signin(["approve"], [self.CHALLENGE, self.FORM])
+        self.assertEqual((code, self.posted()), (1, []))
         run.assert_not_called()
 
     def test_a_card_that_cannot_run_gives_way_to_the_web_window(self):
@@ -541,19 +678,28 @@ sys.exit(1 if "code" in answer else 0)
                     self.assert_zen(run)
                     self.assertFalse(self.alive())
 
-    def test_openconnect_that_stopped_listening(self):
-        code, run = self.signin(["approve", "cancel"], [self.CHALLENGE, {"callback": self.CALLBACK}], listener=None)
-        self.assertEqual(code, 1)
-        problem, = self.problems()
-        self.assertEqual((problem["title"], problem["retry"], problem["web"]), ("The VPN stopped waiting", False, False))
-        code, run = self.signin(["approve"], [self.CHALLENGE, {"callback": self.CALLBACK}], listener="404 Not Found")
-        self.assertEqual(code, 0)
-        self.assert_web(run, "recognize")
-        self.assertIn("openconnect answered 404", (self.state / "events.log").read_text())
+    def test_a_posted_form_that_goes_nowhere_is_not_tried_again(self):
+        # The login was used up at the gateway: no retry, no web window, start over.
+        for lost, title in (("gone", "The VPN stopped waiting"), ("refused", "The VPN refused the sign-in"),
+                            ("silent", "went quiet"), ("closed", "without a result"), ("blocked", "didn’t reach the VPN"),
+                            ("failed", "didn’t reach the VPN"), ("SECRET\nweird", "didn’t reach the VPN"), ("crash", "didn’t reach the VPN")):
+            with self.subTest(lost=lost):
+                web = ("idp", "post", "crash") if lost == "crash" else ("idp", "post", f"lost:{lost}")
+                code, run = self.signin(["approve", "cancel"], [self.CHALLENGE, self.FORM], web=web)
+                self.assertEqual(code, 1)  # Closed from the problem.
+                problem, = self.problems()
+                self.assertIn(title, problem["title"])
+                self.assertEqual((problem["retry"], problem["web"]), (False, False))
+                self.assertEqual(len(self.posted()), 1)
+                self.assertEqual(len([call for call in self.calls if call[0][1] == "login"]), 1)
+                self.assertFalse((self.state / "shown").exists())
+                run.assert_not_called()
+                self.assertNotIn("SECRET", (self.state / "events.log").read_text())
+                self.assertFalse(self.alive())
 
     def test_unanswered_delivery_is_unknown_not_gone(self):
-        for steps, answers, web in ((["approve"], [self.CHALLENGE, {"callback": self.CALLBACK}], ("deliver",)),
-                                    (["web:key"], [self.CHALLENGE], ("unknown",))):
+        for steps, answers, web in ((["approve"], [self.CHALLENGE, self.FORM], ("idp", "post", "unknown")),
+                                    (["web:key"], [self.CHALLENGE], ("show", "ready", "unknown"))):
             with self.subTest(steps=steps):
                 # openconnect moved on: the login stands, whatever its answer was.
                 with patch.object(vpn, "callback_listeners", return_value=[]):
@@ -571,7 +717,7 @@ sys.exit(1 if "code" in answer else 0)
                 self.assertIn("unknown whether", line)
                 self.assertEqual(self.problems(), [])
                 if steps == ["approve"]:
-                    self.assertEqual((len(self.received), self.told_web), (1, []))
+                    self.assertEqual((len(self.posted()), (self.state / "shown").exists()), (1, False))
                 self.assertFalse(self.alive())
 
     def test_trace_keeps_the_chain_and_nothing_private(self):
@@ -582,7 +728,7 @@ sys.exit(1 if "code" in answer else 0)
                   "by": ["SECRET"], "verdict": "handoff\nSECRET"}
         lost = {"event": "trace", "kind": "lost", "ms": "9", "lost": "refused", "status": "404"}
         for attempt in range(5):
-            code, _ = self.signin(["web:key"], [self.CHALLENGE], web=(good, {"event": "trace", **secret}, sneaky, lost, "deliver"))
+            code, _ = self.signin(["web:key"], [self.CHALLENGE], web=(good, {"event": "trace", **secret}, sneaky, lost, "show", "ready", "deliver"))
             self.assertEqual(code, 0)
         trace = self.state / "signin-trace.log"
         self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
@@ -592,12 +738,16 @@ sys.exit(1 if "code" in answer else 0)
         self.assertEqual(text.count("ms=1234 kind=nav verdict=handoff method=POST frame=main by=form "
                                     "origin=https://v2.ssl.vpn.ucla.edu path=/+CSCOE+/saml/sp/acs\n"), 3)
         self.assertIn("web sign-in lost: status=404 lost=refused", (self.state / "events.log").read_text())
-        code, _ = self.signin(["web:key"], [self.CHALLENGE], web=(*[good] * 320, "deliver"))
+        code, _ = self.signin(["web:key"], [self.CHALLENGE], web=(*[good] * 320, "show", "ready", "deliver"))
         self.assertLess(len(trace.read_text().split("== ")[-1].splitlines()), 305)
-        # The card has nothing to trace.
-        before = trace.read_text()
-        self.signin([good, "approve"], [self.CHALLENGE, {"callback": self.CALLBACK}])
-        self.assertEqual(trace.read_text(), before)
+        # The card has nothing to trace; the hidden window's own steps go in.
+        idp = {"event": "trace", "kind": "idp", "ms": "40", "origin": "https://shb.ais.ucla.edu",
+               "path": "/shibboleth-idp/profile/SAML2/Redirect/SSO"}
+        post = {"event": "trace", "kind": "post", "ms": "50", "origin": "https://v2.ssl.vpn.ucla.edu", "path": "/+CSCOE+/saml/sp/acs"}
+        self.signin([good, "approve"], [self.CHALLENGE, self.FORM], web=(idp, "idp", post, "post", "deliver"))
+        self.assertEqual(trace.read_text().split("== ")[-1].splitlines()[1:],
+                         ["ms=40 kind=idp origin=https://shb.ais.ucla.edu path=/shibboleth-idp/profile/SAML2/Redirect/SSO",
+                          "ms=50 kind=post origin=https://v2.ssl.vpn.ucla.edu path=/+CSCOE+/saml/sp/acs"])
         # Every path the window may name is one the trace accepts.
         swift = (source.parents[2] / "dot_config/seasnet-vpn/signin/Web.swift")
         swift = swift if swift.exists() else Path.home() / ".config/seasnet-vpn/signin/Web.swift"
@@ -625,8 +775,8 @@ sys.exit(1 if "code" in answer else 0)
                 window.process.returncode = vpn.SIGNIN_CANCELLED
             return result
         with patch.object(vpn, "vlt", side_effect=vlt):
-            code, run = self.signin(["approve"], [self.CHALLENGE, {"callback": self.CALLBACK}])
-        self.assertEqual((code, self.received), (1, []))
+            code, run = self.signin(["approve"], [self.CHALLENGE, self.FORM])
+        self.assertEqual((code, self.posted()), (1, []))
         self.assertTrue(vpn.login_cancelled())
         run.assert_not_called()
 
@@ -639,7 +789,7 @@ sys.exit(1 if "code" in answer else 0)
                 self.later(0.8, lambda: os.kill(int((self.state / "pid").read_text()), signal.SIGKILL))
             return real(window, *args, **kw)
         with patch.object(vpn, "vlt", side_effect=vlt):
-            self.signin(["approve"], [self.CHALLENGE, "hang"], web=("cancel",))
+            self.signin(["approve"], [self.CHALLENGE, "hang"], web=("idp", "show", "cancel"))
         self.assertEqual(sent.read_text(), "a\n")  # Not settled: vlt may still be at it.
         for attempt, said in (("other", 0), ("a", 1), ("a", 0)):
             errors = io.StringIO()
@@ -647,7 +797,7 @@ sys.exit(1 if "code" in answer else 0)
                 vpn.abandon_login(attempt, None)
             self.assertEqual(errors.getvalue().count("may still finish at UCLA"), said)
         # An answered login is settled.
-        self.signin(["approve"], [self.CHALLENGE, {"callback": self.CALLBACK}])
+        self.signin(["approve"], [self.CHALLENGE, self.FORM])
         self.assertFalse(sent.exists())
 
     def test_only_the_first_signal_interrupts(self):
@@ -708,55 +858,100 @@ sys.exit(1 if "code" in answer else 0)
                      "v6.ssl.vpn.ucla.edu.evil.com", "v6.ds.ssl.vpn.ucla.edu", "x.v6.ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu.",
                      "ssl.vpn.ucla.edu", "v6-ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu:444", "a@v6.ssl.vpn.ucla.edu"):
             self.assertFalse(vpn.login_url_ok(login.format(host)), host)
-        token = "QUFB" * 8
-        for back, gateway, ok in (("v6.ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", True), ("ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", True),
+        acs = "https://{}/+CSCOE+/saml/sp/acs?tgname=x"
+        for host, gateway, ok in (("v6.ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", True), ("ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", False),
                                   ("v5.ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", False), ("v2.ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", False),
                                   ("v6.ds.ssl.vpn.ucla.edu", "v6.ssl.vpn.ucla.edu", False),
                                   ("v6.ssl.vpn.ucla.edu", "v6.ds.ssl.vpn.ucla.edu", False), ("v6.ssl.vpn.ucla.edu", None, False),
                                   ("ssl.vpn.ucla.edu", "ssl.vpn.ucla.edu", False)):
-            with self.subTest(back=back, gateway=gateway):
-                self.assertEqual(vpn.callback_ok(f"/api/sso/{token}?return=https%3A%2F%2F{back}%2Fx", gateway), ok)
-        # End to end on v6: its own return page is delivered; another gateway's is not.
+            with self.subTest(host=host, gateway=gateway):
+                self.assertEqual(vpn.form_ok({**self.FORM, "action": acs.format(host)}, gateway), ok)
+        # End to end on v6: a form for its own ACS is posted; another gateway's is not.
         v6 = login.format("v6.ssl.vpn.ucla.edu")
-        good = f"/api/sso/{token}?return=https%3A%2F%2Fv6.ssl.vpn.ucla.edu%2F%2BCSCOE%2B%2Fsaml_ac_login.html"
-        code, _ = self.signin(["approve"], [self.CHALLENGE, {"callback": good}], url=v6)
-        self.assertEqual((code, len(self.received)), (0, 1))
-        self.assertEqual(json.loads(self.calls[1][1])["url"], v6)
-        code, run = self.signin(["approve"], [self.CHALLENGE, {"callback": good.replace("v6.", "v5.")}], url=v6)
-        self.assertEqual((code, self.received), (0, []))
+        good = {**self.FORM, "action": acs.format("v6.ssl.vpn.ucla.edu")}
+        code, _ = self.signin(["approve"], [self.CHALLENGE, good], url=v6)
+        self.assertEqual((code, self.posted()), (0, [{"do": "post", **good}]))
+        self.assertEqual(self.told_web[0], {"url": v6, "capture": True})
+        self.assertEqual(json.loads(self.calls[1][1])["url"], self.IDP)
+        code, run = self.signin(["approve"], [self.CHALLENGE, {**good, "action": acs.format("v5.ssl.vpn.ucla.edu")}], url=v6)
+        self.assertEqual((code, self.posted()), (0, []))
         run.assert_not_called()
         self.assertEqual(self.told_web[0]["url"], v6)  # Our window takes over, on the same gateway.
-        self.assertIn("recognize", self.told_web[0]["reason"])
+        self.assertIn("wasn’t a sign-in", self.told_web[1]["reason"])
 
-    def test_callback_validation(self):
-        self.assertTrue(vpn.callback_ok(self.CALLBACK, "v2.ssl.vpn.ucla.edu"))
-        for host in ("ssl.vpn.ucla.edu", "v2.ssl.vpn.ucla.edu:443", "v2.ssl.vpn.ucla.edu:"):
-            self.assertTrue(vpn.callback_ok("/api/sso/" + "QUFB" * 8 + f"?return=https://{host}/x?y=z", "v2.ssl.vpn.ucla.edu"))
-        self.assertTrue(vpn.callback_ok("/api/sso/" + "QUFB" * 8 + "?return=https://v2.ssl.vpn.ucla.edu/+CSCOE+/x.html", "v2.ssl.vpn.ucla.edu"))
-        token, page = "QUFB" * 8, "https%3A%2F%2Fv2.ssl.vpn.ucla.edu%2Fx"
-        for bad in (None, 5, "", "/api/sso/", f"/api/sso/{token}", f"/api/sso/?return={page}", f"/other/{token}?return={page}",
-                    f"http://localhost:29786/api/sso/{token}?return={page}", f"/api/sso/{token}?return=",
-                    f"/api/sso/{token}?x=1&return={page}", f"/api/sso/{token}?return={page}&x=1", f"/api/sso/{token}?return={page}#f",
-                    f"/api/sso/!!!?return={page}", f"/api/sso/QUFB?return={page}", f"/api/sso/{token[:-1]}?return={page}",
-                    f"/api/sso/{token}?return=http%3A%2F%2Fv2.ssl.vpn.ucla.edu%2F", f"/api/sso/{token}?return=https%3A%2F%2Fevil.com%2F",
-                    f"/api/sso/{token}?return=https%3A%2F%2Fv2.ssl.vpn.ucla.edu.evil.com%2F",
-                    f"/api/sso/{token}?return=https%3A%2F%2Fevilvpn.ucla.edu%2F", f"/api/sso/{token}?return=https%3A%2F%2Fvpn.ucla.edu%2F",
-                    f"/api/sso/{token}?return=https%3A%2F%2Fwww.cisco.com%2F", f"/api/sso/{token}?return=https%3A%2F%2Fv3.ssl.vpn.ucla.edu%2F",
-                    f"/api/sso/{token}?return={page}%23f", f"/api/sso/{token}?return={page}%23", f"/api/sso/{token}?return={page}%5c",
-                    f"/api/sso/{token}?return={page}%7f", f"/api/sso/{token}?return={page}%20", f"/api/sso/{token}?return={page}%00",
-                    f"/api/sso/{token}?return=https%3A%2F%2Fv2.ssl.vpn.ucla.edu%3A8443%2F",
-                    f"/api/sso/{token}?return=https%3A%2F%2F%40v2.ssl.vpn.ucla.edu%2F", f"/api/sso/{token}?return=HTTPS%3A%2F%2Fv2.ssl.vpn.ucla.edu%2F",
-                    f"/api/sso/{token}?return=https%3A%2F%2Fv2.ssl.vpn.ucla.edu.%2F", f"/api/sso/{token}?return={page}%zz",
-                    f"/api/sso/{token}?return=" + "https%3A%2F%2Fv2.ssl.vpn.ucla.edu%2F" + "a" * 1100, f"/api/sso/{token}?return=https%3A%2F%2Fa%40v2.ssl.vpn.ucla.edu%2F",
-                    f"/api/sso/{token}?return={page}%0d%0aX:%20y", f"/api/sso/{token}?return={page} HTTP/1.1\r\nX: y",
-                    f"/api/sso/{token}\n?return={page}", f"/api/sso/{token}?return={page}\n", f"/api/sso/{token}?return=javascript:1",
-                    f"/api/sso/{token}/../x?return={page}", f"/api/sso/{token * 200}?return={page}", f"/api/sso/{token}?return=%ff"):
-            with self.subTest(bad=bad):
-                self.assertFalse(vpn.callback_ok(bad, "v2.ssl.vpn.ucla.edu"))
-        for bad in ("/api/sso/x", {"a": 1}, None):
-            code, run = self.signin(["approve"], [self.CHALLENGE, {"callback": bad}])
-            self.assertEqual((code, self.received), (0, []))
-            self.assert_web(run, "recognize")
+    def test_form_validation(self):
+        gateway = "v2.ssl.vpn.ucla.edu"
+        self.assertTrue(vpn.form_ok(self.FORM, gateway))
+        acs = "https://v2.ssl.vpn.ucla.edu/+CSCOE+/saml/sp/acs"
+        for fields in ({"SAMLResponse": "x"}, {"SAMLResponse": "x", "RelayState": ""}, {"SAMLResponse": "A" * vpn.FIELD_MAX}):
+            self.assertTrue(vpn.form_ok({"action": acs + "?tgname=x", "fields": fields}, gateway), fields.keys())
+        self.assertTrue(vpn.form_ok({**self.FORM, "extra": "ignored"}, gateway))  # Only the form is ever used.
+        # vlt pins the exact ACS path and query; the Mac checks the gateway and its own pages.
+        for action in (acs, acs + "?", acs + "?tgname", acs + "?tgname=", acs + "?tgname=x&y=1", acs + "?y=1",
+                       acs + "?tgname=x&tgname=y", acs + "?tgname=x&", acs + "/?tgname=x", acs + "x?tgname=x",
+                       "https://v2.ssl.vpn.ucla.edu/+CSCOE+/saml_ac_login.html", "https://v2.ssl.vpn.ucla.edu/+CSCOE+/a/b?q=%2e"):
+            with self.subTest(action=action):
+                self.assertTrue(vpn.form_ok({**self.FORM, "action": action}, gateway))
+        page = "https://v2.ssl.vpn.ucla.edu/+CSCOE+/"
+        bad_actions = [None, 5, "", acs + "?tgname=x#f", acs + "#f", acs.replace("https:", "http:"), acs.replace("v2.", "v5."),
+                       acs.replace("v2.", ""), acs.replace(".edu", ".edu.evil.com"), acs.replace(".edu", ".edu:443"),
+                       acs.replace(".edu", ".edu:8443"), acs.replace(".edu", ".edu:"), acs.replace("https://", "https://a@"),
+                       acs.replace("v2.", "V2."), "https://v2.ssl.vpn.ucla.edu/", "https://v2.ssl.vpn.ucla.edu",
+                       "https://v2.ssl.vpn.ucla.edu?x=/+CSCOE+/", page, "https://v2.ssl.vpn.ucla.edu/+webvpn+/index.html",
+                       "https://v2.ssl.vpn.ucla.edu/+CSCOE", "https://v2.ssl.vpn.ucla.edu//+CSCOE+/x", "https://shb.ais.ucla.edu/+CSCOE+/x",
+                       page + "../+webvpn+/x", page + "./x", page + "x/..", page + "x/../y", page + "x/.", page + "%2e%2e/x",
+                       page + "%2E%2E/x", page + ".%2e/x", page + "%2e/x", page + "x\\..\\y", page + "x\\y",
+                       "http://localhost:29786/api/sso/x?return=y", acs + "?tgname=x\n", acs + "?tgname=a b", acs + "?tgname=é",
+                       acs + "?tgname=" + "x" * 4096]
+        for action in bad_actions:
+            with self.subTest(action=action):
+                self.assertFalse(vpn.form_ok({**self.FORM, "action": action}, gateway))
+        for fields in (None, "SAMLResponse=x", [], {}, {"RelayState": "x"}, {"SAMLResponse": ""}, {"SAMLResponse": None},
+                       {"SAMLResponse": 5}, {"SAMLResponse": ["x"]}, {"SAMLResponse": "x", "RelayState": 5},
+                       {"SAMLResponse": "x", "extra": "y"}, {"SAMLResponse": "x", "SAMLRequest": "y"},
+                       {"SAMLResponse": "A" * (vpn.FIELD_MAX + 1)}, {"SAMLResponse": "x", "RelayState": "é" * (vpn.FIELD_MAX // 2 + 1)}):
+            with self.subTest(fields=str(fields)[:60]):
+                self.assertFalse(vpn.form_ok({**self.FORM, "fields": fields}, gateway))
+        for answer in (None, [], {"fields": self.FORM["fields"]}, {"action": self.FORM["action"]}, {"callback": "/api/sso/x"}):
+            self.assertFalse(vpn.form_ok(answer, gateway))
+        for other in (None, "", "ssl.vpn.ucla.edu", "v5.ssl.vpn.ucla.edu", "evil.com"):
+            self.assertFalse(vpn.form_ok(self.FORM, other))
+        # Whatever vlt says that isn't the form is a hand-over, and nothing is posted.
+        for answer in ({"callback": "/api/sso/x"}, {**self.FORM, "action": page + "../+webvpn+/x"},
+                       {**self.FORM, "action": "https://v2.ssl.vpn.ucla.edu/+webvpn+/x"},
+                       {**self.FORM, "fields": {"SAMLResponse": "x", "extra": "y"}}, {**self.FORM, "fields": {"RelayState": "x"}},
+                       {"action": acs + "?tgname=x"}, {"ok": True}):
+            with self.subTest(answer=answer):
+                code, run = self.signin(["approve"], [self.CHALLENGE, answer])
+                self.assertEqual((code, self.posted()), (0, []))
+                self.assert_web(run, "wasn’t a sign-in", from_idp=False)
+                self.assertNotIn("SAML", (self.state / "events.log").read_text())
+        # Another path or query on this gateway goes to the hidden window as vlt gave it.
+        other = {**self.FORM, "action": acs + "?tgname=x&other=1"}
+        code, _ = self.signin(["approve"], [self.CHALLENGE, other])
+        self.assertEqual((code, self.posted()), (0, [{"do": "post", **other}]))
+
+    def test_idp_url_validation(self):
+        self.assertTrue(vpn.idp_url_ok(self.IDP))
+        self.assertTrue(vpn.idp_url_ok(self.IDP + "&SigAlg=x&Signature=y"))
+        sso = "https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO"
+        # RelayState is optional and may be empty; so may SigAlg and Signature.
+        for good in (sso + "?SAMLRequest=abc", sso + "?SAMLRequest=abc&RelayState=", sso + "?RelayState=x&SAMLRequest=abc",
+                     sso + "?SAMLRequest=abc&SigAlg=&Signature="):
+            self.assertTrue(vpn.idp_url_ok(good), good)
+        for bad in (None, 5, "", self.LOGIN, sso, sso + "?", sso + "?SAMLRequest", sso + "?RelayState=x", sso + "?SAMLRequest=&RelayState=x",
+                    sso + "?SAMLRequest=abc&RelayState", sso + "?SAMLRequest=abc&RelayState=x&RelayState=y",
+                    sso + "?SAMLRequest=abc&RelayState=x&evil=1", sso + "?SAMLRequest=abc&RelayState=x&SigAlg",
+                    sso + "?SAMLRequest=abc&SAMLRequest=def&RelayState=x", sso + "?execution=e1s1", sso + "?SAMLRequest=abc&&RelayState=x",
+                    sso + "?SAMLRequest=abc&RelayState=x#f", sso.replace("https:", "http:") + "?SAMLRequest=abc&RelayState=x",
+                    sso.replace("shb.ais", "evil") + "?SAMLRequest=abc&RelayState=x",
+                    sso.replace(".edu", ".edu.evil.com") + "?SAMLRequest=abc&RelayState=x",
+                    sso.replace(".edu", ".edu:443") + "?SAMLRequest=abc&RelayState=x", sso.replace("https://", "https://a@") + "?SAMLRequest=abc&RelayState=x",
+                    sso.replace("shb", "SHB") + "?SAMLRequest=abc&RelayState=x", sso.replace("Redirect", "POST") + "?SAMLRequest=abc&RelayState=x",
+                    sso + "/x?SAMLRequest=abc&RelayState=x", sso + "?SAMLRequest=a bc&RelayState=x", sso + "?SAMLRequest=abc&RelayState=x\n",
+                    sso + "?SAMLRequest=" + "A" * 4096 + "&RelayState=x"):
+            with self.subTest(bad=bad if not isinstance(bad, str) else bad[:100]):
+                self.assertFalse(vpn.idp_url_ok(bad))
 
     def test_killed_start_is_not_current(self):
         child = subprocess.Popen(["/usr/bin/true"])
@@ -1270,6 +1465,8 @@ sys.exit(1 if "code" in answer else 0)
 
 @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/xcrun").exists(), "needs swiftc")
 class SignInWindowTests(unittest.TestCase):
+    IDP_DIGEST = "4f6db6a77d3fef473c9ae177f85b2cfb1ab4d8029bee0e5a62c3f58c7461ed61"
+
     def swift(self):
         here = source.parents[2] / "dot_config/seasnet-vpn/signin"
         return here if here.exists() else Path.home() / ".config/seasnet-vpn/signin"
@@ -1360,9 +1557,14 @@ class SignInWindowTests(unittest.TestCase):
             result = subprocess.run([binary, "--self-test", directory], capture_output=True, text=True, timeout=120)
             self.assertIn(result.returncode, (0, 77), result.stdout)
             skipped = result.returncode == 77
-            signed = subprocess.run([binary, "--message", "A" * 42 + "_", LifecycleTests.LOGIN], capture_output=True).stdout
-            self.assertEqual(signed, b"vlt-vpn-login-v1\n" + b"A" * 42 + b"_\n"
-                             b"366b3cc1db484f5b4842486e0e32433e3da8905784fa84c9587a2d0b0f007f7b")
+            # v2: over the IdP URL the hidden window stopped at. The digest is spelled out
+            # so vlt's side can be checked against the same bytes.
+            signed = subprocess.run([binary, "--message", "A" * 42 + "_", LifecycleTests.IDP], capture_output=True).stdout
+            self.assertEqual(hashlib.sha256(LifecycleTests.IDP.encode()).hexdigest(), self.IDP_DIGEST)
+            self.assertEqual(signed, b"vlt-vpn-login-v2\n" + b"A" * 42 + b"_\n" + self.IDP_DIGEST.encode())
+            # v1's URL, the gateway's login, is signed no more.
+            for url in (LifecycleTests.LOGIN, LifecycleTests.IDP + "&evil=1"):
+                self.assertEqual(subprocess.run([binary, "--message", "A" * 42 + "_", url], capture_output=True).stdout, b"")
             if skipped:
                 self.skipTest("SECURE ENCLAVE CHECKS NOT RUN: no usable Touch ID here. The rest passed.")
 

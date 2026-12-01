@@ -7,6 +7,9 @@ import LocalAuthentication
 import SwiftUI
 import WebKit
 
+/// The shape of the gateway's SAML request to the IdP; made up, and never opened.
+let testIdP = "https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO?SAMLRequest=fZJBb4MwDIX%2FCsodQkJL&RelayState=ss%3Amem%3Aabc"
+
 final class SoftwareApprover: Approver {
     let key = P256.Signing.PrivateKey()
     let view = NSView()
@@ -112,9 +115,36 @@ func selfTest(_ directory: String) -> Never {
         check(!Contract.accepts(raw), "refuses \(raw.debugDescription)")
     }
     let challenge = String(repeating: "A", count: 42) + "_"
+    let idp = testIdP
     for bad in ["", "short", String(repeating: "A", count: 44), String(repeating: "A", count: 42) + "=", challenge + "\n", challenge.dropLast() + "\n"] {
-        check(Contract.message(challenge: bad, url: url) == nil, "refuses challenge \(bad.debugDescription)")
+        check(Contract.message(challenge: bad, url: idp) == nil, "refuses challenge \(bad.debugDescription)")
     }
+    // The IdP URL the card signs and vlt opens: one shape only.
+    check(Contract.acceptsIdP(idp), "accepts the gateway's SAML request to UCLA's IdP")
+    check(Contract.acceptsIdP(idp + "&SigAlg=x&Signature=y"), "accepts a signed SAML request")
+    let sso = "https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO"
+    for raw in [sso + "?SAMLRequest=abc", sso + "?SAMLRequest=abc&RelayState=", sso + "?RelayState=x&SAMLRequest=abc",
+                sso + "?SAMLRequest=abc&SigAlg=&Signature="] {
+        check(Contract.acceptsIdP(raw), "accepts the IdP URL \(raw.debugDescription): RelayState optional, may be empty")
+    }
+    for raw in ["", url, sso, sso + "?RelayState=x", sso + "?SAMLRequest=&RelayState=x", sso + "?SAMLRequest",
+                sso + "?SAMLRequest=abc&RelayState", sso + "?SAMLRequest=abc&RelayState=x&RelayState=y",
+                sso + "?SAMLRequest=abc&RelayState=x&evil=1",
+                sso + "?SAMLRequest=abc&SAMLRequest=def&RelayState=x", sso + "?execution=e1s1", sso + "?SAMLRequest=abc&&RelayState=x",
+                sso + "?SAMLRequest=abc&RelayState=x#f", sso.replacingOccurrences(of: "https:", with: "http:") + "?SAMLRequest=abc&RelayState=x",
+                sso.replacingOccurrences(of: "shb.ais", with: "evil") + "?SAMLRequest=abc&RelayState=x",
+                sso.replacingOccurrences(of: "shb.ais.ucla.edu", with: "shb.ais.ucla.edu.evil.com") + "?SAMLRequest=abc&RelayState=x",
+                sso.replacingOccurrences(of: "shb.ais.ucla.edu", with: "shb.ais.ucla.edu:443") + "?SAMLRequest=abc&RelayState=x",
+                sso.replacingOccurrences(of: "https://", with: "https://a@") + "?SAMLRequest=abc&RelayState=x",
+                sso.replacingOccurrences(of: "Redirect", with: "POST") + "?SAMLRequest=abc&RelayState=x",
+                sso + "/x?SAMLRequest=abc&RelayState=x", sso + "?SAMLRequest=a bc&RelayState=x", sso + "?SAMLRequest=abc&RelayState=x\n",
+                sso + "?SAMLRequest=" + String(repeating: "A", count: 4096) + "&RelayState=x"] {
+        check(!Contract.acceptsIdP(raw), "refuses the IdP URL \(raw.prefix(120).debugDescription)")
+    }
+    // v2: purpose, challenge, and the SHA-256 of the IdP URL; never the gateway's login URL.
+    let digest = SHA256.hash(data: Data(idp.utf8)).map { String(format: "%02x", $0) }.joined()
+    check(Contract.message(challenge: challenge, url: idp) == Data("vlt-vpn-login-v2\n\(challenge)\n\(digest)".utf8), "v2 message bytes")
+    check(Contract.message(challenge: challenge, url: url) == nil, "the gateway's login URL is no longer signed")
 
     func make(failing: Error? = nil)
         -> (ApprovalController, () -> [[String: String]], () -> Int32?, () -> [SoftwareApprover]) {
@@ -140,31 +170,42 @@ func selfTest(_ directory: String) -> Never {
           && login.window.collectionBehavior.contains(.moveToActiveSpace)
           && !login.window.styleMask.contains(.resizable) && !login.window.isVisible, "window attributes, not on screen")
     let key = prompt(login, made)
-    login.handle(["do": "sign", "challenge": challenge, "n": "1"])
+    login.handle(["do": "sign", "challenge": challenge, "n": "1", "url": idp])
     check(events() == [["event": "unsigned"]] && login.model.phase == .prompt, "nothing is signed before Touch ID")
     key.touch(nil)
     let n = events().last!["n"]!
     check(events().last!["event"] == "approved" && login.model.phase == .signing, "touch approves")
-    login.handle(["do": "sign", "challenge": challenge, "n": "0"])
+    login.handle(["do": "sign", "challenge": challenge, "n": "0", "url": idp])
     check(events().last! == ["event": "unsigned"], "a request for another approval is not signed")
     for text in [challenge, String(repeating: "B", count: 43), String(repeating: "C", count: 43)] {
-        login.handle(["do": "sign", "challenge": text, "n": n])
+        login.handle(["do": "sign", "challenge": text, "n": n, "url": idp])
     }
     let signed = events().filter { $0["event"] == "signed" }
     check(signed.count == 2, "one touch covers a challenge and one replacement")
     let raw = fromBase64URL(signed[0]["signature"]!)
-    let message = Contract.message(challenge: challenge, url: url)!
+    let message = Contract.message(challenge: challenge, url: idp)!
     check(raw.count == 64 && key.key.publicKey.isValidSignature(try! P256.Signing.ECDSASignature(rawRepresentation: raw), for: message),
-          "signature is raw r||s over the contract's bytes")
+          "signature is raw r||s over the contract's bytes (v2, over the IdP URL)")
     login.handle(["do": "done"])
     check(code() == 0 && login.model.phase == .connected && key.dead, "done closes at once and drops the approval")
+    for bad in [nil, url, "https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO?execution=e1s1", idp + "&evil=1"] as [String?] {
+        let (one, oneEvents, _, oneMade) = make()
+        prompt(one, oneMade).touch(nil)
+        var command: [String: Any] = ["do": "sign", "challenge": challenge, "n": oneEvents().last!["n"]!]
+        command["url"] = bad
+        one.handle(command)
+        var stopped = false
+        if case .problem = one.model.phase { stopped = true }
+        check(oneEvents().last! == ["event": "unsigned"] && stopped && oneMade()[0].dead,
+              "no signature over \(bad.map { String($0.prefix(80)) } ?? "no URL"), and the approval is spent")
+    }
 
     var (again, againEvents, againCode, againMade) = make()
     prompt(again, againMade).touch(nil)
     let first = againEvents().last!["n"]!
     again.handle(["do": "problem", "title": "UCLA sign-in failed", "detail": "x", "retry": true])
     check(againMade()[0].dead, "a problem ends the approval")
-    again.handle(["do": "sign", "challenge": challenge, "n": first])
+    again.handle(["do": "sign", "challenge": challenge, "n": first, "url": idp])
     check(againEvents().last! == ["event": "unsigned"], "no signature after a problem")
     again.model.retry()
     spin(0.1)
@@ -173,7 +214,7 @@ func selfTest(_ directory: String) -> Never {
     check(again.model.phase == .prompt, "a late answer to the old touch is ignored")
     againMade()[1].signError = LAError(.notInteractive)
     againMade()[1].touch(nil)
-    again.handle(["do": "sign", "challenge": challenge, "n": againEvents().last!["n"]!])
+    again.handle(["do": "sign", "challenge": challenge, "n": againEvents().last!["n"]!, "url": idp])
     check(!againEvents().contains { $0["event"] == "signed" }, "a refused signature is reported, not invented")
     check(againEvents().last! == ["event": "web", "why": "refused"], "a key that won't sign after a touch hands over")
     (again, againEvents, againCode, againMade) = make()
@@ -192,7 +233,7 @@ func selfTest(_ directory: String) -> Never {
     check(againEvents().last! == ["event": "web", "why": "chosen"] && again.model.phase == .handOver && againCode() == nil
           && againMade().last!.dead, "signing in here drops the approval and stays up")
     let quiet = againEvents().count
-    again.handle(["do": "sign", "challenge": challenge, "n": live])
+    again.handle(["do": "sign", "challenge": challenge, "n": live, "url": idp])
     again.handle(["do": "problem", "title": "x", "detail": "x", "retry": true])
     again.model.retry()
     again.model.web()
@@ -242,7 +283,7 @@ func selfTest(_ directory: String) -> Never {
             if approve { touch.touch(nil) }
             act(one)
             touch.touch(nil)
-            one.handle(["do": "sign", "challenge": challenge, "n": "1"])
+            one.handle(["do": "sign", "challenge": challenge, "n": "1", "url": idp])
             check(oneCode() == 1 && oneEvents().count == (approve ? 1 : 0) && touch.dead, "\(name) cancels \(approve ? "after" : "before") the touch")
         }
     }
@@ -399,15 +440,18 @@ final class MockGateway {
     private let fd = socket(AF_INET, SOCK_STREAM, 0)
     private(set) var port = 0
     private var log: [String] = []
+    private var requests: [(head: String, body: String)] = []
     private let lock = NSLock()
     private let answer: (String, String) -> String
     var seen: [String] { lock.withLock { log } }
+    /// Each request's head (request line and headers) and body, in order.
+    var received: [(head: String, body: String)] { lock.withLock { requests } }
 
     static func page(_ body: String, headers: String = "") -> String {
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\(headers)Content-Length: \(body.utf8.count)\r\n\r\n\(body)"
     }
-    static func redirect(_ to: String) -> String {
-        "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: \(to)\r\nContent-Length: 0\r\n\r\n"
+    static func redirect(_ to: String, headers: String = "") -> String {
+        "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: \(to)\r\n\(headers)Content-Length: 0\r\n\r\n"
     }
 
     init(_ answer: @escaping (String, String) -> String) {
@@ -437,9 +481,25 @@ final class MockGateway {
                         guard count > 0 else { close(client); return }
                         data.append(contentsOf: buffer[0..<count])
                     }
-                    let words = String(decoding: data, as: UTF8.self).split(separator: " ")
+                    let end = data.range(of: Data("\r\n\r\n".utf8))!
+                    let head = String(decoding: data[..<end.lowerBound], as: UTF8.self)
+                    let length = head.components(separatedBy: "\r\n").compactMap { line -> Int? in
+                        let parts = line.split(separator: ":", maxSplits: 1)
+                        return parts.count == 2 && parts[0].lowercased() == "content-length"
+                            ? Int(parts[1].trimmingCharacters(in: .whitespaces)) : nil
+                    }.first ?? 0
+                    var body = Data(data[end.upperBound...])
+                    while body.count < length {
+                        let count = read(client, &buffer, buffer.count)
+                        guard count > 0 else { break }
+                        body.append(contentsOf: buffer[0..<count])
+                    }
+                    let words = head.split(separator: " ")
                     let path = String(words[1].split(separator: "?")[0])
-                    lock.withLock { log.append("\(words[0]) \(path)") }
+                    lock.withLock {
+                        log.append("\(words[0]) \(path)")
+                        requests.append((head, String(decoding: body, as: UTF8.self)))
+                    }
                     _ = self.answer(String(words[0]), path).withCString { write(client, $0, strlen($0)) }
                     close(client)
                 }
@@ -597,6 +657,231 @@ func gatewaySelfTest(_ check: @escaping (Bool, String) -> Void, callbackQuery: S
     }
 }
 
+/// The Touch ID path's side of --web, against a fake gateway, IdP and openconnect: the
+/// gateway's login opened unseen and stopped at the IdP, vlt's form posted unseen and
+/// carried to the callback, and, shown instead, the sign-in going on from that IdP URL.
+func touchPathSelfTest(_ check: @escaping (Bool, String) -> Void, callbackQuery: String) {
+    let login = "/+CSCOE+/saml/sp/login", acs = "/+CSCOE+/saml/sp/acs", closing = "/+CSCOE+/saml_ac_login.html"
+    let request = String(testIdP.split(separator: "?", maxSplits: 1)[1])
+    let hop = "<html><head></head><body>secret page text"
+    enum Via { case redirect, script, meta, postSSO, hops(TimeInterval), loop }
+    struct Run {
+        let controller: WebController, gateway: MockGateway, idp: MockGateway
+        let code: () -> Int32?, found: () -> [URL?], lost: () -> [String], trace: () -> [[String: String]]
+    }
+    /// The gateway's login sends the window to the IdP with `query` (nil: to a page of
+    /// its own instead), setting its cookie on the way, `via` a 302 or one of the ways a
+    /// page can; `answer` is the rest of it.
+    func run(_ listener: FakeListener, to query: String? = request, via: Via = .redirect, limit: TimeInterval = 20,
+             captureLimit: TimeInterval = 5,
+             _ answer: @escaping (String, String, String) -> String = { _, _, _ in MockGateway.page("late") }) -> Run {
+        let callback = "http://localhost:\(listener.port)\(callbackQuery)"
+        let idp = MockGateway { _, _ in MockGateway.page("<html><body>IdP sign-in page</body></html>") }
+        let gateway = MockGateway { method, path in
+            let cookie = "Set-Cookie: webvpnlogin=1; path=/\r\n"
+            let to = query.map { "http://127.0.0.1:\(idp.port)\(Contract.idpPath)?\($0)" } ?? ""
+            let again = "<script>setTimeout(()=>location.href='\(to)',1000)</script>"  // And once more, a second later.
+            switch (path, via) {
+            case (login, _) where query == nil: return MockGateway.page("\(hop) Your session has expired.", headers: cookie)
+            case (login, .redirect): return MockGateway.redirect(to, headers: cookie)
+            case (login, .script): return MockGateway.page("\(hop)\(again)<script>location.href='\(to)'</script>", headers: cookie)
+            case (login, .meta):
+                let attribute = to.replacingOccurrences(of: "&", with: "&amp;")
+                return MockGateway.page("<html><head><meta http-equiv=refresh content=\"0;url=\(attribute)\"></head><body>x\(again)", headers: cookie)
+            case (login, .postSSO):
+                let post = "http://127.0.0.1:\(idp.port)/shibboleth-idp/profile/SAML2/POST/SSO"
+                return MockGateway.page("\(hop)<form id=f method=post action='\(post)'><input name=SAMLRequest value=secret>"
+                    + "<input name=RelayState value=x></form><script>f.submit()</script>", headers: cookie)
+            case (login, .hops), (login, .loop):
+                return MockGateway.page("\(hop)<script>setTimeout(()=>location.href='/+CSCOE+/hop.html',300)</script>", headers: cookie)
+            case ("/+CSCOE+/hop.html", .hops(let slow)):
+                Thread.sleep(forTimeInterval: slow)  // A slow hop: longer than the grace, shorter than the limit.
+                return MockGateway.page("\(hop)<script>setTimeout(()=>location.href='\(to)',300)</script>")
+            case ("/+CSCOE+/hop.html", .loop):
+                return MockGateway.page("\(hop)<script>setTimeout(()=>location.href='/+CSCOE+/hop.html',200)</script>")
+            default: return answer(method, path, callback)
+            }
+        }
+        var policy = Policy(callbackPort: listener.port, gateway: "v2.ssl.vpn.ucla.edu")
+        (policy.mockGateway, policy.mockIdP) = (gateway.port, idp.port)
+        let start = URL(string: "http://127.0.0.1:\(gateway.port)\(login)?tgname=x&acsamlcap=v2")!
+        let controller = WebController(start: start, policy: policy, store: .nonPersistent(), interactive: false)
+        (controller.handoffLimit, controller.captureGrace, controller.captureLimit) = (limit, 0.5, captureLimit)
+        var code: Int32?, found: [URL?] = [], lost: [String] = [], trace: [[String: String]] = []
+        controller.finish = { code = $0 }
+        controller.captured = { found.append($0) }
+        controller.lostQuietly = { lost.append($0) }
+        controller.emitTrace = { trace.append($0) }
+        controller.capture()
+        spin(8) { !found.isEmpty }
+        return Run(controller: controller, gateway: gateway, idp: idp, code: { code }, found: { found }, lost: { lost }, trace: { trace })
+    }
+    func unseen(_ one: Run) -> Bool {
+        !one.controller.window.isVisible && one.controller.web.alphaValue == 0 && !one.controller.events.contains("reappear")
+    }
+    let chain: (String, String, String) -> String = { _, path, callback in
+        switch path {
+        case acs: return MockGateway.redirect("/+webvpn+/index.html")
+        case "/+webvpn+/index.html": return MockGateway.redirect("/+CSCOE+/logon.html")
+        case "/+CSCOE+/logon.html": return MockGateway.redirect(closing)
+        default: return MockGateway.page("\(hop)<script>location.href='\(callback)'</script>")
+        }
+    }
+    let fields = ["SAMLResponse": "PHNhbWw+a+b/c==&x=1", "RelayState": "ss:mem:abc def"]
+
+    // Capture: the gateway's login, opened unseen, stops at the IdP, which is never opened.
+    let listener = FakeListener()
+    let good = run(listener, chain)
+    check(good.found().count == 1 && good.found()[0]?.absoluteString == testIdP, "capture: stops at the IdP and reports its URL")
+    check(good.idp.seen.isEmpty && good.gateway.seen == ["GET \(login)"] && unseen(good) && good.controller.idp != nil,
+          "capture: the IdP is not opened, nothing is shown")
+
+    // As UCLA's gateway does it: its login page moves on to the IdP by script or meta
+    // refresh, and tries again a second later. Once stopped, the window is parked:
+    // nothing loads, the IdP is never asked twice, and no late page callback shows it.
+    for (name, via) in [("by script", Via.script), ("by meta refresh", .meta)] {
+        let listener = FakeListener()
+        let one = run(listener, via: via, chain)
+        check(one.found().count == 1 && one.found()[0]?.absoluteString == testIdP, "capture \(name): stops at the IdP")
+        spin(2)
+        check(one.idp.seen.isEmpty && one.found().count == 1 && one.gateway.seen == ["GET \(login)"], "capture \(name): the second try loads nothing")
+        check(one.trace().contains { $0["kind"] == "nav" && $0["verdict"] == "closed" && $0["path"] == Contract.idpPath },
+              "capture \(name): the second try is cancelled while parked")
+        check(unseen(one) && one.controller.model.phase == .opening && one.controller.parked, "capture \(name): parked, nothing shown")
+        check(one.controller.post(action: "http://127.0.0.1:\(one.gateway.port)\(acs)?tgname=x", fields: fields), "capture \(name): the post is let through")
+        spin(10) { one.code() != nil }
+        check(one.code() == 0 && listener.seen.count == 1 && one.idp.seen.isEmpty && unseen(one), "capture \(name): posted and delivered, unseen")
+    }
+    let shownParked = run(FakeListener(), via: .script)
+    shownParked.controller.resume(fromIdP: true)
+    spin(8) { shownParked.controller.model.phase == .login }
+    check(shownParked.idp.seen.count >= 1 && shownParked.controller.model.phase == .login, "parked, then shown: the IdP loads")
+
+    // A slow hop on the way is not cut short by the grace; the overall limit still holds.
+    let slow = run(FakeListener(), via: .hops(1.2))
+    check(slow.found().count == 1 && slow.found()[0]?.absoluteString == testIdP && slow.gateway.seen == ["GET \(login)", "GET /+CSCOE+/hop.html"],
+          "capture: a slow hop longer than the grace still reaches the IdP")
+    let began = Date()
+    let looping = run(FakeListener(), via: .loop, captureLimit: 1.5)
+    let took = Date().timeIntervalSince(began)
+    check(looping.found().count == 1 && looping.found()[0] == nil && took > 1.2 && took < 4 && looping.idp.seen.isEmpty,
+          "capture: pages that keep moving on end at the overall limit (\(String(format: "%.1f", took)) s)")
+    // A POST to the IdP carries the SAML request too: never sent.
+    let posting = run(FakeListener(), via: .postSSO)
+    spin(1)
+    check(posting.found().count == 1 && posting.found()[0] == nil && posting.idp.seen.isEmpty && posting.controller.idp == nil,
+          "capture: a POST/SSO to the IdP is cancelled, not a capture")
+
+    // Post: vlt's form, sent unseen with the gateway's cookie, runs the chain to one callback.
+    let gatewayACS = "http://127.0.0.1:\(good.gateway.port)\(acs)?tgname=x"
+    check(good.controller.post(action: gatewayACS, fields: fields), "post: vlt's form is taken")
+    spin(10) { good.code() != nil }
+    check(good.code() == 0 && listener.seen.count == 1 && listener.seen[0].hasPrefix("GET /api/sso/"),
+          "post: the gateway's chain ends in one callback, delivered")
+    check(good.gateway.seen == ["GET \(login)", "POST \(acs)", "GET /+webvpn+/index.html", "GET /+CSCOE+/logon.html", "GET \(closing)"],
+          "post: ACS, index, logon, closing page, in order: \(good.gateway.seen)")
+    let posted = good.gateway.received.first { $0.head.hasPrefix("POST ") }
+    check(posted?.body == "SAMLResponse=PHNhbWw%2Ba%2Bb%2Fc%3D%3D%26x%3D1&RelayState=ss%3Amem%3Aabc%20def",
+          "post: the form is url-encoded, so no value adds a field")
+    let head = posted?.head.lowercased() ?? ""
+    check(head.hasPrefix("post \(acs.lowercased())?tgname=x http/1.1") && head.contains("content-type: application/x-www-form-urlencoded")
+          && head.contains("cookie: webvpnlogin=1"), "post: a top-level form POST carrying the cookie the capture got")
+    check(unseen(good) && good.lost().isEmpty && good.controller.events.contains("hide"), "post: never shown")
+    let kinds = good.trace().map { $0["kind"] ?? "" }
+    check(kinds.contains("idp") && kinds.contains("post")
+          && good.trace().contains { $0["kind"] == "nav" && $0["verdict"] == "handoff" && $0["method"] == "POST" && $0["path"] == acs },
+          "post: traced as idp, post and the ACS hand-off")
+    let text = "\(good.trace())"
+    for secret in ["SAMLRequest", "fZJBb4", "ss%3Amem", "PHNhbWw", "tgname", "?", "secret"] {
+        check(!text.contains(secret), "post: the trace carries no \(secret)")
+    }
+
+    // vlt pins the exact ACS path and query; the window checks only the gateway and that
+    // the path is one of its own pages, so it is never stricter than vlt.
+    let policy = good.controller.policy
+    for path in ["\(acs)?tgname=x", "\(acs)?tgname=x&y=1", acs, "\(acs)?return=x", "\(acs)x?tgname=x", closing, "/+CSCOE+/a/b.html?q=%2e"] {
+        check(policy.postTarget("http://127.0.0.1:\(good.gateway.port)\(path)") != nil, "post target allowed: \(path)")
+    }
+    // A form that isn't for this gateway's own pages, or isn't vlt's shape, is never sent.
+    let base = "http://127.0.0.1:%d\(acs)"
+    for (name, action, form) in [("another gateway", "https://v5.ssl.vpn.ucla.edu\(acs)?tgname=x", fields),
+                                 ("another host", "https://shb.ais.ucla.edu\(acs)?tgname=x", fields),
+                                 ("a page outside /+CSCOE+/", "http://127.0.0.1:%d/+webvpn+/index.html", fields),
+                                 ("the root", "http://127.0.0.1:%d/", fields), ("/+CSCOE+/ itself", "http://127.0.0.1:%d/+CSCOE+/", fields),
+                                 ("a ../ segment", "http://127.0.0.1:%d/+CSCOE+/../+webvpn+/x", fields),
+                                 ("a ./ segment", "http://127.0.0.1:%d/+CSCOE+/./saml/sp/acs", fields),
+                                 ("a trailing ..", "http://127.0.0.1:%d/+CSCOE+/saml/..", fields),
+                                 ("%2e%2e", "http://127.0.0.1:%d/+CSCOE+/%%2e%%2e/x", fields), ("%2E", "http://127.0.0.1:%d/+CSCOE+/%%2E/x", fields),
+                                 ("half-encoded ..", "http://127.0.0.1:%d/+CSCOE+/.%%2E/x", fields),
+                                 ("a fragment", base + "?tgname=x#f", fields),
+                                 ("an extra field", base + "?tgname=x", fields.merging(["x": "1"]) { a, _ in a }),
+                                 ("no SAMLResponse", base + "?tgname=x", ["RelayState": "r"]),
+                                 ("an empty SAMLResponse", base + "?tgname=x", ["SAMLResponse": ""]),
+                                 ("a SAMLResponse too large", base + "?tgname=x", ["SAMLResponse": String(repeating: "A", count: 256 * 1024 + 1)])] {
+        let one = run(FakeListener())
+        let target = action.contains("%d") ? String(format: action, one.gateway.port) : action
+        check(!one.controller.post(action: target, fields: form) && one.lost() == ["blocked"], "post refused: \(name)")
+        spin(0.3)
+        check(one.gateway.seen == ["GET \(login)"] && unseen(one), "post refused: \(name), nothing sent or shown")
+    }
+    check(good.controller.post(action: gatewayACS, fields: fields) == false, "a window that is done posts nothing more")
+    let fresh = run(FakeListener(), to: nil)
+    check(!fresh.controller.post(action: "http://127.0.0.1:\(fresh.gateway.port)\(acs)?tgname=x", fields: fields)
+          && fresh.gateway.seen == ["GET \(login)"], "no form is posted without a captured IdP")
+
+    // Each way a posted form can go nowhere is reported once, and the window stays hidden.
+    let silent = run(FakeListener(), limit: 1) { _, path, _ in path == acs ? MockGateway.page("\(hop)") : MockGateway.page("late") }
+    let refused = run(FakeListener(reply: "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")) { _, path, callback in
+        path == acs ? MockGateway.redirect(callback) : MockGateway.page("late")
+    }
+    let nobody = FakeListener(answer: false)
+    let gone = run(nobody) { _, path, callback in path == acs ? MockGateway.redirect(callback) : MockGateway.page("late") }
+    let away = run(FakeListener()) { _, path, _ in path == acs ? MockGateway.redirect("https://example.com/") : MockGateway.page("late") }
+    for (one, name) in [(silent, "silent"), (refused, "refused"), (gone, "gone"), (away, "blocked")] {
+        one.controller.post(action: "http://127.0.0.1:\(one.gateway.port)\(acs)?tgname=x", fields: fields)
+        spin(8) { !one.lost().isEmpty }
+        spin(0.3)
+        check(one.lost() == [name] && one.code() == nil && unseen(one), "a posted form lost (\(name)) is reported once, unseen")
+        WebAppDelegate.show(one.controller)  // Would exit(70) if it tried to come up.
+        check(!one.controller.window.isVisible, "and nothing brings it up (\(name))")
+    }
+
+    // Shown instead (vlt couldn't): on from the IdP URL the capture stopped at.
+    let shown = run(FakeListener())
+    shown.controller.resume(fromIdP: true)
+    spin(8) { shown.controller.model.phase == .login }
+    check(shown.idp.received.first?.head.hasPrefix("GET \(Contract.idpPath)?\(request) HTTP/1.1") == true
+          && shown.gateway.seen == ["GET \(login)"], "shown: goes on from the captured IdP URL, not the gateway's login")
+    check(shown.controller.model.phase == .login && shown.controller.web.alphaValue == 1 && shown.controller.model.host == "shb.ais.ucla.edu",
+          "shown: the IdP's page is shown")
+    check(!shown.controller.post(action: "http://127.0.0.1:\(shown.gateway.port)\(acs)?tgname=x", fields: fields),
+          "shown: no form is posted into a window on screen")
+    // vlt may have taken that SAML request to the IdP, which would refuse it again: from the
+    // gateway's login instead, in the same web view, with the cookie the capture got.
+    let used = run(FakeListener())
+    used.controller.resume(fromIdP: false)
+    spin(8) { used.controller.model.phase == .login }
+    let again = used.gateway.received.map(\.head)
+    check(used.gateway.seen == ["GET \(login)", "GET \(login)"] && again.count == 2 && again[1].lowercased().contains("cookie: webvpnlogin=1"),
+          "shown after vlt used the IdP URL: the gateway's login again, with its cookie")
+    check(used.idp.seen == ["GET \(Contract.idpPath)"] && used.controller.model.phase == .login, "and on to the IdP from there")
+
+    // Malformed, or no IdP at all: nothing to sign, and the IdP is never opened.
+    for (name, query) in [("no SAMLRequest", "RelayState=x"), ("an extra parameter", "SAMLRequest=abc&RelayState=x&evil=1"),
+                          ("the IdP's own step", "execution=e1s1"), ("a repeated parameter", "SAMLRequest=abc&SAMLRequest=def&RelayState=x"),
+                          ("an empty request", "SAMLRequest=&RelayState=x"),
+                          ("a URL too long", "SAMLRequest=\(String(repeating: "A", count: 4096))&RelayState=x"),
+                          ("no IdP", nil)] as [(String, String?)] {
+        let one = run(FakeListener(), to: query)
+        check(one.found().count == 1 && one.found()[0] == nil && one.controller.idp == nil && one.idp.seen.isEmpty && unseen(one),
+              "capture refused: \(name)")
+        // Shown, even asked to go on from the IdP, it starts over at the gateway's login.
+        one.controller.resume(fromIdP: true)
+        spin(4) { one.gateway.seen.count > 1 }
+        check(one.gateway.seen == ["GET \(login)", "GET \(login)"], "capture refused: \(name), shown from the start")
+    }
+}
+
 func webSelfTest(_ check: @escaping (Bool, String) -> Void) {
     let policy = Policy(gateway: "v2.ssl.vpn.ucla.edu")
     func verdict(_ raw: String, method: String = "GET", mainFrame: Bool = true) -> Policy.Verdict {
@@ -693,6 +978,7 @@ func webSelfTest(_ check: @escaping (Bool, String) -> Void) {
     check(late.model.phase == .ended && lateCode() == nil && !late.hidden, "refused hand-off reappears as cancelled")
 
     gatewaySelfTest(check, callbackQuery: "/api/sso/\(token)\(query)")
+    touchPathSelfTest(check, callbackQuery: "/api/sso/\(token)\(query)")
 
     // Anything else opens nowhere and says so.
     let (blocked, blockedCode) = make(listener)

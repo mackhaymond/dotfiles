@@ -1,6 +1,16 @@
-// The web sign-in, for when Touch ID and vlt can't do it: UCLA's own pages, in a
-// process of its own (--web) that is never given the approval key and never talks
-// to vlt.
+// The web sign-in: UCLA's own pages, in a process of its own (--web) that is never
+// given the approval key and never talks to vlt.
+//
+// It is also the Touch ID path's hands at the gateway. Started hidden with "capture",
+// it opens the gateway's login and stops at the IdP: that navigation is cancelled and
+// its URL (the gateway's SAML request) goes to seasnet-vpn, for the card to sign and
+// vlt to sign in at. vlt answers with the IdP's signed-in form, which comes back here
+// as {"do":"post"} and is sent as this window's own top-level POST to the gateway's
+// ACS, with the gateway's cookies from the capture; from there the hand-off below
+// runs as it would after a sign-in in the window, and the window never shows. If vlt
+// can't do it, {"do":"show"} brings the window up: at the IdP URL it stopped at when vlt
+// never sent that on to UCLA ("from_idp"), else at the gateway's login again, since the
+// IdP would refuse a SAML request it has already seen.
 //
 // openconnect (9.21, hpke.c) waits on [::1]:29786 for exactly one
 // GET /api/sso/<token>?return=<page>. UCLA's VPN server sends the signed-in page
@@ -60,18 +70,58 @@ struct Policy {
     #if TESTING
     /// A plain-http gateway on 127.0.0.1 that stands for the VPN server.
     var mockGateway: Int?
+    /// And one that stands for UCLA's IdP.
+    var mockIdP: Int?
     #endif
 
     /// The URL as the policy sees it; only test builds ever change it.
     func seen(_ url: URL?) -> URL? {
         #if TESTING
-        if let url, let mockGateway, url.host == "127.0.0.1", url.port == mockGateway,
-           var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            (parts.scheme, parts.host, parts.port) = ("https", gateway, nil)
-            return parts.url
+        for (port, host) in [(mockGateway, gateway), (mockIdP, Contract.idpHost)] {
+            if let url, let port, url.host == "127.0.0.1", url.port == port,
+               var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                (parts.scheme, parts.host, parts.port) = ("https", host, nil)
+                return parts.url
+            }
         }
         #endif
         return url
+    }
+
+    static let gatewayPages = "/+CSCOE+/"
+    static let formFields = ["SAMLResponse", "RelayState"]
+    static let fieldLimit = 256 * 1024
+
+    /// Where vlt's signed-in form may go, as seasnet-vpn's form_ok also requires: this
+    /// attempt's gateway, a path among its own pages with no dot segment however spelled,
+    /// any query. vlt pins the exact ACS path and query; this window must not be stricter.
+    func postTarget(_ raw: String) -> URL? {
+        guard raw.utf8.count <= 4096, raw.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 }), !raw.contains("#"),
+              !gateway.isEmpty, let url = URL(string: raw), let seen = seen(url),
+              let parts = URLComponents(url: seen, resolvingAgainstBaseURL: false),
+              parts.scheme == "https", parts.host == gateway, parts.port == nil, parts.user == nil, parts.password == nil,
+              parts.fragment == nil else { return nil }
+        let path = parts.percentEncodedPath
+        guard path.hasPrefix(Policy.gatewayPages), path.count > Policy.gatewayPages.count, !path.contains("\\"),
+              !path.lowercased().contains("%2e"),
+              !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == "." || $0 == ".." })
+        else { return nil }
+        return url
+    }
+
+    /// The form as a browser would send it: application/x-www-form-urlencoded, every
+    /// byte but the unreserved ones percent-encoded, so no value can add a field.
+    static func formBody(_ fields: [String: String]) -> Data? {
+        guard Set(fields.keys).isSubset(of: formFields), fields["SAMLResponse"]?.isEmpty == false,
+              fields.values.allSatisfy({ $0.utf8.count <= fieldLimit }) else { return nil }
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        var pairs: [String] = []
+        for name in formFields {
+            guard let value = fields[name] else { continue }
+            guard let encoded = value.addingPercentEncoding(withAllowedCharacters: unreserved) else { return nil }
+            pairs.append("\(name)=\(encoded)")
+        }
+        return Data(pairs.joined(separator: "&").utf8)
     }
 
     func verdict(_ url: URL?, method: String = "GET", mainFrame: Bool = true) -> Verdict {
@@ -446,11 +496,40 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     var emitTrace: ([String: String]) -> Void = { _ in }
     /// The GET may or may not have arrived; the window stays hidden meanwhile.
     var unknown: () -> Void = {}
+    /// The IdP URL the hidden capture stopped at (as the policy sees it), or nil when
+    /// the gateway's login led somewhere else.
+    var captured: (URL?) -> Void = { _ in }
+    /// A hidden hand-off of vlt's form that went wrong: refused, silent, closed, gone,
+    /// blocked or failed. The window never shows for it.
+    var lostQuietly: (String) -> Void = { _ in }
+    /// How long the gateway's login may take to reach the IdP, and how long a page it
+    /// stopped on may wait for a scripted move on.
+    var captureLimit: TimeInterval = 20
+    var captureGrace: TimeInterval = 3
     /// Self-test trace.
     var events: [String] = []
 
     private(set) var hidden = false
     private(set) var over = false
+    /// Loading unseen until the IdP, for the Touch ID path.
+    private(set) var capturing = false
+    /// Where it stopped: the IdP URL as loaded, to go on from if the window is shown.
+    private(set) var idp: URL?
+    /// Sending vlt's form unseen: nothing of this attempt is ever shown from here on.
+    private(set) var quiet = false
+    /// Told to show itself: the person signs in here, and no form is posted.
+    private(set) var shown = false
+    /// A quiet hand-off that went wrong: reported, and nothing more loads.
+    private var spent = false
+    /// The capture's overall limit, and the wait after a page that loaded without moving on.
+    private var captureTimer: Timer?
+    private var graceTimer: Timer?
+
+    /// Stopped at the IdP and waiting for seasnet-vpn: the gateway's page is still alive
+    /// in the web view, and may try to go to the IdP again (a second use of the SAML
+    /// request, which the IdP would refuse vlt), so nothing loads and nothing shows
+    /// until the post or a show.
+    var parked: Bool { idp != nil && !quiet && !shown }
     private var delivering = false
     /// The result was sent on: from here nothing loads until a Retry.
     private var called = false
@@ -555,14 +634,94 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
         bringUp(window)
     }
 
-    func load() {
-        guard !over, !delivering else { return }
+    /// The login from its start, or from `url` (the IdP, when the capture got there).
+    func load(_ url: URL? = nil) {
+        guard !over, !delivering, !quiet else { return }
+        stopCapture()
         patience?.invalidate()
         (called, handoff, pageShown) = (false, false, false)
-        trace("load", start)
+        let target = url ?? start
+        trace("load", target)
         setPhase(.opening)
         model.notice = nil
+        web.load(URLRequest(url: target, timeoutInterval: 30))
+    }
+
+    /// Shown: on from the IdP URL the capture stopped at when seasnet-vpn says vlt never
+    /// sent it to UCLA (`fromIdP`), or else from the start: the gateway's login again, in
+    /// this web view with its cookies, for a fresh SAML request the IdP hasn't seen.
+    func resume(fromIdP: Bool) {
+        guard !over, !quiet else { return }
+        shown = true
+        let target = fromIdP ? idp : nil
+        trace("show", target)
+        load(target)
+    }
+
+    // MARK: the Touch ID path
+
+    /// Open the gateway's login unseen and stop at the IdP.
+    func capture() {
+        guard !over, !capturing, !quiet, !shown, idp == nil, !window.isVisible else { return }
+        capturing = true
+        trace("load", start)
         web.load(URLRequest(url: start, timeoutInterval: 30))
+        captureTimer = Timer.scheduledTimer(withTimeInterval: captureLimit, repeats: false) { [weak self] _ in self?.uncaptured() }
+    }
+
+    private func stopCapture() {
+        captureTimer?.invalidate()
+        graceTimer?.invalidate()
+        capturing = false
+    }
+
+    /// The gateway's login went somewhere other than a usable IdP URL.
+    private func uncaptured() {
+        guard capturing, !over else { return }
+        stopCapture()
+        web.stopLoading()
+        trace("noidp", nil)
+        events.append("noidp")
+        captured(nil)
+    }
+
+    /// vlt's signed-in form, sent as the IdP's own page would send it: a top-level POST
+    /// in this web view, so the gateway's cookies go with it and its answers run through
+    /// the same policy as after a sign-in here. Not an injected form: nothing here runs
+    /// script in a page, and a URLRequest carries the values without any HTML around them.
+    @discardableResult
+    func post(action raw: String, fields: [String: String]) -> Bool {
+        guard !over, !spent, !shown else { return false }  // On screen, the person signs in; ignored.
+        guard idp != nil, !capturing, !quiet, !window.isVisible,
+              let action = policy.postTarget(raw), let body = Policy.formBody(fields) else {
+            quiet = true
+            trace("lost", nil, ["lost": "blocked"])
+            spend("blocked")
+            return false
+        }
+        quiet = true
+        showTimer?.invalidate()
+        (called, handoff, pageShown) = (false, false, false)
+        var request = URLRequest(url: action, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        trace("post", action)
+        events.append("post")
+        beginHandoff()
+        web.load(request)
+        return true
+    }
+
+    /// A quiet hand-off went wrong: say so once, and let nothing more load.
+    private func spend(_ name: String) {
+        guard !spent, !over else { return }
+        spent = true
+        called = true
+        for timer in [patience, showTimer] { timer?.invalidate() }
+        web.stopLoading()
+        events.append("lost")
+        lostQuietly(name)
     }
 
     /// Off screen in this very call: no fade, no closing animation.
@@ -576,7 +735,7 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     }
 
     private func reappear(_ phase: WebPhase) {
-        guard !over else { return }
+        guard !over, !quiet else { return }
         delivering = false
         hidden = false
         window.alphaValue = 1
@@ -590,7 +749,7 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     func end(_ code: Int32) {
         guard !over else { return }
         over = true
-        for timer in [patience, noticeTimer, showTimer] { timer?.invalidate() }
+        for timer in [patience, noticeTimer, showTimer, captureTimer, graceTimer] { timer?.invalidate() }
         hide()
         web.stopLoading()
         finish(code)
@@ -628,7 +787,7 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     }
 
     private func showPage() {
-        guard !over, !hidden, !handoff, !called, let phase = phase(for: web.url), phase.showsPage else { return }
+        guard !over, !hidden, !handoff, !called, !parked, let phase = phase(for: web.url), phase.showsPage else { return }
         showTimer?.invalidate()
         setPhase(phase)
         model.host = policy.seen(web.url)?.host?.lowercased() ?? ""
@@ -649,6 +808,12 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
 
     /// Over a page, a note. With no page to go back to, nothing else would come.
     private func blocked(_ what: String) {
+        if capturing { uncaptured(); return }
+        if quiet {
+            trace("lost", nil, ["lost": "blocked"])
+            spend("blocked")
+            return
+        }
         guard !model.phase.showsPage else { notice(what); return }
         events.append("blocked")
         showTimer?.invalidate()
@@ -692,12 +857,12 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     }
 
     private func lose(_ lost: Lost) {
-        guard !over else { return }
+        guard !over, !spent else { return }
         var more = ["lost": lost.name]
         if case .refused(let status) = lost { more["status"] = String(status) }
         trace("lost", nil, more)
         web.stopLoading()
-        reappear(lost.phase)
+        if quiet { spend(lost.name) } else { reappear(lost.phase) }
     }
 
     private func wait(_ seconds: TimeInterval, then lost: Lost) {
@@ -745,7 +910,7 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
                 case .refused(let status): self.lose(.refused(status))
                 case .gone:
                     self.trace("lost", nil, ["lost": "gone"])
-                    self.reappear(.ended)
+                    if self.quiet { self.spend("gone") } else { self.reappear(.ended) }
                 }
             }
         }
@@ -758,11 +923,31 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
         let url = action.request.url, method = action.request.httpMethod ?? "GET"
         let mainFrame = action.targetFrame?.isMainFrame ?? false
         let verdict = policy.verdict(url, method: method, mainFrame: mainFrame)
-        let closed = over || called || action.shouldPerformDownload
+        let closed = over || called || action.shouldPerformDownload || parked
         trace("nav", url, ["verdict": closed ? "closed" : verdict.name, "method": ["GET", "POST"].contains(method) ? method : "other",
                            "frame": action.targetFrame == nil ? "new" : mainFrame ? "main" : "sub",
                            "by": action.navigationType.name])
         guard !closed else { decisionHandler(.cancel); return }
+        if capturing, let seen = policy.seen(url), seen.host?.lowercased() == Contract.idpHost {
+            // The Touch ID path's stop: the IdP is vlt's to open, never this window's. Nothing
+            // of it loads here, in any frame or by any method (a POST/SSO would carry the SAML
+            // request too); only the main frame's GET of the Redirect endpoint is a capture.
+            decisionHandler(.cancel)
+            stopCapture()
+            showTimer?.invalidate()
+            web.stopLoading()
+            if mainFrame, method == "GET", Contract.isIdP(seen), Contract.acceptsIdP(seen.absoluteString), let url {
+                idp = url
+                trace("idp", url)
+                events.append("idp")
+                captured(seen)
+            } else {
+                trace("noidp", url)
+                events.append("noidp")
+                captured(nil)
+            }
+            return
+        }
         if verdict == .callback {  // Whatever frame, or none: this is the result.
             hide()
             decisionHandler(.cancel)
@@ -776,8 +961,9 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
         }
         switch verdict {
         case .allow:
-            if mainFrame, handoff, let host = policy.seen(url)?.host?.lowercased(), !Policy.isVPN(host) {
-                // Back to UCLA or Duo: there is a page to see again.
+            if mainFrame, handoff, !quiet, let host = policy.seen(url)?.host?.lowercased(), !Policy.isVPN(host) {
+                // Back to UCLA or Duo: there is a page to see again. (Not unseen: nobody
+                // would see it, so the hand-off's time limit keeps running.)
                 handoff = false
                 patience?.invalidate()
             }
@@ -797,13 +983,14 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
                  decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
         let status = (response.response as? HTTPURLResponse)?.statusCode
         trace("response", response.response.url, ["frame": response.isForMainFrame ? "main" : "sub", "status": status.map(String.init) ?? "none"])
-        guard !called else { decisionHandler(.cancel); return }
+        guard !called, !parked else { decisionHandler(.cancel); return }
         decisionHandler(response.canShowMIMEType ? .allow : .cancel)
         if !response.canShowMIMEType, response.isForMainFrame { blocked("a download") }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if !pageShown { showTimer?.invalidate() }  // Only passing through; keep the opening panel.
+        if capturing { graceTimer?.invalidate() }  // Moving on, as the grace was for.
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
@@ -811,7 +998,7 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        guard !over, !hidden, !handoff else { return }
+        guard !over, !hidden, !handoff, !capturing, !parked else { return }
         pageShown ? showPage() : show(after: 1.5)
     }
 
@@ -824,7 +1011,14 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         trace("loaded", web.url)
-        guard !over, !hidden, !called else { return }
+        guard !over, !hidden, !called, !parked else { return }
+        if capturing {
+            // A page instead of the IdP; give its script a moment to move on. Any new
+            // navigation it starts calls this off; the overall limit keeps running.
+            graceTimer?.invalidate()
+            graceTimer = Timer.scheduledTimer(withTimeInterval: captureGrace, repeats: false) { [weak self] _ in self?.uncaptured() }
+            return
+        }
         guard handoff else {
             let relay = Policy.isVPN(policy.seen(web.url)?.host?.lowercased() ?? "")
             pageShown ? showPage() : show(after: relay ? 1.5 : 0.15)
@@ -848,7 +1042,13 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
         // A redirect, a retry or our own policy cancelled the old load.
         if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
         if error.domain == "WebKitErrorDomain" && error.code == 102 { return }
-        guard !over, !hidden, !called else { return }
+        guard !over, !hidden, !called, !parked else { return }
+        if capturing { uncaptured(); return }
+        if quiet {
+            trace("lost", nil, ["lost": "failed"])
+            spend("failed")
+            return
+        }
         patience?.invalidate()
         let detail: String
         switch error.code {
@@ -868,7 +1068,13 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        guard !over, !hidden, !called else { return }
+        guard !over, !hidden, !called, !parked else { return }
+        if capturing { uncaptured(); return }
+        if quiet {
+            trace("lost", nil, ["lost": "failed"])
+            spend("failed")
+            return
+        }
         patience?.invalidate()
         setPhase(.failed(title: "The sign-in page stopped", detail: "Its web process quit.\nRetry to start the sign-in over."))
     }
@@ -963,28 +1169,46 @@ extension WKNavigationType {
 
 final class WebAppDelegate: NSObject, NSApplicationDelegate {
     let controller: WebController
-    init(_ controller: WebController) { self.controller = controller }
+    let capture: Bool
+    init(_ controller: WebController, capture: Bool = false) {
+        self.controller = controller
+        self.capture = capture
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = WebAppDelegate.menu(for: controller)
         writeLine(["event": "prepared"])
         Thread.detachNewThread { [controller] in
             while let line = readLine() {
-                guard let command = parse(line), command["do"] as? String == "show" else { continue }
-                DispatchQueue.main.async { WebAppDelegate.show(controller) }
+                guard let command = parse(line) else { continue }
+                switch command["do"] as? String {
+                case "show":
+                    let reason = command["reason"] as? String
+                    let fromIdP = command["from_idp"] as? Bool ?? false  // Unsaid: from the start.
+                    DispatchQueue.main.async { WebAppDelegate.show(controller, reason: reason, fromIdP: fromIdP) }
+                case "post":
+                    let action = command["action"] as? String ?? ""
+                    let fields = command["fields"] as? [String: String] ?? [:]  // Any value not a string: refused.
+                    DispatchQueue.main.async { controller.post(action: action, fields: fields) }
+                default:
+                    continue
+                }
             }
             // The supervisor only ever closes this pipe, by hand or by dying.
             DispatchQueue.main.async { controller.end(4) }
         }
+        // Unseen, and only as far as the IdP.
+        if capture { controller.capture() }
     }
 
-    /// Nothing is on screen or loaded before seasnet-vpn says so.
-    static func show(_ controller: WebController) {
-        guard !controller.over, !controller.window.isVisible else { return }
+    /// Nothing is on screen, and nothing loaded but the capture, before seasnet-vpn says so.
+    static func show(_ controller: WebController, reason: String? = nil, fromIdP: Bool = false) {
+        guard !controller.over, !controller.quiet, !controller.window.isVisible else { return }
+        if let reason { controller.model.reason = String(reason.prefix(90)) }
         controller.present()
         guard controller.window.isVisible else { exit(70) }
         writeLine(["event": "ready"])
-        controller.load()
+        controller.resume(fromIdP: fromIdP)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -1023,9 +1247,11 @@ func runWeb() -> Never {
     controller.model.reason = String((request["reason"] as? String ?? "").prefix(90))
     controller.emitTrace = { writeLine(["event": "trace"].merging($0) { mine, _ in mine }) }
     controller.unknown = { writeLine(["event": "unknown"]) }
+    controller.captured = { url in writeLine(url.map { ["event": "idp", "url": $0.absoluteString] } ?? ["event": "noidp"]) }
+    controller.lostQuietly = { writeLine(["event": "lost", "lost": $0]) }
     controller.finish = { code in
         if code == 0 { writeLine(["event": "delivered"]) }
         exit(code)
     }
-    runAccessoryApp(WebAppDelegate(controller))
+    runAccessoryApp(WebAppDelegate(controller, capture: request["capture"] as? Bool ?? false))
 }

@@ -34,15 +34,26 @@ After a failed or cancelled login, SSH stops reopening the login for 1, 2, 4,
 
 **Touch ID card.** It says what asked (`ssh seasnet`, `relayctl …` or
 `seasnet-vpn start`, and the agent or space when that is certain) and takes your
-fingerprint in the window itself. vlt then does UCLA login and Duo, `seasnet-vpn`
-sends openconnect the one request it waits for on `[::1]:29786`, and the card
-closes at once.
+fingerprint in the window itself. Every step at UCLA's VPN server comes from this
+Mac; vlt does only the IdP part (password and Duo):
+
+1. Alongside the card, the web window starts hidden. It opens the VPN server's login
+   and stops at UCLA's IdP: that page is not loaded, and its URL (the server's SAML
+   request) is the one thing it reports. It keeps the server's cookies.
+2. Your touch signs that IdP URL, and vlt signs in there with password and Duo.
+3. vlt answers with the IdP's signed-in form. The hidden window posts it to the VPN
+   server, as the IdP's own page would, and runs the server's pages from there
+   unseen until the one request openconnect waits for on `[::1]:29786`. The card
+   then closes.
+
+UCLA's server refuses a login that it opened for one address and that another
+address finishes; that is why vlt (in Cloudflare) never talks to it.
 
 The fingerprint is enforced by the Secure Enclave: the approval key signs only
 after a match, has no password path, and stops working if the enrolled
 fingerprints change. vlt accepts a login only with its signature over a one-time
-challenge and that exact login URL. Set up once, or again after changing
-fingerprints:
+challenge and that exact IdP URL (`vlt-vpn-login-v2`; v1, over the VPN server's
+login URL, is retired). Set up once, or again after changing fingerprints:
 
 - `seasnet-vpn approve-key --create` makes the key and prints its public half;
   enroll that in vlt. It never overwrites a key; `--create --replace` makes a new
@@ -53,28 +64,35 @@ The key file is `~/.local/share/seasnet-vpn/approve-key.json` (mode 600). It wor
 on this Mac only, and only with your finger.
 
 A vlt login is sent once. After it fails, or its answer is lost, there is no Retry:
-run the command again to start fresh. Cancelling one already sent doesn't stop it
-at UCLA, but this Mac won't connect; the terminal says so. If it is unclear whether
-the result reached openconnect, `seasnet-vpn` checks whether openconnect moved on,
-and otherwise ends the attempt.
+run the command again to start fresh. The same goes when the VPN server doesn't
+take the form the hidden window posted (it refuses, goes quiet, or openconnect
+stopped waiting): the card says which, with no web window, because that login is
+used up. Cancelling a vlt login already sent doesn't stop it at UCLA, but this Mac
+won't connect; the terminal says so. If it is unclear whether the result reached
+openconnect, `seasnet-vpn` checks whether openconnect moved on, and otherwise ends
+the attempt.
 
-**Web sign-in.** When a touch can't do it, UCLA's own pages open in a window of
-ours in the same place, for the same login, and the terminal says why in one line.
-That happens by itself when there is no key or it no longer works, Touch ID is
-unavailable (lid closed), or vlt can't be reached, has no valid VPN credentials,
-doesn't know the key, refuses, needs you to act (then `vlt vpn reset`), or doesn't
-recognize UCLA's answer. Otherwise it is the **Sign in here instead** button:
-wrong finger, locked or interrupted Touch ID, a failed login, a rate limit, or a
-lost answer from vlt.
+**Web sign-in.** When a touch can't do it, the hidden window comes up in the same
+place, for the same login, and the terminal says why in one line. It goes on from
+the IdP page it stopped at only while vlt never took that request to UCLA (the IdP
+refuses a SAML request it has already seen); otherwise, or if it never got there,
+it opens the VPN server's login again, with the same cookies, for a fresh one. That happens
+by itself when there is no key or it no longer works, Touch ID is unavailable (lid
+closed), the hidden window couldn't reach the IdP, or vlt can't be reached, has no
+valid VPN credentials, doesn't know the key, refuses, needs you to act (then `vlt
+vpn reset`), or answers with something other than a sign-in for this VPN server.
+Otherwise it is the **Sign in here instead** button: wrong finger, locked or
+interrupted Touch ID, a failed login, a rate limit, or a lost answer from vlt.
 
 - Password and Duo push work there. Passkeys, security keys and Touch ID don't:
   they need an Apple entitlement. ⌘\ may fill from 1Password.
 - Once UCLA's VPN server has the sign-in, its own pages run behind the Connecting
   panel and are never shown. The window hides in the same callback that gives it
   the login result, and nothing loads after that.
-- `~/.local/state/seasnet-vpn/signin-trace.log` keeps the last three attempts' steps:
-  verdict, method, host, a known path or "other", status and time. No queries,
-  tokens or page text.
+- `~/.local/state/seasnet-vpn/signin-trace.log` keeps the last three attempts' steps,
+  hidden ones included (reaching the IdP, posting vlt's form): verdict, method,
+  host, a known path or "other", status and time. No queries, tokens, form values
+  or page text.
 - Only HTTPS on `ucla.edu` and Duo's `api-*.duosecurity.com` opens, plus the one
   `localhost:29786` request. Anything else, pop-ups included, is blocked with a
   message.
@@ -82,7 +100,9 @@ lost answer from vlt.
   session could let a later login finish with nobody there. An earlier build's
   store is never read.
 - It is a separate process with neither the approval key nor vlt, and the card
-  never creates a web view.
+  never creates a web view. The card gets only the IdP URL to sign; the web window
+  gets only vlt's form, which it checks again (this server's ACS, `SAMLResponse`
+  and `RelayState` only) and sends url-encoded, never as script or HTML.
 
 The login opens in Zen only if neither window can be built or run.
 
