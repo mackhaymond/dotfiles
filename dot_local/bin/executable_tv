@@ -374,8 +374,11 @@ def is_fire(serial):
     return bool(serial) and serial.startswith(FIRE_PREFIX)
 
 
-def fire_tv(serial, name, host, model=None):
-    return {"id": serial, "host": host, "name": name, "model": model or "Fire TV", "power": None}
+def fire_tv(serial, name, host, model=None, instance=None):
+    """A Fire TV dict. Only ever built from an mDNS answer that carried this id, so `host` is
+    where the device that calls itself `serial` is right now (see fire_locate)."""
+    return {"id": serial, "host": host, "name": name, "model": model or "Fire TV", "power": None,
+            "instance": instance}
 
 
 def stream_lines(process, deadline, stop=None):
@@ -499,7 +502,7 @@ def mdns_lookup(instance, deadline):
     uid = fields.get("u") or fields.get("c") or instance
     if not ip:
         return None
-    return fire_tv(FIRE_PREFIX + uid, fields.get("n") or instance, ip)
+    return fire_tv(FIRE_PREFIX + uid, fields.get("n") or instance, ip, instance=instance)
 
 
 def mdns_firetvs(timeout, stop=None):
@@ -542,25 +545,37 @@ def mdns_firetvs(timeout, stop=None):
 
 
 def firetv_discover(timeout, cached, stop=None):
-    """[tv] of the Fire TVs found by mDNS plus the cached ones ({id: entry}) that answer on
-    their last address (the DIAL port, read-only GET), all within `timeout` s."""
+    """[tv] of the Fire TVs found by mDNS, all within `timeout` s: the browse, plus each cached
+    one ({id: entry}) re-resolved by its mDNS instance name (a browse can miss a TV that
+    answers a direct lookup). A cached address alone never counts: whatever answers at an
+    old IP may be someone else's device after a DHCP change."""
     deadline = time.monotonic() + timeout
-    checks = {}
+    checks = []
     for serial, entry in cached.items():
-        if entry.get("host"):
+        if entry.get("instance"):
             result = []
-            worker = threading.Thread(
-                target=lambda e=entry, r=result: r.append(fire_alive(e["host"], timeout=min(PROBE_TIMEOUT, timeout))),
-                daemon=True)
+            worker = threading.Thread(target=lambda e=entry, r=result: r.append(mdns_lookup(e["instance"], deadline)),
+                                      daemon=True)
             worker.start()
-            checks[serial] = (worker, result)
+            checks.append((serial, worker, result))
     tvs = {tv["id"]: tv for tv in mdns_firetvs(timeout, stop)}
-    for serial, (worker, result) in checks.items():
+    for serial, worker, result in checks:
         worker.join(max(0.0, deadline + 0.1 - time.monotonic()))
-        if serial not in tvs and result and result[0]:
-            entry = cached[serial]
-            tvs[serial] = fire_tv(serial, entry.get("name"), entry["host"], entry.get("model"))
+        tv = result[0] if result else None
+        if tv and tv["id"] == serial:  # The instance still is this TV (it could be renamed/reused).
+            tvs.setdefault(serial, tv)
     return list(tvs.values())
+
+
+def fire_locate(serial, entry, timeout=DISCOVER_TIMEOUT):
+    """The Fire TV `serial` where mDNS says it is now, else None. Its cached instance name is
+    re-resolved first (fast) and must still carry this id; else a full browse. Everything
+    that sends the pairing token or asks for a PIN goes to an address found this way."""
+    if entry.get("instance"):  # A live TV answers a direct lookup in well under a second.
+        tv = mdns_lookup(entry["instance"], time.monotonic() + min(0.8, timeout))
+        if tv and tv["id"] == serial:
+            return tv
+    return next((tv for tv in mdns_firetvs(timeout) if tv["id"] == serial), None)
 
 
 def fire_http(host, method, path, body=None, token=None, dial=False, timeout=REQUEST_TIMEOUT):
@@ -588,15 +603,6 @@ def fire_http(host, method, path, body=None, token=None, dial=False, timeout=REQ
         raise urllib.error.URLError(error)
     finally:
         connection.close()
-
-
-def fire_alive(host, timeout=PROBE_TIMEOUT):
-    """The Fire TV's DIAL server answers (any HTTP status) — read-only, wakes nothing."""
-    try:
-        fire_http(host, "GET", "/apps/FireTVRemote", dial=True, timeout=timeout)
-        return True
-    except urllib.error.URLError:
-        return False
 
 
 def fire_api_up(host, timeout=PROBE_TIMEOUT):
@@ -641,8 +647,11 @@ def fire_token(ctx):
     return token
 
 
-def fire_request(ctx, method, path, body=None):
-    """An authenticated API call; a connection failure wakes the TV and tries once more."""
+def fire_request(ctx, method, path, body=None, wake=True, ok500=False):
+    """An authenticated API call (to the mDNS-verified address ctx.resolve() found). With
+    `wake`, a connection failure DIAL-wakes the TV and tries once more; without (sleep,
+    read-only calls) it raises code "unreachable". `ok500`: HTTP 500 counts as done — the
+    reference client does that for key/media actions only (older Fire TVs answer them so)."""
     tv = ctx.resolve()
     token = fire_token(ctx)
     for attempt in range(2):
@@ -650,19 +659,20 @@ def fire_request(ctx, method, path, body=None):
         try:
             status, data = fire_http(tv["host"], method, path, body=body, token=token)
         except urllib.error.URLError as error:
-            if attempt == 0 and fire_ready(tv["host"], 4):
+            if wake and attempt == 0 and fire_ready(tv["host"], 4):
                 continue
-            raise TVError(f"Fire TV at {tv['host']} isn't answering on :{FIRE_PORT} ({reason(error)})")
+            raise TVError(f"Fire TV at {tv['host']} isn't answering on :{FIRE_PORT} ({reason(error)})",
+                          code="unreachable")
         if status in (401, 403):
             raise TVError(f"Pair {tv['name'] or tv['id']} again (it no longer accepts this Mac): "
                           f"tv pair --tv {tv['id']}", code="pair_required")
-        if status in (200, 201, 204, 500):  # 500: older Fire TVs answer a command that worked so.
+        if status in (200, 201, 204) or (ok500 and status == 500):
             return data
         raise TVError(f"Fire TV refused {path} (HTTP {status})")
 
 
-def fire_action(ctx, action):
-    fire_request(ctx, "POST", f"/v1/FireTV?action={action}", {"keyActionType": "keyDownUp"})
+def fire_action(ctx, action, wake=True):
+    fire_request(ctx, "POST", f"/v1/FireTV?action={action}", {"keyActionType": "keyDownUp"}, wake=wake, ok500=True)
 
 
 def fire_key(ctx, name):
@@ -672,7 +682,7 @@ def fire_key(ctx, name):
         fire_action(ctx, FIRE_KEYS.get(name) or name.lower())
     elif name in FIRE_MEDIA:
         action, body = FIRE_MEDIA[name]
-        fire_request(ctx, "POST", f"/v1/media?action={action}", body)
+        fire_request(ctx, "POST", f"/v1/media?action={action}", body, ok500=True)
     elif name == "PowerOn":
         fire_power_on(ctx)
     elif name == "Power":
@@ -718,15 +728,16 @@ def fire_ensure_on(ctx):
 
 
 def fire_off(ctx):
-    """Sleep: the API's sleep action, and KEYCODE_SLEEP over ADB when it's on for this TV."""
+    """Sleep: the API's sleep action, and KEYCODE_SLEEP over ADB when it's on for this TV.
+    Never wakes it first: an API that doesn't answer means it is asleep already (done)."""
     tv = ctx.resolve()
     done, error = False, None
     if fire_conf(tv["id"]).get("token"):
         try:
-            fire_action(ctx, "sleep")
+            fire_action(ctx, "sleep", wake=False)
             done = True
         except TVError as caught:
-            error = caught
+            done, error = caught.code == "unreachable", caught
     if adb_enabled(tv) and adb_shell(tv, "input keyevent KEYCODE_SLEEP") is not None:
         done = True
     if not done:
@@ -737,13 +748,23 @@ def fire_off(ctx):
 
 
 def fire_launch_app(ctx, package):
-    fire_request(ctx, "POST", "/v1/FireTV/app/" + urllib.parse.quote(package, safe="._-"))
+    """Open `package`. HTTP 500 is a failure here (not "done" as for keys): most likely the
+    app isn't installed."""
+    try:
+        fire_request(ctx, "POST", "/v1/FireTV/app/" + urllib.parse.quote(package, safe="._-"))
+    except TVError as error:
+        if error.code or "(HTTP " not in str(error):
+            raise
+        name = FIRE_APP_NAMES.get(package) or package
+        raise TVError(f"{ctx.tv['name']} couldn't open {name} — is it installed? ({str(error).rsplit('(', 1)[-1]}",
+                      code="launch_failed")
 
 
 def fire_app_list(ctx):
-    """[(package, name)] from GET /v1/FireTV/appsV2 (shape unverified), [] if unreadable."""
+    """[(package, name)] from GET /v1/FireTV/appsV2 (shape unverified), [] if unreadable.
+    Read-only: never wakes the TV."""
     try:
-        data = json.loads(fire_request(ctx, "GET", "/v1/FireTV/appsV2") or b"null")
+        data = json.loads(fire_request(ctx, "GET", "/v1/FireTV/appsV2", wake=False) or b"null")
     except (TVError, ValueError):
         return []
     if isinstance(data, dict):
@@ -1098,7 +1119,7 @@ def remember(net, tvs, last=None, app=None, session=False):
             entry["tvs"][tv["id"]] = {"name": tv["name"], "model": tv["model"], "host": tv["host"],
                                       "seen": int(time.time())}
             if is_fire(tv["id"]):
-                entry["tvs"][tv["id"]]["kind"] = "firetv"
+                entry["tvs"][tv["id"]].update(kind="firetv", instance=tv.get("instance"))
         if last:
             entry["last_tv"] = last
         if last and app:
@@ -1201,17 +1222,18 @@ class Context:
 
     @staticmethod
     def probe_cached(serial, entry):
-        """The cached TV `serial` if it still answers at its cached address, else None."""
-        host = entry.get("host")
+        """The cached TV `serial` if it still answers at its cached address, else None. A Fire
+        TV is looked up by its identity (mDNS), never trusted by address: see fire_locate."""
         if is_fire(serial):
-            return fire_tv(serial, entry.get("name"), host, entry.get("model")) if host and fire_alive(host) else None
-        tv = probe(host)
+            return fire_locate(serial, entry)
+        tv = probe(entry.get("host"))
         return tv if tv and tv["id"] == serial else None
 
     def fire_at(self, ip):
-        """A cached Fire TV at this IP that answers there (--tv <ip>), else None."""
+        """The cached Fire TV last seen at this IP (--tv <ip>), if mDNS still finds it there."""
         hits = [s for s, tv in self.cached()["tvs"].items() if is_fire(s) and tv.get("host") == ip]
-        return self.probe_cached(hits[0], self.cached()["tvs"][hits[0]]) if len(hits) == 1 else None
+        tv = self.probe_cached(hits[0], self.cached()["tvs"][hits[0]]) if len(hits) == 1 else None
+        return tv if tv and tv["host"] == ip else None
 
     def resolve(self):
         if self.tv is None:
@@ -1523,17 +1545,36 @@ def run_preset(ctx, key):
     fail(preset.get("fail") or f"{preset['name']} didn't start")
 
 
+def fire_run_since(serial, target, since):
+    """The result of a successful `target` run on this Fire TV that finished after `since`."""
+    run = fire_conf(serial).get("last_run") or {}
+    if run.get("preset") == target and (run.get("finished") or 0) >= since:
+        return run.get("result") or {}
+    return None
+
+
 def launch(ctx, target, name=None):
     extra = {}
     if target.startswith("preset:"):
         # Held for the whole run; remote commands never take it. A second run waits, then
         # run_preset's "already live?" check makes it a no-op instead of keys into a loading app.
         global RUNNING
+        asked = time.time()
         serial = ctx.resolve()["id"]
         RUNNING = (serial, time.time())  # Before the lock: an off pressed while we wait still stops us.
         with run_lock(serial):
-            ensure_on(ctx)
-            extra = run_preset(ctx, target[7:])
+            # A Fire TV without ADB can't tell "already live", so a run that finished on it
+            # while we waited (a double press) answers for us: no second launch + keys.
+            done = fire_run_since(serial, target, asked) if is_fire(serial) else None
+            if done is not None:
+                check_stop()  # Turned off while we waited: not "already on".
+                extra = dict(done, already=True)
+            else:
+                ensure_on(ctx)
+                extra = run_preset(ctx, target[7:])
+                if is_fire(serial):
+                    result = {k: v for k, v in extra.items() if k != "already"}
+                    set_fire_conf(serial, last_run={"preset": target, "finished": time.time(), "result": result})
     else:
         ensure_on(ctx)
         if is_fire(ctx.tv["id"]):
@@ -1619,9 +1660,7 @@ def fire_session_check(net, session, result):
         return dict(result, status="unverified")
     serial = session.get("tv")
     entry = network_state(load_state(), net)["tvs"].get(serial) or {}
-    tv = Context.probe_cached(serial, entry) if entry.get("host") else None
-    if not tv:
-        tv = discover(want=serial, extra=[], fire={serial: entry} if entry.get("host") else {}).get(serial)
+    tv = fire_locate(serial, entry)  # By identity (mDNS), not by whatever answers at the old IP.
     if not tv:
         return dict(result, status="unreachable")
     remember(net, [tv])
@@ -1629,6 +1668,8 @@ def fire_session_check(net, session, result):
     if power is None:
         return dict(result, status="unverified")
     focus = adb_focus(tv) if power == "PowerOn" else None
+    if power == "PowerOn" and focus is None:  # ADB answered, but not with the focus: don't guess.
+        return dict(result, status="unverified", power=power)
     result.update(power=power, active_app=fire_app_info(focus) if power == "PowerOn" else None)
     if power != "PowerOn" or focus != session.get("player_app"):
         return end_session(net, session, result)
@@ -1756,6 +1797,9 @@ def run(ctx, cmd, args):
         # "Stop it": the TV of this network's session (else the default TV) goes off, and
         # a Bloomberg start still running on it is told to give up (see check_stop).
         session = current_session(ctx.net) or {}
+        if is_fire(session.get("tv")) and not firetv_enabled():  # Fire TV support turned off since.
+            remember(ctx.net, [], session=None)
+            session = {}
         if not ctx.spec and session.get("tv"):
             ctx.spec = session["tv"]
         tv = ctx.resolve()
