@@ -100,19 +100,29 @@ class Unit(unittest.TestCase):
         t = {k: dict(zip(("id", "letter", "cmd", "kind", "harness", "prompt", "model", "installed"), v))
              for k, v in rows.items()}
         f = "/s/s-x/task.md"
-        q = "\"$(<'/s/s-x/task.md')\""
+        # The launch prompt only points at the brief: the brief is never in
+        # the harness's own argv (a `pkill -f` quoted from it killed a child).
+        q = AS.sq(AS.pointer_prompt(f))
+        self.assertIn(f, q)
+        ad = "'--add-dir=/s/s-x' "
         old_home = AS.HOME
         AS.HOME = "/nonexistent"
         try:
             self.assertEqual(AS.launch_line(t["claude"], f, "opus"),
                              "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; "
-                             "command claude --model 'opus' -- " + q)
-            self.assertEqual(AS.launch_line(t["abby"], f), "command abby " + q)
+                             "command claude --model 'opus' " + ad + "-- " + q)
+            self.assertEqual(AS.launch_line(t["abby"], f), "command abby " + ad + q)
             self.assertEqual(AS.launch_line(t["codex"], f, "m1"), "command codex -m 'm1' -- " + q)
             self.assertEqual(AS.launch_line(t["opencode"], f, "p/m"), "command opencode -m 'p/m' --prompt " + q)
-            self.assertEqual(AS.launch_line(t["copilot"], f, auto=True), "command copilot --allow-all-tools -i " + q)
-            self.assertEqual(AS.launch_line(t["agy"], f, "g"), "command agy --model 'g' -i " + q)
-            self.assertTrue(AS.launch_line(t["grok"], f).endswith("grok -- " + q))
+            self.assertEqual(AS.launch_line(t["copilot"], f, auto=True),
+                             "command copilot --allow-all-tools " + ad + "-i " + q)
+            self.assertEqual(AS.launch_line(t["agy"], f, "g"), "command agy --model 'g' " + ad + "-i " + q)
+            self.assertTrue(AS.launch_line(t["grok"], f).endswith("grok " + ad + "-- " + q))
+            hq = AS.sq(AS.pointer_prompt(f, "[task from @a · agent-spawn s-x]"))
+            self.assertTrue(hq.startswith("'[task from @a · agent-spawn s-x] Your task brief is in "))
+            self.assertEqual(AS.launch_line(t["codex"], f, header="[task from @a · agent-spawn s-x]",
+                                            on_exit="command '/b/agent-spawn' _exited s-x $?"),
+                             "command codex -- " + hq + "; command '/b/agent-spawn' _exited s-x $?")
             with self.assertRaises(AS.Fail) as c:
                 AS.launch_line(dict(t["copilot"], prompt="-p"), f)
             self.assertEqual(c.exception.code, 13)
@@ -216,6 +226,48 @@ class Observe(unittest.TestCase):
                        {"n": 2, "sent_at": t - 20, "status": "pending"}])
         r = self.row(m, state="idle", turn_start=str(t - 20), turn_origin="user - -", turn_end="%d - loud" % (t - 20))
         self.assertEqual(AS.observe(m, r, None)[0], "starting")
+
+    def test_a_dead_harness_fails_its_turn(self):
+        t = self.t
+        m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])
+        AS.write_file(AS.reg(m["id"], "exit.json"), json.dumps(
+            {"at": t - 10, "status": 143, "signal": "SIGTERM", "last_record": "assistant tool_use Bash"}))
+        base = dict(turn_start=str(t - 290), turn_origin="user t1 -")
+        for r in (self.row(m, state="running", **base), None,
+                  # the watcher's own end after the death is no finish
+                  self.row(m, state="idle", turn_end="%d - loud" % (t - 8), **base)):
+            st, _, detail, ch = AS.observe(m, r, None)
+            self.assertEqual(st, "failed", r)
+            self.assertRegex(detail, r"^died: killed by SIGTERM at \d\d:\d\d:\d\d \(exit 143\); "
+                                     r"last transcript record: assistant tool_use Bash$")
+            self.assertEqual(ch.get("status"), "failed")
+        # A real finish before the exit stays done; so does one from the same second with a turn id.
+        self.assertEqual(AS.observe(m, self.row(m, state="idle", turn_end="%d t1 loud" % (t - 20), **base))[0], "done")
+        self.assertEqual(AS.observe(m, self.row(m, state="idle", turn_end="%d t1 loud" % (t - 10), **base))[0], "done")
+        # A harness Mack relaunched in that tab (a newer turn) voids the record.
+        self.assertEqual(AS.observe(m, self.row(m, state="running", turn_start=str(t - 5),
+                                                turn_origin="user t2 -"))[0], "running")
+        # A clean exit keeps a rate-limit failure's own reason.
+        AS.write_file(AS.reg(m["id"], "exit.json"), json.dumps({"at": t - 10, "status": 0, "signal": None}))
+        r = self.row(m, state="idle", limit="weekly", **base)
+        self.assertEqual(AS.observe(m, r, None)[1:3], ("idle", "rate limited: weekly"))
+        self.assertEqual(AS.death_text({"at": t, "status": 1}).split(" at ")[0], "died: exited with status 1")
+
+    def test_last_record(self):
+        p = os.path.join(self.dir, "t.jsonl")
+        with open(p, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "x"}, {"type": "tool_use", "name": "Bash"}]}}) + "\n")
+            f.write(json.dumps({"type": "file-history-snapshot"}) + "\n")
+            f.write(json.dumps({"type": "cost-state", "modelUsage": {}}) + "\n")
+            f.write(json.dumps({"type": "api-request-blob", "message": {"content": [{"type": "text"}]}}) + "\n")
+        self.assertEqual(AS.last_record(p, claude=True), "assistant tool_use Bash")
+        self.assertEqual(AS.last_record(p), "api-request-blob text")
+        with open(p, "a") as f:
+            f.write(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "shell"}}) + "\n")
+        self.assertEqual(AS.last_record(p), "response_item function_call shell")
+        self.assertEqual(AS.last_record(p + ".missing"), "")
 
 
 class FakeMcp:
@@ -425,8 +477,11 @@ class Live(unittest.TestCase):
             time.sleep(0.1)
         task = self.state / s1 / "task.md"
         self.assertEqual((self.fake / ("autostart-" + s1)).read_text().strip(),
-                         "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; command claude -- "
-                         "\"$(<'%s')\"" % task)
+                         "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; command claude "
+                         "'--add-dir=%s' -- %s; command '%s' _exited %s $?" % (
+                             task.parent, AS.sq(AS.pointer_prompt(str(task), "[task from @a · agent-spawn %s]" % s1)),
+                             self.bin / "agent-spawn", s1))
+        self.assertNotIn("rewrite the parser", (self.fake / ("autostart-" + s1)).read_text())
         self.assertIn("command codex -m 'm9' -- ", (self.fake / ("autostart-" + s2)).read_text())
         env = (self.fake / ("env-" + s1)).read_text().splitlines()
         for kv in ("AGENT_ROLE=child", "AGENT_SPAWN_ID=" + s1, "AGENT_PARENT_PANE=" + self.ppane, "AGENT_PARENT_KEY=a"):
@@ -434,6 +489,7 @@ class Live(unittest.TestCase):
         body = task.read_text()
         self.assertTrue(body.startswith("[task from @a · agent-spawn %s]\n\nrewrite the parser\n" % s1))
         self.assertIn("never run agent-needs-you", body)
+        self.assertIn("never `pkill -f`", body)
         self.assertIn("put it in your final reply", body)
         # Registry: 0600 files in a 0700 dir; the server it belongs to.
         self.assertEqual(stat.S_IMODE(os.stat(self.state / s1).st_mode), 0o700)
@@ -671,6 +727,38 @@ class Live(unittest.TestCase):
         self.assertEqual(self.opt(res["window"], "@agent_spawn_result"), "read")
         self.assertEqual(self.opt(res["window"], "@agent_spawn_mode"), "sync")
         self.assertFalse(self.meta(res["id"])["notify"])
+
+    def test_exited_records_a_death_and_wakes_the_parent(self):
+        s, p, w = self.spawn("--task", "Doomed", "--", "run the server")
+        self.start_turn(w, "p1")
+        r = self.cli("_exited", s, "143")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("killed by SIGTERM", r.stderr)               # said in the tab, too
+        ex = json.loads((self.state / s / "exit.json").read_text())
+        self.assertEqual((ex["status"], ex["signal"], ex["was"]), (143, "SIGTERM", "running"))
+        self.assertRegex((self.state / s / "events.log").read_text(), r"\n\d+ died: killed by SIGTERM at ")
+        for _ in range(100):
+            if self.mcp.calls:
+                break
+            time.sleep(0.1)
+        self.assertIn("%s (claude child %s) 'Doomed' died (killed by SIGTERM at " % (s, p),
+                      self.mcp.calls[-1]["args"]["message"])
+        r = self.cli("result", s)
+        self.assertEqual(r.returncode, 11, r.stderr)
+        self.assertRegex(r.stdout.splitlines()[0], r"^%s failed \(running\): died: killed by SIGTERM at " % s)
+        # Gone from tmux later (the watcher collects the tab): still the death.
+        self.tm("kill-window", "-t", w)
+        self.assertIn("died: killed by SIGTERM", self.cli("result", s).stdout)
+        # A clean exit after a finished turn is only logged: done, no wake.
+        n = len(self.mcp.calls)
+        s2, _, w2 = self.spawn("--", "quick")
+        self.start_turn(w2, "p1")
+        self.end_turn(w2, "p1")
+        self.assertEqual(self.cli("_exited", s2, "0").returncode, 0)
+        self.assertIn("harness exited (status 0) after turn 1 was done", (self.state / s2 / "events.log").read_text())
+        self.assertEqual(self.cli("result", s2).returncode, 0)
+        time.sleep(0.5)
+        self.assertEqual(len(self.mcp.calls), n)
 
     # --- delivery ---
 

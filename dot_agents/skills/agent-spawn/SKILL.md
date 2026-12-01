@@ -117,7 +117,9 @@ the pty `run` call a `timeout_ms` above the wait (e.g. `--timeout 500` with
 
 The child starts with nothing but its directory and your prompt. agent-spawn
 wraps the prompt in a header (`[task from @you · agent-spawn s-…]`) and a
-footer telling it it is a subagent (below), so write only the task:
+footer telling it it is a subagent (below), so write only the task. The
+brief goes to `<registry>/task.md`; the harness is launched with only a
+pointer at that file, so the brief never appears in a process command line:
 
 ```
 Goal: <what and why, in Mack's terms>.
@@ -160,7 +162,9 @@ down). `wait --all` returns at once if any child asks or fails.
 
 **Statuses**: `done`, `needs-input` (a permission prompt or a startup dialog:
 Mack answers it, or you `send` an answer if it asked in words), `failed`
-(with its reason: `weekly reserve`, a limit, "not started"), `gone` (the tab
+(with its reason: `weekly reserve`, a limit, "not started", or `died: killed
+by SIGTERM at 17:15:33 (exit 143); last transcript record: …` when its
+harness exited mid-turn, which wakes you as `… died (…)`), `gone` (the tab
 closed; the result still reads), `cancelled`, and the non-final `starting`,
 `running`, `paused` (agent-pause; never counts as done).
 

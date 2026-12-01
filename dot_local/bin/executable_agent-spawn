@@ -17,9 +17,10 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn report [--status ok|blocked|failed] [--file F|-] [TEXT]   (child)
   agent-spawn whoami [--parent PANE] [--json]
   agent-spawn _deliver ID          internal: the async "finished" wake message
+  agent-spawn _exited ID STATUS    internal: the launch line's record of the harness's exit
   agent-spawn _notify-closed ID [--busy|--idle] [--result R] [--parent-closing]
 
-Every verb but _deliver/_notify-closed takes --parent PANE (the calling
+Every verb but _deliver/_exited/_notify-closed takes --parent PANE (the calling
 agent's pane; tmux-mcp passes its callerPane) and --json. `-` as the whole
 prompt or message reads it from stdin. JSON results carry id, harness,
 status, state, detail, reply, reply_source, truncated, result (the child's
@@ -51,10 +52,17 @@ The child opens in the background (focus never moves) right after the
 parent's last child in the parent's space, born an agent in one targeted tmux
 call (@agent_state idle, @agent_born, @agent_kind, @agent_harness,
 @agent_parent, @agent_parent_pane, @agent_kid_since, @agent_spawn_id,
-@agent_spawn_task, @agent_spawn_mode), with no pool letter (prints `-`). Its
-prompt is a file the tab reads as "$(<task.md)", never shell-parsed. Records
-live in ~/.local/state/agent-spawn/<id>/ (task.md, meta.json, reply.md written
-by the indicator, report.json, events.log; mode 0600) and outlive the tab;
+@agent_spawn_task, @agent_spawn_mode), with no pool letter (prints `-`). The
+brief lives only in task.md: the harness's launch prompt just points at that
+file (with --add-dir on it where reading could prompt), so the brief is never
+in the child's own command line (a `pkill -f` quoted from a brief killed the
+child running it, 2026-11-30). The launch line ends with `_exited ID $?`: when
+the harness returns to the tab's zsh before its turn is over, exit.json and a
+`died` event record why, result/wait report failed "died: killed by SIGTERM at
+17:15:33 (exit 143); last transcript record: ...", and the parent is woken.
+Records live in ~/.local/state/agent-spawn/<id>/ (task.md, meta.json, reply.md
+written by the indicator, report.json, exit.json, events.log; mode 0600) and
+outlive the tab;
 every read or write on a tab first checks its @agent_spawn_id. Plan:
 ~/.claude/projects/-Users-mackhaymond--config-tmux/1947d30c-*/external-
 subagents/plan.md §2. Python 3 stdlib only.
@@ -66,6 +74,7 @@ import json
 import os
 import random
 import re
+import signal
 import string
 import subprocess
 import sys
@@ -105,6 +114,12 @@ HARNESSES = ("claude", "abby", "codex", "opencode", "grok", "copilot", "agy")
 AUTO = {"claude": ["--permission-mode", "acceptEdits"], "abby": ["--permission-mode", "acceptEdits"],
         "copilot": ["--allow-all-tools"], "agy": ["--mode", "auto"], "grok": ["--always-approve"],
         "codex": [], "opencode": []}
+# Harnesses that may ask before reading a file outside their working
+# directory get the brief's directory added (codex reads anywhere under
+# approval_policy=never; opencode's permission.read/external_directory allow *).
+ADD_DIR = ("claude", "abby", "copilot", "agy", "grok")
+# The launch line ends with `<this> _exited ID $?` (the indicator's path).
+SPAWN_BIN = os.environ.get("AGENT_SPAWN_BIN") or os.path.join(HOME, ".local/bin/agent-spawn")
 # Interrupt keys per harness (OpenCode wants Escape twice).
 CANCEL_KEYS = {"opencode": ["Escape", "Escape"]}
 # Claude with vim keys (editorMode "vim") spends the first Escape leaving
@@ -444,9 +459,22 @@ def grok_leader():
         return False
 
 
-def launch_line(row, task_path, model="", auto=False):
-    """The ZSH_AUTOSTART line that starts harness ROW with the task file as
-    its first prompt. Refuses headless (-p) lines."""
+def pointer_prompt(task_path, header=""):
+    """The launch prompt: a pointer at the brief, never the brief itself. A
+    launch argument is the harness process's own command line, so a brief
+    passed inline let `pkill -f <a pattern quoted in the brief>` kill the
+    child running it (2026-11-30)."""
+    return "%sYour task brief is in %s: read that whole file first, then do what it says. " \
+        "(agent-spawn keeps the brief out of your command line on purpose.)" % (
+            header + " " if header else "", task_path)
+
+
+def launch_line(row, task_path, model="", auto=False, header="", on_exit=None):
+    """The ZSH_AUTOSTART line that starts harness ROW with a pointer at the
+    task file as its first prompt (ADD_DIR lets it read that file without a
+    permission prompt), then, when the harness exits, runs ON_EXIT (the
+    `_exited` record; zsh hands it the harness's $?). Refuses headless (-p)
+    lines."""
     hid = row["id"]
     pre = ""
     if hid == "claude":
@@ -464,7 +492,11 @@ def launch_line(row, task_path, model="", auto=False):
         args += [row["model"], sq(model)]
     if auto:
         args += AUTO.get(hid, [])
-    prompt = '"$(<%s)"' % sq(task_path)
+    if hid in ADD_DIR:
+        # `=` form: claude's --add-dir is variadic and would eat abby's
+        # positional prompt as a second directory.
+        args += [sq("--add-dir=" + os.path.dirname(task_path))]
+    prompt = sq(pointer_prompt(task_path, header))
     pf = row["prompt"]
     if pf == "-":
         raise Fail(EXIT_REFUSED, "%s takes no launch prompt" % hid)
@@ -472,6 +504,8 @@ def launch_line(row, task_path, model="", auto=False):
     line = pre + exe + " " + " ".join(args)
     if re.search(r"(^|\s)(-p|--print|--prompt-file)(\s|=|$)", line.replace(prompt, "")):
         raise Fail(EXIT_REFUSED, "refusing a headless launch line for %s: %s" % (hid, line))
+    if on_exit:
+        line += "; " + on_exit
     return line
 
 
@@ -480,6 +514,7 @@ PREAMBLE = """---
 - Your final reply in this turn IS your report to that agent: make it complete and self-contained.
 - Don't commit or push unless the task above says to.
 - Never ask Mack (the user) anything and never run agent-needs-you. If you have a question or are blocked, put it in your final reply; your parent decides whether to bring Mack in.
+- Process command lines (yours, your tool shells') can contain text from this task, so never `pkill -f`/`pgrep -f`/`killall` a pattern quoted from it: it can kill you. Stop a process by its PID or by its port (`lsof -ti :PORT | xargs kill`).
 - Optional: `agent-spawn report --status ok|blocked|failed --file F` hands back a structured report."""
 
 
@@ -506,9 +541,11 @@ def pid_tty(pid):
         return ""
 
 
-def session_record(pane, tty, kinds):
+def session_record(pane, tty, kinds, since=None):
     """The newest live resurrect record (<kind>-<pid>.json, written by every
-    harness's session tracker) for PANE whose pid is on PANE's tty."""
+    harness's session tracker) for PANE whose pid is on PANE's tty. With
+    SINCE (the harness has exited), the newest written at or after SINCE,
+    its pid unchecked."""
     best = None
     for d in resurrect_dirs():
         for path in glob.glob(os.path.join(d, "*-*.json")):
@@ -525,6 +562,10 @@ def session_record(pane, tty, kinds):
             t = mtime(path)
             if best and t <= best[0]:
                 continue
+            if since is not None:
+                if t >= since:
+                    best = (t, rec)
+                continue
             pt = pid_tty(m.group(2))
             if not pt or pt == "??" or (tty and "/dev/" + pt != tty):
                 continue
@@ -536,12 +577,13 @@ def agy_home():
     return os.path.join(HOME, ".gemini", "antigravity-cli")
 
 
-def find_session(kind, pane, row):
-    """(session_id, transcript path) for the agent in PANE, best effort."""
+def find_session(kind, pane, row, since=None):
+    """(session_id, transcript path) for the agent in PANE, best effort
+    (SINCE: see session_record)."""
     sid = path = ""
     rk = {"claude": ("claude",), "codex": ("codex",), "opencode": ("opencode",), "grok": ("grok",),
           "copilot": ("copilot",), "agy": ("agy",)}.get(kind, (kind,))
-    rec = session_record(pane, (row or {}).get("tty", ""), rk) if pane else None
+    rec = session_record(pane, (row or {}).get("tty", ""), rk, since) if pane else None
     if rec:
         sid, path = rec.get("session_id") or "", rec.get("transcript_path") or ""
     if kind == "codex" and row and row.get("rollout"):
@@ -772,7 +814,67 @@ def refresh(meta, row):
     return m
 
 
+def death_of(meta, row):
+    """The harness's exit record (exit.json, written by `_exited` when the
+    harness the tab launched returned to its zsh), or None. A turn that
+    started after it (Mack relaunched the harness in that tab) voids it."""
+    raw = read_file(reg(meta["id"], "exit.json"))
+    try:
+        d = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("at"), int):
+        return None
+    if row is not None and digits(row.get("turn_start")) > d["at"]:
+        return None
+    return d
+
+
+def death_text(d):
+    """`died: killed by SIGTERM at 17:15:33 (exit 143); last transcript
+    record: assistant tool_use Bash`."""
+    at = time.strftime("%H:%M:%S", time.localtime(d["at"]))
+    rc, sig = d.get("status"), d.get("signal")
+    if sig:
+        s = "killed by %s at %s (exit %s)" % (sig, at, rc)
+    elif rc:
+        s = "exited with status %s at %s" % (rc, at)
+    else:
+        s = "exited (status 0) at %s" % at
+    if d.get("last_record"):
+        s += "; last transcript record: %s" % d["last_record"]
+    return "died: " + s
+
+
 def observe(meta, row, tm=None, t=None):
+    """observe_live, unless the harness died (`_exited`) before the latest
+    turn finished: then failed, "died: the harness was killed by SIGTERM at
+    17:15:33 ...". A turn that ended before the exit stays done (a "-" turn
+    end at or after it is the watcher's, not a finish); a non-death failure
+    stays when the harness then exited cleanly."""
+    st, state, detail, ch = observe_live(meta, row, tm, t)
+    if st == "cancelled":
+        return st, state, detail, ch
+    d = death_of(meta, row)
+    if not d:
+        return st, state, detail, ch
+    turn = (meta.get("turns") or [{}])[-1]
+    if st == "done":
+        end = (ch.get("turn_end") or turn.get("turn_end") or 0)
+        rid = ((row or {}).get("turn_end") or "").split()[1:2]
+        if end and (end < d["at"] or (rid and rid[0] != "-" and end <= d["at"])):
+            return st, state, detail, ch
+    if st == "failed" and not d.get("status") and row is not None and detail \
+            and not detail.startswith(("not started", "no turn started")):
+        return st, state, detail, ch
+    if turn.get("status") != "failed":
+        ch["status"] = "failed"
+    if not (ch.get("turn_end") or turn.get("turn_end")):
+        ch["turn_end"] = d["at"]
+    return "failed", state, death_text(d), ch
+
+
+def observe_live(meta, row, tm=None, t=None):
     """The latest turn's (status, state, detail, changes) from a live row
     (None: the tab is gone); changes = turn fields to record. Call refresh()
     first so a turn started without `send` is its own turn."""
@@ -1327,10 +1429,11 @@ def cmd_spawn(a, mode="async"):
     os.makedirs(reg(sid), mode=0o700)
     handle = palias or pkey or pwin.lstrip("@")
     task = one_line(a.task or next((l for l in prompt.splitlines() if l.strip()), ""), 80)
-    body = "[task from @%s · agent-spawn %s]\n\n%s\n\n%s\n" % (handle, sid, prompt.strip("\n"),
-                                                              PREAMBLE.format(handle=handle))
+    header = "[task from @%s · agent-spawn %s]" % (handle, sid)
+    body = "%s\n\n%s\n\n%s\n" % (header, prompt.strip("\n"), PREAMBLE.format(handle=handle))
     write_file(reg(sid, "task.md"), body)
-    auto = launch_line(row, reg(sid, "task.md"), a.model or "", a.auto)
+    auto = launch_line(row, reg(sid, "task.md"), a.model or "", a.auto, header=header,
+                       on_exit="command %s _exited %s $?" % (sq(SPAWN_BIN), sid))
     t0 = now()
     psess_rec = session_record(ppane, "", ("claude", "codex", "opencode", "grok", "copilot", "agy"))
     meta = {
@@ -1781,8 +1884,130 @@ def cmd_deliver(a):
     word = {"done": "finished (done)", "failed": "finished (failed%s)" % (": " + one_line(detail, 60) if detail else ""),
             "needs-input": "needs input (%s)" % one_line(detail, 60), "gone": "is gone",
             "cancelled": "was cancelled"}[st]
+    if st == "failed" and detail.startswith("died: "):
+        word = "died (%s)" % one_line(detail[len("died: "):], 120)
     enqueue(m, "[agent-spawn] %s '%s' %s. Run: agent-spawn result %s" % (child_label(m), m.get("task") or "", word, m["id"]),
             turn=n)
+    return 0
+
+
+def claude_transcript_with(sid, since):
+    """A Claude (or abby) transcript written since SINCE that names spawn SID
+    (its first prompt, the pointer, carries the id): the fallback when the
+    session tracker's record went with the process."""
+    hits = []
+    for base in (".claude/projects", ".claude-abby/projects"):
+        for p in glob.glob(os.path.join(HOME, base, "*", "*.jsonl")):
+            t = mtime(p)
+            if t >= since:
+                hits.append((t, p))
+    for _, p in sorted(hits, reverse=True)[:200]:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                if sid in f.read(65536):
+                    return p
+        except OSError:
+            continue
+    return ""
+
+
+LAST_RECORD_SKIP = ("file-history-snapshot", "summary", "last-prompt", "queue-operation", "cost-state",
+                    "data-flow-records", "bridge-session", "attachment")
+
+
+def last_record(path, claude=False):
+    """The last transcript record of a JSONL transcript, in a few words:
+    `assistant tool_use Bash`, `user tool_result`, `response_item
+    function_call`, `assistant.message`. "" when unreadable. CLAUDE: only
+    user/assistant/system records count."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 262144))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        # Bookkeeping (Claude writes cost-state, data-flow-records,
+        # api-request-blob... around every turn and as it shuts down) says
+        # nothing about what the agent was doing.
+        if not isinstance(e, dict) or e.get("type") in LAST_RECORD_SKIP \
+                or not any(k in e for k in ("message", "payload", "data", "content")):
+            continue
+        if claude and e.get("type") not in ("user", "assistant", "system"):
+            continue
+        words = [str(e.get("type") or "?")]
+        p = e.get("payload")
+        if isinstance(p, dict) and p.get("type"):
+            words.append(str(p["type"]))
+            if p.get("name"):
+                words.append(str(p["name"]))
+        c = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
+        if isinstance(c, list) and c and isinstance(c[-1], dict):
+            words.append(str(c[-1].get("type") or "?"))
+            if c[-1].get("name"):
+                words.append(str(c[-1]["name"]))
+        elif isinstance(c, str):
+            words.append("text")
+        return one_line(" ".join(words), 80)
+    return ""
+
+
+def cmd_exited(a):
+    """The harness the child's tab launched has returned to its zsh (the
+    launch line's last command, given the harness's $?): record why
+    (exit.json, a `died` event) and, when its turn was not over, wake the
+    parent. A clean exit after a finished turn is only logged."""
+    m = need_meta(a.id)
+    rc = int(a.status) if a.status.isdigit() else None
+    sig = None
+    if rc is not None and 128 < rc < 128 + 65:
+        try:
+            sig = signal.Signals(rc - 128).name
+        except ValueError:
+            sig = "signal %d" % (rc - 128)
+    at = now()
+    tm, rows = live_tm(m)
+    row = child_row(m, rows)
+    m, st, _, _ = look(m, row, tm)          # before the record: was the turn over?
+    if st == "gone":
+        # The harness's own exit hooks may have un-marked the tab already.
+        st = (m.get("turns") or [{}])[-1].get("status") or st
+    child = m.get("child") or {}
+    kind = "claude" if child.get("kind") == "abby" else child.get("kind") or ""
+    tsid, path = child.get("session_id") or "", child.get("transcript") or ""
+    if not path:
+        tsid, path = find_session(kind, child.get("pane"), row, since=m.get("created") or 0)
+    if not path and kind == "claude":
+        path = claude_transcript_with(m["id"], m.get("created") or 0)
+    if path and not child.get("transcript"):
+        def fn(x):
+            x["child"]["session_id"] = x["child"].get("session_id") or tsid
+            x["child"]["transcript"] = path
+        update_meta(m["id"], fn)
+    rec = last_record(path, claude=kind == "claude") if path and os.path.isfile(path) else ""
+    n = (m.get("turns") or [{"n": 1}])[-1]["n"]
+    d = {"at": at, "status": rc, "signal": sig, "last_record": rec, "turn": n, "was": st,
+         "pane": child.get("pane"), "transcript": path or None}
+    write_file(reg(m["id"], "exit.json"), json.dumps(d, ensure_ascii=False) + "\n")
+    over = st in ("done", "cancelled")
+    if over:
+        log_event(m["id"], "harness exited (status %s) after turn %d was %s" % (rc, n, st))
+    else:
+        log_event(m["id"], "%s (turn %d was %s)" % (death_text(d), n, st))
+    print("[agent-spawn] %s %s" % (child.get("harness") or "the harness",
+                                   "exited" if over else death_text(d)), file=sys.stderr)
+    if not over and m.get("mode") == "async" and m.get("notify"):
+        try:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "_deliver", m["id"]],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            log_event(m["id"], "died: could not wake the parent (%s)" % e)
     return 0
 
 
@@ -1888,6 +2113,9 @@ def parser():
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("_deliver")
     s.add_argument("id")
+    s = sub.add_parser("_exited")
+    s.add_argument("id")
+    s.add_argument("status", nargs="?", default="")
     s = sub.add_parser("_notify-closed")
     s.add_argument("id")
     b = s.add_mutually_exclusive_group()
@@ -1911,11 +2139,11 @@ def main(argv=None):
             else:
                 print("%s %s %s %s" % (info["id"], info["pane"], info["window"], info["letter"]))
             return 0
-        if v in ("send", "cancel", "close", "result", "_deliver", "_notify-closed") and not valid_id(a.id):
+        if v in ("send", "cancel", "close", "result", "_deliver", "_exited", "_notify-closed") and not valid_id(a.id):
             raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
         return {"run": cmd_run, "wait": cmd_wait, "result": cmd_result, "list": cmd_list, "send": cmd_send,
                 "cancel": cmd_cancel, "close": cmd_close, "report": cmd_report, "whoami": cmd_whoami,
-                "_deliver": cmd_deliver, "_notify-closed": cmd_notify_closed}[v](a)
+                "_deliver": cmd_deliver, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
     except Fail as e:
         print("agent-spawn: %s" % e.msg, file=sys.stderr)
         return e.code
