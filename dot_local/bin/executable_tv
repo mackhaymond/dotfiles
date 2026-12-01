@@ -18,12 +18,16 @@
   tv use <tv>             make <tv> the default TV on this network
   tv discover [--timeout S]   look for TVs (SSDP); mostly for --json
   tv session [--cached]   what this network's last launch is still playing (--cached: no TV I/O)
-  tv picker               open the TV Picker window
 
 Options (before or after the command):
   --tv <serial|name|ip>   which TV (default: the last one used on this network, if
                           it answers; else the only TV found; else an error)
   --json                  machine-readable output; errors are {"ok":false,"error":...}
+  --hud                   also show progress/result as a Hammerspoon alert (the hyper+y
+                          hotkey runs `tv b --hud`)
+
+Bloomberg (`tv b`) installs the Bloomberg app from the Roku Channel Store first if the
+TV doesn't have it, then lands on live TV and checks that it's actually playing live.
 
 TVs are found by SSDP (ST: roku:ecp) and remembered per network (keyed by the default
 gateway's MAC) in ~/.local/state/tv/state.json, with each TV's recently launched apps.
@@ -54,8 +58,7 @@ import xml.etree.ElementTree as ET
 
 HOME = Path.home()
 STATE_FILE = Path(os.environ.get("TV_STATE") or HOME / ".local/state/tv/state.json")
-PICKER_APP = HOME / ".local/share/tv/TV Picker.app"
-OPEN = "/usr/bin/open"
+HS = "/opt/homebrew/bin/hs"
 PORT = 8060
 SSDP_ADDR = ("239.255.255.250", 1900)
 DISCOVER_TIMEOUT = 1.5
@@ -75,7 +78,8 @@ BLOOMBERG = "54000"
 #      `verify_timeout` s; if not, send `retry_keys` once and poll `retry_timeout` s more;
 #      still not: error `fail`.
 PRESETS = {
-    "bbtv": {"name": "Bloomberg TV Live", "app": BLOOMBERG, "params": {},
+    "bbtv": {"name": "Bloomberg TV Live", "app": BLOOMBERG, "app_name": "Bloomberg", "install": True,
+             "params": {},
              # Measured on the house TV: no deep link reaches live TV; Down, Select on the
              # app's home row does. 5 s settle lost the keys, 12 s worked.
              "load": 15, "wait": 11, "warm_wait": 1.5,
@@ -89,6 +93,11 @@ ALIASES = {"bloomberg": "preset:bbtv", "b": "preset:bbtv", "btv": "preset:bbtv",
 # YouTube, ESPN, Live TV, Netflix, HBO Max, Hulu.
 COMMON = ["837", "34376", "tvinput.dtv", "12", "61322", "2285"]
 POWER_WAIT = 8
+# Installing a missing preset app: /install/<id> opens its Channel Store page, which
+# takes a few seconds to load; Select then adds a free channel ("Add channel" is the
+# focused button). UNVERIFIED on hardware: the house TV already has Bloomberg.
+STORE_LOAD = 7
+INSTALL_WAIT = 90
 BLOCKED = ("app list blocked — set TV Settings › System › Advanced system settings › "
            "Control by mobile apps › Network access to Default")
 
@@ -639,13 +648,38 @@ def wait_for(check, seconds):
         time.sleep(0.5)
 
 
+def installed(host, app):
+    """True/False, or None when the app list can't be read (Limited mode)."""
+    try:
+        return any(i == app for i, _, _ in app_list(host))
+    except TVError:
+        return None
+
+
+def ensure_installed(ctx, app, name):
+    """Add `app` from the Roku Channel Store when the TV doesn't have it. True if it installed."""
+    host = ctx.host
+    if installed(host, app) is not False:  # Installed, or can't tell: just try launching.
+        return False
+    hud(f"Installing {name} on {ctx.tv['name']}…")
+    post(host, f"install/{app}")
+    time.sleep(STORE_LOAD)
+    post(host, "keypress/Select")
+    if wait_for(lambda: installed(host, app), INSTALL_WAIT):
+        time.sleep(2)  # Let the store's "added" dialog settle before launching.
+        return True
+    fail(f"{name} isn't installed yet — finish adding it on the TV's Channel Store screen, then try again")
+
+
 def run_preset(ctx, key):
     """Run a preset (see PRESETS); extra fields for the launch result."""
     preset = PRESETS[key]
     host, app = ctx.host, preset["app"]
     live = preset.get("verify") == "live"
     if live and playing_live(host, app):
-        return {"live": True}
+        return {"live": True, "already": True}
+    if preset.get("install") and ensure_installed(ctx, app, preset.get("app_name") or preset["name"]):
+        hud(f"Starting {preset['name']}…")
     if active_app(host) == app:
         settle = preset.get("warm_wait", 1.5)
     else:
@@ -776,25 +810,18 @@ def discovery(ctx, timeout):
     return {"network": net, "default": default, "tvs": [{k: tv.get(k) for k in keys_order} for tv in tvs]}
 
 
-def launch_picker():
-    """Open the TV Picker window, (re)building it first when its Swift sources changed.
-    Opening it while it is already up closes it (the app toggles on reopen)."""
-    import importlib.util
-    build_py = HOME / ".config/tv/picker/build.py"
-    app = PICKER_APP
-    if build_py.exists():
-        spec = importlib.util.spec_from_file_location("tv_picker_build", build_py)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        try:
-            app = module.ensure_built()
-        except Exception as error:  # a failed rebuild still opens the last good app
-            print(f"tv: picker rebuild failed ({type(error).__name__}: {error})", file=sys.stderr)
-    if not app.exists():
-        fail("picker not built (missing ~/.config/tv/picker/build.py?)")
-    # run, not exec, so `--json picker` can still answer {"ok": true}.
-    if subprocess.run([OPEN, "-a", str(app)], stdin=subprocess.DEVNULL).returncode != 0:
-        fail(f"couldn't open {app}")
+HUD = False  # --hud: mirror progress/results as Hammerspoon alerts (the hyper+y hotkey).
+
+
+def hud(text, seconds=2.5):
+    if not HUD or not os.path.exists(HS):
+        return
+    lua = f"hs.alert.closeAll(0); hs.alert.show({json.dumps(text, ensure_ascii=False)}, {seconds})"
+    try:
+        subprocess.run([HS, "-c", lua], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 BUTTONS = {"home": "Home", "back": "Back", "ok": "Select", "select": "Select", "play": "Play", "pause": "Play",
@@ -823,7 +850,10 @@ def run(ctx, cmd, args):
             if line:
                 print(line)
     elif cmd in ("bloomberg", "b", "btv"):
-        result = launch(ctx, "preset:bbtv", PRESETS["bbtv"]["name"])
+        name = PRESETS["bbtv"]["name"]
+        hud(f"{name} → {ctx.resolve()['name']}…", seconds=20)
+        result = launch(ctx, "preset:bbtv", name)
+        hud(f"{name} is {'already ' if result.get('already') else ''}on {ctx.tv['name']}")
         return result if ctx.json else None
     elif cmd in ("app", "launch"):
         if not args:
@@ -910,9 +940,6 @@ def run(ctx, cmd, args):
         ctx.did()
         return out({"ok": True, "tv": tv["id"], "name": tv["name"], "host": tv["host"]},
                    f"default TV on this network: {tv['name']} ({tv['id']}, {tv['host']})")
-    elif cmd == "picker":
-        launch_picker()
-        return {"ok": True} if ctx.json else None
     elif cmd in ("-h", "--help", "help"):
         return out({"ok": True, "help": __doc__.strip()}, __doc__.strip())
     else:
@@ -921,7 +948,8 @@ def run(ctx, cmd, args):
 
 
 def parse(argv):
-    """(spec, json, command, args). --json/--tv are global; after `type`/`key` they are text."""
+    """(spec, json, command, args). --json/--tv/--hud are global; after `type`/`key` they are text."""
+    global HUD
     spec, as_json, rest = None, False, []
     i = 0
     while i < len(argv):
@@ -929,6 +957,8 @@ def parse(argv):
         literal = rest and rest[0] in ("type", "key")
         if not literal and arg == "--json":
             as_json = True
+        elif not literal and arg == "--hud":
+            HUD = True
         elif not literal and arg == "--tv":
             if i + 1 >= len(argv):
                 raise TVError("usage: --tv <serial|name|ip>")
@@ -952,6 +982,7 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
         return 0
     except TVError as error:
+        hud(f"TV: {error}", seconds=5)
         if as_json:
             print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
         else:

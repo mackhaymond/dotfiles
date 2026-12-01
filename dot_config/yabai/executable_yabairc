@@ -38,7 +38,6 @@ YABAI_LAYERS_REFRESH="/usr/bin/notifyutil -p com.mackhaymond.layerbar.refresh"
 
 yabai -m rule --add app="^System Settings$" manage=off
 yabai -m rule --add app="^Calculator$" manage=off
-yabai -m rule --add app="^TV Picker$" manage=off   # hyper+y popup (~/.local/bin/tv)
 yabai -m rule --add app="^BetterTouchTool$" manage=off
 yabai -m rule --add app="^Karabiner-Elements$" manage=off
 yabai -m rule --add app="^python$" manage=off

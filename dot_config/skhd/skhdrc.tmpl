@@ -144,8 +144,9 @@ hyper + fn - s : {{ .chezmoi.homeDir }}/code/various_scripts/display_sleep_lock.
 # matches below that, so the reason may no longer hold; the chord stayed as is.
 hyper + fn - 0x2C : /opt/homebrew/bin/hs -c "yabaiHelpToggle()"
 
-# hyper+y : TV picker — pick a Roku TV on this network (default = last used here),
-# then put something on it (Bloomberg TV Live first) / volume / power. Press again
-# to hide. The app is resident (LaunchAgent co.mackhaymond.tv-picker) and SIGUSR1
-# toggles it in a few ms; if it isn't running, `tv picker` builds + starts it.
-hyper - y : /usr/bin/pkill -USR1 -x tv-picker || {{ .chezmoi.homeDir }}/.local/bin/tv picker
+# hyper+y : Bloomberg TV live on the Roku TV (the last one used on this network):
+# wakes the TV, installs the Bloomberg app if missing, lands on live TV and checks it
+# is playing; progress/result as a Hammerspoon alert. No-op if it's already live.
+# (`tv` = ~/.local/bin/tv. The fuller TV Picker popup is archived on the
+# chezmoi branch archive/tv-full.)
+hyper - y : {{ .chezmoi.homeDir }}/.local/bin/tv b --hud
