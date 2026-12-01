@@ -1,0 +1,97 @@
+// --render: the card drawn offscreen from fixtures, for checking the design without
+// showing a window to anyone.
+import Cocoa
+
+func renderCard(to out: String) -> Never {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    func fail(_ message: String) -> Never {
+        FileHandle.standardError.write(Data("render: \(message)\n".utf8))
+        exit(64)
+    }
+    guard let directory = option("--fixture") ?? ProcessInfo.processInfo.environment["TV_PICKER_FIXTURE"] else {
+        fail("--fixture DIR is required")
+    }
+    let backend = FixtureBackend(URL(fileURLWithPath: (directory as NSString).expandingTildeInPath, isDirectory: true))
+    let state = option("--state") ?? "ready"
+    let model = PickerModel(backend: backend)
+
+    let found: Discovery
+    switch backend.load("discover.json") as Result<Discovery, BackendError> {
+    case .success(let value): found = value
+    case .failure(let error): fail(error.message)
+    }
+
+    model.prepareForShow()
+    if let name = option("--session") {
+        // As a show would go: the cached session first, then the TV's answer.
+        let reply: Result<SessionReply, BackendError> = backend.load("session-\(name).json")
+        guard case .success(let live) = reply else { fail("no fixtures/session-\(name).json") }
+        guard let session = live.session ?? live.endedSession else { fail("session-\(name).json has no session") }
+        model.adopt(session, network: live.network)
+        model.discovered(found)
+        if state != "cached" { model.apply(live) }
+    } else {
+        model.discovered(found)
+    }
+    if let select = option("--select").flatMap(Int.init), model.tvs.indices.contains(select - 1) { model.tvIndex = select - 1 }
+    guard let tv = model.tv else { fail("the fixture has no TVs") }
+
+    func starting(_ label: String) {
+        let session = Session(tv: tv.id, tvName: tv.name, app: Bloomberg.preset, appName: Bloomberg.title,
+                              playerApp: Bloomberg.app, started: Date().timeIntervalSince1970)
+        model.nowPlaying = NowPlaying(session: session, status: "starting")
+        model.step = .playing
+        model.activity = .working(label)
+    }
+
+    switch state {
+    case "ready", "cached": break
+    case "loading": model.discovery = .loading
+    case "empty":
+        var none = found
+        none.tvs = []
+        model.discovery = .loaded(none)
+    case "error":
+        model.step = .tvs
+        model.activity = .failed("Beta Theta TV didn’t answer (timed out after 5 s). Is it on this Wi-Fi?")
+    case "armed": model.powerArmed = tv.id
+    case "starting": starting("Starting Bloomberg TV…")
+    case "installing": starting("Installing Bloomberg if needed…")
+    case "started":
+        starting("")
+        model.activity = .idle
+        model.nowPlaying?.status = "playing"
+        model.nowPlaying?.live = true
+        model.ack = "Bloomberg TV is on"
+    case "ack":
+        model.ack = "Volume up"
+        model.flash = .volumeUp
+    default: fail("unknown --state \(state)")
+    }
+
+    let window = PickerController.makeWindow(layout: model.step)
+    if let name = option("--appearance") {
+        window.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua)
+    }
+    window.contentView = PickerController.root(model: model, layout: model.step, asKey: true)
+    write(window, to: URL(fileURLWithPath: (out as NSString).expandingTildeInPath))
+    exit(0)
+}
+
+private func write(_ window: NSWindow, to file: URL) {
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+    guard let view = window.contentView?.superview else { exit(1) }
+    let size = view.bounds.size
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2),
+                                     pixelsHigh: Int(size.height * 2), bitsPerSample: 8, samplesPerPixel: 4,
+                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0, bitsPerPixel: 0) else { exit(1) }
+    rep.size = size
+    view.cacheDisplay(in: view.bounds, to: rep)
+    guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+    do { try png.write(to: file) } catch {
+        FileHandle.standardError.write(Data("render: \(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}

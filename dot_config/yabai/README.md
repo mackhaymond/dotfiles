@@ -367,7 +367,7 @@ Bare-hyper bsp cluster: directional focus, resize, balance, split-orientation, a
 | `hyper + fn - b` | Fn+B | `yabai_skhd_mode.sh` | Toggle space layout (bsp ↔ stack) |
 | `hyper + fn - s` | Fn+S | `display_sleep_lock.sh` | Sleep displays now (+ session locks via the immediate screen-lock policy). On the fn layer: bare `hyper-s` is reserved for Arc (was BetterTouchTool). Must always work, even over an agent-held display-awake assertion — forced sleep overrides idle assertions (cua v2 canaries this) |
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | `hs -c "yabaiHelpToggle()"` | Toggle the on-screen keybind help overlay (Hammerspoon, `init.lua`); `Esc` also closes it |
-| `hyper - y` | Y | `~/.local/bin/tv b --hud` | Bloomberg TV live on the Roku TV last used on this network: wakes it, installs the Bloomberg app if missing, lands on live TV and verifies it; Hammerspoon alert shows progress/result. Not yabai code. (The fuller TV Picker popup is archived on chezmoi branch `archive/tv-full`.) |
+| `hyper - y` | Y | `pkill -USR1 -x tv-picker \|\| tv picker` | TV Picker popup: pick a Roku on this network (default = last used here) and Bloomberg TV goes live on it (wakes it, installs the app if missing); opens straight to the Now-playing remote (power, mute, volume, play, home) when it's already on. Press again to hide. Resident app (LaunchAgent `co.mackhaymond.tv-picker`, yabai `manage=off`); not yabai code — `~/.local/bin/tv` + `~/.config/tv/picker/`. Other apps/search/pins archived on chezmoi branch `archive/tv-full` |
 
 #### Native-Fullscreen App Access (Hyper)
 
@@ -1063,7 +1063,7 @@ git push origin main
 | `hyper - 4` | 4 | Focus 2nd native-fullscreen app | ordinal 2 |
 | `hyper - 5` … `hyper - 9` | 5–9 | Focus 3rd … 7th native-fullscreen app | ordinals 3–7; no-op if absent |
 | **System / Help** |
-| `hyper - y` | Y | Bloomberg TV live on the TV | `tv b --hud` (`~/.local/bin/tv`); installs the app if missing, no-op if already live |
+| `hyper - y` | Y | TV picker: pick a TV → Bloomberg live; Now-playing remote | `tv picker` (`~/.local/bin/tv`); press again to hide |
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | Toggle the on-screen keybind help overlay | Hammerspoon `yabaiHelpToggle` (`init.lua`). On the fn layer for a historical reason: under the skhd daemon, bare `hyper+/` was swallowed by macOS's reserved `cmd+?` before skhd's event tap; Karabiner matches below that, so it may no longer apply |
 | `esc` | Escape | Close the help overlay | Active only while the overlay is showing |
 

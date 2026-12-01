@@ -1,0 +1,95 @@
+#!/bin/bash
+# TV Picker: build the app (if its sources changed) and install the LaunchAgent
+# co.mackhaymond.tv-picker, which keeps it resident and hidden so hyper+y
+# (`pkill -USR1 -x tv-picker`) shows it in a few ms. Sources: ~/.config/tv/picker/
+# (dot_config/tv/picker); backend: ~/.local/bin/tv. Same install pattern as
+# run_onchange_after_snooze-launchagent.sh.tmpl.
+#
+# run_onchange: re-runs when this rendered text changes. The Swift sources'
+# hash is included below so a source change also re-runs it (build.py then
+# rebuilds and kickstarts the job itself).
+# sources: {{ range (glob (joinPath .chezmoi.sourceDir "dot_config/tv/picker/*.swift")) }}{{ include . | sha256sum | trunc 12 }} {{ end }}{{ include (joinPath .chezmoi.sourceDir "dot_config/tv/picker/executable_build.py") | sha256sum | trunc 12 }}
+#
+# Off by hand: launchctl bootout gui/$(id -u)/co.mackhaymond.tv-picker
+{{- if ne .chezmoi.os "darwin" }}
+echo "[tv-picker] not macOS; no LaunchAgent"
+exit 0
+{{- end }}
+set -uo pipefail
+
+LABEL=co.mackhaymond.tv-picker
+PLIST={{ joinPath .chezmoi.homeDir "Library/LaunchAgents/co.mackhaymond.tv-picker.plist" | quote }}
+STATE_DIR={{ joinPath .chezmoi.homeDir ".local/state/tv" | quote }}
+BUILD={{ joinPath .chezmoi.homeDir ".config/tv/picker/build.py" | quote }}
+DOMAIN="gui/$(id -u)"
+
+mkdir -p "$STATE_DIR" "$(dirname "$PLIST")"
+
+# The job runs the built binary, so build first (no-op when the hash matches).
+"$BUILD" >/dev/null || { echo "[tv-picker] build failed (see: $BUILD --force)" >&2; exit 1; }
+
+want=$(cat <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>co.mackhaymond.tv-picker</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{ .chezmoi.homeDir }}/.local/share/tv/TV Picker.app/Contents/MacOS/tv-picker</string>
+		<string>--resident</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>{{ .chezmoi.homeDir }}/.local/bin:{{ .homebrew_prefix }}/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/tv/picker.log</string>
+	<key>StandardErrorPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/tv/picker.log</string>
+</dict>
+</plist>
+PLIST_EOF
+)
+
+changed=0
+if [ ! -f "$PLIST" ] || [ "$(cat "$PLIST")" != "$want" ]; then
+    printf '%s\n' "$want" >"$PLIST.tmp.$$" && mv -f "$PLIST.tmp.$$" "$PLIST" || {
+        echo "[tv-picker] could not write $PLIST" >&2; rm -f "$PLIST.tmp.$$"; exit 1; }
+    plutil -lint "$PLIST" >/dev/null || { echo "[tv-picker] $PLIST does not lint" >&2; exit 1; }
+    changed=1
+    echo "[tv-picker] wrote $PLIST"
+fi
+
+loaded=0
+launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && loaded=1
+if [ "$changed" = 0 ] && [ "$loaded" = 1 ]; then
+    echo "[tv-picker] $LABEL is up to date and loaded"
+    exit 0
+fi
+
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    if launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null; then
+        echo "[tv-picker] loaded $LABEL"
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "[tv-picker] launchctl bootstrap $DOMAIN $PLIST failed" >&2
+exit 1

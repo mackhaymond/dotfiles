@@ -18,13 +18,13 @@
   tv use <tv>             make <tv> the default TV on this network
   tv discover [--timeout S]   look for TVs (SSDP); mostly for --json
   tv session [--cached]   what this network's last launch is still playing (--cached: no TV I/O)
+  tv picker               open the TV Picker window (hyper+y): pick a TV → Bloomberg live + remote
 
 Options (before or after the command):
   --tv <serial|name|ip>   which TV (default: the last one used on this network, if
                           it answers; else the only TV found; else an error)
   --json                  machine-readable output; errors are {"ok":false,"error":...}
-  --hud                   also show progress/result as a Hammerspoon alert (the hyper+y
-                          hotkey runs `tv b --hud`)
+  --hud                   also show progress/result as a Hammerspoon alert
 
 Bloomberg (`tv b`) installs the Bloomberg app from the Roku Channel Store first if the
 TV doesn't have it, then lands on live TV and checks that it's actually playing live.
@@ -59,6 +59,8 @@ import xml.etree.ElementTree as ET
 HOME = Path.home()
 STATE_FILE = Path(os.environ.get("TV_STATE") or HOME / ".local/state/tv/state.json")
 HS = "/opt/homebrew/bin/hs"
+PICKER_APP = HOME / ".local/share/tv/TV Picker.app"
+OPEN = "/usr/bin/open"
 PORT = 8060
 SSDP_ADDR = ("239.255.255.250", 1900)
 DISCOVER_TIMEOUT = 1.5
@@ -810,7 +812,28 @@ def discovery(ctx, timeout):
     return {"network": net, "default": default, "tvs": [{k: tv.get(k) for k in keys_order} for tv in tvs]}
 
 
-HUD = False  # --hud: mirror progress/results as Hammerspoon alerts (the hyper+y hotkey).
+def launch_picker():
+    """Open the TV Picker window, (re)building it first when its Swift sources changed.
+    The cold-start fallback of hyper+y (normally the resident app is just signalled)."""
+    import importlib.util
+    build_py = HOME / ".config/tv/picker/build.py"
+    app = PICKER_APP
+    if build_py.exists():
+        spec = importlib.util.spec_from_file_location("tv_picker_build", build_py)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        try:
+            app = module.ensure_built()
+        except Exception as error:  # a failed rebuild still opens the last good app
+            print(f"tv: picker rebuild failed ({type(error).__name__}: {error})", file=sys.stderr)
+    if not app.exists():
+        fail("picker not built (missing ~/.config/tv/picker/build.py?)")
+    # run, not exec, so `--json picker` can still answer {"ok": true}.
+    if subprocess.run([OPEN, "-a", str(app)], stdin=subprocess.DEVNULL).returncode != 0:
+        fail(f"couldn't open {app}")
+
+
+HUD = False  # --hud: mirror progress/results as Hammerspoon alerts.
 
 
 def hud(text, seconds=2.5):
@@ -940,6 +963,9 @@ def run(ctx, cmd, args):
         ctx.did()
         return out({"ok": True, "tv": tv["id"], "name": tv["name"], "host": tv["host"]},
                    f"default TV on this network: {tv['name']} ({tv['id']}, {tv['host']})")
+    elif cmd == "picker":
+        launch_picker()
+        return {"ok": True} if ctx.json else None
     elif cmd in ("-h", "--help", "help"):
         return out({"ok": True, "help": __doc__.strip()}, __doc__.strip())
     else:
