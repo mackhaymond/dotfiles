@@ -157,6 +157,7 @@ def get(host, path, timeout=REQUEST_TIMEOUT):
 
 
 def post(host, path):
+    check_stop()
     try:
         status = http(host, path, method="POST")[0]
     except urllib.error.HTTPError as error:
@@ -395,6 +396,26 @@ def global_last(state):
     hosts = [(entry["tvs"][serial].get("seen", 0), entry["tvs"][serial].get("host"))
              for entry in state["networks"].values() if serial in entry.get("tvs", {})]
     return serial, max(hosts)[1] if hosts else None
+
+
+def stop_file(serial):
+    return STATE_FILE.parent / f"{serial}.stop"
+
+
+# (serial, start time) of the preset this process is running. `tv off` touches the TV's
+# stop file, and a running preset then gives up at its next step (post / wait), so it
+# can't send launch/keys that wake the TV back up.
+RUNNING = None
+
+
+def check_stop():
+    if RUNNING:
+        serial, started = RUNNING
+        try:
+            if stop_file(serial).stat().st_mtime >= started:
+                raise TVError("stopped — the TV was turned off")
+        except FileNotFoundError:
+            pass
 
 
 @contextmanager
@@ -643,6 +664,7 @@ def send_steps(host, steps):
 def wait_for(check, seconds):
     deadline = time.monotonic() + seconds
     while True:
+        check_stop()
         if check():
             return True
         if time.monotonic() >= deadline:
@@ -695,7 +717,7 @@ def run_preset(ctx, key):
         except ValueError:
             pass
     if preset.get("keys"):
-        time.sleep(settle)
+        wait_for(lambda: False, settle)  # A sleep that a `tv off` can cut short.
         send_steps(host, preset["keys"])
     if not live:
         return {}
@@ -713,7 +735,10 @@ def launch(ctx, target, name=None):
     if target.startswith("preset:"):
         # Held for the whole run; remote commands never take it. A second run waits, then
         # run_preset's "already live?" check makes it a no-op instead of keys into a loading app.
-        with run_lock(ctx.resolve()["id"]):
+        global RUNNING
+        serial = ctx.resolve()["id"]
+        RUNNING = (serial, time.time())  # Before the lock: an off pressed while we wait still stops us.
+        with run_lock(serial):
             ensure_on(ctx)
             extra = run_preset(ctx, target[7:])
     else:
@@ -884,10 +909,25 @@ def run(ctx, cmd, args):
         target, name = app_id(ctx, args[0])
         result = launch(ctx, target, name)
         return result if ctx.json else None
+    elif cmd == "off":
+        # "Stop it": the TV of this network's session (else the default TV) goes off, and
+        # a Bloomberg start still running on it is told to give up (see check_stop).
+        session = current_session(ctx.net) or {}
+        if not ctx.spec and session.get("tv"):
+            ctx.spec = session["tv"]
+        tv = ctx.resolve()
+        try:
+            stop_file(tv["id"]).parent.mkdir(parents=True, exist_ok=True)
+            stop_file(tv["id"]).touch()
+        except OSError:
+            pass
+        keys(ctx, "PowerOff")
+        if session.get("tv") == tv["id"]:
+            remember(ctx.net, [], session=None)
+        hud(f"{tv['name']} off")
+        return ok() if ctx.json else None
     elif cmd in BUTTONS:
         keys(ctx, BUTTONS[cmd])
-        if cmd == "off" and (current_session(ctx.net) or {}).get("tv") == ctx.tv["id"]:
-            remember(ctx.net, [], session=None)
         return ok() if ctx.json else None
     elif cmd == "session":
         if args not in ([], ["--cached"]):
