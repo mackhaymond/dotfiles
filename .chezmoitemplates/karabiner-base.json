@@ -289,6 +289,25 @@
                                 "type": "basic"
                             },
                             {
+                                "description": "Single-window pinned apps: cmd+w closes the window unless it is the app's last window on its home space (yabai_close.sh, which re-sends cmd+w via Hammerspoon otherwise). NOT Arc/Zen/WezTerm/agent apps, where cmd+w closes a tab. Subset of the cmd+m bundle ids: keep in step.",
+                                "conditions": [
+                                    {
+                                        "type": "frontmost_application_if",
+                                        "bundle_identifiers": [
+                                            "^com\\.todoist\\.mac\\.Todoist$", "^com\\.granola\\.app$", "^com\\.readdle\\.SparkDesktop-setapp$",
+                                            "^com\\.cron\\.electron$", "^com\\.apple\\.MobileSMS$", "^com\\.anthropic\\.claudefordesktop$",
+                                            "^com\\.openai\\.codex$"
+                                        ]
+                                    }
+                                ],
+                                "from": {
+                                    "key_code": "w",
+                                    "modifiers": { "mandatory": ["command"], "optional": ["caps_lock"] }
+                                },
+                                "to": [{ "shell_command": "$HOME/code/various_scripts/yabai_close.sh" }],
+                                "type": "basic"
+                            },
+                            {
                                 "description": "Swallow hyper+period: command+control+option+shift+period is macOS's full-sysdiagnose keychord (fired by accident 2026-11-04, ~400MB archive + Finder reveal).",
                                 "from": {
                                     "key_code": "period",

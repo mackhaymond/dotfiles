@@ -131,3 +131,4 @@ Panes & more	⌃S ⏎	tmux-fzf: commands, windows, panes…			tmux-fzf (⌃S ⌃
 Panes & more	⌘Q	Quit WezTerm: press it 5× quickly			WezTerm
 Panes & more	⌘M	Minimize, but never a pinned window			pinned apps and browsers (Karabiner)
 Panes & more	⌘H	Off: these apps never hide			pinned apps and browsers (Karabiner)
+Panes & more	⌘W	Close, but never a pinned app's last window on its home			Todoist, Granola, Spark, Notion Calendar, Messages, Claude, ChatGPT (Karabiner)
