@@ -62,6 +62,16 @@ yabai -m rule --add app="^TI-Nspire$" manage=off
 yabai -m rule --add app="^LiveMath Maker$" manage=off
 yabai -m rule --add app="^Antidote$" manage=off
 
+# Granola's meeting "Nub" (the little floating recording widget) is an always-on-top
+# panel Granola puts on EVERY space (setVisibleOnAllWorkspaces). After a space switch
+# macOS activates the owner of the topmost window on the new space -- the Nub -- so
+# Granola became the front app, its main window took key, and macOS swooshed to
+# `schedule` on nearly every space change (diagnosed 2026-12-01, Granola 7.891.1:
+# application_activated within ~2ms of space_changed, no yabai script involved).
+# Un-sticking it stops that; the Nub then lives on one space (schedule, via the pin
+# rule) instead of following you. Re-applied to existing windows by every rule --apply.
+yabai -m rule --add label=granola_nub app="^Granola$" title="^Nub$" sticky=off
+
 # window_created hook. The "terminal" space is NOT reserved -- other windows may
 # land on it and stay (no bounce). This hook only: (1) re-pins the Arc MAIN
 # windows via Hammerspoon on any new Arc window, and (2) nudges a NORMAL WezTerm
