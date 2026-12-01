@@ -296,26 +296,14 @@ def gateway_mac(gateway, ping=True):
     return ":".join(part.zfill(2) for part in mac.group(1).lower().split(":")) if mac else None
 
 
-_gateway = []  # The LAN router network_key() found, recorded with its network.
-
-
 def network_key(ping=True):
     """gw-mac:<mac> of the LAN router, gw-ip:<ip> when its MAC is unknown, else none.
-    ping=False (fast path): with the MAC not in the ARP cache, a known network whose
-    router had this IP stands in for gw-ip."""
+    ping=False (fast path) never pings, so an uncached MAC gives gw-ip."""
     gateway = lan_gateway()
     if not gateway:
         return "none"
-    _gateway[:] = [gateway]
     mac = gateway_mac(gateway, ping=ping)
-    if mac:
-        return f"gw-mac:{mac}"
-    if not ping:
-        known = [key for key, entry in load_state()["networks"].items()
-                 if key.startswith("gw-mac:") and entry.get("gateway") == gateway]
-        if len(known) == 1:
-            return known[0]
-    return f"gw-ip:{gateway}"
+    return f"gw-mac:{mac}" if mac else f"gw-ip:{gateway}"
 
 
 # ---------------------------------------------------------------- state
@@ -362,8 +350,6 @@ def remember(net, tvs, last=None, app=None, session=False):
     the network's session (a dict sets it, None clears it, False leaves it alone)."""
     def change(state):
         entry = network_state(state, net)
-        if net.startswith("gw-mac:") and _gateway:
-            entry["gateway"] = _gateway[0]
         if session is None:
             entry.pop("session", None)
         elif session:
@@ -855,7 +841,9 @@ def run(ctx, cmd, args):
             fail("usage: tv session [--cached]")
         if args:  # No TV I/O: just this network's stored session.
             net = network_key(ping=False)
-            data = {"network": net, "session": current_session(net)}
+            # Only a router MAC identifies a network: router IPs (192.168.1.1 …) repeat
+            # everywhere, so without the MAC show nothing; the live check follows anyway.
+            data = {"network": net, "session": current_session(net) if net.startswith("gw-mac:") else None}
         else:
             data = session_check(ctx)
         if ctx.json:
