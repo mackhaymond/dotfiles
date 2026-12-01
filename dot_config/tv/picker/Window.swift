@@ -77,8 +77,13 @@ final class PickerController: NSObject, NSWindowDelegate {
         watch = model.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.relayout() }
         }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.shown, event.window === self.window || event.window == nil else { return event }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyUp {  // Letting go of a held volume arrow ends the hold.
+                if event.keyCode == 125 || event.keyCode == 126 { self.model.endHold() }
+                return event
+            }
+            guard self.shown, event.window === self.window || event.window == nil else { return event }
             return self.handle(event) ? nil : event
         }
     }
@@ -259,8 +264,8 @@ final class PickerController: NSObject, NSWindowDelegate {
 
         if flags.contains(.command) {
             switch (code, characters) {
-            case (126, _): model.press(.volumeUp, repeating: event.isARepeat)
-            case (125, _): model.press(.volumeDown, repeating: event.isARepeat)
+            case (126, _): if once { model.startHold(.volumeUp, key: code) }
+            case (125, _): if once { model.startHold(.volumeDown, key: code) }
             case (51, _): if once { model.requestPowerOff() }
             case (_, "m"): if once { model.press(.mute) }
             case (_, "p"): if once { model.press(.play) }
@@ -300,8 +305,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         case .pairing: break
         case .playing:
             switch code {
-            case 126: model.press(.volumeUp, repeating: event.isARepeat)
-            case 125: model.press(.volumeDown, repeating: event.isARepeat)
+            case 126: if once { model.startHold(.volumeUp, key: code) }  // Repeats come from the hold.
+            case 125: if once { model.startHold(.volumeDown, key: code) }
             case 49: if once { model.press(.play) }
             case 123: model.back()
             default:

@@ -333,6 +333,7 @@ final class PickerModel: ObservableObject {
         visible = false
         showToken += 1
         hides += 1
+        endHold()
         stopPolling()
         reset()
     }
@@ -884,6 +885,43 @@ final class PickerModel: ObservableObject {
             queue.append(.volume(tv: tv.id, step))
         }
         sendNext()
+    }
+
+    private var hold: Timer?
+    private var holdKey: UInt16?
+
+    /// Volume held down (an arrow key or the button): a step now, then ~11 a second
+    /// after a short pause, until `endHold()`. Paced here rather than by key auto-repeat,
+    /// so it repeats the same whatever the keyboard settings, and in the mouse-tracking
+    /// run loop mode too. A held key is checked each tick, in case its key-up is lost.
+    func startHold(_ remote: Remote, key: UInt16? = nil) {
+        guard remote.repeats else { return press(remote) }
+        endHold()
+        press(remote)
+        holdKey = key
+        let started = Date()
+        hold = Self.timer(after: 0.35) { [weak self] in
+            guard let self, self.hold != nil else { return }
+            self.hold = Self.timer(every: 0.09) { [weak self] in
+                guard let self else { return }
+                let keyDown = self.holdKey.map { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) } ?? true
+                guard self.visible, keyDown, Date().timeIntervalSince(started) < 10 else { return self.endHold() }
+                self.press(remote)
+            }
+        }
+    }
+
+    func endHold() {
+        hold?.invalidate()
+        hold = nil
+        holdKey = nil
+    }
+
+    private static func timer(after delay: TimeInterval = 0, every interval: TimeInterval? = nil,
+                              _ tick: @escaping () -> Void) -> Timer {
+        let timer = Timer(timeInterval: interval ?? delay, repeats: interval != nil) { _ in tick() }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 
     /// A click or drag on the level: the steps from where it is shown to `level`.

@@ -385,7 +385,7 @@ struct PairingView: View {
 // MARK: - Remote
 
 /// Remote buttons that act on the TV and leave the picker open. Volume repeats
-/// while held, like the key.
+/// while held, like the key (the model paces it).
 struct ControlBar: View {
     @ObservedObject var model: PickerModel
 
@@ -402,9 +402,8 @@ struct ControlBar: View {
                              label: remote == .power ? (armed ? "Confirm" : on ? "Turn off" : "Turn on") : remote.label,
                              tint: remote == .power && on ? Color.live : nil,
                              tip: remote == .power ? (on ? "Turn off the TV: press twice (⌘⌫)" : "Turn on the TV")
-                                 : "\(remote.label) (\(remote.shortcut))") { repeating in
-                    model.press(remote, repeating: repeating)
-                }
+                                 : "\(remote.label) (\(remote.shortcut))",
+                             press: { model.startHold(remote) }, release: model.endHold)
                 .disabled(remote == .power && model.starting)
                 .opacity(remote == .power && model.starting ? 0.35 : 1)
                 if remote == .power { Divider().frame(height: 26).padding(.horizontal, 2) }
@@ -424,9 +423,10 @@ struct RemoteButton: View {
     let label: String
     let tint: Color?
     let tip: String
-    let press: (_ repeating: Bool) -> Void
+    /// Pressed down: volume starts a hold, the rest act once.
+    let press: () -> Void
+    let release: () -> Void
     @State private var held = false
-    @State private var timer: Timer?
 
     var body: some View {
         VStack(spacing: 3) {
@@ -446,15 +446,7 @@ struct RemoteButton: View {
             .onChanged { _ in
                 guard !held else { return }
                 held = true
-                press(false)
-                guard remote.repeats else { return }
-                timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
-                    let started = Date()  // A held button never runs away (a lost mouse-up, a hidden window).
-                    timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { repeating in
-                        guard held, Date().timeIntervalSince(started) < 6 else { return repeating.invalidate() }
-                        press(true)
-                    }
-                }
+                press()
             }
             .onEnded { _ in stop() })
         .onDisappear { stop() }
@@ -463,13 +455,16 @@ struct RemoteButton: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { press(false) }
+        .accessibilityAction {
+            press()
+            release()
+        }
     }
 
     private func stop() {
+        guard held else { return }
         held = false
-        timer?.invalidate()
-        timer = nil
+        release()
     }
 }
 

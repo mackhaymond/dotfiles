@@ -354,6 +354,32 @@ enum ModelTests {
             check(backend.adjusts.count == 1 && backend.adjusts.first?.command == ["vol", "+1"], "one step sent")
         }
 
+        test("holding volume repeats until let go") {
+            let (model, backend) = playing(on: roku)
+            backend.audios.removeLast().done(Audio(volume: 19, muted: false))
+            var tvLevel = 19
+            func answer(for seconds: TimeInterval) {  // The TV answers each command 40 ms later.
+                let end = Date().addingTimeInterval(seconds)
+                while Date() < end {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+                    if !backend.adjusts.isEmpty {
+                        let next = backend.adjusts.removeFirst()
+                        tvLevel += Int(next.command[1]) ?? 0
+                        next.done(.success(Audio(volume: tvLevel, muted: false)))
+                    }
+                }
+            }
+            model.startHold(.volumeUp)
+            answer(for: 0.3)
+            check(model.shownAudio?.volume == 20, "one step at once, then a pause")
+            answer(for: 0.7)
+            let held = model.shownAudio?.volume ?? 0
+            check(held >= 25, "repeating while held (at \(held))")
+            model.endHold()
+            answer(for: 0.4)
+            check(model.shownAudio?.volume == tvLevel && tvLevel == held, "stops when let go, TV agrees (\(tvLevel))")
+        }
+
         test("a level read before a press is dropped") {
             let (model, backend) = playing(on: roku)
             let first = backend.audios.removeLast()
