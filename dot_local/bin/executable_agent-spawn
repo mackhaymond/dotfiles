@@ -827,6 +827,8 @@ def death_of(meta, row):
         return None
     if row is not None and digits(row.get("turn_start")) > d["at"]:
         return None
+    if any((x.get("turn_start") or 0) > d["at"] for x in meta.get("turns") or []):
+        return None
     return d
 
 
@@ -859,10 +861,12 @@ def observe(meta, row, tm=None, t=None):
     if not d:
         return st, state, detail, ch
     turn = (meta.get("turns") or [{}])[-1]
-    if st == "done":
+    if st in ("done", "failed"):
+        # A turn that ended (done, or failed/limited) before the exit keeps
+        # its own verdict; a real turn id may share the exit's second.
         end = (ch.get("turn_end") or turn.get("turn_end") or 0)
-        rid = ((row or {}).get("turn_end") or "").split()[1:2]
-        if end and (end < d["at"] or (rid and rid[0] != "-" and end <= d["at"])):
+        rid = ch.get("end_id") or turn.get("end_id") or ""
+        if end and (end < d["at"] or (rid not in ("", "-") and end <= d["at"])):
             return st, state, detail, ch
     if st == "failed" and not d.get("status") and row is not None and detail \
             and not detail.startswith(("not started", "no turn started")):
@@ -927,8 +931,8 @@ def observe_live(meta, row, tm=None, t=None):
         if end and not held:
             st = "failed" if end[2] in ("failed", "limited") else "done"
             det = "rate limited" if end[2] == "limited" else detail
-            if turn.get("status") != st or turn.get("turn_end") != end[0]:
-                ch.update(status=st, turn_end=end[0])
+            if turn.get("status") != st or turn.get("turn_end") != end[0] or turn.get("end_id") != end[1]:
+                ch.update(status=st, turn_end=end[0], end_id=end[1])
             return st, state, det, ch
         if row.get("limit"):
             return "failed", state, "rate limited: " + one_line(row["limit"]), ch
@@ -1706,6 +1710,10 @@ def cmd_send(a):
     row = child_row(m, rows)
     if row is None:
         raise Fail(EXIT_GONE, "%s's tab is gone" % a.id)
+    d = death_of(m, row)
+    if d:
+        # The tab is a bare zsh now: a pasted message would run as commands.
+        raise Fail(EXIT_GONE, "%s's harness %s; nothing to send to" % (a.id, death_text(d)))
     t0 = now()
 
     def fn(x):
@@ -1891,10 +1899,35 @@ def cmd_deliver(a):
     return 0
 
 
+def first_user_text(path, limit=65536):
+    """The text of the first real user record of a Claude transcript."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(limit)
+    except OSError:
+        return ""
+    for line in head.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") != "user" or e.get("isMeta") or e.get("isSidechain"):
+            continue
+        c = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        return ""
+    return ""
+
+
 def claude_transcript_with(sid, since):
-    """A Claude (or abby) transcript written since SINCE that names spawn SID
-    (its first prompt, the pointer, carries the id): the fallback when the
-    session tracker's record went with the process."""
+    """A Claude (or abby) transcript written since SINCE whose FIRST user
+    prompt is spawn SID's pointer: the fallback when the session tracker's
+    record went with the process. (Not any file naming the id: the parent's
+    own transcript names it too.)"""
+    needle = "agent-spawn %s] Your task brief is in " % sid
     hits = []
     for base in (".claude/projects", ".claude-abby/projects"):
         for p in glob.glob(os.path.join(HOME, base, "*", "*.jsonl")):
@@ -1902,15 +1935,12 @@ def claude_transcript_with(sid, since):
             if t >= since:
                 hits.append((t, p))
     for _, p in sorted(hits, reverse=True)[:200]:
-        try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                if sid in f.read(65536):
-                    return p
-        except OSError:
-            continue
+        if needle in first_user_text(p):
+            return p
     return ""
 
 
+SUSPEND_SIGNALS = ("SIGTSTP", "SIGSTOP", "SIGTTIN", "SIGTTOU")
 LAST_RECORD_SKIP = ("file-history-snapshot", "summary", "last-prompt", "queue-operation", "cost-state",
                     "data-flow-records", "bridge-session", "attachment")
 
@@ -1970,14 +2000,24 @@ def cmd_exited(a):
             sig = signal.Signals(rc - 128).name
         except ValueError:
             sig = "signal %d" % (rc - 128)
+    child = m.get("child") or {}
+    if sig in SUSPEND_SIGNALS:
+        # ⌃Z or stash's freeze: zsh is back, but `fg` resumes the same turn.
+        log_event(m["id"], "harness suspended (%s): not a death; its later exit goes unrecorded" % sig)
+        print("[agent-spawn] %s suspended (%s): `fg` resumes it" % (child.get("harness") or "the harness", sig),
+              file=sys.stderr)
+        return 0
     at = now()
+    n = (m.get("turns") or [{"n": 1}])[-1]["n"]
+    was = (m.get("turns") or [{}])[-1].get("status") or "?"
+    d = {"at": at, "status": rc, "signal": sig, "last_record": "", "turn": n, "was": was,
+         "pane": child.get("pane"), "transcript": None}
+    # Written first, so a watcher turn end and wake racing this already see
+    # the death (no "finished (done)" for a dead turn).
+    write_file(reg(m["id"], "exit.json"), json.dumps(d, ensure_ascii=False) + "\n")
     tm, rows = live_tm(m)
     row = child_row(m, rows)
-    m, st, _, _ = look(m, row, tm)          # before the record: was the turn over?
-    if st == "gone":
-        # The harness's own exit hooks may have un-marked the tab already.
-        st = (m.get("turns") or [{}])[-1].get("status") or st
-    child = m.get("child") or {}
+    m, st, _, detail = look(m, row, tm)    # failed "died…", unless the turn ended before the exit
     kind = "claude" if child.get("kind") == "abby" else child.get("kind") or ""
     tsid, path = child.get("session_id") or "", child.get("transcript") or ""
     if not path:
@@ -1989,16 +2029,14 @@ def cmd_exited(a):
             x["child"]["session_id"] = x["child"].get("session_id") or tsid
             x["child"]["transcript"] = path
         update_meta(m["id"], fn)
-    rec = last_record(path, claude=kind == "claude") if path and os.path.isfile(path) else ""
-    n = (m.get("turns") or [{"n": 1}])[-1]["n"]
-    d = {"at": at, "status": rc, "signal": sig, "last_record": rec, "turn": n, "was": st,
-         "pane": child.get("pane"), "transcript": path or None}
+    d.update(last_record=last_record(path, claude=kind == "claude") if path and os.path.isfile(path) else "",
+             transcript=path or None)
     write_file(reg(m["id"], "exit.json"), json.dumps(d, ensure_ascii=False) + "\n")
-    over = st in ("done", "cancelled")
+    over = not (st == "failed" and (detail or "").startswith("died: "))
     if over:
         log_event(m["id"], "harness exited (status %s) after turn %d was %s" % (rc, n, st))
     else:
-        log_event(m["id"], "%s (turn %d was %s)" % (death_text(d), n, st))
+        log_event(m["id"], "%s (turn %d was %s)" % (death_text(d), n, was))
     print("[agent-spawn] %s %s" % (child.get("harness") or "the harness",
                                    "exited" if over else death_text(d)), file=sys.stderr)
     if not over and m.get("mode") == "async" and m.get("notify"):

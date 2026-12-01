@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -244,9 +245,24 @@ class Observe(unittest.TestCase):
         # A real finish before the exit stays done; so does one from the same second with a turn id.
         self.assertEqual(AS.observe(m, self.row(m, state="idle", turn_end="%d t1 loud" % (t - 20), **base))[0], "done")
         self.assertEqual(AS.observe(m, self.row(m, state="idle", turn_end="%d t1 loud" % (t - 10), **base))[0], "done")
-        # A harness Mack relaunched in that tab (a newer turn) voids the record.
+        # A harness Mack relaunched in that tab (a newer turn) voids the record,
+        # in the row or (tab gone) in the stored turns.
         self.assertEqual(AS.observe(m, self.row(m, state="running", turn_start=str(t - 5),
                                                 turn_origin="user t2 -"))[0], "running")
+        m2 = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "failed"},
+                        {"n": 2, "sent_at": t - 6, "turn_start": t - 5, "turn_end": t - 2, "status": "done"}])
+        AS.write_file(AS.reg(m2["id"], "exit.json"), json.dumps({"at": t - 10, "status": 143, "signal": "SIGTERM"}))
+        self.assertEqual(AS.observe(m2, None)[0], "done")
+        # A turn that ended failed (limited) before the exit keeps its reason;
+        # a done one keeps done with the tab gone, its real id sharing the second.
+        m3 = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])
+        AS.write_file(AS.reg(m3["id"], "exit.json"), json.dumps({"at": t - 10, "status": 143, "signal": "SIGTERM"}))
+        st, _, detail, ch = AS.observe(m3, self.row(m3, state="idle", turn_end="%d t1 limited" % (t - 30), **base))
+        self.assertEqual((st, detail), ("failed", "rate limited"))
+        st, _, _, ch = AS.observe(m3, self.row(m3, state="idle", turn_end="%d t1 loud" % (t - 10), **base))
+        self.assertEqual((st, ch.get("end_id")), ("done", "t1"))
+        AS.record_changes(m3["id"], 1, ch)
+        self.assertEqual(AS.observe(AS.load_meta(m3["id"]), None)[0], "done")
         # A clean exit keeps a rate-limit failure's own reason.
         AS.write_file(AS.reg(m["id"], "exit.json"), json.dumps({"at": t - 10, "status": 0, "signal": None}))
         r = self.row(m, state="idle", limit="weekly", **base)
@@ -268,6 +284,26 @@ class Observe(unittest.TestCase):
             f.write(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "shell"}}) + "\n")
         self.assertEqual(AS.last_record(p), "response_item function_call shell")
         self.assertEqual(AS.last_record(p + ".missing"), "")
+
+    def test_transcript_fallback_wants_the_pointer_first(self):
+        old = AS.HOME
+        AS.HOME = self.dir
+        self.addCleanup(setattr, AS, "HOME", old)
+        proj = os.path.join(self.dir, ".claude/projects/-x")
+        os.makedirs(proj)
+        sid = "s-abcd1234"
+        ptr = AS.pointer_prompt("/r/%s/task.md" % sid, "[task from @a · agent-spawn %s]" % sid)
+        child = os.path.join(proj, "child.jsonl")
+        parent = os.path.join(proj, "parent.jsonl")
+        with open(child, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": ptr}}) + "\n")
+        # The parent names the id, even the pointer (a ps listing), but not as its first prompt; it is newer.
+        with open(parent, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": "spawn a child"}}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": ptr}]}}) + "\n")
+        os.utime(parent, (self.t + 5, self.t + 5))
+        self.assertEqual(AS.claude_transcript_with(sid, self.t - 60), child)
+        self.assertEqual(AS.claude_transcript_with("s-zzzz9999", self.t - 60), "")
 
 
 class FakeMcp:
@@ -735,7 +771,11 @@ class Live(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("killed by SIGTERM", r.stderr)               # said in the tab, too
         ex = json.loads((self.state / s / "exit.json").read_text())
-        self.assertEqual((ex["status"], ex["signal"], ex["was"]), (143, "SIGTERM", "running"))
+        self.assertEqual((ex["status"], ex["signal"], ex["turn"]), (143, "SIGTERM", 1))
+        # A bare zsh is no agent: send refuses rather than paste into it.
+        r = self.cli("send", s, "are you there")
+        self.assertEqual(r.returncode, 12)
+        self.assertIn("died: killed by SIGTERM", r.stderr)
         self.assertRegex((self.state / s / "events.log").read_text(), r"\n\d+ died: killed by SIGTERM at ")
         for _ in range(100):
             if self.mcp.calls:
@@ -757,6 +797,13 @@ class Live(unittest.TestCase):
         self.assertEqual(self.cli("_exited", s2, "0").returncode, 0)
         self.assertIn("harness exited (status 0) after turn 1 was done", (self.state / s2 / "events.log").read_text())
         self.assertEqual(self.cli("result", s2).returncode, 0)
+        # ⌃Z (128 + SIGTSTP): zsh is back, but `fg` resumes the turn. No death.
+        s3, _, w3 = self.spawn("--", "suspended")
+        self.start_turn(w3, "p1")
+        r = self.cli("_exited", s3, str(128 + int(signal.SIGTSTP)))
+        self.assertIn("suspended (SIGTSTP)", r.stderr)
+        self.assertFalse((self.state / s3 / "exit.json").exists())
+        self.assertEqual(self.cli("wait", s3, "--timeout", "0.3").returncode, 75)
         time.sleep(0.5)
         self.assertEqual(len(self.mcp.calls), n)
 
