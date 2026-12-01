@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# tv — control the Roku TV over Wi-Fi via Roku ECP (External Control Protocol, HTTP :8060).
+#
+#   tv                      status (what's on + power state)
+#   tv bloomberg | b        launch Bloomberg
+#   tv app <name|id>        launch an app (aliases below, or a numeric Roku app id)
+#   tv on | off | power     power on / standby / toggle
+#   tv mute                 mute toggle
+#   tv vol +N | -N          volume up/down N steps (default 1)
+#   tv home|back|ok|play|up|down|left|right|info|rev|fwd|replay   remote buttons
+#   tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner
+#   tv type "text"          type into an on-screen text field
+#   tv key <Key> [Key...]   raw ECP keys (Home, Select, VolumeUp, InputHDMI1, ...)
+#   tv apps                 list installed apps (needs "Control by mobile apps" != Limited)
+#   tv host                 print the resolved TV address
+#
+# Env: TV_HOST (IP, skips discovery), TV_MDNS (mDNS name; default below).
+# The TV refuses requests whose Host header is a hostname (DNS-rebinding guard → 403),
+# so the mDNS name is resolved to an IP and all requests go to the IP. Cached.
+set -euo pipefail
+
+TV_MDNS="${TV_MDNS:-X00000FE1D9U.local}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tv/host"
+
+die() { printf 'tv: %s\n' "$*" >&2; exit 1; }
+
+alive() { curl -s -m 1.5 -o /dev/null -w '%{http_code}' "http://$1:8060/query/active-app" 2>/dev/null | grep -q '^200$'; }
+
+resolve_host() {
+  if [[ -n "${TV_HOST:-}" ]]; then printf '%s' "$TV_HOST"; return; fi
+  local ip=""
+  [[ -r "$CACHE" ]] && ip="$(<"$CACHE")"
+  if [[ -n "$ip" ]] && alive "$ip"; then printf '%s' "$ip"; return; fi
+  ip="$(dscacheutil -q host -a name "$TV_MDNS" 2>/dev/null | awk '/^ip_address:/ && $2 ~ /^[0-9.]+$/ {print $2; exit}')"
+  [[ -n "$ip" ]] || die "can't find the TV ($TV_MDNS) — is it on and on this Wi-Fi?"
+  alive "$ip" || die "TV at $ip isn't answering on :8060"
+  mkdir -p "${CACHE%/*}"; printf '%s' "$ip" >"$CACHE"
+  printf '%s' "$ip"
+}
+
+HOST=""
+host() { [[ -n "$HOST" ]] || HOST="$(resolve_host)"; printf '%s' "$HOST"; }
+
+post() { # post <path>
+  local code
+  code="$(curl -s -m 5 -X POST -o /dev/null -w '%{http_code}' "http://$(host):8060/$1")" || die "request failed: $1"
+  [[ "$code" == 200 || "$code" == 204 ]] || die "TV refused /$1 (HTTP $code)"
+}
+get() { curl -s -m 5 "http://$(host):8060/$1"; }
+
+key() { local k; for k in "$@"; do post "keypress/$k"; sleep 0.12; done; }
+
+app_id() {
+  case "$(tr '[:upper:]' '[:lower:]' <<<"$1")" in
+    bloomberg|b|btv) echo 54000 ;;
+    youtube|yt)      echo 837 ;;
+    netflix)         echo 12 ;;
+    prime|amazon)    echo 13 ;;
+    hulu)            echo 2285 ;;
+    disney|disney+)  echo 291097 ;;
+    roku|rokuchannel) echo 151908 ;;
+    spotify)         echo 22297 ;;
+    *) [[ "$1" =~ ^[0-9]+$ ]] && echo "$1" || die "unknown app '$1' (use a numeric id, or: tv apps)" ;;
+  esac
+}
+
+urlenc() { # one char → ECP Lit_ payload
+  local c="$1"
+  if [[ "$c" =~ ^[A-Za-z0-9._~-]$ ]]; then printf '%s' "$c"; else printf '%%%02X' "'$c"; fi
+}
+
+status() {
+  local app power
+  app="$(get query/active-app | sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\2 (\1):p')"
+  power="$(get query/device-info | sed -n 's:.*<power-mode>\(.*\)</power-mode>.*:\1:p')"
+  printf '%s · %s\n' "${app:-Home}" "${power:-?}"
+}
+
+cmd="${1:-status}"; shift || true
+case "$cmd" in
+  status|s)           status ;;
+  bloomberg|b|btv)    post "launch/54000" ;;
+  app|launch)         [[ $# -ge 1 ]] || die "usage: tv app <name|id>"; post "launch/$(app_id "$1")" ;;
+  on)                 key PowerOn ;;
+  off)                key PowerOff ;;
+  power)              key Power ;;
+  mute)               key VolumeMute ;;
+  vol|volume)
+    n="${1:-+1}"; [[ "$n" =~ ^[+-]?[0-9]+$ ]] || die "usage: tv vol +N|-N"
+    k=VolumeUp; [[ "$n" == -* ]] && k=VolumeDown; n="${n#[+-]}"
+    for ((i = 0; i < n; i++)); do key "$k"; done ;;
+  home)   key Home ;;    back)  key Back ;;   ok|select) key Select ;;
+  play|pause) key Play ;; info) key Info ;;    replay) key InstantReplay ;;
+  rev)    key Rev ;;     fwd)   key Fwd ;;
+  up)     key Up ;;      down)  key Down ;;   left) key Left ;;  right) key Right ;;
+  input)
+    case "$(tr '[:upper:]' '[:lower:]' <<<"${1:-}")" in
+      hdmi1|hdmi2|hdmi3|hdmi4) key "InputHDMI${1: -1}" ;;
+      av)    key InputAV1 ;;
+      tuner) key InputTuner ;;
+      *) die "usage: tv input hdmi1|hdmi2|hdmi3|hdmi4|av|tuner" ;;
+    esac ;;
+  type)
+    [[ $# -ge 1 ]] || die "usage: tv type \"text\""
+    s="$*"; for ((i = 0; i < ${#s}; i++)); do post "keypress/Lit_$(urlenc "${s:i:1}")"; done ;;
+  key)    [[ $# -ge 1 ]] || die "usage: tv key <Key> [Key...]"; key "$@" ;;
+  apps)
+    out="$(get query/apps)"
+    grep -q '<apps>' <<<"$out" || die "app list blocked — set TV Settings › System › Advanced system settings › Control by mobile apps › Network access to Default"
+    sed -n 's:.*<app id="\([^"]*\)"[^>]*>\(.*\)</app>.*:\1\t\2:p' <<<"$out" ;;
+  host)   host; echo ;;
+  -h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)      die "unknown command '$cmd' (tv help)" ;;
+esac
