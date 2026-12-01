@@ -143,3 +143,8 @@ hyper + fn - s : {{ .chezmoi.homeDir }}/code/various_scripts/display_sleep_lock.
 # shortcut disabled; verified then: hyper+y fired, hyper+/ did not). Karabiner now
 # matches below that, so the reason may no longer hold; the chord stayed as is.
 hyper + fn - 0x2C : /opt/homebrew/bin/hs -c "yabaiHelpToggle()"
+
+# hyper+y : TV picker — pick a Roku TV on this network (default = last used here),
+# then put something on it (Bloomberg TV Live first) / volume / power. Press again
+# to close. `tv picker` rebuilds the Swift app from ~/.config/tv/picker when changed.
+hyper - y : {{ .chezmoi.homeDir }}/.local/bin/tv picker

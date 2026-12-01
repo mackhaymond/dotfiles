@@ -1,0 +1,28 @@
+{
+  "tv": "Beta Theta TV",
+  "host": "192.168.3.19",
+  "default_app": "preset:bbtv",
+  "apps": [
+    {"id": "preset:bbtv", "name": "Bloomberg TV Live", "kind": "preset"},
+    {"id": "54000", "name": "Bloomberg", "kind": "app"},
+    {"id": "837", "name": "YouTube", "kind": "app"},
+    {"id": "34376", "name": "ESPN", "kind": "app"},
+    {"id": "61322", "name": "HBO Max", "kind": "app"},
+    {"id": "12", "name": "Netflix", "kind": "app"},
+    {"id": "2285", "name": "Hulu", "kind": "app"},
+    {"id": "13", "name": "Prime Video", "kind": "app"},
+    {"id": "291097", "name": "Disney Plus", "kind": "app"},
+    {"id": "551012", "name": "Apple TV", "kind": "app"},
+    {"id": "22297", "name": "Spotify Music", "kind": "app"},
+    {"id": "83669", "name": "NCAA March Madness Live", "kind": "app"},
+    {"id": "619667", "name": "CBS", "kind": "app"},
+    {"id": "41468", "name": "Tubi - Free Movies & TV", "kind": "app"},
+    {"id": "773622", "name": "Backdrops", "kind": "app"},
+    {"id": "793344", "name": "Smart Mirroring Turbo", "kind": "app"},
+    {"id": "tvinput.dtv", "name": "Live TV", "kind": "input"},
+    {"id": "tvinput.hdmi1", "name": "Xbox", "kind": "input"},
+    {"id": "tvinput.hdmi2", "name": "PlayStation 5", "kind": "input"},
+    {"id": "tvinput.hdmi3", "name": "HDMI 3", "kind": "input"},
+    {"id": "tvinput.cvbs", "name": "AV", "kind": "input"}
+  ]
+}

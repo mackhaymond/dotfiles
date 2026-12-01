@@ -641,10 +641,22 @@ def discovery(ctx, timeout):
 
 
 def launch_picker():
-    """Open the TV Picker window. (U2: building the app from source goes here.)"""
-    if not PICKER_APP.exists():
-        fail("picker not built yet")
-    os.execv(OPEN, [OPEN, "-a", str(PICKER_APP)])
+    """Open the TV Picker window, (re)building it first when its Swift sources changed.
+    Opening it while it is already up closes it (the app toggles on reopen)."""
+    import importlib.util
+    build_py = HOME / ".config/tv/picker/build.py"
+    app = PICKER_APP
+    if build_py.exists():
+        spec = importlib.util.spec_from_file_location("tv_picker_build", build_py)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        try:
+            app = module.ensure_built()
+        except Exception as error:  # a failed rebuild still opens the last good app
+            print(f"tv: picker rebuild failed ({type(error).__name__}: {error})", file=sys.stderr)
+    if not app.exists():
+        fail("picker not built (missing ~/.config/tv/picker/build.py?)")
+    os.execv(OPEN, [OPEN, "-a", str(app)])
 
 
 BUTTONS = {"home": "Home", "back": "Back", "ok": "Select", "select": "Select", "play": "Play", "pause": "Play",

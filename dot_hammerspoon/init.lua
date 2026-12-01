@@ -373,6 +373,7 @@ local HELP_COL3 = {
   { h = "SYSTEM" },
   { k = "hyper",       d = "= caps lock = ⌘⌃⌥⇧" },
   { k = "hyper+fn+s",  d = "sleep displays + lock" },
+  { k = "hyper+y",     d = "TV picker (Roku: put on / vol)" },
   { k = "hyper+fn+?",  d = "toggle this help" },
   { k = "esc",         d = "close this help" },
 }
