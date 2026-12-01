@@ -66,6 +66,25 @@ func renderCard(to out: String) -> Never {
     case "ack":
         model.ack = "Volume up"
         model.flash = .volumeUp
+    case "group":
+        model.groupSelected = true
+    case "expanded":
+        model.pairListOpen = true
+        if let first = model.pairIndices.first { model.tvIndex = first }
+    case "pairing", "pairing-typing", "pairing-bad", "pairing-asking", "pairing-failed", "pairing-checking":
+        guard let target = model.pairIndices.first.map({ model.tvs[$0] }) else { fail("no unpaired Fire TV in the fixture") }
+        var pairing = Pairing(tv: target)
+        pairing.phase = .ready
+        switch state {
+        case "pairing-typing": pairing.pin = "12"
+        case "pairing-bad": pairing.wrong = true; pairing.misses = 1
+        case "pairing-asking": pairing.phase = .asking
+        case "pairing-checking": pairing.pin = "1234"; pairing.phase = .checking
+        case "pairing-failed": pairing.phase = .failed("Den Fire TV didn’t answer. Is it on, and on this Wi-Fi?")
+        default: break
+        }
+        model.pairing = pairing
+        model.step = .pairing
     default: fail("unknown --state \(state)")
     }
 

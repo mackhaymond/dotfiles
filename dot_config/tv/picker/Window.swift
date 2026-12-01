@@ -259,12 +259,25 @@ final class PickerController: NSObject, NSWindowDelegate {
             }
             return true
         }
+        // Pairing: digits fill the PIN, Return sends it, Esc and ← go back to the TVs.
+        if model.step == .pairing {
+            switch code {
+            case 53, 123: model.cancelPairing()
+            case 36, 76: model.submitPIN()
+            case 51: model.deletePIN()
+            default:
+                if characters == "r" { model.requestPIN() }
+                else if let digit = (event.characters ?? "").first, digit.isASCII, digit.isNumber { model.typePIN(digit) }
+            }
+            return true
+        }
         if code == 53 {  // esc
             hide()
             return true
         }
 
         switch model.step {
+        case .pairing: break
         case .playing:
             switch code {
             case 126: model.press(.volumeUp, repeating: event.isARepeat)

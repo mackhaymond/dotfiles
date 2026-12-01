@@ -28,8 +28,28 @@ enum Loading<T: Equatable>: Equatable {
     var value: T? { if case .loaded(let value) = self { value } else { nil } }
 }
 
-/// Which TV, or what is playing on it. Also sets the window's height.
-enum Step: Equatable { case tvs, playing }
+/// Which TV, pairing a Fire TV, or what is playing. Also sets the window's height.
+enum Step: Equatable { case tvs, pairing, playing }
+
+/// Pairing with a Fire TV: it shows a PIN, the person types it here.
+struct Pairing: Equatable {
+    enum Phase: Equatable {
+        /// The TV is being asked to show a PIN.
+        case asking
+        case ready
+        /// The PIN is with the TV.
+        case checking
+        case failed(String)
+    }
+    static let length = 4
+
+    var tv: TV
+    var pin = ""
+    var phase = Phase.asking
+    /// Bumped by each wrong PIN (the boxes shake).
+    var misses = 0
+    var wrong = false
+}
 
 enum Activity: Equatable {
     case idle
@@ -50,6 +70,8 @@ struct NowPlaying: Equatable {
 
     var unreachable: Bool { status == "unreachable" }
     var starting: Bool { status == "starting" }
+    /// Started on a TV that can't say what it is playing (a Fire TV without ADB).
+    var unverified: Bool { status == "unverified" }
     /// Bloomberg TV Live is live until the TV says otherwise.
     var showsLive: Bool { status == nil ? true : (live == true && status == "playing") }
 }
@@ -134,6 +156,11 @@ final class PickerModel: ObservableObject {
     @Published var ack: String?
     /// The TV whose power-off waits for a second press.
     @Published var powerArmed: String?
+    @Published var pairing: Pairing?
+    /// Step 1's "Fire TVs to pair" group: open, and highlighted (instead of a TV).
+    @Published var pairListOpen = false
+    @Published var groupSelected = false
+    private var pairGeneration = 0
 
     private struct Command {
         let tv: String
@@ -175,15 +202,30 @@ final class PickerModel: ObservableObject {
     var tv: TV? { tvs.indices.contains(tvIndex) ? tvs[tvIndex] : nil }
     var starting: Bool { activity.busy }
 
+    /// Unpaired Fire TVs (often a housemate's) wait in a group at the end of step 1.
+    var pairIndices: [Int] { tvs.indices.filter { tvs[$0].needsPairing } }
+
+    /// Step 1's rows in order: TV indices, nil for the "Fire TVs to pair" group, whose
+    /// TVs follow it only while it is open.
+    var stepOneRows: [Int?] {
+        let pairs = pairIndices
+        let main: [Int?] = tvs.indices.filter { !tvs[$0].needsPairing }.map { $0 }
+        return main + (pairs.isEmpty ? [] : [nil]) + (pairListOpen ? pairs.map { $0 } : [])
+    }
+
+    /// The TVs a digit picks: the numbered rows, in order.
+    var numbered: [Int] { stepOneRows.compactMap { $0 } }
+
     /// What step 1 shows: the stand-in from the session is not a list of TVs.
     var stepOne: Loading<Discovery> { provisional ? .loading : discovery }
 
     /// The configured default if it answers, else the last used one that answers, else
     /// the first that answers.
     static func defaultIndex(_ found: Discovery) -> Int {
-        found.tvs.firstIndex { $0.id == found.defaultID && $0.online }
-            ?? found.tvs.firstIndex { $0.lastUsed && $0.online }
-            ?? found.tvs.firstIndex { $0.online }
+        let ready = { (tv: TV) in tv.online && !tv.needsPairing }
+        return found.tvs.firstIndex { $0.id == found.defaultID && ready($0) }
+            ?? found.tvs.firstIndex { $0.lastUsed && ready($0) }
+            ?? found.tvs.firstIndex { ready($0) }
             ?? found.tvs.firstIndex { $0.id == found.defaultID } ?? 0
     }
 
@@ -273,13 +315,17 @@ final class PickerModel: ObservableObject {
     /// the default one highlighted. Left alone while a start is out, so a show finds it.
     private func reset() {
         guard !starting else { return }
-        if case .failed = activity, !failedUnseen { activity = .idle }
         ack = nil
         flash = nil
         powerArmed = nil
+        // Pairing stays up across a hide: the PIN on the TV is still good.
+        guard pairing == nil else { return }
+        if case .failed = activity, !failedUnseen { activity = .idle }
         touched = false
         pendingAdvance = false
         pendingPick = nil
+        pairListOpen = false
+        groupSelected = false
         if let nowPlaying, let i = tvs.firstIndex(where: { $0.id == nowPlaying.session.tv }) {
             tvIndex = i
             step = .playing
@@ -377,7 +423,7 @@ final class PickerModel: ObservableObject {
     }
 
     private func resolvePending() {
-        if let pick = pendingPick, tvs.indices.contains(pick - 1) { tvIndex = pick - 1 }
+        if let pick = pendingPick, numbered.indices.contains(pick - 1) { tvIndex = numbered[pick - 1] }
         pendingPick = nil
         if pendingAdvance {
             pendingAdvance = false
@@ -399,12 +445,22 @@ final class PickerModel: ObservableObject {
     enum Direction { case up, down, next, previous }
 
     func move(_ direction: Direction) {
-        guard step == .tvs, !starting, !tvs.isEmpty else { return }
+        guard step == .tvs, !starting else { return }
+        let rows = stepOneRows
+        guard !rows.isEmpty else { return }
         touched = true
         if case .failed = activity { activity = .idle }
+        let at = rows.firstIndex { $0 == (groupSelected ? nil : tvIndex) } ?? 0
+        let to: Int
         switch direction {
-        case .up, .previous: tvIndex = (tvIndex - 1 + tvs.count) % tvs.count
-        case .down, .next: tvIndex = (tvIndex + 1) % tvs.count
+        case .up, .previous: to = (at - 1 + rows.count) % rows.count
+        case .down, .next: to = (at + 1) % rows.count
+        }
+        if let i = rows[to] {
+            tvIndex = i
+            groupSelected = false
+        } else {
+            groupSelected = true
         }
         powerArmed = nil
     }
@@ -417,15 +473,33 @@ final class PickerModel: ObservableObject {
             advance()
             return
         }
-        guard tvs.indices.contains(number - 1) else { return }
-        tvIndex = number - 1
+        let numbered = self.numbered
+        guard numbered.indices.contains(number - 1) else { return }
+        tvIndex = numbered[number - 1]
+        groupSelected = false
         advance()
     }
 
-    func chooseTV(_ index: Int) { pick(index + 1) }
+    /// A click on a TV row.
+    func chooseTV(_ index: Int) {
+        guard step == .tvs, !starting, tvs.indices.contains(index) else { return }
+        touched = true
+        tvIndex = index
+        groupSelected = false
+        advance()
+    }
 
-    /// Enter on step 1: Bloomberg TV Live on the highlighted TV. Pressed while TVs are
-    /// still being looked for, it waits for them.
+    /// Opens or closes "Fire TVs to pair"; closing it while one of them is highlighted
+    /// leaves the group highlighted.
+    func togglePairList() {
+        guard step == .tvs, !starting else { return }
+        touched = true
+        pairListOpen.toggle()
+        if !pairListOpen, tv?.needsPairing == true { groupSelected = true }
+    }
+
+    /// Enter on step 1: Bloomberg TV Live on the highlighted TV (pairing first if it is a
+    /// Fire TV that isn't yet). Pressed while TVs are still being looked for, it waits.
     func advance() {
         guard step == .tvs, !starting else { return }
         touched = true
@@ -433,13 +507,98 @@ final class PickerModel: ObservableObject {
         case .loading: pendingAdvance = true
         case .failed: return
         case .loaded:
+            if groupSelected { return togglePairList() }
             guard let tv else { return }
-            start(on: tv)
+            if tv.needsPairing { enterPairing(tv) } else { start(on: tv) }
         }
+    }
+
+    // MARK: Pairing a Fire TV
+
+    /// Shows the pairing card and asks the TV for a PIN at once.
+    func enterPairing(_ tv: TV) {
+        guard !starting else { return }
+        stopPolling()
+        powerArmed = nil
+        if case .failed = activity { activity = .idle }
+        pairing = Pairing(tv: tv)
+        step = .pairing
+        requestPIN()
+    }
+
+    /// "Show PIN again" (and the first ask): the TV puts a PIN on screen.
+    func requestPIN() {
+        guard let pairing, pairing.phase != .checking else { return }
+        let id = pairing.tv.id
+        self.pairing?.phase = .asking
+        self.pairing?.pin = ""
+        self.pairing?.wrong = false
+        pairGeneration += 1
+        let generation = pairGeneration
+        backend.pair(tv: id, pin: nil) { [weak self] result in
+            guard let self, self.pairGeneration == generation, self.pairing?.tv.id == id else { return }
+            switch result {
+            case .success: self.pairing?.phase = .ready
+            case .failure(let error): self.pairing?.phase = .failed(error.message)
+            }
+        }
+    }
+
+    func typePIN(_ digit: Character) {
+        guard var pairing, digit.isASCII, digit.isNumber, pairing.pin.count < Pairing.length else { return }
+        if pairing.phase != .ready, pairing.phase != .asking { return }
+        pairing.pin.append(digit)
+        pairing.wrong = false
+        self.pairing = pairing
+    }
+
+    func deletePIN() {
+        guard pairing?.pin.isEmpty == false, pairing?.phase != .checking else { return }
+        pairing?.pin.removeLast()
+    }
+
+    /// Enter: the PIN goes to the TV. Paired, Bloomberg starts on it straight away.
+    func submitPIN() {
+        guard let pairing, pairing.pin.count == Pairing.length, pairing.phase == .ready else { return }
+        let id = pairing.tv.id
+        self.pairing?.phase = .checking
+        pairGeneration += 1
+        let generation = pairGeneration
+        backend.pair(tv: id, pin: pairing.pin) { [weak self] result in
+            guard let self, self.pairGeneration == generation, var current = self.pairing, current.tv.id == id else { return }
+            switch result {
+            case .success:
+                self.markTV(id, paired: true)
+                var tv = current.tv
+                tv.paired = true
+                tv.needs = nil
+                self.pairing = nil
+                self.acknowledge("Paired with \(tv.name)")
+                self.start(on: self.tvs.first { $0.id == id } ?? tv)
+            case .failure(let error) where error.code == "bad_pin":
+                current.phase = .ready
+                current.pin = ""
+                current.misses += 1
+                current.wrong = true
+                self.pairing = current
+            case .failure(let error):
+                current.phase = .failed(error.message)
+                self.pairing = current
+            }
+        }
+    }
+
+    /// Esc / ←: back to the TVs.
+    func cancelPairing() {
+        guard step == .pairing else { return }
+        pairGeneration += 1
+        pairing = nil
+        step = .tvs
     }
 
     /// From Now playing to the TVs ("Change TV").
     func back() {
+        if step == .pairing { return cancelPairing() }
         guard step == .playing, !starting else { return }
         touched = true
         powerArmed = nil
@@ -449,6 +608,7 @@ final class PickerModel: ObservableObject {
 
     func retry() {
         guard !starting else { return }
+        if step == .pairing { return requestPIN() }
         activity = .idle
         if step == .tvs {
             provisional = false
@@ -493,16 +653,23 @@ final class PickerModel: ObservableObject {
             switch result {
             case .success(let started):
                 self.activity = .idle
-                var now = NowPlaying(session: session, status: "playing", live: started.live ?? true)
+                // live null: started, but this TV can't say it is live (a Fire TV without ADB).
+                var now = NowPlaying(session: session, status: started.live == nil ? "unverified" : "playing",
+                                     live: started.live)
                 // Already on there: it has been playing since then, not since now.
                 if started.already == true, let previous, previous.session.tv == tv.id,
                    previous.session.app == Bloomberg.preset {
                     now.session = previous.session
                 }
                 self.nowPlaying = now
-                self.markTV(tv.id, online: true, power: "PowerOn")
+                self.markTV(tv.id, online: true, power: tv.isFireTV ? nil : "PowerOn")
                 self.acknowledge(started.already == true ? "Already on \(tv.name)" : "Bloomberg TV is on")
                 if self.visible { self.startPolling() }
+            case .failure(let error) where error.pairRequired:
+                // The Fire TV forgot us (or never knew us): pair, then it starts again.
+                self.activity = .idle
+                self.nowPlaying = previous
+                self.enterPairing(tv)
             case .failure(let error):
                 self.nowPlaying = previous
                 if !self.visible { self.failedUnseen = true }
@@ -565,7 +732,7 @@ final class PickerModel: ObservableObject {
             current.status = reply.status ?? "playing"
             current.live = reply.live
             nowPlaying = current
-            markTV(current.session.tv, online: true, power: reply.power ?? "PowerOn")
+            markTV(current.session.tv, online: true, power: reply.power)  // nil: unknown (Fire TV); left as is
         }
     }
 
@@ -579,10 +746,14 @@ final class PickerModel: ObservableObject {
         if !provisional, case .loaded(let found) = discovery { tvIndex = PickerModel.defaultIndex(found) }
     }
 
-    func markTV(_ id: String, online: Bool? = nil, power: String? = nil) {
+    func markTV(_ id: String, online: Bool? = nil, power: String? = nil, paired: Bool? = nil) {
         guard case .loaded(var found) = discovery, let i = found.tvs.firstIndex(where: { $0.id == id }) else { return }
         if let online { found.tvs[i].online = online }
         if let power { found.tvs[i].power = power }
+        if paired == true {
+            found.tvs[i].paired = true
+            found.tvs[i].needs = nil
+        }
         guard found != discovery.value else { return }
         discovery = .loaded(found)
     }
@@ -597,7 +768,8 @@ final class PickerModel: ObservableObject {
         guard let tv, tv.online else { return }
         if remote == .power {
             guard !starting else { return }
-            if tv.isOn { requestPowerOff() } else { send(Command(tv: tv.id, remote: .power, arguments: ["on"], ack: "\(tv.name) turned on")) }
+            // Unknown power (a Fire TV often can't say) counts as on: the button turns it off.
+            if tv.isOff { send(Command(tv: tv.id, remote: .power, arguments: ["on"], ack: "\(tv.name) turned on")) } else { requestPowerOff() }
             return
         }
         if repeating, queue.filter({ $0.remote == remote }).count >= 2 { return }
@@ -613,7 +785,7 @@ final class PickerModel: ObservableObject {
     }
 
     func requestPowerOff() {
-        guard let tv, tv.online, tv.isOn, !starting else { return }
+        guard let tv, tv.online, !tv.isOff, !starting else { return }
         armGeneration += 1
         if powerArmed == tv.id {
             powerArmed = nil
@@ -657,7 +829,11 @@ final class PickerModel: ObservableObject {
             case .failure(let error):
                 // The rest were meant for a TV that just refused; don't pile on.
                 self.queue.removeAll()
-                if !self.starting { self.activity = .failed(error.message) }
+                if error.pairRequired, !self.starting, let tv = self.tvs.first(where: { $0.id == command.tv }) {
+                    self.enterPairing(tv)
+                } else if !self.starting {
+                    self.activity = .failed(error.message)
+                }
             }
         }
     }

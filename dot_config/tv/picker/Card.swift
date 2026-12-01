@@ -8,7 +8,13 @@ import SwiftUI
 
 enum Metrics {
     static let width: CGFloat = 420
-    static func height(_ step: Step) -> CGFloat { step == .tvs ? 488 : 352 }
+    static func height(_ step: Step) -> CGFloat {
+        switch step {
+        case .tvs: 488
+        case .pairing: 372
+        case .playing: 352
+        }
+    }
     static func size(_ step: Step) -> NSSize { NSSize(width: width, height: height(step)) }
 }
 
@@ -165,9 +171,23 @@ struct TVRow: View {
     let choose: () -> Void
     let power: () -> Void
 
-    private var state: String {
+    /// Offline, not paired, on, off; nothing when the TV can't say (a Fire TV).
+    private var state: String? {
         if !tv.online { return "Offline" }
+        if tv.needsPairing { return "Not paired" }
+        if !tv.powerKnown { return nil }
         return tv.isOn ? "On" : "Off — will turn on"
+    }
+
+    /// The model, and which kind it is when the model doesn't already say.
+    private var detail: String {
+        let model = tv.model ?? ""
+        let kind = tv.isFireTV || !model.localizedCaseInsensitiveContains("roku") ? tv.kindName : nil
+        return [tv.model, kind, state, tv.lastUsed ? "Last used" : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var glyph: String {
+        tv.isFireTV ? (tv.isOn ? "tv.and.mediabox.fill" : "tv.and.mediabox") : (tv.isOn ? "tv.fill" : "tv")
     }
 
     var body: some View {
@@ -175,7 +195,7 @@ struct TVRow: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(Color.accent.opacity(selected ? 0.2 : 0.11))
                 .frame(width: 34, height: 34)
-                .overlay(Image(systemName: tv.isOn ? "tv.fill" : "tv").font(.system(size: 15, weight: .medium))
+                .overlay(Image(systemName: glyph).font(.system(size: 15, weight: .medium))
                     .foregroundStyle(Color.accent))
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -184,11 +204,18 @@ struct TVRow: View {
                         .overlay(Circle().strokeBorder(tv.online ? AnyShapeStyle(.clear) : AnyShapeStyle(.tertiary), lineWidth: 1))
                         .frame(width: 7, height: 7)
                 }
-                Text([tv.model, state, tv.lastUsed ? "Last used" : nil].compactMap { $0 }.joined(separator: " · "))
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if selected, tv.online, !busy { PowerButton(on: tv.isOn, armed: armed, action: power) }
+            if selected, tv.online, !busy {
+                if tv.needsPairing {
+                    Text("Pair ›").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Color.accent)
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(Capsule().fill(Color.accent.opacity(0.14))).fixedSize()
+                } else {
+                    PowerButton(on: !tv.isOff, armed: armed, action: power)
+                }
+            }
             if number <= 9 { KeyCap(key: "\(number)") }
         }
         .padding(.horizontal, 10)
@@ -198,6 +225,160 @@ struct TVRow: View {
         .onTapGesture(perform: choose)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// "Fire TVs to pair (2)": unpaired Fire TVs (often someone else's) folded away at the
+/// end of the list.
+struct PairGroupRow: View {
+    let count: Int
+    let open: Bool
+    let selected: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "tv.and.mediabox").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+            Text("Fire TVs to pair (\(count))").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(open ? 90 : 0))
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .modifier(RowBackground(selected: selected, radius: 10))
+        .onTapGesture(perform: toggle)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Fire TVs to pair, \(count), \(open ? "open" : "closed")")
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+// MARK: - Pairing
+
+/// The PIN boxes; a wrong PIN shakes them.
+struct PinBoxes: View {
+    let pin: String
+    let active: Bool
+    let wrong: Bool
+    let misses: Int
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(0..<Pairing.length, id: \.self) { i in
+                let digit = i < pin.count ? String(pin[pin.index(pin.startIndex, offsetBy: i)]) : ""
+                let current = active && i == pin.count
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(.primary.opacity(0.05))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(wrong ? AnyShapeStyle(Color.live.opacity(0.7))
+                                      : current ? AnyShapeStyle(Color.accent) : AnyShapeStyle(.primary.opacity(0.12)),
+                                      lineWidth: current || wrong ? 2 : 1))
+                    .overlay {
+                        if digit.isEmpty, current {
+                            RoundedRectangle(cornerRadius: 1).fill(Color.accent).frame(width: 2, height: 24)
+                        } else {
+                            Text(digit).font(.system(size: 26, weight: .semibold, design: .rounded))
+                        }
+                    }
+                    .frame(width: 52, height: 60)
+            }
+        }
+        .modifier(Shake(amount: CGFloat(misses)))
+        .animation(.linear(duration: 0.4), value: misses)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("PIN, \(pin.count) of \(Pairing.length) digits")
+    }
+}
+
+struct Shake: GeometryEffect {
+    var amount: CGFloat
+    var animatableData: CGFloat {
+        get { amount }
+        set { amount = newValue }
+    }
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: 9 * sin(amount * .pi * 6), y: 0))
+    }
+}
+
+struct PairingView: View {
+    @ObservedObject var model: PickerModel
+    let pairing: Pairing
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                HStack {
+                    Button(action: model.cancelPairing) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                            Text("TVs").font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10).frame(height: 28)
+                        .background(Capsule().fill(.primary.opacity(0.06)))
+                        .overlay(Capsule().strokeBorder(.primary.opacity(0.1), lineWidth: 0.5))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain).help("Back to TVs (esc)").accessibilityLabel("Back to TVs")
+                    Spacer()
+                }
+                VStack(spacing: 2) {
+                    Text("Pair Fire TV").font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text(pairing.tv.name).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .frame(height: 40)
+            VStack(spacing: 14) {
+                Text("Pairing with \(pairing.tv.name) — enter the PIN shown on the TV")
+                    .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                PinBoxes(pin: pairing.pin, active: pairing.phase == .ready || pairing.phase == .asking,
+                         wrong: pairing.wrong, misses: pairing.misses)
+                    .opacity(pairing.phase == .checking ? 0.6 : 1)
+                status.frame(minHeight: 32)
+                Button(action: model.requestPIN) {
+                    Label("Show PIN again", systemImage: "arrow.clockwise").font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered).controlSize(.regular).buttonBorderShape(.capsule)
+                .disabled(pairing.phase == .asking || pairing.phase == .checking)
+                .help("Ask the TV for a new PIN (R)")
+            }
+            .padding(.vertical, 16).padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.primary.opacity(0.045)))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+            .padding(.top, 14)
+        }
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        switch pairing.phase {
+        case .asking:
+            note(spinner: true, "Asking the TV to show a PIN…", .secondary)
+        case .checking:
+            note(spinner: true, "Checking the PIN…", .secondary)
+        case .failed(let message):
+            note(symbol: "exclamationmark.triangle.fill", message, .orange)
+        case .ready:
+            if pairing.wrong {
+                note(symbol: "xmark.circle.fill", "That PIN didn’t match. Try again, or show a new one.", Color.live)
+            } else {
+                note(symbol: "keyboard", "Type the \(Pairing.length)-digit PIN, then press Return.", .secondary)
+            }
+        }
+    }
+
+    private func note(spinner: Bool = false, symbol: String? = nil, _ text: String, _ style: some ShapeStyle) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if spinner { ProgressView().controlSize(.mini) }
+            if let symbol { Image(systemName: symbol).font(.system(size: 11, weight: .semibold)) }
+            Text(text).font(.system(size: 12, weight: .medium)).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(style)
     }
 }
 
@@ -211,7 +392,8 @@ struct ControlBar: View {
     var body: some View {
         let tv = model.tv
         let usable = tv?.online == true
-        let on = tv?.isOn == true
+        // Unknown power (a Fire TV) offers "Turn off"; "Turn on" only when known off.
+        let on = tv.map { !$0.isOff } ?? false
         let armed = tv != nil && model.powerArmed == tv?.id
         HStack(spacing: 2) {
             ForEach(Remote.allCases) { remote in
@@ -320,7 +502,12 @@ struct NowPlayingCard: View {
                     status(tvName)
                     Text(["on \(tvName)", nowPlaying.starting ? nil : NowPlayingCard.since(session.started)]
                         .compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if nowPlaying.unverified {
+                        Text("Can’t confirm it’s live on Fire TV").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -350,6 +537,8 @@ struct NowPlayingCard: View {
                 label("pause.fill", "Paused", .secondary)
             case "unreachable"?:
                 label("wifi.exclamationmark", "Can’t reach \(tvName)", .orange)
+            case "unverified"?:
+                label("checkmark.circle", "Started", .secondary)
             default:
                 label("dot.radiowaves.left.and.right", "On now", .secondary)
             }
@@ -405,6 +594,10 @@ struct Card: View {
         VStack(spacing: 0) {
             if model.step == .playing, let nowPlaying = model.nowPlaying {
                 playing(nowPlaying)
+            } else if model.step == .pairing, let pairing = model.pairing {
+                PairingView(model: model, pairing: pairing)
+                Spacer(minLength: 0)
+                footer(hints: pairingHints(pairing))
             } else {
                 tvs
             }
@@ -465,12 +658,22 @@ struct Card: View {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical) {
                             VStack(spacing: 6) {
-                                ForEach(Array(found.tvs.enumerated()), id: \.element.id) { i, tv in
-                                    TVRow(tv: tv, number: i + 1, selected: i == model.tvIndex,
-                                          busy: model.starting, armed: model.powerArmed == tv.id,
-                                          choose: { model.chooseTV(i) },
-                                          power: { model.powerTV(at: i) })
-                                        .id(tv.id)
+                                let numbered = model.numbered
+                                ForEach(Array(model.stepOneRows.enumerated()), id: \.offset) { _, row in
+                                    if let i = row, found.tvs.indices.contains(i) {
+                                        let tv = found.tvs[i]
+                                        TVRow(tv: tv, number: (numbered.firstIndex(of: i) ?? 99) + 1,
+                                              selected: !model.groupSelected && i == model.tvIndex,
+                                              busy: model.starting, armed: model.powerArmed == tv.id,
+                                              choose: { model.chooseTV(i) },
+                                              power: { model.powerTV(at: i) })
+                                            .id(tv.id)
+                                    } else {
+                                        PairGroupRow(count: model.pairIndices.count, open: model.pairListOpen,
+                                                     selected: model.groupSelected, toggle: model.togglePairList)
+                                            .padding(.top, 4)
+                                            .id("pair-group")
+                                    }
                                 }
                             }
                             .padding(1)
@@ -492,12 +695,14 @@ struct Card: View {
 
     private var stepOneHints: [(String, String)] {
         switch model.stepOne {
-        case .loading: [("↩", "Play"), ("esc", "Close")]
-        case .failed: [("R", "Retry"), ("esc", "Close")]
-        case .loaded(let found) where found.tvs.isEmpty: [("R", "Retry"), ("esc", "Close")]
+        case .loading: return [("↩", "Play"), ("esc", "Close")]
+        case .failed: return [("R", "Retry"), ("esc", "Close")]
+        case .loaded(let found) where found.tvs.isEmpty: return [("R", "Retry"), ("esc", "Close")]
         case .loaded:
-            [("↩", "Play"), ("1–\(min(9, max(1, model.tvs.count)))", "Pick")]
-                + (model.tv?.online == true ? [("P", model.tv?.isOn == true ? "Turn off" : "Turn on")] : [])
+            if model.groupSelected { return [("↩", model.pairListOpen ? "Hide" : "Show"), ("↑↓", "Move"), ("esc", "Close")] }
+            if model.tv?.needsPairing == true { return [("↩", "Pair"), ("↑↓", "Move"), ("esc", "Close")] }
+            return [("↩", "Play"), ("1–\(min(9, max(1, model.numbered.count)))", "Pick")]
+                + (model.tv?.online == true ? [("P", model.tv?.isOff == true ? "Turn on" : "Turn off")] : [])
                 + [("esc", "Close")]
         }
     }
@@ -515,6 +720,10 @@ struct Card: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func pairingHints(_ pairing: Pairing) -> [(String, String)] {
+        [("0–9", "PIN"), ("↩", "Pair"), ("R", "New PIN"), ("esc", "Back")]
     }
 
     // MARK: Now playing

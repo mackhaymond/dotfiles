@@ -13,13 +13,23 @@ struct TV: Decodable, Identifiable, Equatable {
     var power: String?
     var online: Bool
     var lastUsed: Bool
+    /// "roku" or "firetv".
+    var kind: String
+    /// Fire TVs must be paired (a PIN on the TV) before anything works; nil for Rokus.
+    var paired: Bool?
+    /// "pair" while that is still to do.
+    var needs: String?
+    /// Fire TV with ADB: the picker can tell what is playing. nil for Rokus.
+    var adb: Bool?
 
-    enum CodingKeys: String, CodingKey { case id, name, model, host, power, online, lastUsed = "last_used" }
+    enum CodingKeys: String, CodingKey {
+        case id, name, model, host, power, online, kind, paired, needs, adb, lastUsed = "last_used"
+    }
 
     init(id: String, name: String, model: String? = nil, host: String? = nil, power: String? = nil,
-         online: Bool = true, lastUsed: Bool = false) {
-        (self.id, self.name, self.model, self.host, self.power, self.online, self.lastUsed)
-            = (id, name, model, host, power, online, lastUsed)
+         online: Bool = true, lastUsed: Bool = false, kind: String = "roku") {
+        (self.id, self.name, self.model, self.host, self.power, self.online, self.lastUsed, self.kind)
+            = (id, name, model, host, power, online, lastUsed, kind)
     }
 
     init(from decoder: Decoder) throws {
@@ -31,10 +41,22 @@ struct TV: Decodable, Identifiable, Equatable {
         power = try c.decodeIfPresent(String.self, forKey: .power)
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? true
         lastUsed = try c.decodeIfPresent(Bool.self, forKey: .lastUsed) ?? false
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "roku"
+        paired = try c.decodeIfPresent(Bool.self, forKey: .paired)
+        needs = try c.decodeIfPresent(String.self, forKey: .needs)
+        adb = try c.decodeIfPresent(Bool.self, forKey: .adb)
     }
 
-    /// "PowerOn" is on; DisplayOff, Standby, Ready and the rest are off.
-    var isOn: Bool { online && power == "PowerOn" }
+    var isFireTV: Bool { kind == "firetv" }
+    var needsPairing: Bool { needs == "pair" }
+    var kindName: String { isFireTV ? "Fire TV" : "Roku" }
+
+    /// "PowerOn" (Roku) or "on" is on; nil is unknown (a Fire TV often can't say);
+    /// DisplayOff, Standby, Ready, "off" and the rest are off.
+    var isOn: Bool { online && (power == "PowerOn" || power == "on") }
+    var powerKnown: Bool { power != nil }
+    /// Known to be off: the only case for "Turn on". Unknown counts as maybe on.
+    var isOff: Bool { online && powerKnown && !isOn }
 }
 
 struct Discovery: Decodable, Equatable {
@@ -122,13 +144,27 @@ struct Started: Decodable, Equatable {
     var already: Bool?
 }
 
+/// `tv --json --tv <id> pair [--pin N]`.
+struct PairReply: Decodable, Equatable {
+    var pinShown: Bool?
+    var paired: Bool?
+    enum CodingKeys: String, CodingKey { case paired, pinShown = "pin_shown" }
+}
+
 private struct Reply: Decodable {
     var ok: Bool?
     var error: String?
+    var code: String?
 }
 
 struct BackendError: Error, Equatable {
     let message: String
+    /// The CLI's machine-readable reason: pair_required, bad_pin, …
+    var code: String?
+
+    init(message: String, code: String? = nil) { (self.message, self.code) = (message, code) }
+
+    var pairRequired: Bool { code == "pair_required" }
 }
 
 typealias Done<T> = (Result<T, BackendError>) -> Void
@@ -141,6 +177,8 @@ protocol Backend {
     func startBloomberg(tv: String, _ done: @escaping Done<Started>)
     /// A quick remote command: ["vol", "+1"], ["mute"], ["play"], ["home"], ["on"], ["off"].
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>)
+    /// Fire TV pairing: without a PIN the TV shows one; with it, pairs.
+    func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>)
     /// The cached session, no TV I/O. Blocks; call it off the main thread.
     func cachedSession() -> SessionReply?
     /// The session checked against its TV.
@@ -166,6 +204,9 @@ final class CLIBackend: Backend {
     }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         act(["--tv", tv] + command, timeout: 15, done)
+    }
+    func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) {
+        decode(["--tv", tv, "pair"] + (pin.map { ["--pin", $0] } ?? []), timeout: 30, done)
     }
 
     func cachedSession() -> SessionReply? {
@@ -286,7 +327,7 @@ final class CLIBackend: Backend {
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
         if signaled { return .failure(BackendError(message: "The TV took too long to answer.")) }
         if status == 0, reply?.ok != false { return .success(data) }
-        if let message = reply?.error, !message.isEmpty { return .failure(BackendError(message: message)) }
+        if let message = reply?.error, !message.isEmpty { return .failure(BackendError(message: message, code: reply?.code)) }
         let stderr = String(decoding: errData, as: UTF8.self)
             .split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
         let message = stderr.hasPrefix("tv: ") ? String(stderr.dropFirst(4)) : stderr
@@ -311,7 +352,7 @@ final class FixtureBackend: Backend {
         let file = directory.appendingPathComponent(name)
         guard let data = try? Data(contentsOf: file) else { return .failure(BackendError(message: "No fixture \(file.path)")) }
         if let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.ok == false {
-            return .failure(BackendError(message: reply.error ?? "Fixture failure"))
+            return .failure(BackendError(message: reply.error ?? "Fixture failure", code: reply.code))
         }
         do { return .success(try JSONDecoder().decode(T.self, from: data)) } catch {
             return .failure(BackendError(message: "Bad fixture \(name): \(error)"))
@@ -322,7 +363,42 @@ final class FixtureBackend: Backend {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay * factor) { done(value()) }
     }
 
-    func discover(_ done: @escaping Done<Discovery>) { later(1.6, done) { self.load("discover.json") } }
+    /// Fire TVs paired here (in memory): discovery reports them paired from then on.
+    private var paired = Set<String>()
+
+    func discover(_ done: @escaping Done<Discovery>) {
+        later(1.6, done) { self.load("discover.json").map(self.withPairing) }
+    }
+
+    func withPairing(_ found: Discovery) -> Discovery {
+        var found = found
+        for i in found.tvs.indices where paired.contains(found.tvs[i].id) {
+            found.tvs[i].paired = true
+            found.tvs[i].needs = nil
+        }
+        return found
+    }
+
+    /// The PIN is 1234; anything else is a bad PIN.
+    func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) {
+        FileHandle.standardError.write(Data("fixture: would pair \(tv)\(pin.map { " with PIN \($0)" } ?? "")\n".utf8))
+        later(pin == nil ? 1.2 : 1, done) {
+            guard let pin else { return .success(PairReply(pinShown: true)) }
+            guard pin == "1234" else {
+                return .failure(BackendError(message: "That PIN didn’t match the one on the TV.", code: "bad_pin"))
+            }
+            self.paired.insert(tv)
+            return .success(PairReply(paired: true))
+        }
+    }
+
+    private func unpaired(_ tv: String) -> Bool {
+        guard case .success(let found) = load("discover.json") as Result<Discovery, BackendError>,
+              let match = found.tvs.first(where: { $0.id == tv }) else { return false }
+        return match.needsPairing && !paired.contains(tv)
+    }
+
+    private static let pairRequired = BackendError(message: "Pair with this Fire TV first.", code: "pair_required")
 
     func cachedSession() -> SessionReply? {
         guard case .success(let reply) = load("session.json") as Result<SessionReply, BackendError> else { return nil }
@@ -337,20 +413,25 @@ final class FixtureBackend: Backend {
         }
     }
 
+    /// Live on a Roku or a Fire TV with ADB; on a Fire TV without, started but unverified.
     func startBloomberg(tv: String, _ done: @escaping Done<Started>) {
         FileHandle.standardError.write(Data("fixture: would start Bloomberg TV Live on \(tv)\n".utf8))
-        later(4, done) { self.fakeAction().map { Started(live: true) } }
+        if unpaired(tv) { return later(0.5, done) { .failure(FixtureBackend.pairRequired) } }
+        let found = try? (load("discover.json") as Result<Discovery, BackendError>).get()
+        let verifiable = found?.tvs.first { $0.id == tv }.map { !$0.isFireTV || $0.adb == true } ?? true
+        later(4, done) { self.fakeAction().map { Started(live: verifiable ? true : nil) } }
     }
 
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         FileHandle.standardError.write(Data("fixture: would send \(command.joined(separator: " ")) to \(tv)\n".utf8))
+        if unpaired(tv) { return later(0.3, done) { .failure(FixtureBackend.pairRequired) } }
         later(0.25, done) { .success(()) }
     }
 
     private func fakeAction() -> Result<Void, BackendError> {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("launch.json")),
               let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.ok == false else { return .success(()) }
-        return .failure(BackendError(message: reply.error ?? "Fixture failure"))
+        return .failure(BackendError(message: reply.error ?? "Fixture failure", code: reply.code))
     }
 }
 
