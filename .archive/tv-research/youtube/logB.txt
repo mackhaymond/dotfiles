@@ -1,0 +1,15 @@
+== B: cold launch LIVE (mediaType omitted), then /input/837 VOD while running
+[  0.1s] app=54000:Bloomberg sub=54000 player=play plugin=54000 live=true pos=72273 ms dur=102102 ms err=false
+[  0.8s] POST /launch/837?contentId=rFZHOHl-L8A -> 200
+[  0.9s] app=837:YouTube sub=837 player=close plugin=837 live= pos= dur= err=false
+[  7.1s] app=837:YouTube sub=837 player=open plugin=837 live= pos= dur= err=false
+[  9.2s] app=837:YouTube sub=837 player=play plugin=837 live= pos=46790676 ms dur= err=false
+[ 10.3s] app=837:YouTube sub=837 player=play plugin=837 live= pos=46791705 ms dur= err=false
+[ 10.3s] PLAYING (position advancing)
+[ 10.3s] POST /input/837?contentId=vWSz5PEqd7A&mediaType=video -> 200
+[ 10.3s] app=837:YouTube sub=837 player=play plugin=837 live= pos=46791705 ms dur= err=false
+[ 11.4s] app=837:YouTube sub=837 player=close plugin=837 live= pos= dur= err=false
+[ 12.4s] app=837:YouTube sub=837 player=play plugin=837 live= pos=22 ms dur= err=false
+[ 12.4s] PLAYING (position advancing)
+== restore
+{"ok": true, "tv": "X00000FE1D9U", "app": "preset:bbtv", "name": "Bloomberg TV Live", "live": true}

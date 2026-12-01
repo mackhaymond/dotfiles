@@ -13,6 +13,7 @@ enum Metrics {
         case .tvs: 488
         case .apps: 652
         case .nowPlaying: 690
+        case .page: 690
         }
     }
     static func size(_ layout: Layout) -> NSSize { NSSize(width: width, height: height(layout)) }
@@ -212,6 +213,7 @@ struct AppRow: View {
     let selected: Bool
     let isDefault: Bool
     let working: Bool
+    var pinned = false
     let choose: () -> Void
 
     var body: some View {
@@ -228,6 +230,7 @@ struct AppRow: View {
                 }
             }
             Spacer(minLength: 0)
+            if pinned { PinGlyph() }
             if working {
                 ProgressView().controlSize(.small)
             } else {
@@ -236,7 +239,11 @@ struct AppRow: View {
                         .padding(.horizontal, 6).frame(height: 17)
                         .background(Capsule().fill(Color.accent.opacity(0.12))).fixedSize()
                 }
-                if selected { KeyCap(key: "↩") }
+                if selected { KeyCap(key: app.browse ? "→" : "↩") }
+                if app.browse, !selected {
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+                        .accessibilityLabel("Has a page")
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -254,11 +261,12 @@ struct FavoriteTile: View {
     let image: NSImage?
     let selected: Bool
     let working: Bool
+    var pinned = false
     let choose: () -> Void
 
     var body: some View {
         VStack(spacing: 5) {
-            AppIcon(app: app, image: image, width: nil, height: 66, radius: 10)
+            AppIcon(app: app, image: image, width: nil, height: 56, radius: 10)
                 .overlay(alignment: .topLeading) { if app.isPreset { LiveBadge().padding(6) } }
                 .overlay {
                     if working {
@@ -274,8 +282,14 @@ struct FavoriteTile: View {
                 .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .strokeBorder(Color.accent, lineWidth: 2.5).padding(-4).opacity(selected ? 1 : 0))
                 .shadow(color: .black.opacity(selected ? 0.18 : 0.08), radius: selected ? 6 : 3, y: 2)
-            Text(app.name).font(.system(size: 11, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .primary : .secondary).lineLimit(1).truncationMode(.tail)
+            HStack(spacing: 3) {
+                if pinned { PinGlyph() }
+                Text(app.name).font(.system(size: 11, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .primary : .secondary).lineLimit(1).truncationMode(.tail)
+                if app.browse {
+                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).foregroundStyle(.tertiary)
+                }
+            }
         }
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
@@ -395,10 +409,11 @@ struct NowPlayingCard: View {
                     .saturation(nowPlaying.unreachable ? 0 : 1)
                     .opacity(nowPlaying.unreachable ? 0.5 : 1)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.name).font(.system(size: 16, weight: .semibold)).lineLimit(2)
+                    Text(session.itemTitle ?? item.name).font(.system(size: 16, weight: .semibold)).lineLimit(2)
                         .opacity(nowPlaying.unreachable ? 0.55 : 1)
                     status(tvName)
-                    Text(["on \(tvName)", NowPlayingCard.since(session.started)].compactMap { $0 }.joined(separator: " · "))
+                    Text([session.itemTitle != nil ? session.appName : nil, "on \(tvName)",
+                          NowPlayingCard.since(session.started)].compactMap { $0 }.joined(separator: " · "))
                         .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -412,7 +427,7 @@ struct NowPlayingCard: View {
             .strokeBorder(focused ? AnyShapeStyle(Color.accent.opacity(0.55)) : AnyShapeStyle(.primary.opacity(0.07)),
                           lineWidth: focused ? 1.25 : 1))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Now playing: \(item.name) on \(tvName)")
+        .accessibilityLabel("Now playing: \(session.itemTitle ?? item.name) on \(tvName)")
     }
 
     @ViewBuilder
@@ -472,10 +487,13 @@ struct Card: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if case .done(let title, let detail, let app) = model.activity {
-                done(title, detail, app)
+            if case .done(let title, let detail, let app, let thumb) = model.activity {
+                done(title, detail, app, thumb)
             } else if model.step == .tvs {
                 tvs
+            } else if model.step == .page, let page = model.page {
+                PageView(model: model, page: page)
+                footer(hints: pageHints(page))
             } else {
                 apps
             }
@@ -611,19 +629,20 @@ struct Card: View {
                 }
             }
             .frame(height: 40)
-            if model.showsNowPlaying, let nowPlaying = model.nowPlaying {
-                NowPlayingCard(model: model, nowPlaying: nowPlaying).padding(.top, 14)
-            }
             FilterField(text: model.filter, focused: model.focus == .apps,
-                        placeholder: model.showsNowPlaying ? "Put something else on…" : "Type to filter")
-                .padding(.top, 14)
+                        placeholder: "Search apps, YouTube, shows, games…")
+                .padding(.top, 12)
+            if model.showsNowPlaying, model.filter.isEmpty, let nowPlaying = model.nowPlaying {
+                NowPlayingCard(model: model, nowPlaying: nowPlaying).padding(.top, 12)
+            }
             Group {
-                switch model.list {
-                case .loaded?:
+                if !model.filter.isEmpty {
+                    SearchResults(model: model)
+                } else if model.list?.value != nil || (model.list == .loading && !model.visiblePins.isEmpty) {
                     appList
-                case .failed(let message)?:
+                } else if case .failed(let message)? = model.list {
                     nothing("Couldn’t get the apps", message)
-                default:
+                } else {
                     VStack(spacing: 4) {
                         Skeleton(height: 58)
                         Skeleton(height: 44)
@@ -644,12 +663,20 @@ struct Card: View {
         }
     }
 
+    private func pageHints(_ page: Page) -> [(String, String)] {
+        if model.chooser != nil { return [("←→", "App"), ("↩", "Play"), ("esc", "Cancel")] }
+        return [("↩", page.index == -1 ? "Open" : "Play"), ("⌘↩", "Open \(page.app.name)"), ("⌘D", "Pin"),
+                ("esc", page.query.isEmpty ? "Back" : "Clear")]
+    }
+
     private var stepTwoHints: [(String, String)] {
+        if model.chooser != nil { return [("←→", "App"), ("↩", "Play"), ("esc", "Cancel")] }
         if model.showsNowPlaying, model.focus == .remote {
             return [("↑↓", "Volume"), ("space", "Play/Pause"), ("tab", "Apps"), ("esc", "Close")]
         }
-        return [("↩", "Put on"), ("esc", !model.filter.isEmpty ? "Clear" : model.showsNowPlaying ? "Remote" : "Back"),
-                ("⌘↑↓", "Volume")]
+        if !model.filter.isEmpty { return [("↩", "Play"), ("↑↓", "Move"), ("⌘D", "Pin"), ("esc", "Clear")] }
+        let open = model.selectedApp?.browse == true
+        return [("↩", open ? "Open" : "Put on"), ("⌘D", "Pin"), ("⌘↑↓", "Volume"), ("esc", "Close")]
     }
 
     private var appsDetail: String {
@@ -662,19 +689,23 @@ struct Card: View {
         if case .working(let entry, _) = model.activity { entry } else { nil }
     }
 
+    /// Pins (big), then the recent apps (a row of tiles), then the rest as a list.
     private var appList: some View {
-        let entries = model.entries
+        let rows = model.rows
+        let pinCount = model.pinCount
         let favorites = model.favoriteCount
-        let rest = Array(entries.enumerated().dropFirst(favorites))
+        let listStart = pinCount + favorites
+        let rest = Array(rows.enumerated().dropFirst(listStart))
+        func isInput(_ row: Row) -> Bool { if case .app(let app) = row { app.isInput } else { false } }
         // "More" heads the list; "Inputs" heads the block of inputs that ends it.
-        let lastApp = rest.last { !$0.element.isInput }?.offset ?? -1
-        let firstInput = model.filter.isEmpty ? rest.first { $0.offset > lastApp }?.offset : nil
-        let firstRow = model.filter.isEmpty ? rest.first?.offset : nil
+        let lastApp = rest.last { !isInput($0.element) }?.offset ?? -1
+        let firstInput = rest.first { $0.offset > lastApp }?.offset
+        let firstRow = rest.first?.offset
         return VStack(spacing: 0) {
-            if favorites > 0 { favoriteGrid(Array(entries.prefix(favorites))) }
-            if entries.isEmpty {
-                Text(model.filter.isEmpty ? "This TV lists no apps." : "Nothing matches “\(model.filter)”")
-                    .font(.system(size: 12.5)).foregroundStyle(.secondary).padding(.top, 36)
+            if pinCount > 0 { pinGrid(rows, count: pinCount).padding(.bottom, 12) }
+            if favorites > 0 { favoriteGrid(rows, start: pinCount, count: favorites) }
+            if rows.isEmpty {
+                Text("This TV lists no apps.").font(.system(size: 12.5)).foregroundStyle(.secondary).padding(.top, 36)
                 Spacer(minLength: 0)
             } else if rest.isEmpty {
                 Spacer(minLength: 0)
@@ -682,14 +713,19 @@ struct Card: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         LazyVStack(spacing: 4) {
-                            ForEach(rest, id: \.element.id) { i, app in
+                            ForEach(rest, id: \.element.id) { i, row in
                                 if favorites > 0, i == firstRow, i != firstInput { section("More") }
                                 if i == firstInput { section("Inputs") }
-                                AppRow(app: app, image: app.iconApp.flatMap { model.icons[$0] },
-                                       selected: model.focus == .apps && i == model.appIndex,
-                                       isDefault: app.id == model.defaultApp, working: working == app.id,
-                                       choose: { model.choose(i) })
-                                    .id(app.id)
+                                if case .app(let app) = row {
+                                    AppRow(app: app, image: app.iconApp.flatMap { model.icons[$0] },
+                                           selected: model.focus == .apps && i == model.appIndex,
+                                           isDefault: app.id == model.defaultApp, working: working == app.id,
+                                           pinned: model.isPinned(app.pinID), choose: { model.choose(i) })
+                                        .modifier(PinMenu(pinned: model.isPinned(app.pinID), pinnable: !app.isInput) {
+                                            model.togglePin(.app(app))
+                                        })
+                                        .id(row.id)
+                                }
                             }
                         }
                         .padding(1)
@@ -697,31 +733,52 @@ struct Card: View {
                     .scrollIndicators(.never)
                     .padding(.top, favorites > 0 ? 8 : 0)
                     .onChange(of: model.appIndex) { _, index in
-                        let entries = model.entries
-                        guard index >= model.favoriteCount, entries.indices.contains(index) else { return }
-                        proxy.scrollTo(entries[index].id)
-                    }
-                    .onChange(of: model.filter) { _, _ in
-                        if let first = model.entries.first { proxy.scrollTo(first.id, anchor: .top) }
+                        let rows = model.rows
+                        guard index >= model.pinCount + model.favoriteCount, rows.indices.contains(index) else { return }
+                        proxy.scrollTo(rows[index].id)
                     }
                 }
             }
         }
     }
 
-    private func favoriteGrid(_ favorites: [AppItem]) -> some View {
+    private func pinGrid(_ rows: [Row], count: Int) -> some View {
+        tileRows(count: count, spacing: 12) { i in
+            if case .item(let item, _) = rows[i] {
+                PinTile(item: item, image: item.thumb.flatMap { model.thumbs[$0] },
+                        icon: item.playerApp.flatMap { model.icons[$0] },
+                        selected: model.focus == .apps && i == model.appIndex, working: working == item.id,
+                        choose: { model.choose(i) })
+                    .modifier(PinMenu(pinned: true, pinnable: true) { model.unpin(item.id) })
+            }
+        }
+    }
+
+    private func favoriteGrid(_ rows: [Row], start: Int, count: Int) -> some View {
+        tileRows(count: count, spacing: 10) { k in
+            let i = start + k
+            if case .app(let app) = rows[i] {
+                FavoriteTile(app: app, image: app.iconApp.flatMap { model.icons[$0] },
+                             selected: model.focus == .apps && i == model.appIndex,
+                             working: working == app.id, pinned: model.isPinned(app.pinID),
+                             choose: { model.choose(i) })
+                    .modifier(PinMenu(pinned: model.isPinned(app.pinID), pinnable: !app.isInput) {
+                        model.togglePin(.app(app))
+                    })
+            }
+        }
+    }
+
+    /// Rows of three tiles; `tile(k)` draws the k-th.
+    private func tileRows(count: Int, spacing: CGFloat, @ViewBuilder tile: @escaping (Int) -> some View) -> some View {
         let columns = PickerModel.columns
-        let rows = stride(from: 0, to: favorites.count, by: columns).map { Array($0..<min($0 + columns, favorites.count)) }
-        return VStack(spacing: 10) {
-            ForEach(rows, id: \.first) { row in
+        let lines = stride(from: 0, to: count, by: columns).map { Array($0..<min($0 + columns, count)) }
+        return VStack(spacing: spacing) {
+            ForEach(lines, id: \.first) { line in
                 HStack(spacing: 8) {
                     ForEach(0..<columns, id: \.self) { column in
-                        if column < row.count {
-                            let i = row[column], app = favorites[i]
-                            FavoriteTile(app: app, image: app.iconApp.flatMap { model.icons[$0] },
-                                         selected: model.focus == .apps && i == model.appIndex,
-                                         working: working == app.id,
-                                         choose: { model.choose(i) })
+                        if column < line.count {
+                            tile(line[column])
                         } else {
                             Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                         }
@@ -785,11 +842,14 @@ struct Card: View {
         .padding(.top, 12)
     }
 
-    private func done(_ title: String, _ detail: String, _ app: AppItem?) -> some View {
+    private func done(_ title: String, _ detail: String, _ app: AppItem?, _ thumb: String?) -> some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             Group {
-                if let app {
+                if let thumb, let image = model.thumbs[thumb] {
+                    Thumb(item: Item(id: "", title: title), image: image, icon: nil, width: 208, height: 117, radius: 14)
+                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                } else if let app {
                     AppIcon(app: app, image: app.iconApp.flatMap { model.icons[$0] }, width: 120, radius: 14)
                         .overlay(alignment: .topLeading) { if app.isPreset { LiveBadge().padding(7) } }
                         .shadow(color: .black.opacity(0.16), radius: 10, y: 4)

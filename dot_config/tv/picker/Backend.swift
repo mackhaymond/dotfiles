@@ -1,6 +1,7 @@
 // What the picker knows about TVs, and where it gets it: the `tv` CLI (or a fixture
 // folder while developing), plus the TVs' own app icons over ECP.
 import AppKit
+import CryptoKit
 import Foundation
 
 // MARK: - The JSON contract
@@ -68,16 +69,24 @@ struct AppItem: Decodable, Identifiable, Equatable {
     let id: String
     var name: String
     var kind: String
+    /// The app has a page of its own in the picker (`tv browse <id>`).
+    var browse: Bool
 
-    init(id: String, name: String, kind: String) { (self.id, self.name, self.kind) = (id, name, kind) }
+    init(id: String, name: String, kind: String, browse: Bool = false) {
+        (self.id, self.name, self.kind, self.browse) = (id, name, kind, browse)
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "app"
+        browse = try c.decodeIfPresent(Bool.self, forKey: .browse) ?? false
     }
-    private enum CodingKeys: String, CodingKey { case id, name, kind }
+    private enum CodingKeys: String, CodingKey { case id, name, kind, browse }
+
+    /// The id it is pinned under: a preset's own, else app:<id>.
+    var pinID: String { isPreset ? id : "app:\(id)" }
 
     var isInput: Bool { kind == "input" || id.hasPrefix("tvinput.") }
     var isPreset: Bool { kind == "preset" || id.hasPrefix("preset:") }
@@ -134,14 +143,30 @@ struct Session: Decodable, Equatable {
     var appName: String?
     var playerApp: String?
     var started: Double?
+    /// What was played inside the app (`tv play`): "Bloomberg Business News Live".
+    var itemTitle: String?
 
     enum CodingKeys: String, CodingKey {
-        case tv, app, started, tvName = "tv_name", appName = "app_name", playerApp = "player_app"
+        case tv, app, started, title, tvName = "tv_name", appName = "app_name", playerApp = "player_app",
+             itemTitle = "item_title"
     }
 
-    init(tv: String, tvName: String?, app: String, appName: String?, playerApp: String?, started: Double?) {
-        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started)
-            = (tv, tvName, app, appName, playerApp, started)
+    init(tv: String, tvName: String?, app: String, appName: String?, playerApp: String?, started: Double?,
+         itemTitle: String? = nil) {
+        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started, self.itemTitle)
+            = (tv, tvName, app, appName, playerApp, started, itemTitle)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tv = try c.decode(String.self, forKey: .tv)
+        tvName = try c.decodeIfPresent(String.self, forKey: .tvName)
+        app = try c.decode(String.self, forKey: .app)
+        appName = try c.decodeIfPresent(String.self, forKey: .appName)
+        playerApp = try c.decodeIfPresent(String.self, forKey: .playerApp)
+        started = try c.decodeIfPresent(Double.self, forKey: .started)
+        itemTitle = try c.decodeIfPresent(String.self, forKey: .itemTitle)
+            ?? c.decodeIfPresent(String.self, forKey: .title)
     }
 
     var item: AppItem {
@@ -174,6 +199,132 @@ struct SessionReply: Decodable, Equatable {
     }
 }
 
+// MARK: - Items: app pages, search, pins
+
+struct Provider: Decodable, Equatable, Hashable {
+    var app: String
+    var name: String?
+}
+
+/// Anything playable: a video, a game, a show, an app, a Roku search.
+struct Item: Decodable, Identifiable, Equatable {
+    var id: String
+    var title: String
+    var subtitle: String?
+    var badge: String?
+    var thumb: String?
+    var kind: String
+    var providers: [Provider]
+    var play: Bool
+    var pinned: Bool
+    /// The app that plays it, when the backend says (pins do).
+    var app: String?
+
+    init(id: String, title: String, subtitle: String? = nil, badge: String? = nil, thumb: String? = nil,
+         kind: String = "video", providers: [Provider] = [], app: String? = nil, pinned: Bool = false) {
+        (self.id, self.title, self.subtitle, self.badge, self.thumb, self.kind, self.providers, self.app, self.pinned)
+            = (id, title, subtitle, badge, thumb, kind, providers, app, pinned)
+        play = true
+    }
+
+    enum CodingKeys: String, CodingKey { case id, title, subtitle, badge, thumb, kind, providers, play, pinned, app }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
+        subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
+        badge = try c.decodeIfPresent(String.self, forKey: .badge)
+        thumb = try c.decodeIfPresent(String.self, forKey: .thumb)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "video"
+        providers = try c.decodeIfPresent([Provider].self, forKey: .providers) ?? []
+        play = try c.decodeIfPresent(Bool.self, forKey: .play) ?? true
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        app = try c.decodeIfPresent(String.self, forKey: .app)
+    }
+
+    /// An app (or preset) as a pinnable item.
+    static func of(_ app: AppItem) -> Item {
+        Item(id: app.pinID, title: app.name, kind: "app", app: app.iconApp)
+    }
+
+    var isLive: Bool { badge?.uppercased() == "LIVE" || id.hasPrefix("preset:") || id.hasPrefix("ytlive:") }
+    /// Started with `tv app` (an app or a preset) rather than `tv play`.
+    var launchesApp: Bool { id.hasPrefix("app:") || id.hasPrefix("preset:") }
+    var launchID: String { id.hasPrefix("app:") ? String(id.dropFirst(4)) : id }
+    var isTitle: Bool { kind == "title" || id.hasPrefix("title:") }
+    var isTVSearch: Bool { id.hasPrefix("roku-search:") }
+
+    /// The app that plays it, as far as anything says; nil when it isn't known.
+    var playerApp: String? {
+        if let app { return app }
+        if providers.count == 1 { return providers[0].app }
+        if id.hasPrefix("app:") { return String(id.dropFirst(4)) }
+        if id.hasPrefix("preset:") { return AppItem(id: id, name: title, kind: "preset").iconApp }
+        if id.hasPrefix("yt:") || id.hasPrefix("ytlive:") { return "837" }
+        if id.hasPrefix("espn:") { return "34376" }
+        return nil
+    }
+
+    var symbol: String {
+        switch kind {
+        case "game": "sportscourt.fill"
+        case "title": "film.fill"
+        case "search": "magnifyingglass"
+        case "app": "app.fill"
+        default: "play.rectangle.fill"
+        }
+    }
+}
+
+struct BrowseSection: Decodable, Identifiable, Equatable {
+    var id: String
+    var title: String
+    /// rows, tiles or posters.
+    var layout: String
+    var sourceApp: String?
+    var items: [Item]
+
+    enum CodingKeys: String, CodingKey { case id, title, layout, items, sourceApp = "source_app" }
+
+    init(id: String, title: String, layout: String = "rows", sourceApp: String? = nil, items: [Item]) {
+        (self.id, self.title, self.layout, self.sourceApp, self.items) = (id, title, layout, sourceApp, items)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
+        layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? "rows"
+        sourceApp = try c.decodeIfPresent(String.self, forKey: .sourceApp)
+        items = try c.decodeIfPresent([Item].self, forKey: .items) ?? []
+    }
+}
+
+struct AppRef: Decodable, Equatable {
+    var id: String
+    var name: String?
+}
+
+/// `tv browse <app> [--query q]`.
+struct BrowsePage: Decodable, Equatable {
+    var app: AppRef?
+    var sections: [BrowseSection]
+    var searchPlaceholder: String?
+
+    enum CodingKeys: String, CodingKey { case app, sections, searchPlaceholder = "search_placeholder" }
+}
+
+/// `tv search <q> [--source s]`.
+struct SearchResult: Decodable, Equatable {
+    var query: String?
+    var sections: [BrowseSection]
+}
+
+private struct PinsReply: Decodable {
+    var pins: [Item]
+}
+
 private struct Reply: Decodable {
     var ok: Bool?
     var error: String?
@@ -197,6 +348,16 @@ protocol Backend {
     func cachedSession() -> SessionReply?
     /// The session checked against its TV.
     func session(_ done: @escaping Done<SessionReply>)
+    /// An app's page; with a query, the app's own search.
+    func browse(tv: String, app: String, query: String?, _ done: @escaping Done<BrowsePage>)
+    /// Search everywhere, or in one source (youtube, titles, games, tv).
+    func search(tv: String, query: String, source: String?, _ done: @escaping Done<SearchResult>)
+    /// Plays an item; `app` picks among a title's providers. Never cut short, like launch.
+    func play(tv: String, item: String, app: String?, _ done: @escaping Done<Void>)
+    func pins(_ done: @escaping Done<[Item]>)
+    func pin(_ item: Item, _ done: @escaping Done<[Item]>)
+    func unpin(_ id: String, _ done: @escaping Done<[Item]>)
+    func orderPins(_ ids: [String], _ done: @escaping Done<[Item]>)
 }
 
 // MARK: - The tv CLI
@@ -219,6 +380,31 @@ final class CLIBackend: Backend {
     }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         act(["--tv", tv] + command, timeout: 15, done)
+    }
+
+    func browse(tv: String, app: String, query: String?, _ done: @escaping Done<BrowsePage>) {
+        decode(["--tv", tv, "browse", app] + (query.map { ["--query", $0] } ?? []), timeout: 30, done)
+    }
+    func search(tv: String, query: String, source: String?, _ done: @escaping Done<SearchResult>) {
+        decode(["--tv", tv, "search", query] + (source.map { ["--source", $0] } ?? []), timeout: 30, done)
+    }
+    func play(tv: String, item: String, app: String?, _ done: @escaping Done<Void>) {
+        act(["--tv", tv, "play", item] + (app.map { ["--app", $0] } ?? []), timeout: nil, detached: true, done)
+    }
+    func pins(_ done: @escaping Done<[Item]>) { pinsCall(["pins"], done) }
+    func pin(_ item: Item, _ done: @escaping Done<[Item]>) {
+        var arguments = ["pin", item.id, "--title", item.title]
+        if let thumb = item.thumb { arguments += ["--thumb", thumb] }
+        if let app = item.playerApp { arguments += ["--app", app] }
+        pinsCall(arguments, done)
+    }
+    func unpin(_ id: String, _ done: @escaping Done<[Item]>) { pinsCall(["unpin", id], done) }
+    func orderPins(_ ids: [String], _ done: @escaping Done<[Item]>) {
+        pinsCall(["pins", "--order", ids.joined(separator: ",")], done)
+    }
+
+    private func pinsCall(_ arguments: [String], _ done: @escaping Done<[Item]>) {
+        decode(arguments, timeout: 15) { (result: Result<PinsReply, BackendError>) in done(result.map(\.pins)) }
     }
 
     func cachedSession() -> SessionReply? {
@@ -357,7 +543,10 @@ final class FixtureBackend: Backend {
     let directory: URL
     var delay: TimeInterval = 0.5
 
-    init(_ directory: URL) { self.directory = directory }
+    init(_ directory: URL) {
+        self.directory = directory
+        Thumbs.fixtureRoot = directory
+    }
 
     func load<T: Decodable>(_ name: String) -> Result<T, BackendError> {
         let file = directory.appendingPathComponent(name)
@@ -394,6 +583,64 @@ final class FixtureBackend: Backend {
             if case .failure = reply { return .success(SessionReply()) }
             return reply
         }
+    }
+
+    static let pages = ["837": "youtube", "34376": "espn", "12": "netflix"]
+
+    func browse(tv: String, app: String, query: String?, _ done: @escaping Done<BrowsePage>) {
+        later(query == nil ? 1 : 0.8, done) {
+            let name = "browse-\(FixtureBackend.pages[app] ?? app).json"
+            let loaded: Result<BrowsePage, BackendError> = self.load(name)
+            guard let query, case .success(var page) = loaded else { return loaded }
+            // The app's search, faked: the page's items that mention the query.
+            let found = page.sections.flatMap(\.items).filter {
+                ($0.title + " " + ($0.subtitle ?? "")).localizedCaseInsensitiveContains(query)
+            }
+            page.sections = found.isEmpty ? [] : [BrowseSection(id: "results", title: "Results", items: found)]
+            return .success(page)
+        }
+    }
+
+    func search(tv: String, query: String, source: String?, _ done: @escaping Done<SearchResult>) {
+        let pace = ["youtube": 0.6, "titles": 1.4, "games": 1.0, "tv": 1.8][source ?? ""] ?? 1
+        later(pace, done) {
+            let slug = query.lowercased().map { $0.isLetter || $0.isNumber ? String($0) : "-" }.joined()
+            let loaded: Result<SearchResult, BackendError> = self.load("search-\(slug).json")
+            guard case .success(var result) = loaded else { return .success(SearchResult(query: query, sections: [])) }
+            if let source { result.sections = result.sections.filter { $0.id == source } }
+            return .success(result)
+        }
+    }
+
+    func play(tv: String, item: String, app: String?, _ done: @escaping Done<Void>) {
+        FileHandle.standardError.write(Data("fixture: would play \(item)\(app.map { " in \($0)" } ?? "") on \(tv)\n".utf8))
+        later(2, done) { self.fakeAction() }
+    }
+
+    private lazy var pinned: [Item] = {
+        guard case .success(let reply) = load("pins.json") as Result<PinsReply, BackendError> else { return [] }
+        return reply.pins
+    }()
+
+    func pins(_ done: @escaping Done<[Item]>) { later(0.3, done) { .success(self.pinned) } }
+    func pinsNow() -> [Item] { pinned }
+
+    func pin(_ item: Item, _ done: @escaping Done<[Item]>) {
+        var item = item
+        item.pinned = true
+        pinned.removeAll { $0.id == item.id }
+        pinned.append(item)
+        later(0.2, done) { .success(self.pinned) }
+    }
+
+    func unpin(_ id: String, _ done: @escaping Done<[Item]>) {
+        pinned.removeAll { $0.id == id }
+        later(0.2, done) { .success(self.pinned) }
+    }
+
+    func orderPins(_ ids: [String], _ done: @escaping Done<[Item]>) {
+        pinned = ids.compactMap { id in pinned.first { $0.id == id } } + pinned.filter { !ids.contains($0.id) }
+        later(0.2, done) { .success(self.pinned) }
     }
 
     func launch(tv: String, app: String, _ done: @escaping Done<Void>) {
@@ -456,5 +703,64 @@ enum Icons {
             try? data.write(to: file(app), options: .atomic)
             DispatchQueue.main.async { done(image) }
         }.resume()
+    }
+}
+
+// MARK: - Thumbnails
+
+/// Remote artwork for items (https), cached on disk by URL hash in
+/// ~/Library/Caches/tv-picker/thumbs and in memory. Loads are always asynchronous, so
+/// they never hold up a frame. `fixture://path` names a file in the fixture folder.
+enum Thumbs {
+    static var fixtureRoot: URL?
+    static let directory = Icons.directory.appendingPathComponent("thumbs", isDirectory: true)
+    private static let memory = NSCache<NSString, NSImage>()
+    private static let queue = DispatchQueue(label: "tv-picker.thumbs", qos: .utility, attributes: .concurrent)
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 15
+        configuration.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: configuration)
+    }()
+
+    static func file(_ url: String) -> URL {
+        let digest = SHA256.hash(data: Data(url.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(String(digest.prefix(40)))
+    }
+
+    static func inMemory(_ url: String) -> NSImage? { memory.object(forKey: url as NSString) }
+
+    /// Synchronous, from disk or the fixture folder only (renders).
+    static func loadNow(_ url: String) -> NSImage? {
+        if let image = inMemory(url) { return image }
+        let image: NSImage?
+        if url.hasPrefix("fixture://"), let root = fixtureRoot {
+            image = NSImage(contentsOf: root.appendingPathComponent(String(url.dropFirst(10))))
+        } else {
+            image = NSImage(contentsOf: file(url))
+        }
+        if let image { memory.setObject(image, forKey: url as NSString) }
+        return image
+    }
+
+    /// Answers on the main thread, only with a usable image.
+    static func load(_ url: String, _ done: @escaping (NSImage) -> Void) {
+        if let image = inMemory(url) { return done(image) }
+        queue.async {
+            if let image = loadNow(url) {
+                DispatchQueue.main.async { done(image) }
+                return
+            }
+            guard url.hasPrefix("https://") || url.hasPrefix("http://"), let remote = URL(string: url) else { return }
+            session.dataTask(with: remote) { data, response, _ in
+                guard let data, !data.isEmpty, ((response as? HTTPURLResponse)?.statusCode ?? 0) / 100 == 2,
+                      let image = NSImage(data: data), image.size.width > 1 else { return }
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? data.write(to: file(url), options: .atomic)
+                memory.setObject(image, forKey: url as NSString)
+                DispatchQueue.main.async { done(image) }
+            }.resume()
+        }
     }
 }

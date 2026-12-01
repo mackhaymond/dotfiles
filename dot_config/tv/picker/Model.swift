@@ -25,10 +25,93 @@ enum Loading<T: Equatable>: Equatable {
     var value: T? { if case .loaded(let value) = self { value } else { nil } }
 }
 
-enum Step: Equatable { case tvs, apps }
+/// 1: which TV. 2: what to put on (pins, apps, search). The page: one app's own.
+enum Step: Equatable { case tvs, apps, page }
 
 /// What the card is showing, which sets the window's height.
-enum Layout: Equatable { case tvs, apps, nowPlaying }
+enum Layout: Equatable { case tvs, apps, nowPlaying, page }
+
+/// One line (or tile) of step 2: an app, or an item (a pin, a search result, the
+/// TV's own search).
+enum Row: Identifiable, Equatable {
+    case app(AppItem)
+    case item(Item, sourceApp: String?)
+
+    var id: String {
+        switch self {
+        case .app(let app): app.id
+        case .item(let item, _): item.id
+        }
+    }
+
+    /// What pinning it would pin under.
+    var pinID: String {
+        switch self {
+        case .app(let app): app.pinID
+        case .item(let item, _): item.id
+        }
+    }
+}
+
+/// An app's page: its sections, or (with a query) its own search results.
+struct Page: Equatable {
+    var app: AppItem
+    var content = Loading<BrowsePage>.loading
+    var query = ""
+    var results: Loading<BrowsePage>?
+    /// The highlighted item; -1 is the Open button.
+    var index = -1
+    /// Where step 2 was, to go back to.
+    var returnIndex = 0
+    var returnFilter = ""
+    var touched = false
+
+    var shown: Loading<BrowsePage> { query.isEmpty ? content : results ?? .loading }
+    var sections: [BrowseSection] { shown.value?.sections.filter { !$0.items.isEmpty } ?? [] }
+    var placeholder: String { content.value?.searchPlaceholder ?? "Search \(app.name)…" }
+
+    struct Cell {
+        let item: Item
+        let section: Int
+        /// Its place in its section, the section's first cell, its size and columns.
+        let position: Int
+        let start: Int
+        let count: Int
+        let columns: Int
+    }
+
+    static func columns(_ layout: String) -> Int {
+        switch layout {
+        case "tiles": 2
+        case "posters": 4
+        default: 1
+        }
+    }
+
+    var cells: [Cell] {
+        var cells: [Cell] = []
+        for (s, section) in sections.enumerated() {
+            let start = cells.count
+            for (i, item) in section.items.enumerated() {
+                cells.append(Cell(item: item, section: s, position: i, start: start, count: section.items.count,
+                                  columns: Page.columns(section.layout)))
+            }
+        }
+        return cells
+    }
+
+    var selected: Item? {
+        let cells = self.cells
+        return cells.indices.contains(index) ? cells[index].item : nil
+    }
+}
+
+/// A title on several apps: which one to play it in.
+struct Chooser: Equatable {
+    var item: Item
+    var sourceApp: String?
+    var index = 0
+}
 
 /// In now-playing mode the keys start on the remote; typing or Tab moves to the apps.
 enum Focus: Equatable { case remote, apps }
@@ -38,7 +121,7 @@ enum Activity: Equatable {
     /// A launch is out; `entry` is the app id.
     case working(entry: String, label: String)
     case failed(String)
-    case done(title: String, detail: String, app: AppItem?)
+    case done(title: String, detail: String, app: AppItem?, thumb: String? = nil)
 
     var busy: Bool {
         switch self {
@@ -143,8 +226,31 @@ final class PickerModel: ObservableObject {
     @Published var ack: String?
     /// The TV whose power-off waits for a second press.
     @Published var powerArmed: String?
+    /// Pinned items (global, all TVs), front and centre in step 2.
+    @Published var pins: [Item] = []
+    @Published var page: Page?
+    @Published var chooser: Chooser?
+    /// Search results by source, for `searchQuery`.
+    @Published var search: [String: Loading<SearchResult>] = [:]
+    @Published var searchQuery = ""
+    @Published var thumbs: [String: NSImage] = [:]
 
     static let columns = 3
+    static let searchSources = ["youtube", "titles", "games", "tv"]
+    static let sourceTitles = ["youtube": "YouTube", "titles": "Shows & movies", "games": "Games", "tv": "Live TV"]
+    /// A hidden window comes back on the same screen within this long; after, fresh.
+    static let keepScreenFor: TimeInterval = 300
+
+    private var searchWork: DispatchWorkItem?
+    private var searchGeneration = 0
+    private var pageWork: DispatchWorkItem?
+    private var pageGeneration = 0
+    /// App pages already seen, by TV and app: shown at once while they refresh.
+    private var pageCache: [String: BrowsePage] = [:]
+    private var hiddenAt: Date?
+    private var keepScreen = false
+    /// The window is closing because something was just put on.
+    private var finishing = false
 
     private struct Command {
         let tv: String
@@ -197,22 +303,82 @@ final class PickerModel: ObservableObject {
         return nowPlaying.session.tv == tv.id
     }
 
-    var layout: Layout { step == .tvs ? .tvs : showsNowPlaying ? .nowPlaying : .apps }
+    var layout: Layout {
+        switch step {
+        case .tvs: .tvs
+        case .page: .page
+        case .apps: showsNowPlaying ? .nowPlaying : .apps
+        }
+    }
+
+    var query: String { filter.trimmingCharacters(in: .whitespaces) }
+
+    /// Pins this TV can play: their app is installed (or none is needed).
+    var visiblePins: [Item] {
+        guard let installed = list?.value?.apps else { return pins }
+        let ids = Set(installed.map(\.id))
+        return pins.filter { pin in
+            guard !pin.isTVSearch, let app = pin.playerApp else { return true }
+            return ids.contains(app) || ids.contains(pin.id)
+        }
+    }
+
+    func isPinned(_ id: String) -> Bool { pins.contains { $0.id == id } }
+
+    var pinCount: Int { filter.isEmpty ? visiblePins.count : 0 }
+
+    /// Step 2's lines: pins, then apps; while searching, matching apps, each source's
+    /// results as they arrive, and the TV's own search last.
+    var rows: [Row] {
+        if filter.isEmpty { return visiblePins.map { .item($0, sourceApp: nil) } + entries.map { .app($0) } }
+        var rows = entries.map { Row.app($0) }
+        for section in searchSections {
+            rows += section.items.map { .item($0, sourceApp: section.sourceApp) }
+        }
+        rows.append(.item(PickerModel.tvSearch(query), sourceApp: nil))
+        return rows
+    }
+
+    static func tvSearch(_ query: String) -> Item {
+        Item(id: "roku-search:\(query)", title: "Search “\(query)” on the TV", kind: "search")
+    }
+
+    /// The results for the query in the field, in source order, empty sections dropped.
+    var searchSections: [BrowseSection] {
+        guard !query.isEmpty, searchQuery == query else { return [] }
+        let order = PickerModel.searchSources + search.keys.filter { !PickerModel.searchSources.contains($0) }.sorted()
+        return order.compactMap { search[$0]?.value }.flatMap(\.sections)
+            .filter { $0.id != "apps" && !$0.items.isEmpty }
+    }
+
+    /// Sources still being asked, for their spinners.
+    var searchPending: [String] {
+        guard !query.isEmpty else { return [] }
+        if searchQuery != query { return PickerModel.searchSources }
+        return PickerModel.searchSources.filter { search[$0] == .loading }
+    }
+
+    /// The tile blocks at the top of step 2, as (first row index, count).
+    var grids: [(start: Int, count: Int)] {
+        [(0, pinCount), (pinCount, favoriteCount)].filter { $0.count > 0 }
+    }
+
+    var selectedRow: Row? {
+        let rows = self.rows
+        return rows.indices.contains(appIndex) ? rows[appIndex] : nil
+    }
 
     var entries: [AppItem] {
         guard let apps = list?.value?.apps else { return [] }
         return PickerModel.filtered(apps, filter)
     }
 
-    /// The first entries (presets, then recents) shown as big tiles; none while filtering,
-    /// one row under a now-playing card.
-    var favoriteCount: Int {
-        filter.isEmpty ? min(showsNowPlaying ? PickerModel.columns : 2 * PickerModel.columns, entries.count) : 0
-    }
+    /// The first apps (recents) shown as a row of tiles; none while searching.
+    var favoriteCount: Int { filter.isEmpty ? min(PickerModel.columns, entries.count) : 0 }
 
     var selectedApp: AppItem? {
-        let entries = self.entries
-        return entries.indices.contains(appIndex) ? entries[appIndex] : nil
+        if case .app(let app)? = selectedRow { return app }
+        return nil
     }
 
     /// Prefix, then word start, then substring, then letters in order; stable within each.
@@ -270,6 +436,7 @@ final class PickerModel: ObservableObject {
             refresh()
         }
         discover()
+        loadPins()
         booted = true
         let then = onBooted
         onBooted = {}
@@ -280,7 +447,16 @@ final class PickerModel: ObservableObject {
     /// token naming this show.
     @discardableResult
     func prepareForShow() -> Int {
-        reset()
+        // Back within a few minutes, on the screen it was left on (an app page, a search);
+        // after something was put on, or later, fresh.
+        if keepScreen, let hiddenAt, Date().timeIntervalSince(hiddenAt) < PickerModel.keepScreenFor, tv != nil,
+           step != .tvs, !launching {
+            if case .done = activity { activity = .idle }
+            if case .failed = activity, !failedUnseen { activity = .idle }
+        } else {
+            reset()
+        }
+        keepScreen = false
         failedUnseen = false
         visible = true
         showToken += 1
@@ -297,7 +473,9 @@ final class PickerModel: ObservableObject {
             lookForSession()
         }
         discover()
-        if step == .apps, let tv { loadApps(tv, force: true) }
+        loadPins()
+        if step != .tvs, let tv { loadApps(tv, force: true) }
+        if step == .page, let tv { loadPage(tv) }
     }
 
     func didHide() {
@@ -305,7 +483,14 @@ final class PickerModel: ObservableObject {
         showToken += 1
         hides += 1
         stopPolling()
-        reset()
+        chooser = nil
+        ack = nil
+        flash = nil
+        powerArmed = nil
+        keepScreen = !finishing && (step == .apps || step == .page)
+        finishing = false
+        hiddenAt = Date()
+        if !keepScreen { reset() }
     }
 
     /// A new network: nothing known holds. Starts over from the cached session.
@@ -337,6 +522,11 @@ final class PickerModel: ObservableObject {
         if case .done = activity { activity = .idle }
         if case .failed = activity, !failedUnseen { activity = .idle }
         filter = ""
+        search = [:]
+        searchQuery = ""
+        searchWork?.cancel()
+        page = nil
+        chooser = nil
         ack = nil
         flash = nil
         powerArmed = nil
@@ -492,7 +682,23 @@ final class PickerModel: ObservableObject {
     }
 
     func loadIcons(_ list: AppList, host: String?) {
-        for app in Set(list.apps.compactMap(\.iconApp)) { loadIcon(app, host: host) }
+        for app in Set(list.apps.compactMap(\.iconApp) + pins.compactMap(\.playerApp)) { loadIcon(app, host: host) }
+    }
+
+    /// Item artwork, fetched in the background into `thumbs`.
+    func loadThumbs(_ items: [Item]) {
+        for url in Set(items.compactMap(\.thumb)) where thumbs[url] == nil {
+            if let image = Thumbs.inMemory(url) {
+                thumbs[url] = image
+            } else {
+                Thumbs.load(url) { [weak self] image in self?.thumbs[url] = image }
+            }
+        }
+    }
+
+    /// The same, from disk only and at once (renders).
+    func loadThumbsNow(_ items: [Item]) {
+        for url in Set(items.compactMap(\.thumb)) { thumbs[url] = Thumbs.loadNow(url) }
     }
 
     func loadIcon(_ app: String, host: String?) {
@@ -528,32 +734,66 @@ final class PickerModel: ObservableObject {
                 focus = .apps
                 return
             }
-            let count = entries.count, favorites = favoriteCount, columns = PickerModel.columns
+            if chooser != nil {
+                moveChooser(direction)
+                return
+            }
+            let rows = self.rows, count = rows.count, columns = PickerModel.columns
             guard count > 0 else {
                 if direction == .left { back() } else if direction == .up, showsNowPlaying { focus = .remote }
                 return
             }
-            let i = appIndex, inGrid = i < favorites
-            let lastRow = max(0, (favorites - 1) / columns)
+            let i = appIndex, grids = self.grids
+            let grid = grids.first { i >= $0.start && i < $0.start + $0.count }
+            let listStart = grids.last.map { $0.start + $0.count } ?? 0
+            func lastRowStart(_ g: (start: Int, count: Int)) -> Int { g.start + ((g.count - 1) / columns) * columns }
             switch direction {
             case .next: appIndex = min(count - 1, i + 1)
             case .previous:
                 if i == 0, showsNowPlaying { focus = .remote } else { appIndex = max(0, i - 1) }
             case .left:
-                // In the tiles ← walks left; from the first tile, or in the list, it goes back.
-                if inGrid, i % columns != 0 { appIndex = i - 1 } else { back() }
+                // In the tiles ← walks left; from a row's first tile, or in the list, it goes back.
+                if let grid, (i - grid.start) % columns != 0 { appIndex = i - 1 } else { back() }
             case .right:
-                if inGrid, i % columns != columns - 1, i + 1 < favorites { appIndex = i + 1 }
+                if let grid {
+                    let p = i - grid.start
+                    if p % columns != columns - 1, p + 1 < grid.count { appIndex = i + 1 }
+                } else if case .app(let app) = rows[i], app.browse {
+                    openPage(app)
+                }
             case .down:
-                if inGrid, i / columns < lastRow { appIndex = min(i + columns, favorites - 1) }
-                else if inGrid { appIndex = favorites < count ? favorites : i }
-                else { appIndex = min(count - 1, i + 1) }
+                if let grid {
+                    let p = i - grid.start, end = grid.start + grid.count
+                    if p / columns < (grid.count - 1) / columns {
+                        appIndex = min(i + columns, end - 1)
+                    } else if let next = grids.first(where: { $0.start == end }) {
+                        appIndex = next.start + min(p % columns, next.count - 1)
+                    } else if end < count {
+                        appIndex = end
+                    }
+                } else {
+                    appIndex = min(count - 1, i + 1)
+                }
             case .up:
-                if inGrid, i >= columns { appIndex = i - columns }
-                else if inGrid || i == 0 { if showsNowPlaying { focus = .remote } }
-                else if i == favorites, favorites > 0 { appIndex = lastRow * columns }
-                else { appIndex = max(0, i - 1) }
+                if let grid {
+                    let p = i - grid.start
+                    if p >= columns {
+                        appIndex = i - columns
+                    } else if let previous = grids.last(where: { $0.start + $0.count == grid.start }) {
+                        appIndex = min(lastRowStart(previous) + p % columns, previous.start + previous.count - 1)
+                    } else if showsNowPlaying {
+                        focus = .remote
+                    }
+                } else if i == listStart, let previous = grids.last {
+                    appIndex = lastRowStart(previous)
+                } else if i == 0 {
+                    if showsNowPlaying { focus = .remote }
+                } else {
+                    appIndex = i - 1
+                }
             }
+        case .page:
+            movePage(direction)
         }
     }
 
@@ -608,6 +848,7 @@ final class PickerModel: ObservableObject {
     }
 
     func back() {
+        if step == .page { return closePage() }
         guard step == .apps, !activity.busy else { return }
         touched = true
         pendingLaunch = false
@@ -619,8 +860,15 @@ final class PickerModel: ObservableObject {
     }
 
     func selectDefault() {
-        let entries = self.entries
-        appIndex = (filter.isEmpty ? entries.firstIndex { $0.id == defaultApp } : nil) ?? 0
+        let rows = self.rows
+        appIndex = (filter.isEmpty ? rows.firstIndex { $0.id == defaultApp || $0.pinID == defaultApp } : nil) ?? 0
+    }
+
+    /// Keeps the highlight on the same line while lines come and go above it.
+    private func keepSelection(_ change: () -> Void) {
+        let id = selectedRow?.id
+        change()
+        if let id, let i = rows.firstIndex(where: { $0.id == id }) { appIndex = i }
     }
 
     func retry() {
@@ -634,6 +882,8 @@ final class PickerModel: ObservableObject {
             discover()
         case .apps:
             if let tv { loadApps(tv, force: true) }
+        case .page:
+            if let tv { loadPage(tv) }
         }
     }
 
@@ -644,68 +894,424 @@ final class PickerModel: ObservableObject {
         touched = true
         focus = .apps
         filter += text
+        chooser = nil
         if case .failed = activity { activity = .idle }
         selectDefault()
+        searchChanged()
     }
 
     func deleteBackward() {
         guard step == .apps, !activity.busy, !filter.isEmpty else { return }
         filter.removeLast()
+        chooser = nil
         selectDefault()
+        searchChanged()
     }
 
     func clearFilter() {
         filter = ""
+        chooser = nil
         selectDefault()
+        searchChanged()
+    }
+
+    // MARK: Search
+
+    /// After a pause in typing, every source is asked at once; each section shows as
+    /// it lands. A newer query drops older answers.
+    private func searchChanged() {
+        searchWork?.cancel()
+        searchGeneration += 1
+        let query = self.query
+        guard !query.isEmpty, let tv else {
+            search = [:]
+            searchQuery = ""
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in self?.runSearch(query, tv: tv.id) }
+        searchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func runSearch(_ query: String, tv: String) {
+        searchGeneration += 1
+        let generation = searchGeneration
+        keepSelection {
+            searchQuery = query
+            search = Dictionary(uniqueKeysWithValues: PickerModel.searchSources.map { ($0, Loading<SearchResult>.loading) })
+        }
+        var failed = 0
+        for source in PickerModel.searchSources {
+            backend.search(tv: tv, query: query, source: source) { [weak self] result in
+                guard let self, self.searchGeneration == generation else { return }
+                switch result {
+                case .success(let found):
+                    self.keepSelection { self.search[source] = .loaded(found) }
+                    self.loadThumbs(found.sections.flatMap(\.items))
+                case .failure(let error):
+                    failed += 1
+                    self.keepSelection { self.search[source] = .failed(error.message) }
+                    // No source would answer alone: ask for everything at once instead.
+                    if failed == PickerModel.searchSources.count { self.searchEverything(query, tv: tv, generation) }
+                }
+            }
+        }
+    }
+
+    private func searchEverything(_ query: String, tv: String, _ generation: Int) {
+        backend.search(tv: tv, query: query, source: nil) { [weak self] result in
+            guard let self, self.searchGeneration == generation, case .success(let found) = result else { return }
+            self.keepSelection {
+                for section in found.sections {
+                    self.search[section.id] = .loaded(SearchResult(query: query, sections: [section]))
+                }
+            }
+            self.loadThumbs(found.sections.flatMap(\.items))
+        }
+    }
+
+    // MARK: App pages
+
+    func openPage(_ app: AppItem) {
+        guard let tv, step == .apps, !activity.busy else { return }
+        touched = true
+        chooser = nil
+        var page = Page(app: app, returnIndex: appIndex, returnFilter: filter)
+        if let cached = pageCache["\(tv.id)|\(app.id)"] {
+            page.content = .loaded(cached)
+            page.index = page.cells.isEmpty ? -1 : 0
+        }
+        self.page = page
+        step = .page
+        loadPage(tv)
+    }
+
+    func closePage() {
+        guard step == .page, let page, !activity.busy else { return }
+        pageWork?.cancel()
+        chooser = nil
+        step = .apps
+        filter = page.returnFilter
+        appIndex = page.returnIndex
+        self.page = nil
+    }
+
+    /// The page, shown from cache if it was seen before, refreshed behind it.
+    func loadPage(_ tv: TV) {
+        guard let app = page?.app else { return }
+        pageGeneration += 1
+        let generation = pageGeneration
+        backend.browse(tv: tv.id, app: app.id, query: nil) { [weak self] result in
+            guard let self, self.pageGeneration == generation, self.page?.app.id == app.id else { return }
+            switch result {
+            case .success(let content):
+                self.pageCache["\(tv.id)|\(app.id)"] = content
+                self.loadThumbs(content.sections.flatMap(\.items))
+                self.page?.content = .loaded(content)
+                if self.page?.touched == false { self.page?.index = (self.page?.cells.isEmpty ?? true) ? -1 : 0 }
+            case .failure(let error):
+                if self.page?.content.value == nil { self.page?.content = .failed(error.message) }
+            }
+        }
+    }
+
+    func pageType(_ text: String) {
+        guard step == .page, page != nil, !activity.busy else { return }
+        page?.query += text
+        pageQueryChanged()
+    }
+
+    func pageDeleteBackward() {
+        guard step == .page, page?.query.isEmpty == false, !activity.busy else { return }
+        page?.query.removeLast()
+        pageQueryChanged()
+    }
+
+    func pageClearQuery() {
+        guard step == .page else { return }
+        page?.query = ""
+        pageQueryChanged()
+    }
+
+    private func pageQueryChanged() {
+        pageWork?.cancel()
+        pageGeneration += 1
+        chooser = nil
+        guard var page, let tv else { return }
+        let query = page.query.trimmingCharacters(in: .whitespaces)
+        page.results = query.isEmpty ? nil : .loading
+        page.index = query.isEmpty && !page.cells.isEmpty ? 0 : -1
+        self.page = page
+        guard !query.isEmpty else { return }
+        let app = page.app.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pageGeneration += 1
+            let generation = self.pageGeneration
+            self.backend.browse(tv: tv.id, app: app, query: query) { [weak self] result in
+                guard let self, self.pageGeneration == generation, self.page?.app.id == app else { return }
+                switch result {
+                case .success(let found):
+                    self.loadThumbs(found.sections.flatMap(\.items))
+                    self.page?.results = .loaded(found)
+                    if self.page?.touched == false || self.page?.index == -1 {
+                        self.page?.index = (self.page?.cells.isEmpty ?? true) ? -1 : 0
+                    }
+                case .failure(let error):
+                    self.page?.results = .failed(error.message)
+                }
+            }
+        }
+        pageWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func movePage(_ direction: Direction) {
+        guard var page else { return }
+        if chooser != nil { return moveChooser(direction) }
+        let cells = page.cells, i = page.index
+        page.touched = true
+        defer { self.page = page }
+        guard i >= 0, cells.indices.contains(i) else {
+            if direction == .down || direction == .next, !cells.isEmpty { page.index = 0 }
+            if direction == .left { DispatchQueue.main.async { self.closePage() } }
+            return
+        }
+        let c = cells[i], end = c.start + c.count
+        switch direction {
+        case .next: page.index = min(cells.count - 1, i + 1)
+        case .previous: page.index = i - 1
+        case .left:
+            if c.columns > 1, c.position % c.columns != 0 { page.index = i - 1 }
+            else { DispatchQueue.main.async { self.closePage() } }
+        case .right:
+            if c.columns > 1, c.position % c.columns != c.columns - 1, c.position + 1 < c.count { page.index = i + 1 }
+        case .down:
+            if c.position / c.columns < (c.count - 1) / c.columns { page.index = min(i + c.columns, end - 1) }
+            else if end < cells.count { page.index = end }
+        case .up:
+            if c.position >= c.columns { page.index = i - c.columns }
+            else if c.start == 0 { page.index = -1 }
+            else {
+                let previous = cells[c.start - 1]
+                page.index = previous.start + ((previous.count - 1) / previous.columns) * previous.columns
+            }
+        }
+    }
+
+    // MARK: Choosing among a title's apps
+
+    private func moveChooser(_ direction: Direction) {
+        guard var chooser else { return }
+        let count = chooser.item.providers.count
+        switch direction {
+        case .left, .previous, .up: chooser.index = max(0, chooser.index - 1)
+        case .right, .next, .down: chooser.index = min(count - 1, chooser.index + 1)
+        }
+        self.chooser = chooser
+    }
+
+    func chooseProvider(_ index: Int? = nil) {
+        guard let chooser else { return }
+        let i = index ?? chooser.index
+        guard chooser.item.providers.indices.contains(i) else { return }
+        self.chooser = nil
+        play(chooser.item, sourceApp: chooser.sourceApp, provider: chooser.item.providers[i].app)
+    }
+
+    func cancelChooser() { chooser = nil }
+
+    // MARK: Pins
+
+    func loadPins() {
+        backend.pins { [weak self] result in
+            guard let self, case .success(let pins) = result, pins != self.pins else { return }
+            self.keepSelection { self.pins = pins }
+            self.loadThumbs(pins)
+        }
+    }
+
+    /// What ⌘D (or the menu) pins: an app, or an item that can be played again later.
+    /// Games end, so their app (or league) is what gets pinned, not the game.
+    func pinnable(_ row: Row) -> Item? {
+        switch row {
+        case .app(let app): return app.isInput ? nil : Item.of(app)
+        case .item(let item, let source):
+            guard item.kind != "game" else { return nil }
+            var item = item
+            if item.app == nil, !item.isTitle { item.app = source ?? item.playerApp }
+            return item
+        }
+    }
+
+    /// The thing highlighted now, on step 2 or a page.
+    var highlighted: Row? {
+        switch step {
+        case .apps: return focus == .apps ? selectedRow : nil
+        case .page:
+            guard let page else { return nil }
+            if let item = page.selected { return .item(item, sourceApp: page.app.id) }
+            return .app(page.app)
+        case .tvs: return nil
+        }
+    }
+
+    func togglePin(_ row: Row? = nil) {
+        guard let row = row ?? highlighted else { return }
+        if isPinned(row.pinID) { return unpin(row.pinID) }
+        guard var item = pinnable(row) else {
+            acknowledge("Games can’t be pinned; pin the app instead")
+            return
+        }
+        item.pinned = true
+        let before = pins
+        keepSelection { pins.append(item) }
+        loadThumbs([item])
+        acknowledge("Pinned \(item.title)")
+        backend.pin(item) { [weak self] result in self?.pinsAnswered(result, before: before) }
+    }
+
+    func unpin(_ id: String) {
+        guard let item = pins.first(where: { $0.id == id }) else { return }
+        let before = pins
+        keepSelection { pins.removeAll { $0.id == id } }
+        acknowledge("Unpinned \(item.title)")
+        backend.unpin(id) { [weak self] result in self?.pinsAnswered(result, before: before) }
+    }
+
+    /// ⌘⌥← / ⌘⌥→ on a pinned tile moves it.
+    func movePin(_ delta: Int) {
+        guard step == .apps, filter.isEmpty, case .item(let item, _)? = selectedRow,
+              let from = pins.firstIndex(where: { $0.id == item.id }) else { return }
+        let to = from + delta
+        guard pins.indices.contains(to) else { return }
+        let before = pins
+        keepSelection { pins.swapAt(from, to) }
+        backend.orderPins(pins.map(\.id)) { [weak self] result in self?.pinsAnswered(result, before: before) }
+    }
+
+    private func pinsAnswered(_ result: Result<[Item], BackendError>, before: [Item]) {
+        switch result {
+        case .success(let pins):
+            if pins != self.pins { keepSelection { self.pins = pins } }
+        case .failure(let error):
+            keepSelection { pins = before }
+            activity = .failed(error.message)
+        }
     }
 
     // MARK: Launching
 
-    /// A click on a tile or row: highlight it and put it on.
+    /// A click on a tile or row: highlight it and act on it, as Enter would.
     func choose(_ index: Int) {
         guard step == .apps, !activity.busy else { return }
         touched = true
         focus = .apps
         appIndex = index
-        launchSelected()
+        activate()
+    }
+
+    /// A click on a page item, or on its Open button (-1).
+    func choosePage(_ index: Int) {
+        guard step == .page, !activity.busy else { return }
+        page?.index = index
+        page?.touched = true
+        activatePage()
+    }
+
+    /// Enter on a page: the Open button opens the app; an item plays. `direct` (⌘↩)
+    /// always opens the app.
+    func activatePage(direct: Bool = false) {
+        guard step == .page, let page, let tv, !activity.busy else { return }
+        if let chooser { return chooseProvider(chooser.index) }
+        if direct || page.selected == nil { return launch(page.app, on: tv) }
+        play(page.selected!, sourceApp: page.app.id)
     }
 
     func chooseTV(_ index: Int) { pick(index + 1) }
 
-    func launchSelected() {
+    func launchSelected() { activate() }
+
+    /// Enter on step 2: an app with a page opens it (`direct`, ⌘↩: launches it); an
+    /// app without one launches; an item plays.
+    func activate(direct: Bool = false) {
         guard step == .apps, !activity.busy else { return }
-        if case .loading = list {
+        if let chooser { return chooseProvider(chooser.index) }
+        if rows.isEmpty, case .loading = list {
             pendingLaunch = filter.isEmpty
             return
         }
-        guard let tv, let app = selectedApp else { return }
-        launch(app, on: tv)
+        guard let tv, let row = selectedRow else { return }
+        switch row {
+        case .app(let app):
+            if app.browse, !direct { openPage(app) } else { launch(app, on: tv) }
+        case .item(let item, let source):
+            play(item, sourceApp: source)
+        }
     }
 
-    /// The CLI is never stopped mid-launch (a preset is a sequence of keys); when it is
-    /// slow the card says so and keeps waiting.
     func launch(_ app: AppItem, on tv: TV) {
-        guard !activity.busy else { return }
         let verb = app.isPreset ? "Starting" : app.isInput ? "Switching to" : "Opening"
-        activity = .working(entry: app.id, label: "\(verb) \(app.name)…")
-        powerArmed = nil
-        let slow = DispatchWorkItem { [weak self] in
-            guard let self, case .working(let entry, _) = self.activity, entry == app.id else { return }
-            self.activity = .working(entry: app.id, label: "Still starting on \(tv.name)…")
+        let session = Session(tv: tv.id, tvName: tv.name, app: app.id, appName: app.name,
+                              playerApp: app.isPreset ? app.iconApp : app.id, started: Date().timeIntervalSince1970)
+        perform(entry: app.id, label: "\(verb) \(app.name)…", slow: app.isPreset ? 20 : 10, tv: tv,
+                done: .done(title: app.name, detail: "on \(tv.name)", app: app), session: session) { done in
+            self.backend.launch(tv: tv.id, app: app.id, done)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (app.isPreset ? 20 : 10), execute: slow)
+    }
+
+    /// Plays an item. A title on several apps asks which first; apps and presets are
+    /// launched like apps.
+    func play(_ item: Item, sourceApp: String?, provider: String? = nil) {
+        guard let tv, !activity.busy else { return }
+        if item.launchesApp {
+            let installed = list?.value?.apps.first { $0.id == item.launchID }
+            let app = installed ?? AppItem(id: item.launchID, name: item.title,
+                                           kind: item.id.hasPrefix("preset:") ? "preset" : "app")
+            return launch(item.id.hasPrefix("preset:") ? AppItem(id: app.id, name: item.title, kind: "preset") : app, on: tv)
+        }
+        if item.isTitle, provider == nil, item.providers.count > 1 {
+            chooser = Chooser(item: item, sourceApp: sourceApp)
+            return
+        }
+        let appID = provider ?? item.playerApp ?? sourceApp ?? page?.app.id
+        let appName = appID.flatMap { id in list?.value?.apps.first { $0.id == id }?.name }
+            ?? item.providers.first { $0.app == appID }?.name
+        let session = Session(tv: tv.id, tvName: tv.name, app: appID ?? item.id, appName: appName, playerApp: appID,
+                              started: Date().timeIntervalSince1970, itemTitle: item.isTVSearch ? nil : item.title)
+        let detail = [appName, "on \(tv.name)"].compactMap { $0 }.joined(separator: " · ")
+        let icon = appID.map { AppItem(id: $0, name: appName ?? "", kind: "app") }
+        perform(entry: item.id, label: item.isTVSearch ? "Searching on \(tv.name)…" : "Starting \(item.title)…",
+                slow: 20, tv: tv, done: .done(title: item.isTVSearch ? "Searching “\(query)”" : item.title,
+                                              detail: detail, app: icon, thumb: item.thumb),
+                session: item.isTVSearch ? nil : session) { done in
+            self.backend.play(tv: tv.id, item: item.id, app: provider, done)
+        }
+    }
+
+    /// Runs a launch or a play: the CLI is never stopped midway (a preset is a sequence
+    /// of keys); when it is slow the card says so and keeps waiting.
+    private func perform(entry: String, label: String, slow after: TimeInterval, tv: TV, done: Activity,
+                         session: Session?, run: (@escaping Done<Void>) -> Void) {
+        guard !activity.busy else { return }
+        activity = .working(entry: entry, label: label)
+        powerArmed = nil
+        chooser = nil
+        let slow = DispatchWorkItem { [weak self] in
+            guard let self, case .working(let current, _) = self.activity, current == entry else { return }
+            self.activity = .working(entry: entry, label: "Still starting on \(tv.name)…")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: slow)
         Busy.mark()
-        backend.launch(tv: tv.id, app: app.id) { [weak self] result in
+        run { [weak self] result in
             Busy.clear()
             guard let self else { return }
             slow.cancel()
             switch result {
             case .success:
                 // The CLI has recorded it as the session; the next show opens on it.
-                let session = Session(tv: tv.id, tvName: tv.name, app: app.id, appName: app.name,
-                                      playerApp: app.isPreset ? app.iconApp : app.id, started: Date().timeIntervalSince1970)
-                self.confirm(.done(title: app.name, detail: "on \(tv.name)", app: app)) {
-                    self.nowPlaying = NowPlaying(session: session)
+                self.confirm(done) {
+                    if let session { self.nowPlaying = NowPlaying(session: session) }
                     self.markTV(tv.id, online: true, power: "PowerOn")
                 }
             case .failure(let error):
@@ -733,6 +1339,7 @@ final class PickerModel: ObservableObject {
             then()
             guard self.activity == done else { return }
             if self.visible, self.showToken == token {
+                self.finishing = true
                 self.finish()
             } else {
                 self.activity = .idle

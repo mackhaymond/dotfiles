@@ -1,0 +1,17 @@
+== C1: cold launch contentId=<playlist id>
+[  0.8s] POST /launch/837?contentId=PLGaYlBJIOoa-QPw6EVE9O8v_gOai_zk1- -> 200
+[  0.8s] app=837:YouTube sub=837 player=close plugin=837 live= pos= dur= err=false
+[ 19.5s] poll end
+== C2: input contentId=<channel UC id>
+[  0.0s] POST /input/837?contentId=UCIALMKvObZNtJ6AmdCLP7Lg -> 200
+[  0.1s] app=837:YouTube sub=837 player=close plugin=837 live= pos= dur= err=false
+[  7.3s] poll end
+== C3: input contentId=<video>&list=<playlist>
+[  0.0s] POST /input/837?contentId=vWSz5PEqd7A&list=PLGaYlBJIOoa-QPw6EVE9O8v_gOai_zk1-&mediaType=video -> 200
+[  0.1s] app=837:YouTube sub=837 player=close plugin=837 live= pos= dur= err=false
+[  2.1s] app=837:YouTube sub=837 player=pause plugin=837 live= pos= dur= err=false
+[  3.2s] app=837:YouTube sub=837 player=play plugin=837 live= pos=571 ms dur= err=false
+[  4.2s] app=837:YouTube sub=837 player=play plugin=837 live= pos=1593 ms dur= err=false
+[  4.2s] PLAYING (position advancing)
+== restore
+{"ok": true, "tv": "X00000FE1D9U", "app": "preset:bbtv", "name": "Bloomberg TV Live", "live": true}

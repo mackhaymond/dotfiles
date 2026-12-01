@@ -1,0 +1,8 @@
+== D1: yt.py play cold (launch, mediaType=video)
+{"ok": true, "id": "yt:vWSz5PEqd7A", "via": "launch", "live": false, "seconds": 8.4, "title": "Schumer Elected Senate Majority Leader, Beating Progressive (Full Remarks)", "channel": "Bloomberg Television"}
+== D2: yt.py play warm live (input, mediaType=live)
+{"ok": true, "id": "yt:ROboUHfPUrU", "via": "input", "live": true, "seconds": 2.8, "title": "Live High-Definition Views from the International Space Station (Official NASA Stream)", "channel": "NASA"}
+== D3: yt.py play warm VOD over live (input)
+{"ok": true, "id": "yt:E-8sKfPk66c", "via": "input", "live": false, "seconds": 2.1, "title": "Could Falling Inflation Undermine the Dollar’s Rally? | Presented by CME Group", "channel": "Bloomberg Television"}
+== restore
+{"ok": true, "tv": "X00000FE1D9U", "app": "preset:bbtv", "name": "Bloomberg TV Live", "live": true}

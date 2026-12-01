@@ -242,12 +242,22 @@ final class PickerController: NSObject, NSWindowDelegate {
         }
 
         if flags.contains(.command) {
+            if flags.contains(.option), code == 123 || code == 124 {
+                model.movePin(code == 123 ? -1 : 1)  // ⌘⌥← / ⌘⌥→: reorder pins
+                return true
+            }
             switch (code, characters) {
+            case (36, _), (76, _):
+                // ⌘↩ opens the app itself, never its page.
+                if model.step == .page { model.activatePage(direct: true) } else if model.step == .apps { model.activate(direct: true) }
+            case (_, "d"): if !event.isARepeat { model.togglePin() }
             case (126, _): model.press(.volumeUp, repeating: event.isARepeat)
             case (125, _): model.press(.volumeDown, repeating: event.isARepeat)
             case (51, _):
-                // With text in the filter ⌘⌫ edits it, as anywhere else.
-                if !model.filter.isEmpty { model.clearFilter() } else if !event.isARepeat { model.requestPowerOff() }
+                // With text in a field ⌘⌫ edits it, as anywhere else.
+                if model.step == .page, model.page?.query.isEmpty == false { model.pageClearQuery() }
+                else if !model.filter.isEmpty { model.clearFilter() }
+                else if !event.isARepeat { model.requestPowerOff() }
             case (_, "m"): if !event.isARepeat { model.press(.mute) }
             case (_, "p"): if !event.isARepeat { model.press(.play) }
             case (_, "h") where flags.contains(.shift): if !event.isARepeat { model.press(.home) }
@@ -262,6 +272,39 @@ final class PickerController: NSObject, NSWindowDelegate {
             case "n": model.move(.down)
             case "p": model.move(.up)
             default: return false
+            }
+            return true
+        }
+
+        // A title on several apps waits for a choice: ←→ (or 1-9) and Enter, Esc to drop it.
+        if model.chooser != nil {
+            switch code {
+            case 53: model.cancelChooser()
+            case 36, 76: if model.step == .page { model.activatePage() } else { model.activate() }
+            case 123: model.move(.left)
+            case 124, 48: model.move(.right)
+            default:
+                if let digit = Int(characters), (1...9).contains(digit) { model.chooseProvider(digit - 1) }
+                else { model.cancelChooser(); return handle(event) }
+            }
+            return true
+        }
+
+        if model.step == .page {
+            switch code {
+            case 53:
+                if model.page?.query.isEmpty == false { model.pageClearQuery() } else { model.closePage() }
+            case 36, 76: model.activatePage()
+            case 125: model.move(.down)
+            case 126: model.move(.up)
+            case 123: model.move(.left)
+            case 124: model.move(.right)
+            case 48: model.move(flags.contains(.shift) ? .previous : .next)
+            case 51: model.pageDeleteBackward()
+            case 117: break
+            default:
+                let typed = PickerController.typed(event)
+                if !typed.isEmpty, !(model.page?.query.isEmpty == true && typed == " ") { model.pageType(typed) }
             }
             return true
         }
@@ -283,11 +326,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         }
 
         switch code {
-        case 53:  // esc
-            if model.step == .tvs { hide() }
-            else if !model.filter.isEmpty { model.clearFilter() }
-            else if model.showsNowPlaying { model.focusRemote() }
-            else { model.back() }
+        case 53:  // esc: clears the search; with nothing to clear, closes
+            if model.step == .apps, !model.filter.isEmpty { model.clearFilter() } else { hide() }
             return true
         case 36, 76:
             if model.step == .tvs { model.advance() } else { model.launchSelected() }

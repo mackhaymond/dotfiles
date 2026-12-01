@@ -32,6 +32,8 @@ func renderCard(to out: String) -> Never {
     }
 
     model.prepareForShow()
+    model.pins = backend.pinsNow()
+    model.loadThumbsNow(model.pins)
     if let name = option("--session") {
         // As a show would go: the cached session first, then the TV's answer.
         let reply: Result<SessionReply, BackendError> = backend.load("session-\(name).json")
@@ -58,6 +60,57 @@ func renderCard(to out: String) -> Never {
         }
     }
     guard let tv = model.tv else { fail("no TV") }
+
+    // Searching: every source's fixture answer at once, except those named --pending.
+    if let query = option("--search") {
+        model.filter = query
+        model.focusApps()
+        model.searchQuery = query
+        let pending = Set((option("--pending") ?? "").split(separator: ",").map(String.init))
+        for source in PickerModel.searchSources {
+            if pending.contains(source) { model.search[source] = .loading; continue }
+            let slug = query.lowercased().map { $0.isLetter || $0.isNumber ? String($0) : "-" }.joined()
+            if case .success(var result) = backend.load("search-\(slug).json") as Result<SearchResult, BackendError> {
+                result.sections = result.sections.filter { $0.id == source }
+                model.search[source] = .loaded(result)
+                model.loadThumbsNow(result.sections.flatMap(\.items))
+            } else {
+                model.search[source] = .loaded(SearchResult(query: query, sections: []))
+            }
+        }
+        model.appIndex = option("--row").flatMap(Int.init).map { $0 - 1 } ?? 0
+        if option("--chooser") != nil, case .item(let item, let source)? = model.selectedRow {
+            model.chooser = Chooser(item: item, sourceApp: source, index: Int(option("--chooser")!) ?? 0)
+        }
+    }
+
+    // An app page: --page <app id>, from fixtures/browse-<name>.json; --page-query filters.
+    if let app = option("--page") {
+        model.step = .apps
+        if model.lists[tv.id]?.value == nil { loadApps(tv) }
+        let item = model.list?.value?.apps.first { $0.id == app } ?? AppItem(id: app, name: app, kind: "app", browse: true)
+        model.openPage(item)
+        let name = "browse-\(FixtureBackend.pages[app] ?? app).json"
+        switch backend.load(name) as Result<BrowsePage, BackendError> {
+        case .success(let content):
+            model.page?.content = .loaded(content)
+            model.loadThumbsNow(content.sections.flatMap(\.items))
+        case .failure(let error):
+            model.page?.content = state == "page-loading" ? .loading : .failed(error.message)
+        }
+        if state == "page-loading" { model.page?.content = .loading }
+        if let query = option("--page-query") {
+            model.page?.query = query
+            let found = (model.page?.content.value?.sections ?? []).flatMap(\.items)
+                .filter { ($0.title + " " + ($0.subtitle ?? "")).localizedCaseInsensitiveContains(query) }
+            model.page?.results = .loaded(BrowsePage(app: nil, sections: found.isEmpty ? [] :
+                                                         [BrowseSection(id: "results", title: "Results", items: found)]))
+        }
+        model.page?.index = option("--cell").flatMap(Int.init).map { $0 - 1 } ?? ((model.page?.cells.isEmpty ?? true) ? -1 : 0)
+        if option("--chooser") != nil, let selected = model.page?.selected {
+            model.chooser = Chooser(item: selected, sourceApp: app, index: Int(option("--chooser")!) ?? 0)
+        }
+    }
 
     switch state {
     case "ready", "cached": break
@@ -86,6 +139,13 @@ func renderCard(to out: String) -> Never {
     case "done":
         let app = model.selectedApp ?? AppItem(id: "54000", name: "Bloomberg", kind: "app")
         model.activity = .done(title: app.name, detail: "on \(tv.name)", app: app)
+    case "done-item":
+        guard let item = model.page?.selected else { fail("done-item needs --page") }
+        model.activity = .done(title: item.title, detail: "YouTube · on \(tv.name)",
+                               app: AppItem(id: "837", name: "YouTube", kind: "app"), thumb: item.thumb)
+    case "pinned":
+        model.ack = "Pinned Bloomberg Business News Live"
+    case "page-loading", "page-failed": break
     default: fail("unknown --state \(state)")
     }
 
