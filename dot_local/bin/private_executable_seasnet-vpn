@@ -889,6 +889,9 @@ class SignInTrace:
         "verdict": "allow|callback|finished|handoff|block|closed", "method": "GET|POST|other", "frame": "main|sub|new",
         "by": "link|form|history|reload|other|server", "status": r"-?\d{1,5}|none",
         "lost": "refused|silent|closed|gone|unknown|blocked|failed",
+        # Why a capture was refused: a reason word, or the IdP query's parameter NAMES
+        # (letters and _ only, x otherwise; - no "=", 0 empty value). Never a value.
+        "why": r"frame|method|endpoint|length|chars|parse|host|path|noquery|params:(?:[A-Za-z_]{1,24}|x)[-0]?(?:,(?:[A-Za-z_]{1,24}|x)[-0]?){0,9}",
         "origin": r"(?:https?|about|other)://(?:none|other|duo|localhost|127\.0\.0\.1|(?:[a-z0-9-]{1,30}\.){0,5}ucla\.edu)(?::29786|:other)?",
         "path": r"other|/|/api/sso|/\+CSCOE\+/(?:saml/sp/(?:login|acs)|saml_ac_login\.html|message\.html|logon\.html|portal\.html|blank\.html)"
                 r"|/\+webvpn\+/index\.html|/shibboleth-idp/profile/SAML2/(?:Redirect|POST)/SSO"

@@ -54,6 +54,22 @@ enum Contract {
               items.first(where: { $0.name == "SAMLRequest" })?.value?.isEmpty == false else { return false }
         return true
     }
+
+    /// Why `acceptsIdP` said no, for the trace: a reason word and, for the query, its
+    /// parameter NAMES only (anything but letters and _ becomes x). Never a value.
+    static func idpRefusal(_ raw: String) -> String {
+        if raw.isEmpty || raw.utf8.count > 4096 { return "length" }
+        if !raw.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 }) || raw.contains("#") { return "chars" }
+        guard let url = URLComponents(string: raw) else { return "parse" }
+        if url.scheme != "https" || url.host != idpHost || url.port != nil || url.user != nil || url.password != nil { return "host" }
+        if url.percentEncodedPath != idpPath { return "path" }
+        guard let items = url.percentEncodedQueryItems else { return "noquery" }
+        let names = items.prefix(10).map { item -> String in
+            let ok = (1...24).contains(item.name.count) && item.name.allSatisfy({ $0 == "_" || ($0.isASCII && $0.isLetter) })
+            return (ok ? item.name : "x") + (item.value == nil ? "-" : item.value!.isEmpty ? "0" : "")
+        }
+        return "params:" + names.joined(separator: ",")
+    }
 }
 
 extension Color {

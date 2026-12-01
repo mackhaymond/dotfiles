@@ -942,7 +942,9 @@ final class WebController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
                 events.append("idp")
                 captured(seen)
             } else {
-                trace("noidp", url)
+                let why = !mainFrame ? "frame" : method != "GET" ? "method" : !Contract.isIdP(seen) ? "endpoint"
+                    : Contract.idpRefusal(seen.absoluteString)
+                trace("noidp", url, ["why": why])
                 events.append("noidp")
                 captured(nil)
             }
