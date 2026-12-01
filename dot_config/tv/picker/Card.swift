@@ -700,7 +700,8 @@ struct Card: View {
         case .loaded(let found) where found.tvs.isEmpty: return [("R", "Retry"), ("esc", "Close")]
         case .loaded:
             if model.groupSelected { return [("↩", model.pairListOpen ? "Hide" : "Show"), ("↑↓", "Move"), ("esc", "Close")] }
-            if model.tv?.needsPairing == true { return [("↩", "Pair"), ("↑↓", "Move"), ("esc", "Close")] }
+            guard let tv = model.tv else { return [("↑↓", "Move"), ("esc", "Close")] }  // Nothing highlighted.
+            if tv.needsPairing { return [("↩", "Pair"), ("↑↓", "Move"), ("esc", "Close")] }
             return [("↩", "Play"), ("1–\(min(9, max(1, model.numbered.count)))", "Pick")]
                 + (model.tv?.online == true ? [("P", model.tv?.isOff == true ? "Turn on" : "Turn off")] : [])
                 + [("esc", "Close")]

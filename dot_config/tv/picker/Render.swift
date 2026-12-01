@@ -34,7 +34,12 @@ func renderCard(to out: String) -> Never {
         model.discovered(found)
     }
     if let select = option("--select").flatMap(Int.init), model.tvs.indices.contains(select - 1) { model.tvIndex = select - 1 }
-    guard let tv = model.tv else { fail("the fixture has no TVs") }
+    if model.tvs.isEmpty { fail("the fixture has no TVs") }
+    // Nothing is highlighted when every TV is still to pair; states about one TV need one.
+    var tv: TV {
+        guard let tv = model.tv else { fail("no TV is highlighted for --state \(state) (try --select N)") }
+        return tv
+    }
 
     func starting(_ label: String) {
         let session = Session(tv: tv.id, tvName: tv.name, app: Bloomberg.preset, appName: Bloomberg.title,
@@ -70,7 +75,10 @@ func renderCard(to out: String) -> Never {
         model.groupSelected = true
     case "expanded":
         model.pairListOpen = true
-        if let first = model.pairIndices.first { model.tvIndex = first }
+        if let first = model.pairIndices.first {
+            model.tvIndex = first
+            model.groupSelected = false
+        }
     case "pairing", "pairing-typing", "pairing-bad", "pairing-asking", "pairing-failed", "pairing-checking":
         guard let target = model.pairIndices.first.map({ model.tvs[$0] }) else { fail("no unpaired Fire TV in the fixture") }
         var pairing = Pairing(tv: target)

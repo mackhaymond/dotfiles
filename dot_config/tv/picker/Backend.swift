@@ -51,11 +51,12 @@ struct TV: Decodable, Identifiable, Equatable {
     var needsPairing: Bool { needs == "pair" }
     var kindName: String { isFireTV ? "Fire TV" : "Roku" }
 
-    /// "PowerOn" (Roku) or "on" is on; nil is unknown (a Fire TV often can't say);
-    /// DisplayOff, Standby, Ready, "off" and the rest are off.
+    /// "PowerOn" (Roku) or "on" is on; DisplayOff, Standby, Ready, "off" and the rest
+    /// are off. A Fire TV with no power is unknown (it often can't say); a Roku with
+    /// none counts as off, as it always has.
     var isOn: Bool { online && (power == "PowerOn" || power == "on") }
-    var powerKnown: Bool { power != nil }
-    /// Known to be off: the only case for "Turn on". Unknown counts as maybe on.
+    var powerKnown: Bool { power != nil || !isFireTV }
+    /// Known to be off: the only case for "Turn on". Unknown (a Fire TV) counts as maybe on.
     var isOff: Bool { online && powerKnown && !isOn }
 }
 

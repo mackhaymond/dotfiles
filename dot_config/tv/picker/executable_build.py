@@ -6,6 +6,7 @@
                              is Contents/MacOS/tv-picker. After a rebuild the resident
                              copy is restarted so it runs the new binary.
     build.py [--force]       the same from a shell; prints the bundle path
+    build.py --test          compiles and runs the model's tests (tests/), builds nothing
 
 Modeled on seasnet-vpn's build_signin(): swiftc -O -wmo into a private temp dir,
 signed with Mack's Apple Development identity when there is one (so the designated
@@ -262,7 +263,22 @@ def ensure_built(force=False, verbose=False) -> Path:
     return APP
 
 
+def run_tests():
+    """The model's tests (tests/*.swift against Backend.swift and Model.swift): no
+    window, no `tv`, no TVs. Returns the exit status."""
+    files = [SOURCE / "Backend.swift", SOURCE / "Model.swift", *sorted((SOURCE / "tests").glob("*.swift"))]
+    with tempfile.TemporaryDirectory(prefix="tv-picker-tests-") as work:
+        binary = Path(work) / "model-tests"
+        compiled = subprocess.run(["/usr/bin/xcrun", "swiftc", "-Onone", *map(str, files), "-o", str(binary)],
+                                  stdin=subprocess.DEVNULL, timeout=300)
+        if compiled.returncode != 0:
+            return compiled.returncode
+        return subprocess.run([str(binary)], stdin=subprocess.DEVNULL, timeout=60).returncode
+
+
 if __name__ == "__main__":
+    if "--test" in sys.argv[1:]:
+        sys.exit(run_tests())
     try:
         print(ensure_built(force="--force" in sys.argv[1:], verbose=True))
     except (BuildError, OSError, subprocess.SubprocessError) as error:

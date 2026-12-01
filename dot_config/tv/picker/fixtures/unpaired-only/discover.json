@@ -1,0 +1,8 @@
+{
+  "network": "BetaTheta-5G",
+  "default": "G4N0DENCUBE1",
+  "tvs": [
+    {"id": "G4N0DENCUBE1", "name": "Den Fire TV", "model": "Fire TV Cube", "host": "192.168.3.81", "power": null, "online": true, "last_used": false, "kind": "firetv", "paired": false, "needs": "pair", "adb": false},
+    {"id": "G4N0UPSTAIRS", "name": "Upstairs Fire TV", "model": "Fire TV Stick Lite", "host": "192.168.3.92", "power": null, "online": true, "last_used": false, "kind": "firetv", "paired": false, "needs": "pair", "adb": false}
+  ]
+}

@@ -9,7 +9,8 @@ import Foundation
 /// ~/.local/state/tv/picker.busy ("<pid> <epoch>") exists while a start is out, so
 /// build.py holds off restarting the resident copy in the middle of one.
 enum Busy {
-    static let file = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/state/tv/picker.busy")
+    /// A var so the model tests can keep off the real one.
+    static var file = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/state/tv/picker.busy")
 
     static func mark() {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -220,14 +221,37 @@ final class PickerModel: ObservableObject {
     var stepOne: Loading<Discovery> { provisional ? .loading : discovery }
 
     /// The configured default if it answers, else the last used one that answers, else
-    /// the first that answers.
-    static func defaultIndex(_ found: Discovery) -> Int {
+    /// the first that answers, else the configured default or the first listed even
+    /// though they don't answer. Never a Fire TV still to pair: those are often a
+    /// housemate's, folded away, and Enter on one puts a PIN on their screen. nil when
+    /// every TV is one of those: then nothing is highlighted.
+    static func defaultIndex(_ found: Discovery) -> Int? {
         let ready = { (tv: TV) in tv.online && !tv.needsPairing }
         return found.tvs.firstIndex { $0.id == found.defaultID && ready($0) }
             ?? found.tvs.firstIndex { $0.lastUsed && ready($0) }
             ?? found.tvs.firstIndex { ready($0) }
-            ?? found.tvs.firstIndex { $0.id == found.defaultID } ?? 0
+            ?? found.tvs.firstIndex { $0.id == found.defaultID && !$0.needsPairing }
+            ?? found.tvs.firstIndex { !$0.needsPairing }
     }
+
+    /// `tvIndex` when no TV is highlighted (`tv` is then nil).
+    static let noTV = -1
+
+    /// Highlights the default TV; with none, the "Fire TVs to pair" group (Enter opens
+    /// it), never one of its TVs.
+    private func selectDefault(_ found: Discovery) {
+        if let i = PickerModel.defaultIndex(found) {
+            tvIndex = i
+            groupSelected = false
+        } else {
+            tvIndex = PickerModel.noTV
+            groupSelected = found.tvs.contains { $0.needsPairing }
+        }
+    }
+
+    /// A Fire TV to pair is only ever paired from its own row, picked while the group
+    /// is open (so the person can see which TV it is).
+    private func pairable(_ tv: TV) -> Bool { tv.needsPairing && pairListOpen }
 
     // MARK: Lifecycle
 
@@ -331,7 +355,7 @@ final class PickerModel: ObservableObject {
             step = .playing
         } else {
             step = .tvs
-            if !provisional, case .loaded(let found) = discovery { tvIndex = PickerModel.defaultIndex(found) }
+            if !provisional, case .loaded(let found) = discovery { selectDefault(found) }
         }
     }
 
@@ -364,7 +388,8 @@ final class PickerModel: ObservableObject {
         backend.session { [weak self] result in
             guard let self, self.hides == hides, self.nowPlaying == nil, !self.touched, !self.starting,
                   case .success(let reply) = result, let session = reply.session,
-                  ["playing", "paused", "unreachable"].contains(reply.status ?? "") else { return }
+                  // unverified: started on a Fire TV that can't say what it plays.
+                  ["playing", "paused", "unreachable", "unverified"].contains(reply.status ?? "") else { return }
             self.adopt(session, network: reply.network)
             self.apply(reply)
         }
@@ -411,24 +436,38 @@ final class PickerModel: ObservableObject {
             }
         }
         let keep = provisional || step == .playing || touched ? current?.id : nil
+        let keepGroup = touched && groupSelected
         discovery = .loaded(found)
         provisional = false
-        if let keep, let i = found.tvs.firstIndex(where: { $0.id == keep }) {
+        if keepGroup, found.tvs.contains(where: { $0.needsPairing }) {
+            // The group stays highlighted.
+        } else if let keep, let i = found.tvs.firstIndex(where: { $0.id == keep }) {
             tvIndex = i
+            // Now to be paired (it forgot us) and folded away: its group stands for it.
+            groupSelected = found.tvs[i].needsPairing && !pairListOpen
         } else {
-            tvIndex = PickerModel.defaultIndex(found)
+            selectDefault(found)
         }
         fetchIcon()
         resolvePending()
     }
 
+    /// Enter or a digit pressed before the TVs were in: acted on now, but only to start
+    /// Bloomberg on a TV that is ready for it. Never pairing (the person couldn't see
+    /// which TV it would be), never opening the group; a digit naming no such TV does
+    /// nothing at all.
     private func resolvePending() {
-        if let pick = pendingPick, numbered.indices.contains(pick - 1) { tvIndex = numbered[pick - 1] }
+        let pick = pendingPick, advancing = pendingAdvance
         pendingPick = nil
-        if pendingAdvance {
-            pendingAdvance = false
-            advance()
+        pendingAdvance = false
+        if let pick {
+            let numbered = self.numbered
+            guard numbered.indices.contains(pick - 1), !tvs[numbered[pick - 1]].needsPairing else { return }
+            tvIndex = numbered[pick - 1]
+            groupSelected = false
         }
+        guard advancing, !groupSelected, let tv, !tv.needsPairing else { return }
+        advance()
     }
 
     /// Bloomberg's icon from a TV that answers, once per run when missing or stale.
@@ -450,11 +489,12 @@ final class PickerModel: ObservableObject {
         guard !rows.isEmpty else { return }
         touched = true
         if case .failed = activity { activity = .idle }
-        let at = rows.firstIndex { $0 == (groupSelected ? nil : tvIndex) } ?? 0
+        let at = groupSelected ? rows.firstIndex { $0 == nil } : rows.firstIndex { $0 == tvIndex }
         let to: Int
         switch direction {
-        case .up, .previous: to = (at - 1 + rows.count) % rows.count
-        case .down, .next: to = (at + 1) % rows.count
+        // Nothing highlighted yet: down lands on the first row, up on the last.
+        case .up, .previous: to = at.map { ($0 - 1 + rows.count) % rows.count } ?? rows.count - 1
+        case .down, .next: to = at.map { ($0 + 1) % rows.count } ?? 0
         }
         if let i = rows[to] {
             tvIndex = i
@@ -483,6 +523,7 @@ final class PickerModel: ObservableObject {
     /// A click on a TV row.
     func chooseTV(_ index: Int) {
         guard step == .tvs, !starting, tvs.indices.contains(index) else { return }
+        if tvs[index].needsPairing, !pairListOpen { return }  // Its row isn't showing.
         touched = true
         tvIndex = index
         groupSelected = false
@@ -499,7 +540,8 @@ final class PickerModel: ObservableObject {
     }
 
     /// Enter on step 1: Bloomberg TV Live on the highlighted TV (pairing first if it is a
-    /// Fire TV that isn't yet). Pressed while TVs are still being looked for, it waits.
+    /// Fire TV that isn't yet, picked from the open group). Pressed while TVs are still
+    /// being looked for, it waits (and then never pairs: see resolvePending).
     func advance() {
         guard step == .tvs, !starting else { return }
         touched = true
@@ -508,8 +550,13 @@ final class PickerModel: ObservableObject {
         case .failed: return
         case .loaded:
             if groupSelected { return togglePairList() }
-            guard let tv else { return }
-            if tv.needsPairing { enterPairing(tv) } else { start(on: tv) }
+            guard let tv else { return }  // Nothing highlighted: nothing to do.
+            if !tv.needsPairing { return start(on: tv) }
+            if pairable(tv) {
+                enterPairing(tv)
+            } else {
+                groupSelected = true  // Folded away: highlight its group instead.
+            }
         }
     }
 
@@ -565,7 +612,16 @@ final class PickerModel: ObservableObject {
         pairGeneration += 1
         let generation = pairGeneration
         backend.pair(tv: id, pin: pairing.pin) { [weak self] result in
-            guard let self, self.pairGeneration == generation, var current = self.pairing, current.tv.id == id else { return }
+            guard let self else { return }
+            guard self.pairGeneration == generation, var current = self.pairing, current.tv.id == id else {
+                // Left (esc) before the TV answered: the backend kept the pairing all the
+                // same, so the row stops saying "Not paired". Nothing starts.
+                if case .success = result {
+                    self.markTV(id, paired: true)
+                    self.discover()  // Also drops an answer asked for before the pairing.
+                }
+                return
+            }
             switch result {
             case .success:
                 self.markTV(id, paired: true)
@@ -743,7 +799,7 @@ final class PickerModel: ObservableObject {
         stopPolling()
         guard !starting else { return }
         step = .tvs
-        if !provisional, case .loaded(let found) = discovery { tvIndex = PickerModel.defaultIndex(found) }
+        if !provisional, case .loaded(let found) = discovery { selectDefault(found) }
     }
 
     func markTV(_ id: String, online: Bool? = nil, power: String? = nil, paired: Bool? = nil) {
@@ -765,7 +821,9 @@ final class PickerModel: ObservableObject {
     /// `repeating` presses (a held key or button) are dropped while two of the same are
     /// already waiting, so a release stops soon.
     func press(_ remote: Remote, repeating: Bool = false) {
-        guard let tv, tv.online else { return }
+        // A Fire TV still to pair takes nothing; its refusal would start pairing, which
+        // only ever starts from picking its row.
+        guard let tv, tv.online, !tv.needsPairing else { return }
         if remote == .power {
             guard !starting else { return }
             // Unknown power (a Fire TV often can't say) counts as on: the button turns it off.
