@@ -29,14 +29,24 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/yabai_common.sh"
 
+# --settle: every 0.1s for up to 1.5s until a ghost has been ordered out (it shows up
+# 0.1-0.6s after Zen deactivates; a space switch before that is unprotected), then one
+# last look 0.5s later in case Zen orders it straight back in.
 if [ "${1:-}" = "--settle" ]; then
-  ( for d in 0.15 0.25 0.4 0.7; do sleep "$d"; "$0"; done ) >/dev/null 2>&1 &
+  (
+    i=0
+    while [ "$i" -lt 15 ]; do
+      sleep 0.1; i=$((i + 1))
+      if "$0" --check; then sleep 0.5; "$0" --check; break; fi
+    done
+  ) >/dev/null 2>&1 &
   exit 0
 fi
 
 ghosts=$(yabai -m query --windows 2>/dev/null | jq -r '
   .[] | select(.app == "zen" and ."is-sticky" and .frame.w <= 4 and .frame.h <= 4) | .id' 2>/dev/null)
-[ -n "$ghosts" ] || exit 0
+# Exit status (for --settle): 0 = ordered one out, 1 = nothing there.
+[ -n "$ghosts" ] || exit 1
 
 # SA message: int16 length (opcode + payload), opcode 0x10 WINDOW_ORDER, then
 # u32 wid, i32 order (0 = out), u32 relative wid (0). One connection per message.

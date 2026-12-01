@@ -63,7 +63,24 @@ focus_space() {
     return 0
   fi
 
-  yabai -m space --focus "$space_index" >/dev/null 2>&1 || true
+  yabai -m space --focus "$space_index" >/dev/null 2>&1 || return 0
+
+  # A main browser (Zen/Arc) in front on the space we just switched to: focus THAT
+  # window right away. The switch activates the browser without naming a window, and
+  # Zen 1.25b then keys its LAST-USED window ~40ms later; when that one is on the other
+  # space (main <-> school) macOS swooshes there. Keying the right window first wins
+  # the race: measured 2026-12-01 with a harness (24/24 clean, no bounce; without this,
+  # every main-with-school-last-used case was pulled). Switch first, query after, so
+  # the switch itself is as fast as before. Other apps: untouched.
+  local win
+  win=$(yabai -m query --windows --space "$space_index" 2>/dev/null | jq -r --arg b "$YABAI_BROWSER_APPS" '
+    [ .[] | select((."is-hidden" | not) and (."is-minimized" | not)
+                   and (."is-sticky" | not) and .subrole == "AXStandardWindow") ]
+    | first | select(.app as $a | $b | split("|") | index($a)) | .id // empty' 2>/dev/null)
+  case "$win" in
+    ''|*[!0-9]*) ;;
+    *) yabai -m window --focus "$win" >/dev/null 2>&1 || true ;;
+  esac
 }
 
 # Prime single-laptop fast path: with one display, every mode is a plain focus.
