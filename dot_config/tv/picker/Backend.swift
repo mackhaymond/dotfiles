@@ -16,6 +16,12 @@ struct TV: Decodable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey { case id, name, model, host, power, online, lastUsed = "last_used" }
 
+    init(id: String, name: String, model: String? = nil, host: String? = nil, power: String? = nil,
+         online: Bool = true, lastUsed: Bool = false) {
+        (self.id, self.name, self.model, self.host, self.power, self.online, self.lastUsed)
+            = (id, name, model, host, power, online, lastUsed)
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -37,6 +43,10 @@ struct Discovery: Decodable, Equatable {
     var tvs: [TV]
 
     enum CodingKeys: String, CodingKey { case network, defaultID = "default", tvs }
+
+    init(network: String?, defaultID: String?, tvs: [TV]) {
+        (self.network, self.defaultID, self.tvs) = (network, defaultID, tvs)
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -116,6 +126,54 @@ struct AppList: Decodable, Equatable {
     }
 }
 
+/// The network's session: what was last put on, where, and when.
+struct Session: Decodable, Equatable {
+    var tv: String
+    var tvName: String?
+    var app: String
+    var appName: String?
+    var playerApp: String?
+    var started: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case tv, app, started, tvName = "tv_name", appName = "app_name", playerApp = "player_app"
+    }
+
+    init(tv: String, tvName: String?, app: String, appName: String?, playerApp: String?, started: Double?) {
+        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started)
+            = (tv, tvName, app, appName, playerApp, started)
+    }
+
+    var item: AppItem {
+        AppItem(id: app, name: appName ?? app,
+                kind: app.hasPrefix("preset:") ? "preset" : app.hasPrefix("tvinput.") ? "input" : "app")
+    }
+
+    /// The app whose icon stands for it: the player app for a preset.
+    var iconApp: String? { item.isInput ? nil : playerApp ?? item.iconApp }
+}
+
+struct ActiveApp: Decodable, Equatable {
+    var id: String?
+    var name: String?
+}
+
+/// `tv --json session [--cached]`. Branch on `status` (ended answers session:null);
+/// with no session everything is null.
+struct SessionReply: Decodable, Equatable {
+    var network: String?
+    var session: Session?
+    var status: String?
+    var live: Bool?
+    var power: String?
+    var activeApp: ActiveApp?
+    var endedSession: Session?
+
+    enum CodingKeys: String, CodingKey {
+        case network, session, status, live, power, activeApp = "active_app", endedSession = "ended_session"
+    }
+}
+
 private struct Reply: Decodable {
     var ok: Bool?
     var error: String?
@@ -130,10 +188,15 @@ typealias Done<T> = (Result<T, BackendError>) -> Void
 protocol Backend {
     func discover(_ done: @escaping Done<Discovery>)
     func apps(tv: String, _ done: @escaping Done<AppList>)
+    /// Never cut short: a preset is a sequence of keys, and stopping it midway leaves
+    /// the TV in a half state.
     func launch(tv: String, app: String, _ done: @escaping Done<Void>)
-    func powerOff(tv: String, _ done: @escaping Done<Void>)
-    /// A quick remote command: ["vol", "+1"], ["mute"], ["play"], ["home"], ["on"].
+    /// A quick remote command: ["vol", "+1"], ["mute"], ["play"], ["home"], ["on"], ["off"].
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>)
+    /// The cached session, no TV I/O. Blocks; call it off the main thread.
+    func cachedSession() -> SessionReply?
+    /// The session checked against its TV.
+    func session(_ done: @escaping Done<SessionReply>)
 }
 
 // MARK: - The tv CLI
@@ -148,14 +211,18 @@ final class CLIBackend: Backend {
 
     func discover(_ done: @escaping Done<Discovery>) { decode(["discover"], timeout: 20, done) }
     func apps(tv: String, _ done: @escaping Done<AppList>) { decode(["--tv", tv, "apps"], timeout: 20, done) }
-    func launch(tv: String, app: String, _ done: @escaping Done<Void>) { act(["--tv", tv, "app", app], done) }
-    func powerOff(tv: String, _ done: @escaping Done<Void>) { act(["--tv", tv, "off"], done) }
+    func session(_ done: @escaping Done<SessionReply>) { decode(["session"], timeout: 20, done) }
+    func launch(tv: String, app: String, _ done: @escaping Done<Void>) { act(["--tv", tv, "app", app], timeout: nil, done) }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         act(["--tv", tv] + command, timeout: 15, done)
     }
 
-    private func act(_ arguments: [String], timeout: TimeInterval = 60, _ done: @escaping Done<Void>) {
-        // Presets wait for the app to start before sending keys: allow them time.
+    func cachedSession() -> SessionReply? {
+        guard case .success(let data) = CLIBackend.execute(path, ["--json", "session", "--cached"], timeout: 3) else { return nil }
+        return try? JSONDecoder().decode(SessionReply.self, from: data)
+    }
+
+    private func act(_ arguments: [String], timeout: TimeInterval?, _ done: @escaping Done<Void>) {
         run(arguments, timeout: timeout) { result in
             done(result.flatMap { _ in .success(()) })
         }
@@ -173,7 +240,7 @@ final class CLIBackend: Backend {
 
     /// Runs `tv --json …` off the main thread; answers on the main thread with stdout,
     /// or the error the CLI reported.
-    private func run(_ arguments: [String], timeout: TimeInterval, _ done: @escaping Done<Data>) {
+    private func run(_ arguments: [String], timeout: TimeInterval?, _ done: @escaping Done<Data>) {
         let path = self.path
         DispatchQueue.global(qos: .userInitiated).async {
             let result = CLIBackend.execute(path, ["--json"] + arguments, timeout: timeout)
@@ -181,12 +248,13 @@ final class CLIBackend: Backend {
         }
     }
 
-    private static func execute(_ path: String, _ arguments: [String], timeout: TimeInterval) -> Result<Data, BackendError> {
+    /// `timeout` nil: wait as long as it takes.
+    private static func execute(_ path: String, _ arguments: [String], timeout: TimeInterval?) -> Result<Data, BackendError> {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         var env = ProcessInfo.processInfo.environment
-        // Opened from Finder or a hotkey, the PATH is the bare system one.
+        // Started by launchd, a hotkey or Finder, the PATH is the bare system one.
         let home = NSHomeDirectory()
         env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         process.environment = env
@@ -198,7 +266,7 @@ final class CLIBackend: Backend {
             return .failure(BackendError(message: "Couldn’t run \(path): \(error.localizedDescription)"))
         }
         let timer = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+        if let timeout { DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer) }
         // Drain stderr alongside stdout so neither pipe can fill and stall the CLI.
         var errData = Data()
         let group = DispatchGroup()
@@ -230,6 +298,8 @@ final class CLIBackend: Backend {
 /// TV_PICKER_FIXTURE=<dir> (or --fixture <dir>): discover.json and apps.json (or
 /// apps-<tv id>.json) stand in for the CLI, and launches are only pretended. A
 /// launch.json there ({"ok":false,"error":"…"}) makes every launch answer with it.
+/// session.json is the live session answer (its session alone is the cached one);
+/// without it there is no session.
 final class FixtureBackend: Backend {
     let directory: URL
     var delay: TimeInterval = 0.5
@@ -260,14 +330,22 @@ final class FixtureBackend: Backend {
     func discover(_ done: @escaping Done<Discovery>) { later(1.6, done) { self.load("discover.json") } }
     func apps(tv: String, _ done: @escaping Done<AppList>) { later(0.6, done) { self.appsNow(tv: tv) } }
 
+    func cachedSession() -> SessionReply? {
+        guard case .success(let reply) = load("session.json") as Result<SessionReply, BackendError> else { return nil }
+        return SessionReply(network: reply.network, session: reply.status == "ended" ? nil : reply.session)
+    }
+
+    func session(_ done: @escaping Done<SessionReply>) {
+        later(0.4, done) {
+            let reply: Result<SessionReply, BackendError> = self.load("session.json")
+            if case .failure = reply { return .success(SessionReply()) }
+            return reply
+        }
+    }
+
     func launch(tv: String, app: String, _ done: @escaping Done<Void>) {
         FileHandle.standardError.write(Data("fixture: would launch \(app) on \(tv)\n".utf8))
         later(app.hasPrefix("preset:") ? 4 : 0.8, done) { self.fakeAction() }
-    }
-
-    func powerOff(tv: String, _ done: @escaping Done<Void>) {
-        FileHandle.standardError.write(Data("fixture: would turn off \(tv)\n".utf8))
-        later(0.8, done) { self.fakeAction() }
     }
 
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {

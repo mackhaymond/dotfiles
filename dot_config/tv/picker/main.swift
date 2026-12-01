@@ -1,15 +1,25 @@
-// TV Picker: which Roku TV, then what to put on it, plus a small remote. `tv picker`
-// builds this folder into ~/.local/share/tv/TV Picker.app (build.py) and opens it;
-// opening it again while it is up closes it.
+// TV Picker: which Roku TV, then what to put on it, plus a small remote. It runs
+// resident (LaunchAgent co.mackhaymond.tv-picker, `--resident`) with its window
+// hidden; hyper+y sends SIGUSR1 to toggle it. `tv picker` builds this folder into
+// ~/.local/share/tv/TV Picker.app (build.py) and opens it when it isn't running.
 //
-//   (no arguments)        the picker, backed by ~/.local/bin/tv (TV_PICKER_CLI overrides)
+//   (no arguments)        show now, then stay resident; backed by ~/.local/bin/tv
+//                         (TV_PICKER_CLI overrides). With a copy already running,
+//                         toggle that one instead and leave.
+//   --resident            start hidden and warm up (the LaunchAgent)
 //   --fixture DIR         fixture JSON instead of the CLI, launches only pretended
 //                         (also TV_PICKER_FIXTURE=DIR)
-//   --render OUT.png --step 1|2 --fixture DIR [--state S] [--filter TEXT]
-//            [--select N] [--app N] [--appearance light|dark]
+//   --bench-show N        time N shows (signal → first frame) offscreen, never activating
+//   --render OUT.png --step 1|2 --fixture DIR [--state S] [--session NAME]
+//            [--filter TEXT] [--select N] [--app N] [--focus apps|remote]
+//            [--appearance light|dark]
 //                         draw the card offscreen to a PNG; no window is shown.
-//                         S: ready (default), loading, empty, error, working, done, off,
-//                         apps-failed, ack
+//                         S: ready (default), loading, empty, error, working, done,
+//                         armed, off, apps-failed, ack, cached (with --session).
+//                         NAME: fixtures/session-NAME.json (playing, paused, ended,
+//                         unreachable)
+//
+// TV_PICKER_TRACE=1 logs show/hide/signal timestamps to stderr.
 import Foundation
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -26,4 +36,23 @@ if let out = option("--render") {
 let fixture = option("--fixture") ?? ProcessInfo.processInfo.environment["TV_PICKER_FIXTURE"]
 let backend: Backend = fixture.map { FixtureBackend(URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true)) }
     ?? CLIBackend()
-runPicker(backend: backend)
+
+if let rounds = option("--bench-show").flatMap(Int.init) {
+    runBench(backend: backend, rounds: rounds)
+}
+
+let resident = arguments.contains("--resident")
+handOffToRunningCopy(resident: resident)
+
+// Opened cold, the cached session (about 60 ms of Python) is read while AppKit starts,
+// so the first frame is already the now-playing card.
+var cachedReply: SessionReply?
+let cachedRead = DispatchSemaphore(value: 0)
+DispatchQueue.global(qos: .userInteractive).async {
+    cachedReply = backend.cachedSession()
+    cachedRead.signal()
+}
+runPicker(backend: backend, resident: resident) {
+    _ = cachedRead.wait(timeout: .now() + 0.8)
+    return cachedReply
+}

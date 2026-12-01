@@ -367,7 +367,7 @@ Bare-hyper bsp cluster: directional focus, resize, balance, split-orientation, a
 | `hyper + fn - b` | Fn+B | `yabai_skhd_mode.sh` | Toggle space layout (bsp ↔ stack) |
 | `hyper + fn - s` | Fn+S | `display_sleep_lock.sh` | Sleep displays now (+ session locks via the immediate screen-lock policy). On the fn layer: bare `hyper-s` is reserved for Arc (was BetterTouchTool). Must always work, even over an agent-held display-awake assertion — forced sleep overrides idle assertions (cua v2 canaries this) |
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | `hs -c "yabaiHelpToggle()"` | Toggle the on-screen keybind help overlay (Hammerspoon, `init.lua`); `Esc` also closes it |
-| `hyper - y` | Y | `~/.local/bin/tv picker` | TV picker popup: choose a Roku on this network (default = last used here), then put something on (Bloomberg TV Live first), volume, power. Press again to close. Not yabai — lives in `~/.local/bin/tv` + `~/.config/tv/picker/` |
+| `hyper - y` | Y | `pkill -USR1 -x tv-picker \|\| tv picker` | TV picker popup: opens on what's playing (per-network session), else choose a Roku on this network (default = last used here), then put something on (Bloomberg TV Live first), volume, power. Press again to hide. Resident app (LaunchAgent `co.mackhaymond.tv-picker`, yabai `manage=off`); not yabai code — lives in `~/.local/bin/tv` + `~/.config/tv/picker/` |
 
 #### Native-Fullscreen App Access (Hyper)
 

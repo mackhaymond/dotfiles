@@ -8,8 +8,14 @@ import SwiftUI
 
 enum Metrics {
     static let width: CGFloat = 420
-    static func height(_ step: Step) -> CGFloat { step == .tvs ? 488 : 652 }
-    static func size(_ step: Step) -> NSSize { NSSize(width: width, height: height(step)) }
+    static func height(_ layout: Layout) -> CGFloat {
+        switch layout {
+        case .tvs: 488
+        case .apps: 652
+        case .nowPlaying: 690
+        }
+    }
+    static func size(_ layout: Layout) -> NSSize { NSSize(width: width, height: height(layout)) }
 }
 
 extension Color {
@@ -129,25 +135,27 @@ struct LiveBadge: View {
     }
 }
 
+/// The small power control on a TV row: off (asks twice) when on, on when off.
 struct PowerButton: View {
-    var title: String?
+    let on: Bool
+    let armed: Bool
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: "power").font(.system(size: 11, weight: .bold))
-                if let title { Text(title).font(.system(size: 11.5, weight: .medium)) }
+                if armed { Text("Press again").font(.system(size: 11.5, weight: .semibold)) }
             }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, title == nil ? 0 : 10)
+            .foregroundStyle(armed ? AnyShapeStyle(.white) : on ? AnyShapeStyle(Color.live) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, armed ? 10 : 0)
             .frame(minWidth: 26, minHeight: 26)
-            .background(Capsule().fill(.primary.opacity(0.06)))
-            .overlay(Capsule().strokeBorder(.primary.opacity(0.1), lineWidth: 0.5))
+            .background(Capsule().fill(armed ? AnyShapeStyle(Color.live) : AnyShapeStyle(.primary.opacity(0.06))))
+            .overlay(Capsule().strokeBorder(.primary.opacity(armed ? 0 : 0.1), lineWidth: 0.5))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help("Turn off the TV")
-        .accessibilityLabel("Turn off the TV")
+        .help(on ? "Turn off the TV (P, twice)" : "Turn on the TV (P)")
+        .accessibilityLabel(armed ? "Press again to turn off" : on ? "Turn off the TV" : "Turn on the TV")
     }
 }
 
@@ -158,8 +166,9 @@ struct TVRow: View {
     let number: Int
     let selected: Bool
     let busy: Bool
+    let armed: Bool
     let choose: () -> Void
-    let powerOff: () -> Void
+    let power: () -> Void
 
     private var state: String {
         if !tv.online { return "Offline" }
@@ -184,9 +193,7 @@ struct TVRow: View {
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if selected, tv.isOn {
-                if busy { ProgressView().controlSize(.small) } else { PowerButton(action: powerOff) }
-            }
+            if selected, tv.online, !busy { PowerButton(on: tv.isOn, armed: armed, action: power) }
             if number <= 9 { KeyCap(key: "\(number)") }
         }
         .padding(.horizontal, 10)
@@ -284,25 +291,29 @@ struct FavoriteTile: View {
 /// while held, like the key.
 struct ControlBar: View {
     @ObservedObject var model: PickerModel
+    /// Inside the now-playing card, which draws the frame.
+    var inset = false
 
     var body: some View {
         let tv = model.tv
         let usable = tv?.online == true && !model.activity.busy
+        let on = tv?.isOn == true
+        let armed = tv != nil && model.powerArmed == tv?.id
         HStack(spacing: 2) {
             ForEach(Remote.allCases) { remote in
-                RemoteButton(remote: remote, lit: model.flash == remote,
-                             label: remote == .power ? (tv?.isOn == true ? "Turn off" : "Turn on") : remote.label,
-                             tint: remote == .power && tv?.isOn == true ? Color.live : nil,
-                             tip: remote == .power ? (tv?.isOn == true ? "Turn off the TV (⌘⌫)" : "Turn on the TV")
+                RemoteButton(remote: remote, lit: model.flash == remote, armed: remote == .power && armed,
+                             label: remote == .power ? (armed ? "Confirm" : on ? "Turn off" : "Turn on") : remote.label,
+                             tint: remote == .power && on ? Color.live : nil,
+                             tip: remote == .power ? (on ? "Turn off the TV: press twice (⌘⌫)" : "Turn on the TV")
                                  : "\(remote.label) (\(remote.shortcut))") { repeating in
                     model.press(remote, repeating: repeating)
                 }
                 if remote == .power { Divider().frame(height: 26).padding(.horizontal, 2) }
             }
         }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(.primary.opacity(0.045)))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(.primary.opacity(0.07), lineWidth: 1))
+        .padding(inset ? 0 : 3)
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(.primary.opacity(inset ? 0 : 0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(.primary.opacity(inset ? 0 : 0.07), lineWidth: 1))
         .opacity(usable ? 1 : 0.45)
         .allowsHitTesting(usable)
     }
@@ -311,6 +322,7 @@ struct ControlBar: View {
 struct RemoteButton: View {
     let remote: Remote
     let lit: Bool
+    var armed = false
     let label: String
     let tint: Color?
     let tip: String
@@ -321,14 +333,16 @@ struct RemoteButton: View {
     var body: some View {
         VStack(spacing: 3) {
             Image(systemName: remote.symbol).font(.system(size: 14, weight: .medium))
-                .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(lit ? .primary : .secondary))
+                .foregroundStyle(armed ? AnyShapeStyle(.white)
+                                 : tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(lit ? .primary : .secondary))
                 .frame(height: 18)
-            Text(label).font(.system(size: 10, weight: .medium)).foregroundStyle(lit ? .primary : .secondary)
+            Text(label).font(.system(size: 10, weight: armed ? .semibold : .medium))
+                .foregroundStyle(armed ? AnyShapeStyle(.white) : AnyShapeStyle(lit ? .primary : .secondary))
                 .lineLimit(1).fixedSize()
         }
         .frame(maxWidth: .infinity).frame(height: 46)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(lit || held ? AnyShapeStyle(Color.accent.opacity(0.2)) : AnyShapeStyle(.clear)))
+            .fill(armed ? AnyShapeStyle(Color.live) : lit || held ? AnyShapeStyle(Color.accent.opacity(0.2)) : AnyShapeStyle(.clear)))
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { _ in
@@ -337,19 +351,95 @@ struct RemoteButton: View {
                 press(false)
                 guard remote.repeats else { return }
                 timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
-                    timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in press(true) }
+                    let started = Date()  // A held button never runs away (a lost mouse-up, a hidden window).
+                    timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { repeating in
+                        guard held, Date().timeIntervalSince(started) < 6 else { return repeating.invalidate() }
+                        press(true)
+                    }
                 }
             }
-            .onEnded { _ in
-                held = false
-                timer?.invalidate()
-                timer = nil
-            })
+            .onEnded { _ in stop() })
+        .onDisappear { stop() }
         .help(tip)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { press(false) }
+    }
+
+    private func stop() {
+        held = false
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+/// The session: what is on, where and since when, with the remote right under it.
+struct NowPlayingCard: View {
+    @ObservedObject var model: PickerModel
+    let nowPlaying: NowPlaying
+
+    var body: some View {
+        let session = nowPlaying.session
+        let item = session.item
+        let tvName = session.tvName ?? model.tv?.name ?? "the TV"
+        let focused = model.focus == .remote
+        VStack(spacing: 10) {
+            HStack(spacing: 14) {
+                AppIcon(app: item, image: session.iconApp.flatMap { model.icons[$0] }, width: 104, radius: 12)
+                    .overlay(alignment: .topLeading) { if nowPlaying.showsLive { LiveBadge().padding(6) } }
+                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                    .saturation(nowPlaying.unreachable ? 0 : 1)
+                    .opacity(nowPlaying.unreachable ? 0.5 : 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.name).font(.system(size: 16, weight: .semibold)).lineLimit(2)
+                        .opacity(nowPlaying.unreachable ? 0.55 : 1)
+                    status(tvName)
+                    Text(["on \(tvName)", NowPlayingCard.since(session.started)].compactMap { $0 }.joined(separator: " · "))
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            ControlBar(model: model, inset: true)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(focused ? AnyShapeStyle(Color.accent.opacity(0.1)) : AnyShapeStyle(.primary.opacity(0.045))))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(focused ? AnyShapeStyle(Color.accent.opacity(0.55)) : AnyShapeStyle(.primary.opacity(0.07)),
+                          lineWidth: focused ? 1.25 : 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Now playing: \(item.name) on \(tvName)")
+    }
+
+    @ViewBuilder
+    private func status(_ tvName: String) -> some View {
+        switch nowPlaying.status {
+        case "playing"?:
+            label("play.fill", "Playing", Color.online)
+        case "paused"?:
+            label("pause.fill", "Paused", .secondary)
+        case "unreachable"?:
+            label("wifi.exclamationmark", "Can’t reach \(tvName)", .orange)
+        default:
+            label("dot.radiowaves.left.and.right", "Now playing", .secondary)
+        }
+    }
+
+    private func label(_ symbol: String, _ text: String, _ style: some ShapeStyle) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .bold))
+            Text(text).font(.system(size: 12, weight: .medium)).lineLimit(1)
+        }
+        .foregroundStyle(style)
+    }
+
+    static func since(_ started: Double?) -> String? {
+        guard let started, started > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: started)
+        let time = date.formatted(date: .omitted, time: .shortened)
+        return Calendar.current.isDateInToday(date) ? "since \(time)"
+            : "since \(date.formatted(.dateTime.weekday(.abbreviated))) \(time)"
     }
 }
 
@@ -410,7 +500,7 @@ struct Card: View {
     // MARK: Step 1
 
     private var tvsDetail: String {
-        switch model.discovery {
+        switch model.stepOne {
         case .loading: "Looking for TVs on this network…"
         case .failed: "Couldn’t look for TVs."
         case .loaded(let found) where found.tvs.isEmpty: "Looked on \(found.displayNetwork ?? "this network")"
@@ -423,7 +513,7 @@ struct Card: View {
             Tile(size: 52)
             heading("Play on…", tvsDetail).padding(.top, 14)
             Group {
-                switch model.discovery {
+                switch model.stepOne {
                 case .loading:
                     VStack(spacing: 6) {
                         Skeleton()
@@ -445,9 +535,9 @@ struct Card: View {
                             VStack(spacing: 6) {
                                 ForEach(Array(found.tvs.enumerated()), id: \.element.id) { i, tv in
                                     TVRow(tv: tv, number: i + 1, selected: i == model.tvIndex,
-                                          busy: model.activity.busy,
-                                          choose: { model.pick(i + 1) },
-                                          powerOff: { model.tvIndex = i; model.powerOff() })
+                                          busy: model.activity.busy, armed: model.powerArmed == tv.id,
+                                          choose: { model.chooseTV(i) },
+                                          power: { model.powerTV(at: i) })
                                         .id(tv.id)
                                 }
                             }
@@ -469,13 +559,14 @@ struct Card: View {
     }
 
     private var stepOneHints: [(String, String)] {
-        switch model.discovery {
+        switch model.stepOne {
         case .loading: [("↩", "Next"), ("esc", "Close")]
         case .failed: [("R", "Retry"), ("esc", "Close")]
         case .loaded(let found) where found.tvs.isEmpty: [("R", "Retry"), ("esc", "Close")]
         case .loaded:
             [("↩", "Next"), ("1–\(min(9, max(1, model.tvs.count)))", "Pick")]
-                + (model.tv?.isOn == true ? [("P", "Turn off")] : []) + [("esc", "Close")]
+                + (model.tv?.online == true ? [("P", model.tv?.isOn == true ? "Turn off" : "Turn on")] : [])
+                + [("esc", "Close")]
         }
     }
 
@@ -511,12 +602,18 @@ struct Card: View {
                     Spacer()
                 }
                 VStack(spacing: 2) {
-                    Text("Put on…").font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text(model.showsNowPlaying ? "Now playing" : "Put on…").font(.system(size: 17, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
                     Text(appsDetail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             .frame(height: 40)
-            FilterField(text: model.filter).padding(.top, 14)
+            if model.showsNowPlaying, let nowPlaying = model.nowPlaying {
+                NowPlayingCard(model: model, nowPlaying: nowPlaying).padding(.top, 14)
+            }
+            FilterField(text: model.filter, focused: model.focus == .apps,
+                        placeholder: model.showsNowPlaying ? "Put something else on…" : "Type to filter")
+                .padding(.top, 14)
             Group {
                 switch model.list {
                 case .loaded?:
@@ -539,9 +636,17 @@ struct Card: View {
                 }
             }
             .padding(.top, 12)
-            ControlBar(model: model).padding(.top, 12)
-            footer(hints: [("↩", "Put on"), ("esc", model.filter.isEmpty ? "Back" : "Clear"), ("⌘↑↓", "Volume")])
+            if !model.showsNowPlaying { ControlBar(model: model).padding(.top, 12) }
+            footer(hints: stepTwoHints)
         }
+    }
+
+    private var stepTwoHints: [(String, String)] {
+        if model.showsNowPlaying, model.focus == .remote {
+            return [("↑↓", "Volume"), ("space", "Play/Pause"), ("tab", "Apps"), ("esc", "Close")]
+        }
+        return [("↩", "Put on"), ("esc", !model.filter.isEmpty ? "Clear" : model.showsNowPlaying ? "Remote" : "Back"),
+                ("⌘↑↓", "Volume")]
     }
 
     private var appsDetail: String {
@@ -558,8 +663,10 @@ struct Card: View {
         let entries = model.entries
         let favorites = model.favoriteCount
         let rest = Array(entries.enumerated().dropFirst(favorites))
-        let firstInput = model.filter.isEmpty ? rest.first { $0.element.isInput }?.offset : nil
-        let firstApp = model.filter.isEmpty ? rest.first { !$0.element.isInput }?.offset : nil
+        // "More" heads the list; "Inputs" heads the block of inputs that ends it.
+        let lastApp = rest.last { !$0.element.isInput }?.offset ?? -1
+        let firstInput = model.filter.isEmpty ? rest.first { $0.offset > lastApp }?.offset : nil
+        let firstRow = model.filter.isEmpty ? rest.first?.offset : nil
         return VStack(spacing: 0) {
             if favorites > 0 { favoriteGrid(Array(entries.prefix(favorites))) }
             if entries.isEmpty {
@@ -573,12 +680,12 @@ struct Card: View {
                     ScrollView(.vertical) {
                         LazyVStack(spacing: 4) {
                             ForEach(rest, id: \.element.id) { i, app in
-                                if favorites > 0, i == firstApp { section("More apps") }
+                                if favorites > 0, i == firstRow, i != firstInput { section("More") }
                                 if i == firstInput { section("Inputs") }
                                 AppRow(app: app, image: app.iconApp.flatMap { model.icons[$0] },
-                                       selected: i == model.appIndex, isDefault: app.id == model.defaultApp,
-                                       working: working == app.id,
-                                       choose: { model.appIndex = i; model.launchSelected() })
+                                       selected: model.focus == .apps && i == model.appIndex,
+                                       isDefault: app.id == model.defaultApp, working: working == app.id,
+                                       choose: { model.choose(i) })
                                     .id(app.id)
                             }
                         }
@@ -609,8 +716,9 @@ struct Card: View {
                         if column < row.count {
                             let i = row[column], app = favorites[i]
                             FavoriteTile(app: app, image: app.iconApp.flatMap { model.icons[$0] },
-                                         selected: i == model.appIndex, working: working == app.id,
-                                         choose: { model.appIndex = i; model.launchSelected() })
+                                         selected: model.focus == .apps && i == model.appIndex,
+                                         working: working == app.id,
+                                         choose: { model.choose(i) })
                         } else {
                             Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                         }
@@ -650,7 +758,15 @@ struct Card: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.3), lineWidth: 1))
                 .accessibilityElement(children: .combine)
             default:
-                if let ack = model.ack {
+                if let armed = model.powerArmed, let tv = model.tvs.first(where: { $0.id == armed }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "power").foregroundStyle(Color.live)
+                        Text("Press again to turn off \(tv.name)").foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(height: 28)
+                    .accessibilityElement(children: .combine)
+                } else if let ack = model.ack {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.online)
                         Text(ack).foregroundStyle(.secondary)
@@ -694,13 +810,17 @@ struct Card: View {
 
 struct FilterField: View {
     let text: String
+    var focused = true
+    var placeholder = "Type to filter"
     var body: some View {
         HStack(spacing: 7) {
             Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             HStack(spacing: 1) {
                 if !text.isEmpty { Text(text).font(.system(size: 13)) }
-                RoundedRectangle(cornerRadius: 1).fill(Color.accent).frame(width: 1.5, height: 15)
-                if text.isEmpty { Text("Type to filter").font(.system(size: 13)).foregroundStyle(.tertiary).padding(.leading, 2) }
+                RoundedRectangle(cornerRadius: 1).fill(Color.accent).frame(width: 1.5, height: 15).opacity(focused ? 1 : 0)
+                if text.isEmpty {
+                    Text(placeholder).font(.system(size: 13)).foregroundStyle(.tertiary).padding(.leading, focused ? 2 : 0)
+                }
             }
             .lineLimit(1)
             Spacer(minLength: 0)
@@ -710,6 +830,6 @@ struct FilterField: View {
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.primary.opacity(0.05)))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text.isEmpty ? "Filter: type to filter" : "Filter: \(text)")
+        .accessibilityLabel(text.isEmpty ? "Filter: \(placeholder)" : "Filter: \(text)")
     }
 }

@@ -21,28 +21,48 @@ func renderCard(to out: String) -> Never {
     case .success(let value): found = value
     case .failure(let error): fail(error.message)
     }
-    model.discovery = .loaded(found)
-    model.tvIndex = found.tvs.firstIndex { $0.id == found.defaultID } ?? 0
-    if let select = option("--select").flatMap(Int.init), found.tvs.indices.contains(select - 1) { model.tvIndex = select - 1 }
-    guard let tv = model.tv else { fail("the fixture has no TVs") }
 
-    if step == .apps {
-        model.step = .apps
+    func loadApps(_ tv: TV) {
         switch backend.appsNow(tv: tv.id) {
         case .success(let list):
             model.lists[tv.id] = .loaded(list)
             model.loadIcons(list, host: nil)  // Cache only: a render never talks to a TV.
         case .failure(let error): model.lists[tv.id] = .failed(error.message)
         }
-        model.filter = option("--filter") ?? ""
-        model.selectDefault()
-        if let app = option("--app").flatMap(Int.init) { model.appIndex = app - 1 }
     }
 
+    model.prepareForShow()
+    if let name = option("--session") {
+        // As a show would go: the cached session first, then the TV's answer.
+        let reply: Result<SessionReply, BackendError> = backend.load("session-\(name).json")
+        guard case .success(let live) = reply else { fail("no fixtures/session-\(name).json") }
+        let session = live.session ?? live.endedSession
+        guard let session else { fail("session-\(name).json has no session") }
+        model.adopt(session, network: live.network)
+        model.discovered(found)
+        if let tv = model.tv { loadApps(tv) }
+        model.selectDefault()
+        if state != "cached" { model.apply(live) }
+        if model.step == .apps, let tv = model.tv { loadApps(tv) }
+        if option("--focus") == "apps" { model.focusApps() }
+    } else {
+        model.discovered(found)
+        if let select = option("--select").flatMap(Int.init), found.tvs.indices.contains(select - 1) { model.tvIndex = select - 1 }
+        guard let tv = model.tv else { fail("the fixture has no TVs") }
+        if step == .apps {
+            model.step = .apps
+            loadApps(tv)
+            model.filter = option("--filter") ?? ""
+            model.selectDefault()
+            if let app = option("--app").flatMap(Int.init) { model.appIndex = app - 1 }
+        }
+    }
+    guard let tv = model.tv else { fail("no TV") }
+
     switch state {
-    case "ready": break
+    case "ready", "cached": break
     case "loading":
-        if step == .tvs { model.discovery = .loading } else { model.lists[tv.id] = .loading }
+        if model.step == .tvs { model.discovery = .loading } else { model.lists[tv.id] = .loading }
     case "empty":
         var none = found
         none.tvs = []
@@ -53,23 +73,27 @@ func renderCard(to out: String) -> Never {
         model.activity = .failed("Beta Theta TV refused the launch (HTTP 503). Is it still updating?")
     case "working":
         let app = model.selectedApp
-        model.activity = .working(entry: app?.id ?? "power", label: "Starting \(app?.name ?? "")…")
+        model.activity = .working(entry: app?.id ?? "", label: "Starting \(app?.name ?? "")…")
     case "ack":
         model.ack = "Volume up"
         model.flash = .volumeUp
+    case "armed":
+        model.powerArmed = tv.id
+    case "off":
+        model.markTV(tv.id, power: "DisplayOff")
+        model.nowPlaying = nil
+        model.ack = "\(tv.name) turned off"
     case "done":
         let app = model.selectedApp ?? AppItem(id: "54000", name: "Bloomberg", kind: "app")
         model.activity = .done(title: app.name, detail: "on \(tv.name)", app: app)
-    case "off":
-        model.activity = .done(title: "\(tv.name) turned off", detail: "", app: nil)
     default: fail("unknown --state \(state)")
     }
 
-    let window = PickerController.makeWindow(step: step)
+    let window = PickerController.makeWindow(layout: model.layout)
     if let name = option("--appearance") {
         window.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua)
     }
-    window.contentView = PickerController.root(model: model, step: step, asKey: true)
+    window.contentView = PickerController.root(model: model, layout: model.layout, asKey: true)
     write(window, to: URL(fileURLWithPath: (out as NSString).expandingTildeInPath))
     exit(0)
 }

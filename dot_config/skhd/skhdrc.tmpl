@@ -146,5 +146,6 @@ hyper + fn - 0x2C : /opt/homebrew/bin/hs -c "yabaiHelpToggle()"
 
 # hyper+y : TV picker — pick a Roku TV on this network (default = last used here),
 # then put something on it (Bloomberg TV Live first) / volume / power. Press again
-# to close. `tv picker` rebuilds the Swift app from ~/.config/tv/picker when changed.
-hyper - y : {{ .chezmoi.homeDir }}/.local/bin/tv picker
+# to hide. The app is resident (LaunchAgent co.mackhaymond.tv-picker) and SIGUSR1
+# toggles it in a few ms; if it isn't running, `tv picker` builds + starts it.
+hyper - y : /usr/bin/pkill -USR1 -x tv-picker || {{ .chezmoi.homeDir }}/.local/bin/tv picker
