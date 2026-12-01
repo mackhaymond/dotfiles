@@ -58,7 +58,8 @@ CALLBACK_PORT = 29786  # openconnect's external-browser listener, on ::1 only.
 # Where the gateway sends a login: UCLA's IdP, with its SAML request. The hidden web
 # window stops there; the card signs that URL and vlt signs in at it.
 IDP_HOST, IDP_PATH = "shb.ais.ucla.edu", "/shibboleth-idp/profile/SAML2/Redirect/SSO"
-IDP_QUERY = {"SAMLRequest", "RelayState", "SigAlg", "Signature"}
+# The ASA appends is_passive and entity_id after the signature (seen live 2026-12-01).
+IDP_QUERY = {"SAMLRequest", "RelayState", "SigAlg", "Signature", "is_passive", "entity_id"}
 # vlt's answer: the IdP's signed-in form, for the gateway's ACS.
 ACS_PREFIX, FORM_FIELDS, FIELD_MAX = "/+CSCOE+/", ("SAMLResponse", "RelayState"), 256 * 1024
 VLT_OUTPUT_MAX = 1024 * 1024  # Room for both fields at their limit.

@@ -934,6 +934,8 @@ sys.exit(1 if "code" in answer else 0)
     def test_idp_url_validation(self):
         self.assertTrue(vpn.idp_url_ok(self.IDP))
         self.assertTrue(vpn.idp_url_ok(self.IDP + "&SigAlg=x&Signature=y"))
+        self.assertTrue(vpn.idp_url_ok(self.IDP + "&SigAlg=x&Signature=y&is_passive=false"
+                                       "&entity_id=https%3A%2F%2Fv6.ssl.vpn.ucla.edu%2Fsaml%2Fsp%2Fmetadata%2FUCLA"))
         sso = "https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO"
         # RelayState is optional and may be empty; so may SigAlg and Signature.
         for good in (sso + "?SAMLRequest=abc", sso + "?SAMLRequest=abc&RelayState=", sso + "?RelayState=x&SAMLRequest=abc",

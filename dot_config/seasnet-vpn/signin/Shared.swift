@@ -31,7 +31,8 @@ enum Contract {
     /// UCLA's IdP, where the gateway sends a login with its SAML request.
     static let idpHost = "shb.ais.ucla.edu"
     static let idpPath = "/shibboleth-idp/profile/SAML2/Redirect/SSO"
-    static let idpQuery: Set<String> = ["SAMLRequest", "RelayState", "SigAlg", "Signature"]
+    // The ASA appends is_passive and entity_id after the signature (seen live 2026-12-01).
+    static let idpQuery: Set<String> = ["SAMLRequest", "RelayState", "SigAlg", "Signature", "is_passive", "entity_id"]
 
     /// A navigation to the IdP's SSO endpoint, well formed or not.
     static func isIdP(_ url: URL) -> Bool {

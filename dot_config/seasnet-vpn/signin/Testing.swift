@@ -122,6 +122,8 @@ func selfTest(_ directory: String) -> Never {
     // The IdP URL the card signs and vlt opens: one shape only.
     check(Contract.acceptsIdP(idp), "accepts the gateway's SAML request to UCLA's IdP")
     check(Contract.acceptsIdP(idp + "&SigAlg=x&Signature=y"), "accepts a signed SAML request")
+    check(Contract.acceptsIdP(idp + "&SigAlg=x&Signature=y&is_passive=false&entity_id=https%3A%2F%2Fv6.ssl.vpn.ucla.edu%2Fsaml%2Fsp%2Fmetadata%2FUCLA"),
+          "accepts the ASA's live shape")
     let sso = "https://shb.ais.ucla.edu/shibboleth-idp/profile/SAML2/Redirect/SSO"
     for raw in [sso + "?SAMLRequest=abc", sso + "?SAMLRequest=abc&RelayState=", sso + "?RelayState=x&SAMLRequest=abc",
                 sso + "?SAMLRequest=abc&SigAlg=&Signature="] {
