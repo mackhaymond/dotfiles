@@ -105,6 +105,19 @@ func renderCard(to out: String) -> Never {
             model.volumeTarget = 24
             model.flash = .volumeUp
         }
+    case "hidden":
+        // The Hidden group highlighted, closed.
+        guard !model.hiddenIndices.isEmpty else { fail("--state hidden needs a hidden TV in the fixture") }
+        model.tvIndex = PickerModel.noTV
+        model.groupSelected = false
+        model.hiddenSelected = true
+    case "hidden-open":
+        // The Hidden group open, its first TV highlighted.
+        guard let first = model.hiddenIndices.first else { fail("--state hidden-open needs a hidden TV in the fixture") }
+        model.hiddenListOpen = true
+        model.tvIndex = first
+        model.groupSelected = false
+        model.hiddenSelected = false
     case "group":
         model.groupSelected = true
     case "expanded":

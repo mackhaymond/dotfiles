@@ -1,0 +1,98 @@
+{
+  "network": "BetaTheta-5G",
+  "default": null,
+  "tvs": [
+    {
+      "id": "X00000FE1D9U",
+      "name": "Beta Theta TV",
+      "model": "TCL•Roku TV",
+      "host": "192.168.3.19",
+      "power": "PowerOn",
+      "online": true,
+      "last_used": false,
+      "kind": "roku",
+      "paired": null,
+      "needs": null,
+      "adb": null,
+      "airplay": {
+        "id": "10:21:23:9B:80:55",
+        "paired": true
+      },
+      "favorite": true,
+      "hidden": false
+    },
+    {
+      "id": "YN00AB123456",
+      "name": "Chapter Room",
+      "model": "Hisense•Roku TV",
+      "host": "192.168.3.44",
+      "power": "PowerOn",
+      "online": true,
+      "last_used": true,
+      "kind": "roku",
+      "paired": null,
+      "needs": null,
+      "adb": null,
+      "favorite": false,
+      "hidden": false
+    },
+    {
+      "id": "ap-a8236f5c19d2",
+      "kind": "airplay",
+      "name": "Lounge TV",
+      "model": "OLED65C1PUB",
+      "host": "192.168.3.57",
+      "power": null,
+      "online": true,
+      "paired": true,
+      "needs": null,
+      "last_used": false,
+      "favorite": false,
+      "hidden": false
+    },
+    {
+      "id": "X00400ZZ9876",
+      "name": "Mack’s Room",
+      "model": "Roku Streaming Stick 4K",
+      "host": "192.168.3.61",
+      "power": "Standby",
+      "online": false,
+      "last_used": false,
+      "kind": "roku",
+      "paired": null,
+      "needs": null,
+      "adb": null,
+      "favorite": false,
+      "hidden": false
+    },
+    {
+      "id": "ap-f4f5d8a0b311",
+      "kind": "airplay",
+      "name": "Den Samsung",
+      "model": "QN55LS03B",
+      "host": "192.168.3.83",
+      "power": null,
+      "online": true,
+      "paired": true,
+      "needs": null,
+      "last_used": false,
+      "favorite": false,
+      "hidden": true
+    },
+    {
+      "id": "X00500AA1111",
+      "name": "Neighbor’s Roku",
+      "model": "Roku Ultra",
+      "host": "192.168.3.120",
+      "power": "PowerOn",
+      "online": true,
+      "last_used": false,
+      "kind": "roku",
+      "paired": null,
+      "needs": null,
+      "adb": null,
+      "favorite": false,
+      "hidden": true
+    }
+  ]
+}

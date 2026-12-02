@@ -29,6 +29,8 @@ final class FakeBackend: Backend {
     func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>) { adjusts.append((tv.id, command, done)) }
     func audio(tv: TV, _ done: @escaping (Audio?) -> Void) { audios.append((tv.id, done)) }
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) { pairs.append((tv, pin, done)) }
+    var marks: [(tv: String, flag: TVFlag, on: Bool, done: Done<FlagReply>)] = []
+    func mark(tv: String, _ flag: TVFlag, _ on: Bool, _ done: @escaping Done<FlagReply>) { marks.append((tv, flag, on, done)) }
     func cachedSession() -> SessionReply? { cached }
 
     /// Answers the latest discovery (the model drops older ones anyway).
@@ -572,7 +574,7 @@ enum ModelTests {
             model.discover()
             backend.answerDiscovery(network([roku, den, samsung]))
             check(model.pairGroupTitle == "TVs to pair", "mixed")
-            check(model.stepOneRows == [0, nil], "both folded into one group")
+            check(model.stepOneRows == [.tv(0), .pairGroup], "both folded into one group")
         }
 
         test("picking an AirPlay TV to pair: the PIN card, then it starts") {
@@ -985,10 +987,10 @@ enum ModelTests {
 
             let (list, listBackend) = shown()
             listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
-            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "A AirPlay", "R Refresh", "esc Close"],
+            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "A AirPlay", "F Favorite", "H Hide", "R Refresh", "esc Close"],
                   "a Roku with AirPlay: \(bar(list))")
             list.move(.down)
-            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "R Refresh", "esc Close"],
+            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "F Favorite", "H Hide", "R Refresh", "esc Close"],
                   "a plain Roku: \(bar(list))")
             list.move(.down)
             check(!bar(list).contains("A AirPlay"), "a Fire TV: no A")
@@ -1205,6 +1207,200 @@ enum ModelTests {
             let model = PickerModel(backend: FakeBackend())
             model.boot(cached: SessionReply(network: "test", session: bloomberg(on: pairedDome, via: "app")))
             check(model.tv?.isAppleTV == true && !model.available(.mute), "no mute meanwhile")
+        }
+
+        // MARK: 9. Favorites and hidden TVs
+
+        func flagged(_ id: String, favorite: Bool = false, hidden: Bool = false, lastUsed: Bool = false) -> TV {
+            var t = tv(id, lastUsed: lastUsed)
+            t.favorite = favorite
+            t.hidden = hidden
+            return t
+        }
+        func names(_ model: PickerModel) -> [String] {
+            model.stepOneRows.map { row in
+                switch row {
+                case .tv(let i): return model.tvs[i].id
+                case .pairGroup: return "[to pair]"
+                case .hiddenGroup: return "[hidden]"
+                }
+            }
+        }
+
+        test("favorite and hidden come from discovery") {
+            let found = decode(Discovery.self, #"{"tvs":[{"id":"a","favorite":true,"hidden":false},{"id":"b","hidden":true},{"id":"c"}]}"#)
+            check(found?.tvs.map(\.favorite) == [true, false, false] && found?.tvs.map(\.hidden) == [false, true, false], "decoded, default false")
+            check(decode(FlagReply.self, #"{"ok":true,"tv":"a","name":"A","favorite":false,"hidden":true}"#)
+                  == FlagReply(tv: "a", favorite: false, hidden: true), "the fav/hide answer")
+        }
+
+        test("favorites first; hidden TVs fold into Hidden, last, without numbers") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("one"), flagged("gone", hidden: true), flagged("star", favorite: true), den,
+                                             flagged("away", hidden: true)]))
+            check(names(model) == ["star", "one", "[to pair]", "[hidden]"], "\(names(model))")
+            check(model.numbered.map { model.tvs[$0].id } == ["star", "one"], "1 and 2 are the visible TVs")
+            model.toggleHiddenList()
+            check(names(model) == ["star", "one", "[to pair]", "[hidden]", "gone", "away"], "open: \(names(model))")
+            check(model.numbered.map { model.tvs[$0].id } == ["star", "one"], "hidden rows never take a number")
+            model.pick(3)
+            check(backend.starts.isEmpty, "3 picks nothing")
+        }
+
+        test("the default: last used unless hidden, else the first favorite; never a hidden TV") {
+            let used = PickerModel.defaultIndex(network([tv("a"), flagged("fav", favorite: true), flagged("last", lastUsed: true)]))
+            check(used == 2, "last used")
+            let hiddenLast = PickerModel.defaultIndex(network([tv("a"), flagged("fav", favorite: true),
+                                                              flagged("last", hidden: true, lastUsed: true)]))
+            check(hiddenLast == 1, "last used is hidden: the favorite")
+            check(PickerModel.defaultIndex(network([flagged("x", hidden: true)], default: "x")) == nil, "never a hidden one, even the default")
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([flagged("x", hidden: true), flagged("y", hidden: true)]))
+            check(model.tv == nil && model.hiddenSelected, "all hidden: the Hidden group is highlighted")
+            model.advance()
+            check(model.hiddenListOpen && backend.starts.isEmpty, "Enter opens it, starts nothing")
+            model.move(.down)
+            check(model.tv?.id == "x", "↓ reaches its first TV")
+            model.advance()
+            check(backend.starts.map(\.tv) == ["x"], "picked from the open group, it plays")
+        }
+
+        test("F favorites the highlighted TV at once; the CLI's answer settles it") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b")]))
+            model.move(.down)
+            check(model.tv?.id == "b" && bar(model).contains("F Favorite") && bar(model).contains("H Hide"), "bar: \(bar(model))")
+            model.toggleFavorite()
+            check(backend.marks.map { "\($0.tv) \($0.flag.rawValue) \($0.on)" } == ["b fav true"], "tv fav on")
+            check(names(model) == ["b", "a"] && model.tv?.id == "b", "starred, on top, still highlighted")
+            check(bar(model).contains("F Unfavorite"), "F now unfavorites")
+            backend.marks.removeFirst().done(.success(FlagReply(tv: "b", favorite: true, hidden: false)))
+            check(model.tvs.first { $0.id == "b" }?.favorite == true && model.activity == .idle, "kept")
+        }
+
+        test("H hides the highlighted TV: the next row takes the highlight") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b"), tv("c")]))
+            model.toggleHidden()
+            check(backend.marks.first?.flag == .hidden && backend.marks.first?.on == true, "tv hide on")
+            check(names(model) == ["b", "c", "[hidden]"] && model.tv?.id == "b", "folded away; b highlighted: \(names(model))")
+            model.move(.down)
+            model.toggleHidden()
+            check(model.tv?.id == "b" && names(model) == ["b", "[hidden]"], "the last row hidden: the one before")
+            backend.marks.removeAll()
+            let (fav, favBackend) = shown()
+            favBackend.answerDiscovery(network([flagged("s", favorite: true), tv("t")]))
+            fav.toggleHidden()
+            check(fav.tvs.first { $0.id == "s" }?.favorite == false, "hiding a favorite unfavorites it")
+        }
+
+        test("a refused change goes back, and says why") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b")]))
+            model.toggleHidden()
+            check(model.tvs.first { $0.id == "a" }?.hidden == true, "hidden at once")
+            backend.marks.removeFirst().done(.failure(BackendError(message: "Couldn’t save it")))
+            check(model.tvs.first { $0.id == "a" }?.hidden == false && names(model) == ["a", "b"], "back in the list")
+            check(model.activity == .failed("Couldn’t save it"), "with the CLI's words")
+            check(model.tv?.id == "b", "the highlight stayed on b")
+            model.toggleFavorite()
+            model.toggleFavorite()
+            check(backend.marks.count == 1 && backend.marks.first?.on == true, "one at a time: fav on goes first")
+            check(model.tvs.first { $0.id == "b" }?.favorite == false, "shown as the last press left it")
+            backend.marks.removeFirst().done(.success(FlagReply(tv: "b", favorite: true, hidden: false)))
+            check(model.tvs.first { $0.id == "b" }?.favorite == false, "fav on's answer doesn't undo the off still to go")
+            check(backend.marks.count == 1 && backend.marks.first?.on == false, "then fav off")
+            backend.marks.removeFirst().done(.success(FlagReply(tv: "b", favorite: false, hidden: false)))
+            check(model.tvs.first { $0.id == "b" }?.favorite == false && backend.marks.isEmpty, "settled, in order")
+            model.toggleFavorite()
+            model.toggleHidden()
+            backend.marks.removeFirst().done(.failure(BackendError(message: "no")))
+            check(backend.marks.isEmpty, "a refusal drops what waited behind it for that TV")
+            check(model.tvs.first { $0.id == "b" }.map { !$0.favorite && !$0.hidden } == true, "b back to before both")
+        }
+
+        test("unhiding from the open Hidden group; favoriting a hidden TV unhides it") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a"), flagged("h", hidden: true), flagged("k", hidden: true)]))
+            model.toggleHiddenList()
+            model.move(.down)
+            model.move(.down)
+            check(model.tv?.id == "h" && bar(model).contains("H Unhide") && bar(model).contains("F Favorite"), "bar: \(bar(model))")
+            model.toggleHidden()
+            check(names(model) == ["a", "h", "[hidden]", "k"] && model.tv?.id == "h", "back in the list, still highlighted")
+            model.toggleFavorite(at: model.tvs.firstIndex { $0.id == "k" }!)
+            check(names(model) == ["k", "a", "h"], "k: favorite, unhidden, on top: \(names(model))")
+            check(backend.marks.map(\.flag) == [.hidden], "one at a time")
+            backend.marks.removeFirst().done(.success(FlagReply(tv: "h", favorite: false, hidden: false)))
+            check(backend.marks.map(\.flag) == [.favorite], "then the next")
+        }
+
+        test("Hidden and its group close: H on a hidden TV's group does nothing; F/H only on a TV") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([flagged("x", hidden: true), tv("y")]))
+            model.move(.down)
+            check(model.hiddenSelected, "on the group")
+            model.toggleHidden()
+            model.toggleFavorite()
+            check(backend.marks.isEmpty && !bar(model).contains { $0.hasPrefix("F ") || $0.hasPrefix("H ") }, "nothing to flag")
+        }
+
+        test("a mark refused during a start doesn't touch the start") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b")]))
+            model.toggleFavorite()
+            model.advance()
+            check(model.starting, "starting")
+            backend.marks.removeFirst().done(.failure(BackendError(message: "no")))
+            check(model.activity.busy, "still starting, no error over it")
+            model.advance()
+            check(backend.starts.count == 1, "no second start")
+        }
+
+        test("a group left empty: its header's highlight moves, and it closes") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a"), flagged("h", hidden: true)]))
+            model.toggleHiddenList()
+            model.move(.down)
+            check(model.hiddenSelected, "the Hidden header")
+            model.toggleHidden(at: 1)
+            check(model.hiddenIndices.isEmpty && !model.hiddenListOpen, "the group is gone, closed")
+            check(model.selectedRow.map { model.stepOneRows.contains($0) } == true && model.tv != nil, "a TV is highlighted: \(names(model))")
+            backend.marks.removeFirst().done(.failure(BackendError(message: "no")))
+            check(model.hiddenIndices == [1] && model.selectedRow.map { model.stepOneRows.contains($0) } == true, "rolled back, still on screen")
+        }
+
+        test("the hand-off after H skips a TV to pair") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a", lastUsed: true), den]))
+            model.togglePairList()
+            model.toggleHidden()
+            check(model.tv?.id != "den", "not Den (to pair): \(String(describing: model.selectedRow))")
+            check(model.groupSelected, "its group header instead")
+            _ = backend
+        }
+
+        test("a discovery read before a mark was written doesn't undo it") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b")]))
+            model.discover()  // Out before the mark.
+            model.toggleFavorite()
+            backend.marks.removeFirst().done(.success(FlagReply(tv: "a", favorite: true, hidden: false)))
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b")]))  // Read before the write.
+            check(model.tvs.first { $0.id == "a" }?.favorite == true, "still a favorite")
+            model.discover()  // Out after: it is the file's word.
+            backend.answerDiscovery(network([tv("a", lastUsed: true), tv("b")]))
+            check(model.tvs.first { $0.id == "a" }?.favorite == false, "a later discovery's word stands")
+        }
+
+        test("back from a session on a hidden TV: its group opens so the highlight shows") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([tv("a"), flagged("h", hidden: true)]))
+            model.adopt(bloomberg(on: flagged("h", hidden: true)), network: "test")
+            check(model.step == .playing && model.tv?.id == "h", "playing on h")
+            model.back()
+            check(model.hiddenListOpen && model.tv?.id == "h" && model.selectedRow == .tv(1), "Hidden open, h highlighted")
+            check(model.playableRow, "P/A act on a TV that is on screen")
         }
 
         Busy.clear()

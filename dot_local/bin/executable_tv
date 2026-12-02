@@ -15,8 +15,15 @@
   tv key <Key> [Key...]   raw ECP keys (Home, Select, VolumeUp, InputHDMI1, ...)
   tv apps                 list installed apps (needs "Control by mobile apps" != Limited)
   tv host                 print the resolved TV address
-  tv tvs                  list the TVs on this network (* = default)
-  tv use <tv>             make <tv> the default TV on this network
+  tv tvs                  list the TVs on this network (* = default, ★ = favorite; hidden
+                          ones last, under "hidden:")
+  tv use <tv>             make <tv> the default TV on this network (unhides it)
+  tv [--tv X] fav [on|off]    favorite a TV on this network (no arg: toggle; no --tv: the
+                          last-used TV). Favorites are listed first; favoriting unhides
+  tv --tv X hide [on|off]     hide a TV on this network (no arg: toggle): still listed, but
+                          `tv b` without --tv never starts on it (a hidden last-used TV
+                          falls back to the first favorite that answers); the remote, off
+                          etc. still act on the last-used TV; hiding unfavorites
   tv discover [--timeout S]   look for TVs (SSDP); mostly for --json
   tv session [--cached]   what this network's last launch is still playing (--cached: no TV I/O)
   tv picker               open the TV Picker window (hyper+y): pick a TV → Bloomberg live + remote
@@ -1298,8 +1305,13 @@ def merge_airplay(tvs, targets):
              if any(AIRPLAY_PREFIX + k in entry.get("tvs", {}) for entry in state["networks"].values())}
     # last_tv and a session (e.g. a cast started under the ap- id) follow the Apple TV.
     moved = {AIRPLAY_PREFIX + k: APPLETV_PREFIX + k for k in atv_keys}
+    # Favorite / hidden marks follow too: to the Apple TV, or to the Roku whose AirPlay it was.
+    renamed = {**{AIRPLAY_PREFIX + c["airplay"]: s for s, c in confs.items()
+                  if isinstance(c, dict) and c.get("airplay") and not is_receiver(s)},
+               **{AIRPLAY_PREFIX + k: s for s, k in links.items()}, **moved}
     sessions = any((entry.get("session") or {}).get("tv") in moved for entry in state["networks"].values())
-    if changed or stale or sessions:
+    marked = any(s in renamed for entry in state["networks"].values() for s in sum(marks(entry), []))
+    if changed or stale or sessions or marked:
         def change(state):
             for serial, key in changed.items():
                 state["tvs"].setdefault(serial, {})["airplay"] = key
@@ -1308,6 +1320,7 @@ def merge_airplay(tvs, targets):
                     entry.get("tvs", {}).pop(serial, None)
                 if entry.get("last_tv") in stale:
                     entry["last_tv"] = moved.get(entry["last_tv"])
+                rename_marks(entry, renamed)
                 session = entry.get("session")
                 if isinstance(session, dict) and session.get("tv") in moved:
                     session["tv"] = moved[session["tv"]]
@@ -1970,6 +1983,60 @@ def network_state(state, net):
     return entry
 
 
+def marks(entry):
+    """(favorites, hidden): a network entry's lists of TV ids (favorites in the order they
+    were favorited). A TV is never in both."""
+    def ids(name):
+        value = entry.get(name)
+        return [s for s in value if isinstance(s, str)] if isinstance(value, list) else []
+    favorites = ids("favorites")
+    return favorites, [s for s in ids("hidden") if s not in favorites]
+
+
+def mark_tv(net, serial, favorite=None, hidden=None):
+    """Set (True/False) or toggle ("toggle") a TV's favorite / hidden mark on this network.
+    Favoriting unhides; hiding unfavorites. → (favorite, hidden) as stored."""
+    result = []
+
+    def change(state):
+        entry = network_state(state, net)
+        favorites, hide = marks(entry)
+        fav = (serial not in favorites) if favorite == "toggle" else favorite
+        hid = (serial not in hide) if hidden == "toggle" else hidden
+        if fav is True:
+            favorites += [] if serial in favorites else [serial]
+            hide = [s for s in hide if s != serial]
+        elif fav is False:
+            favorites = [s for s in favorites if s != serial]
+        if hid is True:
+            hide += [] if serial in hide else [serial]
+            favorites = [s for s in favorites if s != serial]
+        elif hid is False:
+            hide = [s for s in hide if s != serial]
+        entry["favorites"], entry["hidden"] = favorites, hide
+        result.append((serial in favorites, serial in hide))
+    update_state(change)
+    return result[0]
+
+
+def rename_marks(entry, moved):
+    """A TV id changed (moved: {old: new}, e.g. ap-<key> → atv-<key>): its marks follow."""
+    favorites, hide = marks(entry)
+    if not any(s in moved for s in favorites + hide):
+        return
+    new_favorites = []
+    for s in favorites:
+        s = moved.get(s, s)
+        if s and s not in new_favorites:
+            new_favorites.append(s)
+    new_hidden = []
+    for s in hide:
+        s = moved.get(s, s)
+        if s and s not in new_hidden and s not in new_favorites:
+            new_hidden.append(s)
+    entry["favorites"], entry["hidden"] = new_favorites, new_hidden
+
+
 def remember(net, tvs, last=None, app=None, session=False):
     """Cache answering TVs for this network; optionally set last_tv and a recent app, and
     the network's session (a dict sets it, None clears it, False leaves it alone)."""
@@ -2069,6 +2136,25 @@ def matches(spec, tvs):
             or [s for s in tvs if low in name(s)])
 
 
+def marked_tv(ctx):
+    """The TV `tv fav` / `tv hide` is about: --tv matched against this network's cached TVs
+    (any kind, online or not, paired or not), else found as usual (ctx.resolve). No --tv
+    (fav only): this network's last-used TV, hidden or not (favoriting unhides it); none
+    cached: code usage."""
+    entry = network_state(load_state(), ctx.net)
+    cached = entry["tvs"]
+    if not ctx.spec:
+        if entry.get("last_tv") in cached:
+            return dict(cached[entry["last_tv"]], id=entry["last_tv"])
+        raise TVError("which TV? tv --tv <serial|name|ip> fav [on|off]", code="usage")
+    hits = matches(ctx.spec, cached)
+    if len(hits) == 1:
+        return dict(cached[hits[0]], id=hits[0])
+    if hits:
+        fail(f"'{ctx.spec}' matches several TVs:\n" + listing({s: cached[s] for s in hits}))
+    return ctx.resolve()
+
+
 def listing(tvs):
     return "\n".join(f"  {tv.get('name') or '?'}  ({serial}, {tv.get('host')})"
                      for serial, tv in sorted(tvs.items(), key=lambda item: ((item[1].get("name") or "").lower(), item[0])))
@@ -2079,6 +2165,9 @@ class Context:
         self.spec, self.json = spec, as_json
         self._net = None
         self.tv = None
+        # A new start (tv b): a hidden last_tv isn't picked for it. Everything else (the
+        # remote, off, status...) goes on acting on last_tv, hidden or not.
+        self.new_start = False
 
     @property
     def net(self):
@@ -2153,21 +2242,30 @@ class Context:
             if hits:
                 fail(f"'{self.spec}' matches several TVs:\n" + listing({s: found[s] for s in hits}))
             fail(f"no TV matches '{self.spec}'" + (":\n" + listing(found) if found else " (none found on this network)"))
+        favorites, hide = marks(entry)
+        usable = lambda s: (firetv_enabled() or not is_fire(s)) and (airplay_ready() or not is_receiver(s))
+        # An AirPlay TV / Apple TV nobody paired with is never picked for you.
+        unpaired = lambda s, tv: ((is_airplay(s) and tv.get("needs_pairing") and not airplay_paired(tv.get("key")))
+                                  or (is_appletv(s) and not appletv_paired(tv.get("key"))))
         last, last_host = entry.get("last_tv"), (cached.get(entry.get("last_tv")) or {}).get("host")
         if not last:  # Unknown network: the one TV used everywhere else, if it answers here.
             last, last_host = global_last(load_state())
-        if (last and last_host and (firetv_enabled() or not is_fire(last))
-                and (airplay_ready() or not is_receiver(last))):
+        if last in hide and self.new_start:  # Never started for you: the first favorite that answers.
+            last = last_host = None
+            for serial in favorites:
+                conf = cached.get(serial) or {}
+                if conf.get("host") and usable(serial) and not unpaired(serial, conf):
+                    tv = self.probe_cached(serial, conf)
+                    if tv:
+                        return tv
+        if last and last_host and usable(last):
             tv = self.probe_cached(last, {**(cached.get(last) or {}), "host": last_host})
             if tv:
                 return tv
         found = discover(want=last, extra=extra, fire=fire)
         if last in found:
             return found[last]
-        # An AirPlay TV / Apple TV nobody paired with is never picked for you.
-        found = {s: tv for s, tv in found.items()
-                 if not (is_airplay(s) and tv.get("needs_pairing") and not airplay_paired(tv.get("key")))
-                 and not (is_appletv(s) and not appletv_paired(tv.get("key")))}
+        found = {s: tv for s, tv in found.items() if not unpaired(s, tv) and s not in hide}
         if len(found) == 1:
             return next(iter(found.values()))
         if not found:
@@ -2905,10 +3003,22 @@ def discovery(ctx, timeout):
             tv["airplay"] = {"id": key, "paired": airplay_paired(key)}
         elif not fire and ready and conf.get("airplay"):  # A Roku that also takes AirPlay.
             tv["airplay"] = {"id": conf["airplay"], "paired": airplay_paired(conf["airplay"])}
-    tvs.sort(key=lambda tv: (not tv["last_used"], not tv["online"], (tv["name"] or "").lower()))
-    online = [tv["id"] for tv in tvs if tv["online"]]
-    default = last if last in online else (online[0] if len(online) == 1 else None)
-    keys_order = ("id", "name", "model", "host", "power", "online", "last_used", "kind", "paired", "needs", "adb")
+    favorites, hide = marks(state["networks"].get(net) or {})  # As merge_airplay left them.
+    favorites = [s for s in favorites if any(tv["id"] == s for tv in tvs)]
+    for tv in tvs:
+        tv["favorite"], tv["hidden"] = tv["id"] in favorites, tv["id"] in hide
+    # Favorites first (in the order they were favorited), then as before.
+    tvs.sort(key=lambda tv: (favorites.index(tv["id"]) if tv["favorite"] else len(favorites),
+                             not tv["last_used"], not tv["online"], (tv["name"] or "").lower()))
+    online = [tv["id"] for tv in tvs if tv["online"] and not tv["hidden"]]
+    # The default is what `tv b` would pick: never a hidden TV (then: the first online favorite).
+    if last in online:
+        default = last
+    else:
+        default = next((s for s in favorites if s in online), None) if last in hide else None
+        default = default or (online[0] if len(online) == 1 else None)
+    keys_order = ("id", "name", "model", "host", "power", "online", "last_used", "kind", "paired", "needs", "adb",
+                  "favorite", "hidden")
     listed = []
     for tv in tvs:
         item = {k: tv.get(k) for k in keys_order}
@@ -3018,6 +3128,7 @@ def run(ctx, cmd, args):
         else:
             via = None
         name = PRESETS["bbtv"]["name"]
+        ctx.new_start = True
         hud(f"{name} → {ctx.resolve()['name']}…", seconds=20)
         result = launch(ctx, "preset:bbtv", name, via=via, fallback="--fallback" in args)
         hud(f"{name} is {'already ' if result.get('already') else ''}on {ctx.tv['name']}"
@@ -3157,8 +3268,14 @@ def run(ctx, cmd, args):
             return data
         if not data["tvs"]:
             fail("no Roku TVs found on this network")
-        for tv in data["tvs"]:
-            mark = "*" if tv["id"] == data["default"] or tv["last_used"] else " "
+        shown = [tv for tv in data["tvs"] if not tv["hidden"]]
+        hidden = [tv for tv in data["tvs"] if tv["hidden"]]
+        for tv in shown + ([None] if hidden else []) + hidden:
+            if tv is None:
+                print("hidden:")
+                continue
+            mark = "*" if tv["id"] == data["default"] or (tv["last_used"] and not tv["hidden"]) else " "
+            mark += " ★" if tv["favorite"] else ""
             power = tv["power"] if tv["online"] else "offline"
             if tv["kind"] == "firetv" and tv["online"]:
                 power = "needs pairing" if tv["needs"] else ("paired, ADB" if tv["adb"] else "paired")
@@ -3169,11 +3286,25 @@ def run(ctx, cmd, args):
             elif tv.get("airplay"):
                 power = (power or "?") + " · AirPlay" + ("" if tv["airplay"]["paired"] else " (not paired)")
             print(f"{mark} {tv['name'] or '?'}  ·  {tv['model'] or '?'}  ·  {tv['host']}  ·  {tv['id']}  ·  {power}")
+    elif cmd in ("fav", "hide"):
+        if args not in ([], ["on"], ["off"]):
+            raise TVError(f"usage: tv [--tv X] {cmd} [on|off]", code="usage")
+        if cmd == "hide" and not ctx.spec:  # Never hide the default TV by accident.
+            raise TVError("which TV? tv --tv <serial|name|ip> hide [on|off]", code="usage")
+        tv = marked_tv(ctx)
+        value = args[0] == "on" if args else "toggle"
+        favorite, hidden = mark_tv(ctx.net, tv["id"], **{"favorite" if cmd == "fav" else "hidden": value})
+        label = tv.get("name") or tv["id"]
+        return out({"ok": True, "tv": tv["id"], "name": tv.get("name"), "favorite": favorite, "hidden": hidden},
+                   f"{label}: " + ("favorite" if favorite else "hidden" if hidden else "not a favorite, not hidden")
+                   + " on this network")
     elif cmd == "use":
         if not args:
             fail("usage: tv use <serial|name|ip>")
         ctx.spec = " ".join(args)
         tv = ctx.resolve()
+        if tv["id"] in marks(ctx.cached())[1]:  # Made the default on purpose: no longer hidden.
+            mark_tv(ctx.net, tv["id"], hidden=False)
         ctx.did()
         return out({"ok": True, "tv": tv["id"], "name": tv["name"], "host": tv["host"]},
                    f"default TV on this network: {tv['name']} ({tv['id']}, {tv['host']})")

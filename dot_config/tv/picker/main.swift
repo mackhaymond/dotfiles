@@ -16,7 +16,8 @@
 //                         draw the card offscreen to a PNG; no window is shown.
 //                         S: ready (default), loading, empty, error, app-missing, armed,
 //                         starting, installing, started, fallback, ack, volume,
-//                         volume-moving, muted, group, expanded, pairing[-typing|-bad|
+//                         volume-moving, muted, group, expanded, hidden, hidden-open,
+//                         pairing[-typing|-bad|
 //                         -asking|-failed|-checking|-airplay|-second], cached and
 //                         switched (with --session).
 //                         NAME: <DIR>/session-NAME.json (playing, paused, ended,

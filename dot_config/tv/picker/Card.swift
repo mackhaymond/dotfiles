@@ -254,6 +254,8 @@ struct TVRow: View {
     let choose: () -> Void
     let power: () -> Void
     var airPlay: () -> Void = {}
+    var favorite: () -> Void = {}
+    var hide: () -> Void = {}
 
     /// The AirPlay button shows on the highlighted row; elsewhere a paired one's mark.
     private var offersAirPlay: Bool { selected && tv.online && !busy && tv.twoWays && !tv.needsPairing }
@@ -293,12 +295,25 @@ struct TVRow: View {
                     Circle().fill(tv.online ? AnyShapeStyle(Color.online) : AnyShapeStyle(.clear))
                         .overlay(Circle().strokeBorder(tv.online ? AnyShapeStyle(.clear) : AnyShapeStyle(.tertiary), lineWidth: 1))
                         .frame(width: 7, height: 7)
+                    if tv.favorite {
+                        Image(systemName: "star.fill").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.yellow)
+                            .help("A favorite on this network (F)").accessibilityLabel("Favorite")
+                    }
                     if tv.airplayPaired, !offersAirPlay { AirPlayMark(app: tv.appName) }
                 }
                 Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if selected, tv.online, !busy {
+            if selected, tv.hidden, !busy {
+                // Inside the open Hidden group: bring it back (H).
+                Button(action: hide) {
+                    Label("Unhide", systemImage: "eye").font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accent)
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(Capsule().fill(Color.accent.opacity(0.14))).contentShape(Capsule())
+                }
+                .buttonStyle(.plain).fixedSize().help("Show it in the list again (H)")
+            } else if selected, tv.online, !busy {
                 if tv.needsPairing {
                     Text("Pair ›").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Color.accent)
                         .padding(.horizontal, 9).frame(height: 24)
@@ -315,8 +330,14 @@ struct TVRow: View {
         .modifier(RowBackground(selected: selected))
         .opacity(tv.online ? 1 : 0.6)
         .onTapGesture(perform: choose)
+        .contextMenu {
+            Button(tv.favorite ? "Unfavorite" : "Favorite", systemImage: tv.favorite ? "star.slash" : "star", action: favorite)
+            Button(tv.hidden ? "Unhide" : "Hide", systemImage: tv.hidden ? "eye" : "eye.slash", action: hide)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(named: tv.favorite ? "Unfavorite" : "Favorite", favorite)
+        .accessibilityAction(named: tv.hidden ? "Unhide" : "Hide", hide)
     }
 }
 
@@ -909,21 +930,31 @@ struct Card: View {
                             VStack(spacing: 6) {
                                 let numbered = model.numbered
                                 ForEach(Array(model.stepOneRows.enumerated()), id: \.offset) { _, row in
-                                    if let i = row, found.tvs.indices.contains(i) {
+                                    switch row {
+                                    case .tv(let i) where found.tvs.indices.contains(i):
                                         let tv = found.tvs[i]
                                         TVRow(tv: tv, number: (numbered.firstIndex(of: i) ?? 99) + 1,
-                                              selected: !model.groupSelected && i == model.tvIndex,
+                                              selected: !model.onGroup && i == model.tvIndex,
                                               busy: model.starting, armed: model.powerArmed == tv.id,
                                               choose: { model.chooseTV(i) },
                                               power: { model.powerTV(at: i) },
-                                              airPlay: { model.startAirPlay(at: i) })
+                                              airPlay: { model.startAirPlay(at: i) },
+                                              favorite: { model.toggleFavorite(at: i) },
+                                              hide: { model.toggleHidden(at: i) })
                                             .id(tv.id)
-                                    } else {
+                                    case .tv: EmptyView()
+                                    case .pairGroup:
                                         PairGroupRow(title: model.pairGroupTitle, symbol: pairGroupSymbol,
                                                      count: model.pairIndices.count, open: model.pairListOpen,
                                                      selected: model.groupSelected, toggle: model.togglePairList)
                                             .padding(.top, 4)
                                             .id("pair-group")
+                                    case .hiddenGroup:
+                                        PairGroupRow(title: "Hidden", symbol: "eye.slash",
+                                                     count: model.hiddenIndices.count, open: model.hiddenListOpen,
+                                                     selected: model.hiddenSelected, toggle: model.toggleHiddenList)
+                                            .padding(.top, 4)
+                                            .id("hidden-group")
                                     }
                                 }
                             }

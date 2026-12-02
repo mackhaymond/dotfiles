@@ -343,6 +343,8 @@ final class PickerController: NSObject, NSWindowDelegate {
             case "1", "2", "3", "4", "5", "6", "7", "8", "9": model.pick(Int(token)!)
             case "a": if once { model.airPlayKey() }  // Bloomberg over a Roku's AirPlay.
             case "p": if once { model.press(.power) }
+            case "f": if once { model.toggleFavorite() }
+            case "h": if once { model.toggleHidden() }
             case "r", "⌘r": model.retry()
             case "⌘↑": if once { model.startHold(.volumeUp, key: code) }
             case "⌘↓": if once { model.startHold(.volumeDown, key: code) }

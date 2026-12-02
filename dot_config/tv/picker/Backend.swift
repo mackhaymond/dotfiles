@@ -31,9 +31,14 @@ struct TV: Decodable, Identifiable, Equatable {
     var adb: Bool?
     /// A Roku's own AirPlay receiver, when it has one.
     var airplay: AirPlayTarget?
+    /// Starred on this network: listed first.
+    var favorite = false
+    /// Hidden on this network: still listed, but only in the folded "Hidden" group, and
+    /// never the default.
+    var hidden = false
 
     enum CodingKeys: String, CodingKey {
-        case id, name, model, host, power, online, kind, paired, needs, adb, airplay, lastUsed = "last_used"
+        case id, name, model, host, power, online, kind, paired, needs, adb, airplay, favorite, hidden, lastUsed = "last_used"
     }
 
     init(id: String, name: String, model: String? = nil, host: String? = nil, power: String? = nil,
@@ -56,6 +61,20 @@ struct TV: Decodable, Identifiable, Equatable {
         needs = try c.decodeIfPresent(String.self, forKey: .needs)
         adb = try c.decodeIfPresent(Bool.self, forKey: .adb)
         airplay = try c.decodeIfPresent(AirPlayTarget.self, forKey: .airplay)
+        favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+    }
+
+    /// The CLI's rule: favoriting unhides, hiding unfavorites.
+    mutating func apply(_ flag: TVFlag, _ on: Bool) {
+        switch flag {
+        case .favorite:
+            favorite = on
+            if on { hidden = false }
+        case .hidden:
+            hidden = on
+            if on { favorite = false }
+        }
     }
 
     var isFireTV: Bool { kind == "firetv" }
@@ -194,6 +213,19 @@ struct HandoffReply: Decodable, Equatable {
     var noop: Bool?
 }
 
+/// `tv --json --tv <id> fav|hide on|off`, stored per network.
+enum TVFlag: String {
+    case favorite = "fav"
+    case hidden = "hide"
+}
+
+/// Its answer: {"ok":true,"tv":…,"name":…,"favorite":bool,"hidden":bool}.
+struct FlagReply: Decodable, Equatable {
+    var tv: String?
+    var favorite: Bool
+    var hidden: Bool
+}
+
 /// `tv --json --tv <id> pair [--pin N]`. An Apple TV pairs twice in a row: `step`
 /// "companion" then "airplay" (each its own PIN). A PIN that leaves a second one on the
 /// TV answers {"paired":false,"pin_shown":true,"step":"airplay"}; the last answers
@@ -256,6 +288,9 @@ protocol Backend {
     /// Fire TV / AirPlay pairing (a Roku's id pairs its AirPlay): without a PIN the TV
     /// shows one; with it, pairs.
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>)
+    /// Favorite or hide a TV on this network (`tv fav|hide on|off`): the TV's flags as
+    /// they now are. Answers on the main thread.
+    func mark(tv: String, _ flag: TVFlag, _ on: Bool, _ done: @escaping Done<FlagReply>)
     /// The Mac is about to sleep: an AirPlay cast on a Roku moves to the Roku app so it
     /// keeps playing. Answers on the main thread.
     func handoff(_ done: @escaping Done<HandoffReply>)
@@ -287,6 +322,9 @@ final class CLIBackend: Backend {
     }
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) {
         decode(["--tv", tv, "pair"] + (pin.map { ["--pin", $0] } ?? []), timeout: 30, done)
+    }
+    func mark(tv: String, _ flag: TVFlag, _ on: Bool, _ done: @escaping Done<FlagReply>) {
+        decode(["--tv", tv, flag.rawValue, on ? "on" : "off"], timeout: 10, done)
     }
     /// Detached and never timed out, like a start: cutting it short would leave the TV
     /// between AirPlay and the app. The sleep watcher stops waiting on its own.
@@ -488,6 +526,8 @@ final class FixtureBackend: Backend {
     /// TV's AirPlay.
     private var paired = Set<String>()
     private var pairedAirPlay = Set<String>()
+    /// Favorites and hidden TVs changed here (in memory), over the fixture's own.
+    private var flags: [String: (favorite: Bool, hidden: Bool)] = [:]
 
     func discover(_ done: @escaping Done<Discovery>) {
         later(1.6, done) { self.load("discover.json").map(self.withPairing) }
@@ -502,8 +542,26 @@ final class FixtureBackend: Backend {
                 found.tvs[i].needs = nil
             }
             if pairedAirPlay.contains(id) { found.tvs[i].airplay?.paired = true }
+            if let flag = flags[id] { (found.tvs[i].favorite, found.tvs[i].hidden) = flag }
         }
+        // Like the CLI: favorites first, otherwise in the fixture's order.
+        found.tvs = found.tvs.filter(\.favorite) + found.tvs.filter { !$0.favorite }
         return found
+    }
+
+    /// A fixture with mark.json ({"ok":false,"error":…}) refuses every change.
+    func mark(tv: String, _ flag: TVFlag, _ on: Bool, _ done: @escaping Done<FlagReply>) {
+        FileHandle.standardError.write(Data("fixture: would \(flag.rawValue) \(on ? "on" : "off") \(tv)\n".utf8))
+        later(0.3, done) {
+            if case .failure(let error) = self.load("mark.json") as Result<FlagReply, BackendError>,
+               FileManager.default.fileExists(atPath: self.directory.appendingPathComponent("mark.json").path) {
+                return .failure(error)
+            }
+            guard var match = self.find(tv) else { return .failure(BackendError(message: "No TV \(tv) in the fixture")) }
+            match.apply(flag, on)
+            self.flags[tv] = (match.favorite, match.hidden)
+            return .success(FlagReply(tv: tv, favorite: match.favorite, hidden: match.hidden))
+        }
     }
 
     private func find(_ tv: String) -> TV? {

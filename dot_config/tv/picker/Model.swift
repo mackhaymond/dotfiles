@@ -198,6 +198,22 @@ final class PickerModel: ObservableObject {
     /// Step 1's "TVs to pair" group: open, and highlighted (instead of a TV).
     @Published var pairListOpen = false
     @Published var groupSelected = false
+    /// Step 1's "Hidden" group (TVs hidden on this network): open, and highlighted.
+    @Published var hiddenListOpen = false
+    @Published var hiddenSelected = false
+    /// Favorite/hide changes go to the CLI one at a time, in order, so its file ends as sent.
+    private struct FlagChange {
+        let id: String
+        let flag: TVFlag
+        let on: Bool
+        /// The TV's flags before it, to go back to if it is refused.
+        let before: (favorite: Bool, hidden: Bool)
+    }
+    private var flagQueue: [FlagChange] = []
+    private var flagInFlight: String?
+    /// By TV: the discovery `generation` current when its last change was answered. A
+    /// discovery started no later than that may have read the file before the change.
+    private var flagSettled: [String: Int] = [:]
     private var pairGeneration = 0
 
     /// The speaker level of `audioTV`, as the TV last said.
@@ -266,8 +282,11 @@ final class PickerModel: ObservableObject {
     var starting: Bool { activity.busy }
 
     /// Unpaired Fire TVs and AirPlay TVs (often a housemate's) wait in a group at the
-    /// end of step 1.
-    var pairIndices: [Int] { tvs.indices.filter { tvs[$0].needsPairing } }
+    /// end of step 1. A hidden one is in the Hidden group instead.
+    var pairIndices: [Int] { tvs.indices.filter { tvs[$0].needsPairing && !tvs[$0].hidden } }
+
+    /// TVs hidden on this network: listed only in the "Hidden" group, last.
+    var hiddenIndices: [Int] { tvs.indices.filter { tvs[$0].hidden } }
 
     /// "Fire TVs to pair" or "AirPlay TVs to pair" when they are all one kind, else
     /// "TVs to pair".
@@ -281,58 +300,102 @@ final class PickerModel: ObservableObject {
         }
     }
 
-    /// Step 1's rows in order: TV indices, nil for the "TVs to pair" group, whose
-    /// TVs follow it only while it is open.
-    var stepOneRows: [Int?] {
-        let pairs = pairIndices
-        let main: [Int?] = tvs.indices.filter { !tvs[$0].needsPairing }.map { $0 }
-        return main + (pairs.isEmpty ? [] : [nil]) + (pairListOpen ? pairs.map { $0 } : [])
+    /// A row of step 1: a TV (its index), or one of the two folded groups.
+    enum Row: Hashable { case tv(Int), pairGroup, hiddenGroup }
+
+    /// Step 1's rows in order: the TVs (favorites first), then the "TVs to pair" group
+    /// and the "Hidden" group, each with its TVs after it only while it is open.
+    var stepOneRows: [Row] {
+        let main = tvs.indices.filter { !tvs[$0].needsPairing && !tvs[$0].hidden }
+        // The CLI lists favorites first; kept here too, so a change shows at once.
+        var rows = (main.filter { tvs[$0].favorite } + main.filter { !tvs[$0].favorite }).map(Row.tv)
+        let pairs = pairIndices, hidden = hiddenIndices
+        if !pairs.isEmpty { rows += [.pairGroup] + (pairListOpen ? pairs.map(Row.tv) : []) }
+        if !hidden.isEmpty { rows += [.hiddenGroup] + (hiddenListOpen ? hidden.map(Row.tv) : []) }
+        return rows
     }
 
-    /// The TVs a digit picks: the numbered rows, in order.
-    var numbered: [Int] { stepOneRows.compactMap { $0 } }
+    /// The TVs a digit picks: the numbered rows, in order. Never a hidden one.
+    var numbered: [Int] {
+        stepOneRows.compactMap { row in
+            guard case .tv(let i) = row, !tvs[i].hidden else { return nil }
+            return i
+        }
+    }
+
+    /// What is highlighted on step 1: a TV, a group, or nothing.
+    var selectedRow: Row? {
+        if groupSelected { return .pairGroup }
+        if hiddenSelected { return .hiddenGroup }
+        return tv == nil ? nil : .tv(tvIndex)
+    }
+
+    /// A group is highlighted rather than a TV.
+    var onGroup: Bool { groupSelected || hiddenSelected }
+
+    private func select(_ row: Row) {
+        switch row {
+        case .tv(let i): tvIndex = i
+        case .pairGroup, .hiddenGroup: break
+        }
+        groupSelected = row == .pairGroup
+        hiddenSelected = row == .hiddenGroup
+    }
 
     /// What step 1 shows: the stand-in from the session is not a list of TVs.
     var stepOne: Loading<Discovery> { provisional ? .loading : discovery }
 
     /// The configured default if it answers, else the last used one that answers, else
-    /// the first that answers, else the configured default or the first listed even
-    /// though they don't answer. Never a Fire TV still to pair: those are often a
-    /// housemate's, folded away, and Enter on one puts a PIN on their screen. nil when
-    /// every TV is one of those: then nothing is highlighted.
+    /// the first favorite that answers, else the first that answers, else the configured
+    /// default, a favorite or the first listed even though they don't answer. Never a
+    /// Fire TV still to pair (often a housemate's, folded away: Enter on one puts a PIN
+    /// on their screen), never a hidden TV. nil when every TV is one of those: then
+    /// nothing is highlighted.
     static func defaultIndex(_ found: Discovery) -> Int? {
-        let ready = { (tv: TV) in tv.online && !tv.needsPairing }
+        let listed = { (tv: TV) in !tv.needsPairing && !tv.hidden }
+        let ready = { (tv: TV) in tv.online && listed(tv) }
         return found.tvs.firstIndex { $0.id == found.defaultID && ready($0) }
             ?? found.tvs.firstIndex { $0.lastUsed && ready($0) }
+            ?? found.tvs.firstIndex { $0.favorite && ready($0) }
             ?? found.tvs.firstIndex { ready($0) }
-            ?? found.tvs.firstIndex { $0.id == found.defaultID && !$0.needsPairing }
-            ?? found.tvs.firstIndex { !$0.needsPairing }
+            ?? found.tvs.firstIndex { $0.id == found.defaultID && listed($0) }
+            ?? found.tvs.firstIndex { $0.favorite && listed($0) }
+            ?? found.tvs.firstIndex { listed($0) }
     }
 
     /// `tvIndex` when no TV is highlighted (`tv` is then nil).
     static let noTV = -1
 
     /// Highlights the default TV; with none, the "Fire TVs to pair" group (Enter opens
-    /// it), never one of its TVs.
+    /// it), else the "Hidden" group, never one of their TVs.
     private func selectDefault(_ found: Discovery) {
         if let i = PickerModel.defaultIndex(found) {
-            tvIndex = i
-            groupSelected = false
+            select(.tv(i))
         } else {
             tvIndex = PickerModel.noTV
-            groupSelected = found.tvs.contains { $0.needsPairing }
+            groupSelected = found.tvs.contains { $0.needsPairing && !$0.hidden }
+            hiddenSelected = !groupSelected && found.tvs.contains { $0.hidden }
         }
     }
 
-    /// A Fire TV to pair is only ever paired from its own row, picked while the group
+    /// A Fire TV to pair is only ever paired from its own row, picked while its group
     /// is open (so the person can see which TV it is).
-    private func pairable(_ tv: TV) -> Bool { tv.needsPairing && pairListOpen }
+    private func pairable(_ tv: TV) -> Bool { tv.needsPairing && (tv.hidden ? hiddenListOpen : pairListOpen) }
 
-    /// Step 1 with a TV highlighted that can be played (not the group, not one to pair).
+    /// The TV's row is on screen (its group, if it has one, is open).
+    private func showing(_ index: Int) -> Bool { stepOneRows.contains(.tv(index)) }
+
+    /// Step 1 with a TV highlighted that can be played (not a group, not one to pair).
     var playableRow: Bool {
-        guard step == .tvs, case .loaded(let found) = stepOne, !found.tvs.isEmpty, !groupSelected,
+        guard step == .tvs, case .loaded(let found) = stepOne, !found.tvs.isEmpty, !onGroup,
               let tv, !tv.needsPairing else { return false }
-        return true
+        return showing(tvIndex)
+    }
+
+    /// Step 1 with a TV highlighted (any: one to pair, a hidden one): F and H act on it.
+    var tvRow: Bool {
+        guard step == .tvs, case .loaded = stepOne, !onGroup, tv != nil else { return false }
+        return showing(tvIndex)
     }
 
     // MARK: Lifecycle
@@ -433,6 +496,8 @@ final class PickerModel: ObservableObject {
         pendingPick = nil
         pairListOpen = false
         groupSelected = false
+        hiddenListOpen = false
+        hiddenSelected = false
         if let nowPlaying, let i = tvs.firstIndex(where: { $0.id == nowPlaying.session.tv }) {
             tvIndex = i
             step = .playing
@@ -495,7 +560,7 @@ final class PickerModel: ObservableObject {
             self.discovering = false
             switch result {
             case .success(let found):
-                self.discovered(found)
+                self.discovered(self.keepingFlags(found, since: generation))
             case .failure(let error):
                 if self.provisional {
                     // Keep the session's TV to stand on; step 1 then lists just it.
@@ -525,18 +590,20 @@ final class PickerModel: ObservableObject {
             }
         }
         let keep = provisional || step == .playing || touched ? current?.id : nil
-        let keepGroup = touched && groupSelected
+        let keepGroup: Row? = touched ? (groupSelected ? .pairGroup : hiddenSelected ? .hiddenGroup : nil) : nil
         discovery = .loaded(found)
         provisional = false
-        if keepGroup, found.tvs.contains(where: { $0.needsPairing }) {
+        if let keepGroup, stepOneRows.contains(keepGroup) {
             // The group stays highlighted.
         } else if let keep, let i = found.tvs.firstIndex(where: { $0.id == keep }) {
-            tvIndex = i
-            // Now to be paired (it forgot us) and folded away: its group stands for it.
-            groupSelected = found.tvs[i].needsPairing && !pairListOpen
+            select(.tv(i))
+            // Now folded away (to be paired again, or hidden elsewhere): its group stands for it.
+            if !showing(i) { select(found.tvs[i].hidden ? .hiddenGroup : .pairGroup) }
         } else {
             selectDefault(found)
         }
+        if hiddenIndices.isEmpty { hiddenListOpen = false }
+        if pairIndices.isEmpty { pairListOpen = false }
         fetchIcon()
         resolvePending()
     }
@@ -552,10 +619,9 @@ final class PickerModel: ObservableObject {
         if let pick {
             let numbered = self.numbered
             guard numbered.indices.contains(pick - 1), !tvs[numbered[pick - 1]].needsPairing else { return }
-            tvIndex = numbered[pick - 1]
-            groupSelected = false
+            select(.tv(numbered[pick - 1]))
         }
-        guard advancing, !groupSelected, let tv, !tv.needsPairing else { return }
+        guard advancing, !onGroup, let tv, !tv.needsPairing, !tv.hidden else { return }
         advance()
     }
 
@@ -580,19 +646,14 @@ final class PickerModel: ObservableObject {
         guard !rows.isEmpty else { return }
         touched = true
         if case .failed = activity { activity = .idle }
-        let at = groupSelected ? rows.firstIndex { $0 == nil } : rows.firstIndex { $0 == tvIndex }
+        let at = selectedRow.flatMap { rows.firstIndex(of: $0) }
         let to: Int
         switch direction {
         // Nothing highlighted yet: down lands on the first row, up on the last.
         case .up, .previous: to = at.map { ($0 - 1 + rows.count) % rows.count } ?? rows.count - 1
         case .down, .next: to = at.map { ($0 + 1) % rows.count } ?? 0
         }
-        if let i = rows[to] {
-            tvIndex = i
-            groupSelected = false
-        } else {
-            groupSelected = true
-        }
+        select(rows[to])
         powerArmed = nil
     }
 
@@ -606,18 +667,16 @@ final class PickerModel: ObservableObject {
         }
         let numbered = self.numbered
         guard numbered.indices.contains(number - 1) else { return }
-        tvIndex = numbered[number - 1]
-        groupSelected = false
+        select(.tv(numbered[number - 1]))
         advance()
     }
 
     /// A click on a TV row.
     func chooseTV(_ index: Int) {
         guard step == .tvs, !starting, tvs.indices.contains(index) else { return }
-        if tvs[index].needsPairing, !pairListOpen { return }  // Its row isn't showing.
+        guard showing(index) else { return }  // Its group is closed.
         touched = true
-        tvIndex = index
-        groupSelected = false
+        select(.tv(index))
         advance()
     }
 
@@ -627,7 +686,16 @@ final class PickerModel: ObservableObject {
         guard step == .tvs, !starting else { return }
         touched = true
         pairListOpen.toggle()
-        if !pairListOpen, tv?.needsPairing == true { groupSelected = true }
+        if !pairListOpen, !onGroup, let tv, tv.needsPairing, !tv.hidden { select(.pairGroup) }
+    }
+
+    /// Opens or closes "Hidden"; closing it while one of its TVs is highlighted leaves
+    /// the group highlighted.
+    func toggleHiddenList() {
+        guard step == .tvs, !starting else { return }
+        touched = true
+        hiddenListOpen.toggle()
+        if !hiddenListOpen, !onGroup, tv?.hidden == true { select(.hiddenGroup) }
     }
 
     /// Enter on step 1: Bloomberg TV Live on the highlighted TV (pairing first if it is a
@@ -641,12 +709,14 @@ final class PickerModel: ObservableObject {
         case .failed: return
         case .loaded:
             if groupSelected { return togglePairList() }
+            if hiddenSelected { return toggleHiddenList() }
             guard let tv else { return }  // Nothing highlighted: nothing to do.
-            if !tv.needsPairing { return start(on: tv) }
+            // A hidden TV plays (or pairs) when picked from the open Hidden group.
+            if !tv.needsPairing, showing(tvIndex) { return start(on: tv) }
             if pairable(tv) {
                 enterPairing(tv)
             } else {
-                groupSelected = true  // Folded away: highlight its group instead.
+                select(tv.hidden ? .hiddenGroup : .pairGroup)  // Folded away: highlight its group instead.
             }
         }
     }
@@ -680,7 +750,7 @@ final class PickerModel: ObservableObject {
     func airPlayKey() {
         switch step {
         case .tvs:
-            guard !groupSelected, let tv else { return }
+            guard !onGroup, let tv else { return }
             startAirPlay(on: tv)
         case .playing: switchSource()
         case .pairing: break
@@ -691,9 +761,124 @@ final class PickerModel: ObservableObject {
     func startAirPlay(at index: Int) {
         guard step == .tvs, !starting, tvs.indices.contains(index) else { return }
         if tvIndex != index { powerArmed = nil }
-        tvIndex = index
-        groupSelected = false
+        select(.tv(index))
         startAirPlay(on: tvs[index])
+    }
+
+    // MARK: Favorite and hide
+
+    /// F: favorite or unfavorite the highlighted TV (on this network). A favorite sorts
+    /// to the top; favoriting a hidden TV unhides it.
+    func toggleFavorite() {
+        guard tvRow, let tv else { return }
+        setFlag(.favorite, !tv.favorite, at: tvIndex)
+    }
+
+    /// H: hide or unhide the highlighted TV (on this network). A hidden TV goes into the
+    /// folded "Hidden" group and is never the default; hiding a favorite unfavorites it.
+    func toggleHidden() {
+        guard tvRow, let tv else { return }
+        setFlag(.hidden, !tv.hidden, at: tvIndex)
+    }
+
+    /// The row's context menu.
+    func toggleFavorite(at index: Int) {
+        guard step == .tvs, tvs.indices.contains(index) else { return }
+        setFlag(.favorite, !tvs[index].favorite, at: index)
+    }
+
+    func toggleHidden(at index: Int) {
+        guard step == .tvs, tvs.indices.contains(index) else { return }
+        setFlag(.hidden, !tvs[index].hidden, at: index)
+    }
+
+    /// Shown at once; the CLI's answer settles it, a refusal puts it back and says why.
+    /// A TV hidden while highlighted hands the highlight to the row that takes its place.
+    private func setFlag(_ flag: TVFlag, _ on: Bool, at index: Int) {
+        guard step == .tvs, !starting, case .loaded(var found) = discovery, found.tvs.indices.contains(index) else { return }
+        touched = true
+        powerArmed = nil
+        if case .failed = activity { activity = .idle }
+        let before = found.tvs[index]
+        found.tvs[index].apply(flag, on)
+        changeTVs(found)
+        flagQueue.append(FlagChange(id: before.id, flag: flag, on: on, before: (before.favorite, before.hidden)))
+        sendNextFlag()
+    }
+
+    private func sendNextFlag() {
+        guard flagInFlight == nil, !flagQueue.isEmpty else { return }
+        let change = flagQueue.removeFirst()
+        flagInFlight = change.id
+        backend.mark(tv: change.id, change.flag, change.on) { [weak self] result in
+            guard let self else { return }
+            self.flagInFlight = nil
+            self.flagSettled[change.id] = self.generation
+            let later = self.flagQueue.contains { $0.id == change.id }
+            if case .failure = result {
+                // Back to before it; what was waiting behind it for this TV never goes.
+                self.flagQueue.removeAll { $0.id == change.id }
+            }
+            if case .loaded(var found) = self.discovery, let i = found.tvs.firstIndex(where: { $0.id == change.id }) {
+                switch result {
+                case .success(let reply):
+                    // With more changes to it still to go, they are what it shows.
+                    if !later { (found.tvs[i].favorite, found.tvs[i].hidden) = (reply.favorite, reply.hidden) }
+                case .failure(let error):
+                    (found.tvs[i].favorite, found.tvs[i].hidden) = change.before
+                    // Never over a start in flight, nor on another screen.
+                    if !self.starting, self.step == .tvs { self.activity = .failed(error.message) }
+                }
+                self.changeTVs(found)
+            }
+            self.sendNextFlag()
+        }
+    }
+
+    /// The list with new flags: a group left empty closes, and a highlight whose row
+    /// went away moves to the nearest row (one that plays, else a group).
+    private func changeTVs(_ found: Discovery) {
+        guard found != discovery.value else { return }
+        let rowsBefore = stepOneRows, selected = selectedRow
+        discovery = .loaded(found)
+        if hiddenIndices.isEmpty { hiddenListOpen = false }
+        if pairIndices.isEmpty { pairListOpen = false }
+        guard step == .tvs, let selected else { return }  // Now playing keeps its TV.
+        reselect(near: rowsBefore.firstIndex(of: selected) ?? 0, unless: selected)
+    }
+
+    /// Unless `row` is still on screen: the first TV that plays at or after position
+    /// `at`, else the last one before it, else a group, else nothing.
+    private func reselect(near at: Int, unless row: Row) {
+        let rows = stepOneRows
+        guard !rows.contains(row) else { return }
+        let plays = { (row: Row) -> Bool in
+            if case .tv(let i) = row { return self.tvs.indices.contains(i) && !self.tvs[i].needsPairing }
+            return false
+        }
+        let cut = min(at, rows.count)
+        if let row = rows[cut...].first(where: plays) ?? rows[..<cut].last(where: plays)
+            ?? rows.first(where: { $0 == .pairGroup || $0 == .hiddenGroup }) {
+            select(row)
+        } else {
+            tvIndex = PickerModel.noTV
+            groupSelected = false
+            hiddenSelected = false
+        }
+    }
+
+    /// A discovery that may have read the file before a favorite/hide change was
+    /// written (or while one is still on its way): those TVs keep the flags shown.
+    private func keepingFlags(_ found: Discovery, since started: Int) -> Discovery {
+        var found = found
+        let pending = Set(flagQueue.map(\.id) + (flagInFlight.map { [$0] } ?? []))
+        for i in found.tvs.indices {
+            let id = found.tvs[i].id
+            guard pending.contains(id) || (flagSettled[id] ?? -1) >= started,
+                  let shown = tvs.first(where: { $0.id == id }) else { continue }
+            (found.tvs[i].favorite, found.tvs[i].hidden) = (shown.favorite, shown.hidden)
+        }
+        return found
     }
 
     /// Now playing on a Roku or Apple TV that takes AirPlay: what the source switch offers
@@ -828,6 +1013,14 @@ final class PickerModel: ObservableObject {
         powerArmed = nil
         if case .failed = activity { activity = .idle }
         step = .tvs
+        // The session's TV may be folded away (hidden, or to pair again): its group opens
+        // so the highlight is on screen; anything else gone, the nearest row.
+        if let selected = selectedRow, !stepOneRows.contains(selected) {
+            if case .tv(let i) = selected, tvs.indices.contains(i) {
+                if tvs[i].hidden { hiddenListOpen = true } else if tvs[i].needsPairing { pairListOpen = true }
+            }
+            reselect(near: 0, unless: selected)
+        }
     }
 
     func retry() {
@@ -1388,8 +1581,9 @@ enum KeyTable {
 
     private static let tvList: [KeyHelp] = [
         KeyHelp(["↩"], aliases: ["→", "l"], cap: { _ in "↩" },
-                label: { m in m.groupSelected ? (m.pairListOpen ? "Hide" : "Show") : m.tv?.needsPairing == true ? "Pair" : "Play" },
-                shows: { m in loading(m) || (loaded(m) && (m.groupSelected || m.tv != nil)) }),
+                label: { m in m.groupSelected ? (m.pairListOpen ? "Hide" : "Show") : m.hiddenSelected ? (m.hiddenListOpen ? "Hide" : "Show")
+                    : m.tv?.needsPairing == true ? "Pair" : "Play" },
+                shows: { m in loading(m) || (loaded(m) && (m.onGroup || m.tv != nil)) }),
         // While loading, a digit is kept and played once the TVs are in.
         KeyHelp(digits, cap: { m in m.numbered.isEmpty ? "1–9" : "1–\(min(9, m.numbered.count))" }, label: { _ in "Pick" },
                 shows: { m in m.playableRow || loading(m) }),
@@ -1399,6 +1593,9 @@ enum KeyTable {
                 shows: { m in remote(m) && m.available(.power) }),
         KeyHelp(["a"], cap: "A", label: "AirPlay",
                 shows: { m in remote(m) && m.tv?.twoWays == true }),
+        KeyHelp(["f"], cap: { _ in "F" }, label: { m in m.tv?.favorite == true ? "Unfavorite" : "Favorite" },
+                shows: { m in m.tvRow }),
+        KeyHelp(["h"], cap: { _ in "H" }, label: { m in m.tv?.hidden == true ? "Unhide" : "Hide" }, shows: { m in m.tvRow }),
         // R starts discovery over, while loading too.
         KeyHelp(["r"], aliases: ["⌘r"], cap: { _ in "R" }, label: { m in loaded(m) || loading(m) ? "Refresh" : "Retry" }),
         KeyHelp(["esc"], cap: "esc", label: "Close"),
