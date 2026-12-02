@@ -162,7 +162,7 @@ struct PowerButton: View {
 
 // MARK: - Rows
 
-/// "AirPlay" beside a Roku's name: Bloomberg goes to it over AirPlay first.
+/// "AirPlay" beside a Roku's name: its AirPlay is paired, ready for A.
 struct AirPlayMark: View {
     var body: some View {
         HStack(spacing: 2) {
@@ -173,19 +173,21 @@ struct AirPlayMark: View {
         .padding(.horizontal, 5).frame(height: 15)
         .background(Capsule().fill(Color.accent.opacity(0.12)))
         .fixedSize()
-        .help("Starts over AirPlay, with the Roku app as the fallback")
+        .help("AirPlay is paired: A plays over AirPlay instead of the Roku app")
         .accessibilityLabel("AirPlay")
     }
 }
 
-/// The small button on a Roku whose AirPlay isn't paired yet (A).
-struct PairAirPlayButton: View {
+/// The small button on a highlighted Roku that takes AirPlay (A): Bloomberg over
+/// AirPlay instead of the Roku app (its PIN first, when not yet paired).
+struct AirPlayButton: View {
+    let paired: Bool
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: "airplayvideo").font(.system(size: 10.5, weight: .semibold))
-                Text("Pair").font(.system(size: 11.5, weight: .semibold))
+                Text("AirPlay").font(.system(size: 11.5, weight: .semibold))
             }
             .foregroundStyle(Color.accent)
             .padding(.horizontal, 9).frame(height: 26)
@@ -195,8 +197,8 @@ struct PairAirPlayButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help("Pair AirPlay for instant starts (A)")
-        .accessibilityLabel("Pair AirPlay")
+        .help(paired ? "Play over AirPlay instead of the Roku app (A)" : "Pair AirPlay, then play over it (A)")
+        .accessibilityLabel(paired ? "Play over AirPlay" : "Pair AirPlay and play over it")
     }
 }
 
@@ -208,7 +210,10 @@ struct TVRow: View {
     let armed: Bool
     let choose: () -> Void
     let power: () -> Void
-    var pairAirPlay: () -> Void = {}
+    var airPlay: () -> Void = {}
+
+    /// The AirPlay button shows on the highlighted row; elsewhere a paired one's mark.
+    private var offersAirPlay: Bool { selected && tv.online && !busy && tv.isRoku && tv.airplay != nil }
 
     /// Offline, not paired, on, off; nothing when the TV can't say (a Fire TV).
     private var state: String? {
@@ -243,7 +248,7 @@ struct TVRow: View {
                     Circle().fill(tv.online ? AnyShapeStyle(Color.online) : AnyShapeStyle(.clear))
                         .overlay(Circle().strokeBorder(tv.online ? AnyShapeStyle(.clear) : AnyShapeStyle(.tertiary), lineWidth: 1))
                         .frame(width: 7, height: 7)
-                    if tv.airplayPaired { AirPlayMark() }
+                    if tv.airplayPaired, !offersAirPlay { AirPlayMark() }
                 }
                 Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -254,7 +259,7 @@ struct TVRow: View {
                         .padding(.horizontal, 9).frame(height: 24)
                         .background(Capsule().fill(Color.accent.opacity(0.14))).fixedSize()
                 } else if !tv.isAirPlay {  // An AirPlay TV has no power to switch.
-                    if tv.airplayToPair { PairAirPlayButton(action: pairAirPlay) }
+                    if offersAirPlay { AirPlayButton(paired: tv.airplayPaired, action: airPlay) }
                     PowerButton(on: !tv.isOff, armed: armed, action: power)
                 }
             }
@@ -376,7 +381,7 @@ struct PairingView: View {
             .frame(height: 40)
             VStack(spacing: 14) {
                 Text(pairing.rokuAirPlay
-                     ? "Pairing AirPlay on \(pairing.tv.name) for instant starts — enter the PIN shown on the TV"
+                     ? "Pairing AirPlay on \(pairing.tv.name) — enter the PIN shown on the TV, then it plays over AirPlay"
                      : "Pairing with \(pairing.tv.name) — enter the PIN shown on the TV")
                     .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -524,6 +529,27 @@ struct RemoteButton: View {
     }
 }
 
+/// Now playing on a Roku that takes AirPlay: the other source, quietly ("Use AirPlay" /
+/// "Use Roku app", A).
+struct SourceSwitch: View {
+    let label: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(label).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.accent)
+                .padding(.horizontal, 7).frame(height: 18)
+                .background(Capsule().fill(Color.accent.opacity(0.1)))
+                .overlay(Capsule().strokeBorder(Color.accent.opacity(0.22), lineWidth: 0.5))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(label == "Use AirPlay" ? "Play over AirPlay instead of the Roku app (A)"
+              : "Play on the Roku app instead of AirPlay (A)")
+        .accessibilityLabel(label)
+    }
+}
+
 /// The TV's volume: a bar and the number, moving the moment a key is pressed (the TV's own
 /// answer follows a few tens of ms later). Click or drag along it to set a level.
 struct VolumeMeter: View {
@@ -617,14 +643,12 @@ struct NowPlayingCard: View {
                         .compactMap { $0 }.joined(separator: " · "))
                         .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    if let via = via {
-                        HStack(spacing: 4) {
-                            Image(systemName: via.symbol).font(.system(size: 9.5, weight: .semibold))
-                            Text(via.text).font(.system(size: 11, weight: via.switched ? .semibold : .medium)).lineLimit(1)
+                    if via != nil || model.sourceSwitch != nil {
+                        // The switch beside the via line, or under it when both don't fit.
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 7) { viaLine; sourceSwitch }
+                            VStack(alignment: .leading, spacing: 5) { viaLine; sourceSwitch }
                         }
-                        .foregroundStyle(via.switched ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
-                        .help(via.switched ? "AirPlay stopped (it failed, dropped, or the Mac went to sleep); the Roku app took over"
-                              : via.text)
                     }
                     if nowPlaying.unverified {
                         Text(unverifiedNote).font(.system(size: 10.5)).foregroundStyle(.tertiary).lineLimit(1)
@@ -674,6 +698,25 @@ struct NowPlayingCard: View {
 
     private var startingLabel: String {
         if case .working(let label) = model.activity { label } else { "Starting…" }
+    }
+
+    @ViewBuilder
+    private var viaLine: some View {
+        if let via = via {
+            HStack(spacing: 4) {
+                Image(systemName: via.symbol).font(.system(size: 9.5, weight: .semibold))
+                Text(via.text).font(.system(size: 11, weight: via.switched ? .semibold : .medium)).lineLimit(1)
+            }
+            .fixedSize()
+            .foregroundStyle(via.switched ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+            .help(via.switched ? "AirPlay stopped (it failed, dropped, or the Mac went to sleep); the Roku app took over"
+                  : via.text)
+        }
+    }
+
+    @ViewBuilder
+    private var sourceSwitch: some View {
+        if let label = model.sourceSwitch { SourceSwitch(label: label, action: model.switchSource) }
     }
 
     /// Why "Started" and not "Playing", by kind: a Fire TV without ADB can't say; an
@@ -819,7 +862,7 @@ struct Card: View {
                                               busy: model.starting, armed: model.powerArmed == tv.id,
                                               choose: { model.chooseTV(i) },
                                               power: { model.powerTV(at: i) },
-                                              pairAirPlay: { model.pairAirPlay(at: i) })
+                                              airPlay: { model.startAirPlay(at: i) })
                                             .id(tv.id)
                                     } else {
                                         PairGroupRow(title: model.pairGroupTitle, symbol: pairGroupSymbol,
@@ -860,7 +903,7 @@ struct Card: View {
                 : tv.isAirPlay ? (model.available(.power) ? [("P", "Stop")] : [])
                 : [("P", tv.isOff ? "Turn on" : "Turn off")]
             return [("↩", "Play"), ("1–\(min(9, max(1, model.numbered.count)))", "Pick")] + power
-                + (tv.online && tv.airplayToPair ? [("A", "AirPlay")] : [])
+                + (tv.online && tv.isRoku && tv.airplay != nil ? [("A", "AirPlay")] : [])
                 + [("esc", "Close")]
         }
     }

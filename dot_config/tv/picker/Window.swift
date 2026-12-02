@@ -313,6 +313,7 @@ final class PickerController: NSObject, NSWindowDelegate {
                 switch characters {
                 case "m": if once { model.press(.mute) }
                 case "p": if once { model.press(.power) }
+                case "a": if once { model.airPlayKey() }  // The other source: AirPlay ↔ the Roku app.
                 default: break
                 }
             }
@@ -329,7 +330,7 @@ final class PickerController: NSObject, NSWindowDelegate {
                 case "l": model.advance()
                 case "r": model.retry()
                 case "p": if once { model.press(.power) }
-                case "a": if once { model.pairAirPlay() }  // A Roku's AirPlay, not yet paired.
+                case "a": if once { model.airPlayKey() }  // Bloomberg over a Roku's AirPlay.
                 case "1", "2", "3", "4", "5", "6", "7", "8", "9": model.pick(Int(characters)!)
                 default: break
                 }

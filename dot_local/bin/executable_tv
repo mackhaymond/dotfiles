@@ -2,7 +2,8 @@
 """tv — control a Roku TV over Wi-Fi via Roku ECP (External Control Protocol, HTTP :8060).
 
   tv                      status (what's on + power state)
-  tv bloomberg | b        Bloomberg TV Live (the preset:bbtv preset)
+  tv bloomberg | b        Bloomberg TV Live (the preset:bbtv preset); --airplay casts BTV+
+                          over AirPlay instead of the Roku app (paired AirPlay only)
   tv app <name|id>        launch an app, input or preset by name ("hbo", "xbox", "live"), id
                           or preset id (preset:bbtv); wakes the TV first if it's off
   tv on | off | power     power on / standby / toggle
@@ -29,9 +30,9 @@
 AirPlay (when ~/.local/share/tv/airplay-venv exists: `tv airplay setup`, or chezmoi apply):
 TVs that take AirPlay video are listed too (ids ap-<deviceid>; Macs, iPhones and speakers
 aren't), and `tv b` casts Bloomberg's live stream to them (the TV fetches it; pair once with
-`tv pair --tv X`). A Roku that also takes AirPlay casts first once its AirPlay is paired
-(`tv pair --tv <roku>`) and falls back to the Bloomberg app if the cast doesn't start or
-drops. Over AirPlay only Bloomberg, play/pause and off (= stop the cast) work. The cast is
+`tv pair --tv X`). A Roku that also takes AirPlay still uses its own Bloomberg app unless
+asked: `tv b --airplay` casts once its AirPlay is paired (`tv pair --tv <roku>`), and falls
+back to the app if the cast doesn't start or drops. Over AirPlay only Bloomberg, play/pause and off (= stop the cast) work. The cast is
 held by a background helper (~/.config/tv/airplay/airplay.py) that keeps the Mac awake.
 
 Fire TV support is dormant until `tv firetv on` (or env TV_FIRETV=1). Then Fire TVs
@@ -1054,8 +1055,8 @@ def pair(ctx, args):
 # - Pure AirPlay TVs (LG, Samsung, Apple TV...) are TVs with id ap-<key>, cached per network
 #   like the others (kind "airplay"); casting to them needs a PIN pairing first.
 # - A Roku that also takes AirPlay (same IP in one discovery run) remembers its key in
-#   state["tvs"][serial]["airplay"]; once paired, `tv b` casts first (instant, no app
-#   loading) and falls back to the Bloomberg app (cast fails, drops, or `tv handoff`).
+#   state["tvs"][serial]["airplay"]; once paired, `tv b --airplay` casts (the app
+#   stays the default: it plays on with the Mac asleep or away) and falls back to the Bloomberg app (cast fails, drops, or `tv handoff`).
 # Files in AIRPLAY_DIR (0700): <key>.cred (0600, the pairing), <key>.cast.json (the cast
 # daemon's state), <key>.pair.json / .pin (a pairing in progress), *.log.
 AIRPLAY_PREFIX = "ap-"
@@ -1378,7 +1379,11 @@ def roku_cast(ctx, key):
     except BaseException:  # Stopped (tv off) or interrupted: leave nothing casting.
         airplay_stop(key, process.pid)
         raise
+    rejected = cast_state(key).get("code") == "pair_required"
     airplay_stop(key, process.pid)
+    if rejected:  # The Roku forgot this Mac: asking to pair again beats a silent app fallback.
+        raise TVError(f"Pair {tv['name'] or tv['id']}'s AirPlay again (it no longer accepts this Mac): "
+                      f"tv pair --tv {tv['id']}", code="pair_required")
     raise AirPlayFailed(error)
 
 
@@ -2163,12 +2168,19 @@ def leaving_airplay(key):
 
 def roku_bloomberg(ctx, target, via):
     """preset:bbtv on a Roku with AirPlay support installed (extra fields, all with "via"):
-    already live in the app → that; AirPlay paired and not --via app → cast (roku_cast);
-    a cast that doesn't come up → the app preset, "fallback": true."""
+    the Roku's own app unless via="airplay" (the app is preferred: it keeps playing with
+    the Mac asleep or away). via="airplay": cast (roku_cast) — unpaired → pair_required;
+    a cast that doesn't come up → the app preset, "fallback": true. Otherwise: already
+    live in the app → that; else the app preset (stopping a cast first)."""
     host, key = ctx.host, roku_airplay(ctx.tv["id"])
-    if playing_live(host, PRESETS[target[7:]]["app"]):
+    label = ctx.tv["name"] or ctx.tv["id"]
+    if via == "airplay" and not key:
+        raise TVError(f"{label} doesn't take AirPlay", code="unsupported")
+    if via == "airplay" and not airplay_paired(key):
+        raise TVError(f"Pair {label}'s AirPlay first: tv pair --tv {ctx.tv['id']}", code="pair_required")
+    if via != "airplay" and playing_live(host, PRESETS[target[7:]]["app"]):
         return {"live": True, "already": True, "via": "app"}
-    if key and via != "app" and airplay_paired(key):
+    if via == "airplay":
         try:
             return roku_cast(ctx, key)
         except AirPlayFailed as error:
@@ -2207,6 +2219,9 @@ def launch(ctx, target, name=None, via=None, fallback=False, wake=True):
             elif target == "preset:bbtv" and not is_fire(serial) and airplay_ready():
                 power_on(ctx)
                 extra = roku_bloomberg(ctx, target, via)
+            elif via == "airplay":
+                fail("AirPlay isn't set up on this Mac (tv airplay setup)" if not is_fire(serial)
+                     else "Fire TVs don't take AirPlay")
             else:
                 power_on(ctx)
                 extra = run_preset(ctx, target[7:])
@@ -2562,11 +2577,17 @@ def run(ctx, cmd, args):
             if line:
                 print(line)
     elif cmd in ("bloomberg", "b", "btv"):
-        # Hidden flags (the cast daemon's fallback): --via app / --app-only never cast;
-        # --fallback marks the session and result as switched from AirPlay.
-        app_only = ("--app-only" in args or "--via=app" in args
-                    or ("--via" in args and args[args.index("--via") + 1:][:1] == ["app"]))
-        via = "app" if app_only else None
+        # A Roku plays Bloomberg in its own app unless AirPlay is asked for: --airplay
+        # (or --via airplay) casts BTV+ to a Roku whose AirPlay is paired. --via app /
+        # --app-only (the cast daemon's fallback, handoff) never cast; --fallback marks
+        # the session and result as switched from AirPlay.
+        asked = args[args.index("--via") + 1:][:1] if "--via" in args else []
+        if "--airplay" in args or "--via=airplay" in args or asked == ["airplay"]:
+            via = "airplay"
+        elif "--app-only" in args or "--via=app" in args or asked == ["app"]:
+            via = "app"
+        else:
+            via = None
         name = PRESETS["bbtv"]["name"]
         hud(f"{name} → {ctx.resolve()['name']}…", seconds=20)
         result = launch(ctx, "preset:bbtv", name, via=via, fallback="--fallback" in args)

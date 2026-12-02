@@ -221,7 +221,9 @@ protocol Backend {
     /// Bloomberg TV Live on `tv` (`tv b`: wakes the TV, installs the app if missing,
     /// then the live stream). Never cut short: it is a sequence of keys, and stopping it
     /// midway leaves the TV in a half state.
-    func startBloomberg(tv: String, _ done: @escaping Done<Started>)
+    /// `airplay` (`tv b --airplay`): a Roku's AirPlay instead of its own app; pair_required
+    /// while that isn't paired. A pure AirPlay TV casts either way.
+    func startBloomberg(tv: String, airplay: Bool, _ done: @escaping Done<Started>)
     /// A quick remote command: ["vol", "+1"], ["mute"], ["play"], ["home"], ["on"], ["off"].
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>)
     /// Volume (["vol", "±N"]) or ["mute"], answering with the level it left; nil when the
@@ -255,8 +257,8 @@ final class CLIBackend: Backend {
     func session(_ done: @escaping Done<SessionReply>) { decode(["session"], timeout: 20, done) }
     /// In a session of its own: a restart of the app (build.py's kickstart takes the
     /// job's process group) never cuts the key sequence short.
-    func startBloomberg(tv: String, _ done: @escaping Done<Started>) {
-        decode(["--tv", tv, "b"], timeout: nil, detached: true, done)
+    func startBloomberg(tv: String, airplay: Bool, _ done: @escaping Done<Started>) {
+        decode(["--tv", tv, "b"] + (airplay ? ["--airplay"] : []), timeout: nil, detached: true, done)
     }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         act(["--tv", tv] + command, timeout: 15, done)
@@ -514,15 +516,26 @@ final class FixtureBackend: Backend {
     }
 
     /// Live on a Roku or a Fire TV with ADB; on a Fire TV without (or an AirPlay TV),
-    /// started but unverified. Over AirPlay on an AirPlay TV or a Roku whose AirPlay is
-    /// paired (here or in the fixture), else the app. A launch.json {"ok":true,
-    /// "fallback":true} makes an AirPlay start fall back to the app.
-    func startBloomberg(tv: String, _ done: @escaping Done<Started>) {
-        FileHandle.standardError.write(Data("fixture: would start Bloomberg TV Live on \(tv)\n".utf8))
+    /// started but unverified. Over AirPlay on an AirPlay TV, or a Roku asked for it
+    /// (`airplay`) whose AirPlay is paired (here or in the fixture; else pair_required);
+    /// a Roku otherwise uses its app. A launch.json {"ok":true,"fallback":true} makes a
+    /// Roku's AirPlay start fall back to the app.
+    func startBloomberg(tv: String, airplay asked: Bool, _ done: @escaping Done<Started>) {
+        FileHandle.standardError.write(Data("fixture: would start Bloomberg TV Live on \(tv)\(asked ? " over AirPlay" : "")\n".utf8))
         if unpaired(tv) { return later(0.5, done) { .failure(self.pairRequired(tv)) } }
         let match = find(tv)
         let verifiable = match.map { $0.isRoku || $0.adb == true } ?? true
-        let airplay = match.map { $0.isAirPlay || $0.airplayPaired || ($0.isRoku && paired.contains(tv)) } ?? false
+        if asked, let match, match.isRoku {
+            guard match.airplay != nil else {
+                return later(0.3, done) { .failure(BackendError(message: "\(match.name) doesn’t take AirPlay.")) }
+            }
+            if !match.airplayPaired, !paired.contains(tv) {
+                return later(0.5, done) {
+                    .failure(BackendError(message: "Pair AirPlay on \(match.name) first.", code: "pair_required"))
+                }
+            }
+        }
+        let airplay = match.map { $0.isAirPlay || ($0.isRoku && asked) } ?? false
         later(4, done) {
             self.fakeAction().map { fallback in
                 if airplay, fallback, match?.isRoku == true { return Started(live: true, via: "app", fallback: true) }
