@@ -303,6 +303,13 @@ final class PickerModel: ObservableObject {
     /// is open (so the person can see which TV it is).
     private func pairable(_ tv: TV) -> Bool { tv.needsPairing && pairListOpen }
 
+    /// Step 1 with a TV highlighted that can be played (not the group, not one to pair).
+    var playableRow: Bool {
+        guard step == .tvs, case .loaded(let found) = stepOne, !found.tvs.isEmpty, !groupSelected,
+              let tv, !tv.needsPairing else { return false }
+        return true
+    }
+
     // MARK: Lifecycle
 
     /// The app stays running with the window hidden; all of this is kept between shows,
@@ -1230,3 +1237,126 @@ final class PickerModel: ObservableObject {
         }
     }
 }
+
+// MARK: - Keys
+
+/// One key on the hint bar, with the keys that do the same thing (aliases).
+/// `KeyTable` is the one list: the window acts only on keys it lists for the screen
+/// (PickerController.handle), the hint bar is drawn from it, and the model tests check it
+/// against the handler's cases, so no key works without a hint.
+struct KeyHelp {
+    /// The key the hint shows, as the handler names it ("a", "↩", "space", "⌘⇧h", "1"…).
+    let keys: [String]
+    /// Keys that do the same as `keys`, so they need no hint of their own (j/k, ⌘M…).
+    var aliases: [String] = []
+    let cap: (PickerModel) -> String
+    let label: (PickerModel) -> String
+    /// Whether the bar shows it now: only when it does something.
+    var shows: (PickerModel) -> Bool = { _ in true }
+
+    init(_ keys: [String], aliases: [String] = [], cap: String, label: String,
+         shows: @escaping (PickerModel) -> Bool = { _ in true }) {
+        self.init(keys, aliases: aliases, cap: { _ in cap }, label: { _ in label }, shows: shows)
+    }
+
+    init(_ keys: [String], aliases: [String] = [], cap: @escaping (PickerModel) -> String,
+         label: @escaping (PickerModel) -> String, shows: @escaping (PickerModel) -> Bool = { _ in true }) {
+        self.keys = keys
+        self.aliases = aliases
+        self.cap = cap
+        self.label = label
+        self.shows = shows
+    }
+}
+
+/// A hint on the bar: a keycap and what it does.
+struct Hint: Equatable {
+    let cap: String
+    let label: String
+}
+
+enum KeyTable {
+    static func entries(_ step: Step) -> [KeyHelp] {
+        switch step {
+        case .tvs: tvList
+        case .playing: nowPlaying
+        case .pairing: pairing
+        }
+    }
+
+    /// The remote's ⌘ chords also work on the TV highlighted in the list. They are the
+    /// same keys Now playing hints (as M, space, ↑↓, ⇧⌘H), so the list doesn't repeat them.
+    static let unhinted: [Step: [String]] = [.tvs: ["⌘↑", "⌘↓", "⌘m", "⌘p", "⌘⇧h"], .playing: ["⌘r"]]
+
+    /// Every key the handler may act on for this screen.
+    static func tokens(_ step: Step) -> Set<String> {
+        Set(entries(step).flatMap { $0.keys + $0.aliases } + (unhinted[step] ?? []))
+    }
+
+    static func handles(_ token: String, on step: Step) -> Bool { tokens(step).contains(token) }
+
+    /// The hint bar, in table order.
+    static func bar(_ model: PickerModel) -> [Hint] {
+        entries(model.step).filter { $0.shows(model) }.map { Hint(cap: $0.cap(model), label: $0.label(model)) }
+    }
+
+    private static let digits = (1...9).map(String.init)
+
+    // MARK: Step 1: the TVs
+
+    private static func loaded(_ m: PickerModel) -> Bool {
+        if case .loaded(let found) = m.stepOne { return !found.tvs.isEmpty }
+        return false
+    }
+
+    private static func loading(_ m: PickerModel) -> Bool {
+        if case .loading = m.stepOne { return true }
+        return false
+    }
+
+    /// The highlighted TV takes remote keys (on, answering, not one to pair).
+    private static func remote(_ m: PickerModel) -> Bool { m.playableRow && m.tv?.online == true }
+
+    private static let tvList: [KeyHelp] = [
+        KeyHelp(["↩"], aliases: ["→", "l"], cap: { _ in "↩" },
+                label: { m in m.groupSelected ? (m.pairListOpen ? "Hide" : "Show") : m.tv?.needsPairing == true ? "Pair" : "Play" },
+                shows: { m in loading(m) || (loaded(m) && (m.groupSelected || m.tv != nil)) }),
+        // While loading, a digit is kept and played once the TVs are in.
+        KeyHelp(digits, cap: { m in m.numbered.isEmpty ? "1–9" : "1–\(min(9, m.numbered.count))" }, label: { _ in "Pick" },
+                shows: { m in m.playableRow || loading(m) }),
+        KeyHelp(["↑", "↓"], aliases: ["j", "k", "tab", "⇧tab", "⌃n", "⌃p"], cap: "↑↓", label: "Move", shows: loaded),
+        KeyHelp(["p"], aliases: ["⌘⌫"], cap: { _ in "P" },
+                label: { m in m.tv?.isAirPlay == true ? "Stop" : m.tv?.isOff == true ? "Turn on" : "Turn off" },
+                shows: { m in remote(m) && m.available(.power) }),
+        KeyHelp(["a"], cap: "A", label: "AirPlay",
+                shows: { m in remote(m) && m.tv?.isRoku == true && m.tv?.airplay != nil }),
+        // R starts discovery over, while loading too.
+        KeyHelp(["r"], aliases: ["⌘r"], cap: { _ in "R" }, label: { m in loaded(m) || loading(m) ? "Refresh" : "Retry" }),
+        KeyHelp(["esc"], cap: "esc", label: "Close"),
+    ]
+
+    // MARK: Now playing
+
+    private static let nowPlaying: [KeyHelp] = [
+        KeyHelp(["↑", "↓"], aliases: ["⌘↑", "⌘↓"], cap: "↑↓", label: "Volume", shows: { m in m.available(.volumeUp) }),
+        KeyHelp(["m"], aliases: ["⌘m"], cap: "M", label: "Mute", shows: { m in m.available(.mute) }),
+        KeyHelp(["space"], aliases: ["⌘p"], cap: "space", label: "Play/Pause"),
+        KeyHelp(["p"], aliases: ["⌘⌫"], cap: { _ in "P" },
+                label: { m in m.tv?.isAirPlay == true ? "Stop" : m.tv?.isOff == true ? "Turn on" : "Turn off" },
+                shows: { m in m.available(.power) }),
+        KeyHelp(["⌘⇧h"], cap: "⇧⌘H", label: "Home", shows: { m in m.available(.home) }),
+        KeyHelp(["a"], cap: { _ in "A" }, label: { m in m.sourceSwitch ?? "" }, shows: { m in m.sourceSwitch != nil }),
+        KeyHelp(["←"], aliases: ["⌘←", "⌘["], cap: "←", label: "Change TV"),
+        KeyHelp(["esc"], cap: "esc", label: "Close"),
+    ]
+
+    // MARK: Pairing
+
+    private static let pairing: [KeyHelp] = [
+        KeyHelp(["0"] + digits, aliases: ["⌫"], cap: "0–9", label: "PIN"),
+        KeyHelp(["↩"], cap: "↩", label: "Pair"),
+        KeyHelp(["r"], aliases: ["⌘r"], cap: "R", label: "New PIN"),
+        KeyHelp(["esc"], aliases: ["←", "⌘←", "⌘["], cap: "esc", label: "Back"),
+    ]
+}
+

@@ -84,6 +84,32 @@ func network(_ tvs: [TV], default id: String? = nil) -> Discovery { Discovery(ne
 
 var failures = 0
 var checks = 0
+
+/// The tokens each screen's `switch token` in PickerController.handle matches, read from
+/// Window.swift between its `// keys: <step>` and `// keys: end` markers.
+func handlerTokens() -> [String: Set<String>] {
+    let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("Window.swift")
+    guard let text = try? String(contentsOf: source, encoding: .utf8) else { return [:] }
+    var found: [String: Set<String>] = [:]
+    var current: String?
+    for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("// keys: ") {
+            let name = String(trimmed.dropFirst("// keys: ".count))
+            current = name == "end" ? nil : name
+            if let current { found[current, default: []] = [] }
+            continue
+        }
+        guard let current, trimmed.hasPrefix("case \""), let colon = trimmed.range(of: "\":") else { continue }
+        let list = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 5)...colon.lowerBound]
+        for literal in list.split(separator: ",") {
+            let token = literal.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if !token.isEmpty { found[current]?.insert(token) }
+        }
+    }
+    return found
+}
 func check(_ ok: Bool, _ what: String, line: Int = #line) {
     checks += 1
     if !ok {
@@ -891,6 +917,95 @@ enum ModelTests {
             model.boot(cached: SessionReply(network: "test", session: bloomberg(on: lg, via: "airplay")))
             check(model.tv?.isAirPlay == true, "its stand-in is an AirPlay TV")
             check(!model.available(.volumeUp) && model.available(.play), "no volume")
+        }
+
+        // MARK: 7. Keys
+
+        test("every key the handler acts on is in KeyTable, and every one listed is handled") {
+            let handled = handlerTokens()
+            check(handled.count == 3, "found the handler's three screens in Window.swift (\(handled.keys.sorted()))")
+            for step in [Step.tvs, .playing, .pairing] {
+                let name = "\(step)"
+                let listed = KeyTable.tokens(step), cases = handled[name] ?? []
+                let undescribed = cases.subtracting(listed), unhandled = listed.subtracting(cases)
+                check(undescribed.isEmpty, "\(name): handled but not in KeyTable: \(undescribed.sorted())")
+                check(unhandled.isEmpty, "\(name): in KeyTable but not handled: \(unhandled.sorted())")
+            }
+            check(!KeyTable.handles("⌘w", on: .tvs) && !KeyTable.handles("⌘q", on: .playing), "⌘W and ⌘Q stay the menu's")
+            check(!KeyTable.handles("x", on: .tvs) && !KeyTable.handles("a", on: .pairing), "unlisted keys don't act")
+            // Window.swift swallows these where they do nothing (as before the table), so no beep.
+            let chords = Set([Step.tvs, .playing, .pairing].flatMap { KeyTable.tokens($0) }
+                .filter { $0.hasPrefix("⌘") || $0.hasPrefix("⌃") })
+            check(chords == ["⌘↑", "⌘↓", "⌘m", "⌘p", "⌘⇧h", "⌘⌫", "⌘r", "⌘←", "⌘[", "⌃n", "⌃p"], "the chords: \(chords.sorted())")
+        }
+
+        test("KeyTable: one entry per key; only ⌘ chords go unhinted") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([betaTheta, chapter]))
+            for step in [Step.tvs, .playing, .pairing] {
+                let entries = KeyTable.entries(step)
+                let all = entries.flatMap { $0.keys + $0.aliases } + (KeyTable.unhinted[step] ?? [])
+                check(all.count == Set(all).count, "\(step): no key listed twice")
+                check(entries.allSatisfy { !$0.keys.isEmpty && !$0.cap(model).isEmpty }, "\(step): every entry has a key and a cap")
+                check((KeyTable.unhinted[step] ?? []).allSatisfy { $0.hasPrefix("⌘") }, "\(step): only ⌘ chords unhinted")
+                // A plain key is an alias only of a hint that does the same thing.
+                let plainAliases = entries.flatMap(\.aliases).filter { !$0.hasPrefix("⌘") && !$0.hasPrefix("⌃") }
+                check(Set(plainAliases).isSubset(of: ["→", "l", "j", "k", "tab", "⇧tab", "⌫", "←"]), "\(step): \(plainAliases)")
+            }
+        }
+
+        func bar(_ model: PickerModel) -> [String] { KeyTable.bar(model).map { "\($0.cap) \($0.label)" } }
+
+        test("the TV list's bar has every key that does something") {
+            let (loading, loadingBackend) = shown()
+            check(bar(loading) == ["↩ Play", "1–9 Pick", "R Refresh", "esc Close"], "loading: \(bar(loading))")
+            let asked = loadingBackend.discovers.count
+            loading.retry()
+            check(loadingBackend.discovers.count == asked + 1, "R while loading asks again")
+            loading.pick(2)
+            loadingBackend.answerDiscovery(network([roku, tv("second")]))
+            check(loadingBackend.starts.map(\.tv) == ["second"], "a digit while loading plays that TV once they're in")
+
+            let (failed, failedBackend) = shown()
+            failedBackend.discovers.removeLast()(.failure(BackendError(message: "no")))
+            check(bar(failed) == ["R Retry", "esc Close"], "failed: \(bar(failed))")
+
+            let (list, listBackend) = shown()
+            listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
+            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "A AirPlay", "R Refresh", "esc Close"],
+                  "a Roku with AirPlay: \(bar(list))")
+            list.move(.down)
+            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "R Refresh", "esc Close"],
+                  "a plain Roku: \(bar(list))")
+            list.move(.down)
+            check(!bar(list).contains("A AirPlay"), "a Fire TV: no A")
+            list.move(.down)
+            check(bar(list) == ["↩ Show", "↑↓ Move", "R Refresh", "esc Close"], "the group: \(bar(list))")
+
+            let (off, offBackend) = shown()
+            offBackend.answerDiscovery(network([tv("off", power: "PowerOff"), tv("gone", online: false)]))
+            check(bar(off).contains("P Turn on"), "an off Roku: \(bar(off))")
+            off.move(.down)
+            check(!bar(off).contains { $0.hasPrefix("P ") || $0.hasPrefix("A ") }, "an offline TV: no P or A: \(bar(off))")
+        }
+
+        test("Now playing's bar has the whole remote, A with the switch's words") {
+            let (app, _) = casting(on: betaTheta, via: "app")
+            check(bar(app) == ["↑↓ Volume", "M Mute", "space Play/Pause", "P Turn off", "⇧⌘H Home", "A Use AirPlay",
+                               "← Change TV", "esc Close"], "a Roku on the app: \(bar(app))")
+            let (cast, _) = casting(on: betaTheta, via: "airplay")
+            check(bar(cast).contains("A Use Roku app"), "a Roku casting: \(bar(cast))")
+            let (plain, _) = casting(on: roku, via: "app")
+            check(!bar(plain).contains { $0.hasPrefix("A ") }, "no switch, no A: \(bar(plain))")
+            let (pure, _) = casting(on: lg, via: "airplay")
+            check(bar(pure) == ["space Play/Pause", "P Stop", "← Change TV", "esc Close"], "an AirPlay TV: \(bar(pure))")
+        }
+
+        test("pairing's bar is as it was") {
+            let (pairing, pairingBackend) = shown()
+            pairingBackend.answerDiscovery(network([chapter]))
+            pairing.airPlayKey()
+            check(bar(pairing) == ["0–9 PIN", "↩ Pair", "R New PIN", "esc Back"], "pairing: \(bar(pairing))")
         }
 
         Busy.clear()

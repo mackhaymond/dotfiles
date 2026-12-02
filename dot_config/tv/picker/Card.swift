@@ -9,10 +9,11 @@ import SwiftUI
 enum Metrics {
     static let width: CGFloat = 420
     static func height(_ step: Step) -> CGFloat {
+        // TVs and Now playing leave room for a hint bar wrapped onto two rows (+22).
         switch step {
-        case .tvs: 488
+        case .tvs: 510
         case .pairing: 372
-        case .playing: 382
+        case .playing: 404
         }
     }
     static func size(_ step: Step) -> NSSize { NSSize(width: width, height: height(step)) }
@@ -63,20 +64,60 @@ struct KeyCap: View {
     }
 }
 
+/// The hint bar (from KeyTable): every key the screen answers to. When one row is wider
+/// than the card it wraps onto two centered rows, split where they come out most even.
 struct Hints: View {
-    let items: [(String, String)]
+    let items: [Hint]
+
+    /// Rough width of one hint, only to order the two-row splits (fit is SwiftUI's call).
+    static func width(_ hint: Hint) -> CGFloat {
+        func text(_ string: String, _ font: NSFont) -> CGFloat {
+            (string as NSString).size(withAttributes: [.font: font]).width
+        }
+        let cap = max(18, text(hint.cap, .systemFont(ofSize: 10.5, weight: .medium)) + 10)
+        return cap + 5 + text(hint.label, .systemFont(ofSize: 11))
+    }
+
+    /// One row, then every two-row split (most even first), then three rows.
+    static func layouts(_ items: [Hint]) -> [[[Hint]]] {
+        guard items.count > 1 else { return [[items]] }
+        let widths = items.map(width)
+        func span(_ range: Range<Int>) -> CGFloat {
+            widths[range].reduce(0, +) + CGFloat(max(0, range.count - 1)) * 14
+        }
+        let splits = (1..<items.count).sorted {
+            max(span(0..<$0), span($0..<items.count)) < max(span(0..<$1), span($1..<items.count))
+        }
+        let third = (items.count + 2) / 3
+        return [[items]] + splits.map { [Array(items[..<$0]), Array(items[$0...])] }
+            + [stride(from: 0, to: items.count, by: third).map { Array(items[$0..<min($0 + third, items.count)]) }]
+    }
+
     var body: some View {
+        let layouts = Hints.layouts(items)
+        ViewThatFits(in: .horizontal) {
+            ForEach(layouts.indices, id: \.self) { i in
+                VStack(spacing: 2) {
+                    ForEach(layouts[i].indices, id: \.self) { r in row(layouts[i][r]) }
+                }
+                .frame(minHeight: 28)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(items.map { "\($0.label): \($0.cap)" }.joined(separator: ", "))
+    }
+
+    private func row(_ hints: [Hint]) -> some View {
         HStack(spacing: 14) {
-            ForEach(items.indices, id: \.self) { i in
+            ForEach(hints.indices, id: \.self) { i in
                 HStack(spacing: 5) {
-                    KeyCap(key: items[i].0)
-                    Text(items[i].1).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+                    KeyCap(key: hints[i].cap)
+                    Text(hints[i].label).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
                 }
             }
         }
-        .frame(height: 28)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(items.map { "\($0.1): \($0.0)" }.joined(separator: ", "))
+        .frame(height: 24)
+        .fixedSize()
     }
 }
 
@@ -792,7 +833,7 @@ struct Card: View {
             } else if model.step == .pairing, let pairing = model.pairing {
                 PairingView(model: model, pairing: pairing)
                 Spacer(minLength: 0)
-                footer(hints: pairingHints(pairing))
+                footer()
             } else {
                 tvs
             }
@@ -886,25 +927,7 @@ struct Card: View {
                 }
             }
             .padding(.top, 18)
-            footer(hints: stepOneHints)
-        }
-    }
-
-    private var stepOneHints: [(String, String)] {
-        switch model.stepOne {
-        case .loading: return [("↩", "Play"), ("esc", "Close")]
-        case .failed: return [("R", "Retry"), ("esc", "Close")]
-        case .loaded(let found) where found.tvs.isEmpty: return [("R", "Retry"), ("esc", "Close")]
-        case .loaded:
-            if model.groupSelected { return [("↩", model.pairListOpen ? "Hide" : "Show"), ("↑↓", "Move"), ("esc", "Close")] }
-            guard let tv = model.tv else { return [("↑↓", "Move"), ("esc", "Close")] }  // Nothing highlighted.
-            if tv.needsPairing { return [("↩", "Pair"), ("↑↓", "Move"), ("esc", "Close")] }
-            let power: [(String, String)] = !tv.online ? []
-                : tv.isAirPlay ? (model.available(.power) ? [("P", "Stop")] : [])
-                : [("P", tv.isOff ? "Turn on" : "Turn off")]
-            return [("↩", "Play"), ("1–\(min(9, max(1, model.numbered.count)))", "Pick")] + power
-                + (tv.online && tv.isRoku && tv.airplay != nil ? [("A", "AirPlay")] : [])
-                + [("esc", "Close")]
+            footer()
         }
     }
 
@@ -929,10 +952,6 @@ struct Card: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func pairingHints(_ pairing: Pairing) -> [(String, String)] {
-        [("0–9", "PIN"), ("↩", "Pair"), ("R", "New PIN"), ("esc", "Back")]
     }
 
     // MARK: Now playing
@@ -965,9 +984,7 @@ struct Card: View {
             .frame(height: 40)
             NowPlayingCard(model: model, nowPlaying: nowPlaying).padding(.top, 16)
             Spacer(minLength: 0)
-            footer(hints: model.tv?.isAirPlay == true
-                   ? [("space", "Play/Pause"), ("P", "Stop"), ("←", "Change TV"), ("esc", "Close")]
-                   : [("↑↓", "Volume"), ("space", "Play/Pause"), ("←", "Change TV"), ("esc", "Close")])
+            footer()
         }
     }
 
@@ -980,7 +997,7 @@ struct Card: View {
     // MARK: Footer
 
     @ViewBuilder
-    private func footer(hints: [(String, String)]) -> some View {
+    private func footer() -> some View {
         Group {
             if case .failed(let message) = model.activity {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -997,7 +1014,7 @@ struct Card: View {
             } else if let ack = model.ack {
                 note("checkmark.circle.fill", Color.online, ack)
             } else {
-                Hints(items: hints)
+                Hints(items: KeyTable.bar(model))
             }
         }
         .padding(.top, 12)

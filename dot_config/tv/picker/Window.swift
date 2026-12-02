@@ -251,90 +251,109 @@ final class PickerController: NSObject, NSWindowDelegate {
 
     // MARK: Keys
 
-    /// True when the key was ours. The remote keys work on both screens; ↑↓ are volume
-    /// on Now playing and move through the TVs on step 1.
+    /// The key as KeyTable names it: "a", "↩", "space", "esc", "⇧tab", "⌃n", "⌘↑", "⌘⇧h"…
+    /// (Shift only counts with ⌘ and for ⇧Tab; Option is ignored.)
+    static func token(_ event: NSEvent) -> String {
+        let flags = event.modifierFlags.intersection([.command, .shift, .control])
+        let base: String
+        switch event.keyCode {
+        case 36, 76: base = "↩"
+        case 53: base = "esc"
+        case 51: base = "⌫"
+        case 48: base = "tab"
+        case 49: base = "space"
+        case 123: base = "←"
+        case 124: base = "→"
+        case 125: base = "↓"
+        case 126: base = "↑"
+        default: base = (event.charactersIgnoringModifiers ?? "").lowercased()
+        }
+        // Shift counts with ⌘ only for ⇧⌘H (Home): ⌘⇧↑ and Hyper+↑ are still ⌘↑.
+        if flags.contains(.command) { return "⌘" + (flags.contains(.shift) && base == "h" ? "⇧" : "") + base }
+        if flags.contains(.control) { return "⌃" + base }
+        if base == "tab", flags.contains(.shift) { return "⇧tab" }
+        return base
+    }
+
+    /// Every chord the picker answers to on some screen; on a screen where one does
+    /// nothing it is swallowed rather than beeping.
+    static let quietChords: Set<String> = Set([Step.tvs, .playing, .pairing].flatMap { KeyTable.tokens($0) }
+        .filter { $0.hasPrefix("⌘") || $0.hasPrefix("⌃") })
+
+    /// True when the key was ours. Only keys KeyTable lists for the screen act (so each
+    /// one has a hint, or is an alias of one); the rest are swallowed, except ⌘ and ⌃
+    /// chords, which go on to the menu (⌘W, ⌘Q). The cases below are checked
+    /// against KeyTable by the model tests (between the `keys:` markers): keep every
+    /// token a literal.
     private func handle(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        var token = PickerController.token(event)
         let code = event.keyCode
-        let characters = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        let isReturn = code == 36 || code == 76
         let once = !event.isARepeat
+        let chord = token.hasPrefix("⌘") || token.hasPrefix("⌃")
 
-        if isReturn, event.isARepeat { return true }  // A held Return acts once.
-
-        if flags.contains(.command) {
-            switch (code, characters) {
-            case (126, _): if once { model.startHold(.volumeUp, key: code) }
-            case (125, _): if once { model.startHold(.volumeDown, key: code) }
-            case (51, _): if once { model.requestPowerOff() }
-            case (_, "m"): if once { model.press(.mute) }
-            case (_, "p"): if once { model.press(.play) }
-            case (_, "h") where flags.contains(.shift): if once { model.press(.home) }
-            case (_, "r"): model.retry()
-            case (123, _), (_, "["): model.back()
-            default: return false  // ⌘W, ⌘Q and the rest go to the menu.
-            }
-            return true
+        // A PIN digit as typed (Caps Lock, AZERTY's shifted number row).
+        if model.step == .pairing, !chord, let typed = event.characters, typed.count == 1,
+           let digit = typed.first, digit.isASCII, digit.isNumber {
+            token = typed
         }
-        if flags.contains(.control) {
-            switch characters {
-            case "n": model.move(.down)
-            case "p": model.move(.up)
-            default: return false
-            }
-            return true
-        }
-        // Pairing: digits fill the PIN, Return sends it, Esc and ← go back to the TVs.
-        if model.step == .pairing {
-            switch code {
-            case 53, 123: model.cancelPairing()
-            case 36, 76: model.submitPIN()
-            case 51: model.deletePIN()
-            default:
-                if characters == "r" { model.requestPIN() }
-                else if let digit = (event.characters ?? "").first, digit.isASCII, digit.isNumber { model.typePIN(digit) }
-            }
-            return true
-        }
-        if code == 53 {  // esc
-            hide()
-            return true
+        if token == "↩", event.isARepeat { return true }  // A held Return acts once.
+        guard KeyTable.handles(token, on: model.step) else {
+            // The picker's chords that do nothing on this screen are kept quiet (no beep);
+            // other chords (⌘W, ⌘Q…) go on to the menu.
+            return !chord || PickerController.quietChords.contains(token)
         }
 
         switch model.step {
-        case .pairing: break
+        case .pairing:
+            // keys: pairing
+            switch token {
+            case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9": model.typePIN(Character(token))
+            case "↩": model.submitPIN()
+            case "⌫": model.deletePIN()
+            case "r", "⌘r": model.requestPIN()
+            case "esc", "←", "⌘←", "⌘[": model.cancelPairing()
+            default: break
+            }
+            // keys: end
         case .playing:
-            switch code {
-            case 126: if once { model.startHold(.volumeUp, key: code) }  // Repeats come from the hold.
-            case 125: if once { model.startHold(.volumeDown, key: code) }
-            case 49: if once { model.press(.play) }
-            case 123: model.back()
-            default:
-                switch characters {
-                case "m": if once { model.press(.mute) }
-                case "p": if once { model.press(.power) }
-                case "a": if once { model.airPlayKey() }  // The other source: AirPlay ↔ the Roku app.
-                default: break
-                }
+            // keys: playing
+            switch token {
+            case "↑", "⌘↑": if once { model.startHold(.volumeUp, key: code) }  // Repeats come from the hold.
+            case "↓", "⌘↓": if once { model.startHold(.volumeDown, key: code) }
+            case "space", "⌘p": if once { model.press(.play) }
+            case "m", "⌘m": if once { model.press(.mute) }
+            case "p": if once { model.press(.power) }
+            case "⌘⌫": if once { model.requestPowerOff() }
+            case "⌘⇧h": if once { model.press(.home) }
+            case "a": if once { model.airPlayKey() }  // The other source: AirPlay ↔ the Roku app.
+            case "←", "⌘←", "⌘[": model.back()
+            case "⌘r": model.retry()
+            case "esc": hide()
+            default: break
             }
+            // keys: end
         case .tvs:
-            switch code {
-            case 36, 76, 124: model.advance()
-            case 125: model.move(.down)
-            case 126: model.move(.up)
-            case 48: model.move(flags.contains(.shift) ? .previous : .next)
-            default:
-                switch characters {
-                case "j": model.move(.down)
-                case "k": model.move(.up)
-                case "l": model.advance()
-                case "r": model.retry()
-                case "p": if once { model.press(.power) }
-                case "a": if once { model.airPlayKey() }  // Bloomberg over a Roku's AirPlay.
-                case "1", "2", "3", "4", "5", "6", "7", "8", "9": model.pick(Int(characters)!)
-                default: break
-                }
+            // keys: tvs
+            switch token {
+            case "↩", "→", "l": model.advance()
+            case "↓", "j", "⌃n": model.move(.down)
+            case "↑", "k", "⌃p": model.move(.up)
+            case "tab": model.move(.next)
+            case "⇧tab": model.move(.previous)
+            case "1", "2", "3", "4", "5", "6", "7", "8", "9": model.pick(Int(token)!)
+            case "a": if once { model.airPlayKey() }  // Bloomberg over a Roku's AirPlay.
+            case "p": if once { model.press(.power) }
+            case "r", "⌘r": model.retry()
+            case "⌘↑": if once { model.startHold(.volumeUp, key: code) }
+            case "⌘↓": if once { model.startHold(.volumeDown, key: code) }
+            case "⌘m": if once { model.press(.mute) }
+            case "⌘p": if once { model.press(.play) }
+            case "⌘⇧h": if once { model.press(.home) }
+            case "⌘⌫": if once { model.requestPowerOff() }
+            case "esc": hide()
+            default: break
             }
+            // keys: end
         }
         return true
     }
