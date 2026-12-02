@@ -73,6 +73,19 @@ let sony = airplayTV("sony", toPair: true)
 let betaTheta = rokuAirPlay("beta", paired: true)
 let chapter = rokuAirPlay("chapter", paired: false)
 
+/// An Apple TV ("atv-…"): `companion` is its own pairing, `airplay` its AirPlay's.
+func appleTV(_ name: String, companion: Bool, airplay: Bool) -> TV {
+    var tv = TV(id: "atv-\(name)", name: name, model: "AppleTV18,1", host: "192.168.2.229", online: true, kind: "appletv")
+    tv.paired = companion
+    tv.needs = companion ? nil : "pair"
+    tv.airplay = AirPlayTarget(id: name, paired: airplay)
+    return tv
+}
+
+let ironDome = appleTV("iron", companion: false, airplay: false)
+let pairedDome = appleTV("iron", companion: true, airplay: true)
+let halfDome = appleTV("iron", companion: true, airplay: false)
+
 func bloomberg(on tv: TV, via: String? = nil) -> Session {
     Session(tv: tv.id, tvName: tv.name, app: Bloomberg.preset, appName: Bloomberg.title, playerApp: Bloomberg.app,
             started: 1_700_000_000, via: via)
@@ -1006,6 +1019,192 @@ enum ModelTests {
             pairingBackend.answerDiscovery(network([chapter]))
             pairing.airPlayKey()
             check(bar(pairing) == ["0–9 PIN", "↩ Pair", "R New PIN", "esc Back"], "pairing: \(bar(pairing))")
+        }
+
+        // MARK: 8. Apple TV
+
+        test("an Apple TV from discovery: its kind, its pairing, its AirPlay") {
+            let json = """
+            {"network":"n","tvs":[{"id":"atv-6ac6a5fdedbf","name":"Iron Dome","model":"AppleTV18,1","host":"192.168.2.229",
+             "power":null,"online":true,"last_used":false,"kind":"appletv","paired":false,"needs":"pair","adb":null,
+             "airplay":{"id":"6ac6a5fdedbf","paired":false}}]}
+            """
+            let found = decode(Discovery.self, json)
+            let tv = found?.tvs.first
+            check(tv?.isAppleTV == true && tv?.isRoku == false && tv?.kindName == "Apple TV", "an Apple TV, not a Roku")
+            check(tv?.needsPairing == true && tv?.twoWays == true && tv?.airplayToPair == true, "to pair, AirPlay to pair")
+            check(tv?.isOff == false && tv?.powerKnown == false, "power unknown, never \"Turn on\"")
+            check(decode(PairReply.self, #"{"ok":true,"paired":false,"pin_shown":true,"step":"airplay"}"#)?.nextPIN == true,
+                  "a second PIN reads as one")
+            check(decode(PairReply.self, #"{"ok":true,"paired":true,"airplay_paired":false}"#)
+                  == PairReply(paired: true, airplayPaired: false), "the last answer")
+        }
+
+        test("an Apple TV still to pair is never the default; it waits in Apple TVs to pair") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([ironDome], default: ironDome.id))
+            check(model.tv == nil && model.groupSelected, "nothing highlighted but the group")
+            check(model.pairGroupTitle == "Apple TVs to pair", model.pairGroupTitle)
+            model.advance()
+            check(model.pairListOpen && backend.pairs.isEmpty, "Enter opens the group, pairs nothing")
+            let (other, otherBackend) = shown()
+            otherBackend.answerDiscovery(network([ironDome, roku], default: ironDome.id))
+            check(other.tv?.id == "roku", "the Roku is the default")
+            other.pick(2)  // Its number is past the Roku's only while the group is open.
+            check(otherBackend.pairs.isEmpty && otherBackend.starts.isEmpty, "a digit never pairs it")
+            other.airPlayKey()
+            check(otherBackend.pairs.isEmpty, "A never pairs it either")
+        }
+
+        func pairDome() -> (PickerModel, FakeBackend) {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([roku, ironDome]))
+            model.togglePairList()
+            model.chooseTV(1)
+            return (model, backend)
+        }
+
+        test("pairing an Apple TV: two PINs in a row, then the Bloomberg app") {
+            let (model, backend) = pairDome()
+            check(model.step == .pairing && model.pairing?.title == "Pair Apple TV", "Pair Apple TV")
+            check(backend.pairs.map(\.tv) == ["atv-iron"] && backend.pairs.first?.pin == nil, "asks for the first PIN")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "companion")))
+            check(model.pairing?.stage == "companion" && model.pairing?.firstOfTwo == true, "the first of two")
+            check(model.pairing?.prompt.contains("1 of 2") == true, model.pairing?.prompt ?? "")
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, paired: false, step: "airplay")))
+            check(model.step == .pairing && model.pairing?.second == true && model.pairing?.pin == ""
+                  && model.pairing?.phase == .ready, "the card stays, empty, for the second PIN")
+            check(model.pairing?.typeHint == "Enter the second code (AirPlay), then press Return.", model.pairing?.typeHint ?? "")
+            check(model.pairing?.title == "Pair Apple TV" && model.pairing?.prompt.contains("2 of 2") == true, "2 of 2")
+            check(model.tvs[1].needsPairing == false, "the TV itself is paired already")
+            check(backend.starts.isEmpty, "nothing starts between the two")
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
+            check(model.pairing?.wrong == true && model.pairing?.second == true, "a wrong second PIN: still the second")
+            "5678".forEach(model.typePIN)
+            model.submitPIN()
+            check(backend.pairs.last?.pin == "5678", "the second PIN goes to the same pair command")
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true, airplayPaired: true)))
+            check(model.pairing == nil && backend.starts.map(\.tv) == ["atv-iron"] && backend.starts.first?.airplay == false,
+                  "then Bloomberg on its app")
+            check(model.tvs[1].airplayPaired, "its AirPlay marked paired")
+        }
+
+        test("an Apple TV with only one PIN to give (its AirPlay paired already) pairs in one") {
+            var dome = ironDome
+            dome.airplay?.paired = true
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([roku, dome]))
+            model.togglePairList()
+            model.chooseTV(1)
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "companion")))
+            check(model.pairing?.firstOfTwo == false && model.pairing?.prompt.contains("of 2") == false, "no 1 of 2")
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true, airplayPaired: true)))
+            check(backend.starts.map(\.tv) == ["atv-iron"], "starts")
+        }
+
+        test("esc after an Apple TV's first PIN: it stays paired, nothing starts") {
+            let (model, backend) = pairDome()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "companion")))
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            model.cancelPairing()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, paired: false, step: "airplay")))
+            check(model.tvs.first { $0.id == "atv-iron" }?.needsPairing == false, "paired")
+            check(model.tvs.first { $0.id == "atv-iron" }?.airplayPaired == false, "its AirPlay not")
+            check(backend.starts.isEmpty && model.step == .tvs, "nothing starts")
+        }
+
+        test("an Apple TV plays on its Bloomberg app by default; A casts, and switches back") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([pairedDome, roku]))
+            check(model.tv?.id == "atv-iron", "a paired Apple TV can be the default")
+            check(bar(model).contains("A AirPlay") && bar(model).contains("P Turn off"), "list bar: \(bar(model))")
+            model.advance()
+            check(backend.starts.last?.airplay == false, "Enter: its app")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "app")))
+            check(model.nowPlaying?.session.via == "app" && model.sourceSwitch == "Use AirPlay", "Use AirPlay")
+            model.airPlayKey()
+            check(backend.starts.last?.airplay == true, "A: b --airplay")
+            backend.starts.removeFirst().done(.success(Started(live: nil, via: "airplay")))
+            check(model.nowPlaying?.status == "unverified" && model.sourceSwitch == "Use Bloomberg app", "\(String(describing: model.sourceSwitch))")
+            check(bar(model).contains("A Use Bloomberg app"), "bar: \(bar(model))")
+            model.airPlayKey()
+            check(backend.starts.last?.airplay == false, "back to the app")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "app", fallback: true)))
+            check(model.ack == "Bloomberg TV is on, on the Bloomberg app", model.ack ?? "")
+        }
+
+        test("A on an Apple TV whose AirPlay isn't paired: its AirPlay PIN, then the cast") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([halfDome]))
+            model.airPlayKey()
+            check(model.step == .pairing && model.pairing?.rokuAirPlay == true && model.pairing?.title == "Pair Apple TV",
+                  "pairing its AirPlay")
+            check(model.pairing?.prompt.hasPrefix("Pairing AirPlay on iron") == true, model.pairing?.prompt ?? "")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "airplay")))
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true, airplayPaired: true)))
+            check(backend.starts.map(\.airplay) == [true], "then over AirPlay")
+        }
+
+        test("an Apple TV that forgot the Mac (pair_required): its PINs, then the start again") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([pairedDome]))
+            model.advance()
+            backend.starts.removeFirst().done(.failure(BackendError(message: "Pair first", code: "pair_required")))
+            check(model.step == .pairing && model.pairing?.rokuAirPlay == false, "the pairing card")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "companion")))
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true, airplayPaired: true)))
+            check(backend.starts.map(\.airplay) == [false], "the app again")
+        }
+
+        test("app_missing: the CLI's words, back on the list") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([pairedDome]))
+            model.advance()
+            backend.starts.removeFirst().done(.failure(BackendError(message: "Install Bloomberg on Iron Dome from the App Store",
+                                                                    code: "app_missing")))
+            check(model.activity == .failed("Install Bloomberg on Iron Dome from the App Store") && model.step == .tvs,
+                  "\(model.activity)")
+        }
+
+        test("an Apple TV's remote: no mute, no level read; volume until it says unsupported") {
+            let (model, backend) = casting(on: pairedDome, via: "app")
+            check(!model.available(.mute) && model.available(.volumeUp) && model.available(.home) && model.available(.power),
+                  "mute off, the rest on")
+            check(bar(model) == ["↑↓ Volume", "space Play/Pause", "P Turn off", "⇧⌘H Home", "A Use AirPlay",
+                                 "← Change TV", "esc Close"], "bar: \(bar(model))")
+            check(backend.audios.isEmpty && model.shownAudio == nil, "no level asked of it, none shown")
+            model.press(.mute)
+            check(backend.controls.isEmpty && backend.adjusts.isEmpty, "M does nothing")
+            model.press(.volumeUp)
+            check(backend.adjusts.map(\.command) == [["vol", "+1"]], "vol +1")
+            backend.adjusts.removeFirst().done(.success(nil))
+            check(model.ack == "Volume up" && model.available(.volumeUp), "said so; still offered")
+            model.press(.volumeDown)
+            backend.adjusts.removeFirst().done(.failure(BackendError(message: "Volume isn’t available on Iron Dome", code: "unsupported")))
+            check(!model.available(.volumeUp) && !model.available(.volumeDown), "then no volume on it")
+            check(model.activity == .failed("Volume isn’t available on Iron Dome"), "with its words")
+            check(!bar(model).contains("↑↓ Volume"), "nor its hint: \(bar(model))")
+            model.press(.volumeUp)
+            check(backend.adjusts.isEmpty, "↑ does nothing now")
+            let (other, _) = casting(on: roku, via: "app")
+            check(other.available(.volumeUp), "a Roku keeps its volume")
+        }
+
+        test("an Apple TV session adopted before discovery: an Apple TV stand-in") {
+            let model = PickerModel(backend: FakeBackend())
+            model.boot(cached: SessionReply(network: "test", session: bloomberg(on: pairedDome, via: "app")))
+            check(model.tv?.isAppleTV == true && !model.available(.mute), "no mute meanwhile")
         }
 
         Busy.clear()

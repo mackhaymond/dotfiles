@@ -203,8 +203,9 @@ struct PowerButton: View {
 
 // MARK: - Rows
 
-/// "AirPlay" beside a Roku's name: its AirPlay is paired, ready for A.
+/// "AirPlay" beside a Roku's or Apple TV's name: its AirPlay is paired, ready for A.
 struct AirPlayMark: View {
+    var app = "Roku app"
     var body: some View {
         HStack(spacing: 2) {
             Image(systemName: "airplayvideo").font(.system(size: 8.5, weight: .bold))
@@ -214,15 +215,16 @@ struct AirPlayMark: View {
         .padding(.horizontal, 5).frame(height: 15)
         .background(Capsule().fill(Color.accent.opacity(0.12)))
         .fixedSize()
-        .help("AirPlay is paired: A plays over AirPlay instead of the Roku app")
+        .help("AirPlay is paired: A plays over AirPlay instead of the \(app)")
         .accessibilityLabel("AirPlay")
     }
 }
 
-/// The small button on a highlighted Roku that takes AirPlay (A): Bloomberg over
-/// AirPlay instead of the Roku app (its PIN first, when not yet paired).
+/// The small button on a highlighted Roku or Apple TV that takes AirPlay (A): Bloomberg
+/// over AirPlay instead of its app (its PIN first, when not yet paired).
 struct AirPlayButton: View {
     let paired: Bool
+    var app = "Roku app"
     let action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -238,7 +240,7 @@ struct AirPlayButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help(paired ? "Play over AirPlay instead of the Roku app (A)" : "Pair AirPlay, then play over it (A)")
+        .help(paired ? "Play over AirPlay instead of the \(app) (A)" : "Pair AirPlay, then play over it (A)")
         .accessibilityLabel(paired ? "Play over AirPlay" : "Pair AirPlay and play over it")
     }
 }
@@ -254,7 +256,7 @@ struct TVRow: View {
     var airPlay: () -> Void = {}
 
     /// The AirPlay button shows on the highlighted row; elsewhere a paired one's mark.
-    private var offersAirPlay: Bool { selected && tv.online && !busy && tv.isRoku && tv.airplay != nil }
+    private var offersAirPlay: Bool { selected && tv.online && !busy && tv.twoWays && !tv.needsPairing }
 
     /// Offline, not paired, on, off; nothing when the TV can't say (a Fire TV).
     private var state: String? {
@@ -264,15 +266,17 @@ struct TVRow: View {
         return tv.isOn ? "On" : "Off — will turn on"
     }
 
-    /// The model, and which kind it is when the model doesn't already say.
+    /// The model, and which kind it is when the model doesn't already say. An Apple TV's
+    /// model is an identifier ("AppleTV18,1"): its kind says it better.
     private var detail: String {
-        let model = tv.model ?? ""
-        let kind = tv.isFireTV || !model.localizedCaseInsensitiveContains("roku") ? tv.kindName : nil
-        return [tv.model, kind, state, tv.lastUsed ? "Last used" : nil].compactMap { $0 }.joined(separator: " · ")
+        let model = tv.isAppleTV ? nil : tv.model
+        let kind = tv.isFireTV || tv.isAppleTV || !(model ?? "").localizedCaseInsensitiveContains("roku") ? tv.kindName : nil
+        return [model, kind, state, tv.lastUsed ? "Last used" : nil].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var glyph: String {
         if tv.isAirPlay { return "airplayvideo" }
+        if tv.isAppleTV { return tv.isOn ? "appletv.fill" : "appletv" }
         return tv.isFireTV ? (tv.isOn ? "tv.and.mediabox.fill" : "tv.and.mediabox") : (tv.isOn ? "tv.fill" : "tv")
     }
 
@@ -289,7 +293,7 @@ struct TVRow: View {
                     Circle().fill(tv.online ? AnyShapeStyle(Color.online) : AnyShapeStyle(.clear))
                         .overlay(Circle().strokeBorder(tv.online ? AnyShapeStyle(.clear) : AnyShapeStyle(.tertiary), lineWidth: 1))
                         .frame(width: 7, height: 7)
-                    if tv.airplayPaired, !offersAirPlay { AirPlayMark() }
+                    if tv.airplayPaired, !offersAirPlay { AirPlayMark(app: tv.appName) }
                 }
                 Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -300,7 +304,7 @@ struct TVRow: View {
                         .padding(.horizontal, 9).frame(height: 24)
                         .background(Capsule().fill(Color.accent.opacity(0.14))).fixedSize()
                 } else if !tv.isAirPlay {  // An AirPlay TV has no power to switch.
-                    if offersAirPlay { AirPlayButton(paired: tv.airplayPaired, action: airPlay) }
+                    if offersAirPlay { AirPlayButton(paired: tv.airplayPaired, app: tv.appName, action: airPlay) }
                     PowerButton(on: !tv.isOff, armed: armed, action: power)
                 }
             }
@@ -421,9 +425,7 @@ struct PairingView: View {
             }
             .frame(height: 40)
             VStack(spacing: 14) {
-                Text(pairing.rokuAirPlay
-                     ? "Pairing AirPlay on \(pairing.tv.name) — enter the PIN shown on the TV, then it plays over AirPlay"
-                     : "Pairing with \(pairing.tv.name) — enter the PIN shown on the TV")
+                Text(pairing.prompt)
                     .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 PinBoxes(pin: pairing.pin, active: pairing.phase == .ready || pairing.phase == .asking,
@@ -458,7 +460,8 @@ struct PairingView: View {
             if pairing.wrong {
                 note(symbol: "xmark.circle.fill", "That PIN didn’t match. Try again, or show a new one.", Color.live)
             } else {
-                note(symbol: "keyboard", "Type the \(Pairing.length)-digit PIN, then press Return.", .secondary)
+                note(symbol: pairing.second ? "airplayvideo" : "keyboard", pairing.typeHint,
+                     pairing.second ? AnyShapeStyle(Color.accent) : AnyShapeStyle(.secondary))
             }
         }
     }
@@ -500,7 +503,8 @@ struct ControlBar: View {
                              tint: remote == .power && (on || airplay) ? Color.live : nil,
                              tip: remote == .power ? (airplay ? "Stop playing over AirPlay (P)"
                                                       : on ? "Turn off the TV: press twice (⌘⌫)" : "Turn on the TV")
-                                 : !model.available(remote) ? "\(remote.label): not available over AirPlay"
+                                 : !model.available(remote)
+                                    ? "\(remote.label): not available \(airplay ? "over AirPlay" : "on \(tv?.name ?? "this TV")")"
                                  : "\(remote.label) (\(remote.shortcut))",
                              press: { model.startHold(remote) }, release: model.endHold)
                 .disabled(off)
@@ -570,8 +574,8 @@ struct RemoteButton: View {
     }
 }
 
-/// Now playing on a Roku that takes AirPlay: the other source, quietly ("Use AirPlay" /
-/// "Use Roku app", A).
+/// Now playing on a Roku or Apple TV that takes AirPlay: the other source, quietly ("Use
+/// AirPlay" / "Use Roku app" / "Use Bloomberg app", A).
 struct SourceSwitch: View {
     let label: String
     let action: () -> Void
@@ -585,8 +589,8 @@ struct SourceSwitch: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help(label == "Use AirPlay" ? "Play over AirPlay instead of the Roku app (A)"
-              : "Play on the Roku app instead of AirPlay (A)")
+        .help(label == "Use AirPlay" ? "Play over AirPlay instead of the app (A)"
+              : "Play on the \(label.dropFirst(4)) instead of AirPlay (A)")
         .accessibilityLabel(label)
     }
 }
@@ -750,7 +754,7 @@ struct NowPlayingCard: View {
             }
             .fixedSize()
             .foregroundStyle(via.switched ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
-            .help(via.switched ? "AirPlay stopped (it failed, dropped, or the Mac went to sleep); the Roku app took over"
+            .help(via.switched ? "AirPlay stopped (it failed, dropped, or the Mac went to sleep); the \(appName) took over"
                   : via.text)
         }
     }
@@ -767,20 +771,29 @@ struct NowPlayingCard: View {
         let session = nowPlaying.session
         let tv = model.tvs.first { $0.id == session.tv }
         if tv?.isAirPlay ?? session.onAirPlayTV { return "Can’t confirm it’s live over AirPlay" }
+        // An Apple TV says what it plays only over AirPlay, once that is paired too.
+        if tv?.isAppleTV ?? session.onAppleTV {
+            return tv?.airplayPaired == true ? "Can’t confirm it’s live on Apple TV" : "Can’t confirm it’s live until AirPlay is paired"
+        }
         // A Fire TV session adopted before discovery stands on a Roku-kind stand-in; only
         // a Roku session carries via.
         if tv?.isRoku == true, session.via != nil { return "Switching to the Roku app…" }
         return "Can’t confirm it’s live on Fire TV"
     }
 
+    /// Where "via app" plays on this TV: the Roku app, or an Apple TV's Bloomberg app.
+    private var appName: String {
+        (model.tvs.first { $0.id == nowPlaying.session.tv }?.isAppleTV ?? nowPlaying.session.onAppleTV) ? "Bloomberg app" : "Roku app"
+    }
+
     /// How it reached the TV: "via AirPlay", "via Roku app", or "Switched to Roku app"
     /// once the app took over from a cast. Nothing while starting or when not known.
     private var via: (symbol: String, text: String, switched: Bool)? {
         guard !nowPlaying.starting else { return nil }
-        if nowPlaying.switchedToApp { return ("arrow.triangle.swap", "Switched to Roku app", true) }
+        if nowPlaying.switchedToApp { return ("arrow.triangle.swap", "Switched to \(appName)", true) }
         switch nowPlaying.session.via {
         case "airplay"?: return ("airplayvideo", "via AirPlay", false)
-        case "app"? where model.tv?.isFireTV != true: return ("play.rectangle.fill", "via Roku app", false)
+        case "app"? where model.tv?.isFireTV != true: return ("play.rectangle.fill", "via \(appName)", false)
         default: return nil
         }
     }
@@ -935,6 +948,7 @@ struct Card: View {
         switch model.pairGroupTitle {
         case "Fire TVs to pair": "tv.and.mediabox"
         case "AirPlay TVs to pair": "airplayvideo"
+        case "Apple TVs to pair": "appletv"
         default: "tv"
         }
     }

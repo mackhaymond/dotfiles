@@ -1,0 +1,53 @@
+{
+  "network": "BetaTheta-5G",
+  "default": "X00000FE1D9U",
+  "tvs": [
+    {
+      "id": "X00000FE1D9U",
+      "name": "Beta Theta TV",
+      "model": "TCL•Roku TV",
+      "host": "192.168.3.19",
+      "power": "PowerOn",
+      "online": true,
+      "last_used": true,
+      "kind": "roku",
+      "paired": null,
+      "needs": null,
+      "adb": null,
+      "airplay": {
+        "id": "10:21:23:9B:80:55",
+        "paired": true
+      }
+    },
+    {
+      "id": "YN00AB123456",
+      "name": "Chapter Room",
+      "model": "Hisense•Roku TV",
+      "host": "192.168.3.44",
+      "power": "DisplayOff",
+      "online": true,
+      "last_used": false,
+      "kind": "roku",
+      "paired": null,
+      "needs": null,
+      "adb": null
+    },
+    {
+      "id": "atv-6ac6a5fdedbf",
+      "name": "Iron Dome",
+      "model": "AppleTV18,1",
+      "host": "192.168.2.229",
+      "power": null,
+      "online": true,
+      "last_used": false,
+      "kind": "appletv",
+      "paired": false,
+      "needs": "pair",
+      "adb": null,
+      "airplay": {
+        "id": "6ac6a5fdedbf",
+        "paired": false
+      }
+    }
+  ]
+}

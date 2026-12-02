@@ -67,6 +67,18 @@ func renderCard(to out: String) -> Never {
     case "error":
         model.step = .tvs
         model.activity = .failed("Beta Theta TV didn’t answer (timed out after 5 s). Is it on this Wi-Fi?")
+    case "app-missing":
+        // A start answered launch-app-missing.json ({"ok":false,"error":…,"code":"app_missing"}).
+        guard case .failure(let error) = backend.load("launch-app-missing.json") as Result<Started, BackendError> else {
+            fail("--state app-missing needs fixtures/launch-app-missing.json with ok:false")
+        }
+        if let i = model.tvs.firstIndex(where: { $0.isAppleTV && !$0.needsPairing }) ?? model.tvs.firstIndex(where: \.isAppleTV) {
+            model.tvIndex = i
+            model.groupSelected = false
+            model.pairListOpen = model.tvs[i].needsPairing
+        }
+        model.step = .tvs
+        model.activity = .failed(error.message)
     case "armed": model.powerArmed = tv.id
     case "starting": starting("Starting Bloomberg TV…")
     case "installing": starting("Installing Bloomberg if needed…")
@@ -102,7 +114,7 @@ func renderCard(to out: String) -> Never {
             model.groupSelected = false
         }
     case "pairing", "pairing-typing", "pairing-bad", "pairing-asking", "pairing-failed", "pairing-checking",
-         "pairing-airplay":
+         "pairing-airplay", "pairing-second":
         // pairing-airplay: a Roku's AirPlay (A), the highlighted one if it can, else the first.
         let roku = state == "pairing-airplay"
         let index = roku ? (model.tv?.airplayToPair == true ? model.tvIndex : model.tvs.firstIndex { $0.airplayToPair })
@@ -112,7 +124,13 @@ func renderCard(to out: String) -> Never {
         }
         var pairing = Pairing(tv: target, rokuAirPlay: roku)
         pairing.phase = .ready
+        if target.isAppleTV { pairing.stage = target.needsPairing ? "companion" : "airplay" }
         switch state {
+        case "pairing-second":
+            // An Apple TV took its first PIN; the second (its AirPlay) is on screen.
+            guard target.isAppleTV else { fail("--state pairing-second needs an Apple TV to pair") }
+            pairing.stage = "airplay"
+            pairing.second = true
         case "pairing-typing": pairing.pin = "12"
         case "pairing-bad": pairing.wrong = true; pairing.misses = 1
         case "pairing-asking": pairing.phase = .asking
