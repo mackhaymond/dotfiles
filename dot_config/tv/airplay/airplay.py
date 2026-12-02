@@ -97,6 +97,7 @@ SETTLE = 3.0  # No error for this long after the queue commands: "playing".
 ROKU_POLL = float(os.environ.get("TV_AIRPLAY_ROKU_POLL") or 30)  # s between ECP checks of a Roku
 ROKU_MISSES = 2  # ECP polls in a row not showing AirPlay: the user left it.
 SLEPT = 30.0  # Wall clock ran this far ahead of the monotonic one: the Mac slept.
+FALLBACK_WAIT = float(os.environ.get("TV_AIRPLAY_FALLBACK_WAIT") or 90)  # s to wait for the Roku to answer
 LOG_LIMIT = 1_000_000  # bytes of log per cast
 # playbackState names that mean the item is still on: these never end the session.
 PLAYBACK_ONGOING = ("loading", "buffering", "waiting", "stalled", "seeking", "readytoplay", "playing", "paused")
@@ -726,6 +727,14 @@ class Cast:
         if self.side != "sender":
             log.info("no fallback: the TV ended the session (%s)", self.reason)
             return False
+        # A sender-side loss is often this Mac's Wi-Fi dropping: the Roku can't be told
+        # anything until it answers again, so wait for it (caffeinate still holds).
+        deadline = time.monotonic() + FALLBACK_WAIT
+        while roku_now(self.host)[0] is None:
+            if time.monotonic() >= deadline:
+                log.info("no fallback: the Roku didn't answer within %g s", FALLBACK_WAIT)
+                return False
+            time.sleep(3)
         wall, mono = self.last_ok
         if (time.time() - wall) - (time.monotonic() - mono) > SLEPT:
             log.info("no fallback: the Mac slept since the cast was last alive")
@@ -828,6 +837,11 @@ def main(argv=None):
     p.add_argument("--stop-file", default=None, help="`tv off` touches it: no fallback after")
     p.add_argument("--tv-cmd", default=None, help="JSON argv prefix that runs tv (for the fallback)")
     args = parser.parse_args(argv)
+    # A parent that spawned us from a thread with signals blocked (a GCD worker) passes its
+    # mask down: unblock the ones the cast daemon is controlled by, or stop/disarm/pause
+    # would never arrive.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP,
+                                                signal.SIGUSR1, signal.SIGUSR2})
     handler = CappedHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])

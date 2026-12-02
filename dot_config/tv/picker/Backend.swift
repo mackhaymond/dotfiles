@@ -374,7 +374,19 @@ final class CLIBackend: Backend {
         posix_spawn_file_actions_adddup2(&actions, out.fileHandleForWriting.fileDescriptor, 1)
         posix_spawn_file_actions_adddup2(&actions, err.fileHandleForWriting.fileDescriptor, 2)
         // Its own session, and only 0-2 inherited (nothing else of ours leaks into it).
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        // Signals: this runs on a GCD worker thread, which blocks most signals, and a child
+        // inherits the spawning thread's mask, so a tv (and the AirPlay cast daemon it starts)
+        // would never see SIGTERM/SIGHUP/SIGUSR1/2. Start it with nothing blocked and the
+        // dispositions we ignore here (SIGPIPE, SIGUSR1) back at their defaults.
+        var none = sigset_t(), ours = sigset_t()
+        sigemptyset(&none)
+        sigemptyset(&ours)
+        sigaddset(&ours, SIGPIPE)
+        sigaddset(&ours, SIGUSR1)
+        posix_spawnattr_setsigmask(&attributes, &none)
+        posix_spawnattr_setsigdefault(&attributes, &ours)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
+                                                     | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
         let argv = ([path] + arguments).map { strdup($0) } + [nil]
         let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer {
