@@ -29,10 +29,11 @@ enum Loading<T: Equatable>: Equatable {
     var value: T? { if case .loaded(let value) = self { value } else { nil } }
 }
 
-/// Which TV, pairing a Fire TV, or what is playing. Also sets the window's height.
+/// Which TV, pairing a Fire TV or AirPlay, or what is playing. Also sets the window's height.
 enum Step: Equatable { case tvs, pairing, playing }
 
-/// Pairing with a Fire TV: it shows a PIN, the person types it here.
+/// Pairing with a Fire TV, an AirPlay TV, or a Roku's AirPlay: it shows a PIN, the
+/// person types it here.
 struct Pairing: Equatable {
     enum Phase: Equatable {
         /// The TV is being asked to show a PIN.
@@ -45,11 +46,19 @@ struct Pairing: Equatable {
     static let length = 4
 
     var tv: TV
+    /// Pairing a Roku's AirPlay (key A) for instant starts: nothing starts after it.
+    /// Otherwise the TV itself, and Bloomberg starts on it once paired.
+    var rokuAirPlay = false
     var pin = ""
     var phase = Phase.asking
     /// Bumped by each wrong PIN (the boxes shake).
     var misses = 0
     var wrong = false
+
+    init(tv: TV, rokuAirPlay: Bool = false) { (self.tv, self.rokuAirPlay) = (tv, rokuAirPlay) }
+
+    var overAirPlay: Bool { rokuAirPlay || tv.isAirPlay }
+    var title: String { overAirPlay ? "Pair AirPlay TV" : "Pair \(tv.kindName)" }
 }
 
 enum Activity: Equatable {
@@ -68,6 +77,13 @@ struct NowPlaying: Equatable {
     /// while the picker itself is putting it on.
     var status: String?
     var live: Bool?
+    /// It went out over AirPlay and the Roku app took over (the cast failed or dropped,
+    /// or the Mac went to sleep).
+    var switchedToApp = false
+
+    init(session: Session, status: String? = nil, live: Bool? = nil, switchedToApp: Bool = false) {
+        (self.session, self.status, self.live, self.switchedToApp) = (session, status, live, switchedToApp)
+    }
 
     var unreachable: Bool { status == "unreachable" }
     var starting: Bool { status == "starting" }
@@ -158,7 +174,7 @@ final class PickerModel: ObservableObject {
     /// The TV whose power-off waits for a second press.
     @Published var powerArmed: String?
     @Published var pairing: Pairing?
-    /// Step 1's "Fire TVs to pair" group: open, and highlighted (instead of a TV).
+    /// Step 1's "TVs to pair" group: open, and highlighted (instead of a TV).
     @Published var pairListOpen = false
     @Published var groupSelected = false
     private var pairGeneration = 0
@@ -225,10 +241,22 @@ final class PickerModel: ObservableObject {
     var tv: TV? { tvs.indices.contains(tvIndex) ? tvs[tvIndex] : nil }
     var starting: Bool { activity.busy }
 
-    /// Unpaired Fire TVs (often a housemate's) wait in a group at the end of step 1.
+    /// Unpaired Fire TVs and AirPlay TVs (often a housemate's) wait in a group at the
+    /// end of step 1.
     var pairIndices: [Int] { tvs.indices.filter { tvs[$0].needsPairing } }
 
-    /// Step 1's rows in order: TV indices, nil for the "Fire TVs to pair" group, whose
+    /// "Fire TVs to pair" or "AirPlay TVs to pair" when they are all one kind, else
+    /// "TVs to pair".
+    var pairGroupTitle: String {
+        let kinds = Set(pairIndices.map { tvs[$0].kind })
+        switch kinds {
+        case ["firetv"]: return "Fire TVs to pair"
+        case ["airplay"]: return "AirPlay TVs to pair"
+        default: return "TVs to pair"
+        }
+    }
+
+    /// Step 1's rows in order: TV indices, nil for the "TVs to pair" group, whose
     /// TVs follow it only while it is open.
     var stepOneRows: [Int?] {
         let pairs = pairIndices
@@ -384,8 +412,12 @@ final class PickerModel: ObservableObject {
 
     /// Now playing for `session`, from what is known: no TV has been asked yet.
     func adopt(_ session: Session, network: String?) {
-        let stand = TV(id: session.tv, name: session.tvName ?? session.tv, power: "PowerOn", online: true, lastUsed: true)
-        nowPlaying = NowPlaying(session: session)
+        // An AirPlay TV (its id says so) has no power, volume or home to offer meanwhile.
+        let stand = session.onAirPlayTV
+            ? TV(id: session.tv, name: session.tvName ?? session.tv, online: true, lastUsed: true, kind: "airplay")
+            : TV(id: session.tv, name: session.tvName ?? session.tv, power: "PowerOn", online: true, lastUsed: true)
+        // The record says when the app took over from a cast (after a wake or a relaunch).
+        nowPlaying = NowPlaying(session: session, switchedToApp: session.fellBack)
         if case .loaded(var found) = discovery {
             if let i = found.tvs.firstIndex(where: { $0.id == session.tv }) {
                 tvIndex = i
@@ -583,17 +615,35 @@ final class PickerModel: ObservableObject {
         }
     }
 
-    // MARK: Pairing a Fire TV
+    // MARK: Pairing a Fire TV or AirPlay
 
-    /// Shows the pairing card and asks the TV for a PIN at once.
-    func enterPairing(_ tv: TV) {
+    /// Shows the pairing card and asks the TV for a PIN at once. `rokuAirPlay`: a Roku's
+    /// AirPlay, for instant starts; nothing starts once it is paired.
+    func enterPairing(_ tv: TV, rokuAirPlay: Bool = false) {
         guard !starting else { return }
         stopPolling()
         powerArmed = nil
         if case .failed = activity { activity = .idle }
-        pairing = Pairing(tv: tv)
+        pairing = Pairing(tv: tv, rokuAirPlay: rokuAirPlay)
         step = .pairing
         requestPIN()
+    }
+
+    /// A on step 1 (or the row's AirPlay button): pairs the highlighted Roku's AirPlay,
+    /// when it has one not yet paired. Picking the Roku still starts the app meanwhile.
+    func pairAirPlay() {
+        guard step == .tvs, !starting, !groupSelected, let tv, tv.online, tv.airplayToPair else { return }
+        touched = true
+        enterPairing(tv, rokuAirPlay: true)
+    }
+
+    /// The AirPlay button on a TV row.
+    func pairAirPlay(at index: Int) {
+        guard step == .tvs, !starting, tvs.indices.contains(index) else { return }
+        if tvIndex != index { powerArmed = nil }
+        tvIndex = index
+        groupSelected = false
+        pairAirPlay()
     }
 
     /// "Show PIN again" (and the first ask): the TV puts a PIN on screen.
@@ -627,7 +677,8 @@ final class PickerModel: ObservableObject {
         pairing?.pin.removeLast()
     }
 
-    /// Enter: the PIN goes to the TV. Paired, Bloomberg starts on it straight away.
+    /// Enter: the PIN goes to the TV. Paired, Bloomberg starts on it straight away (not
+    /// after pairing a Roku's AirPlay: that only readies the next start).
     func submitPIN() {
         guard let pairing, pairing.pin.count == Pairing.length, pairing.phase == .ready else { return }
         let id = pairing.tv.id
@@ -646,6 +697,15 @@ final class PickerModel: ObservableObject {
                 return
             }
             switch result {
+            case .success where current.rokuAirPlay:
+                self.markTV(id, paired: true)
+                self.pairing = nil
+                self.step = .tvs
+                if let i = self.tvs.firstIndex(where: { $0.id == id }) {
+                    self.tvIndex = i
+                    self.groupSelected = false
+                }
+                self.acknowledge("AirPlay paired with \(current.tv.name)")
             case .success:
                 self.markTV(id, paired: true)
                 var tv = current.tv
@@ -732,20 +792,25 @@ final class PickerModel: ObservableObject {
             switch result {
             case .success(let started):
                 self.activity = .idle
-                // live null: started, but this TV can't say it is live (a Fire TV without ADB).
+                // live null: started, but this TV can't say it is live (a Fire TV without
+                // ADB, an AirPlay TV).
                 var now = NowPlaying(session: session, status: started.live == nil ? "unverified" : "playing",
-                                     live: started.live)
+                                     live: started.live, switchedToApp: started.fallback == true)
                 // Already on there: it has been playing since then, not since now.
                 if started.already == true, let previous, previous.session.tv == tv.id,
                    previous.session.app == Bloomberg.preset {
                     now.session = previous.session
+                    now.switchedToApp = now.switchedToApp || previous.switchedToApp
                 }
+                if let via = started.via { now.session.via = via }
                 self.nowPlaying = now
-                self.markTV(tv.id, online: true, power: tv.isFireTV ? nil : "PowerOn")
-                self.acknowledge(started.already == true ? "Already on \(tv.name)" : "Bloomberg TV is on")
+                self.markTV(tv.id, online: true, power: tv.isRoku ? "PowerOn" : nil)
+                self.acknowledge(started.fallback == true ? "Bloomberg TV is on, on the Roku app"
+                                 : started.already == true ? "Already on \(tv.name)" : "Bloomberg TV is on")
                 if self.visible { self.startPolling() }
             case .failure(let error) where error.pairRequired:
-                // The Fire TV forgot us (or never knew us): pair, then it starts again.
+                // The Fire TV or AirPlay TV forgot us (or never knew us): pair, then it
+                // starts again.
                 self.activity = .idle
                 self.nowPlaying = previous
                 self.enterPairing(tv)
@@ -808,12 +873,36 @@ final class PickerModel: ObservableObject {
         default:
             if let session = reply.session {
                 guard session.tv == current.session.tv else { return endSession() }
+                // Cast on AirPlay before, the Roku app now: a fallback or handoff happened.
+                if (current.session.viaAirPlay && session.via == "app") || session.fellBack { current.switchedToApp = true }
+                if session.viaAirPlay { current.switchedToApp = false }
                 current.session = session
             }
             current.status = reply.status ?? "playing"
             current.live = reply.live
             nowPlaying = current
             markTV(current.session.tv, online: true, power: reply.power)  // nil: unknown (Fire TV); left as is
+        }
+    }
+
+    // MARK: Sleep
+
+    /// The Mac is about to sleep (SleepWatcher): an AirPlay cast on a Roku would end with
+    /// it, so `tv handoff` moves it to the Roku app first; `done` once that has answered
+    /// (either way). Always asked, never decided here: hidden, the picker stops checking
+    /// the session, so what it remembers can be stale (a cast started from the CLI
+    /// meanwhile), and the backend answers noop for anything that isn't AirPlay on a
+    /// Roku. The caller bounds the wait.
+    func sleepHandoff(_ done: @escaping () -> Void) {
+        backend.handoff { [weak self] result in
+            if case .success(let reply) = result, reply.via == "app", let self, var now = self.nowPlaying,
+               now.session.viaAirPlay {
+                now.session.via = "app"
+                now.session.fallback = true
+                now.switchedToApp = true
+                self.nowPlaying = now
+            }
+            done()
         }
     }
 
@@ -832,8 +921,12 @@ final class PickerModel: ObservableObject {
         if let online { found.tvs[i].online = online }
         if let power { found.tvs[i].power = power }
         if paired == true {
-            found.tvs[i].paired = true
-            found.tvs[i].needs = nil
+            if found.tvs[i].isRoku {
+                found.tvs[i].airplay?.paired = true  // A Roku pairs only its AirPlay.
+            } else {
+                found.tvs[i].paired = true
+                found.tvs[i].needs = nil
+            }
         }
         guard found != discovery.value else { return }
         discovery = .loaded(found)
@@ -848,7 +941,8 @@ final class PickerModel: ObservableObject {
     func press(_ remote: Remote, repeating: Bool = false) {
         // A Fire TV still to pair takes nothing; its refusal would start pairing, which
         // only ever starts from picking its row.
-        guard let tv, tv.online, !tv.needsPairing else { return }
+        guard let tv, tv.online, !tv.needsPairing, available(remote) else { return }
+        if remote == .power, tv.isAirPlay { return stopCast() }
         if remote == .power {
             guard !starting else { return }
             // Unknown power (a Fire TV often can't say) counts as on: the button turns it off.
@@ -859,6 +953,26 @@ final class PickerModel: ObservableObject {
         if remote == .mute, let shown = shownAudio { muteTarget = !shown.muted }
         if remote == .mute { audioGeneration += 1 }
         send(Command(tv: tv.id, remote: remote, arguments: remote.command, ack: remote.acknowledgment))
+    }
+
+    /// Whether the remote's TV takes `remote` at all. An AirPlay TV takes only play/pause,
+    /// and power as "Stop" (the cast it is playing); no volume, mute or home over AirPlay.
+    /// A Roku showing an AirPlay cast keeps the whole remote (ECP still works).
+    func available(_ remote: Remote) -> Bool {
+        guard let tv, tv.isAirPlay else { return true }
+        switch remote {
+        case .play: return true
+        case .power: return nowPlaying?.session.tv == tv.id && nowPlaying?.starting == false
+        case .mute, .volumeDown, .volumeUp, .home: return false
+        }
+    }
+
+    /// The power button on an AirPlay TV: stops the cast at once (nothing to confirm;
+    /// the TV itself stays on).
+    private func stopCast() {
+        guard let tv, tv.isAirPlay, !starting, available(.power) else { return }
+        powerArmed = nil
+        send(Command(tv: tv.id, remote: .power, arguments: ["off"], ack: "Stopped on \(tv.name)"))
     }
 
     /// One volume step. The level shown moves at once; steps pressed while one is out
@@ -926,7 +1040,7 @@ final class PickerModel: ObservableObject {
 
     /// A click or drag on the level: the steps from where it is shown to `level`.
     func setVolume(_ level: Int) {
-        guard let tv, tv.online, !tv.needsPairing, let shown = shownAudio else { return }
+        guard let tv, tv.online, !tv.needsPairing, available(.volumeUp), let shown = shownAudio else { return }
         nudgeVolume(tv, max(0, min(100, level)) - shown.volume)
     }
 
@@ -942,10 +1056,10 @@ final class PickerModel: ObservableObject {
         (inFlight.map { $0.tv == tv && $0.adjusts } ?? false) || queue.contains { $0.tv == tv && $0.adjusts }
     }
 
-    /// Reads the remote's TV's level (a Roku says; a Fire TV doesn't). Skipped while
-    /// presses are on their way: their own answers carry it.
+    /// Reads the remote's TV's level (a Roku says; a Fire TV or AirPlay TV doesn't).
+    /// Skipped while presses are on their way: their own answers carry it.
     func refreshAudio() {
-        guard visible, let tv, tv.online, !tv.isFireTV, !adjusting(tv.id) else { return }
+        guard visible, let tv, tv.online, tv.isRoku, !adjusting(tv.id) else { return }
         let generation = audioGeneration, id = tv.id
         backend.audio(tv: tv) { [weak self] audio in
             guard let self, let audio, self.audioGeneration == generation, !self.adjusting(id) else { return }
@@ -977,6 +1091,7 @@ final class PickerModel: ObservableObject {
 
     func requestPowerOff() {
         guard let tv, tv.online, !tv.isOff, !starting else { return }
+        if tv.isAirPlay { return stopCast() }
         armGeneration += 1
         if powerArmed == tv.id {
             powerArmed = nil
@@ -1036,7 +1151,10 @@ final class PickerModel: ObservableObject {
                 switch command.arguments {
                 case ["on"]: self.markTV(command.tv, power: "PowerOn")
                 case ["off"]:
-                    self.markTV(command.tv, power: "DisplayOff")
+                    // An AirPlay TV only stopped its cast; its power is still unknown.
+                    if self.tvs.first(where: { $0.id == command.tv })?.isAirPlay != true {
+                        self.markTV(command.tv, power: "DisplayOff")
+                    }
                     // Off is the end of the session; the card shows the TVs again.
                     if self.nowPlaying?.session.tv == command.tv, !self.starting { self.endSession() }
                 default: break

@@ -1,0 +1,7 @@
+# AirPlay helper for `tv` (~/.config/tv/airplay/airplay.py), installed into
+# ~/.local/share/tv/airplay-venv by .chezmoiscripts/run_onchange_after_tv-airplay-venv.sh.tmpl
+# (or by hand: tv airplay setup).
+# pyatv 0.18.0 is the version the video v2 cast flow was built and tested against.
+pyatv==0.18.0
+# srptools 2.x changed SRPClientSession's signature and breaks pyatv's AirPlay pairing.
+srptools==1.0.1

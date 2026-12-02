@@ -15,9 +15,12 @@
 //            [--appearance light|dark]
 //                         draw the card offscreen to a PNG; no window is shown.
 //                         S: ready (default), loading, empty, error, armed, starting,
-//                         installing, started, ack, cached (with --session).
-//                         NAME: fixtures/session-NAME.json (playing, paused, ended,
-//                         unreachable)
+//                         installing, started, fallback, ack, volume, volume-moving,
+//                         muted, group, expanded, pairing[-typing|-bad|-asking|-failed|
+//                         -checking|-airplay], cached and switched (with --session).
+//                         NAME: <DIR>/session-NAME.json (playing, paused, ended,
+//                         unreachable, unverified; fixtures/airplay: airplay,
+//                         airplay-tv, app)
 //
 // Tracing (show/hide/signals, and whether the window really got the keys) goes to
 // ~/.local/state/tv/picker.log when TV_PICKER_TRACE=1 is set or the file

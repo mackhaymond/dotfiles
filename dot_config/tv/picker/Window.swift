@@ -329,6 +329,7 @@ final class PickerController: NSObject, NSWindowDelegate {
                 case "l": model.advance()
                 case "r": model.retry()
                 case "p": if once { model.press(.power) }
+                case "a": if once { model.pairAirPlay() }  // A Roku's AirPlay, not yet paired.
                 case "1", "2", "3", "4", "5", "6", "7", "8", "9": model.pick(Int(characters)!)
                 default: break
                 }
@@ -437,6 +438,7 @@ final class NetworkWatch {
 private var appDelegate: NSApplicationDelegate?
 private var toggleSignal: DispatchSourceSignal?
 private var networkWatch: NetworkWatch?
+private var sleepWatcher: SleepWatcher?
 
 /// A second copy toggles the running one and leaves; a second resident copy just leaves.
 func handOffToRunningCopy(resident: Bool) {
@@ -486,6 +488,12 @@ func runPicker(backend: Backend, resident: Bool) -> Never {
         model?.networkChanged()
     }
     networkWatch = watch
+
+    // The Mac going to sleep would end an AirPlay cast on a Roku: hand it to the Roku
+    // app first. Only here, in the running app (never --render, --bench-show or tests).
+    let sleeper = SleepWatcher(model: model)
+    sleeper.start()
+    sleepWatcher = sleeper
 
     app.run()
     exit(70)

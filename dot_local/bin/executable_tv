@@ -19,8 +19,20 @@
   tv discover [--timeout S]   look for TVs (SSDP); mostly for --json
   tv session [--cached]   what this network's last launch is still playing (--cached: no TV I/O)
   tv picker               open the TV Picker window (hyper+y): pick a TV → Bloomberg live + remote
-  tv pair [--pin N | --adb]   Fire TV: show a PIN on the TV / enter it / turn on ADB status
+  tv pair [--pin N | --adb]   Fire TV or AirPlay TV (or a Roku's AirPlay): show a PIN on the
+                          TV / enter it; Fire TV: turn on ADB status
   tv firetv [on|off]      Fire TV support: off by default (Rokus only, no mDNS); `on` opts in
+  tv handoff              an AirPlay session on a Roku → switch it to the Roku's Bloomberg app
+                          now (the TV Picker runs it when the Mac is about to sleep)
+  tv airplay [setup]      AirPlay support: is it installed + paired TVs / build its venv
+
+AirPlay (when ~/.local/share/tv/airplay-venv exists: `tv airplay setup`, or chezmoi apply):
+TVs that take AirPlay video are listed too (ids ap-<deviceid>; Macs, iPhones and speakers
+aren't), and `tv b` casts Bloomberg's live stream to them (the TV fetches it; pair once with
+`tv pair --tv X`). A Roku that also takes AirPlay casts first once its AirPlay is paired
+(`tv pair --tv <roku>`) and falls back to the Bloomberg app if the cast doesn't start or
+drops. Over AirPlay only Bloomberg, play/pause and off (= stop the cast) work. The cast is
+held by a background helper (~/.config/tv/airplay/airplay.py) that keeps the Mac awake.
 
 Fire TV support is dormant until `tv firetv on` (or env TV_FIRETV=1). Then Fire TVs
 (found by mDNS _amzn-wplay._tcp, ids firetv:<id>) are driven through the Fire TV
@@ -45,8 +57,10 @@ so every request goes to an IP.
 Env: TV_HOST (IP: use that TV, skip discovery), TV_STATE (alternate state file),
 TV_FIRETV=1 / TV_NO_FIRETV=1 (Fire TV support on / off regardless of `tv firetv`),
 TV_FIRETV_BBTV_KEYS (JSON list: try another Fire TV Bloomberg key recipe), TV_BBTV_WAIT
-(settle seconds), TV_ADB (adb binary); for tests: TV_DNSSD, TV_FIRETV_PORT,
-TV_FIRETV_DIAL_PORT, TV_ADB_PORT, TV_ADB_WAIT, TV_FIRETV_WAKE_WAIT.
+(settle seconds), TV_ADB (adb binary), TV_NO_AIRPLAY=1 (AirPlay off); for tests: TV_DNSSD,
+TV_FIRETV_PORT, TV_FIRETV_DIAL_PORT, TV_ADB_PORT, TV_ADB_WAIT, TV_FIRETV_WAKE_WAIT,
+TV_AIRPLAY_VENV / TV_AIRPLAY_PYTHON / TV_AIRPLAY_HELPER / TV_AIRPLAY_BASE_PYTHON,
+TV_AIRPLAY_URL, TV_AIRPLAY_SCAN / TV_AIRPLAY_WAIT / TV_AIRPLAY_START / TV_AIRPLAY_PAIR_WAIT.
 """
 import fcntl
 import http.client as httpclient
@@ -58,6 +72,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -281,7 +296,8 @@ def discover(timeout=DISCOVER_TIMEOUT, want=None, extra=(), fire=None):
     """{serial: tv} for every Roku that answers: SSDP plus `extra` hosts probed directly
     (cached addresses, TV_HOST), all device-infos fetched in parallel as answers arrive.
     With Fire TV support on (firetv_enabled), Fire TVs too: an mDNS browse running alongside
-    SSDP plus `fire` ({id: cached entry}) probed directly."""
+    SSDP plus `fire` ({id: cached entry}) probed directly. With AirPlay support installed
+    (airplay_ready), an AirPlay mDNS scan runs alongside too (2–3 s, see merge_airplay)."""
     pool = ThreadPoolExecutor(max_workers=8)
     futures = {}
 
@@ -291,6 +307,9 @@ def discover(timeout=DISCOVER_TIMEOUT, want=None, extra=(), fire=None):
 
     fire_stop = threading.Event()
     fire_future = pool.submit(firetv_discover, timeout, fire or {}, fire_stop) if firetv_enabled() else None
+    airplay_stop_scan = threading.Event()
+    airplay_future = (pool.submit(airplay_scan, airplay_scan_timeout(timeout), airplay_stop_scan)
+                      if airplay_ready() else None)
     for host in extra:
         if host:
             fetch(host)
@@ -305,6 +324,10 @@ def discover(timeout=DISCOVER_TIMEOUT, want=None, extra=(), fire=None):
             fire_stop.set()
         for tv in fire_future.result():
             tvs.setdefault(tv["id"], tv)
+    if airplay_future:
+        if want and want in tvs:  # Same: don't wait out the AirPlay scan.
+            airplay_stop_scan.set()
+        merge_airplay(tvs, airplay_future.result())
     pool.shutdown(wait=False)
     return tvs
 
@@ -1022,6 +1045,528 @@ def pair(ctx, args):
     return None
 
 
+# ---------------------------------------------------------------- AirPlay
+# AirPlay video: Bloomberg's public HLS stream (AIRPLAY_URL) handed to the TV, which fetches
+# it itself (nothing renders on the Mac). The protocol work is in AIRPLAY_HELPER (airplay.py,
+# see its docstring), run with the venv's Python (pyatv); without the venv (`tv airplay
+# setup`) everything AirPlay is silently absent and tv behaves as it always has.
+# A receiver's key is its deviceid as lowercase hex (10:21:23:9B:80:55 -> 1021239b8055).
+# - Pure AirPlay TVs (LG, Samsung, Apple TV...) are TVs with id ap-<key>, cached per network
+#   like the others (kind "airplay"); casting to them needs a PIN pairing first.
+# - A Roku that also takes AirPlay (same IP in one discovery run) remembers its key in
+#   state["tvs"][serial]["airplay"]; once paired, `tv b` casts first (instant, no app
+#   loading) and falls back to the Bloomberg app (cast fails, drops, or `tv handoff`).
+# Files in AIRPLAY_DIR (0700): <key>.cred (0600, the pairing), <key>.cast.json (the cast
+# daemon's state), <key>.pair.json / .pin (a pairing in progress), *.log.
+AIRPLAY_PREFIX = "ap-"
+AIRPLAY_PLUGIN = "586995"  # A Roku's AirPlay player: ECP media-player plugin / active app id.
+AIRPLAY_URL = os.environ.get("TV_AIRPLAY_URL") or "https://www.bloomberg.com/media-manifest/streams/phoenix-us.m3u8"
+AIRPLAY_VENV = Path(os.environ.get("TV_AIRPLAY_VENV") or HOME / ".local/share/tv/airplay-venv")
+AIRPLAY_PYTHON = Path(os.environ.get("TV_AIRPLAY_PYTHON") or AIRPLAY_VENV / "bin/python")
+AIRPLAY_HELPER = Path(os.environ.get("TV_AIRPLAY_HELPER") or HOME / ".config/tv/airplay/airplay.py")
+AIRPLAY_DIR = STATE_FILE.parent / "airplay"
+BASE_PYTHON = os.environ.get("TV_AIRPLAY_BASE_PYTHON") or "/opt/homebrew/bin/python3"
+AIRPLAY_WAIT = env_number("TV_AIRPLAY_WAIT", 12)  # Roku: s for ECP to show the AirPlay player playing
+AIRPLAY_START = env_number("TV_AIRPLAY_START", 20)  # Pure AirPlay: s for the daemon to report playing
+AIRPLAY_PAIR_WAIT = env_number("TV_AIRPLAY_PAIR_WAIT", 15)  # s for the PIN to show / the PIN to be checked
+NOT_TVS = ("Mac", "iMac", "iPhone", "iPad", "iPod", "AudioAccessory")  # Model prefixes that aren't TVs.
+LIVE_CAST = ("starting", "playing", "paused")
+
+
+class AirPlayFailed(Exception):
+    """A cast that didn't come up (message = why); tv falls back or reports it."""
+
+
+def airplay_ready():
+    """AirPlay support is installed: the venv's Python and the helper exist. TV_NO_AIRPLAY=1
+    turns it off."""
+    if os.environ.get("TV_NO_AIRPLAY"):
+        return False
+    return AIRPLAY_PYTHON.exists() and AIRPLAY_HELPER.exists()
+
+
+def is_airplay(serial):
+    return bool(serial) and serial.startswith(AIRPLAY_PREFIX)
+
+
+def airplay_dir():
+    AIRPLAY_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(AIRPLAY_DIR, 0o700)
+    return AIRPLAY_DIR
+
+
+def airplay_file(key, suffix):
+    return AIRPLAY_DIR / f"{key}.{suffix}"
+
+
+def airplay_paired(key):
+    return bool(key) and airplay_file(key, "cred").exists()
+
+
+def helper_argv(*args):
+    return [str(AIRPLAY_PYTHON), str(AIRPLAY_HELPER), "--dir", str(AIRPLAY_DIR), *args]
+
+
+def read_json(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_private(path, text):
+    """Write text to path atomically, 0600 from the start."""
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.write(text)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def private_log(path):
+    """A fresh 0600 log file, open for writing (a helper's stdout/stderr)."""
+    path.unlink(missing_ok=True)
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w")
+
+
+def airplay_alive(pid, role="cast"):
+    """pid is a live (not zombie) airplay.py <role> process."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    out = command("/bin/ps", "-o", "stat=,command=", "-p", str(pid)).strip()
+    if not out or out.startswith("Z"):
+        return False
+    return "airplay.py" in out and f" {role} " in out + " "
+
+
+def airplay_scan_timeout(timeout):
+    """The AirPlay mDNS scan's budget next to an SSDP run of `timeout` s: 2–3 s."""
+    return env_number("TV_AIRPLAY_SCAN", min(3.0, max(2.0, timeout)))
+
+
+def airplay_scan(timeout, stop=None):
+    """[target] from `airplay.py scan` (see there); [] on any failure. Cut off at timeout +
+    1.5 s, or when `stop` is set (discovery already found what it came for)."""
+    try:
+        process = subprocess.Popen(helper_argv("scan", "--timeout", f"{timeout:g}"), stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        return []
+    deadline = time.monotonic() + timeout + 1.5
+    try:
+        while process.poll() is None:
+            if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
+                return []
+            if stop is not None:
+                stop.wait(0.05)
+            else:
+                time.sleep(0.05)
+        data = json.loads(process.stdout.read() or b"[]")
+    except (OSError, ValueError):
+        return []
+    finally:
+        finish(process)
+    if not isinstance(data, list):
+        return []
+    return [t for t in data if isinstance(t, dict) and t.get("key") and t.get("host")]
+
+
+def is_tv_target(target):
+    """A TV worth listing: takes video (v1 bit 0 or v2 bit 49) and isn't a Mac, iPhone,
+    iPad or HomePod (Apple TVs stay: they're TV boxes)."""
+    if (target.get("model") or "").startswith(NOT_TVS):
+        return False
+    return bool(target.get("video_v1") or target.get("video_v2"))
+
+
+def airplay_tv(target):
+    key = target["key"]
+    return {"id": AIRPLAY_PREFIX + key, "host": target["host"], "name": target.get("name"),
+            "model": target.get("model") or "AirPlay", "power": None, "kind": "airplay", "key": key,
+            "needs_pairing": bool(target.get("needs_pairing", True))}
+
+
+def is_roku_target(target):
+    """The AirPlay receiver is a Roku (TXT manufacturer / integrator)."""
+    return "roku" in f"{target.get('manufacturer') or ''} {target.get('integrator') or ''}".lower()
+
+
+def merge_airplay(tvs, targets):
+    """Fold an AirPlay scan into discover()'s {serial: tv}: a Roku at a target's IP learns
+    its AirPlay key (kept in state, so it survives a scan that misses it, and any cached
+    ap-<key> entry for it is dropped); a target at a Fire TV's IP is dropped; so is a Roku's
+    AirPlay side (TXT says Roku, or a known Roku's key) when its ECP didn't answer this run
+    — it must never turn into a second, AirPlay-only TV. Every other TV target becomes an
+    ap-<key> entry."""
+    by_host = {tv["host"]: serial for serial, tv in tvs.items()}
+    state = load_state()
+    confs = state["tvs"]
+    roku_keys = {conf.get("airplay") for conf in confs.values() if isinstance(conf, dict)} - {None}
+    links = {}
+    for target in targets:
+        if not is_tv_target(target):
+            continue
+        serial = by_host.get(target["host"])
+        if serial:
+            if not is_fire(serial) and not is_airplay(serial):
+                links[serial] = target["key"]
+            continue
+        if target["key"] in roku_keys or is_roku_target(target):
+            continue
+        tv = airplay_tv(target)
+        tvs.setdefault(tv["id"], tv)
+    for key in links.values():
+        tvs.pop(AIRPLAY_PREFIX + key, None)
+    changed = {s: k for s, k in links.items() if (confs.get(s) or {}).get("airplay") != k}
+    stale = {AIRPLAY_PREFIX + k for k in set(links.values()) | roku_keys
+             if any(AIRPLAY_PREFIX + k in entry.get("tvs", {}) for entry in state["networks"].values())}
+    if changed or stale:
+        def change(state):
+            for serial, key in changed.items():
+                state["tvs"].setdefault(serial, {})["airplay"] = key
+            for entry in state["networks"].values():
+                for serial in stale:
+                    entry.get("tvs", {}).pop(serial, None)
+                if entry.get("last_tv") in stale:
+                    entry["last_tv"] = None
+        try:
+            update_state(change)
+        except OSError:
+            pass
+    return tvs
+
+
+def roku_airplay(serial):
+    """The AirPlay key of a Roku that takes AirPlay (None without AirPlay support)."""
+    if not airplay_ready() or not serial or is_fire(serial) or is_airplay(serial):
+        return None
+    return (load_state()["tvs"].get(serial) or {}).get("airplay")
+
+
+def airplay_cached_tv(serial, entry):
+    """A cached AirPlay TV as a TV dict, without network I/O: the cast daemon itself checks
+    (by mDNS, by its deviceid) that the device at that address still is this TV."""
+    if not entry.get("host"):
+        return None
+    return {"id": serial, "host": entry["host"], "name": entry.get("name"), "model": entry.get("model"),
+            "power": None, "kind": "airplay", "key": entry.get("key") or serial[len(AIRPLAY_PREFIX):],
+            "needs_pairing": entry.get("needs_pairing", True)}
+
+
+def cast_state(key):
+    return read_json(airplay_file(key, "cast.json")) if key else {}
+
+
+def airplay_running(key):
+    """pid of a live cast daemon for key (state starting/playing/paused), else None."""
+    data = cast_state(key)
+    pid = data.get("pid")
+    return pid if data.get("state") in LIVE_CAST and airplay_alive(pid) else None
+
+
+def airplay_signal(key, sig, pid=None):
+    """Send sig to key's cast daemon (if it's alive). True when sent."""
+    pid = pid or cast_state(key).get("pid")
+    if not airplay_alive(pid):
+        return False
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def airplay_stop(key, pid=None, wait=2.0):
+    """Stop key's cast daemon: SIGTERM (it closes the session, no fallback), SIGKILL after
+    `wait` s. True if one was running."""
+    if not key:
+        return False
+    pid = pid or cast_state(key).get("pid")
+    if not airplay_signal(key, signal.SIGTERM, pid):
+        return False
+    deadline = time.monotonic() + wait
+    while airplay_alive(pid):
+        if time.monotonic() >= deadline:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            break
+        time.sleep(0.05)
+    return True
+
+
+def cast_start(key, host, tv_id, serial=None):
+    """Start the cast daemon for receiver key at host, detached (it outlives tv), after
+    stopping the one already casting to this TV. Its Popen; cast.json is written at once
+    ("starting") so a `tv off` from now on finds and stops it. With serial (a Roku), the
+    daemon falls back to the Roku app itself if the session drops later."""
+    airplay_stop(key)
+    airplay_dir()
+    state_file = airplay_file(key, "cast.json")
+    state_file.unlink(missing_ok=True)
+    argv = helper_argv("cast", host, key, AIRPLAY_URL, "--tv", tv_id)
+    if serial:
+        argv += ["--serial", serial, "--stop-file", str(stop_file(serial)),
+                 "--tv-cmd", json.dumps([sys.executable, os.path.abspath(__file__)])]
+    with private_log(airplay_file(key, "cast.log")) as log:
+        try:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        except OSError as error:
+            raise AirPlayFailed(f"couldn't start the AirPlay helper ({error})")
+    started = {"pid": process.pid, "tv": tv_id, "key": key, "host": host, "started": int(time.time()),
+               "state": "starting"}
+    try:  # Only if the daemon hasn't written its own yet.
+        fd = os.open(state_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as output:
+            json.dump(started, output)
+    except OSError:
+        pass
+    return process
+
+
+def cast_watch(key, process):
+    """A check for wait_for: raises AirPlayFailed once the daemon gave up or died; else
+    the daemon's state."""
+    if process.poll() is not None:
+        data = cast_state(key)
+        raise AirPlayFailed(data.get("error") if data.get("pid") == process.pid and data.get("error")
+                            else f"the AirPlay helper exited ({process.returncode})")
+    data = cast_state(key)
+    if data.get("pid") == process.pid and data.get("state") in ("failed", "ended"):
+        raise AirPlayFailed(data.get("error") or "the cast ended")
+    return data if data.get("pid") == process.pid else {}
+
+
+def roku_cast(ctx, key):
+    """Bloomberg on a Roku over AirPlay: start the daemon, then wait (AIRPLAY_WAIT s) for ECP
+    to show the AirPlay player (plugin 586995) playing AND our daemon to report "playing"
+    (586995 alone could be another device's AirPlay). Extra launch fields; raises
+    AirPlayFailed (daemon stopped) when it doesn't come up. A `tv off` meanwhile stops it."""
+    tv = ctx.tv
+    host = tv["host"]
+    pid = airplay_running(key)
+    if pid and cast_state(key).get("state") == "playing":
+        plugin, state, _ = player(host)
+        if plugin == AIRPLAY_PLUGIN and state == "play":
+            return {"live": True, "already": True, "via": "airplay", "cast_pid": pid, "key": key}
+    hud(f"AirPlay → {tv['name']}…", seconds=10)
+    process = cast_start(key, host, tv["id"], serial=tv["id"])
+
+    def playing():
+        if cast_watch(key, process).get("state") != "playing":
+            return False
+        plugin, state, _ = player(host)
+        return plugin == AIRPLAY_PLUGIN and state == "play"
+    try:
+        if wait_for(playing, AIRPLAY_WAIT):
+            return {"live": True, "via": "airplay", "cast_pid": process.pid, "key": key}
+        error = f"the TV didn't start playing the AirPlay stream within {AIRPLAY_WAIT:g} s"
+    except AirPlayFailed as caught:
+        error = str(caught)
+    except BaseException:  # Stopped (tv off) or interrupted: leave nothing casting.
+        airplay_stop(key, process.pid)
+        raise
+    airplay_stop(key, process.pid)
+    raise AirPlayFailed(error)
+
+
+def airplay_launch(ctx, target):
+    """A preset on a pure AirPlay TV: cast it. "live" is unverifiable (null): success is the
+    daemon reporting "playing" (queue commands all 200, then no error for 3 s)."""
+    tv = ctx.tv
+    label = tv["name"] or tv["id"]
+    if target != "preset:bbtv":
+        raise TVError(f"{label} only plays Bloomberg over AirPlay", code="unsupported")
+    key = tv["key"]
+    if not airplay_paired(key) and tv.get("needs_pairing", True):
+        raise TVError(f"Pair {label} first: tv pair --tv {tv['id']}", code="pair_required")
+    pid = airplay_running(key)
+    if pid and cast_state(key).get("state") == "playing":  # Paused / starting: start it over.
+        return {"live": None, "already": True, "via": "airplay", "cast_pid": pid, "key": key}
+    try:
+        process = cast_start(key, tv["host"], tv["id"])
+    except AirPlayFailed as error:
+        raise TVError(f"AirPlay to {label} failed: {error}", code="cast_failed")
+    try:
+        if wait_for(lambda: cast_watch(key, process).get("state") in ("playing", "paused"), AIRPLAY_START):
+            return {"live": None, "via": "airplay", "cast_pid": process.pid, "key": key}
+        error, code = f"no answer within {AIRPLAY_START:g} s", "cast_failed"
+    except AirPlayFailed as caught:
+        data = cast_state(key)
+        error = str(caught)
+        code = "pair_required" if data.get("code") == "pair_required" else "cast_failed"
+    except BaseException:
+        airplay_stop(key, process.pid)
+        raise
+    airplay_stop(key, process.pid)
+    if code == "pair_required":
+        raise TVError(f"Pair {label} again (it no longer accepts this Mac): tv pair --tv {tv['id']}", code=code)
+    raise TVError(f"AirPlay to {label} failed: {error}", code=code)
+
+
+def airplay_keys(ctx, names):
+    """Remote keys on a pure AirPlay TV: only play/pause (through the cast daemon) and off
+    (stop the cast); volume and the rest are code "unsupported"."""
+    tv = ctx.tv
+    label = tv["name"] or tv["id"]
+    for name in names:
+        low = name.lower()
+        if low in ("play", "pause"):
+            pid = airplay_running(tv["key"])
+            if not pid:
+                fail(f"nothing is playing over AirPlay on {label}")
+            paused = cast_state(tv["key"]).get("state") == "paused"
+            airplay_signal(tv["key"], signal.SIGUSR2 if paused else signal.SIGUSR1, pid)
+        elif low == "poweroff":
+            airplay_stop(tv["key"])
+        elif low.startswith("volume"):
+            raise TVError(f"Volume isn't available over AirPlay on {label}", code="unsupported")
+        else:
+            raise TVError(f"{name} isn't available over AirPlay on {label}", code="unsupported")
+
+
+def airplay_status(tv):
+    data = cast_state(tv["key"])
+    alive = data.get("state") in LIVE_CAST and airplay_alive(data.get("pid"))
+    state = {"playing": "play", "paused": "pause", "starting": "buffer"}.get(data.get("state")) if alive else None
+    return {"tv": tv["id"], "name": tv["name"], "app": {"id": None, "name": "AirPlay"} if alive else None,
+            "power": None, "state": state, "live": None}
+
+
+def airplay_pair(ctx, tv, key, args):
+    """tv pair / tv pair --pin N for an AirPlay TV (or a Roku's AirPlay): the same two steps
+    as a Fire TV. `pair` starts a detached helper that asks the TV for a PIN and waits for
+    it (120 s); `pair --pin N` hands it over and waits for the verdict."""
+    if args[:1] and args[0].startswith("--pin="):
+        args = ["--pin", args[0][6:]] + args[1:]
+    if args not in ([],) and not (len(args) == 2 and args[0] == "--pin"):
+        fail("usage: tv pair [--pin N] [--tv X]")
+    label = tv["name"] or tv["id"]
+    airplay_dir()
+    status_file, pin_file = airplay_file(key, "pair.json"), airplay_file(key, "pin")
+    if not args:
+        old = read_json(status_file).get("pid")
+        if airplay_alive(old, "pair-start"):
+            try:
+                os.kill(old, signal.SIGTERM)
+            except OSError:
+                pass
+        status_file.unlink(missing_ok=True)
+        pin_file.unlink(missing_ok=True)
+        with private_log(airplay_file(key, "pair.log")) as log:
+            try:
+                process = subprocess.Popen(helper_argv("pair-start", tv["host"], key), stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as error:
+                fail(f"couldn't start the AirPlay helper ({error})")
+        deadline = time.monotonic() + AIRPLAY_PAIR_WAIT
+        while True:
+            data = read_json(status_file)
+            if data.get("pid") == process.pid and data.get("state") == "waiting":
+                break
+            if data.get("pid") == process.pid and data.get("state") in ("failed", "expired"):
+                raise TVError(f"{label} didn't start AirPlay pairing: {data.get('error')}",
+                              code="unreachable" if data.get("code") == "unreachable" else None)
+            if process.poll() is not None or time.monotonic() >= deadline:
+                finish(process)
+                fail(f"{label} didn't show an AirPlay PIN — is it on?")
+            time.sleep(0.1)
+        if ctx.json:
+            return {"ok": True, "tv": tv["id"], "pin_shown": True}
+        print(f"A PIN is on {label} now: tv pair --pin <PIN> --tv {tv['id']}")
+        return None
+    pin = args[1].strip()
+    data = read_json(status_file)
+    expired = TVError(f"no AirPlay pairing in progress with {label} (the PIN expired) — ask for a new PIN: "
+                      f"tv pair --tv {tv['id']}", code="pair_expired")
+    if data.get("state") != "waiting" or not airplay_alive(data.get("pid"), "pair-start"):
+        raise expired
+    pid = data["pid"]
+    write_private(pin_file, pin + "\n")
+    deadline = time.monotonic() + AIRPLAY_PAIR_WAIT + 10
+    while True:
+        data = read_json(status_file)
+        if data.get("pid") == pid and data.get("state") == "paired":
+            break
+        if data.get("pid") == pid and data.get("state") in ("failed", "expired"):
+            if data.get("code") == "bad_pin":
+                raise TVError(f"wrong PIN for {label} — run `tv pair --tv {tv['id']}` for a new one", code="bad_pin")
+            raise expired
+        if not airplay_alive(pid, "pair-start") and read_json(status_file).get("state") != "paired":
+            raise expired
+        if time.monotonic() >= deadline:
+            raise expired
+        time.sleep(0.1)
+    pin_file.unlink(missing_ok=True)
+    ctx.did()
+    if ctx.json:
+        return {"ok": True, "tv": tv["id"], "paired": True}
+    print(f"paired with {label} (AirPlay)")
+    return None
+
+
+def airplay_names():
+    """{key: name} of every AirPlay receiver tv knows (pure AirPlay TVs and Rokus)."""
+    state = load_state()
+    names = {}
+    for entry in state["networks"].values():
+        for serial, tv in entry.get("tvs", {}).items():
+            if is_airplay(serial):
+                names.setdefault(tv.get("key") or serial[len(AIRPLAY_PREFIX):], tv.get("name"))
+            elif (state["tvs"].get(serial) or {}).get("airplay"):
+                names.setdefault(state["tvs"][serial]["airplay"], tv.get("name"))
+    return names
+
+
+def airplay_info():
+    names = airplay_names()
+    keys = sorted(p.name[:-5] for p in AIRPLAY_DIR.glob("*.cred")) if AIRPLAY_DIR.is_dir() else []
+    return {"ok": True, "ready": airplay_ready(), "venv": str(AIRPLAY_VENV), "helper": str(AIRPLAY_HELPER),
+            "paired": [{"key": key, "name": names.get(key)} for key in keys]}
+
+
+def airplay_setup(as_json):
+    """Build (or update) the AirPlay venv from requirements.txt next to the helper — what
+    chezmoi's run_onchange_after_tv-airplay-venv script does on apply."""
+    requirements = AIRPLAY_HELPER.with_name("requirements.txt")
+    if not requirements.exists():
+        fail(f"missing {requirements} (chezmoi apply installs it)")
+    quiet = subprocess.DEVNULL if as_json else None
+    works = lambda: subprocess.run([str(AIRPLAY_PYTHON), "-c", "import sys"], stdout=quiet, stderr=quiet,
+                                   stdin=subprocess.DEVNULL).returncode == 0
+    try:
+        if not AIRPLAY_PYTHON.exists() or not works():
+            if not as_json:
+                print(f"creating {AIRPLAY_VENV} with {BASE_PYTHON}")
+            if subprocess.run([BASE_PYTHON, "-m", "venv", "--clear", str(AIRPLAY_VENV)], stdout=quiet, stderr=quiet,
+                              stdin=subprocess.DEVNULL).returncode != 0:
+                fail(f"couldn't create {AIRPLAY_VENV} with {BASE_PYTHON}")
+        if not as_json:
+            print(f"installing {requirements}")
+        if subprocess.run([str(AIRPLAY_PYTHON), "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                           "-r", str(requirements)], stdout=quiet, stderr=quiet,
+                          stdin=subprocess.DEVNULL).returncode != 0:
+            fail("pip install failed (run without --json to see why)")
+        if subprocess.run([str(AIRPLAY_PYTHON), "-c", "import pyatv"], stdout=quiet, stderr=quiet,
+                          stdin=subprocess.DEVNULL).returncode != 0:
+            fail("the venv can't import pyatv")
+    except OSError as error:
+        fail(f"AirPlay setup failed: {error}")
+    airplay_dir()
+
+
 # ---------------------------------------------------------------- network key
 
 def command(*args, timeout=3):
@@ -1120,6 +1665,9 @@ def remember(net, tvs, last=None, app=None, session=False):
                                       "seen": int(time.time())}
             if is_fire(tv["id"]):
                 entry["tvs"][tv["id"]].update(kind="firetv", instance=tv.get("instance"))
+            elif is_airplay(tv["id"]):
+                entry["tvs"][tv["id"]].update(kind="airplay", key=tv.get("key"),
+                                              needs_pairing=tv.get("needs_pairing", True))
         if last:
             entry["last_tv"] = last
         if last and app:
@@ -1218,16 +1766,26 @@ class Context:
         entry = network_state(load_state(), self.net)
         if not firetv_enabled():  # Dormant: cached Fire TVs don't exist.
             entry["tvs"] = {s: tv for s, tv in entry["tvs"].items() if not is_fire(s)}
+        if not airplay_ready():  # No AirPlay support installed: nor do AirPlay TVs.
+            entry["tvs"] = {s: tv for s, tv in entry["tvs"].items() if not is_airplay(s)}
         return entry
 
     @staticmethod
     def probe_cached(serial, entry):
         """The cached TV `serial` if it still answers at its cached address, else None. A Fire
-        TV is looked up by its identity (mDNS), never trusted by address: see fire_locate."""
+        TV is looked up by its identity (mDNS), never trusted by address: see fire_locate.
+        An AirPlay TV is taken from the cache as is (airplay_cached_tv)."""
         if is_fire(serial):
             return fire_locate(serial, entry)
+        if is_airplay(serial):
+            return airplay_cached_tv(serial, entry)
         tv = probe(entry.get("host"))
         return tv if tv and tv["id"] == serial else None
+
+    def airplay_at(self, ip):
+        """The cached AirPlay TV last seen at this IP (--tv <ip>)."""
+        hits = [s for s, tv in self.cached()["tvs"].items() if is_airplay(s) and tv.get("host") == ip]
+        return airplay_cached_tv(hits[0], self.cached()["tvs"][hits[0]]) if len(hits) == 1 else None
 
     def fire_at(self, ip):
         """The cached Fire TV last seen at this IP (--tv <ip>), if mDNS still finds it there."""
@@ -1251,10 +1809,11 @@ class Context:
             return probe(env, timeout=3) or fail(f"no Roku TV answering at TV_HOST={env}")
         if self.spec and is_ip(self.spec):
             return (probe(self.spec, timeout=3) or (firetv_enabled() and self.fire_at(self.spec))
+                    or (airplay_ready() and self.airplay_at(self.spec))
                     or fail(f"no Roku TV answering at {self.spec}"))
         entry = self.cached()
         cached = entry["tvs"]
-        extra = [tv.get("host") for s, tv in cached.items() if not is_fire(s)]
+        extra = [tv.get("host") for s, tv in cached.items() if not is_fire(s) and not is_airplay(s)]
         fire = {s: tv for s, tv in cached.items() if is_fire(s)}
         if self.spec:
             hits = matches(self.spec, cached)
@@ -1273,13 +1832,17 @@ class Context:
         last, last_host = entry.get("last_tv"), (cached.get(entry.get("last_tv")) or {}).get("host")
         if not last:  # Unknown network: the one TV used everywhere else, if it answers here.
             last, last_host = global_last(load_state())
-        if last and last_host and (firetv_enabled() or not is_fire(last)):
+        if (last and last_host and (firetv_enabled() or not is_fire(last))
+                and (airplay_ready() or not is_airplay(last))):
             tv = self.probe_cached(last, {**(cached.get(last) or {}), "host": last_host})
             if tv:
                 return tv
         found = discover(want=last, extra=extra, fire=fire)
         if last in found:
             return found[last]
+        # An AirPlay TV nobody paired with is never picked for you.
+        found = {s: tv for s, tv in found.items()
+                 if not (is_airplay(s) and tv.get("needs_pairing") and not airplay_paired(tv.get("key")))}
         if len(found) == 1:
             return next(iter(found.values()))
         if not found:
@@ -1319,6 +1882,8 @@ def app_id(ctx, query):
     host = ctx.host  # Resolved once, outside: "no TV matches" etc. must get through as is.
     if is_fire(ctx.tv["id"]):
         return fire_app_id(ctx, query)
+    if is_airplay(ctx.tv["id"]):
+        raise TVError(f"{ctx.tv['name'] or ctx.tv['id']} only plays Bloomberg over AirPlay (tv b)", code="unsupported")
     if alias or re.fullmatch(r"\d+", query) or query.startswith("tvinput."):
         target = alias or query
         try:
@@ -1378,6 +1943,9 @@ def ordered_apps(ctx):
     tv = ctx.resolve()
     if is_fire(tv["id"]):
         return fire_ordered_apps(ctx, tv)
+    if is_airplay(tv["id"]):  # Casting takes no app: the presets are all there is.
+        return {"tv": tv["id"], "host": tv["host"], "default_app": "preset:bbtv",
+                "apps": [{"id": "preset:bbtv", "name": PRESETS["bbtv"]["name"], "kind": "preset"}]}
     apps = app_list(tv["host"])
     by_id = {i: {"id": i, "name": n, "kind": k} for i, n, k in apps}
     presets = [f"preset:{key}" for key, preset in PRESETS.items() if preset["app"] in by_id]
@@ -1403,6 +1971,13 @@ def keys(ctx, *names):
         fire_keys(ctx, names)
         ctx.did()
         return
+    if is_airplay(ctx.tv["id"]):
+        airplay_keys(ctx, names)
+        ctx.did()
+        return
+    key = roku_airplay(ctx.tv["id"])
+    if key and any(n in ("Home", "Back", "PowerOff", "Power") or n.startswith("Input") for n in names):
+        airplay_signal(key, signal.SIGHUP)  # Leaving AirPlay on purpose: no app fallback.
     for i, name in enumerate(names):
         if i:
             time.sleep(0.12)
@@ -1419,6 +1994,8 @@ def ensure_on(ctx):
     tv = ctx.resolve()
     if is_fire(tv["id"]):
         return fire_ensure_on(ctx)
+    if is_airplay(tv["id"]):  # No power control over AirPlay (a cast wakes most TVs).
+        return
     if tv.get("power") == "PowerOn":  # Fresh: resolve() just read device-info.
         return
     post(tv["host"], "keypress/PowerOn")
@@ -1571,8 +2148,45 @@ def fire_run_since(serial, target, since):
     return None
 
 
-def launch(ctx, target, name=None):
+@contextmanager
+def leaving_airplay(key):
+    """Around an app launch on a Roku that may be casting: the cast daemon is disarmed first
+    (the app replacing the AirPlay player must not trigger its fallback), stopped after."""
+    if key:
+        airplay_signal(key, signal.SIGHUP)
+    try:
+        yield
+    finally:
+        if key:
+            airplay_stop(key)
+
+
+def roku_bloomberg(ctx, target, via):
+    """preset:bbtv on a Roku with AirPlay support installed (extra fields, all with "via"):
+    already live in the app → that; AirPlay paired and not --via app → cast (roku_cast);
+    a cast that doesn't come up → the app preset, "fallback": true."""
+    host, key = ctx.host, roku_airplay(ctx.tv["id"])
+    if playing_live(host, PRESETS[target[7:]]["app"]):
+        return {"live": True, "already": True, "via": "app"}
+    if key and via != "app" and airplay_paired(key):
+        try:
+            return roku_cast(ctx, key)
+        except AirPlayFailed as error:
+            hud(f"AirPlay didn't start ({error}) — opening the Bloomberg app…", seconds=15)
+            with leaving_airplay(key):
+                return dict(run_preset(ctx, target[7:]), via="app", fallback=True, airplay_error=str(error))
+    with leaving_airplay(key):
+        return dict(run_preset(ctx, target[7:]), via="app")
+
+
+def launch(ctx, target, name=None, via=None, fallback=False, wake=True):
+    """Launch an app or run a preset on the resolved TV and record the network's session.
+    via="app": never AirPlay (the cast daemon's fallback, handoff); fallback: the session
+    and result say the TV was switched from AirPlay to the app; wake=False (handoff): never
+    power the TV on — a TV that isn't on is an error instead."""
     extra = {}
+    power_on = ensure_on if wake else (lambda ctx: ctx.resolve().get("power") == "PowerOn" or fail(
+        f"{ctx.tv['name'] or ctx.tv['id']} isn't on"))
     if target.startswith("preset:"):
         # Held for the whole run; remote commands never take it. A second run waits, then
         # run_preset's "already live?" check makes it a no-op instead of keys into a loading app.
@@ -1587,23 +2201,40 @@ def launch(ctx, target, name=None):
             if done is not None:
                 check_stop()  # Turned off while we waited: not "already on".
                 extra = dict(done, already=True)
+            elif is_airplay(serial):
+                check_stop()
+                extra = airplay_launch(ctx, target)
+            elif target == "preset:bbtv" and not is_fire(serial) and airplay_ready():
+                power_on(ctx)
+                extra = roku_bloomberg(ctx, target, via)
             else:
-                ensure_on(ctx)
+                power_on(ctx)
                 extra = run_preset(ctx, target[7:])
                 if is_fire(serial):
                     result = {k: v for k, v in extra.items() if k != "already"}
                     set_fire_conf(serial, last_run={"preset": target, "finished": time.time(), "result": result})
     else:
-        ensure_on(ctx)
+        power_on(ctx)
         if is_fire(ctx.tv["id"]):
             fire_launch_app(ctx, target)
         else:
-            post(ctx.host, "launch/" + urllib.parse.quote(target, safe="."))
+            with leaving_airplay(roku_airplay(ctx.tv["id"])):
+                post(ctx.host, "launch/" + urllib.parse.quote(target, safe="."))
     player_app = PRESETS[target[7:]]["app"] if target.startswith("preset:") else target
     if target.startswith("preset:") and is_fire(ctx.tv["id"]):
         player_app = PRESETS[target[7:]]["firetv"]["package"]
-    ctx.did(app=target, session={"tv": ctx.tv["id"], "tv_name": ctx.tv["name"], "app": target, "app_name": name,
-                                 "player_app": player_app, "started": int(time.time())})
+    session = {"tv": ctx.tv["id"], "tv_name": ctx.tv["name"], "app": target, "app_name": name,
+               "player_app": player_app, "started": int(time.time())}
+    if fallback and extra.get("via") == "app":
+        extra["fallback"] = True
+    if extra.get("via"):
+        session["via"] = extra["via"]
+        if extra["via"] == "airplay":
+            session.update(player_app=AIRPLAY_PLUGIN, cast_pid=extra.get("cast_pid"), key=extra.get("key"))
+        if extra.get("fallback"):
+            session["fallback"] = True
+    extra.pop("key", None)
+    ctx.did(app=target, session=session)
     return {"ok": True, "tv": ctx.tv["id"], "app": target, "name": name, **extra}
 
 
@@ -1611,6 +2242,8 @@ def status(ctx):
     tv = ctx.resolve()
     if is_fire(tv["id"]):
         return fire_status(ctx)
+    if is_airplay(tv["id"]):
+        return airplay_status(tv)
     host = tv["host"]
     active = xml(get(host, "query/active-app"))
     app = active.find("app") if active is not None else None
@@ -1641,6 +2274,8 @@ def session_check(ctx):
     serial = session.get("tv")
     if is_fire(serial):
         return fire_session_check(net, session, result)
+    if is_airplay(serial):
+        return airplay_session_check(net, session, result)
     host = (network_state(load_state(), net)["tvs"].get(serial) or {}).get("host")
     tv = probe(host) if host else None
     if not tv or tv["id"] != serial:
@@ -1652,6 +2287,10 @@ def session_check(ctx):
     result.update(power=tv.get("power"), active_app=active)
     if active is None and tv.get("power") == "PowerOn":
         return dict(result, status="unreachable")
+    if session.get("via") == "airplay":
+        session, done = roku_airplay_session(net, session, result, tv, active)
+        if done is not None:
+            return done
     if tv.get("power") != "PowerOn" or active["id"] != session.get("player_app"):
         return end_session(net, session, result)
     plugin, state, live = player(tv["host"])
@@ -1669,6 +2308,95 @@ def end_session(net, session, result):
     except OSError:
         pass
     return dict(result, session=None, ended_session=session, status="ended")
+
+
+def app_session(net, session):
+    """An AirPlay session on a Roku that the Bloomberg app took over (handoff / fallback),
+    stored as the app's session (same start, "fallback": true)."""
+    new = {k: v for k, v in session.items() if k not in ("cast_pid", "key")}
+    new.update(via="app", player_app=BLOOMBERG, fallback=True)
+
+    def change(state):
+        entry = network_state(state, net)
+        if entry.get("session", {}).get("started") == session.get("started"):
+            entry["session"] = new
+    try:
+        update_state(change)
+    except OSError:
+        pass
+    return new
+
+
+def roku_airplay_session(net, session, result, tv, active):
+    """session_check of an AirPlay session on a Roku (it is on and answering): (session,
+    final result or None to go on with the app logic). The Bloomberg app active (handoff or
+    fallback happened) or the daemon starting the app fallback: it is the app's session now.
+    Kept while the cast daemon lives and the Roku shows the AirPlay player (586995)."""
+    key = session.get("key") or roku_airplay(session.get("tv"))
+    pid = session.get("cast_pid")
+    cast = cast_state(key)
+    if tv.get("power") == "PowerOn" and (active["id"] == BLOOMBERG or (cast.get("pid") == pid and cast.get("fallback"))):
+        session = app_session(net, session)
+        result["session"] = session
+        if active["id"] != BLOOMBERG:  # The fallback is still opening the app.
+            return session, dict(result, status="unverified")
+        return session, None
+    alive = cast.get("pid") == pid and airplay_alive(pid)
+    plugin, state, _ = player(tv["host"]) if tv.get("power") == "PowerOn" else (None, None, None)
+    if tv.get("power") == "PowerOn" and alive and AIRPLAY_PLUGIN in (active["id"], plugin):
+        return session, dict(result, status="paused" if state == "pause" else "playing",
+                             live=plugin == AIRPLAY_PLUGIN and state == "play")
+    if alive:
+        airplay_stop(key, pid)
+    return session, end_session(net, session, result)
+
+
+def handoff(ctx):
+    """tv handoff: this network's session is AirPlay on a Roku → switch it to the Roku app
+    now (the Mac is about to sleep and the cast would die with it). The cast daemon is
+    disarmed at once (no fallback of its own), the app preset launches (replacing the AirPlay
+    player), the daemon is stopped, the preset's keys finish. Never powers the TV on.
+    Only for a session that is really still casting: its daemon alive (cast.json pid =
+    the session's cast_pid, state starting/playing/paused) and the Roku on and showing the
+    AirPlay player. A stale one (TV turned off or switched to another app with its remote)
+    is ended instead; anything else, or a Roku that doesn't answer: a no-op."""
+    noop = {"ok": True, "noop": True}
+    net = ctx.net
+    session = current_session(net) or {}
+    serial = session.get("tv")
+    if not (airplay_ready() and session.get("via") == "airplay" and serial
+            and not is_airplay(serial) and not is_fire(serial)):
+        return noop
+    key, pid = session.get("key") or roku_airplay(serial), session.get("cast_pid")
+    cast = cast_state(key)
+    if not (cast.get("pid") == pid and cast.get("state") in LIVE_CAST and airplay_alive(pid)):
+        end_session(net, session, {})
+        return noop
+    host = (network_state(load_state(), net)["tvs"].get(serial) or {}).get("host")
+    tv = probe(host) if host else None
+    if not tv or tv["id"] != serial:
+        return noop  # Not answering: nothing we can switch.
+    showing = tv.get("power") == "PowerOn" and AIRPLAY_PLUGIN in (
+        (active_app_info(host) or {}).get("id"), player(host)[0])
+    if not showing:
+        airplay_stop(key, pid)
+        end_session(net, session, {})
+        return noop
+    airplay_signal(key, signal.SIGHUP, pid)
+    ctx.spec, ctx.tv = serial, tv
+    result = launch(ctx, "preset:bbtv", PRESETS["bbtv"]["name"], via="app", fallback=True, wake=False)
+    return {"ok": True, "tv": serial, "via": "app", "live": result.get("live")}
+
+
+def airplay_session_check(net, session, result):
+    """session_check of a pure AirPlay session: the cast daemon's own state. Alive and
+    playing/paused (or still starting) = kept; else ended. live is unknowable (null)."""
+    key = session.get("key") or session["tv"][len(AIRPLAY_PREFIX):]
+    pid = session.get("cast_pid")
+    data = cast_state(key)
+    if data.get("pid") == pid and data.get("state") in LIVE_CAST and airplay_alive(pid):
+        return dict(result, status="paused" if data["state"] == "paused" else "playing", live=None)
+    return end_session(net, session, result)
 
 
 def fire_session_check(net, session, result):
@@ -1702,7 +2430,9 @@ def session_line(data):
     if not session:
         return None
     since = time.strftime("%-H:%M", time.localtime(session.get("started") or 0))
-    extra = [w for w in ("live" if data.get("live") else None,
+    extra = [w for w in ("via AirPlay" if session.get("via") == "airplay" else None,
+                         "switched to the Roku app" if session.get("fallback") else None,
+                         "live" if data.get("live") else None,
                          data.get("status") if data.get("status") in ("paused", "unreachable", "unverified")
                          else None) if w]
     return (f"Session: {session.get('app_name') or session.get('app')} on {session.get('tv_name') or session.get('tv')}"
@@ -1714,27 +2444,43 @@ def discovery(ctx, timeout):
     entry = ctx.cached()
     cached = entry["tvs"]
     env = os.environ.get("TV_HOST")
-    found = discover(timeout, extra=[tv.get("host") for s, tv in cached.items() if not is_fire(s)] + [env],
+    found = discover(timeout, extra=[tv.get("host") for s, tv in cached.items()
+                                     if not is_fire(s) and not is_airplay(s)] + [env],
                      fire={s: tv for s, tv in cached.items() if is_fire(s)})
     remember(net, found.values())
     last = entry.get("last_tv") or global_last(load_state())[0]
     tvs = [dict(tv, online=True) for tv in found.values()]
-    tvs += [{"id": s, "name": tv.get("name"), "model": tv.get("model"), "host": tv.get("host"),
-             "power": None, "online": False} for s, tv in cached.items() if s not in found]
     confs = load_state()["tvs"]
+    roku_keys = {AIRPLAY_PREFIX + c["airplay"] for c in confs.values() if isinstance(c, dict) and c.get("airplay")}
+    tvs += [{"id": s, "name": tv.get("name"), "model": tv.get("model"), "host": tv.get("host"),
+             "power": None, "online": False, "key": tv.get("key"), "needs_pairing": tv.get("needs_pairing", True)}
+            for s, tv in cached.items() if s not in found and s not in roku_keys]  # A Roku's AirPlay isn't a TV.
+    ready = airplay_ready()
     for tv in tvs:
         tv["last_used"] = tv["id"] == last
-        fire = is_fire(tv["id"])
+        fire, airplay = is_fire(tv["id"]), is_airplay(tv["id"])
         conf = confs.get(tv["id"]) or {}
-        tv["kind"] = "firetv" if fire else "roku"
+        tv["kind"] = "firetv" if fire else "airplay" if airplay else "roku"
         tv["paired"] = bool(conf.get("token")) if fire else None
         tv["needs"] = "pair" if fire and not conf.get("token") else None
         tv["adb"] = bool(conf.get("adb")) if fire else None
+        if airplay:
+            key = tv.get("key") or tv["id"][len(AIRPLAY_PREFIX):]
+            tv["paired"] = airplay_paired(key)
+            tv["needs"] = "pair" if tv.get("needs_pairing", True) and not tv["paired"] else None
+        elif not fire and ready and conf.get("airplay"):  # A Roku that also takes AirPlay.
+            tv["airplay"] = {"id": conf["airplay"], "paired": airplay_paired(conf["airplay"])}
     tvs.sort(key=lambda tv: (not tv["last_used"], not tv["online"], (tv["name"] or "").lower()))
     online = [tv["id"] for tv in tvs if tv["online"]]
     default = last if last in online else (online[0] if len(online) == 1 else None)
     keys_order = ("id", "name", "model", "host", "power", "online", "last_used", "kind", "paired", "needs", "adb")
-    return {"network": net, "default": default, "tvs": [{k: tv.get(k) for k in keys_order} for tv in tvs]}
+    listed = []
+    for tv in tvs:
+        item = {k: tv.get(k) for k in keys_order}
+        if tv.get("airplay"):
+            item["airplay"] = tv["airplay"]
+        listed.append(item)
+    return {"network": net, "default": default, "tvs": listed}
 
 
 def launch_picker():
@@ -1782,7 +2528,7 @@ INPUTS = {"hdmi1": "InputHDMI1", "hdmi2": "InputHDMI2", "hdmi3": "InputHDMI3", "
 
 def level_result(ctx, result):
     """After a volume or mute key: the level it left (a Roku says; a Fire TV doesn't)."""
-    level = None if is_fire(ctx.tv["id"]) else audio(ctx.host)
+    level = None if is_fire(ctx.tv["id"]) or is_airplay(ctx.tv["id"]) else audio(ctx.host)
     if ctx.json:
         return dict(result, audio=level)
     if level:
@@ -1802,6 +2548,10 @@ def run(ctx, cmd, args):
         if is_fire(data["tv"]) and data["power"] is None:
             print(f"{data['name']} (Fire TV) · paired · what's on needs ADB: tv pair --adb --tv {data['tv']}")
             return None
+        if is_airplay(data["tv"]):
+            state = {"play": "casting", "pause": "paused", "buffer": "starting"}.get(data["state"], "not casting")
+            print(f"{data['name']} (AirPlay) · {state}")
+            return None
         app = data["app"]
         app = "Home" if not app or not app["id"] else f"{app['name']} ({app['id']})"
         state = "" if data["state"] in (None, "close") else f" · {data['state']}"
@@ -1812,11 +2562,22 @@ def run(ctx, cmd, args):
             if line:
                 print(line)
     elif cmd in ("bloomberg", "b", "btv"):
+        # Hidden flags (the cast daemon's fallback): --via app / --app-only never cast;
+        # --fallback marks the session and result as switched from AirPlay.
+        app_only = ("--app-only" in args or "--via=app" in args
+                    or ("--via" in args and args[args.index("--via") + 1:][:1] == ["app"]))
+        via = "app" if app_only else None
         name = PRESETS["bbtv"]["name"]
         hud(f"{name} → {ctx.resolve()['name']}…", seconds=20)
-        result = launch(ctx, "preset:bbtv", name)
-        hud(f"{name} is {'already ' if result.get('already') else ''}on {ctx.tv['name']}")
+        result = launch(ctx, "preset:bbtv", name, via=via, fallback="--fallback" in args)
+        hud(f"{name} is {'already ' if result.get('already') else ''}on {ctx.tv['name']}"
+            + (" via AirPlay" if result.get("via") == "airplay" else ""))
         return result if ctx.json else None
+    elif cmd == "handoff":
+        result = handoff(ctx)
+        if ctx.json:
+            return result
+        print("switched to the Roku app" if result.get("via") == "app" else "no AirPlay session on a Roku here")
     elif cmd in ("app", "launch"):
         if not args:
             fail("usage: tv app <name|id>")
@@ -1830,6 +2591,9 @@ def run(ctx, cmd, args):
         if is_fire(session.get("tv")) and not firetv_enabled():  # Fire TV support turned off since.
             remember(ctx.net, [], session=None)
             session = {}
+        if is_airplay(session.get("tv")) and not airplay_ready():  # AirPlay support removed since.
+            remember(ctx.net, [], session=None)
+            session = {}
         if not ctx.spec and session.get("tv"):
             ctx.spec = session["tv"]
         tv = ctx.resolve()
@@ -1838,6 +2602,13 @@ def run(ctx, cmd, args):
             stop_file(tv["id"]).touch()
         except OSError:
             pass
+        if is_airplay(tv["id"]):  # Pure AirPlay: stop the cast; there's no power control.
+            airplay_stop(tv["key"])
+            if session.get("tv") == tv["id"]:
+                remember(ctx.net, [], session=None)
+            hud(f"AirPlay to {tv['name']} stopped")
+            return ok() if ctx.json else None
+        airplay_stop(roku_airplay(tv["id"]))  # Before the power-off: no fallback can wake it.
         keys(ctx, "PowerOff")
         if session.get("tv") == tv["id"]:
             remember(ctx.net, [], session=None)
@@ -1926,6 +2697,10 @@ def run(ctx, cmd, args):
             power = tv["power"] if tv["online"] else "offline"
             if tv["kind"] == "firetv" and tv["online"]:
                 power = "needs pairing" if tv["needs"] else ("paired, ADB" if tv["adb"] else "paired")
+            if tv["kind"] == "airplay" and tv["online"]:
+                power = "AirPlay, needs pairing" if tv["needs"] else "AirPlay"
+            if tv.get("airplay"):
+                power = (power or "?") + " · AirPlay" + ("" if tv["airplay"]["paired"] else " (not paired)")
             print(f"{mark} {tv['name'] or '?'}  ·  {tv['model'] or '?'}  ·  {tv['host']}  ·  {tv['id']}  ·  {power}")
     elif cmd == "use":
         if not args:
@@ -1939,9 +2714,30 @@ def run(ctx, cmd, args):
         launch_picker()
         return {"ok": True} if ctx.json else None
     elif cmd == "pair":
+        if airplay_ready() and ctx.spec:  # An AirPlay TV, or a Roku's AirPlay?
+            try:
+                tv = ctx.resolve()
+            except TVError:
+                if not firetv_enabled():
+                    raise
+                tv = None
+            key = tv and (tv["key"] if is_airplay(tv["id"]) else roku_airplay(tv["id"]))
+            if key:
+                return airplay_pair(ctx, tv, key, args)
         if not firetv_enabled():
             fail("Fire TV support is off — turn it on with: tv firetv on")
         return pair(ctx, args)
+    elif cmd == "airplay":
+        if args == ["setup"]:
+            airplay_setup(ctx.json)
+        elif args:
+            fail("usage: tv airplay [setup]")
+        data = airplay_info()
+        if ctx.json:
+            return data
+        print(f"AirPlay: {'ready' if data['ready'] else 'not set up (tv airplay setup)'} · venv {data['venv']}")
+        for item in data["paired"]:
+            print(f"  paired: {item['name'] or '?'}  ({item['key']})")
     elif cmd == "firetv":
         if args not in ([], ["on"], ["off"]):
             fail("usage: tv firetv [on|off]")

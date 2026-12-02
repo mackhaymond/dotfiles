@@ -30,6 +30,12 @@ func renderCard(to out: String) -> Never {
         model.adopt(session, network: live.network)
         model.discovered(found)
         if state != "cached" { model.apply(live) }
+        if state == "switched" {
+            // The next check finds the cast became the Roku app (a fallback or handoff).
+            var now = live
+            now.session?.via = "app"
+            model.apply(now)
+        }
     } else {
         model.discovered(found)
     }
@@ -51,6 +57,8 @@ func renderCard(to out: String) -> Never {
 
     switch state {
     case "ready", "cached": break
+    case "switched":
+        guard model.nowPlaying?.switchedToApp == true else { fail("--state switched needs a --session cast via AirPlay") }
     case "loading": model.discovery = .loading
     case "empty":
         var none = found
@@ -68,6 +76,13 @@ func renderCard(to out: String) -> Never {
         model.nowPlaying?.status = "playing"
         model.nowPlaying?.live = true
         model.ack = "Bloomberg TV is on"
+    case "fallback":
+        // `tv b` answered {"via":"app","fallback":true}: AirPlay failed, the app took over.
+        starting("")
+        model.activity = .idle
+        model.nowPlaying = NowPlaying(session: model.nowPlaying!.session, status: "playing", live: true, switchedToApp: true)
+        model.nowPlaying?.session.via = "app"
+        model.ack = "Bloomberg TV is on, on the Roku app"
     case "ack":
         model.ack = "Volume up"
         model.flash = .volumeUp
@@ -86,16 +101,23 @@ func renderCard(to out: String) -> Never {
             model.tvIndex = first
             model.groupSelected = false
         }
-    case "pairing", "pairing-typing", "pairing-bad", "pairing-asking", "pairing-failed", "pairing-checking":
-        guard let target = model.pairIndices.first.map({ model.tvs[$0] }) else { fail("no unpaired Fire TV in the fixture") }
-        var pairing = Pairing(tv: target)
+    case "pairing", "pairing-typing", "pairing-bad", "pairing-asking", "pairing-failed", "pairing-checking",
+         "pairing-airplay":
+        // pairing-airplay: a Roku's AirPlay (A), the highlighted one if it can, else the first.
+        let roku = state == "pairing-airplay"
+        let index = roku ? (model.tv?.airplayToPair == true ? model.tvIndex : model.tvs.firstIndex { $0.airplayToPair })
+            : model.pairIndices.first
+        guard let target = index.map({ model.tvs[$0] }) else {
+            fail(roku ? "no Roku with AirPlay to pair in the fixture" : "no TV to pair in the fixture")
+        }
+        var pairing = Pairing(tv: target, rokuAirPlay: roku)
         pairing.phase = .ready
         switch state {
         case "pairing-typing": pairing.pin = "12"
         case "pairing-bad": pairing.wrong = true; pairing.misses = 1
         case "pairing-asking": pairing.phase = .asking
         case "pairing-checking": pairing.pin = "1234"; pairing.phase = .checking
-        case "pairing-failed": pairing.phase = .failed("Den Fire TV didn’t answer. Is it on, and on this Wi-Fi?")
+        case "pairing-failed": pairing.phase = .failed("\(target.name) didn’t answer. Is it on, and on this Wi-Fi?")
         default: break
         }
         model.pairing = pairing

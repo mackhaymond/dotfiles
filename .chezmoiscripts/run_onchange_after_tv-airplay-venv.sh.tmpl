@@ -1,0 +1,36 @@
+#!/bin/bash
+# TV Picker AirPlay: build/update the venv ~/.local/share/tv/airplay-venv that runs
+# ~/.config/tv/airplay/airplay.py (pyatv) for `tv` (stdlib-only; it shells out to the
+# helper). Without the venv, tv works as before with AirPlay silently absent, so this
+# never fails `chezmoi apply`: problems are printed as warnings. By hand: tv airplay setup.
+#
+# run_onchange: re-runs when this rendered text changes, i.e. when requirements.txt does:
+# requirements hash: {{ include "dot_config/tv/airplay/requirements.txt" | sha256sum }}
+{{- if ne .chezmoi.os "darwin" }}
+echo "[tv-airplay] not macOS; no AirPlay venv"
+exit 0
+{{- end }}
+set -uo pipefail
+
+PY={{ joinPath .homebrew_prefix "bin/python3" | quote }}
+VENV={{ joinPath .chezmoi.homeDir ".local/share/tv/airplay-venv" | quote }}
+REQ={{ joinPath .chezmoi.homeDir ".config/tv/airplay/requirements.txt" | quote }}
+STATE={{ joinPath .chezmoi.homeDir ".local/state/tv/airplay" | quote }}
+
+warn() { echo "[tv-airplay] warning: $*" >&2; exit 0; }
+
+[ -x "$PY" ] || warn "$PY not found; AirPlay stays off (tv airplay setup once Python is there)"
+[ -f "$REQ" ] || warn "$REQ not found"
+mkdir -p "$STATE" && chmod 700 "$STATE"
+
+# A venv whose Python is gone (brew upgraded it) or that can't import pyatv is rebuilt.
+if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c 'import sys' >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$VENV")"
+    "$PY" -m venv --clear "$VENV" >/dev/null 2>&1 || warn "couldn't create $VENV"
+    echo "[tv-airplay] created $VENV"
+fi
+"$VENV/bin/python" -m pip install --quiet --disable-pip-version-check -r "$REQ" >/dev/null 2>&1 \
+    || warn "pip install -r $REQ failed (run: tv airplay setup)"
+"$VENV/bin/python" -c 'import pyatv' >/dev/null 2>&1 || warn "$VENV can't import pyatv (run: tv airplay setup)"
+echo "[tv-airplay] $VENV is up to date"
+exit 0

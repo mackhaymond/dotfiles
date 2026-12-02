@@ -5,6 +5,13 @@ import Foundation
 
 // MARK: - The JSON contract
 
+/// A Roku that also takes AirPlay: `"airplay": {"id": "<deviceid>", "paired": bool}`.
+/// Paired, Bloomberg goes to it over AirPlay first (the Roku app is the fallback).
+struct AirPlayTarget: Decodable, Equatable {
+    var id: String
+    var paired: Bool
+}
+
 struct TV: Decodable, Identifiable, Equatable {
     let id: String
     var name: String
@@ -13,17 +20,20 @@ struct TV: Decodable, Identifiable, Equatable {
     var power: String?
     var online: Bool
     var lastUsed: Bool
-    /// "roku" or "firetv".
+    /// "roku", "firetv" or "airplay" (a TV that is only an AirPlay receiver; id "ap-…").
     var kind: String
-    /// Fire TVs must be paired (a PIN on the TV) before anything works; nil for Rokus.
+    /// Fire TVs and AirPlay TVs must be paired (a PIN on the TV) before anything works;
+    /// nil for Rokus.
     var paired: Bool?
     /// "pair" while that is still to do.
     var needs: String?
     /// Fire TV with ADB: the picker can tell what is playing. nil for Rokus.
     var adb: Bool?
+    /// A Roku's own AirPlay receiver, when it has one.
+    var airplay: AirPlayTarget?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, model, host, power, online, kind, paired, needs, adb, lastUsed = "last_used"
+        case id, name, model, host, power, online, kind, paired, needs, adb, airplay, lastUsed = "last_used"
     }
 
     init(id: String, name: String, model: String? = nil, host: String? = nil, power: String? = nil,
@@ -45,17 +55,25 @@ struct TV: Decodable, Identifiable, Equatable {
         paired = try c.decodeIfPresent(Bool.self, forKey: .paired)
         needs = try c.decodeIfPresent(String.self, forKey: .needs)
         adb = try c.decodeIfPresent(Bool.self, forKey: .adb)
+        airplay = try c.decodeIfPresent(AirPlayTarget.self, forKey: .airplay)
     }
 
     var isFireTV: Bool { kind == "firetv" }
+    /// Only an AirPlay receiver: no power, no volume, no home; the cast is all there is.
+    var isAirPlay: Bool { kind == "airplay" }
+    var isRoku: Bool { !isFireTV && !isAirPlay }
     var needsPairing: Bool { needs == "pair" }
-    var kindName: String { isFireTV ? "Fire TV" : "Roku" }
+    var kindName: String { isFireTV ? "Fire TV" : isAirPlay ? "AirPlay" : "Roku" }
+    /// A Roku whose AirPlay could be paired (key A) for instant starts.
+    var airplayToPair: Bool { isRoku && airplay?.paired == false }
+    /// A Roku that starts Bloomberg over AirPlay.
+    var airplayPaired: Bool { isRoku && airplay?.paired == true }
 
     /// "PowerOn" (Roku) or "on" is on; DisplayOff, Standby, Ready, "off" and the rest
-    /// are off. A Fire TV with no power is unknown (it often can't say); a Roku with
-    /// none counts as off, as it always has.
+    /// are off. A Fire TV or AirPlay TV with no power is unknown (it often can't say);
+    /// a Roku with none counts as off, as it always has.
     var isOn: Bool { online && (power == "PowerOn" || power == "on") }
-    var powerKnown: Bool { power != nil || !isFireTV }
+    var powerKnown: Bool { power != nil || isRoku }
     /// Known to be off: the only case for "Turn on". Unknown (a Fire TV) counts as maybe on.
     var isOff: Bool { online && powerKnown && !isOn }
 }
@@ -95,20 +113,31 @@ struct Session: Decodable, Equatable {
     var appName: String?
     var playerApp: String?
     var started: Double?
+    /// "airplay" (cast from this Mac) or "app" (the TV's own app); nil from older records.
+    var via: String?
+    /// The Roku app took over from an AirPlay cast (it failed or dropped, or a handoff
+    /// before sleep).
+    var fallback: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case tv, app, started, tvName = "tv_name", appName = "app_name", playerApp = "player_app"
+        case tv, app, started, via, fallback, tvName = "tv_name", appName = "app_name", playerApp = "player_app"
     }
 
-    init(tv: String, tvName: String?, app: String, appName: String?, playerApp: String?, started: Double?) {
-        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started)
-            = (tv, tvName, app, appName, playerApp, started)
+    init(tv: String, tvName: String?, app: String, appName: String?, playerApp: String?, started: Double?,
+         via: String? = nil, fallback: Bool? = nil) {
+        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started, self.via, self.fallback)
+            = (tv, tvName, app, appName, playerApp, started, via, fallback)
     }
 
     /// What it is called on the card: "Bloomberg TV Live".
     var title: String { appName ?? Bloomberg.title }
     /// The installed app whose icon stands for it.
     var iconApp: String { playerApp ?? Bloomberg.app }
+    var viaAirPlay: Bool { via == "airplay" }
+    /// On the Roku app because a cast fell back to it.
+    var fellBack: Bool { via == "app" && fallback == true }
+    /// A pure AirPlay TV's id ("ap-<deviceid>"): known from the id alone, before discovery.
+    var onAirPlayTV: Bool { tv.hasPrefix("ap-") }
 }
 
 struct ActiveApp: Decodable, Equatable {
@@ -139,10 +168,20 @@ enum Bloomberg {
     static let title = "Bloomberg TV Live"
 }
 
-/// `tv --json --tv <id> b`: {"ok":true,"live":true[,"already":true]}.
+/// `tv --json --tv <id> b`: {"ok":true,"live":true[,"already":true],"via":"airplay"|"app"
+/// [,"fallback":true]}. fallback: AirPlay failed, so the Roku app took over.
 struct Started: Decodable, Equatable {
     var live: Bool?
     var already: Bool?
+    var via: String?
+    var fallback: Bool?
+}
+
+/// `tv --json handoff`: {"ok":true,"via":"app"} (switched to the Roku app) or
+/// {"ok":true,"noop":true}.
+struct HandoffReply: Decodable, Equatable {
+    var via: String?
+    var noop: Bool?
 }
 
 /// `tv --json --tv <id> pair [--pin N]`.
@@ -190,8 +229,12 @@ protocol Backend {
     func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>)
     /// The level now; nil when the TV can't say or doesn't answer. Answers on the main thread.
     func audio(tv: TV, _ done: @escaping (Audio?) -> Void)
-    /// Fire TV pairing: without a PIN the TV shows one; with it, pairs.
+    /// Fire TV / AirPlay pairing (a Roku's id pairs its AirPlay): without a PIN the TV
+    /// shows one; with it, pairs.
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>)
+    /// The Mac is about to sleep: an AirPlay cast on a Roku moves to the Roku app so it
+    /// keeps playing. Answers on the main thread.
+    func handoff(_ done: @escaping Done<HandoffReply>)
     /// The cached session, no TV I/O. Blocks; call it off the main thread.
     func cachedSession() -> SessionReply?
     /// The session checked against its TV.
@@ -221,12 +264,17 @@ final class CLIBackend: Backend {
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) {
         decode(["--tv", tv, "pair"] + (pin.map { ["--pin", $0] } ?? []), timeout: 30, done)
     }
+    /// Detached and never timed out, like a start: cutting it short would leave the TV
+    /// between AirPlay and the app. The sleep watcher stops waiting on its own.
+    func handoff(_ done: @escaping Done<HandoffReply>) {
+        decode(["handoff"], timeout: nil, detached: true, done)
+    }
 
     /// A Roku is driven straight over ECP (~40 ms a key, no process to start), so held
     /// volume keeps up; what ECP couldn't send (a new IP, a TV gone quiet) goes through
-    /// the CLI, which finds the TV again. A Fire TV always goes through the CLI.
+    /// the CLI, which finds the TV again. A Fire TV (or AirPlay TV) always goes through the CLI.
     func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>) {
-        guard !tv.isFireTV, let host = tv.host, let keys = ECP.keys(for: command) else {
+        guard tv.isRoku, let host = tv.host, let keys = ECP.keys(for: command) else {
             return control(tv: tv.id, command) { done($0.map { nil }) }
         }
         let (key, count) = keys
@@ -241,7 +289,7 @@ final class CLIBackend: Backend {
     }
 
     func audio(tv: TV, _ done: @escaping (Audio?) -> Void) {
-        guard !tv.isFireTV, let host = tv.host else { return DispatchQueue.main.async { done(nil) } }
+        guard tv.isRoku, let host = tv.host else { return DispatchQueue.main.async { done(nil) } }
         ECP.audio(host: host) { audio in DispatchQueue.main.async { done(audio) } }
     }
 
@@ -399,7 +447,8 @@ final class FixtureBackend: Backend {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay * factor) { done(value()) }
     }
 
-    /// Fire TVs paired here (in memory): discovery reports them paired from then on.
+    /// TVs paired here (in memory): discovery reports them paired from then on (a
+    /// Roku's AirPlay, for a Roku).
     private var paired = Set<String>()
 
     func discover(_ done: @escaping Done<Discovery>) {
@@ -409,10 +458,18 @@ final class FixtureBackend: Backend {
     func withPairing(_ found: Discovery) -> Discovery {
         var found = found
         for i in found.tvs.indices where paired.contains(found.tvs[i].id) {
-            found.tvs[i].paired = true
-            found.tvs[i].needs = nil
+            if found.tvs[i].isRoku {
+                found.tvs[i].airplay?.paired = true
+            } else {
+                found.tvs[i].paired = true
+                found.tvs[i].needs = nil
+            }
         }
         return found
+    }
+
+    private func find(_ tv: String) -> TV? {
+        (try? (load("discover.json") as Result<Discovery, BackendError>).get())?.tvs.first { $0.id == tv }
     }
 
     /// The PIN is 1234; anything else is a bad PIN.
@@ -429,12 +486,19 @@ final class FixtureBackend: Backend {
     }
 
     private func unpaired(_ tv: String) -> Bool {
-        guard case .success(let found) = load("discover.json") as Result<Discovery, BackendError>,
-              let match = found.tvs.first(where: { $0.id == tv }) else { return false }
+        guard let match = find(tv) else { return false }
         return match.needsPairing && !paired.contains(tv)
     }
 
-    private static let pairRequired = BackendError(message: "Pair with this Fire TV first.", code: "pair_required")
+    private func pairRequired(_ tv: String) -> BackendError {
+        BackendError(message: "Pair with this \(find(tv)?.kindName ?? "Fire TV") first.", code: "pair_required")
+    }
+
+    /// Always answers as if an AirPlay cast moved to the Roku app.
+    func handoff(_ done: @escaping Done<HandoffReply>) {
+        FileHandle.standardError.write(Data("fixture: would hand off to the Roku app\n".utf8))
+        later(0.5, done) { .success(HandoffReply(via: "app")) }
+    }
 
     func cachedSession() -> SessionReply? {
         guard case .success(let reply) = load("session.json") as Result<SessionReply, BackendError> else { return nil }
@@ -449,18 +513,33 @@ final class FixtureBackend: Backend {
         }
     }
 
-    /// Live on a Roku or a Fire TV with ADB; on a Fire TV without, started but unverified.
+    /// Live on a Roku or a Fire TV with ADB; on a Fire TV without (or an AirPlay TV),
+    /// started but unverified. Over AirPlay on an AirPlay TV or a Roku whose AirPlay is
+    /// paired (here or in the fixture), else the app. A launch.json {"ok":true,
+    /// "fallback":true} makes an AirPlay start fall back to the app.
     func startBloomberg(tv: String, _ done: @escaping Done<Started>) {
         FileHandle.standardError.write(Data("fixture: would start Bloomberg TV Live on \(tv)\n".utf8))
-        if unpaired(tv) { return later(0.5, done) { .failure(FixtureBackend.pairRequired) } }
-        let found = try? (load("discover.json") as Result<Discovery, BackendError>).get()
-        let verifiable = found?.tvs.first { $0.id == tv }.map { !$0.isFireTV || $0.adb == true } ?? true
-        later(4, done) { self.fakeAction().map { Started(live: verifiable ? true : nil) } }
+        if unpaired(tv) { return later(0.5, done) { .failure(self.pairRequired(tv)) } }
+        let match = find(tv)
+        let verifiable = match.map { $0.isRoku || $0.adb == true } ?? true
+        let airplay = match.map { $0.isAirPlay || $0.airplayPaired || ($0.isRoku && paired.contains(tv)) } ?? false
+        later(4, done) {
+            self.fakeAction().map { fallback in
+                if airplay, fallback, match?.isRoku == true { return Started(live: true, via: "app", fallback: true) }
+                return Started(live: verifiable ? true : nil, via: match?.isFireTV == true ? nil : airplay ? "airplay" : "app")
+            }
+        }
     }
 
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         FileHandle.standardError.write(Data("fixture: would send \(command.joined(separator: " ")) to \(tv)\n".utf8))
-        if unpaired(tv) { return later(0.3, done) { .failure(FixtureBackend.pairRequired) } }
+        if unpaired(tv) { return later(0.3, done) { .failure(self.pairRequired(tv)) } }
+        if let match = find(tv), match.isAirPlay, ["vol", "mute", "home"].contains(command.first ?? "") {
+            return later(0.3, done) {
+                .failure(BackendError(message: "\(command.first == "home" ? "Home" : "Volume") isn’t available over AirPlay on \(match.name)",
+                                      code: "unsupported"))
+            }
+        }
         later(0.25, done) { .success(()) }
     }
 
@@ -469,9 +548,9 @@ final class FixtureBackend: Backend {
 
     func adjust(tv: TV, _ command: [String], _ done: @escaping Done<Audio?>) {
         FileHandle.standardError.write(Data("fixture: would send \(command.joined(separator: " ")) to \(tv.id)\n".utf8))
-        if unpaired(tv.id) { return later(0.3, done) { .failure(FixtureBackend.pairRequired) } }
+        if unpaired(tv.id) { return later(0.3, done) { .failure(self.pairRequired(tv.id)) } }
         later(0.06, done) {
-            guard !tv.isFireTV, let keys = ECP.keys(for: command) else { return .success(nil) }
+            guard tv.isRoku, let keys = ECP.keys(for: command) else { return .success(nil) }
             let (key, count) = keys
             switch key {
             case "VolumeMute": self.level.muted.toggle()
@@ -489,13 +568,18 @@ final class FixtureBackend: Backend {
     func audio(tv: TV, _ done: @escaping (Audio?) -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             guard self.answersAudio else { return }
-            done(tv.isFireTV ? nil : self.level)
+            done(tv.isRoku ? self.level : nil)
         }
     }
 
-    private func fakeAction() -> Result<Void, BackendError> {
+    /// launch.json: {"ok":false,"error":…} fails every start; {"ok":true,"fallback":true}
+    /// answers true (an AirPlay start falls back to the app).
+    private func fakeAction() -> Result<Bool, BackendError> {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("launch.json")),
-              let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.ok == false else { return .success(()) }
+              let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return .success(false) }
+        guard reply.ok == false else {
+            return .success((try? JSONDecoder().decode(Started.self, from: data))?.fallback == true)
+        }
         return .failure(BackendError(message: reply.error ?? "Fixture failure", code: reply.code))
     }
 }
