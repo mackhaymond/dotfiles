@@ -52,8 +52,8 @@ Feeds: BTV+ ("plus": the TV layout with market check, top news and yields around
 video; what the Roku and Apple TV Bloomberg apps show) or the full-screen channel ("full",
 `tv b --feed full`), which only AirPlay can show: a Roku or Apple TV with paired AirPlay,
 or an AirPlay TV (Fire TVs: unsupported). `tv b --feed full` while BTV+ is cast (or the
-app is on) starts the full-screen cast in its place; `tv b --airplay --feed plus` goes
-back. An app fallback or `tv handoff` lands on the app, i.e. on BTV+. Launch results and
+app is on) starts the full-screen cast in its place; plain `tv b` goes back to BTV+ in the
+TV's app (what the picker's V does), `tv b --airplay --feed plus` to BTV+ cast. An app fallback or `tv handoff` lands on the app, i.e. on BTV+. Launch results and
 sessions say "feed" wherever they say "via".
 
 Apple TVs (with AirPlay support installed) are TVs of their own (ids atv-<deviceid>),

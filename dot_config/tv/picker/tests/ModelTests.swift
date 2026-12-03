@@ -1574,7 +1574,7 @@ enum ModelTests {
                   "Apple TV with AirPlay to pair: its AirPlay PIN first")
         }
 
-        test("Now playing: V switches BTV+ ↔ full screen and stays on AirPlay") {
+        test("Now playing: V switches BTV+ ↔ full screen; back to BTV+ is the app") {
             let (model, backend) = casting(on: betaTheta, via: "app")
             check(model.feedSwitch == "Full screen", "on the app: Full screen")
             model.feedKey()
@@ -1583,10 +1583,10 @@ enum ModelTests {
             backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay", feed: "full")))
             check(model.feedSwitch == "BTV+", "full: BTV+")
             model.switchFeed()
-            check(backend.starts.first?.feed == .plus && backend.starts.first?.airplay == true, "the button: b --airplay --feed plus")
-            backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay", feed: "plus")))
-            check(model.nowPlaying?.session.shownFeed == .plus && model.nowPlaying?.session.via == "airplay", "BTV+ over AirPlay")
-            check(model.feedSwitch == "Full screen" && model.sourceSwitch == "Use Roku app", "back to both offers")
+            check(backend.starts.first?.airplay == false && backend.starts.first?.feed == nil, "the button: b (the Roku app)")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "app", feed: "plus")))
+            check(model.nowPlaying?.session.shownFeed == .plus && model.nowPlaying?.session.via == "app", "BTV+ on the app")
+            check(model.feedSwitch == "Full screen" && model.sourceSwitch == "Use AirPlay", "back to both offers")
         }
 
         test("A from full screen goes to the app, which is BTV+") {
@@ -1636,8 +1636,13 @@ enum ModelTests {
             backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay")))
             check(model.nowPlaying?.session.shownFeed == .full, "asked full, cast: full")
             model.switchFeed()
-            backend.starts.removeFirst().done(.success(Started(live: true, already: true, via: "airplay", feed: "plus")))
+            backend.starts.removeFirst().done(.success(Started(live: true, already: true, via: "app")))
             check(model.nowPlaying?.session.shownFeed == .plus && model.ack == "Already on beta", model.ack ?? "")
+
+            let (dome, domeBackend) = playing(full(on: pairedDome), on: pairedDome)
+            dome.switchFeed()
+            check(domeBackend.starts.first?.airplay == false && domeBackend.starts.first?.feed == nil,
+                  "Apple TV full → BTV+: b (the Bloomberg app)")
         }
 
         test("no feed switch where there is no choice; refused full screen says why") {

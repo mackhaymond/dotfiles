@@ -824,12 +824,13 @@ final class PickerModel: ObservableObject {
 
     /// The feed switch (or V) on Now playing. To full screen: over AirPlay, pairing it
     /// first when it isn't (from the app too: the cast takes over the TV). Back to BTV+:
-    /// stays on AirPlay (`b --airplay --feed plus`); the app is A's to choose.
+    /// the TV's own app when it has one (a Roku or Apple TV: plain `b`, which stops the
+    /// cast; Mack: "going back to BTV+ should prefer app"), else BTV+ over AirPlay.
     func switchFeed() {
         guard feedSwitch != nil, let nowPlaying,
               let tv = tvs.first(where: { $0.id == nowPlaying.session.tv }) else { return }
         if nowPlaying.session.shownFeed == .full {
-            start(on: tv, airplay: true, feed: .plus)
+            if tv.twoWays { start(on: tv) } else { start(on: tv, airplay: true, feed: .plus) }
         } else {
             startFullScreen(on: tv)
         }
