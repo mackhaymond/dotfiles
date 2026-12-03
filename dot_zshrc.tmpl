@@ -230,6 +230,25 @@ opencode() {
 }
 oc() { opencode "$@"; }
 
+# claude / abby: an interactive launch gets tmux-mcp's channel flag, so agent
+# messages reach the session as channel events (not pasted into its prompt).
+# The flag and the pass-through rules (-p/--print, -v/--version, -h/--help,
+# an explicit --channels, any subcommand) live in claude-channels.sh, shared
+# with the restore scripts. Also covers the cl/clc/clr aliases and every
+# ZSH_AUTOSTART=claude|abby tab (eval'd at the end of this file). abby hands
+# its argv to claude, so the flag rides its line too.
+if [[ -r $HOME/.config/tmux/scripts/claude-channels.sh ]] \
+    && source "$HOME/.config/tmux/scripts/claude-channels.sh"; then
+  claude() {
+    if claude_channels_wanted "$@"; then command claude "$CLAUDE_CHANNELS_ARG" "$@"
+    else command claude "$@"; fi
+  }
+  abby() {
+    if claude_channels_wanted "$@"; then command abby "$CLAUDE_CHANNELS_ARG" "$@"
+    else command abby "$@"; fi
+  }
+fi
+
 y() {
   local tmp cwd yazi_status
   tmp="$(mktemp -t "yazi-cwd.XXXXXX")" || return

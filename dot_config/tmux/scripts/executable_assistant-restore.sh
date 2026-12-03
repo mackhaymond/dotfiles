@@ -170,12 +170,13 @@ def ctxdrop:
 # positionals, a new turn, or a subcommand (`update …`) run instead of the
 # resume. So a value-taking flag keeps its one operand, and the first bare word
 # or `--` ends the options: it and everything after are dropped. Same list as
-# build_cmd in closed-tabs.sh.
+# build_cmd in closed-tabs.sh and claude_channels_wanted in claude-channels.sh
+# (keep the three in step).
 def cvflag: . as $w | any(("--model", "--permission-mode", "--add-dir", "--allowedTools", "--allowed-tools",
   "--disallowedTools", "--disallowed-tools", "--tools", "--append-system-prompt", "--system-prompt",
   "--append-system-prompt-file", "--system-prompt-file", "--settings", "--setting-sources", "--mcp-config",
   "--agents", "--agent", "--fallback-model", "--session-id", "--output-format", "--input-format",
-  "--max-turns", "--betas", "--plugin-dir", "--effort"); . == $w);
+  "--max-turns", "--betas", "--plugin-dir", "--effort", "--channels"); . == $w);
 def claudecut:
   reduce .[] as $w ({out: [], pend: false, stop: false};
     if .stop then .
@@ -266,9 +267,17 @@ def agycut:
 | (if (.model // "") != "" and .tool == "claude"
      and ($words | any(. == "--model" or startswith("--model=")) | not)
    then " --model " + (.model | q) else "" end) as $model
+# tmux-mcp's channel (--arg chan, claude-channels.sh) on every Claude resume
+# whose saved options name no --channels of their own. Read through $ARGS so a
+# caller that passes no chan (tests lift this program) gets "" instead of a
+# jq compile error.
+| ($ARGS.named.chan // "" | tostring) as $ch
+| (.tool == "claude" and $ch != ""
+   and ($words | any(. == "--channels" or startswith("--channels=")) | not)) as $addchan
+| (if $addchan then " " + ($ch | q) else "" end) as $chanq
 | ([$cap[] as $v | (($e.env // {})[$v] // "") | tostring
     | select(. != "" and . != "null") | $v + "=" + q + " "] | join("")) as $envp
-| (if .tool == "claude" then "command claude" + $args + $model + " --resume " + (.session_id | q)
+| (if .tool == "claude" then "command claude" + $chanq + $args + $model + " --resume " + (.session_id | q)
    elif .tool == "opencode" then "command opencode" + $args + " -s " + (.session_id | q)
    elif .tool == "codex" then $codex + $args + " resume " + (.session_id | q)
    elif .tool == "grok" then $grok + $args + " -r " + (.session_id | q)
@@ -283,7 +292,8 @@ def agycut:
 | (try (
      ($words | map(" " + nq) | join("")) as $nargs
      | (if $model == "" then "" else " --model " + (.model | nq) end) as $nmodel
-     | (if .tool == "claude" then "^claude" + $nargs + $nmodel + " --resume " + (.session_id | nq)
+     | (if $addchan then " " + ($ch | nq) else "" end) as $nchan
+     | (if .tool == "claude" then "^claude" + $nchan + $nargs + $nmodel + " --resume " + (.session_id | nq)
         elif .tool == "opencode" then "^opencode" + $nargs + " -s " + (.session_id | nq)
         elif .tool == "codex" then $codexnu + $nargs + " resume " + (.session_id | nq)
         elif .tool == "grok" then $groknu + $nargs + " -r " + (.session_id | nq)
@@ -309,9 +319,13 @@ codex_cmd="command codex" codex_nu="^codex"
 # row resumes through that link when it exists.
 grok_cmd="command grok" grok_nu="^grok" grok_bin="${GROK_HOME:-$HOME/.grok}/bin/grok"
 [ -x "$grok_bin" ] && grok_cmd="$(posix_quote "$grok_bin")" && grok_nu="^r###'$grok_bin'###"
+# tmux-mcp's channel flag for Claude resumes: CLAUDE_CHANNELS_ARG, from
+# claude-channels.sh (CLAUDE_CHANNELS_LIB in tests). No lib: no flag.
+# shellcheck source=/dev/null
+. "${CLAUDE_CHANNELS_LIB:-$HOME/.config/tmux/scripts/claude-channels.sh}" 2>/dev/null || CLAUDE_CHANNELS_ARG=""
 # One line: tests/test_codex_launchers.py lifts this statement (and the
 # codex_cmd / grok_cmd lines above) out with grep and runs it.
-rows="$(jq -r --argjson cap "$capture_json" --arg codex "$codex_cmd" --arg codexnu "$codex_nu" --arg grok "$grok_cmd" --arg groknu "$grok_nu" "$JQ_PROG" "$INPUT_FILE")" || { log "could not parse $INPUT_FILE"; exit 0; }
+rows="$(jq -r --argjson cap "$capture_json" --arg codex "$codex_cmd" --arg codexnu "$codex_nu" --arg grok "$grok_cmd" --arg groknu "$grok_nu" --arg chan "${CLAUDE_CHANNELS_ARG:-}" "$JQ_PROG" "$INPUT_FILE")" || { log "could not parse $INPUT_FILE"; exit 0; }
 
 count="$(printf '%s\n' "$rows" | grep -c . || true)"
 [ "${count:-0}" -gt 0 ] || { log "no assistant sessions to restore"; exit 0; }

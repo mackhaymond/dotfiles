@@ -469,6 +469,21 @@ def pointer_prompt(task_path, header=""):
             header + " " if header else "", task_path)
 
 
+def channels_arg():
+    """tmux-mcp's channel flag (`--channels=...`), so the child gets agent
+    messages as channel events: CLAUDE_CHANNELS_ARG as claude-channels.sh
+    defines it, the one copy (AGENT_SPAWN_CHANNELS_LIB in tests). No lib, or
+    no definition in it: "" (the child still runs, messages get pasted)."""
+    lib = os.environ.get("AGENT_SPAWN_CHANNELS_LIB") or \
+        os.path.join(HOME, ".config/tmux/scripts/claude-channels.sh")
+    try:
+        with open(lib) as f:
+            m = re.search(r"^CLAUDE_CHANNELS_ARG='([^'\n]*)'", f.read(), re.M)
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
 def launch_line(row, task_path, model="", auto=False, header="", on_exit=None):
     """The ZSH_AUTOSTART line that starts harness ROW with a pointer at the
     task file as its first prompt (ADD_DIR lets it read that file without a
@@ -486,6 +501,10 @@ def launch_line(row, task_path, model="", auto=False, header="", on_exit=None):
     else:
         exe = "command " + row["cmd"]
     args = []
+    if hid in ("claude", "abby"):
+        chan = channels_arg()
+        if chan:
+            args.append(sq(chan))
     if model:
         if row["model"] == "-":
             raise Fail(EXIT_REFUSED, "%s takes no --model" % hid)

@@ -741,6 +741,20 @@ grok_cmd() {
     else printf 'command grok'; fi
 }
 
+# channels_q <q_args>: " '--channels=…'" (tmux-mcp's channel, claude-channels.sh)
+# unless q_args already names --channels, so a Claude session started before
+# the flag existed comes back with it and one that has it keeps its own. No
+# lib (CLAUDE_CHANNELS_LIB, for tests; tests' fake HOME has none): nothing.
+channels_q() {
+    if [ -z "${CLAUDE_CHANNELS_ARG+x}" ]; then
+        # shellcheck source=/dev/null
+        . "${CLAUDE_CHANNELS_LIB:-$HOME/.config/tmux/scripts/claude-channels.sh}" 2>/dev/null || CLAUDE_CHANNELS_ARG=""
+    fi
+    [ -n "$CLAUDE_CHANNELS_ARG" ] || return 0
+    case " $1" in *" '--channels'"*|*" '--channels="*) return 0 ;; esac
+    printf ' %s' "$(posix_quote "$CLAUDE_CHANNELS_ARG")"
+}
+
 # The same resume command restore-assistant-sessions.sh builds.
 build_cmd() {
     local tool="$1" sid="$2" cli_args="$3" model="$4" env_json="$5"
@@ -815,11 +829,12 @@ build_cmd() {
         # and replayed it became extra positionals, a new turn or a subcommand
         # (`update …`) run instead of the resume. A value-taking flag keeps its
         # one operand; the first bare word or `--` ends it all. Flag list =
-        # cvflag in assistant-restore.sh's JQ_PROG.
+        # cvflag in assistant-restore.sh's JQ_PROG (and claude-channels.sh's
+        # claude_channels_wanted copies it: keep the three in step).
         if [ "$tool" = claude ]; then
             case "$a" in
             --|[!-]*) break ;;
-            --model|--permission-mode|--add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--tools|--append-system-prompt|--system-prompt|--append-system-prompt-file|--system-prompt-file|--settings|--setting-sources|--mcp-config|--agents|--agent|--fallback-model|--session-id|--output-format|--input-format|--max-turns|--betas|--plugin-dir|--effort)
+            --model|--permission-mode|--add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--tools|--append-system-prompt|--system-prompt|--append-system-prompt-file|--system-prompt-file|--settings|--setting-sources|--mcp-config|--agents|--agent|--fallback-model|--session-id|--output-format|--input-format|--max-turns|--betas|--plugin-dir|--effort|--channels)
                 [ "$a" = --model ] && has_model=1
                 if [ "$i" -lt "$n" ]; then
                     q_args+=" $(posix_quote "$a") $(posix_quote "${words[i]}")"
@@ -894,11 +909,11 @@ build_cmd() {
         # abby, which rebuilds its settings, model, effort and gateway guard
         # itself — the same rule as stash.sh's unpark.
         if [[ "$env_prefix" == *"CLAUDE_CONFIG_DIR="*".claude-abby"* ]]; then
-            echo "command abby --resume $(posix_quote "$sid")"
+            echo "command abby$(channels_q "") --resume $(posix_quote "$sid")"
             return
         fi
         [ "$has_model" = 0 ] && [ -n "$model" ] && q_args+=" --model $(posix_quote "$model")"
-        echo "${env_prefix}command claude${q_args} --resume $(posix_quote "$sid")" ;;
+        echo "${env_prefix}command claude$(channels_q "$q_args")${q_args} --resume $(posix_quote "$sid")" ;;
     opencode) echo "${env_prefix}command opencode${q_args} -s $(posix_quote "$sid")" ;;
     codex)
         # The wrapper adds --no-daemon, which the tab/notch binding relies

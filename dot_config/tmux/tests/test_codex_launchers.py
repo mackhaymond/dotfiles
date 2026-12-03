@@ -11,6 +11,7 @@ Codex and the real tmux server are never reached.
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,12 +26,14 @@ BASH = shutil.which('bash')
 MODERN_BASH = bool(BASH) and subprocess.run(
     [BASH, '-c', '((BASH_VERSINFO[0] >= 4))'], capture_output=True).returncode == 0
 
-# Run each script's own code: closed-tabs' build_cmd function, and
-# assistant-restore's codex_cmd / grok_cmd lines, JQ program and rows= invocation.
+# Run each script's own code: closed-tabs' build_cmd function (and its
+# channels_q), and assistant-restore's codex_cmd / grok_cmd lines, JQ program
+# and rows= invocation.
 HARNESS = r'''
 set -u
 mode=$1
 if [ "$mode" = closed-tabs ]; then
+    eval "$(awk '/^channels_q\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$SCRIPTS/executable_closed-tabs.sh")"
     eval "$(awk '/^build_cmd\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$SCRIPTS/executable_closed-tabs.sh")"
     build_cmd "${TOOL:-codex}" s-1 "${CLI_ARGS---no-daemon -c k=v}" "${MODEL-}" "{}"
 else
@@ -172,6 +175,27 @@ class CodexLauncherTests(unittest.TestCase):
                 with self.subTest(script=script, cli_args=cli_args):
                     self.saved(cli_args, tool='claude', model=model)
                     self.assertEqual(self.command(script), expected)
+
+    def test_claude_resume_gets_the_channel_flag_once(self):
+        # tmux-mcp's channel (claude-channels.sh): a session saved without it
+        # comes back with it; one that has it (either spelling) keeps its own.
+        # The fake HOME has no lib, so the other tests see no flag.
+        arg = re.search(r"^CLAUDE_CHANNELS_ARG='([^']*)'",
+                        (SCRIPTS / 'claude-channels.sh').read_text(), re.M).group(1)
+        self.assertEqual(arg, '--channels=plugin:tmux-channel@tmux-mcp')
+        self.env['CLAUDE_CHANNELS_ARG'] = arg
+        cases = (
+            ('--verbose', f"command claude '{arg}' '--verbose' --resume 's-1'"),
+            ('--channels=plugin:x@y --verbose', "command claude '--channels=plugin:x@y' '--verbose' --resume 's-1'"),
+            ('--channels plugin:x@y fix it', "command claude '--channels' 'plugin:x@y' --resume 's-1'"),
+        )
+        for script in ('closed-tabs', 'assistant-restore'):
+            for cli_args, expected in cases:
+                with self.subTest(script=script, cli_args=cli_args):
+                    self.saved(cli_args, tool='claude')
+                    self.assertEqual(self.command(script), expected)
+        self.saved('-c k=v', tool='opencode')
+        self.assertNotIn('--channels', self.command('assistant-restore'))
 
     @unittest.skipUnless(shutil.which('nu'), 'needs nu')
     def test_nu_panes_get_a_line_nu_can_run(self):

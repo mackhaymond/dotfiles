@@ -936,7 +936,9 @@ held_detail_take() {
 #                       <for>" entries joined by "|", newest last. A prompt is
 #                       AGENT-VERIFIED iff an entry no older than 180 s has
 #                       sha1(trimmed prompt) or the prompt opens with
-#                       "[message from @<from>]"; the match is removed.
+#                       "[message from @<from>]"; the match is removed. A
+#                       channel delivery (<channel source="…inbox">) is
+#                       judged by its content (CHAN_JQ).
 #                       for=user (a reply to a message Mack's own turn sent)
 #                       counts as Mack's.
 #   @agent_turn_origin  "<user|agent> <turn_id> <from|->", per turn.
@@ -1074,6 +1076,8 @@ origin_read() {
 # background task/agent reporting back; it fires UserPromptSubmit with a new
 # prompt_id) or a subagent hand-back - which neither starts a turn of its own
 # origin nor upgrades one: it inherits. Bounded slice before the regex.
+# Line 2 reads a channel-wrapped prompt's content (CHAN_JQ's unchan, below:
+# run as "$TRIM_JQ$CHAN_JQ$TURN_JQ"); line 3 the prompt as it came.
 # Line 4: the payload's `source` (Claude 2.1.311: user | sdk | system |
 # loop_wakeup | schedule_wakeup | poll_event; absent on older CLIs), held to
 # [a-z_]. Read ONLY by RATE-LIMITED AGENTS' hold (a loop/schedule wake-up or
@@ -1084,8 +1088,8 @@ TURN_JQ='
 (.prompt_id // .turn_id // .promptId // "" | tostring | .[0:128]
  | if test("^[A-Za-z0-9_.:-]+$") then . else "-" end),
 (.prompt // "" | tostring | .[0:600]
- | ((capture("^[ \\t\\r\\n]*\\[message from @(?<h>[^\\]\\s|]{1,64})\\]") // {h: ""}).h),
-   (if test("^[ \\t\\r\\n]*(<task-notification>|Another Claude session sent a message:\\s*<agent-message )")
+ | (((unchan | capture("^[ \\t\\r\\n]*\\[message from @(?<h>[^\\]\\s|]{1,64})\\]")) // {h: ""}).h),
+   (if test("^[ \\t\\r\\n]*(<task-notification>|(Another Claude session sent a message:\\s*)?<agent-message )")
     then "sys" else "" end)),
 (.source // "" | tostring | .[0:32] | gsub("[^a-z_]"; ""))'
 
@@ -1098,6 +1102,30 @@ def trimws: tostring | explode as $c | ($c | length) as $n
   | (first(range(0; $n) | select($c[.] | ws | not)) // $n) as $a
   | (first(range($n - 1; $a - 1; -1) | select($c[.] | ws | not)) // ($a - 1)) as $b
   | $c[$a:$b + 1] | implode;
+'
+
+# CHANNEL DELIVERY. tmux-mcp can deliver a message as a Claude Code channel
+# event (sessions launched with claude-channels.sh's --channels flag) instead
+# of pasting it: the prompt the hooks see is then the content wrapped as
+#   <channel source="inbox" from="spike" pane="%12">
+#   [message from @handle] the text
+#   </channel>
+# (source may be "plugin:tmux-channel:inbox"; attribute order and extras
+# vary). unchan turns such a prompt into its inner content, trimmed, so the
+# prefix match (TURN_JQ), the hash (prompt_sha1) and the split case read a
+# channel delivery exactly like a pasted one. Only a prompt that OPENS with a
+# <channel> tag whose source is exactly "inbox" or "plugin:tmux-channel:inbox"
+# is touched (\A, not ^: jq's ^ also matches after any newline); every other
+# prompt, another plugin's channel included, passes unchanged. Without the
+# closing tag (TURN_JQ's 600-char slice of a long one) only the opening tag
+# goes. Needs TRIM_JQ's trimws.
+CHAN_JQ='
+def chanwrapped: test("\\A[ \\t\\r\\n]*<channel(\\s[^>]*)?\\ssource=\"(plugin:tmux-channel:)?inbox\"[^>]*>");
+def unchan:
+  if chanwrapped
+  then sub("\\A[ \\t\\r\\n]*<channel[^>]*>"; "") | trimws
+       | if endswith("</channel>") then .[0:-10] | trimws else . end
+  else . end;
 '
 
 # sha1 hex of stdin, or nothing. openssl is a C binary (~5 ms); shasum is
@@ -1119,11 +1147,12 @@ sha1_stdin() {
 # trimmed string, no newline added, straight into the hash: no $(...) ever
 # holds the text, so nothing is stripped. `lf` first turns CRLF and CR into
 # LF (split/join: linear, unlike gsub). Only computed when a fresh inbound
-# entry exists, so an ordinary prompt never pays for it.
+# entry exists, so an ordinary prompt never pays for it. A channel delivery
+# hashes its content, unwrapped (CHAN_JQ): what tmux-mcp hashed.
 prompt_sha1() {
     local s f='.prompt // "" | tostring'
     [ "$1" = lf ] && f="$f"' | split("\r\n") | join("\n") | split("\r") | join("\n")'
-    s=$("$JQ" -j "$TRIM_JQ$f"' | trimws' <<<"$payload" 2>/dev/null | sha1_stdin) || s=""
+    s=$("$JQ" -j "$TRIM_JQ$CHAN_JQ$f"' | unchan | trimws' <<<"$payload" 2>/dev/null | sha1_stdin) || s=""
     printf '%s' "$s"
 }
 
@@ -1149,22 +1178,25 @@ seen_for() {
 # records origin.kind ("human" for typed/queued prompts, "task-notification"
 # for injected ones; promptSource typed|queued|system, isMeta). A human row is
 # classified by @agent_inbound_seen's hash (its <for>) or the
-# "[message from @" opener; anything else INHERITS the current origin. Only
+# "[message from @" opener; anything else INHERITS the current origin. A
+# channel delivery's row (CHAN_JQ: whatever origin Claude records for it) is
+# classified the same way, by its unwrapped content. Only
 # the last 1 MB is read (a grep for the id first, so jq sees only that turn's
 # rows). Prints agent | user | inherit; nothing found prints user (LOUD).
 split_classify() {
     local id="$1" tp="$2" out kind pre txt h fo
     out=$(tail -c 1048576 "$tp" 2>/dev/null | grep -F "\"promptId\":\"$id\"" \
-        | "$JQ" -Rrn --arg id "$id" "$TRIM_JQ"'
+        | "$JQ" -Rrn --arg id "$id" "$TRIM_JQ$CHAN_JQ"'
             first(inputs | fromjson? | objects
               | select(.type == "user" and .promptId == $id)
               | . as $r | ($r.message.content) as $c
               | (if ($c | type) == "string" then $c
                  elif ($c | type) == "array" then
                    ([$c[] | select(type == "object" and .type == "text") | .text] | if length > 0 then join("\n") else empty end)
-                 else empty end) as $t
+                 else empty end) as $raw
+              | ($raw | unchan) as $t
               | (if ($r.origin.kind // "") == "human" or ($r.promptSource // "") == "typed"
-                    or ($r.promptSource // "") == "queued" then "human" else "sys" end)
+                    or ($r.promptSource // "") == "queued" or ($raw | chanwrapped) then "human" else "sys" end)
                 + "\t" + ($t | trimws | if startswith("[message from @") then "P" else "-" end)
                 + "\t" + ($t | trimws))' 2>/dev/null || true)
     if [ -z "$out" ]; then printf user; return 0; fi
@@ -3606,7 +3638,7 @@ case "$mode" in
         origin_read "$win"
         ctx_from=""
         if [ -n "$JQ" ] && [ -n "$payload" ]; then
-            tj=$("$JQ" -r "$TURN_JQ" <<<"$payload" 2>/dev/null || true)
+            tj=$("$JQ" -r "$TRIM_JQ$CHAN_JQ$TURN_JQ" <<<"$payload" 2>/dev/null || true)
         else
             tj=""
         fi

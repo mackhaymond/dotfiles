@@ -1891,7 +1891,12 @@ an `@agent_inbound` entry no older than 180 s has the prompt's hash or its
 `from` matches the prompt's `[message from @<from>]` opener. The hash is
 sha1 of the whole prompt trimmed of space, tab, CR and LF at both ends,
 exactly what tmux-mcp hashes; tmux's `paste-buffer` without `-r` turns LF
-into CR, so a miss is retried with CR/CRLF folded to LF. The matched entry
+into CR, so a miss is retried with CR/CRLF folded to LF. A channel delivery
+(a session launched with `claude-channels.sh`'s `--channels` flag gets the
+message as `<channel source="inbox" …>` + content + `</channel>`; source
+`inbox` or `plugin:tmux-channel:inbox`, nothing else) is judged
+by its content: `CHAN_JQ`'s `unchan` unwraps it before the hash, the opener
+match and the split case; any other prompt is untouched. The matched entry
 is removed, and stale ones with it. `for=user` (one-hop: A, in a turn Mack
 started, messaged B; B's reply to A within 2 h) counts as Mack's. Then:
 

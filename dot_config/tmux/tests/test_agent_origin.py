@@ -211,6 +211,55 @@ class OriginTests(OriginHarness):
         self.prompt(text, "p1")
         self.assertEqual(self.opt("@agent_turn_origin"), "agent p1 peer")
 
+    # --- channel deliveries (claude --channels: CHAN_JQ unwraps them) ---
+
+    @staticmethod
+    def chan(text, open_tag='<channel source="inbox" from="peer" pane="%12">'):
+        return "%s\n%s\n</channel>" % (open_tag, text)
+
+    def test_channel_wrapped_message_is_agent_origin(self):
+        self.set_opt("@agent_state", "idle")
+        text = self.deliver("please rerun the suite")
+        c = self.ctx(self.prompt(self.chan(text), "p1"))
+        self.assertTrue(c.startswith(CTX_START + "peer, not by Mack."), c)
+        self.assertEqual(self.opt("@agent_turn_origin"), "agent p1 peer")
+        self.assertFalse(self.has("@agent_inbound"))          # the match is consumed
+        self.assertEqual(self.stop("p1"), "")
+        self.assertEqual(self.opt("@agent_turn_result"), "p1 quiet idle")
+
+    def test_channel_wrapped_raw_message_matches_by_its_contents_hash(self):
+        # No opener, so only the hash of the inner content can match; the
+        # plugin-qualified source and another attribute order still count.
+        text = self.deliver("  plain body, no prefix\t\n", raw=True)
+        self.prompt(self.chan(text, '<channel pane="%12" from="peer" source="plugin:tmux-channel:inbox" ts="1">'), "p1")
+        self.assertEqual(self.opt("@agent_turn_origin"), "agent p1 peer")
+        self.assertFalse(self.has("@agent_inbound"))
+
+    def test_channel_wrapped_opener_matches_by_from(self):
+        # Hash misses (another body), the unwrapped opener names the sender.
+        self.deliver("one thing")
+        self.prompt(self.chan("[message from @peer] another thing"), "p1")
+        self.assertEqual(self.opt("@agent_turn_origin"), "agent p1 peer")
+
+    def test_channel_from_another_source_is_not_unwrapped(self):
+        # Only source="inbox" / "plugin:tmux-channel:inbox": not another
+        # plugin's channel, not one that merely ends in "inbox".
+        for n, tag in enumerate(('<channel source="telegram" from="peer">',
+                                 '<channel source="plugin:other:inbox" from="peer">'), 1):
+            text = self.deliver("plain body %d" % n, raw=True)
+            self.assertEqual(self.prompt(self.chan(text, tag), "p%d" % n), "")
+            self.assertEqual(self.opt("@agent_turn_origin"), "user p%d -" % n)
+            self.stop("p%d" % n)
+
+    def test_channel_text_mid_prompt_is_left_alone(self):
+        body = 'compare with this:\n<channel source="inbox" from="peer">\n[message from @peer] hi\n</channel>'
+        self.assertEqual(self.prompt(body, "p1"), "")
+        self.assertEqual(self.opt("@agent_turn_origin"), "user p1 -")
+        self.stop("p1")
+        # Pasted whole, it is hashed whole: nothing was cut out of it.
+        self.prompt(self.deliver(body, raw=True), "p2")
+        self.assertEqual(self.opt("@agent_turn_origin"), "agent p2 peer")
+
     # --- loud turns ---
 
     def test_user_turn_is_loud_and_prints_nothing(self):
@@ -554,6 +603,18 @@ class OriginTests(OriginHarness):
                             {"type": "tool_result", "tool_use_id": "t", "content": "x"}]}})
         self.stop("p2", msg="Status: green")
         self.assertEqual(self.opt("@agent_state"), "done")
+        self.assertEqual(self.opt("@agent_turn_result"), "p2 quiet done")
+
+    def test_split_case_queued_channel_message_is_quiet(self):
+        # Whatever origin Claude records for a channel row, its unwrapped
+        # content is classified like a pasted message's.
+        self.prompt("build it", "p1")
+        wrapped = self.chan(self.deliver("status?"))
+        self.prompt(wrapped, "p1")                    # mid-turn, recorded as seen
+        self.stop("p1")
+        self.write_rows({"type": "user", "promptId": "p2", "origin": {"kind": "channel"},
+                         "message": {"role": "user", "content": wrapped}})
+        self.stop("p2", msg="Status: green")
         self.assertEqual(self.opt("@agent_turn_result"), "p2 quiet done")
 
     def test_split_case_for_user_message_is_loud(self):

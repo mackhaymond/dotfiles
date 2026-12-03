@@ -129,6 +129,18 @@ class Unit(unittest.TestCase):
             self.assertEqual(c.exception.code, 13)
             with self.assertRaises(AS.Fail):
                 AS.launch_line(t["aider"], f)
+            # tmux-mcp's channel: claude and abby get claude-channels.sh's flag,
+            # `=` form (variadic --channels must not eat the prompt); others don't.
+            os.environ["AGENT_SPAWN_CHANNELS_LIB"] = str(SCRIPTS / "claude-channels.sh")
+            try:
+                ch = "'--channels=plugin:tmux-channel@tmux-mcp' "
+                self.assertEqual(AS.launch_line(t["claude"], f, "opus"),
+                                 "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; "
+                                 "command claude " + ch + "--model 'opus' " + ad + "-- " + q)
+                self.assertEqual(AS.launch_line(t["abby"], f), "command abby " + ch + ad + q)
+                self.assertEqual(AS.launch_line(t["codex"], f, "m1"), "command codex -m 'm1' -- " + q)
+            finally:
+                os.environ.pop("AGENT_SPAWN_CHANNELS_LIB", None)
         finally:
             AS.HOME = old_home
 
