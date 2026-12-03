@@ -39,7 +39,9 @@ All of these must hold:
    loaded read-only and called directly, because the program answers "nothing
    out" when it fails. Missing, failing or unreadable counts as armed.
 8. `stash.sh check` passes: busy, caffeinate, composer draft, subagents, and so
-   on.
+   on. A draft refuses only a tab idle under 8 h (`--force-idle` does not lift
+   that); past 8 h it is carried over (*The draft*), and
+   `STASH_CHECK_ALLOW_DRAFT=1` lets `check` pass the composer, nothing else.
 9. The agent is its shell's foreground job, its transcript is where `--resume`
    looks, and the plugin's session id for that pid matches its sessions file.
 10. Its model is known (see *The model*).
@@ -68,8 +70,8 @@ the last reply, and opusplan.
 
 1. A journal record is written (`journal/<window>.json`: pane, session, cwd,
    command, versions, the window options).
-2. The guards run once more, down to the composer. Then, with nothing in
-   between, SIGTERM, never -9.
+2. The guards run once more, down to the composer. A draft carried over is
+   read then (*The draft*). Then, with nothing in between, SIGTERM, never -9.
 3. Once the process is gone and the pane's shell is at its prompt (up to 30 s),
    one tmux command list clears the line with C-c, waits until the shell's
    line editor reads the fresh prompt, and enters ` clear; cd <cwd> &&
@@ -82,7 +84,8 @@ the last reply, and opusplan.
    go back, if the tab is still idle with no turn since. `@agent_since` keeps
    its old epoch, so age and the review popup's 8 h clock do not reset. A tab
    that moved on is left alone.
-5. The journal goes away, and `resurrect-save-soon.sh` saves the tab as an
+5. A draft carried over is pasted back (*The draft*).
+6. The journal goes away, and `resurrect-save-soon.sh` saves the tab as an
    agent again.
 
 A tick that died in the middle is finished by the next one: a tab that is back
@@ -99,7 +102,46 @@ notify call is bounded, a watchdog ends a tick after 8 min, and a lock older
 than 15 min is taken over. A tmux that stalls after the kill leaves the journal
 for the next tick.
 
-Kept: whatever the resume command keeps (launch flags), and the model. Not
+### The draft
+
+Text typed and not sent lives only in the process. Past 8 h idle it is carried
+over:
+
+1. Right before the kill, the window (off screen) is made 3000×200, since the
+   TUI hard-wraps the composer to its width. Its old size is written to
+   `resized` first; afterwards it is resized back and `window-size` unset
+   (unsetting alone leaves a window with no client at 3000×200), and a tick
+   that died in between is undone by the next. The read counts once the TUI
+   has redrawn that wide (its rules 2700+ long) and the box reads the same
+   twice. The capture keeps its escapes (`-e`) so that every dim run, Claude
+   Code's prompt suggestion, is dropped (stash.sh's `undim_lines`;
+   `has_unsent_input` reads the same way, so a box with only a suggestion in it
+   is empty). The draft is Claude Code's box (stash.sh's `claude_box`): the
+   rows between the last two rules on screen, a rule being a line that starts
+   with `────` in its first column (the box's own rows are indented, so a `─`
+   line in the draft is none), the first of them the `❯` row. `❯ ` off the
+   first row, two leading blanks off the rest where both are there, trailing
+   blanks and blank end rows off. Refused, and the tab left running: no box, an
+   empty box, no redraw, a box that does not settle, a line 1500+ long (it may
+   be wrapped), or any placeholder chip `[… #N…]` (pasted or truncated text, an
+   image: that content is not on screen).
+2. It goes into `drafts/<window>-<epoch>.txt` and the journal (`draft`); then
+   the tab is looked at once more (idle, off screen, the same process), and
+   the SIGTERM follows with nothing in between.
+3. Once the agent is back (a recovery too): when the tab is off screen, idle,
+   not used since the restart (no turn, no newer idle stamp), its new composer
+   reads empty (a suggestion in it does) and it has bracketed paste on (else a
+   newline would send it), up to 20 s, one tmux command list checks screen and
+   paste mode again and pastes it (`paste-buffer -p`). Never Enter. Then the
+   composer must hold it: the file goes, the log says `draft put back`.
+4. Otherwise (on screen, used, not empty, no bracketed paste, not seen) the
+   file stays and a toast says where. It is tried once: the journal marks it
+   before the paste, and a tick that ended mid-paste hands it over instead. A
+   failed restart's toast names the file too. A tick that died before the
+   signal keeps the file unless the draft is still to be seen in the composer.
+
+Kept: whatever the resume command keeps (launch flags), the model, and a
+draft carried over. Not
 kept, as with ⌘Z and a reboot restore: what was changed inside the session
 only, such as a permission mode switched since it started.
 
@@ -114,6 +156,8 @@ launchctl bootout gui/$(id -u)/com.mackhaymond.tmux-agent-refresh   # timer off
 ```
 
 State is in `~/.local/state/agent-refresh/`: `journal/`, `archive/` (given up
-on, the newest 50), `failed`, `log` (one line per tick with every skip and its
+on, the newest 50), `drafts/` (drafts not put back, 30 days), `resized` (a
+window being read, and its size before), `failed`, `log`
+(one line per tick with every skip and its
 reason, trimmed to 500 lines past 1000), `launchd.log`. `once` exits 0
 restarted, 3 refused, 1 failed.

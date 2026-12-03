@@ -1875,36 +1875,86 @@ PY
     return "$rc"
 }
 
+# A `capture-pane -e` capture (stdin) as plain lines, with every run drawn DIM
+# dropped: Claude Code draws its prompt suggestion dim in an EMPTY composer
+# (`❯ \e[2mdeploy\e[0m`), and a plain capture reads that as a draft. SGR 2 sets
+# dim, 22 or 0 clears it; the sub-params of 38/48/58 (;5;n, ;2;r;g;b) are
+# skipped so a palette index 2 is not read as dim, and a colon-form param is
+# one param. Every other escape (CSI, OSC, ESC x) goes, NBSP becomes a space.
+# tmux re-emits a line's attributes at its start, so each line starts undimmed.
+# (tmux-mcp's undim() in src/server.ts is the same rule.)
+undim_lines() {
+    LC_ALL=C perl -ne '
+        no warnings;
+        chomp; s/\r//g;
+        my ($l, $out, $dim, $last) = ($_, "", 0, 0);
+        while ($l =~ /\e\[([0-9;:]*)m|\e\][^\a\e]*(?:\a|\e\\)|\e[\[?][0-9;:?]*[ -\/]*[@-~]|\e[@-_]/g) {
+            my ($s, $e, $p) = ($-[0], $+[0], $1);
+            $out .= substr($l, $last, $s - $last) unless $dim;
+            $last = $e;
+            next unless defined $p;
+            my @ps = $p eq "" ? ("0") : split(/;/, $p, -1);
+            for (my $i = 0; $i < @ps; $i++) {
+                my $colon = index($ps[$i], ":") >= 0;
+                my ($h) = split(/:/, $ps[$i]);
+                my $c = (defined $h && $h ne "") ? $h + 0 : 0;
+                if ($c == 38 || $c == 48 || $c == 58) {
+                    $i += $ps[$i + 1] eq "5" ? 2 : $ps[$i + 1] eq "2" ? 4 : 0 unless $colon;
+                } elsif ($c == 2) { $dim = 1 }
+                elsif ($c == 22 || $c == 0) { $dim = 0 }
+            }
+        }
+        $out .= substr($l, $last) unless $dim;
+        $out =~ s/\xc2\xa0/ /g;
+        print "$out\n";'
+}
+# Claude Code's composer in a `capture-pane -e` capture (stdin), undimmed: the
+# rows between the LAST TWO rules on screen, a rule being a line that starts
+# with ──── in its FIRST column (a named session draws its name into the top
+# rule further on; the composer's own rows are indented, so a typed line of ─,
+# Claude's rendering of `---`, never counts as one), and the first of them its
+# `❯` row. Its rows on stdout, as they are; 2 = no box (a dialog or another
+# mode in place of it, a draft taller than the screen). Never an earlier `❯`
+# row of the history.
+claude_box() {
+    undim_lines | awk '
+        /^────/ { prev = last; last = NR }
+        { l[NR] = $0 }
+        END {
+            if (!prev || index(l[prev + 1], "❯") != 1) exit 2
+            for (k = prev + 1; k < last; k++) print l[k]
+        }'
+}
+
 # Text typed but not submitted lives only in the TUI's buffer and dies with the
-# process. The composer is the band between the LAST TWO horizontal rules — not
-# the text after the last one, which is the model/context status line and is
-# never empty.
+# process. The composer is Claude Code's box (claude_box) — not the text after
+# its closing rule, which is the model/context status line and is never empty —
+# and a dim prompt suggestion in it is no text.
 has_unsent_input() {
     # An empty target is NOT a no-op in tmux: `-t ''` resolves to the CURRENT
     # pane, so this would have inspected whatever the user was looking at
     # instead of the agent being parked. A session file whose "tmux" field
     # lacks the pane part produces exactly that.
     [ -n "${1:-}" ] || return 0
-    local cap
-    cap=$(tmux capture-pane -p -t "$1" 2>/dev/null) || return 0
+    local cap box
+    cap=$(tmux capture-pane -ep -t "$1" 2>/dev/null) || return 0
     [ -n "$cap" ] || return 0
-    # Fewer than two rules means the composer is not fully on screen (a tall
-    # draft pushes the opening rule off, and dialogs replace the band entirely).
-    # That is UNKNOWN, and unknown must mean "leave it running" — the previous
-    # `exit 1` read it as "no draft" and killed the agent, so the longer the
-    # unsent message the likelier it was destroyed.
-    printf '%s\n' "$cap" | awk '
-        { line[NR] = $0; if ($0 ~ /^─────/) { prev = last; last = NR } }
-        END {
-            if (!prev) exit 0        # composer not fully visible -> assume a draft
-            for (i = prev + 1; i < last; i++) {
-                s = line[i]
-                gsub(/^[[:space:]]*❯[[:space:]]*/, "", s)
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-                if (s != "") exit 0
-            }
-            exit 1
-        }'
+    # No box means the composer is not fully on screen (a tall draft pushes the
+    # opening rule off, and dialogs replace the box entirely). That is UNKNOWN,
+    # and unknown must mean "leave it running" — the previous `exit 1` read it
+    # as "no draft" and killed the agent, so the longer the unsent message the
+    # likelier it was destroyed.
+    box=$(printf '%s\n' "$cap" | claude_box) || return 0
+    printf '%s\n' "$box" | awk '
+        { s = $0; if (NR == 1) sub(/^❯/, "", s); gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); if (s != "") f = 1 }
+        END { exit f ? 0 : 1 }'
+}
+# The composer as `check` weighs it: STASH_CHECK_ALLOW_DRAFT=1 (agent-refresh.sh,
+# for a tab idle so long that it carries the draft over itself) passes a draft
+# there, and only there. Every other verb, and every other guard, as ever.
+check_unsent_input() {
+    [ -n "${STASH_DRY:-}" ] && [ "${STASH_CHECK_ALLOW_DRAFT:-}" = 1 ] && return 1
+    has_unsent_input "$@"
 }
 
 # The screen a suspended agent was showing, saved for the picker's preview.
@@ -1914,9 +1964,11 @@ has_unsent_input() {
 # splits it in half, borders come off both layers), so the TUI reflows to
 # exactly the width the preview renders at; -e keeps the colours.
 # resize-window pins window-size to manual, so it is unset again after the
-# capture or the window would come home tiny and stay that way.
+# capture or the window would come home tiny and stay that way; and it is sized
+# back first, since with no client on its session unsetting alone leaves it at
+# the snapshot's size.
 snapshot_pane() {
-    local win="$1" pane="$2" sid="$3" c="" r="" cols lines
+    local win="$1" pane="$2" sid="$3" c="" r="" cols lines ow="" oh="" sized=""
     [ -n "$win" ] && [ -n "$pane" ] && [ -n "$sid" ] || return 0
     read -r c r < <(tmux list-clients -F '#{client_width} #{client_height}' 2>/dev/null | head -1)
     case "$c" in ''|*[!0-9]*) c=0 ;; esac
@@ -1932,11 +1984,13 @@ snapshot_pane() {
             # The redraw is asynchronous — give the TUI a beat to take the
             # SIGWINCH. This runs after the tab is already off the bar, so
             # the wait is out of sight like the rest of the suspend.
-            tmux resize-window -t "$win" -x "$cols" -y "$lines" 2>/dev/null && sleep 0.6
+            read -r ow oh < <(tmux display-message -p -t "$win" '#{window_width} #{window_height}' 2>/dev/null)
+            tmux resize-window -t "$win" -x "$cols" -y "$lines" 2>/dev/null && { sized=1; sleep 0.6; }
         fi
     fi
     mkdir -p "$PREVIEW_DIR" 2>/dev/null
     tmux capture-pane -ep -t "$pane" > "$PREVIEW_DIR/$sid.ansi" 2>/dev/null
+    case "$ow$oh" in ''|*[!0-9]*) ;; *) [ -n "$sized" ] && tmux resize-window -t "$win" -x "$ow" -y "$oh" 2>/dev/null ;; esac
     tmux set-option -uw -t "$win" window-size 2>/dev/null
     # Snapshots whose cleanup path never ran (a crash, a kill from outside
     # this script) age out here rather than accumulating forever.
@@ -2458,7 +2512,7 @@ agent_guard() {
     if is_working "$a_status" "$a_sid" "$a_pid" "$win"; then
         GUARD_WHY="that agent is still working"; return 0
     fi
-    if has_unsent_input "$a_pane"; then
+    if check_unsent_input "$a_pane"; then
         GUARD_WHY="unsent text in the agent's composer"; return 0
     fi
     if [ -n "$(tmux show -wqv -t "$win" @agent_workflow 2>/dev/null)" ] || session_has_running_workflow "$a_pid"; then
@@ -2553,7 +2607,7 @@ classify_window() {
         [ "$?" = 0 ] && { CL_WHY="$GUARD_WHY"; return 0; }
         tab_busy "$win" && { CL_WHY="that agent is still working"; return 0; }
         case "$agent" in
-            claude|abby) has_unsent_input "$CL_PANE" && { CL_WHY="unsent text in the agent's composer"; return 0; } ;;
+            claude|abby) check_unsent_input "$CL_PANE" && { CL_WHY="unsent text in the agent's composer"; return 0; } ;;
         esac
         CL_KIND=pin; CL_AGENT="$agent"
         return 0

@@ -41,6 +41,14 @@
 # background tasks. What is added here is what only a restart loses without a trace: an
 # armed ScheduleWakeup, a cron, a Monitor, and the model it is on (HELPER scan).
 #
+# A DRAFT (text typed, not sent) refuses a tab idle under 8 h (DRAFT_IDLE;
+# --force-idle does not touch that rule). Past it, the draft is carried over:
+# read whole right before the kill (read_draft; refused if it cannot be: a
+# pasted-text or image chip, a composer not fully read), kept in the journal
+# and in drafts/, and pasted back, never sent, into the new composer (put_back)
+# once it is idle, off screen, empty and in bracketed paste. Tried once; if it
+# cannot be, the file stays and Mack is told where.
+#
 # CRASH RECOVERY: the journal is written before the kill and removed once the
 # agent is verified back, so a tick that died (logout, a reboot, a kill) is
 # finished by the next one: the resume is typed at most ONCE more; after that
@@ -49,12 +57,15 @@
 #
 # State: ${XDG_STATE_HOME:-~/.local/state}/agent-refresh/ — journal/*.json
 # (restarts in flight), archive/*.json (given up on), toasts/ (failures Mack may
-# not have seen), failed, log (bounded), lock/, launchd.log.
+# not have seen), drafts/ (drafts carried over and not yet back; 30 days),
+# resized (a window being read for its draft, and its size before), failed,
+# log (bounded), lock/, launchd.log.
 #
 # Environment (tests): AGENT_REFRESH_NOW (a fixed "now"; the age rules only),
 # AGENT_REFRESH_ALLOW_SOCKET (the one other server it may run on, its exact
 # socket path), AGENT_REFRESH_MCP_URLS (set = this list, even empty),
-# AGENT_REFRESH_EXIT_TICKS / _BACK_TICKS (0.25 s each), _TMUX_TIMEOUT,
+# AGENT_REFRESH_EXIT_TICKS / _BACK_TICKS (0.25 s each), _DRAFT_TICKS (0.5 s
+# each), _TMUX_TIMEOUT,
 # _TICK_MAX (s), _PMSET (a stand-in for pmset), STASH_SH, CLOSED_TABS_SH, NOTIFY_SH, SAVE_SOON_SH,
 # AGENT_BG_PENDING, AGENT_PAUSE_STATE_DIR, AGENT_STATE_NOTICE, XDG_STATE_HOME.
 #
@@ -106,6 +117,11 @@ bounded() {
 tmux() { bounded "${AGENT_REFRESH_TMUX_TIMEOUT:-10}" tmux "$@"; }
 
 MIN_IDLE=7200        # s idle before a restart (past the 1 h prompt cache)
+DRAFT_IDLE=28800     # s idle past which a draft is carried over, not refused
+DRAFT_COLS=3000      # the window's size while the draft is read (the TUI
+DRAFT_ROWS=200       # hard-wraps it); a line half that wide may be wrapped
+DRAFT_TICKS=${AGENT_REFRESH_DRAFT_TICKS:-40}  # 0.5 s each: 20 s for the new composer
+DRAFT_DAYS=30        # drafts/ files kept
 MIN_INSTALL_AGE=600  # s since the installed binary was written
 MAX_PER_TICK=3
 MIN_BATTERY=40       # %: below it on battery a tick begins no restart (`once` does)
@@ -124,6 +140,7 @@ FAILED="$STATE_DIR/failed"
 LOGFILE="$STATE_DIR/log"
 LOCK="$STATE_DIR/lock"
 TOASTS="$STATE_DIR/toasts"
+DRAFTS="$STATE_DIR/drafts"
 
 # What a restart may lose from the window: SessionEnd's clear_state unsets
 # @agent_since, _summary*, _detail* and _harness (agent-tab-indicator.sh), and
@@ -131,7 +148,7 @@ TOASTS="$STATE_DIR/toasts"
 # are touched by neither today; they are here in case that changes.
 SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @agent_detail @agent_detail_kind @agent_harness @agent_pinned @review_kept"
 
-dry=0 force_idle=0 verb="" only=""
+dry=0 force_idle=0 verb="" only="" c_draft=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run|-n) dry=1 ;;
@@ -542,7 +559,8 @@ def jload(path):
     try:
         d = json.load(open(path))
         opts = "\x1e".join(k[4:] + US + v for k, v in d.items() if k.startswith("opt:"))
-        keys = ("window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told").split()
+        keys = ("window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told "
+                "draft draft_file draft_done").split()
         out = ["j_%s=%s" % (k, shlex.quote(str(d.get(k, "")))) for k in keys]
         print("\n".join(out + ["j_opts=" + shlex.quote(opts)]))
     except Exception:
@@ -755,9 +773,14 @@ has_unsent() {   # <pane>
         _ "$STASH_SH" "$1" 2>/dev/null
     case $? in 1) return 1 ;; *) return 0 ;; esac
 }
-stash_check() {   # <window>: silent 0 = clear; else WHY
+# "draft": all but the composer (STASH_CHECK_ALLOW_DRAFT, `check` only).
+stash_check() {   # <window> [draft]: silent 0 = clear; else WHY
     local out rc
-    out=$(bounded 60 bash "$STASH_SH" check "$1" 2>/dev/null); rc=$?
+    if [ "${2:-}" = draft ]; then
+        out=$(bounded 60 env STASH_CHECK_ALLOW_DRAFT=1 bash "$STASH_SH" check "$1" 2>/dev/null); rc=$?
+    else
+        out=$(bounded 60 bash "$STASH_SH" check "$1" 2>/dev/null); rc=$?
+    fi
     [ "$rc" = 0 ] && [ -z "$out" ] && return 0
     out=${out%%$'\n'*}
     no "stash: ${out:-check failed ($rc)}"
@@ -802,10 +825,11 @@ record_failed() {   # <window> <sid> <version> <why>
 journal_of() { printf '%s/%s.json' "$JOURNAL" "${1#@}"; }
 
 # The parsed row's window, judged to the end: 0 = restart it, with c_cmd
-# and s_*; 1 = WHY. s_ver is set as soon as it is known.
+# and s_* (c_draft: its draft is carried over); 1 = WHY. s_ver is set as soon
+# as it is known.
 judge() {
     local out tool apid sid rc tp shell model
-    c_cmd=""
+    c_cmd="" c_draft=""
     s_ver=""
     row_ok; rc=$?
     [ "$rc" = 0 ] || [ "$dry" = 1 ] || return 1
@@ -830,7 +854,14 @@ judge() {
     { [ "$(ps_num tpgid "$r_ppid")" != "$r_ppid" ] && [ "$(ps_num pgid "$s_pid")" = "$(ps_num tpgid "$r_ppid")" ]; } \
         || { no "not its shell's foreground job"; return 1; }
 
-    stash_check "$r_win" || return 1
+    if ! stash_check "$r_win"; then
+        # Idle long enough overrules a draft (never --force-idle): it is carried
+        # over. Every other guard still holds.
+        case "$WHY" in *"unsent text in the agent's composer"*) ;; *) return 1 ;; esac
+        [ "$r_idle" -ge "$DRAFT_IDLE" ] || return 1
+        stash_check "$r_win" draft || return 1
+        c_draft=1
+    fi
 
     tp=$s_tp
     [ -n "$tp" ] || { no "its transcript is not under its directory (--resume would miss it)"; return 1; }
@@ -911,7 +942,7 @@ pending_toasts() {
 
 j_load() {   # <journal> → j_*; 1 = unreadable, 3 = could not ask
     local f out rc
-    for f in window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told opts; do eval "j_$f=''"; done
+    for f in window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told draft draft_file draft_done opts; do eval "j_$f=''"; done
     out=$(helper jload "$1" 2>/dev/null); rc=$?
     [ "$rc" -le 1 ] || return 3
     eval "$out"
@@ -944,8 +975,14 @@ fail() {   # <journal> <why> [running]
     # shellcheck disable=SC2012  # our own names
     ls -t "$ARCHIVE" 2>/dev/null | tail -n +51 | while IFS= read -r f; do rm -f "$ARCHIVE/$f"; done
     say "FAILED $j_window ($j_title): $2"
-    if [ -n "${3:-}" ]; then toast "Agent restart" "$j_title: $2"
-    else toast "Agent restart failed" "$j_title: $2. Bring it back: cd $(squote "$j_cwd") && $j_cmd"; fi
+    if [ -n "${3:-}" ]; then toast "Agent restart" "$j_title: $2.$(draft_note)"
+    else toast "Agent restart failed" "$j_title: $2.$(draft_note) Bring it back: cd $(squote "$j_cwd") && $j_cmd"; fi
+}
+# Where the loaded journal's draft waits, if it never went back.
+draft_note() {
+    [ -n "$j_draft_file" ] && [ -f "$j_draft_file" ] || return 0
+    case "$j_draft_done" in back|handed) return 0 ;; esac
+    printf ' Its unsent draft is in %s.' "$j_draft_file"
 }
 
 # Put the saved options back, if the tab is exactly as the restart left it:
@@ -977,6 +1014,223 @@ restore_opts() {   # (s_started: the new process's start)
 }
 RESTAMP_MAX=90   # s between a resumed process's start and its SessionStart
 
+# --- the draft ---------------------------------------------------------------------
+# The composer is stash.sh's claude_box, read from a `capture-pane -e` capture
+# with its dim runs (a prompt suggestion) dropped: "❯ " opens its first row,
+# two blanks indent the rest. box_rows: its rows, from a capture file; 2 = no
+# box on screen, anything else = could not tell.
+box_rows() {   # <capture file>
+    # shellcheck disable=SC2016
+    bounded 20 bash -c 'source "$1" count >/dev/null 2>&1; declare -F claude_box >/dev/null || exit 9; claude_box <"$2"' \
+        _ "$STASH_SH" "$1" 2>/dev/null
+}
+# The draft in those rows (stdin), as printed by `composer_lines`: the prompt
+# off, two leading blanks off the later rows only where both are there (so
+# another indent never eats a typed character), trailing blanks off, blank rows
+# at either end dropped. Exit 3: empty; 4: a placeholder chip, any `[… #N…]`
+# (pasted or truncated text, an image, a guide: its content is not on screen);
+# 5: a line long enough to have been wrapped.
+composer_lines() {   # <max line length>
+    awk -v max="$1" '
+        { line[NR] = $0 }
+        END {
+            n = 0
+            for (i = 1; i <= NR; i++) {
+                s = line[i]
+                if (i == 1) sub(/^❯ ?/, "", s)
+                else sub(/^  /, "", s)
+                sub(/[ \t]+$/, "", s)
+                out[++n] = s
+            }
+            a = 1; while (a <= n && out[a] == "") a++
+            b = n; while (b >= a && out[b] == "") b--
+            if (a > b) exit 3
+            for (i = a; i <= b; i++) {
+                if (out[i] ~ /\[[^]]* #[0-9]/) exit 4
+                if (length(out[i]) >= max) exit 5
+            }
+            for (i = a; i <= b; i++) print out[i]
+        }'
+}
+# The window resized to read a draft, and its size before: "<window> <width>
+# <height> <server start>" in SIZED from before the resize until it is put
+# back, so a tick that died in between (even by SIGKILL) is undone by the next
+# (unsize, from unlock and after the lock). resize-window pins window-size to
+# manual, and with no client on its session unsetting that alone leaves it at
+# the new size: it is resized back first.
+SIZED="$STATE_DIR/resized"
+size_up() {   # <window>
+    local wh
+    wh=$(tmux display-message -p -t "$1" '#{window_width} #{window_height}' 2>/dev/null) || return 1
+    case "$wh" in *' '*) ;; *) return 1 ;; esac
+    case "$wh" in *[!0-9\ ]*) return 1 ;; esac
+    mkdir -p "$STATE_DIR" && printf '%s %s %s\n' "$1" "$wh" "$SERVER_START" >"$SIZED" || return 1
+    tmux resize-window -t "$1" -x "$DRAFT_COLS" -y "$DRAFT_ROWS" >/dev/null 2>&1
+}
+unsize() {
+    local w x y srv out
+    [ -f "$SIZED" ] || return 0
+    read -r w x y srv <"$SIZED"
+    if [ "$srv" != "$SERVER_START" ]; then rm -f "$SIZED"; return 0; fi   # another server's window
+    if tmux resize-window -t "$w" -x "$x" -y "$y" >/dev/null 2>&1 \
+            && tmux set-option -uw -t "$w" window-size >/dev/null 2>&1; then
+        rm -f "$SIZED"; return 0
+    fi
+    # Gone for certain: nothing to put back. (A tmux that does not answer: later.)
+    out=$(tmux list-windows -a -F '#{window_id}' 2>/dev/null) && [ -n "$out" ] || return 0
+    case $'\n'"$out"$'\n' in *$'\n'"$w"$'\n'*) ;; *) rm -f "$SIZED" ;; esac
+    return 0
+}
+# How wide the widest rule in a capture file is (in ─).
+rule_width() {   # <capture file>
+    awk '{ n = gsub(/─/, ""); if (n > m) m = n } END { print m + 0 }' "$1"
+}
+# Read the draft whole → DRAFT; 1 = WHY. The window (off screen) is made wide
+# and tall first, as stash.sh's snapshot_pane does: the TUI hard-wraps the
+# composer, so at its own width a long line would come back broken in two.
+# Accepted once the TUI has redrawn at that width (its rules nearly that wide)
+# and the box reads the same twice (only the box: a status line may tick).
+read_draft() {   # <window> <pane>
+    local cur="" prev i=0 rc box="" tmp wide=0
+    DRAFT=""
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-refresh-draft.XXXXXX") || { no "its draft could not be read"; return 1; }
+    if ! size_up "$1"; then
+        unsize; rm -f "$tmp"; no "its window could not be resized to read the draft"; return 1
+    fi
+    sleep 0.6
+    while :; do
+        prev=$cur
+        if ! tmux capture-pane -ep -t "$2" >"$tmp" 2>/dev/null; then cur=""; rc=9; break; fi
+        box=$(box_rows "$tmp"); rc=$?
+        wide=$(rule_width "$tmp")
+        cur="$rc $wide"$'\n'"$box"
+        [ "$cur" = "$prev" ] && break
+        i=$((i + 1))
+        [ "$i" -lt 8 ] || { rc=8; break; }
+        sleep 0.3
+    done
+    unsize
+    rm -f "$tmp"
+    if [ "$rc" = 0 ] && [ "$wide" -lt $((DRAFT_COLS * 9 / 10)) ]; then rc=7; fi
+    case "$rc" in
+        0) DRAFT=$(printf '%s\n' "$box" | composer_lines $((DRAFT_COLS / 2))); rc=$? ;;
+    esac
+    case "$rc" in
+        0) return 0 ;;
+        2) no "its composer is not on screen whole, or not at its plain prompt" ;;
+        3) no "its composer read empty after all" ;;
+        4) no "its draft holds a placeholder (pasted text, an image), which would be lost" ;;
+        5) no "its draft has a line too long to read back whole" ;;
+        7) no "it did not redraw wide enough to read the draft whole" ;;
+        8) no "its composer did not settle" ;;
+        *) no "its draft could not be read" ;;
+    esac
+    DRAFT=""
+    return 1
+}
+# Right before the kill (c_draft): read the draft and keep it, in drafts/ and
+# in the journal. 1 = WHY. (restart looks once more after this, last.)
+keep_draft() {   # <journal> <window> <pane>
+    local f
+    read_draft "$2" "$3" || return 1
+    f="$DRAFTS/${2#@}-$(date +%s).txt"
+    if ! { mkdir -p "$DRAFTS" && ( umask 077; printf '%s\n' "$DRAFT" >"$f" ) \
+            && helper jset "$1" draft "$DRAFT" draft_file "$f" draft_done "" && j_load "$1"; }; then
+        rm -f "$f"; no "its draft could not be saved"; return 1
+    fi
+}
+# The draft could not go back: its file stays, and Mack is told where. Never
+# tried again (the journal says so).
+hand_over() {   # <journal> <why>
+    helper jset "$1" draft_done handed >/dev/null 2>&1
+    j_draft_done=handed
+    say "$j_window: its draft was not put back ($2); it is in $j_draft_file"
+    toast "Agent restart" "$j_title: its unsent draft could not be put back ($2). It is in $j_draft_file"
+}
+# The composer's rows now (undimmed), or nothing.
+box_now() {   # <pane>
+    local tmp
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-refresh-draft.XXXXXX") || return 1
+    tmux capture-pane -ep -t "$1" >"$tmp" 2>/dev/null && box_rows "$tmp"
+    rm -f "$tmp"
+}
+# The loaded journal's draft is in the pane's composer: its first line's start
+# (or, with "chip", Claude Code's chip for a long paste).
+draft_shows() {   # <pane> [chip]
+    local first cap
+    first=$(printf '%s\n' "$j_draft" | awk 'NF { sub(/^[[:space:]]+/, ""); print; exit }')
+    first=${first:0:20}
+    [ -n "$first" ] || return 1
+    cap=$(box_now "$1")
+    case "$cap" in *"$first"*) return 0 ;; esac
+    [ -n "${2:-}" ] && case "$cap" in *"[Pasted text #"*) return 0 ;; esac
+    return 1
+}
+# Put the loaded journal's draft back into the new composer, ONCE: off screen,
+# idle, the composer read empty (has_unsent: 1; 0 is "or cannot tell"), and in
+# bracketed paste, without which a newline in it would send it. One tmux
+# command list that checks screen and paste mode again, then pastes (-p), and
+# never Enter. 0 always: a draft never fails a restart.
+put_back() {   # <journal>
+    local i=0 why="" out w st on flag turn since buf="agent-refresh-draft-$$" d
+    [ -n "$j_draft" ] || return 0
+    case "$j_draft_done" in
+        back|handed) return 0 ;;
+        pasting) hand_over "$1" "a tick ended while it was being put back"; return 0 ;;
+    esac
+    while :; do
+        out=$(tmux display-message -p -t "$j_pane" "#{window_id}${US}#{@agent_state}${US}#{window_active_clients}${US}#{bracket_paste_flag}${US}#{@agent_turn_start}${US}#{@agent_since}" 2>/dev/null)
+        IFS="$US" read -r w st on flag turn since <<<"$out"
+        since=${since%% *}
+        case "$since" in ''|*[!0-9]*) since=0 ;; esac
+        if [ "$w" != "$j_window" ]; then why="tmux did not answer"
+        elif [ "$on" != 0 ]; then why="its tab is on screen"; break
+        elif [ -n "$st" ] && [ "$st" != idle ]; then why="it was in use first (state $st)"; break
+        # (A later tick's recovery, above all: a turn since the restart, or an
+        # idle stamp past the SessionStart's own, as restore_opts reads it.)
+        elif [ -n "$turn" ] || { [ "${s_started:-0}" -gt 0 ] 2>/dev/null && [ $((since - s_started)) -gt "$RESTAMP_MAX" ]; }; then
+            why="it was used since the restart"; break
+        elif [ -z "$st" ]; then why="it did not come back idle"
+        elif [ "$flag" != 1 ]; then why="Claude Code had no bracketed paste on"
+        elif has_unsent "$j_pane"; then why="its new composer did not read empty"
+        else why=""; break
+        fi
+        i=$((i + 1))
+        [ "$i" -lt "$DRAFT_TICKS" ] || break
+        sleep 0.5
+    done
+    [ -z "$why" ] || { hand_over "$1" "$why"; return 0; }
+    # From here on it may be in: never pasted twice.
+    helper jset "$1" draft_done pasting >/dev/null 2>&1 || { hand_over "$1" "its journal could not be written"; return 0; }
+    j_draft_done=pasting
+    d=$j_draft
+    # An argument ending in ; would end the tmux command (restore_opts).
+    case "$d" in *';') d="${d%;}\\;" ;; esac
+    tmux set-buffer -b "$buf" -- "$d" ';' \
+        if-shell -F -t "$j_pane" "#{&&:#{==:#{window_active_clients},0},#{bracket_paste_flag}}" \
+        "paste-buffer -p -d -b $buf -t $j_pane" >/dev/null 2>&1
+    # Pasting deletes the buffer.
+    if tmux show-buffer -b "$buf" >/dev/null 2>&1; then
+        tmux delete-buffer -b "$buf" >/dev/null 2>&1
+        hand_over "$1" "its tab came on screen, or bracketed paste went off"
+        return 0
+    fi
+    # Back: the composer holds text, and its first line (or Claude Code's chip
+    # for a long paste) is in it.
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 0.25
+        draft_shows "$j_pane" chip || continue
+        has_unsent "$j_pane" || continue
+        helper jset "$1" draft_done back >/dev/null 2>&1
+        j_draft_done=back
+        rm -f "$j_draft_file"
+        say "$j_window: draft put back"
+        return 0
+    done
+    hand_over "$1" "it did not show in the new composer"
+    return 0
+}
+
 # The conversation is back in a new process (s_*): put the options back, close the journal.
 finish() {   # <journal>
     local i=0
@@ -993,6 +1247,7 @@ finish() {   # <journal>
             2) say "$j_window is back, but tmux did not answer; the next tick puts its options back"; return 2 ;;
         esac
     done
+    put_back "$1"
     # The sidebar and the notch redraw on this notice (agent-tab-indicator.sh).
     local notice="${AGENT_STATE_NOTICE-com.mackhaymond.tmux.agent-state}"
     [ -n "$notice" ] && notifyutil -p "$notice" >/dev/null 2>&1
@@ -1079,16 +1334,21 @@ bring_back() {   # <journal>
 }
 
 # Right before the signal: the deep guards again, then the cheap facts and the
-# composer, read fresh. 1 = WHY.
+# composer, read fresh (a draft carried over, c_draft: still idle long enough).
+# 1 = WHY.
 last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
     WHY=""
-    stash_check "$1" || return 1
+    stash_check "$1" ${c_draft:+draft} || return 1
     parse_row "$(row_of "$1")"
     [ "$r_win" = "$1" ] && [ "$r_pane" = "$2" ] || { no "the tab changed"; return 1; }
     row_ok || return 1
     session_in "$1" "$3" && [ "$s_pid" = "$4" ] && [ "$s_sid" = "$6" ] || { no "its session changed"; return 1; }
     case "$s_status" in idle|shell) ;; *) no "session status $s_status"; return 1 ;; esac
-    has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; }
+    if [ -n "$c_draft" ]; then
+        [ "$r_idle" -ge "$DRAFT_IDLE" ] || { no "unsent text in the agent's composer"; return 1; }
+    else
+        has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; }
+    fi
     [ "$(tmux display-message -p -t "$2" "#{@agent_state}${US}#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "idle${US}0${US}$1" ] \
         && same_proc "$4" "$5" || { no "it was just used"; return 1; }
 }
@@ -1117,9 +1377,21 @@ restart() {
     if ! last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"; then
         rm -f "$j"; no "changed at the last moment: $WHY"; return 3
     fi
+    # The draft, read and kept right before the kill (off screen: nothing in
+    # between is Mack's); then, since that took a second or two, the cheap
+    # facts once more, LAST, with nothing but the kill after them.
+    if [ -n "$c_draft" ]; then
+        if ! keep_draft "$j" "$win" "$r_pane"; then
+            rm -f "$j"; no "its draft cannot be carried over: $WHY"; return 3
+        fi
+        if ! { [ "$(tmux display-message -p -t "$r_pane" "#{@agent_state}${US}#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "idle${US}0${US}$win" ] \
+                && same_proc "$pid" "$s_pstart"; }; then
+            rm -f "$j" "$j_draft_file"; no "changed at the last moment: it was just used"; return 3
+        fi
+    fi
     kill -TERM "$pid" 2>/dev/null
     helper jset "$j" phase signalled
-    say "restarting $win ($j_title): $j_from → $j_to, pid $pid, session $j_sid"
+    say "restarting $win ($j_title): $j_from → $j_to, pid $pid, session $j_sid${j_draft_file:+, its draft kept in $j_draft_file}"
     bring_back "$j"
 }
 
@@ -1153,6 +1425,12 @@ recover() {
             stuck "$j" "$age" "two Claude Code processes are in its tab"
         elif [ -n "$s_pid" ] && [ "$s_pid" = "$j_pid" ]; then
             if [ "$j_phase" != signalled ]; then
+                # Its draft file goes only if the draft is to be seen still in
+                # its own composer (the kill may have landed after all).
+                if [ -n "$(draft_note)" ]; then
+                    if draft_shows "$j_pane"; then rm -f "$j_draft_file"
+                    else hand_over "$j" "the restart was cut short and it is not in the composer"; fi
+                fi
                 rm -f "$j"
                 say "recovery: $j_window was never signalled; nothing to do"
             elif [ "$age" -ge 120 ]; then
@@ -1164,6 +1442,7 @@ recover() {
         elif [ "$live_rc" = 0 ]; then
             rm -f "$j" "$TOASTS/restarting-${j_window#@}"
             say "recovery: $j_window's session is running elsewhere"
+            [ -n "$(draft_note)" ] && toast "Agent restart" "$j_title is running elsewhere.$(draft_note)"
         elif [ -n "$s_pid" ]; then
             fail "$j" "another Claude Code session is in its tab"
         elif [ "$j_server" != "$SERVER_START" ]; then
@@ -1233,6 +1512,7 @@ lock() {
 }
 unlock() {
     [ "$LOCKED" = 1 ] || return 0
+    unsize
     kill "$WATCHDOG" 2>/dev/null
     local pid=""
     [ -f "$LOCK/pid" ] && read -r pid <"$LOCK/pid"
@@ -1258,6 +1538,8 @@ stop() {
 }
 if [ "$dry" = 0 ]; then
     lock || stop "another agent-refresh is running"
+    find "$DRAFTS" -name '*.txt' -mtime +"$DRAFT_DAYS" -delete 2>/dev/null
+    unsize   # a window a dead tick left resized
     [ "$verb" = check ] && { pending_toasts; recover; }
 fi
 installed || stop "$WHY"
@@ -1296,6 +1578,7 @@ if [ "$dry" = 1 ]; then
             if [ "$verb" = check ] && [ "$n" -gt "$MAX_PER_TICK" ]; then printf '    would restart on a later tick (max %s each):\n' "$MAX_PER_TICK"
             else printf '    WOULD RESTART:\n'; fi
             printf '    %s\n' "$(resume_line "$s_cwd" "$c_cmd")"
+            [ -n "$c_draft" ] && printf '    and the unsent draft in its composer is carried over (idle over %sh)\n' $((DRAFT_IDLE / 3600))
         else
             printf '    skip: %s\n' "$WHY"
         fi

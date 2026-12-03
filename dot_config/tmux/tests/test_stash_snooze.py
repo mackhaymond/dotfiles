@@ -408,6 +408,21 @@ class Snooze(Base):
         self.assertEqual(self.check(w), (3, "unsent text in the agent's composer — not parking it\n"))
         self.assertFalse(self.calls.exists())                     # never offered to close --pin
 
+    def test_check_may_pass_a_draft_and_only_that(self):
+        """STASH_CHECK_ALLOW_DRAFT (agent-refresh.sh carries the draft over):
+        `check` passes the composer, nothing else, and no other verb does."""
+        self.keep_one()
+        w = self.new_window()
+        self.run_job(self.pane(w), f"'{self.fake('claude')}' 1000")
+        self.env["STASH_CHECK_ALLOW_DRAFT"] = "1"
+        self.assertEqual(self.check(w), (0, ""))
+        self.assertFalse(self.calls.exists())
+        self.script("stash", w)
+        self.assertEqual(self.session_of(w), "main")              # a park still refuses it
+        w2 = self.new_window()
+        self.run_job(self.pane(w2), f"'{self.fake('ssh')}' 1000")
+        self.assertEqual(self.check(w2), (3, "ssh in the foreground — not parking it\n"))
+
     def test_a_snooze_refusal_says_not_snoozing(self):
         said = Path(self.tmp, "said")
         rec = Path(self.tmp, "notify-rec")

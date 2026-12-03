@@ -12,8 +12,13 @@ with its interpreter): it registers itself as Claude Code does
 empty composer, plays the SessionStart and SessionEnd hooks' part on its
 window's options, and exits on SIGTERM. Its version is what
 ~/.local/bin/claude links to, unless FAKE_VERSION says otherwise. SIGUSR1 puts
-a draft in its composer. agent-bg-pending is a stub module (one test asks the
-real one); home/stall makes every tmux call hang.
+a draft in its composer, as do FAKE_DRAFT and home/first-draft (several lines,
+the next start only); home/suggestion is drawn after it dim, as Claude Code's
+prompt suggestion is. With home/paste-mode it turns bracketed paste on and reads
+its input: a paste goes into its composer (home/composer), a newline outside
+one sends it (home/submitted), every byte goes to home/input.log.
+agent-bg-pending is a stub module (one test asks the real one); home/stall
+makes every tmux call hang.
 """
 import fcntl
 import json
@@ -48,15 +53,67 @@ FAKE_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 static volatile sig_atomic_t stop_now = 0;
 static volatile sig_atomic_t draft_now = 0;
+static volatile sig_atomic_t winch_now = 0;
 static void on_term(int s) { (void)s; stop_now = 1; }
 static void on_usr1(int s) { (void)s; draft_now = 1; }
-#define RULE "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n"
-static void draw(const char *draft) {
-    printf("hello\n" RULE "\xe2\x9d\xaf %s\n" RULE "  status\n", draft ? draft : "");
+static void on_winch(int s) { (void)s; winch_now = 1; }
+/* A rule as wide as the terminal (less one column), from its first column. */
+static void rule(void) {
+    struct winsize ws;
+    int n = 6, i;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 1) n = ws.ws_col - 1;
+    for (i = 0; i < n; i++) fputs("\xe2\x94\x80", stdout);
+    putchar('\n');
+}
+static char draft[16384], acc[32768];
+static size_t dl = 0, al = 0;
+static int in_paste = 0;
+/* The composer: "❯" and a no-break space before its first line, two blanks
+   before the rest; then, dim, the prompt suggestion in ~/suggestion, as Claude
+   Code draws one. */
+static void draw(const char *d) {
+    char p[2048], s[256] = "";
+    FILE *f;
+    snprintf(p, sizeof p, "%s/suggestion", getenv("HOME"));
+    if ((f = fopen(p, "r"))) { s[fread(s, 1, sizeof s - 1, f)] = 0; fclose(f); }
+    printf("hello\n");
+    rule();
+    printf("\033[39m\xe2\x9d\xaf\xc2\xa0");
+    for (d = d ? d : ""; *d; d++) { if (*d == '\n') printf("\n  "); else putchar(*d); }
+    if (*s) printf("\033[2m%s\033[0m", s);
+    printf("\n");
+    rule();
+    printf("  status\n");
     fflush(stdout);
+}
+static void put(const char *name, const char *mode, const char *text) {
+    char p[2048]; FILE *f;
+    snprintf(p, sizeof p, "%s/%s", getenv("HOME"), name);
+    if ((f = fopen(p, mode))) { fputs(text, f); fclose(f); }
+}
+static void add(char c) { if (dl < sizeof draft - 1) { draft[dl++] = c; draft[dl] = 0; } }
+/* paste-mode input: a bracketed paste goes into the composer (CR as a newline);
+   CR or LF outside one sends it (to ~/submitted). */
+static void input(const char *b, size_t n) {
+    size_t i = 0;
+    if (al + n > sizeof acc) al = 0;
+    memcpy(acc + al, b, n); al += n;
+    while (i < al) {
+        if (acc[i] == '\033' && al - i < 6) break;
+        if (!in_paste && al - i >= 6 && !memcmp(acc + i, "\033[200~", 6)) { in_paste = 1; i += 6; continue; }
+        if (in_paste && al - i >= 6 && !memcmp(acc + i, "\033[201~", 6)) { in_paste = 0; i += 6; continue; }
+        if (in_paste) add(acc[i] == '\r' ? '\n' : acc[i]);
+        else if (acc[i] == '\r' || acc[i] == '\n') { put("submitted", "a", draft); put("submitted", "a", "\n"); dl = 0; draft[0] = 0; }
+        else add(acc[i]);
+        i++;
+    }
+    memmove(acc, acc + i, al - i); al -= i;
+    put("composer", "w", draft);
 }
 static void hook(const char *what, int argc, char **argv) {
     char cmd[8192]; int i; size_t n;
@@ -65,15 +122,46 @@ static void hook(const char *what, int argc, char **argv) {
     system(cmd);
 }
 int main(int argc, char **argv) {
-    char p[2048];
-    signal(SIGTERM, on_term);
-    signal(SIGUSR1, on_usr1);
+    char p[2048], b[4096];
+    struct sigaction sa;
+    struct termios old, raw;
+    int paste = 0;
+    ssize_t n;
+    FILE *f;
+    memset(&sa, 0, sizeof sa);   /* no SA_RESTART: a signal ends read() */
+    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = on_usr1; sigaction(SIGUSR1, &sa, NULL);
+    /* Redrawn on a resize, as a TUI is; not with ~/no-redraw. */
+    snprintf(p, sizeof p, "%s/no-redraw", getenv("HOME"));
+    if (access(p, F_OK) != 0) { sa.sa_handler = on_winch; sigaction(SIGWINCH, &sa, NULL); }
     snprintf(p, sizeof p, "%s/broken", getenv("HOME"));
     if (access(p, F_OK) == 0) { puts("broken"); return 1; }
     hook("start", argc, argv);
-    draw(getenv("FAKE_DRAFT"));
+    if (getenv("FAKE_DRAFT")) { snprintf(draft, sizeof draft, "%s", getenv("FAKE_DRAFT")); dl = strlen(draft); }
+    /* ~/first-draft: a draft of several lines, for the next start only. */
+    snprintf(p, sizeof p, "%s/first-draft", getenv("HOME"));
+    if ((f = fopen(p, "r"))) { dl = fread(draft, 1, sizeof draft - 1, f); draft[dl] = 0; fclose(f); unlink(p); }
+    /* ~/paste-mode: bracketed paste on (DECSET 2004), its input read. */
+    snprintf(p, sizeof p, "%s/paste-mode", getenv("HOME"));
+    if (access(p, F_OK) == 0 && tcgetattr(0, &old) == 0) {
+        paste = 1; raw = old; raw.c_lflag &= ~(ICANON | ECHO); raw.c_iflag &= ~ICRNL; raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &raw);
+        printf("\033[?2004h");
+    }
+    draw(draft);
     snprintf(p, sizeof p, "%s/ignore-term", getenv("HOME"));
-    for (;;) { pause(); if (draft_now) { draft_now = 0; draw("half a thought"); } if (stop_now && access(p, F_OK) != 0) break; stop_now = 0; }
+    for (;;) {
+        if (paste) {
+            n = read(0, b, sizeof b - 1);
+            if (n > 0) { b[n] = 0; put("input.log", "a", b); input(b, (size_t)n); draw(draft); }
+            else if (n == 0) paste = 0;
+        } else pause();
+        if (draft_now) { draft_now = 0; snprintf(draft, sizeof draft, "half a thought"); dl = strlen(draft); draw(draft); }
+        if (winch_now) { winch_now = 0; draw(draft); }
+        if (stop_now && access(p, F_OK) != 0) break;
+        stop_now = 0;
+    }
+    if (paste) { printf("\033[?2004l"); fflush(stdout); tcsetattr(0, TCSANOW, &old); }
     hook("stop", argc, argv);
     return 0;
 }
@@ -754,6 +842,242 @@ class Refusals(Base):
         self.assertIn("unsent text", out)
         self.assertEqual(json.loads(seen.read_text())["phase"], "killing")
         self.assertEqual((self.records()[sid]["pid"], self.journals()), (pid, []))
+
+
+class Drafts(Base):
+    """A draft in the composer: refused under 8 h idle, carried over past it."""
+    DRAFT = "first line: it's #{x} $HOME; \"q\"\n    indented \\ two\n\nlast;"
+
+    def drafted(self, draft=None, idle=9 * HOUR, paste=True):
+        if paste:
+            (self.home / "paste-mode").touch()
+        (self.home / "first-draft").write_text(draft or self.DRAFT)
+        win, sid = self.agent(idle=idle)
+        return win, sid, self.records()[sid]["pid"]
+
+    def drafts(self):
+        d = self.state / "drafts"
+        return sorted(d.iterdir()) if d.exists() else []
+
+    def size_pinned(self, win):
+        return self.t("show-options", "-wqv", "-t", win, "window-size")
+
+    def test_under_8h_it_is_still_refused(self):
+        win, sid, pid = self.drafted(idle=8 * HOUR - 60)
+        self.refused(win, "unsent text")
+        self.refused(win, "unsent text", "--force-idle")       # that rule is not the 2 h one
+        self.opt(win, "@agent_since", f"{int(time.time()) - 60} idle")
+        self.refused(win, "unsent text", "--force-idle")
+        self.run_it("check")
+        self.run_it("once", win, "--force-idle", rc=3)
+        self.assertEqual((self.records()[sid]["pid"], self.journals(), self.drafts()), (pid, [], []))
+
+    def size(self, win):
+        return self.t("display", "-p", "-t", win, "#{window_width}x#{window_height}")
+
+    def test_past_8h_it_comes_back_into_the_new_composer_unsent(self):
+        win, sid, pid = self.drafted()
+        size = self.size(win)
+        out = self.run_it("once", win, "--dry-run")
+        self.assertIn("WOULD RESTART:", out)
+        self.assertIn("the unsent draft in its composer is carried over", out)
+        self.run_it("once", win)
+        rec = self.records()[sid]
+        self.assertNotEqual(rec["pid"], pid)
+        self.assertEqual(rec["version"], NEW)
+        # Pasted once, whole, as a bracketed paste, and nothing after it: no Enter.
+        self.assertEqual((self.home / "composer").read_text(), self.DRAFT)
+        time.sleep(0.5)
+        self.assertEqual((self.home / "input.log").read_bytes(), b"\x1b[200~" + self.DRAFT.replace("\n", "\r").encode() + b"\x1b[201~")
+        self.assertFalse((self.home / "submitted").exists())
+        self.assertIn("first line: it's #{x} $HOME", self.t("capture-pane", "-p", "-t", win))
+        self.assertIn("draft put back", self.log())
+        self.assertEqual((self.journals(), self.drafts(), self.toasts(), self.size_pinned(win)), ([], [], [], ""))
+        # Sized back (no client on its session: unsetting window-size alone
+        # would leave it 3000 wide), and nothing left to undo.
+        self.assertEqual(self.size(win), size)
+        self.assertFalse((self.state / "resized").exists())
+
+    def test_a_line_of_rules_in_the_draft_does_not_end_it(self):
+        """Claude draws markdown `---` as a row of ─: in the draft it is indented."""
+        draft = "look at this table:\n──────────\n| a | b |\nwhat do you think?"
+        win, sid, pid = self.drafted(draft)
+        self.assertTrue(self.unsent(win))
+        self.run_it("once", win)
+        self.assertNotEqual(self.records()[sid]["pid"], pid)
+        self.assertEqual((self.home / "composer").read_text(), draft)
+        self.assertEqual((self.drafts(), self.toasts()), ([], []))
+
+    def box(self, text):
+        r = subprocess.run(["bash", "-c", 'source "$1" count >/dev/null 2>&1; claude_box', "_",
+                            str(SCRIPTS / "executable_stash.sh")], input=text, env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout
+
+    def test_the_box_is_between_the_last_two_rules(self):
+        R, P = "─" * 20, "\x1b[39m❯\xa0"
+        # A named session's top rule; a rule-like row in the draft (indented).
+        self.assertEqual(self.box(f"x\n──── my-agent {R}\n{P}a\n  {R}\n  b\n{R}\n  status\n"),
+                         (0, f"❯ a\n  {R}\n  b\n"))
+        # The last box is not the `❯` prompt (bash mode): no box, not the history's.
+        self.assertEqual(self.box(f"{R}\n{P}old\n{R}\nout\n{R}\n! ls\n{R}\n  status\n")[0], 2)
+        self.assertEqual(self.box(f"{P}x\n{R}\n  status\n")[0], 2)            # one rule
+
+    def test_without_a_redraw_at_the_new_width_it_is_refused(self):
+        (self.home / "no-redraw").touch()
+        win, sid, pid = self.drafted("a draft")
+        size = self.size(win)
+        out = self.run_it("once", win, rc=3)
+        self.assertIn("did not redraw", out)
+        self.assertEqual((self.records()[sid]["pid"], self.journals(), self.drafts()), (pid, [], []))
+        self.assertEqual((self.size(win), self.size_pinned(win)), (size, ""))
+
+    def test_a_window_a_dead_tick_left_resized_is_sized_back(self):
+        win, sid = self.agent(idle=HOUR)          # (nothing to restart)
+        size = self.size(win)
+        start = self.t("display", "-p", "-t", win, "#{start_time}")
+        self.state.mkdir(parents=True)
+        (self.state / "resized").write_text(f"{win} {size.replace('x', ' ')} {start}\n")
+        self.t("resize-window", "-t", win, "-x", "3000", "-y", "200")
+        self.assertEqual((self.size(win), self.size_pinned(win)), ("3000x200", "manual"))
+        self.run_it("check")
+        self.assertEqual((self.size(win), self.size_pinned(win)), (size, ""))
+        self.assertFalse((self.state / "resized").exists())
+
+    def test_stash_snapshot_puts_the_size_back(self):
+        """stash.sh's snapshot_pane, on a window in a session with no client."""
+        self.t("new-session", "-d", "-s", "stash", "-x", "90", "-y", "25", "sleep 900")
+        win = self.t("display", "-p", "-t", "stash:", "#{window_id}")
+        pane = self.t("display", "-p", "-t", win, "#{pane_id}")
+        size = self.size(win)
+        self.t("select-window", "-t", "main:0")
+        self.attach()
+        subprocess.run(["bash", "-c", 'source "$1" count >/dev/null 2>&1; snapshot_pane "$2" "$3" sid1', "_",
+                        str(SCRIPTS / "executable_stash.sh"), win, pane], env=self.env, capture_output=True, timeout=30)
+        self.assertTrue(list(self.home.glob("state/**/sid1.ansi")))
+        self.assertEqual((self.size(win), self.size_pinned(win)), (size, ""))
+
+    def unsent(self, win):
+        """stash.sh's has_unsent_input on the window's pane."""
+        pane = self.t("display", "-p", "-t", win, "#{pane_id}")
+        r = subprocess.run(["bash", "-c", 'source "$1" count >/dev/null 2>&1; has_unsent_input "$2"', "_",
+                            str(SCRIPTS / "executable_stash.sh"), pane], env=self.env, capture_output=True, timeout=30)
+        return r.returncode == 0
+
+    def test_a_dim_suggestion_is_no_draft(self):
+        """Claude Code draws its prompt suggestion dim in an empty composer."""
+        (self.home / "suggestion").write_text("deploy")
+        win, sid = self.agent()
+        self.assertIn("deploy", self.t("capture-pane", "-p", "-t", win))
+        self.assertFalse(self.unsent(win))
+        self.taken(win)                                            # stash.sh check passes it
+        win2, _ = self.agent(env="FAKE_DRAFT=typed")
+        self.assertTrue(self.unsent(win2))
+        self.refused(win2, "unsent text")
+
+    def test_past_8h_a_suggestion_alone_is_a_plain_restart(self):
+        (self.home / "suggestion").write_text("deploy")
+        (self.home / "paste-mode").touch()
+        win, sid = self.agent(idle=9 * HOUR)
+        pid = self.records()[sid]["pid"]
+        out = self.run_it("once", win, "--dry-run")
+        self.assertIn("WOULD RESTART:", out)
+        self.assertNotIn("carried over", out)
+        self.run_it("once", win)
+        self.assertNotEqual(self.records()[sid]["pid"], pid)
+        time.sleep(0.5)
+        self.assertFalse((self.home / "input.log").exists())       # nothing pasted
+        self.assertNotIn("draft", self.log())
+        self.assertEqual((self.drafts(), self.journals(), self.toasts()), ([], [], []))
+
+    def test_only_the_typed_part_is_carried_over(self):
+        (self.home / "suggestion").write_text(" and then ship it")
+        win, sid, pid = self.drafted("typed\n  part")
+        self.run_it("once", win)
+        self.assertNotEqual(self.records()[sid]["pid"], pid)
+        self.assertEqual((self.home / "composer").read_text(), "typed\n  part")
+        self.assertEqual((self.home / "input.log").read_bytes(), b"\x1b[200~typed\r  part\x1b[201~")
+        self.assertFalse((self.home / "submitted").exists())
+        self.assertEqual((self.drafts(), self.toasts()), ([], []))
+
+    def test_a_pasted_text_or_image_chip_refuses_it(self):
+        for chip in ("[Pasted text #1 +20 lines]", "look at [Image #2]", "[...Truncated text #3 +40 lines...]",
+                     "[✦ Team setup guide #1 +12 lines]"):
+            with self.subTest(chip):
+                win, sid, pid = self.drafted(f"see\n{chip} here", paste=False)
+                self.assertIn("carried over", self.run_it("once", win, "--dry-run"))   # (not read yet)
+                out = self.run_it("once", win, rc=3)
+                self.assertIn("placeholder", out)
+                self.assertEqual((self.records()[sid]["pid"], self.journals(), self.drafts()), (pid, [], []))
+                self.assertEqual(self.size_pinned(win), "")
+
+    def test_without_bracketed_paste_it_is_kept_and_told(self):
+        win, sid, pid = self.drafted("just one line", paste=False)
+        self.run_it("once", win, env={"AGENT_REFRESH_DRAFT_TICKS": "4"})
+        self.assertNotEqual(self.records()[sid]["pid"], pid)
+        [f] = self.drafts()
+        self.assertEqual(f.read_text(), "just one line\n")
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        [toast] = self.toasts()
+        self.assertEqual(toast[7], "Agent restart")
+        self.assertIn("bracketed paste", toast[9])
+        self.assertIn(str(f), toast[9])
+        self.assertNotIn("just one line", self.t("capture-pane", "-p", "-t", win))
+        self.assertEqual(self.journals(), [])
+        self.run_it("check")
+        self.assertEqual((len(self.toasts()), self.drafts()), (1, [f]))
+
+    def test_recovery_puts_it_back_once(self):
+        (self.home / "paste-mode").touch()
+        f = self.state / "drafts/x.txt"
+        f.parent.mkdir(parents=True)
+        f.write_text("from the journal\n")
+        win, sid, _ = Recovery.crashed(self, draft="from the journal", draft_file=str(f))
+        self.run_it("check")
+        self.assertEqual(self.records()[sid]["version"], NEW)
+        self.assertEqual(((self.home / "composer").read_text(), self.drafts(), self.toasts()), ("from the journal", [], []))
+        # A tick that ended mid-paste: never pasted again, handed over.
+        (self.home / "composer").unlink()
+        f.write_text("again\n")
+        win, sid, _ = Recovery.crashed(self, draft="again", draft_file=str(f), draft_done="pasting")
+        self.run_it("check")
+        self.assertEqual(self.records()[sid]["version"], NEW)
+        self.assertFalse((self.home / "composer").exists())
+        self.assertEqual(self.drafts(), [f])
+        self.assertIn(str(f), self.toasts()[0][9])
+
+    def a_draft_file(self, text):
+        f = self.state / "drafts/x.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text + "\n")
+        return f
+
+    def test_a_late_recovery_after_a_turn_does_not_paste(self):
+        (self.home / "paste-mode").touch()
+        f = self.a_draft_file("too late")
+        win, sid, _ = Recovery.crashed(self, typed="1", draft="too late", draft_file=str(f))
+        self.start(win, sid, version=NEW)
+        self.opt(win, "@agent_since", f"{int(time.time()) + 300} idle")   # a turn ended since
+        self.run_it("check")
+        self.assertFalse((self.home / "composer").exists())
+        self.assertEqual((self.drafts(), self.journals()), ([f], []))
+        self.assertIn("used since the restart", self.toasts()[0][9])
+
+    def test_never_signalled_keeps_the_file_unless_the_draft_is_still_there(self):
+        for there in (True, False):
+            with self.subTest(there=there):
+                f = self.a_draft_file("still here")
+                if there:
+                    (self.home / "first-draft").write_text("still here")
+                win, sid, _ = Recovery.crashed(self, phase="killing", kill=False, draft="still here", draft_file=str(f))
+                pid = self.records()[sid]["pid"]
+                self.run_it("check", env={"AGENT_REFRESH_MCP_URLS": "http://127.0.0.1:1/"})
+                self.assertEqual((self.records()[sid]["pid"], self.journals()), (pid, []))
+                if there:
+                    self.assertEqual((self.drafts(), self.toasts()), ([], []))
+                else:
+                    self.assertEqual(self.drafts(), [f])
+                    self.assertIn(str(f), self.toasts()[-1][9])
 
 
 class Failures(Base):
