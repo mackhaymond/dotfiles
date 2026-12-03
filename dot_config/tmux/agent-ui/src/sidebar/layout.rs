@@ -438,6 +438,7 @@
 //! ([`band`]: apart from every card shade), the stash selection (SOLID
 //! mauve with crust ink, the tab bar's selected tab: [`sel_row`]), toasts (`surface0`), and the solid chips. Dim text is `overlay2`.
 
+use super::mode::Mode;
 use super::pause::{Held, Phase};
 use super::status::{ink_on, ink_rgb, tmux_colour, Bar, Kind, Toast, ToastId, Usage};
 use crate::actions::watcher_problem;
@@ -955,6 +956,9 @@ pub struct Opts {
     /// on a family chip, [`Target::Kids`]); every other family is folded
     /// into its parent's chip.
     pub kids_open: Vec<String>,
+    /// The width mode ([`super::mode`]): anything but Full is drawn by
+    /// [`compact`] instead of the ladder below.
+    pub mode: Mode,
 }
 
 /// The working spinner: braille, one cell, ten frames.
@@ -4883,6 +4887,10 @@ pub const STEPS: [Step; 4] = [
 /// spaces, the last row; then the live toasts as cards over its top. Always
 /// exactly `height` rows of exactly `width` cells.
 pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
+    // Compact and rail have their own renderer (the one hook into this file).
+    if opts.mode != Mode::Full {
+        return compact::layout(view, width, height, opts);
+    }
     let (w, h) = (usize::from(width), usize::from(height));
     let mut frame = Frame { width, height, ..Frame::default() };
     if w == 0 || h == 0 {
@@ -5218,6 +5226,8 @@ pub fn to_ansi(buf: &Buffer) -> String {
     }
     out
 }
+
+mod compact;
 
 #[cfg(test)]
 mod tests;

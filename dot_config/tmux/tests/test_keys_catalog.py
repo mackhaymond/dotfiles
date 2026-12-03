@@ -345,6 +345,11 @@ class Live(unittest.TestCase):
             self.assertIn("-x '##{E:@popup_x}'", b)
             self.assertIn(f"'#{{@space_agent_ui}}' launch {flag}--client '#{{client_tty}}' --pane '#{{pane_id}}'", b)
 
+    def test_cmd_shift_b_cycles_the_sidebar_width(self):
+        # ⌘⇧B (User29): `agent-ui sidebar-mode cycle` for the pressing client.
+        b = self.bound("root", "User29")
+        self.assertIn("'#{@space_agent_ui}' sidebar-mode cycle --client '#{client_tty}' >/dev/null 2>&1; true", b)
+
 
 @unittest.skipIf(TMUX is None, "no tmux")
 class LiveWithoutAgentUi(Live):
@@ -365,6 +370,12 @@ class LiveWithoutAgentUi(Live):
             b = self.bound("root", key)
             self.assertIn("launch: agent-ui is not installed", b)
             self.assertNotIn("display-popup", b)
+
+    def test_cmd_shift_b_cycles_the_sidebar_width(self):
+        # No binary: ⌘⇧B only says so.
+        b = self.bound("root", "User29")
+        self.assertIn("sidebar: agent-ui is not installed", b)
+        self.assertNotIn("sidebar-mode", b)
 
 
 if __name__ == "__main__":

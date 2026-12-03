@@ -5,6 +5,9 @@
 //!   base64 "MQ==") that wezterm.lua's CMD+B looks for, and the pane title
 //!   `agent-strip` as a second marker. Write it once at start, before the
 //!   alternate screen.
+//! - Width: [`mode_var`] sets the user var `agent_strip_mode` (the width
+//!   mode's word, [`crate::sidebar::mode`]); wezterm.lua resizes the split on
+//!   it. The sidebar never resizes itself.
 //! - Mouse: the Python enables ONLY button tracking + SGR reports
 //!   ([`MOUSE_ON`] = DECSET 1000 + 1006). crossterm's `EnableMouseCapture`
 //!   also turns on 1002/1003 (motion), which floods a sidebar with events;
@@ -38,6 +41,37 @@ pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
 /// OSC 1337 SetUserVar=agent_strip=MQ== (base64 "1") + OSC 2 title.
 pub fn strip_marker() -> String {
     format!("\x1b]1337;SetUserVar={STRIP_VAR}=MQ==\x07\x1b]2;{STRIP_TITLE}\x07")
+}
+
+/// The user var the sidebar tells WezTerm its width mode by
+/// ([`crate::sidebar::mode`]); wezterm.lua's user-var-changed handler
+/// resizes the split on it (compact 14 columns, rail 4, full the width
+/// remembered for that tab).
+pub const MODE_VAR: &str = "agent_strip_mode";
+
+/// OSC 1337 SetUserVar=agent_strip_mode=<base64 of the mode's word>, BEL
+/// terminated like [`strip_marker`]. The sidebar writes it once at start
+/// and then only when the mode it shows changes.
+pub fn mode_var(m: crate::sidebar::mode::Mode) -> String {
+    format!("\x1b]1337;SetUserVar={MODE_VAR}={}\x07", base64(m.name().as_bytes()))
+}
+
+/// Standard base64 (RFC 4648, `=` padded): what SetUserVar's value is.
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// The wezterm binary: `--wezterm <path>`, else
@@ -250,6 +284,16 @@ mod tests {
     #[test]
     fn marker() {
         assert_eq!(strip_marker(), "\x1b]1337;SetUserVar=agent_strip=MQ==\x07\x1b]2;agent-strip\x07");
+    }
+
+    /// The mode var's exact bytes (base64 checked against `base64(1)`).
+    #[test]
+    fn mode_var_bytes() {
+        use crate::sidebar::mode::Mode;
+        assert_eq!(mode_var(Mode::Full), "\x1b]1337;SetUserVar=agent_strip_mode=ZnVsbA==\x07");
+        assert_eq!(mode_var(Mode::Compact), "\x1b]1337;SetUserVar=agent_strip_mode=Y29tcGFjdA==\x07");
+        assert_eq!(mode_var(Mode::Rail), "\x1b]1337;SetUserVar=agent_strip_mode=cmFpbA==\x07");
+        assert_eq!([base64(b""), base64(b"1"), base64(b"ab"), base64(b"abc")], ["", "MQ==", "YWI=", "YWJj"]);
     }
 
     #[test]

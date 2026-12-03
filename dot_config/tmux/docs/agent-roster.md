@@ -837,7 +837,59 @@ described in the rest of this section; it was not changed.**
   `--wezterm <executable_dir>/wezterm`.
 - **Window size**: while the strip is open the tmux client is 35 columns
   narrower (34 + the split line); tmux resizes the window as for any terminal
-  resize, and it grows back when the strip closes.
+  resize, and it grows back when the strip closes. Compact and rail (below)
+  give most of that back.
+- **Width modes** (agent-ui only; the Python strip has one width). Three:
+
+  | mode | cols | rows |
+  |---|---|---|
+  | `full` | the remembered width (34 the first time) | the layout above |
+  | `compact` | 14 (`STRIP_COMPACT_COLS`) | a letter cap coloured by state, a status glyph, the short name |
+  | `rail` | 4 (`STRIP_RAIL_COLS`) | letter caps only |
+
+  The mode belongs to the tmux WINDOW the strip's client is on, so hopping
+  windows changes it. **Auto**: `compact` while any pane of that window has
+  the pane option `@pdfpane` (pdfpane.nvim's sixel PDF split sets it) or
+  `@sidebar_compact`, else `full`. Other wide viewers can opt in by setting
+  `@sidebar_compact 1` on their pane, then posting the focus notice
+  (`notifyutil -p com.mackhaymond.tmux.focus`; nothing else wakes the
+  sidebar for a pane option, so it would wait for the 5 s fallback), and the
+  same when they clear it. **Pin**: the window option
+  `@sidebar_mode_pin` = `full` | `compact` | `rail` overrides auto.
+  **⌘⇧B** (WezTerm `\e[9142~`, tmux `User29`, bound above spaces.conf's
+  `%if`, so spaces on or off) runs `agent-ui sidebar-mode cycle --client
+  <tty>`: one step full → compact → rail → full from the mode in effect,
+  pinned; a step that lands on what auto would pick drops the pin instead,
+  so the window follows its panes again. Without agent-ui, ⌘⇧B only says so.
+  **The resize**: agent-ui sets the user var `agent_strip_mode` (OSC 1337
+  SetUserVar, `full|compact|rail`) from inside the strip. A window HOP is
+  settled first (600 ms, so a burst of hops resizes once); ⌘⇧B, and a PDF
+  opening or closing in the same window, apply at once. wezterm.lua's
+  `user-var-changed` handler sizes that pane: compact / rail to their
+  constant, full to the width that strip had when it left full (else the
+  remembered one), by `wezterm cli adjust-pane-size --pane-id <strip>
+  --amount <|delta|> <dir>` in the background. The CLI and not
+  `AdjustPaneSize`: both move the divider of the split above the TAB's
+  active pane, Right growing the first (left) child, but the CLI finds the
+  tab from `--pane-id`, so a strip in a background tab resizes its own tab;
+  the action would hit the window's active tab. It ASSUMES the strip is the
+  tab's top-level side-by-side split beside the tmux pane, as CMD+B makes
+  it; a hand-made WezTerm split beside the tmux pane would get its divider
+  moved instead. Strip on the right (the second child): grow = `Left`,
+  shrink = `Right`; on the left, flipped. The side is read from the layout
+  (`panes_with_info`'s `left`), `STRIP_SIDE` only when that fails. A zoomed
+  tab would ignore it, so nothing is sent; the width catches up at the next
+  mode change. Staying in full never resizes (a dragged full strip keeps
+  its drag). **Fast changes**: the resize lands after the handler returns,
+  so a second change right behind it (⌘⇧B ⌘⇧B) would still read the old
+  width; for 2 s after a resize (`STRIP_SETTLE_S`) the handler counts from
+  the width it COMMANDED, after that from the live one (a drag is
+  respected). Per strip, `wezterm.GLOBAL` keeps its mode, its full width
+  and the last command (`agent_strip_{mode,full,target,at}_<pane id>`;
+  CMD+B's close clears them). **The state file holds only a FULL width**:
+  `~/.local/state/agent-ui-strip-cols` is written only at CMD+B's close,
+  and then only when `agent_strip_mode` is unset or `full`. Never 14 or 4,
+  nor a width a smaller display forced on a strip on its way to compact.
 - **Trying it by hand** without touching the real client:
   `agent-roster.py --strip --client /dev/ttys999` pins a (fake) client and
   never calls `wezterm cli list`; clicks still run agent-jump.sh, so point

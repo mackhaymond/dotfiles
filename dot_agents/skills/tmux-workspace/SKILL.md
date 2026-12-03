@@ -150,6 +150,26 @@ whole UI and the tmux status line is off. Top to bottom:
 - **PARKED** and its count (the stash; a click opens the unpark picker), with
   up to 3 parked tabs listed when there is room.
 
+**Width modes**: `full` (the remembered width, ~34 cols, the layout above),
+`compact` (14 cols: per row a letter cap coloured by state, a status glyph,
+the short name) and `rail` (4 cols: letter caps only). The mode follows
+the tmux window Mack is on: compact by itself while any pane of that window
+has the pane option `@pdfpane` (pdfpane.nvim's PDF split) or
+`@sidebar_compact` (other wide viewers opt in with `@sidebar_compact 1` on
+their pane, then `notifyutil -p com.mackhaymond.tmux.focus`, else the
+sidebar notices only at its 5 s fallback), else full. The window option `@sidebar_mode_pin`
+(`full|compact|rail`) overrides that; **⌘⇧B** steps the window full →
+compact → rail → full and pins it, dropping the pin when the step lands
+back on what auto would pick (it pins even with no sidebar open: the pin
+shows at the next ⌘B). agent-ui sets the strip's user var
+`agent_strip_mode` (a window hop settles 600 ms first, so a burst of hops
+resizes once; ⌘⇧B and a PDF opening or closing in the same window apply at
+once), and wezterm.lua's `user-var-changed` handler resizes the split
+(assuming the strip is the tab's top-level split beside the tmux pane, as
+⌘B makes it). `~/.local/state/agent-ui-strip-cols` only ever holds a FULL
+width, written at ⌘B's close. A window's pin: `tmux show -wv -t <window> @sidebar_mode_pin`
+(empty = auto); don't set it for Mack unless asked.
+
 A right-click on an agent row parks it. "It's in needs-you" means
 `@agent_state` is `needs-input`, `failed` or `done` and the window is in a
 visible space.
@@ -358,6 +378,7 @@ catches tmux drift; WezTerm, Karabiner and menu keys have no check.
 | ⌥M | move this tab to another space |
 | ⌥V | sidebar scope: this space ↔ all spaces |
 | ⌘B | sidebar on/off |
+| ⌘⇧B | sidebar width for this window: full → compact → rail (pins it; back at auto drops the pin) |
 | prefix q | agent menu (lists agents only; letters jump, a shell's too; Tab filters; Space then y allow / n deny on a permission prompt, s park / x close / p pin / d diff / v preview) |
 | prefix H / prefix h | park this tab / unpark (picker) |
 | prefix v | select a range of tabs (h/l extend, H or ⏎ park, m move, x close, ⇧Y confirms, any other key cancels (homes skipped, ⌘Z reopens), Esc) |

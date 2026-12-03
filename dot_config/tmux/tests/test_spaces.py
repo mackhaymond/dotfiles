@@ -86,6 +86,10 @@ def on_branch():
 # do what their keys did before spaces.
 OFF_META = [l for l in else_branch().splitlines()
             if re.match(r'bind -N "Select window \d" M-\d |bind -n User\d+ ', l)]
+# And ⌘⇧B (User29, the sidebar width), bound above the %if in both modes: its
+# no-agent-ui line, as the test servers point @space_agent_ui at nothing.
+SIDEBAR_KEYS = [l for l in SPACES.read_text().split('\n%if "#{==:#{@spaces},on}"\n')[0].splitlines()
+                if l.startswith("bind -n User29 ")]
 # WezTerm's digit chords: row (CTRL C-N to the pane, ALT M-N to the pane, CMD
 # space; all three window N when off) -> sequence.
 # This space's chip, as text: █⌘N name (󰋜 while on its home), then the
@@ -178,9 +182,24 @@ class ConfigShape(unittest.TestCase):
         # (agent-ui launch; ⌘⇧E with --pick-space).
         want["27"] = "[9140~"
         want["28"] = "[9141~"
+        # User29: CMD+SHIFT+B, the sidebar width cycle (agent-ui sidebar-mode).
+        want["29"] = "[9142~"
         self.assertEqual(got, want)
         self.assertRegex(WEZTERM.read_text(), r'key = "e",\s*mods = "CMD",\s*action = wezterm\.action\.SendString\("\\x1b\[9140~"\)')
         self.assertRegex(WEZTERM.read_text(), r'key = "E",\s*mods = "CMD",\s*action = wezterm\.action\.SendString\("\\x1b\[9141~"\)')
+        self.assertRegex(WEZTERM.read_text(), r'key = "B",\s*mods = "CMD",\s*action = wezterm\.action\.SendString\("\\x1b\[9142~"\)')
+
+    def test_user29_is_bound_in_both_modes(self):
+        # ⌘⇧B is the sidebar's, which is there with spaces off too: bound
+        # above the %if (fallback notice, then agent-ui when it is there at
+        # load), touched by neither branch.
+        head = SPACES.read_text().split('\n%if "#{==:#{@spaces},on}"\n')[0]
+        binds = [l.strip() for l in head.splitlines() if l.strip().startswith("bind -n User29 ")]
+        self.assertEqual(len(binds), 2, binds)
+        self.assertIn("sidebar: agent-ui is not installed", binds[0])
+        self.assertEqual(binds[1], "bind -n User29 run-shell -b \"'#{@space_agent_ui}' sidebar-mode cycle --client '#{client_tty}' >/dev/null 2>&1; true\"")
+        self.assertNotIn("User29", on_branch())
+        self.assertNotIn("User29", else_branch())
 
     def test_no_meta_j_k(self):
         # Claude Code binds meta+j (app:toggleTerminal); next/prev use M-l/M-h.
@@ -543,11 +562,12 @@ class FlagOff(Server):
 
     def test_off_and_on_off_round_trip_leave_todays_keys_and_status(self):
         # A fresh server plus tmux.conf's own bindings is "today", plus the one
-        # deliberate change: prefix M-1..9 select window N (WezTerm's CMD+N).
+        # deliberate change: prefix M-1..9 select window N (WezTerm's CMD+N);
+        # and ⌘⇧B (SIDEBAR_KEYS), which is not a spaces key at all.
         today_conf = os.path.join(self.tmp, "today.conf")
         Path(today_conf).write_text("\n".join(TODAY_BINDS + PICKER_BINDS) + "\n")
         base_conf = os.path.join(self.tmp, "base.conf")
-        Path(base_conf).write_text("\n".join(TODAY_BINDS + PICKER_BINDS + OFF_META) + "\n")
+        Path(base_conf).write_text("\n".join(TODAY_BINDS + PICKER_BINDS + OFF_META + SIDEBAR_KEYS) + "\n")
         self.t("source-file", today_conf)
         # setUp already sourced spaces.conf with @spaces off, before TODAY_BINDS;
         # re-source to be in tmux.conf's order (binds, then spaces.conf).

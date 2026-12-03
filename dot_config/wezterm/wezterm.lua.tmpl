@@ -155,8 +155,9 @@ end)
 -- prefix q fallback (Homebrew python3 -I -S, else /usr/bin/python3 -S, which
 -- must keep its pycache prefix).
 local STRIP_COLS = 34
--- The width it opens at is the width it was last CLOSED at (CMD+B), so a
--- drag sticks: kept in wezterm.GLOBAL (config reloads) and in a one-line
+-- The width it opens at is the FULL width it last had, when it was CLOSED
+-- (CMD+B) or left full for compact / rail (WIDTH MODES, below), so a drag
+-- sticks: kept in wezterm.GLOBAL (config reloads) and in a one-line
 -- file (WezTerm restarts). STRIP_COLS is only the first-ever width, and any
 -- remembered width outside STRIP_MIN..STRIP_MAX falls back to it.
 local STRIP_COLS_FILE = wezterm.home_dir .. "/.local/state/agent-ui-strip-cols"
@@ -229,9 +230,14 @@ end
 
 -- Remember the closing strip's width (only when it changed: no write per
 -- CMD+B otherwise).
-local function remember_strip_cols(strip)
-    local ok, dims = pcall(function() return strip:get_dimensions() end)
-    local n = ok and dims and dims.cols
+-- `cols`: the width to remember instead of the strip's own (a compact or
+-- rail strip closing remembers the full width it had as it left full).
+local function remember_strip_cols(strip, cols)
+    local n = cols
+    if n == nil then
+        local ok, dims = pcall(function() return strip:get_dimensions() end)
+        n = ok and dims and dims.cols
+    end
     if not strip_width_ok(n) or n == wezterm.GLOBAL.strip_cols then
         return
     end
@@ -243,6 +249,14 @@ local function remember_strip_cols(strip)
     end
 end
 
+-- Per-strip width-mode state in wezterm.GLOBAL (WIDTH MODES, below), flat
+-- keys by pane id: "mode" (the last agent_strip_mode), "full" (its full width
+-- as it left full), "target" / "at" (the last width commanded, and when).
+local STRIP_STATE = { "mode", "full", "target", "at" }
+local function strip_state_key(strip, what)
+    return "agent_strip_" .. what .. "_" .. tostring(strip:pane_id())
+end
+
 local toggle_strip = wezterm.action_callback(function(window, pane)
     local tab = pane:tab()
     if not tab then
@@ -250,7 +264,18 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
     end
     local strip = find_strip(tab)
     if strip then
-        remember_strip_cols(strip)
+        -- Only a FULL width is remembered: a strip closed while compact or
+        -- rail remembers the full width it had as it left full (a drag
+        -- before a PDF opened still sticks), never its own.
+        local mode = strip:get_user_vars().agent_strip_mode
+        if mode == nil or mode == "" or mode == "full" then
+            remember_strip_cols(strip)
+        else
+            remember_strip_cols(strip, wezterm.GLOBAL[strip_state_key(strip, "full")])
+        end
+        for _, what in ipairs(STRIP_STATE) do
+            wezterm.GLOBAL[strip_state_key(strip, what)] = nil
+        end
         wezterm.GLOBAL[strip_key(tab)] = -1
         -- The Pane object has no kill(); CloseCurrentPane would close
         -- whichever pane is active, which is the tmux pane.
@@ -274,6 +299,142 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
         wezterm.GLOBAL[strip_key(tab)] = new:pane_id()
     end
     pane:activate()
+end)
+
+-- WIDTH MODES. The strip is full (the remembered width, above), compact
+-- (STRIP_COMPACT_COLS: letter caps, status glyphs, short names) or rail
+-- (STRIP_RAIL_COLS: caps only). agent-ui picks the mode for the client's
+-- current tmux window (compact beside a pane with @pdfpane or
+-- @sidebar_compact; @sidebar_mode_pin overrides; ⌘⇧B cycles and pins) and
+-- tells WezTerm by setting the user var agent_strip_mode (OSC 1337
+-- SetUserVar, full|compact|rail) from inside the strip. A window HOP is
+-- settled first (600 ms: a burst of hops is one change); ⌘⇧B, and a PDF
+-- opening or closing in the same window, apply at once. docs/agent-roster.md
+-- "WezTerm strip".
+--
+-- Leaving full keeps that strip's full width in wezterm.GLOBAL (per pane,
+-- STRIP_STATE), and back to full is that width (else strip_cols()). The
+-- state file is NOT written here, only at CMD+B close in full mode, so it
+-- never holds a compact or rail width, nor a width a smaller display forced
+-- on the strip for a moment. Staying in full never resizes, so a dragged
+-- full strip keeps its drag.
+--
+-- Fast changes: the resize runs in the background, so the next change can
+-- arrive before it has landed and get_dimensions() still shows the old
+-- width (two quick ⌘⇧B: both read 34, and 34 - 20 - 30 squeezes the strip to
+-- nothing). So each strip remembers the width it last COMMANDED and when;
+-- within STRIP_SETTLE_S seconds of that, the delta is taken from it, not
+-- from the live width. After that the live width counts, so a drag made
+-- meanwhile is respected.
+--
+-- The resize is `wezterm cli adjust-pane-size --pane-id`, not
+-- window:perform_action(AdjustPaneSize). Both end in the mux's
+-- tab:adjust_pane_size (mux/src/tab.rs), which moves the divider of the
+-- nearest split above the TAB's ACTIVE pane, Right/Down growing the FIRST
+-- (left/top) child by the amount. The CLI resolves that tab from --pane-id
+-- (wezterm-mux-server-impl sessionhandler.rs), so a strip in a background tab
+-- resizes its own tab; perform_action would act on the GUI window's active
+-- tab instead. ASSUMED: the strip is the tab's top-level side-by-side split
+-- beside the tmux pane (CMD+B makes it so, top_level = true), so that divider
+-- is the one between them, whichever of the two is active. A hand-made
+-- WezTerm split beside the tmux pane would get its divider moved instead.
+-- A strip on the right is the SECOND child: growing it is "Left", shrinking
+-- it "Right"; on the left it is the first child and both flip. The side is
+-- read from the layout (panes_with_info's `left`), STRIP_SIDE only when that
+-- fails, since STRIP_SIDE may have changed since the strip opened. A zoomed
+-- tab ignores the resize, so none is sent and none recorded; the width
+-- catches up at the next mode change after the zoom ends.
+local STRIP_COMPACT_COLS = 14
+local STRIP_RAIL_COLS = 4
+local STRIP_MODE_COLS = { compact = STRIP_COMPACT_COLS, rail = STRIP_RAIL_COLS }
+local STRIP_SETTLE_S = 2
+
+-- The strip's side ("Left" / "Right") and whether its tab is zoomed.
+local function strip_layout(strip)
+    local side, zoomed = STRIP_SIDE, false
+    local ok, infos = pcall(function() return strip:tab():panes_with_info() end)
+    if not ok or type(infos) ~= "table" then
+        return side, zoomed
+    end
+    local id, mine, other = strip:pane_id(), nil, nil
+    for _, info in ipairs(infos) do
+        if info.is_zoomed then
+            zoomed = true
+        end
+        if info.pane and info.pane:pane_id() == id then
+            mine = info.left
+        elseif other == nil or (info.left or other) < other then
+            other = info.left
+        end
+    end
+    if mine and other then
+        side = (mine > other) and "Right" or "Left"
+    end
+    return side, zoomed
+end
+
+wezterm.on("user-var-changed", function(window, pane, name, value)
+    if name ~= "agent_strip_mode" then
+        return
+    end
+    if value ~= "full" and not STRIP_MODE_COLS[value] then
+        return
+    end
+    -- `pane` is the strip itself: the var is set from inside it.
+    local G = wezterm.GLOBAL
+    local function k(what) return strip_state_key(pane, what) end
+    local prev = G[k("mode")]
+    G[k("mode")] = value
+    local was_full = (prev == nil or prev == "full")
+    if value == "full" and was_full then
+        return
+    end
+    -- Its width now: the one last commanded if that is recent (it may not
+    -- have landed yet), else the live one.
+    local cur
+    local at = G[k("at")]
+    if at and os.time() - at <= STRIP_SETTLE_S then
+        cur = G[k("target")]
+    end
+    if not cur then
+        local ok, dims = pcall(function() return pane:get_dimensions() end)
+        cur = ok and dims and dims.cols
+    end
+    if type(cur) ~= "number" then
+        return
+    end
+    if was_full then
+        G[k("full")] = cur
+    end
+    local target = STRIP_MODE_COLS[value]
+    if not target then
+        target = G[k("full")]
+        if not strip_width_ok(target) then
+            target = strip_cols()
+        end
+    end
+    local delta = target - cur
+    if delta == 0 then
+        return
+    end
+    local side, zoomed = strip_layout(pane)
+    if zoomed then
+        return
+    end
+    local grow = delta > 0
+    local dir
+    if side == "Left" then
+        dir = grow and "Right" or "Left"
+    else
+        dir = grow and "Left" or "Right"
+    end
+    G[k("target")] = target
+    G[k("at")] = os.time()
+    wezterm.background_child_process {
+        wezterm.executable_dir .. "/wezterm", "cli", "adjust-pane-size",
+        "--pane-id", tostring(pane:pane_id()),
+        "--amount", tostring(math.abs(delta)), dir,
+    }
 end)
 
 -- KEY HELP: every chord here that Mack presses has a row in
@@ -360,6 +521,20 @@ config.keys = {
         key = "E",
         mods = "CMD",
         action = wezterm.action.SendString("\x1b[9141~"),
+    },
+
+    -- CMD+SHIFT+B: the sidebar's WIDTH for the window you are in, one step
+    -- full → compact → rail → full. ONE private sequence, \e[9142~, which
+    -- tmux reads as one key (User29, set and bound in spaces.conf above the
+    -- %if: the sidebar is there with spaces off too); it runs `agent-ui
+    -- sidebar-mode cycle`, which pins the window (@sidebar_mode_pin) or drops
+    -- the pin when the step lands back on the automatic mode. The resize itself
+    -- is the user-var-changed handler above. Nothing else here, nor WezTerm's
+    -- defaults (`wezterm show-keys`), uses CMD+SHIFT+B.
+    {
+        key = "B",
+        mods = "CMD",
+        action = wezterm.action.SendString("\x1b[9142~"),
     },
 
     -- CMD+OPT+T: replace the current tab with a fresh shell, same cwd.

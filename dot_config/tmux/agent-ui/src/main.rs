@@ -5,6 +5,7 @@
 //! agent-ui [--socket <name|path>] dump [--client <tty>] [--json] [--log <n>]
 //! agent-ui [--socket <name|path>] needs
 //! agent-ui [--socket <name|path>] sidebar ...   (see sidebar.rs)
+//! agent-ui [--socket <name|path>] sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]   (sidebar/mode.rs; ⌘⇧B)
 //! agent-ui [--socket <name|path>] menu ...      (see menu.rs)
 //! agent-ui [--socket <name|path>] sessions ...  (see sessions.rs; prefix a)
 //! agent-ui [--socket <name|path>] pin [toggle|on|off] [--window <@id>] [--client <tty>]   (pins.rs; prefix t)
@@ -26,7 +27,8 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: agent-ui [--socket <name|path>] dump [--client <tty>] [--json] [--log <n>]
        agent-ui [--socket <name|path>] needs
-       agent-ui sidebar [--client <tty>] | --once <W>x<H>
+       agent-ui sidebar [--client <tty>] | --once <W>x<H> [--mode full|compact|rail]
+       agent-ui sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]
        agent-ui menu --client <tty> [--tab <tab>] | --once <W>x<H>
        agent-ui sessions --client <tty> | --once <W>x<H> [--client <tty>] [--query <q>] [--ansi]
        agent-ui pin [toggle|on|off] [--window <@id>] [--client <tty>]
@@ -65,6 +67,7 @@ fn main() -> ExitCode {
         "needs" => needs(&tmux),
         "dump" => dump(tmux, rest),
         "sidebar" => agent_ui::sidebar::run(tmux, rest),
+        "sidebar-mode" => agent_ui::sidebar::mode::run(tmux, rest),
         "menu" => agent_ui::menu::run(tmux, rest),
         "sessions" => agent_ui::sessions::run(tmux, rest),
         "pin" => agent_ui::pins::run(tmux, rest),

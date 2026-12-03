@@ -13,6 +13,7 @@
 //! is how a test points agent-jump.sh at a private `tmux -L` server.
 
 use crate::proc::{self, Output, RunError};
+use crate::sidebar::mode::Mode;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -385,9 +386,25 @@ pub const US_STANDIN: char = '\u{E01F}';
 
 /// Fields that are always tmux-generated digits / ids, never free text.
 /// (`@agent_slot` is a user option, so anyone can set it to anything: it is
-/// guarded like free text and parsed strictly, [`parse_slot`].)
-const PLAIN_FIELDS: [&str; 6] =
-    ["#{window_index}", "#{window_id}", "#{session_last_attached}", "#{window_active}", "#{window_panes}", PANE_FLAGS];
+/// guarded like free text and parsed strictly, [`parse_slot`].) [`WIDE_FORMAT`]
+/// prints only `1`s, and a loop (`#{P:…}`) cannot be wrapped in the guard's
+/// `s/` modifiers anyway.
+const PLAIN_FIELDS: [&str; 7] = ["#{window_index}", "#{window_id}", "#{session_last_attached}", "#{window_active}",
+    "#{window_panes}", PANE_FLAGS, WIDE_FORMAT];
+
+/// The client row's WIDE flag ([`Status::wide`]): one `1` per pane of the
+/// client's current window whose pane option `@pdfpane` (pdfpane.nvim's
+/// sixel split) or `@sidebar_compact` (any other wide viewer that opts in)
+/// is true, so "" when none is. Verified on tmux 3.7: in a `list-clients`
+/// (and `display-message -c`) format, `#{P:…}` loops over the panes of the
+/// client's CURRENT window, each pane's options resolved in turn.
+///
+/// "True" is exactly `1`, `on`, `true` or `yes` (any case: the `m/ri:`
+/// match): a bare `#{?#{@pdfpane},…}` would count every value but "" and
+/// "0" as true, `off`, `false` and `no` included. Verified live on tmux
+/// 3.7, inside the loop: 1 / on / true / yes / YES / On print `1`; 0 / off
+/// / false / no / "" / unset print nothing.
+pub const WIDE_FORMAT: &str = "#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}}";
 
 /// `#{name}` → `#{s/<LF>/<LF_STANDIN>/:#{s/<US>/<US_STANDIN>/:name}}`.
 /// Verified on tmux 3.7: the `s/` modifier matches raw control bytes.
@@ -436,7 +453,7 @@ pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
 /// instead of status-right, read in the same one call (no script runs).
-pub const STATUS_FORMATS: [&str; 37] = [
+pub const STATUS_FORMATS: [&str; 39] = [
     "#{client_key_table}", "#{@sidebar_open}", "#{@sidebar_pids}", "#{@resurrect_stale}",
     "#{@codex_session_text}", "#{@codex_session_color}", "#{@codex_weekly_text}", "#{@codex_weekly_color}",
     "#{@codex_scoped_icon}", "#{@codex_scoped_text}", "#{@codex_scoped_color}", "#{@codex_account_label}",
@@ -473,6 +490,11 @@ pub const STATUS_FORMATS: [&str; 37] = [
     // header and an idle agent into its space's idle line ("" = the default,
     // 4; `0` = never; [`crate::view::fold_after`]).
     "#{@space_fold_hours}",
+    // The sidebar's width mode ([`crate::sidebar::mode`]) for the client's
+    // CURRENT window: its pin (a window option, resolved through the
+    // client's window) and whether it holds a wide viewer.
+    "#{@sidebar_mode_pin}",
+    WIDE_FORMAT,
 ];
 
 /// One usage window's numeric options (`@codex_<w>_used`, `_expected`,
@@ -543,6 +565,13 @@ pub struct Status {
     pub session_limit: String,
     /// `@space_fold_hours`, raw ("" = unset: the default).
     pub fold_hours: String,
+    /// The client's current window's `@sidebar_mode_pin`
+    /// ([`crate::sidebar::mode::PIN_OPTION`]): None when unset or not a
+    /// mode word.
+    pub mode_pin: Option<Mode>,
+    /// The client's current window holds a wide viewer ([`WIDE_FORMAT`]
+    /// printed any `1`): [`crate::sidebar::mode::auto`] shows it compact.
+    pub wide: bool,
 }
 
 impl Status {
@@ -581,7 +610,15 @@ impl Status {
             limit_autoresume: f(34),
             session_limit: f(35),
             fold_hours: f(36),
+            mode_pin: Mode::parse(&f(37)),
+            wide: f(38).contains('1'),
         }
+    }
+
+    /// The width mode the client's current window shows
+    /// ([`crate::sidebar::mode::resolve`]: its pin, else auto).
+    pub fn mode(&self) -> Mode {
+        crate::sidebar::mode::resolve(self.mode_pin, self.wide)
     }
 
     /// The active account has NO session window (`@codex_session_limit` is
@@ -1301,18 +1338,48 @@ pub(crate) mod tests {
         assert_eq!((at(""), at("soon"), at("-5")), (None, None, None));
     }
 
-    /// `@space_fold_hours` rides the client row's status tail (field 36,
-    /// last; ⌘E's `@launch_agents` no longer rides it: the launcher popup,
+    /// `@space_fold_hours` rides the client row's status tail (field 36;
+    /// ⌘E's `@launch_agents` no longer rides it: the launcher popup,
     /// `agent-ui launch`, reads it in its own one call).
     #[test]
     fn fold_hours_field() {
         assert_eq!(STATUS_FORMATS[36], "#{@space_fold_hours}");
-        assert_eq!(STATUS_FORMATS.last(), Some(&"#{@space_fold_hours}"));
         assert!(!STATUS_FORMATS.contains(&"#{@launch_agents}"));
         let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
         f.extend((0..STATUS_FORMATS.len()).map(|i| if i == 36 { "6".into() } else { String::new() }));
         let c = Client::parse(&f.join("\x1f")).unwrap();
         assert_eq!(c.status.fold_hours, "6");
+    }
+
+    /// The width mode's two fields ride LAST (37, 38): the client's current
+    /// window's pin, guarded like any user option, and the wide flag, a
+    /// `#{P:…}` loop left unguarded (it prints only `1`s, and a loop inside
+    /// the guard's `s/` modifiers would not parse).
+    #[test]
+    fn mode_fields() {
+        assert_eq!((STATUS_FORMATS[37], STATUS_FORMATS[38]), ("#{@sidebar_mode_pin}", WIDE_FORMAT));
+        assert_eq!(STATUS_FORMATS.len(), 39);
+        assert_eq!(guarded(WIDE_FORMAT), WIDE_FORMAT);
+        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}", guarded("#{@sidebar_mode_pin}"))));
+        let parse = |pin: &str, wide: &str| {
+            let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
+            f.extend((0..STATUS_FORMATS.len()).map(|i| match i {
+                37 => pin.to_string(),
+                38 => wide.to_string(),
+                _ => String::new(),
+            }));
+            Client::parse(&f.join("\x1f")).unwrap().status
+        };
+        let st = parse("rail", "1");
+        assert_eq!((st.mode_pin, st.wide, st.mode()), (Some(Mode::Rail), true, Mode::Rail));
+        let st = parse("", "11");
+        assert_eq!((st.mode_pin, st.wide, st.mode()), (None, true, Mode::Compact));
+        let st = parse("bogus", "");
+        assert_eq!((st.mode_pin, st.wide, st.mode()), (None, false, Mode::Full));
+        assert_eq!(parse(" full ", "1").mode(), Mode::Full);
+        // An older, 9-field row: no pin, not wide.
+        let st = Client::parse("\x1fclient\x1f/dev/x\x1f@1\x1fmain\x1f\x1f\x1f\x1f1").unwrap().status;
+        assert_eq!((st.mode_pin, st.wide), (None, false));
     }
 
     /// `@agent_harness` rides last in the same one format as `@agent_kind`
