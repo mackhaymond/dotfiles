@@ -306,6 +306,20 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.stop(prompt_id="p2")
         self.raised("now pick C or D")
 
+    def test_a_subagent_hand_back_does_not_start_the_asks_turn(self):
+        # 2026-12-02 (agent X): a hand-back arriving as a BARE <agent-message>
+        # read as Mack speaking, moved @agent_turn_start past the marker, and
+        # the woken turn's Stop dropped a standing ask from NEEDS YOU while
+        # CuaNotch (agent-turn-asks, transcript rule) still showed it.
+        self.set_opt("@agent_turn_start", "100")
+        for i, p in enumerate(('<agent-message from="aad4">\n[Subagent hand-back] report</agent-message>',
+                               '  <agent-message from="a2">report',
+                               'Another Claude session sent a message:\n<agent-message from="b1">hi')):
+            self.raw("running", payload("UserPromptSubmit", prompt=p, prompt_id="w%d" % i))
+            self.assertEqual(self.opt("@agent_turn_start"), "100", p)
+        self.raw("running", payload("UserPromptSubmit", prompt="go on", prompt_id="u1"))
+        self.assertNotEqual(self.opt("@agent_turn_start"), "100")
+
     def test_mack_replying_or_a_new_session_forgets_the_seen_line(self):
         for forget, gone in (
                 (lambda: self.raw("running", payload("UserPromptSubmit", prompt="A", prompt_id="p5")), True),
