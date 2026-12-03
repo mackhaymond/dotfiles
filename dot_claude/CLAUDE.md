@@ -231,9 +231,11 @@ built-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers
   launched with `--channels=plugin:tmux-channel@tmux-mcp` (every launcher
   adds it) gets it directly as a `<channel source="inbox" from=… pane=…>`
   event, without touching its prompt box; the result says `via channel`.
-  Any other agent gets a bracketed paste into its prompt. Either way it
-  needs no cooperation from the receiver, and a mid-turn agent takes it at
-  its next tool call. Pass `wait_ms` to get its reply back. Messages are
+  An idle Codex, or one with a draft in its box, gets it through Codex's
+  own queue (`via codex queue`; a mid-turn Codex takes it when that turn
+  ends). Anything else gets a bracketed paste into its prompt. Either way it
+  needs no cooperation from the receiver, and a mid-turn agent mostly takes
+  it at its next tool call. Pass `wait_ms` to get its reply back. Messages are
   attributed `[message from @your-handle]` automatically.
 - **`name_pane`** sets a sticky handle that survives title changes — worth
   doing for a long-running session so peers have a stable address. `whoami`
