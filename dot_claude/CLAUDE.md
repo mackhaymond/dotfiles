@@ -227,16 +227,21 @@ built-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers
 - **`read_pane`** on an agent returns its recent *conversation turns* (parsed
   from the session transcript) plus anything queued, not a TUI scrape — this
   is the good way to find out what a peer is actually doing.
-- **`message_agent`** delivers a message into a peer's prompt by bracketed
-  paste. It needs no cooperation from the receiver; if that agent is mid-turn
-  Claude queues the message. Pass `wait_ms` to get its reply back. Messages are
+- **`message_agent`** delivers a message to a peer. A Claude (or abby) tab
+  launched with `--channels=plugin:tmux-channel@tmux-mcp` (every launcher
+  adds it) gets it directly as a `<channel source="inbox" from=… pane=…>`
+  event, without touching its prompt box; the result says `via channel`.
+  Any other agent gets a bracketed paste into its prompt. Either way it
+  needs no cooperation from the receiver, and a mid-turn agent takes it at
+  its next tool call. Pass `wait_ms` to get its reply back. Messages are
   attributed `[message from @your-handle]` automatically.
 - **`name_pane`** sets a sticky handle that survives title changes — worth
   doing for a long-running session so peers have a stable address. `whoami`
   tells you your own handle to hand out.
-- `message_agent` and `send_keys` **type into live terminals**. Check
-  `list_panes` before writing, and prefer `message_agent` (it refuses
-  non-agent panes) over `send_keys` when talking to a Claude session.
+- `send_keys`, and `message_agent` to a tab without the channel, **type into
+  live terminals**. Check `list_panes` before writing, and prefer
+  `message_agent` (it refuses non-agent panes) over `send_keys` when talking
+  to an agent.
 
 ## Email = Spark CLI
 

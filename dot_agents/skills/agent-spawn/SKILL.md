@@ -137,8 +137,9 @@ child, or one after another.
 ## Results and wake messages
 
 After `spawn` you normally **end your turn**. When a child's turn ends you get
-a message in your prompt (via tmux-mcp `message_agent`, attributed to the
-child, so your woken turn ends quietly):
+a message (via tmux-mcp `message_agent`: a `<channel>` event for a Claude
+launched with the tmux channel, else a paste into your prompt; attributed to
+the child, so your woken turn ends quietly):
 
 ```
 [agent-spawn] s-mf3k2a7x (codex child %214) 'Review parser diff' finished (done). Run: agent-spawn result s-mf3k2a7x

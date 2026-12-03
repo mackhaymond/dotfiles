@@ -292,9 +292,12 @@ Hidden-ness of a session: `tmux display -p -t '=stash' '#{@space_hidden}'`
      again.
 
    Then `list_panes` (`agents_only`, `filter`, `include_hidden` for stash),
-   `read_pane` (its recent conversation turns), and `message_agent` (a
-   bracketed paste into its prompt, queued if it is mid-turn, attributed
-   `[message from @you]`, refused for non-agent panes).
+   `read_pane` (its recent conversation turns), and `message_agent`
+   (attributed `[message from @you]`, refused for non-agent panes; a mid-turn
+   agent takes it at its next tool call). A Claude or abby tab launched with
+   the tmux channel gets it directly as a `<channel source="inbox">` event and
+   the result says `via channel`; every other agent gets a bracketed paste
+   into its prompt.
 2. **No tmux MCP tools** (a client without it configured, an OpenCode
    subagent, or the tools failed to load): call the same server from the
    shell with the bundled helper. The token is read from
