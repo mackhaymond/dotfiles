@@ -1,0 +1,377 @@
+#!/usr/bin/python3
+"""mac-vitals: passive lifetime record of how hard this Mac is worked.
+
+  mac-vitals sample            take one sample (run every 5 min by launchd)
+  mac-vitals report [--days N] summarize everything recorded (or the last N days)
+  mac-vitals status            is the sampler alive?
+
+Data: ~/.local/share/mac-vitals/vitals.db (SQLite). LaunchAgent:
+~/Library/LaunchAgents/com.mackhaymond.mac-vitals.plist (StartInterval 300).
+
+Cumulative kernel counters (CPU ticks, swapouts, disk bytes) are stored raw;
+the report takes deltas between consecutive samples of the same boot, so each
+row costs one short process and nothing stays resident. The SSD's own SMART
+log (lifetime since purchase) is snapshotted once a day.
+
+Uses /usr/bin/python3 (3.9) on purpose: Homebrew Python upgrades can't break it.
+"""
+import ctypes
+import json
+import os
+import plistlib
+import sqlite3
+import subprocess
+import sys
+import time
+
+DB_DIR = os.path.expanduser("~/.local/share/mac-vitals")
+DB = os.path.join(DB_DIR, "vitals.db")
+SMARTCTL = "/opt/homebrew/bin/smartctl"
+INTERVAL = 300
+GB = 1024 ** 3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sample (
+  ts INTEGER PRIMARY KEY,
+  boot_ts INTEGER,
+  ncpu INTEGER, mem_total INTEGER,
+  load1 REAL, load5 REAL, load15 REAL,
+  cpu_user INTEGER, cpu_sys INTEGER, cpu_idle INTEGER, cpu_nice INTEGER,
+  mem_used INTEGER, mem_app INTEGER, mem_wired INTEGER, mem_compressed INTEGER,
+  mem_cached INTEGER, swap_used INTEGER, swapins INTEGER, swapouts INTEGER,
+  pressure INTEGER,
+  gpu_util INTEGER,
+  disk_total INTEGER, disk_used INTEGER,
+  io_read INTEGER, io_written INTEGER,
+  on_ac INTEGER, batt_pct INTEGER, batt_cycles INTEGER,
+  batt_nominal INTEGER, batt_design INTEGER, batt_temp_c REAL,
+  claude_procs INTEGER,
+  top_procs TEXT,
+  errors TEXT
+);
+CREATE TABLE IF NOT EXISTS smart (
+  ts INTEGER PRIMARY KEY,
+  written_bytes INTEGER, read_bytes INTEGER,
+  power_on_hours INTEGER, power_cycles INTEGER,
+  pct_used INTEGER, unsafe_shutdowns INTEGER, temp_c INTEGER
+);
+"""
+
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, check=True, timeout=30).stdout
+
+
+def sysctl(name):
+    return run("/usr/sbin/sysctl", "-n", name).decode().strip()
+
+
+def cpu_ticks():
+    # host_statistics(HOST_CPU_LOAD_INFO): cumulative user/system/idle/nice
+    # ticks summed over all CPUs since boot (uint32, wraps; report handles it).
+    libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+    buf = (ctypes.c_uint32 * 4)()
+    count = ctypes.c_uint32(4)
+    kr = libc.host_statistics(libc.mach_host_self(), 3, buf, ctypes.byref(count))
+    if kr != 0:
+        raise OSError("host_statistics kr=%d" % kr)
+    return list(buf)
+
+
+def vm():
+    out = run("/usr/bin/vm_stat").decode()
+    page = int(out.split("page size of ")[1].split()[0])
+    v = {}
+    for line in out.splitlines()[1:]:
+        k, _, val = line.partition(":")
+        try:
+            v[k.strip().strip('"')] = int(val.strip().rstrip("."))
+        except ValueError:
+            pass
+    app = (v["Anonymous pages"] - v.get("Pages purgeable", 0)) * page
+    wired = v["Pages wired down"] * page
+    comp = v["Pages occupied by compressor"] * page
+    return {
+        "mem_app": app, "mem_wired": wired, "mem_compressed": comp,
+        "mem_used": app + wired + comp,  # Activity Monitor's "Memory Used"
+        "mem_cached": v.get("File-backed pages", 0) * page,
+        "swapins": v.get("Swapins"), "swapouts": v.get("Swapouts"),
+    }
+
+
+def swap_used():
+    s = sysctl("vm.swapusage")  # total = 7168.00M  used = 5876.75M  free = ...
+    val = s.split("used = ")[1].split()[0]
+    mult = {"K": 1024, "M": 1024 ** 2, "G": GB}[val[-1]]
+    return int(float(val[:-1]) * mult)
+
+
+def ioreg_plist(*args):
+    return plistlib.loads(run("/usr/sbin/ioreg", "-a", *args))
+
+
+def battery():
+    b = ioreg_plist("-r", "-n", "AppleSmartBattery")[0]
+    return {
+        "on_ac": int(bool(b.get("ExternalConnected"))),
+        "batt_pct": b.get("CurrentCapacity"),
+        "batt_cycles": b.get("CycleCount"),
+        "batt_nominal": b.get("NominalChargeCapacity"),
+        "batt_design": b.get("DesignCapacity"),
+        "batt_temp_c": b["Temperature"] / 100.0 if "Temperature" in b else None,
+    }
+
+
+def gpu():
+    for acc in ioreg_plist("-r", "-d", "1", "-c", "IOAccelerator"):
+        u = acc.get("PerformanceStatistics", {}).get("Device Utilization %")
+        if u is not None:
+            return u
+    return None
+
+
+def disk_io():
+    r = w = 0
+    for d in ioreg_plist("-r", "-c", "IOBlockStorageDriver", "-k", "Statistics"):
+        st = d.get("Statistics", {})
+        r += st.get("Bytes (Read)", 0)
+        w += st.get("Bytes (Write)", 0)
+    return r, w
+
+
+def procs():
+    groups = {}
+    claude = 0
+    for line in run("/bin/ps", "-axo", "rss=,comm=").decode().splitlines():
+        rss, _, comm = line.strip().partition(" ")
+        name = os.path.basename(comm.strip())
+        groups[name] = groups.get(name, 0) + int(rss) * 1024
+        if name == "claude":
+            claude += 1
+    top = sorted(groups.items(), key=lambda kv: -kv[1])[:10]
+    return claude, json.dumps({k: v for k, v in top})
+
+
+def take_sample(db):
+    row, errors = {"ts": int(time.time())}, []
+
+    def grab(label, fn):
+        try:
+            fn()
+        except Exception as e:  # one bad collector must not drop the row
+            errors.append("%s: %s" % (label, e))
+
+    def basics():
+        row["boot_ts"] = int(sysctl("kern.boottime").split("sec = ")[1].split(",")[0])
+        row["ncpu"] = int(sysctl("hw.ncpu"))
+        row["mem_total"] = int(sysctl("hw.memsize"))
+        row["load1"], row["load5"], row["load15"] = map(float, os.getloadavg())
+        row["pressure"] = int(sysctl("kern.memorystatus_vm_pressure_level"))
+
+    def cpu():
+        row["cpu_user"], row["cpu_sys"], row["cpu_idle"], row["cpu_nice"] = cpu_ticks()
+
+    def disk():
+        st = os.statvfs("/System/Volumes/Data")
+        row["disk_total"] = st.f_blocks * st.f_frsize
+        row["disk_used"] = (st.f_blocks - st.f_bfree) * st.f_frsize
+
+    def io():
+        row["io_read"], row["io_written"] = disk_io()
+
+    def ps():
+        row["claude_procs"], row["top_procs"] = procs()
+
+    grab("basics", basics)
+    grab("cpu", cpu)
+    grab("vm", lambda: row.update(vm()))
+    grab("swap", lambda: row.__setitem__("swap_used", swap_used()))
+    grab("gpu", lambda: row.__setitem__("gpu_util", gpu()))
+    grab("disk", disk)
+    grab("io", io)
+    grab("battery", lambda: row.update(battery()))
+    grab("ps", ps)
+    row["errors"] = "; ".join(errors) or None
+    cols = ",".join(row)
+    db.execute("INSERT OR REPLACE INTO sample (%s) VALUES (%s)" % (cols, ",".join("?" * len(row))),
+               list(row.values()))
+    if errors:
+        print(time.strftime("%F %T"), "partial sample:", row["errors"], file=sys.stderr)
+
+    last = db.execute("SELECT max(ts) FROM smart").fetchone()[0]
+    if (last is None or row["ts"] - last > 20 * 3600) and os.path.exists(SMARTCTL):
+        try:
+            take_smart(db, row["ts"])
+        except Exception as e:
+            print(time.strftime("%F %T"), "smart failed:", e, file=sys.stderr)
+
+
+def take_smart(db, ts):
+    p = subprocess.run([SMARTCTL, "-j", "-a", "disk0"], capture_output=True, timeout=60)
+    h = json.loads(p.stdout)["nvme_smart_health_information_log"]
+    unit = 512 * 1000  # NVMe data unit = 1000 x 512-byte blocks
+    db.execute("INSERT OR REPLACE INTO smart VALUES (?,?,?,?,?,?,?,?)", (
+        ts, h["data_units_written"] * unit, h["data_units_read"] * unit,
+        h.get("power_on_hours"), h.get("power_cycles"), h.get("percentage_used"),
+        h.get("unsafe_shutdowns"), h.get("temperature")))
+
+
+# ---------------------------------------------------------------- report
+
+def pct(vals, q):
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    return vals[min(len(vals) - 1, int(round(q / 100.0 * (len(vals) - 1))))]
+
+
+def frac(vals, pred):
+    vals = [v for v in vals if v is not None]
+    return 100.0 * sum(1 for v in vals if pred(v)) / len(vals) if vals else 0.0
+
+
+def gb(b):
+    return "—" if b is None else "%.1f GB" % (b / GB)
+
+
+def report(db, days=None):
+    db.row_factory = sqlite3.Row
+    since = int(time.time() - days * 86400) if days else 0
+    rows = db.execute("SELECT * FROM sample WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+    smart = db.execute("SELECT * FROM smart ORDER BY ts").fetchall()
+    if not rows:
+        print("no samples yet")
+        return
+    first, last = rows[0], rows[-1]
+    span_days = max((last["ts"] - first["ts"]) / 86400.0, 1e-9)
+    awake_h = len(rows) * INTERVAL / 3600.0
+    ncpu = last["ncpu"] or 14
+    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+    # deltas between consecutive samples of the same boot, at most 3 intervals apart
+    busy_cores, swapout_rate, written = [], [], 0
+    for a, b in zip(rows, rows[1:]):
+        if a["boot_ts"] != b["boot_ts"] or b["ts"] - a["ts"] > 3 * INTERVAL:
+            continue
+        if a["cpu_idle"] is not None and b["cpu_idle"] is not None:
+            d = [(b[k] - a[k]) % 2 ** 32 for k in ("cpu_user", "cpu_sys", "cpu_idle", "cpu_nice")]
+            if sum(d):
+                busy_cores.append(ncpu * (1 - d[2] / float(sum(d))))
+        if a["swapouts"] is not None and b["swapouts"] is not None:
+            pages = max(b["swapouts"] - a["swapouts"], 0)
+            swapout_rate.append(pages * 16384 / ((b["ts"] - a["ts"]) / 3600.0))
+        if a["io_written"] is not None and b["io_written"] is not None:
+            written += max(b["io_written"] - a["io_written"], 0)
+
+    used = [r["mem_used"] for r in rows]
+    swap = [r["swap_used"] for r in rows]
+    total_mem = last["mem_total"] or 48 * GB
+
+    print("mac-vitals report%s" % ("  (last %d days)" % days if days else "  (all time)"))
+    print("  coverage   %s → %s · %d samples · ~%.0f h awake (%.1f h/day)" % (
+        fmt(first["ts"]), fmt(last["ts"]), len(rows), awake_h, awake_h / max(span_days, 1)))
+
+    print("\nMemory (%s installed; 'used' = Activity Monitor's Memory Used)" % gb(total_mem))
+    print("  used       p50 %s · p90 %s · p99 %s · max %s" % (
+        gb(pct(used, 50)), gb(pct(used, 90)), gb(pct(used, 99)), gb(pct(used, 100))))
+    print("  time over  24 GB %.0f%% · 32 GB %.0f%% · 40 GB %.0f%% of samples" % (
+        frac(used, lambda v: v > 24 * GB), frac(used, lambda v: v > 32 * GB), frac(used, lambda v: v > 40 * GB)))
+    print("  swap used  p50 %s · p90 %s · max %s" % (gb(pct(swap, 50)), gb(pct(swap, 90)), gb(pct(swap, 100))))
+    if swapout_rate:
+        print("  swap-out   avg %s per awake hour · p95 %s/h" % (
+            gb(sum(swapout_rate) / len(swapout_rate)), gb(pct(swapout_rate, 95))))
+    pr = [r["pressure"] for r in rows]
+    print("  pressure   warn %.1f%% · critical %.1f%% of samples" % (
+        frac(pr, lambda v: v == 2), frac(pr, lambda v: v >= 4)))
+
+    print("\nCPU (%d cores; 5-min averages hide short bursts)" % ncpu)
+    if busy_cores:
+        print("  busy cores avg %.1f · p95 %.1f · max %.1f" % (
+            sum(busy_cores) / len(busy_cores), pct(busy_cores, 95), max(busy_cores)))
+        print("  intervals  >8 cores busy %.1f%% · >12 cores busy %.1f%%" % (
+            frac(busy_cores, lambda v: v > 8), frac(busy_cores, lambda v: v > 12)))
+    l1 = [r["load1"] for r in rows]
+    print("  load1      p50 %.1f · p95 %.1f · max %.1f" % (pct(l1, 50), pct(l1, 95), pct(l1, 100)))
+
+    g = [r["gpu_util"] for r in rows if r["gpu_util"] is not None]
+    if g:
+        print("\nGPU (instantaneous snapshots)")
+        print("  util       avg %.0f%% · p95 %.0f%% · >50%% in %.1f%% of samples" % (
+            sum(g) / float(len(g)), pct(g, 95), frac(g, lambda v: v > 50)))
+
+    print("\nStorage")
+    if last["disk_used"] is not None:
+        line = "  used       %s of %s" % (gb(last["disk_used"]), gb(last["disk_total"]))
+        if span_days >= 7:  # APFS snapshots/purgeable make short spans pure noise
+            grow = (last["disk_used"] - (first["disk_used"] or last["disk_used"])) / span_days * 30
+            line += " · %+.1f GB/month" % (grow / GB)
+            if grow > 0 and span_days >= 14:
+                line += " · full in ~%.0f months at this rate" % ((last["disk_total"] - last["disk_used"]) / grow)
+        print(line)
+    print("  written    %s by the OS over sampled intervals" % gb(written))
+    if smart:
+        s0, s1 = smart[0], smart[-1]
+        print("  SSD life   %.1f TB written · %.1f TB read · %d%% wear · %d power-on h (lifetime, SMART)" % (
+            s1["written_bytes"] / 1e12, s1["read_bytes"] / 1e12, s1["pct_used"] or 0, s1["power_on_hours"] or 0))
+        sd = (s1["ts"] - s0["ts"]) / 86400.0
+        if sd >= 7:
+            print("  SSD rate   %.0f GB/day written since %s" % (
+                (s1["written_bytes"] - s0["written_bytes"]) / 1e9 / sd, fmt(s0["ts"])[:10]))
+
+    print("\nBattery")
+    if last["batt_cycles"] is not None:
+        health = 100.0 * last["batt_nominal"] / last["batt_design"] if last["batt_design"] else 0
+        dc = last["batt_cycles"] - (first["batt_cycles"] or last["batt_cycles"])
+        print("  now        %d cycles · %.0f%% of design capacity (raw; System Settings rounds kinder) · %+d cycles here (%.2f/day)" % (
+            last["batt_cycles"], health, dc, dc / span_days if span_days >= 1 else 0))
+        print("  on power   %.0f%% of samples" % frac([r["on_ac"] for r in rows], lambda v: v == 1))
+
+    totals, n = {}, 0
+    for r in rows:
+        if r["top_procs"]:
+            n += 1
+            for k, v in json.loads(r["top_procs"]).items():
+                totals[k] = totals.get(k, 0) + v
+    if n:
+        print("\nBiggest memory users (avg RSS while in the top 10; shared pages double-count)")
+        for k, v in sorted(totals.items(), key=lambda kv: -kv[1])[:8]:
+            print("  %-26s %s" % (k[:26], gb(v / n)))
+        cl = [r["claude_procs"] for r in rows if r["claude_procs"] is not None]
+        if cl:
+            print("  claude sessions  avg %.1f · max %d" % (sum(cl) / float(len(cl)), max(cl)))
+
+
+def status(db):
+    n, last = db.execute("SELECT count(*), max(ts) FROM sample").fetchone()
+    if not last:
+        print("no samples yet")
+        return 1
+    age = time.time() - last
+    print("%d samples · last %.0f min ago%s" % (n, age / 60, "  ⚠️ sampler looks dead" if age > 3 * INTERVAL + 600 else ""))
+    err = db.execute("SELECT ts, errors FROM sample WHERE errors IS NOT NULL ORDER BY ts DESC LIMIT 1").fetchone()
+    if err:
+        print("last partial sample %s: %s" % (time.strftime("%F %T", time.localtime(err[0])), err[1]))
+    return 0
+
+
+def main(argv):
+    os.makedirs(DB_DIR, exist_ok=True)
+    db = sqlite3.connect(DB, timeout=30)
+    db.executescript(SCHEMA)
+    cmd = argv[1] if len(argv) > 1 else "report"
+    if cmd == "sample":
+        with db:
+            take_sample(db)
+        return 0
+    if cmd == "report":
+        days = int(argv[argv.index("--days") + 1]) if "--days" in argv else None
+        report(db, days)
+        return 0
+    if cmd == "status":
+        return status(db)
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
