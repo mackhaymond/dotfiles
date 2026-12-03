@@ -8,16 +8,41 @@ import SwiftUI
 
 enum Metrics {
     static let width: CGFloat = 420
-    static func height(_ step: Step) -> CGFloat {
-        // TVs leave room for a hint bar wrapped onto two rows (+22); Now playing for three
-        // (+44): a Roku that takes AirPlay has 9 hints there (A and V both).
-        switch step {
-        case .tvs: 510
+    /// The card's side margin (the hint bar's grid fits inside it).
+    static let inset: CGFloat = 20
+
+    /// The TV list keeps one height (its list scrolls, and the bar's lines don't change as
+    /// the highlight moves). Now playing is exactly as tall as what it shows, card and bar,
+    /// so the bar sits right under the card with nothing to spare at any TV (a meter or
+    /// not, the switches on one line or two, a bar of two lines or four).
+    static func height(_ model: PickerModel) -> CGFloat {
+        switch model.step {
+        case .tvs: 562
         case .pairing: 372
-        case .playing: 426
+        case .playing: model.nowPlaying == nil ? 426 : measured(model)
         }
     }
-    static func size(_ step: Step) -> NSSize { NSSize(width: width, height: height(step)) }
+
+    static func size(_ model: PickerModel) -> NSSize { NSSize(width: width, height: height(model)) }
+
+    /// One offscreen hosting view, reused: lays the card out at the window's width with
+    /// no filler and reads its height. Main thread only.
+    nonisolated(unsafe) private static var sizer: NSHostingView<AnyView>?
+
+    private static func measured(_ model: PickerModel) -> CGFloat {
+        let root = AnyView(Card(model: model, measuring: true).frame(width: width))
+        let view: NSHostingView<AnyView>
+        if let sizer {
+            view = sizer
+            view.rootView = root
+        } else {
+            view = NSHostingView(rootView: root)
+            sizer = view
+        }
+        let height = view.fittingSize.height.rounded(.up)
+        view.rootView = AnyView(EmptyView())  // Not left watching the model.
+        return height
+    }
 }
 
 extension Color {
@@ -65,60 +90,82 @@ struct KeyCap: View {
     }
 }
 
-/// The hint bar (from KeyTable): every key the screen answers to. When one row is wider
-/// than the card it wraps onto two centered rows, split where they come out most even.
+/// The hint bar (from KeyTable): every key the screen answers to, as a grid (HintGrid):
+/// one group a line, caps and labels in columns that line up down the bar.
 struct Hints: View {
-    let items: [Hint]
-
-    /// Rough width of one hint, only to order the two-row splits (fit is SwiftUI's call).
-    static func width(_ hint: Hint) -> CGFloat {
-        func text(_ string: String, _ font: NSFont) -> CGFloat {
-            (string as NSString).size(withAttributes: [.font: font]).width
-        }
-        let cap = max(18, text(hint.cap, .systemFont(ofSize: 10.5, weight: .medium)) + 10)
-        return cap + 5 + text(hint.label, .systemFont(ofSize: 11))
-    }
-
-    /// One row, then every two-row split (most even first), then three rows.
-    static func layouts(_ items: [Hint]) -> [[[Hint]]] {
-        guard items.count > 1 else { return [[items]] }
-        let widths = items.map(width)
-        func span(_ range: Range<Int>) -> CGFloat {
-            widths[range].reduce(0, +) + CGFloat(max(0, range.count - 1)) * 14
-        }
-        let splits = (1..<items.count).sorted {
-            max(span(0..<$0), span($0..<items.count)) < max(span(0..<$1), span($1..<items.count))
-        }
-        let third = (items.count + 2) / 3
-        return [[items]] + splits.map { [Array(items[..<$0]), Array(items[$0...])] }
-            + [stride(from: 0, to: items.count, by: third).map { Array(items[$0..<min($0 + third, items.count)]) }]
-    }
+    let grid: HintGrid
 
     var body: some View {
-        let layouts = Hints.layouts(items)
-        ViewThatFits(in: .horizontal) {
-            ForEach(layouts.indices, id: \.self) { i in
-                VStack(spacing: 2) {
-                    ForEach(layouts[i].indices, id: \.self) { r in row(layouts[i][r]) }
-                }
-                .frame(minHeight: 28)
-            }
+        VStack(alignment: .leading, spacing: HintMeasure.lineSpacing) {
+            ForEach(grid.lines.indices, id: \.self) { i in line(grid.lines[i]) }
         }
+        .fixedSize()
+        // The block centered under the card: equal margins from its columns' real widths.
+        .padding(.leading, grid.margin(in: HintMeasure.available))
+        .frame(width: HintMeasure.available, alignment: .leading)
+        .frame(minHeight: 28)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(items.map { "\($0.label): \($0.cap)" }.joined(separator: ", "))
+        .accessibilityLabel(grid.lines.flatMap { $0.compactMap { $0 } }.map { "\($0.label): \($0.cap)" }.joined(separator: ", "))
     }
 
-    private func row(_ hints: [Hint]) -> some View {
-        HStack(spacing: 14) {
-            ForEach(hints.indices, id: \.self) { i in
-                HStack(spacing: 5) {
-                    KeyCap(key: hints[i].cap)
-                    Text(hints[i].label).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+    private func line(_ cells: [Hint?]) -> some View {
+        HStack(spacing: HintGrid.spacing) {
+            ForEach(cells.indices, id: \.self) { c in
+                HStack(spacing: HintGrid.gap) {
+                    Group {
+                        if let hint = cells[c] { KeyCap(key: hint.cap) } else { Color.clear.frame(height: 18) }
+                    }
+                    .frame(width: grid.capWidths[c], alignment: .trailing)
+                    Text(cells[c]?.label ?? "").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+                        .frame(width: grid.labelWidths[c], alignment: .leading)
                 }
             }
         }
-        .frame(height: 24)
-        .fixedSize()
+        .frame(height: HintMeasure.lineHeight)
+    }
+}
+
+/// The hint bar's sizes, outside the view so the window and --render can size for it.
+enum HintMeasure {
+    static let lineHeight: CGFloat = 24
+    static let lineSpacing: CGFloat = 2
+
+    /// The bar for this screen, laid out to the card's width.
+    static func grid(_ model: PickerModel) -> HintGrid {
+        HintGrid.layout(KeyTable.sections(model).flatMap(\.cells), columns: KeyTable.columns(model.step),
+                        width: available, capWidth: capWidth, labelWidth: labelWidth)
+    }
+
+    /// The width the bar has: the card's, inside its margins.
+    static var available: CGFloat { Metrics.width - 2 * Metrics.inset }
+
+    static func height(lines: Int) -> CGFloat {
+        CGFloat(max(1, lines)) * lineHeight + CGFloat(max(0, lines - 1)) * lineSpacing
+    }
+
+    // Measured as KeyCap and the label draw them (rounded up, a point spare). The same few
+    // strings come up on every model change, so they're kept; main thread only.
+    nonisolated(unsafe) private static var widths: [String: CGFloat] = [:]
+
+    static func capWidth(_ cap: String) -> CGFloat {
+        measure("cap:" + cap) {
+            let base = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 10.5) } ?? base
+            return max(18, (cap as NSString).size(withAttributes: [.font: font]).width.rounded(.up) + 10)
+        }
+    }
+
+    static func labelWidth(_ label: String) -> CGFloat {
+        measure("label:" + label) {
+            (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width.rounded(.up) + 1
+        }
+    }
+
+    private static func measure(_ key: String, _ width: () -> CGFloat) -> CGFloat {
+        if let known = widths[key] { return known }
+        let value = width()
+        widths[key] = value
+        return value
     }
 }
 
@@ -884,6 +931,8 @@ struct Skeleton: View {
 
 struct Card: View {
     @ObservedObject var model: PickerModel
+    /// Laid out only to be measured (Metrics.height): content height, no filler.
+    var measuring = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -900,7 +949,7 @@ struct Card: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 26).padding(.bottom, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: measuring ? nil : .infinity)
         .background(LinearGradient(colors: [Color.accent.opacity(0.16), Color.accent.opacity(0)],
                                    startPoint: .top, endPoint: .init(x: 0.5, y: 0.42)))
         .ignoresSafeArea()
@@ -1054,8 +1103,10 @@ struct Card: View {
             }
             .frame(height: 40)
             NowPlayingCard(model: model, nowPlaying: nowPlaying).padding(.top, 16)
-            Spacer(minLength: 0)
+            // The bar right under the card. The window is as tall as all this (Metrics), so
+            // the filler below is nothing but rounding.
             footer()
+            if !measuring { Spacer(minLength: 0) }
         }
     }
 
@@ -1069,6 +1120,7 @@ struct Card: View {
 
     @ViewBuilder
     private func footer() -> some View {
+        let grid = HintMeasure.grid(model)
         Group {
             if case .failed(let message) = model.activity {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1085,9 +1137,11 @@ struct Card: View {
             } else if let ack = model.ack {
                 note("checkmark.circle.fill", Color.online, ack)
             } else {
-                Hints(items: KeyTable.bar(model))
+                Hints(grid: grid)
             }
         }
+        // A note in the bar's place keeps its room, so nothing moves while it shows.
+        .frame(minHeight: HintMeasure.height(lines: grid.lines.count))
         .padding(.top, 12)
     }
 

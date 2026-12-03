@@ -57,7 +57,9 @@ final class PickerController: NSObject, NSWindowDelegate {
     private(set) var shown = false
     private var monitor: Any?
     private var watch: AnyCancellable?
-    private var layout: Step
+    /// The size the window was last given (Metrics.size): a screen's, and on Now playing
+    /// its hint bar's lines.
+    private var layout: NSSize
     let launched = Date()
     /// Called with the moment a show has drawn its first frame (the bench reads it).
     var onShown: (UInt64) -> Void = { _ in }
@@ -65,15 +67,16 @@ final class PickerController: NSObject, NSWindowDelegate {
     init(model: PickerModel, bench: Bool = false) {
         self.model = model
         self.bench = bench
-        layout = model.step
-        window = PickerController.makeWindow(layout: layout, bench: bench)
+        layout = Metrics.size(model)
+        window = PickerController.makeWindow(size: layout, bench: bench)
         super.init()
-        window.contentView = PickerController.root(model: model, layout: layout)
+        window.contentView = PickerController.root(model: model, size: layout)
         window.delegate = self
         model.onSettled = { [weak self] in
             DispatchQueue.main.async { self?.restartIfPending() }
         }
-        // Step 2 is the taller card; grow downward so the heading stays put.
+        // Each screen (and Now playing's bar lines) has its height; grow or shrink
+        // downward so the heading stays put.
         watch = model.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.relayout() }
         }
@@ -88,9 +91,9 @@ final class PickerController: NSObject, NSWindowDelegate {
         }
     }
 
-    static func makeWindow(layout: Step, bench: Bool = false) -> PickerWindow {
+    static func makeWindow(size: NSSize, bench: Bool = false) -> PickerWindow {
         let style: NSWindow.StyleMask = bench ? [.borderless] : [.titled, .closable, .fullSizeContentView]
-        let window = PickerWindow(contentRect: NSRect(origin: .zero, size: Metrics.size(layout)),
+        let window = PickerWindow(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: style, backing: .buffered, defer: false)
         window.title = windowTitle
         window.identifier = NSUserInterfaceItemIdentifier("tv-picker")
@@ -118,8 +121,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         return window
     }
 
-    static func root(model: PickerModel, layout: Step, asKey: Bool = false) -> NSView {
-        let frame = NSRect(origin: .zero, size: Metrics.size(layout))
+    static func root(model: PickerModel, size: NSSize, asKey: Bool = false) -> NSView {
+        let frame = NSRect(origin: .zero, size: size)
         let material = NSVisualEffectView(frame: frame)
         material.material = .popover
         material.blendingMode = .behindWindow
@@ -146,8 +149,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         shown = true
         trace("show: begin")
         model.prepareForShow()
-        layout = model.step
-        let size = Metrics.size(layout)
+        layout = Metrics.size(model)
+        let size = layout
         var frame = NSRect(origin: .zero, size: size)
         if bench {
             frame.origin = NSPoint(x: -30000, y: -30000)
@@ -220,10 +223,11 @@ final class PickerController: NSObject, NSWindowDelegate {
     }
 
     private func relayout() {
-        guard model.step != layout else { return }
-        layout = model.step
+        let size = Metrics.size(model)
+        guard size != layout else { return }
+        layout = size
         guard shown else { return }  // A hidden window is sized when it is next shown.
-        let old = window.frame, size = Metrics.size(layout)
+        let old = window.frame
         var frame = NSRect(x: old.minX, y: old.maxY - size.height, width: size.width, height: size.height)
         if !bench, let area = window.screen?.visibleFrame, frame.minY < area.minY {
             frame.origin.y = area.minY  // Keep it on screen on a short display.

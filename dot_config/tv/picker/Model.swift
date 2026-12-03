@@ -1614,32 +1614,125 @@ final class PickerModel: ObservableObject {
 struct KeyHelp {
     /// The key the hint shows, as the handler names it ("a", "↩", "space", "⌘⇧h", "1"…).
     let keys: [String]
+    /// Which row of the bar it sits in (KeyTable.groups gives each screen's order).
+    let group: HintGroup
     /// Keys that do the same as `keys`, so they need no hint of their own (j/k, ⌘M…).
     var aliases: [String] = []
     let cap: (PickerModel) -> String
     let label: (PickerModel) -> String
     /// Whether the bar shows it now: only when it does something.
     var shows: (PickerModel) -> Bool = { _ in true }
+    /// Hidden, it still keeps its cell (left empty), so moving the highlight between TVs
+    /// never moves another hint (A and V on the TV list).
+    var holdsSlot: (PickerModel) -> Bool = { _ in false }
+    /// Every label the cell may show on this screen, so its column is as wide as the widest
+    /// and never shifts when the label changes (Turn on / Turn off, Favorite / Unfavorite).
+    var room: (PickerModel) -> [String] = { _ in [] }
 
-    init(_ keys: [String], aliases: [String] = [], cap: String, label: String,
-         shows: @escaping (PickerModel) -> Bool = { _ in true }) {
-        self.init(keys, aliases: aliases, cap: { _ in cap }, label: { _ in label }, shows: shows)
+    init(_ keys: [String], _ group: HintGroup, aliases: [String] = [], cap: String, label: String,
+         shows: @escaping (PickerModel) -> Bool = { _ in true }, holdsSlot: @escaping (PickerModel) -> Bool = { _ in false }) {
+        self.init(keys, group, aliases: aliases, cap: { _ in cap }, label: { _ in label }, shows: shows, holdsSlot: holdsSlot)
     }
 
-    init(_ keys: [String], aliases: [String] = [], cap: @escaping (PickerModel) -> String,
-         label: @escaping (PickerModel) -> String, shows: @escaping (PickerModel) -> Bool = { _ in true }) {
+    init(_ keys: [String], _ group: HintGroup, aliases: [String] = [], cap: @escaping (PickerModel) -> String,
+         label: @escaping (PickerModel) -> String, room: @escaping (PickerModel) -> [String] = { _ in [] },
+         shows: @escaping (PickerModel) -> Bool = { _ in true },
+         holdsSlot: @escaping (PickerModel) -> Bool = { _ in false }) {
         self.keys = keys
+        self.group = group
         self.aliases = aliases
         self.cap = cap
         self.label = label
+        self.room = room
         self.shows = shows
+        self.holdsSlot = holdsSlot
     }
+
+    func hint(_ model: PickerModel) -> Hint { Hint(cap: cap(model), label: label(model), group: group) }
+}
+
+/// The bar's hints by meaning, in the screen's order (KeyTable.groups): the order the
+/// grid fills its rows in.
+enum HintGroup: String {
+    /// TV list: ↩ Play, 1–N Pick, ↑↓ Move.
+    case start
+    /// TV list, the highlighted TV: A, V, P, F, H.
+    case thisTV
+    /// Now playing: ↑↓ Volume, M Mute, space Play/Pause.
+    case playback
+    /// Now playing: A (AirPlay ↔ app), V (BTV+ ↔ full screen), when they apply.
+    case switches
+    /// Now playing, the TV itself: ⇧⌘H Home, P power.
+    case tv
+    /// Where to go: R Refresh / ← Change TV, esc.
+    case navigation
+    /// Pairing: the whole bar.
+    case pin
 }
 
 /// A hint on the bar: a keycap and what it does.
 struct Hint: Equatable {
     let cap: String
     let label: String
+    var group: HintGroup = .navigation
+}
+
+/// One cell of the bar's grid: a hint, or (not shown) the empty room it holds.
+struct HintCell: Equatable {
+    let hint: Hint
+    let shown: Bool
+    /// Labels it keeps room for besides its own.
+    var room: [String] = []
+}
+
+/// One group of the bar, its cells in table order.
+struct HintSection: Equatable {
+    let group: HintGroup
+    let cells: [HintCell]
+    var shown: [Hint] { cells.filter(\.shown).map(\.hint) }
+}
+
+/// The hint bar as a grid: the cells in bar order, filled row by row into a fixed number of
+/// columns (KeyTable.columns), so only the last row can be short (left-aligned). Every
+/// column is as wide as its widest cell on any row (and every label it may switch to), so
+/// caps and labels line up down the bar and stay put. Each cell is a keycap right-aligned
+/// in its column's cap width, 5 pt, then the label left-aligned. The block is centered.
+struct HintGrid: Equatable {
+    /// Rows of cells; nil is an empty cell kept for a hint that holds its slot.
+    let lines: [[Hint?]]
+    let capWidths: [CGFloat]
+    let labelWidths: [CGFloat]
+    static let gap: CGFloat = 5
+    static let spacing: CGFloat = 14
+
+    var columns: Int { capWidths.count }
+    var width: CGFloat {
+        zip(capWidths, labelWidths).map { $0 + HintGrid.gap + $1 }.reduce(0, +) + CGFloat(max(0, columns - 1)) * HintGrid.spacing
+    }
+
+    /// The margin either side when the block is centered in `available`.
+    func margin(in available: CGFloat) -> CGFloat { max(0, ((available - width) / 2).rounded(.down)) }
+
+    /// `capWidth` and `labelWidth` measure a cap and a label as drawn. Fewer columns only
+    /// if `columns` wouldn't fit `width` (it always does at the card's size).
+    static func layout(_ cells: [HintCell], columns: Int, width: CGFloat,
+                       capWidth: (String) -> CGFloat, labelWidth: (String) -> CGFloat) -> HintGrid {
+        guard !cells.isEmpty else { return HintGrid(lines: [], capWidths: [], labelWidths: []) }
+        var best = HintGrid(lines: [], capWidths: [], labelWidths: [])
+        for n in stride(from: max(1, min(columns, cells.count)), through: 1, by: -1) {
+            let rows = stride(from: 0, to: cells.count, by: n).map { Array(cells[$0..<min($0 + n, cells.count)]) }
+            var caps = [CGFloat](repeating: 0, count: n), labels = caps
+            for row in rows {
+                for (c, cell) in row.enumerated() {
+                    caps[c] = max(caps[c], capWidth(cell.hint.cap))
+                    labels[c] = max(labels[c], ([cell.hint.label] + cell.room).map(labelWidth).max() ?? 0)
+                }
+            }
+            best = HintGrid(lines: rows.map { $0.map { $0.shown ? $0.hint : nil } }, capWidths: caps, labelWidths: labels)
+            if best.width <= width { break }
+        }
+        return best
+    }
 }
 
 enum KeyTable {
@@ -1662,10 +1755,36 @@ enum KeyTable {
 
     static func handles(_ token: String, on step: Step) -> Bool { tokens(step).contains(token) }
 
-    /// The hint bar, in table order.
-    static func bar(_ model: PickerModel) -> [Hint] {
-        entries(model.step).filter { $0.shows(model) }.map { Hint(cap: $0.cap(model), label: $0.label(model)) }
+    /// The bar's groups on this screen, top to bottom. The table lists each screen's
+    /// entries in this order (the tests hold it to that).
+    static func groups(_ step: Step) -> [HintGroup] {
+        switch step {
+        case .tvs: [.start, .thisTV, .navigation]
+        case .playing: [.playback, .switches, .tv, .navigation]
+        case .pairing: [.pin]
+        }
     }
+
+    /// The bar's columns: three, filled row by row; pairing's four hints are one row.
+    static func columns(_ step: Step) -> Int { step == .pairing ? entries(step).count : 3 }
+
+    /// The bar's groups with their cells: shown hints, and the empty cells of hidden ones
+    /// that hold their slot. A group with neither is left out. The groups give the order
+    /// only: the grid fills its rows straight through them.
+    static func sections(_ model: PickerModel) -> [HintSection] {
+        let entries = entries(model.step)
+        return groups(model.step).compactMap { group in
+            let cells = entries.filter { $0.group == group }.compactMap { entry -> HintCell? in
+                let shown = entry.shows(model)
+                guard shown || entry.holdsSlot(model) else { return nil }
+                return HintCell(hint: entry.hint(model), shown: shown, room: entry.room(model))
+            }
+            return cells.isEmpty ? nil : HintSection(group: group, cells: cells)
+        }
+    }
+
+    /// The hints shown, in bar order (group by group).
+    static func bar(_ model: PickerModel) -> [Hint] { sections(model).flatMap(\.shown) }
 
     private static let digits = (1...9).map(String.init)
 
@@ -1684,54 +1803,71 @@ enum KeyTable {
     /// The highlighted TV takes remote keys (on, answering, not one to pair).
     private static func remote(_ m: PickerModel) -> Bool { m.playableRow && m.tv?.online == true }
 
+    private static func powerLabel(_ m: PickerModel) -> String {
+        m.tv?.isAirPlay == true ? "Stop" : m.tv?.isOff == true ? "Turn on" : "Turn off"
+    }
+
+    private static let powerLabels = ["Turn off", "Turn on", "Stop"]
+
+    // On the list every hint but R and esc keeps its cell while the TVs are in, so moving
+    // the highlight (to a Fire TV: no A or V; to a group: no Pick) never moves another.
     private static let tvList: [KeyHelp] = [
-        KeyHelp(["↩"], aliases: ["→", "l"], cap: { _ in "↩" },
+        // Start
+        KeyHelp(["↩"], .start, aliases: ["→", "l"], cap: { _ in "↩" },
                 label: { m in m.groupSelected ? (m.pairListOpen ? "Hide" : "Show") : m.hiddenSelected ? (m.hiddenListOpen ? "Hide" : "Show")
                     : m.tv?.needsPairing == true ? "Pair" : "Play" },
-                shows: { m in loading(m) || (loaded(m) && (m.onGroup || m.tv != nil)) }),
+                room: { _ in ["Play", "Pair", "Show", "Hide"] },
+                shows: { m in loading(m) || (loaded(m) && (m.onGroup || m.tv != nil)) }, holdsSlot: loaded),
         // While loading, a digit is kept and played once the TVs are in.
-        KeyHelp(digits, cap: { m in m.numbered.isEmpty ? "1–9" : "1–\(min(9, m.numbered.count))" }, label: { _ in "Pick" },
-                shows: { m in m.playableRow || loading(m) }),
-        KeyHelp(["↑", "↓"], aliases: ["j", "k", "tab", "⇧tab", "⌃n", "⌃p"], cap: "↑↓", label: "Move", shows: loaded),
-        KeyHelp(["p"], aliases: ["⌘⌫"], cap: { _ in "P" },
-                label: { m in m.tv?.isAirPlay == true ? "Stop" : m.tv?.isOff == true ? "Turn on" : "Turn off" },
-                shows: { m in remote(m) && m.available(.power) }),
-        KeyHelp(["a"], cap: "A", label: "AirPlay",
-                shows: { m in remote(m) && m.tv?.twoWays == true }),
+        KeyHelp(digits, .start, cap: { m in m.numbered.isEmpty ? "1–9" : "1–\(min(9, m.numbered.count))" }, label: { _ in "Pick" },
+                shows: { m in m.playableRow || loading(m) }, holdsSlot: loaded),
+        KeyHelp(["↑", "↓"], .start, aliases: ["j", "k", "tab", "⇧tab", "⌃n", "⌃p"], cap: "↑↓", label: "Move", shows: loaded),
+        // This TV
+        KeyHelp(["a"], .thisTV, cap: "A", label: "AirPlay",
+                shows: { m in remote(m) && m.tv?.twoWays == true }, holdsSlot: loaded),
         // Straight to the full-screen feed (over AirPlay): only where AirPlay is.
-        KeyHelp(["v"], cap: "V", label: Feed.full.label,
-                shows: { m in remote(m) && m.tv?.takesFullScreen == true }),
-        KeyHelp(["f"], cap: { _ in "F" }, label: { m in m.tv?.favorite == true ? "Unfavorite" : "Favorite" },
-                shows: { m in m.tvRow }),
-        KeyHelp(["h"], cap: { _ in "H" }, label: { m in m.tv?.hidden == true ? "Unhide" : "Hide" }, shows: { m in m.tvRow }),
-        // R starts discovery over, while loading too.
-        KeyHelp(["r"], aliases: ["⌘r"], cap: { _ in "R" }, label: { m in loaded(m) || loading(m) ? "Refresh" : "Retry" }),
-        KeyHelp(["esc"], cap: "esc", label: "Close"),
+        KeyHelp(["v"], .thisTV, cap: "V", label: Feed.full.label,
+                shows: { m in remote(m) && m.tv?.takesFullScreen == true }, holdsSlot: loaded),
+        KeyHelp(["p"], .thisTV, aliases: ["⌘⌫"], cap: { _ in "P" }, label: powerLabel, room: { _ in powerLabels },
+                shows: { m in remote(m) && m.available(.power) }, holdsSlot: loaded),
+        KeyHelp(["f"], .thisTV, cap: { _ in "F" }, label: { m in m.tv?.favorite == true ? "Unfavorite" : "Favorite" },
+                room: { _ in ["Favorite", "Unfavorite"] }, shows: { m in m.tvRow }, holdsSlot: loaded),
+        KeyHelp(["h"], .thisTV, cap: { _ in "H" }, label: { m in m.tv?.hidden == true ? "Unhide" : "Hide" },
+                room: { _ in ["Hide", "Unhide"] }, shows: { m in m.tvRow }, holdsSlot: loaded),
+        // Navigation. R starts discovery over, while loading too.
+        KeyHelp(["r"], .navigation, aliases: ["⌘r"], cap: { _ in "R" }, label: { m in loaded(m) || loading(m) ? "Refresh" : "Retry" },
+                room: { _ in ["Refresh", "Retry"] }),
+        KeyHelp(["esc"], .navigation, cap: "esc", label: "Close"),
     ]
 
     // MARK: Now playing
 
     private static let nowPlaying: [KeyHelp] = [
-        KeyHelp(["↑", "↓"], aliases: ["⌘↑", "⌘↓"], cap: "↑↓", label: "Volume", shows: { m in m.available(.volumeUp) }),
-        KeyHelp(["m"], aliases: ["⌘m"], cap: "M", label: "Mute", shows: { m in m.available(.mute) }),
-        KeyHelp(["space"], aliases: ["⌘p"], cap: "space", label: "Play/Pause"),
-        KeyHelp(["p"], aliases: ["⌘⌫"], cap: { _ in "P" },
-                label: { m in m.tv?.isAirPlay == true ? "Stop" : m.tv?.isOff == true ? "Turn on" : "Turn off" },
+        // Playback
+        KeyHelp(["↑", "↓"], .playback, aliases: ["⌘↑", "⌘↓"], cap: "↑↓", label: "Volume", shows: { m in m.available(.volumeUp) }),
+        KeyHelp(["m"], .playback, aliases: ["⌘m"], cap: "M", label: "Mute", shows: { m in m.available(.mute) }),
+        KeyHelp(["space"], .playback, aliases: ["⌘p"], cap: "space", label: "Play/Pause"),
+        // Switches: room for both ways, so switching never moves the grid.
+        KeyHelp(["a"], .switches, cap: { _ in "A" }, label: { m in m.sourceSwitch ?? "" },
+                room: { m in ["Use AirPlay", "Use \(m.tv?.appName ?? "Roku app")"] }, shows: { m in m.sourceSwitch != nil }),
+        KeyHelp(["v"], .switches, cap: { _ in "V" }, label: { m in m.feedSwitch ?? "" },
+                room: { _ in [Feed.plus.label, Feed.full.label] }, shows: { m in m.feedSwitch != nil }),
+        // The TV
+        KeyHelp(["⌘⇧h"], .tv, cap: "⇧⌘H", label: "Home", shows: { m in m.available(.home) }),
+        KeyHelp(["p"], .tv, aliases: ["⌘⌫"], cap: { _ in "P" }, label: powerLabel, room: { _ in powerLabels },
                 shows: { m in m.available(.power) }),
-        KeyHelp(["⌘⇧h"], cap: "⇧⌘H", label: "Home", shows: { m in m.available(.home) }),
-        KeyHelp(["a"], cap: { _ in "A" }, label: { m in m.sourceSwitch ?? "" }, shows: { m in m.sourceSwitch != nil }),
-        KeyHelp(["v"], cap: { _ in "V" }, label: { m in m.feedSwitch ?? "" }, shows: { m in m.feedSwitch != nil }),
-        KeyHelp(["←"], aliases: ["⌘←", "⌘["], cap: "←", label: "Change TV"),
-        KeyHelp(["esc"], cap: "esc", label: "Close"),
+        // Navigation
+        KeyHelp(["←"], .navigation, aliases: ["⌘←", "⌘["], cap: "←", label: "Change TV"),
+        KeyHelp(["esc"], .navigation, cap: "esc", label: "Close"),
     ]
 
     // MARK: Pairing
 
     private static let pairing: [KeyHelp] = [
-        KeyHelp(["0"] + digits, aliases: ["⌫"], cap: "0–9", label: "PIN"),
-        KeyHelp(["↩"], cap: "↩", label: "Pair"),
-        KeyHelp(["r"], aliases: ["⌘r"], cap: "R", label: "New PIN"),
-        KeyHelp(["esc"], aliases: ["←", "⌘←", "⌘["], cap: "esc", label: "Back"),
+        KeyHelp(["0"] + digits, .pin, aliases: ["⌫"], cap: "0–9", label: "PIN"),
+        KeyHelp(["↩"], .pin, cap: "↩", label: "Pair"),
+        KeyHelp(["r"], .pin, aliases: ["⌘r"], cap: "R", label: "New PIN"),
+        KeyHelp(["esc"], .pin, aliases: ["←", "⌘←", "⌘["], cap: "esc", label: "Back"),
     ]
 }
 

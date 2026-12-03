@@ -169,18 +169,26 @@ func renderCard(to out: String) -> Never {
     default: fail("unknown --state \(state)")
     }
 
-    let window = PickerController.makeWindow(layout: model.step)
+    let size = Metrics.size(model)
+    let window = PickerController.makeWindow(size: size)
     if let name = option("--appearance") {
         window.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua)
     }
-    window.contentView = PickerController.root(model: model, layout: model.step, asKey: true)
+    window.contentView = PickerController.root(model: model, size: size, asKey: true)
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+    // As the window does (relayout): sized again for what came in meanwhile (a level read).
+    let settled = Metrics.size(model)
+    if settled != size {
+        window.setContentSize(settled)
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    }
     write(window, to: URL(fileURLWithPath: (out as NSString).expandingTildeInPath))
     exit(0)
 }
 
 private func write(_ window: NSWindow, to file: URL) {
-    window.layoutIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
     guard let view = window.contentView?.superview else { exit(1) }
     let size = view.bounds.size
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2),

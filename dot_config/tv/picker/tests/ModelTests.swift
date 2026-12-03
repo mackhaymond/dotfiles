@@ -993,7 +993,7 @@ enum ModelTests {
 
             let (list, listBackend) = shown()
             listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
-            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "A AirPlay", "V Full screen", "F Favorite", "H Hide",
+            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "A AirPlay", "V Full screen", "P Turn off", "F Favorite", "H Hide",
                                 "R Refresh", "esc Close"],
                   "a Roku with AirPlay: \(bar(list))")
             list.move(.down)
@@ -1014,15 +1014,119 @@ enum ModelTests {
 
         test("Now playing's bar has the whole remote, A with the switch's words") {
             let (app, _) = casting(on: betaTheta, via: "app")
-            check(bar(app) == ["↑↓ Volume", "M Mute", "space Play/Pause", "P Turn off", "⇧⌘H Home", "A Use AirPlay",
-                               "V Full screen", "← Change TV", "esc Close"], "a Roku on the app: \(bar(app))")
+            check(bar(app) == ["↑↓ Volume", "M Mute", "space Play/Pause", "A Use AirPlay", "V Full screen",
+                               "⇧⌘H Home", "P Turn off", "← Change TV", "esc Close"], "a Roku on the app: \(bar(app))")
             let (cast, _) = casting(on: betaTheta, via: "airplay")
             check(bar(cast).contains("A Use Roku app"), "a Roku casting: \(bar(cast))")
             let (plain, _) = casting(on: roku, via: "app")
             check(!bar(plain).contains { $0.hasPrefix("A ") || $0.hasPrefix("V ") }, "no switch, no A or V: \(bar(plain))")
             let (pure, _) = casting(on: lg, via: "airplay")
-            check(bar(pure) == ["space Play/Pause", "P Stop", "V Full screen", "← Change TV", "esc Close"], "an AirPlay TV: \(bar(pure))")
+            check(bar(pure) == ["space Play/Pause", "V Full screen", "P Stop", "← Change TV", "esc Close"], "an AirPlay TV: \(bar(pure))")
         }
+
+        test("the bar's groups: each screen's own, in its order, and the table in that order") {
+            for step in [Step.tvs, .playing, .pairing] {
+                let groups = KeyTable.groups(step), entries = KeyTable.entries(step)
+                check(entries.allSatisfy { groups.contains($0.group) }, "\(step): every entry in one of the screen's groups")
+                let order = entries.compactMap { groups.firstIndex(of: $0.group) }
+                check(order == order.sorted(), "\(step): the table lists the groups in bar order")
+                check(Set(entries.map(\.group)) == Set(groups), "\(step): every group has an entry")
+            }
+            check(KeyTable.groups(.playing) == [.playback, .switches, .tv, .navigation], "Now playing's order")
+            check(KeyTable.groups(.tvs) == [.start, .thisTV, .navigation], "the list's order")
+            check(KeyTable.groups(.pairing) == [.pin], "pairing: one line")
+            // Every hint shown sits in one of its screen's groups, and the bar runs group by group.
+            let (list, listBackend) = shown()
+            listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
+            let (app, _) = casting(on: betaTheta, via: "app")
+            let (pure, _) = casting(on: lg, via: "airplay")
+            let (pairing, pairingBackend) = shown()
+            pairingBackend.answerDiscovery(network([chapter]))
+            pairing.airPlayKey()
+            for model in [list, app, pure, pairing] {
+                let groups = KeyTable.groups(model.step), hints = KeyTable.bar(model)
+                check(hints.allSatisfy { groups.contains($0.group) }, "\(model.step): \(hints.map(\.group))")
+                let order = hints.compactMap { groups.firstIndex(of: $0.group) }
+                check(order == order.sorted(), "\(model.step): group by group")
+                check(KeyTable.sections(model).map(\.group) == groups.filter { g in KeyTable.sections(model).contains { $0.group == g } },
+                      "\(model.step): sections in order")
+            }
+            check(KeyTable.sections(app).map(\.group) == [.playback, .switches, .tv, .navigation], "a Roku on the app: all four")
+            let (plain, _) = casting(on: roku, via: "app")
+            check(!KeyTable.sections(plain).contains { $0.group == .switches }, "no switch: no switches line")
+        }
+
+        test("the list keeps its cells: A and V leave theirs empty on a TV without them") {
+            let (list, listBackend) = shown()
+            listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
+            func cells(_ m: PickerModel) -> [String] {
+                KeyTable.sections(m).flatMap { $0.cells.map { "\($0.hint.cap)\($0.shown ? "" : "_")" } }
+            }
+            let first = cells(list)
+            check(first == ["↩", "1–3", "↑↓", "A", "V", "P", "F", "H", "R", "esc"], "a Roku with AirPlay: \(first)")
+            list.move(.down)
+            check(cells(list) == ["↩", "1–3", "↑↓", "A_", "V_", "P", "F", "H", "R", "esc"], "a plain Roku: \(cells(list))")
+            list.move(.down)
+            check(cells(list).count == first.count, "a Fire TV: the same cells: \(cells(list))")
+            list.move(.down)
+            check(cells(list) == ["↩", "1–3_", "↑↓", "A_", "V_", "P_", "F_", "H_", "R", "esc"], "the group: \(cells(list))")
+        }
+
+        test("HintGrid: three columns filled row by row, each as wide as its widest, centered") {
+            // Ten points a character, so the sums are easy.
+            func grid(_ cells: [(String, String, Bool)], columns: Int = 3, width: CGFloat = 1000) -> HintGrid {
+                HintGrid.layout(cells.map { HintCell(hint: Hint(cap: $0.0, label: $0.1), shown: $0.2) }, columns: columns,
+                                width: width, capWidth: { CGFloat($0.count) * 10 }, labelWidth: { CGFloat($0.count) * 10 })
+            }
+            func caps(_ g: HintGrid) -> [[String]] { g.lines.map { $0.map { $0?.cap ?? "_" } } }
+            let seven = grid([("a", "aaaa", true), ("b", "bb", true), ("cc", "c", true), ("d", "d", true),
+                              ("e", "eeeee", true), ("f", "f", true), ("g", "g", true)])
+            check(caps(seven) == [["a", "b", "cc"], ["d", "e", "f"], ["g"]], "rows of three, the last short: \(caps(seven))")
+            check(seven.capWidths == [10, 10, 20] && seven.labelWidths == [40, 50, 10], "each column its widest")
+            let expected: CGFloat = 55 + 65 + 35 + 28
+            check(seven.width == expected, "width \(seven.width)")
+            let margin: CGFloat = seven.margin(in: 300), filled: CGFloat = margin * 2 + seven.width
+            check(filled <= 300 && filled > 298, "centered: equal margins (\(margin))")
+            // An empty cell keeps its column; its room counts.
+            let held = grid([("x", "x", true), ("a", "aaaaaaaa", false), ("v", "v", true)])
+            check(caps(held) == [["x", "_", "v"]] && held.labelWidths == [10, 80, 10], "held: \(caps(held))")
+            // Never wider than it may be: fewer columns only then.
+            let narrow = grid([("a", "aaaa", true), ("b", "bb", true), ("c", "c", true)], width: 100)
+            check(narrow.columns < 3 && narrow.width <= 100, "narrow: \(caps(narrow))")
+        }
+
+        test("the bars as grids: three columns, full rows but the last, in bar order") {
+            func rows(_ m: PickerModel) -> [[String]] {
+                HintGrid.layout(KeyTable.sections(m).flatMap(\.cells), columns: KeyTable.columns(m.step), width: 380,
+                                capWidth: { max(18, CGFloat($0.count) * 7 + 10) }, labelWidth: { CGFloat($0.count) * 6 })
+                    .lines.map { $0.map { $0.map { "\($0.cap) \($0.label)" } ?? "_" } }
+            }
+            func check3(_ r: [[String]], _ what: String) {
+                check(r.allSatisfy { $0.count <= 3 } && r.dropLast().allSatisfy { $0.count == 3 }, "\(what): \(r)")
+            }
+            let (app, _) = casting(on: betaTheta, via: "app")
+            check(rows(app) == [["↑↓ Volume", "M Mute", "space Play/Pause"], ["A Use AirPlay", "V Full screen", "⇧⌘H Home"],
+                                ["P Turn off", "← Change TV", "esc Close"]], "a Roku with both switches: 3 full rows: \(rows(app))")
+            let (pure, _) = casting(on: lg, via: "airplay")
+            check3(rows(pure), "an AirPlay TV")
+            check(rows(pure).flatMap { $0 } == bar(pure), "packed up, in order")
+            let (list, listBackend) = shown()
+            listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
+            let first = rows(list)
+            check(first == [["↩ Play", "1–3 Pick", "↑↓ Move"], ["A AirPlay", "V Full screen", "P Turn off"],
+                            ["F Favorite", "H Hide", "R Refresh"], ["esc Close"]], "the list: \(first)")
+            for _ in 0..<3 {
+                list.move(.down)
+                let now = rows(list)
+                check(now.map(\.count) == first.map(\.count) && now.last == ["esc Close"] && now[2][2] == "R Refresh",
+                      "arrowing never moves a cell: \(now)")
+            }
+            let (pairing, pairingBackend) = shown()
+            pairingBackend.answerDiscovery(network([chapter]))
+            pairing.airPlayKey()
+            check(rows(pairing) == [["0–9 PIN", "↩ Pair", "R New PIN", "esc Back"]], "pairing: one row: \(rows(pairing))")
+        }
+
 
         test("pairing's bar is as it was") {
             let (pairing, pairingBackend) = shown()
@@ -1200,8 +1304,8 @@ enum ModelTests {
             let (model, backend) = casting(on: pairedDome, via: "app")
             check(!model.available(.mute) && model.available(.volumeUp) && model.available(.home) && model.available(.power),
                   "mute off, the rest on")
-            check(bar(model) == ["↑↓ Volume", "space Play/Pause", "P Turn off", "⇧⌘H Home", "A Use AirPlay",
-                                 "V Full screen", "← Change TV", "esc Close"], "bar: \(bar(model))")
+            check(bar(model) == ["↑↓ Volume", "space Play/Pause", "A Use AirPlay", "V Full screen",
+                                 "⇧⌘H Home", "P Turn off", "← Change TV", "esc Close"], "bar: \(bar(model))")
             check(backend.audios.isEmpty && model.shownAudio == nil, "no level asked of it, none shown")
             model.press(.mute)
             check(backend.controls.isEmpty && backend.adjusts.isEmpty, "M does nothing")
