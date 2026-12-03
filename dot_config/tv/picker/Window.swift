@@ -326,6 +326,7 @@ final class PickerController: NSObject, NSWindowDelegate {
             case "⌘⌫": if once { model.requestPowerOff() }
             case "⌘⇧h": if once { model.press(.home) }
             case "a": if once { model.airPlayKey() }  // The other source: AirPlay ↔ the Roku app.
+            case "v": if once { model.feedKey() }  // The other feed: BTV+ ↔ full screen.
             case "←", "⌘←", "⌘[": model.back()
             case "⌘r": model.retry()
             case "esc": hide()
@@ -342,6 +343,7 @@ final class PickerController: NSObject, NSWindowDelegate {
             case "⇧tab": model.move(.previous)
             case "1", "2", "3", "4", "5", "6", "7", "8", "9": model.pick(Int(token)!)
             case "a": if once { model.airPlayKey() }  // Bloomberg over a Roku's AirPlay.
+            case "v": if once { model.feedKey() }  // Full screen (over AirPlay).
             case "p": if once { model.press(.power) }
             case "f": if once { model.toggleFavorite() }
             case "h": if once { model.toggleHidden() }

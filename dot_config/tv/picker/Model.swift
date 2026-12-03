@@ -59,8 +59,22 @@ struct Pairing: Equatable {
     var stage: String?
     /// The Apple TV took its first PIN and now shows a second one, for its AirPlay.
     var second = false
+    /// The feed the start that needed this pairing asked for (V: full), asked again once
+    /// paired; nil for any other start.
+    var feed: Feed?
+    /// A wrong PIN ended the attempt (AirPlay and Apple TV pairing: the helper that held
+    /// the PIN exits on a miss), so a new PIN was asked for; the card says so until the
+    /// next PIN goes in.
+    var renewed = false
 
-    init(tv: TV, rokuAirPlay: Bool = false) { (self.tv, self.rokuAirPlay) = (tv, rokuAirPlay) }
+    /// Paired through the AirPlay helper (a Roku's or AirPlay TV's AirPlay, an Apple TV's
+    /// Companion and AirPlay): a wrong PIN ends that attempt, and only a new PIN works.
+    /// A Fire TV checks each PIN on its own, so a retype of the same one does.
+    var missEndsAttempt: Bool { overAirPlay || tv.isAppleTV }
+
+    init(tv: TV, rokuAirPlay: Bool = false, feed: Feed? = nil) {
+        (self.tv, self.rokuAirPlay, self.feed) = (tv, rokuAirPlay, feed)
+    }
 
     var overAirPlay: Bool { rokuAirPlay || tv.isAirPlay }
     var title: String { tv.isAppleTV ? "Pair Apple TV" : overAirPlay ? "Pair AirPlay TV" : "Pair \(tv.kindName)" }
@@ -71,14 +85,17 @@ struct Pairing: Equatable {
     /// The line over the PIN boxes.
     var prompt: String {
         if second { return "Paired with \(tv.name). Now its AirPlay: enter the second PIN shown on the TV (2 of 2)" }
-        if rokuAirPlay { return "Pairing AirPlay on \(tv.name) — enter the PIN shown on the TV, then it plays over AirPlay" }
+        if rokuAirPlay {
+            return "Pairing AirPlay on \(tv.name) — enter the PIN shown on the TV, then it plays\(feed == .full ? " full screen" : "") over AirPlay"
+        }
         if firstOfTwo { return "Pairing with \(tv.name) — enter the PIN shown on the TV (1 of 2, AirPlay is next)" }
         return "Pairing with \(tv.name) — enter the PIN shown on the TV"
     }
 
     /// What to do, under the boxes.
     var typeHint: String {
-        second ? "Enter the second code (AirPlay), then press Return." : "Type the \(Pairing.length)-digit PIN, then press Return."
+        if renewed { return "Wrong code. Enter the new one on the TV\(second ? " (AirPlay)" : ""), then press Return." }
+        return second ? "Enter the second code (AirPlay), then press Return." : "Type the \(Pairing.length)-digit PIN, then press Return."
     }
 }
 
@@ -633,7 +650,8 @@ final class PickerModel: ObservableObject {
                 ?? tvs.first(where: { $0.isRoku && $0.online && $0.host != nil })?.host
         else { return }
         iconFetched = true
-        Icons.fetch(host: host, app: Bloomberg.app) { [weak self] image in self?.icon = image }
+        // Through the backend: a fixture (renders, --fixture runs) never fetches.
+        backend.fetchIcon(host: host, app: Bloomberg.app) { [weak self] image in self?.icon = image }
     }
 
     // MARK: Step 1
@@ -712,7 +730,10 @@ final class PickerModel: ObservableObject {
             if hiddenSelected { return toggleHiddenList() }
             guard let tv else { return }  // Nothing highlighted: nothing to do.
             // A hidden TV plays (or pairs) when picked from the open Hidden group.
-            if !tv.needsPairing, showing(tvIndex) { return start(on: tv) }
+            // Picked here (Enter, a digit, a click) means "put it on now": a Fire TV
+            // starts for real (`b --restart`) even if its recent session would answer
+            // already; it can't tell (no ADB) whether that session is still on.
+            if !tv.needsPairing, showing(tvIndex) { return start(on: tv, restart: tv.isFireTV) }
             if pairable(tv) {
                 enterPairing(tv)
             } else {
@@ -725,12 +746,13 @@ final class PickerModel: ObservableObject {
 
     /// Shows the pairing card and asks the TV for a PIN at once. `rokuAirPlay`: a Roku's
     /// AirPlay, asked for by name (A); once paired, Bloomberg starts on it over AirPlay.
-    func enterPairing(_ tv: TV, rokuAirPlay: Bool = false) {
+    /// `feed`: the start waiting on this pairing asked for it (V's full screen).
+    func enterPairing(_ tv: TV, rokuAirPlay: Bool = false, feed: Feed? = nil) {
         guard !starting else { return }
         stopPolling()
         powerArmed = nil
         if case .failed = activity { activity = .idle }
-        pairing = Pairing(tv: tv, rokuAirPlay: rokuAirPlay)
+        pairing = Pairing(tv: tv, rokuAirPlay: rokuAirPlay, feed: feed)
         step = .pairing
         requestPIN()
     }
@@ -763,6 +785,54 @@ final class PickerModel: ObservableObject {
         if tvIndex != index { powerArmed = nil }
         select(.tv(index))
         startAirPlay(on: tvs[index])
+    }
+
+    // MARK: Full screen (V)
+
+    /// The full-screen feed on `tv` (`tv b --feed full`): only over AirPlay, so a Roku or
+    /// Apple TV that takes it (its AirPlay PIN first when not yet paired, exactly as A
+    /// does) or a pure AirPlay TV. Never a Fire TV or a Roku without AirPlay.
+    func startFullScreen(on tv: TV) {
+        guard !starting, tv.online, tv.takesFullScreen, !tv.needsPairing else { return }
+        touched = true
+        if tv.airplayToPair { return enterPairing(tv, rokuAirPlay: true, feed: .full) }
+        start(on: tv, airplay: tv.twoWays, feed: .full)
+    }
+
+    /// V: on step 1, the highlighted TV straight in full screen; on Now playing, the
+    /// other feed (BTV+ ↔ full screen) on the TV that is playing.
+    func feedKey() {
+        switch step {
+        case .tvs:
+            guard !onGroup, let tv, showing(tvIndex) else { return }
+            startFullScreen(on: tv)
+        case .playing: switchFeed()
+        case .pairing: break
+        }
+    }
+
+    /// Now playing Bloomberg on a TV that can show full screen: what the feed switch
+    /// offers ("Full screen" while on BTV+, "BTV+" while on full screen); nil when there
+    /// is no choice (a Fire TV, a Roku without AirPlay, another app, a start out).
+    var feedSwitch: String? {
+        guard step == .playing, !starting, let nowPlaying, !nowPlaying.starting,
+              nowPlaying.session.app == Bloomberg.preset,
+              let tv = tvs.first(where: { $0.id == nowPlaying.session.tv }),
+              tv.online, tv.takesFullScreen, !tv.needsPairing else { return nil }
+        return nowPlaying.session.shownFeed.other.label
+    }
+
+    /// The feed switch (or V) on Now playing. To full screen: over AirPlay, pairing it
+    /// first when it isn't (from the app too: the cast takes over the TV). Back to BTV+:
+    /// stays on AirPlay (`b --airplay --feed plus`); the app is A's to choose.
+    func switchFeed() {
+        guard feedSwitch != nil, let nowPlaying,
+              let tv = tvs.first(where: { $0.id == nowPlaying.session.tv }) else { return }
+        if nowPlaying.session.shownFeed == .full {
+            start(on: tv, airplay: true, feed: .plus)
+        } else {
+            startFullScreen(on: tv)
+        }
     }
 
     // MARK: Favorite and hide
@@ -900,13 +970,17 @@ final class PickerModel: ObservableObject {
         if label == "Use AirPlay" { startAirPlay(on: tv) } else { start(on: tv) }
     }
 
-    /// "Show PIN again" (and the first ask): the TV puts a PIN on screen.
-    func requestPIN() {
+    /// "Show PIN again" (and the first ask): the TV puts a PIN on screen. `afterMiss`: a
+    /// wrong PIN ended the attempt; the card says a new one is coming. An Apple TV starts
+    /// again from the step that missed (the CLI knows what is paired already): its answer's
+    /// `step` says which, and so which line the card shows.
+    func requestPIN(afterMiss: Bool = false) {
         guard let pairing, pairing.phase != .checking else { return }
         let id = pairing.tv.id
         self.pairing?.phase = .asking
         self.pairing?.pin = ""
         self.pairing?.wrong = false
+        self.pairing?.renewed = afterMiss
         pairGeneration += 1
         let generation = pairGeneration
         backend.pair(tv: id, pin: nil) { [weak self] result in
@@ -914,7 +988,11 @@ final class PickerModel: ObservableObject {
             switch result {
             case .success(let reply):
                 self.pairing?.phase = .ready
-                if let step = reply.step { self.pairing?.stage = step }
+                if let step = reply.step {
+                    self.pairing?.stage = step
+                    // Back to the Companion PIN: it is the first of two again.
+                    if step == "companion" { self.pairing?.second = false }
+                }
             case .failure(let error): self.pairing?.phase = .failed(error.message)
             }
         }
@@ -940,6 +1018,7 @@ final class PickerModel: ObservableObject {
         guard let pairing, pairing.pin.count == Pairing.length, pairing.phase == .ready else { return }
         let id = pairing.tv.id, airplayOnly = pairing.rokuAirPlay || pairing.second
         self.pairing?.phase = .checking
+        self.pairing?.renewed = false
         pairGeneration += 1
         let generation = pairGeneration
         backend.pair(tv: id, pin: pairing.pin) { [weak self] result in
@@ -974,7 +1053,7 @@ final class PickerModel: ObservableObject {
                 tv.airplay?.paired = true
                 self.pairing = nil
                 self.acknowledge("AirPlay paired with \(tv.name)")
-                self.start(on: self.tvs.first { $0.id == id } ?? tv, airplay: true)
+                self.start(on: self.tvs.first { $0.id == id } ?? tv, airplay: true, feed: current.feed)
             case .success(let reply):
                 self.markTV(id, paired: true, airplay: reply.airplayPaired ?? current.second)
                 var tv = current.tv
@@ -982,14 +1061,18 @@ final class PickerModel: ObservableObject {
                 tv.needs = nil
                 self.pairing = nil
                 self.acknowledge("Paired with \(tv.name)")
-                // Its default way (an Apple TV's app), even with its AirPlay just paired too.
-                self.start(on: self.tvs.first { $0.id == id } ?? tv)
+                // Its default way (an Apple TV's app), even with its AirPlay just paired too;
+                // a pure AirPlay TV asked for full screen casts that again.
+                self.start(on: self.tvs.first { $0.id == id } ?? tv, feed: current.feed)
             case .failure(let error) where error.code == "bad_pin":
                 current.phase = .ready
                 current.pin = ""
                 current.misses += 1
                 current.wrong = true
                 self.pairing = current
+                // Over AirPlay (and an Apple TV) the miss ended that attempt: a retype would
+                // only answer pair_expired, so a new PIN is asked for at once.
+                if current.missEndsAttempt { self.requestPIN(afterMiss: true) }
             case .failure(let error):
                 current.phase = .failed(error.message)
                 self.pairing = current
@@ -1042,17 +1125,22 @@ final class PickerModel: ObservableObject {
     /// may install the app, then sends keys); when it is slow the card says so.
     /// `airplay`: `tv b --airplay`, a Roku's AirPlay instead of its app (only ever asked
     /// for by name; a pure AirPlay TV casts either way).
-    func start(on tv: TV, airplay: Bool = false) {
+    /// `feed`: `--feed full|plus`, asked for only by V (nil: no flag, plus as always).
+    /// Full implies AirPlay. `restart`: `b --restart`, only for a Fire TV picked from the
+    /// list (advance); never sent to any other kind.
+    func start(on tv: TV, airplay: Bool = false, feed: Feed? = nil, restart: Bool = false) {
         guard !starting else { return }
-        let airplay = airplay && (tv.isRoku || tv.isAppleTV)
+        let airplay = (airplay || feed == .full) && (tv.isRoku || tv.isAppleTV)
+        let asked = feed ?? .plus
         let previous = nowPlaying
         let session = Session(tv: tv.id, tvName: tv.name, app: Bloomberg.preset, appName: Bloomberg.title,
-                              playerApp: Bloomberg.app, started: Date().timeIntervalSince1970)
+                              playerApp: Bloomberg.app, started: Date().timeIntervalSince1970, feed: asked.rawValue)
         stopPolling()
         powerArmed = nil
         nowPlaying = NowPlaying(session: session, status: "starting")
         step = .playing
-        activity = .working(airplay ? "Starting over AirPlay…" : "Starting Bloomberg TV…")
+        activity = .working(asked == .full ? "Starting full screen over AirPlay…"
+                            : airplay ? "Starting over AirPlay…" : "Starting Bloomberg TV…")
         let stages: [(TimeInterval, String)] = [
             (6, "Installing Bloomberg if needed…"),
             (30, "Still starting — this can take a minute…"),
@@ -1066,7 +1154,7 @@ final class PickerModel: ObservableObject {
             return update
         }
         Busy.mark()
-        backend.startBloomberg(tv: tv.id, airplay: airplay) { [weak self] result in
+        backend.startBloomberg(tv: tv.id, airplay: airplay, feed: feed, restart: restart && tv.isFireTV) { [weak self] result in
             Busy.clear()
             updates.forEach { $0.cancel() }
             guard let self else { return }
@@ -1084,22 +1172,37 @@ final class PickerModel: ObservableObject {
                     now.switchedToApp = now.switchedToApp || previous.switchedToApp
                 }
                 if let via = started.via { now.session.via = via }
+                // The CLI says which feed is on; one that doesn't (or a fallback that
+                // doesn't say) is on what was asked, and the app only ever shows BTV+.
+                now.session.feed = started.feed ?? (started.fallback == true || now.session.via == "app"
+                                                     ? Feed.plus : asked).rawValue
                 self.nowPlaying = now
                 self.markTV(tv.id, online: true, power: tv.isRoku ? "PowerOn" : nil)
+                let full = now.session.shownFeed == .full
                 self.acknowledge(started.fallback == true ? "Bloomberg TV is on, on the \(tv.appName)"
-                                 : started.already == true ? "Already on \(tv.name)" : "Bloomberg TV is on")
+                                 : started.already == true ? "Already on \(tv.name)\(full ? ", full screen" : "")"
+                                 : full ? "Full screen is on" : "Bloomberg TV is on")
                 if self.visible { self.startPolling() }
             case .failure(let error) where error.pairRequired:
                 // The Fire TV, AirPlay TV or Roku's AirPlay forgot us (or never knew us):
                 // pair, then it starts again the same way.
                 self.activity = .idle
                 self.nowPlaying = previous
-                self.enterPairing(tv, rokuAirPlay: airplay)
+                self.enterPairing(tv, rokuAirPlay: airplay, feed: feed)
             case .failure(let error):
                 self.nowPlaying = previous
                 if !self.visible { self.failedUnseen = true }
                 self.activity = .failed(error.message)
                 if previous?.session.tv != tv.id { self.step = .tvs }
+                // What was playing may be gone: a failed switch (V, A) on the same TV can
+                // have stopped the cast before it failed. Polling stopped for the start, so
+                // ask now and keep asking; the card then ends or corrects itself. (Hidden:
+                // the next show asks.)
+                if self.visible, previous != nil {
+                    self.lastSessionPoll = nil  // Not held back by an Apple TV's 10 s spacing.
+                    self.startPolling()
+                    self.refresh()
+                }
             }
             self.onSettled()
         }
@@ -1186,6 +1289,7 @@ final class PickerModel: ObservableObject {
                now.session.viaAirPlay {
                 now.session.via = "app"
                 now.session.fallback = true
+                now.session.feed = Feed.plus.rawValue  // The app shows BTV+ only.
                 now.switchedToApp = true
                 self.nowPlaying = now
             }
@@ -1593,6 +1697,9 @@ enum KeyTable {
                 shows: { m in remote(m) && m.available(.power) }),
         KeyHelp(["a"], cap: "A", label: "AirPlay",
                 shows: { m in remote(m) && m.tv?.twoWays == true }),
+        // Straight to the full-screen feed (over AirPlay): only where AirPlay is.
+        KeyHelp(["v"], cap: "V", label: Feed.full.label,
+                shows: { m in remote(m) && m.tv?.takesFullScreen == true }),
         KeyHelp(["f"], cap: { _ in "F" }, label: { m in m.tv?.favorite == true ? "Unfavorite" : "Favorite" },
                 shows: { m in m.tvRow }),
         KeyHelp(["h"], cap: { _ in "H" }, label: { m in m.tv?.hidden == true ? "Unhide" : "Hide" }, shows: { m in m.tvRow }),
@@ -1612,6 +1719,7 @@ enum KeyTable {
                 shows: { m in m.available(.power) }),
         KeyHelp(["⌘⇧h"], cap: "⇧⌘H", label: "Home", shows: { m in m.available(.home) }),
         KeyHelp(["a"], cap: { _ in "A" }, label: { m in m.sourceSwitch ?? "" }, shows: { m in m.sourceSwitch != nil }),
+        KeyHelp(["v"], cap: { _ in "V" }, label: { m in m.feedSwitch ?? "" }, shows: { m in m.feedSwitch != nil }),
         KeyHelp(["←"], aliases: ["⌘←", "⌘["], cap: "←", label: "Change TV"),
         KeyHelp(["esc"], cap: "esc", label: "Close"),
     ]

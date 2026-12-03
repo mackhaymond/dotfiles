@@ -3,8 +3,12 @@
 
   tv                      status (what's on + power state)
   tv bloomberg | b        Bloomberg TV Live (the preset:bbtv preset); --airplay casts BTV+
-                          over AirPlay instead of the Roku app (paired AirPlay only)
-  tv app <name|id>        launch an app, input or preset by name ("hbo", "xbox", "live"), id
+                          over AirPlay instead of the Roku app (paired AirPlay only);
+                          --feed full (--full, --fullscreen) casts the full-screen channel
+                          instead of BTV+ (AirPlay only: implies --airplay); --feed plus
+                          (the default) is BTV+; --restart (--force): a Fire TV without ADB
+                          relaunches it even when its run is recent (see Fire TV below)
+  tv app <name|id>       launch an app, input or preset by name ("hbo", "xbox", "live"), id
                           or preset id (preset:bbtv); wakes the TV first if it's off
   tv on | off | power     power on / standby / toggle
   tv mute                 mute toggle
@@ -28,7 +32,9 @@
   tv session [--cached]   what this network's last launch is still playing (--cached: no TV I/O)
   tv picker               open the TV Picker window (hyper+y): pick a TV → Bloomberg live + remote
   tv pair [--pin N | --adb]   Fire TV, Apple TV or AirPlay TV (or a Roku's AirPlay): show a
-                          PIN on the TV / enter it; Fire TV: turn on ADB status
+                          PIN on the TV / enter it; Fire TV: turn on ADB status. `pair
+                          --pin N` without --tv goes to the AirPlay / Apple TV pairing that
+                          is waiting for a PIN (none waiting: the one Fire TV here)
   tv firetv [on|off]      Fire TV support: off by default (Rokus only, no mDNS); `on` opts in
   tv handoff              an AirPlay session on a Roku → switch it to the Roku's Bloomberg app
                           now (the TV Picker runs it when the Mac is about to sleep)
@@ -42,6 +48,14 @@ asked: `tv b --airplay` casts once its AirPlay is paired (`tv pair --tv <roku>`)
 back to the app if the cast doesn't start or drops. Over AirPlay only Bloomberg, play/pause and off (= stop the cast) work. The cast is
 held by a background helper (~/.config/tv/airplay/airplay.py) that keeps the Mac awake.
 
+Feeds: BTV+ ("plus": the TV layout with market check, top news and yields around a boxed
+video; what the Roku and Apple TV Bloomberg apps show) or the full-screen channel ("full",
+`tv b --feed full`), which only AirPlay can show: a Roku or Apple TV with paired AirPlay,
+or an AirPlay TV (Fire TVs: unsupported). `tv b --feed full` while BTV+ is cast (or the
+app is on) starts the full-screen cast in its place; `tv b --airplay --feed plus` goes
+back. An app fallback or `tv handoff` lands on the app, i.e. on BTV+. Launch results and
+sessions say "feed" wherever they say "via".
+
 Apple TVs (with AirPlay support installed) are TVs of their own (ids atv-<deviceid>),
 driven over Companion once paired: `tv pair --tv X` shows a PIN, `tv pair --pin N` enters
 it, and a second PIN follows for AirPlay (what is playing is only readable through it).
@@ -54,7 +68,12 @@ Fire TV support is dormant until `tv firetv on` (or env TV_FIRETV=1). Then Fire 
 (found by mDNS _amzn-wplay._tcp, ids firetv:<id>) are driven through the Fire TV
 phone-app API (HTTPS :8080, paired once: `tv pair --tv X` shows a PIN, `tv pair --pin N
 --tv X` stores the token). Bloomberg, remote buttons, on/off and volume work on them; what
-is playing is only known with ADB on (`tv pair --adb --tv X`, opt-in per TV).
+is playing is only known with ADB on (`tv pair --adb --tv X`, opt-in per TV). Without ADB,
+a `tv b` within TV_FIRETV_ALREADY_HOURS (default 2) of the last Bloomberg run on that TV,
+with this network's session still on it and the TV awake (its API answers: not turned off
+with its own remote since), answers "already": no relaunch and no keys into the live
+stream; `tv b --restart` runs it anyway, `tv off` ends it. A Fire
+TV's own AirPlay side (same IP, MAC or name) isn't listed as a second TV while support is on.
 
 Options (before or after the command):
   --tv <serial|name|ip>   which TV (default: the last one used on this network, if
@@ -72,14 +91,22 @@ so every request goes to an IP.
 
 Env: TV_HOST (IP: use that TV, skip discovery), TV_STATE (alternate state file),
 TV_FIRETV=1 / TV_NO_FIRETV=1 (Fire TV support on / off regardless of `tv firetv`),
-TV_FIRETV_BBTV_KEYS (JSON list: try another Fire TV Bloomberg key recipe), TV_BBTV_WAIT
-(settle seconds), TV_ADB (adb binary), TV_NO_AIRPLAY=1 (AirPlay off); for tests: TV_DNSSD,
+TV_FIRETV_BBTV_KEYS (JSON list: try another Fire TV Bloomberg key recipe),
+TV_FIRETV_BBTV_PACKAGE (the Fire TV Bloomberg app's package, default com.bloomberg.btva),
+TV_FIRETV_ALREADY_HOURS, TV_BBTV_WAIT (settle seconds), TV_ADB (adb binary), TV_NO_AIRPLAY=1 (AirPlay off); for tests: TV_DNSSD,
 TV_FIRETV_PORT, TV_FIRETV_DIAL_PORT, TV_ADB_PORT, TV_ADB_WAIT, TV_FIRETV_WAKE_WAIT,
 TV_AIRPLAY_VENV / TV_AIRPLAY_PYTHON / TV_AIRPLAY_HELPER / TV_AIRPLAY_BASE_PYTHON,
-TV_AIRPLAY_URL, TV_AIRPLAY_SCAN / TV_AIRPLAY_WAIT / TV_AIRPLAY_START / TV_AIRPLAY_PAIR_WAIT;
+TV_AIRPLAY_URL (the BTV+ stream) / TV_AIRPLAY_URL_FULL (the full-screen one),
+TV_AIRPLAY_SCAN / TV_AIRPLAY_WAIT / TV_AIRPLAY_START / TV_AIRPLAY_PAIR_WAIT;
 Apple TV: TV_APPLETV_BBTV_WAIT (s for Bloomberg to play, default 8), TV_APPLETV_BBTV_KEYS
 (the keys it then gets, default "select"; e.g. "1.5,down,select"), TV_APPLETV_BBTV_RETRY,
 TV_APPLETV_VOLUME=hid (send volume keys even when it doesn't report volume control).
+
+Tuning file: ~/.config/tv/tune.env, read at every start: KEY=VALUE lines (# comment
+lines, optional `export`; `KEY=12  # note` drops the note; a value in quotes is taken
+literally, any # in it too), TV_* keys only, each applied unless already set in the
+environment. The TV Picker (hyper+y) passes no TV_* variables, so this is how tuning
+reaches it, e.g. TV_FIRETV_BBTV_KEYS=["dpad_down",0.8,"select"] or TV_APPLETV_BBTV_WAIT=12.
 """
 import fcntl
 import http.client as httpclient
@@ -103,7 +130,45 @@ import uuid
 import xml.etree.ElementTree as ET
 
 HOME = Path.home()
-STATE_FILE = Path(os.environ.get("TV_STATE") or HOME / ".local/state/tv/state.json")
+TUNE_FILE = HOME / ".config/tv/tune.env"
+
+
+def load_tune(path=TUNE_FILE):
+    """Apply the tuning file: KEY=VALUE lines (blank lines and # comment lines skipped, an
+    optional `export `; an unquoted value ends at a whitespace-led #, a quoted one is taken
+    literally between its quotes). Only TV_* keys,
+    and only those not already in the environment (a shell's TV_X=... wins). Runs before
+    any constant below reads its TV_* knob: the TV Picker's LaunchAgent passes no TV_*
+    variables, so this file is how tuning reaches a picker-launched tv (and, through the
+    environment, the AirPlay helper it starts). {key: value} applied."""
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    applied = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        key, raw, value = key.strip(), value, value.strip()
+        if not sep or not re.fullmatch(r"TV_[A-Z0-9_]+", key) or key in os.environ:
+            continue
+        if value[:1] in ("'", '"'):  # Quoted: literal inside the quotes; a comment may follow.
+            end = value.find(value[0], 1)
+            if end > 0 and re.fullmatch(r"(\s+#.*)?", value[end + 1:]):
+                value = value[1:end]
+        else:  # Unquoted: a whitespace-led # starts a comment (`TV_X=12  # slow box`, `TV_X= # none`).
+            value = re.sub(r"\s+#.*$", "", raw).strip()
+        os.environ[key] = value
+        applied[key] = value
+    return applied
+
+
+TUNED = load_tune()
+STATE_FILE =Path(os.environ.get("TV_STATE") or HOME / ".local/state/tv/state.json")
 HS = "/opt/homebrew/bin/hs"
 PICKER_APP = HOME / ".local/share/tv/TV Picker.app"
 OPEN = "/usr/bin/open"
@@ -143,7 +208,8 @@ PRESETS = {
              # UNVERIFIED: the package name (com.bloomberg.btva is Bloomberg's Android TV app on
              # Google Play; Fire TV builds usually keep it) and the whole key recipe (copied from
              # the Roku app's layout) — nobody has looked at Bloomberg on a Fire TV yet.
-             "firetv": {"package": "com.bloomberg.btva",
+             # TV_FIRETV_BBTV_PACKAGE overrides the package (the live test's way out if it's wrong).
+             "firetv": {"package": os.environ.get("TV_FIRETV_BBTV_PACKAGE") or "com.bloomberg.btva",
                         "load": 15, "wait": 11, "blind_wait": 14, "warm_wait": 1.5,
                         "keys": ["dpad_down", 0.8, "select"], "retry_keys": ["dpad_down", 0.8, "select"],
                         "verify_timeout": 10, "retry_timeout": 8}},
@@ -382,7 +448,7 @@ FIRE_MEDIA = {"Play": ("play", None),
               "Rev": ("scan", {"direction": "back", "keyAction": {"keyActionType": "keyDownUp"}}),
               "Fwd": ("scan", {"direction": "forward", "keyAction": {"keyActionType": "keyDownUp"}})}
 FIRE_LAUNCHER = "com.amazon.tv.launcher"
-FIRE_APP_NAMES = {"com.bloomberg.btva": "Bloomberg"}
+FIRE_APP_NAMES = {"com.bloomberg.btva": "Bloomberg", PRESETS["bbtv"]["firetv"]["package"]: "Bloomberg"}
 
 
 def env_number(name, default):
@@ -400,6 +466,14 @@ DNSSD = os.environ.get("TV_DNSSD") or "/usr/bin/dns-sd"
 ADB = os.environ.get("TV_ADB") or str(HOME / "Library/Android/sdk/platform-tools/adb")
 ADB_PORT = int(env_number("TV_ADB_PORT", 5555))
 ADB_WAIT = env_number("TV_ADB_WAIT", 30)
+# Without ADB nothing tells whether Bloomberg still plays on a Fire TV, and a second run
+# would relaunch it and press its keys into the live stream: a run of the same preset that
+# finished less than this many hours ago, with this network's session still on it and the
+# TV's API answering before the power-on (so it wasn't turned off since), is taken as still
+# playing ("already"; `tv b --restart` runs it anyway). See launch and run_fire_preset.
+# UNVERIFIED: that :8080 is down while a Fire TV sleeps (if it stays up, a TV turned off
+# with its own remote reads as awake and `tv b` needs --restart within the window).
+FIRE_ALREADY_HOURS = env_number("TV_FIRETV_ALREADY_HOURS", 2)
 
 
 def firetv_enabled():
@@ -416,11 +490,12 @@ def is_fire(serial):
     return bool(serial) and serial.startswith(FIRE_PREFIX)
 
 
-def fire_tv(serial, name, host, model=None, instance=None):
+def fire_tv(serial, name, host, model=None, instance=None, mac=None):
     """A Fire TV dict. Only ever built from an mDNS answer that carried this id, so `host` is
-    where the device that calls itself `serial` is right now (see fire_locate)."""
+    where the device that calls itself `serial` is right now (see fire_locate). mac: TXT c=
+    (used to recognize the same TV's AirPlay side, see fire_mac_twin)."""
     return {"id": serial, "host": host, "name": name, "model": model or "Fire TV", "power": None,
-            "instance": instance}
+            "instance": instance, "mac": mac}
 
 
 def stream_lines(process, deadline, stop=None):
@@ -544,7 +619,7 @@ def mdns_lookup(instance, deadline):
     uid = fields.get("u") or fields.get("c") or instance
     if not ip:
         return None
-    return fire_tv(FIRE_PREFIX + uid, fields.get("n") or instance, ip, instance=instance)
+    return fire_tv(FIRE_PREFIX + uid, fields.get("n") or instance, ip, instance=instance, mac=fields.get("c"))
 
 
 def mdns_firetvs(timeout, stop=None):
@@ -938,6 +1013,18 @@ def fire_steps(ctx, steps):
             time.sleep(0.4)
 
 
+def fire_recent_run(ctx, key):
+    """Preset `key` on this Fire TV is taken as still playing (no ADB to ask): this
+    network's session is that preset on that TV (`tv off` clears it), and the last real run
+    of it (not an "already" answer, which doesn't count) finished less than
+    FIRE_ALREADY_HOURS ago."""
+    tv, target = ctx.tv, f"preset:{key}"
+    session = current_session(ctx.net) or {}
+    run = fire_conf(tv["id"]).get("last_run") or {}
+    return (session.get("tv") == tv["id"] and session.get("app") == target and run.get("preset") == target
+            and time.time() - (run.get("finished") or 0) < FIRE_ALREADY_HOURS * 3600)
+
+
 def run_fire_preset(ctx, key):
     """A preset on a Fire TV (see PRESETS[...]["firetv"]); extra fields for the result."""
     preset = PRESETS[key]
@@ -950,6 +1037,10 @@ def run_fire_preset(ctx, key):
     playing = lambda: adb_focus(tv) == package and adb_media(tv, package) == 3
     if adb and playing():
         return {"live": True, "already": True}
+    if not adb and not ctx.restart and getattr(ctx, "fire_awake", False) and fire_recent_run(ctx, key):
+        # Unverifiable, so the safe guess: still playing (its API was up before launch's
+        # power-on, so it wasn't asleep). No relaunch and no keys into a live stream.
+        return {"live": None, "already": True}
     if adb and adb_installed(tv, package) is False:
         adb_shell(tv, f"am start -a android.intent.action.VIEW -d 'amzn://apps/android?p={package}'")
         fail(f"Install {name} on {tv['name']} (the store page is open), then try again")
@@ -1079,7 +1170,13 @@ def pair(ctx, args):
 # daemon's state), <key>.pair.json / .pin (a pairing in progress), *.log.
 AIRPLAY_PREFIX = "ap-"
 AIRPLAY_PLUGIN = "586995"  # A Roku's AirPlay player: ECP media-player plugin / active app id.
+# Two feeds of the same channel: "plus" (BTV+: the TV layout with market check / top news /
+# yields around a boxed video — what the Roku and Apple TV Bloomberg apps show too) and
+# "full" (the plain full-screen channel, which no app shows: AirPlay only). Every cast
+# records its feed in cast.json, so a cast of the other feed is never taken for "already".
 AIRPLAY_URL = os.environ.get("TV_AIRPLAY_URL") or "https://www.bloomberg.com/media-manifest/streams/phoenix-us.m3u8"
+AIRPLAY_URL_FULL = os.environ.get("TV_AIRPLAY_URL_FULL") or "https://www.bloomberg.com/media-manifest/streams/us.m3u8"
+FEEDS = {"plus": AIRPLAY_URL, "full": AIRPLAY_URL_FULL}
 AIRPLAY_VENV = Path(os.environ.get("TV_AIRPLAY_VENV") or HOME / ".local/share/tv/airplay-venv")
 AIRPLAY_PYTHON = Path(os.environ.get("TV_AIRPLAY_PYTHON") or AIRPLAY_VENV / "bin/python")
 AIRPLAY_HELPER = Path(os.environ.get("TV_AIRPLAY_HELPER") or HOME / ".config/tv/airplay/airplay.py")
@@ -1265,6 +1362,59 @@ def appletv_keys_known(state):
             for serial, tv in entry.get("tvs", {}).items() if is_appletv(serial)}
 
 
+def fire_mac_twin(fire, target):
+    """AirPlay receiver `target` ({key, ...}: a scan target or a cached ap- entry) is Fire
+    TV `fire` itself by hard evidence: its deviceid is the Fire TV's MAC (TXT c=) or inside
+    its id. (The same IP within one scan is merge_airplay's other hard evidence.)"""
+    key = (target.get("key") or "").lower()
+    if len(key) != 12:
+        return False
+    return any(ident and key in re.sub(r"[^0-9a-f]", "", ident.lower())
+               for ident in (fire.get("mac"), fire["id"][len(FIRE_PREFIX):]))
+
+
+def fire_name_twin(fire, target):
+    """Soft evidence only: `target` is an Amazon model (AFT...) whose AirPlay name is the
+    Fire TV's name, alone or with the 4 hex digits Fire OS appends ("Maddox's 2nd Fire TV
+    8fdf"). A generic name ("TV") could match anyone's, so this only ever hides an ap- entry
+    next to a Fire TV on the same network (twin_aliases) and is never stored."""
+    name = " ".join((fire.get("name") or "").lower().split())
+    other = " ".join((target.get("name") or "").lower().split())
+    if not name or not (target.get("model") or "").upper().startswith("AFT"):
+        return False
+    return other == name or re.fullmatch(re.escape(name) + r" [0-9a-f]{4}", other) is not None
+
+
+def twin_aliases(state, net):
+    """{ap- id: firetv id} of Fire TVs' own AirPlay sides, while Fire TV support is on ({}
+    when off): the links merge_airplay stored (same IP in one scan, or MAC), plus ap-
+    entries cached on this network that fire_name_twin matches to a Fire TV cached here.
+    Nothing in the state is rewritten for them: an alias is hidden from listings and
+    resolution, and its marks and last_tv are read as the Fire TV's, so turning support
+    off shows the ap- entry exactly as it was."""
+    if not firetv_enabled():
+        return {}
+    aliases = {AIRPLAY_PREFIX + c["airplay_twin"]: s for s, c in state["tvs"].items()
+               if is_fire(s) and isinstance(c, dict) and c.get("airplay_twin")}
+    tvs = (state["networks"].get(net) or {}).get("tvs", {})
+    fires = {s: dict(tv, id=s) for s, tv in tvs.items() if is_fire(s)}
+    for serial, tv in tvs.items():
+        if is_airplay(serial) and serial not in aliases:
+            twin = next((s for s, fire in fires.items() if fire_name_twin(fire, tv)), None)
+            if twin:
+                aliases[serial] = twin
+    return aliases
+
+
+def aliased_marks(entry, aliases):
+    """marks(entry) with each alias id read as its Fire TV's (order kept, no duplicates;
+    a TV that is a favorite under either id is a favorite, never also hidden)."""
+    favorites, hide = marks(entry)
+    read = lambda ids: list(dict.fromkeys(aliases.get(s, s) for s in ids))
+    favorites = read(favorites)
+    return favorites, [s for s in read(hide) if s not in favorites]
+
+
 def merge_airplay(tvs, targets):
     """Fold an AirPlay scan into discover()'s {serial: tv}: a Roku at a target's IP learns
     its AirPlay key (kept in state, so it survives a scan that misses it, and any cached
@@ -1273,22 +1423,39 @@ def merge_airplay(tvs, targets):
     — it must never turn into a second, AirPlay-only TV. An Apple TV with Companion (or one
     already known as an Apple TV) becomes an atv-<key> entry, and a cached ap-<key> for it
     is dropped (last_tv moves to the atv- id). Every other TV target becomes an ap-<key>
-    entry."""
+    entry.
+    Fire TV smart TVs advertise AirPlay too. A target at the IP of a Fire TV found this run,
+    or a target / cached ap- entry whose deviceid is a found Fire TV's MAC (fire_mac_twin),
+    is that Fire TV's AirPlay side: its key is stored as
+    state["tvs"][<firetv id>]["airplay_twin"] (hard evidence only; names never are, see
+    twin_aliases). While Fire TV support is on such a target is left out of this run's TVs;
+    nothing cached is deleted or renamed (the ap- entry, its marks, last_tv, pairing files):
+    readers alias it (twin_aliases), so with support off it is back exactly as it was."""
     by_host = {tv["host"]: serial for serial, tv in tvs.items()}
     state = load_state()
     confs = state["tvs"]
     roku_keys = {conf.get("airplay") for conf in confs.values() if isinstance(conf, dict)} - {None}
     atv_keys = appletv_keys_known(state)
-    links = {}
+    fire_on = firetv_enabled()
+    fires = {s: tv for s, tv in tvs.items() if is_fire(s)}  # Found this run (support on).
+    known_twins = ({s: c["airplay_twin"] for s, c in confs.items()
+                    if is_fire(s) and isinstance(c, dict) and c.get("airplay_twin")} if fire_on else {})
+    links, fire_links = {}, {}
     for target in targets:
         if not is_tv_target(target):
             continue
         serial = by_host.get(target["host"])
         if serial:
-            if not is_fire(serial) and not is_receiver(serial):
+            if is_fire(serial):
+                fire_links[serial] = target["key"]
+            elif not is_receiver(serial):
                 links[serial] = target["key"]
             continue
-        if target["key"] in roku_keys or is_roku_target(target):
+        twin = next((s for s, fire in fires.items() if fire_mac_twin(fire, target)), None)
+        if twin:
+            fire_links.setdefault(twin, target["key"])
+            continue
+        if target["key"] in roku_keys or target["key"] in known_twins.values() or is_roku_target(target):
             continue
         if target.get("appletv") or target["key"] in atv_keys:
             atv_keys.add(target["key"])
@@ -1300,7 +1467,19 @@ def merge_airplay(tvs, targets):
         tvs.pop(AIRPLAY_PREFIX + key, None)
     for key in atv_keys:
         tvs.pop(AIRPLAY_PREFIX + key, None)
+    # Cached ap- entries whose deviceid is a found Fire TV's MAC (never a cached address:
+    # that may be another device's after a DHCP change; never a name: twin_aliases).
+    for entry in state["networks"].values() if fires else ():
+        for serial, cached in entry.get("tvs", {}).items():
+            if is_airplay(serial):
+                target = dict(cached, key=cached.get("key") or serial[len(AIRPLAY_PREFIX):])
+                twin = next((s for s, fire in fires.items() if fire_mac_twin(fire, target)), None)
+                if twin:
+                    fire_links.setdefault(twin, target["key"])
+    for key in {**known_twins, **fire_links}.values():  # Left out, not deleted (see twin_aliases).
+        tvs.pop(AIRPLAY_PREFIX + key, None)
     changed = {s: k for s, k in links.items() if (confs.get(s) or {}).get("airplay") != k}
+    changed_twins = {s: k for s, k in fire_links.items() if (confs.get(s) or {}).get("airplay_twin") != k}
     stale = {AIRPLAY_PREFIX + k for k in set(links.values()) | roku_keys | atv_keys
              if any(AIRPLAY_PREFIX + k in entry.get("tvs", {}) for entry in state["networks"].values())}
     # last_tv and a session (e.g. a cast started under the ap- id) follow the Apple TV.
@@ -1311,10 +1490,12 @@ def merge_airplay(tvs, targets):
                **{AIRPLAY_PREFIX + k: s for s, k in links.items()}, **moved}
     sessions = any((entry.get("session") or {}).get("tv") in moved for entry in state["networks"].values())
     marked = any(s in renamed for entry in state["networks"].values() for s in sum(marks(entry), []))
-    if changed or stale or sessions or marked:
+    if changed or changed_twins or stale or sessions or marked:
         def change(state):
             for serial, key in changed.items():
                 state["tvs"].setdefault(serial, {})["airplay"] = key
+            for serial, key in changed_twins.items():
+                state["tvs"].setdefault(serial, {})["airplay_twin"] = key
             for entry in state["networks"].values():
                 for serial in stale:
                     entry.get("tvs", {}).pop(serial, None)
@@ -1357,11 +1538,27 @@ def cast_state(key):
     return read_json(airplay_file(key, "cast.json")) if key else {}
 
 
+def cast_feed(data):
+    """The feed a cast (its cast.json) plays: its "feed", else told by its url (the full
+    URL = "full"); a cast.json from before feeds existed has neither and was BTV+."""
+    if data.get("feed") in FEEDS:
+        return data["feed"]
+    return "full" if data.get("url") and data.get("url") == AIRPLAY_URL_FULL else "plus"
+
+
 def airplay_running(key):
     """pid of a live cast daemon for key (state starting/playing/paused), else None."""
     data = cast_state(key)
     pid = data.get("pid")
     return pid if data.get("state") in LIVE_CAST and airplay_alive(pid) else None
+
+
+def casting_feed(key, feed):
+    """pid of key's cast daemon when it is playing `feed` right now ("already" for a start
+    of that feed), else None: paused, starting, or playing the other feed is not."""
+    data = cast_state(key)
+    pid = data.get("pid")
+    return pid if data.get("state") == "playing" and cast_feed(data) == feed and airplay_alive(pid) else None
 
 
 def airplay_signal(key, sig, pid=None):
@@ -1396,17 +1593,19 @@ def airplay_stop(key, pid=None, wait=2.0):
     return True
 
 
-def cast_start(key, host, tv_id, serial=None, appletv=False):
+def cast_start(key, host, tv_id, serial=None, appletv=False, feed="plus"):
     """Start the cast daemon for receiver key at host, detached (it outlives tv), after
-    stopping the one already casting to this TV. Its Popen; cast.json is written at once
-    ("starting") so a `tv off` from now on finds and stops it. With serial (a Roku, or a
-    paired Apple TV), the daemon falls back to the TV's Bloomberg app itself if the session
-    drops later. appletv: the receiver is an Apple TV (see airplay.py cast --appletv)."""
+    stopping the one already casting to this TV (switching feed = a new cast of the other
+    URL). Its Popen; cast.json is written at once ("starting", with url and feed) so a
+    `tv off` from now on finds and stops it. With serial (a Roku, or a paired Apple TV),
+    the daemon falls back to the TV's Bloomberg app (BTV+) itself if the session drops
+    later. appletv: the receiver is an Apple TV (see airplay.py cast --appletv)."""
     airplay_stop(key)
     airplay_dir()
     state_file = airplay_file(key, "cast.json")
     state_file.unlink(missing_ok=True)
-    argv = helper_argv("cast", host, key, AIRPLAY_URL, "--tv", tv_id)
+    url = FEEDS[feed]
+    argv = helper_argv("cast", host, key, url, "--tv", tv_id, "--feed", feed)
     if serial:
         argv += ["--serial", serial, "--stop-file", str(stop_file(serial)),
                  "--tv-cmd", json.dumps([sys.executable, os.path.abspath(__file__)])]
@@ -1419,7 +1618,7 @@ def cast_start(key, host, tv_id, serial=None, appletv=False):
         except OSError as error:
             raise AirPlayFailed(f"couldn't start the AirPlay helper ({error})")
     started = {"pid": process.pid, "tv": tv_id, "key": key, "host": host, "started": int(time.time()),
-               "state": "starting"}
+               "state": "starting", "url": url, "feed": feed}
     try:  # Only if the daemon hasn't written its own yet.
         fd = os.open(state_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as output:
@@ -1442,20 +1641,21 @@ def cast_watch(key, process):
     return data if data.get("pid") == process.pid else {}
 
 
-def roku_cast(ctx, key):
-    """Bloomberg on a Roku over AirPlay: start the daemon, then wait (AIRPLAY_WAIT s) for ECP
-    to show the AirPlay player (plugin 586995) playing AND our daemon to report "playing"
-    (586995 alone could be another device's AirPlay). Extra launch fields; raises
-    AirPlayFailed (daemon stopped) when it doesn't come up. A `tv off` meanwhile stops it."""
+def roku_cast(ctx, key, feed="plus"):
+    """Bloomberg (`feed`) on a Roku over AirPlay: start the daemon, then wait (AIRPLAY_WAIT
+    s) for ECP to show the AirPlay player (plugin 586995) playing AND our daemon to report
+    "playing" (586995 alone could be another device's AirPlay). A cast of the other feed is
+    replaced. Extra launch fields; raises AirPlayFailed (daemon stopped) when it doesn't
+    come up. A `tv off` meanwhile stops it."""
     tv = ctx.tv
     host = tv["host"]
-    pid = airplay_running(key)
-    if pid and cast_state(key).get("state") == "playing":
+    pid = casting_feed(key, feed)
+    if pid:
         plugin, state, _ = player(host)
         if plugin == AIRPLAY_PLUGIN and state == "play":
             return {"live": True, "already": True, "via": "airplay", "cast_pid": pid, "key": key}
     hud(f"AirPlay → {tv['name']}…", seconds=10)
-    process = cast_start(key, host, tv["id"], serial=tv["id"])
+    process = cast_start(key, host, tv["id"], serial=tv["id"], feed=feed)
 
     def playing():
         if cast_watch(key, process).get("state") != "playing":
@@ -1479,9 +1679,9 @@ def roku_cast(ctx, key):
     raise AirPlayFailed(error)
 
 
-def airplay_launch(ctx, target):
-    """A preset on a pure AirPlay TV: cast it. "live" is unverifiable (null): success is the
-    daemon reporting "playing" (queue commands all 200, then no error for 3 s)."""
+def airplay_launch(ctx, target, feed="plus"):
+    """A preset on a pure AirPlay TV: cast it (`feed`). "live" is unverifiable (null):
+    success is the daemon reporting "playing" (queue commands all 200, then no error for 3 s)."""
     tv = ctx.tv
     label = tv["name"] or tv["id"]
     if target != "preset:bbtv":
@@ -1489,11 +1689,11 @@ def airplay_launch(ctx, target):
     key = tv["key"]
     if not airplay_paired(key) and tv.get("needs_pairing", True):
         raise TVError(f"Pair {label} first: tv pair --tv {tv['id']}", code="pair_required")
-    pid = airplay_running(key)
-    if pid and cast_state(key).get("state") == "playing":  # Paused / starting: start it over.
+    pid = casting_feed(key, feed)  # Paused / starting / the other feed: start it over.
+    if pid:
         return {"live": None, "already": True, "via": "airplay", "cast_pid": pid, "key": key}
     try:
-        process = cast_start(key, tv["host"], tv["id"])
+        process = cast_start(key, tv["host"], tv["id"], feed=feed)
     except AirPlayFailed as error:
         raise TVError(f"AirPlay to {label} failed: {error}", code="cast_failed")
     try:
@@ -1637,21 +1837,23 @@ def appletv_app(ctx, wake=True):
     return extra
 
 
-def appletv_cast(ctx, key, wake=True):
-    """BTV+ cast to an Apple TV (extra launch fields, "via": "airplay", "live": null — the
-    daemon reporting "playing" is the success). A cast that doesn't come up falls back to
-    the Bloomberg app ("fallback": true) when Companion is paired; else code cast_failed.
-    Credentials the Apple TV rejected: pair_required (no fallback)."""
+def appletv_cast(ctx, key, wake=True, feed="plus"):
+    """A cast (`feed`) to an Apple TV (extra launch fields, "via": "airplay", "live": null —
+    the daemon reporting "playing" is the success; a cast of the other feed is replaced).
+    A cast that doesn't come up falls back to the Bloomberg app (BTV+, "fallback": true)
+    when Companion is paired; else code cast_failed. Credentials the Apple TV rejected:
+    pair_required (no fallback)."""
     tv = ctx.tv
     label = appletv_label(tv)
-    pid = airplay_running(key)
-    if pid and cast_state(key).get("state") == "playing":
+    pid = casting_feed(key, feed)
+    if pid:
         return {"live": None, "already": True, "via": "airplay", "cast_pid": pid, "key": key, "player_app": "airplay"}
     paired = appletv_paired(key)  # The app fallback (here and in the daemon) needs Companion.
     hud(f"AirPlay → {label}…", seconds=10)
     error, code, process = None, "cast_failed", None
     try:
-        process = cast_start(key, tv["host"], tv["id"], serial=tv["id"] if paired else None, appletv=True)
+        process = cast_start(key, tv["host"], tv["id"], serial=tv["id"] if paired else None, appletv=True,
+                             feed=feed)
         if wait_for(lambda: cast_watch(key, process).get("state") in ("playing", "paused"), AIRPLAY_START):
             return {"live": None, "via": "airplay", "cast_pid": process.pid, "key": key, "player_app": "airplay"}
         error = f"no answer within {AIRPLAY_START:g} s"
@@ -1675,8 +1877,9 @@ def appletv_cast(ctx, key, wake=True):
         return dict(appletv_app(ctx, wake), fallback=True, airplay_error=error)
 
 
-def appletv_bloomberg(ctx, target, via, wake=True):
-    """preset:bbtv on an Apple TV: the Bloomberg app (default) or, via="airplay", a cast."""
+def appletv_bloomberg(ctx, target, via, wake=True, feed="plus"):
+    """preset:bbtv on an Apple TV: the Bloomberg app (default, BTV+) or, via="airplay", a
+    cast of `feed` (feed "full" always comes with via="airplay": no app shows it)."""
     tv = ctx.tv
     key, label = tv["key"], appletv_label(tv)
     if target != "preset:bbtv":
@@ -1684,7 +1887,7 @@ def appletv_bloomberg(ctx, target, via, wake=True):
     if via == "airplay":
         if tv.get("needs_pairing") and not airplay_paired(key):
             raise TVError(f"Pair {label}'s AirPlay first: tv pair --tv {tv['id']}", code="pair_required")
-        return appletv_cast(ctx, key, wake)
+        return appletv_cast(ctx, key, wake, feed)
     if not appletv_paired(key):
         raise TVError(f"Pair {label} first: tv pair --tv {tv['id']}", code="pair_required")
     # A cast to it is disarmed (the app replacing it must not set off its fallback) and
@@ -1995,26 +2198,31 @@ def marks(entry):
 
 def mark_tv(net, serial, favorite=None, hidden=None):
     """Set (True/False) or toggle ("toggle") a TV's favorite / hidden mark on this network.
-    Favoriting unhides; hiding unfavorites. → (favorite, hidden) as stored."""
+    Favoriting unhides; hiding unfavorites. → (favorite, hidden) as read back. A Fire TV's
+    AirPlay aliases (twin_aliases) count as it: their marks are read as its own, a new mark
+    is stored on the Fire TV's id, and clearing one clears it on the aliases too."""
     result = []
 
     def change(state):
         entry = network_state(state, net)
+        same = {serial} | {a for a, s in twin_aliases(state, net).items() if s == serial}
         favorites, hide = marks(entry)
-        fav = (serial not in favorites) if favorite == "toggle" else favorite
-        hid = (serial not in hide) if hidden == "toggle" else hidden
+        is_fav = any(s in favorites for s in same)
+        fav = (not is_fav) if favorite == "toggle" else favorite
+        hid = (not (any(s in hide for s in same) and not is_fav)) if hidden == "toggle" else hidden
         if fav is True:
             favorites += [] if serial in favorites else [serial]
-            hide = [s for s in hide if s != serial]
+            hide = [s for s in hide if s not in same]
         elif fav is False:
-            favorites = [s for s in favorites if s != serial]
+            favorites = [s for s in favorites if s not in same]
         if hid is True:
             hide += [] if serial in hide else [serial]
-            favorites = [s for s in favorites if s != serial]
+            favorites = [s for s in favorites if s not in same]
         elif hid is False:
-            hide = [s for s in hide if s != serial]
+            hide = [s for s in hide if s not in same]
         entry["favorites"], entry["hidden"] = favorites, hide
-        result.append((serial in favorites, serial in hide))
+        is_fav = any(s in favorites for s in same)
+        result.append((is_fav, any(s in hide for s in same) and not is_fav))
     update_state(change)
     return result[0]
 
@@ -2140,12 +2348,16 @@ def marked_tv(ctx):
     """The TV `tv fav` / `tv hide` is about: --tv matched against this network's cached TVs
     (any kind, online or not, paired or not), else found as usual (ctx.resolve). No --tv
     (fav only): this network's last-used TV, hidden or not (favoriting unhides it); none
-    cached: code usage."""
-    entry = network_state(load_state(), ctx.net)
-    cached = entry["tvs"]
+    cached: code usage. A Fire TV's AirPlay alias (twin_aliases) is the Fire TV, unless its
+    ap- id is given exactly."""
+    state = load_state()
+    entry = network_state(state, ctx.net)
+    aliases = twin_aliases(state, ctx.net)
+    cached = {s: tv for s, tv in entry["tvs"].items() if s not in aliases or (ctx.spec or "").lower() == s}
     if not ctx.spec:
-        if entry.get("last_tv") in cached:
-            return dict(cached[entry["last_tv"]], id=entry["last_tv"])
+        last = aliases.get(entry.get("last_tv"), entry.get("last_tv"))
+        if last in cached:
+            return dict(cached[last], id=last)
         raise TVError("which TV? tv --tv <serial|name|ip> fav [on|off]", code="usage")
     hits = matches(ctx.spec, cached)
     if len(hits) == 1:
@@ -2168,6 +2380,8 @@ class Context:
         # A new start (tv b): a hidden last_tv isn't picked for it. Everything else (the
         # remote, off, status...) goes on acting on last_tv, hidden or not.
         self.new_start = False
+        self.restart = False  # tv b --restart: a Fire TV run even when it looks already on.
+        self.fire_awake = None  # A Fire TV's API answered before the power-on (see launch).
 
     @property
     def net(self):
@@ -2176,11 +2390,21 @@ class Context:
         return self._net
 
     def cached(self):
-        entry = network_state(load_state(), self.net)
+        """This network's cache entry as the current support sees it (a copy: never saved).
+        Fire TVs' AirPlay aliases (twin_aliases) are left out and read as their Fire TV:
+        last_tv and the marks; entry["aliases"] keeps them ({ap- id: firetv id})."""
+        state = load_state()
+        entry = network_state(state, self.net)
         if not firetv_enabled():  # Dormant: cached Fire TVs don't exist.
             entry["tvs"] = {s: tv for s, tv in entry["tvs"].items() if not is_fire(s)}
         if not airplay_ready():  # No AirPlay support installed: nor do AirPlay TVs / Apple TVs.
             entry["tvs"] = {s: tv for s, tv in entry["tvs"].items() if not is_receiver(s)}
+        aliases = twin_aliases(state, self.net)
+        if aliases:
+            entry["tvs"] = {s: tv for s, tv in entry["tvs"].items() if s not in aliases}
+            entry["last_tv"] = aliases.get(entry.get("last_tv"), entry.get("last_tv"))
+            entry["favorites"], entry["hidden"] = aliased_marks(entry, aliases)
+        entry["aliases"] = aliases
         return entry
 
     @staticmethod
@@ -2225,9 +2449,14 @@ class Context:
                     or (airplay_ready() and self.airplay_at(self.spec))
                     or fail(f"no Roku TV answering at {self.spec}"))
         entry = self.cached()
-        cached = entry["tvs"]
+        cached, aliases = entry["tvs"], entry["aliases"]
         extra = [tv.get("host") for s, tv in cached.items() if not is_fire(s) and not is_receiver(s)]
         fire = {s: tv for s, tv in cached.items() if is_fire(s)}
+        if self.spec and self.spec.lower() in aliases:  # Its ap- id, said exactly (`tv off` of a cast to it).
+            raw = network_state(load_state(), self.net)["tvs"].get(self.spec.lower())
+            tv = raw and self.probe_cached(self.spec.lower(), raw)
+            if tv:
+                return tv
         if self.spec:
             hits = matches(self.spec, cached)
             want = hits[0] if len(hits) == 1 else None
@@ -2235,7 +2464,7 @@ class Context:
                 tv = self.probe_cached(want, cached[want])
                 if tv:
                     return tv
-            found = discover(want=want, extra=extra, fire=fire)
+            found = {s: tv for s, tv in discover(want=want, extra=extra, fire=fire).items() if s not in aliases}
             hits = matches(self.spec, found)
             if len(hits) == 1:
                 return found[hits[0]]
@@ -2265,7 +2494,7 @@ class Context:
         found = discover(want=last, extra=extra, fire=fire)
         if last in found:
             return found[last]
-        found = {s: tv for s, tv in found.items() if not unpaired(s, tv) and s not in hide}
+        found = {s: tv for s, tv in found.items() if not unpaired(s, tv) and s not in hide and s not in aliases}
         if len(found) == 1:
             return next(iter(found.values()))
         if not found:
@@ -2590,23 +2819,35 @@ def leaving_airplay(key):
             airplay_stop(key)
 
 
-def roku_bloomberg(ctx, target, via):
-    """preset:bbtv on a Roku with AirPlay support installed (extra fields, all with "via"):
-    the Roku's own app unless via="airplay" (the app is preferred: it keeps playing with
-    the Mac asleep or away). via="airplay": cast (roku_cast) — unpaired → pair_required;
-    a cast that doesn't come up → the app preset, "fallback": true. Otherwise: already
-    live in the app → that; else the app preset (stopping a cast first)."""
-    host, key = ctx.host, roku_airplay(ctx.tv["id"])
+def roku_cast_key(ctx, feed="plus"):
+    """The AirPlay key of the resolved Roku for a cast to it: no AirPlay → unsupported
+    (feed "full" says that full screen needs it), not paired → pair_required. Checked
+    before the TV is woken: a start that can only fail leaves it alone."""
+    key = roku_airplay(ctx.tv["id"])
     label = ctx.tv["name"] or ctx.tv["id"]
-    if via == "airplay" and not key:
-        raise TVError(f"{label} doesn't take AirPlay", code="unsupported")
-    if via == "airplay" and not airplay_paired(key):
+    if not key:
+        raise TVError(f"Full screen needs AirPlay, and {label} doesn't take it" if feed == "full"
+                      else f"{label} doesn't take AirPlay", code="unsupported")
+    if not airplay_paired(key):
         raise TVError(f"Pair {label}'s AirPlay first: tv pair --tv {ctx.tv['id']}", code="pair_required")
+    return key
+
+
+def roku_bloomberg(ctx, target, via, feed="plus"):
+    """preset:bbtv on a Roku with AirPlay support installed (extra fields, all with "via"):
+    the Roku's own app (BTV+) unless via="airplay" (the app is preferred: it keeps playing
+    with the Mac asleep or away). via="airplay": cast `feed` (roku_cast; feed "full" always
+    comes with it) — no AirPlay → unsupported, unpaired → pair_required; a cast that
+    doesn't come up → the app preset, "fallback": true (BTV+ even when full was asked
+    for: better than nothing). Otherwise: already live in the app → that; else the app
+    preset (stopping a cast first)."""
+    host = ctx.host
+    key = roku_cast_key(ctx, feed) if via == "airplay" else roku_airplay(ctx.tv["id"])
     if via != "airplay" and playing_live(host, PRESETS[target[7:]]["app"]):
         return {"live": True, "already": True, "via": "app"}
     if via == "airplay":
         try:
-            return roku_cast(ctx, key)
+            return roku_cast(ctx, key, feed)
         except AirPlayFailed as error:
             hud(f"AirPlay didn't start ({error}) — opening the Bloomberg app…", seconds=15)
             with leaving_airplay(key):
@@ -2615,20 +2856,31 @@ def roku_bloomberg(ctx, target, via):
         return dict(run_preset(ctx, target[7:]), via="app")
 
 
-def launch(ctx, target, name=None, via=None, fallback=False, wake=True):
+def launch(ctx, target, name=None, via=None, fallback=False, wake=True, feed="plus"):
     """Launch an app or run a preset on the resolved TV and record the network's session.
     via="app": never AirPlay (the cast daemon's fallback, handoff); fallback: the session
     and result say the TV was switched from AirPlay to the app; wake=False (handoff): never
-    power the TV on — a TV that isn't on is an error instead."""
+    power the TV on — a TV that isn't on is an error instead. feed (preset:bbtv): "plus"
+    (BTV+) or "full" (full screen: AirPlay only, so it implies via="airplay"; a TV that
+    can't take AirPlay → unsupported). Wherever the result and session say "via", they
+    also say "feed" (the app is always "plus")."""
     extra = {}
     power_on = ensure_on if wake else (lambda ctx: ctx.resolve().get("power") == "PowerOn" or fail(
         f"{ctx.tv['name'] or ctx.tv['id']} isn't on"))
+    if feed == "full":
+        if via == "app":
+            raise TVError("full screen is AirPlay only: --feed full can't go with --via app", code="usage")
+        via = "airplay"
     if target.startswith("preset:"):
         # Held for the whole run; remote commands never take it. A second run waits, then
         # run_preset's "already live?" check makes it a no-op instead of keys into a loading app.
         global RUNNING
         asked = time.time()
         serial = ctx.resolve()["id"]
+        if feed == "full" and (is_fire(serial) or not airplay_ready()):
+            raise TVError("Full screen needs AirPlay: " + ("Fire TVs don't take it" if is_fire(serial) else
+                                                           "AirPlay isn't set up on this Mac (tv airplay setup)"),
+                          code="unsupported")
         RUNNING = (serial, time.time())  # Before the lock: an off pressed while we wait still stops us.
         with run_lock(serial):
             # A Fire TV without ADB can't tell "already live", so a run that finished on it
@@ -2639,20 +2891,27 @@ def launch(ctx, target, name=None, via=None, fallback=False, wake=True):
                 extra = dict(done, already=True)
             elif is_airplay(serial):
                 check_stop()
-                extra = airplay_launch(ctx, target)
+                extra = airplay_launch(ctx, target, feed)
             elif is_appletv(serial):
                 check_stop()
-                extra = appletv_bloomberg(ctx, target, via, wake)
+                extra = appletv_bloomberg(ctx, target, via, wake, feed)
             elif target == "preset:bbtv" and not is_fire(serial) and airplay_ready():
+                if via == "airplay":
+                    roku_cast_key(ctx, feed)  # No AirPlay / unpaired: say so without waking the TV.
                 power_on(ctx)
-                extra = roku_bloomberg(ctx, target, via)
+                extra = roku_bloomberg(ctx, target, via, feed)
             elif via == "airplay":
                 fail("AirPlay isn't set up on this Mac (tv airplay setup)" if not is_fire(serial)
                      else "Fire TVs don't take AirPlay")
             else:
+                if is_fire(serial) and not ctx.restart and fire_recent_run(ctx, target[7:]):
+                    # Before the power-on wakes it: a Fire TV whose API is down was turned off
+                    # (its own remote) since that run, so this is a real start, not "already".
+                    ctx.fire_awake = fire_api_up(ctx.tv["host"])
                 power_on(ctx)
                 extra = run_preset(ctx, target[7:])
-                if is_fire(serial):
+                # An "already" answer isn't a run: it must not stretch fire_recent_run's window.
+                if is_fire(serial) and not extra.get("already"):
                     result = {k: v for k, v in extra.items() if k != "already"}
                     set_fire_conf(serial, last_run={"preset": target, "finished": time.time(), "result": result})
     else:
@@ -2672,7 +2931,8 @@ def launch(ctx, target, name=None, via=None, fallback=False, wake=True):
     if fallback and extra.get("via") == "app":
         extra["fallback"] = True
     if extra.get("via"):
-        session["via"] = extra["via"]
+        extra["feed"] = feed if extra["via"] == "airplay" else "plus"  # An app is BTV+, whatever was asked.
+        session.update(via=extra["via"], feed=extra["feed"])
         if extra["via"] == "airplay":
             session.update(player_app=player_app if is_appletv(ctx.tv["id"]) else AIRPLAY_PLUGIN,
                            cast_pid=extra.get("cast_pid"), key=extra.get("key"))
@@ -2705,7 +2965,13 @@ def status(ctx):
 
 
 def current_session(net):
-    return network_state(load_state(), net).get("session")
+    """The network's stored session. One with a "via" but no "feed" was recorded before
+    there were feeds: it was BTV+ (sessions without "via" get no feed either: those are
+    TVs where only the app exists, which the picker reads as BTV+ anyway)."""
+    session = network_state(load_state(), net).get("session")
+    if isinstance(session, dict) and session.get("via") and "feed" not in session:
+        session = dict(session, feed="plus")
+    return session
 
 
 def session_check(ctx):
@@ -2761,9 +3027,10 @@ def end_session(net, session, result):
 
 def app_session(net, session):
     """An AirPlay session on a Roku that the Bloomberg app took over (handoff / fallback),
-    stored as the app's session (same start, "fallback": true)."""
+    stored as the app's session (same start, "fallback": true, "feed": "plus" — the app is
+    BTV+ even when the cast was full screen)."""
     new = {k: v for k, v in session.items() if k not in ("cast_pid", "key")}
-    new.update(via="app", player_app=BLOOMBERG, fallback=True)
+    new.update(via="app", feed="plus", player_app=BLOOMBERG, fallback=True)
 
     def change(state):
         entry = network_state(state, net)
@@ -2808,7 +3075,8 @@ def handoff(ctx):
     Only for a session that is really still casting: its daemon alive (cast.json pid =
     the session's cast_pid, state starting/playing/paused) and the Roku on and showing the
     AirPlay player. A stale one (TV turned off or switched to another app with its remote)
-    is ended instead; anything else, or a Roku that doesn't answer: a no-op."""
+    is ended instead; anything else, or a Roku that doesn't answer: a no-op. The app is
+    BTV+, so a full-screen cast handed off becomes a "feed": "plus" session."""
     noop = {"ok": True, "noop": True}
     net = ctx.net
     session = current_session(net) or {}
@@ -2836,7 +3104,7 @@ def handoff(ctx):
     airplay_signal(key, signal.SIGHUP, pid)
     ctx.spec, ctx.tv = serial, tv
     result = launch(ctx, "preset:bbtv", PRESETS["bbtv"]["name"], via="app", fallback=True, wake=False)
-    return {"ok": True, "tv": serial, "via": "app", "live": result.get("live")}
+    return {"ok": True, "tv": serial, "via": "app", "feed": "plus", "live": result.get("live")}
 
 
 def airplay_session_check(net, session, result):
@@ -2877,7 +3145,7 @@ def appletv_handoff(ctx, net, session):
         airplay_stop(key, pid)
         end_session(net, session, {})
         return noop
-    return {"ok": True, "tv": serial, "via": "app", "live": result.get("live")}
+    return {"ok": True, "tv": serial, "via": "app", "feed": "plus", "live": result.get("live")}
 
 
 def appletv_session_check(net, session, result):
@@ -2951,7 +3219,8 @@ def session_line(data):
     if not session:
         return None
     since = time.strftime("%-H:%M", time.localtime(session.get("started") or 0))
-    extra = [w for w in ("via AirPlay" if session.get("via") == "airplay" else None,
+    extra = [w for w in ("full screen" if session.get("feed") == "full" else None,
+                         "via AirPlay" if session.get("via") == "airplay" else None,
                          ("switched to the Bloomberg app" if is_appletv(session.get("tv")) else
                           "switched to the Roku app") if session.get("fallback") else None,
                          "live" if data.get("live") else None,
@@ -2971,8 +3240,11 @@ def discovery(ctx, timeout):
                      fire={s: tv for s, tv in cached.items() if is_fire(s)})
     remember(net, found.values())
     last = entry.get("last_tv") or global_last(load_state())[0]
-    tvs = [dict(tv, online=True) for tv in found.values()]
     state = load_state()
+    # Nor is a Fire TV's own AirPlay side (twin_aliases, as of this scan): never listed next
+    # to it while Fire TV support is on; its last_tv and marks are read as the Fire TV's.
+    aliases = twin_aliases(state, net)
+    tvs = [dict(tv, online=True) for tv in found.values() if tv["id"] not in aliases]
     confs = state["tvs"]
     roku_keys = {AIRPLAY_PREFIX + c["airplay"] for c in confs.values() if isinstance(c, dict) and c.get("airplay")}
     # An Apple TV's AirPlay isn't a TV of its own either (merge_airplay drops cached ap- ids for both).
@@ -2980,10 +3252,12 @@ def discovery(ctx, timeout):
     tvs += [{"id": s, "name": tv.get("name"), "model": tv.get("model"), "host": tv.get("host"),
              "power": None, "online": False, "key": tv.get("key"),
              "needs_pairing": tv.get("needs_pairing", not is_appletv(s))}
-            for s, tv in cached.items() if s not in found and s not in roku_keys and s not in atv_keys]
+            for s, tv in cached.items() if s not in found and s not in roku_keys and s not in atv_keys
+            and s not in aliases]
     ready = airplay_ready()
     if last in atv_keys:  # The ap- id it was used under became the Apple TV's.
         last = APPLETV_PREFIX + last[len(AIRPLAY_PREFIX):]
+    last = aliases.get(last, last)
     for tv in tvs:
         tv["last_used"] = tv["id"] == last
         fire, airplay, appletv = is_fire(tv["id"]), is_airplay(tv["id"]), is_appletv(tv["id"])
@@ -3003,7 +3277,7 @@ def discovery(ctx, timeout):
             tv["airplay"] = {"id": key, "paired": airplay_paired(key)}
         elif not fire and ready and conf.get("airplay"):  # A Roku that also takes AirPlay.
             tv["airplay"] = {"id": conf["airplay"], "paired": airplay_paired(conf["airplay"])}
-    favorites, hide = marks(state["networks"].get(net) or {})  # As merge_airplay left them.
+    favorites, hide = aliased_marks(state["networks"].get(net) or {}, aliases)  # As merge_airplay left them.
     favorites = [s for s in favorites if any(tv["id"] == s for tv in tvs)]
     for tv in tvs:
         tv["favorite"], tv["hidden"] = tv["id"] in favorites, tv["id"] in hide
@@ -3084,6 +3358,57 @@ def level_result(ctx, result):
     return None
 
 
+def feed_arg(args):
+    """`tv b`'s feed: --feed full|plus, --feed=full|plus, --full / --fullscreen (= full);
+    "plus" when none is given. A missing or unknown value, or two that disagree: usage."""
+    asked = []
+    for i, arg in enumerate(args):
+        if arg == "--feed":
+            asked.append(args[i + 1] if i + 1 < len(args) else None)
+        elif arg.startswith("--feed="):
+            asked.append(arg[7:])
+        elif arg in ("--full", "--fullscreen"):
+            asked.append("full")
+    if any(feed not in FEEDS for feed in asked) or len(set(asked)) > 1:
+        raise TVError("usage: tv b [--airplay] [--feed full|plus]", code="usage")
+    return asked[0] if asked else "plus"
+
+
+def fire_spec(ctx):
+    """--tv names a Fire TV: a firetv: id, or it matches only cached Fire TVs on this
+    network (looked up even while Fire TV support is off, which hides them elsewhere)."""
+    if is_fire(ctx.spec):
+        return True
+    hits = matches(ctx.spec, network_state(load_state(), ctx.net)["tvs"])
+    return bool(hits) and all(is_fire(s) for s in hits)
+
+
+def pairing_in_progress(ctx):
+    """(serial, key) of the TV on this network whose AirPlay / Apple TV pairing helper is
+    alive and waiting for a PIN (or checking one), else (None, None). Two of them: usage
+    (which one is meant can't be told)."""
+    state = load_state()
+    cached = network_state(state, ctx.net)["tvs"]
+    found = []
+    for path in sorted(AIRPLAY_DIR.glob("*.pair.json")) if AIRPLAY_DIR.is_dir() else []:
+        data = read_json(path)
+        key = data.get("key") or path.name[:-len(".pair.json")]
+        if data.get("state") not in ("waiting", "checking") or not airplay_alive(data.get("pid"), "pair-start"):
+            continue
+        for serial, tv in cached.items():
+            if is_receiver(serial):
+                own = tv.get("key") or serial.split("-", 1)[1]
+            else:
+                own = (state["tvs"].get(serial) or {}).get("airplay") if not is_fire(serial) else None
+            if own == key:
+                found.append((serial, key))
+                break
+    if len(found) > 1:
+        raise TVError("several pairings are waiting for a PIN — say which TV: tv pair --pin N --tv <TV>",
+                      code="usage")
+    return found[0] if found else (None, None)
+
+
 def run(ctx, cmd, args):
     """The command's JSON-mode result (dict), or None when it printed its own human output."""
     out = lambda data, text: data if ctx.json else print(text)
@@ -3119,7 +3444,9 @@ def run(ctx, cmd, args):
         # A Roku plays Bloomberg in its own app unless AirPlay is asked for: --airplay
         # (or --via airplay) casts BTV+ to a Roku whose AirPlay is paired. --via app /
         # --app-only (the cast daemon's fallback, handoff) never cast; --fallback marks
-        # the session and result as switched from AirPlay.
+        # the session and result as switched from AirPlay. --feed full (--full,
+        # --fullscreen) casts the full-screen channel instead of BTV+: AirPlay only, so it
+        # implies --airplay and can't go with --via app; --feed plus is the default.
         asked = args[args.index("--via") + 1:][:1] if "--via" in args else []
         if "--airplay" in args or "--via=airplay" in args or asked == ["airplay"]:
             via = "airplay"
@@ -3127,11 +3454,17 @@ def run(ctx, cmd, args):
             via = "app"
         else:
             via = None
+        feed = feed_arg(args)
+        if feed == "full" and via == "app":
+            raise TVError("full screen is AirPlay only: --feed full can't go with --via app / --app-only",
+                          code="usage")
         name = PRESETS["bbtv"]["name"]
         ctx.new_start = True
+        ctx.restart = "--restart" in args or "--force" in args  # Fire TV without ADB: see fire_recent_run.
         hud(f"{name} → {ctx.resolve()['name']}…", seconds=20)
-        result = launch(ctx, "preset:bbtv", name, via=via, fallback="--fallback" in args)
+        result = launch(ctx, "preset:bbtv", name, via=via, fallback="--fallback" in args, feed=feed)
         hud(f"{name} is {'already ' if result.get('already') else ''}on {ctx.tv['name']}"
+            + (" full screen" if result.get("feed") == "full" else "")
             + (" via AirPlay" if result.get("via") == "airplay" else ""))
         return result if ctx.json else None
     elif cmd == "handoff":
@@ -3312,6 +3645,19 @@ def run(ctx, cmd, args):
         launch_picker()
         return {"ok": True} if ctx.json else None
     elif cmd == "pair":
+        if ctx.spec and not firetv_enabled() and fire_spec(ctx):  # Not "no TV matches".
+            fail("Fire TV support is off — turn it on with: tv firetv on")
+        pin_args = args[:1] == ["--pin"] and len(args) == 2 or (len(args) == 1 and args[0].startswith("--pin="))
+        if airplay_ready() and not ctx.spec and pin_args:
+            # A bare `tv pair --pin N`: the TV whose AirPlay / Apple TV pairing is waiting
+            # for a PIN (the helper's pair.json says which). None: as before (Fire TV).
+            serial, key = pairing_in_progress(ctx)
+            if serial:
+                ctx.spec = serial
+                return airplay_pair(ctx, ctx.resolve(), key, args)
+            if not firetv_enabled():
+                raise TVError("no pairing is waiting for a PIN (it expired) — ask for a new one: "
+                              "tv pair --tv <TV>", code="pair_expired")
         if airplay_ready() and ctx.spec:  # An AirPlay TV, or a Roku's AirPlay?
             try:
                 tv = ctx.resolve()

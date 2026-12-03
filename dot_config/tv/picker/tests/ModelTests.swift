@@ -2,12 +2,13 @@
 // arrive only when a test hands them over. No window, no `tv`, no TVs.
 //
 //   build.py --test      compiles this with Backend.swift and Model.swift and runs it
+import AppKit
 import Foundation
 
 final class FakeBackend: Backend {
     var discovers: [Done<Discovery>] = []
     var sessions: [Done<SessionReply>] = []
-    var starts: [(tv: String, airplay: Bool, done: Done<Started>)] = []
+    var starts: [(tv: String, airplay: Bool, feed: Feed?, restart: Bool, done: Done<Started>)] = []
     var controls: [(tv: String, command: [String])] = []
     var pairs: [(tv: String, pin: String?, done: Done<PairReply>)] = []
 
@@ -18,7 +19,9 @@ final class FakeBackend: Backend {
 
     func discover(_ done: @escaping Done<Discovery>) { discovers.append(done) }
     func session(_ done: @escaping Done<SessionReply>) { sessions.append(done) }
-    func startBloomberg(tv: String, airplay: Bool, _ done: @escaping Done<Started>) { starts.append((tv, airplay, done)) }
+    func startBloomberg(tv: String, airplay: Bool, feed: Feed?, restart: Bool, _ done: @escaping Done<Started>) {
+        starts.append((tv, airplay, feed, restart, done))
+    }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         controls.append((tv, command))
         controlDones.append(done)
@@ -32,6 +35,9 @@ final class FakeBackend: Backend {
     var marks: [(tv: String, flag: TVFlag, on: Bool, done: Done<FlagReply>)] = []
     func mark(tv: String, _ flag: TVFlag, _ on: Bool, _ done: @escaping Done<FlagReply>) { marks.append((tv, flag, on, done)) }
     func cachedSession() -> SessionReply? { cached }
+    /// Icons asked for, by host: recorded, never fetched.
+    var icons: [String] = []
+    func fetchIcon(host: String, app: String, _ done: @escaping (NSImage) -> Void) { icons.append(host) }
 
     /// Answers the latest discovery (the model drops older ones anyway).
     func answerDiscovery(_ found: Discovery) { discovers.removeLast()(.success(found)) }
@@ -987,13 +993,14 @@ enum ModelTests {
 
             let (list, listBackend) = shown()
             listBackend.answerDiscovery(network([betaTheta, roku, livingRoom, den]))
-            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "A AirPlay", "F Favorite", "H Hide", "R Refresh", "esc Close"],
+            check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "A AirPlay", "V Full screen", "F Favorite", "H Hide",
+                                "R Refresh", "esc Close"],
                   "a Roku with AirPlay: \(bar(list))")
             list.move(.down)
             check(bar(list) == ["↩ Play", "1–3 Pick", "↑↓ Move", "P Turn off", "F Favorite", "H Hide", "R Refresh", "esc Close"],
                   "a plain Roku: \(bar(list))")
             list.move(.down)
-            check(!bar(list).contains("A AirPlay"), "a Fire TV: no A")
+            check(!bar(list).contains("A AirPlay") && !bar(list).contains("V Full screen"), "a Fire TV: no A, no V")
             list.move(.down)
             check(bar(list) == ["↩ Show", "↑↓ Move", "R Refresh", "esc Close"], "the group: \(bar(list))")
 
@@ -1001,19 +1008,20 @@ enum ModelTests {
             offBackend.answerDiscovery(network([tv("off", power: "PowerOff"), tv("gone", online: false)]))
             check(bar(off).contains("P Turn on"), "an off Roku: \(bar(off))")
             off.move(.down)
-            check(!bar(off).contains { $0.hasPrefix("P ") || $0.hasPrefix("A ") }, "an offline TV: no P or A: \(bar(off))")
+            check(!bar(off).contains { $0.hasPrefix("P ") || $0.hasPrefix("A ") || $0.hasPrefix("V ") },
+                  "an offline TV: no P, A or V: \(bar(off))")
         }
 
         test("Now playing's bar has the whole remote, A with the switch's words") {
             let (app, _) = casting(on: betaTheta, via: "app")
             check(bar(app) == ["↑↓ Volume", "M Mute", "space Play/Pause", "P Turn off", "⇧⌘H Home", "A Use AirPlay",
-                               "← Change TV", "esc Close"], "a Roku on the app: \(bar(app))")
+                               "V Full screen", "← Change TV", "esc Close"], "a Roku on the app: \(bar(app))")
             let (cast, _) = casting(on: betaTheta, via: "airplay")
             check(bar(cast).contains("A Use Roku app"), "a Roku casting: \(bar(cast))")
             let (plain, _) = casting(on: roku, via: "app")
-            check(!bar(plain).contains { $0.hasPrefix("A ") }, "no switch, no A: \(bar(plain))")
+            check(!bar(plain).contains { $0.hasPrefix("A ") || $0.hasPrefix("V ") }, "no switch, no A or V: \(bar(plain))")
             let (pure, _) = casting(on: lg, via: "airplay")
-            check(bar(pure) == ["space Play/Pause", "P Stop", "← Change TV", "esc Close"], "an AirPlay TV: \(bar(pure))")
+            check(bar(pure) == ["space Play/Pause", "P Stop", "V Full screen", "← Change TV", "esc Close"], "an AirPlay TV: \(bar(pure))")
         }
 
         test("pairing's bar is as it was") {
@@ -1085,7 +1093,16 @@ enum ModelTests {
             "9999".forEach(model.typePIN)
             model.submitPIN()
             backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
-            check(model.pairing?.wrong == true && model.pairing?.second == true, "a wrong second PIN: still the second")
+            // The helper ended with that miss: a new PIN is asked for at once, from the step
+            // that missed (the CLI starts again at AirPlay: Companion is paired).
+            check(backend.pairs.count == 1 && backend.pairs.first?.pin == nil, "a new PIN asked for")
+            check(model.pairing?.renewed == true && model.pairing?.phase == .asking && model.pairing?.second == true,
+                  "a wrong second PIN: still the second, a new one coming")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "airplay")))
+            check(model.pairing?.phase == .ready && model.pairing?.second == true && model.pairing?.stage == "airplay"
+                  && model.pairing?.prompt.contains("2 of 2") == true, model.pairing?.prompt ?? "")
+            check(model.pairing?.typeHint == "Wrong code. Enter the new one on the TV (AirPlay), then press Return.",
+                  model.pairing?.typeHint ?? "")
             "5678".forEach(model.typePIN)
             model.submitPIN()
             check(backend.pairs.last?.pin == "5678", "the second PIN goes to the same pair command")
@@ -1184,7 +1201,7 @@ enum ModelTests {
             check(!model.available(.mute) && model.available(.volumeUp) && model.available(.home) && model.available(.power),
                   "mute off, the rest on")
             check(bar(model) == ["↑↓ Volume", "space Play/Pause", "P Turn off", "⇧⌘H Home", "A Use AirPlay",
-                                 "← Change TV", "esc Close"], "bar: \(bar(model))")
+                                 "V Full screen", "← Change TV", "esc Close"], "bar: \(bar(model))")
             check(backend.audios.isEmpty && model.shownAudio == nil, "no level asked of it, none shown")
             model.press(.mute)
             check(backend.controls.isEmpty && backend.adjusts.isEmpty, "M does nothing")
@@ -1401,6 +1418,550 @@ enum ModelTests {
             model.back()
             check(model.hiddenListOpen && model.tv?.id == "h" && model.selectedRow == .tv(1), "Hidden open, h highlighted")
             check(model.playableRow, "P/A act on a TV that is on screen")
+        }
+
+        // MARK: 10. Feed: BTV+ or full screen (V)
+
+        func full(on target: TV, via: String = "airplay") -> Session {
+            var session = bloomberg(on: target, via: via)
+            session.feed = "full"
+            return session
+        }
+
+        /// Now playing `session`, as a check answered it.
+        func playing(_ session: Session, on target: TV) -> (PickerModel, FakeBackend) {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([target]))
+            backend.sessions.removeLast()(.success(SessionReply(network: "test", session: session, status: "playing",
+                                                                live: target.isAirPlay ? nil : true)))
+            return (model, backend)
+        }
+
+        test("feed decodes; missing reads as plus") {
+            let reply = decode(SessionReply.self, """
+                {"network": "n", "session": {"tv": "X1", "app": "preset:bbtv", "via": "airplay", "feed": "full"},
+                 "status": "playing", "live": true}
+                """)
+            check(reply?.session?.feed == "full" && reply?.session?.shownFeed == .full, "full")
+            check(decode(SessionReply.self, #"{"session": {"tv": "X1", "app": "preset:bbtv", "via": "app"}}"#)?.session?.shownFeed == .plus,
+                  "an older record: plus")
+            check(Feed("plus") == .plus && Feed("bogus") == .plus && Feed(nil) == .plus, "anything else: plus")
+            check(decode(Started.self, #"{"ok": true, "live": true, "via": "airplay", "feed": "full"}"#)
+                  == Started(live: true, via: "airplay", feed: "full"), "a start says its feed")
+            check(Feed.full.label == "Full screen" && Feed.plus.label == "BTV+", "labels")
+        }
+
+        test("the CLI's start arguments") {
+            check(CLIBackend.startArguments(tv: "X", airplay: false, feed: nil) == ["--tv", "X", "b"], "default: as always")
+            check(CLIBackend.startArguments(tv: "X", airplay: true, feed: nil) == ["--tv", "X", "b", "--airplay"], "A")
+            check(CLIBackend.startArguments(tv: "X", airplay: true, feed: .full) == ["--tv", "X", "b", "--feed", "full"],
+                  "full: b --feed full")
+            check(CLIBackend.startArguments(tv: "ap-x", airplay: false, feed: .full) == ["--tv", "ap-x", "b", "--feed", "full"],
+                  "an AirPlay TV in full")
+            check(CLIBackend.startArguments(tv: "X", airplay: true, feed: .plus) == ["--tv", "X", "b", "--airplay", "--feed", "plus"],
+                  "back to BTV+: b --airplay --feed plus")
+        }
+
+        test("Enter, a digit, A: never a feed flag") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([betaTheta, chapter]))
+            model.advance()
+            check(backend.starts.first?.feed == nil && backend.starts.first?.airplay == false, "Enter: b")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "app")))
+            check(model.nowPlaying?.session.shownFeed == .plus, "on BTV+")
+            let (a, aBackend) = shown()
+            aBackend.answerDiscovery(network([betaTheta]))
+            a.airPlayKey()
+            check(aBackend.starts.first?.feed == nil && aBackend.starts.first?.airplay == true, "A: b --airplay")
+        }
+
+        test("V on the list: full screen over a Roku's paired AirPlay") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([betaTheta, chapter]))
+            model.feedKey()
+            check(backend.starts.map(\.tv) == ["beta"] && backend.starts.first?.feed == .full && backend.starts.first?.airplay == true,
+                  "b --feed full")
+            check(backend.pairs.isEmpty, "no PIN")
+            check(model.activity == .working("Starting full screen over AirPlay…"), "\(model.activity)")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay", feed: "full")))
+            check(model.nowPlaying?.session.shownFeed == .full && model.nowPlaying?.session.via == "airplay", "full, cast")
+            check(model.ack == "Full screen is on", model.ack ?? "")
+            check(model.feedSwitch == "BTV+" && model.sourceSwitch == "Use Roku app", "switches: BTV+, Use Roku app")
+            check(bar(model).contains("V BTV+") && bar(model).contains("A Use Roku app"), "bar: \(bar(model))")
+        }
+
+        test("V on a Roku whose AirPlay isn't paired: its PIN, then full screen") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([chapter, roku]))
+            check(bar(model).contains("V Full screen"), "offered while unpaired, like A: \(bar(model))")
+            model.feedKey()
+            check(backend.starts.isEmpty && model.step == .pairing && model.pairing?.rokuAirPlay == true
+                  && model.pairing?.feed == .full, "pairing its AirPlay, for full screen")
+            check(model.pairing?.prompt.hasSuffix("then it plays full screen over AirPlay") == true, model.pairing?.prompt ?? "")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true)))
+            check(backend.starts.map(\.tv) == ["chapter"] && backend.starts.first?.feed == .full, "then b --feed full")
+            check(model.tvs.first?.airplayPaired == true, "its AirPlay is paired")
+        }
+
+        test("pair_required from b --feed full: PIN, then full again") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([betaTheta]))
+            model.feedKey()
+            backend.starts.removeFirst().done(.failure(BackendError(message: "Pair first", code: "pair_required")))
+            check(model.step == .pairing && model.pairing?.rokuAirPlay == true && model.pairing?.feed == .full, "the AirPlay card")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true)))
+            check(backend.starts.map(\.feed) == [.full], "full again")
+
+            // A pure AirPlay TV that forgot the Mac: its own PIN, then full again.
+            let (pure, pureBackend) = shown()
+            pureBackend.answerDiscovery(network([lg]))
+            pure.feedKey()
+            check(pureBackend.starts.first?.feed == .full && pureBackend.starts.first?.airplay == false, "b --feed full")
+            pureBackend.starts.removeFirst().done(.failure(BackendError(message: "Pair first", code: "pair_required")))
+            check(pure.pairing?.rokuAirPlay == false && pure.pairing?.feed == .full, "its own pairing, for full")
+            pureBackend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "1234".forEach(pure.typePIN)
+            pure.submitPIN()
+            pureBackend.pairs.removeFirst().done(.success(PairReply(paired: true)))
+            check(pureBackend.starts.map(\.feed) == [.full], "full again")
+        }
+
+        test("V where there is no AirPlay does nothing, and isn't offered") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([roku, livingRoom, offRoku, samsung]))
+            for i in 0..<3 {
+                model.tvIndex = i
+                check(!bar(model).contains { $0.hasPrefix("V ") }, "\(model.tvs[i].id): no V: \(bar(model))")
+                model.feedKey()
+            }
+            model.togglePairList()
+            model.tvIndex = 3
+            check(!bar(model).contains { $0.hasPrefix("V ") }, "an AirPlay TV to pair: no V")
+            model.feedKey()
+            model.tvIndex = 0
+            model.groupSelected = true
+            model.feedKey()
+            check(backend.starts.isEmpty && backend.pairs.isEmpty && model.step == .tvs,
+                  "a plain Roku, a Fire TV, offline, to pair, a group: nothing")
+            let (dome, domeBackend) = shown()
+            domeBackend.answerDiscovery(network([roku, ironDome]))
+            dome.togglePairList()
+            dome.tvIndex = 1
+            dome.feedKey()
+            check(domeBackend.pairs.isEmpty && domeBackend.starts.isEmpty, "an Apple TV still to pair: nothing")
+        }
+
+        test("V on an AirPlay TV and an Apple TV in the list") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([lg]))
+            check(bar(model).contains("V Full screen") && !bar(model).contains("A AirPlay"), "an AirPlay TV: V, no A: \(bar(model))")
+            model.feedKey()
+            check(backend.starts.first?.feed == .full && backend.starts.first?.airplay == false, "b --feed full")
+            let (dome, domeBackend) = shown()
+            domeBackend.answerDiscovery(network([pairedDome]))
+            dome.feedKey()
+            check(domeBackend.starts.first?.feed == .full && domeBackend.starts.first?.airplay == true, "Apple TV: b --feed full")
+            let (half, halfBackend) = shown()
+            halfBackend.answerDiscovery(network([halfDome]))
+            half.feedKey()
+            check(half.step == .pairing && half.pairing?.rokuAirPlay == true && half.pairing?.feed == .full,
+                  "Apple TV with AirPlay to pair: its AirPlay PIN first")
+        }
+
+        test("Now playing: V switches BTV+ ↔ full screen and stays on AirPlay") {
+            let (model, backend) = casting(on: betaTheta, via: "app")
+            check(model.feedSwitch == "Full screen", "on the app: Full screen")
+            model.feedKey()
+            check(backend.starts.first?.feed == .full, "V: b --feed full")
+            check(model.feedSwitch == nil && model.sourceSwitch == nil, "no switches while it starts")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay", feed: "full")))
+            check(model.feedSwitch == "BTV+", "full: BTV+")
+            model.switchFeed()
+            check(backend.starts.first?.feed == .plus && backend.starts.first?.airplay == true, "the button: b --airplay --feed plus")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay", feed: "plus")))
+            check(model.nowPlaying?.session.shownFeed == .plus && model.nowPlaying?.session.via == "airplay", "BTV+ over AirPlay")
+            check(model.feedSwitch == "Full screen" && model.sourceSwitch == "Use Roku app", "back to both offers")
+        }
+
+        test("A from full screen goes to the app, which is BTV+") {
+            let (model, backend) = playing(full(on: betaTheta), on: betaTheta)
+            check(model.nowPlaying?.session.shownFeed == .full && model.sourceSwitch == "Use Roku app", "full, cast")
+            model.airPlayKey()
+            check(backend.starts.first?.airplay == false && backend.starts.first?.feed == nil, "A: b (the app)")
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "app")))
+            check(model.nowPlaying?.session.shownFeed == .plus && model.feedSwitch == "Full screen",
+                  "the app's answer without a feed: plus")
+        }
+
+        test("V on Now playing while AirPlay is unpaired: its PIN first") {
+            let (model, backend) = casting(on: chapter, via: "app")
+            check(model.feedSwitch == "Full screen", "offered")
+            model.switchFeed()
+            check(model.step == .pairing && model.pairing?.feed == .full && backend.pairs.map(\.tv) == ["chapter"], "PIN first")
+        }
+
+        test("a full cast that falls back (start, poll, sleep) is BTV+ on the app") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([betaTheta]))
+            model.feedKey()
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "app", fallback: true)))
+            check(model.nowPlaying?.switchedToApp == true && model.nowPlaying?.session.shownFeed == .plus, "fallback: plus")
+            check(model.ack == "Bloomberg TV is on, on the Roku app", model.ack ?? "")
+
+            let (polled, polledBackend) = playing(full(on: betaTheta), on: betaTheta)
+            polled.refresh()
+            var fell = bloomberg(on: betaTheta, via: "app")
+            fell.fallback = true
+            fell.feed = "plus"
+            polledBackend.sessions.removeLast()(.success(SessionReply(network: "test", session: fell, status: "playing", live: true)))
+            check(polled.nowPlaying?.switchedToApp == true && polled.nowPlaying?.session.shownFeed == .plus
+                  && polled.feedSwitch == "Full screen", "a check: switched, plus, Full screen offered")
+
+            let (sleeper, sleeperBackend) = playing(full(on: betaTheta), on: betaTheta)
+            sleeper.sleepHandoff {}
+            sleeperBackend.handoffs.removeFirst()(.success(HandoffReply(via: "app")))
+            check(sleeper.nowPlaying?.session.shownFeed == .plus && sleeper.nowPlaying?.switchedToApp == true, "handoff: plus")
+        }
+
+        test("a start whose answer doesn't say its feed is on what was asked") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([betaTheta]))
+            model.feedKey()
+            backend.starts.removeFirst().done(.success(Started(live: true, via: "airplay")))
+            check(model.nowPlaying?.session.shownFeed == .full, "asked full, cast: full")
+            model.switchFeed()
+            backend.starts.removeFirst().done(.success(Started(live: true, already: true, via: "airplay", feed: "plus")))
+            check(model.nowPlaying?.session.shownFeed == .plus && model.ack == "Already on beta", model.ack ?? "")
+        }
+
+        test("no feed switch where there is no choice; refused full screen says why") {
+            for (target, via) in [(roku, "app"), (livingRoom, nil)] as [(TV, String?)] {
+                let (model, backend) = casting(on: target, via: via)
+                check(model.feedSwitch == nil && !bar(model).contains { $0.hasPrefix("V ") }, "\(target.id): none")
+                model.feedKey()
+                model.switchFeed()
+                check(backend.starts.isEmpty && backend.pairs.isEmpty, "\(target.id): V does nothing")
+            }
+            var other = bloomberg(on: betaTheta, via: "app")
+            other.app = "hbo"
+            let (hbo, _) = playing(other, on: betaTheta)
+            check(hbo.feedSwitch == nil, "another app's session: none")
+
+            let (pure, pureBackend) = playing(full(on: lg), on: lg)
+            check(pure.feedSwitch == "BTV+" && bar(pure).contains("V BTV+"), "an AirPlay TV in full: BTV+")
+            pure.feedKey()
+            check(pureBackend.starts.first?.feed == .plus && pureBackend.starts.first?.airplay == false, "b --feed plus")
+            pureBackend.starts.removeFirst().done(.failure(BackendError(message: "Full screen needs AirPlay", code: "unsupported")))
+            check(pure.activity == .failed("Full screen needs AirPlay") && pure.step == .playing, "the CLI's words, still Now playing")
+        }
+
+        test("a failed feed switch asks the TV at once; ended, the card leaves Now playing") {
+            // An AirPlay TV casting BTV+; V fails after the CLI stopped that cast.
+            let (model, backend) = casting(on: lg, via: "airplay")
+            let asked = backend.sessions.count
+            model.feedKey()
+            check(backend.starts.first?.feed == .full, "V: b --feed full")
+            backend.starts.removeFirst().done(.failure(BackendError(message: "lg didn’t answer", code: "unreachable")))
+            check(model.step == .playing && model.activity == .failed("lg didn’t answer"), "the error, on the card it was on")
+            check(backend.sessions.count == asked + 1, "the session is asked again at once")
+            backend.sessions.removeLast()(.success(SessionReply(network: "test", session: nil, status: "ended")))
+            check(model.nowPlaying == nil && model.step == .tvs, "nothing on the TV: back to the TVs")
+
+            // Still playing after all: the card stays and keeps being checked.
+            let (kept, keptBackend) = casting(on: betaTheta, via: "airplay")
+            kept.feedKey()
+            keptBackend.starts.removeFirst().done(.failure(BackendError(message: "no", code: "unsupported")))
+            keptBackend.sessions.removeLast()(.success(SessionReply(network: "test", session: bloomberg(on: betaTheta, via: "airplay"),
+                                                                    status: "playing", live: true)))
+            check(kept.step == .playing && kept.nowPlaying?.status == "playing" && kept.feedSwitch == "Full screen",
+                  "still BTV+ over AirPlay")
+            kept.refresh()
+            check(keptBackend.sessions.count == 1, "and the next tick asks again (polling is back)")
+
+            // Hidden meanwhile: nothing asked now; the next show does.
+            let (hidden, hiddenBackend) = casting(on: lg, via: "airplay")
+            hidden.feedKey()
+            hidden.didHide()
+            let before = hiddenBackend.sessions.count
+            hiddenBackend.starts.removeFirst().done(.failure(BackendError(message: "no")))
+            check(hiddenBackend.sessions.count == before, "hidden: not asked")
+        }
+
+        // MARK: 11. A wrong PIN over AirPlay ends that attempt
+
+        test("AirPlay TV: a wrong PIN asks for a new one at once, and says so") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([roku, samsung]))
+            model.togglePairList()
+            model.pick(2)
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            check(model.pairing?.missEndsAttempt == true, "an AirPlay TV's pairing ends on a miss")
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
+            check(backend.pairs.map(\.pin) == [nil], "a new PIN asked for, not a retype")
+            check(model.pairing?.phase == .asking && model.pairing?.renewed == true && model.pairing?.misses == 1
+                  && model.pairing?.pin == "", "the card: a new one coming, boxes empty, shaken")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            check(model.pairing?.phase == .ready && model.pairing?.renewed == true, "ready, still saying why")
+            check(model.pairing?.typeHint == "Wrong code. Enter the new one on the TV, then press Return.", model.pairing?.typeHint ?? "")
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            check(model.pairing?.renewed == false && backend.pairs.first?.pin == "1234", "the new PIN goes in")
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true)))
+            check(backend.starts.map(\.tv) == ["ap-samsung"], "then it starts")
+        }
+
+        test("a Roku's AirPlay (A): a wrong PIN asks for a new one, then plays over AirPlay") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([chapter]))
+            model.airPlayKey()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
+            check(backend.pairs.map(\.tv) == ["chapter"] && backend.pairs.first?.pin == nil && model.pairing?.rokuAirPlay == true,
+                  "a new AirPlay PIN on the Roku")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.success(PairReply(paired: true)))
+            check(backend.starts.first?.airplay == true, "b --airplay")
+        }
+
+        test("Apple TV: a wrong first PIN starts again at step 1 of 2") {
+            let (model, backend) = pairDome()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "companion")))
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
+            check(backend.pairs.map(\.pin) == [nil] && model.pairing?.renewed == true, "a new PIN asked for")
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true, step: "companion")))
+            check(model.pairing?.stage == "companion" && model.pairing?.second == false && model.pairing?.firstOfTwo == true,
+                  "step 1 of 2 again")
+            check(model.pairing?.typeHint == "Wrong code. Enter the new one on the TV, then press Return.", model.pairing?.typeHint ?? "")
+        }
+
+        test("Fire TV: a wrong PIN is retyped (each PIN is checked on its own); no new PIN") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([roku, den]))
+            model.togglePairList()
+            model.pick(2)
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            check(model.pairing?.missEndsAttempt == false, "a Fire TV's doesn't end")
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
+            check(backend.pairs.isEmpty, "no new PIN asked for")
+            check(model.pairing?.phase == .ready && model.pairing?.wrong == true && model.pairing?.renewed == false, "as before")
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            check(backend.pairs.map(\.pin) == ["1234"], "the retype goes to the TV")
+        }
+
+        test("the new PIN after a miss: esc drops it; a refusal says why, R asks again") {
+            let (model, backend) = shown()
+            backend.answerDiscovery(network([chapter]))
+            model.airPlayKey()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "no", code: "bad_pin")))
+            backend.pairs.removeFirst().done(.failure(BackendError(message: "Chapter didn’t show a PIN")))
+            check(model.pairing?.phase == .failed("Chapter didn’t show a PIN"), "the CLI's words")
+            model.retry()
+            check(backend.pairs.map(\.pin) == [nil] && model.pairing?.renewed == false, "R: a new PIN, plainly")
+            model.cancelPairing()
+            backend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            check(model.pairing == nil && model.step == .tvs, "esc meanwhile: gone, and stays gone")
+        }
+
+        /// Runs the main run loop until `done` is true (the fixture backend answers on it).
+        func pump(_ done: () -> Bool) {
+            let deadline = Date().addingTimeInterval(5)
+            while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        func fixture(_ name: String) -> FixtureBackend {
+            let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            let backend = FixtureBackend(root.appendingPathComponent("fixtures/\(name)", isDirectory: true))
+            backend.delay = 0.001
+            return backend
+        }
+        func ask(_ backend: FixtureBackend, _ tv: String, _ pin: String?) -> Result<PairReply, BackendError>? {
+            var out: Result<PairReply, BackendError>?
+            backend.pair(tv: tv, pin: pin) { out = $0 }
+            pump { out != nil }
+            return out
+        }
+        func code(_ result: Result<PairReply, BackendError>?) -> String? {
+            if case .failure(let error) = result { return error.code ?? "failed" }
+            return result == nil ? "no answer" : nil
+        }
+
+        test("the fixture backend pairs like the CLI: a miss ends an AirPlay attempt, not a Fire TV's") {
+            let air = fixture("airplay"), samsungID = "ap-f4f5d8a0b311"
+            check(code(ask(air, samsungID, "1234")) == "pair_expired", "no PIN asked for yet: expired")
+            _ = ask(air, samsungID, nil)
+            check(code(ask(air, samsungID, "9999")) == "bad_pin", "wrong")
+            check(code(ask(air, samsungID, "1234")) == "pair_expired", "the right PIN after a miss: expired")
+            _ = ask(air, samsungID, nil)
+            check(code(ask(air, samsungID, "1234")) == nil, "a new PIN, then the right one: paired")
+
+            let fire = fixture(""), denID = "G4N0DENCUBE1"
+            _ = ask(fire, denID, nil)
+            check(code(ask(fire, denID, "9999")) == "bad_pin", "Fire TV: wrong")
+            check(code(ask(fire, denID, "1234")) == nil, "Fire TV: the retype pairs")
+
+            let atv = fixture("appletv"), dome = "atv-6ac6a5fdedbf"
+            check((try? ask(atv, dome, nil)?.get())?.step == "companion", "Apple TV: Companion first")
+            check(code(ask(atv, dome, "9999")) == "bad_pin" && code(ask(atv, dome, "1234")) == "pair_expired", "a miss ends it")
+            check((try? ask(atv, dome, nil)?.get())?.step == "companion", "again from Companion")
+            check((try? ask(atv, dome, "1234")?.get())?.nextPIN == true, "Companion paired; the AirPlay PIN is up")
+            check(code(ask(atv, dome, "9999")) == "bad_pin" && code(ask(atv, dome, "1234")) == "pair_expired", "a miss ends that too")
+            check((try? ask(atv, dome, nil)?.get())?.step == "airplay", "again from the step that missed: AirPlay")
+            check((try? ask(atv, dome, "1234")?.get()) == PairReply(paired: true, airplayPaired: true), "both paired")
+        }
+
+        test("end to end on the fixture: wrong PIN, new PIN, paired, playing") {
+            // Only the AirPlay TV: with a Roku listed the model would fetch its icon over
+            // the network, and these tests touch nothing outside the process.
+            let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tv-picker-tests-\(getpid())-airplay")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            try? Data("""
+                {"network": "test", "default": null, "tvs": [{"id": "ap-f4f5d8a0b311", "kind": "airplay", "name": "Den Samsung",
+                 "power": null, "online": true, "paired": false, "needs": "pair", "last_used": false}]}
+                """.utf8).write(to: dir.appendingPathComponent("discover.json"))
+            let backend = FixtureBackend(dir)
+            backend.delay = 0.001
+            let model = PickerModel(backend: backend)
+            model.boot(cached: nil)
+            model.refreshOnShow(token: model.prepareForShow())
+            pump { model.discovery.value != nil }
+            model.togglePairList()
+            guard let i = model.tvs.firstIndex(where: { $0.id == "ap-f4f5d8a0b311" }) else { return check(false, "Den Samsung listed") }
+            model.chooseTV(i)
+            pump { model.pairing?.phase == .ready }
+            "9999".forEach(model.typePIN)
+            model.submitPIN()
+            pump { model.pairing?.renewed == true && model.pairing?.phase == .ready }
+            check(model.pairing?.renewed == true && model.pairing?.phase == .ready, "a new PIN is up: \(String(describing: model.pairing?.phase))")
+            "1234".forEach(model.typePIN)
+            model.submitPIN()
+            pump { model.nowPlaying?.starting == false }
+            check(model.pairing == nil && model.nowPlaying?.session.tv == "ap-f4f5d8a0b311" && model.activity == .idle,
+                  "paired and playing, not pair_expired: \(model.activity)")
+            model.didHide()
+        }
+
+        // MARK: 12. Renders and fixtures never touch the LAN
+
+        test("the icon is asked of the backend, once per run, from an online Roku") {
+            let (model, backend) = shown()
+            model.icon = nil  // Whatever the real cache holds, this model has none.
+            var withHost = roku
+            withHost.host = "192.0.2.10"
+            backend.answerDiscovery(network([livingRoom, withHost]))
+            check(backend.icons == ["192.0.2.10"], "through the backend: \(backend.icons)")
+            model.discover()
+            backend.answerDiscovery(network([livingRoom, withHost]))
+            check(backend.icons.count == 1, "once per run")
+        }
+
+        test("nothing a render or fixture run uses can reach the network") {
+            let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            func source(_ name: String) -> String {
+                (try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)) ?? ""
+            }
+            let doors = ["Icons.fetch", "ECP.press", "ECP.audio", "URLSession", "URL(string"]
+            for name in ["Model.swift", "Render.swift", "Card.swift", "Window.swift", "main.swift"] {
+                let text = source(name)
+                check(!text.isEmpty, "read \(name)")
+                check(doors.allSatisfy { !text.contains($0) }, "\(name) has no network door of its own")
+            }
+            let backend = source("Backend.swift")
+            let part = backend.range(of: "final class FixtureBackend").flatMap { start in
+                backend.range(of: "// MARK: - Roku ECP", range: start.upperBound..<backend.endIndex).map { backend[start.lowerBound..<$0.lowerBound] }
+            }
+            check(part.map { part in doors.allSatisfy { !part.contains($0) } } == true, "FixtureBackend has none either")
+
+            var answered = false
+            fixture("airplay").fetchIcon(host: "192.0.2.10", app: Bloomberg.app) { _ in answered = true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            check(!answered, "a fixture's icon fetch never answers")
+        }
+
+        // MARK: 13. A Fire TV picked from the list starts for real (b --restart)
+
+        test("Enter, a digit, a click on a Fire TV: b --restart; one start at a time") {
+            for how in ["enter", "digit", "click", "queued"] {
+                let (model, backend) = shown()
+                if how == "queued" { model.advance() }
+                backend.answerDiscovery(network([livingRoom, roku]))
+                switch how {
+                case "enter": model.advance()
+                case "digit": model.pick(1)
+                case "click": model.chooseTV(0)
+                default: break
+                }
+                check(backend.starts.map(\.tv) == ["living"] && backend.starts.first?.restart == true, "\(how): b --restart")
+                model.advance()
+                model.pick(1)
+                model.chooseTV(0)
+                check(backend.starts.count == 1, "\(how): pressed again while it is out: no second start")
+                backend.starts.removeFirst().done(.success(Started(live: nil)))
+            }
+            check(CLIBackend.startArguments(tv: "G4", airplay: false, feed: nil, restart: true) == ["--tv", "G4", "b", "--restart"],
+                  "the CLI's arguments")
+        }
+
+        test("no --restart for a Roku, an Apple TV, an AirPlay TV, A, V, or after pairing") {
+            for target in [roku, pairedDome, lg, betaTheta] {
+                let (model, backend) = shown()
+                backend.answerDiscovery(network([target]))
+                model.advance()
+                check(backend.starts.first?.restart == false, "\(target.id): Enter, no --restart")
+            }
+            let (a, aBackend) = shown()
+            aBackend.answerDiscovery(network([betaTheta]))
+            a.airPlayKey()
+            check(aBackend.starts.first?.restart == false, "A: none")
+            let (v, vBackend) = shown()
+            vBackend.answerDiscovery(network([lg]))
+            v.feedKey()
+            check(vBackend.starts.first?.restart == false, "V: none")
+            // A Fire TV paired just now: its first start, nothing to restart.
+            let (paired, pairedBackend) = shown()
+            pairedBackend.answerDiscovery(network([roku, den]))
+            paired.togglePairList()
+            paired.pick(2)
+            pairedBackend.pairs.removeFirst().done(.success(PairReply(pinShown: true)))
+            "1234".forEach(paired.typePIN)
+            paired.submitPIN()
+            pairedBackend.pairs.removeFirst().done(.success(PairReply(paired: true)))
+            check(pairedBackend.starts.map(\.tv) == ["den"] && pairedBackend.starts.first?.restart == false, "after pairing: none")
+        }
+
+        func begin(_ backend: FixtureBackend, _ id: String, restart: Bool) -> Started? {
+            var out: Result<Started, BackendError>?
+            backend.startBloomberg(tv: id, airplay: false, feed: nil, restart: restart) { out = $0 }
+            pump { out != nil }
+            return try? out?.get()
+        }
+
+        test("the fixture backend: a Fire TV without ADB answers already when recent, unless --restart") {
+            let fire = fixture(""), living = "G4N0LIVINGRM"
+            check(begin(fire, living, restart: false)?.already == nil, "the first start is real")
+            check(begin(fire, living, restart: false)?.already == true, "again soon after: already")
+            check(begin(fire, living, restart: true)?.already == nil, "--restart: real")
+            check(begin(fire, "X00000FE1D9U", restart: false)?.already == nil
+                  && begin(fire, "X00000FE1D9U", restart: false)?.already == nil, "a Roku: never already here")
         }
 
         Busy.clear()

@@ -95,6 +95,10 @@ struct TV: Decodable, Identifiable, Equatable {
     var airplayToPair: Bool { twoWays && airplay?.paired == false }
     /// A Roku or Apple TV that can start Bloomberg over AirPlay.
     var airplayPaired: Bool { twoWays && airplay?.paired == true }
+    /// Can show the full-screen feed (V): only over AirPlay, so a Roku or Apple TV that
+    /// takes it (paired, or pairable the way A pairs it) or a pure AirPlay TV. Never a
+    /// Fire TV, never a Roku without AirPlay.
+    var takesFullScreen: Bool { twoWays || isAirPlay }
 
     /// "PowerOn" (Roku) or "on" is on; DisplayOff, Standby, Ready, "off" and the rest
     /// are off. A Fire TV or AirPlay TV with no power is unknown (it often can't say);
@@ -132,6 +136,19 @@ struct Discovery: Decodable, Equatable {
     }
 }
 
+/// Which Bloomberg TV feed: BTV+ (the layout with market panels round a boxed video,
+/// what the Roku and Apple TV apps show) or the plain full-screen channel, which only
+/// AirPlay can show (`tv b --feed full`).
+enum Feed: String, Equatable {
+    case plus, full
+
+    /// The CLI's field; missing (older records, older CLI) or unknown reads as plus.
+    init(_ raw: String?) { self = raw == "full" ? .full : .plus }
+
+    var label: String { self == .full ? "Full screen" : "BTV+" }
+    var other: Feed { self == .full ? .plus : .full }
+}
+
 /// The network's session: what was last put on, where, and when.
 struct Session: Decodable, Equatable {
     var tv: String
@@ -145,16 +162,21 @@ struct Session: Decodable, Equatable {
     /// The Roku app took over from an AirPlay cast (it failed or dropped, or a handoff
     /// before sleep).
     var fallback: Bool?
+    /// "plus" or "full"; nil from older records (plus).
+    var feed: String?
 
     enum CodingKeys: String, CodingKey {
-        case tv, app, started, via, fallback, tvName = "tv_name", appName = "app_name", playerApp = "player_app"
+        case tv, app, started, via, fallback, feed, tvName = "tv_name", appName = "app_name", playerApp = "player_app"
     }
 
     init(tv: String, tvName: String?, app: String, appName: String?, playerApp: String?, started: Double?,
-         via: String? = nil, fallback: Bool? = nil) {
-        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started, self.via, self.fallback)
-            = (tv, tvName, app, appName, playerApp, started, via, fallback)
+         via: String? = nil, fallback: Bool? = nil, feed: String? = nil) {
+        (self.tv, self.tvName, self.app, self.appName, self.playerApp, self.started, self.via, self.fallback, self.feed)
+            = (tv, tvName, app, appName, playerApp, started, via, fallback, feed)
     }
+
+    /// The feed on screen: plus unless the record says full.
+    var shownFeed: Feed { Feed(feed) }
 
     /// What it is called on the card: "Bloomberg TV Live".
     var title: String { appName ?? Bloomberg.title }
@@ -197,13 +219,19 @@ enum Bloomberg {
     static let title = "Bloomberg TV Live"
 }
 
-/// `tv --json --tv <id> b`: {"ok":true,"live":true[,"already":true],"via":"airplay"|"app"
-/// [,"fallback":true]}. fallback: AirPlay failed, so the Roku app took over.
+/// `tv --json --tv <id> b`: {"ok":true,"live":true[,"already":true],"via":"airplay"|"app",
+/// "feed":"plus"|"full"[,"fallback":true]}. fallback: AirPlay failed, so the Roku app took
+/// over (and the feed is plus).
 struct Started: Decodable, Equatable {
     var live: Bool?
     var already: Bool?
     var via: String?
     var fallback: Bool?
+    var feed: String?
+
+    init(live: Bool? = nil, already: Bool? = nil, via: String? = nil, fallback: Bool? = nil, feed: String? = nil) {
+        (self.live, self.already, self.via, self.fallback, self.feed) = (live, already, via, fallback, feed)
+    }
 }
 
 /// `tv --json handoff`: {"ok":true,"via":"app"} (switched to the Roku app) or
@@ -277,7 +305,11 @@ protocol Backend {
     /// midway leaves the TV in a half state.
     /// `airplay` (`tv b --airplay`): a Roku's AirPlay instead of its own app; pair_required
     /// while that isn't paired. A pure AirPlay TV casts either way.
-    func startBloomberg(tv: String, airplay: Bool, _ done: @escaping Done<Started>)
+    /// `feed` (`--feed full|plus`): nil asks for nothing (plus, as always); full implies
+    /// AirPlay (`b --feed full`), and a TV without AirPlay answers unsupported.
+    /// `restart` (`b --restart`): a Fire TV picked from the list starts for real even if
+    /// its recent session would answer "already" (one without ADB can't tell it stopped).
+    func startBloomberg(tv: String, airplay: Bool, feed: Feed?, restart: Bool, _ done: @escaping Done<Started>)
     /// A quick remote command: ["vol", "+1"], ["mute"], ["play"], ["home"], ["on"], ["off"].
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>)
     /// Volume (["vol", "±N"]) or ["mute"], answering with the level it left; nil when the
@@ -296,6 +328,10 @@ protocol Backend {
     func handoff(_ done: @escaping Done<HandoffReply>)
     /// The cached session, no TV I/O. Blocks; call it off the main thread.
     func cachedSession() -> SessionReply?
+    /// `app`'s icon from the Roku at `host` (ECP), answered on the main thread only with
+    /// a usable image. The only way the model reaches for an icon: a fixture never
+    /// does (renders and fixture runs keep the cached icon or the placeholder).
+    func fetchIcon(host: String, app: String, _ done: @escaping (NSImage) -> Void)
     /// The session checked against its TV.
     func session(_ done: @escaping Done<SessionReply>)
 }
@@ -314,8 +350,16 @@ final class CLIBackend: Backend {
     func session(_ done: @escaping Done<SessionReply>) { decode(["session"], timeout: 20, done) }
     /// In a session of its own: a restart of the app (build.py's kickstart takes the
     /// job's process group) never cuts the key sequence short.
-    func startBloomberg(tv: String, airplay: Bool, _ done: @escaping Done<Started>) {
-        decode(["--tv", tv, "b"] + (airplay ? ["--airplay"] : []), timeout: nil, detached: true, done)
+    func startBloomberg(tv: String, airplay: Bool, feed: Feed?, restart: Bool, _ done: @escaping Done<Started>) {
+        decode(CLIBackend.startArguments(tv: tv, airplay: airplay, feed: feed, restart: restart),
+               timeout: nil, detached: true, done)
+    }
+
+    /// `--tv X b [--airplay] [--feed full|plus] [--restart]`. Full needs no `--airplay`
+    /// (it implies it); plus over AirPlay is `--airplay --feed plus`.
+    static func startArguments(tv: String, airplay: Bool, feed: Feed?, restart: Bool = false) -> [String] {
+        ["--tv", tv, "b"] + (airplay && feed != .full ? ["--airplay"] : []) + (feed.map { ["--feed", $0.rawValue] } ?? [])
+            + (restart ? ["--restart"] : [])
     }
     func control(tv: String, _ command: [String], _ done: @escaping Done<Void>) {
         act(["--tv", tv] + command, timeout: 15, done)
@@ -353,6 +397,10 @@ final class CLIBackend: Backend {
     func audio(tv: TV, _ done: @escaping (Audio?) -> Void) {
         guard tv.isRoku, let host = tv.host else { return DispatchQueue.main.async { done(nil) } }
         ECP.audio(host: host) { audio in DispatchQueue.main.async { done(audio) } }
+    }
+
+    func fetchIcon(host: String, app: String, _ done: @escaping (NSImage) -> Void) {
+        Icons.fetch(host: host, app: app, done)
     }
 
     func cachedSession() -> SessionReply? {
@@ -571,22 +619,44 @@ final class FixtureBackend: Backend {
     /// An Apple TV's next PIN: its Companion pairing first, then its AirPlay.
     private func appleTVStep(_ tv: TV) -> String { tv.needsPairing ? "companion" : "airplay" }
 
-    /// The PIN is 1234 (each of an Apple TV's two); anything else is a bad PIN.
+    /// TVs whose AirPlay pairing helper is waiting for a PIN (`tv pair` started it).
+    private var helperWaiting = Set<String>()
+    /// When Bloomberg was last started on each Fire TV without ADB, and how long such a
+    /// start counts as the session still on (another `b` answers already).
+    private var startedAt: [String: Date] = [:]
+    var recentStart: TimeInterval = 15 * 60
+
+    /// The PIN is 1234 (each of an Apple TV's two); anything else is a bad PIN. Like the
+    /// CLI: a Fire TV checks each PIN on its own (a retype works), while AirPlay pairing
+    /// (an AirPlay TV, a Roku's AirPlay, an Apple TV) goes through a helper that a wrong
+    /// PIN ends, so the next PIN without a new `pair` answers pair_expired. An Apple TV's
+    /// new `pair` starts again from the step that missed.
     func pair(tv: String, pin: String?, _ done: @escaping Done<PairReply>) {
         FileHandle.standardError.write(Data("fixture: would pair \(tv)\(pin.map { " with PIN \($0)" } ?? "")\n".utf8))
         later(pin == nil ? 1.2 : 1, done) {
             let match = self.find(tv)
+            let helper = match.map { !$0.isFireTV } ?? false
             guard let pin else {
+                if helper { self.helperWaiting.insert(tv) }
                 return .success(PairReply(pinShown: true, step: match.flatMap { $0.isAppleTV ? self.appleTVStep($0) : nil }))
             }
+            if helper, !self.helperWaiting.contains(tv) {
+                return .failure(BackendError(message: "No AirPlay pairing in progress with \(match?.name ?? tv) (the PIN expired).",
+                                             code: "pair_expired"))
+            }
             guard pin == "1234" else {
+                self.helperWaiting.remove(tv)
                 return .failure(BackendError(message: "That PIN didn’t match the one on the TV.", code: "bad_pin"))
             }
+            self.helperWaiting.remove(tv)
             guard let match else { return .success(PairReply(paired: true)) }
             if match.isAppleTV {
                 if match.needsPairing {
                     self.paired.insert(tv)
-                    if match.airplay?.paired == false { return .success(PairReply(pinShown: true, paired: false, step: "airplay")) }
+                    if match.airplay?.paired == false {
+                        self.helperWaiting.insert(tv)  // The same helper goes on to the AirPlay PIN.
+                        return .success(PairReply(pinShown: true, paired: false, step: "airplay"))
+                    }
                 } else {
                     self.pairedAirPlay.insert(tv)
                 }
@@ -610,6 +680,10 @@ final class FixtureBackend: Backend {
         later(0.5, done) { .success(HandoffReply(via: "app")) }
     }
 
+    /// Never: a fixture's hosts may be real TVs on this network, and a render or a
+    /// fixture run must not touch the LAN. The cached icon (or the placeholder) stands.
+    func fetchIcon(host: String, app: String, _ done: @escaping (NSImage) -> Void) {}
+
     func cachedSession() -> SessionReply? {
         guard case .success(let reply) = load("session.json") as Result<SessionReply, BackendError> else { return nil }
         return SessionReply(network: reply.network, session: reply.status == "ended" ? nil : reply.session)
@@ -629,12 +703,29 @@ final class FixtureBackend: Backend {
     /// else pair_required); otherwise the TV's own app. A launch.json
     /// {"ok":true,"fallback":true} makes such an AirPlay start fall back to the app;
     /// {"ok":false,"error":…,"code":"app_missing"} fails every start with that message.
-    func startBloomberg(tv: String, airplay asked: Bool, _ done: @escaping Done<Started>) {
-        FileHandle.standardError.write(Data("fixture: would start Bloomberg TV Live on \(tv)\(asked ? " over AirPlay" : "")\n".utf8))
+    /// `feed` full casts over AirPlay (asked or not); a TV without AirPlay answers
+    /// unsupported. A fallback lands on the app, so on plus.
+    /// Like the CLI, a Fire TV without ADB started again within `recentStart` answers
+    /// already (no relaunch) unless `restart`.
+    func startBloomberg(tv: String, airplay: Bool, feed: Feed?, restart: Bool, _ done: @escaping Done<Started>) {
+        let full = feed == .full, asked = airplay || full
+        FileHandle.standardError.write(Data(("fixture: would start Bloomberg TV Live\(full ? " full screen" : "") on \(tv)"
+                                             + "\(asked ? " over AirPlay" : "")\(restart ? " (restart)" : "")\n").utf8))
         if unpaired(tv) { return later(0.5, done) { .failure(self.pairRequired(tv)) } }
         let match = find(tv)
+        if let match, match.isFireTV, match.adb != true {
+            if !restart, let last = startedAt[tv], Date().timeIntervalSince(last) < recentStart {
+                return later(0.3, done) { .success(Started(live: nil, already: true, feed: Feed.plus.rawValue)) }
+            }
+            startedAt[tv] = Date()  // A real start (the first, or forced).
+        }
         let verifiable = match.map { $0.isRoku || $0.isAppleTV || $0.adb == true } ?? true
         let twoWays = match.map { $0.isRoku || $0.isAppleTV } ?? false
+        if full, let match, !match.takesFullScreen {
+            return later(0.3, done) {
+                .failure(BackendError(message: "Full screen needs AirPlay, and \(match.name) doesn’t take it.", code: "unsupported"))
+            }
+        }
         if asked, let match, twoWays {
             guard match.airplay != nil else {
                 return later(0.3, done) { .failure(BackendError(message: "\(match.name) doesn’t take AirPlay.")) }
@@ -645,11 +736,12 @@ final class FixtureBackend: Backend {
                 }
             }
         }
-        let airplay = match.map { $0.isAirPlay || (twoWays && asked) } ?? false
+        let cast = match.map { $0.isAirPlay || (twoWays && asked) } ?? false
         later(4, done) {
             self.fakeAction().map { fallback in
-                if airplay, fallback, twoWays { return Started(live: true, via: "app", fallback: true) }
-                return Started(live: verifiable ? true : nil, via: match?.isFireTV == true ? nil : airplay ? "airplay" : "app")
+                if cast, fallback, twoWays { return Started(live: true, via: "app", fallback: true, feed: Feed.plus.rawValue) }
+                return Started(live: verifiable ? true : nil, via: match?.isFireTV == true ? nil : cast ? "airplay" : "app",
+                               feed: (full ? Feed.full : .plus).rawValue)
             }
         }
     }

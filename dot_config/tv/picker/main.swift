@@ -17,12 +17,13 @@
 //                         S: ready (default), loading, empty, error, app-missing, armed,
 //                         starting, installing, started, fallback, ack, volume,
 //                         volume-moving, muted, group, expanded, hidden, hidden-open,
-//                         pairing[-typing|-bad|
-//                         -asking|-failed|-checking|-airplay|-second], cached and
+//                         pairing[-typing|-bad|-renewing|
+//                         -asking|-failed|-checking|-airplay|-second|-second-bad], cached and
 //                         switched (with --session).
 //                         NAME: <DIR>/session-NAME.json (playing, paused, ended,
 //                         unreachable, unverified; fixtures/airplay: airplay,
-//                         airplay-tv, app; fixtures/appletv-paired: app, airplay)
+//                         airplay-tv, app, plus, full, airplay-tv-full;
+//                         fixtures/appletv-paired: app, airplay, full)
 //
 // Tracing (show/hide/signals, and whether the window really got the keys) goes to
 // ~/.local/state/tv/picker.log when TV_PICKER_TRACE=1 is set or the file

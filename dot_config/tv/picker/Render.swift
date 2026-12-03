@@ -34,6 +34,7 @@ func renderCard(to out: String) -> Never {
             // The next check finds the cast became the Roku app (a fallback or handoff).
             var now = live
             now.session?.via = "app"
+            now.session?.feed = Feed.plus.rawValue  // The app shows BTV+ only.
             model.apply(now)
         }
     } else {
@@ -94,6 +95,7 @@ func renderCard(to out: String) -> Never {
         model.activity = .idle
         model.nowPlaying = NowPlaying(session: model.nowPlaying!.session, status: "playing", live: true, switchedToApp: true)
         model.nowPlaying?.session.via = "app"
+        model.nowPlaying?.session.feed = Feed.plus.rawValue
         model.ack = "Bloomberg TV is on, on the Roku app"
     case "ack":
         model.ack = "Volume up"
@@ -126,8 +128,8 @@ func renderCard(to out: String) -> Never {
             model.tvIndex = first
             model.groupSelected = false
         }
-    case "pairing", "pairing-typing", "pairing-bad", "pairing-asking", "pairing-failed", "pairing-checking",
-         "pairing-airplay", "pairing-second":
+    case "pairing", "pairing-typing", "pairing-bad", "pairing-renewing", "pairing-asking", "pairing-failed",
+         "pairing-checking", "pairing-airplay", "pairing-second", "pairing-second-bad":
         // pairing-airplay: a Roku's AirPlay (A), the highlighted one if it can, else the first.
         let roku = state == "pairing-airplay"
         let index = roku ? (model.tv?.airplayToPair == true ? model.tvIndex : model.tvs.firstIndex { $0.airplayToPair })
@@ -139,13 +141,24 @@ func renderCard(to out: String) -> Never {
         pairing.phase = .ready
         if target.isAppleTV { pairing.stage = target.needsPairing ? "companion" : "airplay" }
         switch state {
-        case "pairing-second":
+        case "pairing-second", "pairing-second-bad":
             // An Apple TV took its first PIN; the second (its AirPlay) is on screen.
-            guard target.isAppleTV else { fail("--state pairing-second needs an Apple TV to pair") }
+            guard target.isAppleTV else { fail("--state \(state) needs an Apple TV to pair") }
             pairing.stage = "airplay"
             pairing.second = true
+            // -bad: the second PIN missed; a new AirPlay PIN is on the TV.
+            if state == "pairing-second-bad" { pairing.renewed = true; pairing.misses = 1 }
         case "pairing-typing": pairing.pin = "12"
-        case "pairing-bad": pairing.wrong = true; pairing.misses = 1
+        case "pairing-bad":
+            // A Fire TV takes a retype; over AirPlay (and an Apple TV) a new PIN is up.
+            pairing.misses = 1
+            if pairing.missEndsAttempt { pairing.renewed = true } else { pairing.wrong = true }
+        case "pairing-renewing":
+            // A wrong PIN over AirPlay; the new one is still being asked for.
+            guard pairing.missEndsAttempt else { fail("--state pairing-renewing needs an AirPlay or Apple TV pairing") }
+            pairing.misses = 1
+            pairing.renewed = true
+            pairing.phase = .asking
         case "pairing-asking": pairing.phase = .asking
         case "pairing-checking": pairing.pin = "1234"; pairing.phase = .checking
         case "pairing-failed": pairing.phase = .failed("\(target.name) didn’t answer. Is it on, and on this Wi-Fi?")

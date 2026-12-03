@@ -19,14 +19,17 @@
       start of each step. A follow-up step that can't begin (an Apple TV that won't pair
       AirPlay) still ends "paired", with "airplay_error". begin and finish must happen in one
       process: the PIN belongs to the live pairing session.
-  airplay.py [--dir D] cast HOST KEY URL [--tv ID] [--serial S] [--stop-file F] [--tv-cmd JSON]
-                            [--appletv]
+  airplay.py [--dir D] cast HOST KEY URL [--tv ID] [--feed plus|full] [--serial S] [--stop-file F]
+                            [--tv-cmd JSON] [--appletv]
       The cast daemon, spawned detached by `tv b`: hands URL to the receiver and holds the
       session (closing the connection stops playback). State in D/KEY.cast.json:
-      {"pid", "tv", "key", "host", "started", "state": "starting" | "playing" | "paused" |
-      "ended" | "failed", "error"?, "code"?, "fallback"?}. Keeps the Mac from idle-sleeping
-      while alive (caffeinate -i -w <pid>). --appletv: the receiver is an Apple TV (prefer
-      video v1 /play, then v2; the fallback checks it over Companion instead of Roku ECP).
+      {"pid", "tv", "key", "host", "started", "url", "feed"?, "state": "starting" |
+      "playing" | "paused" | "ended" | "failed", "error"?, "code"?, "fallback"?}: url and
+      feed (tv's name for that URL: "plus" BTV+, "full" full screen) let tv tell which feed
+      a running cast plays, so a start of the other feed replaces it. Keeps the Mac from
+      idle-sleeping while alive (caffeinate -i -w <pid>). --appletv: the receiver is an
+      Apple TV (prefer video v1 /play, then v2; the fallback checks it over Companion
+      instead of Roku ECP). The fallback (an app) is always BTV+, whatever the feed.
   airplay.py [--dir D] atv HOST KEY [--label NAME] status | keys NAME... | bloomberg [...]
       One Apple TV command over Companion (+ the AirPlay-tunnelled MRP channel for "what is
       playing", when D/KEY.cred exists): connect (D/KEY.companion.cred), act, print one JSON
@@ -1023,7 +1026,9 @@ class Cast:
             self.state = state
         self.extra.update(extra)
         data = {"pid": os.getpid(), "tv": self.args.tv, "key": self.key, "host": self.host,
-                "started": int(self.started), "state": self.state}
+                "started": int(self.started), "url": self.args.url, "state": self.state}
+        if getattr(self.args, "feed", None):
+            data["feed"] = self.args.feed
         if self.error:
             data["error"] = self.error
         if self.code:
@@ -1461,6 +1466,8 @@ def main(argv=None):
     p.add_argument("key")
     p.add_argument("url")
     p.add_argument("--tv", default=None, help="tv's id for this TV (written to cast.json)")
+    p.add_argument("--feed", default=None, choices=("plus", "full"),
+                   help="tv's name for URL's feed (written to cast.json with the url)")
     p.add_argument("--serial", default=None, help="Roku serial: enables the app fallback")
     p.add_argument("--stop-file", default=None, help="`tv off` touches it: no fallback after")
     p.add_argument("--tv-cmd", default=None, help="JSON argv prefix that runs tv (for the fallback)")

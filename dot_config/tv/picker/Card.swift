@@ -9,11 +9,12 @@ import SwiftUI
 enum Metrics {
     static let width: CGFloat = 420
     static func height(_ step: Step) -> CGFloat {
-        // TVs and Now playing leave room for a hint bar wrapped onto two rows (+22).
+        // TVs leave room for a hint bar wrapped onto two rows (+22); Now playing for three
+        // (+44): a Roku that takes AirPlay has 9 hints there (A and V both).
         switch step {
         case .tvs: 510
         case .pairing: 372
-        case .playing: 404
+        case .playing: 426
         }
     }
     static func size(_ step: Step) -> NSSize { NSSize(width: width, height: height(step)) }
@@ -453,7 +454,7 @@ struct PairingView: View {
                          wrong: pairing.wrong, misses: pairing.misses)
                     .opacity(pairing.phase == .checking ? 0.6 : 1)
                 status.frame(minHeight: 32)
-                Button(action: model.requestPIN) {
+                Button(action: { model.requestPIN() }) {
                     Label("Show PIN again", systemImage: "arrow.clockwise").font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.bordered).controlSize(.regular).buttonBorderShape(.capsule)
@@ -471,6 +472,9 @@ struct PairingView: View {
     @ViewBuilder
     private var status: some View {
         switch pairing.phase {
+        case .asking where pairing.renewed:
+            // A wrong PIN over AirPlay ends that attempt: a new PIN is on its way.
+            note(spinner: true, "Wrong code. Asking the TV for a new one…", Color.live)
         case .asking:
             note(spinner: true, "Asking the TV to show a PIN…", .secondary)
         case .checking:
@@ -480,6 +484,8 @@ struct PairingView: View {
         case .ready:
             if pairing.wrong {
                 note(symbol: "xmark.circle.fill", "That PIN didn’t match. Try again, or show a new one.", Color.live)
+            } else if pairing.renewed {
+                note(symbol: "xmark.circle.fill", pairing.typeHint, Color.live)
             } else {
                 note(symbol: pairing.second ? "airplayvideo" : "keyboard", pairing.typeHint,
                      pairing.second ? AnyShapeStyle(Color.accent) : AnyShapeStyle(.secondary))
@@ -596,9 +602,11 @@ struct RemoteButton: View {
 }
 
 /// Now playing on a Roku or Apple TV that takes AirPlay: the other source, quietly ("Use
-/// AirPlay" / "Use Roku app" / "Use Bloomberg app", A).
+/// AirPlay" / "Use Roku app" / "Use Bloomberg app", A). Also the feed switch ("Full
+/// screen" / "BTV+", V), drawn the same way with its own tip.
 struct SourceSwitch: View {
     let label: String
+    var tip: String? = nil
     let action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -610,8 +618,8 @@ struct SourceSwitch: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help(label == "Use AirPlay" ? "Play over AirPlay instead of the app (A)"
-              : "Play on the \(label.dropFirst(4)) instead of AirPlay (A)")
+        .help(tip ?? (label == "Use AirPlay" ? "Play over AirPlay instead of the app (A)"
+              : "Play on the \(label.dropFirst(4)) instead of AirPlay (A)"))
         .accessibilityLabel(label)
     }
 }
@@ -709,11 +717,16 @@ struct NowPlayingCard: View {
                         .compactMap { $0 }.joined(separator: " · "))
                         .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    if via != nil || model.sourceSwitch != nil {
-                        // The switch beside the via line, or under it when both don't fit.
+                    if via != nil || model.sourceSwitch != nil || model.feedSwitch != nil {
+                        // The switches beside the via line, or under it when they don't fit
+                        // (each on its own line as a last resort).
                         ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 7) { viaLine; sourceSwitch }
-                            VStack(alignment: .leading, spacing: 5) { viaLine; sourceSwitch }
+                            HStack(spacing: 7) { viaLine; sourceSwitch; feedSwitch }
+                            VStack(alignment: .leading, spacing: 5) {
+                                viaLine
+                                HStack(spacing: 6) { sourceSwitch; feedSwitch }
+                            }
+                            VStack(alignment: .leading, spacing: 5) { viaLine; sourceSwitch; feedSwitch }
                         }
                     }
                     if nowPlaying.unverified {
@@ -785,6 +798,17 @@ struct NowPlayingCard: View {
         if let label = model.sourceSwitch { SourceSwitch(label: label, action: model.switchSource) }
     }
 
+    /// BTV+ ↔ full screen (V), beside the source switch.
+    @ViewBuilder
+    private var feedSwitch: some View {
+        if let label = model.feedSwitch {
+            SourceSwitch(label: label,
+                         tip: nowPlaying.session.shownFeed == .full ? "Back to BTV+, still over AirPlay (V)"
+                             : "The full-screen channel instead of BTV+, over AirPlay (V)",
+                         action: model.switchFeed)
+        }
+    }
+
     /// Why "Started" and not "Playing", by kind: a Fire TV without ADB can't say; an
     /// AirPlay TV can't either; a Roku is between a cast and its app (an AirPlay fallback
     /// opening the Roku app).
@@ -807,14 +831,16 @@ struct NowPlayingCard: View {
         (model.tvs.first { $0.id == nowPlaying.session.tv }?.isAppleTV ?? nowPlaying.session.onAppleTV) ? "Bloomberg app" : "Roku app"
     }
 
-    /// How it reached the TV: "via AirPlay", "via Roku app", or "Switched to Roku app"
-    /// once the app took over from a cast. Nothing while starting or when not known.
+    /// Which feed, and how it reached the TV: "Full screen via AirPlay", "BTV+ via AirPlay",
+    /// "BTV+ via Roku app", or "Switched to Roku app" once the app took over from a cast
+    /// (the app is BTV+). Nothing while starting or when not known.
     private var via: (symbol: String, text: String, switched: Bool)? {
         guard !nowPlaying.starting else { return nil }
         if nowPlaying.switchedToApp { return ("arrow.triangle.swap", "Switched to \(appName)", true) }
+        let feed = nowPlaying.session.shownFeed.label
         switch nowPlaying.session.via {
-        case "airplay"?: return ("airplayvideo", "via AirPlay", false)
-        case "app"? where model.tv?.isFireTV != true: return ("play.rectangle.fill", "via \(appName)", false)
+        case "airplay"?: return ("airplayvideo", "\(feed) via AirPlay", false)
+        case "app"? where model.tv?.isFireTV != true: return ("play.rectangle.fill", "\(feed) via \(appName)", false)
         default: return nil
         }
     }
