@@ -162,11 +162,11 @@ sidebar notices only at its 5 s fallback), else full. The window option `@sideba
 compact → rail → full and pins it, dropping the pin when the step lands
 back on what auto would pick (it pins even with no sidebar open: the pin
 shows at the next ⌘B). agent-ui sets the strip's user var
-`agent_strip_mode` (a window hop settles 600 ms first, so a burst of hops
-resizes once; ⌘⇧B and a PDF opening or closing in the same window apply at
-once), and wezterm.lua's `user-var-changed` handler resizes the split
-(assuming the strip is the tab's top-level split beside the tmux pane, as
-⌘B makes it). `~/.local/state/agent-ui-strip-cols` only ever holds a FULL
+`agent_strip_mode` (every change applies at once, with no settle: a window
+hop, ⌘⇧B, a PDF opening or closing), and wezterm.lua's `user-var-changed` handler resizes the split
+(in-process `AdjustPaneSize` when the strip's tab is the one on screen,
+else `wezterm cli adjust-pane-size`; both assume the strip is the tab's
+top-level split beside the tmux pane, as ⌘B makes it). `~/.local/state/agent-ui-strip-cols` only ever holds a FULL
 width, written at ⌘B's close. A window's pin: `tmux show -wv -t <window> @sidebar_mode_pin`
 (empty = auto); don't set it for Mack unless asked.
 

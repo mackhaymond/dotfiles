@@ -15,17 +15,19 @@
 //!   inheritance (`#{@sidebar_mode_pin}` in the client's context), so a
 //!   global or session value would pin every window without a pin of its
 //!   own, and `auto` (which unsets the window's) could never drop it.
-//!   ⌘⇧B within [`MODE_SETTLE`] of a hop cycles from the NEW window's mode
-//!   (what it will show), not the one still on screen: accepted.
 //! - **Width.** The sidebar does not resize itself: it tells WezTerm the mode
 //!   it wants (OSC 1337 SetUserVar `agent_strip_mode`, [`crate::wezterm`]),
 //!   and wezterm.lua's user-var-changed handler resizes its split. Every
-//!   width change resizes the whole tmux client (nvim reflows, pdfpane
-//!   re-renders its page), so a burst of window hops is one resize at the
-//!   end, never one per hop ([`Follow`]).
+//!   change applies AT ONCE, on the first read that sees it: a window hop,
+//!   ⌘⇧B, a PDF opening or closing. No settle: a fast burst of hops may
+//!   resize at each one (accepted: the switch must be instant). A read that
+//!   wants the mode already shown changes nothing.
 //! - **Read.** The snapshot's client row carries the client's current
 //!   window's pin and wide flag ([`crate::tmux::Status::mode_pin`],
-//!   [`crate::tmux::Status::wide`]): no extra tmux call per refresh.
+//!   [`crate::tmux::Status::wide`]): no extra tmux call per refresh. A
+//!   focus notice is answered first by [`probe`]'s one `display-message`
+//!   (the same fields as [`read_command`]), before the notice's debounced
+//!   refresh, so the switch never waits for the debounce or the snapshot.
 //!
 //! ```text
 //! agent-ui sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]
@@ -46,11 +48,6 @@ use std::time::{Duration, Instant};
 
 /// The window option that pins a window's mode.
 pub const PIN_OPTION: &str = "@sidebar_mode_pin";
-
-/// How long the client must stay on one window before a mode change that
-/// the hop brought is applied: a burst of ⌥W hops is at most ONE resize,
-/// at its end.
-pub const MODE_SETTLE: Duration = Duration::from_millis(600);
 
 /// One width mode, widest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -114,75 +111,6 @@ pub fn cycle_pin(pin: Option<Mode>, wide: bool) -> Option<Mode> {
     (next != auto(wide)).then_some(next)
 }
 
-/// The client's window as the last refresh saw it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Seen {
-    window: String,
-    /// When the client was first seen on it (since this stay began).
-    since: Instant,
-    /// What it wants ([`resolve`]) as of the last refresh.
-    want: Mode,
-}
-
-/// The sidebar's mode, following its client: which mode to show, and WHEN
-/// to switch ([`Follow::see`] after each refresh, [`Follow::tick`] when
-/// [`Follow::due`] comes). Pure: every instant is handed in.
-///
-/// - The first refresh applies at once.
-/// - A hop (the client's window changed): nothing until the client has
-///   stayed on one window [`MODE_SETTLE`]; then that window's mode, if it
-///   still differs from the one shown. Hops back to where it started cost
-///   nothing at all.
-/// - Same window, its pin or wideness changed (⌘⇧B, a PDF opened or
-///   closed): at once, settled or not.
-#[derive(Debug, Clone, Default)]
-pub struct Follow {
-    /// The mode applied last (None before the first refresh).
-    shown: Option<Mode>,
-    seen: Option<Seen>,
-}
-
-impl Follow {
-    /// The mode applied last, if any.
-    pub fn shown(&self) -> Option<Mode> {
-        self.shown
-    }
-
-    /// A refresh saw the client on `window`, which wants `want`, at `now`
-    /// → the mode to apply now, if any (never the one already shown).
-    pub fn see(&mut self, window: &str, want: Mode, now: Instant) -> Option<Mode> {
-        let prev = self.seen.take();
-        let (since, now_ok) = match &prev {
-            // The first refresh: at once.
-            _ if self.shown.is_none() => (now, true),
-            // The same stay: settled, or its own pin / wideness moved.
-            Some(p) if p.window == window => (p.since, p.want != want || now >= p.since + MODE_SETTLE),
-            // A hop: the stay starts over.
-            _ => (now, false),
-        };
-        self.seen = Some(Seen { window: window.to_string(), since, want });
-        (now_ok && self.shown != Some(want)).then(|| self.apply(want))
-    }
-
-    /// When a settling stay comes due (the loop wakes then): only while the
-    /// window seen wants another mode than the one shown.
-    pub fn due(&self) -> Option<Instant> {
-        let s = self.seen.as_ref().filter(|s| self.shown.is_some() && self.shown != Some(s.want))?;
-        Some(s.since + MODE_SETTLE)
-    }
-
-    /// The loop woke at `now` (any reason): a stay that has settled since
-    /// the last refresh → its mode, to apply now.
-    pub fn tick(&mut self, now: Instant) -> Option<Mode> {
-        let want = self.seen.as_ref().map(|s| s.want)?;
-        (self.due().is_some_and(|d| now >= d)).then(|| self.apply(want))
-    }
-
-    fn apply(&mut self, m: Mode) -> Mode {
-        self.shown = Some(m);
-        m
-    }
-}
 
 /// What `agent-ui sidebar-mode` was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +175,15 @@ pub fn parse_read(out: &str) -> Option<Read> {
     let mut p = line.split(US);
     let (win, pin, tty, wide) = (p.next()?, p.next()?, p.next().unwrap_or(""), p.next().unwrap_or(""));
     win.starts_with('@').then(|| Read { window: win.into(), pin: Mode::parse(pin), tty: tty.into(), wide: wide.contains('1') })
+}
+
+/// The live sidebar's quick read on a focus notice: [`read_command`]`(Some(client))`'s
+/// output → the mode the client's window shows ([`resolve`]). None unless
+/// tmux answered for that very client (it answers a `-c` naming no client
+/// for its best one) with a window id.
+pub fn probe(out: &str, client: &str) -> Option<Mode> {
+    let r = parse_read(out)?;
+    (r.tty == client).then(|| resolve(r.pin, r.wide))
 }
 
 /// Set (`-wq`) or drop (`-wqu`) window `win`'s pin.
@@ -392,83 +329,6 @@ mod tests {
         assert_eq!(cycle_pin(Some(Mode::Full), true), None);
     }
 
-    fn ms(t0: Instant, n: u64) -> Instant {
-        t0 + Duration::from_millis(n)
-    }
-
-    /// The first refresh applies at once; a refresh that changes nothing
-    /// applies nothing and sets no deadline.
-    #[test]
-    fn the_first_refresh_applies_at_once() {
-        let t0 = Instant::now();
-        let mut f = Follow::default();
-        assert_eq!((f.shown(), f.due()), (None, None));
-        assert_eq!(f.see("@1", Mode::Compact, t0), Some(Mode::Compact));
-        assert_eq!((f.shown(), f.due()), (Some(Mode::Compact), None));
-        assert_eq!(f.see("@1", Mode::Compact, ms(t0, 10)), None);
-        assert_eq!(f.tick(ms(t0, 5000)), None);
-    }
-
-    /// A burst of hops is ONE switch, MODE_SETTLE after the last hop, and
-    /// only to the window it ends on; a refresh mid-stay never cuts it short.
-    #[test]
-    fn a_burst_of_hops_is_one_switch_at_its_end() {
-        let t0 = Instant::now();
-        let mut f = Follow::default();
-        f.see("@1", Mode::Full, t0);
-        // @2 (a PDF), @3 (rail pin), @4 (a PDF), 200 ms apart.
-        assert_eq!(f.see("@2", Mode::Compact, ms(t0, 1000)), None);
-        assert_eq!(f.due(), Some(ms(t0, 1600)));
-        assert_eq!(f.see("@3", Mode::Rail, ms(t0, 1200)), None);
-        assert_eq!(f.see("@4", Mode::Compact, ms(t0, 1400)), None);
-        // The old deadline passes: nothing (the stay on @4 began at 1400).
-        assert_eq!(f.tick(ms(t0, 1600)), None);
-        assert_eq!(f.due(), Some(ms(t0, 2000)));
-        // Another refresh on @4 mid-stay (an agent's state moved): still waiting.
-        assert_eq!(f.see("@4", Mode::Compact, ms(t0, 1800)), None);
-        assert_eq!(f.tick(ms(t0, 1999)), None);
-        assert_eq!(f.tick(ms(t0, 2000)), Some(Mode::Compact));
-        assert_eq!((f.shown(), f.due()), (Some(Mode::Compact), None));
-        assert_eq!(f.tick(ms(t0, 3000)), None);
-        // A refresh after the deadline, before any tick, applies too.
-        assert_eq!(f.see("@1", Mode::Full, ms(t0, 4000)), None);
-        assert_eq!(f.see("@1", Mode::Full, ms(t0, 4600)), Some(Mode::Full));
-    }
-
-    /// Hops that end where the mode already is cost nothing: no deadline,
-    /// no switch.
-    #[test]
-    fn hops_back_to_the_same_mode_never_switch() {
-        let t0 = Instant::now();
-        let mut f = Follow::default();
-        f.see("@1", Mode::Full, t0);
-        assert_eq!(f.see("@2", Mode::Compact, ms(t0, 100)), None);
-        assert!(f.due().is_some());
-        assert_eq!(f.see("@5", Mode::Full, ms(t0, 200)), None);
-        assert_eq!(f.due(), None);
-        assert_eq!(f.tick(ms(t0, 10_000)), None);
-        assert_eq!(f.shown(), Some(Mode::Full));
-    }
-
-    /// Same window, its pin or wideness changed (⌘⇧B, a PDF opened):
-    /// at once, even mid-settle.
-    #[test]
-    fn a_change_on_the_same_window_applies_at_once() {
-        let t0 = Instant::now();
-        let mut f = Follow::default();
-        f.see("@1", Mode::Full, t0);
-        assert_eq!(f.see("@1", Mode::Compact, ms(t0, 5000)), Some(Mode::Compact));
-        assert_eq!(f.see("@1", Mode::Rail, ms(t0, 5100)), Some(Mode::Rail));
-        // A hop, then ⌘⇧B on the new window 100 ms later: at once.
-        assert_eq!(f.see("@2", Mode::Full, ms(t0, 6000)), None);
-        assert_eq!(f.see("@2", Mode::Compact, ms(t0, 6100)), Some(Mode::Compact));
-        assert_eq!(f.due(), None);
-        // A hop, then a change on that window back to what is shown: nothing.
-        assert_eq!(f.see("@3", Mode::Full, ms(t0, 7000)), None);
-        assert_eq!(f.see("@3", Mode::Compact, ms(t0, 7100)), None);
-        assert_eq!(f.due(), None);
-    }
-
     #[test]
     fn asks_and_their_pins() {
         assert_eq!(["cycle", "auto", "full", "compact", "rail"].map(Ask::parse),
@@ -525,5 +385,17 @@ mod tests {
         assert_eq!((parse_read(""), parse_read("\x1f\x1f\x1f")), (None, None));
         assert_eq!(pin_command("@4", Some(Mode::Rail)), ["set-option", "-wq", "-t", "@4", PIN_OPTION, "rail"]);
         assert_eq!(pin_command("@4", None), ["set-option", "-wqu", "-t", "@4", PIN_OPTION]);
+    }
+
+    /// A focus notice's quick read: the mode the client's window shows, and
+    /// only when tmux answered for that client.
+    #[test]
+    fn the_probe_reads_the_clients_mode() {
+        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f1\n", "/dev/t"), Some(Mode::Compact));
+        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f\n", "/dev/t"), Some(Mode::Full));
+        assert_eq!(probe("@4\x1frail\x1f/dev/t\x1f1\n", "/dev/t"), Some(Mode::Rail));
+        // Another client answered (ours is gone): nothing.
+        assert_eq!(probe("@4\x1f\x1f/dev/other\x1f1\n", "/dev/t"), None);
+        assert_eq!((probe("", "/dev/t"), probe("no server\n", "/dev/t")), (None, None));
     }
 }

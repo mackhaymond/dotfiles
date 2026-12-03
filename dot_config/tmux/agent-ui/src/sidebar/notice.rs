@@ -15,11 +15,15 @@
 //! `$AGENT_STATE_NOTICE` / `$AGENT_FOCUS_NOTICE` rename them (the scripts
 //! honour the first one too), so tests never wake the real listeners.
 //!
-//! `notify_register_file_descriptor` hands back ONE fd for both names
-//! (`NOTIFY_REUSE`); each post writes a 4-byte token to it. The fd is just
-//! another entry in the loop's poll(2): no thread, no timer, nothing runs
-//! while nothing is posted. Off macOS, or if registering fails, there is no
-//! fd and the sidebar polls as before.
+//! `notify_register_file_descriptor` hands back an fd per [`Notices`] (the
+//! names given to one `register` share it, `NOTIFY_REUSE`); each post
+//! writes a 4-byte token to it. The live sidebar registers each name on a
+//! fd of its own (a token says nothing of its name, and a focus notice
+//! also probes the width mode at once, `App::probe_mode` in
+//! [`crate::sidebar`]). Each fd is just another entry in the loop's
+//! poll(2): no thread, no timer, nothing runs while nothing is posted. Off
+//! macOS, or if registering fails, there is no fd and the sidebar polls as
+//! before.
 
 use std::os::fd::RawFd;
 use std::time::Duration;

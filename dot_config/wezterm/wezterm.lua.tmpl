@@ -307,10 +307,10 @@ end)
 -- current tmux window (compact beside a pane with @pdfpane or
 -- @sidebar_compact; @sidebar_mode_pin overrides; ⌘⇧B cycles and pins) and
 -- tells WezTerm by setting the user var agent_strip_mode (OSC 1337
--- SetUserVar, full|compact|rail) from inside the strip. A window HOP is
--- settled first (600 ms: a burst of hops is one change); ⌘⇧B, and a PDF
--- opening or closing in the same window, apply at once. docs/agent-roster.md
--- "WezTerm strip".
+-- SetUserVar, full|compact|rail) from inside the strip. Every change
+-- applies at once, with no settle: a window hop, ⌘⇧B, a PDF opening or
+-- closing (a fast burst of hops may resize at each one).
+-- docs/agent-roster.md "WezTerm strip".
 --
 -- Leaving full keeps that strip's full width in wezterm.GLOBAL (per pane,
 -- STRIP_STATE), and back to full is that width (else strip_cols()). The
@@ -319,24 +319,31 @@ end)
 -- on the strip for a moment. Staying in full never resizes, so a dragged
 -- full strip keeps its drag.
 --
--- Fast changes: the resize runs in the background, so the next change can
--- arrive before it has landed and get_dimensions() still shows the old
+-- Fast changes: the resize may land after the handler returns (always on
+-- the CLI path below), so the next change can arrive before it has landed
+-- and get_dimensions() still shows the old
 -- width (two quick ⌘⇧B: both read 34, and 34 - 20 - 30 squeezes the strip to
 -- nothing). So each strip remembers the width it last COMMANDED and when;
 -- within STRIP_SETTLE_S seconds of that, the delta is taken from it, not
 -- from the live width. After that the live width counts, so a drag made
 -- meanwhile is respected.
 --
--- The resize is `wezterm cli adjust-pane-size --pane-id`, not
--- window:perform_action(AdjustPaneSize). Both end in the mux's
+-- The resize: when the strip's tab is the active tab of the GUI window the
+-- handler is given (the usual case: the hop happened on screen),
+-- window:perform_action(AdjustPaneSize { dir, n }), in this process, with
+-- no process spawn and no mux socket round trip. Otherwise (a strip in a
+-- background tab, no window, or perform_action failing) `wezterm cli
+-- adjust-pane-size --pane-id` in the background. Both end in the mux's
 -- tab:adjust_pane_size (mux/src/tab.rs), which moves the divider of the
 -- nearest split above the TAB's ACTIVE pane, Right/Down growing the FIRST
--- (left/top) child by the amount. The CLI resolves that tab from --pane-id
--- (wezterm-mux-server-impl sessionhandler.rs), so a strip in a background tab
--- resizes its own tab; perform_action would act on the GUI window's active
--- tab instead. ASSUMED: the strip is the tab's top-level side-by-side split
--- beside the tmux pane (CMD+B makes it so, top_level = true), so that divider
--- is the one between them, whichever of the two is active. A hand-made
+-- (left/top) child by the amount. The action acts on the GUI window's
+-- active tab (termwindow perform_key_assignment), hence the check; the CLI
+-- resolves the tab from --pane-id (wezterm-mux-server-impl
+-- sessionhandler.rs), so a strip in a background tab resizes its own tab.
+-- Same tab, same divider, same direction either way. ASSUMED: the strip is
+-- the tab's top-level side-by-side split beside the tmux pane (CMD+B makes
+-- it so, top_level = true), so that divider is the one between them,
+-- whichever of the two is active. A hand-made
 -- WezTerm split beside the tmux pane would get its divider moved instead.
 -- A strip on the right is the SECOND child: growing it is "Left", shrinking
 -- it "Right"; on the left it is the first child and both flip. The side is
@@ -371,6 +378,16 @@ local function strip_layout(strip)
         side = (mine > other) and "Right" or "Left"
     end
     return side, zoomed
+end
+
+-- Whether the strip's tab is the active tab of the GUI `window` (so
+-- AdjustPaneSize, which acts on that tab, would move the strip's own
+-- divider). False whenever it can't be told: no window, no tab.
+local function strip_tab_active(window, strip)
+    local ok, yes = pcall(function()
+        return window:active_tab():tab_id() == strip:tab():tab_id()
+    end)
+    return ok and yes == true
 end
 
 wezterm.on("user-var-changed", function(window, pane, name, value)
@@ -430,10 +447,36 @@ wezterm.on("user-var-changed", function(window, pane, name, value)
     end
     G[k("target")] = target
     G[k("at")] = os.time()
+    local amount = math.floor(math.abs(delta))   -- an integer, for both paths
+    -- The strip's tab is the one on screen: resize in this process, now.
+    -- perform_action returns once the GUI has run the action, and the mux
+    -- resizes synchronously, so the live width shows whether it happened.
+    -- While the tab has an overlay (launcher, debug overlay, PaneSelect,
+    -- InputSelector, PromptInputLine, a close confirmation) the GUI drops
+    -- AdjustPaneSize and still returns Ok: a width that did not move at all
+    -- falls through to the CLI, which resizes by pane id. (Moved at all,
+    -- not "moved toward the target": with an earlier CLI resize still in
+    -- flight the delta comes from the commanded width, so a resize that
+    -- did land can move the live width away from the target for a moment.)
+    if strip_tab_active(window, pane) then
+        local function live()
+            local ok, dims = pcall(function() return pane:get_dimensions() end)
+            return ok and dims and dims.cols or nil
+        end
+        local before = live()
+        local ok = pcall(function()
+            window:perform_action(wezterm.action.AdjustPaneSize { dir, amount }, pane)
+        end)
+        local after = ok and live()
+        -- Unreadable widths: trust the action (a second resize would overshoot).
+        if ok and (type(before) ~= "number" or type(after) ~= "number" or after ~= before) then
+            return
+        end
+    end
     wezterm.background_child_process {
         wezterm.executable_dir .. "/wezterm", "cli", "adjust-pane-size",
         "--pane-id", tostring(pane:pane_id()),
-        "--amount", tostring(math.abs(delta)), dir,
+        "--amount", tostring(amount), dir,
     }
 end)
 

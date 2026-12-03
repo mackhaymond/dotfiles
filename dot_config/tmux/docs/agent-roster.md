@@ -862,26 +862,39 @@ described in the rest of this section; it was not changed.**
   pinned; a step that lands on what auto would pick drops the pin instead,
   so the window follows its panes again. Without agent-ui, ⌘⇧B only says so.
   **The resize**: agent-ui sets the user var `agent_strip_mode` (OSC 1337
-  SetUserVar, `full|compact|rail`) from inside the strip. A window HOP is
-  settled first (600 ms, so a burst of hops resizes once); ⌘⇧B, and a PDF
-  opening or closing in the same window, apply at once. wezterm.lua's
-  `user-var-changed` handler sizes that pane: compact / rail to their
-  constant, full to the width that strip had when it left full (else the
-  remembered one), by `wezterm cli adjust-pane-size --pane-id <strip>
-  --amount <|delta|> <dir>` in the background. The CLI and not
-  `AdjustPaneSize`: both move the divider of the split above the TAB's
-  active pane, Right growing the first (left) child, but the CLI finds the
-  tab from `--pane-id`, so a strip in a background tab resizes its own tab;
-  the action would hit the window's active tab. It ASSUMES the strip is the
-  tab's top-level side-by-side split beside the tmux pane, as CMD+B makes
-  it; a hand-made WezTerm split beside the tmux pane would get its divider
+  SetUserVar, `full|compact|rail`) from inside the strip, written and
+  flushed the moment the mode switches (before the rest of that refresh
+  and before the frame). Every change applies AT ONCE, with no settle: a
+  window hop, ⌘⇧B, a PDF opening or closing. A fast burst of hops may
+  resize at each one (accepted: the switch must be instant); a read that
+  wants the mode already shown changes nothing. The read: on the focus
+  notice (its own notify fd), ONE `display-message -c <client>` of the
+  window's pin and wideness, before the notice's 12 ms debounce
+  (`App::probe_mode`); then every refresh's snapshot, first thing after it
+  (`App::follow_mode`).
+  wezterm.lua's `user-var-changed` handler sizes that pane: compact / rail
+  to their constant, full to the width that strip had when it left full
+  (else the remembered one). When the strip's tab is the active tab of the
+  GUI window the handler is given (compared by `tab_id`, under pcall), by
+  `window:perform_action(wezterm.action.AdjustPaneSize { dir, n }, strip)`
+  in the GUI process: no process spawn, no mux socket round trip.
+  Otherwise (a strip in a background tab, no window, the action failing,
+  or the strip's width not moving because an overlay such as the launcher,
+  PaneSelect or a close confirmation swallowed the action, which still
+  returns Ok) by `wezterm cli adjust-pane-size --pane-id <strip> --amount <|delta|>
+  <dir>` in the background. Both move the divider of the split above the
+  TAB's active pane, Right growing the first (left) child; the action acts
+  on the window's ACTIVE tab, hence the check, while the CLI finds the tab
+  from `--pane-id`, so a strip in a background tab resizes its own tab.
+  It ASSUMES the strip is the tab's top-level side-by-side split beside the
+  tmux pane, as CMD+B makes it; a hand-made WezTerm split beside the tmux pane would get its divider
   moved instead. Strip on the right (the second child): grow = `Left`,
   shrink = `Right`; on the left, flipped. The side is read from the layout
   (`panes_with_info`'s `left`), `STRIP_SIDE` only when that fails. A zoomed
   tab would ignore it, so nothing is sent; the width catches up at the next
   mode change. Staying in full never resizes (a dragged full strip keeps
-  its drag). **Fast changes**: the resize lands after the handler returns,
-  so a second change right behind it (⌘⇧B ⌘⇧B) would still read the old
+  its drag). **Fast changes**: the resize may land after the handler
+  returns (always on the CLI path), so a second change right behind it (⌘⇧B ⌘⇧B) would still read the old
   width; for 2 s after a resize (`STRIP_SETTLE_S`) the handler counts from
   the width it COMMANDED, after that from the live one (a drag is
   respected). Per strip, `wezterm.GLOBAL` keeps its mode, its full width
@@ -1412,6 +1425,9 @@ Python strip above. Code: `agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
   sidebar posts it itself after its own scope toggle so other sidebars
   follow). `$AGENT_STATE_NOTICE` / `$AGENT_FOCUS_NOTICE` rename them (tests).
   A notice schedules one snapshot 12 ms later (a burst is one refresh). The
+  focus notice is registered on a fd of its own: it also reads the width
+  mode at once (one `display-message`, "Width modes" above), so a resize
+  never waits for that debounce. The
   timer is only a safety net: 5 s, or 0.5 s while a drawn agent pulses with
   `@agent_blink` (in flight, workflow or cua) or when notify(3) is missing.
   Measured on a private `-L` server (2026-10-15): window switch → sidebar

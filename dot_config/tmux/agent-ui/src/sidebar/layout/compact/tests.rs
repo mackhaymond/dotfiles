@@ -257,10 +257,11 @@ fn needs_you_comes_first() {
         let f = layout(&v, w, 40, &opts(mode));
         assert!(f.needs.end <= f.agents.start && f.needs.len() >= 3, "{mode:?}: {:?} {:?}", f.needs, f.agents);
         for win in ["@3", "@22", "@41"] {
-            // Listed in NEEDS YOU only, its need row standing for it.
+            // Listed in NEEDS YOU only (one card: one row to three),
+            // its first row standing for it.
             let ys = rows_of(&f, win);
-            assert_eq!(ys.len(), 1, "{mode:?} {win}: {ys:?} {:#?}", texts(&f));
-            assert!(f.needs.contains(&ys[0]), "{mode:?} {win}: {ys:?}");
+            assert!(!ys.is_empty() && ys.len() <= 3, "{mode:?} {win}: {ys:?} {:#?}", texts(&f));
+            assert!(ys.iter().all(|y| f.needs.contains(y)), "{mode:?} {win}: {ys:?}");
             assert!(f.rows[ys[0]].covers.iter().any(|c| c.1 == win), "{mode:?} {win}: covered by its need row");
         }
         // errands' only agent asks for nothing but its look: the space keeps
@@ -304,13 +305,25 @@ fn rows_say_state_mine_kids_and_pins() {
     let t = texts(&f);
     // (NEEDS YOU's or its space's: an agent has one row.)
     let row = |win: &str| rows_of(&f, win)[0];
-    // The client's own: lifted, the lavender edge.
+    // The client's own: lifted (both rows), no edge cell taken from the
+    // name.
     let me = row("@2");
     assert_eq!(f.rows[me].bg, Some(Ink::Pal(MINE_BG)));
-    assert!(t[me].ends_with(MINE), "{:?}", t[me]);
-    // Working: a solid blue cap and a static glyph.
+    assert_eq!(f.rows[me + 1].bg, Some(Ink::Pal(MINE_BG)));
+    assert!(!t.iter().any(|r| r.contains(super::super::MINE)), "{t:#?}");
+    // Working: a solid blue TALL cap, its age under the letter (90s: `1m`),
+    // the name in every other cell, wrapped between words (three lines
+    // here, with room to spare).
     assert_eq!(f.rows[me].segs[0].bg, Some(Ink::Pal("blue")));
-    assert!(t[me].contains('◐'));
+    assert_eq!(f.rows[me + 1].segs[0].bg, Some(Ink::Pal("blue")));
+    assert_eq!(f.rows[me + 1].segs[0].text, " 1m", "{:?}", t[me + 1]);
+    let card: Vec<&str> = t[me..me + 3].iter().map(String::as_str).collect();
+    assert_eq!(card, [" a Compact    ", " 1msidebar    ", "   renderer   "], "{t:#?}");
+    assert_eq!(f.rows[me + 2].segs[0].bg, Some(Ink::Pal("blue")));
+    // Failed's token ✕, asking its wait, done ✓.
+    assert_eq!(f.rows[row("@22") + 1].segs[0].text, " ✕ ");
+    assert_eq!(f.rows[row("@3") + 1].segs[0].text, "11m");
+    assert_eq!(f.rows[row("@41") + 1].segs[0].text, " ✓ ");
     // Failed red, asking yellow, done green, idle quiet.
     assert_eq!(f.rows[row("@22")].segs[0].bg, Some(Ink::Pal("red")));
     assert_eq!(f.rows[row("@3")].segs[0].bg, Some(Ink::Pal("yellow")));
@@ -322,10 +335,15 @@ fn rows_say_state_mine_kids_and_pins() {
     for kid in ["@6", "@7", "@8"] {
         assert!(rows_of(&f, kid).is_empty(), "{kid}");
     }
-    // The pinned one first, its ⌥W digit at its end; no PINNED header.
-    assert_eq!(f.pinned, f.agents.start..f.agents.start + 1);
-    assert!(rows_of(&f, "@31").contains(&f.agents.start));
-    assert!(t[f.agents.start].trim_end().ends_with('1'), "{:?}", t[f.agents.start]);
+    // The pinned one first, under a dim `─ pinned ─` divider, no digit.
+    let pin = rows_of(&f, "@31");
+    assert_eq!(f.pinned, f.agents.start..pin[pin.len() - 1] + 1, "{t:#?}");
+    assert!(t[f.agents.start].starts_with("─ pinned ─"), "{:?}", t[f.agents.start]);
+    assert_eq!(pin[0], f.agents.start + 1);
+    assert!(pin.iter().all(|&y| !t[y].trim_end().ends_with('1')), "{t:#?}");
+    // A space's divider: `─ N name ───`, the client's heavy.
+    assert!(t.iter().any(|r| r.starts_with("━ 1 main ━")), "{t:#?}");
+    assert!(t.iter().any(|r| r.starts_with("─ 2 pdf ─")), "{t:#?}");
     // Short names: `project/` dropped.
     assert!(t.iter().any(|r| r.contains("Sixel")) && !t.iter().any(|r| r.contains("pdfpane/")));
 }
@@ -351,15 +369,29 @@ fn nothing_animates() {
     }
 }
 
-/// Short of rows: the space headers go first, then the idle agents fold,
+/// The windows NEEDS YOU's rows go to (a card of one row or two is one).
+fn need_wins(f: &Frame) -> std::collections::BTreeSet<&str> {
+    f.needs.clone().flat_map(|y| f.rows[y].targets.iter().filter_map(|(_, _, t)| win_of(t))).collect()
+}
+
+/// A compact frame's names: a row with a cap's 3 cells and a name clipped
+/// with `…` (a card's, not a divider's).
+fn clipped(f: &Frame) -> usize {
+    let t = texts(f);
+    f.needs.clone().chain(f.agents.clone()).filter(|&y| !f.rows[y].covers.is_empty() && t[y].trim_end().ends_with('…')).count()
+}
+
+/// Short of rows, roomiest first: the idle cards go to one line, then the
+/// dividers go, then the idle agents fold, then every card is one line,
 /// then rows give way to `+N`; NEEDS YOU keeps every entry until no agent
-/// row is left; every agent stays shown, folded or counted.
+/// row is left; every agent stays shown, folded or counted. No blank row is
+/// left while a card's name is clipped.
 #[test]
 fn overflow_drops_headers_then_folds_then_counts() {
     let v = day();
-    let mut seen = [false; 4];
+    let mut seen = [false; 6];
     let mut last = 0;
-    for h in (1..=40u16).rev() {
+    for h in (1..=60u16).rev() {
         for (mode, w) in [(Mode::Compact, 14u16), (Mode::Rail, 4)] {
             let f = layout(&v, w, h, &opts(mode));
             let t = texts(&f);
@@ -377,16 +409,23 @@ fn overflow_drops_headers_then_folds_then_counts() {
                 .count();
             let folds = f.agents.clone().filter(|&y| t[y].starts_with('○')).count();
             match level {
-                0 if mode == Mode::Compact => assert!(heads > 0 && folds == 0, "{ctx}"),
-                1 => assert!(heads == 0 && folds == 0, "{ctx}"),
-                2 => assert!(heads == 0 && folds > 0, "{ctx}"),
+                0 | 1 if mode == Mode::Compact => assert!(heads > 0 && folds == 0, "{ctx}"),
+                0..=2 => assert!(folds == 0, "{ctx}"),
                 _ => {}
+            }
+            if level == 2 {
+                assert_eq!(heads, 0, "{ctx}");
+            }
+            // The room is used: no blank row between the body and the dock
+            // while a name is clipped.
+            let blank = (f.agents.end..f.dock.start).filter(|&y| t[y].trim().is_empty()).count();
+            if mode == Mode::Compact && blank > 0 {
+                assert_eq!(clipped(&f), 0, "{ctx}");
             }
             // NEEDS YOU whole while any agent row stands.
             let agent_rows = f.agents.clone().filter(|&y| !f.rows[y].covers.is_empty()).count();
-            let need_rows = f.needs.clone().filter(|&y| f.rows[y].targets.iter().any(|(_, _, t)| matches!(t, Target::Go { .. }))).count();
             if agent_rows > 0 {
-                assert_eq!(need_rows, v.needs.len(), "{ctx}");
+                assert_eq!(need_wins(&f).len(), v.needs.len(), "{ctx}");
             }
             // Accounting: every agent shown, folded or counted, once there
             // is a body at all.
@@ -400,7 +439,7 @@ fn overflow_drops_headers_then_folds_then_counts() {
             }
         }
     }
-    assert_eq!(seen, [true; 4], "every level reached");
+    assert_eq!(seen, [true; 6], "every level reached");
 }
 
 /// The usage bar and the key-table marks share the row under the banners;
@@ -505,10 +544,10 @@ fn a_kids_ask_keeps_its_parent_listed() {
         let mut seen = Vec::new();
         for kid in ["@6", "@8"] {
             let ys = rows_of(&f, kid);
-            assert_eq!(ys.len(), 1, "{mode:?} {kid} {t:#?}");
-            assert!(f.needs.contains(&ys[0]));
+            assert!(!ys.is_empty() && ys.len() <= 3, "{mode:?} {kid} {t:#?}");
+            assert!(ys.iter().all(|y| f.needs.contains(y)));
             assert!(t[ys[0]].contains('↳'), "{mode:?} {:?}", t[ys[0]]);
-            seen.push(t[ys[0]].clone());
+            seen.push(ys.iter().map(|&y| t[y].clone()).collect::<String>());
         }
         assert_ne!(seen[0], seen[1], "{mode:?}: two kids' rows look alike");
         if mode == Mode::Compact {
@@ -539,33 +578,103 @@ fn a_linked_window_in_needs_is_listed_once() {
     }
 }
 
-/// (4) The sidebar's message shows over PARKED's row, its chip (and the
-/// stash) kept in front; the rail marks it with `…`. Without anything
-/// parked, over the dock's last row, no stash target.
+/// (4) The sidebar's message: COMPACT over the blank row right above the
+/// dock, the dock untouched (Mack's PARKED shares its row with the space
+/// caps); with no blank row, over PARKED's row, its chip (and the stash)
+/// kept in front; the rail marks PARKED with `…`. Without anything parked
+/// and no blank row, over the dock's last row, no stash target.
 #[test]
 fn the_message_shows_over_parked() {
-    let v = day();
     let msg = "that card just moved · click again";
-    let f = layout(&v, 14, 40, &Opts { msg: Some(msg.into()), ..opts(Mode::Compact) });
+    let said = |v: &ViewModel, w: u16, h: u16, mode: Mode| layout(v, w, h, &Opts { msg: Some(msg.into()), ..opts(mode) });
+    let blank = |f: &Frame| (f.agents.end..f.dock.start).any(|y| f.rows[y].text().trim().is_empty());
+    // Room: the row above the dock; the dock as without a message.
+    for v in [day(), live(false)] {
+        let f = said(&v, 14, 73, Mode::Compact);
+        let plain = layout(&v, 14, 73, &opts(Mode::Compact));
+        check_shape(&f, 14, 73, "msg");
+        let y = f.dock.start - 1;
+        assert!(f.rows[y].text().starts_with("that card"), "{:?}", f.rows[y].text());
+        assert!(f.rows[y].targets.is_empty());
+        assert_eq!(f.rows[f.dock.clone()], plain.rows[plain.dock.clone()], "the dock untouched");
+    }
+    // No blank row: over PARKED's row.
+    let v = day();
+    let h = (5..40u16).rev().find(|&h| !blank(&layout(&v, 14, h, &opts(Mode::Compact)))).expect("a full frame");
+    let f = said(&v, 14, h, Mode::Compact);
     let y = f.parked.start;
     let t = f.rows[y].text();
     assert!(t.starts_with(" P1 that card"), "{t:?}");
-    check_shape(&f, 14, 40, "msg");
+    check_shape(&f, 14, h, "msg");
     assert_eq!(f.target(1, y as u16), Some(&Target::Stash));
     assert_eq!(f.target(8, y as u16), None, "the words are not the stash");
-    let r = layout(&v, 4, 40, &Opts { msg: Some(msg.into()), ..opts(Mode::Rail) });
+    let r = said(&v, 4, 40, Mode::Rail);
     let y = r.parked.start;
     assert_eq!(r.rows[y].text(), "…P1 ");
     assert_eq!(r.target(0, y as u16), None);
     assert_eq!(r.target(2, y as u16), Some(&Target::Stash));
     let mut none = v.clone();
     none.parked.clear();
-    let f = layout(&none, 14, 40, &Opts { msg: Some(msg.into()), ..opts(Mode::Compact) });
+    let h = (5..40u16).rev().find(|&h| !blank(&layout(&none, 14, h, &opts(Mode::Compact)))).expect("a full frame");
+    let f = said(&none, 14, h, Mode::Compact);
     let y = f.dock.end - 1;
     assert!(f.parked.is_empty() && f.rows[y].text().starts_with("that card"), "{:?}", f.rows[y].text());
     assert!(!f.rows[y].targets.iter().any(|(_, _, t)| *t == Target::Stash));
-    let r = layout(&none, 4, 40, &Opts { msg: Some(msg.into()), ..opts(Mode::Rail) });
+    let r = said(&none, 4, 40, Mode::Rail);
     assert_eq!(r.rows[r.dock.end - 1].text(), "tha…");
+}
+
+/// A toast (or a message) covers ONE row; nothing beneath moves: every
+/// other row has the same text, targets and covers with and without it,
+/// at every height, both modes (review round 1: a toast arriving shifted
+/// the cards under a pointer about to park one).
+#[test]
+fn a_toast_moves_nothing() {
+    let toast = Toast { seq: 1, at_ms: NOW * 1000, kind: Kind::Ok, ttl: 5.0, client: String::new(), text: "parked it".into(), title: None, action: None };
+    for v in [day(), live(false), live(true)] {
+        for (mode, w) in [(Mode::Compact, 14u16), (Mode::Rail, 4)] {
+            for h in 2..=60u16 {
+                let plain = layout(&v, w, h, &opts(mode));
+                let o = Opts { bar: Bar { toasts: vec![toast.clone()], ..usage_bar() }, ..opts(mode) };
+                let f = layout(&v, w, h, &o);
+                assert_eq!(f.toast.len(), 1, "{mode:?} {h}");
+                assert_eq!(f.agents_step, plain.agents_step, "{mode:?} {h}");
+                for y in 0..usize::from(h) {
+                    assert_eq!(f.rows[y].covers, plain.rows[y].covers, "{mode:?} {h} row {y}");
+                    if !f.toast.contains(&y) {
+                        assert_eq!(f.rows[y], plain.rows[y], "{mode:?} {h} row {y}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A token wider than the cap (`100d`) falls back to its state's glyph,
+/// never a blank cap.
+#[test]
+fn a_long_age_is_never_blank() {
+    let mut rows = live_rows(false);
+    let old = 100 * 86_400;
+    for (i, st) in ["running", "needs-input"].iter().enumerate() {
+        let since = since(old, st);
+        let set = [("state", *st), ("summary", "Ancient"), ("since", since.as_str()), ("kind", "claude"), ("space_index", "1"), ("space_color", "#b4befe")];
+        rows.push(row("main", 50 + i as u32, &format!("@6{i}"), &set));
+    }
+    let v = view_of_rows(rows, "@30");
+    let f = layout(&v, 14, 73, &opts(Mode::Compact));
+    for (win, glyph) in [("@60", "◐"), ("@61", "◉")] {
+        let ys = rows_of(&f, win);
+        assert_eq!(ys.len(), 2, "{win} {:#?}", texts(&f));
+        assert_eq!(f.rows[ys[1]].segs[0].text, format!(" {glyph} "), "{win}");
+    }
+    assert_eq!(super::legend("100d".into(), "◐"), "◐");
+    assert_eq!(super::legend("12m".into(), "◐"), "12m");
+    assert_eq!(super::legend(String::new(), "✓"), "✓");
+    // tall() itself never blanks a token: as much as fits.
+    let cap = block(" a ", "crust", "blue");
+    assert_eq!(super::tall(&cap, Some("100d")).text, "10…");
+    assert_eq!(super::tall(&cap, None).text, "   ");
 }
 
 /// (5) A toast lands on a blank row between the body and the dock, never
@@ -599,7 +708,7 @@ fn the_dock_yields_to_needs() {
     let v = day();
     assert_eq!(v.needs.len(), 3);
     let o = Opts { bar: Bar::default(), ..opts(Mode::Compact) };
-    let need_rows = |f: &Frame| f.needs.clone().filter(|&y| f.rows[y].targets.iter().any(|(_, _, t)| matches!(t, Target::Go { .. }))).count();
+    let need_rows = |f: &Frame| need_wins(f).len();
     let f = layout(&v, 14, 4, &o);
     assert_eq!(f.dock.len(), 1, "{:#?}", texts(&f));
     assert_eq!(need_rows(&f), 2, "{:#?}", texts(&f));
@@ -628,7 +737,8 @@ fn the_plus_cells_have_targets() {
             ("space_index", "1"), ("space_color", "#b4befe")]));
     }
     let v = view_of_rows(rows, "@2");
-    let f = (1..40u16).rev().map(|h| layout(&v, 14, h, &opts(Mode::Compact))).find(|f| f.agents_step == 2).expect("a folded frame");
+    let folded = |f: &Frame| f.agents.clone().any(|y| f.rows[y].text().starts_with('○'));
+    let f = (1..40u16).rev().map(|h| layout(&v, 14, h, &opts(Mode::Compact))).find(folded).expect("a folded frame");
     let t = texts(&f);
     let target_of = |y: usize, c: char| {
         let x = t[y].chars().take_while(|&ch| ch != c).map(|ch| dwidth(&ch.to_string())).sum::<usize>();
@@ -640,6 +750,128 @@ fn the_plus_cells_have_targets() {
     assert_eq!(target_of(fold, '+'), Some(Target::Menu(Some("idle"))), "{:?}", t[fold]);
     let shells = f.agents.clone().find(|&y| t[y].starts_with('❯') && t[y].contains('+')).expect("a crowded shells row");
     assert_eq!(target_of(shells, '+'), Some(Target::Menu(Some("all"))), "{:?}", t[shells]);
+}
+
+/// Mack's live tmux (2026-12-03, the render he called BAD): 4 pinned idle
+/// agents with long names; main: u idle, t working; lost-and-found: k
+/// idle, o done just now, shells j f e; school-sync: x idle; config-tmux: d
+/// idle with a kid, a working; cua-notch: its home alone; 7 parked. The
+/// client on config-tmux's home. `asks`: u and x asking (4m, 2h).
+fn live_rows(asks: bool) -> Vec<String> {
+    let sp = |i: &'static str, c: &'static str| [("space_index", i), ("space_color", c)];
+    let main = sp("1", "#b4befe");
+    let lost = sp("2", "#94e2d5");
+    let school = sp("3", "#f5c2e7");
+    let config = sp("4", "#fab387");
+    let cua = sp("5", "#a6e3a1");
+    let agent = |sess: &str, i: u32, id: &str, sp: &[(&str, &str)], st: &str, title: &str, ago: i64, more: &[(&str, &str)]| {
+        let since = since(ago, st);
+        let mut set: Vec<(&str, &str)> = vec![("state", st), ("summary", title), ("since", &since), ("kind", "claude")];
+        set.extend_from_slice(sp);
+        set.extend_from_slice(more);
+        row(sess, i, id, &set)
+    };
+    let home = |sess: &str, id: &str, sp: &[(&str, &str)]| {
+        let mut set: Vec<(&str, &str)> = vec![("home", "1")];
+        set.extend_from_slice(sp);
+        row(sess, 0, id, &set)
+    };
+    let shell = |sess: &str, i: u32, id: &str, sp: &[(&str, &str)], cmd: &str| {
+        let mut set: Vec<(&str, &str)> = vec![("path", "/x/lost-and-found")];
+        set.extend_from_slice(sp);
+        row(sess, i, id, &set).replacen("zsh", cmd, 1)
+    };
+    let ask = |st: &'static str| if asks { "needs-input" } else { st };
+    let mut rows = vec![
+        home("main", "@1", &main),
+        agent("main", 1, "@2", &main, "idle", "CCI Hartree Interview", 2 * 86400, &[("pinned", "100"), ("pin_key", "1")]),
+        agent("main", 2, "@3", &main, "idle", "class planning", 19 * 3600, &[("pinned", "101"), ("pin_key", "2")]),
+        agent("main", 3, "@4", &main, "idle", "Fall 2026 Mentorship", 4 * 86400, &[("pinned", "102"), ("pin_key", "3")]),
+        agent("main", 4, "@5", &main, "idle", "Internal social calendar", 23 * 3600, &[("pinned", "103"), ("pin_key", "4")]),
+        agent("main", 5, "@6", &main, ask("idle"), "In-Unit Laundry", if asks { 240 } else { 13 * 3600 }, &[]),
+        agent("main", 6, "@7", &main, "running", "Neovim Typst Preview", 55, &[]),
+        home("lost-and-found", "@10", &lost),
+        agent("lost-and-found", 1, "@11", &lost, "idle", "Week one tasks", 3 * 3600, &[]),
+        agent("lost-and-found", 2, "@12", &lost, "idle", "AI Disclosure Strategy", 180, &[("detail_kind", "done"), ("detail", "Compiles clean.")]),
+        shell("lost-and-found", 3, "@13", &lost, "nvim"),
+        shell("lost-and-found", 4, "@14", &lost, "typst"),
+        shell("lost-and-found", 5, "@15", &lost, "nvim"),
+        home("school-sync", "@20", &school),
+        agent("school-sync", 1, "@21", &school, ask("idle"), "Todoist CS35L", if asks { 7200 } else { 3600 }, &[]),
+        home("config-tmux", "@30", &config),
+        agent("config-tmux", 1, "@31", &config, "idle", "Cua-notch task removal", 3600, &[("kids", "1 0")]),
+        agent("config-tmux", 2, "@32", &config, "idle", "Notch kid", 3600, &[("child", "@31")]),
+        agent("config-tmux", 3, "@33", &config, "running", "Subagent hand-back", 720, &[]),
+        home("cua-notch", "@40", &cua),
+    ];
+    for i in 0..7u32 {
+        rows.push(row("stash", i, &format!("@9{i:02}"), &[("summary", "x"), ("stash_label", "Parked"), ("stash_ts", "5")]));
+    }
+    rows
+}
+
+fn live(asks: bool) -> ViewModel {
+    view_of_rows(live_rows(asks), "@30")
+}
+
+/// The live fixture at Mack's 14 columns: every name whole at his real
+/// height (73) and, with nobody asking, at 34; a name clipped only when
+/// no row is left blank.
+#[test]
+fn the_live_names_read_whole() {
+    for asks in [false, true] {
+        let v = live(asks);
+        for h in [34u16, 73] {
+            let f = layout(&v, 14, h, &opts(Mode::Compact));
+            let t = texts(&f);
+            let blank = (f.agents.end..f.dock.start).any(|y| t[y].trim().is_empty());
+            assert!(clipped(&f) == 0 || !blank, "{asks} {h}: {t:#?}");
+            if h == 34 && asks {
+                continue;
+            }
+            assert_eq!(clipped(&f), 0, "{asks} {h}: {t:#?}");
+            // Every card's name is on screen, whole, across its rows.
+            let all = v.spaces.iter().flat_map(|s| s.agents.iter()).chain(v.pinned.iter()).filter(|a| a.child_of.is_none());
+            for a in all {
+                let ys = rows_of(&f, &a.window_id);
+                let text: String = ys.iter().map(|&y| t[y].chars().skip(3).collect::<String>().trim().to_string() + " ").collect();
+                let words = short_title(a);
+                for word in words.split(' ') {
+                    assert!(text.contains(word) || text.replace(' ', "").contains(&words.replace(' ', "")), "{asks} {h} {}: {words:?} in {text:?}", a.window_id);
+                }
+            }
+            // One dock row: the 5 spaces and PARKED.
+            assert_eq!(f.dock.len(), 1, "{t:#?}");
+            assert_eq!(t[f.dock.start], " 1 2 3 4 5  P7", "{t:#?}");
+        }
+    }
+}
+
+/// Wide, CJK and emoji names (and a space-less run longer than a line),
+/// asking and idle, wrap and clip to exact sizes at every width and height,
+/// both modes, armed and not, with a toast.
+#[test]
+fn wide_names_fit_any_size() {
+    let mut rows = live_rows(true);
+    let names = ["日本語のタスク管理とレビューの話", "🚀 Launch 🎉 party 🧑‍🚀 planning", "Supercalifragilisticexpialidocious", "a b c d e f g h i j k l m n", "é̂ combining ﬁ ligature 한국어"];
+    for (i, n) in names.iter().enumerate() {
+        let st = if i % 2 == 0 { "needs-input" } else { "idle" };
+        let since = since(300, st);
+        let set = [("state", st), ("summary", *n), ("since", since.as_str()), ("kind", "claude"), ("space_index", "1"), ("space_color", "#b4befe")];
+        rows.push(row("main", 40 + i as u32, &format!("@5{i}"), &set));
+    }
+    let v = view_of_rows(rows, "@30");
+    let toast = Toast { seq: 1, at_ms: NOW * 1000, kind: Kind::Ok, ttl: 5.0, client: String::new(), text: "日本語 🚀".into(), title: None, action: None };
+    for mode in [Mode::Compact, Mode::Rail] {
+        let jump = Opts { bar: Bar { jump: true, toasts: vec![toast.clone()], ..usage_bar() }, ..opts(mode) };
+        for o in [opts(mode), jump] {
+            for w in 0..=40u16 {
+                for h in 0..=80u16 {
+                    check_shape(&layout(&v, w, h, &o), w, h, &format!("wide {mode:?} {w}x{h}"));
+                }
+            }
+        }
+    }
 }
 
 fn render(f: &Frame) -> (String, String) {
@@ -671,5 +903,23 @@ fn print_renders() {
         let f = layout(&v, w, h, &o);
         let (plain, ansi) = render(&f);
         println!("== {mode:?} {w}x{h} (level {})\n{plain}\n{ansi}", f.agents_step);
+    }
+    // 14x18 with and without a toast: one row differs.
+    for v in [day(), live(false)] {
+        let plain = layout(&v, 14, 18, &opts(Mode::Compact));
+        let o = Opts { bar: Bar { toasts: vec![toast.clone()], ..usage_bar() }, ..opts(Mode::Compact) };
+        let f = layout(&v, 14, 18, &o);
+        for (name, f) in [("no toast", &plain), ("toast", &f)] {
+            println!("== 14x18 {name} (level {})\n{}", f.agents_step, render(f).0);
+        }
+    }
+    // Mack's live day, and with two agents asking.
+    for asks in [false, true] {
+        let v = live(asks);
+        for (mode, w, h) in [(Mode::Compact, 14, 34), (Mode::Compact, 14, 73), (Mode::Compact, 14, 20), (Mode::Compact, 14, 12), (Mode::Rail, 4, 34)] {
+            let f = layout(&v, w, h, &opts(mode));
+            let (plain, ansi) = render(&f);
+            println!("== live asks={asks} {mode:?} {w}x{h} (level {})\n{plain}\n{ansi}", f.agents_step);
+        }
     }
 }

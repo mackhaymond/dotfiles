@@ -39,14 +39,16 @@
 //!   persists it, then posts [`notice::FOCUS_NOTICE`] so every other
 //!   sidebar follows at once.
 //! - **Cadence: told, not polling.** The loop sleeps in poll(2) on stdin,
-//!   the signal pipe, the Darwin notice fd ([`notice`]: agent-state and focus
-//!   notices), the insight notice's fd (the server's insight publisher
-//!   wrote a result: read with no snapshot, [`crate::insight::Board`]) and
-//!   the client's exit watch. A notice schedules one snapshot
-//!   [`notice::DEBOUNCE`] later (a burst is one refresh); a click that moves
-//!   refreshes at once. The timer is only a safety net: [`FALLBACK`] (5 s),
-//!   or [`TICK`] (0.5 s) when there is no notice fd. A redraw happens only
-//!   when the rendered buffer changed.
+//!   the signal pipe, the Darwin notice fds ([`notice`]: the agent-state
+//!   notice and the focus notice, one fd each), the insight notice's fd
+//!   (the server's insight publisher wrote a result: read with no
+//!   snapshot, [`crate::insight::Board`]) and the client's exit watch. A
+//!   notice schedules one snapshot [`notice::DEBOUNCE`] later (a burst is
+//!   one refresh); a focus notice first reads the width mode at once (one
+//!   `display-message`, below). A click that moves refreshes at once. The
+//!   timer is only a safety net: [`FALLBACK`] (5 s), or [`TICK`] (0.5 s)
+//!   when there is no notice fd. A redraw happens only when the rendered
+//!   buffer changed.
 //! - **The spinner.** While the frame on screen shows a working agent's
 //!   spinner ([`Frame::spin`]) the loop also wakes every [`SPIN_EVERY`]
 //!   (8 fps) to lay the SAME view out again with the next frame: no
@@ -84,13 +86,17 @@
 //!   holds a wide viewer), read from the snapshot's client row. The sidebar
 //!   lays itself out in that mode and tells WezTerm (the
 //!   `agent_strip_mode` user var, [`wezterm::mode_var`]: written once at
-//!   start, then only when it changes), whose wezterm.lua resizes the
-//!   split. A hop to another window switches only once the client has
-//!   stayed there [`mode::MODE_SETTLE`] (600 ms; a burst of ⌥W hops is one
-//!   resize, at its end): the loop wakes at that deadline and not
-//!   otherwise. A pin or wideness change on the same window (⌘⇧B, `agent-ui
-//!   sidebar-mode`) switches at once ([`mode::Follow`]). Mouse motion and
-//!   hover never do.
+//!   start, then only when it changes, flushed the moment the mode
+//!   switches: before the rest of the refresh and the frame), whose
+//!   wezterm.lua resizes the split. Every change applies AT ONCE, on the
+//!   first read that sees it, with no settle: a hop to another window, a
+//!   pin (⌘⇧B, `agent-ui sidebar-mode`), a PDF opening or closing. A fast
+//!   burst of hops may resize at each one (accepted: the switch must be
+//!   instant); a read that wants the mode shown changes nothing. That read
+//!   is, on a focus notice, ONE `display-message` of the client's window's
+//!   pin and wideness, done before the notice's debounce
+//!   ([`App::probe_mode`]); then every refresh's snapshot, first thing
+//!   after it ([`App::follow_mode`]). Mouse motion and hover never switch.
 //! - **`--once WxH`** prints one frame in ANSI colour and exits: no
 //!   alternate screen, no marker, no mouse (screenshots, tests). `--mode`
 //!   picks the width mode; without it, `--client`'s window's, else full.
@@ -502,8 +508,14 @@ struct App {
     children: Vec<Child>,
     reader: input::Reader,
     exe: Option<PathBuf>,
-    /// The Darwin notices this sidebar wakes on ([`notice`]).
+    /// The Darwin notices this sidebar wakes on ([`notice`]). Live: the
+    /// agent-state notice only, the focus notice being [`App::focus_notices`].
     notices: Notices,
+    /// The focus notice ([`notice::FOCUS_NOTICE`]), on a fd of its own (a
+    /// token says nothing of its name): it refreshes like the others, and
+    /// is answered first by [`App::probe_mode`], so a width change never
+    /// waits for the debounce.
+    focus_notices: Notices,
     /// The insight notice ([`notice::INSIGHT_NOTICE`]), on a fd of its own:
     /// the publisher's new result, read with no snapshot.
     insight_notices: Notices,
@@ -596,16 +608,22 @@ struct App {
     /// click on a family chip). View state of this sidebar alone, never a
     /// tmux option: every family starts folded.
     kids_open: Vec<String>,
-    /// The width mode drawn ([`Opts::mode`]): [`mode::Follow`]'s pick.
+    /// The width mode drawn ([`Opts::mode`]): what the client's window
+    /// wants, as the last read saw it ([`App::follow_mode`],
+    /// [`App::probe_mode`]).
     mode: mode::Mode,
-    /// When to switch it: the client's window, followed with the settle.
-    follow: mode::Follow,
     /// The mode the `agent_strip_mode` user var last said (written or
     /// queued): it is written again only for another mode.
     mode_sent: Option<mode::Mode>,
-    /// The user var still to write ([`wezterm::mode_var`]): the next draw
-    /// writes it to the terminal, before its frame.
+    /// The user var still to write ([`wezterm::mode_var`]): written and
+    /// flushed the moment the mode switches when [`App::mode_direct`],
+    /// else by the next draw, before its frame.
     mode_out: Option<String>,
+    /// Write the user var straight to stdout as the switch happens
+    /// ([`App::send_mode`]), before the rest of the refresh and the frame,
+    /// so WezTerm starts resizing as early as possible. Set by `live` only:
+    /// unit tests keep it queued (and off the test runner's stdout).
+    mode_direct: bool,
 }
 
 /// How many dismissed toast ids a sidebar remembers at most.
@@ -637,6 +655,7 @@ impl App {
             exe: std::env::current_exe().ok(),
             notices,
             insight_notices: Notices::default(),
+            focus_notices: Notices::default(),
             focus_notice: notice::names()[1].clone(),
             watch: None,
             client_pid: None,
@@ -682,35 +701,61 @@ impl App {
             open,
             kids_open: Vec::new(),
             mode: mode::Mode::Full,
-            follow: mode::Follow::default(),
             mode_sent: None,
             mode_out: None,
+            mode_direct: false,
         }
     }
 
-    /// After a refresh at `now`: what the client's current window wants
-    /// (its pin, else auto) through [`mode::Follow::see`]. Nothing without
-    /// the client's row (unresolved, suspended, a failed snapshot): the mode
-    /// stays.
-    fn follow_mode(&mut self, now: Instant) {
+    /// After a snapshot: what the client's current window wants (its pin,
+    /// else auto), applied at once (no settle: a hop, ⌘⇧B and a PDF opening
+    /// all switch on the first read that sees them; the mode shown changes
+    /// nothing). Nothing without the client's row (unresolved, suspended, a
+    /// failed snapshot): the mode stays.
+    fn follow_mode(&mut self) {
         let Some(c) = self.link.client.as_deref().and_then(|c| self.core.snapshot.client(c)) else { return };
-        let (win, want) = (c.window_id.clone(), c.status.mode());
-        if let Some(m) = self.follow.see(&win, want, now) {
-            self.apply_mode(m);
+        let want = c.status.mode();
+        self.apply_mode(want);
+        self.send_mode();
+    }
+
+    /// A focus notice (a hop, ⌘⇧B, a viewer's opt-in): the client's window's
+    /// mode read with ONE `display-message` ([`mode::read_command`],
+    /// [`mode::probe`]) and applied at once, ahead of the notice's debounced
+    /// refresh and its snapshot, which then agree and change nothing. No
+    /// resolved client, a failed read, or tmux answering for another client:
+    /// nothing (the refresh still follows).
+    fn probe_mode(&mut self) {
+        let Some(client) = self.link.client.clone() else { return };
+        let Ok(o) = self.core.tmux.run(&mode::read_command(Some(&client))) else { return };
+        if o.ok() {
+            self.take_probe(&o.stdout, &client);
         }
     }
 
-    /// The loop woke at `now`: a stay that has settled switches now (no
-    /// snapshot: the last refresh's want).
-    fn mode_tick(&mut self, now: Instant) {
-        if let Some(m) = self.follow.tick(now) {
-            self.apply_mode(m);
+    /// [`App::probe_mode`]'s answer for `client` → applied (and the var
+    /// sent), unless it is not an answer for that client.
+    fn take_probe(&mut self, out: &str, client: &str) {
+        if let Some(want) = mode::probe(out, client) {
+            self.apply_mode(want);
+            self.send_mode();
         }
     }
 
-    /// When a settling stay comes due, while one would switch the mode.
-    fn mode_due(&self) -> Option<Instant> {
-        self.follow.due().map(|d| d + Duration::from_millis(5))
+    /// A queued user var, written and flushed NOW when [`App::mode_direct`]
+    /// (the live sidebar): WezTerm starts resizing while the refresh goes on
+    /// (insights, activity, key stores, the registry) and before the frame,
+    /// not after them. Between draws nothing of ratatui's is buffered on
+    /// stdout, so this never splits a frame. A failed write is ignored: the
+    /// pane is gone, and the next draw's write ends the loop.
+    fn send_mode(&mut self) {
+        if !self.mode_direct {
+            return;
+        }
+        if let Some(var) = self.mode_out.take() {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(var.as_bytes()).and_then(|_| out.flush());
+        }
     }
 
     /// Show `m`: drawn in full from the next frame, and the user var queued
@@ -895,8 +940,10 @@ impl App {
         }
         self.core.snapshot = snap;
         self.link.on_snapshot(&self.core.snapshot, text::now());
+        // The width mode first (it needs the client `on_snapshot` keeps):
+        // its user var goes out before anything else this refresh does.
+        self.follow_mode();
         self.bar = Bar::build(&self.core.snapshot, self.link.client.as_deref());
-        self.follow_mode(Instant::now());
         self.forget_gone_toasts();
         let table = self.client_key_table();
         self.keypoll.seen(&table, Instant::now());
@@ -1427,7 +1474,8 @@ impl App {
 
     /// Lay out and draw, unless the rendered buffer is what is on screen.
     fn draw(&mut self, term: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
-        // A new width mode: WezTerm hears it first (it resizes the split;
+        // A new width mode not written yet ([`App::send_mode`] writes it as
+        // it switches, live): WezTerm hears it first (it resizes the split;
         // the SIGWINCH that follows redraws at the new width).
         if let Some(var) = self.mode_out.take() {
             let b = term.backend_mut();
@@ -1435,11 +1483,20 @@ impl App {
             io::Write::flush(b)?;
         }
         let size = term.size()?;
-        if self.cols != Some(size.width) {
-            // The first frame, or a resize: the popups' offset follows at once.
-            self.cols = Some(size.width);
+        // The first frame, or a resize: the popups' offset follows, after
+        // this frame (its tmux call never delays the redraw at a new width).
+        let resized = self.cols != Some(size.width);
+        self.cols = Some(size.width);
+        let drawn = self.paint(term, size.width, size.height);
+        if resized {
             self.sync_width();
         }
+        drawn
+    }
+
+    /// [`App::draw`]'s frame at `width` x `height`, unless the rendered
+    /// buffer is what is on screen.
+    fn paint(&mut self, term: &mut Terminal<CrosstermBackend<Stdout>>, width: u16, height: u16) -> io::Result<()> {
         let now = text::now();
         let msg = self.msg.as_ref().filter(|(_, until)| *until > now).map(|(m, _)| m.clone());
         let spin = self.spin_at(Instant::now());
@@ -1456,8 +1513,8 @@ impl App {
             kids_open: self.kids_open.clone(),
             mode: self.mode,
         };
-        let frame = layout(&self.view, size.width, size.height, &opts);
-        let mut buf = Buffer::empty(Rect::new(0, 0, size.width, size.height));
+        let frame = layout(&self.view, width, height, &opts);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         layout::paint(&frame, &mut buf);
         if !self.force && self.buf.as_ref() == Some(&buf) {
             self.show(frame, Instant::now());
@@ -1502,6 +1559,11 @@ impl App {
         let mut next = Instant::now() + self.cadence();
         // A notice-driven refresh, due DEBOUNCE after the first notice of a burst.
         let mut due: Option<Instant> = None;
+        // The width mode was probed for the focus notices since the last
+        // refresh ([`App::probe_mode`]): a burst of them costs ONE probe. Its
+        // own flag, not `due`: an agent-state notice just before a hop must
+        // not cost the hop its probe.
+        let mut probed = false;
         self.draw(term)?;
         loop {
             if self.gone {
@@ -1532,12 +1594,13 @@ impl App {
             if let Some(i) = self.insights_due(now) {
                 wake = wake.min(i);
             }
-            // Only while a hop's stay is settling toward another width mode.
-            if let Some(m) = self.mode_due() {
-                wake = wake.min(m);
-            }
-            let fds = [self.notices.fd(), self.watch.as_ref().map(term::ProcWatch::fd), self.insight_notices.fd()];
-            let (has_input, [noticed, exited, insight]) = sig.wait(0, fds, wake.saturating_duration_since(now))?;
+            let fds = [
+                self.notices.fd(),
+                self.watch.as_ref().map(term::ProcWatch::fd),
+                self.insight_notices.fd(),
+                self.focus_notices.fd(),
+            ];
+            let (has_input, [noticed, exited, insight, focused]) = sig.wait(0, fds, wake.saturating_duration_since(now))?;
             let fired = sig.take();
             if fired.exit || exited {
                 // CMD+B's kill-pane, or the tmux client next to us exited.
@@ -1545,6 +1608,16 @@ impl App {
             }
             self.force |= fired.resize;
             if noticed && self.notices.drain() > 0 {
+                due.get_or_insert(Instant::now() + notice::DEBOUNCE);
+            }
+            if focused && self.focus_notices.drain() > 0 {
+                // Where Mack is moved: the width mode at once (one small
+                // read), the rest with the debounced refresh. Once per
+                // burst: the refresh it schedules reads anything later.
+                if !probed {
+                    probed = true;
+                    self.probe_mode();
+                }
                 due.get_or_insert(Instant::now() + notice::DEBOUNCE);
             }
             // (The publisher's new result: read below, take_insights, with
@@ -1570,6 +1643,7 @@ impl App {
             if now >= next || due.is_some_and(|d| now >= d) {
                 self.refresh();
                 due = None;
+                probed = false;
                 next = Instant::now() + self.cadence();
             } else {
                 self.poll_key_table(now);
@@ -1581,7 +1655,6 @@ impl App {
                 }
                 self.take_insights();
             }
-            self.mode_tick(Instant::now());
             if self.gone {
                 return Ok(());
             }
@@ -1627,7 +1700,11 @@ fn live(tmux: Tmux, args: &[String]) -> io::Result<()> {
         arg_after(args, "--tmux-pane").map(String::from),
         std::env::var("WEZTERM_PANE").ok().filter(|s| !s.is_empty()),
     );
-    let mut app = App::new(tmux.clone(), link, Notices::register(&notice::names()));
+    // The agent-state and focus notices on fds of their own: a focus notice
+    // also probes the width mode at once ([`App::probe_mode`]).
+    let [state_name, focus_name] = notice::names();
+    let mut app = App::new(tmux.clone(), link, Notices::register(&[state_name]));
+    app.focus_notices = Notices::register(&[focus_name]);
     app.insight_notices = Notices::register(&[notice::insight_name()]);
     app.persist = true;
     app.pins = crate::pins::Sync::for_tmux(&tmux);
@@ -1643,6 +1720,7 @@ fn live(tmux: Tmux, args: &[String]) -> io::Result<()> {
     // written only when the mode changes ([`App::apply_mode`]).
     out.write_all(wezterm::mode_var(app.mode).as_bytes())?;
     app.mode_sent = Some(app.mode);
+    app.mode_direct = true;
     out.flush()?;
     crossterm::terminal::enable_raw_mode()?;
     let ran = (|| -> io::Result<()> {
@@ -2186,60 +2264,101 @@ mod tests {
         Snapshot::parse(&head.into_iter().chain(st).collect::<Vec<_>>().join("\x1f"))
     }
 
-    /// The width mode follows the client's window: the first refresh at
-    /// once; a burst of hops is ONE switch, [`mode::MODE_SETTLE`] after the
-    /// last (the loop's deadline, [`App::mode_due`]), to where it ended; a
-    /// pin on the same window at once. Each switch redraws in full and
-    /// queues the user var once; no client row changes nothing.
+    /// The width mode follows the client's window AT ONCE, on every read
+    /// that sees a change: a hop (each one of a fast burst too), a pin on
+    /// the same window. Each switch redraws in full and queues the user var
+    /// once; a read that wants the mode shown changes nothing; no client
+    /// row changes nothing.
     #[test]
-    fn the_width_mode_follows_the_client_with_a_settle() {
+    fn the_width_mode_follows_the_client_at_once() {
         use mode::Mode;
         let mut a = app();
         a.link.client = Some("/dev/ttys999".into());
         // As `live` leaves it: `full` written at start.
         a.mode_sent = Some(Mode::Full);
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
         let state = |a: &App| (a.mode, a.mode_out.clone(), a.force);
-        // The first refresh: a plain window, full, as written: nothing to say.
-        a.core.snapshot = mode_snap("@1", "", false);
-        a.follow_mode(t0);
-        assert_eq!((state(&a), a.mode_due()), ((Mode::Full, None, false), None));
-        // ⌥W hops: @2 (a PDF), @3 (pinned rail), @4 (a PDF), 150 ms apart.
-        for (k, (w, pin, wide)) in [("@2", "", true), ("@3", "rail", false), ("@4", "", true)].into_iter().enumerate() {
+        let switched = |m: Mode| (m, Some(wezterm::mode_var(m)), true);
+        // (The draw writes the var and clears the force.)
+        let drawn = |a: &mut App| {
+            a.mode_out = None;
+            a.force = false;
+        };
+        let see = |a: &mut App, w: &str, pin: &str, wide: bool| {
             a.core.snapshot = mode_snap(w, pin, wide);
-            a.follow_mode(ms(1000 + 150 * k as u64));
-            assert_eq!(state(&a), (Mode::Full, None, false), "{w}");
-        }
-        // The loop wakes once, MODE_SETTLE after the last hop (plus slack).
-        let due = a.mode_due().unwrap();
-        assert_eq!(due, ms(1300) + mode::MODE_SETTLE + Duration::from_millis(5));
-        a.mode_tick(due - Duration::from_millis(10));
+            a.follow_mode();
+        };
+        // The first refresh: a plain window, full, as written: nothing to say.
+        see(&mut a, "@1", "", false);
         assert_eq!(state(&a), (Mode::Full, None, false));
-        a.mode_tick(due);
-        assert_eq!(state(&a), (Mode::Compact, Some(wezterm::mode_var(Mode::Compact)), true));
-        assert_eq!(a.mode_due(), None);
+        // ⌥W to a PDF window: at once.
+        see(&mut a, "@2", "", true);
+        assert_eq!(state(&a), switched(Mode::Compact));
+        drawn(&mut a);
+        // Another PDF window: compact already, nothing to say.
+        see(&mut a, "@5", "", true);
+        assert_eq!(state(&a), (Mode::Compact, None, false));
+        // A fast burst: every hop that changes the mode switches at once.
+        for (w, pin, wide, m) in [("@3", "rail", false, Mode::Rail), ("@4", "", false, Mode::Full), ("@5", "", true, Mode::Compact)] {
+            see(&mut a, w, pin, wide);
+            assert_eq!(state(&a), switched(m), "{w}");
+            drawn(&mut a);
+        }
+        // ⌘⇧B pins rail on this window: at once.
+        see(&mut a, "@5", "rail", true);
+        assert_eq!(state(&a), switched(Mode::Rail));
+        drawn(&mut a);
+        // The same read again (an agent's state moved): nothing.
+        see(&mut a, "@5", "rail", true);
+        assert_eq!(state(&a), (Mode::Rail, None, false));
+        // No client row (suspended, unresolved): the mode stays.
+        a.core.snapshot = Snapshot::parse(&row("main", 1, "@1", &[]));
+        a.follow_mode();
+        assert_eq!(state(&a), (Mode::Rail, None, false));
+    }
+
+    /// The focus notice's probe: with no resolved client it reads nothing
+    /// and changes nothing; with a client tmux doesn't know (no server on
+    /// the test socket, or another client answering) the mode stays.
+    #[test]
+    fn the_probe_changes_nothing_without_an_answer() {
+        use mode::Mode;
+        let mut a = app();
+        a.mode_sent = Some(Mode::Full);
+        a.probe_mode();
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
+        a.link.client = Some("/dev/ttys999".into());
+        a.probe_mode();
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
+    }
+
+    /// The probe's success path: its answer applies the mode at once and
+    /// queues the var once; the refresh that follows (its snapshot showing
+    /// the same window) agrees and changes nothing, no second var. An
+    /// answer for another client changes nothing.
+    #[test]
+    fn the_probe_switches_and_the_refresh_agrees() {
+        use mode::Mode;
+        let mut a = app();
+        let tty = "/dev/ttys999";
+        a.link.client = Some(tty.into());
+        a.mode_sent = Some(Mode::Full);
+        a.core.snapshot = mode_snap("@1", "", false);
+        a.follow_mode();
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
+        // tmux answered for another client: nothing.
+        a.take_probe("@2\x1f\x1f/dev/ttys1\x1f1\n", tty);
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
+        // ⌥W to a PDF window: the focus notice's probe switches at once.
+        a.take_probe("@2\x1f\x1f/dev/ttys999\x1f1\n", tty);
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Compact, Some(wezterm::mode_var(Mode::Compact)), true));
         // (The draw writes it and clears the force.)
         a.mode_out = None;
         a.force = false;
-        // ⌘⇧B pins rail on this window: at once.
-        a.core.snapshot = mode_snap("@4", "rail", true);
-        a.follow_mode(ms(5000));
-        assert_eq!(state(&a), (Mode::Rail, Some(wezterm::mode_var(Mode::Rail)), true));
-        a.mode_out = None;
-        a.force = false;
-        // No client row (suspended, unresolved): the mode stays.
-        a.core.snapshot = Snapshot::parse(&row("main", 1, "@1", &[]));
-        a.follow_mode(ms(6000));
-        a.mode_tick(ms(9000));
-        assert_eq!((state(&a), a.mode_due()), ((Mode::Rail, None, false), None));
-        // Hops that end on a window that wants rail too: no switch, no var.
-        for (k, w) in ["@1", "@3"].into_iter().enumerate() {
-            a.core.snapshot = mode_snap(w, if w == "@3" { "rail" } else { "" }, false);
-            a.follow_mode(ms(10_000 + 100 * k as u64));
-        }
-        a.mode_tick(ms(20_000));
-        assert_eq!((state(&a), a.mode_due()), ((Mode::Rail, None, false), None));
+        // The debounced refresh's snapshot: the same window, nothing more.
+        a.core.snapshot = mode_snap("@2", "", true);
+        a.follow_mode();
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Compact, None, false));
+        assert_eq!(a.mode_sent, Some(Mode::Compact));
     }
 
     /// The first refresh switches at once, wherever the client is; the var
@@ -2251,7 +2370,7 @@ mod tests {
         a.link.client = Some("/dev/ttys999".into());
         a.mode_sent = Some(Mode::Full);
         a.core.snapshot = mode_snap("@7", "", true);
-        a.follow_mode(Instant::now());
+        a.follow_mode();
         assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Compact, Some(wezterm::mode_var(Mode::Compact)), true));
         // Applied again (nothing moved): nothing new to say.
         a.mode_out = None;
