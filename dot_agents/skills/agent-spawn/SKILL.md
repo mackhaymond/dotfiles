@@ -138,7 +138,8 @@ child, or one after another.
 
 After `spawn` you normally **end your turn**. When a child's turn ends you get
 a message (via tmux-mcp `message_agent`: a `<channel>` event for a Claude
-launched with the tmux channel, else a paste into your prompt; attributed to
+launched with the tmux channel, the tmux-inbox plugin for OpenCode, `codex
+queue` for an idle Codex, else a paste into your prompt; attributed to
 the child, so your woken turn ends quietly):
 
 ```
