@@ -231,9 +231,9 @@ built-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers
   launched with `--channels=plugin:tmux-channel@tmux-mcp` (every launcher
   adds it) gets it directly as a `<channel source="inbox" from=… pane=…>`
   event, without touching its prompt box; the result says `via channel`.
-  An idle Codex, or one with a draft in its box, gets it through Codex's
-  own queue (`via codex queue`; a mid-turn Codex takes it when that turn
-  ends). Anything else gets a bracketed paste into its prompt. Either way it
+  An idle Codex gets it through Codex's own queue (`via codex queue`; a
+  draft in its box stays). Anything else (a busy Codex, other harnesses,
+  urgent messages) gets a bracketed paste into its prompt. Either way it
   needs no cooperation from the receiver, and a mid-turn agent mostly takes
   it at its next tool call. Pass `wait_ms` to get its reply back. Messages are
   attributed `[message from @your-handle]` automatically.
