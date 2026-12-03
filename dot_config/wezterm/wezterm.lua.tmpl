@@ -284,6 +284,8 @@ config.keys = {
     { key = "q", mods = "CMD", action = quit_guard },
     { key = "b", mods = "CMD", action = toggle_strip },
     { key = "q", mods = "CMD|SHIFT", action = quit_guard },
+    -- ⌘N off: WezTerm's default SpawnWindow opens a stray window.
+    { key = "n", mods = "CMD", action = wezterm.action.Nop },
 
     {
         key = "t",
