@@ -1,0 +1,66 @@
+#!/bin/bash
+# agy wrapper: gives an interactive agy (Antigravity CLI) a CSRF token that
+# tmux-mcp can use, then execs the real agy (same pid).
+#
+# agy's TUI runs its own language server on two random 127.0.0.1 ports. Its
+# LanguageServerService/SendUserCascadeMessage puts a user turn into the
+# conversation on screen, without touching the prompt box, so tmux-mcp's
+# message_agent can deliver there instead of pasting. The server checks a
+# CSRF token that is random and in memory only, unless agy starts with
+# ANTIGRAVITY_SERVER_CSRF_TOKEN set. So, for an interactive run (stdin and
+# stdout are terminals), this sets a fresh one and leaves it for tmux-mcp in
+#   <records dir>/agy-inbox-<pid>.token   (0600, beside agy-<pid>.json)
+# where <pid> is this process, which exec turns into agy. Tokens of processes
+# that are gone are removed at the next start. Anything else (agy -p, agy
+# acp, agy agentapi, pipes) runs the real agy untouched.
+#
+# The token is inherited by everything agy starts (its tool shells too), so
+# a model that runs `env` can see it: it only opens agy's own loopback ports,
+# and the 0600 file is readable by the same user anyway.
+#
+# The real agy: the first `agy` on PATH that is not this wrapper (by file
+# identity, so a symlink or a copy of it is skipped too), else Homebrew's.
+# AGY_REAL overrides (tests). AGY_WRAPPED=<pid> marks a process that went
+# through a wrapper: one reached again under the same pid (some other copy of
+# the wrapper that this one did not recognise) goes straight to Homebrew's.
+set -u
+
+real=${AGY_REAL:-}
+if [ -z "$real" ] && [ "${AGY_WRAPPED:-}" = "$$" ]; then
+  real=/opt/homebrew/bin/agy
+fi
+if [ -z "$real" ]; then
+  IFS=: read -r -a dirs <<<"${PATH:-}"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && [ -f "$d/agy" ] && [ -x "$d/agy" ] || continue
+    [ "$d/agy" -ef "$0" ] && continue
+    head -c 512 "$d/agy" 2>/dev/null | grep -q 'agy wrapper: gives an interactive agy' && continue
+    real=$d/agy
+    break
+  done
+fi
+[ -n "$real" ] || real=/opt/homebrew/bin/agy
+export AGY_WRAPPED=$$
+
+if [ -t 0 ] && [ -t 1 ]; then
+  dir=${TMUX_ASSISTANT_RESURRECT_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/tmux-assistant-resurrect}
+  dir=${dir%/}
+  dir=${dir//\/\//\/}
+  if (umask 077 && mkdir -p "$dir") 2>/dev/null; then
+    for f in "$dir"/agy-inbox-*.token; do
+      [ -e "$f" ] || continue
+      p=${f##*/agy-inbox-}
+      p=${p%.token}
+      case $p in *[!0-9]*|'') continue ;; esac
+      kill -0 "$p" 2>/dev/null || rm -f "$f"
+    done
+    # A finite read: a launcher that ignores SIGPIPE (Python's subprocess)
+    # would leave `tr </dev/urandom | head` running forever.
+    tok=$(head -c 24 /dev/urandom 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    if [ ${#tok} -eq 48 ] && (umask 077 && printf '%s\n' "$tok" >"$dir/agy-inbox-$$.token") 2>/dev/null; then
+      export ANTIGRAVITY_SERVER_CSRF_TOKEN=$tok
+    fi
+  fi
+fi
+
+exec "$real" "$@"
