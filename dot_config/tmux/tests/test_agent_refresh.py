@@ -493,6 +493,33 @@ class Restart(Base):
         # And it is a candidate no more.
         self.refused(win, "up to date")
 
+    def test_launched_without_the_channel(self):
+        # With claude-channels.sh installed, an up-to-date tab launched without
+        # tmux-mcp's channel is a candidate; its resume adds the flag.
+        lib = self.home / ".config/tmux/scripts/claude-channels.sh"
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(SCRIPTS / "claude-channels.sh", lib)
+        chan = "--channels=plugin:tmux-channel@tmux-mcp"
+        win, sid = self.agent(version=NEW)
+        self.assertIn(f"'{chan}'", self.verdict(win))
+        has, _ = self.agent(args=chan, version=NEW)
+        self.refused(has, "up to date")
+        # Another --channels of its own: closed-tabs.sh keeps it and adds none,
+        # so a restart would not bring the channel: refused (early), never a loop.
+        other, _ = self.agent(args="--channels=plugin:other@x", version=NEW)
+        self.refused(other, "a --channels of its own")
+        # Newer than the installed one: never moved onto an older version.
+        newer, _ = self.agent(version="2.1.400")
+        self.refused(newer, "up to date")
+
+        self.run_it("once", win)
+        argv = [json.loads(x) for x in (self.home / "argv.log").read_text().splitlines()]
+        self.assertIn(chan, argv[-1])
+        self.assertEqual(argv[-1][-2:], ["--resume", sid])
+        self.assertIn(f"restarted {win} (", self.log())
+        self.assertEqual((self.journals(), self.toasts()), ([], []))
+        self.refused(win, "up to date")
+
     def test_launched_with_c_comes_back_by_id(self):
         win, sid = self.agent("-c")
         line = self.verdict(win)

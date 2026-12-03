@@ -1,7 +1,8 @@
 ## Agent refresh
 
 Claude Code updates itself on disk, but a running tab keeps the version it
-started on. A timer restarts idle, outdated tabs **in place, in the
+started on (and its launch flags: a tab started before tmux-mcp's channel
+never gets it). A timer restarts idle, outdated tabs **in place, in the
 background**: the same tab, letter, pin and conversation come back on the
 installed version. Success is silent (the log only); a failure is a toast with
 the command that brings the tab back by hand.
@@ -29,7 +30,13 @@ All of these must hold:
    costs nothing extra.
 5. The running version (the process's own `~/.claude/sessions/<pid>.json`) is
    lower than the version `~/.local/bin/claude` links to, which must be a
-   plain X.Y.Z, executable and over 10 min old.
+   plain X.Y.Z, executable and over 10 min old. **Or** it runs exactly the
+   installed version (never a newer one: no move onto an older binary) but
+   its argv lacks tmux-mcp's channel (`claude-channels.sh` installed, its
+   entry not in `ps`), and the resume command adds the flag (one with another
+   `--channels` of its own does not: refused first thing). It must come back
+   with the channel and still running, else it is a failure like a wrong
+   version, never retried on this version. The log says `(channel)`.
 6. Not on screen on any client.
 7. Nothing lives only in the process: no `ScheduleWakeup` still ahead, no cron
    from the last 8 days that was not deleted, no running `Monitor`, no artifact

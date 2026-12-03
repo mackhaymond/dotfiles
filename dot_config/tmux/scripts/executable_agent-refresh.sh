@@ -15,7 +15,8 @@
 # docs/agent-refresh.md has the rules in prose. In short: a visible, one-pane,
 # non-home claude tab (no abby), `idle` (so already seen) for 2 h+ (past the 1 h
 # prompt-cache TTL: a resume then costs nothing extra), not on screen, running
-# an older version than ~/.local/bin/claude links to, with nothing inside the
+# an older version than ~/.local/bin/claude links to (or launched without
+# tmux-mcp's channel, which the resume adds), with nothing inside the
 # process that a restart would lose, and that `stash.sh check` would park.
 # At most 3 per tick, one after another, longest idle first; none on battery
 # under 40%.
@@ -560,7 +561,7 @@ def jload(path):
         d = json.load(open(path))
         opts = "\x1e".join(k[4:] + US + v for k, v in d.items() if k.startswith("opt:"))
         keys = ("window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told "
-                "draft draft_file draft_done").split()
+                "draft draft_file draft_done why").split()
         out = ["j_%s=%s" % (k, shlex.quote(str(d.get(k, "")))) for k in keys]
         print("\n".join(out + ["j_opts=" + shlex.quote(opts)]))
     except Exception:
@@ -740,6 +741,29 @@ installed() {
     INSTALLED=${t##*/}
 }
 
+# --- the tmux channel ------------------------------------------------------------
+# A tab launched before tmux-mcp's channel (claude-channels.sh) is a candidate
+# like an outdated one: its resume command (closed-tabs.sh's channels_q) adds
+# the flag. No lib (CLAUDE_CHANNELS_LIB, for tests; tests' fake HOME has none):
+# no such candidates.
+CHANNEL_ENTRY="plugin:tmux-channel@tmux-mcp"
+channel_on() {
+    if [ -z "${CLAUDE_CHANNELS_ARG+x}" ]; then
+        # shellcheck disable=SC1090
+        . "${CLAUDE_CHANNELS_LIB:-$HOME/.config/tmux/scripts/claude-channels.sh}" 2>/dev/null || CLAUDE_CHANNELS_ARG=""
+    fi
+    case "${CLAUDE_CHANNELS_ARG:-}" in *"$CHANNEL_ENTRY"*) return 0 ;; esac
+    return 1
+}
+# Its argv names the channel. Unreadable counts as having it (never a restart
+# on a guess).
+has_channel() {   # <pid>
+    local a
+    a=$(ps -ww -o command= -p "$1" 2>/dev/null) && [ -n "$a" ] || return 0
+    case "$a" in *"$CHANNEL_ENTRY"*) return 0 ;; esac
+    return 1
+}
+
 # --- the resume command ----------------------------------------------------------
 # closed-tabs.sh's own lookup, read-only in a subshell that has sourced it
 # (stash.sh's pin_dry_why does exactly this; `pinned-json` is a harmless verb
@@ -829,7 +853,7 @@ journal_of() { printf '%s/%s.json' "$JOURNAL" "${1#@}"; }
 # as it is known.
 judge() {
     local out tool apid sid rc tp shell model
-    c_cmd="" c_draft=""
+    c_cmd="" c_draft="" c_why=""
     s_ver=""
     row_ok; rc=$?
     [ "$rc" = 0 ] || [ "$dry" = 1 ] || return 1
@@ -842,7 +866,19 @@ judge() {
         3) no "the session files could not be read"; return 1 ;;
     esac
     plain_version "$s_ver" || { no "running version unreadable: ${s_ver:-none}"; return 1; }
-    older "$s_ver" "$INSTALLED" || { no "up to date"; return 1; }
+    if older "$s_ver" "$INSTALLED"; then
+        c_why=version
+    elif [ "$s_ver" = "$INSTALLED" ] && channel_on && ! has_channel "$s_pid"; then
+        # Exactly the installed version: never onto an older one (a rolled-back
+        # link, a tab from another, newer binary). Cheap refusal first for one
+        # with a --channels of its own: the resume would keep it and add none.
+        case " $(ps -ww -o command= -p "$s_pid" 2>/dev/null)" in
+            *" --channels"*) no "launched with a --channels of its own"; return 1 ;;
+        esac
+        c_why=channel
+    else
+        no "up to date"; return 1
+    fi
     case "$s_status" in idle|shell) ;; *) no "session status ${s_status:-unknown}"; return 1 ;; esac
     failed_before "$r_win" "$s_sid" "$INSTALLED" && { no "failed before on $INSTALLED (not retried)"; return 1; }
     [ -e "$(journal_of "$r_win")" ] && { no "a restart is already in flight"; return 1; }
@@ -901,6 +937,9 @@ judge() {
         *) no "its model could not be set"; return 1 ;;
     esac
     case "$c_cmd$s_cwd" in *[[:cntrl:]]*) no "control characters in the resume command"; return 1 ;; esac
+    if [ "$c_why" = channel ]; then
+        case "$c_cmd" in *"$CHANNEL_ENTRY"*) ;; *) no "its resume would not add the channel"; return 1 ;; esac
+    fi
     return 0
 }
 # The leading space keeps it out of the shell's history.
@@ -942,7 +981,7 @@ pending_toasts() {
 
 j_load() {   # <journal> → j_*; 1 = unreadable, 3 = could not ask
     local f out rc
-    for f in window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told draft draft_file draft_done opts; do eval "j_$f=''"; done
+    for f in window pane pane_pid pid sid cwd cmd line from to title ts server phase typed told draft draft_file draft_done why opts; do eval "j_$f=''"; done
     out=$(helper jload "$1" 2>/dev/null); rc=$?
     [ "$rc" -le 1 ] || return 3
     eval "$out"
@@ -1251,9 +1290,21 @@ finish() {   # <journal>
     # The sidebar and the notch redraw on this notice (agent-tab-indicator.sh).
     local notice="${AGENT_STATE_NOTICE-com.mackhaymond.tmux.agent-state}"
     [ -n "$notice" ] && notifyutil -p "$notice" >/dev/null 2>&1
+    # Read here, not with has_channel: a process gone since it registered (it
+    # died on startup) is a failure, not a success.
+    if [ "$j_why" = channel ]; then
+        case "$(ps -ww -o command= -p "$s_pid" 2>/dev/null)" in
+            *"$CHANNEL_ENTRY"*) ;;
+            "") fail "$1" "it came back and then exited"; return 1 ;;
+            *)
+                [ "$s_sid" = "$j_sid" ] || record_failed "$j_window" "$s_sid" "$j_to" "same, under its new session id"
+                fail "$1" "it came back without tmux-mcp's channel" running
+                return 1 ;;
+        esac
+    fi
     if plain_version "$s_ver" && ! older "$s_ver" "$j_to"; then
         rm -f "$1" "$TOASTS/restarting-${j_window#@}"
-        say "restarted $j_window ($j_title): $j_from → $s_ver, session $s_sid"
+        say "restarted $j_window ($j_title): $j_from → $s_ver${j_why:+ ($j_why)}, session $s_sid"
         return 0
     fi
     [ "$s_sid" = "$j_sid" ] || record_failed "$j_window" "$s_sid" "$j_to" "same, under its new session id"
@@ -1371,7 +1422,7 @@ restart() {
     # "killing" from before the last look: nothing but the kill comes after it.
     if ! { helper jset "$j" phase killing ts "$(date +%s)" server "$SERVER_START" window "$win" pane "$r_pane" pane_pid "$r_ppid" \
             pid "$pid" sid "$s_sid" cwd "$s_cwd" cmd "$c_cmd" line "$(resume_line "$s_cwd" "$c_cmd")" from "$s_ver" to "$INSTALLED" \
-            title "$r_title" ${kv[@]+"${kv[@]}"} && j_load "$j"; }; then
+            why "$c_why" title "$r_title" ${kv[@]+"${kv[@]}"} && j_load "$j"; }; then
         rm -f "$j"; no "could not write the journal"; return 3
     fi
     if ! last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"; then
@@ -1391,7 +1442,7 @@ restart() {
     fi
     kill -TERM "$pid" 2>/dev/null
     helper jset "$j" phase signalled
-    say "restarting $win ($j_title): $j_from → $j_to, pid $pid, session $j_sid${j_draft_file:+, its draft kept in $j_draft_file}"
+    say "restarting $win ($j_title): $j_from → $j_to${j_why:+ ($j_why)}, pid $pid, session $j_sid${j_draft_file:+, its draft kept in $j_draft_file}"
     bring_back "$j"
 }
 
