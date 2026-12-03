@@ -297,8 +297,9 @@ Hidden-ness of a session: `tmux display -p -t '=stash' '#{@space_hidden}'`
    agent takes it at its next tool call). A Claude or abby tab launched with
    the tmux channel gets it directly as a `<channel source="inbox">` event and
    the result says `via channel`; an idle Codex gets it through `codex queue`
-   (`via codex queue`) and an OpenCode tab through its tmux-inbox plugin
-   (`via opencode inbox`), a draft in its box staying either way; every
+   (`via codex queue`), an OpenCode tab through its tmux-inbox plugin
+   (`via opencode inbox`) and a Copilot tab with extensions on through its
+   tmux-inbox extension (`via copilot inbox`), a draft in its box staying; every
    other case gets a bracketed paste into its prompt.
 2. **No tmux MCP tools** (a client without it configured, an OpenCode
    subagent, or the tools failed to load): call the same server from the

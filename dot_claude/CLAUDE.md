@@ -233,7 +233,8 @@ built-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers
   event, without touching its prompt box; the result says `via channel`.
   An idle Codex gets it through Codex's own queue (`via codex queue`), and
   an OpenCode tab through its tmux-inbox plugin (`via opencode inbox`, busy
-  or not); either way a draft in its box stays. Anything else (a busy or
+  or not), a Copilot tab through its tmux-inbox extension when Copilot has
+  extensions on (`via copilot inbox`); a draft in its box stays. Anything else (a busy or
   urgent-messaged Codex, an OpenCode dialog or home screen, other
   harnesses) gets a bracketed paste into its prompt. Either way it
   needs no cooperation from the receiver, and a mid-turn agent mostly takes

@@ -96,6 +96,10 @@ code/various_scripts/.DS_Store
 # The user MCP servers: the tmux MCP over stdio (private_dot_copilot/
 # mcp-config.json.tmpl says why not HTTP).
 !.copilot/mcp-config.json
+# tmux-mcp's direct delivery into Copilot (the tmux-inbox extension).
+!.copilot/extensions
+!.copilot/extensions/tmux-inbox
+!.copilot/extensions/tmux-inbox/extension.mjs
 .opencode/**
 .config/opencode/node_modules/**
 .config/opencode/cache/**
