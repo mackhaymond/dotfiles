@@ -642,15 +642,15 @@ function withSessionLock(sessionId: string, fn: (state: SessionState) => void): 
   }
 }
 
-// rememberSourceWrites: union-add canonical chezmoi-source paths (verbatim
-// semantics; always runs - no exit_code skip). Heuristic: a write-intent
-// segment contributes EVERY path token, reads included, so these are NOT
-// exact claims — see claimExactWrites for that.
+// rememberSourceWrites: union-add canonical chezmoi-source paths (always runs,
+// no exit_code skip): the parsed write targets of a shell call, which a failed
+// call may or may not have written, so unlike claimExactWrites they are not
+// claimed. The source root itself is never a path of work.
 function rememberSourceWrites(state: SessionState, rawPaths: string[]): void {
   const set = new Set(state.touchedPaths)
   for (const raw of rawPaths) {
     const p = normalizePath(raw)
-    if (isInChezmoiSource(p)) {
+    if (isInChezmoiSource(p) && p !== CHEZMOI_SOURCE_DIR) {
       set.add(p)
     }
   }
@@ -666,7 +666,7 @@ function claimExactWrites(state: SessionState, rawPaths: string[]): void {
   const exact = new Set(state.exactPaths)
   for (const raw of rawPaths) {
     const p = normalizePath(raw)
-    if (isInChezmoiSource(p)) {
+    if (isInChezmoiSource(p) && p !== CHEZMOI_SOURCE_DIR) {
       set.add(p)
       exact.add(p)
       writeClaim(p, OWNER)
@@ -1213,12 +1213,135 @@ function isDirectory(p: string): boolean {
 // directory that doesn't exist where we think we are goes who-knows-where),
 // `cd -`, bare `cd`, `popd`. A bare expansion in a non-path, non-target spot
 // (`tmux capture-pane -t $w`, `sleep $n`) is NOT unknown — the polling loops
-// of incident 2 must stay gated.
+// of incident 2 must stay gated. (Its helpers come first; it follows them.)
+
+// The absolute / ~ paths a command names, normalized — minus the degenerate
+// ones that only data produces: a run of slashes (`//`, a comment in the
+// heredoc'd JS/TS/Swift of half the commands here) is the root, and $HOME
+// seen only in a heredoc body, or as a bare `~` inside quotes ("takes ~ 2
+// min", which the shell never expands), "reaches" everything. A `"$HOME/"`
+// in quotes IS expanded and counts (`rsync -a stage/ "$HOME/"`); so does any
+// `~` / $HOME outside quotes. A bare `/` never counts: its only real use,
+// `cd /`, is a hop judged on its own.
+function namedPaths(text: string): string[] {
+  const home = normalizePath(process.env.HOME || "/")
+  let homeIsShell: boolean | undefined
+  const out: string[] = []
+  for (const p of pathsFromBashCommand(text)) {
+    const n = normalizePath(p)
+    if (n === "/") continue
+    if (n === home) {
+      homeIsShell ??= (() => {
+        const shell = blankHeredocBodies(text, false)
+        const bareTildeOutsideQuotes = pathsFromBashCommand(stripQuoted(shell)).some((q) => normalizePath(q) === home)
+        const expandedHome = pathsFromBashCommand(shell).some((q) => q !== "~" && q !== "~/" && normalizePath(q) === home)
+        return bareTildeOutsideQuotes || expandedHome
+      })()
+      if (!homeIsShell) continue
+    }
+    out.push(n)
+  }
+  return out
+}
+
+// Heredoc bodies blanked to spaces, lengths kept (so offsets still line up).
+// quotedOnly: just the `<<'EOF'` / `<<"EOF"` ones, whose bodies the shell
+// does not expand; otherwise every heredoc, whose body is data either way.
+function blankHeredocBodies(s: string, quotedOnly: boolean): string {
+  const re = quotedOnly
+    ? /(<<-?[ \t]*(['"])(\w+)\2[^\n]*\n)([\s\S]*?)(\n[ \t]*\3[ \t]*(?=\n|$))/g
+    : /(<<-?[ \t]*(['"]?)(\w+)\2[^\n]*\n)([\s\S]*?)(\n[ \t]*\3[ \t]*(?=\n|$))/g
+  return s.replace(re, (_m, head, _q, _d, body, term) => head + body.replace(/[^\n]/g, " ") + term)
+}
+
+// Quoted strings blanked to spaces, lengths kept.
+function blankQuotes(s: string): string {
+  return s.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (m) => m[0] + " ".repeat(Math.max(0, m.length - 2)) + m[m.length - 1])
+}
+
+// `X=<literal>` (or `export X=…`) assigned exactly once in this command, as a
+// whole top-level statement — at the start or after `;` / a newline, ended by
+// `;`, `&&` or a newline, outside any ( … ), heredoc body or if/while/for/case
+// — and not by any other means (`X=… cmd` prefix, `|| X=…`, `read X`,
+// `for X in`, `X+=`, `X=$(…)`): its `$X` / `${X}` uses AFTER that statement
+// become the literal. Everything else stays an unknown expansion (the pty is
+// persistent: an earlier call may have set it to anything).
+const TOP_ASSIGN_RE =
+  /(^|[;\n])([ \t]*)(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=('[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|()<>$`'"\\]+)[ \t]*(?=;|&&|\n|$)/g
+function inlineLiteralVars(cmd: string): string {
+  const shell = blankQuotes(blankHeredocBodies(cmd, false))
+  // A `source`/`.` of a file may set anything: then nothing is inlined.
+  if (/(?:^|[;&|(\n])[ \t]*(?:source|\.)[ \t]/.test(shell)) return cmd
+  // Assignments after a control construct or `||` may not run: only those
+  // before the first one count. One scan, not one per assignment.
+  const fence = shell.search(/(?:^|[\s;&|(])(?:if|while|until|for|case|select)\b|\|\|/)
+  // ( … ) / { … } nesting depth at each offset: a subshell's or a function
+  // body's assignment is not this shell's.
+  const depthAt: number[] = new Array(shell.length + 1)
+  depthAt[0] = 0
+  for (let i = 0; i < shell.length; i++) {
+    const c = shell[i]
+    depthAt[i + 1] = depthAt[i] + (c === "(" || c === "{" ? 1 : c === ")" || c === "}" ? -1 : 0)
+  }
+  const accepted = new Map<string, { value: string; end: number }[]>()
+  for (const m of shell.matchAll(TOP_ASSIGN_RE)) {
+    const at = m.index! + m[1].length
+    if (depthAt[at] !== 0 || (fence >= 0 && fence <= at)) continue
+    const raw = cmd.slice(at, m.index! + m[0].length) // the real (unblanked) text
+    const vm = /=('[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|()<>$`'"\\]+)/.exec(raw)
+    if (!vm) continue
+    const list = accepted.get(m[3]) ?? []
+    list.push({ value: vm[1].replace(/^(['"])([\s\S]*)\1$/, "$2"), end: m.index! + m[0].length })
+    accepted.set(m[3], list)
+  }
+  let out = cmd
+  // Replace from the right, so earlier offsets stay valid.
+  const jobs: { name: string; value: string; end: number }[] = []
+  for (const [name, list] of accepted) {
+    if (list.length !== 1) continue
+    const any = shell.match(new RegExp(String.raw`(?<=^|[\s;&|(])(?:export[ \t]+)?${name}\+?=`, "g")) ?? []
+    if (any.length !== 1) continue
+    if (new RegExp(String.raw`(?:^|[\s;&|(])(?:read|for|select|local|declare|typeset)\b[^;&|\n]*\b${name}\b`).test(shell)) continue
+    jobs.push({ name, ...list[0] })
+  }
+  for (const j of jobs.sort((a, b) => b.end - a.end)) {
+    out = out.slice(0, j.end) + out.slice(j.end).replace(new RegExp(String.raw`\$\{${j.name}\}|\$${j.name}(?![A-Za-z0-9_])`, "g"), () => j.value)
+  }
+  return out
+}
+
+// The directory a command moves to before doing anything else: its first
+// segment is `cd`/`pushd` to a literal absolute (or ~) directory that exists,
+// chained with `&&` (or alone). null otherwise.
+function cwdsAfterLeadingCd(cmd: string): string[] | null {
+  const m =
+    /^\s*(?:cd|pushd)(?:[ \t]+(?:-[LPe@]+|--))*[ \t]+(?:'([^']*)'|"([^"$`\\]*)"|([^\s;&|()$`'"\\]+))[ \t]*(?:&&|$)/.exec(
+      expandHomeVars(cmd),
+    )
+  const t = m ? (m[1] ?? m[2] ?? m[3]) : undefined
+  if (!t || !(t.startsWith("/") || t === "~" || t.startsWith("~/"))) return null
+  const d = normalizePath(t)
+  return isDirectory(d) ? [d] : null
+}
+
 function shellReachesChezmoi(cmd: string, cwds: string[] | null): boolean {
-  if (!cwds || cwds.length === 0) return true
+  // `X=/literal; … > $X/out`: an expansion of a variable this same command
+  // set to a literal is that literal, not an unknown (2026-12-03).
+  cmd = inlineLiteralVars(cmd)
+  // A command that opens with `cd <absolute dir> &&` runs everything else
+  // from there, wherever its shell started: the start is moot. Before
+  // 2026-12-03 an unknown start (a named pty this very call creates has no
+  // tmux window yet at PreToolUse) attributed every such call, and a known
+  // start in $HOME (which always reaches) did too.
+  const lead = cwdsAfterLeadingCd(cmd)
+  if (lead) cwds = lead
+  else if (!cwds || cwds.length === 0) return true
   const managed = readManagedCache().paths
   const text = expandHomeVars(cmd) // $HOME / ${HOME} forms become absolute paths
-  const live = outsideSingleQuotes(text)
+  // What the shell expands: not single-quoted text, and not the body of a
+  // quoted-delimiter heredoc (`<<'EOF'`), where `${x}/y` is a template
+  // literal of the script being fed in. Path words there still count below.
+  const live = outsideSingleQuotes(blankHeredocBodies(text, true))
   const reaches = (p: string) => isInChezmoiSource(p) || touchesManagedPath(p, managed) || dirReachesChezmoi(p, managed)
 
   // Expansions used as paths, or as a write target.
@@ -1253,8 +1376,11 @@ function shellReachesChezmoi(cmd: string, cwds: string[] | null): boolean {
   }
   if (dirs.some((d) => dirReachesChezmoi(d, managed))) return true
   // Absolute / ~ paths named anywhere (`make -C ~/.config/tmux/scripts`,
-  // `git -C`, `--prefix=/…`): a directory argument is a cwd too.
-  for (const p of pathsFromBashCommand(text)) if (reaches(normalizePath(p))) return true
+  // `git -C`, `--prefix=/…`): a directory argument is a cwd too. Not a bare
+  // run of slashes: `//` is a comment in the heredoc'd JS/TS/Swift of half the
+  // commands here, and as a "path" it was the root, which reaches everything
+  // (2026-12-03). A real `cd /` is a hop, judged above.
+  for (const n of namedPaths(text)) if (reaches(n)) return true
   for (const tok of text.split(/[\s'"|;&()<>`=:]+/)) {
     if (!tok || tok.startsWith("/") || tok.startsWith("~") || tok.startsWith("$")) continue
     if (!tok.split("/").includes("..")) continue
@@ -1270,16 +1396,39 @@ function shellReachesChezmoi(cmd: string, cwds: string[] | null): boolean {
 function shouldAttribute(name: unknown, cmd: string): boolean {
   if (!isShellTool(name) || !cmd.trim()) return false
   if (/(^|[;&|(\n]\s*)[A-Za-z_][A-Za-z0-9_]*=\S*\s+\S/.test(cmd)) return true
-  return !isReadOnlyShellCommand(cmd)
+  return !isReadOnlyShellCommand(withoutReadOnlyChezmoi(cmd))
+}
+
+// The read-only classifier doesn't know chezmoi, so `cd "$(chezmoi
+// source-path)" && git log -- <path>` — an inspection — counted as a possible
+// write (2026-12-03). chezmoi subcommands that never write files are swapped
+// for neutral stand-ins before classifying: a `$(chezmoi source-path …)` /
+// `$(chezmoi target-path …)` for a literal path, any other read-only call for
+// `true`. Anything else on the line (a redirect, a pipe into a writer, another
+// command) is still classified as written.
+const RO_CHEZMOI_SUBST = /\$\(\s*chezmoi\s+(?:source-path|target-path)\b[^()`;&|]*\)/g
+const RO_CHEZMOI_CALL =
+  /(?<=^|[\s;&|(])chezmoi\s+(?:source-path|target-path|status|managed|unmanaged|ignored|data|cat|cat-config|dump|verify|doctor|help)\b[^;&|()\n`<>]*/g
+// chezmoi's global `-o/--output <path>` writes that file instead of stdout.
+const CHEZMOI_OUTPUT_FLAG = /(?:^|\s)(?:-o|--output)(?:=|\s|$)|(?:^|\s)-o\S/
+function withoutReadOnlyChezmoi(cmd: string): string {
+  const keepIfOutput = (m: string, stand: string) => (CHEZMOI_OUTPUT_FLAG.test(m) ? m : stand)
+  return cmd.replace(RO_CHEZMOI_SUBST, (m) => keepIfOutput(m, "/chezmoi-source")).replace(RO_CHEZMOI_CALL, (m) => keepIfOutput(m, "true "))
 }
 
 // Something that can matter for chezmoi: names chezmoi or its source tree,
-// opens an editor, or names a managed live path.
+// opens an editor, or names a managed live path. The editor must be in
+// COMMAND position — a line's start, after `;` `&` `|` `(` or a backtick, or
+// at the start of a quoted string (`sh -c 'nvim dot_x'`) — and outside
+// heredoc bodies: "course code" in a heredoc'd script, or `git commit -m "fix
+// the code path"`, is not VS Code (2026-12-03).
+const EDITOR_CMD_RE =
+  /(?:^|[;&|(`\n]|["'])[ \t]*(?:(?:sudo|command|exec|env)[ \t]+(?:-\S+[ \t]+)*)?(?:n?vim?|vi|nano|emacs|hx|micro|code|subl)(?=$|[\s"';&|)])/m
 function chezmoiRelevant(text: string): boolean {
   if (/\bchezmoi\b/.test(text) || text.includes(CHEZMOI_SOURCE_DIR) || text.includes("~/.local/share/chezmoi")) return true
-  if (/(^|[\s;&|("'`])(n?vim?|vi|nano|emacs|hx|micro|code|subl)(\s|$|["'])/.test(text)) return true
+  if (EDITOR_CMD_RE.test(blankHeredocBodies(text, false))) return true
   const managed = readManagedCache().paths
-  return pathsFromBashCommand(text).some((p) => touchesManagedPath(normalizePath(p), managed))
+  return namedPaths(text).some((p) => touchesManagedPath(p, managed))
 }
 
 // The tool result's own leading text (not the command's output, which may
@@ -1357,12 +1506,18 @@ function sweepLingering(state: SessionState): void {
 
 // `snap` (the call's PreToolUse dirty-set snapshot) turns on the content
 // filter for (a); without it (a) is the plain mtime test.
+// `call`: the shell call's command and starting cwds, for the ALREADY-DIRTY
+// test below (absent: a lingering sweep, which has no single command and no
+// snapshot).
 function attributeSessionWrites(
   state: SessionState,
   start: number,
   managed: string[],
   snap?: Map<string, string>,
+  call?: { cmd: string; cwds: string[] | null },
 ): void {
+  let names: ((rel: string) => boolean) | undefined
+  const named = (rel: string) => (names ??= sourcePathNamer(call!.cmd, call!.cwds))(rel)
   const now = Date.now()
   const since = start > 0 ? start - ATTRIB_SLACK_MS : 0
   const inWindow = (ms: number) => since > 0 && ms >= since && ms <= now + 1000
@@ -1370,6 +1525,7 @@ function attributeSessionWrites(
   const live = new Set(state.liveTouched)
   let added = 0
   let sameContent = 0
+  let othersWork = 0
 
   // (a) working tree. git unavailable / not a repo: heuristics alone.
   for (const rel of sourceDirtyRels() ?? []) {
@@ -1391,6 +1547,17 @@ function attributeSessionWrites(
     // nothing of ours to commit there.
     if (snap && !changedSinceSnapshot(abs, snap.get(rel))) {
       sameContent++
+      continue
+    }
+    // ALREADY DIRTY when the call began, and not ours (not in touched):
+    // someone else's work in progress. A change to it during our call is
+    // theirs too, unless the command names that file (or its directory, or
+    // runs something that rewrites unnamed tracked files). 2026-12-03: an
+    // OpenCode tab editing ~14 dirty tv-picker files all morning got them
+    // blamed on a session working only in another repo, whose calls merely
+    // overlapped its writes.
+    if (snap && snap.has(rel) && call && !named(rel)) {
+      othersWork++
       continue
     }
     touched.add(abs)
@@ -1453,7 +1620,106 @@ function attributeSessionWrites(
 
   state.touchedPaths = [...touched]
   state.liveTouched = [...live]
-  if ((added > 0 || sameContent > 0) && VERBOSE) debugLog("attributed by evidence", { added, sameContent, since })
+  if ((added > 0 || sameContent > 0 || othersWork > 0) && VERBOSE)
+    debugLog("attributed by evidence", { added, sameContent, othersWork, since })
+}
+
+// Chezmoi's source-name attributes, stripped to get a target's name back:
+// dot_zshrc.tmpl -> .zshrc, executable_tv -> tv.
+const SOURCE_ATTR_PREFIX_RE =
+  /^(?:(?:after|before|create|empty|encrypted|exact|executable|external|literal|modify|once|onchange|private|readonly|remove|run|symlink)_)+/
+
+function targetNameOf(sourceBase: string): string {
+  let b = sourceBase.replace(/\.(?:tmpl|literal|age|asc)$/, "").replace(SOURCE_ATTR_PREFIX_RE, "")
+  if (b.startsWith("dot_")) b = "." + b.slice(4)
+  return b
+}
+
+// Does a shell command plausibly write a given (repo-relative) source path?
+// Built once per call (the text scans don't repeat per file). True when it:
+//   - names the path, its file name, or its target's path or name (`chezmoi
+//     edit ~/.zshrc` for dot_zshrc) — anywhere, heredoc'd scripts included
+//     (`Path('…/ModelTests.swift').write_text(…)`); names match as whole path
+//     words (`tv` is not in `tvOS`), and a bare name must be distinctive;
+//   - names a directory holding it (below the top level) AS an argument or
+//     under a glob — `chezmoi add ~/.config/tv`, `…/picker/*.swift` — not as
+//     the way to some other file (`~/.local/bin/agent-spawn` names no other
+//     file in .local/bin);
+//   - has a glob that matches it (`sed -i … *.swift`, `${src}/**/*.swift`);
+//   - runs, as shell (not in quotes or a heredoc), something that rewrites
+//     files without naming them: `chezmoi re-add`/`merge-all`/`import`,
+//     `patch`, or git `apply/am/cherry-pick/revert/checkout/restore/stash/
+//     merge/rebase/pull/reset` in the source repo (it names the source, or
+//     the shell stood in it or somewhere unknown: `cwds`).
+// Generous on purpose: it only decides whether an ALREADY-dirty file's change
+// during our call may be ours.
+function sourcePathNamer(cmd: string, cwds: string[] | null): (rel: string) => boolean {
+  const text = expandHomeVars(cmd)
+  const shell = stripQuoted(text)
+  // `cd "$(chezmoi source-path)"` is quoted but runs: only heredoc data is
+  // not the shell's here.
+  const namesSource =
+    /\bchezmoi\b/.test(blankHeredocBodies(text, false)) || text.includes(CHEZMOI_SOURCE_DIR) || text.includes("~/.local/share/chezmoi")
+  const start = cwdsAfterLeadingCd(cmd) ?? cwds
+  const inSource = !start || start.length === 0 || start.some(isInChezmoiSource) || namesSource
+  const bulk =
+    /(?:^|[\s;&|(`])chezmoi\s+(?:-\S+\s+)*(?:re-add|merge-all|import)\b/.test(shell) ||
+    /(?:^|[;&|(`\n])[ \t]*patch(?=$|[\s;&|)])/.test(shell) || // `patch` the command, not `npm version patch`
+    (inSource && new RegExp(`${GIT_PREFIX}(?:apply|am|cherry-pick|revert|checkout|restore|stash|merge|rebase|pull|reset)\\b`).test(shell))
+  if (bulk) return () => true
+  // Glob tokens, collected once, linearly: split into words, keep the ones
+  // with a glob character and a literal file-name part (`*`, `**`, `.*` —
+  // Python's `*args`, a regex — match everything and name nothing).
+  const src = CHEZMOI_SOURCE_DIR + "/"
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const globs: RegExp[] = []
+  for (let tok of text.split(/[\s'"|;&()<>`=]+/)) {
+    if (!/[*?[]/.test(tok)) continue
+    if ((tok.split("/").pop() ?? "").replace(/[^A-Za-z0-9_]/g, "").length < 2) continue
+    // A run of stars is one `**`, and a token with more than a few stars is
+    // data (a masked key `****…1234`), not a path pattern: never let a
+    // pattern grow chained `.*`s, whose failing matches backtrack
+    // exponentially.
+    tok = tok.replace(/\*{3,}/g, "**")
+    if ((tok.match(/\*/g) ?? []).length > 6) continue
+    if (tok.startsWith("/")) {
+      if (!tok.startsWith(src)) continue
+      tok = tok.slice(src.length)
+    } else tok = tok.replace(/^(?:\.\/)+/, "")
+    const pat = tok.includes("/") ? tok : "**/" + tok // a bare pattern: the file name, in whatever dir
+    const re = esc(pat)
+      .replace(/\\\*\\\*\//g, "(?:.*/)?")
+      .replace(/\\\*\\\*/g, ".*")
+      .replace(/\\\*/g, "[^/]*")
+      .replace(/\\\?/g, "[^/]")
+      .replace(/\\\[/g, "[")
+      .replace(/\\\]/g, "]")
+    try {
+      globs.push(new RegExp(`^(?:.*/)?${re}$`))
+    } catch {
+      /* not a pattern (`[[`): names nothing */
+    }
+    if (globs.length > 200) break // enough: a heredoc full of patterns names nothing more
+  }
+  return (rel: string) => {
+    const parts = rel.split("/")
+    const tparts = parts.map(targetNameOf)
+    const files = new Set([rel, tparts.join("/"), parts[parts.length - 1], tparts[tparts.length - 1]])
+    for (const n of files) {
+      // A bare file name must be distinctive: `tv` (executable_tv's target)
+      // is a word in any prose; `.zshrc`, `ModelTests.swift` are not.
+      if (!n.includes("/") && !n.includes(".") && n.length < 5) continue
+      if (new RegExp(`(?<![A-Za-z0-9_.-])${esc(n)}(?![A-Za-z0-9_-])`).test(text)) return true
+    }
+    for (let i = 2; i < parts.length; i++) {
+      for (const d of new Set([parts.slice(0, i).join("/"), tparts.slice(0, i).join("/")])) {
+        // the directory itself as a word, or followed by a glob component
+        const dirRe = new RegExp(`(?<![A-Za-z0-9_.-])${esc(d)}(?:/?(?=$|[\\s'";&|)<>])|/(?=[^\\s'";&|)<>/]*[*?[]))`)
+        if (dirRe.test(text)) return true
+      }
+    }
+    return globs.some((g) => g.test(rel))
+  }
 }
 
 // Fresh `chezmoi managed` list (files, dirs, symlinks; absolute). NOT the TTL
@@ -1481,7 +1747,7 @@ function currentManagedTargets(): Set<string> | undefined {
 // FAIL-QUIET: any chezmoi error -> nothing drifted (the hard guards still run).
 function driftedTargets(state: SessionState): { drifted: string[]; keepSources: Set<string> } {
   const none = { drifted: [] as string[], keepSources: new Set<string>() }
-  const sources = [...new Set(state.touchedPaths)].filter((p) => isInChezmoiSource(p))
+  const sources = [...new Set(state.touchedPaths)].filter((p) => isInChezmoiSource(p) && p !== CHEZMOI_SOURCE_DIR)
   if (sources.length === 0 && state.liveTouched.length === 0) return none
 
   const targetToSource = new Map<string, string>()
@@ -1740,8 +2006,13 @@ const WRITE_PATTERNS: RegExp[] = [
   /(?:^|[\s|;&({`])dd\s+[^|;&]*\bof=/,
 ]
 
+// A redirect into /dev/null (or a std stream / tty / fd) writes no file:
+// `grep … 2>/dev/null` is a read.
+const DEV_REDIRECT_RE = /(?:[0-9]*&?>>?|&>>?)[|!]?\s*['"]?\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)['"]?(?=$|[\s;&|)])/g
+
 function bashHasWriteIntent(cmd: string): boolean {
-  for (const re of WRITE_PATTERNS) if (re.test(cmd)) return true
+  const c = cmd.replace(DEV_REDIRECT_RE, " ")
+  for (const re of WRITE_PATTERNS) if (re.test(c)) return true
   return false
 }
 
@@ -2716,7 +2987,12 @@ function handlePostToolUse(input: any): void {
       shellCmd = cmd
       const resolvedWorkdir = workdir || input.cwd
       if (cmd) {
-        const paths: string[] = []
+        // Only parsed WRITE TARGETS are remembered. Until 2026-12-03 a
+        // write-intent segment remembered every path it named, reads
+        // included, so `grep -rl x ~/.local/share/chezmoi 2>/dev/null` put
+        // the whole source tree on the session's record. A writer the
+        // parser can't see (a heredoc'd script, an editor) is the evidence
+        // attribution's job: it records what actually changed.
         const targets: string[] = []
         // Relative targets resolve against the source-tree directories the
         // shell stands in at that segment (walkSegmentCwds `cur`, from the
@@ -2731,10 +3007,9 @@ function handlePostToolUse(input: any): void {
             srcDirs.length === 0
               ? ps
               : ps.flatMap((p) => (p.startsWith("/") || p.startsWith("~") ? [p] : srcDirs.map((d) => resolveAgainstWorkdir(p, d))))
-          paths.push(...resolveSeg([...pathsFromBashCommand(seg), ...targetPaths]))
-          targets.push(...resolveSeg(targetPaths))
+          targets.push(...resolveSeg(targetPaths.filter((p) => !/^\/dev\//.test(p))))
         }
-        rememberSourceWrites(state, paths)
+        rememberSourceWrites(state, targets)
         if (!shellCallFailed(input)) claimExactWrites(state, targets)
       }
     }
@@ -2754,7 +3029,8 @@ function handlePostToolUse(input: any): void {
     // A lingering window starts before this call's snapshot was taken, so the
     // snapshot can't vouch for it: mtime-only then.
     const snap = callAttributes && !lingering ? stamp?.snap : undefined
-    if (starts.length > 0) attributeSessionWrites(state, Math.min(...starts), readManagedCache().paths, snap)
+    if (starts.length > 0)
+      attributeSessionWrites(state, Math.min(...starts), readManagedCache().paths, snap, snap ? { cmd: shellCmd, cwds: stamp?.cwds ?? null } : undefined)
     if (state.lingerUntil > 0 && now > state.lingerUntil) state.lingerUntil = 0 // final sweep done
     if (outlivesCall(input, name, ti, shellCmd)) state.lingerUntil = now + LINGER_MS
     state.lastSeenAt = now

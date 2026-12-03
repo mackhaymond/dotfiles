@@ -283,6 +283,30 @@ const GATE_CASES: [string, "Bash" | "mcp__pty__run", string, boolean][] = [
   // 4: absolute directory arguments
   ["4: git -C under ~/.config/tmux (holds tmux.conf)", "mcp__pty__run", "git -C ~/.config/tmux/plugins/x gc", true],
   ["4: absolute dir arg elsewhere stays gated", "mcp__pty__run", `make -C ${"/usr/local/share"}`, false],
+  // 2026-12-03: data that read as shell
+  ["5: a `//` comment in a heredoc is not the root", "mcp__pty__run", "python3 - <<'EOF'\n// rewrite the title\nprint(1)\nEOF", false],
+  ["5: `code` in a heredoc is not an editor", "mcp__pty__run", "python3 - <<'EOF'\n# A leading course code aside\nprint(1)\nEOF", false],
+  ["5: an editor outside quotes still counts", "mcp__pty__run", "code b.txt", true],
+  ["5: a $VAR write target set to a literal in the same command", "mcp__pty__run", "L=/tmp/deploy.log; ./deploy.sh > $L 2>&1", false],
+  ["5: ${VAR}/x set to a literal in the same command", "mcp__pty__run", 'SP=/tmp/sp; ./tail.sh > "${SP}/tail.jsonl"', false],
+  ["5: ${x}/ in a <<'EOF' heredoc is the script's, not the shell's", "mcp__pty__run", "cat >> t.ts <<'EOF'\nconst u = `${base}/x`\nEOF", false],
+  ["5: ${x}/ in an unquoted <<EOF heredoc is the shell's", "mcp__pty__run", "cat >> t.ts <<EOF\nconst u = ${D}/x\nEOF", true],
+  ["5: a prefix assignment sets the var only for its command", "mcp__pty__run", "D=/tmp/x true; echo hi > $D/b.txt", true],
+  ["5: a conditional assignment stays unknown", "mcp__pty__run", "[ -d /nope ] || D=/tmp; cp f $D/b.txt", true],
+  ["5: a subshell assignment stays unknown", "mcp__pty__run", "(D=/tmp); cp f $D/b.txt", true],
+  ["5: an assignment in a heredoc body is data", "mcp__pty__run", "cat > run.sh <<'EOF'\nD=/tmp\nEOF\ncp f $D/b.txt", true],
+  ["5: a use before the assignment is the old value", "mcp__pty__run", "cp f $D/b.txt; D=/tmp", true],
+  ["5: an editor inside sh -c quotes still counts", "mcp__pty__run", "sh -c 'nvim b.txt'", true],
+  ["5: `code` in a commit message is not an editor", "mcp__pty__run", 'git commit -qm "fix the code path"', false],
+  ["5: `vi` mid-sentence in quotes is not an editor", "mcp__pty__run", "./note.sh 'open it in vi later'", false],
+  // (`rsync`/`cp` into "$HOME/" is denied outright by the PreToolUse block)
+  ["5: a quoted \"$HOME/\" is expanded and reaches", "mcp__pty__run", 'cd /tmp && ./sync.sh --to "$HOME/"', true],
+  ["5: a quoted \"${HOME}/\" too", "mcp__pty__run", 'cd /tmp && ./sync.sh --to "${HOME}/"', true],
+  ["5: an assignment in a function body is not this shell's", "mcp__pty__run", "f() {\nD=/tmp\n}\ncp x $D/b.txt", true],
+  ["5: a sourced file may reset the var", "mcp__pty__run", "D=/tmp; source ./env.sh; cp x $D/b.txt", true],
+  ["5: a bare ~ in heredoc prose is not $HOME", "mcp__pty__run", "cd /tmp && cat > n.md <<'EOF'\ntakes ~ 2 min\nEOF", false],
+  ["5: a $VAR assigned twice stays unknown", "mcp__pty__run", "L=/tmp/deploy.log; L=$(mktemp); ./deploy.sh > $L", true],
+  ["5: a $VAR set to a reaching literal reaches", "mcp__pty__run", "L=~/.config/tmux/x.log; ./deploy.sh > $L", true],
 ]
 
 for (const [label, tool, command, expected] of GATE_CASES) {
@@ -294,6 +318,147 @@ for (const [label, tool, command, expected] of GATE_CASES) {
     expect(touched(sid).includes(join(src, "b.txt"))).toBe(expected)
   })
 }
+
+// 2026-12-03: a session working only in other repos was held for an OpenCode
+// tab's dirty tv-picker files, and for the source root itself.
+test("8: a leading `cd <dir> &&` makes an unknown (brand-new pty) or $HOME start moot", () => {
+  // `~/…`, not `${project}`: the temp root's name contains "chezmoi", which
+  // would make any absolute path in a command chezmoi-relevant.
+  for (const [start, command, expected] of [
+    [null, "cd ~/code/proj && ./gen.sh", false], // no tmux window yet for this pty
+    [home, "cd ~/code/proj && ./gen.sh", false], // $HOME reaches, but nothing runs there
+    [null, "cd ~ && ./gen.sh", true],
+    [null, "cd ~/code/proj; ./gen.sh", true], // `;`: the cd may fail, start unknown
+    [null, "./gen.sh", true],
+  ] as [string | null, string, boolean][]) {
+    const sid = `test-sid-${++n}`
+    const f = join(src, `new-${n}.txt`) // newly dirty each time (an already-dirty one is case 8b's)
+    ptyAt(start ? sid : "someone-else", "fresh", start ?? elsewhere)
+    call({ tool: "mcp__pty__run", command, pty: "fresh" }, () => writeFileSync(f, "new\n"), { sid })
+    expect([command, touched(sid).includes(f)]).toEqual([command, expected])
+  }
+})
+
+test("8b: another session's already-dirty file changing during our reachable call is not ours", () => {
+  writeFileSync(join(src, "a.txt"), "another agent's work in progress\n") // dirty before our call
+  const sid = `test-sid-${++n}`
+  ptyAt(sid, "main", src) // we stand in the source tree: the call reaches
+  call({ tool: "mcp__pty__run", command: "./build.sh" }, () => {
+    writeFileSync(join(src, "a.txt"), "another agent's next edit\n") // theirs, mid-call
+    writeFileSync(join(src, "b.txt"), "ours: newly dirty\n")
+  }, { sid })
+  expect(touched(sid)).not.toContain(join(src, "a.txt"))
+  expect(touched(sid)).toContain(join(src, "b.txt")) // a newly dirty file is still attributed
+  const r = runHook({ hook_event_name: "Stop", session_id: sid, stop_hook_active: false })
+  expect(r.stdout).not.toContain("a.txt")
+})
+
+test("8c: an already-dirty file the command names (or rewrites wholesale) is still attributed", () => {
+  for (const command of ["./build.sh a.txt", "sed -i '' s/x/y/ *.txt && cat a.txt", "git stash list && git apply ../p.diff"]) {
+    writeFileSync(join(src, "a.txt"), `dirty before ${n}\n`)
+    const sid = `test-sid-${++n}`
+    ptyAt(sid, "main", src)
+    call({ tool: "mcp__pty__run", command }, () => writeFileSync(join(src, "a.txt"), `rewritten ${n}\n`), { sid })
+    expect([command, touched(sid).includes(join(src, "a.txt"))]).toEqual([command, true])
+  }
+})
+
+test("8c2: text that merely passes through a dirty file's directory, or quotes a git verb, does not name it", () => {
+  mkdirSync(join(src, "dot_local/bin"), { recursive: true })
+  writeFileSync(join(src, "dot_local/bin/executable_tv"), "v1\n")
+  git("add", "-A")
+  git("commit", "-qm", "tv")
+  for (const command of [
+    "~/.local/bin/agent-spawn list", // .local/bin is a way to another file
+    `git commit -m "undo the git checkout hack"`,
+    "echo 'apply patch now' > /tmp/chezmoi-guard-test-note",
+    "cd ~/code/proj && git pull", // git, but not in the source repo
+    "./x.sh --rate 'tv'",
+  ]) {
+    writeFileSync(join(src, "dot_local/bin/executable_tv"), `another agent's edit ${n}\n`) // dirty before
+    const sid = `test-sid-${++n}`
+    ptyAt(sid, "main", src)
+    call({ tool: "mcp__pty__run", command }, () => writeFileSync(join(src, "dot_local/bin/executable_tv"), `theirs again ${n}\n`), { sid })
+    expect([command, touched(sid)]).toEqual([command, []])
+  }
+  for (const command of ["npm version patch"]) {
+    writeFileSync(join(src, "dot_local/bin/executable_tv"), `another agent's edit ${n}\n`)
+    const sid = `test-sid-${++n}`
+    ptyAt(sid, "main", src)
+    call({ tool: "mcp__pty__run", command }, () => writeFileSync(join(src, "dot_local/bin/executable_tv"), `theirs ${n}\n`), { sid })
+    expect([command, touched(sid)]).toEqual([command, []])
+  }
+  // …while naming it, or its directory as an argument, still counts; so does
+  // a git rewrite after a quoted `cd "$(chezmoi source-path)"` from elsewhere
+  for (const [command, at] of [
+    ["chezmoi edit ~/.local/bin/tv", src],
+    ["chezmoi add ~/.local/bin", src],
+    ["sed -i '' s/a/b/ dot_local/bin/*", src],
+    ["git apply ../p.diff", src],
+    [`cd "$(chezmoi source-path)" && git apply ../p.diff`, home],
+  ]) {
+    writeFileSync(join(src, "dot_local/bin/executable_tv"), `dirty ${n}\n`)
+    const sid = `test-sid-${++n}`
+    ptyAt(sid, "main", at)
+    call({ tool: "mcp__pty__run", command }, () => writeFileSync(join(src, "dot_local/bin/executable_tv"), `ours ${n}\n`), { sid })
+    expect([command, touched(sid).includes(join(src, "dot_local/bin/executable_tv"))]).toEqual([command, true])
+  }
+})
+
+test("8c3: chezmoi's --output flag is a write", () => {
+  const sid = `test-sid-${++n}`
+  ptyAt(sid, "main", project)
+  call({ tool: "mcp__pty__run", command: `chezmoi data -o ${src}/data.json` }, () => writeFileSync(join(src, "data.json"), "{}\n"), { sid })
+  expect(touched(sid)).toContain(join(src, "data.json"))
+})
+
+test("8c4: a huge heredoc with several dirty files changing stays fast", () => {
+  const files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt", "h.txt"]
+  for (const f of files) writeFileSync(join(src, f), "dirty before\n")
+  const sid = `test-sid-${++n}`
+  ptyAt(sid, "main", src)
+  const blob = Array.from({ length: 2000 }, (_, i) => "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo" + i).join("") // ~100 KB, one token
+  const t0 = Date.now()
+  call({ tool: "mcp__pty__run", command: `python3 - <<'EOF'\nb = "${blob}"\nEOF` }, () => {
+    for (const f of files) writeFileSync(join(src, f), "someone else's edit\n")
+  }, { sid })
+  expect(Date.now() - t0).toBeLessThan(5000)
+  expect(touched(sid)).toEqual([])
+  // a masked key is not a glob to backtrack on
+  for (const f of files) writeFileSync(join(src, f), "dirty again\n")
+  const sid2 = `test-sid-${++n}`
+  ptyAt(sid2, "main", src)
+  const t1 = Date.now()
+  call({ tool: "mcp__pty__run", command: `cat > cfg.yml <<'EOF'\nkey: ${"*".repeat(40)}1234\nother: a**b**c**d**e**f\nEOF` }, () => {
+    for (const f of files) writeFileSync(join(src, f), "someone else's edit again\n")
+  }, { sid: sid2 })
+  expect(Date.now() - t1).toBeLessThan(5000)
+})
+
+test("8d: read-only inspection that names source paths records nothing", () => {
+  writeFileSync(join(src, "a.txt"), "another agent's work in progress\n")
+  for (const command of [
+    `cd "$(chezmoi source-path)" && git status --short | head -20 && git log --oneline -3 -- a.txt && stat -f '%Sm' a.txt; chezmoi status 2>/dev/null | head`,
+    `grep -rl guard ${src} --include='*' -s 2>/dev/null | head -8`,
+    `ls ${src} 2>/dev/null; cat ${src}/a.txt 2>&1 | head`,
+  ]) {
+    const sid = `test-sid-${++n}`
+    ptyAt(sid, "main", home)
+    call({ tool: "mcp__pty__run", command }, () => writeFileSync(join(src, "a.txt"), `their edit ${n}\n`), { sid })
+    expect([command, touched(sid)]).toEqual([command, []])
+  }
+})
+
+test("8e: a write-intent segment remembers its targets, not every path it reads", () => {
+  const sid = `test-sid-${++n}`
+  ptyAt(sid, "main", project)
+  call({ tool: "mcp__pty__run", command: `cat ${src}/a.txt > /tmp/chezmoi-guard-test-out-${n}.txt` }, () => {}, { sid })
+  expect(touched(sid)).toEqual([])
+  const sid2 = `test-sid-${++n}`
+  ptyAt(sid2, "main", project)
+  call({ tool: "mcp__pty__run", command: `cp /etc/hosts ${src}/b.txt` }, () => writeFileSync(join(src, "b.txt"), "hosts\n"), { sid: sid2 })
+  expect(touched(sid2)).toContain(join(src, "b.txt"))
+})
 
 test("6c: overrides come only from --test-env; env vars and a project .env are ignored", () => {
   const evilState = join(root, "evil-state")
