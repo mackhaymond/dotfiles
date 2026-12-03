@@ -2197,6 +2197,27 @@ blink_loop() {
             exit 0
         fi
         [ -e "$BLINK_FLAG" ] || continue
+        # NO BEAT NOBODY SEES. tmux redraws EVERY client in full on ANY option
+        # change, @user options included (3.7c options_push_changes ->
+        # server_redraw_client), and a full redraw re-sends every sixel on
+        # screen: with pdfpane's ~850 KB page up, this toggle alone pushed
+        # ~850 KB/s into WezTerm and lagged Mack's typing (2026-12-03). So a
+        # beat is skipped unless some client shows a status line (the pulse
+        # lives there; the sidebar sets `status off` while it is open, and
+        # draws its own clock) and no client shows a sixel viewer (@pdfpane /
+        # @sidebar_compact on a pane of its window, the sidebar's compact
+        # trigger). One call: "<status>:<1 per viewer pane>" per client.
+        # Skipped beats leave @agent_blink as it was (a frozen phase is one
+        # of the two colours, both legible).
+        clients="$(tmux list-clients -F '#{status}:#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}}' 2>/dev/null)"
+        case "$clients" in
+            *:*1*) continue ;;                      # a sixel viewer on screen
+        esac
+        shown=""
+        while IFS= read -r line; do
+            case "$line" in off:* | "") ;; *) shown=1 ;; esac
+        done <<< "$clients"
+        [ -n "$shown" ] || continue                 # no status line (or no client)
         if [ "$(tmux show-options -gqv @agent_blink 2>/dev/null)" = "1" ]; then
             tmux set-option -g @agent_blink 0 \; refresh-client -S 2>/dev/null
         else

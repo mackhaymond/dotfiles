@@ -71,6 +71,9 @@ with p.with_suffix(".lock").open("a") as lock:
             for pn in s["panes"]:
                 v = wvars(s, pn["window"]); v["pane_tty"] = pn["tty"]
                 out.append(render(arg(c, "-F"), v))
+        elif cmd == "list-clients":
+            # The blink child's "<status>:<viewer 1s>" per client, as given.
+            out.extend(s.get("clients", ["on:"]))
         elif cmd == "list-sessions":
             out.extend(sorted({w["session"] for w in s["windows"].values()}))
         elif cmd == "show-options":
@@ -213,6 +216,36 @@ def wait_until(pred, timeout):
             return True
         time.sleep(0.05)
     return pred()
+
+
+class QuietBeatTests(unittest.TestCase):
+    """A beat nobody sees is skipped: tmux redraws every client in full on any
+    option change, re-sending every sixel on screen (pdfpane's page)."""
+
+    def tearDown(self):
+        self.e.close()
+
+    def beats(self, clients, seconds=3.5):
+        self.e = e = WatcherEnv()
+        st = json.loads(e.state.read_text()); st["clients"] = clients
+        e.state.write_text(json.dumps(st))
+        e.start(ticks=8)
+        self.assertTrue(wait_until(lambda: len(e.blink_child()) == 1, 4))
+        before = e.toggles()
+        time.sleep(seconds)
+        return e.toggles() - before
+
+    def test_a_visible_status_line_pulses(self):
+        self.assertGreaterEqual(self.beats(["off:", "on:"]), 2)
+
+    def test_every_status_line_off_is_quiet(self):
+        self.assertEqual(self.beats(["off:", "off:"]), 0)
+
+    def test_no_client_is_quiet(self):
+        self.assertEqual(self.beats([]), 0)
+
+    def test_a_sixel_viewer_on_screen_is_quiet(self):
+        self.assertEqual(self.beats(["on:", "off:1"]), 0)
 
 
 class PulseChildTests(unittest.TestCase):
