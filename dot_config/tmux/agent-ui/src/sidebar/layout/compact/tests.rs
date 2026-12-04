@@ -325,11 +325,12 @@ fn rows_say_state_mine_kids_and_pins() {
     assert!(f.rows[me + 1].bg == mine && f.rows[me + 2].bg == mine);
     let other = f.rows[row("@21")].bg;
     assert!(super::TINTS.iter().any(|&p| other == Some(over(Ink::Pal("blue"), p, Ink::Pal(PANEL)))), "{other:?}");
-    // Failed red, asking yellow, done green, idle no fill at all.
+    // Failed red, asking yellow, done green (until visited: @4, idle with
+    // a fresh done turn, is a plain idle card), idle no fill at all.
     assert_eq!(f.rows[row("@22")].segs[0].bg, Some(Ink::Pal("red")));
     assert_eq!(f.rows[row("@3")].segs[0].bg, Some(Ink::Pal("yellow")));
     assert_eq!(f.rows[row("@41")].segs[0].bg, Some(Ink::Pal("green")));
-    assert_eq!(f.rows[row("@4")].segs[0].bg, Some(Ink::Pal("green")), "a fresh done turn");
+    assert_eq!((f.rows[row("@4")].segs[0].bg, f.rows[row("@4")].bg), (None, Some(Ink::Pal(PANEL))), "a done turn already seen");
     assert_eq!(f.rows[row("@9")].segs[0].bg, None, "idle: the bare letter");
     // The parent: its key alone (the rail keeps its kids' count); the kids
     // no row of their own.
@@ -779,7 +780,7 @@ fn an_active_card_is_its_states_tint() {
         let f = layout(&v, 14, h, &opts(Mode::Compact));
         let t = texts(&f);
         let mut last: Option<(usize, &str)> = None;
-        for (win, hue) in [("@21", "yellow"), ("@6", "yellow"), ("@7", "blue"), ("@60", "blue"), ("@61", "blue"), ("@12", "green"), ("@33", "blue")] {
+        for (win, hue) in [("@21", "yellow"), ("@6", "yellow"), ("@7", "blue"), ("@60", "blue"), ("@61", "blue"), ("@33", "blue")] {
             let ys = rows_of(&f, win);
             if ys.is_empty() {
                 last = None;
@@ -806,9 +807,12 @@ fn an_active_card_is_its_states_tint() {
             assert_eq!(t[rows_of(&f, "@60")[0]], " ; Busy       ".replace(';', &t[rows_of(&f, "@60")[0]].chars().nth(1).unwrap().to_string()));
         }
     }
-    // An idle card has none; the rail tints no card this way.
+    // An idle card has none, a fresh done turn he has seen (@12) or not;
+    // the rail tints no card this way.
     let f = layout(&v, 14, 73, &opts(Mode::Compact));
-    assert_eq!(f.rows[rows_of(&f, "@11")[0]].bg, Some(Ink::Pal(PANEL)));
+    for win in ["@11", "@12"] {
+        assert!(rows_of(&f, win).iter().all(|&y| f.rows[y].bg == Some(Ink::Pal(PANEL))), "{win}");
+    }
     let r = layout(&v, 4, 73, &opts(Mode::Rail));
     assert!(r.agents.clone().all(|y| !matches!(r.rows[y].bg, Some(Ink::Rgb(..)))));
 }
@@ -1158,8 +1162,8 @@ fn the_gaps_go_second() {
 }
 
 /// Colour only where something happens: a working, asking, failed or done
-/// card has a solid cap, its rows tinted, and a bold name; an IDLE one (pinned
-/// too) no fill and no tint, its letter and name plain in a quiet ink on
+/// (not yet visited: @41) card has a solid cap, its rows tinted, and a bold
+/// name; an IDLE one (pinned too; @4, whose done turn was seen) no fill and no tint, its letter and name plain in a quiet ink on
 /// the panel. The client's own idle agent: its card lifted, still no fill.
 #[test]
 fn idle_cards_have_no_cap_fill() {
@@ -1167,7 +1171,7 @@ fn idle_cards_have_no_cap_fill() {
     let f = layout(&v, 14, 60, &opts(Mode::Compact));
     let quiet = Ink::Pal(super::IDLE_INK);
     let states = [("@9", None), ("@10", None), ("@31", None), ("@32", None), ("@2", Some("blue")), ("@21", Some("blue")), ("@5", Some("blue")),
-        ("@3", Some("yellow")), ("@22", Some("red")), ("@41", Some("green")), ("@4", Some("green"))];
+        ("@3", Some("yellow")), ("@22", Some("red")), ("@41", Some("green")), ("@4", None)];
     for (win, hue) in states {
         let ys = rows_of(&f, win);
         assert!(!ys.is_empty(), "{win}");

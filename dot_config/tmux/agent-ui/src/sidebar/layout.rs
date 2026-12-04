@@ -2264,15 +2264,19 @@ fn clip_left(text: &str, room: usize) -> String {
 /// crust ink ([`sel_row`]). A shell BACK from a snooze ([`Agent::back`])
 /// wears the peach alarm ([`BACK_GLYPH`]) where the prompt (or a harness's
 /// glyph) goes, and its label (the cwd, or the command) in peach
-/// ([`BACK_HUE`]): "this came back", without a word of its own. A click
+/// ([`BACK_HUE`]): "this came back", without a word of its own; its whole
+/// strip is peach ([`back_bg`]) instead of `term`, as a back card is. A click
 /// goes to the shell.
 fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
     let w = cx.w;
     let mine = own(s, cx);
+    let back = marked(s) && !mine;
     let bg = if s.selected {
         Ink::Pal(SEL_BG)
     } else if mine {
         Ink::Pal(MINE_BG)
+    } else if back {
+        back_bg()
     } else {
         Ink::Pal(TERM_BG)
     };
@@ -2293,7 +2297,6 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
     // goes; any other shell the prompt. Back from a snooze, the alarm over
     // either. (The client's own shell keeps its own look: the hook clears
     // the mark on landing anyway.)
-    let back = marked(s) && !mine;
     if back {
         left.push(bold(format!("{BACK_GLYPH} "), BACK_HUE));
     } else if s.harness != crate::model::Harness::OTHER {
@@ -2335,7 +2338,8 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
 /// those that do not fit; without letters, the green prompt before each
 /// label. Each shell's cells click through to it. A shell in prefix v's
 /// selection is a solid mauve pill, crust ink ([`SEL_BG`]); one back from
-/// a snooze its label in peach ([`BACK_HUE`]), the alarm for the prompt.
+/// a snooze its label in peach ([`BACK_HUE`]), the alarm for the prompt,
+/// the pill on the peach tint ([`back_bg`]).
 fn shells_line(shells: &[&Agent], cx: Cx, space: Ink) -> Row {
     let w = cx.w;
     let m = margin(w);
@@ -2357,6 +2361,11 @@ fn shells_line(shells: &[&Agent], cx: Cx, space: Ink) -> Row {
         if s.selected {
             for p in &mut pill {
                 (p.fg, p.bg) = (Ink::Pal(SEL_INK), Some(Ink::Pal(SEL_BG)));
+            }
+        } else if marked(s) && !own(s, cx) {
+            // (The key-cap keeps its own ground: only the bare cells tint.)
+            for p in pill.iter_mut().filter(|p| p.bg.is_none()) {
+                p.bg = Some(back_bg());
             }
         }
         let gap = usize::from(k > 0) * 2;
@@ -2562,6 +2571,13 @@ pub const BACK_GLYPH: &str = "\u{F0020}";
 /// Its colour: peach, the alarm's (the menu's Snoozed rows say when they
 /// wake in it).
 pub const BACK_HUE: Hue = "peach";
+
+/// The ground of a row back from a snooze, all of it: [`BACK_HUE`] mixed over
+/// the canvas at NEEDS YOU's first strength ([`NEED_TINT`]), as a done card's
+/// green is ([`agent_bg`], [`shell_row`], [`shells_line`]).
+fn back_bg() -> Ink {
+    Ink::Mix(BACK_HUE, NEED_TINT[0])
+}
 /// An agent card's state word for it.
 pub const BACK_WORD: &str = "back";
 
@@ -2969,18 +2985,29 @@ fn short_title(a: &Agent) -> String {
 /// ([`shade`]: consecutive cards alternate, so cards stacked with no gap
 /// still part).
 ///
-/// A DONE card (its state word green: done, or idle with a recent finished
-/// turn) is green all over, the tint its NEEDS YOU card wears
-/// ([`NEED_TINT`], the zebra's two strengths), so "finished, go read it"
-/// shows on the tab itself and not only in NEEDS YOU (Mack, 2026-12: "make
-/// it so the sidebar tabs themselves go green when they are done").
-fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool) -> Ink {
+/// A DONE card (`Cat::Done`: finished and not yet visited, so it is in
+/// NEEDS YOU) is green all over, the very green of a NEEDS YOU card
+/// ([`NEED_TINT`]'s first), so "finished, go read it" shows on the tab
+/// itself (Mack, 2026-12: "make it so the sidebar tabs themselves go green
+/// when they are done ... same green as the needs you green, and no green
+/// highlight when you go to it, like how it leaves needs you"). Once you
+/// visit it (idle, a recent finished turn: green word and rail only) the
+/// card is the zebra's again.
+///
+/// A card BACK from a snooze (`back`: its word is [`BACK_WORD`]) is peach
+/// all over the same way, [`BACK_HUE`] at NEEDS YOU's strength ([`back_bg`]):
+/// the whole row says "this came back" until he lands on it and the hook
+/// clears the mark (Mack, 2026-12-04: "I'd like a highlight on the whole
+/// row"). Never in NEEDS YOU for it.
+fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool, back: bool) -> Ink {
     if a.selected {
         Ink::Pal(SEL_BG)
     } else if mine {
         Ink::Pal(MINE_BG)
     } else if done {
-        Ink::Mix(cat_hue(Cat::Done), NEED_TINT[k % 2])
+        Ink::Mix(cat_hue(Cat::Done), NEED_TINT[0])
+    } else if back {
+        back_bg()
     } else {
         shade(k)
     }
@@ -3021,7 +3048,8 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     // (Its edge from 26 columns, like second lines: narrower, the title.)
     let edged = mine && cx.seconds();
     let busy = word.as_ref().filter(|x| !x.idle()).map(|x| x.hue);
-    let bg = agent_bg(a, k, mine, busy == Some(cat_hue(Cat::Done)));
+    let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);
+    let bg = agent_bg(a, k, mine, a.cat == Some(Cat::Done) && busy == Some(cat_hue(Cat::Done)), back);
     let rail = if a.selected {
         seg(" ", "text")
     } else if let Some(h) = busy {
@@ -3032,7 +3060,6 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
         seg(" ", "text")
     };
     // (Back from a snooze, the age is since it woke: [`back_age`].)
-    let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);
     let age = Some(if back { back_age(a, cx) } else { age_of(a, cx) }).filter(|g| cx.ages() && !g.is_empty() && word.is_some());
     // Dim text on a tile needs the surface's dim; the own card's lift
     // needs `sub` (overlay2 is about 3:1 there).

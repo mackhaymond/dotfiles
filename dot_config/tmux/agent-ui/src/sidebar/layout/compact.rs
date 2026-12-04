@@ -16,8 +16,9 @@
 //! + letter, in a 3-cell CAP column), the TITLE (every other cell), and the
 //! STATE, which is COLOUR, never text: an active card's rows sit on a tint
 //! of its state's colour ([`cat_hue`]: working blue, asking yellow, failed
-//! red, done green, paused violet; and an idle tab back from a snooze peach,
-//! [`BACK_HUE`], the quietest of them) under a solid cap; an IDLE agent is its
+//! red, done green until he goes to it, paused violet; and an idle tab back
+//! from a snooze peach, [`BACK_HUE`], the quietest of them) under a solid
+//! cap; an IDLE agent (one whose done turn he has seen too) is its
 //! bare letter, quiet, so the eye lands on colour only where an agent is
 //! busy or needs him. No wait, no age, no state glyph, no kid count.
 //! Nothing animates but a WORKING agent's cap, which BLINKS ([`working`]:
@@ -375,11 +376,13 @@ fn hit(row: &mut Row, x0: usize, x1: usize, w: usize, t: Target) {
     }
 }
 
-/// An agent's state as its card shows it: its colour (None: idle). The full
-/// layout's [`super::state_word`] without the glyph or the animation: so an
-/// idle agent back from a snooze ([`marked`]) is PEACH ([`BACK_HUE`]), the
-/// quietest active colour, and every louder state keeps its own.
-fn look(a: &Agent, now: f64) -> Option<Hue> {
+/// An agent's state as its card shows it: its colour (None: idle). Done
+/// is green only until he goes to it ([`Cat::Done`]: unvisited, so in NEEDS
+/// YOU); an idle agent, however fresh its finished turn, is a plain idle
+/// card, as it has left NEEDS YOU (unlike the full layout's `✓ done` word),
+/// unless it is back from a snooze ([`marked`]): PEACH ([`BACK_HUE`]), the
+/// quietest active colour, every louder state keeping its own.
+fn look(a: &Agent) -> Option<Hue> {
     if let Some(c @ (Cat::NeedsInput | Cat::Failed)) = a.cat {
         return Some(cat_word(a, c).hue);
     }
@@ -388,7 +391,7 @@ fn look(a: &Agent, now: f64) -> Option<Hue> {
     }
     match a.cat {
         None => None,
-        Some(Cat::Idle) if !recent_done(a, now) => marked(a).then_some(BACK_HUE),
+        Some(Cat::Idle) => marked(a).then_some(BACK_HUE),
         Some(c) => Some(cat_word(a, c).hue),
     }
 }
@@ -398,7 +401,7 @@ fn look(a: &Agent, now: f64) -> Option<Hue> {
 /// state 1 (back from a snooze among them: weak attention, above idle);
 /// idle 2; folded lines, shells and the quiet line 3.
 fn urgency(a: &Agent, k: K) -> u8 {
-    match look(a, k.now) {
+    match look(a) {
         _ if own(a, k.cx) => 0,
         Some(h) if [cat_hue(Cat::NeedsInput), cat_hue(Cat::Failed), cat_hue(Cat::Working)].contains(&h) => 0,
         Some(_) => 1,
@@ -630,7 +633,7 @@ fn card(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -
 fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
     let w = k.w;
     let mine = own(a, k.cx);
-    let hue = look(a, k.now);
+    let hue = look(a);
     let bg = mine.then_some(Ink::Pal(MINE_BG));
     // (⌥W armed: the armed cap, steady.)
     let turns = working(a) && hue.is_some() && !(k.armed && a.letter.is_some());
@@ -1034,6 +1037,9 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     };
     let (groups, quiet) = scope_groups(view, k.cx);
     let groups: Vec<&Space> = groups.into_iter().filter(|g| !g.agents.is_empty() || !shells_of(g, k.cx.shells).is_empty()).collect();
+    // (An idle agent with a fresh finished turn stays out of the fold, as
+    // in a space's own split, [`split_idle`]: the same rule for the pins;
+    // so does one back from a snooze, [`marked`].)
     let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();

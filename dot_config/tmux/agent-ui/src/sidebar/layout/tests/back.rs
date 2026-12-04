@@ -366,3 +366,35 @@ fn a_child_is_never_marked() {
     assert!(!h.covers.is_empty() && !h.text().contains(BACK_GLYPH), "dormant, no count: {t:#?}");
     assert!(!t.iter().any(|l| l.contains(BACK_GLYPH)), "{t:#?}");
 }
+
+/// The WHOLE row is the highlight (Mack, 2026-12-04): a marked idle card
+/// sits on the peach tint ([`back_bg`]) on both its rows, as a done card on
+/// its green; a marked shell's strip is peach instead of `term`, and its
+/// pill in the shells' line too (its key-cap keeps its own ground). Louder
+/// states, unmarked cards and the client's own keep their grounds.
+#[test]
+fn the_whole_row_is_peach() {
+    let tinted = |r: &Row| r.bg == Some(back_bg()) || r.segs.iter().any(|s| s.bg == Some(back_bg()));
+    let v = lettered(snoozy(true));
+    let f = layout(&v, 34, 70, &Opts::default());
+    let y = card_of(&v, &f, "Weekly review");
+    assert!(tinted(&f.rows[y]) && tinted(&f.rows[y + 1]), "{:?}\n{:?}", f.rows[y], f.rows[y + 1]);
+    for title in ["Woke while working", "Plain idle"] {
+        let y = card_of(&v, &f, title);
+        assert!(!tinted(&f.rows[y]) && !tinted(&f.rows[y + 1]), "{title}: {:?}", f.rows[y]);
+    }
+    assert!(tinted(&f.rows[shell_of(&f, "@6")]), "{:?}", f.rows[shell_of(&f, "@6")]);
+    assert!(!tinted(&f.rows[shell_of(&f, "@7")]));
+    // Unmarked, the same card is the zebra's.
+    let u = lettered(snoozy(false));
+    let g = layout(&u, 34, 70, &Opts::default());
+    let y = card_of(&u, &g, "Weekly review");
+    assert!(!tinted(&g.rows[y]), "{:?}", g.rows[y]);
+    // The shells' line: the marked pill's bare cells peach, never its cap.
+    let cx = Cx { w: 34, b: Badge::of(&v, &Bar::default()), now: v.now, spin: 0, home: None, cur: None, shells: true, resumes: false,
+        stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold };
+    let main = v.spaces.iter().find(|s| s.name == "main").unwrap();
+    let line = shells_line(&shells_of(main, true), cx, space_colour(main));
+    assert!(line.segs.iter().any(|s| s.text.contains("agent-ui") && s.bg == Some(back_bg())), "{:?}", line.segs);
+    assert!(line.segs.iter().all(|s| !(s.text.contains("notes") && s.bg == Some(back_bg()))), "{:?}", line.segs);
+}

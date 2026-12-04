@@ -861,7 +861,9 @@ described in the rest of this section; it was not changed.**
   armed), as in the dock. A card says three things only: the nav key, the
   title, and the state, and the state is COLOUR, never text: no wait, no
   age, no `✓` `✕` `⏸`, no kid count. Every row of an active card (working,
-  asking, failed, done, paused or rate-limited; NEEDS YOU's cards too) sits
+  asking, failed, done, paused or rate-limited; NEEDS YOU's cards too; done
+  is green only until you go to it, as it leaves NEEDS YOU, after which it
+  is a plain idle card however fresh the finished turn) sits
   on a tint of its state's colour (17% or 27% over the panel, alternating
   card by card so two neighbours of one state read as two), with a solid
   3-cell cap in that colour on its first row and a bold name; the cap

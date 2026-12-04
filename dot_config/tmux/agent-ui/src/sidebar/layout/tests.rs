@@ -651,12 +651,13 @@ fn quiet_is_roomy() {
     assert!(t[h].ends_with("⠋ working  ") && t[h + 1].starts_with(" ▎   Bash swift build"), "{t:#?}");
     assert_eq!((f.rows[h].bg, f.rows[h].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
     assert_eq!((f.rows[h + 1].bg, f.rows[h + 1].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
-    // Recently done: the word, its message, a green rail, and the whole
-    // card green (the zebra's other strength: the 4th card of main).
+    // Recently done and visited (idle): the word, its message, a green
+    // rail; the card the zebra's (its other shade: the 4th card of main).
+    // Only an unvisited done card (NEEDS YOU's) is green all over.
     let c = find(&f, "Commodities Job Track");
     assert!(t[c].ends_with("✓ done  ") && t[c + 1].starts_with(" ▎   7 fixes applied"), "{t:#?}");
     assert_eq!(f.rows[c].segs[1], seg("▎", "green"));
-    assert_eq!((f.rows[c].bg, f.rows[c + 1].bg), (Some(Ink::Mix("green", NEED_TINT[1])), Some(Ink::Mix("green", NEED_TINT[1]))));
+    assert_eq!((f.rows[c].bg, f.rows[c + 1].bg), (Some(Ink::Pal("tile_lo")), Some(Ink::Pal("tile_lo"))));
     // Idle: two lines like every agent, no rail, NO state word, a regular
     // `text` title; the age under it; the next card right under it.
     let n = find(&f, "Lost suit jacket");
@@ -1336,6 +1337,21 @@ fn armed_caps_are_unmistakable() {
     }
 }
 
+/// A done agent nobody has visited (state `done`: it is in NEEDS YOU) has
+/// its own card green, the very tint of its NEEDS YOU card; visited (idle,
+/// a recent finished turn) the card is the zebra's again.
+#[test]
+fn an_unvisited_done_card_is_needs_you_green() {
+    let f = layout(&busy(), 34, 90, &Opts::default());
+    let green = Some(Ink::Mix("green", NEED_TINT[0]));
+    let hits: Vec<usize> = (0..f.rows.len()).filter(|&y| texts(&f)[y].contains("Commodities Job")).collect();
+    let own = *hits.iter().find(|&&y| f.agents.contains(&y)).expect("its own card");
+    assert_eq!((f.rows[own].bg, f.rows[own + 1].bg), (green, green), "{:#?}", texts(&f));
+    let f = layout(&quiet(), 34, 58, &Opts::default());
+    let c = find(&f, "Commodities Job Track");
+    assert_eq!(f.rows[c].bg, Some(Ink::Pal("tile_lo")), "{:#?}", texts(&f));
+}
+
 /// Cards stack edge to edge: no pad row between them (NEEDS YOU, agents,
 /// shells), at any size; every card is ONE colour (both its rows), and the
 /// card right under it another (the zebra, the client's lift, a tint), so
@@ -1548,9 +1564,9 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     let c = find(&f, "▌  g  Kua Yu focus");
     assert_eq!(cap_of(&f.rows[c]), block(" g ", "crust", green));
     assert!(t[c + 1].starts_with(" ▌     Which deck"), "{t:#?}");
-    // Done (not the client's, not asking): quiet, over its green card.
+    // Done (not the client's, not asking): quiet.
     let i = find(&f, "▎  h  Commodities Job");
-    assert_eq!(cap_of(&f.rows[i]), block(" h ", green, over(green, CAP_TINT, Ink::Mix("green", NEED_TINT[1]))));
+    assert_eq!(cap_of(&f.rows[i]), block(" h ", green, over(green, CAP_TINT, Ink::Pal("tile_lo"))));
     // Another space's (no colour of its own): peach, the status line's.
     let b = find(&f, "Application link");
     assert_eq!(cap_of(&f.rows[b]).fg, Ink::Pal("peach"));
