@@ -869,7 +869,7 @@ unbind -n M-y
 # SIGSTOP), thawed with `fg` on unpark, or re-run from the recorded command
 # after a restart. What can't be paused safely (a busy agent, a draft, ssh, a
 # split tab with an agent) is refused, with the reason. prefix+h opens the ⌘Z
-# picker scoped to Stashed. Not `run-shell -b` for unstash: it raises a popup
+# picker on its Stashed · Snoozed tab. Not `run-shell -b` for unstash: it raises a popup
 # for the picker, and a backgrounded run-shell has no client to raise it on.
 bind-key H run-shell -b "#{HOME}/.config/tmux/scripts/stash.sh stash '#{window_id}'"
 bind-key h run-shell "#{HOME}/.config/tmux/scripts/stash.sh unstash '' '#{client_name}'"

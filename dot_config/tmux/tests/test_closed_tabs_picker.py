@@ -4,9 +4,13 @@ entry the key acted on.
 
 The bug it pins (2026-11-13): with `load:pos(2)`, a typed filter left the
 cursor on its SECOND match, so ⏎ / ⌃x / ⌃z acted on a row nobody picked (⌃x
-forgot the wrong entry). Now the list loads with the cursor on line 2 (the
-first row under the first heading) and any query change, or a reload landing
-with a query, puts it on the top match.
+forgot the wrong entry). Now the list loads with the cursor on its first row
+(line 2 on the Stashed · Snoozed tab, under its first heading; line 1 on the
+Backlog tab, which has none) and any query change, or a reload landing with a
+query, puts it on the top match.
+
+The tabs: ⇥ / ⇧⇥ switch Backlog ↔ Stashed · Snoozed (prompt, header and rows),
+dropping the query and the pick; ⌃s reloads the tab it was pressed on.
 
 The server is test_closed_tabs_pin's ServerBase (`-L closed-pin-<uuid>`,
 `-f /dev/null`, its own TMUX_TMPDIR, killed in teardown); the picker's own
@@ -80,15 +84,74 @@ class DrivenPicker(ServerBase):
     def test_a_reload_with_a_query_keeps_the_cursor_on_the_top_match(self):
         self.open_picker()
         self.type_("alpha", 2)
-        self.key("C-s")                                  # pins "alpha aaa", reloads in place
+        self.key("C-s")                                  # pins "alpha aaa", reloads the Backlog tab
         self.wait(lambda: any(e.get("pinned") for e in self.entries()), "the pin")
         self.assertEqual([e["id"] for e in self.entries() if e.get("pinned")], ["aaa"])
-        # The reloaded list (the query hides the headings): aaa, now stashed
-        # and listed first, is the top match and the cursor's row.
-        self.wait(lambda: " 2/5 " in self.screen(), "the reloaded list (two headings, three rows)")
+        # The reloaded tab: aaa, now stashed, has left it; the query stayed
+        # and its one match, bbb, is the cursor's row; the counts followed.
+        self.wait(lambda: " 1/2 " in self.screen(), "the reloaded Backlog (two rows)")
+        self.assertTrue(self.screen().startswith("backlog > alpha"), self.screen())
+        self.assertIn(" Backlog 2 ", self.screen())
+        self.assertIn("Snoozed 1\n", self.screen())
+        self.key("Enter")
+        self.wait(lambda: len(self.entries()) == 2, "the reopen")
+        self.assertEqual(self.ids(), ["aaa", "zzz"])
+
+    def prompt(self):
+        return self.screen().split("\n", 1)[0]
+
+    def test_tab_switches_tabs_and_drops_the_query_and_the_pick(self):
+        es = self.entries()                                     # bbb, aaa, zzz: aaa stashed
+        self.write(es[0], dict(es[1], pinned=True, stashed_ts=int(time.time())), es[2])
+        self.open_picker()
+        self.assertEqual(self.prompt().rstrip(), "backlog >")
+        self.assertIn(" Backlog 2 ", self.screen())
+        self.assertIn("󰒲 Stashed · 󰀠 Snoozed 1", self.screen())
+        self.assertIn("⌃x forget", self.screen())
+        self.type_("beta", 1)
+        self.key("S-Down")                                                       # picks beta zzz
+        self.wait(lambda: " 1/2 (1)" in self.screen(), "the pick")
+        # Until a reload lands fzf keeps the old rows up (spinner in the info
+        # line): wait for the new rows themselves.
+        shelf = lambda s: "alpha aaa" in s and "beta zzz" not in s and " 2/2 (0)" in s
+        backlog = lambda s: "beta zzz" in s and "alpha aaa" not in s and " 2/2 (0)" in s
+        self.key("Tab")
+        self.wait(lambda: shelf(self.screen()), "the Stashed tab: a heading and aaa, nothing picked")
+        self.assertEqual(self.prompt().rstrip(), "stashed >")                     # the query is gone
+        self.assertIn("󰒲 Stashed\n", self.screen())                              # its section heading
+        self.assertIn("⌃x → backlog", self.screen())
+        self.key("BTab")
+        self.wait(lambda: backlog(self.screen()), "back on the Backlog tab")
+        self.assertEqual(self.prompt().rstrip(), "backlog >")
+        self.preview("aaa", "SNAPSHOT OF AAA\n")
+        self.key("Tab")
+        self.wait(lambda: shelf(self.screen()), "the Stashed tab again")
+        # The load bind puts the cursor on line 2 a moment after the rows
+        # land; aaa's snapshot in the preview says it is there.
+        self.wait(lambda: "SNAPSHOT OF AAA" in self.screen(), "the cursor on aaa")
+        # ⏎ with no query: the first row under the heading, aaa.
         self.key("Enter")
         self.wait(lambda: len(self.entries()) == 2, "the reopen")
         self.assertEqual(self.ids(), ["bbb", "zzz"])
+
+    def test_stashed_opens_on_the_shelf_and_enter_takes_its_first_row(self):
+        es = self.entries()
+        self.write(es[0], dict(es[1], pinned=True, stashed_ts=int(time.time())), es[2])
+        self.preview("aaa", "SNAPSHOT OF AAA\n")
+        self.open_picker("--stashed")
+        self.assertEqual(self.prompt().rstrip(), "stashed >")
+        self.wait(lambda: "SNAPSHOT OF AAA" in self.screen(), "the cursor on aaa, under the heading")
+        self.key("Enter")
+        self.wait(lambda: len(self.entries()) == 2, "the reopen")
+        self.assertEqual(self.ids(), ["bbb", "zzz"])
+
+    def test_an_empty_backlog_opens_on_the_shelf(self):
+        es = self.entries()
+        self.write(*(dict(e, pinned=True, stashed_ts=e["ts"]) for e in es))
+        self.open_picker()
+        self.assertEqual(self.prompt().rstrip(), "stashed >")
+        self.assertIn(" Backlog 0 ", self.screen())
+        self.assertIn("Snoozed 3", self.screen())
 
 
 if __name__ == "__main__":

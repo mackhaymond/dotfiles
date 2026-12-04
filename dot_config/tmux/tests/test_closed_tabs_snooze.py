@@ -6,10 +6,10 @@ reopen drop it with the pin, `close --pin --wake <epoch>` makes one straight
 from a tab (and every `close --pin` prints the new id), `wake <id…>` brings
 entries back at the end of their own space's bar (main when that is gone or
 hidden) without moving a client and prints "<label>\\t<session>" per entry.
-Every wake_at change runs `snooze.sh reschedule` (detached). The picker gains
-a Snoozed section (entries + stash rows with a 7th, wake, field), soonest
-first, labelled "in 30m" / "tmrw 9:00" / "mon 9:00"; ⌃z hands the picked keys
-to `snooze.sh menu <tty> <keys…>`.
+Every wake_at change runs `snooze.sh reschedule` (detached). The picker's
+Stashed · Snoozed tab opens with a Snoozed section (entries + stash rows with
+a 7th, wake, field), soonest first, labelled "in 30m" / "tmrw 9:00" /
+"mon 9:00"; ⌃z hands the picked keys to `snooze.sh menu <tty> <keys…>`.
 
 snooze.sh and stash.sh are fakes (SNOOZE_SH / STASH_SH) that log their calls;
 the server tests run on a private `-L` tmux server (test_closed_tabs_pin's
@@ -120,14 +120,12 @@ class SnoozeBookkeeping(Base):
             f"@9\x1fmain\x1fold stash.sh\x1f{self.now - 90}\x1fidle\x1f/tmp/o\n"         # 6 fields
             # pending: on the bar already, never Snoozed whatever it carries
             f"@12\x1fwork\x1fresumer\x1f{self.now - 70}\x1fpending\x1f/tmp/r\x1f{self.now + 5}\n")
-        rows = self.rows()
+        rows = self.rows("--tab", "shelf")
         keys = [r[0] for r in rows]
         self.assertEqual(keys, ["-", "p:due", "p:s2", "p:s1", "w:@7", "p:s3",
-                                "-", "p:p1", "w:@8", "r:@12", "w:@9",
-                                "-", "b:b1", "b:old"])
+                                "-", "p:p1", "w:@8", "r:@12", "w:@9"])
         self.assertIn("Snoozed", rows[0][1])
         self.assertIn("Stashed", rows[6][1])
-        self.assertIn("Backlog", rows[11][1])
         when = {r[0]: r[1].split()[0:2] for r in rows if r[0] != "-"}
         self.assertEqual(when["p:due"][0], "due")
         self.assertEqual(when["p:s2"], ["in", "30m"])
@@ -137,8 +135,11 @@ class SnoozeBookkeeping(Base):
         d10 = datetime.datetime.fromtimestamp(in10d)
         self.assertEqual(when["p:s3"], [d10.strftime("%b"), str(d10.day)])
         self.assertTrue(rows[8][1].startswith("1m ago"), rows[8])      # stashed rows keep their age
-        # --stashed: Snoozed and Stashed, no Backlog.
-        self.assertEqual([r[0] for r in self.rows("--stashed")], keys[:11])
+        # --stashed: the same tab.
+        self.assertEqual([r[0] for r in self.rows("--stashed")], keys)
+        # The Backlog tab: the unpinned ones alone, a stray wake_at no alarm.
+        self.assertEqual([r[0] for r in self.rows()], ["b:b1", "b:old"])
+        self.assertTrue(self.rows()[0][1].startswith("just now"), self.rows()[0])
 
     def test_past_fifty_minutes_reads_as_a_clock_time(self):
         # Never a rounded "in 1h": beside an "in 50m" row it read as sooner
@@ -147,7 +148,7 @@ class SnoozeBookkeeping(Base):
         near, far = self.now + 50 * 60, self.now + 55 * 60
         self.write(entry("near", self.now, pinned=True, stashed_ts=self.now, wake_at=near),
                    entry("far", self.now, pinned=True, stashed_ts=self.now, wake_at=far))
-        when = {r[0]: r[1].split()[0:2] for r in self.rows() if r[0] != "-"}
+        when = {r[0]: r[1].split()[0:2] for r in self.rows("--tab", "shelf") if r[0] != "-"}
         self.assertEqual(when["p:near"], ["in", "50m"])
         d = datetime.datetime.fromtimestamp(far)
         hm = f"{d.hour}:{d.minute:02d}"
@@ -174,16 +175,13 @@ class SnoozeBookkeeping(Base):
         self.assertEqual(self.snooze_calls(), [])
 
     def test_the_picker_offers_ctrl_z(self):
-        fzf_args = Path(self.tmp, "fzf.args")
-        (self.bin / "fzf").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{fzf_args}"\ncat >/dev/null\n')
-        (self.bin / "fzf").chmod(0o755)
+        self.fake_fzf()
         self.write(entry("a", self.now, pinned=True, stashed_ts=self.now), entry("b", self.now))
-        for args in (("$1", ""), ("--stashed", "$1", "")):
+        for args, hint in ((("$1", ""), "⌃z snooze ·"), (("--stashed", "$1", ""), "⌃z snooze/unsnooze")):
             with self.subTest(args=args):
-                self.run_script("pick", *args)
-                lines = fzf_args.read_text().splitlines()
-                self.assertIn("⌃z snooze", lines[lines.index("--header") + 1])
-                self.assertIn("ctrl-z", next(l for l in lines if l.startswith("--expect")))
+                call = self.fzf_call(*args)
+                self.assertIn(hint, call["header"].split("\n")[1])
+                self.assertIn("ctrl-z", next(a for a in call["argv"] if a.startswith("--expect")))
         # And the popup carries SNOOZE_SH through the re-entry.
         self.run_script("pick-popup", "$1", "/dev/ttys999")
         popup = [l for l in self.tmux_log.read_text().splitlines() if l.startswith("display-popup")][-1]

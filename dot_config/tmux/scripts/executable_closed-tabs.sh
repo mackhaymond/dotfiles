@@ -13,7 +13,8 @@
 #                                                  close the space (--snoozed: until
 #                                                  its snoozed tab wakes)
 #   closed-tabs.sh ask-space-yes <client> <sid>    that box's y: still only home? close it
-#   closed-tabs.sh pick-popup [--stashed] <session_id> <tty>   fzf picker (below)
+#   closed-tabs.sh pick-popup [--stashed] <session_id> <tty>   fzf picker (below;
+#                                                  --stashed: open on its shelf tab)
 #   closed-tabs.sh reopen <session_id> <tty> [id…] reopen these (default: newest unpinned)
 #   closed-tabs.sh pin <id…> / unpin <id…>         keep on the stashed shelf / drop to the backlog
 #   closed-tabs.sh forget <id…>                    pinned: unpin it; unpinned: delete it
@@ -74,14 +75,19 @@
 # Unpinning, forgetting or reopening a snoozed entry drops its alarm. Every wake_at change runs `snooze.sh reschedule`, detached
 # (SNOOZE_SH names another, for tests).
 #
-# The picker has three sections: Snoozed (snoozed entries and stash windows,
-# soonest first, with when they come back), Stashed (pinned entries plus the
-# live windows of the stash session, from `stash.sh rows`, newest stashed
-# first, with their age) and Backlog (unpinned entries, newest closed first);
-# --stashed shows the first two (prefix h). ⌃z opens snooze.sh's menu for the
-# picked rows. ⏎ restores (an entry reopens, a window goes back
-# through `stash.sh unstash`); ⌃s toggles stash/unstash in place (an entry
-# pins/unpins; a live window is already stashed and stays); ⌃x on a stashed
+# The picker has two tabs, ⇥ / ⇧⇥ switching between them: Backlog (unpinned
+# entries, newest closed first; the one ⌘Z opens on) and Stashed · Snoozed
+# (the shelf: a Snoozed section, snoozed entries and stash windows soonest
+# first with when they come back, over a Stashed section, pinned entries plus
+# the live windows of the stash session from `stash.sh rows`, newest stashed
+# first with their age). --stashed opens on the shelf tab (prefix h). A tab
+# with nothing on it gives way to the other when the picker opens. The tab bar
+# over the hint line counts each tab's rows; ⇧↑ / ⇧↓ pick several (⌃a all,
+# ⌃d none), and switching tabs drops the pick and the query. ⌃z opens
+# snooze.sh's menu for the picked rows. ⏎ restores (an entry reopens, a window
+# goes back through `stash.sh unstash`); ⌃s toggles stash/unstash in place (an
+# entry pins/unpins, so it leaves the tab it was on and the counts follow; a
+# live window is already stashed and stays); ⌃x on a stashed
 # row drops it to the backlog (a window: `stash.sh kill-many`, which closes it
 # through here), on a backlog row forgets it. A window's preview comes from
 # `stash.sh preview`. A `pending` window (back on the bar, its agent's resume
@@ -2225,8 +2231,8 @@ do_pick_popup() {
     fi
     local -a client=()
     [ -n "$client_tty" ] && client=(-c "$client_tty")
-    local title=' stashed · closed tabs '
-    [ -n "$stashed" ] && title=' stashed '
+    # Both tabs are there either way; --stashed only picks the first one.
+    local title=' restore '
     tmux display-popup ${client[@]+"${client[@]}"} -E -w "${POPUP_W_PCT}%" -h "${POPUP_H_PCT}%" -x "$POPUP_X" \
         -T "$title" "$(reenter) pick ${stashed:+--stashed }'$client_sess' '$client_tty'"
 }
@@ -2320,16 +2326,25 @@ pick_title() {
 #   r:<win>  a `pending` one: back on the bar already, its agent's resume
 #            refused (busy pane); ⏎ retries it, ⌃s and ⌃x leave it alone
 #   -        a section heading
-# Snoozed (pinned entries with a wake_at and stash windows with a wake time,
-# soonest first, labelled with when they come back) comes first, then Stashed
-# (the rest of them, newest stashed first, aged from when they were stashed),
-# then Backlog (unpinned, newest closed first); --stashed leaves Backlog out.
-# A heading is printed only over a section with rows in it, so the first row
-# under the first heading is always line 2 (where the picker puts the cursor).
-#   pick-rows [--stashed]
+# One tab's rows. backlog (the default): unpinned entries, newest closed
+# first, no heading (the tab bar names it). shelf (--stashed is the old name
+# for it): Snoozed (pinned entries with a wake_at and stash windows with a
+# wake time, soonest first, labelled with when they come back), then Stashed
+# (the rest of them, newest stashed first, aged from when they were stashed).
+# A heading is printed only over a section with rows in it, so on the shelf
+# the first row under the first heading is always line 2 (where the picker
+# puts the cursor; on the backlog, line 1).
+#   pick-rows [--tab backlog|shelf] [--stashed]
 pick_rows() {
     local only_stashed=""
-    [ "${1:-}" = --stashed ] && only_stashed=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --stashed) only_stashed=1 ;;
+        --tab) [ "${2:-}" = shelf ] && only_stashed=1 || only_stashed=""
+               [ $# -gt 1 ] && shift ;;
+        esac
+        shift
+    done
     local kind id ts tool label cwd desc sess widx
     local dim=$'\e[2m' mauve=$'\e[38;2;203;166;247m' teal=$'\e[38;2;148;226;213m' off=$'\e[0m'
     local sub=$'\e[38;2;166;173;200m' green=$'\e[38;2;57;255;20m' peach=$'\e[38;2;250;179;135m'
@@ -2349,16 +2364,17 @@ pick_rows() {
             (if .tool == "claude" and ((.cmd // "") | test("claude-abby|^command abby ")) then "abby" else .tool end),
             .label, .cwd, (.desc // ""), .session, .index,
             (if .pinned == true then (.wake_at // "") else "" end)] | map(tostring) | join("\u001f")'
-    local shelf snoozed stashed backlog=""
-    shelf=$( {
-        [ -s "$HISTORY" ] && jq -r "select(.pinned == true) | $entry_jq" "$HISTORY" 2>/dev/null
-        stash_rows | awk -F '\037' -v OFS='\037' '{
-            print ($4 ~ /^[0-9]+$/ ? $4 : 0), ($5 == "pending" ? "r" : "w"), $1, $5, $3, $6, "", $2, "",
-                  ($5 != "pending" && $7 ~ /^[0-9]+$/ ? $7 : "") }'
-    } )
-    snoozed=$(awk -F '\037' '$10 != ""' <<<"$shelf" | LC_ALL=C sort -t $'\x1f' -k10,10n)
-    stashed=$(awk -F '\037' 'NF && $10 == ""' <<<"$shelf" | LC_ALL=C sort -t $'\x1f' -k1,1nr)
-    if [ -z "$only_stashed" ] && [ -s "$HISTORY" ]; then
+    local shelf snoozed="" stashed="" backlog=""
+    if [ -n "$only_stashed" ]; then
+        shelf=$( {
+            [ -s "$HISTORY" ] && jq -r "select(.pinned == true) | $entry_jq" "$HISTORY" 2>/dev/null
+            stash_rows | awk -F '\037' -v OFS='\037' '{
+                print ($4 ~ /^[0-9]+$/ ? $4 : 0), ($5 == "pending" ? "r" : "w"), $1, $5, $3, $6, "", $2, "",
+                      ($5 != "pending" && $7 ~ /^[0-9]+$/ ? $7 : "") }'
+        } )
+        snoozed=$(awk -F '\037' '$10 != ""' <<<"$shelf" | LC_ALL=C sort -t $'\x1f' -k10,10n)
+        stashed=$(awk -F '\037' 'NF && $10 == ""' <<<"$shelf" | LC_ALL=C sort -t $'\x1f' -k1,1nr)
+    elif [ -s "$HISTORY" ]; then
         backlog=$(jq -r "select(.pinned != true) | $entry_jq" "$HISTORY" 2>/dev/null | tail -r)
     fi
     [ -n "$snoozed" ] && when_init "$now"
@@ -2373,8 +2389,7 @@ pick_rows() {
             rows=$stashed
             [ -n "$rows" ] && printf -- '-\t%s%s󰒲 Stashed%s\t\n' "$bold" "$peach" "$off" ;;
         backlog)
-            rows=$backlog
-            [ -n "$rows" ] && printf -- '-\t%s%s Backlog%s\t\n' "$bold" "$sub" "$off" ;;
+            rows=$backlog ;;
         esac
         [ -n "$rows" ] || continue
         while IFS=$'\x1f' read -r ts kind id tool label cwd desc sess widx wake; do
@@ -2409,16 +2424,85 @@ pick_rows() {
     done
 }
 
+# The picker's tab is kept in fzf's prompt (no state file): pick-tab reads it
+# back from $FZF_PROMPT. The prompts must not be a prefix of each other.
+PICK_PROMPT_BACKLOG='backlog > '
+PICK_PROMPT_SHELF='stashed > '
+
+# How many rows each tab has, in PICK_N_BACKLOG and PICK_N_SHELF (headings
+# not counted): unpinned entries; pinned entries plus the stash's windows.
+pick_counts() {
+    local nb="" np="" nw
+    if [ -s "$HISTORY" ]; then
+        read -r nb np < <(jq -rs '[(map(select(.pinned != true)) | length),
+                                   (map(select(.pinned == true)) | length)] | @tsv' "$HISTORY" 2>/dev/null)
+    fi
+    nw=$(stash_rows | awk 'END { print NR }')
+    PICK_N_BACKLOG=${nb:-0}
+    PICK_N_SHELF=$(( ${np:-0} + ${nw:-0} ))
+}
+
+# The picker's header for a tab (after pick_counts): the tab bar, the active
+# tab in reverse video in its section's colour and the other one dim, each
+# with its count; then the keys that make sense on that tab. Two lines, no
+# trailing newline (change-header would draw a blank third).
+#   pick_header <backlog|shelf>
+pick_header() {
+    local off=$'\e[0m' dim=$'\e[2m' on=$'\e[1;7m'
+    local sub=$'\e[38;2;166;173;200m' peach=$'\e[38;2;250;179;135m'
+    local b=" Backlog $PICK_N_BACKLOG" s="󰒲 Stashed · 󰀠 Snoozed $PICK_N_SHELF" bar hint
+    if [ "$1" = shelf ]; then
+        bar="${dim} $b ${off} ${on}${peach} $s ${off}"
+        hint='⏎ restore · ⌃s unstash · ⌃z snooze/unsnooze · ⌃x → backlog · ⇧↑/⇧↓ several · ⇥ Backlog'
+    else
+        bar="${on}${sub} $b ${off} ${dim} $s ${off}"
+        hint='⏎ restore · ⌃s stash · ⌃z snooze · ⌃x forget · ⇧↑/⇧↓ several · ⇥ Stashed'
+    fi
+    printf '%s\n%s%s%s' "$bar" "$dim" "$hint" "$off"
+}
+
+# ⇥ / ⇧⇥ and ⌃s, through fzf's `transform`: prints the fzf actions that put a
+# tab up. A switch (other, or a named tab) changes the prompt and the header,
+# drops the pick and the query, and reloads; `same` (after ⌃s) reloads the
+# current tab and refreshes the counts, the query kept. The load bind then
+# places the cursor. The current tab is read from $FZF_PROMPT.
+#   pick-tab <other|same|backlog|shelf>
+do_pick_tab() {
+    local want="${1:-same}" cur=backlog re hdr prompt
+    case "${FZF_PROMPT:-}" in "$PICK_PROMPT_SHELF"*) cur=shelf ;; esac
+    case "$want" in
+    other) if [ "$cur" = shelf ]; then want=backlog; else want=shelf; fi ;;
+    same)  want=$cur ;;
+    backlog|shelf) ;;
+    *) echo "closed-tabs: pick-tab: other, same, backlog or shelf" >&2; return 2 ;;
+    esac
+    pick_counts
+    hdr=$(pick_header "$want")
+    re=$(reenter)
+    if [ "${1:-same}" = same ]; then
+        printf 'change-header(%s)+reload(%s pick-rows --tab %s)\n' "$hdr" "$re" "$want"
+        return 0
+    fi
+    prompt=$PICK_PROMPT_BACKLOG
+    [ "$want" = shelf ] && prompt=$PICK_PROMPT_SHELF
+    printf 'change-prompt(%s)+change-header(%s)+clear-query+deselect-all+reload(%s pick-rows --tab %s)\n' \
+        "$prompt" "$hdr" "$re" "$want"
+}
+
 # Runs inside the popup. ⏎ restores (pick-act's empty key); ⌃x leaves through
 # --expect too (which puts the accepting key on the first output line, empty
 # for a plain ⏎) — the same gesture as the stash picker's kill; ⌃s toggles in
-# place and reloads the rows.
+# place and reloads the tab (pick-tab same). ⇥ / ⇧⇥ switch tabs (pick-tab
+# other; fzf's own Tab, a multi-select toggle, is gone: ⇧↑ / ⇧↓ do that).
+# It opens on Backlog, or with --stashed on the shelf; on the other tab when
+# that one is empty and the other is not.
 #
-# The cursor: on line 2 (the first row under the first heading) when the list
-# loads with no query, on the TOP match whenever the query changes or a reload
-# lands with one. `load:pos(2)` alone left a typed filter on its SECOND match,
-# so ⏎ / ⌃x / ⌃z acted on a row you had not picked (2026-11-13: ⌃x could forget
-# the wrong entry).
+# The cursor: on the first row (line 2 on the shelf, under the first heading;
+# line 1 on the backlog, which has none) when the list loads with no query, on
+# the TOP match whenever the query changes or a reload lands with one.
+# `load:pos(2)` alone left a typed filter on its SECOND match, so ⏎ / ⌃x / ⌃z
+# acted on a row you had not picked (2026-11-13: ⌃x could forget the wrong
+# entry).
 #   pick [--stashed] <session_id> <tty>
 do_pick() {
     local stashed="" a
@@ -2427,25 +2511,29 @@ do_pick() {
         if [ "$a" = --stashed ]; then stashed=1; else pos+=("$a"); fi
     done
     local client_sess="${pos[0]:-}" client_tty="${pos[1]:-}"
-    local re flag="" out
-    local hint='⏎ restore · ⌃s stash/unstash · ⌃z snooze · ⌃x stashed→backlog, backlog→forget · Tab/⇧↑/⇧↓ several'
-    re=$(reenter)
-    if [ -n "$stashed" ]; then
-        flag=--stashed
-        hint='⏎ restore · ⌃z snooze · ⌃x discard (→ backlog) · Tab or ⇧↑/⇧↓ several'
+    local re out tab=backlog prompt
+    [ -n "$stashed" ] && tab=shelf
+    pick_counts
+    if [ "$tab" = backlog ] && [ "$PICK_N_BACKLOG" -eq 0 ] && [ "$PICK_N_SHELF" -gt 0 ]; then tab=shelf
+    elif [ "$tab" = shelf ] && [ "$PICK_N_SHELF" -eq 0 ] && [ "$PICK_N_BACKLOG" -gt 0 ]; then tab=backlog
     fi
-    out=$(pick_rows $flag \
+    prompt=$PICK_PROMPT_BACKLOG
+    [ "$tab" = shelf ] && prompt=$PICK_PROMPT_SHELF
+    re=$(reenter)
+    out=$(pick_rows --tab "$tab" \
         | fzf --ansi --delimiter='\t' --with-nth=2.. --reverse --multi \
-              --prompt="${stashed:+stashed }restore > " \
+              --prompt="$prompt" \
               --expect=ctrl-x,ctrl-z \
               --bind 'shift-down:toggle+down,shift-up:toggle+up,ctrl-a:select-all,ctrl-d:deselect-all' \
               --with-shell 'sh -c' \
-              --bind 'load:transform:[ -n "$FZF_QUERY" ] && echo first || echo "pos(2)"' \
+              --bind "tab:transform:$re pick-tab other" \
+              --bind "btab:transform:$re pick-tab other" \
+              --bind "load:transform:[ -n \"\$FZF_QUERY\" ] && echo first || case \"\$FZF_PROMPT\" in '$PICK_PROMPT_SHELF'*) echo 'pos(2)' ;; *) echo first ;; esac" \
               --bind 'change:first' \
-              --bind "ctrl-s:execute-silent($re pick-act ctrl-s '' '' {+1})+deselect-all+reload($re pick-rows $flag)" \
+              --bind "ctrl-s:execute-silent($re pick-act ctrl-s '' '' {+1})+deselect-all+transform:$re pick-tab same" \
               --preview "$re preview {1}" \
               --preview-window 'down,72%,border-top,follow' \
-              --header "$hint")
+              --header "$(pick_header "$tab")")
     local key=${out%%$'\n'*}
     local keys; keys=$(printf '%s\n' "$out" | tail -n +2 | cut -f1 | grep -v '^-$' | tr '\n' ' ')
     [ -n "${keys// /}" ] || return 0
@@ -2570,6 +2658,7 @@ ask-space-yes) shift; do_ask_space_yes "$@" ;;
 pick-popup) shift; do_pick_popup "$@" ;;
 pick)       shift; do_pick "$@" ;;
 pick-rows)  shift; pick_rows "$@" ;;
+pick-tab)   shift; do_pick_tab "$@" ;;
 pick-act)   shift; do_pick_act "$@" ;;
 preview)    shift; do_preview "$@" ;;
 reopen)     shift; do_reopen "$@" ;;

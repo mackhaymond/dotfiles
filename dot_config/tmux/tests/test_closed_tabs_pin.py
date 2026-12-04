@@ -3,9 +3,10 @@
 An entry with "pinned": true (+ "stashed_ts") is stashed: prune never ages it
 out or counts it against MAX_ENTRIES, a bare `reopen` skips it, `forget`
 unpins it rather than deleting it, `pin`/`unpin` move it on and off the shelf,
-`pinned-json` lists the shelf, and the picker shows a Stashed section (pinned
-entries + the stash session's live windows, from `stash.sh rows`) above the
-Backlog. `close --pin` resolves the agent's session id BEFORE the kill and
+`pinned-json` lists the shelf, and the picker has two tabs: Backlog (the
+default) and Stashed · Snoozed, whose Stashed section lists pinned entries +
+the stash session's live windows (from `stash.sh rows`); ⇥ / ⇧⇥ switch them
+through `pick-tab`. `close --pin` resolves the agent's session id BEFORE the kill and
 refuses (exit 3, nothing killed) with no agent or no id.
 
 Two harnesses:
@@ -139,6 +140,24 @@ class Base(unittest.TestCase):
     def ids(self):
         return [e["id"] for e in self.entries()]
 
+    def fake_fzf(self):
+        """Put an fzf on PATH that records its arguments (NUL-separated: the
+        header has a newline in it) and swallows the rows; `fzf_call` reads
+        them back after a `pick`."""
+        self.fzf_args = Path(self.tmp, "fzf.args")
+        (self.bin / "fzf").write_text(f'#!/bin/sh\nprintf "%s\\0" "$@" > "{self.fzf_args}"\ncat >/dev/null\n')
+        (self.bin / "fzf").chmod(0o755)
+
+    def fzf_call(self, *pick_args):
+        """`pick <args>` with the fake fzf: {"prompt", "header" (ANSI-free),
+        "binds" (every --bind value), "argv"}."""
+        self.run_script("pick", *pick_args)
+        argv = self.fzf_args.read_text().split("\0")[:-1]
+        val = lambda flag: argv[argv.index(flag) + 1]
+        prompt = next(a.split("=", 1)[1] for a in argv if a.startswith("--prompt="))
+        binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
+        return {"prompt": prompt, "header": ANSI.sub("", val("--header")), "binds": binds, "argv": argv}
+
     def preview(self, id_, text="screen\n", age=0):
         p = self.previews / f"{id_}.ansi"
         p.write_text(text)
@@ -267,7 +286,7 @@ class Bookkeeping(Base):
         out = self.run_script("pick-rows", *args).stdout
         return [ANSI.sub("", l).split("\t") for l in out.splitlines()]
 
-    def test_picker_rows_stashed_above_backlog(self):
+    def test_picker_rows_per_tab(self):
         self.write(entry("old", self.now - 7200), entry("pin1", self.now - 3 * DAY, pinned=True,
                                                          stashed_ts=self.now - 2 * 3600, tool="claude"),
                    entry("new", self.now - 60),
@@ -276,28 +295,95 @@ class Bookkeeping(Base):
             "usage: stash.sh …\n"                                              # not a row
             f"@7\x1fproj\x1fdev server\x1f{self.now - 3600}\x1ffrozen\x1f/tmp/web\n"
             f"@9\x1fmain\x1f\x1f{self.now - 5 * 60}\x1fidle\x1f/tmp/x\n")
-        rows = self.rows()
-        keys = [r[0] for r in rows]
-        self.assertEqual(keys, ["-", "p:pin2", "w:@9", "w:@7", "p:pin1", "-", "b:new", "b:old"])
+        # The shelf tab: the Stashed section, its heading on top.
+        rows = self.rows("--tab", "shelf")
+        self.assertEqual([r[0] for r in rows], ["-", "p:pin2", "w:@9", "w:@7", "p:pin1"])
         self.assertIn("Stashed", rows[0][1])
-        self.assertIn("Backlog", rows[5][1])
-        # Ages: a stashed row from when it was stashed, a backlog one from its close.
+        # Ages: a stashed row from when it was stashed.
         self.assertTrue(rows[1][1].startswith("just now"), rows[1])
         self.assertTrue(rows[3][1].startswith("1h ago"), rows[3])
         self.assertTrue(rows[4][1].startswith("2h ago"), rows[4])
-        self.assertTrue(rows[6][1].startswith("1m ago"), rows[6])
         self.assertIn("frozen", rows[3][1])
         self.assertIn("dev server", rows[3][1])
         self.assertIn("from proj", rows[3][1])
         self.assertIn("shell in x", rows[2][1])
         self.assertEqual(rows[3][2], "/tmp/web")
-        # --stashed: the Stashed section alone.
-        self.assertEqual([r[0] for r in self.rows("--stashed")], ["-", "p:pin2", "w:@9", "w:@7", "p:pin1"])
-        # No stash windows and nothing pinned: no Stashed heading at all.
+        # --stashed is the shelf tab's old name.
+        self.assertEqual(self.rows("--stashed"), rows)
+        # The backlog tab (the default): unpinned only, newest closed first,
+        # aged from the close, no heading (the tab bar names it) and no
+        # stash.sh call at all.
+        self.stash_log.unlink(missing_ok=True)
+        backlog = self.rows()
+        self.assertEqual([r[0] for r in backlog], ["b:new", "b:old"])
+        self.assertTrue(backlog[0][1].startswith("1m ago"), backlog[0])
+        self.assertEqual(self.rows("--tab", "backlog"), backlog)
+        self.assertEqual(self.stash_calls(), [])
+        # No stash windows and nothing pinned: an empty shelf, no heading.
         self.stash_rows.unlink()
         self.write(entry("x", self.now))
-        self.assertEqual([r[0] for r in self.rows()], ["-", "b:x"])
+        self.assertEqual([r[0] for r in self.rows()], ["b:x"])
+        self.assertEqual(self.rows("--tab", "shelf"), [])
         self.assertEqual(self.rows("--stashed"), [])
+        # Nothing at all.
+        self.write()
+        self.assertEqual(self.rows(), [])
+
+    def pick_tab(self, prompt, *args, rc=0):
+        env = dict(self.env, FZF_PROMPT=prompt)
+        r = subprocess.run(["bash", str(SCRIPT), "pick-tab", *args], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(r.returncode, rc, (args, r.stdout, r.stderr))
+        return ANSI.sub("", r.stdout)
+
+    def test_pick_tab_switches_and_refreshes(self):
+        self.write(entry("a", self.now - 50), entry("b", self.now - 40),
+                   entry("p", self.now, pinned=True, stashed_ts=self.now),
+                   entry("s", self.now, pinned=True, stashed_ts=self.now, wake_at=self.now + 600))
+        self.stash_rows.write_text(f"@7\x1fproj\x1fweb\x1f{self.now}\x1ffrozen\x1f/tmp\n")
+        reload = lambda tab: f"pick-rows --tab {tab})"
+        # ⇥ on the backlog: the shelf, with its prompt, the two-line header
+        # (tab bar with both counts, then the shelf's keys), the pick and the
+        # query dropped, its rows reloaded through this same copy.
+        out = self.pick_tab("backlog > ", "other")
+        self.assertTrue(out.startswith("change-prompt(stashed > )+change-header("), out)
+        bar, hint = out.split("change-header(", 1)[1].split(")+", 1)[0].split("\n")
+        self.assertIn("Backlog 2", bar)
+        self.assertIn("󰒲 Stashed · 󰀠 Snoozed 3", bar)                  # 2 pinned + 1 window
+        self.assertLess(bar.index("Backlog"), bar.index("Stashed"))      # Backlog is the first tab
+        self.assertIn("⌃s unstash", hint)
+        self.assertIn("⌃x → backlog", hint)
+        self.assertIn("⇥ Backlog", hint)
+        for action in ("+clear-query", "+deselect-all"):
+            self.assertIn(action, out)
+        self.assertIn(f"bash '{SCRIPT}' {reload('shelf')}", out)
+        self.assertIn(f"XDG_STATE_HOME='{self.env['XDG_STATE_HOME']}'", out)
+        self.assertTrue(out.rstrip("\n").endswith(reload("shelf")), out)
+        # ⇥ (or ⇧⇥) on the shelf: back to the backlog.
+        out = self.pick_tab("stashed > ", "other")
+        self.assertTrue(out.startswith("change-prompt(backlog > )+"), out)
+        self.assertIn("⌃x forget", out)
+        self.assertIn("⇥ Stashed", out)
+        self.assertTrue(out.rstrip("\n").endswith(reload("backlog")), out)
+        # No prompt known (fzf too old to export it): taken as the backlog.
+        self.assertIn(reload("shelf"), self.pick_tab("", "other"))
+        # A named tab.
+        self.assertIn(reload("backlog"), self.pick_tab("stashed > ", "backlog"))
+        # same (after ⌃s): the current tab reloaded and the counts redone, the
+        # prompt, the query and the tab left as they are.
+        self.write(entry("a", self.now - 50), entry("b", self.now - 40, pinned=True, stashed_ts=self.now),
+                   entry("p", self.now, pinned=True, stashed_ts=self.now),
+                   entry("s", self.now, pinned=True, stashed_ts=self.now, wake_at=self.now + 600))
+        out = self.pick_tab("stashed > ", "same")
+        self.assertTrue(out.startswith("change-header("), out)
+        self.assertNotIn("change-prompt", out)
+        self.assertNotIn("clear-query", out)
+        self.assertIn("Backlog 1", out)
+        self.assertIn("Snoozed 4", out)
+        self.assertTrue(out.rstrip("\n").endswith(reload("shelf")), out)
+        self.assertTrue(self.pick_tab("backlog > ", "same").rstrip("\n").endswith(reload("backlog")))
+        # Anything else: refused.
+        self.pick_tab("backlog > ", "sideways", rc=2)
 
     def test_suspended_and_pending_windows_read_as_such(self):
         self.stash_rows.write_text(
@@ -365,22 +451,84 @@ class Bookkeeping(Base):
         self.assertEqual(self.run_script("preview", "-").stdout, "")
         self.assertEqual(self.run_script("preview", "b:zz").stdout, "(no snapshot)\n")
 
-    def test_the_stashed_only_picker_has_its_own_header(self):
-        fzf_args = Path(self.tmp, "fzf.args")
-        (self.bin / "fzf").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{fzf_args}"\ncat >/dev/null\n')
-        (self.bin / "fzf").chmod(0o755)
-        self.write(entry("a", self.now, pinned=True, stashed_ts=self.now), entry("b", self.now))
+    def test_each_tab_has_its_own_header(self):
+        self.fake_fzf()
+        self.write(entry("a", self.now, pinned=True, stashed_ts=self.now), entry("b", self.now),
+                   entry("c", self.now))
+        backlog, shelf = self.fzf_call("$1", ""), self.fzf_call("--stashed", "$1", "")
+        self.assertEqual(backlog["prompt"], "backlog > ")
+        self.assertEqual(shelf["prompt"], "stashed > ")
+        for call in (backlog, shelf):
+            bar, hint = call["header"].split("\n")
+            self.assertIn(" Backlog 2", bar)
+            self.assertIn("󰒲 Stashed · 󰀠 Snoozed 1", bar)
+            self.assertIn("⏎ restore", hint)
+            self.assertIn("⇧↑/⇧↓ several", hint)
+            self.assertNotIn("Tab", hint)
+        bhint, shint = backlog["header"].split("\n")[1], shelf["header"].split("\n")[1]
+        self.assertIn("⌃x forget", bhint)
+        self.assertIn("⌃s stash ", bhint)
+        self.assertIn("⇥ Stashed", bhint)
+        self.assertNotIn("forget", shint)
+        self.assertIn("⌃x → backlog", shint)
+        self.assertIn("⌃s unstash", shint)
+        self.assertIn("⇥ Backlog", shint)
+        # The active tab is drawn in reverse video, the other dim.
+        self.run_script("pick", "$1", "")
+        raw = self.fzf_args.read_text().split("\0")
+        bar = raw[raw.index("--header") + 1].split("\n")[0]
+        self.assertLess(bar.index("\x1b[1;7m"), bar.index("Backlog"))
+        self.assertLess(bar.index("\x1b[2m"), bar.index("Stashed"))
+        self.assertGreater(bar.index("\x1b[2m"), bar.index("Backlog"))
 
-        def header(*args):
-            self.run_script("pick", *args)
-            lines = fzf_args.read_text().splitlines()
-            return lines[lines.index("--header") + 1]
-        full, stashed = header("$1", ""), header("--stashed", "$1", "")
-        self.assertIn("backlog→forget", full)
-        self.assertNotIn("forget", stashed)
-        self.assertNotIn("backlog→", stashed)
-        self.assertIn("⏎ restore", stashed)
-        self.assertIn("⌃x discard", stashed)
+    def test_tab_switches_tabs_and_no_longer_multi_selects(self):
+        self.fake_fzf()
+        self.write(entry("b", self.now))
+        binds = self.fzf_call("$1", "")["binds"]
+        tab = [b for b in binds if b.startswith(("tab:", "btab:"))]
+        self.assertEqual(len(tab), 2, binds)
+        for b in tab:
+            self.assertIn(":transform:", b)
+            self.assertTrue(b.endswith(f"bash '{SCRIPT}' pick-tab other"), b)
+        self.assertIn("shift-down:toggle+down,shift-up:toggle+up,ctrl-a:select-all,ctrl-d:deselect-all", binds)
+        # ⌃s reloads the CURRENT tab, through pick-tab same.
+        [ctrl_s] = [b for b in binds if b.startswith("ctrl-s:")]
+        self.assertTrue(ctrl_s.endswith("+deselect-all+transform:" + f"XDG_STATE_HOME='{self.env['XDG_STATE_HOME']}'"
+                                        f" STASH_SH='{self.stash}' SNOOZE_SH='{self.snooze}' bash '{SCRIPT}' pick-tab same"),
+                        ctrl_s)
+        # The cursor: the top match with a query; else the first row, which
+        # is line 2 under the shelf's first heading, line 1 on the backlog.
+        [load] = [b for b in binds if b.startswith("load:")]
+        sh = load.split(":", 2)[2]
+        for prompt, query, want in (("backlog > ", "", "first"), ("stashed > ", "", "pos(2)"),
+                                    ("stashed > ", "x", "first"), ("backlog > ", "x", "first")):
+            with self.subTest(prompt=prompt, query=query):
+                r = subprocess.run(["sh", "-c", sh], env=dict(self.env, FZF_PROMPT=prompt, FZF_QUERY=query),
+                                   capture_output=True, text=True)
+                self.assertEqual(r.stdout.strip(), want)
+
+    def test_the_picker_opens_on_a_tab_with_rows(self):
+        self.fake_fzf()
+
+        def prompt(*args):
+            return self.fzf_call(*args, "$1", "")["prompt"]
+        # Both tabs have rows: Backlog by default, the shelf with --stashed.
+        self.write(entry("b", self.now), entry("p", self.now, pinned=True, stashed_ts=self.now))
+        self.assertEqual(prompt(), "backlog > ")
+        self.assertEqual(prompt("--stashed"), "stashed > ")
+        # An empty backlog gives way to the shelf, and the reverse.
+        self.write(entry("p", self.now, pinned=True, stashed_ts=self.now))
+        self.assertEqual(prompt(), "stashed > ")
+        self.write()
+        self.stash_rows.write_text(f"@7\x1fproj\x1fweb\x1f{self.now}\x1ffrozen\x1f/tmp\n")
+        self.assertEqual(prompt(), "stashed > ")                  # a stash window alone counts
+        self.stash_rows.unlink()
+        self.write(entry("b", self.now))
+        self.assertEqual(prompt("--stashed"), "backlog > ")
+        # Both empty: the tab asked for.
+        self.write()
+        self.assertEqual(prompt(), "backlog > ")
+        self.assertEqual(prompt("--stashed"), "stashed > ")
 
     def popups(self):
         return [l for l in (self.tmux_log.read_text().splitlines() if self.tmux_log.exists() else [])
@@ -395,6 +543,7 @@ class Bookkeeping(Base):
         [p] = self.popups()
         self.assertIn(" pick '$1' '/dev/ttys999'", p)
         self.assertIn(f"STASH_SH='{self.stash}'", p)
+        self.assertIn("-T  restore ", p)                  # one title: both tabs are in it
         self.tmux_log.unlink()
         # A stash window alone is enough, for both.
         self.write()
@@ -402,6 +551,7 @@ class Bookkeeping(Base):
         self.run_script("pick-popup", "$1", "/dev/ttys999", "--stashed")
         [p] = self.popups()
         self.assertIn(" pick --stashed '$1' '/dev/ttys999'", p)
+        self.assertIn("-T  restore ", p)
         # A pinned entry too.
         self.stash_rows.unlink()
         self.tmux_log.unlink()

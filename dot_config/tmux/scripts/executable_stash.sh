@@ -39,8 +39,8 @@
 #
 #   stash.sh stash   [<window>]   park it (default: current)
 #   stash.sh unstash [<window>] [<client>]
-#                                 bring one back (no <window>: the merged
-#                                 picker, `closed-tabs.sh pick-popup --stashed`),
+#                                 bring one back (no <window>: the ⌘Z picker on
+#                                 its Stashed tab, `closed-tabs.sh pick-popup --stashed`),
 #                                 and take <client> to it if it went home to
 #                                 another session; a frozen job is thawed; a
 #                                 snoozed one brings its closed space back
@@ -54,7 +54,7 @@
 #   stash.sh rows                 the parked windows, one \x1f-separated row
 #                                 each: window id, origin, label, park time,
 #                                 frozen|cold|idle|suspended|pending, cwd,
-#                                 wake epoch (the merged picker's)
+#                                 wake epoch (the ⌘Z picker's)
 #   stash.sh snooze <epoch> [<w>] `stash` plus an alarm (agent tab: a pinned
 #                                 entry with wake_at; else @stash_wake);
 #                                 prints p:<entry id> / w:<window id> per
@@ -3132,7 +3132,7 @@ do_thaw() {
     return 0
 }
 
-# The stash for the merged picker (closed-tabs.sh), one per line,
+# The stash for the ⌘Z picker's Stashed · Snoozed tab (closed-tabs.sh), one per line,
 # \x1f-separated: window id, origin, label, park time, state, cwd, wake epoch
 # (a snoozed window's @stash_wake; "" for none, and for pending rows). State is
 # frozen | cold | idle for a parked window — `suspended` for one parked
@@ -4594,9 +4594,9 @@ pending_windows() {
 
 do_unstash() {
     local win="${1:-}" client="${2:-}"
-    # No window named: the merged picker, scoped to what is stashed (pinned
-    # ⌘Z entries and the parked windows; `closed-tabs.sh pick-popup
-    # --stashed`). It raises its own popup on the client's terminal. Without
+    # No window named: the ⌘Z picker opened on its Stashed · Snoozed tab
+    # (pinned ⌘Z entries and the parked windows; `closed-tabs.sh pick-popup
+    # --stashed`; ⇥ reaches its Backlog). It raises its own popup on the client's terminal. Without
     # closed-tabs.sh, the old picker below.
     if [ -z "$win" ] && [ -f "$CLOSED_TABS_SH" ]; then
         local c_sess c_tty

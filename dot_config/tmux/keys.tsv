@@ -67,7 +67,7 @@ Agents	⌃S P	Pause working agents; again resumes	prefix	P	asks first: space con
 Agents	⌃S O	Review old agents (idle 8h+), one by one	prefix	O	c close · p park · s snooze · k keep
 
 Park	⌃S H	Park this tab (agent kept, jobs frozen)	prefix	H	refused if it can't be paused
-Park	⌃S h	Unpark (⌘Z picker, stashed only)	prefix	h
+Park	⌃S h	Unpark (⌘Z picker, on its Stashed tab)	prefix	h
 Park	⌃S Z	Snooze this tab: parked, back on its own	prefix	Z	1h · 3h · evening · tomorrow · Monday · custom ("next monday")
 Park	⌃S v	Select a range of tabs (again cancels)	prefix	v
 Park	h / l	Range: move its far end left / right	stash	h l j k	k / j too
@@ -76,11 +76,12 @@ Park	m	Range: move it to another space	stash	m a
 Park	x then ⇧Y	Range: close the selection	stash	x	any other key keeps it
 Park	Esc	Range: cancel	stash	Escape q Space C-c
 
-⌘Z picker	⏎	Restore it (agent resumed, jobs thawed)			Stashed above, backlog below
+⌘Z picker	⏎	Restore it (agent resumed, jobs thawed)			opens on the Backlog tab; ⌃S h on Stashed
+⌘Z picker	⇥ / ⇧⇥	Switch tab: Backlog ↔ Stashed · Snoozed			each tab shows its count
 ⌘Z picker	⌃S	Stash / unstash the row			keeps a backlog row past 30 days
 ⌘Z picker	⌃X	Stashed → backlog; backlog row: forget			a parked tab closes into the backlog
-⌘Z picker	⌃Z	Snooze / unsnooze the row			Snoozed sits on top, soonest first
-⌘Z picker	⇥ / ⇧↑ / ⇧↓	Select several			⌃A all, ⌃D none
+⌘Z picker	⌃Z	Snooze / unsnooze the row			Snoozed tops the Stashed tab, soonest first
+⌘Z picker	⇧↑ / ⇧↓	Select several			⌃A all, ⌃D none
 
 Sidebar	⌘B	Sidebar on / off			WezTerm
 Sidebar	⌘⇧B	Sidebar width: full → compact → rail (this window)	root	User29	compact turns on by itself beside a PDF viewer
