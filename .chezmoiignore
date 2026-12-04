@@ -1,6 +1,7 @@
 README.md
 LICENSE
 OPERATIONS.md
+tests
 
 .config/aerc/accounts.conf
 
