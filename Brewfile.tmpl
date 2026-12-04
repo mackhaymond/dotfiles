@@ -12,7 +12,6 @@ tap "d-kuro/tap"
 tap "deemkeen/tap"
 tap "derailed/k9s"
 tap "dopplerhq/cli"
-tap "fastrepl/hyprnote"
 tap "felixkratz/formulae"
 tap "filosottile/musl-cross"
 tap "hashicorp/tap"
@@ -31,7 +30,6 @@ tap "octane0411/tap"
 tap "ramonvermeulen/whosthere"
 tap "rileyhilliard/tap"
 tap "sidneys/homebrew"
-tap "slp/krun"
 tap "socsieng/tap"
 tap "{{ .github_username | lower }}/formulae"
 tap "sst/tap"
@@ -39,7 +37,6 @@ tap "steipete/tap"
 tap "tako8ki/tap"
 tap "teamookla/speedtest"
 tap "tinygo-org/tools"
-tap "zegervdv/zathura"
 # Run your GitHub Actions locally
 brew "act"
 # Vector graphics library with cross-device output support
@@ -433,8 +430,6 @@ brew "coursier/formulas/coursier"
 brew "d-kuro/tap/gwq"
 # Real-time CLI tool for watching file changes and visualizing diffs
 brew "deemkeen/tap/diffwatch"
-# The official Doppler CLI for managing your secrets
-brew "dopplerhq/cli/doppler"
 # Custom macOS statusbar with shell plugin, interaction and graph support
 brew "felixkratz/formulae/sketchybar"
 # Turns macOS input fields into real vim buffers
@@ -491,8 +486,11 @@ cask "cloudflare-warp"
 cask "codeedit"
 # Menu bar usage monitor for Codex and Claude
 cask "steipete/tap/codexbar"
-# Write, edit, and chat about your code with AI
-cask "cursor"
+# The official Doppler CLI for managing your secrets (a cask since the
+# dopplerhq/cli tap dropped its formula, ~2026-12)
+cask "dopplerhq/cli/doppler"
+# Cursor (Homebrew renamed the "cursor" cask to grok-build-app; same app)
+cask "grok-build-app"
 # Web browser
 cask "firefox"
 cask "font-jetbrains-mono"
