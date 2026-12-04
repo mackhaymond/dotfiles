@@ -1,6 +1,6 @@
 //! The compact and rail renderers: exact sizes at any width and height,
 //! letters on screen, targets on the right windows, NEEDS YOU first,
-//! nothing animated, and the overflow order.
+//! nothing animated but a working cap's blink, and the overflow order.
 
 use super::super::{paint, to_ansi};
 use super::*;
@@ -145,18 +145,17 @@ fn rows_of(f: &Frame, win: &str) -> Vec<usize> {
     (0..f.rows.len()).filter(|&y| f.rows[y].targets.iter().any(|(_, _, t)| win_of(t) == Some(win))).collect()
 }
 
-/// Exactly `h` rows of exactly `w` cells, every target inside the row,
-/// nothing animated.
+/// Exactly `h` rows of exactly `w` cells, every target inside the row; the
+/// frame asks for redraws exactly when a row blinks.
 fn check_shape(f: &Frame, w: u16, h: u16, ctx: &str) {
     assert_eq!(f.rows.len(), usize::from(h), "{ctx}: rows");
     for (y, r) in f.rows.iter().enumerate() {
         assert_eq!(dwidth(&r.text()), usize::from(w), "{ctx}: row {y} {:?}", r.text());
-        assert!(!r.anim, "{ctx}: row {y} animates");
         for (a, b, t) in &r.targets {
             assert!(a < b && *b <= w, "{ctx}: row {y} target {a}..{b} {t:?}");
         }
     }
-    assert!(!f.spin, "{ctx}: spin");
+    assert_eq!(f.spin, f.rows.iter().any(|r| r.anim), "{ctx}: spin");
     for range in [&f.pause, &f.limit, &f.status, &f.needs, &f.agents, &f.pinned, &f.dock, &f.spaces, &f.toast] {
         assert!(range.start <= range.end && range.end <= usize::from(h), "{ctx}: {range:?}");
     }
@@ -292,7 +291,8 @@ fn needs_you_comes_first() {
     // COMPACT: NEEDS YOU is a block on the panel, its label first.
     let f = layout(&v, 14, 40, &opts(Mode::Compact));
     assert_eq!(texts(&f)[f.needs.start], " needs you    ");
-    assert!(f.needs.clone().all(|y| f.rows[y].bg == Some(Ink::Pal(PANEL))), "{:#?}", texts(&f));
+    assert_eq!(f.rows[f.needs.start].bg, Some(Ink::Pal(PANEL)));
+    assert!(f.needs.clone().skip(1).all(|y| matches!(f.rows[y].bg, Some(Ink::Rgb(..)))), "its cards on their state's tint: {:#?}", texts(&f));
     // The rail: an older wait reads brighter.
     let f = layout(&v, 4, 40, &opts(Mode::Rail));
     let tint = |win: &str| match f.rows[rows_of(&f, win)[0]].bg {
@@ -309,33 +309,33 @@ fn rows_say_state_mine_kids_and_pins() {
     let t = texts(&f);
     // (NEEDS YOU's or its space's: an agent has one row.)
     let row = |win: &str| rows_of(&f, win)[0];
-    // The client's own: lifted (both rows), no edge cell taken from the
-    // name.
+    // The client's own, working: the name in every other cell, wrapped
+    // between words (three lines here, with room to spare), no edge cell
+    // taken from it; a solid blue cap on the FIRST row only (nothing under
+    // the letter: no age, no glyph); every row on the working tint, laid
+    // over its lifted surface (not the panel's, as any other card's).
     let me = row("@2");
-    assert_eq!(f.rows[me].bg, Some(Ink::Pal(MINE_BG)));
-    assert_eq!(f.rows[me + 1].bg, Some(Ink::Pal(MINE_BG)));
     assert!(!t.iter().any(|r| r.contains(super::super::MINE)), "{t:#?}");
-    // Working: a solid blue TALL cap, its age under the letter (90s: `1m`),
-    // the name in every other cell, wrapped between words (three lines
-    // here, with room to spare).
-    assert_eq!(f.rows[me].segs[0].bg, Some(Ink::Pal("blue")));
-    assert_eq!(f.rows[me + 1].segs[0].bg, Some(Ink::Pal("blue")));
-    assert_eq!(f.rows[me + 1].segs[0].text, " 1m", "{:?}", t[me + 1]);
     let card: Vec<&str> = t[me..me + 3].iter().map(String::as_str).collect();
-    assert_eq!(card, [" a Compact    ", " 1msidebar    ", "   renderer   "], "{t:#?}");
-    assert_eq!(f.rows[me + 2].segs[0].bg, Some(Ink::Pal("blue")));
-    // Failed's token ✕, asking its wait, done ✓.
-    assert_eq!(f.rows[row("@22") + 1].segs[0].text, " ✕ ");
-    assert_eq!(f.rows[row("@3") + 1].segs[0].text, "11m");
-    assert_eq!(f.rows[row("@41") + 1].segs[0].text, " ✓ ");
+    assert_eq!(card, [" a Compact    ", "   sidebar    ", "   renderer   "], "{t:#?}");
+    assert_eq!(f.rows[me].segs[0].bg, Some(Ink::Pal("blue")));
+    assert!(f.rows[me + 1].segs[0].bg.is_none() && f.rows[me + 2].segs[0].bg.is_none());
+    let mine = f.rows[me].bg;
+    assert!(super::TINTS.iter().any(|&p| mine == Some(over(Ink::Pal("blue"), p, Ink::Pal(MINE_BG)))), "{mine:?}");
+    assert!(f.rows[me + 1].bg == mine && f.rows[me + 2].bg == mine);
+    let other = f.rows[row("@21")].bg;
+    assert!(super::TINTS.iter().any(|&p| other == Some(over(Ink::Pal("blue"), p, Ink::Pal(PANEL)))), "{other:?}");
     // Failed red, asking yellow, done green, idle no fill at all.
     assert_eq!(f.rows[row("@22")].segs[0].bg, Some(Ink::Pal("red")));
     assert_eq!(f.rows[row("@3")].segs[0].bg, Some(Ink::Pal("yellow")));
     assert_eq!(f.rows[row("@41")].segs[0].bg, Some(Ink::Pal("green")));
     assert_eq!(f.rows[row("@4")].segs[0].bg, Some(Ink::Pal("green")), "a fresh done turn");
     assert_eq!(f.rows[row("@9")].segs[0].bg, None, "idle: the bare letter");
-    // The parent: its kids' count on its cap; the kids no row of their own.
-    assert!(f.rows[row("@5")].segs[0].text.ends_with('³'), "{:?}", f.rows[row("@5")].segs[0]);
+    // The parent: its key alone (the rail keeps its kids' count); the kids
+    // no row of their own.
+    assert_eq!(f.rows[row("@5")].segs[0].text.trim().chars().count(), 1, "{:?}", f.rows[row("@5")].segs[0]);
+    let r = layout(&v, 4, 60, &opts(Mode::Rail));
+    assert!(r.rows[rows_of(&r, "@5")[0]].text().ends_with('³'));
     for kid in ["@6", "@7", "@8"] {
         assert!(rows_of(&f, kid).is_empty(), "{kid}");
     }
@@ -354,24 +354,68 @@ fn rows_say_state_mine_kids_and_pins() {
     assert!(t.iter().any(|r| r.contains("Sixel")) && !t.iter().any(|r| r.contains("pdfpane/")));
 }
 
+/// Nothing animates but a WORKING agent's key cap, which blinks as the full
+/// layout's does: solid in the working hue in the on second, the bare
+/// letter in that hue the other; its tint, its name and every other row
+/// are the same in both. The frame asks for redraws while one is on screen
+/// and never otherwise; the spinner's frame changes nothing (no glyph).
 #[test]
-fn nothing_animates() {
+fn only_a_working_cap_blinks() {
     let v = day();
-    let busy = [
-        Phase::Sending { done: 1, n: 4, labels: vec![], held: vec![] },
-        Phase::Stopping { stopped: 2, n: 4, working: vec!["a".into()], held: vec![] },
-        Phase::Resuming { n: 3, labels: vec![] },
-    ];
-    for p in busy {
-        for (mode, w) in [(Mode::Compact, 14), (Mode::Rail, 4)] {
-            for spin in [0, 3, 7] {
-                let o = Opts { pause: Some(p.clone()), spin, ..opts(mode) };
-                let f = layout(&v, w, 40, &o);
-                assert!(!f.spin && f.rows.iter().all(|r| !r.anim));
-                assert_eq!(f, layout(&v, w, 40, &Opts { spin: 0, ..o.clone() }), "the spinner frame changes nothing");
-                assert!(!texts(&f).iter().any(|r| r.chars().any(|c| super::super::SPIN.iter().any(|s| s.starts_with(c)))));
+    let blue = Ink::Pal(cat_hue(Cat::Working));
+    assert!(super::super::blink_on(NOW as f64) && !super::super::blink_on((NOW + 1) as f64));
+    for (mode, w) in [(Mode::Compact, 14u16), (Mode::Rail, 4)] {
+        for h in [60u16, 30, 16] {
+            let on = layout(&v, w, h, &opts(mode));
+            let off = layout(&v, w, h, &Opts { now: Some((NOW + 1) as f64), ..opts(mode) });
+            assert_eq!(on, layout(&v, w, h, &Opts { spin: 5, ..opts(mode) }), "the spinner frame changes nothing");
+            assert!(on.spin && off.spin, "{mode:?} {h}");
+            assert!(!texts(&on).iter().any(|r| r.chars().any(|c| super::super::SPIN.iter().any(|s| s.starts_with(c)))));
+            let mut turned = std::collections::BTreeSet::new();
+            for y in 0..usize::from(h) {
+                let (a, b) = (&on.rows[y], &off.rows[y]);
+                assert_eq!(a.anim, b.anim, "{mode:?} {h} row {y}");
+                if !a.anim {
+                    assert_eq!(a, b, "{mode:?} {h} row {y}");
+                    continue;
+                }
+                // The cap's cell alone turns.
+                let x = usize::from(mode == Mode::Rail);
+                assert_eq!((a.text(), a.bg, &a.targets, &a.covers), (b.text(), b.bg, &b.targets, &b.covers), "{mode:?} {h} row {y}");
+                for (i, (p, q)) in a.segs.iter().zip(&b.segs).enumerate() {
+                    assert_eq!(p == q, i != x, "{mode:?} {h} row {y} seg {i}");
+                }
+                assert_eq!((a.segs[x].bg, b.segs[x].fg), (Some(blue), blue), "{mode:?} {h} row {y}");
+                assert_ne!(b.segs[x].bg, Some(blue), "{mode:?} {h} row {y}");
+                if mode == Mode::Compact {
+                    assert_eq!(b.segs[x].bg, None, "the letter on the card's tint");
+                }
+                turned.extend(a.targets.iter().filter_map(|(_, _, t)| win_of(t)).map(str::to_string));
+            }
+            // Exactly the working agents shown as cards (@3 and @22 ask and
+            // failed: steady; the kids fold under @5).
+            let want: std::collections::BTreeSet<String> = ["@2", "@5", "@21"].into_iter().filter(|w| rows_of(&on, w).iter().any(|&y| on.rows[y].covers.len() >= 1 && on.rows[y].anim)).map(str::to_string).collect();
+            assert_eq!(turned, want, "{mode:?} {h}");
+            if h == 60 {
+                assert_eq!(turned.len(), 3, "{mode:?}");
             }
         }
+        // ⌥W armed: the armed caps, steady.
+        let armed = Opts { bar: Bar { jump: true, ..usage_bar() }, ..opts(mode) };
+        let f = layout(&v, w, 60, &armed);
+        let anim: Vec<String> = f.rows.iter().filter(|r| r.anim).map(|r| r.text()).collect();
+        assert!(!f.spin, "{mode:?} {anim:?}");
+        assert_eq!(f, layout(&v, w, 60, &Opts { now: Some((NOW + 1) as f64), ..armed.clone() }), "{mode:?}");
+        // Nobody working: no redraw asked, the two seconds alike.
+        let rows: Vec<String> = day_rows().into_iter().filter(|r| !r.contains("running") && !r.contains("kid")).collect();
+        let still = view_of_rows(rows, "@9");
+        assert!(!still.needs.is_empty() && still.agents().count() > 4);
+        let f = layout(&still, w, 60, &opts(mode));
+        assert!(!f.spin && f.rows.iter().all(|r| !r.anim), "{mode:?}");
+        assert_eq!(f, layout(&still, w, 60, &Opts { now: Some((NOW + 1) as f64), ..opts(mode) }), "{mode:?}");
+        // A busy pause banner is no reason to redraw either.
+        let p = Phase::Stopping { stopped: 2, n: 4, working: vec!["a".into()], held: vec![] };
+        assert!(!layout(&still, w, 60, &Opts { pause: Some(p), ..opts(mode) }).spin);
     }
 }
 
@@ -678,31 +722,95 @@ fn a_toast_moves_nothing() {
     }
 }
 
-/// A token wider than the cap (`100d`) falls back to its state's glyph,
-/// never a blank cap.
+/// Nothing in a COMPACT frame says how long, and state has no glyph: no
+/// wait or age (`2h`, `55s`, `12m`, however old), no `✓ ✕ ⏸ ◐ ◉` token, no
+/// kid count on a cap; under a card's letter the cap column is blank. Any
+/// height, armed or not.
 #[test]
-fn a_long_age_is_never_blank() {
-    let mut rows = live_rows(false);
-    let old = 100 * 86_400;
-    for (i, st) in ["running", "needs-input"].iter().enumerate() {
-        let since = since(old, st);
-        let set = [("state", *st), ("summary", "Ancient"), ("since", since.as_str()), ("kind", "claude"), ("space_index", "1"), ("space_color", "#b4befe")];
-        rows.push(row("main", 50 + i as u32, &format!("@6{i}"), &set));
+fn compact_shows_no_time_and_no_token() {
+    let mut old = live_rows(true);
+    for (i, st) in ["running", "needs-input", "failed", "done"].iter().enumerate() {
+        let since = since(100 * 86_400, st);
+        let set = [("state", *st), ("summary", "Ancient history of the thing"), ("since", since.as_str()), ("kind", "claude"), ("space_index", "1"), ("space_color", "#b4befe")];
+        old.push(row("main", 50 + i as u32, &format!("@6{i}"), &set));
+    }
+    let timed = |cells: &str| {
+        let c = cells.trim();
+        let (num, unit) = c.split_at(c.len().saturating_sub(1));
+        !num.is_empty() && num.chars().all(|ch| ch.is_ascii_digit()) && matches!(unit, "s" | "m" | "h" | "d" | "w")
+    };
+    let jump = Opts { bar: Bar { jump: true, ..usage_bar() }, ..opts(Mode::Compact) };
+    for v in [day(), live(true), live(false), view_of_rows(old, "@30")] {
+        for o in [opts(Mode::Compact), jump.clone()] {
+            for h in 1..=80u16 {
+                let f = layout(&v, 14, h, &o);
+                let t = texts(&f);
+                for y in f.needs.start..f.agents.end {
+                    let cap: String = t[y].chars().take(3).collect();
+                    assert!(!timed(&cap), "{h} row {y}: {:?}", t[y]);
+                    assert!(!t[y].chars().any(|c| "✓✕⏸◐◉⁰¹²³⁴⁵⁶⁷⁸⁹⁺".contains(c)), "{h} row {y}: {:?}", t[y]);
+                    // A card's rows after its first: nothing under the letter.
+                    let go = |y: usize| f.rows[y].targets.iter().find_map(|(_, _, t)| win_of(t).filter(|_| matches!(t, Target::Go { .. })));
+                    if y > 0 && f.rows[y].covers.is_empty() && go(y).is_some() && go(y) == go(y - 1) {
+                        assert_eq!(cap, "   ", "{h} row {y}: {:?}", t[y]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// STATE is the card's colour: every row of an active card (NEEDS YOU's
+/// too) sits on one tint of its state's colour, full width, with the solid
+/// cap on its first row only; a short name is ONE row (no row kept for a
+/// token); two cards of one state in a row take the two strengths.
+#[test]
+fn an_active_card_is_its_states_tint() {
+    let tint_of = |bg: Option<Ink>, hue: &'static str| super::TINTS.iter().position(|&p| bg == Some(over(Ink::Pal(hue), p, Ink::Pal(PANEL))));
+    // Two asking (NEEDS YOU: l, g), then main's working ones, three in a row.
+    let mut rows = live_rows(true);
+    for i in 0..2u32 {
+        let since = since(60, "running");
+        let set = [("state", "running"), ("summary", "Busy"), ("since", since.as_str()), ("kind", "claude"), ("space_index", "1"), ("space_color", "#b4befe")];
+        rows.push(row("main", 50 + i, &format!("@6{i}"), &set));
     }
     let v = view_of_rows(rows, "@30");
-    let f = layout(&v, 14, 73, &opts(Mode::Compact));
-    for (win, glyph) in [("@60", "◐"), ("@61", "◉")] {
-        let ys = rows_of(&f, win);
-        assert_eq!(ys.len(), 2, "{win} {:#?}", texts(&f));
-        assert_eq!(f.rows[ys[1]].segs[0].text, format!(" {glyph} "), "{win}");
+    for h in [73u16, 40, 30, 22, 16] {
+        let f = layout(&v, 14, h, &opts(Mode::Compact));
+        let t = texts(&f);
+        let mut last: Option<(usize, &str)> = None;
+        for (win, hue) in [("@21", "yellow"), ("@6", "yellow"), ("@7", "blue"), ("@60", "blue"), ("@61", "blue"), ("@12", "green"), ("@33", "blue")] {
+            let ys = rows_of(&f, win);
+            if ys.is_empty() {
+                last = None;
+                continue;
+            }
+            let strength = tint_of(f.rows[ys[0]].bg, hue);
+            assert!(strength.is_some(), "{h} {win}: {:?} {t:#?}", f.rows[ys[0]].bg);
+            assert!(ys.iter().all(|&y| f.rows[y].bg == f.rows[ys[0]].bg), "{h} {win}: one tint down its rows");
+            assert!(ys.windows(2).all(|p| p[1] == p[0] + 1), "{h} {win}");
+            assert_eq!(f.rows[ys[0]].segs[0].bg, Some(Ink::Pal(hue)), "{h} {win}: the solid cap");
+            assert!(ys[1..].iter().all(|&y| f.rows[y].segs.iter().all(|s| s.bg.is_none()) && t[y].starts_with("   ")), "{h} {win}: {t:#?}");
+            // Next to the card before it (whatever its state): the other strength.
+            if let Some((y, _)) = last.filter(|(y, _)| y + 1 == ys[0]) {
+                assert_ne!(f.rows[y].bg, f.rows[ys[0]].bg, "{h} {win}: {t:#?}");
+            }
+            if let Some((y, was)) = last.filter(|(y, was)| y + 1 == ys[0] && *was == hue) {
+                assert_ne!(tint_of(f.rows[y].bg, was), strength, "{h} {win}: {t:#?}");
+            }
+            last = Some((ys[ys.len() - 1], hue));
+        }
+        if h == 73 {
+            // A short name: one row, working or asking.
+            assert_eq!((rows_of(&f, "@60").len(), rows_of(&f, "@61").len()), (1, 1), "{t:#?}");
+            assert_eq!(t[rows_of(&f, "@60")[0]], " ; Busy       ".replace(';', &t[rows_of(&f, "@60")[0]].chars().nth(1).unwrap().to_string()));
+        }
     }
-    assert_eq!(super::legend("100d".into(), "◐"), "◐");
-    assert_eq!(super::legend("12m".into(), "◐"), "12m");
-    assert_eq!(super::legend(String::new(), "✓"), "✓");
-    // tall() itself never blanks a token: as much as fits.
-    let cap = block(" a ", "crust", "blue");
-    assert_eq!(super::tall(&cap, Some("100d")).text, "10…");
-    assert_eq!(super::tall(&cap, None).text, "   ");
+    // An idle card has none; the rail tints no card this way.
+    let f = layout(&v, 14, 73, &opts(Mode::Compact));
+    assert_eq!(f.rows[rows_of(&f, "@11")[0]].bg, Some(Ink::Pal(PANEL)));
+    let r = layout(&v, 4, 73, &opts(Mode::Rail));
+    assert!(r.agents.clone().all(|y| !matches!(r.rows[y].bg, Some(Ink::Rgb(..)))));
 }
 
 /// (5) A toast lands on a blank row between the body and the dock, never
@@ -855,8 +963,8 @@ fn the_live_names_read_whole() {
             let t = texts(&f);
             let blank = (f.agents.end..f.dock.start).filter(|&y| t[y].trim().is_empty()).count();
             assert!(clipped(&f) == 0 || blank <= usize::from(f.agents_step < 2), "{asks} {h}: {t:#?}");
-            if h == 34 {
-                assert!(f.agents_step == 1 && !gap_rows(&f).is_empty(), "{asks} {h}: {t:#?}");
+            if f.agents_step > 0 {
+                assert!(h == 34 && !gap_rows(&f).is_empty(), "{asks} {h}: {t:#?}");
                 continue;
             }
             assert_eq!(clipped(&f), 0, "{asks} {h}: {t:#?}");
@@ -1006,9 +1114,11 @@ fn blocks_sit_apart_on_one_gap_row() {
         if !f.needs.is_empty() {
             assert_eq!((blocks[0].clone(), f.agents.start), (f.needs.clone(), f.needs.end + 1), "{t:#?}");
         }
-        // Every block row on the panel (the client's own card lifted).
+        // Every block row on the panel (the client's own card lifted; an
+        // active card on its state's tint).
         for y in blocks.iter().flat_map(|b| b.clone()) {
-            assert!([Some(Ink::Pal(PANEL)), Some(Ink::Pal(MINE_BG))].contains(&f.rows[y].bg), "row {y} {:?} {:?}", t[y], f.rows[y].bg);
+            let active = matches!(f.rows[y].bg, Some(Ink::Rgb(..))) && f.rows[y].targets.iter().any(|(_, _, t)| matches!(t, Target::Go { .. }));
+            assert!(active || [Some(Ink::Pal(PANEL)), Some(Ink::Pal(MINE_BG))].contains(&f.rows[y].bg), "row {y} {:?} {:?}", t[y], f.rows[y].bg);
         }
         // A gap clicks nothing; the rows left above the dock are gaps too.
         assert!(gaps.iter().all(|&y| f.target(3, y as u16).is_none()));
@@ -1048,7 +1158,7 @@ fn the_gaps_go_second() {
 }
 
 /// Colour only where something happens: a working, asking, failed or done
-/// card has a solid cap down its rows and a bold name; an IDLE one (pinned
+/// card has a solid cap, its rows tinted, and a bold name; an IDLE one (pinned
 /// too) no fill and no tint, its letter and name plain in a quiet ink on
 /// the panel. The client's own idle agent: its card lifted, still no fill.
 #[test]
@@ -1071,8 +1181,8 @@ fn idle_cards_have_no_cap_fill() {
                 assert_eq!((f.rows[ys[0]].segs[0].fg, name.fg), (quiet, quiet), "{win}");
             }
             Some(h) => {
-                assert!(ys.len() >= 2, "{win}: its token's row");
-                assert!(ys.iter().all(|&y| f.rows[y].segs[0].bg == Some(Ink::Pal(h)) && dwidth(&f.rows[y].segs[0].text) == 3), "{win}");
+                assert!(f.rows[ys[0]].segs[0].bg == Some(Ink::Pal(h)) && dwidth(&f.rows[ys[0]].segs[0].text) == 3, "{win}");
+                assert!(ys.iter().all(|&y| matches!(f.rows[y].bg, Some(Ink::Rgb(..)))), "{win}: its tint");
                 assert_eq!((name.fg, name.bold), (Ink::Pal("text"), true), "{win}");
             }
         }

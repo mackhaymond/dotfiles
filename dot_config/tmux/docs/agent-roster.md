@@ -858,14 +858,25 @@ described in the rest of this section; it was not changed.**
   (a long name wraps onto a second row at a hyphen or space while rows
   allow, else is clipped with `…`). The client's own space is marked by a
   SOLID number cap (dark ink on the space's colour, red while the prefix is
-  armed), as in the dock. Colour only where something is happening: a
-  working, asking, failed, done or paused agent has a tall solid cap in its
-  state's colour, the token under the letter (a wait or age, `✓` `✕` `⏸`)
-  and a bold name; an idle agent (pinned too) has no fill and no tint, a
-  quiet letter and a plain, dimmer name. Shells (`❯ j f e`) and folded idle
-  agents (`○ g h`) are bare letters; the dock's other spaces bare digits in
-  their colours, PARKED's count dim. The client's own agent's card is
-  lifted (`tile_me`); ⌥W armed inverts every cap. Every row of a card goes
+  armed), as in the dock. A card says three things only: the nav key, the
+  title, and the state, and the state is COLOUR, never text: no wait, no
+  age, no `✓` `✕` `⏸`, no kid count. Every row of an active card (working,
+  asking, failed, done, paused or rate-limited; NEEDS YOU's cards too) sits
+  on a tint of its state's colour (17% or 27% over the panel, alternating
+  card by card so two neighbours of one state read as two), with a solid
+  3-cell cap in that colour on its first row and a bold name; the cap
+  column is blank under the letter, so wrapped lines sit under the name,
+  and a name that fits is one row. A WORKING agent's cap BLINKS, in step
+  with the full layout's (one second solid, one second the bare letter in
+  the working blue on the card's tint; the rail's cap blinks too): the
+  only thing that animates, and the frame asks for redraws only while such
+  a card is on screen. An idle agent (pinned too) has no fill and no tint,
+  a quiet letter and a plain, dimmer name. Shells (`❯ j f e`) and folded
+  idle agents (`○ g h`) are bare letters; the dock's other spaces bare
+  digits in their colours, PARKED's count dim. The client's own agent's
+  card is
+  lifted (`tile_me`; when active, its state's tint over `tile_me`, the
+  brighter card of that colour); ⌥W armed inverts every cap (steady). Every row of a card goes
   to its agent, a header row to its space, a gap row nowhere. Short of
   rows, in order: idle cards (and a long space name) go to one line; the
   gap rows go; the headers go; each space's idle agents fold into one row
