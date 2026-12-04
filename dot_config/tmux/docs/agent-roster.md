@@ -903,6 +903,56 @@ described in the rest of this section; it was not changed.**
   `~/.local/state/agent-ui-strip-cols` is written only at CMD+B's close,
   and then only when `agent_strip_mode` is unset or `full`. Never 14 or 4,
   nor a width a smaller display forced on a strip on its way to compact.
+- **Hop pre-size** (tmux.conf.tmpl, `session-window-changed[40]`,
+  `client-session-changed[40]`, `client-resized[41]`; pure tmux, no fork).
+  A hop between windows of different modes used to be drawn twice: tmux laid
+  the new window out at the client's OLD width and drew it, the strip
+  resized ~10-60 ms later, tmux laid it out and drew it again; every pane
+  got two SIGWINCHes, the second 250 ms late (tmux's resize timer), so a
+  PDF pane rendered its sixel twice. Now the hop's own command queue sizes
+  the window, before the server's next redraw, to the width its client is
+  about to have: `the window we came from's width + its strip columns -
+  this window's strip columns` (the WezTerm row is constant; the divider
+  cancels). The strip columns per mode are `@sidebar_cols_full` (kept by
+  the leading sidebar while it shows full: `App::sync_cols_full` writes it
+  whenever the value its snapshot read back differs, so a new leader or an
+  unset option is caught by the next refresh; it goes with the last
+  sidebar, like `@sidebar_width`), `@sidebar_cols_compact` and `@sidebar_cols_rail` (set beside the
+  hooks: wezterm.lua's `STRIP_COMPACT_COLS` / `STRIP_RAIL_COLS`). The first
+  frame is the final layout, cropped (window wider than the client; a sixel
+  is clipped by tmux, not dropped) or padded (`│` and `fill-character`) on
+  the right until the client's resize lands; panes last shown at that width
+  get no SIGWINCH.
+  - `resize-window -x` takes no format: the command is `set -gF` into the
+    scratch hook entry `alert-silence[90]` and run with `set-hook -R
+    alert-silence` (synchronous; `run-shell -C` runs one event-loop turn
+    later, after the redraw). `set-hook -R` cannot run a single index (it
+    runs the whole array), so `alert-silence` must stay otherwise empty: a
+    real entry would survive but also run at every pre-size.
+  - It leaves the window `window-size manual`, marked `@hop_presized`.
+    `client-resized[41]` unsets both once that client is as wide as the
+    window; a `run-shell -b -d 0.3 -C` timer unsets them regardless, so a
+    resize that never comes (a zoomed WezTerm tab, a dead sidebar, a hop
+    burst, a wrong guess) costs 0.3 s of cropped / padded view and then the
+    ordinary reflow. A genuine terminal resize is followed as before.
+  - No option is set at all (any `set-option` makes tmux 3.7c redraw every
+    client in full) when no client listed in `@sidebar_clients` shows the
+    session (`@sidebar_open` 0, a client without a sidebar, a hidden
+    session, a popup's nested client) or `@sidebar_cols_full` is unset.
+    Past that gate, no `resize-window` when: the two modes are the same;
+    the guessed width is already the client's (a tab closed onto a window
+    of the mode shown, a stale "from": no client resize would follow, and
+    the timer's unset would cost a full redraw at +0.3 s); the window is
+    `window-size manual` without `@hop_presized` (agent-refresh.sh's and
+    stash.sh's own holds); or the pre-sized window would pan (tmux scrolls
+    a window wider than its client to keep the cursor in view: the active
+    pane's visible cursor, or its copy-mode cursor while in a mode, right
+    of the old width).
+  - Not covered: a width change WITHOUT a hop (⌘⇧B, a PDF opening) still
+    reflows once, as it must; the first hop into a window after a real
+    terminal resize reflows once (its stored width is stale); a zoomed pane
+    is unzoomed and rezoomed by `resize-window`, so it still gets two
+    SIGWINCHes.
 - **Trying it by hand** without touching the real client:
   `agent-roster.py --strip --client /dev/ttys999` pins a (fake) client and
   never calls `wezterm cli list`; clicks still run agent-jump.sh, so point

@@ -453,7 +453,7 @@ pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
 /// instead of status-right, read in the same one call (no script runs).
-pub const STATUS_FORMATS: [&str; 39] = [
+pub const STATUS_FORMATS: [&str; 40] = [
     "#{client_key_table}", "#{@sidebar_open}", "#{@sidebar_pids}", "#{@resurrect_stale}",
     "#{@codex_session_text}", "#{@codex_session_color}", "#{@codex_weekly_text}", "#{@codex_weekly_color}",
     "#{@codex_scoped_icon}", "#{@codex_scoped_text}", "#{@codex_scoped_color}", "#{@codex_account_label}",
@@ -495,6 +495,9 @@ pub const STATUS_FORMATS: [&str; 39] = [
     // client's window) and whether it holds a wide viewer.
     "#{@sidebar_mode_pin}",
     WIDE_FORMAT,
+    // A full-mode sidebar's columns, as the leading sidebar published them
+    // for tmux.conf.tmpl's hop pre-size ([`crate::sidebar::status::COLS_FULL`]).
+    "#{@sidebar_cols_full}",
 ];
 
 /// One usage window's numeric options (`@codex_<w>_used`, `_expected`,
@@ -572,6 +575,9 @@ pub struct Status {
     /// The client's current window holds a wide viewer ([`WIDE_FORMAT`]
     /// printed any `1`): [`crate::sidebar::mode::auto`] shows it compact.
     pub wide: bool,
+    /// `@sidebar_cols_full`: a full-mode sidebar's columns as tmux holds
+    /// them ([`crate::sidebar::status::COLS_FULL`]); "" when unset.
+    pub sidebar_cols_full: String,
 }
 
 impl Status {
@@ -612,6 +618,7 @@ impl Status {
             fold_hours: f(36),
             mode_pin: Mode::parse(&f(37)),
             wide: f(38).contains('1'),
+            sidebar_cols_full: f(39),
         }
     }
 
@@ -1351,27 +1358,31 @@ pub(crate) mod tests {
         assert_eq!(c.status.fold_hours, "6");
     }
 
-    /// The width mode's two fields ride LAST (37, 38): the client's current
+    /// The width mode's two fields (37, 38), then the full width the hop
+    /// pre-size reads (39, last): the client's current
     /// window's pin, guarded like any user option, and the wide flag, a
     /// `#{P:…}` loop left unguarded (it prints only `1`s, and a loop inside
     /// the guard's `s/` modifiers would not parse).
     #[test]
     fn mode_fields() {
         assert_eq!((STATUS_FORMATS[37], STATUS_FORMATS[38]), ("#{@sidebar_mode_pin}", WIDE_FORMAT));
-        assert_eq!(STATUS_FORMATS.len(), 39);
+        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 40));
         assert_eq!(guarded(WIDE_FORMAT), WIDE_FORMAT);
-        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}", guarded("#{@sidebar_mode_pin}"))));
+        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}", guarded("#{@sidebar_mode_pin}"),
+            guarded("#{@sidebar_cols_full}"))));
         let parse = |pin: &str, wide: &str| {
             let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
             f.extend((0..STATUS_FORMATS.len()).map(|i| match i {
                 37 => pin.to_string(),
                 38 => wide.to_string(),
+                39 => "44".to_string(),
                 _ => String::new(),
             }));
             Client::parse(&f.join("\x1f")).unwrap().status
         };
         let st = parse("rail", "1");
         assert_eq!((st.mode_pin, st.wide, st.mode()), (Some(Mode::Rail), true, Mode::Rail));
+        assert_eq!(st.sidebar_cols_full, "44");
         let st = parse("", "11");
         assert_eq!((st.mode_pin, st.wide, st.mode()), (None, true, Mode::Compact));
         let st = parse("bogus", "");

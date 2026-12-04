@@ -591,21 +591,26 @@ set-hook -g 'client-session-changed[1]' 'run-shell -b "#{HOME}/.local/bin/cua-no
 # session whose current window does not change. Pure set -gF, no fork. The two
 # hook bodies must stay identical (tests/test_agent_last.py checks). A closed
 # window's id may linger here; the reader ignores ids that aren't listed agents.
+# Every set is GUARDED (`if -F "#{!=:<expr>,#{@opt}}" { set -gF @opt "<expr>" }`):
+# tmux 3.7c redraws every client in full on ANY set-option, same value or
+# not, so the six unguarded sets made each window change in ANY session (the
+# hidden pty sessions churn all day) repaint Mack's client, sixel page
+# included. The stored values are the same as unguarded in every case.
 set-hook -g 'session-window-changed[2]' {
-  set -gF @agent_mru_left "#{?#{&&:#{window_active_clients},#{&&:#{!=:#{@agent_mru_here},#{@agent_mru_cur}},#{S:#{W:#{?#{&&:#{==:#{window_id},#{@agent_mru_here}},#{n:#{@agent_state}}},1,}}}}},#{@agent_mru_here},}"
-  set -gF @agent_mru_prev "#{?#{@agent_mru_left},#{@agent_mru_cur},#{@agent_mru_prev}}"
-  set -gF @agent_mru_cur "#{?#{@agent_mru_left},#{@agent_mru_left},#{@agent_mru_cur}}"
-  set -gF @agent_mru_prev "#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}}"
-  set -gF @agent_mru_cur "#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}}"
-  set -gF @agent_mru_here "#{?#{window_active_clients},#{window_id},#{@agent_mru_here}}"
+  if -F "#{!=:#{?#{&&:#{window_active_clients},#{&&:#{!=:#{@agent_mru_here},#{@agent_mru_cur}},#{S:#{W:#{?#{&&:#{==:#{window_id},#{@agent_mru_here}},#{n:#{@agent_state}}},1,}}}}},#{@agent_mru_here},},#{@agent_mru_left}}" { set -gF @agent_mru_left "#{?#{&&:#{window_active_clients},#{&&:#{!=:#{@agent_mru_here},#{@agent_mru_cur}},#{S:#{W:#{?#{&&:#{==:#{window_id},#{@agent_mru_here}},#{n:#{@agent_state}}},1,}}}}},#{@agent_mru_here},}" }
+  if -F "#{!=:#{?#{@agent_mru_left},#{@agent_mru_cur},#{@agent_mru_prev}},#{@agent_mru_prev}}" { set -gF @agent_mru_prev "#{?#{@agent_mru_left},#{@agent_mru_cur},#{@agent_mru_prev}}" }
+  if -F "#{!=:#{?#{@agent_mru_left},#{@agent_mru_left},#{@agent_mru_cur}},#{@agent_mru_cur}}" { set -gF @agent_mru_cur "#{?#{@agent_mru_left},#{@agent_mru_left},#{@agent_mru_cur}}" }
+  if -F "#{!=:#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}},#{@agent_mru_prev}}" { set -gF @agent_mru_prev "#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}}" }
+  if -F "#{!=:#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}},#{@agent_mru_cur}}" { set -gF @agent_mru_cur "#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}}" }
+  if -F "#{!=:#{?#{window_active_clients},#{window_id},#{@agent_mru_here}},#{@agent_mru_here}}" { set -gF @agent_mru_here "#{?#{window_active_clients},#{window_id},#{@agent_mru_here}}" }
 }
 set-hook -g 'client-session-changed[2]' {
-  set -gF @agent_mru_left "#{?#{&&:#{window_active_clients},#{&&:#{!=:#{@agent_mru_here},#{@agent_mru_cur}},#{S:#{W:#{?#{&&:#{==:#{window_id},#{@agent_mru_here}},#{n:#{@agent_state}}},1,}}}}},#{@agent_mru_here},}"
-  set -gF @agent_mru_prev "#{?#{@agent_mru_left},#{@agent_mru_cur},#{@agent_mru_prev}}"
-  set -gF @agent_mru_cur "#{?#{@agent_mru_left},#{@agent_mru_left},#{@agent_mru_cur}}"
-  set -gF @agent_mru_prev "#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}}"
-  set -gF @agent_mru_cur "#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}}"
-  set -gF @agent_mru_here "#{?#{window_active_clients},#{window_id},#{@agent_mru_here}}"
+  if -F "#{!=:#{?#{&&:#{window_active_clients},#{&&:#{!=:#{@agent_mru_here},#{@agent_mru_cur}},#{S:#{W:#{?#{&&:#{==:#{window_id},#{@agent_mru_here}},#{n:#{@agent_state}}},1,}}}}},#{@agent_mru_here},},#{@agent_mru_left}}" { set -gF @agent_mru_left "#{?#{&&:#{window_active_clients},#{&&:#{!=:#{@agent_mru_here},#{@agent_mru_cur}},#{S:#{W:#{?#{&&:#{==:#{window_id},#{@agent_mru_here}},#{n:#{@agent_state}}},1,}}}}},#{@agent_mru_here},}" }
+  if -F "#{!=:#{?#{@agent_mru_left},#{@agent_mru_cur},#{@agent_mru_prev}},#{@agent_mru_prev}}" { set -gF @agent_mru_prev "#{?#{@agent_mru_left},#{@agent_mru_cur},#{@agent_mru_prev}}" }
+  if -F "#{!=:#{?#{@agent_mru_left},#{@agent_mru_left},#{@agent_mru_cur}},#{@agent_mru_cur}}" { set -gF @agent_mru_cur "#{?#{@agent_mru_left},#{@agent_mru_left},#{@agent_mru_cur}}" }
+  if -F "#{!=:#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}},#{@agent_mru_prev}}" { set -gF @agent_mru_prev "#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}}" }
+  if -F "#{!=:#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}},#{@agent_mru_cur}}" { set -gF @agent_mru_cur "#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}}" }
+  if -F "#{!=:#{?#{window_active_clients},#{window_id},#{@agent_mru_here}},#{@agent_mru_here}}" { set -gF @agent_mru_here "#{?#{window_active_clients},#{window_id},#{@agent_mru_here}}" }
 }
 
 # Fork of tmux-plugins/tmux-resurrect. Its ONLY functional change is
@@ -1173,6 +1178,103 @@ set-hook -g 'window-unlinked[2]' 'run-shell -b "notifyutil -p com.mackhaymond.tm
 # windows unlinking all day fork nothing. The hook line is tested verbatim by
 # tests/test_agent_kids.py, which reads it from the doc.
 set-hook -g 'window-unlinked[3]' { if -F '#{@agent_kids_any}' { run-shell -b "bash -c '[ \"\${BASH_VERSINFO[0]}\" -ge 4 ] && . \"\$HOME/.config/tmux/scripts/agent-session-lib.sh\" && kids_reconcile'" } }
+
+# Hop pre-size: a window hop that changes the sidebar's width mode is drawn
+# ONCE, at the final pane sizes (docs/agent-roster.md "Hop pre-size").
+#
+# The agent sidebar's width follows the WINDOW its client shows (full /
+# compact / rail, agent-ui src/sidebar/mode.rs), so a hop between windows of
+# different modes changes the client's width a few ms AFTER tmux drew the new
+# window: tmux laid it out at the client's old width, drew it, then laid it
+# out and drew it again, and every pane got two SIGWINCHes (the second one
+# 250 ms late, tmux's resize timer). Instead, in the hop's own command queue
+# (so before the server's next redraw), the window is given the width its
+# client is ABOUT to have:
+#     width = the width of the window the client came from
+#             + that window's strip columns - this window's strip columns
+# (the WezTerm row is constant; the split's divider cancels out). The first
+# frame then shows the final layout, cropped or padded on the right until the
+# client's own resize lands, and panes that were last shown at that width get
+# no SIGWINCH at all.
+# - resize-window takes no format, so the command is written into a scratch
+#   hook entry, alert-silence[90], and run at once with set-hook -R
+#   (run-shell -C would run it one event-loop turn later, AFTER the redraw).
+#   set-hook -R cannot run one index (`-R 'alert-silence[90]'` runs nothing,
+#   tmux 3.7c): it runs the WHOLE alert-silence array. Only [90] is written
+#   and unset here, so another alert-silence entry would survive, but it
+#   would also RUN at every pre-size: keep alert-silence otherwise empty
+#   (nothing here sets monitor-silence).
+# - resize-window leaves the window `window-size manual`. client-resized[41]
+#   hands it back to automatic sizing in the queue of the resize itself (no
+#   extra redraw) once the client has the guessed width; a 0.3 s timer does so
+#   whatever happened (no sidebar resize came: WezTerm tab zoomed, a dead
+#   sidebar, a wrong guess, a hop burst). Only windows this block sized
+#   (@hop_presized) are ever unset: agent-refresh.sh and stash.sh hold their
+#   own manual sizes.
+# - No option is set and nothing runs unless a client that has a sidebar
+#   (@sidebar_clients) shows the session and the sidebar published its full
+#   width (@sidebar_cols_full, agent-ui): a window change in a hidden
+#   session, or by a client without a sidebar, costs one format (any
+#   set-option makes tmux redraw every client in full). Then no
+#   resize-window unless (@hop_go): the two windows' modes differ; the
+#   guessed width is not already that client's width (no client resize
+#   would follow, and the timer's unset would redraw: a tab closed onto a
+#   window of the mode shown, a stale "from"); the window is not held
+#   `window-size manual` by someone else (agent-refresh.sh, stash.sh); and
+#   the pre-sized window would not PAN (tmux scrolls a window wider than its
+#   client to keep the cursor in view: the pane's cursor when visible, the
+#   copy-mode cursor while the pane is in a mode).
+# @sidebar_cols_compact / _rail are wezterm.lua's STRIP_COMPACT_COLS /
+# STRIP_RAIL_COLS. The two hooks differ only in how they find the client
+# and the window it came from (session-window-changed has no client: the
+# sidebar client showing the session; client-session-changed: #{hook_client},
+# never #{client_*}, which is the server's "best" client).
+set -g @sidebar_cols_compact 14
+set -g @sidebar_cols_rail 4
+# A window's mode and that mode's strip columns (#{E:} them in the window's
+# context). The truth test is agent-ui's WIDE_FORMAT (src/tmux.rs).
+set -g @hop_mode '#{?#{m/r:^(full|compact|rail)$,#{@sidebar_mode_pin}},#{@sidebar_mode_pin},#{?#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}},compact,full}}'
+set -g @hop_cols '#{?#{==:#{E:@hop_mode},rail},#{@sidebar_cols_rail},#{?#{==:#{E:@hop_mode},compact},#{@sidebar_cols_compact},#{@sidebar_cols_full}}}'
+# The hopping client's width ("" = none with a sidebar: nothing runs), one
+# format per hook. Inside #{L:} the session is still the hook's.
+set -g @hop_cw_w '#{L:#{?#{&&:#{==:#{client_session},#{session_name}},#{m:* #{client_tty} *, #{@sidebar_clients} }},#{client_width} ,}}'
+set -g @hop_cw_c '#{L:#{?#{&&:#{==:#{client_name},#{hook_client}},#{m:* #{client_tty} *, #{@sidebar_clients} }},#{client_width} ,}}'
+# Scratch, set only past that gate: @hop_cw the client's width, @hop_from
+# "<width> <strip cols>" of the window it came from, @hop_n the guess.
+set -g @hop_width '#{e|-:#{e|+:#{s/ [0-9]+$//:@hop_from},#{s/^[0-9]+ //:@hop_from}},#{E:@hop_cols}}'
+set -g @hop_go '#{&&:#{&&:#{&&:#{m/r:^[0-9]+ [0-9]+$,#{@hop_from}},#{!=:#{s/^[0-9]+ //:@hop_from},#{E:@hop_cols}}},#{!=:#{@hop_n},#{s/ .*//:@hop_cw}}},#{&&:#{!:#{&&:#{==:#{window-size},manual},#{!:#{@hop_presized}}}},#{!:#{&&:#{||:#{cursor_flag},#{pane_in_mode}},#{e|>=:#{e|+:#{pane_left},#{?pane_in_mode,#{copy_cursor_x},#{cursor_x}}},#{s/ [0-9]+$//:@hop_from}}}}}}'
+set-hook -g 'session-window-changed[40]' {
+  if -F "#{&&:#{@sidebar_open},#{&&:#{n:#{@sidebar_cols_full}},#{n:#{E:@hop_cw_w}}}}" {
+    set -gF @hop_cw "#{E:@hop_cw_w}"
+    set -gF @hop_from "#{W:#{?window_last_flag,#{window_width} #{E:@hop_cols},}}"
+    set -gF @hop_n "#{E:@hop_width}"
+    if -F "#{E:@hop_go}" {
+      set -gF 'alert-silence[90]' "resize-window -x #{@hop_n}"
+      set-hook -R alert-silence
+      set-hook -gu 'alert-silence[90]'
+      set -w @hop_presized 1
+      run-shell -b -d 0.3 -C "if-shell -F -t '#{window_id}' '##{@hop_presized}' { set-option -wu -t '#{window_id}' window-size ; set-option -wu -t '#{window_id}' @hop_presized }"
+    }
+  }
+}
+set-hook -g 'client-session-changed[40]' {
+  if -F "#{&&:#{@sidebar_open},#{&&:#{n:#{@sidebar_cols_full}},#{n:#{E:@hop_cw_c}}}}" {
+    set -gF @hop_cw "#{E:@hop_cw_c}"
+    set -gF @hop_sid "#{L:#{?#{==:#{client_name},#{hook_client}},#{client_last_session},}}"
+    set -gF @hop_from "#{S:#{?#{==:#{session_name},#{@hop_sid}},#{window_width} #{E:@hop_cols},}}"
+    set -gF @hop_n "#{E:@hop_width}"
+    if -F "#{E:@hop_go}" {
+      set -gF 'alert-silence[90]' "resize-window -x #{@hop_n}"
+      set-hook -R alert-silence
+      set-hook -gu 'alert-silence[90]'
+      set -w @hop_presized 1
+      run-shell -b -d 0.3 -C "if-shell -F -t '#{window_id}' '##{@hop_presized}' { set-option -wu -t '#{window_id}' window-size ; set-option -wu -t '#{window_id}' @hop_presized }"
+    }
+  }
+}
+set-hook -g 'client-resized[41]' {
+  if -F "#{&&:#{@hop_presized},#{==:#{window_width},#{L:#{?#{==:#{client_name},#{hook_client}},#{client_width},}}}}" { set -wu window-size ; set -wu @hop_presized }
+}
 
 # Where Mack IS moved: the agent-ui sidebar (CMD+B) waits on this notice
 # instead of polling, so its "here" row follows a switch in ~10 ms

@@ -669,6 +669,34 @@ pub fn width_command(value: &str) -> Vec<String> {
     ["set-option", "-gq", WIDTH, value].map(String::from).to_vec()
 }
 
+/// A sidebar's columns in FULL mode (its own: no divider). tmux.conf.tmpl's
+/// hop pre-size (`session-window-changed[40]`, `client-session-changed[40]`)
+/// reads it beside its own `@sidebar_cols_compact` / `@sidebar_cols_rail` to
+/// give a window, before its first frame, the width its client is about to
+/// have. The leader keeps it ([`cols_full_value`]): written whenever the value
+/// the snapshot read back is not its own, so a new leader, a dragged divider
+/// and an unset option are all caught by the next refresh. It goes with the
+/// last sidebar ([`write_command`]), as [`WIDTH`] does: a reopened sidebar
+/// publishes it again from its first full-width frame.
+pub const COLS_FULL: &str = "@sidebar_cols_full";
+
+/// The narrowest a full sidebar is taken to be: one column more than
+/// compact (wezterm.lua's `STRIP_COMPACT_COLS`).
+pub const COLS_FULL_MIN: u16 = 15;
+
+/// [`COLS_FULL`]'s value for a sidebar drawn `cols` wide while it shows
+/// `mode`: its columns, in full mode only, and only at a width that is not
+/// a narrower mode's (WezTerm resizes the split AFTER the mode switches, so
+/// the first frame of full is still compact's or rail's width).
+pub fn cols_full_value(mode: crate::sidebar::mode::Mode, cols: u16) -> Option<String> {
+    (mode == crate::sidebar::mode::Mode::Full && cols >= COLS_FULL_MIN).then(|| cols.to_string())
+}
+
+/// The one tmux command storing [`COLS_FULL`].
+pub fn cols_full_command(value: &str) -> Vec<String> {
+    ["set-option", "-gq", COLS_FULL, value].map(String::from).to_vec()
+}
+
 /// A popup's `-x` for display-popup argv built here (no `run-shell -C` in
 /// between, so no `##`): tmux.conf.tmpl's `@popup_x`, or tmux's own centre
 /// on a server that has not loaded it (an unset `@popup_x` would expand to
@@ -717,13 +745,14 @@ pub fn next_entries(prev: &[Entry], live: &dyn Fn(i32) -> bool, add: Option<&Ent
 /// The ONE tmux command line storing `entries`: the pids, their clients,
 /// the count, and the status line (hidden while any sidebar is open, back
 /// once none is). None open: [`WIDTH`] goes too (popups centre on the client
-/// again).
+/// again), and [`COLS_FULL`] (no hop pre-size without a sidebar).
 pub fn write_command(entries: &[Entry]) -> Vec<String> {
     let pids = entries.iter().map(|e| e.0.to_string()).collect::<Vec<_>>().join(" ");
     let clients = entries.iter().map(|e| e.1.as_str()).collect::<Vec<_>>().join(" ");
     let mut a: Vec<String> = Vec::new();
     if entries.is_empty() {
-        a.extend(["set-option", "-gqu", PIDS, ";", "set-option", "-gqu", CLIENTS, ";", "set-option", "-gqu", WIDTH]
+        a.extend(["set-option", "-gqu", PIDS, ";", "set-option", "-gqu", CLIENTS, ";", "set-option", "-gqu", WIDTH, ";",
+            "set-option", "-gqu", COLS_FULL]
             .map(String::from));
     } else {
         a.extend(["set-option", "-gq", PIDS, &pids, ";", "set-option", "-gq", CLIENTS, &clients].map(String::from));
@@ -1379,7 +1408,7 @@ mod tests {
             "@sidebar_open", "2", ";", "set-option", "-gq", "status", "off"]);
         // The last one gone: the width goes with the list.
         assert_eq!(write_command(&[]), ["set-option", "-gqu", "@sidebar_pids", ";", "set-option", "-gqu", "@sidebar_clients", ";",
-            "set-option", "-gqu", "@sidebar_width", ";",
+            "set-option", "-gqu", "@sidebar_width", ";", "set-option", "-gqu", "@sidebar_cols_full", ";",
             "set-option", "-gq", "@sidebar_open", "0", ";", "set-option", "-gq", "status", "on"]);
         // The width: the sidebar's columns plus WezTerm's split divider.
         assert_eq!((width_value(46, false), width_value(0, false), width_value(u16::MAX, false)),
@@ -1387,6 +1416,15 @@ mod tests {
         // Left of its client (STRIP_SIDE = "Left"): the same columns, negated.
         assert_eq!((width_value(46, true), width_value(0, true)), ("-47".into(), "-1".into()));
         assert_eq!(width_command("47"), ["set-option", "-gq", "@sidebar_width", "47"]);
+        // The full width, for the hop pre-size: a full sidebar's own columns
+        // (no divider); nothing in the other modes, nor at their widths (the
+        // frame drawn between the switch to full and WezTerm's resize).
+        use crate::sidebar::mode::Mode;
+        assert_eq!((cols_full_value(Mode::Full, 44), cols_full_value(Mode::Full, 15)), (Some("44".into()), Some("15".into())));
+        assert_eq!((cols_full_value(Mode::Full, 14), cols_full_value(Mode::Full, 4)), (None, None));
+        assert_eq!((cols_full_value(Mode::Compact, 14), cols_full_value(Mode::Compact, 44), cols_full_value(Mode::Rail, 44)),
+            (None, None, None));
+        assert_eq!(cols_full_command("44"), ["set-option", "-gq", "@sidebar_cols_full", "44"]);
         assert_eq!(POPUP_X, "#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}");
         // The cheap check.
         let st = |pids: &str, clients: &str, open: &str| crate::tmux::Status {

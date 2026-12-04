@@ -548,6 +548,9 @@ struct App {
     /// `@sidebar_width` as tmux holds it: the last snapshot's value, or what
     /// this sidebar wrote since.
     width_seen: String,
+    /// `@sidebar_cols_full` as tmux holds it: the last snapshot's value, or
+    /// what this sidebar wrote since ([`App::sync_cols_full`]).
+    cols_full_seen: String,
     /// Runs the status line's `#()` jobs while it is hidden.
     keeper: Keeper,
     /// Re-reads the client's key table while it is not `root` ([`KeyPoll`]).
@@ -668,6 +671,7 @@ impl App {
             cols: None,
             leader: false,
             width_seen: String::new(),
+            cols_full_seen: String::new(),
             keeper: Keeper::default(),
             keypoll: KeyPoll::default(),
             key_reads: 0,
@@ -1064,6 +1068,25 @@ impl App {
         self.leader = leader;
         self.width_seen = st.sidebar_width.trim().to_string();
         self.sync_width();
+        self.cols_full_seen = st.sidebar_cols_full.trim().to_string();
+        self.sync_cols_full();
+    }
+
+    /// The leader keeps `@sidebar_cols_full` ([`status::COLS_FULL`]) at its
+    /// own columns while it shows full mode at a full width
+    /// ([`status::cols_full_value`]), for tmux.conf.tmpl's hop pre-size: one
+    /// `set-option`, only when tmux's value differs (start, a dragged
+    /// divider, a terminal resize, a new leader, an option something
+    /// unset). The same guards as [`App::sync_width`].
+    fn sync_cols_full(&mut self) {
+        let (Some(cols), true, true) = (self.cols, self.leader, self.registry.is_some()) else { return };
+        let Some(want) = status::cols_full_value(self.mode, cols) else { return };
+        if self.cols_full_seen == want {
+            return;
+        }
+        if matches!(self.core.tmux.run(&status::cols_full_command(&want)), Ok(o) if o.ok()) {
+            self.cols_full_seen = want;
+        }
     }
 
     /// The leader keeps `@sidebar_width` ([`status::WIDTH`]) at its own
@@ -1490,6 +1513,7 @@ impl App {
         let drawn = self.paint(term, size.width, size.height);
         if resized {
             self.sync_width();
+            self.sync_cols_full();
         }
         drawn
     }

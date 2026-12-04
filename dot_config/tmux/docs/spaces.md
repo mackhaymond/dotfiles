@@ -583,7 +583,14 @@ use the shell ordinal.
 Last-visited agent/shell are session options `@space_last_agent` /
 `@space_last_shell` (window ids), written by `session-window-changed[20]` and
 `client-session-changed[20]` (pure `set -F`); `space.sh toggle` re-checks the
-id is still a shell/agent of the session before using it.
+id is still a shell/agent of the session before using it. Each write is
+guarded by value (`if -F "#{!=:<new>,#{@opt}}"`), and hidden sessions
+(`@space_hidden`) are skipped altogether: tmux 3.7c redraws every client in
+full on ANY option change, a same-value set included, so an unguarded write
+made every window change in a hidden session (the pty `agents` session)
+repaint Mack's screen and re-send its sixel page. A hidden session's
+`@space_last_*` are therefore not maintained (nothing reads them:
+`space.sh load_session` refuses hidden sessions first).
 
 ### Why not ⌥J/⌥K
 

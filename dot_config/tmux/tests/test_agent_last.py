@@ -51,7 +51,13 @@ class ConfigShape(unittest.TestCase):
         body = bodies.pop()
         self.assertNotIn("run-shell", body)
         self.assertNotIn("{{", body)  # chezmoi would read it as a template action
-        self.assertTrue(all(l.strip().startswith("set -gF @agent_mru_") for l in body.splitlines()))
+        # Every line is one guarded set: `set -gF @opt "<expr>"` only when
+        # <expr> is not @opt's value already (tmux redraws every client in
+        # full on ANY set-option, same value or not), the same <expr> twice.
+        for l in body.splitlines():
+            m = re.fullmatch(r'if -F "#\{!=:(.+),#\{(@agent_mru_\w+)\}\}" \{ set -gF (@agent_mru_\w+) "(.+)" \}', l.strip())
+            self.assertIsNotNone(m, l)
+            self.assertEqual((m.group(1), m.group(2)), (m.group(4), m.group(3)), l)
 
     def test_indexes_do_not_collide(self):
         # [0] and [1] belong to clear-current and cua-notch-visit.
