@@ -1,12 +1,10 @@
 //! The sidebar's WIDTH MODE: full (the normal 34-ish columns), compact
 //! (~14: letter cap, status, short name) or rail (~4: cap and status only).
 //!
-//! - **Auto.** A SPACE (tmux session) that holds a WIDE VIEWER turns compact
-//!   on by itself, for every one of its windows: any pane of any of its
-//!   windows has the pane option `@pdfpane` (pdfpane.nvim's sixel PDF split)
-//!   or `@sidebar_compact` (any other viewer that opts in) set to something
-//!   true. Space-scoped on purpose: hopping between a space's windows then
-//!   never changes the width, so nothing reflows. Every other space is full.
+//! - **Auto.** A window that holds a WIDE VIEWER turns compact on by
+//!   itself: any of its panes has the pane option `@pdfpane` (pdfpane.nvim's
+//!   sixel PDF split) or `@sidebar_compact` (any other viewer that opts in)
+//!   set to something true. Every other window is full.
 //! - **Pin.** The window option [`PIN_OPTION`] (`full` / `compact` /
 //!   `rail`) overrides auto for that window. ⌘⇧B (`agent-ui sidebar-mode
 //!   cycle`) steps the client's window along full → compact → rail → full

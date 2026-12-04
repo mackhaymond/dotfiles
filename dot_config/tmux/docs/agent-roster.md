@@ -847,12 +847,10 @@ described in the rest of this section; it was not changed.**
   | `compact` | 14 (`STRIP_COMPACT_COLS`) | a letter cap coloured by state, a status glyph, the short name |
   | `rail` | 4 (`STRIP_RAIL_COLS`) | letter caps only |
 
-  **Auto** follows the SPACE (tmux session) the strip's client is on:
-  `compact` on every window of the space while any pane of any of its
-  windows has the pane option `@pdfpane` (pdfpane.nvim's sixel PDF split
-  sets it) or `@sidebar_compact`, else `full`. Space-scoped so that hopping
-  between a space's windows never changes the width (no client resize, no
-  reflow); the width changes once on leaving for a space with no viewer. Other wide viewers can opt in by setting
+  The mode belongs to the tmux WINDOW the strip's client is on, so hopping
+  windows changes it. **Auto**: `compact` while any pane of that window has
+  the pane option `@pdfpane` (pdfpane.nvim's sixel PDF split sets it) or
+  `@sidebar_compact`, else `full`. Other wide viewers can opt in by setting
   `@sidebar_compact 1` on their pane, then posting the focus notice
   (`notifyutil -p com.mackhaymond.tmux.focus`; nothing else wakes the
   sidebar for a pane option, so it would wait for the 5 s fallback), and the
