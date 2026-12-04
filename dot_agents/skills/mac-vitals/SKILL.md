@@ -173,9 +173,9 @@ the summary has `memory.over_pct` (time above 24, 32 and 40 GB) and
   from a few days either.
 - **Power has no valid data before 2026-12-03 19:16 PT** (the first method
   was wrong and those rows read null). `power_w` is the machine's own draw,
-  excluding what goes into the battery. The on-battery calculation has not
-  been checked against a real discharge yet; if battery-powered figures look
-  off against the drop in `batt_pct`, say so.
+  excluding what goes into the battery. On battery it comes from the
+  battery's own charge counter (checked against a real discharge on
+  2026-12-03: 23 W against 24 W from current x voltage).
 - **Name the range once per answer** ("over the last 30 days, 212 awake
   hours"). With under about a week of data, say once that the result is
   early, and still give your best reading.
