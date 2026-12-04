@@ -375,7 +375,6 @@ local HELP_COL3 = {
   { k = "hyper+fn+s",  d = "sleep displays + lock" },
   { k = "hyper+y",     d = "TV picker: Bloomberg live + remote" },
   { k = "hyper+fn+y",  d = "TV off (stop)" },
-  { k = "hyper+o",     d = "gavel: order! order!" },
   { k = "hyper+fn+?",  d = "toggle this help" },
   { k = "esc",         d = "close this help" },
 }

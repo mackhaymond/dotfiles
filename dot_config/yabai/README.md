@@ -375,7 +375,6 @@ Bare-hyper bsp cluster: directional focus, resize, balance, split-orientation, a
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | `hs -c "yabaiHelpToggle()"` | Toggle the on-screen keybind help overlay (Hammerspoon, `init.lua`); `Esc` also closes it |
 | `hyper - y` | Y | `pkill -USR1 -x tv-picker \|\| tv picker` | TV Picker popup: pick a Roku on this network (default = last used here) and Bloomberg TV goes live on it (wakes it, installs the app if missing); opens straight to the Now-playing remote (power, mute, volume, play, home) when it's already on. Press again to hide. Resident app (LaunchAgent `co.mackhaymond.tv-picker`, yabai `manage=off`); not yabai code — `~/.local/bin/tv` + `~/.config/tv/picker/`. Other apps/search/pins archived on chezmoi branch `archive/tv-full` |
 | `hyper + fn - y` | Fn+Y | `~/.local/bin/tv off --hud` | Stop: turn off the TV now (this network's session TV, else the default TV) and abort a Bloomberg start still in flight on it; Hammerspoon alert confirms |
-| `hyper - o` | O | `afplay -v 2 ~/Library/Sounds/Gavel.wav` | Loud gavel, three bangs ("Order! Order!"). Synthesized sample, not chezmoi-templated beyond the file itself |
 
 #### Native-Fullscreen App Access (Hyper)
 
@@ -1078,7 +1077,6 @@ git push origin main
 | **System / Help** |
 | `hyper - y` | Y | TV picker: pick a TV → Bloomberg live; Now-playing remote | `tv picker` (`~/.local/bin/tv`); press again to hide |
 | `hyper + fn - y` | Fn+Y | TV off (stop) | `tv off --hud`; also aborts an in-flight Bloomberg start |
-| `hyper - o` | O | Gavel sound (3 bangs) | `afplay ~/Library/Sounds/Gavel.wav` |
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | Toggle the on-screen keybind help overlay | Hammerspoon `yabaiHelpToggle` (`init.lua`). On the fn layer for a historical reason: under the skhd daemon, bare `hyper+/` was swallowed by macOS's reserved `cmd+?` before skhd's event tap; Karabiner matches below that, so it may no longer apply |
 | `esc` | Escape | Close the help overlay | Active only while the overlay is showing |
 
