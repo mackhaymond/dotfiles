@@ -155,3 +155,7 @@ hyper - y : /usr/bin/pkill -USR1 -x tv-picker || {{ .chezmoi.homeDir }}/.local/b
 # hyper+fn+y : stop — turn off the TV now (the TV of this network's session, else the
 # default TV), aborting a Bloomberg start still in flight on it. No window.
 hyper + fn - y : {{ .chezmoi.homeDir }}/.local/bin/tv off --hud
+
+# hyper+o : "Order! Order!" -- loud gavel (3 bangs). Synthesized sample in
+# ~/Library/Sounds/Gavel.wav; plays at full sample volume over the current output.
+hyper - o : /usr/bin/afplay -v 2 {{ .chezmoi.homeDir }}/Library/Sounds/Gavel.wav
