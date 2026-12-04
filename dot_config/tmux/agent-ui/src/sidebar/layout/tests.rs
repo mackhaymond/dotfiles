@@ -651,12 +651,12 @@ fn quiet_is_roomy() {
     assert!(t[h].ends_with("⠋ working  ") && t[h + 1].starts_with(" ▎   Bash swift build"), "{t:#?}");
     assert_eq!((f.rows[h].bg, f.rows[h].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
     assert_eq!((f.rows[h + 1].bg, f.rows[h + 1].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
-    // Recently done: the word, its message, a green rail; the zebra's
-    // other shade (the 4th card of main).
+    // Recently done: the word, its message, a green rail, and the whole
+    // card green (the zebra's other strength: the 4th card of main).
     let c = find(&f, "Commodities Job Track");
     assert!(t[c].ends_with("✓ done  ") && t[c + 1].starts_with(" ▎   7 fixes applied"), "{t:#?}");
     assert_eq!(f.rows[c].segs[1], seg("▎", "green"));
-    assert_eq!((f.rows[c].bg, f.rows[c + 1].bg), (Some(Ink::Pal("tile_lo")), Some(Ink::Pal("tile_lo"))));
+    assert_eq!((f.rows[c].bg, f.rows[c + 1].bg), (Some(Ink::Mix("green", NEED_TINT[1])), Some(Ink::Mix("green", NEED_TINT[1]))));
     // Idle: two lines like every agent, no rail, NO state word, a regular
     // `text` title; the age under it; the next card right under it.
     let n = find(&f, "Lost suit jacket");
@@ -667,7 +667,7 @@ fn quiet_is_roomy() {
     // or the client's lift) and the gaps between spaces, nothing else.
     for y in f.agents.clone().skip(1) {
         let r = &f.rows[y];
-        let tile = matches!(r.bg, Some(Ink::Pal("tile" | "tile_lo" | "tile_me")));
+        let tile = matches!(r.bg, Some(Ink::Pal("tile" | "tile_lo" | "tile_me") | Ink::Mix("green", _)));
         assert!(!is_pad(&t[y]) && (is_blank(r) || tile || is_group_header(r, 34)), "{y}: {t:#?}");
         if r.covers.len() == 1 {
             assert!(f.rows[y + 1].covers.is_empty() && f.rows[y + 1].bg == r.bg, "{y}: a card is one colour {t:#?}");
@@ -715,7 +715,7 @@ fn busy_squeezes_spaces_and_cards_before_agents() {
     // Every card one colour: the zebra's (the next card the other), or the lift.
     for y in f.agents.clone().filter(|&y| f.rows[y].covers.len() == 1) {
         let pair = (f.rows[y].bg, f.rows[y + 1].bg);
-        assert!(pair.0 == pair.1 && matches!(pair.0, Some(Ink::Pal("tile" | "tile_lo" | "tile_me"))), "{y}: {pair:?}");
+        assert!(pair.0 == pair.1 && matches!(pair.0, Some(Ink::Pal("tile" | "tile_lo" | "tile_me") | Ink::Mix("green", _))), "{y}: {pair:?}");
     }
     let f = first(&|f| f.step > 2);
     assert_eq!((f.step, f.agents_step), (3, 0), "{:#?}", texts(&f));
@@ -1548,9 +1548,9 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     let c = find(&f, "▌  g  Kua Yu focus");
     assert_eq!(cap_of(&f.rows[c]), block(" g ", "crust", green));
     assert!(t[c + 1].starts_with(" ▌     Which deck"), "{t:#?}");
-    // Done (not the client's, not asking): quiet.
+    // Done (not the client's, not asking): quiet, over its green card.
     let i = find(&f, "▎  h  Commodities Job");
-    assert_eq!(cap_of(&f.rows[i]), block(" h ", green, over(green, CAP_TINT, Ink::Pal("tile_lo"))));
+    assert_eq!(cap_of(&f.rows[i]), block(" h ", green, over(green, CAP_TINT, Ink::Mix("green", NEED_TINT[1]))));
     // Another space's (no colour of its own): peach, the status line's.
     let b = find(&f, "Application link");
     assert_eq!(cap_of(&f.rows[b]).fg, Ink::Pal("peach"));

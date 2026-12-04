@@ -844,8 +844,36 @@ described in the rest of this section; it was not changed.**
   | mode | cols | rows |
   |---|---|---|
   | `full` | the remembered width (34 the first time) | the layout above |
-  | `compact` | 14 (`STRIP_COMPACT_COLS`) | a letter cap coloured by state, a status glyph, the short name |
+  | `compact` | 14 (`STRIP_COMPACT_COLS`) | blocks of cards: a letter cap, the short name (below) |
   | `rail` | 4 (`STRIP_RAIL_COLS`) | letter caps only |
+
+  **Compact's look** (`sidebar/layout/compact.rs`; "readability and
+  separation"). NEEDS YOU, PINNED and each space are one BLOCK each, every
+  row on the panel colour, with ONE blank row on the terminal's colour
+  between two blocks; the usage row (top) and the dock (bottom) sit on the
+  terminal's colour too, a blank row between them and the nearest block.
+  No rule glyphs: a block's first row is its header, ` needs you` (yellow;
+  red while a failure waits), ` pinned` (dim), or a space's: its number in
+  the 3-cell cap column, bold in the space's colour, then its name in bold
+  (a long name wraps onto a second row at a hyphen or space while rows
+  allow, else is clipped with `…`). The client's own space is marked by a
+  SOLID number cap (dark ink on the space's colour, red while the prefix is
+  armed), as in the dock. Colour only where something is happening: a
+  working, asking, failed, done or paused agent has a tall solid cap in its
+  state's colour, the token under the letter (a wait or age, `✓` `✕` `⏸`)
+  and a bold name; an idle agent (pinned too) has no fill and no tint, a
+  quiet letter and a plain, dimmer name. Shells (`❯ j f e`) and folded idle
+  agents (`○ g h`) are bare letters; the dock's other spaces bare digits in
+  their colours, PARKED's count dim. The client's own agent's card is
+  lifted (`tile_me`); ⌥W armed inverts every cap. Every row of a card goes
+  to its agent, a header row to its space, a gap row nowhere. Short of
+  rows, in order: idle cards (and a long space name) go to one line; the
+  gap rows go; the headers go; each space's idle agents fold into one row
+  of caps; every card goes to one line; then the least urgent rows give way
+  to `+N more`, NEEDS YOU last. Rows a step leaves over are given back (a
+  cut name's next line first); the gap rows are the one thing kept while a
+  name is cut, until their step. The rail keeps its own look (no blocks,
+  idle caps a quiet tint).
 
   The mode belongs to the tmux WINDOW the strip's client is on, so hopping
   windows changes it. **Auto**: `compact` while any pane of that window has

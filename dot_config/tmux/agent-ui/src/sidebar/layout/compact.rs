@@ -6,68 +6,91 @@
 //! Mack (2026-12): "significantly narrower and shows only keys and names and
 //! perhaps some kind of clever status indicator"; then, of the first cut
 //! (a glyph column, a pin digit, names in 7 cells, half the screen blank):
-//! "I need you to do better with information and how its presented". The
-//! KEYS are the point: every agent's lifetime letter (⌥W + letter) is a
-//! 3-cell CAP whose BACKGROUND is its state, in the full layout's state
-//! colours ([`cat_hue`]): working blue, asking yellow, failed red, done
-//! green, paused violet; idle a quiet tint of its space's colour. The NAME
-//! gets every other cell. STATIC: no spinner, no blink, nothing that
-//! animates (frame.spin is never set).
+//! "I need you to do better with information and how its presented"; then,
+//! of the second (rule-glyph dividers, every cap tinted): "most important
+//! things are readability and separation". The KEYS are the point: every
+//! agent's lifetime letter (⌥W + letter) sits in a 3-cell CAP column. A cap
+//! is SOLID in its state's colour ([`cat_hue`]: working blue, asking
+//! yellow, failed red, done green, paused violet) only while something is
+//! happening; an IDLE agent is its bare letter, quiet, so the eye lands on
+//! colour only where an agent is busy or needs him. The NAME gets every
+//! other cell. STATIC: no spinner, no blink, nothing that animates
+//! (frame.spin is never set).
 //!
 //! ```text
 //!  COMPACT (14)     RAIL (4)
 //!  ▌⏸ PAUSED       ▌⏸     the pause banner, one row (a click resumes)
 //!   ━╺━━━━━  13%   ╸━━━   the 5h usage (` ⌥W ` / ` prefix ` in front)
-//!  ─ needs you ──         NEEDS YOU (its divider when room allows):
-//!   l Todoist      ▌ l    cards on their state's tint, brighter the
-//!   2hCS35L               longer they wait; listed nowhere else
-//!  ─ pinned ─────         PINNED first (its divider when room allows)
-//!   w CCI Hartree  1 w
+//!                         a GAP: one blank row between two blocks
+//!   needs you             NEEDS YOU, a block: its label (yellow), then
+//!   l Todoist      ▌ l    cards with a solid cap; listed nowhere else
+//!   2hCS35L               (the rail: brighter the longer they wait)
+//!
+//!   pinned                PINNED first, a block under its dim label
+//!   w CCI Hartree  1 w    an IDLE card: the bare letter, the name plain
 //!     Interview
-//!  ━ 4 config ━━━         a space's divider (2+ spaces shown; the
-//!   d¹Cua-notch    ▎ d¹   client's heavy); a parent's kid count
-//!     task removal
-//!   t Neovim       ▎ t    a CARD: a TALL cap (its state's colour down
-//!  17mTypst               its rows) with the TOKEN under the letter
-//!     Preview             (a wait or age, ✓ ✕ ⏸), the name wrapped
-//!   x Todoist CS…  ▎ x    one line: idle, or short of rows
+//!
+//!   4 config-tmux         a space's block: its HEADER (2+ spaces shown):
+//!   d¹Cua-notch    ▎ d¹   the number in its colour (the client's a solid
+//!     task removal        cap), the name bold; a parent's kid count
+//!   t Neovim       ▎ t    a busy CARD: a TALL cap (its state's colour
+//!  17mTypst               down its rows) with the TOKEN under the letter
+//!     Preview             (a wait or age, ✓ ✕ ⏸), the name bold, wrapped
+//!   x Todoist CS…  ▎ x    one line: short of rows
 //!  ❯ j f e         ❯ j    the space's shells: ONE row of 2-cell caps
+//!
 //!   1 2 3 4 5  P7  ▌ 1    the dock: 2-cell space caps (the client's
 //!                    2    solid), PARKED's count; the rail one a row
 //! ```
 //!
+//! - BLOCKS (COMPACT): NEEDS YOU, PINNED and each space are one block each,
+//!   every row on the panel ([`PANEL`]), ONE blank row on the terminal's
+//!   colour ([`GAP_BG`]) between two. The usage row and the dock sit on
+//!   that colour too, a gap between them and the nearest block. No rule
+//!   glyphs: a block's first row is its header, ` needs you` (yellow; red
+//!   while a failure waits), ` pinned` (dim), or a space's
+//!   ([`space_header`]: ` 1 ` in its colour, bold, then its name in bold
+//!   `text`; a long name on two rows while rows allow, else clipped with
+//!   `…`; the client's space's number a SOLID cap, as in the dock). A
+//!   header row clicks through to its space, a gap row to nothing.
 //! - A CARD ([`card`]): the cap, then the name in all `w - 3` cells; on
 //!   two lines (three where two would cut it and three do not, with room
-//!   to spare) broken between words ([`wrap2`]), the cap's colour carried
-//!   down as a solid block with the STATE TOKEN in it ([`token`]: an
-//!   asking agent's wait, a working one's age, done `✓`, failed `✕`,
-//!   paused `⏸`, a rate-limited one its mark). An idle card whose name fits
-//!   is one line.
+//!   to spare) broken between words ([`wrap2`]). A busy one: the cap's
+//!   colour carried down as a solid block with the STATE TOKEN in it
+//!   ([`token`]: an asking agent's wait, a working one's age, done `✓`,
+//!   failed `✕`, paused `⏸`, a rate-limited one its mark), the name bold
+//!   `text`. An idle one (pinned too): no fill, no tint, the letter and the
+//!   name plain in [`IDLE_INK`]; one line when its name fits. Shells and
+//!   folded idle agents: bare letters too.
 //! - The client's own agent ("mine") sits on `tile_me` (every row of its
 //!   card); in the rail, a lavender `▌` edge. Otherwise the rail's first
 //!   cell is a `▎` in the agent's space colour (NEEDS YOU: a `▌` in its
-//!   state's; a pinned agent: its ⌥W digit).
+//!   state's; a pinned agent: its ⌥W digit). The RAIL keeps its own look:
+//!   no blocks, no gaps, idle caps a quiet tint of their space's colour.
 //! - ⌥W armed: every cap inverted (peach on crust, the full layout's
 //!   [`ARMED`]), since the letters are all that matters then.
 //! - An agent in NEEDS YOU is listed there ONLY, at every height (unlike
 //!   the full layout's cards: density is the point here): its card there
 //!   stands for it ([`Row::covers`]); its space keeps its shells row, and
-//!   its divider while dividers show.
+//!   its header while headers show.
 //! - Pinned agents first, then the spaces in the full layout's order and
 //!   scope ([`scope_groups`]), kids folded under their parents (a
 //!   superscript count on the cap).
-//! - SHORT OF ROWS, in order ([`body`]): the idle cards go to one line;
-//!   the dividers go; each space's idle agents (and the idle pins) fold
-//!   into one row of caps (`○` and the caps; the rail: `○` and a count);
-//!   every card goes to one line; then the least urgent rows give way to a
-//!   `+N` row. NEEDS YOU goes last of all. Whatever a step leaves over is
-//!   given back ([`fill`]): no row stays blank while a name is cut that it
-//!   would show.
+//! - SHORT OF ROWS, in order ([`body`]): the idle cards go to one line (a
+//!   long space name too); the gap rows go; the headers go; each space's
+//!   idle agents (and the idle pins) fold into one row of caps (`○` and
+//!   the caps; the rail: `○` and a count); every card goes to one line;
+//!   then the least urgent rows give way to a `+N` row. NEEDS YOU goes last
+//!   of all. Whatever a step leaves over is given back ([`fill`]): no row
+//!   stays blank while a name is cut that it would show, but the gap rows
+//!   while they show (separation comes before an idle name's second
+//!   line); past that step the gaps come back only when every one fits
+//!   with no name cut.
 
 use super::{
     block, bold, cat_hue, cat_word, chip_colour, dormant, fit, home_of, ink_on, italic, limit_rows, name_ink, on, over, own, pace_ink,
     pause_bg, pause_hue, recent_done, scope_groups, sel_row, seg, shells_of, short_title, space_colour, space_ink, space_list,
-    space_num, space_target, split_idle, tint, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
+    space_num, space_target, split_idle, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
     TERM_BG, TOAST_BG,
 };
@@ -86,8 +109,15 @@ struct K<'a> {
     now: f64,
     /// ⌥W's jump table is armed: every cap inverted ([`ARMED`]).
     armed: bool,
+    /// The prefix is armed: the client's space's caps go red (the dock's,
+    /// its header's).
+    prefix: bool,
     cx: Cx<'a>,
 }
+
+/// What the BLOCKS sit apart on (COMPACT): the gap rows between them, the
+/// usage row, the dock, the rows left over above the dock.
+const GAP_BG: Hue = TERM_BG;
 
 /// The whole screen in `opts.mode` (Compact or Rail): exactly `height` rows
 /// of exactly `width` cells, like [`super::layout`]. Static: no row
@@ -129,7 +159,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     } else {
         view
     };
-    let k = K { w, rail: opts.mode == Mode::Rail, now: cx.now, armed: opts.bar.jump, cx };
+    let k = K { w, rail: opts.mode == Mode::Rail, now: cx.now, armed: opts.bar.jump, prefix: opts.bar.prefix, cx };
 
     // The top: the pause banner, the rate-limit banner, the marks and usage.
     let mut top: Vec<Row> = Vec::new();
@@ -141,7 +171,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
         top.extend(limit_rows(view, cx, 1, !opts.bar.limit_auto_off).into_iter().take(1));
     }
     let nb = top.len();
-    top.extend(top_row(&opts.bar, k, h));
+    top.extend(top_row(&opts.bar, k, h).map(|r| if k.rail { r } else { r.bg(Some(Ink::Pal(GAP_BG))) }));
     let nt = top.len();
     frame.pause = 0..np;
     frame.limit = np..nb;
@@ -162,19 +192,27 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     let body = left.saturating_sub(dock.rows.len());
     // (Never anything for a toast or a message: they cover a row, nothing
     // beneath moves.)
-    let (needs, agents, level) = choose(view, k, body);
+    // (The gap rows under the top and above the dock are the body's to give
+    // up: [`choose`].)
+    let Chosen { lead, needs, mid, agents, level } = choose(view, k, body, nt > 0, !dock.rows.is_empty());
 
     let mut rows = top;
+    if lead {
+        rows.push(gap(w));
+    }
     let at = rows.len();
     rows.extend(needs);
     frame.needs = at..rows.len();
+    if mid {
+        rows.push(gap(w));
+    }
     let at = rows.len();
     rows.extend(agents);
     frame.agents = at..rows.len();
     let pinned: Vec<usize> = frame.agents.clone().filter(|&y| rows[y].pinned).collect();
     frame.pinned = pinned.first().zip(pinned.last()).map_or(at..at, |(a, b)| *a..b + 1);
     while rows.len() + dock.rows.len() < h {
-        rows.push(blank(w));
+        rows.push(if k.rail { blank(w) } else { gap(w) });
     }
     let at = rows.len();
     frame.dock = at..at + dock.rows.len();
@@ -194,7 +232,8 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     }
 
     // The newest live toast over the first blank row between the body and
-    // the dock (not the message's); with none, the row under the top. Never
+    // the dock (not the message's); with none, the row under the top (its
+    // gap row while the gaps show). Never
     // the last row: `toast_compact` where it has room, else its glyph
     // alone.
     let live = opts.bar.toasts.iter().filter(|t| t.live(cx.now)).max_by_key(|t| (t.at_ms, t.seq));
@@ -213,7 +252,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
 
 /// Draw the sidebar's message `m`. COMPACT, over the blank row right above
 /// the dock when there is one (the words clipped to the width, `sub` on the
-/// dock's panel colour; the dock untouched: PARKED shares its row with the
+/// dock's own colour; the dock untouched: PARKED shares its row with the
 /// space caps) → that row. Else over PARKED's row (its chip kept in front,
 /// and its stash target with it), else over the dock's last row, else the
 /// frame's last: COMPACT the words after the chip; RAIL a `…` in PARKED's
@@ -225,7 +264,7 @@ fn say(frame: &mut Frame, view: &ViewModel, k: K, m: &str) -> Option<usize> {
     }
     let free = frame.dock.start.checked_sub(1).filter(|&y| !k.rail && y >= frame.agents.end && y < h && frame.rows[y].text().trim().is_empty());
     if let Some(y) = free {
-        frame.rows[y] = line(w, vec![seg(m.to_string(), "sub")]).bg(Some(Ink::Pal(PANEL)));
+        frame.rows[y] = line(w, vec![seg(m.to_string(), "sub")]).bg(Some(dock_bg(k.rail)));
         return Some(y);
     }
     let parked = (!frame.parked.is_empty()).then_some(frame.parked.start);
@@ -240,7 +279,7 @@ fn say(frame: &mut Frame, view: &ViewModel, k: K, m: &str) -> Option<usize> {
         }
         None => (vec![words], (0, 0)),
     };
-    let mut row = line(w, segs).bg(Some(Ink::Pal(PANEL)));
+    let mut row = line(w, segs).bg(Some(dock_bg(k.rail)));
     if chip_shown(&row, span) {
         hit(&mut row, span.0, span.1, w, Target::Stash);
     }
@@ -257,18 +296,37 @@ fn chip_shown(row: &Row, span: (usize, usize)) -> bool {
     span.0 < span.1 && span.1 <= dwidth(&row.text())
 }
 
-/// PARKED's count as a mauve chip: ` P4` (a dock cap's lead pad; the rail
-/// `P4 `, a cap's 3 cells).
+/// PARKED's count: COMPACT ` P4`, dim (a dock cap's lead pad; nothing is
+/// happening there); the rail a mauve chip, `P4 `, a cap's 3 cells.
 fn parked_chip(n: usize, rail: bool) -> Seg {
-    let text = if rail { format!("P{n:<2}") } else { format!(" P{n}") };
-    block(text, ink_on(Ink::Pal("mauve")), "mauve")
+    if rail {
+        block(format!("P{n:<2}"), ink_on(Ink::Pal("mauve")), "mauve")
+    } else {
+        seg(format!(" P{n}"), QUIET)
+    }
 }
+
+/// What the dock's rows sit on: COMPACT the gaps' colour, the rail the
+/// panel.
+fn dock_bg(rail: bool) -> Ink {
+    Ink::Pal(if rail { PANEL } else { GAP_BG })
+}
+
+/// The ink of what only labels (` pinned`, the shells' `❯`, PARKED's
+/// count): dim, readable on the panel.
+const QUIET: Hue = "overlay1";
 
 // ---------------------------------------------------------------- rows
 
 /// `w` cells of canvas.
 fn blank(w: usize) -> Row {
     Row::new(vec![seg(" ".repeat(w), "text")])
+}
+
+/// A GAP row (COMPACT): `w` blank cells on [`GAP_BG`], between two blocks.
+/// No target.
+fn gap(w: usize) -> Row {
+    blank(w).bg(Some(Ink::Pal(GAP_BG)))
 }
 
 /// `segs` as one row exactly `w` cells wide (cut, then padded).
@@ -365,16 +423,23 @@ fn quiet_cap(text: String, space: Ink, under: Ink) -> Seg {
     block(text, ink, over(space, CAP_TINT, under))
 }
 
-/// An agent's cap: its state's colour solid (dark ink), else quiet; ⌥W
-/// armed, inverted.
-fn agent_cap(a: &Agent, k: K, space: Ink, hue: Option<Hue>, under: Ink) -> Seg {
+/// An agent's cap: its state's colour solid (dark ink); idle, NO fill in
+/// COMPACT (the letter alone, quiet: [`IDLE_INK`], the client's own in
+/// `text`), so colour is only where something happens; the rail's idle cap
+/// a quiet tint ([`quiet_cap`]). ⌥W armed, inverted.
+fn agent_cap(a: &Agent, k: K, space: Ink, hue: Option<Hue>, mine: bool) -> Seg {
     let text = cap_text(a);
     match hue {
         _ if k.armed && a.letter.is_some() => block(text, ARMED.0, ARMED.1),
         Some(h) => block(text, ink_on(Ink::Pal(h)), h),
-        None => quiet_cap(text, space, under),
+        None if k.rail => quiet_cap(text, space, if mine { Ink::Pal(MINE_BG) } else { Ink::Canvas }),
+        None => seg(text, if mine { "text" } else { IDLE_INK }),
     }
 }
+
+/// An idle card's letter and name (COMPACT): a step under an active name's
+/// bold `text`, still plainly readable on the panel.
+const IDLE_INK: Hue = "sub";
 
 /// The STATE TOKEN, the legend under a card's letter (its cap's second
 /// row): an asking agent's wait (`5m`), a working one's age (`12m`), done
@@ -554,8 +619,9 @@ fn card(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -
 }
 
 /// One agent (pinned: `pin`, its ⌥W digit, for the rail's edge). COMPACT a
-/// card: its cap (solid in its state's colour, else quiet), the name in
-/// every other cell, two lines when it wraps or has a token
+/// card: its cap (solid in its state's colour; idle, the bare letter), the
+/// name in every other cell (bold `text`; idle, plain [`IDLE_INK`]), two
+/// lines when it wraps or has a token
 /// ([`card`]); the client's own on `tile_me`. RAIL `▎ d ` (the edge in its
 /// space's colour, the client's lavender, a pinned one's digit). Every row
 /// goes to it; the first stands for it.
@@ -564,7 +630,7 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
     let mine = own(a, k.cx);
     let (hue, _) = look(a, k.now);
     let bg = mine.then_some(Ink::Pal(MINE_BG));
-    let cap = agent_cap(a, k, space, hue, bg.unwrap_or(Ink::Canvas));
+    let cap = agent_cap(a, k, space, hue, mine);
     let class = if hue.is_some() { Class::Live } else { Class::Idle };
     let c = if k.rail {
         let edge = match pin {
@@ -575,7 +641,7 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         Card::single(line(w, vec![edge, cap]))
     } else {
         let loud = hue.is_some() || mine;
-        let style = move |t: String| if loud { bold(t, "text") } else { seg(t, "sub") };
+        let style = move |t: String| if loud { bold(t, "text") } else { seg(t, IDLE_INK) };
         card(w, cap, Vec::new(), &short_title(a), &style, token(a, k.now))
     };
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
@@ -588,13 +654,14 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         }
     };
     let mut it = It::of(c, class, urgency(a, k), &done);
-    it.size = usize::from(if class == Class::Idle { level < 1 } else { level < 4 }).min(it.forms.len() - 1);
+    it.size = usize::from(if class == Class::Idle { level < 1 } else { level < LAST }).min(it.forms.len() - 1);
     it.cover(a);
     it
 }
 
-/// How brightly a NEEDS YOU card takes its state's colour: the longer the
-/// wait (at the frame's clock), the brighter. Static: recomputed per frame.
+/// How brightly the RAIL's NEEDS YOU row takes its state's colour: the
+/// longer the wait (at the frame's clock), the brighter. Static: recomputed
+/// per frame.
 fn wait_tint(since: Option<i64>, now: f64) -> u8 {
     let waited = since.map_or(0.0, |s| (now - s as f64).max(0.0));
     match waited as i64 {
@@ -606,9 +673,10 @@ fn wait_tint(since: Option<i64>, now: f64) -> u8 {
     }
 }
 
-/// One NEEDS YOU card: the cap solid in its state's colour, both rows that
-/// colour over the canvas ([`wait_tint`]), its token the wait (`5m`), `✕`
-/// or `✓`; a heavy rail in the rail. A click (as the full card's) acts on
+/// One NEEDS YOU card: the cap solid in its state's colour (tall: down its
+/// rows), on the block's panel, its token the wait (`5m`), `✕` or `✓`, the
+/// name bold; the rail's a heavy rail on that colour over the canvas
+/// ([`wait_tint`]). A click (as the full card's) acts on
 /// the window that asks (a child the card stands in for: [`Need::target`]).
 ///
 /// A KID's ask ([`Need::via`]: the parent's card wearing the child's
@@ -624,7 +692,7 @@ fn need_item(n: &Need, k: K, ord: usize, level: u8) -> It {
         Some(x) => (x.hue, x.glyph),
         None => ("yellow", Cat::NeedsInput.glyph()),
     };
-    let bg = Ink::Mix(hue, wait_tint(a.since, k.now));
+    let bg = k.rail.then(|| Ink::Mix(hue, wait_tint(a.since, k.now)));
     let (text, lettered) = match &n.via {
         Some(kid) if kid.letter.is_some() => (kid.letter.map_or_else(String::new, |l| l.cap()), true),
         Some(_) => {
@@ -647,73 +715,68 @@ fn need_item(n: &Need, k: K, ord: usize, level: u8) -> It {
         (None, false) => card(w, cap, Vec::new(), &short_title(a), &style, Some(tok)),
     };
     let go = Target::Go { win: t.window_id.clone(), session: t.session.clone() };
-    let mut it = It::of(c, Class::Need, 0, &|row: Row| click(row.bg(Some(bg)), w, go.clone()));
-    it.size = usize::from(level < 4).min(it.forms.len() - 1);
+    let mut it = It::of(c, Class::Need, 0, &|row: Row| click(row.bg(bg), w, go.clone()));
+    it.size = usize::from(level < LAST).min(it.forms.len() - 1);
     it
 }
 
-/// A DIVIDER: `─ `, `lead`, a rule to the edge in `rule` (`━` when
-/// `heavy`). A lead too long for the rule keeps the first `─ ` alone, then
-/// starts the row itself (its words whole where they fit), else is
-/// clipped with `…`.
-fn rule_row(w: usize, lead: Vec<Seg>, rule: Ink, heavy: bool) -> Row {
-    let c = if heavy { "━" } else { "─" };
-    let lw = width(&lead);
-    let mut segs = Vec::new();
-    if lw + 4 <= w {
-        segs.extend([seg(c, rule), seg(" ", "text")]);
-        segs.extend(lead);
-        segs.push(seg(" ", "text"));
-        segs.push(seg(c.repeat(w - lw - 3), rule));
-    } else if lw + 2 <= w {
-        segs.extend([seg(c, rule), seg(" ", "text")]);
-        segs.extend(lead);
-    } else {
-        segs.extend(lead);
-    }
-    line(w, segs)
+/// A block's LABEL, its first row: ` text` in `ink`, plain, on the block's
+/// panel. No rule glyphs: the gap above the block is the separation.
+fn label_row(w: usize, text: &str, ink: Hue) -> Row {
+    line(w, vec![seg(format!(" {text}"), ink)])
 }
 
-/// NEEDS YOU's divider (`─ needs you ──`), when room allows: bold in red
-/// while a failure waits, else yellow.
+/// NEEDS YOU's label (` needs you`): red while a failure waits, else
+/// yellow.
 fn needs_header(view: &ViewModel, w: usize) -> Row {
     let failed = view.needs.iter().any(|x| x.agent.cat == Some(Cat::Failed));
-    let hue = if failed { cat_hue(Cat::Failed) } else { cat_hue(Cat::NeedsInput) };
-    rule_row(w, vec![bold("needs you", hue)], tint(Ink::Pal(hue), 45), false)
+    label_row(w, "needs you", if failed { cat_hue(Cat::Failed) } else { cat_hue(Cat::NeedsInput) })
 }
 
-/// PINNED's divider (`─ pinned ─────`, dim), when room allows.
+/// PINNED's label (` pinned`, dim).
 fn pinned_header(w: usize) -> Row {
-    rule_row(w, vec![seg("pinned", "overlay2")], Ink::Pal("surface1"), false)
+    label_row(w, "pinned", QUIET)
 }
 
-/// A space's divider (COMPACT only, 2+ spaces shown): `─ 1 main ────` in
-/// its colour, the number bold, the name plain (`creating…` for a pending
-/// one), the rule dim; the client's space EMPHASISED (`━ 1 main ━━━━`:
-/// heavy, the rule in full colour, the name bold). A click goes to its
-/// home.
-fn divider(sp: &Space, k: K) -> Row {
+/// A space's HEADER, the first row of its block (COMPACT only, 2+ spaces
+/// shown): its number in the cap column (` 1 `), bold in its colour, then
+/// its name in bold `text` in every other cell (`creating…`, dim and
+/// italic, for a pending one). The client's space's number is a SOLID cap
+/// in its colour with dark ink, as its dock cap (red while the prefix is
+/// armed). A name too long for the cells has two forms: one row, clipped
+/// with `…`; two, broken at a hyphen or a space ([`wrap2`]), the rest
+/// under the name. A click on either row goes to its home.
+fn space_header(sp: &Space, k: K) -> Card {
+    let w = k.w;
     let c = space_colour(sp);
-    let ink = name_ink(c);
-    let mut lead = Vec::new();
-    let num = space_num(sp);
-    if !num.trim().is_empty() {
-        lead.extend([bold(num, ink), seg(" ", "text")]);
-    }
-    lead.push(if sp.pending.is_some() {
-        italic(CREATING, "overlay2")
-    } else if sp.is_current {
-        bold(sanitize(&sp.name), ink)
+    let num = format!(" {} ", space_num(sp));
+    let cap = if sp.is_current {
+        let chip = chip_colour(sp, k.prefix);
+        block(num, ink_on(chip), chip)
     } else {
-        seg(sanitize(&sp.name), ink)
-    });
-    let rule = if sp.is_current { c } else { tint(c, 45) };
-    click(rule_row(k.w, lead, rule, sp.is_current), k.w, space_target(sp))
+        bold(num, name_ink(c))
+    };
+    let row = |lead: Seg, name: Seg| click(line(w, vec![lead, name]), w, space_target(sp));
+    if sp.pending.is_some() {
+        return Card::single(row(cap, italic(CREATING, "overlay2")));
+    }
+    let name = sanitize(&sp.name);
+    let room = w.saturating_sub(dwidth(&cap.text));
+    let one = row(cap.clone(), bold(name.clone(), "text"));
+    if dwidth(&name) <= room {
+        return Card::single(one);
+    }
+    let (mut lines, rough) = wrap2(&name, room, room);
+    lines.resize(2, String::new());
+    let under = seg(" ".repeat(dwidth(&cap.text)), "text");
+    let two = vec![row(cap, bold(lines.remove(0), "text")), row(under, bold(lines.remove(0), "text"))];
+    Card { forms: vec![vec![one], two], rough: vec![true, rough] }
 }
 
-/// A shell's cap (2 cells): quiet over the shells' strip; the client's own
-/// solid lavender ("you are here"); ⌥W armed, inverted; in prefix v's
-/// selection solid mauve. The rail's: a 3-cell cap.
+/// A shell's cap (2 cells): the bare letter, quiet ([`IDLE_INK`], no fill);
+/// the client's own solid lavender ("you are here"); ⌥W armed, inverted; in
+/// prefix v's selection solid mauve. The rail's: a 3-cell cap, a quiet tint
+/// over the shells' strip.
 fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
     let text = if k.rail { s.letter.map_or_else(|| " · ".to_string(), |l| l.cap()) } else { small_text(s) };
     if s.selected {
@@ -722,8 +785,10 @@ fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
         block(text, ARMED.0, ARMED.1)
     } else if own(s, k.cx) {
         block(text, ink_on(Ink::Pal(MINE_HUE)), MINE_HUE)
-    } else {
+    } else if k.rail {
         quiet_cap(text, space, Ink::Pal(TERM_BG))
+    } else {
+        seg(text, IDLE_INK)
     }
 }
 
@@ -756,17 +821,17 @@ fn caps_row(w: usize, lead: Seg, lead_t: Option<Target>, caps: Vec<(Seg, Target)
     row
 }
 
-/// A space's shells: COMPACT one row of 2-cell caps on the shells' strip
-/// ([`TERM_BG`]), a green `❯` first; RAIL one row each (`❯` and the cap).
+/// A space's shells: COMPACT one row of 2-cell caps in its block (on the
+/// panel), a dim `❯` first; RAIL one row each (a green `❯` and the cap) on
+/// the shells' strip ([`TERM_BG`]).
 fn shell_rows(shells: &[&Agent], k: K, space: Ink) -> Vec<Row> {
     let target = |s: &Agent| Target::Shell { win: s.window_id.clone(), session: s.session.clone() };
-    let lead = || bold("❯", "green");
-    let term = Some(Ink::Pal(TERM_BG));
     if k.rail {
-        return shells.iter().map(|s| click(line(k.w, vec![lead(), shell_cap(s, k, space)]).bg(term), k.w, target(s))).collect();
+        let term = Some(Ink::Pal(TERM_BG));
+        return shells.iter().map(|s| click(line(k.w, vec![bold("❯", "green"), shell_cap(s, k, space)]).bg(term), k.w, target(s))).collect();
     }
     let caps = shells.iter().map(|s| (shell_cap(s, k, space), target(s))).collect();
-    vec![caps_row(k.w, lead(), None, caps, Target::Menu(Some("all"))).bg(term)]
+    vec![caps_row(k.w, seg("❯", QUIET), None, caps, Target::Menu(Some("all")))]
 }
 
 /// A count row (the rail's folds): `lead` and the count on a dim cap.
@@ -775,15 +840,15 @@ fn count_row(w: usize, lead: Seg, n: usize, bg: Ink) -> Row {
 }
 
 /// Idle agents folded (short of rows, or a dormant space): COMPACT a dim
-/// `○` and their quiet 2-cell caps (each in its space's colour, `ink`),
-/// each going to its agent; RAIL `○` and how many (the menu's idle tab).
+/// `○` and their 2-cell caps (bare letters, quiet: [`IDLE_INK`]), each
+/// going to its agent; RAIL `○` and how many (the menu's idle tab).
 /// Stands for all of them.
-fn fold_row(idle: &[&Agent], k: K, ink: &dyn Fn(&Agent) -> Ink) -> Row {
+fn fold_row(idle: &[&Agent], k: K) -> Row {
     let lead = seg(Cat::Idle.glyph(), "overlay");
     let row = if k.rail {
         click(count_row(k.w, lead, idle.len(), Ink::Canvas).bg(None), k.w, Target::Menu(Some("idle")))
     } else {
-        let cap = |a: &Agent| if k.armed && a.letter.is_some() { block(small_text(a), ARMED.0, ARMED.1) } else { quiet_cap(small_text(a), ink(a), Ink::Canvas) };
+        let cap = |a: &Agent| if k.armed && a.letter.is_some() { block(small_text(a), ARMED.0, ARMED.1) } else { seg(small_text(a), IDLE_INK) };
         let caps = idle.iter().map(|a| (cap(a), Target::Go { win: a.window_id.clone(), session: a.session.clone() })).collect();
         caps_row(k.w, lead, Some(Target::Menu(Some("idle"))), caps, Target::Menu(Some("idle")))
     };
@@ -796,7 +861,7 @@ fn more_row(w: usize, rail: bool, covers: Vec<(String, String)>, n: usize) -> Ro
     let text = if rail { format!("+{n}") } else { format!(" +{n} more") };
     let mut row = click(line(w, vec![seg(text, "overlay2")]), w, Target::Menu(Some("all")));
     row.covers = covers;
-    row
+    row.bg((!rail).then_some(Ink::Pal(PANEL)))
 }
 
 /// Active scope's dormant spaces, counted (` …2 quiet`; the rail `…2`): a
@@ -819,18 +884,20 @@ enum Class {
     Live,
     /// An idle agent's card.
     Idle,
-    /// A divider (a space's, PINNED's, NEEDS YOU's).
+    /// A block's header (a space's, PINNED's label, NEEDS YOU's).
     Deco,
+    /// The blank row between two blocks.
+    Gap,
     /// A fold, a shells row, the quiet line.
     Other,
 }
 
 /// One thing in NEEDS YOU or the agents section: its forms (a card's one,
-/// two or three lines; anything else its one row) and which is drawn, how
-/// soon it gives way ([`urgency`]), how many things a `+N` counts for it
-/// when it goes (its agent, a fold's every one, a shells row's shells; a
-/// divider none); a fold's agents as one-line cards (opened when room
-/// allows).
+/// two or three lines, a space's header one or two; anything else its one
+/// row) and which is drawn, how soon it gives way ([`urgency`]), how many
+/// things a `+N` counts for it when it goes (its agent, a fold's every one,
+/// a shells row's shells; a header or a gap none); a fold's agents as
+/// one-line cards (opened when room allows).
 struct It {
     forms: Vec<Vec<Row>>,
     /// Per form: it shows the name clipped or broken mid-word.
@@ -848,9 +915,24 @@ impl It {
         It { forms: vec![vec![row]], rough: vec![false], size: 0, shown: true, class: Class::Other, urgency, count, unfold: Vec::new() }
     }
 
-    /// A divider, drawn when `shown`.
+    /// A header, drawn when `shown`.
     fn deco(row: Row, shown: bool) -> It {
         It { shown, class: Class::Deco, ..It::new(row, 3, 0) }
+    }
+
+    /// The gap between two blocks, drawn when `shown`.
+    fn gap(w: usize, shown: bool) -> It {
+        It { shown, class: Class::Gap, ..It::new(gap(w), 3, 0) }
+    }
+
+    /// Every row with no background of its own (and its unfolded cards')
+    /// on the block's panel.
+    fn on_panel(mut self) -> It {
+        for r in self.forms.iter_mut().flatten().filter(|r| r.bg.is_none()) {
+            r.bg = Some(Ink::Pal(PANEL));
+        }
+        self.unfold = self.unfold.into_iter().map(It::on_panel).collect();
+        self
     }
 
     /// A card's forms, each row through `done` (its background, its click).
@@ -907,16 +989,25 @@ impl It {
 }
 
 /// The overflow ladder's last whole step ([`body`]); past it rows are cut.
-const LAST: u8 = 4;
+const LAST: u8 = 5;
+
+/// The ladder's steps ([`body`]): from this level the gap rows are gone,
+/// the headers, and the idle agents fold.
+const NO_GAPS: u8 = 2;
+const NO_HEADS: u8 = 3;
+const FOLDS: u8 = 4;
 
 /// NEEDS YOU and the agents section at overflow `level`, roomiest first:
-/// 0 every card on two lines that needs them, the dividers; 1 the idle
-/// cards one line; 2 no dividers; 3 the idle agents folded (2+ in a space,
-/// the pins too); 4 every card one line. An agent NEEDS YOU shows is
-/// listed nowhere else (density): its card there stands for it
-/// ([`Row::covers`]); its space keeps its shells (and its divider).
+/// 0 every card on two lines that needs them (a long space name too), the
+/// headers, a gap row between blocks; 1 the idle cards (and the headers)
+/// one line; 2 no gaps; 3 no headers; 4 the idle agents folded (2+ in a
+/// space, the pins too); 5 every card one line. COMPACT, the agents come
+/// as BLOCKS (PINNED, each space, the quiet line), every row on the panel,
+/// a [`Class::Gap`] item between two. An agent NEEDS YOU shows is listed
+/// nowhere else (density): its card there stands for it ([`Row::covers`]);
+/// its space keeps its shells (and its header).
 fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
-    let (deco, fold) = (level < 2, level >= 3);
+    let (gaps, deco, fold) = (level < NO_GAPS, level < NO_HEADS, level >= FOLDS);
     // (A kid's ask: its place among its parent's asking kids, from 1.)
     let ord = |y: usize| view.needs[..y].iter().filter(|m| m.via.is_some() && m.agent.window_id == view.needs[y].agent.window_id).count() + 1;
     let mut needs: Vec<It> = view.needs.iter().enumerate().map(|(y, n)| need_item(n, k, ord(y), level)).collect();
@@ -935,6 +1026,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let (groups, quiet) = scope_groups(view, k.cx);
     let groups: Vec<&Space> = groups.into_iter().filter(|g| !g.agents.is_empty() || !shells_of(g, k.cx.shells).is_empty()).collect();
     let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now);
+    let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED first (its idle ones folded like a space's).
     let pins: Vec<&Agent> = view.pinned.iter().filter(|a| !taken(a)).collect();
@@ -952,15 +1044,22 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         out.push(pin(a).pinned());
     }
     if !idle.is_empty() {
-        let mut it = It::new(fold_row(&idle, k, &|a: &Agent| space_ink(view, a)), 3, idle.len());
+        let mut it = It::new(fold_row(&idle, k), 3, idle.len());
         it.unfold = idle.iter().map(|a| pin(a)).collect();
         out.push(it.pinned());
     }
+    blocks.push(std::mem::take(&mut out));
     let heads = !k.rail && groups.len() > 1;
     for sp in groups {
         let ink = space_colour(sp);
         if heads {
-            out.push(It::deco(divider(sp, k), deco));
+            // (Its name on two rows, where it needs them, with the idle
+            // cards': level 0.)
+            let mut it = It::of(space_header(sp, k), Class::Deco, 3, &|row| row);
+            it.count = 0;
+            it.shown = deco;
+            it.size = usize::from(level < 1).min(it.forms.len() - 1);
+            out.push(it);
         }
         let asleep = dormant(sp, k.cx);
         let (shown, idle) = if asleep { (Vec::new(), sp.agents.iter().collect()) } else { split_idle(sp, fold, k.cx) };
@@ -971,7 +1070,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         }
         let idle: Vec<&Agent> = idle.into_iter().filter(|a| !taken(a)).collect();
         if !idle.is_empty() {
-            let mut it = It::new(fold_row(&idle, k, &|_| ink), 3, idle.len());
+            let mut it = It::new(fold_row(&idle, k), 3, idle.len());
             if !asleep {
                 it.unfold = idle.iter().map(|a| agent_item(a, k, ink, None, level)).collect();
             }
@@ -986,25 +1085,38 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         } else if !shells.is_empty() {
             out.extend(shell_rows(&shells, k, ink).into_iter().map(|row| It::new(row, 3, shells.len())));
         }
+        blocks.push(std::mem::take(&mut out));
     }
     if !quiet.is_empty() {
         let n = quiet.iter().map(|g| g.agents.len()).sum();
-        out.push(It::new(quiet_row(&quiet, k), 3, n));
+        blocks.push(vec![It::new(quiet_row(&quiet, k), 3, n)]);
     }
     if !k.rail && !view.needs.is_empty() {
         needs.insert(0, It::deco(needs_header(view, k.w), deco));
     }
-    (needs, out)
+    if k.rail {
+        return (needs, blocks.into_iter().flatten().collect());
+    }
+    // The blocks, a gap between two; every row on the panel.
+    for b in blocks.into_iter().filter(|b| !b.is_empty()) {
+        if !out.is_empty() {
+            out.push(It::gap(k.w, gaps));
+        }
+        out.extend(b.into_iter().map(It::on_panel));
+    }
+    (needs.into_iter().map(It::on_panel).collect(), out)
 }
 
 /// The rows a level left over (`left`) given back, most useful first: NEEDS
 /// YOU's and the live cards on two lines (those whose name is cut first,
 /// then those that only gain their token); the folds opened into one-line
-/// cards (top first, each where all its agents fit); the dividers (all or
-/// none); the idle cards on two lines; then any card whose two lines still
-/// cut its name (or break a word) on three. So no row is left blank while
-/// a name is cut that more rows would show.
-fn fill(needs: &mut [It], agents: &mut Vec<It>, mut left: usize) {
+/// cards (top first, each where all its agents fit); the headers (all or
+/// none); the idle cards on two lines; a long space name on two; then any
+/// card whose two lines still cut its name (or break a word) on three. So
+/// no row is left blank while a name is cut that more rows would show (the
+/// gap rows aside, while they show: [`choose`] takes theirs first, and
+/// gives them back last). → the rows still left.
+fn fill(needs: &mut [It], agents: &mut Vec<It>, mut left: usize) -> usize {
     // Each item `pick`s takes its form `to` where that fits, top first.
     let grow = |needs: &mut [It], agents: &mut [It], to: usize, pick: &dyn Fn(&It) -> bool, left: &mut usize| {
         for it in needs.iter_mut().chain(agents.iter_mut()) {
@@ -1033,37 +1145,72 @@ fn fill(needs: &mut [It], agents: &mut Vec<It>, mut left: usize) {
             y += 1;
         }
     }
-    let hidden = needs.iter().chain(agents.iter()).filter(|i| !i.shown).count();
+    let head = |i: &It| i.class == Class::Deco && !i.shown;
+    let hidden = needs.iter().chain(agents.iter()).filter(|i| head(i)).count();
     if hidden > 0 && hidden <= left {
-        needs.iter_mut().chain(agents.iter_mut()).for_each(|i| i.shown = true);
+        needs.iter_mut().chain(agents.iter_mut()).filter(|i| i.class == Class::Deco).for_each(|i| i.shown = true);
         left -= hidden;
     }
     grow(needs, agents, 1, &|i| i.class == Class::Idle, &mut left);
+    grow(needs, agents, 1, &|i| i.class == Class::Deco, &mut left);
     grow(needs, agents, 2, &|_| true, &mut left);
+    left
+}
+
+/// What [`choose`] chose: NEEDS YOU's rows and the agents', the level
+/// (LAST + 1 for cut), and whether a gap row goes above NEEDS YOU (`lead`:
+/// under the top) and between the two (`mid`).
+struct Chosen {
+    lead: bool,
+    needs: Vec<Row>,
+    mid: bool,
+    agents: Vec<Row>,
+    level: u8,
 }
 
 /// NEEDS YOU and the agents in `room` rows: the first level that fits
 /// whole, its leftover rows given back ([`fill`]); else the last level cut,
 /// the least urgent rows (the last first) giving way to a `+N` row, NEEDS
-/// YOU only once no agent row is left to give. → (needs, agents, the
-/// level: LAST + 1 for cut).
-fn choose(view: &ViewModel, k: K, room: usize) -> (Vec<Row>, Vec<Row>, u8) {
+/// YOU only once no agent row is left to give.
+///
+/// COMPACT's GAPS: a blank row between two blocks ([`body`]'s, and the one
+/// between NEEDS YOU and the agents), under the top (`top`: it has rows)
+/// and above the dock (`dock`; that one is not a row here: `room` is left
+/// one short, the frame pads it). All of them while the level is under
+/// [`NO_GAPS`]; past it none, unless every one fits in what [`fill`] left
+/// with the headers all shown (no name is cut for a gap).
+fn choose(view: &ViewModel, k: K, room: usize, top: bool, dock: bool) -> Chosen {
     let height = |v: &[It]| v.iter().map(It::height).sum::<usize>();
     let flat = |v: Vec<It>| v.into_iter().flat_map(It::rows).collect::<Vec<Row>>();
+    let any = |v: &[It]| v.iter().any(|i| i.class != Class::Gap && i.height() > 0);
     for level in 0..=LAST {
         let (mut needs, mut agents) = body(view, k, level);
         let used = height(&needs) + height(&agents);
+        // The gaps outside the blocks: under the top, between NEEDS YOU
+        // and the agents, above the dock.
+        let (n, a) = (any(&needs), any(&agents));
+        let (lead, mid, tail) = (!k.rail && top && (n || a), !k.rail && n && a, !k.rail && dock && (n || a));
+        let edges = usize::from(lead) + usize::from(mid) + usize::from(tail);
+        let mut gaps = level < NO_GAPS;
+        let used = used + if gaps { edges } else { 0 };
         if used <= room {
-            fill(&mut needs, &mut agents, room - used);
-            return (flat(needs), flat(agents), level);
+            let left = fill(&mut needs, &mut agents, room - used);
+            let inner = agents.iter().filter(|i| i.class == Class::Gap && !i.shown).count();
+            let heads = needs.iter().chain(agents.iter()).all(|i| i.class != Class::Deco || i.shown);
+            if !gaps && heads && inner + edges > 0 && inner + edges <= left {
+                agents.iter_mut().for_each(|i| i.shown = true);
+                gaps = true;
+            }
+            return Chosen { lead: gaps && lead, needs: flat(needs), mid: gaps && mid, agents: flat(agents), level };
         }
     }
-    // (The last level: every item one row, no dividers.)
+    let done = |needs: Vec<Row>, agents: Vec<Row>| Chosen { lead: false, needs, mid: false, agents, level: LAST + 1 };
+    // (The last level: every item one row, no headers, no gaps.)
     let (needs, agents) = body(view, k, LAST);
     let mut needs: Vec<Row> = needs.into_iter().filter(|i| i.shown).map(It::first).collect();
     let mut agents: Vec<It> = agents.into_iter().filter(|i| i.shown).collect();
     if room == 0 {
-        return (Vec::new(), Vec::new(), LAST + 1);
+        return done(Vec::new(), Vec::new());
     }
     let gone = |rows: &mut dyn Iterator<Item = &Row>| {
         let mut v: Vec<(String, String)> = rows.flat_map(|r| r.covers.iter().cloned()).collect();
@@ -1080,7 +1227,7 @@ fn choose(view: &ViewModel, k: K, room: usize) -> (Vec<Row>, Vec<Row>, u8) {
         let mut row = more_row(k.w, k.rail, Vec::new(), n);
         row.covers = covers;
         needs.push(row);
-        return (needs, Vec::new(), LAST + 1);
+        return done(needs, Vec::new());
     }
     // The least urgent, the last of them first, give way to a `+N`.
     let keep = room.saturating_sub(needs.len() + 1);
@@ -1095,7 +1242,7 @@ fn choose(view: &ViewModel, k: K, room: usize) -> (Vec<Row>, Vec<Row>, u8) {
     more.covers = gone(&mut cut.iter().map(|i| &i.forms[0][0]));
     let mut rows: Vec<Row> = agents.into_iter().map(It::first).collect();
     rows.push(more);
-    (needs, rows, LAST + 1)
+    done(needs, rows)
 }
 
 // ---------------------------------------------------------------- the top
@@ -1241,8 +1388,8 @@ struct Dock {
 
 /// A space as a dock cap: ` N` (the rail ` N `; its ⌘N, else its initial; a
 /// pending one `+`): the client's solid in its chip colour (red while the
-/// prefix is armed), bold; any other quiet (the digit in its colour on its
-/// tint).
+/// prefix is armed), bold; any other COMPACT the bare digit, bold in its
+/// colour (no fill); the rail's quiet (the digit in its colour on its tint).
 fn space_cap(sp: &Space, prefix: bool, rail: bool) -> Seg {
     let label = match sp.index.filter(|n| (1..=9).contains(n)) {
         Some(n) => n.to_string(),
@@ -1253,9 +1400,10 @@ fn space_cap(sp: &Space, prefix: bool, rail: bool) -> Seg {
     if sp.is_current {
         let chip = chip_colour(sp, prefix);
         block(text, ink_on(chip), chip)
+    } else if rail {
+        Seg { bold: false, ..quiet_cap(text, space_colour(sp), Ink::Pal(PANEL)) }
     } else {
-        let c = space_colour(sp);
-        Seg { bold: false, ..quiet_cap(text, c, Ink::Pal(PANEL)) }
+        bold(text, name_ink(space_colour(sp)))
     }
 }
 
@@ -1270,8 +1418,8 @@ struct Piece {
 }
 
 /// `pieces` flowed into rows of `w` cells (a piece never split; one wider
-/// than a row is cut on its own), each row on the dock's panel colour.
-fn flow(pieces: &[Piece], w: usize) -> Dock {
+/// than a row is cut on its own), each row on `bg` ([`dock_bg`]).
+fn flow(pieces: &[Piece], w: usize, bg: Ink) -> Dock {
     let mut rows: Vec<(Vec<Seg>, Vec<(usize, usize, Target)>, bool, bool)> = Vec::new();
     let mut x = 0;
     for p in pieces {
@@ -1298,7 +1446,7 @@ fn flow(pieces: &[Piece], w: usize) -> Dock {
     let rows = rows
         .into_iter()
         .map(|(segs, spans, _, _)| {
-            let mut row = line(w, segs).bg(Some(Ink::Pal(PANEL)));
+            let mut row = line(w, segs).bg(Some(bg));
             for (a, b, t) in spans {
                 hit(&mut row, a, b, w, t);
             }
@@ -1348,7 +1496,7 @@ fn dock(view: &ViewModel, k: K, budget: usize, prefix: bool) -> Dock {
             pieces.push(Piece { segs: lead(seg(" ", "text"), more), target: Target::Menu(Some("all")), gap: false, space: true, parked: false });
         }
         pieces.extend(tail.iter().map(|p| Piece { segs: p.segs.clone(), target: p.target.clone(), ..*p }));
-        let d = flow(&pieces, k.w);
+        let d = flow(&pieces, k.w, dock_bg(k.rail));
         if d.rows.len() <= budget || shown == 0 {
             if d.rows.len() <= budget {
                 return d;

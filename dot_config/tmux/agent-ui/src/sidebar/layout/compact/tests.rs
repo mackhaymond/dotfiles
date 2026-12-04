@@ -289,8 +289,12 @@ fn needs_you_comes_first() {
             assert!(rows_of(&f, win).iter().all(|y| f.needs.contains(y)), "{mode:?} {win}");
         }
     }
-    // An older wait reads brighter.
+    // COMPACT: NEEDS YOU is a block on the panel, its label first.
     let f = layout(&v, 14, 40, &opts(Mode::Compact));
+    assert_eq!(texts(&f)[f.needs.start], " needs you    ");
+    assert!(f.needs.clone().all(|y| f.rows[y].bg == Some(Ink::Pal(PANEL))), "{:#?}", texts(&f));
+    // The rail: an older wait reads brighter.
+    let f = layout(&v, 4, 40, &opts(Mode::Rail));
     let tint = |win: &str| match f.rows[rows_of(&f, win)[0]].bg {
         Some(Ink::Mix(_, pct)) => pct,
         other => panic!("{other:?}"),
@@ -301,7 +305,7 @@ fn needs_you_comes_first() {
 #[test]
 fn rows_say_state_mine_kids_and_pins() {
     let v = day();
-    let f = layout(&v, 14, 40, &opts(Mode::Compact));
+    let f = layout(&v, 14, 60, &opts(Mode::Compact));
     let t = texts(&f);
     // (NEEDS YOU's or its space's: an agent has one row.)
     let row = |win: &str| rows_of(&f, win)[0];
@@ -324,26 +328,28 @@ fn rows_say_state_mine_kids_and_pins() {
     assert_eq!(f.rows[row("@22") + 1].segs[0].text, " ✕ ");
     assert_eq!(f.rows[row("@3") + 1].segs[0].text, "11m");
     assert_eq!(f.rows[row("@41") + 1].segs[0].text, " ✓ ");
-    // Failed red, asking yellow, done green, idle quiet.
+    // Failed red, asking yellow, done green, idle no fill at all.
     assert_eq!(f.rows[row("@22")].segs[0].bg, Some(Ink::Pal("red")));
     assert_eq!(f.rows[row("@3")].segs[0].bg, Some(Ink::Pal("yellow")));
     assert_eq!(f.rows[row("@41")].segs[0].bg, Some(Ink::Pal("green")));
     assert_eq!(f.rows[row("@4")].segs[0].bg, Some(Ink::Pal("green")), "a fresh done turn");
-    assert!(matches!(f.rows[row("@9")].segs[0].bg, Some(Ink::Rgb(..))), "quiet");
+    assert_eq!(f.rows[row("@9")].segs[0].bg, None, "idle: the bare letter");
     // The parent: its kids' count on its cap; the kids no row of their own.
     assert!(f.rows[row("@5")].segs[0].text.ends_with('³'), "{:?}", f.rows[row("@5")].segs[0]);
     for kid in ["@6", "@7", "@8"] {
         assert!(rows_of(&f, kid).is_empty(), "{kid}");
     }
-    // The pinned one first, under a dim `─ pinned ─` divider, no digit.
+    // The pinned one first, under a dim ` pinned` label, no digit.
     let pin = rows_of(&f, "@31");
     assert_eq!(f.pinned, f.agents.start..pin[pin.len() - 1] + 1, "{t:#?}");
-    assert!(t[f.agents.start].starts_with("─ pinned ─"), "{:?}", t[f.agents.start]);
+    assert_eq!(t[f.agents.start], " pinned       ");
+    assert_eq!(f.rows[f.agents.start].segs[0].fg, Ink::Pal(super::QUIET));
     assert_eq!(pin[0], f.agents.start + 1);
     assert!(pin.iter().all(|&y| !t[y].trim_end().ends_with('1')), "{t:#?}");
-    // A space's divider: `─ N name ───`, the client's heavy.
-    assert!(t.iter().any(|r| r.starts_with("━ 1 main ━")), "{t:#?}");
-    assert!(t.iter().any(|r| r.starts_with("─ 2 pdf ─")), "{t:#?}");
+    // A space's header: its number in the cap column, then its name; no
+    // rule glyph anywhere in the body.
+    assert!(t.iter().any(|r| r == " 1 main       ") && t.iter().any(|r| r == " 2 pdf        "), "{t:#?}");
+    assert!(!t[f.needs.start..f.agents.end].iter().any(|r| r.contains('─') || r.contains('━')), "{t:#?}");
     // Short names: `project/` dropped.
     assert!(t.iter().any(|r| r.contains("Sixel")) && !t.iter().any(|r| r.contains("pdfpane/")));
 }
@@ -374,6 +380,13 @@ fn need_wins(f: &Frame) -> std::collections::BTreeSet<&str> {
     f.needs.clone().flat_map(|y| f.rows[y].targets.iter().filter_map(|(_, _, t)| win_of(t))).collect()
 }
 
+/// The GAP rows of a frame's body (under the top, between its blocks):
+/// blank, on the gaps' colour, no target.
+fn gap_rows(f: &Frame) -> Vec<usize> {
+    let gap = |y: &usize| f.rows[*y].bg == Some(Ink::Pal(super::GAP_BG)) && f.rows[*y].text().trim().is_empty() && f.rows[*y].targets.is_empty();
+    (f.status.end..f.agents.end.max(f.needs.end)).filter(gap).collect()
+}
+
 /// A compact frame's names: a row with a cap's 3 cells and a name clipped
 /// with `…` (a card's, not a divider's).
 fn clipped(f: &Frame) -> usize {
@@ -382,14 +395,15 @@ fn clipped(f: &Frame) -> usize {
 }
 
 /// Short of rows, roomiest first: the idle cards go to one line, then the
-/// dividers go, then the idle agents fold, then every card is one line,
+/// gap rows go, then the headers, then the idle agents fold, then every card is one line,
 /// then rows give way to `+N`; NEEDS YOU keeps every entry until no agent
 /// row is left; every agent stays shown, folded or counted. No blank row is
-/// left while a card's name is clipped.
+/// left while a card's name is clipped (the gap rows aside, while they
+/// show).
 #[test]
 fn overflow_drops_headers_then_folds_then_counts() {
     let v = day();
-    let mut seen = [false; 6];
+    let mut seen = [false; 7];
     let mut last = 0;
     for h in (1..=60u16).rev() {
         for (mode, w) in [(Mode::Compact, 14u16), (Mode::Rail, 4)] {
@@ -409,17 +423,31 @@ fn overflow_drops_headers_then_folds_then_counts() {
                 .count();
             let folds = f.agents.clone().filter(|&y| t[y].starts_with('○')).count();
             match level {
-                0 | 1 if mode == Mode::Compact => assert!(heads > 0 && folds == 0, "{ctx}"),
-                0..=2 => assert!(folds == 0, "{ctx}"),
+                0..=2 if mode == Mode::Compact => assert!(heads > 0 && folds == 0, "{ctx}"),
+                0..=3 => assert!(folds == 0, "{ctx}"),
                 _ => {}
             }
-            if level == 2 {
+            if level == 3 {
                 assert_eq!(heads, 0, "{ctx}");
             }
+            // The gaps: there through level 1, gone at 2 (before any
+            // header), and back past it only when no name is cut.
+            let gaps = gap_rows(&f).len();
+            if mode == Mode::Compact {
+                match level {
+                    0 | 1 => assert!(gaps > 0, "{ctx}"),
+                    2 => assert_eq!(gaps, 0, "{ctx}"),
+                    _ if gaps > 0 => assert_eq!(clipped(&f), 0, "{ctx}"),
+                    _ => {}
+                }
+            } else {
+                assert_eq!(gaps, 0, "{ctx}");
+            }
             // The room is used: no blank row between the body and the dock
-            // while a name is clipped.
+            // while a name is clipped, but the ONE gap above the dock while
+            // the gaps show.
             let blank = (f.agents.end..f.dock.start).filter(|&y| t[y].trim().is_empty()).count();
-            if mode == Mode::Compact && blank > 0 {
+            if mode == Mode::Compact && blank > usize::from(gaps > 0) {
                 assert_eq!(clipped(&f), 0, "{ctx}");
             }
             // NEEDS YOU whole while any agent row stands.
@@ -439,7 +467,7 @@ fn overflow_drops_headers_then_folds_then_counts() {
             }
         }
     }
-    assert_eq!(seen, [true; 6], "every level reached");
+    assert_eq!(seen, [true; 7], "every level reached");
 }
 
 /// The usage bar and the key-table marks share the row under the banners;
@@ -815,8 +843,9 @@ fn live(asks: bool) -> ViewModel {
 }
 
 /// The live fixture at Mack's 14 columns: every name whole at his real
-/// height (73) and, with nobody asking, at 34; a name clipped only when
-/// no row is left blank.
+/// height (73); at 34 the blocks keep their gaps and the idle names give
+/// way first (the ladder's order), so a name is clipped only when no row
+/// is left blank but the one gap above the dock.
 #[test]
 fn the_live_names_read_whole() {
     for asks in [false, true] {
@@ -824,9 +853,10 @@ fn the_live_names_read_whole() {
         for h in [34u16, 73] {
             let f = layout(&v, 14, h, &opts(Mode::Compact));
             let t = texts(&f);
-            let blank = (f.agents.end..f.dock.start).any(|y| t[y].trim().is_empty());
-            assert!(clipped(&f) == 0 || !blank, "{asks} {h}: {t:#?}");
-            if h == 34 && asks {
+            let blank = (f.agents.end..f.dock.start).filter(|&y| t[y].trim().is_empty()).count();
+            assert!(clipped(&f) == 0 || blank <= usize::from(f.agents_step < 2), "{asks} {h}: {t:#?}");
+            if h == 34 {
+                assert!(f.agents_step == 1 && !gap_rows(&f).is_empty(), "{asks} {h}: {t:#?}");
                 continue;
             }
             assert_eq!(clipped(&f), 0, "{asks} {h}: {t:#?}");
@@ -922,4 +952,209 @@ fn print_renders() {
             println!("== live asks={asks} {mode:?} {w}x{h} (level {})\n{plain}\n{ansi}", f.agents_step);
         }
     }
+}
+
+// ---------------------------------------------------------------- blocks, gaps, quiet idle
+
+/// The body's blocks: the runs of rows between its gap rows.
+fn blocks_of(f: &Frame) -> Vec<std::ops::Range<usize>> {
+    let (gaps, end) = (gap_rows(f), f.agents.end.max(f.needs.end));
+    let (mut out, mut at) = (Vec::new(), None);
+    for y in f.status.end..end {
+        match (gaps.contains(&y), at) {
+            (true, Some(a)) => {
+                out.push(a..y);
+                at = None;
+            }
+            (false, None) => at = Some(y),
+            _ => {}
+        }
+    }
+    out.extend(at.map(|a| a..end));
+    out
+}
+
+/// A space's header rows (its name's one or two): the whole row goes to it.
+fn head_rows(f: &Frame, space: &str) -> Vec<usize> {
+    f.agents.clone().filter(|&y| f.rows[y].targets.as_slice() == [(0, f.width, Target::Session(space.into()))]).collect()
+}
+
+/// With room (level 0), NEEDS YOU, PINNED and each space are blocks on the
+/// panel, each under its header, exactly ONE blank row on the terminal's
+/// colour between two (and under the usage row, and above the dock); the
+/// usage row and the dock sit on that colour too.
+#[test]
+fn blocks_sit_apart_on_one_gap_row() {
+    let term = Some(Ink::Pal(TERM_BG));
+    let day_heads = [" needs you    ", " pinned       ", " 1 main       ", " 2 pdf        ", " 3 notes      ", " 4 errands    "];
+    let asks_heads = [" needs you    ", " pinned       ", " 1 main       ", " 2 lost-and-  ", " 3 school-sync", " 4 config-tmux"];
+    for (v, h, heads) in [(day(), 60u16, &day_heads[..]), (live(true), 73, &asks_heads[..]), (live(false), 73, &asks_heads[1..])] {
+        let f = layout(&v, 14, h, &opts(Mode::Compact));
+        let t = texts(&f);
+        assert_eq!(f.agents_step, 0, "{t:#?}");
+        assert!(f.status.clone().chain(f.dock.clone()).all(|y| f.rows[y].bg == term), "the usage row and the dock: {t:#?}");
+        let (gaps, blocks) = (gap_rows(&f), blocks_of(&f));
+        assert_eq!(blocks.iter().map(|b| t[b.start].as_str()).collect::<Vec<_>>(), heads, "{t:#?}");
+        // One gap under the top, one between two blocks, never two together.
+        assert_eq!(gaps.len(), blocks.len(), "{t:#?}");
+        assert_eq!((gaps[0], blocks[0].start), (f.status.end, f.status.end + 1), "{t:#?}");
+        for pair in blocks.windows(2) {
+            assert_eq!(pair[1].start, pair[0].end + 1, "{t:#?}");
+            assert!(gaps.contains(&pair[0].end), "{t:#?}");
+        }
+        // NEEDS YOU is its own block (the gap is between the two sections).
+        if !f.needs.is_empty() {
+            assert_eq!((blocks[0].clone(), f.agents.start), (f.needs.clone(), f.needs.end + 1), "{t:#?}");
+        }
+        // Every block row on the panel (the client's own card lifted).
+        for y in blocks.iter().flat_map(|b| b.clone()) {
+            assert!([Some(Ink::Pal(PANEL)), Some(Ink::Pal(MINE_BG))].contains(&f.rows[y].bg), "row {y} {:?} {:?}", t[y], f.rows[y].bg);
+        }
+        // A gap clicks nothing; the rows left above the dock are gaps too.
+        assert!(gaps.iter().all(|&y| f.target(3, y as u16).is_none()));
+        assert!(f.agents.end < f.dock.start && (f.agents.end..f.dock.start).all(|y| f.rows[y].bg == term && t[y].trim().is_empty()), "{t:#?}");
+    }
+    // The rail has no gap rows and no panel.
+    let r = layout(&day(), 4, 60, &opts(Mode::Rail));
+    assert!(gap_rows(&r).is_empty() && !r.rows.iter().any(|row| row.bg == Some(Ink::Pal(PANEL)) && !row.covers.is_empty()));
+}
+
+/// The ladder's order: (a) the idle cards (and a long space name) go to one
+/// line with every gap still there; (b) the gap rows go, every header
+/// still there; (c) the headers go.
+#[test]
+fn the_gaps_go_second() {
+    for v in [day(), live(true), live(false)] {
+        let at = |level: u8| (1..=90u16).rev().map(|h| layout(&v, 14, h, &opts(Mode::Compact))).find(|f| f.agents_step == level).expect("the level");
+        let heads = |f: &Frame| {
+            let t = texts(f);
+            let spaces: std::collections::BTreeSet<String> =
+                f.agents.clone().filter_map(|y| match f.rows[y].targets.as_slice() { [(0, 14, Target::Session(s))] => Some(s.clone()), _ => None }).collect();
+            spaces.len() + t.iter().filter(|r| r.trim_end() == " pinned" || r.trim_end() == " needs you").count()
+        };
+        let (f0, f1, f2, f3) = (at(0), at(1), at(2), at(3));
+        // (a): a name is cut (a card's, or a space's) while no gap is.
+        let t1 = texts(&f1);
+        let cut = clipped(&f1) + f1.agents.clone().filter(|&y| t1[y].ends_with('…') && matches!(f1.rows[y].targets.as_slice(), [(0, 14, Target::Session(_))])).count();
+        assert!(cut > 0, "{t1:#?}");
+        assert!(!gap_rows(&f0).is_empty() && gap_rows(&f1).len() == gap_rows(&f0).len(), "{t1:#?}");
+        assert_eq!(heads(&f1), heads(&f0), "{t1:#?}");
+        // (b): no gap row, every header.
+        assert!(gap_rows(&f2).is_empty(), "{:#?}", texts(&f2));
+        assert_eq!(heads(&f2), heads(&f0), "{:#?}", texts(&f2));
+        // (c): no header.
+        assert_eq!(heads(&f3), 0, "{:#?}", texts(&f3));
+    }
+}
+
+/// Colour only where something happens: a working, asking, failed or done
+/// card has a solid cap down its rows and a bold name; an IDLE one (pinned
+/// too) no fill and no tint, its letter and name plain in a quiet ink on
+/// the panel. The client's own idle agent: its card lifted, still no fill.
+#[test]
+fn idle_cards_have_no_cap_fill() {
+    let v = day();
+    let f = layout(&v, 14, 60, &opts(Mode::Compact));
+    let quiet = Ink::Pal(super::IDLE_INK);
+    let states = [("@9", None), ("@10", None), ("@31", None), ("@32", None), ("@2", Some("blue")), ("@21", Some("blue")), ("@5", Some("blue")),
+        ("@3", Some("yellow")), ("@22", Some("red")), ("@41", Some("green")), ("@4", Some("green"))];
+    for (win, hue) in states {
+        let ys = rows_of(&f, win);
+        assert!(!ys.is_empty(), "{win}");
+        let name = &f.rows[ys[0]].segs[1];
+        match hue {
+            None => {
+                for &y in &ys {
+                    assert_eq!(f.rows[y].bg, Some(Ink::Pal(PANEL)), "{win}");
+                    assert!(f.rows[y].segs.iter().all(|s| s.bg.is_none() && !s.bold), "{win}: {:?}", f.rows[y].segs);
+                }
+                assert_eq!((f.rows[ys[0]].segs[0].fg, name.fg), (quiet, quiet), "{win}");
+            }
+            Some(h) => {
+                assert!(ys.len() >= 2, "{win}: its token's row");
+                assert!(ys.iter().all(|&y| f.rows[y].segs[0].bg == Some(Ink::Pal(h)) && dwidth(&f.rows[y].segs[0].text) == 3), "{win}");
+                assert_eq!((name.fg, name.bold), (Ink::Pal("text"), true), "{win}");
+            }
+        }
+    }
+    // The shells' caps: bare letters too.
+    let y = texts(&f).iter().position(|r| r.starts_with('❯')).unwrap();
+    assert!(f.rows[y].bg == Some(Ink::Pal(PANEL)) && f.rows[y].segs.iter().all(|s| s.bg.is_none()), "{:?}", f.rows[y].segs);
+    // The client's own, idle: lifted, its letter bare.
+    let v = view_of(Vec::new(), "@9");
+    let f = layout(&v, 14, 60, &opts(Mode::Compact));
+    let y = rows_of(&f, "@9")[0];
+    assert_eq!((f.rows[y].bg, f.rows[y].segs[0].bg), (Some(Ink::Pal(MINE_BG)), None));
+    // Folded: bare letters after the `○`.
+    let fold = (1..60u16).rev().map(|h| layout(&day(), 14, h, &opts(Mode::Compact))).find_map(|f| {
+        let y = f.agents.clone().find(|&y| f.rows[y].text().starts_with('○'))?;
+        Some(f.rows[y].clone())
+    });
+    let fold = fold.expect("a fold row");
+    assert!(fold.bg == Some(Ink::Pal(PANEL)) && fold.segs.iter().all(|s| s.bg.is_none()), "{:?}", fold.segs);
+}
+
+/// The client's own space is marked by its header's number: a SOLID cap in
+/// the space's colour with dark ink, as its dock cap (red while the prefix
+/// is armed); any other space's number is bold in its colour, no fill.
+/// Names in bold `text`.
+#[test]
+fn the_clients_space_header_cap_is_solid() {
+    let v = day();
+    let f = layout(&v, 14, 60, &opts(Mode::Compact));
+    let (main, pdf) = (head_rows(&f, "main")[0], head_rows(&f, "pdf")[0]);
+    let cap = &f.rows[main].segs[0];
+    let dock = f.rows[f.spaces.start].segs.iter().find(|s| s.text == " 1").expect("main's dock cap");
+    assert_eq!(cap.text, " 1 ");
+    assert!(cap.bg.is_some() && cap.bold && (cap.fg, cap.bg) == (dock.fg, dock.bg), "{cap:?} {dock:?}");
+    let other = &f.rows[pdf].segs[0];
+    assert_eq!((other.text.as_str(), other.bg, other.bold), (" 2 ", None, true));
+    assert_ne!(other.fg, Ink::Pal("text"), "its number in its colour");
+    for y in [main, pdf] {
+        let name = &f.rows[y].segs[1];
+        assert_eq!((name.fg, name.bold, f.rows[y].bg), (Ink::Pal("text"), true, Some(Ink::Pal(PANEL))), "{name:?}");
+    }
+    // The client elsewhere: that space's cap instead.
+    let f = layout(&view_of(Vec::new(), "@21"), 14, 60, &opts(Mode::Compact));
+    assert!(f.rows[head_rows(&f, "pdf")[0]].segs[0].bg.is_some() && f.rows[head_rows(&f, "main")[0]].segs[0].bg.is_none());
+    // The prefix armed: red, like the dock's.
+    let f = layout(&v, 14, 60, &Opts { bar: Bar { prefix: true, ..usage_bar() }, ..opts(Mode::Compact) });
+    assert_eq!(f.rows[head_rows(&f, "main")[0]].segs[0].bg, Some(Ink::Pal("red")));
+}
+
+/// A space name too long for its cells wraps onto a second header row (at
+/// a hyphen, the rest under the name; both rows go to the space) while
+/// rows allow, then is one row clipped with `…`; a name too long for two
+/// rows is clipped on the second.
+#[test]
+fn a_long_space_name_wraps_then_clips() {
+    let v = live(false);
+    let head = |f: &Frame| head_rows(f, "lost-and-found").into_iter().map(|y| f.rows[y].text()).collect::<Vec<_>>();
+    let (two, one) = (vec![" 2 lost-and-  ".to_string(), "   found      ".to_string()], vec![" 2 lost-and-f…".to_string()]);
+    let mut seen = std::collections::BTreeSet::new();
+    for h in (10..=73u16).rev() {
+        let f = layout(&v, 14, h, &opts(Mode::Compact));
+        let got = head(&f);
+        if f.agents_step == 0 {
+            assert_eq!(got, two, "{h}: {:#?}", texts(&f));
+        }
+        assert!(got.is_empty() || got == two || got == one, "{h}: {got:?}");
+        seen.insert((f.agents_step, got));
+    }
+    assert!(seen.contains(&(0, two.clone())) && seen.iter().any(|(l, g)| *l > 0 && *g == one) && seen.iter().any(|(_, g)| g.is_empty()), "{seen:?}");
+    // The wrapped rows sit one after the other.
+    let f = layout(&v, 14, 73, &opts(Mode::Compact));
+    let ys = head_rows(&f, "lost-and-found");
+    assert_eq!(ys.len(), 2);
+    assert_eq!(ys[1], ys[0] + 1);
+    // Too long for two rows: the second clipped.
+    let mut rows = day_rows();
+    let sp = [("space_index", "5"), ("space_color", "#a6e3a1")];
+    let long = "long-space-name-that-never-ends";
+    rows.push(row(long, 0, "@50", &[("home", "1"), sp[0], sp[1]]));
+    let since = since(5000, "idle");
+    rows.push(row(long, 1, "@51", &[("state", "idle"), ("summary", "X"), ("since", &since), ("kind", "claude"), sp[0], sp[1]]));
+    let f = layout(&view_of_rows(rows, "@2"), 14, 70, &opts(Mode::Compact));
+    let got: Vec<String> = head_rows(&f, long).into_iter().map(|y| f.rows[y].text()).collect();
+    assert_eq!(got, [" 5 long-space-", "   name-that-…"], "{:#?}", texts(&f));
 }

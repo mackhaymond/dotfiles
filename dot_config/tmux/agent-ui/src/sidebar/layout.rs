@@ -2868,11 +2868,19 @@ fn short_title(a: &Agent) -> String {
 /// here"), else the zebra's shade for the `k`th card of its group
 /// ([`shade`]: consecutive cards alternate, so cards stacked with no gap
 /// still part).
-fn agent_bg(a: &Agent, k: usize, mine: bool) -> Ink {
+///
+/// A DONE card (its state word green: done, or idle with a recent finished
+/// turn) is green all over, the tint its NEEDS YOU card wears
+/// ([`NEED_TINT`], the zebra's two strengths), so "finished, go read it"
+/// shows on the tab itself and not only in NEEDS YOU (Mack, 2026-12: "make
+/// it so the sidebar tabs themselves go green when they are done").
+fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool) -> Ink {
     if a.selected {
         Ink::Pal(SEL_BG)
     } else if mine {
         Ink::Pal(MINE_BG)
+    } else if done {
+        Ink::Mix(cat_hue(Cat::Done), NEED_TINT[k % 2])
     } else {
         shade(k)
     }
@@ -2911,8 +2919,8 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     let mine = own(a, cx);
     // (Its edge from 26 columns, like second lines: narrower, the title.)
     let marked = mine && cx.seconds();
-    let bg = agent_bg(a, k, mine);
     let busy = word.as_ref().filter(|x| !x.idle()).map(|x| x.hue);
+    let bg = agent_bg(a, k, mine, busy == Some(cat_hue(Cat::Done)));
     let rail = if a.selected {
         seg(" ", "text")
     } else if let Some(h) = busy {
