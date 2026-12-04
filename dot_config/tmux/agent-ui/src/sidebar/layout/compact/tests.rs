@@ -1268,3 +1268,69 @@ fn a_long_space_name_wraps_then_clips() {
     let got: Vec<String> = head_rows(&f, long).into_iter().map(|y| f.rows[y].text()).collect();
     assert_eq!(got, [" 5 long-space-", "   name-that-…"], "{:#?}", texts(&f));
 }
+
+/// BACK FROM A SNOOZE in compact's idiom (the state is the row's colour): an
+/// otherwise idle card goes active in PEACH (the cap solid, every row on a
+/// peach tint, the name bold), a marked shell's cap solid peach; a louder
+/// state keeps its own colour. A marked agent never folds into a `○` row
+/// (its idle neighbours do), at any height; the rail's cap and shell too.
+#[test]
+fn back_from_a_snooze_is_peach() {
+    let notes = [("space_index", "3"), ("space_color", "#f5c2e7")];
+    let woke = (NOW - 240).to_string();
+    let idle = since(5000, "idle");
+    let busy = since(50, "running");
+    let mut extra = Vec::new();
+    for (i, id, title) in [(4, "@34", "Woke up"), (5, "@35", "Another idle")] {
+        let mut set = vec![("state", "idle"), ("summary", title), ("since", idle.as_str()), ("kind", "claude"), notes[0], notes[1]];
+        if id == "@34" {
+            set.push(("snooze_back", woke.as_str()));
+        }
+        extra.push(row("notes", i, id, &set));
+    }
+    extra.push(row("notes", 6, "@36", &[("state", "running"), ("summary", "Woke busy"), ("since", &busy), ("kind", "claude"),
+        ("snooze_back", &woke), notes[0], notes[1]]));
+    extra.push(row("notes", 7, "@37", &[("path", "/x/woke"), ("snooze_back", &woke), notes[0], notes[1]]));
+    let v = view_of(extra, "@2");
+    let f = layout(&v, 14, 70, &opts(Mode::Compact));
+    let t = texts(&f);
+    let y = rows_of(&f, "@34")[0];
+    assert_eq!(f.rows[y].segs[0].bg, Some(Ink::Pal(BACK_HUE)), "a solid peach cap: {t:#?}");
+    let tint = f.rows[y].bg;
+    assert!(super::TINTS.iter().any(|&p| tint == Some(over(Ink::Pal(BACK_HUE), p, Ink::Pal(PANEL)))), "{tint:?}");
+    assert!(f.rows[y].segs.iter().any(|s| s.bold && s.text.contains("Woke")), "{:?}", f.rows[y].segs);
+    // Working and marked: working blue (the cap blinks: its tint says it).
+    let y = rows_of(&f, "@36")[0];
+    assert!(super::TINTS.iter().any(|&p| f.rows[y].bg == Some(over(Ink::Pal("blue"), p, Ink::Pal(PANEL)))), "{:?}", f.rows[y].bg);
+    // Unmarked idle: no fill.
+    let y = rows_of(&f, "@35")[0];
+    assert_eq!(f.rows[y].bg, Some(Ink::Pal(PANEL)), "{t:#?}");
+    // The marked shell's cap solid peach; the others bare.
+    let y = rows_of(&f, "@37")[0];
+    let (x0, x1, _) = f.rows[y].targets.iter().find(|(_, _, tg)| win_of(tg) == Some("@37")).unwrap().clone();
+    let mut x = 0;
+    let cap = f.rows[y].segs.iter().find(|s| {
+        let at = x;
+        x += dwidth(&s.text);
+        at == usize::from(x0) && x == usize::from(x1)
+    });
+    assert_eq!(cap.map(|s| s.bg), Some(Some(Ink::Pal(BACK_HUE))), "{:?}", f.rows[y].segs);
+    // Never folded, at any height; its neighbours fold.
+    let mut folded = false;
+    for h in 6..70u16 {
+        let f = layout(&v, 14, h, &opts(Mode::Compact));
+        for r in &f.rows {
+            if r.text().starts_with('○') {
+                folded |= r.covers.iter().any(|c| c.1 == "@35");
+                assert!(!r.covers.iter().any(|c| c.1 == "@34"), "14x{h}: {:#?}", texts(&f));
+            }
+        }
+    }
+    assert!(folded, "the unmarked idle agent folds somewhere");
+    // The rail: the marked cap solid peach too.
+    let f = layout(&v, 4, 70, &opts(Mode::Rail));
+    let y = rows_of(&f, "@34")[0];
+    assert!(f.rows[y].segs.iter().any(|s| s.bg == Some(Ink::Pal(BACK_HUE))), "{:?}", f.rows[y].segs);
+    let y = rows_of(&f, "@37")[0];
+    assert!(f.rows[y].segs.iter().any(|s| s.bg == Some(Ink::Pal(BACK_HUE))), "{:?}", f.rows[y].segs);
+}

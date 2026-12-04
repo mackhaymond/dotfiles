@@ -31,11 +31,12 @@ State by state (unselected tab):
 | `done` | turn finished | crust (green digit) | green `#a6e3a1` | — |
 | `paused` | a turn end while the pause key's `@agent_paused` is set (see "Paused" in §6) | blue, solid | stock | electric violet `⏸` `#7f6bff`, still |
 | `paused` (or `idle`) + `@agent_limit` | **rate-limited**: a usage limit ended the turn (Claude `StopFailure` `rate_limit`, a Codex `usage_limit_exceeded`), or that limit has lifted and the agent waits for Mack (`@agent_limit_lifted`); see §7 | blue, solid | stock | peach `󱎫` `#fab387`, still (one colour for limited and lifted) |
+| *back from a snooze* | any tab (agent or not) its alarm woke (`@snooze_back`, set by `stash.sh wake` / `closed-tabs.sh wake`), until a client lands on it; see docs/spaces.md "Back from a snooze" | — (its state's) | stock | peach `󰀠` `#fab387`, still, lowest in the slot; label peach too on an untinted tab |
 | any | agent has a conversation title | — | — | tab name = `project/short-title`, else `#W` |
 
 **The selected tab never pulses**: solid peach `#fab387` for every ambient state (idle/running/cua/workflow). You are looking at it — the terminal itself is the progress indicator. Attention states still force the chip to crust even when selected, because the digit's fg *is* the bright body tint and needs a dark chip to read; focusing a prompt is not answering it.
 
-**Priorities.** Chip: attention (`needs-*`, `done`) beats motion — a permission prompt raised mid-workflow is a red tab with a *still* chip. `done` + workflow is untinted, so it pulses like any other in-flight window. Glyph: `󰒓` workflow > `󰍽` cua > nothing; on a tinted tab the glyph goes crust and stops pulsing (teal on yellow is unreadable, and a tab at maximum urgency doesn't need a second animation).
+**Priorities.** Chip: attention (`needs-*`, `done`) beats motion — a permission prompt raised mid-workflow is a red tab with a *still* chip. `done` + workflow is untinted, so it pulses like any other in-flight window. Glyph: `󰒓` workflow > `󱎫` rate limit > `⏸` paused > `󰍽` cua > `󰀠` back from a snooze > nothing (`󰀠` is not an attention tier: no tint, no pulse, never NEEDS YOU or the glow); on a tinted tab the glyph goes crust and stops pulsing (teal on yellow is unreadable, and a tab at maximum urgency doesn't need a second animation).
 
 **The glyph slot is exclusive, and the gear wins on purpose.** A session that is both driving an app *and* running a background workflow shows only the gear. That asymmetry with CuaNotch is deliberate — in the notch a workflow is an *overlay* that composes with the state, so its popup row renders both (blue dot + teal gear, "done ⚙ workflow"), and a tab has one 2-cell slot. The gear is the one that must survive: it is the **only** carrier of "a fleet is still out", and it outlives the turn, so without it a finished-looking tab silently hides live work. The mouse is a *refinement* of a signal already on screen — cua only happens mid-turn, so the chip is already pulsing "in flight"; suppressing the mouse costs detail, suppressing the gear would cost the fact. Rendering both (4 cells) was considered and rejected: it doubles the width jitter for a rare combination, and the notch popup is the disclosure surface for exactly this (glow = urgency, tab/wings = roster, popup = detail).
 
@@ -1707,10 +1708,12 @@ Pink sits 27° from needs-approval red `#f38ba8`, which sounds close but cannot
 collide: attention states force the chip to crust, so a red chip and a pink
 chip never exist on the same surface (and pink is far lighter, 0.638 vs 0.404).
 
-The text options add the exception glyph (teal `󰒓` workflow, violet `⏸`
-paused, peach `󱎫` rate-limited, blue `󰍽` cua, nothing otherwise; crust and
-unpulsed on a tinted tab), a readable fg on bright
-backgrounds (crust `#11111b`), and the summary with `#W` fallback:
+The text options add the exception glyph (teal `󰒓` workflow, peach `󱎫`
+rate-limited, violet `⏸` paused, blue `󰍽` cua, peach `󰀠` back from a
+snooze, nothing otherwise; crust and unpulsed on a tinted tab), a readable
+fg on bright backgrounds (crust `#11111b`; peach `#fab387` instead of
+`#cdd6f4` on an untinted tab with `@snooze_back`, so the mark reads even
+when a hotter glyph holds the slot), and the summary with `#W` fallback:
 `#{?#{n:#{@agent_summary}},#{@agent_summary},#W}`. The summary is
 pre-shortened by the indicator script, so there is no render-side
 truncation.

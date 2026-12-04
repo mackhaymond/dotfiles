@@ -55,7 +55,8 @@
 //!     h  Canvas Syllabus                 SPACE's colour on a tint; solid for
 //!     ✻  Synced 4 assignments      1h    the client's and asking / failed
 //!     j  ❯ …/tmux/agent-ui               agents), the title, the state word
-//!     k  ❯ nvim  agent-ui                right; idle: no rail, no word. The
+//!     k  ❯ nvim  agent-ui                right; idle: no rail, no word (back
+//!                                        from a snooze: peach `󰀠 back`). The
 //!                                        second line: the HARNESS MARK
 //!   2  cs35l   main              ○1     under the cap (✻ ⬢: its 3 cells,
 //!  ▎  w  Eight Component Va… ✓ done      one AgentMarks ligature), the
@@ -191,10 +192,12 @@
 //! The agents' own ladder keeps every agent row the same height, the bare
 //! spaces' headers already gone (its step 0 drops them, as above); then the idle
 //! agents of a space fold into one `○○○ 3 idle · Name, Name…` tile (and its
-//! shells into one line); then every agent goes to one line (age beside its
+//! shells into one line; never an agent back from a snooze: "Back from a
+//! snooze" below); then every agent goes to one line (age beside its
 //! state), unfolded, then folded again; then whole spaces collapse to their
 //! header (with its counts, its shells gone with it), fewest attention
-//! agents first; finally a `… N more` line. (Dormant spaces are their
+//! agents first (then the client's last, then fewest in flight, then
+//! fewest windows back from a snooze); finally a `… N more` line. (Dormant spaces are their
 //! header, and idle agents out of mind one line each, at EVERY step, step 0
 //! included: "Dormant spaces" below.) The ladder's idle line names each
 //! agent after its letter (`○○ 2 idle · k Notch Tasks, j Lost suit…`, the
@@ -239,8 +242,9 @@
 //!
 //! - A space is DORMANT ([`dormant`]) when every agent in it is idle (by the
 //!   whole space's counts, pinned ones included: nothing working, asking,
-//!   failed, done or paused; no prompt just answered, no work out) and Mack
-//!   has not prompted it for N. It is its header and counts alone (the
+//!   failed, done or paused; no prompt just answered, no work out), none of
+//!   its windows is back from a snooze ([`Space::back`]), and Mack has not
+//!   prompted it for N. It is its header and counts alone (the
 //!   collapsed form, its shells gone with it; the header stands for all its
 //!   agents), whatever the rows. Never the client's space (⌘N or a header
 //!   click lands there, so it is open on arrival; it folds again once he
@@ -260,16 +264,62 @@
 //!   one-line card, its letter's key-cap, its TITLE first (no diff badge;
 //!   the age goes before the title is cut), its age), in the zebra, a click
 //!   going to it as its card's. Working, asking, done and recently prompted
-//!   agents keep their two-row cards, and so does the client's own and one
-//!   with unsaved work. Only row pressure (the ladder) merges idle agents
+//!   agents keep their two-row cards, and so does the client's own, one
+//!   with unsaved work and one back from a snooze (its `󰀠 back` card). Only row pressure (the ladder) merges idle agents
 //!   into the `○ K idle · k Name, …` line. Shells are unchanged.
 //! - STALE: a space Mack has not prompted for [`STALE_SPACE`] (two days),
-//!   with nothing live in it, dims ([`stale_space`]): its number a quiet
+//!   with nothing live in it (nor back from a snooze), dims ([`stale_space`]): its number a quiet
 //!   chip (its colour on a tint), its name in the dim ink, the age (`3d`)
 //!   before its counts. A hint only; nothing is done to it.
 //! - ACTIVE scope (⌥V, below) lists every space but the dormant ones (and
 //!   the bare ones), which one ` … K quiet spaces` line counts and stands
 //!   for; a click on it is the next scope, all spaces.
+//!
+//! ## Back from a snooze: weak attention, never an ask
+//!
+//! A snoozed tab (scripts/snooze.sh) comes back by itself when its alarm
+//! fires, to the end of its space. Until Mack lands on it, the window
+//! carries `@snooze_back` (the epoch it woke; tmux's hooks unset it on
+//! arrival), on agents and shells alike ([`crate::view::Agent::back`]). It
+//! says "this came back and wants your attention, but it is not urgent": a
+//! tier UNDER needs-input, failed and done, never NEEDS YOU, never prefix d,
+//! never the ⌥W menu's attention order. Its colour is peach ([`BACK_HUE`],
+//! the alarm's: the menu's Snoozed rows), its glyph the alarm
+//! ([`BACK_GLYPH`], nf-md-alarm, the tmux tab bar's).
+//!
+//! ```text
+//! ▌ 1  main               ◐1 ○2 󰀠2   the header (and the dock row) count
+//!  ▎  d  Tmux Agent Sidebar ⠹ working   the marked windows, agents and
+//!  ▎  ✻  › Running cargo test     26s   shells: a peach `󰀠N` after the
+//!  ▎  k  Weekly review        󰀠 back    state counts. An otherwise IDLE
+//!  ▎  ✻  Drafted the summary      4m    card: a peach rail and `󰀠 back`,
+//!     j  󰀠 …/tmux/agent-ui              its age since it WOKE. A shell:
+//!                                       the alarm for the `❯`, its label
+//!                                       peach.
+//! ```
+//!
+//! - The CARD: only where it has no louder state word ([`state_word`]: an
+//!   idle agent, no turn just done). Working, asking, failed, done, paused
+//!   and rate-limited keep their own look; the mark adds nothing there (the
+//!   header still counts it).
+//! - It NEVER FOLDS while marked ([`marked`]): not an aged one-liner
+//!   ([`aged`]), not in the idle tile ([`split_idle`]), and a space whose
+//!   group lists a marked window (an agent in place or a shell:
+//!   [`listed_back`]; a pinned one is in PINNED, never folded) is never
+//!   DORMANT nor STALE-dimmed. Under ROW pressure it is WEAK attention, a
+//!   tier under done: a collapsed space keeps it before a plain idle agent
+//!   and after the attention, working, own and just-done ones
+//!   ([`promotion_rank`]); among spaces equal on attention, the client's and
+//!   in-flight work, more marks collapse later. Folded shells (the steps
+//!   that fold, [`shells_line`]) keep their pill, its label peach.
+//! - The header's `󰀠N` ([`Space::back`]) counts every marked window of the
+//!   space, pinned agents too (as its state counts do). A CHILD is never
+//!   marked (it folds under its root's card: the root carries the mark).
+//!   The client's own shell keeps its own look (the hook clears the mark on
+//!   landing anyway).
+//! - COMPACT says it in its own idiom (the state is the row's colour): an
+//!   otherwise idle card goes active in peach, a shell's cap solid peach
+//!   ([`compact`]).
 //!
 //! ## Narrow widths
 //!
@@ -2211,7 +2261,11 @@ fn clip_left(text: &str, room: usize) -> String {
 /// client's own shell is lifted like its own agent card (`tile_me`, a
 /// lavender rail, a full lavender cell down its right edge, the path
 /// `text`); prefix v's selection makes the whole row solid mauve with
-/// crust ink ([`sel_row`]). A click goes to the shell.
+/// crust ink ([`sel_row`]). A shell BACK from a snooze ([`Agent::back`])
+/// wears the peach alarm ([`BACK_GLYPH`]) where the prompt (or a harness's
+/// glyph) goes, and its label (the cwd, or the command) in peach
+/// ([`BACK_HUE`]): "this came back", without a word of its own. A click
+/// goes to the shell.
 fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
     let w = cx.w;
     let mine = own(s, cx);
@@ -2236,8 +2290,13 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
     // A shell running a hookless agent (⌘E's launcher sets its
     // `@agent_harness`) with a logo (cursor-agent; not aider, whose id is
     // OTHER): that harness's one-cell glyph in its colour where the prompt
-    // goes; any other shell the prompt.
-    if s.harness != crate::model::Harness::OTHER {
+    // goes; any other shell the prompt. Back from a snooze, the alarm over
+    // either. (The client's own shell keeps its own look: the hook clears
+    // the mark on landing anyway.)
+    let back = marked(s) && !mine;
+    if back {
+        left.push(bold(format!("{BACK_GLYPH} "), BACK_HUE));
+    } else if s.harness != crate::model::Harness::OTHER {
         left.push(seg(format!("{} ", s.harness.glyph()), s.harness.hue()));
     } else {
         left.push(bold(PROMPT, "green"));
@@ -2254,12 +2313,12 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
             let c = clip(&c, room);
             let rest = room.saturating_sub(dwidth(&c) + 2);
             let folder = dir.rsplit('/').next().unwrap_or(&dir).to_string();
-            left.push(bold(c, "text"));
+            left.push(bold(c, if back { BACK_HUE } else { "text" }));
             if rest >= 4 {
                 left.push(seg(format!("  {}", clip(&folder, rest)), dimc));
             }
         }
-        None => left.push(seg(clip_left(&dir, room), if mine { "text" } else { "sub" })),
+        None => left.push(seg(clip_left(&dir, room), if back { BACK_HUE } else if mine { "text" } else { "sub" })),
     }
     let row = tile_row(w, bg, left, right).click(w, Target::Shell { win: s.window_id.clone(), session: s.session.clone() });
     if s.selected {
@@ -2275,7 +2334,8 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
 /// (the command it runs, else its folder), two cells apart, `+K` (dim) for
 /// those that do not fit; without letters, the green prompt before each
 /// label. Each shell's cells click through to it. A shell in prefix v's
-/// selection is a solid mauve pill, crust ink ([`SEL_BG`]).
+/// selection is a solid mauve pill, crust ink ([`SEL_BG`]); one back from
+/// a snooze its label in peach ([`BACK_HUE`]), the alarm for the prompt.
 fn shells_line(shells: &[&Agent], cx: Cx, space: Ink) -> Row {
     let w = cx.w;
     let m = margin(w);
@@ -2287,10 +2347,13 @@ fn shells_line(shells: &[&Agent], cx: Cx, space: Ink) -> Row {
         let mut pill = Vec::new();
         if cx.b.on {
             pill.extend([cx.b.seg(s, space, Ink::Pal(TONES.0), own(s, cx)), seg(" ", "text")]);
+        } else if marked(s) && !own(s, cx) {
+            pill.push(bold(format!("{BACK_GLYPH} "), BACK_HUE));
         } else {
             pill.push(bold(PROMPT, "green"));
         }
-        pill.push(seg(clip(&sanitize(&s.shell), 14), if own(s, cx) { "text" } else { "sub" }));
+        let ink = if own(s, cx) { "text" } else if marked(s) { BACK_HUE } else { "sub" };
+        pill.push(seg(clip(&sanitize(&s.shell), 14), ink));
         if s.selected {
             for p in &mut pill {
                 (p.fg, p.bg) = (Ink::Pal(SEL_INK), Some(Ink::Pal(SEL_BG)));
@@ -2470,7 +2533,11 @@ fn recent_done(a: &Agent, now: f64) -> bool {
 /// The state word: `⠹ working` (blue, animated), `◉ asks` / `◉ perm`
 /// (yellow), `✕ error` (red), `✓ done` (green: done, or idle with a recent
 /// finished turn), `⏸ paused` (violet: never done-green, whatever its last
-/// turn said); idle says nothing ([`Word::idle`]). None for a plain shell.
+/// turn said); idle says nothing ([`Word::idle`]), unless it came back from
+/// a snooze ([`marked`]): then `󰀠 back` (peach), the quietest word there is,
+/// its age the time since it woke ([`back_age`]); every louder state above
+/// keeps its own look over it. None for a
+/// plain shell.
 fn state_word(a: &Agent, cx: Cx) -> Option<Word> {
     // Asking or failed wins over in flight (a workflow or cua flag): such an
     // agent waits on Mack, as model::cat files it (NEEDS YOU), whatever
@@ -2482,9 +2549,42 @@ fn state_word(a: &Agent, cx: Cx) -> Option<Word> {
         return Some(Word { glyph: SPIN[cx.spin % SPIN.len()], word: "working", hue: "blue" });
     }
     Some(match a.cat? {
+        Cat::Idle if !recent_done(a, cx.now) && a.back.is_some() => Word { glyph: BACK_GLYPH, word: BACK_WORD, hue: BACK_HUE },
         Cat::Idle if !recent_done(a, cx.now) => Word { glyph: "", word: "", hue: "overlay2" },
         c => cat_word(a, c),
     })
+}
+
+/// The alarm of a tab BACK from a snooze ([`Agent::back`]: `@snooze_back`,
+/// "Back from a snooze" in the module doc): nf-md-alarm (U+F0020), the tmux
+/// tab bar's glyph for it.
+pub const BACK_GLYPH: &str = "\u{F0020}";
+/// Its colour: peach, the alarm's (the menu's Snoozed rows say when they
+/// wake in it).
+pub const BACK_HUE: Hue = "peach";
+/// An agent card's state word for it.
+pub const BACK_WORD: &str = "back";
+
+/// `a` is MARKED back from a snooze ([`Agent::back`]): what keeps it out of
+/// every fold (the idle tile, an aged one-liner, a dormant space) and ranks
+/// it as weak attention under row pressure, whatever its card says.
+fn marked(a: &Agent) -> bool {
+    a.back.is_some()
+}
+
+/// How many windows the space's group LISTS back from a snooze: its agents
+/// in place (never a pinned one, drawn in PINNED, which collapsing and
+/// dormancy never hide; never a child: [`crate::view::Agent::back`] is unset
+/// on one) and its shells. What dormancy, the stale dimming and the
+/// collapse order go by; the header's `󰀠N` ([`Space::back`]) counts the
+/// pinned ones too, as its state counts do.
+fn listed_back(sp: &Space, cx: Cx) -> usize {
+    sp.agents.iter().filter(|a| marked(a)).count() + shells_of(sp, cx.shells).into_iter().filter(|s| marked(s)).count()
+}
+
+/// How long ago a marked window woke, at the frame's clock (`4m`).
+fn back_age(a: &Agent, cx: Cx) -> String {
+    crate::text::ago(a.back, cx.now)
 }
 
 /// A state's glyph and word by its category alone (a NEEDS YOU card's: an
@@ -2896,7 +2996,8 @@ fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool) -> Ink {
 /// [`blinks`]), a pad, the title (`text`, bold
 /// for any state and for the client's), a flag (⚙ workflow, ◎ cua), and on
 /// the right the state's glyph and word bold in its colour (nothing when
-/// idle), the age beside it; with `two`, the harness mark under the
+/// idle; `󰀠 back` in peach, with the age since it woke, for an idle one back
+/// from a snooze), the age beside it; with `two`, the harness mark under the
 /// key-cap ([`mark_lead`]) and a second line under the title ([`says`]: `overlay2`, `sub` when it asks or failed, what it does now
 /// after a blue `›`, your last prompt after a faint `> `, else a faint
 /// placeholder) with the age at its end, so every agent row is the same
@@ -2918,7 +3019,7 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     let word = state_word(a, cx);
     let mine = own(a, cx);
     // (Its edge from 26 columns, like second lines: narrower, the title.)
-    let marked = mine && cx.seconds();
+    let edged = mine && cx.seconds();
     let busy = word.as_ref().filter(|x| !x.idle()).map(|x| x.hue);
     let bg = agent_bg(a, k, mine, busy == Some(cat_hue(Cat::Done)));
     let rail = if a.selected {
@@ -2930,7 +3031,9 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     } else {
         seg(" ", "text")
     };
-    let age = Some(age_of(a, cx)).filter(|g| cx.ages() && !g.is_empty() && word.is_some());
+    // (Back from a snooze, the age is since it woke: [`back_age`].)
+    let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);
+    let age = Some(if back { back_age(a, cx) } else { age_of(a, cx) }).filter(|g| cx.ages() && !g.is_empty() && word.is_some());
     // Dim text on a tile needs the surface's dim; the own card's lift
     // needs `sub` (overlay2 is about 3:1 there).
     let dimc = if mine { MINE_DIM } else { dim(true) };
@@ -3007,7 +3110,7 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
         r.push(seg(" ", "text"));
         r
     };
-    let fixed = |r: &[Seg], chip: usize| lead + flag.as_ref().map_or(0, |f| dwidth(&f.text)) + chip + width(r) + 1 + usize::from(marked);
+    let fixed = |r: &[Seg], chip: usize| lead + flag.as_ref().map_or(0, |f| dwidth(&f.text)) + chip + width(r) + 1 + usize::from(edged);
     let full = short_title(a);
     // The richest chip, then the richest extras, that leave the title its
     // whole or DOING_MIN cells. (Never wider than the tile; an empty title
@@ -3062,7 +3165,7 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     // The client's own card: a full lavender cell down its right edge
     // (both rows), where no state rail ever is.
     let edge = |mut r: Vec<Seg>| {
-        if marked {
+        if edged {
             // (After the right side's own pad: the word never touches it.)
             r.push(seg(MINE, MINE_HUE));
         }
@@ -3083,7 +3186,7 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
         // that allow one ([`KidForm::Strip`]).
         let mut rows = vec![first];
         if cx.kids == KidForm::Strip && expanded(a, cx) {
-            rows.push(kid_strip(a, cx, bg, rail, marked, dimc));
+            rows.push(kid_strip(a, cx, bg, rail, edged, dimc));
         }
         return sel(rows);
     };
@@ -3189,8 +3292,8 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     let mut rows = vec![first, second];
     if expanded(a, cx) {
         match cx.kids {
-            KidForm::Rows => rows.extend(a.family().into_iter().map(|k| kid_row(k, cx, bg, space, rail.clone(), marked, dimc))),
-            KidForm::Strip => rows.push(kid_strip(a, cx, bg, rail, marked, dimc)),
+            KidForm::Rows => rows.extend(a.family().into_iter().map(|k| kid_row(k, cx, bg, space, rail.clone(), edged, dimc))),
+            KidForm::Strip => rows.push(kid_strip(a, cx, bg, rail, edged, dimc)),
             KidForm::Fold => {}
         }
     }
@@ -3288,7 +3391,7 @@ fn kid_cap(k: &Agent, cx: Cx, space: Ink, bg: Ink) -> Seg {
 /// ([`kid_state`]) and age. A click goes to the child's pane
 /// ([`Target::Go`]); the row covers nothing (the card's first row stands
 /// for its children).
-fn kid_row(k: &Agent, cx: Cx, bg: Ink, space: Ink, rail: Seg, marked: bool, dimc: Hue) -> Row {
+fn kid_row(k: &Agent, cx: Cx, bg: Ink, space: Ink, rail: Seg, edged: bool, dimc: Hue) -> Row {
     let (state, bright, aged) = kid_state(k, cx, dimc);
     let mut left = vec![rail, seg(" ", "text")];
     if cx.b.on {
@@ -3304,7 +3407,7 @@ fn kid_row(k: &Agent, cx: Cx, bg: Ink, space: Ink, rail: Seg, marked: bool, dimc
         right.push(seg(format!(" {ag}"), dimc));
     }
     right.push(seg(" ", "text"));
-    if marked {
+    if edged {
         right.push(seg(MINE, MINE_HUE));
     }
     let room = inner(cx.w).saturating_sub(width(&left) + width(&right));
@@ -3322,7 +3425,7 @@ fn kid_row(k: &Agent, cx: Cx, bg: Ink, space: Ink, rail: Seg, marked: bool, dimc
 /// ([`kid_state`]: `✻ ⠋  ⬢ ✓  ✻ ◉ perm`), as many as fit and `+N` for the
 /// rest. A click on a pill goes to that child; anywhere else to the parent.
 /// Covers nothing (the card's first row stands for the family).
-fn kid_strip(a: &Agent, cx: Cx, bg: Ink, rail: Seg, marked: bool, dimc: Hue) -> Row {
+fn kid_strip(a: &Agent, cx: Cx, bg: Ink, rail: Seg, edged: bool, dimc: Hue) -> Row {
     let kids = a.family();
     let m = margin(cx.w);
     let mut left = vec![rail, seg(" ", "text")];
@@ -3331,7 +3434,7 @@ fn kid_strip(a: &Agent, cx: Cx, bg: Ink, rail: Seg, marked: bool, dimc: Hue) -> 
     let head = (head_x, m + width(&left));
     left.push(seg(" ", "text"));
     let mut right = vec![seg(" ", "text")];
-    if marked {
+    if edged {
         right.push(seg(MINE, MINE_HUE));
     }
     let room = inner(cx.w).saturating_sub(width(&left) + width(&right));
@@ -3427,6 +3530,22 @@ fn surface_counts(c: &Counts, dimc: Hue) -> Vec<Seg> {
     count_segs(c).into_iter().map(|s| if s.fg == Ink::Pal("overlay") { Seg { fg: Ink::Pal(dimc), ..s } } else { s }).collect()
 }
 
+/// A space's counts as its header and its dock row say them
+/// ([`surface_counts`]), then, when any of its windows came back from a
+/// snooze ([`Space::back`]: agents and shells), how many: `󰀠N` in peach
+/// ([`BACK_HUE`]) after the state counts (`◐1 ○2 󰀠1`). Those agents are
+/// still counted by their state too: the mark is not a state.
+fn space_counts(sp: &Space, dimc: Hue) -> Vec<Seg> {
+    let mut v = surface_counts(&sp.counts, dimc);
+    if sp.back > 0 {
+        if !v.is_empty() {
+            v.push(seg(" ", "text"));
+        }
+        v.push(seg(format!("{BACK_GLYPH}{}", sp.back), BACK_HUE));
+    }
+    v
+}
+
 /// A space's ⌘N number as its chip says it (` 2 `; blank past 9 or unset).
 fn space_num(sp: &Space) -> String {
     sp.index.filter(|n| (1..=9).contains(n)).map_or(" ".to_string(), |n| n.to_string())
@@ -3463,7 +3582,8 @@ fn name_ink(ink: Ink) -> Ink {
 /// A space's header in the agents section (herdr's statusline module): on
 /// the canvas, ` N ` solid in the space's colour (dark ink, the one fill of
 /// the group), the name bold in that colour, its branch dim when there is
-/// room, its counts on the right, where a card's end. The client's space
+/// room, its counts on the right, where a card's end ([`space_counts`]: the
+/// windows back from a snooze, `󰀠N`, after them). The client's space
 /// is a BAND ([`band`]: its colour washed over the card's columns) with a
 /// `▌` in its colour at the very edge, the branch and idle count lifted to
 /// `sub`, so "where am I" reads at a glance and the band never melts into
@@ -3494,7 +3614,7 @@ fn group_header(sp: &Space, cx: Cx, collapsed: bool) -> Row {
     if let Some(age) = &stale {
         right.push(seg(age.clone(), "overlay"));
     }
-    let counts = if spin.is_none() { surface_counts(&sp.counts, dimc) } else { Vec::new() };
+    let counts = if spin.is_none() { space_counts(sp, dimc) } else { Vec::new() };
     let counts_w = width(&counts);
     if !right.is_empty() && !counts.is_empty() {
         right.push(seg(" ", "text"));
@@ -3737,13 +3857,18 @@ fn all_idle(sp: &Space) -> bool {
 /// else an idle window's `@agent_since`; a window with neither makes it
 /// fresh). Never the client's space (⌘N or a header
 /// click lands there, so it is open on arrival and folds again once he
-/// leaves), never a pending space, never with `@space_fold_hours` 0.
+/// leaves), never a pending space, never with `@space_fold_hours` 0, never
+/// one listing a window back from a snooze ([`listed_back`]: an agent or a
+/// shell; it came back to be seen. A pinned one shows in PINNED, which
+/// folds nothing).
 fn dormant_eligible(sp: &Space, cx: Cx) -> bool {
     cx.fold_after > 0
         && sp.pending.is_none()
         && !sp.is_current
         && all_idle(sp)
         && unprompted(sp.thread_at, cx).is_some_and(|q| q >= cx.fold_after)
+        // (A window back from a snooze wants to be seen: [`listed_back`].)
+        && listed_back(sp, cx) == 0
         // (An agent with UNSAVED WORK keeps its card: [`aged`].)
         && !sp.agents.iter().any(|a| a.stale(cx.now, cx.stale_after) == Some(Stale::Unsaved))
 }
@@ -3755,13 +3880,14 @@ fn dormant(sp: &Space, cx: Cx) -> bool {
 }
 
 /// A space Mack has not prompted for [`STALE_SPACE`] or more, with nothing
-/// live in it (no agent working, asking, failed or done): its age (`3d`),
+/// live in it (no agent working, asking, failed or done, no window back
+/// from a snooze): its age (`3d`),
 /// for a dimmed header. A hint only, nothing is done to it. Never a pending
 /// space, never a fresh one, never with `@space_fold_hours` 0 (that turns
 /// the whole recency fold off, this nudge with it).
 fn stale_space(sp: &Space, cx: Cx) -> Option<String> {
     let live = [Cat::Working, Cat::NeedsInput, Cat::Failed, Cat::Done].iter().any(|&c| sp.counts.get(c) > 0);
-    if cx.fold_after <= 0 || sp.pending.is_some() || live || sp.agents.iter().any(|a| a.attention || a.in_flight) {
+    if cx.fold_after <= 0 || sp.pending.is_some() || live || listed_back(sp, cx) > 0 || sp.agents.iter().any(|a| a.attention || a.in_flight) {
         return None;
     }
     unprompted(sp.thread_at, cx).filter(|&q| q >= STALE_SPACE).map(|_| crate::text::ago(sp.thread_at, cx.now))
@@ -3774,7 +3900,8 @@ fn stale_space(sp: &Space, cx: Cx) -> Option<String> {
 /// the client's window, a prompt just answered, a turn just done, nor one
 /// with work out, nor one the stale sweep says has UNSAVED WORK
 /// ([`Agent::stale`]: its card's `unsaved work` hint is a risk worth
-/// seeing; a `close?` one goes to one line, the softer close).
+/// seeing; a `close?` one goes to one line, the softer close), nor one back
+/// from a snooze ([`marked`]: its `󰀠 back` card).
 fn aged(a: &Agent, cx: Cx) -> bool {
     let old = |t: Option<i64>| unprompted(t, cx).is_some_and(|q| q >= cx.fold_after);
     cx.fold_after > 0
@@ -3783,6 +3910,7 @@ fn aged(a: &Agent, cx: Cx) -> bool {
         && !a.answered
         && !a.in_flight
         && !recent_done(a, cx.now)
+        && !marked(a)
         && old(a.since)
         && old(a.prompted_at())
         && a.stale(cx.now, cx.stale_after) != Some(Stale::Unsaved)
@@ -3791,10 +3919,12 @@ fn aged(a: &Agent, cx: Cx) -> bool {
 /// With `fold` (the ladder's idle-folding steps, row pressure), a space's
 /// idle agents go into its one idle line ([`fold_row`]), when there are 2+
 /// of them (never the client's window, never one whose prompt was just
-/// answered: it is still Active) → (shown in place, folded). Without, none
-/// (an agent out of mind is its own one-line row: [`aged_row`]).
+/// answered: it is still Active, never one back from a snooze: [`marked`])
+/// → (shown in place, folded). Without, none (an agent out of mind is its
+/// own one-line row: [`aged_row`]).
 fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a Agent>) {
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !a.answered && !recent_done(a, cx.now);
+    let foldable =
+        |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !a.answered && !recent_done(a, cx.now) && !marked(a);
     let (idle, shown): (Vec<&Agent>, Vec<&Agent>) = sp.agents.iter().partition(|a| foldable(a));
     if idle.len() >= 2 {
         (shown, idle)
@@ -3859,7 +3989,8 @@ fn partial_rows(sp: &Space, cx: Cx, room: usize) -> Vec<Row> {
 
 /// Which agents a collapsed space keeps first, when its rows run short:
 /// attention, then in flight, then the client's window, then any with a
-/// message; ties in list order.
+/// message (a turn just done among them), then one back from a snooze
+/// (WEAK attention, a tier under done: [`marked`]); ties in list order.
 fn promotion_rank(a: &Agent, now: f64) -> u8 {
     if a.attention {
         0
@@ -3869,8 +4000,10 @@ fn promotion_rank(a: &Agent, now: f64) -> u8 {
         2
     } else if message(a, now).is_some() {
         3
-    } else {
+    } else if marked(a) {
         4
+    } else {
+        5
     }
 }
 
@@ -4229,14 +4362,16 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
         return pins_cut(view, cx, &counted, &header, budget);
     }
     // Collapse whole spaces: fewest attention agents first, then the client's
-    // space last, then fewest in flight, then from the end of the list. (A
-    // dormant space is collapsed already.)
+    // space last, then fewest in flight, then fewest windows back from a
+    // snooze (weak attention: [`listed_back`], the pins aside), then from the
+    // end of the list: [`promotion_rank`]'s tiers. (A dormant space is
+    // collapsed already.)
     let mut order: Vec<usize> = (0..groups.len()).filter(|&i| !collapsed[i]).collect();
     order.sort_by_key(|&i| {
         let g = groups[i];
         let attn = g.agents.iter().filter(|a| a.attention).count();
         let busy = g.agents.iter().filter(|a| a.in_flight).count();
-        (attn, g.is_current, busy, Reverse(i))
+        (attn, g.is_current, busy, listed_back(g, cx), Reverse(i))
     });
     for &i in &order {
         collapsed[i] = true;
@@ -4557,13 +4692,13 @@ const HERE_CHIP: u8 = 30;
 /// prefix is armed), then ` name ` on `surface0` (`sub`; dim when it holds
 /// no agent); the client's name bold `text` on its colour washed over the
 /// dock ([`HERE_CHIP`]); an attention agent's glyph inside the name, bold
-/// in its colour. A click switches the client to it.
+/// in its colour, else, with a window back from a snooze, the peach alarm. A click switches the client to it.
 fn space_pill(sp: &Space, prefix: bool) -> Item {
     let here = sp.is_current;
     let ink = if here { chip_colour(sp, prefix) } else { space_colour(sp) };
     let name_bg = if here { over(space_colour(sp), HERE_CHIP, Ink::Pal(PANEL)) } else { Ink::Pal("surface0") };
     let name = clip(&sanitize(&sp.name), 12);
-    let quiet = sp.counts.total() == 0;
+    let quiet = sp.counts.total() == 0 && sp.back == 0;
     let mut segs = match sp.index.filter(|n| (1..=9).contains(n)) {
         Some(n) => vec![block(format!(" {n} "), ink_on(ink), ink)],
         // The client's still says it is the client's (and armed) by a swatch.
@@ -4580,6 +4715,9 @@ fn space_pill(sp: &Space, prefix: bool) -> Item {
     });
     if let Some((g, hue)) = alert_of(sp) {
         segs.push(block(format!(" {g}"), hue, name_bg));
+    } else if sp.back > 0 {
+        // (Weak attention: only where no agent asks.)
+        segs.push(block(format!(" {BACK_GLYPH}"), BACK_HUE, name_bg));
     }
     segs.push(on(" ", "text", name_bg));
     item(segs, Some(space_target(sp)))
@@ -4636,7 +4774,8 @@ fn spaces_listed(view: &ViewModel, w: usize) -> usize {
 /// One space as a row of the dock, the status line's modules stood on
 /// end: ` N ` solid in the space's colour (dark bold digit), its name
 /// (`sub`, dim with no agent), its branch dim when there is room, its
-/// agents' counts on the right (the AGENTS headers' glyphs). The client's
+/// agents' counts on the right (the AGENTS headers' glyphs, and `󰀠N` for
+/// its windows back from a snooze: [`space_counts`]). The client's
 /// space is its BAND ([`band`]), a `▌` in its colour at the panel's edge,
 /// the name bold `text`, its chip red while the prefix is armed. A click
 /// switches to it.
@@ -4645,14 +4784,14 @@ fn space_row(sp: &Space, w: usize, prefix: bool) -> Row {
     let ink = space_colour(sp);
     let chip = if here { chip_colour(sp, prefix) } else { ink };
     let dimc = if here { "sub" } else { dim(true) };
-    let mut right = surface_counts(&sp.counts, dimc);
+    let mut right = space_counts(sp, dimc);
     if !right.is_empty() {
         // (A cell between a name cut short and its counts.)
         right.insert(0, seg(" ", "text"));
     }
     right.push(seg(" ", "text"));
     let name = sanitize(&sp.name);
-    let quiet = sp.counts.total() == 0;
+    let quiet = sp.counts.total() == 0 && sp.back == 0;
     let mut left = vec![
         if here { seg(RAIL_HEAVY, ink) } else { seg(" ", "text") },
         block(format!(" {} ", space_num(sp)), ink_on(chip), chip),

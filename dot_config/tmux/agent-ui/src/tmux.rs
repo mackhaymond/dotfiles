@@ -260,15 +260,19 @@ impl Tmux {
 /// (`@agent_spawn_task`, the one-line task title a kid row shows),
 /// `spawn_result` (`@agent_spawn_result`, `ready` / `read`: its ✓ green or
 /// dim) and `kid_orphan` (`@agent_kid_orphan`, the old parent's label on an
-/// ex-child: its `↳ (parent gone)` tag).
-pub const FIELDS: [&str; 56] = [
+/// ex-child: its `↳ (parent gone)` tag). Last, `snooze_back`
+/// (`@snooze_back`: the epoch a SNOOZED tab woke and came back by itself,
+/// set by snooze.sh's wake paths on agent and shell windows alike, unset by
+/// tmux's hooks once Mack lands on the window: the sidebar's peach `󰀠 back`
+/// mark, [`crate::view::Agent::back`]).
+pub const FIELDS: [&str; 57] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
     "space_hidden", "space_color", "stash_sel", "pane_flags", "rollout", "paused", "pinned", "session_id",
     "pin_key", "pending_space", "pending_request", "pending_color", "ask_bg", "limit", "limit_lifted",
     "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "kids", "kids_ask",
-    "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan",
+    "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -290,7 +294,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 56] = [
+pub const FORMATS: [&str; 57] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -302,6 +306,7 @@ pub const FORMATS: [&str; 56] = [
     "#{@agent_limit}", "#{@agent_limit_lifted}", "#{@agent_harness}", "#{@thread_at}", "#{@stash_frozen}",
     "#{@stash_cold}", "#{@stash_wake}", "#{@agent_child}", "#{@agent_kids}", "#{@agent_kids_ask}",
     "#{@agent_parent}", "#{@agent_spawn_id}", "#{@agent_spawn_task}", "#{@agent_spawn_result}", "#{@agent_kid_orphan}",
+    "#{@snooze_back}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -448,7 +453,7 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 56, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 57, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
@@ -807,6 +812,10 @@ pub struct Window {
     /// `@agent_kid_orphan`, trimmed: the old parent's letter (else its window
     /// id) on an ex-child whose parent's agent is gone. "" = none.
     pub kid_orphan: String,
+    /// `@snooze_back`: when a SNOOZED tab woke and came back by itself
+    /// (epoch seconds; None unless a positive integer, trimmed: unset, junk,
+    /// `0`). tmux's hooks unset it once Mack lands on the window.
+    pub snooze_back: Option<i64>,
 }
 
 /// A window id as tmux prints it: `@` and digits.
@@ -915,6 +924,7 @@ impl Window {
             spawn_task: p[53].into(),
             spawn_result: p[54].trim().into(),
             kid_orphan: p[55].trim().into(),
+            snooze_back: num(p[56].trim()).filter(|&t| t > 0),
             label: label.into(),
             session,
         })
@@ -1287,7 +1297,8 @@ pub(crate) mod tests {
         assert_eq!((w.session.as_str(), w.label.as_str()), ("日本", "🫠 x\tz"));
     }
 
-    /// A row from an older format (53 fields, before `spawn_task`,
+    /// A row from an older format (56 fields, before `snooze_back`; 53,
+    /// before `spawn_task`,
     /// `spawn_result` and `kid_orphan`; 51, before `parent` and `spawn_id`;
     /// 48, before the kids' options; 47,
     /// before `stash_wake`; 45, before `stash_frozen` and `stash_cold`; 44,
@@ -1297,21 +1308,21 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 56);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57] {
+        assert_eq!(FIELDS.len(), 57);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 56].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 57].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
-    /// `@stash_wake` rides after the stash's other options (no extra tmux
-    /// call), guarded; digits only (trimmed), else None.
+    /// `@stash_wake` rides after the stash's other options and before the
+    /// kids' (no extra tmux call), guarded; digits only (trimmed), else None.
     #[test]
-    fn stash_wake_field_is_last() {
+    fn stash_wake_field() {
         assert_eq!((FIELDS[47], FORMATS[47]), ("stash_wake", "#{@stash_wake}"));
         assert!(fmt().contains(&format!("\x1f{}\x1f", guarded("#{@stash_wake}"))));
-        assert!(fmt().ends_with(&format!("\x1f{}", guarded("#{@agent_kid_orphan}"))));
+        assert!(fmt().contains(&format!("\x1f{}\x1f", guarded("#{@agent_kid_orphan}"))));
         let at = |v: &str| Window::parse(&row("stash", 1, "@1", &[("stash_wake", v)])).unwrap().stash_wake;
         assert_eq!(at(" 1792400000 "), Some(1_792_400_000));
         assert_eq!((at(""), at("soon"), at("-5")), (None, None, None));
@@ -1343,6 +1354,25 @@ pub(crate) mod tests {
         let at = |v: &str| Window::parse(&row("main", 1, "@1", &[("state", "idle"), ("thread_at", v)])).unwrap().thread_at;
         assert_eq!(at(" 1792400000 "), Some(1_792_400_000));
         assert_eq!((at(""), at("soon"), at("-5")), (None, None, None));
+    }
+
+    /// `@snooze_back` rides LAST, after the kids' options (no extra tmux
+    /// call), guarded like the other user options; a positive integer
+    /// (trimmed), else None: unset, junk, a sign, `0` (the sidebar draws no
+    /// mark).
+    #[test]
+    fn snooze_back_field() {
+        assert_eq!((FIELDS[56], FORMATS[56]), ("snooze_back", "#{@snooze_back}"));
+        assert!(fmt().ends_with(&format!("\x1f{}", guarded("#{@snooze_back}"))));
+        let at = |v: &str| Window::parse(&row("main", 1, "@1", &[("snooze_back", v)])).unwrap().snooze_back;
+        assert_eq!(at(" 1792400000 "), Some(1_792_400_000));
+        assert_eq!(at("1"), Some(1));
+        for junk in ["", "0", "00", "-5", "+5", "soon", "1.5", "17924 00000", "99999999999999999999"] {
+            assert_eq!(at(junk), None, "{junk:?}");
+        }
+        // On a shell (no agent state) as on an agent.
+        let w = Window::parse(&row("main", 2, "@2", &[("state", ""), ("snooze_back", "1792400000")])).unwrap();
+        assert_eq!((w.state.as_str(), w.snooze_back), ("", Some(1_792_400_000)));
     }
 
     /// `@space_fold_hours` rides the client row's status tail (field 36;
@@ -1406,7 +1436,7 @@ pub(crate) mod tests {
         assert_eq!(w.harness, "");
     }
 
-    /// The format's last eight fields: the kids' options, then the raw link
+    /// The format's eight fields before `@snooze_back` (the last): the kids' options, then the raw link
     /// and agent-spawn's id (the letter filter's), then the kid rows' task,
     /// result and orphan tag, guarded.
     fn kids_tail() -> String {
@@ -1423,8 +1453,8 @@ pub(crate) mod tests {
     #[test]
     fn kids_fields() {
         use crate::model::{Kids, KidsAsk};
-        assert_eq!(&FIELDS[48..], ["child", "kids", "kids_ask", "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan"]);
-        assert_eq!(&FORMATS[48..], ["#{@agent_child}", "#{@agent_kids}", "#{@agent_kids_ask}", "#{@agent_parent}",
+        assert_eq!(&FIELDS[48..56], ["child", "kids", "kids_ask", "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan"]);
+        assert_eq!(&FORMATS[48..56], ["#{@agent_child}", "#{@agent_kids}", "#{@agent_kids_ask}", "#{@agent_parent}",
             "#{@agent_spawn_id}", "#{@agent_spawn_task}", "#{@agent_spawn_result}", "#{@agent_kid_orphan}"]);
         let kid = Window::parse(&row("main", 2, "@2", &[("spawn_task", "Parser rewrite"), ("spawn_result", " ready "),
             ("kid_orphan", " a ")])).unwrap();
@@ -1433,7 +1463,7 @@ pub(crate) mod tests {
         assert_eq!((none.spawn_task.as_str(), none.spawn_result.as_str(), none.kid_orphan.as_str()), ("", "", ""));
         let link = Window::parse(&row("main", 1, "@1", &[("parent", " @7 "), ("spawn_id", "s-ab1")])).unwrap();
         assert_eq!((link.raw_parent.as_str(), link.spawn_id.as_str(), link.child.as_str()), ("@7", "s-ab1", ""));
-        assert!(fmt().ends_with(&format!("\x1f{}", kids_tail())));
+        assert!(fmt().ends_with(&format!("\x1f{}\x1f{}", kids_tail(), guarded("#{@snooze_back}"))));
         let w = |set: &[(&str, &str)]| Window::parse(&row("main", 1, "@1", set)).unwrap();
         assert_eq!(w(&[("child", " @7 ")]).child, "@7");
         for junk in ["", "7", "@", "@x", "@1", "%3", "@7 @8"] {
@@ -1486,10 +1516,10 @@ pub(crate) mod tests {
         assert_eq!(lim(" 0 model 5 ", " 9 "),
             Some(Limit { resets_at: 0, garbled: false, kind: "model".into(), since: Some(5), lifted: Some(9) }));
         assert_eq!(lim("soon", "yes"), Some(Limit { resets_at: 0, garbled: true, kind: "".into(), since: None, lifted: Some(0) }));
-        assert!(fmt().ends_with(&format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{KIDS_TAIL}", guarded("#{@agent_limit}"),
+        assert!(fmt().ends_with(&format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{KIDS_TAIL}\x1f{BACK}", guarded("#{@agent_limit}"),
             guarded("#{@agent_limit_lifted}"), guarded("#{@agent_harness}"), guarded("#{@thread_at}"),
             guarded("#{@stash_frozen}"), guarded("#{@stash_cold}"), guarded("#{@stash_wake}"),
-            KIDS_TAIL = kids_tail())));
+            KIDS_TAIL = kids_tail(), BACK = guarded("#{@snooze_back}"))));
     }
 
     /// A pending space's options: only a window of the `pending` session
@@ -1559,11 +1589,11 @@ pub(crate) mod tests {
             guarded("#{@agent_paused}"), guarded("#{@agent_pinned}"), guarded("#{@agent_session_id}"), guarded("#{@pin_key}"))));
         // Then a pending space's options, the raised ask's flag, the limit
         // and the harness, then Mack's last prompt, then the stash's freeze
-        // and wake, then the kids' options.
-        assert!(fmt().ends_with(&format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}", guarded("#{@pending_space}"),
+        // and wake, then the kids' options, then the snooze's wake mark.
+        assert!(fmt().ends_with(&format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}", guarded("#{@pending_space}"),
             guarded("#{@pending_request}"), guarded("#{@pending_color}"), guarded("#{@agent_ask_bg}"), guarded("#{@agent_limit}"),
             guarded("#{@agent_limit_lifted}"), guarded("#{@agent_harness}"), guarded("#{@thread_at}"), guarded("#{@stash_frozen}"),
-            guarded("#{@stash_cold}"), guarded("#{@stash_wake}"), kids_tail())));
+            guarded("#{@stash_cold}"), guarded("#{@stash_wake}"), kids_tail(), guarded("#{@snooze_back}"))));
         let s = Snapshot::parse(&row("main", 1, "@1", &[("rollout", "/x/rollout-1.jsonl")]));
         assert_eq!(s.windows[0].rollout, "/x/rollout-1.jsonl");
         let s = Snapshot::parse(&row("main", 1, "@1", &[("space_color", " #f9e2af "), ("stash_sel", "1")]));

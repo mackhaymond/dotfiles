@@ -345,6 +345,16 @@ pub struct Agent {
     /// root in another space: [`ViewModel::kids_split`]): its `↳ a · work`
     /// tag (the root's letter and space). None otherwise.
     pub away: Option<String>,
+    /// `@snooze_back`: a SNOOZED tab that woke and came back by itself, at
+    /// this epoch (seconds), and Mack has not landed on it since (tmux's
+    /// hooks unset it then). Agents and shells alike. Not an ask: never
+    /// NEEDS YOU, never `attention`; the sidebar's peach `󰀠 back`, a tier
+    /// under every louder state ([`crate::sidebar::layout`] "Back from a
+    /// snooze"). None: unmarked, and ALWAYS for a CHILD (`@agent_child`;
+    /// in a built view THE verdict, [`kid_roots`]): it folds under its
+    /// root's card, which carries the mark, so a child's own is ignored
+    /// everywhere (its card, the folds, the counts).
+    pub back: Option<i64>,
 }
 
 /// What an ex-child's card says once its parent's agent is gone
@@ -511,6 +521,7 @@ impl Agent {
             result: w.spawn_result.clone(),
             orphan: text::sanitize(&w.kid_orphan),
             away: None,
+            back: w.snooze_back.filter(|_| w.child.is_empty()),
         }
     }
 
@@ -741,6 +752,12 @@ pub struct Space {
     /// `~/.local/state/agent-ui/space-open.json` by name: `sidebar::fold`):
     /// it never folds as dormant. False in a view built as is.
     pub open: bool,
+    /// How many of its windows came back from a snooze and wait to be seen
+    /// ([`Agent::back`], [`back_count`]): its agents (pinned ones included,
+    /// as the counts; never a child, never the home) and, in a space, its
+    /// shells. The header's and the dock's peach `󰀠N`; a space holding one
+    /// is never dormant.
+    pub back: usize,
 }
 
 /// One window's last prompt from Mack, as the folding reads it: its
@@ -764,6 +781,19 @@ pub fn last_prompt<'a>(ws: impl IntoIterator<Item = &'a Window>) -> Option<i64> 
         max = Some(max.map_or(t, |m: i64| m.max(t)));
     }
     max
+}
+
+/// A session's windows `ws` that came back from a snooze ([`Space::back`]):
+/// each window id once (a linked window is one), never the home; a window
+/// without an agent state only where it is a shell (`shells`: not a
+/// `@space_hidden` session, `@spaces` on). `kid`: the children, counted
+/// nowhere of their own.
+fn back_count<'a>(ws: impl IntoIterator<Item = &'a Window>, shells: bool, kid: &dyn Fn(&Window) -> bool) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    ws.into_iter()
+        .filter(|w| w.snooze_back.is_some() && !w.home && !kid(w) && (shells || !w.state.is_empty()))
+        .filter(|w| seen.insert(w.id.as_str()))
+        .count()
 }
 
 /// `@space_fold_hours` unset: 4 hours.
@@ -843,6 +873,7 @@ fn pending_space(w: &Window, a: Agent, cur_win: Option<&str>) -> Space {
         pending: Some(w.id.clone()),
         thread_at: None,
         open: false,
+        back: usize::from(w.snooze_back.is_some()),
     }
 }
 
@@ -1424,6 +1455,8 @@ impl ViewModel {
             pending: Pending::of(w).filter(|_| spaces_on),
             child_of: kids.get(&w.id).cloned(),
             depth: kid_depth(&snap.windows, &w.id, &kids),
+            // (A child is never marked: [`Agent::back`].)
+            back: w.snooze_back.filter(|_| !kid(w)),
             ..Agent::from_window(w, blink, cw, now)
         };
 
@@ -1485,6 +1518,7 @@ impl ViewModel {
                 pending: None,
                 thread_at: last_prompt(ws.iter().copied()),
                 open: false,
+                back: back_count(ws.iter().copied(), spaces_on && !ws.first().is_some_and(|w| w.space_hidden), &kid),
             });
         }
 

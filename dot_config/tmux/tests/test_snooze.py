@@ -1311,9 +1311,209 @@ class LaunchdEnvironment(Base):
         logged = notify_log.read_text() if notify_log.exists() else ""
         backs = [l.split("\t")[3] for l in logged.splitlines() if "back:" in l]
         self.assertEqual(backs, ["⏰ back: entry—label in main"], logged)
+        # It came back marked (the peach 󰀠): @snooze_back = an epoch.
+        [woke] = [w for w in after if w not in before]
+        self.assertRegex(self.t("show", "-wqv", "-t", woke, "@snooze_back"), r"^\d+$")
         self.assertFalse((self.sdir / "failures").exists())
         locales = locale_log.read_text().splitlines()
         self.assertTrue(locales and all("UTF-8" in l for l in locales), locales)
+
+
+# -- the back mark (@snooze_back) ------------------------------------------------
+# A tab a wake brought back carries @snooze_back until a client LANDS on it:
+# tmux.conf.tmpl's session-window-changed[60] / client-session-changed[60]
+# clear it, and the two catppuccin _text formats draw it. Both are pulled out
+# of tmux.conf.tmpl and sourced alone into a private `-L` server (`-f
+# /dev/null`, its own short TMUX_TMPDIR, killed in teardown) with one client
+# attached from a pty this process opens (window_active_clients needs one).
+# test_stash_snooze.py imports back_hooks_conf / attach_client for its wake.
+CONF = HERE / "tmux.conf.tmpl"
+BACK_HOOKS = ("session-window-changed[60]", "client-session-changed[60]")
+BACK_BLOCK = re.compile(r"^set-hook -g '([^']+)' \{\n(.*?)\n\}$", re.M | re.S)
+BACK = "\U000F0020"          # nf-md-alarm
+
+
+def back_hook_blocks():
+    """{hook name: body} of the brace-block hooks that clear @snooze_back."""
+    return {m.group(1): m.group(2) for m in BACK_BLOCK.finditer(CONF.read_text())
+            if "@snooze_back" in m.group(2)}
+
+
+def back_hooks_conf():
+    return "".join(f"set-hook -g '{n}' {{\n{b}\n}}\n" for n, b in back_hook_blocks().items())
+
+
+TAB_TEXT_OPTS = ("catppuccin_window_default_text", "catppuccin_window_current_text")
+
+
+def tab_text_conf():
+    """The two _text formats and the globals they read, as `set -g` lines."""
+    names = (*TAB_TEXT_OPTS, "agent_kids_tab", "agent_limit_fg", "agent_limit_glyph")
+    lines = [l for l in CONF.read_text().splitlines()
+             if any(l.startswith(f'set -g @{n} "') for n in names)]
+    assert len(lines) == len(names), lines
+    return "\n".join(lines) + "\n"
+
+
+def attach_client(tmux_argv, env, session, test):
+    """Attach one client to `session` from a pty; its name. Killed on cleanup."""
+    import pty
+    import signal
+    import threading
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe(tmux_argv[0], [*tmux_argv, "attach", "-t", session], env)
+        finally:
+            os._exit(127)
+
+    def reap():
+        try:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    test.addCleanup(reap)
+
+    def drain():
+        while True:
+            try:
+                if not os.read(fd, 65536):
+                    return
+            except OSError:
+                return
+    threading.Thread(target=drain, daemon=True).start()
+    for _ in range(100):
+        c = subprocess.run([*tmux_argv, "list-clients", "-F", "#{client_name}"], env=env,
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+        if c:
+            return c.splitlines()[0]
+        time.sleep(0.05)
+    test.fail("test client never attached")
+
+
+class BackMarkConfig(unittest.TestCase):
+    def test_two_guarded_hooks_identical_no_fork(self):
+        blocks = back_hook_blocks()
+        self.assertEqual(sorted(blocks), sorted(BACK_HOOKS))
+        self.assertEqual(len(set(blocks.values())), 1, "the two hook bodies drifted apart")
+        body = blocks[BACK_HOOKS[0]].strip()
+        self.assertNotIn("run-shell", body)
+        # Guarded (tmux redraws every client on ANY set-option): nothing is
+        # set unless the window has the mark AND a client is looking at it.
+        self.assertEqual(body, 'if -F "#{&&:#{@snooze_back},#{window_active_clients}}" { set -uw @snooze_back }')
+
+    def test_both_tab_formats_draw_it_quote_free(self):
+        for line in tab_text_conf().splitlines():
+            if not any(f"@{o} " in line for o in TAB_TEXT_OPTS):
+                continue
+            value = line.split(' "', 1)[1][:-1]
+            self.assertNotIn("'", value)
+            self.assertNotIn('"', value)
+            self.assertNotIn("{{", value)            # chezmoi would read it as a template action
+            self.assertEqual(value.count(f"]{BACK} ,"), 1, line[:60])
+
+
+@unittest.skipUnless(TMUX, "tmux not installed")
+class BackMark(unittest.TestCase):
+    def setUp(self):
+        self.sock = "snz-back-" + uuid.uuid4().hex[:12]
+        sockdir = tempfile.mkdtemp(prefix="snzb-", dir="/private/tmp")   # short: sun_path
+        self.addCleanup(shutil.rmtree, sockdir, True)
+        self.env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        self.env.update(TERM="xterm-256color", TMUX_TMPDIR=sockdir)
+        self.tmux = [TMUX, "-L", self.sock, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*self.tmux, "kill-server"], env=self.env,
+                                               capture_output=True, timeout=10))
+        # a: A1 (current), A2, A3; b: B1 (current), B2. Nobody attached yet.
+        self.t("new-session", "-d", "-s", "a", "-x", "80", "-y", "24", "sleep 600")
+        self.t("set", "-g", "exit-empty", "off")
+        self.A1 = self.t("display", "-p", "-t", "a:", "#{window_id}")
+        self.A2 = self.t("new-window", "-d", "-t", "a:", "-P", "-F", "#{window_id}", "sleep 600")
+        self.A3 = self.t("new-window", "-d", "-t", "a:", "-P", "-F", "#{window_id}", "sleep 600")
+        self.t("new-session", "-d", "-s", "b", "sleep 600")
+        self.B1 = self.t("display", "-p", "-t", "b:", "#{window_id}")
+        self.B2 = self.t("new-window", "-d", "-t", "b:", "-P", "-F", "#{window_id}", "sleep 600")
+        conf = Path(sockdir, "back.conf")
+        conf.write_text(back_hooks_conf() + tab_text_conf())
+        self.t("source-file", str(conf))
+
+    def t(self, *args):
+        r = subprocess.run([*self.tmux, *args], env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, (args, r.stderr))
+        return r.stdout.strip()
+
+    def back(self, w):
+        return self.t("show", "-wqv", "-t", w, "@snooze_back")
+
+    def mark(self, *ws):
+        for w in ws:
+            self.t("set", "-w", "-t", w, "@snooze_back", "1700000000")
+
+    @staticmethod
+    def settle():
+        time.sleep(0.3)
+
+    def test_landing_clears_it_and_a_background_wake_does_not(self):
+        client = attach_client(self.tmux, self.env, "a", self)
+        self.mark(self.A2, self.B2)
+        # A wake: a new window at the end of a's bar with -d, marked, while
+        # the client looks at A1; then a hook fires in a for another window.
+        woke = self.t("new-window", "-d", "-t", "a:", "-P", "-F", "#{window_id}", "sleep 600")
+        self.mark(woke)
+        self.t("select-window", "-t", self.A3)
+        self.settle()
+        self.assertEqual((self.back(self.A2), self.back(woke)), ("1700000000", "1700000000"))
+        # A window change in a session nobody looks at clears nothing.
+        self.t("select-window", "-t", self.B2)
+        self.settle()
+        self.assertEqual(self.back(self.B2), "1700000000")
+        # Landing on it (session-window-changed): cleared, that window only.
+        self.t("select-window", "-t", self.A2)
+        self.settle()
+        self.assertEqual((self.back(self.A2), self.back(woke)), ("", "1700000000"))
+        # Arriving in a session whose current window is marked
+        # (client-session-changed): cleared.
+        self.t("switch-client", "-c", client, "-t", "b")
+        self.settle()
+        self.assertEqual(self.back(self.B2), "")
+        self.assertEqual(self.back(woke), "1700000000")
+
+    def test_unmarked_landings_set_nothing(self):
+        attach_client(self.tmux, self.env, "a", self)
+        self.t("select-window", "-t", self.A2)
+        self.settle()
+        self.assertEqual(self.t("show", "-w", "-t", self.A2), "")      # no option written at all
+
+    def text(self, w, which):
+        return self.t("display", "-p", "-t", w, f"#{{E:@catppuccin_window_{which}_text}}")
+
+    def test_the_tab_draws_a_peach_alarm_lowest_in_the_slot(self):
+        self.t("rename-window", "-t", self.A2, "srv")
+        for which in ("default", "current"):
+            with self.subTest(which):
+                for o in ("@snooze_back", "@agent_state", "@agent_cua"):
+                    self.t("set", "-wu", "-t", self.A2, o)
+                self.assertEqual(self.text(self.A2, which), "#[fg=#cdd6f4]srv")
+                self.mark(self.A2)
+                self.assertEqual(self.text(self.A2, which), f"#[fg=#fab387]{BACK} #[fg=#fab387]srv")
+                # An agent tab, idle: the same.
+                self.t("set", "-w", "-t", self.A2, "@agent_state", "idle")
+                self.assertEqual(self.text(self.A2, which), f"#[fg=#fab387]{BACK} #[fg=#fab387]srv")
+                # A hotter glyph takes the slot; the peach label still says it.
+                self.t("set", "-w", "-t", self.A2, "@agent_cua", "1")
+                out = self.text(self.A2, which)
+                self.assertNotIn(BACK, out)
+                self.assertTrue(out.endswith("#[fg=#fab387]srv"), out)
+                self.t("set", "-wu", "-t", self.A2, "@agent_cua")
+                # On a tinted body (needs-input, done): crust, like every glyph.
+                for state in ("needs-input", "done"):
+                    self.t("set", "-w", "-t", self.A2, "@agent_state", state)
+                    self.assertEqual(self.text(self.A2, which), f"#[fg=#11111b]{BACK} #[fg=#11111b]srv")
 
 
 if __name__ == "__main__":

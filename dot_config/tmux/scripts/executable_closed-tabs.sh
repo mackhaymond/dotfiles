@@ -19,8 +19,12 @@
 #   closed-tabs.sh forget <id…>                    pinned: unpin it; unpinned: delete it
 #   closed-tabs.sh snooze <epoch> <id…>            pin (if not) and set wake_at
 #   closed-tabs.sh unsnooze <id…>                  drop wake_at; it stays pinned
-#   closed-tabs.sh wake <id…>                      bring them back (snooze.sh wake-due);
-#                                                  prints "<label>\t<session>" each
+#   closed-tabs.sh wake <id…>                      bring them back (snooze.sh wake-due),
+#                                                  each window marked @snooze_back
+#                                                  (the wake epoch: the peach 󰀠
+#                                                  "back" mark; a family's root
+#                                                  only); prints
+#                                                  "<label>\t<session>" each
 #   closed-tabs.sh pinned-json                     the pinned entries, one JSON array
 #   closed-tabs.sh list                            print the history, newest first
 #   closed-tabs.sh describe <id>                   label an entry (close runs this)
@@ -2128,7 +2132,10 @@ snooze_set() {
 # wake <id…>: snoozed entries coming back by themselves (snooze.sh wake-due).
 # Each reopens as `reopen` would (resumed agent, its cwd, its name) but at the
 # END of its own session's bar, or of main when that session is gone or
-# hidden, without moving any client, and leaves the history. Quiet: prints one
+# hidden, without moving any client, and leaves the history; each window it
+# makes gets @snooze_back (the wake epoch), as stash.sh wake's do, except a
+# group's non-root members (group_ord > 0: a family is marked at its root
+# only). Quiet: prints one
 # "<label>\t<session>" line per entry that came back, for snooze.sh's toast.
 # One that cannot be recreated goes back into the history as it was (still
 # snoozed, so the next tick tries again). Status 1 when nothing came back.
@@ -2146,14 +2153,24 @@ do_wake() {
     history_filter --argjson ids "$(ids_json $ids)" 'select(.id as $i | $ids | index($i) | not)'
     lock_release
 
-    local rec out n=0 label desc tool sess widx cwd
+    local rec out n=0 kid label desc tool sess widx cwd
     while IFS= read -r rec; do
         [ -n "$rec" ] || continue
         if out=$(reopen_one "$rec" "" "" wake) && [ -n "$out" ]; then
             n=$((n + 1))
             rm -f "$PREVIEWS/$(jq -r '.id' <<<"$rec").ansi"
-            IFS=$'\x1f' read -r label desc tool sess widx cwd < <(jq -r \
-                '[.label, (.desc // ""), .tool, .session, .index, .cwd] | map(tostring | gsub("[\t\n\u001f]"; " ")) | join("\u001f")' <<<"$rec")
+            # kid: a group member that is not its root (FAMILIES: group_ord 0
+            # is the root). Decided by the record: a reopened child is a plain
+            # new window, with no @agent_child to tell it by.
+            IFS=$'\x1f' read -r kid label desc tool sess widx cwd < <(jq -r \
+                '[(if (.group // "") != "" and ((.group_ord // 0) | tostring) != "0" then "1" else "" end),
+                  .label, (.desc // ""), .tool, .session, .index, .cwd] | map(tostring | gsub("[\t\n\u001f]"; " ")) | join("\u001f")' <<<"$rec")
+            # Back by itself, so marked: @snooze_back = when it woke (the
+            # peach 󰀠 "back, not urgent"; never NEEDS YOU), until a client
+            # lands on it (tmux.conf's [60] hooks). A hand reopen never sets
+            # it. A family wakes under one alarm: only its root is marked
+            # (nobody lands on a subagent, so its mark would never clear).
+            [ -n "$kid" ] || tmux set-option -w -t "${out%%"$US"*}" @snooze_back "$(date +%s)" 2>/dev/null
             pick_title "$label" "$desc" "$tool" "$sess" "$widx" "$cwd"
             printf '%s\t%s\n' "${REPLY%%$'\x1f'*}" "${out#*"$US"}"
             log "wake $(jq -r '"\(.id) \(.session) cwd=\(.cwd) tool=\(.tool)"' <<<"$rec") → ${out#*"$US"}"

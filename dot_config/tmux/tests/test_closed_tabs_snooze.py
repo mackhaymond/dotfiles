@@ -270,6 +270,46 @@ class SnoozeOnAServer(ServerBase):
         r = self.run_script("wake", "home", rc=1)
         self.assertEqual(r.stdout, "")
 
+    def back(self, win):
+        return self.t("show", "-wqv", "-t", win, "@snooze_back")
+
+    def test_a_wake_marks_the_window_back_and_a_hand_reopen_does_not(self):
+        now = int(time.time())
+        self.t("new-session", "-d", "-s", "proj", "sleep 600")
+        self.write(entry("w", now - 50, session="proj", tmux_session="", cwd=self.tmp, label="woke",
+                         pinned=True, stashed_ts=now - 50, wake_at=now - 5),
+                   entry("h", now - 40, session="proj", tmux_session="", cwd=self.tmp, label="by hand",
+                         pinned=True, stashed_ts=now - 40, wake_at=now + 3600))
+        before = int(time.time())
+        self.run_script("wake", "w")
+        woke = self.windows("proj")[-1].split()[0]
+        self.assertRegex(self.back(woke), r"^\d+$")
+        self.assertGreaterEqual(int(self.back(woke)), before)
+        ids = {w.split()[0] for w in self.windows("proj")}
+        self.run_script("reopen", "proj", "", "h")
+        [hand] = {w.split()[0] for w in self.windows("proj")} - ids
+        self.assertEqual(self.back(hand), "")
+        self.assertRegex(self.back(woke), r"^\d+$")
+
+    def test_a_family_wake_marks_only_its_root(self):
+        # One group under one alarm: group_ord 0 is the root and the only one
+        # marked; the record decides (a reopened child is a plain window).
+        now = int(time.time())
+        self.t("new-session", "-d", "-s", "proj", "sleep 600")
+        fam = dict(session="proj", tmux_session="", cwd=self.tmp, pinned=True, stashed_ts=now - 50,
+                   wake_at=now - 5, group="g-1")
+        self.write(entry("root", now - 50, label="parent", group_ord=0, **fam),
+                   entry("kid", now - 49, label="child", group_ord=1, **fam),
+                   entry("solo", now - 48, session="proj", tmux_session="", cwd=self.tmp, label="solo",
+                         pinned=True, stashed_ts=now - 48, wake_at=now - 1))
+        ids = {w.split()[0] for w in self.windows("proj")}
+        r = self.run_script("wake", "root", "kid", "solo")
+        self.assertEqual([l.split("\t")[0] for l in r.stdout.splitlines()], ["parent", "child", "solo"])
+        # Each lands at the end, in that order.
+        new = [w.split()[0] for w in self.windows("proj") if w.split()[0] not in ids]
+        self.assertEqual(len(new), 3)
+        self.assertEqual([bool(self.back(w)) for w in new], [True, False, True])
+
     # -- reopened by hand before the alarm -------------------------------------
     def fake_space_sh(self):
         """SPACE_SH: `revive` makes the session (or fails / makes a hidden

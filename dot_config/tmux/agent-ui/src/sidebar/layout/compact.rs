@@ -16,7 +16,8 @@
 //! + letter, in a 3-cell CAP column), the TITLE (every other cell), and the
 //! STATE, which is COLOUR, never text: an active card's rows sit on a tint
 //! of its state's colour ([`cat_hue`]: working blue, asking yellow, failed
-//! red, done green, paused violet) under a solid cap; an IDLE agent is its
+//! red, done green, paused violet; and an idle tab back from a snooze peach,
+//! [`BACK_HUE`], the quietest of them) under a solid cap; an IDLE agent is its
 //! bare letter, quiet, so the eye lands on colour only where an agent is
 //! busy or needs him. No wait, no age, no state glyph, no kid count.
 //! Nothing animates but a WORKING agent's cap, which BLINKS ([`working`]:
@@ -62,13 +63,20 @@
 //!   line when it fits, else two (three where two would cut it and three
 //!   do not, with room to spare) broken between words ([`wrap2`]), the cap
 //!   column blank under the letter. An ACTIVE one (working, asking, failed,
-//!   done, paused, rate-limited; NEEDS YOU's too): the cap solid in its
+//!   done, paused, rate-limited, back from a snooze; NEEDS YOU's too): the
+//!   cap solid in its
 //!   state's colour on the first row, EVERY row on that colour at one of
 //!   two strengths over the panel ([`TINTS`], alternating card by card:
 //!   [`zebra`], so two neighbours of one state read as two), the name bold
 //!   `text`. An idle one (pinned too): no fill, no tint, the letter and the
 //!   name plain in [`IDLE_INK`]. Shells and folded idle agents: bare
-//!   letters too.
+//!   letters too; a shell back from a snooze a solid peach cap.
+//! - BACK FROM A SNOOZE (`@snooze_back`, [`marked`]): the full layout's
+//!   `󰀠 back` said in this idiom, its colour: an otherwise idle card goes
+//!   active in peach (its rows on a peach tint, the cap solid, the name
+//!   bold), a shell's cap solid peach. It never folds into a `○` row, and
+//!   gives way under row pressure like any other active card, after the
+//!   idle ones. A louder state keeps its own colour.
 //! - A WORKING agent's cap BLINKS ([`working`], the full layout's phase,
 //!   [`blink_on`]): solid in the on second; in the off second the letter
 //!   alone, bold in the working hue, on the card's tint (the rail: on a
@@ -104,11 +112,11 @@
 //!   with no name cut.
 
 use super::{
-    block, bold, cat_hue, cat_word, chip_colour, dormant, fit, home_of, ink_on, italic, limit_rows, name_ink, on, over, own, pace_ink,
+    block, bold, cat_hue, cat_word, chip_colour, dormant, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
     blink_on, pause_bg, pause_hue, recent_done, scope_groups, sel_row, seg, shells_of, short_title, space_colour, space_ink, space_list,
     space_num, space_target, split_idle, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
-    TERM_BG, TOAST_BG,
+    BACK_HUE, TERM_BG, TOAST_BG,
 };
 use crate::actions::watcher_problem;
 use crate::model::{Cat, PAUSED_GLYPH};
@@ -368,7 +376,9 @@ fn hit(row: &mut Row, x0: usize, x1: usize, w: usize, t: Target) {
 }
 
 /// An agent's state as its card shows it: its colour (None: idle). The full
-/// layout's [`super::state_word`] without the glyph or the animation.
+/// layout's [`super::state_word`] without the glyph or the animation: so an
+/// idle agent back from a snooze ([`marked`]) is PEACH ([`BACK_HUE`]), the
+/// quietest active colour, and every louder state keeps its own.
 fn look(a: &Agent, now: f64) -> Option<Hue> {
     if let Some(c @ (Cat::NeedsInput | Cat::Failed)) = a.cat {
         return Some(cat_word(a, c).hue);
@@ -378,14 +388,15 @@ fn look(a: &Agent, now: f64) -> Option<Hue> {
     }
     match a.cat {
         None => None,
-        Some(Cat::Idle) if !recent_done(a, now) => None,
+        Some(Cat::Idle) if !recent_done(a, now) => marked(a).then_some(BACK_HUE),
         Some(c) => Some(cat_word(a, c).hue),
     }
 }
 
 /// How urgent a row is when rows run short (the higher, the sooner it
 /// gives way): asking, failed, working or the client's 0; any other
-/// state 1; idle 2; folded lines, shells and the quiet line 3.
+/// state 1 (back from a snooze among them: weak attention, above idle);
+/// idle 2; folded lines, shells and the quiet line 3.
 fn urgency(a: &Agent, k: K) -> u8 {
     match look(a, k.now) {
         _ if own(a, k.cx) => 0,
@@ -767,8 +778,9 @@ fn space_header(sp: &Space, k: K) -> Card {
 
 /// A shell's cap (2 cells): the bare letter, quiet ([`IDLE_INK`], no fill);
 /// the client's own solid lavender ("you are here"); ⌥W armed, inverted; in
-/// prefix v's selection solid mauve. The rail's: a 3-cell cap, a quiet tint
-/// over the shells' strip.
+/// prefix v's selection solid mauve; back from a snooze ([`marked`]) solid
+/// PEACH ([`BACK_HUE`]), an active card's look in the alarm's colour. The
+/// rail's: a 3-cell cap, a quiet tint over the shells' strip.
 fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
     let text = if k.rail { s.letter.map_or_else(|| " · ".to_string(), |l| l.cap()) } else { small_text(s) };
     if s.selected {
@@ -777,6 +789,8 @@ fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
         block(text, ARMED.0, ARMED.1)
     } else if own(s, k.cx) {
         block(text, ink_on(Ink::Pal(MINE_HUE)), MINE_HUE)
+    } else if marked(s) {
+        block(text, ink_on(Ink::Pal(BACK_HUE)), BACK_HUE)
     } else if k.rail {
         quiet_cap(text, space, Ink::Pal(TERM_BG))
     } else {
@@ -1020,7 +1034,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     };
     let (groups, quiet) = scope_groups(view, k.cx);
     let groups: Vec<&Space> = groups.into_iter().filter(|g| !g.agents.is_empty() || !shells_of(g, k.cx.shells).is_empty()).collect();
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now);
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED first (its idle ones folded like a space's).

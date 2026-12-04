@@ -351,7 +351,7 @@ set -g @catppuccin_window_current_fill "number"
 #                             yellow/red fill, ambient states leave it stock)
 #   GLYPH SLOT  (text)        the exception — a job the chip alone can't
 #                             describe: 󰒓 background workflow or subagent,
-#                             󰍽 computer use.
+#                             󰍽 computer use, 󰀠 back from a snooze.
 #                             EMPTY for idle and for an ordinary running turn.
 # There is deliberately no "an agent lives here" marker anymore (the old mauve
 # robot): an idle agent tab is a stock blue tab. Presence is still legible from
@@ -369,6 +369,8 @@ set -g @catppuccin_window_current_fill "number"
 #                   (waiting on you: approvals AND questions, since 2026-08-21)
 #   done, unvisited green  #a6e3a1  ·  notch green  #33E673   (full→subtle)
 #   workflow        teal   #94e2d5  ·  notch: (none)
+#   back (snoozed)  peach  #fab387  ·  notch: (none, by design: a mark on any
+#                   tab, not an agent state; @snooze_back, the 󰀠 below)
 # Emphasis tiers match too: the states that WANT YOU (failed/needs-input/done)
 # fill the whole tab, exactly as they burn at full strength in the glow;
 # ambient states (working/cua/idle) never touch the body, as they glow subtly.
@@ -453,7 +455,8 @@ set -g @catppuccin_window_default_color "#{?#{@stash_sel},#11111b,#{?#{@agent_ch
 set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_child},#fab387,#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#11111b,#{?#{==:#{@agent_state},done},#{?#{@agent_workflow},#fab387,#11111b},#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#fab387}}}}}"
 
 # Tab text: the glyph slot, then the summary. The slot is EXCEPTIONS ONLY —
-# priority background workflow > paused > computer use > nothing. Ordinary states
+# priority background workflow > rate limit > paused > computer use > back
+# from a snooze > nothing. Ordinary states
 # (idle, running, and every attention state) render NO glyph: the chip pulse
 # says "in flight" and the body tint says "wants you", so a robot or a ● would
 # only restate what the colors already carry, and both cost 2 cells.
@@ -481,6 +484,21 @@ set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_ch
 #                           Colour and glyph live in ONE place, the two
 #                           @agent_limit_* globals just below - the formats
 #                           read them.
+#   󰀠 (nf-md-alarm U+F0020) peach #fab387 — @snooze_back: the tab came back
+#                           by itself when its snooze alarm fired (stash.sh /
+#                           closed-tabs.sh wake), until a client lands on it
+#                           (the [60] hooks below). "Back, wants a look, not
+#                           urgent": a tier BELOW needs-input/failed/done, so
+#                           NO body tint, no pulse, nothing in NEEDS YOU, the
+#                           notch glow or prefix d; the lowest in the slot, and
+#                           on an untinted tab the LABEL goes peach too
+#                           (instead of #cdd6f4), so the mark reads even when
+#                           a hotter glyph holds the slot. On a tinted body
+#                           both go crust like every other glyph. Peach is the
+#                           alarm's colour (agent-ui's Snoozed rows); it is
+#                           also the rate-limit mark's, which never collides:
+#                           that one is an agent's paused/idle overlay with its
+#                           own glyph, and wins the slot.
 # The slot is EXCLUSIVE and the gear wins: a session both driving an app and
 # running a workflow shows only 󰒓. Deliberate, and deliberately asymmetric with
 # CuaNotch, where a workflow is an OVERLAY that composes with the state and the
@@ -532,8 +550,8 @@ set -g @agent_limit_glyph "󱎫"
 # per window). It tests no new @agent_state, so cua-notch check-invariants §65
 # has nothing new to pair.
 set -g @agent_kids_tab "#{?#{||:#{@agent_kids_sub},#{@agent_kids}},#[fg=#{?#{@stash_sel},#11111b,#{?#{@agent_child},#6c7086,#{?#{||:#{@agent_kids_ask},#{||:#{m:needs-*,#{@agent_state}},#{||:#{==:#{@agent_state},failed},#{&&:#{==:#{@agent_state},done},#{!:#{@agent_workflow}}}}}},#11111b,#6c7086}}}] ↳#{?#{@agent_kids_sub},#{s/[^0-9].*//:@agent_kids_sub},#{s/[^0-9].*//:@agent_kids}}#{?#{@agent_kids_ask},?,},}"
-set -g @catppuccin_window_default_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{@agent_workflow},#[fg=#11111b]󰒓 ,}#[fg=#11111b]#{?#{n:#{@agent_summary}},#{@agent_summary},#W},#{?#{@agent_workflow},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_blink},#94e2d5,#659a91}}]󰒓 ,#{?#{&&:#{@agent_limit},#{||:#{==:#{@agent_state},paused},#{==:#{@agent_state},idle}}},#[fg=#{?#{@stash_sel},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_state},paused},#[fg=#{?#{@stash_sel},#11111b,#7f6bff}]⏸ ,#{?#{@agent_cua},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{==:#{@agent_state},done},#11111b,#{?#{@agent_blink},#89b4fa,#5d7aaa}}}]󰍽 ,}}}}#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#cdd6f4,#{?#{==:#{@agent_state},done},#11111b,#cdd6f4}}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}}#{E:@agent_kids_tab}}"
-set -g @catppuccin_window_current_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{@agent_workflow},#[fg=#11111b]󰒓 ,}#[fg=#11111b]#{?#{n:#{@agent_summary}},#{@agent_summary},#W},#{?#{@agent_workflow},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_blink},#94e2d5,#659a91}}]󰒓 ,#{?#{&&:#{@agent_limit},#{||:#{==:#{@agent_state},paused},#{==:#{@agent_state},idle}}},#[fg=#{?#{@stash_sel},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_state},paused},#[fg=#{?#{@stash_sel},#11111b,#7f6bff}]⏸ ,#{?#{@agent_cua},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{==:#{@agent_state},done},#11111b,#{?#{@agent_blink},#89b4fa,#5d7aaa}}}]󰍽 ,}}}}#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#cdd6f4,#{?#{==:#{@agent_state},done},#11111b,#cdd6f4}}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}}#{E:@agent_kids_tab}}"
+set -g @catppuccin_window_default_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{@agent_workflow},#[fg=#11111b]󰒓 ,}#[fg=#11111b]#{?#{n:#{@agent_summary}},#{@agent_summary},#W},#{?#{@agent_workflow},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_blink},#94e2d5,#659a91}}]󰒓 ,#{?#{&&:#{@agent_limit},#{||:#{==:#{@agent_state},paused},#{==:#{@agent_state},idle}}},#[fg=#{?#{@stash_sel},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_state},paused},#[fg=#{?#{@stash_sel},#11111b,#7f6bff}]⏸ ,#{?#{@agent_cua},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{==:#{@agent_state},done},#11111b,#{?#{@agent_blink},#89b4fa,#5d7aaa}}}]󰍽 ,#{?#{@snooze_back},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{||:#{==:#{@agent_state},failed},#{==:#{@agent_state},done}}}},#11111b,#fab387}]󰀠 ,}}}}}#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#{?#{@snooze_back},#fab387,#cdd6f4},#{?#{==:#{@agent_state},done},#11111b,#{?#{@snooze_back},#fab387,#cdd6f4}}}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}}#{E:@agent_kids_tab}}"
+set -g @catppuccin_window_current_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{@agent_workflow},#[fg=#11111b]󰒓 ,}#[fg=#11111b]#{?#{n:#{@agent_summary}},#{@agent_summary},#W},#{?#{@agent_workflow},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_blink},#94e2d5,#659a91}}]󰒓 ,#{?#{&&:#{@agent_limit},#{||:#{==:#{@agent_state},paused},#{==:#{@agent_state},idle}}},#[fg=#{?#{@stash_sel},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_state},paused},#[fg=#{?#{@stash_sel},#11111b,#7f6bff}]⏸ ,#{?#{@agent_cua},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{==:#{@agent_state},done},#11111b,#{?#{@agent_blink},#89b4fa,#5d7aaa}}}]󰍽 ,#{?#{@snooze_back},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{||:#{==:#{@agent_state},failed},#{==:#{@agent_state},done}}}},#11111b,#fab387}]󰀠 ,}}}}}#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#{?#{@snooze_back},#fab387,#cdd6f4},#{?#{==:#{@agent_state},done},#11111b,#{?#{@snooze_back},#fab387,#cdd6f4}}}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}}#{E:@agent_kids_tab}}"
 # end catppuccin
 
 # Agent tab indicator runtime: presence/GC watcher daemon (singleton), and
@@ -611,6 +629,26 @@ set-hook -g 'client-session-changed[2]' {
   if -F "#{!=:#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}},#{@agent_mru_prev}}" { set -gF @agent_mru_prev "#{?#{&&:#{n:#{@agent_state}},#{&&:#{window_active_clients},#{!=:#{window_id},#{@agent_mru_cur}}}},#{@agent_mru_cur},#{@agent_mru_prev}}" }
   if -F "#{!=:#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}},#{@agent_mru_cur}}" { set -gF @agent_mru_cur "#{?#{&&:#{n:#{@agent_state}},#{window_active_clients}},#{window_id},#{@agent_mru_cur}}" }
   if -F "#{!=:#{?#{window_active_clients},#{window_id},#{@agent_mru_here}},#{@agent_mru_here}}" { set -gF @agent_mru_here "#{?#{window_active_clients},#{window_id},#{@agent_mru_here}}" }
+}
+
+# BACK FROM A SNOOZE (docs/spaces.md "Back from a snooze"). A tab whose alarm
+# woke it (stash.sh wake, closed-tabs.sh wake) carries @snooze_back = the
+# wake epoch: the peach 󰀠 on the tab bar, the spaces line and the sidebar,
+# "this came back, not urgent" (never NEEDS YOU, the glow or prefix d). It
+# is cleared the moment a client LANDS on the window: the same two hooks and
+# the same "landed" test as the @agent_mru block above (the window is some
+# client's current window, #{window_active_clients}), for the same reason
+# (after-select-window's no-op trap). A wake lands with -d at the end of the
+# bar, so the window is nobody's current window and nothing clears it until
+# Mack goes there; a client looking at another window of that session does
+# not count, and the agent sidebar is a WezTerm pane, not a tmux client, so
+# it never counts. Guarded (a set redraws every client), one format, no fork.
+# The two bodies are identical.
+set-hook -g 'session-window-changed[60]' {
+  if -F "#{&&:#{@snooze_back},#{window_active_clients}}" { set -uw @snooze_back }
+}
+set-hook -g 'client-session-changed[60]' {
+  if -F "#{&&:#{@snooze_back},#{window_active_clients}}" { set -uw @snooze_back }
 }
 
 # Fork of tmux-plugins/tmux-resurrect. Its ONLY functional change is

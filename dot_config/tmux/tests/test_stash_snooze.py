@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 import unittest
 
-from test_stash_freeze import Base, SEP, STUB, STASH as STASH_PATH
+from test_stash_freeze import Base, SEP, STUB, TMUX, STASH as STASH_PATH
 
 PIN_STUB = STUB.replace(
     'pin=""; [ "$1" = close ] && [ "$2" = --pin ] && { pin=1; set -- close "$3"; }',
@@ -158,6 +158,71 @@ class Snooze(Base):
         self.t("set", "-w", "-t", w, "@stash_origin", "agents")
         self.script("wake", w)
         self.assertEqual(self.session_of(w), "main")
+
+    # -- the back mark (@snooze_back) ----------------------------------------
+    def test_wake_marks_it_back_and_a_park_or_hand_unpark_does_not(self):
+        self.keep_one()
+        w = self.new_window()
+        self.script("snooze", self.when, w)
+        before = int(time.time())
+        self.script("wake", w)
+        self.assertEqual(self.session_of(w), "main")
+        back = self.opt(w, "@snooze_back")
+        self.assertRegex(back, r"^\d+$")
+        self.assertGreaterEqual(int(back), before)
+        # Snoozed again: the mark goes with the park, so it never rides back
+        # out stale; unparked by hand, it gets none.
+        self.script("snooze", self.when, w)
+        self.assertEqual(self.session_of(w), "stash")
+        self.assertEqual(self.opt(w, "@snooze_back"), "")
+        self.script("unstash-many", w)
+        self.assertEqual(self.session_of(w), "main")
+        self.assertEqual(self.opt(w, "@snooze_back"), "")
+        # A plain park drops it too.
+        self.t("set", "-w", "-t", w, "@snooze_back", "123")
+        self.script("stash", w)
+        self.assertEqual(self.opt(w, "@snooze_back"), "")
+
+    def test_a_family_woken_together_is_marked_at_its_root_only(self):
+        # A parent and its subagents under one alarm: only the root gets the
+        # mark (nobody lands on a kid, so its mark would never clear). A kid
+        # woken without its parent is its own root; an orphan's link is none.
+        self.keep_one()
+        p, k, k2, orphan = (self.new_window() for _ in range(4))
+        for w in (p, k, k2, orphan):
+            self.script("snooze", self.when, w)
+        self.t("set", "-w", "-t", k, "@agent_child", p)           # the derived link
+        self.t("set", "-w", "-t", k2, "@agent_parent", k)         # raw link only, under k
+        self.t("set", "-w", "-t", orphan, "@agent_parent", p)
+        self.t("set", "-w", "-t", orphan, "@agent_kid_orphan", "1")
+        self.script("wake", p, k, k2, orphan)
+        marked = {w: bool(self.opt(w, "@snooze_back")) for w in (p, k, k2, orphan)}
+        self.assertEqual(marked, {p: True, k: False, k2: False, orphan: True})
+        # Alone, a kid is the root of what woke.
+        self.script("snooze", self.when, k)
+        self.script("wake", k)
+        self.assertRegex(self.opt(k, "@snooze_back"), r"^\d+$")
+
+    def test_a_wake_into_a_watched_space_stays_marked_until_landed_on(self):
+        # The real clear hooks (tmux.conf.tmpl's [60] pair) on this private
+        # server, and a client looking at main: the wake lands with -d at the
+        # end of the bar, so nothing clears it until the client goes there.
+        from test_snooze import attach_client, back_hooks_conf
+        conf = Path(self.tmp, "back.conf")
+        conf.write_text(back_hooks_conf())
+        self.t("source-file", str(conf))
+        self.keep_one()
+        w = self.new_window()
+        self.script("snooze", self.when, w)
+        client = attach_client([TMUX, "-L", self.sock, "-f", "/dev/null"], self.env, "main", self)
+        looking = self.t("display", "-p", "-t", "main:", "#{window_id}")
+        self.script("wake", w)
+        time.sleep(0.3)
+        self.assertNotEqual(self.t("display", "-p", "-c", client, "#{window_id}"), w)
+        self.assertEqual(self.t("display", "-p", "-c", client, "#{window_id}"), looking)
+        self.assertRegex(self.opt(w, "@snooze_back"), r"^\d+$")
+        self.t("select-window", "-t", w)
+        self.wait_for(lambda: self.opt(w, "@snooze_back") == "", "landing did not clear @snooze_back")
 
     def test_wake_skips_what_is_not_parked(self):
         self.keep_one()

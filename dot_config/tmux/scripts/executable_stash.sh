@@ -61,8 +61,12 @@
 #                                 thing snoozed
 #   stash.sh set-wake <epoch|""> <w>...  set / clear the alarm on parked windows
 #   stash.sh wake <w>...          the alarm went off: back to its origin at the
-#                                 end of the bar, no client switch, thawed;
-#                                 prints "<label>\t<session>" per window
+#                                 end of the bar, no client switch, thawed,
+#                                 marked @snooze_back = the wake epoch (the
+#                                 peach 󰀠 "back" mark; tmux.conf's [60] hooks
+#                                 clear it when a client lands on it, a park
+#                                 or snooze clears it too); prints
+#                                 "<label>\t<session>" per window
 #   stash.sh publish-count        @stash_count = parked windows + pinned entries
 #   stash.sh thaw <w> [<client>]  bring a frozen window's jobs back (unstash
 #                                 hands off to this)
@@ -2314,6 +2318,9 @@ park_one() {
     # option, so it survives the move and would repaint the tab mauve when it
     # comes back — with no selection in progress to explain why.
     tmux set-option -uw -t "$win" @stash_sel 2>/dev/null
+    # Nor a "came back" mark (@snooze_back, set by `wake`): parked or snoozed
+    # again, it has been dealt with, and a stale one would ride back out.
+    tmux set-option -uw -t "$win" @snooze_back 2>/dev/null
     # Origin travels with the window (see header). The label is captured too:
     # @agent_summary is maintained by the tab watcher and gets cleared once the
     # agent it describes is gone, so without this the picker would list a
@@ -3765,10 +3772,12 @@ wake_target() {   # <origin> [<origin dir> [<origin colour>]]
 # any client; its
 # frozen jobs are thawed (warm `fg`, or the command re-run after a restart)
 # and a suspended agent from before 2026-11-11 is resumed, as an unpark
-# would. Prints "<label>\t<session>" per window woken, for snooze.sh's one
-# toast; wake itself says nothing.
+# would. Each is marked @snooze_back (the wake epoch) as it lands, but a
+# family's subagents woken with their parent are not (only the root). Prints
+# "<label>\t<session>" per window woken, for snooze.sh's one toast; wake
+# itself says nothing.
 do_wake() {
-    local w win origin odir ocolor dest label woken=() dests=() lines="" o seen
+    local w win origin odir ocolor parent dest label woken=() dests=() lines="" o seen
     hold_exists || return 0
     lock_acquire || { log "wake: stash lock busy — skipped $*"; return 0; }
     local wanted=" $* " ordered=()
@@ -3778,9 +3787,11 @@ do_wake() {
     done < <(tmux list-windows -t "=$HOLD" -F '#{window_id}' 2>/dev/null)
     for win in ${ordered[@]+"${ordered[@]}"}; do
         lock_touch                       # a revive per window can add up
-        odir="" ocolor=""
-        IFS="$SEP" read -r origin odir ocolor label < <(tmux display-message -p -t "$win" \
-            "#{@stash_origin}${SEP}#{@stash_origin_dir}${SEP}#{@stash_origin_color}${SEP}#{?#{@stash_label},#{@stash_label},#{?#{@agent_summary},#{@agent_summary},#{window_name}}}" 2>/dev/null)
+        odir="" ocolor="" parent=""
+        # parent: its family parent (closed-tabs.sh FAMILIES: @agent_child,
+        # else the raw @agent_parent of a non-orphan), for the back mark.
+        IFS="$SEP" read -r origin odir ocolor parent label < <(tmux display-message -p -t "$win" \
+            "#{@stash_origin}${SEP}#{@stash_origin_dir}${SEP}#{@stash_origin_color}${SEP}#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}${SEP}#{?#{@stash_label},#{@stash_label},#{?#{@agent_summary},#{@agent_summary},#{window_name}}}" 2>/dev/null)
         dest=$(wake_target "$origin" "$odir" "$ocolor")
         lock_touch
         if [ -z "$dest" ]; then
@@ -3795,6 +3806,17 @@ do_wake() {
         unset_origin "$win"
         tmux set-option -uw -t "$win" @stash_label 2>/dev/null
         tmux set-option -uw -t "$win" @stash_wake 2>/dev/null
+        # Back by itself, so marked: @snooze_back = when it woke (the tab
+        # bar's and the sidebar's peach 󰀠, "back, not urgent"; never NEEDS
+        # YOU). Cleared when a client lands on it (tmux.conf's [60] hooks) or
+        # it is parked again (park_one). A hand unpark never sets it. A
+        # family wakes under one alarm: only its ROOT is marked — a subagent
+        # whose parent woke in this same call is not (nobody lands on a kid,
+        # and with spaces on it has no tab, so its mark would never clear).
+        case "${parent:+ ${ordered[*]} }" in
+            *" $parent "*) ;;
+            *) tmux set-option -w -t "$win" @snooze_back "$(date +%s)" 2>/dev/null ;;
+        esac
         woken+=("$win")
         lines="${lines}${label}"$'\t'"${dest}"$'\n'
         seen=0

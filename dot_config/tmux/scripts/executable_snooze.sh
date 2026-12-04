@@ -91,6 +91,16 @@
 # The scripts that change an alarm run `reschedule` themselves (detached);
 # `apply` runs it too, so a missed one costs at most the next change.
 #
+# THE BACK MARK. Besides the toast, every window a wake brings back carries
+# @snooze_back = the wake epoch (set by `stash.sh wake` and `closed-tabs.sh
+# wake`, never by a hand unpark or reopen): a peach 󰀠 on its tab, its space's
+# chip and the sidebar, "back, wants a look, not urgent". It is a tier below
+# needs-input / failed / done: never NEEDS YOU, the notch glow or prefix d.
+# tmux.conf's session-window-changed[60] / client-session-changed[60] hooks
+# drop it when a client lands on the window; parking or snoozing it again
+# drops it too (stash.sh park_one). A family (a parent and its subagents
+# under one alarm) is marked at its root only: nobody lands on a kid.
+#
 # FAILED WAKES. Whatever is still due after its wake (refused, or failed) is
 # a failure: `failures` holds "<key>\t<count>\t<last try>" per target (key
 # p:<id> or w:@N). A failed target is due again only RETRY_SECS after its

@@ -1436,6 +1436,38 @@ class Spaces(Server):
         raw, _ = self.status()
         return raw[raw.index("#[range=session|"):].split("#[norange default]")[1].split("#[range=")[0]
 
+    def test_a_tab_back_from_a_snooze_is_peach_and_below_the_hot_states(self):
+        back = "\U000F0020"                                       # nf-md-alarm
+        # A shell back from a snooze: a peach 󰀠 and a peach label on its tab.
+        self.t("set", "-w", "-t", self.M3, "@snooze_back", "1700000000")
+        raw, _ = self.status()
+        self.assertIn(f"█ #[fg=#fab387]{back} #[fg=#fab387]", raw)
+        self.assertEqual(self.shell_tabs(), ["·"])
+        # This space's chip: needs-input (M4) is hotter, so its ● and no 󰀠;
+        # once nothing is hot, the peach 󰀠 after the edge.
+        self.assertIn("#[fg=#f9e2af]●", self.state())
+        self.assertNotIn(back, self.state())
+        self.t("set", "-w", "-t", self.M4, "@agent_state", "idle")
+        self.assertIn(f" #[fg=#fab387]{back}", self.state())
+        self.assertNotIn("●", self.state())
+        # Other spaces: zed (nothing hot) with a back tab is ⌘3󰀠, ⌘3 in its
+        # colour; proj (done) keeps its ●; a hidden session never shows.
+        Z = self.new_window("zed")
+        self.t("set", "-w", "-t", Z, "@snooze_back", "1")
+        self.t("set", "-w", "-t", self.P1, "@snooze_back", "1")
+        self.t("set", "-w", "-t", self.new_window("agents"), "@snooze_back", "1")
+        raw, text = self.status()
+        self.assertEqual(re.findall(rf"#\[fg=(#\w+)\]⌘(\d+)#\[fg=#fab387\]{back}", raw), [("#94e2d5", "3")])
+        self.assertEqual(self.alerts(), [("#a6e3a1", "2")])
+        self.assertNotIn("agents", text)
+        self.assertEqual(text.count(back), 3)                    # the shell, the chip, zed
+        # A subagent (@agent_child) never holds its space's mark: nobody
+        # lands on a kid (the wakes mark a family's root only anyway).
+        self.t("set", "-w", "-t", Z, "@agent_child", self.P1)
+        self.assertEqual(re.findall(rf"⌘(\d+)#\[fg=#fab387\]{back}", self.status()[0]), [])
+        # Landing on nothing clears nothing here: that is tmux.conf's hooks
+        # (test_snooze.BackMark); this line only draws the option.
+
     def test_this_space_chip_is_its_colour_and_the_rollup_follows_it(self):
         # A solid chip in the space's colour, bold crust text, a powerline edge.
         self.assertIn("#[fg=#b4befe,bg=default]█#[fg=#11111b,bg=#b4befe,bold]⌘1 main 󰋜#[fg=#b4befe,bg=default,nobold]",

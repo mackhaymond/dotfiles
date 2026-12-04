@@ -421,6 +421,26 @@ resurrect rebuilding the very space it would revive. A hand reopen or unstash
 does not wait: while it is pending it brings no space back (the tab lands
 where you are).
 
+### Back from a snooze
+
+A tab its alarm brought back lands silently at the end of the bar, so it is
+marked until you look at it (Mack, 2026-12-04): the window option
+`@snooze_back` = the wake epoch, set only by the automatic wakes
+(`stash.sh wake`, `closed-tabs.sh wake`), never by a hand unpark or reopen.
+A family (a parent and its subagents, one alarm) is marked at its root only:
+nobody lands on a kid, and with spaces on it has no tab, so its mark would
+hold the space's 󰀠 for good; `@space_back` skips `@agent_child` windows too.
+It draws a peach `󰀠` (nf-md-alarm, the alarm's colour, as on the sidebar's
+Snoozed rows): on a shell tab (glyph and label, below), on its space's chip
+and alert ("Status"), on the catppuccin tab while spaces are off and in the
+sidebar. It says "back, wants a look, not urgent": a tier below failed /
+needs-* / done, never in `@space_hot`, NEEDS YOU, the notch glow or prefix
+d. tmux.conf's `session-window-changed[60]` and `client-session-changed[60]`
+drop it when a client lands on the window (`#{window_active_clients}`, the
+`@agent_mru` hooks' test; a wake's `-d` leaves it nobody's current window,
+and the sidebar is no tmux client); parking or snoozing it again drops it
+too. It does not survive a tmux restart.
+
 ## Status (flag on: ONE line)
 
 ```
@@ -447,7 +467,8 @@ home has no shell tab of its own. A click on the chip lands on the home (as
 language:
 
 - a ●: red failed > yellow needs-* > green done (done+workflow does not
-  count); nothing otherwise
+  count); else a peach 󰀠 when a tab here is back from a snooze ("Back from
+  a snooze" above); nothing otherwise
 - glyph: 󰒓 any background workflow, else 󰍽 any computer use
 
 Inside a hidden session its name (`[agents]`) stands in for the tab: dimmed,
@@ -455,7 +476,9 @@ or crust on red while the prefix is pressed, like the chip.
 
 **Other spaces that need you**: `⌘N●`, the ⌘N in that space's colour and the
 ● red / yellow / green, for each other visible space whose rollup is failed /
-needs-* / done (the states prefix d walks). In-flight and idle spaces never show, so this is usually empty. One
+needs-* / done (the states prefix d walks); below those, `⌘N󰀠` (the 󰀠
+peach) for one with a tab back from a snooze. One mark per space, the
+hottest. In-flight and idle spaces never show, so this is usually empty. One
 `S:` loop, in name order. Each is `#[range=session|$id]`, and a click on it
 lands on that space's home (below).
 
@@ -473,7 +496,8 @@ stale-save chip are untouched.
 shells and agents draw from one pool, which the agent sidebar assigns; ⌥W
 then the letter goes there), `·` until it has one, and labelled with the
 folder while a shell sits at the prompt, else the command (nvim, nu…); peach
-chip on the one you're on. Then `[+]` (`#[range=user|space-new]`).
+chip on the one you're on. A shell back from a snooze shows `󰀠 label`, both
+peach, until you land on it. Then `[+]` (`#[range=user|space-new]`).
 
 Clicks (`MouseDown1Status`): `[+]` opens a shell at the space folder; a
 session range (this space's chip, another's alert) lands on that space's
