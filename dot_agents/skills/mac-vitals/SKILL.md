@@ -1,31 +1,34 @@
 ---
 name: mac-vitals
-description: Query the lifetime usage record of Mack's MacBook (mac-vitals) — memory, swap, CPU by core type, GPU, disk, SSD wear, battery, power, network, front apps, top processes, presence, crashes — recorded every 5 minutes since 2026-12-03. Use for any question about how this Mac is or was being used, "was the 48GB / 2TB / 14-core spec worth it", "what's using my memory/CPU/disk/battery", "how much do I use my laptop", "what was the machine doing at <time>", "is the disk filling up", "how's the SSD / battery wearing", sizing the next laptop, or when asked about mac-vitals, its TUI, its sampler, or to mark an event on the timeline. Not for a live one-off reading with no history (use ps/vm_stat/top directly).
+description: The recorded history of how Mack's MacBook is used, read with the `mac-vitals` CLI. Every 5 minutes since 2026-12-03 it has recorded memory, swap, CPU by core type, GPU, disk space, SSD wear, battery, power draw, network, the frontmost app, the top processes, whether he was at the keyboard, and sleeps, reboots and crashes. Load for any question about how this Mac has behaved or been used over time, even when mac-vitals is not named, such as "why has my laptop been slow / hot / loud", "what's been eating my memory / CPU", "are all these agents too much for it", "was the 48GB / 2TB / 14-core spec worth it", "what should I get on my next laptop", "why did the battery drain", "how's the battery / SSD holding up", "is it bad to leave it plugged in", "is the disk filling up", "what was it doing overnight / at 3am", "did it crash or restart", "how many hours am I on it", "which apps do I use most". Also load for a slowdown happening now (to compare with normal), to note an event on its timeline ("note that I upgraded macOS"), and for work on mac-vitals itself (TUI, sampler, LaunchAgent). It knows when and how fast the disk filled but not which folders, so it is not for a per-folder breakdown or cleanup. Not for a bare live reading (ps, top, vm_stat), other machines, or Claude usage, tokens and limits.
 ---
 
 # mac-vitals
 
 A LaunchAgent takes one snapshot of this Mac every 5 minutes into SQLite.
 `mac-vitals` is the only door to it: a JSON API for you, a TUI for Mack.
-Never read `~/.local/share/mac-vitals/vitals.db` with `sqlite3` directly; the
-API already does the delta math (counters reset at boot, wrap, and skip sleep
-gaps), and hand-rolled sums over raw counters come out wrong.
+
+Never open `~/.local/share/mac-vitals/vitals.db` with `sqlite3`; use
+`mac-vitals api sql` for ad-hoc queries. Columns of kind `counter` (CPU ticks,
+swap, disk and network bytes) are raw since-boot values that reset and wrap:
+never sum or difference them yourself, in `api sql` or anywhere. The derived
+metrics in `series` and `summary` already do that math. `api sql` is right for
+everything else (gauges, `front_app`, the JSON process columns).
 
 ## Start here
 
 ```sh
 mac-vitals api status                 # is it recording? how much history?
 mac-vitals api summary --days 30      # every headline number for a range
-mac-vitals api schema --pretty        # full reference: columns, metrics, resources, options, conventions
+mac-vitals report --days 30           # the same summary as readable text
 ```
 
 Check `status` first. `healthy:false` or a short history changes what you can
 claim: recording began 2026-12-03 13:30 PT and nothing earlier exists, except
-the SSD's own lifetime counters (`summary.storage.ssd`, since purchase on
-2025-04-20).
+the SSD's own lifetime counters (`storage.ssd` in the summary, since new).
 
-`api schema` is the source of truth for names and units. Read it instead of
-guessing a metric or column name; it needs no database and is one call.
+`summary` alone answers most questions, including the top apps and processes.
+Before quoting a figure from it, read "Reading the numbers honestly" below.
 
 ## The API
 
@@ -36,44 +39,80 @@ guessing a metric or column name; it needs no database and is one call.
 |---|---|
 | Headline numbers for a period | `api summary [range]` |
 | How a metric moved over time | `api series --metrics mem_used:max,p_busy_cores [range] [--bucket 1h]` |
-| The state right now (last snapshot) | `api latest` |
+| Metric names for `series` | `api metrics` |
+| The last snapshot (up to 5 minutes old) | `api latest` |
 | What uses the memory / the CPU | `api procs --by mem\|cpu [range] [--name claude]` |
 | Which app was in front while he was there | `api apps [range]` |
-| Reboots, sleeps, crashes, notes | `api events [range] [--types boot,report,note]` |
+| Reboots, sleeps, crash reports, notes | `api events [range] [--types boot,gap,report,note]` |
 | Raw rows | `api samples [range] --cols ts,mem_used --order desc --limit 20` |
 | Anything else | `api sql "SELECT ..."` (read-only; one SELECT/WITH) |
 | Bulk dump | `api export --table sample --format csv\|jsonl [range]` |
 | SSD lifetime, daily counters, notes | `api smart`, `api daily`, `api notes` |
+| Every column, metric, key and option | `api schema` (about 40 KB; send it to a file and search it) |
 
-Range, on every ranged resource: `--since T`, `--until T`, or `--days N`. `T`
-is unix seconds, a local date or datetime (`2026-12-01`, `2026-12-01T14:30`),
-or an age (`30m`, `24h`, `7d`, `4w`). Default is all time.
+Range, on every resource except `schema`, `status`, `latest`, `metrics` and
+`sql`: `--since T`, `--until T` (since inclusive, until exclusive), or
+`--days N`. `T` is unix seconds, a local date or datetime (`2026-12-01`,
+`2026-12-01T14:30`), or an age (`30m`, `24h`, `7d`, `4w`). Default is all
+time.
 
-Units never vary: timestamps are unix seconds, sizes are bytes, durations
-seconds, percentages 0–100. `null` means "not recorded", never zero.
+Timestamps are unix seconds. Add `--iso` to get a local-time `time` field
+beside each `ts`; in `api sql` use `datetime(ts,'unixepoch','localtime')`.
+
+Units: sizes are bytes, durations seconds, percentages 0–100, power W, energy
+Wh. `null` means "not recorded", never zero. **Memory is shown in binary GB**
+(divide by 2^30: 48 GB installed is 51539607552 bytes, and the 24/32/40 GB
+thresholds are binary too). **Disk is shown in decimal GB/TB** (divide by
+10^9), as Finder does. Use the same convention so your figures match the TUI
+and the report.
 
 `series` specs are `name` or `name:agg` (avg, min, max, sum, last, p50, p90,
-p95, p99, count). Metrics have a kind: a `gauge` is a reading, a `rate` is an
-average over the 5 minutes ending at that point, a `total` is an amount to
-sum. Buckets with no samples are missing from the output: the Mac was asleep
-or off.
+p95, p99, count). A `gauge` metric is a reading, a `rate` is an average over
+the 5 minutes ending at that point, a `total` is an amount to sum. Buckets
+with no samples are missing from the output: the Mac was asleep or off.
 
-To mark something on the timeline (a new workload, an OS upgrade, a config
-change he will want to compare around):
+`samples` returns the oldest 1,000 rows of the range unless you pass
+`--limit` and `--order desc`; check its `truncated` flag. `sql` stops at
+10,000 rows or 20 seconds.
+
+**What was it doing at a given time:**
 
 ```sh
-mac-vitals note add "started running 20 agents overnight" --source claude
+mac-vitals api samples --since 2026-12-03T15:30 --until 2026-12-03T16:30 --iso \
+  --cols ts,front_app,user_idle_s,lid_closed,on_ac,batt_pct,top_cpu
+mac-vitals api series --since 2026-12-03T15:30 --until 2026-12-03T16:30 --iso \
+  --bucket raw --metrics mem_used,cpu_busy_cores,p_busy_cores,gpu_util,present
+mac-vitals api events --since 2026-12-03T15:30 --until 2026-12-03T16:30 --iso
 ```
 
-That and `mac-vitals sample` are the only writes. Don't run `sample` by hand;
-an extra row is harmless but skews nothing useful.
+`front_app` "loginwindow" with `lid_closed` 1 is a locked Mac with the lid
+shut that is still awake (agents keep it up).
+
+**What the record cannot tell you:** which folders or files fill the disk (it
+has one total; use `du` for that, and this record for when it grew), which app
+drains the battery (power is whole-system; the top CPU processes are the
+nearest proxy), per-process network or GPU, the exact time of a crash (see
+below), and anything before 2026-12-03.
+
+## Writing to it
+
+```sh
+mac-vitals note add "upgraded macOS to 27.2" --source claude          # now
+mac-vitals note add "started 20 agents overnight" --at 3h --source claude   # 3 hours ago
+```
+
+Add a note when Mack asks, or when you have just made a machine-wide change
+that will shift the numbers (an OS upgrade, a new always-on daemon), and tell
+him you did. Don't note routine work. Notes show up in `api notes` and
+`api events`. Don't run `mac-vitals sample` yourself; the LaunchAgent does.
 
 ## For Mack: the TUI
 
 `mac-vitals tui` is what to point him at when he wants to look for himself.
 Keys: `1`–`8` screens (Overview, Memory, CPU, Storage, Power, Apps, Processes,
-Events), `[` `]` time range, `r` refresh, `?` help, `q` quit. Don't launch it
-in your own shell: it is interactive and never exits. To see what he sees:
+Events), `[` `]` time range, `r` refresh, `?` help, `q` quit. It opens on the
+last 24 hours. Don't launch it in your own shell: it is interactive and never
+exits. To see what he sees:
 
 ```sh
 mac-vitals tui --snapshot /path/out.txt --screen memory --range 30d --size 120x36
@@ -83,34 +122,63 @@ mac-vitals tui --snapshot /path/out.txt --screen memory --range 30d --size 120x3
 
 ## Reading the numbers honestly
 
-The machine: 14" MacBook Pro, M4 Pro, 10 performance + 4 efficiency cores,
-20-core GPU, 48 GB, 2 TB, about $3,199 list. The cheaper options were 24 GB,
-1 TB, and a chip with 8 performance cores, which is why the summary reports
-time above 24/32/40 GB and `cpu.p_over_8_pct`.
+Every number here is a reading taken every 5 minutes on an awake machine.
+Before quoting one, ask two things: what could have happened between
+snapshots or while it slept, and what the percentage is a share of. The cases
+below are that question answered for the figures most often misread. Give
+Mack a verdict first, then the one or two caveats that could change it; don't
+attach every caveat to every number.
 
-- **Everything is a 5-minute view.** CPU figures are 5-minute averages, so a
-  30-second build on all cores barely shows. "Never above 8 performance cores"
-  means sustained load, not bursts. GPU and memory are point readings every
-  5 minutes and can miss short peaks too.
-- **Memory in use is not memory needed.** macOS fills what it has.
-  `memory.used` above 24 GB says a 24 GB Mac would be compressing or swapping,
-  not that it couldn't cope. Swap-out volume and `pressure_*_pct` are the
-  evidence of actually running short.
-- **Samples exist only while awake.** `coverage.awake_s` is samples × 300 s.
-  Percentages are shares of awake time, not of the calendar.
+The machine: 14" MacBook Pro, M4 Pro, 10 performance + 4 efficiency cores,
+20-core GPU, 48 GB, 2 TB, bought 2025-04-20, about $3,199 list. The cheaper
+options were 24 GB, 1 TB, and a chip with 8 performance cores, which is why
+the summary has `memory.over_pct` (time above 24, 32 and 40 GB) and
+`cpu.p_over_8_pct`.
+
+- **CPU figures are 5-minute averages.** A 30-second build on all cores barely
+  shows. "Never above 8 performance cores" means sustained load, not bursts.
+  GPU and memory are point readings and can miss short peaks too.
+- **Memory in use is not memory needed.** macOS fills what it has. Time above
+  24 GB says a 24 GB Mac would be compressing or swapping then, not that it
+  couldn't cope. Swap-out volume (`memory.swapout_bytes`) and
+  `pressure_warn_pct` are the evidence of actually running short.
+- **`swap_used` lingers.** It is how much swap is occupied, and it stays for
+  days after one past episode, including from before the range. Several GB of
+  swap with zero swap-out and zero pressure in the range means nothing is
+  short now.
+- **Snapshots exist only while awake.** `coverage.awake_s` is the time
+  covered by snapshots, and most percentages are shares of snapshots, not of
+  the calendar. A `gap` event is the Mac asleep or off; the record can't tell
+  which.
 - **Presence means recent keyboard or mouse input** (idle under 5 minutes).
   Agents that drive apps with synthetic input can register as him. Quote
   `presence.present_known_pct`, and say how much time has no presence recorded
   when `known_s` is well below `awake_s`.
-- **Processes are top-10 only.** Each snapshot keeps the ten biggest by memory
-  and by CPU, so a process outside the top ten is absent, not zero. `avg_rss`
-  is the mean over the snapshots where it appeared; resident sizes double-count
-  shared memory.
-- **Projections need history.** Disk growth is null under about 7 days and
-  "months until full" under about 14; treat both as a straight line through
-  the range. Don't extrapolate battery or SSD life from a few days.
-- **State the range and its size** with every figure ("over the last 30 days,
-  212 awake hours"). With under a few days of data, say the result is early.
+- **Process rows are summed by name, top 10 only.** `claude` at 6 GB is all
+  the claude processes together (`claude_procs` says how many), not one
+  session. Each snapshot keeps the ten biggest names by memory and by CPU, so
+  a process outside the top ten is absent, not zero. Resident sizes
+  double-count shared memory.
+- **Crash and stability data is daily.** New panic, out-of-memory-kill and
+  crash reports are counted once a day; a `report` event carries the time of
+  that check, not of the crash. "Nothing crashed in the last 6 hours" is not
+  something this record can say.
+- **Two different "bytes written".** `storage.written_bytes` is disk traffic
+  within the range; `storage.ssd.written_bytes` is the drive's lifetime total,
+  whatever the range.
+- **Disk used includes purgeable space and local snapshots**, so it runs
+  higher than Finder's "available" suggests. Growth is null under about 7 days
+  of data and "months until full" under about 14; both are a straight line
+  through the range, not a forecast. Don't extrapolate battery or SSD life
+  from a few days either.
+- **Power has no valid data before 2026-12-03 19:16 PT** (the first method
+  was wrong and those rows read null). `power_w` is the machine's own draw,
+  excluding what goes into the battery. The on-battery calculation has not
+  been checked against a real discharge yet; if battery-powered figures look
+  off against the drop in `batt_pct`, say so.
+- **Name the range once per answer** ("over the last 30 days, 212 awake
+  hours"). With under about a week of data, say once that the result is
+  early, and still give your best reading.
 
 ## When it isn't recording
 
@@ -121,18 +189,22 @@ while the Mac has been awake means the sampler stopped.
 - Errors go to `~/Library/Logs/mac-vitals.log` (empty when all is well).
 - A `partial_sample` event means one collector failed and only its columns are
   null for that row; usually a macOS update changed a field.
-- Restart: `launchctl kickstart -k gui/$(id -u)/com.mackhaymond.mac-vitals`.
-- Gaps in the record are normal: the Mac was asleep.
+- If it has stopped, restart it and tell Mack:
+  `launchctl kickstart -k gui/$(id -u)/com.mackhaymond.mac-vitals`. Still
+  answer from the history that exists.
 
-## Where things live
+## Changing mac-vitals itself
 
-- `~/.local/bin/mac-vitals` (sampler, report, API; `/usr/bin/python3`, stdlib
-  only) and `~/.local/bin/mac-vitals-tui` (Textual, run by uv). Sources are in
-  chezmoi: `dot_local/bin/executable_mac-vitals`, `executable_mac-vitals-tui`.
+Skip this unless you are editing the tool.
+
+- Sources are in chezmoi; edit those, not the installed files:
+  `dot_local/bin/executable_mac-vitals` (sampler, report, API;
+  `/usr/bin/python3`, stdlib only) and `executable_mac-vitals-tui` (Textual,
+  run by uv). The TUI gets all data from the API and never reads SQLite.
 - Data: `~/.local/share/mac-vitals/vitals.db`. `MAC_VITALS_DB=/path` points
   every command at another file.
 - Schedule: `~/Library/LaunchAgents/com.mackhaymond.mac-vitals.plist` (not in
-  chezmoi).
+  chezmoi). SSD counters need `smartctl` (Homebrew smartmontools).
 - Tests and a synthetic-data generator: `~/.local/share/chezmoi/tests/mac-vitals/`
   (see its README). Run the tests after any change to the CLI; try changes
   against a generated DB, never the live one.

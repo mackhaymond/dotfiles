@@ -43,12 +43,14 @@ PAGE = 16384
 MEM = 51539607552
 AGGS = ("avg", "min", "max", "sum", "last", "p50", "p90", "p95", "p99", "count")
 UNITS = {"bytes", "seconds", "unix", "percent", "count", "W", "mW", "celsius", "load", "bool", "level", "ticks",
-         "text", "json"}
+         "text", "json",
+         # added by rulings after v1: energy, and the v3 battery columns
+         "Wh", "mA", "mV", "mAh"}
 GAUGES = ["mem_used", "mem_app", "mem_wired", "mem_compressed", "mem_cached", "swap_used", "pressure", "load1",
           "load5", "load15", "gpu_util", "gpu_mem_inuse", "gpu_mem_alloc", "disk_used", "disk_total", "batt_pct",
           "batt_cycles", "batt_temp_c", "on_ac", "sys_power_mw", "adapter_w", "claude_procs", "nprocs",
           "user_idle_s", "lid_closed", "thermal"]
-DERIVED_GAUGES = ["disk_free", "batt_health_pct", "present", "mem_used_pct"]
+DERIVED_GAUGES = ["disk_free", "batt_health_pct", "present", "mem_used_pct", "power_now_w"]
 RATES = ["cpu_busy_cores", "cpu_busy_pct", "p_busy_cores", "e_busy_cores", "power_w", "swapout_bytes_per_h"]
 TOTALS = ["swapout_bytes", "swapin_bytes", "io_read_bytes", "io_written_bytes", "net_in_bytes", "net_out_bytes",
           "energy_wh", "awake_s", "present_s"]
@@ -212,6 +214,18 @@ class Base(unittest.TestCase):
         self.assertNotIsInstance(a, bool, msg)
         self.assertTrue(math.isclose(a, b, rel_tol=rel, abs_tol=abs_), "%s: got %r, expected %r" % (msg or "", a, b))
 
+    def check_tz(self, doc):
+        """`tz` names the local zone: a string, or an object describing it (shape is not fixed)."""
+        tz = doc.get("tz")
+        self.assertTrue(tz, "envelope has no tz")
+        if isinstance(tz, dict):
+            if "offset_s" in tz:
+                self.assertEqual(tz["offset_s"], time.localtime(doc["generated_at"]).tm_gmtoff)
+            if "name" in tz:
+                self.assertEqual(tz["name"], TZNAME)
+        else:
+            self.assertIsInstance(tz, str)
+
     def null_dist(self, got):
         self.assertIsInstance(got, dict)
         for k in DIST_KEYS:
@@ -281,33 +295,59 @@ def counter_rows():
         c1.append([(u + d[0]) % U32, (s + d[1]) % U32, (i + d[2]) % U32, n])
     small = [[10, 10, 100, 0] for _ in range(14)]
     return [
+        # on AC at both ends: 30 readings averaging 20 W in; into the battery, the mean of the endpoints'
+        # V x I: (12 V x 0.5 A + 13 V x 1 A) / 2 = 9.5 W -> 10.5 W. batt_raw_mah (+600 mAh would be 90 W)
+        # and batt_power_acc (100 W) are not used here
         S(T0, B1, swapouts=100, swapins=10, io_read=1000, io_written=5000, net_in=100, net_out=50,
-          power_acc=1000000, power_acc_n=100, cpu_user=1000, cpu_sys=500, cpu_idle=U32 - 1000, cpu_nice=0,
+          power_in_acc=1000000, power_in_acc_n=100, batt_raw_mah=5000, batt_mv=12000, batt_ma=500,
+          power_in_mw=50000, batt_power_acc=0, batt_power_acc_n=100, batt_dis_acc=0, batt_dis_acc_n=0, cpu_user=1000, cpu_sys=500, cpu_idle=U32 - 1000, cpu_nice=0,
           core_ticks=c0, user_idle_s=10.0, disk_total=1000, disk_used=400, batt_nominal=5000, batt_design=6250,
           mem_used=MEM // 2, on_ac=1),
         S(T0 + 300, B1, swapouts=110, swapins=13, io_read=1500, io_written=6000, net_in=400, net_out=250,
-          power_acc=1600000, power_acc_n=130, cpu_user=31000, cpu_sys=12500, cpu_idle=377000, cpu_nice=0,
+          power_in_acc=1600000, power_in_acc_n=130, batt_raw_mah=5600, batt_mv=13000, batt_ma=1000,
+          power_in_mw=20000, batt_power_acc=3000000, batt_power_acc_n=130, batt_dis_acc=900000, batt_dis_acc_n=9, cpu_user=31000, cpu_sys=12500, cpu_idle=377000, cpu_nice=0,
           core_ticks=c1, user_idle_s=299.9, disk_total=1000, disk_used=450, mem_used=MEM // 4, on_ac=1),
         # reboot between two samples 300 s apart: every counter restarted lower; not an interval
         S(T0 + 600, B2, swapouts=5, swapins=1, io_read=10, io_written=100, net_in=10, net_out=5,
-          power_acc=500, power_acc_n=1, cpu_user=10, cpu_sys=10, cpu_idle=100, cpu_nice=0,
-          core_ticks=small, user_idle_s=300.0),
-        # same boot: a negative delta counts 0, NULLs give null, power_acc_n did not move
+          power_in_acc=500, power_in_acc_n=1, batt_raw_mah=5000, batt_mv=12000, batt_ma=0, power_in_mw=9000,
+          cpu_user=10, cpu_sys=10, cpu_idle=100, cpu_nice=0, core_ticks=small, user_idle_s=300.0, on_ac=1),
+        # same boot: a negative delta counts 0, NULLs give null (no battery voltage -> no power)
         S(T0 + 900, B2, swapouts=3, swapins=1, io_read=None, io_written=600, net_in=None, net_out=25,
-          power_acc=5000, power_acc_n=1, user_idle_s=None),
-        # 1200 s later (> 3 x 300): a gap, deltas across it are excluded
+          power_in_acc=5000, power_in_acc_n=31, batt_raw_mah=5000, batt_mv=None, batt_ma=100, power_in_mw=9000,
+          user_idle_s=None, on_ac=1),
+        # 1200 s later (> 3 x 300): a gap, deltas across it are excluded. Now on battery; power_in_mw is stale
         S(T0 + 2100, B2, swapouts=1000, swapins=1, io_read=100, io_written=10600, net_in=5000, net_out=1025,
-          power_acc=10000, power_acc_n=50, cpu_user=1000, cpu_sys=1000, cpu_idle=100000, cpu_nice=0,
-          user_idle_s=5000.0),
-        # 600 s later: a missed sample, still one interval
+          power_in_acc=10000, power_in_acc_n=50, batt_raw_mah=4000, batt_mv=11000, batt_ma=-1500,
+          power_in_mw=7777, cpu_user=1000, cpu_sys=1000, cpu_idle=100000, cpu_nice=0, user_idle_s=5000.0,
+          on_ac=0),
+        # 600 s later: a missed sample, still one interval. On battery at both ends: the input counts 0
+        # whatever the accumulator did; 250 mAh left the pack at a mean 12 V = 3 Wh in 1/6 h = 18 W
         S(T0 + 2700, B2, swapouts=1010, swapins=4, io_read=350, io_written=10900, net_in=5500, net_out=1125,
-          power_acc=910000, power_acc_n=110, cpu_user=43000, cpu_sys=43000, cpu_idle=856000, cpu_nice=0,
-          user_idle_s=1.0),
-        # exactly 900 s later: still an interval (<= 3 x INTERVAL)
+          power_in_acc=10999, power_in_acc_n=53, batt_raw_mah=3750, batt_mv=13000, batt_ma=-1000,
+          power_in_mw=None, batt_dis_acc=6000000, batt_dis_acc_n=60, cpu_user=43000, cpu_sys=43000, cpu_idle=856000, cpu_nice=0, user_idle_s=1.0,
+          on_ac=0),
+        # exactly 900 s later: still an interval. Plugged in during it (one end on battery, so the charge
+        # counter is used): 90 readings averaging 40 W in, 500 mAh went into the pack at 13 V = 6.5 Wh
+        # in 1/4 h = 26 W, so the system used 14 W
         S(T0 + 3600, B2, swapouts=1011, swapins=4, io_read=350, io_written=10901, net_in=5501, net_out=1126,
-          power_acc=910000, power_acc_n=110, cpu_user=43000, cpu_sys=43000, cpu_idle=2116000, cpu_nice=0,
-          user_idle_s=2.0),
+          power_in_acc=3610999, power_in_acc_n=143, batt_raw_mah=4250, batt_mv=13000, batt_ma=2000,
+          power_in_mw=40000, cpu_user=43000, cpu_sys=43000, cpu_idle=2116000, cpu_nice=0, user_idle_s=2.0,
+          on_ac=1),
     ]
+
+
+def weights(path):
+    """ts -> seconds a sample stands for: 300, or the time since the previous sample of the same
+    boot when that is under 300 s."""
+    out, prev = {}, None
+    for r in query(path, "SELECT ts, boot_ts FROM sample ORDER BY ts"):
+        w = 300
+        if prev is not None and prev["boot_ts"] is not None and prev["boot_ts"] == r["boot_ts"] \
+                and r["ts"] - prev["ts"] < 300:
+            w = r["ts"] - prev["ts"]
+        out[r["ts"]] = w
+        prev = r
+    return out
 
 
 def agg_rows():
@@ -328,8 +368,9 @@ class EnvelopeTest(Base):
         for args in EVERY:
             with self.subTest(resource=args[0]):
                 doc = self.api(*args)
-                for k in ("api_version", "generated_at", "db", "range"):
+                for k in ("api_version", "generated_at", "db", "range", "tz"):
                     self.assertIn(k, doc)
+                self.check_tz(doc)
                 self.assertIsInstance(doc["generated_at"], int)
                 self.assertLess(abs(doc["generated_at"] - now), 120)
                 self.assertEqual(os.path.realpath(doc["db"]), os.path.realpath(FIX))
@@ -536,10 +577,14 @@ class SchemaTest(Base):
             for c in cols:
                 with self.subTest(table=table, column=c.get("name")):
                     self.assertGreaterEqual(set(c), {"name", "type", "unit", "kind", "description"})
-                    self.assertIn(c["unit"], UNITS)
+                    if c["name"] in mf.V3_COLS:       # mA, mV, mAh are not in the v1 unit list
+                        self.assertTrue(isinstance(c["unit"], str) and c["unit"])
+                    else:
+                        self.assertIn(c["unit"], UNITS)
                     self.assertTrue(c["description"])
         names = lambda t: [c["name"] for c in doc["tables"][t]]
-        self.assertEqual(names("sample"), mf.COLS)
+        # the contract's columns, in order; the CLI may append more
+        self.assertEqual(names("sample")[:len(mf.CONTRACT_COLS)], mf.CONTRACT_COLS)
         self.assertEqual(names("smart"), ["ts", "written_bytes", "read_bytes", "power_on_hours", "power_cycles",
                                           "pct_used", "unsafe_shutdowns", "temp_c"])
         self.assertEqual(names("daily"), ["ts", "boot_ts", "sleeps", "dark_wakes", "user_wakes", "panics", "jetsams",
@@ -584,7 +629,7 @@ class SchemaTest(Base):
         for n, u in (("mem_used", "bytes"), ("disk_free", "bytes"), ("swapout_bytes", "bytes"),
                      ("net_in_bytes", "bytes"), ("batt_pct", "percent"), ("batt_health_pct", "percent"),
                      ("mem_used_pct", "percent"), ("cpu_busy_pct", "percent"), ("gpu_util", "percent"),
-                     ("power_w", "W"), ("adapter_w", "W"), ("sys_power_mw", "mW"), ("batt_temp_c", "celsius"),
+                     ("power_w", "W"), ("power_now_w", "W"), ("adapter_w", "W"), ("sys_power_mw", "mW"), ("batt_temp_c", "celsius"),
                      ("load1", "load"), ("user_idle_s", "seconds"), ("awake_s", "seconds"),
                      ("present_s", "seconds"), ("on_ac", "bool"), ("lid_closed", "bool"), ("thermal", "level"),
                      ("pressure", "level"), ("claude_procs", "count"), ("nprocs", "count")):
@@ -669,6 +714,7 @@ class LatestTest(Base):
         self.near(d["disk_free"], last["disk_total"] - last["disk_used"])
         self.near(d["batt_health_pct"], 100.0 * last["batt_nominal"] / last["batt_design"])
         self.near(d["mem_used_pct"], 100.0 * last["mem_used"] / last["mem_total"])
+        self.near(d["power_now_w"], mf.power_now_w(last))
         self.assertEqual(d["present"], 1 if last["user_idle_s"] < 300 else 0)
         self.assertEqual(d["awake_s"], 300)
 
@@ -916,16 +962,44 @@ class DstBucketTest(Base):
                     self.assertEqual(got, sorted(want.items()))
 
 
+class OddBucketTest(Base):
+    """Sub-day sizes that do not divide a day: right across the 23-hour day, or refused."""
+
+    def test_across_spring_forward(self):
+        a, b = local(2027, 3, 13), local(2027, 3, 16)
+        rows = [S(t, 1, load1=1.0) for t in range(a + 120, b, 300)]
+        db = make_db(scratch("odd.db"), rows)
+        for spec, secs in (("5h", 18000), ("7h", 25200), ("9h", 32400), ("90m", 5400), ("45m", 2700),
+                           ("35m", 2100)):
+            with self.subTest(bucket=spec):
+                doc = self.api("series", "--metrics", "load1:count", "--bucket", spec, db=db, rc=(0, 2))
+                if "error" in doc:
+                    self.assertEqual(doc["error"]["code"], "bad_argument")
+                    continue
+                self.assertEqual(doc["bucket_s"], secs)
+                ts = [p["ts"] for p in doc["points"]]
+                self.assertTrue(all(x < y for x, y in zip(ts, ts[1:])), "points not strictly ascending")
+                self.assertEqual(sum(p["n"] for p in doc["points"]), len(rows))
+                self.assertLessEqual(ts[0], rows[0]["ts"])
+                for p, nxt in zip(doc["points"], ts[1:] + [b]):
+                    inside = sum(1 for r in rows if p["ts"] <= r["ts"] < nxt)
+                    self.assertEqual(p["n"], inside, "bucket at %s holds samples outside [ts, next ts)" %
+                                     time.strftime("%F %T %Z", time.localtime(p["ts"])))
+                    self.assertLessEqual(nxt - p["ts"], secs + 3600)      # no bucket longer than its size (+DST)
+
+
 class SeriesFixtureTest(Base):
     def test_daily_buckets_are_local_calendar_days_across_dst(self):
         specs = "awake_s,swapout_bytes,net_in_bytes,io_written_bytes,energy_wh,present_s,mem_used:max"
         doc, pts = self.points("--metrics", specs, "--bucket", "1d")
         self.assertEqual(doc["bucket_s"], 86400)
         rows = query(FIX, "SELECT ts, mem_used FROM sample ORDER BY ts")
-        want_n, want_max = {}, {}
+        want_n, want_max, want_awake = {}, {}, {}
+        w = weights(FIX)
         for r in rows:
             day = local_midnight(r["ts"])
             want_n[day] = want_n.get(day, 0) + 1
+            want_awake[day] = want_awake.get(day, 0) + w[r["ts"]]
             if r["mem_used"] is not None:
                 want_max[day] = max(want_max.get(day, 0), r["mem_used"])
         self.assertEqual([p["ts"] for p in doc["points"]], sorted(want_n))   # off days are simply absent
@@ -933,7 +1007,7 @@ class SeriesFixtureTest(Base):
             lt = time.localtime(p["ts"])
             self.assertEqual((lt.tm_hour, lt.tm_min, lt.tm_sec), (0, 0, 0))
             self.assertEqual(p["n"], want_n[p["ts"]])
-            self.assertEqual(p["awake_s"], 300 * want_n[p["ts"]])
+            self.assertEqual(p["awake_s"], want_awake[p["ts"]])
             self.assertEqual(p["mem_used:max"], want_max[p["ts"]])
         nov1, nov2 = local(2026, 11, 1), local(2026, 11, 2)
         self.assertEqual(nov2 - nov1, 25 * 3600)     # the day the clocks go back
@@ -999,6 +1073,7 @@ class SeriesFixtureTest(Base):
         specs = GAUGES + DERIVED_GAUGES + ["awake_s", "present_s"]
         doc, pts = self.points("--metrics", ",".join(specs), "--bucket", "raw", "--since", a, "--until", b)
         rows = query(FIX, "SELECT * FROM sample WHERE ts >= ? AND ts < ? ORDER BY ts", (a, b))
+        w = weights(FIX)
         self.assertGreater(len(rows), 100)
         self.assertEqual([p["ts"] for p in doc["points"]], [r["ts"] for r in rows])
         for r in rows:
@@ -1012,8 +1087,9 @@ class SeriesFixtureTest(Base):
             self.near(p["mem_used_pct"], 100.0 * r["mem_used"] / r["mem_total"])
             self.near(p["batt_health_pct"], 100.0 * r["batt_nominal"] / r["batt_design"])
             self.assertEqual(p["present"], 1 if r["user_idle_s"] < 300 else 0)
-            self.assertEqual(p["present_s"], 300 if r["user_idle_s"] < 300 else 0)
-            self.assertEqual(p["awake_s"], 300)
+            self.assertEqual(p["present_s"], w[r["ts"]] if r["user_idle_s"] < 300 else 0)
+            self.assertEqual(p["awake_s"], w[r["ts"]])
+            self.near(p["power_now_w"], mf.power_now_w(r), msg="power_now_w")
 
     def test_partial_samples_give_nulls_not_zeros(self):
         errs = {r["ts"]: r for r in query(FIX, "SELECT * FROM sample WHERE errors IS NOT NULL")}
@@ -1034,6 +1110,23 @@ class SeriesFixtureTest(Base):
             if r["batt_nominal"] is None:
                 self.assertIsNone(pts[ts]["batt_health_pct"])
         self.assertGreaterEqual(checked, 8)
+
+    def test_rows_with_only_the_old_power_columns_have_null_power(self):
+        a = query(FIX, "SELECT min(ts) FROM sample WHERE n_ecores IS NOT NULL")[0][0]
+        b = query(FIX, "SELECT min(ts) FROM sample WHERE batt_mv IS NOT NULL")[0][0]
+        rows = query(FIX, "SELECT * FROM sample WHERE ts >= ? AND ts < ?", (a, b))
+        self.assertGreater(len(rows), 1000)
+        self.assertGreater(sum(1 for r in rows if r["power_acc"] is not None and r["sys_power_mw"]), 1000)
+        doc = self.api("series", "--metrics", "power_w,energy_wh,power_now_w,p_busy_cores,net_in_bytes",
+                       "--bucket", "raw", "--since", a, "--until", b)
+        self.assertEqual(len(doc["points"]), len(rows))
+        for p in doc["points"]:
+            for k in ("power_w", "energy_wh", "power_now_w"):
+                self.assertIsNone(p[k], k)
+        self.assertGreater(sum(1 for p in doc["points"] if p["p_busy_cores"] is not None), 1000)
+        s = self.api("summary", "--since", a, "--until", b)
+        self.null_dist(s["power"]["watts"])
+        self.assertIsNone(s["power"]["energy_wh"])
 
     def test_v1_rows_have_null_v2_metrics(self):
         until = query(FIX, "SELECT min(ts) FROM sample WHERE n_ecores IS NOT NULL")[0][0]
@@ -1103,12 +1196,116 @@ class CountersTest(Base):
         self.expect("p_busy_cores", [None, 2.0, None, None, None, None, None])
 
     def test_power(self):
-        self.expect("power_w", [None, 20.0, None, None, None, 15.0, None])     # dn == 0 -> null
+        # 20 W in minus the endpoints' mean V x I of 9.5 W; null without a battery voltage; 18 W off the
+        # battery (input counted as 0 although the accumulator moved); 40 W in minus 26 W of charging
+        self.expect("power_w", [None, 10.5, None, None, None, 18.0, 14.0])
+
+    def ac_pair(self, ma, d_acc=300000, d_n=30, **second):
+        """Two samples on AC 300 s apart: `d_acc` mW-readings over `d_n` readings in, `ma` mA at 12 V into the pack."""
+        b = dict(on_ac=1, power_in_acc=d_acc, power_in_acc_n=d_n, batt_raw_mah=4000, batt_mv=12000, batt_ma=ma)
+        b.update(second)
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=1, power_in_acc=0, power_in_acc_n=0, batt_raw_mah=4000, batt_mv=12000, batt_ma=ma),
+            S(T0 + 300, 1, **b)])
+        doc, pts = self.points("--metrics", "power_w,energy_wh", "--bucket", "raw", db=db)
+        return pts[T0 + 300]["power_w"], pts[T0 + 300]["energy_wh"], db
+
+    def test_both_on_ac_uses_endpoint_volts_times_amps(self):
+        # 10 W in, 0.5 A at 12 V into the pack at both ends -> 4 W; a wild batt_raw_mah jump changes nothing
+        w, wh, _ = self.ac_pair(500, batt_raw_mah=4900)
+        self.near(w, 4.0)
+        self.near(wh, 4.0 * 300 / 3600)
+        # endpoints differ: 0.5 A at 12 V and 1 A at 13 V -> mean 9.5 W into the pack, 10 W in -> 0.5 W
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=1, power_in_acc=0, power_in_acc_n=0, batt_raw_mah=4000, batt_mv=12000, batt_ma=500),
+            S(T0 + 300, 1, on_ac=1, power_in_acc=300000, power_in_acc_n=30, batt_raw_mah=4000, batt_mv=13000,
+              batt_ma=1000)])
+        doc, pts = self.points("--metrics", "power_w", "--bucket", "raw", db=db)
+        self.near(pts[T0 + 300]["power_w"], 0.5)
+
+    def test_negative_within_one_watt_reads_zero(self):
+        # 10 W in, 0.85 A x 12 V = 10.2 W into the pack: -0.2 W is gauge noise
+        w, wh, db = self.ac_pair(850)
+        self.assertEqual(w, 0)
+        self.assertEqual(wh, 0)
+        self.assertEqual(self.api("summary", db=db)["power"]["energy_wh"], 0)
+        # the same on the battery side of the rule: unplugged at the end, 71 mAh in at 12 V = 10.22 W
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=1, power_in_acc=0, power_in_acc_n=0, batt_raw_mah=4000, batt_mv=12000, batt_ma=0),
+            S(T0 + 300, 1, on_ac=0, power_in_acc=300000, power_in_acc_n=30, batt_raw_mah=4071, batt_mv=12000,
+              batt_ma=0)])
+        doc, pts = self.points("--metrics", "power_w", "--bucket", "raw", db=db)
+        self.assertEqual(pts[T0 + 300]["power_w"], 0)
+
+    def test_negative_beyond_one_watt_is_null(self):
+        # 10 W in, 1 A x 12 V = 12 W into the pack: -2 W is a bad reading, not a zero
+        w, wh, db = self.ac_pair(1000)
+        self.assertIsNone(w)
+        self.assertIsNone(wh)
+        s = self.api("summary", db=db)["power"]
+        self.null_dist(s["watts"])
+        self.assertIsNone(s["energy_wh"])
+        # charge-counter side: 90 mAh in at 12 V in 5 minutes = 12.96 W against 10 W in
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=0, power_in_acc=0, power_in_acc_n=0, batt_raw_mah=4000, batt_mv=12000, batt_ma=0),
+            S(T0 + 300, 1, on_ac=1, power_in_acc=300000, power_in_acc_n=30, batt_raw_mah=4090, batt_mv=12000,
+              batt_ma=0)])
+        doc, pts = self.points("--metrics", "power_w", "--bucket", "raw", db=db)
+        self.assertIsNone(pts[T0 + 300]["power_w"])
+
+    def test_input_accumulator_that_did_not_advance_on_ac_is_null(self):
+        w, wh, _ = self.ac_pair(100, d_acc=0, d_n=0)
+        self.assertIsNone(w)
+        self.assertIsNone(wh)
+        w, _, _ = self.ac_pair(100, d_acc=300000, d_n=0)
+        self.assertIsNone(w)
+
+    def test_unused_accumulators_do_not_matter(self):
+        # same interval with and without batt_power_acc / batt_dis_acc: identical answer
+        a, _, _ = self.ac_pair(500)
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=1, power_in_acc=0, power_in_acc_n=0, batt_raw_mah=4000, batt_mv=12000, batt_ma=500,
+              batt_power_acc=0, batt_power_acc_n=0, batt_dis_acc=0, batt_dis_acc_n=0, sys_power_mw=99000,
+              power_acc=0, power_acc_n=0),
+            S(T0 + 300, 1, on_ac=1, power_in_acc=300000, power_in_acc_n=30, batt_raw_mah=4000, batt_mv=12000,
+              batt_ma=500, batt_power_acc=900000, batt_power_acc_n=30, batt_dis_acc=1500000, batt_dis_acc_n=30,
+              sys_power_mw=99000, power_acc=2970000, power_acc_n=30)])
+        doc, pts = self.points("--metrics", "power_w", "--bucket", "raw", db=db)
+        self.near(pts[T0 + 300]["power_w"], a)
+        self.near(a, 4.0)
+
+    def test_power_now(self):
+        # (50000 - 12000 x 500 / 1000) / 1000; (20000 - 13000) / 1000; 0 mA; no voltage; on battery the
+        # input counts as 0 whether power_in_mw is stale (7777) or NULL: 16.5 and 13.0; charging
+        self.expect("power_now_w", [44.0, 7.0, 9.0, None, 16.5, 13.0, 14.0])
+
+    def test_power_now_null_inputs(self):
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=0, power_in_mw=None, batt_mv=12000, batt_ma=-2000),      # on battery: input is 0
+            S(T0 + 300, 1, on_ac=1, power_in_mw=None, batt_mv=12000, batt_ma=500),  # on AC the input is needed
+            S(T0 + 600, 1, on_ac=None, power_in_mw=30000, batt_mv=12000, batt_ma=500),
+            S(T0 + 900, 1, on_ac=0, power_in_mw=30000, batt_mv=12000, batt_ma=None)])
+        doc, pts = self.points("--metrics", "power_now_w", "--bucket", "raw", db=db)
+        self.near(pts[T0]["power_now_w"], 24.0)
+        for t in (T0 + 300, T0 + 600, T0 + 900):
+            self.assertIsNone(pts[t]["power_now_w"])
+
+    def test_old_power_columns_alone_give_null(self):
+        db = make_db(scratch(), [
+            S(T0, 1, on_ac=1, sys_power_mw=30000, power_acc=1000000, power_acc_n=100),
+            S(T0 + 300, 1, on_ac=1, sys_power_mw=31000, power_acc=1900000, power_acc_n=130)])
+        doc, pts = self.points("--metrics", "power_w,energy_wh,power_now_w", "--bucket", "raw", db=db)
+        for t in (T0, T0 + 300):
+            for k in ("power_w", "energy_wh", "power_now_w"):
+                self.assertIsNone(pts[t][k], k)
+        s = self.api("summary", db=db)["power"]
+        self.null_dist(s["watts"])
+        self.assertIsNone(s["energy_wh"])
 
     def test_energy_uses_interval_duration(self):
         # AMBIGUOUS-ish: "energy_wh (power_w x interval hours)"; asserted reading: the interval's own length
-        # (15 W over the 600 s interval = 2.5 Wh; a fixed 300 s would give 1.25).
-        self.expect("energy_wh", [None, 20.0 * 300 / 3600, None, None, None, 2.5, None])
+        # (18 W over the 600 s interval = 3 Wh, 14 W over 900 s = 3.5 Wh).
+        self.expect("energy_wh", [None, 10.5 * 300 / 3600, None, None, None, 3.0, 3.5])
 
     def test_swapout_rate_per_hour(self):
         self.expect("swapout_bytes_per_h", [None, 10 * PAGE * 12, None, 0, None, 10 * PAGE * 6, PAGE * 4])
@@ -1130,7 +1327,7 @@ class CountersTest(Base):
         self.assertEqual(p["io_written_bytes"], 1801)
         self.assertEqual(p["net_in_bytes"], 801)
         self.assertEqual(p["awake_s"], 2100)
-        self.near(p["power_w"], 17.5)
+        self.near(p["power_w"], (10.5 + 18.0 + 14.0) / 3)
         self.near(p["cpu_busy_cores:max"], 1.4)
         self.assertEqual(p["swapout_bytes:count"], 4)
 
@@ -1140,7 +1337,7 @@ class CountersTest(Base):
                                "--until", T0 + 600, db=self.db)
         self.assertEqual([p["ts"] for p in doc["points"]], [T0 + 300])
         self.assertEqual(pts[T0 + 300]["swapout_bytes"], 10 * PAGE)
-        self.near(pts[T0 + 300]["power_w"], 20.0)
+        self.near(pts[T0 + 300]["power_w"], 10.5)
 
     def test_summary_totals(self):
         s = self.api("summary", db=self.db)
@@ -1153,9 +1350,11 @@ class CountersTest(Base):
         self.assertEqual(s["storage"]["written_bytes"], 1801)
         self.assertEqual(s["storage"]["read_bytes"], 750)
         self.assertEqual((s["network"]["in_bytes"], s["network"]["out_bytes"]), (801, 321))
-        self.near(s["power"]["energy_wh"], 20.0 * 300 / 3600 + 2.5)
-        self.near(s["power"]["watts"]["avg"], 17.5)
-        self.near(s["power"]["watts"]["max"], 20.0)
+        self.near(s["power"]["energy_wh"], 10.5 * 300 / 3600 + 3.0 + 3.5)
+        self.near(s["power"]["watts"]["avg"], (10.5 + 18.0 + 14.0) / 3)
+        self.near(s["power"]["watts"]["max"], 18.0)
+        self.near(s["power"]["watts_on_battery_avg"], 18.0)     # by the later sample's on_ac
+        self.near(s["power"]["watts_on_ac_avg"], (10.5 + 14.0) / 2)
         self.near(s["cpu"]["busy_cores"]["max"], 1.4)
         self.near(s["cpu"]["busy_cores"]["avg"], (1.4 + 1.4 + 0.0) / 3)
         self.near(s["cpu"]["p_busy_cores"]["avg"], 2.0)
@@ -1172,6 +1371,159 @@ class CountersTest(Base):
         gaps = [e for e in ev if e["type"] == "gap"]
         self.assertEqual(len(gaps), 1)        # 1200 s is a gap; 600 s and exactly 900 s are not
         self.assertEqual((gaps[0]["start"], gaps[0]["end"], gaps[0]["duration_s"]), (T0 + 900, T0 + 2100, 1200))
+
+
+class WeightingTest(Base):
+    """A sample stands for 300 s, or for ts - prev_ts when the previous sample of the same boot is closer."""
+
+    @classmethod
+    def setUpClass(cls):
+        t = T0
+        cls.rows = [
+            S(t, 1, user_idle_s=5.0, front_app="WezTerm"),          # 300
+            S(t + 7, 1, user_idle_s=2.0, front_app="Zen"),          # 7
+            S(t + 21, 1, user_idle_s=900.0, front_app="Zen"),       # 14, away
+            S(t + 321, 1, user_idle_s=None, front_app="Zen"),       # 300, idle unknown
+            S(t + 400, 2, user_idle_s=1.0, front_app="Zen"),        # 300: 79 s later but another boot
+            S(t + 699, 2, user_idle_s=1.0, front_app="WezTerm"),    # 299
+        ]
+        cls.db = make_db(scratch("weights.db"), cls.rows)
+        cls.w = [300, 7, 14, 300, 300, 299]
+
+    def test_the_ruling_example(self):
+        db = make_db(scratch(), self.rows[:4])
+        s = self.api("summary", db=db)
+        self.assertEqual(s["coverage"]["awake_s"], 300 + 7 + 14 + 300)
+        self.assertEqual(s["coverage"]["samples"], 4)
+
+    def test_summary(self):
+        s = self.api("summary", db=self.db)
+        self.assertEqual(s["coverage"]["awake_s"], sum(self.w))
+        self.assertEqual(s["presence"]["present_s"], 300 + 7 + 300 + 299)
+        self.assertEqual(s["presence"]["known_s"], sum(self.w) - 300)
+        self.near(s["presence"]["present_pct"], 100.0 * 906 / sum(self.w))
+        self.near(s["presence"]["present_known_pct"], 100.0 * 906 / (sum(self.w) - 300))
+        self.assertEqual({a["app"]: a["seconds"] for a in s["presence"]["front_apps"]},
+                         {"WezTerm": 599, "Zen": 307})
+
+    def test_apps(self):
+        doc = self.api("apps", db=self.db)
+        self.assertEqual(doc["present_s"], 906)
+        self.assertEqual([(a["app"], a["seconds"]) for a in doc["apps"]], [("WezTerm", 599), ("Zen", 307)])
+        self.near(doc["apps"][0]["share_pct"], 100.0 * 599 / 906, abs_=1e-3)
+
+    def test_series(self):
+        doc, pts = self.points("--metrics", "awake_s,present_s", "--bucket", "raw", db=self.db)
+        self.assertEqual([p["awake_s"] for p in doc["points"]], self.w)
+        self.assertEqual([p["present_s"] for p in doc["points"]], [300, 7, 0, None, 300, 299])
+        doc, pts = self.points("--metrics", "awake_s,present_s", "--bucket", "1d", db=self.db)
+        self.assertEqual((doc["points"][0]["n"], doc["points"][0]["awake_s"], doc["points"][0]["present_s"]),
+                         (6, sum(self.w), 906))
+
+    def test_range_start_uses_the_sample_before_the_range(self):
+        # the first sample in range is 14 s after one outside it: it still weighs 14 s
+        s = self.api("summary", "--since", T0 + 21, "--until", T0 + 322, db=self.db)
+        self.assertEqual(s["coverage"]["samples"], 2)
+        self.assertEqual(s["coverage"]["awake_s"], 14 + 300)
+
+    def test_other_percentages_stay_per_sample(self):
+        rows = [S(T0, 1, mem_used=30 * GB, on_ac=1, pressure=2), S(T0 + 7, 1, mem_used=30 * GB, on_ac=1, pressure=2),
+                S(T0 + 21, 1, mem_used=30 * GB, on_ac=1, pressure=2), S(T0 + 321, 1, mem_used=10 * GB, on_ac=0,
+                                                                        pressure=1)]
+        s = self.api("summary", db=make_db(scratch(), rows))
+        self.near(s["memory"]["over_pct"]["24"], 75.0)
+        self.near(s["battery"]["on_ac_pct"], 75.0)
+        self.near(s["memory"]["pressure_warn_pct"], 75.0)
+
+    def test_fixture_has_off_schedule_samples(self):
+        self.assertGreaterEqual(TRUTH["off_schedule_samples"], 10)
+        w = weights(FIX)
+        self.assertEqual(sum(w.values()), TRUTH["awake_s"])
+        self.assertEqual(sum(1 for v in w.values() if v < 300), TRUTH["off_schedule_samples"])
+        doc = self.api("series", "--metrics", "awake_s,present_s", "--bucket", "raw")
+        self.assertEqual({p["ts"]: p["awake_s"] for p in doc["points"]}, w)
+        self.assertEqual(sum(p["present_s"] or 0 for p in doc["points"]), TRUTH["present_s"])
+
+
+ISO_RE = __import__("re").compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)([+-])(\d\d):?(\d\d)$")
+
+
+class IsoTest(Base):
+    """--iso adds `time` (local ISO 8601 with UTC offset) beside every `ts`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.spans = {"fall-back": (local(2026, 10, 31, 22), local(2026, 11, 1, 6)),
+                     "spring-forward": (local(2027, 3, 13, 22), local(2027, 3, 14, 6))}
+        rows = []
+        for a, b in cls.spans.values():
+            rows += [S(t, 1, load1=1.0) for t in range(a + 120, b, 300)]
+        cls.db = make_db(scratch("iso.db"), rows)
+
+    def check(self, ts, text):
+        self.assertIsInstance(text, str)
+        m = ISO_RE.match(text)
+        self.assertTrue(m, "not ISO 8601 with an offset: %r" % (text,))
+        lt = time.localtime(ts)
+        self.assertEqual(tuple(int(x) for x in m.groups()[:6]),
+                         (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec), text)
+        off = (1 if m.group(7) == "+" else -1) * (int(m.group(8)) * 3600 + int(m.group(9)) * 60)
+        self.assertEqual(off, lt.tm_gmtoff, "%r for ts %d" % (text, ts))
+        return off
+
+    def test_samples_on_both_sides_of_each_dst_change(self):
+        for label, (a, b) in self.spans.items():
+            with self.subTest(change=label):
+                doc = self.api("samples", "--iso", "--cols", "ts,load1", "--since", a, "--until", b, db=self.db)
+                self.assertEqual(len(doc["rows"]), (b - a) // 300)      # 9 real hours in autumn, 7 in spring
+                offs = [self.check(r["ts"], r["time"]) for r in doc["rows"]]
+                self.assertEqual(set(offs), {-7 * 3600, -8 * 3600})
+                self.assertEqual(offs, sorted(offs, reverse=(label == "fall-back")))
+                if label == "fall-back":      # 01:30 happens twice; the offset tells them apart
+                    twice = [r["time"] for r in doc["rows"] if r["time"].startswith("2026-11-01T01:32:00")]
+                    self.assertEqual(len(twice), 2)
+                    self.assertNotEqual(twice[0], twice[1])
+
+    def test_series_points(self):
+        for label, (a, b) in self.spans.items():
+            for bucket in ("raw", "1h", "2h"):
+                with self.subTest(change=label, bucket=bucket):
+                    doc = self.api("series", "--iso", "--metrics", "load1", "--bucket", bucket, "--since", a,
+                                   "--until", b, db=self.db)
+                    self.assertTrue(doc["points"])
+                    offs = {self.check(p["ts"], p["time"]) for p in doc["points"]}
+                    self.assertEqual(offs, {-7 * 3600, -8 * 3600})
+
+    def test_every_listed_resource(self):
+        cases = [(["samples", "--limit", "50"], "rows"), (["events"], "events"), (["daily"], "rows"),
+                 (["smart"], "rows"), (["notes"], "rows"), (["procs", "--by", "mem", "--name", "nvim"], "series"),
+                 (["procs", "--by", "cpu", "--name", "claude"], "series"),
+                 (["series", "--metrics", "mem_used", "--bucket", "1d"], "points")]
+        for args, key in cases:
+            with self.subTest(resource=" ".join(args[:3])):
+                plain = self.api(*args)
+                doc = self.api(*(args + ["--iso"]))
+                self.assertTrue(doc[key])
+                self.assertEqual(len(doc[key]), len(plain[key]))
+                for item, bare in zip(doc[key], plain[key]):
+                    self.check(item["ts"], item["time"])
+                    self.assertNotIn("time", bare)
+                    self.assertEqual({k: v for k, v in item.items() if k != "time"}, bare)
+        # the main fixture spans the Nov 1 change: both offsets show up
+        offs = {self.check(r["ts"], r["time"]) for r in self.api("daily", "--iso")["rows"]}
+        self.assertEqual(offs, {-7 * 3600, -8 * 3600})
+
+    def test_latest(self):
+        doc = self.api("latest", "--iso")
+        self.check(doc["sample"]["ts"], doc["sample"]["time"])
+        self.assertNotIn("time", self.api("latest")["sample"])
+
+    def test_tz_in_every_envelope(self):
+        for args in EVERY:
+            with self.subTest(resource=args[0]):
+                doc = self.api(*args)
+                self.check_tz(doc)
+        self.check_tz(self.api("status", db=make_db(scratch())))
 
 
 class NullToleranceTest(Base):
@@ -1262,18 +1614,19 @@ class SummaryTest(Base):
         self.assertEqual(c["first_ts"], TRUTH["first_ts"])
         self.assertEqual(c["last_ts"], TRUTH["last_ts"])
         self.assertEqual(c["samples"], TRUTH["samples"])
-        self.assertEqual(c["awake_s"], TRUTH["samples"] * 300)
+        self.assertEqual(c["awake_s"], TRUTH["awake_s"])
+        self.assertEqual(c["awake_s"], sum(weights(FIX).values()))
+        self.assertLess(c["awake_s"], TRUTH["samples"] * 300)       # the off-schedule samples weigh less
         self.assertEqual(c["boots"], TRUTH["boots"])
         self.near(c["span_days"], TRUTH["span_days"], rel=1e-4)
-        self.near(c["awake_h_per_day"], TRUTH["samples"] * 300 / 3600.0 / TRUTH["span_days"], rel=1e-3)
+        self.near(c["awake_h_per_day"], TRUTH["awake_s"] / 3600.0 / TRUTH["span_days"], rel=1e-4)
 
     def test_presence(self):
         p = self.summary()["presence"]
         self.assertEqual(p["present_s"], TRUTH["present_s"])
-        self.near(p["present_pct"], 100.0 * TRUTH["present_samples"] / TRUTH["samples"], msg="present_pct")
+        self.near(p["present_pct"], 100.0 * TRUTH["present_s"] / TRUTH["awake_s"], msg="present_pct")
         # v1 rows and one partial sample have no idle reading: known_s is smaller than awake_s
         self.assertEqual(p["known_s"], TRUTH["known_s"])
-        self.assertEqual(p["known_s"], 300 * TRUTH["idle_known_samples"])
         self.assertLess(p["known_s"], TRUTH["awake_s"] - 300 * 1000)
         self.near(p["present_known_pct"], TRUTH["present_known_pct"], msg="present_known_pct")
         self.near(p["present_known_pct"], 100.0 * p["present_s"] / p["known_s"])
@@ -1413,7 +1766,9 @@ class SummaryTest(Base):
         self.assertEqual(s["presence"]["present_s"], t["present_s"])
         self.assertEqual(s["presence"]["known_s"], t["known_s"])
         self.near(s["presence"]["present_known_pct"], t["present_known_pct"])
-        self.near(s["coverage"]["awake_h_per_day"], t["samples"] * 300 / 3600.0 / t["span_days"], rel=1e-3)
+        self.assertEqual(s["coverage"]["awake_s"], t["awake_s"])
+        self.near(s["coverage"]["awake_h_per_day"], t["awake_s"] / 3600.0 / t["span_days"], rel=1e-4)
+        self.near(s["presence"]["present_pct"], 100.0 * t["present_s"] / t["awake_s"])
         self.assertEqual(s["memory"]["swapout_bytes"], t["totals"]["swapout_bytes"])
         self.assertEqual(s["network"]["in_bytes"], t["totals"]["net_in_bytes"])
         self.assertEqual(s["network"]["out_bytes"], t["totals"]["net_out_bytes"])
@@ -1979,6 +2334,18 @@ class SqlTest(Base):
         self.assertEqual(query(db, "PRAGMA user_version")[0][0], 0)
         self.assertEqual(query(db, "SELECT count(*) FROM note")[0][0], 5)
 
+    def test_dedup_does_not_steal_a_real_column_name(self):
+        doc = self.api("sql", "select 1 a, 2 a, 3 a_2")
+        cols = doc["columns"]
+        self.assertEqual(len(cols), 3)
+        self.assertEqual(len(set(cols)), 3, cols)
+        self.assertEqual((cols[0], cols[2]), ("a", "a_2"))      # the real a_2 keeps its name
+        self.assertEqual([doc["rows"][0][c] for c in cols], [1, 2, 3])
+        doc = self.api("sql", "select 1 a_2, 2 a, 3 a")
+        self.assertEqual(len(set(doc["columns"])), 3, doc["columns"])
+        self.assertEqual(doc["columns"][:2], ["a_2", "a"])
+        self.assertEqual([doc["rows"][0][c] for c in doc["columns"]], [1, 2, 3])
+
     def test_duplicate_column_names_get_suffixes(self):
         doc = self.api("sql", "SELECT 1 AS a, 2 AS a, 3 AS a, 4 AS b")
         self.assertEqual(doc["columns"], ["a", "a_2", "a_3", "b"])
@@ -2171,6 +2538,33 @@ class SampleTest(Base):
         self.assertEqual(st["last_ts"], new["ts"])
         self.assertEqual(self.api("latest", db=db)["sample"]["ts"], new["ts"])
 
+    def test_two_concurrent_samples_never_store_a_partial_row(self):
+        db = copy_db(FRESH, "race.db")
+        d = os.path.dirname(db)
+        e = dict(os.environ, TZ=TZNAME, HOME=FAKE_HOME, MAC_VITALS_DB=db)
+        n0 = query(db, "SELECT count(*) FROM sample")[0][0]
+        last = query(db, "SELECT max(ts) FROM sample")[0][0]
+        for k in range(4):
+            if k:
+                time.sleep(1.1)
+            n = query(db, "SELECT count(*) FROM sample")[0][0]
+            procs = [subprocess.Popen([PY, BIN, "sample"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e,
+                                      cwd=TMP) for _ in range(2)]
+            for p in procs:
+                out, err = p.communicate(timeout=120)
+                self.assertEqual(p.returncode, 0, "concurrent sample failed: %s" % err.decode()[-600:])
+                self.assertNotIn("Traceback", err.decode())
+            self.assertIn(query(db, "SELECT count(*) FROM sample")[0][0] - n, (1, 2))
+        new = query(db, "SELECT * FROM sample WHERE ts > ? ORDER BY ts", (last,))
+        self.assertGreaterEqual(len(new), 4)
+        for r in new:
+            self.assertIsNone(r["errors"], "partial row from a concurrent sample: %s" % r["errors"])
+            for col in ("top_procs", "claude_procs", "nprocs", "mem_used", "core_ticks"):
+                self.assertIsNotNone(r[col], col)
+        with open(os.path.join(d, "prev_cpu.json")) as fh:
+            self.assertIn("procs", json.load(fh))
+        self.assertEqual([f for f in os.listdir(d) if "tmp" in f], [], "sidecar temp file left behind")
+
     def test_a_blocked_reader_does_not_cost_a_sample(self):
         # an export whose consumer is slow holds its read open; the 5-minute sampler must still get its row in
         db = os.path.join(tempfile.mkdtemp(dir=TMP), "busy.db")
@@ -2205,7 +2599,8 @@ class SampleTest(Base):
         db = scratch("new.db")
         self.run_cli(["sample"], db, timeout=180)
         self.assertEqual(query(db, "SELECT count(*) FROM sample")[0][0], 1)
-        self.assertEqual([c[1] for c in query(db, "PRAGMA table_info(sample)")], mf.COLS)
+        cols = [c[1] for c in query(db, "PRAGMA table_info(sample)")]
+        self.assertEqual(cols[:len(mf.CONTRACT_COLS)], mf.CONTRACT_COLS)
         self.assertEqual([c[1] for c in query(db, "PRAGMA table_info(note)")], ["ts", "text", "source"])
         self.assertEqual(self.api("status", db=db)["samples"], 1)
         self.assertEqual(self.api("schema", db=db)["tables"]["sample"][0]["name"], "ts")
@@ -2262,6 +2657,29 @@ class HumanTest(Base):
         out = self.run_cli(["status"], copy_db(FRESH, "status.db")).stdout
         self.assertIn("samples", out)
 
+    def test_note_help(self):
+        for args in (["note", "--help"], ["note", "-h"]):
+            with self.subTest(args=" ".join(args)):
+                db = copy_db(FIX, "note-help.db")
+                p = self.run_cli(args, db)
+                self.assertIn("note add", p.stdout + p.stderr)
+                self.assertEqual(query(db, "SELECT count(*) FROM note")[0][0], 5)
+
+    def test_report_shows_disk_in_decimal_units(self):
+        out = self.run_cli(["report"], copy_db(FIX, "report-units.db")).stdout
+        st = TRUTH["storage"]
+
+        def forms(nbytes, base):
+            gb, tb = nbytes / float(base ** 3), nbytes / float(base ** 4)
+            return {"%.1f GB" % gb, "%.0f GB" % gb, "{:,.0f} GB".format(gb), "{:,.1f} GB".format(gb),
+                    "%.1f TB" % tb, "%.2f TB" % tb, "%.3f TB" % tb}
+        for label, nbytes in (("used", st["disk_used_last"]), ("total", st["disk_total"])):
+            with self.subTest(value=label):
+                self.assertTrue(any(f in out for f in forms(nbytes, 1000)),
+                                "disk %s (%d bytes) not shown in decimal units:\n%s" % (label, nbytes, out[:3000]))
+                binary = forms(nbytes, 1024) - forms(nbytes, 1000)
+                self.assertFalse([f for f in binary if f in out], "disk %s shown in binary units" % label)
+
     def test_help(self):
         for flag in ("help", "--help", "-h"):
             with self.subTest(flag=flag):
@@ -2295,6 +2713,35 @@ class HumanTest(Base):
         self.assertEqual(p.stdout.strip(), "TUI-STUB db=%s args=x" % FIX)
 
 
+class NoOrphansTest(Base):
+    def test_killing_summary_leaves_no_child_processes(self):
+        e = dict(os.environ, TZ=TZNAME, HOME=FAKE_HOME, MAC_VITALS_DB=FIX)
+        for delay in (0.05, 0.15, 0.3):
+            with self.subTest(delay=delay):
+                p = subprocess.Popen([PY, BIN, "api", "summary"], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, env=e, cwd=TMP, start_new_session=True)
+                pgid = p.pid          # its own session and process group: any child lands in it
+                try:
+                    time.sleep(delay)
+                    p.kill()
+                    p.wait(timeout=10)
+                    time.sleep(0.3)
+                    try:
+                        os.killpg(pgid, 0)
+                        alive = True
+                    except ProcessLookupError:
+                        alive = False
+                    if alive:
+                        left = subprocess.run(["/bin/ps", "-o", "pid=,command=", "-g", str(pgid)],
+                                              capture_output=True, text=True).stdout
+                        self.fail("processes left in the killed summary's group:\n%s" % left)
+                finally:
+                    try:
+                        os.killpg(pgid, 9)
+                    except OSError:
+                        pass
+
+
 class FixtureSelfTest(unittest.TestCase):
     """The generator itself: deterministic, and it contains what its docstring promises."""
 
@@ -2314,6 +2761,23 @@ class FixtureSelfTest(unittest.TestCase):
         subprocess.run([PY, gen, c, "--days", "12", "--seed", "6", "--end", str(END)], check=True,
                        capture_output=True)
         self.assertNotEqual(dump(a), dump(c))
+
+    def test_unused_accumulators_would_change_power(self):
+        # guard: reading the battery term from batt_power_acc would move power_w by about 25 W
+        rows = query(FIX, "SELECT * FROM sample WHERE batt_power_acc_n IS NOT NULL ORDER BY ts")
+        off = n = 0
+        for a, b in zip(rows, rows[1:]):
+            dt = b["ts"] - a["ts"]
+            if a["boot_ts"] == b["boot_ts"] and 0 < dt <= 900 and a["on_ac"] == 1 and b["on_ac"] == 1 \
+                    and a["batt_ma"] is not None and b["batt_ma"] is not None \
+                    and b["batt_power_acc_n"] > a["batt_power_acc_n"]:
+                alt = (b["batt_power_acc"] - a["batt_power_acc"]) / float(b["batt_power_acc_n"] - a["batt_power_acc_n"])
+                real = (a["batt_mv"] * a["batt_ma"] + b["batt_mv"] * b["batt_ma"]) / 2.0 / 1000.0
+                n += 1
+                off += alt / 1000.0 - real / 1000.0 > 5.0
+        self.assertGreater(n, 4000)
+        self.assertGreater(off, 0.95 * n)
+        self.assertGreater(query(FIX, "SELECT max(batt_dis_acc_n) FROM sample")[0][0], 0)
 
     def test_contents(self):
         t = TRUTH
@@ -2335,7 +2799,8 @@ class FixtureSelfTest(unittest.TestCase):
             if a["boot_ts"] != b["boot_ts"] or b["ts"] - a["ts"] > 900:
                 self.assertIsNone(b["top_cpu"])
             if a["boot_ts"] != b["boot_ts"]:      # every cumulative counter restarts at a boot
-                for k in ("swapouts", "io_written", "io_read", "net_in", "power_acc", "power_acc_n", "pageins"):
+                for k in ("swapouts", "io_written", "io_read", "net_in", "power_acc", "power_acc_n", "pageins",
+                          "power_in_acc", "power_in_acc_n", "batt_power_acc", "batt_power_acc_n"):
                     if a[k] is not None and b[k] is not None:
                         self.assertLess(b[k], a[k], k)
         for r in rows:

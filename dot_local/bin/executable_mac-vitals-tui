@@ -22,7 +22,7 @@ file never opens the database and never recomputes a metric. The CLI is found
 as $MAC_VITALS_BIN, else a sibling `mac-vitals` / `executable_mac-vitals`,
 else `mac-vitals` on PATH. $MAC_VITALS_DB is passed through untouched.
 
-Loading: one batch of CLI calls at a time (at most 6 processes). It fetches
+Loading: at most 6 CLI processes at a time; calls nothing needs any more are ended. It fetches
 what the visible screen and the overview need; other screens load when opened.
 Every minute it asks only `api status`, and refetches when a new sample exists.
 
@@ -37,19 +37,19 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
 from rich.align import Align
 from rich.text import Text
-from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -89,7 +89,7 @@ SCREEN_KEYS = [s[0] for s in SCREENS]
 # What a screen draws from. BASE feeds the overview and every side panel.
 BASE = ("status", "summary", "s_mem", "s_cpu", "s_disk", "s_power", "s_presence")
 SCREEN_NEEDS = {
-    "overview": (), "memory": ("latest",), "cpu": (), "storage": (), "power": ("latest",),
+    "overview": ("latest",), "memory": ("latest",), "cpu": (), "storage": (), "power": ("latest",),
     "apps": ("apps",), "processes": ("procs_mem", "procs_cpu"), "events": ("events",),
 }
 GLOBAL = ("status", "latest")  # the same for every range
@@ -134,57 +134,61 @@ def parse_reply(args: list[str], out: str, err: str, code: int) -> dict | ApiErr
     return doc
 
 
-class Batch:
-    """One set of `mac-vitals api` calls that can be killed as a unit."""
+class Call:
+    """One `mac-vitals api` call, in its own process group so that ending it ends all of it."""
 
-    def __init__(self, rkey: str, jobs: dict[str, list[str]], forced: bool, sel: Any, probe: bool = False):
-        self.rkey, self.jobs, self.forced, self.sel, self.probe = rkey, jobs, forced, sel, probe
+    def __init__(self, rkey: str, key: str, args: list[str], sel: Any, wave: int, ver0: Any, probe: bool = False):
+        self.rkey, self.key, self.args, self.sel, self.wave, self.ver0, self.probe = rkey, key, args, sel, wave, ver0, probe
+        self.ident = ("*" if key in GLOBAL else rkey, key, sel if key == "proc" else None)
         self.cancelled = False
-        self.done_keys: list[str] = []
-        self._procs: set[subprocess.Popen] = set()
+        self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
 
-    def call(self, args: list[str], timeout: float = 120) -> dict | ApiError | None:
-        """Run one call. None means the batch was cancelled and the result does not matter."""
+    def run(self, timeout: float = 120) -> dict | ApiError | None:
+        """None means the call was cancelled and the result does not matter."""
         if self.cancelled:
             return None
         cli = find_cli()
         if not cli:
             return ApiError("no_cli", "mac-vitals was not found (set MAC_VITALS_BIN, or put it on PATH)")
         try:
-            p = subprocess.Popen([PYTHON, cli, "api", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 stdin=subprocess.DEVNULL, text=True)
+            p = subprocess.Popen([PYTHON, cli, "api", *self.args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 stdin=subprocess.DEVNULL, text=True, start_new_session=True)
         except OSError as e:
             return ApiError("no_cli", "could not run %s: %s" % (cli, e))
         with self._lock:
-            self._procs.add(p)
+            self._proc = p
             if self.cancelled:
-                p.terminate()
+                self._signal(signal.SIGTERM)
         try:
             out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            p.kill()
+            self._signal(signal.SIGKILL)
             p.communicate()
-            return ApiError("timeout", "mac-vitals api %s took longer than %ds" % (args[0], timeout))
+            return ApiError("timeout", "mac-vitals api %s took longer than %ds" % (self.args[0], timeout))
         except Exception as e:
-            p.kill()
+            self._signal(signal.SIGKILL)
             return ApiError("internal", "%s: %s" % (type(e).__name__, e))
-        finally:
-            with self._lock:
-                self._procs.discard(p)
         if self.cancelled:
             return None
-        return parse_reply(args, out, err, p.returncode)
+        return parse_reply(self.args, out, err, p.returncode)
 
-    def cancel(self) -> None:
-        self.cancelled = True
-        with self._lock:
-            procs = list(self._procs)
-        for p in procs:
+    def _signal(self, sig: int) -> None:
+        p = self._proc
+        if p is None or p.poll() is not None:
+            return
+        try:
+            os.killpg(p.pid, sig)  # the CLI and anything it started
+        except OSError:
             try:
-                p.terminate()
+                p.send_signal(sig)
             except OSError:
                 pass
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            self._signal(signal.SIGTERM)
 
 
 def job_args(key: str, since: str | None, sel: tuple[str, str] | None) -> list[str]:
@@ -471,6 +475,7 @@ def time_ticks(t0: float, t1: float, maxn: int) -> tuple[list[float], list[str]]
         ts = dt.timestamp()
         if ts < t0 or ts > t1 or (ticks and ts <= ticks[-1]):
             continue
+        dt = datetime.fromtimestamp(ts)  # a wall-clock time a DST change skips lands an hour on: label what it is
         if unit in ("min", "hour"):
             label = dt.strftime("%b %-d") if (dt.hour, dt.minute) == (0, 0) else dt.strftime("%H:%M")
         elif unit == "day":
@@ -538,13 +543,14 @@ class TimeChart(PlotextPlot):
     def show(self, lines: list[tuple[str, list[tuple[float, float]]]], bucket_s: Any, *,
              ymin: float | None = 0.0, ymax: float | None = None,
              hlines: tuple[tuple[float, str], ...] = (), yfmt: Callable[[float], str] | None = None,
-             bars: bool = False, gap: float | None = None, yticks: list[float] | None = None) -> None:
+             bars: bool = False, gap: float | None = None, yticks: list[float] | None = None,
+             xspan: tuple[float, float] | None = None) -> None:
         lines = [(c, p) for c, p in lines if p]
         if not lines:
             self.message("no data in this range")
             return
         self._spec = dict(lines=lines, bucket=bucket_s, ymin=ymin, ymax=ymax, hlines=hlines,
-                          yfmt=yfmt, bars=bars, gap=gap, yticks=yticks)
+                          yfmt=yfmt, bars=bars, gap=gap, yticks=yticks, xspan=xspan)
         self._msg = None
         self._replot()
 
@@ -575,6 +581,8 @@ class TimeChart(PlotextPlot):
         ts = [t for _, p in s["lines"] for t, _ in p]
         vals = [v for _, p in s["lines"] for _, v in p]
         t0, t1 = min(ts), max(ts) + step
+        if s["xspan"]:  # share another chart's time range
+            t0, t1 = min(t0, s["xspan"][0]), max(t1, s["xspan"][1] + step)
         ymin, ymax = s["ymin"], s["ymax"]
         if ymin is None:  # a level that barely moves (disk used): zoom in on its own range
             lo, hi = min(vals), max(vals)
@@ -719,7 +727,9 @@ class FootBar(Widget):
         app: VitalsApp = self.app  # type: ignore[assignment]
         w = self.size.width
         extra = {"processes": "  [b]↑↓ tab[/b] pick process", "events": "  [b]g[/b] sleep gaps"}.get(app.screen_key, "")
-        if app.pending:
+        if app.load_error:
+            right = Text(clip(app.load_error, max(10, w // 2)) + " ", style=RED)
+        elif app.pending:
             right = Text("loading %d… " % app.pending, style=YELLOW)
         elif app.updated_at:
             right = Text("%s %s " % ("checked" if w >= 90 else "✓", datetime.fromtimestamp(app.updated_at).strftime("%H:%M:%S")))
@@ -826,8 +836,12 @@ class VitalsApp(App[None]):
         self.glob: dict[str, Any] = {}               # status, latest
         self.tags: dict[tuple[str, str], Any] = {}   # (range or "*", key) -> data version it was fetched at
         self.version: Any = None                     # status.last_ts: changes when a new sample lands
-        self.batch: Batch | None = None
-        self.pending = 0
+        self.inflight: dict[tuple, Call] = {}        # the CLI calls running or queued right now (6 run at once)
+        self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="vitals-cli")
+        self.wave = 0                                # counts the times calls were started
+        self.status_wave = -1                        # the wave of the last status answer
+        self.done_wave: dict[tuple[str, str], tuple[int, Any]] = {}
+        self.load_error: str | None = None
         self.updated_at: float | None = None
         self.show_gaps = False
         self.narrow = False
@@ -930,6 +944,7 @@ class VitalsApp(App[None]):
         self.kick()
 
     def action_reload(self) -> None:
+        self.load_error = None
         self.kick(force=True)
 
     def action_gaps(self) -> None:
@@ -944,12 +959,24 @@ class VitalsApp(App[None]):
         self._quitting = True
         if self._kick_timer is not None:
             self._kick_timer.stop()
-        if self.batch:
-            self.batch.cancel()  # terminate the CLI calls so nothing holds the exit up
-            self.batch = None
+        self._drop_all()  # terminate the CLI calls so nothing holds the exit up
         self.exit()
 
-    # ---- loading: one batch at a time
+    def on_unmount(self) -> None:
+        self._quitting = True
+        self._drop_all()
+
+    def _drop_all(self) -> None:
+        calls, self.inflight = list(self.inflight.values()), {}
+        for c in calls:
+            c.cancel()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    # ---- loading: at most 6 CLI processes; a call nothing needs any more is terminated
+
+    @property
+    def pending(self) -> int:
+        return sum(1 for c in self.inflight.values() if not c.probe)
 
     def needed(self) -> list[str]:
         keys = list(BASE) + list(SCREEN_NEEDS[self.screen_key])
@@ -957,10 +984,11 @@ class VitalsApp(App[None]):
             keys.append("proc")
         return keys
 
-    def tag_for(self, key: str, sel: Any = MISSING) -> Any:
+    def tag_for(self, key: str, sel: Any = MISSING, version: Any = MISSING) -> Any:
+        version = self.version if version is MISSING else version
         if key == "proc":
-            return (self.version, self._proc_sel if sel is MISSING else sel)
-        return self.version
+            return (version, self._proc_sel if sel is MISSING else sel)
+        return version
 
     def stale(self, force: bool = False) -> list[str]:
         out = []
@@ -982,6 +1010,8 @@ class VitalsApp(App[None]):
         self._kick_timer = self.set_timer(DEBOUNCE_S, self._go)
 
     def _go(self) -> None:
+        """Make the calls in flight match what is shown: keep the ones still wanted, start the
+        missing ones, terminate the ones nothing needs."""
         self._kick_timer = None
         if self._quitting:
             return
@@ -989,76 +1019,92 @@ class VitalsApp(App[None]):
         keys = self.stale(force)
         if force and "status" not in keys:
             keys.insert(0, "status")
-        b = self.batch
-        if b is not None:
-            same = b.rkey == self.range_key and b.sel == self._proc_sel and set(keys) <= set(b.jobs)
-            if same and (b.forced or not force):
-                return  # what is wanted is already on its way
-            b.cancel()
-            self.batch = None
-            self.pending = 0
-        if keys:
-            self._start(keys, force)
+        since = next(r[1] for r in RANGES if r[0] == self.range_key)
+        want = {}
+        for k in keys:
+            c = Call(self.range_key, k, job_args(k, since, self._proc_sel), self._proc_sel, self.wave + 1, self.version)
+            want[c.ident] = c
+        for ident, c in list(self.inflight.items()):
+            if ident not in want and c.key != "status":
+                del self.inflight[ident]
+                c.cancel()
+        new = [c for ident, c in want.items() if ident not in self.inflight]
+        if new:
+            self.wave += 1
+            for c in new:
+                self._submit(c)
         self._bars()
 
-    def _start(self, keys: list[str], forced: bool, probe: bool = False) -> None:
-        since = next(r[1] for r in RANGES if r[0] == self.range_key)
-        b = Batch(self.range_key, {k: job_args(k, since, self._proc_sel) for k in keys}, forced, self._proc_sel, probe)
-        self.batch = b
-        self.pending = 0 if probe else len(keys)
-        self._run(b)
+    def _submit(self, c: Call) -> None:
+        self.inflight[c.ident] = c
+        try:
+            self.pool.submit(self._work, c)
+        except RuntimeError:  # the pool is shut: the app is quitting
+            self.inflight.pop(c.ident, None)
 
     def _tick(self) -> None:
         """Every minute: is there a new sample? Only then is anything refetched."""
-        if self.batch is not None or self._kick_timer is not None or self._quitting:
+        if self.inflight or self._kick_timer is not None or self._quitting:
             return
-        self._start(["status"], False, probe=True)
+        self.wave += 1
+        self._submit(Call(self.range_key, "status", job_args("status", None, None), None, self.wave, self.version, probe=True))
 
-    @work(thread=True, group="load")
-    def _run(self, b: Batch) -> None:
+    def _work(self, c: Call) -> None:
+        """Worker thread: run one call and hand the answer to the UI thread, whatever happens."""
         try:
-            with ThreadPoolExecutor(max_workers=6) as ex:
-                futs = {ex.submit(b.call, args): key for key, args in b.jobs.items()}
-                for f in as_completed(futs):
-                    try:
-                        doc = f.result()
-                    except Exception as e:
-                        doc = ApiError("internal", "%s: %s" % (type(e).__name__, e))
-                    if doc is not None and not b.cancelled:
-                        self.call_from_thread(self._apply, b, futs[f], doc)
-            self.call_from_thread(self._finish, b)
+            doc = c.run()
+        except BaseException as e:
+            doc = ApiError("internal", "%s: %s" % (type(e).__name__, e))
+        try:
+            self.call_from_thread(self._done, c, doc)
         except Exception:
-            pass  # the app is shutting down
+            pass  # no UI thread to tell: the app has shut down
 
-    def _apply(self, b: Batch, key: str, doc: Any) -> None:
-        if b.cancelled:
-            return
-        scope = "*" if key in GLOBAL else b.rkey
+    def _done(self, c: Call, doc: Any) -> None:
+        """UI thread. The call always leaves `inflight`, so a failure here cannot stall loading."""
+        try:
+            if self.inflight.get(c.ident) is not c:
+                return  # cancelled or superseded
+            del self.inflight[c.ident]
+            if doc is not None and not c.cancelled:
+                self._apply(c, doc)
+        except Exception as e:
+            self.load_error = "could not use the answer to api %s: %s: %s" % (c.args[0], type(e).__name__, e)
+        finally:
+            if not self._quitting:
+                try:
+                    self._bars()
+                    if not self.inflight:
+                        self._finish()
+                except Exception as e:
+                    self.load_error = "%s: %s" % (type(e).__name__, e)
+
+    def _apply(self, c: Call, doc: Any) -> None:
+        key = c.key
+        scope = "*" if key in GLOBAL else c.rkey
         if key in GLOBAL:
             self.glob[key] = doc
         else:
-            self.cache.setdefault(b.rkey, {})[key] = doc
-        b.done_keys.append(key)
+            self.cache.setdefault(c.rkey, {})[key] = doc
         if key == "status":
             self.version = doc.get("last_ts") if isinstance(doc, dict) else None
-            for k in b.done_keys:  # everything in this batch was read at this version
-                self.tags[("*" if k in GLOBAL else b.rkey, k)] = self.tag_for(k, b.sel)
+            self.status_wave = c.wave
+            for (sc, k), (wv, sel) in self.done_wave.items():
+                if wv >= c.wave:  # started together with this status call: read at this version
+                    self.tags[(sc, k)] = self.tag_for(k, sel)
         else:
-            self.tags[(scope, key)] = self.tag_for(key, b.sel)
-        if b is self.batch and not b.probe:
-            self.pending = max(0, self.pending - 1)
-        if b.rkey == self.range_key:
+            # a call started before the last status answer may have read older data
+            version = self.version if c.wave >= self.status_wave else c.ver0
+            self.tags[(scope, key)] = self.tag_for(key, c.sel, version)
+            self.done_wave[(scope, key)] = (c.wave, c.sel)
+        if key in GLOBAL or c.rkey == self.range_key:
             self.render_key(key)
-        self._bars()
 
-    def _finish(self, b: Batch) -> None:
-        if b is not self.batch or b.cancelled or self._quitting:
-            return
-        self.batch = None
-        self.pending = 0
+    def _finish(self) -> None:
+        """Nothing is in flight any more."""
         self.updated_at = time.time()
         self._bars()
-        if "status" in b.jobs and self._kick_timer is None and self.stale():
+        if self._kick_timer is None and self.stale():
             self._go()  # a new sample exists (or the first status just arrived): fetch what is shown
 
     def get(self, key: str) -> Any:
@@ -1074,7 +1120,7 @@ class VitalsApp(App[None]):
 
     @property
     def idle(self) -> bool:
-        return self.batch is None and self._kick_timer is None and self._mute_timer is None
+        return not self.inflight and self._kick_timer is None and self._mute_timer is None
 
     # ---- health
 
@@ -1327,9 +1373,9 @@ class VitalsApp(App[None]):
                          A(over, " · P peak ", (num(g(cpu, "p_busy_cores", "max")), B), " of %s" % np_), over)),
                 (3, pick(w, Text("GPU average %s, over half busy %s · throttled for heat %s" % (
                     pct(g(s, "gpu", "util", "avg")), pct(g(s, "gpu", "over_50_pct")),
-                    pct(sum_opt(cpu.get("thermal_moderate_pct"), cpu.get("thermal_heavy_pct")))), style=DIM),
+                    pct(cpu.get("thermal_moderate_pct"))), style=DIM),
                     Text("GPU average %s · hot %s" % (pct(g(s, "gpu", "util", "avg")),
-                         pct(sum_opt(cpu.get("thermal_moderate_pct"), cpu.get("thermal_heavy_pct")))), style=DIM))),
+                         pct(cpu.get("thermal_moderate_pct"))), style=DIM))),
                 (0, verdict(kind, short)),
             ], w, h)
 
@@ -1393,6 +1439,13 @@ class VitalsApp(App[None]):
         def c_power(w: int, h: int) -> Text:
             wa, w95, wm = num(g(pw, "watts", "avg"), 1, " W"), num(g(pw, "watts", "p95"), 0, " W"), num(g(pw, "watts", "max"), 0, " W")
             ob, oa = num(pw.get("watts_on_battery_avg"), 1, " W"), num(pw.get("watts_on_ac_avg"), 1, " W")
+            if not isnum(g(pw, "watts", "avg")) and not isnum(pw.get("energy_wh")):
+                now = power_now(self.ok("latest"))
+                words = textwrap.wrap(power_gap_words(sp, self.range_words), max(10, w))
+                rows = [(0 if i == 0 else 2, Text(ln, style=DIM)) for i, ln in enumerate(words)]
+                if isnum(now):
+                    rows.append((1, A(("at the last sample " if self.is_stale() else "right now ", DIM), (num(now, 1, " W"), B))))
+                return fit(rows, w, h)
             return fit([
                 (0, pick(w, A("average ", (wa, B), " · p95 %s · peak %s" % (w95, wm)), A("avg ", (wa, B), " · p95 %s · peak %s" % (w95, wm)),
                          A("avg ", (wa, B), " · peak %s" % wm))),
@@ -1400,6 +1453,8 @@ class VitalsApp(App[None]):
                 (0, pick(w, "on battery %s · plugged in %s" % (ob, oa), "battery %s · plugged %s" % (ob, oa))),
                 (2, pick(w, Text("energy used %s in this range" % energy(pw.get("energy_wh")), style=DIM),
                          Text("energy used %s" % energy(pw.get("energy_wh")), style=DIM))),
+                *([(1, A(("at the last sample " if self.is_stale() else "right now ", DIM), (num(power_now(self.ok("latest")), 1, " W"), B)))]
+                  if isnum(power_now(self.ok("latest"))) else []),
             ], w, h)
 
         def c_presence(w: int, h: int) -> Text:
@@ -1585,8 +1640,8 @@ class VitalsApp(App[None]):
                  ("E of %s" % (c.get("n_ecores") or 4), c.get("e_busy_cores"), f),
                  ("load avg", c.get("load1"), f)])
         l.head("Heat")
-        l.kv("warm (moderate throttling)", pct(c.get("thermal_moderate_pct")))
-        l.kv("hot (heavy throttling)", pct(c.get("thermal_heavy_pct")))
+        l.kv("throttled, moderate or worse", pct(c.get("thermal_moderate_pct")))
+        l.kv("  of which heavy", pct(c.get("thermal_heavy_pct")))
         gp = s.get("gpu") if isinstance(s.get("gpu"), dict) else {}
         l.head("GPU")
         l.dists([("busy %", gp.get("util"), lambda v: num(v, 0)),
@@ -1699,7 +1754,12 @@ class VitalsApp(App[None]):
             b.message("")
             return
         bk = doc.get("bucket_s")
-        a.show([(YELLOW, pts(doc, "power_w:max")), (ORANGE, pts(doc, "power_w"))], bk)
+        avg = pts(doc, "power_w")
+        if avg:
+            every = [p["ts"] for p in doc.get("points") or [] if isinstance(p, dict) and isnum(p.get("ts"))]
+            a.show([(YELLOW, pts(doc, "power_w:max")), (ORANGE, avg)], bk, xspan=(min(every), max(every)))
+        else:
+            a.message(power_gap_words(doc, self.range_words))
         b.show([(GREEN, pts(doc, "batt_pct"))], bk, ymax=100.0)
 
     def side_power(self) -> None:
@@ -1712,13 +1772,20 @@ class VitalsApp(App[None]):
         cov = s.get("coverage") if isinstance(s.get("coverage"), dict) else {}
         span_s, awake_s = cover(cov)
         l.head("Power draw, W")
-        l.dists([("system", p.get("watts"), lambda v: num(v, 1 if isnum(v) and v < 100 else 0))])
-        l.kv("average on battery", num(p.get("watts_on_battery_avg"), 1, " W"))
-        l.kv("average plugged in", num(p.get("watts_on_ac_avg"), 1, " W"))
+        sp = self.ok("s_power")
+        start = power_start(sp)
         e = p.get("energy_wh")
-        l.kv("energy in this range", energy(e), "bold")
-        if isnum(e) and awake_s >= 86400:
-            l.kv("  per awake day", "%.0f Wh" % (e / (awake_s / 86400)))
+        if not isnum(g(p, "watts", "avg")) and not isnum(e):
+            l.note(power_gap_words(sp, self.range_words), YELLOW)
+        else:
+            l.dists([("system", p.get("watts"), lambda v: num(v, 1 if isnum(v) and v < 100 else 0))])
+            l.kv("average on battery", num(p.get("watts_on_battery_avg"), 1, " W"))
+            l.kv("average plugged in", num(p.get("watts_on_ac_avg"), 1, " W"))
+            l.kv("energy in this range", energy(e), "bold")
+            if start is not None and start[1]:
+                l.note("Power is recorded from %s on; earlier samples in this range have none." % when(start[0]))
+            elif isnum(e) and awake_s >= 86400:
+                l.kv("  per awake day", "%.0f Wh" % (e / (awake_s / 86400)))
         l.head("Battery")
         h = b.get("health_pct")
         row = bar(h / 100 if isnum(h) else None, l.w - 13, GREEN if not isnum(h) or h >= 80 else RED)
@@ -1740,8 +1807,8 @@ class VitalsApp(App[None]):
         if isinstance(la, dict):
             l.head(self.now_head(la.get("ts")))
             l.kv("charge", "%s%s" % (num(la.get("batt_pct"), 0, "%"), " · plugged in" if la.get("on_ac") else " · on battery"))
-            if isnum(la.get("sys_power_mw")):
-                l.kv("system load", num(la["sys_power_mw"] / 1000, 1, " W"))
+            now = power_now(self.ok("latest"))
+            l.kv("machine draw", num(now, 1, " W") if isnum(now) else "not recorded yet", "" if isnum(now) else DIM)
             if isnum(la.get("adapter_w")) and la.get("adapter_w"):
                 l.kv("adapter", num(la.get("adapter_w"), 0, " W"))
         l.note("Apple rates this battery for 1000 cycles at 80% health.")
@@ -2097,6 +2164,32 @@ def disk_verdict(sto: dict) -> tuple[bool | None, str, str]:
     if used > 0.8e12:
         return True, "1 TB would be %s full" % pct(used / 1e10), ""
     return False, "would fit in 1 TB (%s of it)" % pct(used / 1e10), ""
+
+
+def power_now(latest: Any) -> Any:
+    """Instantaneous machine draw in W at the last sample (a derived value in `api latest`)."""
+    v = g(latest, "derived", "power_now_w")
+    return v if isnum(v) else g(latest, "sample", "power_now_w")
+
+
+def power_start(doc: Any) -> tuple[float, bool] | None:
+    """(time of the first point with power in a series doc, whether points without power come
+    before it), or None when the doc has no power at all."""
+    first = None
+    for p in g(doc, "points") or []:
+        if isinstance(p, dict) and isnum(p.get("ts")):
+            first = p["ts"] if first is None else first
+            if isnum(p.get("power_w")):
+                # an interval needs two samples, so a short lead without power is normal
+                return p["ts"], p["ts"] - first > max(1800.0, 2 * nz(g(doc, "bucket_s")))
+    return None
+
+
+def power_gap_words(doc: Any, range_words: str) -> str:
+    if doc is None:
+        return "Power: loading…"
+    return ("No power recorded in the %s yet. Power draw is measured from the first sample taken "
+            "after the sampler update; older samples have none." % range_words)
 
 
 def growth_words(sto: dict, cov: dict) -> list[str]:

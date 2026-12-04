@@ -27,7 +27,12 @@ What is in the data (default 60 days, ~9.5k samples):
     cpu_idle wraps in the first boot (v1 era), and in a later v2 boot the
     aggregate cpu_idle, core 5's idle and core 0's user counters all wrap.
   * the first 15 % of samples are "v1": every column from n_ecores on is
-    NULL. top_cpu is also NULL on the first sample after a boot or a gap.
+    NULL. The next 15 % have the v2 columns but not the v3 power columns
+    (batt_ma .. power_in_acc_n): only the old, unused sys_power_mw /
+    power_acc / power_acc_n, so power_w is null there. top_cpu is also NULL
+    on the first sample after a boot or a gap.
+  * six bursts of off-schedule samples (5 to 100 s after a regular one), for
+    the time-weighting rule: such a sample weighs ts - prev_ts, not 300 s.
   * counters keep running while asleep (dark wakes: network, disk, a few
     ticks), so a reader that does not exclude gaps gets larger totals.
   * memory 20 to 44.6 GB of 48 GB with a daily ramp; two pressure episodes
@@ -36,7 +41,12 @@ What is in the data (default 60 days, ~9.5k samples):
     busy; cores 0..3 are the E-cores. GPU low with a few video stretches.
   * disk_used growing ~1.2 GB/day with noise, purges and big downloads.
   * battery sessions (on_ac, batt_pct, cycles ticking up, nominal capacity
-    drifting down), power accumulators, adapter_w NULL on battery.
+    drifting down), adapter_w NULL on battery. The v3 power columns are
+    physically consistent: batt_raw_mah falls on battery at the simulated
+    load and rises while charging, batt_ma is the matching current, the
+    adapter input is load + charge power (its accumulator counts zeros on
+    battery), batt_mv follows the charge. batt_power_acc / batt_dis_acc
+    (stored, unused) are deliberately wrong by 25 W and 2x.
   * presence (user_idle_s), lid_closed on docked stretches, front apps, top
     memory and CPU processes.
   * about ten partial samples: `errors` set and that collector's columns NULL.
@@ -87,9 +97,17 @@ SAMPLE_COLS = [
     ("adapter_w", "INTEGER"), ("net_in", "INTEGER"), ("net_out", "INTEGER"),
     ("gpu_mem_inuse", "INTEGER"), ("gpu_mem_alloc", "INTEGER"),
     ("pageins", "INTEGER"), ("compressions", "INTEGER"), ("decompressions", "INTEGER"),
+    # v3: power from the battery gauge and the adapter input
+    ("batt_ma", "INTEGER"), ("batt_mv", "INTEGER"), ("batt_raw_mah", "INTEGER"),
+    ("power_in_mw", "INTEGER"), ("power_in_acc", "INTEGER"), ("power_in_acc_n", "INTEGER"),
+    # stored but used by no metric; the fixture fills them with values that would change power_w
+    ("batt_power_acc", "INTEGER"), ("batt_power_acc_n", "INTEGER"),
+    ("batt_dis_acc", "INTEGER"), ("batt_dis_acc_n", "INTEGER"),
 ]
 COLS = [c for c, _ in SAMPLE_COLS]
 V2_COLS = COLS[COLS.index("n_ecores"):]
+V3_COLS = COLS[COLS.index("batt_ma"):]
+CONTRACT_COLS = list(COLS)
 JSON_COLS = ("top_procs", "core_ticks", "top_cpu")
 
 SCHEMA = """
@@ -114,7 +132,9 @@ CREATE TABLE note (ts INTEGER, text TEXT, source TEXT);
 ERROR_KINDS = [
     ("battery: Command '['/usr/sbin/ioreg', '-a', '-r', '-n', 'AppleSmartBattery']' timed out after 30 seconds",
      ["on_ac", "batt_pct", "batt_cycles", "batt_nominal", "batt_design", "batt_temp_c",
-      "sys_power_mw", "power_acc", "power_acc_n", "adapter_w"]),
+      "sys_power_mw", "power_acc", "power_acc_n", "adapter_w",
+      "batt_ma", "batt_mv", "batt_raw_mah", "power_in_mw", "power_in_acc", "power_in_acc_n",
+      "batt_power_acc", "batt_power_acc_n", "batt_dis_acc", "batt_dis_acc_n"]),
     ("gpu: Command '['/usr/sbin/ioreg', '-a', '-r', '-d', '1', '-c', 'IOAccelerator']' timed out after 30 seconds",
      ["gpu_util", "gpu_mem_inuse", "gpu_mem_alloc"]),
     ("vm: 'Anonymous pages'",
@@ -231,6 +251,15 @@ def build_timeline(rng, start, end, days):
             drop.add(i + j)
         i += run + 2 if run else 1
     stamps = [s for i, s in enumerate(stamps) if i not in drop]
+    # off-schedule samples: someone ran `mac-vitals sample` by hand, seconds or a minute after a regular one
+    m = len(stamps)
+    extra = []
+    for f, offsets in ((0.07, (7, 21)), (0.28, (7, 21)), (0.50, (60,)), (0.66, (5, 12, 40, 100)),
+                       (0.77, (7,)), (0.95, (30, 90))):
+        i = int(f * m)
+        if 0 < i < m - 8 and stamps[i + 1][0] - stamps[i][0] == INTERVAL:
+            extra += [(stamps[i][0] + o, stamps[i][1]) for o in offsets]
+    stamps = sorted(stamps + extra)
     return [s[0] for s in stamps], offs, [s[1] for s in stamps]
 
 
@@ -268,6 +297,7 @@ def generate(out, days, seed, end):
     if n < 20:
         raise SystemExit("too few samples (%d); use --days >= 1" % n)
     v1_n = int(0.15 * n)
+    v2_n = int(0.30 * n)
 
     # ---- boots
     boot_at = {0: ts_list[0] - int(rng.uniform(1.5, 3.0) * 86400)}
@@ -329,6 +359,7 @@ def generate(out, days, seed, end):
     claude_n = 6
     disk_used = 1.240e12
     on_ac, batt, discharged, cycles0 = 1, 100.0, 37.0, 361
+    raw_mah, batt_mv = 5592.0, 12800
     nominal0 = 5592
     awake_in_boot = 0
     sleeps = dark = wakes = 0
@@ -362,7 +393,10 @@ def generate(out, days, seed, end):
                  "decompressions": int(600000 * (k - 1)),
                  "io_read": int(rng.uniform(3, 6) * GB * k), "io_written": int(rng.uniform(0.5, 1.0) * GB * k),
                  "net_in": int(rng.uniform(5, 50) * MB * k), "net_out": int(rng.uniform(2, 20) * MB * k),
-                 "power_acc": int(21000 * up / 10), "power_acc_n": int(up / 10)}
+                 "power_acc": int(21000 * up / 10), "power_acc_n": int(up / 10),
+                 "power_in_acc": int(30000 * up / 10), "power_in_acc_n": int(up / 10),
+                 "batt_power_acc": int(26000 * up / 10), "batt_power_acc_n": int(up / 10),
+                 "batt_dis_acc": 0, "batt_dis_acc_n": 0}
             cores = []
             for j in range(NCPU):
                 tot = int(100 * min(up, 86400 * 3))
@@ -495,20 +529,54 @@ def generate(out, days, seed, end):
             c["power_acc"] += int(round(mean_mw * dn))
             c["power_acc_n"] += dn
 
-        # battery
+        # battery. raw_mah is the state; the pack voltage follows the state of charge. The load is
+        # mean_mw: on battery the pack supplies it, on AC the adapter supplies load + charge power.
+        cap = nominal0 - int((ts - start) / (8 * 86400))      # full-charge capacity, mAh
+        ac_during = on_ac                                     # the state that held over the interval just ended
+        hours = awake_dt / 3600.0
+        charge_mw = 0.0
         if gap:
-            batt = 100.0 if on_ac else max(3.0, batt - (dt / 3600.0) * 0.5)
-        if on_ac:
-            batt = min(100.0, batt + 4.0 * awake_dt / INTERVAL)
+            raw_mah = float(cap) if on_ac else max(0.03 * cap, raw_mah - cap * 0.005 * dt / 3600.0)
+        if new_boot:
+            pass
+        elif on_ac:
+            if raw_mah < cap - 1:
+                charge_mw = 55000.0 if raw_mah < 0.8 * cap else 18000.0
+                d_mah = charge_mw * hours * 1000.0 / batt_mv
+                if raw_mah + d_mah > cap:
+                    d_mah = cap - raw_mah
+                    charge_mw = d_mah * batt_mv / 1000.0 / hours
+                raw_mah += d_mah
             if present and rng.random() < 0.006:
                 on_ac = 0
         else:
-            used_pct = mean_mw / 1000.0 * awake_dt / 3600.0 / 72.0 * 100.0
-            batt = max(1.0, batt - used_pct)
-            discharged += used_pct
-            if batt < 15 or rng.random() < 0.03:
+            d_mah = min(mean_mw * hours * 1000.0 / batt_mv, raw_mah - 0.01 * cap)
+            raw_mah -= d_mah
+            discharged += 100.0 * d_mah / cap
+            if raw_mah < 0.15 * cap or rng.random() < 0.03:
                 on_ac = 1
-        nominal = nominal0 - int((ts - start) / (8 * 86400)) + rng.choice([-2, -1, 0, 0, 0, 1, 2])
+        raw_mah = min(raw_mah, float(cap))
+        soc = raw_mah / cap
+        batt = 100.0 * soc
+        batt_mv = int(10900 + 1900 * soc + rng.uniform(-15, 15))
+        if not new_boot:
+            # the input-power accumulator keeps counting (zeros) on battery
+            c["power_in_acc"] += int(round((mean_mw + charge_mw) * dn)) if ac_during else 0
+            c["power_in_acc_n"] += dn
+            # stored but used by no metric. Deliberately off: reading the battery term from
+            # batt_power_acc would come out 25 W above the real charge power, and batt_dis_acc
+            # claims twice the real discharge
+            if ac_during:
+                c["batt_power_acc"] += int(round((charge_mw + 25000.0) * dn))
+                c["batt_power_acc_n"] += dn
+            else:
+                c["batt_dis_acc"] += int(round(2.0 * mean_mw * dn))
+                c["batt_dis_acc_n"] += dn
+        now_mw = mean_mw + rng.gauss(0, 1500)
+        charge_now = (55000.0 if soc < 0.8 else 18000.0) if (on_ac and raw_mah < cap - 1) else 0.0
+        power_in_mw = int(max(0.0, now_mw + charge_now)) if on_ac else 0
+        batt_ma = int(charge_now * 1000.0 / batt_mv) if on_ac else -int(max(0.0, now_mw) * 1000.0 / batt_mv)
+        nominal = cap + rng.choice([-2, -1, 0, 0, 0, 1, 2])
 
         load1 = busy_cores * rng.uniform(0.9, 1.4) + rng.uniform(0.5, 1.5)
         load5 = load5 * 0.55 + load1 * 0.45
@@ -555,17 +623,24 @@ def generate(out, days, seed, end):
             "top_cpu": json.dumps(top_cpu) if top_cpu is not None else None,
             "nprocs": 950 + 25 * claude_n + int(rng.gauss(0, 40)),
             "user_idle_s": round(idle, 4), "front_app": app, "lid_closed": docked[i], "thermal": thermal,
-            "sys_power_mw": int(mean_mw + rng.gauss(0, 1500)), "power_acc": c["power_acc"],
+            "sys_power_mw": int(now_mw), "power_acc": c["power_acc"],
             "power_acc_n": c["power_acc_n"], "adapter_w": (140 if on_ac else None),
             "net_in": c["net_in"], "net_out": c["net_out"],
             "gpu_mem_inuse": int((rng.uniform(0.4, 1.2) + (2.0 if gpu_on else 0)) * GB) // PAGE * PAGE,
             "gpu_mem_alloc": int(rng.uniform(5.0, 8.0) * GB) // PAGE * PAGE,
             "pageins": c["pageins"], "compressions": c["compressions"], "decompressions": c["decompressions"],
+            "batt_ma": batt_ma, "batt_mv": batt_mv, "batt_raw_mah": int(round(raw_mah)),
+            "power_in_mw": power_in_mw, "power_in_acc": c["power_in_acc"], "power_in_acc_n": c["power_in_acc_n"],
+            "batt_power_acc": c["batt_power_acc"], "batt_power_acc_n": c["batt_power_acc_n"],
+            "batt_dis_acc": c["batt_dis_acc"], "batt_dis_acc_n": c["batt_dis_acc_n"],
         }
         if i < v1_n:
             for k in V2_COLS:
                 row[k] = None
-        elif i in partial:
+        elif i < v2_n:        # recorded before the v3 power columns existed: only the old accumulator
+            for k in V3_COLS:
+                row[k] = None
+        if i >= v1_n and i in partial:
             msg, nulls = partial[i]
             row["errors"] = msg
             for k in nulls:
@@ -664,12 +739,12 @@ def interval_values(a, b):
         v["e_busy_cores"] = sum(per[:ne])
         v["p_busy_cores"] = sum(per[ne:])
         v["core_wrapped"] = wrapped
-    if all(x is not None for x in (a["power_acc"], b["power_acc"], a["power_acc_n"], b["power_acc_n"])):
-        dn, dacc = b["power_acc_n"] - a["power_acc_n"], b["power_acc"] - a["power_acc"]
-        if dn > 0 and dacc >= 0:
-            v["power_w"] = dacc / float(dn) / 1000.0
-            v["energy_wh"] = v["power_w"] * dt / 3600.0
-            v["energy_wh_nominal"] = v["power_w"] * INTERVAL / 3600.0
+    # power: adapter input (from its accumulator) minus power into the battery. Unused on purpose:
+    # sys_power_mw / power_acc / power_acc_n and batt_power_acc / batt_dis_acc (+ their counts).
+    p = interval_power_w(a, b, dt)
+    if p is not None:
+        v["power_w"] = p
+        v["energy_wh"] = p * dt / 3600.0
     for name, col, mult in (("swapout_bytes", "swapouts", PAGE), ("swapin_bytes", "swapins", PAGE),
                             ("io_read_bytes", "io_read", 1), ("io_written_bytes", "io_written", 1),
                             ("net_in_bytes", "net_in", 1), ("net_out_bytes", "net_out", 1)):
@@ -678,6 +753,52 @@ def interval_values(a, b):
     if "swapout_bytes" in v:
         v["swapout_bytes_per_h"] = v["swapout_bytes"] / (dt / 3600.0)
     return v
+
+
+def interval_power_w(a, b, dt):
+    """Average system power over the interval (a, b), W; None when an input is missing or implausible.
+
+    input   = delta(power_in_acc) / delta(power_in_acc_n) / 1000, or 0 when both samples are on battery
+    battery = mean of the endpoints' batt_mv x batt_ma / 1e6 when both samples are on AC, otherwise
+              delta(batt_raw_mah) x mean(batt_mv) / 1e6 Wh over the interval's hours   (+ = charging)
+    result  = input - battery; -1..0 W reads as 0, below -1 W is None
+    """
+    if a["on_ac"] is None or b["on_ac"] is None or a["batt_mv"] is None or b["batt_mv"] is None:
+        return None
+    if a["on_ac"] == 0 and b["on_ac"] == 0:
+        p_in = 0.0
+    else:
+        if any(x[k] is None for x in (a, b) for k in ("power_in_acc", "power_in_acc_n")):
+            return None
+        dn, dacc = b["power_in_acc_n"] - a["power_in_acc_n"], b["power_in_acc"] - a["power_in_acc"]
+        if dn <= 0 or dacc < 0:
+            return None
+        p_in = dacc / float(dn) / 1000.0
+    if a["on_ac"] == 1 and b["on_ac"] == 1:
+        if a["batt_ma"] is None or b["batt_ma"] is None:
+            return None
+        batt_w = (a["batt_mv"] * a["batt_ma"] + b["batt_mv"] * b["batt_ma"]) / 2.0 / 1e6
+    else:
+        if a["batt_raw_mah"] is None or b["batt_raw_mah"] is None:
+            return None
+        batt_w = (b["batt_raw_mah"] - a["batt_raw_mah"]) * ((a["batt_mv"] + b["batt_mv"]) / 2.0) / 1e6 / (dt / 3600.0)
+    w = p_in - batt_w
+    if w >= 0:
+        return w
+    return 0.0 if w > -1.0 else None
+
+
+def power_now_w(r):
+    """Instantaneous system power from one sample: adapter input minus power into the battery."""
+    if r["on_ac"] is None or r["batt_mv"] is None or r["batt_ma"] is None:
+        return None
+    if r["on_ac"] == 0:
+        p_in = 0
+    elif r["power_in_mw"] is None:
+        return None
+    else:
+        p_in = r["power_in_mw"]
+    return (p_in - r["batt_mv"] * r["batt_ma"] / 1000.0) / 1000.0
 
 
 def report_kind(nm):
@@ -709,7 +830,7 @@ def compute_truth(path, since=None, until=None):
     gaps, ivs, agg_wraps, core_wraps = [], [], [], []
     tot = {k: 0 for k in ("swapout_bytes", "swapin_bytes", "io_read_bytes", "io_written_bytes",
                           "net_in_bytes", "net_out_bytes")}
-    energy = energy_nominal = 0.0
+    energy = 0.0
     naive = {"io_written_bytes": 0, "net_in_bytes": 0, "swapout_bytes": 0}  # what ignoring gap/boot rules gives
     for a, b in zip(allrows, allrows[1:]):
         if not inr(b["ts"]):
@@ -729,7 +850,6 @@ def compute_truth(path, since=None, until=None):
         for k in tot:
             tot[k] += v.get(k, 0)
         energy += v.get("energy_wh", 0.0)
-        energy_nominal += v.get("energy_wh_nominal", 0.0)
         if v.get("agg_wrapped"):
             agg_wraps.append(b["ts"])
         for j in v.get("core_wrapped", []):
@@ -737,10 +857,19 @@ def compute_truth(path, since=None, until=None):
     col = lambda k: [r[k] for r in rows if r[k] is not None]
     pct = lambda vals, pred: (100.0 * sum(1 for x in vals if pred(x)) / len(vals)) if vals else None
     present = [r for r in rows if r["user_idle_s"] is not None and r["user_idle_s"] < PRESENT_IDLE_S]
+    # time weighting: a sample stands for 300 s, or for the time since the previous sample of the
+    # same boot when that is shorter (off-schedule samples must not inflate the hours)
+    weight = {allrows[0]["ts"]: INTERVAL}
+    for a, b in zip(allrows, allrows[1:]):
+        close = a["boot_ts"] is not None and a["boot_ts"] == b["boot_ts"] and 0 < b["ts"] - a["ts"] < INTERVAL
+        weight[b["ts"]] = b["ts"] - a["ts"] if close else INTERVAL
+    awake_s = sum(weight[r["ts"]] for r in rows)
+    present_s = sum(weight[r["ts"]] for r in present)
+    known_s = sum(weight[r["ts"]] for r in rows if r["user_idle_s"] is not None)
     apps = {}
     for r in present:
         if r["front_app"]:
-            apps[r["front_app"]] = apps.get(r["front_app"], 0) + INTERVAL
+            apps[r["front_app"]] = apps.get(r["front_app"], 0) + weight[r["ts"]]
     cpu_by, mem_by = {}, {}
     for r in rows:
         if r["top_cpu"]:
@@ -797,7 +926,11 @@ def compute_truth(path, since=None, until=None):
     span_days = (last["ts"] - first["ts"]) / 86400.0
     t.update({
         "first_ts": first["ts"], "last_ts": last["ts"], "span_days": span_days,
-        "awake_s": len(rows) * INTERVAL,
+        "awake_s": sum(weight[r["ts"]] for r in rows),
+        "off_schedule_samples": sum(1 for r in rows if weight[r["ts"]] < INTERVAL),
+        "v2_only_samples": sum(1 for r in rows if r["n_ecores"] is not None and r["batt_mv"] is None
+                               and r["errors"] is None),
+        "power_now_w": dist([power_now_w(r) for r in rows]),
         "boots": len(boots), "boot_ts": boots,
         "gaps": len(gaps), "gap_list": gaps, "gap_seconds": sum(g["duration_s"] for g in gaps),
         "intervals": len(ivs),
@@ -805,14 +938,14 @@ def compute_truth(path, since=None, until=None):
         "partial_samples": sum(1 for r in rows if r["errors"]),
         "partial_ts": [r["ts"] for r in rows if r["errors"]],
         "top_cpu_null_samples": sum(1 for r in rows if r["top_cpu"] is None),
-        "present_samples": len(present), "present_s": len(present) * INTERVAL,
-        "present_pct": 100.0 * len(present) / len(rows),
+        "present_samples": len(present), "present_s": present_s,
+        "present_pct": 100.0 * present_s / awake_s,
         "idle_known_samples": len(col("user_idle_s")),
-        "known_s": len(col("user_idle_s")) * INTERVAL,
-        "present_known_pct": (100.0 * len(present) / len(col("user_idle_s")) if col("user_idle_s") else None),
+        "known_s": known_s,
+        "present_known_pct": (100.0 * present_s / known_s if known_s else None),
         "lid_closed_pct": pct(col("lid_closed"), lambda x: x == 1),
         "front_apps": dict(sorted(apps.items(), key=lambda kv: (-kv[1], kv[0]))),
-        "totals": dict(tot, energy_wh=energy, energy_wh_nominal=energy_nominal),
+        "totals": dict(tot, energy_wh=energy),
         "naive_totals_ignoring_gap_and_boot_rules": naive,
         "tick_wraps": {"aggregate_ts": agg_wraps, "core": core_wraps},
         "cpu": {"busy_cores": dist(iv("cpu_busy_cores")), "p_busy_cores": dist(iv("p_busy_cores")),
@@ -874,11 +1007,13 @@ def main(argv):
         json.dump(truth, fh, indent=1, sort_keys=True)
         fh.write("\n")
     print("%s: %d samples over %.1f days (%s -> %s), %d boots, %d gaps, %d intervals, %d v1 rows, "
-          "%d partial, %d tick wraps, %d daily, %d smart, %d notes; truth in %s.truth.json" % (
+          "%d without v3 power, %d off-schedule, %d partial, %d tick wraps, %d daily, %d smart, %d notes; "
+          "truth in %s.truth.json" % (
               a.out, truth["samples"], truth["span_days"],
               time.strftime("%Y-%m-%d", time.localtime(truth["first_ts"])),
               time.strftime("%Y-%m-%d", time.localtime(truth["last_ts"])),
-              truth["boots"], truth["gaps"], truth["intervals"], truth["v1_samples"], truth["partial_samples"],
+              truth["boots"], truth["gaps"], truth["intervals"], truth["v1_samples"], truth["v2_only_samples"],
+              truth["off_schedule_samples"], truth["partial_samples"],
               len(truth["tick_wraps"]["aggregate_ts"]) + len(truth["tick_wraps"]["core"]),
               truth["stability"]["daily_rows"], truth["storage"]["smart_rows"], truth["notes"], a.out))
     return 0
