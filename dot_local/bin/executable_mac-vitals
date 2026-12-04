@@ -4,6 +4,7 @@
   mac-vitals sample                  take one sample (run every 5 min by launchd)
   mac-vitals report [range]          summarize everything recorded, or just a range
   mac-vitals status                  is the sampler alive?
+  mac-vitals watchdog [--dry-run|--test]  alert Mack if the sampler stopped (run hourly by launchd)
   mac-vitals tui [args...]           interactive viewer (runs mac-vitals-tui)
   mac-vitals note add "text" [--at T] [--source NAME]
                                      annotate the timeline ("installed 64 GB build")
@@ -1649,11 +1650,12 @@ def build_status(db):
             "db_bytes": size, "last_error": err}
 
 
-def launchd_state():
-    st = {"label": LABEL, "loaded": None, "last_exit": None}
+def launchd_state(label=None):
+    label = label or LABEL
+    st = {"label": label, "loaded": None, "last_exit": None}
     try:
         import re
-        r = subprocess.run(["/bin/launchctl", "print", "gui/%d/%s" % (os.getuid(), LABEL)],
+        r = subprocess.run(["/bin/launchctl", "print", "gui/%d/%s" % (os.getuid(), label)],
                            capture_output=True, timeout=5)
         st["loaded"] = r.returncode == 0
         m = re.search(br"last exit code = (-?\d+)", r.stdout)
@@ -1683,6 +1685,145 @@ def status_main():
     if s["last_error"]:
         print("last partial sample %s: %s" % (
             time.strftime("%F %T", time.localtime(s["last_error"]["ts"])), s["last_error"]["errors"]))
+    return 0
+
+
+# ---------------------------------------------------------------- watchdog
+
+WATCH_LABEL = "com.mackhaymond.mac-vitals-watchdog"
+WATCH_STATE = os.path.join(DB_DIR, "watchdog.json")
+WATCH_RENOTIFY = 24 * 3600   # repeat the alert once a day while the problem lasts
+WATCH_PARTIAL_N = 12         # this many consecutive partial samples (an hour) is a problem
+
+
+def watchdog_problem():
+    """One line describing what is wrong with the recording, or None."""
+    try:
+        db = open_ro()
+        try:
+            s = build_status(db)
+            if s["last_ts"] is None:
+                return "no samples have been recorded"
+            if not s["healthy"]:
+                return "no sample for %s (last one %s)" % (
+                    human_age(s["age_s"]), time.strftime("%b %-d %H:%M", time.localtime(s["last_ts"])))
+            try:
+                rows = db.execute("SELECT errors FROM sample ORDER BY ts DESC LIMIT ?", (WATCH_PARTIAL_N,)).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            if len(rows) == WATCH_PARTIAL_N and all(r[0] for r in rows):
+                return "every sample in the last hour is missing data (%s)" % str(rows[0][0])[:120]
+            return None
+        finally:
+            close_ro()
+    except ApiError as e:
+        return "cannot read the database (%s)" % e.message
+    except Exception as e:
+        return "cannot read the database (%s: %s)" % (type(e).__name__, e)
+
+
+def human_age(sec):
+    sec = int(sec or 0)
+    if sec >= 2 * 86400:
+        return "%d days" % (sec // 86400)
+    if sec >= 2 * 3600:
+        return "%d hours" % (sec // 3600)
+    return "%d minutes" % (sec // 60)
+
+
+def watchdog_notify(title, text):
+    """Tell Mack. MAC_VITALS_NOTIFY_CMD (a program given title and text) replaces the real channels."""
+    hook = os.environ.get("MAC_VITALS_NOTIFY_CMD")
+    if hook:
+        subprocess.run([hook, title, text], timeout=30)
+        return
+    sent = False
+    for tn in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"):
+        if os.access(tn, os.X_OK):
+            r = subprocess.run([tn, "-title", title, "-message", text, "-group", LABEL, "-sound", "default"],
+                               capture_output=True, timeout=30)
+            sent = r.returncode == 0
+            break
+    if not sent:
+        script = "display notification %s with title %s" % (json.dumps(text), json.dumps(title))
+        subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=30)
+    toast = os.path.expanduser("~/.config/tmux/scripts/notify.sh")
+    if os.access(toast, os.X_OK):
+        try:
+            subprocess.run([toast, "-c", "*", "-k", "warn", "-t", "600", "-m", "5", "-T", title, "--", text],
+                           capture_output=True, timeout=30)
+        except Exception:
+            pass  # no tmux server is fine
+
+
+def watchdog_main(argv):
+    """Run hourly by its own LaunchAgent: alert when the sampler has stopped recording.
+
+    A stale record right after a long sleep is normal (both jobs wake together),
+    so a stale reading first kicks the sampler and looks again before alerting.
+    One alert when a problem starts, one a day while it lasts, one when it ends."""
+    dry = "--dry-run" in argv
+    if any(a in ("-h", "--help", "help") for a in argv):
+        print("usage: mac-vitals watchdog [--dry-run | --test]\n\n" + watchdog_main.__doc__.strip())
+        return 0
+    if "--test" in argv:
+        watchdog_notify("mac-vitals test alert", "This is what you will see if recording stops.")
+        print("watchdog: test alert sent")
+        return 0
+    live = not os.environ.get("MAC_VITALS_DB")
+    problem = watchdog_problem()
+    if problem and live and not dry:
+        try:
+            subprocess.run(["/bin/launchctl", "kickstart", "gui/%d/%s" % (os.getuid(), LABEL)],
+                           capture_output=True, timeout=10)
+        except Exception:
+            pass
+        time.sleep(45)
+        problem = watchdog_problem()
+    if problem and live and not launchd_state()["loaded"]:
+        problem += "; its LaunchAgent is not loaded"
+    try:
+        with open(WATCH_STATE) as fh:
+            st = json.load(fh)
+        if not isinstance(st, dict):
+            st = {}
+    except Exception:
+        st = {}
+    now = int(time.time())
+    msg = None
+    if problem:
+        since = st.get("since") if st.get("problem") else now
+        if not st.get("notified") or now - st["notified"] >= WATCH_RENOTIFY:
+            msg = ("mac-vitals stopped recording", problem + ". Run: mac-vitals status")
+            st = {"problem": problem, "since": since, "notified": now}
+        else:
+            st = {"problem": problem, "since": since, "notified": st["notified"]}
+    else:
+        if st.get("problem") and st.get("notified"):
+            msg = ("mac-vitals is recording again", "It was down for %s." % human_age(now - st.get("since", now)))
+        st = {}
+    print("watchdog: %s%s" % (problem or "ok", " (would notify)" if dry and msg else ""))
+    if dry:
+        return 0
+    if msg:
+        try:
+            watchdog_notify(*msg)
+            print("%s watchdog notified: %s: %s" % (time.strftime("%F %T"), msg[0], msg[1]), file=sys.stderr)
+        except Exception as e:
+            print("%s watchdog could not notify (%s: %s)" % (time.strftime("%F %T"), type(e).__name__, e),
+                  file=sys.stderr)
+            st.pop("notified", None)  # try again next hour
+    try:
+        if st:
+            os.makedirs(DB_DIR, exist_ok=True)
+            tmp = "%s.%d.tmp" % (WATCH_STATE, os.getpid())
+            with open(tmp, "w") as fh:
+                json.dump(st, fh)
+            os.replace(tmp, WATCH_STATE)
+        elif os.path.exists(WATCH_STATE):
+            os.remove(WATCH_STATE)
+    except OSError as e:
+        print("%s watchdog state: %s" % (time.strftime("%F %T"), e), file=sys.stderr)
     return 0
 
 
@@ -1872,6 +2013,7 @@ def r_metrics(opts, pos, rng):
 def r_status(opts, pos, rng):
     s = build_status(open_ro())
     s["launchd"] = launchd_state()
+    s["watchdog"] = launchd_state(WATCH_LABEL)
     return s
 
 
@@ -2238,7 +2380,7 @@ RESOURCES = [
     _res("schema", r_schema, False, [],
          "This document: every table column and metric with unit and meaning, every resource with its options, and the conventions. Needs no database."),
     _res("status", r_status, False, [],
-         "Sampler health: {healthy, samples, first_ts, last_ts, age_s, stale_after_s, interval_s, db_bytes, last_error:{ts,errors}|null, launchd:{label,loaded,last_exit}}. healthy = a sample exists and age_s <= stale_after_s."),
+         "Sampler health: {healthy, samples, first_ts, last_ts, age_s, stale_after_s, interval_s, db_bytes, last_error:{ts,errors}|null, launchd:{label,loaded,last_exit}, watchdog:{label,loaded,last_exit}}. healthy = a sample exists and age_s <= stale_after_s. watchdog is the hourly LaunchAgent that notifies Mack when recording stops (`mac-vitals watchdog`); its alert state is watchdog.json beside the DB."),
     _res("latest", r_latest, False, [],
          "The newest sample: {sample:{every sample column, JSON decoded}, derived:{every derived metric for the latest interval; rates/totals null if the last two samples are not a valid interval}}. sample is null on an empty database."),
     _res("metrics", r_metrics, False, [], "The metric catalogue {metrics:[...]}, same as schema.metrics. Needs no database."),
@@ -2480,6 +2622,8 @@ def main(argv):
         return status_main()
     if cmd == "note":
         return note_main(rest)
+    if cmd == "watchdog":
+        return watchdog_main(rest)
     if cmd == "tui":
         return tui_main(rest)
     if cmd in ("help", "--help", "-h"):

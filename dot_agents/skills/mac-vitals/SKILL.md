@@ -186,6 +186,13 @@ the summary has `memory.over_pct` (time above 24, 32 and 40 GB) and
 error, and whether the LaunchAgent is loaded. A snapshot older than 25 minutes
 while the Mac has been awake means the sampler stopped.
 
+- A second LaunchAgent runs `mac-vitals watchdog` every hour. When recording
+  has stopped (no snapshot for 25 minutes after one kick of the sampler, or an
+  hour of partial snapshots) it sends Mack a macOS notification and a tmux
+  toast, repeats once a day, and tells him when recording is back. So if he
+  mentions a "mac-vitals stopped recording" alert, start with `api status`.
+  `mac-vitals watchdog --dry-run` shows what it sees; `--test` sends a sample
+  alert.
 - Errors go to `~/Library/Logs/mac-vitals.log` (empty when all is well).
 - A `partial_sample` event means one collector failed and only its columns are
   null for that row; usually a macOS update changed a field.
@@ -203,8 +210,14 @@ Skip this unless you are editing the tool.
   run by uv). The TUI gets all data from the API and never reads SQLite.
 - Data: `~/.local/share/mac-vitals/vitals.db`. `MAC_VITALS_DB=/path` points
   every command at another file.
-- Schedule: `~/Library/LaunchAgents/com.mackhaymond.mac-vitals.plist` (not in
-  chezmoi). SSD counters need `smartctl` (Homebrew smartmontools).
+- Schedule: two LaunchAgents, `com.mackhaymond.mac-vitals` (sampler, every
+  5 minutes) and `com.mackhaymond.mac-vitals-watchdog` (hourly). Both plists
+  are written and loaded by the chezmoi script
+  `.chezmoiscripts/run_onchange_after_mac-vitals-launchagents.sh.tmpl`; change
+  them there, never in `~/Library/LaunchAgents`. SSD counters need `smartctl`
+  (Homebrew smartmontools); alerts use `terminal-notifier`.
+- The recorded history is not in chezmoi. Moving to a new Mac means copying
+  `~/.local/share/mac-vitals/` over by hand.
 - Tests and a synthetic-data generator: `~/.local/share/chezmoi/tests/mac-vitals/`
   (see its README). Run the tests after any change to the CLI; try changes
   against a generated DB, never the live one.
