@@ -1,0 +1,2203 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = "==3.13.*"
+# dependencies = [
+#   "textual==8.2.8",
+#   "textual-plotext==1.0.1",
+#   "plotext==5.3.2",
+# ]
+# [tool.uv]
+# exclude-newer = "2026-12-04T00:00:00Z"  # freezes the unpinned transitive packages (rich etc.)
+# ///
+"""mac-vitals-tui: look at what mac-vitals has recorded about this Mac.
+
+  mac-vitals-tui [--range R] [--screen NAME]
+  mac-vitals-tui --snapshot OUT.svg|OUT.txt [--screen NAME] [--range R] [--size WxH] [--press KEYS]
+
+Screens: overview memory cpu storage power apps processes events
+Ranges:  24h 7d 30d 90d 1y all
+
+Every number comes from `mac-vitals api ...` (JSON over a subprocess); this
+file never opens the database and never recomputes a metric. The CLI is found
+as $MAC_VITALS_BIN, else a sibling `mac-vitals` / `executable_mac-vitals`,
+else `mac-vitals` on PATH. $MAC_VITALS_DB is passed through untouched.
+
+Loading: one batch of CLI calls at a time (at most 6 processes). It fetches
+what the visible screen and the overview need; other screens load when opened.
+Every minute it asks only `api status`, and refetches when a new sample exists.
+
+--snapshot renders one screen headless and exits: .svg is a picture of the
+terminal, .txt is the same screen as plain text (for reading in a diff or by
+an agent).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+from rich.align import Align
+from rich.text import Text
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widget import Widget
+from textual.widgets import ContentSwitcher, DataTable, Static
+from textual_plotext import PlotextPlot
+
+PYTHON = "/usr/bin/python3"
+REFRESH_S = 60
+DEBOUNCE_S = 0.15
+GIB = 1024**3
+NARROW_COLS = 96          # below this the side panels shrink and Events stacks
+PROVISIONAL_S = 3 * 86400  # verdicts are marked "so far" under this much awake time
+
+RANGES = [  # key, --since argument, words
+    ("24h", "24h", "last 24 hours"),
+    ("7d", "7d", "last 7 days"),
+    ("30d", "30d", "last 30 days"),
+    ("90d", "90d", "last 90 days"),
+    ("1y", "365d", "last year"),
+    ("all", None, "all time"),
+]
+RANGE_KEYS = [r[0] for r in RANGES]
+SCREENS = [
+    ("overview", "Overview"),
+    ("memory", "Memory"),
+    ("cpu", "CPU"),
+    ("storage", "Storage"),
+    ("power", "Power"),
+    ("apps", "Apps"),
+    ("processes", "Processes"),
+    ("events", "Events"),
+]
+SCREEN_KEYS = [s[0] for s in SCREENS]
+
+# What a screen draws from. BASE feeds the overview and every side panel.
+BASE = ("status", "summary", "s_mem", "s_cpu", "s_disk", "s_power", "s_presence")
+SCREEN_NEEDS = {
+    "overview": (), "memory": ("latest",), "cpu": (), "storage": (), "power": ("latest",),
+    "apps": ("apps",), "processes": ("procs_mem", "procs_cpu"), "events": ("events",),
+}
+GLOBAL = ("status", "latest")  # the same for every range
+
+BLUE, SKY, GREEN, ORANGE, RED = "#61afef", "#a9d6ff", "#98c379", "#e5a050", "#e06c75"
+PURPLE, GRAY, YELLOW, TEAL = "#c678dd", "#7f8794", "#e5c07b", "#56b6c2"
+DIM = "#8b93a1"
+MISSING = object()
+
+
+# ----------------------------------------------------------------- CLI access
+
+class ApiError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def find_cli() -> str | None:
+    env = os.environ.get("MAC_VITALS_BIN")
+    if env:
+        return env
+    here = Path(__file__).resolve().parent
+    for name in ("mac-vitals", "executable_mac-vitals"):
+        if (here / name).is_file():
+            return str(here / name)
+    return shutil.which("mac-vitals")
+
+
+def parse_reply(args: list[str], out: str, err: str, code: int) -> dict | ApiError:
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        tail = (err or out or "").strip().splitlines()[-1:] or ["no output"]
+        return ApiError("bad_output", "mac-vitals api %s did not answer in JSON (exit %d): %s"
+                        % (args[0], code, tail[0][:200]))
+    if not isinstance(doc, dict):
+        return ApiError("bad_output", "mac-vitals api %s returned %s, not an object" % (args[0], type(doc).__name__))
+    if doc.get("error"):
+        e = doc["error"] if isinstance(doc["error"], dict) else {"message": str(doc["error"])}
+        return ApiError(str(e.get("code") or "error"), str(e.get("message") or "unknown error"))
+    return doc
+
+
+class Batch:
+    """One set of `mac-vitals api` calls that can be killed as a unit."""
+
+    def __init__(self, rkey: str, jobs: dict[str, list[str]], forced: bool, sel: Any, probe: bool = False):
+        self.rkey, self.jobs, self.forced, self.sel, self.probe = rkey, jobs, forced, sel, probe
+        self.cancelled = False
+        self.done_keys: list[str] = []
+        self._procs: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
+
+    def call(self, args: list[str], timeout: float = 120) -> dict | ApiError | None:
+        """Run one call. None means the batch was cancelled and the result does not matter."""
+        if self.cancelled:
+            return None
+        cli = find_cli()
+        if not cli:
+            return ApiError("no_cli", "mac-vitals was not found (set MAC_VITALS_BIN, or put it on PATH)")
+        try:
+            p = subprocess.Popen([PYTHON, cli, "api", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 stdin=subprocess.DEVNULL, text=True)
+        except OSError as e:
+            return ApiError("no_cli", "could not run %s: %s" % (cli, e))
+        with self._lock:
+            self._procs.add(p)
+            if self.cancelled:
+                p.terminate()
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            return ApiError("timeout", "mac-vitals api %s took longer than %ds" % (args[0], timeout))
+        except Exception as e:
+            p.kill()
+            return ApiError("internal", "%s: %s" % (type(e).__name__, e))
+        finally:
+            with self._lock:
+                self._procs.discard(p)
+        if self.cancelled:
+            return None
+        return parse_reply(args, out, err, p.returncode)
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+
+def job_args(key: str, since: str | None, sel: tuple[str, str] | None) -> list[str]:
+    r = ["--since", since] if since else []
+
+    def series(*specs: str) -> list[str]:
+        return ["series", "--metrics", ",".join(specs), *r]
+
+    if key == "proc":
+        by, name = sel or ("mem", "")
+        return ["procs", "--by", by, "--name", name, "--top", "1", *r]
+    return {
+        "status": ["status"],
+        "latest": ["latest"],
+        "summary": ["summary", *r],
+        "s_mem": series("mem_used", "mem_used:max", "mem_compressed", "swap_used:max"),
+        "s_cpu": series("p_busy_cores", "p_busy_cores:max", "e_busy_cores", "cpu_busy_cores:max",
+                        "gpu_util", "gpu_util:max"),
+        "s_disk": series("disk_used:last", "io_written_bytes", "io_read_bytes"),
+        "s_power": series("power_w", "power_w:max", "batt_pct", "on_ac"),
+        "s_presence": series("awake_s", "present_s", "claude_procs", "claude_procs:max"),
+        "procs_mem": ["procs", "--by", "mem", "--top", "40", *r],
+        "procs_cpu": ["procs", "--by", "cpu", "--top", "40", *r],
+        "apps": ["apps", "--top", "25", *r],
+        "events": ["events", *r],
+    }[key]
+
+
+# ----------------------------------------------------------------- formatting
+
+def g(d: Any, *path: str) -> Any:
+    """Nested lookup that never raises."""
+    for k in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+def isnum(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def nz(v: Any) -> float:
+    return v if isnum(v) else 0
+
+
+def gib(b: Any, d: int = 1, unit: bool = True) -> str:
+    """Memory: binary GB, so the 48 GB machine reads 48."""
+    if not isnum(b):
+        return "—"
+    return "%.*f%s" % (d, b / GIB, " GB" if unit else "")
+
+
+def dsize(b: Any) -> str:
+    """Disk / transfer: decimal units, like Finder and the box the Mac came in."""
+    if not isnum(b):
+        return "—"
+    a = abs(b)
+    for div, name in ((1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "kB")):
+        if a >= div * 0.9995:  # 999.96 GB reads 1.00 TB, not 1000 GB
+            v = b / div
+            d = 2 if round(abs(v), 2) < 10 else 1 if round(abs(v), 1) < 100 else 0
+            return "%.*f %s" % (d, v, name)
+    return "%d B" % b
+
+
+def pct(v: Any) -> str:
+    if not isnum(v):
+        return "—"
+    if v == 0:
+        return "0%"
+    if abs(v) < 0.1:
+        return "<0.1%"
+    return "%.1f%%" % v if round(abs(v), 1) < 10 and v != int(v) else "%.0f%%" % v
+
+
+def num(v: Any, d: int = 1, suffix: str = "") -> str:
+    return "—" if not isnum(v) else "%.*f%s" % (d, v, suffix)
+
+
+def dur(s: Any) -> str:
+    if not isnum(s):
+        return "—"
+    s = abs(s)
+    if s < 90:
+        return "%d s" % s
+    if s < 5370:
+        return "%d min" % round(s / 60)
+    for limit, div, unit in ((48 * 3600, 3600, "h"), (90 * 86400, 86400, "days"), (730 * 86400, 30.44 * 86400, "months")):
+        if s < limit:
+            return ("%.1f" % (s / div)).removesuffix(".0") + " " + unit
+    return "%.1f years" % (s / (365.25 * 86400))
+
+
+def plural(n: Any, word: str) -> str:
+    return "%s %s%s" % (format(n, ",") if isnum(n) else "—", word, "" if n == 1 else "s")
+
+
+def when(ts: Any, seconds: bool = False) -> str:
+    if not isnum(ts):
+        return "—"
+    dt = datetime.fromtimestamp(ts)
+    fmt = "%b %-d %H:%M" + (":%S" if seconds else "")
+    if dt.year != datetime.now().year:
+        fmt = "%b %-d %Y %H:%M"
+    return dt.strftime(fmt)
+
+
+def energy(wh: Any) -> str:
+    return "—" if not isnum(wh) else "%.2f kWh" % (wh / 1000) if wh >= 999.5 else "%.0f Wh" % wh
+
+
+def bar(frac: Any, width: int, color: str = BLUE) -> Text:
+    width = max(0, width)
+    if not isnum(frac):
+        return Text("░" * width, style=GRAY)
+    frac = min(1.0, max(0.0, frac))
+    full = int(frac * width * 8)
+    t = Text("█" * (full // 8), style=color)
+    if full % 8 and full // 8 < width:
+        t.append(" ▏▎▍▌▋▊▉"[full % 8], style=color)
+    t.append("░" * (width - len(t.plain)), style="#3b4048")
+    return t
+
+
+def clip(s: str, w: int) -> str:
+    return s if len(s) <= w else s[: max(0, w - 1)] + "…"
+
+
+def esc(s: Any) -> str:
+    return str(s).replace("[", "\\[")
+
+
+def yn(v: Any) -> str:
+    return "unknown" if v is None else "yes" if v else "no"
+
+
+def sum_opt(*vals: Any) -> float | None:
+    got = [v for v in vals if isnum(v)]
+    return sum(got) if got else None
+
+
+def pick(w: int, *cands: Text | str) -> Text:
+    """The first (longest) wording that fits w columns: text is dropped before a number is cut."""
+    out = None
+    for c in cands:
+        out = c.copy() if isinstance(c, Text) else Text(c)
+        if out.cell_len <= w:
+            return out
+    assert out is not None
+    out.truncate(w, overflow="ellipsis")
+    return out
+
+
+def gap_s(bucket_s: Any) -> float:
+    """Two points further apart than this have sleep (or power-off) between them."""
+    return 900.0 if not isnum(bucket_s) or bucket_s <= 300 else bucket_s * 1.5
+
+
+def pts(doc: Any, spec: str, scale: float = 1.0) -> list[tuple[float, float]]:
+    out = []
+    for p in g(doc, "points") or []:
+        v = p.get(spec) if isinstance(p, dict) else None
+        if isnum(v) and isnum(p.get("ts")):
+            out.append((p["ts"], v * scale))
+    return out
+
+
+def downsample(points: list[tuple[float, float]], n: int) -> tuple[list[tuple[float, float]], float | None]:
+    """Peak-keeping thinning for long raw series. Returns (points, bin width or None)."""
+    if len(points) <= n:
+        return points, None
+    t0, t1 = points[0][0], points[-1][0]
+    w = max(1.0, (t1 - t0) / n)
+    bins: dict[int, float] = {}
+    for t, v in points:
+        i = int((t - t0) / w)
+        if i not in bins or v > bins[i]:
+            bins[i] = v
+    return [(t0 + i * w, v) for i, v in sorted(bins.items())], w
+
+
+def spark(points: list[tuple[float, float]], width: int, bucket_s: Any, hi: float | None = None,
+          color: str = BLUE, rows: int = 1) -> Text:
+    """Block chart, `rows` lines tall. Cells with no sample (asleep) stay blank instead of being bridged."""
+    if width < 4 or not points:
+        return Text("no data yet".ljust(max(0, width))[: max(0, width)], style=DIM)
+    step = bucket_s if isnum(bucket_s) else 300
+    t0, t1 = points[0][0], points[-1][0] + step
+    top = hi if hi else max(v for _, v in points) or 1.0
+    cells: list[float | None] = [None] * width
+    gap = gap_s(bucket_s)
+
+    def put(a: float, b: float, v: float) -> None:
+        i0 = int((a - t0) / (t1 - t0) * width)
+        i1 = int(math.ceil((b - t0) / (t1 - t0) * width))
+        for i in range(max(0, i0), min(width, max(i1, i0 + 1))):
+            if cells[i] is None or v > cells[i]:
+                cells[i] = v
+
+    prev = None
+    for t, v in points:
+        put(t if prev is None or t - prev > gap else prev, t + step, v)
+        prev = t
+    out = Text()
+    for r in range(rows - 1, -1, -1):
+        for c in cells:
+            if c is None:
+                out.append("·" if r == 0 else " ", style="#3b4048")
+            else:
+                level = max(1, min(8 * rows, int(math.ceil(c / top * 8 * rows)))) - 8 * r
+                out.append(" ▁▂▃▄▅▆▇█"[max(0, min(8, level))], style=color)
+        if r:
+            out.append("\n")
+    return out
+
+
+def nice_ticks(lo: float, hi: float, n: int = 5) -> list[float]:
+    span = hi - lo
+    if span <= 0:
+        return [lo]
+    raw = span / max(1, n)
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next((m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw), 10 * mag)
+    first = math.ceil(lo / step - 1e-9) * step
+    out, v = [], first
+    while v <= hi + step * 1e-6:
+        out.append(round(v, 10))
+        v += step
+    return out
+
+
+def nice_ceiling(v: float) -> float:
+    if v <= 0:
+        return 1.0
+    mag = 10 ** math.floor(math.log10(v))
+    return next((m * mag for m in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10) if m * mag >= v), 10 * mag)
+
+
+# (unit, count, rough seconds): the tick spacings a time axis may use
+TICK_STEPS = [("min", 5, 300), ("min", 15, 900), ("min", 30, 1800), ("hour", 1, 3600), ("hour", 2, 7200),
+              ("hour", 3, 10800), ("hour", 6, 21600), ("hour", 12, 43200), ("day", 1, 86400), ("day", 2, 2 * 86400),
+              ("day", 7, 7 * 86400), ("day", 14, 14 * 86400), ("month", 1, 30.44 * 86400), ("month", 2, 61 * 86400),
+              ("month", 3, 91 * 86400), ("month", 6, 183 * 86400), ("year", 1, 365.25 * 86400),
+              ("year", 2, 730.5 * 86400), ("year", 5, 1826 * 86400)]
+
+
+def time_ticks(t0: float, t1: float, maxn: int) -> tuple[list[float], list[str]]:
+    """Ticks on local wall-clock boundaries: clock times within a day (so a DST day keeps its
+    midnight), calendar days, month starts or year starts. No label is repeated."""
+    span = max(1.0, t1 - t0)
+    unit, n, _ = next((s for s in TICK_STEPS if span / s[2] <= maxn), TICK_STEPS[-1])
+    d0 = datetime.fromtimestamp(t0).date()
+    d1 = datetime.fromtimestamp(t1).date()
+    marks: list[datetime] = []
+    if unit in ("min", "hour"):
+        step_min = n * (60 if unit == "hour" else 1)
+        d = d0
+        while d <= d1:
+            for m in range(0, 1440, step_min):  # wall-clock times of this local day
+                marks.append(datetime(d.year, d.month, d.day, m // 60, m % 60))
+            d += timedelta(days=1)
+    elif unit == "day":
+        d = d0
+        while d <= d1:
+            marks.append(datetime(d.year, d.month, d.day))
+            d += timedelta(days=n)
+    elif unit == "month":
+        y, m = d0.year, d0.month
+        m = ((m - 1) // n) * n + 1  # 3-month steps land on Jan/Apr/Jul/Oct
+        while date(y, m, 1) <= d1:
+            marks.append(datetime(y, m, 1))
+            m += n
+            y, m = y + (m - 1) // 12, (m - 1) % 12 + 1
+    else:
+        y = (d0.year // n) * n
+        while y <= d1.year:
+            marks.append(datetime(y, 1, 1))
+            y += n
+    ticks: list[float] = []
+    labels: list[str] = []
+    for dt in marks:
+        ts = dt.timestamp()
+        if ts < t0 or ts > t1 or (ticks and ts <= ticks[-1]):
+            continue
+        if unit in ("min", "hour"):
+            label = dt.strftime("%b %-d") if (dt.hour, dt.minute) == (0, 0) else dt.strftime("%H:%M")
+        elif unit == "day":
+            label = dt.strftime("%b %-d")
+        elif unit == "month":
+            label = dt.strftime("%b %Y") if dt.month == 1 or not ticks else dt.strftime("%b")
+        else:
+            label = dt.strftime("%Y")
+        if labels and label == labels[-1]:
+            continue
+        ticks.append(ts)
+        labels.append(label)
+    if not ticks:  # span shorter than one step: label the ends
+        ticks = [t0, t1]
+        fmt = "%H:%M" if span < 86400 else "%b %-d"
+        labels = [datetime.fromtimestamp(t).strftime(fmt) for t in ticks]
+        if labels[0] == labels[1]:
+            ticks, labels = ticks[:1], labels[:1]
+    return ticks, labels
+
+
+def rgb(h: str) -> tuple[int, int, int]:
+    return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+
+
+def legend(title: str, *items: tuple[str, str]) -> str:
+    return title + " " + "".join(" [%s]━[/] %s" % (c, n) for n, c in items)
+
+
+def fit(rows: list, w: int, h: int) -> Text:
+    """Keep the most important lines that fit h rows (0 = always), each cut to w columns.
+    A callable line is a chart: it is given the rows left over (up to 6) to grow into."""
+    rows = list(rows)
+    while len(rows) > h and max(p for p, _ in rows) > 0:
+        worst = max(p for p, _ in rows)
+        del rows[max(i for i, (p, _) in enumerate(rows) if p == worst)]
+    out = Text()
+    spare = max(0, h - len(rows))
+    for i, (_, t) in enumerate(rows[:h]):
+        if callable(t):
+            t = t(1 + min(5, spare))
+        else:
+            t = t.copy()
+            t.truncate(w, overflow="ellipsis")
+        if i:
+            out.append("\n")
+        out.append_text(t)
+    return out
+
+
+# -------------------------------------------------------------------- widgets
+
+class TimeChart(PlotextPlot):
+    """A time series that breaks its line wherever the Mac was asleep."""
+
+    def __init__(self, **kw: Any):
+        super().__init__(**kw)
+        self._spec: dict | None = None
+        self._msg: str | None = "loading…"
+
+    def message(self, msg: str) -> None:
+        self._spec, self._msg = None, msg
+        self.refresh()
+
+    def show(self, lines: list[tuple[str, list[tuple[float, float]]]], bucket_s: Any, *,
+             ymin: float | None = 0.0, ymax: float | None = None,
+             hlines: tuple[tuple[float, str], ...] = (), yfmt: Callable[[float], str] | None = None,
+             bars: bool = False, gap: float | None = None, yticks: list[float] | None = None) -> None:
+        lines = [(c, p) for c, p in lines if p]
+        if not lines:
+            self.message("no data in this range")
+            return
+        self._spec = dict(lines=lines, bucket=bucket_s, ymin=ymin, ymax=ymax, hlines=hlines,
+                          yfmt=yfmt, bars=bars, gap=gap, yticks=yticks)
+        self._msg = None
+        self._replot()
+
+    def on_resize(self) -> None:
+        if self._spec:
+            self._replot()
+
+    def render(self):  # type: ignore[override]
+        if self._msg is not None:
+            return Align.center(Text(self._msg, style=DIM), vertical="middle")
+        return super().render()
+
+    def _replot(self) -> None:
+        try:
+            self._draw()
+        except Exception as e:
+            self.message("could not draw: %s: %s" % (type(e).__name__, e))
+
+    def _draw(self) -> None:
+        s = self._spec
+        assert s is not None
+        plt = self.plt
+        plt.clear_figure()
+        bucket = s["bucket"] if isnum(s["bucket"]) else None
+        step = bucket or 300
+        gap = s["gap"] or gap_s(bucket)
+        half = (bucket or 0) / 2
+        ts = [t for _, p in s["lines"] for t, _ in p]
+        vals = [v for _, p in s["lines"] for _, v in p]
+        t0, t1 = min(ts), max(ts) + step
+        ymin, ymax = s["ymin"], s["ymax"]
+        if ymin is None:  # a level that barely moves (disk used): zoom in on its own range
+            lo, hi = min(vals), max(vals)
+            pad = max(hi - lo, hi * 0.01, 1e-9) * 0.2
+            ymin = max(0.0, lo - pad)
+            ymax = hi + pad if ymax is None else ymax
+        if ymax is None:
+            ymax = nice_ceiling(max(vals + [h for h, _ in s["hlines"]]) * 1.02)
+        if ymax <= ymin:
+            ymax = ymin + 1.0
+        for y, color in s["hlines"]:
+            plt.hline(y, rgb(color))
+        for color, p in s["lines"]:
+            if s["bars"]:
+                p = [(t, v) for t, v in p if v > ymin]  # a zero-height bar would blank the cell under it
+                if p:
+                    plt.bar([t + half - t0 for t, _ in p], [v for _, v in p], width=step * 0.85,
+                            color=rgb(color), minimum=ymin)
+                continue
+            seg: list[tuple[float, float]] = []
+            for t, v in p + [(math.inf, 0.0)]:
+                if seg and t - seg[-1][0] > gap:
+                    xs, ys = [a + half - t0 for a, _ in seg], [b for _, b in seg]
+                    (plt.plot if len(seg) > 1 else plt.scatter)(xs, ys, marker="braille", color=rgb(color))
+                    seg = []
+                seg.append((t, v))
+        plt.xlim(0, t1 - t0)
+        plt.ylim(ymin, ymax)
+        width = self.size.width or 80
+        tx, tl = time_ticks(t0, t1, max(3, (width - 12) // 9))
+        plt.xticks([t - t0 for t in tx], tl)
+        yt = s["yticks"] or nice_ticks(ymin, ymax, 4 if (self.size.height or 12) < 12 else 6)
+        fmt = s["yfmt"] or (lambda v: "%g" % v)
+        plt.yticks(yt, [fmt(v) for v in yt])
+        plt.xaxes(True, False)
+        plt.yaxes(True, False)
+        plt.grid(False, False)
+        self.refresh()
+
+
+class Card(Widget):
+    """A bordered box whose text is rebuilt for whatever size it ends up."""
+
+    def __init__(self, title: str, **kw: Any):
+        super().__init__(**kw)
+        self.border_title = title
+        self._build: Callable[[int, int], Text] | None = None
+
+    def set(self, build: Callable[[int, int], Text]) -> None:
+        self._build = build
+        self.refresh()
+
+    def render(self) -> Text:
+        if self._build is None:
+            return Text("loading…", style=DIM)
+        w, h = self.content_size.width, self.content_size.height
+        try:
+            return self._build(max(10, w), max(1, h))
+        except Exception as e:  # a surprising shape must not take the screen down
+            return Text("could not show this: %s: %s" % (type(e).__name__, e), style=RED)
+
+
+class L:
+    """Line builder for the fixed-width side panels. A value is never cut: the label gives way."""
+
+    def __init__(self, width: int):
+        self.w = width
+        self.t = Text()
+
+    def head(self, s: str) -> "L":
+        if self.t.plain:
+            self.t.append("\n")
+        self.t.append(clip(s, self.w) + "\n", style="bold " + SKY)
+        return self
+
+    def kv(self, k: str, v: str | Text, style: str = "") -> "L":
+        v = v if isinstance(v, Text) else Text(v, style=style)
+        k = clip(k, max(3, self.w - len(v.plain) - 1))
+        pad = max(1, self.w - len(k) - len(v.plain))
+        self.t.append(k, style=DIM)
+        self.t.append(" " * pad)
+        self.t.append_text(v)
+        self.t.append("\n")
+        return self
+
+    def line(self, s: str | Text = "", style: str = "") -> "L":
+        self.t.append_text(s if isinstance(s, Text) else Text(s, style=style))
+        self.t.append("\n")
+        return self
+
+    def dists(self, rows: list[tuple[str, Any, Callable[[Any], str]]]) -> "L":
+        cols = ("avg", "p50", "p95", "p99", "max")
+        lw = 9 if self.w >= 39 else 7
+        cw = max(5, (self.w - lw) // len(cols))
+        self.t.append(" " * lw + "".join(c.rjust(cw) for c in cols) + "\n", style=DIM)
+        for label, d, fmt in rows:
+            self.t.append(clip(label, lw).ljust(lw), style=DIM)
+            for c in cols:
+                self.t.append(fmt(g(d, c)).rjust(cw), style="bold" if c == "max" else "")
+            self.t.append("\n")
+        return self
+
+    def note(self, s: str, style: str = "italic " + DIM) -> "L":
+        for ln in textwrap.wrap(s, self.w):
+            self.t.append(ln + "\n", style=style)
+        return self
+
+
+def err_text(e: ApiError) -> Text:
+    return Text("%s: %s" % (e.code, e.message), style=RED)
+
+
+class TopBar(Widget):
+    """Line 1: sampler health and the time range. Line 2: the screens."""
+
+    def render(self) -> Text:
+        app: VitalsApp = self.app  # type: ignore[assignment]
+        w = self.size.width
+        rng = Text("range " if w >= 90 else "", style=DIM)
+        for key, _, _ in RANGES:
+            on = key == app.range_key
+            rng.append((" %s " if on else "%s") % key, style=("bold reverse " + ORANGE) if on else DIM)
+            rng.append(" ")
+        room = w - len(rng.plain) - 1
+        title = " mac-vitals " if room >= 60 else " "
+        out = Text(title, style="bold")
+        out.append_text(pick(max(0, room - len(title)), *app.health_texts()))
+        out.append(" " * max(1, w - len(rng.plain) - len(out.plain)))
+        out.append_text(rng)
+        out.append("\n ")
+        full = sum(len(n) + 4 for _, n in SCREENS) + 1 <= w
+        for i, (key, name) in enumerate(SCREENS, 1):
+            on = key == app.screen_key
+            out.append((" %d %s " % (i, name)) if on or full else (" %d " % i),
+                       style=("bold reverse " + BLUE) if on else DIM)
+        out.no_wrap = True
+        return out
+
+
+class FootBar(Widget):
+    def render(self) -> Text:
+        app: VitalsApp = self.app  # type: ignore[assignment]
+        w = self.size.width
+        extra = {"processes": "  [b]↑↓ tab[/b] pick process", "events": "  [b]g[/b] sleep gaps"}.get(app.screen_key, "")
+        if app.pending:
+            right = Text("loading %d… " % app.pending, style=YELLOW)
+        elif app.updated_at:
+            right = Text("%s %s " % ("checked" if w >= 90 else "✓", datetime.fromtimestamp(app.updated_at).strftime("%H:%M:%S")))
+        else:
+            right = Text("")
+        left = pick(max(0, w - len(right.plain) - 1),
+                    Text.from_markup(" [b]1-8[/b] screen  [b]\\[ ][/b] range  [b]r[/b] refresh%s  [b]?[/b] help  [b]q[/b] quit" % extra),
+                    Text.from_markup(" [b]1-8[/b] screen  [b]\\[ ][/b] range  [b]r[/b] refresh  [b]?[/b] help  [b]q[/b] quit"),
+                    Text.from_markup(" [b]1-8[/b]  [b]\\[ ][/b] range  [b]?[/b] help  [b]q[/b] quit"))
+        left.append(" " * max(1, w - len(left.plain) - len(right.plain)))
+        left.append_text(right)
+        left.no_wrap = True
+        return left
+
+
+HELP = """[b]mac-vitals[/b]  what this Mac is actually used for, from a sample every 5 minutes
+
+[b]Keys[/b]
+  [b]1[/b]–[b]8[/b]        Overview, Memory, CPU, Storage, Power, Apps, Processes, Events
+  [b]h[/b] [b]l[/b]        previous / next screen (also [b]←[/b] [b]→[/b], except inside tables)
+  [b]\\[[/b] [b]][/b]        shorter / longer time range (24h 7d 30d 90d 1y all), on every screen
+  [b]r[/b]          refresh now (it checks for a new sample every minute by itself)
+  [b]↑[/b] [b]↓[/b] [b]tab[/b]    scroll the side panel, move in tables (Processes charts the row)
+  [b]g[/b]          Events: show or hide sleep gaps
+  [b]?[/b]          this help      [b]q[/b]  quit
+
+[b]How to read it[/b]
+  • Samples exist only while the Mac is awake, so every "% of the time" means
+    % of awake time. A break in a chart line is the Mac asleep or off for
+    longer than one bucket; shorter sleeps inside a bucket are not shown.
+  • CPU numbers are 5-minute averages: a 20-second burst on all cores barely
+    shows. "Busy cores" = how many cores' worth of work was done.
+  • macOS fills spare memory on purpose. Being above 24/32/40 GB says a smaller
+    Mac would have to compress or swap; pressure and swap-outs say this one did.
+  • Verdicts marked "so far" rest on less than three days of awake time.
+  • Present = keyboard or mouse input within the last 5 minutes. Awake without
+    you is agents, builds and background work.
+  • Processes: only each sample's top 10 by memory and by CPU is recorded.
+  • Memory is in binary GB (48 GB = this Mac); disk and transfer in decimal
+    units (2 TB = this Mac), like Finder.
+
+[dim]esc or ? to close[/dim]"""
+
+
+class HelpScreen(ModalScreen[None]):
+    BINDINGS = [Binding("escape,question_mark,q", "dismiss", "close")]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="help-box"):
+            yield Static(HELP)
+
+
+# ------------------------------------------------------------------------ app
+
+class VitalsApp(App[None]):
+    TITLE = "mac-vitals"
+    CSS = """
+    Screen { layout: vertical; }
+    TopBar { height: 2; background: $panel; }
+    #banner { height: auto; max-height: 3; padding: 0 1; background: $error 30%; display: none; }
+    FootBar { height: 1; background: $panel; color: $text-muted; }
+    #fatal { height: 1fr; content-align: center middle; padding: 2 4; display: none; }
+    ContentSwitcher { height: 1fr; }
+    .view { height: 1fr; }
+    #ov-note { height: 1; padding: 0 1; }
+    #ov-grid { layout: grid; grid-size: 2 4; grid-gutter: 0 1; height: 1fr; }
+    Card { border: round $foreground 25%; border-title-color: $text; border-title-style: bold; padding: 0 1; }
+    TimeChart { border: round $foreground 25%; border-title-color: $text; height: 1fr; padding: 0 1 0 0; }
+    .charts { width: 1fr; }
+    .big { height: 3fr; }
+    .small { height: 2fr; }
+    .side { width: 44; border: round $foreground 25%; border-title-color: $text; border-title-style: bold;
+            padding: 0 1; scrollbar-size-vertical: 1; }
+    .side.wide { width: 52; }
+    Screen.narrow .side { width: 40; }
+    Screen.narrow #banner { max-height: 1; }
+    Screen.narrow #events { layout: vertical; }
+    Screen.narrow #events-side { width: 100%; height: 9; }
+    DataTable { height: 1fr; border: round $foreground 25%; border-title-color: $text; border-title-style: bold; }
+    DataTable:focus { border: round $accent; }
+    #proc-tables { height: 3fr; }
+    #proc-chart { height: 2fr; }
+    #help-box { width: 90; max-width: 96%; height: auto; max-height: 92%; border: round $accent;
+                background: $surface; padding: 1 2; }
+    HelpScreen { align: center middle; background: $background 60%; }
+    """
+    BINDINGS = [
+        *[Binding(str(i), "show('%s')" % k, n, show=False) for i, (k, n) in enumerate(SCREENS, 1)],
+        Binding("right,l", "cycle(1)", "next screen", show=False),
+        Binding("left,h", "cycle(-1)", "previous screen", show=False),
+        Binding("left_square_bracket", "range(-1)", "shorter range", show=False),
+        Binding("right_square_bracket", "range(1)", "longer range", show=False),
+        Binding("r", "reload", "refresh", show=False),
+        Binding("g", "gaps", "gaps", show=False),
+        Binding("question_mark", "help", "help", show=False),
+        Binding("q,ctrl+c", "quit", "quit", show=False),
+    ]
+
+    def __init__(self, screen_key: str = "overview", range_key: str = "24h"):
+        super().__init__()
+        self.screen_key = screen_key
+        self.range_key = range_key
+        self.cache: dict[str, dict[str, Any]] = {}   # range -> key -> doc | ApiError
+        self.glob: dict[str, Any] = {}               # status, latest
+        self.tags: dict[tuple[str, str], Any] = {}   # (range or "*", key) -> data version it was fetched at
+        self.version: Any = None                     # status.last_ts: changes when a new sample lands
+        self.batch: Batch | None = None
+        self.pending = 0
+        self.updated_at: float | None = None
+        self.show_gaps = False
+        self.narrow = False
+        self._force = False
+        self._kick_timer: Any = None
+        self._mute = False
+        self._mute_timer: Any = None
+        self._proc_sel: tuple[str, str] | None = None
+        self._proc_layout: Any = None
+        self._quitting = False
+
+    # ---- layout
+
+    def compose(self) -> ComposeResult:
+        yield TopBar()
+        yield Static(id="banner")
+        yield Static(id="fatal")
+        with ContentSwitcher(initial=self.screen_key, id="switch"):
+            with Vertical(id="overview", classes="view"):
+                yield Static(id="ov-note")
+                with Widget(id="ov-grid"):
+                    yield Card("Memory · 48 GB", id="c-mem")
+                    yield Card("CPU · 10 P + 4 E cores", id="c-cpu")
+                    yield Card("Storage · 2 TB", id="c-disk")
+                    yield Card("Wear · SSD and battery", id="c-wear")
+                    yield Card("Power", id="c-power")
+                    yield Card("You and the agents", id="c-presence")
+                    yield Card("Heaviest processes", id="c-procs")
+                    yield Card("Stability", id="c-stab")
+            for key in ("memory", "cpu", "storage", "power", "apps"):
+                with Horizontal(id=key, classes="view"):
+                    with Vertical(classes="charts"):
+                        yield TimeChart(id=key + "-a", classes="big")
+                        yield TimeChart(id=key + "-b", classes="small")
+                    with VerticalScroll(classes="side" + (" wide" if key == "apps" else ""), id=key + "-side"):
+                        yield Static(id=key + "-text")
+            with Vertical(id="processes", classes="view"):
+                with Horizontal(id="proc-tables"):
+                    yield DataTable(id="t-mem", cursor_type="row", zebra_stripes=True)
+                    yield DataTable(id="t-cpu", cursor_type="row", zebra_stripes=True)
+                yield TimeChart(id="proc-chart")
+            with Horizontal(id="events", classes="view"):
+                yield DataTable(id="t-events", cursor_type="row", zebra_stripes=True)
+                with VerticalScroll(classes="side", id="events-side"):
+                    yield Static(id="events-text")
+        yield FootBar()
+
+    def on_mount(self) -> None:
+        self.query_one("#t-mem", DataTable).border_title = "By memory"
+        self.query_one("#t-cpu", DataTable).border_title = "By CPU time"
+        t = self.query_one("#t-events", DataTable)
+        t.border_title = "Events, newest first"
+        t.add_column("When", key="when")
+        t.add_column("What", key="type")
+        t.add_column("Detail", key="detail")
+        self.set_interval(REFRESH_S, self._tick)
+        self.set_interval(15, self._bars)
+        self.kick(force=True)
+        self._focus_view()
+
+    def on_resize(self) -> None:
+        narrow = self.size.width < NARROW_COLS
+        if narrow != self.narrow:
+            self.narrow = narrow
+            self.screen.set_class(narrow, "narrow")
+            self.render_all()
+
+    def _bars(self) -> None:
+        self.query_one(TopBar).refresh()
+        self.query_one(FootBar).refresh()
+
+    def _focus_view(self) -> None:
+        target = {"processes": "#t-mem", "events": "#t-events", "overview": None}.get(self.screen_key, "#%s-side" % self.screen_key)
+        if target:
+            self.query_one(target).focus()
+        else:
+            self.set_focus(None)
+
+    def side_w(self, key: str = "") -> int:
+        return 35 if self.narrow else 47 if key == "apps" else 39
+
+    # ---- actions
+
+    def action_show(self, key: str) -> None:
+        self.screen_key = key
+        self.query_one("#switch", ContentSwitcher).current = key
+        self._bars()
+        self._focus_view()
+        self.kick()  # fetch what this screen needs and does not have yet
+
+    def action_cycle(self, step: int) -> None:
+        self.action_show(SCREEN_KEYS[(SCREEN_KEYS.index(self.screen_key) + step) % len(SCREEN_KEYS)])
+
+    def action_range(self, step: int) -> None:
+        i = min(len(RANGE_KEYS) - 1, max(0, RANGE_KEYS.index(self.range_key) + step))
+        if RANGE_KEYS[i] == self.range_key:
+            return
+        self.range_key = RANGE_KEYS[i]
+        self.render_all()  # cached copy (or loading states) at once, fresh data follows
+        self.kick()
+
+    def action_reload(self) -> None:
+        self.kick(force=True)
+
+    def action_gaps(self) -> None:
+        if self.screen_key == "events":
+            self.show_gaps = not self.show_gaps
+            self._try(self.render_events, "#t-events")
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    async def action_quit(self) -> None:
+        self._quitting = True
+        if self._kick_timer is not None:
+            self._kick_timer.stop()
+        if self.batch:
+            self.batch.cancel()  # terminate the CLI calls so nothing holds the exit up
+            self.batch = None
+        self.exit()
+
+    # ---- loading: one batch at a time
+
+    def needed(self) -> list[str]:
+        keys = list(BASE) + list(SCREEN_NEEDS[self.screen_key])
+        if self.screen_key == "processes" and self._proc_sel:
+            keys.append("proc")
+        return keys
+
+    def tag_for(self, key: str, sel: Any = MISSING) -> Any:
+        if key == "proc":
+            return (self.version, self._proc_sel if sel is MISSING else sel)
+        return self.version
+
+    def stale(self, force: bool = False) -> list[str]:
+        out = []
+        for k in self.needed():
+            if k == "status":
+                if force or "status" not in self.glob:
+                    out.append(k)
+                continue
+            scope = "*" if k in GLOBAL else self.range_key
+            if force or self.tags.get((scope, k), MISSING) != self.tag_for(k):
+                out.append(k)
+        return out
+
+    def kick(self, force: bool = False) -> None:
+        """Ask for a load. Requests within a moment of each other become one."""
+        self._force = self._force or force
+        if self._kick_timer is not None:
+            self._kick_timer.stop()
+        self._kick_timer = self.set_timer(DEBOUNCE_S, self._go)
+
+    def _go(self) -> None:
+        self._kick_timer = None
+        if self._quitting:
+            return
+        force, self._force = self._force, False
+        keys = self.stale(force)
+        if force and "status" not in keys:
+            keys.insert(0, "status")
+        b = self.batch
+        if b is not None:
+            same = b.rkey == self.range_key and b.sel == self._proc_sel and set(keys) <= set(b.jobs)
+            if same and (b.forced or not force):
+                return  # what is wanted is already on its way
+            b.cancel()
+            self.batch = None
+            self.pending = 0
+        if keys:
+            self._start(keys, force)
+        self._bars()
+
+    def _start(self, keys: list[str], forced: bool, probe: bool = False) -> None:
+        since = next(r[1] for r in RANGES if r[0] == self.range_key)
+        b = Batch(self.range_key, {k: job_args(k, since, self._proc_sel) for k in keys}, forced, self._proc_sel, probe)
+        self.batch = b
+        self.pending = 0 if probe else len(keys)
+        self._run(b)
+
+    def _tick(self) -> None:
+        """Every minute: is there a new sample? Only then is anything refetched."""
+        if self.batch is not None or self._kick_timer is not None or self._quitting:
+            return
+        self._start(["status"], False, probe=True)
+
+    @work(thread=True, group="load")
+    def _run(self, b: Batch) -> None:
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                futs = {ex.submit(b.call, args): key for key, args in b.jobs.items()}
+                for f in as_completed(futs):
+                    try:
+                        doc = f.result()
+                    except Exception as e:
+                        doc = ApiError("internal", "%s: %s" % (type(e).__name__, e))
+                    if doc is not None and not b.cancelled:
+                        self.call_from_thread(self._apply, b, futs[f], doc)
+            self.call_from_thread(self._finish, b)
+        except Exception:
+            pass  # the app is shutting down
+
+    def _apply(self, b: Batch, key: str, doc: Any) -> None:
+        if b.cancelled:
+            return
+        scope = "*" if key in GLOBAL else b.rkey
+        if key in GLOBAL:
+            self.glob[key] = doc
+        else:
+            self.cache.setdefault(b.rkey, {})[key] = doc
+        b.done_keys.append(key)
+        if key == "status":
+            self.version = doc.get("last_ts") if isinstance(doc, dict) else None
+            for k in b.done_keys:  # everything in this batch was read at this version
+                self.tags[("*" if k in GLOBAL else b.rkey, k)] = self.tag_for(k, b.sel)
+        else:
+            self.tags[(scope, key)] = self.tag_for(key, b.sel)
+        if b is self.batch and not b.probe:
+            self.pending = max(0, self.pending - 1)
+        if b.rkey == self.range_key:
+            self.render_key(key)
+        self._bars()
+
+    def _finish(self, b: Batch) -> None:
+        if b is not self.batch or b.cancelled or self._quitting:
+            return
+        self.batch = None
+        self.pending = 0
+        self.updated_at = time.time()
+        self._bars()
+        if "status" in b.jobs and self._kick_timer is None and self.stale():
+            self._go()  # a new sample exists (or the first status just arrived): fetch what is shown
+
+    def get(self, key: str) -> Any:
+        return self.glob.get(key) if key in GLOBAL else self.cache.get(self.range_key, {}).get(key)
+
+    def ok(self, key: str) -> dict | None:
+        v = self.get(key)
+        return v if isinstance(v, dict) else None
+
+    def bad(self, key: str) -> ApiError | None:
+        v = self.get(key)
+        return v if isinstance(v, ApiError) else None
+
+    @property
+    def idle(self) -> bool:
+        return self.batch is None and self._kick_timer is None and self._mute_timer is None
+
+    # ---- health
+
+    def is_stale(self) -> bool:
+        st = self.glob.get("status")
+        if not isinstance(st, dict) or not isnum(st.get("last_ts")):
+            return False
+        limit = st.get("stale_after_s") if isnum(st.get("stale_after_s")) else 1500
+        return time.time() - st["last_ts"] > limit
+
+    def health_texts(self) -> list[Text]:
+        """The health line, longest wording first."""
+        st = self.glob.get("status")
+        if st is None:
+            return [Text("○ checking the sampler…", style=DIM), Text("○ checking…", style=DIM)]
+        if isinstance(st, ApiError):
+            return [Text("● %s" % ("no database" if st.code == "no_db" else "cannot read: " + st.code), style="bold " + RED)]
+        n, last = st.get("samples") or 0, st.get("last_ts")
+        if not n or not isnum(last):
+            return [Text("● no samples yet", style="bold " + RED)]
+        age = max(0, time.time() - last)
+        stale = self.is_stale()
+        head = Text("● SAMPLER STALE" if stale else "● sampling", style="bold " + (RED if stale else GREEN))
+        short = head.copy()
+        short.append(" · %s ago" % dur(age), style=RED if stale else "")
+        mid = head.copy()
+        mid.append(" · last sample %s ago" % dur(age), style=RED if stale else "")
+        full = mid.copy()
+        full.append(" · %s since %s" % (plural(n, "sample"), when(st.get("first_ts"))), style=DIM)
+        fullest = full.copy()
+        if g(st, "last_error", "ts"):
+            fullest.append(" · last collector error %s" % when(g(st, "last_error", "ts")), style=YELLOW)
+        return [fullest, full, mid, short, head]
+
+    def now_head(self, ts: Any) -> str:
+        return ("Last sample · %s" if self.is_stale() else "Right now · %s") % when(ts)
+
+    def render_health(self) -> None:
+        st = self.glob.get("status")
+        banner, fatal, switch = self.query_one("#banner", Static), self.query_one("#fatal", Static), self.query_one("#switch")
+        msg = None
+        db = os.environ.get("MAC_VITALS_DB") or "~/.local/share/mac-vitals/vitals.db"
+        if isinstance(st, ApiError):
+            if st.code == "no_db":
+                msg = ("[b]No mac-vitals database[/b]\n\n%s\n\nThe sampler writes [b]%s[/b] every 5 minutes.\n"
+                       "Take a first sample with [b]mac-vitals sample[/b], and check the LaunchAgent with\n"
+                       "[b]mac-vitals status[/b]  (label com.mackhaymond.mac-vitals).%s"
+                       % (esc(st.message), esc(db), "\n\nMAC_VITALS_DB is set, so that path is used instead of the default."
+                          if os.environ.get("MAC_VITALS_DB") else ""))
+            else:
+                msg = ("[b]Cannot read mac-vitals data[/b]\n\n[%s]%s[/]: %s\n\nCLI: %s\nDatabase: %s\n\n"
+                       "Press [b]r[/b] to try again." % (RED, esc(st.code), esc(st.message), esc(find_cli() or "not found"), esc(db)))
+        elif isinstance(st, dict) and not st.get("samples"):
+            msg = ("[b]The database is empty[/b]\n\n%s has no samples yet.\nThe sampler runs every 5 minutes; "
+                   "[b]mac-vitals sample[/b] takes one now.\nLaunchAgent loaded: %s · last exit: %s"
+                   % (esc(st.get("db") or db), yn(g(st, "launchd", "loaded")), num(g(st, "launchd", "last_exit"), 0)))
+        fatal.display = msg is not None
+        switch.display = msg is None
+        if msg is not None:
+            fatal.update(msg)
+        warn = None
+        if msg is None and isinstance(st, dict) and self.is_stale():
+            last = st.get("last_ts") or 0
+            warn = ("[b]The sampler has stopped:[/b] the last sample is from %s (%s ago). LaunchAgent loaded: %s, "
+                    "last exit: %s. Everything below ends there; see [b]mac-vitals status[/b]."
+                    % (when(last), dur(time.time() - last), yn(g(st, "launchd", "loaded")),
+                       num(g(st, "launchd", "last_exit"), 0)))
+        if warn and self.narrow:
+            warn = "[b]Sampler stopped[/b] %s ago (last sample %s); see Events (8)" % (dur(time.time() - st.get("last_ts")), when(st.get("last_ts")))
+        banner.display = warn is not None
+        if warn:
+            banner.update(warn)
+
+    # ---- rendering
+
+    def _try(self, fn: Callable[[], None], *targets: str) -> None:
+        """Run one renderer; if it throws, say so where its output would have been."""
+        try:
+            fn()
+        except Exception as e:
+            words = "could not show this: %s: %s" % (type(e).__name__, e)
+            for sel in targets:
+                try:
+                    w = self.query_one(sel)
+                    if isinstance(w, TimeChart):
+                        w.message(words)
+                    elif isinstance(w, Card):
+                        w.set(lambda *_a, _w=words: Text(_w, style=RED))
+                    elif isinstance(w, Static):
+                        w.update(Text(words, style=RED))
+                    elif isinstance(w, DataTable):
+                        w.border_title = clip(words, 70)
+                except Exception:
+                    pass
+
+    def render_all(self) -> None:
+        for key in ("status", "summary", "s_mem", "s_cpu", "s_disk", "s_power", "s_presence",
+                    "procs_mem", "events"):
+            self.render_key(key, everything=True)
+        self._try(lambda: self.render_procs(rebuild=True), "#t-mem", "#t-cpu")
+        self._bars()
+
+    def render_key(self, key: str, everything: bool = False) -> None:
+        """Redraw whatever depends on one fetched document."""
+        t = self._try
+        if key in ("status", "latest"):
+            t(self.render_health, "#fatal")
+            t(self.render_events_side, "#events-text")
+        if key in ("status", "summary", "latest"):
+            t(self.render_overview, "#ov-note")
+            for name in ("memory", "cpu", "storage", "power", "apps"):
+                t(getattr(self, "side_" + name), "#%s-text" % name)
+            t(self.render_events_side, "#events-text")
+            if key == "summary" and not everything:
+                t(self.render_procs, "#t-mem", "#t-cpu")  # "Seen" is a share of the range's sample count
+        if key == "s_mem":
+            t(self.chart_memory, "#memory-a", "#memory-b")
+        elif key == "s_cpu":
+            t(self.chart_cpu, "#cpu-a", "#cpu-b")
+        elif key == "s_disk":
+            t(self.chart_storage, "#storage-a", "#storage-b")
+        elif key == "s_power":
+            t(self.chart_power, "#power-a", "#power-b")
+        elif key == "s_presence":
+            t(self.chart_presence, "#apps-a", "#apps-b")
+        elif key in ("procs_mem", "procs_cpu"):
+            t(self.render_procs, "#t-mem", "#t-cpu")
+            t(self.render_proc_chart, "#proc-chart")
+        elif key == "proc":
+            t(self.render_proc_chart, "#proc-chart")
+        elif key == "apps":
+            t(self.side_apps, "#apps-text")
+        elif key == "events":
+            t(self.render_events, "#t-events")
+        if key.startswith("s_") and not everything:
+            t(self.render_overview, "#ov-note")
+
+    def series(self, key: str, chart: TimeChart) -> dict | None:
+        """The series doc, or None after putting the reason on the chart."""
+        e = self.bad(key)
+        if e:
+            chart.message("%s: %s" % (e.code, e.message))
+            return None
+        doc = self.ok(key)
+        if doc is None:
+            chart.message("loading…")
+        return doc
+
+    def side(self, key: str) -> tuple[Static, dict | None, L]:
+        w = self.query_one("#%s-text" % key, Static)
+        lines = L(self.side_w(key))
+        e = self.bad("summary")
+        if e:
+            w.update(err_text(e))
+            return w, None, lines
+        s = self.ok("summary")
+        if s is None:
+            w.update(Text("loading…", style=DIM))
+        elif not g(s, "coverage", "samples"):
+            w.update(Text("No samples in the %s." % self.range_words, style=DIM))
+            s = None
+        return w, s, lines
+
+    @property
+    def range_words(self) -> str:
+        return next(r[2] for r in RANGES if r[0] == self.range_key)
+
+    def provisional(self, s: dict) -> str | None:
+        awake = g(s, "coverage", "awake_s")
+        if isnum(awake) and awake < PROVISIONAL_S:
+            return "Provisional: only %s of awake time recorded in this range." % dur(awake)
+        return None
+
+    # overview ---------------------------------------------------------------
+
+    def render_overview(self) -> None:
+        s, note = self.ok("summary"), self.query_one("#ov-note", Static)
+        cards = {k: self.query_one("#c-" + k, Card) for k in ("mem", "cpu", "disk", "wear", "power", "presence", "procs", "stab")}
+        e = self.bad("summary")
+        if e or s is None:
+            note.update(err_text(e) if e else Text("loading the %s…" % self.range_words, style=DIM))
+            for c in cards.values():
+                c.set(lambda w, h: Text("—" if e else "loading…", style=DIM))
+            return
+        cov = s.get("coverage") if isinstance(s.get("coverage"), dict) else {}
+        if not cov.get("samples"):
+            note.update(Text("No samples in the %s. Try a longer range with ]." % self.range_words, style=YELLOW))
+            for c in cards.values():
+                c.set(lambda w, h: Text("no data in this range", style=DIM))
+            return
+        span_s, awake_s = cover(cov)
+        prov = self.provisional(s) is not None
+        base = Text(self.range_words.capitalize(), style="bold")
+        if awake_s >= span_s * 0.98:
+            base.append(" · awake the whole %s" % dur(span_s), style=DIM)
+        else:
+            base.append(" · %s awake over %s" % (dur(awake_s), dur(span_s)), style=DIM)
+        v1 = base.copy()
+        if prov:
+            v1.append(" · early days: verdicts say \"so far\"", style=YELLOW)
+        v2 = v1.copy()
+        v2.append(" · %s" % plural(cov.get("samples"), "sample"), style=DIM)
+        v3 = v2.copy()
+        v3.append(" · %s → %s" % (when(cov.get("first_ts")), when(cov.get("last_ts"))), style=DIM)
+        note.update(pick(max(10, self.size.width - 2), v3, v2, v1, base))
+
+        def sect(k: str) -> dict:
+            v = s.get(k)
+            return v if isinstance(v, dict) else {}
+
+        mem, cpu, sto, bat, pw = (sect(k) for k in ("memory", "cpu", "storage", "battery", "power"))
+        pres, stab, proc, net = (sect(k) for k in ("presence", "stability", "processes", "network"))
+        sm, sc, sd, sp, sq = (self.ok(k) for k in ("s_mem", "s_cpu", "s_disk", "s_power", "s_presence"))
+        total = mem.get("total") if isnum(mem.get("total")) and mem.get("total") else 48 * GIB
+        A = Text.assemble
+        B = "bold"
+
+        def verdict(kind: bool | None, words: str) -> Text:
+            color = YELLOW if prov or kind is None else GREEN if kind else TEAL
+            return Text("▸ " + ("so far: " if prov and kind is not None else "") + words, style="bold " + color)
+
+        def c_mem(w: int, h: int) -> Text:
+            peak, o = g(mem, "used", "max"), mem.get("over_pct") if isinstance(mem.get("over_pct"), dict) else {}
+            kind, short, _ = mem_verdict(mem)
+            head = A("peak ", (gib(peak, 1, False), B), " of %s" % gib(total, 0),
+                     (" (%s)" % pct(100 * peak / total)) if isnum(peak) else "")
+            return fit([
+                (0, pick(w, A(head, (" · typical %s" % gib(g(mem, "used", "p50"), 1, False), DIM)), head)),
+                (1, lambda r: spark(pts(sm, "mem_used:max"), w, g(sm, "bucket_s"), hi=total, color=BLUE, rows=r)),
+                (0, pick(w, A(("over ", DIM), "24 GB ", (pct(o.get("24")), B), " · 32 GB ", (pct(o.get("32")), B),
+                              " · 40 GB ", (pct(o.get("40")), B), (" of the time", DIM)),
+                         A(("over ", DIM), "24 GB ", (pct(o.get("24")), B), " · 32 GB ", (pct(o.get("32")), B),
+                           " · 40 GB ", (pct(o.get("40")), B)),
+                         A(">24 GB ", (pct(o.get("24")), B), " · >32 ", (pct(o.get("32")), B), " · >40 ", (pct(o.get("40")), B)))),
+                (3, pick(w, Text("swap peak %s · swapped out %s · pressure warnings %s" % (
+                    gib(g(mem, "swap_used", "max")), dsize(mem.get("swapout_bytes")), pct(mem.get("pressure_warn_pct"))), style=DIM),
+                    Text("swapped out %s · pressure %s" % (dsize(mem.get("swapout_bytes")), pct(mem.get("pressure_warn_pct"))), style=DIM))),
+                (0, verdict(kind, short)),
+            ], w, h)
+
+        def c_cpu(w: int, h: int) -> Text:
+            ncpu, np_ = cpu.get("ncpu") or 14, cpu.get("n_pcores") or 10
+            kind, short, _ = cpu_verdict(cpu)
+            head = A("peak ", (num(g(cpu, "busy_cores", "max")), B), " of %s cores busy" % ncpu)
+            over = A((">8 P-cores busy ", DIM), (pct(cpu.get("p_over_8_pct")), B))
+            return fit([
+                (0, pick(w, A(head, (" · typical %s" % num(g(cpu, "busy_cores", "p50")), DIM)), head)),
+                (1, lambda r: spark(pts(sc, "cpu_busy_cores:max"), w, g(sc, "bucket_s"), hi=float(nz(ncpu) or 14), color=GREEN, rows=r)),
+                (0, pick(w, A(over, (" of the time", DIM), " · P peak ", (num(g(cpu, "p_busy_cores", "max")), B), " of %s" % np_),
+                         A(over, " · P peak ", (num(g(cpu, "p_busy_cores", "max")), B), " of %s" % np_), over)),
+                (3, pick(w, Text("GPU average %s, over half busy %s · throttled for heat %s" % (
+                    pct(g(s, "gpu", "util", "avg")), pct(g(s, "gpu", "over_50_pct")),
+                    pct(sum_opt(cpu.get("thermal_moderate_pct"), cpu.get("thermal_heavy_pct")))), style=DIM),
+                    Text("GPU average %s · hot %s" % (pct(g(s, "gpu", "util", "avg")),
+                         pct(sum_opt(cpu.get("thermal_moderate_pct"), cpu.get("thermal_heavy_pct")))), style=DIM))),
+                (0, verdict(kind, short)),
+            ], w, h)
+
+        def c_disk(w: int, h: int) -> Text:
+            used, tot = sto.get("disk_used"), sto.get("disk_total")
+            frac = used / tot if isnum(used) and isnum(tot) and tot else None
+            head = A((dsize(used), B), " of %s " % dsize(tot))
+            tail = " %s" % pct(frac * 100 if frac is not None else None)
+            bw = min(24, w - len(head.plain) - len(tail) - 1)
+            if bw >= 4:
+                head.append(" ")
+                head.append_text(bar(frac, bw, ORANGE))
+            head.append(tail)
+            rows = [
+                (0, head),
+                (2, lambda r: spark(pts(sd, "disk_used:last"), w, g(sd, "bucket_s"), hi=tot if isnum(tot) else None, color=ORANGE, rows=r)),
+                (0, pick(w, *growth_words(sto, cov))),
+                (3, pick(w, Text("written %s · read %s in this range" % (dsize(sto.get("written_bytes")), dsize(sto.get("read_bytes"))), style=DIM),
+                         Text("written %s · read %s" % (dsize(sto.get("written_bytes")), dsize(sto.get("read_bytes"))), style=DIM))),
+                (4, pick(w, Text("network: %s in · %s out in this range" % (dsize(net.get("in_bytes")), dsize(net.get("out_bytes"))), style=DIM),
+                         Text("net %s in · %s out" % (dsize(net.get("in_bytes")), dsize(net.get("out_bytes"))), style=DIM))),
+            ]
+            kind, short, _ = disk_verdict(sto)
+            if short:
+                rows.append((0, Text("▸ " + short, style="bold " + (GREEN if kind else TEAL))))  # a fact about now, not a trend
+            return fit(rows, w, h)
+
+        def c_wear(w: int, h: int) -> Text:
+            ssd = sto.get("ssd")
+            rows: list[tuple[int, Text]] = []
+            if isinstance(ssd, dict):
+                rows.append((0, pick(w, A(("SSD      ", DIM), ("%s worn" % pct(ssd.get("pct_used")), B),
+                                          " · %s written" % dsize(ssd.get("written_bytes"))),
+                                     A(("SSD ", DIM), ("%s worn" % pct(ssd.get("pct_used")), B),
+                                       " · %s written" % dsize(ssd.get("written_bytes"))))))
+                extra = []
+                if isnum(ssd.get("written_bytes_per_day")):
+                    extra.append("%s/day" % dsize(ssd.get("written_bytes_per_day")))
+                if isnum(ssd.get("power_on_hours")):
+                    extra.append("on for %s" % dur(ssd["power_on_hours"] * 3600))
+                if isnum(ssd.get("unsafe_shutdowns")):
+                    extra.append("%d unsafe shutdowns" % ssd["unsafe_shutdowns"])
+                if extra:
+                    rows.append((3, pick(w, *[Text("         " + " · ".join(extra[:n]), style=DIM) for n in range(len(extra), 0, -1)])))
+            else:
+                rows.append((0, pick(w, A(("SSD      ", DIM), ("no SMART snapshot yet (one a day)", DIM)),
+                                     Text("SSD: no SMART snapshot yet", style=DIM))))
+            rows.append((0, pick(w, A(("Battery  ", DIM), ("%s health" % pct(bat.get("health_pct")), B),
+                                      " · %s cycles" % num(bat.get("cycles"), 0)),
+                                 A(("Batt ", DIM), ("%s health" % pct(bat.get("health_pct")), B),
+                                   " · %s cycles" % num(bat.get("cycles"), 0)))))
+            rows.append((1, Text("         plugged in %s of the time" % pct(bat.get("on_ac_pct")), style=DIM)))
+            wear, health = g(ssd, "pct_used"), bat.get("health_pct")
+            if isnum(wear) or isnum(health):
+                bad = (isnum(wear) and wear >= 50) or (isnum(health) and health < 80)
+                fine = (not isnum(wear) or wear < 20) and (not isnum(health) or health >= 85)
+                words = "wear is showing: see Storage, Power" if bad else "no wear concern yet" if fine else "wearing normally, worth a look"
+                rows.append((0, Text("▸ " + words, style="bold " + (RED if bad else GREEN if fine else YELLOW))))
+            return fit(rows, w, h)
+
+        def c_power(w: int, h: int) -> Text:
+            wa, w95, wm = num(g(pw, "watts", "avg"), 1, " W"), num(g(pw, "watts", "p95"), 0, " W"), num(g(pw, "watts", "max"), 0, " W")
+            ob, oa = num(pw.get("watts_on_battery_avg"), 1, " W"), num(pw.get("watts_on_ac_avg"), 1, " W")
+            return fit([
+                (0, pick(w, A("average ", (wa, B), " · p95 %s · peak %s" % (w95, wm)), A("avg ", (wa, B), " · p95 %s · peak %s" % (w95, wm)),
+                         A("avg ", (wa, B), " · peak %s" % wm))),
+                (1, lambda r: spark(pts(sp, "power_w"), w, g(sp, "bucket_s"), color=YELLOW, rows=r)),
+                (0, pick(w, "on battery %s · plugged in %s" % (ob, oa), "battery %s · plugged %s" % (ob, oa))),
+                (2, pick(w, Text("energy used %s in this range" % energy(pw.get("energy_wh")), style=DIM),
+                         Text("energy used %s" % energy(pw.get("energy_wh")), style=DIM))),
+            ], w, h)
+
+        def c_presence(w: int, h: int) -> Text:
+            p = presence_numbers(cov, pres)
+            frac = []
+            aw = dict(pts(sq, "awake_s"))
+            for ts_, v in pts(sq, "present_s"):
+                if aw.get(ts_):
+                    frac.append((ts_, min(1.0, v / aw[ts_])))
+            apps = pres.get("front_apps") if isinstance(pres.get("front_apps"), list) else []
+            awake_words = ("awake ", ("%s h/day" % num(cov.get("awake_h_per_day")), B)) if p["per_day"] else ("awake ", (dur(awake_s), B))
+            rows = [
+                (0, pick(w, A(*awake_words, " · you at it ", (pct(p["pct"]), B), (" of that", DIM)),
+                         A(*awake_words, " · you at it ", (pct(p["pct"]), B)),
+                         A(*awake_words, " · you ", (pct(p["pct"]), B)))),
+                (1, lambda r: spark(frac, w, g(sq, "bucket_s"), hi=1.0, color=PURPLE, rows=r)),
+                (0, pick(w, A("awake without you ", (dur(p["alone"]), B), (" · lid closed %s" % pct(pres.get("lid_closed_pct")), DIM)),
+                         A("awake without you ", (dur(p["alone"]), B)), A("without you ", (dur(p["alone"]), B)))),
+            ]
+            if p["unknown"]:
+                rows.append((0, pick(w, Text("presence not recorded for %s" % dur(p["unknown"]), style=YELLOW),
+                                     Text("not recorded: %s" % dur(p["unknown"]), style=YELLOW))))
+            rows.append((2, pick(w, Text("claude processes: %s typical, %s peak" % (
+                num(g(proc, "claude_procs", "p50"), 0), num(g(proc, "claude_procs", "max"), 0)), style=DIM),
+                Text("claude procs: %s typical" % num(g(proc, "claude_procs", "p50"), 0), style=DIM))))
+            if apps:
+                names = [str(a.get("app")) for a in apps[:4] if isinstance(a, dict)]
+                rows.append((3, pick(w, *[Text("in front most: " + ", ".join(names[:n]), style=DIM) for n in range(len(names), 0, -1)])))
+            return fit(rows, w, h)
+
+        def c_procs(w: int, h: int) -> Text:
+            bm = [x for x in proc.get("by_memory") or [] if isinstance(x, dict)]
+            bc = [x for x in cpu.get("by_process") or [] if isinstance(x, dict)]
+            if not bm and not bc:
+                return Text("no process samples in this range", style=DIM)
+            half = (w - 2) // 2
+            t = Text(clip("memory while in top 10", half).ljust(half + 2) + "CPU time", style=DIM)
+            for i in range(max(1, h - 1)):
+                a = bm[i] if i < len(bm) else None
+                b = bc[i] if i < len(bc) else None
+                if not a and not b:
+                    break
+                t.append("\n")
+                left = Text()
+                if a:
+                    v = gib(a.get("avg_rss"))
+                    left.append(clip(str(a.get("name")), half - len(v) - 1).ljust(half - len(v)))
+                    left.append(v, style=B)
+                left.append(" " * (half + 2 - len(left.plain)))
+                t.append_text(left)
+                if b:
+                    v = dur(b.get("cpu_seconds"))
+                    t.append(clip(str(b.get("name")), half - len(v) - 1).ljust(half - len(v)))
+                    t.append(v, style=B)
+            return t
+
+        def c_stab(w: int, h: int) -> Text:
+            def cell(label: str, v: Any, bad: bool = False) -> list:
+                return [(label + " ", DIM), (num(v, 0), "bold " + (RED if bad and isnum(v) and v > 0 else "")), "  "]
+
+            p, j = stab.get("panics"), stab.get("jetsams")
+            reboots = max(0, nz(cov.get("boots")) - 1)
+            if not any(isnum(stab.get(k)) for k in ("panics", "jetsams", "crashes", "shutdown_stalls", "resource_diags")):
+                return fit([(0, Text("no data yet: crash and panic reports", style=DIM)),
+                            (0, Text("are counted once a day, and no count", style=DIM)),
+                            (0, Text("falls in this range", style=DIM)),
+                            (1, A(*cell("reboots", reboots), *cell("partial samples", stab.get("partial_samples"))))], w, h)
+            rows = [
+                (0, A(*cell("kernel panics", p, True), *cell("memory kills", j, True))),
+                (0, A(*cell("app crashes", stab.get("crashes")), *cell("shutdown stalls", stab.get("shutdown_stalls"), True))),
+                (1, A(*cell("reboots", reboots), *cell("sleeps", stab.get("sleeps")))),
+                (2, A(*cell("resource diagnostics", stab.get("resource_diags")), *cell("partial samples", stab.get("partial_samples")))),
+            ]
+            if isnum(p) and isnum(j):
+                if p or j:
+                    rows.append((0, pick(w, Text("▸ %s: see Events (8)" % ("the kernel panicked" if p else "macOS killed apps for memory"), style="bold " + RED),
+                                         Text("▸ %s: see 8" % ("kernel panic" if p else "apps killed for memory"), style="bold " + RED))))
+                else:
+                    rows.append((0, pick(w, Text("▸ no panics, nothing killed for memory", style="bold " + GREEN),
+                                         Text("▸ no panics, no memory kills", style="bold " + GREEN))))
+            return fit(rows, w, h)
+
+        for key, fn in (("mem", c_mem), ("cpu", c_cpu), ("disk", c_disk), ("wear", c_wear), ("power", c_power),
+                        ("presence", c_presence), ("procs", c_procs), ("stab", c_stab)):
+            cards[key].set(fn)
+
+    # memory -----------------------------------------------------------------
+
+    def chart_memory(self) -> None:
+        a, b = self.query_one("#memory-a", TimeChart), self.query_one("#memory-b", TimeChart)
+        a.border_title = legend("Memory, GB", ("peak", SKY), ("average", BLUE), ("24/32/40", GRAY))
+        b.border_title = legend("Overflow, GB", ("swap", RED), ("compressed", PURPLE))
+        doc = self.series("s_mem", a)
+        if doc is None:
+            b.message("")
+            return
+        total = nz(g(self.ok("summary"), "memory", "total")) or 48 * GIB
+        total /= GIB
+        bk = doc.get("bucket_s")
+        a.show([(SKY, pts(doc, "mem_used:max", 1 / GIB)), (BLUE, pts(doc, "mem_used", 1 / GIB))], bk,
+               ymax=total, hlines=((24, GRAY), (32, GRAY), (40, GRAY)),
+               yticks=[float(v) for v in range(0, int(total) + 1, 8)] if total <= 64 else None)
+        b.show([(PURPLE, pts(doc, "mem_compressed", 1 / GIB)), (RED, pts(doc, "swap_used:max", 1 / GIB))], bk,
+               yfmt=lambda v: "%g" % v)
+
+    def side_memory(self) -> None:
+        w, s, l = self.side("memory")
+        self.query_one("#memory-side").border_title = "Is 48 GB being used?"
+        if s is None:
+            return
+        m = s.get("memory") if isinstance(s.get("memory"), dict) else {}
+        l.note(mem_verdict(m)[2])
+        if self.provisional(s):
+            l.note(self.provisional(s), YELLOW)
+        l.head("Time above each smaller size")
+        o = m.get("over_pct") if isinstance(m.get("over_pct"), dict) else {}
+        for size in ("24", "32", "40"):
+            v = o.get(size)
+            row = Text()
+            row.append(("%s GB " % size), style=DIM)
+            row.append_text(bar(v / 100 if isnum(v) else None, l.w - 13, BLUE))
+            row.append(pct(v).rjust(7), style="bold")
+            l.line(row)
+        l.head("Distribution, GB")
+        l.dists([("in use", m.get("used"), lambda v: gib(v, 1, False)),
+                 ("swap", m.get("swap_used"), lambda v: gib(v, 1, False))])
+        l.head("Signs of running short")
+        l.kv("pressure warning", pct(m.get("pressure_warn_pct")) + " of the time")
+        l.kv("pressure critical", pct(m.get("pressure_critical_pct")) + " of the time")
+        l.kv("swapped out to disk", dsize(m.get("swapout_bytes")))
+        l.kv("  per awake hour, typical", dsize(g(m, "swapout_bytes_per_awake_h", "p50")))
+        l.kv("  per awake hour, worst", dsize(g(m, "swapout_bytes_per_awake_h", "max")))
+        la = g(self.ok("latest"), "sample")
+        if isinstance(la, dict):
+            l.head(self.now_head(la.get("ts")))
+            tot = la.get("mem_total") if isnum(la.get("mem_total")) else m.get("total")
+            for label, key, color in (("apps", "mem_app", BLUE), ("wired", "mem_wired", TEAL),
+                                      ("compressed", "mem_compressed", PURPLE), ("cached files", "mem_cached", GRAY)):
+                v = la.get(key)
+                row = Text()
+                row.append(label.ljust(13), style=DIM)
+                row.append_text(bar(v / tot if isnum(v) and isnum(tot) and tot else None, l.w - 22, color))
+                row.append(gib(v).rjust(9))
+                l.line(row)
+            l.kv("in use", "%s of %s" % (gib(la.get("mem_used")), gib(tot, 0)), "bold")
+        l.note("macOS fills spare memory on purpose; swap and pressure are the real signs of too little.")
+        w.update(l.t)
+
+    # cpu --------------------------------------------------------------------
+
+    def chart_cpu(self) -> None:
+        a, b = self.query_one("#cpu-a", TimeChart), self.query_one("#cpu-b", TimeChart)
+        a.border_title = legend("Busy cores", ("P peak", SKY), ("P avg", BLUE), ("E avg", GREEN), ("8 P", RED))
+        b.border_title = legend("GPU busy, %", ("peak", YELLOW), ("average", ORANGE))
+        doc = self.series("s_cpu", a)
+        if doc is None:
+            b.message("")
+            return
+        np_ = int(nz(g(self.ok("summary"), "cpu", "n_pcores")) or 10)
+        bk = doc.get("bucket_s")
+        a.show([(GREEN, pts(doc, "e_busy_cores")), (SKY, pts(doc, "p_busy_cores:max")), (BLUE, pts(doc, "p_busy_cores"))],
+               bk, ymax=float(np_), hlines=((8, RED),), yticks=[float(v) for v in range(0, np_ + 1, 2)])
+        b.show([(YELLOW, pts(doc, "gpu_util:max")), (ORANGE, pts(doc, "gpu_util"))], bk, ymax=100.0)
+
+    def side_cpu(self) -> None:
+        w, s, l = self.side("cpu")
+        self.query_one("#cpu-side").border_title = "Are 10 P-cores needed?"
+        if s is None:
+            return
+        c = s.get("cpu") if isinstance(s.get("cpu"), dict) else {}
+        l.note(cpu_verdict(c)[2])
+        if self.provisional(s):
+            l.note(self.provisional(s), YELLOW)
+        l.head("More than 8 P-cores busy")
+        v = c.get("p_over_8_pct")
+        row = bar(v / 100 if isnum(v) else None, l.w - 8, RED)
+        row.append(pct(v).rjust(8), style="bold")
+        l.line(row)
+        l.head("Busy cores (5-minute averages)")
+        f = lambda v: num(v, 1)  # noqa: E731
+        l.dists([("all %s" % (c.get("ncpu") or 14), c.get("busy_cores"), f),
+                 ("P of %s" % (c.get("n_pcores") or 10), c.get("p_busy_cores"), f),
+                 ("E of %s" % (c.get("n_ecores") or 4), c.get("e_busy_cores"), f),
+                 ("load avg", c.get("load1"), f)])
+        l.head("Heat")
+        l.kv("warm (moderate throttling)", pct(c.get("thermal_moderate_pct")))
+        l.kv("hot (heavy throttling)", pct(c.get("thermal_heavy_pct")))
+        gp = s.get("gpu") if isinstance(s.get("gpu"), dict) else {}
+        l.head("GPU")
+        l.dists([("busy %", gp.get("util"), lambda v: num(v, 0)),
+                 ("mem GB", gp.get("mem_inuse"), lambda v: gib(v, 1, False))])
+        l.kv("over half busy", pct(gp.get("over_50_pct")) + " of the time")
+        bp = [p for p in c.get("by_process") or [] if isinstance(p, dict)]
+        if bp:
+            l.head("Most CPU time")
+            top = max(nz(p.get("cpu_seconds")) for p in bp) or 1
+            nw = 18 if l.w >= 39 else 14
+            for p in bp[:6]:
+                row = Text(clip(str(p.get("name")), nw - 1).ljust(nw))
+                row.append_text(bar(nz(p.get("cpu_seconds")) / top, l.w - nw - 12, GREEN))
+                row.append(" " + dur(p.get("cpu_seconds")).rjust(11))
+                l.line(row)
+        l.note("A short burst on every core barely moves a 5-minute average, so real peaks are higher than shown.")
+        w.update(l.t)
+
+    # storage ----------------------------------------------------------------
+
+    def chart_storage(self) -> None:
+        a, b = self.query_one("#storage-a", TimeChart), self.query_one("#storage-b", TimeChart)
+        a.border_title = legend("Disk used, GB", ("used", ORANGE))
+        b.border_title = legend("Written to disk per interval, GB", ("written", TEAL))
+        doc = self.series("s_disk", a)
+        if doc is None:
+            b.message("")
+            return
+        bk = doc.get("bucket_s")
+        a.show([(ORANGE, pts(doc, "disk_used:last", 1e-9))], bk, ymin=None, yfmt=lambda v: "%.0f" % v if v >= 100 else "%.1f" % v)
+        b.border_title = legend("Written per %s, GB" % dur(bk if isnum(bk) else 300), ("written", TEAL))
+        b.show([(TEAL, pts(doc, "io_written_bytes", 1e-9))], bk, bars=True, yfmt=lambda v: "%g" % v)
+
+    def side_storage(self) -> None:
+        w, s, l = self.side("storage")
+        self.query_one("#storage-side").border_title = "Is 2 TB needed, and is it wearing?"
+        if s is None:
+            return
+        st = s.get("storage") if isinstance(s.get("storage"), dict) else {}
+        cov = s.get("coverage") if isinstance(s.get("coverage"), dict) else {}
+        net = s.get("network") if isinstance(s.get("network"), dict) else {}
+        used, tot = st.get("disk_used"), st.get("disk_total")
+        frac = used / tot if isnum(used) and isnum(tot) and tot else None
+        l.head("Space")
+        row = bar(frac, l.w - 6, ORANGE)
+        row.append(pct(frac * 100 if frac is not None else None).rjust(6), style="bold")
+        l.line(row)
+        l.kv("used", "%s of %s" % (dsize(used), dsize(tot)), "bold")
+        l.kv("free", dsize(st.get("disk_free")))
+        if isnum(used):
+            l.kv("on a 1 TB drive this is", pct(used / 1e10) + " full", RED if used > 0.9e12 else "")
+        l.head("Growth")
+        gr, mo = st.get("growth_bytes_per_month"), st.get("months_until_full")
+        span_s, awake_s = cover(cov)
+        if isnum(gr):
+            l.kv("per month, on trend", ("+" if gr >= 0 else "−") + dsize(abs(gr)), "bold")
+            if isnum(mo):
+                l.kv("full in roughly", dur(mo * 30.44 * 86400), "bold")
+                l.note("A straight line through this range, not a forecast.")
+            elif gr <= 0:
+                l.kv("time until full", "not growing", GREEN)
+            else:
+                l.kv("time until full", "not available yet", DIM)
+                l.note("An estimate needs about two weeks of data; this range spans %s." % dur(span_s))
+        else:
+            l.line("Not available yet.", DIM)
+            l.note("A growth rate needs about a week of data; this range spans %s." % dur(span_s))
+        l.head("Disk traffic in this range")
+        l.kv("written", dsize(st.get("written_bytes")))
+        l.kv("read", dsize(st.get("read_bytes")))
+        if isnum(st.get("written_bytes")) and awake_s >= 3600:
+            l.kv("written per awake hour", dsize(st["written_bytes"] / (awake_s / 3600)))
+        l.head("Network in this range")
+        if isnum(net.get("in_bytes")) or isnum(net.get("out_bytes")):
+            l.kv("received", dsize(net.get("in_bytes")))
+            l.kv("sent", dsize(net.get("out_bytes")))
+            if isnum(net.get("in_bytes")) and awake_s >= 3600:
+                l.kv("received per awake hour", dsize(net["in_bytes"] / (awake_s / 3600)))
+        else:
+            l.line("No data yet.", DIM)
+        l.head("SSD wear · lifetime")
+        ssd = st.get("ssd")
+        if not isinstance(ssd, dict):
+            l.note("No SMART snapshot yet. One is taken each day when smartctl is installed.", DIM)
+        else:
+            v = ssd.get("pct_used")
+            row = bar(v / 100 if isnum(v) else None, l.w - 12, RED if isnum(v) and v >= 50 else GREEN)
+            row.append((pct(v) + " worn").rjust(12), style="bold")
+            l.line(row)
+            l.kv("written since new", dsize(ssd.get("written_bytes")), "bold")
+            l.kv("read since new", dsize(ssd.get("read_bytes")))
+            wpd = ssd.get("written_bytes_per_day")
+            l.kv("written per day", dsize(wpd) if isnum(wpd) else "needs 2 snapshots", "" if isnum(wpd) else DIM)
+            if isnum(wpd) and isnum(ssd.get("rate_since_ts")):
+                l.kv("  measured since", when(ssd.get("rate_since_ts")), DIM)
+            l.kv("powered on", dur(ssd["power_on_hours"] * 3600) if isnum(ssd.get("power_on_hours")) else "—")
+            l.kv("power cycles", num(ssd.get("power_cycles"), 0))
+            l.kv("unsafe shutdowns", num(ssd.get("unsafe_shutdowns"), 0))
+            l.kv("as of", when(ssd.get("ts")), DIM)
+        w.update(l.t)
+
+    # power ------------------------------------------------------------------
+
+    def chart_power(self) -> None:
+        a, b = self.query_one("#power-a", TimeChart), self.query_one("#power-b", TimeChart)
+        a.border_title = legend("System power, W", ("peak", YELLOW), ("average", ORANGE))
+        b.border_title = legend("Battery charge, %", ("charge", GREEN))
+        doc = self.series("s_power", a)
+        if doc is None:
+            b.message("")
+            return
+        bk = doc.get("bucket_s")
+        a.show([(YELLOW, pts(doc, "power_w:max")), (ORANGE, pts(doc, "power_w"))], bk)
+        b.show([(GREEN, pts(doc, "batt_pct"))], bk, ymax=100.0)
+
+    def side_power(self) -> None:
+        w, s, l = self.side("power")
+        self.query_one("#power-side").border_title = "Power and battery"
+        if s is None:
+            return
+        p = s.get("power") if isinstance(s.get("power"), dict) else {}
+        b = s.get("battery") if isinstance(s.get("battery"), dict) else {}
+        cov = s.get("coverage") if isinstance(s.get("coverage"), dict) else {}
+        span_s, awake_s = cover(cov)
+        l.head("Power draw, W")
+        l.dists([("system", p.get("watts"), lambda v: num(v, 1 if isnum(v) and v < 100 else 0))])
+        l.kv("average on battery", num(p.get("watts_on_battery_avg"), 1, " W"))
+        l.kv("average plugged in", num(p.get("watts_on_ac_avg"), 1, " W"))
+        e = p.get("energy_wh")
+        l.kv("energy in this range", energy(e), "bold")
+        if isnum(e) and awake_s >= 86400:
+            l.kv("  per awake day", "%.0f Wh" % (e / (awake_s / 86400)))
+        l.head("Battery")
+        h = b.get("health_pct")
+        row = bar(h / 100 if isnum(h) else None, l.w - 13, GREEN if not isnum(h) or h >= 80 else RED)
+        row.append((pct(h) + " health").rjust(13), style="bold")
+        l.line(row)
+        l.kv("charge cycles", num(b.get("cycles"), 0), "bold")
+        l.kv("cycles in this range", num(b.get("cycles_in_range"), 0))
+        cpd, inr = b.get("cycles_per_day"), b.get("cycles_in_range")
+        l.kv("cycles per day", num(cpd, 2) if isnum(cpd) else "needs more data", "" if isnum(cpd) else DIM)
+        l.kv("plugged in", pct(b.get("on_ac_pct")) + " of the time")
+        if isnum(cpd) and cpd > 0 and isnum(b.get("cycles")) and isnum(inr) and inr >= 10 and span_s >= 14 * 86400:
+            left = (1000 - b["cycles"]) / cpd
+            if left > 0:
+                l.kv("1000 cycles in roughly", dur(left * 86400))
+                l.note("A rough projection from the %d cycles in this range." % inr)
+        l.head("Battery temperature, °C")
+        l.dists([("battery", b.get("temp_c"), lambda v: num(v, 0))])
+        la = g(self.ok("latest"), "sample")
+        if isinstance(la, dict):
+            l.head(self.now_head(la.get("ts")))
+            l.kv("charge", "%s%s" % (num(la.get("batt_pct"), 0, "%"), " · plugged in" if la.get("on_ac") else " · on battery"))
+            if isnum(la.get("sys_power_mw")):
+                l.kv("system load", num(la["sys_power_mw"] / 1000, 1, " W"))
+            if isnum(la.get("adapter_w")) and la.get("adapter_w"):
+                l.kv("adapter", num(la.get("adapter_w"), 0, " W"))
+        l.note("Apple rates this battery for 1000 cycles at 80% health.")
+        w.update(l.t)
+
+    # apps and presence ------------------------------------------------------
+
+    def chart_presence(self) -> None:
+        a, b = self.query_one("#apps-a", TimeChart), self.query_one("#apps-b", TimeChart)
+        a.border_title = legend("Share of each interval, %", ("awake", GRAY), ("you at it", PURPLE))
+        b.border_title = legend("Claude processes", ("peak", SKY), ("average", BLUE))
+        doc = self.series("s_presence", a)
+        if doc is None:
+            b.message("")
+            return
+        bk = doc.get("bucket_s")
+        step = bk if isnum(bk) else 300
+        a.border_title = legend("Share of each %s, %%" % dur(step), ("awake", GRAY), ("you", PURPLE))
+        k = 100.0 / step
+        cap = lambda p: [(t, min(100.0, v)) for t, v in p]  # noqa: E731
+        a.show([(GRAY, cap(pts(doc, "awake_s", k))), (PURPLE, cap(pts(doc, "present_s", k)))], bk, ymax=100.0, bars=True)
+        b.show([(SKY, pts(doc, "claude_procs:max")), (BLUE, pts(doc, "claude_procs"))], bk)
+
+    def side_apps(self) -> None:
+        w, s, l = self.side("apps")
+        self.query_one("#apps-side").border_title = "You, the agents, and what is in front"
+        if s is None:
+            return
+        cov = s.get("coverage") if isinstance(s.get("coverage"), dict) else {}
+        pr = s.get("presence") if isinstance(s.get("presence"), dict) else {}
+        span_s, awake_s = cover(cov)
+        p = presence_numbers(cov, pr)
+        l.head("Awake time")
+        row = bar(p["pct"] / 100 if isnum(p["pct"]) else None, l.w - 10, PURPLE)
+        row.append(("you %s" % pct(p["pct"])).rjust(10), style="bold")
+        l.line(row)
+        l.kv("awake", "%s  (%s h/day)" % (dur(awake_s), num(cov.get("awake_h_per_day"))) if p["per_day"] else dur(awake_s))
+        l.kv("you at the machine", dur(pr.get("present_s")), "bold")
+        l.kv("awake without you", dur(p["alone"]), "bold")
+        if p["unknown"]:
+            l.kv("presence not recorded", dur(p["unknown"]), YELLOW)
+            l.note("Early samples did not record keyboard and mouse idle time; they are left out of the shares above.")
+        l.kv("lid closed while awake", pct(pr.get("lid_closed_pct")) + " of the time")
+        cp = g(s, "processes", "claude_procs")
+        l.kv("claude processes", "%s typical · %s peak" % (num(g(cp, "p50"), 0), num(g(cp, "max"), 0)))
+        l.head("App in front while you were there")
+        e, doc = self.bad("apps"), self.ok("apps")
+        apps = [a for a in (doc or {}).get("apps") or [] if isinstance(a, dict)]
+        if e:
+            l.line(err_text(e))
+        elif doc is None:
+            l.line("loading…", DIM)
+        elif not apps:
+            l.line("No front-app samples in this range.", DIM)
+        else:
+            top = max(nz(a.get("seconds")) for a in apps) or 1
+            bw = max(0, min(13, l.w - 22 - 18))
+            nw = l.w - bw - 18
+            for a in apps[:25]:
+                row = Text(clip(str(a.get("app")), nw - 1).ljust(nw))
+                row.append_text(bar(nz(a.get("seconds")) / top, bw, PURPLE))
+                row.append(" " + dur(a.get("seconds")).rjust(10))
+                row.append(pct(a.get("share_pct")).rjust(7), style="bold")
+                l.line(row)
+        l.note("At the machine = keyboard or mouse input in the last 5 minutes.")
+        w.update(l.t)
+
+    # processes --------------------------------------------------------------
+
+    def render_procs(self, rebuild: bool = False) -> None:
+        """Fill the two tables. Unchanged row sets are updated in place, so a refresh moves nothing."""
+        samples = g(self.ok("summary"), "coverage", "samples")
+        nw = max(11, min(34, self.size.width // 2 - (28 if self.narrow else 31)))
+        layout = (self.narrow, nw)
+        rebuild = rebuild or layout != self._proc_layout
+        self._proc_layout = layout
+        specs = (("mem", "#t-mem", "procs_mem", ("name", "avg", "peak", "seen"), ("Process", "Average", "Peak", "Seen")),
+                 ("cpu", "#t-cpu", "procs_cpu", ("name", "time", "share", "bar"), ("Process", "CPU time", "Share", "")))
+        for by, tid, key, colkeys, labels in specs:
+            table = self.query_one(tid, DataTable)
+            e, doc = self.bad(key), self.ok(key)
+            rows: list[tuple[str | None, list]] = []
+            if e:
+                rows.append((None, [Text("%s: %s" % (e.code, e.message), style=RED), "", "", ""]))
+            else:
+                procs = [p for p in (doc or {}).get("processes") or [] if isinstance(p, dict)]
+                if doc is None or not procs:
+                    rows.append((None, [Text("loading…" if doc is None else "nothing recorded in this range", style=DIM), "", "", ""]))
+                for p in procs:
+                    name = str(p.get("name"))
+                    if by == "mem":
+                        seen = p.get("samples")
+                        seen_s = pct(100 * seen / samples) if isnum(seen) and isnum(samples) and samples else num(seen, 0)
+                        rows.append((name, [clip(name, nw), Text(gib(p.get("avg_rss")), justify="right"),
+                                            Text(gib(p.get("max_rss")), justify="right", style="bold"),
+                                            Text(seen_s, justify="right", style=DIM)]))
+                    else:
+                        sh = p.get("share_pct")
+                        rows.append((name, [clip(name, nw), Text(dur(p.get("cpu_seconds")), justify="right", style="bold"),
+                                            Text(pct(sh), justify="right"),
+                                            Text("") if self.narrow else bar(sh / 100 if isnum(sh) else None, 6, GREEN)]))
+            names = [n for n, _ in rows]
+            have = [k.value for k in table.rows.keys()]
+            if not rebuild and names == have and None not in names:
+                for name, cells in rows:
+                    for ck, cell in zip(colkeys, cells):
+                        table.update_cell(name, ck, cell)
+                continue
+            # rebuild: remember where the reader was, by process name
+            keep = self._proc_sel[1] if self._proc_sel and self._proc_sel[0] == by else self._cursor_name(table)
+            self._mute_procs()
+            table.clear(columns=True)
+            for i, (ck, label) in enumerate(zip(colkeys, labels)):
+                width = max([len(label)] + [len(getattr(c[i], "plain", c[i])) for _, c in rows if None not in names])
+                table.add_column(label if ck == "name" or not label else Text(label, justify="right"), key=ck,
+                                 width=width if None not in names else None)
+            for name, cells in rows:
+                table.add_row(*cells, key=name)
+            if keep is not None and keep in names:
+                try:
+                    table.move_cursor(row=table.get_row_index(keep), animate=False)
+                except Exception:
+                    pass
+        self.query_one("#t-mem", DataTable).border_title = (
+            "By memory" if self.narrow else "By memory while in a sample's top 10 · Seen = how often")
+        self.query_one("#t-cpu", DataTable).border_title = (
+            "By CPU time" if self.narrow else "By CPU time · share of recorded CPU time")
+
+    def _cursor_name(self, table: DataTable) -> str | None:
+        try:
+            if not table.row_count:
+                return None
+            return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+        except Exception:
+            return None
+
+    def _mute_procs(self) -> None:
+        """Rebuilding a table moves its cursor; those moves are not the reader choosing a process."""
+        self._mute = True
+        if self._mute_timer is not None:
+            self._mute_timer.stop()
+        self._mute_timer = self.set_timer(0.3, self._unmute_procs)
+
+    def _unmute_procs(self) -> None:
+        self._mute = False
+        self._mute_timer = None
+        tm, tc = self.query_one("#t-mem", DataTable), self.query_one("#t-cpu", DataTable)
+        table = tc if tc.has_focus or (not tm.has_focus and self._proc_sel and self._proc_sel[0] == "cpu") else tm
+        self._select(table)
+
+    def _select(self, table: DataTable) -> None:
+        name = self._cursor_name(table)
+        if name is None:
+            return
+        sel = ("mem" if table.id == "t-mem" else "cpu", str(name))
+        if sel != self._proc_sel:
+            self._proc_sel = sel
+            self._try(self.render_proc_chart, "#proc-chart")
+            if self.screen_key == "processes":
+                self.kick()
+
+    def on_data_table_row_highlighted(self, ev: DataTable.RowHighlighted) -> None:
+        if self._mute or ev.data_table.id not in ("t-mem", "t-cpu"):
+            return
+        if ev.data_table.has_focus or self._proc_sel is None:
+            self._select(ev.data_table)
+
+    def on_descendant_focus(self, ev: Any) -> None:
+        w = ev.widget
+        if not self._mute and isinstance(w, DataTable) and w.id in ("t-mem", "t-cpu"):
+            self._select(w)
+
+    def render_proc_chart(self) -> None:
+        chart = self.query_one("#proc-chart", TimeChart)
+        sel = self._proc_sel
+        if sel is None:
+            chart.border_title = "Pick a process to chart it"
+            chart.message("↑ ↓ choose a row, tab switches table · only each sample's top 10 is recorded")
+            return
+        by, name = sel
+        color = BLUE if by == "mem" else GREEN
+        chart.border_title = legend(
+            "%s · %s" % (esc(name), "memory, GB" if by == "mem" else "cores busy (5-minute average)"),
+            ("while in the top 10", color))
+        tag = self.tags.get((self.range_key, "proc"))
+        doc = self.cache.get(self.range_key, {}).get("proc")
+        if not isinstance(tag, tuple) or tag[1] != sel or doc is None:
+            chart.message("loading…")
+            return
+        if isinstance(doc, ApiError):
+            chart.message("%s: %s" % (doc.code, doc.message))
+            return
+        raw = [(p["ts"], p["value"]) for p in doc.get("series") or []
+               if isinstance(p, dict) and isnum(p.get("ts")) and isnum(p.get("value"))]
+        scale = 1 / GIB if by == "mem" else 1 / 300.0
+        thin, binw = downsample([(t, v * scale) for t, v in raw], 600)
+        if not thin:
+            chart.message("%s was never in a sample's top 10 in this range" % name)
+            return
+        chart.show([(color, thin)], None, gap=max(900.0, (binw or 0) * 1.5), yfmt=lambda v: "%g" % v)
+
+    # events -----------------------------------------------------------------
+
+    def render_events(self) -> None:
+        table = self.query_one("#t-events", DataTable)
+        keep = table.cursor_row
+        table.clear()
+        e, doc = self.bad("events"), self.ok("events")
+        if e:
+            table.add_row("", Text(e.code, style=RED), Text(e.message))
+            return
+        if doc is None:
+            table.add_row("", "", Text("loading…", style=DIM))
+            return
+        evs = [x for x in doc.get("events") or [] if isinstance(x, dict)]
+        gaps = sum(1 for x in evs if x.get("type") == "gap")
+        shown = [x for x in evs if self.show_gaps or x.get("type") != "gap"]
+        table.border_title = "Events, newest first · %s %s" % (
+            plural(gaps, "sleep gap"), "shown (g hides)" if self.show_gaps else "hidden (g shows)")
+        limit = 1000
+        for x in reversed(shown[-limit:]):
+            table.add_row(when(x.get("ts")), *event_cells(x))
+        if not shown:
+            table.add_row("", "", Text("Nothing but sleep in the %s: no boots, crashes, panics or notes."
+                                       % self.range_words if gaps else "No events in the %s." % self.range_words, style=DIM))
+        elif len(shown) > limit:
+            table.add_row("", "", Text("%d older events not shown; narrow the range" % (len(shown) - limit), style=DIM))
+        if 0 < keep < table.row_count:
+            table.move_cursor(row=keep, animate=False)
+
+    def render_events_side(self) -> None:
+        w = self.query_one("#events-text", Static)
+        self.query_one("#events-side").border_title = "Stability and the sampler"
+        l = L(39 if self.narrow else self.side_w())
+        s = self.ok("summary")
+        l.head("Counts · %s" % self.range_words)
+        if s is None:
+            e = self.bad("summary")
+            l.line(err_text(e) if e else Text("loading…", style=DIM))
+        else:
+            sb = s.get("stability") if isinstance(s.get("stability"), dict) else {}
+            cov = s.get("coverage") if isinstance(s.get("coverage"), dict) else {}
+            if not any(isnum(sb.get(k)) for k in ("panics", "jetsams", "crashes", "shutdown_stalls", "resource_diags")):
+                l.note("No data yet for reports: they are counted once a day and no count falls in this range.")
+            for label, key, bad in (("kernel panics", "panics", True), ("out-of-memory kills (jetsam)", "jetsams", True),
+                                    ("shutdown stalls", "shutdown_stalls", True), ("app crashes", "crashes", False),
+                                    ("resource diagnostics", "resource_diags", False), ("sleeps", "sleeps", False),
+                                    ("partial samples", "partial_samples", False)):
+                v = sb.get(key)
+                l.kv(label, num(v, 0), ("bold " + RED) if bad and isnum(v) and v > 0 else "bold")
+            l.kv("boots seen", num(cov.get("boots"), 0), "bold")
+        st = self.glob.get("status")
+        l.head("Sampler")
+        if isinstance(st, ApiError):
+            l.line(err_text(st))
+        elif isinstance(st, dict):
+            fine = bool(st.get("healthy")) and not self.is_stale()
+            l.kv("state", "healthy" if fine else "NOT healthy", "bold " + (GREEN if fine else RED))
+            l.kv("last sample", when(st.get("last_ts"), True))
+            l.kv("first sample", when(st.get("first_ts")))
+            l.kv("samples", format(st.get("samples"), ",") if isnum(st.get("samples")) else "—")
+            l.kv("every", dur(st.get("interval_s") if isnum(st.get("interval_s")) else 300))
+            l.kv("database size", dsize(st.get("db_bytes")))
+            l.kv("LaunchAgent loaded", yn(g(st, "launchd", "loaded")))
+            l.kv("LaunchAgent last exit", num(g(st, "launchd", "last_exit"), 0))
+            le = st.get("last_error")
+            if isinstance(le, dict):
+                l.head("Last collector error")
+                l.kv("when", when(le.get("ts")))
+                l.note(str(le.get("errors")))
+        else:
+            l.line("loading…", DIM)
+        l.note("A gap is a stretch with no samples: the Mac was asleep or off. A partial sample is one where a collector failed and the rest was still stored.")
+        w.update(l.t)
+
+
+# ------------------------------------------------------------------- wording
+
+def cover(cov: dict) -> tuple[float, float]:
+    """(span, awake) in seconds for display. n samples stand for n×300 s, which can run past
+    last−first on a short range, so the span is taken to the end of the last sample."""
+    first, last, awake = cov.get("first_ts"), cov.get("last_ts"), nz(cov.get("awake_s"))
+    span = (last - first + 300) if isnum(first) and isnum(last) else nz(cov.get("span_days")) * 86400
+    span = max(span, 300.0 if awake else 0.0)
+    return span, min(awake, span)
+
+
+def presence_numbers(cov: dict, pres: dict) -> dict:
+    """What to show for presence. Samples that did not record idle time are 'not recorded',
+    never 'without you'. The shares come from the API (known_s, present_known_pct)."""
+    span, awake = cover(cov)
+    present, known = pres.get("present_s"), pres.get("known_s")
+    if isnum(known):
+        share = pres.get("present_known_pct")
+        alone = max(0.0, known - nz(present)) if known > 0 else None
+        unknown = max(0.0, nz(cov.get("awake_s")) - known)
+        unknown = unknown if unknown >= max(900.0, 0.02 * nz(cov.get("awake_s"))) else 0
+    else:  # an older CLI without known_s: all awake time counts as recorded
+        share = pres.get("present_pct")
+        alone = max(0.0, nz(cov.get("awake_s")) - present) if isnum(present) else None
+        unknown = 0
+    return {"pct": share, "alone": alone, "unknown": unknown,
+            "per_day": span >= 86400 and isnum(cov.get("awake_h_per_day"))}
+
+
+def mem_verdict(m: dict) -> tuple[bool | None, str, str]:
+    """(True: the bigger spec is carrying load a smaller one could not, False: it is not,
+    None: unknown), a few words, a full sentence. Says only what in-use size, pressure and
+    swap-out show: a smaller Mac would compress and swap, not that it 'could not' do the work."""
+    o = m.get("over_pct") if isinstance(m.get("over_pct"), dict) else {}
+    o24, o32, o40 = nz(o.get("24")), nz(o.get("32")), nz(o.get("40"))
+    if not isnum(g(m, "used", "max")):
+        return None, "no memory samples yet", "No memory samples in this range."
+    press = nz(m.get("pressure_warn_pct")) + nz(m.get("pressure_critical_pct"))
+    swapped = nz(m.get("swapout_bytes"))
+    if press >= 1 or swapped >= 1e9:
+        strain = " This Mac itself ran short at times: pressure warnings %s of the time, %s swapped out." % (pct(press), dsize(swapped))
+    else:
+        strain = " This Mac showed no strain: pressure warnings %s, %s swapped out." % (pct(press), dsize(swapped))
+    if o40 >= 1 or (o32 >= 10 and press >= 1):
+        return True, "32 GB would swap heavily", ("In use above 32 GB %s and above 40 GB %s of the time: this load does not fit "
+                                              "in 32 GB without heavy compression or swap.%s" % (pct(o32), pct(o40), strain))
+    if o32 >= 5:
+        return True, "24 GB would swap heavily", ("In use above 32 GB %s of the time. A 24 GB Mac would have to compress or swap "
+                                                 "heavily to carry this; how slow that would feel is not measured.%s" % (pct(o32), strain))
+    if o24 >= 5:
+        return None, "often over 24 GB in use", ("In use above 24 GB %s of the time: a 24 GB Mac would lean on compression and swap "
+                                                "for that share. macOS also uses memory because it is there, so this overstates the need.%s"
+                                                % (pct(o24), strain))
+    return False, "24 GB would mostly do", "In use above 24 GB only %s of the time: a 24 GB Mac would mostly cover this.%s" % (pct(o24), strain)
+
+
+def cpu_verdict(c: dict) -> tuple[bool | None, str, str]:
+    p8, peak = c.get("p_over_8_pct"), g(c, "p_busy_cores", "max")
+    if not isnum(p8) or not isnum(peak):
+        return None, "no CPU intervals yet", "No CPU intervals yet: it takes two samples in a row to measure one."
+    tail = " These are 5-minute averages, so shorter bursts on all cores are not counted either way."
+    if p8 >= 1:
+        return True, "10 P-cores get used", ("More than 8 P-cores busy %s of the time: sustained work an 8 P-core chip would "
+                                            "take longer over.%s" % (pct(p8), tail))
+    if p8 > 0:
+        return False, "rarely past 8 P-cores", "More than 8 P-cores busy only %s of the time (peak %.1f).%s" % (pct(p8), peak, tail)
+    return False, "8 P-cores cover the sustained load", ("Never more than 8 P-cores busy on a 5-minute average (peak %.1f): sustained "
+                                                        "load fits in 8 P-cores.%s" % (peak, tail))
+
+
+def disk_verdict(sto: dict) -> tuple[bool | None, str, str]:
+    used = sto.get("disk_used")
+    if not isnum(used):
+        return None, "", ""
+    if used > 1e12:
+        return True, "more than 1 TB is in use", ""
+    if used > 0.8e12:
+        return True, "1 TB would be %s full" % pct(used / 1e10), ""
+    return False, "would fit in 1 TB (%s of it)" % pct(used / 1e10), ""
+
+
+def growth_words(sto: dict, cov: dict) -> list[str]:
+    """Wordings for the growth line, longest first. The API's null decides what is known."""
+    gr, mo = sto.get("growth_bytes_per_month"), sto.get("months_until_full")
+    span, _ = cover(cov)
+    if not isnum(gr):
+        return ["growth rate not available yet (%s of data)" % dur(span), "growth rate not available yet", "growth: not yet"]
+    if gr <= 0:
+        return ["shrinking %s a month on trend" % dsize(-gr), "shrinking %s/mo" % dsize(-gr)] if gr < 0 else ["not growing"]
+    if isnum(mo):
+        full = dur(mo * 30.44 * 86400)
+        return ["+%s a month on trend · full in roughly %s" % (dsize(gr), full), "+%s/mo · full in ~%s" % (dsize(gr), full),
+                "+%s/mo" % dsize(gr)]
+    return ["+%s a month on trend · no full-by estimate yet" % dsize(gr), "+%s a month on trend" % dsize(gr), "+%s/mo" % dsize(gr)]
+
+
+EVENT_STYLE = {"boot": ("boot", BLUE), "gap": ("asleep", GRAY), "partial_sample": ("partial", YELLOW), "note": ("note", GREEN)}
+KIND_STYLE = {"panic": ("PANIC", RED), "jetsam": ("mem kill", RED), "stall": ("stall", ORANGE), "crash": ("crash", YELLOW),
+              "diag": ("diag", GRAY), "other": ("report", GRAY)}
+
+
+def event_cells(x: dict) -> tuple[Text, Text]:
+    typ = x.get("type")
+    if typ == "report":
+        label, color = KIND_STYLE.get(str(x.get("kind")), ("report", GRAY))
+        return Text(label, style="bold " + color), Text(str(x.get("name") or ""))
+    label, color = EVENT_STYLE.get(str(typ), (str(typ), GRAY))
+    if typ == "boot":
+        detail = "the Mac started up" + ("" if not isnum(x.get("boot_ts")) else " at %s" % when(x.get("boot_ts")))
+    elif typ == "gap":
+        detail = "no samples for %s  (%s → %s)" % (dur(x.get("duration_s")), when(x.get("start")), when(x.get("end")))
+    elif typ == "partial_sample":
+        detail = "a collector failed: %s" % x.get("errors")
+    elif typ == "note":
+        detail = "%s%s" % (x.get("text") or "", "  [%s]" % x["source"] if x.get("source") else "")
+    else:
+        detail = ", ".join("%s=%s" % (k, v) for k, v in x.items() if k not in ("ts", "type"))
+    return Text(label, style=color), Text(detail, style=DIM if typ == "gap" else "")
+
+
+# ------------------------------------------------------------------ snapshot
+
+def export_text(app: App) -> str:
+    """The current screen as plain text (what --snapshot OUT.txt writes)."""
+    from rich.console import Console
+    import io
+    w, h = app.size
+    console = Console(width=w, height=h, file=io.StringIO(), force_terminal=True, color_system="truecolor",
+                      record=True, legacy_windows=False, safe_box=False)
+    console.print(app.screen._compositor.render_update(full=True, screen_stack=app._background_screens, simplify=True))
+    return "\n".join(ln.rstrip() for ln in console.export_text(styles=False).splitlines()) + "\n"
+
+
+def snapshot(path: str, screen: str, rng: str, size: tuple[int, int], keys: list[str]) -> int:
+    app = VitalsApp(screen, rng)
+
+    async def settle(pilot: Any, deadline: float) -> None:
+        calm = 0
+        while time.time() < deadline and calm < 4:
+            await pilot.pause(0.1)
+            calm = calm + 1 if app.idle else 0
+
+    async def pilot_fn(pilot: Any) -> None:
+        deadline = time.time() + 180
+        await settle(pilot, deadline)
+        for k in keys:
+            await pilot.press(k)
+            await pilot.pause(0.2)
+            await settle(pilot, deadline)
+        await pilot.pause(0.2)
+        out = export_text(app) if path.endswith(".txt") else app.export_screenshot(title="mac-vitals · %s · %s" % (screen, rng))
+        Path(path).write_text(out, encoding="utf-8")
+        app.exit()
+
+    app.run(headless=True, size=size, auto_pilot=pilot_fn)
+    if not Path(path).is_file():
+        print("mac-vitals-tui: snapshot was not written", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="mac-vitals-tui", description="Browse what mac-vitals has recorded.",
+                                 epilog="Keys inside: 1-8 screens, [ ] range, r refresh, ? help, q quit.")
+    ap.add_argument("--range", "-r", default="24h", choices=RANGE_KEYS, help="time range to open with (default 24h)")
+    ap.add_argument("--screen", "-s", default="overview", choices=SCREEN_KEYS, help="screen to open with")
+    ap.add_argument("--snapshot", metavar="OUT", help="render one screen headless to OUT (.svg, or .txt for plain text) and exit")
+    ap.add_argument("--size", default="160x45", help="snapshot size as COLSxROWS (default 160x45)")
+    ap.add_argument("--press", default="", help="snapshot only: comma-separated keys to press first (e.g. down,down or g)")
+    a = ap.parse_args(argv)
+    if a.snapshot:
+        try:
+            w, h = (int(x) for x in a.size.lower().split("x"))
+        except ValueError:
+            ap.error("--size must look like 160x45")
+        return snapshot(a.snapshot, a.screen, a.range, (w, h), [k for k in a.press.split(",") if k])
+    VitalsApp(a.screen, a.range).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

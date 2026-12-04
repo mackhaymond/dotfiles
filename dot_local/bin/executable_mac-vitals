@@ -1,19 +1,39 @@
 #!/usr/bin/python3
 """mac-vitals: passive lifetime record of how hard this Mac is worked.
 
-  mac-vitals sample            take one sample (run every 5 min by launchd)
-  mac-vitals report [--days N] summarize everything recorded (or the last N days)
-  mac-vitals status            is the sampler alive?
+  mac-vitals sample                  take one sample (run every 5 min by launchd)
+  mac-vitals report [range]          summarize everything recorded, or just a range
+  mac-vitals status                  is the sampler alive?
+  mac-vitals tui [args...]           interactive viewer (runs mac-vitals-tui)
+  mac-vitals note add "text" [--at T] [--source NAME]
+                                     annotate the timeline ("installed 64 GB build")
+  mac-vitals api <resource> [opts]   the same data as JSON, for scripts and agents
+  mac-vitals help                    this text
 
-Data: ~/.local/share/mac-vitals/vitals.db (SQLite). LaunchAgent:
+Range options (report and every ranged api resource): --since T, --until T,
+--days N (= --since Nd). T is unix seconds, a local ISO date or datetime
+(2026-12-01, 2026-12-01T14:30), or an age: 30m, 24h, 7d, 4w. Default: all
+time. since is inclusive, until exclusive.
+
+API resources: schema status latest metrics series summary procs apps events
+samples daily smart notes sql export. Start with `mac-vitals api schema
+--pretty`: it documents every column, metric, resource and option. Output is
+one JSON document on stdout (--pretty indents); a failure is
+{"api_version":1,"error":{"code","message"}} with exit 1 (bad usage: 2).
+
+  mac-vitals api summary --days 7 --pretty
+  mac-vitals api series --metrics mem_used:max,cpu_busy_cores --days 2 --bucket 1h
+  mac-vitals api sql "SELECT ts, load1 FROM sample ORDER BY load1 DESC LIMIT 5"
+
+Data: ~/.local/share/mac-vitals/vitals.db (SQLite; MAC_VITALS_DB=/path
+overrides it everywhere). LaunchAgent:
 ~/Library/LaunchAgents/com.mackhaymond.mac-vitals.plist (StartInterval 300).
 
 Cumulative kernel counters (CPU ticks, swapouts, disk/network bytes, battery
-power accumulators) are stored raw; the report takes deltas between
-consecutive samples of the same boot, so each row costs one short process and
-nothing stays resident. Once a day it also snapshots the SSD's SMART log
-(lifetime since purchase), sleep/wake counts and new crash/panic/jetsam
-reports.
+power accumulators) are stored raw; reads take deltas between consecutive
+samples of the same boot, so each row costs one short process and nothing
+stays resident. Once a day it also snapshots the SSD's SMART log (lifetime
+since purchase), sleep/wake counts and new crash/panic/jetsam reports.
 
 Nothing here reads TCC-protected folders (Desktop, Documents, Messages,
 Photos...): a background python3 touching them would pop privacy prompts.
@@ -29,9 +49,12 @@ import subprocess
 import sys
 import time
 
-DB_DIR = os.path.expanduser("~/.local/share/mac-vitals")
-DB = os.path.join(DB_DIR, "vitals.db")
-PREV_CPU = os.path.join(DB_DIR, "prev_cpu.json")
+DB = os.environ.get("MAC_VITALS_DB") or os.path.expanduser("~/.local/share/mac-vitals/vitals.db")
+DB = os.path.abspath(os.path.expanduser(DB))
+DB_DIR = os.path.dirname(DB)
+PREV_CPU = os.path.join(DB_DIR, "prev_cpu.json")  # sampler sidecar, next to whichever DB is in use
+LABEL = "com.mackhaymond.mac-vitals"
+API_VERSION = 1
 SMARTCTL = "/opt/homebrew/bin/smartctl"
 INTERVAL = 300
 GB = 1024 ** 3
@@ -87,6 +110,7 @@ CREATE TABLE IF NOT EXISTS daily (
   resource_diags INTEGER, shutdown_stalls INTEGER,
   new_reports TEXT                                           -- JSON list of their names
 );
+CREATE TABLE IF NOT EXISTS note (ts INTEGER, text TEXT, source TEXT);  -- annotations (mac-vitals note add)
 """
 
 
@@ -301,7 +325,7 @@ def procs(boot_ts, now):
             "nprocs": len(cur)}
 
 
-def take_sample(db):
+def collect_sample():
     row, errors = {"ts": int(time.time())}, []
 
     def grab(label, fn):
@@ -353,11 +377,14 @@ def take_sample(db):
     grab("lid", lambda: {"lid_closed": lid_closed()})
     grab("thermal", lambda: {"thermal": thermal()})
     row["errors"] = "; ".join(errors) or None
-    db.execute("INSERT OR REPLACE INTO sample (%s) VALUES (%s)" % (",".join(row), ",".join("?" * len(row))),
-               list(row.values()))
     if errors:
         print(time.strftime("%F %T"), "partial sample:", row["errors"], file=sys.stderr)
     return row
+
+
+def store_sample(db, row):
+    db.execute("INSERT OR REPLACE INTO sample (%s) VALUES (%s)" % (",".join(row), ",".join("?" * len(row))),
+               list(row.values()))
 
 
 def due(db, table, hours):
@@ -373,6 +400,15 @@ def take_smart(db, ts):
         ts, h["data_units_written"] * unit, h["data_units_read"] * unit,
         h.get("power_on_hours"), h.get("power_cycles"), h.get("percentage_used"),
         h.get("unsafe_shutdowns"), h.get("temperature")))
+
+
+def report_kind(n):
+    """Classify a DiagnosticReports file name."""
+    return ("panic" if "panic" in n.lower() else
+            "jetsam" if n.startswith("JetsamEvent") else
+            "stall" if "shutdownStall" in n else
+            "diag" if n.endswith(".diag") else
+            "crash" if n.endswith((".ips", ".crash")) else "other")
 
 
 def take_daily(db, ts, boot_ts, last):
@@ -391,19 +427,132 @@ def take_daily(db, ts, boot_ts, last):
                     names.append(e.name)
         except OSError:
             pass
-    kind = lambda n: ("panic" if "panic" in n.lower() else
-                      "jetsam" if n.startswith("JetsamEvent") else
-                      "stall" if "shutdownStall" in n else
-                      "diag" if n.endswith(".diag") else
-                      "crash" if n.endswith((".ips", ".crash")) else "other")
-    kinds = [kind(n) for n in names]
+    kinds = [report_kind(n) for n in names]
     db.execute("INSERT OR REPLACE INTO daily VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
         ts, boot_ts, stats.get("Sleep Count"), stats.get("Dark Wake Count"), stats.get("User Wake Count"),
         kinds.count("panic"), kinds.count("jetsam"), kinds.count("crash"),
         kinds.count("diag"), kinds.count("stall"), json.dumps(sorted(names))))
 
 
-# ---------------------------------------------------------------- report
+# ---------------------------------------------------------------- schema docs
+# Everything below is the read side: `api`, `report`, `status`. It opens the DB
+# read-only and never migrates. `api schema` is generated from these tables.
+
+# column: (unit, kind, description). kind: time | info (static/config) | gauge
+# (instantaneous reading) | counter (cumulative; take deltas) | delta (new since
+# the previous row) | text | json.
+SAMPLE_DOCS = {
+    "ts": ("unix", "time", "When the sample was taken (primary key). Samples exist only while the Mac is awake."),
+    "boot_ts": ("unix", "time", "kern.boottime; identifies the boot. Counters reset when it changes."),
+    "ncpu": ("count", "info", "Logical CPU cores (hw.ncpu)."),
+    "mem_total": ("bytes", "info", "Installed RAM (hw.memsize)."),
+    "load1": ("load", "gauge", "1-minute load average."),
+    "load5": ("load", "gauge", "5-minute load average."),
+    "load15": ("load", "gauge", "15-minute load average."),
+    "cpu_user": ("ticks", "counter", "User CPU ticks summed over all cores since boot (uint32, wraps mod 2^32)."),
+    "cpu_sys": ("ticks", "counter", "System CPU ticks summed over all cores since boot (uint32, wraps)."),
+    "cpu_idle": ("ticks", "counter", "Idle CPU ticks summed over all cores since boot (uint32, wraps)."),
+    "cpu_nice": ("ticks", "counter", "Nice CPU ticks summed over all cores since boot (uint32, wraps)."),
+    "mem_used": ("bytes", "gauge", "Activity Monitor's Memory Used = mem_app + mem_wired + mem_compressed."),
+    "mem_app": ("bytes", "gauge", "App memory: anonymous pages minus purgeable."),
+    "mem_wired": ("bytes", "gauge", "Wired (unpageable kernel) memory."),
+    "mem_compressed": ("bytes", "gauge", "Physical memory occupied by the compressor."),
+    "mem_cached": ("bytes", "gauge", "File-backed pages (cached files; reclaimable, not part of mem_used)."),
+    "swap_used": ("bytes", "gauge", "Swap space in use on disk (vm.swapusage)."),
+    "swapins": ("count", "counter", "Pages swapped in from disk since boot (x16384 = bytes)."),
+    "swapouts": ("count", "counter", "Pages swapped out to disk since boot (x16384 = bytes)."),
+    "pressure": ("level", "gauge", "Kernel memory pressure level: 1 normal, 2 warn, 4 critical."),
+    "gpu_util": ("percent", "gauge", "GPU Device Utilization % at the instant of the sample."),
+    "disk_total": ("bytes", "gauge", "Size of the data volume (/System/Volumes/Data)."),
+    "disk_used": ("bytes", "gauge", "Used bytes on the data volume (includes purgeable space and snapshots)."),
+    "io_read": ("bytes", "counter", "Bytes read from all block storage since boot."),
+    "io_written": ("bytes", "counter", "Bytes written to all block storage since boot."),
+    "on_ac": ("bool", "gauge", "1 when external power is connected, 0 on battery."),
+    "batt_pct": ("percent", "gauge", "Battery charge."),
+    "batt_cycles": ("count", "gauge", "Battery cycle count (lifetime)."),
+    "batt_nominal": ("count", "gauge", "Battery nominal charge capacity now, mAh."),
+    "batt_design": ("count", "info", "Battery design capacity, mAh."),
+    "batt_temp_c": ("celsius", "gauge", "Battery temperature."),
+    "claude_procs": ("count", "gauge", "Running processes named exactly 'claude'."),
+    "top_procs": ("json", "json", "Object {process name: resident bytes summed over its processes}; the 10 largest only."),
+    "errors": ("text", "text", "NULL for a complete sample; otherwise '; '-joined collector failures (their columns are NULL)."),
+    "n_ecores": ("count", "info", "Efficiency cores; cores 0..n_ecores-1 in core_ticks are E-cores, the rest P-cores."),
+    "core_ticks": ("json", "json", "Array [[user,sys,idle,nice],...] of cumulative uint32 ticks, one entry per core."),
+    "top_cpu": ("json", "json", "Object {process name: CPU seconds since the previous sample}; top 10 only; NULL on the first sample after a boot or gap."),
+    "nprocs": ("count", "gauge", "Number of running processes."),
+    "user_idle_s": ("seconds", "gauge", "Seconds since the last keyboard/mouse input (HIDIdleTime)."),
+    "front_app": ("text", "text", "Name of the frontmost application."),
+    "lid_closed": ("bool", "gauge", "1 when the lid is closed (clamshell)."),
+    "thermal": ("level", "gauge", "Thermal pressure: 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping."),
+    "sys_power_mw": ("mW", "gauge", "Whole-system power draw at the instant of the sample (battery gauge SystemLoad)."),
+    "power_acc": ("mW", "counter", "Battery gauge running sum of system-load readings in mW; delta / delta(power_acc_n) = average mW."),
+    "power_acc_n": ("count", "counter", "Number of readings accumulated in power_acc."),
+    "adapter_w": ("W", "gauge", "Rated watts of the connected power adapter; NULL on battery."),
+    "net_in": ("bytes", "counter", "Bytes received on en* interfaces (Wi-Fi + Ethernet) since boot."),
+    "net_out": ("bytes", "counter", "Bytes sent on en* interfaces since boot."),
+    "gpu_mem_inuse": ("bytes", "gauge", "GPU 'In use system memory'."),
+    "gpu_mem_alloc": ("bytes", "gauge", "GPU 'Alloc system memory'."),
+    "pageins": ("count", "counter", "Pages paged in from files since boot (x16384 = bytes)."),
+    "compressions": ("count", "counter", "Pages compressed since boot."),
+    "decompressions": ("count", "counter", "Pages decompressed since boot."),
+}
+SMART_COLS = [
+    ("ts", "INTEGER", "unix", "time", "When the SMART log was read (about once a day)."),
+    ("written_bytes", "INTEGER", "bytes", "counter", "Bytes written to the internal SSD over its lifetime (since purchase)."),
+    ("read_bytes", "INTEGER", "bytes", "counter", "Bytes read from the internal SSD over its lifetime."),
+    ("power_on_hours", "INTEGER", "count", "counter", "Lifetime power-on hours."),
+    ("power_cycles", "INTEGER", "count", "counter", "Lifetime power cycles."),
+    ("pct_used", "INTEGER", "percent", "gauge", "NVMe 'percentage used' wear estimate (100 = rated endurance consumed)."),
+    ("unsafe_shutdowns", "INTEGER", "count", "counter", "Lifetime unsafe shutdowns."),
+    ("temp_c", "INTEGER", "celsius", "gauge", "SSD temperature."),
+]
+DAILY_COLS = [
+    ("ts", "INTEGER", "unix", "time", "When the daily snapshot was taken."),
+    ("boot_ts", "INTEGER", "unix", "time", "Boot the since-boot counters belong to."),
+    ("sleeps", "INTEGER", "count", "counter", "Sleep count since boot (pmset -g stats)."),
+    ("dark_wakes", "INTEGER", "count", "counter", "Dark wake count since boot."),
+    ("user_wakes", "INTEGER", "count", "counter", "User wake count since boot."),
+    ("panics", "INTEGER", "count", "delta", "Kernel panic reports new since the previous daily row."),
+    ("jetsams", "INTEGER", "count", "delta", "Jetsam (out-of-memory kill) reports new since the previous row."),
+    ("crashes", "INTEGER", "count", "delta", "App crash reports (.ips/.crash) new since the previous row."),
+    ("resource_diags", "INTEGER", "count", "delta", "Resource-limit reports (.diag) new since the previous row."),
+    ("shutdown_stalls", "INTEGER", "count", "delta", "Shutdown stall reports new since the previous row."),
+    ("new_reports", "TEXT", "json", "json", "Array of the new DiagnosticReports file names."),
+]
+NOTE_COLS = [
+    ("ts", "INTEGER", "unix", "time", "Moment the note refers to."),
+    ("text", "TEXT", "text", "text", "The annotation."),
+    ("source", "TEXT", "text", "text", "Who wrote it (default 'cli')."),
+]
+SAMPLE_NAMES = [c for c, _ in SAMPLE_COLS]
+TABLE_NAMES = {"sample": SAMPLE_NAMES, "smart": [c[0] for c in SMART_COLS],
+               "daily": [c[0] for c in DAILY_COLS], "note": [c[0] for c in NOTE_COLS]}
+JSON_COLS = {"top_procs", "core_ticks", "top_cpu", "new_reports"}
+PAGE = 16384
+TICK_COLS = ("cpu_user", "cpu_sys", "cpu_idle", "cpu_nice")
+AGGS = ("avg", "min", "max", "sum", "last", "p50", "p90", "p95", "p99", "count")
+EVENT_TYPES = ("boot", "gap", "report", "partial_sample", "note")
+STALE_AFTER = 3 * INTERVAL + 600
+BUSY_WAIT = 20     # sampler: SQLite busy timeout per write attempt
+WRITE_WAIT = 120   # sampler: keep retrying a locked database this long in total
+SQL_WAIT = 20      # api sql: stop a query after this long (below the sampler's busy timeout)
+PAGE_ROWS = 10000  # reads fetch this many rows at a time, so no cursor or read lock outlives a page
+PARALLEL_MIN = 30000  # ranges with at least this many samples are split into PAGE_ROWS parts...
+WORKERS = 4           # ...and worked by at most this many processes (results are merged in order)
+M32 = 0xFFFFFFFF
+
+
+class ApiError(Exception):
+    EXIT = {"bad_argument": 2, "unknown_resource": 2, "unknown_metric": 2}
+
+    def __init__(self, code, message):
+        Exception.__init__(self, message)
+        self.code, self.message = code, message
+        self.exit = self.EXIT.get(code, 1)
+
+
+# ---------------------------------------------------------------- metrics
+# One definition per metric, used by series, latest, summary and the report.
 
 def pct(vals, q):
     vals = sorted(v for v in vals if v is not None)
@@ -412,252 +561,1731 @@ def pct(vals, q):
     return vals[min(len(vals) - 1, int(round(q / 100.0 * (len(vals) - 1))))]
 
 
-def frac(vals, pred):
-    vals = [v for v in vals if v is not None]
-    return 100.0 * sum(1 for v in vals if pred(v)) / len(vals) if vals else 0.0
+def tick_delta(a, b):
+    return [(y - x) % 2 ** 32 for x, y in zip(a, b)]
 
+
+def loads(s):
+    if s is None or not isinstance(s, str):
+        return s
+    try:  # the C scanner directly: json.loads spends as long again in its Python wrappers
+        v, end = _scan(s, 0)
+        if end == len(s):
+            return v
+    except (StopIteration, ValueError, RecursionError):
+        pass
+    try:
+        return json.loads(s)
+    except (ValueError, RecursionError):
+        return None
+
+
+_scan = json.JSONDecoder().scan_once
+_CT_FLAT = str.maketrans("[],", "   ")
+
+
+def _busy_frac(p, c):
+    a, b = p["cpu_idle"], c["cpu_idle"]
+    if a is None or b is None:
+        return None
+    idle = (b - a) & M32  # uint32 counters: the delta is taken mod 2^32
+    tot = (idle + ((c["cpu_user"] - p["cpu_user"]) & M32) + ((c["cpu_sys"] - p["cpu_sys"]) & M32)
+           + ((c["cpu_nice"] - p["cpu_nice"]) & M32))
+    return 1 - idle / float(tot) if tot else None
+
+
+def _busy_cores(p, c, dt):
+    f, n = _busy_frac(p, c), c.get("_ncpu")
+    return None if f is None or n is None else n * f
+
+
+def _busy_pct(p, c, dt):
+    f = _busy_frac(p, c)
+    return None if f is None else 100.0 * f
+
+
+def _cores(r):
+    """core_ticks flattened to [user0, sys0, idle0, nice0, user1, ...], or None."""
+    if "_ct" not in r:
+        s, v = r.get("core_ticks"), None
+        if isinstance(s, str):
+            try:  # all integers: splitting beats a JSON parse
+                v = list(map(int, s.translate(_CT_FLAT).split()))
+            except ValueError:
+                v = None
+        r["_ct"] = v if v and len(v) % 4 == 0 else None
+    return r["_ct"]
+
+
+def _core_split(p, c):
+    """(E-cores busy, P-cores busy) over the interval, or None."""
+    if "_split" not in c:
+        res, a, b, ne = None, _cores(p), _cores(c), c.get("_ne")
+        if a and b and ne is not None and len(a) == len(b):
+            d = [(y - x) & M32 for x, y in zip(a, b)]  # uint32 counters: deltas mod 2^32
+            per = []
+            for i in range(0, len(d), 4):
+                idle = d[i + 2]
+                tot = idle + d[i] + d[i + 1] + d[i + 3]
+                per.append(1 - idle / float(tot) if tot else 0.0)
+            res = (sum(per[:ne]), sum(per[ne:]))
+        c["_split"] = res
+    return c["_split"]
+
+
+def _e_busy(p, c, dt):
+    s = _core_split(p, c)
+    return s[0] if s else None
+
+
+def _p_busy(p, c, dt):
+    s = _core_split(p, c)
+    return s[1] if s else None
+
+
+def _power_w(p, c, dt):
+    a, b = p.get("power_acc"), c.get("power_acc")
+    if a is None or b is None:
+        return None
+    dn = (c.get("power_acc_n") or 0) - (p.get("power_acc_n") or 0)
+    return (b - a) / float(dn) / 1000.0 if dn > 0 and b - a >= 0 else None
+
+
+def _energy_wh(p, c, dt):
+    w = _power_w(p, c, dt)
+    return None if w is None else w * dt / 3600.0
+
+
+def _counter(col, scale=1):
+    def fn(p, c, dt):
+        a, b = p.get(col), c.get(col)
+        return None if a is None or b is None else max(b - a, 0) * scale  # negative = counter reset
+    return fn
+
+
+def _swapout_per_h(p, c, dt):
+    a, b = p.get("swapouts"), c.get("swapouts")
+    return None if a is None or b is None else max(b - a, 0) * PAGE * 3600.0 / dt
+
+
+def _present(c):
+    v = c.get("user_idle_s")
+    return None if v is None else int(v < PRESENT_IDLE_S)
+
+
+def _present_s(c):
+    v = _present(c)
+    return None if v is None else v * INTERVAL
+
+
+def _disk_free(c):
+    t, u = c.get("disk_total"), c.get("disk_used")
+    return None if t is None or u is None else t - u
+
+
+def _batt_health(c):
+    n, d = c.get("batt_nominal"), c.get("batt_design")
+    return 100.0 * n / d if n is not None and d else None
+
+
+def _mem_used_pct(c):
+    u, t = c.get("mem_used"), c.get("mem_total")
+    return 100.0 * u / t if u is not None and t else None
+
+
+METRICS, METRIC = [], {}
+
+
+def _m(name, unit, kind, agg, source, scope, cols, fn, desc):
+    d = {"name": name, "unit": unit, "kind": kind, "default_agg": agg, "source": source,
+         "description": desc, "scope": scope, "cols": cols, "fn": fn}
+    METRICS.append(d)
+    METRIC[name] = d
+
+
+for _name, _unit in (
+        ("mem_used", "bytes"), ("mem_app", "bytes"), ("mem_wired", "bytes"), ("mem_compressed", "bytes"),
+        ("mem_cached", "bytes"), ("swap_used", "bytes"), ("pressure", "level"), ("load1", "load"),
+        ("load5", "load"), ("load15", "load"), ("gpu_util", "percent"), ("gpu_mem_inuse", "bytes"),
+        ("gpu_mem_alloc", "bytes"), ("disk_used", "bytes"), ("disk_total", "bytes"), ("batt_pct", "percent"),
+        ("batt_cycles", "count"), ("batt_temp_c", "celsius"), ("on_ac", "bool"), ("sys_power_mw", "mW"),
+        ("adapter_w", "W"), ("claude_procs", "count"), ("nprocs", "count"), ("user_idle_s", "seconds"),
+        ("lid_closed", "bool"), ("thermal", "level")):
+    _m(_name, _unit, "gauge", "avg", "column", "row", (_name,),
+       (lambda col: lambda c: c.get(col))(_name), SAMPLE_DOCS[_name][2])
+_m("disk_free", "bytes", "gauge", "avg", "derived", "row", ("disk_total", "disk_used"), _disk_free,
+   "Free bytes on the data volume: disk_total - disk_used.")
+_m("batt_health_pct", "percent", "gauge", "avg", "derived", "row", ("batt_nominal", "batt_design"), _batt_health,
+   "Battery capacity relative to design: 100 x batt_nominal / batt_design (raw; System Settings rounds kinder).")
+_m("present", "bool", "gauge", "avg", "derived", "row", ("user_idle_s",), _present,
+   "1 if the user touched keyboard/mouse in the last 300 s (user_idle_s < 300), else 0; null if idle is unknown. avg = fraction of samples present.")
+_m("mem_used_pct", "percent", "gauge", "avg", "derived", "row", ("mem_used", "mem_total"), _mem_used_pct,
+   "100 x mem_used / mem_total.")
+_m("cpu_busy_cores", "count", "rate", "avg", "derived", "ival", TICK_COLS + ("ncpu",), _busy_cores,
+   "Average number of cores busy over the interval (ncpu x non-idle tick share).")
+_m("cpu_busy_pct", "percent", "rate", "avg", "derived", "ival", TICK_COLS, _busy_pct,
+   "Average CPU utilisation over the interval, 0-100 across all cores.")
+_m("p_busy_cores", "count", "rate", "avg", "derived", "ival", ("core_ticks", "n_ecores"), _p_busy,
+   "Average number of performance cores busy over the interval (from core_ticks).")
+_m("e_busy_cores", "count", "rate", "avg", "derived", "ival", ("core_ticks", "n_ecores"), _e_busy,
+   "Average number of efficiency cores busy over the interval (from core_ticks).")
+_m("power_w", "W", "rate", "avg", "derived", "ival", ("power_acc", "power_acc_n"), _power_w,
+   "Average whole-system power over the interval: delta(power_acc) / delta(power_acc_n) / 1000.")
+_m("swapout_bytes_per_h", "bytes", "rate", "avg", "derived", "ival", ("swapouts",), _swapout_per_h,
+   "Swap-out rate over the interval, in bytes per hour.")
+_m("swapout_bytes", "bytes", "total", "sum", "derived", "ival", ("swapouts",), _counter("swapouts", PAGE),
+   "Bytes swapped out to disk during the interval.")
+_m("swapin_bytes", "bytes", "total", "sum", "derived", "ival", ("swapins",), _counter("swapins", PAGE),
+   "Bytes swapped in from disk during the interval.")
+_m("io_read_bytes", "bytes", "total", "sum", "derived", "ival", ("io_read",), _counter("io_read"),
+   "Bytes read from storage during the interval.")
+_m("io_written_bytes", "bytes", "total", "sum", "derived", "ival", ("io_written",), _counter("io_written"),
+   "Bytes written to storage during the interval.")
+_m("net_in_bytes", "bytes", "total", "sum", "derived", "ival", ("net_in",), _counter("net_in"),
+   "Bytes received (Wi-Fi + Ethernet) during the interval.")
+_m("net_out_bytes", "bytes", "total", "sum", "derived", "ival", ("net_out",), _counter("net_out"),
+   "Bytes sent (Wi-Fi + Ethernet) during the interval.")
+_m("energy_wh", "Wh", "total", "sum", "derived", "ival", ("power_acc", "power_acc_n"), _energy_wh,
+   "Energy used during the interval in watt-hours: power_w x interval hours.")
+_m("awake_s", "seconds", "total", "sum", "derived", "row", (), lambda c: INTERVAL,
+   "Awake time credited to the sample: 300 s per sample (samples exist only while awake).")
+_m("present_s", "seconds", "total", "sum", "derived", "row", ("user_idle_s",), _present_s,
+   "Time at the keyboard credited to the sample: 300 s if present, 0 if not, null if idle is unknown.")
+DERIVED = [d["name"] for d in METRICS if d["source"] == "derived"]
+
+
+def metric_docs():
+    keys = ("name", "unit", "kind", "default_agg", "source", "description")
+    return [{k: d[k] for k in keys} for d in METRICS]
+
+
+def interval_dt(p, c):
+    """Seconds between p and c if they form a valid interval, else None."""
+    if p is None or p.get("boot_ts") is None or p.get("boot_ts") != c.get("boot_ts"):
+        return None
+    dt = c["ts"] - p["ts"]
+    return dt if 0 < dt <= 3 * INTERVAL else None
+
+
+def compute(pred, rows, names, known=None):
+    """Per-sample values: {metric: [one value per row]}. pred is the sample just
+    before rows[0] (or None); an interval's value belongs to its later sample.
+    `known` carries ncpu / n_ecores from page to page when rows arrive in pages."""
+    out = dict((n, []) for n in names)
+    if not rows:
+        return out
+    if known is None:
+        known = {}
+    # ncpu / n_ecores: static facts a failed collector can leave NULL; borrow the nearest known value
+    for key, col in (("_ncpu", "ncpu"), ("_ne", "n_ecores")):
+        if col not in rows[0]:
+            continue
+        k = known.get(col)
+        if col not in known:
+            k = pred.get(col) if pred else None
+            if k is None:
+                k = next((r[col] for r in rows if r[col] is not None), None)
+        for r in rows:
+            if r[col] is not None:
+                k = r[col]
+            r[key] = k
+        known[col] = k
+    pairs = None
+    for n in names:
+        fn = METRIC[n]["fn"]
+        if METRIC[n]["scope"] == "row":
+            try:
+                out[n] = [fn(c) for c in rows]
+            except SOFT_ERRORS:  # a malformed value must not take the whole read down: redo row by row
+                out[n] = [_soft(fn, c) for c in rows]
+            continue
+        if pairs is None:
+            pairs, p = [], pred
+            for c in rows:
+                pairs.append((p, c, interval_dt(p, c)))
+                p = c
+        try:
+            out[n] = [fn(p, c, dt) if dt else None for p, c, dt in pairs]
+        except SOFT_ERRORS:
+            out[n] = [_soft(fn, p, c, dt) if dt else None for p, c, dt in pairs]
+    return out
+
+
+SOFT_ERRORS = (TypeError, ValueError, ZeroDivisionError, IndexError, AttributeError, KeyError, OverflowError)
+
+
+def _soft(fn, *args):
+    try:
+        return fn(*args)
+    except SOFT_ERRORS:
+        return None
+
+
+# ---------------------------------------------------------------- read helpers
+
+def open_ro():
+    if not os.path.isfile(DB):
+        raise ApiError("no_db", "no database at %s (the sampler has not run yet, or MAC_VITALS_DB is wrong)" % DB)
+    from urllib.parse import quote
+    try:
+        db = sqlite3.connect("file:%s?mode=ro" % quote(DB), uri=True, timeout=30)
+        _CONNS.append(db)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except sqlite3.DatabaseError as e:
+        raise ApiError("no_db", "cannot open %s: %s" % (DB, e))
+    return db
+
+
+_CONNS = []
+
+
+def close_ro():
+    """Close every read connection. Called before any output is written, so a slow
+    consumer of stdout can never keep a read lock and stall the sampler."""
+    while _CONNS:
+        try:
+            _CONNS.pop().close()
+        except sqlite3.Error:
+            pass
+
+
+def table_cols(db, table):
+    return [r[1] for r in db.execute("PRAGMA table_info(%s)" % table)]
+
+
+def where(rng, col="ts"):
+    cl, params = [], []
+    if rng[0] is not None:
+        cl.append("%s >= ?" % col)
+        params.append(rng[0])
+    if rng[1] is not None:
+        cl.append("%s < ?" % col)
+        params.append(rng[1])
+    return (" WHERE " + " AND ".join(cl)) if cl else "", params
+
+
+def sample_select(db, cols):
+    """Select list for sample columns; a column an old DB lacks reads as NULL. None if there is no table."""
+    have = set(table_cols(db, "sample"))
+    if "ts" not in have:
+        return None
+    return ", ".join(c if c in have else "NULL AS %s" % c for c in cols)
+
+
+def pages(db, rng, cols):
+    """Yield the sample rows in range as lists of dicts (exactly `cols`, which must
+    include ts), ascending, PAGE_ROWS at a time. Each page is its own finished
+    query: memory stays bounded and no read lock is held between pages."""
+    sel = sample_select(db, cols)
+    if sel is None:
+        return
+    w, params = where(rng)
+    sql = "SELECT %s FROM sample%s ts > ? ORDER BY ts LIMIT %d" % (sel, w + " AND" if w else " WHERE", PAGE_ROWS)
+    its, last = cols.index("ts"), -2 ** 63
+    while True:
+        got = db.execute(sql, params + [last]).fetchall()
+        if not got:
+            return
+        yield [dict(zip(cols, r)) for r in got]
+        if len(got) < PAGE_ROWS:
+            return
+        last = got[-1][its]
+
+
+def stream(db, rng, cols, names, part=None):
+    """Yield (rows, values) page by page: rows as from pages(), values =
+    compute() for `names`, with the interval chain carried across pages and
+    started from the sample just before the range. `part` = (lo, hi) limits the
+    rows to one window of the range (see map_parts); the values are the same as
+    if the whole range had been read in one go."""
+    cols = list(dict.fromkeys(["ts", "boot_ts"] + list(cols) + metric_cols(names)))
+    sel = sample_select(db, cols)
+    if sel is None:
+        return
+    part = rng if part is None else part
+    pred, known = None, {}
+    if part[0] is not None and names:
+        r = db.execute("SELECT %s FROM sample WHERE ts < ? ORDER BY ts DESC LIMIT 1" % sel, (part[0],)).fetchone()
+        pred = dict(zip(cols, r)) if r else None
+    for col in ("ncpu", "n_ecores"):
+        if col not in cols:
+            continue
+        k = None
+        if names and "NULL AS %s" % col not in sel:
+            # the value compute() would have carried to here: the last one known earlier in the chain
+            # (the range plus the one sample before it), else the first one known in the range
+            if part[0] is not None:
+                floor = rng[0]
+                if rng[0] is not None:
+                    r = db.execute("SELECT max(ts) FROM sample WHERE ts < ?", (rng[0],)).fetchone()
+                    floor = r[0] if r[0] is not None else rng[0]
+                r = db.execute("SELECT %s FROM sample WHERE ts < ? AND ts >= ? AND %s IS NOT NULL ORDER BY ts DESC "
+                               "LIMIT 1" % (col, col), (part[0], floor if floor is not None else -2 ** 63)).fetchone()
+                k = r[0] if r else None
+            if k is None:
+                w, params = where((part[0] if part[0] is not None else rng[0], rng[1]))
+                r = db.execute("SELECT %s FROM sample%s %s IS NOT NULL ORDER BY ts LIMIT 1" % (
+                    col, w + " AND" if w else " WHERE", col), params).fetchone()
+                k = r[0] if r else None
+        known[col] = k
+    for rows in pages(db, part, cols):
+        yield rows, compute(pred, rows, names, known)
+        pred = rows[-1]
+
+
+def map_parts(rng, fn, args=()):
+    """[fn(db, rng, part, *args) for consecutive parts of the range], in order.
+    A small range is one part, done here. A big one is cut into PAGE_ROWS-sample
+    parts handed to a few worker processes; each opens the DB read-only itself."""
+    db = open_ro()
+    parts = [rng]
+    if "ts" in table_cols(db, "sample"):
+        w, params = where(rng)
+        ts = [r[0] for r in db.execute("SELECT ts FROM sample%s ORDER BY ts" % w, params).fetchall()]
+        if len(ts) >= PARALLEL_MIN:
+            cuts = [rng[0]] + ts[PAGE_ROWS::PAGE_ROWS] + [rng[1]]
+            parts = list(zip(cuts, cuts[1:]))
+    if len(parts) > 1 and min(WORKERS, os.cpu_count() or 1) > 1:
+        try:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            close_ro()
+            # spawn, not fork: macOS's SQLite does not survive a fork. The executor (unlike
+            # multiprocessing.Pool) raises if a worker dies instead of waiting forever.
+            with ProcessPoolExecutor(min(WORKERS, os.cpu_count() or 1, len(parts)),
+                                     mp_context=multiprocessing.get_context("spawn")) as pool:
+                return list(pool.map(_part_job, [(fn, rng, p, args) for p in parts]))
+        except Exception:
+            pass  # no semaphores, a dead worker, a sandbox: do it here instead
+        db = open_ro()
+    return [fn(db, rng, p, *args) for p in parts]
+
+
+def _part_job(job):
+    fn, rng, part, args = job
+    try:
+        return fn(open_ro(), rng, part, *args)
+    finally:
+        close_ro()
+
+
+def metric_cols(names):
+    cols = []
+    for n in names:
+        cols.extend(METRIC[n]["cols"])
+    return cols
+
+
+def read_table(db, table, rng, order="ASC", limit=None):
+    """(columns, rows as dicts) straight from a table; JSON columns decoded."""
+    cols = table_cols(db, table)
+    if "ts" not in cols:
+        return list(TABLE_NAMES[table]), []
+    w, params = where(rng)
+    sql = "SELECT * FROM %s%s ORDER BY ts %s, rowid %s" % (table, w, order, order)
+    if limit is not None:
+        sql += " LIMIT %d" % limit
+    rows = []
+    for r in db.execute(sql, params).fetchall():
+        d = dict(zip(cols, r))
+        for k in JSON_COLS.intersection(cols):
+            dec = loads(d[k])
+            d[k] = dec if dec is not None else d[k]
+        rows.append(d)
+    return cols, rows
+
+
+def parse_time(s, now):
+    import re
+    s = str(s).strip()
+    bad = ApiError("bad_argument", "cannot read time %r: use unix seconds, a local ISO date/datetime "
+                   "(2026-12-01, 2026-12-01T14:30) or an age like 30m, 24h, 7d, 4w" % s)
+    try:
+        m = re.match(r"^(\d+(?:\.\d+)?)([mhdw])$", s)
+        if re.match(r"^\d+(\.\d+)?$", s):
+            t = float(s)
+        elif m:
+            t = now - float(m.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)]
+        else:
+            import datetime
+            t = datetime.datetime.fromisoformat(s).timestamp()  # naive = local time
+        if not TS_MIN <= t <= TS_MAX:  # also rejects inf/nan
+            raise bad
+        return int(t)
+    except (ValueError, OverflowError, OSError):
+        raise bad
+
+
+TS_MIN, TS_MAX = -10 ** 10, 10 ** 11  # years 1653..5138: every bound stays printable and bindable
+
+
+def parse_range(opts, now):
+    since = until = None
+    if "days" in opts:
+        if "since" in opts:
+            raise ApiError("bad_argument", "--days and --since are the same bound; give one")
+        try:
+            days = float(opts["days"])
+        except ValueError:
+            days = -1
+        if not 0 <= days <= 100000:  # also rejects inf/nan
+            raise ApiError("bad_argument", "--days needs a number from 0 to 100000, got %r" % opts["days"])
+        since = int(now - days * 86400)
+    if "since" in opts:
+        since = parse_time(opts["since"], now)
+    if "until" in opts:
+        until = parse_time(opts["until"], now)
+    return since, until
+
+
+def parse_opts(args, valued=(), flags=()):
+    """Tiny option parser: --name VALUE, --name=VALUE, flags, positionals."""
+    opts, pos, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        name, eq, val = a[2:].partition("=")
+        if a.startswith("--") and name.replace("-", "").isalnum():  # anything else (a SQL comment) is positional
+            if name in flags and not eq:
+                opts[name] = True
+            elif name in valued:
+                if not eq:
+                    i += 1
+                    if i >= len(args):
+                        raise ApiError("bad_argument", "--%s needs a value" % name)
+                    val = args[i]
+                opts[name] = val
+            else:
+                raise ApiError("bad_argument", "unknown option --%s" % name)
+        else:
+            pos.append(a)
+        i += 1
+    return opts, pos
+
+
+def int_opt(opts, name, default, lo=1, hi=10 ** 7):
+    if name not in opts:
+        return default
+    try:
+        v = int(opts[name])
+    except ValueError:
+        v = lo - 1
+    if not lo <= v <= hi:
+        raise ApiError("bad_argument", "--%s needs an integer from %d to %d, got %r" % (name, lo, hi, opts[name]))
+    return v
+
+
+def choice_opt(opts, name, choices, default=None):
+    v = opts.get(name, default)
+    if v is None:
+        raise ApiError("bad_argument", "--%s is required (%s)" % (name, "|".join(choices)))
+    if v not in choices:
+        raise ApiError("bad_argument", "--%s must be one of %s, got %r" % (name, "|".join(choices), v))
+    return v
+
+
+def dist(vals):
+    xs = sorted(v for v in vals if v is not None)
+    if not xs:
+        return {"avg": None, "p50": None, "p90": None, "p95": None, "p99": None, "max": None}
+    q = lambda p: xs[min(len(xs) - 1, int(round(p / 100.0 * (len(xs) - 1))))]
+    return {"avg": sum(xs) / float(len(xs)), "p50": q(50), "p90": q(90), "p95": q(95), "p99": q(99), "max": xs[-1]}
+
+
+def share(vals, pred):
+    """Percent of the non-null values satisfying pred; None when there are none."""
+    xs = [v for v in vals if v is not None]
+    return 100.0 * sum(1 for v in xs if pred(v)) / len(xs) if xs else None
+
+
+def total(vals):
+    xs = [v for v in vals if v is not None]
+    return sum(xs) if xs else None
+
+
+def last_known(rows, col):
+    for r in reversed(rows):
+        if r.get(col) is not None:
+            return r[col]
+    return None
+
+
+def aggregate(vals, agg):
+    if agg == "count":
+        return sum(1 for v in vals if v is not None)
+    xs = [v for v in vals if v is not None]
+    if not xs:
+        return None
+    if agg == "avg":
+        return sum(xs) / float(len(xs))
+    if agg == "min":
+        return min(xs)
+    if agg == "max":
+        return max(xs)
+    if agg == "sum":
+        return sum(xs)
+    if agg == "last":
+        return xs[-1]
+    return pct(xs, int(agg[1:]))
+
+
+# ---------------------------------------------------------------- shared tallies
+
+def presence_tally(rows, acc):
+    """Add rows to acc = [samples with known idle, samples present, {app: present samples}]."""
+    apps = acc[2]
+    for r in rows:
+        v = _present(r)
+        if v is None:
+            continue
+        acc[0] += 1
+        if v:
+            acc[1] += 1
+            if r.get("front_app"):
+                apps[r["front_app"]] = apps.get(r["front_app"], 0) + 1
+    return acc
+
+
+def mem_tally(objs, t):
+    """Add decoded top_procs objects to t = {name: [sum rss, max rss, samples seen in the top 10]}."""
+    for d in objs:
+        if not isinstance(d, dict):
+            continue
+        for k, v in d.items():
+            if not isinstance(v, (int, float)):
+                continue
+            e = t.get(k)
+            if e is None:
+                t[k] = [v, v if v > 0 else 0, 1]
+                continue
+            e[0] += v
+            if v > e[1]:
+                e[1] = v
+            e[2] += 1
+    return t
+
+
+def cpu_tally(objs, t):
+    """Add decoded top_cpu objects to t = {name: cpu seconds}."""
+    for d in objs:
+        if not isinstance(d, dict):
+            continue
+        for k, v in d.items():
+            if isinstance(v, (int, float)):
+                t[k] = t.get(k, 0.0) + v
+    return t
+
+
+def mem_list(t, top):
+    # ranked by RSS x samples (memory held over time), so a one-sample spike does not lead the list
+    items = sorted(t.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top]
+    return [{"name": k, "avg_rss": v[0] / float(v[2]), "max_rss": v[1], "samples": v[2]} for k, v in items]
+
+
+def cpu_list(t, top):
+    return sorted(t.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+
+
+# ---------------------------------------------------------------- summary
+
+SUMMARY_METRICS = ["cpu_busy_cores", "p_busy_cores", "e_busy_cores", "power_w", "energy_wh", "swapout_bytes",
+                   "swapout_bytes_per_h", "io_read_bytes", "io_written_bytes", "net_in_bytes", "net_out_bytes"]
+TOP = 15
+
+
+def _summary_part(db, rng, part):
+    """One pass over one part of the range: the value lists the percentiles need
+    and the running tallies, never the rows."""
+    a = {"n": 0, "first_ts": None, "last_ts": None, "boots": set(), "partial": 0,
+         "col": dict((k, []) for k in SUMMARY_KEEP),
+         "m": dict((k, []) for k in SUMMARY_METRICS if k not in SUMMARY_SUMS),
+         "sums": dict((k, None) for k in SUMMARY_SUMS),
+         "latest": {"mem_total": None, "ncpu": None, "n_ecores": None},
+         "d0": None, "d1": None, "cyc0": None, "cyc1": None, "health": None,
+         "pres": [0, 0, {}], "mem": {}, "cpu": {}}
+    col, m, sums, latest, cpu = a["col"], a["m"], a["sums"], a["latest"], a["cpu"]
+    for rows, vals in stream(db, rng, SUMMARY_COLS, SUMMARY_METRICS, part):
+        if a["first_ts"] is None:
+            a["first_ts"] = rows[0]["ts"]
+        a["last_ts"] = rows[-1]["ts"]
+        a["n"] += len(rows)
+        for k in SUMMARY_KEEP:
+            col[k].extend([r[k] for r in rows])
+        for k in m:
+            m[k].extend(vals[k])
+        for k in SUMMARY_SUMS:
+            t = total(vals[k])
+            if t is not None:
+                sums[k] = (sums[k] or 0) + t
+        for k in latest:
+            v = last_known(rows, k)
+            if v is not None:
+                latest[k] = v
+        a["boots"].update([r["boot_ts"] for r in rows])
+        a["partial"] += sum([1 for r in rows if r["errors"] is not None])
+        disk = [r for r in rows if r["disk_used"] is not None]
+        if disk:
+            a["d0"] = a["d0"] or dict((k, disk[0][k]) for k in ("ts", "disk_used", "disk_total"))
+            a["d1"] = dict((k, disk[-1][k]) for k in ("ts", "disk_used", "disk_total"))
+        cyc = [r["batt_cycles"] for r in rows if r["batt_cycles"] is not None]
+        if cyc:
+            a["cyc0"], a["cyc1"] = (cyc[0] if a["cyc0"] is None else a["cyc0"]), cyc[-1]
+        h = next((x for x in (_batt_health(r) for r in reversed(rows)) if x is not None), None)
+        if h is not None:
+            a["health"] = h
+        presence_tally(rows, a["pres"])
+        mem_tally([loads(r["top_procs"]) for r in rows], a["mem"])
+        for r in rows:  # CPU seconds stay a list per name: floats are added up in sample order when merged
+            d = loads(r["top_cpu"])
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    if isinstance(v, (int, float)):
+                        if k in cpu:
+                            cpu[k].append(v)
+                        else:
+                            cpu[k] = [v]
+    return a
+
+
+def build_summary(rng):
+    """Every number the report prints, and what `api summary` returns."""
+    col = dict((k, []) for k in SUMMARY_KEEP)
+    m = dict((k, []) for k in SUMMARY_METRICS if k not in SUMMARY_SUMS)
+    sums = dict((k, None) for k in SUMMARY_SUMS)
+    latest = {"mem_total": None, "ncpu": None, "n_ecores": None}
+    n, first_ts, last_ts, boots, partial = 0, None, None, set(), 0
+    d0 = d1 = cyc0 = cyc1 = health = None
+    pres, mem_t, cpu_t = [0, 0, {}], {}, {}
+    for a in map_parts(rng, _summary_part):  # merge the parts in time order
+        if not a["n"]:
+            continue
+        first_ts = a["first_ts"] if first_ts is None else first_ts
+        last_ts = a["last_ts"]
+        n += a["n"]
+        boots |= a["boots"]
+        partial += a["partial"]
+        for k in col:
+            col[k].extend(a["col"][k])
+        for k in m:
+            m[k].extend(a["m"][k])
+        for k in sums:
+            if a["sums"][k] is not None:
+                sums[k] = (sums[k] or 0) + a["sums"][k]
+        for k in latest:
+            if a["latest"][k] is not None:
+                latest[k] = a["latest"][k]
+        d0, d1 = d0 or a["d0"], a["d1"] or d1
+        if a["cyc1"] is not None:
+            cyc0, cyc1 = (a["cyc0"] if cyc0 is None else cyc0), a["cyc1"]
+        health = a["health"] if a["health"] is not None else health
+        pres[0] += a["pres"][0]
+        pres[1] += a["pres"][1]
+        for k, v in a["pres"][2].items():
+            pres[2][k] = pres[2].get(k, 0) + v
+        for k, e in a["mem"].items():
+            t = mem_t.get(k)
+            if t is None:
+                mem_t[k] = e
+            else:
+                t[0] += e[0]
+                t[1] = max(t[1], e[1])
+                t[2] += e[2]
+        for k, v in a["cpu"].items():
+            cpu_t[k] = sum(v, cpu_t.get(k, 0.0))
+    boots.discard(None)
+    db = open_ro()
+
+    span_days = (last_ts - first_ts) / 86400.0 if n else None
+    awake_s = n * INTERVAL
+    cov = {"first_ts": first_ts, "last_ts": last_ts, "samples": n, "awake_s": awake_s, "span_days": span_days,
+           # n samples cover n x 300 s, 300 s more than last - first: never report more than 24 h a day
+           "awake_h_per_day": min(awake_s / 3600.0 / span_days, 24.0) if n and span_days >= 1 else None,
+           "boots": len(boots)}
+
+    known, present, apps = pres
+    presence = {"present_s": present * INTERVAL if known else None,
+                "present_pct": 100.0 * present / n if known else None,
+                "known_s": known * INTERVAL,
+                "present_known_pct": 100.0 * present / known if known else None,
+                "lid_closed_pct": share(col["lid_closed"], lambda v: v == 1),
+                "front_apps": [{"app": k, "seconds": v * INTERVAL}
+                               for k, v in sorted(apps.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP]]}
+
+    used = col["mem_used"]
+    memory = {"total": latest["mem_total"], "used": dist(used),
+              "over_pct": dict((str(g), share(used, lambda v, g=g: v > g * GB)) for g in (24, 32, 40)),
+              "swap_used": dist(col["swap_used"]),
+              "swapout_bytes": sums["swapout_bytes"],
+              "swapout_bytes_per_awake_h": dist(m["swapout_bytes_per_h"]),
+              "pressure_warn_pct": share(col["pressure"], lambda v: v == 2),
+              "pressure_critical_pct": share(col["pressure"], lambda v: v >= 4)}
+
+    ncpu, ne = latest["ncpu"], latest["n_ecores"]
+    cpu = {"ncpu": ncpu, "n_pcores": ncpu - ne if ncpu is not None and ne is not None else None, "n_ecores": ne,
+           "busy_cores": dist(m["cpu_busy_cores"]), "p_busy_cores": dist(m["p_busy_cores"]),
+           "e_busy_cores": dist(m["e_busy_cores"]),
+           "p_over_8_pct": share(m["p_busy_cores"], lambda v: v > 8),
+           "load1": dist(col["load1"]),
+           "thermal_moderate_pct": share(col["thermal"], lambda v: v >= 1),
+           "thermal_heavy_pct": share(col["thermal"], lambda v: v >= 2),
+           "by_process": [{"name": k, "cpu_seconds": v} for k, v in cpu_list(cpu_t, TOP)]}
+
+    gpu_ = {"util": dist(col["gpu_util"]), "over_50_pct": share(col["gpu_util"], lambda v: v > 50),
+            "mem_inuse": dist(col["gpu_mem_inuse"])}
+
+    on_bat = [w for w, ac in zip(m["power_w"], col["on_ac"]) if w is not None and ac == 0]
+    on_ac = [w for w, ac in zip(m["power_w"], col["on_ac"]) if w is not None and ac == 1]
+    power = {"watts": dist(m["power_w"]),
+             "watts_on_battery_avg": sum(on_bat) / len(on_bat) if on_bat else None,
+             "watts_on_ac_avg": sum(on_ac) / len(on_ac) if on_ac else None,
+             "energy_wh": total(m["energy_wh"])}
+
+    storage = {"disk_total": None, "disk_used": None, "disk_free": None, "growth_bytes_per_month": None,
+               "months_until_full": None, "written_bytes": sums["io_written_bytes"],
+               "read_bytes": sums["io_read_bytes"], "ssd": None}
+    if d1:
+        storage.update(disk_total=d1["disk_total"], disk_used=d1["disk_used"], disk_free=_disk_free(d1))
+        dspan = (d1["ts"] - d0["ts"]) / 86400.0
+        # APFS snapshots/purgeable make short spans pure noise. 6.9 and 13.9, not 7 and 14: the samples
+        # of a `--since 7d` range span a few minutes less than 7 days.
+        if dspan >= 6.9:
+            grow = (d1["disk_used"] - d0["disk_used"]) / dspan * 30
+            storage["growth_bytes_per_month"] = grow
+            if grow > 0 and dspan >= 13.9 and storage["disk_free"] is not None:
+                storage["months_until_full"] = storage["disk_free"] / grow
+    _, smart = read_table(db, "smart", (None, None))  # lifetime counters: latest row whatever the range
+    if smart:
+        s0, s1 = smart[0], smart[-1]
+        ssd = dict((k, s1.get(k)) for k in ("ts", "written_bytes", "read_bytes", "pct_used", "power_on_hours",
+                                              "power_cycles", "unsafe_shutdowns"))
+        ssd["written_bytes_per_day"] = ssd["rate_since_ts"] = None
+        sd = (s1["ts"] - s0["ts"]) / 86400.0
+        if sd >= 7 and s1.get("written_bytes") is not None and s0.get("written_bytes") is not None:
+            ssd["written_bytes_per_day"] = (s1["written_bytes"] - s0["written_bytes"]) / sd
+            ssd["rate_since_ts"] = s0["ts"]
+        storage["ssd"] = ssd
+
+    network = {"in_bytes": sums["net_in_bytes"], "out_bytes": sums["net_out_bytes"]}
+
+    dc = cyc1 - cyc0 if cyc1 is not None else None
+    batt = {"cycles": cyc1, "health_pct": health, "cycles_in_range": dc,
+            "cycles_per_day": dc / span_days if dc is not None and span_days >= 1 else None,
+            "on_ac_pct": share(col["on_ac"], lambda v: v == 1),
+            "temp_c": dist(col["batt_temp_c"])}
+
+    _, daily = read_table(db, "daily", rng)
+    stab = dict((k, sum(r.get(k) or 0 for r in daily) if daily else None)
+                for k in ("panics", "jetsams", "crashes", "resource_diags", "shutdown_stalls"))
+    # sleeps is a since-boot counter: what happened in range = highest value seen in range, per boot,
+    # minus that boot's baseline: the last daily row before the range; without one, 0 for a boot that
+    # began after recording did, else the boot's first daily row (its earlier sleeps predate the record)
+    peak, before, earliest = {}, {}, {}
+    for r in daily:
+        if r.get("sleeps") is not None:
+            peak[r.get("boot_ts")] = max(peak.get(r.get("boot_ts"), 0), r["sleeps"])
+    if peak:
+        for r in read_table(db, "daily", (None, None))[1]:  # ascending
+            if r.get("sleeps") is None:
+                continue
+            earliest.setdefault(r.get("boot_ts"), r["sleeps"])
+            if rng[0] is not None and r["ts"] < rng[0]:
+                before[r.get("boot_ts")] = r["sleeps"]
+        t0 = db.execute("SELECT min(ts) FROM sample").fetchone()[0] if "ts" in table_cols(db, "sample") else None
+        base = lambda b: before[b] if b in before else 0 if b is not None and t0 is not None and b >= t0 else earliest[b]
+    stab["sleeps"] = sum(max(v - base(b), 0) for b, v in peak.items()) if peak else None
+    stab["partial_samples"] = partial
+
+    processes = {"by_memory": mem_list(mem_t, TOP), "claude_procs": dist(col["claude_procs"])}
+    return {"coverage": cov, "presence": presence, "memory": memory, "cpu": cpu, "gpu": gpu_, "power": power,
+            "storage": storage, "network": network, "battery": batt, "stability": stab, "processes": processes}
+
+
+SUMMARY_KEEP = ("mem_used", "swap_used", "pressure", "load1", "thermal", "gpu_util", "gpu_mem_inuse", "lid_closed",
+                "on_ac", "batt_temp_c", "claude_procs")  # columns whose every value feeds a percentile or share
+SUMMARY_COLS = list(SUMMARY_KEEP) + ["mem_total", "ncpu", "n_ecores", "disk_total", "disk_used", "batt_cycles",
+                                     "batt_nominal", "batt_design", "top_procs", "top_cpu", "errors", "user_idle_s",
+                                     "front_app"]
+SUMMARY_SUMS = ("swapout_bytes", "io_read_bytes", "io_written_bytes", "net_in_bytes", "net_out_bytes")
+
+
+# ---------------------------------------------------------------- report (human)
 
 def gb(b):
     return "—" if b is None else "%.1f GB" % (b / GB)
 
 
-def hours(n_samples):
-    return n_samples * INTERVAL / 3600.0
+def num(fmt, v):
+    return "—" if v is None else fmt % v
 
 
-def tick_delta(a, b):
-    return [(y - x) % 2 ** 32 for x, y in zip(a, b)]
+def fmt_ts(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
 
 
-def report(db, days=None):
-    db.row_factory = sqlite3.Row
-    since = int(time.time() - days * 86400) if days else 0
-    rows = db.execute("SELECT * FROM sample WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
-    smart = db.execute("SELECT * FROM smart ORDER BY ts").fetchall()
-    daily = db.execute("SELECT * FROM daily WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
-    if not rows:
+def render_report(s, label):
+    """The text report, built only from the summary struct."""
+    cov = s["coverage"]
+    if not cov["samples"]:
+        return "no samples yet" if label == "all time" else "no samples in range (%s)" % label
+    out = []
+    p = out.append
+    p("mac-vitals report  (%s)" % label)
+    line = "  coverage   %s → %s · %d samples · ~%.0f h awake" % (
+        fmt_ts(cov["first_ts"]), fmt_ts(cov["last_ts"]), cov["samples"], cov["awake_s"] / 3600.0)
+    if cov["awake_h_per_day"] is not None:  # under a day of span a per-day rate means nothing
+        line += " (%.1f h/day)" % cov["awake_h_per_day"]
+    p(line)
+    pr = s["presence"]
+    if pr["present_known_pct"] is not None:
+        blind = cov["awake_s"] - pr["known_s"]  # awake time from before presence was recorded
+        hrs = lambda sec: ("%.0f h" if sec >= 36000 else "%.1f h") % (sec / 3600.0)
+        of = "awake time" if blind <= 0 else "the %s with presence recorded; none for the other %s" % (
+            hrs(pr["known_s"]), hrs(blind))
+        p("  you at it  ~%.0f h (%.0f%% of %s) · lid closed %s%% of samples" % (
+            pr["present_s"] / 3600.0, pr["present_known_pct"], of, num("%.0f", pr["lid_closed_pct"])))
+        if pr["front_apps"]:
+            p("  front app  " + " · ".join("%s %.0fh" % (a["app"], a["seconds"] / 3600.0) for a in pr["front_apps"][:8]))
+
+    me = s["memory"]
+    u, sw = me["used"], me["swap_used"]
+    p("\nMemory (%s installed; 'used' = Activity Monitor's Memory Used)" % gb(me["total"]))
+    p("  used       p50 %s · p90 %s · p99 %s · max %s" % (gb(u["p50"]), gb(u["p90"]), gb(u["p99"]), gb(u["max"])))
+    p("  time over  24 GB %s%% · 32 GB %s%% · 40 GB %s%% of samples" % tuple(
+        num("%.0f", me["over_pct"][k]) for k in ("24", "32", "40")))
+    if sw["avg"] is not None:
+        p("  swap used  p50 %s · p90 %s · max %s" % (gb(sw["p50"]), gb(sw["p90"]), gb(sw["max"])))
+    so = me["swapout_bytes_per_awake_h"]
+    if so["avg"] is not None:
+        p("  swap-out   avg %s per awake hour · p95 %s/h" % (gb(so["avg"]), gb(so["p95"])))
+    if me["pressure_warn_pct"] is not None:
+        p("  pressure   warn %.1f%% · critical %.1f%% of samples" % (me["pressure_warn_pct"], me["pressure_critical_pct"]))
+
+    c = s["cpu"]
+    p("\nCPU (%s cores; 5-min averages hide short bursts)" % num("%d", c["ncpu"]))
+    b = c["busy_cores"]
+    if b["avg"] is not None:
+        p("  busy cores avg %.1f · p95 %.1f · max %.1f" % (b["avg"], b["p95"], b["max"]))
+    pb, eb = c["p_busy_cores"], c["e_busy_cores"]
+    if pb["avg"] is not None:
+        p("  P-cores    avg %.1f of %s · p95 %.1f · >8 busy in %.2f%% of intervals (8 = the 12-core chip's P-cores)" % (
+            pb["avg"], num("%d", c["n_pcores"]), pb["p95"], c["p_over_8_pct"]))
+        p("  E-cores    avg %.1f of %s · p95 %.1f" % (eb["avg"], num("%d", c["n_ecores"]), eb["p95"]))
+    l1 = c["load1"]
+    if l1["avg"] is not None:
+        p("  load1      p50 %.1f · p95 %.1f · max %.1f" % (l1["p50"], l1["p95"], l1["max"]))
+    if c["by_process"]:
+        p("  CPU hours  " + " · ".join("%s %.1f" % (e["name"], e["cpu_seconds"] / 3600.0) for e in c["by_process"][:8]))
+    if c["thermal_moderate_pct"] is not None:
+        p("  thermal    moderate+ %.1f%% · heavy+ %.1f%% of samples" % (c["thermal_moderate_pct"], c["thermal_heavy_pct"]))
+
+    g = s["gpu"]
+    if g["util"]["avg"] is not None:
+        p("\nGPU (instantaneous snapshots)")
+        p("  util       avg %.0f%% · p95 %.0f%% · >50%% in %.1f%% of samples" % (
+            g["util"]["avg"], g["util"]["p95"], g["over_50_pct"]))
+        gm = g["mem_inuse"]
+        if gm["avg"] is not None:
+            p("  memory     in use p50 %s · p95 %s · max %s" % (gb(gm["p50"]), gb(gm["p95"]), gb(gm["max"])))
+
+    pw = s["power"]
+    if pw["watts"]["avg"] is not None:
+        p("\nPower (battery gauge, averaged over each interval)")
+        line = "  system     avg %.1f W · p95 %.1f W" % (pw["watts"]["avg"], pw["watts"]["p95"])
+        if pw["watts_on_battery_avg"] is not None:
+            line += " · on battery avg %.1f W" % pw["watts_on_battery_avg"]
+        p(line)
+        p("  energy     ~%.1f kWh over sampled time" % (pw["energy_wh"] / 1000.0))
+
+    st = s["storage"]
+    p("\nStorage")
+    if st["disk_used"] is not None:
+        line = "  used       %s of %s" % (gb(st["disk_used"]), gb(st["disk_total"]))
+        if st["growth_bytes_per_month"] is not None:
+            line += " · %+.1f GB/month" % (st["growth_bytes_per_month"] / GB)
+            if st["months_until_full"] is not None:
+                line += " · full in ~%.0f months at this rate" % st["months_until_full"]
+        p(line)
+    p("  written    %s by the OS over sampled intervals" % gb(st["written_bytes"]))
+    ssd = st["ssd"]
+    if ssd and ssd["written_bytes"] is not None and ssd["read_bytes"] is not None:
+        p("  SSD life   %.1f TB written · %.1f TB read · %d%% wear · %d power-on h (lifetime, SMART)" % (
+            ssd["written_bytes"] / 1e12, ssd["read_bytes"] / 1e12, ssd["pct_used"] or 0, ssd["power_on_hours"] or 0))
+        if ssd["written_bytes_per_day"] is not None:
+            p("  SSD rate   %.0f GB/day written since %s" % (
+                ssd["written_bytes_per_day"] / 1e9, fmt_ts(ssd["rate_since_ts"])[:10]))
+
+    nw = s["network"]
+    if nw["in_bytes"] or nw["out_bytes"]:
+        p("\nNetwork (Wi-Fi + Ethernet)")
+        p("  traffic    %s down · %s up over sampled intervals" % (gb(nw["in_bytes"]), gb(nw["out_bytes"])))
+
+    bt = s["battery"]
+    p("\nBattery")
+    if bt["cycles"] is not None:
+        line = "  now        %d cycles · %s%% of design capacity (raw; System Settings rounds kinder) · %+d cycles here" % (
+            bt["cycles"], num("%.0f", bt["health_pct"]), bt["cycles_in_range"])
+        if bt["cycles_per_day"] is not None:
+            line += " (%.2f/day)" % bt["cycles_per_day"]
+        p(line)
+    if bt["on_ac_pct"] is not None:
+        p("  on power   %.0f%% of samples" % bt["on_ac_pct"])
+
+    sb = s["stability"]
+    if sb["panics"] is not None:
+        p("\nStability (new diagnostic reports, counted daily)")
+        p("  panics %d · out-of-memory kills (jetsam) %d · app crashes %d · resource reports %d · shutdown stalls %d" % (
+            sb["panics"], sb["jetsams"], sb["crashes"], sb["resource_diags"], sb["shutdown_stalls"]))
+        if sb["sleeps"] is not None:
+            p("  sleeps     %d in this period" % sb["sleeps"])
+    line = "  boots seen %d" % cov["boots"]
+    if sb["partial_samples"]:
+        line += " · %d partial sample(s)" % sb["partial_samples"]
+    p(line)
+
+    pc = s["processes"]
+    if pc["by_memory"]:
+        p("\nBiggest memory users (avg RSS while in the top 10; shared pages double-count)")
+        for e in pc["by_memory"][:8]:
+            p("  %-26s %s" % (e["name"][:26], gb(e["avg_rss"])))
+        cl = pc["claude_procs"]
+        if cl["avg"] is not None:
+            p("  claude sessions  avg %.1f · max %d" % (cl["avg"], cl["max"]))
+    return "\n".join(out)
+
+
+def report_main(args):
+    try:
+        opts, pos = parse_opts(args, ("since", "until", "days"))
+        if pos:
+            raise ApiError("bad_argument", "unexpected argument %r" % pos[0])
+        rng = parse_range(opts, time.time())
+    except ApiError as e:
+        print("mac-vitals report: %s" % e.message, file=sys.stderr)
+        return 2
+    if "days" in opts and "until" not in opts:
+        label = "last %g days" % float(opts["days"])
+    elif rng[0] is not None and rng[1] is not None:
+        label = "%s → %s" % (fmt_ts(rng[0]), fmt_ts(rng[1]))
+    elif rng[0] is not None:
+        label = "since %s" % fmt_ts(rng[0])
+    elif rng[1] is not None:
+        label = "until %s" % fmt_ts(rng[1])
+    else:
+        label = "all time"
+    if not os.path.exists(DB):
         print("no samples yet")
-        return
-    first, last = rows[0], rows[-1]
-    span_days = max((last["ts"] - first["ts"]) / 86400.0, 1e-9)
-    awake_h = hours(len(rows))
-    ncpu = last["ncpu"] or 14
-    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
-
-    # deltas between consecutive samples of the same boot, at most 3 intervals apart
-    busy, e_busy, p_busy, swapout_rate, watts, cpu_by = [], [], [], [], [], {}
-    written = net_in = net_out = 0
-    for a, b in zip(rows, rows[1:]):
-        if a["boot_ts"] != b["boot_ts"] or b["ts"] - a["ts"] > 3 * INTERVAL:
-            continue
-        dt_h = (b["ts"] - a["ts"]) / 3600.0
-        if a["cpu_idle"] is not None and b["cpu_idle"] is not None:
-            d = tick_delta([a[k] for k in ("cpu_user", "cpu_sys", "cpu_idle", "cpu_nice")],
-                           [b[k] for k in ("cpu_user", "cpu_sys", "cpu_idle", "cpu_nice")])
-            if sum(d):
-                busy.append(ncpu * (1 - d[2] / float(sum(d))))
-        if a["core_ticks"] and b["core_ticks"]:
-            ne = b["n_ecores"] or 4
-            per = []
-            for ca, cb in zip(json.loads(a["core_ticks"]), json.loads(b["core_ticks"])):
-                d = tick_delta(ca, cb)
-                per.append(1 - d[2] / float(sum(d)) if sum(d) else 0.0)
-            e_busy.append(sum(per[:ne]))
-            p_busy.append(sum(per[ne:]))
-        if b["top_cpu"]:
-            for k, v in json.loads(b["top_cpu"]).items():
-                cpu_by[k] = cpu_by.get(k, 0.0) + v
-        if a["swapouts"] is not None and b["swapouts"] is not None:
-            swapout_rate.append(max(b["swapouts"] - a["swapouts"], 0) * 16384 / dt_h)
-        if a["io_written"] is not None and b["io_written"] is not None:
-            written += max(b["io_written"] - a["io_written"], 0)
-        if a["net_in"] is not None and b["net_in"] is not None:
-            net_in += max(b["net_in"] - a["net_in"], 0)
-            net_out += max(b["net_out"] - a["net_out"], 0)
-        if a["power_acc"] is not None and b["power_acc"] is not None:
-            dn = (b["power_acc_n"] or 0) - (a["power_acc_n"] or 0)
-            dacc = b["power_acc"] - a["power_acc"]
-            if dn > 0 and dacc >= 0:
-                watts.append((dacc / float(dn) / 1000.0, b["on_ac"]))
-
-    used = [r["mem_used"] for r in rows]
-    swap = [r["swap_used"] for r in rows]
-    total_mem = last["mem_total"] or 48 * GB
-
-    print("mac-vitals report%s" % ("  (last %d days)" % days if days else "  (all time)"))
-    print("  coverage   %s → %s · %d samples · ~%.0f h awake (%.1f h/day)" % (
-        fmt(first["ts"]), fmt(last["ts"]), len(rows), awake_h, awake_h / max(span_days, 1)))
-
-    present = [r for r in rows if r["user_idle_s"] is not None and r["user_idle_s"] < PRESENT_IDLE_S]
-    if any(r["user_idle_s"] is not None for r in rows):
-        print("  you at it  ~%.0f h (%.0f%% of awake time) · lid closed %.0f%% of samples" % (
-            hours(len(present)), 100.0 * len(present) / len(rows),
-            frac([r["lid_closed"] for r in rows], lambda v: v == 1)))
-        apps = {}
-        for r in present:
-            if r["front_app"]:
-                apps[r["front_app"]] = apps.get(r["front_app"], 0) + 1
-        if apps:
-            top = sorted(apps.items(), key=lambda kv: -kv[1])[:8]
-            print("  front app  " + " · ".join("%s %.0fh" % (k, hours(v)) for k, v in top))
-
-    print("\nMemory (%s installed; 'used' = Activity Monitor's Memory Used)" % gb(total_mem))
-    print("  used       p50 %s · p90 %s · p99 %s · max %s" % (
-        gb(pct(used, 50)), gb(pct(used, 90)), gb(pct(used, 99)), gb(pct(used, 100))))
-    print("  time over  24 GB %.0f%% · 32 GB %.0f%% · 40 GB %.0f%% of samples" % (
-        frac(used, lambda v: v > 24 * GB), frac(used, lambda v: v > 32 * GB), frac(used, lambda v: v > 40 * GB)))
-    print("  swap used  p50 %s · p90 %s · max %s" % (gb(pct(swap, 50)), gb(pct(swap, 90)), gb(pct(swap, 100))))
-    if swapout_rate:
-        print("  swap-out   avg %s per awake hour · p95 %s/h" % (
-            gb(sum(swapout_rate) / len(swapout_rate)), gb(pct(swapout_rate, 95))))
-    pr = [r["pressure"] for r in rows]
-    print("  pressure   warn %.1f%% · critical %.1f%% of samples" % (
-        frac(pr, lambda v: v == 2), frac(pr, lambda v: v >= 4)))
-
-    print("\nCPU (%d cores; 5-min averages hide short bursts)" % ncpu)
-    if busy:
-        print("  busy cores avg %.1f · p95 %.1f · max %.1f" % (sum(busy) / len(busy), pct(busy, 95), max(busy)))
-    if p_busy:
-        np_ = ncpu - (last["n_ecores"] or 4)
-        print("  P-cores    avg %.1f of %d · p95 %.1f · >8 busy in %.2f%% of intervals (8 = the 12-core chip's P-cores)" % (
-            sum(p_busy) / len(p_busy), np_, pct(p_busy, 95), frac(p_busy, lambda v: v > 8)))
-        print("  E-cores    avg %.1f of %d · p95 %.1f" % (sum(e_busy) / len(e_busy), last["n_ecores"] or 4, pct(e_busy, 95)))
-    l1 = [r["load1"] for r in rows]
-    print("  load1      p50 %.1f · p95 %.1f · max %.1f" % (pct(l1, 50), pct(l1, 95), pct(l1, 100)))
-    if cpu_by:
-        top = sorted(cpu_by.items(), key=lambda kv: -kv[1])[:8]
-        print("  CPU hours  " + " · ".join("%s %.1f" % (k, v / 3600.0) for k, v in top))
-    th = [r["thermal"] for r in rows]
-    if any(v is not None for v in th):
-        print("  thermal    moderate+ %.1f%% · heavy+ %.1f%% of samples" % (
-            frac(th, lambda v: v >= 1), frac(th, lambda v: v >= 2)))
-
-    g = [r["gpu_util"] for r in rows if r["gpu_util"] is not None]
-    if g:
-        print("\nGPU (instantaneous snapshots)")
-        print("  util       avg %.0f%% · p95 %.0f%% · >50%% in %.1f%% of samples" % (
-            sum(g) / float(len(g)), pct(g, 95), frac(g, lambda v: v > 50)))
-        gm = [r["gpu_mem_inuse"] for r in rows]
-        if any(v is not None for v in gm):
-            print("  memory     in use p50 %s · p95 %s · max %s" % (gb(pct(gm, 50)), gb(pct(gm, 95)), gb(pct(gm, 100))))
-
-    if watts:
-        print("\nPower (battery gauge, averaged over each interval)")
-        ac = [w for w, on in watts if on == 1]
-        bat = [w for w, on in watts if on != 1]
-        line = "  system     avg %.1f W · p95 %.1f W" % (sum(w for w, _ in watts) / len(watts), pct([w for w, _ in watts], 95))
-        if bat:
-            line += " · on battery avg %.1f W" % (sum(bat) / len(bat))
-        print(line)
-        print("  energy     ~%.1f kWh over sampled time" % (sum(w for w, _ in watts) * INTERVAL / 3600.0 / 1000.0))
-
-    print("\nStorage")
-    if last["disk_used"] is not None:
-        line = "  used       %s of %s" % (gb(last["disk_used"]), gb(last["disk_total"]))
-        if span_days >= 7:  # APFS snapshots/purgeable make short spans pure noise
-            grow = (last["disk_used"] - (first["disk_used"] or last["disk_used"])) / span_days * 30
-            line += " · %+.1f GB/month" % (grow / GB)
-            if grow > 0 and span_days >= 14:
-                line += " · full in ~%.0f months at this rate" % ((last["disk_total"] - last["disk_used"]) / grow)
-        print(line)
-    print("  written    %s by the OS over sampled intervals" % gb(written))
-    if smart:
-        s0, s1 = smart[0], smart[-1]
-        print("  SSD life   %.1f TB written · %.1f TB read · %d%% wear · %d power-on h (lifetime, SMART)" % (
-            s1["written_bytes"] / 1e12, s1["read_bytes"] / 1e12, s1["pct_used"] or 0, s1["power_on_hours"] or 0))
-        sd = (s1["ts"] - s0["ts"]) / 86400.0
-        if sd >= 7:
-            print("  SSD rate   %.0f GB/day written since %s" % (
-                (s1["written_bytes"] - s0["written_bytes"]) / 1e9 / sd, fmt(s0["ts"])[:10]))
-
-    if net_in or net_out:
-        print("\nNetwork (Wi-Fi + Ethernet)")
-        print("  traffic    %s down · %s up over sampled intervals" % (gb(net_in), gb(net_out)))
-
-    print("\nBattery")
-    if last["batt_cycles"] is not None:
-        health = 100.0 * last["batt_nominal"] / last["batt_design"] if last["batt_design"] else 0
-        dc = last["batt_cycles"] - (first["batt_cycles"] or last["batt_cycles"])
-        print("  now        %d cycles · %.0f%% of design capacity (raw; System Settings rounds kinder) · %+d cycles here (%.2f/day)" % (
-            last["batt_cycles"], health, dc, dc / span_days if span_days >= 1 else 0))
-        print("  on power   %.0f%% of samples" % frac([r["on_ac"] for r in rows], lambda v: v == 1))
-
-    if daily:
-        print("\nStability (new diagnostic reports, counted daily)")
-        print("  panics %d · out-of-memory kills (jetsam) %d · app crashes %d · resource reports %d · shutdown stalls %d" % tuple(
-            sum(r[k] or 0 for r in daily) for k in ("panics", "jetsams", "crashes", "resource_diags", "shutdown_stalls")))
-        boots = {}
-        for r in daily:  # counters are since boot: keep the highest seen per boot
-            if r["sleeps"] is not None:
-                boots[r["boot_ts"]] = max(boots.get(r["boot_ts"], 0), r["sleeps"])
-        if boots:
-            print("  sleeps     %d recorded across %d boot(s)" % (sum(boots.values()), len(boots)))
-    reboots = len({r["boot_ts"] for r in rows if r["boot_ts"]})
-    print("  boots seen %d" % reboots)
-
-    totals, n = {}, 0
-    for r in rows:
-        if r["top_procs"]:
-            n += 1
-            for k, v in json.loads(r["top_procs"]).items():
-                totals[k] = totals.get(k, 0) + v
-    if n:
-        print("\nBiggest memory users (avg RSS while in the top 10; shared pages double-count)")
-        for k, v in sorted(totals.items(), key=lambda kv: -kv[1])[:8]:
-            print("  %-26s %s" % (k[:26], gb(v / n)))
-        cl = [r["claude_procs"] for r in rows if r["claude_procs"] is not None]
-        if cl:
-            print("  claude sessions  avg %.1f · max %d" % (sum(cl) / float(len(cl)), max(cl)))
-
-
-def status(db):
-    n, last = db.execute("SELECT count(*), max(ts) FROM sample").fetchone()
-    if not last:
-        print("no samples yet")
+        return 0
+    try:
+        text = render_report(build_summary(rng), label)
+    except ApiError as e:
+        print("mac-vitals report: %s" % e.message, file=sys.stderr)
         return 1
-    age = time.time() - last
-    print("%d samples · last %.0f min ago%s" % (n, age / 60, "  ⚠️ sampler looks dead" if age > 3 * INTERVAL + 600 else ""))
-    err = db.execute("SELECT ts, errors FROM sample WHERE errors IS NOT NULL ORDER BY ts DESC LIMIT 1").fetchone()
-    if err:
-        print("last partial sample %s: %s" % (time.strftime("%F %T", time.localtime(err[0])), err[1]))
+    except Exception as e:  # corrupt rows, a damaged file: one line, not a traceback
+        print("mac-vitals report: cannot read %s (%s: %s)" % (DB, type(e).__name__, e), file=sys.stderr)
+        return 1
+    finally:
+        close_ro()
+    print(text)
     return 0
 
 
-def main(argv):
+# ---------------------------------------------------------------- status
+
+def build_status(db):
+    n = first = last = None
+    err = None
+    if "ts" in table_cols(db, "sample"):
+        n, first, last = db.execute("SELECT count(*), min(ts), max(ts) FROM sample").fetchone()
+        try:
+            e = db.execute("SELECT ts, errors FROM sample WHERE errors IS NOT NULL ORDER BY ts DESC LIMIT 1").fetchone()
+            err = {"ts": e[0], "errors": e[1]} if e else None
+        except sqlite3.OperationalError:
+            pass  # a DB from before the errors column
+    age = int(time.time()) - last if last is not None else None
+    try:
+        size = os.path.getsize(DB)
+    except OSError:
+        size = None
+    return {"healthy": bool(last is not None and age <= STALE_AFTER), "samples": n or 0, "first_ts": first,
+            "last_ts": last, "age_s": age, "stale_after_s": STALE_AFTER, "interval_s": INTERVAL,
+            "db_bytes": size, "last_error": err}
+
+
+def launchd_state():
+    st = {"label": LABEL, "loaded": None, "last_exit": None}
+    try:
+        import re
+        r = subprocess.run(["/bin/launchctl", "print", "gui/%d/%s" % (os.getuid(), LABEL)],
+                           capture_output=True, timeout=5)
+        st["loaded"] = r.returncode == 0
+        m = re.search(br"last exit code = (-?\d+)", r.stdout)
+        if m:
+            st["last_exit"] = int(m.group(1))
+    except Exception:
+        pass  # best effort
+    return st
+
+
+def status_main():
+    try:
+        s = build_status(open_ro())
+    except ApiError:
+        print("no samples yet")
+        return 1
+    except Exception as e:
+        print("mac-vitals status: cannot read %s (%s: %s)" % (DB, type(e).__name__, e), file=sys.stderr)
+        return 1
+    finally:
+        close_ro()
+    if s["last_ts"] is None:
+        print("no samples yet")
+        return 1
+    print("%d samples · last %.0f min ago%s" % (
+        s["samples"], s["age_s"] / 60.0, "" if s["healthy"] else "  ⚠️ sampler looks dead"))
+    if s["last_error"]:
+        print("last partial sample %s: %s" % (
+            time.strftime("%F %T", time.localtime(s["last_error"]["ts"])), s["last_error"]["errors"]))
+    return 0
+
+
+# ---------------------------------------------------------------- api resources
+
+def r_schema(opts, pos, rng):
+    sample = [{"name": c, "type": t.replace(" PRIMARY KEY", ""), "unit": SAMPLE_DOCS[c][0],
+               "kind": SAMPLE_DOCS[c][1], "description": SAMPLE_DOCS[c][2]} for c, t in SAMPLE_COLS]
+    tab = lambda cols: [dict(zip(("name", "type", "unit", "kind", "description"), c)) for c in cols]
+    ranged = ["--since T", "--until T", "--days N"]
+    return {
+        "tables": {"sample": sample, "smart": tab(SMART_COLS), "daily": tab(DAILY_COLS), "note": tab(NOTE_COLS)},
+        "metrics": metric_docs(),
+        "resources": [{"name": r["name"], "description": r["doc"],
+                       "options": r["opts"] + (ranged if r["ranged"] else []) + ["--pretty"]} for r in RESOURCES],
+        "interval_s": INTERVAL,
+        "conventions": {
+            "envelope": "Success: {api_version, generated_at, db, range:{since,until}, ...resource keys}, exit 0. "
+                        "Failure: {api_version, error:{code,message}}, exit 1 (bad usage: 2).",
+            "error_codes": {"no_db": "the database file is missing or unreadable (exit 1)",
+                            "bad_argument": "bad or missing option (exit 2)",
+                            "unknown_resource": "no such api resource (exit 2)",
+                            "unknown_metric": "series was asked for a metric not in `metrics` (exit 2)",
+                            "sql_error": "SQLite rejected or aborted the statement (exit 1)",
+                            "not_read_only": "api sql takes exactly one SELECT/WITH statement (exit 1)",
+                            "internal": "unexpected failure; a bug (exit 1)"},
+            "range": "--since T (inclusive), --until T (exclusive), --days N (= --since Nd). T = unix seconds, "
+                     "local ISO date/datetime (2026-12-01, 2026-12-01T14:30), or an age: 30m, 24h, 7d, 4w. "
+                     "Default all time. range.since/until echo the resolved unix bounds.",
+            "units": "Timestamps are unix seconds, sizes bytes, durations seconds, power W unless the name ends "
+                     "_mw, percentages 0-100. A missing value is null, never 0. Non-finite numbers are null.",
+            "interval": "Two consecutive samples with the same boot_ts, at most 900 s apart. Rates and totals are "
+                        "computed per interval and belong to the later sample's ts, so the first sample after a "
+                        "boot or gap has null rates/totals. The first sample of a range uses the sample just "
+                        "before the range as its predecessor. Awake time = samples x 300 s.",
+            "counters": "CPU ticks are uint32 and wrap (delta mod 2^32). Every other counter resets at boot; a "
+                        "negative delta counts as 0. Page counters x 16384 = bytes.",
+            "metric_kinds": {"gauge": "instantaneous reading at the sample",
+                             "rate": "average over the interval ending at the sample",
+                             "total": "amount accrued over the interval; sum it"},
+            "column_kinds": {"time": "timestamp", "info": "static machine fact", "gauge": "instantaneous reading",
+                             "counter": "cumulative, take deltas", "delta": "new since the previous row",
+                             "text": "free text", "json": "JSON text in SQLite; decoded to objects/arrays by the api"},
+            "aggs": list(AGGS),
+            "percentiles": "Nearest-rank on the sorted non-null values: index round(q/100 x (n-1)).",
+            "event_types": list(EVENT_TYPES),
+            "null_columns": "Columns were added over time: any column but ts can be NULL in older rows or when a "
+                            "collector failed (see errors).",
+        },
+    }
+
+
+def r_metrics(opts, pos, rng):
+    return {"metrics": metric_docs()}
+
+
+def r_status(opts, pos, rng):
+    s = build_status(open_ro())
+    s["launchd"] = launchd_state()
+    return s
+
+
+def r_latest(opts, pos, rng):
+    db = open_ro()
+    have = set(table_cols(db, "sample"))
+    two = []
+    if "ts" in have:
+        sel = ", ".join(c if c in have else "NULL AS %s" % c for c in SAMPLE_NAMES)
+        two = [dict(zip(SAMPLE_NAMES, r)) for r in db.execute("SELECT %s FROM sample ORDER BY ts DESC LIMIT 2" % sel)]
+    if not two:
+        return {"sample": None, "derived": dict((n, None) for n in DERIVED)}
+    cur, prev = two[0], (two[1] if len(two) > 1 else None)
+    vals = compute(prev, [cur], DERIVED)
+    sample = dict((c, cur[c]) for c in SAMPLE_NAMES)
+    for k in JSON_COLS.intersection(sample):
+        dec = loads(sample[k])
+        sample[k] = dec if dec is not None else sample[k]
+    return {"sample": sample, "derived": dict((n, vals[n][0]) for n in DERIVED)}
+
+
+def parse_bucket(s):
+    if s in ("raw", "auto"):
+        return s
+    try:
+        b = int(s[:-1]) * {"m": 60, "h": 3600, "d": 86400}[s[-1:]]
+    except (ValueError, KeyError):
+        b = 0
+    if not INTERVAL <= b <= 3660 * 86400 or (b > 86400 and b % 86400):
+        raise ApiError("bad_argument", "--bucket must be raw, auto, or <n>m|h|d from 5m to 3660d "
+                       "(whole days above 24h), got %r" % s)
+    return b
+
+
+def bucketer(size):
+    """ts -> bucket start. Buckets begin on local wall-clock multiples of size:
+    sub-day sizes count from local midnight, whole-day sizes start at local
+    midnight (n-day buckets on every n-th day of the proleptic calendar). A
+    start is always <= its samples, also across DST changes."""
+    import datetime
+    days = size // 86400 if size % 86400 == 0 else 0
+    cur = [0, 0]  # the last bucket found, and the end of the stretch known to fall in it
+
+    def instant(ts, y, mo, d, secs):
+        # When did the wall clock read y-mo-d + secs? Usually once; twice in a fall-back hour (take the
+        # reading this sample belongs to); never in a spring-forward hour (take the moment of the jump).
+        want = (y, mo, d, secs // 3600, secs % 3600 // 60, secs % 60)
+        cands = set()
+        for dst in (-1, 0, 1):
+            try:
+                cands.add(int(time.mktime(want + (0, 0, dst))))
+            except (OverflowError, ValueError):
+                pass
+        ok = [c for c in cands if c <= ts]
+        real = [c for c in ok if tuple(time.localtime(c)[:6]) == want]
+        return max(real) if real else max(ok) if ok else ts
+
+    def start(ts):
+        if cur[0] <= ts < cur[1]:
+            return cur[0]
+        lt = time.localtime(ts)
+        tod = lt[3] * 3600 + lt[4] * 60 + lt[5]
+        if days:
+            o = datetime.date(lt[0], lt[1], lt[2]).toordinal()
+            b = ts - tod - (o % days) * 86400  # right unless the UTC offset changed since that midnight
+            lb = time.localtime(b)
+            if lb.tm_gmtoff != lt.tm_gmtoff or lb[3:6] != (0, 0, 0):
+                d = datetime.date.fromordinal(o - o % days)
+                b = instant(ts, d.year, d.month, d.day, 0)
+            end = b + size - 7200  # a DST change moves the next local midnight by an hour: stay clear of it
+        else:
+            b = ts - tod % size
+            lb = time.localtime(b)
+            if lb.tm_gmtoff != lt.tm_gmtoff:  # a DST change between the bucket start and the sample
+                b = instant(ts, lt[0], lt[1], lt[2], tod // size * size)
+                lb = time.localtime(b)
+            # the whole bucket follows b only if it starts on a true multiple and the clock runs
+            # straight through it (no DST change, no midnight); otherwise decide sample by sample
+            le = time.localtime(b + size - 1)
+            straight = (lb[3] * 3600 + lb[4] * 60 + lb[5]) % size == 0 and lb.tm_gmtoff == le.tm_gmtoff and lb[:3] == le[:3]
+            end = b + size if straight else b
+        cur[0], cur[1] = b, end
+        return b
+    return start
+
+
+def r_series(opts, pos, rng):
+    if not opts.get("metrics"):
+        raise ApiError("bad_argument", "--metrics is required: name or name:agg, comma-separated (see `api metrics`)")
+    default_agg = opts.get("agg")
+    if default_agg is not None and default_agg not in AGGS:
+        raise ApiError("bad_argument", "--agg must be one of %s, got %r" % ("|".join(AGGS), default_agg))
+    specs = []
+    for spec in [x.strip() for x in opts["metrics"].split(",") if x.strip()]:
+        name, colon, agg = spec.partition(":")
+        if name not in METRIC:
+            raise ApiError("unknown_metric", "unknown metric %r (see `api metrics`)" % name)
+        if colon and agg not in AGGS:
+            raise ApiError("bad_argument", "unknown aggregate %r in %r; use one of %s" % (agg, spec, "|".join(AGGS)))
+        if spec not in [x[0] for x in specs]:
+            specs.append((spec, name, agg if colon else (default_agg or METRIC[name]["default_agg"])))
+    if not specs:
+        raise ApiError("bad_argument", "--metrics is empty")
+    bucket = parse_bucket(opts.get("bucket", "auto"))
+    names = list(dict.fromkeys(x[1] for x in specs))
+    ts, vals = [], dict((n, []) for n in names)
+    for part_ts, v in map_parts(rng, _series_part, (names,)):
+        ts.extend(part_ts)
+        for n in names:
+            vals[n].extend(v[n])
+    if bucket == "raw":
+        groups, size = [(t, [i]) for i, t in enumerate(ts)], None
+    else:
+        for size in ([bucket] if bucket != "auto" else AUTO_BUCKETS):
+            # a local-time bucket overlaps at most 3 UTC-aligned ones (a 25 h day), so this many
+            # distinct UTC-aligned buckets cannot fit in 300 local ones: skip the exact pass
+            if bucket == "auto" and size != AUTO_BUCKETS[-1] and len(set([t // size for t in ts])) > 900:
+                continue
+            start, g = bucketer(size), {}
+            for i, t in enumerate(ts):
+                g.setdefault(start(t), []).append(i)
+            if len(g) <= 300:
+                break
+        groups = sorted(g.items())
+    points = []
+    for t, idx in groups:
+        pt = {"ts": t, "n": len(idx)}
+        for spec, name, agg in specs:
+            v = vals[name]
+            pt[spec] = aggregate([v[i] for i in idx], agg)
+        points.append(pt)
+    return {"bucket_s": size, "specs": [x[0] for x in specs],
+            "metrics": dict((n, {"unit": METRIC[n]["unit"], "kind": METRIC[n]["kind"],
+                                 "default_agg": METRIC[n]["default_agg"]}) for n in names),
+            "points": points}
+
+
+AUTO_BUCKETS = [300, 900, 3600, 21600, 86400, 7 * 86400, 30 * 86400]
+
+
+def _series_part(db, rng, part, names):
+    ts, vals = [], dict((n, []) for n in names)
+    for rows, v in stream(db, rng, [], names, part):
+        ts.extend([r["ts"] for r in rows])
+        for n in names:
+            vals[n].extend(v[n])
+    return ts, vals
+
+
+def r_summary(opts, pos, rng):
+    return build_summary(rng)
+
+
+def r_procs(opts, pos, rng):
+    by = choice_opt(opts, "by", ("mem", "cpu"))
+    top = int_opt(opts, "top", TOP)
+    col = "top_procs" if by == "mem" else "top_cpu"
+    name, t, series = opts.get("name"), {}, []
+    for rows in pages(open_ro(), rng, ["ts", col]):
+        objs = [loads(r[col]) for r in rows]
+        (mem_tally if by == "mem" else cpu_tally)(objs, t)
+        if name is not None:
+            for r, d in zip(rows, objs):
+                if isinstance(d, dict) and isinstance(d.get(name), (int, float)):
+                    series.append({"ts": r["ts"], "value": d[name]})
+    if by == "mem":
+        out = {"by": by, "processes": mem_list(t, top)}
+    else:
+        all_s = sum(t.values())
+        out = {"by": by, "processes": [{"name": k, "cpu_seconds": v, "share_pct": 100.0 * v / all_s if all_s else None}
+                                       for k, v in cpu_list(t, top)]}
+    if name is not None:
+        out["name"] = name
+        out["series"] = series
+    return out
+
+
+def r_apps(opts, pos, rng):
+    top = int_opt(opts, "top", TOP)
+    acc = [0, 0, {}]
+    for rows in pages(open_ro(), rng, ["ts", "user_idle_s", "front_app"]):
+        presence_tally(rows, acc)
+    known, present, apps = acc
+    return {"present_s": present * INTERVAL if known else None,  # null: idle time was never recorded
+            "apps": [{"app": k, "seconds": v * INTERVAL, "share_pct": 100.0 * v / present}
+                     for k, v in sorted(apps.items(), key=lambda kv: (-kv[1], kv[0]))[:top]]}
+
+
+def r_events(opts, pos, rng):
+    types = [t.strip() for t in opts.get("types", ",".join(EVENT_TYPES)).split(",") if t.strip()]
+    for t in types:
+        if t not in EVENT_TYPES:
+            raise ApiError("bad_argument", "unknown event type %r; use %s" % (t, ",".join(EVENT_TYPES)))
+    db = open_ro()
+    lo = rng[0] if rng[0] is not None else float("-inf")
+    hi = rng[1] if rng[1] is not None else float("inf")
+    ev = []
+    if set(types) & {"boot", "gap", "partial_sample"}:
+        boots, prev = set(), None
+        for r in (r for rows in pages(db, (None, None), ["ts", "boot_ts", "errors"]) for r in rows):
+            b = r["boot_ts"]
+            if b is not None and b not in boots:
+                boots.add(b)
+                if "boot" in types and lo <= b < hi:
+                    ev.append({"ts": b, "type": "boot", "boot_ts": b})
+            if "gap" in types and prev is not None and r["ts"] - prev > 3 * INTERVAL and r["ts"] > lo and prev < hi:
+                ev.append({"ts": prev, "type": "gap", "start": prev, "end": r["ts"], "duration_s": r["ts"] - prev})
+            if "partial_sample" in types and r["errors"] is not None and lo <= r["ts"] < hi:
+                ev.append({"ts": r["ts"], "type": "partial_sample", "errors": r["errors"]})
+            prev = r["ts"]
+    if "report" in types:
+        for r in read_table(db, "daily", rng)[1]:
+            names = r.get("new_reports")
+            for name in (names if isinstance(names, list) else []):
+                ev.append({"ts": r["ts"], "type": "report", "name": name, "kind": report_kind(str(name))})
+    if "note" in types:
+        for r in read_table(db, "note", rng)[1]:
+            ev.append({"ts": r["ts"], "type": "note", "text": r.get("text"), "source": r.get("source")})
+    ev.sort(key=lambda e: (e["ts"], EVENT_TYPES.index(e["type"])))
+    return {"events": ev}
+
+
+def r_samples(opts, pos, rng):
+    cols = SAMPLE_NAMES
+    if "cols" in opts:
+        cols = [c.strip() for c in opts["cols"].split(",") if c.strip()]
+        bad = [c for c in cols if c not in SAMPLE_NAMES]
+        if bad or not cols:
+            raise ApiError("bad_argument", "unknown sample column(s): %s (see `api schema`)" % (", ".join(bad) or "none given"))
+    limit = int_opt(opts, "limit", 1000)
+    order = choice_opt(opts, "order", ("asc", "desc"), "asc")
+    db = open_ro()
+    have = set(table_cols(db, "sample"))
+    rows = []
+    if "ts" in have:
+        sel = ", ".join(c if c in have else "NULL AS %s" % c for c in cols)
+        w, params = where(rng)
+        cur = db.execute("SELECT %s FROM sample%s ORDER BY ts %s LIMIT %d" % (sel, w, order.upper(), limit + 1), params)
+        jc = [c for c in cols if c in JSON_COLS]
+        for r in cur:
+            d = dict(zip(cols, r))
+            for k in jc:
+                dec = loads(d[k])
+                d[k] = dec if dec is not None else d[k]
+            rows.append(d)
+    return {"columns": cols, "rows": rows[:limit], "truncated": len(rows) > limit}
+
+
+def r_table(table):
+    def fn(opts, pos, rng):
+        return {"rows": read_table(open_ro(), table, rng)[1]}
+    return fn
+
+
+def jsonable(v):
+    return v.hex() if isinstance(v, bytes) else v
+
+
+def r_sql(opts, pos, rng):
+    if len(pos) != 1 or not pos[0].strip():
+        raise ApiError("bad_argument", 'api sql takes exactly one argument: "<SELECT or WITH statement>"')
+    limit = int_opt(opts, "limit", 10000)
+    import re
+    sql = pos[0].strip()
+    while sql.endswith(";"):
+        sql = sql[:-1].rstrip()
+    head = re.sub(r"^(\s+|--[^\n]*\n?|/\*.*?\*/)*", "", sql, flags=re.S)  # skip leading comments
+    if not head:
+        raise ApiError("bad_argument", "empty statement")
+    word = re.match(r"[A-Za-z]+", head)
+    if not word or word.group(0).lower() not in ("select", "with"):
+        raise ApiError("not_read_only", "only a single SELECT or WITH statement is allowed")
+    db = open_ro()
+    deadline = time.time() + SQL_WAIT
+    db.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 100000)
+    try:
+        cur = db.execute(sql)
+        if cur.description is None:
+            raise ApiError("not_read_only", "only a single SELECT or WITH statement is allowed")
+        cols, seen = [], set()
+        for d in cur.description:  # row objects need unique keys: a, a_2, a_3
+            name, i = d[0], 1
+            while name in seen:
+                i += 1
+                name = "%s_%d" % (d[0], i)
+            seen.add(name)
+            cols.append(name)
+        got = cur.fetchmany(limit + 1)
+        cur.close()
+    except sqlite3.Warning as e:  # "You can only execute one statement at a time."
+        raise ApiError("not_read_only", "only a single SELECT or WITH statement is allowed (%s)" % e)
+    except sqlite3.Error as e:
+        msg = str(e)
+        if "readonly" in msg or "read-only" in msg or "not authorized" in msg:
+            raise ApiError("not_read_only", "the connection is read-only: %s" % msg)
+        if "interrupted" in msg:
+            msg = "query stopped after %d s" % SQL_WAIT
+        raise ApiError("sql_error", msg)
+    except OverflowError as e:
+        raise ApiError("sql_error", str(e))
+    return {"columns": cols, "rows": [dict(zip(cols, map(jsonable, r))) for r in got[:limit]],
+            "truncated": len(got) > limit}
+
+
+def r_export(opts, pos, rng):
+    table = choice_opt(opts, "table", ("sample", "daily", "smart", "note"))
+    fmt = choice_opt(opts, "format", ("csv", "jsonl"))
+    db = open_ro()
+    cols = table_cols(db, table)
+    have = "ts" in cols
+    if not have:
+        cols = list(TABLE_NAMES[table])
+    w, params = where(rng)
+    sql = "SELECT rowid, * FROM %s%s (ts, rowid) > (?, ?) ORDER BY ts, rowid LIMIT %d" % (
+        table, w + " AND" if w else " WHERE", PAGE_ROWS)
+    import io
+    out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="", write_through=True)
+    try:
+        wr = None
+        if fmt == "csv":
+            import csv
+            wr = csv.writer(out, lineterminator="\n")
+            wr.writerow(cols)
+        jc = [i for i, c in enumerate(cols) if c in JSON_COLS]
+        last = (-2 ** 63, -2 ** 63)
+        while have:
+            # one finished query per page: nothing is locked while a slow reader drains stdout
+            got = db.execute(sql, params + list(last)).fetchall()
+            if not got:
+                break
+            last = (got[-1][1 + cols.index("ts")], got[-1][0])
+            for r in got:
+                r = [jsonable(v) for v in r[1:]]
+                if wr:
+                    wr.writerow(["" if v is None else v for v in r])
+                    continue
+                for i in jc:
+                    dec = loads(r[i])
+                    r[i] = dec if dec is not None else r[i]
+                out.write(to_json(dict(zip(cols, r))) + "\n")
+            if len(got) < PAGE_ROWS:
+                break
+    finally:
+        out.detach()
+    return None  # already written
+
+
+def finite(o):
+    """Copy of o with inf/nan replaced by None: JSON has no spelling for them."""
+    if isinstance(o, float):
+        return o if o == o and o not in (float("inf"), float("-inf")) else None
+    if isinstance(o, dict):
+        return dict((k, finite(v)) for k, v in o.items())
+    if isinstance(o, (list, tuple)):
+        return [finite(v) for v in o]
+    return o
+
+
+def to_json(doc, **kw):
+    try:
+        return json.dumps(doc, ensure_ascii=False, allow_nan=False, default=str, **kw)
+    except ValueError:  # a non-finite number somewhere (1e999 in SQL or inside a JSON column)
+        return json.dumps(finite(doc), ensure_ascii=False, allow_nan=False, default=str, **kw)
+
+
+def _res(name, fn, ranged, opts, doc, valued=(), flags=(), positional=False):
+    return {"name": name, "fn": fn, "ranged": ranged, "opts": opts, "doc": doc, "valued": valued,
+            "flags": flags, "positional": positional}
+
+
+RESOURCES = [
+    _res("schema", r_schema, False, [],
+         "This document: every table column and metric with unit and meaning, every resource with its options, and the conventions. Needs no database."),
+    _res("status", r_status, False, [],
+         "Sampler health: {healthy, samples, first_ts, last_ts, age_s, stale_after_s, interval_s, db_bytes, last_error:{ts,errors}|null, launchd:{label,loaded,last_exit}}. healthy = a sample exists and age_s <= stale_after_s."),
+    _res("latest", r_latest, False, [],
+         "The newest sample: {sample:{every sample column, JSON decoded}, derived:{every derived metric for the latest interval; rates/totals null if the last two samples are not a valid interval}}. sample is null on an empty database."),
+    _res("metrics", r_metrics, False, [], "The metric catalogue {metrics:[...]}, same as schema.metrics. Needs no database."),
+    _res("series", r_series, True, ["--metrics SPEC[,SPEC...] (required; SPEC = name or name:agg)",
+                                    "--bucket raw|auto|<n>m|<n>h|<n>d (default auto: the smallest of 5m/15m/1h/6h/1d/7d/30d giving <= 300 points; explicit sizes from 5m to 3660d, whole days above 24h)",
+                                    "--agg avg|min|max|sum|last|p50|p90|p95|p99|count (default: each metric's default_agg)"],
+         "Time series: {bucket_s (null for raw), specs:[...], metrics:{name:{unit,kind,default_agg}}, points:[{ts, n, <spec>: number|null}]}. ts is the bucket start or the sample ts for raw. Buckets start on local wall-clock multiples of the size (6h = 00:00/06:00/12:00/18:00 local, 1d = local midnight, 7d and 30d = local midnight of every 7th/30th day), also across DST changes, and a bucket's ts is never later than its samples; n = samples in the bucket; buckets with no samples are omitted (asleep or off). An aggregate over no non-null values is null (count: 0).",
+         valued=("metrics", "bucket", "agg")),
+    _res("summary", r_summary, True, [],
+         "The whole report as numbers: coverage, presence, memory, cpu, gpu, power, storage, network, battery, stability, processes. A dist is {avg,p50,p90,p95,p99,max}. *_pct are percent of the samples (or intervals) where the value is known, except presence.present_pct = present_s / coverage.awake_s (null when idle time was never recorded). presence.known_s = 300 x samples whose user_idle_s is recorded, and presence.present_known_pct = 100 x present_s / known_s (null if known_s is 0): the share to quote when older samples predate presence recording. coverage.awake_s = samples x 300; coverage.awake_h_per_day = awake hours / span_days, capped at 24, and null when span_days < 1. Lists are top 15, descending (processes.by_memory by avg_rss x samples). storage.ssd is the latest SMART row whatever the range; its written_bytes_per_day is measured since ssd.rate_since_ts (the first SMART row) and needs >= 7 days. growth_bytes_per_month needs disk data spanning >= 6.9 days (so a `--since 7d` range qualifies), months_until_full >= 13.9 days and positive growth; otherwise null. stability counts are null when no daily row falls in range. stability.sleeps = sleeps that happened within the range: for each boot with a daily row in range, the highest since-boot sleep count seen in range minus that boot's baseline, summed. The baseline is the count in the boot's last daily row before the range; if there is none, 0 for a boot that started after recording began (boot_ts >= the first sample's ts), otherwise the count in that boot's earliest daily row (sleeps from before the record are not counted)."),
+    _res("procs", r_procs, True, ["--by mem|cpu (required)", "--top N (default 15)", "--name NAME (adds series for that process)"],
+         "Processes from each sample's top 10 (a process outside a sample's top 10 is not recorded for it). --by mem: {by, processes:[{name, avg_rss, max_rss, samples}]}, avg_rss = mean resident bytes over the samples where it was in the top 10, ranked by avg_rss x samples. --by cpu: {by, processes:[{name, cpu_seconds, share_pct}]}, share_pct of all recorded top-10 CPU seconds. --name adds name and series:[{ts, value}] (rss bytes, or cpu seconds in the interval ending at ts) for samples where it was recorded.",
+         valued=("by", "top", "name")),
+    _res("apps", r_apps, True, ["--top N (default 15)"],
+         "Frontmost app at samples where the user was present: {present_s, apps:[{app, seconds, share_pct}]}; 300 s per sample, share_pct of present_s. present_s is null when idle time was never recorded in range (or there are no samples).",
+         valued=("top",)),
+    _res("events", r_events, True, ["--types boot,gap,report,partial_sample,note (default all)"],
+         "Timeline {events:[{ts, type, ...}]} ascending. boot {boot_ts} at ts=boot_ts; gap {start, end, duration_s} at ts=start when consecutive samples are > 900 s apart (asleep or off), listed if it overlaps the range; report {name, kind: panic|jetsam|crash|diag|stall|other} at the daily row's ts; partial_sample {errors}; note {text, source}.",
+         valued=("types",)),
+    _res("samples", r_samples, True, ["--cols a,b,c (default all)", "--limit N (default 1000)", "--order asc|desc (default asc)"],
+         "Raw sample rows: {columns:[...], rows:[{...}], truncated}. JSON columns decoded. With --order desc --limit N you get the newest N.",
+         valued=("cols", "limit", "order")),
+    _res("daily", r_table("daily"), True, [], "Raw daily rows {rows:[{...}]} ascending; new_reports decoded to an array."),
+    _res("smart", r_table("smart"), True, [], "Raw SSD SMART rows {rows:[{...}]} ascending."),
+    _res("notes", r_table("note"), True, [], "Annotations {rows:[{ts, text, source}]} ascending (written by `mac-vitals note add`)."),
+    _res("sql", r_sql, False, ['"<statement>" (positional, required)', "--limit N (default 10000)"],
+         "Read-only escape hatch: one SELECT or WITH statement against the tables in `tables`. {columns:[...], rows:[{...}], truncated}. JSON columns come back as text here. Stops after 20 s. Duplicate column names are renamed a, a_2, a_3.",
+         valued=("limit",), positional=True),
+    _res("export", r_export, True, ["--table sample|daily|smart|note (required)", "--format csv|jsonl (required)"],
+         "Dump a table. The one resource whose stdout is not a JSON document: CSV with a header row (NULL = empty field, JSON columns as text) or JSON Lines (JSON columns decoded). Errors are still the JSON error envelope.",
+         valued=("table", "format")),
+]
+RES = dict((r["name"], r) for r in RESOURCES)
+
+
+def api_main(args):
+    pretty = "--pretty" in args
+    args = [a for a in args if a != "--pretty"]
+
+    def emit(doc):
+        close_ro()  # nothing may stay open (or locked) while stdout drains
+        text = to_json(doc, indent=2 if pretty else None, separators=None if pretty else (",", ":"))
+        sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
+
+    def fail(code, message, exit_code):
+        emit({"api_version": API_VERSION, "error": {"code": code, "message": message}})
+        return exit_code
+
+    try:
+        if not args:
+            raise ApiError("bad_argument", "which resource? one of: %s" % " ".join(r["name"] for r in RESOURCES))
+        res = RES.get(args[0])
+        if res is None:
+            raise ApiError("unknown_resource", "unknown resource %r; one of: %s" % (
+                args[0], " ".join(r["name"] for r in RESOURCES)))
+        valued = tuple(res["valued"]) + (("since", "until", "days") if res["ranged"] else ())
+        opts, pos = parse_opts(args[1:], valued, res["flags"])
+        if pos and not res["positional"]:
+            raise ApiError("bad_argument", "unexpected argument %r" % pos[0])
+        now = time.time()
+        rng = parse_range(opts, now) if res["ranged"] else (None, None)
+        body = res["fn"](opts, pos, rng)
+        if body is None:
+            return 0
+        doc = {"api_version": API_VERSION, "generated_at": int(now), "db": DB,
+               "range": {"since": rng[0], "until": rng[1]}}
+        doc.update(body)
+        emit(doc)
+        return 0
+    except ApiError as e:
+        return fail(e.code, e.message, e.exit)
+    except BrokenPipeError:
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
+    except sqlite3.Error as e:
+        return fail("sql_error", "database error: %s" % e, 1)
+    except Exception as e:
+        return fail("internal", "%s: %s" % (type(e).__name__, e), 1)
+
+
+# ---------------------------------------------------------------- write paths, tui, main
+
+def open_rw(timeout=30):
     os.makedirs(DB_DIR, exist_ok=True)
-    db = sqlite3.connect(DB, timeout=30)
+    db = sqlite3.connect(DB, timeout=timeout)
     with db:
         ensure_schema(db)
-    cmd = argv[1] if len(argv) > 1 else "report"
-    if cmd == "sample":
-        with db:
-            row = take_sample(db)
-        # once-a-day extras, each in its own transaction so a failure can't cost the sample
-        if os.path.exists(SMARTCTL):
+    return db
+
+
+def sample_main():
+    row = collect_sample()  # readings first: a busy database can delay the write, never the measurement
+    # A reader can hold the file for a while (an export piped into a pager). Keep trying, but give up
+    # long before the next run is due: worst case WRITE_WAIT + BUSY_WAIT seconds.
+    deadline = time.time() + WRITE_WAIT
+    while True:
+        db = None
+        try:
+            db = open_rw(BUSY_WAIT)
+            with db:
+                store_sample(db, row)
+            break
+        except (sqlite3.Error, OSError) as e:
+            if db is not None:
+                db.close()
+            busy = isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e))
+            if not busy or time.time() >= deadline:
+                print(time.strftime("%F %T"), "sample NOT stored (%s): %s" % (DB, e), file=sys.stderr)
+                return 1
+            time.sleep(1)
+    # once-a-day extras, each in its own transaction so a failure can't cost the sample
+    if os.path.exists(SMARTCTL):
+        try:
             is_due, _ = due(db, "smart", 20)
             if is_due:
-                try:
-                    with db:
-                        take_smart(db, row["ts"])
-                except Exception as e:
-                    print(time.strftime("%F %T"), "smart failed:", e, file=sys.stderr)
+                with db:
+                    take_smart(db, row["ts"])
+        except Exception as e:
+            print(time.strftime("%F %T"), "smart failed:", e, file=sys.stderr)
+    try:
         is_due, last = due(db, "daily", 20)
         if is_due:
-            try:
-                with db:
-                    take_daily(db, row["ts"], row.get("boot_ts"), last)
-            except Exception as e:
-                print(time.strftime("%F %T"), "daily failed:", e, file=sys.stderr)
-        return 0
+            with db:
+                take_daily(db, row["ts"], row.get("boot_ts"), last)
+    except Exception as e:
+        print(time.strftime("%F %T"), "daily failed:", e, file=sys.stderr)
+    return 0
+
+
+def note_main(args):
+    usage = 'usage: mac-vitals note add "text" [--at T] [--source NAME]'
+    if not args or args[0] != "add":
+        print(usage, file=sys.stderr)
+        return 2
+    try:
+        opts, pos = parse_opts(args[1:], ("at", "source"))
+        text = " ".join(pos).strip()
+        if not text:
+            raise ApiError("bad_argument", "the note is empty")
+        ts = parse_time(opts["at"], time.time()) if "at" in opts else int(time.time())
+    except ApiError as e:
+        print("mac-vitals note: %s\n%s" % (e.message, usage), file=sys.stderr)
+        return 2
+    db = open_rw()
+    with db:
+        db.execute("INSERT INTO note (ts, text, source) VALUES (?,?,?)", (ts, text, opts.get("source", "cli")))
+    print("noted at %s: %s" % (fmt_ts(ts), text))
+    return 0
+
+
+def tui_main(args):
+    """Replace this process with mac-vitals-tui: the sibling file first, else PATH."""
+    me = os.path.realpath(__file__)
+    os.environ.setdefault("MAC_VITALS_BIN", me)
+    here = os.path.dirname(me)
+    for name in ("mac-vitals-tui", "executable_mac-vitals-tui"):  # installed name, chezmoi source name
+        path = os.path.join(here, name)
+        if not os.path.isfile(path):
+            continue
+        if os.access(path, os.X_OK):
+            os.execv(path, [path] + args)
+        cmd = ["/usr/bin/python3"]
+        try:
+            with open(path, "rb") as fh:
+                first = fh.readline().decode("utf-8", "replace").strip()
+            if first.startswith("#!"):
+                cmd = first[2:].split()
+        except OSError:
+            pass
+        os.execvp(cmd[0], cmd + [path] + args)
+    import shutil
+    path = shutil.which("mac-vitals-tui")
+    if path:
+        os.execv(path, [path] + args)
+    print("mac-vitals: mac-vitals-tui not found next to %s or on PATH" % me, file=sys.stderr)
+    return 1
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "report"
+    rest = argv[2:]
+    if cmd == "sample":
+        return sample_main()
+    if cmd == "api":
+        return api_main(rest)
     if cmd == "report":
-        days = int(argv[argv.index("--days") + 1]) if "--days" in argv else None
-        report(db, days)
-        return 0
+        return report_main(rest)
     if cmd == "status":
-        return status(db)
-    print(__doc__)
+        return status_main()
+    if cmd == "note":
+        return note_main(rest)
+    if cmd == "tui":
+        return tui_main(rest)
+    if cmd in ("help", "--help", "-h"):
+        print(__doc__.strip())
+        return 0
+    print("mac-vitals: unknown command %r\n" % cmd, file=sys.stderr)
+    print(__doc__.strip(), file=sys.stderr)
     return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        sys.exit(main(sys.argv))
+    except BrokenPipeError:
+        os._exit(0)
