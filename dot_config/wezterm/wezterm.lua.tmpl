@@ -42,18 +42,21 @@ config.font = wezterm.font_with_fallback({
 -- (Installed by .chezmoiscripts/run_onchange_before_install-agent-marks-font.)
 config.font_dirs = { wezterm.home_dir .. "/.local/share/wezterm/fonts" }
 config.font_size = 12
--- Bold is pinned to the Bold instance: the 2026-11 nightly resolves bold to
--- ExtraBold for this variable font, which reads too heavy.
-local function bold_font(italic)
+-- Weights are pinned: the 2026-11 nightly picks real instances of the variable
+-- font for bold (ExtraBold) and dim (Thin), which read too heavy and too thin.
+-- Bold is DemiBold; dim keeps Regular and is dimmed by colour alone.
+local function weighted_font(weight, italic)
     return wezterm.font_with_fallback({
-        { family = "JetBrains Mono", weight = "Bold", italic = italic },
-        { family = "MesloLGS NF", weight = "Bold", italic = italic },
+        { family = "JetBrains Mono", weight = weight, italic = italic },
+        { family = "MesloLGS NF", weight = weight == "Regular" and "Regular" or "Bold", italic = italic },
         "AgentMarks",
     })
 end
 config.font_rules = {
-    { intensity = "Bold", italic = false, font = bold_font(false) },
-    { intensity = "Bold", italic = true, font = bold_font(true) },
+    { intensity = "Bold", italic = false, font = weighted_font("DemiBold", false) },
+    { intensity = "Bold", italic = true, font = weighted_font("DemiBold", true) },
+    { intensity = "Half", italic = false, font = weighted_font("Regular", false) },
+    { intensity = "Half", italic = true, font = weighted_font("Regular", true) },
 }
 
 config.window_padding = {
