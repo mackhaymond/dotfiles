@@ -754,15 +754,33 @@ def compute_truth(path, since=None, until=None):
                 m["samples"] += 1
     for m in mem_by.values():
         m["avg_rss"] = m["sum_rss"] / float(m["samples"])
-    daily = [r for r in db.execute("SELECT * FROM daily ORDER BY ts") if inr(r["ts"])]
+    daily_all = db.execute("SELECT * FROM daily ORDER BY ts").fetchall()
+    daily = [r for r in daily_all if inr(r["ts"])]
     names = [(r["ts"], nm) for r in daily for nm in json.loads(r["new_reports"] or "[]")]
     kinds = {}
     for _, nm in names:
         kinds[report_kind(nm)] = kinds.get(report_kind(nm), 0) + 1
-    per_boot = {}
-    for r in daily:
-        if r["sleeps"] is not None:
+    # sleeps that happened within the range: daily.sleeps counts since boot, so per boot take the
+    # highest value in range minus a baseline: the last daily row before the range; failing that 0
+    # if the boot began after recording did (boot_ts >= first sample ts), else that boot's earliest
+    # daily row in the whole DB (sleeps from before recording are not ours to count)
+    per_boot, base, earliest = {}, {}, {}
+    for r in daily_all:
+        if r["sleeps"] is None:
+            continue
+        earliest.setdefault(r["boot_ts"], r["sleeps"])
+        if r["ts"] < lo:
+            base[r["boot_ts"]] = r["sleeps"]
+        elif r["ts"] < hi:
             per_boot[r["boot_ts"]] = max(per_boot.get(r["boot_ts"], 0), r["sleeps"])
+    recorded_from = allrows[0]["ts"]
+
+    def baseline(k):
+        if k in base:
+            return base[k]
+        return 0 if k is not None and k >= recorded_from else earliest[k]
+
+    sleeps = sum(max(v - baseline(k), 0) for k, v in per_boot.items()) if daily else None
     smart_all = db.execute("SELECT * FROM smart ORDER BY ts").fetchall()
     smart = [r for r in smart_all if inr(r["ts"])]
     try:
@@ -790,6 +808,8 @@ def compute_truth(path, since=None, until=None):
         "present_samples": len(present), "present_s": len(present) * INTERVAL,
         "present_pct": 100.0 * len(present) / len(rows),
         "idle_known_samples": len(col("user_idle_s")),
+        "known_s": len(col("user_idle_s")) * INTERVAL,
+        "present_known_pct": (100.0 * len(present) / len(col("user_idle_s")) if col("user_idle_s") else None),
         "lid_closed_pct": pct(col("lid_closed"), lambda x: x == 1),
         "front_apps": dict(sorted(apps.items(), key=lambda kv: (-kv[1], kv[0]))),
         "totals": dict(tot, energy_wh=energy, energy_wh_nominal=energy_nominal),
@@ -827,7 +847,7 @@ def compute_truth(path, since=None, until=None):
                       "crashes": sum(r["crashes"] or 0 for r in daily),
                       "resource_diags": sum(r["resource_diags"] or 0 for r in daily),
                       "shutdown_stalls": sum(r["shutdown_stalls"] or 0 for r in daily),
-                      "sleeps": sum(per_boot.values()),
+                      "sleeps": sleeps,
                       "reports": len(names), "report_kinds": kinds,
                       "report_list": [{"ts": ts, "name": nm, "kind": report_kind(nm)} for ts, nm in names]},
         "claude_procs": dist(col("claude_procs")),

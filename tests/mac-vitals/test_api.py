@@ -166,6 +166,10 @@ def local_midnight(ts):
 T0 = local(2026, 11, 10, 10)   # base time of the hand-built DBs (no DST change nearby)
 
 
+def strict_constant(name):
+    raise ValueError("non-standard JSON constant %s" % name)
+
+
 class Base(unittest.TestCase):
     maxDiff = None
 
@@ -182,7 +186,7 @@ class Base(unittest.TestCase):
         """Run `api ...` and return the one JSON document it must print."""
         p = self.run_cli(["api"] + list(args), FIX if db is None else db, rc=rc)
         try:
-            doc = json.loads(p.stdout)
+            doc = json.loads(p.stdout, parse_constant=strict_constant)   # NaN / Infinity are not JSON
         except ValueError:
             self.fail("stdout of api %r is not one JSON document: %r" % (args, p.stdout[:400]))
         self.assertIsInstance(doc, dict)
@@ -401,6 +405,12 @@ class ErrorTest(Base):
             ["procs", "--by", "smell"], ["export", "--table", "nosuch", "--format", "csv"],
             ["export", "--table", "sample", "--format", "xml"], ["export", "--format", "csv"], ["sql"],
             ["summary", "--frobnicate"],
+            # review rulings: values that overflow or are not finite
+            ["samples", "--days", "inf"], ["samples", "--days", "nan"], ["samples", "--days", "1e400"],
+            ["summary", "--days", "inf"], ["samples", "--since", "99999999999999999999"],
+            ["samples", "--until", "99999999999999999999"],
+            ["series", "--metrics", "mem_used", "--bucket", "100000000000d"],
+            ["samples", "--limit", "99999999999999999999999"],
             # rulings: --days together with --since; a range option on an unranged resource
             ["samples", "--days", "2", "--since", "1794000000"],
             ["status", "--days", "2"], ["schema", "--since", "1d"], ["latest", "--until", "1d"],
@@ -798,6 +808,114 @@ class SeriesShapeTest(Base):
         self.assertEqual(doc["metrics"]["cpu_busy_cores"]["default_agg"], "avg")
 
 
+class AutoLadderTest(Base):
+    """`--bucket auto` picks from 5m/15m/1h/6h/1d/7d/30d so that there are never more than 300 points."""
+
+    LADDER = (300, 900, 3600, 21600, 86400, 7 * 86400, 30 * 86400)
+
+    def sparse(self, days, per_day=1):
+        start = local(2020, 1, 1, 12)
+        rows = [S(start + d * 86400 + k * 3600, 1, load1=1.0) for d in range(days) for k in range(per_day)]
+        return make_db(scratch("long-%d.db" % days), rows), len(rows)
+
+    def test_long_spans(self):
+        # one sample a day: every rung up to 1d gives one point per sample, so 1500 days needs 7d
+        # and 6000 days needs 30d; 250 days fits at any rung (which one is not pinned)
+        for days, want in ((250, None), (1500, 7 * 86400), (6000, 30 * 86400)):
+            with self.subTest(days=days):
+                db, n = self.sparse(days)
+                for args in ([], ["--bucket", "auto"]):
+                    doc = self.api("series", "--metrics", "load1:count", *args, db=db)
+                    self.assertIn(doc["bucket_s"], self.LADDER)
+                    self.assertLessEqual(len(doc["points"]), 300)
+                    if want:
+                        self.assertEqual(doc["bucket_s"], want)      # the finest rung that fits
+                    self.assertEqual(sum(p["n"] for p in doc["points"]), n)
+                    ts = [p["ts"] for p in doc["points"]]
+                    self.assertEqual(ts, sorted(set(ts)))
+                    self.assertLessEqual(ts[0], local(2020, 1, 1, 12))
+                # the range narrows the choice again
+                doc = self.api("series", "--metrics", "load1", "--since", "2020-01-01", "--until", "2020-03-01",
+                               db=db)
+                self.assertLessEqual(doc["bucket_s"], 86400)
+                self.assertEqual(sum(p["n"] for p in doc["points"]), 60)
+
+    def test_explicit_week_and_month_buckets(self):
+        db, n = self.sparse(400)
+        for spec, secs in (("7d", 7 * 86400), ("30d", 30 * 86400)):
+            with self.subTest(bucket=spec):
+                doc = self.api("series", "--metrics", "load1", "--bucket", spec, db=db)
+                self.assertEqual(doc["bucket_s"], secs)
+                self.assertEqual(sum(p["n"] for p in doc["points"]), n)
+                self.assertLessEqual(len(doc["points"]), 400 * 86400 // secs + 2)
+
+    def test_main_fixture_still_at_most_300(self):
+        doc = self.api("series", "--metrics", "mem_used")
+        self.assertIn(doc["bucket_s"], self.LADDER)
+        self.assertLessEqual(len(doc["points"]), 300)
+
+
+def wall_bucket_start(ts, hours):
+    """Start of the `hours`-wide local wall-clock bucket holding ts, found by walking the local
+    day hour by hour (so it never borrows the sample's own UTC offset)."""
+    lt = time.localtime(ts)
+    want = lt.tm_hour - lt.tm_hour % hours
+    midnight = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    for j in range(27):                       # a local day has 23, 24 or 25 hours
+        c = time.localtime(midnight + j * 3600)
+        if (c.tm_year, c.tm_mon, c.tm_mday) == (lt.tm_year, lt.tm_mon, lt.tm_mday) and c.tm_hour >= want:
+            return midnight + j * 3600
+    raise AssertionError("no bucket start for %d" % ts)
+
+
+class DstBucketTest(Base):
+    """Sub-day buckets around the 2026-11-01 (25 h) and 2027-03-14 (23 h) days in Los Angeles."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.spans = {"fall-back": (local(2026, 10, 31), local(2026, 11, 3)),
+                     "spring-forward": (local(2027, 3, 13), local(2027, 3, 16))}
+        rows = []
+        for a, b in cls.spans.values():
+            rows += [S(t, 1, load1=1.0) for t in range(a + 120, b, 300)]
+        cls.rows = rows
+        cls.db = make_db(scratch("dst.db"), rows)
+
+    def test_the_two_days_are_25_and_23_hours(self):
+        self.assertEqual(local(2026, 11, 2) - local(2026, 11, 1), 25 * 3600)
+        self.assertEqual(local(2027, 3, 15) - local(2027, 3, 14), 23 * 3600)
+
+    def test_sub_day_buckets_follow_the_wall_clock(self):
+        for label, (a, b) in self.spans.items():
+            for hours in (2, 6, 12):
+                with self.subTest(change=label, bucket="%dh" % hours):
+                    doc = self.api("series", "--metrics", "load1:count", "--bucket", "%dh" % hours,
+                                   "--since", a, "--until", b, db=self.db)
+                    self.assertEqual(doc["bucket_s"], hours * 3600)
+                    want = {}
+                    for r in self.rows:
+                        if a <= r["ts"] < b:
+                            s = wall_bucket_start(r["ts"], hours)
+                            self.assertLessEqual(s, r["ts"])
+                            want[s] = want.get(s, 0) + 1
+                    got = [(p["ts"], p["n"]) for p in doc["points"]]
+                    ts = [t for t, _ in got]
+                    self.assertTrue(all(x < y for x, y in zip(ts, ts[1:])), "points not strictly ascending")
+                    self.assertEqual(sum(n for _, n in got), sum(want.values()))
+                    for t in ts:      # starts on a local wall-clock multiple (03:00 stands in for the missing 02:00)
+                        lt = time.localtime(t)
+                        self.assertEqual((lt.tm_min, lt.tm_sec), (0, 0), time.strftime("%F %T %Z", lt))
+                        if not (label == "spring-forward" and hours == 2 and (lt.tm_mday, lt.tm_hour) == (14, 3)):
+                            self.assertEqual(lt.tm_hour % hours, 0, time.strftime("%F %T %Z", lt))
+                    # every bucket's ts is <= every sample in it: n samples lie in [ts, next ts)
+                    edges = ts + [b]
+                    for (t, n), nxt in zip(got, edges[1:]):
+                        inside = sum(1 for r in self.rows if t <= r["ts"] < nxt and a <= r["ts"] < b)
+                        self.assertEqual(n, inside, "bucket %s holds samples outside [ts, next ts)" %
+                                         time.strftime("%F %T %Z", time.localtime(t)))
+                    self.assertEqual(got, sorted(want.items()))
+
+
 class SeriesFixtureTest(Base):
     def test_daily_buckets_are_local_calendar_days_across_dst(self):
         specs = "awake_s,swapout_bytes,net_in_bytes,io_written_bytes,energy_wh,present_s,mem_used:max"
@@ -1043,6 +1161,10 @@ class CountersTest(Base):
         self.near(s["cpu"]["p_busy_cores"]["avg"], 2.0)
         self.near(s["cpu"]["e_busy_cores"]["max"], 2.0)
         self.assertEqual(s["presence"]["present_s"], 1200)
+        self.assertEqual(s["presence"]["known_s"], 1800)            # idle is NULL in one of the seven
+        self.near(s["presence"]["present_known_pct"], 100.0 * 1200 / 1800)
+        self.near(s["presence"]["present_pct"], 100.0 * 1200 / 2100)
+        self.assertIsNone(s["coverage"]["awake_h_per_day"])         # ruling: null when the span is under a day
 
     def test_events(self):
         ev = self.api("events", db=self.db)["events"]
@@ -1070,6 +1192,9 @@ class NullToleranceTest(Base):
             self.assertEqual(p["awake_s"], 300)
         s = self.api("summary", db=db)
         self.assertEqual(s["coverage"]["samples"], 6)
+        self.assertIsNone(s["presence"]["present_known_pct"])       # no idle reading at all
+        self.assertIn(s["presence"]["known_s"], (0, None))
+        self.assertIsNone(s["coverage"]["awake_h_per_day"])
         self.null_dist(s["memory"]["used"])
         self.run_cli(["report"], copy_db(db, "nulls-report.db"))
 
@@ -1146,6 +1271,13 @@ class SummaryTest(Base):
         p = self.summary()["presence"]
         self.assertEqual(p["present_s"], TRUTH["present_s"])
         self.near(p["present_pct"], 100.0 * TRUTH["present_samples"] / TRUTH["samples"], msg="present_pct")
+        # v1 rows and one partial sample have no idle reading: known_s is smaller than awake_s
+        self.assertEqual(p["known_s"], TRUTH["known_s"])
+        self.assertEqual(p["known_s"], 300 * TRUTH["idle_known_samples"])
+        self.assertLess(p["known_s"], TRUTH["awake_s"] - 300 * 1000)
+        self.near(p["present_known_pct"], TRUTH["present_known_pct"], msg="present_known_pct")
+        self.near(p["present_known_pct"], 100.0 * p["present_s"] / p["known_s"])
+        self.assertGreater(p["present_known_pct"], p["present_pct"])
         lid = [x for x in self.col("lid_closed") if x is not None]
         self.pct_either(p["lid_closed_pct"], sum(1 for x in lid if x == 1), len(lid), len(self.rows),
                         "lid_closed_pct")
@@ -1279,6 +1411,9 @@ class SummaryTest(Base):
         self.assertEqual(s["coverage"]["last_ts"], t["last_ts"])
         self.assertEqual(s["coverage"]["boots"], t["boots"])
         self.assertEqual(s["presence"]["present_s"], t["present_s"])
+        self.assertEqual(s["presence"]["known_s"], t["known_s"])
+        self.near(s["presence"]["present_known_pct"], t["present_known_pct"])
+        self.near(s["coverage"]["awake_h_per_day"], t["samples"] * 300 / 3600.0 / t["span_days"], rel=1e-3)
         self.assertEqual(s["memory"]["swapout_bytes"], t["totals"]["swapout_bytes"])
         self.assertEqual(s["network"]["in_bytes"], t["totals"]["net_in_bytes"])
         self.assertEqual(s["network"]["out_bytes"], t["totals"]["net_out_bytes"])
@@ -1289,6 +1424,7 @@ class SummaryTest(Base):
         self.near(s["memory"]["used"]["max"], t["memory"]["used"]["max"])
         self.assertEqual(s["stability"]["partial_samples"], t["partial_samples"])
         self.assertEqual(s["stability"]["crashes"], t["stability"]["crashes"])
+        self.assertEqual(s["stability"]["sleeps"], t["stability"]["sleeps"])
         self.assertEqual(s["battery"]["cycles_in_range"], t["battery"]["cycles_last"] - t["battery"]["cycles_first"])
         # the SSD block is the latest smart row whatever the range
         self.assertEqual(s["storage"]["ssd"]["ts"], TRUTH["storage"]["smart_latest_all_time"]["ts"])
@@ -1307,8 +1443,96 @@ class SummaryTest(Base):
                 self.assertEqual(s["processes"]["by_memory"], [])
                 self.assertIsNone(s["storage"]["growth_bytes_per_month"])
                 self.assertIsNone(s["storage"]["months_until_full"])
+                self.assertIsNone(s["coverage"]["awake_h_per_day"])
+                self.assertIsNone(s["presence"]["present_known_pct"])
                 if label == "empty db":
                     self.assertIsNone(s["storage"]["ssd"])
+
+
+class SleepsTest(Base):
+    """summary.stability.sleeps = sleeps that happened within the range."""
+
+    @classmethod
+    def setUpClass(cls):
+        d = 86400
+        cls.t = [T0 + i * d for i in range(6)]
+        t = cls.t
+        b1, b2 = t[0] - 50, t[2] + 100      # both boots begin after recording did (first sample: t[0] - 60)
+        daily = [  # ts, boot_ts, sleeps, dark, user, panics, jetsams, crashes, diags, stalls, reports
+            (t[0], b1, 5, 0, 0, 0, 0, 0, 0, 0, "[]"), (t[1], b1, 9, 0, 0, 0, 0, 0, 0, 0, "[]"),
+            (t[2], b1, 12, 0, 0, 0, 0, 0, 0, 0, "[]"), (t[3], b2, 2, 0, 0, 0, 0, 0, 0, 0, "[]"),
+            (t[4], b2, None, 0, 0, 0, 0, 0, 0, 0, "[]"), (t[5], b2, 6, 0, 0, 0, 0, 0, 0, 0, "[]")]
+        samples = [S(t[0] - 60, b1 - 1000, mem_used=GB)] + [S(x[0], x[1], mem_used=GB) for x in daily]
+        cls.db = make_db(scratch("sleeps.db"), samples, daily=daily)
+
+    def sleeps(self, *args):
+        return self.api("summary", *args, db=self.db)["stability"]["sleeps"]
+
+    def test_all_time(self):
+        self.assertEqual(self.sleeps(), 12 + 6)
+
+    def test_range_starting_mid_boot(self):
+        t = self.t
+        # starts after the first row of boot 100 (5 sleeps already counted) and ends before boot 200's last row
+        self.assertEqual(self.sleeps("--since", t[1], "--until", t[4]), (12 - 5) + 2)
+        self.assertEqual(self.sleeps("--since", t[1] + 1, "--until", t[3]), 12 - 9)
+        self.assertEqual(self.sleeps("--since", t[4], "--until", t[5] + 1), 6 - 2)
+        self.assertEqual(self.sleeps("--since", t[2], "--until", t[2] + 1), 12 - 9)
+        self.assertEqual(self.sleeps("--since", t[0], "--until", t[0] + 1), 5)
+
+    def predating(self, daily_sleeps):
+        """4 hours of samples under a boot that started 5 days before recording did."""
+        boot = T0 - 5 * 86400
+        samples = [S(T0 + 300 * i, boot, mem_used=GB) for i in range(48)]
+        daily = [(T0 + 300 * i, boot, n, 0, 0, 0, 0, 0, 0, 0, "[]") for i, n in daily_sleeps]
+        return make_db(scratch("predating.db"), samples, daily=daily)
+
+    def test_sleeps_before_recording_are_not_counted(self):
+        # one daily row, sleeps=896 since a boot five days before the first sample: none of them are ours
+        db = self.predating([(0, 896)])
+        self.assertEqual(self.api("summary", db=db)["stability"]["sleeps"], 0)
+        self.assertEqual(mf.compute_truth(db)["stability"]["sleeps"], 0)
+
+    def test_boot_predating_recording_counts_from_its_first_daily_row(self):
+        db = self.predating([(0, 896), (20, 898), (40, 903)])
+        sl = lambda *a: self.api("summary", *a, db=db)["stability"]["sleeps"]
+        self.assertEqual(sl(), 903 - 896)
+        # a range that begins after the first daily row uses the last row before the range, as usual
+        self.assertEqual(sl("--since", T0 + 300 * 10), 903 - 896)
+        self.assertEqual(sl("--since", T0 + 300 * 21), 903 - 898)
+        self.assertEqual(sl("--until", T0 + 300 * 30), 898 - 896)
+        self.assertIsNone(sl("--since", T0 + 300 * 41))
+        for a, b in ((None, None), (T0 + 300 * 10, None), (None, T0 + 300 * 30)):
+            self.assertEqual(mf.compute_truth(db, a, b)["stability"]["sleeps"],
+                             sl(*(["--since", a] if a else []), *(["--until", b] if b else [])))
+
+    def test_mixed_boots(self):
+        # boot A predates recording (baseline = its first daily row), boot B starts later (baseline 0)
+        boot_a, boot_b = T0 - 86400, T0 + 2 * 86400 - 100
+        days = [T0 + i * 86400 for i in range(4)]
+        daily = [(days[0], boot_a, 50, 0, 0, 0, 0, 0, 0, 0, "[]"), (days[1], boot_a, 57, 0, 0, 0, 0, 0, 0, 0, "[]"),
+                 (days[2], boot_b, 3, 0, 0, 0, 0, 0, 0, 0, "[]"), (days[3], boot_b, 8, 0, 0, 0, 0, 0, 0, 0, "[]")]
+        db = make_db(scratch("mixed.db"), [S(x[0], x[1], mem_used=GB) for x in daily], daily=daily)
+        self.assertEqual(self.api("summary", db=db)["stability"]["sleeps"], (57 - 50) + 8)
+        self.assertEqual(self.api("summary", "--since", days[1], db=db)["stability"]["sleeps"], (57 - 50) + 8)
+        self.assertEqual(self.api("summary", "--since", days[3], db=db)["stability"]["sleeps"], 8 - 3)
+
+    def test_no_daily_row_in_range_is_null(self):
+        self.assertIsNone(self.sleeps("--since", self.t[1] + 10, "--until", self.t[1] + 20))
+        self.assertIsNone(self.sleeps("--since", self.t[5] + 10))
+
+    def test_fixture_range_starting_mid_boot(self):
+        a = TRUTH["boot_ts"][1] + 3 * 86400       # three days into the second boot
+        b = TRUTH["boot_ts"][3] + 2 * 86400
+        t = mf.compute_truth(FIX, a, b)
+        allt = TRUTH["stability"]["sleeps"]
+        self.assertTrue(0 < t["stability"]["sleeps"] < allt)
+        self.assertEqual(self.api("summary", "--since", a, "--until", b)["stability"]["sleeps"],
+                         t["stability"]["sleeps"])
+        # adjacent ranges partition the all-time count
+        cut = [None, a, b, None]
+        parts = [mf.compute_truth(FIX, x, y)["stability"]["sleeps"] for x, y in zip(cut, cut[1:])]
+        self.assertEqual(sum(parts), allt)
 
 
 class StorageGrowthTest(Base):
@@ -1332,6 +1556,41 @@ class StorageGrowthTest(Base):
         self.near(s["growth_bytes_per_month"], 30 * GB, rel=1e-6)
         self.near(s["months_until_full"], 880.0 / 30, rel=1e-6)
         self.assertEqual(s["disk_free"], 880 * GB)
+
+    def test_thresholds_are_6_9_and_13_9_days(self):
+        for days, growth, months in ((6.85, False, False), (6.95, True, False), (13.85, True, False),
+                                     (13.95, True, True)):
+            with self.subTest(days=days):
+                s = self.growth(days, 100 * GB, 100 * GB + int(days * GB))
+                if growth:
+                    self.near(s["growth_bytes_per_month"], 30 * GB, rel=1e-4)
+                else:
+                    self.assertIsNone(s["growth_bytes_per_month"])
+                if months:
+                    self.near(s["months_until_full"], s["disk_free"] / float(s["growth_bytes_per_month"]), rel=1e-6)
+                else:
+                    self.assertIsNone(s["months_until_full"])
+
+    def test_since_7d_and_14d_on_continuous_data(self):
+        # a sample every 5 minutes for 15 days up to a minute ago, the disk filling by exactly 1 GB a day
+        end = int(time.time()) - 60
+        n = 15 * 288
+        rows = [S(end - (n - i) * 300, 1, disk_total=1000 * GB, disk_used=100 * GB + i * GB // 288)
+                for i in range(n + 1)]
+        db = make_db(scratch("continuous.db"), rows)
+        s7 = self.api("summary", "--since", "7d", db=db)
+        self.assertTrue(6.99 <= s7["coverage"]["span_days"] <= 7.0, s7["coverage"]["span_days"])
+        self.near(s7["storage"]["growth_bytes_per_month"], 30 * GB, rel=1e-3)
+        self.assertIsNone(s7["storage"]["months_until_full"])
+        s14 = self.api("summary", "--since", "14d", db=db)
+        self.assertTrue(13.99 <= s14["coverage"]["span_days"] <= 14.0)
+        self.near(s14["storage"]["growth_bytes_per_month"], 30 * GB, rel=1e-3)
+        self.near(s14["storage"]["months_until_full"], s14["storage"]["disk_free"] / (30.0 * GB), rel=1e-3)
+        s6 = self.api("summary", "--days", "6", db=db)
+        self.assertIsNone(s6["storage"]["growth_bytes_per_month"])
+        s13 = self.api("summary", "--since", "13d", db=db)
+        self.assertIsNotNone(s13["storage"]["growth_bytes_per_month"])
+        self.assertIsNone(s13["storage"]["months_until_full"])
 
     def test_shrinking_disk_has_no_time_to_full(self):
         s = self.growth(20, 120 * GB, 100 * GB)
@@ -1720,6 +1979,27 @@ class SqlTest(Base):
         self.assertEqual(query(db, "PRAGMA user_version")[0][0], 0)
         self.assertEqual(query(db, "SELECT count(*) FROM note")[0][0], 5)
 
+    def test_duplicate_column_names_get_suffixes(self):
+        doc = self.api("sql", "SELECT 1 AS a, 2 AS a, 3 AS a, 4 AS b")
+        self.assertEqual(doc["columns"], ["a", "a_2", "a_3", "b"])
+        self.assertEqual(doc["rows"], [{"a": 1, "a_2": 2, "a_3": 3, "b": 4}])
+        doc = self.api("sql", "SELECT s.ts, d.ts FROM sample s JOIN daily d ON d.ts = s.ts ORDER BY 1 LIMIT 2")
+        self.assertEqual(doc["columns"], ["ts", "ts_2"])
+        for r in doc["rows"]:
+            self.assertEqual(r["ts"], r["ts_2"])
+
+    def test_non_finite_numbers_are_null(self):
+        doc = self.api("sql", "SELECT 1e999 AS x, -1e999 AS y, 1.5 AS z")
+        self.assertEqual(doc["rows"], [{"x": None, "y": None, "z": 1.5}])
+        # a non-finite value stored in a sample must not leak into any resource either
+        db = make_db(scratch("inf.db"), [S(T0, 1, load1=float("inf"), batt_temp_c=float("-inf"), mem_used=GB),
+                                         S(T0 + 300, 1, load1=2.0, batt_temp_c=30.0, mem_used=GB)])
+        for args in (["samples"], ["latest"], ["summary"], ["series", "--metrics", "load1,load1:max,batt_temp_c",
+                                                           "--bucket", "raw"],
+                     ["series", "--metrics", "load1,load1:sum", "--bucket", "1d"]):
+            with self.subTest(resource=" ".join(args[:1])):
+                self.api(*args, db=db)       # the helper parses strictly
+
     def test_sql_errors(self):
         for stmt in ("SELECT * FROM no_such_table", "SELECT FROM WHERE", "SELECT no_such_fn(1)"):
             with self.subTest(sql=stmt):
@@ -1891,6 +2171,36 @@ class SampleTest(Base):
         self.assertEqual(st["last_ts"], new["ts"])
         self.assertEqual(self.api("latest", db=db)["sample"]["ts"], new["ts"])
 
+    def test_a_blocked_reader_does_not_cost_a_sample(self):
+        # an export whose consumer is slow holds its read open; the 5-minute sampler must still get its row in
+        db = os.path.join(tempfile.mkdtemp(dir=TMP), "busy.db")
+        subprocess.run([PY, os.path.join(HERE, "make_fixture.py"), db, "--days", "25", "--seed", "4",
+                        "--end", str(int(time.time()) - 60)], check=True, capture_output=True)
+        os.remove(db + ".truth.json")
+        n0 = query(db, "SELECT count(*) FROM sample")[0][0]
+        self.assertGreater(os.path.getsize(db), 3 << 20)
+        e = dict(os.environ, TZ=TZNAME, HOME=FAKE_HOME, MAC_VITALS_DB=db)
+        reader = subprocess.Popen([PY, BIN, "api", "export", "--table", "sample", "--format", "csv"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e, cwd=TMP)
+        try:
+            time.sleep(1.0)                       # nobody reads: the export fills the pipe and blocks
+            self.assertIsNone(reader.poll(), "export finished without anyone reading its output")
+            t = time.time()
+            p = cli(["sample"], db, timeout=60)
+            took = time.time() - t
+            self.assertEqual(p.returncode, 0, "sample failed while a reader was open: %s" % p.stderr[-500:])
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertLess(took, 5.0, "sample waited %.1f s behind a reader" % took)
+            self.assertEqual(query(db, "SELECT count(*) FROM sample")[0][0], n0 + 1)
+            self.assertLess(abs(query(db, "SELECT max(ts) FROM sample")[0][0] - time.time()), 30)
+            out, err = reader.communicate(timeout=60)      # now drain it: the export itself still completes
+            self.assertEqual(reader.returncode, 0, err.decode()[-500:])
+            self.assertIn(len(out.decode().splitlines()) - 1, (n0, n0 + 1))
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+                reader.communicate()
+
     def test_sample_creates_a_missing_db_with_the_full_schema(self):
         db = scratch("new.db")
         self.run_cli(["sample"], db, timeout=180)
@@ -1919,6 +2229,30 @@ class HumanTest(Base):
     def test_report_with_no_samples_in_range_or_db(self):
         self.run_cli(["report", "--since", str(END + 5000)], copy_db(FIX, "report-empty.db"))
         self.run_cli(["report"], make_db(scratch()))
+
+    def test_report_on_a_corrupt_row_fails_in_one_line(self):
+        for col, val in (("mem_used", "garbage"), ("load1", "n/a"), ("cpu_idle", "x")):
+            with self.subTest(column=col):
+                db = copy_db(FIX, "corrupt.db")
+                con = sqlite3.connect(db)
+                ts = con.execute("SELECT ts FROM sample ORDER BY ts LIMIT 1 OFFSET 5000").fetchone()[0]
+                con.execute("UPDATE sample SET %s = ? WHERE ts = ?" % col, (val, ts))
+                con.commit()
+                con.close()
+                p = cli(["report"], db)
+                self.assertNotIn("Traceback", p.stderr + p.stdout)
+                if col == "mem_used":       # the ruling's case: a string in a numeric gauge is a failure
+                    self.assertNotEqual(p.returncode, 0, "report succeeded on a corrupt row: %s" % p.stdout[:200])
+                # other columns: either the value is skipped (exit 0, a full report) or it fails the same way
+                if p.returncode != 0:
+                    self.assertEqual(len(p.stderr.strip().splitlines()), 1, "stderr: %r" % p.stderr[-600:])
+                    self.assertEqual(p.stdout.strip(), "", "partial report printed before the error")
+                else:
+                    self.assertIn("Memory", p.stdout)
+                # the api answers with a clean envelope either way
+                doc = self.api("summary", db=db, rc=(0, 1))
+                if "error" in doc:
+                    self.assertEqual(doc["error"]["code"], "internal")
 
     def test_report_bad_range_is_bad_usage(self):
         p = self.run_cli(["report", "--since", "notatime"], copy_db(FIX, "report-bad.db"), rc=2)
