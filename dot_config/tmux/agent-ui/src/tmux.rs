@@ -393,18 +393,28 @@ const PLAIN_FIELDS: [&str; 7] = ["#{window_index}", "#{window_id}", "#{session_l
     "#{window_panes}", PANE_FLAGS, WIDE_FORMAT];
 
 /// The client row's WIDE flag ([`Status::wide`]): one `1` per pane of the
-/// client's current window whose pane option `@pdfpane` (pdfpane.nvim's
+/// client's current SESSION (space) whose pane option `@pdfpane` (pdfpane.nvim's
 /// sixel split) or `@sidebar_compact` (any other wide viewer that opts in)
 /// is true, so "" when none is. Verified on tmux 3.7: in a `list-clients`
 /// (and `display-message -c`) format, `#{P:…}` loops over the panes of the
-/// client's CURRENT window, each pane's options resolved in turn.
+/// client's CURRENT window, each pane's options resolved in turn, and
+/// `#{W:#{P:…}}` nests it over the session's windows.
 ///
 /// "True" is exactly `1`, `on`, `true` or `yes` (any case: the `m/ri:`
 /// match): a bare `#{?#{@pdfpane},…}` would count every value but "" and
 /// "0" as true, `off`, `false` and `no` included. Verified live on tmux
 /// 3.7, inside the loop: 1 / on / true / yes / YES / On print `1`; 0 / off
 /// / false / no / "" / unset print nothing.
-pub const WIDE_FORMAT: &str = "#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}}";
+///
+/// SPACE-SCOPED (2026-12-03): the outer `#{W:…}` walks every window of the
+/// client's SESSION, so one viewer anywhere in a space keeps the whole space
+/// compact. A hop between two windows of that space then never changes the
+/// strip's width (no client resize, no reflow of the split, no second sixel
+/// draw); the width changes once, on leaving for a space with no viewer.
+/// Verified on tmux 3.7c (`list-clients` and `display-message -c`): with
+/// `@pdfpane 1` on a pane of window 0, the format prints `1` from windows 0,
+/// 1 and 2 of that session and "" from another session.
+pub const WIDE_FORMAT: &str = "#{W:#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}}}";
 
 /// `#{name}` → `#{s/<LF>/<LF_STANDIN>/:#{s/<US>/<US_STANDIN>/:name}}`.
 /// Verified on tmux 3.7: the `s/` modifier matches raw control bytes.
@@ -569,7 +579,7 @@ pub struct Status {
     /// ([`crate::sidebar::mode::PIN_OPTION`]): None when unset or not a
     /// mode word.
     pub mode_pin: Option<Mode>,
-    /// The client's current window holds a wide viewer ([`WIDE_FORMAT`]
+    /// The client's current space holds a wide viewer ([`WIDE_FORMAT`]
     /// printed any `1`): [`crate::sidebar::mode::auto`] shows it compact.
     pub wide: bool,
 }

@@ -153,8 +153,8 @@ whole UI and the tmux status line is off. Top to bottom:
 **Width modes**: `full` (the remembered width, ~34 cols, the layout above),
 `compact` (14 cols: per row a letter cap coloured by state, a status glyph,
 the short name) and `rail` (4 cols: letter caps only). The mode follows
-the tmux window Mack is on: compact by itself while any pane of that window
-has the pane option `@pdfpane` (pdfpane.nvim's PDF split) or
+the space Mack is on: compact by itself, on every window of the space,
+while any pane of any window in it has the pane option `@pdfpane` (pdfpane.nvim's PDF split) or
 `@sidebar_compact` (other wide viewers opt in with `@sidebar_compact 1` on
 their pane, then `notifyutil -p com.mackhaymond.tmux.focus`, else the
 sidebar notices only at its 5 s fallback), else full. The window option `@sidebar_mode_pin`
