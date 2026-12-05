@@ -1,0 +1,1750 @@
+#!/usr/bin/env python3
+"""route: put Mack's words into the right tab. A command, not a tab: it keeps
+no context, never answers the ask and never relays a reply (docs:
+~/.config/tmux/docs/route.md; design: router.md "(A) Router").
+
+  route [OPTIONS] [--] TEXT...          the ask (or -f FILE, - = stdin)
+
+TEXT may start with a target (only when no --to/--in/--new is given):
+  @d …  @handle …            an EXISTING tab: send and stay (below)
+  %12 …                      the same, only when pane %12 is an agent's
+  NAME: …                    a NEW tab in space NAME: a live space, else a
+                             closed one (revived). Exact, case-sensitive
+                             space names only; anything else ("Test: …",
+                             "Note: …") is no target: the whole text is the ask
+  ~/path: …  /path: …  ./path: …   a NEW tab at that FOLDER (its space, a
+                             space whose folder holds it, or a new space); a
+                             ~/ path that does not exist goes to Claude
+                             (space.sh ask-claude: ⌥N's pending-space flow);
+                             an existing file is no target
+  new: …  desk: …            a NEW desk tab (~/desk, in main)
+With no target: a burst (this tab's last route, under 90 s old, delivered,
+its tab still the same and taking the ask right now), else a new desk tab.
+
+Options (before TEXT):
+  --to PANE        an existing tab (letter, @handle, %id): send and stay
+  --in SPACE|DIR   a new tab there: a space, a folder (also a name under
+                   $ROUTE_FOLDER_ROOTS or zoxide's); not found: ask Claude
+  --new            a new desk tab
+  -f, --text-file F   the ask from F (- = stdin), byte for byte
+  --agent ID       the harness of a NEW tab (agent-launch.sh's table; claude)
+  --headless       the notch's key: no burst, a new desk tab unless a target
+                   is named
+  --no-burst       never reuse the last route's tab
+  --client C       the tmux client for receipts (default: tmux's own pick)
+  --dry-run        print the decision, act on nothing (also with --undo and
+                   --retry)
+  --json           print the result as one JSON object
+  --undo [ID]      undo this tab's last route (or ID): a new tab under 10
+                   minutes old is closed (⌘Z-able); a kept ask is dropped; a
+                   typed or messaged send can't be unsent
+  --retry ID       send a kept ask again, where it was meant to go
+  --force          with --retry: also an ask that may already have been sent
+  --drafts         list the kept asks
+
+WHO IS CALLING: every route, retry and undo first asks tmux-mcp (POST
+/route/caller) whether its caller is Mack (a key binding, the notch, a shell,
+a Claude tab whose turn his own prompt started). Unreachable: nothing is
+done; a new ask is kept as origin "unknown" (a retry decides with whoever
+retries it then), a retried one stays exactly as it was, an undo is refused.
+Not Mack: an existing tab gets an ordinary peer-labelled message_agent (idle
+or done tabs only); a new tab's first prompt starts with "[routed by @x, not
+typed by Mack]"; a folder route can't find is refused (only Mack starts a
+new-space request); an ask or target with a consequential verb (send, post,
+pay, buy, push, delete, deploy, publish, merge, remove, drop, transfer, in
+any form) is refused; and only its own not-mack routes can be undone.
+Its kept asks stay "not-mack": a retry, by anyone, delivers them the same way.
+A retry never turns a kept ask into one of another origin: kept again, the
+original stays as it was.
+
+SEND AND STAY (Mack, an existing tab): POST /route/typed, dry run first, then
+the real one pinned to the pane, its pane pid (resolved through tmux when the
+target was parsed) and the agent pid the dry run saw. A paste + Enter into an
+idle, empty prompt box, so the text is a prompt Mack typed. A busy tab, a
+dialog, a draft in its box, copy mode, held messages: nothing is sent, the ask
+is kept. A leading / ! or # is never typed into an existing tab. When the real
+send's answer is lost, the ask is kept as "maybe sent" (retry needs --force).
+
+NEW TABS get the ask as their launch prompt by file (agent-launch.sh start
+--prompt-file / desk-new.sh), in the background: nothing moves.
+
+Exit codes: 0 delivered (sent, messaged, started, asked); 3 kept: nothing
+sent, try later (the tab is busy, has a dialog or a draft, a restore is
+running; or typed but not submitted); 4 refused (no such tab, not an agent,
+stale, the caller's own tab, a leading / ! #, a consequential verb, unknown
+caller, an agent's new-space request or undo of another's route, a kept text
+changed on disk); 1 error (tmux-mcp unreachable, a lost answer, a launch failed); 2
+usage. Every outcome but 0, 2 and an unsubmitted send (the text is in the
+tab's box already) keeps the ask (`route --drafts`).
+
+State ($ROUTE_STATE_DIR, default ~/.local/state/route, 0700): route.jsonl
+(one line per route, 0600: who, where, how, the outcome, the text's sha1 and
+size, never the text), req/<id>.txt (the text, 0600), drafts/<id>.json (kept
+asks, bound to req/<id>.txt by its sha1 and size: a retry of a text changed
+on disk is refused); req/ and drafts/ older than 14 days are pruned. A draft
+claimed by a retry that died (drafts/<id>.json.claimed.<pid>) is a draft
+again at the next --drafts or --retry.
+
+The tmux-mcp bearer token is read from its file here, never taken on a
+command line or from the environment, and never printed or logged.
+Environment (tests): ROUTE_MCP_URL (http://127.0.0.1:7998), ROUTE_TOKEN_FILE,
+ROUTE_STATE_DIR, ROUTE_TMUX (tmux's command words), ROUTE_LAUNCH,
+ROUTE_DESK, ROUTE_SPACE_SH, ROUTE_NOTIFY, ROUTE_CLOSED_TABS (command lines;
+default: the tmux options @launch_sh, @desk_sh, @space_sh, @notify_sh, else
+~/.config/tmux/scripts/*), ROUTE_FOLDER_ROOTS (colon-separated),
+ROUTE_ZOXIDE ("" = none), ROUTE_HISTORY (closed-tabs history.jsonl),
+ROUTE_REGISTRY (spaces.tsv). Python 3 stdlib only.
+"""
+import argparse
+import datetime
+import hashlib
+import http.client
+import json
+import os
+import random
+import re
+import shlex
+import string
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_KEPT, EXIT_REFUSED = 0, 1, 2, 3, 4
+
+HOME = os.path.expanduser("~")
+SCRIPTS = os.path.join(HOME, ".config/tmux/scripts")
+STATE = os.environ.get("ROUTE_STATE_DIR") or os.path.join(HOME, ".local/state/route")
+MCP_BASE = (os.environ.get("ROUTE_MCP_URL") or "http://127.0.0.1:7998").rstrip("/")
+TOKEN_FILE = os.environ.get("ROUTE_TOKEN_FILE") or os.path.join(HOME, ".local/state/tmux-mcp/token")
+HISTORY = os.environ.get("ROUTE_HISTORY") or os.path.join(HOME, ".local/state/tmux-closed-tabs/history.jsonl")
+REGISTRY_DEFAULT = os.path.join(HOME, ".local/state/tmux-spaces/spaces.tsv")
+DESK_DIR = os.environ.get("DESK_DIR") or os.path.join(HOME, "desk")
+
+BURST_S = 90          # router.md rule 1: a burst
+UNDO_S = 600          # rule 5: a new tab under 10 minutes old
+KEEP_DAYS = 14        # req/ and drafts/
+LOCK_STALE_S = float(os.environ.get("ROUTE_LOCK_STALE_S") or 10)
+TYPED_MAX = 64 * 1024  # tmux-mcp's ROUTE_TEXT_MAX
+TEXT_MAX = 1024 * 1024
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")   # tmux-mcp's ROUTE_TEXT_CONTROL
+# The verbs (and their forms) an agent can't route: "postgres", "payload",
+# "dropdown", "sender", "buyer" are not verbs and pass.
+CONSEQUENTIAL = re.compile(
+    r"\b(send(s|ing)?|sent|post(s|ed|ing)?|pay(s|ing)?|paid|buy(s|ing)?|bought|push(es|ed|ing)?"
+    r"|delet(e|es|ed|ing|ion)|deploy(s|ed|ing|ment)?|publish(es|ed|ing)?|merg(e|es|ed|ing)"
+    r"|remov(e|es|ed|ing|al)|drop(s|ped|ping)?|transfer(s|red|ring)?)\b", re.I)
+IN_MAX = 200          # --in: a space or folder name, one line
+SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash", "login"}
+US = "\x1f"
+
+# tmux-mcp's refusals, by what route does about them.
+WAIT = {"busy", "dialog", "draft", "held", "copy_mode", "unknown_state"}   # kept: try later
+NOT_MACK = "caller_not_user"
+DELIVERED = ("sent", "messaged", "started", "asked")
+SAY = {
+    "busy": "is busy",
+    "dialog": "is showing a dialog",
+    "draft": "has a draft in its box",
+    "held": "already has messages waiting",
+    "copy_mode": "is in copy mode",
+    "unknown_state": "has no known state",
+    "stale": "changed since route looked (a reused letter, or a restarted tab)",
+    "self": "is the tab you are calling from",
+    "no_target": "is no tab",
+    "not_agent": "is no agent tab",
+    "caller_unknown": "can't be typed into: tmux-mcp could not tell who is calling",
+    "bad_request": "can't take this text",
+}
+LEAD = {"slash": "/", "bang": "!", "hash": "#"}
+LEAD_WHY = {"slash": "a slash command", "bang": "Claude's shell mode", "hash": "the memory key"}
+
+
+class Fail(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+class MaybeSent(Fail):
+    """The real send went out and its answer was lost: it may have landed."""
+
+
+def now():
+    return time.time()
+
+
+def iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def new_id():
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
+
+
+def sha(text):
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+
+def head(text, n=40):
+    s = re.sub(r"\s+", " ", text).strip()
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def lead_of(text):
+    c = text.lstrip(" \t\r\n")[:1]
+    return {"/": "slash", "!": "bang", "#": "hash"}.get(c)
+
+
+def warn(msg):
+    print("route: " + msg, file=sys.stderr)
+
+
+def words(env_name, tmux_opt, default):
+    """A helper's command words: $env_name, else the tmux option (a command
+    line, as spaces.conf sets them), else the default path."""
+    v = os.environ.get(env_name)
+    if not v and tmux_opt:
+        v = TM.opt(tmux_opt)
+    return shlex.split(v) if v else [default]
+
+
+# ---------------------------------------------------------------- tmux
+
+class Tmux:
+    def __init__(self):
+        self.words = shlex.split(os.environ.get("ROUTE_TMUX") or "tmux")
+        self._env = None
+
+    def run(self, *a, timeout=10):
+        try:
+            return subprocess.run(self.words + list(a), capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            return subprocess.CompletedProcess(a, 1, "", str(e))
+
+    def out(self, *a):
+        r = self.run(*a)
+        return r.stdout if r.returncode == 0 else None
+
+    def opt(self, name):
+        o = self.out("show-options", "-gqv", name)
+        return (o or "").strip()
+
+    def env(self):
+        """Env for a helper script that needs $TMUX (space.sh refuses without
+        it): the server route talks to, named by its socket."""
+        if self._env is None:
+            e = dict(os.environ)
+            if not e.get("TMUX"):
+                sock = (self.out("display-message", "-p", "#{socket_path}") or "").strip()
+                if sock:
+                    e["TMUX"] = sock + ",0,0"
+            self._env = e
+        return dict(self._env)
+
+
+TM = Tmux()
+
+PANE_FIELDS = ["pane_id", "pane_pid", "window_id", "window_index", "session_id", "session_name",
+               "@agent_key", "@agent_state", "@agent_summary", "pane_dead", "pane_index",
+               "pane_current_command", "@pane_alias"]
+
+
+def _pane_row(line):
+    vals = line.rstrip("\n").split(US)
+    if len(vals) != len(PANE_FIELDS) or not vals[0].startswith("%"):
+        return None
+    d = dict(zip(PANE_FIELDS, vals))
+    d["pane_pid"] = int(d["pane_pid"]) if d["pane_pid"].isdigit() else 0
+    return d
+
+
+def pane_info(ref):
+    """The tab behind pane/window ref, or None."""
+    o = TM.out("display-message", "-p", "-t", ref, US.join("#{%s}" % f for f in PANE_FIELDS))
+    return _pane_row(o) if o else None
+
+
+def all_panes():
+    o = TM.out("list-panes", "-a", "-F", US.join("#{%s}" % f for f in PANE_FIELDS))
+    return [r for r in (_pane_row(l) for l in (o or "").splitlines()) if r]
+
+
+def resolve_tab(spec):
+    """A letter, a sticky handle (@pane_alias) or a %id to the agent pane
+    behind it, through tmux, at parse time (router.md rule 1): the pane info
+    or None (a handle only tmux-mcp knows: it resolves that one)."""
+    if re.fullmatch(r"%\d+", spec):
+        i = pane_info(spec)
+        return i if i and i["pane_id"] == spec else None
+    panes = all_panes()
+    hits = [p for p in panes if p["@agent_key"] == spec and p["@agent_state"]]
+    if not hits:
+        hits = [p for p in panes if p["@pane_alias"] == spec]
+    if not hits:
+        return None
+    wins = {p["window_id"] for p in hits}
+    if len(wins) > 1:
+        return None
+    # A split agent window: the pane not running a shell, else the first.
+    agents = [p for p in hits if p["pane_current_command"] not in SHELLS]
+    pick = agents if len(agents) == 1 else sorted(hits, key=lambda p: int(p["pane_index"] or 0))
+    return pick[0]
+
+
+def pinned_alive(pane, pane_pid):
+    i = pane_info(pane) if pane else None
+    return bool(i and i["pane_id"] == pane and i["pane_pid"] == pane_pid and i["pane_dead"] != "1")
+
+
+def hidden_names():
+    return set(TM.opt("@space_hidden_sessions").split())
+
+
+def live_spaces():
+    """[{id, name, path}] of the visible spaces (hidden sessions never)."""
+    o = TM.out("list-sessions", "-F", US.join(["#{session_id}", "#{session_name}", "#{session_path}", "#{@space_hidden}"]))
+    if o is None:
+        return []
+    hid = hidden_names()
+    rows = []
+    for line in o.splitlines():
+        p = line.split(US)
+        if len(p) != 4 or p[3] == "1" or p[1] in hid:
+            continue
+        rows.append({"id": p[0], "name": p[1], "path": p[2]})
+    return rows
+
+
+# ---------------------------------------------------------------- places
+
+def true_case(path):
+    """path with each component spelled as the directory entry is (macOS
+    folders are case-insensitive: "Docs" opens "docs")."""
+    path = os.path.abspath(path)
+    out = "/"
+    for part in [p for p in path.split("/") if p]:
+        try:
+            names = os.listdir(out)
+        except OSError:
+            names = []
+        if part not in names:
+            hit = [n for n in names if n.lower() == part.lower()]
+            if len(hit) == 1:
+                part = hit[0]
+        out = os.path.join(out, part)
+    return out
+
+
+def canon(d):
+    try:
+        return true_case(os.path.realpath(os.path.expanduser(d))).rstrip("/") or "/"
+    except OSError:
+        return d
+
+
+def registry_rows():
+    reg = os.environ.get("ROUTE_REGISTRY") or TM.opt("@space_registry") or REGISTRY_DEFAULT
+    rows = []
+    try:
+        with open(reg) as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if p and p[0] and not p[0].startswith("pending:"):
+                    rows.append({"name": p[0], "dir": p[1] if len(p) > 1 else "", "color": p[2] if len(p) > 2 else ""})
+    except OSError:
+        pass
+    return rows
+
+
+def closed_space(name=None, dir_=None):
+    """A space that is not live but can come back (space.sh revive): a row
+    of the registry with no session, else the newest closed tab of that
+    space in closed-tabs' history (its space_dir / space_color). By exact
+    name or by folder. {name, dir, color} or None."""
+    live = {s["name"] for s in live_spaces()}
+    hid = hidden_names()
+    want = canon(dir_) if dir_ else None
+
+    def fits(n, d):
+        if not n or n in live or n in hid or n == "main" or not d or not os.path.isdir(d):
+            return False
+        return (name is not None and n == name) or (want is not None and canon(d) == want)
+
+    for r in registry_rows():
+        if fits(r["name"], r["dir"]):
+            return {"name": r["name"], "dir": r["dir"], "color": r["color"]}
+    best = None
+    try:
+        with open(HISTORY, "rb") as f:
+            for raw in f:
+                try:
+                    e = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and isinstance(e.get("session"), str) and isinstance(e.get("space_dir"), str) \
+                        and fits(e["session"], e["space_dir"]):
+                    best = {"name": e["session"], "dir": e["space_dir"], "color": e.get("space_color") or ""}
+    except OSError:
+        pass
+    return best
+
+
+def san(s):
+    s = re.sub(r"[^A-Za-z0-9_-]", "-", s).lstrip("-")
+    return s or "space"
+
+
+def free_name(d):
+    """A session name for a new space on d that no live session, hidden
+    name or registry row has (a registered name would be made again at ITS
+    folder by space.sh revive)."""
+    taken = hidden_names() | {r["name"] for r in registry_rows()}
+    o = TM.out("list-sessions", "-F", "#{session_name}")
+    taken |= set((o or "").split())
+    base = san(os.path.basename(d.rstrip("/")))
+    name, k = base, 2
+    while name in taken:
+        name, k = "%s-%d" % (base, k), k + 1
+    return name
+
+
+def place_for_dir(d):
+    """Where a new tab at existing folder d goes."""
+    d = canon(d)
+    home = canon(HOME)
+    spaces = live_spaces()
+    for s in spaces:
+        if canon(s["path"]) == d:
+            return {"kind": "space", "sid": s["id"], "space": s["name"], "dir": d}
+    if d == home:
+        for s in spaces:
+            if s["name"] == "main":
+                return {"kind": "space", "sid": s["id"], "space": "main", "dir": d}
+    # A space whose folder holds d (never main's ~: everything is under it).
+    best, best_len = None, -1
+    for s in spaces:
+        p = canon(s["path"])
+        if p != home and p != "/" and d.startswith(p + "/") and len(p) > best_len:
+            best, best_len = s, len(p)
+    if best:
+        return {"kind": "space", "sid": best["id"], "space": best["name"], "dir": d}
+    c = closed_space(dir_=d)
+    if c:
+        return {"kind": "revive", "space": c["name"], "dir": d, "color": c["color"]}
+    return {"kind": "new_space", "space": free_name(d), "dir": d}
+
+
+def folder_roots():
+    v = os.environ.get("ROUTE_FOLDER_ROOTS")
+    if v is None:
+        v = os.path.join(HOME, "code/projects") + ":" + os.path.join(HOME, "code")
+    return [os.path.expanduser(r) for r in v.split(":") if r]
+
+
+def zoxide_folder(name):
+    z = os.environ.get("ROUTE_ZOXIDE", "zoxide")
+    if not z:
+        return None
+    try:
+        r = subprocess.run(shlex.split(z) + ["query", "--list"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    hits = {canon(p) for p in r.stdout.splitlines()
+            if p and os.path.basename(p.rstrip("/")).lower() == name.lower() and os.path.isdir(p)}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def is_pathish(t, explicit):
+    return t == "~" or t.startswith(("~/", "/", "./", "../")) or (explicit and "/" in t)
+
+
+def resolve_place(token, explicit):
+    """A NEW tab's place for a space/folder token, or None (no target).
+    explicit (--in, a retry): a folder name or zoxide's may be meant, and a
+    name or path that can't be found asks Claude. The TEXT prefix form takes
+    only exact live/closed space names, new:/desk:, and folder paths."""
+    t = token.strip()
+    if not t:
+        return None
+    if t in ("new", "desk"):
+        return {"kind": "desk", "dir": DESK_DIR}
+    for s in live_spaces():
+        if s["name"] == t:
+            return {"kind": "space", "sid": s["id"], "space": s["name"], "dir": s["path"]}
+    if is_pathish(t, explicit):
+        p = os.path.abspath(os.path.expanduser(t))
+        if os.path.isdir(p):
+            return place_for_dir(p)
+        if os.path.lexists(p):
+            if explicit:
+                raise Fail(EXIT_USAGE, "%s is not a folder" % t)
+            return None                   # "~/.zshrc: why is startup slow" is text
+        # A folder named but not there: Claude makes or finds it (⌥N's flow),
+        # never ~/desk (plan.md step 5). The prefix form only for a ~/ path,
+        # so "/review: …" or "./x: …" typed as text stay text.
+        if explicit or t.startswith("~/"):
+            return {"kind": "ask", "name": t}
+        return None
+    if t in hidden_names():
+        return {"kind": "ask", "name": t} if explicit else None
+    c = closed_space(name=t)
+    if c:
+        return {"kind": "revive", "space": c["name"], "dir": c["dir"], "color": c["color"]}
+    if not explicit:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9._-]+", t) and not t.startswith("."):
+        for root in folder_roots():
+            p = os.path.join(root, t)
+            if os.path.isdir(p):
+                return place_for_dir(true_case(p))
+        z = zoxide_folder(t)
+        if z:
+            return place_for_dir(z)
+    return {"kind": "ask", "name": t}
+
+
+def place_token(place):
+    """What a kept ask records to find its place again (a retry resolves it
+    with explicit=True): the folder, so a space revived or made by the first
+    try is found live."""
+    k = place["kind"]
+    if k == "desk":
+        return "new"
+    if k == "ask":
+        return place["name"]
+    return place["dir"]
+
+
+# ---------------------------------------------------------------- parsing
+
+PREFIX_AT = re.compile(r"\A[ \t]*@([^\s:,]+)[:,]?(?:[ \t]*\r?\n|[ \t]+|\Z)")
+PREFIX_PANE = re.compile(r"\A[ \t]*(%\d+)(?:[ \t]*\r?\n|[ \t]+)")
+PREFIX_PLACE = re.compile(r"\A[ \t]*([^\s:]+):(?:[ \t]*\r?\n|[ \t]+|\Z)")
+
+
+def parse_target(text):
+    """(target, rest): target {"tab": spec, "token"} | {"place": place,
+    "token"} | None. rest is the ask without the prefix, otherwise byte for
+    byte."""
+    m = PREFIX_AT.match(text)
+    if m:
+        return {"tab": m.group(1), "token": "@" + m.group(1)}, text[m.end():]
+    m = PREFIX_PANE.match(text)
+    if m:
+        i = resolve_tab(m.group(1))
+        if i and i["@agent_state"]:                 # "%12 of users see it" is text
+            return {"tab": m.group(1), "token": m.group(1)}, text[m.end():]
+        return None, text
+    m = PREFIX_PLACE.match(text)
+    if m:
+        place = resolve_place(m.group(1), explicit=False)
+        if place:
+            return {"place": place, "token": m.group(1)}, text[m.end():]
+    return None, text
+
+
+# ---------------------------------------------------------------- state
+
+def sdir(*p):
+    """STATE (or a folder in it), made 0700 at every level route owns
+    (makedirs' mode covers only the leaf)."""
+    if not os.path.isdir(STATE):
+        os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
+        try:
+            os.mkdir(STATE, 0o700)
+        except FileExistsError:
+            pass
+    d = os.path.join(STATE, *p)
+    if p:
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+    return d
+
+
+def write_private(path, data):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+    os.replace(tmp, path)
+
+
+class Lock:
+    """mkdir is the lock (macOS has no flock(1)). One older than
+    LOCK_STALE_S is a crashed holder: it is moved aside, its age checked
+    again (a waiter that saw it stale must not remove a fresh one another
+    waiter just took: closed-tabs.sh's lock_acquire), and retaken."""
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        deadline = now() + LOCK_STALE_S + 1
+        while True:
+            try:
+                os.mkdir(self.path, 0o700)
+                return self
+            except FileExistsError:
+                try:
+                    if now() - os.stat(self.path).st_mtime > LOCK_STALE_S:
+                        aside = "%s.stale.%d.%d" % (self.path, os.getpid(), int(now() * 1000))
+                        os.rename(self.path, aside)
+                        if now() - os.stat(aside).st_mtime > LOCK_STALE_S:
+                            os.rmdir(aside)
+                        else:                      # a fresh one: put it back
+                            try:
+                                os.rename(aside, self.path)
+                            except OSError:
+                                os.rmdir(aside)
+                        continue
+                except OSError:
+                    pass
+                if now() > deadline:
+                    raise Fail(EXIT_ERR, "the log lock %s is stuck" % self.path)
+                time.sleep(0.02)
+
+    def __exit__(self, *a):
+        try:
+            os.rmdir(self.path)
+        except OSError:
+            pass
+
+
+def log(entry):
+    """Append one line; a failure (a stuck lock, a full disk) is a warning,
+    never the route's outcome: it already happened."""
+    try:
+        sdir()
+        line = (json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        with Lock(os.path.join(STATE, ".lock")):
+            fd = os.open(os.path.join(STATE, "route.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except (Fail, OSError) as e:
+        warn("could not write route.jsonl (%s); the route itself is done" % getattr(e, "msg", e))
+
+
+def read_log(limit=400):
+    try:
+        with open(os.path.join(STATE, "route.jsonl"), "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 256 * 1024))
+            lines = f.read().splitlines()[-limit:]
+    except OSError:
+        return []
+    out = []
+    for raw in lines:
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def prune():
+    cut = now() - KEEP_DAYS * 86400
+    for sub in ("req", "drafts"):
+        d = os.path.join(STATE, sub)
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                if os.stat(p).st_mtime < cut:
+                    os.unlink(p)
+            except OSError:
+                pass
+
+
+def caller_key():
+    return os.environ.get("TMUX_PANE") or None
+
+
+# ---------------------------------------------------------------- tmux-mcp
+
+def token():
+    try:
+        with open(TOKEN_FILE) as f:
+            t = f.read().strip()
+    except OSError:
+        raise Fail(EXIT_ERR, "no tmux-mcp token at %s" % TOKEN_FILE)
+    if not t:
+        raise Fail(EXIT_ERR, "the tmux-mcp token file is empty")
+    return t
+
+
+def not_connected(e):
+    """True when the request never reached the server (so nothing was sent)."""
+    r = getattr(e, "reason", e)
+    return isinstance(r, (ConnectionRefusedError, FileNotFoundError)) or \
+        (isinstance(r, OSError) and getattr(r, "errno", None) in (61, 111, 49, 65, 51))
+
+
+def post_json(path, body, real=False, timeout=30):
+    """POST to tmux-mcp, the answer's JSON. A real send whose answer is lost
+    after the request went out raises MaybeSent."""
+    req = urllib.request.Request(MCP_BASE + path, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token()})
+    unreachable = "tmux-mcp unreachable at %s" % MCP_BASE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise Fail(EXIT_ERR, "tmux-mcp refused the token (401)")
+        if e.code == 404:
+            raise Fail(EXIT_ERR, "tmux-mcp has no %s (an older server?)" % path)
+        try:
+            raw = e.read()
+        except OSError:
+            raw = b""
+        if not raw:
+            if real and e.code >= 500:
+                raise MaybeSent(EXIT_ERR, "tmux-mcp answered HTTP %d" % e.code)
+            raise Fail(EXIT_ERR, "tmux-mcp answered HTTP %d" % e.code)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        if real and not not_connected(e):
+            raise MaybeSent(EXIT_ERR, "%s: no answer to the send (%s)" % (unreachable, getattr(e, "reason", e)))
+        raise Fail(EXIT_ERR, "%s (%s)" % (unreachable, getattr(e, "reason", e)))
+    try:
+        r = json.loads(raw)
+    except ValueError:
+        if real:
+            raise MaybeSent(EXIT_ERR, "tmux-mcp sent no JSON after the send")
+        raise Fail(EXIT_ERR, "tmux-mcp sent no JSON")
+    if not isinstance(r, dict):
+        raise (MaybeSent if real else Fail)(EXIT_ERR, "tmux-mcp sent an unexpected answer")
+    return r
+
+
+def typed(pane, text, dry_run, expect_pid=None):
+    body = {"pane": pane, "text": text, "dry_run": bool(dry_run)}
+    if expect_pid:
+        body["expect_pid"] = expect_pid
+    r = post_json("/route/typed", body, real=not dry_run)
+    if "outcome" not in r:
+        raise (Fail if dry_run else MaybeSent)(EXIT_ERR, "tmux-mcp sent an unexpected answer")
+    return r
+
+
+def caller_check():
+    """POST /route/caller: {mack, reason, handle, pane}. Fails on anything
+    but a clear answer."""
+    r = post_json("/route/caller", {})
+    if not r.get("ok") or not isinstance(r.get("mack"), bool):
+        raise Fail(EXIT_ERR, "tmux-mcp could not say who is calling (%s)" % (r.get("reason") or r.get("detail") or "?"))
+    return r
+
+
+def mcp_call(tool, args, timeout=60):
+    """One tool call on tmux-mcp's /mcp (agent-spawn's mcp_call). The tool's
+    text; raises Fail, or MaybeSent once the tool call itself went out."""
+    tok = token()
+    url = MCP_BASE + "/mcp"
+    stage = {"sent": False}
+
+    def send(sid, payload, method="POST", t=timeout):
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             "Authorization": "Bearer " + tok}
+        if os.environ.get("TMUX_PANE"):
+            h["X-Tmux-Pane"] = os.environ["TMUX_PANE"]
+        if sid:
+            h["mcp-session-id"] = sid
+            h["mcp-protocol-version"] = "2025-06-18"
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers=h)
+        with urllib.request.urlopen(req, timeout=t) as r:
+            return r.headers, r.read().decode("utf-8", "replace")
+
+    def response(body, want):
+        docs, s = [], body.strip()
+        if s[:1] in "{[":
+            docs.append(json.loads(s))
+        else:
+            data = []
+            for line in body.replace("\r\n", "\n").split("\n") + [""]:
+                if line.startswith("data:"):
+                    data.append(line[5:].lstrip())
+                elif not line.strip() and data:
+                    docs.append(json.loads("\n".join(data)))
+                    data = []
+        for d in docs:
+            for m in d if isinstance(d, list) else [d]:
+                if isinstance(m, dict) and m.get("id") == want:
+                    return m
+        raise ValueError("no response to request %s" % want)
+
+    sid = None
+    try:
+        hdrs, body = send(None, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "route", "version": "1"}}}, t=10)
+        response(body, 1)
+        sid = hdrs.get("mcp-session-id")
+        send(sid, {"jsonrpc": "2.0", "method": "notifications/initialized"}, t=10)
+        stage["sent"] = True
+        _, body = send(sid, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                             "params": {"name": tool, "arguments": args}})
+        m = response(body, 2)
+    except urllib.error.HTTPError as e:
+        raise (MaybeSent if stage["sent"] and e.code >= 500 else Fail)(EXIT_ERR, "tmux-mcp HTTP %d" % e.code)
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+        if stage["sent"] and not not_connected(e):
+            raise MaybeSent(EXIT_ERR, "tmux-mcp: no answer to message_agent (%s)" % getattr(e, "reason", e))
+        raise Fail(EXIT_ERR, "tmux-mcp unreachable (%s)" % getattr(e, "reason", e))
+    finally:
+        if sid:
+            try:
+                send(sid, None, method="DELETE", t=5)
+            except Exception:
+                pass
+    if "error" in m:
+        raise Fail(EXIT_ERR, str((m["error"] or {}).get("message", "tmux-mcp error")))
+    res = m.get("result") or {}
+    text = "\n".join(c.get("text", "") for c in res.get("content") or [] if c.get("type") == "text")
+    if res.get("isError"):
+        raise Fail(EXIT_ERR, "message_agent: " + (text.splitlines()[0] if text else "tool error"))
+    return text
+
+
+# ---------------------------------------------------------------- receipts
+
+def notify(client, kind, title, text, action=None):
+    cmd = words("ROUTE_NOTIFY", "@notify_sh", os.path.join(SCRIPTS, "notify.sh"))
+    argv = cmd + (["-c", client] if client else []) + ["-k", kind, "-T", title]
+    if action:
+        argv += ["-a", action]
+    # notify.sh expands tmux formats in TEXT (not in the title): #s doubled.
+    argv += ["--", text.replace("#", "##")]
+    try:
+        subprocess.run(argv, capture_output=True, timeout=10, stdin=subprocess.DEVNULL, env=TM.env())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def self_cmd():
+    p = os.path.abspath(sys.argv[0])
+    return shlex.quote(p) if os.path.exists(p) else "route"
+
+
+def tab_where(info):
+    if not info:
+        return ""
+    bits = [info.get("session_name") or ""]
+    if info.get("@agent_summary"):
+        bits.append(info["@agent_summary"])
+    return " · ".join(b for b in bits if b)
+
+
+# ---------------------------------------------------------------- acting
+
+class Route:
+    def __init__(self, a, text, author=None, forced_not_mack=False, retry_of=None):
+        self.a = a
+        self.text = text
+        self.id = new_id()
+        self.t0 = now()
+        self.dry = a.dry_run
+        self.client = a.client or ""
+        self.res = {"id": self.id, "dry_run": self.dry}
+        self.req = None
+        self.mack = None          # set by who(); None: unknown (tmux-mcp did not say)
+        self.author = author      # the handle a not-mack ask came from
+        self.forced_not_mack = forced_not_mack
+        self.retry_of = retry_of  # a retry: (draft id, its origin, its drafts/ path)
+        self.kept_original = False
+
+    @property
+    def origin(self):
+        return "unknown" if self.mack is None else "mack" if self.mack else "not-mack"
+
+    @property
+    def kept_id(self):
+        """The id a kept ask is retried by: this route's own draft, or the
+        retried draft when that one stays (another origin)."""
+        return self.retry_of[0] if self.kept_original else self.id
+
+    # -- bookkeeping
+    def keep_text(self):
+        if self.dry or self.req:
+            return self.req
+        self.req = os.path.join(sdir("req"), self.id + ".txt")
+        write_private(self.req, self.text)
+        return self.req
+
+    def keep_draft(self, reason, kind, target, pane_pid=None):
+        """A kept ask: kind tab (target a pane id or spec, pinned to pane_pid),
+        place (target a place_token) or none (untargeted: a desk tab). Bound
+        to req/<id>.txt by its sha1 and size. A retry kept again by a caller
+        of another origin makes no new draft: the retried one stays as it
+        was (never a mack ask turned not-mack, or an unknown one decided)."""
+        if self.dry:
+            return None
+        if self.retry_of and self.origin != self.retry_of[1]:
+            self.kept_original = True
+            self.res["draft"] = self.retry_of[2]
+            return self.retry_of[2]
+        self.keep_text()
+        raw = self.text.encode("utf-8")
+        p = os.path.join(sdir("drafts"), self.id + ".json")
+        write_private(p, json.dumps({"id": self.id, "ts": iso(self.t0), "t": self.t0, "reason": reason,
+                                     "kind": kind, "target": target, "pane_pid": pane_pid,
+                                     "origin": self.origin, "author": self.author,
+                                     "sha1": hashlib.sha1(raw).hexdigest(), "bytes": len(raw),
+                                     "req": self.req}))
+        self.res["draft"] = p
+        return p
+
+    def retry_action(self, reason=None):
+        """A receipt's click: only for Mack's own asks, never for one that
+        may already have been sent."""
+        if self.mack and reason != "maybe_sent":
+            return "%s --retry %s" % (self_cmd(), self.kept_id)
+        return None
+
+    def kept_hint(self):
+        return "the ask is kept (route --retry %s)" % self.kept_id
+
+    def verb_hit(self, *targets):
+        """A consequential verb in the ask or in the target it names (an
+        agent's --in / --to string is words too)."""
+        return any(CONSEQUENTIAL.search(s) for s in (self.text,) + targets if s)
+
+    def finish(self, outcome, code, msg, **kw):
+        self.res.update(kw)
+        self.res.update({"outcome": outcome, "exit": code, "message": msg, "origin": self.origin})
+        if not self.dry:
+            entry = {"v": 1, "ts": iso(self.t0), "t": round(self.t0, 3), "id": self.id, "caller": caller_key(),
+                     "headless": bool(self.a.headless), "outcome": outcome, "origin": self.origin,
+                     "sha": sha(self.text), "bytes": len(self.text.encode("utf-8")),
+                     "lines": self.text.count("\n") + 1,
+                     "req": os.path.relpath(self.req, STATE) if self.req else None}
+            for k in ("how", "target", "decision", "reason", "pane", "pane_pid", "window", "handle", "letter",
+                      "space", "dir", "agent", "server_id", "starts_with", "created", "draft", "retried",
+                      "caller_reason", "caller_handle"):
+                if self.res.get(k) is not None:
+                    entry[k] = os.path.relpath(self.res[k], STATE) if k == "draft" else self.res[k]
+            log(entry)
+        return self.res
+
+    def who(self, draft_kind, draft_target, pane_pid=None):
+        """Ask tmux-mcp who is calling. None when known; else the finished
+        result (unreachable: nothing done; a new ask kept as origin
+        "unknown", a retried one left as it was)."""
+        try:
+            c = caller_check()
+        except Fail as e:
+            # Who wrote it is unknown: neither Mack's nor an agent's. A retry
+            # decides with whoever retries it, once tmux-mcp can say.
+            self.mack = None
+            if self.retry_of:
+                hint = "the ask %s stays kept as it was" % self.retry_of[0]
+            else:
+                self.keep_draft("unreachable", draft_kind, draft_target, pane_pid)
+                hint = self.kept_hint()
+            if not self.dry:
+                notify(self.client, "error", "Not routed", "tmux-mcp did not answer · the ask is kept")
+            return self.finish("failed", EXIT_ERR, "%s: nothing done; %s" % (e.msg, hint), reason="unreachable")
+        self.mack = bool(c.get("mack")) and not self.forced_not_mack
+        if not c.get("mack"):
+            # Who routes it now (a retry by another agent too).
+            self.author = c.get("handle") or None
+        # Logged: the reason and the handle only, never the server's detail.
+        if not self.mack:
+            self.res["caller_reason"] = "kept_not_mack" if c.get("mack") else (c.get("reason") or "caller_not_user")
+            self.res["caller_handle"] = self.author
+        return None
+
+    def author_label(self):
+        return "@" + self.author if self.author else "an unknown caller"
+
+    def server(self, kind, target, pane_pid, fn, *args, **kw):
+        """A tmux-mcp call; any failure keeps the ask. A lost answer to a
+        real send keeps it as maybe_sent: no click, --retry needs --force."""
+        try:
+            return fn(*args, **kw), None
+        except MaybeSent as e:
+            self.keep_draft("maybe_sent", kind, target, pane_pid)
+            where = self.res.get("letter") or target
+            if not self.dry:
+                notify(self.client, "warn", "Maybe sent to %s" % where, "check %s before sending it again" % where)
+            return None, self.finish("failed", EXIT_ERR, "may have been sent: check %s (%s); the ask is kept, "
+                                     "route --retry %s --force sends it again" % (where, e.msg, self.kept_id),
+                                     reason="maybe_sent")
+        except Fail as e:
+            self.keep_draft("unreachable", kind, target, pane_pid)
+            if not self.dry:
+                notify(self.client, "error", "Not sent", "tmux-mcp did not answer · the ask is kept",
+                       action=self.retry_action())
+            return None, self.finish("failed", EXIT_ERR, "%s; %s" % (e.msg, self.kept_hint()), reason="unreachable")
+
+    # -- an existing tab
+    def pin_of(self, spec, pin):
+        """(pane, pane_pid, info) for spec, from the pin, else tmux."""
+        if pin:
+            return pin[0], pin[1], pane_info(pin[0])
+        i = resolve_tab(spec)
+        if i:
+            return i["pane_id"], i["pane_pid"], i
+        return None, None, None
+
+    def to_tab(self, spec, how, token, pin=None, dry=None):
+        """Send and stay into tab spec (a letter, handle or %id). pin:
+        (pane, pane_pid) fixed earlier (a burst, a retry); dry: a dry run
+        already made (a burst)."""
+        self.res.update({"how": how, "target": token, "decision": "typed"})
+        pane, ppid, info = self.pin_of(spec, pin)
+        if info:
+            self.res.update({"pane": pane, "pane_pid": ppid, "window": info["window_id"],
+                             "letter": info["@agent_key"] or None, "space": info["session_name"]})
+        letter = (info or {}).get("@agent_key") or spec
+        tgt = pane or spec
+        if pin and not pinned_alive(pin[0], pin[1]):
+            self.keep_draft("stale", "tab", pin[0], pin[1])
+            return self.finish("refused", EXIT_REFUSED, "not sent: %s is gone or was restarted; %s"
+                               % (spec, self.kept_hint()), reason="stale")
+        # Checks the server makes too, made here first so nothing is sent at
+        # all (and a 64 KiB+ text never leaves this process).
+        if len(self.text.encode("utf-8")) > TYPED_MAX:
+            self.keep_draft("too_large", "tab", tgt, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not typed into %s: over 64 KiB; send it to a new tab "
+                               "(route --new -f FILE) or attach a file" % letter, reason="too_large")
+        if CONTROL.search(self.text):
+            self.keep_draft("control_chars", "tab", tgt, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not typed into %s: it has control characters a prompt "
+                               "box can't take" % letter, reason="control_chars")
+        if not self.mack:
+            return self.message_fallback(spec, pane, ppid, info)
+        if dry is None:
+            dry, err = self.server("tab", tgt, ppid, typed, tgt, self.text, True)
+            if err:
+                return err
+        if not pane and dry.get("pane"):
+            # A handle only tmux-mcp knows: pinned now, through tmux.
+            pane = dry["pane"]
+            info = pane_info(pane)
+            ppid = (info or {}).get("pane_pid")
+            letter = (info or {}).get("@agent_key") or spec
+            if info:
+                self.res.update({"pane": pane, "pane_pid": ppid, "window": info["window_id"],
+                                 "letter": info["@agent_key"] or None, "space": info["session_name"]})
+        tgt = pane or spec
+        self.res.update({"handle": dry.get("handle"), "server_id": dry.get("id"), "starts_with": dry.get("starts_with")})
+        if pane and dry.get("pane") and dry["pane"] != pane:
+            self.keep_draft("stale", "tab", pane, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not sent: %s now names another pane (%s, not %s); %s"
+                               % (spec, dry["pane"], pane, self.kept_hint()), reason="stale")
+        if dry.get("outcome") == "refused":
+            reason = dry.get("reason") or "refused"
+            if reason == NOT_MACK:
+                self.mack = False
+                return self.message_fallback(spec, pane, ppid, info)
+            return self.refused(reason, letter, dry, tgt, ppid)
+        if dry.get("outcome") != "would_send":
+            self.keep_draft("error", "tab", tgt, ppid)
+            return self.finish("failed", EXIT_ERR, "tmux-mcp's dry run said %s; %s" % (dry.get("outcome"), self.kept_hint()),
+                               reason=dry.get("reason") or "error")
+        lead = dry.get("starts_with") or lead_of(self.text)
+        if lead:
+            self.keep_draft("starts_with_" + lead, "tab", tgt, ppid)
+            msg = ("not typed into %s: it starts with %s, which Claude takes as %s; reword it, or type it there "
+                   "yourself" % (letter, LEAD.get(lead, lead), LEAD_WHY.get(lead, "a command")))
+            if not self.dry:
+                notify(self.client, "warn", "Not sent to %s" % letter, "starts with %s: %s" % (LEAD.get(lead, lead), LEAD_WHY.get(lead, "")))
+            return self.finish("refused", EXIT_REFUSED, msg, reason="starts_with")
+        if self.dry:
+            return self.finish("would_send", EXIT_OK, "would type into %s and submit (%s); you stay where you are"
+                               % (letter, tab_where(info) or tgt))
+        self.keep_text()
+        # Re-checked right before acting: the same pane, not respawned; the
+        # server pins the agent pid its dry run saw.
+        if pane and ppid and not pinned_alive(pane, ppid):
+            self.keep_draft("stale", "tab", pane, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not sent: %s changed since route looked; %s"
+                               % (letter, self.kept_hint()), reason="stale")
+        r, err = self.server("tab", tgt, ppid, typed, tgt, self.text, False, expect_pid=dry.get("pid"))
+        if err:
+            return err
+        self.res["server_id"] = r.get("id")
+        out = r.get("outcome")
+        if out == "sent":
+            notify(self.client, "ok", "Sent to %s" % letter, "%s · can't be unsent" % (tab_where(info) or letter))
+            return self.finish("sent", EXIT_OK, "sent to %s (%s)" % (letter, tab_where(info) or tgt))
+        if out == "unsubmitted":
+            notify(self.client, "warn", "Typed into %s, not sent" % letter, "⏎ there to send · ⌥W %s" % letter)
+            return self.finish("unsubmitted", EXIT_KEPT, "typed into %s but not submitted: press ⏎ there" % letter,
+                               reason=r.get("reason"))
+        if out == "refused":
+            if r.get("reason") == NOT_MACK:
+                self.mack = False
+                return self.message_fallback(spec, pane, ppid, info)
+            return self.refused(r.get("reason") or "refused", letter, r, tgt, ppid)
+        self.keep_draft("failed", "tab", tgt, ppid)
+        notify(self.client, "error", "Not sent to %s" % letter, "tmux-mcp: %s · the ask is kept" % (r.get("reason") or "failed"),
+               action=self.retry_action())
+        return self.finish("failed", EXIT_ERR, "not sent to %s: tmux-mcp %s (%s); %s"
+                           % (letter, out, r.get("reason") or "?", self.kept_hint()), reason=r.get("reason") or "error")
+
+    def refused(self, reason, letter, r, tgt, ppid):
+        self.keep_draft(reason, "tab", tgt, ppid)
+        what = SAY.get(reason, "refused it (%s)" % reason)
+        if reason in WAIT:
+            msg = "%s %s: nothing sent, %s; ⌥W %s to go there" % (letter, what, self.kept_hint(), letter)
+            if not self.dry:
+                notify(self.client, "warn", "%s %s · kept" % (letter, what),
+                       "⌥W %s to go there" % letter + (" · click to retry" if self.mack else ""),
+                       action=self.retry_action())
+            return self.finish("kept", EXIT_KEPT, msg, reason=reason)
+        detail = r.get("detail") if reason in ("caller_unknown", "bad_request") else None
+        msg = "not sent: %s %s" % (letter, what) + (" (%s)" % detail if detail else "")
+        if not self.dry:
+            notify(self.client, "warn", "Not sent to %s" % letter, what)
+        return self.finish("refused", EXIT_REFUSED, msg, reason=reason)
+
+    def message_fallback(self, spec, pane, ppid, info):
+        """Not Mack: an ordinary peer-labelled message_agent, never a typed
+        send. router.md rule 3: idle or done tabs only, no consequential
+        verbs."""
+        self.res.update({"decision": "message"})
+        if not pane:
+            # A handle only tmux-mcp knows: its dry run names the pane (it
+            # resolves the target before it looks at the caller); then pinned.
+            dry, err = self.server("tab", spec, None, typed, spec, self.text, True)
+            if err:
+                return err
+            pane = dry.get("pane")
+            info = pane_info(pane) if pane else None
+            ppid = (info or {}).get("pane_pid")
+            if info:
+                self.res.update({"pane": pane, "pane_pid": ppid, "window": info["window_id"],
+                                 "letter": info["@agent_key"] or None, "space": info["session_name"]})
+        letter = (info or {}).get("@agent_key") or spec
+        if not pane or not info:
+            self.keep_draft("no_target", "tab", pane or spec, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not sent: %s is no tab" % spec, reason="no_target")
+        if self.verb_hit(spec, self.res.get("target")):
+            self.keep_draft("consequential", "tab", pane, ppid)
+            if not self.dry:
+                notify(self.client, "warn", "Not sent to %s" % letter, "an agent can't route this; Mack sends it himself")
+            return self.finish("refused", EXIT_REFUSED, "not sent: an ask routed by an agent can't carry send/post/"
+                               "pay/buy/push/delete/deploy/publish/merge/remove/drop/transfer; Mack sends it "
+                               "to %s himself" % letter, reason="consequential")
+        state = info.get("@agent_state", "")
+        if state not in ("idle", "done"):
+            self.keep_draft("busy", "tab", pane, ppid)
+            if not self.dry:
+                notify(self.client, "warn", "%s is %s · kept" % (letter, state or "busy"), "⌥W %s to go there" % letter)
+            return self.finish("kept", EXIT_KEPT, "%s is %s: nothing sent, %s" % (letter, state or "not idle", self.kept_hint()),
+                               reason="busy")
+        if self.dry:
+            return self.finish("would_message", EXIT_OK, "the caller is not Mack: would send %s an ordinary "
+                               "peer-labelled message (not as Mack)" % letter)
+        if not pinned_alive(pane, ppid):
+            self.keep_draft("stale", "tab", pane, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not sent: %s changed since route looked" % letter, reason="stale")
+        self.keep_text()
+        out, err = self.server("tab", pane, ppid, mcp_call, "message_agent", {"pane": pane, "message": self.text})
+        if err:
+            return err
+        first = (out.splitlines() or [""])[0]
+        notify(self.client, "info", "Messaged %s" % letter, "as a peer message, not as Mack · can't be unsent")
+        return self.finish("messaged", EXIT_OK, "messaged %s as a peer (the caller is not Mack): %s" % (letter, first))
+
+    # -- a new tab
+    def new_tab(self, place, how, token):
+        self.res.update({"how": how, "target": token, "decision": place["kind"],
+                         "space": place.get("space"), "dir": place.get("dir"), "agent": self.a.agent or None})
+        kind = place["kind"]
+        ptok = place_token(place)
+        if not self.mack and self.verb_hit(token, ptok if kind == "ask" else None):
+            self.keep_draft("consequential", "place", ptok)
+            if not self.dry:
+                notify(self.client, "warn", "Not started", "an agent can't route this; Mack starts it himself")
+            return self.finish("refused", EXIT_REFUSED, "not started: an ask routed by an agent can't carry send/"
+                               "post/pay/buy/push/delete/deploy/publish/merge/remove/drop/transfer; %s"
+                               % self.kept_hint(), reason="consequential")
+        if not self.mack and kind == "ask":
+            # space.sh ask-claude's prompt says Mack typed the request: an
+            # agent's words never go there.
+            self.keep_draft("not_mack_ask", "place", ptok)
+            if not self.dry:
+                notify(self.client, "warn", "Not started", "only Mack can start a new-space request")
+            return self.finish("refused", EXIT_REFUSED, "not started: %s is no space or folder route knows, and "
+                               "only Mack can start a new-space request; %s" % (place.get("name"), self.kept_hint()),
+                               reason="not_mack_ask")
+        if kind in ("revive", "new_space") and TM.opt("@space_restore_pending"):
+            self.keep_draft("restore_pending", "place", ptok)
+            if not self.dry:
+                notify(self.client, "warn", "Not started: a restore is running",
+                       "click to retry" if self.mack else "the ask is kept", action=self.retry_action())
+            return self.finish("kept", EXIT_KEPT, "a tmux restore is still running: not %s %s now; %s"
+                               % ("reopening" if kind == "revive" else "creating", place.get("space"), self.kept_hint()),
+                               reason="restore_pending")
+        if self.dry:
+            say = {
+                "desk": "would start a desk tab (~/desk, in main) with the ask as its first prompt",
+                "space": "would start a tab in %s (%s) at %s" % (place.get("space"), place.get("sid"), place.get("dir")),
+                "revive": "would reopen the closed space %s (space.sh revive) and start a tab at %s" % (place.get("space"), place.get("dir")),
+                "new_space": "would create space %s on %s (a folder never opened) and start a tab there" % (place.get("space"), place.get("dir")),
+                "ask": "would hand %r to Claude (space.sh ask-claude --no-popup): the folder is not found" % place.get("name"),
+            }[kind]
+            if not self.mack:
+                say += ", marked as routed by %s, not typed by Mack" % self.author_label()
+            return self.finish("would_start" if kind != "ask" else "would_ask", EXIT_OK, say)
+        self.keep_text()
+        launch_file = self.launch_prompt()
+        if kind == "ask":
+            return self.ask_claude(place, ptok)
+        if kind == "desk":
+            argv = words("ROUTE_DESK", "@desk_sh", os.path.join(SCRIPTS, "desk-new.sh")) + ["--prompt-file", launch_file]
+            if self.client:
+                argv += ["--client", self.client]
+        else:
+            sid = place.get("sid")
+            if kind in ("revive", "new_space"):
+                sid = self.revive(place)
+                if not sid:
+                    self.keep_draft("revive_failed", "place", ptok)
+                    notify(self.client, "error", "Not started", "could not open space %s · the ask is kept" % place["space"],
+                           action=self.retry_action())
+                    return self.finish("failed", EXIT_ERR, "could not open space %s at %s (space.sh revive failed); %s"
+                                       % (place["space"], place["dir"], self.kept_hint()), reason="revive_failed")
+                self.res["created"] = kind
+            argv = words("ROUTE_LAUNCH", "@launch_sh", os.path.join(SCRIPTS, "agent-launch.sh")) + \
+                ["start", "--prompt-file", launch_file] + (["--agent", self.a.agent] if self.a.agent else []) + \
+                ["--", sid, place["dir"]]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=TM.env(), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            r = subprocess.CompletedProcess(argv, 1, "", str(e))
+        wid = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else ""
+        if r.returncode != 0 or not wid.startswith("@"):
+            why = (r.stderr or "").strip().splitlines()
+            why = why[-1] if why else "exit %d" % r.returncode
+            self.keep_draft("launch_failed", "place", ptok)
+            notify(self.client, "error", "Not started", "%s · the ask is kept" % why, action=self.retry_action())
+            return self.finish("failed", EXIT_ERR, "could not start the tab: %s; %s" % (why, self.kept_hint()),
+                               reason="launch_failed")
+        info = pane_info(wid)
+        letter = (info or {}).get("@agent_key") or ""
+        self.res.update({"window": wid, "pane": (info or {}).get("pane_id"), "pane_pid": (info or {}).get("pane_pid"),
+                         "letter": letter or None})
+        where = "on the desk" if kind == "desk" else "in %s" % place["space"]
+        if kind == "revive":
+            where += " (reopened)"
+        elif kind == "new_space":
+            where += " (new space)"
+        who = letter or wid
+        notify(self.client, "ok", "Started %s %s" % (who, where), '"%s"' % head(self.text),
+               action="%s --undo %s" % (self_cmd(), self.id))
+        return self.finish("started", EXIT_OK, "started %s %s (%s)" % (who, where, wid)
+                           + ("" if self.mack else ", marked as routed by an agent"))
+
+    def launch_prompt(self):
+        """The file the new tab's first prompt is read from: the ask, or for
+        a caller that is not Mack, the ask under a line that says so.
+        (agent-launch.sh start has no way to mark a start as not his: the
+        launch prompt counts as a user turn, so the mark is in the words.)"""
+        if self.mack:
+            return self.req
+        p = os.path.join(sdir("req"), self.id + ".launch.txt")
+        write_private(p, "[routed by %s, not typed by Mack]\n\n%s" % (self.author_label(), self.text))
+        return p
+
+    def revive(self, place):
+        argv = words("ROUTE_SPACE_SH", "@space_sh", os.path.join(SCRIPTS, "space.sh")) + \
+            ["revive", place["space"], place["dir"]] + ([place["color"]] if place.get("color") else [])
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=TM.env(), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        sid = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else ""
+        return sid if r.returncode == 0 and sid.startswith("$") else None
+
+    def ask_claude(self, place, ptok):
+        """A folder route can't find: ⌥N's pending-space flow. The ask itself
+        stays in req/ (never on a command line): Claude is pointed at it."""
+        f = self.launch_prompt()
+        rel = f.replace(HOME, "~", 1) if f.startswith(HOME + "/") else f
+        # TODO(space.sh, off limits to route's first unit): an `ask-claude
+        # --prompt-file` would carry the folder request without argv; for now
+        # only the folder's name and the req path are on space.sh's command line.
+        req_text = "%s (route could not find this folder or space) - when it is ready, do the ask in %s" % (place["name"], rel)
+        argv = words("ROUTE_SPACE_SH", "@space_sh", os.path.join(SCRIPTS, "space.sh")) + \
+            ["ask-claude", "--no-popup", self.client, req_text]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=TM.env(), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            r = subprocess.CompletedProcess(argv, 1, "", str(e))
+        wid = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else ""
+        self.res.update({"window": wid or None})
+        if r.returncode != 0 or not wid.startswith("@"):
+            self.keep_draft("ask_failed", "place", ptok)
+            notify(self.client, "error", "Not started", "could not ask Claude to find %s · the ask is kept" % place["name"],
+                   action=self.retry_action())
+            return self.finish("failed", EXIT_ERR, "could not ask Claude to find %s (space.sh ask-claude failed); %s"
+                               % (place["name"], self.kept_hint()), reason="ask_failed")
+        notify(self.client, "info", "Asked Claude to find %s" % head(place["name"], 30),
+               "a pending space; it starts on the ask when the folder is ready")
+        return self.finish("asked", EXIT_OK, "%s not found: asked Claude to find or make it (pending tab %s); "
+                           "it then does the ask" % (place["name"], wid))
+
+    def desk(self, how):
+        return self.new_tab({"kind": "desk", "dir": DESK_DIR}, how, None)
+
+
+# ---------------------------------------------------------------- verbs
+
+def undone_ids(entries):
+    return {e.get("undoes") for e in entries if e.get("outcome") == "undone"}
+
+
+def burst_target():
+    """(pane, pane_pid) of this caller's LAST route when it was delivered
+    under BURST_S ago, not undone, and its tab is still the same pane; else
+    None. Callers with no $TMUX_PANE never burst."""
+    me = caller_key()
+    if not me:
+        return None
+    entries = read_log()
+    undone = undone_ids(entries)
+    for e in reversed(entries):
+        if e.get("outcome") == "undone" or e.get("caller") != me:
+            continue
+        if e.get("id") in undone or e.get("outcome") not in ("sent", "messaged", "started"):
+            return None
+        if now() - float(e.get("t") or 0) > BURST_S:
+            return None
+        pane, pid = e.get("pane"), e.get("pane_pid")
+        if pane and pid and pinned_alive(pane, pid):
+            return pane, pid
+        return None
+    return None
+
+
+def route_burst(r, pin):
+    """The burst tab only if it takes the ask right now; else a desk tab
+    (never kept against the burst target)."""
+    pane, pid = pin
+    info = pane_info(pane)
+    if not r.mack:
+        if info and info["@agent_state"] in ("idle", "done") and not r.verb_hit() \
+                and len(r.text.encode("utf-8")) <= TYPED_MAX:
+            return r.to_tab(pane, "burst", pane, pin=pin)
+        return r.desk("default")
+    if len(r.text.encode("utf-8")) > TYPED_MAX or CONTROL.search(r.text) or lead_of(r.text):
+        return r.desk("default")
+    try:
+        dry = typed(pane, r.text, True)
+    except Fail:
+        return r.desk("default")
+    if dry.get("outcome") == "would_send" and not dry.get("starts_with") and dry.get("pane") in (None, pane):
+        return r.to_tab(pane, "burst", pane, pin=pin, dry=dry)
+    return r.desk("default")
+
+
+def run_route(a, text):
+    # Parse first (nothing acts), so a kept ask knows where it was going.
+    target, rest = None, text
+    if a.to:
+        spec = a.to[1:] if a.to.startswith("@") else a.to
+        target = {"tab": spec, "token": a.to}
+    elif a.new:
+        target = {"place": {"kind": "desk", "dir": DESK_DIR}, "token": "new"}
+    elif a.in_:
+        if len(a.in_) > IN_MAX or "\n" in a.in_ or "\r" in a.in_ or CONTROL.search(a.in_):
+            raise Fail(EXIT_USAGE, "--in takes a space or folder name: one line, at most %d characters" % IN_MAX)
+        target = {"place": resolve_place(a.in_, explicit=True), "token": a.in_}
+    else:
+        target, rest = parse_target(text)
+        if target and not rest.strip():
+            raise Fail(EXIT_USAGE, "nothing to send after %s" % target["token"])
+    r = Route(a, rest)
+    pin = None
+    if target and "tab" in target:
+        i = resolve_tab(target["tab"])
+        pin = (i["pane_id"], i["pane_pid"]) if i else None
+        err = r.who("tab", pin[0] if pin else target["tab"], pin[1] if pin else None)
+    elif target:
+        err = r.who("place", place_token(target["place"]))
+    else:
+        err = r.who("none", None)
+    if err:
+        return err
+    if target and "tab" in target:
+        return r.to_tab(target["tab"], "explicit", target["token"], pin=pin)
+    if target:
+        return r.new_tab(target["place"], "explicit", target["token"])
+    if not a.headless and not a.no_burst:
+        b = burst_target()
+        if b:
+            return route_burst(r, b)
+    return r.desk("default")
+
+
+def find_entry(rid):
+    """Route rid's log line; rid None: this caller's newest route not undone."""
+    entries = read_log()
+    undone = undone_ids(entries)
+    for e in reversed(entries):
+        if e.get("outcome") == "undone":
+            continue
+        if rid:
+            if e.get("id") == rid:
+                return e, e.get("id") in undone
+        elif e.get("caller") == caller_key() and e.get("id") not in undone:
+            return e, False
+    return None, False
+
+
+def closer_supports_no_describe(cmd):
+    """closed-tabs.sh grows `close --no-describe` in its own unit; until it
+    lists the flag, route does not pass it (an unknown flag would be read as
+    the pane)."""
+    # The script is the last word that is a file ("bash /path/closed-tabs.sh").
+    path = next((w for w in reversed(cmd) if os.path.isfile(w)), None)
+    try:
+        with open(path, "rb") as f:
+            return b"--no-describe" in f.read()
+    except (OSError, TypeError):
+        return False
+
+
+def do_undo(a):
+    # Who asks first: an agent may undo only its own not-mack routes.
+    try:
+        c = caller_check()
+    except Fail as ex:
+        raise Fail(EXIT_ERR, "%s: nothing undone (route can't tell who is asking)" % ex.msg)
+    e, was_undone = find_entry(a.undo or None)
+    if not e:
+        raise Fail(EXIT_REFUSED, "nothing to undo" + (" with id %s" % a.undo if a.undo else ""))
+    rid, out = e.get("id"), e.get("outcome")
+    if not c.get("mack"):
+        h = c.get("handle")
+        if not (h and e.get("origin") == "not-mack" and e.get("caller_handle") == h):
+            raise Fail(EXIT_REFUSED, "not undone: route %s is not %s's own; an agent can undo only the routes "
+                       "it made itself" % (rid, "@" + h if h else "an unknown caller"))
+    age = now() - float(e.get("t") or 0)
+    if was_undone:
+        raise Fail(EXIT_REFUSED, "route %s was already undone" % rid)
+
+    def done(msg, code=EXIT_OK):
+        if a.dry_run:
+            return {"id": rid, "outcome": "would_undo" if code == EXIT_OK else "refused", "exit": code,
+                    "message": ("would " + msg) if code == EXIT_OK else msg, "dry_run": True}
+        if code == EXIT_OK:
+            log({"v": 1, "ts": iso(now()), "t": round(now(), 3), "id": new_id(), "caller": caller_key(),
+                 "outcome": "undone", "undoes": rid})
+        return {"id": rid, "outcome": "undone" if code == EXIT_OK else "refused", "exit": code, "message": msg}
+
+    if out == "kept" or (out in ("failed", "refused") and e.get("draft")):
+        # The draft the log names (a retry kept again may name the retried
+        # one, which stayed), else the route's own.
+        dr = e.get("draft") if isinstance(e.get("draft"), str) else ""
+        p = os.path.join(STATE, dr) if re.fullmatch(r"drafts/[0-9A-Za-z-]+\.json", dr) \
+            else os.path.join(STATE, "drafts", rid + ".json")
+        if not c.get("mack") and os.path.basename(p) != rid + ".json":
+            return done("not dropped: the kept ask %s is the one a retry left as it was; only Mack drops it"
+                        % os.path.basename(p)[:-5], EXIT_REFUSED)
+        if os.path.exists(p):
+            if not a.dry_run:
+                os.unlink(p)
+            return done("drop the kept ask %s" % rid if a.dry_run else "dropped the kept ask %s" % rid)
+        return done("the ask %s is no longer kept" % rid, EXIT_REFUSED)
+    if out in ("sent", "messaged"):
+        return done("a %s ask can't be unsent" % ("typed" if out == "sent" else "messaged"), EXIT_REFUSED)
+    if out == "asked":
+        return done("an ask handed to Claude can't be undone here: close its pending tab", EXIT_REFUSED)
+    if out != "started":
+        return done("route %s was %s: nothing to undo" % (rid, out), EXIT_REFUSED)
+    if age > UNDO_S:
+        return done("the tab is over 10 minutes old: close it yourself (⌘W)", EXIT_REFUSED)
+    pane, pid = e.get("pane"), e.get("pane_pid")
+    if not (pane and pid and pinned_alive(pane, pid)):
+        return done("the tab route started is gone or was restarted", EXIT_REFUSED)
+    cmd = words("ROUTE_CLOSED_TABS", None, os.path.join(SCRIPTS, "closed-tabs.sh"))
+    if not closer_supports_no_describe(cmd):
+        # TODO(closed-tabs.sh, off limits to route's first unit): router.md
+        # wants `closed-tabs.sh close --no-describe PANE` (no describe model
+        # call, still ⌘Z-able). Until closed-tabs.sh has the flag, undo of a
+        # new tab refuses rather than paying for a describe call.
+        return done("undo of a new tab waits on closed-tabs.sh close --no-describe: close it with ⌘W", EXIT_REFUSED)
+    if a.dry_run:
+        return done("close the new tab %s (⌘Z brings it back)" % (e.get("letter") or pane))
+    try:
+        r = subprocess.run(cmd + ["close", "--no-describe", pane], capture_output=True, text=True, timeout=30,
+                           env=TM.env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as ex:
+        r = subprocess.CompletedProcess(cmd, 1, "", str(ex))
+    if r.returncode != 0:
+        return done("could not close %s (closed-tabs.sh exit %d)" % (pane, r.returncode), EXIT_ERR)
+    notify(a.client or "", "ok", "Discarded %s" % (e.get("letter") or pane), "⌘Z brings it back")
+    return done("closed the new tab %s (⌘Z brings it back)" % (e.get("letter") or pane))
+
+
+def do_retry(a):
+    """A kept ask again, where it was meant to go: a tab by pane id, pinned
+    to the pane pid it had (never a letter, which may name another tab by
+    now), or its place. A not-mack ask stays not-mack, whoever retries it.
+    The draft is claimed by an atomic rename first, so two clicks send once;
+    it goes once the new route has delivered the ask or kept it again (as a
+    new draft), and comes back otherwise."""
+    if not re.fullmatch(r"[0-9A-Za-z-]+", a.retry):
+        raise Fail(EXIT_USAGE, "no kept ask %s" % a.retry)
+    ddir = os.path.join(STATE, "drafts")
+    live, dead = claims(ddir, fix=not a.dry_run)
+    if a.retry in live:
+        raise Fail(EXIT_REFUSED, "the ask %s is being retried right now (pid %d)" % (a.retry, live[a.retry][0]))
+    p = os.path.join(ddir, a.retry + ".json")
+    if a.dry_run:
+        claimed = p if os.path.exists(p) else dead.get(a.retry, p)
+    else:
+        claimed = "%s.claimed.%d" % (p, os.getpid())
+        try:
+            os.rename(p, claimed)
+        except OSError:
+            raise Fail(EXIT_REFUSED, "no kept ask %s (already retried or dropped?)" % a.retry)
+
+    def give_back():
+        if not a.dry_run:
+            try:
+                os.rename(claimed, p)
+            except OSError:
+                pass
+
+    d, text, why = read_draft(claimed, a.retry)
+    if why:
+        give_back()
+        raise Fail(EXIT_REFUSED, why)
+    if d.get("reason") == "maybe_sent" and not a.force:
+        give_back()
+        raise Fail(EXIT_REFUSED, "the ask %s may already have been sent to %s: check there; --force sends it again"
+                   % (a.retry, d.get("target")))
+    try:
+        if not a.dry_run:
+            prune()
+        # A not-mack ask stays not-mack; an "unknown" one (tmux-mcp did not
+        # answer when it was kept) is decided by whoever retries it now.
+        origin = d.get("origin") if d.get("origin") in ("mack", "unknown") else "not-mack"
+        r = Route(a, text, author=d.get("author"), forced_not_mack=origin == "not-mack",
+                  retry_of=(a.retry, origin, p))
+        r.res["retried"] = a.retry
+        kind, target = d.get("kind") or "tab", d.get("target")
+        if kind == "tab":
+            pin = (target, d["pane_pid"]) if str(target).startswith("%") and d.get("pane_pid") else None
+            res = r.who("tab", target, d.get("pane_pid")) or r.to_tab(target, "retry", target, pin=pin)
+        elif kind == "place" and target:
+            res = r.who("place", target) or r.new_tab(resolve_place(target, explicit=True), "retry", target)
+        else:
+            res = r.who("none", None) or r.desk("retry")
+    except BaseException:
+        give_back()
+        raise
+    if a.dry_run:
+        return res
+    if r.kept_original or r.mack is None:
+        # Kept again by a caller of another origin, or tmux-mcp did not say
+        # who is calling: the retried draft comes back as it was.
+        give_back()
+        reason = res.get("reason") or "kept"
+        if reason == "maybe_sent":
+            # Never as it was here: the next retry must need --force.
+            write_private(p, json.dumps(dict(d, reason="maybe_sent")))
+        if r.kept_original:
+            what = "still " + reason.replace("_", " ") if reason in WAIT or reason == "busy" \
+                else "not delivered (%s)" % reason.replace("_", " ")
+            res["message"] = "%s; the ask is kept as it was: %s" % (what, res.get("message"))
+    elif res.get("outcome") in DELIVERED or res.get("draft"):
+        try:
+            os.unlink(claimed)
+        except OSError:
+            pass
+    else:
+        give_back()
+    return res
+
+
+def read_draft(path, rid):
+    """(draft, text, None) of a kept ask, or (None, None, why not). The text
+    is req/<id>.txt, never a path the draft names, and must still be the
+    text the draft was kept with (its sha1 and size)."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None, None, "no kept ask %s" % rid
+    if not isinstance(d, dict) or d.get("id") != rid:
+        return None, None, "not retried: the kept ask %s is not route's own (its id does not match its file)" % rid
+    try:
+        with open(os.path.join(STATE, "req", rid + ".txt"), "rb") as f:
+            raw = f.read(TEXT_MAX + 1)
+    except OSError:
+        return None, None, "no kept ask %s (its text is gone)" % rid
+    if hashlib.sha1(raw).hexdigest() != d.get("sha1") or len(raw) != d.get("bytes"):
+        return None, None, "not retried: the kept text changed on disk; the ask %s is left in place" % rid
+    try:
+        return d, raw.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, None, "not retried: the kept text of %s is not UTF-8" % rid
+
+
+CLAIM = re.compile(r"\A([0-9A-Za-z-]+)\.json\.claimed\.(\d+)\Z")
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:                 # EPERM: someone's, alive
+        return True
+    return True
+
+
+def claims(ddir, fix=True):
+    """Claims retries left in drafts/: ({id: (pid, path)} whose retry is
+    still running, {id: path} whose retry died). fix: a dead one is renamed
+    back to <id>.json (a draft again)."""
+    live, dead = {}, {}
+    try:
+        names = os.listdir(ddir)
+    except OSError:
+        return live, dead
+    for n in names:
+        m = CLAIM.match(n)
+        if not m:
+            continue
+        rid, pid, path = m.group(1), int(m.group(2)), os.path.join(ddir, n)
+        if pid_alive(pid):
+            live[rid] = (pid, path)
+            continue
+        dst = os.path.join(ddir, rid + ".json")
+        if fix and not os.path.exists(dst):
+            try:
+                os.rename(path, dst)
+                continue
+            except OSError:
+                pass
+        dead[rid] = path
+    return live, dead
+
+
+def do_drafts(a):
+    ddir = os.path.join(STATE, "drafts")
+    live, _ = claims(ddir, fix=True)
+    rows = []
+    try:
+        names = sorted(os.listdir(ddir))
+    except OSError:
+        names = []
+    paths = [(n[:-5], os.path.join(ddir, n), "kept") for n in names if n.endswith(".json")]
+    paths += [(rid, path, "being retried") for rid, (_, path) in sorted(live.items())]
+    for rid, path, state in paths:
+        m, text, why = read_draft(path, rid)
+        if why:
+            continue
+        m["head"] = head(text, 60)
+        m["state"] = state
+        rows.append(m)
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for m in rows:
+            o = m.get("origin")
+            who = o if o in ("mack", "unknown") else "not-mack" + (" @%s" % m["author"] if m.get("author") else "")
+            reason = "being retried" if m["state"] != "kept" else m.get("reason", "")
+            print("%s  %-14s %-16s %-12s %s" % (m["id"], reason, who, m.get("target") or "-", m["head"]))
+    return {"exit": EXIT_OK, "quiet": True}
+
+
+def read_text(a):
+    if a.text_file is not None:
+        if a.rest:
+            raise Fail(EXIT_USAGE, "give the ask as TEXT or with -f, not both")
+        try:
+            if a.text_file == "-":
+                data = sys.stdin.buffer.read(TEXT_MAX + 1)
+            else:
+                with open(a.text_file, "rb") as f:
+                    data = f.read(TEXT_MAX + 1)
+        except OSError as e:
+            raise Fail(EXIT_USAGE, "cannot read %s (%s)" % (a.text_file, e.strerror))
+    else:
+        data = " ".join(a.rest).encode("utf-8")
+    if len(data) > TEXT_MAX:
+        raise Fail(EXIT_USAGE, "the ask is over 1 MiB")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail(EXIT_USAGE, "the ask is not UTF-8")
+    if not text.strip():
+        raise Fail(EXIT_USAGE, "nothing to send")
+    return text
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="route", usage="route [OPTIONS] [--] TEXT...  (options before TEXT)",
+                                description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--to")
+    p.add_argument("--in", dest="in_")
+    p.add_argument("--new", action="store_true")
+    p.add_argument("-f", "--text-file")
+    p.add_argument("--agent")
+    p.add_argument("--headless", action="store_true")
+    p.add_argument("--no-burst", action="store_true")
+    p.add_argument("--client")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--undo", nargs="?", const="", default=None)
+    p.add_argument("--retry")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--drafts", action="store_true")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    a = p.parse_args(argv)
+    if a.rest and a.rest[0] == "--":
+        a.rest = a.rest[1:]
+    try:
+        if sum(bool(x) for x in (a.to, a.in_, a.new)) > 1:
+            raise Fail(EXIT_USAGE, "one of --to, --in, --new")
+        if a.drafts:
+            res = do_drafts(a)
+        elif a.undo is not None:
+            res = do_undo(a)
+        elif a.retry:
+            res = do_retry(a)
+        else:
+            text = read_text(a)
+            if not a.dry_run:
+                prune()
+            res = run_route(a, text)
+    except Fail as e:
+        if a.json:
+            print(json.dumps({"outcome": "error", "exit": e.code, "message": e.msg}))
+        else:
+            warn(e.msg)
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+    if res.get("quiet"):
+        return res["exit"]
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+    elif res["exit"] in (0, 3):
+        print(res["message"])
+    else:
+        warn(res["message"])
+    return res["exit"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
