@@ -1,0 +1,348 @@
+"""The inbox keys (spaces.conf): ⌥W - settles this tab (scripts/settle.sh
+settle: an idle/done/failed agent closes into the ⌘Z backlog through the REAL
+closed-tabs.sh, then the client goes to the next returned agent), ⌥W . jumps
+to the next returned agent (settle.sh next: agent-jump.sh list's `done` rows,
+oldest first, through agent-jump.sh jump), and ⌥V flips the sidebar view
+(scripts/sidebar-view.sh: @sidebar_view inbox <-> spaces, unset = spaces);
+the old scope cycle moved to ⌥⇧V (M-V).
+
+Live, on test_spaces' harness: a PRIVATE `-L` server started with
+`-f /dev/null` (its socket under a short private TMUX_TMPDIR, set below when
+the caller did not), spaces.conf sourced with @spaces on, one client attached
+from a pty this process opens (never the user's tty), and the server killed
+in cleanup. Keys go through `send-keys -K -c <client>`, the real bindings.
+No real agent runs: windows are `sleep` with @agent_state set by hand. The
+server's global environment (what run-shell jobs get) has HOME and
+XDG_STATE_HOME in the test's temp dir (closed-tabs' history, notify.sh's log)
+and a PATH whose `ai-exec` (closed-tabs' describe) and `notifyutil` are
+stubs, so nothing reaches a model or the live sidebar.
+Run with unittest or pytest.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+# The socket's directory must be short (sun_path); macOS's $TMPDIR is not.
+if not os.environ.get("TMUX_TMPDIR"):
+    import atexit
+    import shutil
+    os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="uh.", dir="/tmp")
+    atexit.register(shutil.rmtree, os.environ["TMUX_TMPDIR"], True)
+
+import test_spaces as ts   # noqa: E402  (module only: the server harness)
+
+HERE = ts.HERE
+SETTLE = HERE / "scripts" / "executable_settle.sh"
+VIEW = HERE / "scripts" / "executable_sidebar-view.sh"
+CLOSED = HERE / "scripts" / "executable_closed-tabs.sh"
+TMUX = ts.TMUX
+
+
+class Shape(unittest.TestCase):
+    def test_bind_lines(self):
+        on = ts.on_branch().splitlines()
+        dash = [l for l in on if l.startswith("bind -T jump - ")]
+        dot = [l for l in on if l.startswith("bind -T jump . ")]
+        self.assertEqual(len(dash), 1, dash)
+        self.assertEqual(len(dot), 1, dot)
+        self.assertIn('#{@settle_sh} settle --client "#{client_name}" --window "#{window_id}"', dash[0])
+        self.assertIn('#{@settle_sh} next --client "#{client_name}"', dot[0])
+        for l in dash + dot:
+            self.assertIn(">/dev/null 2>&1 || true", l)
+        mv = [l for l in on if l.startswith("bind -n M-v ")]
+        self.assertEqual(len(mv), 1, mv)
+        self.assertIn('#{@sidebar_view_sh} toggle --client "#{client_name}"', mv[0])
+        self.assertIn("unbind -q -n M-V\n", ts.else_branch())
+
+    def test_scripts_parse(self):
+        for f in (SETTLE, VIEW):
+            r = subprocess.run(["bash", "-n", str(f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+
+@unittest.skipUnless(TMUX and ts.shutil.which("jq"), "tmux / jq not installed")
+class Keys(ts.Server):
+    def source(self):
+        if not hasattr(self, "stubs"):
+            base = os.path.realpath(self.tmp)
+            self.base = base
+            self.stubs = os.path.join(base, "bin")
+            os.makedirs(self.stubs)
+            for name, body in (("ai-exec", "exit 1"), ("notifyutil", "exit 0")):
+                p = Path(self.stubs, name)
+                p.write_text(f"#!/bin/sh\n{body}\n")
+                p.chmod(0o755)
+            self.job_env = {
+                "PATH": f"{self.stubs}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+                "HOME": base,
+                "XDG_STATE_HOME": self.env["XDG_STATE_HOME"],
+                "CLOSED_TABS_SH": str(CLOSED),
+                "AGENT_SPAWN_BIN": os.path.join(base, "no-agent-spawn"),
+                "AGENT_FOCUS_NOTICE": "",
+            }
+            for k, v in self.job_env.items():
+                self.t("set-environment", "-g", k, v)
+            self.t("set", "-g", "@settle_sh", f"bash {SETTLE}")
+            self.t("set", "-g", "@sidebar_view_sh", f"bash {VIEW}")
+        super().source()
+
+    def setUp(self):
+        super().setUp()
+        self.t("set", "-g", "default-shell", "/bin/sh")
+        self.t("set", "-g", "default-command", "exec sleep 600")
+        self.M1 = self.wait_home("main")
+        self.proj = os.path.join(self.base, "proj")
+        os.makedirs(self.proj)
+        self.new_session("proj", path=self.proj)
+        self.wait_home("proj")
+        self.attach("main")
+
+    # -- helpers ----------------------------------------------------------
+    def agent(self, session, state, title, **opts):
+        wid = self.new_window(session, state)
+        self.t("set", "-w", "-t", wid, "@agent_summary", title)
+        for k, v in opts.items():
+            self.t("set", "-w", "-t", wid, f"@agent_{k}", str(v))
+        return wid
+
+    def alive(self, wid):
+        return wid in self.t("list-windows", "-a", "-F", "#{window_id}").split()
+
+    def history(self):
+        f = Path(self.env["XDG_STATE_HOME"], "tmux-closed-tabs", "history.jsonl")
+        if not f.exists():
+            return []
+        return [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+
+    def toasts(self):
+        f = Path(self.env["XDG_STATE_HOME"], "tmux-notify", "log")
+        if not f.exists():
+            return []
+        return [l.split("\t")[3] for l in f.read_text().splitlines() if l.count("\t") >= 3]
+
+    def run_settle(self, *args):
+        env = dict(self.env, **self.job_env, TMUX=f"{self.path},0,0")
+        return subprocess.run(["bash", str(SETTLE), *args], env=env, capture_output=True, text=True, timeout=60)
+
+    def go(self, wid):
+        self.t("select-window", "-t", wid)
+        sess = self.t("display", "-p", "-t", wid, "#{session_name}")
+        self.t("switch-client", "-c", self.client, "-t", f"={sess}")
+        self.wait(lambda: self.on("#{window_id}"), wid)
+
+    # -- settle -----------------------------------------------------------
+    def test_option_w_dash_settles_an_idle_agent_into_the_backlog_and_goes_to_the_returned_one(self):
+        a = self.agent("main", "idle", "fix the #parser")
+        later = self.agent("proj", "done", "newer one", since=200)
+        ret = self.agent("main", "done", "returned one", since=100)
+        self.go(a)
+        self.key("M-w", "-")
+        self.wait(lambda: self.alive(a), False, timeout=20)
+        hist = self.history()
+        self.assertEqual([e["label"] for e in hist], ["fix the #parser"])
+        self.assertEqual(hist[0]["session"], "main")
+        self.assertFalse(hist[0].get("pinned", False))       # the backlog, where ⌘Z reopens
+        self.wait(lambda: self.on("#{window_id}"), ret, timeout=10)
+        self.wait(lambda: "settled fix the #parser · ⌘Z undoes" in self.toasts(), True, timeout=10)
+        self.assertTrue(self.alive(later) and self.alive(ret))
+
+    def test_settle_with_nothing_returned_stays_where_tmux_lands(self):
+        a = self.agent("main", "failed", "broke")
+        self.go(a)
+        r = self.run_settle("settle", "--client", self.client, "--window", a)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertFalse(self.alive(a))
+        self.assertEqual(self.on(), f"main:{self.M1}")
+        self.assertIn("settled broke · ⌘Z undoes", self.toasts())
+        self.assertNotIn("nothing returned", self.toasts())
+
+    def test_refusals_leave_the_tab_alone(self):
+        shell = self.new_window("main")
+        cases = [
+            (self.agent("main", "running", "busy"), "settle: still working"),
+            (self.agent("main", "paused", "held"), "settle: paused"),
+            (self.agent("main", "needs-input", "asks"), "settle: needs you"),
+            (self.agent("main", "idle", "kept", pinned=1700000000), "settle: pinned"),
+            # Work still out whatever the state says (review 1).
+            (self.agent("main", "done", "fleet", workflow=1), "settle: still working"),
+            (self.agent("main", "done", "driving", cua=1), "settle: still working"),
+            (self.agent("main", "idle", "starting", pending=1), "settle: still working"),
+            (self.agent("main", "done", "pausing", paused=1700000000), "settle: paused"),
+            (self.M1, "settle: home"),
+            (shell, "settle: not an agent tab"),
+        ]
+        split = self.agent("main", "idle", "split")
+        self.t("split-window", "-d", "-t", split)
+        cases.append((split, "settle: split tab · close it the usual way"))
+        for wid, why in cases:
+            with self.subTest(why=why, wid=wid):
+                n = len(self.toasts())
+                r = self.run_settle("settle", "--client", self.client, "--window", wid)
+                self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+                self.assertTrue(self.alive(wid))
+                self.assertEqual(self.toasts()[n:], [why])
+        self.assertEqual(self.history(), [])
+
+    # -- the live family (review 2) ---------------------------------------
+    def kid(self, parent, state, title, **opts):
+        return self.agent("main", state, title, child=parent, **opts)
+
+    def settle(self, wid):
+        r = self.run_settle("settle", "--client", self.client, "--window", wid)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_busy_subagents_refuse_from_the_live_family_not_the_derived_counts(self):
+        cases = []
+        # No @agent_kids* at all, a running child.
+        p = self.agent("main", "idle", "p-missing")
+        cases.append((p, [self.kid(p, "running", "c-run")]))
+        # Stale counts that say nothing is busy, a child that is.
+        p = self.agent("main", "done", "p-stale", kids="1 0", kids_sub="1 0")
+        cases.append((p, [self.kid(p, "needs-input", "c-ask")]))
+        # A running GRANDchild under an idle child.
+        p = self.agent("main", "idle", "p-grand")
+        c = self.kid(p, "idle", "c-idle")
+        cases.append((p, [c, self.kid(c, "running", "g-run")]))
+        # Children whose own state reads done, with work still out.
+        for flag in ("workflow", "cua", "paused"):
+            p = self.agent("main", "idle", f"p-{flag}")
+            cases.append((p, [self.kid(p, "done", f"c-{flag}", **{flag: 1})]))
+        p = self.agent("main", "idle", "p-paused-state")
+        cases.append((p, [self.kid(p, "paused", "c-paused")]))
+        # Linked by @agent_parent only (no @agent_child yet), as family_rows reads it.
+        p = self.agent("main", "idle", "p-parent-link")
+        cases.append((p, [self.agent("main", "running", "c-link", parent=p)]))
+        for parent, kids in cases:
+            with self.subTest(parent=parent):
+                n = len(self.toasts())
+                self.settle(parent)
+                self.assertEqual(self.toasts()[n:], ["settle: has running children"])
+                for w in [parent] + kids:
+                    self.assertTrue(self.alive(w), w)
+        self.assertEqual(self.history(), [])
+
+    def test_idle_subagents_go_with_it_even_when_the_counts_say_busy(self):
+        p = self.agent("main", "idle", "parent ok", kids="2 1", kids_sub="2 1")   # stale: says busy
+        kids = [self.kid(p, "done", "kid one"), self.kid(p, "idle", "kid two")]
+        other = self.agent("proj", "running", "another space's")                   # never in the family
+        self.settle(p)
+        for w in [p] + kids:
+            self.wait(lambda: self.alive(w), False, timeout=20)
+        self.assertTrue(self.alive(other))
+        hist = self.history()
+        self.assertEqual(sorted(e["label"] for e in hist), ["kid one", "kid two", "parent ok"])
+        self.assertEqual(len({e.get("group") for e in hist}), 1)                  # one ⌘Z group
+
+    # -- move first, then close (review 3) and the last look (review 4) ---
+    def stub(self, name, body):
+        p = Path(self.base, name)
+        p.write_text("#!/bin/sh\n" + body)
+        p.chmod(0o755)
+        return str(p)
+
+    def test_a_slow_close_never_pulls_the_client_back(self):
+        a = self.agent("main", "idle", "slow one")
+        ret = self.agent("main", "done", "returned", since=100)
+        elsewhere = self.agent("proj", "running", "where Mack went")
+        slow = self.stub("slow-closed-tabs", f'sleep 2\nexec bash "{CLOSED}" "$@"\n')
+        self.go(a)
+        env = {**self.env, **self.job_env, "TMUX": f"{self.path},0,0", "CLOSED_TABS_SH": slow}
+        p = subprocess.Popen(["bash", str(SETTLE), "settle", "--client", self.client, "--window", a],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            # It moved on BEFORE the close: on the returned tab, the settled one still open.
+            self.wait(lambda: self.on("#{window_id}"), ret, timeout=10)
+            self.assertTrue(self.alive(a))
+            self.go(elsewhere)                     # Mack moves on during the close
+            out, err = p.communicate(timeout=60)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        self.assertEqual((p.returncode, out), (0, ""), err)
+        self.assertFalse(self.alive(a))
+        self.assertEqual([e["label"] for e in self.history()], ["slow one"])
+        self.assertEqual(self.on(), f"proj:{elsewhere}")
+        self.assertIn("settled slow one · ⌘Z undoes", self.toasts())
+
+    def test_an_agent_that_turned_busy_before_the_close_is_not_closed(self):
+        a = self.agent("main", "idle", "took a message")
+        ret = self.agent("main", "done", "returned", since=100)
+        jump = HERE / "scripts" / "executable_agent-jump.sh"
+        # While the client moves on, a message lands: the agent runs again.
+        busy = self.stub("busy-jump", f'[ "$1" = jump ] && {TMUX} -L {self.sock} -f /dev/null '
+                                      f'set -w -t {a} @agent_state running\nexec bash "{jump}" "$@"\n')
+        self.go(a)
+        env = {**self.env, **self.job_env, "TMUX": f"{self.path},0,0", "AGENT_JUMP_SH": busy}
+        r = subprocess.run(["bash", str(SETTLE), "settle", "--client", self.client, "--window", a],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertTrue(self.alive(a))
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.on("#{window_id}"), ret)
+        self.assertEqual(self.toasts()[-1], "settle: still working · not closed")
+
+    def test_the_key_refuses_a_working_agent(self):
+        a = self.agent("main", "running", "still going")
+        self.go(a)
+        self.key("M-w", "-")
+        self.wait(lambda: "settle: still working" in self.toasts(), True, timeout=10)
+        self.assertTrue(self.alive(a))
+        self.assertEqual(self.on("#{window_id}"), a)
+        self.assertEqual(self.history(), [])
+
+    # -- next returned ----------------------------------------------------
+    def test_next_returned_order_and_the_none_case(self):
+        newer = self.agent("proj", "done", "newer", since=300)
+        older = self.agent("main", "done", "older", since=100)
+        self.agent("main", "failed", "red", since=10)            # its own key (⌥S)
+        self.agent("main", "needs-input", "yellow", since=20)    # likewise
+        self.agent("main", "done", "paused one", since=5, paused=1)
+        self.agent("main", "done", "fleet out", since=6, workflow=1)
+        self.agent("main", "idle", "seen", since=1)
+        self.assertEqual(self.run_settle("pick").stdout, f"{older}\tmain\n")
+        self.assertEqual(self.run_settle("pick", "--except", older).stdout, f"{newer}\tproj\n")
+        self.key("M-w", ".")
+        self.wait(self.on, f"main:{older}", timeout=10)
+        # From there (its own window skipped), the next one, in another space.
+        self.key("M-w", ".")
+        self.wait(self.on, f"proj:{newer}", timeout=10)
+        for w in (newer, older):
+            self.t("set", "-w", "-t", w, "@agent_state", "idle")
+        self.key("M-w", ".")
+        self.wait(lambda: "nothing returned" in self.toasts(), True, timeout=10)
+        self.assertEqual(self.on(), f"proj:{newer}")
+
+    # -- sidebar view -----------------------------------------------------
+    def view(self):
+        return self.t("show", "-gqv", "@sidebar_view")
+
+    def test_option_v_flips_the_view_and_option_shift_v_keeps_the_scope_cycle(self):
+        self.assertEqual(self.view(), "")
+        env = dict(self.env, **self.job_env, TMUX=f"{self.path},0,0")
+        get = lambda: subprocess.run(["bash", str(VIEW), "get"], env=env, capture_output=True,
+                                     text=True, timeout=20).stdout
+        self.assertEqual(get(), "spaces\n")
+        for want in ("inbox", "spaces", "inbox"):
+            self.key("M-v")
+            self.wait(self.view, want, timeout=10)
+            self.wait(lambda: self.toasts()[-1:], [f"sidebar: {want}"], timeout=10)
+        self.assertEqual(get(), "inbox\n")
+        r = subprocess.run(["bash", str(VIEW), "spaces", "--client", self.client], env=env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertEqual(self.view(), "spaces")
+        self.assertEqual(subprocess.run(["bash", str(VIEW), "sideways"], env=env, capture_output=True).returncode, 2)
+        # The scope is untouched by the view, and still cycles on ⌥⇧V.
+        self.assertEqual(self.t("show", "-gqv", "@strip_scope"), "")
+        for want in ("active", "all", "space"):
+            self.key("M-V")
+            self.wait(lambda: self.t("show", "-gqv", "@strip_scope"), want)
+        self.assertEqual(self.view(), "spaces")
+
+
+if __name__ == "__main__":
+    unittest.main()
