@@ -105,10 +105,28 @@ if [[ -n "$client" ]] && ((now - cact <= RECENT)); then
   [[ -n "${cw#*|}" ]] && target="${cw%%|*}"
 fi
 
+# Bring WezTerm forward the way hyper+` does: yabai jumps to the `terminal`
+# space (scripting addition, no swoosh) and focuses WezTerm's window there.
+# Not `open -b`: activating WezTerm across Spaces let Zen's ghost window
+# re-activate Zen and bounce Mack back to the space he shot from.
+front_term() {
+  "$HOME/code/various_scripts/yabai_workspace.sh" focus terminal >/dev/null 2>&1
+  local wz
+  wz="$(yabai -m query --windows --space terminal 2>/dev/null \
+        | jq -r '[.[] | select(.app | test("^(WezTerm|wezterm-gui)$"))] | .[0].id // empty')"
+  if [[ -n "$wz" ]]; then
+    yabai -m window --focus "$wz" >/dev/null 2>&1 || open -b "$TERM_BUNDLE"
+  else
+    open -b "$TERM_BUNDLE"
+  fi
+}
+
 if [[ -z "$target" ]]; then
   dargs=(--switch); [[ -n "$client" ]] && dargs+=(--client "$client")
   target="$("$SCRIPTS/desk-new.sh" "${dargs[@]}" 2>/dev/null)"
   [[ "$target" == @* ]] || { say error "couldn't open a desk tab (shot saved: $png)"; exit 1; }
+  front_term # now, so the new tab boots in front of him rather than after
+  fronted=1
   # Wait for the prompt box: the agent is born and its TUI footer has drawn
   # (not a dialog such as folder trust, whose "❯ Yes" would also match ❯).
   ready=0
@@ -124,6 +142,8 @@ if [[ -z "$target" ]]; then
   sleep 0.5
 else
   tmux switch-client -c "$client" -t "$target" 2>/dev/null
+  front_term
+  fronted=1
 fi
 
 pane="$(tmux display -p -t "$target" '#{pane_id}')"
@@ -132,5 +152,5 @@ paste "$png"
 sleep 0.4 # let Claude Code turn the path into [Image #N] before more text lands
 [[ -f "$txt" ]] && paste " (window text: $txt) "
 
-open -b "$TERM_BUNDLE" 2>/dev/null
+((${fronted:-0})) || front_term
 say ok "$app → $(tmux display -p -t "$target" '#{?@agent_key,#{@agent_key},#{window_name}}')"
