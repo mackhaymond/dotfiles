@@ -21,7 +21,7 @@ fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 /// Sessions as they run now (no resumes).
 fn sids(pairs: &[(&str, &str)]) -> Sessions {
-    Sessions { now: map(pairs), resumed: HashMap::new() }
+    Sessions { now: map(pairs), ..Default::default() }
 }
 
 /// A fake process table: dead pids, each pid's argv, its children.
@@ -139,9 +139,14 @@ fn a_resumed_claude_names_its_old_session() {
     let got = sessions(&s, &d, &procs);
     assert_eq!(got.now, map(&[("@1", "new-1")]));
     assert_eq!(got.resumed, HashMap::from([("@1".to_string(), vec!["old-1".to_string()])]));
-    // Resumed under the SAME id: nothing extra.
+    assert_eq!(got.resuming, HashSet::from(["@1".to_string()]));
+    // Resumed under the SAME id: nothing extra, but still a resume.
     let procs = Fake::default().with_argv(21, &["claude", "--resume", "new-1"]);
-    assert!(sessions(&s, &d, &procs).resumed.is_empty());
+    let got = sessions(&s, &d, &procs);
+    assert!(got.resumed.is_empty() && got.resuming.contains("@1"));
+    // Started fresh (no id after `-r`: the picker): no resume.
+    let procs = Fake::default().with_argv(21, &["claude", "-r"]);
+    assert!(sessions(&s, &d, &procs).resuming.is_empty());
 }
 
 /// Opencode: the `-s <id>` of the opencode process under one of its panes
@@ -271,7 +276,7 @@ fn procargs_parse() {
 fn a_pin_survives_a_resume_that_changes_the_id() {
     let mut st = Store { entries: vec![entry("old-1", 100, "A", "@1", 50)] };
     let s = snap(&[agent("@3", 3, "")], "B");
-    let ss = Sessions { now: map(&[("@3", "new-1")]), resumed: HashMap::from([("@3".to_string(), vec!["old-1".to_string()])]) };
+    let ss = Sessions { now: map(&[("@3", "new-1")]), resumed: HashMap::from([("@3".to_string(), vec!["old-1".to_string()])]), ..Default::default() };
     assert_eq!(reconcile(&mut st, &s, &ss, "B", 900), vec![Plan::Set("@3".into(), 100)]);
     assert_eq!(st.entries, vec![entry("new-1", 100, "B", "@3", 900)]);
     // Next sync, tmux shows the pin: one entry, under the new id.

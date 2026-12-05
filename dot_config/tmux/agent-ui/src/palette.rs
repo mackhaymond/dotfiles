@@ -1,6 +1,7 @@
 //! The agent colour language: the THIRD (now fourth) surface of one palette.
 //!
-//! [`HEX`] must stay byte-identical to `HEX` in `scripts/agent-roster.py`, the
+//! [`HEX`] must stay byte-identical to the `HEX` of the retired
+//! `scripts/agent-roster.py` (frozen in `table_is_the_pythons`), the
 //! `@catppuccin_window_*` formats in `tmux.conf.tmpl` and cua-notch
 //! `Sources/Constants.swift`; cua-notch `dev/check-invariants` section 65
 //! fails if they drift. Keep it as ONE literal table, one `("name", "#rrggbb")`
@@ -322,14 +323,5 @@ mod tests {
             assert!(contrast(rgb("overlay1"), bg) >= 3.0);
         }
         assert!(dist(rgb("h_abby"), rgb("red")) >= 60.0 && dist(rgb("h_abby"), rgb("h_claude")) >= 40.0);
-    }
-
-    #[test]
-    fn matches_the_installed_python_when_present() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/executable_agent-roster.py");
-        let Ok(text) = std::fs::read_to_string(src) else { return };
-        for (n, h) in HEX {
-            assert!(text.contains(&format!("\"{n}\": \"{h}\"")), "agent-roster.py lost {n} {h}");
-        }
     }
 }

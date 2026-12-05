@@ -2041,6 +2041,33 @@ in compact; OPEN's idle cards fold into one `○` row of caps; the shells go
 on one caps row. With no space headers, a quiet letter (an idle card's, a
 shell's, a fold's) is inked in its space's colour.
 
+**A restore lands old tabs as old (`src/stamps.rs`, 2026-12-05).** What
+reads as new goes by two window options that die with the server:
+`@agent_since` (OPEN's newest-return order, a card's age, the idle fold)
+and `@thread_at` (the idle fold, dormant spaces). A restore or a ⌘Z reopen
+brings the agent back in a new window, running the same session, with a
+fresh `@agent_since` from its SessionStart and no `@thread_at`. Before this,
+every restored tab read as just returned. Now the live sidebar keeps both per SESSION
+ID (found as the pins find it) in `~/.local/state/agent-ui/stamps.json`
+(`$AGENT_UI_STAMPS`; default server only, like `pins.json`). The file is
+written atomically and only when a stamp changes. Entries unseen for 30
+days are pruned, and it holds at most 1000. On every refresh the stored
+stamps are laid over the snapshot before the view is built:
+- `@thread_at` unset → the session's stored one.
+- An UNTOUCHED window (idle, no `@agent_turn_start`, no `@thread_at`)
+  whose stamp is newer than the stored one → the stored stamp, until the
+  window's own stamp changes or a turn starts.
+- No entry, but the agent was started to resume (claude `--resume <id>`,
+  grok `-r <id>`) and the file exists → no stamp: it sinks to the bottom of
+  OPEN, never on top as new.
+
+A window with no session id, or a sidebar running before the file's first
+write, behaves as before. NEEDS YOU is untouched: a restored tab comes back
+idle, so an unread reply from before the restore lands as seen. Only
+`since_t` / `thread_at` in the sidebar's own snapshot change; tmux's options
+stay as written. `@snooze_back` already survives a restore through
+`resurrect-save.sh`'s tab-state.txt.
+
 ### External subagents (`view.rs` `kids_split` / `kid_needs`, `layout.rs` "Kids")
 
 A parent agent's CHILD tabs (external subagents of any harness: claude,

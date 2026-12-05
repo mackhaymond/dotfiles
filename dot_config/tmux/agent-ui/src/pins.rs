@@ -425,6 +425,10 @@ pub struct Sessions {
     /// resumed claude may report a NEW id, after a compaction, say: an
     /// entry kept under the old one still finds its window).
     pub resumed: HashMap<String, Vec<String>>,
+    /// The windows whose agent was started to RESUME a session (any id, its
+    /// own included: claude `--resume <id>`, grok `-r <id>`): an old
+    /// conversation, never a fresh one ([`crate::stamps`]).
+    pub resuming: HashSet<String>,
 }
 
 /// Every window's agent session in `snap` (no fork):
@@ -472,8 +476,11 @@ pub fn sessions_with(snap: &Snapshot, dir: &Path, grok: Option<&GrokSources>, pr
         }
     }
     for (w, (_, sid, pid)) in best {
-        let olds: Vec<String> =
-            procs.argv(pid).map(|a| resumed_ids(&a, &CLAUDE_RESUME)).unwrap_or_default().into_iter().filter(|o| *o != sid).collect();
+        let ids = procs.argv(pid).map(|a| resumed_ids(&a, &CLAUDE_RESUME)).unwrap_or_default();
+        if !ids.is_empty() {
+            out.resuming.insert(w.clone());
+        }
+        let olds: Vec<String> = ids.into_iter().filter(|o| *o != sid).collect();
         if !olds.is_empty() {
             out.resumed.insert(w.clone(), olds);
         }
@@ -506,12 +513,17 @@ pub fn sessions_with(snap: &Snapshot, dir: &Path, grok: Option<&GrokSources>, pr
         for w in groks {
             out.now.remove(&w.id);
             out.resumed.remove(&w.id);
+            out.resuming.remove(&w.id);
             let found =
                 w.pane_list.iter().filter(|p| !p.dash).filter_map(|p| p.pid).find_map(|pid| grok_proc(procs, pid, &has_record));
             let mut sid = None;
             if let Some((pid, argv)) = found {
                 sid = active.get(&pid).cloned().or_else(|| resumed_ids(&argv, &GROK_SESSION).into_iter().next());
-                let olds: Vec<String> = resumed_ids(&argv, &GROK_RESUME).into_iter().filter(|o| Some(o) != sid.as_ref()).collect();
+                let ids = resumed_ids(&argv, &GROK_RESUME);
+                if !ids.is_empty() {
+                    out.resuming.insert(w.id.clone());
+                }
+                let olds: Vec<String> = ids.into_iter().filter(|o| Some(o) != sid.as_ref()).collect();
                 if !olds.is_empty() {
                     out.resumed.insert(w.id.clone(), olds);
                 }

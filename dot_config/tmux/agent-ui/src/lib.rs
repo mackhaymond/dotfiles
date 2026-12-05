@@ -107,6 +107,7 @@ pub mod progress;
 pub mod review;
 pub mod sessions;
 pub mod sidebar;
+pub mod stamps;
 pub mod stashed;
 pub mod text;
 pub mod tmux;

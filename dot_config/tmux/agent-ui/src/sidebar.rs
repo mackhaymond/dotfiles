@@ -117,7 +117,7 @@ pub(crate) mod term;
 
 pub use layout::{layout, Frame, Opts, Row, Seg, Target};
 
-use crate::actions::{scripts_dir, sh_quote, watcher_age, Actions};
+use crate::actions::{sh_quote, watcher_age, Actions};
 use crate::menu::letters::{self, KeyMemo, Write as KeyWrite};
 use crate::proc;
 use crate::text;
@@ -283,6 +283,9 @@ fn once(tmux: Tmux, args: &[String], (w, h): (u16, u16)) -> ExitCode {
     let kids_open: Vec<String> =
         arg_after(args, "--kids-open").map(|s| s.split(',').map(str::trim).filter(|w| !w.is_empty()).map(String::from).collect()).unwrap_or_default();
     hide_homes(&mut core.snapshot);
+    // The stamps kept across a restore, read only ([`crate::stamps`]).
+    crate::stamps::apply_once(crate::stamps::store_for(&core.tmux).as_deref(), &mut core.snapshot, text::now(),
+        &crate::pins::LiveProcs);
     // Letters as the live sidebar would assign them; `--once` never writes.
     let (mut view, _) = build_view(&mut core, client.as_deref(), None);
     activity::Activity::home().apply(&mut view);
@@ -383,43 +386,25 @@ pub fn popup_width(client_cols: Option<u16>) -> String {
 }
 
 /// `… more` / `+K` / the idle fold: the agents menu (prefix q's) as a popup on the sidebar's
-/// client (Strip.open_menu → `roster_popup_argv`). This binary's `menu` when
-/// its path is known (pointed at the same server; `-B`, since it draws its
-/// own border and title), else the Python popup with tmux's ` agents ` title.
-/// `width` is [`popup_width`]'s.
-pub fn menu_command(tmux: &Tmux, client: &str, exe: Option<&std::path::Path>, tab: Option<&str>, width: &str) -> Command {
+/// client (Strip.open_menu → `roster_popup_argv`): this binary's `menu`
+/// (`exe`, pointed at the same server; `-B`, since it draws its own border
+/// and title). `width` is [`popup_width`]'s.
+pub fn menu_command(tmux: &Tmux, client: &str, exe: &std::path::Path, tab: Option<&str>, width: &str) -> Command {
     let mut c = tmux.command();
     // -x: centred on the whole WezTerm row, this sidebar's columns included
     // (tmux.conf.tmpl's @popup_x, as prefix q's binding).
     c.args(["display-popup", "-c", client, "-E", "-w", width, "-h", "75%", "-x", status::POPUP_X]);
-    match exe {
-        Some(exe) => {
-            // The Rust menu draws its own rounded border and title: no popup border.
-            c.arg("-B").arg(exe);
-            match &tmux.socket {
-                Some(Socket::Name(s) | Socket::Path(s)) => {
-                    c.args(["--socket", s]);
-                }
-                None => {}
-            }
-            c.args(["menu", "--client", client]);
-            if let Some(t) = tab {
-                c.args(["--tab", t]);
-            }
+    // The Rust menu draws its own rounded border and title: no popup border.
+    c.arg("-B").arg(exe);
+    match &tmux.socket {
+        Some(Socket::Name(s) | Socket::Path(s)) => {
+            c.args(["--socket", s]);
         }
-        None => {
-            let py = ["/opt/homebrew", "/usr/local"]
-                .iter()
-                .map(|p| format!("{p}/bin/python3"))
-                .find(|p| std::path::Path::new(p).exists())
-                .unwrap_or_else(|| "/opt/homebrew/bin/python3".into());
-            let script = format!(
-                "[ -x {py} ] && exec {py} -I -S \"$0\" --client \"$1\"; exec /usr/bin/python3 -S \"$0\" --client \"$1\"",
-                py = sh_quote(&py)
-            );
-            c.args(["-T", " agents ", "/bin/dash", "-c", &script]);
-            c.arg(scripts_dir().join("agent-roster.py")).arg(client);
-        }
+        None => {}
+    }
+    c.args(["menu", "--client", client]);
+    if let Some(t) = tab {
+        c.args(["--tab", t]);
     }
     c
 }
@@ -747,6 +732,10 @@ struct App {
     /// The pins' state file kept in step with the windows ([`crate::pins`]);
     /// None: not this sidebar's job (`--once`, tests, another server).
     pins: Option<crate::pins::Sync>,
+    /// The stamps kept across a restore, by session id ([`crate::stamps`]):
+    /// recorded and laid over every snapshot before the view is built.
+    /// None: not this sidebar's job (tests, another server).
+    stamps: Option<crate::stamps::Sync>,
     /// The `@pin_key` writes in flight.
     pin_keys: crate::pins::KeyMemo,
     /// The spaces Mack keeps open by hand ([`fold`]): re-read when the file
@@ -848,6 +837,7 @@ impl App {
             toast_ran: None,
             // (Turned on by `live` only, with the registry: never in tests.)
             pins: None,
+            stamps: None,
             pin_keys: crate::pins::KeyMemo::default(),
             open,
             kids_open: Vec::new(),
@@ -1104,6 +1094,11 @@ impl App {
         }
         self.check_pause();
         hide_homes(&mut self.core.snapshot);
+        // What is new for Mack, kept across a restore: recorded from the raw
+        // stamps, then laid over them (the file written only on a change).
+        if let Some(st) = self.stamps.as_mut() {
+            st.tick(&mut self.core.snapshot, text::now(), &crate::pins::LiveProcs);
+        }
         let keys = if self.persist { Some(&mut self.keys) } else { None };
         let (mut view, writes) = build_view(&mut self.core, self.link.client.as_deref(), keys);
         // The working agents' live activity, from their transcripts (cached;
@@ -1581,16 +1576,21 @@ impl App {
             Target::Pending(win) => self.actions.open_pending(snap, &client, &win).map(|_| false),
             Target::Next => self.actions.next(&client).map(|_| true),
             Target::Back => self.actions.back(&client).map(|_| true),
-            Target::Menu(tab) => {
-                let cmd = menu_command(&self.core.tmux, &client, self.exe.as_deref(), tab, &popup_width(self.client_cols(&client)));
-                match proc::spawn_detached(cmd) {
-                    Ok(child) => {
-                        self.children.push(child);
-                        Ok(false)
+            // The menu is this binary's (the Python popup it fell back to is
+            // gone): none without its path.
+            Target::Menu(tab) => match self.exe.clone() {
+                Some(exe) => {
+                    let cmd = menu_command(&self.core.tmux, &client, &exe, tab, &popup_width(self.client_cols(&client)));
+                    match proc::spawn_detached(cmd) {
+                        Ok(child) => {
+                            self.children.push(child);
+                            Ok(false)
+                        }
+                        Err(e) => Err(format!("menu failed: {e}")),
                     }
-                    Err(e) => Err(format!("menu failed: {e}")),
                 }
-            }
+                None => Err("menu: no agent-ui binary".into()),
+            },
             // PARKED's `⌃S ? keys` hint: the keybind help, exactly prefix
             // ?'s popup ([`crate::keys::popup_command`]: its size and place,
             // this binary's `keys --client <client>`), on this client.
@@ -1927,6 +1927,7 @@ fn live(tmux: Tmux, args: &[String]) -> io::Result<()> {
     app.insight_notices = Notices::register(&[notice::insight_name()]);
     app.persist = true;
     app.pins = crate::pins::Sync::for_tmux(&tmux);
+    app.stamps = crate::stamps::Sync::for_tmux(&tmux);
     let sig = term::Signals::install()?;
     // In the registry (status line hidden) from here until every exit path
     // drops the guard: a normal return, the never-alone exit, SIGHUP/SIGTERM
@@ -1968,19 +1969,13 @@ mod tests {
     fn menu_popup_argv() {
         let t = Tmux::with_socket(Some(Socket::Name("priv".into())));
         assert_eq!((popup_width(Some(272)), popup_width(Some(80)), popup_width(None)), ("100".into(), "80".into(), "75%".into()));
-        let c = menu_command(&t, "/dev/ttys999", Some(std::path::Path::new("/x/agent-ui")), Some("parked"), "100");
+        let c = menu_command(&t, "/dev/ttys999", std::path::Path::new("/x/agent-ui"), Some("parked"), "100");
         assert_eq!(
             args(&c),
             ["-u", "-L", "priv", "display-popup", "-c", "/dev/ttys999", "-E", "-w", "100", "-h", "75%", "-x",
                 "#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}", "-B",
                 "/x/agent-ui", "--socket", "priv", "menu", "--client", "/dev/ttys999", "--tab", "parked"]
         );
-        // No binary path: the Python popup (prefix q's line, with its title).
-        let c = menu_command(&Tmux::default(), "/dev/ttys999", None, None, "75%");
-        let a = args(&c);
-        assert_eq!(&a[a.len() - 7..a.len() - 3], ["-T", " agents ", "/bin/dash", "-c"]);
-        assert!(!a.contains(&"-B".to_string()));
-        assert!(a[a.len() - 2].ends_with("agent-roster.py") && a[a.len() - 1] == "/dev/ttys999");
     }
 
     /// PARKED's keys hint opens the keybind help exactly as prefix ? does
