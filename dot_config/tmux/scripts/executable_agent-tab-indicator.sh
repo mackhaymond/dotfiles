@@ -24,7 +24,10 @@
 #                   project = basename of the agent's cwd, title = the
 #                   conversation title condensed to its 2-4 identifying
 #                   words by a cached background copilot/haiku call
-#                   (interim: the raw title until the condensation lands)
+#                   (interim: the raw title until the condensation lands).
+#                   A DESK tab (cwd ~/desk or below) has no project: its
+#                   label is the bare title, and "new" until it has one
+#                   (project_name, is_desk_cwd)
 #   @agent_summary_cond  1 while @agent_summary holds a condensed label, unset
 #                   while it holds raw stand-in text — see compose_summary
 #   @agent_summary_key  the condense key the label should come from; a
@@ -1943,17 +1946,42 @@ valid_short() {
     return 0
 }
 
+agent_cwd() {
+    # The hook payload's cwd, falling back to the agent pane's current path,
+    # into AGENT_CWD: a variable, not stdout, so a caller pays no subshell of
+    # its own (this runs on every compose).
+    local payload="$1"
+    AGENT_CWD=""
+    if [ -n "$JQ" ] && [ -n "$payload" ]; then
+        AGENT_CWD=$("$JQ" -r '.cwd // empty' <<<"$payload" 2>/dev/null || true)
+    fi
+    if [ -z "$AGENT_CWD" ] && [ -n "${pane:-}" ]; then
+        AGENT_CWD=$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null || true)
+    fi
+}
+
+is_desk_cwd() {
+    # A DESK tab (desk-new.sh, ⌥W /): cwd ~/desk or a folder under it. The
+    # same test as agent-birth.conf's placeholder; keep the two in step.
+    case "$1" in
+        "$HOME/desk"|"$HOME/desk/"*) return 0 ;;
+    esac
+    return 1
+}
+
 project_name() {
     # Basename of the hook payload's cwd (HOME → "~"), falling back to the
-    # agent pane's current path.
-    local payload="$1" cwd=""
-    if [ -n "$JQ" ] && [ -n "$payload" ]; then
-        cwd=$("$JQ" -r '.cwd // empty' <<<"$payload" 2>/dev/null || true)
-    fi
-    if [ -z "$cwd" ] && [ -n "${pane:-}" ]; then
-        cwd=$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null || true)
-    fi
+    # agent pane's current path. Empty for a desk tab: its label is the
+    # bare title, no "desk/" (and no "~/") in front.
+    agent_cwd "$1"
+    project_of_cwd "$AGENT_CWD"
+}
+
+project_of_cwd() {
+    # project_name for a cwd already resolved (SessionStart resolves it once).
+    local cwd="$1"
     [ -n "$cwd" ] || return 0
+    is_desk_cwd "$cwd" && return 0
     if [ "$cwd" = "$HOME" ]; then
         printf '~'
     else
@@ -3622,10 +3650,16 @@ case "$mode" in
             # keeps whatever title it had: that's still the right conversation.
             case "$src" in
                 clear|startup)
-                    proj=$(project_name "$payload")
                     # "-": no condense owns this label, so no worker still out
-                    # for the previous conversation may paint over it.
-                    set_summary "$win" "${proj:+$proj/}New Session" 0 -
+                    # for the previous conversation may paint over it. A desk
+                    # tab reads "new" (agent-birth.conf's placeholder too).
+                    agent_cwd "$payload"
+                    if is_desk_cwd "$AGENT_CWD"; then
+                        set_summary "$win" "new" 0 -
+                    else
+                        proj=$(project_of_cwd "$AGENT_CWD")
+                        set_summary "$win" "${proj:+$proj/}New Session" 0 -
+                    fi
                     ;;
             esac
         fi

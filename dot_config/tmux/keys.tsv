@@ -31,6 +31,7 @@ Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
+Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
 Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 letters
@@ -134,4 +135,4 @@ Panes & more	⌘Q	Quit WezTerm: press it 5× quickly			WezTerm
 Panes & more	⌘N	Off: no new WezTerm window			WezTerm
 Panes & more	⌘M	Minimize, but never a pinned window			pinned apps and browsers (Karabiner)
 Panes & more	⌘H	Off: these apps never hide			pinned apps and browsers (Karabiner)
-Panes & more	⌘W	Close, but never a pinned app's last window on its home			Todoist, Granola, Spark, Notion Calendar, Messages, Claude, ChatGPT (Karabiner)
+Panes & more	⌘W	Close, but never a pinned app's last home window			Todoist, Granola, Spark, Notion Calendar, Messages, Claude, ChatGPT (Karabiner)

@@ -31,6 +31,40 @@
 #                                           agent ID, born the agent's way;
 #                                           prints the new window id (space.sh
 #                                           new-tab calls this for SPACE_LAUNCH)
+#   agent-launch.sh start [--switch] [--client CLIENT] [--prompt-file F]
+#                         [--agent ID] SPACE DIR
+#                                           THE DETACHED LAUNCH PATH (desk-new.sh,
+#                                           later `route`): agent ID (default
+#                                           claude) in a new tab at the END of
+#                                           space SPACE (a name or $id; never a
+#                                           hidden session), cwd DIR, in the
+#                                           BACKGROUND: new-window -d, so no
+#                                           client and not even SPACE's current
+#                                           window moves. --switch: then switch
+#                                           CLIENT (default: tmux's current
+#                                           client) to it. Prints the new window
+#                                           id. Exit 0 ok, 1 failed (said on
+#                                           stderr), 2 usage. Works outside
+#                                           tmux too (the notch): then the
+#                                           default server.
+#
+# START'S PROMPT is handed over by FILE, never on a tmux or shell command line
+# and never pasted: F is copied (0600) to PROMPT_DIR (the caller may delete F
+# as soon as start returns; copies older than 30 days are pruned), and the
+# tab's ZSH_AUTOSTART is `claude -- "$(<'COPY')"`: zsh reads the text when the
+# tab starts, so it is the session's first prompt (Mack's own words, a user
+# turn, its title), carried only in the agent's argv. An empty or blank F: no
+# prompt. An agent whose prompt column (AGENT_ARGS) is - is refused a prompt.
+# Its BIRTH: new-window -d does not make the new window the command list's
+# target (checked on 3.7c: a bare `set -w` after it lands on the session's
+# current window), so #{@agent_birth} is re-targeted: each `set -w`/`set -wF`
+# in it gets `-t '@WID'`, the window id call 1's new-window printed, and a
+# second tmux call runs it (`source-file` of a temp file: no run-shell -C, whose
+# format pass would expand the birth's formats against the wrong window). Two
+# calls, not one: `-t '$SID:{end}'` in the same list looked atomic, but
+# source-file WAITs, so another client's new-window at the end of the space
+# could slip in and take the birth (review, 2026-12-04); a window id can't be
+# raced. Between the two calls the tab is a plain shell for a few ms.
 #
 # THE TABLE. One row per agent: id, its ⌘E letter (fixed, so muscle memory
 # holds; a free letter is a new row), the command ZSH_AUTOSTART runs (.zshrc
@@ -307,7 +341,120 @@ cmd_open() {
   open_window "$target" "$dir"
 }
 
-[[ -n "${TMUX:-}${LAUNCH_TMUX_BIN:-}" ]] || [[ "${1:-}" == list || "${1:-}" == table ]] || {
+# ── start: the detached launch path ────────────────────────────────────────
+PROMPT_DIR="${LAUNCH_PROMPT_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-launch/prompts}"
+
+# sq WORD: WORD single-quoted for a shell (or tmux) command line.
+sq() { local s="${1//\'/\'\\\'\'}"; printf "'%s'" "$s"; }
+
+start_err() { echo "agent-launch: start: $*" >&2; }
+
+# keep_prompt FILE: a private copy of FILE in PROMPT_DIR; its path on stdout.
+keep_prompt() {
+  local dst
+  (umask 077 && mkdir -p "$PROMPT_DIR") || return 1
+  find "$PROMPT_DIR" -type f -mtime +30 -delete 2>/dev/null
+  dst="$(umask 077 && mktemp "$PROMPT_DIR/$(date +%Y%m%d-%H%M%S)-XXXXXX")" || return 1
+  cat -- "$1" >"$dst" || { rm -f -- "$dst"; return 1; }
+  printf '%s' "$dst"
+}
+
+# prompt_auto PATH: the ZSH_AUTOSTART line that starts R_* with the text of
+# PATH as its first prompt (AGENT_ARGS's prompt column). Fails for an agent
+# that takes none.
+prompt_auto() {
+  local pf mf arg
+  read -r pf mf <<<"$(args_of "$R_ID")"
+  arg="\"\$(<$(sq "$1"))\""
+  case "$pf" in
+    -) return 1 ;;
+    --) printf '%s -- %s' "$R_CMD" "$arg" ;;
+    pos) printf '%s %s' "$R_CMD" "$arg" ;;
+    *) printf '%s %s %s' "$R_CMD" "$pf" "$arg" ;;
+  esac
+}
+
+cmd_start() {
+  local switch=0 client="" pfile="" agent=claude
+  while (($#)); do
+    case "$1" in
+      --switch) switch=1; shift ;;
+      --detached) shift ;;   # the default; router.md's spelling
+      --client|--prompt-file|--agent)
+        (($# >= 2)) || { start_err "$1 needs a value"; return 2; }
+        case "$1" in
+          --client) client="$2" ;;
+          --prompt-file) pfile="$2" ;;
+          --agent) agent="$2" ;;
+        esac
+        shift 2 ;;
+      --) shift; break ;;
+      -*) start_err "unknown option $1"; return 2 ;;
+      *) break ;;
+    esac
+  done
+  (($# == 2)) && [[ -n "$1" && -n "$2" ]] || { start_err "usage: start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR"; return 2; }
+  local space="$1" dir="$2"
+  row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
+  # A hookless agent is not born an agent (the table's notes): not this path.
+  [[ "$R_KIND" != - ]] || { start_err "$agent has no hooks"; return 1; }
+  installed "$R_CMD" || { start_err "$agent not installed"; return 1; }
+  # Absolute, not symlink-resolved: the title rule compares it with $HOME/desk.
+  dir="$(cd -- "$dir" 2>/dev/null && pwd)" || { start_err "not a directory: $2"; return 1; }
+
+  local q="$space" sid hid name
+  [[ "$q" == \$* ]] || q="=$q"
+  IFS="$US" read -r sid hid name <<<"$(t display-message -p -t "$q:" "#{session_id}${US}#{?#{||:#{==:#{@space_hidden},1},#{m:* #{session_name} *, #{@space_hidden_sessions} }},1,0}${US}#{session_name}" 2>/dev/null)"
+  [[ "$sid" == \$* ]] || { start_err "no space '$space'"; return 1; }
+  [[ "$hid" != 1 ]] || { start_err "'$name' is not a space (hidden session)"; return 1; }
+
+  local auto="$R_CMD" kept
+  if [[ -n "$pfile" ]]; then
+    [[ -f "$pfile" && -r "$pfile" ]] || { start_err "cannot read prompt file: $pfile"; return 1; }
+    # grep: 0 some text, 1 blank (no prompt), anything else an error (never
+    # read as "blank": that would drop the prompt silently).
+    grep -q '[^[:space:]]' -- "$pfile" 2>/dev/null
+    case $? in
+      0)
+        kept="$(keep_prompt "$pfile")" || { start_err "cannot keep the prompt in $PROMPT_DIR"; return 1; }
+        auto="$(prompt_auto "$kept")" || { rm -f -- "$kept"; start_err "$agent takes no launch prompt"; return 1; }
+        ;;
+      1) ;;
+      *) start_err "cannot read prompt file: $pfile"; return 1 ;;
+    esac
+  fi
+
+  # Call 1: the tab. Call 2 (below): its birth, aimed at its window ID.
+  local birth bf wid
+  birth="$(t show -gqv @agent_birth 2>/dev/null)"
+  wid="$(t new-window -d -a -t "$sid:{end}" -c "$dir" -e "ZSH_AUTOSTART=$auto" -P -F '#{window_id}' 2>/dev/null)"
+  wid="${wid%%$'\n'*}"
+  [[ "$wid" == @* ]] || { start_err "could not open a tab in '$name'"; return 1; }
+  if [[ -n "$birth" || "$R_HARNESS" != - ]]; then
+    local tgt="'$wid'" berr
+    if bf="$(mktemp "${TMPDIR:-/tmp}/agent-launch-birth.XXXXXX")"; then
+      {
+        if [[ -n "$birth" ]]; then
+          birth="${birth//set -wF /set -wF -t $tgt }"
+          birth="${birth//set -w /set -w -t $tgt }"
+          printf '%s %s\n' "$birth" "$R_KIND"
+        fi
+        [[ "$R_HARNESS" == - ]] || printf 'set-option -w -t %s @agent_harness %s\n' "$tgt" "$R_HARNESS"
+      } >"$bf"
+      berr="$(t source-file "$bf" 2>&1)" || start_err "opened $wid, but its birth failed: ${berr:-?}"
+      rm -f -- "$bf"
+    else
+      start_err "opened $wid, but no temp file for its birth"
+    fi
+  fi
+  if ((switch)); then
+    t switch-client ${client:+-c "$client"} -t "$sid:$wid" 2>/dev/null || start_err "opened $wid, but could not switch ${client:-the client} to it"
+    focus
+  fi
+  printf '%s\n' "$wid"
+}
+
+[[ -n "${TMUX:-}${LAUNCH_TMUX_BIN:-}" ]] || [[ "${1:-}" == list || "${1:-}" == table || "${1:-}" == start ]] || {
   echo "agent-launch: not inside tmux" >&2
   exit 1
 }
@@ -321,8 +468,9 @@ case "${1:-}" in
   go) shift; cmd_go "$@"; exit 0 ;;
   pick) shift; cmd_pick "$@"; exit 0 ;;
   open) shift; cmd_open "$@" ;;
+  start) shift; cmd_start "$@" ;;
   *)
-    echo "usage: agent-launch.sh refresh | list | table | go LETTER CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR" >&2
+    echo "usage: agent-launch.sh refresh | list | table | go LETTER CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR" >&2
     exit 2
     ;;
 esac

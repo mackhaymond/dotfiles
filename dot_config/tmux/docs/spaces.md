@@ -565,6 +565,7 @@ a key table, so the sidebar re-reads `#{client_key_table}` after the next key.
 | ⌥W *letter* | M-w, then key table `jump` | the agent OR non-home shell whose window option `@agent_key` is that letter (one pool), in any space (`switch-client -t '$S:@W'`, one step); hidden sessions never, a home never (even with a stale `@agent_key`: homes are reached by ⌘N). A miss says "jump: nothing on x". Escape, or any other key (`Any`), cancels and is swallowed. Entering and leaving post `com.mackhaymond.tmux.focus` so the sidebar can show "jump mode" (`#{client_key_table}` = `jump`). The sidebar assigns the letters; this only reads them. No fork: an `S:`/`W:` loop, `#{s/ .*//:}` keeps the first match, the letter rides in the global `@space_jump_key` |
 | ⌥W ; *letter* | M-w, then `;` (key table `jump` binds `';'` to `switch-client -T jump2`), then key table `jump2` a-z / A-Z | an OVERFLOW key: past the 26 single letters the sidebar hands out `;a ;s ;d …` (`@agent_key` holds the two characters `;a`). jump2's a-z set `@space_jump_key` to `;` + the letter and run the same `@space_jump_go`; its A-Z the same `@space_diff_go` (that agent's diff). Escape, Enter, Space and C-c cancel and are swallowed (the STASH_ROOT_KEYS rule holds for jump2 too); a key jump2 does not bind falls back to root. The sidebar shows `jump2` as jump mode (` ⌥W ; jump `). The key is quoted in the config (`';'`): a bare `\;` is a command separator |
 | ⌥W *digit* | M-w, then key table `jump` 1-9 | the Nth PINNED agent (the agent sidebar's PINNED section, pin order; docs/agent-roster.md "Pinned agents"), in any space: the window whose `@pin_key` is N AND that is still a pinned agent (`@agent_pinned` and a non-empty `@agent_state`), never a home, hidden sessions (the stash among them) skipped (`switch-client -t '$S:@W'`, one step). The sidebar and every pin toggle keep the pins numbered 1..N with no gap; this only reads them. Fork-free on a hit, the letters' way (the digit rides in the global `@space_pin_n`, `@space_pin_hit`'s `S:`/`W:` loop, first match), posting the focus notice like them. A miss runs `agent-ui pin renumber` (a gap no sidebar was open to repair is gone for the next press) and says "no pin N" (`@space_pin_miss`) |
+| ⌥W / | M-w, then key table `jump` `/` | a new DESK tab: Claude at the end of `main`, cwd `~/desk`, and the client switched to it (`@desk_sh --switch --client <client>`, its output dropped; a failure is said through notify.sh). See "Desk tabs" below |
 | ⌥W ⇧*letter* | M-w, then key table `jump` A-Z | that AGENT's uncommitted diff in a popup, and you stay where you are: `agent-ui diff <@W> --client <tty>` (docs/agent-roster.md "Agent insight": only the files its own transcript says it edited, still dirty, since agents share checkouts; delta through less, ` d · title · +A −R · Nf ` in the border, Esc / q close; nothing dirty → "d: no uncommitted changes", no popup). The window is found the lowercase way (the letter, lowercased, in `@space_jump_key`; `@space_diff_hit`'s `S:`/`W:` loop, first match, fork-free) but must have an `@agent_state` (a shell has no transcript), never a home, hidden sessions skipped. A hit forks once, `run-shell -b` (`@space_diff`; no binary: "diff: agent-ui is not installed"); a miss says "diff: no agent on x" (`@space_diff_go`). prefix q's agent menu does the same with Space d on a row (its Space strip: y allow / n deny on a permission prompt, p pin, s park, x close, d diff, v preview) |
 | — | prefix Q | close this space: a y/n menu box in the middle of the window ("close space bai: 2 agents, 1 shell?"; Cancel is first, so only y closes; not `confirm-before`, which draws on the status line), then `space.sh close`: it is marked `@space_closing` (no sync re-registers it or rebuilds its home meanwhile) and unregistered, clients on it move to main (detach-on-destroy would close them), every pane goes through `closed-tabs.sh close` (snapshot + agent session id, so CMD+Z can bring each back; `@space_closer` overrides, `none` skips), the session is killed and unregistered. Never main, never a hidden session |
 | CMD+W, CMD+SHIFT+W | prefix x, C-l | as tmux.conf, except on home (refuse), and a close that leaves the space with only its home lands you there and asks "close space NAME?" (prefix Q's box; never for main; "Closing the last tab asks to close the space" above) |
@@ -696,6 +697,38 @@ All four go when the window is adopted into its space (it is then an ordinary
 agent of that space). The reservation itself is the registry row
 `pending:@W<TAB>~<TAB>colour`. A click on such a row should run
 `space.sh pending-open @W <client tty>` (the popup).
+
+## Desk tabs: one-off asks
+
+A **desk tab** is an ordinary Claude tab in `main` whose cwd is `~/desk` (or
+a folder under it). Nothing marks it: the cwd is the kind, so restore, park,
+⌘Z and agent-refresh keep it a desk tab for free. It is where Mack's one-off,
+mostly non-coding asks live instead of a stray Claude in `~`.
+
+- **⌥W /** (key table `jump`, from any space): `desk-new.sh --switch --client
+  <client>` opens one at the END of `main`, cwd `~/desk` (made if missing),
+  and switches the client to it; he types into Claude's own prompt box.
+- `~/desk/CLAUDE.md` (chezmoi `desk/`) tells the tab what it is: keepers go in
+  `~/desk/YYYY-MM-DD-<slug>/` (made on first write) and the final reply names
+  the path; email is the spark CLI; desk has its own project memory, not the
+  home folder's.
+- **Title:** no project in front (not `desk/`, not `~/`), and `new` until the
+  first prompt titles it, never "New Session" (agent-birth.conf's placeholder
+  and agent-tab-indicator.sh's `project_name` / `is_desk_cwd`, one test in
+  both).
+- **The detached launch path** under it, also the router's:
+  `agent-launch.sh start [--switch] [--client C] [--prompt-file F] [--agent
+  ID] SPACE DIR`. It opens the tab with `new-window -d` (nothing moves: no
+  client, not even SPACE's current window) unless `--switch`, and prints the
+  window id. A prompt comes only by FILE: start copies it (0600) to
+  `~/.local/state/agent-launch/prompts/` and the tab's `ZSH_AUTOSTART` is
+  `claude -- "$(<'COPY')"`, so the text is the session's first (user) prompt
+  without ever being on a tmux or shell command line or pasted.
+  `desk-new.sh --prompt-file F` (no `--switch`) is a background desk ask.
+  Since `new-window -d` does not make the new window the command list's
+  target, start re-targets `@agent_birth`'s `set -w` commands at the new
+  window's id and runs them in a second tmux call (`source-file`); a
+  `{end}` target in the same list could be taken by a concurrent launch.
 
 ## Creating a project
 
