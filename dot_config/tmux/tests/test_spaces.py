@@ -2768,7 +2768,14 @@ class Create(Server):
         self.wait(lambda: self.wopt(wid, "@pending_space"), "3")
         self.t("set", "-w", "-t", wid, "@agent_state", "needs-input")
         jump = HERE / "scripts" / "executable_agent-jump.sh"
-        run = lambda *a: subprocess.run(["bash", str(jump), *a], env=dict(self.script_env(), HOME=self.home),
+        # agent-jump asks agent-status, which it finds under $HOME: this HOME is
+        # the test's own, so name the real binary.
+        import test_agent_tab_publish as tab_publish
+        if not tab_publish.HAVE_AS:
+            self.skipTest("a built agent-status is required (%s)" % tab_publish.AGENT_STATUS)
+        run = lambda *a: subprocess.run(["bash", str(jump), *a],
+                                        env=dict(self.script_env(), HOME=self.home,
+                                                 AGENT_STATUS_BIN=str(tab_publish.AGENT_STATUS)),
                                         capture_output=True, text=True, timeout=20)
         self.assertIn(wid, run("list").stdout)                                         # still in NEEDS YOU
         self.assertEqual(run("next", self.client).returncode, 0)
