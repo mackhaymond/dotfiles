@@ -455,6 +455,11 @@ const PARK_WATCH: f64 = 15.0;
 /// the armed chip is new under the pointer, so a double click on the quiet
 /// one never voids), and a lifted rate-limited card's resume chip (it
 /// messages an agent).
+///
+/// The ROWS themselves ([`navigates`]: a jump to an agent, a shell or a
+/// space, and a right or middle press's park or pin through
+/// [`App::card_at`]) are guarded the same way, per cell too, by what a
+/// press there would act on ([`nav_at`], [`App::moved`], [`App::moved_here`]).
 fn guarded(t: &Target) -> bool {
     matches!(t, Target::Answer { .. } | Target::Diff(_) | Target::Resume | Target::Held { .. } | Target::Void
         | Target::VoidArmed | Target::LimitResume(_))
@@ -476,6 +481,121 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
     v
 }
 
+/// A click target that takes the client somewhere (or, through
+/// [`App::card_at`], parks or pins a card): an agent row or NEEDS YOU card
+/// ([`Target::Go`]), a shell row ([`Target::Shell`]), a space header or
+/// dock row or chip ([`Target::Session`], [`Target::Pending`]). A press on
+/// one that only just moved under the pointer does nothing
+/// ([`App::moved_here`]).
+fn navigates(t: &Target) -> bool {
+    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_))
+}
+
+/// What a press at cell (x, y) of `f` would go to or act on: the cell's own
+/// target when it [`navigates`]; on a card's diff badge or answer chip, the
+/// card's whole-row [`Target::Go`]; on a family chip or a strip's `↳`, the
+/// PARENT's (the strip's first Go is its first child's pill). What
+/// [`App::card_at`] and [`App::moved`] resolve.
+fn nav_at(f: &Frame, x: u16, y: u16) -> Option<Target> {
+    nav_in(f.rows.get(usize::from(y))?, x).cloned()
+}
+
+/// [`nav_at`] on one row, borrowed.
+fn nav_in(row: &layout::Row, x: u16) -> Option<&Target> {
+    match row.target_at(x)? {
+        t if navigates(t) => Some(t),
+        Target::Diff(_) | Target::Answer { .. } => row.targets.iter().map(|(_, _, t)| t).find(|t| matches!(t, Target::Go { .. })),
+        Target::Kids(win) => row.targets.iter().map(|(_, _, t)| t).find(|t| matches!(t, Target::Go { win: w, .. } if w == win)),
+        _ => None,
+    }
+}
+
+/// One row's cells as RUNS of the same [`nav_at`] target: (x0, x1, it),
+/// left to right. Resolved cell by cell, not span by span: a span that
+/// grows or shrinks from a fixed start, or a pill that slides off a
+/// whole-row span, changes what its cells resolve to ([`Landed`]).
+fn nav_runs(row: &layout::Row) -> Vec<(u16, u16, Target)> {
+    let mut v = Vec::new();
+    let end = row.targets.iter().map(|(_, x1, _)| *x1).max().unwrap_or(0);
+    let mut cur: Option<(u16, &Target)> = None;
+    for x in 0..=end {
+        let t = if x < end { nav_in(row, x) } else { None };
+        if let (Some((_, c)), Some(t)) = (cur, t) {
+            if c == t {
+                continue;
+            }
+        }
+        if let Some((x0, c)) = cur.take() {
+            v.push((x0, x, c.clone()));
+        }
+        cur = t.map(|t| (x, t));
+    }
+    v
+}
+
+/// One run of a row's cells resolving to the same target: (x0, x1, it,
+/// since when).
+type Run = (u16, u16, Target, Instant);
+
+/// When each cell's [`nav_at`] target first resolved there, across the
+/// frames drawn, kept per row as runs of cells ([`nav_runs`]) with one time
+/// each: [`crate::answer::Arrivals`]' rule per cell (a cell keeps its time
+/// while the same target stays on it; spinner redraws never restart it),
+/// without a map entry per cell every frame. A row a transient overlay
+/// covers ([`Frame::said`]: the compact message) keeps the times it had:
+/// the row did not move, a line of words sat over it a while.
+#[derive(Debug, Default)]
+struct Landed {
+    rows: std::collections::HashMap<u16, Vec<Run>>,
+}
+
+impl Landed {
+    /// `f` reached the screen at `now`; its row `kept` (covered) keeps its
+    /// old runs, whatever the frame shows there.
+    fn update(&mut self, f: &Frame, now: Instant, kept: Option<u16>) {
+        let mut next = std::collections::HashMap::new();
+        if let Some(y) = kept {
+            if let Some(old) = self.rows.remove(&y) {
+                next.insert(y, old);
+            }
+        }
+        for (y, row) in f.rows.iter().enumerate() {
+            let Ok(y) = u16::try_from(y) else { break };
+            if Some(y) == kept {
+                continue;
+            }
+            let old: &[Run] = self.rows.get(&y).map(Vec::as_slice).unwrap_or_default();
+            let mut out: Vec<Run> = Vec::new();
+            for (a, b, t) in nav_runs(row) {
+                // The cells of [a, b) that held `t` keep their times; the
+                // rest arrive now.
+                let mut x = a;
+                for o in old.iter().filter(|o| o.0 < b && o.1 > a && o.2 == t) {
+                    let (s, e) = (o.0.max(a), o.1.min(b));
+                    if x < s {
+                        out.push((x, s, t.clone(), now));
+                    }
+                    out.push((s, e, t.clone(), o.3));
+                    x = e;
+                }
+                if x < b {
+                    out.push((x, b, t, now));
+                }
+            }
+            if !out.is_empty() {
+                next.insert(y, out);
+            }
+        }
+        self.rows = next;
+    }
+
+    /// `t` has resolved at `cell` for [`crate::answer::SETTLE`] or more by `now`.
+    fn settled(&self, (x, y): (u16, u16), t: &Target, now: Instant) -> bool {
+        let run = self.rows.get(&y).and_then(|r| r.iter().find(|o| o.0 <= x && x < o.1));
+        run.is_some_and(|o| o.2 == *t && now.saturating_duration_since(o.3) >= crate::answer::SETTLE)
+    }
+}
+
 /// The live sidebar: everything Strip holds between frames.
 struct App {
     core: Core,
@@ -490,6 +610,18 @@ struct App {
     /// that same target has sat there [`crate::answer::SETTLE`]
     /// ([`crate::answer::Arrivals`]; redraws of the spinner never restart it).
     arrivals: crate::answer::Arrivals<Target>,
+    /// When each cell first resolved to the row target a press there would
+    /// act on ([`nav_at`]: an agent or shell row, a NEEDS YOU card, a space
+    /// header, a dock row or chip; a card's chips stand for the card): a
+    /// left press (a jump), or a right or middle press on a card (park,
+    /// pin), acts only once that cell has resolved to that same target for
+    /// [`crate::answer::SETTLE`], so a row that just moved under the pointer
+    /// never sends the wrong tab anywhere. A row in place since the frame
+    /// before is as instant as ever.
+    moved: Landed,
+    /// A frame has reached the screen through [`App::show`]: the rows of the
+    /// FIRST one count as settled (nothing was under the pointer before it).
+    shown_once: bool,
     buf: Option<Buffer>,
     /// Redraw in full next time (SIGWINCH).
     force: bool,
@@ -645,6 +777,8 @@ impl App {
             view,
             shown: Frame::default(),
             arrivals: Default::default(),
+            moved: Default::default(),
+            shown_once: false,
             buf: None,
             force: false,
             focus_backs: 0,
@@ -1187,22 +1321,10 @@ impl App {
     /// The agent row or card drawn at cell (x, y) as its whole-row
     /// [`Target::Go`]: on its diff badge or an answer chip (a left-click's
     /// own target) too, so a right or middle press there still parks or
-    /// pins the card.
+    /// pins the card; on a family chip or a strip's `↳`, the PARENT
+    /// ([`nav_at`]). Never a shell row or a space (its other answers).
     fn card_at(&self, x: u16, y: u16) -> Option<Target> {
-        match self.shown.target(x, y) {
-            Some(t @ Target::Go { .. }) => Some(t.clone()),
-            Some(Target::Diff(_) | Target::Answer { .. }) => {
-                let row = self.shown.rows.get(y as usize)?;
-                row.targets.iter().map(|(_, _, t)| t).find(|t| matches!(t, Target::Go { .. })).cloned()
-            }
-            // A family chip, or a strip's `↳`: the PARENT (the strip's first
-            // Go is its first child's pill).
-            Some(Target::Kids(win)) => {
-                let row = self.shown.rows.get(y as usize)?;
-                row.targets.iter().map(|(_, _, t)| t).find(|t| matches!(t, Target::Go { win: w, .. } if w == win)).cloned()
-            }
-            _ => None,
-        }
+        nav_at(&self.shown, x, y).filter(|t| matches!(t, Target::Go { .. }))
     }
 
     /// Strip.handle, events in order. Any press (modifiers too, not the
@@ -1226,21 +1348,40 @@ impl App {
             focus = true;
             let (x, y) = (m.x.saturating_sub(1), m.y.saturating_sub(1));
             let t = self.shown.target(x, y).cloned();
+            let now = Instant::now();
+            // A row that only just moved under the pointer (the jump, the
+            // park and the pin alike): the press was most likely aimed at
+            // what was there before.
+            let moved = |t: &Option<Target>| t.as_ref().is_some_and(|t| navigates(t) && self.moved_here(x, y, t, now));
             match m.b {
                 // A chip that only just arrived under the pointer: the click
                 // was most likely aimed at what was there before.
                 // (A diff badge too: it opens a popup.)
-                0 if t.as_ref().is_some_and(|t| self.guarded_here(t) && !self.arrivals.settled((x, y), t, Instant::now())) => {
+                0 if t.as_ref().is_some_and(|t| self.guarded_here(t) && !self.arrivals.settled((x, y), t, now)) => {
                     (act, unsettled) = (None, true);
                 }
-                0 => (act, unsettled) = (t, false),
+                0 if moved(&t) => (act, unsettled) = (None, true),
+                // (An earlier refused press in this read keeps its word.)
+                0 => act = t,
                 // A plain right press (SGR button 2; WezTerm has no right-click
                 // binding of its own, so it reaches a mouse-reporting pane):
                 // park, on an agent row or card only (its diff badge too).
-                2 => park = self.card_at(x, y),
                 // A plain middle press (SGR button 1): pin or unpin, on an
                 // agent row or card only.
-                1 => pin = self.card_at(x, y),
+                1 | 2 => {
+                    let card = self.card_at(x, y);
+                    let card = if moved(&card) {
+                        unsettled = true;
+                        None
+                    } else {
+                        card
+                    };
+                    if m.b == 2 {
+                        park = card;
+                    } else {
+                        pin = card;
+                    }
+                }
                 _ => {} // a modifier held: focus only
             }
         }
@@ -1564,7 +1705,21 @@ impl App {
     fn show(&mut self, frame: Frame, now: Instant) {
         let cells = guarded_cells(&frame, |t| self.guarded_here(t));
         self.arrivals.update(cells, now);
+        // (The first frame's rows arrived under no pointer: settled.)
+        let at = if self.shown_once { now } else { now.checked_sub(crate::answer::SETTLE).unwrap_or(now) };
+        // (A row under the message keeps its cells' times: it never moved.)
+        let kept = frame.said.and_then(|y| u16::try_from(y).ok());
+        self.moved.update(&frame, at, kept);
+        self.shown_once = true;
         self.shown = frame;
+    }
+
+    /// Cell (x, y) of the frame on screen has resolved to the row target `t`
+    /// ([`nav_at`]) for less than [`crate::answer::SETTLE`] ([`App::moved`]):
+    /// whatever sat there a moment ago, a press there was likely aimed at
+    /// it. Never before a frame went through [`App::show`].
+    fn moved_here(&self, x: u16, y: u16, t: &Target, now: Instant) -> bool {
+        self.shown_once && !self.moved.settled((x, y), t, now)
     }
 
     /// [`guarded`], plus a toast card with a click action (`notify.sh -a`):
@@ -1881,6 +2036,263 @@ mod tests {
         a.show(frame, Instant::now() - crate::answer::SETTLE);
         a.handle(press.as_bytes());
         assert_eq!(a.last_act, Some(Target::Diff("@1".into())));
+    }
+
+    /// A ROW that just moved under the pointer waits like a chip: a left
+    /// press (the jump), a right press (park) or a middle press (pin) on a
+    /// row that arrived where it is less than [`crate::answer::SETTLE`] ago
+    /// does nothing but say so; the same row once settled acts; a row that
+    /// stayed where it was acts at once, as ever.
+    #[test]
+    fn rows_that_just_moved_wait_to_settle() {
+        let mut a = app();
+        let view = |ws: &[(&str, u32, &str)]| {
+            let rows: Vec<String> = ws.iter().map(|(id, i, title)| {
+                row("main", *i, id, &[("state", "idle"), ("kind", "claude"), ("summary", title), ("since", "100 idle")])
+            }).collect();
+            let c = crate::collate::Collator::new("en_US.UTF-8");
+            let args = crate::view::BuildArgs { client: None, now: 200.0, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
+            crate::view::ViewModel::build(&crate::tmux::Snapshot::parse(&rows.join("\n")), args)
+        };
+        // Bravo moves down: a new card takes its rows; Alpha stays put.
+        let before = layout(&view(&[("@1", 1, "Alpha"), ("@2", 3, "Bravo")]), 44, 30, &Opts::default());
+        let after = layout(&view(&[("@1", 1, "Alpha"), ("@3", 2, "Charlie"), ("@2", 3, "Bravo")]), 44, 30, &Opts::default());
+        let at = |f: &Frame, name: &str| f.rows.iter().position(|r| r.text().contains(name)).expect(name) as u16;
+        let (alpha, bravo_was) = (at(&before, "Alpha"), at(&before, "Bravo"));
+        assert_eq!(at(&after, "Alpha"), alpha, "Alpha in place");
+        assert_eq!(at(&after, "Charlie"), bravo_was, "Charlie where Bravo was");
+        let go = |w: &str| Target::Go { win: w.into(), session: "main".into() };
+        assert_eq!(after.target(5, bravo_was), Some(&go("@3")));
+        let press = |b: u8, y: u16| format!("\x1b[<{b};6;{}M\x1b[<{b};6;{}m", y + 1, y + 1);
+        let moved = Some("that card just moved · click again");
+        let msg = |a: &App| a.msg.as_ref().map(|m| m.0.clone());
+        // On screen for a while, then the relayout lands just now.
+        a.show(before, Instant::now() - Duration::from_secs(5));
+        a.show(after.clone(), Instant::now());
+        // Left, right and middle on the row that just moved: refused, said.
+        for b in [0u8, 2, 1] {
+            a.msg = None;
+            a.handle(press(b, bravo_was).as_bytes());
+            assert_eq!((a.last_act.clone(), a.last_park.clone()), (None, None), "button {b}");
+            assert_eq!(msg(&a).as_deref(), moved, "button {b}");
+        }
+        // The unmoved row: at once.
+        a.msg = None;
+        a.handle(press(0, alpha).as_bytes());
+        assert_eq!(a.last_act, Some(go("@1")));
+        assert_ne!(msg(&a).as_deref(), moved);
+        a.handle(press(2, alpha).as_bytes());
+        assert_eq!(a.last_park, Some(("@1".into(), "main".into())));
+        // The moved row once it has sat there SETTLE: it acts (spinner
+        // redraws of the same frame never restart its clock).
+        a.last_act = None;
+        a.moved = Default::default();
+        a.show(after.clone(), Instant::now() - crate::answer::SETTLE);
+        a.show(after, Instant::now());
+        a.handle(press(0, bravo_was).as_bytes());
+        assert_eq!(a.last_act, Some(go("@3")));
+        a.handle(press(2, bravo_was).as_bytes());
+        assert_eq!(a.last_park, Some(("@3".into(), "main".into())));
+    }
+
+    /// The first frame a sidebar shows has nothing under the pointer before
+    /// it: its rows are trusted at once.
+    #[test]
+    fn the_first_frame_rows_act_at_once() {
+        let mut a = app();
+        let card = row("main", 1, "@1", &[("state", "idle"), ("kind", "claude"), ("summary", "Alpha"), ("since", "100 idle")]);
+        let c = crate::collate::Collator::new("en_US.UTF-8");
+        let args = crate::view::BuildArgs { client: None, now: 200.0, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
+        let f = layout(&crate::view::ViewModel::build(&crate::tmux::Snapshot::parse(&card), args), 44, 30, &Opts::default());
+        let y = f.rows.iter().position(|r| r.text().contains("Alpha")).unwrap() + 1;
+        a.show(f, Instant::now());
+        a.handle(format!("\x1b[<0;6;{y}M\x1b[<0;6;{y}m").as_bytes());
+        assert_eq!(a.last_act, Some(Target::Go { win: "@1".into(), session: "main".into() }));
+    }
+
+    /// A SPACE HEADER and a SHELL ROW that just moved under the pointer
+    /// wait like an agent row: a left press on either does nothing but say
+    /// so; settled, it goes there. A right or middle press on them was
+    /// never a park or a pin, moved or not.
+    #[test]
+    fn headers_and_shells_that_just_moved_wait_to_settle() {
+        let mut a = app();
+        let view = |extra: bool| {
+            let mut rows = vec![
+                row("main", 0, "@900", &[("home", "1"), ("space_index", "1")]),
+                row("main", 1, "@1", &[("state", "idle"), ("kind", "claude"), ("summary", "Alpha"), ("since", "100 idle"), ("space_index", "1")]),
+                row("main", 5, "@4", &[("summary", "Termy"), ("space_index", "1")]),
+                row("work", 0, "@901", &[("home", "1"), ("space_index", "2")]),
+                row("work", 1, "@2", &[("state", "idle"), ("kind", "claude"), ("summary", "Bravo"), ("since", "100 idle"), ("space_index", "2")]),
+            ];
+            if extra {
+                rows.insert(2, row("main", 2, "@3", &[("state", "running"), ("kind", "claude"), ("summary", "Charlie"), ("since", "100 running"), ("space_index", "1")]));
+            }
+            rows.push("\x1fclient\x1f/dev/ttys999\x1f@1\x1fmain\x1fon\x1fall".into());
+            let s = crate::tmux::Snapshot::parse(&rows.join("\n"));
+            let c = crate::collate::Collator::new("en_US.UTF-8");
+            let args = crate::view::BuildArgs { client: Some("/dev/ttys999"), now: 200.0, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
+            let mut v = crate::view::ViewModel::build(&s, args);
+            v.apply_scope(&s);
+            v
+        };
+        let (before, after) = (layout(&view(false), 44, 40, &Opts::default()), layout(&view(true), 44, 40, &Opts::default()));
+        // Where a target's span starts: (x, y).
+        let find = |f: &Frame, t: &Target| {
+            f.rows.iter().enumerate().find_map(|(y, r)| r.targets.iter().find(|s| &s.2 == t).map(|s| (s.0, y as u16))).unwrap_or_else(|| panic!("{t:?}"))
+        };
+        let (head, shell) = (Target::Session("work".into()), Target::Shell { win: "@4".into(), session: "main".into() });
+        let (h0, h1, s0, s1) = (find(&before, &head), find(&after, &head), find(&before, &shell), find(&after, &shell));
+        assert!(h1.1 > h0.1 && s1.1 > s0.1, "both moved down: {h0:?}→{h1:?}, {s0:?}→{s1:?}");
+        assert_eq!((after.target(h1.0, h1.1), after.target(s1.0, s1.1)), (Some(&head), Some(&shell)));
+        let press = |b: u8, (x, y): (u16, u16)| format!("\x1b[<{b};{};{}M\x1b[<{b};{};{}m", x + 1, y + 1, x + 1, y + 1);
+        let moved = Some("that card just moved · click again");
+        let msg = |a: &App| a.msg.as_ref().map(|m| m.0.clone());
+        a.show(before, Instant::now() - Duration::from_secs(5));
+        a.show(after.clone(), Instant::now());
+        for at in [h1, s1] {
+            a.msg = None;
+            a.handle(press(0, at).as_bytes());
+            assert_eq!(a.last_act, None, "{at:?}");
+            assert_eq!(msg(&a).as_deref(), moved, "{at:?}");
+            // Right and middle: never a park or a pin on these, nor a
+            // "just moved" for a press that would have done nothing anyway.
+            for b in [2u8, 1] {
+                a.msg = None;
+                a.handle(press(b, at).as_bytes());
+                assert_eq!((a.last_act.clone(), a.last_park.clone()), (None, None), "{at:?} button {b}");
+                assert_ne!(msg(&a).as_deref(), moved, "{at:?} button {b}");
+            }
+        }
+        // Settled: they act (here: no client, so nothing really moves).
+        a.moved = Default::default();
+        a.show(after.clone(), Instant::now() - crate::answer::SETTLE);
+        a.show(after, Instant::now());
+        a.handle(press(0, h1).as_bytes());
+        assert_eq!(a.last_act, Some(head));
+        a.handle(press(0, s1).as_bytes());
+        assert_eq!(a.last_act, Some(shell));
+    }
+
+    /// One row, `targets` as given, 34 wide.
+    fn one_row(targets: Vec<(u16, u16, Target)>) -> Frame {
+        let r = crate::sidebar::layout::Row { targets, ..Default::default() };
+        Frame { width: 34, height: 1, rows: vec![r], ..Frame::default() }
+    }
+
+    /// A plain press of button `b` at 0-based (x, y).
+    fn press_at(b: u8, x: u16, y: u16) -> String {
+        format!("\x1b[<{b};{};{}M\x1b[<{b};{};{}m", x + 1, y + 1, x + 1, y + 1)
+    }
+
+    const MOVED: &str = "that card just moved · click again";
+
+    /// The guard goes by CELL, not by where a span starts: on a folded
+    /// shells line (`❯ zsh  ❯ nvim` → `❯ cargo  ❯ nvim`), shell 1's pill
+    /// grows from the same start over cells shell 2 held; a press there is
+    /// aimed at shell 2 and must not jump to shell 1. A cell that kept its
+    /// shell acts at once.
+    #[test]
+    fn a_pill_that_grows_from_its_start_still_waits() {
+        let mut a = app();
+        let sh = |w: &str| Target::Shell { win: w.into(), session: "main".into() };
+        let before = one_row(vec![(2, 7, sh("@4")), (9, 15, sh("@5"))]);
+        let after = one_row(vec![(2, 10, sh("@4")), (12, 18, sh("@5"))]);
+        a.show(before, Instant::now() - Duration::from_secs(5));
+        a.show(after, Instant::now());
+        assert_eq!(a.shown.target(9, 0), Some(&sh("@4")), "shell 1 now where shell 2 was");
+        a.handle(press_at(0, 9, 0).as_bytes());
+        assert_eq!(a.last_act, None);
+        assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
+        a.handle(press_at(0, 3, 0).as_bytes());
+        assert_eq!(a.last_act, Some(sh("@4")), "a cell shell 1 always held");
+    }
+
+    /// A kid strip (the `↳` head, one pill per child, the parent's whole-row
+    /// span under them): K1's pill grows (`✻ ⠋` → `✻ ◉ perm`) and K2 slides
+    /// right, so a press where K2 was lands on K1; the reverse, K1 shrinks,
+    /// and the cells K2 left fall through to the PARENT's span (settled at
+    /// x0 0 for ages): both wait, left, right and middle alike. Spinner
+    /// redraws of the same strip restart nothing.
+    #[test]
+    fn a_kid_strip_that_reflows_waits() {
+        let go = |w: &str| Target::Go { win: w.into(), session: "main".into() };
+        let narrow = || one_row(vec![(3, 6, Target::Kids("@1".into())), (7, 10, go("@2")), (12, 15, go("@3")), (0, 34, go("@1"))]);
+        let wide = || one_row(vec![(3, 6, Target::Kids("@1".into())), (7, 16, go("@2")), (18, 21, go("@3")), (0, 34, go("@1"))]);
+        // (frames before → after, the press's x, what it resolves to now)
+        for (from, to, x, now_at) in [(narrow(), wide(), 13u16, go("@2")), (wide(), narrow(), 19, go("@1"))] {
+            let mut a = app();
+            a.show(from, Instant::now() - Duration::from_secs(5));
+            a.show(to.clone(), Instant::now());
+            assert_eq!(nav_at(&a.shown, x, 0), Some(now_at.clone()));
+            for b in [0u8, 2, 1] {
+                a.msg = None;
+                a.handle(press_at(b, x, 0).as_bytes());
+                assert_eq!((a.last_act.clone(), a.last_park.clone()), (None, None), "x {x} button {b}");
+                assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED), "x {x} button {b}");
+            }
+            // K1's first cell held K1 throughout: at once.
+            a.handle(press_at(0, 8, 0).as_bytes());
+            assert_eq!(a.last_act, Some(go("@2")), "x {x}");
+            // Sat there SETTLE, redrawn meanwhile: it acts.
+            let mut a = app();
+            a.show(to.clone(), Instant::now() - Duration::from_secs(5));
+            a.show(to.clone(), Instant::now() - crate::answer::SETTLE);
+            a.show(to, Instant::now());
+            a.handle(press_at(0, x, 0).as_bytes());
+            assert_eq!(a.last_act, Some(now_at), "x {x} settled");
+        }
+    }
+
+    /// The compact message drawn OVER the dock's last row ([`Frame::said`])
+    /// hides its chips a while; when it expires they are back where they
+    /// were, and a press on one acts at once (not "just moved", whose own
+    /// message would hide them again). A chip that changed while covered
+    /// still waits.
+    #[test]
+    fn a_message_over_a_row_moves_nothing_under_it() {
+        let ses = |s: &str| Target::Session(s.into());
+        let dock = || vec![(0, 6, ses("main")), (7, 13, ses("work"))];
+        let covered = || {
+            let mut f = one_row(vec![]);
+            f.said = Some(0);
+            f
+        };
+        let mut a = app();
+        a.show(one_row(dock()), Instant::now() - Duration::from_secs(10));
+        a.show(covered(), Instant::now() - Duration::from_secs(4));
+        a.show(covered(), Instant::now() - Duration::from_secs(1));
+        a.show(one_row(dock()), Instant::now());
+        a.handle(press_at(0, 8, 0).as_bytes());
+        assert_eq!(a.last_act, Some(ses("work")));
+        assert_ne!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
+        // The chips swapped while covered: a press where `work` was waits.
+        let mut a = app();
+        a.show(one_row(dock()), Instant::now() - Duration::from_secs(10));
+        a.show(covered(), Instant::now() - Duration::from_secs(4));
+        a.show(one_row(vec![(0, 6, ses("work")), (7, 13, ses("main"))]), Instant::now());
+        a.handle(press_at(0, 8, 0).as_bytes());
+        assert_eq!(a.last_act, None);
+        assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
+    }
+
+    /// A refused press and a later one in the same read: the later one
+    /// acts, and the refusal still says so.
+    #[test]
+    fn a_refusal_keeps_its_word_in_a_busy_read() {
+        let mut a = app();
+        let go = |w: &str| Target::Go { win: w.into(), session: "main".into() };
+        let mut before = one_row(vec![(0, 34, go("@1"))]);
+        // (A family chip: its click says nothing of its own.)
+        before.rows.push(crate::sidebar::layout::Row { targets: vec![(0, 34, Target::Kids("@2".into()))], ..Default::default() });
+        let mut after = before.clone();
+        after.rows[0].targets = vec![(0, 34, go("@3"))];
+        a.show(before, Instant::now() - Duration::from_secs(5));
+        a.show(after, Instant::now());
+        // A right press on the row that just moved, then a left on the chip.
+        a.handle(format!("{}{}", press_at(2, 3, 0), press_at(0, 3, 1)).as_bytes());
+        assert_eq!((a.last_park.clone(), a.last_act.clone()), (None, Some(Target::Kids("@2".into()))));
+        assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
     }
 
     /// The shared files `agent-ui diff` reads: `<server>-<win>.files` in

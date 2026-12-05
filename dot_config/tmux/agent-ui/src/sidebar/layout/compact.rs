@@ -113,13 +113,14 @@
 //!   with no name cut.
 
 use super::{
-    block, bold, cat_hue, cat_word, chip_colour, dormant, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
-    blink_on, pause_bg, pause_hue, pct_short, recent_done, scope_groups, sel_row, seg, shells_of, short_title, space_colour, space_ink, space_list,
-    space_num, space_target, split_idle, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
+    block, bold, cat_hue, cat_word, chip_colour, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
+    blink_on, pause_bg, pause_hue, pct_short, recent_done, sel_row, seg, short_title, space_colour, space_ink, space_list,
+    space_num, space_target, split_idle_by, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
     BACK_HUE, TERM_BG, TOAST_BG,
 };
 use crate::actions::watcher_problem;
+use crate::bands::{bands, cards_of, quiet_spaces, space_bands, Band, Card as BandCard, Kind as BandKind, SpaceBand, View};
 use crate::model::{Cat, PAUSED_GLYPH};
 use crate::text::sanitize;
 use crate::text::wez::{clip, clusters, dwidth};
@@ -253,6 +254,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     let mut said = None;
     if let Some(m) = opts.msg.as_deref().map(sanitize).filter(|m| !m.trim().is_empty()) {
         said = say(&mut frame, view, k, &m);
+        frame.said = said;
     }
 
     // The newest live toast over the first blank row between the body and
@@ -1055,21 +1057,25 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let (gaps, deco, fold) = (level < NO_GAPS, level < NO_HEADS, level >= FOLDS);
     // (A kid's ask: its place among its parent's asking kids, from 1.)
     let ord = |y: usize| view.needs[..y].iter().filter(|m| m.via.is_some() && m.agent.window_id == view.needs[y].agent.window_id).count() + 1;
-    let mut needs: Vec<It> = view.needs.iter().enumerate().map(|(y, n)| need_item(n, k, ord(y), level)).collect();
-    // The need that is `a`'s OWN (not a kid's ask its card stands in for),
-    // by window id (a window linked into two spaces is one agent, as the
-    // pins go).
-    let needed = |a: &Agent| view.needs.iter().position(|n| n.via.is_none() && n.agent.window_id == a.window_id);
-    // `a` is in NEEDS YOU: its card there covers it (its kids too).
-    let mut taken = |a: &Agent| match needed(a) {
+    // THE BANDS ([`crate::bands`], by space): NEEDS YOU, PINNED, the space
+    // bands, the quiet line.
+    let bs = bands(view, View::Spaces, k.cx.rules());
+    let need_list: &[Need] = bs.iter().find_map(|b| if let Band::NeedsYou(n) = b { Some(*n) } else { None }).unwrap_or(&[]);
+    let mut needs: Vec<It> = need_list.iter().enumerate().map(|(y, n)| need_item(n, k, ord(y), level)).collect();
+    // A card with its OWN entry in NEEDS YOU ([`BandCard::need`]: not a kid's
+    // ask its card stands in for; by window id, a window linked into two
+    // spaces being one agent, as the pins go) is listed there only: its
+    // card there covers it (its kids too).
+    let mut taken = |c: &BandCard| match c.need {
         Some(y) => {
-            needs[y].cover(a);
+            needs[y].cover(c.agent);
             true
         }
         None => false,
     };
-    let (groups, quiet) = scope_groups(view, k.cx);
-    let groups: Vec<&Space> = groups.into_iter().filter(|g| !g.agents.is_empty() || !shells_of(g, k.cx.shells).is_empty()).collect();
+    // (The compact body draws no bare space: nothing under its header.)
+    let groups: Vec<&SpaceBand> = space_bands(&bs).into_iter().filter(|b| !b.bare()).collect();
+    let quiet = quiet_spaces(&bs);
     // (An idle agent with a fresh finished turn stays out of the fold, as
     // in a space's own split, [`split_idle`]: the same rule for the pins;
     // so does one back from a snooze, [`marked`].)
@@ -1077,7 +1083,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED first (its idle ones folded like a space's).
-    let pins: Vec<&Agent> = view.pinned.iter().filter(|a| !taken(a)).collect();
+    let pins: Vec<&Agent> = cards_of(&bs, BandKind::Pins).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
     let folds = pins.iter().filter(|a| foldable(a)).count() >= 2;
     let idle: Vec<&Agent> = pins.iter().copied().filter(|a| folds && foldable(a)).collect();
     if !pins.is_empty() && !k.rail && !(groups.is_empty() && quiet.is_empty()) {
@@ -1098,7 +1104,8 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     }
     blocks.push(std::mem::take(&mut out));
     let heads = !k.rail && groups.len() > 1;
-    for sp in groups {
+    for b in groups {
+        let sp = b.space;
         let ink = space_colour(sp);
         if heads {
             // (Its name on two rows, where it needs them, with the idle
@@ -1109,14 +1116,14 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
             it.size = usize::from(level < 1).min(it.forms.len() - 1);
             out.push(it);
         }
-        let asleep = dormant(sp, k.cx);
-        let (shown, idle) = if asleep { (Vec::new(), sp.agents.iter().collect()) } else { split_idle(sp, fold, k.cx) };
-        for a in shown {
-            if !taken(a) {
-                out.push(agent_item(a, k, ink, None, level));
+        let asleep = b.dormant;
+        let (shown, idle) = if asleep { (Vec::new(), b.cards.iter().collect()) } else { split_idle_by(&b.cards, |c| c.agent, fold, k.cx) };
+        for c in shown {
+            if !taken(c) {
+                out.push(agent_item(c.agent, k, ink, None, level));
             }
         }
-        let idle: Vec<&Agent> = idle.into_iter().filter(|a| !taken(a)).collect();
+        let idle: Vec<&Agent> = idle.into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
         if !idle.is_empty() {
             let mut it = It::new(fold_row(&idle, k), 3, idle.len());
             if !asleep {
@@ -1124,7 +1131,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
             }
             out.push(it);
         }
-        let shells = shells_of(sp, k.cx.shells);
+        let shells: Vec<&Agent> = b.shells.iter().map(|c| c.agent).collect();
         if k.rail && fold && shells.len() >= 2 {
             let row = click(count_row(k.w, bold("❯", "green"), shells.len(), Ink::Pal(TERM_BG)), k.w, space_target(sp));
             out.push(It::new(row, 3, shells.len()));

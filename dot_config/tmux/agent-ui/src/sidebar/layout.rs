@@ -492,6 +492,7 @@ use super::mode::Mode;
 use super::pause::{Held, Phase};
 use super::status::{ink_on, ink_rgb, tmux_colour, Bar, Kind, Toast, ToastId, Usage};
 use crate::actions::watcher_problem;
+use crate::bands::{bands, BandOpts, View};
 use crate::model::{Cat, Counts, Flag, Limit, Stage, LIMIT_GLYPH, LIMIT_HUE, PAUSED_GLYPH, PAUSED_HUE};
 use crate::palette;
 use crate::progress::Cell as Pct;
@@ -967,6 +968,12 @@ pub struct Frame {
     /// problem on the right): the last row, or the one above the dock's
     /// bottom cap. Never the parked tabs themselves.
     pub parked: Range<usize>,
+    /// The row the sidebar's message was drawn OVER (compact: the blank row
+    /// above the dock, PARKED's, the dock's last), hiding what that row
+    /// stands for until it expires; None where nothing was covered (Full
+    /// writes the message into PARKED's own line). The click guard keeps
+    /// that row's arrival times meanwhile (`sidebar::Landed`).
+    pub said: Option<usize>,
     /// A spinner is on screen: the sidebar redraws it every
     /// [`crate::sidebar::SPIN_EVERY`] (and only then).
     pub spin: bool,
@@ -1129,6 +1136,11 @@ enum KidForm {
 }
 
 impl Cx<'_> {
+    /// The clock and thresholds [`crate::bands`]' rules read, as this frame has them.
+    fn rules(self) -> BandOpts {
+        BandOpts { now: self.now, fold_after: self.fold_after, stale_after: self.stale_after, shells: self.shells }
+    }
+
     /// Ages are drawn (30 columns and up).
     fn ages(self) -> bool {
         self.w >= 30
@@ -2192,16 +2204,9 @@ fn held_row(h: &Held, w: usize, bg: Ink) -> Row {
 /// agent, at a glance.
 pub const PROMPT: &str = "❯ ";
 
-/// A space's SHELLS as its group lists them: [`Space::shells`] (no agent
-/// state, never the home: the space's header IS the home), minus a window
-/// the group already shows as a card (the client's own window in the
-/// classic scope, `@spaces` off). `on`: shells are a thing at all
-/// ([`ViewModel::shells`], `@spaces` on); off, none (the classic sidebar).
+/// A space's SHELLS as its group lists them ([`crate::bands::shells_of`]).
 fn shells_of(sp: &Space, on: bool) -> Vec<&Agent> {
-    if !on {
-        return Vec::new();
-    }
-    sp.shells().into_iter().filter(|s| !sp.agents.iter().any(|a| a.window_id == s.window_id)).collect()
+    crate::bands::shells_of(sp, on)
 }
 
 /// A shell row's sunken strip ([`palette::UI`]'s `term`, between the canvas
@@ -2582,21 +2587,15 @@ fn back_bg() -> Ink {
 /// An agent card's state word for it.
 pub const BACK_WORD: &str = "back";
 
-/// `a` is MARKED back from a snooze ([`Agent::back`]): what keeps it out of
-/// every fold (the idle tile, an aged one-liner, a dormant space) and ranks
-/// it as weak attention under row pressure, whatever its card says.
+/// `a` is MARKED back from a snooze ([`crate::bands::marked`]).
 fn marked(a: &Agent) -> bool {
-    a.back.is_some()
+    crate::bands::marked(a)
 }
 
-/// How many windows the space's group LISTS back from a snooze: its agents
-/// in place (never a pinned one, drawn in PINNED, which collapsing and
-/// dormancy never hide; never a child: [`crate::view::Agent::back`] is unset
-/// on one) and its shells. What dormancy, the stale dimming and the
-/// collapse order go by; the header's `󰀠N` ([`Space::back`]) counts the
-/// pinned ones too, as its state counts do.
+/// How many windows the space's group LISTS back from a snooze
+/// ([`crate::bands::listed_back`]).
 fn listed_back(sp: &Space, cx: Cx) -> usize {
-    sp.agents.iter().filter(|a| marked(a)).count() + shells_of(sp, cx.shells).into_iter().filter(|s| marked(s)).count()
+    crate::bands::listed_back(sp, cx.shells)
 }
 
 /// How long ago a marked window woke, at the frame's clock (`4m`).
@@ -3978,47 +3977,20 @@ pub const FOLD_OPEN: &str = "▾";
 pub const STALE_SPACE: i64 = 2 * 86_400;
 
 /// Seconds since Mack last prompted `t` at the frame's clock
-/// ([`crate::view::prompted_at`]: the stamp, else an idle window's state
-/// stamp); None: FRESH, never old.
+/// ([`crate::bands::unprompted`]); None: FRESH, never old.
 fn unprompted(t: Option<i64>, cx: Cx) -> Option<i64> {
-    t.map(|t| (cx.now.floor() as i64 - t).max(0))
+    crate::bands::unprompted(t, cx.now)
 }
 
-/// Nothing in the space is live: it has agents, every one idle (by the
-/// whole space's counts, pinned agents included: not working, asking,
-/// failed, done or paused), none with a prompt just answered or work out.
-fn all_idle(sp: &Space) -> bool {
-    sp.counts.total() > 0
-        && sp.counts.total() == sp.counts.get(Cat::Idle)
-        && !sp.agents.iter().any(|a| a.answered || a.in_flight || a.attention)
-}
-
-/// The space folds as DORMANT unless Mack kept it open by hand: all idle
-/// ([`all_idle`]) and not prompted by Mack for `fold_after` (the newest
-/// last prompt of its agent windows, [`Space::thread_at`]: `@thread_at`,
-/// else an idle window's `@agent_since`; a window with neither makes it
-/// fresh). Never the client's space (⌘N or a header
-/// click lands there, so it is open on arrival and folds again once he
-/// leaves), never a pending space, never with `@space_fold_hours` 0, never
-/// one listing a window back from a snooze ([`listed_back`]: an agent or a
-/// shell; it came back to be seen. A pinned one shows in PINNED, which
-/// folds nothing).
+/// The space could fold as DORMANT ([`crate::bands::dormant_eligible`]).
 fn dormant_eligible(sp: &Space, cx: Cx) -> bool {
-    cx.fold_after > 0
-        && sp.pending.is_none()
-        && !sp.is_current
-        && all_idle(sp)
-        && unprompted(sp.thread_at, cx).is_some_and(|q| q >= cx.fold_after)
-        // (A window back from a snooze wants to be seen: [`listed_back`].)
-        && listed_back(sp, cx) == 0
-        // (An agent with UNSAVED WORK keeps its card: [`aged`].)
-        && !sp.agents.iter().any(|a| a.stale(cx.now, cx.stale_after) == Some(Stale::Unsaved))
+    crate::bands::dormant_eligible(sp, cx.rules())
 }
 
-/// [`dormant_eligible`] and not kept open ([`Space::open`]): the space is
-/// its header and counts alone (the collapsed form), whatever the rows.
+/// The space is folded as DORMANT ([`crate::bands::dormant`]): its header
+/// and counts alone (the collapsed form), whatever the rows.
 fn dormant(sp: &Space, cx: Cx) -> bool {
-    dormant_eligible(sp, cx) && !sp.open
+    crate::bands::dormant(sp, cx.rules())
 }
 
 /// A space Mack has not prompted for [`STALE_SPACE`] or more, with nothing
@@ -4065,13 +4037,19 @@ fn aged(a: &Agent, cx: Cx) -> bool {
 /// → (shown in place, folded). Without, none (an agent out of mind is its
 /// own one-line row: [`aged_row`]).
 fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a Agent>) {
+    split_idle_by(&sp.agents, |a| a, fold, cx)
+}
+
+/// [`split_idle`] over any list of `items` holding agents (a space band's
+/// cards, [`crate::bands::Card`]), each `agent(item)`.
+fn split_idle_by<'a, T>(items: &'a [T], agent: impl Fn(&T) -> &Agent, fold: bool, cx: Cx) -> (Vec<&'a T>, Vec<&'a T>) {
     let foldable =
         |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !a.answered && !recent_done(a, cx.now) && !marked(a);
-    let (idle, shown): (Vec<&Agent>, Vec<&Agent>) = sp.agents.iter().partition(|a| foldable(a));
+    let (idle, shown): (Vec<&T>, Vec<&T>) = items.iter().partition(|t| foldable(agent(t)));
     if idle.len() >= 2 {
         (shown, idle)
     } else {
-        (sp.agents.iter().collect(), vec![])
+        (items.iter().collect(), vec![])
     }
 }
 
@@ -4149,38 +4127,25 @@ fn promotion_rank(a: &Agent, now: f64) -> u8 {
     }
 }
 
-/// The spaces the agents section draws, in [`space_order`]: every space
-/// (the dock's, [`space_list`]), even one with nothing in it but its home,
-/// and a `@space_hidden` session only while it holds agents; in space
-/// scope, just the client's session, whatever it holds. (`@spaces` off,
-/// the classic sidebar: sessions, not spaces, so only those with agents.)
+/// The spaces the agents section draws in the scope, in [`space_order`]
+/// ([`crate::bands::groups`]): what the accounting walks.
 fn groups(view: &ViewModel) -> Vec<&Space> {
-    let listed = |s: &Space| view.shells && !s.hidden || !bare_group(view, s);
-    let mut v: Vec<&Space> = match &view.scope.session {
-        Some(s) => view.spaces.iter().filter(|sp| &sp.name == s).collect(),
-        None => view.spaces.iter().filter(|s| listed(s)).collect(),
-    };
-    v.sort_by_key(|s| space_order(s));
-    v
+    crate::bands::groups(view)
 }
 
-/// Nothing to list under a space's header: no agent, no shell.
+/// Nothing to list under a space's header: no agent, no shell
+/// ([`crate::bands::bare_group`]).
 fn bare_group(view: &ViewModel, sp: &Space) -> bool {
-    sp.agents.is_empty() && shells_of(sp, view.shells).is_empty()
+    crate::bands::bare_group(view, sp)
 }
 
 /// The spaces the agents section draws in the frame's scope, and the ones
-/// it counts on its `… K quiet spaces` line instead. ACTIVE scope
-/// ([`crate::view::Scope::active`]) is all scope less the dormant spaces
-/// (counted on that line) and the bare ones (no agent, no shell: the dock
-/// lists them); any other scope draws [`groups`] and counts none.
+/// it counts on its `… K quiet spaces` line instead: [`bands`]' space bands
+/// and its quiet line ([`View::Spaces`]; every space band's members are its
+/// space's agents and [`shells_of`], so a group draws its space).
 fn scope_groups<'a>(view: &'a ViewModel, cx: Cx) -> (Vec<&'a Space>, Vec<&'a Space>) {
-    let gs = groups(view);
-    if !view.scope.active() || view.scope.session.is_some() {
-        return (gs, Vec::new());
-    }
-    let (quiet, shown): (Vec<&Space>, Vec<&Space>) = gs.into_iter().partition(|g| dormant(g, cx));
-    (shown.into_iter().filter(|g| !bare_group(view, g)).collect(), quiet)
+    let bs = bands(view, View::Spaces, cx.rules());
+    (crate::bands::space_bands(&bs).into_iter().map(|b| b.space).collect(), crate::bands::quiet_spaces(&bs))
 }
 
 /// ` … K quiet spaces`: active scope's dormant spaces, each a header in all
@@ -4804,12 +4769,10 @@ fn needs_cut(view: &ViewModel, cx: Cx, room: usize) -> Vec<Row> {
 
 // ---------------------------------------------------------------- the dock
 
-/// The spaces the dock lists, in [`space_order`]: every session the view
-/// holds except `@space_hidden` ones.
+/// The spaces the dock lists, in [`space_order`]: [`bands`]' dock
+/// ([`crate::bands::space_list`]).
 fn space_list(view: &ViewModel) -> Vec<&Space> {
-    let mut v: Vec<&Space> = view.spaces.iter().filter(|s| !s.hidden).collect();
-    v.sort_by_key(|s| space_order(s));
-    v
+    crate::bands::space_list(view)
 }
 
 /// A space has an agent needing attention (failed, needs you, done).

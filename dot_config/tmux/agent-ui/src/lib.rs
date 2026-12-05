@@ -55,6 +55,9 @@
 //!   glyphs, and [`needs_order`] (agent-jump.sh `list`, byte-faithful).
 //! - [`view`]: [`ViewModel`] = needs + spaces (with agents) + parked + log +
 //!   counts, and [`Core`], the read side in one struct.
+//! - [`bands`]: which section of the sidebar each agent and shell goes in,
+//!   and in what order ([`bands::bands`], by space or by state): every
+//!   renderer draws the same bands.
 //! - [`actions`]: [`Actions`] (go, next, back, goto_session, unstash, park,
 //!   close, restart_watcher, agent_pane, peek), [`pick_agent_pane`],
 //!   `watcher_age`.
@@ -85,6 +88,7 @@
 pub mod actions;
 pub mod ansi;
 pub mod answer;
+pub mod bands;
 pub mod collate;
 pub mod diff;
 pub mod events;

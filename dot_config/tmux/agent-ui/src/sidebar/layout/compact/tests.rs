@@ -670,6 +670,7 @@ fn the_message_shows_over_parked() {
         let y = f.dock.start - 1;
         assert!(f.rows[y].text().starts_with("that card"), "{:?}", f.rows[y].text());
         assert!(f.rows[y].targets.is_empty());
+        assert_eq!((f.said, plain.said), (Some(y), None), "the row it covers");
         assert_eq!(f.rows[f.dock.clone()], plain.rows[plain.dock.clone()], "the dock untouched");
     }
     // No blank row: over PARKED's row.
@@ -679,6 +680,7 @@ fn the_message_shows_over_parked() {
     let y = f.parked.start;
     let t = f.rows[y].text();
     assert!(t.starts_with(" P1 that card"), "{t:?}");
+    assert_eq!(f.said, Some(y));
     check_shape(&f, 14, h, "msg");
     assert_eq!(f.target(1, y as u16), Some(&Target::Stash));
     assert_eq!(f.target(8, y as u16), None, "the words are not the stash");
@@ -694,6 +696,7 @@ fn the_message_shows_over_parked() {
     let y = f.dock.end - 1;
     assert!(f.parked.is_empty() && f.rows[y].text().starts_with("that card"), "{:?}", f.rows[y].text());
     assert!(!f.rows[y].targets.iter().any(|(_, _, t)| *t == Target::Stash));
+    assert_eq!(f.said, Some(y), "the dock's last row, covered (the click guard keeps its chips' times)");
     let r = said(&none, 4, 40, Mode::Rail);
     assert_eq!(r.rows[r.dock.end - 1].text(), "tha…");
 }
