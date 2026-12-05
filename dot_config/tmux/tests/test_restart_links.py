@@ -143,7 +143,12 @@ class RestartLinks(unittest.TestCase):
                          AGENT_SPAWN_CLOSED_TABS="/usr/bin/true", AGENT_SPAWN_POLL="0.1",
                          TMUX_MCP_URL="http://127.0.0.1:9/mcp", TMUX_ASSISTANT_RESURRECT_DIR=str(self.res),
                          TMUX_ASSISTANT_RESURRECT_PLUGIN=str(PLUGIN), AGENT_SPAWN_BIN=str(self.bin / "agent-spawn"),
-                         NOTIFY_SH="/usr/bin/true", CLAUDE_CHANNELS_LIB="/dev/null")
+                         NOTIFY_SH="/usr/bin/true", CLAUDE_CHANNELS_LIB="/dev/null",
+                         # result/list ask agent-status (on the record's server, -S): its files are the test's
+                         AGENT_STATUS_BIN=os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
+                             "~/.cache/agent-state/target/release/agent-status"),
+                         AGENT_STATUS_CLAUDE_SESSIONS=str(self.tmp / "sessions"),
+                         AGENT_PAUSE_STATE_DIR=str(self.tmp / "pause"), AGENT_STATUS_DIR=str(self.tmp / "as"))
         self.servers = []
         self.addCleanup(self.cleanup)
 

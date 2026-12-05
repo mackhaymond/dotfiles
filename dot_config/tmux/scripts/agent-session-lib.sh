@@ -507,20 +507,18 @@ session_has_running_workflow() {
 #                            (a child of a live child belongs to that child's
 #                            ROOT: the top live ancestor; only a root carries
 #                            @agent_kids / @agent_kids_ask); unset with none.
-#                            BUSY = the child's turn is not over:
-#                            @agent_state running, needs-input or paused;
-#                            idle with @agent_pending (a gate Mack is
-#                            answering); or NOT STARTED - idle with no
-#                            @agent_turn_start (claude up, its first prompt
-#                            not submitted), or no @agent_state yet (the tab
-#                            before claude's SessionStart) - either one for at
-#                            most KIDS_START_GRACE s from @agent_kid_since,
-#                            which this plan stamps the first time it sees the
-#                            marked tab not started (and drops once it starts
-#                            or loses its mark): a child that never starts
-#                            must not hold the parent forever.
-#                            `failed` and a finished `idle` / `done` are not
-#                            busy.
+#                            BUSY = agent-status's `busy` verdict for the
+#                            child (contract §3, the one rule): run, ask or
+#                            starting is busy, paused is busy but PAUSED
+#                            (below), empty is not. `starting` reads
+#                            @agent_kid_since, which this plan stamps the
+#                            first time it sees the marked tab not started
+#                            (no @agent_state, or idle with no
+#                            @agent_turn_start) and drops once it starts or
+#                            loses its mark; a stamp this plan writes is one
+#                            agent-status has not read yet, so that child
+#                            counts as starting (what agent-status says of
+#                            it once the stamp lands).
 #   root   @agent_kids_ask = "<child id>\t<child state>\t<child @agent_detail>"
 #                            for the asking descendant (needs-input or failed)
 #                            that ranks first: UNSEEN before seen (seen = its
@@ -560,10 +558,13 @@ session_has_running_workflow() {
 # were): KIDS_RUN[P] = P's busy descendants that are NOT paused, and
 # KIDS_PAUSE[P] = the paused ones, for every live parent P. A parent held only
 # by paused children drains to `paused` (the watcher), and back to `running`
-# when one resumes. A never-started child (no state, or idle with no
-# @agent_turn_start: targeted birth makes it idle + @agent_born at once) is
-# busy only for KIDS_START_GRACE s from @agent_kid_since, which this plan
-# stamps for exactly that window and drops once it starts.
+# when one resumes. The verdicts are ONE `agent-status batch` per plan, and
+# only while some live child is counted. agent-status unreachable (missing,
+# exit 2): kids_plan still plans every write that does not hang on busy (the
+# orphan sever and its grace, @agent_child, @agent_kid_since, @agent_kids_ask,
+# @agent_kids_any), leaves @agent_kids / @agent_kids_sub as they are and
+# KIDS_RUN / KIDS_PAUSE at the last plan's answer (kids_reset leaves them),
+# and returns 1: a broken binary never releases a hold on a guess.
 #
 # LIVE PARENT: window P exists, is not the child itself, has a non-empty
 # @agent_state, is no space's home window (@space_home: the sidebar never
@@ -593,13 +594,14 @@ KIDS_US=$'\x1f'
 # orphan label), the GLOBAL @agent_kids_any (a window format resolves it
 # to the global value, so it costs no call of its own) and
 # @agent_kid_orphan_at (the orphan grace's first sighting, digits).
-KIDS_FMT="#{window_id}${KIDS_US}#{@space_hidden}${KIDS_US}#{@agent_state}${KIDS_US}#{@agent_parent}${KIDS_US}#{@agent_child}${KIDS_US}#{@agent_kids}${KIDS_US}#{@agent_since}${KIDS_US}#{@agent_turn_start}${KIDS_US}#{@agent_pending}${KIDS_US}#{@space_home}${KIDS_US}#{@agent_kid_since}${KIDS_US}#{@agent_seen_at}${KIDS_US}#{@agent_kids_sub}${KIDS_US}#{@agent_key}${KIDS_US}#{@agent_kids_any}${KIDS_US}#{@agent_kid_orphan_at}${KIDS_US}#{@agent_detail}${KIDS_US}#{@agent_kids_ask}"
-declare -A K_SEEN K_VIS K_STATE K_PARENT K_CHILD K_KIDS K_SINCE K_DET K_ASK K_TSTART K_PEND K_HOME K_KSINCE K_SEENAT KIDS_RUN
+KIDS_FMT="#{window_id}${KIDS_US}#{@space_hidden}${KIDS_US}#{@agent_state}${KIDS_US}#{@agent_parent}${KIDS_US}#{@agent_child}${KIDS_US}#{@agent_kids}${KIDS_US}#{@agent_since}${KIDS_US}#{@agent_turn_start}${KIDS_US}#{@space_home}${KIDS_US}#{@agent_kid_since}${KIDS_US}#{@agent_seen_at}${KIDS_US}#{@agent_kids_sub}${KIDS_US}#{@agent_key}${KIDS_US}#{@agent_kids_any}${KIDS_US}#{@agent_kid_orphan_at}${KIDS_US}#{@agent_detail}${KIDS_US}#{@agent_kids_ask}"
+declare -A K_SEEN K_VIS K_STATE K_PARENT K_CHILD K_KIDS K_SINCE K_DET K_ASK K_TSTART K_HOME K_KSINCE K_SEENAT KIDS_RUN
 declare -A K_SUB K_KEY K_OAT KIDS_PAUSE
 # K_EXIST: every window the read listed, kid fields or not (the caller sets
 # it for EVERY row, before its filter): a parent missing from it is GONE.
 declare -A K_EXIST
-# How long a marked tab that has not started counts as busy (see BUSY).
+# agent-status's KIDS_START_GRACE (how long a not-started child is
+# `starting`); the watcher's GC hold reads it.
 KIDS_START_GRACE=60
 # How long a parent that still exists may have no @agent_state before its
 # children are orphaned (see ORPHAN): a codex session switch runs
@@ -613,13 +615,15 @@ K_KANY=""  # @agent_kids_any (global) as read
 
 kids_reset() {
     K_SEEN=(); K_VIS=(); K_STATE=(); K_PARENT=(); K_CHILD=(); K_KIDS=()
-    K_SINCE=(); K_DET=(); K_ASK=(); K_TSTART=(); K_PEND=(); K_HOME=(); K_KSINCE=(); K_SEENAT=()
-    K_SUB=(); K_KEY=(); K_OAT=(); K_EXIST=(); KIDS_PAUSE=()
-    KIDS_RUN=(); K_WINS=(); KIDS_CMD=(); K_ANY=""; K_KANY=""
+    K_SINCE=(); K_DET=(); K_ASK=(); K_TSTART=(); K_HOME=(); K_KSINCE=(); K_SEENAT=()
+    K_SUB=(); K_KEY=(); K_OAT=(); K_EXIST=()
+    K_WINS=(); KIDS_CMD=(); K_ANY=""; K_KANY=""
 }
 
 # kids_row WIN HIDDEN STATE PARENT CHILD KIDS SINCE DETAIL ASK TURN_START
-# PENDING HOME KID_SINCE SEEN_AT [KIDS_SUB KEY KIDS_ANY ORPHAN_AT]: one row of a window
+# _ HOME KID_SINCE SEEN_AT [KIDS_SUB KEY KIDS_ANY ORPHAN_AT]: one row of a window
+# (the 11th argument, once @agent_pending, is ignored: the watcher still
+# passes it)
 # (a window linked into several sessions
 # comes once per link: its fields are taken from the first, and it is visible
 # if ANY link's session is not hidden). Callers may skip rows with no state
@@ -632,7 +636,7 @@ kids_row() {
         K_SEEN[$w]=1; K_WINS+=("$w")
         K_STATE[$w]="$3"; K_PARENT[$w]="$4"; K_CHILD[$w]="$5"; K_KIDS[$w]="$6"
         K_SINCE[$w]="$7"; K_DET[$w]="$8"; K_ASK[$w]="$9"
-        K_TSTART[$w]="${10:-}"; K_PEND[$w]="${11:-}"; K_HOME[$w]="${12:-}"
+        K_TSTART[$w]="${10:-}"; K_HOME[$w]="${12:-}"
         K_KSINCE[$w]="${13:-}"; K_SEENAT[$w]="${14:-}"
         K_SUB[$w]="${15:-}"; K_KEY[$w]="${16:-}"; K_OAT[$w]="${18:-}"
         [ -z "$4$5$6$9${13:-}${15:-}${18:-}" ] || K_ANY=1
@@ -642,21 +646,26 @@ kids_row() {
     case "$2" in ''|0) K_VIS[$w]=1 ;; esac
 }
 
-# kids_busy WIN NOW KID_SINCE: is this child's turn not over (see BUSY
-# above)? 0 = busy, 2 = busy but PAUSED, 1 = not busy. KID_SINCE is the
-# (planned) @agent_kid_since, digits. (Callers under set -e: `|| rc=$?`.)
-kids_busy() {
-    case "${K_STATE[$1]}" in
-        running|needs-input) return 0 ;;
-        paused) return 2 ;;
-        '') [ $(( $2 - 10#${3:-0} )) -lt "$KIDS_START_GRACE" ] ;;
-        idle) [ -n "${K_PEND[$1]}" ] && return 0
-              [ -z "${K_TSTART[$1]}" ] || return 1
-              # Born (or up) but its first prompt never went in: busy for
-              # the grace only (A2), the same clock as a stateless tab's.
-              [ $(( $2 - 10#${3:-0} )) -lt "$KIDS_START_GRACE" ] ;;
-        *) return 1 ;;
-    esac
+# kids_verdicts WIN...: K_BUSY[WIN] = 0 busy, 2 busy but PAUSED, 1 not busy,
+# from agent-status's `busy` verdict (see BUSY above), ONE batch call for all.
+# Status 1 when agent-status cannot answer (nothing set).
+declare -A K_BUSY
+kids_verdicts() {
+    local in out line val i=0 w
+    local -a wins=("$@")
+    K_BUSY=()
+    printf -v in '%s busy\n' "$@"
+    in="${in%$'\n'}"                  # the here-string adds its own
+    out=$("${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" batch <<<"$in" 2>/dev/null) || return 1
+    # CODE TAB VALUE TAB WHY, VALUE maybe empty (no IFS split: tab is IFS
+    # whitespace).
+    while read -r line; do
+        w="${wins[$i]:-}"; i=$((i + 1))
+        [ -n "$w" ] || continue
+        val="${line#*$'\t'}"; val="${val%%$'\t'*}"
+        case "$val" in run|ask|starting) K_BUSY[$w]=0 ;; paused) K_BUSY[$w]=2 ;; *) K_BUSY[$w]=1 ;; esac
+    done <<<"$out"
+    [ "$i" -eq "${#wins[@]}" ]
 }
 
 # kids_set WIN OPT WANT HAVE: append the write (or unset) that takes HAVE to
@@ -673,14 +682,20 @@ kids_set() {
 kids_plan() {
     local w p r st e rk sa cur want now ks n rc any=""
     local -A want_child=() root=() want_ks=() n_tot=() n_run=() ask_w=() ask_r=() ask_e=() seen=()
-    local -A sever=() s_tot=() s_busy=() s_run=() s_pause=() want_oat=()
-    KIDS_CMD=(); KIDS_RUN=(); KIDS_PAUSE=()
+    local -A sever=() s_tot=() s_busy=() s_run=() s_pause=() want_oat=() new_ks=()
+    local unknown=""
+    KIDS_CMD=()
     # COST: the watcher plans every tick. Nobody delegating (no kid field
     # anywhere) is the common case, and returns here; otherwise only the
     # windows involved reach kids_set. Measured 2026-11-17, builtins only:
     # 25 agent rows through kids_row + this plan, ~0.5 ms with nobody
-    # delegating, ~1 ms with five children.
-    [ -n "$K_ANY" ] || return 0
+    # delegating, ~1 ms with five children; plus the one agent-status fork
+    # while a live child is counted (~13 ms on a small server).
+    # TEMPORARY on the watcher's path: once `agent-status serve` publishes
+    # @agent_busy (contract §5.3), the watcher should pass it as a kids_row
+    # field (contract §7's lib row) so its tick stops forking; the fresh
+    # batch stays for kids_reconcile (the indicator's Stop hold).
+    [ -n "$K_ANY" ] || { KIDS_RUN=(); KIDS_PAUSE=(); return 0; }
     printf -v now '%(%s)T' -1
     # 1. Who is a live child of whom (the immediate parent), and the
     #    not-started stamp of every marked tab that has not started - no
@@ -714,7 +729,7 @@ kids_plan() {
         any=1
         if [ -z "${K_STATE[$w]}" ] || { [ "${K_STATE[$w]}" = idle ] && [ -z "${K_TSTART[$w]}" ]; }; then
             ks="${K_KSINCE[$w]}"
-            case "$ks" in ''|*[!0-9]*) ks="$now" ;; esac
+            case "$ks" in ''|*[!0-9]*) ks="$now"; new_ks[$w]=1 ;; esac
             want_ks[$w]="$ks"
         fi
         [ "$p" != "$w" ] && [ -n "${K_SEEN[$p]+x}" ] \
@@ -731,11 +746,18 @@ kids_plan() {
         done
         [ -z "${want_child[$r]:-}" ] && root[$w]="$r"
     done
-    # 3. Count and rank every live descendant toward its root.
+    # 3. Count and rank every live descendant toward its root, busy as
+    #    agent-status says (a stamp written by this plan: starting). Not
+    #    answered: busy is unknown (see BUSY above).
+    if [ "${#root[@]}" -gt 0 ]; then
+        kids_verdicts "${!root[@]}" || unknown=1
+    fi
+    [ -n "$unknown" ] || { KIDS_RUN=(); KIDS_PAUSE=(); }
     for w in "${!root[@]}"; do
         r="${root[$w]}"
         n_tot[$r]=$(( ${n_tot[$r]:-0} + 1 ))
-        rc=0; kids_busy "$w" "$now" "${want_ks[$w]:-}" || rc=$?
+        rc="${K_BUSY[$w]:-1}"
+        [ -z "${new_ks[$w]:-}" ] || rc=0
         [ "$rc" = 1 ] || n_run[$r]=$(( ${n_run[$r]:-0} + 1 ))
         # Every ancestor's own subtree (@agent_kids_sub, KIDS_RUN/PAUSE):
         # up the immediate parents to the root (step 2 bounded the chain).
@@ -780,18 +802,20 @@ kids_plan() {
         kids_set "$w" @agent_kid_orphan_at "${want_oat[$w]:-}" "${K_OAT[$w]}"
         kids_set "$w" @agent_child "${want_child[$w]:-}" "${K_CHILD[$w]}"
         kids_set "$w" @agent_kid_since "${want_ks[$w]:-}" "${K_KSINCE[$w]}"
-        want=""
-        if [ -n "${s_tot[$w]:-}" ]; then
-            want="${s_tot[$w]} ${s_busy[$w]:-0}"
-            KIDS_RUN[$w]="${s_run[$w]:-0}"
-            KIDS_PAUSE[$w]="${s_pause[$w]:-0}"
+        if [ -z "$unknown" ]; then
+            want=""
+            if [ -n "${s_tot[$w]:-}" ]; then
+                want="${s_tot[$w]} ${s_busy[$w]:-0}"
+                KIDS_RUN[$w]="${s_run[$w]:-0}"
+                KIDS_PAUSE[$w]="${s_pause[$w]:-0}"
+            fi
+            kids_set "$w" @agent_kids_sub "$want" "${K_SUB[$w]}"
+            want=""
+            if [ -n "${n_tot[$w]:-}" ]; then
+                want="${n_tot[$w]} ${n_run[$w]:-0}"
+            fi
+            kids_set "$w" @agent_kids "$want" "${K_KIDS[$w]}"
         fi
-        kids_set "$w" @agent_kids_sub "$want" "${K_SUB[$w]}"
-        want=""
-        if [ -n "${n_tot[$w]:-}" ]; then
-            want="${n_tot[$w]} ${n_run[$w]:-0}"
-        fi
-        kids_set "$w" @agent_kids "$want" "${K_KIDS[$w]}"
         want=""
         if [ -n "${ask_w[$w]:-}" ]; then
             cur="${ask_w[$w]}"
@@ -806,7 +830,7 @@ kids_plan() {
     elif [ -z "$any" ] && [ -n "$K_KANY" ]; then
         KIDS_CMD+=(${KIDS_CMD[0]+\;} set-option -gu @agent_kids_any)
     fi
-    return 0
+    [ -z "$unknown" ]
 }
 
 kids_apply() {
@@ -814,24 +838,27 @@ kids_apply() {
     tmux "${KIDS_CMD[@]}" >/dev/null 2>&1 || true
 }
 
-# kids_reconcile: the whole thing, standalone - ONE `list-windows -a` read and
-# at most ONE write; KIDS_RUN is then the live answer. The indicator runs it
+# kids_reconcile: the whole thing, standalone - ONE `list-windows -a` read,
+# one agent-status batch (while a live child is counted) and at most ONE
+# write; KIDS_RUN is then the live answer. The indicator runs it
 # on a child's state-changing event (so the parent moves at once) and on a
 # parent's Stop (so the hold is decided on the children as they are, not on
 # an @agent_kids two racing reconciles may have left stale); the watcher
-# instead folds its own per-tick read through kids_row (no extra fork).
-# Returns 1 when the read failed (nothing is known).
+# instead folds its own per-tick read through kids_row.
+# Returns 1 when the read failed (nothing is known) or agent-status did
+# (busy unknown: the rest is still written, see BUSY above).
 kids_reconcile() {
-    local rows w h st p c k si ts pd hm ks sa sub key kany oat d a
+    local rows w h st p c k si ts hm ks sa sub key kany oat d a rc=0
     rows=$(tmux list-windows -a -F "$KIDS_FMT" 2>/dev/null) || return 1
     kids_reset
-    while IFS="$KIDS_US" read -r w h st p c k si ts pd hm ks sa sub key kany oat d a; do
+    while IFS="$KIDS_US" read -r w h st p c k si ts hm ks sa sub key kany oat d a; do
         [ -z "$w" ] || K_EXIST[$w]=1
         # (kany: the global, on every row - so a stale guard is cleared here
         # even when no window carries a kid field any more.)
         [ -n "$st$p$c$k$a$ks$sub$kany" ] || continue
-        kids_row "$w" "$h" "$st" "$p" "$c" "$k" "$si" "$d" "$a" "$ts" "$pd" "$hm" "$ks" "$sa" "$sub" "$key" "$kany" "$oat"
+        kids_row "$w" "$h" "$st" "$p" "$c" "$k" "$si" "$d" "$a" "$ts" "" "$hm" "$ks" "$sa" "$sub" "$key" "$kany" "$oat"
     done <<<"$rows"
-    kids_plan
+    kids_plan || rc=1
     kids_apply
+    return "$rc"
 }

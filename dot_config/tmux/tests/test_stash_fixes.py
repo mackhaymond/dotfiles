@@ -4,9 +4,6 @@
     pending, ...) — the client's own session first, then an attached visible
     one; from outside tmux the bare display-message answered tmux's best
     session, which was `agents` whenever tmux-pty-mcp had just opened a window;
-  - suspend_agent's final "still parked?" test and the SIGTERM happen under
-    the stash lock, AFTER the 0.6s snapshot — an unpark during the snapshot no
-    longer gets its agent killed;
   - a pending resume (home already, @stash_session still set) is reachable
     while other tabs are parked: unstash-many resumes it, the picker lists it;
   - a space's home tab is never parked or sent;
@@ -236,75 +233,6 @@ class PendingResume(Base):
         ids = [r.split("\t")[0] for r in rows]
         self.assertEqual(ids, [self.parked, self.pending])
         self.assertIn("resume pending", rows[1])
-
-
-class SuspendRace(Base):
-    """Bug 2: an unpark during the snapshot must not get the agent killed."""
-
-    def setUp(self):
-        super().setUp()
-        self.new_window("main")
-        fake = Path(self.tmp, "claude")
-        shutil.copy("/bin/sleep", fake)
-        self.w = self.t("new-window", "-d", "-t", "main:", "-P", "-F", "#{window_id}",
-                        f"exec '{fake}' 300")
-        # Kept after the kill, so the window's options can still be read.
-        self.t("set", "-w", "-t", self.w, "remain-on-exit", "on")
-        self.pane = self.t("display", "-p", "-t", self.w, "#{pane_id}")
-        self.pid = int(self.t("display", "-p", "-t", self.w, "#{pane_pid}"))
-        for _ in range(50):
-            if "claude" in subprocess.run(["ps", "-p", str(self.pid), "-o", "comm="],
-                                          capture_output=True, text=True).stdout:
-                break
-            time.sleep(0.05)
-        self.park_by_hand(self.w, origin="main")
-
-    def suspend(self, snapshot):
-        S = "\x1f"
-        return self.source(f"""
-TERM_WAIT=2
-live_sessions() {{ printf '%s{S}%s{S}idle{S}%s{S}%s{S}%s\\n' {self.pid} {SID} '{self.w}' '{self.pane}' '{self.tmp}'; }}
-pid_in_window() {{ return 0; }}
-is_working() {{ return 1; }}
-has_unsent_input() {{ return 1; }}
-session_has_running_workflow() {{ return 1; }}
-session_has_running_subagent() {{ return 1; }}
-has_live_cua() {{ return 1; }}
-save_state() {{ :; }}
-snapshot_pane() {{ {snapshot}; }}
-suspend_agent '{self.w}'
-""")
-
-    def alive(self):
-        return subprocess.run(["kill", "-0", str(self.pid)], capture_output=True).returncode == 0
-
-    def test_unparked_during_the_snapshot_is_left_running(self):
-        # prefix+h lands while the snapshot sleeps: the window goes home.
-        self.suspend("tmux move-window -s \"$1\" -t main:")
-        time.sleep(0.3)
-        self.assertTrue(self.alive())
-        self.assertEqual(self.t("show", "-wqv", "-t", self.w, "@stash_session"), "")
-
-    def test_still_parked_it_is_suspended(self):
-        self.suspend(":")
-        for _ in range(60):
-            if not self.alive():
-                break
-            time.sleep(0.05)
-        self.assertFalse(self.alive())
-        self.assertEqual(self.t("show", "-wqv", "-t", self.w, "@stash_session"), SID)
-
-    def test_the_kill_waits_for_a_held_lock_and_rechecks(self):
-        # An unstash holding the lock while it moves the window home: the
-        # suspend waits for it, then sees the window has gone.
-        lock = os.path.join(self.tmp, f"tmux-stash.{os.getuid()}.lock")
-        snap = (f"mkdir '{lock}'; "
-                f"( sleep 0.5; tmux move-window -s \"$1\" -t main:; rm -rf '{lock}' ) & "
-                f"echo $! > '{lock}/pid'")
-        self.suspend(snap)
-        time.sleep(0.3)
-        self.assertTrue(self.alive())
-        self.assertEqual(self.session_of(self.w), "main")
 
 
 class HomeTab(Base):

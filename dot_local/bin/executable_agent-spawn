@@ -34,13 +34,13 @@ of them, run --json one.
 
 Turns: spawn and send each record one; a turn the child starts otherwise (a
 message_agent follow-up, a wake-up: a newer @agent_turn_start, or a new turn
-id after a finished turn) is recorded as the next turn by any read. A turn is
-over at an @agent_turn_end that matches it (by turn id; by epoch when the id
-is `-`) while @agent_state is not running or paused and no @agent_kids_hold
-is set; a `paused` verdict is reported as paused, never done. result reads
-the latest turn (--turn N an earlier one). wait ends at once on needs-input or
-failed, even with --all; on a child whose latest turn was already collected
-it first gives a new turn AGENT_SPAWN_FOLLOWUP_GRACE (15) s to start.
+id after a finished turn) is recorded as the next turn by any read. Over or
+not is agent-status's `final_for_spawn` ($AGENT_STATUS_BIN; none: exit 1),
+done only at the end of a turn that started after the message; limited reads
+failed "rate limited". result reads the latest turn (--turn N an earlier
+one). wait ends at once on needs-input or failed, even with --all; on a child
+whose latest turn was already collected it first gives a new turn
+AGENT_SPAWN_FOLLOWUP_GRACE (15) s to start.
 
 Ownership: send, cancel, close, wait and result refuse a caller that resolves
 to an agent window other than the child's parent (13). A caller that resolves
@@ -85,12 +85,13 @@ import urllib.error
 import urllib.request
 
 EXIT_DONE, EXIT_ERR, EXIT_USAGE = 0, 1, 2
-EXIT_NEEDS, EXIT_FAILED, EXIT_GONE, EXIT_REFUSED, EXIT_TIMEOUT = 10, 11, 12, 13, 75
+EXIT_NEEDS, EXIT_FAILED, EXIT_GONE, EXIT_REFUSED, EXIT_PAUSED, EXIT_TIMEOUT = 10, 11, 12, 13, 14, 75
 STATUS_EXIT = {"done": EXIT_DONE, "needs-input": EXIT_NEEDS, "failed": EXIT_FAILED,
-               "gone": EXIT_GONE, "cancelled": EXIT_GONE}
-FINAL = ("done", "needs-input", "failed", "gone", "cancelled")
+               "gone": EXIT_GONE, "cancelled": EXIT_GONE, "paused": EXIT_PAUSED}
+FINAL = ("done", "needs-input", "failed", "gone", "cancelled", "paused")
 
 HOME = os.path.expanduser("~")
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.join(HOME, ".local/bin/agent-status")
 STATE = (os.environ.get("AGENT_SPAWN_DIR") or os.environ.get("AGENT_SPAWN_STATE")
          or os.path.join(HOME, ".local/state/agent-spawn"))
 SCRIPTS = os.path.join(HOME, ".config/tmux/scripts")
@@ -201,15 +202,14 @@ def server_of(tm):
     return {"start_time": st, "socket": os.path.realpath(sock)}
 
 
-ROW_FIELDS = ("start", "pane", "win", "spawn_id", "state", "since", "turn_start", "turn_origin",
-              "turn_end", "kid_since", "result", "reply_at", "kind", "harness", "key", "tty",
-              "rollout", "record", "cwd", "kids_hold", "limit", "detail")
+# Identity and bookkeeping only: the child's status is its agent-status
+# record (row["rec"]). turn_end is read only for its id (the Record has none).
+ROW_FIELDS = ("start", "pane", "win", "spawn_id", "state", "turn_start", "turn_end", "kid_since", "result",
+              "reply_at", "kind", "harness", "key", "tty", "rollout", "record", "cwd")
 ROW_FMT = US.join("#{%s}" % f for f in (
-    "start_time", "pane_id", "window_id", "@agent_spawn_id", "@agent_state", "@agent_since",
-    "@agent_turn_start", "@agent_turn_origin", "@agent_turn_end", "@agent_kid_since",
-    "@agent_spawn_result", "@agent_reply_at", "@agent_kind", "@agent_harness", "@agent_key",
-    "pane_tty", "@agent_rollout", "@agent_record", "pane_current_path", "@agent_kids_hold", "@agent_limit",
-    "@agent_detail"))
+    "start_time", "pane_id", "window_id", "@agent_spawn_id", "@agent_state", "@agent_turn_start",
+    "@agent_turn_end", "@agent_kid_since", "@agent_spawn_result", "@agent_reply_at", "@agent_kind",
+    "@agent_harness", "@agent_key", "pane_tty", "@agent_rollout", "@agent_record", "pane_current_path"))
 
 
 def pane_rows(tm):
@@ -240,6 +240,46 @@ def window_rows(tm):
 
 def hidden(v):
     return v not in ("", "0")
+
+
+def agent_status(tm, *args):
+    """agent-status ARGS on tm's server (its stdout; exit 1 is an answer,
+    e.g. `get` on a window with no record). Missing or failing (exit 2):
+    Fail(1), never a guessed verdict."""
+    argv = [AGENT_STATUS] + (["-S", tm.socket] if tm.socket else []) + list(args)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Fail(EXIT_ERR, "agent-status unavailable: %s" % one_line(str(e), 200))
+    if r.returncode not in (0, 1):
+        raise Fail(EXIT_ERR, "agent-status unavailable: %s" % (one_line(r.stderr, 200) or "exit %d" % r.returncode))
+    return r.stdout
+
+
+def status_of(tm, win):
+    """WIN's agent-status Record (its contract's 2.3, with the verdicts `v`),
+    or None when WIN closed after its row was read (`get` exits 2)."""
+    try:
+        return json.loads(agent_status(tm, "get", win, "--json"))
+    except Fail:
+        if (tm.out("display-message", "-p", "-t", win, "#{window_id}") or "").strip() != win:
+            return None
+        raise
+
+
+def attach_records(tm, rows):
+    """One `agent-status list --all --json` for tm's server: each row gets
+    its window's Record as row["rec"]; a row whose window the snapshot lacks
+    (closed since list-panes) is dropped, so it reads gone. Returns rows."""
+    if not rows:
+        return rows
+    snap = json.loads(agent_status(tm, "list", "--all", "--json"))
+    recs = {r.get("window_id"): r for r in snap.get("agents") or []}
+    for p in [p for p, r in rows.items() if r["win"] not in recs]:
+        del rows[p]
+    for r in rows.values():
+        r["rec"] = recs[r["win"]]
+    return rows
 
 
 # ---------------------------------------------------------------- registry
@@ -786,27 +826,6 @@ def read_transcript(kind, sid, path):
 
 # ---------------------------------------------------------------- observe
 
-def origin_tid(row):
-    o = (row.get("turn_origin") or "").split()
-    return o[1] if len(o) >= 2 and o[1] != "-" else None
-
-
-def turn_ended(row, ts):
-    """The end of the turn that started at TS, from @agent_turn_end "<epoch>
-    <id|-> <verdict>", or None. With a turn id on both sides only the ids are
-    compared (A13); with `-` on either (copilot, agy, the watcher's own ends)
-    the end must be at or after TS."""
-    end = (row.get("turn_end") or "").split()
-    if len(end) < 3 or not end[0].isdigit():
-        return None
-    tid = origin_tid(row)
-    if tid and end[1] != "-":
-        ok = end[1] == tid
-    else:
-        ok = int(end[0]) >= ts
-    return (int(end[0]), end[1], end[2]) if ok else None
-
-
 def startup_dialog(tm, pane):
     o = tm.out("capture-pane", "-p", "-t", pane) or ""
     for line in o.splitlines():
@@ -822,7 +841,7 @@ def refresh(meta, row):
     Returns the (possibly updated) meta."""
     if row is None or not meta.get("turns"):
         return meta
-    ts, tid = digits(row["turn_start"]), origin_tid(row)
+    ts, tid = row["rec"]["turn"]["start"] or 0, row["rec"]["turn"]["id"]
 
     def new_turn(m):
         last = m["turns"][-1]
@@ -912,8 +931,11 @@ def observe(meta, row, tm=None, t=None):
 
 def observe_live(meta, row, tm=None, t=None):
     """The latest turn's (status, state, detail, changes) from a live row
-    (None: the tab is gone); changes = turn fields to record. Call refresh()
-    first so a turn started without `send` is its own turn."""
+    (None: the tab is gone) and its agent-status record (row["rec"]);
+    changes = turn fields to record. Call refresh() first so a turn started
+    without `send` is its own turn. The record's `final_for_spawn` decides;
+    agent-spawn adds only "started after the message" and, for done, the
+    end of that turn."""
     t = t or now()
     turns = meta.get("turns") or [{}]
     turn = turns[-1]
@@ -926,57 +948,53 @@ def observe_live(meta, row, tm=None, t=None):
             return turn["status"], "", "finished; the tab is gone", ch
         why = "closed" if meta.get("closed_at") else "the tab is gone"
         return "gone", "", why, ch
-    state = row["state"]
-    since = digits(row["since"])
-    ts = digits(row["turn_start"])
-    tid = origin_tid(row)
+    rec, state = row["rec"], row["state"]
+    tr, fin = rec["turn"], rec["v"]["final_for_spawn"]["value"]
+    ts, tid = tr["start"] or 0, tr["id"]
     prev_ts = turns[-2].get("turn_start") if len(turns) > 1 else None
     if turn.get("implicit"):
         started = ts >= sent > 0
     elif len(turns) > 1 and not tid:
         # A `send` follow-up with no turn id: strictly after the message, or
         # running a turn newer than the previous one.
-        started = ts > sent or (state == "running" and bool(prev_ts) and ts > prev_ts)
+        started = ts > sent or (tr["open"] and bool(prev_ts) and ts > prev_ts)
     else:
         started = ts >= sent and ts > 0
-    fresh = started or since >= sent
-    detail = row.get("detail", "")
-    if state == "needs-input" and fresh:
+    fresh = started or (rec["since"] or 0) >= sent
+    detail = (rec["ask"] or {}).get("detail") or rec["detail"]["text"]
+    limited = "rate limited" + (": " + one_line(rec["limit"]["kind"]) if (rec["limit"] or {}).get("kind") else "")
+    if fin == "needs-input" and fresh:
         return "needs-input", state, detail, ch
-    if state == "failed" and fresh:
+    if fin == "failed" and fresh:
         return "failed", state, detail or "failed", ch
     if started:
         if turn.get("turn_start") != ts:
             ch["turn_start"] = ts
         if tid and turn.get("turn_id") != tid:
             ch["turn_id"] = tid
-        end = turn_ended(row, ts)
-        # Not over while running or paused or held for its own kids
-        # (@agent_kids_hold): a held Stop writes its turn end (real id,
-        # `loud`) while the state stays running, and the paused drain can then
-        # flip it to paused. A `paused` verdict is not over either.
-        held = state in ("running", "paused") or bool(row.get("kids_hold"))
-        if end and (end[2] == "paused" or state == "paused"):
+        if fin == "paused":
             if turn.get("status") != "paused":
                 ch["status"] = "paused"
             return "paused", state, detail or "paused by agent-pause", ch
-        if end and not held:
-            st = "failed" if end[2] in ("failed", "limited") else "done"
-            det = "rate limited" if end[2] == "limited" else detail
-            if turn.get("status") != st or turn.get("turn_end") != end[0] or turn.get("end_id") != end[1]:
-                ch.update(status=st, turn_end=end[0], end_id=end[1])
-            return st, state, det, ch
-        if row.get("limit"):
-            return "failed", state, "rate limited: " + one_line(row["limit"]), ch
+        if fin == "limited" or (fin == "done" and tr["end"]):
+            st = "failed" if fin == "limited" else "done"
+            # The end's id (bookkeeping, the Record has none): `-` is the
+            # watcher's or a no-ids harness's end, which a death in the same
+            # second overrides (observe).
+            te = (row.get("turn_end") or "").split()
+            end_id = te[1] if len(te) >= 2 and digits(te[0]) == tr["end"] else "-"
+            if turn.get("status") != st or turn.get("turn_end") != tr["end"] or turn.get("end_id") != end_id:
+                ch.update(status=st, turn_end=tr["end"], end_id=end_id)
+            return st, state, limited if fin == "limited" else detail, ch
         if turn.get("status") != "running":
             ch["status"] = "running"
-        return ("paused" if state == "paused" else "running"), state, detail, ch
-    # Not started. A child still busy (an earlier turn, a held one, paused)
-    # has the message queued: running, no grace, no dialog scan.
-    if state in ("running", "paused") or row.get("kids_hold"):
-        return ("paused" if state == "paused" else "running"), state, detail, ch
-    if row.get("limit") and fresh:
-        return "failed", state, "rate limited: " + one_line(row["limit"]), ch
+        return "running", state, detail, ch
+    # Not started. A child still working has the message queued: running,
+    # no grace, no dialog scan.
+    if fin in (None, "paused"):
+        return ("paused" if fin else "running"), state, detail, ch
+    if fin == "limited" and fresh:
+        return "failed", state, limited, ch
     if tm is not None and t - sent >= DIALOG_AFTER:
         d = startup_dialog(tm, row["pane"])
         if d:
@@ -1003,7 +1021,12 @@ def record_changes(sid, n, ch):
 
 
 def look(meta, row, tm=None):
-    """refresh + observe + record: (meta, status, state, detail)."""
+    """status_of (unless attach_records gave the row its record) + refresh +
+    observe + record: (meta, status, state, detail)."""
+    if row is not None and "rec" not in row:
+        row["rec"] = status_of(tm, row["win"])
+    if row is not None and row["rec"] is None:    # closed since the row was read
+        row = None
     meta = refresh(meta, row)
     st, state, detail, ch = observe(meta, row, tm)
     if ch:
@@ -1132,6 +1155,8 @@ def collect(meta, rows, tm, turn_n=None, max_chars=None, mark_read=True):
     sid = meta["id"]
     row = child_row(meta, rows)
     meta, st, state, detail = look(meta, row, tm)
+    if row is not None and row["rec"] is None:
+        row = None
     turns = meta.get("turns") or []
     latest = turns[-1]["n"] if turns else 1
     n = turn_n or latest
@@ -1547,8 +1572,9 @@ def wait_ids(ids, mode="all", timeout=540, mark_read=True):
         done, cache = {}, {}
         for i, m in list(metas.items()):
             key = (m.get("server") or {}).get("socket", "")
-            if key not in cache:
-                cache[key] = live_tm(m)
+            if key not in cache:        # one list-panes + one agent-status per server per round
+                tm, rows = live_tm(m)
+                cache[key] = tm, attach_records(tm, rows)
             tm, rows = cache[key]
             m, st, state, detail = look(m, child_row(m, rows), tm)
             metas[i] = m
@@ -1577,7 +1603,7 @@ def exit_for(results, timed_out, mode="all"):
     codes = [STATUS_EXIT.get(r["status"]) for r in results if r["status"] in FINAL]
     if mode == "any" or not codes:
         return codes[0] if codes else EXIT_TIMEOUT
-    for c in (EXIT_FAILED, EXIT_NEEDS, EXIT_GONE):
+    for c in (EXIT_FAILED, EXIT_NEEDS, EXIT_GONE, EXIT_PAUSED):
         if c in codes:
             return c
     return EXIT_DONE
@@ -1663,11 +1689,18 @@ def list_rows(a):
         if not same and not a.all:
             continue
         key = (m.get("server") or {}).get("socket", "")
-        if key not in cache:
-            cache[key] = live_tm(m)
-        ltm, rows = cache[key]
+        if key not in cache:            # one list-panes + one agent-status per server
+            ltm, rows = live_tm(m)
+            try:
+                cache[key] = ltm, attach_records(ltm, rows), None
+            except Fail as e:
+                cache[key] = ltm, rows, e.msg
+        ltm, rows, err = cache[key]
         row = child_row(m, rows)
-        m, st, state, detail = look(m, row, ltm)
+        if err and row is not None:     # no verdict: say so, never a stale guess
+            st, state, detail = "unknown", row.get("state", ""), err
+        else:
+            m, st, state, detail = look(m, row, ltm)
         out.append({"id": i, "harness": (m.get("child") or {}).get("harness"),
                     "pane": (m.get("child") or {}).get("pane"), "window": (m.get("child") or {}).get("window"),
                     "status": st, "state": state, "detail": detail,
@@ -1795,16 +1828,17 @@ def cmd_cancel(a):
     update_meta(a.id, fn)
     log_event(a.id, "cancelled")
     tm.run("set-option", "-w", "-t", row["win"], "@agent_spawn_result", "read")
-    end0 = row.get("turn_end", "")
     for k, key in enumerate(CANCEL_KEYS.get((m.get("child") or {}).get("kind"), ["Escape"])):
         if k:
             time.sleep(0.3)
         tm.run("send-keys", "-t", row["pane"], key)
     for _ in range(2):
         time.sleep(CANCEL_WAIT)
-        o = (tm.out("display-message", "-p", "-t", row["pane"], "#{@agent_state}" + US + "#{@agent_turn_end}")
-             or "").rstrip("\n").split(US)
-        if len(o) < 2 or o[0] != "running" or o[1] != end0:
+        try:
+            if agent_status(tm, "get", row["win"], "--field", "turn.open").strip() != "1":
+                break
+        except Fail as e:               # no verdict: no more keys into an unknown screen
+            log_event(a.id, "cancel: %s" % e.msg)
             break
         tm.run("send-keys", "-t", row["pane"], "Escape")
         log_event(a.id, "still running after Escape: sent another")
@@ -1899,7 +1933,9 @@ def cmd_deliver(a):
     m, st, state, detail = look(m, row, tm)
     if row is not None and row.get("result") == "read":
         return 0
-    if st not in FINAL or st == "cancelled" or (m.get("turns") or [{}])[-1].get("status") == "cancelled":
+    # Paused is final for wait, but a wake now would reach a parent the same
+    # PAUSE stopped: the parent hears of it when it waits or reads.
+    if st not in FINAL or st in ("cancelled", "paused") or (m.get("turns") or [{}])[-1].get("status") == "cancelled":
         return 0
     # Once per (turn, status): an indicator Stop and the watcher's restore can
     # both fire for one finish.
@@ -2095,8 +2131,13 @@ def cmd_notify_closed(a):
     result = a.result
     if row is not None:
         if busy is None:
-            m, st, _, _ = look(m, row, None)
-            busy = st in ("running", "starting", "needs-input")
+            try:                        # look records a turn that ended before the close
+                row["rec"] = status_of(tm, row["win"])
+                if row["rec"] is not None:
+                    m = look(m, row, None)[0]
+                    busy = row["rec"]["v"]["busy"]["value"] != ""
+            except Fail as e:           # no verdict: the record's own last status below
+                log_event(a.id, "closed: %s" % e.msg)
         if result is None:
             result = row.get("result") or ""
     if busy is None:

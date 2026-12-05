@@ -887,9 +887,10 @@ cmd_close() {
   # closes with CLOSED_TABS_PARENT_CLOSING (nobody is told: the parent goes
   # too). One read: "win US group US ord US parent-closing" per window of a
   # family, and the children still working, for the toast.
-  local fam busy_kids
+  local fam busy_kids unk_kids
   fam="$(space_families "$sid")"
   busy_kids="$(awk -F"$US" '$5 == 1' <<<"$fam" | grep -c .)"
+  unk_kids="$(awk -F"$US" '$5 == "?"' <<<"$fam" | grep -c .)"
 
   # Every tab through the closer (closed-tabs.sh: snapshot, agent session id,
   # CMD+Z reopens it), home too, in parallel; then the session.
@@ -918,7 +919,9 @@ cmd_close() {
   fi
   t kill-session -t "$sid" 2>/dev/null
   notify
-  if ((busy_kids > 0)); then
+  if ((unk_kids > 0)); then
+    msg -k warn "closed $name · $unk_kids subagent$( ((unk_kids == 1)) || echo s) went with it, working or not unknown · ⌘Z reopens"
+  elif ((busy_kids > 0)); then
     msg -k warn "closed $name · $busy_kids subagent$( ((busy_kids == 1)) || echo s) still working went with it · ⌘Z reopens"
   else
     msg -k ok "closed $name"
@@ -933,12 +936,27 @@ cmd_close() {
 # family in tree order (0 = the root, siblings in bar order, a child's own
 # children right after it: closed-tabs.sh family_rows' order, which ⌘Z
 # replays); parent-closing: 1 for a child (its parent is in this session, so
-# it closes too); busy: 1 for a child running, asking or paused. Windows in
-# no family (and a loop, which has no root): no line.
+# it closes too); busy: 1 for a child whose agent-status `busy` verdict is
+# set (working, asking, paused or starting), asked fresh (one `list`, only
+# with a link in the session), "?" when agent-status cannot answer. Windows
+# in no family (and a loop, which has no root): no line.
 space_families() {
-  t list-windows -t "$1" -F "#{window_id}${US}#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}${US}#{@agent_state}" 2>/dev/null \
-    | awk -F"$US" -v OFS="$US" -v g="g-$(date +%s)-$$-" '
-      !($1 in here) { n++; id[n] = $1; par[$1] = $2; st[$1] = $3; here[$1] = 1 }
+  local rows out line bset=""
+  local -a f
+  rows="$(t list-windows -t "$1" -F "#{window_id}${US}#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}" 2>/dev/null)"
+  if [[ "$rows" == *"${US}@"* ]]; then
+    if out="$("${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" list 2>/dev/null)"; then
+      bset=" "
+      while IFS= read -r line; do
+        IFS="$US" read -r -a f <<<"${line//$'\t'/$US}"   # US: an empty column stays one
+        [[ -n "${f[11]:-}" ]] && bset+="${f[0]} "
+      done <<<"$out"
+    else
+      bset="?"
+    fi
+  fi
+  awk -F"$US" -v OFS="$US" -v g="g-$(date +%s)-$$-" -v bset="$bset" '
+      !($1 in here) { n++; id[n] = $1; par[$1] = $2; here[$1] = 1 }
       END {
         # Children in bar order (list-windows is in index order).
         for (i = 1; i <= n; i++) {
@@ -954,13 +972,13 @@ space_families() {
             w = stk[sp]; d = dep[sp]; sp--
             if (w in done) continue
             done[w] = 1
-            b = (w != r && (st[w] == "running" || st[w] == "paused" || st[w] ~ /^needs-/)) ? 1 : 0
+            b = (w == r) ? 0 : (bset == "?") ? "?" : index(bset, " " w " ") ? 1 : 0
             print w, g rid, ord++, (w != r ? 1 : ""), b
             if (d >= 32) continue
             for (k = nk[w]; k >= 1; k--) { c = kid[w, k]; if (!(c in done)) { stk[++sp] = c; dep[sp] = d + 1 } }
           }
         }
-      }'
+      }' <<<"$rows"
 }
 
 # ── move a tab to another space ────────────────────────────────────────────

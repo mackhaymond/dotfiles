@@ -31,27 +31,19 @@
 # Settle REFUSES, with a toast `settle: <why>` and nothing changed:
 #   not a space          the tab is in a hidden session (stash, agents, ...)
 #   home                 a space's home window (prefix Q closes the space)
-#   not an agent tab     no @agent_state: a shell (closed the usual way, ⌘W)
-#   needs you            needs-input / needs-permission: answer it first
-#   paused               @agent_paused set, or state `paused` (prefix P resumes)
-#   still working        running or anything else not finished; or, whatever
-#                        the state says, work still out: @agent_workflow (a
-#                        workflow / background subagent), @agent_cua (driving
-#                        an app), @agent_pending (still starting)
+#   not an agent tab     agent-status has no record of it: a shell (closed
+#                        the usual way, ⌘W)
+#   has running children agent-status's `family_busy`: a subagent under it,
+#                        at any depth, in its session (what close-family
+#                        closes), is working, asking, paused or starting
+#   <safe_to_close why>  agent-status's `safe_to_close` is false: "needs
+#                        you", "still working: ...", "paused: prefix P
+#                        resumes it", "rate-limited: ...", "just started"
+#   agent-status unavailable   the binary is missing or failed: never a guess
 #   pinned               @agent_pinned (prefix t unpins)
-#   has running children a live subagent under it is busy. Decided from the
-#                        LIVE family, never the derived @agent_kids /
-#                        @agent_kids_sub (they lag): every window linked under
-#                        this one, at any depth, in its session, the way
-#                        closed-tabs.sh family_rows walks it (parent =
-#                        @agent_child, else @agent_parent unless
-#                        @agent_kid_orphan), which is exactly what
-#                        close-family would close. Busy = closed-tabs' rule
-#                        (running, paused, needs-*, @agent_pending) plus any
-#                        state other than idle/done/failed/none, and the
-#                        @agent_workflow / @agent_cua / @agent_paused flags.
 #   split tab            more than one pane: a close takes one pane, so it
 #                        would not settle the tab (close it the usual way)
+# Both verdicts come from ONE `agent-status batch` (contract §3, §4).
 # If the tab turned busy between the first read and the close (re-read right
 # before it), the close is skipped and the toast says why, `… · not closed`.
 #
@@ -62,7 +54,8 @@
 # Environment (tests): CLOSED_TABS_SH, AGENT_JUMP_SH (the scripts; default
 # beside this one, else ~/.config/tmux/scripts), NOTIFY_SH (default: the
 # server's @notify_sh), AGENT_FOCUS_NOTICE (the sidebar notice; set but empty:
-# none), SETTLE_TMUX_BIN (in place of tmux).
+# none), SETTLE_TMUX_BIN (in place of tmux), AGENT_STATUS_BIN (default
+# ~/.local/bin/agent-status; it talks to $TMUX's server).
 
 set -uo pipefail
 
@@ -174,56 +167,25 @@ do_next() {
     notice
 }
 
-# The window's own state and work-out flags, in this order (own_why's args).
-SELF_FMT="#{@agent_state}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_paused}${US}#{?#{@agent_pending},1,}"
-
-# own_why STATE WORKFLOW CUA PAUSED PENDING: why this agent cannot be settled
-# on its own account (empty: it can).
-own_why() {
-    case "$1" in
-        idle|done|failed) ;;
-        "") echo "not an agent tab"; return ;;
-        needs-*) echo "needs you"; return ;;
-        paused) echo "paused"; return ;;
-        *) echo "still working"; return ;;
+# status_why WIN: why agent-status says WIN cannot be settled (empty: it
+# can). ONE batch: show (empty = no record), family_busy, safe_to_close.
+status_why() {
+    local out show fam safe
+    out=$("${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" batch 2>/dev/null <<<"$1 show
+$1 family_busy
+$1 safe_to_close") || { echo "agent-status unavailable"; return; }
+    # Lines are CODE TAB VALUE TAB WHY; VALUE may be empty (tab is IFS
+    # whitespace, so no `read` split).
+    { read -r show; read -r fam; read -r safe; } <<<"$out"
+    case "${show%%$'\t'*} ${fam%%$'\t'*} ${safe%%$'\t'*}" in
+        [01]" "[01]" "[01]) ;;
+        *) echo "agent-status unavailable"; return ;;
     esac
-    if [ -n "$4" ]; then echo "paused"
-    elif [ -n "$2" ] || [ -n "$3" ] || [ -n "$5" ]; then echo "still working"
+    show="${show#*$'\t'}"
+    if [ -z "${show%%$'\t'*}" ]; then echo "not an agent tab"
+    elif [ "${fam%%$'\t'*}" = 0 ]; then echo "has running children"
+    elif [ "${safe%%$'\t'*}" = 1 ]; then echo "${safe##*$'\t'}"
     fi
-}
-
-# kids_busy WIN: status 0 when a live subagent under WIN is busy. ONE
-# list-windows -a; the family is walked as closed-tabs.sh family_rows walks it
-# (a window's parent: @agent_child, else @agent_parent unless
-# @agent_kid_orphan; its first row decides; children only in the root's
-# session; at most 32 deep), so it judges exactly what close-family closes.
-# Busy: family_rows' own rule (running, paused, needs-*, @agent_pending), any
-# other state but idle/done/failed/none, and @agent_workflow / @agent_cua /
-# @agent_paused.
-kids_busy() {
-    t list-windows -a -F "#{window_id}${US}#{@agent_child}${US}#{@agent_parent}${US}#{@agent_kid_orphan}${US}#{session_id}${US}#{@agent_state}${US}#{?#{@agent_pending},1,}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_paused}" 2>/dev/null |
-        awk -F "$US" -v r="$1" '
-            !($1 in seen) {
-                seen[$1] = 1; sess[$1] = $5
-                st = $6
-                busy[$1] = (st != "" && st != "idle" && st != "done" && st != "failed") || $7 == "1" || $8 != "" || $9 != "" || $10 != ""
-                p = $2; if (p == "" && $4 == "") p = $3
-                if (p != "" && p != $1) { nk[p]++; kid[p, nk[p]] = $1 }
-            }
-            END {
-                if (!(r in seen)) exit 1
-                sp = 1; stk[1] = r; dep[1] = 0; done[r] = 1
-                while (sp > 0) {
-                    w = stk[sp]; d = dep[sp]; sp--
-                    if (w != r && busy[w]) exit 0
-                    if (d >= 32) continue
-                    for (k = 1; k <= nk[w]; k++) {
-                        c = kid[w, k]
-                        if (!(c in done) && sess[c] == sess[r]) { done[c] = 1; stk[++sp] = c; dep[sp] = d + 1 }
-                    }
-                }
-                exit 1
-            }'
 }
 
 do_settle() {
@@ -232,9 +194,9 @@ do_settle() {
         client_where || exit 0
         win="$cur_win"
     fi
-    local info wid hidden home state wf cua paused pending pinned panes pane label
-    info=$(t display-message -p -t "$win" "#{window_id}${US}#{@space_hidden}${US}#{@space_home}${US}${SELF_FMT}${US}#{@agent_pinned}${US}#{window_panes}${US}#{pane_id}${US}#{@notify_sh}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
-    IFS="$US" read -r wid hidden home state wf cua paused pending pinned panes pane notify_words label <<<"$info"
+    local info wid hidden home pinned panes pane label
+    info=$(t display-message -p -t "$win" "#{window_id}${US}#{@space_hidden}${US}#{@space_home}${US}#{@agent_pinned}${US}#{window_panes}${US}#{pane_id}${US}#{@notify_sh}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
+    IFS="$US" read -r wid hidden home pinned panes pane notify_words label <<<"$info"
     # display-message against a dead target can succeed with an empty expansion.
     if [ -z "$wid" ] || [ "$wid" != "$win" ]; then
         say warn "settle: that tab is gone"; exit 0
@@ -242,12 +204,10 @@ do_settle() {
     local why=""
     if [ "$hidden" = 1 ]; then why="not a space"
     elif [ -n "$home" ]; then why="home"
-    elif [ -z "$state" ]; then why="not an agent tab"
     else
-        why=$(own_why "$state" "$wf" "$cua" "$paused" "$pending")
+        why=$(status_why "$wid")
         if [ -z "$why" ]; then
             if [ -n "$pinned" ]; then why="pinned"
-            elif kids_busy "$wid"; then why="has running children"
             elif [[ "$panes" =~ ^[0-9]+$ ]] && [ "$panes" -gt 1 ]; then why="split tab · close it the usual way"
             fi
         fi
@@ -265,14 +225,11 @@ do_settle() {
     go_next "$wid" && moved=1
 
     # The last look: an idle agent that just took a message (or a workflow,
-    # an app drive, a pause) is not killed mid-turn.
-    local again
-    IFS="$US" read -r again state wf cua paused pending <<<"$(t display-message -p -t "$wid" "#{window_id}${US}${SELF_FMT}" 2>/dev/null)"
-    if [ "$again" != "$wid" ]; then
+    # a pause, a busy subagent) is not killed mid-turn.
+    if [ "$(t display-message -p -t "$wid" '#{window_id}' 2>/dev/null)" != "$wid" ]; then
         say warn "settle: that tab is gone"; exit 0
     fi
-    why=$(own_why "$state" "$wf" "$cua" "$paused" "$pending")
-    [ -z "$why" ] && kids_busy "$wid" && why="has running children"
+    why=$(status_why "$wid")
     if [ -n "$why" ]; then
         say warn "settle: $why · not closed"
         exit 0

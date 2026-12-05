@@ -42,6 +42,7 @@ SCRIPTS = TMUXDIR / "scripts"
 LAUNCH = SCRIPTS / "executable_agent-launch.sh"
 FIX = TMUXDIR / "tests/fixtures/agent-spawn"
 REAL_TMUX = shutil.which("tmux")
+STATUS_BIN = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser("~/.cache/agent-state/target/release/agent-status")
 
 
 def load_cli():
@@ -63,8 +64,8 @@ def write_exe(path, text):
 class Unit(unittest.TestCase):
     def test_exit_codes_are_pinned(self):
         self.assertEqual((AS.EXIT_DONE, AS.EXIT_NEEDS, AS.EXIT_FAILED, AS.EXIT_GONE, AS.EXIT_REFUSED,
-                          AS.EXIT_TIMEOUT, AS.EXIT_USAGE), (0, 10, 11, 12, 13, 75, 2))
-        self.assertEqual(AS.STATUS_EXIT["cancelled"], 12)
+                          AS.EXIT_PAUSED, AS.EXIT_TIMEOUT, AS.EXIT_USAGE), (0, 10, 11, 12, 13, 14, 75, 2))
+        self.assertEqual((AS.STATUS_EXIT["cancelled"], AS.STATUS_EXIT["paused"]), (12, 14))
         r = subprocess.run(["python3", str(SPAWN), "wait"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)                       # argparse usage
 
@@ -191,10 +192,17 @@ class Observe(unittest.TestCase):
         AS.write_file(AS.reg(sid, "meta.json"), json.dumps(m))
         return m
 
-    def row(self, m, **k):
+    def row(self, m, fin="done", start=None, tid=None, end=None, open_=False, since=None, ask=None,
+            limit=None, end_id=None, **k):
+        """A live row with the agent-status record fields agent-spawn reads;
+        the raw @agent_turn_end carries END_ID (default the turn id, else -)."""
         r = dict.fromkeys(AS.ROW_FIELDS, "")
-        r.update(pane="%9", win="@9", spawn_id=m["id"])
+        r.update(pane="%9", win="@9", spawn_id=m["id"], turn_start=str(start or ""),
+                 turn_end="%d %s loud" % (end, end_id or tid or "-") if end else "")
         r.update(k)
+        r["rec"] = {"turn": {"start": start, "id": tid, "end": end, "open": open_}, "since": since,
+                    "ask": ask and {"detail": ask}, "detail": {"kind": "", "text": ""},
+                    "limit": limit and {"kind": limit}, "v": {"final_for_spawn": {"value": fin}}}
         return r
 
     class NoScan:
@@ -208,36 +216,74 @@ class Observe(unittest.TestCase):
         t = self.t
         m = self.meta([{"n": 1, "sent_at": t - 900, "turn_start": t - 890, "status": "running"},
                        {"n": 2, "sent_at": t - 600, "status": "pending"}])
-        for st, hold in (("running", ""), ("idle", "1")):
-            r = self.row(m, state=st, turn_start=str(t - 890), turn_origin="user t1 -", kids_hold=hold)
-            self.assertEqual(AS.observe(m, r, self.NoScan())[0], "running")
+        # Still working (an earlier turn, its own work, kids): the message is
+        # queued. Paused: paused at once.
+        r = self.row(m, fin=None, state="idle", start=t - 890, tid="t1", end=t - 880)
+        self.assertEqual(AS.observe(m, r, self.NoScan())[0], "running")
+        r = self.row(m, fin="paused", state="paused", start=t - 890, tid="t1")
+        self.assertEqual(AS.observe(m, r, self.NoScan())[0], "paused")
 
-    def test_held_or_paused_turn_end_is_not_done(self):
+    def test_final_for_spawn_decides(self):
         t = self.t
         m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])
-        end = "%d t1 loud" % (t - 5)
-        base = dict(turn_start=str(t - 290), turn_origin="user t1 -", turn_end=end)
-        self.assertEqual(AS.observe(m, self.row(m, state="running", **base))[0], "running")
-        self.assertEqual(AS.observe(m, self.row(m, state="idle", kids_hold="1", **base))[0], "running")
-        self.assertEqual(AS.observe(m, self.row(m, state="paused", **base))[0], "paused")
-        r = self.row(m, state="idle", **dict(base, turn_end="%d t1 paused" % (t - 5)))
+        base = dict(start=t - 290, tid="t1", end=t - 5)
+        # A held or blocked Stop (its end written, still working): not over.
+        self.assertEqual(AS.observe(m, self.row(m, fin=None, state="running", **base))[0], "running")
+        self.assertEqual(AS.observe(m, self.row(m, fin=None, state="done", **base))[0], "running")
+        # Paused: final, its own outcome, never collected as done.
+        self.assertEqual(AS.observe(m, self.row(m, fin="paused", state="paused", **base))[0], "paused")
+        r = self.row(m, fin="paused", state="idle", **base)
         res = AS.collect(m, {"%9": r}, self.NoScan.__new__(self.NoScan))
         self.assertEqual((res["status"], res["result"]), ("paused", None))
         self.assertFalse(os.path.exists(AS.reg(m["id"], "reply-1.md")))
+        # An open ask (a seen gate on an idle tab too): needs-input, its words.
+        st = AS.observe(m, self.row(m, fin="needs-input", state="idle", ask="Bash: ls", **dict(base, end=None)))
+        self.assertEqual((st[0], st[2]), ("needs-input", "Bash: ls"))
+        # Rate-limited: failed, "rate limited".
+        st = AS.observe(m, self.row(m, fin="limited", state="idle", limit="weekly", **base))
+        self.assertEqual((st[0], st[2]), ("failed", "rate limited: weekly"))
+        # Done needs this turn's end; an end agent-status does not close (an
+        # older turn's) is no finish.
+        self.assertEqual(AS.observe(m, self.row(m, state="idle", **dict(base, end=None)))[0], "running")
         self.assertEqual(AS.observe(m, self.row(m, state="idle", **base))[0], "done")
 
-    def test_turn_ids_beat_epochs(self):
+    def test_a_window_closed_after_its_row_reads_gone(self):
+        # list-panes saw the child, then it closed before agent-status ran:
+        # gone (exit 12), never "agent-status unavailable".
         t = self.t
-        r = {"turn_origin": "user t2 -", "turn_end": "%d t2 loud" % (t - 100)}
-        self.assertIsNotNone(AS.turn_ended(r, t - 50))        # ids match: the epoch is not compared
-        r["turn_end"] = "%d t1 loud" % t
-        self.assertIsNone(AS.turn_ended(r, t - 50))
-        r = {"turn_origin": "user - -", "turn_end": "%d - done" % (t - 100)}
-        self.assertIsNone(AS.turn_ended(r, t - 50))
+        m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])
+
+        def bare():
+            r = self.row(m, fin=None)
+            del r["rec"]
+            return r
+
+        def fake(tm, *a):
+            if a[0] == "list":
+                return json.dumps({"agents": [dict(self.row(m)["rec"], window_id="@8")]})
+            raise AS.Fail(AS.EXIT_ERR, "agent-status unavailable: no such window: @9")
+
+        class Tm:
+            def __init__(self, live):
+                self.live = live
+
+            def out(self, *a):
+                return "@9\n" if self.live else None
+        old = AS.agent_status
+        AS.agent_status = fake
+        self.addCleanup(setattr, AS, "agent_status", old)
+        self.assertEqual(AS.attach_records(Tm(False), {"%9": bare()}), {})       # the batch snapshot
+        self.assertEqual(AS.look(m, bare(), Tm(False))[1], "gone")                # a single get
+        self.assertEqual(AS.collect(m, {"%9": bare()}, Tm(False))["status"], "gone")
+        with self.assertRaises(AS.Fail):                                          # still there: refuse
+            AS.look(m, bare(), Tm(True))
+
+    def test_unsent_follow_up_is_not_started(self):
+        t = self.t
         # A `send` turn with no ids must start strictly after the message.
         m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "done"},
                        {"n": 2, "sent_at": t - 20, "status": "pending"}])
-        r = self.row(m, state="idle", turn_start=str(t - 20), turn_origin="user - -", turn_end="%d - loud" % (t - 20))
+        r = self.row(m, state="idle", start=t - 20, end=t - 20)
         self.assertEqual(AS.observe(m, r, None)[0], "starting")
 
     def test_a_dead_harness_fails_its_turn(self):
@@ -245,22 +291,21 @@ class Observe(unittest.TestCase):
         m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])
         AS.write_file(AS.reg(m["id"], "exit.json"), json.dumps(
             {"at": t - 10, "status": 143, "signal": "SIGTERM", "last_record": "assistant tool_use Bash"}))
-        base = dict(turn_start=str(t - 290), turn_origin="user t1 -")
-        for r in (self.row(m, state="running", **base), None,
+        base = dict(start=t - 290, tid="t1")
+        for r in (self.row(m, fin=None, state="running", **base), None,
                   # the watcher's own end after the death is no finish
-                  self.row(m, state="idle", turn_end="%d - loud" % (t - 8), **base)):
+                  self.row(m, state="idle", end=t - 8, **base)):
             st, _, detail, ch = AS.observe(m, r, None)
             self.assertEqual(st, "failed", r)
             self.assertRegex(detail, r"^died: killed by SIGTERM at \d\d:\d\d:\d\d \(exit 143\); "
                                      r"last transcript record: assistant tool_use Bash$")
             self.assertEqual(ch.get("status"), "failed")
         # A real finish before the exit stays done; so does one from the same second with a turn id.
-        self.assertEqual(AS.observe(m, self.row(m, state="idle", turn_end="%d t1 loud" % (t - 20), **base))[0], "done")
-        self.assertEqual(AS.observe(m, self.row(m, state="idle", turn_end="%d t1 loud" % (t - 10), **base))[0], "done")
+        self.assertEqual(AS.observe(m, self.row(m, state="idle", end=t - 20, **base))[0], "done")
+        self.assertEqual(AS.observe(m, self.row(m, state="idle", end=t - 10, **base))[0], "done")
         # A harness Mack relaunched in that tab (a newer turn) voids the record,
         # in the row or (tab gone) in the stored turns.
-        self.assertEqual(AS.observe(m, self.row(m, state="running", turn_start=str(t - 5),
-                                                turn_origin="user t2 -"))[0], "running")
+        self.assertEqual(AS.observe(m, self.row(m, fin=None, state="running", start=t - 5, tid="t2"))[0], "running")
         m2 = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "failed"},
                         {"n": 2, "sent_at": t - 6, "turn_start": t - 5, "turn_end": t - 2, "status": "done"}])
         AS.write_file(AS.reg(m2["id"], "exit.json"), json.dumps({"at": t - 10, "status": 143, "signal": "SIGTERM"}))
@@ -269,15 +314,20 @@ class Observe(unittest.TestCase):
         # a done one keeps done with the tab gone, its real id sharing the second.
         m3 = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])
         AS.write_file(AS.reg(m3["id"], "exit.json"), json.dumps({"at": t - 10, "status": 143, "signal": "SIGTERM"}))
-        st, _, detail, ch = AS.observe(m3, self.row(m3, state="idle", turn_end="%d t1 limited" % (t - 30), **base))
+        st, _, detail, ch = AS.observe(m3, self.row(m3, fin="limited", state="idle", end=t - 30, **base))
         self.assertEqual((st, detail), ("failed", "rate limited"))
-        st, _, _, ch = AS.observe(m3, self.row(m3, state="idle", turn_end="%d t1 loud" % (t - 10), **base))
+        # The watcher's `-` end in the death's own second (no Stop: killed
+        # mid-turn) is the death, not a finish, though agent-status closes it.
+        st, _, detail, ch = AS.observe(m3, self.row(m3, state="idle", end=t - 10, end_id="-", **base))
+        self.assertEqual((st, ch.get("status")), ("failed", "failed"))
+        self.assertTrue(detail.startswith("died: killed by SIGTERM"), detail)
+        st, _, _, ch = AS.observe(m3, self.row(m3, state="idle", end=t - 10, **base))
         self.assertEqual((st, ch.get("end_id")), ("done", "t1"))
         AS.record_changes(m3["id"], 1, ch)
         self.assertEqual(AS.observe(AS.load_meta(m3["id"]), None)[0], "done")
         # A clean exit keeps a rate-limit failure's own reason.
         AS.write_file(AS.reg(m["id"], "exit.json"), json.dumps({"at": t - 10, "status": 0, "signal": None}))
-        r = self.row(m, state="idle", limit="weekly", **base)
+        r = self.row(m, fin="limited", state="idle", limit="weekly", **base)
         self.assertEqual(AS.observe(m, r, None)[1:3], ("idle", "rate limited: weekly"))
         self.assertEqual(AS.death_text({"at": t, "status": 1}).split(" at ")[0], "died: exited with status 1")
 
@@ -403,7 +453,7 @@ exec sleep 600
 """
 
 
-@unittest.skipUnless(REAL_TMUX, "tmux executable required")
+@unittest.skipUnless(REAL_TMUX and os.access(STATUS_BIN, os.X_OK), "tmux and agent-status required")
 class Live(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="u2-", dir="/tmp"))
@@ -448,7 +498,10 @@ class Live(unittest.TestCase):
                         AGENT_SPAWN_POLL="0.1", AGENT_SPAWN_BATCH_S="0", AGENT_SPAWN_DIALOG_AFTER="0",
                         AGENT_SPAWN_FOLLOWUP_GRACE="1", AGENT_SPAWN_RETRY_S="0.1", AGENT_SPAWN_CANCEL_WAIT="0.1",
                         TMUX_MCP_URL=self.mcp.url, TMUX_ASSISTANT_RESURRECT_DIR=str(self.res),
-                        AGENT_SPAWN_BIN=str(self.bin / "agent-spawn"))
+                        AGENT_SPAWN_BIN=str(self.bin / "agent-spawn"),
+                        # agent-status on this server (agent-spawn passes -S), never Mack's files
+                        AGENT_STATUS_BIN=STATUS_BIN, AGENT_STATUS_CLAUDE_SESSIONS=str(self.tmp / "sessions"),
+                        AGENT_PAUSE_STATE_DIR=str(self.tmp / "pause"), AGENT_STATUS_DIR=str(self.tmp / "as"))
         self.env.pop("AGENT_SPAWN_STATE", None)
         self.state = self.home / ".local/state/agent-spawn"
 
@@ -641,6 +694,66 @@ class Live(unittest.TestCase):
         # The same id twice is one wait.
         r = self.cli("wait", cases["failed"][0], cases["failed"][0], "--json")
         self.assertEqual(len(json.loads(r.stdout)), 1)
+
+    def test_wait_follows_agent_status(self):
+        # A paused child is final: outcome paused, exit 14, and no wake (the
+        # same PAUSE stopped its parent).
+        s, _, w = self.spawn("--", "paused")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1", kind="paused", state="paused")
+        r = self.cli("wait", s, "--json", "--timeout", "5")
+        self.assertEqual((r.returncode, json.loads(r.stdout)[0]["status"]), (14, "paused"), r.stderr)
+        self.assertEqual((self.cli("_deliver", s).returncode, self.mcp.calls), (0, []))
+        # Done, then flagged by the PAUSE (its Stop won the race): paused too.
+        s, _, w = self.spawn("--", "flagged")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1")
+        self.setw(w, **{"@agent_paused": int(time.time())})
+        self.assertEqual(self.cli("wait", s, "--timeout", "5").returncode, 14)
+        # An open ask on an idle tab (a gate Mack has seen): needs-input.
+        s, _, w = self.spawn("--", "asks")
+        self.start_turn(w, "p1")
+        self.setw(w, **{"@agent_state": "idle", "@agent_pending": int(time.time()), "@agent_detail": "Bash: ls"})
+        r = self.cli("wait", s, "--json", "--timeout", "5")
+        self.assertEqual((r.returncode, json.loads(r.stdout)[0]["detail"]), (10, "Bash: ls"), r.stderr)
+        # A blocked Stop: its end is written, but Claude says busy since: not final.
+        s, p, w = self.spawn("--", "blocked")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1", state="done")
+        (self.tmp / "sessions").mkdir()
+        sess = self.tmp / "sessions/1.json"
+
+        def claude(status):
+            ms = int(time.time() * 1000) + 500
+            sess.write_text(json.dumps({"pid": int(self.tm("display-message", "-p", "-t", p, "#{pane_pid}").stdout),
+                                        "sessionId": "x", "tmux": "main:%s.%s" % (w, p), "status": status,
+                                        "statusUpdatedAt": ms, "updatedAt": ms}))
+        claude("busy")
+        self.assertEqual(self.cli("wait", s, "--timeout", "1").returncode, 75)
+        claude("idle")
+        self.assertEqual(self.cli("wait", s, "--timeout", "5").returncode, 0)
+        # No agent-status, no verdict: wait refuses, list says unknown.
+        r = self.cli("wait", s, "--timeout", "5", AGENT_STATUS_BIN=str(self.tmp / "missing"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("agent-status unavailable", r.stderr)
+        r = self.cli("list", "--json", AGENT_STATUS_BIN=str(self.tmp / "missing"))
+        self.assertEqual({x["status"] for x in json.loads(r.stdout)}, {"unknown"})
+
+    def test_wait_and_list_ask_agent_status_once_per_round(self):
+        # Several children on one server: one `list --all --json` per poll
+        # round (and per list), never a `get` per child.
+        kids = [self.spawn("--", "k%d" % k) for k in range(3)]
+        for _, _, w in kids:
+            self.start_turn(w, "p1")
+        log = self.tmp / "as.log"
+        write_exe(self.tmp / "as-log", '#!/bin/sh\necho "$*" >> "%s"\nexec "%s" "$@"\n' % (log, STATUS_BIN))
+        r = self.cli("wait", *[s for s, _, _ in kids], "--timeout", "0.5", AGENT_STATUS_BIN=str(self.tmp / "as-log"))
+        self.assertEqual(r.returncode, 75, r.stderr)
+        r = self.cli("list", "--json", AGENT_STATUS_BIN=str(self.tmp / "as-log"))
+        self.assertEqual({x["status"] for x in json.loads(r.stdout)}, {"running"})
+        calls = log.read_text().splitlines()
+        self.assertTrue(calls)
+        self.assertEqual({c.split(" ", 2)[2] for c in calls}, {"list --all --json"}, calls)
 
     def test_startup_dialog_is_needs_input(self):
         (self.fake / "dialog").write_text("Do you trust the files in this folder?\n> 1. Yes, proceed\n")

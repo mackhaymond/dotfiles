@@ -12,6 +12,7 @@ Real-tmux tests run a private `tmux -L <unique> -f /dev/null` (killed in
 cleanup, TMUX/TMUX_PANE dropped from the child env); watcher and list tests use
 test_agent_jump_watcher's fake tmux. Run with unittest or pytest.
 """
+import atexit
 import fcntl
 import json
 import os
@@ -33,10 +34,61 @@ REAL_TMUX = ao.REAL_TMUX
 TAB = "\t"
 
 
+# agent-status (a child's busy verdict, contract §3): the built binary, its
+# Claude session files and pause files in a temp dir, never Mack's.
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
+    "~/.cache/agent-state/target/release/agent-status")
+AS_DIR = tempfile.mkdtemp(prefix="agent-kids-as-")
+AS_ENV = {"AGENT_STATUS_BIN": AGENT_STATUS, "AGENT_STATUS_NOTICE": "",
+          "AGENT_STATUS_CLAUDE_SESSIONS": os.path.join(AS_DIR, "sessions"),
+          "AGENT_PAUSE_STATE_DIR": os.path.join(AS_DIR, "pause")}
+
+
+atexit.register(shutil.rmtree, AS_DIR, True)
+
+
 def clean_env(**extra):
     e = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    e.update(AS_ENV)
     e.update(extra)
     return e
+
+
+# The real agent-status cannot read test_agent_jump_watcher's fake tmux, so
+# the watcher tests get a stand-in: `batch` answers "WIN busy" with the
+# window's @agent_busy when the test set one (what the service would have
+# published), else a plain map of its state. It drives the watcher's hold;
+# the rule itself is the crate's (tests/rules.rs) and the real-server tests'.
+AS_STUB = r'''#!/usr/bin/env python3
+import fcntl, json, os, sys
+if sys.argv[1:] != ["batch"]:
+    sys.exit(2)
+p = os.environ["FAKE_TMUX_STATE"]
+with open(os.path.splitext(p)[0] + ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    s = json.load(open(p))
+for line in sys.stdin.read().splitlines():
+    if not line.strip() or line.startswith("#"):
+        continue
+    w = line.split()[0]
+    o = s["windows"].get(w, {}).get("opts", {})
+    b = o["@agent_busy"] if "@agent_busy" in o else \
+        {"running": "run", "needs-input": "ask", "paused": "paused"}.get(o.get("@agent_state", ""), "")
+    print("%d\t%s\tstub" % (0 if b else 1, b))
+'''
+
+
+class FakeEnv(jw.FakeEnv):
+    """test_agent_jump_watcher's fake tmux, plus the agent-status stand-in."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        stub = self.bin / "agent-status"
+        stub.write_text(AS_STUB)
+        stub.chmod(0o755)
+
+    def env(self, **extra):
+        return super().env(**dict({"AGENT_STATUS_BIN": str(self.bin / "agent-status")}, **extra))
 
 
 class Server:
@@ -296,15 +348,61 @@ class KidsReconcileTests(unittest.TestCase):
 
     # --- busy ---
 
-    def test_busy_is_a_turn_not_over(self):
+    def session_file(self, win, status, at):
+        """A Claude session file for WIN's pane (agent-status's harness
+        record), its status stamped at epoch AT."""
+        pane = self.s.tmux("display-message", "-p", "-t", win, "#{pane_id}")
+        d = Path(AS_ENV["AGENT_STATUS_CLAUDE_SESSIONS"]); d.mkdir(parents=True, exist_ok=True)
+        f = d / ("%s.json" % uuid.uuid4().hex)
+        f.write_text(json.dumps({"pid": os.getpid(), "sessionId": f.stem, "tmux": "s:%s.%s" % (win, pane),
+                                 "status": status, "statusUpdatedAt": at * 1000, "updatedAt": at * 1000}))
+        self.addCleanup(f.unlink, True)
+
+    def test_busy_is_agent_status_busy(self):
+        # BUSY is agent-status's `busy` verdict (contract §3), one batch call.
         p = self.parent()
+        now = int(time.time())
         busy = [self.child(p, "running"), self.child(p, "needs-input"), self.child(p, "paused"),
-                self.child(p),                                   # no state: claude not up
-                self.child(p, "idle", started=False),            # up, first prompt not in yet
-                self.child(p, "idle", **{"@agent_pending": "5"})]   # a gate Mack is answering
-        done = [self.child(p, "failed"), self.child(p, "idle"), self.child(p, "done")]
+                self.child(p),                                   # no state: claude not up (starting)
+                self.child(p, "idle", started=False),            # up, first prompt not in yet (starting)
+                self.child(p, "idle", **{"@agent_pending": str(now)}),   # a seen gate: still asking
+                self.child(p, "idle", **{"@agent_workflow": "1"}),        # its own work out
+                self.child(p, "done", **{"@agent_paused": str(now)})]     # flagged, stopped: paused
+        stale = self.child(p, "idle", **{"@agent_pending": "5"})          # a gate stamp past its TTL
+        denied = self.child(p, "idle", **{"@agent_pending": str(now - 5), "@agent_kind": "claude"})
+        self.session_file(denied, "idle", now - 2)                       # Claude idle since: denied
+        done = [self.child(p, "failed"), self.child(p, "idle"), self.child(p, "done"),
+                self.child(p, "done", **{"@agent_cua": "1"}),               # the cua tail: no work
+                stale, denied]
         self.reconcile()
         self.assertEqual(self.s.opt(p, "@agent_kids"), "%d %d" % (len(busy) + len(done), len(busy)))
+        self.assertEqual(self.plan("${KIDS_RUN[%s]} ${KIDS_PAUSE[%s]}" % (p, p)), "%d 2" % (len(busy) - 2))
+
+    def test_without_agent_status_busy_stays_and_the_rest_is_written(self):
+        # agent-status gone mid-life: nothing that hangs on busy moves
+        # (@agent_kids, @agent_kids_sub, the last plan's KIDS_RUN), but a new
+        # child is still linked and a closed parent's child still orphaned.
+        p = self.parent()
+        a = self.child(p, "running")
+        new = ('w=$(tmux new-window -d -P -F "#{window_id}" "/bin/sleep 600"); '
+               'tmux set-option -w -t "$w" @agent_parent "$2" \\; set-option -w -t "$w" @agent_state running '
+               '\\; set-option -w -t "$w" @agent_turn_start 100; echo "$w"')
+        script = ('. "$1"; kids_reconcile || exit 9; b=$(%s); g=$(%s); '
+                  'tmux set-option -w -t "$g" @agent_parent @9999; '
+                  'AGENT_STATUS_BIN="$3"; kids_reconcile; echo "rc=$? run=${KIDS_RUN[$2]:-x} b=$b g=$g"'
+                  % (new, new))
+        r = subprocess.run(["bash", "-c", script, "_", str(LIB), p, str(self.s.dir / "missing")],
+                           env=clean_env(PATH="%s:%s" % (self.bin, os.environ["PATH"])),
+                           text=True, capture_output=True, timeout=20)
+        m = re.fullmatch(r"rc=1 run=1 b=(@\d+) g=(@\d+)", r.stdout.strip())
+        self.assertTrue(m, (r.stdout, r.stderr))
+        b, g = m.groups()
+        self.assertEqual(self.s.opt(p, "@agent_kids"), "1 1")           # as the last plan left it
+        self.assertEqual(self.s.opt(p, "@agent_kids_sub"), "1 1")
+        self.assertEqual(self.s.opt(a, "@agent_child"), p)
+        self.assertEqual(self.s.opt(b, "@agent_child"), p)               # linked: no busy needed
+        self.assertEqual(self.s.opt(g, "@agent_kid_orphan"), "@9999")    # severed: no busy needed
+        self.assertFalse(self.s.has(g, "@agent_parent"))
 
     def test_never_started_child_is_busy_only_for_the_grace(self):
         p = self.parent()
@@ -472,7 +570,11 @@ class KidsReconcileTests(unittest.TestCase):
         self.reconcile()
         self.assertEqual(self.writes(), [])             # nothing changed: nothing written
         reads = self.log.read_text().splitlines()
-        self.assertEqual(len(reads), 1, reads)          # one list-windows -a
+        # One list-windows -a of its own, and agent-status's one snapshot
+        # (`tmux -u list-windows -a`, through the same PATH) for the batch.
+        # (agent-status's format spans lines in the log.)
+        self.assertEqual(sum(l.startswith("list-windows -a ") for l in reads), 1, reads)
+        self.assertEqual(sum(l.startswith("-u list-windows -a ") for l in reads), 1, reads)
 
     def test_detail_with_shell_and_tmux_syntax_is_stored_verbatim(self):
         p = self.parent()
@@ -862,7 +964,7 @@ class KidsWatcherTests(unittest.TestCase):
     SID = "11111111-aaaa-bbbb-cccc-000000000002"
 
     def setUp(self):
-        self.f = jw.FakeEnv(windows={}, panes=[])
+        self.f = FakeEnv(windows={}, panes=[])
         # Parent claude on ttys902 (its session says it is at the prompt: a
         # held Stop), child claude on ttys903 (no session file: left as is).
         self.f.procs.write_text("ttys902 4242 claude\nttys903 4343 claude\n")
@@ -973,9 +1075,11 @@ class KidsWatcherTests(unittest.TestCase):
 
     def test_never_started_child_holds_only_for_the_grace_then_is_collected(self):
         # @3: abby-delegate's tab, its claude died before SessionStart (no
-        # agent pane, no state, only the mark).
+        # agent pane, no state, only the mark). agent-status calls it
+        # `starting` (the stand-in's @agent_busy) until the grace runs out.
         self.edit(lambda s: (s["windows"].update({"@3": jw.W("main", 3, **{"@agent_parent": "@1",
-                                                                           "@agent_parent_pane": "%1"})}),
+                                                                           "@agent_parent_pane": "%1",
+                                                                           "@agent_busy": "starting"})}),
                              s["windows"]["@2"]["opts"].update({"@agent_state": "idle"}),
                              s["panes"].append({"window": "@3", "tty": "/dev/ttys999"})))
         self.ticks(6)
@@ -985,7 +1089,8 @@ class KidsWatcherTests(unittest.TestCase):
         self.assertEqual(p.get("@agent_kids"), "2 1")
         self.assertEqual(p["@agent_state"], "running")
         # The grace runs out.
-        self.edit(lambda s: s["windows"]["@3"]["opts"].update({"@agent_kid_since": str(int(time.time()) - 61)}))
+        self.edit(lambda s: s["windows"]["@3"]["opts"].update({"@agent_kid_since": str(int(time.time()) - 61),
+                                                               "@agent_busy": ""}))
         self.ticks(7)
         p, c = self.opts("@1"), self.opts("@3")
         self.assertEqual(p["@agent_state"], "done")
@@ -1095,7 +1200,8 @@ class KidsWatcherTests(unittest.TestCase):
         self.edit(lambda s: (s["windows"].update({"@3": jw.W("main", 3, **{
                                  "@agent_state": "idle", "@agent_born": str(now - 100),
                                  "@agent_since": "%d idle" % (now - 100), "@agent_parent": "@1",
-                                 "@agent_parent_pane": "%1", "@agent_spawn_id": "s-born1"})}),
+                                 "@agent_parent_pane": "%1", "@agent_spawn_id": "s-born1",
+                                 "@agent_busy": "starting"})}),          # agent-status (stand-in)
                              s["panes"].append({"window": "@3", "tty": "/dev/ttys999"})))
         self.ticks(6)
         p, c = self.opts("@1"), self.opts("@3")
@@ -1103,7 +1209,8 @@ class KidsWatcherTests(unittest.TestCase):
         self.assertEqual(c.get("@agent_parent"), "@1")
         self.assertEqual(c.get("@agent_state"), "idle")
         self.assertEqual(p.get("@agent_kids"), "2 2")                 # starting: busy
-        self.edit(lambda s: s["windows"]["@3"]["opts"].update({"@agent_kid_since": str(int(time.time()) - 61)}))
+        self.edit(lambda s: s["windows"]["@3"]["opts"].update({"@agent_kid_since": str(int(time.time()) - 61),
+                                                               "@agent_busy": ""}))
         self.ticks(7)
         p, c = self.opts("@1"), self.opts("@3")
         for o in ("@agent_state", "@agent_parent", "@agent_kid_since", "@agent_spawn_id"):
@@ -1120,7 +1227,7 @@ class KidsCodexChildTests(unittest.TestCase):
     def setUp(self):
         import test_codex_watcher_parity as cx
         self.cx = cx
-        self.f = jw.FakeEnv(windows={}, panes=[])
+        self.f = FakeEnv(windows={}, panes=[])
         self.addCleanup(self.f.close)
         self.f.procs.write_text(cx.PROCS)
         self.log = self.f.dir / "deliver.log"

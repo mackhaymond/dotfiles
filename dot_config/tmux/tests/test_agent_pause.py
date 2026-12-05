@@ -39,6 +39,8 @@ SCRIPT = ROOT / "scripts" / "executable_agent-pause.py"
 CONF = ROOT / "agent-pause.conf"
 TMUX = shutil.which("tmux")
 TOKEN = "test-token-not-real"
+# The status service the script asks: the crate's build unless AGENT_STATUS_BIN names one.
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or str(Path.home() / ".cache/agent-state/target/release/agent-status")
 
 
 def load_module():
@@ -179,8 +181,15 @@ class Harness(unittest.TestCase):
         self.stub = StubMcp()
         self.addCleanup(self.stub.stop)
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("TMUX", "TMUX_PANE", "XDG_RUNTIME_DIR", "TMUX_MCP_PORT")}
+                    if k not in ("TMUX", "TMUX_PANE", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMUX_MCP_PORT")
+                    and not k.startswith("AGENT_STATUS_")}
         self.env.update({
+            # The status service, on this private server (ambient: TMUX unset,
+            # TMUX_TMPDIR private), reading sessions from the private HOME and
+            # pause files from the private state dir below.
+            "AGENT_STATUS_BIN": AGENT_STATUS,
+            "AGENT_STATUS_DIR": str(self.dir / "as"),
+            "AGENT_STATUS_NOTICE": "",
             "TMUX_TMPDIR": str(self.dir / "sock"),
             "HOME": str(self.dir / "home"),
             "AGENT_PAUSE_STATE_DIR": str(self.dir / "state"),
@@ -244,6 +253,18 @@ class Harness(unittest.TestCase):
             self.record(pane, "sid-%d" % self.n)
         return pane
 
+    def claude_status(self, pane, status):
+        """The pane's Claude sessions file (~/.claude/sessions/<pid>.json),
+        whose `status` agent-status joins to the window."""
+        pid = int(self.t("display", "-p", "-t", pane, "#{pane_pid}"))
+        d = self.dir / "home" / ".claude" / "sessions"
+        d.mkdir(parents=True, exist_ok=True)
+        ms = int(time.time() * 1000)
+        (d / ("%d.json" % pid)).write_text(json.dumps({
+            "pid": pid, "sessionId": "real-" + pane, "status": status, "statusUpdatedAt": ms,
+            "updatedAt": ms, "tmux": self.t("display", "-p", "-t", pane,
+                                            "#{session_name}:#{window_id}.#{pane_id}")}))
+
     def state(self):
         p = self.dir / "state" / "paused.json"
         return json.loads(p.read_text()) if p.exists() else None
@@ -264,27 +285,64 @@ class Harness(unittest.TestCase):
 @unittest.skipUnless(TMUX, "tmux not installed")
 class PauseKey(Harness):
     # -- pause selection ---------------------------------------------------
-    def test_only_working_agents_are_paused(self):
+    def test_only_pausable_agents_are_paused(self):
         run = self.window("running")
         wf = self.window("idle", workflow="1")          # main agent idle, its workflow out
-        cua = self.window("done", cua="Safari")
+        drive = self.window("running", cua="Safari")    # driving an app inside its turn
+        # A finished turn's cua linger is not work (agent-status, contract
+        # 3.1 "cua tail after turn end"): no PAUSE for it any more.
+        self.window("done", cua="Safari")
         for s in ("idle", "done", "needs-input", "failed"):
             self.window(s)
         self.window(None)                                # agent with no state yet
         self.window("running", agent=False)              # working, but no agent pane
         self.window(None, agent=False)                   # a plain shell window
         entry = self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), sorted([run, wf, cua]))
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), sorted([run, wf, drive]))
         self.assertTrue(all(c["raw"] is True for c in self.stub.calls))
         st = self.state()
-        self.assertEqual(sorted(t["pane_id"] for t in st["targets"]), sorted([run, wf, cua]))
-        why = {t["pane_id"]: t["why"] for t in st["targets"]}
-        self.assertEqual((why[run], why[wf], why[cua]), ("running", "workflow", "cua"))
+        self.assertEqual(sorted(t["pane_id"] for t in st["targets"]), sorted([run, wf, drive]))
+        why = {t["pane_id"]: t["why"] for t in st["targets"]}   # agent-status's pausable.why
+        self.assertEqual((why[run], why[wf], why[drive]),
+                         ("turn running", "own background work out", "turn running, driving an app"))
         self.assertTrue(all(t["session_id"].startswith("sid-") for t in st["targets"]))
         self.assertEqual(self.paused_opt(), "3")
-        self.assertIn("paused 3 agents", entry["message"])
+        # Truthful: delivered, not yet stopped.
+        self.assertIn("pausing 3 agents", entry["message"])
+        self.assertNotIn("paused 3", entry["message"])
         self.assertIn("1 working window had no agent pane", entry["message"])
         self.assertEqual(self.stub.deleted, 1)          # MCP session closed
+
+    def test_a_blocked_stop_is_paused(self):
+        # A Claude whose Stop a hook blocked: @agent_state done, but its
+        # sessions file says busy since: the turn is still open (contract A1).
+        a = self.window("done")
+        self.t("set", "-w", "-t", a, "@agent_kind", "claude")
+        self.t("set", "-w", "-t", a, "@agent_turn_end", "%d - loud" % (time.time() - 30))
+        self.claude_status(a, "busy")
+        self.press()
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [a])
+        self.assertEqual(self.state()["targets"][0]["why"], "turn running")
+
+    def test_no_agent_status_refuses_and_sends_nothing(self):
+        self.window("running")
+        self.env["AGENT_STATUS_BIN"] = str(self.dir / "no-such-agent-status")
+        entry = self.press()
+        self.assertEqual(entry["mode"], "refused")
+        self.assertIn("nothing paused: agent-status unavailable", entry["message"])
+        self.assertEqual(self.stub.methods, [])
+        self.assertIsNone(self.state())
+        self.assertFalse((self.dir / "state" / "progress.json").exists())
+        r = self.run_script("dry-run")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot tell who is working", r.stdout)
+        self.assertNotIn("would pause", r.stdout)
+        # It runs but fails (exit 2: here, no such tmux server): refused too.
+        self.env.update(AGENT_STATUS_BIN=AGENT_STATUS, AGENT_STATUS_TMUX_SOCKET="no-such-server")
+        entry = self.press()
+        self.assertEqual(entry["mode"], "refused")
+        self.assertIn("nothing paused: agent-status failed", entry["message"])
+        self.assertEqual(self.stub.methods, [])
 
     def test_an_asking_agent_is_not_working_whatever_runs_beside_it(self):
         # ASKS WHILE WORK IS OUT: a turn that ended asking Mack while its
@@ -776,7 +834,7 @@ class PauseKey(Harness):
         st = self.state()
         self.assertEqual({t["pane_id"]: t["result"] for t in st["targets"]},
                          {a: "unknown", b: "unknown", c: "sent"})
-        self.assertIn("paused 3 agents", entry["message"])
+        self.assertIn("pausing 3 agents", entry["message"])
 
     def test_initialize_failure_still_closes_the_session(self):
         self.window("running")
@@ -1114,10 +1172,9 @@ class PauseKey(Harness):
         one -> (parent pane, parent window id, running child, asking child)."""
         parent = self.window(parent_state, workflow="1")
         pwin = self.t("display", "-p", "-t", parent, "#{window_id}")
-        self.t("set", "-w", "-t", parent, "@agent_kids_sub", "3 2")
-        self.t("set", "-w", "-t", parent, "@agent_kids", "3 2")
-        if held:
-            self.t("set", "-w", "-t", parent, "@agent_kids_hold", "1")
+        if held:   # its Stop was held for the children: running, the turn closed
+            self.t("set", "-w", "-t", parent, "@agent_turn_start", "100")
+            self.t("set", "-w", "-t", parent, "@agent_turn_end", "200 - quiet")
         run = self.window("running")
         ask = self.window("needs-input")
         fin = self.window("idle")
@@ -1130,7 +1187,7 @@ class PauseKey(Harness):
         r = self.run_script("dry-run")
         self.assertIn("would pause 1:", r.stdout)
         self.assertIn(run, r.stdout)
-        self.assertIn("held by 2 subagents", r.stdout)
+        self.assertIn("held only by its subagents", r.stdout)
         self.assertEqual(self.stub.methods, [])
         self.press()
         self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])          # never the parent, never the ask
@@ -1150,11 +1207,31 @@ class PauseKey(Harness):
         self.press()
         self.assertEqual(self.stub.panes(AP.RESUME_MSG), sorted([parent, run]))
 
-    def test_a_held_parent_driving_an_app_is_still_working(self):
+    def test_a_held_parents_cua_linger_is_not_work(self):
+        # Its turn is over, so the cua tail drives nothing (contract 3.1).
         parent, _, run, _ = self.family("running", held=True)
         self.t("set", "-w", "-t", parent, "@agent_cua", "Safari")
         self.press()
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])
+
+    def test_a_held_parent_with_work_of_its_own_out_is_paused_too(self):
+        # Held by busy children AND Claude itself busy since (its own
+        # subagent or workflow): it is a target as well (contract 3.1 (d)).
+        parent, _, run, _ = self.family("running", held=True)
+        self.t("set", "-w", "-t", parent, "@agent_kind", "claude")
+        self.claude_status(parent, "busy")
+        self.press()
         self.assertEqual(self.stub.panes(AP.PAUSE_MSG), sorted([parent, run]))
+        why = {t["pane_id"]: t["why"] for t in self.state()["targets"]}
+        self.assertEqual(why[parent], "own background work out")
+
+    def test_an_idle_parent_whose_gear_is_its_busy_children_is_not_paused(self):
+        # Idle with the gear lit, and busy children explain the gear: the
+        # PAUSE goes to them, not to it.
+        parent, _, run, _ = self.family("idle", held=False)
+        self.assertIn("held only by its subagents", self.run_script("dry-run").stdout)
+        self.press()
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])
 
     def test_pausing_a_child_alone_touches_no_one_else(self):
         parent, _, run, _ = self.family("idle", held=False)
@@ -1303,6 +1380,43 @@ class Popup(Harness):
         self.assertEqual(self.stub.panes(AP.RESUME_MSG), [a])
         self.assertIsNone(self.state())
 
+    def test_key_pauses_exactly_the_agents_the_box_showed(self):
+        # One scan: the box's. An agent that starts work while the box is up
+        # is not in the yes Mack gave, so it gets no PAUSE (it used to: the
+        # toggle scanned again and could pause a different count).
+        a = self.window("running")
+        self.ask_key("pause 1 agent?")
+        self.window("running")
+        self.key(b" ")
+        self.ask_done()
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [a])
+        self.assertEqual([t["pane_id"] for t in self.state()["targets"]], [a])
+
+    def test_key_drops_agents_that_stopped_or_asked_while_the_box_was_up(self):
+        # The box's list, re-checked under the lock (one agent-status batch):
+        # one that finished gets no PAUSE (it would start a fresh turn), one
+        # now asking is not pausable (contract 3.1 e); the rest still go.
+        a, b, c = self.window("running"), self.window("running"), self.window("running")
+        self.ask_key("pause 3 agents?")
+        self.t("set", "-w", "-t", a, "@agent_state", "idle")
+        self.t("set", "-w", "-t", c, "@agent_state", "needs-input")
+        self.key(b" ")
+        self.ask_done()
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [b])
+        self.assertEqual([t["pane_id"] for t in self.state()["targets"]], [b])
+        self.assertIn("pausing 1 agent:", self.last_log()["message"])
+
+    def test_key_sends_nothing_when_everyone_stopped_while_asking(self):
+        a = self.window("running")
+        self.ask_key("pause 1 agent?")
+        self.t("set", "-w", "-t", a, "@agent_state", "idle")
+        self.key(b" ")
+        self.ask_done()
+        self.assertEqual(self.last_log()["mode"], "stale")
+        self.assertIn("agents changed while asking", self.last_log()["message"])
+        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [])
+        self.assertIsNone(self.state())
+
     def test_key_any_other_key_cancels(self):
         self.window("running")
         for k in (b"\r", b"\x1b", b"y", b"P", b"\x03", b"\x1b[A", b"\t", b"\x00"):
@@ -1371,6 +1485,21 @@ class Popup(Harness):
         self.assertIsNotNone(self.state())                 # still paused for prefix P
         self.assertEqual(self.stub.panes(AP.RESUME_MSG), [])
         self.assertEqual(self.paused_opt(), "1")
+
+    def test_pause_popup_counts_stops_from_agent_status(self):
+        # "stopped ✓" is agent-status's stopped_for_pause, and SAFE TO CLOSE
+        # waits for every one.
+        a = self.window("running")
+        b = self.window("idle", workflow="1")
+        self.press_with_popup()
+        self.wait_for(lambda: self.popup_up("0 of 2 stopped"), "the PAUSE view")
+        self.t("set", "-w", "-t", a, "@agent_state", "paused")   # its PAUSE reply's Stop
+        self.wait_for(lambda: self.popup_up("1 of 2 stopped"), "a's stop")
+        self.assertFalse(self.popup_up("safe to close"))
+        self.t("set", "-uw", "-t", b, "@agent_workflow")         # b's own work is in
+        self.wait_for(lambda: self.popup_up("all 2 stopped"), "SAFE TO CLOSE")
+        self.key(b"\x1b")
+        self.press_done()
 
     def test_enter_resumes_from_the_popup(self):
         a = self.window("running")
@@ -2531,14 +2660,15 @@ class Units(unittest.TestCase):
         self.assertIn("press Enter again", text)
 
     def test_row_statuses(self):
-        row = lambda st="", wf="", cua="": {"agent_state": st, "agent_workflow": wf, "agent_cua": cua}
-        ps = AP.pause_status
-        self.assertEqual(ps({"result": "sent"}, row("running")), AP.PAUSING)
-        self.assertEqual(ps({"result": "held"}, row("idle", wf="1")), AP.HELD)
-        self.assertEqual(ps({"result": "sent"}, row("done", cua="Safari")), AP.PAUSING)
-        self.assertEqual(ps({"result": "held"}, row("idle")), AP.STOPPED)
+        row = lambda st="": {"agent_state": st}
+        ps = AP.pause_status   # its second argument: the window's stopped_for_pause
+        self.assertEqual(ps({"result": "sent"}, False), AP.PAUSING)
+        self.assertEqual(ps({"result": "held"}, False), AP.HELD)
+        self.assertEqual(ps({"result": "held"}, True), AP.STOPPED)
         self.assertEqual(ps({"result": "sent"}, None), AP.GONE)
-        self.assertEqual(ps({"result": "failed"}, row("running")), AP.FAILED)
+        self.assertEqual(ps({"result": "sent"}, AP.UNKNOWN), AP.UNKNOWN)   # never a guessed stop
+        self.assertNotIn(AP.UNKNOWN, AP.SETTLED)
+        self.assertEqual(ps({"result": "failed"}, False), AP.FAILED)
         self.assertEqual(ps({"result": "unidentified"}, None), AP.NOT_SENT)
         rs = AP.resume_status
         self.assertEqual(rs({"result": "sent"}, row("idle")), AP.RESUMED)
@@ -2546,6 +2676,28 @@ class Units(unittest.TestCase):
         self.assertEqual(rs({"result": "held"}, row("idle")), AP.HELD)
         self.assertEqual(rs({"result": "gone"}, None), AP.GONE)
         self.assertEqual(rs({"result": "failed"}, row("idle")), AP.FAILED)
+
+    def test_only_no_such_window_reads_gone(self):
+        # A code-2 batch line is "gone" only when agent-status says no such
+        # window; any other error (an unknown verdict from a drifted binary,
+        # a missing line) is UNKNOWN, never a settled row (no SAFE TO CLOSE).
+        out = ("0\t1\tstopped\n1\t0\tturn running\n2\t\tno such window: %3\n"
+               "2\t\tunknown verdict stopped_for_pause\n")
+        with unittest.mock.patch.object(AP, "agent_status", return_value=out):
+            stops = AP.pause_stops(["%1", "%2", "%3", "%4", "%5"])
+        self.assertEqual(stops, {"%1": True, "%2": False, "%3": None})
+        prog = {"mode": "pause", "targets": [{"pane_id": "%%%d" % i, "result": "sent"} for i in range(1, 6)]}
+        self.assertEqual([s for _l, _loc, s in AP.progress_items(prog, stops)],
+                         [AP.STOPPED, AP.PAUSING, AP.GONE, AP.UNKNOWN, AP.UNKNOWN])
+        # The toggle's re-check: an error line refuses the press, never guesses.
+        with unittest.mock.patch.object(AP, "agent_status", return_value="0\t1\tturn running\n"
+                                        "2\t\tunknown verdict pausable\n"):
+            with self.assertRaises(AP.StatusUnavailable):
+                AP.still_pausable([{"window_id": "@1"}, {"window_id": "@2"}])
+        with unittest.mock.patch.object(AP, "agent_status", return_value="0\t1\tturn running\n"
+                                        "1\t0\tidle\n2\t\tno such window: @3\n"):
+            kept = AP.still_pausable([{"window_id": "@1"}, {"window_id": "@2"}, {"window_id": "@3"}])
+        self.assertEqual(kept, [{"window_id": "@1"}])
 
     def test_keys(self):
         k = AP.on_key
@@ -2664,14 +2816,15 @@ class Units(unittest.TestCase):
 
     # -- sending: progress rows and what follows -------------------------------
     def test_progress_items_and_after_sending(self):
-        row = {"agent_state": "running", "agent_workflow": "", "agent_cua": ""}
         prog = {"mode": "pause", "targets": [
             {"label": "a", "location": "m:1.0", "pane_id": "%1", "result": "sending"},
             {"label": "b", "location": "m:2.0", "pane_id": "%2", "result": "sent"},
             {"label": "c", "location": "m:3.0", "pane_id": "%3", "result": "failed"},
-            {"label": "d", "location": "m:4.0", "result": "unidentified"}]}
-        self.assertEqual([s for _, _, s in AP.progress_items(prog, {"%2": row})],
-                         [AP.SENDING, AP.PAUSING, AP.FAILED, AP.NOT_SENT])
+            {"label": "d", "location": "m:4.0", "result": "unidentified"},
+            {"label": "e", "location": "m:5.0", "pane_id": "%5", "result": "sent"}]}
+        # pause rows read pause_stops(); %5 missing = agent-status failed
+        self.assertEqual([s for _, _, s in AP.progress_items(prog, {"%2": False})],
+                         [AP.SENDING, AP.PAUSING, AP.FAILED, AP.NOT_SENT, AP.UNKNOWN])
         rprog = {"mode": "resume", "targets": [
             {"label": "a", "resume_pane": "%1", "result": "sending"},
             {"label": "b", "resume_pane": None, "result": "gone"}]}
@@ -3082,7 +3235,6 @@ class Units(unittest.TestCase):
         self.assertTrue(AP.limit_actionable(row))
         self.assertFalse(AP.limit_actionable(dict(row, agent_state="running")))
         self.assertFalse(AP.limit_actionable(dict(row, agent_paused="")))
-        self.assertFalse(AP.working_reasons(dict(row, agent_workflow="1", agent_cua="")))
         self.assertEqual(AP.resume_status({"result": "limited"}, None), AP.LIMITED_ROW)
 
     def test_conf_binding(self):

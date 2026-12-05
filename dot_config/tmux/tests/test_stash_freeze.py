@@ -36,6 +36,9 @@ TMUX = shutil.which("tmux")
 SEP = "\x1f"
 import sys  # noqa: E402
 PYTHON = os.path.realpath(sys.executable)
+# The one agent-status source the park gates ask (agent-state's built binary).
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
+    "~/.cache/agent-state/target/release/agent-status")
 
 # closed-tabs.sh stand-in. `close --pin P`: MODE decides (pin = kill the pane
 # and succeed, refuse = exit 3 with a reason, noagent = exit 3 "no agent").
@@ -88,7 +91,12 @@ class Base(unittest.TestCase):
                         AGENT_FOCUS_NOTICE="", XDG_STATE_HOME=os.path.join(self.tmp, "state"),
                         NOTIFY_SH=os.path.join(self.tmp, "no-notify"), STASH_SELF=str(wrapper),
                         CLOSED_TABS_SH=str(self.stub), SHELL="/bin/zsh",
-                        STASH_LOG=os.path.join(self.tmp, "Library/Logs/tmux-stash.log"), STASH_NO_DESCRIBE="1")
+                        STASH_LOG=os.path.join(self.tmp, "Library/Logs/tmux-stash.log"), STASH_NO_DESCRIBE="1",
+                        # agent-status: the test's server (start_server), its
+                        # state, pause and session files all in the temp dir.
+                        AGENT_STATUS_BIN=AGENT_STATUS, AGENT_STATUS_DIR=os.path.join(self.tmp, "agent-status"),
+                        AGENT_PAUSE_STATE_DIR=os.path.join(self.tmp, "pause"),
+                        AGENT_STATUS_CLAUDE_SESSIONS=os.path.join(self.tmp, "sessions"), AGENT_STATUS_NOTICE="")
         self.path = None
         self.addCleanup(self.reap)
         self.start_server()
@@ -97,6 +105,7 @@ class Base(unittest.TestCase):
         self.t("new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "-c", self.tmp)
         self.path = self.t("display", "-p", "#{socket_path}")
         self.env["STASH_ALLOW_SOCKET"] = self.path
+        self.env["AGENT_STATUS_TMUX_SOCKET"] = self.path
         self.t("set", "-g", "exit-empty", "off")
         self.t("set", "-g", "base-index", "1")
         self.t("set", "-g", "default-shell", "/bin/zsh")
@@ -386,29 +395,42 @@ class Refusals(Base):
         self.assertFalse(self.state(job).startswith("T"))
         self.assertIn("ssh in the foreground", self.log())
 
-    def test_a_registered_claudes_deep_guards_refuse_before_anything_moves(self):
+    def test_a_registered_claudes_guards_refuse_before_anything_moves(self):
+        # The verdict (agent-status safe_to_close --deep), then stash's own
+        # inputs: the composer, two agents in one tab, and the transcript
+        # (only when the tab has no agent record at all).
         self.keep_one()
         w = self.new_window()
         p = self.pane(w)
         self.run_job(p, f"'{self.fake('claude')}' 1000")
-        clear = {"is_working": 1, "has_unsent_input": 1, "session_has_running_workflow": 1,
-                 "session_has_running_subagent": 1, "has_live_cua": 1}
-        cases = [("has_unsent_input", "unsent text in the agent's composer"),
-                 ("is_working", "that agent is still working"),
-                 ("session_has_running_workflow", "background work (workflow or subagent) still in flight"),
-                 ("session_has_running_subagent", "a background subagent is still running"),
-                 ("has_live_cua", "it's driving an app through cua"),
-                 (None, "")]
-        for hit, why in cases:
-            with self.subTest(hit=hit):
-                stubs = "\n".join(f"{f}() {{ return {0 if f == hit else rc}; }}" for f, rc in clear.items())
+        tr = Path(self.tmp, ".claude/projects/p/sid-t.jsonl")
+        one = f"printf '%s{SEP}%s{SEP}idle{SEP}%s{SEP}%s{SEP}%s\\n' 123 SID '{w}' '{p}' /tmp"
+        cases = [("draft", "", one.replace("SID", "sid"), 0, "unsent text in the agent's composer"),
+                 ("verdict", "@agent_state running", one.replace("SID", "sid"), 1, "still working: turn running"),
+                 ("two agents", "", one.replace("SID", "sid") + "; " + one.replace("SID", "sid2"), 1,
+                  "that tab holds 2 agents"),
+                 ("transcript", "", one.replace("SID", "sid-t"), 1, "its transcript was written"),
+                 ("transcript, record", "@agent_state idle", one.replace("SID", "sid-t"), 1, ""),
+                 ("clear", "", one.replace("SID", "sid"), 1, "")]
+        for name, opt, sessions, draft, why in cases:
+            with self.subTest(case=name):
+                self.t("set", "-uw", "-t", w, "@agent_state")
+                if opt:
+                    self.t("set", "-w", "-t", w, *opt.split())
+                tr.unlink(missing_ok=True)
+                if name.startswith("transcript"):
+                    tr.parent.mkdir(parents=True, exist_ok=True)
+                    tr.write_text("{}\n")
                 out = self.source(f"""
-live_sessions() {{ printf '%s{SEP}%s{SEP}idle{SEP}%s{SEP}%s{SEP}%s\\n' 123 sid '{w}' '{p}' /tmp; }}
+live_sessions() {{ {sessions}; }}
 pid_in_window() {{ return 0; }}
-{stubs}
+has_unsent_input() {{ return {draft}; }}
 classify_window '{w}'; printf '%s|%s' "$CL_KIND" "$CL_WHY"
 """)
-                self.assertEqual(out, f"refuse|{why}" if hit else "pin|")
+                if name == "transcript":
+                    self.assertRegex(out, r"^refuse\|its transcript was written [0-9]+s ago$")
+                else:
+                    self.assertEqual(out, f"refuse|{why}" if why else "pin|")
         self.assertEqual(self.session_of(w), "main")
 
     def test_split_tab_with_an_agent_is_refused(self):
@@ -483,15 +505,19 @@ classify_window '{w}'; printf '%s|%s' "$CL_KIND" "$CL_WHY"
         self.assertEqual(out, "refuse|unsent text in the agent's composer")
         out = self.source(f"has_unsent_input() {{ return 1; }}\nclassify_window '{w}'; printf '%s|%s' \"$CL_KIND\" \"$CL_AGENT\"")
         self.assertEqual(out, "pin|abby")
-        for agent, setup, why in (("codex", "@agent_state running", "that agent is still working: its tab says running"),
-                                  ("opencode", "@agent_workflow 1",
-                                   "that agent is still working: its tab shows a workflow in flight"),
+        # The verdict, read fresh (agent-status safe_to_close), for every
+        # harness; the composer for claude and abby.
+        for agent, setup, why in (("codex", "@agent_state running", "still working: turn running"),
+                                  ("opencode", "@agent_state idle @agent_workflow 1",
+                                   "still working: own background work out"),
+                                  ("copilot", "@agent_state needs-input", "needs you"),
                                   ("abby", "", "unsent text in the agent's composer")):
             with self.subTest(agent=agent):
                 for o in ("@agent_state", "@agent_workflow"):
                     self.t("set", "-uw", "-t", w, o)
-                if setup:
-                    self.t("set", "-w", "-t", w, *setup.split())
+                words = setup.split()
+                for o, v in zip(words[::2], words[1::2]):
+                    self.t("set", "-w", "-t", w, o, v)
                 out = self.source(f"has_unsent_input() {{ return {0 if agent == 'abby' else 1}; }}\n"
                                   f"pin_recheck '{w}' '{p}' {agent}; printf '%s|%s' $? \"$RECHECK_WHY\"")
                 self.assertEqual(out, f"0|{why}")

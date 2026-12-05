@@ -28,23 +28,16 @@ Rate-limited agents (RATE LIMITS below; docs "Rate-limited agents"):
     agent-pause.py limit-resume [--force] <window>
                                           resume one limited agent now (the sidebar click)
 
-WORKING (Mack's correction: idle agents are never messaged) is read from the
-per-window options the tab indicator hooks and agent-tab-watcher.sh keep:
-  @agent_state running          a turn is in progress
-  @agent_workflow non-empty     a background workflow/subagent is out, even if
-                                the main agent sits idle or done waiting on it
-  @agent_cua non-empty          it is driving an app
-Anything else (idle, done, needs-input, failed with neither flag) is not
-working. needs-input is blocked on Mack already, and tmux-mcp would only hold
-a message behind its dialog.
-
-EXTERNAL SUBAGENTS (agent-spawn child tabs; docs "External subagents"): a
-child is paused like any working agent, alone or with its family. A parent
-held only by its children (@agent_kids_hold, a busy child, no cua) is NOT
-working: its turn is over, so it gets no PAUSE; its busy children do, and the
-watcher then shows it `paused`. RESUME goes to the saved set, so it mirrors:
-the children, never that parent. A parent running a turn of its own is
-paused as usual, and its busy children with it.
+WHO IS PAUSED (Mack's correction: idle agents are never messaged) is not
+decided here: `agent-status list --json` (AGENT_STATUS_BIN, the one status
+service; its contract section 3) says, per window, `pausable` and why: a turn
+running (a blocked Stop and an approved gate's tool included) or the agent's
+OWN background work out, and no open ask (a PAUSE would answer it), not
+rate-limited, not held only by busy subagents (they are paused instead, each
+its own target; a parent with work of its own out is paused too). A finished
+turn's cua linger is not work. The popup's "stopped ✓" is its
+`stopped_for_pause`. No agent-status, no verdict: a press refuses with a
+reason and the popup claims no stop; nothing falls back to guessing.
 
 THE AGENT PANE in a window is the one tmux-mcp itself knows as an agent: a
 live claude-<pid>.json / codex-<pid>.json / opencode-<pid>.json /
@@ -307,15 +300,11 @@ def cmd_kind(cmd):
 US = "\x1f"
 # @agent_summary is free text, so it goes LAST and the split is bounded.
 # @agent_limit is "<resets_at> <type> <since>" (RATE LIMITS): no separator in it.
-# The kids fields (external subagents, docs/agent-tab-indicator.md §8):
-# @agent_child (a live parent's child), @agent_kids_hold (a parent whose Stop
-# is held for busy children), @agent_kids_sub / @agent_kids ("<total> <busy>").
+# @agent_child: an external subagent's live parent (for the log).
 PANE_FIELDS = ("pane_id", "window_id", "session_name", "window_index", "pane_index",
                "pane_pid", "pane_current_command", "pane_active", "@agent_state",
-               "@agent_workflow", "@agent_cua", "@agent_kind", "@agent_paused",
-               "@agent_limit", "@agent_limit_lifted", "@agent_pause_voided",
-               "@agent_child", "@agent_kids_hold", "@agent_kids_sub", "@agent_kids",
-               "@agent_summary")
+               "@agent_kind", "@agent_paused", "@agent_limit", "@agent_limit_lifted",
+               "@agent_pause_voided", "@agent_child", "@agent_summary")
 PANE_FMT = US.join("#{%s}" % f for f in PANE_FIELDS)
 DISPLAY_MS = "6000"
 # Messages go through notify.sh: a toast in the agent-ui sidebar when one
@@ -330,6 +319,23 @@ def tmux(*args, check=True):
     r = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=10)
     if check and r.returncode:
         raise RuntimeError("tmux %s: %s" % (args[0], r.stderr.strip() or r.returncode))
+    return r.stdout
+
+
+class StatusUnavailable(RuntimeError):
+    """agent-status is missing or failed: no verdict, so nothing is guessed."""
+
+
+def agent_status(*args, stdin=None):
+    """The status service's stdout; StatusUnavailable on any failure."""
+    binary = os.environ.get("AGENT_STATUS_BIN") or str(HOME / ".local/bin/agent-status")
+    try:
+        r = subprocess.run([binary, *args], input=stdin, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise StatusUnavailable("agent-status unavailable (%s)" % e)
+    if r.returncode:
+        why = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
+        raise StatusUnavailable("agent-status failed (%s)" % why)
     return r.stdout
 
 
@@ -574,47 +580,57 @@ def agent_records():
 
 # ------------------------------------------------------------- scanning
 
-def working_reasons(row):
-    # An agent waiting on Mack is never WORKING, whatever runs beside it: a
-    # turn that ended asking while its background work is still out
-    # (agent-tab-indicator.sh, ASKS WHILE WORK IS OUT) is needs-input with
-    # @agent_workflow lit, and a pause message would land on its question.
-    if row["agent_state"] == "needs-input":
+def pausable_verdicts():
+    """{window_id: (pausable?, why)} from one `agent-status list --json`."""
+    try:
+        agents = json.loads(agent_status("list", "--json"))["agents"]
+        return {a["window_id"]: (a["v"]["pausable"]["value"] is True, a["v"]["pausable"]["why"])
+                for a in agents}
+    except (ValueError, KeyError, TypeError) as e:
+        raise StatusUnavailable("agent-status gave no readable list (%s)" % e)
+
+
+def batch_verdicts(targets, verdict):
+    """One `agent-status batch` asking VERDICT of each target -> [True | False
+    | None (no such window) | "error: why" (any other code-2 line: an unknown
+    verdict, a bad line, a missing answer)], in order. StatusUnavailable when
+    the call itself fails."""
+    out = agent_status("batch", stdin="".join("%s %s\n" % (t, verdict) for t in targets))
+    res = []
+    for line in out.splitlines()[:len(targets)]:
+        code, _value, why = (line.split("\t", 2) + ["", ""])[:3]
+        res.append(True if code == "0" else False if code == "1"
+                   else None if why.startswith("no such window") else "error: " + why)
+    return res + ["error: no answer"] * (len(targets) - len(res))
+
+
+def pause_stops(panes):
+    """{pane_id: True (stopped_for_pause) | False (still working) | None (no
+    such window)} from one `agent-status batch`. A pane agent-status could
+    not answer for (the call failed, or an error line) is left out, so its
+    row reads UNKNOWN and never counts as a stop or as gone."""
+    panes = [p for p in dict.fromkeys(panes) if p and p.startswith("%")]
+    if not panes:
+        return {}
+    try:
+        res = batch_verdicts(panes, "stopped_for_pause")
+    except StatusUnavailable:
+        return {}
+    return {p: v for p, v in zip(panes, res) if not isinstance(v, str)}
+
+
+def still_pausable(targets):
+    """The box's targets that agent-status still calls pausable, from one
+    batch under the lock: one that finished, started asking or closed while
+    the box was up is dropped, never messaged. The box's count is the upper
+    bound. StatusUnavailable when agent-status cannot answer for one."""
+    if not targets:
         return []
-    # A rate-limited agent is paused with a reason (RATE LIMITS), not
-    # working, even with a workflow still out: that one is limited too. Only
-    # its own RESUME's turn (running, @agent_limit kept until the outcome) is.
-    if row.get("agent_limit") and row["agent_state"] != "running":
-        return []
-    why = []
-    if row["agent_state"] == "running":
-        why.append("running")
-    if row["agent_workflow"]:
-        why.append("workflow")
-    if row["agent_cua"]:
-        why.append("cua")
-    return why
-
-
-def kids_busy(row):
-    """The busy count of a parent's own subtree: @agent_kids_sub's second
-    number, else the root-only @agent_kids'; 0 when neither parses."""
-    for f in ("agent_kids_sub", "agent_kids"):
-        parts = (row.get(f) or "").split()
-        if len(parts) == 2 and parts[1].isdigit():
-            return int(parts[1])
-    return 0
-
-
-def held_by_kids(row):
-    """A parent held ONLY by its external subagents (docs/agent-pause.md,
-    "External subagents"): its own turn is over (@agent_kids_hold: the Stop
-    was held for busy children), some child is still busy, and it drives no
-    app. Its `running` and its gear are the hold, not work of its own, so a
-    PAUSE would land as a new prompt on a finished turn; its busy children are
-    paused instead (each is a working agent of its own), and the watcher's
-    PAUSED DRAIN then shows the parent `paused`."""
-    return bool(row.get("agent_kids_hold")) and kids_busy(row) > 0 and not row.get("agent_cua")
+    res = batch_verdicts([t["window_id"] for t in targets], "pausable")
+    for v in res:
+        if isinstance(v, str):
+            raise StatusUnavailable("agent-status could not re-check (%s)" % v[len("error: "):])
+    return [t for t, v in zip(targets, res) if v is True]
 
 
 def label_of(row):
@@ -665,39 +681,33 @@ def agent_target(pick, head, recs):
     }
 
 
-def scan(panes, recs):
-    """-> (targets, idle, unidentified). targets: one dict per working agent
-    window; idle: agent windows that are not working (for dry-run); and
-    unidentified: working windows with no pane we could message."""
+def scan(panes, recs, verdicts):
+    """-> (targets, idle, unidentified). targets: one dict per pausable agent
+    window (verdicts: pausable_verdicts()); idle: agent windows that are not,
+    with agent-status's why (for dry-run); and unidentified: pausable windows
+    with no pane we could message."""
     targets, idle, unidentified = [], [], []
     for wid, rows in window_rows(panes).items():
         head = rows[0]
-        if not (head["agent_state"] or head["agent_kind"] or any(r["pane_id"] in recs for r in rows)):
+        if wid not in verdicts and not any(r["pane_id"] in recs for r in rows):
             continue   # not an agent window at all
-        why = working_reasons(head)
-        if why and held_by_kids(head):
-            # Not working itself: its busy children are (and are targets).
-            n = kids_busy(head)
-            idle.append({"window_id": wid, "location": head["location"],
-                         "state": "held by %d subagent%s" % (n, "" if n == 1 else "s"),
+        ok, why = verdicts.get(wid, (False, "no agent state"))
+        if not ok:
+            idle.append({"window_id": wid, "location": head["location"], "state": why,
                          "label": label_of(head)})
-            continue
-        if not why:
-            idle.append({"window_id": wid, "location": head["location"],
-                         "state": head["agent_state"] or "(no state)", "label": label_of(head)})
             continue
         pick, how = pick_agent_pane(rows, recs)
         if pick is None:
             unidentified.append({"window_id": wid, "location": head["location"],
-                                 "why": "+".join(why), "label": label_of(head)})
+                                 "why": why, "label": label_of(head)})
             continue
-        t = dict(agent_target(pick, head, recs), why="+".join(why), found_by=how)
+        t = dict(agent_target(pick, head, recs), why=why, found_by=how)
         if head.get("agent_child"):
             # An external subagent: paused as itself (alone, or because its
             # parent's family is paused); its live parent, for the log.
             t["parent"] = head["agent_child"]
         if head.get("agent_pause_voided") and head["agent_paused"].isdigit():
-            # Still paused from a voided set (its workflow or cua is out):
+            # Still paused from a voided set (its own work is still out):
             # a PAUSE this agent does not take must leave it so (finish_pause).
             t["orphan_flag"] = head["agent_paused"]
         targets.append(t)
@@ -1078,8 +1088,9 @@ def noid_text(unidentified):
 
 
 def plan_pause():
-    """The cheap half of a pause (tmux + record reads): -> (targets, unidentified)."""
-    targets, _idle, unidentified = scan(list_panes(), agent_records())
+    """The cheap half of a pause, its ONE scan (tmux, records, agent-status):
+    -> (targets, unidentified). The key's box and its toggle share it."""
+    targets, _idle, unidentified = scan(list_panes(), agent_records(), pausable_verdicts())
     for t in targets:
         t["result"], t["detail"] = "sending", ""
     return targets, unidentified
@@ -1140,7 +1151,9 @@ def finish_pause(client, prog, targets, unidentified):
     write_json(STATE, {"version": 1, "paused_at": now_iso(), "targets": ok, "failed": bad,
                        "unidentified": unidentified})
     set_paused_option(len(ok))
-    msg = "⏸ paused %d agent%s: %s" % (len(ok), "" if len(ok) == 1 else "s", names(ok))
+    # "pausing": the PAUSE was delivered, nobody has stopped yet (the popup
+    # counts the stops, from agent-status's stopped_for_pause).
+    msg = "⏸ pausing %d agent%s: %s" % (len(ok), "" if len(ok) == 1 else "s", names(ok))
     if held:
         # Said by name, with tmux-mcp's reason: the PAUSE is urgent, so a
         # draft no longer holds it - what does is a dialog or no prompt box,
@@ -1303,7 +1316,7 @@ def finish_resume(client, prog, st, live, gone):
     return msg, bool(ok or handed)
 
 
-def toggle(client, resume_only=False, expect=None):
+def toggle(client, resume_only=False, expect=None, plan=None):
     """The key. Under the lock: the cheap plan, progress.json, the popup
     (launched, not waited for), then delivery and the final state. A second
     press while this one delivers finds the lock held ("busy"), so it can
@@ -1311,8 +1324,11 @@ def toggle(client, resume_only=False, expect=None):
     sidebar's click, `resume`): with no saved set it does nothing, so a click
     on a banner that just went stale can never turn into a fresh pause.
     expect ("pause" | "resume" | "none", from press_key): what Mack was asked.
-    If a press would do something else by now (another client paused or
-    resumed meanwhile), nothing is sent, so a yes to PAUSE never RESUMEs."""
+    If the saved set appeared or went meanwhile (another client paused or
+    resumed), nothing is sent, so a yes to PAUSE never RESUMEs. plan: the
+    box's own scan (plan_pause), not scanned again: its targets are only
+    re-checked (still_pausable), so the count can shrink from what Mack said
+    yes to but never grow, and one that went idle meanwhile gets nothing."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lf = open(LOCK, "a")
     popup = None
@@ -1325,7 +1341,7 @@ def toggle(client, resume_only=False, expect=None):
             return
         st = load_state()
         press = new_press()
-        if expect and expect != press_mode(st):
+        if expect and (expect == "resume") != bool(st and st["targets"]):
             msg = "⏸ agents changed while asking — nothing done, press again"
             log({"mode": "stale", "client": client, "asked": expect, "message": msg})
         elif st and st["targets"]:
@@ -1337,8 +1353,14 @@ def toggle(client, resume_only=False, expect=None):
             msg = "▶ nothing is paused — nothing to resume"
             log({"mode": "resume", "client": client, "message": msg, "targets": []})
         else:
-            targets, unidentified = plan_pause()
-            if not targets:
+            targets, unidentified = plan or plan_pause()
+            asked = len(targets) if plan else 0
+            if asked:
+                targets = still_pausable(targets)
+            if asked and not targets:
+                msg = "⏸ agents changed while asking — nothing done, press again"
+                log({"mode": "stale", "client": client, "asked": expect, "message": msg})
+            elif not targets:
                 msg = "⏸ no agents are working — nothing paused" + noid_text(unidentified)
                 log({"mode": "pause", "client": client, "unidentified": unidentified,
                      "message": msg, "targets": []})
@@ -1359,13 +1381,6 @@ def toggle(client, resume_only=False, expect=None):
     tail = limit_after_press()
     if tail:
         display(client, tail.lstrip(" ·"))
-
-
-def press_mode(st):
-    """What a press would do now: "resume", "pause", or "none" (nobody works)."""
-    if st and st["targets"]:
-        return "resume"
-    return "pause" if plan_pause()[0] else "none"
 
 
 # The key asks first (Mack, 2026-11-23): Space goes ahead, any other key
@@ -1417,12 +1432,14 @@ def ask(client, mode, targets):
 
 def press_key(client):
     """prefix P: ask, then toggle. The lock is NOT held while the box is up,
-    so an unanswered one blocks nothing; toggle re-checks what was asked."""
-    st = load_state()
+    so an unanswered one blocks nothing; toggle re-checks what was asked and
+    pauses the agents the box listed (plan) that are still pausable."""
+    st, plan = load_state(), None
     if st and st["targets"]:
         mode, targets = "resume", st["targets"]
     else:
-        targets = plan_pause()[0]
+        plan = plan_pause()
+        targets = plan[0]
         mode = "pause" if targets else "none"
     if mode != "none":
         yes, err = ask(client, mode, targets)
@@ -1431,7 +1448,7 @@ def press_key(client):
             if err:
                 display(client, "⏸ could not ask (%s) — nothing done" % err, "warn")
             return
-    toggle(client, expect=mode)
+    toggle(client, expect=mode, plan=plan)
 
 
 def finished(prog, finish):
@@ -3138,6 +3155,7 @@ FONT = {
 PAUSING, HELD, STOPPED = "pausing…", "held (draft in box)", "stopped ✓"
 RESUMED, WORKING, UNCONFIRMED = "resumed ✓", "working", "sent (no reply)"
 FAILED, GONE, NOT_SENT = "failed", "gone", "not messaged (no agent pane)"
+UNKNOWN = "status unknown (agent-status failed)"   # never a stop it cannot vouch for
 SENDING = "sending…"                          # delivery in flight (progress.json)
 LIMITED_ROW = "rate-limited (left paused)"    # handed to limited.json, no RESUME (RATE LIMITS)
 SENDING_FOOT = "sending… Enter works once every agent has it   ·   Esc  close"
@@ -3177,15 +3195,19 @@ def banner_lines(text, cols):
     return [text]
 
 
-def pause_status(t, row):
-    """One pause row's status from its saved result and its window now."""
+def pause_status(t, stop):
+    """One pause row's status from its saved result and its window's
+    stopped_for_pause now (pause_stops: True, False, None = gone; UNKNOWN when
+    agent-status failed)."""
     if t.get("result") == "failed":
         return FAILED
     if t.get("result") == "unidentified":
         return NOT_SENT
-    if row is None:
+    if stop == UNKNOWN:
+        return UNKNOWN
+    if stop is None:
         return GONE
-    if working_reasons(row):
+    if not stop:
         return HELD if t.get("result") == "held" else PAUSING
     return STOPPED
 
@@ -3302,20 +3324,26 @@ def watch_items(mode, demo, t0):
         st = load_state() or {"targets": []}
         targets = list(st["targets"]) + list(st.get("failed") or []) + [
             dict(u, result="unidentified") for u in st.get("unidentified") or []]
-        pane_of, status_of = (lambda t: t.get("pane_id")), pause_status
     else:
         targets = last_resume().get("resume") or []
-        pane_of, status_of = (lambda t: t.get("resume_pane")), resume_status
-    last = {"panes": {}}
+    prog, seen = {"mode": mode, "targets": targets}, {"v": {}}
 
     def items():
-        try:
-            last["panes"] = list_panes()
-        except Exception:
-            pass   # keep the previous snapshot; one failed read is not "gone"
-        return [(t.get("label", "?"), t.get("location", ""), status_of(t, last["panes"].get(pane_of(t))))
-                for t in targets]
+        seen["v"] = row_looks(prog, seen["v"])
+        return progress_items(prog, seen["v"])
     return items
+
+
+def row_looks(prog, prev):
+    """What progress_items reads for prog's rows, polled once a second:
+    pause_stops() for a pause (one agent-status fork), list_panes() for a
+    resume (prev when tmux fails: one failed read is not "gone")."""
+    if prog.get("mode") == "pause":
+        return pause_stops([t.get("pane_id") for t in prog.get("targets") or []])
+    try:
+        return list_panes()
+    except Exception:
+        return prev
 
 
 def paint(bg, lines):
@@ -3419,17 +3447,18 @@ def locked_resume(wait=3.0):
     return popup is not None, msg + limit_after_press()   # outside the lock (RATE LIMITS)
 
 
-def progress_items(prog, panes):
+def progress_items(prog, seen):
     """progress.json's rows -> [(label, location, status)]: SENDING until a
-    row's result lands, then the mode's own status. Pure."""
+    row's result lands, then the mode's own status. seen: list_panes() for a
+    resume, pause_stops() for a pause. Pure."""
     out = []
     for t in prog.get("targets") or []:
         if t.get("result") == "sending":
             st = SENDING
         elif prog.get("mode") == "resume":
-            st = resume_status(t, panes.get(t.get("resume_pane")))
+            st = resume_status(t, seen.get(t.get("resume_pane")))
         else:
-            st = pause_status(t, panes.get(t.get("pane_id")))
+            st = pause_status(t, seen.get(t.get("pane_id"), UNKNOWN))
         out.append((t.get("label", "?"), t.get("location", ""), st))
     return out
 
@@ -3550,17 +3579,14 @@ def watch(mode, demo=False, press=None):
         while True:
             now = time.time()
             if phase == "sending":
-                # progress.json every frame (a small file); tmux, and whether
-                # the toggle is still alive, once a second.
+                # progress.json every frame (a small file); the rows' looks
+                # and whether the toggle is still alive, once a second.
                 dead = False
+                prog = read_progress()
                 if now - polled >= 1:
                     polled = now
-                    try:
-                        panes_seen = list_panes()
-                    except Exception:
-                        pass
+                    panes_seen = row_looks(prog or {"mode": mode}, panes_seen)
                     dead = not press_alive(press)
-                prog = read_progress()
                 if prog and prog.get("press") == press and not prog.get("done"):
                     if dead and not (read_progress() or {}).get("done"):
                         # Killed without marking done (finished() covers any
@@ -3665,7 +3691,7 @@ def dry_run():
             print(line)
         print("nothing sent (dry run)")
         return
-    targets, idle, unidentified = scan(panes, recs)
+    targets, idle, unidentified = scan(panes, recs, pausable_verdicts())
     print("mode: PAUSE (no saved set)")
     print("would pause %d:" % len(targets))
     for t in targets:
@@ -3692,8 +3718,10 @@ def main(argv):
             else:
                 toggle(client, resume_only=(cmd == "resume"))
         except Exception as e:   # the keybind path never fails silently
-            msg = "⏸ pause key error: %s: %s" % (type(e).__name__, e)
-            log({"mode": "error", "client": client, "message": msg})
+            refused = isinstance(e, StatusUnavailable)   # no verdict: refuse, never guess
+            msg = ("⏸ nothing paused: %s" % e if refused
+                   else "⏸ pause key error: %s: %s" % (type(e).__name__, e))
+            log({"mode": "refused" if refused else "error", "client": client, "message": msg})
             try:
                 display(client, msg, "error")
             except Exception:
@@ -3747,7 +3775,11 @@ def main(argv):
         status()
         return 0
     if cmd == "dry-run":
-        dry_run()
+        try:
+            dry_run()
+        except StatusUnavailable as e:
+            print("cannot tell who is working: %s" % e)
+            return 1
         return 0
     if cmd == "watch" and len(argv) > 2 and argv[2] in ("pause", "resume"):
         try:

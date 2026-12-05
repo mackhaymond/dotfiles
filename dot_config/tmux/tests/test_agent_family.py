@@ -5,7 +5,8 @@
   as ONE ⌘Z group (group / group_ord on the entries), ⌘Z brings the group
   back parent first, and a snooze / unpin of one entry takes the group;
 - a closing child tells its parent through `agent-spawn _notify-closed`
-  (--busy/--idle, --result, never with --parent-closing in a family close),
+  (--busy/--idle from agent-status, --result; a family close passes
+  --parent-closing and no busy flag),
   and lone closes record parent_sid / child_sids from the registry;
 - prefix x and C-l on a parent (tmux.conf.tmpl's bindings, sourced as they
   are) raise the three-way box, driven with real keys on a nested client;
@@ -17,7 +18,11 @@ Every server is PRIVATE: `-L fam-<uuid>`, `-f /dev/null`, its own short
 TMUX_TMPDIR, TMUX unset; HOME, XDG_STATE_HOME and TMPDIR are a temp dir.
 agent-spawn is a recorder (AGENT_SPAWN_BIN), its registry a temp dir
 (AGENT_SPAWN_DIR). No harness is launched: the "agents" are sleep copies.
-Teardown kills the server. Run with unittest or pytest.
+A child's busy is agent-status's `busy` verdict, asked fresh of the built
+binary (AGENT_STATUS_BIN) on this server: nothing is published first, so a
+missing publisher cannot hide behind the tests (only the spaces.conf prompt,
+which reads the published @agent_busy, runs `publish`). Teardown kills the
+server. Run with unittest or pytest.
 """
 import json
 import os
@@ -39,6 +44,8 @@ CONF = HERE / "tmux.conf.tmpl"
 SPACES = HERE / "spaces.conf"
 TMUX = shutil.which("tmux")
 LIFE = "sleep 600"
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
+    "~/.cache/agent-state/target/release/agent-status")
 
 
 def conf_line(path, prefix):
@@ -46,7 +53,8 @@ def conf_line(path, prefix):
     return lines
 
 
-@unittest.skipUnless(TMUX and shutil.which("jq"), "tmux / jq not installed")
+@unittest.skipUnless(TMUX and shutil.which("jq") and os.access(AGENT_STATUS, os.X_OK),
+                     "tmux / jq / agent-status not installed")
 class Family(unittest.TestCase):
     """closed-tabs.sh on a private server with a nested client (the box is
     read off its screen, keys reach it through the host pane)."""
@@ -80,6 +88,9 @@ class Family(unittest.TestCase):
                         NOTIFY_SH=os.path.join(self.tmp, "no-notify"), NOTIFY_TMUX="true",
                         AGENT_SPAWN_BIN=str(spawn), AGENT_SPAWN_DIR=str(self.reg),
                         SPACE_TMUX_BIN="tmux", SHELL="/bin/sh",
+                        AGENT_STATUS_BIN=AGENT_STATUS, AGENT_STATUS_DIR=os.path.join(self.tmp, "agent-status"),
+                        AGENT_STATUS_NOTICE="", AGENT_STATUS_CLAUDE_SESSIONS=os.path.join(self.tmp, "sessions"),
+                        AGENT_PAUSE_STATE_DIR=os.path.join(self.tmp, "agent-pause"),
                         PATH=f"{bin_}:{os.environ.get('PATH', '/usr/bin:/bin')}")
         self.addCleanup(self.reap)
         self.procs = []
@@ -121,6 +132,13 @@ class Family(unittest.TestCase):
 
     def script_env(self, **kw):
         return dict(self.env, TMUX=f"{self.path},0,0", **kw)
+
+    def publish(self):
+        """agent-status publish on this server: @agent_busy & co. as the
+        serve daemon would leave them."""
+        r = subprocess.run([AGENT_STATUS, "publish"], env=self.script_env(), capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def run_script(self, *args, script=CLOSED, **kw):
         r = subprocess.run(["bash", str(script), *args], env=self.script_env(**kw), capture_output=True,
@@ -269,6 +287,7 @@ class Family(unittest.TestCase):
     def test_prefix_x_on_a_parent_asks_close_keep_cancel_and_y_closes_the_family(self):
         self.source_bindings()
         p, k1, g, k2, after = self.family()
+        self.t("set", "-w", "-t", g, "@agent_workflow", "1")      # idle, own work out: working
         self.attach()
         self.t("select-window", "-t", p)
         self.key("C-b", "x")
@@ -277,7 +296,8 @@ class Family(unittest.TestCase):
         print("\n--- prefix x on a parent ---\n" + "\n".join(l for l in box.splitlines() if l.strip()))
         self.assertIn("Keep them (they become orphans)", box)
         self.assertIn("Cancel", box)
-        self.assertRegex(box, r"close .*\+ 3 children\?")
+        # g, and k1 working through it (its own busy verdict).
+        self.assertRegex(box, r"close .*\+ 3 children · 2 working\?")
         self.key("Escape")                                        # cancel: nothing closes
         self.wait(lambda: "Close + 3" not in self.screen(), True)
         time.sleep(0.3)
@@ -326,7 +346,53 @@ class Family(unittest.TestCase):
         p, k1, g, k2, after = self.family()
         self.t("set", "-w", "-t", k1, "@agent_state", "running")
         self.t("set", "-w", "-t", g, "@agent_state", "needs-input")
+        self.publish()
         self.assertTrue(prompt().endswith(" · 2 subagents still working?"), prompt())
+
+    # -- busy is agent-status's `busy` verdict, fresh -----------------------------
+    def test_family_busy_column_is_the_busy_verdict_with_nothing_published(self):
+        p, k1, g, k2, after = self.family()
+        now = int(time.time())
+        extra = self.tab("k3")
+        self.link(extra, p, "s-k3", state="done")
+        for w, opts in ((k1, {"@agent_workflow": "1"}),             # idle, own work out: busy
+                        (g, {"@agent_pending": "5"}),                # a stale gate stamp: not busy
+                        (k2, {"@agent_state": "done", "@agent_cua": "1"}),   # a cua tail: not busy
+                        (extra, {"@agent_state": "running", "@agent_turn_start": str(now)})):
+            for o, v in opts.items():
+                self.t("set", "-w", "-t", w, o, v)
+        busy = lambda *a: {l.split("\t")[0]: l.split("\t")[4]
+                           for l in self.run_script("family", *a, p).splitlines()}
+        # No publisher ran: @agent_busy is unset everywhere, the column is
+        # still right. (The root's own column: busy too, working through its
+        # kids; the close box and agent-spawn's notice count only the others.)
+        self.assertEqual(self.t("show", "-wqv", "-t", extra, "@agent_busy"), "")
+        self.assertEqual(busy("--busy"), {p: "1", k1: "1", g: "0", k2: "0", extra: "1"})
+        self.assertEqual(set(busy().values()), {""})                 # not asked for: not looked up
+
+    def test_without_agent_status_busy_is_unknown_never_idle(self):
+        missing = os.path.join(self.tmp, "no-agent-status")
+        p, k1, g, k2, after = self.family()
+        self.t("set", "-w", "-t", k2, "@agent_state", "running")
+        fam = self.run_script("family", "--busy", p, AGENT_STATUS_BIN=missing)
+        self.assertEqual({l.split("\t")[4] for l in fam.splitlines()}, {"?"})
+        # A lone close tells the parent with no flag: agent-spawn falls back
+        # on its own registry, never on a guessed --idle.
+        self.run_script("close", self.pane(k2), AGENT_STATUS_BIN=missing)
+        self.assertEqual(self.wait(lambda: self.spawn_calls()), ["_notify-closed s-k2"])
+        # A space close: its toast says it does not know, not "closed proj".
+        self.t("set", "-g", "@spaces", "on")
+        self.t("new-session", "-d", "-s", "proj", LIFE)
+        self.t("set", "-w", "-t", "=proj:", "@space_home", "1")
+        self.family("proj")
+        sid = self.t("display", "-p", "-t", "=proj:", "#{session_id}")
+        toasts = Path(self.tmp, "toasts")
+        rec = Path(self.tmp, "bin", "notify-rec")
+        rec.write_text(f'#!/bin/sh\necho "$*" >> "{toasts}"\n')
+        rec.chmod(0o755)
+        self.run_script("close", sid, "", script=SPACE, NOTIFY_SH=str(rec), AGENT_STATUS_BIN=missing)
+        self.assertIn("space: closed proj · 3 subagents went with it, working or not unknown · ⌘Z reopens",
+                      toasts.read_text())
 
     # -- space.sh -------------------------------------------------------------------
     def test_move_to_takes_the_family_along_in_order(self):
@@ -343,8 +409,16 @@ class Family(unittest.TestCase):
         self.t("set", "-w", "-t", "=proj:", "@space_home", "1")
         p, k1, g, k2, after = self.family("proj")
         self.t("set", "-w", "-t", k2, "@agent_state", "running")
+        self.t("set", "-w", "-t", k1, "@agent_pending", "5")      # a stale gate stamp: not busy
         sid = self.t("display", "-p", "-t", "=proj:", "#{session_id}")
-        self.run_script("close", sid, "", script=SPACE)
+        toasts = Path(self.tmp, "toasts")
+        rec = Path(self.tmp, "bin", "notify-rec")
+        rec.write_text(f'#!/bin/sh\necho "$*" >> "{toasts}"\n')
+        rec.chmod(0o755)
+        self.run_script("close", sid, "", script=SPACE, NOTIFY_SH=str(rec))
+        # space_families counts the busy verdict, fresh: k2 only.
+        self.assertIn("space: closed proj · 1 subagent still working went with it · ⌘Z reopens",
+                      toasts.read_text())
         self.assertNotIn("proj", self.t("list-sessions", "-F", "#{session_name}").split())
         h = self.wait(lambda: len(self.history()) == 6 and self.history())
         by = {os.path.basename(e["cwd"]): e for e in h}
@@ -359,7 +433,9 @@ class Family(unittest.TestCase):
         self.assertIn(f"family-link {group}", log)                 # its sids, after every closer
         calls = self.wait(lambda: len(self.spawn_calls()) == 3 and sorted(self.spawn_calls()))
         self.assertTrue(all(c.endswith("--parent-closing") for c in calls), calls)
-        self.assertIn("_notify-closed s-k2 --busy --parent-closing", calls)
+        # With the parent closing too, no busy flag: agent-spawn tells nobody.
+        self.assertIn("_notify-closed s-k2 --parent-closing", calls)
+        self.assertIn("_notify-closed s-k1 --parent-closing", calls)
 
 
 # stash.sh against a closed-tabs.sh stand-in: `family` and `family-link` are
@@ -460,7 +536,8 @@ class StashFamily(StashBase):
         self.assertEqual(self.closed_calls(), [])
         for w in (p, k1, k2):
             self.assertEqual(self.session_of(w), "main")
-        self.assertIn(f"refused to hide {p} and its subagents — its subagent is still working", self.log())
+        # (stash.sh words the reason; agent-status says why: a busy subagent.)
+        self.assertRegex(self.log(), rf"refused to hide {p} and its subagents — .*(working|busy)")
 
     def test_a_child_parks_alone_without_the_group(self):
         p, k1, k2 = self.family()

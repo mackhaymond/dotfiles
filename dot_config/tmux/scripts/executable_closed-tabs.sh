@@ -37,8 +37,9 @@
 #   closed-tabs.sh close-ask [--yn] <client> <pane>   a parent: "close + N
 #                                                  children / keep them / cancel";
 #                                                  anything else: close --ask-space
-#   closed-tabs.sh family <win…>                   the windows and their subagents,
-#                                                  tree order (stash.sh reads it)
+#   closed-tabs.sh family [--busy] <win…>          the windows and their subagents,
+#                                                  tree order (stash.sh reads it);
+#                                                  --busy: asks agent-status
 #   closed-tabs.sh family-link <group>             fill a group's parent_sid /
 #                                                  child_sids (stash.sh, space.sh)
 # close also takes --group G [--group-ord N] [--parent-window W]
@@ -965,20 +966,38 @@ build_cmd() {
 # fail-open), except with --parent-closing: its parent goes in the same batch.
 
 FAM_US=$'\x1f'
-FAM_FMT="#{window_id}${FAM_US}#{@agent_child}${FAM_US}#{@agent_parent}${FAM_US}#{@agent_kid_orphan}${FAM_US}#{session_id}${FAM_US}#{window_index}${FAM_US}#{@agent_state}${FAM_US}#{?#{@agent_pending},1,}${FAM_US}#{@agent_spawn_id}"
+FAM_FMT="#{window_id}${FAM_US}#{@agent_child}${FAM_US}#{@agent_parent}${FAM_US}#{@agent_kid_orphan}${FAM_US}#{session_id}${FAM_US}#{window_index}${FAM_US}#{@agent_spawn_id}"
 
-# family_rows <win…>: every named window's family, one TAB-separated line per
-# window in tree order: win, root (the named window it came with), ord (0 =
-# the root), parent ("" for the root), busy (1: running, asking, paused, or a
-# gate pending), spawn id, session id. A named window under another named one
-# is listed in that one's family only; a missing one, not at all.
+# busy_set: " @1 @5 " - every window whose agent-status `busy` verdict is set
+# (working, asking, paused or starting), asked fresh (one `list`); "?" when
+# agent-status cannot answer.
+busy_set() {
+    local out line set=" "
+    local -a f
+    out=$("${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" list 2>/dev/null) || { printf '?'; return 0; }
+    while IFS= read -r line; do
+        # (US, not tab: an empty column must stay a column.)
+        IFS=$'\x1f' read -r -a f <<<"${line//$'\t'/$'\x1f'}"
+        [ -n "${f[11]:-}" ] && set+="${f[0]} "
+    done <<<"$out"
+    printf '%s' "$set"
+}
+
+# family_rows [--busy] <win…>: every named window's family, one TAB-separated
+# line per window in tree order: win, root (the named window it came with),
+# ord (0 = the root), parent ("" for the root), busy (--busy only, else
+# empty: 1/0 by busy_set, "?" when agent-status cannot answer), spawn id,
+# session id. A named window under another named one is listed in that one's
+# family only; a missing one, not at all.
 family_rows() {
+    local bset=""
+    [ "${1:-}" = --busy ] && { shift; [ $# -gt 0 ] && bset=$(busy_set); }
     [ $# -gt 0 ] || return 0
-    tmux list-windows -a -F "$FAM_FMT" 2>/dev/null | awk -F $'\x1f' -v want="$*" '
+    tmux list-windows -a -F "$FAM_FMT" 2>/dev/null | awk -F $'\x1f' -v want="$*" -v bset="$bset" '
         !($1 in seen) {
             seen[$1] = 1; n++; id[n] = $1; sess[$1] = $5; idx[$1] = $6 + 0
-            busy[$1] = ($7 == "running" || $7 == "paused" || $7 ~ /^needs-/ || $8 == "1") ? 1 : 0
-            spawn[$1] = $9
+            busy[$1] = (bset == "" || bset == "?") ? bset : (index(bset, " " $1 " ") ? 1 : 0)
+            spawn[$1] = $7
             p = $2; if (p == "" && $4 == "") p = $3
             if (p != "" && p != $1) par[$1] = p
         }
@@ -1001,7 +1020,7 @@ family_rows() {
                     w = stk[sp]; d = dep[sp]; sp--
                     if (w in done) continue
                     done[w] = 1
-                    printf "%s\t%s\t%d\t%s\t%d\t%s\t%s\n", w, r, ord++, (w == r ? "" : par[w]), busy[w], spawn[w], sess[w]
+                    printf "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", w, r, ord++, (w == r ? "" : par[w]), busy[w], spawn[w], sess[w]
                     if (d >= 32) continue
                     for (k = nk[w]; k >= 1; k--) {
                         c = kid[w, k]
@@ -1052,18 +1071,27 @@ do_close() {
 
     local info
     info=$(tmux display-message -p -t "$pane" \
-        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_state}|#{?#{@agent_pending},1,}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
+        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
     # display-message against a dead target can succeed with an empty
     # expansion — test the expansion, not the exit status.
     local pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor label
-    local win_id spid astate apending sres linkp haskids
+    local win_id spid sres linkp haskids
     IFS='|' read -r pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor \
-        win_id spid astate apending sres linkp haskids label <<<"$info"
+        win_id spid sres linkp haskids label <<<"$info"
     [ -n "$pane_id" ] || return 1
     # An agent-spawn child (FAMILIES): its registry id, held to agent-spawn's
     # own shape; its parent as linked now, unless the caller named it (a
     # family closing together: the reconcile may cut the link mid-batch).
     [[ "$spid" =~ ^s-[a-z0-9]+$ ]] || spid=""
+    # Its busy for _notify-closed, from agent-status fresh, before the kill;
+    # not with its parent closing too (agent-spawn ignores it then).
+    # agent-status unable to answer: no flag (agent-spawn falls back on its
+    # registry's last turn).
+    local bflag=""
+    if [ -n "$spid" ] && [ -z "$pclosing" ] && [ -x "$AGENT_SPAWN_BIN" ]; then
+        "${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" check "$win_id" busy >/dev/null 2>&1
+        case $? in 0) bflag=--busy ;; 1) bflag=--idle ;; esac
+    fi
     [ -n "$pwin" ] || pwin="$linkp"
     [[ "$pwin" =~ ^@[0-9]+$ ]] || pwin=""
     # A parent closed on its own: its direct children's spawn ids, read while
@@ -1248,13 +1276,10 @@ do_close() {
     log "close${pin:+ --pin}${wake:+ --wake $wake} $sess:$widx cwd=$cwd tool=${tool:--} sid=${sid:--}${group:+ group=$group/$gord}${spid:+ spawn=$spid}"
     # A child closed: its parent is told (agent-spawn decides whether it is
     # worth a word: only a busy child or an uncollected result, never with
-    # the parent going in the same batch). Busy as read before the kill.
-    # Detached and fail-open: the close never waits on it.
+    # the parent going in the same batch). Busy as read before the kill
+    # (bflag). Detached and fail-open: the close never waits on it.
     if [ -n "$spid" ] && [ -x "$AGENT_SPAWN_BIN" ]; then
-        local bflag=--idle
-        case "$astate" in running|paused|needs-*) bflag=--busy ;; esac
-        [ "$apending" = 1 ] && bflag=--busy
-        ( AGENT_SPAWN_DIR="$AGENT_SPAWN_DIR" "$AGENT_SPAWN_BIN" _notify-closed "$spid" "$bflag" \
+        ( AGENT_SPAWN_DIR="$AGENT_SPAWN_DIR" "$AGENT_SPAWN_BIN" _notify-closed "$spid" ${bflag:+"$bflag"} \
             ${sres:+--result "$sres"} ${pclosing:+--parent-closing} </dev/null >/dev/null 2>&1 & )
     fi
     [ -n "$pin" ] && publish_count
@@ -1689,9 +1714,10 @@ do_close_ask_family() {
     [ -n "$pane" ] || { msg -k error "closed-tabs: no pane given"; return 1; }
     win=$(tmux display-message -p -t "$pane" '#{window_id}' 2>/dev/null)
     [ -n "$win" ] || return 0
-    rows=$(family_rows "$win")
+    rows=$(family_rows --busy "$win")
     n=$(( $(grep -c . <<<"$rows") - 1 ))
     busy=$(awk -F '\t' -v w="$win" '$1 != w && $5 == 1' <<<"$rows" | grep -c .)
+    [[ "$rows" == *$'\t?\t'* ]] && busy="?"
     local env="XDG_STATE_HOME='$STATE_HOME' AGENT_SPAWN_BIN='$AGENT_SPAWN_BIN' AGENT_SPAWN_DIR='$AGENT_SPAWN_DIR'"
     local close_one="$env bash '$SELF' close --ask-space '$client' '$pane'"
     if [ "$n" -le 0 ]; then
@@ -1704,7 +1730,11 @@ do_close_ask_family() {
     fi
     local kids="$n children" keep="Keep them (they become orphans)" working=""
     [ "$n" -eq 1 ] && kids="1 child" keep="Keep it (it becomes an orphan)"
-    [ "$busy" -gt 0 ] && working=" · $busy working"
+    case "$busy" in
+        '?') working=" · working unknown" ;;          # agent-status unable to say
+        0) ;;
+        *) working=" · $busy working" ;;
+    esac
     local title="#[align=centre] close #{?#{@agent_key},#{@agent_key} · ,}#{=/24/…:#{?#{@agent_summary},#{s|^[^/]*/||:@agent_summary},#{window_name}}} + $kids$working? "
     log "close-ask $pane: $n subagent(s), $busy working"
     family_box "$client" "$pane" "$title" "Cancel" n "" \

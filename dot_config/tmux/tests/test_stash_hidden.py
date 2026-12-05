@@ -7,13 +7,19 @@
 2. A wake puts a window back into the session it came from — whichever
    session a client is looking at, and a hidden origin too — and falls back
    (logged) only when that session is gone.
-3. Every "still working" refusal names WHICH check refused, in the log and in
-   the toast; `check --snooze` refusals are logged too.
+3. An agent tab's refusal is its agent-status `safe_to_close` verdict, and the
+   verdict's own reason is the refusal, in the log and in the toast (so it
+   names the rule that refused): still working, needs you, paused,
+   rate-limited, Claude's caffeinate (--deep); stash's own transcript input
+   says so too; no answer from agent-status refuses an agent tab but not a
+   shell; a finished turn's cua tail no longer refuses. `check --snooze`
+   refusals are logged too.
 
 Same harness as test_stash_freeze.py: a private `-L` tmux started with
 `-f /dev/null`, HOME/TMPDIR/XDG_STATE_HOME/STASH_LOG in a temp dir, everything
 killed and removed in cleanup.
 """
+import json
 import os
 from pathlib import Path
 import shutil
@@ -162,8 +168,8 @@ class Hidden(Base):
         self.assertNotIn("ptymcp-gone", self.t("list-sessions", "-F", "#{session_name}").split())
         self.assertIn("wake: origin ptymcp-gone is gone or closing — falling back to main", self.log())
 
-    # -- 3. every busy refusal says which check refused -------------------------
-    def refuse_with(self, w, p, prelude, verb='do_stash_many "$W"'):
+    # -- 3. every refusal is the verdict's reason ------------------------------
+    def refuse_with(self, w, p, prelude, verb='do_stash_many "$W"', env=None):
         """Run <verb> with <prelude>'s stubs; the toasts, one per line."""
         toasts = Path(self.tmp, "toasts")
         toasts.unlink(missing_ok=True)
@@ -172,75 +178,162 @@ W='{w}'
 notify_user() {{ printf '%s\\n' "$*" >> '{toasts}'; }}
 pid_in_window() {{ return 0; }}
 has_unsent_input() {{ return 1; }}
-session_has_running_workflow() {{ return 1; }}
-session_has_running_subagent() {{ return 1; }}
-has_live_cua() {{ return 1; }}
 {prelude}
 {verb}
-""")
+""", env=env)
         return toasts.read_text() if toasts.exists() else ""
 
-    def test_each_busy_reason_is_logged_and_toasted(self):
+    def claude_tab(self):
         self.keep_one()
         w = self.new_window()
         p = self.pane(w)
         self.run_job(p, f"'{self.fake('claude')}' 1000")
-        # A process with a `caffeinate` child, as claude holds one per turn.
+        return w, p
+
+    def sessions(self, w, p, pid=123, sid="sid", status="idle"):
+        return (f"live_sessions() {{ printf '%s{SEP}%s{SEP}%s{SEP}%s{SEP}%s{SEP}%s\\n' "
+                f"{pid} {sid} {status} '{w}' '{p}' /tmp; }}")
+
+    def set_opts(self, w, opts):
+        for o in ("@agent_state", "@agent_kind", "@agent_workflow", "@agent_cua", "@agent_limit",
+                  "@agent_paused", "@agent_turn_end", "@agent_turn_origin"):
+            self.t("set", "-uw", "-t", w, o)
+        for o, v in opts.items():
+            self.t("set", "-w", "-t", w, o, v)
+
+    def test_each_refusal_is_the_verdicts_reason_logged_and_toasted(self):
+        w, p = self.claude_tab()
+        resets = str(int(time.time()) + 3600)
+        cases = [
+            ("turn running", {"@agent_state": "running"}, "still working: turn running"),
+            ("own work", {"@agent_state": "idle", "@agent_workflow": "1"}, "still working: own background work out"),
+            # The 2026-12-05 changes: an open ask, a pause, a rate limit.
+            ("ask", {"@agent_state": "needs-input"}, "needs you"),
+            ("paused", {"@agent_state": "paused"}, "paused: prefix P resumes it"),
+            ("done + pause flag", {"@agent_state": "done", "@agent_paused": "100"}, "paused: prefix P resumes it"),
+            ("limited", {"@agent_state": "paused", "@agent_limit": f"{resets} seven_day 100"},
+             "rate-limited: auto-resume pending"),
+        ]
+        for name, opts, why in cases:
+            with self.subTest(reason=name):
+                self.set_opts(w, opts)
+                before = len(self.log())
+                toast = self.refuse_with(w, p, self.sessions(w, p))
+                logged = self.log()[before:]
+                self.assertIn(f"refused to hide {w} — {why}", logged)
+                self.assertIn(f"stash: {why} — not parking it", toast)
+                self.assertEqual(self.session_of(w), "main")
+
+    def test_claudes_caffeinate_refuses_through_the_deep_verdict(self):
+        w, p = self.claude_tab()
+        # A process with a `caffeinate` child, as claude holds one per turn,
+        # registered as this tab's claude (the session file agent-status joins).
         caf = self.fake("caffeinate")
         holder = subprocess.Popen(["bash", "-c", f"'{caf}' 1000 & wait"])
         self.pids.append(holder.pid)
         self.addCleanup(lambda: (holder.kill(), holder.wait()))
         self.wait_for(lambda: subprocess.run(["pgrep", "-P", str(holder.pid)], capture_output=True).stdout.strip(),
                       "no caffeinate child")
-        # A transcript written just now.
+        sdir = Path(self.env["AGENT_STATUS_CLAUDE_SESSIONS"])
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / f"{holder.pid}.json").write_text(json.dumps({
+            "pid": holder.pid, "sessionId": "sid", "tmux": f"main:{w}.{p}", "status": "idle",
+            "updatedAt": int(time.time() * 1000), "statusUpdatedAt": int(time.time() * 1000)}))
+        self.set_opts(w, {"@agent_state": "done", "@agent_kind": "claude"})
+        toast = self.refuse_with(w, p, self.sessions(w, p, holder.pid))
+        self.assertIn(f"refused to hide {w} — Claude holds caffeinate", self.log())
+        self.assertIn("stash: Claude holds caffeinate — not parking it", toast)
+        self.assertEqual(self.session_of(w), "main")
+
+    def test_the_transcript_refuses_a_tab_with_no_agent_record(self):
+        w, p = self.claude_tab()
         tr = Path(self.tmp, ".claude/projects/p/sid-t.jsonl")
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        tr.write_text("{}\n")
+        toast = self.refuse_with(w, p, self.sessions(w, p, sid="sid-t"))
+        self.assertRegex(self.log(), rf"refused to hide {w} — its transcript was written [0-9]+s ago")
+        self.assertRegex(toast, r"stash: its transcript was written [0-9]+s ago — not parking it")
 
-        def sessions(pid, sid, status):
-            return (f"live_sessions() {{ printf '%s{SEP}%s{SEP}%s{SEP}%s{SEP}%s{SEP}%s\\n' "
-                    f"{pid} {sid} {status} '{w}' '{p}' /tmp; }}")
+    def test_claude_says_busy_refuses_a_tab_with_no_agent_record(self):
+        # The watcher is dead or never tagged the tab: no record, so the
+        # verdict sees no turn and no background work. Claude's own sessions
+        # file saying busy (a turn, or its workflow or subagent, which die with
+        # the kill) refuses, in the classify and in the re-check before the kill.
+        w, p = self.claude_tab()
+        busy = self.sessions(w, p, status="busy")
+        toast = self.refuse_with(w, p, busy)
+        self.assertIn(f"refused to hide {w} — still working: Claude says busy", self.log())
+        self.assertIn("stash: still working: Claude says busy — not parking it", toast)
+        self.assertEqual(self.session_of(w), "main")
+        out = self.source(f"{busy}\nhas_unsent_input() {{ return 1; }}\n"
+                          f"pin_recheck '{w}' '{p}' claude; printf '%s|%s' $? \"$RECHECK_WHY\"")
+        self.assertEqual(out, "0|still working: Claude says busy")
+        out = self.source(f"{self.sessions(w, p)}\nhas_unsent_input() {{ return 1; }}\n"
+                          f"pin_recheck '{w}' '{p}' claude; printf '%s|%s' $? \"$RECHECK_WHY\"")
+        self.assertEqual(out, "1|")                                     # idle: clear
 
-        cases = [
-            ("Claude says busy", sessions(123, "sid", "busy"), "",
-             "its turn is still running (Claude says busy)"),
-            ("caffeinate", sessions(holder.pid, "sid", "idle"), "",
-             "its turn is still running (Claude holds caffeinate)"),
-            ("transcript", sessions(123, "sid-t", "idle"), "transcript",
-             "its transcript was written"),
-            ("tab running", sessions(123, "sid", "idle"), "@agent_state running",
-             "its tab says running"),
-            ("workflow flag", sessions(123, "sid", "idle"), "@agent_workflow 1",
-             "its tab shows a workflow in flight"),
-            ("cua flag", sessions(123, "sid", "idle"), "@agent_cua 1",
-             "its tab shows it driving an app (cua)"),
-        ]
-        for name, stubs, setup, detail in cases:
-            with self.subTest(reason=name):
-                for o in ("@agent_state", "@agent_workflow", "@agent_cua"):
-                    self.t("set", "-uw", "-t", w, o)
-                tr.unlink(missing_ok=True)
-                if setup == "transcript":
-                    tr.parent.mkdir(parents=True, exist_ok=True)
-                    tr.write_text("{}\n")
-                elif setup:
-                    self.t("set", "-w", "-t", w, *setup.split())
-                before = len(self.log())
-                toast = self.refuse_with(w, p, stubs)
-                logged = self.log()[before:]
-                self.assertIn(f"refused to hide {w} — that agent is still working: {detail}", logged)
-                self.assertIn(f"stash: that agent is still working: {detail}", toast)
-                self.assertIn("— not hiding it", toast)
-                self.assertEqual(self.session_of(w), "main")
-
-    def test_the_pin_recheck_names_claudes_busy_record(self):
+    def test_a_stale_working_flag_on_a_tab_with_no_agent_still_parks(self):
+        # A watcher that died with `running` frozen on a tab whose agent has
+        # exited: its verdict still says working, but nothing is there to
+        # refuse for, so it parks (and is frozen like any shell job).
         self.keep_one()
         w = self.new_window()
         p = self.pane(w)
-        out = self.source(f"""
-live_sessions() {{ printf '%s{SEP}%s{SEP}busy{SEP}%s{SEP}%s{SEP}/tmp\\n' 123 sid '{w}' '{p}'; }}
-has_unsent_input() {{ return 1; }}
-pin_recheck '{w}' '{p}' claude; printf '%s|%s' $? "$RECHECK_WHY"
-""")
-        self.assertEqual(out, "0|that agent is still working: its turn is still running (Claude says busy)")
+        job = self.run_job(p, "sleep 1000")
+        self.set_opts(w, {"@agent_state": "running"})
+        self.assertEqual(self.refuse_with(w, p, ""), "")
+        self.assertEqual(self.session_of(w), "stash")
+        self.assertNotIn(f"refused to hide {w}", self.log())
+        self.assertTrue(self.state(job).startswith("T"))
+        # A registered claude in that window (not its foreground job) keeps
+        # the verdict's refusal.
+        w2 = self.new_window()
+        p2 = self.pane(w2)
+        self.run_job(p2, "sleep 1000")
+        self.set_opts(w2, {"@agent_state": "running"})
+        toast = self.refuse_with(w2, p2, self.sessions(w2, p2))
+        self.assertIn(f"refused to hide {w2} — still working: turn running", self.log())
+        self.assertIn("stash: still working: turn running — not parking it", toast)
+        self.assertEqual(self.session_of(w2), "main")
+
+    def test_no_answer_from_agent_status_refuses_an_agent_tab_not_a_shell(self):
+        w, p = self.claude_tab()
+        shell = self.new_window()
+        gone = {"AGENT_STATUS_BIN": os.path.join(self.tmp, "no-agent-status")}
+        toast = self.refuse_with(w, p, self.sessions(w, p), env=gone)
+        self.assertIn(f"refused to hide {w} — agent-status unavailable", self.log())
+        self.assertIn("stash: agent-status unavailable — not parking it", toast)
+        self.assertEqual(self.session_of(w), "main")
+        out = self.source(f"pin_recheck '{w}' '{p}' codex; printf '%s|%s' $? \"$RECHECK_WHY\"", env=gone)
+        self.assertEqual(out, "0|agent-status unavailable")
+        self.refuse_with(shell, self.pane(shell), "", env=gone)
+        self.assertEqual(self.session_of(shell), "stash")               # a shell needs no verdict
+
+    def test_a_finished_turns_cua_tail_no_longer_refuses(self):
+        w, p = self.claude_tab()
+        rc = Path(self.tmp, "dry-rc")
+        dry = f'STASH_DRY=1; do_stash_many "$W" >/dev/null; printf %s "$DRY_RC" > \'{rc}\''
+        for state in ("done", "idle"):
+            with self.subTest(state=state):
+                self.set_opts(w, {"@agent_state": state, "@agent_cua": "1"})
+                self.assertEqual(self.refuse_with(w, p, self.sessions(w, p), verb=dry), "")
+                self.assertEqual(rc.read_text(), "0")                  # `check`: it would go
+        # Live (an open turn), it is still driving: refused.
+        self.set_opts(w, {"@agent_state": "running", "@agent_cua": "1"})
+        self.refuse_with(w, p, self.sessions(w, p))
+        self.assertIn(f"refused to hide {w} — still working: turn running, driving an app", self.log())
+
+    def test_the_pin_recheck_is_the_verdict_read_fresh(self):
+        self.keep_one()
+        w = self.new_window()
+        p = self.pane(w)
+        for state, want in (("running", "0|still working: turn running"), ("needs-input", "0|needs you"),
+                            ("paused", "0|paused: prefix P resumes it"), ("done", "1|")):
+            with self.subTest(state=state):
+                self.t("set", "-w", "-t", w, "@agent_state", state)
+                out = self.source(f"has_unsent_input() {{ return 1; }}\n"
+                                  f"pin_recheck '{w}' '{p}' claude; printf '%s|%s' $? \"$RECHECK_WHY\"")
+                self.assertEqual(out, want)
 
     def test_check_snooze_logs_its_refusal_and_plain_check_does_not(self):
         self.keep_one()

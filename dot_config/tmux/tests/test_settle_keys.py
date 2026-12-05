@@ -1,6 +1,7 @@
 """The inbox keys (spaces.conf): ⌥W - settles this tab (scripts/settle.sh
-settle: an idle/done/failed agent closes into the ⌘Z backlog through the REAL
-closed-tabs.sh, then the client goes to the next returned agent), ⌥W . jumps
+settle: an agent agent-status calls safe_to_close, with no busy subagent
+(family_busy), closes into the ⌘Z backlog through the REAL closed-tabs.sh,
+then the client goes to the next returned agent), ⌥W . jumps
 to the next returned agent (settle.sh next: agent-jump.sh list's `done` rows,
 oldest first, through agent-jump.sh jump), and ⌥V flips the sidebar view
 (scripts/sidebar-view.sh: @sidebar_view inbox <-> spaces, unset = spaces);
@@ -15,7 +16,9 @@ No real agent runs: windows are `sleep` with @agent_state set by hand. The
 server's global environment (what run-shell jobs get) has HOME and
 XDG_STATE_HOME in the test's temp dir (closed-tabs' history, notify.sh's log)
 and a PATH whose `ai-exec` (closed-tabs' describe) and `notifyutil` are
-stubs, so nothing reaches a model or the live sidebar.
+stubs, so nothing reaches a model or the live sidebar. agent-status is the
+built binary (AGENT_STATUS_BIN), reaching this server through $TMUX, with
+its Claude session files and pause files in the temp dir.
 Run with unittest or pytest.
 """
 import json
@@ -23,7 +26,11 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
+
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
+    "~/.cache/agent-state/target/release/agent-status")
 
 # The socket's directory must be short (sun_path); macOS's $TMPDIR is not.
 if not os.environ.get("TMUX_TMPDIR"):
@@ -63,7 +70,8 @@ class Shape(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
 
 
-@unittest.skipUnless(TMUX and ts.shutil.which("jq"), "tmux / jq not installed")
+@unittest.skipUnless(TMUX and ts.shutil.which("jq") and os.access(AGENT_STATUS, os.X_OK),
+                     "tmux / jq / agent-status not installed")
 class Keys(ts.Server):
     def source(self):
         if not hasattr(self, "stubs"):
@@ -75,6 +83,8 @@ class Keys(ts.Server):
                 p = Path(self.stubs, name)
                 p.write_text(f"#!/bin/sh\n{body}\n")
                 p.chmod(0o755)
+            self.sessions = os.path.join(base, "claude-sessions")
+            os.makedirs(self.sessions)
             self.job_env = {
                 "PATH": f"{self.stubs}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
                 "HOME": base,
@@ -82,6 +92,10 @@ class Keys(ts.Server):
                 "CLOSED_TABS_SH": str(CLOSED),
                 "AGENT_SPAWN_BIN": os.path.join(base, "no-agent-spawn"),
                 "AGENT_FOCUS_NOTICE": "",
+                "AGENT_STATUS_BIN": AGENT_STATUS,
+                "AGENT_STATUS_CLAUDE_SESSIONS": self.sessions,
+                "AGENT_PAUSE_STATE_DIR": os.path.join(base, "agent-pause"),
+                "AGENT_STATUS_NOTICE": "",
             }
             for k, v in self.job_env.items():
                 self.t("set-environment", "-g", k, v)
@@ -159,18 +173,33 @@ class Keys(ts.Server):
         self.assertIn("settled broke · ⌘Z undoes", self.toasts())
         self.assertNotIn("nothing returned", self.toasts())
 
+    def blocked_stop(self, title):
+        """A done claude whose Stop a hook blocked: its session file says busy
+        after the turn end (agent-status A1: the turn is still open)."""
+        now = int(time.time())
+        wid = self.agent("main", "done", title, kind="claude", turn_start=now - 60,
+                         turn_origin="user t1", turn_end=f"{now - 10} t1 loud")
+        pane = self.t("display", "-p", "-t", wid, "#{pane_id}")
+        Path(self.sessions, "blocked.json").write_text(json.dumps({
+            "pid": os.getpid(), "sessionId": "s-blocked", "tmux": f"main:{wid}.{pane}",
+            "status": "busy", "statusUpdatedAt": now * 1000, "updatedAt": now * 1000}))
+        return wid
+
     def test_refusals_leave_the_tab_alone(self):
         shell = self.new_window("main")
+        now = int(time.time())
         cases = [
-            (self.agent("main", "running", "busy"), "settle: still working"),
-            (self.agent("main", "paused", "held"), "settle: paused"),
+            (self.agent("main", "running", "busy"), "settle: still working: turn running"),
+            (self.agent("main", "paused", "held"), "settle: paused: prefix P resumes it"),
             (self.agent("main", "needs-input", "asks"), "settle: needs you"),
             (self.agent("main", "idle", "kept", pinned=1700000000), "settle: pinned"),
             # Work still out whatever the state says (review 1).
-            (self.agent("main", "done", "fleet", workflow=1), "settle: still working"),
-            (self.agent("main", "done", "driving", cua=1), "settle: still working"),
-            (self.agent("main", "idle", "starting", pending=1), "settle: still working"),
-            (self.agent("main", "done", "pausing", paused=1700000000), "settle: paused"),
+            (self.agent("main", "done", "fleet", workflow=1), "settle: still working: own background work out"),
+            # A seen gate (idle + a fresh @agent_pending) is a question, not work.
+            (self.agent("main", "idle", "gate seen", pending=now), "settle: needs you"),
+            (self.agent("main", "done", "pausing", paused=1700000000), "settle: paused: prefix P resumes it"),
+            # A turn kept alive by a blocked Stop is refused.
+            (self.blocked_stop("blocked stop"), "settle: still working: turn running"),
             (self.M1, "settle: home"),
             (shell, "settle: not an agent tab"),
         ]
@@ -184,6 +213,24 @@ class Keys(ts.Server):
                 self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
                 self.assertTrue(self.alive(wid))
                 self.assertEqual(self.toasts()[n:], [why])
+        self.assertEqual(self.history(), [])
+
+    def test_a_finished_agent_with_only_the_cua_tail_settles(self):
+        # @agent_cua after the turn ended is the 60 s linger: it drives nothing.
+        a = self.agent("main", "done", "drove an app", cua=1)
+        self.settle(a)
+        self.assertFalse(self.alive(a))
+        self.assertIn("settled drove an app · ⌘Z undoes", self.toasts())
+
+    def test_without_agent_status_it_refuses(self):
+        a = self.agent("main", "idle", "fine otherwise")
+        env = {**self.env, **self.job_env, "TMUX": f"{self.path},0,0",
+               "AGENT_STATUS_BIN": os.path.join(self.base, "no-agent-status")}
+        r = subprocess.run(["bash", str(SETTLE), "settle", "--client", self.client, "--window", a],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertTrue(self.alive(a))
+        self.assertEqual(self.toasts()[-1], "settle: agent-status unavailable")
         self.assertEqual(self.history(), [])
 
     # -- the live family (review 2) ---------------------------------------
@@ -206,10 +253,14 @@ class Keys(ts.Server):
         p = self.agent("main", "idle", "p-grand")
         c = self.kid(p, "idle", "c-idle")
         cases.append((p, [c, self.kid(c, "running", "g-run")]))
-        # Children whose own state reads done, with work still out.
-        for flag in ("workflow", "cua", "paused"):
+        # Children whose own state reads done, with work still out or a pause
+        # flag (agent-status: run / paused).
+        for flag in ("workflow", "paused"):
             p = self.agent("main", "idle", f"p-{flag}")
             cases.append((p, [self.kid(p, "done", f"c-{flag}", **{flag: 1})]))
+        # An idle child with its own background work out holds the parent.
+        p = self.agent("main", "idle", "p-idle-work")
+        cases.append((p, [self.kid(p, "idle", "c-idle-work", workflow=1)]))
         p = self.agent("main", "idle", "p-paused-state")
         cases.append((p, [self.kid(p, "paused", "c-paused")]))
         # Linked by @agent_parent only (no @agent_child yet), as family_rows reads it.
@@ -226,14 +277,15 @@ class Keys(ts.Server):
 
     def test_idle_subagents_go_with_it_even_when_the_counts_say_busy(self):
         p = self.agent("main", "idle", "parent ok", kids="2 1", kids_sub="2 1")   # stale: says busy
-        kids = [self.kid(p, "done", "kid one"), self.kid(p, "idle", "kid two")]
+        kids = [self.kid(p, "done", "kid one"), self.kid(p, "idle", "kid two"),
+                self.kid(p, "done", "kid three", cua=1)]                          # a cua tail is no work
         other = self.agent("proj", "running", "another space's")                   # never in the family
         self.settle(p)
         for w in [p] + kids:
             self.wait(lambda: self.alive(w), False, timeout=20)
         self.assertTrue(self.alive(other))
         hist = self.history()
-        self.assertEqual(sorted(e["label"] for e in hist), ["kid one", "kid two", "parent ok"])
+        self.assertEqual(sorted(e["label"] for e in hist), ["kid one", "kid three", "kid two", "parent ok"])
         self.assertEqual(len({e.get("group") for e in hist}), 1)                  # one ⌘Z group
 
     # -- move first, then close (review 3) and the last look (review 4) ---
@@ -283,13 +335,13 @@ class Keys(ts.Server):
         self.assertTrue(self.alive(a))
         self.assertEqual(self.history(), [])
         self.assertEqual(self.on("#{window_id}"), ret)
-        self.assertEqual(self.toasts()[-1], "settle: still working · not closed")
+        self.assertEqual(self.toasts()[-1], "settle: still working: turn running · not closed")
 
     def test_the_key_refuses_a_working_agent(self):
         a = self.agent("main", "running", "still going")
         self.go(a)
         self.key("M-w", "-")
-        self.wait(lambda: "settle: still working" in self.toasts(), True, timeout=10)
+        self.wait(lambda: "settle: still working: turn running" in self.toasts(), True, timeout=10)
         self.assertTrue(self.alive(a))
         self.assertEqual(self.on("#{window_id}"), a)
         self.assertEqual(self.history(), [])
