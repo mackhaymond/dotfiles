@@ -595,6 +595,60 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
             self.raised("pick A or B")
             self.raw("clear", payload("SessionEnd", reason="other"))
 
+    def test_a_pause_and_resume_keep_the_ask(self):
+        # 2026-12-05: the pause key messaged an agent whose raised ask was
+        # open while a wake-up turn ran. The paused Stop wrote `paused`
+        # (leaving needs-input drops ask_bg/ask_from) and RESUME turned that
+        # into idle: Mack's question was gone without him answering it.
+        line = "Desk tabs: should idle ones auto-close"
+        pause = "[message from @peer] PAUSE: stop at the next safe point."
+        resume = "[message from @peer] RESUME: carry on."
+        for joins_w1 in (True, False):
+            for out in (True, False):
+                why = (joins_w1, out)
+                self.bg_pending(True)
+                self.raise_by_marker(line)
+                self.decider(m_rc=2)
+                self.wake("task-notification", self.WAKEUPS[0][1], "w1")
+                self.raised(line)
+                stamp = str(int(time.time()))
+                if joins_w1:
+                    # The PAUSE lands inside the woken turn: its Stop is paused.
+                    self.set_opt("@agent_paused", stamp)
+                    pid = "w1"
+                else:
+                    self.bg_pending(False)
+                    self.stop(msg="Reviewer finished.", prompt_id="w1")
+                    self.raised(line)
+                    self.set_opt("@agent_paused", stamp)
+                    self.wake("verified peer", pause, "p2")
+                    self.raised(line)
+                    pid = "p2"
+                self.bg_pending(out)
+                self.stop(msg="Paused.", prompt_id=pid)
+                self.raised(line)
+                self.assertEqual(self.opt("@agent_paused"), stamp, why)
+                self.assertEqual(self.opt("@agent_turn_result"), "%s paused" % pid, why)
+                # RESUME: agent-pause.py drops the flag (and turns only a
+                # `paused` state idle), then messages the agent.
+                self.tmux("set-option", "-uw", "-t", self.win, "@agent_paused")
+                self.wake("verified peer", resume, "r1")
+                self.raised(line)
+                self.bg_pending(False)
+                self.stop(msg="Resumed and finished.", prompt_id="r1")
+                self.raised(line)
+                # Mack's own prompt answers it.
+                self.raw("running", payload("UserPromptSubmit", prompt="close them after 2h", prompt_id="u2"))
+                self.assertEqual(self.state(), "running", why)
+                self.assertFalse(self.has_opt("@agent_ask_bg"), why)
+                self.assertFalse(self.has_opt("@agent_ask_from"), why)
+                self.raw("done", payload("Stop", last_assistant_message="ok", prompt_id="u2"))
+                self.raw("clear", payload("SessionEnd", reason="other"))
+
+    def tmux(self, *args):
+        r = subprocess.run(self.tmuxcmd + list(args), text=True, capture_output=True, timeout=5)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_a_main_permission_gate_still_resumes_its_turn(self):
         # (v) Plain: the gate's own PostToolUse goes running.
         self.start_turn()

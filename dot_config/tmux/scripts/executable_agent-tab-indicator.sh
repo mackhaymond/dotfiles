@@ -4493,6 +4493,14 @@ case "$mode" in
             ss_add set-option -uw -t "$win" @agent_quiet
             if [ "$bg_pending" -eq 1 ]; then
                 set_held
+            elif [ "$ask_open" = 1 ]; then
+                # A raised ask still open (ASKS WHILE WORK IS OUT): only Mack
+                # answers it, and a PAUSE is not him. Stay needs-input with
+                # the ask line, ask_bg/ask_from/ask_seen untouched; the
+                # @agent_paused flag stays too, so RESUME still finds it (it
+                # only turns `paused` into idle, never needs-input).
+                dkind=""; dtext=""
+                set_state "$win" needs-input
             else
                 pend_op=unset
                 # The flag was read above; agent-pause.py may have cleared it
