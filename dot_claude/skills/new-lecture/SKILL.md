@@ -8,14 +8,18 @@ description: Start the notes file for a lecture in Mack's Typst class-notes repo
 One command does everything. Never create lecture files or edit `main.typ` includes by hand.
 
 ```sh
-~/Desktop/notes/bin/new-lecture --json --open [--course <ref>] [--title="<text>"] [--date YYYY-MM-DD]
+cd ~/Desktop/notes && bin/new-lecture --json --open [--course <ref>] [--title="<text>"] [--date YYYY-MM-DD]
 ```
 
-Always write the title as one `--title="<text>"` argument (a title may start with `-`).
+Always run it from the repo root as above, and write the title as one `--title="<text>"`
+argument (a title may start with `-`).
 
 - `--course`: pass it whenever the user named a course: slug (`math-33b`), catalog code
-  (`MATH 33B`, `"com sci 35l"`), or bare number (`33b`, `170e`). Omit it otherwise; the script
-  then picks the one course whose term is current for the date.
+  (`MATH 33B`, `"com sci 35l"`), or bare number (`33b`, `170e`). Without it, a working
+  directory inside `courses/<term>/<course>/` silently picks that course (hence the `cd` to the
+  root: a stale shell cwd must not choose for him); from the root it picks the one course whose
+  term is current for the date, and when several are (e.g. all four Fall 2026 courses) it
+  returns `ambiguous_course`.
 - `--title`: only if the user gave a title. Pass it verbatim; the script escapes it for Typst
   and derives the file slug. Never invent one.
 - `--date`: only if the user named another day ("yesterday's lecture", "Tuesday"); convert it
@@ -39,7 +43,8 @@ Errors (non-zero exit, JSON `{"error", "message", "choices"?}`):
 - `ambiguous_course` (exit 2): list the `choices` (code and name) and ask which course.
   Never guess, never pick one yourself.
 - `unknown_course` (exit 2): no match; show the choices and ask.
-- `before_term`: the date is before that course's term starts; check the date with him.
+- `before_term` / `after_term`: the date is outside that course's term (week 0 through
+  week1_monday + 12 weeks); check the date and course with him.
 - `usage` (exit 64): your command line was wrong; fix it and rerun.
 - anything else (`bad_markers`, `bad_date`, `os_error`, `python_too_old`, ...): report the
   message; do not hand-fix files.
