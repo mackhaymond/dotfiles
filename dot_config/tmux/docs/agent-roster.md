@@ -5,12 +5,15 @@ It is a **reader**: everything it shows comes from the per-window options the
 hook pipeline already maintains (see [agent-tab-indicator.md](agent-tab-indicator.md)).
 It keeps no state and runs only while the popup is open.
 
-Two implementations exist. **agent-ui** (Rust, see [below](#agent-ui-primary-and-the-python-fallback))
-is the primary one for both the Option-W popup and the CMD+B sidebar.
-`scripts/agent-roster.py`, which most of this page describes, is the
-**fallback**, used when the binary is not installed.
+**agent-ui** (Rust, see [below](#agent-ui)) draws both the Option-W popup
+and the CMD+B sidebar. The Python roster that preceded it
+(`scripts/agent-roster.py`, prefix q's and CMD+B's fallback when the binary
+was missing) was removed on 2026-12-05: without `~/.local/bin/agent-ui`
+those keys only say it is not installed, as pin, diff and launch already
+did. Its rules live on in agent-ui's modules (comments there still name the
+Python function each one was ported from); the script is in git history.
 
-## agent-ui (primary) and the Python fallback
+## agent-ui
 
 `~/.local/bin/agent-ui` is one ratatui/crossterm binary for both surfaces:
 
@@ -21,8 +24,7 @@ is the primary one for both the Option-W popup and the CMD+B sidebar.
 | `prefix a` / `prefix C-a` session picker | `agent-ui sessions --client <tty>` (see [below](#agent-ui-sessions-prefix-a)) |
 | screenshot / test render | `agent-ui sidebar --once WxH`, `agent-ui menu --once WxH [--client <tty>] [--tab x] [--select <letter>] [--preview] [--plain]` (read-only: never writes `@agent_key`), `agent-ui sessions --once WxH [--client <tty>] [--query q] [--ansi]` |
 
-- **The agent-ui menu** (the Python fallback keeps the older layout described
-  [below](#layout)) opens on **All**: every agent, grouped by space in the
+- **The agent-ui menu** opens on **All**: every agent, grouped by space in the
   sidebar's fixed by-name order, then by window index. The order never
   depends on state, age or which session you were last in: an agent going
   from working to needs-input keeps its row and only changes glyph and
@@ -56,10 +58,9 @@ is the primary one for both the Option-W popup and the CMD+B sidebar.
   still running or asking with the flag keeps its live state. Never in
   NEEDS YOU, the Needs you or Active filters, never done-green; ranked with
   the quiet states. agent-ui folds it in where it parses a row
-  (`model::paused_state`, so every reader sees one state); the Python
-  fallback the same in `parse_windows` (`paused_state`), with its own
-  bucket in `CATS` and a violet `⏸` dot. Both read `#{@agent_paused}` in
-  their window format (then the limit's two fields, below).
+  (`model::paused_state`, so every reader sees one state), reading
+  `#{@agent_paused}` in its window format (then the limit's two fields,
+  below).
 - **Rate-limited** (see [Rate-limited agents](#rate-limited-agents)): a
   paused agent with `@agent_limit`. Its glyph and letter badge are the limit
   mark in peach, the header counts it apart (`󱎫 N limit`, the paused count
@@ -92,15 +93,17 @@ is the primary one for both the Option-W popup and the CMD+B sidebar.
   temp file beside it, then `mv`), so a running sidebar or menu keeps its old
   inode. It re-runs whenever `Cargo.toml`, `Cargo.lock` or any file under
   `src/` changes (a hash of all of them is rendered into the script), or when
-  cargo appears on PATH. No cargo: one line, exit 0, the fallback stays in use.
+  cargo appears on PATH. No cargo: one line, exit 0, and the agent-ui keys
+  only say it is not installed.
   A failed build prints cargo's error and exits non-zero, so chezmoi reports
   it; the installed binary is left alone.
 - **Rebuild by hand** (ignores the hash):
   `chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_zz-build-agent-ui.sh.tmpl | bash`.
   It is idempotent: cargo is a no-op and an identical binary is not reinstalled.
-- **Which one runs**:
-  - tmux checks for the binary once, when tmux.conf is loaded: the python
-    bindings are written first, then an `if-shell "test -x …/agent-ui"` block
+- **Binding**:
+  - tmux checks for the binary once, when tmux.conf is loaded: bindings that
+    only say "agent-ui is not installed" (notify.sh) are written first, then
+    an `if-shell "test -x …/agent-ui"` block
     re-binds q, C-q and M-w to `display-popup -E -B -w <cap> -h 75% …/agent-ui
     menu --client '#{client_tty}'`. agent-ui draws its own rounded border and
     title, hence `-B` and no `-T`. The width is capped at 100 columns (the
@@ -110,10 +113,8 @@ is the primary one for both the Option-W popup and the CMD+B sidebar.
     expands formats in `-w` nor accepts a width wider than the client; the
     sidebar's ≡ button asks for `#{client_width}` and applies the same cap).
     After installing or removing the binary, `prefix r`.
-  - WezTerm checks at every CMD+B (`io.open`, no fork), so no reload is needed.
-- **Force the fallback**: `rm ~/.local/bin/agent-ui`, then `prefix r`. The next
-  `chezmoi apply` reinstalls it only if the crate changed. To get it back
-  sooner, rebuild by hand as above.
+  - WezTerm checks at every CMD+B (`io.open`, no fork), so no reload is
+    needed; without the binary CMD+B shows a toast saying so.
 
 Why the popup's choice is made at load time (keypress → first frame, private
 `tmux -L` server with `-f /dev/null`, one window, a real client in a pty,
@@ -122,7 +123,7 @@ round trip subtracted; 20-50 runs each at load 6-10, 2026-10-08):
 
 | Binding | median | min |
 |---|---|---|
-| python fallback (unchanged line) | ~41 ms | ~39 ms |
+| the retired python roster (for scale) | ~41 ms | ~39 ms |
 | agent-ui, chosen at config load (**used**) | ~8-13 ms | ~7 ms |
 | agent-ui via `if-shell -F '#{@agent_ui}'`, option set at load | ~11-14 ms | ~6 ms |
 | agent-ui via `if-shell "test -x …"` on every press | ~11-17 ms | ~9-12 ms |
@@ -132,11 +133,8 @@ tmux 3.7 formats cannot test for a file, so a per-press check needs a fork:
 `if-shell` with a shell command costs a `/bin/sh` (+2-4 ms), and plain
 `run-shell` a `zsh -c` plus a tmux client (+~10 ms). `if-shell -F` on an
 option set at load is no cheaper than binding the right command at load, and
-just as stale. Binding at load also keeps the python `bind-key q` / `C-q`
-lines verbatim, which `BindingTests` and `roster_popup_argv` (the python
-strip's ☰ button) compare against. The test server has one window; on the
-real one (169 windows) the first tmux snapshot takes longer (~9 ms for the
-python), the same for every variant.
+just as stale. The test server has one window; on the real one (169
+windows) the first tmux snapshot takes longer, the same for every variant.
 
 agent-ui menu keys:
 
@@ -161,23 +159,6 @@ ends it rather than leave the popup stale over the new window. A missing
 client row never counts, and the menu's own park/close of the client's
 window is followed, not closed on.
 
-Python fallback keys:
-
-| Key | Does |
-|---|---|
-| **Option-W**, or `prefix q` / `prefix C-q` | open the roster |
-| a row number | row positions, `1`-`9` then `01`, `02`, … (see [Number keys](#python-fallback-row-positions)) |
-| Tab / Shift-Tab, `j` / `k`, arrows | move |
-| Space / ⏎ | go there (a parked tab comes back via `stash.sh unstash`) |
-| `p` | peek: the last 15 lines of the selected agent's pane, in a panel over the list; any key closes it (and does nothing else) |
-| `d` | next tab that needs you (same as `prefix d`) |
-| `x` | close the agent's pane through `closed-tabs.sh close --ask-space`, after y/n; CMD+Z undoes it. If that was the space's last tab, the space's home comes up with the close-space box (docs/spaces.md). On a parked row: discard it through `stash.sh kill-many` |
-| `H` | park the tab (`stash.sh stash`, which suspends the agent), after y/n |
-| `/` | filter by `session:index title`; ⏎ keeps it, esc clears it |
-| `a` | also show windows with no agent |
-| `r` | restart the watcher (only needed when the red banner says so) |
-| esc / `q` | close |
-
 Related keys: **Option-S** jumps to the next thing that needs you
 (scripts/agent-jump.sh). **Option-X** / **Option-C** go back / forward through
 every tab the client has been on, a jump included (scripts/nav.sh,
@@ -201,9 +182,9 @@ a CuaNotch jump like from any other move. `prefix d` /
 ## agent-ui sessions (`prefix a`)
 
 The session picker, a port of `scripts/mru-session-switch.sh` (bash + fzf,
-with `preview_session.sh`), which stays bound as the fallback the same way
-the python roster does (the agent-ui `if-shell` block re-binds `a` and
-`C-a`, `display-popup -E -B -w 60% -h 75%`).
+with `preview_session.sh`), which stays bound as the fallback when the binary
+is missing (the agent-ui `if-shell` block re-binds `a` and `C-a`,
+`display-popup -E -B -w 60% -h 75%`).
 
 - **Rows**: sessions by `session_last_attached`, newest first (ties by name,
   like the script's `sort -k1,1nr`), minus the client's own session and
@@ -252,57 +233,6 @@ Measured 2026-10-09 on a private `-L fastpick` server with a real client
 Keys that reach tmux before the popup exists at all (the same `send-keys`
 command as the opening key) still go to the pane underneath: tmux routes
 them before the binding's popup is created, for either picker.
-
-## Layout
-
-- **NEEDS YOU** first, in exactly the order `agent-jump.sh list` returns:
-  failed > needs-input > done (not done while a workflow runs), oldest
-  `@agent_since` first, then session name (in the locale's collation, as
-  `sort` does: `_x` < `a` < `B` under en_US.UTF-8), then window index. Ties
-  follow /usr/bin/sort (FreeBSD's) as well: names with no collation weight
-  (emoji, Greek, Cyrillic, CJK) compare equal, so the SHORTER name goes
-  first, not code point order, and rows equal on every key fall back to the
-  whole line, where the window id decides. The `EXCLUDE` sessions are dropped, a linked window listed once. The roster computes
-  this in-process (`needs_order`) from the same `list-windows` rows instead of
-  forking the script every tick; `NeedsOrderTests` in
-  tests/test_agent_roster.py runs the real `agent-jump.sh list` against a fake
-  tmux and requires the identical order (under en_US.UTF-8 and C), and checks
-  the roster's `JUMP_EXCLUDE` against the script's `EXCLUDE` line. Change the
-  order in agent-jump.sh and that test fails until `needs_order` follows.
-- Then one group per session, the client's own session first, then most
-  recently used. `agents`, `tasks` (CuaNotch's broker), `scratch` and
-  `btop-popup` are never shown, the same sessions `agent-jump.sh` and the
-  session pickers skip.
-- Then `parked (n)`, collapsed, with its own needs-you count.
-- Windows with no agent are hidden until `a`, **except the window the popup is
-  covering**. A prompt that lands under the popup is discharged as "seen" by
-  the watcher (the window is active for a client and WezTerm is frontmost), so
-  without this row it would vanish from the list as well as from the tab.
-
-Each row shows: the peach bar (the window this client is on), a state dot in
-the tab bar's hues, the row's number key (in agent-ui the agent's slot, see
-[Number keys](#number-keys)) (NEEDS YOU and filter rows add a
-dim `session:index`, since no session header names theirs), the title
-(`@agent_summary`, else the window name), the gear or mouse glyph, the state,
-and the time since `@agent_since`. A NEEDS YOU row whose window carries
-`@agent_detail` adds it after the title, dim, when there is room
-(`perm  Bash git push origin main`, `asks  Which deck…`, `fail  529
-overloaded`, `done  7 fixes applied`); `@agent_detail_kind` gives the word.
-Both options are set by agent-tab-indicator.sh and may be missing, in which
-case the row is as before.
-
-## Peek (`p`)
-
-`p` on a window row runs ONE `tmux capture-pane -p -J -S -15 -t <target>`,
-on demand only (never on the refresh tick), and shows the last 15
-non-blank-tailed lines in a rounded panel over the list (`peek_lines`,
-`Roster.peek_panel`). The target is the window (its active pane); a split
-window (`#{window_panes}` > 1) first asks `agent_pane` which pane runs the
-agent, the same TTY match `x` uses, and falls back to the active pane when it
-cannot tell. Any key closes the peek and does nothing else, and like the y/n
-of `x`/`H`, the key that opened it drops the rest of its read, so a fast `pq`
-leaves the peek open rather than closing the popup. The number labels of the
-list stay as they were last drawn.
 
 ## Number keys
 
@@ -442,84 +372,33 @@ Known limit: two unstamped agents that first appear in the SAME frame are
 numbered together in fill order; the watcher numbers them the same way.
 Once a number is shown, it stays (above).
 
-### Python fallback: row positions
-
-Every **window** row (NEEDS YOU, session-group rows, expanded parked rows,
-filter hits) carries a number, unique across the list and assigned in display
-order, so a window shown twice (in NEEDS YOU and in its session) has two.
-Session headers and the `parked (n)` line have none. Pressing a number does
-what ⏎ does on that row (`agent-jump.sh goto`, or `stash.sh unstash` for a
-parked row) and closes the popup.
-
-The labels (`hotkey_labels`):
-
-| rows | labels |
-|---|---|
-| 1-9 | `1` … `9`, every one a single key |
-| 10-18 | `1` … `9`, then `01` … `09` |
-| 19-108 | `1` … `9`, then `001` … `099`; and so on |
-
-A bare `0` is never a label, not even for exactly ten rows. If the list
-shrinks from 11 to 10 rows while you are reading, a stale `01` must stay a
-two-key label inside the `0…` namespace. If the `0` acted alone, the `1`
-would fall through into the agent pane the jump had just focused, often a
-permission menu where `1` means Yes.
-
-Why this and not "wait ~350 ms for a possible second digit": the first nine
-rows are NEEDS YOU and the current session, the ones actually pressed, and with
-a plain 1..N numbering `1` would have to wait whenever there are 10+ rows
-(the usual case here). Keeping 1-9 single and moving everything past nine
-behind a `0` prefix of FIXED width makes the label set prefix-free: every key
-sequence is complete the moment its last digit lands, nothing ever waits on a
-timer, ⏎ is never needed, and the label on the row is exactly what to type.
-While a `0…` is half typed the footer shows it; esc drops it, backspace takes
-a digit back, any other key drops it and does its own thing.
-
-- A number means **the row it was drawn on**: the whole sequence resolves
-  against the frame on screen at its FIRST digit (`Roster.drawn`, labels and
-  their width included), never a list rebuilt by a refresh since. Numbers
-  renumber when the list changes (a NEEDS YOU row appears, `a`, a parked
-  fold), which is fine because the screen changes with them. If the window
-  has gone, or left the session the row showed (parked/unparked meanwhile),
-  nothing runs and the footer says so.
-- **A number that matches nothing swallows its tail**: say row 14 read `005`
-  and the list shrank to 18 rows (`01`…`09`) before you typed. `00` is no
-  row, so the footer says so, and every further digit is ignored until a
-  non-digit key. Esc, ⏎ and backspace only end that state; any other key
-  ends it and does its own thing. Without this, the `5` would start over as
-  a single-digit jump to some other window.
-- **Input during a refresh**: a key or click that arrives while the snapshot
-  is being taken is handled against the frame still on screen, before the new
-  frame is drawn (main loop: a zero-timeout poll after `refresh()` skips the
-  draw when input is waiting).
-- Only rows on screen count: a number scrolled out of view does nothing.
-- Inside the `/` filter, digits type into the query. After ⏎ keeps a filter,
-  the hits are numbered from 1 and digits are hotkeys again.
-
 ## Mechanics
 
+The menu's plumbing (`src/tmux.rs`, `src/actions.rs`, `src/menu/keys.rs`,
+`src/text.rs`; first written for the Python roster and ported with its
+tests).
+
 - Bound through `run-shell -C`, because `display-popup` does not expand
-  formats in its command and the roster has to be told which client opened it
+  formats in its command and the menu has to be told which client opened it
   (`--client #{client_tty}`). See [Launch speed](#launch-speed).
-- Once a second, while open, and before the first frame: ONE tmux call,
+- Each refresh, and before the first frame: ONE tmux call,
   `list-windows -a -F … \; list-clients -F …` (US-separated fields; client
-  rows are tagged and have 4 fields, window rows 20). NEEDS YOU, the
-  client's current window, each session's current window and its active
-  pane's cwd (the strip's branch), and the `@agent_kind` /
-  `@agent_detail_kind` / `@agent_detail` options all come out of that one
-  snapshot.
+  rows are tagged). The needs-you order, the client's current window, each
+  session's current window and its active pane's cwd (the branch), and the
+  `@agent_kind` / `@agent_detail_kind` / `@agent_detail` options all come
+  out of that one snapshot.
 - Moves go through `agent-jump.sh goto|next`: `select-window` then
   `switch-client`, so the visit discharges the tint like a tab click does.
 - `x` finds the agent's pane by TTY, the way the watcher does: `list-panes`
   (`pane_id`, `pane_tty`, `pane_active`) plus one `ps -ax -o tty=,comm=`, run
-  only on `x` (and on peek) and only for a split window, matching a comm of
+  only on `x` (and for the preview) and only for a split window, matching a comm of
   `claude`, `codex`, `opencode`, `copilot`, `agy`, a grok one (`GROK_COMM`:
   `^grok(-(macos|linux|windows)-[a-z0-9_]+)?$`, `grok` or the real binary's
   `grok-macos-aarch64`; never its other symlink `agent`) or a bare version
   like `2.1.291`.
   `pane_current_command` is not used: codex launched through npm shows there
   as `node`. The window's `@agent_kind` steers it (`pick_agent_pane`'s
-  `kind`, mirrored from agent-roster.py with the same tests): an `opencode`
+  `kind`, in `actions.rs`): an `opencode`
   pane counts only in an opencode window, so `opencode serve` split beside a
   Claude is never what `x` closes, and a `grok` pane only in a grok window
   (`grok -p` and `grok sessions` share the TUI's comm, and only the comm is
@@ -533,8 +412,8 @@ a digit back, any other key drops it and does its own thing.
 - Keys: a read that ends in a bare ESC or a cut-off sequence (`ESC [`,
   `ESC [1;`) waits 25 ms for the rest; only silence makes a lone ESC close the
   popup. Alt+key is ignored, and UTF-8 is decoded incrementally across reads.
-- The y/n after `x` / `H` has to come in a later read than the key that asked
-  (a paste or a fast "Hy" never confirms itself), and `y` re-checks the
+- The y/n after `x` / `s` has to come in a later read than the key that asked
+  (a paste or a fast "sy" never confirms itself), and `y` re-checks the
   window: if it was closed, parked or unparked in between, nothing runs and
   the footer says so.
 - Every line is clipped to one cell short of the popup width (emoji and VS16
@@ -542,9 +421,10 @@ a digit back, any other key drops it and does its own thing.
 - Watcher health: the mtime of `$TMPDIR/agent-tab-watcher.$UID.pid`, which the
   watcher restamps every tick. Older than 30 s (ensure_watcher's grace) shows
   a red banner; `r` respawns the watcher the same way `prefix r` does.
-- Drawn with raw ANSI truecolour, not curses: inside tmux, curses only gets the
-  256-colour palette, and these hues have to match the tab bar and CuaNotch
-  exactly. The pulse reads `@agent_blink`, so it beats in step with the tabs.
+- Drawn in truecolour (`src/palette.rs`), not curses: inside tmux, curses only
+  gets the 256-colour palette, and these hues have to match the tab bar and
+  CuaNotch exactly. The pulse reads `@agent_blink`, so it beats in step with
+  the tabs.
 
 ### Last agent
 
@@ -601,138 +481,71 @@ tmux keeps two GLOBAL options, each a window id (`@12`) or empty:
 
 ## WezTerm strip (`CMD+B`)
 
-An always-visible, click-only agent list in a narrow WezTerm split beside the
-tmux pane: on the right by default, or the left with `STRIP_SIDE = "Left"`
-in wezterm.lua. `CMD+B` (wezterm.lua) opens it, and closes it again if
-the tab already has one. It runs `agent-ui sidebar` when
-`~/.local/bin/agent-ui` exists (see [agent-ui](#agent-ui-primary-and-the-python-fallback));
-otherwise this same program, `agent-roster.py --strip`, which the rest of
-this section describes. agent-ui's sidebar starts each agent row, shell row
-and NEEDS YOU card with the window's lifetime letter, the same one the menu
-and ⌥W use (see [letter keys](#agent-ui-menu-letter-keys)), and replaces the
-tmux status line while it is open. agent-ui's sidebar has its own layout
-(status block, NEEDS YOU, agents and shells by space, the dock; no log), its own sync (Darwin notices, not a poll) and leaves when
-its tmux client does: see [agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle).
-**The Python fallback (`--strip`) keeps the older layout and the 1 s poll
-described in the rest of this section; it was not changed.**
+An always-visible agent list in a narrow WezTerm split beside the tmux pane:
+on the right by default, or the left with `STRIP_SIDE = "Left"` in
+wezterm.lua. `CMD+B` (wezterm.lua) opens it, and closes it again if the tab
+already has one. It runs `~/.local/bin/agent-ui sidebar` (see
+[agent-ui](#agent-ui)); without the binary CMD+B only shows a toast saying
+it is not installed. The sidebar starts each agent row, shell row and NEEDS
+YOU card with the window's lifetime letter, the same one the menu and ⌥W
+use (see [letter keys](#agent-ui-menu-letter-keys)), and replaces the tmux
+status line while it is open. Its layout (status block, NEEDS YOU, agents
+and shells by space, the dock; no log), its sync (Darwin notices, not a
+poll) and its lifecycle (it leaves when its tmux client does) are in
+[agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle). This section
+covers the WezTerm side and the rules the sidebar shares with the menu.
 
-- **Layout** (designed for 34-40 columns, any height, **never scrolls**):
-
-  ```
-   AGENTS  ✕1 ◉1 ◐2 ○1                    count bar, zero counts hidden
-   ⏵ next  ☰ menu                         toolbar (or a status / message)
-  ╭ NEEDS YOU ✕1 ◉1 ──────────────────╮
-  │ ✕ ⬢ Prose extraction model    15m │   state · kind · [project/]title · age
-  │   fail  529 overloaded schedule:2 │   detail kind + @agent_detail · where
-  │ ◉ ✳ Notch Tasks Orchestrator   3m │
-  │   perm  Bash git push ori… main:1 │
-  ╰───────────────────────────────────╯
-  ╭ main ⎇ main ◉1 ◐2 ○1 ─────────────╮   session · branch · rollup
-  │ ◉ ✳ Notch Tasks Orchestrator   3m │
-  │ ◐ ✳ Handy.app Speech CLI    ◎  9m │
-  │ ◐ ✳ tmux/Tmux Agent Sidebar    6m │   the current window: a background
-  │ ○ ✳ ~/Lost suit jacket        12m │
-  ╰───────────────────────────────────╯
-  ╭ schedule ✕1 ──────────────────────╮
-  │ ✕ ⬢ Prose extraction model    15m │
-  ╰───────────────────────────────────╯
-                                         (spare rows)
-   ▸ parked 2 · 1 need you · ☰            always the bottom line
-  ```
-
-  NEEDS YOU on top, in `agent-jump.sh list` order (`needs_order`, the same
-  parity-tested list as the popup). Then one box per session, in **name**
-  order (not "current first": a click moves the client, and the popup's
-  order would reshuffle the list under the mouse); inside, agents sorted
-  attention (failed > needs-input > done) > working > idle, then window
-  index. A window that needs you is listed both in NEEDS YOU and in its
-  session, so a box does not change size when an agent asks something.
-  Sessions with no agent (and `agents`, `tasks`, `scratch`, `btop-popup`) are
-  not shown; parked tabs are the one bottom line. Spare rows sit between the
-  last box and `parked`.
-- **Scope** (`Strip.scope`, global option `@strip_scope` = `space` | `all`;
-  agent-ui's sidebar also takes `active`, between the two in ⌥⇧V's cycle,
-  see [Dormant spaces](#dormant-spaces-layoutrs-dormant-spaces-sidebarfoldrs);
-  this Python strip reads it as unset). `all` is the layout above. `space` shows only the client's current session
-  (a "space"): its one box, titled `SPACE` with that session's counts
-  instead of `AGENTS` and the global ones, shown even when it holds no agent
-  (`no agents in this space`), rows in window-index order, each starting with
-  its **agent number** (`agent_ordinals`): the position among the session's
-  windows with a non-empty `@agent_state`, by `window_index`, 1-based, shown
-  for 1-9 only (10+ keep the blank column). It was the number ⌘N jumped by;
-  since 2026-10-21 ⌘N is the space key and no key uses it (agents are
-  reached by their ⌥W letter; agent-ui's sidebar does not draw it). The number takes a
-  2-cell column only while the title keeps 4 cells, so narrow strips lose it
-  first. NEEDS YOU and `parked` stay global in both scopes: an agent needing
-  you in another space still surfaces. Unset, the scope is `space` when
-  `@spaces` is `on`, else `all`; with `@spaces` off and `@strip_scope` unset
-  the strip is byte-for-byte the classic one (tests/test_strip_scope.py
-  `TodayTests` pins it). **Option-V** ("view"; not Option-S, which is tmux's
-  root `M-s` = agent-jump next and must still reach tmux from the strip)
-  typed into the strip, or a click on the
-  title (only once `@spaces` is on or `@strip_scope` is set), flips the scope
-  and persists it with `set -g @strip_scope`, so every strip and the next
-  CMD+B agree; one set elsewhere shows up on the next tick.
-  **Shells**: with `@spaces` on, a window without `@agent_state` is never an
-  agent row, in either scope (the tab bar lists shells). With it off, the
-  current window stays a row even as a plain shell (the popup's rule).
-  The inputs cost no extra call: `CLIENT_FMT` carries `#{session_name}`,
-  `#{@spaces}` and `#{@strip_scope}` on each client row of the one
-  `list-windows \; list-clients` call (a client-context format falls back to
-  the global session options); any client's row supplies the options when the
-  strip's own client is missing. `@spaces` counts as on only when it is
-  exactly `on` (spaces.conf's test). The scope in effect (`Strip.scope`) is
-  `all` whenever the client's session is unknown, one of the hidden ones
-  (`agents`, `tasks`, `scratch`, `btop-popup`) or `stash`, none of which is a
-  space; title, counts and body follow it, and the toggle still flips the
-  chosen `@strip_scope` (`chosen_scope`).
-  **agent-ui's sidebar** (used instead when installed) implements the same
-  scope (`view::Scope`, `ViewModel::apply_scope`): same options, same
-  resolution, same hidden/stash fallback, same ordinals (shells, though,
-  are rows of their own under each space's agents; see below), same
-  title toggle (`set-option -g @strip_scope`, the old scope kept and
-  `couldn't set @strip_scope` shown on failure; the toggle is the AGENTS
-  header's scope word once a client is known, else the ` agents` / ` space`
-  title). Its scope KEY is **Option-Shift-V** (`ESC V`, as tmux's root
-  `M-V` since 2026-12-04); its **Option-V** (`ESC v`, as tmux's `M-v`)
-  flips the VIEW instead (`@sidebar_view`, see
+- **Scope** (`view::Scope`, `ViewModel::apply_scope`; global option
+  `@strip_scope` = `space` | `active` | `all`, `active` between the two in
+  ⌥⇧V's cycle, see [Dormant spaces](#dormant-spaces-layoutrs-dormant-spaces-sidebarfoldrs)).
+  Unset, the scope is `space` when `@spaces` is `on` (exactly `on`,
+  spaces.conf's test), else `all`. The scope in effect is `all` whenever the
+  client's session is unknown, one of the hidden ones (`agents`, `tasks`,
+  `scratch`, `btop-popup`) or `stash`, none of which is a space. In space
+  scope the header's counts are that session's and the agents section
+  (`agents  this space`, else `by space`) holds only the client's session's
+  rule and rows (its agents and shells); every row keeps its letter badge,
+  and NEEDS YOU, the spaces list and parked stay global, so an agent needing
+  you in another space still surfaces. **Shells**: with `@spaces` on, a
+  window without `@agent_state` is never an agent row (shells are rows of
+  their own under each space's agents); with it off, the current window
+  stays a row even as a plain shell. The scope KEY is **Option-Shift-V**
+  (`ESC V`, as tmux's root `M-V` since 2026-12-04); **Option-V** (`ESC v`,
+  as tmux's `M-v`) flips the VIEW instead (`@sidebar_view`, see
   [The inbox view](#the-inbox-view-sidebar_view-layoutinboxrs-bandsrs)).
-  This Python strip still takes both cases as the scope (`SCOPE_KEY`):
-  stale since the split, left as the legacy fallback's.
-  In its own layout: the header's counts are that session's in space scope,
-  the agents section (`agents  this space`, else `by space`) holds only the
-  client's session's rule and rows (its agents and shells); every row keeps
-  its letter badge (no ordinals any more), and NEEDS YOU, the spaces list
-  and parked stay global. A `@strip_scope` set from outside (tmux's `M-V`)
-  shows at once when the binding posts the focus notice (see
-  [agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle)). Its client row carries one more field than the
-  Python's, `#{@space_hidden}` (the client's session's), for the hidden
-  test. Spaces off and `@strip_scope` unset: frames byte-identical to before
-  (`tests/sidebar.rs` `once_follows_the_scope_options` checks unset → set →
-  unset).
+  The AGENTS header's scope word (once a client is known, else the
+  ` agents` / ` space` title) toggles it too, with `set-option -g
+  @strip_scope`, so every sidebar and the next CMD+B agree; on failure the
+  old scope is kept and `couldn't set @strip_scope` shown. A `@strip_scope`
+  set from outside (tmux's `M-V`) shows at once when the binding posts the
+  focus notice (see [agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle)).
+  The inputs cost no extra call: the client rows of the one `list-windows \;
+  list-clients` call carry `#{session_name}`, `#{@spaces}`,
+  `#{@strip_scope}` and `#{@space_hidden}` (a client-context format falls
+  back to the global session options); any client's row supplies the
+  options when the sidebar's own client is missing. Spaces off and
+  `@strip_scope` unset: frames byte-identical to before (`tests/sidebar.rs`
+  `once_follows_the_scope_options` checks unset → set → unset).
 - **Shapes and colours** (shape and colour both carry the state, herdr's
   rule): failed red `✕`, needs-input yellow `◉`, done green `✓` (finished and
   unseen; a visit discharges it), working `◐` pulsing pink/blue on
   `@agent_blink` (the window you are on stays blue), paused violet `⏸`
-  (steady), idle grey `○`; workflow
-  teal `⚙` and computer use blue `◎` pulse like the tab glyphs. The colours
-  are not chosen anywhere new: `Roster.shape()` is `dot()` with the glyph
-  swapped and `strip_glyph()` is `glyph()` with ⚙/◎ for the Nerd Font ones,
-  so cua-notch's palette check (section 65, which reads `dot()`/`glyph()`)
-  still covers the strip. A dim `✳` (Claude), `⬢` (Codex), U+F489
-  (OpenCode, Nerd Font nf-oct-terminal), `✦` (Grok Build, U+2726, one
-  cell) or the AgentMarks logo of GitHub Copilot CLI (U+10C108) or
-  Antigravity CLI (agy, U+10C118; agent-ui `HARNESSES`' glyphs, one cell
-  through WezTerm's fallback font) follows the state when `@agent_kind` is set. `KIND_GLYPH` here and
-  agent-ui's `model::kind_glyph` use the same code points. Titles: `project/` is kept only if it fits
-  whole in a third of the width, else the title gets everything
-  (`fit_label`).
-- **Branch**: dim `⎇ name` after the session name, when it fits. Read from
-  the session's current window's active-pane cwd by walking up to `.git`:
-  a directory is the git dir, a file (worktree, submodule) points at it with
-  `gitdir:`; `HEAD` gives `ref: refs/heads/<name>`, or a detached sha (shown
-  as 7 chars). Pure file reads, no `git`; cached per cwd for 30 s
-  (`git_head`, `Strip.branch`). It can never stall the strip:
+  (steady), idle grey `○`; workflow teal `⚙` and computer use blue `◎` pulse
+  like the tab glyphs (`model.rs` `Cat::glyph` / `Cat::hue`). The hex values
+  are `src/palette.rs`'s `HEX`, the tab bar's (tmux.conf.tmpl's palette
+  note). A dim `✳` (Claude), `⬢` (Codex), U+F489 (OpenCode, Nerd Font
+  nf-oct-terminal), `✦` (Grok Build, U+2726, one cell) or the AgentMarks
+  logo of GitHub Copilot CLI (U+10C108) or Antigravity CLI (agy, U+10C118;
+  `HARNESSES`' glyphs, one cell through WezTerm's fallback font) follows the
+  state when `@agent_kind` is set (`model::kind_glyph`). Titles: `project/`
+  is kept only if it fits whole in a third of the width, else the title gets
+  everything (`text.rs` `fit_label`).
+- **Branch** (`src/git.rs`): dim `⎇ name` after the session name, when it
+  fits. Read from the session's current window's active-pane cwd by walking
+  up to `.git`: a directory is the git dir, a file (worktree, submodule)
+  points at it with `gitdir:`; `HEAD` gives `ref: refs/heads/<name>`, or a
+  detached sha (shown as 7 chars). Pure file reads, no `git`; cached per cwd
+  for 30 s. It can never stall a frame:
   - nothing at or under `/Volumes`, `/Network`, `/net`, `/home` is read
     (`REMOTE_PREFIXES`; an SMB share whose server dropped would hang a stat
     for the network timeout). A local disk under `/Volumes` shows no branch
@@ -741,70 +554,19 @@ described in the rest of this section; it was not changed.**
   - `.git` files and `HEAD` are read only if they are regular files, checked
     with `fstat` on a descriptor opened `O_NONBLOCK` (`read_small`), so a
     FIFO named HEAD is refused instead of blocking `open()` forever;
-  - each read runs on a daemon thread and a frame waits for it at most 50 ms
+  - each read runs on a worker thread and a frame waits for it at most 50 ms
     (`BRANCH_WAIT`). A read that takes longer finishes on its own; until
     then, and for 10 minutes (`BRANCH_SLOW_TTL`), that cwd keeps its last
-    branch (or none) and starts no new read;
-  - the cache drops expired entries on every insert, so a day of `cd`s does
-    not grow it.
-- **Density ladder** (`LADDER`, `Strip.ladder`). Each frame takes the first
-  step whose plan fits the pane height; each step only removes lines, so a
-  taller pane never shows less:
-
-  | step | what changes |
-  |---|---|
-  | `rich` | full layout, plus a dim second line under a working agent with `@agent_detail_kind` `run` |
-  | `full` | no run lines. NEEDS YOU entries are 2 lines, every session its own box |
-  | `joined` | the boxes share borders: one box, sections split by `├ name ─┤` |
-  | `needs1` | NEEDS YOU entries 1 line each (the detail word, e.g. `perm`, moves before the age) |
-  | `fold` | in each box, 2+ idle agents (never the current window) become one `○○○ 3 idle` row |
-  | `collapseK` | the last K sessions, bottom up, shrink to their header line `├ ▸ bai ○2 ─┤` |
-  | `nobar` | the toolbar goes; a status or message moves onto line 1 |
-  | `cap` | NEEDS YOU keeps as many entries as fit while sessions keep 3 lines, the rest is `… N more · ☰ menu`; then sessions past what fits become `├ … N more sessions ─┤` |
-
-  Nothing is dropped silently: every hidden thing is counted on a line that
-  opens the popup. `StripLadderTests` renders every height 12-80 for 0-40
-  agents (34 columns; every third count at 40) and requires exactly `rows`
-  lines, no line wider than `cols - 1`, box lines exactly that wide, and
-  every NEEDS YOU window and session either on screen or counted. Below 12
-  rows the frame is still exactly the pane, just cut off.
-- **Mouse only**: SGR mouse reporting (DECSET 1000 + 1006). A left press acts
-  on what was drawn at that cell (`Strip.targets`, per line a list of
-  `(x0, x1, action)`):
-
-  | where | does |
-  |---|---|
-  | an agent row (and a run line) | go there (`agent-jump.sh goto`) |
-  | a NEEDS YOU entry, either line | go there |
-  | the `NEEDS YOU` header | `agent-jump.sh next` |
-  | a session header | that session's current window (`window_active`), via goto |
-  | `⏵ next` | `agent-jump.sh next` (prefix d) |
-  | `☰ menu`, `parked`, any `… more` / `idle` fold row | the prefix q popup on the strip's tmux client |
-  | `⟳ restart` (only while the watcher is dead) | respawn the watcher, like `r` in the popup |
-  | the `AGENTS` / `SPACE` title (once a scope is in play, see Scope) | flip `@strip_scope` |
-
-  The popup is `tmux display-popup -c <client>` with exactly `bind-key q`'s
-  `/bin/dash` line (`roster_popup_argv`; a test compares it with
-  tmux.conf.tmpl), started with `Popen` in its own session and reaped on the
-  refresh tick, since `display-popup -E` may hold its client until the popup
-  closes. The wheel does nothing. A click is resolved against the frame as
-  last drawn, and a goto re-checks the window like a number key.
-  Every goto (strip clicks, and popup ⏎ / numbers too) passes the session the
-  row belongs to: `agent-jump.sh goto <tty> <win> <session>`. Without it, a
-  window linked into two sessions resolves to the client's current one, so
-  clicking B's header (or B's row) would leave you in A. agent-jump.sh checks
-  that the window is still linked there ("has left … · pick it again"
-  otherwise) and still refuses EXCLUDE sessions.
+    branch (or none) and starts no new read.
 - **Focus**: clicking a pane makes WezTerm focus it (and, with the default
   `swallow_mouse_click_on_pane_focus = false`, still delivers the click), and
   every CMD shortcut in wezterm.lua is a `SendKey` to the ACTIVE pane. So each
   click first hands focus back, `wezterm cli activate-pane --pane-id <tmux
   pane>`, then moves. Any key that lands in the strip anyway is forwarded to
   the tmux pane (`wezterm cli send-text --no-paste`) and focus handed back, so
-  a CMD+T typed at the wrong moment still reaches tmux. The one key kept is
-  Option-V (`ESC v`/`ESC V`, `SCOPE_KEY`), the scope toggle (agent-ui's
-  sidebar keeps both too, but `ESC v` flips the view there and `ESC V`
-  cycles the scope: `take_scope_keys`). Mouse reports never
+  a CMD+T typed at the wrong moment still reaches tmux. The keys kept are
+  Option-V (`ESC v`, the view) and Option-Shift-V (`ESC V`, the scope;
+  `take_scope_keys`). Mouse reports never
   count as typing, not even one cut in two by the 25 ms ESC wait (both
   halves are dropped). If focus cannot be handed back (two `activate-pane`
   failures with a re-resolve between them), the strip says
@@ -816,28 +578,20 @@ described in the rest of this section; it was not changed.**
   (shown as a dim `no tmux client` line) it retries at most every 5 s, and an
   `activate-pane` that fails re-resolves once. A failed `wezterm cli list`
   keeps the client and pane it already had.
-- **Cost**: the same ONE tmux call per second as the popup; `wezterm cli`
-  runs only at start, on a click, on a stray key, or while unresolved; the
-  branch is a few `stat`s and one small read per session cwd every 30 s; a
-  frame (ladder included) renders in ~3 ms with 40 agents. A
-  frame identical to the last one written is not written again (popup and
-  strip), so an idle strip makes WezTerm repaint nothing; SIGWINCH forces
-  a full redraw.
 - **Toggle** (wezterm.lua `toggle_strip`): the strip is recognized by the user
   var it sets on start (OSC 1337 `SetUserVar=agent_strip=1`), by its title
   `agent-strip`, or by the pane id recorded in `wezterm.GLOBAL` when it was
-  split off (covers the ~30 ms before python paints, so a fast double CMD+B
-  cannot stack two). agent-ui sets the same user var and title. Open:
-  `pane:split{direction="Left", size=34, top_level=true, args=strip_argv(pane)}`,
-  then the tmux pane is re-activated. `strip_argv` picks
-  `~/.local/bin/agent-ui sidebar` if `io.open` finds it, else the python
-  line below, and appends `--tmux-pane <id> --wezterm <exe>` to either.
-  Close: `wezterm cli kill-pane` in the background (the Lua Pane has no
-  kill, and CloseCurrentPane would close the active pane, i.e. tmux); either
-  implementation exits quietly on the SIGHUP.
+  split off (covers the moment before the sidebar paints, so a fast double
+  CMD+B cannot stack two). Open: if `io.open` finds `~/.local/bin/agent-ui`
+  (`agent_ui_installed`),
+  `pane:split{direction=<STRIP_SIDE>, size=<width>, top_level=true, args=strip_argv(pane)}`
+  (`agent-ui sidebar --tmux-pane <id> --wezterm <exe>`), then the tmux pane
+  is re-activated; without it, a toast (`window:toast_notification`) and no
+  split. Close: `wezterm cli kill-pane` in the background (the Lua Pane has
+  no kill, and CloseCurrentPane would close the active pane, i.e. tmux);
+  the sidebar exits quietly on the SIGHUP.
 - **Absolute paths**: WezTerm launched from the Dock has a thin PATH, so the
-  split runs agent-ui by its full path, or `/bin/dash -c` with the same python
-  choice as prefix q (Homebrew `python3 -I -S`, else `/usr/bin/python3 -S`),
+  split runs agent-ui by its full path,
   sets `PATH` to Homebrew's bin + the system dirs (agent-jump.sh and stash.sh
   call `tmux`), sets `LANG` / `LC_CTYPE` to `en_US.UTF-8` (a Dock launch has
   no locale, and the strip is all box-drawing and state glyphs), and passes
@@ -846,11 +600,11 @@ described in the rest of this section; it was not changed.**
   narrower (34 + the split line); tmux resizes the window as for any terminal
   resize, and it grows back when the strip closes. Compact and rail (below)
   give most of that back.
-- **Width modes** (agent-ui only; the Python strip has one width). Three:
+- **Width modes**. Three:
 
   | mode | cols | rows |
   |---|---|---|
-  | `full` | the remembered width (34 the first time) | the layout above |
+  | `full` | the remembered width (34 the first time) | the full layout ([agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle)) |
   | `compact` | 14 (`STRIP_COMPACT_COLS`) | blocks of cards: a letter cap, the short name (below) |
   | `rail` | 4 (`STRIP_RAIL_COLS`) | letter caps only |
 
@@ -1058,14 +812,15 @@ described in the rest of this section; it was not changed.**
     is unzoomed and rezoomed by `resize-window`, so it still gets two
     SIGWINCHes.
 - **Trying it by hand** without touching the real client:
-  `agent-roster.py --strip --client /dev/ttys999` pins a (fake) client and
-  never calls `wezterm cli list`; clicks still run agent-jump.sh, so point
-  `PATH` at a fake tmux (tests/test_agent_jump_watcher.py's `FakeEnv`) first.
+  `agent-ui sidebar --once 34x40 --client <tty>` renders one frame and
+  exits. A live `agent-ui sidebar --client /dev/ttys999` pins a (fake)
+  client; clicks still run agent-jump.sh, so point `PATH` at a fake tmux
+  (tests/test_agent_jump_watcher.py's `FakeEnv`) first.
 
 ## agent-ui sidebar: layout, sync, lifecycle
 
-What `agent-ui sidebar` (CMD+B, when installed) does differently from the
-Python strip above. Code: `agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
+What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
+`agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
 `src/sidebar/status.rs`, `src/sidebar/notice.rs`.
 
 - **The sidebar is the whole UI**: while any sidebar is open the tmux status
@@ -1635,7 +1390,7 @@ Python strip above. Code: `agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
   tmux clamps a popup too wide to fit shifted to the client's right edge.
   Every centred display-popup / display-menu passes `-x '#{E:@popup_x}'`
   (`##{…}` inside `run-shell -C`, which expands formats before the popup
-  exists); scripts, agent-ui (`status::POPUP_X`) and agent-roster.py pass
+  exists); scripts and agent-ui (`status::POPUP_X`) pass
   `#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}`, so a server that has
   not reloaded tmux.conf still centres (an unset `@popup_x` would be column
   0). One width for all sidebars: two of different widths share the
@@ -1864,11 +1619,8 @@ agent-pause.py reads it; unset = on).
   `#{@agent_limit_lifted}` (`tmux.rs` `FIELDS`, 43), parsed into
   `model::Limit` (a junk reset reads 0, never a guess); the global setting
   rides on the client row (`STATUS_FORMATS`' last, `Status::limit_autoresume`,
-  no extra fork). The Python fallback reads the same two fields, then the
-  global setting on every row (`FIELDS`, `parse_limit`, `autoresume_on`: its
-  header says `· auto off` beside the limit count; rows of 20 fields and up
-  still parse).
-- **What it is**: `model::limited` (Python `limited`): `@agent_limit` is
+  no extra fork).
+- **What it is**: `model::limited`: `@agent_limit` is
   set, the folded state is `paused` OR `idle`, nothing in flight. Idle
   counts because agent-pause.py's `limit_send` unsets `@agent_paused` and
   flips paused → idle just before its RESUME: a paste held behind a draft
@@ -1883,16 +1635,16 @@ agent-pause.py reads it; unset = on).
   prompted it again; the limit is kept until the turn's outcome) is what it
   is, not limited.
 - **Mark**: `󱎫` (nf-md-timer_sand, U+F13AB) in peach (`#fab387`),
-  `model::LIMIT_GLYPH` / `LIMIT_HUE` (Python `LIMIT_GLYPH` / `LIMIT_HUE`),
+  `model::LIMIT_GLYPH` / `LIMIT_HUE`,
   the same whether the limit holds or has lifted: the words tell those
   apart. Provisional; it must match the tab's mark and CuaNotch's palette.
   Its words are `limit`, never `paused` (`model::state_words`).
-- **Where a limit stands** (`model::Limit::stage`, Python `limit_stage`):
+- **Where a limit stands** (`model::Limit::stage`):
   lifted; no reset time (resets_at written 0); unknown (the reset would not
   parse, overflows an i64, or is more than 400 days from now,
   `LIMIT_HORIZON`: never drawn, never a crash nor an empty time); before
   the reset; resetting (past it, inside agent-pause.py's 120 s grace,
-  `model::LIMIT_GRACE` / Python `LIMIT_GRACE`, the script's `LIMIT_GRACE`:
+  `model::LIMIT_GRACE` and agent-pause.py's `LIMIT_GRACE`:
   change them together); passed (past the grace, not lifted: the tick
   deferred it, a manual pause or the wake grace). It is RESUMABLE
   (`Limit::resumable`, the script's own rule) when lifted, with no or an
@@ -1932,8 +1684,7 @@ agent-pause.py reads it; unset = on).
   any more`, `rate-limited until <t>` before the reset, `limit just reset ·
   auto-continue first, try after <t>` inside the grace; the script decides
   the rest. Anywhere else on the card goes to the window as before. The
-  menu and the Python roster have no per-agent resume (⏎ goes to the
-  window): they only show.
+  menu has no per-agent resume (⏎ goes to the window): it only shows.
 - **Banner** (`layout::limit_rows`): drawn while any agent of any space is
   rate-limited (`ViewModel::limited`, PINNED included, global in both
   scopes), under the pause banner. One tile, peach at 12% (`LIMIT_TINT`),
@@ -1960,10 +1711,6 @@ agent-pause.py reads it; unset = on).
   resets …`, `Opus limit  /model to switch`, `model limit`, `limit
   resetting`, `limit  reset unknown`; `view::limit_words`), the header
   `󱎫 N limit` apart from `⏸ N paused`.
-- **Python roster**: the dot and shape `󱎫` peach, the state word `limit`,
-  the dim detail by stage as the menu's (`limit_words`, `limit_stage`; a
-  huge reset is `reset unknown`, `when_words` never raises), the header
-  `󱎫 N limit` apart from `⏸ N paused`.
 - **Tests**: `sidebar/layout/tests/limit.rs` (cards, chip cells, forms,
   banner forms and placement, every size), `model.rs`
   `limited_is_paused_with_a_reason` / `limit_parse_and_resumable`,
@@ -1972,8 +1719,7 @@ agent-pause.py reads it; unset = on).
   `a_lifted_limit_card_resumes_on_its_chip`, `menu/render.rs`
   `limited_is_a_peach_paused_agent_out_of_the_needs` /
   `limit_reasons_at_the_edges`, `text.rs`
-  `when_words_say_the_day`; Python `tests/test_agent_roster.py`
-  `LimitTests`.
+  `when_words_say_the_day`.
 
 ### Agent insight (`src/insight.rs`)
 
@@ -2474,72 +2220,37 @@ Every path runs `answer::answer`, which sends nothing unless it is sure:
 
 ## Launch speed
 
-Goal: the first frame well under 100 ms after the keypress. Measured
-2026-10-07 on this machine (169 windows), keypress → first frame via
-`send-keys -K` against a private `tmux -L` server and a fake client, with
-the send-keys client's own round trip subtracted:
+Goal: the first frame well under 100 ms after the keypress. The binding runs
+no shell and no tmux client: `run-shell -C` runs a tmux command, and
+display-popup given several arguments execs `agent-ui menu` directly, which
+paints in ~8-13 ms on a private server (the table in [agent-ui](#agent-ui)).
+The old binding (a `run-shell` job through `zsh -c`, a `tmux display-popup`
+client, the popup command through `zsh -c` again, then the Python roster)
+took ~94 ms; the per-stage numbers of that work (2026-10-07) are in this
+file's git history, with the Python roster.
 
-| | before | after |
-|---|---|---|
-| keypress → first frame, load ~4-7 | ~94 ms | ~35 ms (fallback python: ~42 ms) |
-
-Where it went, per stage (medians at load ~4; at load ~200 from unrelated
-jobs every stage roughly doubles):
-
-| Stage | before | after |
-|---|---|---|
-| `run-shell` job through `zsh -c` | ~21 ms | gone: `run-shell -C` runs a tmux command, no shell |
-| `tmux display-popup` client process | ~6 ms | gone |
-| popup command through `zsh -c` | ~21 ms | gone: argv form is exec'd; `/bin/dash` picks python, ~3 ms |
-| python start + the roster's imports | `/usr/bin/python3` (xcrun stub → 3.9): ~28 ms | Homebrew 3.14 `-I -S`: ~21 ms |
-| `tmux list-windows -a` | ~9 ms | ~9 ms, one call with `list-clients` |
-| `bash agent-jump.sh list` | ~15 ms | gone: `needs_order`, ~0.1 ms |
-| `tmux list-clients` | ~7 ms | (in the call above) |
-| parse + NEEDS YOU + render 150×40 | ~2 ms | ~1.5 ms |
-
-The `zsh -c` rows are mostly ~/.zshenv's keychain lookup for the 1Password
+The `zsh -c` cost is mostly ~/.zshenv's keychain lookup for the 1Password
 token: the tmux server's environment does not carry it, so every `zsh -c` the
 server forks runs `security` (`zsh -f -c true` is ~4 ms). The old binding
 paid that twice.
 
-Interpreter notes, the reasons behind the binding:
-
-- Never a pyenv shim (`~/.pyenv/shims/python3`: 140-280 ms just to start).
-- `/usr/bin/python3` is the xcrun stub. It sets `PYTHONPYCACHEPREFIX`
-  (`~/Library/Caches/com.apple.python`), because the 3.9 stdlib is read-only:
-  run with `-I` or `-E` (or the framework binary directly) and that prefix is
-  ignored, so every launch recompiles every stdlib module it imports (the
-  roster went from ~45 to ~85 ms). The fallback is therefore `-S` only.
-- Homebrew's python3 runs `-I -S` (no user site, no env, no site.py).
-- The roster stays Python 3.9-compatible, since 3.9 is the fallback.
-
-Not done, if it ever needs the last ~10 ms: the snapshot could be expanded by
-the binding itself (`#{S:#{W:…}}` loops) and passed in, removing the tmux
-round trip before the first frame. It would put arbitrary window titles
-through tmux command parsing, so it was left out.
-
 ## Troubleshooting
 
-- **Which implementation is bound**: `tmux list-keys -T root M-w` shows
-  `…/agent-ui menu` or the python line. Not what you expect: check
-  `test -x ~/.local/bin/agent-ui`, then `prefix r`.
+- **Which binding is live**: `tmux list-keys -T root M-w` shows
+  `…/agent-ui menu`, or the notify.sh line that says agent-ui is not
+  installed. Not what you expect: check `test -x ~/.local/bin/agent-ui`,
+  then `prefix r`.
 - **agent-ui popup flashes and vanishes**: run it by hand in a pane,
   `~/.local/bin/agent-ui menu --client "$(tmux display -p '#{client_tty}')"`
-  (same care as below: it really moves that client), or render one frame
-  with `--once 120x40`. If the binary was removed since the last config load,
-  `prefix r` switches back to python. A build that fails shows up in
+  (careful: ⏎ and the letter keys in that copy really move that client), or
+  render one frame with `--once 120x40`. A build that fails shows up in
   `chezmoi apply`'s output; rebuild by hand to see cargo's error again.
-- **Popup flashes and vanishes** (python): run it by hand in a pane to see the error:
-  `/opt/homebrew/bin/python3 -I -S ~/.config/tmux/scripts/agent-roster.py --client "$(tmux display -p '#{client_tty}')"`
-  (or `/usr/bin/python3 -S …` when Homebrew's python is missing).
-  Careful: Space/⏎/`g` in that copy really do move that client.
 - **Strip says `no tmux client`**: the other pane in its tab is not an
   attached tmux client (e.g. tmux was detached). It re-checks every 5 s.
 - **CMD+B does nothing**: `wezterm show-keys | grep -w b` should list
-  `SUPER b -> EmitEvent(...)`; run the strip by hand inside a WezTerm split
+  `SUPER b -> EmitEvent(...)`; run the sidebar by hand inside a WezTerm split
   to see the error: `~/.local/bin/agent-ui sidebar` (or `agent-ui sidebar
-  --once 34x40` for one frame), or for the fallback
-  `/opt/homebrew/bin/python3 -I -S ~/.config/tmux/scripts/agent-roster.py --strip`.
+  --once 34x40` for one frame).
 - **Red "client is gone" banner**: the tty passed in no longer matches an
   attached client (for example, the terminal was reattached). Close the popup and reopen it.
 - **Ages all read the same**: `@agent_since` ("<epoch> <state>") is stamped at

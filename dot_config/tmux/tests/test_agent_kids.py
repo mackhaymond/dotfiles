@@ -4,7 +4,7 @@ abby-delegate marks the tabs it opens with @agent_parent; agent-session-lib.sh's
 kids_reconcile derives @agent_child / @agent_kids / @agent_kids_ask from it,
 the indicator holds a parent's Stop while children run and finishes a child
 as seen, the watcher reconciles every tick and finishes a held parent when its
-last child stops, agent-jump.sh's list (and agent-roster.py's copy) queues a
+last child stops, agent-jump.sh's list queues a
 child's question under the parent's label, and the tab formats render a child
 plain and an asked-for parent tinted.
 
@@ -26,7 +26,6 @@ import uuid
 
 import test_agent_jump_watcher as jw
 import test_agent_origin as ao
-from test_agent_roster import R
 
 LIB = jw.LIB
 TMUX_CONF = ao.SCRIPTS.parent / "tmux.conf.tmpl"
@@ -1241,7 +1240,7 @@ class KidsUnlinkHookTests(unittest.TestCase):
 
 
 class KidsNeedsListTests(unittest.TestCase):
-    """agent-jump.sh `list` and agent-roster.py's needs_order, on the fake tmux."""
+    """agent-jump.sh `list`, on the fake tmux."""
 
     def make(self, **windows):
         self.f = jw.FakeEnv(windows=windows)
@@ -1251,18 +1250,6 @@ class KidsNeedsListTests(unittest.TestCase):
         r = self.f.run("agent-jump.sh", "list")
         self.assertEqual(r.returncode, 0, r.stderr)
         return [l.split("\t") for l in r.stdout.splitlines() if l]
-
-    def roster(self):
-        r = subprocess.run([str(self.f.bin / "tmux"), "list-windows", "-a", "-F", R.FMT],
-                           env=self.f.env(), capture_output=True, text=True, timeout=30)
-        return R.parse_windows(r.stdout)
-
-    def roster_pairs(self):
-        R.collation("C")
-        try:
-            return R.needs_order(self.roster())
-        finally:
-            R._XFRM = None
 
     def test_every_asking_child_is_a_row_under_the_parents_label(self):
         self.make(**{
@@ -1280,7 +1267,6 @@ class KidsNeedsListTests(unittest.TestCase):
         self.assertEqual([r[0] for r in rows], ["@4", "@3", "@5"])     # the done child: no row
         self.assertEqual(rows[1], ["@3", "main", "3", "needs-input", "100", "proj/abby"])
         self.assertEqual(rows[2], ["@5", "main", "5", "needs-input", "200", "proj/abby"])
-        self.assertEqual(self.roster_pairs(), [("@4", "main"), ("@3", "main"), ("@5", "main")])
 
     def test_rows_come_from_the_childs_own_state(self):
         self.make(**{
@@ -1289,7 +1275,6 @@ class KidsNeedsListTests(unittest.TestCase):
             "@3": jw.W("main", 3, **{"@agent_state": "running", "@agent_child": "@1"}),
         })
         self.assertEqual(self.listed(), [])
-        self.assertEqual(self.roster_pairs(), [])
 
     def test_failed_child_ranks_with_the_failures(self):
         self.make(**{
@@ -1300,7 +1285,6 @@ class KidsNeedsListTests(unittest.TestCase):
         })
         rows = self.listed()
         self.assertEqual([(r[0], r[3], r[5]) for r in rows], [("@3", "failed", "proj/abby"), ("@4", "needs-input", "zsh")])
-        self.assertEqual([i for i, _ in self.roster_pairs()], ["@3", "@4"])
 
     def test_grandchild_is_labelled_with_the_root(self):
         self.make(**{
@@ -1315,34 +1299,6 @@ class KidsNeedsListTests(unittest.TestCase):
         })
         rows = self.listed()
         self.assertEqual([(r[0], r[5]) for r in rows], [("@4", "loop-a"), ("@3", "proj/abby")])
-        self.assertEqual(self.roster_pairs(), [("@4", "main"), ("@3", "main")])
-        R.collation("C")
-        try:
-            ws = self.roster()
-            keyed = R.needs_order(ws)
-        finally:
-            R._XFRM = None
-        self.assertEqual([i for i, _ in keyed], ["@4", "@3"])
-
-    def test_roster_folds_children(self):
-        self.make(**{
-            "@1": jw.W("main", 1, **{"@agent_state": "running", "@agent_summary": "proj/abby", "@agent_kids": "2 1"}),
-            "@2": jw.W("main", 2, **{"@agent_state": "running", "@agent_child": "@1", "@agent_summary": "proj/kid-a"}),
-            "@3": jw.W("main", 3, **{"@agent_state": "needs-input", "@agent_since": "100 needs-input",
-                                     "@agent_child": "@1", "@agent_summary": "proj/kid-b"}),
-        })
-        ws = self.roster()
-        self.assertEqual(R.counts(ws), [("working", 1)])
-        R.collation("C")
-        try:
-            needs = R.needs_order(ws)
-        finally:
-            R._XFRM = None
-        items = R.build_items(ws, needs, None)
-        sess_rows = [it["w"]["id"] for it in items if it.get("key", ("",))[0] == "sess"]
-        need_rows = [it["w"]["id"] for it in items if it.get("key", ("",))[0] == "need"]
-        self.assertEqual(sess_rows, ["@1"])           # no own rows for children
-        self.assertEqual(need_rows, ["@3"])           # an asking one is in NEEDS YOU
 
 
 if __name__ == "__main__":

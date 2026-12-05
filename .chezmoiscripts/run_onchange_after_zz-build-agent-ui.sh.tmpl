@@ -2,8 +2,8 @@
 # agent-ui: build the Rust agent sidebar (WezTerm CMD+B) and Option-W menu from
 # the crate in the chezmoi SOURCE tree, and install it as ~/.local/bin/agent-ui.
 # The crate itself never reaches ~/.config (.chezmoiignore), and target/ lives
-# in ~/.cache/agent-ui. Without the binary, tmux.conf and wezterm.lua fall back
-# to scripts/agent-roster.py, so a machine with no Rust still works.
+# in ~/.cache/agent-ui. Without the binary (no Rust on this machine yet), the
+# sidebar, the agents menu and the other agent-ui keys only say it is missing.
 # Docs: ~/.config/tmux/docs/agent-roster.md "agent-ui".
 #
 # run_onchange: chezmoi re-runs this whenever the rendered text changes, i.e.
@@ -38,7 +38,7 @@ DEST="$HOME/.local/bin/agent-ui"
 export PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:{{ .homebrew_prefix }}/bin"
 
 if ! command -v cargo >/dev/null 2>&1; then
-    echo "[agent-ui] cargo not found; not building (tmux/WezTerm use agent-roster.py instead)"
+    echo "[agent-ui] cargo not found; not building (no agent sidebar or menu until Rust is installed)"
     exit 0
 fi
 

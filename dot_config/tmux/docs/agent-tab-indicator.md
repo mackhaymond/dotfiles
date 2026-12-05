@@ -684,7 +684,7 @@ Taught about copilot and agy since (2026-11-10, docs/resurrect-cadence.md
 one more line in each hooks file), assistant-save/restore and closed-tabs
 (resumed with `--resume <id>` / `--conversation <id>`, ⌘Z born with its
 kind), `agent-pause.py` (records, `AGENT_CMD`/`cmd_kind`, the command
-fallback in a window of that kind), `agent-roster.py` and agent-ui's
+fallback in a window of that kind), agent-ui's
 `actions.rs` (`is_agent_comm`/`comm_kind`; a `copilot`/`agy` comm counts only
 in a window of its kind), the menu's kind glyph (the AgentMarks logo), the
 insight engine and the activity blurb (skipped: no Claude reader for their
@@ -2463,8 +2463,7 @@ something). It runs in four places:
 | Window killed outright | `window-unlinked[3]` reconciles at once (guarded by `@agent_kids_any`); the watcher's tick otherwise. |
 | Letters (agent-ui) | Children get none, from birth (raw link or spawn id); abby-era orphans do. |
 | Tab bar (`tmux.conf.tmpl`) | A child (`@agent_child`) is NOT DRAWN: after tpm, catppuccin's built `window-status-format` is kept in `@agent_tab_default` and wrapped to render nothing for a child; its index still exists. It is drawn only while it is the current window (`window-status-current-format`, `@agent_tab_current`, is never wrapped, so a jump onto a child's ask lands on a highlighted tab) or under the stash range tint (`@stash_sel`); then it is the plain tab with a grey `↳`. The parent's tab ends with ` ↳N` (`@agent_kids_tab`): N = the total of `@agent_kids_sub`, else `@agent_kids`, and ` ↳N?` while `@agent_kids_ask` is set; the mark adds no tint and never pulses (crust ink on a tinted body, grey otherwise). A parent with `@agent_kids_ask`, its own state not `needs-*`/`failed`, still renders as the child's state (red for `failed`, else yellow). The `@catppuccin_window_*` formats keep their structure (cua-notch `check-invariants` §65). |
-| NEEDS YOU / ⌥S (`agent-jump.sh list`, `agent-roster.py` `needs_order`) | Every live child in `needs-input`/`failed` is one row with its own id, session, index, stamp and state and the ROOT's label. |
-| Roster (`agent-roster.py`) | Children fold into their parent: no own rows, not counted. |
+| NEEDS YOU / ⌥S (`agent-jump.sh list`, agent-ui `model::needs_order`) | Every live child in `needs-input`/`failed` is one row with its own id, session, index, stamp and state and the ROOT's label. |
 | Restore, ⌘Z, stash, snooze | They open new windows, so a reopened child or parent comes back plain (the registry keeps the history). Parking a parent makes it not live (its children plain, not orphaned) while parked in place. |
 | Pause (`agent-pause.py`) | A child is paused like any working agent; a parent held only by children is drained to `paused` by the watcher (above). |
 

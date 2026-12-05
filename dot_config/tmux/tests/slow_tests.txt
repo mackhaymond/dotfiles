@@ -103,7 +103,6 @@
 5.6	test_agent_refresh.py::Restart::test_moved_on_options_are_left_alone
 7.9	test_agent_refresh.py::Restart::test_restart_in_place_keeps_the_old_since_and_the_command
 32.2	test_agent_refresh.py::Restart::test_three_per_tick_longest_idle_first
-5.7	test_agent_roster.py::StripLadderTests::test_every_height_fits
 4.6	test_agent_slots.py::SlotTests::test_answered_prompt_keeps_its_number_and_a_seen_done_frees_it
 8.4	test_agent_slots.py::SlotTests::test_exited_agent_releases_once_its_state_is_collected
 4.7	test_agent_slots.py::SlotTests::test_gap_stays_and_new_agents_fill_it

@@ -144,14 +144,11 @@ end)
 -- tmux pane, on the side STRIP_SIDE names. CMD+B opens it, or closes it if
 -- this tab already has one.
 --
--- Two implementations, chosen at each CMD+B (one io.open, no fork):
---   ~/.local/bin/agent-ui sidebar   primary: the Rust binary, built from the
---       chezmoi source crate dot_config/tmux/agent-ui on `chezmoi apply`
---       (.chezmoiscripts/run_onchange_after_zz-build-agent-ui.sh.tmpl);
---   ~/.config/tmux/scripts/agent-roster.py --strip   the fallback when the
---       binary is missing (no Rust on this machine, or `rm` it to force this).
--- Both take --tmux-pane / --wezterm and both mark their pane the same way, so
--- everything below works for either. docs/agent-roster.md "agent-ui" and
+-- The sidebar is `~/.local/bin/agent-ui sidebar`, the Rust binary built from
+-- the chezmoi source crate dot_config/tmux/agent-ui on `chezmoi apply`
+-- (.chezmoiscripts/run_onchange_after_zz-build-agent-ui.sh.tmpl). Checked at
+-- each CMD+B (one io.open, no fork): without it (no Rust on this machine yet)
+-- CMD+B only shows a toast saying so. docs/agent-roster.md "agent-ui" and
 -- "WezTerm strip".
 --
 -- The strip is found by the user var it sets on start (OSC 1337 SetUserVar
@@ -167,9 +164,7 @@ end)
 --
 -- Absolute paths only: a WezTerm launched from the Dock has a thin PATH, and
 -- no LANG either: the split gets a UTF-8 locale explicitly, since the strip
--- draws box-drawing and state glyphs. The python choice is the same as tmux's
--- prefix q fallback (Homebrew python3 -I -S, else /usr/bin/python3 -S, which
--- must keep its pycache prefix).
+-- draws box-drawing and state glyphs.
 local STRIP_COLS = 34
 -- The width it opens at is the FULL width it last had, when it was CLOSED
 -- (CMD+B) or left full for compact / rail (WIDTH MODES, below), so a drag
@@ -182,29 +177,24 @@ local STRIP_MIN, STRIP_MAX = 20, 120
 -- Takes effect at the next CMD+B (an open sidebar stays where it is).
 local STRIP_SIDE = "Right"
 local AGENT_UI = wezterm.home_dir .. "/.local/bin/agent-ui"
-local STRIP_SCRIPT = wezterm.home_dir .. "/.config/tmux/scripts/agent-roster.py"
-local STRIP_PY = '[ -x {{ .homebrew_prefix }}/bin/python3 ] && exec {{ .homebrew_prefix }}/bin/python3 -I -S "$0" "$@"; '
-    .. 'exec /usr/bin/python3 -S "$0" "$@"'
 
--- agent-ui if it is installed, else the python strip. Checked per CMD+B, so
--- installing or removing the binary takes effect without a config reload.
-local function strip_argv(tmux_pane)
-    local tail = {
-        "--tmux-pane", tostring(tmux_pane:pane_id()),
-        "--wezterm", wezterm.executable_dir .. "/wezterm",
-    }
-    local head
+-- Checked per CMD+B, so installing the binary takes effect without a config
+-- reload.
+local function agent_ui_installed()
     local f = io.open(AGENT_UI, "rb")
     if f then
         f:close()
-        head = { AGENT_UI, "sidebar" }
-    else
-        head = { "/bin/dash", "-c", STRIP_PY, STRIP_SCRIPT, "--strip" }
+        return true
     end
-    for _, a in ipairs(tail) do
-        table.insert(head, a)
-    end
-    return head
+    return false
+end
+
+local function strip_argv(tmux_pane)
+    return {
+        AGENT_UI, "sidebar",
+        "--tmux-pane", tostring(tmux_pane:pane_id()),
+        "--wezterm", wezterm.executable_dir .. "/wezterm",
+    }
 end
 
 local function strip_key(tab)
@@ -439,6 +429,11 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
         else
             wezterm.background_child_process(kill)
         end
+        return
+    end
+    if not agent_ui_installed() then
+        window:toast_notification("agent sidebar",
+            "agent-ui is not installed: install Rust, then chezmoi apply", nil, 4000)
         return
     end
     -- Beside a PDF viewer: the viewer goes first (parked, in this process:

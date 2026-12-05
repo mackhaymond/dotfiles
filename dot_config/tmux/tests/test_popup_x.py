@@ -63,9 +63,9 @@ class ConfigShape(unittest.TestCase):
                     want = "-x '##{E:@popup_x}'" if m.group(1) else "-x '#{E:@popup_x}'"
                     self.assertIn(want, rest, "%s:%d" % (path.name, n))
                     self.assertNotRegex(rest, r"-x C\b", "%s:%d" % (path.name, n))
-        # q/C-q/M-w twice (python, agent-ui), a/C-a twice, K, x (tmux.conf);
+        # q/C-q/M-w (agent-ui), a/C-a twice, K, x (tmux.conf);
         # M-n, Q, x, C-t, K, and the off branch's K and x (spaces.conf).
-        self.assertGreaterEqual(seen, 18)
+        self.assertGreaterEqual(seen, 15)
 
     def test_scripts_pass_popup_x_with_a_fallback(self):
         # agent-pause.py places its popup itself (popup_geometry: the WezTerm
@@ -84,7 +84,7 @@ class ConfigShape(unittest.TestCase):
             if path.name in seen:
                 self.assertIn(FALLBACK, text, path.name)
                 self.assertNotRegex(text, r"\(-x C -y C", path.name)
-        self.assertEqual(seen, {"codexbar-usage-key.sh", "executable_agent-roster.py", "executable_closed-tabs.sh",
+        self.assertEqual(seen, {"codexbar-usage-key.sh", "executable_closed-tabs.sh",
                                 "executable_snooze.sh", "executable_space.sh", "executable_stash.sh",
                                 "executable_toggle-btop-popup.sh"})
         # Each popup call in them passes it (space.sh builds its menu's argv);

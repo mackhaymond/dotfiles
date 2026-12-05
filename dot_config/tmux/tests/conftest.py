@@ -23,7 +23,7 @@ SMOKE_FILES = {
     "test_agent_jump_watcher.py", "test_codex_watcher_parity.py", "test_copilot_agy_watcher.py",
     "test_grok_watcher.py", "test_opencode_watcher.py",
     "test_keys_catalog.py",
-    "test_agent_roster.py", "test_agent_detail.py", "test_strip_scope.py", "test_scope_cycle.py",
+    "test_agent_detail.py", "test_scope_cycle.py",
     "test_popup_x.py",
     "test_agent_launch.py", "test_codex_launchers.py",
 }

@@ -116,7 +116,7 @@ bind k new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude \; run-sh
 # Every centred popup/menu passes `-x '#{E:@popup_x}'` (display-popup and
 # display-menu expand -x at popup time, with popup_width set). Inside
 # `run-shell -C "…"`, which expands formats BEFORE display-popup runs, it is
-# `-x '##{E:@popup_x}'`. Scripts, agent-ui and agent-roster.py, which may run
+# `-x '##{E:@popup_x}'`. Scripts and agent-ui, which may run
 # against a server that has not reloaded this file yet, pass
 # `#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}` (unset → tmux's centre,
 # never column 0). Popups placed on purpose (agent-pause's own geometry, the
@@ -376,10 +376,10 @@ set -g @catppuccin_window_current_fill "number"
 # ambient states (working/cua/idle) never touch the body, as they glow subtly.
 # Motion means the same thing in both: pulsing = in flight, steady = waiting
 # on you. Don't reassign a hue in one surface without the others. There are
-# THREE now (2026-10-07): this tab bar, CuaNotch, and the HEX table in
-# scripts/agent-roster.py (prefix q), which renders the same states as dots.
-# Drift is machine-checked: cua-notch dev/check-invariants section 65 (roster
-# == tab bar exactly; notch nearest its own tab hue in OKLCH, within 35°).
+# THREE: this tab bar, CuaNotch, and the HEX table in agent-ui's
+# src/palette.rs (the sidebar and the prefix q menu). Drift is machine-checked
+# by cua-notch dev/check-invariants section 65 (notch nearest its own tab hue
+# in OKLCH, within 35°).
 #
 # ONE EXCEPTION to "same hue everywhere": blue #89b4fa is BOTH catppuccin's
 # resting chip accent and the computer-use hue. On the chip, blue therefore
@@ -732,26 +732,12 @@ bind-key D   run-shell -b "#{HOME}/.config/tmux/scripts/agent-jump.sh back '#{cl
 # Displaces tmux's display-panes (q), unused here. Tab/S-Tab or j/k move,
 # Space/⏎ go, d next, x close (via closed-tabs, so
 # CMD+Z still undoes it), H park, / filter, a all windows, r restart the
-# watcher, esc closes. See the header of scripts/agent-roster.py.
-#
-# Two implementations: agent-ui (Rust, primary; re-bound below the Option-W
-# line when ~/.local/bin/agent-ui exists) and scripts/agent-roster.py, bound
-# right here as the FALLBACK. Keep these python lines as they are: the python
-# strip's ☰ button (roster_popup_argv) and tests/test_agent_roster.py
-# compare against `bind-key q`. docs/agent-roster.md "agent-ui".
-#
-# Through run-shell on purpose: display-popup does NOT expand formats in its
-# own command, and the roster has to be told which client opened it. -C makes
-# it a tmux command, not a shell one: no `zsh -c` (~20 ms, mostly .zshenv's
-# keychain lookup) and no `tmux` client process. display-popup given several
-# arguments execs them directly, again with no zsh. dash (~3 ms) only picks the
-# interpreter: Homebrew's python3 with -I -S (~35 ms to the first frame);
-# else the /usr/bin xcrun stub with -S only, since -I/-E would drop the
-# PYTHONPYCACHEPREFIX the stub sets and recompile the stdlib every launch
-# (-S is fine: the prefix comes from the stub, not site). Never a pyenv shim
-# (~140-260 ms). Numbers: docs/agent-roster.md.
-bind-key q   run-shell -C "display-popup -c '#{client_tty}' -E -w 75% -h 75% -x '##{E:@popup_x}' -T ' agents ' /bin/dash -c '[ -x {{ .homebrew_prefix }}/bin/python3 ] && exec {{ .homebrew_prefix }}/bin/python3 -I -S \"\$0\" --client \"\$1\"; exec /usr/bin/python3 -S \"\$0\" --client \"\$1\"' '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-roster.py' '#{client_tty}'"
-bind-key C-q run-shell -C "display-popup -c '#{client_tty}' -E -w 75% -h 75% -x '##{E:@popup_x}' -T ' agents ' /bin/dash -c '[ -x {{ .homebrew_prefix }}/bin/python3 ] && exec {{ .homebrew_prefix }}/bin/python3 -I -S \"\$0\" --client \"\$1\"; exec /usr/bin/python3 -S \"\$0\" --client \"\$1\"' '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-roster.py' '#{client_tty}'"
+# watcher, esc closes. The menu is `agent-ui menu` (Rust), bound below the
+# Option-W line when ~/.local/bin/agent-ui exists; docs/agent-roster.md
+# "agent-ui". Without the binary these keys only say so (as pin, diff and
+# launch do in spaces.conf): it is built by `chezmoi apply` once cargo exists.
+bind-key q   run-shell -b "#{@notify_sh} -k warn -c '#{client_name}' -- 'agents menu: agent-ui is not installed (install Rust, then chezmoi apply)'"
+bind-key C-q run-shell -b "#{@notify_sh} -k warn -c '#{client_name}' -- 'agents menu: agent-ui is not installed (install Rust, then chezmoi apply)'"
 
 # OPTION KEYS for the agent controls, no prefix (Mack, 2026-10-08: important
 # enough to deserve one chord). They sit around the existing Option-Q (floax)
@@ -783,25 +769,27 @@ set-hook -g 'client-session-changed[30]' { if-shell -F "#{?#{@space_hidden},,1}"
 set-hook -g 'session-window-changed[30]' { if-shell -F "#{&&:#{session_attached},#{?#{@space_hidden},0,1}}" { run-shell -b "#{HOME}/.config/tmux/scripts/nav.sh record session '#{hook_session}'" } }
 bind-key -n M-x run-shell -b "#{HOME}/.config/tmux/scripts/nav.sh back '#{client_name}'"
 bind-key -n M-c run-shell -b "#{HOME}/.config/tmux/scripts/nav.sh forward '#{client_name}'"
-bind-key -n M-w run-shell -C "display-popup -c '#{client_tty}' -E -w 75% -h 75% -x '##{E:@popup_x}' -T ' agents ' /bin/dash -c '[ -x {{ .homebrew_prefix }}/bin/python3 ] && exec {{ .homebrew_prefix }}/bin/python3 -I -S \"\$0\" --client \"\$1\"; exec /usr/bin/python3 -S \"\$0\" --client \"\$1\"' '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-roster.py' '#{client_tty}'"
+bind-key -n M-w run-shell -b "#{@notify_sh} -k warn -c '#{client_name}' -- 'agents menu: agent-ui is not installed (install Rust, then chezmoi apply)'"
 
-# agent-ui MENU (primary): when ~/.local/bin/agent-ui is installed, the same
-# three keys are re-bound to `agent-ui menu`; the python lines above stay as
-# the fallback. agent-ui is a Rust binary built from the crate in the chezmoi
-# source (dot_config/tmux/agent-ui) by the run_onchange_after_zz-build-agent-ui
+# agent-ui MENU: when ~/.local/bin/agent-ui is installed, the same three keys
+# are re-bound to `agent-ui menu` (the lines above only say it is missing).
+# agent-ui is a Rust binary built from the crate in the chezmoi source
+# (dot_config/tmux/agent-ui) by the run_onchange_after_zz-build-agent-ui
 # script on `chezmoi apply`; docs/agent-roster.md "agent-ui".
 #
 # It draws its own rounded border and title, so the popup is -B and has no -T.
-# Same run-shell -C / argv-form launch as above, minus dash: the binary is
-# exec'd directly by the popup, no shell anywhere. Option-W inside the menu
-# closes it (it arrives as ESC w).
+# Through run-shell -C on purpose: display-popup does NOT expand formats in
+# its own command, and the menu has to be told which client opened it. -C
+# makes it a tmux command, not a shell one (no `zsh -c`, no `tmux` client
+# process), and display-popup given several arguments execs the binary
+# directly, no shell anywhere. Option-W inside the menu closes it (it arrives
+# as ESC w).
 #
 # The binary is checked ONCE, here, when the config is loaded (one /bin/sh,
 # ~2 ms per reload), not per keypress: tmux formats cannot test for a file,
 # and a per-press `if-shell 'test -x …'` costs a /bin/sh fork on every open
 # (numbers in docs/agent-roster.md). So after installing or removing the
-# binary, reload the config (prefix r) to switch. Force the python fallback:
-# `rm ~/.local/bin/agent-ui`, then prefix r.
+# binary, reload the config (prefix r) to switch.
 #
 # prefix ?: the key help. Without agent-ui, tmux's own list of the bound keys
 # with their notes (what stock tmux binds it to); the block below makes it

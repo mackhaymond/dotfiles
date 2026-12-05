@@ -15,7 +15,6 @@ Teardown kills the client, kill-servers the socket and removes its file.
 Run with unittest or pytest.
 """
 import fcntl
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -39,7 +38,6 @@ SPACES = HERE / "spaces.conf"
 SCRIPT = HERE / "scripts" / "executable_space.sh"
 DASH = HERE / "scripts" / "executable_space-dash.sh"
 NOTIFY = HERE / "scripts" / "executable_notify.sh"
-ROSTER = HERE / "scripts" / "executable_agent-roster.py"
 STASH = HERE / "scripts" / "executable_stash.sh"
 CLOSED = HERE / "scripts" / "executable_closed-tabs.sh"
 STASH_ROOT_CONF = HERE / "scripts" / "stash-root-keys.conf"
@@ -262,15 +260,6 @@ class ConfigShape(unittest.TestCase):
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(r.returncode, 3, args)
             self.assertIn("refusing", r.stderr)
-
-    def test_roster_drops_home_windows(self):
-        spec = importlib.util.spec_from_file_location("roster_for_spaces", ROSTER)
-        R = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(R)
-        row = lambda wid, home, state="": R.US.join(["main", "1", wid, "home", state] + [""] * 15
-                                                    + ([home] if home is not None else []))
-        got = R.parse_windows("\n".join([row("@1", "1"), row("@2", ""), row("@3", None), row("@4", "1", "running")]))
-        self.assertEqual([w["id"] for w in got], ["@2", "@3", "@4"])   # a home running an agent is an agent
 
 
 class DashHints(unittest.TestCase):

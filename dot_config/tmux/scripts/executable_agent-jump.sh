@@ -63,7 +63,7 @@
 # want you yet. Nor is a paused agent: `paused` is in no tier, and `done`
 # with @agent_paused set (the pause key's flag, before the tab hook writes
 # `paused`) is left out the same way (docs/agent-pause.md "The paused
-# state"; agent-ui and agent-roster.py agree). A window with no stamp sorts
+# state"; agent-ui agrees). A window with no stamp sorts
 # last within its tier.
 #
 # NEVER INTO: agents (pty-MCP shells), tasks (CuaNotch's broker), stash (the

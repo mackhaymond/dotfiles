@@ -105,9 +105,9 @@ not; any second one only loses the markers); else a shell
 window NAMED home is adopted (that is what resurrect brings back: names and
 slots, not window options); else a space whose only window is a shell adopts
 that shell (a new space does not get a second one); else a new shell is
-inserted as the lowest window. Homes without an agent are dropped from the
-agent roster and the Python strip (`@space_home` is the last field of
-agent-roster.py's FMT).
+inserted as the lowest window. Homes without an agent are never agent rows
+in the agent-ui menu or sidebar (`@space_home` rides in agent-ui's window
+format).
 
 ### Closing the last tab asks to close the space
 
@@ -148,8 +148,7 @@ the toast "space has tabs again · not closed".
 - **Which closes ask.** Only those made by hand, which opt in: prefix x (CMD+W)
   and prefix C-l (CMD+SHIFT+W) run `closed-tabs.sh close --ask-space
   <client> <pane>`; the agent-ui menu's x runs the same with the menu's
-  client (actions.rs `close_line`), and so does the python fallback roster's
-  x (agent-roster.py) when it knows its client; prefix v's range close
+  client (actions.rs `close_line`); prefix v's range close
   (stash.sh `sel-kill-go`) closes its tabs with plain `close` and then runs
   `closed-tabs.sh ask-space <client> =SESSION:` once, so a selection that
   empties a space asks once, never once per tab (a selection is one
@@ -694,7 +693,7 @@ empty. The sidebar opens the same popup (`agent_ui::keys::popup_command`).
 
 Home windows have no `@agent_state`, so with spaces on they are never agent
 rows already. Anywhere it lists plain windows (show-all, spaces off), it
-should drop `@space_home` windows the way agent-roster.py does. Anywhere it
+should drop `@space_home` windows the way agent-ui's menu does. Anywhere it
 lists PANES, it should drop `@space_dash_pane` ones (the home dashboard).
 It reads `@space_color` (each space's colour), keeps `@sidebar_open` (the
 status line follows it), and shows "prefix armed" / "jump mode" from
