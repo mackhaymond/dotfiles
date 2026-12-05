@@ -138,6 +138,10 @@ struct K<'a> {
     /// its header's).
     prefix: bool,
     cx: Cx<'a>,
+    /// The inbox view ([`inbox_body`]): no space headers, so a quiet letter
+    /// (an idle card's, a shell's, a fold's) is inked in its SPACE's colour
+    /// to say where it lives.
+    inbox: bool,
 }
 
 /// What the BLOCKS sit apart on (COMPACT): the gap rows between them, the
@@ -184,7 +188,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     } else {
         view
     };
-    let k = K { w, rail: opts.mode == Mode::Rail, now: cx.now, armed: opts.bar.jump, prefix: opts.bar.prefix, cx };
+    let k = K { w, rail: opts.mode == Mode::Rail, now: cx.now, armed: opts.bar.jump, prefix: opts.bar.prefix, cx, inbox: view.view == View::Inbox };
 
     // The top: the pause banner, the rate-limit banner, the marks and usage.
     let mut top: Vec<Row> = Vec::new();
@@ -483,6 +487,7 @@ fn agent_cap(a: &Agent, k: K, space: Ink, hue: Option<Hue>, mine: bool, off: boo
         Some(h) if off => bold(text, h),
         Some(h) => block(text, ink_on(Ink::Pal(h)), h),
         None if k.rail => quiet_cap(text, space, under),
+        None if k.inbox && !mine => seg(text, name_ink(space)),
         None => seg(text, if mine { "text" } else { IDLE_INK }),
     }
 }
@@ -849,6 +854,8 @@ fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
         block(text, ink_on(Ink::Pal(BACK_HUE)), BACK_HUE)
     } else if k.rail {
         quiet_cap(text, space, Ink::Pal(TERM_BG))
+    } else if k.inbox {
+        seg(text, name_ink(space))
     } else {
         seg(text, IDLE_INK)
     }
@@ -1072,6 +1079,9 @@ const FOLDS: u8 = 4;
 /// nowhere else (density): its card there stands for it ([`Row::covers`]);
 /// its space keeps its shells (and its header).
 fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
+    if k.inbox {
+        return inbox_body(view, k, level);
+    }
     let (gaps, deco, fold) = (level < NO_GAPS, level < NO_HEADS, level >= FOLDS);
     // (A kid's ask: its place among its parent's asking kids, from 1.)
     let ord = |y: usize| view.needs[..y].iter().filter(|m| m.via.is_some() && m.agent.window_id == view.needs[y].agent.window_id).count() + 1;
@@ -1178,6 +1188,131 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         out.extend(b.into_iter().map(It::on_panel));
     }
     (needs.into_iter().map(It::on_panel).collect(), out)
+}
+
+/// [`body`] in the INBOX view ([`crate::bands::View::Inbox`]: every space,
+/// by state, no space headers): NEEDS YOU as today; then the blocks PINNED
+/// (as today), WORKING (its label ` working`, then its cards, oldest turn
+/// first), OPEN (` open`, its idle cards newest return first; at
+/// [`FOLDS`] two or more fold into one `○` row of caps, opened again where
+/// rows allow) and the SHELLS (one row of caps; the rail, one row each).
+/// Every quiet letter (an idle card's, a shell's, a fold's) is in its
+/// SPACE's colour ([`K::inbox`]): the one thing that says where it lives
+/// at this width. Short of rows the ladder is [`choose`]'s: OPEN's cards
+/// and the shells (less urgent: [`urgency`]) give way before WORKING's.
+fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
+    let (gaps, deco, fold) = (level < NO_GAPS, level < NO_HEADS, level >= FOLDS);
+    let ord = |y: usize| view.needs[..y].iter().filter(|m| m.via.is_some() && m.agent.window_id == view.needs[y].agent.window_id).count() + 1;
+    let bs = bands(view, View::Inbox, k.cx.rules());
+    let mut needs: Vec<It> = view.needs.iter().enumerate().map(|(y, n)| need_item(n, k, ord(y), level)).collect();
+    // (A pin with its own NEEDS YOU entry is listed there only, as in the
+    // by-space body: its card there covers it. WORKING and OPEN never hold
+    // one: NEEDS YOU is its place.)
+    let mut taken = |c: &BandCard| match c.need {
+        Some(y) => {
+            needs[y].cover(c.agent);
+            true
+        }
+        None => false,
+    };
+    let pins: Vec<&Agent> = cards_of(&bs, BandKind::Pins).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
+    // Every other agent asking: NEEDS YOU is its place, its card covers it.
+    for (y, n) in view.needs.iter().enumerate() {
+        if n.via.is_none() && !view.pinned.iter().any(|p| p.window_id == n.agent.window_id) {
+            needs[y].cover(&n.agent);
+        }
+    }
+    let working = cards_of(&bs, BandKind::Working);
+    let open = cards_of(&bs, BandKind::Open);
+    let shells: Vec<&Agent> = cards_of(&bs, BandKind::Shells).into_iter().map(|c| c.agent).collect();
+    let ink = |a: &Agent| space_ink(view, a);
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now) && !marked(a);
+    let mut blocks: Vec<Vec<It>> = Vec::new();
+    let mut out = Vec::new();
+    // PINNED, as in the by-space body.
+    let folds = pins.iter().filter(|a| foldable(a)).count() >= 2;
+    let idle: Vec<&Agent> = pins.iter().copied().filter(|a| folds && foldable(a)).collect();
+    if !pins.is_empty() && !k.rail && !(working.is_empty() && open.is_empty() && shells.is_empty()) {
+        out.push(It::deco(pinned_header(k.w), deco).pinned());
+    }
+    let pin = |a: &Agent| {
+        let mut it = agent_item(a, k, ink(a), a.pin_key.filter(|&d| d > 0), level);
+        it.urgency = it.urgency.min(1);
+        it
+    };
+    for a in pins.iter().filter(|a| !(folds && foldable(a))) {
+        out.push(pin(a).pinned());
+    }
+    if !idle.is_empty() {
+        let mut it = It::new(inbox_fold(&idle, k, &ink), 3, idle.len());
+        it.unfold = idle.iter().map(|a| pin(a)).collect();
+        out.push(it.pinned());
+    }
+    blocks.push(std::mem::take(&mut out));
+    // WORKING.
+    if !working.is_empty() {
+        if !k.rail {
+            out.push(It::deco(label_row(k.w, "working", QUIET), deco));
+        }
+        out.extend(working.iter().map(|c| agent_item(c.agent, k, ink(c.agent), None, level)));
+        blocks.push(std::mem::take(&mut out));
+    }
+    // OPEN.
+    if !open.is_empty() {
+        if !k.rail {
+            out.push(It::deco(label_row(k.w, "open", QUIET), deco));
+        }
+        let (shown, idle) = split_idle_by(&open, |c| c.agent, fold, k.cx);
+        out.extend(shown.into_iter().map(|c| agent_item(c.agent, k, ink(c.agent), None, level)));
+        let idle: Vec<&Agent> = idle.into_iter().map(|c| c.agent).collect();
+        if !idle.is_empty() {
+            let mut it = It::new(inbox_fold(&idle, k, &ink), 3, idle.len());
+            it.unfold = idle.iter().map(|a| agent_item(a, k, ink(a), None, level)).collect();
+            out.push(it);
+        }
+        blocks.push(std::mem::take(&mut out));
+    }
+    // The SHELLS, every space's.
+    if !shells.is_empty() {
+        let target = |s: &Agent| Target::Shell { win: s.window_id.clone(), session: s.session.clone() };
+        if k.rail && fold && shells.len() >= 2 {
+            let row = click(count_row(k.w, bold("❯", "green"), shells.len(), Ink::Pal(TERM_BG)), k.w, Target::Menu(Some("all")));
+            out.push(It::new(row.covering(shells.iter().copied()), 3, shells.len()));
+        } else if k.rail {
+            out.extend(shells.iter().map(|s| It::new(shell_rows(&[s], k, ink(s)).remove(0).covering([*s]), 3, 1)));
+        } else {
+            let caps = shells.iter().map(|s| (shell_cap(s, k, ink(s)), target(s))).collect();
+            let row = caps_row(k.w, seg("❯", QUIET), None, caps, Target::Menu(Some("all")));
+            out.push(It::new(row.covering(shells.iter().copied()), 3, shells.len()));
+        }
+        blocks.push(std::mem::take(&mut out));
+    }
+    if !k.rail && !view.needs.is_empty() {
+        needs.insert(0, It::deco(needs_header(view, k.w), deco));
+    }
+    if k.rail {
+        return (needs, blocks.into_iter().flatten().collect());
+    }
+    for b in blocks.into_iter().filter(|b| !b.is_empty()) {
+        if !out.is_empty() {
+            out.push(It::gap(k.w, gaps));
+        }
+        out.extend(b.into_iter().map(It::on_panel));
+    }
+    (needs.into_iter().map(It::on_panel).collect(), out)
+}
+
+/// Idle agents folded in the inbox ([`fold_row`]'s look): COMPACT a dim `○`
+/// and their caps, each letter in its own space's colour; the RAIL `○` and
+/// how many. Stands for all of them.
+fn inbox_fold(idle: &[&Agent], k: K, ink: &dyn Fn(&Agent) -> Ink) -> Row {
+    if k.rail {
+        return fold_row(idle, k);
+    }
+    let lead = seg(Cat::Idle.glyph(), "overlay");
+    let cap = |a: &Agent| if k.armed && a.letter.is_some() { block(small_text(a), ARMED.0, ARMED.1) } else { seg(small_text(a), name_ink(ink(a))) };
+    let caps = idle.iter().map(|a| (cap(a), Target::Go { win: a.window_id.clone(), session: a.session.clone() })).collect();
+    caps_row(k.w, lead, Some(Target::Menu(Some("idle"))), caps, Target::Menu(Some("idle"))).covering(idle.iter().copied())
 }
 
 /// The rows a level left over (`left`) given back, most useful first: NEEDS

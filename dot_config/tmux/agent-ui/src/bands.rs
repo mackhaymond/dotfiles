@@ -5,15 +5,16 @@
 //! how much room each band gets (the ladders: folds, collapses, `… N more`)
 //! stays each renderer's own business.
 //!
-//! Two views ([`View`], ⌥V will flip between them):
+//! Two views ([`View`], ⌥V flips between them):
 //!
 //! - [`View::Spaces`], today's sidebar: NEEDS YOU, PINNED, one band per
 //!   space in the scope's order ([`groups`], [`scope_groups`]: the current
 //!   space alone in `space` scope; active scope's dormant spaces counted on
 //!   one quiet line), then the dock.
 //! - [`View::Inbox`], by lifecycle state over every visible space: PINNED,
-//!   NEEDS YOU, WORKING, OPEN, the shells, the dock. Not drawn yet: data
-//!   only, tested as data.
+//!   NEEDS YOU, WORKING, OPEN, the shells, the dock. Drawn while
+//!   `@sidebar_view` is `inbox` ([`View::of`]; `sidebar::layout`'s "The
+//!   inbox view").
 //!
 //! [`bands`] reads the view AS PREPARED by the renderer: kids folded under
 //! their roots ([`ViewModel::kids_split`]) and pins moved out of their
@@ -46,16 +47,42 @@ use crate::model::Cat;
 use crate::view::{id_num, space_order, Agent, Need, Parked, Space, Stale, ViewModel};
 use std::collections::{HashMap, HashSet};
 
-/// Which body the sidebar draws (⌥V will flip them; only [`View::Spaces`]
-/// is drawn today).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Which body the sidebar draws: the global `@sidebar_view` ([`View::of`],
+/// [`crate::view::ViewModel::view`]; ⌥V flips it), [`View::Spaces`]
+/// unless it says `inbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum View {
     /// By lifecycle state, every visible space: PINNED, NEEDS YOU, WORKING,
     /// OPEN, the shells, the dock.
     Inbox,
     /// By space, as today: NEEDS YOU, PINNED, each space in the scope, the
     /// quiet line, the dock.
+    #[default]
     Spaces,
+}
+
+/// The values `@sidebar_view` takes.
+pub const VIEWS: [&str; 2] = ["inbox", "spaces"];
+
+impl View {
+    /// `@sidebar_view` as read (trimmed, any case): `inbox` is the Inbox;
+    /// anything else, unset included, the by-space view (so nothing changes
+    /// until the option is set).
+    pub fn of(opt: &str) -> View {
+        if opt.trim().eq_ignore_ascii_case("inbox") {
+            View::Inbox
+        } else {
+            View::Spaces
+        }
+    }
+
+    /// Its option value ([`VIEWS`]): what `agent-ui dump --json` says.
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Inbox => VIEWS[0],
+            View::Spaces => VIEWS[1],
+        }
+    }
 }
 
 /// The clock and thresholds the rules read (a renderer's `Cx` carries the

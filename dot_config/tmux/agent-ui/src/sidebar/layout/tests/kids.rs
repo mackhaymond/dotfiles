@@ -723,7 +723,7 @@ fn kids_fold_with_their_parent() {
 }
 
 /// The verdict is every space's (NEEDS YOU and the counts never flip with
-/// ⌥V); the scope only changes the drawing: in space scope a child in the
+/// ⌥⇧V); the scope only changes the drawing: in space scope a child in the
 /// client's space whose parent lives in another space (not drawn) is drawn
 /// as a card of its own in its space, tagged `↳ <parent's letter> ·
 /// <space>`, counted nowhere; in all scope it folds under its parent there

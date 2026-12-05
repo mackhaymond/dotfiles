@@ -385,7 +385,7 @@ fn missing_stamps_fall_back_to_the_state_stamp_else_fresh() {
 
 /// Active scope: every space but the dormant (and bare) ones, which one
 /// ` … K quiet spaces` line counts and stands for (a click is the next
-/// scope); the AGENTS hint says `⌥V active`.
+/// scope); the AGENTS hint says `⌥⇧V active`.
 #[test]
 fn active_scope_leaves_the_quiet_spaces_out() {
     let v = fleet("active");
@@ -403,7 +403,7 @@ fn active_scope_leaves_the_quiet_spaces_out() {
     q.sort();
     assert_eq!(q.len(), 3 + 2 + 1 + 2, "{q:?}");
     let a = find(&f, " AGENTS");
-    assert!(t[a].contains("⌥V active"), "{:?}", t[a]);
+    assert!(t[a].contains("⌥⇧V active"), "{:?}", t[a]);
     // Every agent of the scope accounted for, at every height and width.
     for w in [24u16, 34, 42] {
         for h in 4u16..=60 {

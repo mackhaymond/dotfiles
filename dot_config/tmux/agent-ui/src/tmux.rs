@@ -462,7 +462,7 @@ pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
 /// instead of status-right, read in the same one call (no script runs).
-pub const STATUS_FORMATS: [&str; 40] = [
+pub const STATUS_FORMATS: [&str; 41] = [
     "#{client_key_table}", "#{@sidebar_open}", "#{@sidebar_pids}", "#{@resurrect_stale}",
     "#{@codex_session_text}", "#{@codex_session_color}", "#{@codex_weekly_text}", "#{@codex_weekly_color}",
     "#{@codex_scoped_icon}", "#{@codex_scoped_text}", "#{@codex_scoped_color}", "#{@codex_account_label}",
@@ -507,6 +507,9 @@ pub const STATUS_FORMATS: [&str; 40] = [
     // A full-mode sidebar's columns, as the leading sidebar published them
     // for tmux.conf.tmpl's hop pre-size ([`crate::sidebar::status::COLS_FULL`]).
     "#{@sidebar_cols_full}",
+    // The sidebar's body, a GLOBAL: `inbox` (by state) or the by-space view
+    // (anything else; [`crate::bands::View::of`]).
+    "#{@sidebar_view}",
 ];
 
 /// One usage window's numeric options (`@codex_<w>_used`, `_expected`,
@@ -587,6 +590,9 @@ pub struct Status {
     /// `@sidebar_cols_full`: a full-mode sidebar's columns as tmux holds
     /// them ([`crate::sidebar::status::COLS_FULL`]); "" when unset.
     pub sidebar_cols_full: String,
+    /// `@sidebar_view`, raw ("" = unset: the by-space view;
+    /// [`crate::bands::View::of`]).
+    pub sidebar_view: String,
 }
 
 impl Status {
@@ -628,6 +634,7 @@ impl Status {
             mode_pin: Mode::parse(&f(37)),
             wide: f(38).contains('1'),
             sidebar_cols_full: f(39),
+            sidebar_view: f(40),
         }
     }
 
@@ -1425,18 +1432,30 @@ pub(crate) mod tests {
         assert_eq!(c.status.fold_hours, "6");
     }
 
+    /// `@sidebar_view` rides the status tail's last field (40), guarded like
+    /// any user option; an older, shorter row reads as unset.
+    #[test]
+    fn sidebar_view_field() {
+        assert_eq!(STATUS_FORMATS[40], "#{@sidebar_view}");
+        let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
+        f.extend((0..STATUS_FORMATS.len()).map(|i| if i == 40 { "inbox".into() } else { String::new() }));
+        assert_eq!(Client::parse(&f.join("\x1f")).unwrap().status.sidebar_view, "inbox");
+        let old = Client::parse("\x1fclient\x1f/dev/x\x1f@1\x1fmain\x1fon\x1fall").unwrap();
+        assert_eq!(old.status.sidebar_view, "");
+    }
+
     /// The width mode's two fields (37, 38), then the full width the hop
-    /// pre-size reads (39, last): the client's current
+    /// pre-size reads (39): the client's current
     /// window's pin, guarded like any user option, and the wide flag, a
     /// `#{P:…}` loop left unguarded (it prints only `1`s, and a loop inside
     /// the guard's `s/` modifiers would not parse).
     #[test]
     fn mode_fields() {
         assert_eq!((STATUS_FORMATS[37], STATUS_FORMATS[38]), ("#{@sidebar_mode_pin}", WIDE_FORMAT));
-        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 40));
+        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 41));
         assert_eq!(guarded(WIDE_FORMAT), WIDE_FORMAT);
-        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}", guarded("#{@sidebar_mode_pin}"),
-            guarded("#{@sidebar_cols_full}"))));
+        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}", guarded("#{@sidebar_mode_pin}"),
+            guarded("#{@sidebar_cols_full}"), guarded("#{@sidebar_view}"))));
         let parse = |pin: &str, wide: &str| {
             let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
             f.extend((0..STATUS_FORMATS.len()).map(|i| match i {

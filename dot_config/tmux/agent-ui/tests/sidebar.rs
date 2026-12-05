@@ -316,7 +316,7 @@ fn once_follows_the_scope_options() {
     let lines = once();
     let body = agents_part(&lines);
     // (The client's space: its chip ends in the arrow.)
-    assert!(body[0].ends_with(" ⌥V this space ") && is_group(&body[1], "work") && body[1].starts_with('▌') && body[1].contains("◉1 ◐1 ○1"),
+    assert!(body[0].ends_with(" ⌥⇧V this space ") && is_group(&body[1], "work") && body[1].starts_with('▌') && body[1].contains("◉1 ◐1 ○1"),
         "{lines:#?}");
     // (The client sits on work:1: its card is the lifted one.)
     for t in [" ▎  a  Which deck", " ▎  s  Long running", "    d  Quiet one"] {
@@ -793,12 +793,15 @@ fn live_loop_draws_follows_notices_and_exits_quietly() {
     send("\x1b[<64;5;20M\x1b[<0;3;2M\x1b[<0;3;2m");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(s.tmux(&["display-message", "-p", "-t", "main:9", "#{pane_dead}"]).trim(), "0");
-    // Option-V: the scope toggle, persisted in the global @strip_scope
-    // (nothing set yet: scope "all", so it goes to "space"; with no client
-    // row to read it back from, the cycle itself is driven in
-    // the_sidebar_leaves_with_its_client).
-    send("\x1bv");
+    // Option-Shift-V: the scope toggle, persisted in the global
+    // @strip_scope (nothing set yet: scope "all", so it goes to "space";
+    // with no client row to read it back from, the cycle itself is driven
+    // in the_sidebar_leaves_with_its_client).
+    send("\x1bV");
     wait_for("the scope option", || s.tmux(&["show-options", "-gqv", "@strip_scope"]).trim() == "space");
+    // Option-V: the view, persisted in the global @sidebar_view.
+    send("\x1bv");
+    wait_for("the view option", || s.tmux(&["show-options", "-gqv", "@sidebar_view"]).trim() == "inbox");
 
     // SIGTERM (CMD+B's kill-pane): a quiet exit, status 0, screen restored.
     let pid = s.tmux(&["display-message", "-p", "-t", "main:9", "#{pane_pid}"]);
@@ -881,19 +884,27 @@ fn the_sidebar_leaves_with_its_client() {
     wait_for("the line hidden again", || opt("status") == "off");
     // @strip_scope set from outside (tmux's M-v) plus the focus notice: the
     // agents section follows at once, and back.
-    for (scope, title) in [("space", "this space"), ("active", "⌥V active"), ("all", "all spaces")] {
+    for (scope, title) in [("space", "this space"), ("active", "⌥⇧V active"), ("all", "all spaces")] {
         s.tmux(&["set-option", "-g", "@strip_scope", scope]);
         let t = Instant::now();
         post(&focus);
         wait_for("the scope from outside", || screen().lines().any(|l| l.starts_with(" AGENTS") && l.contains(title)));
         assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
     }
-    // Option-V in the sidebar: one step of the cycle per press (all → this
-    // space → active → all), persisted and read back before the next.
-    for (want, title) in [("space", "this space"), ("active", "⌥V active"), ("all", "all spaces")] {
-        s.tmux(&["send-keys", "-t", "main:9", "-H", "1b", "76"]);
+    // Option-Shift-V in the sidebar: one step of the scope's cycle per press
+    // (all → this space → active → all), persisted and read back before the
+    // next.
+    for (want, title) in [("space", "this space"), ("active", "⌥⇧V active"), ("all", "all spaces")] {
+        s.tmux(&["send-keys", "-t", "main:9", "-H", "1b", "56"]);
         wait_for(want, || s.tmux(&["show-options", "-gqv", "@strip_scope"]).trim() == want);
         wait_for(title, || screen().lines().any(|l| l.starts_with(" AGENTS") && l.contains(title)));
+    }
+    // Option-V in the sidebar: the view, inbox and back, persisted in
+    // @sidebar_view and drawn at once.
+    for (want, head) in [("inbox", " INBOX"), ("spaces", " AGENTS")] {
+        s.tmux(&["send-keys", "-t", "main:9", "-H", "1b", "76"]);
+        wait_for(want, || s.tmux(&["show-options", "-gqv", "@sidebar_view"]).trim() == want);
+        wait_for(head, || screen().lines().any(|l| l.starts_with(head)));
     }
     // A window switch on the client, then the focus notice (tmux's hooks
     // post it): the lift (and its lavender rail, the agent being idle)

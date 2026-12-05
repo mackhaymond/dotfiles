@@ -33,11 +33,15 @@
 //! - **Scope.** `@spaces` / `@strip_scope` (globals, read in the same
 //!   snapshot call): "space" shows only the client's session; "active"
 //!   every space but the dormant ones; "all" every session
-//!   ([`crate::view::Scope`]). Option-V (ESC v / V), the one key NOT
-//!   forwarded, or a click on the header title (once the scope is a thing)
-//!   moves it one step along the cycle (space → active → all → space) and
-//!   persists it, then posts [`notice::FOCUS_NOTICE`] so every other
-//!   sidebar follows at once.
+//!   ([`crate::view::Scope`]). Option-Shift-V (ESC V) or a click on the
+//!   header title (once the scope is a thing) moves it one step along the
+//!   cycle (space → active → all → space) and persists it, then posts
+//!   [`notice::FOCUS_NOTICE`] so every other sidebar follows at once.
+//! - **View.** `@sidebar_view` (global, same snapshot call): `inbox` draws
+//!   the body by state over every space, else by space
+//!   ([`crate::bands::View`]). Option-V (ESC v) flips it the same way
+//!   ([`App::toggle_view`]; tmux's own M-v runs scripts/sidebar-view.sh).
+//!   ESC v and ESC V are the keys NOT forwarded.
 //! - **Cadence: told, not polling.** The loop sleeps in poll(2) on stdin,
 //!   the signal pipe, the Darwin notice fds ([`notice`]: the agent-state
 //!   notice and the focus notice, one fd each), the insight notice's fd
@@ -141,6 +145,9 @@ pub const SPIN_EVERY: Duration = Duration::from_millis(125);
 pub const FALLBACK: Duration = Duration::from_secs(5);
 /// The tmux global holding the scope (`space` | `all`; unset: by `@spaces`).
 pub const SCOPE_OPTION: &str = "@strip_scope";
+/// The tmux global holding the body's view (`inbox` | `spaces`; unset:
+/// spaces): [`crate::bands::View::of`].
+pub const VIEW_OPTION: &str = "@sidebar_view";
 /// agent-roster.py `ESC_WAIT`: how long a cut-off report waits for its rest.
 const ESC_WAIT: Duration = Duration::from_millis(25);
 /// How long a footer message stays.
@@ -173,21 +180,24 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.get(i + 1).map(String::as_str)
 }
 
-/// agent-roster.py `SCOPE_KEY` (`\x1b[vV]`): typed bytes with every Option-V
-/// (ESC v / ESC V) taken out → (the rest, how many). CSI `ESC [ v` is not
-/// one, and neither is Option-S (tmux's M-s): those are forwarded.
-fn take_scope_keys(stray: &[u8]) -> (Vec<u8>, usize) {
-    let (mut out, mut n, mut i) = (Vec::with_capacity(stray.len()), 0, 0);
+/// Typed bytes with every Option-V (ESC v: the view toggle) and Option-
+/// Shift-V (ESC V: the scope cycle) taken out → (the rest, those keys in
+/// order, `v` / `V`), as tmux's own M-v / M-V do (spaces.conf,
+/// scripts/sidebar-view.sh). CSI `ESC [ v` is not one, and neither is
+/// Option-S (tmux's M-s): those are forwarded. (agent-roster.py's
+/// `SCOPE_KEY`, both cases the scope, is the legacy fallback's.)
+fn take_scope_keys(stray: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (mut out, mut keys, mut i) = (Vec::with_capacity(stray.len()), Vec::new(), 0);
     while i < stray.len() {
         if stray[i] == 0x1b && matches!(stray.get(i + 1), Some(b'v' | b'V')) {
-            n += 1;
+            keys.push(stray[i + 1]);
             i += 2;
         } else {
             out.push(stray[i]);
             i += 1;
         }
     }
-    (out, n)
+    (out, keys)
 }
 
 /// `34x58` → (34, 58).
@@ -1332,14 +1342,15 @@ impl App {
 
     /// Strip.handle, events in order. Any press (modifiers too, not the
     /// wheel) hands focus back; only a plain left press acts, the last one
-    /// in the read winning. Option-V (ESC v / ESC V) is the one key the
-    /// sidebar keeps: the scope toggle. It is never forwarded, but focus
-    /// still goes back; it acts after that, so its message is the one shown.
+    /// in the read winning. Option-V (ESC v: the view, inbox ↔ by space)
+    /// and Option-Shift-V (ESC V: the scope) are the keys the sidebar keeps.
+    /// They are never forwarded, but focus still goes back; they act after
+    /// that, in the order typed, so their message is the one shown.
     fn handle(&mut self, data: &[u8]) {
         let mut inp = self.reader.feed(data);
         let (stray, toggles) = take_scope_keys(&inp.stray);
         inp.stray = stray;
-        let mut focus = toggles > 0 || !inp.stray.is_empty();
+        let mut focus = !toggles.is_empty() || !inp.stray.is_empty();
         let mut act = None;
         let mut park = None;
         let mut pin = None;
@@ -1403,8 +1414,30 @@ impl App {
         if let Some(t) = pin {
             self.pin(&t);
         }
-        for _ in 0..toggles {
-            self.toggle_scope();
+        for k in toggles {
+            if k == b'v' {
+                self.toggle_view();
+            } else {
+                self.toggle_scope();
+            }
+        }
+    }
+
+    /// Option-V: flip the body's view (inbox ↔ by space) and persist it
+    /// (`set-option -g @sidebar_view`, as scripts/sidebar-view.sh does for
+    /// tmux's own M-v), so every sidebar shows the same (the focus notice
+    /// wakes the others); then redraw from a fresh snapshot (which reads it
+    /// back). A failed set keeps the old view and says so.
+    fn toggle_view(&mut self) {
+        use crate::bands::View;
+        let new = if self.view.view == View::Inbox { View::Spaces } else { View::Inbox };
+        match self.core.tmux.run(&["set-option", "-g", VIEW_OPTION, new.name()]) {
+            Ok(o) if o.ok() => {
+                notice::post(&self.focus_notice);
+                self.say(if new == View::Inbox { "showing the inbox" } else { "showing each space" });
+                self.refresh();
+            }
+            _ => self.say(format!("couldn't set {VIEW_OPTION}")),
         }
     }
 
@@ -1465,6 +1498,10 @@ impl App {
         }
         if t == Target::Scope {
             self.toggle_scope();
+            return;
+        }
+        if t == Target::View {
+            self.toggle_view();
             return;
         }
         if let Target::Fold(name) = &t {
@@ -1609,7 +1646,7 @@ impl App {
                 self.void = self.pause_phase.clone().filter(pause::Phase::clickable).map(|phase| VoidArm { at: Instant::now(), phase, stamp });
                 Ok(false)
             }
-            Target::Restart | Target::Scope | Target::Fold(_) | Target::Toast(_) | Target::Answer { .. } | Target::Diff(_)
+            Target::Restart | Target::Scope | Target::View | Target::Fold(_) | Target::Toast(_) | Target::Answer { .. } | Target::Diff(_)
             | Target::LimitResume(_) | Target::Kids(_) => {
                 Ok(false)
             }
@@ -2660,17 +2697,31 @@ mod tests {
 
     #[test]
     fn option_v_is_taken_out_of_typing() {
-        assert_eq!(take_scope_keys(b"c\x1bvd\x1b[v\x1bs\x1bV"), (b"cd\x1b[v\x1bs".to_vec(), 2));
-        assert_eq!(take_scope_keys(b"\x1b\x1bv"), (b"\x1b".to_vec(), 1));
-        assert_eq!(take_scope_keys(b"v\x1b"), (b"v\x1b".to_vec(), 0));
+        assert_eq!(take_scope_keys(b"c\x1bvd\x1b[v\x1bs\x1bV"), (b"cd\x1b[v\x1bs".to_vec(), b"vV".to_vec()));
+        assert_eq!(take_scope_keys(b"\x1b\x1bv"), (b"\x1b".to_vec(), b"v".to_vec()));
+        assert_eq!(take_scope_keys(b"v\x1b"), (b"v\x1b".to_vec(), Vec::new()));
     }
 
-    /// Option-V and a title click toggle; the set fails here (no server),
-    /// so the scope stays and the footer says why. Focus still goes back.
+    /// Option-V flips the VIEW, Option-Shift-V the scope; the set fails
+    /// here (no server), so the view stays and the footer says why. Focus
+    /// still goes back.
+    #[test]
+    fn view_toggle_failure_keeps_the_view() {
+        let mut a = app();
+        a.handle(b"\x1bv");
+        assert_eq!(a.focus_backs, 1);
+        assert_eq!(a.msg.as_ref().map(|(m, _)| m.as_str()), Some("couldn't set @sidebar_view"));
+        assert_eq!(a.view.view, crate::bands::View::Spaces);
+        assert_eq!(a.view.scope.name(), "all");
+    }
+
+    /// Option-Shift-V and a title click toggle the scope; the set fails
+    /// here (no server), so the scope stays and the footer says why. Focus
+    /// still goes back.
     #[test]
     fn scope_toggle_failure_keeps_the_scope() {
         let mut a = app();
-        a.handle(b"\x1bv");
+        a.handle(b"\x1bV");
         assert_eq!(a.focus_backs, 1);
         assert_eq!(a.msg.as_ref().map(|(m, _)| m.as_str()), Some("couldn't set @strip_scope"));
         assert_eq!(a.view.scope.name(), "all");

@@ -1186,6 +1186,11 @@ pub struct ViewModel {
     /// does): listed in their spaces and lettered. Off (the classic
     /// sidebar, no ⌥W table): no shell is listed or lettered.
     pub shells: bool,
+    /// The body the sidebar draws: `@sidebar_view` (the global option, off
+    /// this view's client row, else any client's, as [`ViewModel::shells`]),
+    /// [`crate::bands::View::of`]: the Inbox for `inbox`, else the by-space
+    /// view. The Inbox ignores the scope (every space, always).
+    pub view: crate::bands::View,
     /// The PINNED agents once [`pins_split`](Self::pins_split) moved them
     /// out of their spaces (in pin order); empty in a view built as is.
     pub pinned: Vec<Agent>,
@@ -1214,7 +1219,7 @@ pub struct Scope {
     pub counts: Counts,
 }
 
-/// The values `@strip_scope` takes, in ⌥V's cycle order: this space, the
+/// The values `@strip_scope` takes, in ⌥⇧V's cycle order: this space, the
 /// ACTIVE spaces (every space but the dormant ones: the sidebar's layout,
 /// "Dormant spaces"), all spaces.
 pub const SCOPES: [&str; 3] = ["space", "active", "all"];
@@ -1244,10 +1249,10 @@ impl Scope {
         self.spaces || SCOPES.contains(&self.opt.as_str())
     }
 
-    /// The scope a toggle (⌥V, the AGENTS hint) sets: the next in the
-    /// cycle, this space → active → all → this space (spaces.conf's M-v
+    /// The scope a toggle (⌥⇧V, the AGENTS hint) sets: the next in the
+    /// cycle, this space → active → all → this space (spaces.conf's M-V
     /// binding cycles the same). A junk `@strip_scope` (set, but none of
-    /// [`SCOPES`]) goes to this space, as M-v sends it; unset follows the
+    /// [`SCOPES`]) goes to this space, as M-V sends it; unset follows the
     /// scope it reads as.
     pub fn flipped(&self) -> &'static str {
         if !self.opt.is_empty() && !SCOPES.contains(&self.opt.as_str()) {
@@ -1476,7 +1481,7 @@ impl ViewModel {
         let spaces_on = cl.or(snap.clients.first()).is_some_and(|c| c.spaces == "on");
         // THE kids' verdict, once, over EVERY space: NEEDS YOU, the counts
         // and the pins are global (agent-jump.sh list, ⌥S), so they never
-        // flip with ⌥V. The scope only changes what is DRAWN ([`ViewModel::kids_split`]).
+        // flip with the scope (⌥⇧V). The scope only changes what is DRAWN ([`ViewModel::kids_split`]).
         let kids = kid_roots(&snap.windows, None);
         let kid = |w: &Window| kids.contains_key(&w.id);
         let agent = |w: &Window| Agent {
@@ -1579,6 +1584,7 @@ impl ViewModel {
             slot_width: hotkeys::slot_width(slots.values().copied().max()),
             scope: Scope::default(),
             shells: spaces_on,
+            view: cl.or(snap.clients.first()).map_or_else(crate::bands::View::default, |c| crate::bands::View::of(&c.status.sidebar_view)),
             pinned: Vec::new(),
             kids,
         }
@@ -1787,7 +1793,7 @@ impl ViewModel {
             ("now", self.now), ("client", self.client.clone()), ("client_gone", self.client_gone),
             ("cur_win", self.cur_win.clone()), ("cur_session", self.cur_session.clone()),
             ("blink", self.blink), ("locale", &self.locale), ("watcher_age", self.watcher_age),
-            ("slot_width", self.slot_width),
+            ("slot_width", self.slot_width), ("view", self.view.name()),
             ("counts", counts_json(&self.counts)),
             ("needs", Value::Arr(self.needs.iter().map(Need::to_json).collect())),
             ("spaces", Value::Arr(self.spaces.iter().map(Space::to_json).collect())),
@@ -2523,7 +2529,7 @@ mod tests {
         assert!(s("active").active() && !s("all").active() && !s("").active());
         assert_eq!(s("active").name(), "active");
         assert!(Scope { opt: "active".into(), ..Scope::default() }.toggles());
-        // Junk goes to this space, as tmux's M-v does (spaces on or off).
+        // Junk goes to this space, as tmux's M-V does (spaces on or off).
         assert_eq!((s("junk").flipped(), Scope { opt: "junk".into(), ..Scope::default() }.flipped()), ("space", "space"));
     }
 

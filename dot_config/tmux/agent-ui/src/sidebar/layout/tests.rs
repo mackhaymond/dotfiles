@@ -2213,8 +2213,8 @@ fn space_scope_shows_one_session() {
     assert!(t[0].starts_with(" space ") && t[0].ends_with("✕1 ◉1 ◐1 ○1 "), "{:?}", t[0]);
     let b = agents_part(&f);
     // The scope: a key hint (the key bold blue, the word dim), no fill.
-    assert!(b[0].starts_with(" AGENTS") && b[0].ends_with(" ⌥V this space "), "{b:#?}");
-    assert!(f.rows[f.agents.start].segs.contains(&bold("⌥V", "blue")) && f.rows[f.agents.start].segs.iter().all(|s| s.bg.is_none()), "{b:#?}");
+    assert!(b[0].starts_with(" AGENTS") && b[0].ends_with(" ⌥⇧V this space "), "{b:#?}");
+    assert!(f.rows[f.agents.start].segs.contains(&bold("⌥⇧V", "blue")) &&f.rows[f.agents.start].segs.iter().all(|s| s.bg.is_none()), "{b:#?}");
     assert_eq!(heads(&f), [(f.agents.start + 1, "proj".to_string())], "{b:#?}");
     // Window-index order: the agents, then the shells (each its prompt
     // line, the cwd; the client's own first, lifted).
@@ -3450,6 +3450,7 @@ mod back;
 mod bare;
 mod fold;
 mod harness;
+mod inbox;
 mod insight;
 mod keys;
 mod kids;

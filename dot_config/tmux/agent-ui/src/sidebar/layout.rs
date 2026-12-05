@@ -46,7 +46,7 @@
 //!  ▌  g  1Password Sign-ins    ✓ done    a heavy rail in the state colour,
 //!  ▌  ✻  Your four calls are done  4m    the key-cap solid
 //!
-//!  AGENTS                ⌥V all spaces   (the scope: a key hint)
+//!  AGENTS               ⌥⇧V all spaces   (the scope: a key hint)
 //! ▌ 1  main   main            ◐2 ○3     the client's space: a BAND of its
 //!  ▎  d  Tmux Agent Sidebar ⠹ working    colour, a ▌ at the edge; ` N `
 //!  ▎  ✻  › Running cargo test     26s    solid, the name bold in it. A card:
@@ -130,7 +130,7 @@
 //! h's picker, or the menu's Parked tab, shows them).
 //!
 //! The keybind help's hint rides on PARKED's right ([`keys_hint`]): `⌃S ?`
-//! bold blue, ` keys` dim, as AGENTS' `⌥V all spaces`; a click opens the
+//! bold blue, ` keys` dim, as AGENTS' `⌥⇧V all spaces`; a click opens the
 //! help popup on this client ([`Target::Keys`], prefix ?'s `agent-ui
 //! keys`). It lives there, not on the `▀` cap under it, because PARKED is
 //! the one dock row drawn at every height (the caps go when rows run
@@ -271,7 +271,7 @@
 //!   with nothing live in it (nor back from a snooze), dims ([`stale_space`]): its number a quiet
 //!   chip (its colour on a tint), its name in the dim ink, the age (`3d`)
 //!   before its counts. A hint only; nothing is done to it.
-//! - ACTIVE scope (⌥V, below) lists every space but the dormant ones (and
+//! - ACTIVE scope (⌥⇧V, below) lists every space but the dormant ones (and
 //!   the bare ones), which one ` … K quiet spaces` line counts and stands
 //!   for; a click on it is the next scope, all spaces.
 //!
@@ -383,12 +383,14 @@
 //! (` no agents running`, ` all pinned above`) then show only when not one
 //! space is listed (none at all, or every bare header made way for rows):
 //! under bare headers they would say nothing new. ACTIVE scope (between
-//! the two in ⌥V's cycle: this space → active → all) is all scope less the
+//! the two in ⌥⇧V's cycle: this space → active → all) is all scope less the
 //! dormant and the bare spaces, the dormant ones counted on one ` … K quiet
 //! spaces` line ("Dormant spaces" above; with nothing else listed the
 //! words say ` all quiet`). NEEDS YOU, the spaces and parked stay global.
-//! The AGENTS header's scope word (`⌥V this space`, `⌥V active`, `⌥V all
-//! spaces`) is the next step of the cycle once the scope is a thing.
+//! The AGENTS header's scope word (`⌥⇧V this space`, `⌥⇧V active`, `⌥⇧V
+//! all spaces`) is the next step of the cycle once the scope is a thing.
+//! (⌥V itself flips the VIEW: by space ↔ the inbox, [`inbox`], whose INBOX
+//! header says `⌥V by space`.)
 //!
 //! ## Pinned
 //!
@@ -417,7 +419,7 @@
 //! pin, letter or count of its own. Who is a child is decided once per view
 //! ([`crate::view::kid_roots`] over every space: its parent a shown agent,
 //! no home, not parked; never by scope, so NEEDS YOU and the counts never
-//! flip with ⌥V). Not while the selection is live (every tab in its place,
+//! flip with ⌥⇧V). Not while the selection is live (every tab in its place,
 //! as for the pins).
 //!
 //! ```text
@@ -818,6 +820,10 @@ pub enum Target {
     /// spaces` line: the next scope (this space → active → all), persisted
     /// in `@strip_scope` (Strip.toggle_scope).
     Scope,
+    /// The inbox's `⌥V by space` hint (its INBOX header, [`inbox`]) and,
+    /// in the inbox, the classic title: the other view, persisted in
+    /// `@sidebar_view` (the sidebar's `toggle_view`, as ⌥V).
+    View,
     /// A dormant space header's fold chip (its counts and `▸` / `▾`,
     /// [`group_header`]): keep that space open by hand, or let it fold again
     /// (`sidebar::fold`, kept by name across a restore). The rest of the
@@ -1173,7 +1179,8 @@ fn title_row(view: &ViewModel, w: usize) -> Row {
     let mut row = Row::new(fit(w, vec![bold(title, "text")], right, None));
     let end = dwidth(title).min(w) as u16;
     if view.scope.toggles() && end > 1 {
-        row.targets.push((1, end, Target::Scope));
+        // (The inbox has no scope: the title flips the view there.)
+        row.targets.push((1, end, if view.view == View::Inbox { Target::View } else { Target::Scope }));
     }
     row
 }
@@ -2274,6 +2281,12 @@ fn clip_left(text: &str, room: usize) -> String {
 /// strip is peach ([`back_bg`]) instead of `term`, as a back card is. A click
 /// goes to the shell.
 fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
+    shell_row_with(s, cx, space, None)
+}
+
+/// [`shell_row`] with `tag` (the inbox's space tag) at its right end, before
+/// the pad; the label gets what is left.
+fn shell_row_with(s: &Agent, cx: Cx, space: Ink, tag: Option<Vec<Seg>>) -> Row {
     let w = cx.w;
     let mine = own(s, cx);
     let back = marked(s) && !mine;
@@ -2310,7 +2323,8 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
     } else {
         left.push(bold(PROMPT, "green"));
     }
-    let mut right = vec![seg(" ", "text")];
+    let mut right = tag.unwrap_or_default();
+    right.push(seg(" ", "text"));
     if mine && cx.seconds() {
         right.push(seg(MINE, MINE_HUE));
     }
@@ -2347,6 +2361,12 @@ fn shell_row(s: &Agent, cx: Cx, space: Ink) -> Row {
 /// a snooze its label in peach ([`BACK_HUE`]), the alarm for the prompt,
 /// the pill on the peach tint ([`back_bg`]).
 fn shells_line(shells: &[&Agent], cx: Cx, space: Ink) -> Row {
+    shells_line_by(shells, cx, &|_| space)
+}
+
+/// [`shells_line`] with each shell's key-cap in its own space's colour
+/// (`ink`): the inbox's one strip of every space's shells.
+fn shells_line_by(shells: &[&Agent], cx: Cx, ink: &dyn Fn(&Agent) -> Ink) -> Row {
     let w = cx.w;
     let m = margin(w);
     let end = inner(w).saturating_sub(1);
@@ -2356,7 +2376,7 @@ fn shells_line(shells: &[&Agent], cx: Cx, space: Ink) -> Row {
     for (k, s) in shells.iter().enumerate() {
         let mut pill = Vec::new();
         if cx.b.on {
-            pill.extend([cx.b.seg(s, space, Ink::Pal(TONES.0), own(s, cx)), seg(" ", "text")]);
+            pill.extend([cx.b.seg(s, ink(s), Ink::Pal(TONES.0), own(s, cx)), seg(" ", "text")]);
         } else if marked(s) && !own(s, cx) {
             pill.push(bold(format!("{BACK_GLYPH} "), BACK_HUE));
         } else {
@@ -3092,6 +3112,13 @@ fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool, back: bool) -> Ink {
 /// narrowest the cell is the number alone ([`pct_short`]). A done card
 /// shows none (its `✓ done` is its mark).
 fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&str>) -> Vec<Row> {
+    agent_rows_with(a, cx, two, k, space, tag, None)
+}
+
+/// [`agent_rows`], and on a ONE-LINE card (no second line) `side` right
+/// after its state word, before its age: the inbox's OPEN row puts its
+/// space tag there ([`inbox`]). None: exactly [`agent_rows`].
+fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&str>, side: Option<Vec<Seg>>) -> Vec<Row> {
     let w = inner(cx.w);
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
     let msg = (two && cx.seconds()).then(|| says(a, cx.now));
@@ -3192,6 +3219,12 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
         if let Some(wd) = word.as_ref().filter(|x| !x.idle() && said) {
             let full = full && !word_below;
             r.push(bold(if full { format!("{} {}", wd.glyph, wd.word) } else { wd.glyph.to_string() }, wd.hue));
+        }
+        if let Some(s) = side.as_ref().filter(|_| msg.is_none()) {
+            if !r.is_empty() {
+                r.push(seg(" ", "text"));
+            }
+            r.extend(s.iter().cloned());
         }
         if with_age && msg.is_none() {
             if let Some(ag) = &age {
@@ -3857,8 +3890,20 @@ const FOLD_NAME_MIN: usize = 4;
 /// last ones go to their letter alone.
 fn fold_row(idle: &[&Agent], cx: Cx, bg: Ink, space: Ink) -> Row {
     let k = idle.len();
-    let indent = if cx.b.on { 2 } else { cx.b.lead() };
-    let lead = format!("{}{} {k} idle · ", " ".repeat(indent), "○".repeat(k.min(4)));
+    let lead = format!("{}{} {k} idle · ", " ".repeat(fold_indent(cx)), "○".repeat(k.min(4)));
+    fold_line(idle, cx, bg, &|_| space, lead)
+}
+
+/// Where a folded line's words start ([`fold_row`]): the key-cap column
+/// with letters, else the title column.
+fn fold_indent(cx: Cx) -> usize {
+    if cx.b.on { 2 } else { cx.b.lead() }
+}
+
+/// [`fold_row`]'s line after its `lead` words: each agent's letter bold in
+/// its own space's key-cap colour (`ink`), its title sharing what is left.
+fn fold_line(idle: &[&Agent], cx: Cx, bg: Ink, ink: &dyn Fn(&Agent) -> Ink, lead: String) -> Row {
+    let k = idle.len();
     let m = margin(cx.w);
     // (The right pad's cell is not the names'.)
     let end = m + inner(cx.w).saturating_sub(1);
@@ -3913,7 +3958,7 @@ fn fold_row(idle: &[&Agent], cx: Cx, bg: Ink, space: Ink) -> Row {
         if let Some(l) = &l {
             let l = if b > 0 { format!("{l} ") } else { l.clone() };
             x += dwidth(&l);
-            left.push(bold(l, name_ink(space)));
+            left.push(bold(l, name_ink(ink(a))));
         }
         if b > 0 || l.is_none() {
             let t = clip(t, b.max(1));
@@ -4241,7 +4286,7 @@ fn spaced_groups(rows: Vec<Row>, w: usize) -> Vec<Row> {
 
 /// The PINNED block's header: ` PINNED` like the other section labels; on
 /// the right the keys that reach them as a herdr-style hint (`⌥W` bold
-/// blue, as AGENTS' `⌥V`, then the digits dim: `⌥W 1-3`, `⌥W 1` for one;
+/// blue, as AGENTS' `⌥⇧V`, then the digits dim: `⌥W 1-3`, `⌥W 1` for one;
 /// none when no pin holds a key), then the pin glyph and how many, dim (a
 /// pin asks for nothing). Too narrow for both, the count stays.
 fn pinned_header(pins: &[Agent], w: usize) -> Row {
@@ -4283,9 +4328,9 @@ fn pin_block(view: &ViewModel, cx: Cx, two: &[Key]) -> Vec<Row> {
 
 /// ` AGENTS` and the scope on the right (`this space` / `active` / `all
 /// spaces`): a
-/// herdr-style key hint once the scope is a thing (`⌥V` bold blue, the
-/// word dim; a click on it flips it too: a hint, not a selection, so no
-/// fill), else the word dim.
+/// herdr-style key hint once the scope is a thing (`⌥⇧V` bold blue, the
+/// word dim: ⌥⇧V cycles the scope, ⌥V flips the view; a click on it flips
+/// the scope too: a hint, not a selection, so no fill), else the word dim.
 fn agents_header(view: &ViewModel, w: usize) -> Row {
     let word = if view.scope.session.is_some() {
         "this space"
@@ -4295,7 +4340,7 @@ fn agents_header(view: &ViewModel, w: usize) -> Row {
         "all spaces"
     };
     let toggles = view.scope.toggles() && w > dwidth(word) + 14;
-    let right = if toggles { vec![bold("⌥V", "blue"), seg(format!(" {word}"), LABEL)] } else { vec![seg(word, LABEL)] };
+    let right = if toggles { vec![bold(SCOPE_KEY, "blue"), seg(format!(" {word}"), LABEL)] } else { vec![seg(word, LABEL)] };
     let ww = width(&right) + 1;
     let mut row = section_header(w, "AGENTS", right);
     if toggles {
@@ -4744,7 +4789,14 @@ fn needs_block(view: &ViewModel, cx: Cx, lines: u8) -> Vec<Row> {
     let mut rows = vec![needs_header(view, cx.w)];
     for (k, n) in view.needs.iter().enumerate() {
         let tint = usize::from(!k.is_multiple_of(2));
-        rows.extend(need_rows(n, cx, lines, tint, space_ink(view, &n.agent)));
+        let mut card = need_rows(n, cx, lines, tint, space_ink(view, &n.agent));
+        // In the inbox NEEDS YOU is an asking agent's PLACE (its own entry,
+        // not a kid's ask it stands in for, and not a pin's): the card
+        // stands for it ([`inbox`]).
+        if view.view == View::Inbox && n.via.is_none() && !view.pinned.iter().any(|p| p.window_id == n.agent.window_id) {
+            card[0] = std::mem::take(&mut card[0]).covering([&n.agent]);
+        }
+        rows.extend(card);
     }
     rows
 }
@@ -4760,12 +4812,15 @@ fn needs_cut(view: &ViewModel, cx: Cx, room: usize) -> Vec<Row> {
     if rows.len() <= room {
         return rows;
     }
+    // (The inbox: the line stands for the cards it cuts, as they did.)
+    let cut = |rows: &[Row]| rows.iter().flat_map(|r| r.covers.clone()).collect::<Vec<_>>();
     match room {
         0 => vec![],
-        1 => vec![more(n, "need you")],
+        1 => vec![Row { covers: cut(&rows), ..more(n, "need you") }],
         _ => {
+            let gone = cut(&rows[room - 1..]);
             rows.truncate(room - 1);
-            rows.push(more(n - (room - 2), "more need you"));
+            rows.push(Row { covers: gone, ..more(n - (room - 2), "more need you") });
             rows
         }
     }
@@ -4970,6 +5025,12 @@ enum SpacesForm {
     Chips(usize),
 }
 
+/// The scope cycle's key (tmux's M-V, spaces.conf): AGENTS' hint.
+pub const SCOPE_KEY: &str = "⌥⇧V";
+/// The view toggle's key (tmux's M-v, scripts/sidebar-view.sh): the
+/// inbox's hint ([`inbox`]).
+pub const VIEW_KEY: &str = "⌥V";
+
 /// The keybind help's key hint ([`keys_hint`]), richest first: the whole
 /// chord and the word, then the second key and the word, then the key
 /// alone. (⌃S is the prefix: tmux.conf.tmpl's `prefix C-s`.)
@@ -4979,7 +5040,7 @@ pub const KEYS_HINTS: [(&str, &str); 3] = [("⌃S ?", " keys"), ("?", " keys"), 
 const KEYS_GAP: usize = 2;
 
 /// The keybind help's hint on the PARKED line's right, herdr-style like
-/// AGENTS' `⌥V all spaces` (the key bold blue, the word dim): the richest
+/// AGENTS' `⌥⇧V all spaces` (the key bold blue, the word dim): the richest
 /// of [`KEYS_HINTS`] that fits in `room` cells with [`KEYS_GAP`] before it
 /// and a cell after it; None when not even `?` does.
 fn keys_hint(room: usize) -> Option<Vec<Seg>> {
@@ -5155,6 +5216,16 @@ pub const STEPS: [Step; 4] = [
 /// spaces, the last row; then the live toasts as cards over its top. Always
 /// exactly `height` rows of exactly `width` cells.
 pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
+    // The inbox is every space whatever the scope: laid out unscoped (the
+    // kids fold under their roots as in all scope, the title is the
+    // agents').
+    let unscoped;
+    let view = if view.view == View::Inbox && view.scope.session.is_some() {
+        unscoped = ViewModel { scope: crate::view::Scope { session: None, ..view.scope.clone() }, ..view.clone() };
+        &unscoped
+    } else {
+        view
+    };
     // Compact and rail have their own renderer (the one hook into this file).
     if opts.mode != Mode::Full {
         return compact::layout(view, width, height, opts);
@@ -5248,10 +5319,14 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     let avail = h.saturating_sub(top.len() + 1);
     if avail == 0 {
         // No room for sections: one row still counts every agent of the
-        // scope, then the parked row.
-        let all: Vec<&Agent> = view.pinned.iter().chain(groups(view).into_iter().flat_map(|s| s.agents.iter())).collect();
+        // scope, then the parked row. (The inbox: every one it places.)
         let mut rows = vec![top.into_iter().next().unwrap_or_else(|| Row::blank(w))];
-        rows.push(if all.is_empty() { Row::blank(w) } else { more_row(w, &all, 0) });
+        if view.view == View::Inbox {
+            rows.push(inbox::all_row(view, cx));
+        } else {
+            let all: Vec<&Agent> = view.pinned.iter().chain(groups(view).into_iter().flat_map(|s| s.agents.iter())).collect();
+            rows.push(if all.is_empty() { Row::blank(w) } else { more_row(w, &all, 0) });
+        }
         rows.push(parked_header(view, w, opts.msg.as_deref()));
         rows.truncate(h);
         // (Its line is the third row: empty when the frame cut it.)
@@ -5276,7 +5351,15 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     let reserve = if min == 0 { 0 } else { spaces_listed(view, w).saturating_sub(min) };
     // The bare spaces' headers (all scope) stand only while the dock lists
     // every space a row: both list spaces, and the headers say less.
-    let bare = view.scope.session.is_none() && scope_groups(view, cx).0.iter().any(|g| bare_group(view, g));
+    let inboxed = view.view == View::Inbox;
+    // The body: the inbox's bands ([`inbox::Body`], its cards drawn once
+    // for the whole frame), else the agents section by space.
+    let ib = inboxed.then(|| inbox::Body::new(view, cx));
+    let body = |budget: usize, spaced: bool, heads: bool| match &ib {
+        Some(b) => b.section(budget, spaced),
+        None => agents_section(view, cx, budget, spaced, heads),
+    };
+    let bare = !inboxed && view.scope.session.is_none() && scope_groups(view, cx).0.iter().any(|g| bare_group(view, g));
     let reserve_heads = if bare && min > 0 { (spaces_rows(view, w, SpacesForm::Full, false).len() + 3).saturating_sub(min) } else { reserve };
     let fits = STEPS.iter().enumerate().find_map(|(i, &Step { gaps, listed, lines })| {
         let needs = needs_block(view, cx, lines);
@@ -5293,7 +5376,7 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
         let agents = tries.iter().find_map(|&(held, heads)| {
             let room = avail.saturating_sub(held);
             let budget = if gaps { usize::MAX } else { room.saturating_sub(needs.len()) };
-            let (agents, at) = agents_section(view, cx, budget, gaps, heads);
+            let (agents, at) = body(budget, gaps, heads);
             (budget > 0 && at == 0 && needs.len() + agents.len() + gap_rows <= room).then_some(agents)
         })?;
         Some((i as u8, gaps, needs, agents))
@@ -5307,9 +5390,18 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
             let n1 = needs_block(view, cx, 1).len();
             let floor = (avail / 3).max(2);
             let one = Cx { kids: KidForm::Strip, ..cx };
-            let room = n1.min(avail.saturating_sub(agents_one_line(view, one)).max(floor)).min(avail - 1);
+            let lines = match &ib {
+                Some(b) => b.one_line(),
+                None => agents_one_line(view, one),
+            };
+            let room = n1.min(avail.saturating_sub(lines).max(floor)).min(avail - 1);
             let needs = needs_cut(view, cx, room);
-            let agents = agents_section(view, cx, avail - needs.len(), false, false);
+            let mut agents = body(avail - needs.len(), false, false);
+            if inboxed && needs.is_empty() {
+                // (No row for NEEDS YOU: the inbox's last line counts the
+                // asking agents too, NEEDS YOU being their only place.)
+                inbox::absorb(view, cx, &mut agents.0);
+            }
             (STEPS.len() as u8, false, needs, agents)
         }
     };
@@ -5335,9 +5427,18 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     // 2. A gap above each space header in AGENTS (but the first): all or none.
     // (The last use of spare rows: PARKED never takes any, it is always its
     // one line.)
-    let missing = group_gaps(&agents, w);
-    if missing > 0 && missing <= spare {
-        agents = spaced_groups(agents, w);
+    if let Some(b) = &ib {
+        // (The inbox: a gap between its bands, all or none, at the step
+        // the frame settled on.)
+        let (spaced, at) = b.section(agents.len() + spare, true);
+        if at == agents_step && spaced.len() > agents.len() && spaced.len() <= agents.len() + spare {
+            agents = spaced;
+        }
+    } else {
+        let missing = group_gaps(&agents, w);
+        if missing > 0 && missing <= spare {
+            agents = spaced_groups(agents, w);
+        }
     }
     let mut rows = top;
     frame.status = status;
@@ -5496,6 +5597,7 @@ pub fn to_ansi(buf: &Buffer) -> String {
 }
 
 mod compact;
+mod inbox;
 
 #[cfg(test)]
 mod tests;

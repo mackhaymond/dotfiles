@@ -651,7 +651,7 @@ described in the rest of this section; it was not changed.**
   not shown; parked tabs are the one bottom line. Spare rows sit between the
   last box and `parked`.
 - **Scope** (`Strip.scope`, global option `@strip_scope` = `space` | `all`;
-  agent-ui's sidebar also takes `active`, between the two in ⌥V's cycle,
+  agent-ui's sidebar also takes `active`, between the two in ⌥⇧V's cycle,
   see [Dormant spaces](#dormant-spaces-layoutrs-dormant-spaces-sidebarfoldrs);
   this Python strip reads it as unset). `all` is the layout above. `space` shows only the client's current session
   (a "space"): its one box, titled `SPACE` with that session's counts
@@ -690,15 +690,20 @@ described in the rest of this section; it was not changed.**
   scope (`view::Scope`, `ViewModel::apply_scope`): same options, same
   resolution, same hidden/stash fallback, same ordinals (shells, though,
   are rows of their own under each space's agents; see below), same
-  Option-V / title toggle (`set-option -g @strip_scope`, the old scope
-  kept and `couldn't set @strip_scope` shown on failure; the toggle is the
-  AGENTS header's scope word once a client is known, else the ` agents` /
-  ` space` title).
+  title toggle (`set-option -g @strip_scope`, the old scope kept and
+  `couldn't set @strip_scope` shown on failure; the toggle is the AGENTS
+  header's scope word once a client is known, else the ` agents` / ` space`
+  title). Its scope KEY is **Option-Shift-V** (`ESC V`, as tmux's root
+  `M-V` since 2026-12-04); its **Option-V** (`ESC v`, as tmux's `M-v`)
+  flips the VIEW instead (`@sidebar_view`, see
+  [The inbox view](#the-inbox-view-sidebar_view-layoutinboxrs-bandsrs)).
+  This Python strip still takes both cases as the scope (`SCOPE_KEY`):
+  stale since the split, left as the legacy fallback's.
   In its own layout: the header's counts are that session's in space scope,
   the agents section (`agents  this space`, else `by space`) holds only the
   client's session's rule and rows (its agents and shells); every row keeps
   its letter badge (no ordinals any more), and NEEDS YOU, the spaces list
-  and parked stay global. A `@strip_scope` set from outside (tmux's `M-v`)
+  and parked stay global. A `@strip_scope` set from outside (tmux's `M-V`)
   shows at once when the binding posts the focus notice (see
   [agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle)). Its client row carries one more field than the
   Python's, `#{@space_hidden}` (the client's session's), for the hidden
@@ -797,7 +802,9 @@ described in the rest of this section; it was not changed.**
   pane>`, then moves. Any key that lands in the strip anyway is forwarded to
   the tmux pane (`wezterm cli send-text --no-paste`) and focus handed back, so
   a CMD+T typed at the wrong moment still reaches tmux. The one key kept is
-  Option-V (`ESC v`/`ESC V`, `SCOPE_KEY`), the scope toggle. Mouse reports never
+  Option-V (`ESC v`/`ESC V`, `SCOPE_KEY`), the scope toggle (agent-ui's
+  sidebar keeps both too, but `ESC v` flips the view there and `ESC V`
+  cycles the scope: `take_scope_keys`). Mouse reports never
   count as typing, not even one cut in two by the 25 ms ESC wait (both
   halves are dropped). If focus cannot be handed back (two `activate-pane`
   failures with a re-resolve between them), the strip says
@@ -1083,7 +1090,7 @@ Python strip above. Code: `agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
       k  BAI Info Session Slides       agents below)
       2  Slides 4-9 rew… work · 9m
 
-   AGENTS               ⌥V all spaces    THE BODY: every space (or the client's
+   AGENTS              ⌥⇧V all spaces    THE BODY: every space (or the client's
   ▌ 1  main   main          ◉1 ◐1 ○1    in space scope); the client's space a
    ▎  d  Sidebar status   ⠹ working      BAND of its colour with a ▌ at the edge
    ▎     › Running cargo test     26s    (only it: "where am I"), any other
@@ -1435,7 +1442,7 @@ Python strip above. Code: `agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
     toggle stores `max(now, the latest pin + 1)`, so a pin made in the
     same second as another still sorts after it.
   - **Look**: ` PINNED` like the other section labels, `⌥W 1-N` (`⌥W` bold
-    blue, the AGENTS header's `⌥V` style, the digits dim; just the count
+    blue, the AGENTS header's `⌥⇧V` style, the digits dim; just the count
     when narrow) and the pin glyph and count dim on the right. Each card is
     exactly its space-group card (letter cap in the space's colour, state
     rail and word, the client's lift, clicks: go / right-click park /
@@ -1568,8 +1575,9 @@ Python strip above. Code: `agent-ui/src/sidebar.rs`, `src/sidebar/layout.rs`,
   `com.mackhaymond.tmux.agent-state` (already posted by the indicator, the
   watcher and the window-linked/unlinked hooks on every state change) and
   `com.mackhaymond.tmux.focus` (posted by tmux hooks on session / window
-  switches, session rename / close, and by the `M-v` scope binding; the
-  sidebar posts it itself after its own scope toggle so other sidebars
+  switches, session rename / close, by the `M-V` scope binding and the
+  `M-v` view binding (scripts/sidebar-view.sh); the sidebar posts it itself
+  after its own scope or view toggle so other sidebars
   follow). `$AGENT_STATE_NOTICE` / `$AGENT_FOCUS_NOTICE` rename them (tests).
   A notice schedules one snapshot 12 ms later (a burst is one refresh). The
   focus notice is registered on a fd of its own: it also reads the width
@@ -2212,10 +2220,80 @@ counts as just prompted and never folds or dims anything.
 - **Stale nudge**: a space not prompted for two days with nothing live in
   it dims and shows the age (`3d`) before its counts. A hint only; off with
   `@space_fold_hours 0` too.
-- **⌥V** cycles the scope: this space → **active** (every space but the
+- **⌥⇧V** (Option-Shift-V; tmux's `M-V`, and `ESC V` typed into the
+  sidebar) cycles the scope: this space → **active** (every space but the
   dormant and empty ones, the dormant counted on one `… K quiet spaces`
-  line, a click on it goes on to all) → all spaces. `tmux set -g
-  @space_fold_hours 8` to change N.
+  line, a click on it goes on to all) → all spaces. The AGENTS header's
+  hint names it (`⌥⇧V all spaces`). **⌥V** flips the view instead (the
+  inbox, below). `tmux set -g @space_fold_hours 8` to change N.
+
+### The inbox view (`@sidebar_view`, `layout/inbox.rs`, `bands.rs`)
+
+The sidebar body has two views: **by space** (the default, everything
+above) and the **inbox**, by lifecycle state over every space
+(2026-12-04). The global `@sidebar_view` picks the view: `inbox`
+(trimmed, any case) is the inbox. Unset or anything else is the by-space
+view, byte-identical to before. It rides the one snapshot call (the client
+row's status tail, `tmux::STATUS_FORMATS` field 40, `ViewModel::view`), so
+a `set -g @sidebar_view inbox` shows at the next redraw.
+`agent-ui dump --json` says which view is on (`"view": "inbox"` or
+`"spaces"`). **⌥V** flips it: tmux's root `M-v` runs
+`scripts/sidebar-view.sh toggle`, and `ESC v` typed into the sidebar
+sets the option the same way. Either posts the focus notice, so every
+sidebar redraws at once. A click on the INBOX header's `⌥V by space`
+hint, or on the classic title in the inbox, flips it too.
+
+`bands::bands(…, View::Inbox, …)` decides who goes where and in what
+order. Top to bottom:
+
+- **NEEDS YOU** and **PINNED** are as in the by-space view, in the same
+  order and with the same cards. In the inbox an asking agent's NEEDS YOU
+  card is its only place.
+- **INBOX**, a header in the slot AGENTS has in the by-space view, carries
+  the way back on its right: `⌥V by space`.
+- **WORKING** shows every running turn, oldest turn first, so rows never
+  jump. Each is today's two-row card with the % cell as its main stat; the
+  second line names the space (`tmux · 3m`). The header's right side reads
+  `next d 80% · ?1`: the card with the highest fresh %, then how many still
+  show `?%`. Either part is left out when it has nothing to say.
+- **OPEN** shows idle and seen agents, newest return first, ONE row each:
+  key-cap, title, the space tag (its name in the space's colour, or `⌘N`
+  when the name would cut the title), then the age.
+- **Shells**: every space's shells, one row each, tagged with their space;
+  folded, one line of pills.
+- The **dock** is as today.
+
+There are no space headers. The scope (⌥⇧V) plays no part: the inbox
+always covers every space.
+
+**Short of rows.** The frame's own steps come first, as in the by-space
+view: the gaps, the dock's reserve, NEEDS YOU's second lines. Then:
+
+1. OPEN folds from its oldest row up into one `+N more · k Name, …` line.
+   Each letter is in its space's colour, and a click on a name goes to it.
+   Some cards never fold, as in every other fold: the client's own, one
+   just answered, freshly done or back from a snooze, and anything not
+   idle.
+2. The shells go into one line of pills.
+3. An open family goes to its strip.
+4. Every PINNED and WORKING card drops to one line.
+5. OPEN and the shells go into one ` … N more` line, and WORKING's last
+   cards join it.
+6. PINNED itself is cut.
+
+WORKING never loses a card before OPEN is wholly folded. A frame too short
+to give NEEDS YOU a row still counts the asking agents, on the body's last
+` … N more` line.
+
+The ladder costs a few card draws per frame however many rungs it tries:
+`layout/inbox.rs`'s `Body` draws each card once per form and adds the
+heights up. At 60 agents a release frame takes about 3–4 ms, against
+6–23 ms for the by-space view.
+
+**Compact and rail** draw the same blocks: ` working` and ` open` labels
+in compact; OPEN's idle cards fold into one `○` row of caps; the shells go
+on one caps row. With no space headers, a quiet letter (an idle card's, a
+shell's, a fold's) is inked in its space's colour.
 
 ### External subagents (`view.rs` `kids_split` / `kid_needs`, `layout.rs` "Kids")
 
@@ -2263,7 +2341,7 @@ its one call (agent-ui `tmux.rs` FIELDS, 56).
   a shown agent: not a home, not parked or hidden, in ANY space. Otherwise
   it is a plain agent: own card, counts and NEEDS YOU entry. Counts, NEEDS
   YOU, pins and the menu read that one verdict, so none of them flips with
-  ⌥V (they match `agent-jump.sh list` and ⌥S).
+  the scope or the view (⌥⇧V, ⌥V; they match `agent-jump.sh list` and ⌥S).
 - **A child** has no card, PINNED entry, ⌥W pin digit (pinning one is
   refused) or pool letter (`menu/letters.rs` skips it from birth: the raw
   `@agent_parent` / `@agent_spawn_id`), and counts in no header. Ways in: a

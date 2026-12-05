@@ -9,8 +9,10 @@
 //!   the truth"), as do tmux.conf's window-linked / window-unlinked hooks.
 //! - [`FOCUS_NOTICE`] (`com.mackhaymond.tmux.focus`): where the user is
 //!   changed: tmux hooks on a session / window switch, a session rename or
-//!   close, and the M-v binding that flips `@strip_scope`. The sidebar posts
-//!   it itself after its own scope toggle, so every other sidebar follows.
+//!   close, the M-V binding that cycles `@strip_scope` and the M-v one
+//!   (scripts/sidebar-view.sh) that flips `@sidebar_view`. The sidebar posts
+//!   it itself after its own scope or view toggle, so every other sidebar
+//!   follows.
 //!
 //! `$AGENT_STATE_NOTICE` / `$AGENT_FOCUS_NOTICE` rename them (the scripts
 //! honour the first one too), so tests never wake the real listeners.
