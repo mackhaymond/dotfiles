@@ -1,0 +1,599 @@
+//! Record -> `v.*` (contract section 3): pure. Also [`derive`], the whole
+//! pipeline from parsed inputs to finished Records (build, family, kids,
+//! verdicts), since kid counts need the descendants' verdicts first.
+//!
+//! `v.<name> = {value, why}`; `why` is one line (tabs/newlines stripped),
+//! always set. `W` = `v.working.value`. Precedence is first match.
+//!
+//! OWNER: B.
+
+use crate::family::{self, Graph};
+use crate::files::PauseFiles;
+use crate::harness::{self, HarnessRec};
+use crate::input::WindowRow;
+use crate::json::Value;
+use crate::record::{self, AskKind, Record, TurnState};
+use std::collections::{HashMap, HashSet};
+
+/// Section 3 `busy`: `now - @agent_kid_since < 60`.
+pub const KIDS_START_GRACE: i64 = 60;
+
+/// The verdict names `check` / `batch` / `get --field` accept (section 4),
+/// besides `show=L1[,L2...]`.
+pub const VERDICT_NAMES: [&str; 8] =
+    ["working", "pausable", "stopped_for_pause", "safe_to_close", "family_busy", "busy", "returned", "final_for_spawn"];
+
+/// `{value, why}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Verdict<T> {
+    pub value: T,
+    /// One line, never empty for a derived record.
+    pub why: String,
+}
+
+/// `show` = `{value, loud, why}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Show {
+    pub value: ShowValue,
+    pub loud: bool,
+    pub why: String,
+}
+
+/// `show.value`: `failed|needs-you|working|limited|paused|done|idle|""`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowValue {
+    /// `""`: no record (plain shell).
+    #[default]
+    None,
+    Failed,
+    NeedsYou,
+    Working,
+    Limited,
+    Paused,
+    Done,
+    Idle,
+}
+
+impl ShowValue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShowValue::None => "",
+            ShowValue::Failed => "failed",
+            ShowValue::NeedsYou => "needs-you",
+            ShowValue::Working => "working",
+            ShowValue::Limited => "limited",
+            ShowValue::Paused => "paused",
+            ShowValue::Done => "done",
+            ShowValue::Idle => "idle",
+        }
+    }
+}
+
+/// `busy` (published as `@agent_busy`): `starting|ask|run|paused|""`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Busy {
+    #[default]
+    None,
+    Starting,
+    Ask,
+    Run,
+    Paused,
+}
+
+impl Busy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Busy::None => "",
+            Busy::Starting => "starting",
+            Busy::Ask => "ask",
+            Busy::Run => "run",
+            Busy::Paused => "paused",
+        }
+    }
+}
+
+/// `final_for_spawn` when non-null: `needs-input|failed|limited|paused|done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Final {
+    NeedsInput,
+    Failed,
+    Limited,
+    Paused,
+    Done,
+}
+
+impl Final {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Final::NeedsInput => "needs-input",
+            Final::Failed => "failed",
+            Final::Limited => "limited",
+            Final::Paused => "paused",
+            Final::Done => "done",
+        }
+    }
+}
+
+/// Tab-bar `tint` (`@agent_tint`): `fail|ask|done|""`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tint {
+    #[default]
+    None,
+    Fail,
+    Ask,
+    Done,
+}
+
+impl Tint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tint::None => "",
+            Tint::Fail => "fail",
+            Tint::Ask => "ask",
+            Tint::Done => "done",
+        }
+    }
+}
+
+/// Tab-bar `glyph` (`@agent_glyph`): `gear|limit|paused|cua|ask|""`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Glyph {
+    #[default]
+    None,
+    Gear,
+    Limit,
+    Paused,
+    Cua,
+    Ask,
+}
+
+impl Glyph {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Glyph::None => "",
+            Glyph::Gear => "gear",
+            Glyph::Limit => "limit",
+            Glyph::Paused => "paused",
+            Glyph::Cua => "cua",
+            Glyph::Ask => "ask",
+        }
+    }
+}
+
+/// Every verdict of one record (`Record.v`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Verdicts {
+    pub show: Show,
+    /// `turn.open || work.out || work.cua_live`.
+    pub working: Verdict<bool>,
+    /// `ask == null && (turn.open || work.own) && !(limit != null && !turn.open)`.
+    pub pausable: Verdict<bool>,
+    /// `ask != null || (!turn.open && !work.own)`.
+    pub stopped_for_pause: Verdict<bool>,
+    pub busy: Verdict<Busy>,
+    /// Without `--deep` ([`safe_to_close_deep`] adds the caffeinate input).
+    pub safe_to_close: Verdict<bool>,
+    /// Some `d in D(w)` has `v.busy != ""`.
+    pub family_busy: Verdict<bool>,
+    /// Tier 0 failed, 1 needs-you, 2 done root; else null.
+    pub returned: Verdict<Option<u8>>,
+    /// Null while `W`.
+    pub final_for_spawn: Verdict<Option<Final>>,
+    pub tint: Tint,
+    pub glyph: Glyph,
+    /// `show == working`.
+    pub motion: bool,
+}
+
+/// One verdict as the CLI prints it (section 4): `value` as text (booleans
+/// `1`/`0`, null as empty), `truthy` (booleans as is; "non-boolean verdicts
+/// are true when non-null/non-empty"), `why` (one line).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerdictOut {
+    pub value: String,
+    pub truthy: bool,
+    pub why: String,
+}
+
+fn bool_out(v: &Verdict<bool>) -> VerdictOut {
+    VerdictOut { value: if v.value { "1" } else { "0" }.to_string(), truthy: v.value, why: v.why.clone() }
+}
+
+fn text_out(value: &str, why: &str) -> VerdictOut {
+    VerdictOut { value: value.to_string(), truthy: !value.is_empty(), why: why.to_string() }
+}
+
+impl Verdicts {
+    /// A verdict by its section 4 name ([`VERDICT_NAMES`] or `show`); None
+    /// for an unknown name. (`show=L1,L2` is [`Verdicts::check_show`].)
+    /// Also answers the `get` extras `loud`, `tint`, `glyph`, `motion` (why =
+    /// show's why, as they are functions of it).
+    pub fn by_name(&self, name: &str) -> Option<VerdictOut> {
+        let show_why = &self.show.why;
+        Some(match name {
+            "show" => text_out(self.show.value.as_str(), show_why),
+            "working" => bool_out(&self.working),
+            "pausable" => bool_out(&self.pausable),
+            "stopped_for_pause" => bool_out(&self.stopped_for_pause),
+            "safe_to_close" => bool_out(&self.safe_to_close),
+            "family_busy" => bool_out(&self.family_busy),
+            "busy" => text_out(self.busy.value.as_str(), &self.busy.why),
+            "returned" => {
+                text_out(&self.returned.value.map(|t| t.to_string()).unwrap_or_default(), &self.returned.why)
+            }
+            "final_for_spawn" => {
+                text_out(self.final_for_spawn.value.map_or("", Final::as_str), &self.final_for_spawn.why)
+            }
+            "loud" => bool_out(&Verdict { value: self.show.loud, why: show_why.clone() }),
+            "motion" => bool_out(&Verdict { value: self.motion, why: show_why.clone() }),
+            "tint" => text_out(self.tint.as_str(), show_why),
+            "glyph" => text_out(self.glyph.as_str(), show_why),
+            _ => return None,
+        })
+    }
+
+    /// `check TARGET show=L1[,L2...]`: truthy when show is one of `list`
+    /// (comma separated; an empty item matches show "").
+    pub fn check_show(&self, list: &str) -> VerdictOut {
+        let s = self.show.value.as_str();
+        VerdictOut { value: s.to_string(), truthy: list.split(',').any(|l| l == s), why: self.show.why.clone() }
+    }
+
+    /// Section 6 `"v"` object: `{"show": {"value","loud","why"}, "working":
+    /// {"value","why"}, ..., "tint": "", "glyph": "gear", "motion": true}`.
+    /// null values as JSON null.
+    pub fn to_json(&self) -> Value {
+        let b = |v: &Verdict<bool>| crate::obj![("value", v.value), ("why", v.why.as_str())];
+        crate::obj![
+            (
+                "show",
+                crate::obj![
+                    ("value", self.show.value.as_str()),
+                    ("loud", self.show.loud),
+                    ("why", self.show.why.as_str())
+                ]
+            ),
+            ("working", b(&self.working)),
+            ("pausable", b(&self.pausable)),
+            ("stopped_for_pause", b(&self.stopped_for_pause)),
+            ("busy", crate::obj![("value", self.busy.value.as_str()), ("why", self.busy.why.as_str())]),
+            ("safe_to_close", b(&self.safe_to_close)),
+            ("family_busy", b(&self.family_busy)),
+            ("returned", crate::obj![("value", self.returned.value), ("why", self.returned.why.as_str())]),
+            (
+                "final_for_spawn",
+                crate::obj![
+                    ("value", self.final_for_spawn.value.map(Final::as_str)),
+                    ("why", self.final_for_spawn.why.as_str())
+                ]
+            ),
+            ("tint", self.tint.as_str()),
+            ("glyph", self.glyph.as_str()),
+            ("motion", self.motion),
+        ]
+    }
+}
+
+/// A reason as one line: tabs and newlines stripped (section 3, 4).
+pub fn clean_why(s: &str) -> String {
+    crate::tmux::one_line(s)
+}
+
+/// The whole pipeline: for every row, `record::build` with its H
+/// (`harness::pick`) and the pause files; family links (`family::Graph`);
+/// then, descendants before ancestors, kid counts (`family::kids_of`) ->
+/// `record::apply_kids` -> [`verdicts`]. One Record per row (plain shells
+/// too: `tracked` false, show ""), ordered by session then window_index.
+/// `now` = epoch seconds.
+pub fn derive(rows: &[WindowRow], harness: &[HarnessRec], files: &PauseFiles, now: i64) -> Vec<Record> {
+    let graph = Graph::build(rows);
+    let mut recs: Vec<Record> = rows
+        .iter()
+        .map(|row| {
+            let mut rec = record::build(row, harness::pick(harness, row), files, now);
+            rec.family = graph.family(&row.window_id, &row.spawn_id);
+            rec
+        })
+        .collect();
+    let index: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.window_id.as_str(), i)).collect();
+    for w in graph.order() {
+        let Some(&i) = index.get(w.as_str()) else { continue };
+        let mut rec = std::mem::take(&mut recs[i]);
+        let desc_ids = graph.descendants(&w);
+        {
+            let desc: Vec<&Record> =
+                desc_ids.iter().filter_map(|d| index.get(d.as_str())).filter(|&&j| j != i).map(|&j| &recs[j]).collect();
+            record::apply_kids(&mut rec, family::kids_of(&desc));
+            rec.v = verdicts(&rec, &rows[i], &desc, now);
+        }
+        recs[i] = rec;
+    }
+    recs.sort_by(|a, b| a.session.cmp(&b.session).then(a.window_index.cmp(&b.window_index)));
+    recs
+}
+
+/// Digits of a verbatim option (trimmed); None when empty or not all digits.
+fn digits(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn plural(n: u32, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The `working` terms (section 3): "turn running", "own background work
+/// out", "N subagents busy", "driving an app". `with_kids` false leaves the
+/// subagent term out (pausable / stopped_for_pause exclude kids).
+fn working_terms(rec: &Record, with_kids: bool) -> Vec<String> {
+    let mut t = Vec::new();
+    if rec.turn.open {
+        t.push("turn running".to_string());
+    }
+    if rec.work.own {
+        t.push("own background work out".to_string());
+    }
+    let kids = rec.kids.running + rec.kids.asking;
+    if with_kids && kids > 0 {
+        t.push(format!("{} busy", plural(kids, "subagent", "subagents")));
+    }
+    if rec.work.cua_live {
+        t.push("driving an app".to_string());
+    }
+    t
+}
+
+/// One record's verdicts (section 3), given its own row (for `S`, `TS`,
+/// `@agent_kid_since`) and its descendants `D(w)` with their `v` already
+/// set (for `family_busy`; `kids` is already applied to `rec`).
+pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64) -> Verdicts {
+    let s = row.state.trim();
+    let turn = &rec.turn;
+    let ask = rec.ask.as_ref();
+    let shell = !rec.tracked;
+
+    // working
+    let terms = working_terms(rec, true);
+    let w = turn.open || rec.work.out || rec.work.cua_live;
+    let working = Verdict {
+        value: w,
+        why: clean_why(&if shell {
+            "no record (plain shell)".to_string()
+        } else if w {
+            terms.join(", ")
+        } else {
+            "nothing running".to_string()
+        }),
+    };
+
+    // show (first match)
+    let ts = turn.state;
+    let (value, loud, why): (ShowValue, bool, String) = if shell {
+        (ShowValue::None, false, "no record (plain shell)".into())
+    } else if ts == TurnState::Failed {
+        (ShowValue::Failed, true, "turn failed".into())
+    } else if let Some(a) = ask {
+        let what = match a.kind {
+            AskKind::Perm => "permission prompt",
+            AskKind::Ask => "question",
+            AskKind::Note => "note",
+        };
+        let seen = if a.seen { " (seen)" } else { "" };
+        (ShowValue::NeedsYou, !a.seen, format!("needs you: {what}{seen}"))
+    } else if w {
+        (ShowValue::Working, false, terms.join(", "))
+    } else if rec.limit.is_some() && matches!(ts, TurnState::Paused | TurnState::Idle) {
+        (ShowValue::Limited, false, "rate-limited".into())
+    } else if ts == TurnState::Paused {
+        (ShowValue::Paused, false, "turn stopped for pause".into())
+    } else if rec.pause.flagged_at.is_some() && !rec.pause.voided && matches!(ts, TurnState::Done | TurnState::Idle) {
+        (ShowValue::Paused, false, "pause flag set, turn ended".into())
+    } else if rec.kids.paused > 0
+        && rec.kids.running == 0
+        && rec.kids.asking == 0
+        && ts == TurnState::Done
+        && !turn.seen
+    {
+        (ShowValue::Paused, false, format!("{} paused", plural(rec.kids.paused, "subagent", "subagents")))
+    } else if ts == TurnState::Done && !turn.seen && turn.result.as_deref() != Some("quiet") {
+        (ShowValue::Done, true, "turn done, unseen".into())
+    } else if s.is_empty() && rec.family.parent.is_some() {
+        (ShowValue::Idle, false, "starting".into())
+    } else if ts == TurnState::Done && turn.seen {
+        (ShowValue::Idle, false, "done, seen".into())
+    } else {
+        (ShowValue::Idle, false, "idle".into())
+    };
+    let show = Show { value, loud, why: clean_why(&why) };
+    let sv = show.value;
+
+    // pausable
+    let own_terms = working_terms(rec, false);
+    let limited_closed = rec.limit.is_some() && !turn.open;
+    let pausable_v = ask.is_none() && (turn.open || rec.work.own) && !limited_closed;
+    let pausable_why = if shell {
+        "no record (plain shell)".to_string()
+    } else if ask.is_some() {
+        "asking: a PAUSE would answer its prompt".to_string()
+    } else if limited_closed {
+        "rate-limited".to_string()
+    } else if pausable_v {
+        own_terms.join(", ")
+    } else if rec.kids.running + rec.kids.asking > 0 {
+        "held only by its subagents (they are paused instead)".to_string()
+    } else {
+        "nothing running".to_string()
+    };
+    let pausable = Verdict { value: pausable_v, why: clean_why(&pausable_why) };
+
+    // stopped_for_pause
+    let stopped_v = ask.is_some() || (!turn.open && !rec.work.own);
+    let stopped_why = if ask.is_some() {
+        "waiting on you".to_string()
+    } else if stopped_v {
+        "turn ended, nothing of its own out".to_string()
+    } else {
+        own_terms.join(", ")
+    };
+    let stopped_for_pause = Verdict { value: stopped_v, why: clean_why(&stopped_why) };
+
+    // busy
+    let kid_since = digits(&row.kid_since);
+    let fresh_kid = rec.family.parent.is_some() && kid_since.is_some_and(|k| crate::input::fresh(now, k, KIDS_START_GRACE));
+    let stateless = s.is_empty() || (s == "idle" && row.turn_start.trim().is_empty());
+    let (bv, bwhy): (Busy, String) = if stateless && fresh_kid {
+        (Busy::Starting, "just started".into())
+    } else if ask.is_some() {
+        (Busy::Ask, "needs you".into())
+    } else if w {
+        (Busy::Run, terms.join(", "))
+    } else if matches!(sv, ShowValue::Paused | ShowValue::Limited) {
+        (Busy::Paused, if sv == ShowValue::Limited { "rate-limited" } else { "paused" }.into())
+    } else {
+        (Busy::None, "not busy".into())
+    };
+    let busy = Verdict { value: bv, why: clean_why(&bwhy) };
+
+    // safe_to_close (without --deep)
+    let (safe_v, safe_why): (bool, String) = if rec.alive == Some(false) {
+        (true, "agent process gone".into())
+    } else if ask.is_some() {
+        (false, "needs you".into())
+    } else if w {
+        (false, format!("still working: {}", terms.join(", ")))
+    } else if sv == ShowValue::Limited {
+        (false, "rate-limited: auto-resume pending".into())
+    } else if sv == ShowValue::Paused || rec.pause.in_saved_set {
+        (false, "paused: prefix P resumes it".into())
+    } else if bv == Busy::Starting {
+        (false, "just started".into())
+    } else if shell {
+        (true, "no record (plain shell)".into())
+    } else {
+        (true, "nothing running".into())
+    };
+    let safe_to_close = Verdict { value: safe_v, why: clean_why(&safe_why) };
+
+    // family_busy over D(w)'s busy
+    let (mut run, mut asking, mut paused, mut starting) = (0u32, 0u32, 0u32, 0u32);
+    for d in descendants {
+        match d.v.busy.value {
+            Busy::Run => run += 1,
+            Busy::Ask => asking += 1,
+            Busy::Paused => paused += 1,
+            Busy::Starting => starting += 1,
+            Busy::None => {}
+        }
+    }
+    let n = run + asking + paused + starting;
+    let family_busy = Verdict {
+        value: n > 0,
+        why: clean_why(&if n > 0 {
+            format!(
+                "{} busy ({run} working, {asking} asking, {paused} paused, {starting} starting)",
+                plural(n, "subagent", "subagents")
+            )
+        } else if descendants.is_empty() {
+            "no subagents".to_string()
+        } else {
+            "no subagents busy".to_string()
+        }),
+    };
+
+    // returned
+    let tier = match sv {
+        ShowValue::Failed => Some(0),
+        ShowValue::NeedsYou => Some(1),
+        ShowValue::Done if rec.family.parent.is_none() => Some(2),
+        _ => None,
+    };
+    let returned_why = match (tier, sv) {
+        (Some(0), _) => "failed".to_string(),
+        (Some(1), _) => "needs you".to_string(),
+        (Some(_), _) => "done".to_string(),
+        (None, ShowValue::Done) => "done child: its parent reports it".to_string(),
+        (None, ShowValue::None) => "no record (plain shell)".to_string(),
+        (None, v) => format!("not returned: {}", v.as_str()),
+    };
+    let returned = Verdict { value: tier, why: clean_why(&returned_why) };
+
+    // final_for_spawn
+    let (fv, fwhy): (Option<Final>, String) = if ask.is_some() {
+        (Some(Final::NeedsInput), "needs you".into())
+    } else if sv == ShowValue::Failed {
+        (Some(Final::Failed), "turn failed".into())
+    } else if w {
+        (None, format!("still working: {}", terms.join(", ")))
+    } else if sv == ShowValue::Limited {
+        (Some(Final::Limited), "rate-limited".into())
+    } else if sv == ShowValue::Paused {
+        (Some(Final::Paused), "paused".into())
+    } else if shell {
+        (Some(Final::Done), "no record (plain shell)".into())
+    } else {
+        (Some(Final::Done), format!("turn over ({})", sv.as_str()))
+    };
+    let final_for_spawn = Verdict { value: fv, why: clean_why(&fwhy) };
+
+    // tab-bar values
+    let tint = if sv == ShowValue::Failed {
+        Tint::Fail
+    } else if sv == ShowValue::NeedsYou && show.loud {
+        Tint::Ask
+    } else if let Some(k) = rec.kids.ask.as_ref().filter(|_| !matches!(sv, ShowValue::Failed | ShowValue::NeedsYou)) {
+        match k.state.as_str() {
+            "failed" => Tint::Fail,
+            "needs-input" => Tint::Ask,
+            _ if sv == ShowValue::Done => Tint::Done,
+            _ => Tint::None,
+        }
+    } else if sv == ShowValue::Done {
+        Tint::Done
+    } else {
+        Tint::None
+    };
+    let glyph = if rec.work.out {
+        Glyph::Gear
+    } else if sv == ShowValue::Limited {
+        Glyph::Limit
+    } else if sv == ShowValue::Paused {
+        Glyph::Paused
+    } else if rec.work.cua_live {
+        Glyph::Cua
+    } else if sv == ShowValue::NeedsYou && !show.loud {
+        Glyph::Ask
+    } else {
+        Glyph::None
+    };
+    let motion = sv == ShowValue::Working;
+
+    Verdicts {
+        show,
+        working,
+        pausable,
+        stopped_for_pause,
+        busy,
+        safe_to_close,
+        family_busy,
+        returned,
+        final_for_spawn,
+        tint,
+        glyph,
+        motion,
+    }
+}
+
+/// Section 3 `safe_to_close` with `--deep`: as `rec.v.safe_to_close`, but a
+/// `caffeinate` child of `rec.pid` (`caffeinate_parents` from
+/// `harness::caffeinate_parents`) means not safe ("Claude holds caffeinate").
+/// "agent process gone" still wins (it is checked "before any other rule").
+pub fn safe_to_close_deep(rec: &Record, caffeinate_parents: &HashSet<i32>) -> Verdict<bool> {
+    let base = &rec.v.safe_to_close;
+    if base.value && rec.alive != Some(false) && rec.pid.is_some_and(|p| caffeinate_parents.contains(&p)) {
+        return Verdict { value: false, why: "Claude holds caffeinate".to_string() };
+    }
+    base.clone()
+}

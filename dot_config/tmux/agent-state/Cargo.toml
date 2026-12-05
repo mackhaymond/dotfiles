@@ -1,0 +1,24 @@
+[package]
+name = "agent-state"
+version = "0.1.0"
+edition = "2021"
+description = "The one agent-status service: every agent window's record and verdicts"
+publish = false
+
+[lib]
+name = "agent_state"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-status"
+path = "src/main.rs"
+
+[dependencies]
+# none: std only. FFI (notify(3), kill(2), sysctlbyname) by extern "C", as agent-ui does for getuid
+# and notify. Locking with std::fs::File::lock (Rust >= 1.89; the machine has 1.95).
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false

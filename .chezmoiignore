@@ -34,6 +34,10 @@ tests
 # empty directory out too.
 .config/tmux/agent-ui
 .config/tmux/agent-ui/**
+# agent-state (the agent-status service) the same way, by
+# .chezmoiscripts/run_onchange_after_zz-build-agent-state.sh.tmpl.
+.config/tmux/agent-state
+.config/tmux/agent-state/**
 .tmux/resurrect/**
 .vim/**
 
