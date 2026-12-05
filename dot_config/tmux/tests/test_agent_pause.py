@@ -143,7 +143,7 @@ class StubMcp:
                 text = {"sent": "sent to @x (s:1.0, pane %s)" % p,
                         "held": "held for @x (s:1.0, pane %s): its prompt box has a half-written draft in it." % p,
                         "chandown": "sent to @x (s:1.0, pane %s) (interrupted its running turn; channel "
-                                    "down: pasted instead; restart the tab to restore it)" % p,
+                                    "down: pasted instead; if it persists, restart the tab)" % p,
                         "refuse": "refused: x has no agent session"}.get(how, "no pane " + p)
                 res = {"content": [{"type": "text", "text": text}]}
                 if how == "error":
