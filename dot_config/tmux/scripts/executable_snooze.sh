@@ -161,7 +161,10 @@ if [ "${1:-}" = wake-due ]; then
             else desk_sh="$HOME/.config/tmux/scripts/desk-sweep.sh"
             fi
         fi
-        [ -f "$desk_sh" ] && ( /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1 & )
+        # Its own session, not just the background: when this job exits,
+        # launchd kills whatever is left in the job's process group, which
+        # would cut a sweep off mid-close.
+        [ -f "$desk_sh" ] && ( /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1 & )
     fi
     [ -f "$NEXT_FILE" ] || exit 0
     next=""
