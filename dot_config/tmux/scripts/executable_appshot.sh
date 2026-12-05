@@ -35,10 +35,16 @@ TERM_BUNDLE='com.github.wez.wezterm'
 send=1
 [[ "${1:-}" == --no-send ]] && send=0
 
+now_ms() { if [[ -n "${EPOCHREALTIME:-}" ]]; then local t="${EPOCHREALTIME/./}"; echo "${t:0:13}"; else perl -MTime::HiRes=time -e "printf q(%d), time*1000"; fi; }
+T0="${APPSHOT_T0:-$(now_ms)}"
+# mark LABEL: ms since the key press, to $DIR/timing.log (one line per shot).
+marks=""
+mark() { marks+=" $1=$(($(now_ms) - T0))"; }
+
 # Outside tmux (Karabiner): hop into the tmux server for its TCC grants.
 if [[ -z "${TMUX:-}" && -z "${APPSHOT_INNER:-}" ]]; then
   arg=""; ((send)) || arg=" --no-send"
-  exec tmux run-shell -b "APPSHOT_INNER=1 '$SELF'$arg"
+  exec tmux run-shell -b "APPSHOT_T0=$T0 APPSHOT_INNER=1 '$SELF'$arg"
 fi
 
 say() { # say KIND TEXT
@@ -56,6 +62,7 @@ while IFS='|' read -r name act; do
 done < <(tmux list-clients -F '#{client_name}|#{client_activity}' 2>/dev/null)
 
 # --- the frontmost window ---------------------------------------------------
+mark start
 front="$(cua-ax front 2>/dev/null)"
 bundle="$(jq -r '.bundle_id // empty' <<<"$front")"
 pid="$(jq -r '.pid // empty' <<<"$front")"
@@ -86,6 +93,7 @@ if [[ "$(cua-ax image-stats --path "$png" 2>/dev/null | jq -r .blank)" == true ]
   say warn "$app's window came out blank (Screen Recording?) — sending anyway"
 fi
 
+mark captured
 # Window text from the AX tree: visible labels/values, de-duplicated, capped.
 {
   printf 'Appshot of %s%s — %s\n\n' "$app" "${title:+ \"$title\"}" "$(date '+%Y-%m-%d %H:%M')"
@@ -98,6 +106,7 @@ fi
 
 if ((!send)); then printf '%s\n' "$png"; exit 0; fi
 
+mark text
 # --- route ------------------------------------------------------------------
 now="$(date +%s)" target=""
 if [[ -n "$client" ]] && ((now - cact <= RECENT)); then
@@ -146,6 +155,7 @@ else
   fronted=1
 fi
 
+mark fronted
 pane="$(tmux display -p -t "$target" '#{pane_id}')"
 paste() { tmux set-buffer -b appshot -- "$1" && tmux paste-buffer -p -d -b appshot -t "$pane"; }
 paste "$png"
@@ -153,4 +163,6 @@ sleep 0.4 # let Claude Code turn the path into [Image #N] before more text lands
 [[ -f "$txt" ]] && paste " (window text: $txt) "
 
 ((${fronted:-0})) || front_term
+mark pasted
+mkdir -p "$DIR"; echo "$(date +%H:%M:%S) $app$marks" >>"$DIR/timing.log"
 say ok "$app → $(tmux display -p -t "$target" '#{?@agent_key,#{@agent_key},#{window_name}}')"
