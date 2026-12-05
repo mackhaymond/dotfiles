@@ -30,6 +30,7 @@ const USAGE: &str = "usage: agent-ui [--socket <name|path>] dump [--client <tty>
        agent-ui sidebar [--client <tty>] | --once <W>x<H> [--mode full|compact|rail]
        agent-ui sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]
        agent-ui menu --client <tty> [--tab <tab>] | --once <W>x<H>
+       agent-ui overview --client <tty> | --once <W>x<H> [--client <tty>] [--plain]
        agent-ui sessions --client <tty> | --once <W>x<H> [--client <tty>] [--query <q>] [--ansi]
        agent-ui pin [toggle|on|off] [--window <@id>] [--client <tty>]
        agent-ui answer <@id> allow|deny [--client <tty>] [--since <raw @agent_since>] [--detail <raw @agent_detail>]
@@ -69,6 +70,7 @@ fn main() -> ExitCode {
         "sidebar" => agent_ui::sidebar::run(tmux, rest),
         "sidebar-mode" => agent_ui::sidebar::mode::run(tmux, rest),
         "menu" => agent_ui::menu::run(tmux, rest),
+        "overview" => agent_ui::overview::run(tmux, rest),
         "sessions" => agent_ui::sessions::run(tmux, rest),
         "pin" => agent_ui::pins::run(tmux, rest),
         "answer" => agent_ui::answer::run(tmux, rest),

@@ -625,11 +625,11 @@ pub struct Seg {
     pub italic: bool,
 }
 
-fn seg(text: impl Into<String>, fg: impl Into<Ink>) -> Seg {
+pub(crate) fn seg(text: impl Into<String>, fg: impl Into<Ink>) -> Seg {
     Seg { text: text.into(), fg: fg.into(), bg: None, bold: false, italic: false }
 }
 
-fn bold(text: impl Into<String>, fg: impl Into<Ink>) -> Seg {
+pub(crate) fn bold(text: impl Into<String>, fg: impl Into<Ink>) -> Seg {
     Seg { bold: true, ..seg(text, fg) }
 }
 
@@ -643,17 +643,17 @@ fn block(text: impl Into<String>, fg: impl Into<Ink>, bg: impl Into<Ink>) -> Seg
 }
 
 /// A pill cell: `text` in `fg` on `bg`, not bold.
-fn on(text: impl Into<String>, fg: impl Into<Ink>, bg: impl Into<Ink>) -> Seg {
+pub(crate) fn on(text: impl Into<String>, fg: impl Into<Ink>, bg: impl Into<Ink>) -> Seg {
     Seg { bg: Some(bg.into()), ..seg(text, fg) }
 }
 
-fn width(segs: &[Seg]) -> usize {
+pub(crate) fn width(segs: &[Seg]) -> usize {
     segs.iter().map(|s| dwidth(&s.text)).sum()
 }
 
 /// At most `room` cells; the segment that does not fit is cut with `…`
 /// ([`clip`]) and nothing after it is kept.
-fn clip_segs(segs: Vec<Seg>, room: usize) -> Vec<Seg> {
+pub(crate) fn clip_segs(segs: Vec<Seg>, room: usize) -> Vec<Seg> {
     let mut out = Vec::new();
     let mut used = 0;
     for s in segs {
@@ -674,7 +674,7 @@ fn clip_segs(segs: Vec<Seg>, room: usize) -> Vec<Seg> {
 
 /// One line exactly `w` cells wide, `left` clipped to leave room for
 /// `right`, the gap filled with `fill` (a space by default).
-fn fit(w: usize, left: Vec<Seg>, right: Vec<Seg>, fill: Option<(char, Hue)>) -> Vec<Seg> {
+pub(crate) fn fit(w: usize, left: Vec<Seg>, right: Vec<Seg>, fill: Option<(char, Hue)>) -> Vec<Seg> {
     let right = clip_segs(right, w);
     let rw = width(&right);
     let mut out = clip_segs(left, w - rw);
@@ -1078,7 +1078,7 @@ fn dim(on_surface: bool) -> Hue {
 
 /// The section labels' ink (NEEDS YOU, AGENTS, PARKED: bold,
 /// uppercase) and the canvas's dim text.
-const LABEL: Hue = "overlay2";
+pub(crate) const LABEL: Hue = "overlay2";
 
 /// A section header: one blank row's worth of canvas around it is the
 /// caller's (the gaps); ` LABEL` bold in [`LABEL`] at the first content
@@ -2540,12 +2540,12 @@ impl Badge {
 
 /// An agent's state as the row's right side says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Word {
+pub(crate) struct Word {
     /// The spinner frame, ✕ ◉ ✓; "" when idle.
-    glyph: &'static str,
+    pub(crate) glyph: &'static str,
     /// "" when idle: the default state says nothing.
-    word: &'static str,
-    hue: Hue,
+    pub(crate) word: &'static str,
+    pub(crate) hue: Hue,
 }
 
 impl Word {
@@ -2569,10 +2569,16 @@ impl Word {
 /// keeps its own look over it. None for a
 /// plain shell.
 fn state_word(a: &Agent, cx: Cx) -> Option<Word> {
+    word_at(a, cx.spin)
+}
+
+/// [`state_word`] at spinner frame `spin` (the overview's cards say their
+/// state in the same words and glyphs).
+pub(crate) fn word_at(a: &Agent, spin: usize) -> Option<Word> {
     // Asking or failed wins over working (the library's `show` precedence):
     // such an agent waits on Mack (NEEDS YOU), whatever still runs beside it.
     Some(match a.cat? {
-        Cat::Working => Word { glyph: SPIN[cx.spin % SPIN.len()], word: "working", hue: "blue" },
+        Cat::Working => Word { glyph: SPIN[spin % SPIN.len()], word: "working", hue: "blue" },
         Cat::Idle if a.back.is_some() => Word { glyph: BACK_GLYPH, word: BACK_WORD, hue: BACK_HUE },
         Cat::Idle => Word { glyph: "", word: "", hue: "overlay2" },
         c => cat_word(a, c),
@@ -2614,7 +2620,7 @@ fn back_age(a: &Agent, cx: Cx) -> String {
 
 /// A state's glyph and word by its category alone (a NEEDS YOU card's: an
 /// asking agent with a workflow flag is in flight, but it still asks).
-fn cat_word(a: &Agent, c: Cat) -> Word {
+pub(crate) fn cat_word(a: &Agent, c: Cat) -> Word {
     match c {
         Cat::Failed => Word { glyph: "✕", word: "error", hue: "red" },
         Cat::NeedsInput => Word { glyph: "◉", word: if a.detail_kind == "perm" { "perm" } else { "asks" }, hue: "yellow" },
@@ -2636,7 +2642,7 @@ pub const PCT_HUE: Hue = "sky";
 /// dim; an old one (15 min, `~42%`) the faint [`PLACEHOLDER`]; `⋯` (no
 /// report yet, the turn under a minute old) dim; `?%` (no report past that)
 /// peach, the warning colour; `✓` (done) green, bold.
-fn pct_ink(c: Pct, dimc: Hue) -> (Hue, bool) {
+pub(crate) fn pct_ink(c: Pct, dimc: Hue) -> (Hue, bool) {
     match c {
         Pct::Fresh(_) | Pct::Frozen(_) => (PCT_HUE, true),
         Pct::Stale(_) | Pct::Starting => (dimc, false),
@@ -2838,7 +2844,7 @@ fn live_blurb(a: &Agent) -> Option<&str> {
 
 /// What a card's second line says, and so how it reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Says {
+pub(crate) enum Says {
     /// What it does right now (a working agent's in-progress todo, its
     /// live activity blurb): after a blue `›`.
     Now(String),
@@ -2865,7 +2871,7 @@ pub const PROMPT_MARK: &str = "> ";
 /// claude ([`crate::view::Agent::pending`]), past its doing line, says what
 /// it asks (asking or failed), else the request typed into the picker, as a
 /// prompt. Every agent row is two lines either way.
-fn says(a: &Agent, now: f64) -> Says {
+pub(crate) fn says(a: &Agent, now: f64) -> Says {
     let ins = a.insight.as_ref();
     // (Whitespace runs one space: a todo or blurb may hold newlines, tabs.)
     let some = |s: Option<&str>| s.map(|s| sanitize(s).split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
@@ -2917,7 +2923,7 @@ pub const PLACEHOLDER: Hue = "overlay1";
 
 /// What an agent's empty second line says: `no activity yet` while it
 /// works (no blurb, no run detail), else `no reply yet`.
-fn placeholder(a: &Agent) -> &'static str {
+pub(crate) fn placeholder(a: &Agent) -> &'static str {
     if a.in_flight || a.cat == Some(Cat::Working) {
         "no activity yet"
     } else {
@@ -5563,7 +5569,7 @@ pub fn paint(frame: &Frame, buf: &mut Buffer) {
 /// hyphen) is not drawn. (2026-10-22: with `set_stringn` the rest of such a
 /// row landed a cell off on screen, the last cell wrapping onto the next
 /// row; then the cells were tmux's, so a `✌` left a stale cell after it.)
-fn put(buf: &mut Buffer, x0: usize, y: u16, segs: &[Seg], row_bg: Color) {
+pub(crate) fn put(buf: &mut Buffer, x0: usize, y: u16, segs: &[Seg], row_bg: Color) {
     let area = buf.area;
     let mut x = x0;
     for s in segs {

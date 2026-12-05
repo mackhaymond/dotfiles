@@ -547,6 +547,27 @@ impl Actions {
         Ok(())
     }
 
+    /// What opening a pending space's popup from INSIDE a popup hands
+    /// `run-shell -b`: `space.sh pending-popup <win> <client> <picker>`,
+    /// which waits for process `picker` (the popup asking) to exit first,
+    /// since tmux opens no popup while one is still up.
+    pub fn pending_popup_line(&self, win: &str, client: &str, picker: u32) -> String {
+        self.script_line("space.sh", &["pending-popup", win, client, &picker.to_string()])
+    }
+
+    /// [`Actions::open_pending`] from a popup (process `picker`, about to
+    /// exit): the same checks, then [`Actions::pending_popup_line`].
+    pub fn open_pending_after(&self, snap: &Snapshot, client: &str, win: &str, picker: u32) -> Result<(), String> {
+        if snap.rows(win).next().is_none() {
+            return Err(PANE_GONE.into());
+        }
+        if !snap.rows(win).any(Window::is_pending) {
+            return Err(format!("{TAB_MOVED} · pick it again"));
+        }
+        self.tmux.run_bg(&self.pending_popup_line(win, client, picker));
+        Ok(())
+    }
+
     /// `stash.sh unstash <win> <client>` on the tmux server (outlives us).
     pub fn unstash(&self, client: &str, win: &str) {
         self.run_bg_script("stash.sh", &["unstash", win, client]);

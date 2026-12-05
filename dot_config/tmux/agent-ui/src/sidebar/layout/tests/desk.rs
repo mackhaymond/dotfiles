@@ -30,7 +30,7 @@ fn desk(i: u32, id: &str, st: &str, title: &str, ago: i64, more: &[(&str, &str)]
 /// The inbox fixture ([`inbox_rows`]: 3 working, 5 open, 1 asking, 1 pinned,
 /// 2 shells over 3 spaces) and THREE desk tabs: @40 working at 40%, @41
 /// idle 12m, @42 idle 3h.
-fn three() -> Vec<String> {
+pub(super) fn three() -> Vec<String> {
     let r40 = report(40, 20);
     let mut rows = inbox_rows();
     rows.extend([
@@ -44,7 +44,7 @@ fn three() -> Vec<String> {
 /// The inbox fixture and `n` desk tabs @50.. across states (working with a
 /// report and without, idle new and old, asking, done unseen, pinned...);
 /// from 5, a child @99 of @50 (a desk tab's kid, in `~/desk` too).
-fn many(n: usize) -> Vec<String> {
+pub(super) fn many(n: usize) -> Vec<String> {
     let mut rows = inbox_rows();
     for k in 0..n {
         let (i, id) = (20 + k as u32, format!("@{}", 50 + k));
