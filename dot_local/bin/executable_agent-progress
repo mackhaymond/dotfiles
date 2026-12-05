@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# agent-progress: report how far this agent's turn is toward handing back to
+# Mack, as a percentage, on the agent's OWN tab. The shell fallback of the
+# tmux-mcp `progress` tool (same contract), for harnesses without tmux-mcp
+# (Codex) or a session whose MCP connection is down.
+#
+#   agent-progress <pct> [label...] [--until N]
+#
+#   pct      0-99: progress toward ending the turn with nothing still out.
+#            100 and above are clamped to 99 (the row shows a check only when
+#            the agent is really done); negatives and non-numbers are refused.
+#   label    a few words on what is happening now ("running tests"): one
+#            line, control characters and tabs dropped, at most 48 characters.
+#   --until  N (pct..99): while waiting on subagents or tab children, the
+#            value this report rises to as they finish (the parent range).
+#
+# CONTRACT (S/build/work-orders-wave1.md, "Shared contract: @agent_progress"):
+#   window option  @agent_progress "<pct> <epoch> <turn_start> <until> <label>"
+#                  turn_start = the window's @agent_turn_start, else 0;
+#                  until = N or "-"
+#   log            one JSON line per report, append-only, mode 0600:
+#                  ~/.local/state/agent-progress/log.jsonl ($AGENT_PROGRESS_LOG)
+#
+# WHO. The tab comes from agent-self-lib.sh, the same lookup agent-needs-you
+# and agent-spawn use: $TMUX_PANE's window when it is an agent tab, else the
+# pty window's @pty_claude_pid -> its tty -> that agent's pane, else a $PPID
+# walk. An agent-spawn tab child (AGENT_ROLE=child) resolves to its OWN
+# window, never its parent's. Reports are the MAIN agent's only: a subagent's
+# command (CUA_AGENT_ID set by the pty tools) is refused. A subagent running a
+# shell that carries no CUA_AGENT_ID reads as its parent; the lib cannot tell.
+#
+# Exit: 0 reported; 2 usage (bad pct/--until, unknown option); 1 no agent
+# tab could be resolved, a subagent, or tmux refused the write.
+
+set -u
+
+USAGE='usage: agent-progress <pct 0-99> [label...] [--until N]'
+LABEL_MAX=48
+
+die() { printf 'agent-progress: %s\n' "$2" >&2; exit "$1"; }
+usage() { printf 'agent-progress: %s\n%s\n' "$1" "$USAGE" >&2; exit 2; }
+
+# A non-negative integer's value, leading zeros dropped, capped at 99. Empty
+# for anything else (negatives, decimals, words).
+cap99() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    local v="${1#"${1%%[!0]*}"}"
+    [ -z "$v" ] && v=0
+    [ "${#v}" -gt 2 ] && v=99
+    printf '%s' "$v"
+}
+
+pct_arg="" until_arg="" have_until=0
+words=()
+opts=1
+while [ $# -gt 0 ]; do
+    a=$1; shift
+    if [ "$opts" = 1 ]; then
+        case "$a" in
+            -h|--help) printf '%s\n' "$USAGE"; exit 0 ;;
+            --) opts=0; continue ;;
+            --until) [ $# -gt 0 ] || usage "--until needs a value"
+                     until_arg=$1 have_until=1; shift; continue ;;
+            --until=*) until_arg=${a#--until=} have_until=1; continue ;;
+            --*) usage "unknown option: $a" ;;
+        esac
+    fi
+    if [ -z "$pct_arg" ] && [ ${#words[@]} -eq 0 ]; then pct_arg=$a; else words+=("$a"); fi
+done
+
+[ -n "$pct_arg" ] || usage "say how far along you are (0-99)"
+pct_arg=${pct_arg%\%}                       # "40%" reads as 40
+pct=$(cap99 "$pct_arg") || usage "pct must be a whole number 0-99, got '$pct_arg'"
+until="-"
+if [ "$have_until" = 1 ]; then
+    until=$(cap99 "${until_arg%\%}") || usage "--until must be a whole number $pct-99, got '$until_arg'"
+    [ "$until" -ge "$pct" ] || usage "--until ($until) must be at least pct ($pct)"
+fi
+
+# The label: control characters (tabs, newlines included) become spaces, runs
+# of whitespace collapse, at most LABEL_MAX characters (UTF-8 aware).
+label="${words[*]-}"
+if [ -n "$label" ]; then
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *UTF-8*|*utf8*|*UTF8*|*utf-8*) ;; *) export LC_ALL=en_US.UTF-8 ;; esac
+    label=${label//[[:cntrl:]]/ }
+    read -r -a parts <<<"$label"
+    label="${parts[*]-}"
+    label=${label:0:$LABEL_MAX}
+    label=${label%"${label##*[! ]}"}
+fi
+
+if [ -n "${CUA_AGENT_ID:-}" ]; then
+    die 1 "refused: this is a subagent (CUA_AGENT_ID=$CUA_AGENT_ID). Only the main agent of a tab reports progress; put yours in your final reply."
+fi
+
+SELF_LIB=${AGENT_SPAWN_SELF_LIB:-$HOME/.config/tmux/scripts/agent-self-lib.sh}
+# shellcheck source=/dev/null
+. "$SELF_LIB" 2>/dev/null || die 1 "cannot load $SELF_LIB"
+agent_self_window || die 1 "no agent tab to report on: $AGENT_SELF_ERR"
+
+# "|", printable (tmux turns control characters in -F output into "_" under a
+# C locale) and in none of these short tokens; a non-blank IFS keeps empty fields.
+row=$(agent_self_tm display-message -p -t "$AGENT_SELF_PANE" \
+    "#{@agent_turn_start}|#{@agent_session_id}|#{@agent_harness}|#{@agent_kind}" 2>/dev/null) \
+    || die 1 "cannot read window $AGENT_SELF_WIN"
+IFS='|' read -r turn sid harness kind <<<"$row"
+case "$turn" in ''|*[!0-9]*) turn=0 ;; esac
+harness=${harness:-$kind}
+
+now=${EPOCHSECONDS:-$(date +%s)}
+val="$pct $now $turn $until"
+[ -n "$label" ] && val="$val $label"
+# tmux ends a command at an argument ending in ";" (and strips it): "\;" keeps it.
+case "$val" in *';') val="${val%;}\\;" ;; esac
+agent_self_tm set-option -w -t "$AGENT_SELF_WIN" @agent_progress "$val" 2>/dev/null \
+    || die 1 "tmux refused to set @agent_progress on $AGENT_SELF_WIN"
+
+# The log. A failure here does not undo the report; it is said on stderr.
+# The label is the only free text (no control characters left): escape \ and ".
+# The other strings are checked down to plain tokens.
+jl=${label//\\/\\\\}; jl=${jl//\"/\\\"}
+case "$sid" in *[!A-Za-z0-9._:-]*) sid="" ;; esac
+case "$harness" in *[!A-Za-z0-9._-]*) harness="" ;; esac
+if [ "$until" = "-" ]; then ju=null; else ju=$until; fi
+printf -v line '{"ts":%s,"win":"%s","pane":"%s","sid":"%s","harness":"%s","pct":%s,"until":%s,"label":"%s","via":"cli"}' \
+    "$now" "$AGENT_SELF_WIN" "$AGENT_SELF_PANE" "$sid" "$harness" "$pct" "$ju" "$jl"
+log=${AGENT_PROGRESS_LOG:-$HOME/.local/state/agent-progress/log.jsonl}
+umask 077                                   # a new log (and its dir) is 0600 (0700)
+if ! { { [ -d "${log%/*}" ] || mkdir -p "${log%/*}"; } && printf '%s\n' "$line" >>"$log"; } 2>/dev/null; then
+    printf 'agent-progress: reported, but could not append to %s\n' "$log" >&2
+fi
+
+msg="progress $pct%"
+[ "$until" != "-" ] && msg="$msg (until $until%)"
+[ -n "$label" ] && msg="$msg: $label"
+printf '%s on %s\n' "$msg" "$AGENT_SELF_WIN"
+exit 0

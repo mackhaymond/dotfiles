@@ -1,0 +1,162 @@
+"""agent-progress (dot_local/bin/executable_agent-progress): the shell fallback
+of tmux-mcp's `progress` tool. It writes @agent_progress "<pct> <epoch>
+<turn_start> <until> <label>" on the calling agent's OWN tab (found through
+scripts/agent-self-lib.sh) and appends one JSON line to the progress log.
+
+Runs against a PRIVATE tmux server (`tmux -L <unique> -f /dev/null`, a private
+TMUX_TMPDIR, TMUX unset for the harness, killed in cleanup). The CLI reaches it
+through $TMUX, the way an agent's own shell would.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+
+TMUXDIR = Path(__file__).resolve().parent.parent           # dot_config/tmux
+CHEZ = TMUXDIR.parent.parent
+CLI = CHEZ / "dot_local/bin/executable_agent-progress"
+SELF_LIB = TMUXDIR / "scripts/agent-self-lib.sh"
+REAL_TMUX = shutil.which("tmux")
+BASH = shutil.which("bash")
+SID = "1947d30c-49a7-47c8-b567-1d541f0673d1"
+
+
+@unittest.skipUnless(REAL_TMUX and BASH, "tmux and bash required")
+class AgentProgress(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ap-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmpdir = self.tmp / "t"
+        self.tmpdir.mkdir()
+        self.home = self.tmp / "h"
+        self.home.mkdir()
+        self.log = self.home / ".local/state/agent-progress/log.jsonl"
+        self.name = "ap-" + uuid.uuid4().hex[:8]
+        self.base = {k: v for k, v in os.environ.items()
+                     if k not in ("TMUX", "TMUX_PANE", "CODEX_THREAD_ID", "CUA_AGENT_ID", "AGENT_ROLE",
+                                  "AGENT_PROGRESS_LOG")}
+        # UTF-8 for every tmux client here: under a C locale tmux prints a
+        # non-ASCII label as "_" (an artifact of reading it back, not the CLI).
+        self.base.update(HOME=str(self.home), TMUX_TMPDIR=str(self.tmpdir), LC_ALL="en_US.UTF-8")
+        self.socket = None
+        self.addCleanup(self.cleanup)
+        r = self.tm("new-session", "-d", "-s", "main", "-n", "agent", "-P", "-F",
+                    "#{pane_id} #{window_id} #{socket_path} #{pid} #{pane_pid}", "sleep 600")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.apane, self.awin, self.socket, self.spid, self.apid = r.stdout.split()
+        self.shpane, self.shwin = self.new_window("main", "shell")
+        self.ptypane, self.ptywin = self.new_window("agents", "pty", session=True)
+        for k, v in {"@agent_state": "running", "@agent_kind": "claude", "@agent_turn_start": "1700000000",
+                     "@agent_session_id": SID}.items():
+            self.tm("set-option", "-w", "-t", self.awin, k, v)
+
+    def cleanup(self):
+        subprocess.run([REAL_TMUX, "-L", self.name, "-f", "/dev/null", "kill-server"], capture_output=True,
+                       env=self.base, timeout=5)
+        if self.socket:
+            Path(self.socket).unlink(missing_ok=True)
+
+    def tm(self, *a):
+        return subprocess.run([REAL_TMUX, "-L", self.name, "-f", "/dev/null", *a], capture_output=True,
+                              text=True, env=self.base, timeout=10)
+
+    def new_window(self, sess, name, session=False):
+        verb = ["new-session", "-d", "-s", sess, "-n", name] if session else ["new-window", "-d", "-t", sess, "-n", name]
+        r = self.tm(*verb, "-P", "-F", "#{pane_id} #{window_id}", "sleep 600")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split()
+
+    def opt(self, win, name="@agent_progress"):
+        return self.tm("show-options", "-wqv", "-t", win, name).stdout.rstrip("\n")
+
+    def run_cli(self, *args, pane=None, **env):
+        e = dict(self.base, TMUX="%s,%s,0" % (self.socket, self.spid), TMUX_PANE=pane or self.apane,
+                 AGENT_SPAWN_SELF_LIB=str(SELF_LIB))
+        e.update(env)
+        return subprocess.run([BASH, str(CLI), *args], capture_output=True, text=True, env=e, timeout=15)
+
+    def log_lines(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(l) for l in self.log.read_text().splitlines() if l.strip()]
+
+    def test_sets_option_on_own_window_and_logs(self):
+        before = int(time.time())
+        r = self.run_cli("40", "running", "tests")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "progress 40%: running tests on " + self.awin)
+        pct, epoch, rest = self.opt(self.awin).split(" ", 2)
+        self.assertEqual(pct, "40")
+        self.assertGreaterEqual(int(epoch), before)
+        self.assertEqual(rest, "1700000000 - running tests")
+        self.assertEqual(self.log_lines(), [{
+            "ts": int(epoch), "win": self.awin, "pane": self.apane, "sid": SID, "harness": "claude",
+            "pct": 40, "until": None, "label": "running tests", "via": "cli"}])
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+
+    def test_from_pty_shell_lands_on_agent_tab(self):
+        # A tmux-pty-mcp shell window: TMUX_PANE is the pty's pane; the agent
+        # that owns it (@pty_claude_pid) sits on the agent tab's tty.
+        self.tm("set-option", "-w", "-t", self.ptywin, "@pty_claude_pid", self.apid)
+        r = self.run_cli("55", "from the pty", pane=self.ptypane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^55 \d+ 1700000000 - from the pty$")
+        self.assertEqual(self.opt(self.ptywin), "")
+
+    def test_clamps_100_and_until(self):
+        r = self.run_cli("100", "3 kids out", "--until", "120")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^99 \d+ 1700000000 99 3 kids out$")
+        r = self.run_cli("--until=80", "40", "waiting")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 80 waiting$")
+        self.assertEqual([(l["pct"], l["until"]) for l in self.log_lines()], [(99, 99), (40, 80)])
+
+    def test_strips_tab_and_newline_from_label(self):
+        r = self.run_cli("12", "a\tb\nc  é" + "x" * 60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        label = self.opt(self.awin).split(" ", 4)[4]
+        self.assertTrue(label.startswith("a b c éx"), label)
+        self.assertEqual(len(label), 48)
+        self.assertNotIn("\t", label)
+        self.assertEqual(self.log_lines()[0]["label"], label)
+
+    def test_usage_errors(self):
+        for args in (["abc"], ["-5"], ["4.5"], [], ["40", "--until", "20"], ["40", "--until", "x"], ["40", "--bogus"]):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+        self.assertEqual(self.opt(self.awin), "")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_refuses_non_agent_window_and_subagent(self):
+        r = self.run_cli("10", "x", pane=self.shpane)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no agent tab", r.stderr)
+        self.assertEqual(self.opt(self.shwin), "")
+        r = self.run_cli("10", "x", CUA_AGENT_ID="a1b2c3")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("subagent", r.stderr)
+        self.assertEqual(self.opt(self.awin), "")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_tab_child_reports_on_its_own_window(self):
+        # An agent-spawn child (AGENT_ROLE=child, @agent_parent set) writes its
+        # own window, never its parent's.
+        cpane, cwin = self.new_window("main", "child")
+        for k, v in {"@agent_state": "running", "@agent_kind": "codex", "@agent_parent": self.awin}.items():
+            self.tm("set-option", "-w", "-t", cwin, k, v)
+        r = self.run_cli("30", "child work", pane=cpane, AGENT_ROLE="child")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(cwin), r"^30 \d+ 0 - child work$")
+        self.assertEqual(self.opt(self.awin), "")
+        self.assertEqual(self.log_lines()[0]["harness"], "codex")
+
+
+if __name__ == "__main__":
+    unittest.main()
