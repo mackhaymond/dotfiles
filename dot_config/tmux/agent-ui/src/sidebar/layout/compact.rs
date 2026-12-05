@@ -188,6 +188,14 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     } else {
         view
     };
+    // (Then the desk tabs into DESK, as the full layout does.)
+    let desked;
+    let view = if view.desk.is_empty() && !selecting && view.has_desk() {
+        desked = view.desk_split();
+        &desked
+    } else {
+        view
+    };
     let k = K { w, rail: opts.mode == Mode::Rail, now: cx.now, armed: opts.bar.jump, prefix: opts.bar.prefix, cx, inbox: view.view == View::Inbox };
 
     // The top: the pause banner, the rate-limit banner, the marks and usage.
@@ -1090,6 +1098,14 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let bs = bands(view, View::Spaces, k.cx.rules());
     let need_list: &[Need] = bs.iter().find_map(|b| if let Band::NeedsYou(n) = b { Some(*n) } else { None }).unwrap_or(&[]);
     let mut needs: Vec<It> = need_list.iter().enumerate().map(|(y, n)| need_item(n, k, ord(y), level)).collect();
+    // (An asking desk tab: NEEDS YOU is its place, its card there covers
+    // it; DESK never lists it.)
+    for (y, n) in need_list.iter().enumerate() {
+        if n.via.is_none() && view.desk.iter().any(|d| d.window_id == n.agent.window_id) {
+            needs[y].cover(&n.agent);
+        }
+    }
+    let dcards: Vec<BandCard> = cards_of(&bs, BandKind::Desk).into_iter().copied().collect();
     // A card with its OWN entry in NEEDS YOU ([`BandCard::need`]: not a kid's
     // ask its card stands in for; by window id, a window linked into two
     // spaces being one agent, as the pins go) is listed there only: its
@@ -1114,7 +1130,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let pins: Vec<&Agent> = cards_of(&bs, BandKind::Pins).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
     let folds = pins.iter().filter(|a| foldable(a)).count() >= 2;
     let idle: Vec<&Agent> = pins.iter().copied().filter(|a| folds && foldable(a)).collect();
-    if !pins.is_empty() && !k.rail && !(groups.is_empty() && quiet.is_empty()) {
+    if !pins.is_empty() && !k.rail && !(groups.is_empty() && quiet.is_empty() && dcards.is_empty()) {
         out.push(It::deco(pinned_header(k.w), deco).pinned());
     }
     let pin = |a: &Agent| {
@@ -1131,6 +1147,9 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         out.push(it.pinned());
     }
     blocks.push(std::mem::take(&mut out));
+    // DESK, the first group ([`desk_block`]).
+    let alone = pins.is_empty() && groups.is_empty() && quiet.is_empty();
+    blocks.push(desk_block(view, k, level, &dcards, !alone));
     let heads = !k.rail && groups.len() > 1;
     for b in groups {
         let sp = b.space;
@@ -1225,6 +1244,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let working = cards_of(&bs, BandKind::Working);
     let open = cards_of(&bs, BandKind::Open);
     let shells: Vec<&Agent> = cards_of(&bs, BandKind::Shells).into_iter().map(|c| c.agent).collect();
+    let dcards: Vec<BandCard> = cards_of(&bs, BandKind::Desk).into_iter().copied().collect();
     let ink = |a: &Agent| space_ink(view, a);
     let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
@@ -1232,7 +1252,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     // PINNED, as in the by-space body.
     let folds = pins.iter().filter(|a| foldable(a)).count() >= 2;
     let idle: Vec<&Agent> = pins.iter().copied().filter(|a| folds && foldable(a)).collect();
-    if !pins.is_empty() && !k.rail && !(working.is_empty() && open.is_empty() && shells.is_empty()) {
+    if !pins.is_empty() && !k.rail && !(working.is_empty() && open.is_empty() && shells.is_empty() && dcards.is_empty()) {
         out.push(It::deco(pinned_header(k.w), deco).pinned());
     }
     let pin = |a: &Agent| {
@@ -1249,6 +1269,9 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         out.push(it.pinned());
     }
     blocks.push(std::mem::take(&mut out));
+    // DESK ([`desk_block`]): outside WORKING and OPEN.
+    let alone = pins.is_empty() && working.is_empty() && open.is_empty() && shells.is_empty();
+    blocks.push(desk_block(view, k, level, &dcards, !alone));
     // WORKING.
     if !working.is_empty() {
         if !k.rail {
@@ -1300,6 +1323,72 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         out.extend(b.into_iter().map(It::on_panel));
     }
     (needs.into_iter().map(It::on_panel).collect(), out)
+}
+
+/// The ladder's level from which DESK folds ([`desk_block`]): the first
+/// step, before the idle cards fold or any other card loses a line.
+const DESK_FOLDS: u8 = 1;
+
+/// How soon a desk row gives way when rows run out (the higher, the
+/// sooner): before any other row ([`urgency`]'s 0-3): desk tabs are the
+/// most disposable rows there are.
+const DESK_URGENCY: u8 = 4;
+
+/// DESK ([`crate::bands::Band::Desk`], `super::desk`) as a block, both
+/// views: its label (` desk`, dim, as ` working`) where it is not all there
+/// is (`label`; never in the rail), then each desk tab on ONE line (its
+/// card's first form, wherever its name is cut), the least urgent rows of
+/// all but the client's own ([`DESK_URGENCY`]); from [`DESK_FOLDS`] on,
+/// two or more of them (never the client's own) fold into one `+` row of
+/// caps, opened again where rows allow ([`fill`]). An asking one is in
+/// NEEDS YOU, never here.
+fn desk_block(view: &ViewModel, k: K, level: u8, cards: &[BandCard], label: bool) -> Vec<It> {
+    let mut out = Vec::new();
+    if cards.is_empty() {
+        return out;
+    }
+    if label && !k.rail {
+        out.push(It::deco(label_row(k.w, "desk", QUIET), level < NO_HEADS));
+    }
+    let ink = |a: &Agent| space_ink(view, a);
+    let one = |a: &Agent| {
+        let mut it = agent_item(a, k, ink(a), None, level);
+        it.forms.truncate(1);
+        it.rough.truncate(1);
+        it.size = 0;
+        if !own(a, k.cx) {
+            it.urgency = DESK_URGENCY;
+        }
+        it
+    };
+    let foldable = |a: &Agent| level >= DESK_FOLDS && !own(a, k.cx);
+    let folds = cards.iter().filter(|c| foldable(c.agent)).count() >= 2;
+    out.extend(cards.iter().filter(|c| !(folds && foldable(c.agent))).map(|c| one(c.agent)));
+    if folds {
+        let gone: Vec<&Agent> = cards.iter().map(|c| c.agent).filter(|a| foldable(a)).collect();
+        let mut it = It::new(desk_fold(&gone, k, &ink), DESK_URGENCY, gone.len());
+        it.unfold = gone.iter().map(|a| one(a)).collect();
+        out.push(it);
+    }
+    out
+}
+
+/// DESK's folded row: COMPACT a dim `+` and the caps (each a click to its
+/// tab; the letters in the space's colour in the inbox, quiet in the
+/// by-space view, as an idle fold's); RAIL `+` and how many. Stands for all
+/// of them; elsewhere a click opens the menu's All tab.
+fn desk_fold(gone: &[&Agent], k: K, ink: &dyn Fn(&Agent) -> Ink) -> Row {
+    let lead = seg("+", QUIET);
+    if k.rail {
+        return click(count_row(k.w, lead, gone.len(), Ink::Canvas).bg(None), k.w, Target::Menu(Some("all"))).covering(gone.iter().copied());
+    }
+    let cap = |a: &Agent| match () {
+        _ if k.armed && a.letter.is_some() => block(small_text(a), ARMED.0, ARMED.1),
+        _ if k.inbox => seg(small_text(a), name_ink(ink(a))),
+        _ => seg(small_text(a), IDLE_INK),
+    };
+    let caps = gone.iter().map(|a| (cap(a), Target::Go { win: a.window_id.clone(), session: a.session.clone() })).collect();
+    caps_row(k.w, lead, Some(Target::Menu(Some("all"))), caps, Target::Menu(Some("all"))).covering(gone.iter().copied())
 }
 
 /// Idle agents folded in the inbox ([`fold_row`]'s look): COMPACT a dim `○`

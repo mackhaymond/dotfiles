@@ -1180,6 +1180,26 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
   `window-unlinked` hook's agent-state notice, so every sidebar redraws at
   once. A right press anywhere else, or with a modifier, only hands focus
   back.
+- **Desk tabs** (`agent-ui/src/sidebar/layout/desk.rs`, `Band::Desk`,
+  `Agent::is_desk`): an agent in `main` whose pane folder is `~/desk` or
+  under it (textual, as `is_desk_cwd` in agent-tab-indicator.sh; no
+  symlinks resolved), not pinned, not a child. Mack: desk tabs are "not
+  work I have out", "meant to be ultra-short-lived unless pinned", so they
+  leave WORKING / OPEN (and their counts: WORKING's `next … · ?N`, OPEN's
+  number) and main's group (and main's counts) for a DESK section in BOTH
+  views: the inbox after PINNED, before INBOX/WORKING; by space the first
+  group under AGENTS, above the client's space; global in every scope, as
+  PINNED is. Header ` DESK`, `⌥W / new` (a reminder, no click) and the
+  count; one row per tab (letter, title; a working one its spinner and %,
+  `?%` unreported; an idle one its age; no space tag), clicks as any card.
+  NEEDS YOU wins (an asking or freshly done desk tab is only on its NEEDS
+  YOU card, in both views), PINNED wins, kids fold under their desk
+  parent. Short of rows DESK folds FIRST (idle oldest first, then working)
+  into one `+N more · g Name, …` line (the client's own never), before
+  OPEN or any card loses a line; in compact (` desk` label) and the rail
+  its rows are the first to give way. Nothing closes a desk tab yet:
+  `Agent::is_desk` is where a later expiry timer would ask. Prefix v's
+  selection puts them back in main's group, as it does pins.
 - **Pinned agents** (the Codex app's pins; `agent-ui/src/pins.rs`,
   `layout::pin_block`):
   - **What**: the window option `@agent_pinned` = the epoch second it was
@@ -2058,8 +2078,10 @@ stamps are laid over the snapshot before the view is built:
   whose stamp is newer than the stored one → the stored stamp, until the
   window's own stamp changes or a turn starts.
 - No entry, but the agent was started to resume (claude `--resume <id>`,
-  grok `-r <id>`) and the file exists → no stamp: it sinks to the bottom of
-  OPEN, never on top as new.
+  grok `-r <id>`) and the file exists → a stamp 30 days before it was first
+  met: it sinks to the bottom of OPEN, never on top as new, and its space
+  can still go dormant. A file written by a newer version is left alone
+  (the sidebar then runs without the store).
 
 A window with no session id, or a sidebar running before the file's first
 write, behaves as before. NEEDS YOU is untouched: a restored tab comes back

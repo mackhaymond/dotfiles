@@ -408,6 +408,13 @@
 //! collapse before a pin loses its card; only a frame too short for every
 //! pin on one line cuts them ([`pins_cut`]).
 //!
+//! ## Desk
+//!
+//! Desk tabs ([`Agent::is_desk`]: main, `~/desk`) MOVE out of main's group
+//! ([`ViewModel::desk_split`]) into DESK ([`desk`]), the first group under
+//! AGENTS here and its own band after PINNED in the inbox; one row each,
+//! folded first when rows run short; NEEDS YOU and PINNED win.
+//!
 //! ## Kids
 //!
 //! A delegated CHILD (an external subagent: any harness's tab spawned by
@@ -3112,13 +3119,16 @@ fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool, back: bool) -> Ink {
 /// narrowest the cell is the number alone ([`pct_short`]). A done card
 /// shows none (its `✓ done` is its mark).
 fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&str>) -> Vec<Row> {
-    agent_rows_with(a, cx, two, k, space, tag, None)
+    agent_rows_with(a, cx, two, k, space, tag, None, false)
 }
 
 /// [`agent_rows`], and on a ONE-LINE card (no second line) `side` right
 /// after its state word, before its age: the inbox's OPEN row puts its
-/// space tag there ([`inbox`]). None: exactly [`agent_rows`].
-fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&str>, side: Option<Vec<Seg>>) -> Vec<Row> {
+/// space tag there ([`inbox`]). None: exactly [`agent_rows`]. `terse`, a
+/// DESK row ([`desk`]): a state word is its glyph alone and stands for the
+/// age (an idle row keeps its age), so a working one reads `⠹  40%`.
+#[allow(clippy::too_many_arguments)]
+fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&str>, side: Option<Vec<Seg>>, terse: bool) -> Vec<Row> {
     let w = inner(cx.w);
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
     let msg = (two && cx.seconds()).then(|| says(a, cx.now));
@@ -3217,7 +3227,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
             }
         }
         if let Some(wd) = word.as_ref().filter(|x| !x.idle() && said) {
-            let full = full && !word_below;
+            let full = full && !word_below && !terse;
             r.push(bold(if full { format!("{} {}", wd.glyph, wd.word) } else { wd.glyph.to_string() }, wd.hue));
         }
         if let Some(s) = side.as_ref().filter(|_| msg.is_none()) {
@@ -3226,7 +3236,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
             }
             r.extend(s.iter().cloned());
         }
-        if with_age && msg.is_none() {
+        if with_age && msg.is_none() && !(terse && word.as_ref().is_some_and(|x| !x.idle())) {
             if let Some(ag) = &age {
                 r.push(seg(format!(" {ag}"), dimc));
             }
@@ -4215,7 +4225,9 @@ fn quiet_row(w: usize, quiet: &[&Space]) -> Row {
 /// them before anything else; with nothing else to list, the words are
 /// back.) Active scope's quiet line counts too.
 fn agents_one_line(view: &ViewModel, cx: Cx) -> usize {
-    let pins = if view.pinned.is_empty() { 0 } else { 1 + view.pinned.len() };
+    // (DESK folded, as every step past its own keeps it: [`desk`].)
+    let dcards = crate::bands::desk_cards(view);
+    let pins = if view.pinned.is_empty() { 0 } else { 1 + view.pinned.len() } + desk::block(view, cx, &dcards, desk::least(&desk::rank(&dcards, cx))).len();
     let (groups, quiet) = scope_groups(view, cx);
     let quiet = usize::from(!quiet.is_empty());
     let space = view.scope.session.is_some();
@@ -4239,6 +4251,12 @@ fn is_group_header(r: &Row, w: usize) -> bool {
     }
 }
 
+/// DESK's header ([`desk::header`]): ` DESK` on the canvas, no click, no
+/// one covered.
+fn is_desk_header(r: &Row) -> bool {
+    r.bg.is_none() && r.targets.is_empty() && r.covers.is_empty() && !r.pinned && r.text().starts_with(" DESK")
+}
+
 /// A blank canvas row that does nothing and stands for no one (a gap).
 fn is_blank(r: &Row) -> bool {
     r.bg.is_none() && r.targets.is_empty() && r.covers.is_empty() && r.text().trim().is_empty()
@@ -4251,7 +4269,8 @@ fn gap_spots(rows: &[Row], w: usize) -> Vec<usize> {
     let mut seen = false;
     let mut v = Vec::new();
     for (y, r) in rows.iter().enumerate() {
-        if is_group_header(r, w) {
+        // (DESK's header heads the first group: [`desk`].)
+        if is_group_header(r, w) || is_desk_header(r) {
             if seen {
                 v.push(y);
             }
@@ -4381,7 +4400,15 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     }
     let w = cx.w;
     // (Active scope: the dormant spaces are `quiet`, one line at the end.)
-    let (groups, quiet) = scope_groups(view, cx);
+    let bs = bands(view, View::Spaces, cx.rules());
+    let groups: Vec<&Space> = crate::bands::space_bands(&bs).into_iter().map(|b| b.space).collect();
+    let quiet = crate::bands::quiet_spaces(&bs);
+    // DESK ([`desk`]): the first group under the header, in every scope;
+    // its rows fold first (`dk`: how many of its foldable ones stay rows).
+    let dcards: Vec<crate::bands::Card> = crate::bands::cards_of(&bs, crate::bands::Kind::Desk).into_iter().copied().collect();
+    let dranks = desk::rank(&dcards, cx);
+    let (dall, dleast) = (dranks.len(), desk::least(&dranks));
+    let desked = !dcards.is_empty();
     let space = view.scope.session.is_some();
     let header = agents_header(view, w);
     let pins = !view.pinned.is_empty();
@@ -4403,25 +4430,33 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     // `gs`: the groups listed (`collapsed` says which of them are), `gone`
     // how many bare spaces' headers the end counts.
     // (`kf`: how the open families are drawn at this rung, [`KidForm`].)
-    let build = |gs: &[&Space], two: &[Key], fold: bool, collapsed: &[bool], spaced: bool, gone: usize, kf: KidForm| {
+    let build = |gs: &[&Space], two: &[Key], fold: bool, collapsed: &[bool], spaced: bool, gone: usize, kf: KidForm, dk: usize| {
         let cx = Cx { kids: kf, ..cx };
         let mut rows = pin_block(view, cx, two);
         if spaced && pins {
             rows.push(Row::blank(w));
         }
         rows.push(header.clone());
+        rows.extend(desk::block(view, cx, &dcards, dk));
         if none(gs) {
             if space {
+                if spaced && desked {
+                    rows.push(Row::blank(w));
+                }
                 rows.extend(gs.iter().map(|g| group_header(g, cx, false)));
             }
-            rows.push(dim_line(w, empty));
+            // (All scope: under DESK's rows the words would say nothing.)
+            if space || !desked {
+                rows.push(dim_line(w, empty));
+            }
             if !quiet.is_empty() {
                 rows.push(quiet_row(w, &quiet));
             }
             return rows;
         }
         for (k, (sp, &c)) in gs.iter().zip(collapsed).enumerate() {
-            if spaced && k > 0 {
+            // (DESK is the first group: a gap under it too.)
+            if spaced && (k > 0 || desked) {
                 rows.push(Row::blank(w));
             }
             rows.push(group_header(sp, cx, c));
@@ -4443,7 +4478,7 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     // The header and the words, nothing to fold. (Cut short: the last
     // step, so a frame's full-detail search never takes it for a fit.)
     let words = |gs: &[&Space]| {
-        let mut rows = build(gs, &[], false, &open(gs), false, 0, KidForm::Fold);
+        let mut rows = build(gs, &[], false, &open(gs), false, 0, KidForm::Fold, dall);
         let step = if rows.len() > budget { 5 } else { 0 };
         rows.truncate(budget);
         // (The quiet line cut off: its agents on the last row that is left.)
@@ -4455,7 +4490,8 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
         }
         (rows, step)
     };
-    if bare && !pins {
+    // (Words alone only with nothing to fold: no pin, no desk tab.)
+    if bare && !pins && !desked {
         return words(&groups);
     }
     let all: Vec<Key> = view.pinned.iter().map(key).chain(groups.iter().flat_map(|g| g.agents.iter().map(key))).collect();
@@ -4467,7 +4503,7 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     if heads {
         // Full detail: the gaps between spaces go first.
         for sp in [spaced, false] {
-            let rows = build(&groups, &all, false, &open(&groups), sp, 0, KidForm::Rows);
+            let rows = build(&groups, &all, false, &open(&groups), sp, 0, KidForm::Rows, dall);
             if rows.len() <= budget {
                 return (rows, 0);
             }
@@ -4476,7 +4512,7 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
         // on one line (one alone saves nothing)...
         for k in 2..=drop.len() {
             let gs = kept(k);
-            let rows = build(&gs, &all, false, &open(&gs), false, k, KidForm::Rows);
+            let rows = build(&gs, &all, false, &open(&gs), false, k, KidForm::Rows, dall);
             if rows.len() <= budget {
                 return (rows, 0);
             }
@@ -4486,16 +4522,28 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     // view without a space).
     let groups = kept(drop.len());
     let bare = none(&groups);
-    if bare && !pins {
+    if bare && !pins && !desked {
         return words(&groups);
     }
     if !drop.is_empty() || !heads {
-        let rows = build(&groups, &all, false, &open(&groups), false, 0, KidForm::Rows);
+        let rows = build(&groups, &all, false, &open(&groups), false, 0, KidForm::Rows, dall);
         if rows.len() <= budget {
             return (rows, 0);
         }
     }
-    let build = |two: &[Key], fold: bool, collapsed: &[bool], spaced: bool, kf: KidForm| build(&groups, two, fold, collapsed, spaced, 0, kf);
+    // DESK folds FIRST (step 1, before any agent loses a line or an idle
+    // one folds): its least worth a row into its one line, as many as it
+    // takes ([`desk`]). Every later rung keeps it folded.
+    for n in (dleast..dall.saturating_sub(1)).rev() {
+        let rows = build(&groups, &all, false, &open(&groups), false, 0, KidForm::Rows, n);
+        if rows.len() <= budget {
+            return (rows, 1);
+        }
+    }
+    let build = |two: &[Key], fold: bool, collapsed: &[bool], spaced: bool, kf: KidForm| build(&groups, two, fold, collapsed, spaced, 0, kf, dleast);
+    // (DESK's rows, folded, under the AGENTS header at every later step.)
+    let dlen = desk::block(view, cx, &dcards, dleast).len();
+    let dagents: Vec<&Agent> = dcards.iter().map(|c| c.agent).collect();
     let mut collapsed = open(&groups);
     // Every agent row the same height: all two lines (idle folded), else all
     // one. An open family keeps its rows, then its strip (before the cards
@@ -4515,7 +4563,7 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     // (What a cut counts: the listed spaces, then the quiet ones.)
     let counted: Vec<&Space> = groups.iter().chain(&quiet).copied().collect();
     if bare {
-        return pins_cut(view, cx, &counted, &header, budget);
+        return pins_cut(view, cx, &counted, &dagents, &header, budget);
     }
     // Collapse whole spaces: fewest attention agents first, then the client's
     // space last, then fewest in flight, then fewest windows back from a
@@ -4536,7 +4584,7 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
             continue;
         }
         let spare = budget - base.len();
-        let at = lead + 1 + (0..i)
+        let at = lead + 1 + dlen + (0..i)
             .map(|j| 1 + if collapsed[j] { 0 } else { group_rows(groups[j], cx, &[], true).len() })
             .sum::<usize>();
         if spare < 2 {
@@ -4566,12 +4614,14 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     }
     // More spaces than rows: the first ones as headers, the rest counted
     // (active scope's quiet spaces with them, their line cut).
-    if budget < lead + 2 {
-        return pins_cut(view, cx, &counted, &header, budget);
+    // (DESK's folded rows stay while they leave that line a row; else it is
+    // counted with the rest.)
+    if budget < lead + dlen + 2 {
+        return pins_cut(view, cx, &counted, &dagents, &header, budget);
     }
-    let keep = (budget - lead - 2).min(groups.len());
+    let keep = (budget - lead - dlen - 2).min(groups.len());
     let mut rows = build(&[], true, &collapsed, false, KidForm::Fold);
-    rows.truncate(lead + 1 + keep);
+    rows.truncate(lead + 1 + dlen + keep);
     let rest: Vec<&Agent> = counted[keep..].iter().flat_map(|g| g.agents.iter()).collect();
     rows.push(more_row(w, &rest, counted.len() - keep));
     (rows, 5)
@@ -4581,13 +4631,14 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
 /// line for the rest (step 5): the PINNED header and the first pins, then
 /// one `… N more` line for every agent not shown (or the AGENTS header, when
 /// every pin is shown and nothing else is listed). One row: that line alone.
-/// Without pins it is the old last resort, unchanged.
-fn pins_cut(view: &ViewModel, cx: Cx, groups: &[&Space], header: &Row, budget: usize) -> (Vec<Row>, u8) {
+/// Without pins it is the old last resort, unchanged. The DESK's rows
+/// (`desk`, its cards' agents) are counted with the spaces' agents.
+fn pins_cut(view: &ViewModel, cx: Cx, groups: &[&Space], desk: &[&Agent], header: &Row, budget: usize) -> (Vec<Row>, u8) {
     let w = cx.w;
-    let in_groups = || groups.iter().flat_map(|g| g.agents.iter());
+    let in_groups = || desk.iter().copied().chain(groups.iter().flat_map(|g| g.agents.iter()));
     if budget == 1 {
         let all: Vec<&Agent> = view.pinned.iter().chain(in_groups()).collect();
-        let spaces = if view.pinned.is_empty() { groups.len() } else { 0 };
+        let spaces = if view.pinned.is_empty() && desk.is_empty() { groups.len() } else { 0 };
         return (vec![more_row(w, &all, spaces)], 5);
     }
     let block = pin_block(view, cx, &[]);
@@ -4792,13 +4843,25 @@ fn needs_block(view: &ViewModel, cx: Cx, lines: u8) -> Vec<Row> {
         let mut card = need_rows(n, cx, lines, tint, space_ink(view, &n.agent));
         // In the inbox NEEDS YOU is an asking agent's PLACE (its own entry,
         // not a kid's ask it stands in for, and not a pin's): the card
-        // stands for it ([`inbox`]).
-        if view.view == View::Inbox && n.via.is_none() && !view.pinned.iter().any(|p| p.window_id == n.agent.window_id) {
+        // stands for it ([`inbox`]). So it is an asking desk tab's, in
+        // either view ([`need_is_place`]).
+        if need_is_place(view, n) {
             card[0] = std::mem::take(&mut card[0]).covering([&n.agent]);
         }
         rows.extend(card);
     }
     rows
+}
+
+/// NEEDS YOU is `n`'s PLACE, its card standing for it (no other row
+/// does): its own entry (not a kid's ask it stands in for), not a pin's,
+/// and in the inbox ([`View::Inbox`]) or a DESK TAB's ([`ViewModel::desk`],
+/// either view: [`crate::bands`]' duplication rule).
+fn need_is_place(view: &ViewModel, n: &Need) -> bool {
+    let id = n.agent.window_id.as_str();
+    n.via.is_none()
+        && !view.pinned.iter().any(|p| p.window_id == id)
+        && (view.view == View::Inbox || view.desk.iter().any(|d| d.window_id == id))
 }
 
 /// NEEDS YOU in at most `room` rows: 1-line cards, the rest counted.
@@ -5274,6 +5337,16 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
     } else {
         view
     };
+    // Then the DESK TABS move out of main into DESK ([`desk`]), as the pins
+    // do, and not while the selection reads in tab order. (No desk tab:
+    // nothing moves, the frame is exactly what it was.)
+    let desked;
+    let view = if view.desk.is_empty() && !selecting && view.has_desk() {
+        desked = view.desk_split();
+        &desked
+    } else {
+        view
+    };
     let keep = sections(view, &mut frame, opts, cx).min(frame.rows.len());
     // The toasts float over whatever is there: nothing beneath moves, and
     // the rows they hide still stand for their agents (back when they go).
@@ -5324,7 +5397,10 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
         if view.view == View::Inbox {
             rows.push(inbox::all_row(view, cx));
         } else {
-            let all: Vec<&Agent> = view.pinned.iter().chain(groups(view).into_iter().flat_map(|s| s.agents.iter())).collect();
+            // (The desk tabs too, an asking one included: no NEEDS YOU row
+            // stands for it here.)
+            let all: Vec<&Agent> =
+                view.pinned.iter().chain(&view.desk).chain(groups(view).into_iter().flat_map(|s| s.agents.iter())).collect();
             rows.push(if all.is_empty() { Row::blank(w) } else { more_row(w, &all, 0) });
         }
         rows.push(parked_header(view, w, opts.msg.as_deref()));
@@ -5397,9 +5473,10 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
             let room = n1.min(avail.saturating_sub(lines).max(floor)).min(avail - 1);
             let needs = needs_cut(view, cx, room);
             let mut agents = body(avail - needs.len(), false, false);
-            if inboxed && needs.is_empty() {
-                // (No row for NEEDS YOU: the inbox's last line counts the
-                // asking agents too, NEEDS YOU being their only place.)
+            if needs.is_empty() && view.needs.iter().any(|n| need_is_place(view, n)) {
+                // (No row for NEEDS YOU: the body's last line counts the
+                // asking agents NEEDS YOU is the only place of too: every
+                // one in the inbox, a desk tab's in either view.)
                 inbox::absorb(view, cx, &mut agents.0);
             }
             (STEPS.len() as u8, false, needs, agents)
@@ -5597,6 +5674,7 @@ pub fn to_ansi(buf: &Buffer) -> String {
 }
 
 mod compact;
+mod desk;
 mod inbox;
 
 #[cfg(test)]

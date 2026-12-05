@@ -11,7 +11,7 @@ use crate::sidebar::layout::Mode;
 use std::collections::BTreeMap;
 
 /// A report `ago` seconds old (progress.rs's).
-fn report(pct: u8, ago: i64) -> String {
+pub(super) fn report(pct: u8, ago: i64) -> String {
     format!("{pct} {} 0 - running tests", NOW - ago)
 }
 
@@ -24,7 +24,7 @@ fn report(pct: u8, ago: i64) -> String {
 /// - school (⌘3, pink): home @20; @21 idle 26h; @22 idle 1h.
 ///
 /// So: 3 working, 5 open across 3 spaces, 2 shells, 1 asking, 1 pinned.
-fn inbox_rows() -> Vec<String> {
+pub(super) fn inbox_rows() -> Vec<String> {
     let main = [("space_index", "1"), ("space_color", "#b4befe")];
     let tmux = [("space_index", "2"), ("space_color", "#94e2d5")];
     let school = [("space_index", "3"), ("space_color", "#f5c2e7")];
@@ -76,7 +76,7 @@ fn built(scope: &str, opt: &str) -> ViewModel {
 /// `rows` as the sidebar builds them (letters, pin keys), the client on
 /// `here` (window id, session), `@strip_scope` `scope`, `@sidebar_view`
 /// `opt`.
-fn built_of(mut rows: Vec<String>, here: (&str, &str), scope: &str, opt: &str) -> ViewModel {
+pub(super) fn built_of(mut rows: Vec<String>, here: (&str, &str), scope: &str, opt: &str) -> ViewModel {
     let mut client = vec![String::new(), "client".into(), CLIENT.into(), here.0.into(), here.1.into(), "on".into(), scope.into(), String::new(), String::new()];
     client.extend((0..crate::tmux::STATUS_FORMATS.len()).map(|i| if i == 40 { opt.to_string() } else { String::new() }));
     rows.push(client.join("\x1f"));
@@ -102,13 +102,13 @@ fn inbox() -> ViewModel {
     built("all", "inbox")
 }
 
-fn mode(m: Mode) -> Opts {
+pub(super) fn mode(m: Mode) -> Opts {
     Opts { mode: m, ..Opts::default() }
 }
 
 /// The window ids the inbox must show: every pin, every agent of every
 /// space (an asking one through its NEEDS YOU card), every shell.
-fn want(v: &ViewModel) -> BTreeMap<String, usize> {
+pub(super) fn want(v: &ViewModel) -> BTreeMap<String, usize> {
     let mut w: BTreeMap<String, usize> = v.pinned.iter().map(|a| (a.window_id.clone(), 1)).collect();
     for sp in bands::all_groups(v) {
         for a in sp.agents.iter().chain(bands::shells_of(sp, v.shells)) {
@@ -119,7 +119,7 @@ fn want(v: &ViewModel) -> BTreeMap<String, usize> {
 }
 
 /// How many rows stand for each window.
-fn got(f: &Frame) -> BTreeMap<String, usize> {
+pub(super) fn got(f: &Frame) -> BTreeMap<String, usize> {
     let mut g: BTreeMap<String, usize> = BTreeMap::new();
     for c in f.rows.iter().flat_map(|r| r.covers.iter()) {
         *g.entry(c.1.clone()).or_default() += 1;
@@ -128,7 +128,7 @@ fn got(f: &Frame) -> BTreeMap<String, usize> {
 }
 
 /// Exactly `h` rows of exactly `w` cells.
-fn fits(f: &Frame, w: u16, h: u16, ctx: &str) {
+pub(super) fn fits(f: &Frame, w: u16, h: u16, ctx: &str) {
     assert_eq!(f.rows.len(), usize::from(h), "{ctx}: {:#?}", texts(f));
     for r in &f.rows {
         assert_eq!(dwidth(&r.text()), usize::from(w), "{ctx}: {:#?}", texts(f));
@@ -136,7 +136,7 @@ fn fits(f: &Frame, w: u16, h: u16, ctx: &str) {
 }
 
 /// The first row standing for `win`.
-fn row_of<'f>(f: &'f Frame, win: &str) -> (usize, &'f Row) {
+pub(super) fn row_of<'f>(f: &'f Frame, win: &str) -> (usize, &'f Row) {
     f.rows.iter().enumerate().find(|(_, r)| r.covers.iter().any(|c| c.1 == win)).unwrap_or_else(|| panic!("{win} not in {:#?}", texts(f)))
 }
 
@@ -572,7 +572,7 @@ fn frames_for_review() {
 }
 
 /// One agent row (claude) `ago` seconds into state `st`.
-fn ag(sess: &str, i: u32, id: &str, st: &str, title: &str, ago: i64, more: &[(&str, &str)]) -> String {
+pub(super) fn ag(sess: &str, i: u32, id: &str, st: &str, title: &str, ago: i64, more: &[(&str, &str)]) -> String {
     let since = format!("{} {st}", NOW - ago);
     let mut set: Vec<(&str, &str)> = vec![("state", st), ("summary", title), ("since", &since), ("kind", "claude")];
     set.extend_from_slice(more);

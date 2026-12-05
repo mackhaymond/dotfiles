@@ -16,6 +16,10 @@
 //!     q  class planning
 //!     [C] > the plan       main · 1.9d
 //!
+//!  DESK              ⌥W / new  2         desk tabs ([`desk`]): not work out,
+//!  ▎  g  scooter under $800  ⠋  40%     so outside WORKING and OPEN and
+//!     h  in-unit laundry         12m     their counts; one row each, no tag
+//!
 //!  WORKING         next d 80% · ?1        turns in progress, oldest turn first
 //!  ▎  d  Agent collaboration ⠹  80%     (rows never jump); the header's next
 //!  ▎  [C] › Edit layout.rs  tmux · 3m    back (highest fresh %) and how many
@@ -35,7 +39,9 @@
 //! the gaps, the dock's reserve, NEEDS YOU's second lines; then the body):
 //!
 //! 0. every card at full detail (a gap between the bands while rows allow);
-//! 1. OPEN folds from its oldest row up into one `+N more · k Name, …` line
+//! 1. DESK folds first, its idle tabs oldest first then its working ones,
+//!    into one `+N more · g Name, …` line (never the client's own); then
+//!    OPEN folds from its oldest row up into one `+N more · k Name, …` line
 //!    (each letter in its space's colour, a click on a name goes to it),
 //!    down to that line and the cards that never fold (as in every other
 //!    fold: the client's own, one just answered, freshly done or back from
@@ -48,18 +54,18 @@
 //! 5. PINNED itself is cut (the frame is shorter than its pins on one line).
 //!
 //! Every row records what it stands for ([`Row::covers`]): an asking agent's
-//! NEEDS YOU card (its place here), a pin's, a working or open card's, a
+//! NEEDS YOU card (its place here), a pin's, a desk row's, a working or open card's, a
 //! fold, a shell row, a ` … N more` line; so a test proves each agent and
 //! shell is on screen exactly once.
 //!
 //! COST: [`Body`] draws each card once per form a rung asks for (two lines
-//! or one, the kid form; OPEN's rows once per zebra parity) for the whole
+//! or one, the kid form; OPEN's and DESK's rows once per zebra parity) for the whole
 //! frame, adds the rungs' heights up from those, and draws only the rung it
 //! picks, so a frame costs a few draws per card however many times the
 //! frame's steps ask (tests count them: `DRAWS`).
 
 use super::{
-    age_of, agent_rows, agent_rows_with, back_age, bold, dim_line, expanded, fold_indent, fold_line, inner, key, name_ink, pin_block,
+    desk, age_of, agent_rows, agent_rows_with, back_age, bold, dim_line, expanded, fold_indent, fold_line, inner, key, name_ink, pin_block,
     section_header, seg, shade, shell_row_with, shells_line_by, short_title, space_ink, state_word, width, Cx, Key, KidForm, Row, Seg,
     Target, BACK_WORD, CREATING, DOING_MIN, LABEL, PCT_HUE, TAG_W, VIEW_KEY,
 };
@@ -75,6 +81,8 @@ use crate::view::{Agent, ViewModel};
 /// The inbox's state bands as this frame lays them out ([`bands`]): PINNED
 /// is [`ViewModel::pinned`] itself, NEEDS YOU the view's list.
 struct Parts<'a> {
+    /// DESK ([`desk`]): the desk tabs, outside WORKING and OPEN.
+    desk: Vec<Card<'a>>,
     working: Vec<Card<'a>>,
     open: Vec<Card<'a>>,
     shells: Vec<Card<'a>>,
@@ -83,12 +91,15 @@ struct Parts<'a> {
 fn parts<'a>(view: &'a ViewModel, cx: Cx) -> Parts<'a> {
     let bs = bands(view, View::Inbox, cx.rules());
     let take = |k: BandKind| cards_of(&bs, k).into_iter().copied().collect::<Vec<Card<'a>>>();
-    Parts { working: take(BandKind::Working), open: take(BandKind::Open), shells: take(BandKind::Shells) }
+    Parts { desk: take(BandKind::Desk), working: take(BandKind::Working), open: take(BandKind::Open), shells: take(BandKind::Shells) }
 }
 
 /// One rung of the body's ladder (module doc).
 #[derive(Debug, Clone, Copy)]
 struct Rung {
+    /// How many of DESK's FOLDABLE cards ([`desk::rank`]) stay rows, the
+    /// most worth a row first; the rest go into its one folded line.
+    desk: usize,
     /// PINNED's and WORKING's cards on two lines.
     two: bool,
     /// How many of OPEN's FOLDABLE cards ([`Body::folds`]) stay rows, the
@@ -134,6 +145,10 @@ pub(super) struct Body<'a> {
     folds: Vec<usize>,
     /// Some pin or working card's family is open.
     fam: bool,
+    /// DESK's foldable cards, most worth a row first ([`desk::rank`]).
+    drank: Vec<usize>,
+    /// DESK's rows per card, by zebra parity (drawn when first asked).
+    desk_rows: RefCell<Vec<[Option<Rc<Vec<Row>>>; 2]>>,
     /// ` INBOX` and its `⌥V by space` hint ([`inbox_header`]).
     head: Row,
     header: Option<Row>,
@@ -161,7 +176,56 @@ impl<'a> Body<'a> {
         drew(p.shells.len() * 2);
         let open_rows = RefCell::new(vec![[None, None]; p.open.len()]);
         let head = inbox_header(cx.w);
-        Body { view, cx, p, keys, folds, fam, head, header, open_rows, shell_rows, shells_line, pins: RefCell::default(), working: RefCell::default() }
+        let drank = desk::rank(&p.desk, cx);
+        let desk_rows = RefCell::new(vec![[None, None]; p.desk.len()]);
+        Body {
+            view, cx, p, keys, folds, fam, drank, desk_rows, head, header, open_rows, shell_rows, shells_line,
+            pins: RefCell::default(), working: RefCell::default(),
+        }
+    }
+
+    /// DESK card `i`'s row drawn `k`th in its block (the zebra's parity).
+    fn desk_row(&self, i: usize, k: usize) -> Rc<Vec<Row>> {
+        let par = k % 2;
+        if let Some(r) = &self.desk_rows.borrow()[i][par] {
+            return r.clone();
+        }
+        let r = Rc::new(desk::row(self.view, self.cx, self.p.desk[i].agent, par));
+        drew(1);
+        self.desk_rows.borrow_mut()[i][par] = Some(r.clone());
+        r
+    }
+
+    /// DESK's block at rung `r`: its header, its rows, its fold line
+    /// ([`desk::block`]'s, from the cached rows). Empty without a desk tab.
+    fn desk(&self, r: Rung) -> Vec<Row> {
+        let p = &self.p;
+        if p.desk.is_empty() {
+            return Vec::new();
+        }
+        let gone = desk::folded(&self.drank, r.desk);
+        let mut rows = vec![desk::header(self.cx.w, p.desk.len())];
+        let mut k = 0;
+        for i in (0..p.desk.len()).filter(|i| !gone.contains(i)) {
+            rows.extend(self.desk_row(i, k).iter().cloned());
+            k += 1;
+        }
+        if !gone.is_empty() {
+            let agents: Vec<&Agent> = (0..p.desk.len()).filter(|i| gone.contains(i)).map(|i| p.desk[i].agent).collect();
+            rows.push(desk::fold(self.view, self.cx, &agents, k));
+        }
+        rows
+    }
+
+    /// DESK's height at rung `r` (what [`Body::desk`] would draw).
+    fn desk_height(&self, r: Rung) -> usize {
+        let p = &self.p;
+        if p.desk.is_empty() {
+            return 0;
+        }
+        let gone = desk::folded(&self.drank, r.desk);
+        let rows: usize = (0..p.desk.len()).filter(|i| !gone.contains(i)).map(|i| self.desk_row(i, 0).len()).sum();
+        1 + rows + usize::from(!gone.is_empty())
     }
 
     /// PINNED's block at (two lines, kid form).
@@ -222,8 +286,14 @@ impl<'a> Body<'a> {
     /// The rungs, roomiest first, with their steps (module doc).
     fn rungs(&self) -> Vec<(u8, Rung)> {
         let nf = self.folds.len();
-        let base = Rung { two: true, open: nf, shells_fold: false, kids: KidForm::Rows, cut: None };
+        let nd = self.drank.len();
+        let base = Rung { desk: nd, two: true, open: nf, shells_fold: false, kids: KidForm::Rows, cut: None };
         let mut rungs: Vec<(u8, Rung)> = vec![(0, base)];
+        // DESK folds FIRST, its least worth a row first ([`desk`]); every
+        // later rung keeps it folded.
+        let dleast = desk::least(&self.drank);
+        rungs.extend((dleast..nd.saturating_sub(1)).rev().map(|n| (1, Rung { desk: n, ..base })));
+        let base = Rung { desk: dleast, ..base };
         // OPEN folds from its oldest foldable row up (two or more in the
         // line: one alone saves nothing).
         let least = if nf >= 2 { 0 } else { nf };
@@ -246,7 +316,7 @@ impl<'a> Body<'a> {
     /// from the cached cards.
     fn height(&self, r: Rung, spaced: bool) -> usize {
         let p = &self.p;
-        let mut blocks = vec![self.pins(r.two, r.kids).len()];
+        let mut blocks = vec![self.pins(r.two, r.kids).len(), self.desk_height(r)];
         let mut gone = 0;
         if !p.working.is_empty() {
             let cards = self.working(r.two, r.kids);
@@ -272,8 +342,8 @@ impl<'a> Body<'a> {
             blocks.push(1);
         }
         let shown = blocks.iter().filter(|&&n| n > 0).count();
-        // (The INBOX header heads the first band past PINNED.)
-        let head = usize::from(blocks[1..].iter().any(|&n| n > 0));
+        // (The INBOX header heads the first band past PINNED and DESK.)
+        let head = usize::from(blocks[2..].iter().any(|&n| n > 0));
         blocks.iter().sum::<usize>() + head + if spaced { shown.saturating_sub(1) } else { 0 }
     }
 
@@ -283,7 +353,7 @@ impl<'a> Body<'a> {
         let (view, p) = (self.view, &self.p);
         let cx = Cx { kids: r.kids, ..self.cx };
         let w = cx.w;
-        let mut blocks: Vec<Vec<Row>> = vec![self.pins(r.two, r.kids).to_vec()];
+        let mut blocks: Vec<Vec<Row>> = vec![self.pins(r.two, r.kids).to_vec(), self.desk(r)];
         let mut gone: Vec<&Agent> = Vec::new();
         if let Some(h) = &self.header {
             let cards = self.working(r.two, r.kids);
@@ -323,7 +393,7 @@ impl<'a> Body<'a> {
         if blocks.iter().all(Vec::is_empty) && view.needs.is_empty() {
             blocks.push(vec![dim_line(w, "   no agents running")]);
         }
-        if let Some(b) = blocks.iter_mut().skip(1).find(|b| !b.is_empty()) {
+        if let Some(b) = blocks.iter_mut().skip(2).find(|b| !b.is_empty()) {
             b.insert(0, self.head.clone());
         }
         let mut out: Vec<Row> = Vec::new();
@@ -350,7 +420,7 @@ impl<'a> Body<'a> {
         // for everything else.
         let (view, p, w) = (self.view, &self.p, self.cx.w);
         let block = self.pins(false, KidForm::Fold);
-        let others = || p.working.iter().chain(&p.open).chain(&p.shells).map(|c| c.agent);
+        let others = || p.desk.iter().chain(&p.working).chain(&p.open).chain(&p.shells).map(|c| c.agent);
         if budget == 1 || block.is_empty() {
             let all: Vec<&Agent> = view.pinned.iter().chain(others()).collect();
             return (if all.is_empty() { Vec::new() } else { vec![more_line(w, &all, "more")] }, 5);
@@ -368,7 +438,8 @@ impl<'a> Body<'a> {
     /// and an open family on its strip: what the frame leaves the body
     /// before NEEDS YOU gets the rest ([`super::agents_one_line`]'s twin).
     pub(super) fn one_line(&self) -> usize {
-        let r = Rung { two: false, open: self.folds.len(), shells_fold: false, kids: KidForm::Strip, cut: None };
+        // (DESK folded: it gives way before NEEDS YOU's rows do.)
+        let r = Rung { desk: desk::least(&self.drank), two: false, open: self.folds.len(), shells_fold: false, kids: KidForm::Strip, cut: None };
         self.height(r, false)
     }
 }
@@ -381,7 +452,7 @@ pub(super) fn all_row(view: &ViewModel, cx: Cx) -> Row {
     let pinned = |a: &Agent| view.pinned.iter().any(|x| x.window_id == a.window_id);
     let mut all: Vec<&Agent> = view.pinned.iter().collect();
     all.extend(view.needs.iter().filter(|n| n.via.is_none() && !pinned(&n.agent)).map(|n| &n.agent));
-    all.extend(p.working.iter().chain(&p.open).chain(&p.shells).map(|c| c.agent));
+    all.extend(p.desk.iter().chain(&p.working).chain(&p.open).chain(&p.shells).map(|c| c.agent));
     if all.is_empty() {
         Row::blank(cx.w)
     } else {
@@ -401,7 +472,7 @@ pub(super) fn absorb(view: &ViewModel, cx: Cx, rows: &mut Vec<Row>) {
     let missing: Vec<(String, String)> = view
         .needs
         .iter()
-        .filter(|n| n.via.is_none() && !view.pinned.iter().any(|p| p.window_id == n.agent.window_id) && !covered(&n.agent))
+        .filter(|n| super::need_is_place(view, n) && !covered(&n.agent))
         .map(|n| pair(&n.agent))
         .collect();
     if missing.is_empty() {
@@ -425,7 +496,7 @@ pub(super) fn absorb(view: &ViewModel, cx: Cx, rows: &mut Vec<Row>) {
 /// Every window folded under another as its kid (any depth).
 fn kid_ids(view: &ViewModel) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    let mut stack: Vec<&Agent> = view.spaces.iter().flat_map(|s| s.agents.iter()).chain(&view.pinned).collect();
+    let mut stack: Vec<&Agent> = view.spaces.iter().flat_map(|s| s.agents.iter()).chain(&view.pinned).chain(&view.desk).collect();
     while let Some(a) = stack.pop() {
         for k in &a.nested {
             out.insert(k.window_id.clone());
@@ -538,7 +609,7 @@ fn open_row(view: &ViewModel, cx: Cx, c: &Card, k: usize) -> Vec<Row> {
     let a = &quiet;
     let cx = Cx { kids: KidForm::Fold, ..cx };
     let ink = space_ink(view, a);
-    let draw = |side: Option<Vec<Seg>>| agent_rows_with(a, cx, false, k, ink, None, side);
+    let draw = |side: Option<Vec<Seg>>| agent_rows_with(a, cx, false, k, ink, None, side, false);
     let full = short_title(a);
     let word = state_word(a, cx);
     let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);

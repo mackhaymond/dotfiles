@@ -67,7 +67,8 @@ fn prepared(s: &Snapshot) -> ViewModel {
     }
     v.needs.iter_mut().for_each(|n| letter(&mut n.agent));
     let v = if v.has_kids() { v.kids_split() } else { v };
-    if v.agents().any(|a| a.is_pinned()) { v.pins_split() } else { v }
+    let v = if v.agents().any(|a| a.is_pinned()) { v.pins_split() } else { v };
+    if v.has_desk() { v.desk_split() } else { v }
 }
 
 fn ids(cards: &[&Card]) -> Vec<String> {
@@ -109,7 +110,7 @@ fn spaces_view_is_todays_sections() {
         let bs = bands(&v, View::Spaces, BandOpts::of(&v));
         accounting(&v, View::Spaces, &bs).unwrap_or_else(|e| panic!("{scope}: {e}"));
         let ks = kinds(&bs);
-        assert_eq!(ks[..2], [Kind::NeedsYou, Kind::Pins], "{scope}");
+        assert_eq!(ks[..3], [Kind::NeedsYou, Kind::Pins, Kind::Desk], "{scope}");
         assert_eq!(ks[ks.len() - 2..], [Kind::Quiet, Kind::Dock], "{scope}");
         assert!(matches!(bs[0], Band::NeedsYou(n) if std::ptr::eq(n, v.needs.as_slice())), "{scope}");
         assert_eq!(ids(&cards_of(&bs, Kind::Pins)), ["@9", "@5"], "{scope}: pin order (@agent_pinned)");
@@ -164,7 +165,8 @@ fn inbox_places_every_agent_by_state() {
         let v = prepared(&s);
         let bs = bands(&v, View::Inbox, BandOpts::of(&v));
         accounting(&v, View::Inbox, &bs).unwrap_or_else(|e| panic!("{scope}: {e}"));
-        assert_eq!(kinds(&bs), [Kind::Pins, Kind::NeedsYou, Kind::Working, Kind::Open, Kind::Shells, Kind::Dock], "{scope}");
+        assert_eq!(kinds(&bs), [Kind::Pins, Kind::NeedsYou, Kind::Desk, Kind::Working, Kind::Open, Kind::Shells, Kind::Dock], "{scope}");
+        assert!(cards_of(&bs, Kind::Desk).is_empty(), "{scope}: no desk tab here");
         assert!(matches!(bs[1], Band::NeedsYou(n) if std::ptr::eq(n, v.needs.as_slice())));
         assert_eq!(ids(&cards_of(&bs, Kind::Pins)), ["@9", "@5"]);
         // @6's turn began 900 s ago, @7's (no turn start) at its state stamp

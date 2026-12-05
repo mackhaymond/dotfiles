@@ -615,6 +615,26 @@ impl Agent {
         self.pinned.is_some() && !self.state.is_empty() && !self.home && self.child_of.is_none()
     }
 
+    /// A DESK TAB: an agent (a state) in space [`DESK_SPACE`] whose pane
+    /// folder is `~/desk` or under it ([`in_desk`], [`desk_root`]: the
+    /// test desk-new.sh, agent-birth.conf and agent-tab-indicator.sh's
+    /// `is_desk_cwd` make), and not pinned (PINNED wins: a kept one is a
+    /// pin). Never a space's home, a child (it folds under its parent) or a
+    /// pending space's claude. Derived, never stored, so restore, park and
+    /// refresh keep it one. The sidebar lists desk tabs in their own DESK
+    /// band ([`ViewModel::desk_split`], [`crate::bands`]); whatever else
+    /// should treat them apart (an idle timer that closes them, say) asks
+    /// this.
+    pub fn is_desk(&self) -> bool {
+        !self.state.is_empty()
+            && !self.home
+            && self.child_of.is_none()
+            && self.pending.is_none()
+            && self.session == DESK_SPACE
+            && !self.is_pinned()
+            && desk_root().is_some_and(|r| in_desk(&self.path, r))
+    }
+
     /// The stale-agent sweep ([`Stale`]) for this agent at `now`, with the
     /// threshold `after` (seconds; [`stale_after`], 0 = off). Only an agent
     /// sitting idle or done (never working, asking, failed or paused, never
@@ -1139,6 +1159,30 @@ fn counts_json(c: &Counts) -> Value {
     Value::Obj(Cat::ALL.iter().map(|&k| (k.name().to_string(), Value::from(c.get(k)))).collect())
 }
 
+/// The space desk tabs live in (desk-new.sh's `DESK_SPACE`): [`Agent::is_desk`].
+pub const DESK_SPACE: &str = "main";
+
+/// `$HOME/desk`, the folder a desk tab's pane sits in or under (desk-new.sh's
+/// `DESK_DIR`); None without a usable `$HOME`. Read once per process.
+pub fn desk_root() -> Option<&'static str> {
+    static ROOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let home = std::env::var("HOME").ok()?;
+        let home = home.trim_end_matches('/');
+        (!home.is_empty()).then(|| format!("{home}/desk"))
+    })
+    .as_deref()
+}
+
+/// `path` is `root` or a folder under it, compared as text (tmux's
+/// `pane_current_path`, as agent-tab-indicator.sh's `is_desk_cwd` does: no
+/// symlink is resolved); a trailing `/` aside. `~/desktop` is not under
+/// `~/desk`.
+pub fn in_desk(path: &str, root: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    !root.is_empty() && (p == root || p.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
+}
+
 /// `~` for a $HOME prefix.
 pub fn tilde(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1194,6 +1238,10 @@ pub struct ViewModel {
     /// The PINNED agents once [`pins_split`](Self::pins_split) moved them
     /// out of their spaces (in pin order); empty in a view built as is.
     pub pinned: Vec<Agent>,
+    /// The DESK TABS ([`Agent::is_desk`]) once [`desk_split`](Self::desk_split)
+    /// moved them out of their space (window order); empty in a view built
+    /// as is.
+    pub desk: Vec<Agent>,
     /// THE kids' verdict this view was built on ([`kid_roots`]): each
     /// delegated child's (an external subagent's) window id → the root it folds under.
     pub kids: HashMap<String, String>,
@@ -1586,6 +1634,7 @@ impl ViewModel {
             shells: spaces_on,
             view: cl.or(snap.clients.first()).map_or_else(crate::bands::View::default, |c| crate::bands::View::of(&c.status.sidebar_view)),
             pinned: Vec::new(),
+            desk: Vec::new(),
             kids,
         }
     }
@@ -1625,6 +1674,33 @@ impl ViewModel {
         v
     }
 
+    /// Some agent of the view's spaces is a desk tab ([`Agent::is_desk`]).
+    pub fn has_desk(&self) -> bool {
+        self.agents().any(Agent::is_desk)
+    }
+
+    /// The view the sidebar lays out with the DESK TABS ([`Agent::is_desk`])
+    /// MOVED out of their space into [`desk`](Self::desk), in window order
+    /// (with the kids folded under them: split the kids first, then the pins,
+    /// then this). Their space no longer lists them nor COUNTS them (its
+    /// [`Space::counts`], which its header, the dock and the dormancy rule
+    /// read): desk tabs are not work out. Nothing else moves.
+    pub fn desk_split(&self) -> ViewModel {
+        let mut v = self.clone();
+        let mut desk = Vec::new();
+        for sp in &mut v.spaces {
+            let (d, keep): (Vec<Agent>, Vec<Agent>) = std::mem::take(&mut sp.agents).into_iter().partition(Agent::is_desk);
+            for c in d.iter().filter_map(|a| a.cat) {
+                sp.counts.0[c as usize] = sp.counts.0[c as usize].saturating_sub(1);
+            }
+            sp.agents = keep;
+            desk.extend(d);
+        }
+        desk.sort_by_key(|a| (a.index, id_num(&a.window_id)));
+        v.desk = desk;
+        v
+    }
+
     /// Some agent of the view is a child ([`Agent::child_of`]).
     pub fn has_kids(&self) -> bool {
         self.agents().any(|a| a.child_of.is_some())
@@ -1649,7 +1725,8 @@ impl ViewModel {
         let scope = self.scope.session.as_deref();
         let drawn = |root: &str| {
             scope.is_none_or(|s| {
-                self.agents().chain(&self.pinned).any(|a| a.window_id == root && (a.session == s || a.is_pinned()))
+                // (A desk tab is drawn in every scope, as a pin is.)
+                self.agents().chain(&self.pinned).any(|a| a.window_id == root && (a.session == s || a.is_pinned() || a.is_desk()))
             })
         };
         let mut kids: HashMap<String, Vec<Agent>> = HashMap::new();
@@ -1744,6 +1821,7 @@ impl ViewModel {
         self.pinned
             .iter()
             .chain(self.agents())
+            .chain(&self.desk)
             .flat_map(|a| std::iter::once(a).chain(&a.nested))
             .filter(|a| a.limit.is_some() && seen.insert(a.window_id.as_str()))
             .collect()
