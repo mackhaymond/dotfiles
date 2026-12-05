@@ -1197,9 +1197,86 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
   parent. Short of rows DESK folds FIRST (idle oldest first, then working)
   into one `+N more · g Name, …` line (the client's own never), before
   OPEN or any card loses a line; in compact (` desk` label) and the rail
-  its rows are the first to give way. Nothing closes a desk tab yet:
-  `Agent::is_desk` is where a later expiry timer would ask. Prefix v's
-  selection puts them back in main's group, as it does pins.
+  its rows are the first to give way. Idle ones close themselves (next
+  bullet). Prefix v's selection puts them back in main's group, as it does
+  pins.
+- **Desk tabs close themselves** (`scripts/desk-sweep.sh`, its header has
+  the whole rule; Mack 2026-12-05: "yes idle desk tabs close themselves"):
+  a desk tab idle `@desk_idle_close` seconds (default 7200; `0` = off) is
+  closed into the ⌘Z backlog through `closed-tabs.sh close` (a described
+  entry; ⌘Z brings the conversation back). Desk is the same test as
+  `Agent::is_desk`, done in bash (main, an `@agent_state`, not a home, not
+  pinned, not a child, pane path `~/desk` or under it).
+  - **The sweep's own record**, `~/.local/state/tmux-desk/seen.json`
+    (0600): every desk tab of the last sweep by window id + pane pid, with
+    `first` (the sweep that first saw it), `viewed` (the latest sweep at
+    which an attached client had it on screen) and `touched` (sticky), plus
+    `last_sweep` (that sweep's time). A window missing from the
+    last record, or with another pane pid, is NEW: a ⌘Z reopen, a snooze
+    wake, an unstash, a restore, a `cd ~/desk`. Windows that stopped being
+    desk tabs leave it. **Turning it on**: with no seen.json the first
+    sweep only records (`first` = then for every desk tab) and closes
+    nothing, so nothing closes in the first 2 h after deploy.
+  - **Idle since** = the latest of `@agent_since`, `@agent_seen_at`,
+    `@thread_at`, `@agent_turn_start`, `@agent_turn_end`, `first` and
+    `viewed`. So a tab that just came back waits the full 2 h from when the
+    sweep first saw it, a quiet (agent-origin) finish counts from its turn
+    end, and one on screen at a sweep counts from then.
+  - **Touched** (Mack looked or prompted): `viewed`; an `@agent_seen_at` /
+    `@thread_at` / `@agent_turn_start` after `first`; for a NEW window,
+    such a stamp after the previous sweep's `last_sweep` (a quick tab he
+    opened, asked, read and left between two sweeps), or with no previous
+    sweep time a `@thread_at` / `@agent_turn_start` under 2 h old; or a
+    born marker (desk-new.sh runs `desk-sweep.sh arm --born <window>`, a
+    file `tmux-desk/born/<window>` holding its pane pid, read and removed
+    by the next sweep). Once touched, the record keeps it touched.
+  - **Not looked at since it came back** (never touched: a restore, a wake
+    nobody has looked at): it closes only `@desk_unseen_close` seconds
+    (default 86400) after `first`. So a restart does not sweep away
+    replies nobody has read for a day; after 24 h they go to ⌘Z all the
+    same.
+  - **KEPT, never closed**: any agent-status error; the first sweep; a
+    pins.json that cannot be read (every tab, that sweep); its session id
+    in agent-ui's `pins.json` (a pin not put back yet), or an id its pane's
+    process was started to resume (`--resume X`, `-r X`, `--resume=X`, as
+    pins.rs matches them); no session id (not
+    resumable); split; copy mode; on some client's screen, or list-clients
+    failing (every tab); `@snooze_back`; not `idle` by agent-status's
+    `show` (working, needs you, failed, rate-limited, paused, `done` = a
+    reply not seen yet); a dialog; any open child or busy subagent;
+    `safe_to_close` false; text in the Claude prompt box, or no box found
+    (the `❯` line between `─` rules; dim placeholder text counts as empty:
+    tmux-mcp's draft guard; so a non-Claude agent under `~/desk`, with no
+    such box, is never closed). Nothing at all while a restore is pending
+    (`@space_restore_pending`) or tmux does not answer (every tmux call,
+    and agent-status, has a 20 s timeout: a wedged server ends the sweep,
+    logged `tmux unreachable`, everything kept).
+  - **Closing**: right before each close the row, pins.json, agent-status
+    (with `--deep`: caffeinate), the prompt box and, last of all, the
+    attached clients are read again. At most 3 closes a sweep (the rest a
+    minute later); a lock dir with the sweeper's pid (stale only when that
+    pid is dead; by age, over 15 min, only when the pid file is missing).
+    One line per close in
+    `tmux-desk/sweep.log` and ONE toast per sweep (`closed 2 idle desk tabs
+    · ⌘Z`).
+  - **Timer**: snooze's LaunchAgent. `snooze.sh wake-due` (every 60 s)
+    looks only once the desk is ARMED, i.e. the directory
+    `~/.local/state/tmux-desk` exists (no directory: nothing is started,
+    the tick costs nothing). It is armed by the first desk tab (desk-new.sh
+    runs `desk-sweep.sh arm` at every birth) or one manual
+    `desk-sweep.sh arm`. Armed, it reads `tmux-desk/sweep-next` with
+    builtins and, when it is due, malformed or missing, starts
+    `desk-sweep.sh run` DETACHED (it never holds up a wake). While any desk
+    tab exists the next look is at most 10 min away; with none (or off),
+    an hour.
+  - **Limits**: a look shorter than the gap between sweeps (up to 10 min)
+    is not noticed unless it stamped `@agent_seen_at`; about a second
+    passes between the last check and the kill; a tab parked and unparked
+    within one sweep gap keeps its old clock (same window, same pid: the
+    sweep never saw it leave; it needs a stamp from stash.sh, a later
+    change).
+  - `desk-sweep.sh list` shows every desk tab with `would-close` / `kept`
+    and why; `desk-sweep.sh --dry-run` what a sweep would close.
 - **Pinned agents** (the Codex app's pins; `agent-ui/src/pins.rs`,
   `layout::pin_block`):
   - **What**: the window option `@agent_pinned` = the epoch second it was

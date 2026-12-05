@@ -89,4 +89,16 @@ if ((rc != 0)) || [[ "$wid" != @* ]]; then
 fi
 # A switch that failed after the tab opened: the tab is there, say why.
 [[ -z "$msg" ]] || say "${msg#agent-launch: start: }"
+# The idle-close timer (desk-sweep.sh): look at the desk within 10 minutes,
+# so a desk tab's clock is running from its birth, and mark it born (Mack
+# opened it: the 2 h rule, never the 24 h one for tabs nobody looked at).
+# Quick: one tmux read, two small files. DESK_SWEEP_SH: tests.
+sweep="${DESK_SWEEP_SH:-}"
+if [[ -z "$sweep" ]]; then
+  here="${BASH_SOURCE[0]%/*}"
+  for sweep in "$here/desk-sweep.sh" "$here/executable_desk-sweep.sh" "$HOME/.config/tmux/scripts/desk-sweep.sh"; do
+    [[ -f "$sweep" ]] && break
+  done
+fi
+[[ -f "$sweep" ]] && bash "$sweep" arm --born "$wid" </dev/null >/dev/null 2>&1
 printf '%s\n' "$wid"

@@ -133,13 +133,45 @@ RETRY_SECS=300
 
 # --- the fast path: before anything else, builtins only ---------------------
 if [ "${1:-}" = wake-due ]; then
+    # THE DESK SWEEP rides this tick (desk-sweep.sh's header): its own
+    # sweep-next, read the same way, but only once the desk is ARMED: the
+    # directory tmux-desk exists (`desk-sweep.sh arm` makes it; desk-new.sh
+    # runs that at every birth). No directory: never due, nothing started,
+    # no `date`. In it, due, malformed or MISSING (the first sweep writes
+    # it) → `desk-sweep.sh run`, DETACHED, so it never holds up a wake (it
+    # locks, logs and rewrites the file itself).
+    desk_next=""
+    if [ -d "$STATE_HOME/tmux-desk" ]; then
+        desk_next=0
+        if [ -f "$STATE_HOME/tmux-desk/sweep-next" ]; then
+            read -r desk_next <"$STATE_HOME/tmux-desk/sweep-next" 2>/dev/null
+            case "$desk_next" in
+                ''|*[!0-9]*) desk_next=0 ;;     # malformed: due
+                *) if [ -n "${SNOOZE_NOW:-}" ]; then now="$SNOOZE_NOW"; else now=$(date +%s); fi ;;
+            esac
+        fi
+    fi
+    if [ -n "$desk_next" ] && { [ "$desk_next" = 0 ] || [ "$desk_next" -le "$now" ]; }; then
+        desk_sh="${DESK_SWEEP_SH:-}"
+        if [ -z "$desk_sh" ]; then
+            desk_sh="${BASH_SOURCE[0]%/*}"
+            [ "$desk_sh" = "${BASH_SOURCE[0]}" ] && desk_sh=.
+            if [ -f "$desk_sh/desk-sweep.sh" ]; then desk_sh="$desk_sh/desk-sweep.sh"
+            elif [ -f "$desk_sh/executable_desk-sweep.sh" ]; then desk_sh="$desk_sh/executable_desk-sweep.sh"
+            else desk_sh="$HOME/.config/tmux/scripts/desk-sweep.sh"
+            fi
+        fi
+        [ -f "$desk_sh" ] && ( /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1 & )
+    fi
     [ -f "$NEXT_FILE" ] || exit 0
     next=""
     read -r next <"$NEXT_FILE" 2>/dev/null
     case "$next" in
         ''|*[!0-9]*) ;;                         # malformed: let the slow path rewrite it
         *)
-            if [ -n "${SNOOZE_NOW:-}" ]; then now="$SNOOZE_NOW"; else now=$(date +%s); fi
+            if [ -z "${now:-}" ]; then
+                if [ -n "${SNOOZE_NOW:-}" ]; then now="$SNOOZE_NOW"; else now=$(date +%s); fi
+            fi
             [ "$next" -gt "$now" ] && exit 0
             ;;
     esac
