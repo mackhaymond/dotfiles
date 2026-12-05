@@ -2431,16 +2431,17 @@ when() {
 
 # The picker's title for one entry, as "title<US>rest" in REPLY. The stored
 # label is the tab's name at close, which for a shell is "zsh"/"home" and for
-# a fresh agent "New Session" — the same on every row. Those give way to the
-# model's one-liner (desc), so each row names what that tab was doing; a
-# specific label keeps the lead with desc after it. With no desc yet either,
+# a fresh agent "New Session" (a desk tab's "new") — the same on every row.
+# Those give way to the model's one-liner (desc), so each row names what that
+# tab was doing; a specific label keeps the lead with desc after it. With no
+# desc yet either,
 # the row is named by where it lived (space, slot, directory).
 #   pick_title <label> <desc> <tool> <session> <index> <cwd>
 pick_title() {
     local label=$1 desc=$2 tool=$3 sess=$4 widx=$5 cwd=$6
     local bare=${label##*/}
     case "$bare" in
-    ''|zsh|bash|sh|fish|-zsh|home|login|'New Session'|'New session'|'Claude Code'|\
+    ''|zsh|bash|sh|fish|-zsh|home|login|'New Session'|'New session'|new|'Claude Code'|\
     claude|codex|grok|copilot|agy|opencode|abby|gemini|"$tool")
         if [ -n "$desc" ]; then
             REPLY="$desc"$'\x1f'
