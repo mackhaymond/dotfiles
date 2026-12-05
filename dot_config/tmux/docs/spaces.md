@@ -117,9 +117,13 @@ that takes a TAB (its whole window) and leaves a visible space with no
 window but its home moves the client that closed it to that home
 (switch-client, then the home shell pane), then opens prefix Q's box there:
 same look, `last tab closed · close space NAME?`, Cancel first, `y` "Close
-space". n, Esc or a click outside leave you on home: tmux runs nothing for a
-dismissed menu, so the client is moved BEFORE the box opens, and only y does
-anything more. That holds when the tab was closed from the agent-ui menu
+space". n, Esc or q leave you on home: nothing runs for a dismissed box, so
+the client is moved BEFORE the box opens, and only y does anything more.
+The box is a popup drawn as that menu (closed-tabs.sh `yn_box`: the
+rounded red border with the title in it, ` label  (key) ` rows, Cancel lit
+first; ↑↓/jk/g/G and ⏎ move and pick, a click on a row picks it, a click
+outside does nothing), since tmux 3.8's display-menu no longer says whether
+it was shown. That holds when the tab was closed from the agent-ui menu
 while you were in another space: you land on that space's home all the same.
 `y` runs `closed-tabs.sh ask-space-yes <client> <session_id>`, which checks
 the space is still nothing but its home and then runs prefix Q's yes
@@ -168,16 +172,27 @@ the toast "space has tabs again · not closed".
   instead of asking again after the first is answered. The lock is the
   holder's for as long as it lives (its box can stay up indefinitely); a dead
   holder's, or a day-old one (pid reuse), is taken over.
-- **Another overlay up.** tmux refuses a menu, at once and silently, while
-  the client shows another popup or menu: the agent-ui menu stays open after
-  its x. A menu that is up holds the `tmux display-menu` call until it is
-  answered, so a call still running 0.15 s past one tmux round trip (timed
-  just before each try, so a slow server stretches it) was shown; one back
-  sooner is retried every 0.2 s for up to a minute, each time re-checking
-  that the space still has only its home and the client is still in it
-  (gone to another space meanwhile: no box). The box appears when that
-  popup closes. An answer inside that window reads as a refusal and brings
-  the box back once.
+- **Another overlay up.** The client may show another popup (the agent-ui
+  menu stays open after its x) or a menu. Over a popup, tmux MODIFIES that
+  popup instead of opening a new one (title, styles, border), so the box is
+  sent only once `yn_overlay` says the client is free: it first asks with a
+  display-popup that can neither open nor modify (a 0 width and a bogus
+  `-b`; tmux's error says "width" when the client is free,
+  "popup-border-lines" when a popup is up, nothing when another client
+  overlay is). A menu differs by version. On 3.7 it is a client overlay:
+  tmux refuses a popup over it silently, the probe reads busy, and the box
+  waits for the menu to close. On 3.8 it belongs to the window: the probe
+  reads free and the box draws over the menu, which is back (and still
+  works) once the box is answered. Only a free client gets the box; the box
+  marks itself up (a file) first thing, and its `tmux display-popup` call
+  holds until it is answered (3.7 and 3.8 alike). The probe's answer can go
+  stale before the box goes out: a popup opened in that gap (a couple of
+  tmux round trips) gets the box's title and styles instead, and the box
+  tries again later. Rare, and not closed. Not shown: retried every 0.2 s
+  for up to a minute by the clock (`ASK_WAIT`), each time re-checking that
+  the space still has only its home and the client is still in it (gone to
+  another space meanwhile: no box). The box appears when that popup
+  closes.
 - `tests/test_close_last_tab.py`: a private server with a nested client;
   the box is read off its screen.
 

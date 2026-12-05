@@ -201,6 +201,27 @@ class CloseLastTab(unittest.TestCase):
         self.wait(lambda: self.space_log.exists() and self.space_log.read_text())
         self.assertEqual(self.space_log.read_text(), f"close {sid} {self.client}\n")
 
+    def test_the_box_is_a_menu_by_its_keys(self):
+        # A popup drawn as the menu it was: Cancel lit first, Down moves the
+        # light and Enter answers it; q dismisses as Esc does.
+        home, hpane, [tab] = self.space("proj", 1)
+        sid = self.t("display", "-p", "-t", "=proj:", "#{session_id}")
+        p = self.start("close", "--ask-space", self.client, tab)
+        self.wait(self.box)
+        self.wait(self.asks, 1)
+        self.assertRegex(self.screen(), r"│ Cancel +\(n\) │\n.*│ Close space +\(y\) │")
+        self.key("q")
+        self.wait(self.box, False)
+        p.wait(timeout=5)
+        self.assertFalse(self.space_log.exists())
+        p = self.start("ask-space", self.client, "=proj:")
+        self.wait(self.box)
+        self.key("Down")
+        self.key("Enter")
+        p.wait(timeout=5)
+        self.wait(lambda: self.space_log.exists() and self.space_log.read_text())
+        self.assertEqual(self.space_log.read_text(), f"close {sid} {self.client}\n")
+
     def test_snoozed_says_so_and_is_otherwise_the_same_box(self):
         home, hpane, [tab] = self.space("proj", 1)
         sid = self.t("display", "-p", "-t", "=proj:", "#{session_id}")
@@ -396,6 +417,9 @@ class CloseLastTab(unittest.TestCase):
         self.wait(self.where, ("proj", home, hpane))
         time.sleep(1.0)
         self.assertFalse(self.box())
+        # Untouched meanwhile: a display-popup sent while a popup is up
+        # restyles and retitles that popup instead (closed-tabs.sh yn_overlay).
+        self.assertIn("menu", self.screen())
         self.t("display-popup", "-c", self.client, "-C")
         self.wait(self.box)
         self.wait(self.asks, 1)

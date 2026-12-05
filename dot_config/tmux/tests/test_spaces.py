@@ -542,7 +542,29 @@ class Server(unittest.TestCase):
             time.sleep(0.05)
 
     def key(self, *keys):
-        self.t("send-keys", "-K", "-c", self.client, *keys)
+        """The keys on the test client, as if typed. tmux 3.8's `send-keys
+        -K` waits for the command the key is bound to (one that opens a
+        popup: until the popup closes), where 3.7's returned at once; one
+        still out after a moment is in its binding, left running and reaped
+        at teardown."""
+        p = subprocess.Popen([TMUX, "-L", self.sock, "-f", "/dev/null", "send-keys", "-K", "-c", self.client, *keys],
+                             env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            _, err = p.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            if not hasattr(self, "held_keys"):
+                self.held_keys = []
+                self.addCleanup(self.release_keys)
+            self.held_keys.append(p)
+            return
+        if p.returncode:
+            raise AssertionError(f"tmux send-keys {keys}: {err}")
+
+    def release_keys(self):
+        for p in getattr(self, "held_keys", ()):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
 
     def on(self, fmt="#{session_name}:#{window_id}"):
         # list-clients expands each row in THAT client's session/window.

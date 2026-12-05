@@ -129,9 +129,9 @@ class Server(unittest.TestCase):
         self.t("source-file", str(BIRTH))
         self.first = self.t("display", "-p", "-t", "main:", "#{window_id}")
 
-    def t(self, *args, check=True):
+    def t(self, *args, check=True, cwd=None):
         r = subprocess.run([TMUX, "-L", self.sock, "-f", "/dev/null", *args], env=self.env,
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, cwd=cwd)
         if check and r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout.strip()
@@ -221,11 +221,19 @@ class Server(unittest.TestCase):
         self.assertEqual(int(n_ag), list(kinds.values()).count("a"))
         self.assertEqual(int(n_sh), list(kinds.values()).count("s"))
 
+    def key(self, key):
+        """C-b <key> on the test client, as if typed. Run from the project
+        dir: tmux 3.8 runs a `send-keys -K` binding as the client that ran
+        send-keys, so a binding's empty `-c` (spaces.conf's "#{E:@tab_dir}",
+        unset here) resolves to THAT process's cwd; 3.7, like a typed key
+        on either, took the attached client's session's (the project)."""
+        self.t("send-keys", "-K", "-c", self.client, "C-b", key, cwd=self.proj)
+
     def press(self, line, key):
         self.bind(line)
         self.attach()
         before = self.rows()
-        self.t("send-keys", "-K", "-c", self.client, "C-b", key)
+        self.key(key)
         row = self.first_sighting(before)
         return before, row
 
@@ -257,7 +265,7 @@ class Server(unittest.TestCase):
         home = row["window_id"]
         self.t("set", "-w", "-t", home, "@space_home", "1")
         before = self.rows()
-        self.t("send-keys", "-K", "-c", self.client, "C-b", "C-k")
+        self.key("C-k")
         row2 = self.first_sighting(before)
         self.assert_born(row2)
         self.assertIn(home, self.rows())

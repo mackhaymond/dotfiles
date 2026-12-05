@@ -988,9 +988,11 @@ bind-key -T stash Space  run-shell "#{HOME}/.config/tmux/scripts/stash.sh sel-ca
 #     missed in a table other than the one the lookup began in;
 #   - a click in a pane or on the status line, a wheel step (root's mouse
 #     bindings then run as usual);
-#   - FocusOut and FocusIn, separately — so leaving the tmux pane for the
-#     sidebar drops it, and so does Cmd-Tab. The pane still gets its focus
-#     report: focus reaches panes outside the key-table lookup;
+#   - on 3.7 only, FocusOut and FocusIn, separately — so leaving the tmux
+#     pane for the sidebar drops it, and so does Cmd-Tab. The pane still gets
+#     its focus report: focus reaches panes outside the key-table lookup.
+#     tmux 3.8 keeps the table across both (checked on a private 3.8
+#     server), so there Cmd-Tab and the sidebar leave the mode up;
 #   - switch-client to another session.
 # Pointer motion alone (DEC 1003) does NOT, and neither does select-window.
 #
@@ -1040,6 +1042,7 @@ set -g @vim_navigator_prefix_mapping_clear_screen ""
 bind C-l if -F "#{||:#{@agent_kids_sub},#{@agent_kids}}" { run-shell -b "#{HOME}/.config/tmux/scripts/closed-tabs.sh close-ask '#{client_name}' '#{pane_id}'" } { run-shell -b "#{HOME}/.config/tmux/scripts/closed-tabs.sh close '#{pane_id}'" }
 # Initialize TMUX plugin manager (keep this line at the very bottom of tmux.conf)
 run '~/.tmux/plugins/tpm/tpm'
+source-file -F "#{d:current_file}/compat-38.conf"
 
 # Keep bell/activity notifications from inverting the agent palette. tmux's
 # default `reverse` survives Catppuccin's fg/bg styles: green completion tabs

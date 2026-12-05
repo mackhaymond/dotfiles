@@ -40,7 +40,7 @@ import uuid
 HERE = Path(__file__).resolve().parents[1]
 CATALOG = HERE / "keys.tsv"
 CONF = HERE / "tmux.conf.tmpl"
-SOURCED = ("spaces.conf", "agent-birth.conf", "agent-pause.conf")
+SOURCED = ("spaces.conf", "agent-birth.conf", "agent-pause.conf", "compat-38.conf")
 TMUX = shutil.which("tmux")
 TABLES = {"root", "prefix", "jump", "jump2", "stash"}
 
@@ -56,6 +56,18 @@ NOT_IN_HELP = (
     # rows only hand the pane the key itself, as if tmux were not there.
     ("root", "User0..User8", "WezTerm ⌃1-9, passed on to the pane as C-1..C-9"),
     ("root", "User9..User17", "WezTerm ⌥1-9, passed on to the pane as M-1..M-9"),
+)
+
+# compat-38.conf's requoted copies of tmux's OWN prompt keys ("%%" in a 3.8
+# template turns an apostrophe into '\''): bound by the config only on tmux
+# 3.8 and later, stock (tmux's, unlisted) before it. Not Mack's keys, so not
+# in the help either way.
+COMPAT_38 = (
+    ("prefix", ",", "rename-window, requoted for 3.8"),
+    ("prefix", "$", "rename-session, requoted for 3.8"),
+    ("prefix", "f", "find-window, requoted for 3.8"),
+    ("copy-mode-vi", "/", "search down, requoted for 3.8"),
+    ("copy-mode-vi", "?", "search up, requoted for 3.8"),
 )
 
 
@@ -309,10 +321,39 @@ class Live(unittest.TestCase):
         self.assertFalse([k for k in everything if k[0] == "launch"])
         return {k: line for k, line in everything.items() if line != stock.get(k)}
 
+    @staticmethod
+    def compat_gate():
+        """compat-38.conf's own `%if` pattern, read from the file so the
+        test and the config cannot drift."""
+        conf = (HERE / "compat-38.conf").read_text()
+        return re.search(r"^%if '#\{m/r:(.*),#\{version\}\}'$", conf, re.M).group(1)
+
+    def compat_applies(self):
+        """Whether compat-38.conf applies to this server's tmux: its gate
+        against #{version}, searched as tmux's m/r does (unanchored)."""
+        return re.search(self.compat_gate(), self.t("display", "-p", "#{version}")) is not None
+
+    def test_compat_38_version_gate(self):
+        pat = self.compat_gate()
+        for v in ("3.8", "3.8a", "3.9", "3.10", "4.0", "10.0", "next-3.8", "next-3.9"):
+            self.assertTrue(re.search(pat, v), v)
+        for v in ("3.7c", "3.7", "3.1", "3.1a", "3x8", "next-3.7"):
+            self.assertFalse(re.search(pat, v), v)
+
+    def test_compat_38_rebinds_only_from_3_8(self):
+        ours = self.config_bindings()
+        compat = {(table, key) for table, key, _ in COMPAT_38}
+        if self.compat_applies():
+            self.assertEqual(compat - set(ours), set())
+            for table, key in compat:
+                self.assertIn("'%%'", ours[(table, key)], (table, key))
+        else:
+            self.assertEqual(compat & set(ours), set())
+
     def test_every_config_binding_is_in_the_catalog(self):
         # The reverse direction: a key added or moved in the config without
         # a keys.tsv row would otherwise pass silently and the help drift.
-        covered = catalogued() | not_in_help()
+        covered = catalogued() | not_in_help() | {(table, key) for table, key, _ in COMPAT_38}
         problems = [
             f"{table} {key} is bound by the config but not in keys.tsv: add a row "
             f"(or allowlist it in test_keys_catalog.py with a reason)"

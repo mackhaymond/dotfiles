@@ -35,6 +35,22 @@ CONF = HERE / "tmux.conf.tmpl"
 STASH = HERE / "scripts" / "executable_stash.sh"
 ROOT_CONF = HERE / "scripts" / "stash-root-keys.conf"
 TMUX = shutil.which("tmux")
+
+
+def _tmux_version():
+    """(major, minor) of the tmux on PATH ("tmux 3.7c" → (3, 7)), (0, 0) if unknown."""
+    if not TMUX:
+        return (0, 0)
+    out = subprocess.run([TMUX, "-V"], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+# tmux 3.8 no longer drops a client out of its key table on FocusOut /
+# FocusIn (tmux.conf.tmpl's stash notes): there a focus report is no knock.
+FOCUS_KNOCKS = _tmux_version() < (3, 8)
+# What knocks a client out of `stash` on any version: a key it does not bind.
+KNOCK = b"\x1b[O\x1b[I" if FOCUS_KNOCKS else b"z"
 COLS, ROWS = 120, 20
 CLOSED_TABS = HERE / "scripts" / "executable_closed-tabs.sh"
 KEYS = ["h", "l", "j", "k", "H", "Enter", "m", "a", "x", "Escape", "q", "C-c", "Space"]
@@ -328,19 +344,23 @@ class Keys(unittest.TestCase):
     def test_mode_survives_being_knocked_out_of_the_table(self):
         self.start()
         knocks = [
-            ("unbound key", lambda: self.type(b"z")),         # (not j or x: mode keys now)
-            ("click in the pane", lambda: self.type(b"\x1b[<0;10;5M\x1b[<0;10;5m")),
-            ("focus out", lambda: self.type(b"\x1b[O")),
-            ("focus in", lambda: self.type(b"\x1b[I")),
+            ("unbound key", lambda: self.type(b"z"), True),   # (not j or x: mode keys now)
+            ("click in the pane", lambda: self.type(b"\x1b[<0;10;5M\x1b[<0;10;5m"), True),
+            ("focus out", lambda: self.type(b"\x1b[O"), FOCUS_KNOCKS),
+            ("focus in", lambda: self.type(b"\x1b[I"), FOCUS_KNOCKS),
             ("another session and back", lambda: (
                 self.t("switch-client", "-c", self.client, "-t", "other"),
-                self.t("switch-client", "-c", self.client, "-t", "main:1"))),
+                self.t("switch-client", "-c", self.client, "-t", "main:1")), True),
         ]
         want = 1
-        for name, knock in knocks:
+        for name, knock, drops in knocks:
             self.assertEqual(self.table(), "stash", name)
             knock()
-            self.wait(self.table, "root")                    # what Mack hit
+            if drops:
+                self.wait(self.table, "root")                # what Mack hit
+            else:
+                time.sleep(0.3)                              # 3.8: the table holds
+                self.assertEqual(self.table(), "stash", name)
             self.type(b"l")
             want = min(want + 1, len(self.wins))
             self.wait(lambda: len(self.selected()), want)
@@ -348,7 +368,7 @@ class Keys(unittest.TestCase):
         self.type(b"h")                                      # h shrinks, from the table
         self.wait(lambda: len(self.selected()), want - 1)
         # Knocked out once more, H parks the lot from root.
-        self.type(b"\x1b[O\x1b[I")
+        self.type(KNOCK)
         self.wait(self.table, "root")
         picked = self.selected()
         self.type(b"H")
@@ -647,7 +667,7 @@ class Keys(unittest.TestCase):
         self.assertEqual(self.t("show", "-gqv", "@stash_anchor"), "")
         self.wait(self.table, "root")
         self.start()                                          # and on again
-        self.type(b"\x1b[O")                                  # knocked out: still toggles off
+        self.type(b"\x1b[O" if FOCUS_KNOCKS else b"z")        # knocked out: still toggles off
         self.wait(self.table, "root")
         self.type(b"\x13")
         self.type(b"v")

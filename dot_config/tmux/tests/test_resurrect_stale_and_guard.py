@@ -60,6 +60,17 @@ class ScratchServer(unittest.TestCase):
                   "set", "-g", "@resurrect-hook-post-save-layout", f"touch '{self.layout_marker}'", ";",
                   "set", "-g", "@resurrect-hook-post-save-all", f"touch '{self.all_marker}'")
         self.path = self.tmux("display", "-p", "#{socket_path}").strip()
+        # tmux 3.8 names a new session's first window "tmux" for its first
+        # ~0.5 s, then after its command (3.7: at once): wait for the name,
+        # or two saves around the rename differ.
+        for _ in range(100):
+            name, cmd = self.tmux("display", "-p", "-t", "main:",
+                                  "#{window_name}\t#{pane_current_command}").rstrip("\n").split("\t")
+            if name == cmd:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("main: never took its command's name")
 
     def tmux(self, *args):
         env = {k: v for k, v in self.env.items() if k != "TMUX"}

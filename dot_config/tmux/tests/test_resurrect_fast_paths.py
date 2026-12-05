@@ -58,6 +58,7 @@ class ThrowawayServer(unittest.TestCase):
                   # Autosaves skip a server younger than this (default 120s);
                   # every server here is seconds old.
                   "set", "-g", "@resurrect-startup-grace-seconds", "0")
+        self.wait_window_named("main:")
         path = self.tmux("display", "-p", "#{socket_path}").strip()
         self.env["TMUX"] = f"{path},0,0"
         # resurrect-save.sh refuses any server but the default one; this is its opt-in.
@@ -74,6 +75,19 @@ class ThrowawayServer(unittest.TestCase):
         env = {k: v for k, v in env.items() if k != "TMUX"}
         return subprocess.run([TMUX, "-L", self.socket, *args], env=env, capture_output=True,
                               text=True, check=True).stdout
+
+    def wait_window_named(self, target):
+        """Until the window is named after its command (automatic-rename).
+        tmux 3.8 names a new session's first window "tmux" for its first
+        ~0.5 s; 3.7 named it after the command at once. A save taken in
+        between records "tmux", the next one "zsh"."""
+        for _ in range(100):
+            name, cmd = self.tmux("display", "-p", "-t", target,
+                                  "#{window_name}\t#{pane_current_command}").rstrip("\n").split("\t")
+            if name == cmd:
+                return
+            time.sleep(0.05)
+        self.fail(f"{target} never took its command's name")
 
     def wait_for_prompt(self, target):
         for _ in range(100):

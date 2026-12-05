@@ -90,7 +90,8 @@ class ConfigShape(unittest.TestCase):
         # Each popup call in them passes it (space.sh builds its menu's argv);
         # a call may continue over `\`-ended lines (stash.sh's sel-kill box).
         # snooze.sh: its Custom… prompt popup (its menu passes it too).
-        for name, n in (("executable_closed-tabs.sh", 1), ("executable_stash.sh", 3),
+        # closed-tabs.sh: its picker, and the y/n box with its overlay probe.
+        for name, n in (("executable_closed-tabs.sh", 3), ("executable_stash.sh", 3),
                         ("executable_snooze.sh", 1), ("executable_toggle-btop-popup.sh", 2)):
             text = (SCRIPTS / name).read_text()
             calls = re.findall(r"tmux display-popup(?:[^\n]*\\\n)*[^\n]*", text)

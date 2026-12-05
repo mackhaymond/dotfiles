@@ -13,6 +13,7 @@
 #                                                  close the space (--snoozed: until
 #                                                  its snoozed tab wakes)
 #   closed-tabs.sh ask-space-yes <client> <sid>    that box's y: still only home? close it
+#   closed-tabs.sh yn-draw <file>                  inside a y/n box's popup (yn_box)
 #   closed-tabs.sh pick-popup [--stashed] <session_id> <tty>   fzf picker (below;
 #                                                  --stashed: open on its shelf tab)
 #   closed-tabs.sh reopen <session_id> <tty> [id…] reopen these (default: newest unpinned)
@@ -1273,27 +1274,27 @@ do_close() {
 #
 # The client lands on the space's home FIRST (switch-client, even from another
 # space: the menu can close any space's tab), then the box opens there. A
-# dismissed menu runs no command, so Cancel, Esc and a click outside all leave
-# it on home with nothing more to do; only y closes, through `ask-space-yes`:
+# dismissed box runs no command, so Cancel, Esc and q all leave it on home
+# with nothing more to do (a click outside it does nothing: a popup keeps
+# it); only y closes, through `ask-space-yes`:
 # it checks the space is still nothing but its home (a tab opened while the
 # box was up would go with it) and runs prefix Q's own command (space.sh
 # close: every pane through this script, ⌘Z reopens). main
 # is never closed: no box, and a client already in main lands on its home.
 # Hidden sessions, a space already closing and spaces off: nothing.
 #
-# tmux refuses a menu, silently and at once, while the client has another
-# overlay up (the agent-ui menu stays open after its x), and a menu that IS up
-# holds the `tmux display-menu` call until it is answered. So a call still
-# running ASK_PROBE ms past one tmux round trip (timed just before, so a slow
-# or stalled server stretches it alike) was shown; one back sooner met an
-# overlay and is retried every ASK_RETRY seconds, up to ASK_TRIES times (a
-# minute), re-checking first that the space still has only its home and the
-# client is still on it. The probe is short because an answer inside it reads
-# as a refusal and would bring the box back once; nothing a hand does lands
-# inside 0.15 s of the box appearing (keys typed before it go to the pane).
-ASK_PROBE=150
+# The box is a display-popup drawn to look like the display-menu it was
+# (yn_box below): tmux 3.8 made a CLI display-menu return at once and queue
+# behind a popup, so a menu can no longer say whether it was shown. A popup
+# still holds the display-popup call that opened it until it closes, on 3.7
+# and 3.8.
+# The client may have another overlay up (the agent-ui menu, a popup, stays
+# open after its x): then the box waits for it, retried every ASK_RETRY
+# seconds for up to ASK_WAIT seconds (a minute, by the clock: each try's
+# probe costs time of its own), re-checking first that the space still has
+# only its home and the client is still on it.
 ASK_RETRY=0.2
-ASK_TRIES=120
+ASK_WAIT=60
 US=$'\x1f'
 
 # space_home_only <target>: "<session_id> <name> <home pane>" (US-separated)
@@ -1362,48 +1363,182 @@ ask_space() {
     return 0
 }
 
-# Milliseconds since the epoch, in REPLY: bash 5's EPOCHREALTIME, else perl
-# (macOS's /bin/bash is 3.2).
-now_ms() {
-    if [ -n "${EPOCHREALTIME:-}" ]; then
-        local t=${EPOCHREALTIME/[.,]/}
-        REPLY=$(( 10#$t / 1000 ))
-    else
-        REPLY=$(perl -MTime::HiRes=time -e 'printf "%d", time() * 1000')
-    fi
-}
-
 # The box itself, retried while another overlay holds the client.
 #   ask_box <client> <sid> <name> <home pane> <title>
+# prefix Q's box (spaces.conf's look), on this client, its title's formats
+# expanded in the home pane. y re-checks before it closes (ask-space-yes).
 ask_box() {
-    local client="$1" sid="$2" name="$3" pane="$4" title="$5" i=0 mp t0 wait_ms
-    while [ "$i" -lt "$ASK_TRIES" ]; do
-        # One round trip, as the refused menu's would be.
-        now_ms; t0=$REPLY
-        tmux display-message -p '' >/dev/null 2>&1
-        now_ms; wait_ms=$(( REPLY - t0 + ASK_PROBE ))
-        # prefix Q's box (spaces.conf), on this client, formats expanded in
-        # the home pane: #{session_id} is the space, #{client_name} the
-        # client. y re-checks before it closes (ask-space-yes).
-        tmux display-menu -c "$client" -t "$pane" -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' -S 'fg=#f38ba8' \
-            -H 'bg=#45475a,fg=#cdd6f4,bold' -T "#[align=centre] $title " \
-            -x "$POPUP_X" -y C "Cancel" n "" \
-            "Close space" y "run-shell -b \"XDG_STATE_HOME='$STATE_HOME' bash '$SELF' ask-space-yes '#{client_name}' '#{session_id}'\"" \
-            </dev/null >/dev/null 2>&1 &
-        mp=$!
-        sleep "$(printf '%d.%03d' $((wait_ms / 1000)) $((wait_ms % 1000)))"
-        if kill -0 "$mp" 2>/dev/null; then
-            log "ask-space $name on $client"
-            wait "$mp"
-            return 0
-        fi
-        wait "$mp"
-        i=$((i + 1))
-        sleep "$ASK_RETRY"
-        space_home_only "$sid" >/dev/null || return 0
-        [ "$(client_session "$client")" = "$sid" ] || return 0
+    local client="$1" sid="$2" name="$3" pane="$4" title="$5" rc=0
+    BOX_CLIENT="$client" BOX_SID="$sid"
+    YN_LOG="ask-space $name on $client"
+    yn_box ask_box_holds "$client" "$pane" "#[align=centre] $title " "Cancel" n "Close space" y || rc=$?
+    YN_LOG=""
+    case "$rc" in
+        0) [ "$REPLY" = y ] && tmux run-shell -b "XDG_STATE_HOME='$STATE_HOME' bash '$SELF' ask-space-yes '$client' '$sid'" ;;
+        2) log "ask-space $name: $client never took the box" ;;
+    esac
+    return 0
+}
+
+# Between ask_box's tries: the space still has only its home and the client
+# is still on it.
+ask_box_holds() {
+    space_home_only "$BOX_SID" >/dev/null && [ "$(client_session "$BOX_CLIENT")" = "$BOX_SID" ]
+}
+
+# yn_overlay <client>: what the client has up, opening and changing nothing.
+#   free    nothing a popup would collide with: a popup would open
+#   popup   a popup
+#   busy    another client overlay, or no client
+# What counts differs by version. On 3.7 a display-menu and display-panes
+# are client overlays: busy, and the box waits for them. On 3.8 a menu
+# belongs to the window and display-panes is a mode, neither an overlay: the
+# probe says free and the box draws over the menu, which is back (and still
+# works) once the box closes.
+# Asked with display-popup itself, set up to fail: tmux refuses a new popup
+# silently while a non-popup overlay is up, and while a popup is up it
+# MODIFIES that popup instead (title, styles, border, -E: issue 4678's
+# in-popup restyle, from any client), so the box is only sent after a
+# "free". A 0-wide size fails only a popup that would open ("width too
+# small"), a bogus -b only a modify ("popup-border-lines"), each before
+# anything is drawn. The answer can be stale by the time the box goes out: a
+# popup opened in that gap (a couple of tmux round trips) takes the box's
+# title and styles instead, and the box tries again later. Rare, not closed.
+yn_overlay() {
+    local err
+    [ -n "${1:-}" ] || { echo free; return 0; }
+    err=$(tmux display-popup -c "$1" -w 0 -b yn-probe -x "$POPUP_X" true 2>&1 >/dev/null </dev/null)
+    case "$err" in
+        *popup-border-lines*) echo popup ;;
+        *width*) echo free ;;
+        *) echo busy ;;
+    esac
+}
+
+# yn_box <check> <client> <pane> <title> <label> <key> [<label> <key>…]: the
+# y/n box, as the display-menu it was looked (rounded red border, the title
+# centred in it, " label  (key) " rows, the first one lit) but a popup: a
+# display-popup -E on <client>, placed and its title's formats expanded at
+# <pane>, with `closed-tabs.sh yn-draw` inside (keys below). Only sent while
+# yn_overlay says the client is free; it marks itself up first thing, so
+# "shown" is that mark, not a timing. Not shown: retried every ASK_RETRY s
+# for up to ASK_WAIT s, while <check> (a function) holds.
+#   0  answered: REPLY = the key chosen, "" when dismissed (Esc, q, C-c, C-g)
+#   1  <check> failed first            2  never shown in ASK_WAIT
+# YN_LOG, when set, is logged the moment the box is up.
+yn_box() {
+    local check="$1" client="$2" pane="$3" title="$4" n=0 width w f mp rc=2 end
+    shift 4
+    REPLY=""
+    # The menu's width: the widest of the title and the "label (key)" rows.
+    width=$(tmux display-message -p -t "$pane" "#{w:$title}" 2>/dev/null)
+    case "$width" in ''|*[!0-9]*) width=0 ;; esac
+    f=$(mktemp "${TMPDIR:-/tmp}/closed-tabs-yn.XXXXXX") || return 2
+    : >"$f.items"
+    while [ $# -ge 2 ]; do
+        w=$(( ${#1} + ${#2} + 3 ))
+        [ "$w" -gt "$width" ] && width=$w
+        printf '%s\t%s\n' "$1" "$2" >>"$f.items"
+        n=$((n + 1))
+        shift 2
     done
-    log "ask-space $name: $client never took the box"
+    printf '%s\n' "$width" >"$f.width"
+    end=$((SECONDS + ASK_WAIT))
+    while [ "$SECONDS" -lt "$end" ]; do
+        if [ "$(yn_overlay "$client")" = free ]; then
+            tmux display-popup ${client:+-c "$client"} -t "$pane" -E -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' \
+                -S 'fg=#f38ba8' -T "$title" -w $((width + 4)) -h $((n + 2)) -x "$POPUP_X" -y C \
+                "bash '$SELF' yn-draw '$f'" </dev/null >/dev/null 2>&1 &
+            mp=$!
+            while [ ! -e "$f.up" ] && kill -0 "$mp" 2>/dev/null; do sleep 0.02; done
+            if [ -e "$f.up" ]; then
+                [ -n "${YN_LOG:-}" ] && log "$YN_LOG"
+                wait "$mp"
+                REPLY=$(cat "$f" 2>/dev/null)
+                rc=0
+                break
+            fi
+            wait "$mp"
+        fi
+        sleep "$ASK_RETRY"
+        "$check" || { rc=1; break; }
+    done
+    rm -f "$f" "$f.items" "$f.width" "$f.up"
+    return "$rc"
+}
+
+# yn-draw <file>: inside yn_box's popup, the menu's rows and its keys. An
+# item's key, ⏎ on the lit row, or a click on a row (lit while the button is
+# down on it) writes that item's key to <file> and closes; Esc, q, C-c and
+# C-g close with nothing written. ↑/k/⇧⇥ and ↓/j move the light (wrapping),
+# g/Home and G/End go to the first and last row. An item's key wins over
+# these (prefix x's family box has k for "Keep"), as in a menu.
+do_yn_draw() {
+    local f="${1:-}" width l k i sel=0 n s b y
+    local labels=() keys=()
+    : >"$f.up"
+    width=$(cat "$f.width" 2>/dev/null)
+    while IFS=$'\t' read -r l k; do labels+=("$l"); keys+=("$k"); done <"$f.items"
+    n=${#labels[@]}
+    [ "$n" -gt 0 ] || return 0
+    stty raw -echo 2>/dev/null
+    # No cursor; button presses, drags and releases as SGR mouse reports.
+    printf '\033[?25l\033[?1002h\033[?1006h'
+    while :; do
+        for ((i = 0; i < n; i++)); do
+            # The lit row in the menu's -H colours (3.7 drew no bold), the
+            # rest in the popup's own (-s).
+            if [ "$i" -eq "$sel" ]; then
+                printf '\033[%d;1H\033[38;2;205;214;244;48;2;69;71;90m' $((i + 1))
+            else
+                printf '\033[%d;1H\033[0m' $((i + 1))
+            fi
+            printf ' %s%*s(%s) \033[0m' "${labels[i]}" $((width - ${#labels[i]} - ${#keys[i]} - 2)) "" "${keys[i]}"
+        done
+        # One read takes what tmux has written: a key's whole sequence comes
+        # in one write, and keys typed ahead queue up behind it. The "."
+        # keeps a trailing newline: a ⏎ typed before the stty above (the
+        # popup's border is up before this script runs) is a cooked "\n".
+        buf=$(dd bs=64 count=1 2>/dev/null; echo .)
+        buf=${buf%.}
+        [ -n "$buf" ] || return 0
+        while [ -n "$buf" ]; do
+            # The next key: a CSI sequence up to its final letter or ~, an
+            # SS3 one (\eOA), a Meta pair, else one character.
+            k=${buf:0:1}
+            if [ "$k" = $'\033' ] && [ ${#buf} -gt 1 ]; then
+                case "${buf:1:1}" in
+                    '[') s=${buf:2}; s=${s%%[A-Za-z~]*}; k=${buf:0:$((${#s} + 3))} ;;
+                    O) k=${buf:0:3} ;;
+                    *) k=${buf:0:2} ;;
+                esac
+            fi
+            buf=${buf:${#k}}
+            for ((i = 0; i < n; i++)); do
+                if [ "$k" = "${keys[i]}" ]; then printf '%s' "${keys[i]}" >"$f"; return 0; fi
+            done
+            case "$k" in
+                $'\r'|$'\n') printf '%s' "${keys[sel]}" >"$f"; return 0 ;;
+                $'\033'|$'\003'|$'\007'|q) return 0 ;;
+                k|$'\033[A'|$'\033OA'|$'\033[Z') sel=$(( sel == 0 ? n - 1 : sel - 1 )) ;;
+                j|$'\033[B'|$'\033OB') sel=$(( sel == n - 1 ? 0 : sel + 1 )) ;;
+                g|$'\033[H'|$'\033OH'|$'\033[1~') sel=0 ;;
+                G|$'\033[F'|$'\033OF'|$'\033[4~') sel=$((n - 1)) ;;
+                $'\033[<'*)
+                    # \e[<b;x;yM a press or drag, ...m a release; the left
+                    # button only (no wheel).
+                    s=${k#$'\033[<'}
+                    b=${s%%;*}
+                    y=${s#*;}; y=${y#*;}; y=${y%[Mm]}
+                    case "$b$y" in *[!0-9]*|'') continue ;; esac
+                    [ $((b & 67)) -eq 0 ] && [ "$y" -ge 1 ] && [ "$y" -le "$n" ] || continue
+                    case "$s" in
+                        *m) printf '%s' "${keys[y - 1]}" >"$f"; return 0 ;;
+                        *) sel=$((y - 1)) ;;
+                    esac ;;
+            esac
+        done
+    done
 }
 
 # close --ask-space <client> <pane>: the close, then ask_space for the pane's
@@ -1493,38 +1628,40 @@ do_close_family() {
     return 0
 }
 
-# family_box <client> <pane> <title> <menu item…>: a display-menu (prefix
+# family_box <client> <pane> <title> <label> <key> <command>…: yn_box (prefix
 # Q's look) on <client>, drawn at <pane>, retried while another overlay holds
 # the client the way ask_box is (the agent-ui menu stays up after its x), as
-# long as the pane lives. Returns once answered or given up on.
+# long as the pane lives; the key chosen runs its command (a shell line, by
+# `tmux run-shell -b`; "" runs nothing). Returns once answered or given up on.
 family_box() {
-    local client="$1" pane="$2" title="$3" i=0 mp t0 wait_ms
+    local client="$1" pane="$2" title="$3" rc=0 i
+    local items=() keys=() cmds=()
     shift 3
-    while [ "$i" -lt "$ASK_TRIES" ]; do
-        now_ms; t0=$REPLY
-        tmux display-message -p '' >/dev/null 2>&1
-        now_ms; wait_ms=$(( REPLY - t0 + ASK_PROBE ))
-        tmux display-menu ${client:+-c "$client"} -t "$pane" -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' -S 'fg=#f38ba8' \
-            -H 'bg=#45475a,fg=#cdd6f4,bold' -T "$title" -x "$POPUP_X" -y C "$@" </dev/null >/dev/null 2>&1 &
-        mp=$!
-        sleep "$(printf '%d.%03d' $((wait_ms / 1000)) $((wait_ms % 1000)))"
-        if kill -0 "$mp" 2>/dev/null; then
-            wait "$mp"
-            return 0
-        fi
-        wait "$mp"
-        i=$((i + 1))
-        sleep "$ASK_RETRY"
-        [ -n "$(tmux display-message -p -t "$pane" '#{pane_id}' 2>/dev/null)" ] || return 0
+    while [ $# -ge 3 ]; do
+        items+=("$1" "$2") keys+=("$2") cmds+=("$3")
+        shift 3
     done
-    log "close-ask $pane: $client never took the box"
+    BOX_PANE="$pane"
+    yn_box family_box_holds "$client" "$pane" "$title" "${items[@]}" || rc=$?
+    case "$rc" in
+        0) for ((i = 0; i < ${#keys[@]}; i++)); do
+               [ "$REPLY" = "${keys[i]}" ] && [ -n "${cmds[i]}" ] && tmux run-shell -b "${cmds[i]}"
+           done ;;
+        2) log "close-ask $pane: $client never took the box" ;;
+    esac
+    return 0
+}
+
+# Between family_box's tries: its pane still lives.
+family_box_holds() {
+    [ -n "$(tmux display-message -p -t "$BOX_PANE" '#{pane_id}' 2>/dev/null)" ]
 }
 
 # close-ask [--yn] <client> <pane>: a hand close of an agent that has
 # subagents asks first (docs/spaces.md "Closing a parent"): prefix x and C-l
 # route a window with @agent_kids / @agent_kids_sub here (tmux.conf.tmpl,
 # spaces.conf), agent-ui's x after its own y, the review popup's c in-popup.
-#   Cancel                            n   nothing (as are Esc and a click away)
+#   Cancel                            n   nothing (as are Esc and q)
 #   Close + N children                y   close-family --ask-space
 #   Keep them (they become orphans)   k   close --ask-space of the parent only;
 #                                         the reconcile orphans its children
@@ -1542,7 +1679,7 @@ do_close_ask_family() {
     n=$(( $(grep -c . <<<"$rows") - 1 ))
     busy=$(awk -F '\t' -v w="$win" '$1 != w && $5 == 1' <<<"$rows" | grep -c .)
     local env="XDG_STATE_HOME='$STATE_HOME' AGENT_SPAWN_BIN='$AGENT_SPAWN_BIN' AGENT_SPAWN_DIR='$AGENT_SPAWN_DIR'"
-    local close_one="run-shell -b \"$env bash '$SELF' close --ask-space '#{client_name}' '$pane'\""
+    local close_one="$env bash '$SELF' close --ask-space '$client' '$pane'"
     if [ "$n" -le 0 ]; then
         if [ -n "$yn" ]; then
             family_box "$client" "$pane" "#{E:@close_title}" "Cancel" n "" "Close" y "$close_one"
@@ -1557,7 +1694,7 @@ do_close_ask_family() {
     local title="#[align=centre] close #{?#{@agent_key},#{@agent_key} · ,}#{=/24/…:#{?#{@agent_summary},#{s|^[^/]*/||:@agent_summary},#{window_name}}} + $kids$working? "
     log "close-ask $pane: $n subagent(s), $busy working"
     family_box "$client" "$pane" "$title" "Cancel" n "" \
-        "Close + $kids" y "run-shell -b \"$env bash '$SELF' close-family --ask-space '#{client_name}' '$pane'\"" \
+        "Close + $kids" y "$env bash '$SELF' close-family --ask-space '$client' '$pane'" \
         "$keep" k "$close_one"
 }
 
@@ -2655,6 +2792,7 @@ family)     shift; family_rows "$@" ;;
 family-link) shift; family_link "${1:-}" ;;
 ask-space)  shift; ask_space "$@" ;;
 ask-space-yes) shift; do_ask_space_yes "$@" ;;
+yn-draw)    shift; do_yn_draw "$@" ;;
 pick-popup) shift; do_pick_popup "$@" ;;
 pick)       shift; do_pick "$@" ;;
 pick-rows)  shift; pick_rows "$@" ;;
