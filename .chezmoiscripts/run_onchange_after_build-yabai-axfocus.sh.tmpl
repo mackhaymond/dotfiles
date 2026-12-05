@@ -1,0 +1,42 @@
+#!/bin/bash
+# yabai-axfocus: build ~/.local/bin/yabai-axfocus from dot_config/yabai/axfocus/
+# in the chezmoi SOURCE tree (that folder is in .chezmoiignore, so nothing from
+# it is deployed). yabai_workspace.sh uses it to key Zen/Arc windows without
+# yabai's fake mouse-event records, which kill browser hover (see axfocus.swift).
+#
+# run_onchange: re-runs whenever the source hash below changes.
+# Failure policy: compile to a scratch dir, install by rename, keep the previous
+# binary on failure, and exit 0 either way. yabai_workspace.sh falls back to
+# `yabai -m window --focus` when the helper is missing or fails.
+#
+# By hand:
+#   chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_build-yabai-axfocus.sh.tmpl | bash
+{{- $src := joinPath .chezmoi.sourceDir "dot_config/yabai/axfocus" }}
+#
+# axfocus.swift sha256 {{ include (joinPath $src "axfocus.swift") | sha256sum }}
+{{- if ne .chezmoi.os "darwin" }}
+echo "[yabai-axfocus] not macOS; nothing to build"
+exit 0
+{{- end }}
+set -uo pipefail
+
+SRC={{ joinPath $src "axfocus.swift" | quote }}
+BIN="$HOME/.local/bin"
+OUT="$BIN/yabai-axfocus"
+mkdir -p "$BIN"
+
+if ! command -v swiftc >/dev/null 2>&1; then
+    echo "[yabai-axfocus] swiftc not found (xcode-select --install); not built, workspace script uses yabai focus" >&2
+    exit 0
+fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/yabai-axfocus-build.XXXXXX")"
+if (cd "$work" && swiftc -O -o "$work/yabai-axfocus" "$SRC") &&
+   cp "$work/yabai-axfocus" "$OUT.new" && chmod 755 "$OUT.new" && mv -f "$OUT.new" "$OUT"; then
+    echo "[yabai-axfocus] installed $OUT"
+else
+    rm -f "$OUT.new"
+    echo "[yabai-axfocus] build FAILED; keeping the previous $OUT if any" >&2
+fi
+rm -rf "$work"
+exit 0

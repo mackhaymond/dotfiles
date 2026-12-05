@@ -72,14 +72,25 @@ focus_space() {
   # the race: measured 2026-12-01 with a harness (24/24 clean, no bounce; without this,
   # every main-with-school-last-used case was pulled). Switch first, query after, so
   # the switch itself is as fast as before. Other apps: untouched.
-  local win
-  win=$(yabai -m query --windows --space "$space_index" 2>/dev/null | jq -r --arg b "$YABAI_BROWSER_APPS" '
+  #
+  # Key it with yabai-axfocus (AXMain + AXRaise), NOT `yabai -m window --focus`:
+  # yabai keys a window by posting fake mouse-down/up event records to the app
+  # (make_key_window), and either record alone leaves Zen and Arc deaf to mouse
+  # moves (no page hover, compact sidebar won't open on edge hover) until the app
+  # is deactivated and reactivated, e.g. by Mission Control. A real click doesn't
+  # clear it. Measured 2026-12-05: page mousemove count frozen after the records,
+  # unchanged after AX focus; the race harness above, rerun with AX focus, was
+  # 6/6 main + 3/3 school clean (4/4 pulled with no refocus at all). Fallback when
+  # the helper is missing or fails: yabai's focus (wins the race, breaks hover).
+  local win pid
+  read -r win pid < <(yabai -m query --windows --space "$space_index" 2>/dev/null | jq -r --arg b "$YABAI_BROWSER_APPS" '
     [ .[] | select((."is-hidden" | not) and (."is-minimized" | not)
                    and (."is-sticky" | not) and .subrole == "AXStandardWindow") ]
-    | first | select(.app as $a | $b | split("|") | index($a)) | .id // empty' 2>/dev/null)
-  case "$win" in
+    | first | select(.app as $a | $b | split("|") | index($a)) | "\(.id) \(.pid)" // empty' 2>/dev/null)
+  case "$win$pid" in
     ''|*[!0-9]*) ;;
-    *) yabai -m window --focus "$win" >/dev/null 2>&1 || true ;;
+    *) "$HOME/.local/bin/yabai-axfocus" "$pid" "$win" >/dev/null 2>&1 ||
+         yabai -m window --focus "$win" >/dev/null 2>&1 || true ;;
   esac
 }
 

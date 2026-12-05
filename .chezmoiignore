@@ -26,6 +26,10 @@ tests
 # nothing from here belongs in ~/.config. The bare line keeps the empty dir out.
 .config/wezterm/agent-marks
 .config/wezterm/agent-marks/**
+# yabai-axfocus source: built into ~/.local/bin by
+# .chezmoiscripts/run_onchange_after_build-yabai-axfocus.sh.tmpl; not deployed.
+.config/yabai/axfocus
+.config/yabai/axfocus/**
 .config/tmux/.git/**
 .config/tmux/.sisyphus/**
 # agent-ui is a Rust crate built FROM the source tree into ~/.local/bin by
