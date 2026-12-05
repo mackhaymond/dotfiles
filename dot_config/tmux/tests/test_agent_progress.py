@@ -23,7 +23,8 @@ CHEZ = TMUXDIR.parent.parent
 CLI = CHEZ / "dot_local/bin/executable_agent-progress"
 SELF_LIB = TMUXDIR / "scripts/agent-self-lib.sh"
 REAL_TMUX = shutil.which("tmux")
-BASH = shutil.which("bash")
+# AGENT_PROGRESS_TEST_BASH=/bin/bash runs the CLI under macOS's bash 3.2.
+BASH = os.environ.get("AGENT_PROGRESS_TEST_BASH") or shutil.which("bash")
 SID = "1947d30c-49a7-47c8-b567-1d541f0673d1"
 
 
@@ -84,7 +85,8 @@ class AgentProgress(unittest.TestCase):
     def log_lines(self):
         if not self.log.exists():
             return []
-        return [json.loads(l) for l in self.log.read_text().splitlines() if l.strip()]
+        # Strict UTF-8: a stray byte anywhere would break every reader of the log.
+        return [json.loads(l) for l in self.log.read_bytes().decode("utf-8").splitlines() if l.strip()]
 
     def test_sets_option_on_own_window_and_logs(self):
         before = int(time.time())
@@ -113,10 +115,43 @@ class AgentProgress(unittest.TestCase):
         r = self.run_cli("100", "3 kids out", "--until", "120")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^99 \d+ 1700000000 99 3 kids out$")
+        self.log.chmod(0o644)               # an existing log with a looser mode is tightened
         r = self.run_cli("--until=80", "40", "waiting")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 80 waiting$")
-        self.assertEqual([(l["pct"], l["until"]) for l in self.log_lines()], [(99, 99), (40, 80)])
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+        r = self.run_cli("40", "waiting", "--until", "60")   # --until after the label
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 60 waiting$")
+        self.assertEqual([(l["pct"], l["until"]) for l in self.log_lines()], [(99, 99), (40, 80), (40, 60)])
+
+    def test_fractional_pct_floors(self):
+        r = self.run_cli("4.5", "x", "--until", "60.9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^4 \d+ 1700000000 60 x$")
+        self.assertEqual(self.log_lines()[0]["pct"], 4)
+
+    def test_dash_words_inside_the_label_are_text(self):
+        r = self.run_cli("40", "check", "-h", "flag")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 - check -h flag$")
+        r = self.run_cli("40", "a", "--verbose", "b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 - a --verbose b$")
+        self.assertEqual([l["label"] for l in self.log_lines()], ["check -h flag", "a --verbose b"])
+        r = self.run_cli("-h")               # help: the first argument only, reports nothing
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usage:", r.stdout)
+        self.assertEqual(len(self.log_lines()), 2)
+
+    def test_invalid_utf8_bytes_dropped(self):
+        # "\udce9" is the raw byte 0xE9 in argv (surrogateescape): latin-1 é.
+        r = self.run_cli("41", "\udce9latin1 café")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw = self.tm("show-options", "-wqv", "-t", self.awin, "@agent_progress")
+        self.assertRegex(raw.stdout.rstrip("\n"), r"^41 \d+ 1700000000 - latin1 café$")
+        self.assertNotIn(b"\xe9l", self.log.read_bytes())
+        self.assertEqual(self.log_lines()[0]["label"], "latin1 café")
 
     def test_strips_tab_and_newline_from_label(self):
         r = self.run_cli("12", "a\tb\nc  é" + "x" * 60)
@@ -128,7 +163,8 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual(self.log_lines()[0]["label"], label)
 
     def test_usage_errors(self):
-        for args in (["abc"], ["-5"], ["4.5"], [], ["40", "--until", "20"], ["40", "--until", "x"], ["40", "--bogus"]):
+        for args in (["abc"], ["-5"], ["-0.5"], ["1e3"], ["."], [], ["40", "--until", "20"], ["40", "--until", "x"],
+                     ["40", "--bogus"], ["40", "waiting", "--until"]):
             r = self.run_cli(*args)
             self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
         self.assertEqual(self.opt(self.awin), "")
