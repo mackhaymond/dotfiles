@@ -1357,8 +1357,13 @@ set-hook -g 'client-resized[41]' {
 # is pdfpane.nvim's, and the plugin may not be installed. sync exits 0.
 set -g @pdfpane_any '#{||:#{n:#{@pdfpane_wez_active}},#{n:#{S:#{W:#{@pdfpane_wez}}}}}'
 set -g @pdfpane_wez_bin '{{ .chezmoi.homeDir }}/code/projects/nvim_dev/pdfpane.nvim/bin/pdfpane-wez'
-set-hook -g 'session-window-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
-set-hook -g 'client-session-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync '#{hook_client}'" } }
+# The two hop hooks hand pdfpane-wez the hop itself (`sync --hop`): the
+# clients on the session, the new window, its viewer, width, FIFO and sidebar
+# mode, and the window it came from with its viewer and FIFO, all expanded by
+# tmux as the hook fires, so its first change needs no tmux call or list.
+set -g @pdfpane_hop "'#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{E:@hop_mode}' '#{@sidebar_cols_compact}' '#{@sidebar_cols_rail}' '#{window_zoomed_flag}'"
+set-hook -g 'session-window-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync --hop '#{L:#{?#{==:#{client_session},#{session_name}},#{client_tty} ,}}' #{E:@pdfpane_hop} '#{W:#{?window_last_flag,#{window_id}=#{@pdfpane_wez}=#{@pdfpane_fifo},}}'" } }
+set-hook -g 'client-session-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync --hop '#{hook_client}' #{E:@pdfpane_hop} '#{S:#{?#{==:#{session_name},#{L:#{?#{==:#{client_name},#{hook_client}},#{client_last_session},}}},#{window_id}=#{@pdfpane_wez}=#{@pdfpane_fifo},}}'" } }
 set-hook -g 'client-attached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync '#{hook_client}'" } }
 set-hook -g 'client-detached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
 set-hook -g 'window-unlinked[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
