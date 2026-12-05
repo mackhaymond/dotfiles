@@ -92,6 +92,22 @@ if ! screencapture -x -o -l "$wid" "$png" 2>/dev/null || [[ ! -s "$png" ]]; then
 fi
 mark captured
 
+# Window text + blank check in the BACKGROUND, started while the window is still
+# on screen (AX reads current-Space windows best) and finished long before Mack
+# presses Enter: the paste no longer waits on it (an Electron tree took ~0.6 s).
+(
+  if [[ "$(cua-ax image-stats --path "$png" 2>/dev/null | jq -r .blank)" == true ]]; then
+    say warn "$app's window came out blank (Screen Recording?) — sending anyway"
+  fi
+  {
+    printf 'Appshot of %s%s — %s\n\n' "$app" "${title:+ \"$title\"}" "$(date '+%Y-%m-%d %H:%M')"
+    cua-ax tree --pid "$pid" --window-id "$wid" --max-elements 3000 --no-wake 2>/dev/null \
+      | jq -r '.elements[]? | select(.offscreen == null)
+               | [.label, .value] | map(select(type == "string" and length > 0)) | .[]' 2>/dev/null \
+      | awk '!seen[$0]++' | head -c 60000
+  } >"$txt.part" && mv -f -- "$txt.part" "$txt"
+) &
+
 if ((!send)); then printf '%s\n' "$png"; exit 0; fi
 
 # Everything above is what must happen BEFORE the switch (the window has to be
@@ -146,44 +162,30 @@ fi
 front_term
 mark fronted
 
-# --- after the switch: blank check + window text -------------------------------
-if [[ "$(cua-ax image-stats --path "$png" 2>/dev/null | jq -r .blank)" == true ]]; then
-  say warn "$app's window came out blank (Screen Recording?) — sending anyway"
-fi
-# Window text from the AX tree: visible labels/values, de-duplicated, capped.
-{
-  printf 'Appshot of %s%s — %s\n\n' "$app" "${title:+ \"$title\"}" "$(date '+%Y-%m-%d %H:%M')"
-  cua-ax tree --pid "$pid" --window-id "$wid" --max-elements 3000 --no-wake 2>/dev/null \
-    | jq -r '.elements[]? | select(.offscreen == null)
-             | [.label, .value] | map(select(type == "string" and length > 0)) | .[]' 2>/dev/null \
-    | awk '!seen[$0]++' | head -c 60000
-} >"$txt"
-(($(wc -l <"$txt") > 2)) || rm -f -- "$txt"
-mark text
 
 if ((new)); then
   # Wait for the prompt box: the agent is born and its TUI footer has drawn
   # (not a dialog such as folder trust, whose "❯ Yes" would also match ❯).
   ready=0
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 150); do
     st="$(tmux show -wqv -t "$target" @agent_state 2>/dev/null)"
     if [[ -n "$st" ]] && tmux capture-pane -p -t "$target" 2>/dev/null \
          | grep -q -e '-- INSERT --' -e '? for shortcuts' -e '⏵⏵'; then
       ready=1; break
     fi
-    sleep 0.2
+    sleep 0.1
   done
   ((ready)) || { say warn "desk tab not ready; shot saved: $png"; exit 1; }
-  sleep 0.3
+  sleep 0.2
 fi
 
+# Paste right away. The text file is still being written by the background job
+# started at capture time; it is complete long before Mack presses Enter.
 pane="$(tmux display -p -t "$target" '#{pane_id}')"
 paste() { tmux set-buffer -b appshot -- "$1" && tmux paste-buffer -p -d -b appshot -t "$pane"; }
 paste "$png"
-if [[ -f "$txt" ]]; then
-  sleep 0.15 # let Claude Code turn the path into [Image #N] before more text lands
-  paste " (window text: $txt) "
-fi
+sleep 0.08 # a separate paste, so Claude Code sees the path alone and makes it [Image #N]
+paste " (window text: $txt) "
 mark pasted
 echo "$(date +%H:%M:%S) $app$marks" >>"$DIR/timing.log"
 say ok "$app → $(tmux display -p -t "$target" '#{?@agent_key,#{@agent_key},#{window_name}}')"
