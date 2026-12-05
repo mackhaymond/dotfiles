@@ -1266,7 +1266,7 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
     runs `desk-sweep.sh arm` at every birth) or one manual
     `desk-sweep.sh arm`. Armed, it reads `tmux-desk/sweep-next` with
     builtins and, when it is due, malformed or missing, starts
-    `desk-sweep.sh run` DETACHED (it never holds up a wake). While any desk
+    `desk-sweep.sh run` inside that tick under a 90 s cap (launchd kills whatever a job leaves running, so it is not backgrounded). While any desk
     tab exists the next look is at most 10 min away; with none (or off),
     an hour.
   - **Limits**: a look shorter than the gap between sweeps (up to 10 min)

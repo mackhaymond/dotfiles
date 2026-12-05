@@ -107,7 +107,7 @@
 # the desk is ARMED (the state dir tmux-desk exists: `arm` makes it,
 # desk-new.sh runs that at every birth; no dir = never due), reads
 # sweep-next here and, when it is due, malformed or missing, starts `desk-sweep.sh run`
-# DETACHED. Every sweep writes sweep-next: while any desk tab exists, at most
+# inside that tick, under a cap (launchd kills what a job leaves behind). Every sweep writes sweep-next: while any desk tab exists, at most
 # 10 min away (sooner when a kept tab is due sooner; a minute when closes
 # were capped); with none, or the sweep off, an hour.
 #

@@ -138,8 +138,7 @@ if [ "${1:-}" = wake-due ]; then
     # directory tmux-desk exists (`desk-sweep.sh arm` makes it; desk-new.sh
     # runs that at every birth). No directory: never due, nothing started,
     # no `date`. In it, due, malformed or MISSING (the first sweep writes
-    # it) → `desk-sweep.sh run`, DETACHED, so it never holds up a wake (it
-    # locks, logs and rewrites the file itself).
+    # it) → `desk-sweep.sh run` (it locks, logs and rewrites the file itself).
     desk_next=""
     if [ -d "$STATE_HOME/tmux-desk" ]; then
         desk_next=0
@@ -161,10 +160,12 @@ if [ "${1:-}" = wake-due ]; then
             else desk_sh="$HOME/.config/tmux/scripts/desk-sweep.sh"
             fi
         fi
-        # Its own session, not just the background: when this job exits,
-        # launchd kills whatever is left in the job's process group, which
-        # would cut a sweep off mid-close.
-        [ -f "$desk_sh" ] && ( /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1 & )
+        # In the FOREGROUND, under a cap: launchd kills everything a job
+        # leaves behind when it exits (a backgrounded sweep never got to run,
+        # own session or not), so the sweep finishes inside this tick. It is
+        # short (its tmux calls time out, 3 closes at most); the alarm ends a
+        # stuck one, so a wake is never held up for more than the cap.
+        [ -f "$desk_sh" ] && /usr/bin/perl -e 'alarm shift; exec @ARGV' "${DESK_SWEEP_CAP:-90}" /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1
     fi
     [ -f "$NEXT_FILE" ] || exit 0
     next=""

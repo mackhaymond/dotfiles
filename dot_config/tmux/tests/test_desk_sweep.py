@@ -1,6 +1,6 @@
 """scripts/desk-sweep.sh: idle DESK tabs close themselves into the ⌘Z backlog
 (its header has the rule), plus its two hooks: snooze.sh wake-due's fast path
-starts it (detached) when its sweep-next is due or missing, and desk-new.sh
+starts it when its sweep-next is due or missing, and desk-new.sh
 arms it after a birth.
 
 Live, on test_closed_tabs_pin's ServerBase: a PRIVATE `-L` tmux server
@@ -751,7 +751,7 @@ class Sweep(Base):
 
 @unittest.skipUnless(TMUX, "tmux not installed")
 class Hooks(cp.ServerBase):
-    """snooze.sh wake-due starts the sweep, detached, once armed (the tmux-desk
+    """snooze.sh wake-due starts the sweep once armed (the tmux-desk
     dir exists) and sweep-next is due or missing; desk-new.sh arms it."""
 
     def setUp(self):
@@ -789,18 +789,24 @@ class Hooks(cp.ServerBase):
         self.next_file.write_text("junk\n")                          # malformed: due
         self.assertEqual(self.tick(now, 3), ["run"] * 3)
 
-    def test_the_sweep_runs_detached(self):
+    def test_the_sweep_runs_inside_the_tick_under_a_cap(self):
+        # launchd kills what a job leaves behind, so the sweep is not
+        # backgrounded: the tick waits for it, and a stuck one is cut off.
         self.next_file.parent.mkdir(parents=True)
-        self.env["STUB_SLEEP"] = "3"
+        self.env["STUB_SLEEP"] = "2"
         start = time.time()
         r = subprocess.run(["bash", str(SNOOZE), "wake-due"], env=dict(self.script_env(), SNOOZE_NOW="1"),
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertLess(time.time() - start, 2.5)
-        deadline = time.time() + 10
-        while not self.calls.exists() and time.time() < deadline:
-            time.sleep(0.1)
+        self.assertGreaterEqual(time.time() - start, 1.9)
         self.assertEqual(self.calls.read_text().splitlines(), ["run"])
+        self.env["STUB_SLEEP"] = "20"
+        start = time.time()
+        r = subprocess.run(["bash", str(SNOOZE), "wake-due"],
+                           env=dict(self.script_env(), SNOOZE_NOW="1", DESK_SWEEP_CAP="2"),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.time() - start, 6)
 
     def test_desk_new_arms_the_timer(self):
         launch = Path(self.tmp, "fake-launch.sh")
