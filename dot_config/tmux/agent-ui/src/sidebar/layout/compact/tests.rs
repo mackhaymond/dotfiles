@@ -317,7 +317,8 @@ fn rows_say_state_mine_kids_and_pins() {
     let me = row("@2");
     assert!(!t.iter().any(|r| r.contains(super::super::MINE)), "{t:#?}");
     let card: Vec<&str> = t[me..me + 3].iter().map(String::as_str).collect();
-    assert_eq!(card, [" a Compact    ", "   sidebar    ", "   renderer   "], "{t:#?}");
+    // (The first row ends in its % cell: `?`, no report this turn.)
+    assert_eq!(card, [" a Compact   ?", "   sidebar    ", "   renderer   "], "{t:#?}");
     assert_eq!(f.rows[me].segs[0].bg, Some(Ink::Pal("blue")));
     assert!(f.rows[me + 1].segs[0].bg.is_none() && f.rows[me + 2].segs[0].bg.is_none());
     let mine = f.rows[me].bg;
@@ -804,7 +805,8 @@ fn an_active_card_is_its_states_tint() {
         if h == 73 {
             // A short name: one row, working or asking.
             assert_eq!((rows_of(&f, "@60").len(), rows_of(&f, "@61").len()), (1, 1), "{t:#?}");
-            assert_eq!(t[rows_of(&f, "@60")[0]], " ; Busy       ".replace(';', &t[rows_of(&f, "@60")[0]].chars().nth(1).unwrap().to_string()));
+            // (Its % cell at the right end: `?`, no report this turn.)
+            assert_eq!(t[rows_of(&f, "@60")[0]], " ; Busy      ?".replace(';', &t[rows_of(&f, "@60")[0]].chars().nth(1).unwrap().to_string()));
         }
     }
     // An idle card has none, a fresh done turn he has seen (@12) or not;
@@ -1337,4 +1339,115 @@ fn back_from_a_snooze_is_peach() {
     assert!(f.rows[y].segs.iter().any(|s| s.bg == Some(Ink::Pal(BACK_HUE))), "{:?}", f.rows[y].segs);
     let y = rows_of(&f, "@37")[0];
     assert!(f.rows[y].segs.iter().any(|s| s.bg == Some(Ink::Pal(BACK_HUE))), "{:?}", f.rows[y].segs);
+}
+
+/// The % DONE cell ([`crate::progress`]) in COMPACT and the RAIL: the
+/// number alone. COMPACT at the right end of a card's first row (`42`,
+/// `~42`, `?`, `⋯`; an asking card's frozen number in NEEDS YOU; a done
+/// card nothing: its green is its done mark); the RAIL on a row of its own
+/// under the cap, only where the frame has a row to spare.
+fn progress_rows() -> Vec<String> {
+    let main = [("space_index", "1"), ("space_color", "#b4befe")];
+    let agent = |i: u32, id: &str, st: &str, title: &str, more: &[(&str, &str)]| {
+        let since = since(600, st);
+        let mut set: Vec<(&str, &str)> = vec![("state", st), ("summary", title), ("since", &since), ("kind", "claude")];
+        set.extend_from_slice(&main);
+        set.extend_from_slice(more);
+        row("main", i, id, &set)
+    };
+    let rep = |pct: u8, ago: i64| format!("{pct} {} 0 - running tests", NOW - ago);
+    let (fresh, stale, old, frozen) = (rep(42, 10), rep(42, 400), rep(42, 1000), rep(70, 2000));
+    let (young, silent) = ((NOW - 20).to_string(), (NOW - 400).to_string());
+    vec![
+        row("main", 0, "@1", &[("home", "1"), ("space_index", "1"), ("space_color", "#b4befe")]),
+        agent(1, "@2", "running", "Sidebar", &[("progress", &fresh)]),
+        agent(2, "@3", "running", "Parser", &[("progress", &stale)]),
+        agent(3, "@4", "running", "Notch", &[("progress", &old)]),
+        agent(4, "@5", "running", "Fresh", &[("turn_start", &young)]),
+        agent(5, "@6", "running", "Silent", &[("turn_start", &silent)]),
+        agent(6, "@7", "needs-input", "Asks", &[("progress", &frozen), ("detail_kind", "ask"), ("detail", "which?")]),
+        agent(7, "@8", "done", "Finished", &[("progress", &fresh)]),
+        agent(8, "@9", "idle", "Resting", &[]),
+    ]
+}
+
+#[test]
+fn compact_shows_the_number_alone() {
+    let v = view_of_rows(progress_rows(), "@9");
+    let f = layout(&v, 14, 40, &opts(Mode::Compact));
+    let t = texts(&f);
+    let first = |win: &str| t[rows_of(&f, win)[0]].clone();
+    for (win, end) in [("@2", " 42"), ("@3", " 42"), ("@4", " ~42"), ("@5", " ⋯"), ("@6", " ?"), ("@7", " 70")] {
+        assert!(first(win).ends_with(end), "{win}: {t:#?}");
+        assert_eq!(dwidth(&first(win)), 14);
+    }
+    // Fresh bold text; stale and old dimmer; `?` peach.
+    let last = |win: &str| f.rows[rows_of(&f, win)[0]].segs.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap();
+    assert_eq!(last("@2"), bold("42", "text"));
+    assert_eq!(last("@3"), seg("42", PCT_DIM));
+    assert_eq!(last("@4"), seg("~42", super::super::PLACEHOLDER));
+    assert_eq!(last("@6"), seg("?", "peach"));
+    // Done and idle: no number, no ✓.
+    for win in ["@8", "@9"] {
+        assert!(rows_of(&f, win).iter().all(|&y| !t[y].contains(['✓', '?', '%']) && !t[y].trim_end().ends_with("42")), "{win}: {t:#?}");
+    }
+    // Every height: exact sizes, nothing past the width.
+    for h in 1..=40u16 {
+        check_shape(&layout(&v, 14, h, &opts(Mode::Compact)), 14, h, "progress compact");
+        check_shape(&layout(&v, 4, h, &opts(Mode::Rail)), 4, h, "progress rail");
+    }
+}
+
+#[test]
+fn the_rail_gives_the_number_a_spare_row() {
+    let v = view_of_rows(progress_rows(), "@9");
+    let f = layout(&v, 4, 40, &opts(Mode::Rail));
+    let t = texts(&f);
+    for (win, num) in [("@2", "▎ 42"), ("@4", "▎~42"), ("@5", "▎  ⋯"), ("@6", "▎  ?"), ("@7", "▌ 70")] {
+        let ys = rows_of(&f, win);
+        assert_eq!(ys.len(), 2, "{win}: {t:#?}");
+        assert_eq!(t[ys[1]], num, "{win}: {t:#?}");
+    }
+    // Done and idle: one row.
+    assert_eq!((rows_of(&f, "@8").len(), rows_of(&f, "@9").len()), (1, 1), "{t:#?}");
+    // Only spare rows: given back top first (NEEDS YOU's, then the cards);
+    // with none, every card one row.
+    let f = layout(&v, 4, 12, &opts(Mode::Rail));
+    let n: Vec<usize> = ["@7", "@2", "@3"].iter().map(|w| rows_of(&f, w).len()).collect();
+    assert_eq!(n, [2, 2, 1], "{:#?}", texts(&f));
+    let f = layout(&v, 4, 10, &opts(Mode::Rail));
+    for win in ["@2", "@3", "@4", "@5", "@6", "@7"] {
+        assert!(rows_of(&f, win).len() <= 1, "{win}: {:#?}", texts(&f));
+    }
+}
+
+/// The renders the report quotes (`cargo test print_progress_compact -- --nocapture`).
+#[test]
+fn print_progress_compact() {
+    let v = view_of_rows(progress_rows(), "@9");
+    for (mode, w) in [(Mode::Compact, 14u16), (Mode::Rail, 4)] {
+        let f = layout(&v, w, 30, &opts(mode));
+        println!("--- {mode:?} {w}");
+        for l in texts(&f) {
+            println!("|{l}|");
+        }
+    }
+}
+
+/// COMPACT and the RAIL flag a missing report (`?`) only on Claude Code:
+/// a codex (or any other harness) working an hour with no report says `⋯`.
+#[test]
+fn compact_flags_only_claude_code() {
+    let mut rows = progress_rows();
+    let since = since(3600, "running");
+    let set = [("state", "running"), ("summary", "Codex job"), ("since", since.as_str()), ("kind", "codex"), ("space_index", "1"), ("space_color", "#b4befe")];
+    rows.push(row("main", 9, "@10", &set));
+    let v = view_of_rows(rows, "@9");
+    let f = layout(&v, 14, 40, &opts(Mode::Compact));
+    let t = texts(&f);
+    assert!(t[rows_of(&f, "@10")[0]].ends_with(" ⋯"), "{t:#?}");
+    assert!(t[rows_of(&f, "@6")[0]].ends_with(" ?"), "claude still flagged: {t:#?}");
+    let f = layout(&v, 4, 40, &opts(Mode::Rail));
+    let ys = rows_of(&f, "@10");
+    assert_eq!(texts(&f)[ys[1]], "▎  ⋯", "{:#?}", texts(&f));
 }

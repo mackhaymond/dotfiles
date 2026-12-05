@@ -99,6 +99,7 @@ pub mod model;
 pub mod palette;
 pub mod pins;
 pub mod proc;
+pub mod progress;
 pub mod review;
 pub mod sessions;
 pub mod sidebar;

@@ -114,7 +114,7 @@
 
 use super::{
     block, bold, cat_hue, cat_word, chip_colour, dormant, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
-    blink_on, pause_bg, pause_hue, recent_done, scope_groups, sel_row, seg, shells_of, short_title, space_colour, space_ink, space_list,
+    blink_on, pause_bg, pause_hue, pct_short, recent_done, scope_groups, sel_row, seg, shells_of, short_title, space_colour, space_ink, space_list,
     space_num, space_target, split_idle, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
     BACK_HUE, TERM_BG, TOAST_BG,
@@ -584,10 +584,13 @@ const MID_WORD: usize = 5;
 /// lines sit under the name. One line when the name fits; else a form of
 /// two lines too, and of three when two are rough and three show more of
 /// the name with no word broken.
-fn card(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -> Seg) -> Card {
+///
+/// `tail` sits at the right end of its FIRST row (the % done number,
+/// [`pct_tail`]); the name's first line gets what is left.
+fn card(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -> Seg, tail: Vec<Seg>) -> Card {
     let mut first = vec![cap.clone()];
     first.extend(lead);
-    let room = w.saturating_sub(width(&first));
+    let room = w.saturating_sub(width(&first) + width(&tail));
     let under = w.saturating_sub(dwidth(&cap.text));
     let rows = |lines: Vec<String>| {
         let mut out = Vec::new();
@@ -596,7 +599,7 @@ fn card(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -
             if !t.is_empty() {
                 segs.push(style(t));
             }
-            out.push(line(w, segs));
+            out.push(if i == 0 { Row::new(fit(w, segs, tail.clone(), None)) } else { line(w, segs) });
         }
         out
     };
@@ -639,17 +642,21 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
     let turns = working(a) && hue.is_some() && !(k.armed && a.letter.is_some());
     let cap = agent_cap(a, k, space, hue, mine, turns && !blink_on(k.now));
     let class = if hue.is_some() { Class::Live } else { Class::Idle };
+    // (Done: its colour is its done mark, no `✓` beside it.)
+    let pct = a.progress_cell(k.now).filter(|c| *c != crate::progress::Cell::Done);
     let c = if k.rail {
         let edge = match pin {
             _ if mine => seg(RAIL_HEAVY, MINE_HUE),
             Some(n) => bold(n.to_string(), "overlay2"),
             None => seg(RAIL, space),
         };
-        Card::single(line(w, vec![edge, cap]))
+        // (Under a pinned card's digit, its edge cell is blank.)
+        let under = if pin.is_some() && !mine { seg(" ", "text") } else { edge.clone() };
+        rail_card(line(w, vec![edge, cap]), under, pct, w)
     } else {
         let loud = hue.is_some() || mine;
         let style = move |t: String| if loud { bold(t, "text") } else { seg(t, IDLE_INK) };
-        card(w, cap, Vec::new(), &short_title(a), &style)
+        card(w, cap, Vec::new(), &short_title(a), &style, pct_tail(pct))
     };
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
     let done = |row: Row| {
@@ -661,12 +668,35 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         }
     };
     let mut it = It::of(c, class, urgency(a, k), &done);
-    it.size = usize::from(if class == Class::Idle { level < 1 } else { level < LAST }).min(it.forms.len() - 1);
+    // (The rail's % row is only ever given back, [`rail_card`].)
+    it.size = usize::from(!k.rail && if class == Class::Idle { level < 1 } else { level < LAST }).min(it.forms.len() - 1);
     it.cover(a);
     it.forms.iter_mut().for_each(|f| f[0].anim = turns);
     // (A selected card is solid mauve whatever its state.)
     it.tint = hue.filter(|_| !k.rail && !a.selected).map(|h| (h, if mine { MINE_BG } else { PANEL }));
     it
+}
+
+/// The ink a stale % number takes on a compact card or the rail (a step
+/// under the bold fresh one, readable on every state's tint).
+const PCT_DIM: Hue = "overlay2";
+
+/// COMPACT: a card's % done ([`crate::progress::Cell`]) as the first row's
+/// right end: a space, then the number alone (`42`, `~42`, `?`, `⋯`:
+/// [`pct_short`]); nothing without a cell.
+fn pct_tail(pct: Option<crate::progress::Cell>) -> Vec<Seg> {
+    pct.map_or_else(Vec::new, |c| vec![seg(" ", "text"), pct_short(c, PCT_DIM, 0)])
+}
+
+/// A RAIL card: its one row, and, when it has a % cell, a second form with
+/// the number alone right-aligned under its cap (`under`: its edge cell
+/// there). The rail's cells hold no more than the cap, so the number takes
+/// a row of its own, and only a row the frame has to spare: the one-row
+/// form is the card's (`rough`, so [`fill`] gives the row back first).
+fn rail_card(row: Row, under: Seg, pct: Option<crate::progress::Cell>, w: usize) -> Card {
+    let Some(c) = pct else { return Card::single(row) };
+    let num = line(w, vec![under, pct_short(c, PCT_DIM, w.saturating_sub(1))]);
+    Card { forms: vec![vec![row.clone()], vec![row, num]], rough: vec![true, false] }
 }
 
 /// How brightly the RAIL's NEEDS YOU row takes its state's colour: the
@@ -713,15 +743,18 @@ fn need_item(n: &Need, k: K, ord: usize, level: u8) -> It {
     };
     let cap = if lettered && k.armed { block(text, ARMED.0, ARMED.1) } else { block(text, ink_on(Ink::Pal(hue)), hue) };
     let style = |t: String| bold(t, "text");
+    // Its % done: an asking agent's last number, frozen. (Done: its colour
+    // is its done mark, no `✓` beside it.)
+    let pct = a.progress_cell(k.now).filter(|c| *c != crate::progress::Cell::Done);
     let c = match (&n.via, k.rail) {
-        (Some(_), true) => Card::single(line(w, vec![bold("↳", hue), cap])),
-        (None, true) => Card::single(line(w, vec![seg(RAIL_HEAVY, hue), cap])),
-        (Some(kid), false) => card(w, cap, vec![seg("↳ ", "sub")], &sanitize(kid.kid_title()), &style),
-        (None, false) => card(w, cap, Vec::new(), &short_title(a), &style),
+        (Some(_), true) => rail_card(line(w, vec![bold("↳", hue), cap]), seg(" ", "text"), pct, w),
+        (None, true) => rail_card(line(w, vec![seg(RAIL_HEAVY, hue), cap]), seg(RAIL_HEAVY, hue), pct, w),
+        (Some(kid), false) => card(w, cap, vec![seg("↳ ", "sub")], &sanitize(kid.kid_title()), &style, pct_tail(pct)),
+        (None, false) => card(w, cap, Vec::new(), &short_title(a), &style, pct_tail(pct)),
     };
     let go = Target::Go { win: t.window_id.clone(), session: t.session.clone() };
     let mut it = It::of(c, Class::Need, 0, &|row: Row| click(row.bg(bg), w, go.clone()));
-    it.size = usize::from(level < LAST).min(it.forms.len() - 1);
+    it.size = usize::from(!k.rail && level < LAST).min(it.forms.len() - 1);
     it.tint = (!k.rail).then_some((hue, PANEL));
     it
 }

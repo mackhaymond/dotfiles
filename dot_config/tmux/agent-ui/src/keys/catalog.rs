@@ -50,11 +50,13 @@ pub fn is_word(part: &str) -> bool {
 }
 
 /// A key's parts, each with whether it is drawn as a key cap: all of them
-/// but a joining word BETWEEN others (`⌃P / ⌃N`); a lone `/` is the key.
+/// but a joining word BETWEEN two others (`⌃P / ⌃N`); a lone `/` is the
+/// key, and so is a `/` that ends or starts a key (`⌥W /`: the key after
+/// the leader).
 pub fn parts(key: &str) -> Vec<(&str, bool)> {
     let v: Vec<&str> = key.split_whitespace().collect();
     let n = v.len();
-    v.into_iter().map(|p| (p, n < 2 || !is_word(p))).collect()
+    v.into_iter().enumerate().map(|(i, p)| (p, i == 0 || i + 1 == n || !is_word(p))).collect()
 }
 
 /// The key with its glyphs spelled out (`⌥W a-z` → `opt alt w a-z`).
@@ -250,6 +252,11 @@ pub(crate) mod tests {
         assert_eq!(parts("⌃P / ⌃N"), [("⌃P", true), ("/", false), ("⌃N", true)]);
         assert_eq!(parts("/"), [("/", true)]); // the search key itself
         assert_eq!(parts("x then ⇧Y"), [("x", true), ("then", false), ("⇧Y", true)]);
+        // A `/` after a leader is the key itself (desk-new's ⌥W /), not a
+        // joining word; so is one before another part.
+        assert_eq!(parts("⌥W /"), [("⌥W", true), ("/", true)]);
+        assert_eq!(parts("/ x"), [("/", true), ("x", true)]);
+        assert_eq!(parts("⌥W / ⌥W ?"), [("⌥W", true), ("/", false), ("⌥W", true), ("?", true)]);
         assert_eq!(spelled("⌘⇧T"), "cmd shift t");
         assert_eq!(spelled("␣ y"), "space  y");
     }

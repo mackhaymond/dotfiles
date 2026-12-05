@@ -494,6 +494,7 @@ use super::status::{ink_on, ink_rgb, tmux_colour, Bar, Kind, Toast, ToastId, Usa
 use crate::actions::watcher_problem;
 use crate::model::{Cat, Counts, Flag, Limit, Stage, LIMIT_GLYPH, LIMIT_HUE, PAUSED_GLYPH, PAUSED_HUE};
 use crate::palette;
+use crate::progress::Cell as Pct;
 // WezTerm draws the sidebar, so its cells are WezTerm's (2026-10-22: they
 // were tmux's, see [`crate::text::wez`]).
 use crate::text::wez::{clip, clusters, dwidth, fit_label};
@@ -2617,6 +2618,46 @@ fn cat_word(a: &Agent, c: Cat) -> Word {
     }
 }
 
+/// The % DONE cell's look ([`Pct`], [`crate::progress`]): the card's MAIN
+/// stat. A fresh number, and an asking agent's frozen one, bold `text`
+/// (bright, like a title); a stale one (no report for 5 min) the card's
+/// dim; an old one (15 min, `~42%`) the faint [`PLACEHOLDER`]; `⋯` (no
+/// report yet, the turn under a minute old) dim; `?%` (no report past that)
+/// peach, the warning colour; `✓` (done) green, bold.
+fn pct_ink(c: Pct, dimc: Hue) -> (Hue, bool) {
+    match c {
+        Pct::Fresh(_) | Pct::Frozen(_) => ("text", true),
+        Pct::Stale(_) | Pct::Starting => (dimc, false),
+        Pct::Old(_) => (PLACEHOLDER, false),
+        Pct::Unknown => ("peach", false),
+        Pct::Done => (cat_hue(Cat::Done), true),
+    }
+}
+
+/// The cell in a full card: its 4 cells ([`Pct::text`], right-aligned, so
+/// the `%` signs line up down the list) in [`pct_ink`].
+fn pct_seg(c: Pct, dimc: Hue) -> Seg {
+    let (hue, b) = pct_ink(c, dimc);
+    if b {
+        bold(c.text(), hue)
+    } else {
+        seg(c.text(), hue)
+    }
+}
+
+/// The cell where a mode has less room (COMPACT, the RAIL): the number
+/// alone ([`Pct::short`]: `42`, `~42`, `?`, `⋯`, `✓`), right-aligned in
+/// `w` cells (0: as it is), in [`pct_ink`].
+fn pct_short(c: Pct, dimc: Hue, w: usize) -> Seg {
+    let (hue, b) = pct_ink(c, dimc);
+    let t = format!("{:>w$}", c.short());
+    if b {
+        bold(t, hue)
+    } else {
+        seg(t, hue)
+    }
+}
+
 /// A resumable rate-limited card's resume chip ([`Target::LimitResume`]):
 /// square, dark ink on solid [`LIMIT_HUE`], the one thing on the card that
 /// asks for a click.
@@ -3039,6 +3080,14 @@ fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool, back: bool) -> Ink {
 /// ([`kid_chips`], a click opens it), and, open, its rows or strip under the
 /// card by the rung's [`KidForm`]; a child drawn on its own card (away from
 /// its root, or orphaned) wears its kin tag ([`Agent::kin_tag`]) as the tag.
+///
+/// The % DONE cell ([`pct_seg`], [`crate::progress`]) is the card's MAIN
+/// stat: working, or asking with a report, at the first row's right end
+/// after the word (` 42%`, `~42%`, `  ?%`, `   ⋯`). Short of room the title
+/// keeps its whole before a working card's word does (it goes to its
+/// spinner, then goes), then the title keeps [`DOING_MIN`]; at the
+/// narrowest the cell is the number alone ([`pct_short`]). A done card
+/// shows none (its `✓ done` is its mark).
 fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&str>) -> Vec<Row> {
     let w = inner(cx.w);
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
@@ -3064,6 +3113,12 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     // Dim text on a tile needs the surface's dim; the own card's lift
     // needs `sub` (overlay2 is about 3:1 there).
     let dimc = if mine { MINE_DIM } else { dim(true) };
+    // The % DONE cell ([`pct_seg`], [`crate::progress`]): the card's MAIN
+    // stat, at the first row's right end; short of room the state word goes
+    // to its glyph, then goes, before it does. (A done card's `✓ done` word
+    // is its done mark: no second `✓`.)
+    let cell = a.progress_cell(cx.now).filter(|c| *c != Pct::Done);
+    let pct = cell.map(|c| pct_seg(c, dimc));
     // A family: its chip after the title ([`kid_chips`], a click opens it).
     // The watcher lights the workflow's gear for busy children too, so with
     // a child busy the chip says it and no gear shows; the gear stays for a
@@ -3116,16 +3171,22 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     let word_below = paused && msg.is_some();
     // A one-line card's insight extras ([`extras`]: the diff badge) before
     // its word; a two-line card's go on its second line.
-    let right_of = |full: bool, with_age: bool, level: u8| -> Vec<Seg> {
+    // (`said`: the state word, or its glyph, is drawn at all; only a
+    // WORKING card with a % cell ever drops it (its blinking cap still says
+    // it works; an asking or failed one keeps its glyph). Past that, the
+    // narrowest working card's cell is the number alone, [`pct_short`].)
+    let drops = pct.is_some() && word.as_ref().is_some_and(Word::working);
+    let right_of = |full: bool, with_age: bool, level: u8, said: bool| -> Vec<Seg> {
+        let said = said || !drops;
         let mut r = Vec::new();
         if msg.is_none() {
             r.extend(extras(a, level, bg, dimc).0);
             // (A space between them and the word.)
-            if !r.is_empty() && word.as_ref().is_some_and(|x| !x.idle()) {
+            if !r.is_empty() && said && word.as_ref().is_some_and(|x| !x.idle()) {
                 r.push(seg(" ", "text"));
             }
         }
-        if let Some(wd) = word.as_ref().filter(|x| !x.idle()) {
+        if let Some(wd) = word.as_ref().filter(|x| !x.idle() && said) {
             let full = full && !word_below;
             r.push(bold(if full { format!("{} {}", wd.glyph, wd.word) } else { wd.glyph.to_string() }, wd.hue));
         }
@@ -3133,6 +3194,31 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
             if let Some(ag) = &age {
                 r.push(seg(format!(" {ag}"), dimc));
             }
+        }
+        // The % cell last, the right end (a space parts it from anything
+        // before it; its own pad right-aligns the number).
+        if let Some(p) = &pct {
+            if !r.is_empty() {
+                r.push(seg(" ", "text"));
+            }
+            r.push(p.clone());
+        }
+        r.push(seg(" ", "text"));
+        r
+    };
+    // The narrowest forms: the number alone ([`pct_short`]; an asking or
+    // failed card keeps its glyph before it), then, but for a working card,
+    // the glyph alone (the title before the number there).
+    let right_short = |with_cell: bool| -> Vec<Seg> {
+        let mut r: Vec<Seg> = Vec::new();
+        if let Some(wd) = word.as_ref().filter(|x| !x.idle() && !drops) {
+            r.push(bold(wd.glyph, wd.hue));
+        }
+        if let Some(c) = cell.filter(|_| with_cell) {
+            if !r.is_empty() {
+                r.push(seg(" ", "text"));
+            }
+            r.push(pct_short(c, dimc, 0));
         }
         r.push(seg(" ", "text"));
         r
@@ -3143,31 +3229,60 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     // whole or DOING_MIN cells. (Never wider than the tile; an empty title
     // still keeps a cell.)
     // (A family's chip says the work: the state word goes to its glyph
-    // before the chip shortens.)
+    // before the chip shortens. A card with a % cell: then the word goes to
+    // its glyph before the title is cut under DOING_MIN; the glyph goes only
+    // where nothing else would fit, below; the cell, the main stat, stays.)
     let chip_w = |i: usize| chips.get(i).map_or(0, |c| dwidth(&c.text));
     let forms = chips.len().max(1);
-    let tries: Vec<(usize, bool)> =
-        (0..forms).flat_map(|i| if chips.is_empty() { vec![(i, true)] } else { vec![(i, true), (i, false)] }).collect();
-    let (ci, words, level) = tries
+    let mut tries: Vec<(usize, bool, bool)> = (0..forms)
+        .flat_map(|i| if chips.is_empty() { vec![(i, true, true)] } else { vec![(i, true, true), (i, false, true)] })
+        .collect();
+    if pct.is_some() {
+        tries.push((forms - 1, false, true));
+    }
+    // (With a % cell, first the forms with the richest chip that leave the
+    // title WHOLE: the word is worth less than the title and the number.)
+    // (pass, cells the title keeps): pass 0 tries the richest chip only.
+    let least = dwidth(&full).clamp(1, DOING_MIN);
+    let keeps: Vec<(u8, usize)> = if pct.is_some() { vec![(0, dwidth(&full).max(1)), (1, least)] } else { vec![(1, least)] };
+    let (ci, words, said, level) = keeps
         .iter()
-        .find_map(|&(i, wf)| {
-            (0..EXTRA_LEVELS)
-                .find(|&l| {
-                    let f = fixed(&right_of(wf, true, l), chip_w(i));
-                    f <= w && w - f >= dwidth(&full).clamp(1, DOING_MIN)
-                })
-                .map(|l| (i, wf, l))
+        .find_map(|&(pass, keep)| {
+            // (A working card with a % cell spells its word out only beside
+            // a whole title: its spinner says it.)
+            tries.iter().filter(|t| if pass == 0 { t.0 == 0 } else { !(drops && t.1) }).find_map(|&(i, wf, sd)| {
+                (0..EXTRA_LEVELS)
+                    .find(|&l| {
+                        let f = fixed(&right_of(wf, true, l, sd), chip_w(i));
+                        f <= w && w - f >= keep
+                    })
+                    .map(|l| (i, wf, sd, l))
+            })
         })
-        .unwrap_or((forms - 1, true, EXTRA_LEVELS - 1));
+        .unwrap_or((forms - 1, true, true, EXTRA_LEVELS - 1));
     let (chip, cw) = (chips.get(ci).cloned(), chip_w(ci));
     // The title before the age: an age that would clip it goes (a working
     // agent's age is the least of what the row says).
-    let mut right = right_of(words, true, level);
+    let mut right = right_of(words, true, level, said);
     if fixed(&right, cw) + dwidth(&full) > w {
-        right = right_of(words, false, level);
+        right = right_of(words, false, level, said);
     }
     if w < fixed(&right, cw) + 6 {
-        right = right_of(false, false, level);
+        right = right_of(false, false, level, said);
+    }
+    // (Still short: the word's glyph goes, the % cell stays; then it is
+    // the number alone.)
+    if w < fixed(&right, cw) + 6 {
+        right = right_of(false, false, level, false);
+    }
+    // (The short forms draw no extras: no diff badge to click.)
+    let mut short = false;
+    if cell.is_some() && w < fixed(&right, cw) + 6 {
+        right = right_short(true);
+        short = true;
+    }
+    if cell.is_some() && !drops && w < fixed(&right, cw) + 6 {
+        right = right_short(false);
     }
     let room = w.saturating_sub(fixed(&right, cw));
     let title = clip(&full, room);
@@ -3200,7 +3315,7 @@ fn agent_rows(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Option<&s
     };
     let right = edge(right);
     let rw = width(&right);
-    let span = if msg.is_none() { extras(a, level, bg, dimc).1 } else { None };
+    let span = if msg.is_none() && !short { extras(a, level, bg, dimc).1 } else { None };
     let first = tile_row(cx.w, bg, left, right).click(cx.w, go.clone());
     let mut first = diff_click(first, cx.w, rw, span, &a.window_id).covering([a]);
     if cw > 0 && chip_x + cw <= margin(cx.w) + inner(cx.w) {
@@ -4521,21 +4636,33 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
         Some(x) if full => bold(format!("{} {}{tail}", x.glyph, x.word), hue),
         _ => bold(a.glyph, hue),
     };
+    // An asking agent's % done, frozen at its last report ([`pct_seg`]):
+    // at the right end, after the word. (Done: the `✓ done` word is its
+    // mark, no second one.)
+    let pct = a.progress_cell(cx.now).filter(|c| *c != Pct::Done).map(|c| pct_seg(c, dim(true)));
     // The richest right side that leaves the title room (its whole, or 10
     // cells: the word is worth a clipped title, as on an agent's card):
     // the word, then the glyph alone, then (a one-line card) no age.
     let one = lines < 2 || answering;
-    let rights: Vec<Vec<Seg>> = [(true, one), (false, one), (false, false)]
-        .into_iter()
-        .map(|(full, aged)| {
-            let mut r = vec![state(full)];
-            r.extend(age.clone().filter(|_| aged));
-            r.push(seg(" ", "text"));
-            r
-        })
-        .collect();
+    // (Then the number alone, then none: the title, what to answer, is
+    // worth more here.)
+    let short = a.progress_cell(cx.now).filter(|c| *c != Pct::Done).map(|c| pct_short(c, dim(true), 0));
+    let form = |full: bool, aged: bool, p: Option<&Seg>| {
+        let mut r = vec![state(full)];
+        r.extend(age.clone().filter(|_| aged));
+        if let Some(p) = p {
+            r.extend([seg(" ", "text"), p.clone()]);
+        }
+        r.push(seg(" ", "text"));
+        r
+    };
+    let rights: Vec<Vec<Seg>> = match &pct {
+        Some(p) => vec![form(true, one, Some(p)), form(false, one, Some(p)), form(false, false, Some(p)),
+            form(false, false, short.as_ref()), form(false, false, None)],
+        None => vec![form(true, one, None), form(false, one, None), form(false, false, None)],
+    };
     let want = dwidth(no_home(&a.title)).min(10);
-    let right = rights.iter().find(|r| lead + width(r) + 1 + want <= iw).unwrap_or(&rights[2]).clone();
+    let right = rights.iter().find(|r| lead + width(r) + 1 + want <= iw).unwrap_or(&rights[rights.len() - 1]).clone();
     let (proj, title) = fit_label(no_home(&a.title), iw.saturating_sub(lead + width(&right) + 1));
     let mut first = vec![rail(), seg(" ", "text")];
     if cx.b.on {

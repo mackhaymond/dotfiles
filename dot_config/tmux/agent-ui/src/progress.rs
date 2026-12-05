@@ -1,0 +1,437 @@
+//! % DONE: how far an agent is toward coming back to Mack with its turn
+//! done, as the agent itself reports it (Mack: "a main stat shown on each
+//! row in the sidebar must be % done with current task, as in, % done to
+//! coming back to me with done status").
+//!
+//! The report is the window option `@agent_progress`, written by the
+//! `progress` tool / `agent-progress` CLI on the agent's own tab:
+//!
+//! ```text
+//! @agent_progress "<pct> <epoch> <turn_start> <until|-> <label>"
+//! ```
+//!
+//! - `pct` 0-99 (100 is never reported: done is the state's, not a number);
+//! - `epoch` when it was reported (unix seconds);
+//! - `turn_start` the window's `@agent_turn_start` at report time (0 unset);
+//! - `until` a PARENT's range end while its tab children are out (`-` none):
+//!   it shows `pct + (until − pct) × the kids' mean progress`;
+//! - `label` the rest, one line (what it is doing; drawn nowhere yet).
+//!
+//! A report stands while the option is set: the indicator UNSETS it when a
+//! new ask begins (Mack's own prompt, `clear_state`), and that unset is the
+//! one authority for "a new ask". `@agent_turn_start` is not: it is
+//! restamped on every real prompt, a peer agent's message included, while
+//! the ask (and its report) goes on. So `turn_start` is kept (the JSON
+//! dump shows it) but never compared. A malformed value is no report,
+//! never a panic.
+//!
+//! The CELL ([`cell`], [`Cell`]) is what a card shows, 4 cells wide
+//! ([`Cell::text`]), or the number alone where a mode has fewer
+//! ([`Cell::short`]):
+//!
+//! ```text
+//!   ` 42%`  fresh: reported in the last 5 min (bright)
+//!   ` 42%`  stale: last report over 5 min old (dim)
+//!   `~42%`  old: over 15 min (grey)
+//!   `   ⋯`  no report yet, the turn under 60 s old; or a harness that
+//!           cannot be made to report (not Claude Code), however old
+//!   `  ?%`  no report yet, past that, on a harness that can (the warning
+//!           colour)
+//!   ` 42%`  asking (needs-input): the last number, frozen, never dimmed
+//!   `   ✓`  done
+//! ```
+//!
+//! The number shown is capped at [`CAP`] until the state is done (agents
+//! run high and early: the research's calibration guard).
+
+use crate::tmux::Window;
+
+/// A report older than this (seconds) is STALE: drawn dim.
+pub const STALE_AFTER: i64 = 5 * 60;
+/// Older than this (seconds), OLD: `~42%`, grey.
+pub const OLD_AFTER: i64 = 15 * 60;
+/// A turn with no report yet shows `⋯` this long (seconds), then `?%`.
+pub const FIRST_REPORT: i64 = 60;
+/// The highest number shown before the state is done.
+pub const CAP: u8 = 95;
+/// The cell's width in a full card.
+pub const WIDTH: usize = 4;
+/// How deep a parent's span reads its children's own spans (a grandchild's
+/// progress fills its parent's, which fills the root's).
+const DEPTH: u8 = 3;
+
+/// One `@agent_progress` report, parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// 0-99.
+    pub pct: u8,
+    /// When it was reported (epoch seconds).
+    pub at: i64,
+    /// The `@agent_turn_start` it was reported in (0: none was set).
+    pub turn_start: i64,
+    /// A parent's range end while its children are out (pct..=99).
+    pub until: Option<u8>,
+    /// What it is doing, one line, control characters blanked.
+    pub label: String,
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 18 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Report {
+    /// The option's value → a report; None when it is unset or malformed
+    /// (a field missing, not a number, a negative). A pct over 99 reads as
+    /// 99 (the writers clamp; a hand-set 100 is still not done), an `until`
+    /// under pct as pct.
+    pub fn parse(raw: &str) -> Option<Report> {
+        let mut f = raw.trim_start().splitn(5, ' ');
+        let (pct, at, ts, until) = (f.next()?, f.next()?, f.next()?, f.next()?.trim_end());
+        let label = f.next().unwrap_or("");
+        if !digits(pct) || !digits(at) || !digits(ts) {
+            return None;
+        }
+        let pct = pct.parse::<u64>().ok()?.min(99) as u8;
+        let until = match until {
+            "-" => None,
+            u if digits(u) => Some((u.parse::<u64>().ok()?.min(99) as u8).max(pct)),
+            _ => return None,
+        };
+        let label = crate::text::sanitize(label).trim().to_string();
+        Some(Report { pct, at: at.parse().ok()?, turn_start: ts.parse().ok()?, until, label })
+    }
+
+    /// The number this report stands for, before any cap: its pct, or for
+    /// a parent with a span (`until`) and its children's mean progress
+    /// `kids` (0..=1), `pct + (until − pct) × kids`, rounded down. No
+    /// children found: its pct.
+    pub fn value(&self, kids: Option<f64>) -> u8 {
+        match (self.until, kids) {
+            (Some(u), Some(f)) => {
+                let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
+                (f64::from(self.pct) + f64::from(u.saturating_sub(self.pct)) * f).floor() as u8
+            }
+            _ => self.pct,
+        }
+    }
+}
+
+/// What a card's % cell says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cell {
+    /// A report no older than [`STALE_AFTER`]: ` 42%`, bright.
+    Fresh(u8),
+    /// Older than [`STALE_AFTER`]: the same text, dim.
+    Stale(u8),
+    /// Older than [`OLD_AFTER`]: `~42%`, grey.
+    Old(u8),
+    /// Asking (needs-input): the last number, frozen (no staleness).
+    Frozen(u8),
+    /// No report yet, the turn under [`FIRST_REPORT`] old (or a harness
+    /// that cannot be made to report, however old): `⋯`.
+    Starting,
+    /// No report, past that, where reporting is enforced: `?%`, the
+    /// warning colour.
+    Unknown,
+    /// The state is done: `✓`.
+    Done,
+}
+
+impl Cell {
+    /// The 4-cell form ([`WIDTH`]), right-aligned: ` 42%`, `~42%`, `  ?%`,
+    /// `   ⋯`, `   ✓`.
+    pub fn text(self) -> String {
+        let t = match self {
+            Cell::Fresh(n) | Cell::Stale(n) | Cell::Frozen(n) => format!("{n}%"),
+            Cell::Old(n) => format!("~{n}%"),
+            Cell::Starting => "⋯".into(),
+            Cell::Unknown => "?%".into(),
+            Cell::Done => "✓".into(),
+        };
+        format!("{t:>WIDTH$}")
+    }
+
+    /// The number alone, for a mode with less room (compact, the rail):
+    /// `42`, `~42`, `?`, `⋯`, `✓`.
+    pub fn short(self) -> String {
+        match self {
+            Cell::Fresh(n) | Cell::Stale(n) | Cell::Frozen(n) => n.to_string(),
+            Cell::Old(n) => format!("~{n}"),
+            Cell::Starting => "⋯".into(),
+            Cell::Unknown => "?".into(),
+            Cell::Done => "✓".into(),
+        }
+    }
+
+    /// The number shown, when there is one.
+    pub fn pct(self) -> Option<u8> {
+        match self {
+            Cell::Fresh(n) | Cell::Stale(n) | Cell::Old(n) | Cell::Frozen(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// The cell for an agent in `state` (`@agent_state`, the pause folded in)
+/// with its `report` (None: none), its turn's start `started`
+/// (`@agent_turn_start`, else its state stamp; None unknown), its
+/// children's mean progress `kids` (a parent's span, [`kids_progress`]), at
+/// `now`; `enforced`: its harness can be made to report (Claude Code's
+/// hooks, [`enforced`]). Working (`running`): the number, by the report's
+/// age; with none, `⋯` while the turn is under [`FIRST_REPORT`] old, else
+/// `?%` where reporting is enforced and `⋯` still where it is not (an agent
+/// that cannot report is never flagged for not reporting). Asking: the last
+/// number frozen (no report: no cell). Done: `✓`. Any other state (idle,
+/// failed, paused, a shell): no cell.
+pub fn cell(state: &str, report: Option<&Report>, started: Option<i64>, kids: Option<f64>, now: f64, enforced: bool) -> Option<Cell> {
+    let shown = |r: &Report| r.value(kids).min(CAP);
+    match state {
+        "done" => Some(Cell::Done),
+        "needs-input" => report.map(|r| Cell::Frozen(shown(r))),
+        "running" => Some(match report {
+            Some(r) => {
+                let age = now - r.at as f64;
+                if age > OLD_AFTER as f64 {
+                    Cell::Old(shown(r))
+                } else if age > STALE_AFTER as f64 {
+                    Cell::Stale(shown(r))
+                } else {
+                    Cell::Fresh(shown(r))
+                }
+            }
+            None if !enforced => Cell::Starting,
+            None => match started.filter(|&t| t > 0) {
+                Some(t) if now - (t as f64) < FIRST_REPORT as f64 => Cell::Starting,
+                _ => Cell::Unknown,
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// Reporting can be ENFORCED on this agent (Unit C's hooks are Claude
+/// Code's): its `@agent_kind` is `claude` (Claude Code's own hooks set it)
+/// and its harness ([`crate::model::Harness::of`]) is `claude` or `abby`
+/// (abby runs Claude Code: its kind is `claude`, `@agent_harness` names
+/// it). Codex, opencode, grok, copilot, agy and anything unknown: not.
+pub fn enforced(kind: &str, harness: crate::model::Harness) -> bool {
+    kind.trim() == "claude" && matches!(harness.name(), "claude" | "abby")
+}
+
+/// A parent's children's mean progress (0..=1) for its span: its TAB
+/// children (the windows whose `@agent_child` is `parent`, each once
+/// however many sessions it is linked into), each by [`child_progress`].
+/// None when it has none.
+pub fn kids_progress(parent: &str, all: &[Window]) -> Option<f64> {
+    kids_at(parent, all, 0)
+}
+
+fn kids_at(parent: &str, all: &[Window], depth: u8) -> Option<f64> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut sum = 0.0;
+    for w in all.iter().filter(|w| w.child == parent && w.id != parent) {
+        if seen.contains(&w.id.as_str()) {
+            continue;
+        }
+        seen.push(&w.id);
+        sum += child_at(w, all, depth);
+    }
+    (!seen.is_empty()).then(|| sum / seen.len() as f64)
+}
+
+/// One child's own progress as its parent counts it (0..=1): done (its
+/// state `done`, or idle with a finish agent-spawn recorded,
+/// `@agent_spawn_result`) 1; else its report's number (its own span filled
+/// from ITS children, a few levels deep), capped at [`CAP`]; no report 0.
+pub fn child_progress(w: &Window, all: &[Window]) -> f64 {
+    child_at(w, all, 0)
+}
+
+fn child_at(w: &Window, all: &[Window], depth: u8) -> f64 {
+    if w.state == "done" || (w.state == "idle" && !w.spawn_result.is_empty()) {
+        return 1.0;
+    }
+    let Some(r) = w.progress.as_ref() else { return 0.0 };
+    let kids = if r.until.is_some() && depth + 1 < DEPTH { kids_at(&w.id, all, depth + 1) } else { None };
+    f64::from(r.value(kids).min(CAP)) / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tmux::tests::row;
+
+    fn rep(pct: u8, at: i64, ts: i64, until: Option<u8>, label: &str) -> Report {
+        Report { pct, at, turn_start: ts, until, label: label.into() }
+    }
+
+    #[test]
+    fn parses_good_reports() {
+        assert_eq!(Report::parse("42 1000 900 - running tests"), Some(rep(42, 1000, 900, None, "running tests")));
+        assert_eq!(Report::parse("40 1000 900 80 3 kids out"), Some(rep(40, 1000, 900, Some(80), "3 kids out")));
+        // No label (with or without its separator), an unset turn (0).
+        assert_eq!(Report::parse("0 1000 0 -"), Some(rep(0, 1000, 0, None, "")));
+        assert_eq!(Report::parse("7 1000 0 - "), Some(rep(7, 1000, 0, None, "")));
+        // A label keeps its inner spaces; control characters are blanked.
+        assert_eq!(Report::parse("5 1 0 - a  b\tc").unwrap().label, "a  b c");
+        // Over 99 reads 99 (100 is never done); an until under pct is pct.
+        assert_eq!(Report::parse("100 1 0 -").unwrap().pct, 99);
+        assert_eq!(Report::parse("50 1 0 20 x").unwrap().until, Some(50));
+        assert_eq!(Report::parse("50 1 0 120 x").unwrap().until, Some(99));
+    }
+
+    #[test]
+    fn malformed_is_no_report() {
+        for raw in ["", " ", "42", "42 1000", "42 1000 900", "abc 1000 900 -", "-5 1000 900 -", "42 x 900 -",
+            "42 1000 y -", "42 1000 900 z", "42 1000 900 -7 x", "4.2 1000 900 -", "42  1000 900 -",
+            "99999999999999999999 1 0 -", "42 1000 900 80x"] {
+            assert_eq!(Report::parse(raw), None, "{raw:?}");
+        }
+    }
+
+    /// A report stands whatever turn it was stamped in: a peer's message
+    /// restamps `@agent_turn_start` mid-ask, and only the indicator's unset
+    /// says a new ask began.
+    #[test]
+    fn a_report_with_another_turn_stamp_still_shows() {
+        let w = |p: &str, ts: &str| Window::parse(&row("main", 1, "@1", &[("state", "running"), ("progress", p), ("turn_start", ts)])).unwrap();
+        let cell_of = |w: &Window, now: f64| crate::view::Agent::from_window(w, false, None, now).progress_cell(now);
+        // Reported at 1500 in the turn stamped 1000; a peer's message then
+        // restamped the window's turn 2000. Still ` 60%`, aged from 1500.
+        let x = w("60 1500 1000 - running tests", "2000");
+        assert_eq!(x.progress.as_ref().map(|r| (r.pct, r.at, r.turn_start)), Some((60, 1500, 1000)));
+        assert_eq!(cell_of(&x, 1600.0), Some(Cell::Fresh(60)));
+        assert_eq!(cell_of(&x, 2100.0), Some(Cell::Stale(60)));
+        assert_eq!(cell_of(&x, 2500.0), Some(Cell::Old(60)));
+        assert_eq!(Cell::Fresh(60).text(), " 60%");
+        // Stamped 0, or before the window's turn: still the report.
+        assert!(w("42 1000 0 - x", "900").progress.is_some());
+        assert!(w("42 850 900 - x", "900").progress.is_some());
+        assert!(w("42 1000 900 - x", "").progress.is_some());
+        assert!(w("junk", "900").progress.is_none());
+    }
+
+    #[test]
+    fn a_parents_span_fills_from_its_kids() {
+        let r = rep(40, 1, 0, Some(80), "");
+        assert_eq!((r.value(None), r.value(Some(0.0)), r.value(Some(0.5)), r.value(Some(1.0))), (40, 40, 60, 80));
+        assert_eq!(r.value(Some(0.33)), 53); // 40 + 13.2, rounded down
+        assert_eq!((r.value(Some(7.0)), r.value(Some(f64::NAN))), (80, 40));
+        // No span: the kids say nothing.
+        assert_eq!(rep(40, 1, 0, None, "").value(Some(1.0)), 40);
+    }
+
+    const NOW: f64 = 10_000.0;
+
+    #[test]
+    fn the_cell_by_state_and_age() {
+        let at = |age: i64| rep(42, NOW as i64 - age, 0, None, "");
+        let c = |st: &str, r: Option<&Report>, started: Option<i64>| cell(st, r, started, None, NOW, true);
+        // Working: by the report's age.
+        assert_eq!(c("running", Some(&at(0)), None), Some(Cell::Fresh(42)));
+        assert_eq!(c("running", Some(&at(300)), None), Some(Cell::Fresh(42)));
+        assert_eq!(c("running", Some(&at(301)), None), Some(Cell::Stale(42)));
+        assert_eq!(c("running", Some(&at(900)), None), Some(Cell::Stale(42)));
+        assert_eq!(c("running", Some(&at(901)), None), Some(Cell::Old(42)));
+        // No report: `⋯` under a minute into the turn, then `?%`.
+        assert_eq!(c("running", None, Some(NOW as i64 - 59)), Some(Cell::Starting));
+        assert_eq!(c("running", None, Some(NOW as i64 - 60)), Some(Cell::Unknown));
+        assert_eq!(c("running", None, None), Some(Cell::Unknown));
+        // Asking: frozen however old; with none, no cell.
+        assert_eq!(c("needs-input", Some(&at(5000)), None), Some(Cell::Frozen(42)));
+        assert_eq!(c("needs-input", None, None), None);
+        // Done: ✓, report or not.
+        assert_eq!(c("done", None, None), Some(Cell::Done));
+        assert_eq!(c("done", Some(&at(0)), None), Some(Cell::Done));
+        // Anything else: no cell.
+        for st in ["idle", "failed", "paused", ""] {
+            assert_eq!(c(st, Some(&at(0)), None), None, "{st}");
+        }
+        // The cap: never over 95 before done, asking included.
+        let high = rep(99, NOW as i64, 0, None, "");
+        assert_eq!(c("running", Some(&high), None), Some(Cell::Fresh(95)));
+        assert_eq!(c("needs-input", Some(&high), None), Some(Cell::Frozen(95)));
+        // A parent's span: shown = 40 + 40 × kids.
+        let p = rep(40, NOW as i64, 0, Some(80), "");
+        assert_eq!(cell("running", Some(&p), None, Some(0.5), NOW, true), Some(Cell::Fresh(60)));
+        assert_eq!(cell("running", Some(&p), None, None, NOW, true), Some(Cell::Fresh(40)));
+        // Not enforced (not Claude Code): never `?%`, `⋯` however old; a
+        // report shows as anywhere.
+        assert_eq!(cell("running", None, Some(NOW as i64 - 5000), None, NOW, false), Some(Cell::Starting));
+        assert_eq!(cell("running", None, None, None, NOW, false), Some(Cell::Starting));
+        assert_eq!(cell("running", Some(&at(400)), None, None, NOW, false), Some(Cell::Stale(42)));
+    }
+
+    #[test]
+    fn the_cells_text() {
+        use crate::text::wez::dwidth;
+        let all = [(Cell::Fresh(42), " 42%", "42"), (Cell::Fresh(5), "  5%", "5"), (Cell::Stale(42), " 42%", "42"),
+            (Cell::Old(42), "~42%", "~42"), (Cell::Old(5), " ~5%", "~5"), (Cell::Frozen(95), " 95%", "95"),
+            (Cell::Starting, "   ⋯", "⋯"), (Cell::Unknown, "  ?%", "?"), (Cell::Done, "   ✓", "✓")];
+        for (c, long, short) in all {
+            assert_eq!((c.text().as_str(), c.short().as_str()), (long, short));
+            assert_eq!(dwidth(&c.text()), WIDTH, "{c:?}");
+        }
+    }
+
+    /// `dump --json` carries the report and the turn's start.
+    #[test]
+    fn the_json_dump_carries_it() {
+        let w = Window::parse(&row("main", 1, "@1", &[("state", "running"), ("progress", "40 1000 900 80 kids out"), ("turn_start", "900")])).unwrap();
+        let a = crate::view::Agent::from_window(&w, false, None, 1000.0);
+        assert_eq!(a.progress_cell(1000.0), Some(Cell::Fresh(40)));
+        let j = a.to_json().to_json();
+        assert!(j.contains(r#""turn_start":900"#) && j.contains(r#""progress":{"pct":40,"at":1000,"turn_start":900,"until":80,"label":"kids out","kids":null}"#), "{j}");
+        let none = Window::parse(&row("main", 1, "@1", &[("state", "running")])).unwrap();
+        assert!(crate::view::Agent::from_window(&none, false, None, 1000.0).to_json().to_json().contains(r#""progress":null"#));
+    }
+
+    /// `?%` only where reporting is enforced: Claude Code (abby too, which
+    /// runs it); every other harness, an unknown one, a pending space's
+    /// claude: `⋯`.
+    #[test]
+    fn only_claude_code_is_flagged() {
+        use crate::model::Harness;
+        assert!(enforced("claude", Harness::of("", "claude")));
+        assert!(enforced(" claude ", Harness::of("abby", "claude")));
+        for (h, k) in [("", "codex"), ("", "opencode"), ("", "grok"), ("copilot", ""), ("agy", ""), ("", ""), ("", "mystery"),
+            ("agy", "claude"), ("codex", "claude")] {
+            assert!(!enforced(k, Harness::of(h, k)), "{h:?} {k:?}");
+        }
+        let at = |kind: &str, harness: &str| {
+            let w = Window::parse(&row("main", 1, "@1", &[("state", "running"), ("kind", kind), ("harness", harness), ("turn_start", "100")])).unwrap();
+            crate::view::Agent::from_window(&w, false, None, 1000.0).progress_cell(1000.0)
+        };
+        assert_eq!(at("claude", ""), Some(Cell::Unknown));
+        assert_eq!(at("claude", "abby"), Some(Cell::Unknown));
+        for (k, h) in [("codex", ""), ("opencode", ""), ("grok", ""), ("", "copilot"), ("", "agy"), ("", "")] {
+            assert_eq!(at(k, h), Some(Cell::Starting), "{k:?} {h:?}");
+        }
+    }
+
+    #[test]
+    fn kids_progress_is_their_mean() {
+        let p = |id: &str, set: &[(&str, &str)]| crate::tmux::Window::parse(&row("main", 1, id, set)).unwrap();
+        let all = vec![
+            p("@1", &[("state", "running"), ("progress", "40 100 0 80 waiting")]),
+            p("@2", &[("state", "running"), ("child", "@1"), ("progress", "50 100 0 - a")]),
+            // The same child linked into a second session: counted once.
+            crate::tmux::Window::parse(&row("work", 3, "@2", &[("state", "running"), ("child", "@1"), ("progress", "50 100 0 - a")])).unwrap(),
+            p("@3", &[("state", "done"), ("child", "@1")]),
+            p("@4", &[("state", "running"), ("child", "@1")]),
+            p("@5", &[("state", "idle"), ("child", "@1"), ("spawn_result", "read")]),
+            p("@6", &[("state", "running")]),
+        ];
+        // (0.5 + 1 + 0 + 1) / 4.
+        assert_eq!(kids_progress("@1", &all), Some(0.625));
+        assert_eq!(kids_progress("@6", &all), None);
+        // A child's own span fills from ITS children; capped at 95.
+        let deep = vec![
+            p("@1", &[("state", "running"), ("progress", "0 100 0 90 x")]),
+            p("@2", &[("state", "running"), ("child", "@1"), ("progress", "20 100 0 99 y")]),
+            p("@3", &[("state", "done"), ("child", "@2")]),
+        ];
+        assert_eq!(child_progress(&deep[1], &deep), 0.95);
+        assert_eq!(kids_progress("@1", &deep), Some(0.95));
+    }
+}

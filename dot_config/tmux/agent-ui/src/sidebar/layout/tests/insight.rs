@@ -122,7 +122,9 @@ fn the_context_is_never_drawn() {
     for w in 20u16..=60 {
         for h in [8u16, 30] {
             let f = layout(&v, w, h, &Opts::default());
-            assert!(texts(&f).iter().all(|l| !l.contains('%') && !l.contains('█')), "{w}x{h}: {:#?}", texts(&f));
+            // (The working card's own % DONE cell, `?%` with no report, is
+            // no context meter.)
+            assert!(texts(&f).iter().all(|l| !l.replace("?%", "").contains('%') && !l.contains('█')), "{w}x{h}: {:#?}", texts(&f));
         }
     }
 }
@@ -200,7 +202,9 @@ fn the_badge_clicks_into_the_diff() {
     let rows = agent_rows(a1, cx, false, 0, Ink::Pal("peach"), None);
     let l = rows[0].text();
     assert!(rows.len() == 1 && l.contains("Sidebar") && l.contains("+48 −12 ") && col(&l, "+48") < col(&l, "working"), "{l:?}");
-    assert!(l.contains("f ⠋ working"), "{l:?}");
+    // (Its % cell at the right end, `?%`: no report this turn; the file
+    // count gives way to it.)
+    assert!(l.contains("−12 ⠋ working") && l.trim_end().ends_with("?%"), "{l:?}");
     assert_eq!(rows[0].target_at(col(&l, "+48")).cloned(), diff("@1"));
     assert_eq!(rows[0].target_at(col(&l, "Sidebar")).cloned(), go("@1"));
     // At 34 the title wins: no badge.

@@ -355,6 +355,17 @@ pub struct Agent {
     /// root's card, which carries the mark, so a child's own is ignored
     /// everywhere (its card, the folds, the counts).
     pub back: Option<i64>,
+    /// `@agent_progress`: its own % done report
+    /// ([`crate::progress::Report::parse`]); None: none (unset by the
+    /// indicator when a new ask begins, or malformed).
+    pub progress: Option<crate::progress::Report>,
+    /// `@agent_turn_start`: when its current turn began (None: unset).
+    pub turn_start: Option<i64>,
+    /// A PARENT's tab children's mean progress (0..=1,
+    /// [`crate::progress::kids_progress`]), what fills its report's span
+    /// (`until`). Set by [`ViewModel::build`] for a report with a span;
+    /// None otherwise, and from [`Agent::from_window`] alone.
+    pub kids_progress: Option<f64>,
 }
 
 /// What an ex-child's card says once its parent's agent is gone
@@ -522,7 +533,21 @@ impl Agent {
             orphan: text::sanitize(&w.kid_orphan),
             away: None,
             back: w.snooze_back.filter(|_| w.child.is_empty()),
+            progress: w.progress.clone(),
+            turn_start: w.turn_start,
+            kids_progress: None,
         }
+    }
+
+    /// Its % done cell at `now` ([`crate::progress::cell`]): by its state,
+    /// its report, the turn's start (`@agent_turn_start`, else its
+    /// state stamp) and, for a parent with a span, its children's progress.
+    pub fn progress_cell(&self, now: f64) -> Option<crate::progress::Cell> {
+        let started = self.turn_start.filter(|&t| t > 0).or(self.since);
+        // (`?%` only where reporting is enforced: Claude Code, not a pending
+        // space's claude still creating its space.)
+        let enforced = crate::progress::enforced(&self.kind, self.harness) && self.pending.is_none() && self.session != crate::tmux::PENDING;
+        crate::progress::cell(&self.state, self.progress.as_ref(), started, self.kids_progress, now, enforced)
     }
 
     /// The title a kid row shows: its task (`@agent_spawn_task`), else its
@@ -647,6 +672,10 @@ impl Agent {
                 ("resets_at", l.resets_at), ("type", &l.kind), ("since", l.since), ("lifted", l.lifted)])),
             ("child_of", self.child_of.clone()),
             ("kids", self.kids.map(|k| obj![("total", k.total), ("running", k.running)])),
+            ("turn_start", self.turn_start),
+            ("progress", self.progress.as_ref().map(|r| obj![
+                ("pct", r.pct), ("at", r.at), ("turn_start", r.turn_start), ("until", r.until), ("label", &r.label),
+                ("kids", self.kids_progress)])),
         ]
     }
 }
@@ -1457,6 +1486,12 @@ impl ViewModel {
             depth: kid_depth(&snap.windows, &w.id, &kids),
             // (A child is never marked: [`Agent::back`].)
             back: w.snooze_back.filter(|_| !kid(w)),
+            // (A parent's span fills from its tab children's own reports.)
+            kids_progress: w
+                .progress
+                .as_ref()
+                .filter(|r| r.until.is_some())
+                .and_then(|_| crate::progress::kids_progress(&w.id, &snap.windows)),
             ..Agent::from_window(w, blink, cw, now)
         };
 

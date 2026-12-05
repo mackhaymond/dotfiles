@@ -97,7 +97,10 @@ fn a_pending_space_is_a_group_at_its_number() {
         // The card: the claude's, two rows, one colour, both clicking through.
         let (c1, c2) = (&f.rows[y + 1], &f.rows[y + 2]);
         assert_eq!(c1.covers, [("pending".to_string(), "@6".to_string())]);
-        assert!(c1.text().contains(" f ") && c1.text().contains("Rust CLI fizz") && c1.text().contains("working"), "{:?}", c1.text());
+        assert!(c1.text().contains(" f ") && c1.text().contains("Rust CLI fizz") && c1.text().contains('⠋'), "{:?}", c1.text());
+        // (Its % cell: `⋯`, never `?%`: a pending space's claude is not
+        // flagged for not reporting while it creates its space.)
+        assert!(c1.text().trim_end().ends_with('⋯') && !c1.text().contains("?%"), "{w}: {:?}", c1.text());
         assert!(c2.text().contains(&format!("{PROMPT_MARK}make a rust cli")), "{w}: {:?}", c2.text());
         assert_eq!((c1.target_at(4), c2.target_at(4), c1.bg), (Some(&go6()), Some(&go6()), c2.bg));
         // The dock: every space a row in ⌘N order, the pending one at 3.

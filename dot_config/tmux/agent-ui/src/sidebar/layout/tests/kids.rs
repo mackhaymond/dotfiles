@@ -176,7 +176,8 @@ fn folded_family_is_one_card_with_a_chip() {
     let f = layout(&v, 44, 60, &Opts::default());
     let t = texts(&f);
     let p = parent_row(&f, &t);
-    assert!(t[p].contains("Abby orchestrator ↳ 4 · 3 working"), "{:?}", t[p]);
+    // (The title gives way to the % cell, `?%`: no report this turn.)
+    assert!(t[p].contains("Abby orches… ↳ 4 · 3 working ⠋   ?%"), "{:?}", t[p]);
     assert!(!t[p].contains('⚙'), "no gear while children are busy: {:?}", t[p]);
     assert!(f.rows[p].segs.iter().any(|s| s.text == " ↳ 4 · 3 working" && s.fg == Ink::Pal("teal") && !s.bold), "{:?}", f.rows[p].segs);
     assert!(t[p + 1].contains("› Bash cargo test"), "the busiest child's doing: {:?}", t[p + 1]);
@@ -281,18 +282,18 @@ fn the_plans_family_at_44_columns() {
     let block = |o: &Opts| {
         let f = layout(&v, 44, 60, o);
         let t: Vec<String> = f.rows.iter().map(|r| initials(&r.text())).collect();
-        let p = t.iter().position(|l| l.contains("Abby orchestrator ↳")).unwrap();
+        let p = t.iter().position(|l| l.contains("Abby orches… ↳")).unwrap();
         let n = t[p..].iter().position(|l| l.contains("Plain agent")).unwrap();
         t[p..p + n].iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>()
     };
     // (A tile row's text up to its last cell: 42 cells, its right side flush.)
     let line = |l: &str, r: &str| format!("{l}{}{r}", " ".repeat(42 - l.chars().count() - r.chars().count()));
     assert_eq!(block(&Opts::default()), [
-        " ▎  a  Abby orchestrator ↳ 4 · 3 working ⠋".to_string(),
+        " ▎  a  Abby orches… ↳ 4 · 3 working ⠋   ?%".to_string(),
         line(" ▎ [A] › Bash cargo test", "1m"),
     ]);
     assert_eq!(block(&open(&["@1"])), [
-        " ▎  a  Abby orchestrator ↳ 4 · 3 working ⠋".to_string(),
+        " ▎  a  Abby orches… ↳ 4 · 3 working ⠋   ?%".to_string(),
         line(" ▎ [A] › Bash cargo test", "1m"),
         line(" ▎     ↳ C Parser rewrite", "⠋ 2m"),
         line(" ▎       ↳ C Fixture gen", "⠋ 5m"),

@@ -240,7 +240,10 @@ fn once_renders_the_fixture() {
         assert!(lines[agents..].iter().any(|l| l.starts_with(t)), "{t}: {lines:#?}");
     }
     let s_row = lines.iter().find(|l| l.starts_with(" ▎  s  Long running")).unwrap();
-    assert!(s_row.contains(" ⚙ ") && s_row.ends_with("⠋ working  "), "{s_row:?}");
+    // (Working: its % DONE cell at the right end, `⋯`: no report, and no
+    // `@agent_kind` here, so not Claude Code, never flagged `?%`; the word
+    // gone to its spinner for the title.)
+    assert!(s_row.contains(" ⚙ ") && s_row.ends_with("⠋    ⋯  "), "{s_row:?}");
     assert!(!lines.iter().any(|l| l.ends_with(" idle  ")), "no idle word: {lines:#?}");
     for t in ["work", "zeta"] {
         let y = group(&lines, t);

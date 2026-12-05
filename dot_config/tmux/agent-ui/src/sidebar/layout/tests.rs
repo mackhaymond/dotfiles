@@ -42,7 +42,10 @@ fn idle_says_nothing_and_every_state_has_its_rail() {
                     seen.1 += 1;
                     assert!(rails.iter().all(|s| **s == seg("▎", word.hue)), "{ctx}: {rails:?}");
                     let full = bold(format!("{} {}", word.glyph, word.word), word.hue);
-                    assert!(r.segs.contains(&full) || r.segs.contains(&bold(word.glyph, word.hue)), "{ctx}: {:?}", r.segs);
+                    // (A working card with a % cell drops its word, glyph
+                    // and all, before the cell when narrow.)
+                    let dropped = word.working() && a.progress_cell(v.now).is_some() && r.text().contains('%');
+                    assert!(r.segs.contains(&full) || r.segs.contains(&bold(word.glyph, word.hue)) || dropped, "{ctx}: {:?}", r.segs);
                     assert!(r.segs.iter().any(|s| s.bold && s.fg == Ink::Pal("text")), "{ctx}: a bold title {:?}", r.segs);
                 }
             }
@@ -633,7 +636,9 @@ fn quiet_is_roomy() {
     // the spinner and its word bold; its message under it with the age, in
     // `sub`; the next card right under that. A canvas margin either side.
     let r = find(&f, "Tmux Agent Sidebar");
-    assert!(t[r].starts_with(" ▎ Tmux Agent Sidebar") && t[r].ends_with("⠋ working █ "), "{:?}", t[r]);
+    // (Its % cell at the right end, `?%`: no report this turn; the title
+    // whole before the word, which goes to its spinner.)
+    assert!(t[r].starts_with(" ▎ Tmux Agent Sidebar") && t[r].ends_with("⠋   ?% █ "), "{:?}", t[r]);
     assert!(t[r + 1].starts_with(" ▎   Edit agent-roster.py") && t[r + 1].ends_with(" 2m █ "), "{:?}", t[r + 1]);
     assert_eq!((f.rows[r].bg, f.rows[r + 1].bg), (Some(Ink::Pal(MINE_BG)), Some(Ink::Pal(MINE_BG))));
     for y in [r, r + 1] {
@@ -642,13 +647,15 @@ fn quiet_is_roomy() {
     }
     assert!(f.rows[r + 1].segs.contains(&seg("Edit agent-roster.py", "sub")) && f.rows[r + 1].segs.contains(&seg(" 2m", "sub")), "{:?}", f.rows[r + 1].segs);
     assert_eq!((f.rows[r].segs[1].clone(), f.rows[r + 1].segs[1].clone()), (seg("▎", "blue"), seg("▎", "blue")));
-    assert!(f.rows[r].segs.contains(&bold("Tmux Agent Sidebar", "text")) && f.rows[r].segs.contains(&bold("⠋ working", "blue")), "{:?}", f.rows[r].segs);
+    assert!(f.rows[r].segs.contains(&bold("Tmux Agent Sidebar", "text")) && f.rows[r].segs.contains(&bold("⠋", "blue")), "{:?}", f.rows[r].segs);
     assert_eq!((f.rows[r].segs[0].clone(), f.rows[r].segs.last().cloned()), (bare(1), Some(bare(1))));
     assert!(f.rows[r + 2].covers.len() == 1 && f.rows[r + 2].bg == Some(Ink::Pal("tile")), "{t:#?}");
-    // A title gives way to the state word (and the flag stays); working:
-    // a blue rail down a plain card, one colour (its group's first: `tile`).
-    let h = find(&f, "Handy.app Speech… ⚙");
-    assert!(t[h].ends_with("⠋ working  ") && t[h + 1].starts_with(" ▎   Bash swift build"), "{t:#?}");
+    // A title gives way to the state word and the % cell (and the flag
+    // stays; the word goes to its spinner first, the cell `?%`: no report);
+    // working: a blue rail down a plain card, one colour (its group's
+    // first: `tile`).
+    let h = find(&f, "Handy.app Speech Co… ⚙");
+    assert!(t[h].ends_with("⠋   ?%  ") && t[h + 1].starts_with(" ▎   Bash swift build"), "{t:#?}");
     assert_eq!((f.rows[h].bg, f.rows[h].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
     assert_eq!((f.rows[h + 1].bg, f.rows[h + 1].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
     // Recently done and visited (idle): the word, its message, a green
@@ -2428,7 +2435,8 @@ fn the_spinner_turns_only_working_rows() {
     let working: Vec<usize> = (0..58).filter(|&y| f0.rows[y].anim).collect();
     assert_eq!(changed, working);
     assert_eq!(working.len(), 2);
-    assert!(f1.rows[working[0]].text().contains("⠙ working"));
+    // (Its word gone to the spinner beside its % cell, `?%`.)
+    assert!(f1.rows[working[0]].text().contains("⠙   ?%"), "{:?}", f1.rows[working[0]].text());
     // SPIN wraps.
     let f10 = layout(&v, 34, 58, &Opts { spin: 10, ..Opts::default() });
     assert_eq!(f10.rows, f0.rows);
@@ -3144,9 +3152,10 @@ fn paused_cards_are_violet_and_never_need_you() {
                 assert!(s.fg != Ink::Pal("green"), "{title}: never green {ctx}");
             }
         }
-        // Still running with the flag: working, as before.
+        // Still running with the flag: working, as before (its spinner; the
+        // word gives way to its title and % cell).
         let h = find(&f, "Handy.app Spee");
-        assert!(t[h].contains("working") && f.rows[h].segs[1] == seg("▎", "blue"), "{ctx}");
+        assert!(t[h].contains('⠋') && t[h].contains("?%") && f.rows[h].segs[1] == seg("▎", "blue"), "{ctx}");
         // The space's header counts the paused bucket, after working.
         let m = head(&f, "main");
         assert!(f.rows[m].segs.contains(&seg("⏸3", "violet")), "{:?}", f.rows[m].segs);
@@ -3446,5 +3455,6 @@ mod keys;
 mod kids;
 mod pending;
 mod pinned;
+mod progress;
 mod limit;
 mod stale;

@@ -145,8 +145,9 @@ impl StashEntry {
 pub fn pick_title(label: &str, desc: &str, tool: &str, sess: &str, widx: u32, cwd: &str) -> (String, String) {
     // `${label##*/}`: after the last slash.
     let bare = label.rsplit('/').next().unwrap_or(label);
-    const GENERIC: [&str; 19] = [
-        "", "zsh", "bash", "sh", "fish", "-zsh", "home", "login", "New Session", "New session", "Claude Code", "claude",
+    // (`new`: a desk tab's fresh agent, the placeholder its title starts as.)
+    const GENERIC: [&str; 20] = [
+        "", "zsh", "bash", "sh", "fish", "-zsh", "home", "login", "New Session", "New session", "new", "Claude Code", "claude",
         "codex", "grok", "copilot", "agy", "opencode", "abby", "gemini",
     ];
     if !(GENERIC.contains(&bare) || bare == tool) {
@@ -298,6 +299,10 @@ pub(crate) mod tests {
         let t = |label: &str, desc: &str, tool: &str, cwd: &str| pick_title(label, desc, tool, "work", 3, cwd);
         assert_eq!(t("proj/Canvas sync", "what it did", "claude", "/x"), ("proj/Canvas sync".into(), "what it did".into()));
         assert_eq!(t("New Session", "Fix the parser", "claude", "/x"), ("Fix the parser".into(), String::new()));
+        // A desk tab's placeholder title (`~/new` → `new`) is generic too.
+        assert_eq!(t("~/new", "Book the flight", "claude", "/x"), ("Book the flight".into(), String::new()));
+        assert_eq!(t("new", "", "claude", "/u/desk"), ("claude in desk (work:3)".into(), String::new()));
+        assert_eq!(t("proj/new parser", "d", "claude", "/x"), ("proj/new parser".into(), "d".into()));
         assert_eq!(t("a/codex", "", "codex", "/tmp/proj"), ("codex in proj (work:3)".into(), String::new()));
         assert_eq!(t("home", "", "", "/tmp/proj"), ("home shell of work".into(), String::new()));
         assert_eq!(t("zsh", "", "", "/tmp/proj"), ("shell in proj (work:3)".into(), String::new()));
