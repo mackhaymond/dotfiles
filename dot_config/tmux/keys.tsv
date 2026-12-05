@@ -32,6 +32,7 @@ Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
+Jump	hyper P	Appshot: front window into an agent tab			last-used tab (60 s) else new desk tab; any app (Karabiner)
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
 Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 letters
