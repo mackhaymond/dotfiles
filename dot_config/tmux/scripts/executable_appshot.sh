@@ -74,11 +74,12 @@ fi
 
 win="$(yabai -m query --windows --window 2>/dev/null)"
 wid="$(jq -r 'select(.pid == '"$pid"') | .id // empty' <<<"$win" 2>/dev/null)"
+ywin="$wid" # set only when yabai's focused window IS the shot window (its frame is usable)
 if [[ -z "$wid" ]]; then # yabai doesn't manage it: ask AX for the app's key window
   wid="$(cua-ax focus --pid "$pid" 2>/dev/null | jq -r '.focused_window.window_id // .main_window.window_id // empty')"
 fi
 app="$(jq -r '.name // "app"' <<<"$front")"
-title="$(jq -r '.title // empty' <<<"$win" 2>/dev/null)"
+title="$([[ -n "$ywin" ]] && jq -r '.title // empty' <<<"$win" 2>/dev/null)"
 [[ -n "$wid" ]] || { say error "can't find $app's window"; exit 1; }
 
 stamp="$(date +%Y%m%d-%H%M%S)"
@@ -89,11 +90,62 @@ txt="$DIR/$stamp-$slug.txt"
 if ! screencapture -x -o -l "$wid" "$png" 2>/dev/null || [[ ! -s "$png" ]]; then
   say error "capture failed (Screen Recording for WezTerm?)"; exit 1
 fi
+mark captured
+
+if ((!send)); then printf '%s\n' "$png"; exit 0; fi
+
+# Everything above is what must happen BEFORE the switch (the window has to be
+# on screen to shoot). Everything slow-but-optional (blank check, AX text) runs
+# AFTER WezTerm is in front, so the switch lands ~250 ms after the press.
+
+# Bring WezTerm forward: ONE yabai call focusing WezTerm's window on the
+# `terminal` space (the scripting addition switches the space with no swoosh).
+# Not `open -b`: activating WezTerm across Spaces let Zen's ghost window
+# re-activate Zen and bounce Mack back to the space he shot from.
+wez="$(yabai -m query --windows --space terminal 2>/dev/null \
+       | jq -c '[.[] | select(.app | test("^(WezTerm|wezterm-gui)$"))] | .[0] // empty')"
+wz="$(jq -r '.id // empty' <<<"$wez" 2>/dev/null)"
+
+# The fly-in (Hammerspoon appshotFly in init.lua): the shot lifts off the window
+# with a white glow and shrinks into the prompt box at the bottom of WezTerm.
+# Backgrounded, so it plays while the space switches. Only with yabai's frame
+# for the shot window (the AX fallback has none). APPSHOT_ANIM=0 turns it off.
+if [[ "${APPSHOT_ANIM:-1}" == 1 && -n "$wez" && -n "$ywin" ]]; then
+  fly="$(jq -rn --argjson a "$(jq -c .frame <<<"$win")" --argjson b "$(jq -c .frame <<<"$wez")" \
+        '[$a.x, $a.y, $a.w, $a.h, $b.x + $b.w*0.25, $b.y + $b.h - 150, $b.w*0.5, 110]
+         | map(floor | tostring) | join(",")' 2>/dev/null)"
+  [[ -n "$fly" ]] && { hs -c "appshotFly('$png',$fly)" >/dev/null 2>&1 & }
+fi
+
+front_term() {
+  if [[ -n "$wz" ]]; then
+    yabai -m window --focus "$wz" >/dev/null 2>&1 || open -b "$TERM_BUNDLE"
+  else
+    open -b "$TERM_BUNDLE"
+  fi
+}
+
+# --- route ------------------------------------------------------------------
+now="$(date +%s)" target="" new=0
+if [[ -n "$client" ]] && ((now - cact <= RECENT)); then
+  cw="$(tmux display -p -c "$client" '#{window_id}|#{@agent_state}' 2>/dev/null)"
+  [[ -n "${cw#*|}" ]] && target="${cw%%|*}"
+fi
+if [[ -z "$target" ]]; then
+  dargs=(--switch); [[ -n "$client" ]] && dargs+=(--client "$client")
+  target="$("$SCRIPTS/desk-new.sh" "${dargs[@]}" 2>/dev/null)"
+  [[ "$target" == @* ]] || { say error "couldn't open a desk tab (shot saved: $png)"; exit 1; }
+  new=1
+else
+  tmux switch-client -c "$client" -t "$target" 2>/dev/null
+fi
+front_term
+mark fronted
+
+# --- after the switch: blank check + window text -------------------------------
 if [[ "$(cua-ax image-stats --path "$png" 2>/dev/null | jq -r .blank)" == true ]]; then
   say warn "$app's window came out blank (Screen Recording?) — sending anyway"
 fi
-
-mark captured
 # Window text from the AX tree: visible labels/values, de-duplicated, capped.
 {
   printf 'Appshot of %s%s — %s\n\n' "$app" "${title:+ \"$title\"}" "$(date '+%Y-%m-%d %H:%M')"
@@ -103,39 +155,9 @@ mark captured
     | awk '!seen[$0]++' | head -c 60000
 } >"$txt"
 (($(wc -l <"$txt") > 2)) || rm -f -- "$txt"
-
-if ((!send)); then printf '%s\n' "$png"; exit 0; fi
-
 mark text
-# --- route ------------------------------------------------------------------
-now="$(date +%s)" target=""
-if [[ -n "$client" ]] && ((now - cact <= RECENT)); then
-  cw="$(tmux display -p -c "$client" '#{window_id}|#{@agent_state}' 2>/dev/null)"
-  [[ -n "${cw#*|}" ]] && target="${cw%%|*}"
-fi
 
-# Bring WezTerm forward the way hyper+` does: yabai jumps to the `terminal`
-# space (scripting addition, no swoosh) and focuses WezTerm's window there.
-# Not `open -b`: activating WezTerm across Spaces let Zen's ghost window
-# re-activate Zen and bounce Mack back to the space he shot from.
-front_term() {
-  "$HOME/code/various_scripts/yabai_workspace.sh" focus terminal >/dev/null 2>&1
-  local wz
-  wz="$(yabai -m query --windows --space terminal 2>/dev/null \
-        | jq -r '[.[] | select(.app | test("^(WezTerm|wezterm-gui)$"))] | .[0].id // empty')"
-  if [[ -n "$wz" ]]; then
-    yabai -m window --focus "$wz" >/dev/null 2>&1 || open -b "$TERM_BUNDLE"
-  else
-    open -b "$TERM_BUNDLE"
-  fi
-}
-
-if [[ -z "$target" ]]; then
-  dargs=(--switch); [[ -n "$client" ]] && dargs+=(--client "$client")
-  target="$("$SCRIPTS/desk-new.sh" "${dargs[@]}" 2>/dev/null)"
-  [[ "$target" == @* ]] || { say error "couldn't open a desk tab (shot saved: $png)"; exit 1; }
-  front_term # now, so the new tab boots in front of him rather than after
-  fronted=1
+if ((new)); then
   # Wait for the prompt box: the agent is born and its TUI footer has drawn
   # (not a dialog such as folder trust, whose "❯ Yes" would also match ❯).
   ready=0
@@ -145,24 +167,19 @@ if [[ -z "$target" ]]; then
          | grep -q -e '-- INSERT --' -e '? for shortcuts' -e '⏵⏵'; then
       ready=1; break
     fi
-    sleep 0.3
+    sleep 0.2
   done
   ((ready)) || { say warn "desk tab not ready; shot saved: $png"; exit 1; }
-  sleep 0.5
-else
-  tmux switch-client -c "$client" -t "$target" 2>/dev/null
-  front_term
-  fronted=1
+  sleep 0.3
 fi
 
-mark fronted
 pane="$(tmux display -p -t "$target" '#{pane_id}')"
 paste() { tmux set-buffer -b appshot -- "$1" && tmux paste-buffer -p -d -b appshot -t "$pane"; }
 paste "$png"
-sleep 0.4 # let Claude Code turn the path into [Image #N] before more text lands
-[[ -f "$txt" ]] && paste " (window text: $txt) "
-
-((${fronted:-0})) || front_term
+if [[ -f "$txt" ]]; then
+  sleep 0.15 # let Claude Code turn the path into [Image #N] before more text lands
+  paste " (window text: $txt) "
+fi
 mark pasted
-mkdir -p "$DIR"; echo "$(date +%H:%M:%S) $app$marks" >>"$DIR/timing.log"
+echo "$(date +%H:%M:%S) $app$marks" >>"$DIR/timing.log"
 say ok "$app → $(tmux display -p -t "$target" '#{?@agent_key,#{@agent_key},#{window_name}}')"
