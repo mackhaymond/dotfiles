@@ -13,7 +13,9 @@
 #                                        only the 2 h rule
 #
 # docs/agent-refresh.md has the rules in prose. In short: a visible, one-pane,
-# non-home claude tab (no abby), `idle` (so already seen) for 2 h+ (past the 1 h
+# non-home claude tab (no abby), on neither side of a delegation, that
+# agent-status shows `idle` (so already seen) and safe to close (status_ok),
+# for 2 h+ by an `<epoch> idle` @agent_since (past the 1 h
 # prompt-cache TTL: a resume then costs nothing extra), not on screen, running
 # an older version than ~/.local/bin/claude links to (or launched without
 # tmux-mcp's channel, which the resume adds), with nothing inside the
@@ -601,21 +603,22 @@ fi
 
 # --- windows ---------------------------------------------------------------------
 # One row per window (its active pane's fields: a candidate has one pane).
-# Free text last.
-set_if() { printf '#{?#{!=:#{%s},},%s ,}' "$1" "$2"; }
-FLAGS="$(set_if @agent_workflow workflow)$(set_if @agent_cua cua)$(set_if @agent_limit rate-limited)$(set_if @agent_limit_lifted rate-limited)$(set_if @agent_paused paused)$(set_if @agent_pending pending-prompt)$(set_if @agent_child delegated-child)$(set_if @agent_parent delegated-child)$(set_if @agent_kids delegating)$(set_if @agent_kids_hold delegating)"
+# Free text last. No state here: that is agent-status's (status_ok). FAMILY:
+# either side of a delegation (the links, not their state).
+FAMILY="#{?#{||:#{@agent_child},#{@agent_parent}},delegated-child,#{?#{@agent_kids},delegating,}}"
 HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents tasks scratch btop-popup pending #{@space_hidden_sessions} }},1,0}"
-ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_state}${US}#{@agent_since}${US}#{@agent_key}${US}${FLAGS}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
+ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_since}${US}#{@agent_key}${US}${FAMILY}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
 
 all_rows() { tmux list-windows -a -F "$ROW_FMT" 2>/dev/null; }
 row_of() { all_rows | awk -F"$US" -v w="$1" '$1 == w { print; exit }'; }
 parse_row() {
-    IFS="$US" read -r r_win r_sess r_hidden r_home r_panes r_linked r_clients r_pane r_ppid _ r_kind r_harness r_state r_since r_key r_flags r_title <<<"$1"
-    r_flags=${r_flags%% *}
-    r_epoch=""
-    case "$r_since" in
-        *' idle') r_epoch=${r_since%% *} ;;
-    esac
+    IFS="$US" read -r r_win r_sess r_hidden r_home r_panes r_linked r_clients r_pane r_ppid _ r_kind r_harness r_since r_key r_family r_title <<<"$1"
+    # Idle since when: only an `<epoch> idle` stamp dates it (a timestamp
+    # read, not a state: whether it shows idle is agent-status's). Any other
+    # stamp (`<epoch> done` left by a done put back, a running one) gives no
+    # epoch, so it is refused as "idle since when is unknown"
+    # (docs/agent-refresh.md rule 3).
+    case "$r_since" in *' idle') r_epoch=${r_since%% *} ;; *) r_epoch="" ;; esac
     case "$r_epoch" in ''|*[!0-9]*) r_epoch="" ;; *) r_epoch=$((10#$r_epoch)) ;; esac
     r_idle=""
     [ -n "$r_epoch" ] && r_idle=$(( $(now) - r_epoch ))
@@ -625,7 +628,39 @@ parse_row() {
 WHY=""
 no() { WHY="$*"; return 1; }
 
-# The cheap rules, on the parsed row.
+# The window's state is agent-status's (agent-state contract section 3), never
+# read here: it must SHOW idle (seen, nothing asked, not paused or limited,
+# nothing running) and be safe_to_close --deep (nothing of its own or of its
+# subagents out, no pause set holding it, no caffeinate child). One batch for
+# both. Missing, failing or slow: refused, never guessed safe.
+AS="${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}"
+status_line() {   # <batch line> -> st_code st_value st_why
+    st_code=${1%%$'\t'*}; st_why=${1#*$'\t'}; st_value=${st_why%%$'\t'*}; st_why=${st_why#*$'\t'}
+}
+status_ok() {   # <window>
+    local out
+    # shellcheck disable=SC2016  # the inner sh expands them
+    out=$(bounded 20 sh -c 'printf "%s show=idle\n%s safe_to_close\n" "$1" "$1" | "$2" batch --deep' _ "$1" "$AS" 2>/dev/null) \
+        && case "$out" in *$'\n'*) ;; *) false ;; esac || { no "agent-status unavailable"; return 1; }
+    status_line "${out%%$'\n'*}"
+    case "$st_code" in 0) ;; 1) no "state ${st_value:-unset}"; return 1 ;; *) no "agent-status: $st_why"; return 1 ;; esac
+    status_line "${out#*$'\n'}"
+    case "$st_code" in 0) ;; 1) no "$st_why"; return 1 ;; *) no "agent-status: $st_why"; return 1 ;; esac
+}
+# Shows idle now (the draft path's last re-check, seconds after last_look's
+# row_ok; no --deep). 1 = WHY: shows something else, or agent-status could
+# not say (2 broken source, 3 window gone, a timeout): never acted on.
+still_idle() {   # <window>
+    local out rc
+    out=$(bounded 20 "$AS" check "$1" show=idle 2>/dev/null); rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        1) no "it was just used (shows ${out%%$'\t'*})"; return 1 ;;
+        *) no "agent-status could not say (exit $rc)"; return 1 ;;
+    esac
+}
+
+# The cheap rules on the parsed row, then agent-status.
 row_ok() {
     [ "$r_hidden" = 0 ] || { no "in a hidden space ($r_sess)"; return 1; }
     [ -z "$r_home" ] || { no "a home tab"; return 1; }
@@ -633,14 +668,13 @@ row_ok() {
     [ "${r_linked:-1}" -le 1 ] 2>/dev/null || { no "linked into several sessions"; return 1; }
     [ "$r_kind" = claude ] || { no "not Claude Code (${r_kind:-no agent})"; return 1; }
     case "$r_harness" in ''|claude) ;; *) no "harness $r_harness"; return 1 ;; esac
-    [ "$r_state" = idle ] || { no "state ${r_state:-unset}"; return 1; }
-    [ -z "$r_flags" ] || { no "$r_flags"; return 1; }
+    [ -z "$r_family" ] || { no "$r_family"; return 1; }
     [ "${r_clients:-1}" = 0 ] || { no "on screen"; return 1; }
     [ -n "$r_epoch" ] || { no "idle since when is unknown"; return 1; }
     if [ "$force_idle" = 0 ] && [ "$r_idle" -lt "$MIN_IDLE" ]; then
         no "idle under $((MIN_IDLE / 3600))h"; return 1
     fi
-    return 0
+    status_ok "$r_win"
 }
 
 # --- processes -----------------------------------------------------------------
@@ -1402,7 +1436,8 @@ last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
     else
         has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; }
     fi
-    [ "$(tmux display-message -p -t "$2" "#{@agent_state}${US}#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "idle${US}0${US}$1" ] \
+    # The state: row_ok's agent-status batch above, moments ago (no second call).
+    [ "$(tmux display-message -p -t "$2" "#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "0${US}$1" ] \
         && same_proc "$4" "$5" || { no "it was just used"; return 1; }
 }
 
@@ -1437,9 +1472,10 @@ restart() {
         if ! keep_draft "$j" "$win" "$r_pane"; then
             rm -f "$j"; no "its draft cannot be carried over: $WHY"; return 3
         fi
-        if ! { [ "$(tmux display-message -p -t "$r_pane" "#{@agent_state}${US}#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "idle${US}0${US}$win" ] \
-                && same_proc "$pid" "$s_pstart"; }; then
-            rm -f "$j" "$j_draft_file"; no "changed at the last moment: it was just used"; return 3
+        if ! still_idle "$win" \
+            || ! { [ "$(tmux display-message -p -t "$r_pane" "#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "0${US}$win" ] \
+                   && same_proc "$pid" "$s_pstart" || no "it was just used"; }; then
+            rm -f "$j" "$j_draft_file"; no "changed at the last moment: $WHY"; return 3
         fi
     fi
     kill -TERM "$pid" 2>/dev/null
@@ -1610,7 +1646,7 @@ fi
 agents=$(all_rows | awk -F"$US" -v OFS="$US" -v only="$only" '
     only != "" ? $1 == only : ($11 != "" && $3 == 0) {
         if (seen[$1]++) next
-        t = ($14 ~ / idle$/) ? $14 + 0 : 9999999999
+        t = ($13 ~ / idle$/) ? $13 + 0 : 9999999999
         print t, $0 }' | sort -t"$US" -k1,1n -s)
 agents=$(printf '%s\n' "$agents" | sed "s/^[0-9]*$US//")
 

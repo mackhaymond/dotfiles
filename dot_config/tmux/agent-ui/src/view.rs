@@ -3,9 +3,10 @@
 //! Built from one [`Snapshot`] (agent-roster.py `Roster.load` +
 //! `Strip.strip_model`), plus the git cache and the event log:
 //!
-//! - `needs`: agent-jump.sh `list` order exactly ([`model::needs_order`]).
-//!   Each entry is the window's row in the session `list` keeps (its first
-//!   sorted row), which is also the session agent-jump.sh `next` goes to.
+//! - `needs`: the status library's `returned` verdict in its order
+//!   ([`model::returned`], what `agent-status returned` and so agent-jump.sh
+//!   `list` print). Each entry is the window's row in its record's session
+//!   (a linked window's first non-hidden one), where a jump lands.
 //! - `spaces`: one per tmux session, sorted by name (code point order, the
 //!   Python `sorted()`), minus HIDDEN (agents, tasks, scratch, btop-popup;
 //!   exact names) and the stash. Each carries its counts, its ACTIVE window's
@@ -40,24 +41,15 @@ use crate::text;
 use crate::tmux::{Snapshot, Tmux, Window, HOLD, PENDING};
 use std::collections::HashMap;
 
-/// The agents that hold a number key: the ACTIVE set, the menu's Active tab.
-/// In flight (running, a workflow or cua out), needing you (failed,
-/// needs-input, done without a workflow: agent-jump.sh's queue), or a prompt
-/// just answered at `now` ([`Window::answered`]: idle with a @agent_pending
-/// epoch at most 600 s old, its turn not resumed yet; going to answer a
-/// needs-input agent must not free its number). Other idle agents (a lapsed
-/// or junk stamp among them), plain shells and stateless windows hold none.
-///
-/// Read off the RAW @agent_state, as the watcher's `slot_active` does
-/// (2026-10-22): `done` or answered `idle` with @agent_paused set folds to
-/// `paused`, and between the pause key setting the flag and a hook writing
-/// `paused` the watcher kept that window's stamp while this freed it, so a
-/// newcomer was shown that number and then jumped to its real stamp. A
-/// state set after parsing (tests) no longer folds from the raw one: then
-/// it is the state.
+/// The agents that hold a number key: the watcher's `slot_active`, mirrored
+/// (agent-tab-watcher.sh `reconcile_slots` STAMPS these numbers, so the UI
+/// must hold exactly the windows it does, or a newcomer is shown a number
+/// and then jumps to its real stamp). Read off the RAW @agent_state with a
+/// fresh @agent_pending ([`Window::pending_fresh`]), a workflow or a cua
+/// flag, as the watcher reads them. A slot is a key, not a status: what the
+/// row SHOWS is the library's verdict ([`Window::rec`]).
 pub fn holds_slot(w: &Window, now: f64) -> bool {
-    let st = if model::paused_state(&w.raw_state, &w.paused) == w.state { &w.raw_state } else { &w.state };
-    let active = match st.as_str() {
+    let active = match w.raw_state.trim() {
         "running" | "failed" | "needs-input" | "done" => true,
         "idle" => w.pending_fresh(now),
         _ => false,
@@ -97,7 +89,7 @@ pub(crate) fn id_num(id: &str) -> u64 {
 /// stamps the same numbers within about a second):
 ///
 /// 1. Eligible: [`holds_slot`], and linked into at least one session outside
-///    agent-jump.sh's EXCLUDE ([`model::jump_excluded`]: agents, tasks,
+///    agent-jump.sh's EXCLUDE (`agent_state::publish::excluded`: agents, tasks,
 ///    stash, scratch, btop-popup). Its VISIBLE link is the one with the
 ///    byte-order SMALLEST session name (then the lower index). A parked or
 ///    hidden-only window, and every non-Active one, gets nothing.
@@ -135,7 +127,7 @@ pub fn assign_slots(windows: &[Window], now: f64, memo: &mut SlotMemo) -> HashMa
     // Each window id once: its stamp and its visible link.
     let mut seen: HashMap<&str, (&Window, Option<Link>)> = HashMap::new();
     for w in windows {
-        let vis = (!model::jump_excluded(&w.session)).then_some((w.session.as_str(), w.index));
+        let vis = (!agent_state::publish::excluded(&w.session)).then_some((w.session.as_str(), w.index));
         let e = seen.entry(w.id.as_str()).or_insert((w, None));
         if let Some(v) = vis {
             if e.1.is_none_or(|cur| v < cur) {
@@ -201,8 +193,8 @@ pub struct Agent {
     pub index: u32,
     /// window_name.
     pub name: String,
-    /// @agent_state ("" = no agent), with the pause folded in (`paused`:
-    /// [`crate::model::paused_state`]).
+    /// The state word of the library's `show` verdict ([`Window::state`];
+    /// "" = no agent).
     pub state: String,
     /// Count bucket (None: plain shell).
     pub cat: Option<Cat>,
@@ -243,10 +235,34 @@ pub struct Agent {
     /// of it, when known ([`model::ask_bg_count`]).
     pub ask_bg: bool,
     pub bg_count: Option<u32>,
+    /// Its work is out besides the turn (the library's `work.out`: its own
+    /// background work, or working or asking children): the tab's gear.
+    pub work_out: bool,
     /// The side flag (workflow ⚙ / cua ◎) and its colour, pulse applied.
     pub flag: Option<(Flag, &'static str)>,
+    /// Failed, needs-you or done ([`Window::attention`]).
     pub attention: bool,
+    /// Work in flight, for DISPLAY only ([`Window::in_flight`]: show
+    /// working, work out, a live drive; an ask alone is not). Decisions
+    /// read the verdicts: [`Agent::safe_to_close`], [`Agent::prompt_up`].
     pub in_flight: bool,
+    /// The library's `safe_to_close` verdict ([`Window::safe_to_close`]).
+    pub safe_to_close: bool,
+    /// Its own turn is open (the library's `turn.open`).
+    pub turn_open: bool,
+    /// A permission prompt is ON SCREEN: the library's `dialog` verdict for
+    /// a permission gate ([`Window::perm_dialog`]; what allow / deny can
+    /// answer, [`crate::answer::answerable`]).
+    pub prompt_up: bool,
+    /// A Stop held for its work (the library's `work.held`: `running` with
+    /// its turn closed).
+    pub held: bool,
+    /// The `show` verdict is loud (an unseen ask or finish, a failure); a
+    /// seen ask stays in NEEDS YOU, quiet.
+    pub loud: bool,
+    /// The `show` verdict's reason, one line ("turn running, 2 subagents
+    /// busy", "needs you: question (seen)", "pause flag set, turn ended").
+    pub why: String,
     /// A working agent reporting what it does (@agent_detail_kind run).
     pub run_detail: bool,
     /// The window the client is on (by window id, as the Python).
@@ -260,9 +276,6 @@ pub struct Agent {
     /// None from [`Agent::from_window`] alone). None: not in the Active set
     /// (idle, a plain shell, parked).
     pub slot: Option<u32>,
-    /// A prompt just answered ([`Window::answered`]): idle, but still in the
-    /// Active set (the menu's Active tab, a slot) until its turn resumes.
-    pub answered: bool,
     /// The AGENT NUMBER in the sidebar's space scope ([`ViewModel::apply_scope`]):
     /// its 1-based position among its session's windows with an agent state,
     /// by window index. None outside space scope and for a plain shell.
@@ -301,7 +314,7 @@ pub struct Agent {
     /// `@spaces` on: the space it is building. None otherwise (spaces off:
     /// the classic view, unchanged).
     pub pending: Option<Pending>,
-    /// A RATE-LIMITED agent ([`model::limited`]: paused with `@agent_limit`):
+    /// A RATE-LIMITED agent (`show` limited, [`Window::limited`]):
     /// its limit. None for every other agent, a limited one Mack prompted
     /// again (running) included. Its mark is [`model::LIMIT_GLYPH`] in
     /// [`model::LIMIT_HUE`], its words `limit`.
@@ -316,8 +329,8 @@ pub struct Agent {
     /// letter of its own: it folds into its root's card
     /// ([`ViewModel::kids_split`]).
     pub child_of: Option<String>,
-    /// A PARENT's children as counted (`@agent_kids`): its card's `⚙ N`
-    /// while any is busy.
+    /// A PARENT's children as the library counts them ([`Window::kids`]):
+    /// its card's `N working` while any works.
     pub kids: Option<model::Kids>,
     /// The children nested under this card (set by
     /// [`ViewModel::kids_split`], in window order; empty otherwise). Every
@@ -463,13 +476,13 @@ impl Pending {
 impl Agent {
     pub fn from_window(w: &Window, blink: bool, cur_win: Option<&str>, now: f64) -> Agent {
         let is_current = cur_win == Some(w.id.as_str());
-        let cat = model::cat(w);
+        let cat = w.cat();
         // Display text is scrubbed here (control chars, a newline or US in a
         // summary among them, become spaces: agent-roster.py's CONTROL), so
         // a UI can draw these fields as they are. `session`, `window_id` and
         // `path` stay raw: actions and git need the real values.
         let label = text::sanitize(&w.label);
-        let limit = w.limit.clone().filter(|_| model::limited(w));
+        let limit = w.limit.clone().filter(|_| w.limited());
         let (project, short_title) = match label.split_once('/') {
             Some((p, t)) if !label.starts_with('/') => (format!("{p}/"), t.to_string()),
             _ => (String::new(), label.clone()),
@@ -481,7 +494,7 @@ impl Agent {
             name: text::sanitize(&w.name),
             state: w.state.clone(),
             cat,
-            rank: model::rank(w),
+            rank: Cat::rank(cat),
             glyph: if limit.is_some() { model::LIMIT_GLYPH } else { cat.map(Cat::glyph).unwrap_or(" ") },
             color: model::dot_color(w, blink, is_current),
             title: label,
@@ -500,16 +513,22 @@ impl Agent {
             cua: !w.cua.is_empty(),
             ask_bg: !w.ask_bg.is_empty(),
             bg_count: model::ask_bg_count(&w.ask_bg),
+            work_out: !w.state.is_empty() && w.rec.work.out,
             flag: model::flag(w, blink),
-            attention: model::is_attn(w),
-            in_flight: model::in_flight(w),
+            attention: w.attention(),
+            in_flight: w.in_flight(),
+            safe_to_close: w.safe_to_close(),
+            turn_open: !w.state.is_empty() && w.rec.turn.open,
+            prompt_up: w.perm_dialog(),
+            held: !w.state.is_empty() && w.rec.work.held,
+            loud: w.loud(),
+            why: if w.state.is_empty() { String::new() } else { text::sanitize(&w.rec.v.show.why) },
             run_detail: cat == Some(Cat::Working) && w.detail_kind == "run" && !w.detail.is_empty(),
             is_current,
             active: w.active,
             panes: w.panes,
             path: w.path.clone(),
             slot: None,
-            answered: w.answered(now),
             ordinal: None,
             letter: None,
             selected: w.stash_sel,
@@ -547,7 +566,11 @@ impl Agent {
         // (`?%` only where reporting is enforced: Claude Code, not a pending
         // space's claude still creating its space.)
         let enforced = crate::progress::enforced(&self.kind, self.harness) && self.pending.is_none() && self.session != crate::tmux::PENDING;
-        crate::progress::cell(&self.state, self.progress.as_ref(), started, self.kids_progress, now, enforced)
+        // (A % runs with a turn: working with its own turn open, or its Stop
+        // held for its work. A parent whose turn ended while its children
+        // work shows theirs on the chip, not a missing report of its own.)
+        let state = if self.state == "running" && !self.turn_open && !self.held { "" } else { self.state.as_str() };
+        crate::progress::cell(state, self.progress.as_ref(), started, self.kids_progress, now, enforced)
     }
 
     /// The title a kid row shows: its task (`@agent_spawn_task`), else its
@@ -637,9 +660,9 @@ impl Agent {
 
     /// The stale-agent sweep ([`Stale`]) for this agent at `now`, with the
     /// threshold `after` (seconds; [`stale_after`], 0 = off). Only an agent
-    /// sitting idle or done (never working, asking, failed or paused, never
-    /// with a workflow / cua flag in flight, never a prompt just answered
-    /// nor a pending space's claude) for `after` seconds by its state stamp
+    /// sitting idle or done and safe to close (the library's
+    /// `safe_to_close`: never working, asking, paused or rate-limited, never
+    /// with work out; never failed, nor a pending space's claude) for `after` seconds by its state stamp
     /// (`@agent_since`), and only on its insight's KNOWN answer
     /// ([`crate::insight::Insight::diff_known`]): no insight, or one still
     /// waiting on git, says nothing. Dirty is the insight's: uncommitted
@@ -647,7 +670,7 @@ impl Agent {
     /// on purpose, so it is never offered a close; its unsaved work still
     /// shows.
     pub fn stale(&self, now: f64, after: i64) -> Option<Stale> {
-        if after <= 0 || self.in_flight || self.answered || self.pending.is_some() || self.home {
+        if after <= 0 || !self.safe_to_close || self.pending.is_some() || self.home {
             return None;
         }
         if !matches!(self.cat, Some(Cat::Idle | Cat::Done)) || !matches!(self.state.as_str(), "idle" | "done") {
@@ -687,7 +710,7 @@ impl Agent {
                 ("color", c)])),
             ("attention", self.attention), ("in_flight", self.in_flight), ("run_detail", self.run_detail),
             ("is_current", self.is_current), ("active", self.active), ("panes", self.panes),
-            ("path", &self.path), ("slot", self.slot), ("answered", self.answered), ("pinned", self.pinned),
+            ("path", &self.path), ("slot", self.slot), ("loud", self.loud), ("why", &self.why), ("pinned", self.pinned),
             ("limit", self.limit.as_ref().map(|l| obj![
                 ("resets_at", l.resets_at), ("type", &l.kind), ("since", l.since), ("lifted", l.lifted)])),
             ("child_of", self.child_of.clone()),
@@ -1364,6 +1387,10 @@ fn card_row<'a>(windows: &'a [Window], id: &str, scope: Option<&str>) -> Option<
 /// and the nesting all read this one map. `scope` None: every space (the
 /// pins' ⌥W digits, which every client shares).
 pub fn kid_roots(windows: &[Window], scope: Option<&str>) -> HashMap<String, String> {
+    // (The fold reads `@agent_child` only ([`Window::child`]), not the
+    // library's `family`: which card a child folds under is a drawing
+    // choice (drawn groups, scope), kept as is; every STATUS it shows is
+    // still the library's.)
     let mut first: HashMap<&str, &Window> = HashMap::new();
     for w in windows {
         first.entry(w.id.as_str()).or_insert(w);
@@ -1449,32 +1476,37 @@ pub struct Queued {
     pub stamp: String,
 }
 
-/// NEEDS YOU in agent-jump.sh's order ([`model::queue`]) under THE kids'
-/// verdict (`kids`, [`kid_roots`]; `scope` as it was read):
+/// NEEDS YOU: the library's `returned` verdict in its order
+/// ([`model::returned`]) under THE kids' verdict (`kids`, [`kid_roots`];
+/// `scope` as it was read):
 ///
-/// - every CHILD whose own CURRENT state is needs-input or failed is a
-///   STAND-IN entry (any other child is none): sorted as the child (its
-///   stamp, session, index), it is the child's ROOT parent wearing the
-///   child's state, stamp and detail, paired with the CHILD, where every
-///   click and answer goes. A parent asking itself keeps its own entry;
-/// - a window whose turn is done while its children are still busy is not
-///   queued (a fleet out, as [`model::is_attn`] says).
-pub fn kid_needs<'a>(snap: &'a Snapshot, coll: &Collator, kids: &HashMap<String, String>, scope: Option<&str>)
+/// - every CHILD that is returned (its own `show` failed or needs-you: a
+///   child's done is its parent's to report, never returned) is a STAND-IN
+///   entry: sorted as the child (its stamp, session, index), it is the
+///   child's ROOT parent wearing the child's record (state, stamp, detail),
+///   paired with the CHILD, where every click and answer goes. A parent
+///   asking itself keeps its own entry;
+/// - a parent whose turn is done while its children still work is not
+///   returned (the library shows it working).
+pub fn kid_needs<'a>(snap: &'a Snapshot, kids: &HashMap<String, String>, scope: Option<&str>)
     -> Vec<(Queued, Option<&'a Window>)> {
-    let skip = |w: &Window, _: &[&str]| w.state == "done" && model::kids_running(w) > 0;
-    let kid = |w: &Window, _: &[&str]| kids.get(&w.id).cloned();
-    model::queue(&snap.windows, coll, &skip, &kid, false)
+    model::returned(&snap.windows)
         .into_iter()
-        .map(|q| {
-            let w = snap.row_in(&q.row.id, &q.row.session);
-            let stamp = q.row.stamp;
-            let Some(c) = w.filter(|_| q.parent.is_some()) else {
-                return (Queued { window: w.cloned(), stamp }, None);
+        .map(|r| {
+            let c = r.window;
+            let Some(root) = kids.get(&c.id) else {
+                return (Queued { window: Some(c.clone()), stamp: r.stamp }, None);
             };
-            let stand_in = q.parent.as_deref().and_then(|r| card_row(&snap.windows, r, scope)).map(|r| {
-                let mut p = r.clone();
+            let stand_in = card_row(&snap.windows, root, scope).map(|row| {
+                let mut p = row.clone();
                 p.state = c.state.clone();
-                p.raw_state = c.state.clone();
+                p.raw_state = c.raw_state.clone();
+                // The child's record (its show, ask, verdicts), with the
+                // ROOT's work: the family's work still out reads on the
+                // card (`◉ perm · ⚙ N`).
+                let work = std::mem::take(&mut p.rec.work);
+                p.rec = c.rec.clone();
+                p.rec.work = work;
                 p.paused.clear();
                 p.ask_bg.clear();
                 p.limit = None;
@@ -1484,7 +1516,7 @@ pub fn kid_needs<'a>(snap: &'a Snapshot, coll: &Collator, kids: &HashMap<String,
                 p.detail = c.detail.clone();
                 p
             });
-            (Queued { window: stand_in, stamp }, Some(c))
+            (Queued { window: stand_in, stamp: r.stamp }, Some(c))
         })
         .collect()
 }
@@ -1548,7 +1580,7 @@ impl ViewModel {
             ..Agent::from_window(w, blink, cw, now)
         };
 
-        let needs = kid_needs(snap, collator, &kids, None)
+        let needs = kid_needs(snap, &kids, None)
             .into_iter()
             .filter_map(|(q, via)| {
                 let w = q.window?;
@@ -1684,17 +1716,38 @@ impl ViewModel {
     /// (with the kids folded under them: split the kids first, then the pins,
     /// then this). Their space no longer lists them nor COUNTS them (its
     /// [`Space::counts`], which its header, the dock and the dormancy rule
-    /// read): desk tabs are not work out. Nothing else moves.
+    /// read), and neither does the title row ([`ViewModel::counts`], and the
+    /// space scope's [`Scope::counts`]): desk tabs are not work out, by one
+    /// rule in every count. Nothing else moves.
     pub fn desk_split(&self) -> ViewModel {
         let mut v = self.clone();
         let mut desk = Vec::new();
+        let mut gone = std::collections::HashSet::new();
         for sp in &mut v.spaces {
             let (d, keep): (Vec<Agent>, Vec<Agent>) = std::mem::take(&mut sp.agents).into_iter().partition(Agent::is_desk);
-            for c in d.iter().filter_map(|a| a.cat) {
+            for a in &d {
+                let Some(c) = a.cat else { continue };
                 sp.counts.0[c as usize] = sp.counts.0[c as usize].saturating_sub(1);
+                // (The title's counts hold each window id once.)
+                if gone.insert(a.window_id.clone()) {
+                    v.counts.0[c as usize] = v.counts.0[c as usize].saturating_sub(1);
+                }
             }
             sp.agents = keep;
             desk.extend(d);
+        }
+        // The scoped space's title counts each window id with a copy there
+        // once: a desk tab counts there when its desk copy is in it (main),
+        // or a second copy linked into it is.
+        if let Some(s) = v.scope.session.clone() {
+            let mut here = std::collections::HashSet::new();
+            for a in &desk {
+                let Some(c) = a.cat else { continue };
+                let linked = a.session == s || self.agents().any(|b| b.window_id == a.window_id && b.session == s);
+                if linked && here.insert(a.window_id.clone()) {
+                    v.scope.counts.0[c as usize] = v.scope.counts.0[c as usize].saturating_sub(1);
+                }
+            }
         }
         desk.sort_by_key(|a| (a.index, id_num(&a.window_id)));
         v.desk = desk;
@@ -2263,7 +2316,7 @@ mod tests {
     }
 
     fn slots_at(rows: &[String], now: f64, memo: &mut SlotMemo) -> Vec<(String, u32)> {
-        let s = Snapshot::parse(&rows.join("\n"));
+        let s = Snapshot::parse_at(&rows.join("\n"), now as i64);
         let mut v: Vec<(String, u32)> = assign_slots(&s.windows, now, memo).into_iter().collect();
         v.sort_by_key(|(id, _)| id_num(id));
         v
@@ -2409,9 +2462,11 @@ mod tests {
         assert_eq!(memo_of(&memo), ids(&[("@3", 1)]));
     }
 
-    /// An answered prompt (idle + @agent_pending, its turn not resumed) is
-    /// still Active: it keeps its stamp (and a provisional number), and it is
-    /// in the Active set but NOT in the needs queue. Bare idle is not.
+    /// A focused prompt (idle + a fresh @agent_pending: the stamp is set
+    /// when Mack looks at the asking tab, its turn not resumed) keeps its
+    /// slot as the watcher's slot rule does (its stamp, and a provisional
+    /// number); bare idle does not. Derived at [`T_NOW`] (the stamp 0 s
+    /// old), it SHOWS the library's seen needs-you: in NEEDS YOU, quiet.
     #[test]
     fn slots_answered_prompt_keeps_its_number() {
         let rows = [
@@ -2421,13 +2476,15 @@ mod tests {
             row("main", 4, "@4", &[("state", "idle"), ("pending", "1700000000")]),
         ];
         assert_eq!(slots_of(&rows), ids(&[("@1", 1), ("@2", 2), ("@4", 3)]));
-        let v = ViewModel::build(&Snapshot::parse(&rows.join("\n")), BuildArgs { client: None, now: T_NOW,
+        let v = ViewModel::build(&Snapshot::parse_at(&rows.join("\n"), T_NOW as i64), BuildArgs { client: None, now: T_NOW,
             collator: &Collator::new("C"), git: None, log: vec![], watcher_age: None });
-        assert!(v.needs.is_empty()); // agent-jump.sh's queue: unchanged
+        // In NEEDS YOU, quiet (the library's seen needs-you: agent-status
+        // returned's queue), drawn as an ask.
+        let needs: Vec<(&str, bool)> = v.needs.iter().map(|n| (n.agent.window_id.as_str(), n.agent.loud)).collect();
+        assert_eq!(needs, [("@2", false), ("@4", false)]);
         let a = &v.spaces[0].agents;
-        assert_eq!(a.iter().map(|a| (a.answered, a.slot)).collect::<Vec<_>>(),
-            [(false, Some(1)), (true, Some(2)), (false, None), (true, Some(3))]);
-        assert_eq!(a[1].glyph, "○"); // drawn as what it is: idle
+        assert_eq!(a.iter().map(|a| a.slot).collect::<Vec<_>>(), [Some(1), Some(2), None, Some(3)]);
+        assert_eq!((a[1].glyph, a[3].glyph, a[2].glyph), ("◉", "◉", "○"));
         // Through a needs-input → answered → running round trip the number never moves.
         let mut memo = SlotMemo::default();
         for st in [("needs-input", ""), ("idle", "1700000000"), ("running", "")] {
@@ -2488,11 +2545,11 @@ mod tests {
         assert_eq!(slots_at(&r2, T_NOW + 602.0, &mut memo), ids(&[("@1", 1), ("@3", 2)]));
         // Through the view: the flag follows the clock.
         let snap = Snapshot::parse(&r.join("\n"));
-        for (now, want) in [(T_NOW + 600.0, (true, Some(2))), (T_NOW + 601.0, (false, None))] {
+        for (now, want) in [(T_NOW + 600.0, Some(2)), (T_NOW + 601.0, None)] {
             let v = ViewModel::build(&snap, BuildArgs { client: None, now, collator: &Collator::new("C"), git: None,
                 log: vec![], watcher_age: None });
             let a = &v.spaces[0].agents[1];
-            assert_eq!((a.answered, a.slot), want, "{now}");
+            assert_eq!(a.slot, want, "{now}");
         }
     }
 

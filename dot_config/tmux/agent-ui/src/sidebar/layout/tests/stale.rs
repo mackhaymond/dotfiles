@@ -73,7 +73,8 @@ fn idle_long_enough_is_stale() {
 }
 
 /// Only idle and done: never working, asking, failed or paused, never with
-/// a workflow or cua flag in flight, never a prompt just answered.
+/// a workflow in flight, never a prompt just answered; a drive's flag left
+/// after its turn is no work.
 #[test]
 fn only_idle_and_done_are_swept() {
     let d = STALE_AFTER_DEFAULT;
@@ -84,7 +85,6 @@ fn only_idle_and_done_are_swept() {
         ("failed", aged("failed", old, "Broke").with("detail_kind", "fail").with("detail", "boom")),
         ("paused", aged("idle", old, "Paused").with("paused", "123")),
         ("workflow", aged("idle", old, "Fleet").with("workflow", "1")),
-        ("cua", aged("idle", old, "Clicks").with("cua", "1")),
         ("done + workflow", aged("done", old, "Fleet").with("workflow", "1")),
         ("answered", aged("idle", old, "Answered").with("pending", &(NOW - 5).to_string())),
     ] };
@@ -93,8 +93,11 @@ fn only_idle_and_done_are_swept() {
             assert_eq!(verdict(x, Some(i.clone()), d), None, "{name}");
         }
     }
+    // A drive's flag left after the turn (contract 3.1: the cua tail is
+    // not working): swept as idle.
+    assert_eq!(verdict(aged("idle", old, "Clicks").with("cua", "1"), Some(ins(None, true)), d), Some(Stale::Close));
     // (A stale answered stamp is no answer: swept as idle.)
-    let x = aged("idle", old, "Answered").with("pending", &(NOW - 2 * crate::tmux::ANSWERED_TTL).to_string());
+    let x = aged("idle", old, "Answered").with("pending", &(NOW - 2 * crate::tmux::SLOT_PENDING_TTL).to_string());
     assert_eq!(verdict(x, Some(ins(None, true)), d), Some(Stale::Close));
 }
 

@@ -1035,10 +1035,6 @@ pub struct Opts {
 /// The working spinner: braille, one cell, ten frames.
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// How long a finished turn counts as "recently done" (its message stays
-/// on a second line, its state word says done) in seconds.
-pub const RECENT: f64 = 600.0;
-
 /// A state's colour in the sidebar: CAT_HUE, working the steady blue.
 pub fn cat_hue(c: Cat) -> Hue {
     match c {
@@ -2563,36 +2559,22 @@ impl Word {
     }
 }
 
-/// An idle agent whose last turn finished less than [`RECENT`] ago with a
-/// message (`@agent_detail_kind` done).
-fn recent_done(a: &Agent, now: f64) -> bool {
-    a.cat == Some(Cat::Idle)
-        && a.detail_word == Some("done")
-        && !plain(&a.detail).is_empty()
-        && a.since.is_some_and(|s| now - s as f64 <= RECENT)
-}
-
-/// The state word: `⠹ working` (blue, animated), `◉ asks` / `◉ perm`
-/// (yellow), `✕ error` (red), `✓ done` (green: done, or idle with a recent
-/// finished turn), `⏸ paused` (violet: never done-green, whatever its last
-/// turn said); idle says nothing ([`Word::idle`]), unless it came back from
+/// The state word, the library's `show` verdict ([`Agent::cat`]):
+/// `⠹ working` (blue, animated), `◉ asks` / `◉ perm` (yellow), `✕ error`
+/// (red), `✓ done` (green: an unseen finish; a finish Mack has seen shows
+/// idle, as the library says), `⏸ paused` (violet: never done-green,
+/// whatever its last turn said); idle says nothing ([`Word::idle`]), unless it came back from
 /// a snooze ([`marked`]): then `󰀠 back` (peach), the quietest word there is,
 /// its age the time since it woke ([`back_age`]); every louder state above
 /// keeps its own look over it. None for a
 /// plain shell.
 fn state_word(a: &Agent, cx: Cx) -> Option<Word> {
-    // Asking or failed wins over in flight (a workflow or cua flag): such an
-    // agent waits on Mack, as model::cat files it (NEEDS YOU), whatever
-    // still runs beside it.
-    if let Some(c @ (Cat::NeedsInput | Cat::Failed)) = a.cat {
-        return Some(cat_word(a, c));
-    }
-    if a.in_flight || a.cat == Some(Cat::Working) {
-        return Some(Word { glyph: SPIN[cx.spin % SPIN.len()], word: "working", hue: "blue" });
-    }
+    // Asking or failed wins over working (the library's `show` precedence):
+    // such an agent waits on Mack (NEEDS YOU), whatever still runs beside it.
     Some(match a.cat? {
-        Cat::Idle if !recent_done(a, cx.now) && a.back.is_some() => Word { glyph: BACK_GLYPH, word: BACK_WORD, hue: BACK_HUE },
-        Cat::Idle if !recent_done(a, cx.now) => Word { glyph: "", word: "", hue: "overlay2" },
+        Cat::Working => Word { glyph: SPIN[cx.spin % SPIN.len()], word: "working", hue: "blue" },
+        Cat::Idle if a.back.is_some() => Word { glyph: BACK_GLYPH, word: BACK_WORD, hue: BACK_HUE },
+        Cat::Idle => Word { glyph: "", word: "", hue: "overlay2" },
         c => cat_word(a, c),
     })
 }
@@ -2831,17 +2813,17 @@ fn own(a: &Agent, cx: Cx) -> bool {
 
 /// The second line's message: the latest one, only for a working agent
 /// (what it runs or says now, never the last turn's outcome), one asking
-/// or failed, and one done (or recently finished). A detail that is nothing
-/// but markup counts as none.
-fn message(a: &Agent, now: f64) -> Option<String> {
+/// or failed, and one done (unseen). A detail that is nothing but markup
+/// counts as none.
+fn message(a: &Agent, _now: f64) -> Option<String> {
     let m = plain(&a.detail);
     if m.is_empty() {
         return None;
     }
-    let show = if a.in_flight || a.cat == Some(Cat::Working) {
+    let show = if a.cat == Some(Cat::Working) {
         !matches!(a.detail_kind.as_str(), "done" | "fail")
     } else {
-        matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed | Cat::Done)) || recent_done(a, now)
+        matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed | Cat::Done))
     };
     show.then_some(m)
 }
@@ -2896,7 +2878,7 @@ fn says(a: &Agent, now: f64) -> Says {
         // its reply as the `done` detail; no blurb or todo of its own, above):
         // what its busiest child does now, else that it waits on them. A
         // parent mid-turn of its own never describes a child's work as its own.
-        let held = a.state != "running" || a.detail_kind == "done";
+        let held = !a.turn_open || a.detail_kind == "done";
         if a.kids_running() > 0 && held && message(a, now).is_none() {
             let doing = |k: &&Agent| {
                 let t = k.insight.as_ref().and_then(|i| i.todo.as_deref()).or_else(|| live_blurb(k));
@@ -4080,9 +4062,7 @@ fn aged(a: &Agent, cx: Cx) -> bool {
     cx.fold_after > 0
         && a.cat == Some(Cat::Idle)
         && !a.is_current
-        && !a.answered
         && !a.in_flight
-        && !recent_done(a, cx.now)
         && !marked(a)
         && old(a.since)
         && old(a.prompted_at())
@@ -4091,8 +4071,8 @@ fn aged(a: &Agent, cx: Cx) -> bool {
 
 /// With `fold` (the ladder's idle-folding steps, row pressure), a space's
 /// idle agents go into its one idle line ([`fold_row`]), when there are 2+
-/// of them (never the client's window, never one whose prompt was just
-/// answered: it is still Active, never one back from a snooze: [`marked`])
+/// of them (never the client's window, never one back from a snooze:
+/// [`marked`]; a gate Mack has seen but not answered is needs-you, never idle)
 /// → (shown in place, folded). Without, none (an agent out of mind is its
 /// own one-line row: [`aged_row`]).
 fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a Agent>) {
@@ -4101,9 +4081,8 @@ fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a
 
 /// [`split_idle`] over any list of `items` holding agents (a space band's
 /// cards, [`crate::bands::Card`]), each `agent(item)`.
-fn split_idle_by<'a, T>(items: &'a [T], agent: impl Fn(&T) -> &Agent, fold: bool, cx: Cx) -> (Vec<&'a T>, Vec<&'a T>) {
-    let foldable =
-        |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !a.answered && !recent_done(a, cx.now) && !marked(a);
+fn split_idle_by<'a, T>(items: &'a [T], agent: impl Fn(&T) -> &Agent, fold: bool, _cx: Cx) -> (Vec<&'a T>, Vec<&'a T>) {
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !marked(a);
     let (idle, shown): (Vec<&T>, Vec<&T>) = items.iter().partition(|t| foldable(agent(t)));
     if idle.len() >= 2 {
         (shown, idle)
@@ -4692,11 +4671,12 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     let rail = || seg(RAIL_HEAVY, hue);
     let age = Some(age_of(a, cx)).filter(|g| cx.ages() && !g.is_empty()).map(|g| seg(format!(" {g}"), dim(true)));
     let lead = cx.b.lead();
-    // An ask standing while its background work is still out reads
-    // `◉ asks · ⚙ N` (model::bg_tail): it asks, and the work goes on.
-    // (Children still running are such work: `⚙ N`, N of them.)
+    // An ask standing while its background work is still out (the
+    // library's `work.out`, the tab's gear) reads `◉ asks · ⚙ N`
+    // (model::bg_tail): it asks, and the work goes on. (Children still
+    // working are such work: `⚙ N`, N of them.)
     let kids = Some(a.kids_running()).filter(|&n| n > 0);
-    let tail = crate::model::bg_tail(a.cat, a.ask_bg, a.workflow || kids.is_some(), a.bg_count.or(kids)).unwrap_or_default();
+    let tail = crate::model::bg_tail(a.cat, a.work_out, a.bg_count.or(kids)).unwrap_or_default();
     let state = |full: bool| match &word {
         Some(x) if full => bold(format!("{} {}{tail}", x.glyph, x.word), hue),
         _ => bold(a.glyph, hue),

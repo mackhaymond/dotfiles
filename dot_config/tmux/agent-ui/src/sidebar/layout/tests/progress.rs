@@ -118,7 +118,7 @@ fn asking_freezes_and_done_has_one_mark() {
 /// their mean progress (a done child 1, one with no report 0).
 #[test]
 fn a_parents_span_fills_from_its_children() {
-    let parent = a("main", 1, "running", "Tmux Agent Sidebar").with("progress", &report(40, 10, Some(80))).with("kids", "2 1");
+    let parent = a("main", 1, "running", "Tmux Agent Sidebar").with("progress", &report(40, 10, Some(80)));
     let done = a("main", 2, "done", "Parser kid").with("child", "@1");
     let half = a("main", 3, "running", "Docs kid").with("child", "@1").with("progress", &report(50, 10, None));
     let none = a("main", 4, "running", "Tests kid").with("child", "@1");

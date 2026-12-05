@@ -221,11 +221,12 @@ pub struct Patch {
     pub thread_at: Option<i64>,
 }
 
-/// Nothing has happened in the window since its agent (re)started: idle, no
+/// Nothing has happened in the window since its agent (re)started: idle (its
+/// RAW `@agent_state`: what the hooks wrote, not a status), no
 /// turn started (`@agent_turn_start`, 0 counts as unset) and no prompt from
 /// Mack (`@thread_at`).
 fn untouched(w: &crate::tmux::Window) -> bool {
-    w.state == "idle" && w.turn_start.is_none_or(|t| t <= 0) && w.thread_at.is_none()
+    w.raw_state.trim() == "idle" && w.turn_start.is_none_or(|t| t <= 0) && w.thread_at.is_none()
 }
 
 /// The agent windows of `snap` with no session id in `s` (not resolved

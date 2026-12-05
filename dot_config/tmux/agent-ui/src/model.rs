@@ -1,21 +1,19 @@
-//! The pure agent model: state predicates, count buckets, colours and glyphs,
-//! and the NEEDS YOU order. Mirrors agent-roster.py `is_attn`, `in_flight`,
-//! `rank`, `cat`, `counts`, `needs_order`, `Roster.dot` / `glyph` / `shape` /
-//! `strip_glyph`, `CAT_GLYPH`, `CAT_HUE`, `KIND_GLYPH`, `DETAIL_WORD`.
+//! The agent model as the UIs draw it: count buckets, colours and glyphs,
+//! the words, and the NEEDS YOU order. NOTHING here decides a status: every
+//! one is a verdict of the shared `agent_state` library (contract section 3),
+//! derived over agent-ui's own snapshot ([`crate::status`]) and read off
+//! [`Window::rec`]; this module only maps those verdicts onto the sidebar's
+//! buckets ([`Cat::of_show`]), colours, marks and words.
 
-use crate::collate::Collator;
 use crate::tmux::Window;
-use std::cmp::Ordering;
+use agent_state::verdict::ShowValue;
 use std::collections::HashSet;
 
 /// Sessions never shown as spaces or agents (agent-roster.py `HIDDEN`); the
 /// stash (`HOLD`) is shown separately, as `parked`. Exact name match.
 pub const HIDDEN: [&str; 4] = ["agents", "tasks", "scratch", "btop-popup"];
-/// agent-jump.sh's `EXCLUDE`, byte for byte, matched the way its awk does:
-/// `index(ex, " " session " ")`, a SUBSTRING test (so a session named
-/// "tasks stash" is excluded too). A test compares it with the script.
-pub const JUMP_EXCLUDE: &str = " agents tasks stash scratch btop-popup ";
-/// agent-jump.sh: a window with no stamp sorts last in its tier.
+/// What a NEEDS YOU stamp reads when the window has none: the library's
+/// `returned` sort key for a missing `since` (it sorts last in its tier).
 pub const NO_STAMP: &str = "9999999999";
 
 /// The count bucket of a window (agent-roster.py `CATS`), in display order.
@@ -68,6 +66,34 @@ impl Cat {
             Cat::Working => "pink",
             Cat::Paused => PAUSED_HUE,
             Cat::Idle => "overlay",
+        }
+    }
+
+    /// The bucket of the library's `show` verdict: failed, needs-you
+    /// (`NeedsInput`, loud or seen), working, paused and limited (`Paused`:
+    /// the limit is told apart by its mark), done, idle; None for no record.
+    pub fn of_show(show: ShowValue) -> Option<Cat> {
+        match show {
+            ShowValue::Failed => Some(Cat::Failed),
+            ShowValue::NeedsYou => Some(Cat::NeedsInput),
+            ShowValue::Working => Some(Cat::Working),
+            ShowValue::Limited | ShowValue::Paused => Some(Cat::Paused),
+            ShowValue::Done => Some(Cat::Done),
+            ShowValue::Idle => Some(Cat::Idle),
+            ShowValue::None => None,
+        }
+    }
+
+    /// The bucket's rank (agent-roster.py `rank`'s numbers): 0 failed, 1
+    /// needs-input, 2 done, 3 working, 4 any other agent state, 9 none.
+    pub fn rank(c: Option<Cat>) -> u8 {
+        match c {
+            Some(Cat::Failed) => 0,
+            Some(Cat::NeedsInput) => 1,
+            Some(Cat::Done) => 2,
+            Some(Cat::Working) => 3,
+            Some(_) => 4,
+            None => 9,
         }
     }
 
@@ -204,99 +230,22 @@ impl Limit {
     }
 }
 
-/// A window is RATE-LIMITED: `@agent_limit` set, its folded state
-/// ([`paused_state`]) `paused` OR `idle`, nothing in flight. Idle counts
-/// because agent-pause.py's `limit_send` unsets `@agent_paused` and flips
-/// paused → idle just before its RESUME: a paste held behind a draft (up to
-/// 2 h) or lost leaves the window idle with the limit (and maybe lifted).
-/// A limited agent Mack prompts again goes running while `@agent_limit`
-/// stays until its turn's outcome: running (or asking, failed, done), it is
-/// what it is; with a fleet or cua out it is working ([`cat`]). [`cat`]
-/// files every limited window in the paused bucket.
-pub fn limited(w: &Window) -> bool {
-    matches!(w.state.as_str(), "paused" | "idle") && w.limit.is_some() && !in_flight(w)
-}
-
-/// The state a window shows, with the pause folded in (docs/agent-pause.md
-/// "The paused state"): `paused` as the tab hook writes it, and, until that
-/// lands everywhere, `done` or `idle` on a window whose `@agent_paused` is
-/// set (non-empty) reads `paused` too. A window still running or asking
-/// keeps its live state: it has not stopped yet (the pause banner says who
-/// is still working), and only Mack can answer a prompt. No agent state
-/// (a plain shell) stays none, flag or not.
-pub fn paused_state<'a>(state: &'a str, paused_flag: &str) -> &'a str {
-    if !paused_flag.is_empty() && matches!(state, "done" | "idle") {
-        "paused"
-    } else {
-        state
-    }
-}
-
-/// `@agent_kids` (`"<total> <busy>"`), parsed: a delegating PARENT's
-/// live children, as the shell reconciler counts them. Its children are
-/// folded under its card like native subagents ([`crate::view::ViewModel::kids_split`]);
-/// while any is BUSY, the parent reads as working ([`in_flight`]).
+/// A parent's children as the library counts them (its record's `kids`:
+/// every descendant in its session by the parent links). Its children are
+/// folded under its card like native subagents
+/// ([`crate::view::ViewModel::kids_split`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Kids {
     pub total: u32,
-    /// The second number: the BUSY children (running, asking, paused, or
-    /// not started yet), as the reconciler counts them; the card's `⚙ N`.
+    /// The WORKING children (`kids.running`: busy `run` or `starting`), the
+    /// card's `N working`. An asking or a paused child is not working.
     pub running: u32,
 }
 
-impl Kids {
-    /// One or two counts (running defaults to 0, and is never more than the
-    /// total); None when unset, junk, or no child at all.
-    pub fn parse(raw: &str) -> Option<Kids> {
-        let n = |s: &str| Some(s).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u32>().ok());
-        let mut it = raw.split_whitespace();
-        let total = it.next().and_then(n)?;
-        let running = match it.next() {
-            Some(s) => n(s)?,
-            None => 0,
-        };
-        (total > 0 && it.next().is_none()).then_some(Kids { total, running: running.min(total) })
-    }
-}
-
-/// `@agent_kids_ask` (`"<child id>\t<state>\t<detail>"`), parsed: the most
-/// urgent asking (`needs-input`) or `failed` child of a parent. Read but not
-/// used for NEEDS YOU: there EVERY asking child is a stand-in entry of its
-/// own, by its own current state ([`crate::view::kid_needs`]).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct KidsAsk {
-    /// The child's window id.
-    pub win: String,
-    /// `needs-input` or `failed`.
-    pub state: String,
-    /// The child's detail as the reconciler wrote it (may be empty).
-    pub detail: String,
-}
-
-impl KidsAsk {
-    /// None unless the first field is a window id and the second an asking
-    /// or failed state.
-    pub fn parse(raw: &str) -> Option<KidsAsk> {
-        let mut it = raw.splitn(3, '\t');
-        let win = it.next()?.trim();
-        let state = it.next()?.trim();
-        let detail = it.next().unwrap_or("").trim();
-        (crate::tmux::is_window_id(win) && matches!(state, "needs-input" | "failed"))
-            .then(|| KidsAsk { win: win.into(), state: state.into(), detail: detail.into() })
-    }
-}
-
-/// How many of a parent's children are busy (`@agent_kids`' second number);
-/// 0 for any other window.
+/// How many of a parent's children are working ([`Kids::running`]); 0 for
+/// any other window.
 pub fn kids_running(w: &Window) -> u32 {
     w.kids.map_or(0, |k| k.running)
-}
-
-/// agent-roster.py `is_attn`: failed, needs-input, or done with no fleet out
-/// (no workflow, no child running: [`kids_running`]).
-pub fn is_attn(w: &Window) -> bool {
-    matches!(w.state.as_str(), "failed" | "needs-input")
-        || (w.state == "done" && w.workflow.is_empty() && kids_running(w) == 0)
 }
 
 /// How much background work a raised ask (`@agent_ask_bg`, agent-tab-
@@ -311,55 +260,11 @@ pub fn ask_bg_count(raw: &str) -> Option<u32> {
 
 /// A NEEDS YOU agent's background tail, after its state word: ` · ⚙ N`
 /// (` · ⚙` when the count is unknown). For a needs-input agent whose work
-/// is still out: a raised ask (`ask_bg`), or a gate standing while a
-/// workflow runs (`workflow`). None otherwise.
-pub fn bg_tail(cat: Option<Cat>, ask_bg: bool, workflow: bool, count: Option<u32>) -> Option<String> {
-    (cat == Some(Cat::NeedsInput) && (ask_bg || workflow))
+/// is still out (`work_out`: the library's `work.out`, the same fact as the
+/// tab's gear). None otherwise.
+pub fn bg_tail(cat: Option<Cat>, work_out: bool, count: Option<u32>) -> Option<String> {
+    (cat == Some(Cat::NeedsInput) && work_out)
         .then(|| count.map_or_else(|| format!(" · {STRIP_GEAR}"), |n| format!(" · {STRIP_GEAR} {n}")))
-}
-
-/// agent-roster.py `in_flight`: running, or a workflow / cua flag set, or a
-/// child running ([`kids_running`]: its children are its subagents).
-pub fn in_flight(w: &Window) -> bool {
-    w.state == "running" || !w.workflow.is_empty() || !w.cua.is_empty() || kids_running(w) > 0
-}
-
-/// agent-roster.py `rank`: 0 failed, 1 needs-input, 2 done, 3 in flight,
-/// 4 other agent states, 9 no agent.
-pub fn rank(w: &Window) -> u8 {
-    if is_attn(w) {
-        return match w.state.as_str() {
-            "failed" => 0,
-            "needs-input" => 1,
-            _ => 2,
-        };
-    }
-    if in_flight(w) {
-        3
-    } else if !w.state.is_empty() {
-        4
-    } else {
-        9
-    }
-}
-
-/// agent-roster.py `cat`: the count bucket, or None for a plain shell. A
-/// paused agent with a fleet or cua still out is in flight (working), as the
-/// pause's own "still working" rule counts it. A rate-limited window
-/// ([`limited`]) is paused, idle state or not.
-pub fn cat(w: &Window) -> Option<Cat> {
-    if is_attn(w) {
-        return Cat::of_state(&w.state);
-    }
-    if in_flight(w) {
-        Some(Cat::Working)
-    } else if w.state == "paused" || limited(w) {
-        Some(Cat::Paused)
-    } else if !w.state.is_empty() {
-        Some(Cat::Idle)
-    } else {
-        None
-    }
 }
 
 /// Per-bucket counts (agent-roster.py `counts`, which returns the non-zero
@@ -373,7 +278,7 @@ impl Counts {
         let mut seen = HashSet::new();
         let mut n = [0usize; 6];
         for w in ws {
-            if let Some(c) = cat(w) {
+            if let Some(c) = w.cat() {
                 if seen.insert(w.id.as_str()) {
                     n[c as usize] += 1;
                 }
@@ -396,32 +301,28 @@ impl Counts {
     }
 }
 
-/// agent-roster.py `Roster.dot` colour: the live mark of a window. Attention
-/// states in their own colour; in flight pulses pink/blue with @agent_blink,
-/// except the window the client is on, which never pulses (blue); paused
-/// violet (steady); other agent states overlay; None for a plain shell.
+/// agent-roster.py `Roster.dot` colour: the live mark of a window, by its
+/// `show` verdict. Failed red, needs-you yellow, done green; working pulses
+/// pink/blue with @agent_blink, except the window the client is on, which
+/// never pulses (blue); limited peach, paused violet (steady); idle overlay;
+/// None for a plain shell.
 pub fn dot_color(w: &Window, blink: bool, is_current: bool) -> Option<&'static str> {
-    if is_attn(w) {
-        return Some(match w.state.as_str() {
-            "failed" => "red",
-            "needs-input" => "yellow",
-            _ => "green",
-        });
-    }
-    if in_flight(w) {
-        return Some(if is_current || !blink { "blue" } else { "pink" });
-    }
-    if limited(w) {
-        return Some(LIMIT_HUE);
-    }
-    if w.state == "paused" {
-        return Some(PAUSED_HUE);
-    }
-    if w.state.is_empty() {
-        None
-    } else {
-        Some("overlay")
-    }
+    Some(match w.show() {
+        ShowValue::Failed => "red",
+        ShowValue::NeedsYou => "yellow",
+        ShowValue::Done => "green",
+        ShowValue::Working => {
+            if is_current || !blink {
+                "blue"
+            } else {
+                "pink"
+            }
+        }
+        ShowValue::Limited => LIMIT_HUE,
+        ShowValue::Paused => PAUSED_HUE,
+        ShowValue::Idle => "overlay",
+        ShowValue::None => return None,
+    })
 }
 
 /// nf-md-cog / nf-md-mouse: the popup's workflow and cua icons (Nerd Font).
@@ -438,15 +339,20 @@ pub enum Flag {
     Cua,
 }
 
-/// agent-roster.py `Roster.glyph` / `strip_glyph`: the flag and its colour.
-/// Workflow (a workflow, or children running: one gear for both):
-/// teal/dimteal with the pulse. Cua: overlay while it needs you, else
-/// blue/dimblue with the pulse.
+/// agent-roster.py `Roster.glyph` / `strip_glyph`: the flag and its colour,
+/// the tab's glyph slot as the library decides it. Workflow (`work.out`: its
+/// own background work, or busy children: one gear for both): teal/dimteal
+/// with the pulse. Cua (`work.cua_live`: driving an app inside a live turn;
+/// the 60 s linger after a turn ended drives nothing and shows nothing):
+/// overlay while it needs you, else blue/dimblue with the pulse.
 pub fn flag(w: &Window, blink: bool) -> Option<(Flag, &'static str)> {
-    if !w.workflow.is_empty() || kids_running(w) > 0 {
+    if w.state.is_empty() {
+        return None;
+    }
+    if w.rec.work.out {
         Some((Flag::Workflow, if blink { "teal" } else { "dimteal" }))
-    } else if !w.cua.is_empty() {
-        Some((Flag::Cua, if is_attn(w) { "overlay" } else if blink { "blue" } else { "dimblue" }))
+    } else if w.rec.work.cua_live {
+        Some((Flag::Cua, if w.attention() { "overlay" } else if blink { "blue" } else { "dimblue" }))
     } else {
         None
     }
@@ -626,262 +532,99 @@ pub fn detail_word(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// agent-roster.py `STATE_WORDS` plus the popup's row words: the state in
-/// words. A rate-limited agent ([`limited`]) says `limit`, not `paused`.
+/// agent-roster.py `STATE_WORDS` plus the popup's row words: the `show`
+/// verdict in words. Limited says `limit`; a working agent whose own turn
+/// ended while its work is still out (`turn.state` done, `work.out`: display
+/// text only) `done · fleet out`.
 pub fn state_words(w: &Window) -> &'static str {
-    if limited(w) {
-        return "limit";
+    match w.show() {
+        ShowValue::Failed => "failed",
+        ShowValue::NeedsYou => "waiting on you",
+        ShowValue::Working
+            if w.rec.turn.state == agent_state::record::TurnState::Done && w.rec.work.out =>
+        {
+            "done · fleet out"
+        }
+        ShowValue::Working => "working",
+        ShowValue::Limited => "limit",
+        ShowValue::Paused => "paused",
+        ShowValue::Done => "done",
+        ShowValue::Idle => "idle",
+        ShowValue::None => "",
     }
-    match w.state.as_str() {
-        "failed" => "failed",
-        "needs-input" => "waiting on you",
-        "done" if !w.workflow.is_empty() || kids_running(w) > 0 => "done · fleet out",
-        "done" => "done",
-        "running" => "working",
-        "idle" => "idle",
-        "paused" => "paused",
-        _ => "",
-    }
 }
 
-/// agent-jump.sh `EXCLUDE` test: `index(ex, " " s " ")`.
-pub fn jump_excluded(session: &str) -> bool {
-    JUMP_EXCLUDE.contains(&format!(" {session} "))
-}
-
-/// Numeric compare of two ASCII digit strings of any length (sort -n).
-fn num_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-/// One window's queue entry, as agent-jump.sh `list` prints it (after `cut -f5-`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NeedRow {
-    pub id: String,
-    /// The session of the FIRST sorted row (the one `list` keeps).
-    pub session: String,
-    pub index: u32,
-    pub state: String,
-    /// The stamp exactly as awk printed it (digits as given, or NO_STAMP).
+/// One NEEDS YOU entry: a window whose `returned` verdict holds (contract
+/// section 3: tier 0 failed, 1 needs-you, loud or seen, 2 done and no
+/// parent), at its record's place (`session`, `window_index`: a linked
+/// window's first non-hidden row, the library's rule), with its stamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Returned<'a> {
+    pub window: &'a Window,
+    /// The `returned` tier.
+    pub tier: u8,
+    /// The state stamp the order went by: the window's `since_t` (after
+    /// [`crate::stamps`] laid a restored tab's stored stamp over it), as
+    /// digits, else [`NO_STAMP`].
     pub stamp: String,
-    /// summary-or-name with tabs as spaces, cut at its first newline or US
-    /// (where awk's record / field ends).
-    pub label: String,
-    /// The whole output line, byte for byte.
-    pub line: String,
 }
 
-impl NeedRow {
-    /// `win\tsession\tindex\tstate\tsince\tlabel`, agent-jump.sh `list`'s line.
-    pub fn list_line(&self) -> String {
-        self.line.clone()
-    }
-}
-
-/// awk's string → number for `%d` (strtod on the leading numeric prefix,
-/// truncated): "12a" → 12, "" or "x" → 0, " -3.9" → -3.
-fn awk_int(s: &str) -> i64 {
-    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    let b = t.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
-    }
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
-        }
-        if j < b.len() && b[j].is_ascii_digit() {
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            i = j;
-        }
-    }
-    t[..i].parse::<f64>().map(|v| v as i64).unwrap_or(0)
-}
-
-/// agent-jump.sh `list`, in-process: the needs-you queue, in order.
-///
-/// The same pipeline over the same rows (agent-roster.py `needs_order`):
-/// drop JUMP_EXCLUDE sessions (substring match); tier failed 0 > needs-input
-/// 1 > done-without-a-fleet 2 (anything else is not queued); sort; a linked
-/// window (one row per session) keeps its FIRST sorted row.
-///
-/// The sort is /usr/bin/sort's (2.3-Apple, FreeBSD's) exactly, for
-/// `-k1,1n -k2,2n -k3,3 -k4,4` with no -s, over the awk's full line:
-///   - tier and stamp numerically (any number of digits);
-///   - each text key by wcscoll, and when that says equal, the SHORTER key (in
-///     characters) first. Under en_US.UTF-8 emoji, Greek, Cyrillic and CJK
-///     carry no weight, so "Ω" vs "日本" collate equal and length decides;
-///   - all keys equal: the WHOLE line by the same rule, so the window id
-///     after the keys decides.
-///
-/// The stamp is the first blank-separated word of @agent_since (awk `split`
-/// on `[ \t\n]+`, leading blanks skipped) when it is all ASCII digits, else
-/// NO_STAMP; the index key is `%09d`.
-///
-/// FREE TEXT. agent-jump.sh reads its own 8-field row (`id US session US
-/// index US state US workflow US since US paused US summary-or-name`; done
-/// with a paused flag is not queued) through awk, so a
-/// newline in any value ends that record (the rest is a record of its own)
-/// and a US starts a new field. This function rebuilds exactly that row from
-/// the window's real values and runs the awk rules over every record of it,
-/// and the sort keys and the dedup field are cut from the printed line by
-/// tabs, as `sort -t TAB` and the second awk see them. So a summary holding
-/// "a\nb" is listed as "a", one holding "a\x1fb" as "a", like the script.
-/// (agent-roster.py did not model this; it dropped such windows.)
-///
-/// DELEGATED CHILDREN (agent-jump.sh `list_needs`): the row has one more
-/// field before the label, the RAW `@agent_child` (9 fields). The first
-/// record of each window id gives that id's label. A record with
-/// `@agent_child` set is a CHILD: no row of its own unless it ASKS (its own
-/// current state failed or needs-input); then, after every record, it is a
-/// row with its own id, session, index, state and stamp and its ROOT's
-/// label: from the id its `@agent_child` names, up each id's first record's
-/// `@agent_child` while it is set, does not lead back to the child and the
-/// walk is under 32 hops; the label of the id it stops at. A loop (back to
-/// the child, or 32 hops) or no record for that id: its own label. Every
-/// asking child is listed, not just the one the parent's `@agent_kids_ask`
-/// points at; the parent's own ask is its own row.
-pub fn needs_order(windows: &[Window], coll: &Collator) -> Vec<NeedRow> {
-    let raw_child = |_: &Window, rec: &[&str]| Some(rec.get(7).copied().unwrap_or("")).filter(|c| !c.is_empty()).map(String::from);
-    queue(windows, coll, &|_, _| false, &raw_child, true).into_iter().map(|q| q.row).collect()
-}
-
-/// agent-jump.sh's hop limit for an asking child's walk to its root.
-pub const ROOT_HOPS: usize = 32;
-
-/// One row of [`queue`]: the row, and for an asking child's row the parent
-/// whose label it carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Queued {
-    pub row: NeedRow,
-    pub parent: Option<String>,
-}
-
-/// [`needs_order`]'s pipeline with its kids' rules as arguments, so the
-/// sidebar can run the same queue with its own verdict on who is a child:
-/// `kid(window, record)` → the parent a CHILD's record belongs to
-/// (agent-jump.sh: its raw `@agent_child`, when set); `skip(window,
-/// record)` drops any other record's own row. `record` is the awk's fields:
-/// id, session, index, state, workflow, since, paused, child, label.
-/// `to_root`: label a child's row by walking up from that parent as
-/// [`needs_order`] says (the script's rule); else by that parent itself
-/// (the sidebar's `kid` already names the root).
-pub fn queue(windows: &[Window], coll: &Collator, skip: &dyn Fn(&Window, &[&str]) -> bool,
-    kid: &dyn Fn(&Window, &[&str]) -> Option<String>, to_root: bool) -> Vec<Queued> {
-    let us = crate::tmux::US.to_string();
-    let mut lines: Vec<(String, Option<String>)> = Vec::new();
-    let line = |tier: u8, since: &str, s: &str, idx: &str, id: &str, st: &str, label: &str| {
-        let word = since.split([' ', '\t', '\n']).find(|s| !s.is_empty()).unwrap_or("");
-        let stamp = if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) { word } else { NO_STAMP };
-        let label = label.replace('\t', " ");
-        format!("{tier}\t{stamp}\t{s}\t{ix:09}\t{id}\t{s}\t{idx}\t{st}\t{stamp}\t{label}", ix = awk_int(idx))
-    };
-    // Each id's label (its first record's); the asking children's rows wait
-    // for every record: (tier, since, session, index, id, state, own label, parent).
-    let mut labels: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    // Each id's raw `@agent_child` (its first record's), for the walk.
-    let mut up: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut asking: Vec<(u8, [String; 6], String)> = Vec::new();
-    for w in windows {
-        let label = if w.summary.is_empty() { &w.name } else { &w.summary };
-        // The script's row carries the RAW @agent_state (a paused flag that
-        // holds a newline is "" in the first record, so its `done` queues
-        // there). A state set after parsing (tests) no longer folds from the
-        // raw one: then it is the state.
-        let state = if paused_state(&w.raw_state, &w.paused) == w.state { &w.raw_state } else { &w.state };
-        let raw = [w.id.as_str(), &w.session, &w.index.to_string(), state, &w.workflow, &w.since, &w.paused, &w.raw_child,
-            label]
-            .join(&us);
-        for rec in raw.split('\n') {
-            let f: Vec<&str> = rec.split(&us).collect();
-            let g = |i: usize| f.get(i - 1).copied().unwrap_or("");
-            if !labels.contains_key(g(1)) {
-                labels.insert(g(1).to_string(), g(9).to_string());
-                up.insert(g(1).to_string(), g(8).to_string());
-            }
-            if jump_excluded(g(2)) {
-                continue;
-            }
-            if let Some(p) = kid(w, &f) {
-                let tier = match g(4) {
-                    "failed" => 0,
-                    "needs-input" => 1,
-                    _ => continue,
-                };
-                asking.push((tier, [g(6), g(2), g(3), g(1), g(4), g(9)].map(String::from), p));
-                continue;
-            }
-            if skip(w, &f) {
-                continue;
-            }
-            let tier = match g(4) {
-                "failed" => 0,
-                "needs-input" => 1,
-                "done" if g(5).is_empty() && g(7).is_empty() => 2,
-                _ => continue,
-            };
-            lines.push((line(tier, g(6), g(2), g(3), g(1), g(4), g(9)), None));
-        }
-    }
-    for (tier, [since, s, idx, id, st, own], p) in asking {
-        // agent-jump.sh's END: up while set, not back to the child, < 32 hops.
-        let mut r = p.as_str();
-        let mut looped = false;
-        if to_root {
-            let mut hops = 0;
-            while let Some(u) = up.get(r).filter(|u| !u.is_empty() && **u != id && hops < ROOT_HOPS) {
-                r = u;
-                hops += 1;
-            }
-            looped = hops >= ROOT_HOPS || up.get(r).is_some_and(|u| *u == id);
-        }
-        let label = labels.get(r).filter(|_| !looped).unwrap_or(&own);
-        lines.push((line(tier, &since, &s, &idx, &id, &st, label), Some(p)));
-    }
-    let field = |l: &str, k: usize| l.split('\t').nth(k).unwrap_or("").to_string();
-    lines.sort_by(|(a, _), (b, _)| {
-        num_cmp(&field(a, 0), &field(b, 0))
-            .then_with(|| num_cmp(&field(a, 1), &field(b, 1)))
-            .then_with(|| coll.sort_cmp(&field(a, 2), &field(b, 2)))
-            .then_with(|| coll.sort_cmp(&field(a, 3), &field(b, 3)))
-            .then_with(|| coll.sort_cmp(a, b))
-    });
+/// NEEDS YOU in the library's `returned` order (`agent-status returned`,
+/// which `agent-jump.sh list` prints): every window id once with a non-null
+/// `returned` verdict, sessions in agent-jump's `EXCLUDE` dropped
+/// (`agent_state::publish::excluded`), sorted by tier, then `since` (missing
+/// last), then session (bytes) and window index. The only input agent-ui
+/// adds is `since`: it sorts by [`Window::since_t`], so a stamp
+/// [`crate::stamps`] restored is the one sorted by.
+pub fn returned(windows: &[Window]) -> Vec<Returned<'_>> {
     let mut seen = HashSet::new();
-    lines
-        .into_iter()
-        .filter(|(l, _)| seen.insert(field(l, 4)))
-        .map(|(l, parent)| {
-            let out: Vec<&str> = l.splitn(5, '\t').collect();
-            let line = out.get(4).copied().unwrap_or("").to_string();
-            let o: Vec<&str> = line.splitn(6, '\t').collect();
-            let at = |k: usize| o.get(k).copied().unwrap_or("").to_string();
-            let row = NeedRow {
-                id: at(0),
-                session: at(1),
-                index: at(2).parse().unwrap_or(0),
-                state: at(3),
-                stamp: at(4),
-                label: at(5),
-                line,
-            };
-            Queued { row, parent }
-        })
-        .collect()
+    let mut v: Vec<Returned<'_>> = Vec::new();
+    for w in windows {
+        if w.state.is_empty() || !seen.insert(w.id.as_str()) {
+            continue;
+        }
+        let Some(tier) = w.rec.v.returned.value else { continue };
+        let (session, index) = (w.rec.session.as_str(), w.rec.window_index);
+        if agent_state::publish::excluded(session) {
+            continue;
+        }
+        // (The record's own row: the place a jump lands.)
+        let row = windows.iter().find(|r| r.id == w.id && r.session == session && i64::from(r.index) == index).unwrap_or(w);
+        let stamp = row.since_t.map_or_else(|| NO_STAMP.to_string(), |t| t.to_string());
+        v.push(Returned { window: row, tier, stamp });
+    }
+    let key = |r: &Returned| {
+        (r.tier, r.window.since_t.unwrap_or(agent_state::publish::MISSING_SINCE), r.window.session.clone(), r.window.index)
+    };
+    v.sort_by_key(key);
+    v
 }
+
+impl Returned<'_> {
+    /// Its line of `agent-jump.sh list` (LIST FORMAT v1, what that script
+    /// prints from `agent-status returned`): `win\tsession\tindex\tstate\t
+    /// stamp\tlabel`. The label is the library's (summary, else the window
+    /// name); a delegated child's (its family root is another window) is
+    /// its ROOT's, read as the script reads it (`list-windows` lines: the
+    /// summary's first line, else the name's), its own when the root is
+    /// gone. Tabs, newlines and returns in the label read as spaces.
+    pub fn list_line(&self, windows: &[Window]) -> String {
+        let w = self.window;
+        let root = w.rec.family.root.as_str();
+        let own = || w.rec.label.clone();
+        let label = if !root.is_empty() && root != w.id {
+            windows.iter().find(|r| r.id == root).map_or_else(own, |r| {
+                let l = if r.summary.is_empty() { &r.name } else { &r.summary };
+                l.split('\n').next().unwrap_or("").to_string()
+            })
+        } else {
+            own()
+        };
+        let label = label.replace(['\t', '\n', '\r'], " ");
+        format!("{}\t{}\t{}\t{}\t{}\t{label}", w.id, w.session, w.index, w.state, self.stamp)
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -967,28 +710,40 @@ mod tests {
         assert_eq!((kind_glyph(""), kind_glyph("gemini")), (None, None));
     }
 
+    fn w(set: &[(&str, &str)]) -> Window {
+        Window::parse(&row("s", 1, "@1", set)).unwrap()
+    }
+
+    /// `windows` derived together, as a snapshot is (families, kid counts).
+    fn derived(mut ws: Vec<Window>) -> Vec<Window> {
+        crate::status::derive(&mut ws, &[], &Default::default(), crate::status::now());
+        ws
+    }
+
     /// ASKS WHILE WORK IS OUT: an agent waiting on Mack lands in NEEDS YOU
     /// (and its count, and its colour) whatever still runs beside it - a
-    /// workflow, a cua session, a raised ask's background work.
+    /// workflow, a cua session, a raised ask's background work: the
+    /// library's `show` precedence.
     #[test]
     fn needs_input_and_failed_win_over_in_flight() {
-        let w = |state: &str, set: &[(&str, &str)]| {
+        let st = |state: &str, set: &[(&str, &str)]| {
             let mut v = vec![("state", state)];
             v.extend_from_slice(set);
-            Window::parse(&row("main", 1, "@1", &v)).unwrap()
+            w(&v)
         };
         for flags in [&[("workflow", "1")][..], &[("cua", "1")], &[("workflow", "1"), ("ask_bg", "1")]] {
-            let ask = w("needs-input", flags);
-            assert!(in_flight(&ask), "{flags:?}: the repro needs an in-flight agent");
-            assert_eq!(cat(&ask), Some(Cat::NeedsInput), "{flags:?}");
-            assert_eq!((rank(&ask), dot_color(&ask, true, false)), (1, Some("yellow")), "{flags:?}");
-            let fail = w("failed", flags);
-            assert_eq!(cat(&fail), Some(Cat::Failed), "{flags:?}");
+            let ask = st("needs-input", flags);
+            assert_eq!(ask.cat(), Some(Cat::NeedsInput), "{flags:?}");
+            assert_eq!((Cat::rank(ask.cat()), dot_color(&ask, true, false)), (1, Some("yellow")), "{flags:?}");
+            let fail = st("failed", flags);
+            assert_eq!(fail.cat(), Some(Cat::Failed), "{flags:?}");
         }
-        // Still: running with a gear is working, done with one is not queued.
-        assert_eq!(cat(&w("running", &[("workflow", "1")])), Some(Cat::Working));
-        assert_eq!(cat(&w("done", &[("workflow", "1")])), Some(Cat::Working));
-        let c = Counts::of([&w("needs-input", &[("workflow", "1"), ("ask_bg", "1")])]);
+        // Still: running with a gear is working, done with one is working
+        // (not returned).
+        assert_eq!(st("running", &[("workflow", "1")]).cat(), Some(Cat::Working));
+        let held = st("done", &[("workflow", "1")]);
+        assert_eq!((held.cat(), held.rec.v.returned.value), (Some(Cat::Working), None));
+        let c = Counts::of([&st("needs-input", &[("workflow", "1"), ("ask_bg", "1")])]);
         assert_eq!(c.nonzero(), vec![(Cat::NeedsInput, 1)]);
     }
 
@@ -1000,24 +755,28 @@ mod tests {
             assert_eq!(ask_bg_count(junk), None, "{junk:?}");
         }
         let ask = Some(Cat::NeedsInput);
-        assert_eq!(bg_tail(ask, true, false, None).as_deref(), Some(" · ⚙"));
-        assert_eq!(bg_tail(ask, true, true, Some(3)).as_deref(), Some(" · ⚙ 3"));
-        assert_eq!(bg_tail(ask, false, true, None).as_deref(), Some(" · ⚙"));
-        assert_eq!(bg_tail(ask, false, false, Some(3)), None);
-        assert_eq!(bg_tail(Some(Cat::Failed), true, true, None), None);
-        assert_eq!(bg_tail(Some(Cat::Working), true, true, None), None);
+        assert_eq!(bg_tail(ask, true, None).as_deref(), Some(" · ⚙"));
+        assert_eq!(bg_tail(ask, true, Some(3)).as_deref(), Some(" · ⚙ 3"));
+        assert_eq!(bg_tail(ask, false, Some(3)), None);
+        assert_eq!(bg_tail(Some(Cat::Failed), true, None), None);
+        assert_eq!(bg_tail(Some(Cat::Working), true, None), None);
     }
 
     fn win(session: &str, index: u32, id: &str, state: &str, since: Option<&str>, workflow: &str) -> Window {
         let mut set = vec![("state", state), ("workflow", workflow)];
+        // The hidden sessions carry @space_hidden, as live (it decides a
+        // linked window's place).
+        if ["agents", "tasks", "stash", "scratch", "btop-popup"].contains(&session) {
+            set.push(("space_hidden", "1"));
+        }
         if let Some(s) = since {
             set.push(("since", s));
         }
         Window::parse(&row(session, index, id, &set)).unwrap()
     }
 
-    /// agent-roster tests NEEDS_FIXTURE: every rule of `list`, and the ties
-    /// that need its exact sort. Linked windows are extra rows with the same id.
+    /// The old NEEDS_FIXTURE: every rule of the queue. Linked windows are
+    /// extra rows with the same id.
     pub fn needs_fixture() -> Vec<Window> {
         let mut v = vec![
             win("main", 1, "@1", "done", Some("300 done"), ""),
@@ -1043,25 +802,11 @@ mod tests {
             win("stash2", 1, "@26", "failed", Some("1 failed"), ""),
             win("B", 1, "@30", "done", Some("500 done"), ""),
             win("a", 1, "@31", "done", Some("500 done"), ""),
-            win("_x", 1, "@32", "done", Some("500 done"), ""),
-            win("Ä", 1, "@33", "done", Some("500 done"), ""),
-            win("aa", 1, "@34", "done", Some("500 done"), ""),
-            win("a-b", 1, "@35", "done", Some("500 done"), ""),
-            win("Z", 1, "@36", "done", Some("500 done"), ""),
-            win("10", 1, "@37", "done", Some("500 done"), ""),
-            win("9", 1, "@38", "done", Some("500 done"), ""),
             win("a", 10, "@39", "done", Some("500 done"), ""),
             win("a", 2, "@40", "done", Some("500 done"), ""),
-            win("dev 🚀", 1, "@60", "done", Some("700 done"), ""),
-            win("dev 🔥", 1, "@61", "done", Some("700 done"), ""),
-            win("dev 🔥🔥", 1, "@62", "done", Some("700 done"), ""),
             win("Ω", 9, "@71", "needs-input", None, ""),
             win("Ω", 7, "@72", "needs-input", None, ""),
             win("日本", 4, "@73", "needs-input", None, ""),
-            win("ω", 1, "@79", "done", Some("800 done"), ""),
-            win("Ω", 1, "@80", "done", Some("800 done"), ""),
-            win("Ж本", 1, "@81", "done", Some("900 done"), ""),
-            win("ωΩ🚀Ж", 1, "@82", "done", Some("900 done"), ""),
             win("zz", 1, "@50", "failed", Some("5 failed"), ""),
             win("stash", 2, "@51", "failed", Some("6 failed"), ""),
         ];
@@ -1070,24 +815,20 @@ mod tests {
             v.push(win(s, 50, "@50", "failed", Some("5 failed"), ""));
         }
         v.push(win("yy", 51, "@51", "failed", Some("6 failed"), ""));
-        v
+        derived(v)
     }
 
-    fn ids(rows: &[NeedRow]) -> Vec<&str> {
-        rows.iter().map(|r| r.id.as_str()).collect()
+    fn ids<'a>(rows: &'a [Returned<'a>]) -> Vec<&'a str> {
+        rows.iter().map(|r| r.window.id.as_str()).collect()
     }
 
+    /// NEEDS YOU is the library's `returned`: by tier, then the stamp
+    /// (missing last), then session bytes and window index; EXCLUDE dropped;
+    /// a linked window once, at its record's row.
     #[test]
-    fn exclude_matches_the_script() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/executable_agent-jump.sh");
-        let text = std::fs::read_to_string(src).expect("agent-jump.sh source");
-        let line = text.lines().find(|l| l.starts_with("EXCLUDE=\"")).expect("EXCLUDE line");
-        assert_eq!(line, format!("EXCLUDE=\"{JUMP_EXCLUDE}\""));
-    }
-
-    #[test]
-    fn fixture_exercises_the_rules() {
-        let got = needs_order(&needs_fixture(), &Collator::new("en_US.UTF-8"));
+    fn returned_is_the_library_order() {
+        let ws = needs_fixture();
+        let got = returned(&ws);
         let g = ids(&got);
         assert_eq!(&g[..3], ["@26", "@50", "@51"]); // failed, oldest first; linked rows once
         for wid in ["@4", "@14", "@5", "@6", "@20", "@21", "@22", "@23", "@24", "@25"] {
@@ -1099,58 +840,31 @@ mod tests {
         assert!(pos("@12") < pos("@2")); // "0150" is 150, before 200
         assert!(pos("@9") < pos("@1")); // no stamp: last of its tier, not of all
         assert!(pos("@13") > pos("@3")); // 99999999999 is a real stamp, and bigger than 400
-        // The kept row of a linked window is its first sorted one, never an excluded link.
-        let r50 = got.iter().find(|r| r.id == "@50").unwrap();
-        assert_eq!(r50.session, "main");
-        let r51 = got.iter().find(|r| r.id == "@51").unwrap();
-        assert_eq!(r51.session, "yy");
-        // The stamp is printed as given.
-        assert_eq!(got.iter().find(|r| r.id == "@12").unwrap().stamp, "0150");
-        assert_eq!(got.iter().find(|r| r.id == "@7").unwrap().stamp, NO_STAMP);
-    }
-
-    #[test]
-    fn locale_changes_ties() {
-        let en = needs_order(&needs_fixture(), &Collator::new("en_US.UTF-8"));
-        let c = needs_order(&needs_fixture(), &Collator::new("C"));
-        let (en, c) = (ids(&en), ids(&c));
-        let p = |v: &Vec<&str>, id: &str| v.iter().position(|x| *x == id).unwrap();
-        assert!(p(&en, "@31") < p(&en, "@30")); // en_US: a before B
-        assert!(p(&c, "@30") < p(&c, "@31")); // C: B before a
-    }
-
-    #[test]
-    fn weightless_names() {
-        let got = needs_order(&needs_fixture(), &Collator::new("en_US.UTF-8"));
-        let g = ids(&got);
-        let before = |a: &str, b: &str| {
-            let (pa, pb) = (g.iter().position(|x| *x == a).unwrap(), g.iter().position(|x| *x == b).unwrap());
-            assert!(pa < pb, "{a} before {b}: {g:?}");
-        };
-        before("@72", "@71"); // Ω:7 before Ω:9
-        before("@71", "@73"); // Ω (1 char) before 日本 (2), whatever the index
-        before("@60", "@62");
-        before("@61", "@62"); // "dev 🔥🔥" is longer
-        before("@60", "@61"); // equal keys: the line, i.e. the id, decides
-        before("@79", "@80"); // ω:1 before Ω:1 by id, though Ω < ω in code points
-        before("@81", "@82"); // shorter, though ω < Ж in code points
+        assert!(pos("@30") < pos("@31")); // session bytes: B before a, whatever the locale
+        assert!(pos("@72") < pos("@71") && pos("@71") < pos("@73")); // Ω:7, Ω:9, then 日本
+        // The kept row of a linked window is its record's: its first row
+        // whose session is not @space_hidden (zz:1, the first; yy for @51,
+        // whose first row is in the hidden stash).
+        let r = |id: &str| got.iter().find(|r| r.window.id == id).unwrap();
+        assert_eq!((r("@50").window.session.as_str(), r("@51").window.session.as_str()), ("zz", "yy"));
+        // The stamp is the parsed epoch (the library's reading).
+        assert_eq!((r("@12").stamp.as_str(), r("@11").stamp.as_str(), r("@7").stamp.as_str()), ("150", "150", NO_STAMP));
+        assert_eq!((r("@3").tier, r("@2").tier, r("@1").tier), (0, 1, 2));
     }
 
     #[test]
     fn predicates() {
-        let w = |state: &str, wf: &str, cua: &str| {
-            Window::parse(&row("s", 1, "@1", &[("state", state), ("workflow", wf), ("cua", cua)])).unwrap()
-        };
-        assert!(is_attn(&w("failed", "", "")) && is_attn(&w("needs-input", "1", "")));
-        assert!(!is_attn(&w("done", "1", "")) && is_attn(&w("done", "", "")));
-        assert_eq!(cat(&w("done", "1", "")), Some(Cat::Working)); // done with a fleet out: working
-        assert_eq!(cat(&w("idle", "", "1")), Some(Cat::Working));
-        assert_eq!(cat(&w("idle", "", "")), Some(Cat::Idle));
-        assert_eq!(cat(&w("", "", "")), None);
-        assert_eq!(cat(&w("", "1", "")), Some(Cat::Working)); // the Python's quirk: flag alone counts
-        assert_eq!(rank(&w("", "", "")), 9);
-        assert_eq!(rank(&w("weird", "", "")), 4);
-        assert_eq!((cat(&w("weird", "", "")), is_attn(&w("weird", "", ""))), (Some(Cat::Idle), false)); // unknown: idle, never needs
+        let w = |state: &str, wf: &str, cua: &str| w(&[("state", state), ("workflow", wf), ("cua", cua)]);
+        assert!(w("failed", "", "").attention() && w("needs-input", "1", "").attention());
+        assert!(!w("done", "1", "").attention() && w("done", "", "").attention());
+        assert_eq!(w("done", "1", "").cat(), Some(Cat::Working)); // done with a fleet out: working
+        assert_eq!(w("idle", "", "").cat(), Some(Cat::Idle));
+        assert_eq!(w("", "", "").cat(), None);
+        // A flag alone (no @agent_state) is a shell, not an agent.
+        assert_eq!(w("", "1", "").cat(), None);
+        assert_eq!(Cat::rank(w("", "", "").cat()), 9);
+        // Unknown state: idle, never needs.
+        assert_eq!((w("weird", "", "").cat(), w("weird", "", "").attention()), (Some(Cat::Idle), false));
         assert_eq!(dot_color(&w("running", "", ""), true, false), Some("pink"));
         assert_eq!(dot_color(&w("running", "", ""), false, false), Some("blue"));
         assert_eq!(dot_color(&w("running", "", ""), true, true), Some("blue")); // never pulses under you
@@ -1160,42 +874,83 @@ mod tests {
         assert_eq!(flag(&w("needs-input", "", "1"), true), Some((Flag::Cua, "overlay")));
         assert_eq!(flag(&w("running", "", "1"), false), Some((Flag::Cua, "dimblue")));
         assert_eq!(state_words(&w("done", "1", "")), "done · fleet out");
-        // CAT_HUE is dot()'s colour for the attention states (the Python pins this too).
         for (s, c) in [("failed", Cat::Failed), ("needs-input", Cat::NeedsInput), ("done", Cat::Done)] {
             assert_eq!(dot_color(&w(s, "", ""), true, false), Some(c.hue()));
         }
     }
 
+    /// Contract 3.1: a cua flag left after the turn ended drives nothing:
+    /// not working, no mouse flag (it was working before, by the raw flag).
+    #[test]
+    fn a_cua_tail_after_the_turn_is_not_working() {
+        for state in ["done", "idle"] {
+            let t = w(&[("state", state), ("cua", "Safari")]);
+            assert!(t.rec.work.cua_tail && !t.working(), "{state}");
+            assert_ne!(t.cat(), Some(Cat::Working), "{state}");
+            assert_eq!(flag(&t, true), None, "{state}");
+        }
+        // During the turn it is live: working, the mouse.
+        let live = w(&[("state", "running"), ("cua", "Safari")]);
+        assert!(live.working() && live.rec.work.cua_live);
+        assert_eq!(flag(&live, false), Some((Flag::Cua, "dimblue")));
+    }
+
+    /// A held turn (Stop held for work: running, its turn closed, a gear):
+    /// working, its own turn done.
+    #[test]
+    fn a_held_turn_is_working() {
+        let h = w(&[("state", "running"), ("turn_end", "300 - loud"), ("workflow", "wf")]);
+        assert!(h.rec.work.held && !h.rec.turn.open);
+        assert_eq!((h.cat(), h.working(), h.rec.v.returned.value), (Some(Cat::Working), true, None));
+        assert_eq!(state_words(&h), "done · fleet out");
+    }
+
+    /// Contract 3.1: a question Mack has SEEN but not answered stays in
+    /// NEEDS YOU (tier 1), quiet (not loud); unseen it is loud.
+    #[test]
+    fn a_seen_question_stays_needs_you_quiet() {
+        let seen = w(&[("state", "needs-input"), ("detail_kind", "ask"), ("since", "900 needs-input"), ("seen_at", "950")]);
+        assert_eq!((seen.cat(), seen.loud(), seen.rec.v.returned.value), (Some(Cat::NeedsInput), false, Some(1)));
+        assert_eq!(returned(std::slice::from_ref(&seen)).len(), 1);
+        let fresh = w(&[("state", "needs-input"), ("detail_kind", "ask"), ("since", "900 needs-input"), ("seen_at", "899")]);
+        assert_eq!((fresh.cat(), fresh.loud()), (Some(Cat::NeedsInput), true));
+    }
+
+    /// A finish Mack has seen (idle with its done message) is idle: no
+    /// "recently done" window of its own (the old 10-minute ✓ done).
+    #[test]
+    fn a_seen_finish_is_idle() {
+        let now = agent_state::clock::now_secs().to_string();
+        let v = w(&[("state", "idle"), ("detail_kind", "done"), ("detail", "shipped it"), ("since", &format!("{now} idle"))]);
+        assert_eq!((v.cat(), v.attention(), v.rec.v.returned.value), (Some(Cat::Idle), false, None));
+    }
+
     /// Paused (docs/agent-pause.md "The paused state"): its own bucket, ⏸
     /// violet, ranked with the quiet states, never attention, never in
-    /// the NEEDS YOU queue, never done-green: `paused` as written, and
-    /// done / idle with `@agent_paused` set. Running or asking with the flag
-    /// keeps its live state.
+    /// NEEDS YOU, never done-green: `paused` as written, and done / idle
+    /// with `@agent_paused` set (contract 3.1 (a): the flag wins over a
+    /// done turn). Running or asking with the flag keeps its live state.
     #[test]
     fn paused_is_its_own_quiet_state() {
-        let w = |state: &str, flag: &str, wf: &str| {
-            Window::parse(&row("s", 1, "@1", &[("state", state), ("paused", flag), ("workflow", wf), ("since", "5 x")])).unwrap()
-        };
+        let w = |state: &str, flag: &str, wf: &str| w(&[("state", state), ("paused", flag), ("workflow", wf), ("since", "5 x")]);
         for (state, flag) in [("paused", ""), ("done", "1792418628"), ("idle", "1792418628"), ("paused", "1792418628")] {
             let p = w(state, flag, "");
             let ctx = format!("{state} + {flag:?}");
             assert_eq!(p.state, "paused", "{ctx}");
-            assert_eq!(cat(&p), Some(Cat::Paused), "{ctx}");
-            assert!(!is_attn(&p) && !in_flight(&p), "{ctx}");
-            assert_eq!(rank(&p), 4, "{ctx}");
+            assert_eq!(p.cat(), Some(Cat::Paused), "{ctx}");
+            assert!(!p.attention() && !p.working(), "{ctx}");
+            assert_eq!(Cat::rank(p.cat()), 4, "{ctx}");
             assert_eq!(dot_color(&p, true, false), Some("violet"), "{ctx}");
             assert_eq!(dot_color(&p, false, true), Some("violet"), "{ctx}"); // steady: no pulse
             assert_eq!(state_words(&p), "paused", "{ctx}");
-            assert!(needs_order(&[p], &Collator::new("C")).is_empty(), "{ctx}");
+            assert!(returned(std::slice::from_ref(&p)).is_empty(), "{ctx}");
         }
         // Still running / asking with the flag: its live state, as before.
         let r = w("running", "1792418628", "");
-        assert_eq!((cat(&r), dot_color(&r, true, false)), (Some(Cat::Working), Some("pink")));
+        assert_eq!((r.cat(), dot_color(&r, true, false)), (Some(Cat::Working), Some("pink")));
         let n = w("needs-input", "1792418628", "");
-        assert_eq!(cat(&n), Some(Cat::NeedsInput));
-        assert_eq!(needs_order(&[n], &Collator::new("C")).len(), 1);
-        // Paused with a fleet still out is working (the pause's own rule).
-        assert_eq!(cat(&w("paused", "", "1")), Some(Cat::Working));
+        assert_eq!(n.cat(), Some(Cat::NeedsInput));
+        assert_eq!(returned(std::slice::from_ref(&n)).len(), 1);
         assert_eq!((Cat::Paused.glyph(), Cat::Paused.hue(), Cat::Paused.name()), ("⏸", "violet", "paused"));
         assert_eq!(crate::palette::hex(PAUSED_HUE), "#7f6bff");
         assert_eq!(Cat::of_state("paused"), Some(Cat::Paused));
@@ -1212,57 +967,36 @@ mod tests {
         assert_eq!(Counts::of(&ws).nonzero(), vec![(Cat::Paused, 2), (Cat::Idle, 1)]);
     }
 
-    /// Rate-limited (docs/agent-roster.md "Rate-limited agents"): a paused
-    /// agent with `@agent_limit`. It stays in the paused bucket (out of NEEDS
-    /// YOU and agent-jump's queue, rank 4, never attention), wears the limit
-    /// mark in peach and says `limit`; running again (Mack prompted it, the
-    /// limit kept until the turn's outcome) or with a fleet out, it is
-    /// working, not limited. The queue (agent-jump.sh's own rule) is
-    /// untouched: a limited window's raw state is `paused`.
+    /// Rate-limited (docs/agent-roster.md "Rate-limited agents"): `show`
+    /// limited. Out of NEEDS YOU, rank 4, never attention, the limit mark
+    /// in peach, `limit`; running again it is working, not limited.
     #[test]
     fn limited_is_paused_with_a_reason() {
-        let w = |state: &str, flag: &str, limit: &str, wf: &str| {
-            Window::parse(&row("s", 1, "@1", &[("state", state), ("paused", flag), ("limit", limit), ("workflow", wf),
-                ("since", "5 x")])).unwrap()
-        };
         let l = "1792420000 five_hour 1792410000";
-        for (state, flag) in [("paused", "1792410000"), ("paused", ""), ("done", "1792410000"), ("idle", "1792410000")] {
+        let w = |state: &str, flag: &str, limit: &str, wf: &str| {
+            w(&[("state", state), ("paused", flag), ("limit", limit), ("workflow", wf), ("since", "5 x")])
+        };
+        for (state, flag) in [("paused", "1792410000"), ("paused", ""), ("idle", "1792410000"), ("idle", "")] {
             let p = w(state, flag, l, "");
             let ctx = format!("{state} + {flag:?}");
-            assert!(limited(&p), "{ctx}");
-            assert_eq!((cat(&p), rank(&p), is_attn(&p), in_flight(&p)), (Some(Cat::Paused), 4, false, false), "{ctx}");
+            assert!(p.limited(), "{ctx}: {:?}", p.rec.v.show);
+            assert_eq!((p.cat(), Cat::rank(p.cat()), p.attention(), p.working()), (Some(Cat::Paused), 4, false, false), "{ctx}");
             assert_eq!((dot_color(&p, true, false), dot_color(&p, false, true)), (Some("peach"), Some("peach")), "{ctx}");
             assert_eq!(state_words(&p), "limit", "{ctx}");
-            assert!(needs_order(&[p], &Collator::new("C")).is_empty(), "{ctx}");
+            assert!(returned(std::slice::from_ref(&p)).is_empty(), "{ctx}");
         }
-        // Prompted again, or a fleet out: not limited.
+        // Done with the limit's own flag (contract case 23: the limit's flag
+        // is no pause flag): its turn is done.
+        assert_eq!(w("done", "1792410000", l, "").cat(), Some(Cat::Done));
+        // Prompted again: not limited.
         let r = w("running", "", l, "");
-        assert!(!limited(&r));
-        assert_eq!((cat(&r), state_words(&r), dot_color(&r, true, false)), (Some(Cat::Working), "working", Some("pink")));
-        assert!(!limited(&w("paused", "1", l, "1")));
-        // A failed or asking agent with a stale limit is still what it is;
-        // so is a done one (its turn ended well: the hook clears the limit).
-        assert!(!limited(&w("failed", "", l, "")) && !limited(&w("needs-input", "", l, "")));
-        assert!(!limited(&w("done", "", l, "")));
-        assert_eq!(cat(&w("done", "", l, "")), Some(Cat::Done));
-        // IDLE with the limit (agent-pause.py's limit_send unsets
-        // @agent_paused and flips paused → idle just before its RESUME; a
-        // paste held behind a draft, or lost, leaves it there): still
-        // limited, lifted or not, in the paused bucket, never attention or
-        // NEEDS YOU.
-        let lifted = |state: &str| {
-            Window::parse(&row("s", 1, "@1", &[("state", state), ("limit", l), ("limit_lifted", "1792420100"), ("since", "5 x")])).unwrap()
-        };
-        for p in [w("idle", "", l, ""), lifted("idle")] {
-            assert!(limited(&p), "{:?}", p.limit);
-            assert_eq!((p.state.as_str(), cat(&p), rank(&p), is_attn(&p)), ("idle", Some(Cat::Paused), 4, false));
-            assert_eq!((dot_color(&p, true, false), state_words(&p)), (Some("peach"), "limit"));
-            assert!(needs_order(&[p], &Collator::new("C")).is_empty());
-        }
-        assert!(!limited(&w("idle", "", l, "1"))); // a fleet out: working
+        assert!(!r.limited());
+        assert_eq!((r.cat(), state_words(&r), dot_color(&r, true, false)), (Some(Cat::Working), "working", Some("pink")));
+        // A failed or asking agent with a stale limit is still what it is.
+        assert!(!w("failed", "", l, "").limited() && !w("needs-input", "", l, "").limited());
         // No limit: plain paused.
         let p = w("paused", "1", "", "");
-        assert!(!limited(&p));
+        assert!(!p.limited());
         assert_eq!((dot_color(&p, true, false), state_words(&p)), (Some("violet"), "paused"));
         // The mark and its colour (they must match the tab and CuaNotch).
         assert_eq!((LIMIT_GLYPH, LIMIT_HUE), ("\u{F13AB}", "peach"));
@@ -1309,41 +1043,54 @@ mod tests {
         assert_eq!(past.stage(1.0 + LIMIT_HORIZON as f64 + 1.0), Stage::Unknown);
     }
 
-    /// A PARENT with children running is in flight like one with a
+    /// A PARENT with children working is in flight like one with a
     /// workflow out: working, the gear, a done turn not attention ("fleet
-    /// out"); with no child running (or `@agent_kids` unset) it is what its
-    /// own state says.
+    /// out"); the kid counts are the library's (`kids.running`). With every
+    /// child paused, the parent's pause shows (contract 3.1): paused.
     #[test]
-    fn running_kids_are_the_parents_fleet() {
-        let w = |state: &str, kids: &str| Window::parse(&row("s", 1, "@1", &[("state", state), ("kids", kids)])).unwrap();
+    fn working_kids_are_the_parents_fleet() {
+        let fam = |state: &str, kid: &str, extra: &[(&str, &str)]| {
+            let mut p = vec![("state", state)];
+            p.extend_from_slice(extra);
+            derived(vec![
+                Window::parse(&row("s", 1, "@1", &p)).unwrap(),
+                Window::parse(&row("s", 2, "@2", &[("state", kid), ("child", "@1")])).unwrap(),
+                Window::parse(&row("s", 3, "@3", &[("state", kid), ("child", "@1")])).unwrap(),
+            ])
+        };
         for state in ["idle", "done", "running"] {
-            let p = w(state, "3 2");
-            assert_eq!((kids_running(&p), in_flight(&p), cat(&p), rank(&p)), (2, true, Some(Cat::Working), 3), "{state}");
-            assert_eq!(flag(&p, true), Some((Flag::Workflow, "teal")), "{state}");
-            assert!(!is_attn(&p), "{state}");
+            let ws = fam(state, "running", &[]);
+            let p = &ws[0];
+            assert_eq!((kids_running(p), p.working(), p.cat(), Cat::rank(p.cat())), (2, true, Some(Cat::Working), 3), "{state}");
+            assert_eq!(p.kids, Some(Kids { total: 2, running: 2 }), "{state}");
+            assert_eq!(flag(p, true), Some((Flag::Workflow, "teal")), "{state}");
+            assert!(!p.attention(), "{state}");
         }
-        assert_eq!(state_words(&w("done", "3 2")), "done · fleet out");
-        // Asking or failed still wins.
-        assert_eq!(cat(&w("needs-input", "1 1")), Some(Cat::NeedsInput));
-        // No child running: its own state.
-        for kids in ["2 0", "", "junk"] {
-            assert_eq!((cat(&w("done", kids)), is_attn(&w("done", kids))), (Some(Cat::Done), true), "{kids:?}");
-            assert_eq!((cat(&w("idle", kids)), flag(&w("idle", kids), true)), (Some(Cat::Idle), None), "{kids:?}");
+        assert_eq!(state_words(&fam("done", "running", &[])[0]), "done · fleet out");
+        // Asking still wins.
+        assert_eq!(fam("needs-input", "running", &[])[0].cat(), Some(Cat::NeedsInput));
+        // No child working: its own state.
+        for kid in ["idle", "done"] {
+            let ws = fam("done", kid, &[]);
+            assert_eq!((ws[0].cat(), ws[0].attention(), kids_running(&ws[0])), (Some(Cat::Done), true, 0), "{kid}");
         }
+        // Every child paused, the parent's own turn done: paused (contract
+        // 3.1; it used to read done, or working by the watcher's kid count).
+        let ws = fam("done", "paused", &[]);
+        assert_eq!((ws[0].cat(), ws[0].working(), kids_running(&ws[0])), (Some(Cat::Paused), false, 0));
+        assert_eq!(ws[0].kids.map(|k| k.total), Some(2));
     }
 
-    /// agent-jump.sh `list_needs`' kids rules: a record with a raw
-    /// `@agent_child` (any value) is a child, listed only while it asks
-    /// (failed or needs-input), under its own id, session, index, stamp and
-    /// state with its PARENT's label (the named id's first record's, even
-    /// in an excluded session; its own when no record has that id); every
-    /// asking child, whatever `@agent_kids_ask` says; a parent asking itself
-    /// keeps its own row; a child in an excluded session is nothing.
+    /// NEEDS YOU's kids rules, now the library's: a child that asks itself
+    /// (failed or needs-you) is returned under its own id and place with
+    /// its ROOT's label in `list`; a child's done is its parent's to report
+    /// (never returned); a parent asking itself keeps its own row; a child
+    /// in an excluded session is nothing.
     #[test]
-    fn needs_order_lists_asking_kids_as_the_script() {
+    fn returned_lists_asking_kids() {
         let w = |s: &str, i: u32, id: &str, set: &[(&str, &str)]| Window::parse(&row(s, i, id, set)).unwrap();
-        let ws = vec![
-            w("main", 1, "@1", &[("state", "idle"), ("summary", "Parent"), ("kids_ask", "@9\tfailed\twhatever")]),
+        let ws = derived(vec![
+            w("main", 1, "@1", &[("state", "idle"), ("summary", "Parent")]),
             w("work", 7, "@3", &[("state", "needs-input"), ("since", "120 needs-input"), ("child", "@1"), ("summary", "Kid")]),
             w("main", 2, "@4", &[("state", "needs-input"), ("since", "50 x"), ("summary", "Asker")]),
             w("main", 5, "@5", &[("state", "running"), ("child", "@4")]),
@@ -1353,8 +1100,8 @@ mod tests {
             w("main", 9, "@9", &[("state", "needs-input"), ("child", "@4")]),
             w("stash", 2, "@10", &[("state", "needs-input"), ("child", "@1")]),
             w("main", 11, "@11", &[("state", "done"), ("child", "@1")]),
-        ];
-        let got: Vec<String> = needs_order(&ws, &Collator::new("C")).iter().map(|r| r.list_line()).collect();
+        ]);
+        let got: Vec<String> = returned(&ws).iter().map(|r| r.list_line(&ws)).collect();
         assert_eq!(got, [
             "@6\tmain\t6\tfailed\t9999999999\tzsh",
             "@4\tmain\t2\tneeds-input\t50\tAsker",
@@ -1375,52 +1122,14 @@ mod tests {
         assert_eq!(c.total(), 3);
     }
 
+    /// Free text in a label is one line in `list`: tabs, newlines and
+    /// returns read as spaces (the library's `cell`).
     #[test]
-    fn free_text_follows_awk_records() {
-        let c = Collator::new("C");
-        let mut ws = Vec::new();
-        for (id, summary, since) in [
-            ("@1", "a\nb", "5 x"),
-            ("@2", "c\x1fd", "6 x"),
-            // The script's row is 9 fields (child 8th, label last): a
-            // smuggled 9-field record is listed...
-            ("@3", "x\n@9\x1fmain\x1f7\x1ffailed\x1f\x1f1\x1f\x1f\x1ffake", "7 x"),
-            // ...one whose 8th field (`@agent_child`) is set is a child: done,
-            // it is not.
-            ("@7", "x\n@8\x1fmain\x1f8\x1fdone\x1f\x1f1\x1f\x1fkid", "7 x"),
-            ("@4", "tab\there", "8\nx"),
-            // (Paused 7th: a smuggled 7-field `done` record has "fake" as
-            // its paused flag, so it is skipped.)
-            ("@5", "x\n@1\x1fmain\x1f1\x1fdone\x1f\x1f1\x1ffake", "9 x"),
-        ] {
-            let mut w = Window::parse(&row("main", 1, id, &[("state", "failed"), ("since", "0")])).unwrap();
-            w.summary = summary.into();
-            w.since = since.into();
-            ws.push(w);
-        }
-        // done with a paused flag that starts with a newline: folded to
-        // paused here, but the script's first record has an empty $7.
-        ws.push(Window::parse(&row("main", 1, "@6", &[("state", "done"), ("paused", "\n5"), ("since", "10")])).unwrap());
-        assert_eq!(ws[6].state, "paused");
-        let got: Vec<String> = needs_order(&ws, &c).iter().map(|r| r.list_line()).collect();
-        assert_eq!(got, [
-            "@9\tmain\t7\tfailed\t1\tfake", // a record smuggled in after a newline: awk lists it too
-            "@1\tmain\t1\tfailed\t5\ta",
-            "@2\tmain\t1\tfailed\t6\tc",
-            "@3\tmain\t1\tfailed\t7\tx",
-            "@7\tmain\t1\tfailed\t7\tx", // its smuggled `@8` record has a child: no row
-
-            "@4\tmain\t1\tfailed\t8\t", // a newline in since ends the record before the label
-            "@5\tmain\t1\tfailed\t9\tx",
-            "@6\tmain\t1\tdone\t10\t",
+    fn list_labels_are_one_line() {
+        let ws = derived(vec![
+            Window::parse(&row("main", 1, "@1", &[("state", "failed"), ("since", "5 x"), ("summary", "a\nb\tc")])).unwrap(),
         ]);
-        assert_eq!((awk_int("12a"), awk_int(""), awk_int(" -3.9"), awk_int("1e3x"), awk_int("x1")), (12, 0, -3, 1000, 0));
-    }
-
-    #[test]
-    fn big_stamps_compare_numerically() {
-        assert_eq!(num_cmp("99999999999", "9999999999"), Ordering::Greater);
-        assert_eq!(num_cmp("0150", "150"), Ordering::Equal);
-        assert_eq!(num_cmp("200", "0150"), Ordering::Greater);
+        let got: Vec<String> = returned(&ws).iter().map(|r| r.list_line(&ws)).collect();
+        assert_eq!(got, ["@1\tmain\t1\tfailed\t5\ta b c"]);
     }
 }

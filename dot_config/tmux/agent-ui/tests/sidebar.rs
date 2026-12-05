@@ -24,6 +24,7 @@ struct Server {
 
 impl Server {
     fn start(tag: &str, w: u16, h: u16) -> Server {
+        isolate_status();
         let s = Server { name: format!("agentui-sb-{}-{tag}", std::process::id()) };
         let (w, h) = (w.to_string(), h.to_string());
         s.tmux(&["new-session", "-d", "-s", "main", "-x", &w, "-y", &h, LIFE]);
@@ -1022,4 +1023,19 @@ fn the_registry_counts_sidebars_and_repairs_crashes() {
     // Against no server at all: still status 0, still silent.
     let o = Command::new(BIN).args(["--socket", &format!("{}-none", s.name), "sidebar", "--repair"]).output().unwrap();
     assert!(o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(), "{o:?}");
+}
+
+/// The status library reads Claude's session files and the pause files
+/// besides the snapshot: point both at an empty dir for this whole test
+/// process (its children inherit it), so a private server's window ids
+/// never join Mack's real sessions or pause.
+fn isolate_status() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::temp_dir().join(format!("agentui-test-status-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("sessions"));
+        let _ = std::fs::create_dir_all(d.join("pause"));
+        std::env::set_var("AGENT_STATUS_CLAUDE_SESSIONS", d.join("sessions"));
+        std::env::set_var("AGENT_PAUSE_STATE_DIR", d.join("pause"));
+    });
 }

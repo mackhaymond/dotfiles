@@ -50,9 +50,11 @@
 //! - [`tmux`]: the server handle ([`Tmux`], socket override
 //!   `AGENT_UI_TMUX_SOCKET`), the snapshot format and its parse
 //!   ([`Snapshot`], [`Window`], [`Client`]).
-//! - [`model`]: state predicates and buckets ([`Cat`], [`Counts`],
-//!   `is_attn`, `in_flight`, `rank`, `cat`), colours (`dot_color`, `flag`),
-//!   glyphs, and [`needs_order`] (agent-jump.sh `list`, byte-faithful).
+//! - [`status`]: every status shown, from the shared `agent_state` library
+//!   (its verdicts over agent-ui's own snapshot, [`Window::rec`]).
+//! - [`model`]: the verdicts as buckets ([`Cat`], [`Counts`]), colours
+//!   (`dot_color`, `flag`), glyphs and words, and the NEEDS YOU order
+//!   ([`model::returned`]: the library's `returned` verdict).
 //! - [`view`]: [`ViewModel`] = needs + spaces (with agents) + parked + log +
 //!   counts, and [`Core`], the read side in one struct.
 //! - [`bands`]: which section of the sidebar each agent and shell goes in,
@@ -82,7 +84,7 @@
 //!   Python's; cua-notch check-invariants section 65 guards it).
 //! - [`ansi`]: `capture-pane -e` → styled lines for peeks.
 //! - [`json`]: the small JSON value used by `dump` and `wezterm cli list`.
-//! - [`collate`]: libc collation for the NEEDS YOU sort.
+//! - [`collate`]: libc collation (names sorted for people).
 //! - [`proc`]: subprocesses with deadlines.
 
 pub mod actions;
@@ -109,6 +111,7 @@ pub mod sessions;
 pub mod sidebar;
 pub mod stamps;
 pub mod stashed;
+pub mod status;
 pub mod text;
 pub mod tmux;
 pub mod view;
@@ -118,7 +121,7 @@ pub use actions::{pick_agent_pane, Actions};
 pub use collate::Collator;
 pub use events::{Event, EventLog};
 pub use git::{GitCache, GitStatus};
-pub use model::{needs_order, Cat, Counts, Flag};
+pub use model::{Cat, Counts, Flag};
 pub use tmux::{Client, Snapshot, Socket, Tmux, Window};
 pub use view::{Agent, Core, LogEntry, Need, Parked, SlotMemo, Space, ViewModel};
 pub use wezterm::WeztermLink;

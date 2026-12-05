@@ -252,8 +252,8 @@ fn the_idle_tile_leaves_it_out() {
 }
 
 /// Row pressure ranks a marked agent as WEAK attention, a tier under done:
-/// after attention, in flight, the client's own and a turn just done (its
-/// message), before a plain idle one.
+/// after attention, in flight, the client's own and one with a message,
+/// before a plain idle one (a seen finish among them).
 #[test]
 fn row_pressure_ranks_it_weak_attention() {
     let mut ag = snoozy_agents(true);
@@ -265,7 +265,9 @@ fn row_pressure_ranks_it_weak_attention() {
     assert!(rank("Weekly review") < rank("Plain idle"));
     assert!(rank("Tmux Agent Sidebar") < rank("Weekly review"));
     assert!(rank("Woke while working") < rank("Weekly review"));
-    assert!(rank("Just finished") < rank("Weekly review"), "a just-done turn outranks the mark");
+    // A finish Mack has seen (idle with its done message) is idle (the
+    // library's show; no 10-minute "recently done"): under the mark.
+    assert_eq!(rank("Just finished"), rank("Plain idle"));
     // A collapsed space keeps it first when it has one row to spare.
     let mut ag = vec![home("main", "1"), home("bulk", "2")];
     ag.push(a("main", 1, "running", "Tmux Agent Sidebar").with("space_index", "1"));
@@ -348,7 +350,7 @@ fn a_child_is_never_marked() {
         home("main", "1"),
         a("main", 1, "running", "Tmux Agent Sidebar").with("space_index", "1"),
         home("nest", "2"),
-        ix(out_of_mind(a("nest", 1, "idle", "Root"), 6 * H).with("kids", "1 0")),
+        ix(out_of_mind(a("nest", 1, "idle", "Root"), 6 * H)),
         ix(back(out_of_mind(a("nest", 2, "idle", "Kid"), 6 * H)).with("child", "@4")),
         ix(out_of_mind(a("nest", 3, "idle", "Other"), 7 * H)),
     ];

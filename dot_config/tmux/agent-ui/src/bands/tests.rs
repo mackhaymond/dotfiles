@@ -48,7 +48,7 @@ fn snap(ws: &[Win], here: &str, scope: &str) -> Snapshot {
     let cur = ws.iter().position(|x| x.0 == here.split(':').next().unwrap() && format!("{}:{}", x.0, x.1) == here).map(|n| format!("@{}", n + 1));
     let session = here.split(':').next().unwrap();
     rows.push(format!("\x1fclient\x1f{CLIENT}\x1f{}\x1f{session}\x1fon\x1f{scope}", cur.unwrap_or_default()));
-    Snapshot::parse(&rows.join("\n"))
+    Snapshot::parse_at(&rows.join("\n"), NOW)
 }
 
 /// The view a renderer lays out: scoped, lettered (`@N` → the Nth letter
@@ -261,7 +261,7 @@ fn a_linked_window_is_one_inbox_row() {
     }
     rows.push(link);
     rows.push(format!("\x1fclient\x1f{CLIENT}\x1f@6\x1fwork\x1fon\x1fall"));
-    let s = Snapshot::parse(&rows.join("\n"));
+    let s = Snapshot::parse_at(&rows.join("\n"), NOW);
     let v = prepared(&s);
     let inbox = bands(&v, View::Inbox, BandOpts::of(&v));
     accounting(&v, View::Inbox, &inbox).unwrap();

@@ -25,6 +25,7 @@ struct Server {
 
 impl Server {
     fn start(tag: &str) -> Server {
+        isolate_status();
         let name = format!("agentui-sess-{}-{tag}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         let _ = std::fs::remove_dir_all(&dir);
@@ -296,4 +297,19 @@ fn interactive_picker_in_a_pane() {
     s.keys(&p, &["Enter"]);
     s.wait_dead(&p);
     assert_eq!(s.at(&tty), "brandnew");
+}
+
+/// The status library reads Claude's session files and the pause files
+/// besides the snapshot: point both at an empty dir for this whole test
+/// process (its children inherit it), so a private server's window ids
+/// never join Mack's real sessions or pause.
+fn isolate_status() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::temp_dir().join(format!("agentui-test-status-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("sessions"));
+        let _ = std::fs::create_dir_all(d.join("pause"));
+        std::env::set_var("AGENT_STATUS_CLAUDE_SESSIONS", d.join("sessions"));
+        std::env::set_var("AGENT_PAUSE_STATE_DIR", d.join("pause"));
+    });
 }

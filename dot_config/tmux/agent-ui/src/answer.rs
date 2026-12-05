@@ -223,9 +223,12 @@ pub fn keys(d: Dialog, v: Verdict) -> Vec<String> {
 }
 
 /// The card of an agent a permission prompt is waiting on, that the sidebar
-/// and the menu offer allow / deny for: needs-input, a `perm` detail, Claude.
+/// and the menu offer allow / deny for: the prompt ON SCREEN (the library's
+/// `dialog` verdict for a permission gate, [`Agent::prompt_up`]; an
+/// idle + fresh `@agent_pending` window counts: the stamp is set when Mack
+/// focuses the tab, not when he answers), a `perm` detail, Claude.
 pub fn answerable(a: &Agent) -> bool {
-    a.state == "needs-input" && a.detail_kind == "perm" && a.kind == "claude"
+    a.prompt_up && a.detail_kind == "perm" && a.kind == "claude"
 }
 
 /// The window's own refusal, before any pane is read: not an agent this can
@@ -239,9 +242,12 @@ fn refuse_window(w: &Window) -> Option<String> {
         "agy" => return Some(format!("{}: answer Antigravity prompts in its tab", w.label)),
         _ => return Some(format!("{}: not a Claude agent", w.label)),
     }
-    // needs-input too: an answered (discharged) prompt is idle, so a second
-    // click on its card can never reach the prompt after it.
-    (w.detail_kind != "perm" || w.state != "needs-input").then(|| format!("{}: no permission prompt pending", w.label))
+    // The library's `dialog` verdict for a permission gate
+    // ([`Window::perm_dialog`]): one answered here is discharged (idle, its
+    // ask gone), so a second click on its card can never reach the prompt
+    // after it. (A focused tab's idle + fresh @agent_pending still has its
+    // prompt up: answerable.)
+    (w.detail_kind != "perm" || !w.perm_dialog()).then(|| format!("{}: no permission prompt pending", w.label))
 }
 
 /// Which prompt a card or row showed: its `@agent_since` epoch and its

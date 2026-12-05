@@ -1394,9 +1394,12 @@ pub(crate) mod tests {
         let perm = |kind: &str, dk: &str| {
             let mut snap = fixture();
             for w in snap.windows.iter_mut().filter(|w| w.id == "@6") {
-                (w.state, w.kind, w.detail_kind) = ("needs-input".into(), kind.into(), dk.into());
+                (w.kind, w.detail_kind) = (kind.into(), dk.into());
                 (w.detail, w.since_t) = ("Bash ls".into(), Some(500));
             }
+            // (The prompt is up: the library's `dialog`, what allow / deny read.)
+            crate::status::set_raw(&mut snap.windows, "@6", &[("@agent_state", "needs-input"), ("@agent_kind", kind),
+                ("@agent_detail_kind", dk), ("@agent_detail", "Bash ls"), ("@agent_since", "500 needs-input")], crate::status::now());
             let mut m = menu_of(data_of(&snap));
             m.sel = Some(ak("work", "@6"));
             draw_all(&mut m);

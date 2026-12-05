@@ -171,7 +171,7 @@ fn a_pinned_card_keeps_its_look() {
     rows.push(format!("\x1fclient\x1f{CLIENT}\x1f@5\x1fwork"));
     let c = Collator::new("en_US.UTF-8");
     let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
-    let v = ViewModel::build(&Snapshot::parse(&rows.join("\n")), args);
+    let v = ViewModel::build(&Snapshot::parse_at(&rows.join("\n"), NOW), args);
     let p = v.pinned_agents();
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].session, "work"); // the client's session's copy
@@ -271,7 +271,9 @@ fn pinned_cards_wear_their_key() {
     };
     assert!(!f.rows[f.pinned.end..f.agents.end].iter().chain(&f.rows[f.needs.clone()]).any(digits), "{t:#?}");
     // One line each (a short frame): the digit beside the letter.
-    let f = (10u16..60).map(|h| layout(&v, 34, h, &Opts::default())).find(|f| f.agents_step == 2).expect("a one-line step");
+    // (The first one-line rung: 2, or 3 when the unfolded idle rows of 2
+    // never fit before the folded ones of 3.)
+    let f = (10u16..60).rev().map(|h| layout(&v, 34, h, &Opts::default())).find(|f| matches!(f.agents_step, 2 | 3)).expect("a one-line step");
     assert!(seg_col(&f.rows[f.pinned.start + 1], " 1 ").is_some(), "{:#?}", texts(&f));
     // One pin: `⌥W 1`; at 14 columns the hint gives way to the count.
     let mut ag = quiet_agents();

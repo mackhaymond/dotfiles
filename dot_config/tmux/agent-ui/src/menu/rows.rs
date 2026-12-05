@@ -92,11 +92,11 @@ pub fn need_of<'a>(v: &'a ViewModel, a: &Agent) -> Option<&'a Need> {
     v.needs.iter().find(|n| n.target().window_id == a.window_id)
 }
 
-/// The Active filter's set: in flight (the Working bucket), needs you
-/// (exactly the Needs you queue), or a prompt just answered (idle with
-/// @agent_pending, its turn not resumed: [`crate::view::holds_slot`]).
+/// The Active filter's set: in flight (the Working bucket) or needs you
+/// (exactly the Needs you queue, which holds a focused ask too: idle with a
+/// fresh @agent_pending is the library's seen needs-you).
 pub fn is_active(v: &ViewModel, a: &Agent) -> bool {
-    a.cat == Some(Cat::Working) || need_of(v, a).is_some() || a.answered
+    a.cat == Some(Cat::Working) || need_of(v, a).is_some()
 }
 
 /// A selectable row's identity.
@@ -536,10 +536,8 @@ pub(crate) mod tests {
     /// The fixture with each (window, state) applied (every linked row).
     pub fn with_states(set: &[(&str, &str)]) -> Snapshot {
         let mut snap = fixture();
-        for w in &mut snap.windows {
-            if let Some((_, st)) = set.iter().find(|(id, _)| w.id == *id) {
-                w.state = st.to_string();
-            }
+        for (id, st) in set {
+            crate::status::restate(&mut snap.windows, id, st, crate::status::now());
         }
         snap
     }
@@ -565,7 +563,7 @@ pub(crate) mod tests {
     #[test]
     fn kids_nest_under_their_root() {
         let rows = [
-            row("main", 1, "@1", &[("state", "running"), ("summary", "Root"), ("kids", "3 2")]),
+            row("main", 1, "@1", &[("state", "running"), ("summary", "Root")]),
             row("main", 2, "@2", &[("state", "idle"), ("summary", "Plain")]),
             row("main", 3, "@3", &[("state", "running"), ("summary", "Kid A"), ("child", "@1"), ("spawn_task", "Task A")]),
             row("work", 1, "@4", &[("state", "needs-input"), ("summary", "Kid B"), ("child", "@1")]),
@@ -603,9 +601,7 @@ pub(crate) mod tests {
         let all = depths(&build_rows(&d, Tab::All, ""));
         assert!(all.contains(&("@3".into(), 1)) && all.contains(&("@5".into(), 2)) && all.contains(&("@1".into(), 0)), "{all:?}");
         let mut snap = Snapshot::parse(&rows.join("\n"));
-        for w in snap.windows.iter_mut().filter(|w| w.id == "@3") {
-            w.state = "needs-input".into();
-        }
+        crate::status::restate(&mut snap.windows, "@3", "needs-input", crate::status::now());
         let d2 = data_of(&snap);
         assert_eq!(depths(&build_rows(&d2, Tab::Working, "")), [("@1".into(), 0), ("@5".into(), 1)]);
         assert_eq!(depths(&build_rows(&d2, Tab::Active, "")).iter().find(|(w, _)| w == "@5").map(|x| x.1), Some(2));

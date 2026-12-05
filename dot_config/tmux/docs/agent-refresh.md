@@ -22,12 +22,28 @@ All of these must hold:
 1. The default tmux server, by exact socket path.
 2. A one-pane, non-home window of a visible space, kind claude. No abby tabs:
    `agent-bg-pending`'s pty check does not see `~/.claude-abby`.
-3. `@agent_state` is exactly `idle`. Never `done`, `needs-input` or `failed`:
-   those are unseen, and a restart would lose them. Not paused, rate-limited,
-   pending, in a workflow or cua, and on neither side of a delegation. The
-   whole tick is skipped while an agent-pause set is active.
-4. Idle for 2 h (`@agent_since`). Past the 1 h prompt-cache TTL, so a resume
-   costs nothing extra.
+3. The state is `agent-status`'s (the agent-state crate; contract sections 3
+   and 4), never read from the raw options here. One `agent-status batch
+   --deep` asks two things, and both must hold:
+   - `show=idle`: never `done`, `needs-you` or `failed` (unseen, and a restart
+     would lose them; an unseen `done` put back by a quiet follow-up turn still
+     shows `done`), nor `working` (a turn, a workflow, cua or anything else of
+     its own out), `limited` or `paused`.
+   - `safe_to_close`: nothing out, no open ask, not paused or rate-limited, not
+     just started, and (`--deep`) no `caffeinate` child.
+
+   Code 1 is a refusal with its reason; any other code (2 a broken source, 3
+   a window agent-status does not know, a missing binary, a timeout) refuses
+   too (the log names agent-status): never guessed safe. The draft path
+   asks `show=idle` once more right before the kill. Apart from the state,
+   the tab must be on neither side of a delegation (`@agent_child`,
+   `@agent_parent`, `@agent_kids`: the links, not their state). The whole
+   tick is skipped while an agent-pause set is active.
+4. Idle for 2 h, dated by an `<epoch> idle` `@agent_since` stamp. That is a
+   timestamp, not a state: any other stamp (an `<epoch> done` left by a done
+   that was put back, a running one) leaves the tab undated, and an undated
+   tab is refused. Past the 1 h prompt-cache TTL, so a resume costs nothing
+   extra.
 5. The running version (the process's own `~/.claude/sessions/<pid>.json`) is
    lower than the version `~/.local/bin/claude` links to, which must be a
    plain X.Y.Z, executable and over 10 min old. **Or** it runs exactly the

@@ -207,7 +207,8 @@ fn limit_cards_at_the_edges() {
 /// limit_send flipped it paused → idle and unset `@agent_paused` just before
 /// its RESUME, and the paste is held behind a draft or never lands) is still
 /// a limited card: peach, the limit's words, the chip when resumable (lifted
-/// here); never NEEDS YOU; never a slot, as the watcher's slot_active rules
+/// here); never NEEDS YOU (unless a fresh answer stamp makes it the
+/// library's seen gate); never a slot, as the watcher's slot_active rules
 /// for idle (only a fresh `@agent_pending` holds one, in both; agent-ui
 /// mirrors the watcher so the numbers never part).
 #[test]
@@ -228,7 +229,10 @@ fn an_idle_window_with_a_limit_is_still_limited() {
         assert!(x.limit.is_some() && x.cat == Some(Cat::Paused) && !x.attention, "{t}");
         assert_eq!((x.glyph, x.state_words, x.slot), (LIMIT_GLYPH, "limit", None), "{t}");
     }
-    assert!(v.needs.is_empty());
+    // A fresh @agent_pending on an idle window is the library's seen gate
+    // (contract A2): a needs-you Mack has seen, limit or not, so it is in
+    // NEEDS YOU (quiet), not a limited card.
+    assert_eq!(v.needs.iter().map(|n| (n.agent.title.as_str(), n.agent.loud)).collect::<Vec<_>>(), [("Answered", false)]);
     // A fresh answered stamp holds a slot for idle, limited or not: the
     // watcher's rule, mirrored.
     assert!(get("Answered").slot.is_some());
@@ -239,7 +243,7 @@ fn an_idle_window_with_a_limit_is_still_limited() {
     assert!(f.rows[s].targets.iter().any(|(_, _, x)| *x == Target::LimitResume("@2".into())), "{t:#?}");
     let (_, s) = card(&f, "Not lifted");
     assert!(t[s].contains(&format!("limit · resets {}", when(NOW + 3 * H, NOW as f64))), "{t:#?}");
-    assert!(texts(&f)[f.limit.clone()].iter().any(|l| l.contains("rate-limited · 3")), "{t:#?}");
+    assert!(texts(&f)[f.limit.clone()].iter().any(|l| l.contains("rate-limited · 2")), "{t:#?}");
 }
 
 /// The card's line under the title, form by form as the room shrinks.

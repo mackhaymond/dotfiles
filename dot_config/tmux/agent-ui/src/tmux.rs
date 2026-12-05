@@ -187,15 +187,16 @@ impl Tmux {
         }
     }
 
-    /// [`snapshot_text`](Self::snapshot_text) parsed.
+    /// [`snapshot_text`](Self::snapshot_text) parsed, every status derived
+    /// live, once ([`Snapshot::parse_live`]: the harness and pause files too).
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot::parse(&self.snapshot_text())
+        Snapshot::parse_live(&self.snapshot_text())
     }
 
-    /// [`try_snapshot_text`](Self::try_snapshot_text) parsed: None when the
-    /// call failed (keep the last snapshot).
+    /// [`try_snapshot_text`](Self::try_snapshot_text) parsed and derived
+    /// live: None when the call failed (keep the last snapshot).
     pub fn try_snapshot(&self) -> Option<Snapshot> {
-        self.try_snapshot_text().map(|t| Snapshot::parse(&t))
+        self.try_snapshot_text().map(|t| Snapshot::parse_live(&t))
     }
 }
 
@@ -245,12 +246,13 @@ impl Tmux {
 /// restart, its process gone and its command kept: the Parked rows' state,
 /// [`crate::view::Parked`]), and `stash_wake` (stash.sh's `@stash_wake`:
 /// a SNOOZED stash window's wake epoch; snooze.sh brings it back then), and
-/// the KIDS' derived options (external subagents of any harness, written by the shell
-/// reconciler; the sidebar trusts only these, never `@agent_parent`):
-/// `child` (`@agent_child`: the live parent's window id, on a child),
-/// `kids` (`@agent_kids` `"<total> <busy>"`, on a parent) and `kids_ask`
-/// (`@agent_kids_ask` `"<child id>\t<state>\t<detail>"`, on a parent whose
-/// child asks or failed): [`crate::model::Kids`], [`crate::model::KidsAsk`].
+/// the KIDS' derived link (external subagents of any harness, written by the
+/// shell reconciler; the FOLDING trusts only it, never `@agent_parent`):
+/// `child` (`@agent_child`: the live parent's window id, on a child). (A
+/// parent's counts are the status library's, from the parent links: its
+/// record's `kids`, [`crate::model::Kids`].) Then the library's two inputs
+/// in the slots the reconciler's `@agent_kids` / `@agent_kids_ask` had:
+/// `ask_from` (`@agent_ask_from`) and `pause_voided` (`@agent_pause_voided`).
 /// Then the RAW link, `parent` (`@agent_parent`) and `spawn_id`
 /// (`@agent_spawn_id`, agent-spawn's child): read ONLY by the letter
 /// allocator ([`crate::menu::letters::of_view`]: a child holds no pool
@@ -268,15 +270,21 @@ impl Tmux {
 /// `"<pct> <epoch> <turn_start> <until|-> <label>"`: the agent's own % done
 /// report, [`crate::progress::Report`]) and `turn_start`
 /// (`@agent_turn_start`, when its current turn began: how long a turn has
-/// gone without a report).
-pub const FIELDS: [&str; 59] = [
+/// gone without a report). Last, the rest of what the status library reads
+/// (contract section 2.1), so a refresh stays ONE tmux call: `start_time`
+/// (`#{start_time}`, the server's start: paused.json's trust rule),
+/// `turn_end`, `turn_result`, `turn_origin`, `bg_owner`, `kids_hold`,
+/// `kid_since`, `seen_at` (`@agent_*` of the same names).
+/// [`Window::raw`] carries every one of them to [`crate::status`].
+pub const FIELDS: [&str; 67] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
     "space_hidden", "space_color", "stash_sel", "pane_flags", "rollout", "paused", "pinned", "session_id",
     "pin_key", "pending_space", "pending_request", "pending_color", "ask_bg", "limit", "limit_lifted",
-    "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "kids", "kids_ask",
+    "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "ask_from", "pause_voided",
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
+    "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -298,7 +306,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 59] = [
+pub const FORMATS: [&str; 67] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -308,9 +316,11 @@ pub const FORMATS: [&str; 59] = [
     PANE_FLAGS, "#{@agent_rollout}", "#{@agent_paused}", "#{@agent_pinned}", "#{@agent_session_id}",
     "#{@pin_key}", "#{@pending_space}", "#{@pending_request}", "#{@pending_color}", "#{@agent_ask_bg}",
     "#{@agent_limit}", "#{@agent_limit_lifted}", "#{@agent_harness}", "#{@thread_at}", "#{@stash_frozen}",
-    "#{@stash_cold}", "#{@stash_wake}", "#{@agent_child}", "#{@agent_kids}", "#{@agent_kids_ask}",
+    "#{@stash_cold}", "#{@stash_wake}", "#{@agent_child}", "#{@agent_ask_from}", "#{@agent_pause_voided}",
     "#{@agent_parent}", "#{@agent_spawn_id}", "#{@agent_spawn_task}", "#{@agent_spawn_result}", "#{@agent_kid_orphan}",
     "#{@snooze_back}", "#{@agent_progress}", "#{@agent_turn_start}",
+    "#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}", "#{@agent_bg_owner}",
+    "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -398,8 +408,8 @@ pub const US_STANDIN: char = '\u{E01F}';
 /// guarded like free text and parsed strictly, [`parse_slot`].) [`WIDE_FORMAT`]
 /// prints only `1`s, and a loop (`#{P:…}`) cannot be wrapped in the guard's
 /// `s/` modifiers anyway.
-const PLAIN_FIELDS: [&str; 7] = ["#{window_index}", "#{window_id}", "#{session_last_attached}", "#{window_active}",
-    "#{window_panes}", PANE_FLAGS, WIDE_FORMAT];
+const PLAIN_FIELDS: [&str; 8] = ["#{window_index}", "#{window_id}", "#{session_last_attached}", "#{window_active}",
+    "#{window_panes}", PANE_FLAGS, WIDE_FORMAT, "#{start_time}"];
 
 /// The client row's WIDE flag ([`Status::wide`]): one `1` per pane of the
 /// client's current window whose pane option `@pdfpane` (pdfpane.nvim's
@@ -663,7 +673,7 @@ pub const PENDING: &str = "pending";
 
 /// One `list-windows -a` row: one (session, window) pair. A window linked into
 /// two sessions is two rows with the same `id`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Window {
     pub session: String,
     /// window_index; 0 when tmux printed something unparseable (as Python).
@@ -671,15 +681,16 @@ pub struct Window {
     /// window_id, `@N`.
     pub id: String,
     pub name: String,
-    /// @agent_state: idle | running | needs-input | failed | done | paused |
-    /// "" (no agent), with the pause folded in: `done` / `idle` on a window
-    /// that has `@agent_paused` set reads `paused` ([`crate::model::paused_state`]),
-    /// so every reader sees one state.
+    /// The state the window SHOWS, as a word: the status library's `show`
+    /// verdict ([`crate::status`]): `failed`, `needs-input` (needs-you,
+    /// loud or seen), `running` (working), `paused` (paused or limited),
+    /// `done`, `idle`; "" for no agent (a window whose `@agent_state` is
+    /// unset: a plain shell, whatever stale `@agent_kind` it still holds).
+    /// Every reader sees this one state; none folds its own.
     pub state: String,
-    /// @agent_state exactly as tmux printed it, the pause NOT folded in.
-    /// Only [`crate::model::needs_order`] reads it (it rebuilds agent-jump.sh's
-    /// own raw row, free text and all) and [`crate::view::holds_slot`] (the
-    /// watcher's slot_active reads the raw state too).
+    /// @agent_state exactly as tmux printed it. Only [`crate::view::holds_slot`]
+    /// reads it (the watcher's slot_active, which it mirrors, reads the raw
+    /// state).
     pub raw_state: String,
     pub summary: String,
     /// @agent_workflow / @agent_cua: any non-empty value means set.
@@ -722,9 +733,9 @@ pub struct Window {
     /// Only a stamp: the number a UI shows is [`crate::view::assign_slots`]'s,
     /// which drops stale stamps and fills agents the watcher has not reached.
     pub slot: Option<u32>,
-    /// Raw @agent_pending ("" = unset): with state `idle` and a fresh epoch,
-    /// a prompt the user just answered whose turn has not resumed
-    /// ([`Window::answered`]).
+    /// Raw @agent_pending ("" = unset): read only by [`crate::view::holds_slot`]
+    /// (the watcher's slot rule); what a pending gate means for the state is
+    /// the library's (`ask` / [A2], [`Window::rec`]).
     pub pending: String,
     /// Raw @agent_key: the menu's lifetime letter for this window ("" =
     /// none yet). Only a stamp: the letter shown is
@@ -749,7 +760,8 @@ pub struct Window {
     /// agent-tab-indicator.sh stashes it; "" for any other.
     pub rollout: String,
     /// Raw @agent_paused (agent-pause.py: `<epoch>` while the window is in
-    /// the pause key's saved set; "" = unset). Already folded into `state`.
+    /// the pause key's saved set; "" = unset). What it means for the state
+    /// is the library's (`pause.flagged_at`, `show` paused).
     pub paused: String,
     /// `@agent_pinned`: None when unset; else when it was pinned (epoch
     /// seconds; 0 for a value that is not all digits, still pinned).
@@ -800,15 +812,11 @@ pub struct Window {
     /// its parent's card ([`crate::view::ViewModel::kids_split`]). "" = a
     /// plain agent (unset, junk, or its parent is not live).
     pub child: String,
-    /// `@agent_kids` on a parent: how many live children, how many busy
-    /// ([`crate::model::Kids::parse`]); None when unset or junk.
+    /// A parent's children as the status library counts them (its record's
+    /// `kids`: how many, how many working); None with no child. Set with
+    /// [`Window::rec`].
     pub kids: Option<crate::model::Kids>,
-    /// `@agent_kids_ask` on a parent: the child that asks or failed
-    /// ([`crate::model::KidsAsk::parse`]); None when unset or junk.
-    pub kids_ask: Option<crate::model::KidsAsk>,
-    /// `@agent_child` exactly as tmux printed it (not trimmed or checked):
-    /// [`crate::model::needs_order`] rebuilds agent-jump.sh's own raw row
-    /// from it.
+    /// `@agent_child` exactly as tmux printed it (not trimmed or checked).
     pub raw_child: String,
     /// `@agent_parent` / `@agent_spawn_id` as printed (trimmed): the raw
     /// link and agent-spawn's identity, for the letter filter only.
@@ -836,6 +844,15 @@ pub struct Window {
     /// `turn_start` is never compared with the window's (a peer's message
     /// restamps that mid-ask).
     pub progress: Option<crate::progress::Report>,
+    /// The row as the status library reads it: its `tmux::FIELDS` values
+    /// (contract 2.1), restored, in the library's order ([`crate::status`]).
+    pub raw: agent_state::tmux::RawRow,
+    /// The window's Record with every verdict (`rec.v`), derived by the
+    /// status library over the whole snapshot ([`crate::status::derive`]).
+    /// THE source of every status this crate shows: [`Window::state`],
+    /// [`Window::kids`], [`crate::model::Cat::of_show`]... Default (no
+    /// record) until derived.
+    pub rec: agent_state::record::Record,
 }
 
 /// A window id as tmux prints it: `@` and digits.
@@ -859,16 +876,28 @@ pub fn parse_slot(s: &str) -> Option<u32> {
 }
 
 impl Window {
-    /// One row → a Window, or None unless it has exactly FIELDS.len() fields.
-    /// Stand-ins are [`restore`]d, so values hold their real newlines / US.
+    /// One row → a Window derived on its own (no family, no harness file,
+    /// no pause file, at [`crate::status::now`]), or None unless it has
+    /// exactly FIELDS.len() fields. For one window read alone; a snapshot
+    /// parses its rows with [`Window::parse_row`] and derives them together.
     pub fn parse(line: &str) -> Option<Window> {
+        let mut w = Window::parse_row(line)?;
+        crate::status::derive(std::slice::from_mut(&mut w), &[], &Default::default(), crate::status::now());
+        Some(w)
+    }
+
+    /// One row → a Window NOT yet derived (`rec` default, `state` ""), or
+    /// None unless it has exactly FIELDS.len() fields. Stand-ins are
+    /// [`restore`]d, so values hold their real newlines / US.
+    pub fn parse_row(line: &str) -> Option<Window> {
         let owned: Vec<String> = line.split(US).map(restore).collect();
         if owned.len() != FIELDS.len() {
             return None;
         }
         let p: Vec<&str> = owned.iter().map(String::as_str).collect();
         let num = |s: &str| if digits(s) { s.parse::<i64>().ok() } else { None };
-        let since_word = p[8].split(' ').next().unwrap_or("");
+        // (The library's reading: the first whitespace-separated word.)
+        let since_word = p[8].split_whitespace().next().unwrap_or("");
         let session = p[0].to_string();
         let parked = session == HOLD;
         let (summary, name, stash_label) = (p[5], p[3], p[11]);
@@ -885,11 +914,12 @@ impl Window {
         } else {
             name
         };
-        Some(Window {
+        let raw = crate::status::raw_row(&p);
+        let w = Window {
             index: num(p[1]).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             id: p[2].into(),
             name: name.into(),
-            state: crate::model::paused_state(p[4], p[33]).into(),
+            state: String::new(),
             raw_state: p[4].into(),
             summary: summary.into(),
             workflow: p[6].into(),
@@ -936,8 +966,7 @@ impl Window {
             stash_cold: p[46].into(),
             stash_wake: num(p[47].trim()),
             child: Some(p[48].trim()).filter(|c| is_window_id(c) && *c != p[2]).unwrap_or("").into(),
-            kids: crate::model::Kids::parse(p[49]),
-            kids_ask: crate::model::KidsAsk::parse(p[50]),
+            kids: None,
             raw_child: p[48].into(),
             raw_parent: p[51].trim().into(),
             spawn_id: p[52].trim().into(),
@@ -949,7 +978,10 @@ impl Window {
             progress: crate::progress::Report::parse(p[57]),
             label: label.into(),
             session,
-        })
+            raw,
+            rec: agent_state::record::Record::default(),
+        };
+        Some(w)
     }
 
     pub fn is_parked(&self) -> bool {
@@ -993,35 +1025,26 @@ impl Window {
         real.find(|p| p.active).or(first).map_or_else(|| self.id.clone(), |p| p.id.clone())
     }
 
-    /// A prompt the user just answered, at `now` (epoch seconds): "idle AND
-    /// @agent_pending is an epoch no older than 600 s" (the watcher's rule,
-    /// [`ANSWERED_TTL`]). Its turn has not resumed yet, so the agent still
-    /// counts as Active and keeps its slot. Age is whole seconds, as the
-    /// watcher's `$(( now - pend ))`; a stamp from the future counts as
-    /// fresh. Empty or junk (anything but digits) is never answered, and an
-    /// old stamp (an answer-by-No that never resumed, a seen failure) has
-    /// lapsed, so that agent lets its number go.
-    pub fn answered(&self, now: f64) -> bool {
-        self.state == "idle" && self.pending_fresh(now)
-    }
-
-    /// [`answered`](Self::answered)'s stamp half alone, whatever the state:
-    /// the watcher's `slot_pending_fresh`. [`crate::view::holds_slot`] pairs
-    /// it with the RAW state.
+    /// The watcher's `slot_pending_fresh`: `@agent_pending` is an epoch no
+    /// older than [`SLOT_PENDING_TTL`] (whole seconds, as its `$(( now -
+    /// pend ))`; a stamp from the future counts). [`crate::view::holds_slot`]
+    /// pairs it with the RAW state, as the watcher's slot rule does. Not a
+    /// status: what an idle window with a fresh gate SHOWS is the library's
+    /// (`ask` seen / [A2] working).
     pub fn pending_fresh(&self, now: f64) -> bool {
         if !digits(&self.pending) {
             return false;
         }
         match self.pending.parse::<i64>() {
-            Ok(t) => (now.floor() as i64).saturating_sub(t) <= ANSWERED_TTL,
+            Ok(t) => (now.floor() as i64).saturating_sub(t) <= SLOT_PENDING_TTL,
             Err(_) => false,
         }
     }
 }
 
-/// How long an answered prompt (`@agent_pending`) keeps an idle agent
-/// Active, in seconds (agent-tab-watcher.sh uses the same 600).
-pub const ANSWERED_TTL: i64 = 600;
+/// How long a fresh `@agent_pending` keeps an idle agent's SLOT, in seconds
+/// (agent-tab-watcher.sh's slot rule uses the same 600).
+pub const SLOT_PENDING_TTL: i64 = 600;
 
 /// One `list-clients` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1061,7 +1084,7 @@ impl Client {
 }
 
 /// One refresh's worth of tmux state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     /// Every window row, in tmux's order (session by session, index order).
     pub windows: Vec<Window>,
@@ -1069,16 +1092,42 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Both row kinds out of one call's stdout; anything else is skipped.
-    pub fn parse(text: &str) -> Snapshot {
+    /// Both row kinds out of one call's stdout (anything else is skipped),
+    /// NOT yet derived: [`Snapshot::parse_live`], [`Snapshot::parse`] and
+    /// [`Snapshot::parse_at`] each derive it once.
+    pub fn parse_rows(text: &str) -> Snapshot {
         let mut s = Snapshot::default();
         for line in text.lines() {
-            if let Some(w) = Window::parse(line) {
+            if let Some(w) = Window::parse_row(line) {
                 s.windows.push(w);
             } else if let Some(c) = Client::parse(line) {
                 s.clients.push(c);
             }
         }
+        s
+    }
+
+    /// A LIVE snapshot: parsed, every window derived together, once, with
+    /// the Claude session files and the pause files
+    /// ([`crate::status::derive_live`]). What every refresh reads.
+    pub fn parse_live(text: &str) -> Snapshot {
+        let mut s = Snapshot::parse_rows(text);
+        crate::status::derive_live(&mut s.windows);
+        s
+    }
+
+    /// Parsed and derived together (families) WITHOUT the harness and pause
+    /// files, at the real clock: fixtures and offline reads (never the live
+    /// path: [`Snapshot::parse_live`]).
+    pub fn parse(text: &str) -> Snapshot {
+        Snapshot::parse_at(text, crate::status::now())
+    }
+
+    /// [`Snapshot::parse`] at `now` (epoch seconds): fixtures whose stamps
+    /// are fixed.
+    pub fn parse_at(text: &str, now: i64) -> Snapshot {
+        let mut s = Snapshot::parse_rows(text);
+        crate::status::derive(&mut s.windows, &[], &Default::default(), now);
         s
     }
 
@@ -1304,11 +1353,10 @@ pub(crate) mod tests {
         assert!(Window::parse(&vec![""; 30].join("\x1f")).is_none());
         assert!(Window::parse(&vec![""; 31].join("\x1f")).is_none());
         assert_eq!(w.label, "");
-        // Answered: idle with a @agent_pending epoch at most 600 s old.
+        // A fresh @agent_pending (the watcher's slot rule): an epoch at most
+        // 600 s old.
         let now = 1_700_000_000.0;
-        let ans = |st: &str, p: &str, now: f64| {
-            Window::parse(&row("s", 1, "@1", &[("state", st), ("pending", p)])).unwrap().answered(now)
-        };
+        let ans = |_st: &str, p: &str, now: f64| Window::parse(&row("s", 1, "@1", &[("pending", p)])).unwrap().pending_fresh(now);
         assert!(ans("idle", "1700000000", now)); // 0 s
         assert!(ans("idle", "1699999400", now)); // 600 s: holds
         assert!(!ans("idle", "1699999399", now)); // 601 s: lapsed
@@ -1318,14 +1366,13 @@ pub(crate) mod tests {
         for junk in ["", "x", "1700000000x", " 1700000000", "-5", "1.5", "99999999999999999999"] {
             assert!(!ans("idle", junk, now), "{junk:?}");
         }
-        assert!(!ans("running", "1700000000", now) && !ans("", "1700000000", now) && !ans("needs-input", "1700000000", now));
         // Non-numeric numbers.
         let w = Window::parse(&row("s", 0, "@1", &[("index", "x1"), ("panes", "-2"), ("since", "abc 5"),
             ("last_attached", "1.5"), ("stash_ts", "12a")])).unwrap();
         assert_eq!((w.index, w.panes, w.since_t, w.last_attached, w.stash_t), (0, 1, None, 0, None));
-        // " 150 x": the Python splits on the first space only, so no stamp.
+        // " 150 x": the library's reading (the first whitespace word): 150.
         let w = Window::parse(&row("s", 0, "@1", &[("since", " 150 x")])).unwrap();
-        assert_eq!(w.since_t, None);
+        assert_eq!(w.since_t, Some(150));
         // Wrong field counts, a stray US in a summary, junk lines.
         let mut bad = row("s", 1, "@1", &[]);
         bad.push('\x1f');
@@ -1344,7 +1391,8 @@ pub(crate) mod tests {
     /// `turn_start`; 56, before `snooze_back`; 53,
     /// before `spawn_task`,
     /// `spawn_result` and `kid_orphan`; 51, before `parent` and `spawn_id`;
-    /// 48, before the kids' options; 47,
+    /// 59, before the status library's own options (`start_time`,
+    /// `@agent_turn_end` ...); 48, before the kids' options; 47,
     /// before `stash_wake`; 45, before `stash_frozen` and `stash_cold`; 44,
     /// before `thread_at`; 43, before `harness`; 41, before `limit` and
     /// `limit_lifted`; 40, before `ask_bg`; 37, before the pending space's
@@ -1352,11 +1400,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 59);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 60] {
+        assert_eq!(FIELDS.len(), 67);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 68] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 59].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 67].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1497,32 +1545,38 @@ pub(crate) mod tests {
     /// result and orphan tag, guarded.
     /// The row's last fields, `@agent_progress` and `@agent_turn_start`
     /// (after a US), each guarded.
+    /// The progress fields, then the status library's own (`start_time`
+    /// plain, the rest guarded), last.
     fn progress_tail() -> String {
-        format!("\x1f{}\x1f{}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))
-    }
-
-    /// The row format without [`progress_tail`]: what the older fields'
-    /// tests read the end of.
-    fn head() -> String {
-        fmt().strip_suffix(&progress_tail()).expect("the progress fields are last").to_string()
+        let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
+            "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}"]
+            .map(guarded)
+            .join("\x1f");
+        format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))
     }
 
     fn kids_tail() -> String {
-        ["#{@agent_child}", "#{@agent_kids}", "#{@agent_kids_ask}", "#{@agent_parent}", "#{@agent_spawn_id}",
+        ["#{@agent_child}", "#{@agent_ask_from}", "#{@agent_pause_voided}", "#{@agent_parent}", "#{@agent_spawn_id}",
             "#{@agent_spawn_task}", "#{@agent_spawn_result}", "#{@agent_kid_orphan}"]
             .map(guarded)
             .join("\x1f")
     }
 
-    /// The kids' derived options ride last, guarded, and parse defensively:
-    /// `@agent_child` only as another window's id; `@agent_kids` as two
-    /// counts (running never past total); `@agent_kids_ask` only with a
-    /// window id and an asking or failed state. Junk is unset.
+    /// The row format without [`progress_tail`]: what the older fields'
+    /// tests read the end of.
+    #[allow(dead_code)]
+    fn head() -> String {
+        fmt().strip_suffix(&progress_tail()).expect("the progress fields are last").to_string()
+    }
+
+    /// The kids' options ride last, guarded; `@agent_child` is read only as
+    /// another window's id (the fold). The kid COUNTS are the library's
+    /// (`@agent_kids` / `@agent_kids_ask` are no longer read: their slots
+    /// carry `@agent_ask_from` / `@agent_pause_voided`).
     #[test]
     fn kids_fields() {
-        use crate::model::{Kids, KidsAsk};
-        assert_eq!(&FIELDS[48..56], ["child", "kids", "kids_ask", "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan"]);
-        assert_eq!(&FORMATS[48..56], ["#{@agent_child}", "#{@agent_kids}", "#{@agent_kids_ask}", "#{@agent_parent}",
+        assert_eq!(&FIELDS[48..56], ["child", "ask_from", "pause_voided", "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan"]);
+        assert_eq!(&FORMATS[48..56], ["#{@agent_child}", "#{@agent_ask_from}", "#{@agent_pause_voided}", "#{@agent_parent}",
             "#{@agent_spawn_id}", "#{@agent_spawn_task}", "#{@agent_spawn_result}", "#{@agent_kid_orphan}"]);
         let kid = Window::parse(&row("main", 2, "@2", &[("spawn_task", "Parser rewrite"), ("spawn_result", " ready "),
             ("kid_orphan", " a ")])).unwrap();
@@ -1531,29 +1585,14 @@ pub(crate) mod tests {
         assert_eq!((none.spawn_task.as_str(), none.spawn_result.as_str(), none.kid_orphan.as_str()), ("", "", ""));
         let link = Window::parse(&row("main", 1, "@1", &[("parent", " @7 "), ("spawn_id", "s-ab1")])).unwrap();
         assert_eq!((link.raw_parent.as_str(), link.spawn_id.as_str(), link.child.as_str()), ("@7", "s-ab1", ""));
-        assert!(head().ends_with(&format!("\x1f{}\x1f{}", kids_tail(), guarded("#{@snooze_back}"))));
         let w = |set: &[(&str, &str)]| Window::parse(&row("main", 1, "@1", set)).unwrap();
         assert_eq!(w(&[("child", " @7 ")]).child, "@7");
         for junk in ["", "7", "@", "@x", "@1", "%3", "@7 @8"] {
             assert_eq!(w(&[("child", junk)]).child, "", "{junk:?}");
         }
-        assert_eq!(w(&[("kids", "2 1")]).kids, Some(Kids { total: 2, running: 1 }));
-        assert_eq!(w(&[("kids", " 3 ")]).kids, Some(Kids { total: 3, running: 0 }));
-        assert_eq!(w(&[("kids", "2 5")]).kids, Some(Kids { total: 2, running: 2 }));
-        for junk in ["", "0 0", "x 1", "-1 0", "2 x", "2 1 9"] {
-            assert_eq!(w(&[("kids", junk)]).kids, None, "{junk:?}");
-        }
-        let ask = w(&[("kids_ask", "@9\tneeds-input\tBash cargo test")]).kids_ask;
-        assert_eq!(ask, Some(KidsAsk { win: "@9".into(), state: "needs-input".into(), detail: "Bash cargo test".into() }));
-        let ask = w(&[("kids_ask", "@9\tfailed")]).kids_ask.unwrap();
-        assert_eq!((ask.state.as_str(), ask.detail.as_str()), ("failed", ""));
-        // A newline in the detail survives the guard (and is the detail's).
-        assert_eq!(w(&[("kids_ask", "@9\tfailed\ta\nb")]).kids_ask.unwrap().detail, "a\nb");
-        for junk in ["", "@9", "9\tfailed\tx", "@9\trunning\tx", "@9\tdone\tx", "@9 failed x"] {
-            assert_eq!(w(&[("kids_ask", junk)]).kids_ask, None, "{junk:?}");
-        }
+        // A window alone has no kids, whatever it says.
         let plain = w(&[("state", "running")]);
-        assert_eq!((plain.child.as_str(), plain.kids, plain.kids_ask), ("", None, None));
+        assert_eq!((plain.child.as_str(), plain.kids), ("", None));
     }
 
     /// `@agent_ask_bg` rides after the pending space's options, guarded like

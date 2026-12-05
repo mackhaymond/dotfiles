@@ -17,6 +17,9 @@ path = "src/main.rs"
 ratatui = "0.30"
 crossterm = "0.29"
 unicode-width = "0.2"
+# The ONE agent-status rule set (contract step 3): every status the sidebar and
+# the menu show is a verdict of this library, fed from agent-ui's own snapshot.
+agent-state = { path = "../agent-state" }
 
 [profile.release]
 opt-level = 3

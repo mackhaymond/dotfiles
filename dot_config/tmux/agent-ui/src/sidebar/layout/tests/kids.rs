@@ -1,10 +1,9 @@
 //! The KIDS: delegated children (external subagents of any harness:
 //! agent-spawn's, abby-delegate's) behave like native subagents of their
-//! parent. The shell reconciler's derived options say who is whose
-//! (`@agent_child` on a child, `@agent_kids` / `@agent_kids_ask` on its
-//! root); a child gets no card, NEEDS YOU entry, pin, letter or count of its
+//! parent. `@agent_child` says who is whose; the status library counts a
+//! root's family (its `kids`) and finds an asking child; a child gets no card, NEEDS YOU entry, pin, letter or count of its
 //! own. FOLDED (the default) its whole family is one chip on the root's card
-//! (`↳ 4 · 3 working`); a click on the chip OPENS it (a live row per child,
+//! (`↳ 4 · 2 working`); a click on the chip OPENS it (a live row per child,
 //! Design A; one strip row short of rows, Design B). An asking child
 //! surfaces on its root's NEEDS YOU card, which acts on the child.
 
@@ -15,13 +14,13 @@ use super::*;
 /// (pinned, `pin_kid`), @4 asking a perm; @5 a plain working agent (the
 /// client's), @6 a plain asking agent with no `@agent_child`.
 fn family(parent: &'static str, ask: Option<&str>, pin_kid: bool) -> Vec<A<'static>> {
-    let mut p = a("main", 1, parent, "Abby orchestrator").with("harness", "abby").with("kids", "3 2");
+    let mut p = a("main", 1, parent, "Abby orchestrator").with("harness", "abby");
     if parent == "needs-input" {
         p = p.with("detail_kind", "ask").with("detail", "Which deck?");
     }
-    if let Some(k) = ask {
-        p = p.with("kids_ask", k);
-    }
+    // (`ask` named the child in `@agent_kids_ask`, which nothing reads any
+    // more: the library finds the asking child itself.)
+    let _ = ask;
     let mut docs = a("main", 3, "done", "Docs kid").with("child", "@1").with("detail_kind", "done").with("detail", "wrote it");
     if pin_kid {
         docs = docs.with("pinned", "100");
@@ -52,7 +51,7 @@ const ASK: &str = "@4\tneeds-input\tBash cargo test";
 /// else the client is on the parent.
 fn spawned(result: &str, plain: bool) -> Vec<A<'static>> {
     let mut v = vec![
-        a("main", 1, "running", "Abby orchestrator").with("harness", "abby").with("kids", "4 3").with("workflow", "1")
+        a("main", 1, "running", "Abby orchestrator").with("harness", "abby").with("workflow", "1")
             .with("detail_kind", "done").with("detail", "Spawned three subagents"),
         a("main", 2, "running", "Parser kid").with("child", "@1").with("spawn_id", "s-a").with("spawn_task", "Parser rewrite")
             .with("detail_kind", "run").with("detail", "Bash cargo test"),
@@ -177,9 +176,9 @@ fn folded_family_is_one_card_with_a_chip() {
     let t = texts(&f);
     let p = parent_row(&f, &t);
     // (The title gives way to the % cell, `?%`: no report this turn.)
-    assert!(t[p].contains("Abby orches… ↳ 4 · 3 working ⠋   ?%"), "{:?}", t[p]);
+    assert!(t[p].contains("Abby orches… ↳ 4 · 2 working ⠋   ?%"), "{:?}", t[p]);
     assert!(!t[p].contains('⚙'), "no gear while children are busy: {:?}", t[p]);
-    assert!(f.rows[p].segs.iter().any(|s| s.text == " ↳ 4 · 3 working" && s.fg == Ink::Pal("teal") && !s.bold), "{:?}", f.rows[p].segs);
+    assert!(f.rows[p].segs.iter().any(|s| s.text == " ↳ 4 · 2 working" && s.fg == Ink::Pal("teal") && !s.bold), "{:?}", f.rows[p].segs);
     assert!(t[p + 1].contains("› Bash cargo test"), "the busiest child's doing: {:?}", t[p + 1]);
     // Then the next card: no child rows, no strip.
     assert!(t[p + 2].contains("Plain agent"), "{t:#?}");
@@ -213,8 +212,8 @@ fn open_family_rows() {
     let f = layout(&v, 44, 60, &open(&["@1"]));
     let t = texts(&f);
     let p = parent_row(&f, &t);
-    assert!(t[p].contains("↳ 4 · 3 working"), "{:?}", t[p]);
-    assert!(f.rows[p].segs.iter().any(|s| s.text == " ↳ 4 · 3 working" && s.bold), "bold while open: {:?}", f.rows[p].segs);
+    assert!(t[p].contains("↳ 4 · 2 working"), "{:?}", t[p]);
+    assert!(f.rows[p].segs.iter().any(|s| s.text == " ↳ 4 · 2 working" && s.bold), "bold while open: {:?}", f.rows[p].segs);
     let card = &f.rows[p];
     for (k, (task, win)) in TASKS.into_iter().enumerate() {
         let y = p + 2 + k;
@@ -289,11 +288,11 @@ fn the_plans_family_at_44_columns() {
     // (A tile row's text up to its last cell: 42 cells, its right side flush.)
     let line = |l: &str, r: &str| format!("{l}{}{r}", " ".repeat(42 - l.chars().count() - r.chars().count()));
     assert_eq!(block(&Opts::default()), [
-        " ▎  a  Abby orches… ↳ 4 · 3 working ⠋   ?%".to_string(),
+        " ▎  a  Abby orches… ↳ 4 · 2 working ⠋   ?%".to_string(),
         line(" ▎ [A] › Bash cargo test", "1m"),
     ]);
     assert_eq!(block(&open(&["@1"])), [
-        " ▎  a  Abby orches… ↳ 4 · 3 working ⠋   ?%".to_string(),
+        " ▎  a  Abby orches… ↳ 4 · 2 working ⠋   ?%".to_string(),
         line(" ▎ [A] › Bash cargo test", "1m"),
         line(" ▎     ↳ C Parser rewrite", "⠋ 2m"),
         line(" ▎       ↳ C Fixture gen", "⠋ 5m"),
@@ -338,7 +337,8 @@ fn a_short_frame_draws_the_strip() {
 }
 
 /// A parent whose children run reads as WORKING with the chip saying how
-/// many run, whatever its own state says (idle here; a done turn is no
+/// many WORK (the library's `kids.running`: an asking or paused child is
+/// not working), whatever its own state says (idle here; a done turn is no
 /// NEEDS YOU entry while they run). None running: its own state, the chip's
 /// count alone.
 #[test]
@@ -348,14 +348,17 @@ fn a_parent_with_running_kids_reads_working() {
         let f = layout(&v, 44, 60, &Opts::default());
         let t = texts(&f);
         let y = parent_row(&f, &t);
-        assert!(t[y].contains("Abby orchestrator ↳ 3 · 2 working"), "{parent}: {:?}", t[y]);
+        assert!(t[y].contains("Abby orchestrator ↳ 3 · 1 working"), "{parent}: {:?}", t[y]);
         assert!(!t[y].contains('⚙'), "{parent}: {:?}", t[y]);
         assert!(!needs_ids(&v).contains(&"@1"), "{parent}: a done turn with its kids running is no NEEDS YOU");
         // Its second line: what the running child does.
         assert!(t[y + 1].contains("› Bash cargo test"), "{parent}: {:?}", t[y + 1]);
     }
+    // (No child busy: the parser kid idle, the tests kid idle too; an
+    // asking child is work out for its parent, the library's `work.out`.)
     let mut agents = family("idle", None, false);
-    agents[0] = a("main", 1, "idle", "Abby orchestrator").with("harness", "abby").with("kids", "3 0");
+    agents[1] = a("main", 2, "idle", "Parser kid").with("child", "@1");
+    agents[3] = a("main", 4, "idle", "Tests kid").with("child", "@1");
     let v = lettered(view(agents, Some("@5")));
     let f = layout(&v, 44, 60, &Opts::default());
     let t = texts(&f);
@@ -365,7 +368,7 @@ fn a_parent_with_running_kids_reads_working() {
     let f = layout(&fam("idle", None), 34, 60, &Opts::default());
     let t = texts(&f);
     let y = parent_row(&f, &t);
-    assert!(t[y].contains("↳ 2/3") || t[y].contains("↳ 3"), "{:?}", t[y]);
+    assert!(t[y].contains("↳ 1/3") || t[y].contains("↳ 3"), "{:?}", t[y]);
 }
 
 /// A HELD parent with no child saying anything: `waiting on N subagents`.
@@ -378,11 +381,11 @@ fn a_held_parent_waits_on_its_children() {
     let f = layout(&v, 44, 60, &Opts::default());
     let t = texts(&f);
     let y = parent_row(&f, &t);
-    assert!(t[y + 1].contains("waiting on 3 subagents"), "{:?}", t[y + 1]);
+    assert!(t[y + 1].contains("waiting on 2 subagents"), "{:?}", t[y + 1]);
     // A parent mid-turn of its own (running, no held reply) never speaks
     // for its children: its own placeholder.
     let mut agents = spawned("ready", true);
-    agents[0] = a("main", 1, "running", "Abby orchestrator").with("harness", "abby").with("kids", "4 3");
+    agents[0] = a("main", 1, "running", "Abby orchestrator").with("harness", "abby");
     let v = lettered(view(agents, Some("@6")));
     let f = layout(&v, 44, 60, &Opts::default());
     let t = texts(&f);
@@ -390,7 +393,9 @@ fn a_held_parent_waits_on_its_children() {
     assert!(t[y + 1].contains("no activity yet"), "{:?}", t[y + 1]);
     // A workflow with no child busy keeps its gear.
     let mut agents = family("idle", None, false);
-    agents[0] = a("main", 1, "running", "Abby orchestrator").with("kids", "3 0").with("workflow", "1");
+    agents[0] = a("main", 1, "running", "Abby orchestrator").with("workflow", "1");
+    agents[1] = a("main", 2, "idle", "Parser kid").with("child", "@1");
+    agents[3] = a("main", 4, "idle", "Tests kid").with("child", "@1");
     let v = lettered(view(agents, Some("@5")));
     let f = layout(&v, 44, 60, &Opts::default());
     let t = texts(&f);
@@ -414,7 +419,7 @@ fn an_asking_child_surfaces_on_its_parent() {
     for (w, h) in [(42u16, 60u16), (60, 60), (34, 58)] {
         let f = layout(&v, w, h, &Opts::default());
         let t = texts(&f);
-        let y = f.needs.clone().find(|&y| t[y].contains("Abby orchestrator")).expect("the parent's NEEDS YOU card");
+        let y = f.needs.clone().find(|&y| t[y].contains("Abby orchestrator")).unwrap_or_else(|| panic!("the parent's NEEDS YOU card: {w}x{h} {t:#?}"));
         assert!(t[y + 1].contains(&format!("{KID_MARK}perm")), "{w}: {:?}", t[y + 1]);
         for r in &f.rows[y..y + 2] {
             assert!(!r.targets.is_empty());
@@ -514,8 +519,7 @@ fn a_stand_in_sorts_as_its_child() {
 #[test]
 fn a_grandchild_folds_under_the_root() {
     let mut agents = family("idle", None, false);
-    agents[1] = a("main", 2, "running", "Parser kid").with("child", "@1").with("kids", "1 0")
-        .with("kids_ask", "@7\tneeds-input\tBash ls");
+    agents[1] = a("main", 2, "running", "Parser kid").with("child", "@1");
     agents.push(a("main", 7, "needs-input", "Grand kid").with("child", "@2").with("detail_kind", "perm").with("detail", "Bash ls"));
     let v = lettered(view(agents, Some("@5")));
     assert_eq!(v.kids.get("@7").map(String::as_str), Some("@1"));
@@ -542,12 +546,16 @@ fn a_child_of_an_undrawn_parent_is_plain() {
     for how in ["home", "parked"] {
         let mut agents = family("idle", Some(ASK), false);
         let s = if how == "parked" { "stash" } else { "main" };
-        let p = a(s, 1, "idle", "Abby orchestrator").with("kids", "3 2").with("kids_ask", ASK);
-        agents[0] = if how == "home" { p.with("home", "1") } else { p };
+        let p = a(s, 1, "idle", "Abby orchestrator");
+        // (The stash is @space_hidden, as live.)
+        agents[0] = if how == "home" { p.with("home", "1") } else { p.with("space_hidden", "1") };
         let v = lettered(view(agents, Some("@5")));
         assert!(v.kids.is_empty(), "{how}: {:?}", v.kids);
         assert!(stand_ins(&v).is_empty(), "{how}");
-        // (@3's done turn and @4's ask are their own entries now.)
+        // (@4's ask is its own entry now. @3's done turn is the library's
+        // call: a child's done is its parent's to report, so it is returned
+        // only when the library sees no live parent: neither a space's home
+        // nor a parked (@space_hidden) parent is one.)
         assert_eq!(needs_ids(&v), ["@3", "@4", "@6"], "{how}");
         let main = v.spaces.iter().find(|s| s.name == "main").unwrap();
         assert_eq!(main.counts.get(Cat::NeedsInput), 2, "{how}");
@@ -617,7 +625,7 @@ fn a_child_never_pins() {
             row(x.s, x.i, &format!("@{}", n + 1), &set)
         })
         .collect();
-    let snap = Snapshot::parse(&rows.join("\n"));
+    let snap = Snapshot::parse_at(&rows.join("\n"), NOW);
     // (Refused before any tmux call: the socket is never reached.)
     let tmux = crate::Tmux::with_socket(Some(crate::Socket::Name("agentui-kids-never".into())));
     let dir = std::path::Path::new("/nonexistent");
@@ -667,7 +675,7 @@ fn a_pinned_child_folds() {
             row(x.s, x.i, &format!("@{}", n + 1), &set)
         })
         .collect();
-    assert!(crate::pins::pin_order(&Snapshot::parse(&rows.join("\n"))).is_empty());
+    assert!(crate::pins::pin_order(&Snapshot::parse_at(&rows.join("\n"), NOW)).is_empty());
 }
 
 /// Down the ladder with the family OPEN: its rows at full detail, its
@@ -732,7 +740,7 @@ fn kids_fold_with_their_parent() {
 fn kids_go_where_their_parent_goes() {
     let rows = |scope: &str| {
         vec![
-            row("work", 1, "@1", &[("state", "idle"), ("summary", "Abby orchestrator"), ("kids", "1 1"), ("space_index", "2")]),
+            row("work", 1, "@1", &[("state", "idle"), ("summary", "Abby orchestrator"), ("space_index", "2")]),
             row("main", 1, "@2", &[("state", "needs-input"), ("summary", "Kid in main"), ("child", "@1"), ("space_index", "1")]),
             row("main", 2, "@3", &[("state", "running"), ("summary", "Plain agent"), ("space_index", "1")]),
             format!("\x1fclient\x1f{CLIENT}\x1f@3\x1fmain\x1fon\x1f{scope}"),
@@ -740,7 +748,7 @@ fn kids_go_where_their_parent_goes() {
         .join("\n")
     };
     for (scope, shown) in [("space", false), ("all", true)] {
-        let snap = Snapshot::parse(&rows(scope));
+        let snap = Snapshot::parse_at(&rows(scope), NOW);
         let c = Collator::new("C");
         let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
         let mut v = lettered(ViewModel::build(&snap, args));

@@ -111,8 +111,13 @@ with p.with_suffix(".lock").open("a") as lock:
                     out.append(render(arg(c, "-F"), v))
         elif cmd == "list-clients":
             for cl in s["clients"]:
-                out.append(render(arg(c, "-F"), {"client_tty": cl["tty"], "session_name": cl["session"],
-                                                 "window_id": cl["window"]}))
+                # A client's pane loop (#{P:...}, the pulse's viewer check)
+                # renders as its "viewers" ("1" per viewer pane, default none);
+                # #{status} is its "status" (default off: no status line, so
+                # the pulse stays skipped unless a test asks for one).
+                fmt = re.sub(r"#\{P:.*\}$", lambda _: cl.get("viewers", ""), arg(c, "-F"))
+                out.append(render(fmt, {"client_tty": cl["tty"], "session_name": cl["session"],
+                                        "window_id": cl["window"], "status": cl.get("status", "off")}))
         elif cmd == "list-sessions":
             out.extend(sorted({w["session"] for w in s["windows"].values()}))
         elif cmd == "show-options":
@@ -163,6 +168,66 @@ with p.with_suffix(".lock").open("a") as lock:
     p.write_text(json.dumps(s))
     if out: print("\n".join(out))
     sys.exit(rc)
+'''
+
+# agent-jump.sh's queue is `agent-status returned`; the real binary needs a
+# real server (RealReturnedTests), so on the fake tmux this stand-in answers
+# from the same state file. show from the raw options: failed; needs-input ->
+# needs-you; done unless a workflow is out or the pause key's flag is set.
+# parent = @agent_child, else @agent_parent (unless @agent_kid_orphan), as
+# agent-state's family.rs links it: only to another window in the state that
+# is LIVE (has @agent_state, not a home, not hidden), and a hidden child has
+# no link. Hidden = @space_hidden set, or every session it is in is one of
+# EX. root walked the same way: a walk that would revisit a window (a loop,
+# or a chain into one) has no root, the window is its own.
+# FAKE_AGENT_STATUS_RC: exit with it, printing nothing.
+FAKE_AGENT_STATUS = r'''#!/usr/bin/env python3
+import json, os, sys
+if os.environ.get("FAKE_AGENT_STATUS_RC"):
+    sys.exit(int(os.environ["FAKE_AGENT_STATUS_RC"]))
+if sys.argv[1:] != ["returned"]:
+    sys.exit(2)
+W = json.load(open(os.environ["FAKE_TMUX_STATE"]))["windows"]
+EX = " agents tasks stash scratch btop-popup "
+o = lambda w, k: W[w].get("opts", {}).get(k, "")
+on = lambda v: v.strip() not in ("", "0")
+def hidden(w):
+    sessions = [W[w]["session"]] + W[w].get("links", [])
+    return on(o(w, "@space_hidden")) or all(f" {x} " in EX for x in sessions)
+def parent(w):
+    p = o(w, "@agent_child") or ("" if o(w, "@agent_kid_orphan").strip() else o(w, "@agent_parent"))
+    if p not in W or p == w or hidden(w):
+        return None
+    live = o(p, "@agent_state").strip() and not on(o(p, "@space_home")) and not hidden(p)
+    return p if live else None
+def root(w):
+    seen, cur = {w}, w
+    while parent(cur):
+        cur = parent(cur)
+        if cur in seen:
+            return w
+        seen.add(cur)
+    return cur
+rows = []
+for w in W:
+    st = o(w, "@agent_state")
+    show = {"failed": "failed", "needs-input": "needs-you"}.get(st)
+    if st == "done" and not o(w, "@agent_workflow") and not o(w, "@agent_paused"):
+        show = "done"
+    tier = {"failed": 0, "needs-you": 1, "done": 2}.get(show)
+    if tier is None or (tier == 2 and parent(w)):
+        continue
+    sessions = [W[w]["session"]] + W[w].get("links", [])
+    sess = next((x for x in sessions if f" {x} " not in EX), sessions[0])
+    if f" {sess} " in EX:
+        continue
+    since = (o(w, "@agent_since").split() or [""])[0]
+    since = since if since.isdigit() else ""
+    label = o(w, "@agent_summary") or W[w].get("name", "zsh")
+    rows.append(((tier, int(since or 9999999999), sess, W[w]["index"]),
+                 [tier, since, sess, W[w]["index"], w, show, 1, root(w), label]))
+for _, r in sorted(rows, key=lambda x: x[0]):
+    print("\t".join(map(str, r)))
 '''
 
 # The process table both fakes read: "tty pid comm" lines in $FAKE_PROCS.
@@ -243,7 +308,8 @@ class FakeEnv:
         # no sidebar there, so its display-message fallback is what lands).
         shutil.copy(NOTIFY, scripts / "notify.sh")
         self.scripts = scripts
-        for name, body in (("tmux", FAKE_TMUX), ("ps", FAKE_PS), ("pgrep", FAKE_PGREP)):
+        for name, body in (("tmux", FAKE_TMUX), ("ps", FAKE_PS), ("pgrep", FAKE_PGREP),
+                           ("agent-status", FAKE_AGENT_STATUS)):
             f = self.bin / name; f.write_text(body); f.chmod(0o755)
         self.procs = self.dir / "procs"; self.procs.write_text(DEFAULT_PROCS)
         self.ps_log = self.dir / "ps.log"
@@ -256,6 +322,7 @@ class FakeEnv:
         e = {"HOME": str(self.home), "TMPDIR": str(self.tmp) + "/",
              "PATH": f"{self.bin}:{BASH_DIR}:/usr/bin:/bin", "FAKE_TMUX_STATE": str(self.state),
              "FAKE_PROCS": str(self.procs), "FAKE_PS_LOG": str(self.ps_log),
+             "AGENT_STATUS_BIN": str(self.bin / "agent-status"),
              "AGENT_STATE_NOTICE": "", "AGENT_FOCUS_NOTICE": ""}
         e.update(extra)
         return e
@@ -317,6 +384,11 @@ class WatcherTests(unittest.TestCase):
         self.assertGreater(int(since.split()[0]), 100)
 
     def test_pulse_has_its_own_clock(self):
+        # The pulse beats only while some client shows a status line and no
+        # image viewer is on screen: one such client.
+        s = self.f.read()
+        s["clients"] = [{"tty": "/dev/ttys999", "session": "main", "window": "@1", "status": "on"}]
+        self.f.state.write_text(json.dumps(s))
         t0 = time.time()
         r = self.f.run("agent-tab-watcher.sh", AGENT_TAB_WATCHER_MAX_TICKS="3")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -820,6 +892,21 @@ class JumpTests(unittest.TestCase):
         self.assertEqual(s["clients"][0]["window"], "@13")
         self.assertEqual(s["messages"], [])
 
+    def test_no_agent_status_no_queue(self):
+        # Missing or failing (exit 2): never a queue guessed from the raw
+        # options. `list` prints nothing and exits 1; `next` says so and stays.
+        f = self.make()
+        for env in ({"FAKE_AGENT_STATUS_RC": "2"}, {"AGENT_STATUS_BIN": str(f.dir / "nonexistent")}):
+            with self.subTest(env):
+                r = f.run("agent-jump.sh", "list", **env)
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertIn("agent-status unavailable", r.stderr)
+                f.run("agent-jump.sh", "next", self.TTY, **env)
+                s = f.read()
+                self.assertEqual(self.moves(s), [])
+                self.assertEqual(s["clients"][0]["window"], "@10")
+                self.assertIn("agent-status unavailable", s["messages"][-1][1])
+
     # --- jump: CuaNotch's landing (exit codes 0 landed, 2 usage, 3 gone,
     #     4 refused, 5 client not attached) ---
 
@@ -1019,6 +1106,79 @@ class JumpTests(unittest.TestCase):
         e = FakeEnv({"@1": W("main", 1)}, clients=[{"tty": self.TTY, "session": "main", "window": "@1"}])
         self.addCleanup(e.close)
         self.assertEqual(e.run("agent-jump.sh", "next", self.TTY).returncode, 0)        # nothing needs you
+
+
+AGENT_STATUS = Path(os.environ.get("AGENT_STATUS_BIN") or Path.home() / ".cache/agent-state/target/release/agent-status")
+
+
+@unittest.skipUnless(shutil.which("tmux") and AGENT_STATUS.exists(), "tmux and a built agent-status required")
+class RealReturnedTests(unittest.TestCase):
+    """`agent-jump.sh list` over the REAL agent-status on a private server
+    (`-f /dev/null -L`, private TMUX_TMPDIR, killed after); its pause, session
+    and state files are temp dirs. Pins the queue's deliberate changes."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="jwr-", dir="/private/tmp"))     # short: sun_path
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for d in ("home", "sessions", "pause", "status"):
+            (self.dir / d).mkdir()
+        self.name = f"jw{os.getpid()}"
+        base = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        self.tenv = dict(base, TMUX_TMPDIR=str(self.dir))
+        self.addCleanup(subprocess.run, ["tmux", "-L", self.name, "kill-server"], env=self.tenv, capture_output=True)
+        self.t("-f", "/dev/null", "new-session", "-d", "-s", "main", "/bin/sleep 600")
+        sock = self.t("display", "-p", "-t", "main", "#{socket_path}")
+        self.env = dict(base, HOME=str(self.dir / "home"), TMUX=f"{sock},0,0", TMUX_TMPDIR=str(self.dir),
+                        AGENT_STATUS_BIN=str(AGENT_STATUS), AGENT_STATUS_CLAUDE_SESSIONS=str(self.dir / "sessions"),
+                        AGENT_PAUSE_STATE_DIR=str(self.dir / "pause"), AGENT_STATUS_DIR=str(self.dir / "status"),
+                        AGENT_STATUS_NOTICE="", AGENT_STATE_NOTICE="", LANG="en_US.UTF-8")
+
+    def t(self, *args):
+        r = subprocess.run(["tmux", "-L", self.name, *args], env=self.tenv, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, (args, r.stderr))
+        return r.stdout.strip()
+
+    def win(self, session="main", **opts):
+        if session != "main" and subprocess.run(["tmux", "-L", self.name, "has-session", "-t", f"={session}"],
+                                                env=self.tenv, capture_output=True).returncode:
+            self.t("new-session", "-d", "-s", session, "/bin/sleep 600")
+        w = self.t("new-window", "-d", "-t", f"{session}:", "-P", "-F", "#{window_id}", "/bin/sleep 600")
+        for k, v in opts.items():
+            self.t("set-option", "-w", "-t", w, k, str(v))
+        return w
+
+    def listed(self):
+        r = subprocess.run(["bash", str(JUMP), "list"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [l.split("\t") for l in r.stdout.splitlines() if l]
+
+    def test_the_queue_is_agent_status_returned(self):
+        now = int(time.time())
+        a = self.win(**{"@agent_state": "done", "@agent_since": "100 done", "@agent_summary": "proj/a"})
+        parent = self.win(**{"@agent_state": "running", "@agent_since": "50 running", "@agent_summary": "proj/parent"})
+        paused = self.win(**{"@agent_state": "done", "@agent_since": "90 done", "@agent_paused": now})
+        cua = self.win(**{"@agent_state": "done", "@agent_since": "150 done", "@agent_cua": "1", "@agent_summary": "cua"})
+        seen_gate = self.win(**{"@agent_state": "idle", "@agent_since": "300 idle", "@agent_pending": now})
+        seen_ask = self.win(**{"@agent_state": "needs-input", "@agent_since": "200 needs-input", "@agent_seen_at": 201})
+        self.win(**{"@agent_state": "done", "@agent_since": "80 done", "@agent_workflow": "1"})
+        self.win(**{"@agent_state": "running", "@agent_since": "70 running"})
+        kid = self.win(**{"@agent_state": "needs-input", "@agent_since": "250 needs-input", "@agent_child": parent,
+                          "@agent_summary": "proj/kid"})
+        self.win(**{"@agent_state": "done", "@agent_since": "60 done", "@agent_child": parent})
+        self.win("stash", **{"@agent_state": "failed", "@agent_since": "10 failed"})
+        rows = self.listed()
+        # A seen question (a look at a needs-input tab, or an idle tab with a
+        # live gate) stays in tier 1; done + the pause key's flag is paused,
+        # not returned; done + a cua tail is returned; a workflow out, a
+        # running turn (a parent whose child asks is one), a finished child
+        # and a stash tab are not.
+        self.assertEqual([r[0] for r in rows], [seen_ask, kid, seen_gate, a, cua])
+        self.assertNotIn(paused, [r[0] for r in rows])
+        self.assertEqual([r[3] for r in rows], ["needs-input"] * 3 + ["done"] * 2)
+        self.assertEqual(rows[1][1:], ["main", self.t("display", "-p", "-t", kid, "#{window_index}"),
+                                       "needs-input", "250", "proj/parent"])     # the child under its root's label
+        self.assertEqual(rows[3][4:], ["100", "proj/a"])
+        self.assertTrue(all(len(r) == 6 for r in rows), rows)
 
 
 if __name__ == "__main__":

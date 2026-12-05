@@ -89,13 +89,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// agent-jump.sh `list`'s output: `win\tsession\tindex\tstate\tsince\tlabel`.
+/// agent-jump.sh `list`'s output: `win\tsession\tindex\tstate\tsince\tlabel`,
+/// from the library's `returned` verdict ([`model::returned`]).
 fn needs(tmux: &Tmux) -> ExitCode {
     let snap = tmux.snapshot();
-    let coll = agent_ui::Collator::from_env();
     let mut out = std::io::stdout().lock();
-    for r in model::needs_order(&snap.windows, &coll) {
-        let _ = writeln!(out, "{}", r.list_line());
+    for r in model::returned(&snap.windows) {
+        let _ = writeln!(out, "{}", r.list_line(&snap.windows));
     }
     ExitCode::SUCCESS
 }

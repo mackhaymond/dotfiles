@@ -413,11 +413,11 @@ pub fn unprompted(t: Option<i64>, now: f64) -> Option<i64> {
 
 /// Nothing in the space is live: it has agents, every one idle (by the
 /// whole space's counts, pinned agents included: not working, asking,
-/// failed, done or paused), none with a prompt just answered or work out.
+/// failed, done or paused), none with work out.
 pub fn all_idle(sp: &Space) -> bool {
     sp.counts.total() > 0
         && sp.counts.total() == sp.counts.get(Cat::Idle)
-        && !sp.agents.iter().any(|a| a.answered || a.in_flight || a.attention)
+        && !sp.agents.iter().any(|a| a.in_flight || a.attention)
 }
 
 /// The space folds as DORMANT unless Mack kept it open by hand: all idle

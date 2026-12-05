@@ -58,7 +58,7 @@ fn day_rows() -> Vec<String> {
         agent("main", 1, "@2", &main, "running", "agent-ui/Compact sidebar renderer", 90, &[("detail_kind", "run"), ("detail", "Edit compact.rs")]),
         agent("main", 2, "@3", &main, "needs-input", "tmux/Kua Yu focus timing", 660, &[("detail_kind", "ask"), ("detail", "Which deck?")]),
         agent("main", 3, "@4", &main, "idle", "Commodities Job Tracker", 120, &[("detail_kind", "done"), ("detail", "7 fixes applied")]),
-        agent("main", 4, "@5", &main, "running", "Abby orchestrator", 300, &[("harness", "abby"), ("kids", "3 2")]),
+        agent("main", 4, "@5", &main, "running", "Abby orchestrator", 300, &[("harness", "abby")]),
         agent("main", 5, "@6", &main, "running", "Parser kid", 200, &[("child", "@5")]),
         agent("main", 6, "@7", &main, "idle", "Docs kid", 200, &[("child", "@5")]),
         agent("main", 7, "@8", &main, "running", "Tests kid", 200, &[("child", "@5")]),
@@ -93,7 +93,7 @@ fn view_of(extra: Vec<String>, here: &str) -> ViewModel {
 fn view_of_rows(mut rows: Vec<String>, here: &str) -> ViewModel {
     let session = rows.iter().find(|r| r.split('\x1f').nth(2) == Some(here)).and_then(|r| r.split('\x1f').next()).unwrap().to_string();
     rows.push(format!("\x1fclient\x1f{CLIENT}\x1f{here}\x1f{session}\x1fon\x1fall\x1f"));
-    let snap = Snapshot::parse(&rows.join("\n"));
+    let snap = Snapshot::parse_at(&rows.join("\n"), NOW);
     let c = Collator::new("en_US.UTF-8");
     let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
     let mut v = ViewModel::build(&snap, args);
@@ -951,7 +951,7 @@ fn live_rows(asks: bool) -> Vec<String> {
         home("school-sync", "@20", &school),
         agent("school-sync", 1, "@21", &school, ask("idle"), "Todoist CS35L", if asks { 7200 } else { 3600 }, &[]),
         home("config-tmux", "@30", &config),
-        agent("config-tmux", 1, "@31", &config, "idle", "Cua-notch task removal", 3600, &[("kids", "1 0")]),
+        agent("config-tmux", 1, "@31", &config, "idle", "Cua-notch task removal", 3600, &[]),
         agent("config-tmux", 2, "@32", &config, "idle", "Notch kid", 3600, &[("child", "@31")]),
         agent("config-tmux", 3, "@33", &config, "running", "Subagent hand-back", 720, &[]),
         home("cua-notch", "@40", &cua),

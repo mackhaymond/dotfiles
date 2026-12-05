@@ -166,7 +166,7 @@ impl<'a> Body<'a> {
         let p = parts(view, cx);
         let keys: Vec<Key> = view.pinned.iter().map(key).chain(p.working.iter().map(|c| key(c.agent))).collect();
         let foldable = |a: &Agent| {
-            a.cat == Some(Cat::Idle) && !a.is_current && !a.answered && !super::recent_done(a, cx.now) && !super::marked(a)
+            a.cat == Some(Cat::Idle) && !a.is_current && !super::marked(a)
         };
         let folds = (0..p.open.len()).filter(|&i| foldable(p.open[i].agent)).collect();
         let fam = view.pinned.iter().chain(p.working.iter().map(|c| c.agent)).any(|a| expanded(a, cx));

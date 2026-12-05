@@ -272,7 +272,14 @@ fn one_guarded_send() {
 fn answerable_cards() {
     let agent = |set: &[(&str, &str)]| Agent::from_window(&Window::parse(&row("main", 1, "@1", set)).unwrap(), false, None, 0.0);
     assert!(answerable(&agent(&[("state", "needs-input"), ("kind", "claude"), ("detail_kind", "perm")])));
-    // Answered (idle, the perm detail kept), a question, Codex.
+    // Focused (idle + a fresh @agent_pending, stamped when Mack looks at
+    // the tab, not when he answers): the library's `dialog` still holds,
+    // the prompt is usually on screen: answerable (the pane read decides).
+    let fresh = (crate::status::now() - 30).to_string();
+    assert!(answerable(&agent(&[("state", "idle"), ("pending", &fresh), ("kind", "claude"), ("detail_kind", "perm")])));
+    // An ask the agent raised itself (agent-needs-you): no dialog on screen.
+    assert!(!answerable(&agent(&[("state", "needs-input"), ("ask_bg", "1"), ("kind", "claude"), ("detail_kind", "perm")])));
+    // Idle (no fresh stamp), a question, Codex.
     assert!(!answerable(&agent(&[("state", "idle"), ("kind", "claude"), ("detail_kind", "perm")])));
     assert!(!answerable(&agent(&[("state", "needs-input"), ("kind", "claude"), ("detail_kind", "ask")])));
     assert!(!answerable(&agent(&[("state", "needs-input"), ("kind", "codex"), ("detail_kind", "perm")])));

@@ -102,7 +102,7 @@ fn view(agents: Vec<A>, here: Option<&str>) -> ViewModel {
     }
     let c = Collator::new("en_US.UTF-8");
     let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
-    ViewModel::build(&Snapshot::parse(&rows.join("\n")), args)
+    ViewModel::build(&Snapshot::parse_at(&rows.join("\n"), NOW), args)
 }
 
 /// Today: 11 agents, 1 need.
@@ -658,13 +658,12 @@ fn quiet_is_roomy() {
     assert!(t[h].ends_with("⠋   ?%  ") && t[h + 1].starts_with(" ▎   Bash swift build"), "{t:#?}");
     assert_eq!((f.rows[h].bg, f.rows[h].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
     assert_eq!((f.rows[h + 1].bg, f.rows[h + 1].segs[1].clone()), (Some(Ink::Pal("tile")), seg("▎", "blue")));
-    // Recently done and visited (idle): the word, its message, a green
-    // rail; the card the zebra's (its other shade: the 4th card of main).
-    // Only an unvisited done card (NEEDS YOU's) is green all over.
+    // A finish already seen (idle: the library's show, no 10-minute
+    // "recently done"): an idle row, no rail and no word, its outcome
+    // under it with the age. Only an unvisited done card (NEEDS YOU's) is
+    // green.
     let c = find(&f, "Commodities Job Track");
-    assert!(t[c].ends_with("✓ done  ") && t[c + 1].starts_with(" ▎   7 fixes applied"), "{t:#?}");
-    assert_eq!(f.rows[c].segs[1], seg("▎", "green"));
-    assert_eq!((f.rows[c].bg, f.rows[c + 1].bg), (Some(Ink::Pal("tile_lo")), Some(Ink::Pal("tile_lo"))));
+    assert!(!t[c].contains("✓ done") && t[c + 1].starts_with("     7 fixes applied"), "{t:#?}");
     // Idle: two lines like every agent, no rail, NO state word, a regular
     // `text` title; the age under it; the next card right under it.
     let n = find(&f, "Lost suit jacket");
@@ -878,9 +877,10 @@ fn titles_and_second_lines() {
     assert!(!t[r].contains("tmux/") && t[r + 1].starts_with(" ▎   cargo test "), "{:?}", t[r + 1]);
     let m = at("Markup only");
     assert!(body(&t[m + 1]).starts_with("no activity yet") && body(&t[m + 1]).ends_with(" 5m"), "{t:#?}");
-    // Recently done (idle, 4 min): its outcome as plain text.
+    // Done 4 min ago and seen (idle): no "✓ done" (the library's show),
+    // its outcome under it, as for a long-done one.
     let l = at("Lost suit jacket");
-    assert!(t[l].contains("✓ done") && t[l + 1].starts_with(" ▎   Found it "), "{:?}", t[l + 1]);
+    assert!(!t[l].contains("✓ done") && t[l + 1].starts_with("     Found it "), "{:?}", t[l + 1]);
     // Long done: idle, no rail and no word, its last outcome under it with
     // the age.
     let g = at("Long ago");
@@ -1419,26 +1419,31 @@ fn folding_and_collapsing() {
     assert!(t[f.agents.clone()].iter().any(|l| l.contains("Kua Yu focus timing")), "{t:#?}");
 }
 
-/// A question just answered (idle + a fresh @agent_pending) is no longer
-/// a NEEDS YOU card, and is never folded into the idle line.
+/// A question just answered (idle + a fresh @agent_pending, its turn not
+/// resumed): the library's seen gate, a needs-you Mack has seen. It stays in
+/// NEEDS YOU, quiet (contract 3.1), and is never folded into the idle line.
+/// Once the stamp lapses (600 s) it is plain idle and folds.
 #[test]
 fn answered_is_never_folded() {
-    let pending = (NOW - 600).to_string();
-    let v = view(
+    let agents = |pending: i64| {
         vec![
             a("main", 1, "running", "One"),
-            a("main", 2, "idle", "Two").with("pending", &pending),
+            a("main", 2, "idle", "Two").with("pending", &pending.to_string()),
             a("main", 3, "idle", "Q3"),
             a("main", 4, "idle", "Q4"),
             a("main", 5, "idle", "Q5"),
-        ],
-        None,
-    );
-    assert!(v.needs.is_empty());
+        ]
+    };
+    let v = view(agents(NOW - 30), None);
+    assert_eq!(v.needs.iter().map(|n| (n.agent.title.as_str(), n.agent.loud)).collect::<Vec<_>>(), [("Two", false)]);
     let f = (8..58).rev().map(|h| layout(&v, 34, h, &Opts::default())).find(|f| f.agents_step == 1).unwrap();
     let t = texts(&f);
     assert!(t.iter().any(|l| l.contains("3 idle · Q3, Q4, Q5")), "{t:#?}");
-    assert!(t.iter().any(|l| l.starts_with("   Two")), "{t:#?}");
+    // Lapsed: idle, folded with the rest.
+    let v = view(agents(NOW - 600), None);
+    assert!(v.needs.is_empty());
+    let f = (8..58).rev().map(|h| layout(&v, 34, h, &Opts::default())).find(|f| f.agents_step == 1).unwrap();
+    assert!(texts(&f).iter().any(|l| l.contains("4 idle · Two, Q3, Q4, Q5")), "{:#?}", texts(&f));
 }
 
 /// `v` with letters as the sidebar gives them (`letters::of_view`'s
@@ -1497,14 +1502,17 @@ fn shells_at(here: &str, scope: &str, extra: &[(&str, &str, &str)]) -> ViewModel
     // ("classic", ..) in `extra`: @spaces off.
     let spaces = if extra.iter().any(|e| e.0 == "classic") { "" } else { "on" };
     rows.push(format!("\x1fclient\x1f{CLIENT}\x1f{here}\x1f{session}\x1f{spaces}\x1f{scope}\x1f"));
-    let mut snap = Snapshot::parse(&rows.join("\n"));
+    let mut snap = Snapshot::parse_at(&rows.join("\n"), NOW);
     for (id, k, v) in extra.iter().filter(|e| e.0 != "classic") {
         for w in snap.windows.iter_mut().filter(|w| w.id == *id) {
             match *k {
                 "stash_sel" => w.stash_sel = *v == "1",
-                "state" => w.state = v.to_string(),
+                "state" => {}
                 _ => panic!("{k}"),
             }
+        }
+        if *k == "state" {
+            crate::status::restate(&mut snap.windows, id, v, NOW);
         }
     }
     let c = Collator::new("en_US.UTF-8");
@@ -1571,8 +1579,9 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     let c = find(&f, "▌  g  Kua Yu focus");
     assert_eq!(cap_of(&f.rows[c]), block(" g ", "crust", green));
     assert!(t[c + 1].starts_with(" ▌     Which deck"), "{t:#?}");
-    // Done (not the client's, not asking): quiet.
-    let i = find(&f, "▎  h  Commodities Job");
+    // A finish already seen (idle, not the client's, not asking): quiet,
+    // an idle row (no "recently done" card any more).
+    let i = find(&f, "   h  Commodities Job");
     assert_eq!(cap_of(&f.rows[i]), block(" h ", green, over(green, CAP_TINT, Ink::Pal("tile_lo"))));
     // Another space's (no colour of its own): peach, the status line's.
     let b = find(&f, "Application link");
@@ -1696,7 +1705,7 @@ fn session_limit_bar(limit: &str) -> Bar {
         st[i] = v;
     }
     let client = [vec!["", crate::tmux::CLIENT_TAG, CLIENT, "@2", "main", "on", "", "", "4242"], st].concat().join("\x1f");
-    Bar::build(&Snapshot::parse(&[row("main", 1, "@2", &[]), client].join("\n")), Some(CLIENT))
+    Bar::build(&Snapshot::parse_at(&[row("main", 1, "@2", &[]), client].join("\n"), NOW), Some(CLIENT))
 }
 
 /// A weekly-only account (`@codex_session_limit` 0) has no session window:
@@ -2167,7 +2176,7 @@ fn scoped(agents: Vec<A>, here: &str, session: &str, spaces: &str, scope: &str, 
     rows.push(row("stash", 1, "@901", &[("summary", "x"), ("stash_label", "Parked one"), ("stash_ts", "5")]));
     rows.push(format!("\x1fclient\x1f{CLIENT}\x1f{here}\x1f{session}\x1f{spaces}\x1f{scope}\x1f{hidden}"));
     let c = Collator::new("en_US.UTF-8");
-    let snap = Snapshot::parse(&rows.join("\n"));
+    let snap = Snapshot::parse_at(&rows.join("\n"), NOW);
     let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
     let mut v = ViewModel::build(&snap, args);
     v.apply_scope(&snap);

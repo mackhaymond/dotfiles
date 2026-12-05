@@ -15,14 +15,16 @@
 #                                            CALLER picked (CuaNotch's ⌥S); exit
 #                                            code says what happened (below)
 #   agent-jump.sh list                       the needs-you queue, in order
+#                                            (exit 1, nothing printed: agent-status
+#                                            is missing or failed)
 #
 # LIST FORMAT v1: win_id<TAB>session<TAB>index<TAB>state<TAB>since_epoch<TAB>label (columns only ever appended)
-#   one row per window, best first; since_epoch is 9999999999 when unstamped;
-#   label is @agent_summary, else the window name, with tabs turned to spaces.
-#   A delegated child (@agent_child) never has a row of its own: one that
-#   asks (needs-input or failed) is its ROOT parent's row, with the child's
-#   id/session/index/state/stamp (the jump lands on the child's pane) and the
-#   root's label; a finished child has no row (see list_needs).
+#   one row per window, best first; state is failed, needs-input or done;
+#   since_epoch is 9999999999 when unstamped; label is @agent_summary, else
+#   the window name, with tabs turned to spaces. A delegated child that asks
+#   or failed is a row with its own id/session/index/state/stamp (the jump
+#   lands on the child's pane) and its ROOT's label; a finished child has no
+#   row: its parent finishes for it.
 #
 # JUMP EXIT CODES (only `jump` uses them; next/back/goto always exit 0
 # because tmux's run-shell turns a nonzero exit into a "returned N" view-mode
@@ -55,22 +57,18 @@
 #              records THE CHAIN exactly as `next` does, two jumps racing
 #              each other included.
 #
-# ORDER. failed (red) > needs-input (yellow) > done (green), then the oldest
-# @agent_since first, then session name and window index so equal stamps
-# (the watcher stamps at 1 s resolution) still sort the same way every time.
-# `done` while @agent_workflow is set is NOT in the queue: the tab renders
-# untinted because a fleet is still out (see tmux.conf.tmpl), so it doesn't
-# want you yet. Nor is a paused agent: `paused` is in no tier, and `done`
-# with @agent_paused set (the pause key's flag, before the tab hook writes
-# `paused`) is left out the same way (docs/agent-pause.md "The paused
-# state"; agent-ui agrees). A window with no stamp sorts
-# last within its tier.
+# ORDER is agent-status's `returned` verdict (agent-state contract section 3),
+# not derived here: failed (tier 0) > needs-you, a seen question included (1)
+# > done with no parent (2), then the oldest @agent_since, then session name
+# and window index. What is still working (a fleet out, a blocked Stop) or
+# paused (a done tab with the pause key's flag) is in no tier.
 #
 # NEVER INTO: agents (pty-MCP shells), tasks (CuaNotch's broker), stash (the
 # parked-tab holding session — switching there would land you inside the
-# park), scratch, btop-popup (toggle-btop-popup.sh's session). `list` drops
-# them; go_to refuses them too, because `back`'s origin (or a goto target) can
-# be parked AFTER the chain was recorded.
+# park), scratch, btop-popup (toggle-btop-popup.sh's session). `returned`
+# drops them (agent-status keeps EXCLUDE byte for byte); go_to refuses them
+# too, because `back`'s origin (or a goto target) can be parked AFTER the
+# chain was recorded.
 #
 # SELECT FIRST, THEN SWITCH. The tint is discharged by after-select-window[0]
 # → `agent-tab-indicator.sh clear-current`, and a bare `switch-client` fires
@@ -132,24 +130,16 @@ set -uo pipefail
 # a tmux client whose locale is not UTF-8 rewrites control bytes in format
 # output as `_` (the US separator included), so `list` would print nothing,
 # read as "nothing needs you", and the client lookup would never match
-# (`jump` → 5). agent-ui's Tmux::command passes -u for the same reason;
-# exporting the locale also covers the awk/sort below.
-# Only LC_CTYPE changes: the sort keeps the caller's collation, which is the
-# order agent-ui's sidebar and menu show the queue in (its Collator reads
-# LC_ALL, then LC_COLLATE, then LANG). A non-UTF-8 LC_ALL has to go (it
-# would override LC_CTYPE), so its value stays on as LC_COLLATE and
-# LC_NUMERIC, as agent-ui's utf8_ctype_env does; dropping it bare let LANG
-# pick the collation instead (LC_ALL=C with LANG=en_US.UTF-8 sorted "Ω"
-# before "main", where the sidebar sorts it after).
+# (`jump` → 5). agent-ui's Tmux::command passes -u for the same reason.
+# A non-UTF-8 LC_ALL has to go (it would override LC_CTYPE).
 case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
     *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ;;
-    *)
-        [ -n "${LC_ALL:-}" ] && export LC_COLLATE="$LC_ALL" LC_NUMERIC="$LC_ALL"
-        unset LC_ALL; export LC_CTYPE=en_US.UTF-8 ;;
+    *) unset LC_ALL; export LC_CTYPE=en_US.UTF-8 ;;
 esac
 
 US=$'\x1f'
 EXCLUDE=" agents tasks stash scratch btop-popup "
+AS="${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}"
 
 mode="${1:-}"
 tty="${2:-}"
@@ -207,58 +197,29 @@ say() {
     fi
 }
 
-# DELEGATED CHILDREN (docs/agent-tab-indicator.md §8, "External subagents"): a
-# window with @agent_child set (an agent-spawn child, its parent live) is never
-# a row of its own kind: no own card, no own ⌥S entry (Mack, 2026-11-23: its
-# ask goes through the parent, like a native subagent's). That row is the
-# PARENT's card, titled by the root, landing on the child's pane where the
-# prompt is. EVERY such child that is asking (needs-input or
-# failed, its own state as it is now) is one row: the CHILD's window id,
-# session, index, state and stamp (the jump lands where the prompt is), and
-# its ROOT's label: @agent_child names the immediate parent, walked up while
-# that parent is itself a child (a loop back to the child or a chain past 32
-# hops, like no row for the root, falls back to the child's own label). A finished child (done) has no row: its parent
-# finishes for it. Same columns, same order rules; a linked child keeps its
-# first sorted row like any window. (@agent_kids_ask, the parent's single
-# most urgent pointer, is the tab colour's and CuaNotch's, not this list's.)
+# The queue is agent-status's `returned` (see ORDER): TSV `tier since session
+# window_index window_id show loud root_id label`, already sorted, EXCLUDE
+# sessions dropped, a linked window once. Printed in LIST FORMAT v1 with the
+# state words callers know (needs-you -> needs-input). A delegated child's row
+# (root_id is another window: docs/agent-tab-indicator.md §8, its ask goes
+# through the parent's card) takes its ROOT's label, from one list-windows
+# made only when there is such a row. Status 1, nothing printed: agent-status
+# is missing or failed (never a guessed queue).
 list_needs() {
-    tmux list-windows -a -F "#{window_id}${US}#{session_name}${US}#{window_index}${US}#{@agent_state}${US}#{@agent_workflow}${US}#{@agent_since}${US}#{@agent_paused}${US}#{@agent_child}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null |
-    awk -F "$US" -v ex="$EXCLUDE" '
-        function stamp(s,   a) {
-            split(s, a, " ")
-            return (a[1] ~ /^[0-9]+$/) ? a[1] : 9999999999
-        }
-        function row(p, t, sess, idx, id, st, label) {
-            gsub(/\t/, " ", label)
-            printf "%d\t%s\t%s\t%09d\t%s\t%s\t%s\t%s\t%s\t%s\n", p, t, sess, idx, id, sess, idx, st, t, label
-        }
-        !($1 in label) { label[$1] = $9; up[$1] = $8 }   # every window, for its children
-        index(ex, " " $2 " ") { next }
+    local rows labels=""
+    rows=$("$AS" returned 2>/dev/null) || return 1
+    [ -n "$rows" ] || return 0
+    if awk -F '\t' '$8 != "" && $8 != $5 { f = 1 } END { exit !f }' <<<"$rows"; then
+        labels=$(tmux list-windows -a -F "#{window_id}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
+    fi
+    awk -F '\t' -v OFS='\t' -v us="$US" '
+        FILENAME == ARGV[1] { i = index($0, us); if (i && !(substr($0, 1, i - 1) in lab)) lab[substr($0, 1, i - 1)] = substr($0, i + 1); next }
         {
-            if ($4 == "failed") p = 0
-            else if ($4 == "needs-input") p = 1
-            else if ($4 == "done" && $5 == "" && $7 == "" && $8 == "") p = 2
-            else next
-            if ($8 == "") { row(p, stamp($6), $2, $3, $1, $4, $9); next }
-            # An asking child: labelled once every row is read.
-            k++; K_p[k] = p; K_t[k] = stamp($6); K_sess[k] = $2; K_idx[k] = $3
-            K_id[k] = $1; K_st[k] = $4; K_par[k] = $8; K_own[k] = $9
-        }
-        END {
-            for (i = 1; i <= k; i++) {
-                r = K_par[i]; hops = 0
-                while ((r in up) && up[r] != "" && up[r] != K_id[i] && hops < 32) { r = up[r]; hops++ }
-                loop = hops >= 32 || ((r in up) && up[r] == K_id[i])
-                row(K_p[i], K_t[i], K_sess[i], K_idx[i], K_id[i], K_st[i],
-                    (!loop && (r in label)) ? label[r] : K_own[i])
-            }
-        }' |
-    sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3 -k4,4 |
-    # `list-windows -a` prints a linked window once per session it is linked
-    # into; keep its first (sorted) row so it is queued and counted once.
-    # Excluded sessions were dropped above, so that row is never one of them.
-    awk -F '\t' '!seen[$5]++' |
-    cut -f5-
+            label = $9
+            if ($8 != "" && $8 != $5 && ($8 in lab)) label = lab[$8]
+            gsub(/\t/, " ", label)
+            print $5, $3, $4, ($6 == "needs-you" ? "needs-input" : $6), ($2 ~ /^[0-9]+$/ ? $2 : 9999999999), label
+        }' <(printf '%s\n' "$labels") - <<<"$rows"
 }
 
 # Sets cur_sess / cur_win for $tty, and tty_ok (1 attached, else 0). Fails if
@@ -351,12 +312,13 @@ step() {
 
 case "$mode" in
     list)
-        list_needs
+        list_needs || { echo "agent-jump: agent-status unavailable ($AS)" >&2; exit 1; }
         ;;
 
     next)
         client_info || { say -k warn "agent-jump: client $tty is not attached"; exit 0; }
-        queue=$(list_needs | awk -F '\t' -v c="$cur_win" '$1 != c')
+        queue=$(list_needs) || { say -k warn "agent-jump: agent-status unavailable"; exit 0; }
+        queue=$(awk -F '\t' -v c="$cur_win" '$1 != c' <<<"$queue")
         if [ -z "$queue" ]; then
             say "nothing needs you"
             exit 0

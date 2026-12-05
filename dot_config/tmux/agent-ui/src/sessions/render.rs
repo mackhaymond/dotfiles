@@ -325,7 +325,7 @@ mod tests {
         assert!(f[2].starts_with("├──"));
         assert!(f[3].starts_with("│  alpha      ● 2 needs you"), "{}", f[3]);
         assert!(f[4].starts_with("│  work       ● 1 needs you · 1 working"), "{}", f[4]);
-        assert!(f[5].contains("workshop   ● 2 working"), "{}", f[5]);
+        assert!(f[5].contains("workshop   ● 1 working"), "{}", f[5]);
         assert!(f[7].starts_with("│  wiki") && !f[7].contains('●'), "{}", f[7]);
         // 23 rows between the rules: 7 list, 16 preview (70%).
         assert!(f[10].starts_with("├─ alpha ─"), "{}", f[10]);

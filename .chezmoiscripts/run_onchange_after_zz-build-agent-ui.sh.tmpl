@@ -8,7 +8,8 @@
 #
 # run_onchange: chezmoi re-runs this whenever the rendered text changes, i.e.
 # whenever the hash below does. It covers Cargo.toml, Cargo.lock and every file
-# under src/ (globbed at render time, so files added later count too), plus
+# under src/ (globbed at render time, so files added later count too), the same
+# three of ../agent-state (the status library agent-ui links), plus
 # where cargo is: a first apply on a machine without Rust records a run, and
 # installing Rust later changes this line, so the next apply builds.
 #
@@ -18,6 +19,13 @@
 {{- /* keys.tsv: `agent-ui keys` embeds it (include_str!) as its fallback catalog */ -}}
 {{- $files := list (joinPath $crate "Cargo.toml") (joinPath $crate "Cargo.lock") (joinPath .chezmoi.sourceDir "dot_config/tmux/keys.tsv") }}
 {{- range (glob (joinPath $crate "src/**")) }}
+{{-   if not (stat .).isDir }}{{ $files = append $files . }}{{ end }}
+{{- end }}
+{{- /* agent-state: the status library agent-ui links (Cargo.toml path dependency), so a change there rebuilds agent-ui */ -}}
+{{- $state := joinPath .chezmoi.sourceDir "dot_config/tmux/agent-state" }}
+{{- $files = append $files (joinPath $state "Cargo.toml") }}
+{{- $files = append $files (joinPath $state "Cargo.lock") }}
+{{- range (glob (joinPath $state "src/**")) }}
 {{-   if not (stat .).isDir }}{{ $files = append $files . }}{{ end }}
 {{- end }}
 {{- $sums := "" }}

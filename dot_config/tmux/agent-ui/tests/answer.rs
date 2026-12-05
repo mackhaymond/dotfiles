@@ -27,12 +27,13 @@ struct Server {
 impl Server {
     /// `tag`: one server per test (they run in parallel).
     fn start(tag: &str) -> Server {
+        isolate_status();
         let name = format!("agentui-answer-{tag}-{}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home/.config/tmux/scripts")).unwrap();
         let fake = "#!/bin/bash\nclear; cat \"$1\"\nstty -echo -icanon min 1\n\
-                    k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$k\" > \"$2\"\nexec sleep 600\n";
+                    k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$k\" > \"$2\"\nclear\nexec sleep 600\n";
         let notify = format!("#!/bin/bash\nprintf '%s\\n' \"$*\" >> {}\n", dir.join("notify.log").display());
         let watcher = format!("#!/bin/bash\necho spawned >> {}\n", dir.join("watcher.log").display());
         for (f, body) in [("fake.sh", fake.to_string()), ("notify.sh", notify), ("home/.config/tmux/scripts/agent-tab-watcher.sh", watcher)] {
@@ -150,16 +151,18 @@ fn answers_only_a_dialog_on_screen() {
     assert_eq!(s.got("deny"), "1b"); // Escape
 
     // Both discharged as a look at the tab would: idle, @agent_pending
-    // stamped (the indicator's clear-current), so neither card stays.
+    // stamped (the indicator's clear-current). (The status library reads
+    // that as a focused, still-open gate, so the cards stay, quiet, until the
+    // turn resumes: the pane read below is what tells an answered one.)
     for w in [&allow, &deny] {
         assert_eq!(s.opt(w, "@agent_state"), "idle", "{w}");
         assert!(s.opt(w, "@agent_pending").parse::<i64>().is_ok_and(|t| t > 1_700_000_000), "{w}");
     }
-    // A second click on the old card (this fake still draws its dialog):
-    // the window is no longer waiting, nothing sent.
+    // A second click on the old card: the fake cleared its dialog on the
+    // key, as Claude does, so the pane read refuses it; nothing sent.
     let o = s.answer(&deny, "allow");
     assert_eq!(o.status.code(), Some(1), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("deny: no permission prompt pending"), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("deny: no permission prompt on screen"), "{o:?}");
 
     for (win, name, why) in [
         (&plain, "plain", "plain: no permission prompt on screen"),
@@ -347,4 +350,19 @@ fn a_detail_reading_like_the_socket_flag() {
     // After the subcommand, a stray `-L` is the subcommand's: usage.
     let o = s.answer_with("@1", "allow", &["-L", &s.name]);
     assert_eq!(o.status.code(), Some(2), "{o:?}");
+}
+
+/// The status library reads Claude's session files and the pause files
+/// besides the snapshot: point both at an empty dir for this whole test
+/// process (its children inherit it), so a private server's window ids
+/// never join Mack's real sessions or pause.
+fn isolate_status() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::temp_dir().join(format!("agentui-test-status-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("sessions"));
+        let _ = std::fs::create_dir_all(d.join("pause"));
+        std::env::set_var("AGENT_STATUS_CLAUDE_SESSIONS", d.join("sessions"));
+        std::env::set_var("AGENT_PAUSE_STATE_DIR", d.join("pause"));
+    });
 }

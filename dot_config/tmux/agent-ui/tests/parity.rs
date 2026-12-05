@@ -3,8 +3,11 @@
 //!
 //! - `agent-ui needs` == `agent-jump.sh list`, byte for byte, under en_US.UTF-8
 //!   and C, over a fixture that exercises every rule of the queue (tiers,
-//!   stamps, excluded sessions, linked windows, weightless names, plain
-//!   windows, summary/name fallback);
+//!   stamps, excluded sessions, linked windows, plain windows, summary/name
+//!   fallback, delegated children). Both are the status library's
+//!   `returned` verdict: agent-ui links it, the script prints `agent-status
+//!   returned` (`$AGENT_STATUS_BIN`, else ~/.local/bin/agent-status: point it
+//!   at a build of the working tree's agent-state to test that);
 //! - `dump --json` over the same server;
 //! - the action plumbing reaches THAT server (scripts get `TMUX=<socket>`,
 //!   run-shell runs there), peek captures, and close refuses to guess.
@@ -37,6 +40,7 @@ struct Server {
 
 impl Server {
     fn start(tag: &str) -> Server {
+        isolate_status();
         let s = Server { name: format!("agentui-test-{}-{tag}", std::process::id()), tmpdir: None };
         // The guard exists before the server does: a panic below still kills it.
         s.boot();
@@ -45,6 +49,7 @@ impl Server {
 
     /// A server on `<private TMUX_TMPDIR>/tmux-<uid>/default`.
     fn start_default(tag: &str) -> Server {
+        isolate_status();
         let dir = PathBuf::from(format!("/private/tmp/agentui-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -176,7 +181,7 @@ fn run(mut c: Command) -> String {
     String::from_utf8(o.stdout).expect("utf-8 output")
 }
 
-/// The NEEDS_FIXTURE of tests/test_agent_roster.py, on a real server.
+/// The old NEEDS_FIXTURE of tests/test_agent_roster.py, on a real server.
 fn needs_fixture(s: &Server) {
     s.agent("main", 1, "done", Some("300 done"), "", "proj/One");
     s.agent("main", 2, "needs-input", Some("200 needs-input"), "", "");
@@ -216,12 +221,12 @@ fn needs_fixture(s: &Server) {
     s.tmux(&["link-window", "-d", "-s", &w51, "-t", "=yy:51"]);
 }
 
-/// Delegated children (agent-jump.sh `list_needs`): a child (`@agent_child`
-/// set) is listed only while its OWN state asks (failed or needs-input),
-/// under its own id, session, index and stamp with its PARENT's label (the
-/// named window's, even from an excluded session; its own when that window
-/// is gone); every asking child, whatever `@agent_kids_ask` names; a parent
-/// asking itself keeps its own row; a child linked twice is one row.
+/// Delegated children: a child (`@agent_child` set) is returned only while
+/// its OWN show asks (failed or needs-you: a child's done is its parent's to
+/// report), under its own id, session, index and stamp, with its ROOT's label
+/// in `list` (the named window's, even from an excluded session; its own when
+/// that window is gone); a parent asking itself keeps its own row; a child
+/// linked twice is one row.
 fn kids_fixture(s: &Server) {
     let ask = |p: &str, c: &str, st: &str| s.opt(p, "@agent_kids_ask", &format!("{c}\t{st}\tperm Bash"));
     // An asking child, in another session than its parent; a second asking
@@ -296,20 +301,22 @@ fn needs_matches_agent_jump_list() {
         let mut env = Command::new(BIN);
         env.arg("needs").env("LC_ALL", loc).env("AGENT_UI_TMUX_SOCKET", &s.name).env_remove("TMUX");
         assert_eq!(run(env), theirs);
-        // The free-text windows are in the queue, labels cut where awk cuts them.
-        assert!(theirs.contains("\tmulti\n") && theirs.contains("\tus\n"), "{theirs}");
-        // The kids: every asking one under its own place with its parent's
+        // The free-text windows are in the queue, a label one line.
+        assert!(theirs.contains("\tmulti line summary\n"), "{theirs}");
+        // The kids: every asking one under its own place with its root's
         // label, both of the asking parent's rows, no done or running kid.
         for want in ["\tkidwork\t3\tneeds-input\t120\tKid parent\n", "\tkids\t8\tneeds-input\t170\tKid parent\n",
-            "\tkids\t5\tfailed\t140\tFailing parent\n", "\tkids\t7\tneeds-input\t160\tAsking parent\n",
-            "\tkids\t6\tneeds-input\t150\tAsking parent\n", "\tkids\t9\tneeds-input\t180\tHidden parent\n",
-            "\tkids\t11\tneeds-input\t200\tOrphan kid\n", "\tkids\t14\tneeds-input\t210\tRoot R\n",
-            "\tkids\t15\tneeds-input\t220\tLoop one\n", "\tkids\t17\tneeds-input\t230\tRing kid\n"] {
+            "\tkids\t5\tfailed\t140\tFailing parent\n", "\tkids\t6\tneeds-input\t150\tAsking parent\n",
+            "\tkids\t7\tneeds-input\t160\tAsking parent\n",
+            "\tkids\t9\tneeds-input\t180\tHidden parent\n", "\tkids\t11\tneeds-input\t200\tOrphan kid\n",
+            "\tkids\t14\tneeds-input\t210\tRoot R\n"] {
             assert!(theirs.contains(want), "{want:?} not in\n{theirs}");
         }
-        for gone in ["Kid one", "Kid two", "Kid four", "Kid five", "Kid six", "Kid seven"] {
+        for gone in ["\tkids\t3\t", "\tkids\t10\t"] {
             assert!(!theirs.contains(gone), "{gone:?} in\n{theirs}");
         }
+        // A stamp is the library's parse of @agent_since (its first word).
+        assert!(theirs.contains("\tmain\t8\tneeds-input\t150\t") && theirs.contains("\tmain\t7\tneeds-input\t150\t"), "{theirs}");
     }
     let _ = std::fs::remove_dir_all(nl_dir);
 }
@@ -459,6 +466,7 @@ fn actions_reach_the_test_server_only() {
     let peek = s.window("main", 2, "peek", "printf 'hello\\n\\033[31mworld\\033[0m\\n'; sleep 600");
     let split = s.window("main", 3, "split", LIFE);
     s.tmux(&["split-window", "-d", "-t", &split, LIFE]);
+    let quiet = s.agent("main", 4, "idle", Some("90 idle"), "", "proj/Quiet");
     let parked = s.agent("stash", 1, "idle", None, "", "");
 
     let tmp = std::env::temp_dir().join(format!("agentui-actions-{}", std::process::id()));
@@ -497,9 +505,12 @@ fn actions_reach_the_test_server_only() {
     let mut dead = Command::new("true").spawn().unwrap();
     let dead_pid = dead.id();
     let _ = dead.wait();
-    actions.snooze(&snap, "/dev/ttys999", &a1, "main", Some(dead_pid)).unwrap();
+    // (An asking agent is refused up front, as stash.sh's gate would:
+    // the library's `safe_to_close`.)
+    assert_eq!(actions.snooze(&snap, "/dev/ttys999", &a1, "main", Some(dead_pid)).unwrap_err(), "proj/Asks: needs you, can't snooze");
+    actions.snooze(&snap, "/dev/ttys999", &quiet, "main", Some(dead_pid)).unwrap();
     let log = wait_for(&out, "snooze.sh menu /dev/ttys999 w:");
-    assert!(log.contains(&format!("snooze.sh menu /dev/ttys999 w:{a1}")), "{log}");
+    assert!(log.contains(&format!("snooze.sh menu /dev/ttys999 w:{quiet}")), "{log}");
     actions.snooze(&snap, "/dev/ttys999", "entry:1790000100-12", "stash", None).unwrap();
     let log = wait_for(&out, "snooze.sh menu /dev/ttys999 p:");
     assert!(log.contains("snooze.sh menu /dev/ttys999 p:1790000100-12"), "{log}");
@@ -519,4 +530,19 @@ fn actions_reach_the_test_server_only() {
     assert_eq!(plain.iter().rev().take(2).rev().cloned().collect::<Vec<_>>(), ["hello", "world"], "{plain:?}");
     assert!(lines.last().unwrap().spans.iter().any(|(st, _)| st.fg.is_some()));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The status library reads Claude's session files and the pause files
+/// besides the snapshot: point both at an empty dir for this whole test
+/// process (its children inherit it), so a private server's window ids
+/// never join Mack's real sessions or pause.
+fn isolate_status() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::temp_dir().join(format!("agentui-test-status-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("sessions"));
+        let _ = std::fs::create_dir_all(d.join("pause"));
+        std::env::set_var("AGENT_STATUS_CLAUDE_SESSIONS", d.join("sessions"));
+        std::env::set_var("AGENT_PAUSE_STATE_DIR", d.join("pause"));
+    });
 }

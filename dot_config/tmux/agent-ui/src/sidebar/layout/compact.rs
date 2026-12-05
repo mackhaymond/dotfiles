@@ -114,7 +114,7 @@
 
 use super::{
     block, bold, cat_hue, cat_word, chip_colour, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
-    blink_on, pause_bg, pause_hue, pct_short, recent_done, sel_row, seg, short_title, space_colour, space_ink, space_list,
+    blink_on, pause_bg, pause_hue, pct_short, sel_row, seg, short_title, space_colour, space_ink, space_list,
     space_num, space_target, split_idle_by, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
     BACK_HUE, TERM_BG, TOAST_BG,
@@ -1123,7 +1123,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     // (An idle agent with a fresh finished turn stays out of the fold, as
     // in a space's own split, [`split_idle`]: the same rule for the pins;
     // so does one back from a snooze, [`marked`].)
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now) && !marked(a);
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED first (its idle ones folded like a space's).
@@ -1246,7 +1246,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let shells: Vec<&Agent> = cards_of(&bs, BandKind::Shells).into_iter().map(|c| c.agent).collect();
     let dcards: Vec<BandCard> = cards_of(&bs, BandKind::Desk).into_iter().copied().collect();
     let ink = |a: &Agent| space_ink(view, a);
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !a.answered && !recent_done(a, k.now) && !marked(a);
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED, as in the by-space body.

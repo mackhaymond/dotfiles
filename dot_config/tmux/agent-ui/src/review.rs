@@ -10,9 +10,10 @@
 //!
 //! - **Candidates** ([`is_candidate`]): an agent window (`@agent_state`
 //!   set) in a space (not `@space_hidden`, not a hidden or the stash
-//!   session, not a space's home), its state idle, done, failed or
-//!   needs-input (never running, paused or unknown; no workflow / cua work
-//!   out), idle for at least [`MIN_IDLE`] by its `@agent_since` epoch, not
+//!   session, not a space's home), the status library's `show` idle, done
+//!   or failed with its `safe_to_close` verdict holding (never working,
+//!   asking, paused, rate-limited or just started; derived live, session
+//!   files included), idle for at least [`MIN_IDLE`] by its `@agent_since` epoch, not
 //!   pinned (`@agent_pinned`), not a delegated child (an external subagent; its parent's card
 //!   owns it), and not KEPT: `@review_kept` holds the `@agent_since` epoch
 //!   it was kept at, so it comes back only once the agent has changed state
@@ -24,7 +25,8 @@
 //!   space.sh close).
 //! - **Actions** run as the menu's do, on the server (`run-shell -b`), each
 //!   re-checked against a fresh snapshot first ([`recheck_in`]: gone, moved,
-//!   working again, worked since the card, pinned now: refused, the reason
+//!   working again or not safe to close, worked since the card, pinned
+//!   now: refused, the reason
 //!   over the key bar). A close / park / snooze is recorded only once its
 //!   window has left its session ([`settle`], polled up to [`SETTLE`]);
 //!   still there means its script refused (its toast says why): nothing is
@@ -55,7 +57,7 @@
 pub mod view;
 
 use self::view::{render, Cand, Outcome, Req, Review, SpaceInfo, LEFT, RIGHT};
-use crate::actions::{park_refusal, park_refused_busy, sh_quote, Actions, PANE_GONE, TAB_MOVED};
+use crate::actions::{park_refusal, sh_quote, Actions, PANE_GONE, TAB_MOVED};
 use crate::menu::keys::{Key, KeyReader, ESC_WAIT};
 use crate::model::{Harness, HIDDEN};
 use crate::proc;
@@ -140,7 +142,7 @@ pub fn query() -> Vec<String> {
 }
 
 /// What the popup reads, from [`query`]'s output.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
     pub snap: Snapshot,
     /// Window id → `@review_kept` (set ones only).
@@ -149,8 +151,17 @@ pub struct State {
     pub sids: HashMap<String, String>,
 }
 
+/// [`query`]'s output as the popup reads it: the windows derived LIVE
+/// ([`Snapshot::parse_live`]: the Claude session files and the pause files
+/// too, as the sidebar's refresh), so a tab whose session file says busy is
+/// never a candidate, nor closed.
 pub fn parse_state(text: &str) -> State {
-    let mut st = State { snap: Snapshot::parse(text), ..State::default() };
+    state_of(Snapshot::parse_live(text), text)
+}
+
+/// [`parse_state`] over an already derived `snap` of `text`.
+fn state_of(snap: Snapshot, text: &str) -> State {
+    let mut st = State { snap, ..State::default() };
     for line in text.lines() {
         let f: Vec<&str> = line.split(US).collect();
         match f.as_slice() {
@@ -166,23 +177,25 @@ pub fn parse_state(text: &str) -> State {
     st
 }
 
-/// A quiet state this review offers: idle, done, failed, needs-*.
-fn quiet(state: &str) -> bool {
-    matches!(state, "idle" | "done" | "failed") || state.starts_with("needs-")
+/// A quiet state this review offers: the library's `show` idle, done or
+/// failed, and its `safe_to_close` verdict holds (not working, no ask up,
+/// not paused or rate-limited, not just started; an agent whose process is
+/// gone is safe), what [`recheck_in`] and so the close and park paths gate
+/// on too.
+fn quiet(w: &Window) -> bool {
+    use agent_state::verdict::ShowValue as S;
+    matches!(w.show(), S::Idle | S::Done | S::Failed) && w.rec.v.safe_to_close.value
 }
 
 /// The candidate rule (module docs), at `now` (epoch seconds).
 pub fn is_candidate(w: &Window, kept: &HashMap<String, String>, now: i64, min_idle: i64) -> bool {
     let Some(since) = w.since_t else { return false };
-    !w.state.is_empty()
-        && quiet(&w.state)
+    quiet(w)
         && !w.space_hidden
         && !HIDDEN.contains(&w.session.as_str())
         && w.session != HOLD
         && !w.is_pending()
         && !w.home
-        && w.workflow.is_empty()
-        && w.cua.is_empty()
         && w.pinned.is_none()
         && w.child.is_empty()
         && now - since >= min_idle
@@ -365,16 +378,24 @@ pub fn left_session(st: &State, id: &str, session: &str) -> bool {
 }
 
 /// The card's window `c` (as the review listed it) as `st` has it now, or
-/// the message's reason: gone; moved to another session; working again;
-/// worked since the card was made (its `@agent_since` changed); pinned now.
+/// the message's reason: gone; moved to another session; working again
+/// (the `working` verdict) or otherwise not safe to close (`safe_to_close`:
+/// the close and park paths' gate); worked since the card was made (its `@agent_since` changed); pinned now.
 pub fn recheck_in<'a>(st: &'a State, c: &Window) -> Result<&'a Window, String> {
     if st.snap.rows(&c.id).next().is_none() {
         return Err(PANE_GONE.into());
     }
     let w = st.snap.row_in(&c.id, &c.session).ok_or_else(|| format!("{TAB_MOVED} · left alone"))?;
     let l = text::sanitize(&w.label);
-    if park_refused_busy(w) {
-        return Err(format!("{l} is working again · left alone"));
+    // The library's verdicts gate every action (close, family close, park):
+    // `working` or not `safe_to_close` (an ask up, paused, rate-limited...).
+    // (The words only: an ask holds its turn open, so it says why.)
+    if w.working() || (!w.state.is_empty() && !w.rec.v.safe_to_close.value) {
+        return Err(if w.working() && w.rec.ask.is_none() {
+            format!("{l} is working again · left alone")
+        } else {
+            format!("{l}: {} · left alone", text::sanitize(&w.rec.v.safe_to_close.why))
+        });
     }
     if w.since_t != c.since_t {
         return Err(format!("{l} worked since this card · left alone"));
@@ -846,7 +867,8 @@ mod tests {
     }
 
     /// The candidate rule: quiet states, the threshold, pinned, kept,
-    /// running / paused / busy / home / hidden / stash / child excluded.
+    /// running / asking / paused / busy / home / hidden / stash / child
+    /// excluded.
     #[test]
     fn the_candidate_filter() {
         let ix = [("space_index", "2")];
@@ -874,7 +896,10 @@ mod tests {
         kept.insert("@10".to_string(), (NOW - 9 * H).to_string());
         kept.insert("@11".to_string(), (NOW - 20 * H).to_string());
         let got = candidates(&s, &kept, NOW, MIN_IDLE);
-        assert_eq!(ids(&got), ["@1", "@2", "@3", "@4", "@11", "@8"]);
+        // (@18's unknown state reads idle, the library's rule: offered.
+        // @4's ask is up: not safe to close (the library's `safe_to_close`),
+        // so never offered for a close.)
+        assert_eq!(ids(&got), ["@1", "@2", "@3", "@11", "@18", "@8"]);
         // The threshold is a parameter.
         assert_eq!(candidates(&s, &kept, NOW, 10 * H).len(), 0);
         assert!(ids(&candidates(&s, &kept, NOW, 0)).contains(&"@7".to_string()));
@@ -940,7 +965,7 @@ mod tests {
             "S\x1f$5\x1fa\u{E01F}b".to_string(),
         ]
         .join("\n");
-        let st = parse_state(&text);
+        let st = state_of(Snapshot::parse(&text), &text);
         assert_eq!(st.snap.windows.len(), 1);
         assert_eq!(st.kept.get("@2").map(String::as_str), Some("1799967600"));
         assert!(!st.kept.contains_key("@3"));
@@ -964,8 +989,9 @@ mod tests {
         assert_eq!(arrows(b"a\x1b[Db\x1bOC\x1b[A"), format!("a{LEFT}b{RIGHT}\x1b[A").into_bytes());
     }
 
-    /// An action re-checks the card's window: gone, moved, working, worked
-    /// since the card (its since changed), pinned now → refused.
+    /// An action re-checks the card's window: gone, moved, working, not safe
+    /// to close (paused), worked since the card (its since changed), pinned
+    /// now → refused.
     #[test]
     fn recheck_since_pinned_busy() {
         let card = Snapshot::parse(&agent("notes", 2, "@2", 9 * H, "idle", &[])).windows.remove(0);
@@ -975,6 +1001,12 @@ mod tests {
         assert!(recheck_in(&st(&[agent("stash", 2, "@2", 9 * H, "idle", &[])]), &card).unwrap_err().starts_with(TAB_MOVED));
         assert_eq!(recheck_in(&st(&[agent("notes", 2, "@2", 9 * H, "running", &[])]), &card).unwrap_err(),
             "T is working again · left alone");
+        // Not safe to close (the library's `safe_to_close`, the gate on
+        // close and park): an ask up, paused.
+        assert_eq!(recheck_in(&st(&[agent("notes", 2, "@2", 9 * H, "needs-input", &[])]), &card).unwrap_err(),
+            "T: needs you · left alone");
+        assert_eq!(recheck_in(&st(&[agent("notes", 2, "@2", 9 * H, "idle", &[("paused", "1799990000")])]), &card).unwrap_err(),
+            "T: paused: prefix P resumes it · left alone");
         // It ran and went idle again during the review: a new since.
         assert_eq!(recheck_in(&st(&[agent("notes", 2, "@2", 60, "idle", &[])]), &card).unwrap_err(),
             "T worked since this card · left alone");

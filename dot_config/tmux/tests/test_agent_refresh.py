@@ -38,6 +38,7 @@ import unittest
 import uuid
 
 REAL_BG = Path.home() / ".local/bin/agent-bg-pending"
+AGENT_STATUS = Path(os.environ.get("AGENT_STATUS_BIN") or Path.home() / ".cache/agent-state/target/release/agent-status")
 SCRIPTS = Path(os.environ.get(
     "AGENT_TMUX_SCRIPTS",
     str(Path.home() / ".local/share/chezmoi/dot_config/tmux/scripts")))
@@ -262,8 +263,8 @@ def tearDownModule():
         shutil.rmtree(BUILD, ignore_errors=True)
 
 
-@unittest.skipUnless(TMUX and CC and shutil.which("jq") and (PLUGIN / "scripts/lib-detect.sh").exists(),
-                     "tmux, cc, jq and tmux-assistant-resurrect required")
+@unittest.skipUnless(TMUX and CC and shutil.which("jq") and (PLUGIN / "scripts/lib-detect.sh").exists()
+                     and AGENT_STATUS.exists(), "tmux, cc, jq, tmux-assistant-resurrect and agent-status required")
 class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(os.path.realpath(tempfile.mkdtemp(prefix="agent-refresh-")))
@@ -294,7 +295,12 @@ class Base(unittest.TestCase):
             "TMUX_ASSISTANT_RESURRECT_DIR": f"{h}/ard", "AGENT_REFRESH_ALLOW_SOCKET": self.sock,
             "AGENT_REFRESH_MCP_URLS": "", "AGENT_REFRESH_EXIT_TICKS": "40", "AGENT_REFRESH_BACK_TICKS": "40",
             "NOTIFY_SH": f"{h}/notify.sh", "AGENT_BG_PENDING": f"{h}/bg-pending", "AGENT_STATE_NOTICE": "",
-            "AGENT_REFRESH_PMSET": f"{h}/pmset", "SAVE_SOON_SH": f"{h}/save-soon.sh", "AGENT_FOCUS_NOTICE": "", "LANG": "en_US.UTF-8", "BASH_SILENCE_DEPRECATION_WARNING": "1", "PS1": "$ ",
+            "AGENT_REFRESH_PMSET": f"{h}/pmset", "SAVE_SOON_SH": f"{h}/save-soon.sh", "AGENT_FOCUS_NOTICE": "",
+            # agent-status: the window verdicts, from this server (ambient:
+            # TMUX_TMPDIR's default socket) and this HOME's session and pause
+            # files; it writes nothing for `check`/`batch`.
+            "AGENT_STATUS_BIN": str(AGENT_STATUS), "AGENT_STATUS_CLAUDE_SESSIONS": f"{h}/.claude/sessions",
+            "AGENT_STATUS_DIR": f"{h}/state/agent-status", "AGENT_STATUS_NOTICE": "", "LANG": "en_US.UTF-8", "BASH_SILENCE_DEPRECATION_WARNING": "1", "PS1": "$ ",
         })
         for k in ("LC_ALL", "LC_CTYPE", "AGENT_PAUSE_STATE_DIR", "XDG_RUNTIME_DIR", "STASH_SH", "CLOSED_TABS_SH"):
             self.env.pop(k, None)
@@ -565,25 +571,53 @@ class Refusals(Base):
     """Every candidate rule, through `once <win> --dry-run`."""
 
     def test_window_rules(self):
+        """The state rules are agent-status's: `show` must be idle ("state
+        <show>" otherwise) and safe_to_close --deep must hold. None = taken."""
         win, _ = self.agent()
         self.taken(win)
+        now = int(time.time())
         for o, v, why in (
-                ("@agent_state", "done", "state done"), ("@agent_state", "needs-input", "state needs-input"),
-                ("@agent_state", "failed", "state failed"), ("@agent_state", "running", "state running"),
+                ("@agent_state", "done", "state done"), ("@agent_state", "needs-input", "state needs-you"),
+                ("@agent_state", "failed", "state failed"), ("@agent_state", "running", "state working"),
                 ("@agent_state", "paused", "state paused"), ("@agent_kind", "codex", "not Claude Code"),
-                ("@space_home", "1", "a home tab"), ("@agent_workflow", "1", "workflow"), ("@agent_cua", "1", "cua"),
-                ("@agent_limit", "1 x 2", "rate-limited"), ("@agent_limit_lifted", "9", "rate-limited"),
-                ("@agent_paused", "1", "paused"), ("@agent_pending", "5", "pending-prompt"),
+                ("@space_home", "1", "a home tab"), ("@agent_workflow", "1", "state working"),
+                ("@agent_limit", "1 x 2", "state limited"), ("@agent_paused", "1", "state paused"),
+                ("@agent_pending", str(now), "state needs-you"),       # a gate open (seen or not)
                 ("@agent_child", "@9", "delegated-child"), ("@agent_parent", "@9", "delegated-child"),
-                ("@agent_kids", "1 0", "delegating"), ("@agent_kids_hold", "1", "delegating"),
+                ("@agent_kids", "1 0", "delegating"),
+                # agent-status's rules (contract 3.1): a cua tail on an ended
+                # turn drives nothing; a lifted limit, a pending stamp past its
+                # 600 s and a kids hold with no busy child hold nothing.
+                ("@agent_cua", "1", None), ("@agent_limit_lifted", "9", None), ("@agent_pending", "5", None),
+                ("@agent_kids_hold", "1", None),
                 ("@agent_since", "junk", "idle since when is unknown"),
-                ("@agent_since", f"{int(time.time()) - 9 * HOUR} done", "idle since when is unknown"),
-                ("@agent_since", f"{int(time.time()) - 2 * HOUR + 60} idle", "idle under 2h")):
+                ("@agent_since", "idle", "idle since when is unknown"),
+                ("@agent_since", f"{now - 9 * HOUR} done", "idle since when is unknown"),   # stamped idle only
+                ("@agent_since", f"{now - 2 * HOUR + 60} idle", "idle under 2h")):
             with self.subTest(f"{o}={v}"):
                 was = self.opt(win, o)
                 self.opt(win, o, v)
-                self.refused(win, why)
+                if why is None:
+                    self.taken(win)
+                else:
+                    self.refused(win, why)
                 self.opt(win, o, was)
+        # An unseen done put back by a quiet follow-up turn (the indicator's
+        # prior_restore): a restart would lose the unseen reply. Its stamp
+        # still says done (undated: refused first), and agent-status shows it
+        # done (contract show rule 6), so even an idle stamp is refused.
+        restored = {"@agent_state": "done", "@agent_since": f"{now - 9 * HOUR} done",
+                    "@agent_turn_start": str(now - 120), "@agent_turn_origin": "agent t2 -",
+                    "@agent_turn_end": f"{now - 60} t2 quiet"}
+        was = {o: self.opt(win, o) for o in restored}
+        for o, v in restored.items():
+            self.opt(win, o, v)
+        self.refused(win, "idle since when is unknown")
+        self.opt(win, "@agent_since", f"{now - 9 * HOUR} idle")
+        self.refused(win, "state done")
+        for o, v in was.items():
+            self.opt(win, o, v)
+        self.taken(win)
         self.opt(win, "@agent_since", f"{int(time.time()) - 60} idle")
         self.assertIn("--resume", self.verdict(win, "--force-idle"))   # skips that rule
         self.opt(win, "@agent_state", "done")
@@ -609,6 +643,26 @@ class Refusals(Base):
         self.t("kill-pane", "-t", pane)
         self.taken(win)
 
+    def test_agent_status_decides_and_fails_closed(self):
+        win, _ = self.agent()
+        log = self.home / "as.log"
+        wrap = self.home / "as-wrap"
+        self.exe(wrap, f'#!/bin/sh\necho "$*" >> "{log}"\nexec "{AGENT_STATUS}" "$@"\n')
+        self.taken(win, env={"AGENT_STATUS_BIN": str(wrap)})
+        self.assertIn("batch --deep", log.read_text())             # one call, the caffeinate look included
+        broken = self.home / "as-broken"
+        self.exe(broken, '#!/bin/sh\necho "agent-status: tmux unreachable: x" >&2\nexit 2\n')
+        for b in (broken, self.home / "nonexistent"):
+            with self.subTest(str(b)):
+                self.refused(win, "agent-status unavailable", env={"AGENT_STATUS_BIN": str(b)})
+        # A line code other than 0/1: 3 (a window it does not know) and 2 (a
+        # broken source) both refuse, with its reason.
+        for code in (3, 2):
+            with self.subTest(code=code):
+                odd = self.home / f"as-odd{code}"
+                self.exe(odd, f'#!/bin/sh\nprintf "{code}\\t\\tno such window: @1\\n{code}\\t\\tno such window: @1\\n"\n')
+                self.refused(win, "agent-status: no such window", env={"AGENT_STATUS_BIN": str(odd)})
+
     def test_on_screen(self):
         win, _ = self.agent()
         self.t("select-window", "-t", "main:0")
@@ -630,7 +684,8 @@ class Refusals(Base):
         win, sid = self.agent()
         rec = self.records()[sid]
         f = self.home / f".claude/sessions/{rec['pid']}.json"
-        for change, why in (({"status": "busy"}, "session status busy"), ({"status": "waiting"}, "session status waiting"),
+        # busy: agent-status's own-work rule (Claude busy after its turn) says it first.
+        for change, why in (({"status": "busy"}, "state working"), ({"status": "waiting"}, "session status waiting"),
                             ({"status": None}, "session status unknown"),
                             ({"version": "2.1.330-beta"}, "running version unreadable"),
                             ({"procStart": "Mon Jan  5 00:00:00 2026"}, "no registered Claude Code process"),
@@ -829,7 +884,7 @@ class Refusals(Base):
         n = self.home / "stash-calls"
         for second in ('echo "that agent is still working"; exit 3',
                        f'tmux set-option -w -t {win} @agent_state running; exit 0',
-                       f'tmux set-option -w -t {win} @agent_pending 1; exit 0'):
+                       f'tmux set-option -w -t {win} @agent_pending "$(date +%s)"; exit 0'):
             with self.subTest(second):
                 n.unlink(missing_ok=True)
                 self.exe(stub, '#!/usr/bin/env bash\nif [ "${1:-}" = check ]; then\n'

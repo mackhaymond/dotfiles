@@ -929,9 +929,12 @@ mod tests {
     fn strip_drops_whole_chips() {
         let mut snap = fixture();
         for w in snap.windows.iter_mut().filter(|w| w.id == "@6") {
-            (w.state, w.kind, w.detail_kind) = ("needs-input".into(), "claude".into(), "perm".into());
+            (w.kind, w.detail_kind) = ("claude".into(), "perm".into());
             (w.detail, w.since_t) = ("Bash ls".into(), Some(500));
         }
+        // (The prompt is up: the library's `dialog`, what allow / deny read.)
+        crate::status::set_raw(&mut snap.windows, "@6", &[("@agent_state", "needs-input"), ("@agent_kind", "claude"),
+            ("@agent_detail_kind", "perm"), ("@agent_detail", "Bash ls"), ("@agent_since", "500 needs-input")], crate::status::now());
         let words = ["allow", "deny", "pin", "park", "snooze", "close", "diff", "preview", "restart watcher", "go", "cancel"];
         for w in [80u16, 100, 120] {
             let mut m = Menu::new(data_of(&snap), Tab::All);

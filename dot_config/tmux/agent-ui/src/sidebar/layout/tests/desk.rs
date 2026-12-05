@@ -50,7 +50,7 @@ fn many(n: usize) -> Vec<String> {
         let (i, id) = (20 + k as u32, format!("@{}", 50 + k));
         let r = |p: u8, ago: i64| report(p, ago);
         let row = match k % 12 {
-            0 => desk(i, &id, "running", "scooter under $800", 300, &[("progress", &r(55, 30)), ("kids", "1 1")]),
+            0 => desk(i, &id, "running", "scooter under $800", 300, &[("progress", &r(55, 30))]),
             1 => desk(i, &id, "running", "no report yet", 400, &[]),
             2 => desk(i, &id, "idle", "in-unit laundry", 600, &[]),
             3 => desk(i, &id, "idle", "why is laptop slow", 3 * 3600, &[]),
@@ -196,6 +196,25 @@ fn main_no_longer_counts_its_desk() {
     // And the header says so: main's row is the same with or without them.
     let (f, g) = (layout(&v, 44, 80, &Opts::default()), layout(&base, 44, 80, &Opts::default()));
     assert_eq!(texts(&f)[head(&f, "main")], texts(&g)[head(&g, "main")]);
+}
+
+/// A desk tab with a second copy linked into the scoped space counts there
+/// as in main: once, and not at all (DESK holds it): the scoped title's
+/// counts are the same with or without the link.
+#[test]
+fn a_linked_desk_tab_leaves_the_scoped_counts() {
+    let path = desk_dir("2026-12-05-t11");
+    let link = ag("tmux", 9, "@41", "idle", "in-unit laundry", 12 * 60, &[("path", &path), ("space_index", "2"), ("space_color", "#94e2d5")]);
+    let base = prepared(&built_of(three(), ("@11", "tmux"), "space", ""));
+    let mut rows = three();
+    rows.push(link);
+    let linked = built_of(rows, ("@11", "tmux"), "space", "");
+    // (Before the split the scoped space counts the linked copy.)
+    assert_eq!(linked.scope.counts.get(Cat::Idle), base.scope.counts.get(Cat::Idle) + 1);
+    let linked = prepared(&linked);
+    assert_eq!(linked.scope.session.as_deref(), Some("tmux"));
+    assert_eq!(linked.scope.counts, base.scope.counts);
+    assert_eq!(linked.counts, base.counts);
 }
 
 /// The inbox, Full 44x60: NEEDS YOU, PINNED, DESK, then INBOX/WORKING and

@@ -1,10 +1,9 @@
 //! The agent colour language: the THIRD (now fourth) surface of one palette.
 //!
-//! [`HEX`] must stay byte-identical to the `HEX` of the retired
-//! `scripts/agent-roster.py` (frozen in `table_is_the_pythons`), the
-//! `@catppuccin_window_*` formats in `tmux.conf.tmpl` and cua-notch
-//! `Sources/Constants.swift`; cua-notch `dev/check-invariants` section 65
-//! fails if they drift. Keep it as ONE literal table, one `("name", "#rrggbb")`
+//! [`HEX`] is the table: the `@catppuccin_window_*` formats in
+//! `tmux.conf.tmpl` and cua-notch `Sources/Constants.swift` use the same
+//! values (frozen in `table_is_frozen`); cua-notch `dev/check-invariants`
+//! section 65 fails if they drift. Keep it as ONE literal table, one `("name", "#rrggbb")`
 //! pair per entry, so that check can be pointed at this file with a regex.
 //!
 //! Colours are only ever named here; every other module refers to them by
@@ -12,7 +11,7 @@
 
 use ratatui::style::Color;
 
-/// name → `#rrggbb`. Same 18 entries, same values as agent-roster.py `HEX`.
+/// name → `#rrggbb`.
 /// `violet` (electric violet, #7f6bff) is the paused STATE's colour (⏸, the
 /// pause banner's settled phases): Mack wanted paused "more interesting"
 /// than the lavender it first wore (and CuaNotch's backup violet, #9d6bff's
@@ -143,9 +142,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_is_the_pythons() {
-        // A copy of agent-roster.py's HEX literal: changing one side without
-        // the other must fail here as well as in check-invariants.
+    fn table_is_frozen() {
+        // The values the tab formats and CuaNotch share: changing one here
+        // without the others must fail here as well as in check-invariants.
         let py = r##"{"red": "#f38ba8", "yellow": "#f9e2af", "green": "#a6e3a1", "pink": "#f5c2e7",
     "blue": "#89b4fa", "teal": "#94e2d5", "dimteal": "#659a91", "dimblue": "#5d7aaa",
     "peach": "#fab387", "text": "#cdd6f4", "sub": "#a6adc8", "overlay": "#6c7086",

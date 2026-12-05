@@ -80,7 +80,7 @@ pub(super) fn built_of(mut rows: Vec<String>, here: (&str, &str), scope: &str, o
     let mut client = vec![String::new(), "client".into(), CLIENT.into(), here.0.into(), here.1.into(), "on".into(), scope.into(), String::new(), String::new()];
     client.extend((0..crate::tmux::STATUS_FORMATS.len()).map(|i| if i == 40 { opt.to_string() } else { String::new() }));
     rows.push(client.join("\x1f"));
-    let snap = Snapshot::parse(&rows.join("\n"));
+    let snap = Snapshot::parse_at(&rows.join("\n"), NOW);
     let c = Collator::new("en_US.UTF-8");
     let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
     let mut v = ViewModel::build(&snap, args);
@@ -381,7 +381,7 @@ fn asking_only_never_vanishes() {
 fn absorb_counts_agents_not_kids() {
     let rows = vec![
         row("main", 0, "@1", &[("home", "1"), ("space_index", "1")]),
-        ag("main", 1, "@2", "running", "Parent", 300, &[("kids", "2 2")]),
+        ag("main", 1, "@2", "running", "Parent", 300, &[]),
         ag("main", 2, "@3", "running", "Kid one", 200, &[("child", "@2")]),
         ag("main", 3, "@4", "running", "Kid two", 200, &[("child", "@2")]),
         ag("main", 4, "@5", "needs-input", "Asker", 60, &[("detail_kind", "ask"), ("detail", "Q?")]),
@@ -501,7 +501,7 @@ fn the_spaces_view_is_the_default() {
     let old = |scope: &str| {
         let mut rows = inbox_rows();
         rows.push(format!("\x1fclient\x1f{CLIENT}\x1f@2\x1fmain\x1fon\x1f{scope}\x1f"));
-        let snap = Snapshot::parse(&rows.join("\n"));
+        let snap = Snapshot::parse_at(&rows.join("\n"), NOW);
         let c = Collator::new("en_US.UTF-8");
         let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
         let mut v = ViewModel::build(&snap, args);

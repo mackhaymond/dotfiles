@@ -333,18 +333,14 @@ pub fn is_home_pane(panes_text: &str, pane: &str) -> bool {
 pub const HOME_PARK: &str = "a space's home is never parked · prefix Q closes the space";
 pub const HOME_CLOSE: &str = "home is this space's main shell · prefix Q closes the space";
 
-/// stash.sh `agent_running`'s refusal, from the tab's own options: a state
-/// other than "", idle, done, needs-*, failed (`running`, or anything
-/// unknown), or `@agent_workflow` / `@agent_cua` set. stash.sh then lets a
-/// flagged window park anyway when no live agent is registered in it (a
-/// stale flag left by a dead watcher); that check reads session files, so
-/// it is not mirrored here: such a window is refused here, parkable by H.
-/// `paused` is quiet too (stopped by the pause key, not working): the state
-/// agent-ui folds `@agent_paused` + done / idle into, and the one the tab
-/// hook writes (stash.sh needs `paused` in its quiet list to match).
-pub fn park_refused_busy(w: &Window) -> bool {
-    let quiet = matches!(w.state.as_str(), "" | "idle" | "done" | "failed" | "paused") || w.state.starts_with("needs-");
-    !quiet || !w.workflow.is_empty() || !w.cua.is_empty()
+/// stash.sh's refusal up front: an agent tab may go only when the status
+/// library's `safe_to_close` verdict holds (what stash.sh's `gate_one`
+/// asks `agent-status` before a park: still working, needs you, paused or
+/// rate-limited, just started are refused). Some(the verdict's reason) when
+/// refused; a plain shell (no `@agent_state`) never is. stash.sh's `--deep`
+/// scan (caffeinate) and its unavailable-binary refusal are its own.
+pub fn park_refused_busy(w: &Window) -> Option<String> {
+    (!w.state.is_empty() && !w.rec.v.safe_to_close.value).then(|| crate::text::sanitize(&w.rec.v.safe_to_close.why))
 }
 
 /// stash.sh's refusal of a SPLIT tab with an agent in it (an agent tab is
@@ -438,7 +434,7 @@ impl Actions {
         let Some(w) = snap.rows(win).next() else {
             return Err(PANE_GONE.into());
         };
-        let Some(l) = w.limit.as_ref().filter(|_| crate::model::limited(w)) else {
+        let Some(l) = w.limit.as_ref().filter(|_| w.limited()) else {
             return Err("not rate-limited any more".into());
         };
         match l.stage(now) {
@@ -627,8 +623,12 @@ pub fn park_refusal(w: &Window, verb: &str) -> Result<(), String> {
     if w.home {
         return Err(HOME_PARK.into());
     }
-    if park_refused_busy(w) {
-        return Err(format!("{} is working, can't {verb}", w.label));
+    if let Some(why) = park_refused_busy(w) {
+        return Err(if w.in_flight() {
+            format!("{} is working, can't {verb}", w.label)
+        } else {
+            format!("{}: {why}, can't {verb}", w.label)
+        });
     }
     if park_refused_split(w) {
         return Err(SPLIT_AGENT_PARK.into());
@@ -1123,8 +1123,8 @@ mod tests {
         assert!(peek_from_capture("\n\n", 5).is_empty());
     }
 
-    /// Park refuses up front what stash.sh would refuse (a working agent,
-    /// stash.sh agent_running) and any hidden session (in every scope); the
+    /// Park refuses up front what stash.sh would refuse (its `safe_to_close`
+    /// gate) and any hidden session (in every scope); the
     /// server here does not exist, so an accepted park runs nothing.
     #[test]
     fn park_refuses_busy_and_hidden() {
@@ -1145,16 +1145,22 @@ mod tests {
             row("main", 13, "@13", &[("state", "running"), ("paused", "1792418628"), ("summary", "Stopping")]),
         ].join("\n"));
         let a = Actions::new(Tmux::with_socket(Some(crate::tmux::Socket::Name(format!("agentui-park-none-{}", std::process::id())))));
-        for (win, s, label) in [("@1", "main", "Busy"), ("@2", "main", "Gear"), ("@3", "main", "Eyes"), ("@4", "main", "Odd"),
-            ("@13", "main", "Stopping")] {
+        for (win, s, label) in [("@1", "main", "Busy"), ("@2", "main", "Gear"), ("@13", "main", "Stopping")] {
             assert_eq!(a.park(&snap, win, s), Err(format!("{label} is working, can't park")));
         }
         for (win, s, label) in [("@9", "scratch", "Scr"), ("@10", "mine", "Hid")] {
             assert_eq!(a.park(&snap, win, s), Err(format!("{label} isn't in a space, can't park")));
         }
-        // Paused is stopped, not working: parkable, as done + the flag was.
-        for (win, label) in [("@5", "Asks"), ("@6", "Quiet"), ("@7", "Broke"), ("@8", "Done"), ("@11", "Paused"), ("@12", "Flagged")] {
+        // stash.sh's gate (the library's `safe_to_close`): asking and paused
+        // agents are refused with the verdict's reason; quiet ones park.
+        // A drive's flag after its turn (contract 3.1) and an unknown
+        // state (the library reads it idle) are quiet now.
+        for (win, label) in [("@3", "Eyes"), ("@4", "Odd"), ("@6", "Quiet"), ("@7", "Broke"), ("@8", "Done")] {
             assert_eq!(a.park(&snap, win, "main"), Ok(format!("parking {label}…")));
+        }
+        assert_eq!(a.park(&snap, "@5", "main"), Err("Asks: needs you, can't park".to_string()));
+        for (win, label) in [("@11", "Paused"), ("@12", "Flagged")] {
+            assert_eq!(a.park(&snap, win, "main"), Err(format!("{label}: paused: prefix P resumes it, can't park")));
         }
         // A space's home (an idle agent in it): never parked.
         let home = Snapshot::parse(&row("main", 0, "@14", &[("state", "idle"), ("summary", "Home"), ("home", "1")]));
@@ -1290,8 +1296,9 @@ mod tests {
             row("main", 7, "@7", &[("state", "paused"), ("paused", "999000"), ("limit", &lim(999_950)), ("summary", "Grace")]),
         ].join("\n"));
         let a = Actions::new(Tmux::with_socket(Some(crate::tmux::Socket::Name(format!("agentui-limit-none-{}", std::process::id())))));
-        assert!(!park_refused_busy(snap.rows("@1").next().unwrap()));
-        assert_eq!(a.park(&snap, "@1", "main"), Ok("parking Held…".to_string()));
+        // Rate-limited: stash.sh's gate (`safe_to_close`) refuses it.
+        assert_eq!(park_refused_busy(snap.rows("@1").next().unwrap()).as_deref(), Some("rate-limited: auto-resume pending"));
+        assert_eq!(a.park(&snap, "@1", "main"), Err("Held: rate-limited: auto-resume pending, can't park".to_string()));
         let line = a.limit_resume_line("@2");
         assert!(line.ends_with("agent-pause.py' 'limit-resume' '@2'"), "{line}");
         assert_eq!(a.limit_resume(&snap, "@1", now), Err(format!("rate-limited until {}", crate::text::when(1_003_600, now))));

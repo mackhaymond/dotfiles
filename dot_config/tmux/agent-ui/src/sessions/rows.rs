@@ -128,7 +128,14 @@ pub fn build(snap: &Snapshot, client: Option<&str>, coll: &Collator) -> Sessions
                 all.len() - 1
             }
         };
-        let r = model::rank(w);
+        let r = model::Cat::rank(w.cat());
+        // A child (the library's validated parent link, `family.parent`) is
+        // folded into its parent, whose show counts its work: it counts only
+        // while it asks or failed (the script's decorate rule, which tests
+        // the raw @agent_child; the two part only on a stale or junk value).
+        if w.rec.family.parent.is_some() && r > 1 {
+            continue;
+        }
         if r != 9 {
             let ru = rows[pos].rollup.get_or_insert(Rollup { best: r, ..Rollup::default() });
             ru.best = ru.best.min(r);
@@ -303,7 +310,8 @@ pub(crate) mod tests {
         let work = get("work").unwrap();
         assert_eq!((work.color(), work.text().as_str()), ("red", "1 needs you · 1 working")); // idle not shown
         let shop = get("workshop").unwrap();
-        assert_eq!((shop.color(), shop.text().as_str()), ("pink", "2 working")); // a workflow alone is in flight
+        // A workflow flag alone (no @agent_state) is a shell: not counted.
+        assert_eq!((shop.color(), shop.text().as_str()), ("pink", "1 working"));
         // done while a workflow is out: not green, in flight.
         let beta = get("beta").unwrap();
         assert_eq!((beta.color(), beta.text().as_str()), ("pink", "1 working"));
@@ -370,7 +378,10 @@ pub(crate) mod tests {
         let func = &text[start..end];
         let snap = fixture();
         let us = '\x1f';
-        let fake: Vec<String> = snap.windows.iter().map(|w| format!("{}{us}{}{us}{}{us}{}", w.session, w.state, w.workflow, w.cua)).collect();
+        // (The script reads the @agent_show agent-status publishes: the
+        // library's show, empty for a shell.)
+        let show = |w: &crate::tmux::Window| if w.state.is_empty() { "" } else { w.rec.v.show.value.as_str() };
+        let fake: Vec<String> = snap.windows.iter().map(|w| format!("{}{us}{}{us}{}", w.session, show(w), w.raw.get("@agent_child"))).collect();
         let c = Collator::new("C");
         let s = build(&snap, None, &c);
         let list: Vec<&str> = s.rows.iter().map(|r| r.name.as_str()).collect();

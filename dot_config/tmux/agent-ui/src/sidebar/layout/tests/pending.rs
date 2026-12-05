@@ -39,7 +39,7 @@ fn pend_with(state: &str, extra: &[(&str, &str)], spaces: &str, scope: &str, str
         row("agents", 1, "@900", &[("state", "failed"), ("summary", "hidden")]),
         format!("\x1fclient\x1f{CLIENT}\x1f@2\x1fmain\x1f{spaces}\x1f{scope}\x1f"),
     ];
-    let snap = Snapshot::parse(&rows.join("\n"));
+    let snap = Snapshot::parse_at(&rows.join("\n"), NOW);
     let c = Collator::new("en_US.UTF-8");
     let args = BuildArgs { client: Some(CLIENT), now: NOW as f64, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
     let mut v = ViewModel::build(&snap, args);
