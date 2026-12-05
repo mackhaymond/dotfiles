@@ -621,6 +621,21 @@ class OnAServer(ServerBase):
         self.assertTrue((self.previews / f"{e['id']}.ansi").exists())
         self.stash_calls("publish-count")
 
+    def test_no_describe_is_a_close_like_any_other(self):
+        # route --undo closes a tab that is seconds old: the same entry, minus
+        # the detached label job (which this harness cannot observe: its
+        # ai-exec never answers). Before the flag, the word was taken as the pane.
+        pane = self.agent_tab()
+        self.run_script("close", "--no-describe", pane)
+        self.assertNotIn(pane, self.panes())
+        [e] = self.entries()
+        self.assertEqual(e["tool"], "claude")
+        self.assertNotIn("pinned", e)
+        pane = self.agent_tab()
+        self.run_script("close", "--pin", "--no-describe", pane)
+        self.assertNotIn(pane, self.panes())
+        self.assertEqual(len(self.entries()), 2)
+
     def test_a_plain_close_still_resolves_after_the_kill(self):
         # The contrast that makes the test above mean something: the fake only
         # answers while the pane lives, and a plain close asks after the kill.

@@ -6,6 +6,8 @@
 #
 #   closed-tabs.sh close <pane_id>                 snapshot, record, kill the pane
 #   closed-tabs.sh close --ask-space <client> <pane_id>   the same, then ask-space
+#   closed-tabs.sh close --no-describe <pane_id>   the same, without the model's
+#                                                  one-line label (route --undo)
 #   closed-tabs.sh close --pin [--wake <epoch>] <pane_id>   stash an agent tab: a
 #                                                  pinned entry (snoozed with --wake);
 #                                                  prints the new entry's id
@@ -1043,15 +1045,16 @@ family_rows() {
 # snapshot is dropped and the pane is untouched. A pinned close that succeeds
 # prints the new entry's id on stdout (one line, for stash.sh / snooze.sh);
 # --wake <epoch> (pinned only) snoozes it too: the entry gets wake_at.
-#   close [--pin [--wake <epoch>]] <pane>
+#   close [--pin [--wake <epoch>]] [--no-describe] <pane>
 # A family's members also take --group / --group-ord / --parent-window /
 # --parent-closing (FAMILIES above).
 do_close() {
-    local pin="" wake=""
+    local pin="" wake="" nodesc=""
     local group="${CLOSED_TABS_GROUP:-}" gord="${CLOSED_TABS_GROUP_ORD:-}" pwin="" pclosing="${CLOSED_TABS_PARENT_CLOSING:-}"
     while [ $# -gt 0 ]; do
         case "$1" in
         --pin) pin=1; shift ;;
+        --no-describe) nodesc=1; shift ;;
         --wake)
             wake="${2:-}"
             [[ "$wake" =~ ^[0-9]+$ ]] || { printf 'closed-tabs: --wake needs an epoch, got "%s"\n' "$wake" >&2; return 1; }
@@ -1290,6 +1293,8 @@ do_close() {
     fi
     # Fully detached: the model call takes seconds and the tab is already gone.
     # Output to /dev/null so tmux isn't left holding the job's pipe open.
+    # --no-describe (route --undo): the tab is seconds old, so no model call.
+    [ -n "$nodesc" ] && return 0
     ( XDG_STATE_HOME="$STATE_HOME" "$SELF" describe "$id" </dev/null >/dev/null 2>&1 & )
     return 0
 }

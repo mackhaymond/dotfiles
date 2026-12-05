@@ -21,7 +21,7 @@ find goes to `space.sh ask-claude`, not the desk.
 | peer message (not Mack) | tmux-mcp `message_agent` over `/mcp` |
 | new tabs | `scripts/executable_agent-launch.sh start --prompt-file` (detached), `scripts/executable_desk-new.sh --prompt-file`, `scripts/executable_space.sh revive` / `ask-claude --no-popup` |
 | receipts | `scripts/executable_notify.sh` (`-T` title, `-a` click action) |
-| undo of a new tab | `scripts/executable_closed-tabs.sh close --no-describe` (not there yet, see TODO) |
+| undo of a new tab | `scripts/executable_closed-tabs.sh close --no-describe` |
 | tests | `tests/test_route.py` |
 
 **Install precondition**: the running tmux-mcp must serve `POST
@@ -208,10 +208,6 @@ not-mack routes, see above):
 
 ### TODO (waiting on files route's unit could not edit)
 
-- `closed-tabs.sh close --no-describe`: until closed-tabs.sh mentions the
-  flag, `route --undo` of a new tab refuses ("close it with ⌘W") rather than
-  pass an unknown flag or pay for a describe model call. route detects the
-  flag by reading the script, so no change to route is needed once it lands.
 - `space.sh ask-claude` takes the request on its command line: route passes
   only the folder's name and the req/ path ("… when it is ready, do the ask
   in ~/.local/state/route/req/ID.txt"), never the ask. A `--prompt-file`
