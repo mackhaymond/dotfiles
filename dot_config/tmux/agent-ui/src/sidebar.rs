@@ -484,11 +484,14 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
 /// A click target that takes the client somewhere (or, through
 /// [`App::card_at`], parks or pins a card): an agent row or NEEDS YOU card
 /// ([`Target::Go`]), a shell row ([`Target::Shell`]), a space header or
-/// dock row or chip ([`Target::Session`], [`Target::Pending`]). A press on
-/// one that only just moved under the pointer does nothing
-/// ([`App::moved_here`]).
+/// dock row or chip ([`Target::Session`], [`Target::Pending`]); and
+/// PARKED's chip ([`Target::Stash`]: the stash picker), which reflows with
+/// the dock's caps and, under a compact message, moves to the row's start.
+/// A press on one that only just moved under the pointer does nothing
+/// ([`App::moved_here`]). (Tracked here, not with [`guarded`]'s chips: a
+/// row under the message keeps its times, [`Landed`].)
 fn navigates(t: &Target) -> bool {
-    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_))
+    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash)
 }
 
 /// What a press at cell (x, y) of `f` would go to or act on: the cell's own
@@ -2274,6 +2277,94 @@ mod tests {
         a.handle(press_at(0, 8, 0).as_bytes());
         assert_eq!(a.last_act, None);
         assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
+    }
+
+    /// COMPACT, no blank row above the dock: "click again" is drawn over
+    /// PARKED's row, its ` P1` chip moved to the row's start, over the space
+    /// caps PARKED shared the row with. The cap the refused press was aimed
+    /// at is under the chip now: a second press there, as told, never opens
+    /// the stash (the chip there is no click). Once the message is gone,
+    /// the cap is back where it was before the message, settled: it acts.
+    #[test]
+    fn click_again_never_opens_the_stash() {
+        use crate::sidebar::mode::Mode;
+        let view = |n: usize| {
+            let mut rows = Vec::new();
+            for k in 0..n {
+                let (s, i) = (format!("s{k}"), (k + 1).to_string());
+                rows.push(row(&s, 0, &format!("@{}", 900 + k), &[("home", "1"), ("space_index", &i)]));
+                rows.push(row(&s, 1, &format!("@{}", k + 1), &[("state", "idle"), ("kind", "claude"), ("summary", &format!("Agent {k}")),
+                    ("since", "100 idle"), ("space_index", &i)]));
+            }
+            rows.push(row("stash", 1, "@991", &[("summary", "x"), ("stash_label", "Parked"), ("stash_ts", "5")]));
+            rows.push("\x1fclient\x1f/dev/ttys999\x1f@1\x1fs0\x1fon\x1fall".into());
+            let s = crate::tmux::Snapshot::parse(&rows.join("\n"));
+            let c = crate::collate::Collator::new("en_US.UTF-8");
+            let args = crate::view::BuildArgs { client: Some("/dev/ttys999"), now: 200.0, collator: &c, git: None, log: vec![], watcher_age: Some(1.0) };
+            let mut v = crate::view::ViewModel::build(&s, args);
+            v.apply_scope(&s);
+            v
+        };
+        let opts = |msg: Option<&str>| Opts { mode: Mode::Compact, now: Some(200.0), msg: msg.map(String::from), ..Opts::default() };
+        // A dock whose PARKED row starts with a space cap, no blank row free.
+        let mut found = None;
+        'look: for n in 2..10 {
+            let v = view(n);
+            for h in (6..40u16).rev() {
+                let (plain, said) = (layout(&v, 14, h, &opts(None)), layout(&v, 14, h, &opts(Some(MOVED))));
+                if plain.parked.is_empty() || said.said != Some(plain.parked.start) {
+                    continue;
+                }
+                let y = plain.parked.start as u16;
+                if let Some(x) = (0..3u16).find(|&x| matches!(plain.target(x, y), Some(Target::Session(_)))) {
+                    found = Some((plain, said, x, y));
+                    break 'look;
+                }
+            }
+        }
+        let (plain, said, x, y) = found.expect("PARKED sharing its row with a cap, no blank row above the dock");
+        let cap = plain.target(x, y).cloned().unwrap();
+        assert!(said.rows[usize::from(y)].text().contains("P1"), "{:?}", said.rows[usize::from(y)].text());
+        assert_eq!(said.target(x, y), None, "the chip drawn over the cap is no stash");
+        let blank = Frame { width: 14, height: plain.height, rows: vec![Row::default(); plain.rows.len()], ..Frame::default() };
+        let ago = |s: f64| Instant::now() - Duration::from_secs_f64(s);
+        // The caps just reflowed under the pointer: refused, said.
+        let mut a = app();
+        a.show(blank.clone(), ago(5.0));
+        a.show(plain.clone(), Instant::now());
+        a.handle(press_at(0, x, y).as_bytes());
+        assert_eq!(a.last_act, None);
+        assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
+        // The message over PARKED's row: clicking again there does nothing.
+        a.show(said.clone(), Instant::now());
+        a.msg = None;
+        a.handle(press_at(0, x, y).as_bytes());
+        assert_eq!(a.last_act, None, "never the stash");
+        // The message gone, the cap where it was before it: at once.
+        let mut a = app();
+        a.show(blank, ago(10.0));
+        a.show(plain.clone(), ago(6.0));
+        a.show(said, ago(5.9));
+        a.show(plain, Instant::now());
+        a.handle(press_at(0, x, y).as_bytes());
+        assert_eq!(a.last_act, Some(cap));
+    }
+
+    /// PARKED's chip itself waits like a row when it just moved under the
+    /// pointer (the dock reflowed), and acts once settled.
+    #[test]
+    fn a_stash_chip_that_just_moved_waits() {
+        let mut a = app();
+        a.show(one_row(vec![(0, 3, Target::Session("main".into())), (4, 7, Target::Stash)]), Instant::now() - Duration::from_secs(5));
+        a.show(one_row(vec![(0, 3, Target::Stash), (4, 7, Target::Session("main".into()))]), Instant::now());
+        a.handle(press_at(0, 1, 0).as_bytes());
+        assert_eq!(a.last_act, None);
+        assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some(MOVED));
+        let mut a = app();
+        a.show(one_row(vec![(0, 3, Target::Stash)]), Instant::now() - Duration::from_secs(5));
+        a.show(one_row(vec![(0, 3, Target::Stash)]), Instant::now());
+        a.handle(press_at(0, 1, 0).as_bytes());
+        assert_eq!(a.last_act, Some(Target::Stash));
     }
 
     /// A refused press and a later one in the same read: the later one

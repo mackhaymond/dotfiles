@@ -654,8 +654,9 @@ fn a_linked_window_in_needs_is_listed_once() {
 
 /// (4) The sidebar's message: COMPACT over the blank row right above the
 /// dock, the dock untouched (Mack's PARKED shares its row with the space
-/// caps); with no blank row, over PARKED's row, its chip (and the stash)
-/// kept in front; the rail marks PARKED with `…`. Without anything parked
+/// caps); with no blank row, over PARKED's row, its chip kept in front (a
+/// stash click only where the stash already was: the rail's own PARKED
+/// row); the rail marks PARKED with `…`. Without anything parked
 /// and no blank row, over the dock's last row, no stash target.
 #[test]
 fn the_message_shows_over_parked() {
@@ -682,7 +683,13 @@ fn the_message_shows_over_parked() {
     assert!(t.starts_with(" P1 that card"), "{t:?}");
     assert_eq!(f.said, Some(y));
     check_shape(&f, 14, h, "msg");
-    assert_eq!(f.target(1, y as u16), Some(&Target::Stash));
+    // The chip is a stash click only on cells that were the stash before
+    // the message: never over a space cap ("click again" lands there).
+    let plain = layout(&v, 14, h, &opts(Mode::Compact));
+    for x in 0..14u16 {
+        let (now, was) = (f.target(x, y as u16), plain.target(x, y as u16));
+        assert!(now.is_none() || (now == Some(&Target::Stash) && was == now), "x {x}: {now:?} over {was:?}");
+    }
     assert_eq!(f.target(8, y as u16), None, "the words are not the stash");
     let r = said(&v, 4, 40, Mode::Rail);
     let y = r.parked.start;
@@ -1386,7 +1393,7 @@ fn compact_shows_the_number_alone() {
     }
     // Fresh bold text; stale and old dimmer; `?` peach.
     let last = |win: &str| f.rows[rows_of(&f, win)[0]].segs.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap();
-    assert_eq!(last("@2"), bold("42", "text"));
+    assert_eq!(last("@2"), bold("42", "sky"));
     assert_eq!(last("@3"), seg("42", PCT_DIM));
     assert_eq!(last("@4"), seg("~42", super::super::PLACEHOLDER));
     assert_eq!(last("@6"), seg("?", "peach"));

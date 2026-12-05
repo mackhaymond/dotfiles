@@ -282,7 +282,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
 /// the dock when there is one (the words clipped to the width, `sub` on the
 /// dock's own colour; the dock untouched: PARKED shares its row with the
 /// space caps) → that row. Else over PARKED's row (its chip kept in front,
-/// and its stash target with it), else over the dock's last row, else the
+/// a stash click only on cells that already were one), else over the dock's last row, else the
 /// frame's last: COMPACT the words after the chip; RAIL a `…` in PARKED's
 /// edge cell, or the words' first cells where there is no chip.
 fn say(frame: &mut Frame, view: &ViewModel, k: K, m: &str) -> Option<usize> {
@@ -309,7 +309,25 @@ fn say(frame: &mut Frame, view: &ViewModel, k: K, m: &str) -> Option<usize> {
     };
     let mut row = line(w, segs).bg(Some(dock_bg(k.rail)));
     if chip_shown(&row, span) {
-        hit(&mut row, span.0, span.1, w, Target::Stash);
+        // The chip's cells are the stash only where they already were (the
+        // rail's own PARKED row): COMPACT the chip moves to the row's start,
+        // over the space caps PARKED shared its row with, and the message
+        // asks for a second click right there ("click again"), which must
+        // never open the stash in place of the cap aimed at. Elsewhere the
+        // chip is a picture until the message goes.
+        let old = &frame.rows[y];
+        let stash = |x: usize| u16::try_from(x).is_ok_and(|x| old.target_at(x) == Some(&Target::Stash));
+        let mut x = span.0;
+        while x < span.1 {
+            let (a, mut b) = (x, x);
+            while b < span.1 && stash(b) {
+                b += 1;
+            }
+            if a < b {
+                hit(&mut row, a, b, w, Target::Stash);
+            }
+            x = b + 1;
+        }
     }
     let covers = std::mem::take(&mut frame.rows[y].covers);
     frame.rows[y] = Row { covers, ..row };
