@@ -127,7 +127,21 @@ GUARD="${RESURRECT_GUARD_SCRIPT:-$HERE/resurrect-guard.sh}"
 # and cursor (every keystroke of output), window_layout (any terminal resize
 # re-sizes every window it visits; a resized split restores with its old
 # proportions until the next 15-minute full save, which is the whole loss).
-FP_FORMAT="#{session_name}${US}#{window_index}${US}#{window_name}${US}#{pane_index}${US}#{pane_pid}${US}#{pane_current_command}${US}#{pane_current_path}${US}#{pane_title}"
+#
+# PERSISTED WINDOW OPTIONS (2026-12-04): resurrect keeps no window option, so
+# a restart lost every "came back from a snooze" mark. The options named here
+# are saved per tab in tab-state.txt (see "tab state" below) and put back by
+# assistant-restore.sh. They are in the fingerprint too (before the title,
+# which must stay last), so setting or clearing one is a change worth a save.
+# agent-spawn's links are NOT here: `agent-spawn relink` re-derives them by
+# session id.
+PERSIST_WIN_OPTS="@snooze_back"
+PERSIST_FMT="" WIN_PERSIST_FMT=""
+for _po in $PERSIST_WIN_OPTS; do
+	PERSIST_FMT+="#{$_po}${US}"
+	WIN_PERSIST_FMT+="${d}#{$_po}"
+done
+FP_FORMAT="#{session_name}${US}#{window_index}${US}#{window_name}${US}#{pane_index}${US}#{pane_pid}${US}#{pane_current_command}${US}#{pane_current_path}${US}${PERSIST_FMT}#{pane_title}"
 SOCKET="" STALE="" START_TIME="" GRACE="" FULL_EVERY="" RESTORING="" SHUTDOWN="" RESTORED="" NOTICED=""
 OUT="$(tmux display-message -p "#{socket_path}${US}#{@resurrect-dir}${US}#{@resurrect-capture-pane-contents}${US}#{@resurrect-pane-contents-area}${US}#{@resurrect-delete-backup-after}${US}#{@resurrect_stale}${US}#{@resurrect-exclude-sessions}${US}#{start_time}${US}#{@resurrect-startup-grace-seconds}${US}#{@resurrect-full-every-minutes}${US}#{@resurrect_restoring}${US}#{@kill_guard_shutdown}${US}#{@resurrect_restored}${US}#{@resurrect_replacement_noticed}" ";" \
 	list-panes -a -F "$FP_FORMAT" 2>/dev/null)" || true
@@ -416,13 +430,15 @@ WINDOWS="$(mktemp)"
 SESSIONS="$(mktemp)"
 PS_SNAP="$(mktemp)"
 AUTORENAME="$(mktemp)"
-cleanup_tmp() { rm -f "$PANES" "$WINDOWS" "$SESSIONS" "$PS_SNAP" "$AUTORENAME" "$TMP"; }
+TABSTATE="$(mktemp)"
+cleanup_tmp() { rm -f "$PANES" "$WINDOWS" "$SESSIONS" "$PS_SNAP" "$AUTORENAME" "$TABSTATE" "$TMP"; }
 
 # --- snapshot -----------------------------------------------------------------
 # NOTE every field that can be empty sits between tabs, and awk (unlike `read`)
 # keeps empty fields, so nothing shifts.
-tmux list-panes -a -F "#{session_name}${d}#{window_index}${d}#{window_active}${d}#{window_flags}${d}#{pane_index}${d}#{pane_title}${d}#{pane_current_path}${d}#{pane_active}${d}#{pane_current_command}${d}#{pane_pid}${d}#{history_size}${d}#{cursor_y}${d}#{pane_id}" >"$PANES" 2>/dev/null
-tmux list-windows -a -F "#{session_name}${d}#{window_index}${d}#{window_name}${d}#{window_active}${d}#{window_flags}${d}#{window_layout}${d}#{window_id}" >"$WINDOWS" 2>/dev/null
+tmux list-panes -a -F "#{session_name}${d}#{window_index}${d}#{window_active}${d}#{window_flags}${d}#{pane_index}${d}#{pane_title}${d}#{pane_current_path}${d}#{pane_active}${d}#{pane_current_command}${d}#{pane_pid}${d}#{history_size}${d}#{cursor_y}${d}#{pane_id}${d}#{@agent_spawn_id}${d}#{@agent_parent_pane}" >"$PANES" 2>/dev/null
+# Fields 8.. are the persisted options (PERSIST_WIN_OPTS, in that order).
+tmux list-windows -a -F "#{session_name}${d}#{window_index}${d}#{window_name}${d}#{window_active}${d}#{window_flags}${d}#{window_layout}${d}#{window_id}${WIN_PERSIST_FMT}" >"$WINDOWS" 2>/dev/null
 tmux list-sessions -F "#{session_grouped}${d}#{session_group}${d}#{session_id}${d}#{session_name}" >"$SESSIONS" 2>/dev/null
 ps -axo ppid=,pid=,args= >"$PS_SNAP" 2>/dev/null
 
@@ -444,7 +460,7 @@ done < <(tr '\t' '\037' <"$SESSIONS")
 # restore does not pin the global default onto every window. One tmux call for
 # all windows: a marker line per window, then the value if one is set locally.
 args=()
-while IFS="$US" read -r _s _i _n _a _f _l wid; do
+while IFS="$US" read -r _s _i _n _a _f _l wid _persisted; do
 	[ -n "$wid" ] || continue
 	[ "${#args[@]}" -gt 0 ] && args+=(";")
 	args+=(display-message -p -t "$wid" "W${d}${wid}" ";" show-options -wqv -t "$wid" automatic-rename)
@@ -474,7 +490,8 @@ done < <(tmux list-clients -F "#{client_activity}${US}#{client_session}${US}#{cl
 # --- write the layout -----------------------------------------------------------
 # The exclusion list goes through ENVIRON, not -v: awk would interpret
 # backslashes in a session name.
-EXCL_NAMES="$EXCL_NAMES" awk -F"$d" -v OFS="$d" -v us="$US" '
+# It also writes the tab-state rows (see "tab state" below) to $TABSTATE.
+EXCL_NAMES="$EXCL_NAMES" awk -F"$d" -v OFS="$d" -v us="$US" -v tabstate="$TABSTATE" -v popts="$PERSIST_WIN_OPTS" '
 	function excluded(s) { return index(ENVIRON["EXCL_NAMES"], us s us) > 0 }
 	FILENAME == ARGV[1] {   # sessions: grouped bookkeeping
 		if ($1 == "1") grouped_rows[++ng] = $2 OFS $3 OFS $4
@@ -536,14 +553,19 @@ EXCL_NAMES="$EXCL_NAMES" awk -F"$d" -v OFS="$d" -v us="$US" '
 			dir = p[7]; gsub(/ /, "\\ ", dir)
 			title = (p[6] == "") ? ":" : p[6]
 			print "pane", s, p[2], p[3], ":" p[4], p[5], title, ":" dir, p[8], p[9], ":" cmd
+			if (p[13] != "") print "pane" us s us p[2] us p[5] us p[13] us p[14] us p[15] > tabstate
 		}
+		npo = split(popts, po, " ")
 		for (w = 1; w <= nw; w++) {
 			split(win[w], x, OFS)
 			if ((x[1] in is_grouped) || excluded(x[1])) continue
 			ar = (x[7] in autoren) ? autoren[x[7]] : ":"
 			if (ar == "") ar = ":"
 			print "window", x[1], x[2], ":" x[3], x[4], ":" x[5], x[6], ar
+			for (j = 1; j <= npo; j++)
+				if (x[7 + j] != "") print "wopt" us x[1] us x[2] us po[j] us x[7 + j] > tabstate
 		}
+		close(tabstate)
 	}
 ' "$SESSIONS" "$PS_SNAP" "$AUTORENAME" "$WINDOWS" "$PANES" >"$TMP"
 printf '%s\n' "$STATE" >>"$TMP"
@@ -663,6 +685,22 @@ if [ -n "$held" ]; then
 	exit 0
 fi
 
+# --- tab state ------------------------------------------------------------------
+# tab-state.txt: what a restore cannot rebuild from the layout, per tab of THIS
+# snapshot, \x1f-separated (rewritten in place like assistant-sessions.json, so
+# never on a held save; the guard archives and reverts it with the others):
+#   snapshot <snapshot file `last` names> <this server's start_time>
+#   pane <session> <window index> <pane index> <pane id> <@agent_spawn_id>
+#        <@agent_parent_pane>   (agent-spawn relink: a record's old pane id ->
+#        target -> assistant-sessions.json's session; the two options are the
+#        evidence that the link was live when this was saved)
+#   wopt <session> <window index> <option> <value>        (PERSIST_WIN_OPTS,
+#        set ones only; assistant-restore.sh puts them back)
+{ printf 'snapshot%s%s%s%s\n' "$US" "${FILE##*/}" "$US" "$START_TIME"; cat "$TABSTATE"; } \
+	>"$RESURRECT_DIR/tab-state.txt.$$" 2>/dev/null &&
+	mv -f "$RESURRECT_DIR/tab-state.txt.$$" "$RESURRECT_DIR/tab-state.txt" ||
+	{ rm -f "$RESURRECT_DIR/tab-state.txt.$$"; log "could not write tab-state.txt"; }
+
 # --- pane contents --------------------------------------------------------------
 if [ "$CAPTURE" = "on" ]; then
 	rm -rf "$SAVE_DIR"
@@ -676,7 +714,7 @@ if [ "$CAPTURE" = "on" ]; then
 			save-buffer -b "$buf" "$3" ";" delete-buffer -b "$buf")
 	}
 	args=()
-	while IFS="$US" read -r s widx _wa _wf pidx _t _p _pa _c _pid hist _cy pid; do
+	while IFS="$US" read -r s widx _wa _wf pidx _t _p _pa _c _pid hist _cy pid _link; do
 		is_excluded "$s" && continue
 		[ -n "$pid" ] || continue
 		[ "${#args[@]}" -gt 0 ] && args+=(";")
@@ -685,7 +723,7 @@ if [ "$CAPTURE" = "on" ]; then
 	[ "${#args[@]}" -gt 0 ] && tmux "${args[@]}" >/dev/null 2>&1
 	# A pane that closed mid-save fails its capture and aborts the rest of the
 	# chain, so anything still missing is retried one pane at a time.
-	while IFS="$US" read -r s widx _wa _wf pidx _t _p _pa _c _pid hist _cy pid; do
+	while IFS="$US" read -r s widx _wa _wf pidx _t _p _pa _c _pid hist _cy pid _link; do
 		is_excluded "$s" && continue
 		f="$SAVE_DIR/pane-${s}:${widx}.${pidx}"
 		[ -n "$pid" ] && [ ! -f "$f" ] || continue

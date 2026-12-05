@@ -97,7 +97,9 @@ LAST="$RESURRECT_DIR/last"
 STATE="$RESURRECT_DIR/.guard-state"
 LOG="$RESURRECT_DIR/guard.log"
 ARCHIVE="$RESURRECT_DIR/sidecar"
-SIDECARS=(assistant-sessions.json pane_contents.tar.gz)
+# tab-state.txt (2026-12-04): resurrect-save.sh's per-tab ids and persisted
+# window options, rewritten in place like the other two.
+SIDECARS=(assistant-sessions.json pane_contents.tar.gz tab-state.txt)
 
 # A shrink: the new save has less than 1/SHRINK_RATIO of the known-good pane
 # count. Only applies once the known-good save is at least MIN_PANES, so small

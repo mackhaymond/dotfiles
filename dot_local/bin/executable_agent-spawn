@@ -16,6 +16,8 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn close  ID [--parent PANE]           closed-tabs.sh close (⌘Z-able)
   agent-spawn report [--status ok|blocked|failed] [--file F|-] [TEXT]   (child)
   agent-spawn whoami [--parent PANE] [--json]
+  agent-spawn relink [--id ID] [--dry-run] [--wait S] [--layout F] [--sessions F] [--json]
+        after a tmux restart: re-link parent/child tabs by harness session id
   agent-spawn _deliver ID          internal: the async "finished" wake message
   agent-spawn _exited ID STATUS    internal: the launch line's record of the harness's exit
   agent-spawn _notify-closed ID [--busy|--idle] [--result R] [--parent-closing]
@@ -400,6 +402,17 @@ def child_row(meta, rows):
         return None
     r = rows.get((meta.get("child") or {}).get("pane", ""))
     return r if r and r["spawn_id"] == meta["id"] else None
+
+
+def kids_reconcile(tm):
+    """agent-session-lib.sh's kids_reconcile on tm's server: recomputes
+    @agent_child / @agent_kids* from the @agent_parent links."""
+    bash = "/opt/homebrew/bin/bash" if os.access("/opt/homebrew/bin/bash", os.X_OK) else "bash"
+    try:
+        subprocess.run([bash, "-c", '. "$1" && kids_reconcile', "_", SESSION_LIB], env=tm.env(),
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 # ---------------------------------------------------------------- harnesses
@@ -1512,12 +1525,7 @@ def cmd_spawn(a, mode="async"):
     # the parent's @agent_kids moves at once (a parent turn ending within a
     # second is still held for the child), and @agent_child, which the letter
     # allocator keys off, exists before anyone draws the tab.
-    bash = "/opt/homebrew/bin/bash" if os.access("/opt/homebrew/bin/bash", os.X_OK) else "bash"
-    try:
-        subprocess.run([bash, "-c", '. "$1" && kids_reconcile', "_", SESSION_LIB], env=tm.env(),
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    kids_reconcile(tm)
     log_event(sid, "born %s %s" % (pane, win))
     return {"id": sid, "pane": pane, "window": win, "letter": "-", "harness": a.harness, "dir": d}
 
@@ -2102,6 +2110,295 @@ def cmd_notify_closed(a):
     return 0
 
 
+# ---------------------------------------------------------------- relink
+# A tmux restart (kill-server, crash) brings every tab back through resurrect
+# with NEW window and pane ids and none of the window options, so a parent and
+# its child come back as two unrelated agents and every record reads `gone`
+# (live_tm: another server). relink puts the link back: each side is matched
+# old -> new by its harness SESSION ID, the one thing a resume keeps (index,
+# letter and window id all change).
+#
+# ONLY LINKS THAT WERE LIVE come back. resurrect-save.sh's tab-state.txt keeps,
+# per saved pane, its pane id, target and the window's @agent_spawn_id and
+# @agent_parent_pane: when it describes the record's own server (and belongs
+# to the snapshot `last` names) and the child's row says this spawn id under
+# this parent pane, the link was live at the save, and both panes' sessions
+# come from joining their targets with assistant-sessions.json (a /clear'd
+# parent's new session included). A row that says otherwise (an orphaned
+# child, a tab the watcher's GC stripped, a stranger in it) is left alone for
+# good. Without such a row, only sessions the record itself knows count: the
+# latest turn's parent session, the spawn's, the child's, and for a Claude
+# child with none, the transcript whose first prompt is this spawn's pointer.
+# New side: the harness session trackers' live records (<kind>-<pid>.json,
+# env.tmux_pane, pid on that pane's tty: session_record's rule), and only once
+# BOTH tabs have an @agent_state - an unstarted tab would be orphaned by
+# kids_plan's grace or swept by the watcher's GC. The restore hook
+# (assistant-restore.sh) runs it with --wait in the background. A tab that
+# carries @agent_kid_orphan, or is another record's child, is never taken.
+
+
+def resurrect_dir(tm):
+    d = (tm.out("show-option", "-gqv", "@resurrect-dir") or "").strip() or os.path.join(HOME, ".tmux/resurrect")
+    d = d.replace("$HOME", HOME)
+    return os.path.join(HOME, d[2:]) if d.startswith("~/") else d
+
+
+def read_layout(path):
+    """resurrect-save.sh's tab-state.txt: (server start_time, {old pane id:
+    {target, spawn_id, parent_pane}}), or (None, {}) - also when its header
+    names another snapshot than the `last` beside it (a held or reverted save
+    left it describing another layout than the sidecars). spawn_id and
+    parent_pane are None in a file written before they were saved."""
+    t = read_file(path) if path else None
+    start, panes, ok = None, {}, False
+    try:
+        last = os.path.basename(os.readlink(os.path.join(os.path.dirname(path), "last")))
+    except (OSError, TypeError):
+        last = None
+    for line in (t or "").splitlines():
+        f = line.split(US)
+        if f[0] == "snapshot" and len(f) >= 3:
+            start, ok = f[2], bool(last) and f[1] == last
+        elif f[0] == "pane" and len(f) >= 5 and f[4].startswith("%"):
+            panes[f[4]] = {"target": "%s:%s.%s" % (f[1], f[2], f[3]),
+                           "spawn_id": f[5] if len(f) >= 7 else None,
+                           "parent_pane": f[6] if len(f) >= 7 else None}
+    return (start, panes) if start and ok else (None, {})
+
+
+def read_sessions(path):
+    """assistant-sessions.json: {"session:window.pane": session id}."""
+    t = read_file(path) if path else None
+    try:
+        rows = (json.loads(t) or {}).get("sessions") or [] if t else []
+    except (ValueError, AttributeError):
+        rows = []
+    return {r["pane"]: r["session_id"] for r in rows
+            if isinstance(r, dict) and r.get("pane") and r.get("session_id")}
+
+
+def live_sessions(rows):
+    """{session id: pane id} for every live pane of ROWS that a session
+    tracker's record names, its pid on that pane's tty (newest record wins)."""
+    cand = []
+    for d in resurrect_dirs():
+        for path in glob.glob(os.path.join(d, "*-*.json")):
+            mm = re.fullmatch(r"(claude|codex|opencode|grok|copilot|agy)-(\d+)\.json", os.path.basename(path))
+            if not mm:
+                continue
+            try:
+                with open(path) as f:
+                    rec = json.load(f)
+            except (OSError, ValueError):
+                continue
+            pane = ((rec.get("env") or {}).get("tmux_pane")) if isinstance(rec, dict) else None
+            if pane in rows and rec.get("session_id"):
+                cand.append((mtime(path), mm.group(2), pane, rec["session_id"]))
+    if not cand:
+        return {}
+    tty = {}
+    try:
+        o = subprocess.run(["ps", "-o", "pid=,tty=", "-p", ",".join(sorted({c[1] for c in cand}))],
+                           capture_output=True, text=True, timeout=10).stdout
+        for line in o.splitlines():
+            f = line.split()
+            if len(f) == 2:
+                tty[f[0]] = f[1]
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for t, pid, pane, sid in sorted(cand):
+        pt = tty.get(pid, "")
+        if pt and pt != "??" and "/dev/" + pt == rows[pane]["tty"]:
+            out[sid] = pane       # sorted by mtime: the newest record wins
+    return out
+
+
+def old_sessions(m, layout, sessions):
+    """([parent session ids], [child session ids], evidence) for the record's
+    tabs, best first. evidence: True = the save saw this link live (the joined
+    sessions lead), False = the save saw the child's tab NOT linked so (no
+    ids: never relinked), None = no such row (only the record's own ids)."""
+    p, c = m.get("parent") or {}, m.get("child") or {}
+    known_p = [t.get("parent_session_id") for t in reversed(m.get("turns") or [])]
+    known_p += [p.get("session_id"), p.get("claude_sid")]
+    known_c = [c.get("session_id")]
+    ev, jp, jc = None, None, None
+    if layout[0] and layout[0] == (m.get("server") or {}).get("start_time"):
+        prow, crow = layout[1].get(p.get("pane") or ""), layout[1].get(c.get("pane") or "")
+        if crow and crow["spawn_id"] is not None:
+            ev = crow["spawn_id"] == m["id"] and bool(p.get("pane")) and crow["parent_pane"] == p.get("pane")
+        jp = sessions.get(prow["target"]) if prow else None
+        jc = sessions.get(crow["target"]) if crow else None
+    if ev is False:
+        return [], [], False
+    if not (ev and jc) and not any(known_c) and (c.get("harness") or c.get("kind")) in ("claude", "abby"):
+        path = c.get("transcript") or claude_transcript_with(m["id"], m.get("created") or 0)
+        if path:
+            known_c.append(re.sub(r"\.jsonl$", "", os.path.basename(path)))
+    # Without the evidence a joined session counts only if the record knows
+    # it already (it then leads: it is what ran there at the save).
+    ps = [jp] + known_p if ev or jp in known_p else known_p
+    cs = [jc] + known_c if ev or jc in known_c else known_c
+    return list(dict.fromkeys(s for s in ps if s)), list(dict.fromkeys(s for s in cs if s)), ev
+
+
+def relink_one(tm, srv, m, rows, live, olds, claimed, dry):
+    """One record: a result dict whose status is already / linked /
+    would-link / waiting (a side not back or not started yet) / gone (a side
+    the restore does not resume) / unlinked (the save saw no live link) /
+    unknown (no session id) / refused. CLAIMED: child panes this pass has
+    already linked (or would), never taken twice."""
+    i = m["id"]
+    p, c = m.get("parent") or {}, m.get("child") or {}
+    r = {"id": i, "status": "", "detail": "", "task": m.get("task"),
+         "parent": {"old": [p.get("window"), p.get("pane")]}, "child": {"old": [c.get("window"), c.get("pane")]}}
+    same = (m.get("server") or {}).get("start_time") == srv["start_time"]
+    if same and child_row(m, rows) is not None and p.get("pane") in rows:
+        r.update(status="already", detail="linked: parent %s %s, child %s %s" % (
+            p.get("window"), p.get("pane"), c.get("window"), c.get("pane")))
+        claimed.add(c.get("pane"))
+        return r
+    if i not in olds:
+        olds[i] = old_sessions(m, *olds["_src"])
+    psids, csids, ev = olds[i]
+    if ev is False:
+        r.update(status="unlinked", detail="the save saw no live link (child tab %s was not this spawn's child "
+                 "under %s)" % (c.get("pane"), p.get("pane")))
+        return r
+    if not psids or not csids:
+        r.update(status="unknown", detail="no session id known for the %s" % (
+            "parent" if not psids else "child"))
+        return r
+    found = {}
+    expected = olds["_expected"]
+    for side, sids in (("parent", psids), ("child", csids)):
+        pane = next((live[s] for s in sids if s in live), None)
+        sid = next((s for s in sids if s in live), sids[0])
+        r[side]["session"] = sid
+        if pane is None:
+            if expected and not expected.intersection(sids):
+                # Not among the sessions the restore resumes: never coming.
+                r.update(status="gone", detail="the %s (session %s) did not come back" % (side, sid))
+            else:
+                r.update(status="waiting", detail="the %s (session %s) has not come back" % (side, sid))
+            return r
+        if not rows[pane]["state"]:
+            r.update(status="waiting", detail="the %s (session %s, %s) has not started yet" % (side, sid, pane))
+            return r
+        found[side] = (rows[pane]["win"], pane, sid)
+    (pw, pp, psid), (cw, cp, csid) = found["parent"], found["child"]
+    r["parent"]["new"], r["child"]["new"] = [pw, pp], [cw, cp]
+    if pw == cw:
+        r.update(status="refused", detail="parent and child sessions are in one window (%s)" % pw)
+        return r
+    other = rows[cp]["spawn_id"]
+    if other and other != i:
+        r.update(status="refused", detail="the child's tab %s is already %s's child" % (cw, other))
+        return r
+    if cp in claimed:
+        r.update(status="refused", detail="the child's tab %s was just taken by another record" % cw)
+        return r
+    # An orphaned tab stays orphaned: kids_plan cut that link for good.
+    if (tm.out("show-options", "-wqv", "-t", cw, "@agent_kid_orphan") or "").strip():
+        r.update(status="refused", detail="the child's tab %s is orphaned (@agent_kid_orphan)" % cw)
+        return r
+    opts = [("@agent_parent", pw), ("@agent_parent_pane", pp), ("@agent_spawn_id", i),
+            ("@agent_spawn_task", m.get("task") or c.get("harness") or "child"),
+            ("@agent_spawn_mode", m.get("mode") or "async"),
+            # Its birth, not now: a restored tab has no @agent_turn_start, and
+            # a fresh stamp would count it unstarted-busy (KIDS_START_GRACE),
+            # holding the parent for a turn it is not running.
+            ("@agent_kid_since", str(m.get("created") or now()))]
+    r["writes"] = {cw: dict(opts)}
+    r["detail"] = "parent %s %s -> %s %s (session %s), child %s %s -> %s %s (session %s)" % (
+        p.get("window"), p.get("pane"), pw, pp, psid, c.get("window"), c.get("pane"), cw, cp, csid)
+    o = (tm.out("display-message", "-p", "-t", pp, "#{@pane_alias}" + US + "#{@agent_key}") or "").rstrip("\n")
+    alias, key = (o.split(US) + ["", ""])[:2]
+    r["meta"] = {"server": srv, "parent": {"window": pw, "pane": pp, "handle": alias or key or pw.lstrip("@"),
+                                           "key": key, "session_id": psid},
+                 "child": {"window": cw, "pane": cp, "session_id": csid}}
+    claimed.add(cp)
+    if dry:
+        r["status"] = "would-link"
+        return r
+    argv = []
+    for k, v in opts:
+        argv += (([";"] if argv else []) + ["set-option", "-w", "-t", cw, k, v])
+    res = tm.run(*argv)
+    if res.returncode != 0:
+        r.update(status="refused", detail="could not write the child's options: %s" % res.stderr.strip())
+        return r
+    old = {"server": m.get("server"), "parent": [p.get("window"), p.get("pane")],
+           "child": [c.get("window"), c.get("pane")]}
+
+    def fn(x):
+        x["server"] = srv
+        x["parent"].update(r["meta"]["parent"])
+        x["child"].update(r["meta"]["child"])
+        x.setdefault("relinks", []).append(dict(old, at=now()))
+    update_meta(i, fn)
+    kids_reconcile(tm)
+    log_event(i, "relinked after a restart: " + r["detail"])
+    r["status"] = "linked"
+    return r
+
+
+def cmd_relink(a):
+    tm = Tmux()
+    srv = server_of(tm)
+    if not srv:
+        raise Fail(EXIT_ERR, "no tmux server")
+    tm = Tmux(srv["socket"])
+    rd = resurrect_dir(tm)
+    layout = read_layout(a.layout if a.layout is not None else os.path.join(rd, "tab-state.txt"))
+    sessions = read_sessions(a.sessions if a.sessions is not None else os.path.join(rd, "assistant-sessions.json"))
+    if a.id and not valid_id(a.id):
+        raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
+    cands = {}
+    for i in ([a.id] if a.id else all_ids()):
+        m = need_meta(i) if a.id else load_meta(i)
+        if not m:
+            continue
+        st = (m.get("server") or {}).get("start_time")
+        if not a.id:
+            # Only records the restart cut: not closed, of the server the
+            # layout describes (an older record needs --id).
+            if m.get("closed_at") or st == srv["start_time"] or not layout[0] or st != layout[0]:
+                continue
+        cands[i] = m
+    olds = {"_src": (layout, sessions), "_expected": set(sessions.values())}
+    deadline = time.time() + (0 if a.dry_run else max(a.wait or 0, 0))
+    res, claimed = {}, set()
+    while True:
+        rows = pane_rows(tm) or {}
+        live = live_sessions(rows)
+        for i, m in cands.items():
+            if i in res and res[i]["status"] != "waiting":
+                continue
+            res[i] = relink_one(tm, srv, m, rows, live, olds, claimed, a.dry_run)
+        if all(x["status"] != "waiting" for x in res.values()) or time.time() >= deadline:
+            break
+        time.sleep(POLL * 2)
+    out = [res[i] for i in cands]
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if not out:
+        print("relink: nothing to relink")
+    word = {"already": "already linked", "linked": "relinked", "would-link": "would relink",
+            "waiting": "left alone", "unknown": "left alone", "refused": "left alone", "gone": "left alone",
+            "unlinked": "left alone"}
+    for x in out:
+        print("%s %s: %s" % (x["id"], word[x["status"]], x["detail"]))
+        if x["status"] == "would-link":
+            for w, opts in (x.get("writes") or {}).items():
+                print("  would set on %s: %s" % (w, " ".join("%s=%s" % (k, sq(v)) for k, v in opts.items())))
+            print("  would write meta.json: %s" % json.dumps(x["meta"], ensure_ascii=False))
+            print("  then kids_reconcile (the parent's @agent_kids*, the child's @agent_child)")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def parser():
@@ -2168,6 +2465,13 @@ def parser():
     s = sub.add_parser("whoami")
     s.add_argument("--parent")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("relink")
+    s.add_argument("--id")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--wait", type=float, default=0)
+    s.add_argument("--layout")
+    s.add_argument("--sessions")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("_deliver")
     s.add_argument("id")
     s = sub.add_parser("_exited")
@@ -2200,7 +2504,7 @@ def main(argv=None):
             raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
         return {"run": cmd_run, "wait": cmd_wait, "result": cmd_result, "list": cmd_list, "send": cmd_send,
                 "cancel": cmd_cancel, "close": cmd_close, "report": cmd_report, "whoami": cmd_whoami,
-                "_deliver": cmd_deliver, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
+                "relink": cmd_relink, "_deliver": cmd_deliver, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
     except Fail as e:
         print("agent-spawn: %s" % e.msg, file=sys.stderr)
         return e.code

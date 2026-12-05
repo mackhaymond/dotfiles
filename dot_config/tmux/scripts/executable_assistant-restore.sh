@@ -118,6 +118,43 @@ while IFS="$US" read -r t_pane t_title; do
 done < <(tmux list-panes -a -F "#{pane_id}${US}#{pane_title}" 2>/dev/null)
 [ "${#untitle[@]}" -gt 0 ] && tmux "${untitle[@]}" 2>/dev/null
 
+# Persisted window options (2026-12-04): resurrect keeps none, so a restart
+# lost every @snooze_back ("came back from a snooze") mark. resurrect-save.sh
+# writes the ones it persists (PERSIST_WIN_OPTS) to tab-state.txt as `wopt`
+# rows keyed by session and window index - exactly what the restore has just
+# rebuilt, and nothing yet has shifted (space.sh's homes may, later), so they
+# go back now, once, and never again: a later save rewrites the file from the
+# live tabs. Only a file written for the snapshot being restored (`last`)
+# counts, and only one an EARLIER server wrote: a prefix C-r on a running
+# server rebuilds nothing those marks belong to (its tabs keep their own, and
+# one Mack has since landed on must not come back). @snooze_back is the
+# landing rule's (tmux.conf "BACK FROM A SNOOZE"): not put back on a window
+# some client is already on.
+TAB_STATE="$RESURRECT_DIR/tab-state.txt"
+if [ -f "$TAB_STATE" ]; then
+	ts_snap="" ts_start="" ts_last="$(readlink "$RESURRECT_DIR/last" 2>/dev/null)"
+	ts_now="$(tmux display-message -p '#{start_time}' 2>/dev/null)"
+	IFS="$US" read -r _k ts_snap ts_start <"$TAB_STATE"
+	if [ -n "$ts_snap" ] && [ "${ts_last##*/}" = "$ts_snap" ] && [ -n "$ts_now" ] && [ "$ts_start" != "$ts_now" ]; then
+		wopts=() n_wopt=0
+		while IFS="$US" read -r w_id w_opt w_val; do
+			[ -n "$w_id" ] || continue
+			[ "${#wopts[@]}" -gt 0 ] && wopts+=(";")
+			wopts+=(set-option -w -t "$w_id" "$w_opt" "$w_val")
+			n_wopt=$((n_wopt + 1))
+		done < <(awk -F"$US" -v us="$US" '
+			NR == FNR { win[$1 us $2] = $3; act[$1 us $2] = $4; next }
+			$1 == "wopt" && $4 ~ /^@[A-Za-z0-9_-]+$/ && $5 != "" && (($2 us $3) in win) {
+				if ($4 == "@snooze_back" && act[$2 us $3] + 0 > 0) next
+				print win[$2 us $3] us $4 us $5
+			}' <(tmux list-windows -a -F "#{session_name}${US}#{window_index}${US}#{window_id}${US}#{window_active_clients}" 2>/dev/null) "$TAB_STATE")
+		if [ "$n_wopt" -gt 0 ]; then
+			tmux "${wopts[@]}" 2>/dev/null && log "put back $n_wopt persisted window option(s) from tab-state.txt" ||
+				log "could not put back the persisted window options"
+		fi
+	fi
+fi
+
 [ -f "$INPUT_FILE" ] || { log "no saved sessions found at $INPUT_FILE"; exit 0; }
 START=$EPOCHREALTIME
 
@@ -480,3 +517,21 @@ while IFS="$US" read -r pane tool sid cwd cmd nucmd; do
 done <<<"$todo"
 
 log "restored $restored of $count assistant session(s) in $(elapsed)s"
+
+# agent-spawn's parent/child links (2026-12-04): they are window options and
+# the record's window/pane ids, all of which a restart replaces, so the pair
+# came back as two strangers. `agent-spawn relink` re-links them by harness
+# session id (old pane id -> target through tab-state.txt, target -> session
+# through this sidecar, session -> new pane through the trackers' records). It
+# reads both files now, then waits in the background until both tabs of each
+# pair have started (@agent_state) before writing: an unstarted tab would be
+# orphaned by kids_plan or swept by the watcher's GC.
+SPAWN_BIN="${AGENT_SPAWN_BIN:-$HOME/.local/bin/agent-spawn}"
+RELINK_WAIT="${AGENT_SPAWN_RELINK_WAIT:-180}"
+if [ -x "$SPAWN_BIN" ]; then
+	(
+		"$SPAWN_BIN" relink --wait "$RELINK_WAIT" --layout "$TAB_STATE" --sessions "$INPUT_FILE" </dev/null 2>&1 |
+			while IFS= read -r l; do log "relink: $l"; done
+	) </dev/null >/dev/null 2>&1 &
+	disown 2>/dev/null || true
+fi

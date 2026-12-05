@@ -454,7 +454,10 @@ d. tmux.conf's `session-window-changed[60]` and `client-session-changed[60]`
 drop it when a client lands on the window (`#{window_active_clients}`, the
 `@agent_mru` hooks' test; a wake's `-d` leaves it nobody's current window,
 and the sidebar is no tmux client); parking or snoozing it again drops it
-too. It does not survive a tmux restart.
+too. It survives a tmux restart (2026-12-04): resurrect-save.sh persists it
+in tab-state.txt and the restore hook puts it back on the same tab, once,
+unless a client is already on that tab (docs/resurrect-cadence.md, "Tab
+state").
 
 ## Status (flag on: ONE line)
 

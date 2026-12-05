@@ -404,6 +404,50 @@ rows with fake ps/pgrep/lsof, restore lines and a resume on a throwaway
 server, closed-tabs close/reopen/transcripts, and every port of the TUI rule
 agreeing: watcher, hook, save, closed-tabs, agent-pause).
 
+## Tab state (2026-12-04)
+
+A restart brought every tab back with new window and pane ids and none of
+its window options, which lost two things: agent-spawn's parent/child links
+(the pair came back as strangers, `agent-spawn list` said none) and the
+`@snooze_back` mark.
+
+- **tab-state.txt** (resurrect-save.sh, the same snapshot read as the
+  layout; rewritten in place like assistant-sessions.json, so never on a held
+  save; the guard archives and reverts it with the other sidecars),
+  `\x1f`-separated: a `snapshot <file> <server start_time>` header, a
+  `pane <session> <window> <pane> <pane id> <@agent_spawn_id>
+  <@agent_parent_pane>` row per saved pane (the last two: the evidence that a
+  child's link was live at the save), and a
+  `wopt <session> <window> <option> <value>` row per set persisted option
+  (`PERSIST_WIN_OPTS`, now `@snooze_back`; also in the fingerprint, so a
+  mark set or cleared is a full save).
+- **Options back:** assistant-restore.sh, first thing, when the header names
+  the snapshot `last` names and an EARLIER server wrote it (a prefix C-r on
+  the running server puts no old mark back): each `wopt` goes back on the
+  window now at that session and index (the restore has just rebuilt them as
+  saved; space.sh's homes can shift indexes later, so it is now or never).
+  `@snooze_back` skips a window a client is already on (its landing rule).
+- **Links back:** at its end the hook starts `agent-spawn relink --wait 180`
+  in the background, for the records of the server tab-state.txt describes
+  (older ones need `--id`). Only links live at the save come back: when
+  tab-state.txt is the record's server's (and its header names `last`), the
+  child's row must carry this spawn id under the record's parent pane, or the
+  record is left alone for good (an orphaned child, a tab the GC stripped, a
+  stranger in it). With that evidence each side's session is its target's in
+  assistant-sessions.json; without a row, only sessions the record knows
+  count (its turns' and spawn's parent session, the child's, or a Claude
+  child's transcript whose first prompt is the spawn's pointer). The new pane
+  is the one a session tracker's live record names. It writes only once both
+  tabs have an `@agent_state` (an unstarted tab would be orphaned by
+  kids_plan or swept by the watcher's GC), rewrites the child's link options
+  and the record's ids and server, then runs kids_reconcile. One side not
+  back: the record is left alone. A tab that is another record's child,
+  carries `@agent_kid_orphan`, or was taken by another record in the same
+  run is never taken. Idempotent; `--dry-run` shows the writes. Lines go to
+  assistant-restore.log as `relink: ...`.
+
+Tests: `tests/test_restart_links.py`.
+
 ## Costs (measured 2026-10-15, 20-pane test server)
 
 **Fast path:** about 20ms wall, close to 0 CPU, 7.8MB RSS. That breaks down as
