@@ -20,7 +20,8 @@ FULL=$(cat <<'EOF'
       "mcp__codegraph__codegraph_status",
       "Bash(git -C {{ .chezmoi.homeDir }}/.local/share/chezmoi commit:*)",
       "Bash(git -C {{ .chezmoi.homeDir }}/.local/share/chezmoi push:*)",
-      "mcp__cua"
+      "mcp__cua",
+      "mcp__tmux__progress"
     ],
     "deny": [
       "mcp__claude-in-chrome",
