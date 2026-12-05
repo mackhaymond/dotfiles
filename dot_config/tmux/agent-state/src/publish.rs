@@ -628,6 +628,13 @@ fn server_listening(sock: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(sock).is_ok()
 }
 
+/// The daemon's backstop (section 5.3): a FULL publish (fresh tmux read,
+/// harness and pause files) at least this often, notice or not, so a raw
+/// write that posted no notice is published within about this long. Cost:
+/// one `tmux list-windows -a` per period; nothing is written when nothing
+/// changed (the option diff and the snapshot comparison).
+pub const BACKSTOP_MS: u64 = FAST_TICK_MS;
+
 /// The daemon's state between wakes.
 struct Daemon<'a> {
     tmux: &'a Tmux,
@@ -635,11 +642,14 @@ struct Daemon<'a> {
     cache: HarnessCache,
     world: Option<World>,
     gone: Gone,
+    /// When the last full publish was attempted (the backstop's clock).
+    last_full: Option<Instant>,
 }
 
 impl Daemon<'_> {
     /// A full publish (1 tmux read, at most 1 write).
     fn publish(&mut self) {
+        self.last_full = Some(Instant::now());
         match publish_world(self.tmux, &mut self.cache) {
             Ok((w, _)) => {
                 self.world = Some(w);
@@ -651,11 +661,23 @@ impl Daemon<'_> {
         }
     }
 
-    /// The timeout path: re-stat files, re-derive from the last snapshot,
-    /// publish only if an output would change (0 forks otherwise).
+    /// The last full publish is at least [`BACKSTOP_MS`] old (or there was
+    /// none).
+    fn full_due(&self, at: Instant) -> bool {
+        // 50 ms of slack: a poll that returns a hair early still counts.
+        self.last_full
+            .is_none_or(|t| at.duration_since(t) + Duration::from_millis(50) >= Duration::from_millis(BACKSTOP_MS))
+    }
+
+    /// The timeout path. The backstop first: a full publish whenever the
+    /// last one is [`BACKSTOP_MS`] old, so a raw write that posted no notice
+    /// (or a harness file change on any window) is published within about
+    /// 2 s; the option diff and the snapshot comparison keep it write-free
+    /// when nothing changed. Otherwise (a wake soon after a notice publish)
+    /// re-stat files, re-derive from the last snapshot, and publish only if
+    /// an output would change (0 forks otherwise).
     fn tick(&mut self) {
-        let Some(last) = &self.world else { return self.publish() };
-        if self.gone.failing() {
+        if self.world.is_none() {
             return self.publish();
         }
         // The server gone: count an unreachable try without a fork. A stat is
@@ -665,6 +687,10 @@ impl Daemon<'_> {
             self.gone.fail(Instant::now());
             return;
         }
+        if self.gone.failing() || self.full_due(Instant::now()) {
+            return self.publish();
+        }
+        let Some(last) = &self.world else { return };
         let fresh = rederive(last, &mut self.cache);
         let now = clock::now();
         let differs = !changes(&fresh).is_empty() || {
@@ -683,10 +709,77 @@ impl Daemon<'_> {
         }
     }
 
+    /// Until the next backstop publish (at most [`BACKSTOP_MS`], at least
+    /// 50 ms). The old 2 s / 30 s split ([`needs_fast_tick`]) is subsumed:
+    /// the backstop's period is the fast tick.
     fn timeout(&self) -> Duration {
-        let fast = self.gone.failing() || self.world.as_ref().is_none_or(needs_fast_tick);
-        Duration::from_millis(if fast { FAST_TICK_MS } else { SLOW_TICK_MS })
+        let period = Duration::from_millis(BACKSTOP_MS);
+        let left = self.last_full.map_or(Duration::ZERO, |t| period.saturating_sub(t.elapsed()));
+        left.max(Duration::from_millis(50))
     }
+}
+
+/// `(dev, ino)` of an open file or a path (the serve lock's identity).
+fn file_id(m: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+/// The serve singleton's lock: `<dir>/serve.lock`, opened (created) and
+/// `try_lock`ed. Ok(None) = another serve holds it.
+fn take_serve_lock(dir: &Path) -> io::Result<Option<(File, (u64, u64))>> {
+    fs::create_dir_all(dir)?;
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("serve.lock"))?;
+    match f.try_lock() {
+        Ok(()) => {
+            let id = file_id(&f.metadata()?);
+            Ok(Some((f, id)))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// What a wake's singleton check decided.
+#[derive(Debug, PartialEq, Eq)]
+enum LockCheck {
+    /// `serve.lock` is still the inode we hold.
+    Ours,
+    /// It was removed (or replaced) and we took the new one: carry on.
+    Retaken,
+    /// It was replaced and another serve holds the new one: exit.
+    Lost,
+}
+
+/// Each wake: does `<dir>/serve.lock` still name the inode we hold? If the
+/// state dir (or the lock file) was removed, a second serve could start on a
+/// fresh lock; so re-take the lock at the path: got it -> keep serving with
+/// it (exactly one serve again); held by another serve -> exit and leave it
+/// to that one.
+fn check_serve_lock(dir: &Path, held: &mut (File, (u64, u64))) -> LockCheck {
+    if fs::metadata(dir.join("serve.lock")).is_ok_and(|m| file_id(&m) == held.1) {
+        return LockCheck::Ours;
+    }
+    match take_serve_lock(dir) {
+        Ok(Some(new)) => {
+            *held = new; // the old File drops: its lock goes with it
+            LockCheck::Retaken
+        }
+        Ok(None) => LockCheck::Lost,
+        // Cannot recreate it (dir not writable): keep serving on the old lock.
+        Err(_) => LockCheck::Ours,
+    }
+}
+
+/// Each wake: `serve.pid` must hold our pid (a deleted or overwritten
+/// pidfile would make the watcher see a healthy publisher as down). One
+/// read; an atomic rewrite only when it is wrong.
+fn ensure_own_pid(dir: &Path) {
+    let mine = std::process::id().to_string();
+    if fs::read_to_string(dir.join("serve.pid")).map(|s| s.trim() == mine).unwrap_or(false) {
+        return;
+    }
+    let _ = write_atomic(dir, "serve.pid", format!("{mine}\n").as_bytes());
 }
 
 /// Section 5.3 `agent-status serve`: singleton (`serve.lock`, `serve.pid`),
@@ -702,30 +795,23 @@ pub fn serve(tmux: &Tmux, args: &[String]) -> i32 {
         eprintln!("agent-status: serve: cannot create {}: {e}", dir.display());
         return 2;
     }
-    let lock_path = dir.join("serve.lock");
-    let lock = match OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
-        Ok(f) => f,
+    let mut lock = match take_serve_lock(&dir) {
+        Ok(Some(l)) => l,
+        Ok(None) => return 0,
         Err(e) => {
-            eprintln!("agent-status: serve: cannot open {}: {e}", lock_path.display());
+            eprintln!("agent-status: serve: cannot lock {}: {e}", dir.join("serve.lock").display());
             return 2;
         }
     };
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return 0,
-        Err(TryLockError::Error(e)) => {
-            eprintln!("agent-status: serve: cannot lock {}: {e}", lock_path.display());
-            return 2;
-        }
-    }
     let pid_path = dir.join("serve.pid");
-    let _ = write_atomic(&dir, "serve.pid", format!("{}\n", std::process::id()).as_bytes());
+    ensure_own_pid(&dir);
 
     let names: Vec<String> = notice::state_notice_name().into_iter().collect();
     let mut notices = Some(notice::Notices::register(&names));
     let exe = std::env::current_exe().ok();
     let exe_was = exe.as_deref().and_then(exe_id);
-    let mut d = Daemon { tmux, dir, cache: HarnessCache::from_env(), world: None, gone: Gone::default() };
+    let mut d =
+        Daemon { tmux, dir, cache: HarnessCache::from_env(), world: None, gone: Gone::default(), last_full: None };
     d.publish();
 
     loop {
@@ -733,6 +819,12 @@ pub fn serve(tmux: &Tmux, args: &[String]) -> i32 {
             remove_own_pid(&pid_path);
             return 0;
         }
+        // The singleton, every wake (no fork: a stat, a read).
+        if check_serve_lock(&d.dir, &mut lock) == LockCheck::Lost {
+            remove_own_pid(&pid_path);
+            return 0;
+        }
+        ensure_own_pid(&d.dir);
         let timeout = d.timeout();
         let fd = notices.as_ref().and_then(|n| n.fd());
         let woke = match fd {
@@ -976,6 +1068,37 @@ mod tests {
         drop(l1);
         assert!(l2.try_lock().is_ok());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn serve_lock_and_pidfile_checks() {
+        let dir = std::env::temp_dir().join(format!("as-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut held = take_serve_lock(&dir).unwrap().expect("first lock");
+        assert!(take_serve_lock(&dir).unwrap().is_none(), "held: a second serve gets WouldBlock");
+        assert_eq!(check_serve_lock(&dir, &mut held), LockCheck::Ours);
+        // The dir removed: re-taken at the path, and it is held again.
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(check_serve_lock(&dir, &mut held), LockCheck::Retaken);
+        assert!(take_serve_lock(&dir).unwrap().is_none());
+        assert_eq!(check_serve_lock(&dir, &mut held), LockCheck::Ours);
+        // The lock file replaced and someone else holds the new one: lost.
+        fs::remove_file(dir.join("serve.lock")).unwrap();
+        let other = take_serve_lock(&dir).unwrap().expect("the newcomer's lock");
+        assert_eq!(check_serve_lock(&dir, &mut held), LockCheck::Lost);
+        drop(other);
+        // serve.pid: written when missing or wrong, left alone when right.
+        let pid = dir.join("serve.pid");
+        ensure_own_pid(&dir);
+        assert_eq!(fs::read_to_string(&pid).unwrap(), format!("{}\n", std::process::id()));
+        fs::write(&pid, "1\n").unwrap();
+        ensure_own_pid(&dir);
+        assert_eq!(fs::read_to_string(&pid).unwrap().trim(), std::process::id().to_string());
+        let before = fs::metadata(&pid).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        ensure_own_pid(&dir);
+        assert_eq!(fs::metadata(&pid).unwrap().modified().unwrap(), before, "a right pidfile is not rewritten");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

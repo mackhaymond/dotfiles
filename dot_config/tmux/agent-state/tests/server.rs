@@ -759,3 +759,112 @@ fn mangled_epochs_do_not_panic() {
     let (rc, out, err) = s.run(&["get", &g, "--field", "show"]);
     assert_eq!((rc, out.as_str()), (0, "idle\n"), "a ms pending stamp is no gate: {err}");
 }
+
+/// A `serve` child, killed and reaped on drop.
+struct Serve(Child);
+
+impl Serve {
+    fn spawn(s: &Srv) -> Serve {
+        Serve(s.cmd(&["serve"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+    }
+    fn running(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Wait up to `secs` for `f`; Some(elapsed) when it held.
+fn within(secs: u64, mut f: impl FnMut() -> bool) -> Option<Duration> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        if f() {
+            return Some(t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+fn pid_in(s: &Srv) -> String {
+    std::fs::read_to_string(s.state().join("serve.pid")).unwrap_or_default().trim().to_string()
+}
+
+/// The backstop (section 5.3): a raw write that posts NO notice is published
+/// within about 2 s (a full re-read, not a re-derive of the last rows); and
+/// with nothing changing, the backstop's re-reads write nothing (gen and the
+/// options stay as they are).
+#[test]
+fn serve_backstop_publishes_raw_writes_without_a_notice() {
+    let Some(s) = Srv::start() else { return };
+    // Codex windows only: no record needs the old fast tick.
+    let (w, _) = s.win(
+        "done",
+        &kv(&[("@agent_state", "done"), ("@agent_kind", "codex"), ("@agent_turn_start", "100"), ("@agent_turn_end", "300 - loud")]),
+    );
+    for i in 0..4 {
+        s.win(&format!("idle{i}"), &kv(&[("@agent_state", "idle"), ("@agent_kind", "codex")]));
+    }
+    let mut d = Serve::spawn(&s);
+    within(10, || s.gen() >= 1).expect("first publish");
+    assert_eq!(s.derived(&w)["show"], "done");
+    // Nothing changes: several backstop periods, no new snapshot.
+    let gen = s.gen();
+    std::thread::sleep(Duration::from_millis(5_000));
+    assert_eq!(s.gen(), gen, "a backstop re-read that found no change rewrote the snapshot");
+    // The pause flag written raw, no notice: paused within the backstop.
+    s.set(&w, &kv(&[("@agent_paused", &(now() - 5).to_string())]));
+    let took = within(5, || s.derived(&w)["show"] == "paused").expect("not published within 5 s without a notice");
+    assert!(took <= Duration::from_millis(2_600), "took {took:?}, the backstop is 2 s");
+    assert!(s.gen() > gen);
+    assert!(d.running());
+}
+
+/// serve.pid: deleted or overwritten, the running serve rewrites it at its
+/// next wake.
+#[test]
+fn serve_rewrites_its_pidfile() {
+    let Some(s) = Srv::start() else { return };
+    let mut d = Serve::spawn(&s);
+    let me = d.0.id().to_string();
+    within(10, || pid_in(&s) == me).expect("serve.pid written");
+    std::fs::remove_file(s.state().join("serve.pid")).unwrap();
+    within(4, || pid_in(&s) == me).expect("deleted serve.pid not rewritten");
+    std::fs::write(s.state().join("serve.pid"), "1\n").unwrap();
+    within(4, || pid_in(&s) == me).expect("overwritten serve.pid not corrected");
+    assert!(d.running());
+}
+
+/// The state dir removed and recreated: the running serve re-takes the lock
+/// at the path (so a later serve exits at once), and when another serve got
+/// the new lock first, the old one exits: exactly one serve either way.
+#[test]
+fn serve_singleton_survives_a_removed_state_dir() {
+    let Some(s) = Srv::start() else { return };
+    let mut a = Serve::spawn(&s);
+    let ida = a.0.id().to_string();
+    within(10, || pid_in(&s) == ida).expect("serve.pid written");
+    // The dir goes; no other serve: a re-takes the lock and its pidfile.
+    std::fs::remove_dir_all(s.state()).unwrap();
+    within(4, || pid_in(&s) == ida).expect("serve did not re-take the removed dir");
+    assert!(a.running());
+    let t = Instant::now();
+    let (rc, _, _) = s.run(&["serve"]);
+    assert_eq!(rc, 0);
+    assert!(t.elapsed() < Duration::from_secs(3), "a second serve must exit at once");
+    // The lock file goes and a new serve takes the new one before a wakes:
+    // a exits, b stays (or, if a won the race, b exits at once).
+    std::fs::remove_file(s.state().join("serve.lock")).unwrap();
+    let mut b = Serve::spawn(&s);
+    let idb = b.0.id().to_string();
+    within(6, || a.running() != b.running()).expect("two serves still running");
+    std::thread::sleep(Duration::from_millis(2_500));
+    let (alive, id) = if a.running() { (&mut a, ida) } else { (&mut b, idb) };
+    assert!(alive.running());
+    within(4, || pid_in(&s) == id).expect("serve.pid names the survivor");
+}
