@@ -33,7 +33,11 @@ import unittest
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import shutil
+import tempfile
+
 import test_agent_jump_watcher as jw
+import test_agent_tab_publish as tab_publish
 import test_agent_origin as ao
 from test_agent_state_notice import FAKE_LSAPPINFO, write_exe
 
@@ -962,9 +966,11 @@ class LimitTriggerTests(LimitWatcherHarness):
         self.assertEqual(self.ticks_calls(3), [])
 
 
-@unittest.skipUnless(ao.REAL_TMUX, "tmux executable required")
+@unittest.skipUnless(ao.REAL_TMUX and tab_publish.HAVE_AS, "tmux and a built agent-status required")
 class LimitGlyphTests(unittest.TestCase):
-    """tmux.conf.tmpl's tab formats and its one @agent_limit_* spot, rendered by a real private tmux."""
+    """tmux.conf.tmpl's tab formats and its one @agent_limit_* spot, rendered by a real private tmux.
+    The formats draw agent-status's published @agent_glyph (`limit` for a paused or idle window
+    with @agent_limit), so every render runs the real `agent-status publish` first."""
 
     @classmethod
     def setUpClass(cls):
@@ -985,6 +991,8 @@ class LimitGlyphTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.win, self.socket = r.stdout.strip().split("|")
         self.addCleanup(self.kill)
+        self.dir = tempfile.mkdtemp(prefix="lim-glyph-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         for k, v in self.glob.items():
             subprocess.run(self.tm + ["set-option", "-g", k, v], check=True, timeout=5)
 
@@ -998,6 +1006,7 @@ class LimitGlyphTests(unittest.TestCase):
             subprocess.run(self.tm + ["set-option", "-uw", "-t", self.win, k], capture_output=True, timeout=5)
         for k, v in opts.items():
             subprocess.run(self.tm + ["set-option", "-w", "-t", self.win, k, v], check=True, timeout=5)
+        tab_publish.publish(self.socket, self.dir)
         r = subprocess.run(self.tm + ["display-message", "-p", "-t", self.win, self.fmt[name]],
                            text=True, capture_output=True, timeout=5)
         self.assertEqual(r.returncode, 0, r.stderr)

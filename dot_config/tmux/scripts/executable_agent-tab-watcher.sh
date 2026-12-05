@@ -217,11 +217,78 @@ EVLOG="${TMPDIR:-/tmp}"
 EVLOG="${EVLOG%/}/agent-events.${UID:-$(id -u)}.log"
 
 # STATE NOTICE (see agent-tab-indicator.sh, which posts the same name): this
-# tick changed some window's @agent_state, so CuaNotch should re-read tmux.
+# tick wrote some window's agent options (@agent_state, or a flag-only one:
+# @agent_cua, @agent_workflow, the kids options), so `agent-status serve`
+# republishes (agent-state contract §5.3) and CuaNotch re-reads tmux.
 notify_state() {
     local name="${AGENT_STATE_NOTICE-com.mackhaymond.tmux.agent-state}"
     [ -n "$name" ] || return 0
     notifyutil -p "$name" >/dev/null 2>&1 || true
+}
+
+# THE PUBLISHER (agent-state contract §5.3). `agent-status serve` is the one
+# writer of the derived options the tab bar draws (@agent_show / _loud /
+# _tint / _motion / _glyph / _busy). tmux.conf starts it next to this
+# watcher; each tick here keeps it alive: its serve.pid read and `kill -0`d
+# with builtins (no fork while it is healthy), and if it is dead a new
+# `serve` started detached, at most once per AS_RESPAWN_EVERY s (serve's own
+# lock keeps it to one: a second copy exits 0 at once). AGENT_STATUS_BIN and
+# AGENT_STATUS_DIR are the binary's own overrides (tests); its dir is
+# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-status otherwise.
+# NO FALLBACK DERIVATION: with the publisher dead for AS_DOWN_TICKS ticks in
+# a row (binary missing, or it will not stay up), the global
+# @agent_status_down is set and every agent tab draws a red ! in its glyph
+# slot (tmux.conf "PUBLISHER DOWN") instead of guessing; it is unset as soon
+# as a publisher answers again. Written only when it changes (the tick's
+# read carries the global).
+AS_BIN="${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}"
+AS_PIDFILE="${AGENT_STATUS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-status}/serve.pid"
+AS_RESPAWN_EVERY=10
+AS_DOWN_TICKS="${AGENT_TAB_WATCHER_STATUS_DOWN_TICKS:-20}"   # (tests shorten it)
+as_live=0         # this tick: serve.pid names a live process
+as_dead_ticks=0   # consecutive ticks without one
+as_next_try=0     # epoch before which no respawn is tried
+as_pid=""         # the last pid whose identity was checked ...
+as_pid_ok=0       # ... and whether it is an `agent-status serve`
+# A live pid is not a publisher (a stale serve.pid's number can be reused):
+# a NEW pid value costs one `ps -o command=` to confirm it runs
+# `agent-status serve`; the answer is cached for as long as the file names
+# it, so a healthy publisher still costs no fork per tick.
+as_check() {
+    local pid="" now cmd
+    { read -r pid < "$AS_PIDFILE"; } 2>/dev/null
+    if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        if [ "$pid" != "$as_pid" ]; then
+            as_pid=$pid
+            cmd=$(ps -o command= -p "$pid" 2>/dev/null)
+            if [[ $cmd == *agent-status*" serve"* ]]; then as_pid_ok=1; else as_pid_ok=0; fi
+        fi
+        if [ "$as_pid_ok" = 1 ]; then
+            as_live=1; as_dead_ticks=0
+            return 0
+        fi
+    else
+        as_pid=""; as_pid_ok=0
+    fi
+    as_live=0; as_dead_ticks=$((as_dead_ticks + 1))
+    printf -v now '%(%s)T' -1
+    if [ "$now" -ge "$as_next_try" ] && [ -x "$AS_BIN" ]; then
+        as_next_try=$((now + AS_RESPAWN_EVERY))
+        ( exec "$AS_BIN" serve </dev/null >/dev/null 2>&1 & )
+    fi
+    return 1
+}
+# as_flag SEEN: the @agent_status_down this tick's read saw; write the change.
+as_flag() {
+    local want=""
+    [ "$as_dead_ticks" -ge "$AS_DOWN_TICKS" ] && want=1
+    [ "$want" = "$1" ] && return 0
+    if [ -n "$want" ]; then
+        tmux set-option -g @agent_status_down 1 \; refresh-client -S >/dev/null 2>&1
+    else
+        tmux set-option -gu @agent_status_down \; refresh-client -S >/dev/null 2>&1
+    fi
+    return 0
 }
 
 # A PID IS NOT AN IDENTITY. cleanup() only unlinks the pidfile on a normal
@@ -1264,6 +1331,9 @@ if ! . "$HOME/.config/tmux/scripts/agent-session-lib.sh" 2>/dev/null; then
     kids_plan() { :; }
     kids_apply() { :; }
 fi
+# kids_apply's own STATE NOTICE is this loop's: posted once at the end of a
+# tick that wrote anything (changed=1), after every write of it.
+KIDS_NO_NOTICE=1
 
 # Agent pids that have driven an app within CUA_LIVE seconds, space-delimited
 # (" 123 456 "). Mirrors CuaNotch's own liveWindow so the tab and the notch
@@ -2486,9 +2556,14 @@ EOF
     # @agent_kids_sub, @agent_key, the GLOBAL @agent_kids_any and
     # @agent_kid_orphan_at (kids_row's, see KIDS_FMT), @agent_spawn_id and @agent_spawn_mode (ids and words),
     # and @agent_turn_end ("<epoch> <id> <verdict>": tokens and spaces).
+    # THE PUBLISHER's four ride after @agent_kid_orphan_at, bare tokens all:
+    # @agent_busy (kids_row's BUSY when the publisher is live), @agent_motion
+    # (any set one keeps the chip pulse beating), the GLOBAL
+    # @agent_status_down (as_flag writes only a change) and @agent_show
+    # (kids_row's SHOW: a child the publisher calls needs-you asks).
     # @agent_ask_seen (a sanitized copy of a detail line) rides just before
     # @agent_detail: a raised ask's look writes once (the seen-it discharge).
-    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_turn_end}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
+    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_turn_end}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
         fail_streak=$((fail_streak + 1))
         { [ "$fail_streak" -ge "$FAIL_LIMIT" ] && server_gone; } && exit 0
         sleep "$POLL_SECONDS"
@@ -2516,11 +2591,15 @@ EOF
     W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_TSTART=()
     wins=()
     lim_due=""
+    any_motion=0   # some window's published @agent_motion: the chip pulses
+    as_seen=""     # the global @agent_status_down as read
     kids_reset
-    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat spid spmode tend sess widx wname kask askseen dtxt summary; do
+    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode tend sess widx wname kask askseen dtxt summary; do
         case "$win" in @*) ;; *) continue ;; esac
         case "$tty" in /dev/?*) ;; *) continue ;; esac
         [ -n "$lim_due" ] || lim_due="$ldue"
+        [ -n "$as_seen" ] || as_seen="$asdown"
+        [ -z "$kmotion" ] || any_motion=1
         # KIDS: every row of a window that has a state or a kid field (one
         # per link: kids_row ORs the links' visibility); the rest - the
         # `agents` shells - can be neither parent nor child.
@@ -2529,7 +2608,8 @@ EOF
         K_EXIST[$win]=1
         [ -z "$state$kpar$kchild$kkids$kask$kksince$ksub" ] \
             || kids_row "$win" "$khid" "$state" "$kpar" "$kchild" "$kkids" "$since" "$dtxt" "$kask" \
-                        "$ktstart" "$pend" "$khome" "$kksince" "$kseen" "$ksub" "$kkey" "$kany" "$koat"
+                        "$ktstart" "$pend" "$khome" "$kksince" "$kseen" "$ksub" "$kkey" "$kany" "$koat" "$kbusy" \
+                        "$kshow"
         if [ -z "${W_SEEN[$win]+x}" ]; then
             W_SEEN[$win]=1
             wins+=("$win")
@@ -2581,7 +2661,11 @@ EOF
     # when something changed (a child that stopped asking clears its
     # parent's @agent_kids_ask here, within a tick). KIDS_RUN[P] (the
     # parent's live running children, as planned) is what the loop below
-    # holds a parent's turn on.
+    # holds a parent's turn on. BUSY comes from the publisher's @agent_busy
+    # (this read, no fork) while it is alive, else from a fresh agent-status
+    # batch (THE PUBLISHER above; agent-session-lib.sh BUSY'S SOURCE).
+    if as_check; then KIDS_BUSY_FROM=published; else KIDS_BUSY_FROM=batch; fi
+    as_flag "$as_seen"
     kids_plan
     if [ "${#KIDS_CMD[@]}" -gt 0 ]; then
         kids_apply
@@ -3436,6 +3520,11 @@ EOF
     # this only raises/lowers its flag (no fork unless it actually falls).
     [ "$any_workflow" = 1 ] && blink_active=1
     [ "$any_cua" = 1 ] && blink_active=1
+    # The tab bar pulses on the publisher's @agent_motion (agent-status's
+    # `working`: a held turn, a parent working through its kids, Claude's own
+    # busy), which the terms above do not all see. Not while the publisher
+    # is down: its @agent_motion is stale then (the tabs draw no pulse).
+    [ "$any_motion" = 1 ] && [ "$as_dead_ticks" -lt "$AS_DOWN_TICKS" ] && blink_active=1
     if [ "$blink_active" = 1 ]; then
         [ -e "$BLINK_FLAG" ] || : > "$BLINK_FLAG"
     elif [ -e "$BLINK_FLAG" ]; then
@@ -3465,7 +3554,10 @@ EOF
     fi
     # After every write of the tick, @agent_since stamps included, so a reader
     # woken by it sees the whole tick (STATE NOTICE, agent-tab-indicator.sh).
-    [ "$state_moved" = 1 ] && notify_state
+    # On ANY write (changed), not only an @agent_state move: a flag-only
+    # change (@agent_cua, @agent_workflow, the kids options) moves what
+    # `agent-status serve` publishes too (agent-state contract §5.3).
+    { [ "$state_moved" = 1 ] || [ "$changed" = 1 ]; } && notify_state
     # RATE-LIMITED AGENTS: the resume trigger (limit_trigger), after this
     # tick's writes so a limit-tick it spawns reads them.
     limit_trigger

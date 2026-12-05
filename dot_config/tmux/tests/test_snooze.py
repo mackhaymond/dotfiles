@@ -1490,13 +1490,22 @@ class BackMark(unittest.TestCase):
         self.assertEqual(self.t("show", "-w", "-t", self.A2), "")      # no option written at all
 
     def text(self, w, which):
+        # The formats draw agent-status's published status (@agent_glyph,
+        # @agent_tint): publish this private server's raw options first.
+        import test_agent_tab_publish as tab_publish
+        if not tab_publish.HAVE_AS:
+            self.skipTest("a built agent-status required")
+        if not hasattr(self, "pubdir"):
+            self.pubdir = tempfile.mkdtemp(prefix="snzb-pub-")
+            self.addCleanup(shutil.rmtree, self.pubdir, True)
+        tab_publish.publish(self.t("display", "-p", "#{socket_path}"), self.pubdir)
         return self.t("display", "-p", "-t", w, f"#{{E:@catppuccin_window_{which}_text}}")
 
     def test_the_tab_draws_a_peach_alarm_lowest_in_the_slot(self):
         self.t("rename-window", "-t", self.A2, "srv")
         for which in ("default", "current"):
             with self.subTest(which):
-                for o in ("@snooze_back", "@agent_state", "@agent_cua"):
+                for o in ("@snooze_back", "@agent_state", "@agent_cua", "@agent_since"):
                     self.t("set", "-wu", "-t", self.A2, o)
                 self.assertEqual(self.text(self.A2, which), "#[fg=#cdd6f4]srv")
                 self.mark(self.A2)
@@ -1504,11 +1513,17 @@ class BackMark(unittest.TestCase):
                 # An agent tab, idle: the same.
                 self.t("set", "-w", "-t", self.A2, "@agent_state", "idle")
                 self.assertEqual(self.text(self.A2, which), f"#[fg=#fab387]{BACK} #[fg=#fab387]srv")
-                # A hotter glyph takes the slot; the peach label still says it.
-                self.t("set", "-w", "-t", self.A2, "@agent_cua", "1")
+                # A hotter glyph takes the slot (a pause's ⏸); the peach
+                # label still says it. (A bare @agent_cua on an idle agent is
+                # a tail after its turn: agent-status draws no mouse for it.)
+                self.t("set", "-w", "-t", self.A2, "@agent_state", "paused")
                 out = self.text(self.A2, which)
                 self.assertNotIn(BACK, out)
+                self.assertIn("\u23F8", out)
                 self.assertTrue(out.endswith("#[fg=#fab387]srv"), out)
+                self.t("set", "-w", "-t", self.A2, "@agent_cua", "1")
+                self.t("set", "-w", "-t", self.A2, "@agent_state", "idle")
+                self.assertEqual(self.text(self.A2, which), f"#[fg=#fab387]{BACK} #[fg=#fab387]srv")
                 self.t("set", "-wu", "-t", self.A2, "@agent_cua")
                 # On a tinted body (needs-input, done): crust, like every glyph.
                 for state in ("needs-input", "done"):

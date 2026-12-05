@@ -208,15 +208,19 @@ class IndicatorNoticeTests(unittest.TestCase):
         self.assertFalse(self.has_opt("@agent_seen_at"))
         self.assert_notices(1)
 
-    def test_same_state_twice_and_heartbeat_post_nothing_more(self):
+    def test_a_same_state_write_posts_and_a_heartbeat_does_not(self):
         self.set_opt("@agent_state", "idle")
         self.hook("running")
         self.assert_notices(1)
-        self.hook("running")       # same state; only the detail is rewritten
-        self.assert_notices(1)
-        self.run_mode("heartbeat", "claude")
+        # Same state, but set_state still writes (the detail): any write can
+        # move what agent-status publishes (@agent_detail_kind, @agent_ask_*,
+        # @agent_pending, @agent_turn_*), and serve re-derives only on the
+        # notice, so every non-empty write posts one.
+        self.hook("running")
+        self.assert_notices(2)
+        self.run_mode("heartbeat", "claude")   # writes nothing: posts nothing
         self.assertEqual(self.opt("@agent_state"), "running")
-        self.assert_notices(1)
+        self.assert_notices(2)
         self.assertFalse(self.has_opt("@agent_seen_at"))
 
     # --- clear (SessionEnd) ---

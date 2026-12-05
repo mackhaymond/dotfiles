@@ -39,37 +39,31 @@ is_valid_session_name() {
 }
 
 # Append each session's agent rollup to its row: a dot in the colour of its
-# most urgent tab, then counts. Same hues and the same ranking as the tab bar
-# and agent-jump.sh: failed (red) > needs-input (yellow) > done (green; NOT
-# while @agent_workflow is set — that tab renders untinted) > in flight (pink:
-# running, a workflow, or driving an app) > idle. Paused (`paused`, or done/
-# idle with the pause key's @agent_paused flag, folded in the format) ranks
-# with idle, never as needing you (docs/agent-pause.md). A child tab
-# (@agent_child) counts only while it asks or failed. One list-windows for all
-# sessions; fields split on US because an empty option must stay a field.
+# most urgent tab, then counts. The rank is agent-status's, read from the
+# @agent_show it publishes (agent-state contract sections 3 and 5.1), as the
+# tab bar's tint and agent-jump.sh's queue are: failed (red) > needs-you,
+# seen or not (yellow) > done (green) > working (pink) > any other shown
+# state (idle, paused, limited). A window with no @agent_show (agent-status
+# has no record, or is not running) is not counted: no rollup rather than a
+# guess. A child tab (@agent_child) counts only while it asks or failed. One
+# list-windows for all sessions; fields split on US because an empty option
+# must stay a field.
 decorate() {
   local us=$'\x1f'
   # FILENAME, not NR == FNR: with no agent state anywhere the rollup input is
   # EMPTY, NR == FNR then holds for the session list too, every row was
   # swallowed into d[] and the picker showed nothing at all.
   awk -F '\t' 'FILENAME == ARGV[1] { d[$1] = $2; next } { print $1 "\t" d[$1] }' \
-    <(tmux list-windows -a -F "#{session_name}${us}#{?#{&&:#{@agent_paused},#{m/r:^(done|idle)$,#{@agent_state}}},paused,#{@agent_state}}${us}#{@agent_workflow}${us}#{@agent_cua}${us}#{@agent_child}" 2>/dev/null |
+    <(tmux list-windows -a -F "#{session_name}${us}#{@agent_show}${us}#{@agent_child}" 2>/dev/null |
       awk -F "$us" '
-        function rank(st, wf, cua) {
-          if (st == "failed") return 0
-          if (st == "needs-input") return 1
-          if (st == "done" && wf == "") return 2
-          if (st == "running" || wf != "" || cua != "") return 3
-          if (st != "") return 4
-          return 9
-        }
+        BEGIN { R["failed"] = 0; R["needs-you"] = 1; R["done"] = 2; R["working"] = 3 }
         {
-          r = rank($2, $3, $4)
-          if (r == 9) next
+          if ($2 == "") next
+          r = ($2 in R) ? R[$2] : 4
           # An external subagent (@agent_child: its parent is live;
           # docs/agent-tab-indicator.md §8) is folded into its parent, whose
-          # gear already counts its work: counted only while it asks or failed.
-          if ($5 != "" && r > 1) next
+          # show already counts its work: counted only while it asks or failed.
+          if ($3 != "" && r > 1) next
           seen[$1] = 1
           if (!($1 in best) || r < best[$1]) best[$1] = r
           if (r <= 2) need[$1]++

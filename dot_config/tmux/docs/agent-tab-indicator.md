@@ -17,26 +17,61 @@ Each tab carries **three independent channels**:
 | **tab body** | `@catppuccin_window_*_background` | *attention tier* — does it want you? |
 | **glyph slot** | `@catppuccin_window_*_text` | *the exception* — a job the chip can't describe |
 
+**One source (2026-12-05).** The formats never derive status from the raw
+options any more. `agent-status serve` (the agent-state crate, contract
+§5.1/§5.3) publishes per window `@agent_tint` (`fail` / `ask` / `done`: the
+body), `@agent_motion` (`1`: the chip pulses), `@agent_glyph` (`gear` /
+`limit` / `paused` / `cua` / `ask`: the slot), plus `@agent_show`,
+`@agent_loud` and `@agent_busy`; the tab formats, spaces.conf's rollups and
+the space picker only look those up, so the tab bar, the sidebar and the
+pause toast cannot disagree. The states below are agent-status's `show`
+values; the rows name the raw trigger only for orientation. Behaviour that
+moved to the shared rule: a needs-you Mack has already seen (a seen gate, a
+seen raised ask) stays needs-you but QUIET (stock body, a still yellow `◉`
+`#f9e2af` in the slot, no pulse); `done` with the pause key's flag is
+`paused` (`⏸`, not green); a held turn (a blocked Stop, Claude's own busy
+status) is `working` (pulses); a `@agent_cua` left over after the turn ended
+is ignored (no mouse, no pulse; `done` + that tail is plain done); a parent
+whose busy children are all paused shows `⏸`; an asking child tints its
+parent without dropping the parent's own mark. A seen ask is still an OPEN
+ask everywhere else (Mack's rule: it stays listed until he answers, seeing
+it only makes it quiet): the space's dot (`@space_need` counts `@agent_show`
+needs-you), "N needs you" in the space picker and NEEDS YOU all keep it, and
+a child at a seen gate asks its root (`@agent_kids_ask`, the `?` mark) as
+agent-status's `kids.ask` does. The tab bar only RENDERS: the
+publisher's lifecycle and latency are in §2 ("The publisher").
+
+**Publisher down.** No fallback derivation: if no `agent-status serve` has
+been alive for ~20 s (binary missing, or it will not stay up) the watcher
+sets the global `@agent_status_down`, and every agent tab (`@agent_state`
+set) draws stock (no tint, no chip pulse, crust ink off) with a red `!` in
+its glyph slot in place of any status mark; the space rollups (dot, glyph)
+go blank and the watcher stops raising the pulse for `@agent_motion`. Stale
+verdicts must not read as current. The flag clears as soon as a publisher
+answers. Plain shells are unaffected; the stash tint and the snooze mark
+are not statuses and stay.
+
 State by state (unselected tab):
 
 | State | Trigger | Chip | Body | Glyph |
 |---|---|---|---|---|
 | *(none)* | no agent process in the window | blue, solid | stock | — |
 | `idle` | agent open, not working | blue, solid | stock | — |
-| `running` | agent mid-turn | **pink `#f5c2e7` ↔ blue `#89b4fa`, 1 s** | stock | — |
+| `working` | agent mid-turn, a held turn, or own background work / busy children out | **pink `#f5c2e7` ↔ blue `#89b4fa`, 1 s** | stock | — |
 | `running` + cua | agent driving an app | **pink ↔ blue** | stock | blue `󰍽` pulsing |
 | *background workflow* | a Claude Workflow, or a background subagent (the Agent tool), still running after the turn ended | **pink ↔ blue** | stock (green "done" tint suppressed — it isn't really finished) | teal `󰒓` pulsing |
-| `needs-input` | waiting on you: a permission gate or a question (`needs-approval` survives only as the hook MODE name) | crust (yellow digit) | yellow `#f9e2af` | — |
+| `needs-you`, loud | waiting on you: a permission gate or a question (`needs-approval` survives only as the hook MODE name) | crust (yellow digit) | yellow `#f9e2af` | — |
+| `needs-you`, seen | the same ask after Mack looked at it (a seen gate: idle + `@agent_pending`) | blue, solid | stock | yellow `◉` `#f9e2af`, still |
 | `failed` | the turn itself died (`StopFailure`: 529, overloaded) | crust (red digit) | red `#f38ba8` | — |
 | `done` | turn finished | crust (green digit) | green `#a6e3a1` | — |
-| `paused` | a turn end while the pause key's `@agent_paused` is set (see "Paused" in §6) | blue, solid | stock | electric violet `⏸` `#7f6bff`, still |
-| `paused` (or `idle`) + `@agent_limit` | **rate-limited**: a usage limit ended the turn (Claude `StopFailure` `rate_limit`, a Codex `usage_limit_exceeded`), or that limit has lifted and the agent waits for Mack (`@agent_limit_lifted`); see §7 | blue, solid | stock | peach `󱎫` `#fab387`, still (one colour for limited and lifted) |
+| `paused` | a turn end while the pause key's `@agent_paused` is set (see "Paused" in §6); also `done`/`idle` still carrying that flag, and a parent whose busy children are all paused | blue, solid | stock | electric violet `⏸` `#7f6bff`, still |
+| `limited`: `paused` (or `idle`) + `@agent_limit` | **rate-limited**: a usage limit ended the turn (Claude `StopFailure` `rate_limit`, a Codex `usage_limit_exceeded`), or that limit has lifted and the agent waits for Mack (`@agent_limit_lifted`); see §7 | blue, solid | stock | peach `󱎫` `#fab387`, still (one colour for limited and lifted) |
 | *back from a snooze* | any tab (agent or not) its alarm woke (`@snooze_back`, set by `stash.sh wake` / `closed-tabs.sh wake`), until a client lands on it; see docs/spaces.md "Back from a snooze" | — (its state's) | stock | peach `󰀠` `#fab387`, still, lowest in the slot; label peach too on an untinted tab |
 | any | agent has a conversation title | — | — | tab name = `project/short-title`, else `#W` |
 
 **The selected tab never pulses**: solid peach `#fab387` for every ambient state (idle/running/cua/workflow). You are looking at it — the terminal itself is the progress indicator. Attention states still force the chip to crust even when selected, because the digit's fg *is* the bright body tint and needs a dark chip to read; focusing a prompt is not answering it.
 
-**Priorities.** Chip: attention (`needs-*`, `done`) beats motion — a permission prompt raised mid-workflow is a red tab with a *still* chip. `done` + workflow is untinted, so it pulses like any other in-flight window. Glyph: `󰒓` workflow > `󱎫` rate limit > `⏸` paused > `󰍽` cua > `󰀠` back from a snooze > nothing (`󰀠` is not an attention tier: no tint, no pulse, never NEEDS YOU or the glow); on a tinted tab the glyph goes crust and stops pulsing (teal on yellow is unreadable, and a tab at maximum urgency doesn't need a second animation).
+**Priorities.** Chip: attention (any `@agent_tint`) beats motion — a permission prompt raised mid-workflow is a yellow tab with a *still* chip. A turn that ended with work out is `working`, never `done`, so it pulses like any other in-flight window. Glyph (`@agent_glyph`, agent-status's order): `󰒓` workflow > `󱎫` rate limit > `⏸` paused > `󰍽` cua > `◉` seen ask, then `󰀠` back from a snooze > nothing; a gear or mouse pulses only with `@agent_motion` (`󰀠` is not an attention tier: no tint, no pulse, never NEEDS YOU or the glow); on a tinted tab the glyph goes crust and stops pulsing (teal on yellow is unreadable, and a tab at maximum urgency doesn't need a second animation).
 
 **The glyph slot is exclusive, and the gear wins on purpose.** A session that is both driving an app *and* running a background workflow shows only the gear. That asymmetry with CuaNotch is deliberate — in the notch a workflow is an *overlay* that composes with the state, so its popup row renders both (blue dot + teal gear, "done ⚙ workflow"), and a tab has one 2-cell slot. The gear is the one that must survive: it is the **only** carrier of "a fleet is still out", and it outlives the turn, so without it a finished-looking tab silently hides live work. The mouse is a *refinement* of a signal already on screen — cua only happens mid-turn, so the chip is already pulsing "in flight"; suppressing the mouse costs detail, suppressing the gear would cost the fact. Rendering both (4 cells) was considered and rejected: it doubles the width jitter for a rare combination, and the notch popup is the disclosure surface for exactly this (glow = urgency, tab/wings = roster, popup = detail).
 
@@ -1084,6 +1119,38 @@ plus the bare `N.N.N` pattern — Claude's binary is
 version-named and `#{pane_current_command}` reports that, so formats can't
 detect presence). Reconciles:
 
+**The publisher (2026-12-05).** `agent-status serve` is what the tab bar
+draws from (see "One source" at the top). tmux.conf starts it next to the
+watcher (`run-shell -b`, a no-op if `~/.local/bin/agent-status` is missing);
+`serve` is a singleton by itself (`serve.lock` under
+`~/.local/state/agent-status/`, a second start exits 0 at once) and writes
+`serve.pid`. The watcher checks that pid with `kill -0` each tick (a builtin
+`read`, no fork while it is healthy; a NEW pid value costs one
+`ps -o command=` to confirm it really is `agent-status serve`, cached while
+the file names it, so a reused pid is not mistaken for a publisher) and
+restarts a dead one at most every
+10 s (`AS_RESPAWN_EVERY`); after 20 ticks with none alive it sets the global
+`@agent_status_down` (the red `!`), cleared on the first tick one answers.
+`serve` re-derives only on the STATE NOTICE (25 ms debounce; measured
+notice-to-`@agent_show` ~130-165 ms on a private server, the setter's own
+tmux calls included); its 2 s / 30 s timeouts re-check time-based rules
+from its last snapshot without reading tmux, so a raw `@agent_*` write
+that posts no notice stays undrawn until the next notice. For that the
+watcher now posts the notice on any tick that wrote an option
+(`changed`), not only on a state move (a dropped `@agent_cua`, a cleared
+hold), the indicator's `set_state` on every write it makes (a same-state
+`@agent_ask_bg` / `@agent_detail_kind` / `@agent_pending` /
+`@agent_turn_*` write moves verdicts too), agent-pause.py after its orphan
+put-back, `space.sh sync` when `@space_hidden` moves, and `kids_apply`
+after every kids write (the watcher sets
+`KIDS_NO_NOTICE`, its own end-of-tick notice covers it). The watcher's
+per-tick read also carries `@agent_busy` (fed to the kids lib as each row's
+BUSY when the publisher is alive, `KIDS_BUSY_FROM=published`; else a fresh
+`agent-status batch` as before; `kids_reconcile` always asks fresh) and
+`@agent_motion` (raises the blink flag, so a held turn or busy children
+pulse). Derived options are not in resurrect's `PERSIST_WIN_OPTS`: a
+restore starts clean and the first publish fills them.
+
 - agent present, no state → seed `idle`
 - agent present, no `@agent_kind` → the agent's comm (`codex`, `opencode`,
   `grok`, else `claude`; see "Kind at launch" below)
@@ -1673,7 +1740,9 @@ route from a pane to a session.
 Catppuccin builds `window-status-format` **once at load** from **global**
 options — per-window `@catppuccin_*` overrides are impossible. Instead the
 global `@catppuccin_window_default_background` / `_current_background`
-options are set to a nested `#{?…}` conditional on `#{@agent_state}`.
+options are set to a `#{?…}` lookup of the published `#{@agent_tint}`
+(fail red, ask yellow, done green, else stock; `@stash_sel` and
+`@agent_child` first).
 Catppuccin pastes that string into all four tab segments that use
 `$background` (number fg, middle-sep bg, text bg, right-sep fg), so the
 whole tab tints consistently at render time. Constraints: the expression
@@ -1685,13 +1754,16 @@ Side effect of `fill=number`: the window NUMBER's fg is that same
 expression, which would render a pastel digit on the blue/orange accent
 (WCAG contrast 1.2–1.7 — illegible). The companion
 `@catppuccin_window_*_color` conditionals darken the accent to crust
-`#11111b` on attention states so the state-colored digit reads against it.
+`#11111b` under any `@agent_tint` so the state-colored digit reads against it
+(the one dark-ink test, `#{||:#{@stash_sel},#{@agent_tint}}`, is shared by
+the chip, the glyphs, the label and the `↳N` mark).
 
 `@catppuccin_window_*_color` is also the number chip's *background*, which is
 what makes it the motion channel: `_default_color` resolves to
 `#{?#{@agent_blink},#f5c2e7,#89b4fa}` whenever the window is in flight
-(`@agent_workflow` ‖ `@agent_cua` ‖ state `running`), and to plain `#89b4fa`
-otherwise. `_current_color` has no blink branch at all — that is the whole
+(`@agent_motion`, agent-status's `working`), and to plain `#89b4fa`
+otherwise. The watcher keeps `@agent_blink` toggling while any window has
+`@agent_motion` (its per-tick read carries it). `_current_color` has no blink branch at all — that is the whole
 implementation of "the selected tab never pulses". Both keep the crust
 override on attention states, which is checked *first* so attention beats
 motion. Contrast holds on both phases: the unselected digit is surface0
@@ -1708,9 +1780,10 @@ Pink sits 27° from needs-approval red `#f38ba8`, which sounds close but cannot
 collide: attention states force the chip to crust, so a red chip and a pink
 chip never exist on the same surface (and pink is far lighter, 0.638 vs 0.404).
 
-The text options add the exception glyph (teal `󰒓` workflow, peach `󱎫`
-rate-limited, violet `⏸` paused, blue `󰍽` cua, peach `󰀠` back from a
-snooze, nothing otherwise; crust and unpulsed on a tinted tab), a readable
+The text options add the exception glyph, one `#{==:#{@agent_glyph},…}`
+chain (teal `󰒓` gear, peach `󱎫` limit, violet `⏸` paused, blue `󰍽` cua,
+yellow `◉` ask, then peach `󰀠` back from a snooze, nothing otherwise; crust
+and unpulsed on a tinted tab; red `!` instead while `@agent_status_down`), a readable
 fg on bright backgrounds (crust `#11111b`; peach `#fab387` instead of
 `#cdd6f4` on an untinted tab with `@snooze_back`, so the mark reads even
 when a hotter glyph holds the slot), and the summary with `#W` fallback:

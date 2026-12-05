@@ -339,11 +339,19 @@ set -g @catppuccin_window_number_position "left"
 set -g @catppuccin_window_default_fill "number"
 set -g @catppuccin_window_current_fill "number"
 # Agent tab indicator (see docs/agent-tab-indicator.md). Claude Code / Codex
-# hooks + scripts/agent-tab-watcher.sh maintain per-window options
-# @agent_state (idle|running|needs-input|failed|done|paused), @agent_summary,
-# @agent_workflow (a background Claude Workflow OR a background subagent in
-# flight - one gear for both) and @agent_cua (the agent is driving an app
-# through cua-driver); the Catppuccin window formats below render them.
+# hooks + scripts/agent-tab-watcher.sh maintain the RAW per-window options
+# (@agent_state, @agent_workflow, @agent_cua, @agent_paused, the kids
+# options, ...); the formats below never read those for status. ONE program
+# decides what a tab says: `agent-status serve` (agent-state contract §3,
+# §5.1) publishes per window @agent_tint (fail|ask|done: the body),
+# @agent_motion (1: the chip pulses), @agent_glyph (gear|limit|paused|cua|
+# ask: the slot), @agent_show / @agent_loud / @agent_busy, and the formats
+# only look those up - so the tab bar, the sidebar, the space bar and the
+# pause toast cannot disagree. @agent_summary (the label), @agent_child,
+# @stash_sel, @snooze_back and the kids counts are not status and are read
+# as they are. PUBLISHER DOWN: with no live publisher for ~20 s the watcher
+# sets the global @agent_status_down and every agent tab (@agent_state set)
+# draws a red `!` in its glyph slot instead of a status: never a guess.
 #
 # THREE CHANNELS. Each tab says three independent things, one per surface:
 #   NUMBER CHIP ($color)      motion — is this window in flight right now?
@@ -394,12 +402,13 @@ set -g @catppuccin_window_current_fill "number"
 # whole tab consistently — tinting only the text segment would leave stale
 # separator end-caps. The expression must stay space-free and quote-free
 # (catppuccin's option batch reader splits on spaces and strips quotes).
-# Mocha: done=green #a6e3a1, failed=red #f38ba8, needs-input=yellow
-# #f9e2af. running/cua get NO bg change (ambient tier — their signal is the
-# pulsing number chip in the $color options below). A
-# done tab with a background workflow still in flight is NOT tinted green
-# (it isn't really finished) — it falls back to stock and the blinking gear
-# glyph carries the signal. No-state fallbacks (catppuccin stock): SELECTED
+# Mocha, by @agent_tint: done=green #a6e3a1, fail=red #f38ba8, ask=yellow
+# #f9e2af (a LOUD needs-you, or an asking/failed child surfaced on its
+# parent). working/cua get NO bg change (ambient tier — their signal is the
+# pulsing number chip in the $color options below). A turn that ended with
+# background work still out is `working`, not done (agent-status), so it is
+# never green — the blinking gear glyph carries the signal; a needs-you Mack
+# has already seen is QUIET: no tint, a yellow ◉ in the slot. No-state fallbacks (catppuccin stock): SELECTED
 # tab sits on base #1e1e2e (blends into the status bar) and unselected tabs
 # get the surface0 #313244 gray pill.
 #
@@ -409,8 +418,8 @@ set -g @catppuccin_window_current_fill "number"
 # say, and it is a transient mode rather than a status. Mauve #cba6f7 is the one
 # accent nothing else claims as a BODY colour — pink #f5c2e7 is close but only
 # ever appears as a chip — so a mauve tab is unambiguous.
-set -g @catppuccin_window_default_background "#{?#{@stash_sel},#cba6f7,#{?#{@agent_child},#313244,#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{m/r:^@[0-9]+.failed,#{@agent_kids_ask}},#f38ba8,#f9e2af},#{?#{==:#{@agent_state},done},#{?#{@agent_workflow},#313244,#a6e3a1},#{?#{==:#{@agent_state},failed},#f38ba8,#{?#{==:#{@agent_state},needs-input},#f9e2af,#313244}}}}}}"
-set -g @catppuccin_window_current_background "#{?#{@stash_sel},#cba6f7,#{?#{@agent_child},#1e1e2e,#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{m/r:^@[0-9]+.failed,#{@agent_kids_ask}},#f38ba8,#f9e2af},#{?#{==:#{@agent_state},done},#{?#{@agent_workflow},#1e1e2e,#a6e3a1},#{?#{==:#{@agent_state},failed},#f38ba8,#{?#{==:#{@agent_state},needs-input},#f9e2af,#1e1e2e}}}}}}"
+set -g @catppuccin_window_default_background "#{?#{@stash_sel},#cba6f7,#{?#{@agent_child},#313244,#{?#{&&:#{==:#{@agent_tint},fail},#{!:#{@agent_status_down}}},#f38ba8,#{?#{&&:#{==:#{@agent_tint},ask},#{!:#{@agent_status_down}}},#f9e2af,#{?#{&&:#{==:#{@agent_tint},done},#{!:#{@agent_status_down}}},#a6e3a1,#313244}}}}}"
+set -g @catppuccin_window_current_background "#{?#{@stash_sel},#cba6f7,#{?#{@agent_child},#1e1e2e,#{?#{&&:#{==:#{@agent_tint},fail},#{!:#{@agent_status_down}}},#f38ba8,#{?#{&&:#{==:#{@agent_tint},ask},#{!:#{@agent_status_down}}},#f9e2af,#{?#{&&:#{==:#{@agent_tint},done},#{!:#{@agent_status_down}}},#a6e3a1,#1e1e2e}}}}}"
 
 # fill=number locks the window NUMBER's fg to the $background expression
 # above (number block is `#[fg=$background,bg=$color]#I`), which would put a
@@ -419,10 +428,10 @@ set -g @catppuccin_window_current_background "#{?#{@stash_sel},#cba6f7,#{?#{@age
 # #11111b on attention states so the state-colored digit reads against it.
 #
 # $color is ALSO the motion channel: an UNSELECTED tab whose window is in
-# flight (running || cua || workflow) pulses its number chip pink #f5c2e7 ↔
-# blue #89b4fa at 1 s, driven by the same global @agent_blink the watcher
-# already toggles. Blue is the resting accent, so the pulse reads as
-# working↔resting.
+# flight (@agent_motion: agent-status's `working`) pulses its number chip
+# pink #f5c2e7 ↔ blue #89b4fa at 1 s, driven by the same global @agent_blink
+# the watcher already toggles. Blue is the resting accent, so the pulse
+# reads as working↔resting.
 #
 # PINK, not mauve (2026-08-19 — mauve read as too subtle, and the numbers say
 # why): mauve #cba6f7 and blue #89b4fa have near-identical relative luminance
@@ -435,28 +444,29 @@ set -g @catppuccin_window_current_background "#{?#{@stash_sel},#cba6f7,#{?#{@age
 # cannot collide — attention states force the chip to CRUST, so a red chip and
 # a pink chip never exist on the same surface (and pink is far lighter, 0.638
 # vs 0.404). Digit contrast improves too: 8.2:1 on pink vs 6.2:1 on mauve.
-# Priority: attention beats motion — needs-*/done force crust
+# Priority: attention beats motion — any @agent_tint forces crust
 # regardless, because the digit's own fg is the bright body tint and needs a
 # dark chip to read at all. (A permission prompt raised while a background
 # workflow runs is therefore a yellow tab with a still chip and a gear glyph.)
-# done+workflow is not tinted, so it pulses like any other in-flight window.
 # The SELECTED tab never pulses: it is solid peach for every ambient state —
 # you are looking at it, the terminal itself is the progress indicator, and a
 # blinking chip under your cursor is just noise.
 #
-# @stash_sel rides the SAME "use dark ink" test that needs-*/failed use, here
-# and in the _text options below (8 places in all). That one test is what makes
+# @stash_sel rides the SAME "use dark ink" test the tints use,
+# #{||:#{@stash_sel},#{@agent_tint}}, here and in the _text options below.
+# That one test is what makes
 # the range tint work without a second set of colour rules: the mauve body is a
 # bright tint like theirs, so everything drawn ON it — chip, glyphs, label —
 # needs crust for the same reason and by the same branch. Tinting the body
 # alone would have left a done tab's dark text on… a light background it was
 # already dark for, but an ordinary tab's #cdd6f4 label unreadable on mauve.
-set -g @catppuccin_window_default_color "#{?#{@stash_sel},#11111b,#{?#{@agent_child},#89b4fa,#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#11111b,#{?#{==:#{@agent_state},done},#{?#{@agent_workflow},#{?#{@agent_blink},#f5c2e7,#89b4fa},#11111b},#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#{?#{@agent_blink},#f5c2e7,#89b4fa},#{?#{@agent_cua},#{?#{@agent_blink},#f5c2e7,#89b4fa},#{?#{==:#{@agent_state},running},#{?#{@agent_blink},#f5c2e7,#89b4fa},#89b4fa}}}}}}}}"
-set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_child},#fab387,#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#11111b,#{?#{==:#{@agent_state},done},#{?#{@agent_workflow},#fab387,#11111b},#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#fab387}}}}}"
+set -g @catppuccin_window_default_color "#{?#{@stash_sel},#11111b,#{?#{@agent_child},#89b4fa,#{?#{&&:#{@agent_tint},#{!:#{@agent_status_down}}},#11111b,#{?#{&&:#{@agent_motion},#{!:#{@agent_status_down}}},#{?#{@agent_blink},#f5c2e7,#89b4fa},#89b4fa}}}}"
+set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_child},#fab387,#{?#{&&:#{@agent_tint},#{!:#{@agent_status_down}}},#11111b,#fab387}}}"
 
-# Tab text: the glyph slot, then the summary. The slot is EXCEPTIONS ONLY —
-# priority background workflow > rate limit > paused > computer use > back
-# from a snooze > nothing. Ordinary states
+# Tab text: the glyph slot, then the summary. The slot is EXCEPTIONS ONLY,
+# agent-status's @agent_glyph — priority background workflow > rate limit >
+# paused > computer use > a seen ask (◉ yellow #f9e2af) — then back from a
+# snooze > nothing. Ordinary states
 # (idle, running, and every attention state) render NO glyph: the chip pulse
 # says "in flight" and the body tint says "wants you", so a robot or a ● would
 # only restate what the colors already carry, and both cost 2 cells.
@@ -465,15 +475,17 @@ set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_ch
 #   󰍽 (nf-md-mouse U+F037D) blue #89b4fa — the agent is driving an app through
 #                           cua-driver (see the palette note above for why cua
 #                           lives here and not in the chip).
-#   ⏸ (U+23F8)              electric violet #7f6bff — @agent_state `paused`: stopped by
+#   ⏸ (U+23F8)              electric violet #7f6bff — @agent_glyph `paused`: stopped by
 #                           the pause key (docs/agent-pause.md, "The paused
 #                           state"). Neither attention nor motion, so the body
 #                           stays stock and the chip solid; the glyph is the
-#                           only mark, and it never pulses. It beats the mouse
-#                           (a lingering 60 s cua flag must not hide a pause),
-#                           never the gear. Same violet on every surface.
-#   󱎫 (nf-md-timer_sand U+F13AB)  peach #fab387 — a `paused` OR `idle` window
-#                           that carries @agent_limit: RATE-LIMITED (or lifted
+#                           only mark, and it never pulses. It beats the mouse,
+#                           never the gear (agent-status: gear iff work is out,
+#                           ⏸ iff nothing is). It also shows on a parent whose
+#                           busy children are all paused, and on a done agent
+#                           the pause key flagged. Same violet on every surface.
+#   󱎫 (nf-md-timer_sand U+F13AB)  peach #fab387 — @agent_glyph `limit`: a paused
+#                           or idle window with @agent_limit: RATE-LIMITED (or lifted
 #                           and waiting for Mack: the same mark, told apart in
 #                           words by the sidebar and CuaNotch; idle is the
 #                           engine's paused -> idle at its RESUME, when that
@@ -484,6 +496,10 @@ set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_ch
 #                           Colour and glyph live in ONE place, the two
 #                           @agent_limit_* globals just below - the formats
 #                           read them.
+#   ◉ (U+25C9)              yellow #f9e2af — @agent_glyph `ask`: a needs-you
+#                           Mack has already looked at (a seen gate, a seen
+#                           raised ask). It still needs him, so it stays in
+#                           NEEDS YOU, but it is QUIET: no tint, no pulse.
 #   󰀠 (nf-md-alarm U+F0020) peach #fab387 — @snooze_back: the tab came back
 #                           by itself when its snooze alarm fired (stash.sh /
 #                           closed-tabs.sh wake), until a client lands on it
@@ -509,16 +525,18 @@ set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_ch
 # was considered and rejected: double the width jitter for a rare pair, and the
 # notch popup is the detail surface for precisely this case.
 # agent-tab-watcher.sh toggles the global @agent_blink each second while
-# anything is running/driving/workflowing; each pulsing glyph alternates
+# anything is in flight (any @agent_motion); a gear or mouse on a window
+# with @agent_motion alternates
 # between its hue and a ~68% BRIGHTNESS copy of that same hue (dim blue
 # #5d7aaa, dim teal #659a91). Never blink a GLYPH between two different hues:
 # mid-pulse it then reads as some other state (this is why the chip, whose
 # resting blue means "no agent working", can pulse pink↔blue and a glyph
 # cannot). On a TINTED tab the glyph goes crust #11111b and stops pulsing —
 # teal on yellow/red is unreadable, and a tab already at maximum urgency does
-# not need a second animation. Then a fg readable on the bright attention
-# backgrounds (crust #11111b; light #cdd6f4 when a workflow suppressed the
-# done tint), then the agent summary ("project/short title") with #W fallback.
+# not need a second animation; without @agent_motion (a quiet ask holding a
+# gear) it sits steady at its full hue. Then a fg readable on the bright
+# attention backgrounds (crust #11111b under any @agent_tint), then the agent
+# summary ("project/short title") with #W fallback.
 # Tabs are NOT width-stabilised: the slot's 2 cells appear and vanish with the
 # workflow/cua flags and shove later tabs. Deliberate — those flags flip rarely
 # (once per workflow, not per turn), and reserving a blank for every agent
@@ -527,7 +545,7 @@ set -g @catppuccin_window_current_color "#{?#{@stash_sel},#11111b,#{?#{@agent_ch
 # RATE-LIMITED MARK: the ONE place its colour and glyph are defined. The two
 # _text formats below render #{@agent_limit_fg} and #{@agent_limit_glyph}
 # for a paused or idle window with @agent_limit, limited and lifted alike (one
-# colour, no pulse). The palette must match CuaNotch's dev/check-invariants §65, whose
+# colour, no pulse; @agent_glyph `limit`). The palette must match CuaNotch's dev/check-invariants §65, whose
 # checker reads the hex from the @agent_limit_fg line: change both or neither.
 set -g @agent_limit_fg "#fab387"
 set -g @agent_limit_glyph "󱎫"
@@ -541,17 +559,17 @@ set -g @agent_limit_glyph "󱎫"
 # " ↳3?" while @agent_kids_ask names an asking or failed descendant. The ask's
 # colour stays where it was (the yellow/red body tint above); the mark adds no
 # tint and never pulses. Ink: crust on every tinted body (the same dark-ink
-# test as the label: @stash_sel, an ask, needs-*/failed, a green done with no
-# workflow), grey #6c7086 (the child ↳'s grey) otherwise; a child's body is
+# test as the label: @stash_sel or any @agent_tint), grey #6c7086 (the child
+# ↳'s grey) otherwise; a child's body is
 # never tinted, so on a child it is grey but for @stash_sel. Both _text
 # formats end BOTH branches with #{E:@agent_kids_tab} (an intermediate child
 # drawn while current shows its own subtree's ↳N), so this is the one
 # place it is defined (catppuccin's batch reader never sees it; it is expanded
-# per window). It tests no new @agent_state, so cua-notch check-invariants §65
-# has nothing new to pair.
-set -g @agent_kids_tab "#{?#{||:#{@agent_kids_sub},#{@agent_kids}},#[fg=#{?#{@stash_sel},#11111b,#{?#{@agent_child},#6c7086,#{?#{||:#{@agent_kids_ask},#{||:#{m:needs-*,#{@agent_state}},#{||:#{==:#{@agent_state},failed},#{&&:#{==:#{@agent_state},done},#{!:#{@agent_workflow}}}}}},#11111b,#6c7086}}}] ↳#{?#{@agent_kids_sub},#{s/[^0-9].*//:@agent_kids_sub},#{s/[^0-9].*//:@agent_kids}}#{?#{@agent_kids_ask},?,},}"
-set -g @catppuccin_window_default_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{@agent_workflow},#[fg=#11111b]󰒓 ,}#[fg=#11111b]#{?#{n:#{@agent_summary}},#{@agent_summary},#W},#{?#{@agent_workflow},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_blink},#94e2d5,#659a91}}]󰒓 ,#{?#{&&:#{@agent_limit},#{||:#{==:#{@agent_state},paused},#{==:#{@agent_state},idle}}},#[fg=#{?#{@stash_sel},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_state},paused},#[fg=#{?#{@stash_sel},#11111b,#7f6bff}]⏸ ,#{?#{@agent_cua},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{==:#{@agent_state},done},#11111b,#{?#{@agent_blink},#89b4fa,#5d7aaa}}}]󰍽 ,#{?#{@snooze_back},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{||:#{==:#{@agent_state},failed},#{==:#{@agent_state},done}}}},#11111b,#fab387}]󰀠 ,}}}}}#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#{?#{@snooze_back},#fab387,#cdd6f4},#{?#{==:#{@agent_state},done},#11111b,#{?#{@snooze_back},#fab387,#cdd6f4}}}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}}#{E:@agent_kids_tab}}"
-set -g @catppuccin_window_current_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_kids_ask},#{!:#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}}},#{?#{@agent_workflow},#[fg=#11111b]󰒓 ,}#[fg=#11111b]#{?#{n:#{@agent_summary}},#{@agent_summary},#W},#{?#{@agent_workflow},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_blink},#94e2d5,#659a91}}]󰒓 ,#{?#{&&:#{@agent_limit},#{||:#{==:#{@agent_state},paused},#{==:#{@agent_state},idle}}},#[fg=#{?#{@stash_sel},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_state},paused},#[fg=#{?#{@stash_sel},#11111b,#7f6bff}]⏸ ,#{?#{@agent_cua},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{==:#{@agent_state},done},#11111b,#{?#{@agent_blink},#89b4fa,#5d7aaa}}}]󰍽 ,#{?#{@snooze_back},#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{||:#{==:#{@agent_state},failed},#{==:#{@agent_state},done}}}},#11111b,#fab387}]󰀠 ,}}}}}#[fg=#{?#{||:#{@stash_sel},#{||:#{m:needs-*,#{@agent_state}},#{==:#{@agent_state},failed}}},#11111b,#{?#{@agent_workflow},#{?#{@snooze_back},#fab387,#cdd6f4},#{?#{==:#{@agent_state},done},#11111b,#{?#{@snooze_back},#fab387,#cdd6f4}}}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}}#{E:@agent_kids_tab}}"
+# per window). It tests no status of its own, so cua-notch check-invariants
+# §65 has nothing new to pair.
+set -g @agent_kids_tab "#{?#{||:#{@agent_kids_sub},#{@agent_kids}},#[fg=#{?#{@stash_sel},#11111b,#{?#{@agent_child},#6c7086,#{?#{&&:#{@agent_tint},#{!:#{@agent_status_down}}},#11111b,#6c7086}}}] ↳#{?#{@agent_kids_sub},#{s/[^0-9].*//:@agent_kids_sub},#{s/[^0-9].*//:@agent_kids}}#{?#{@agent_kids_ask},?,},}"
+set -g @catppuccin_window_default_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_status_down},#{@agent_state}},#[fg=#{?#{@stash_sel},#11111b,#f38ba8}]! ,#{?#{==:#{@agent_glyph},gear},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{?#{&&:#{@agent_motion},#{!:#{@agent_status_down}}},#{?#{@agent_blink},#94e2d5,#659a91},#94e2d5}}]󰒓 ,#{?#{==:#{@agent_glyph},limit},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_glyph},paused},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#7f6bff}]⏸ ,#{?#{==:#{@agent_glyph},cua},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{?#{&&:#{@agent_motion},#{!:#{@agent_status_down}}},#{?#{@agent_blink},#89b4fa,#5d7aaa},#89b4fa}}]󰍽 ,#{?#{==:#{@agent_glyph},ask},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#f9e2af}]◉ ,#{?#{@snooze_back},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#fab387}]󰀠 ,}}}}}}}#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{?#{@snooze_back},#fab387,#cdd6f4}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab}}"
+set -g @catppuccin_window_current_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel},#11111b,#6c7086}]↳ #[fg=#{?#{@stash_sel},#11111b,#cdd6f4}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab},#{?#{&&:#{@agent_status_down},#{@agent_state}},#[fg=#{?#{@stash_sel},#11111b,#f38ba8}]! ,#{?#{==:#{@agent_glyph},gear},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{?#{&&:#{@agent_motion},#{!:#{@agent_status_down}}},#{?#{@agent_blink},#94e2d5,#659a91},#94e2d5}}]󰒓 ,#{?#{==:#{@agent_glyph},limit},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{@agent_limit_fg}}]#{@agent_limit_glyph} ,#{?#{==:#{@agent_glyph},paused},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#7f6bff}]⏸ ,#{?#{==:#{@agent_glyph},cua},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{?#{&&:#{@agent_motion},#{!:#{@agent_status_down}}},#{?#{@agent_blink},#89b4fa,#5d7aaa},#89b4fa}}]󰍽 ,#{?#{==:#{@agent_glyph},ask},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#f9e2af}]◉ ,#{?#{@snooze_back},#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#fab387}]󰀠 ,}}}}}}}#[fg=#{?#{||:#{@stash_sel},#{&&:#{@agent_tint},#{!:#{@agent_status_down}}}},#11111b,#{?#{@snooze_back},#fab387,#cdd6f4}}]#{?#{n:#{@agent_summary}},#{@agent_summary},#W}#{E:@agent_kids_tab}}"
 # end catppuccin
 
 # Agent tab indicator runtime: presence/GC watcher daemon (singleton), and
@@ -568,6 +586,13 @@ set -g @catppuccin_window_current_text "#{?#{@agent_child},#[fg=#{?#{@stash_sel}
 # watcher's once-a-second seen-it backstop caught it. client-session-changed
 # expands #{window_id} in the session the client just arrived in.
 run-shell -b "bash #{HOME}/.config/tmux/scripts/agent-tab-watcher.sh"
+# THE PUBLISHER (agent-state contract §5.3): `agent-status serve`, the one
+# writer of the @agent_tint/_glyph/_motion/_show/_loud/_busy the tab formats
+# above read. Once per server: a reload's second copy finds serve.lock held
+# and exits 0, and it does nothing on any server but the default one (scratch
+# `tmux -L` servers that source this file start nothing). The watcher
+# restarts it if it dies, and flags @agent_status_down if it will not run.
+run-shell -b '[ -x "$HOME/.local/bin/agent-status" ] && exec "$HOME/.local/bin/agent-status" serve >/dev/null 2>&1'
 set-hook -g after-select-window 'run-shell -b "#{HOME}/.config/tmux/scripts/agent-tab-indicator.sh clear-current #{window_id}"'
 set-hook -g 'client-session-changed[0]' 'run-shell -b "#{HOME}/.config/tmux/scripts/agent-tab-indicator.sh clear-current #{window_id}"'
 # CuaNotch (notch glow indicator): instant visit acknowledgment — dismisses a

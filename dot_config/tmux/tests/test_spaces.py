@@ -45,6 +45,9 @@ WEZTERM =HERE.parent / "wezterm" / "wezterm.lua.tmpl"
 TMUX = shutil.which("tmux")
 HIDDEN = "agents tasks stash scratch btop-popup pending"
 COLS, ROWS = 140, 20
+# agent-status's outputs: writing these is not a raw status change.
+PUBLISHED = ("@agent_show", "@agent_loud", "@agent_tint", "@agent_motion", "@agent_glyph", "@agent_busy",
+             "@agent_blink", "@agent_status_down")
 
 
 def conf_line(prefix):
@@ -362,6 +365,7 @@ class Server(unittest.TestCase):
         self.env["TERM"] = "xterm-256color"
         self.env["XDG_STATE_HOME"] = os.path.join(self.tmp, "state")   # notify.sh's log too
         self.env["AGENT_FOCUS_NOTICE"] = ""                             # notify.sh posts nothing
+        self.env["AGENT_STATE_NOTICE"] = ""                             # nor space.sh's state notice
         self.home_dir = os.path.realpath(self.tmp)
         self.registry = os.path.join(self.tmp, "spaces.tsv")
         self.path = None
@@ -395,7 +399,21 @@ class Server(unittest.TestCase):
                            capture_output=True, text=True, timeout=10)
         if check and r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
+        if self.path and args and args[0] in ("set", "set-option") and any(
+                isinstance(a, str) and a.startswith("@agent_") and a not in PUBLISHED for a in args[1:]):
+            self.publish()
         return r.stdout.strip()
+
+    def publish(self):
+        """The bar draws agent-status's published @agent_tint/@agent_glyph/
+        @agent_busy (contract §5.3), so a raw @agent_* write is followed by
+        one real `agent-status publish` on this private server, as the live
+        STATE NOTICE would. No built binary: the test is skipped, loudly (a
+        silent no-op would leave every status assertion to fail)."""
+        import test_agent_tab_publish as tab_publish
+        if not tab_publish.HAVE_AS:
+            self.skipTest("a built agent-status is required to draw agent status (%s)" % tab_publish.AGENT_STATUS)
+        tab_publish.publish(self.path, os.path.join(self.tmp, "agent-status"))
 
     def source(self):
         self.t("source-file", str(SPACES))
@@ -1546,6 +1564,34 @@ class Spaces(Server):
         self.assertEqual(self.alerts(), [("#f38ba8", "3")])
         self.t("switch-client", "-c", self.client, "-t", "zed")
         self.wait(self.alerts, [("#f9e2af", "1")])               # main needs-input, now elsewhere
+
+    def test_a_hidden_flag_move_posts_the_state_notice(self):
+        # agent-status leaves hidden sessions out of the rollups, so sync's
+        # @space_hidden write is a state change: one STATE NOTICE, and none
+        # when nothing moved.
+        fake = Path(self.tmp) / "fakebin"
+        fake.mkdir()
+        log = Path(self.tmp) / "notices"
+        (fake / "notifyutil").write_text('#!/bin/sh\necho "$*" >> %s\n' % log)
+        (fake / "notifyutil").chmod(0o755)
+        env = dict(self.script_env(), PATH="%s:%s" % (fake, self.env["PATH"]),
+                   AGENT_STATE_NOTICE="com.example.test.space-state")
+        run = lambda: subprocess.run(["bash", str(SCRIPT), "sync"], env=env, capture_output=True, text=True,
+                                     timeout=20)
+        # (A hook's own sync, still in flight from setUp, may put the flag
+        # back first: then ours had nothing to move. Try again.)
+        for _ in range(10):
+            self.t("set", "-u", "-t", "agents", "@space_hidden")
+            self.assertEqual(run().returncode, 0)
+            self.assertEqual(self.t("show", "-t", "agents", "-qv", "@space_hidden"), "1")
+            if log.exists():
+                break
+            time.sleep(0.3)
+        self.assertIn("-p com.example.test.space-state", log.read_text().splitlines())
+        log.unlink()
+        self.assertEqual(run().returncode, 0)
+        self.assertNotIn("-p com.example.test.space-state",
+                         log.read_text().splitlines() if log.exists() else [])
 
     def test_hidden_session_shows_its_name_and_alerts_but_no_shells(self):
         self.t("switch-client", "-c", self.client, "-t", "agents")

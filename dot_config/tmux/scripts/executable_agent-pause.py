@@ -438,11 +438,10 @@ def mark_paused(panes, on, repause=False, stamp=None, unless_limited=False):
                         "if-shell", "-F", "-t", p, "#{==:#{@agent_state},paused}",
                         "set-option -w -t %s @agent_state idle" % p]
             tmux(*cmds, check=False)
-        # The sidebar redraws on this notification instead of its 5 s poll.
-        subprocess.run(["notifyutil", "-p", "com.mackhaymond.tmux.agent-state"],
-                       capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         pass
+    # The flag moves verdicts (agent-status publishes from it): say so.
+    post_state_change()
 
 
 # ------------------------------------------------------ agent identity
@@ -1128,15 +1127,21 @@ def finish_pause(client, prog, targets, unidentified):
     # stays so: its own flag back, an orphan again (void_pause) - unless it
     # was marked limited meanwhile, whose <since> must stand (RATE LIMITS).
     # One call per pane, the test in it, as everywhere.
+    reflagged = False
     for t in bad:
         if t.get("orphan_flag"):
             p, stamp = t["pane_id"], str(int(t["orphan_flag"]))
+            reflagged = True
             try:
                 tmux("if-shell", "-F", "-t", p, "#{?#{@agent_limit},0,1}",
                      "set-option -w -t %s @agent_paused %s ; set-option -w -t %s @agent_pause_voided %d"
                      % (p, stamp, p, int(time.time())), check=False)
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
+    if reflagged:
+        # After mark_paused's notice (and mark_paused([]) posts none): the
+        # put-back flag is a paused verdict again.
+        post_state_change()
     for t in targets:
         t.pop("orphan_flag", None)
     held = [t for t in ok if t["result"] == "held"]
@@ -1489,10 +1494,15 @@ def under_lock(client, fn):
 
 
 def post_state_change():
-    """The sidebar and CuaNotch redraw on this instead of their next poll."""
+    """The STATE NOTICE: agent-status serve republishes on it (the tab bar,
+    the spaces), and the sidebar and CuaNotch redraw instead of their next
+    poll. $AGENT_STATE_NOTICE names it (empty: post nothing), as in every
+    other writer, so a test can isolate it."""
+    name = os.environ.get("AGENT_STATE_NOTICE", "com.mackhaymond.tmux.agent-state")
+    if not name:
+        return
     try:
-        subprocess.run(["notifyutil", "-p", "com.mackhaymond.tmux.agent-state"],
-                       capture_output=True, timeout=5)
+        subprocess.run(["notifyutil", "-p", name], capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         pass
 

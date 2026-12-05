@@ -21,7 +21,11 @@ import time
 import unittest
 from pathlib import Path
 
+import shutil
+import tempfile
+
 import test_agent_origin as ao
+import test_agent_tab_publish as tab_publish
 from test_agent_state_notice import write_exe
 
 TMUX_CONF = ao.SCRIPTS.parent / "tmux.conf.tmpl"
@@ -433,9 +437,10 @@ os.execv(real, [real] + sys.argv[1:])
         self.assertNotIn("@agent_paused", o)
 
 
-@unittest.skipUnless(ao.REAL_TMUX, "tmux executable required")
+@unittest.skipUnless(ao.REAL_TMUX and tab_publish.HAVE_AS, "tmux and a built agent-status required")
 class PausedGlyphTests(unittest.TestCase):
-    """tmux.conf.tmpl's tab formats, rendered by a real private tmux."""
+    """tmux.conf.tmpl's tab formats, rendered by a real private tmux. They draw agent-status's
+    published @agent_glyph / @agent_tint, so every render runs the real `agent-status publish`."""
 
     @classmethod
     def setUpClass(cls):
@@ -456,16 +461,19 @@ class PausedGlyphTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.win, self.socket = r.stdout.strip().split("|")
         self.addCleanup(self.kill)
+        self.dir = tempfile.mkdtemp(prefix="paused-glyph-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
 
     def kill(self):
         subprocess.run(self.tm + ["kill-server"], capture_output=True, timeout=5)
         Path(self.socket).unlink(missing_ok=True)
 
     def render(self, name, **opts):
-        for k in ("@agent_state", "@agent_workflow", "@agent_cua", "@stash_sel", "@agent_summary"):
+        for k in ("@agent_state", "@agent_workflow", "@agent_cua", "@stash_sel", "@agent_summary", "@agent_paused"):
             subprocess.run(self.tm + ["set-option", "-uw", "-t", self.win, k], capture_output=True, timeout=5)
         for k, v in opts.items():
             subprocess.run(self.tm + ["set-option", "-w", "-t", self.win, k, v], check=True, timeout=5)
+        tab_publish.publish(self.socket, self.dir)
         r = subprocess.run(self.tm + ["display-message", "-p", "-t", self.win, self.fmt[name]],
                            text=True, capture_output=True, timeout=5)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -485,6 +493,10 @@ class PausedGlyphTests(unittest.TestCase):
                 self.assertIn("⏸", out); self.assertNotIn("󰍽", out)
                 out = self.render(name, **{"@agent_state": "paused", "@stash_sel": "1"})
                 self.assertTrue(out.startswith("#[fg=#11111b]⏸ "), out)
+                # The shared rule: done with the pause key's flag IS paused
+                # (it used to render a green done tab).
+                out = self.render(name, **{"@agent_state": "done", "@agent_paused": "1700000000"})
+                self.assertTrue(out.startswith("#[fg=#7f6bff]⏸ "), out)
 
     def test_paused_is_neither_attention_nor_motion(self):
         # Stock body, solid chip: exactly what idle renders.

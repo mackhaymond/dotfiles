@@ -829,7 +829,11 @@ set_state() {
     fi
     ss_wrote=1
     [ "$cur" = "$new" ] || tmux refresh-client -S 2>/dev/null || true
-    { [ "$cur" != "$new" ] || [ "$so" = 1 ]; } && notify_state
+    # Every write here can move a verdict agent-status publishes, a
+    # same-state one too (@agent_ask_bg/_from, @agent_detail_kind,
+    # @agent_pending, @agent_turn_*), and serve re-derives only on the
+    # notice: post it whenever the list was non-empty (it was, to get here).
+    notify_state
     # DELEGATED CHILDREN: a child's state moved, so its parent's @agent_kids /
     # @agent_kids_ask may have - reconciled now, not a watcher tick later.
     # KIDS_PARENT is read with the hook body's `watched` (never by the

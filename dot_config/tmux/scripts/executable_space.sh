@@ -105,6 +105,13 @@ CLIENT=""
 # The Rust sidebar redraws at once on this Darwin notification; posted after
 # anything it shows changes (a space closed, created or recreated, a tab moved).
 notify() { command -v notifyutil >/dev/null 2>&1 && notifyutil -p com.mackhaymond.tmux.focus >/dev/null 2>&1; return 0; }
+# The STATE NOTICE (agent-status serve republishes on it); $AGENT_STATE_NOTICE
+# names it, empty posts nothing.
+notify_state() {
+  local name="${AGENT_STATE_NOTICE-com.mackhaymond.tmux.agent-state}"
+  [[ -n "$name" ]] && command -v notifyutil >/dev/null 2>&1 && notifyutil -p "$name" >/dev/null 2>&1
+  return 0
+}
 # Messages go through notify.sh: a toast in the agent sidebar when one is open
 # for the client, else tmux's own display-message (its header has the rest).
 # NOTIFY_SH names another (tests); beside this script it is notify.sh
@@ -446,15 +453,15 @@ cmd_sync() {
     (($(reg_find "${S_NAME[i]}") >= 0)) && continue
     order+=("$i")
   done
-  local want ri2
+  local want ri2 hid_moved=0
   for i in "${!S_ID[@]}"; do
     if is_hidden_name "${S_NAME[i]}"; then
-      [[ "${S_HID[i]}" == "1" ]] || add set-option -t "${S_ID[i]}" @space_hidden 1
+      [[ "${S_HID[i]}" == "1" ]] || { add set-option -t "${S_ID[i]}" @space_hidden 1; hid_moved=1; }
       [[ -z "${S_IDX[i]}" ]] || add set-option -u -t "${S_ID[i]}" @space_index
       [[ -z "${S_KEY[i]}" ]] || add set-option -u -t "${S_ID[i]}" @space_key
       [[ -z "${S_COLOR[i]}" ]] || add set-option -u -t "${S_ID[i]}" @space_color
     else
-      [[ -z "${S_HID[i]}" ]] || add set-option -u -t "${S_ID[i]}" @space_hidden
+      [[ -z "${S_HID[i]}" ]] || { add set-option -u -t "${S_ID[i]}" @space_hidden; hid_moved=1; }
       # @space_color: the registry's (an unregistered space keeps what it
       # has until it is registered; main's is fixed).
       want=""
@@ -496,6 +503,9 @@ cmd_sync() {
     while IFS= read -r c; do [[ -n "$c" ]] && add refresh-client -S -t "$c"; done <<<"$clients"
     run_args
   fi
+  # @space_hidden decides what agent-status counts (a hidden session's
+  # windows are excluded from the rollups): a move is a state change.
+  ((hid_moved)) && notify_state
   if ((struct)); then
     add_panes
     # One call each: a failing command ends a tmux command list.

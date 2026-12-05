@@ -8,6 +8,13 @@ set, with no tint of its own. Also the home dashboard (space-dash.sh: kids
 indented under their parent) and the space picker's rollup
 (mru-session-switch.sh: kids counted only while they ask or failed).
 
+Status on the tab is agent-status's (agent-state contract §5.1): the formats
+read the published @agent_tint / @agent_glyph / @agent_motion, never the raw
+@agent_state. TabFormatTests set those published options directly (the
+format is the subject); RealBarTests and SpacePickerTests run the real
+`agent-status publish` against the private server first (skipped without a
+built binary), as test_mru_session_switch.py does.
+
 Every case runs a PRIVATE tmux: TMUX/TMUX_PANE dropped from the environment,
 a private TMUX_TMPDIR, `-L <unique>` and `-f /dev/null`, killed by its socket
 path in cleanup. The live server is never touched. Each generated snippet is
@@ -28,6 +35,8 @@ SCRIPTS = HERE / "scripts"
 REAL_TMUX = shutil.which("tmux")
 CATPPUCCIN = Path.home() / ".config/tmux/plugins/tmux/catppuccin.tmux"
 STYLE = re.compile(r"#\[[^\]]*\]")
+AGENT_STATUS = Path(os.environ.get("AGENT_STATUS_BIN")
+                    or Path.home() / ".cache/agent-state/target/release/agent-status")
 
 
 def visible(s):
@@ -111,6 +120,17 @@ class Server:
         e["PATH"] = "%s:%s" % (self.bin, e.get("PATH", "/usr/bin:/bin"))
         return e
 
+    def publish(self):
+        """The real `agent-status publish` on THIS server: its state, session
+        and pause dirs private, no notice posted."""
+        for d in ("status", "sessions", "pause"):
+            (self.dir / d).mkdir(exist_ok=True)
+        env = dict(self.env, AGENT_STATUS_TMUX_SOCKET=self.socket, AGENT_STATUS_DIR=str(self.dir / "status"),
+                   AGENT_STATUS_CLAUDE_SESSIONS=str(self.dir / "sessions"),
+                   AGENT_PAUSE_STATE_DIR=str(self.dir / "pause"), AGENT_STATUS_NOTICE="", AGENT_STATE_NOTICE="")
+        r = subprocess.run([str(AGENT_STATUS), "publish"], env=env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+
 
 def load_tab_options(srv):
     """Every option the tab formats read: the catppuccin window options, the
@@ -145,27 +165,29 @@ class TabFormatTests(unittest.TestCase):
         self.s.set(w, **{k: v for k, v in opts.items() if v is not None})
         return self.s.tmux("display-message", "-p", "-t", w, self.fmt[name])
 
+    # What agent-status publishes for the cases below (contract §3 tab-bar
+    # values): a working window with its own work out (gear, pulse).
+    WORKING_GEAR = {"@agent_show": "working", "@agent_motion": "1", "@agent_glyph": "gear", "@agent_busy": "run"}
+
     def test_child_text_is_unchanged(self):
         # Never drawn now (the wrapper), but under the stash tint it is: the
-        # plain grey ↳ tab, as before.
-        for state in ("running", "done", "needs-input", "failed"):
+        # plain grey ↳ tab, whatever its own published status.
+        for tint in ("fail", "ask", "done", None):
+            pub = dict(self.WORKING_GEAR, **{"@agent_tint": tint, "@agent_child": "@1"})
             for name in ("default_background", "current_background", "default_color", "current_color"):
-                with self.subTest(state=state, name=name):
-                    self.assertEqual(self.render(name, **{"@agent_state": state, "@agent_child": "@1",
-                                                          "@agent_workflow": "1"}),
-                                     self.render(name))
+                with self.subTest(tint=tint, name=name):
+                    self.assertEqual(self.render(name, **pub), self.render(name))
             for name in ("default_text", "current_text"):
-                out = self.render(name, **{"@agent_state": state, "@agent_child": "@1", "@agent_summary": "p/kid",
-                                           "@agent_workflow": "1", "@agent_cua": "1"})
+                out = self.render(name, **dict(pub, **{"@agent_summary": "p/kid"}))
                 self.assertEqual(out, "#[fg=#6c7086]↳ #[fg=#cdd6f4]p/kid")
 
     def test_intermediate_child_shows_its_own_subtree(self):
         # Drawn while current: an intermediate child's own ↳N, grey on its
         # untinted body whatever its state; crust only under the stash tint.
-        for state in ("running", "needs-input", "failed"):
+        for tint in ("fail", "ask", None):
             for name in ("default_text", "current_text"):
-                with self.subTest(state=state, name=name):
-                    out = self.render(name, **{"@agent_state": state, "@agent_child": "@1",
+                with self.subTest(tint=tint, name=name):
+                    out = self.render(name, **{"@agent_tint": tint, "@agent_show": "working", "@agent_child": "@1",
                                                "@agent_summary": "p/mid", "@agent_kids_sub": "2 1"})
                     self.assertEqual(out, "#[fg=#6c7086]↳ #[fg=#cdd6f4]p/mid#[fg=#6c7086] ↳2")
         self.assertTrue(self.render("current_text", **{"@agent_child": "@1", "@agent_kids_sub": "2 1",
@@ -173,12 +195,12 @@ class TabFormatTests(unittest.TestCase):
 
     def test_no_kids_no_mark(self):
         for name in ("default_text", "current_text"):
-            self.assertEqual(self.render(name, **{"@agent_state": "running", "@agent_summary": "p/solo"}),
+            self.assertEqual(self.render(name, **{"@agent_show": "working", "@agent_motion": "1",
+                                                  "@agent_summary": "p/solo"}),
                              "#[fg=#cdd6f4]p/solo")
 
     def test_parent_shows_its_total(self):
-        p = {"@agent_state": "running", "@agent_workflow": "1", "@agent_summary": "p/abby",
-             "@agent_kids": "3 2", "@agent_kids_sub": "3 2"}
+        p = dict(self.WORKING_GEAR, **{"@agent_summary": "p/abby", "@agent_kids": "3 2", "@agent_kids_sub": "3 2"})
         for name in ("default_text", "current_text"):
             out = self.render(name, **p)
             self.assertTrue(out.endswith("#[fg=#cdd6f4]p/abby#[fg=#6c7086] ↳3"), out)
@@ -190,10 +212,12 @@ class TabFormatTests(unittest.TestCase):
         # 10+ children: the whole number.
         self.assertTrue(self.render("default_text", **dict(p, **{"@agent_kids_sub": "12 3"})).endswith(" ↳12"))
 
-    def test_asked_for_parent_takes_the_childs_state_and_a_question_mark(self):
-        ask = {"@agent_state": "running", "@agent_kids": "2 1", "@agent_kids_sub": "2 1", "@agent_workflow": "1"}
-        yellow = dict(ask, **{"@agent_kids_ask": "@7\tneeds-input\tfailed to x"})
-        red = dict(ask, **{"@agent_kids_ask": "@7\tfailed\tboom"})
+    def test_asked_for_parent_takes_the_childs_tint_and_a_question_mark(self):
+        # agent-status tints a parent from its asking child (kids.ask): ask
+        # yellow, a failed child red; the ↳N? comes from @agent_kids_ask.
+        ask = dict(self.WORKING_GEAR, **{"@agent_kids": "2 1", "@agent_kids_sub": "2 1"})
+        yellow = dict(ask, **{"@agent_kids_ask": "@7\tneeds-input\tfailed to x", "@agent_tint": "ask"})
+        red = dict(ask, **{"@agent_kids_ask": "@7\tfailed\tboom", "@agent_tint": "fail"})
         for name in ("default_background", "current_background"):
             self.assertEqual(self.render(name, **yellow), "#f9e2af")
             self.assertEqual(self.render(name, **red), "#f38ba8")
@@ -203,23 +227,20 @@ class TabFormatTests(unittest.TestCase):
         self.assertEqual(out, "#[fg=#11111b]󰒓 #[fg=#11111b]p/abby#[fg=#11111b] ↳2?")
         self.assertEqual(self.render("current_text", **dict(red, **{"@agent_summary": "p/abby"})),
                          "#[fg=#11111b]󰒓 #[fg=#11111b]p/abby#[fg=#11111b] ↳2?")
-        # The parent's own attention state wins over its child's; the ? stays.
-        self.assertEqual(self.render("default_background", **dict(yellow, **{"@agent_state": "failed"})),
-                         "#f38ba8")
-        self.assertTrue(visible(self.render("default_text", **dict(yellow, **{"@agent_state": "failed"})))
-                        .endswith(" ↳2?"))
-        # The ask beats the parent's own green.
-        self.assertEqual(self.render("default_background", **dict(red, **{"@agent_state": "done",
-                                                                          "@agent_workflow": None})), "#f38ba8")
+        # The asking child no longer drops the slot's other marks: a paused
+        # parent whose child asks keeps its ⏸, in crust on the yellow.
+        paused = dict(yellow, **{"@agent_show": "paused", "@agent_motion": None, "@agent_glyph": "paused",
+                                 "@agent_summary": "p/abby"})
+        self.assertEqual(self.render("default_text", **paused), "#[fg=#11111b]⏸ #[fg=#11111b]p/abby#[fg=#11111b] ↳2?")
 
     def test_the_mark_adds_no_tint(self):
         # A parent with busy kids and no ask: the stock body, the gear.
-        p = {"@agent_state": "idle", "@agent_kids": "1 1", "@agent_kids_sub": "1 1", "@agent_workflow": "1"}
+        p = dict(self.WORKING_GEAR, **{"@agent_kids": "1 1", "@agent_kids_sub": "1 1"})
         self.assertIn("󰒓", self.render("default_text", **p))
         self.assertEqual(self.render("default_background", **p), "#313244")
         self.assertEqual(self.render("current_background", **p), "#1e1e2e")
-        # On a green done (no workflow) the mark goes dark ink like the label.
-        out = self.render("default_text", **{"@agent_state": "done", "@agent_kids_sub": "1 0",
+        # On a green done the mark goes dark ink like the label.
+        out = self.render("default_text", **{"@agent_show": "done", "@agent_tint": "done", "@agent_kids_sub": "1 0",
                                               "@agent_kids": "1 0", "@agent_summary": "p/x"})
         self.assertTrue(out.endswith("#[fg=#11111b]p/x#[fg=#11111b] ↳1"), out)
 
@@ -285,7 +306,8 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(self.s.tmux("show", "-gv", "@agent_tab_default"), self.DEF + "x")
 
 
-@unittest.skipUnless(REAL_TMUX and CATPPUCCIN.is_file(), "tmux and the catppuccin plugin required")
+@unittest.skipUnless(REAL_TMUX and CATPPUCCIN.is_file() and AGENT_STATUS.exists(),
+                     "tmux, the catppuccin plugin and a built agent-status required")
 class RealBarTests(unittest.TestCase):
     """The real assembly: tmux.conf.tmpl's options, the real catppuccin
     plugin building the formats (its bare `tmux` reaches only the private
@@ -306,6 +328,7 @@ class RealBarTests(unittest.TestCase):
         s.window("kid-a", **{"@agent_state": "running", "@agent_child": parent, "@agent_summary": "proj/kid-run"})
         s.window("kid-b", **{"@agent_state": "needs-input", "@agent_child": parent,
                              "@agent_summary": "proj/kid-ask"})
+        s.publish()
         s.tmux("select-window", "-t", parent)
         bar = s.tmux("display-message", "-p", "-t", "s:",
                      "#{W:#{T:window-status-format},#{T:window-status-current-format}}")
@@ -376,10 +399,11 @@ class SpaceDashTests(unittest.TestCase):
         self.assertEqual(rows[2].index("↳"), rows[1].index("↳") + 2)
 
 
-@unittest.skipUnless(REAL_TMUX, "tmux executable required")
+@unittest.skipUnless(REAL_TMUX and AGENT_STATUS.exists(), "tmux and a built agent-status required")
 class SpacePickerTests(unittest.TestCase):
     """mru-session-switch.sh's rollup: a child counts only while it asks or
-    failed (its parent's gear already counts its work)."""
+    failed (its parent's gear already counts its work). The rollup reads the
+    published @agent_show, so each case publishes first."""
 
     def decorate(self, s, sessions):
         src = (SCRIPTS / "executable_mru-session-switch.sh").read_text()
@@ -399,9 +423,11 @@ class SpacePickerTests(unittest.TestCase):
         for st in ("running", "running", "done"):
             w = s.tmux("new-window", "-d", "-t", "work:", "-P", "-F", "#{window_id}", "/bin/sleep 600")
             s.set(w, **{"@agent_state": st, "@agent_child": p})
+        s.publish()
         self.assertEqual(self.decorate(s, "work")["work"], "● 1 working")
         w = s.tmux("new-window", "-d", "-t", "work:", "-P", "-F", "#{window_id}", "/bin/sleep 600")
         s.set(w, **{"@agent_state": "needs-input", "@agent_child": p})
+        s.publish()
         self.assertEqual(self.decorate(s, "work")["work"], "● 1 needs you · 1 working")
 
 

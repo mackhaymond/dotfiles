@@ -190,6 +190,7 @@ class Harness(unittest.TestCase):
             "AGENT_STATUS_BIN": AGENT_STATUS,
             "AGENT_STATUS_DIR": str(self.dir / "as"),
             "AGENT_STATUS_NOTICE": "",
+            "AGENT_STATE_NOTICE": "",          # never the live publisher's notice
             "TMUX_TMPDIR": str(self.dir / "sock"),
             "HOME": str(self.dir / "home"),
             "AGENT_PAUSE_STATE_DIR": str(self.dir / "state"),
@@ -1045,6 +1046,39 @@ class PauseKey(Harness):
         self.assertEqual(self.wopt(a, "@agent_state"), "paused")
         self.assertTrue(self.wopt(a, "@agent_pause_voided"))
         self.assertEqual(self.wopt(b, "@agent_pause_voided"), "")
+
+    def test_the_orphan_put_back_posts_the_state_notice_after_it(self):
+        # agent-status publishes from @agent_paused: the put-back flag must be
+        # followed by a STATE NOTICE (mark_paused's came before it, and
+        # mark_paused([]) posts none). A fake notifyutil records the flag
+        # each notice saw; the name comes from $AGENT_STATE_NOTICE.
+        a = self.window("running")
+        self.press()
+        self.t("set", "-w", "-t", a, "@agent_state", "paused")
+        self.t("set", "-w", "-t", a, "@agent_workflow", "1")
+        self.run_script("void", "")
+        self.t("set", "-w", "-t", a, "@agent_paused", "100")
+        b = self.window("running")
+        fake = self.dir / "fakebin"
+        fake.mkdir()
+        log = self.dir / "notices"
+        (fake / "notifyutil").write_text('#!/bin/sh\necho "$* $(%s -S %s show -wqv -t %s @agent_paused)" >> %s\n'
+                                         % (TMUX, self.sock, a, log))
+        (fake / "notifyutil").chmod(0o755)
+        self.env["PATH"] = "%s:%s" % (fake, self.env.get("PATH", ""))
+        self.env["AGENT_STATE_NOTICE"] = "com.example.test.ap-notice"
+        self.stub.reply = {a: "refuse"}
+        self.press()
+        self.assertEqual(self.wopt(a, "@agent_paused"), "100")
+        seen = log.read_text().splitlines()
+        self.assertTrue(seen, "no notice")
+        self.assertTrue(all(l.startswith("-p com.example.test.ap-notice") for l in seen), seen)
+        self.assertEqual(seen[-1], "-p com.example.test.ap-notice 100")   # the last one saw the put-back
+        # Empty name: nothing posted.
+        log.unlink()
+        self.env["AGENT_STATE_NOTICE"] = ""
+        self.run_script("void", "")
+        self.assertFalse(log.exists())
 
     def limit_mark_on_call(self, pane, e):
         """The stub marks `pane` rate-limited (the indicator's limit_mark) as
