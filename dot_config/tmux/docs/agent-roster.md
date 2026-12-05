@@ -1028,8 +1028,16 @@ described in the rest of this section; it was not changed.**
     the LEFT keeps its width while a viewer is shown beside it (it is set on
     each hop, before the viewer comes in); a resize is put off while focus
     is in the viewer or the strip; a GUI window resize is corrected at the
-    next sync; with the strip on the right the viewer's width can't be set by
-    dragging (that divider is the tab's root, whose drag resizes the strip).
+    next sync. Dragging the client|viewer divider (with the strip on the
+    right, the tab's root, whose change WezTerm hands to the strip) is read
+    by the sync `client-resized[70]` runs once the client has kept its size
+    for 0.3 s (the timer carries the size it saw and compares; no option is
+    set, so an idle second client gets 0 bytes during a drag): the viewer
+    takes what the client gave or took (`@pdfpane_cols`, marked
+    `@pdfpane_cols_hand=1`) and the strip goes back. A drag of the strip's
+    own edge (it resizes no tmux client: the next sync sees it) sets the
+    full width while the strip is full, else the strip goes back; the viewer
+    keeps its width either way.
   - Not covered: a width change WITHOUT a hop (⌘⇧B, a PDF opening) still
     reflows once, as it must; the first hop into a window after a real
     terminal resize reflows once (its stored width is stale); a zoomed pane

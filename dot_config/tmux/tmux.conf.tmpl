@@ -1359,6 +1359,19 @@ set-hook -g 'client-session-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell
 set-hook -g 'client-attached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync '#{hook_client}'" } }
 set-hook -g 'client-detached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
 set-hook -g 'window-unlinked[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
+# - client-resized, debounced: a divider dragged in WezTerm (the sync tells a
+#   drag of client|viewer from one of the sidebar's edge and puts the widths
+#   where the drag meant them), and a GUI window resize. Each resize arms a
+#   0.3 s timer carrying that client's size then; the timer syncs only if the
+#   client is still that size (no fork while the mouse moves; a sync's own
+#   resizes end in one no-op sync). No option is set: a set-option redraws
+#   every attached client in full, on every step of a drag.
+set -g @pdfpane_csize '#{L:#{?#{==:#{client_name},#{hook_client}},#{client_width}x#{client_height},}}'
+set-hook -g 'client-resized[70]' {
+  if -F "#{E:@pdfpane_any}" {
+    run-shell -b -d 0.3 -C "if -F '##{L:##{?##{&&:##{==:##{client_name},#{hook_client}},##{==:##{client_width}x##{client_height},#{E:@pdfpane_csize}}},1,}}' { run-shell -b \"[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync\" }"
+  }
+}
 set-hook -g 'window-layout-changed[70]' {
   if -F "#{&&:#{n:#{@pdfpane_wez}},#{!=:#{?window_zoomed_flag,1,},#{@pdfpane_zoomed}}}" {
     if -F "#{window_zoomed_flag}" { set -w @pdfpane_zoomed 1 } { set -wu @pdfpane_zoomed }
