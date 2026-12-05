@@ -374,7 +374,7 @@ Bare-hyper bsp cluster: directional focus, resize, balance, split-orientation, a
 | `hyper + fn - s` | Fn+S | `display_sleep_lock.sh` | Sleep displays now (+ session locks via the immediate screen-lock policy). On the fn layer: bare `hyper-s` is reserved for Arc (was BetterTouchTool). Must always work, even over an agent-held display-awake assertion — forced sleep overrides idle assertions (cua v2 canaries this) |
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | `hs -c "yabaiHelpToggle()"` | Toggle the on-screen keybind help overlay (Hammerspoon, `init.lua`); `Esc` also closes it |
 | `hyper - y` | Y | `pkill -USR1 -x tv-picker \|\| tv picker` | TV Picker popup: pick a Roku on this network (default = last used here) and Bloomberg TV goes live on it (wakes it, installs the app if missing); opens straight to the Now-playing remote (power, mute, volume, play, home) when it's already on. Press again to hide. Resident app (LaunchAgent `co.mackhaymond.tv-picker`, yabai `manage=off`); not yabai code — `~/.local/bin/tv` + `~/.config/tv/picker/`. Other apps/search/pins archived on chezmoi branch `archive/tv-full` |
-| `hyper - p` | P | `~/.config/tmux/scripts/appshot.sh` | Appshot: capture the frontmost window (PNG + AX text into `~/.cache/appshots`) and bracket-paste it into the agent tab used in the last 60 s, else a new desk tab; you type the question. Runs under `tmux run-shell` for WezTerm's Screen Recording grant |
+| `f17` | both ⌘ (Karabiner chord → F17) | `~/.config/tmux/scripts/appshot.sh` | Appshot (both ⌘ keys together, like ChatGPT): capture the frontmost window (PNG + AX text into `~/.cache/appshots`) and bracket-paste it into the agent tab used in the last 60 s, else a new desk tab; you type the question. Runs under `tmux run-shell` for WezTerm's Screen Recording grant |
 | `hyper + fn - y` | Fn+Y | `~/.local/bin/tv off --hud` | Stop: turn off the TV now (this network's session TV, else the default TV) and abort a Bloomberg start still in flight on it; Hammerspoon alert confirms |
 
 #### Native-Fullscreen App Access (Hyper)
@@ -1077,7 +1077,7 @@ git push origin main
 | `hyper - 5` … `hyper - 9` | 5–9 | Focus 3rd … 7th native-fullscreen app | ordinals 3–7; no-op if absent |
 | **System / Help** |
 | `hyper - y` | Y | TV picker: pick a TV → Bloomberg live; Now-playing remote | `tv picker` (`~/.local/bin/tv`); press again to hide |
-| `hyper - p` | P | Appshot: front window → agent tab | `appshot.sh`; recent tab (60 s) else new desk tab |
+| `f17` | both ⌘ | Appshot: front window → agent tab | `appshot.sh`; recent tab (60 s) else new desk tab |
 | `hyper + fn - y` | Fn+Y | TV off (stop) | `tv off --hud`; also aborts an in-flight Bloomberg start |
 | `hyper + fn - 0x2C` | Fn+/ (`?`) | Toggle the on-screen keybind help overlay | Hammerspoon `yabaiHelpToggle` (`init.lua`). On the fn layer for a historical reason: under the skhd daemon, bare `hyper+/` was swallowed by macOS's reserved `cmd+?` before skhd's event tap; Karabiner matches below that, so it may no longer apply |
 | `esc` | Escape | Close the help overlay | Active only while the overlay is showing |

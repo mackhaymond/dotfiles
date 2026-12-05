@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # appshot.sh — ChatGPT-style "Appshots" for Mack's agent tabs.
 #
-# hyper+s (skhdrc -> Karabiner) runs this. It captures the FRONTMOST window
+# Both ⌘ keys pressed together (Karabiner chord -> F17 -> skhdrc bind) runs this.
+# It captures the FRONTMOST window
 # (image + the text its accessibility tree exposes), then hands it to an agent:
 #
 #   * the agent tab in WezTerm's current tmux window, if Mack typed into that
