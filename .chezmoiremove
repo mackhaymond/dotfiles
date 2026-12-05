@@ -1,0 +1,5 @@
+# Deployed files whose source was deleted: chezmoi apply removes them.
+# yabai_build_patched.sh applies EVERY ~/.config/yabai/patches/*.patch, so a
+# withdrawn patch must not linger there (zz-ax-key-window: reverted 2026-12-05,
+# it left browsers with no key window on cross-space focus).
+.config/yabai/patches/zz-ax-key-window.patch
