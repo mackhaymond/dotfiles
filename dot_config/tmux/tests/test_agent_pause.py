@@ -344,18 +344,25 @@ class PauseKey(Harness):
         self.assertIn("nothing paused: agent-status failed", entry["message"])
         self.assertEqual(self.stub.methods, [])
 
-    def test_an_asking_agent_is_not_working_whatever_runs_beside_it(self):
-        # ASKS WHILE WORK IS OUT: a turn that ended asking Mack while its
-        # background work is still out is needs-input with the gear lit
-        # (@agent_workflow, @agent_ask_bg). It waits on Mack: pause must
-        # not message it, gear or no gear - nor one driving cua.
-        asked = self.window("needs-input", workflow="1")
-        self.t("set", "-w", "-t", asked, "@agent_ask_bg", "1")
+    def test_a_dialog_is_never_paused_but_a_raised_ask_with_work_out_is(self):
+        # A real dialog on screen (a gate, here beside a cua linger) waits
+        # on Mack: pause must not message it. A lone raised ask with
+        # nothing running is the same.
         self.window("needs-input", cua="Safari")
+        lone = self.window("needs-input")
+        self.t("set", "-w", "-t", lone, "@agent_ask_bg", "1")
         entry = self.press()
         self.assertIn("no agents are working", entry["message"])
         self.assertIsNone(self.state())
         self.assertEqual(self.stub.methods, [])
+        # ASKS WHILE WORK IS OUT: an ask the agent raised itself
+        # (@agent_ask_bg) while its own background work is still out
+        # (@agent_workflow) is still working: pause stops that work, and
+        # the indicator keeps the ask through the pause.
+        asked = self.window("needs-input", workflow="1")
+        self.t("set", "-w", "-t", asked, "@agent_ask_bg", "1")
+        entry = self.press()
+        self.assertIn("pausing 1 agent", entry["message"])
 
     def test_zero_working_writes_nothing_and_contacts_nobody(self):
         self.window("idle")
