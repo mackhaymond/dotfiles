@@ -54,8 +54,11 @@
 #                   IS OUT, in done). Written with that needs-input (asker
 #                   "main", detail kind ask), unset by every write that
 #                   leaves needs-input (set_state, clear_state, the
-#                   watcher's discharge and GC). A look while the work is
-#                   still out discharges it to running, not idle.
+#                   watcher's GC). Nothing Mack did not type ends it
+#                   (2026-12-05): a look only marks it seen
+#                   (@agent_ask_seen, @agent_seen_at), and a wake-up's or
+#                   peer's turn, any tool call and that turn's Stop leave
+#                   it standing (running arm, heartbeat, done's ask_open).
 #   @agent_kind    claude | codex | opencode | grok | copilot | agy — which agent's hooks drive this
 #                   window; written with any state/detail write a hook makes
 #   @agent_record  copilot/agy only: the main session's own on-disk store the
@@ -135,7 +138,8 @@
 #   heartbeat    PostToolUse         → re-arm running mid-turn: from failed
 #                                      only for a main-agent tool call, from
 #                                      needs-input only when the tool call is
-#                                      the asker's own (@agent_ask_from), or
+#                                      the asker's own (@agent_ask_from)
+#                                      and never over a raised ask, or
 #                                      from idle when
 #                                      @agent_pending marks an answered
 #                                      permission prompt — from bare
@@ -760,7 +764,10 @@ set_state() {
     # @agent_seen_at "<epoch>" in the same command list and posts the STATE
     # NOTICE even when the state itself was already idle (the hooks race).
     # CuaNotch's contract: never unset, always the latest discharge; it acks
-    # a done/input row whose stamp is no earlier than 1 s before the row's.
+    # a done/input row whose stamp is no earlier than 1 s before the row's -
+    # an input row only once the state itself reads idle/unset (or running,
+    # for an ask): TmuxSeen.swift tmuxTruthAcks. A seen_at stamped on a
+    # window that STAYS needs-input (a raised ask's look) acks nothing there.
     #
     # ss_since / ss_extra (globals, consumed like dkind): the AGENT-ORIGINATED
     # TURNS bookkeeping (@agent_turn_origin, @agent_turn_result, the
@@ -1186,7 +1193,11 @@ seen_for() {
 # channel delivery's row (CHAN_JQ: whatever origin Claude records for it) is
 # classified the same way, by its unwrapped content. Only
 # the last 1 MB is read (a grep for the id first, so jq sees only that turn's
-# rows). Prints agent | user | inherit; nothing found prints user (LOUD).
+# rows). Prints agent | user | mack | inherit; nothing found prints user
+# (LOUD). `mack` is a human row that is neither a verified message nor a
+# "[message from @" one: MACK's own typed/queued prompt (callers that only
+# want loud/quiet read it as user; done also ends a raised ask on it). It is
+# printed, not set as a global: callers run this in $(...).
 split_classify() {
     local id="$1" tp="$2" out kind pre txt h fo
     out=$(tail -c 1048576 "$tp" 2>/dev/null | grep -F "\"promptId\":\"$id\"" \
@@ -1218,7 +1229,7 @@ split_classify() {
             case "$fo" in user) printf user; return 0 ;; agent) printf agent; return 0 ;; esac
         done
     fi
-    if [ "$pre" = P ]; then printf agent; else printf user; fi
+    if [ "$pre" = P ]; then printf agent; else printf mack; fi
 }
 
 # prior_save WIN: queue (ss_add) the save of WIN's current attention state as
@@ -1349,20 +1360,20 @@ reason_detail() {
 # from the last message) is gone: it raised needs-input far too often. No
 # marker = the Stop stays `running`, nothing ask-related written.
 # A yes RAISES: needs-input, @agent_detail_kind ask, @agent_detail the line,
-# @agent_ask_from main (so only the main agent's own next tool call re-arms
-# it, never a background subagent's), @agent_ask_bg 1. Unless Mack is
+# @agent_ask_from main, @agent_ask_bg 1. Unless Mack is
 # looking (the Stop stays running, stamped seen) or the line is the one he
 # already saw (@agent_ask_seen, below): then nothing ask-related is written.
-#   A LOOK (clear-current, the watcher's viewed-discharge, agent-ui's answer
-# discharge, which is clear-current) at an @agent_ask_bg window copies the
-# shown line into @agent_ask_seen (while its kind is still `ask`: a
-# permission gate landing on a raised ask replaces it, ask_bg and all, in
-# needs-approval) and, while @agent_workflow says the work is
-# still out, goes back to `running` in ONE command list: @agent_seen_at and
-# @agent_since "<same epoch> running", @agent_detail_kind unset, @agent_ask_bg
-# unset. With nothing out any more it is the ordinary idle + pending
-# discharge. Only a later Stop raises again. @agent_ask_seen is unset by a
-# real prompt (Mack replied), a SessionStart, clear_state and the GC.
+#   ONLY MACK ANSWERS IT (2026-12-05, his rule): it stays needs-input until
+# he types into the tab or the agent raises a newer ask. A turn he did not
+# type (running arm), any tool call (heartbeat) and that turn's Stop
+# (done's ask_open) all leave it standing.
+#   A LOOK (clear-current, the watcher's viewed-discharge) at an
+# @agent_ask_bg window only MARKS it seen, work out or not, in ONE guarded
+# command list: the shown line into @agent_ask_seen (while its kind is
+# still `ask`: a permission gate landing on a raised ask replaces it,
+# ask_bg and all, in needs-approval) and @agent_seen_at. Once per ask (see
+# clear-current). @agent_ask_seen is unset by a real prompt (Mack
+# replied), a SessionStart, clear_state and the GC.
 
 # ask_detail LINE: the decider's line as a sidebar detail (DETAIL_JQ clean).
 ask_detail() {
@@ -2534,6 +2545,15 @@ if [ "$mode" = "clear-current" ]; then
     fi
     [ -n "$win" ] || exit 0
     cc_state=$(window_state "$win")
+    # ASKS WHILE WORK IS OUT's one read (see below), taken before the prior's
+    # seen_at stamp next, which would otherwise read as this ask seen.
+    cc_ab=""; cc_dk=""; cc_sa=""; cc_si=""; cc_as=""; cc_dt=""; cc_rest=""
+    case "$cc_state" in
+        needs-*) cc_rest=$(tmux display-message -p -t "$win" "#{@agent_ask_bg}${US}#{@agent_detail_kind}${US}#{@agent_seen_at}${US}#{@agent_since}${US}#{@agent_ask_seen}${US}#{@agent_detail}" 2>/dev/null || true) ;;
+    esac
+    if [[ $cc_rest == *"$US"*"$US"*"$US"*"$US"*"$US"* ]]; then
+        IFS="$US" read -r cc_ab cc_dk cc_sa cc_si cc_as cc_dt <<<"$cc_rest" || true
+    fi
     # AGENT-ORIGINATED TURNS: while an agent-started turn runs, the window
     # holds the attention state it had before (@agent_prior_state) for a quiet
     # finish to restore. Mack has now looked at the window, so that state is
@@ -2552,29 +2572,38 @@ if [ "$mode" = "clear-current" ]; then
                     ;;
             esac ;;
     esac
-    # ASKS WHILE WORK IS OUT: a raised ask (@agent_ask_bg) is seen now. Its
-    # line becomes @agent_ask_seen (copied tmux-side, in the discharge's own
-    # command list); with the work still out (@agent_workflow, the
-    # watcher's) the window goes back to the `running` it was held at, the
-    # detail kind no longer `ask`. One read, needs-input only. The line is
-    # kept as seen only while the detail still IS the ask (kind `ask`).
-    # @agent_ask_bg counts when non-empty (`1`, or a counted `1 N`); a read
-    # without both separators is no answer at all.
-    cc_ab=""; cc_wf=""; cc_dk=""; cc_rest=""
-    case "$cc_state" in
-        needs-*) cc_rest=$(tmux display-message -p -t "$win" "#{@agent_ask_bg}${US}#{@agent_workflow}${US}#{@agent_detail_kind}" 2>/dev/null || true) ;;
-    esac
-    if [[ $cc_rest == *"$US"*"$US"* ]]; then
-        IFS="$US" read -r cc_ab cc_wf cc_dk <<<"$cc_rest" || true
-    fi
+    # ASKS WHILE WORK IS OUT: a raised ask (@agent_ask_bg) is seen now, and
+    # that is all (Mack's rule, 2026-12-05: only his typed prompt or a newer
+    # ask ends it, work out or not). Its line becomes @agent_ask_seen
+    # (copied tmux-side; only while the detail still IS the ask, kind
+    # `ask`) and @agent_seen_at is stamped, in ONE command list guarded in
+    # tmux by needs-input + @agent_ask_bg (a prompt that landed first wins).
+    # State, since, detail kind, @agent_ask_bg and @agent_ask_from all stay.
+    # Once per ask: nothing is written while @agent_ask_seen already holds
+    # the shown line (or, for a detail no longer `ask`, while @agent_seen_at
+    # is at or past @agent_since; same read). The STATE NOTICE is posted,
+    # but CuaNotch does NOT ack an input row by this seen_at: it acks one
+    # only once the state reads idle/unset, or running for an ask
+    # (TmuxSeen.swift tmuxTruthAcks). One read, needs-input only. @agent_ask_bg
+    # counts when non-empty (`1`, or a counted `1 N`); a read without all
+    # separators is no answer at all. (agent-ui's `answer` allow/deny also
+    # calls this mode, but only for a `perm` gate, which never has ask_bg.)
+    # (Read above, before the prior's own seen_at stamp.)
     if [ -n "$cc_ab" ]; then
-        [ "$cc_dk" != ask ] || ss_add set-option -w -t "$win" -F @agent_ask_seen '#{@agent_detail}'
-        if [ -n "$cc_wf" ]; then
-            seen_op=1
-            ss_add set-option -uw -t "$win" @agent_detail_kind
-            set_state "$win" running
-            exit 0
+        if [ "$cc_dk" = ask ]; then
+            [ "$cc_as" != "$cc_dt" ] || exit 0
+        else
+            cc_si="${cc_si%% *}"
+            if [[ $cc_sa =~ ^[0-9]{1,18}$ && $cc_si =~ ^[0-9]{1,18}$ ]] && [ "$((10#$cc_sa))" -ge "$((10#$cc_si))" ]; then
+                exit 0
+            fi
         fi
+        # Window id and an epoch only reach tmux's parser; the line is a -F copy.
+        cc_c="set-option -w -t $win @agent_seen_at $(now_epoch)"
+        [ "$cc_dk" != ask ] || cc_c="set-option -w -t $win -F @agent_ask_seen '#{@agent_detail}' ; $cc_c"
+        tmux if-shell -F -t "$win" '#{&&:#{==:#{@agent_state},needs-input},#{!=:#{@agent_ask_bg},}}' "$cc_c" 2>/dev/null || true
+        notify_state
+        exit 0
     fi
     case "$cc_state" in
         needs-*)
@@ -3020,7 +3049,14 @@ if [ "$mode" = "heartbeat" ]; then
     case "$hb_state" in
         needs-*)
             hb_ask=$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)
-            if [ -n "$hb_ask" ]; then
+            # A RAISED ASK (@agent_ask_bg, asker "main"; see the running
+            # arm) is Mack's to answer: no tool call re-arms over it, the
+            # main agent's included (a woken turn's own work). One more
+            # read, for a main asker only.
+            if [ "$hb_ask" = main ] \
+               && [ -n "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ]; then
+                hb_ok=0
+            elif [ -n "$hb_ask" ]; then
                 hb_who
                 [ "$hb_from" = "$hb_ask" ] || hb_ok=0
             fi
@@ -3910,11 +3946,14 @@ case "$mode" in
         # same "sys" test as the origin above) starts the turn an ask is
         # scoped to (agent-turn-asks --since: a peer's message counts, as
         # its transcript rule does). Mack's own prompt also answers whatever
-        # ask he saw: the next one raises even if it reads the same. A
-        # verified agent message (agent_msg) is not Mack replying.
+        # ask he saw: the next one raises even if it reads the same. Only
+        # p_mack's prompt is Mack replying (2026-12-05): a verified agent
+        # message is not, nor an unverified "[message from @h]" one (a
+        # peer's or the progress relay's channel message), which would
+        # otherwise make the open ask he saw read unseen again.
         if [ "$t_sys" != sys ]; then
             ss_add set-option -w -t "$win" @agent_turn_start "$t_now"
-            [ "$agent_msg" = 1 ] || ss_add set-option -uw -t "$win" @agent_ask_seen
+            [ "$p_mack" != 1 ] || ss_add set-option -uw -t "$win" @agent_ask_seen
             # PROGRESS (@agent_progress, "<pct> <epoch> <turn_start> <until>
             # <label>", the agent's own % done toward handing back): Mack's
             # own prompt is a new ask, so the last number goes, in this same
@@ -3943,10 +3982,18 @@ case "$mode" in
         # (detail and asker kept); the turn's bookkeeping above still lands
         # in the same command list. The asker's own PostToolUse re-arms
         # `running` as before. Mack's own prompt still leaves it.
+        #   A RAISED ASK (@agent_ask_bg, ASKS WHILE WORK IS OUT) stands the
+        # same way, 2026-12-05: its asker is "main", but it is a question to
+        # MACK, and a wake-up, a hand-back or a peer's (or the progress
+        # relay's) message answers nothing - the window @2 lost "Desk
+        # section: ..." to a relay message 5 s after raising it. Only Mack's
+        # own prompt (p_mack) or a newer ask ends it (heartbeat and done
+        # keep it too). A main PERMISSION gate still goes: that turn moved on.
         gate_holds=0
         if [ "$p_mack" != 1 ] && [ "$(window_state "$win")" = needs-input ]; then
             case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
-                ''|main) ;;
+                ''|main) [ -z "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ] \
+                             || gate_holds=1 ;;
                 *) gate_holds=1 ;;
             esac
         fi
@@ -4249,10 +4296,18 @@ case "$mode" in
         # state this Stop would have held anyway, and the existing drain
         # takes it from there: the watcher's release when the work is gone,
         # or the wake-up turn's own Stop. Two reads, on Stop only.
+        #   A RAISED ASK still open (@agent_ask_bg: a wake-up's or a peer's
+        # turn ran over it, see the running arm) stands through this Stop
+        # too (ask_open): with work still out it is held like the gate
+        # above, without it the turn ends needs-input with the ask's detail
+        # - never done/idle, which would drop Mack's question. Not counted
+        # as work out (bg_pending stays the agent's own).
         sd_hold=running
+        ask_open=0
         if [ "$(window_state "$win")" = needs-input ]; then
             case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
-                ''|main) ;;
+                ''|main) [ -z "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ] \
+                             || { sd_hold=needs-input; ask_open=1; } ;;
                 *) sd_hold=needs-input; bg_pending=1 ;;
             esac
         fi
@@ -4268,6 +4323,23 @@ case "$mode" in
                 dkind=""; dtext=""
             fi
             set_state "$win" "$sd_hold"
+        }
+        # ask_newer: this Stop's marker line (ask_clean) over an OPEN raised
+        # ask (ask_open), work out or not: raised in its place. A different
+        # line is a new event with its own @agent_since (needs-input ->
+        # needs-input writes none), so a look at the old one does not count
+        # as seeing it. In front of Mack's eyes it is seen as it lands: the
+        # NEW line becomes @agent_ask_seen, seen_at stamped, in the same list.
+        ask_newer() {
+            if [ "$ask_clean" != "$O_DT" ]; then
+                ss_add set-option -w -t "$win" @agent_since "$(now_epoch) needs-input"
+            fi
+            ask_raise "$win" "$ask_clean"
+            if viewing_now; then
+                seen_op=1
+                ss_add set-option -w -t "$win" @agent_ask_seen "$ask_clean"
+            fi
+            set_state "$win" needs-input
         }
         # The detail is the Stop's either way: even a turn held `running` by
         # background work has a final message worth showing.
@@ -4332,6 +4404,24 @@ case "$mode" in
                 fi
             fi
         fi
+        # SPLIT CASE, MACK'S PROMPT (split_classify `mack`): a prompt he
+        # queued ran as this turn with no UserPromptSubmit, so the running
+        # arm never saw him answer. It answers an open raised ask here: the
+        # Stop is an ordinary one again (sd_hold running; leaving needs-input
+        # drops ask_bg and ask_from in set_state), and the line he saw is
+        # forgotten, as his prompt would have done. The ask check is skipped
+        # for this Stop (ask_skip): @agent_turn_start was never moved for
+        # this prompt, so --since would find the marker he just answered,
+        # and it moves now for the Stops after it.
+        ask_skip=0
+        if [ "$s_cls" = mack ]; then
+            s_cls=user
+            if [ "$ask_open" = 1 ]; then
+                ask_open=0; sd_hold=running; ask_skip=1
+                ss_add set-option -uw -t "$win" @agent_ask_seen
+                ss_add set-option -w -t "$win" @agent_turn_start "$(now_epoch)"
+            fi
+        fi
         s_quiet=0
         if [ "$s_cls" = agent ]; then
             if [ -n "$O_FORUSER" ]; then
@@ -4351,8 +4441,12 @@ case "$mode" in
         # subagent's standing gate (sd_hold) or a pause already decides what
         # the window shows: not asked there. Nor for grok: the decider reads
         # Claude transcripts, and Grok's transcript_path is not one.
+        # An open raised ask (ask_open) is asked again, work out or not: a
+        # NEWER ask replaces it (ask_newer). Not after Mack's split-case
+        # answer (ask_skip, above).
         ask_hit=0; ask_line=""; ask_clean=""
-        if [ "$bg_pending" -eq 1 ] && [ "$sd_hold" = running ] && [ -z "$O_PAUSED" ] && [ -n "$JQ" ] \
+        if { { [ "$bg_pending" -eq 1 ] && [ "$sd_hold" = running ]; } || [ "$ask_open" = 1 ]; } \
+           && [ "$ask_skip" = 0 ] && [ -z "$O_PAUSED" ] && [ -n "$JQ" ] \
            && [ "$agent" != grok ] && [ "$agent" != copilot ] && [ "$agent" != agy ]; then
             ask_since="$O_TSTART"
             ask_run "$ASK_SYNC_BUDGET" --marker-only ${ask_since:+--since "$ask_since"} <<<"$payload"
@@ -4421,10 +4515,14 @@ case "$mode" in
                 # turn's own quiet Stop does).
                 turn_result_add "$win" "$s_id" "quiet $sd_hold"
                 set_held
-            elif [ "$s_unseen" = 1 ] && [ -z "$O_PSTATE" ]; then
+            elif [ "$ask_open" = 1 ] || { [ "$s_unseen" = 1 ] && [ -z "$O_PSTATE" ]; }; then
                 # A split-case turn that never went `running`: there is
                 # nothing to restore - leave the window exactly as it is.
+                # So for a raised ask still open: the needs-input it stands
+                # on IS where this turn leaves it (its prior, if any, is
+                # older than the ask: dropped).
                 dkind=""; dtext=""
+                [ "$ask_open" = 0 ] || prior_unset "$win"
                 cur_st=$(window_state "$win")
                 turn_result_add "$win" "$s_id" "quiet ${cur_st:-idle}"
                 [ "$cur_st" = running ] || spawn_ready "$win"
@@ -4450,7 +4548,9 @@ case "$mode" in
         ss_add set-option -uw -t "$win" @agent_quiet   # never logged as a reply
         prior_unset "$win"
         if [ "$bg_pending" -eq 1 ]; then
-            if [ "$ask_hit" = 1 ] && viewing_now; then
+            if [ "$ask_hit" = 1 ] && [ "$ask_open" = 1 ]; then
+                ask_newer
+            elif [ "$ask_hit" = 1 ] && viewing_now; then
                 # In front of his eyes: seen as it lands (still running).
                 seen_op=1
                 ss_add set-option -w -t "$win" @agent_ask_seen "$ask_clean"
@@ -4473,7 +4573,14 @@ case "$mode" in
         # notch acks it like any seen finish): its parent is the one that
         # finishes, once its last running child stops.
         spawn_ready "$win"                                   # EXTERNAL SUBAGENTS
-        if [ -n "$KIDS_CHILD" ] || viewing_now; then
+        if [ "$ask_open" = 1 ] && [ "$ask_hit" = 1 ]; then
+            ask_newer       # a newer ask from this turn replaces it
+        elif [ "$ask_open" = 1 ]; then
+            # A raised ask still open (see sd_hold): this turn ends on it,
+            # its detail kept. A look only marks it seen.
+            dkind=""; dtext=""
+            set_state "$win" needs-input
+        elif [ -n "$KIDS_CHILD" ] || viewing_now; then
             seen_op=1
             set_state "$win" idle
         else
