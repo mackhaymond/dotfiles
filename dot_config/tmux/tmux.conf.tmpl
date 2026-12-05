@@ -1267,24 +1267,33 @@ set-hook -g 'window-unlinked[3]' { if -F '#{@agent_kids_any}' { run-shell -b "ba
 # and the window it came from (session-window-changed has no client: the
 # sidebar client showing the session; client-session-changed: #{hook_client},
 # never #{client_*}, which is the server's "best" client).
+# A window whose pdfpane.nvim viewer is a native WezTerm pane (@pdfpane_wez,
+# shown by pdfpane-wez sync below, beside the client's WezTerm pane) takes
+# @pdfpane_cols + 1 more columns from the client while it is current, so
+# what the formula subtracts is the window's EAT, strip + PDF pane
+# (@hop_eat): a hop between a PDF window and another shows the final
+# layout in its first frame too, with the sidebar's mode change and the PDF
+# pane's park / unpark both landing as client resizes. Not while the
+# window is zoomed (pdfpane-wez parks the pane then).
 set -g @sidebar_cols_compact 14
 set -g @sidebar_cols_rail 4
 # A window's mode and that mode's strip columns (#{E:} them in the window's
 # context). The truth test is agent-ui's WIDE_FORMAT (src/tmux.rs).
 set -g @hop_mode '#{?#{m/r:^(full|compact|rail)$,#{@sidebar_mode_pin}},#{@sidebar_mode_pin},#{?#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}},compact,full}}'
 set -g @hop_cols '#{?#{==:#{E:@hop_mode},rail},#{@sidebar_cols_rail},#{?#{==:#{E:@hop_mode},compact},#{@sidebar_cols_compact},#{@sidebar_cols_full}}}'
+set -g @hop_eat '#{e|+:#{E:@hop_cols},#{?#{&&:#{&&:#{n:#{@pdfpane_wez}},#{m/r:^[0-9]+$,#{@pdfpane_cols}}},#{!:#{window_zoomed_flag}}},#{e|+:#{@pdfpane_cols},1},0}}'
 # The hopping client's width ("" = none with a sidebar: nothing runs), one
 # format per hook. Inside #{L:} the session is still the hook's.
 set -g @hop_cw_w '#{L:#{?#{&&:#{==:#{client_session},#{session_name}},#{m:* #{client_tty} *, #{@sidebar_clients} }},#{client_width} ,}}'
 set -g @hop_cw_c '#{L:#{?#{&&:#{==:#{client_name},#{hook_client}},#{m:* #{client_tty} *, #{@sidebar_clients} }},#{client_width} ,}}'
 # Scratch, set only past that gate: @hop_cw the client's width, @hop_from
-# "<width> <strip cols>" of the window it came from, @hop_n the guess.
-set -g @hop_width '#{e|-:#{e|+:#{s/ [0-9]+$//:@hop_from},#{s/^[0-9]+ //:@hop_from}},#{E:@hop_cols}}'
-set -g @hop_go '#{&&:#{&&:#{&&:#{m/r:^[0-9]+ [0-9]+$,#{@hop_from}},#{!=:#{s/^[0-9]+ //:@hop_from},#{E:@hop_cols}}},#{!=:#{@hop_n},#{s/ .*//:@hop_cw}}},#{&&:#{!:#{&&:#{==:#{window-size},manual},#{!:#{@hop_presized}}}},#{!:#{&&:#{||:#{cursor_flag},#{pane_in_mode}},#{e|>=:#{e|+:#{pane_left},#{?pane_in_mode,#{copy_cursor_x},#{cursor_x}}},#{s/ [0-9]+$//:@hop_from}}}}}}'
+# "<width> <eat>" of the window it came from, @hop_n the guess.
+set -g @hop_width '#{e|-:#{e|+:#{s/ [0-9]+$//:@hop_from},#{s/^[0-9]+ //:@hop_from}},#{E:@hop_eat}}'
+set -g @hop_go '#{&&:#{&&:#{&&:#{m/r:^[0-9]+ [0-9]+$,#{@hop_from}},#{!=:#{s/^[0-9]+ //:@hop_from},#{E:@hop_eat}}},#{!=:#{@hop_n},#{s/ .*//:@hop_cw}}},#{&&:#{!:#{&&:#{==:#{window-size},manual},#{!:#{@hop_presized}}}},#{!:#{&&:#{||:#{cursor_flag},#{pane_in_mode}},#{e|>=:#{e|+:#{pane_left},#{?pane_in_mode,#{copy_cursor_x},#{cursor_x}}},#{s/ [0-9]+$//:@hop_from}}}}}}'
 set-hook -g 'session-window-changed[40]' {
   if -F "#{&&:#{@sidebar_open},#{&&:#{n:#{@sidebar_cols_full}},#{n:#{E:@hop_cw_w}}}}" {
     set -gF @hop_cw "#{E:@hop_cw_w}"
-    set -gF @hop_from "#{W:#{?window_last_flag,#{window_width} #{E:@hop_cols},}}"
+    set -gF @hop_from "#{W:#{?window_last_flag,#{window_width} #{E:@hop_eat},}}"
     set -gF @hop_n "#{E:@hop_width}"
     if -F "#{E:@hop_go}" {
       set -gF 'alert-silence[90]' "resize-window -x #{@hop_n}"
@@ -1299,7 +1308,7 @@ set-hook -g 'client-session-changed[40]' {
   if -F "#{&&:#{@sidebar_open},#{&&:#{n:#{@sidebar_cols_full}},#{n:#{E:@hop_cw_c}}}}" {
     set -gF @hop_cw "#{E:@hop_cw_c}"
     set -gF @hop_sid "#{L:#{?#{==:#{client_name},#{hook_client}},#{client_last_session},}}"
-    set -gF @hop_from "#{S:#{?#{==:#{session_name},#{@hop_sid}},#{window_width} #{E:@hop_cols},}}"
+    set -gF @hop_from "#{S:#{?#{==:#{session_name},#{@hop_sid}},#{window_width} #{E:@hop_eat},}}"
     set -gF @hop_n "#{E:@hop_width}"
     if -F "#{E:@hop_go}" {
       set -gF 'alert-silence[90]' "resize-window -x #{@hop_n}"
@@ -1312,6 +1321,49 @@ set-hook -g 'client-session-changed[40]' {
 }
 set-hook -g 'client-resized[41]' {
   if -F "#{&&:#{@hop_presized},#{==:#{window_width},#{L:#{?#{==:#{client_name},#{hook_client}},#{client_width},}}}}" { set -wu window-size ; set -wu @hop_presized }
+}
+
+# pdfpane.nvim's native WezTerm viewer (its README, "Backend: native WezTerm
+# pane or tmux pane"): the viewer is a WezTerm pane split right of the
+# WezTerm pane holding the tmux client, owned by nvim's tmux window
+# (@pdfpane_wez, @pdfpane_cols, ...). `pdfpane-wez sync` shows it beside the
+# client while that window is current and unzoomed, and parks it in the
+# hidden `pdfpane-parked` workspace otherwise; these hooks run it when what a
+# client shows changes:
+# - session-window-changed: a window hop, and also a kill-window or
+#   move-window (prefix H's park) of the current window, which make the
+#   session pick another (measured, tmux 3.7c). No client here: no tty, so
+#   every client is synced.
+# - window-unlinked: a PDF window killed while another is current (the last
+#   one going is what hands the sidebar widths back to wezterm.lua).
+# - client-session-changed / client-attached: #{hook_client} (its name is
+#   its tty), never #{client_tty} (the server's "best" client).
+# - client-detached: no tty (the client is gone), so every client is
+#   synced and the detached one's viewer is parked, not left in a WezTerm
+#   tab that no longer shows tmux.
+# - window-layout-changed, on a PDF window whose zoom flag differs from the
+#   last one seen (@pdfpane_zoomed, set only here): resize-pane -Z, and the
+#   unzoom that a select-pane / split-window in a zoomed window does. The
+#   hook fires for every layout change, so the format keeps it at no fork.
+# Nothing forks while no window anywhere has @pdfpane_wez and pdfpane-wez
+# holds no state (@pdfpane_wez_active, set while it owns the sidebar widths;
+# it outlives the last window by one sync, the one that hands the widths
+# back, so a killed last window still forks it) (@pdfpane_any: one format
+# over every window, ~0.25 ms in-server at 150 windows, measured, against
+# ~15 ms for the sync's fork). Guarded by -x and silent: the binary
+# is pdfpane.nvim's, and the plugin may not be installed. sync exits 0.
+set -g @pdfpane_any '#{||:#{n:#{@pdfpane_wez_active}},#{n:#{S:#{W:#{@pdfpane_wez}}}}}'
+set -g @pdfpane_wez_bin '{{ .chezmoi.homeDir }}/code/projects/nvim_dev/pdfpane.nvim/bin/pdfpane-wez'
+set-hook -g 'session-window-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
+set-hook -g 'client-session-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync '#{hook_client}'" } }
+set-hook -g 'client-attached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync '#{hook_client}'" } }
+set-hook -g 'client-detached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
+set-hook -g 'window-unlinked[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
+set-hook -g 'window-layout-changed[70]' {
+  if -F "#{&&:#{n:#{@pdfpane_wez}},#{!=:#{?window_zoomed_flag,1,},#{@pdfpane_zoomed}}}" {
+    if -F "#{window_zoomed_flag}" { set -w @pdfpane_zoomed 1 } { set -wu @pdfpane_zoomed }
+    run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync"
+  }
 }
 
 # Where Mack IS moved: the agent-ui sidebar (CMD+B) waits on this notice

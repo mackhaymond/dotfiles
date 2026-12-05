@@ -226,6 +226,126 @@ local function strip_width_ok(n)
     return type(n) == "number" and n >= STRIP_MIN and n <= STRIP_MAX
 end
 
+-- ── pdfpane.nvim's viewer beside the tmux client ───────────────────────
+-- pdfpane.nvim can show a PDF in a WezTerm pane of its own, right of the
+-- pane holding the tmux client (its README, "Backend: native WezTerm pane or
+-- tmux pane"; the viewer marks itself with the user var pdfpane=1). Its
+-- bin/pdfpane-wez moves viewers in and out as tmux windows change, and while
+-- any pdfpane window exists it is the ONE writer of the widths in these
+-- tabs: viewer, strip and tmux client, each resized from the client's pane
+-- only (so focus never moves), each change on a fresh `wezterm cli list`.
+-- It says so with an active file in ~/.local/state/pdfpane-wez/ (the tmux
+-- socket, the script, the WezTerm socket, the strip's full width). While one
+-- exists, the strip's width-mode resizes below are its job: this file
+-- records the mode and runs a sync, which sizes the strip for the mode tmux
+-- says (#{E:@hop_mode}, the twin of agent-ui's choice) at the widths it
+-- keeps (full: started from this file's remembered one, then any drag of
+-- the strip while full; never agent-ui's @sidebar_cols_full, which follows
+-- whatever width the strip last drew at). With none, all is as before.
+local PDFPANE_STATE = wezterm.home_dir .. "/.local/state/pdfpane-wez"
+
+-- → { tmux = socket, bin = script, full = the strip's full width it keeps }
+-- of a pdfpane-wez that owns the widths, or nil
+local function pdfpane_active()
+    local ok, files = pcall(wezterm.glob, PDFPANE_STATE .. "/active.*")
+    if not ok or type(files) ~= "table" then
+        return nil
+    end
+    for _, path in ipairs(files) do
+        local f = io.open(path, "r")
+        if f then
+            local tmux = f:read("*l")
+            local bin = f:read("*l")
+            f:read("*l")   -- the WezTerm socket
+            local full = tonumber(f:read("*l") or "")
+            f:close()
+            local x = bin and bin ~= "" and io.open(bin, "rb")
+            if x then
+                x:close()
+                return { tmux = tmux, bin = bin, full = full }
+            end
+        end
+    end
+    return nil
+end
+
+-- pdfpane-wez sync, in the background (it serializes and coalesces its runs);
+-- `before`: a command line to run first, in the same process
+local function pdfpane_sync(active, before)
+    local env = "PDFPANE_TMUX_SOCKET=\"$1\" PDFPANE_WEZTERM=\"$3\" exec \"$2\" sync"
+    wezterm.background_child_process {
+        "/bin/sh", "-c", (before and (before .. "; ") or "") .. env,
+        "pdfpane-wez", active.tmux or "", active.bin, wezterm.executable_dir .. "/wezterm",
+    }
+end
+
+-- Whether pane `p`'s foreground process is a tmux client (one proc lookup).
+local function runs_tmux(p)
+    local ok, name = pcall(function() return p:get_foreground_process_name() end)
+    return ok and type(name) == "string" and name:match("([^/]*)$"):find("^tmux") ~= nil
+end
+
+local function tab_infos(tab)
+    local ok, infos = pcall(function() return tab:panes_with_info() end)
+    if ok and type(infos) == "table" then
+        return infos
+    end
+    return {}
+end
+
+-- The tmux client's pane in `pane`'s tab: `pane` itself when it runs tmux
+-- (the usual case), else the tab's pane that does, else `pane`. CMD+B acts
+-- on it, wherever focus is (the viewer hands focus back after a click, so
+-- the CMD chords below stay plain SendKey / SendString to the active pane).
+local function tmux_client_pane(pane)
+    if runs_tmux(pane) then
+        return pane
+    end
+    local tab = pane:tab()
+    if not tab then
+        return pane
+    end
+    for _, info in ipairs(tab_infos(tab)) do
+        local p = info.pane
+        if p and p:pane_id() ~= pane:pane_id() and runs_tmux(p) then
+            return p
+        end
+    end
+    return pane
+end
+
+-- The pdfpane viewer right of client pane `tp` (pdfpane=1, tp's neighbour
+-- over its full height, the only pane but tp and the strip), or nil.
+local function viewer_beside(tp, strip)
+    local tab = tp:tab()
+    if not tab then
+        return nil
+    end
+    local sid = strip and strip:pane_id()
+    local mine, viewer
+    for _, info in ipairs(tab_infos(tab)) do
+        local p = info.pane
+        if info.is_zoomed or not p then
+            return nil
+        end
+        local id = p:pane_id()
+        if id == tp:pane_id() then
+            mine = info
+        elseif id ~= sid then
+            local ok, vars = pcall(function() return p:get_user_vars() end)
+            if viewer or not ok or type(vars) ~= "table" or vars.pdfpane ~= "1" then
+                return nil
+            end
+            viewer = info
+        end
+    end
+    if not (mine and viewer) or viewer.left ~= mine.left + mine.width + 1
+        or viewer.top ~= mine.top or viewer.height ~= mine.height then
+        return nil
+    end
+    return { pane = viewer.pane, width = viewer.width }
+end
+
 -- The width to open at: the remembered one, else STRIP_COLS.
 local function strip_cols()
     local n = wezterm.GLOBAL.strip_cols
@@ -274,6 +394,9 @@ local function strip_state_key(strip, what)
 end
 
 local toggle_strip = wezterm.action_callback(function(window, pane)
+    -- the tmux client's pane, wherever focus is (a PDF viewer, the strip)
+    pane = tmux_client_pane(pane)
+    local active = pdfpane_active()
     local tab = pane:tab()
     if not tab then
         return
@@ -284,7 +407,11 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
         -- rail remembers the full width it had as it left full (a drag
         -- before a PDF opened still sticks), never its own.
         local mode = strip:get_user_vars().agent_strip_mode
-        if mode == nil or mode == "" or mode == "full" then
+        if active then
+            -- pdfpane-wez's full width: the strip's own may be one of its
+            -- passing widths (a viewer closing hands it its columns)
+            remember_strip_cols(strip, active.full)
+        elseif mode == nil or mode == "" or mode == "full" then
             remember_strip_cols(strip)
         else
             remember_strip_cols(strip, wezterm.GLOBAL[strip_state_key(strip, "full")])
@@ -294,16 +421,41 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
         end
         wezterm.GLOBAL[strip_key(tab)] = -1
         -- The Pane object has no kill(); CloseCurrentPane would close
-        -- whichever pane is active, which is the tmux pane.
-        wezterm.background_child_process {
-            wezterm.executable_dir .. "/wezterm", "cli", "kill-pane", "--pane-id", tostring(strip:pane_id()),
-        }
+        -- whichever pane is active, which is the tmux pane. With pdfpane-wez
+        -- owning the widths, a sync right after the kill gives a viewer
+        -- beside the client back its width (it took the strip's columns).
+        local kill = { wezterm.executable_dir .. "/wezterm", "cli", "kill-pane", "--pane-id", tostring(strip:pane_id()) }
+        if active then
+            pdfpane_sync(active, "'" .. table.concat(kill, "' '") .. "'")
+        else
+            wezterm.background_child_process(kill)
+        end
         return
     end
-    local new = pane:split {
+    -- Beside a viewer: never a top-level split (on a tab of more than one
+    -- pane WezTerm's leaves the tab's size short by the new pane). On the
+    -- right, the viewer first takes the strip's columns from the client
+    -- (the root divider, nearest whichever of the two is active), then the
+    -- strip is split off the viewer: [client | [viewer | strip]], the tree
+    -- pdfpane-wez keeps. On the left, off the client. pdfpane-wez's sync,
+    -- run after, puts every width on its target (a sync racing this only
+    -- adds a round: it re-lists before each change).
+    local cols = strip_cols()
+    local viewer = active and viewer_beside(pane, nil)
+    local target, top_level = pane, true
+    if viewer then
+        top_level = false
+        if STRIP_SIDE ~= "Left" then
+            pcall(function()
+                window:perform_action(wezterm.action.AdjustPaneSize { "Left", cols + 1 }, pane)
+            end)
+            target = viewer.pane
+        end
+    end
+    local new = target:split {
         direction = (STRIP_SIDE == "Left") and "Left" or "Right",
-        size = strip_cols(),        -- >= 1: a cell count, not a fraction
-        top_level = true,
+        size = cols,                -- >= 1: a cell count, not a fraction
+        top_level = top_level,
         args = strip_argv(pane),
         set_environment_variables = {
             PATH = "{{ .homebrew_prefix }}/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -314,7 +466,12 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
     if new then
         wezterm.GLOBAL[strip_key(tab)] = new:pane_id()
     end
+    -- (a split makes the new pane active in the mux only: no focus report
+    -- reaches the client, whose terminal never lost focus)
     pane:activate()
+    if active then
+        pdfpane_sync(active)
+    end
 end)
 
 -- WIDTH MODES. The strip is full (the remembered width, above), compact
@@ -419,6 +576,20 @@ wezterm.on("user-var-changed", function(window, pane, name, value)
     local prev = G[k("mode")]
     G[k("mode")] = value
     local was_full = (prev == nil or prev == "full")
+    -- pdfpane-wez owns the widths (above): the mode is recorded (and the full
+    -- width it leaves, for CMD+B's close), the resize is its sync's
+    local active = pdfpane_active()
+    if active then
+        if was_full and value ~= "full" then
+            local ok, dims = pcall(function() return pane:get_dimensions() end)
+            if ok and dims and strip_width_ok(dims.cols) then
+                G[k("full")] = dims.cols
+            end
+        end
+        G[k("target")], G[k("at")] = nil, nil
+        pdfpane_sync(active)
+        return
+    end
     if value == "full" and was_full then
         return
     end

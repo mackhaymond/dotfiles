@@ -989,6 +989,47 @@ described in the rest of this section; it was not changed.**
     a window wider than its client to keep the cursor in view: the active
     pane's visible cursor, or its copy-mode cursor while in a mode, right
     of the old width).
+  - A pdfpane.nvim viewer in a native WezTerm pane (`@pdfpane_wez`, split
+    right of the client's WezTerm pane, shown and parked by `pdfpane-wez
+    sync` from the `[70]` hooks beside these) takes `@pdfpane_cols` + 1
+    columns from the client while its window is current and unzoomed, so
+    the formula works with each window's EAT, `@hop_eat` = strip columns +
+    those: a hop between a PDF window and another is pre-sized to the
+    final width, and the strip's mode change and the viewer's park /
+    unpark both land as client resizes before `client-resized[41]` lets
+    go. Two PDF windows with the same width, or two without, have equal
+    eats: no pre-size, as before (a PDF to PDF hop parks one viewer and
+    unparks the other, so the client is resized twice). Known limits:
+    `@hop_eat` trusts the window options, so a viewer that is dead
+    (respawn pending), shown in another client's tab, or wider than
+    `@pdfpane_cols` until its next park gives a wrong guess, which the
+    0.3 s timer undoes; an attach runs sync twice (`client-attached` and
+    `client-session-changed`), the second a no-op.
+  - One writer for the widths: while any pdfpane window exists,
+    `pdfpane-wez` (pdfpane.nvim's `bin/`) owns the strip's width as well as
+    the viewer's. It says so with an active file in
+    `~/.local/state/pdfpane-wez/` and `@pdfpane_wez_active` (which keeps
+    `@pdfpane_any` true, so the sync after the last PDF window goes still
+    forks); wezterm.lua's strip-mode handler then only records the mode and
+    runs a sync. Each sync sizes every client's strip for the mode of its
+    current window (`#{E:@hop_mode}`: `@sidebar_cols_compact`,
+    `@sidebar_cols_rail`, or the full width it keeps), the viewer to
+    `@pdfpane_cols`, the client to the rest, re-listing after every change
+    and resizing only from the client's pane (so focus never moves). The
+    full width starts as wezterm.lua's remembered one and changes only when
+    the strip is dragged while full; `pdfpane-wez` sets `@sidebar_cols_full`
+    to it (so the pre-size above stays right) instead of taking agent-ui's,
+    which follows whatever width the strip last drew at: a closing viewer's
+    columns, for one, go to the strip until the next sync. A viewer no window
+    owns any more is parked, so its columns come back. CMD+B's open and close
+    beside a viewer run a sync after. The last sync (no PDF window left)
+    puts the strips back on target, then clears the state; from then on the
+    handler resizes the strip itself, as before. Known limits: a strip on
+    the LEFT keeps its width while a viewer is shown beside it (it is set on
+    each hop, before the viewer comes in); a resize is put off while focus
+    is in the viewer or the strip; a GUI window resize is corrected at the
+    next sync; with the strip on the right the viewer's width can't be set by
+    dragging (that divider is the tab's root, whose drag resizes the strip).
   - Not covered: a width change WITHOUT a hop (⌘⇧B, a PDF opening) still
     reflows once, as it must; the first hop into a window after a real
     terminal resize reflows once (its stored width is stale); a zoomed pane
