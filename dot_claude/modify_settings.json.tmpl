@@ -201,6 +201,18 @@ FULL=$(cat <<'EOF'
             "timeout": 86400
           }
         ]
+      },
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7998/hooks/progress", "timeout": 2 }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7998/hooks/progress", "timeout": 10 }
+        ]
       }
     ],
     "SessionEnd": [
@@ -324,6 +336,11 @@ FULL=$(cat <<'EOF'
             "async": true
           }
         ]
+      },
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7998/hooks/progress", "timeout": 2 }
+        ]
       }
     ],
     "StopFailure": [
@@ -380,6 +397,11 @@ FULL=$(cat <<'EOF'
             "timeout": 10,
             "async": true
           }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7998/hooks/progress", "timeout": 2 }
         ]
       }
     ]
