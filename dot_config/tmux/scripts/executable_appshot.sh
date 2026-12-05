@@ -35,16 +35,10 @@ TERM_BUNDLE='com.github.wez.wezterm'
 send=1
 [[ "${1:-}" == --no-send ]] && send=0
 
-now_ms() { if [[ -n "${EPOCHREALTIME:-}" ]]; then local t="${EPOCHREALTIME/./}"; echo "${t:0:13}"; else perl -MTime::HiRes=time -e "printf q(%d), time*1000"; fi; }
-T0="${APPSHOT_T0:-$(now_ms)}"
-# mark LABEL: ms since the key press, to $DIR/timing.log (one line per shot).
-marks=""
-mark() { marks+=" $1=$(($(now_ms) - T0))"; }
-
 # Outside tmux (Karabiner): hop into the tmux server for its TCC grants.
 if [[ -z "${TMUX:-}" && -z "${APPSHOT_INNER:-}" ]]; then
   arg=""; ((send)) || arg=" --no-send"
-  exec tmux run-shell -b "APPSHOT_T0=$T0 APPSHOT_INNER=1 '$SELF'$arg"
+  exec tmux run-shell -b "APPSHOT_INNER=1 '$SELF'$arg"
 fi
 
 say() { # say KIND TEXT
@@ -62,7 +56,6 @@ while IFS='|' read -r name act; do
 done < <(tmux list-clients -F '#{client_name}|#{client_activity}' 2>/dev/null)
 
 # --- the frontmost window ---------------------------------------------------
-mark start
 front="$(cua-ax front 2>/dev/null)"
 bundle="$(jq -r '.bundle_id // empty' <<<"$front")"
 pid="$(jq -r '.pid // empty' <<<"$front")"
@@ -90,7 +83,6 @@ txt="$DIR/$stamp-$slug.txt"
 if ! screencapture -x -o -l "$wid" "$png" 2>/dev/null || [[ ! -s "$png" ]]; then
   say error "capture failed (Screen Recording for WezTerm?)"; exit 1
 fi
-mark captured
 
 # Window text + blank check in the BACKGROUND, started while the window is still
 # on screen (AX reads current-Space windows best) and finished long before Mack
@@ -137,10 +129,9 @@ fi
 # `window --focus` alone did NOT leave the shot's space (2026-12-04): focus the
 # space first (as hyper+` does), then key WezTerm's window on it.
 front_term() {
-  local err
-  err="$(yabai -m space --focus terminal 2>&1)" || marks+=" spacefocus_err=${err// /_}"
+  yabai -m space --focus terminal >/dev/null 2>&1
   if [[ -n "$wz" ]]; then
-    err="$(yabai -m window --focus "$wz" 2>&1)" || marks+=" winfocus_err=${err// /_}"
+    yabai -m window --focus "$wz" >/dev/null 2>&1
   else
     open -b "$TERM_BUNDLE"
   fi
@@ -161,7 +152,6 @@ else
   tmux switch-client -c "$client" -t "$target" 2>/dev/null
 fi
 front_term
-mark fronted
 
 
 if ((new)); then
@@ -187,8 +177,6 @@ paste() { tmux set-buffer -b appshot -- "$1" && tmux paste-buffer -p -d -b appsh
 paste "$png"
 sleep 0.08 # a separate paste, so Claude Code sees the path alone and makes it [Image #N]
 paste " (window text: $txt) "
-mark pasted
-echo "$(date +%H:%M:%S) $app$marks" >>"$DIR/timing.log"
 # Keep the text job alive: tmux run-shell kills what is left when this exits
 # (the .txt stopped at its 50-byte header). The paste is already done.
 wait "$textjob" 2>/dev/null
