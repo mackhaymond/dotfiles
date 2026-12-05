@@ -167,14 +167,6 @@ yabai -m signal --add event=application_deactivated label=zen_ghost_deactivated 
 yabai -m signal --add event=space_changed           label=zen_ghost_space_changed           action="'$YABAI_ZEN_GHOST'"
 "$YABAI_ZEN_GHOST" &
 
-# Browser hover after a yabai focus. `window --focus` (hyper+h/j/k/l, stack keys,
-# yabai's own focus moves, agent tools) keys a window with fake mouse-event records,
-# and Zen/Arc then act as if the pointer had left the window: no hover, compact
-# sidebar dead, until Mission Control (2026-12-05). yabai-hover-reset moves the
-# pointer out of the window and straight back when it is over it, which brings hover
-# back. Built from dot_config/yabai/axfocus/hover_reset.swift (chezmoi source).
-yabai -m signal --add event=window_focused label=browser_hover_reset app="^(Zen|Arc)$" action="\"\$HOME/.local/bin/yabai-hover-reset\" \"\$YABAI_WINDOW_ID\""
-
 # Re-apply rules to currently-open windows on yabai (re)start.
 # Catches windows whose creation events were missed (login race, crash-restart).
 yabai -m rule --apply
