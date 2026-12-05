@@ -919,7 +919,9 @@ def deliver(mcp, jobs, msg, on_result=None, urgent=False):
     on_result(key, (status, detail)) is called as each one lands (progress).
     urgent (the PAUSE; Mack: "pause should override that hold"): tmux-mcp
     sends it along with a half-written draft, behind a note, instead of
-    holding it until the box clears; only a dialog still holds it."""
+    holding it until the box clears; to a Claude it first interrupts a
+    running turn and Escapes a menu or dialog, and only one Escape does not
+    clear (or the limit dialog, answered here) still holds it."""
     args = {"raw": True, "message": msg}
     if urgent:
         args["urgent"] = True
@@ -1150,6 +1152,12 @@ def finish_pause(client, prog, targets, unidentified):
         msg += " · %d unconfirmed (no reply; saved anyway)" % len(unsure)
     if bad:
         msg += " · FAILED %d: %s" % (len(bad), names(bad))
+    # tmux-mcp's "(channel down: pasted instead; …)": a Claude launched with
+    # the channel lost its connection, so it got a paste (2026-12-04: one
+    # sat held 41 s). Its tab wants a restart.
+    down = [t for t in targets if "channel down" in (t.get("detail") or "")]
+    if down:
+        msg += " · channel down: %s" % names(down)
     msg += noid
     prog.write(True, "paused", msg)
     log(dict(entry, message=msg, targets=targets))

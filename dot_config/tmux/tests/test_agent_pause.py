@@ -142,6 +142,8 @@ class StubMcp:
                     return
                 text = {"sent": "sent to @x (s:1.0, pane %s)" % p,
                         "held": "held for @x (s:1.0, pane %s): its prompt box has a half-written draft in it." % p,
+                        "chandown": "sent to @x (s:1.0, pane %s) (interrupted its running turn; channel "
+                                    "down: pasted instead; restart the tab to restore it)" % p,
                         "refuse": "refused: x has no agent session"}.get(how, "no pane " + p)
                 res = {"content": [{"type": "text", "text": text}]}
                 if how == "error":
@@ -804,6 +806,22 @@ class PauseKey(Harness):
                          "no prompt box on screen (a dialog or menu may be up)")
         self.assertEqual(AP.held_reason(""), "its prompt box is not free: look at its tab")
         self.assertEqual(self.paused_opt(), "2")
+
+    def test_channel_down_is_named_in_the_message(self):
+        """tmux-mcp's "(channel down: pasted instead; …)" on a reply: the
+        pause still counts as sent, and the message names that agent."""
+        a = self.window("running")
+        b = self.window("running")
+        self.stub.reply = {b: "chandown"}
+        entry = self.press()
+        st = self.state()
+        self.assertEqual(sorted(t["pane_id"] for t in st["targets"]), sorted([a, b]))
+        label = next(t["label"] for t in st["targets"] if t["pane_id"] == b)
+        self.assertIn(" · channel down: %s" % AP.short(label), entry["message"])
+        self.assertEqual(entry["message"].count("channel down"), 1)
+        self.stub.reply = {}
+        self.press()     # resume: no note
+        self.assertNotIn("channel down", self.last_log()["message"])
 
     def test_all_failed_writes_no_state(self):
         a = self.window("running")
