@@ -1021,23 +1021,30 @@ described in the rest of this section; it was not changed.**
     to it (so the pre-size above stays right) instead of taking agent-ui's,
     which follows whatever width the strip last drew at: a closing viewer's
     columns, for one, go to the strip until the next sync. A viewer no window
-    owns any more is parked, so its columns come back. CMD+B's open and close
-    beside a viewer run a sync after. The last sync (no PDF window left)
-    puts the strips back on target, then clears the state; from then on the
-    handler resizes the strip itself, as before. Known limits: a strip on
-    the LEFT keeps its width while a viewer is shown beside it (it is set on
-    each hop, before the viewer comes in); a resize is put off while focus
-    is in the viewer or the strip; a GUI window resize is corrected at the
-    next sync. Dragging the client|viewer divider (with the strip on the
-    right, the tab's root, whose change WezTerm hands to the strip) is read
-    by the sync `client-resized[70]` runs once the client has kept its size
-    for 0.3 s (the timer carries the size it saw and compares; no option is
-    set, so an idle second client gets 0 bytes during a drag): the viewer
-    takes what the client gave or took (`@pdfpane_cols`, marked
-    `@pdfpane_cols_hand=1`) and the strip goes back. A drag of the strip's
-    own edge (it resizes no tmux client: the next sync sees it) sets the
-    full width while the strip is full, else the strip goes back; the viewer
-    keeps its width either way.
+    owns any more is parked, so its columns come back. The tab is kept as
+    `[[client | viewer] | strip]`, so the viewer comes and goes at the
+    client's expense only and every layout a request leaves is fit to be
+    seen: on a hop into a PDF window the strip takes its mode width first,
+    then the viewer is split off the client at its final width and place,
+    then told to draw; on a hop away the viewer goes out, then the strip
+    takes its width; the hop pre-size holds the tmux window through the
+    client's two resizes. A strip mode change while the viewer shows (⌘⇧B, a
+    pin) needs the root, which only the strip reaches without a focus
+    change: the viewer goes out and comes back after it (a blink). CMD+B's
+    open and close beside a viewer park the viewer first (in wezterm.lua's
+    own process) and a sync brings it back. The last sync (no PDF window
+    left) puts the strips back on target, then clears the state; from then
+    on the handler resizes the strip itself, as before. Dragging the
+    client|viewer divider moves just those two (it is the split between
+    them) and sets `@pdfpane_cols` (marked `@pdfpane_cols_hand=1`), read by
+    the sync `client-resized[70]` runs once the client has kept its size for
+    0.3 s (the timer carries the size it saw and compares; no option is set,
+    so an idle second client gets 0 bytes during a drag). A drag of the
+    strip's own edge (the root; it resizes no tmux client: the next sync
+    sees it) sets the full width while the strip is full, else the strip
+    goes back; the viewer keeps its width either way. Known limits: a resize
+    is put off while focus is in the strip; a GUI window resize is corrected
+    at the next sync.
   - Not covered: a width change WITHOUT a hop (⌘⇧B, a PDF opening) still
     reflows once, as it must; the first hop into a window after a real
     terminal resize reflows once (its stored width is stale); a zoomed pane

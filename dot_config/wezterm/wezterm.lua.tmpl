@@ -243,6 +243,8 @@ end
 -- the strip while full; never agent-ui's @sidebar_cols_full, which follows
 -- whatever width the strip last drew at). With none, all is as before.
 local PDFPANE_STATE = wezterm.home_dir .. "/.local/state/pdfpane-wez"
+local PDFPANE_PARKED = "pdfpane-parked"   -- pdfpane-wez's workspace for viewers not shown
+local STRIP_COMPACT_COLS = 14             -- the strip's compact width (WIDTH MODES, below)
 
 -- → { tmux = socket, bin = script, full = the strip's full width it keeps }
 -- of a pdfpane-wez that owns the widths, or nil
@@ -421,10 +423,17 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
         end
         wezterm.GLOBAL[strip_key(tab)] = -1
         -- The Pane object has no kill(); CloseCurrentPane would close
-        -- whichever pane is active, which is the tmux pane. With pdfpane-wez
-        -- owning the widths, a sync right after the kill gives a viewer
-        -- beside the client back its width (it took the strip's columns).
+        -- whichever pane is active, which is the tmux pane. Beside a PDF
+        -- viewer, the viewer goes first (parked, in this process: the client,
+        -- its sibling in [[client | viewer] | strip], takes its columns), so
+        -- the strip's columns go to the client too, and pdfpane-wez's sync
+        -- after the kill brings the viewer back at its width: it is never
+        -- seen wider than it is.
         local kill = { wezterm.executable_dir .. "/wezterm", "cli", "kill-pane", "--pane-id", tostring(strip:pane_id()) }
+        local viewer = active and viewer_beside(pane, strip)
+        if viewer then
+            pcall(function() viewer.pane:move_to_new_window(PDFPANE_PARKED) end)
+        end
         if active then
             pdfpane_sync(active, "'" .. table.concat(kill, "' '") .. "'")
         else
@@ -432,25 +441,18 @@ local toggle_strip = wezterm.action_callback(function(window, pane)
         end
         return
     end
-    -- Beside a viewer: never a top-level split (on a tab of more than one
-    -- pane WezTerm's leaves the tab's size short by the new pane). On the
-    -- right, the viewer first takes the strip's columns from the client
-    -- (the root divider, nearest whichever of the two is active), then the
-    -- strip is split off the viewer: [client | [viewer | strip]], the tree
-    -- pdfpane-wez keeps. On the left, off the client. pdfpane-wez's sync,
-    -- run after, puts every width on its target (a sync racing this only
-    -- adds a round: it re-lists before each change).
+    -- Beside a PDF viewer: the viewer goes first (parked, in this process:
+    -- the client takes its columns), the strip is split off the tab's root
+    -- at its compact width (the mode beside a PDF), and pdfpane-wez's sync
+    -- after brings the viewer back between: [[client | viewer] | strip], the
+    -- tree it keeps. (Never a top-level split on a tab of more than one
+    -- pane: WezTerm's leaves the tab's size short by the new pane.)
     local cols = strip_cols()
     local viewer = active and viewer_beside(pane, nil)
     local target, top_level = pane, true
     if viewer then
-        top_level = false
-        if STRIP_SIDE ~= "Left" then
-            pcall(function()
-                window:perform_action(wezterm.action.AdjustPaneSize { "Left", cols + 1 }, pane)
-            end)
-            target = viewer.pane
-        end
+        pcall(function() viewer.pane:move_to_new_window(PDFPANE_PARKED) end)
+        cols = STRIP_COMPACT_COLS
     end
     local new = target:split {
         direction = (STRIP_SIDE == "Left") and "Left" or "Right",
@@ -524,7 +526,6 @@ end)
 -- fails, since STRIP_SIDE may have changed since the strip opened. A zoomed
 -- tab ignores the resize, so none is sent and none recorded; the width
 -- catches up at the next mode change after the zoom ends.
-local STRIP_COMPACT_COLS = 14
 local STRIP_RAIL_COLS = 4
 local STRIP_MODE_COLS = { compact = STRIP_COMPACT_COLS, rail = STRIP_RAIL_COLS }
 local STRIP_SETTLE_S = 2
