@@ -35,6 +35,16 @@ class ProgressResetTests(ao.OriginHarness):
         self.assertFalse(self.has("@agent_progress"))
         self.assertRegex(self.opt("@agent_turn_start"), r"^\d+$")
 
+    def test_macks_prompt_keeps_it_while_work_is_out(self):
+        for n, opt in enumerate(("@agent_workflow", "@agent_pending")):
+            self.seed()
+            self.set_opt(opt, "1")
+            self.prompt("thanks", f"k{n}")
+            self.assertEqual(self.opt("@agent_progress"), REPORT, opt)
+            self.set_opt(opt, "")
+        self.prompt("next thing", "k-after")
+        self.assertFalse(self.has("@agent_progress"))
+
     def test_mack_typing_mid_turn_clears_it(self):
         self.prompt("first", "p1")
         self.seed()

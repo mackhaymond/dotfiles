@@ -3920,9 +3920,17 @@ case "$mode" in
             # own prompt is a new ask, so the last number goes, in this same
             # command list. A peer's message, a harness wake-up and the
             # native auto-continuation (Mack typed nothing: @thread_at's
-            # test) keep it: the work it measures is still the same.
+            # test) keep it: the work it measures is still the same. So does
+            # Mack's prompt while background work is still out
+            # (@agent_workflow, @agent_pending: a "thanks" answered in one
+            # line with no tool call would leave a working row with no
+            # number, and nothing to hang a reminder on, 2026-12-04): the
+            # number ages to stale by itself and the next report replaces
+            # it. Decided inside the command list, on the window as it is
+            # then: no extra read.
             if [ "$p_mack" = 1 ] && [ "$t_src" != system ]; then
-                ss_add set-option -uw -t "$win" @agent_progress
+                ss_add if-shell -F -t "$win" '#{&&:#{==:#{@agent_workflow},},#{==:#{@agent_pending},}}' \
+                    "set-option -uw -t $win @agent_progress"
             fi
         fi
         # ASKER GATE (see heartbeat and Stop), 2026-12-04: a turn Mack did
