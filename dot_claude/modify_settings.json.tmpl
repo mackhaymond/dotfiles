@@ -172,6 +172,18 @@ FULL=$(cat <<'EOF'
             "command": "bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-tab-indicator.sh' subagent-stop claude"
           }
         ]
+      },
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7998/hooks/progress", "timeout": 2 }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7998/hooks/progress", "timeout": 2 }
+        ]
       }
     ],
     "PreToolUse": [

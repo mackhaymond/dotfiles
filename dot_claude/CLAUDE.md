@@ -209,17 +209,24 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   still out (that finish already notifies him). Main agent only: a
   subagent or workflow agent (a tab child counts as a subagent) never runs
   it; it reports to its orchestrator, which decides.
-- **Report % done (required).** As the main agent of a tab, report how far
-  you are toward handing back to Mack with the tmux MCP tool
-  `progress(pct, label)`: pct 0-99 (never 100), label a few words. Put it
-  FIRST in the same batch as a real tool call, never on its own. Report early in
-  any turn longer than a minute, at each milestone, and at least every ~5
-  min. While waiting on subagents or tab children, pass `until` = where
-  you'll be when they're back: `progress(40, "3 kids out", until=80)`. No
-  tmux MCP: `agent-progress <pct> "<label>" [--until N]`. In-process
-  subagents and workflow agents never call it; a tab child reports on its
-  own tab. A hook reminds you when a report is due and refuses one tool call
-  if you ignore the reminder.
+- **Report % done (required, every agent).** Report how far you are with
+  the tmux MCP tool `progress(pct, label)`: pct 0-99 (never 100), label a
+  few words. Put it FIRST in the same batch as a real tool call, never on
+  its own. Report early in any turn longer than a minute, at each
+  milestone, and at least every ~5 min. A hook reminds you when a report
+  is due and refuses one tool call if you ignore the reminder.
+  - **Main agent of a tab:** the % is toward handing back to Mack, for the
+    WHOLE task. While waiting on subagents or tab children, pass `until` =
+    where you'll be when they're back: `progress(40, "3 kids out",
+    until=80)`. No tmux MCP: `agent-progress <pct> "<label>" [--until N]`.
+  - **In-process subagent or workflow agent:** report % of YOUR OWN task
+    with the same tool (if it is deferred, load it once with ToolSearch
+    `select:mcp__tmux__progress`); never the `agent-progress` CLI. Your
+    number is not shown on the tab: it is relayed to your main agent.
+  - **When a subagent's number reaches you** (a "Subagent progress" note,
+    or a `[message from @progress-relay]` wake), restate the tab's
+    whole-task % with your own `progress` call; nothing else is needed.
+  - A tab child reports on its own tab.
 
 ## Referencing other agents and panes (`tmux` MCP server)
 
