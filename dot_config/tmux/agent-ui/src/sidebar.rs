@@ -501,7 +501,7 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
 /// ([`App::moved_here`]). (Tracked here, not with [`guarded`]'s chips: a
 /// row under the message keeps its times, [`Landed`].)
 fn navigates(t: &Target) -> bool {
-    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash)
+    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::View | Target::Scope)
 }
 
 /// What a press at cell (x, y) of `f` would go to or act on: the cell's own
