@@ -107,8 +107,9 @@ mark captured
       | awk '!seen[$0]++' | head -c 60000
   } >"$txt.part" && mv -f -- "$txt.part" "$txt"
 ) &
+textjob=$!
 
-if ((!send)); then printf '%s\n' "$png"; exit 0; fi
+if ((!send)); then wait "$textjob"; printf '%s\n' "$png"; exit 0; fi
 
 # Everything above is what must happen BEFORE the switch (the window has to be
 # on screen to shoot). Everything slow-but-optional (blank check, AX text) runs
@@ -188,4 +189,7 @@ sleep 0.08 # a separate paste, so Claude Code sees the path alone and makes it [
 paste " (window text: $txt) "
 mark pasted
 echo "$(date +%H:%M:%S) $app$marks" >>"$DIR/timing.log"
+# Keep the text job alive: tmux run-shell kills what is left when this exits
+# (the .txt stopped at its 50-byte header). The paste is already done.
+wait "$textjob" 2>/dev/null
 say ok "$app → $(tmux display -p -t "$target" '#{?@agent_key,#{@agent_key},#{window_name}}')"
