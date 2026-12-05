@@ -147,7 +147,9 @@ DRAFTS="$STATE_DIR/drafts"
 # @agent_since, _summary*, _detail* and _harness (agent-tab-indicator.sh), and
 # SessionStart restamps since and the summary. @agent_pinned and @review_kept
 # are touched by neither today; they are here in case that changes.
-SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @agent_detail @agent_detail_kind @agent_harness @agent_pinned @review_kept"
+# @agent_progress (the agent's own % done) is unset by clear_state too, and
+# only the agent's next report would bring it back.
+SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @agent_detail @agent_detail_kind @agent_harness @agent_pinned @review_kept @agent_progress"
 
 dry=0 force_idle=0 verb="" only="" c_draft=""
 while [ $# -gt 0 ]; do
