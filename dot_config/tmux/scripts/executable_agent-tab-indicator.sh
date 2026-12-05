@@ -885,6 +885,7 @@ clear_state() {
          set-option -uw -t "$win" @agent_ask_from \; \
          set-option -uw -t "$win" @agent_ask_bg \; \
          set-option -uw -t "$win" @agent_ask_seen \; \
+         set-option -uw -t "$win" @agent_progress \; \
          set-option -uw -t "$win" @agent_held_detail 2>/dev/null || true
     # AGENT-ORIGINATED TURNS: the session is gone, and so is every turn,
     # message and flag that belonged to it (one call).
@@ -3914,9 +3915,39 @@ case "$mode" in
         if [ "$t_sys" != sys ]; then
             ss_add set-option -w -t "$win" @agent_turn_start "$t_now"
             [ "$agent_msg" = 1 ] || ss_add set-option -uw -t "$win" @agent_ask_seen
+            # PROGRESS (@agent_progress, "<pct> <epoch> <turn_start> <until>
+            # <label>", the agent's own % done toward handing back): Mack's
+            # own prompt is a new ask, so the last number goes, in this same
+            # command list. A peer's message, a harness wake-up and the
+            # native auto-continuation (Mack typed nothing: @thread_at's
+            # test) keep it: the work it measures is still the same.
+            if [ "$p_mack" = 1 ] && [ "$t_src" != system ]; then
+                ss_add set-option -uw -t "$win" @agent_progress
+            fi
         fi
-        take_detail running run
-        set_state "$win" running
+        # ASKER GATE (see heartbeat and Stop), 2026-12-04: a turn Mack did
+        # not start himself (a subagent's hand-back, a <task-notification>,
+        # a peer's message) says nothing about a SUBAGENT's open permission
+        # gate: that dialog is still on screen waiting for him. Agent T went
+        # needs-input on a subagent's gate at 16:48, a second subagent's
+        # hand-back turned it `running` at 16:54 and it never came up as
+        # NEEDS YOU. So a needs-input whose asker is a subagent stands
+        # (detail and asker kept); the turn's bookkeeping above still lands
+        # in the same command list. The asker's own PostToolUse re-arms
+        # `running` as before. Mack's own prompt still leaves it.
+        gate_holds=0
+        if [ "$p_mack" != 1 ] && [ "$(window_state "$win")" = needs-input ]; then
+            case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
+                ''|main) ;;
+                *) gate_holds=1 ;;
+            esac
+        fi
+        if [ "$gate_holds" = 1 ]; then
+            set_state "$win" needs-input
+        else
+            take_detail running run
+            set_state "$win" running
+        fi
         if [ -n "$ctx_from" ] && [ "$ss_wrote" = 1 ]; then
             # The model is told why nobody will be watching for its finish,
             # and how to flag Mack when it should. A handle reaches the JSON

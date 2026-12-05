@@ -193,6 +193,39 @@ class AskerGateTests(sn.IndicatorNoticeTests):
         self.assertEqual(self.state(), "running")
         self.assertFalse(self.has_opt("@agent_ask_from"))
 
+    def test_harness_turn_leaves_a_subagents_gate_standing(self):
+        # 2026-12-04, agent T: a subagent's gate at 16:48, then ANOTHER
+        # subagent's hand-back (a harness-injected UserPromptSubmit) at 16:54
+        # turned it `running`, so it never showed as NEEDS YOU.
+        wakeups = [
+            "Another Claude session sent a message:\n<agent-message from=\"a39b5920\">\n"
+            "[Subagent hand-back] done\n</agent-message>",
+            "<task-notification>\n<task-id>bbbb2222</task-id>\n</task-notification>",
+        ]
+        for i, prompt in enumerate(wakeups):
+            self.start_turn()
+            self.raw("needs-approval", perm("aaaa1111", command="make deploy"))
+            since = self.opt("@agent_since")
+            self.raw("running", payload("UserPromptSubmit", prompt=prompt, prompt_id="w%d" % i))
+            self.assertEqual(self.state(), "needs-input", prompt[:30])
+            self.assertEqual(self.opt("@agent_since"), since)
+            self.assertEqual(self.opt("@agent_ask_from"), "aaaa1111")
+            self.assertEqual((self.opt("@agent_detail_kind"), self.opt("@agent_detail")),
+                             ("perm", "Bash make deploy"))
+            # The asker's answer still re-arms.
+            self.raw("heartbeat", post_tool_use("aaaa1111"))
+            self.assertEqual(self.state(), "running")
+            self.assertFalse(self.has_opt("@agent_ask_from"))
+
+    def test_harness_turn_still_leaves_a_main_gate(self):
+        # The main agent's own gate: a wake-up turn means the main agent moved
+        # on, as before.
+        self.start_turn()
+        self.raw("needs-approval", perm())
+        self.raw("running", payload("UserPromptSubmit", prompt="<task-notification>\n</task-notification>",
+                                    prompt_id="w9"))
+        self.assertEqual(self.state(), "running")
+
     def test_held_stop_detail_returns_when_the_gate_ends(self):
         # Its reply waits in @agent_held_detail while the gate shows; the
         # asker's answer lands the window where the held Stop would have.
