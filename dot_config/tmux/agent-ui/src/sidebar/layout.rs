@@ -2617,15 +2617,19 @@ fn cat_word(a: &Agent, c: Cat) -> Word {
     }
 }
 
+/// A current % done number's ink: bold sky, a hue no state word, flag or
+/// chip uses, so the card's main stat reads apart from its title.
+pub const PCT_HUE: Hue = "sky";
+
 /// The % DONE cell's look ([`Pct`], [`crate::progress`]): the card's MAIN
-/// stat. A fresh number, and an asking agent's frozen one, bold `text`
-/// (bright, like a title); a stale one (no report for 5 min) the card's
+/// stat. A fresh number, and an asking agent's frozen one, bold [`PCT_HUE`]
+/// (sky); a stale one (no report for 5 min) the card's
 /// dim; an old one (15 min, `~42%`) the faint [`PLACEHOLDER`]; `⋯` (no
 /// report yet, the turn under a minute old) dim; `?%` (no report past that)
 /// peach, the warning colour; `✓` (done) green, bold.
 fn pct_ink(c: Pct, dimc: Hue) -> (Hue, bool) {
     match c {
-        Pct::Fresh(_) | Pct::Frozen(_) => ("text", true),
+        Pct::Fresh(_) | Pct::Frozen(_) => (PCT_HUE, true),
         Pct::Stale(_) | Pct::Starting => (dimc, false),
         Pct::Old(_) => (PLACEHOLDER, false),
         Pct::Unknown => ("peach", false),

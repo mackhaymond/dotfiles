@@ -34,7 +34,7 @@ fn fits(f: &Frame, w: u16) {
     }
 }
 
-/// A fresh report: ` 42%` bold `text` at the first row's right end (one
+/// A fresh report: ` 42%` bold sky at the first row's right end (one
 /// pad cell from the tile's edge), the state word before it (at 40
 /// columns its glyph: the title keeps its whole first).
 #[test]
@@ -45,7 +45,7 @@ fn a_fresh_report_is_the_cards_main_stat() {
     assert!(t.contains("Tmux Agent Sidebar") && t.trim_end().ends_with("⠋  42%"), "{t:?}");
     let (t, _) = card_row(&layout(&v, 44, 30, &Opts::default()));
     assert!(t.contains("Tmux Agent Sidebar") && t.trim_end().ends_with("⠋ working  42%"), "{t:?}");
-    assert!(segs.contains(&bold(" 42%", "text")), "{segs:?}");
+    assert!(segs.contains(&bold(" 42%", "sky")), "{segs:?}");
     // The age is on the second row's right edge, as before.
     let y = find(&f, "Tmux");
     assert!(texts(&f)[y + 1].trim_end().ends_with("1m"), "{:#?}", texts(&f));
@@ -66,7 +66,7 @@ fn the_cell_by_age_and_first_report() {
     let (_, s) = cell(&[("progress", &report(42, 1000, None))]);
     assert_eq!(s, seg("~42%", PLACEHOLDER));
     let (_, s) = cell(&[("progress", &report(99, 5, None))]);
-    assert_eq!(s, bold(" 95%", "text"));
+    assert_eq!(s, bold(" 95%", "sky"));
     // No report: the turn began 30 s ago, then 5 min ago.
     let (_, s) = cell(&[("turn_start", &(NOW - 30).to_string())]);
     assert_eq!(s, seg("   ⋯", dim(true)));
@@ -76,7 +76,7 @@ fn the_cell_by_age_and_first_report() {
     // restamped the window's turn; only the indicator's unset ends a
     // report), aged from its own epoch: reported 100 s ago, ` 60%` fresh.
     let (_, s) = cell(&[("turn_start", &(NOW - 50).to_string()), ("progress", &format!("60 {} {} - x", NOW - 100, NOW - 900))]);
-    assert_eq!(s, bold(" 60%", "text"));
+    assert_eq!(s, bold(" 60%", "sky"));
     // Malformed: no report.
     let (_, s) = cell(&[("progress", "lots")]);
     assert_eq!(s, seg("  ?%", "peach"));
@@ -87,7 +87,7 @@ fn the_cell_by_age_and_first_report() {
         assert_eq!(s, seg("   ⋯", dim(true)), "{k}={v}");
     }
     let (_, s) = cell(&[("kind", "codex"), ("progress", &report(42, 10, None))]);
-    assert_eq!(s, bold(" 42%", "text"));
+    assert_eq!(s, bold(" 42%", "sky"));
     // abby runs Claude Code (its kind `claude`): flagged like claude.
     let (_, s) = cell(&[("harness", "abby"), ("turn_start", &(NOW - 300).to_string())]);
     assert_eq!(s, seg("  ?%", "peach"));
@@ -103,7 +103,7 @@ fn asking_freezes_and_done_has_one_mark() {
     let f = layout(&v, 40, 30, &Opts::default());
     let y = find(&f, "Tmux");
     assert!(texts(&f)[y].trim_end().ends_with("◉ asks  70%"), "{:#?}", texts(&f));
-    assert!(f.rows[y].segs.contains(&bold(" 70%", "text")));
+    assert!(f.rows[y].segs.contains(&bold(" 70%", "sky")));
     let ask = a("main", 1, "needs-input", "Tmux Agent Sidebar").with("detail_kind", "ask").with("detail", "Which deck?");
     let f = layout(&lettered(view(vec![ask], None)), 40, 30, &Opts::default());
     assert!(!texts(&f).iter().any(|l| l.contains('%')), "{:#?}", texts(&f));
