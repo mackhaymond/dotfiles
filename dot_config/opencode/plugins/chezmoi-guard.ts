@@ -29,7 +29,7 @@
 
 import type { Plugin } from "@opencode-ai/plugin"
 import { execFile, execFileSync } from "node:child_process"
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { dirname, relative, resolve } from "node:path"
 
@@ -256,29 +256,57 @@ function claimFile(p: string): string {
   return `${CLAIMS_DIR}/${createHash("sha256").update(p).digest("hex").slice(0, 32)}.json`
 }
 
+// Claim content fingerprint — the SAME format as the Claude guard's
+// fingerprint() (the ledger is shared): "h:<sha1>" for a regular file up to
+// 5 MiB, "l:<target>" for a symlink, "-" when gone, else "s:<size>:<mtime>".
+const CLAIM_HASH_MAX = 5 * 1024 * 1024
+function claimFingerprint(p: string, hashOk = true): string {
+  let st
+  try {
+    st = lstatSync(p)
+  } catch {
+    return "-"
+  }
+  try {
+    if (st.isSymbolicLink()) return "l:" + readlinkSync(p)
+    if (hashOk && st.isFile() && st.size <= CLAIM_HASH_MAX) return "h:" + createHash("sha1").update(readFileSync(p)).digest("hex")
+  } catch {
+    /* unreadable: the stat stand-in */
+  }
+  return `s:${st.size}:${st.mtimeMs}`
+}
+
 function writeClaim(p: string, owner: string): void {
   try {
     mkdirSync(CLAIMS_DIR, { recursive: true })
     const f = claimFile(p)
     const tmp = `${f}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(tmp, JSON.stringify({ path: p, owner, at: Date.now() }))
+    writeFileSync(tmp, JSON.stringify({ path: p, owner, at: Date.now(), fp: claimFingerprint(p) }))
     renameSync(tmp, f)
   } catch {
     /* best-effort: a lost claim only means a possible extra nag elsewhere */
   }
 }
 
-// A claim says "owner wrote this file at `at`" and vouches only for that
-// write: once the file's mtime moves past `at`, someone wrote it again.
-function readClaim(p: string): { owner: string; at: number } | undefined {
+// A claim says "owner wrote this file at `at`" (and, with `fp`, "left it
+// holding these bytes") and vouches only for that write: once the content
+// changes, someone wrote it again. A same-bytes rewrite (pre-commit's
+// stash/restore on any agent's `git commit`) does not void it. A claim
+// without `fp` (an older guard) keeps the mtime test.
+function readClaim(p: string): { owner: string; at: number; fp?: string } | undefined {
   try {
     const j = JSON.parse(readFileSync(claimFile(p), "utf-8"))
     if (j.path !== p || typeof j.owner !== "string" || typeof j.at !== "number") return undefined
     if (Date.now() - j.at > CLAIM_TTL_MS) return undefined
-    return { owner: j.owner, at: j.at }
+    return { owner: j.owner, at: j.at, fp: typeof j.fp === "string" && j.fp ? j.fp : undefined }
   } catch {
     return undefined
   }
+}
+
+function claimStillHolds(p: string, c: { at: number; fp?: string }): boolean {
+  if (c.fp !== undefined) return c.fp !== "-" && claimFingerprint(p, c.fp.startsWith("h:")) === c.fp
+  return lstatSync(p).mtimeMs <= c.at + CLAIM_MTIME_SLACK_MS
 }
 
 // Release OUR claim on a path we no longer track (committed + pushed).
@@ -305,7 +333,8 @@ function foreignClaimed(sessionID: string): Set<string> {
     const c = readClaim(p)
     if (!c || c.owner === owner) continue
     try {
-      if (lstatSync(p).mtimeMs <= c.at + CLAIM_MTIME_SLACK_MS) out.add(p)
+      lstatSync(p) // deleted -> catch
+      if (claimStillHolds(p, c)) out.add(p)
     } catch {
       /* deleted: keep reporting */
     }

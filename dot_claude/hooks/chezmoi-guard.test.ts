@@ -108,14 +108,14 @@ type Call = { tool: "Bash" | "mcp__pty__run"; command: string; cwd?: string; pty
 
 // One tool call: PreToolUse, then `during` (what happens on disk while the
 // command "runs"), then PostToolUse. Returns the session id.
-function call(c: Call, during: () => void, opts: { sid?: string; skipPre?: boolean } = {}): string {
+function call(c: Call, during: () => void, opts: { sid?: string; skipPre?: boolean; response?: string } = {}): string {
   const sid = opts.sid ?? `test-sid-${++n}`
   const tool_use_id = `toolu_${n}_${Math.random().toString(36).slice(2)}`
   const tool_input = c.tool === "Bash" ? { command: c.command } : { command: c.command, pty: c.pty ?? "main" }
   const base = { session_id: sid, tool_use_id, tool_name: c.tool, tool_input, cwd: c.cwd ?? project }
   if (!opts.skipPre) expect(runHook({ ...base, hook_event_name: "PreToolUse" }).stdout).toBe("")
   during()
-  const post = runHook({ ...base, hook_event_name: "PostToolUse", tool_response: "exit 0\n" })
+  const post = runHook({ ...base, hook_event_name: "PostToolUse", tool_response: opts.response ?? "exit 0\n" })
   expect(post.status).toBe(0)
   expect(post.stdout).toBe("")
   return sid
@@ -949,6 +949,397 @@ test("7: touched paths with a space or non-ASCII byte survive the dirty-set reco
   const ctx = JSON.parse(ups.stdout).hookSpecificOutput.additionalContext
   expect(ctx).toContain("a b.txt")
   expect(ctx).toContain("café.txt")
+})
+
+// ---------------------------------------------------------------------------
+// Attribution across concurrent sessions (2026-12-04). A session must be held
+// only for what IT wrote; other agents' dirty paths never block its Stop.
+// ---------------------------------------------------------------------------
+
+function sessionState(sid: string): any {
+  const prefix = sid.replace(/[^A-Za-z0-9._-]/g, "_") + "-"
+  const f = readdirSync(join(state, "sessions")).find((e) => e.startsWith(prefix) && e.endsWith(".json"))
+  return f ? JSON.parse(readFileSync(join(state, "sessions", f), "utf-8")) : {}
+}
+
+// An edit-class tool call (its PostToolUse: the claim is made there).
+function editAs(sid: string, p: string, content: string) {
+  writeFileSync(p, content)
+  const r = runHook({
+    hook_event_name: "PostToolUse",
+    session_id: sid,
+    tool_use_id: `toolu_e_${++n}`,
+    tool_name: "Write",
+    tool_input: { file_path: p, content },
+    tool_response: "ok",
+    cwd: project,
+  })
+  expect(r.status).toBe(0)
+}
+
+// The Stop's continuation text, or null when the Stop is allowed.
+function stopBody(sid: string): string | null {
+  const r = runHook({ hook_event_name: "Stop", session_id: sid, stop_hook_active: false })
+  expect(r.status).toBe(0)
+  if (r.stdout === "") return null
+  const out = JSON.parse(r.stdout)
+  expect(out.decision).toBe("block")
+  const m = /read (\S+\.md) and act on it/.exec(out.reason)
+  return m ? readFileSync(m[1], "utf-8") : out.reason
+}
+
+// What pre-commit's stash/restore (any agent's `git commit`) does to every
+// unstaged file: same bytes, an mtime well past any claim's slack.
+const bumpLater = (p: string) => {
+  const t = new Date(Date.now() + 10_000)
+  utimesSync(p, t, t)
+}
+
+test("S1: two sessions, neither committed: A is held for X only, B for Y only, nobody for Z", () => {
+  const X = join(src, "x.txt")
+  const Y = join(src, "y.txt")
+  const Z = join(src, "a.txt")
+  writeFileSync(Z, "dirty, and nobody in either session touched it\n")
+  const A = `test-sid-A-${++n}`
+  const B = `test-sid-B-${++n}`
+  ptyAt(A, "main", src)
+  editAs(A, X, "A's work\n")
+  // A runs a write-capable call in the source tree while B writes Y by name:
+  // Y is newly dirty inside A's window, so time evidence points at A too.
+  call({ tool: "mcp__pty__run", command: "./build.sh" }, () => editAs(B, Y, "B's work\n"), { sid: A })
+  // Later someone's `git commit` stashes and restores both: mtimes move on.
+  bumpLater(X)
+  bumpLater(Y)
+  bumpLater(Z)
+
+  const a = stopBody(A)
+  expect(a).not.toBeNull()
+  expect(a!).toContain("x.txt")
+  expect(a!).not.toContain("y.txt")
+  expect(a!).not.toContain("a.txt")
+
+  const b = stopBody(B)
+  expect(b).not.toBeNull()
+  expect(b!).toContain("y.txt")
+  expect(b!).not.toContain("x.txt")
+  expect(b!).not.toContain("a.txt")
+
+  // A third session that wrote nothing is not held at all.
+  expect(stopBody(`test-sid-C-${++n}`)).toBeNull()
+})
+
+test("S1b: A's own later change to a file B claimed is A's again (the claim vouches for B's bytes only)", () => {
+  const Y = join(src, "y.txt")
+  const A = `test-sid-A-${++n}`
+  const B = `test-sid-B-${++n}`
+  ptyAt(A, "main", src)
+  editAs(B, Y, "B's work\n")
+  call({ tool: "mcp__pty__run", command: "./gen.sh --out y.txt" }, () => writeFileSync(Y, "B's work, then A's generator\n"), { sid: A })
+  const a = stopBody(A)
+  expect(a).not.toBeNull()
+  expect(a!).toContain("y.txt")
+})
+
+test("L1: the 2026-12-04 incident — a timed-out command that only READS the source does not hand A everyone's work for an hour", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  // (Nothing runs: the scratch path only has to be outside the test root,
+  // whose name contains "chezmoi".)
+  const cmd =
+    `cat > /private/tmp/scratchpad/pl.py <<'EOF'\nimport sys\nprint(sys.argv)\nEOF\n` +
+    `python3 /private/tmp/scratchpad/pl.py ~/.local/state/agent-pause/log | tail -25; ` +
+    `grep -rn "no prompt box" ~/.config/tmux/scripts ${src}/dot_config/tmux 2>/dev/null | head; grep -rln "no prompt box" ~/code 2>/dev/null | head`
+  call({ tool: "mcp__pty__run", command: cmd }, () => {}, { sid: A, response: "TIMED OUT after 60s\npartial output\n" })
+  expect(sessionState(A).lingerUntil ?? 0).toBe(0)
+
+  // Meanwhile other agents work: a heredoc'd script writes a source file (no
+  // claim), an Edit writes another, someone applies the live tmux.conf.
+  mkdirSync(join(src, "dot_config/tmux"), { recursive: true })
+  writeFileSync(join(src, "dot_config/tmux/keys.tsv"), "other agent\n")
+  editAs(`test-sid-other-${++n}`, join(src, "dot_config/tmux/agent-birth.conf"), "other agent\n")
+  writeFileSync(join(home, ".config/tmux/tmux.conf"), "applied by someone else\n")
+
+  // A's next tool call is unrelated; then it stops.
+  const r = runHook({ hook_event_name: "PostToolUse", session_id: A, tool_use_id: `toolu_r_${++n}`, tool_name: "Read", tool_input: { file_path: join(project, "x") }, tool_response: "ok", cwd: project })
+  expect(r.status).toBe(0)
+  expect(stopBody(A)).toBeNull()
+  const st = sessionState(A)
+  expect(st.touchedPaths ?? []).toEqual([])
+  expect(st.liveTouched ?? []).toEqual([])
+})
+
+test("L2: a broad lingering job (in the source tree) gets what it names and what it newly dirties, not others' work", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  writeFileSync(join(src, "b.txt"), "another agent's work in progress\n") // dirty before the linger
+  // Left running in the source tree (timed out).
+  call({ tool: "mcp__pty__run", command: `cd ${src} && ./regen.sh dot_zshrc` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  const st0 = sessionState(A)
+  expect(st0.lingerUntil).toBeGreaterThan(Date.now())
+  expect(st0.lingerCmds.length).toBe(1)
+  expect(st0.lingerCmds[0].broad).toBe(true)
+  expect(st0.lingerCmds[0].base).toEqual(["b.txt"])
+
+  // Other agents, during A's hour: their already-dirty file rewritten, a new
+  // file written by name (claimed), a commit of their own, a live apply.
+  writeFileSync(join(src, "b.txt"), "another agent, later\n")
+  editAs(`test-sid-other-${++n}`, join(src, "other.txt"), "another agent\n")
+  writeFileSync(join(src, "a.txt"), "theirs\n")
+  gitAt(false, "commit", "-qm", "theirs", "a.txt")
+  writeFileSync(join(home, ".config/tmux/tmux.conf"), "applied by someone else\n")
+  bumpLater(join(src, "other.txt")) // their claim survives a pre-commit restore
+  // ...and A's lingering job does its work: the file it names, and one it doesn't.
+  writeFileSync(join(src, "dot_zshrc"), "regenerated\n")
+  writeFileSync(join(src, "dot_generated"), "regenerated too\n")
+
+  const body = stopBody(A)
+  expect(body).not.toBeNull()
+  expect(body!).toContain("dot_zshrc")
+  expect(body!).toContain("dot_generated")
+  expect(body!).not.toContain("other.txt")
+  expect(body!).not.toContain("b.txt")
+  expect(body!).not.toContain("a.txt")
+  const st = sessionState(A)
+  expect([...st.touchedPaths].sort()).toEqual([join(src, "dot_generated"), join(src, "dot_zshrc")])
+  expect(st.liveTouched ?? []).toEqual([])
+})
+
+test("L2b: a lingering command outside the source tree attributes only what it names", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  call({ tool: "mcp__pty__run", command: "chezmoi edit ~/.zshrc" }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  const st0 = sessionState(A)
+  expect(st0.lingerCmds.length).toBe(1)
+  expect(st0.lingerCmds[0].broad).toBe(false)
+  writeFileSync(join(src, "other.txt"), "heredoc'd by another agent, no claim\n")
+  writeFileSync(join(src, "dot_zshrc"), "edited\n")
+  const body = stopBody(A)
+  expect(body).not.toBeNull()
+  expect(body!).toContain("dot_zshrc")
+  expect(body!).not.toContain("other.txt")
+})
+
+test("L5: unknown cwd, `cd \"$(chezmoi source-path)\"` and `cd \"$SRC\"` all linger and catch the named write (review P4/P5)", () => {
+  for (const cmd of [`cd "$(chezmoi source-path)" && ./regen.sh dot_zshrc`, `SRC=~/.local/share/chezmoi; cd "$SRC" && ./regen.sh dot_zshrc`]) {
+    rmSync(join(src, "dot_zshrc"), { force: true })
+    const A = `test-sid-A-${++n}`
+    ptyAt(A, "main", project)
+    call({ tool: "mcp__pty__run", command: cmd }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+    const st0 = sessionState(A)
+    expect([cmd, st0.lingerCmds?.length]).toEqual([cmd, 1])
+    writeFileSync(join(src, "dot_zshrc"), "regen\n")
+    const body = stopBody(A)
+    expect([cmd, body !== null && body.includes("dot_zshrc")]).toEqual([cmd, true])
+  }
+  // `cd "$(chezmoi source-path)"` resolves to the source dir itself.
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  call({ tool: "mcp__pty__run", command: `cd "$(chezmoi source-path)" && ./regen.sh x` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  expect(sessionState(A).lingerCmds[0].cwds).toEqual([src])
+})
+
+test("L6: a background generator / timed-out script in the source tree is caught for unnamed new writes (review P2/P2b)", () => {
+  const A = `test-sid-A-${++n}`
+  const base = { session_id: A, tool_use_id: `toolu_bg_${++n}`, tool_name: "Bash", tool_input: { command: "cd ~/.local/share/chezmoi && ./scripts/regen-all.sh", run_in_background: true }, cwd: src }
+  runHook({ ...base, hook_event_name: "PreToolUse" })
+  runHook({ ...base, hook_event_name: "PostToolUse", tool_response: "Command running in background with ID: b1" })
+  writeFileSync(join(src, "a.txt"), "regenerated\n")
+  expect(stopBody(A) ?? "").toContain("a.txt")
+
+  const B = `test-sid-B-${++n}`
+  ptyAt(B, "main", src)
+  call({ tool: "mcp__pty__run", command: "python3 scripts/migrate.py" }, () => {}, { sid: B, response: "TIMED OUT after 120s\n" })
+  writeFileSync(join(src, "b.txt"), "migrated\n")
+  expect(stopBody(B) ?? "").toContain("b.txt")
+})
+
+test("L7: a commit our lingering job made before a later attributing call is not lost (review P3)", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  call({ tool: "mcp__pty__run", command: `cd ${src} && ./regen.sh dot_zshrc` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  Bun.sleepSync(1200)
+  writeFileSync(join(src, "dot_zshrc"), "regen\n")
+  gitAt(false, "add", "dot_zshrc")
+  gitAt(false, "commit", "-qm", "regen")
+  Bun.sleepSync(3200) // the commit lands before the next call's window (start - 2s slack, 1s commit dates)
+  ptyAt(A, "main", src)
+  call({ tool: "mcp__pty__run", command: "./build.sh" }, () => {}, { sid: A })
+  expect(touched(A)).toContain(join(src, "dot_zshrc")) // committed, push still owed
+}, 20_000)
+
+test("L8: a `cd` into the source is not a git client: another agent's commit during our pytest is not ours (review P1)", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  call({ tool: "mcp__pty__run", command: "cd ~/.local/share/chezmoi && ./warmup.sh" }, () => {}, { sid: A })
+  call({ tool: "mcp__pty__run", command: "cd ~/.local/share/chezmoi && python3 -m pytest tests" }, () => {
+    writeFileSync(join(src, "b.txt"), "theirs\n")
+    gitAt(false, "commit", "-qam", "theirs")
+  }, { sid: A })
+  expect(touched(A)).not.toContain(join(src, "b.txt"))
+  // Committing forms still count.
+  for (const [i, cmd] of [
+    "cd ~/.local/share/chezmoi && git commit -qam x",
+    "cd ~/.local/share/chezmoi && make && /usr/bin/git commit -am x",
+    "cd ~/.local/share/chezmoi && python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"git\", \"commit\", \"-am\", \"x\"])\nEOF",
+    "chezmoi add ~/.zshrc",
+    "chezmoi --verbose re-add",
+  ].entries()) {
+    const f = join(src, `c${i}.txt`)
+    call({ tool: "mcp__pty__run", command: cmd }, () => {
+      writeFileSync(f, "ours\n")
+      gitAt(false, "add", f)
+      gitAt(false, "commit", "-qm", "ours")
+    }, { sid: A })
+    expect([cmd, touched(A).includes(f)]).toEqual([cmd, true])
+  }
+})
+
+test("L9: lingering commands past the cap are merged, never dropped", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  for (let i = 0; i < 11; i++)
+    call({ tool: "mcp__pty__run", command: `python3 ${src}/gen${i}.py dot_f${i}` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  const st = sessionState(A)
+  expect(st.lingerCmds.length).toBe(8)
+  const all = st.lingerCmds.map((c: any) => c.cmd).join("\n")
+  for (let i = 0; i < 11; i++) expect(all).toContain(`dot_f${i}`)
+})
+
+test("L10: each broad lingering command has its own base: a file dirty at the first, clean at the second, is new for the second (review PF)", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  writeFileSync(join(src, "b.txt"), "other agent's WIP\n")
+  call({ tool: "mcp__pty__run", command: `cd ${src} && ./regen.sh` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  gitAt(false, "commit", "-qam", "theirs") // b.txt committed by its owner: clean now
+  Bun.sleepSync(1200)
+  call({ tool: "mcp__pty__run", command: `cd ${src} && ./regen2.sh` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  expect(sessionState(A).lingerCmds.map((c: any) => c.base)).toEqual([["b.txt"], []])
+  Bun.sleepSync(1200)
+  writeFileSync(join(src, "b.txt"), "rewritten by our regen2\n")
+  expect(stopBody(A) ?? "").toContain("b.txt")
+}, 20_000)
+
+test("L11: a broad command's base is its PreToolUse snapshot: a write it makes before its PostToolUse is still new (review PB)", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  const f = join(src, "dot_gen")
+  call({ tool: "mcp__pty__run", command: `cd ${src} && ./regen.sh` }, () => {
+    writeFileSync(f, "first\n")
+    const t = new Date(Date.now() + 2500) // past the call pass's window
+    utimesSync(f, t, t)
+  }, { sid: A, response: "TIMED OUT after 120s\n" })
+  expect(sessionState(A).lingerCmds[0].base).toEqual([])
+  Bun.sleepSync(3000)
+  writeFileSync(f, "second\n") // the job keeps writing it
+  expect(stopBody(A) ?? "").toContain("dot_gen")
+}, 20_000)
+
+test("L12: git after shell keywords, and Mack's commit wrappers, are committers (review PA)", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", src)
+  call({ tool: "mcp__pty__run", command: "./warmup.sh" }, () => {}, { sid: A })
+  for (const [i, cmd] of [
+    "if ! git diff --quiet; then git commit -qam x; fi",
+    "{ git commit -qam x; }",
+    "for i in 1; do git commit -qam x; done",
+    "! git commit -qam x",
+    "while false; do :; done; until git commit -qam x; do sleep 1; done",
+    "chezmoi-commit 'msg'",
+    "cmc 'msg'",
+  ].entries()) {
+    const f = join(src, `k${i}.txt`)
+    call({ tool: "mcp__pty__run", command: cmd }, () => {
+      writeFileSync(f, "ours\n")
+      gitAt(false, "add", f)
+      gitAt(false, "commit", "-qm", "ours")
+    }, { sid: A })
+    expect([cmd, touched(A).includes(f)]).toEqual([cmd, true])
+  }
+  // Still not a command: a word that merely contains a committer's name.
+  call({ tool: "mcp__pty__run", command: "./build.sh --then-git-ish cmc.log" }, () => {
+    writeFileSync(join(src, "theirs.txt"), "theirs\n")
+    gitAt(false, "add", join(src, "theirs.txt"))
+    gitAt(false, "commit", "-qm", "theirs")
+  }, { sid: A })
+  expect(touched(A)).not.toContain(join(src, "theirs.txt"))
+})
+
+test("L13: send_keys lingering is broad when the pty's cwd is unknown or the keys name the source tree (review PC)", () => {
+  for (const cwd of [undefined, project]) {
+    const A = `test-sid-A-${++n}`
+    if (cwd) ptyAt(A, "main", cwd)
+    else writeFileSync(ptyCwds, "")
+    const r = runHook({
+      hook_event_name: "PostToolUse", session_id: A, tool_use_id: `toolu_k_${++n}`, tool_name: "mcp__pty__send_keys",
+      tool_input: { pty: "main", keys: ["cd ~/.local/share/chezmoi && ./regen.sh", "Enter"] }, tool_response: "ok", cwd: project,
+    })
+    expect(r.status).toBe(0)
+    expect(sessionState(A).lingerCmds.map((c: any) => c.broad)).toEqual([true])
+    const g = join(src, `dot_kgen${n}`)
+    writeFileSync(g, "regen\n")
+    expect(stopBody(A) ?? "").toContain(`dot_kgen${n}`)
+  }
+  // Keys that only mention chezmoi, typed in a pty outside the tree: named paths only.
+  const B = `test-sid-B-${++n}`
+  ptyAt(B, "main", project)
+  runHook({
+    hook_event_name: "PostToolUse", session_id: B, tool_use_id: `toolu_k_${++n}`, tool_name: "mcp__pty__send_keys",
+    tool_input: { pty: "main", keys: ["chezmoi edit ~/.zshrc", "Enter"] }, tool_response: "ok", cwd: project,
+  })
+  expect(sessionState(B).lingerCmds.map((c: any) => c.broad)).toEqual([false])
+})
+
+test("L14: merging lingering commands past the cap keeps every name, even when the texts are long (review PD)", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", project)
+  const pad = "x".repeat(15000)
+  for (let i = 0; i < 11; i++)
+    call({ tool: "mcp__pty__run", command: `python3 - <<'EOF'\n# chezmoi helper for dot_pd${i}\n${pad}\nEOF` }, () => {}, { sid: A, response: "TIMED OUT after 120s\n" })
+  const st = sessionState(A)
+  expect(st.lingerCmds.length).toBe(8)
+  const all = st.lingerCmds.map((c: any) => c.cmd).join("\n")
+  for (let i = 0; i < 11; i++) expect(all).toMatch(new RegExp(`dot_pd${i}(?![0-9])`))
+  writeFileSync(join(src, "dot_pd3"), "edited by our lingering job\n")
+  expect(stopBody(A) ?? "").toContain("dot_pd3")
+}, 60_000)
+
+test("L3: a call's live-target attribution needs the target named", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", src)
+  call({ tool: "mcp__pty__run", command: "./gen.sh" }, () => writeFileSync(join(home, ".config/tmux/tmux.conf"), "someone's apply\n"), { sid: A })
+  expect(sessionState(A).liveTouched ?? []).toEqual([])
+  call({ tool: "mcp__pty__run", command: "python3 fix.py ~/.config/tmux/tmux.conf" }, () => writeFileSync(join(home, ".config/tmux/tmux.conf"), "ours\n"), { sid: A })
+  expect(sessionState(A).liveTouched).toEqual([join(home, ".config/tmux/tmux.conf")])
+})
+
+test("L3b: another agent's commit landing during a call that cannot commit is not ours", () => {
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", src)
+  call({ tool: "mcp__pty__run", command: "./warmup.sh" }, () => {}, { sid: A }) // remembers HEAD
+  call({ tool: "mcp__pty__run", command: "./build.sh" }, () => {
+    writeFileSync(join(src, "b.txt"), "theirs\n")
+    gitAt(false, "commit", "-qam", "theirs")
+  }, { sid: A })
+  expect(touched(A)).not.toContain(join(src, "b.txt"))
+  // ...while our own commit (1c) still is.
+  call({ tool: "mcp__pty__run", command: "git commit -qam ours" }, () => {
+    writeFileSync(join(src, "a.txt"), "ours\n")
+    gitAt(false, "commit", "-qam", "ours")
+  }, { sid: A })
+  expect(touched(A)).toContain(join(src, "a.txt"))
+})
+
+test("L4: a claim without a fingerprint (older guard / other port) keeps the mtime test", () => {
+  const Y = join(src, "y.txt")
+  const A = `test-sid-A-${++n}`
+  ptyAt(A, "main", src)
+  call({ tool: "mcp__pty__run", command: "./build.sh" }, () => writeFileSync(Y, "B's work\n"), { sid: A })
+  const claimPath = (p: string) => join(claims, `${require("node:crypto").createHash("sha256").update(p).digest("hex").slice(0, 32)}.json`)
+  writeFileSync(claimPath(Y), JSON.stringify({ path: Y, owner: "codex:B", at: Date.now() }))
+  expect(stopBody(A)).toBeNull() // written by name, not since: B's
+  bumpLater(Y)
+  const r = runHook({ hook_event_name: "Stop", session_id: A, stop_hook_active: false })
+  expect(JSON.parse(r.stdout).decision).toBe("block") // moved past the claim: unvouched again
 })
 
 // ---------------------------------------------------------------------------

@@ -435,9 +435,91 @@ type SessionState = {
   // others can be suppressed in favour of another session's claim.
   exactPaths: string[]
   // While > now, something this session started may still be writing after
-  // its tool call returned: every hook event attributes [lastSeenAt, now]
-  // (the pre-2026-10-06 continuous window), instead of only shell run time.
+  // its tool call returned: every hook event attributes [lastSeenAt, now],
+  // instead of only shell run time — but only paths that `lingerCmds` (what
+  // was left running) name; see lingerScope.
   lingerUntil: number
+  // The write-capable, chezmoi-relevant parts of the commands that may still
+  // be running (lingerScope), each with the cwds its shell stood in, whether
+  // it runs inside the source tree (or somewhere unknown) and its own expiry.
+  // lingerUntil = the latest expiry. Empty while lingering (a state written by
+  // an older guard) = the lingering window attributes nothing.
+  lingerCmds: LingerCmd[]
+}
+
+// broad: runs inside the source tree or somewhere unknown — may write files it
+// does not name. base (broad only): the source repo's dirty paths when THIS
+// command started (its call's PreToolUse snapshot; else `git status` when it
+// was recorded) — somebody's work in progress then, so not this command's
+// unless it names them. null = unknown (named paths only). until: when this
+// entry stops counting.
+type LingerCmd = { cmd: string; cwds: string[] | null; broad: boolean; base: string[] | null; until: number }
+const LINGER_CMDS_CAP = 8
+const LINGER_CMD_MAX = 16 * 1024
+
+const strList = (v: unknown): string[] | null => (Array.isArray(v) ? v.filter((p: unknown): p is string => typeof p === "string") : null)
+
+function readLingerCmds(v: unknown, lingerUntil: number): LingerCmd[] {
+  if (!Array.isArray(v)) return []
+  const out: LingerCmd[] = []
+  for (const e of v) {
+    if (!e || typeof e.cmd !== "string") continue
+    const cwds = Array.isArray(e.cwds) && e.cwds.length > 0 && e.cwds.every((c: unknown) => typeof c === "string") ? (e.cwds as string[]) : null
+    out.push({ cmd: e.cmd, cwds, broad: e.broad === true, base: strList(e.base), until: typeof e.until === "number" ? e.until : lingerUntil })
+  }
+  return out
+}
+
+// The words of a command that can name a path (a slash, dot or underscore in
+// them): what is kept of text cut to fit a cap, so a merged or capped entry
+// still names every file its commands named.
+function pathWords(text: string): string[] {
+  const out = new Set<string>()
+  for (const w of text.split(/[\s'"`;&|()<>=,{}[\]]+/)) {
+    if (w.length >= 3 && w.length <= 300 && /[/._]/.test(w) && /[A-Za-z0-9]/.test(w)) out.add(w)
+  }
+  return [...out]
+}
+
+// Fit text into max chars without losing a name: the head as is, then the
+// path words of the rest. overflow = even those did not fit (the caller then
+// marks the entry broad, so it cannot under-attribute).
+function capText(text: string, max: number): { text: string; overflow: boolean } {
+  if (text.length <= max) return { text, overflow: false }
+  const head = text.slice(0, Math.floor(max / 2))
+  const words = pathWords(text.slice(head.length)).join(" ")
+  const out = head + "\n" + words
+  return out.length <= max ? { text: out, overflow: false } : { text: out.slice(0, max), overflow: true }
+}
+
+// Add a lingering command; past the cap the two OLDEST entries are merged into
+// one (texts joined — path words kept if the join is too long — cwds united,
+// broad if either, the later expiry; a path counts as new if it was clean
+// when either started), so no still-running command's scope is ever dropped.
+function addLingerCmd(cmds: LingerCmd[], c: LingerCmd): LingerCmd[] {
+  // The same command again: one entry, but the earlier run may still be going,
+  // so a path is new if it was clean when either run started.
+  const same = cmds.find((x) => x.cmd === c.cmd && x.broad === c.broad)
+  if (same && c.broad) {
+    const now = c.base ? new Set(c.base) : null
+    c = { ...c, base: same.base && now ? same.base.filter((p) => now.has(p)) : (same.base ?? c.base) }
+  }
+  const out = cmds.filter((x) => x !== same)
+  out.push(c)
+  while (out.length > LINGER_CMDS_CAP) {
+    const [a, b] = out.splice(0, 2)
+    const { text, overflow } = capText(a.cmd + "\n" + b.cmd, 2 * LINGER_CMD_MAX)
+    const bases = [a, b].filter((x) => x.broad && x.base).map((x) => new Set(x.base))
+    out.unshift({
+      cmd: text,
+      cwds: a.cwds && b.cwds ? [...new Set([...a.cwds, ...b.cwds])] : null,
+      broad: a.broad || b.broad || overflow,
+      // (overflow with no base: what is dirty now, so "broad" still means something)
+      base: bases.length > 0 ? [...bases[0]].filter((p) => bases.every((s) => s.has(p))) : overflow ? (sourceDirtyRels() ?? null) : null,
+      until: Math.max(a.until, b.until),
+    })
+  }
+  return out
 }
 
 function emptySessionState(): SessionState {
@@ -450,6 +532,7 @@ function emptySessionState(): SessionState {
     liveTouched: [],
     exactPaths: [],
     lingerUntil: 0,
+    lingerCmds: [],
   }
 }
 
@@ -486,6 +569,7 @@ function readSessionState(sessionId: string): SessionState {
         ? j.exactPaths.filter((p: unknown) => typeof p === "string")
         : [],
       lingerUntil: typeof j.lingerUntil === "number" ? j.lingerUntil : 0,
+      lingerCmds: readLingerCmds(j.lingerCmds, typeof j.lingerUntil === "number" ? j.lingerUntil : 0),
     }
   } catch {
     return emptySessionState()
@@ -510,6 +594,7 @@ function writeSessionState(sessionId: string, state: SessionState): void {
         // out of both.
         exactPaths: [...new Set(state.exactPaths)].filter((p) => touched.has(p)),
         lingerUntil: state.lingerUntil,
+        lingerCmds: state.lingerUntil > 0 ? state.lingerCmds : [],
         updatedAt: Date.now(),
       }),
     )
@@ -634,6 +719,7 @@ function withSessionLock(sessionId: string, fn: (state: SessionState) => void): 
       liveTouched: [...liveMerged],
       exactPaths: [...new Set([...latest.exactPaths, ...state.exactPaths])],
       lingerUntil: Math.max(latest.lingerUntil, state.lingerUntil),
+      lingerCmds: state.lingerCmds.reduce(addLingerCmd, latest.lingerCmds),
     }
     writeSessionState(sessionId, mergedState)
     debugLog("session lock acquire failed; union-merged", { sessionId })
@@ -678,10 +764,11 @@ function claimExactWrites(state: SessionState, rawPaths: string[]): void {
 
 // ---------------------------------------------------------------------------
 // Exact-claims ledger (shared across the three guards)
-//   CLAIMS_DIR/<sha256(path)[:32]>.json = { path, owner, at }   last writer wins
-// A claim says "owner wrote this file at `at`". It vouches only for that
-// write: once the file's mtime moves past `at` someone wrote it again, and the
-// claim no longer explains the change. Released when the owner's own path is
+//   CLAIMS_DIR/<sha256(path)[:32]>.json = { path, owner, at, fp }   last writer wins
+// A claim says "owner wrote this file at `at` and left it holding `fp`". It
+// vouches only for that write: once the content differs from `fp` (a claim
+// without `fp`: once the mtime moves past `at`) someone wrote it again, and
+// the claim no longer explains the change. Released when the owner's own path is
 // committed + pushed (pendingTouchedPaths); TTL is only the backstop.
 // ---------------------------------------------------------------------------
 
@@ -691,22 +778,28 @@ function claimFile(p: string): string {
   return `${CLAIMS_DIR}/${createHash("sha256").update(p).digest("hex").slice(0, 32)}.json`
 }
 
+// `fp` (2026-12-04): the content fingerprint the owner left behind (see
+// fingerprint), so the claim keeps vouching for that content after a
+// same-bytes rewrite moves the mtime — any agent's `git commit` runs
+// pre-commit, which stashes and restores every unstaged file in the tree.
+// All three ports write `fp` (same format); claims without it (written by an
+// older guard) keep the mtime test.
 function writeClaim(p: string, owner: string): void {
   if (!owner) return
   try {
     mkdirSync(CLAIMS_DIR, { recursive: true })
-    atomicWrite(claimFile(p), JSON.stringify({ path: p, owner, at: Date.now() }))
+    atomicWrite(claimFile(p), JSON.stringify({ path: p, owner, at: Date.now(), fp: fingerprint(p) }))
   } catch {
     /* best-effort: a lost claim only means a possible extra nag elsewhere */
   }
 }
 
-function readClaim(p: string): { owner: string; at: number } | undefined {
+function readClaim(p: string): { owner: string; at: number; fp?: string } | undefined {
   try {
     const j = JSON.parse(readFileSync(claimFile(p), "utf-8"))
     if (j.path !== p || typeof j.owner !== "string" || typeof j.at !== "number") return undefined
     if (Date.now() - j.at > CLAIM_TTL_MS) return undefined
-    return { owner: j.owner, at: j.at }
+    return { owner: j.owner, at: j.at, fp: typeof j.fp === "string" && j.fp ? j.fp : undefined }
   } catch {
     return undefined
   }
@@ -723,25 +816,34 @@ function releaseClaim(p: string): void {
 }
 
 // foreignClaimed: paths this session holds only by TIME evidence whose current
-// content another session wrote BY NAME (its claim is fresh and the file has
+// content another session wrote BY NAME (its claim is fresh and the file still
+// holds the content it claimed — or, for a claim without a fingerprint, has
 // not been written since). Those are suppressed from this session's report,
-// NOT deleted from its state — if the claim lapses or the file is written
+// NOT deleted from its state — if the claim lapses or the content changes
 // again, the path reports again. Our own exact claims are never suppressed; a
-// deleted file (no mtime to compare) is never suppressed.
+// deleted file is never suppressed (cannot tell whose deletion it was).
 function foreignClaimed(state: SessionState): Set<string> {
   const out = new Set<string>()
   const exact = new Set(state.exactPaths)
   for (const p of state.touchedPaths) {
-    if (exact.has(p)) continue
-    const c = readClaim(p)
-    if (!c || c.owner === OWNER) continue
-    try {
-      if (lstatSync(p).mtimeMs <= c.at + CLAIM_MTIME_SLACK_MS) out.add(p)
-    } catch {
-      /* deleted: cannot tell whose deletion it was — keep reporting */
-    }
+    if (!exact.has(p) && foreignHolds(p)) out.add(p)
   }
   return out
+}
+
+// Does another session's fresh claim explain p's current content?
+function foreignHolds(p: string): boolean {
+  const c = readClaim(p)
+  if (!c || c.owner === OWNER) return false
+  try {
+    const st = lstatSync(p)
+    // Same bytes as the owner left them: theirs, whatever the mtime says. A
+    // stand-in fingerprint (big file) compares size+mtime, as before.
+    if (c.fp !== undefined) return c.fp !== "-" && fingerprint(p, c.fp.startsWith("h:") ? undefined : () => false) === c.fp
+    return st.mtimeMs <= c.at + CLAIM_MTIME_SLACK_MS
+  } catch {
+    return false // deleted: cannot tell whose deletion it was — keep reporting
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -913,7 +1015,8 @@ function unpushedRels(rels: string[]): Set<string> {
 //     stamp, the last UNSTAMPED_WINDOW_MS, never past the previous call;
 //   - while a command we started may still be running after its tool call
 //     returned (lingerUntil, see outlivesCall): every hook event covers
-//     [lastSeenAt - slack, now], i.e. continuously.
+//     [lastSeenAt - slack, now], i.e. continuously — but only for paths the
+//     lingering commands NAME (lingerScope; since 2026-12-04).
 //
 // (Until 2026-10-06 the window was ALWAYS the continuous one, from session
 // start on — it covered model think-time, the user's idle time between turns
@@ -932,7 +1035,8 @@ function unpushedRels(rels: string[]): Set<string> {
 //
 // Attribution is still by TIME, so a concurrent agent writing the same repo
 // inside one of our windows is misattributed to us — unless that agent wrote
-// the path BY NAME and nobody wrote it since, in which case its claim
+// the path BY NAME and it still holds what that agent wrote (the claim's
+// content fingerprint; same bytes with a newer mtime count), in which case its claim
 // suppresses it from our report (foreignClaimed). The residual cost is one
 // extra nag (whose text says to leave unrelated paths alone); the cost of a
 // blind spot is silently losing work — accepted.
@@ -966,7 +1070,7 @@ function unpushedRels(rels: string[]): Set<string> {
 //   nothing. Only dirty files are hashed, never the repo. No snapshot (an
 //   unstamped or pre-v2 stamp, git failed, > SNAPSHOT_MAX_ENTRIES dirty
 //   paths) or a lingering window (whose start predates the snapshot) →
-//   mtime-only, as before.
+//   mtime-only, as before (a lingering window then needs the path NAMED).
 //
 //   REACHABILITY. A shell call time-attributes only if it could plausibly
 //   write chezmoi files: chezmoiRelevant (names chezmoi, the source tree, an
@@ -997,6 +1101,8 @@ function unpushedRels(rels: string[]): Set<string> {
 //   target already self-corrects — driftedTargets prunes liveTouched entries
 //   that `chezmoi status` calls clean, so it can only nag about a target that
 //   was ALREADY drifted, which the session should hear about if it worked on it.
+//   Since 2026-12-04 (c) also needs the target NAMED by the command (see the
+//   (c) step): an unnamed live target that moved is another agent's apply.
 // ---------------------------------------------------------------------------
 
 const ATTRIB_SLACK_MS = 2000
@@ -1454,35 +1560,27 @@ function stripQuoted(cmd: string): string {
     .replace(/"(?:[^"\\]|\\.)*"/g, '""')
 }
 
-// outlivesCall: did this tool call leave something chezmoi-relevant running
-// that may write AFTER the call returned? Then attribution stays continuous
-// for LINGER_MS. Always gated on relevance — a timed-out build or a dev
-// server must not re-widen every window for an hour (the original complaint).
+// outlivesCall: did this write-capable shell call leave something running
+// that may write AFTER the call returned?
 //   - a pty run that TIMED OUT (the result header, not output text), or an
 //     interrupted shell call;
 //   - spawn_pty, `cmd &` / nohup / disown / setsid (outside quotes and
-//     heredocs), Bash run_in_background;
-//   - keys typed into a pty with send_keys.
+//     heredocs), Bash run_in_background.
+// (Keys typed into a pty with send_keys: see lingerScope.) Whether what runs
+// can reach chezmoi files is lingerScope's question, segment by segment — a
+// timed-out build or a dev server must not re-widen every window for an hour
+// (the original complaint).
 function outlivesCall(input: any, name: unknown, ti: any, cmd: string): boolean {
-  if (name === "mcp__pty__send_keys") {
-    let keys = ""
-    try {
-      keys = JSON.stringify(ti ?? {})
-    } catch {
-      return false
-    }
-    return chezmoiRelevant(keys)
-  }
   if (!isShellTool(name) || !cmd.trim() || !shouldAttribute(name, cmd)) return false
   const bare = stripQuoted(cmd)
-  const stillRunning =
+  return (
     responseHead(input).startsWith("TIMED OUT after") ||
     (input?.hook_event_name === "PostToolUseFailure" && input?.is_interrupt === true) ||
     name === "mcp__pty__spawn_pty" ||
     ti?.run_in_background === true ||
     /(^|[^&|>])&(?![&>])/.test(bare) ||
     /(^|[\s;&|(])(nohup|disown|setsid)(\s|$)/.test(bare)
-  return stillRunning && chezmoiRelevant(cmd)
+  )
 }
 
 // A shell call that demonstrably failed (PostToolUseFailure, or a pty result
@@ -1493,31 +1591,174 @@ function shellCallFailed(input: any): boolean {
   return !!m && m[1] !== "0"
 }
 
+// lingerScope: what a call left running that may write chezmoi files after it
+// returned (see outlivesCall), as the text the lingering window's attribution
+// must find a path NAMED in. undefined = nothing lingers.
+//
+// 2026-12-04: the lingering window used to attribute EVERYTHING that changed
+// in the source tree and every managed live target, by mtime alone, for an
+// hour. A session whose `grep -rn … ~/.local/share/chezmoi/…; grep -rln …
+// ~/code` (read-only, but its `cat > scratch.py <<EOF` made the whole line
+// "write-capable") timed out at 00:22 was then handed every file four other
+// agents wrote until 01:22 — tmux.conf.tmpl, wezterm.lua.tmpl, keys.tsv,
+// agent-birth.conf, test_desk_new.py — plus LIVE != SOURCE drift on
+// ~/.config/tmux/tmux.conf and ~/.config/wezterm/wezterm.lua, and its Stop was
+// blocked until the continuation cap. The claims ledger did not save it: the
+// other agents' `git commit`s ran pre-commit's stash/restore, which moved
+// every dirty file's mtime past its claim, and one of them wrote by a
+// heredoc'd script (no claim at all). So now only the segments that can
+// write (the read-only classifier does not vouch for them) AND reach chezmoi
+// files (name them, or run inside the source tree, or somewhere unknown —
+// unknown fails toward attributing, as everywhere else here) linger, and the
+// window attributes what those segments name (sourcePathNamer). A segment
+// that runs inside the source tree or somewhere unknown, or names the source
+// tree itself, is BROAD: it may write files it never names (`./regen-all.sh`,
+// `prettier --write .`, `make`). For those the window also attributes files
+// that were NOT dirty when that command started (its `base`) — other agents'
+// work in progress was dirty already — and that no other session has
+// claimed with their current content.
+// `baseOf`: the dirty set at the command's start (asked only for a broad one).
+function lingerScope(
+  input: any,
+  name: unknown,
+  ti: any,
+  cmd: string,
+  cwds: string[] | null,
+  until: number,
+  baseOf: () => string[] | null,
+): LingerCmd | undefined {
+  const namesSourceTree = (s: string) => s.includes(CHEZMOI_SOURCE_DIR) || s.includes("~/.local/share/chezmoi")
+  const make = (text: string, at: string[] | null, broad0: boolean): LingerCmd => {
+    const { text: t, overflow } = capText(text, LINGER_CMD_MAX)
+    const broad = broad0 || overflow
+    return { cmd: t, cwds: at, broad, base: broad ? baseOf() : null, until }
+  }
+  if (name === "mcp__pty__send_keys") {
+    let keys = ""
+    try {
+      keys = JSON.stringify(ti ?? {})
+    } catch {
+      return undefined
+    }
+    if (!chezmoiRelevant(keys)) return undefined
+    // Typed into a pty standing in the source tree (an editor there), one
+    // whose cwd is unknown, or keys naming the source tree: broad — as for a
+    // shell segment.
+    const pty = typeof ti?.pty === "string" && ti.pty ? ti.pty : typeof ti?.name === "string" && ti.name ? ti.name : "main"
+    const at = ptyWindowCwds(input?.session_id, pty) ?? null
+    return make(keys, at, !at || at.some(isInChezmoiSource) || namesSourceTree(expandHomeVars(keys)))
+  }
+  if (!outlivesCall(input, name, ti, cmd)) return undefined
+  const parts: string[] = []
+  let broad = false
+  // Where those segments ran (for sourcePathNamer's in-the-source-repo git
+  // test); one unknown -> the call's starting cwds.
+  let segCwds: Set<string> | null = new Set()
+  try {
+    for (const s of walkSegmentCwds(cmd, cwds)) {
+      if (isReadOnlyShellCommand(withoutReadOnlyChezmoi(s.seg))) continue
+      const inTree = !s.cur || s.cur.some(isInChezmoiSource)
+      if (!inTree && !chezmoiRelevant(s.seg)) continue
+      parts.push(s.seg)
+      if (inTree || namesSourceTree(s.seg)) broad = true
+      if (!s.cur) segCwds = null
+      else if (segCwds) for (const d of s.cur) segCwds.add(d)
+    }
+  } catch {
+    parts.length = 0
+    parts.push(cmd) // the split failed: the whole command, as before
+    segCwds = null
+    broad = true
+  }
+  if (parts.length === 0) return undefined
+  return make(parts.join("\n"), segCwds && segCwds.size > 0 ? [...segCwds] : cwds, broad)
+}
+
+// Does any lingering command name this (source- or home-relative) path?
+function lingerNamer(cmds: LingerCmd[]): (rel: string) => boolean {
+  const namers = cmds.map((c) => sourcePathNamer(c.cmd, c.cwds))
+  return (rel) => namers.some((f) => f(rel))
+}
+
+// A command that may make a commit in the source repo: a git client (or
+// Mack's commit wrappers chezmoi-commit / cmc) in COMMAND position (line
+// start, after ; & | ( ` $( or a newline, after the shell keywords then /
+// else / elif / do / if / while / until / ! / {, past
+// sudo/env/command/exec/nohup/time/xargs and VAR=x prefixes, or opening a
+// quoted string: `sh -c 'git commit …'`, `["git", "commit"]` in a heredoc'd
+// script), or chezmoi with a subcommand that commits under autoCommit. A path
+// (`cd ~/.local/share/chezmoi`) is not a command. Other wrapper scripts are
+// out of scope.
+const COMMITTER_RE = new RegExp(
+  String.raw`(?:^|[;&|(` + "`" + String.raw`\n]|\$\(|["'])[ \t]*(?:(?:then|else|elif|do|if|while|until|!|\{)[ \t]+)*` +
+    String.raw`(?:(?:sudo|env|command|exec|nohup|time|xargs)(?:[ \t]+-\S+)*[ \t]+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*` +
+    String.raw`(?:\\|[^\s;&|()<>'"` + "`" + String.raw`]*/)?` +
+    String.raw`(?:(?:git|lazygit|gitui|tig|gh|jj|chezmoi-commit|cmc)(?=$|[\s;&|)'",` + "`" + String.raw`])` +
+    String.raw`|chezmoi(?:[ \t]+-\S+(?:[ \t]+[^-\s]\S*)?)*[ \t]+(?:add|re-add|edit|git|chattr|forget|import|merge|merge-all|remove|rm|destroy|mackup)(?=$|[\s;&|)'"]))`,
+)
+
+function endLinger(state: SessionState): void {
+  state.lingerUntil = 0
+  state.lingerCmds = []
+}
+
+// Drop lingering commands past their own expiry; lingerUntil follows.
+function expireLinger(state: SessionState, now: number): void {
+  state.lingerCmds = state.lingerCmds.filter((c) => c.until >= now)
+  if (state.lingerCmds.length === 0 && now > state.lingerUntil) endLinger(state)
+  else state.lingerUntil = Math.max(state.lingerUntil > now ? state.lingerUntil : 0, ...state.lingerCmds.map((c) => c.until))
+}
+
+// The lingering pass over [lastSeenAt, now]: only commands still alive at the
+// window's start count.
+function attributeLingering(state: SessionState, managed: string[]): void {
+  if (state.lingerUntil <= 0 || state.lastSeenAt <= 0) return
+  const alive = state.lingerCmds.filter((c) => c.until >= state.lastSeenAt)
+  attributeSessionWrites(state, state.lastSeenAt, managed, undefined, undefined, alive)
+}
+
 // At UserPromptSubmit / Stop: while something we started may still be
-// running, attribute what changed since the previous hook event (a spawned
-// `chezmoi edit` saved between turns has no tool call of its own).
+// running, attribute what changed since the previous hook event that it
+// names (a spawned `chezmoi edit ~/.zshrc` saved between turns has no tool
+// call of its own) — or, for a broad command, newly dirtied.
 function sweepLingering(state: SessionState): void {
   if (state.lingerUntil <= 0) return
   const now = Date.now()
-  if (state.lastSeenAt > 0) attributeSessionWrites(state, state.lastSeenAt, readManagedCache().paths)
+  attributeLingering(state, readManagedCache().paths)
   state.lastSeenAt = now
-  if (now > state.lingerUntil) state.lingerUntil = 0
+  expireLinger(state, now)
 }
 
 // `snap` (the call's PreToolUse dirty-set snapshot) turns on the content
 // filter for (a); without it (a) is the plain mtime test.
 // `call`: the shell call's command and starting cwds, for the ALREADY-DIRTY
-// test below (absent: a lingering sweep, which has no single command and no
-// snapshot).
+// test below and for (c).
+// `linger`: a LINGERING window (no single call, no snapshot, possibly an hour
+// long): (a) and (b) attribute paths the lingering commands name, plus — for
+// a broad command — paths that were clean when that command started (not in
+// its base) and that no other session holds a matching claim on; (c) only
+// named targets.
 function attributeSessionWrites(
   state: SessionState,
   start: number,
   managed: string[],
   snap?: Map<string, string>,
   call?: { cmd: string; cwds: string[] | null },
+  linger?: LingerCmd[],
 ): void {
   let names: ((rel: string) => boolean) | undefined
   const named = (rel: string) => (names ??= sourcePathNamer(call!.cmd, call!.cwds))(rel)
+  let lnames: ((rel: string) => boolean) | undefined
+  const lingerNamed = (rel: string) => (lnames ??= lingerNamer(linger ?? []))(rel)
+  // Broad lingering commands: a path counts as new when ANY of them started
+  // while it was clean (not in that command's base), and no other session
+  // claims it with its current content. For commits, only broad commands that
+  // can commit.
+  const broadBases = (linger ?? [])
+    .filter((c) => c.broad && c.base)
+    .map((c) => ({ base: new Set(c.base), commits: COMMITTER_RE.test(c.cmd) }))
+  const lingerNew = (rel: string, commitsOnly = false) =>
+    broadBases.some((b) => (!commitsOnly || b.commits) && !b.base.has(rel)) && !foreignHolds(resolve(CHEZMOI_SOURCE_DIR, rel))
   const now = Date.now()
   const since = start > 0 ? start - ATTRIB_SLACK_MS : 0
   const inWindow = (ms: number) => since > 0 && ms >= since && ms <= now + 1000
@@ -1542,6 +1783,10 @@ function attributeSessionWrites(
       }
     }
     if (t === undefined || !inWindow(t)) continue
+    if (linger && !lingerNamed(rel) && !lingerNew(rel)) {
+      othersWork++
+      continue
+    }
     // Moved inside the window but holds the bytes it held when the call
     // began (pre-commit's stash/restore of someone else's work, a `touch`):
     // nothing of ours to commit there.
@@ -1592,6 +1837,13 @@ function attributeSessionWrites(
       for (const line of raw.split("\n")) {
         const rel = line.trim()
         if (!rel) continue
+        // An hour-long lingering window spans other agents' commits: only
+        // what the lingering commands name. A call that runs nothing able
+        // to commit (no git/chezmoi/… word anywhere, heredoc'd scripts
+        // included) did not make a commit landing during it either, unless
+        // it names the file.
+        if (linger && !lingerNamed(rel) && !lingerNew(rel, true)) continue
+        if (call && !COMMITTER_RE.test(call.cmd) && !named(rel)) continue
         const abs = resolve(CHEZMOI_SOURCE_DIR, rel)
         if (!touched.has(abs)) {
           touched.add(abs)
@@ -1604,11 +1856,24 @@ function attributeSessionWrites(
     /* old sha unreachable (rewritten history) or git error: skip */
   }
 
-  // (c) live managed targets written inside the window
+  // (c) live managed targets written inside the window — and NAMED by the
+  // command (or the lingering commands): its path, its name, a directory or
+  // glob holding it (sourcePathNamer over the home-relative path). Another
+  // agent's `chezmoi apply` or live edit during our window is not our drift
+  // (2026-12-04: ~/.config/tmux/tmux.conf and ~/.config/wezterm/wezterm.lua
+  // were blamed on a session that never went near them). Drift on a target
+  // whose SOURCE this session changed needs none of this: driftedTargets
+  // derives it from touchedPaths.
   if (since > 0) {
+    const home = normalizePath(process.env.HOME || "/")
+    let liveNames: ((rel: string) => boolean) | undefined
+    const liveNamed = (p: string): boolean => {
+      liveNames ??= linger ? lingerNamer(linger) : call ? sourcePathNamer(call.cmd, call.cwds) : () => true
+      return liveNames(p.startsWith(home + "/") ? p.slice(home.length + 1) : p)
+    }
     for (const p of managed) {
       try {
-        if (inWindow(lstatSync(p).mtimeMs) && !live.has(p)) {
+        if (inWindow(lstatSync(p).mtimeMs) && !live.has(p) && liveNamed(p)) {
           live.add(p)
           added++
         }
@@ -2543,6 +2808,11 @@ function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = 
     CD_OPTS + String.raw`[ \t]+(["']?)(?:\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|` + "`" + String.raw`\s*git\s+rev-parse\s+--show-toplevel\s*` + "`" + String.raw`)\1(?=$|[\s;&|)])`,
     "y",
   )
+  // `cd "$(chezmoi source-path)"` (no argument): the source dir itself.
+  const CD_SOURCEPATH = new RegExp(
+    CD_OPTS + String.raw`[ \t]+(["']?)(?:\$\(\s*chezmoi\s+source-path\s*\)|` + "`" + String.raw`\s*chezmoi\s+source-path\s*` + "`" + String.raw`)\1(?=$|[\s;&|)])`,
+    "y",
+  )
   let sp = 0 // spans before this segment are done with (both lists are in order)
   // A cd that may not run — after `&&` / `||`, or inside if/case/while/until/
   // for/select — moves only the rest of its own `&&` chain (which runs only if
@@ -2580,7 +2850,9 @@ function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = 
         else if (ev === "cd") {
           const at = a + i + (q.startsWith("pushd", i) ? 5 : 2)
           CD_TOPLEVEL.lastIndex = at
+          CD_SOURCEPATH.lastIndex = at
           if (CD_TOPLEVEL.test(text)) toTop()
+          else if (CD_SOURCEPATH.test(text)) hop(CHEZMOI_SOURCE_DIR, sep)
           else {
             CD_TARGET.lastIndex = at
             const tm = CD_TARGET.exec(text)
@@ -3021,18 +3293,43 @@ function handlePostToolUse(input: any): void {
     // chezmoi, or stood somewhere it could reach chezmoi files from, at the
     // call's start or end), and filtered by content against the PreToolUse
     // snapshot — see the attribution section.
+    // Two windows, attributed separately: this call's run time (its own
+    // snapshot and command), then — while something we left running may
+    // still write — everything since the previous hook event, limited to what
+    // the lingering commands name (or, for a broad one, newly dirtied). Both
+    // passes read commits from the SAME starting HEAD, each with its own
+    // window and filters: the call pass moves state.headSha, and a commit our
+    // lingering job made before this call began would otherwise be skipped.
     const now = Date.now()
-    const starts: number[] = []
-    if (callAttributes) starts.push(stamp?.start ?? Math.max(state.lastSeenAt, now - UNSTAMPED_WINDOW_MS))
-    const lingering = state.lingerUntil > 0 && state.lastSeenAt > 0
-    if (lingering) starts.push(state.lastSeenAt)
-    // A lingering window starts before this call's snapshot was taken, so the
-    // snapshot can't vouch for it: mtime-only then.
-    const snap = callAttributes && !lingering ? stamp?.snap : undefined
-    if (starts.length > 0)
-      attributeSessionWrites(state, Math.min(...starts), readManagedCache().paths, snap, snap ? { cmd: shellCmd, cwds: stamp?.cwds ?? null } : undefined)
-    if (state.lingerUntil > 0 && now > state.lingerUntil) state.lingerUntil = 0 // final sweep done
-    if (outlivesCall(input, name, ti, shellCmd)) state.lingerUntil = now + LINGER_MS
+    const managedNow = readManagedCache().paths
+    const head0 = state.headSha
+    if (callAttributes)
+      attributeSessionWrites(state, stamp?.start ?? Math.max(state.lastSeenAt, now - UNSTAMPED_WINDOW_MS), managedNow, stamp?.snap, {
+        cmd: shellCmd,
+        cwds: stamp?.cwds ?? null,
+      })
+    if (state.lingerUntil > 0 && state.lastSeenAt > 0) {
+      const headAfterCall = state.headSha
+      state.headSha = head0
+      attributeLingering(state, managedNow)
+      if (!state.headSha) state.headSha = headAfterCall
+    }
+    expireLinger(state, now) // final sweep done for what lapsed
+    let scope: LingerCmd | undefined
+    try {
+      // A broad command's base: what was already dirty (somebody's work in
+      // progress) when THIS command started — its PreToolUse snapshot, so a
+      // write the job makes before this PostToolUse is not taken for
+      // somebody else's; `git status` now only when there is no snapshot.
+      const baseOf = () => (stamp?.snap ? [...stamp.snap.keys()] : (sourceDirtyRels() ?? null))
+      scope = lingerScope(input, name, ti, shellCmd, stamp?.cwds ?? null, now + LINGER_MS, baseOf)
+    } catch (e) {
+      debugLog("lingerScope error", { session_id: sid, error: String(e) })
+    }
+    if (scope) {
+      state.lingerUntil = now + LINGER_MS
+      state.lingerCmds = addLingerCmd(state.lingerCmds, scope)
+    }
     state.lastSeenAt = now
     // STEP recompute: prune + persist via the lock writer.
     pendingTouchedPaths(state)
