@@ -551,7 +551,7 @@ class AgentCallers(RouteHarness):
         # req/ keeps the ask itself (a retry marks it again).
         e = self.log()[-1]
         self.assertEqual((self.state / e["req"]).read_text(), text)
-        r = self.ok(self.route("--no-burst", "push to main and delete the old branch", TMUX_PANE="%77"), 4)
+        r = self.ok(self.route("push to main and delete the old branch", TMUX_PANE="%77"), 4)
         self.assertEqual(len(self.launches()), 1)
         d = self.draft()
         self.assertEqual((d["reason"], d["origin"], d["kind"], d["target"]), ("consequential", "not-mack", "place", "new"))
@@ -839,7 +839,7 @@ class AgentBoundary(RouteHarness):
             for t in ("~/code/projects/link/", "~/code/projects/CAFÉ", "~/code/projects/locked/inner",
                       "~/code/projects/Locked/INNER"):
                 with self.subTest(t=t):
-                    r = self.ok(self.route("--dry-run", "--no-burst", "%s: hi" % t))
+                    r = self.ok(self.route("--dry-run", "%s: hi" % t))
                     self.assertIn(b"would", r.stdout)
         finally:
             os.chmod(lock, 0o755)
@@ -859,7 +859,7 @@ class Prefixes(RouteHarness):
                      "Note: a thing", "stash: hidden sessions are no space", "https://example.com is down?"):
             with self.subTest(text=text):
                 n = len(self.launches())
-                self.ok(self.route("--no-burst", text, ROUTE_ZOXIDE=str(z)))
+                self.ok(self.route(text, ROUTE_ZOXIDE=str(z)))
                 c = self.launches()[n]
                 self.assertEqual(c["kind"], "desk")
                 self.assertEqual(Path(c["prompt"]).read_text(), text)   # the whole text is the ask
@@ -871,7 +871,7 @@ class Prefixes(RouteHarness):
         for text in ("%s of users see the crash" % shell, "%999 of users see it", "%s: hi" % agent):
             with self.subTest(text=text):
                 n = len(self.launches())
-                self.ok(self.route("--no-burst", text))
+                self.ok(self.route(text))
                 self.assertEqual(Path(self.launches()[n]["prompt"]).read_text(), text)
         self.assertEqual(self.srv.typed_calls(), [])
         self.ok(self.route("%s look at this" % agent))
@@ -879,7 +879,7 @@ class Prefixes(RouteHarness):
 
     def test_new_and_desk_prefixes(self):
         self.ok(self.route("new: what's a good 2-bed"))
-        self.ok(self.route("--no-burst", "desk: another"))
+        self.ok(self.route("desk: another"))
         self.assertEqual([Path(c["prompt"]).read_text() for c in self.launches()], ["what's a good 2-bed", "another"])
 
     def test_in_folder_name_canonicalises_case_and_revives_the_registered_space(self):
@@ -944,7 +944,7 @@ class NewTabs(RouteHarness):
         self.assertEqual((e["decision"], e["created"]), ("revive", "revive"))
         self.assertIn("(reopened)", self.notes()[-1][1])
         # "Oldie:" is not its exact name: text.
-        self.ok(self.route("--no-burst", "Oldie: x"))
+        self.ok(self.route("Oldie: x"))
         self.assertEqual(self.launches()[-1]["kind"], "desk")
 
     def test_unopened_folder_becomes_a_new_space_with_a_free_name(self):
@@ -992,7 +992,7 @@ class NewTabs(RouteHarness):
         for args in (["what's a good 2-bed in Westwood"], ["--new", "x"]):
             with self.subTest(args=args):
                 n = len(self.launches())
-                self.ok(self.route("--no-burst", *args))
+                self.ok(self.route(*args))
                 c = self.launches()[n]
                 self.assertEqual(c["kind"], "desk")
                 self.assertEqual(c["argv"][:1], ["--prompt-file"])
@@ -1029,55 +1029,34 @@ class NewTabs(RouteHarness):
         self.assertEqual(Path(self.launches()[0]["prompt"]).read_bytes(), text.encode())
 
 
-class BurstUndoRetry(RouteHarness):
+class UndoRetry(RouteHarness):
     ME = "%900"
 
-    def test_burst_follows_the_last_route_while_its_tab_takes_it(self):
-        self.ok(self.route("first ask", STUB_LETTER="y", TMUX_PANE=self.ME))
-        (e,) = self.log()
-        self.srv.panes.update({e["pane"]: e["pane"]})
-        self.ok(self.route("second ask", TMUX_PANE=self.ME))
-        self.assertEqual(self.srv.typed_calls(True)[0]["pane"], e["pane"])
-        self.assertEqual(self.log()[-1]["how"], "burst")
-        # Busy now: an untargeted ask goes to a desk tab, never kept against it.
-        self.srv.dry[e["pane"]] = {"ok": False, "outcome": "refused", "reason": "busy"}
-        self.ok(self.route("third ask", TMUX_PANE=self.ME))
-        self.assertEqual((self.log()[-1]["decision"], self.log()[-1]["how"]), ("desk", "default"))
-        self.assertEqual(self.drafts(), [])
-        # --headless never bursts.
-        self.srv.dry.clear()
-        self.ok(self.route("--headless", "fourth", TMUX_PANE=self.ME))
-        self.assertEqual(self.log()[-1]["decision"], "desk")
-
-    def test_no_burst_without_a_pane_or_after_a_refusal_or_an_undo(self):
-        self.ok(self.route("first"))
-        self.ok(self.route("second"))
-        self.assertEqual([e["how"] for e in self.log()], ["default", "default"])    # no $TMUX_PANE
+    def test_no_target_is_always_a_new_desk_tab(self):
+        # Right after a delivered send and a started tab from the same pane,
+        # both still idle and taking asks: never reused.
         pane = self.agent("main", "k")
         self.ok(self.route("--to", "k", "fix the test", TMUX_PANE=self.ME))
-        self.ok(self.route("@zz hello", TMUX_PANE=self.ME), 4)                     # the LAST one refused
-        self.ok(self.route("what's a good 2-bed", TMUX_PANE=self.ME))
-        self.assertEqual(self.log()[-1]["how"], "default")
-        # A started tab undone (a closer that leaves the pane alive): the
-        # route the undo points to is skipped, no burst into its tab.
-        keep = self.root / "closed-keep.sh"
-        keep.write_text("#!/bin/sh\n# close --no-describe: closes nothing here\nexit 0\n")
-        keep.chmod(0o755)
-        self.ok(self.route("--new", "oops", TMUX_PANE="%901"))
+        self.ok(self.route("first ask", TMUX_PANE=self.ME))
         started = self.log()[-1]
         self.srv.panes[started["pane"]] = started["pane"]
-        self.ok(self.route("--undo", TMUX_PANE="%901", ROUTE_CLOSED_TABS=str(keep)))
-        self.assertEqual(self.log()[-1]["undoes"], started["id"])
-        n = len(self.srv.typed_calls())
-        self.ok(self.route("again", TMUX_PANE="%901"))
-        self.assertEqual((self.log()[-1]["how"], self.log()[-1]["decision"]), ("default", "desk"))
-        self.assertEqual(len(self.srv.typed_calls()), n)
-        self.assertNotIn(pane, [b["pane"] for b in self.srv.typed_calls(True)[1:]])
+        self.t("set-option", "-w", "-t", started["window"], "@agent_state", "idle")
+        self.ok(self.route("second ask", TMUX_PANE=self.ME))
+        self.assertEqual([(e["how"], e["decision"]) for e in self.log()[1:]],
+                         [("default", "desk"), ("default", "desk")])
+        self.assertEqual(len(self.launches()), 2)
+        self.assertEqual([b["pane"] for b in self.srv.typed_calls()], [pane, pane])   # only the --to's
+        for gone in ("--no-burst", "--headless"):
+            with self.subTest(flag=gone):
+                self.ok(self.route(gone, "x"), 2)
 
-    def test_burst_is_per_caller(self):
-        self.ok(self.route("first", TMUX_PANE="%900"))
-        self.ok(self.route("second", TMUX_PANE="%901"))
-        self.assertEqual([e["how"] for e in self.log()], ["default", "default"])
+    def test_undo_without_an_id_is_this_callers_last_route(self):
+        self.ok(self.route("--new", "mine", TMUX_PANE="%900"))
+        mine = self.log()[-1]
+        self.ok(self.route("--new", "theirs", TMUX_PANE="%901"))
+        self.ok(self.route("--undo", TMUX_PANE="%900"))
+        self.assertEqual([c["argv"][2] for c in self.calls("closed")], [mine["pane"]])
+        self.assertEqual(self.log()[-1]["undoes"], mine["id"])
 
     def test_undo_new_tab_closes_it_through_closed_tabs(self):
         self.ok(self.route("--new", "oops"))
@@ -1255,7 +1234,7 @@ class DryRunLogSecrets(RouteHarness):
         raw = (self.state / "route.jsonl").read_text()
         self.assertNotIn("zebra", raw)
         for e in self.log():
-            for k in ("v", "ts", "t", "id", "outcome", "sha", "bytes", "lines", "req", "caller", "headless", "origin"):
+            for k in ("v", "ts", "t", "id", "outcome", "sha", "bytes", "lines", "req", "caller", "origin"):
                 self.assertIn(k, e)
             self.assertEqual((self.state / e["req"]).read_text(), secret_words)
         for p in [self.state / "route.jsonl", *(self.state / "req").iterdir(), *self.drafts()]:

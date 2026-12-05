@@ -18,8 +18,7 @@ TEXT may start with a target (only when no --to/--in/--new is given):
                              (space.sh ask-claude: ⌥N's pending-space flow);
                              an existing file is no target
   new: …  desk: …            a NEW desk tab (~/desk, in main)
-With no target: a burst (this tab's last route, under 90 s old, delivered,
-its tab still the same and taking the ask right now), else a new desk tab.
+With no target: a new desk tab, always.
 
 Options (before TEXT):
   --to PANE        an existing tab (letter, @handle, %id): send and stay
@@ -28,9 +27,6 @@ Options (before TEXT):
   --new            a new desk tab
   -f, --text-file F   the ask from F (- = stdin), byte for byte
   --agent ID       the harness of a NEW tab (agent-launch.sh's table; claude)
-  --headless       the notch's key: no burst, a new desk tab unless a target
-                   is named
-  --no-burst       never reuse the last route's tab
   --client C       the tmux client for receipts (default: tmux's own pick)
   --dry-run        print the decision, act on nothing (also with --undo and
                    --retry)
@@ -122,7 +118,6 @@ HISTORY = os.environ.get("ROUTE_HISTORY") or os.path.join(HOME, ".local/state/tm
 REGISTRY_DEFAULT = os.path.join(HOME, ".local/state/tmux-spaces/spaces.tsv")
 DESK_DIR = os.environ.get("DESK_DIR") or os.path.join(HOME, "desk")
 
-BURST_S = 90          # router.md rule 1: a burst
 UNDO_S = 600          # rule 5: a new tab under 10 minutes old
 KEEP_DAYS = 14        # req/ and drafts/
 LOCK_STALE_S = float(os.environ.get("ROUTE_LOCK_STALE_S") or 10)
@@ -924,7 +919,7 @@ class Route:
         self.res.update({"outcome": outcome, "exit": code, "message": msg, "origin": self.origin})
         if not self.dry:
             entry = {"v": 1, "ts": iso(self.t0), "t": round(self.t0, 3), "id": self.id, "caller": caller_key(),
-                     "headless": bool(self.a.headless), "outcome": outcome, "origin": self.origin,
+                     "outcome": outcome, "origin": self.origin,
                      "sha": sha(self.text), "bytes": len(self.text.encode("utf-8")),
                      "lines": self.text.count("\n") + 1,
                      "req": os.path.relpath(self.req, STATE) if self.req else None}
@@ -997,10 +992,9 @@ class Route:
             return i["pane_id"], i["pane_pid"], i
         return None, None, None
 
-    def to_tab(self, spec, how, token, pin=None, dry=None):
+    def to_tab(self, spec, how, token, pin=None):
         """Send and stay into tab spec (a letter, handle or %id). pin:
-        (pane, pane_pid) fixed earlier (a burst, a retry); dry: a dry run
-        already made (a burst)."""
+        (pane, pane_pid) fixed when the target was parsed or kept (a retry)."""
         self.res.update({"how": how, "target": token, "decision": "typed"})
         pane, ppid, info = self.pin_of(spec, pin)
         if info:
@@ -1024,10 +1018,9 @@ class Route:
                                "box can't take" % letter, reason="control_chars")
         if not self.mack:
             return self.message_fallback(spec, pane, ppid, info)
-        if dry is None:
-            dry, err = self.server("tab", tgt, ppid, typed, tgt, self.text, True)
-            if err:
-                return err
+        dry, err = self.server("tab", tgt, ppid, typed, tgt, self.text, True)
+        if err:
+            return err
         if not pane and dry.get("pane"):
             # A handle only tmux-mcp knows: pinned now, through tmux.
             pane = dry["pane"]
@@ -1308,50 +1301,6 @@ def undone_ids(entries):
     return {e.get("undoes") for e in entries if e.get("outcome") == "undone"}
 
 
-def burst_target():
-    """(pane, pane_pid) of this caller's LAST route when it was delivered
-    under BURST_S ago, not undone, and its tab is still the same pane; else
-    None. Callers with no $TMUX_PANE never burst."""
-    me = caller_key()
-    if not me:
-        return None
-    entries = read_log()
-    undone = undone_ids(entries)
-    for e in reversed(entries):
-        if e.get("outcome") == "undone" or e.get("caller") != me:
-            continue
-        if e.get("id") in undone or e.get("outcome") not in ("sent", "messaged", "started"):
-            return None
-        if now() - float(e.get("t") or 0) > BURST_S:
-            return None
-        pane, pid = e.get("pane"), e.get("pane_pid")
-        if pane and pid and pinned_alive(pane, pid):
-            return pane, pid
-        return None
-    return None
-
-
-def route_burst(r, pin):
-    """The burst tab only if it takes the ask right now; else a desk tab
-    (never kept against the burst target)."""
-    pane, pid = pin
-    info = pane_info(pane)
-    if not r.mack:
-        if info and info["@agent_state"] in ("idle", "done") and not r.verb_hit() \
-                and len(r.text.encode("utf-8")) <= TYPED_MAX:
-            return r.to_tab(pane, "burst", pane, pin=pin)
-        return r.desk("default")
-    if len(r.text.encode("utf-8")) > TYPED_MAX or CONTROL.search(r.text) or lead_of(r.text):
-        return r.desk("default")
-    try:
-        dry = typed(pane, r.text, True)
-    except Fail:
-        return r.desk("default")
-    if dry.get("outcome") == "would_send" and not dry.get("starts_with") and dry.get("pane") in (None, pane):
-        return r.to_tab(pane, "burst", pane, pin=pin, dry=dry)
-    return r.desk("default")
-
-
 def run_route(a, text):
     # Parse first (nothing acts), so a kept ask knows where it was going.
     target, rest = None, text
@@ -1384,11 +1333,7 @@ def run_route(a, text):
         return r.to_tab(target["tab"], "explicit", target["token"], pin=pin)
     if target:
         return r.new_tab(target["place"], "explicit", target["token"])
-    if not a.headless and not a.no_burst:
-        b = burst_target()
-        if b:
-            return route_burst(r, b)
-    return r.desk("default")
+    return r.desk("default")              # no target: a new desk tab, always
 
 
 def find_entry(rid):
@@ -1700,8 +1645,6 @@ def main(argv=None):
     p.add_argument("--new", action="store_true")
     p.add_argument("-f", "--text-file")
     p.add_argument("--agent")
-    p.add_argument("--headless", action="store_true")
-    p.add_argument("--no-burst", action="store_true")
     p.add_argument("--client")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")

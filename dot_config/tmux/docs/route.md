@@ -38,7 +38,7 @@ route "school-sync: pull the dates"      a new tab in that space: a live one, el
 route "~/code/projects/x: scaffold it"   a new tab at that folder (its space, a space holding it, or a
                                          new space); a ~/ path that is not there → ask Claude; a file → text
 route "new: what's a good 2-bed"         a new desk tab (also desk:)
-route "what's a good 2-bed"              no target: the burst tab if it takes it now, else a desk tab
+route "what's a good 2-bed"              no target: a new desk tab, always
 route --to d -f - <<'EOF' … EOF          the same with flags; -f reads the ask byte for byte
 route --in lost-and-found "add a filter" --in: a space, a folder, a folder NAME under ~/code/projects or ~/code
                                          (any case: "Docs" finds docs) or zoxide's single match;
@@ -89,16 +89,12 @@ same way.
 ### The decision
 
 1. **Target**, first rule that applies: `--to` / `--in` / `--new`; a prefix in
-   the text; a **burst**; otherwise a **new desk tab**. A letter or sticky
-   handle (`@pane_alias`) is resolved through tmux to a pane id and pane pid
-   when the ask is parsed (router.md rule 1); a handle only tmux-mcp knows is
-   resolved by its dry run and pinned then. A burst needs all of: a caller
-   with `$TMUX_PANE`; its LAST route (not undone) delivered (sent, messaged,
-   started) under 90 s ago; that tab still the same pane and pane pid; and
-   the tab taking the ask right now (a `would_send` dry run; for not-Mack, an
-   idle or done tab). Otherwise the untargeted ask goes to a desk tab, never
-   kept against the burst target. Never with `--headless` or `--no-burst`.
-   v1 has no scorer: a Claude tab that calls route picks the target itself.
+   the text; otherwise a **new desk tab**, always (route never reuses the
+   tab of an earlier route on its own). A letter or sticky handle
+   (`@pane_alias`) is resolved through tmux to a pane id and pane pid when
+   the ask is parsed (router.md rule 1); a handle only tmux-mcp knows is
+   resolved by its dry run and pinned then. v1 has no scorer: a Claude tab
+   that calls route picks the target itself.
 2. **Where a new tab goes**: a live space (named, or the space on that folder,
    or the space whose folder holds it, never main's `~`); else a closed space
    (`space.sh revive NAME DIR COLOR`, from spaces.tsv rows with no session or
@@ -159,10 +155,10 @@ never the exit code.
 `~/.local/state/route/` (`$ROUTE_STATE_DIR`), 0700:
 
 - `route.jsonl`, 0600, one line per route (and per undo):
-  `{v, ts, t, id, caller ($TMUX_PANE or null), headless, origin
-  (mack|not-mack|unknown), caller_reason, caller_handle, how
-  (explicit|burst|default|retry), target (the token he typed: "@d",
-  "school-sync", a path; never ask text), decision (typed|message|space|
+  `{v, ts, t, id, caller ($TMUX_PANE or null: --undo with no ID finds
+  this caller's last route by it), origin (mack|not-mack|unknown),
+  caller_reason, caller_handle, how (explicit|default|retry), target (the
+  token he typed: "@d", "school-sync", a path; never ask text), decision (typed|message|space|
   revive|new_space|ask|desk), outcome, reason, pane, pane_pid, window,
   handle, letter, space, dir, agent, created, server_id (tmux-mcp's delivery
   id), starts_with, sha (first 12 hex of the text's sha1), bytes, lines,
