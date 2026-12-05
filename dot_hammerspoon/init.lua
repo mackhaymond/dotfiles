@@ -454,53 +454,55 @@ function appshotFly(png, x, y, w, h, tx, ty, tw, th)
   if appshotCanvas then appshotCanvas:delete(); appshotCanvas = nil end
   local img = hs.image.imageFromPath(png)
   if not img then return end
-  local PAD = 40                 -- room for the glow outside the image
-  local LIFT, FLY = 0.16, 0.38   -- seconds: glow + lift, then fly-in
+  local PAD = 36                 -- room for the glow outside the image (at full size)
+  local LIFT, FLY = 0.08, 0.26   -- seconds: glow + lift, then fly-in
   local function easeInOut(t) return t < 0.5 and 4*t*t*t or 1 - (-2*t + 2)^3 / 2 end
   local function easeOut(t) return 1 - (1 - t)^3 end
-  local c = hs.canvas.new({ x = x - PAD, y = y - PAD, w = w + 2*PAD, h = h + 2*PAD })
+  -- Elements are laid out in PERCENT of the canvas and the canvas only ever
+  -- scales uniformly, so a frame is just c:frame() + c:alpha(): no per-element
+  -- rebuilds (the first version set 9 element properties a frame and stuttered).
+  local fw, fh = w + 2*PAD, h + 2*PAD
+  local px, py = PAD / fw * 100, PAD / fh * 100
+  local inner = { x = px .. "%", y = py .. "%", w = (100 - 2*px) .. "%", h = (100 - 2*py) .. "%" }
+  local c = hs.canvas.new({ x = x - PAD, y = y - PAD, w = fw, h = fh })
   c:level(hs.canvas.windowLevels.overlay)
   c:behavior({ "canJoinAllSpaces", "stationary", "ignoresCycle" })
   c:clickActivating(false)
   c:canvasMouseEvents(false, false, false, false)
-  c[1] = { type = "rectangle", action = "fill", fillColor = { white = 1, alpha = 0 },
-           roundedRectRadii = { xRadius = 12, yRadius = 12 },
+  c[1] = { type = "rectangle", action = "stroke", frame = inner, strokeWidth = 4,
+           strokeColor = { white = 1, alpha = 0 }, roundedRectRadii = { xRadius = 12, yRadius = 12 },
            withShadow = true,
-           shadow = { blurRadius = 30, color = { white = 1, alpha = 0 }, offset = { h = 0, w = 0 } } }
-  c[2] = { type = "image", image = img, imageScaling = "scaleToFit", imageAlpha = 1 }
-  c[3] = { type = "rectangle", action = "stroke", strokeWidth = 3,
-           strokeColor = { white = 1, alpha = 0 }, roundedRectRadii = { xRadius = 12, yRadius = 12 } }
+           shadow = { blurRadius = 28, color = { white = 1, alpha = 1 }, offset = { h = 0, w = 0 } } }
+  c[2] = { type = "image", frame = inner, image = img, imageScaling = "scaleToFit" }
   appshotCanvas = c
+  local glowShown = -1
   local function place(rx, ry, rw, rh, glow, alpha)
-    local pad = PAD * math.min(1, rw / w + 0.25)
-    c:frame({ x = rx - pad, y = ry - pad, w = rw + 2*pad, h = rh + 2*pad })
-    local inner = { x = pad, y = pad, w = rw, h = rh }
-    local r = math.max(6, 12 * rw / w)
-    c[1].frame = inner; c[2].frame = inner; c[3].frame = inner
-    c[1].roundedRectRadii = { xRadius = r, yRadius = r }
-    c[3].roundedRectRadii = { xRadius = r, yRadius = r }
-    c[1].fillColor = { white = 1, alpha = 0.9 * glow * alpha }
-    c[1].shadow = { blurRadius = 30, color = { white = 1, alpha = 0.9 * glow * alpha }, offset = { h = 0, w = 0 } }
-    c[2].imageAlpha = alpha
-    c[3].strokeColor = { white = 1, alpha = glow * alpha }
+    local s = rw / w
+    c:frame({ x = rx - PAD*s, y = ry - PAD*s, w = fw*s, h = fh*s })
+    c:alpha(alpha)
+    -- the glow changes only in coarse steps, so it rarely rebuilds element 1
+    local g = math.floor(glow * 10 + 0.5) / 10
+    if g ~= glowShown then
+      glowShown = g
+      c[1].strokeColor = { white = 1, alpha = g }
+    end
   end
   place(x, y, w, h, 0, 1)
   c:show()
+  local k = math.min(tw / w, th / h)   -- land aspect-correct inside the target box
+  local ew, eh = w * k, h * k
+  local ex, ey = tx + (tw - ew)/2, ty + (th - eh)/2
   local t0 = hs.timer.secondsSinceEpoch()
-  appshotTimer = hs.timer.doEvery(1/60, function()
+  appshotTimer = hs.timer.doEvery(1/120, function()
     local t = hs.timer.secondsSinceEpoch() - t0
     if t < LIFT then -- glow in, lift by 2%
       local p = easeOut(t / LIFT)
       local s = 1 + 0.02 * p
       place(x - w*(s-1)/2, y - h*(s-1)/2, w*s, h*s, p, 1)
-    elseif t < LIFT + FLY then -- shrink into the target, glow and image fade near the end
+    elseif t < LIFT + FLY then -- shrink into the target; glow out, fade at the very end
       local p = easeInOut((t - LIFT) / FLY)
       local sx, sy, sw, sh = x - w*0.01, y - h*0.01, w*1.02, h*1.02
-      -- keep the aspect ratio: fit inside the target box
-      local k = math.min(tw / w, th / h)
-      local ew, eh = w * k, h * k
-      local ex, ey = tx + (tw - ew)/2, ty + (th - eh)/2
-      local alpha = p < 0.7 and 1 or 1 - (p - 0.7) / 0.3
+      local alpha = p < 0.75 and 1 or 1 - (p - 0.75) / 0.25
       place(sx + (ex - sx)*p, sy + (ey - sy)*p, sw + (ew - sw)*p, sh + (eh - sh)*p, 1 - p, alpha)
     else
       appshotTimer:stop(); appshotTimer = nil

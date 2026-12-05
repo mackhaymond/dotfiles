@@ -117,9 +117,13 @@ if [[ "${APPSHOT_ANIM:-1}" == 1 && -n "$wez" && -n "$ywin" ]]; then
   [[ -n "$fly" ]] && { hs -c "appshotFly('$png',$fly)" >/dev/null 2>&1 & }
 fi
 
+# `window --focus` alone did NOT leave the shot's space (2026-12-04): focus the
+# space first (as hyper+` does), then key WezTerm's window on it.
 front_term() {
+  local err
+  err="$(yabai -m space --focus terminal 2>&1)" || marks+=" spacefocus_err=${err// /_}"
   if [[ -n "$wz" ]]; then
-    yabai -m window --focus "$wz" >/dev/null 2>&1 || open -b "$TERM_BUNDLE"
+    err="$(yabai -m window --focus "$wz" 2>&1)" || marks+=" winfocus_err=${err// /_}"
   else
     open -b "$TERM_BUNDLE"
   fi
