@@ -24,11 +24,11 @@ Gmail connector sees only one inbox.
 
 ## Memory
 
-Desk has its own project memory (Claude Code keeps it per folder, for
-`~/desk`). Life notes learned here (people, trips, school, preferences) go in
-desk's memory. Do not write into the home-folder project's memory
-(`~/.claude/projects/-Users-mackhaymond/memory/`); that one is for work
-started in `~`. Reading it when it helps is fine.
+Desk shares one memory with tabs started in `~`: desk's memory folder
+(`~/.claude/projects/-Users-mackhaymond-desk/memory`) is a symlink to the
+home-folder project's (`~/.claude/projects/-Users-mackhaymond/memory/`).
+Read and write it as usual; a note saved here is seen from `~` and the other
+way round. Don't replace the symlink with a real folder.
 
 ## If it grows
 
