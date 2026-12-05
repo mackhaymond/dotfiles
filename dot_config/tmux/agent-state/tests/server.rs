@@ -457,8 +457,17 @@ fn cli_queries() {
     assert_eq!(rc, 2, "unknown field");
     assert_eq!(out, "");
     assert!(err.starts_with("agent-status: "), "{err}");
-    let (rc, _, _) = s.run(&["get", "@9999"]);
-    assert_eq!(rc, 2, "no such window");
+    let (rc, out, err) = s.run(&["get", "@9999"]);
+    assert_eq!((rc, out.as_str()), (3, ""), "no such window: exit 3");
+    assert!(err.contains("no such window"), "{err}");
+    for bad in ["nonsense", "@abc", "%abc", "@", "%", "s:x"] {
+        let (rc, _, err) = s.run(&["get", bad]);
+        assert_eq!(rc, 2, "malformed target {bad}: exit 2 ({err})");
+    }
+    assert_eq!(s.run(&["get", "%99999"]).0, 3, "well-formed pane that is not there: exit 3");
+    let (rc, out, _) = s.run(&["get", f.id("gate"), "--field", "dialog", "--field", "dialog.why"]);
+    assert_eq!(rc, 0);
+    assert!(out.starts_with("1\npermission prompt"), "{out}");
     let (rc, out, _) = s.run(&["get", "main:0", "--field", "show"]);
     assert_eq!((rc, out.as_str()), (1, "\n"), "SESSION:INDEX target, plain shell");
 
@@ -482,27 +491,31 @@ fn cli_queries() {
     assert_eq!(check(f.id("pausedstop"), "show=done").0, 1);
     assert_eq!(check(f.id("shell"), "show=").0, 0, "plain shell's show is empty");
     let (rc, out, _) = check("@9999", "working");
-    assert_eq!((rc, out.as_str()), (2, ""), "unknown window");
+    assert_eq!((rc, out.as_str()), (3, ""), "unknown window");
     assert_eq!(check(f.id("work"), "frob").0, 2, "unknown verdict");
+    assert_eq!(check(f.id("gate"), "dialog").0, 0, "a gate is a dialog");
+    assert_eq!(check(f.id("work"), "dialog").0, 1);
     // The pane target names its window.
     let pane = s.out(&["display-message", "-p", "-t", f.id("work"), "#{pane_id}"]);
     assert_eq!(check(pane.trim(), "pausable").0, 0);
 
     // batch: one run, one line per input line.
     let input = format!(
-        "# comment\n{} working\n\n{} safe_to_close\n{} returned\n@9999 working\n",
+        "# comment\n{} working\n\n{} safe_to_close\n{} returned\n@9999 working\n{} frob\n",
         f.id("work"),
         f.id("cuatail"),
-        f.id("child")
+        f.id("child"),
+        f.id("work")
     );
     let (rc, out, _) = s.run_in(&["batch"], &input);
     assert_eq!(rc, 0);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 4, "{out}");
+    assert_eq!(lines.len(), 5, "{out}");
     assert!(lines[0].starts_with("0\t1\t"), "{out}");
     assert!(lines[1].starts_with("0\t1\t"), "{out}");
     assert!(lines[2].starts_with("1\t\t"), "{out}");
-    assert!(lines[3].starts_with("2\t\t"), "{out}");
+    assert!(lines[3].starts_with("3\t\tno such window"), "no such window: CODE 3: {out}");
+    assert!(lines[4].starts_with("2\t\tunknown verdict"), "{out}");
 
     // returned: tier, then since (seengate's "<epoch> idle" is older than
     // gate's, though gate has the lower window index), missing since last.
@@ -712,7 +725,7 @@ fn linked_window_resolves_by_every_address() {
         let (rc, out, err) = s.run(&["get", &t, "--field", "window_id", "--field", "session"]);
         assert_eq!((rc, out.as_str()), (0, format!("{w}\nmain\n").as_str()), "{t}: {err}");
     }
-    assert_eq!(s.run(&["get", "agents:8", "--field", "window_id"]).0, 2);
+    assert_eq!(s.run(&["get", "agents:8", "--field", "window_id"]).0, 3, "no such window: exit 3");
 }
 
 /// Review fix: hostile epoch options (17+ digits) neither panic (this is

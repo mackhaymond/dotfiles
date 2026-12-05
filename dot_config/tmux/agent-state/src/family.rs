@@ -3,7 +3,9 @@
 //!
 //! A window's parent = `@agent_child`, else `@agent_parent` unless
 //! `@agent_kid_orphan` is set; ignored when it names the window itself or a
-//! window not in the snapshot. Descendants `D(w)` = walk children, depth <=
+//! window not in the snapshot, or when the parent is not LIVE (LIB's rule:
+//! no `@agent_state`, a home, or parked/hidden; or the child itself is
+//! hidden). Descendants `D(w)` = walk children, depth <=
 //! 32, cycle-safe, **only windows in w's session** (closed-tabs/settle's
 //! rule, so a verdict judges exactly what a family close closes).
 //!
@@ -30,6 +32,22 @@ pub fn raw_parent(row: &WindowRow) -> Option<&str> {
     Some(row.parent.trim()).filter(|p| !p.is_empty())
 }
 
+/// LIB's LIVE PARENT test on the parent's own row (agent-session-lib.sh,
+/// "LIVE PARENT" and kids_plan step 1): it has a non-empty `@agent_state`,
+/// is no space's home, and is visible (some session it is linked into is
+/// not hidden; a parked parent sits in stash, which is hidden). Not being
+/// the child and being in the snapshot are [`Graph::build`]'s checks.
+pub fn live_parent(parent: &WindowRow) -> bool {
+    !parent.state.trim().is_empty() && !parent.home() && !parent.hidden()
+}
+
+/// A link from `child` to `parent` stands (LIB's rule): the parent is live
+/// ([`live_parent`]) and the child is visible too (a parked child is a plain
+/// agent, not counted).
+pub fn live_link(child: &WindowRow, parent: &WindowRow) -> bool {
+    child.window_id != parent.window_id && !child.hidden() && live_parent(parent)
+}
+
 /// The validated links of one snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct Graph {
@@ -48,16 +66,25 @@ fn id_num(w: &str) -> u64 {
 }
 
 impl Graph {
-    /// Links from every row (self-links and links to windows not in `rows`
-    /// dropped).
+    /// Links from every row. Dropped: self-links, links to windows not in
+    /// `rows`, and links that are not live ([`live_link`]: a parent with no
+    /// state, a home, parked/hidden, or a hidden child). A dropped link
+    /// leaves the child with no parent: its own root and label, `returned`
+    /// as a root.
     pub fn build(rows: &[WindowRow]) -> Graph {
         let mut g = Graph::default();
+        let mut by_id: HashMap<&str, &WindowRow> = HashMap::new();
         for r in rows {
             g.place.entry(r.window_id.clone()).or_insert_with(|| (r.session.clone(), r.window_index));
+            by_id.entry(r.window_id.as_str()).or_insert(r);
         }
         for r in rows {
             let Some(p) = raw_parent(r) else { continue };
-            if p == r.window_id || !g.place.contains_key(p) || g.parent.contains_key(&r.window_id) {
+            if p == r.window_id || g.parent.contains_key(&r.window_id) {
+                continue;
+            }
+            let Some(prow) = by_id.get(p) else { continue };
+            if !live_link(r, prow) {
                 continue;
             }
             g.parent.insert(r.window_id.clone(), p.to_string());
@@ -79,15 +106,17 @@ impl Graph {
         self.parent.get(w).map(String::as_str)
     }
 
-    /// `family.root`: the top ancestor (itself if none), cycle-safe. In a
-    /// cycle the walk stops at the last window before it would revisit one.
+    /// `family.root`: the top ancestor (itself if none), cycle-safe. A walk
+    /// that would revisit a window (a parent loop, or a chain into one) has
+    /// no root: the answer is `w` itself (LIB kids_plan step 2 and the old
+    /// jump script: "a loop: no root, its own label").
     pub fn root(&self, w: &str) -> String {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut cur = w;
         seen.insert(cur);
         while let Some(p) = self.parent(cur) {
             if !seen.insert(p) {
-                break;
+                return w.to_string();
             }
             cur = p;
         }
@@ -226,9 +255,62 @@ mod tests {
             session: session.into(),
             window_index: idx,
             linked: 1,
+            state: "idle".into(),
             parent: parent.into(),
             ..WindowRow::default()
         }
+    }
+
+    #[test]
+    fn only_live_parents_link() {
+        // A parent parked in a hidden session (stash), a home, one with no
+        // state, a hidden child: no link, the child is its own root.
+        let mut parked = w("@1", "stash", 1, "");
+        parked.space_hidden = "1".into();
+        let mut home = w("@2", "s", 2, "");
+        home.space_home = "1".into();
+        let mut stateless = w("@3", "s", 3, "");
+        stateless.state.clear();
+        let live = w("@4", "s", 4, "");
+        let mut hidden_kid = w("@14", "stash", 14, "@4");
+        hidden_kid.space_hidden = "1".into();
+        let mut via_child = w("@15", "s", 15, "");
+        via_child.child = "@1".into(); // a stale @agent_child to a parked parent
+        let rows = vec![
+            parked,
+            home,
+            stateless,
+            live,
+            w("@11", "s", 11, "@1"),
+            w("@12", "s", 12, "@2"),
+            w("@13", "s", 13, "@3"),
+            hidden_kid,
+            via_child,
+            w("@16", "s", 16, "@4"),
+        ];
+        let g = Graph::build(&rows);
+        for kid in ["@11", "@12", "@13", "@14", "@15"] {
+            assert_eq!(g.parent(kid), None, "{kid}");
+            assert_eq!(g.root(kid), kid, "{kid}");
+        }
+        assert_eq!(g.parent("@16"), Some("@4"));
+        assert_eq!(g.children("@4"), vec!["@16"]);
+        // "0" is not hidden / not home (tmux's truth).
+        let mut zero = w("@5", "s", 5, "");
+        zero.space_hidden = "0".into();
+        zero.space_home = "0".into();
+        assert!(live_parent(&zero));
+    }
+
+    #[test]
+    fn a_loop_has_no_root() {
+        // @1 <-> @2, and @3 -> @1 (a chain into the loop): each its own root.
+        let rows = vec![w("@1", "s", 1, "@2"), w("@2", "s", 2, "@1"), w("@3", "s", 3, "@1"), w("@4", "s", 4, "@3")];
+        let g = Graph::build(&rows);
+        assert_eq!(g.root("@1"), "@1");
+        assert_eq!(g.root("@2"), "@2");
+        assert_eq!(g.root("@3"), "@3");
+        assert_eq!(g.root("@4"), "@4");
     }
 
     #[test]

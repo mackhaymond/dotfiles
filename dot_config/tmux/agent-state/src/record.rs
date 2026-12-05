@@ -383,7 +383,23 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         && te.as_ref().is_none_or(|te| hat.is_some_and(|a| a > ms(te.epoch)) || now.saturating_sub(te.epoch) >= 3);
     // [A1] a blocked Stop continuing.
     let blocked_stop = s == "done" && h_busy_fresh && !gear;
-    let open = (s == "running" && !closed) || (s == "needs-input" && !ask_bg) || blocked_stop || approved || seen_gate;
+    // A RAISED ASK (needs-input + @agent_ask_bg) stands through a turn Mack
+    // did not type (a wake-up, hand-back or peer message: IND's running arm
+    // keeps needs-input and rewrites TO with the new turn's id). TE.id !=
+    // TO.id alone does NOT mean a turn runs over it: the split-case raise
+    // (TO "user t1", TE "<e> t2 loud|quiet") and an Esc'd Claude wake-up
+    // (TO t2, TE t1, no Stop) both leave the ids apart with nothing running.
+    // So the harness must say so too: Claude's session status busy (A1's
+    // fresh-busy input). Without that signal (other harnesses, no session
+    // file) the turn reads closed; their gear still counts as `work.own`
+    // (under-reporting is the safe side: the pause key skips the tab).
+    let raised_ask_turn = s == "needs-input" && ask_bg && te.is_some() && !closed && h_busy_fresh;
+    let open = (s == "running" && !closed)
+        || (s == "needs-input" && !ask_bg)
+        || raised_ask_turn
+        || blocked_stop
+        || approved
+        || seen_gate;
     if blocked_stop {
         approx.push(A1.into());
     }
@@ -871,6 +887,27 @@ mod tests {
         // needs-input: open unless ask_bg; ask_bg -> done.
         assert_eq!(st(&[("@agent_state", "needs-input")], None), (true, Running, false));
         assert_eq!(st(&[("@agent_state", "needs-input"), ("@agent_ask_bg", "1")], None), (false, Done, false));
+        // A raised ask: closed by the Stop that raised it. Ids apart is open
+        // only when Claude's own status says busy (a wake-up turn running
+        // over it); the split-case raise, an Esc'd wake-up, and a harness
+        // with no status signal read closed.
+        let raised = claude(&[("@agent_state", "needs-input"), ("@agent_ask_bg", "1"), ("@agent_turn_start", "100")]);
+        let mk = |to: &'static str, te: &'static str| {
+            let mut v = raised.clone();
+            v.extend([("@agent_turn_origin", to), ("@agent_turn_end", te)]);
+            v
+        };
+        let busy = || Some(h("busy", 400_000));
+        let idle = || Some(h("idle", 400_000));
+        assert_eq!(st(&mk("user t1 -", "300 t1 loud"), busy()), (false, Done, false), "raised ask, its turn ended");
+        assert_eq!(st(&mk("agent t2 -", "300 t1 loud"), busy()), (true, Running, false), "a wake-up turn over a raised ask, Claude busy");
+        assert_eq!(st(&mk("agent t2 -", "300 t1 loud"), idle()), (false, Done, false), "(b) Esc'd wake-up: Claude idle");
+        assert_eq!(st(&mk("agent t2 -", "300 t1 loud"), None), (false, Done, false), "(b) no session file");
+        assert_eq!(st(&mk("user t1 -", "300 t2 loud"), idle()), (false, Done, false), "(a) split-case raise");
+        assert_eq!(st(&mk("user t1 -", "300 t2 quiet"), None), (false, Done, false), "(a) split-case quiet");
+        let mut codex = mk("agent t2 -", "300 t1 loud");
+        codex[0] = ("@agent_kind", "codex");
+        assert_eq!(st(&codex, busy()), (false, Done, false), "no harness signal: closed");
         assert_eq!(st(&[("@agent_state", "done")], None), (false, Done, false));
         // Case 26: idle + detail_kind done + closed -> done, seen.
         assert_eq!(st(&with(&[("@agent_state", "idle"), ("@agent_detail_kind", "done"), ("@agent_turn_end", "300 t1 loud")]), None), (false, Done, true));

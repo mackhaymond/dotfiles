@@ -6,7 +6,9 @@
 //!
 //! Exit codes: 0 ok / true; 1 false / no record; 2 error (tmux unreachable:
 //! `agent-status: tmux unreachable: ...` on stderr, nothing on stdout, no
-//! file touched).
+//! file touched; a usage error, unknown verdict/field, malformed target);
+//! 3 no such window/pane (`get` / `check`: reason on stderr, nothing on
+//! stdout; `batch`: the line's CODE column).
 //!
 //! OWNER: C.
 
@@ -28,7 +30,29 @@ const USAGE: &str = "usage: agent-status [-L NAME | -S PATH] [-v] COMMAND
   publish [-v]
   serve
 TARGET: @N, %N, SESSION:INDEX or . ($TMUX_PANE's window)
-VERDICT: working pausable stopped_for_pause safe_to_close family_busy busy returned final_for_spawn";
+VERDICT: working pausable stopped_for_pause safe_to_close family_busy busy returned final_for_spawn dialog
+EXIT: 0 ok/true, 1 false/no record, 2 error (tmux unreachable, usage), 3 no such window";
+
+/// Exit code (and `batch` CODE) for a target that names no window (section 4).
+const EXIT_NO_WINDOW: i32 = 3;
+/// Exit code for every other error.
+const EXIT_ERR: i32 = 2;
+
+/// A query error: (reason, exit code).
+type QErr = (String, i32);
+
+fn err2(e: String) -> QErr {
+    (e, EXIT_ERR)
+}
+
+/// [`publish::resolve_target`] with its exit code: 3 for no such window, 2
+/// for a malformed target.
+fn target(world: &World, t: &str) -> Result<usize, QErr> {
+    publish::resolve_target(world, t).map_err(|e| {
+        let c = if publish::is_no_such_window(&e) { EXIT_NO_WINDOW } else { EXIT_ERR };
+        (e, c)
+    })
+}
 
 /// The `list` TSV columns, in order (section 4).
 const LIST_COLS: [&str; 16] = [
@@ -314,8 +338,8 @@ fn current_gen(tmux: &Tmux) -> u64 {
 }
 
 /// A command that reads one snapshot -> (stdout text, exit code), or Err =
-/// fatal (exit 2, nothing on stdout).
-fn query(tmux: &Tmux, world: &World, cmd: &Cmd, stdin: &str) -> Result<(String, i32), String> {
+/// fatal (its exit code: 3 no such window, else 2; nothing on stdout).
+fn query(tmux: &Tmux, world: &World, cmd: &Cmd, stdin: &str) -> Result<(String, i32), QErr> {
     let recs = &world.records;
     let mut out = String::new();
     match cmd {
@@ -334,14 +358,14 @@ fn query(tmux: &Tmux, world: &World, cmd: &Cmd, stdin: &str) -> Result<(String, 
             Ok((out, 0))
         }
         Cmd::Get { target, json, fields } => {
-            let rec = &recs[publish::resolve_target(world, target)?];
+            let rec = &recs[self::target(world, target)?];
             let rc = if rec.tracked { 0 } else { 1 };
             if *json {
                 out.push_str(&rec.to_json().to_json_pretty());
                 out.push('\n');
             } else if !fields.is_empty() {
                 for f in fields {
-                    let v = field_value(rec, f).ok_or_else(|| format!("unknown field {}", cell(f)))?;
+                    let v = field_value(rec, f).ok_or_else(|| err2(format!("unknown field {}", cell(f))))?;
                     out.push_str(&v);
                     out.push('\n');
                 }
@@ -351,21 +375,21 @@ fn query(tmux: &Tmux, world: &World, cmd: &Cmd, stdin: &str) -> Result<(String, 
             Ok((out, rc))
         }
         Cmd::Check { target, verdict, deep } => {
-            let rec = &recs[publish::resolve_target(world, target)?];
-            let o = check_one(rec, verdict, *deep, &mut Deep::default())?;
+            let rec = &recs[self::target(world, target)?];
+            let o = check_one(rec, verdict, *deep, &mut Deep::default()).map_err(err2)?;
             out.push_str(&format!("{}\t{}\n", cell(&o.value), cell(&o.why)));
             Ok((out, code(&o)))
         }
         Cmd::Batch { deep } => {
             let mut d = Deep::default();
             for line in batch_lines(stdin) {
-                let res = line.and_then(|(t, v)| {
-                    let i = publish::resolve_target(world, &t)?;
-                    check_one(&recs[i], &v, *deep, &mut d)
+                let res = line.map_err(err2).and_then(|(t, v)| {
+                    let i = self::target(world, &t)?;
+                    check_one(&recs[i], &v, *deep, &mut d).map_err(err2)
                 });
                 match res {
                     Ok(o) => out.push_str(&format!("{}\t{}\t{}\n", code(&o), cell(&o.value), cell(&o.why))),
-                    Err(e) => out.push_str(&format!("2\t\t{}\n", cell(&e))),
+                    Err((e, c)) => out.push_str(&format!("{c}\t\t{}\n", cell(&e))),
                 }
             }
             Ok((out, 0))
@@ -433,7 +457,10 @@ fn run(argv: &[String]) -> i32 {
                     emit(&out);
                     rc
                 }
-                Err(e) => fail(&e),
+                Err((e, c)) => {
+                    fail(&e);
+                    c
+                }
             }
         }
     }

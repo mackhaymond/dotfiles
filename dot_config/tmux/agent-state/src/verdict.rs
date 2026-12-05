@@ -12,7 +12,7 @@ use crate::files::PauseFiles;
 use crate::harness::{self, HarnessRec};
 use crate::input::WindowRow;
 use crate::json::Value;
-use crate::record::{self, AskKind, Record, TurnState};
+use crate::record::{self, AskKind, AskRaised, Record, TurnState};
 use std::collections::{HashMap, HashSet};
 
 /// Section 3 `busy`: `now - @agent_kid_since < 60`.
@@ -20,8 +20,17 @@ pub const KIDS_START_GRACE: i64 = 60;
 
 /// The verdict names `check` / `batch` / `get --field` accept (section 4),
 /// besides `show=L1[,L2...]`.
-pub const VERDICT_NAMES: [&str; 8] =
-    ["working", "pausable", "stopped_for_pause", "safe_to_close", "family_busy", "busy", "returned", "final_for_spawn"];
+pub const VERDICT_NAMES: [&str; 9] = [
+    "working",
+    "pausable",
+    "stopped_for_pause",
+    "safe_to_close",
+    "family_busy",
+    "busy",
+    "returned",
+    "final_for_spawn",
+    "dialog",
+];
 
 /// `{value, why}`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -166,9 +175,10 @@ pub struct Verdicts {
     pub show: Show,
     /// `turn.open || work.out || work.cua_live`.
     pub working: Verdict<bool>,
-    /// `ask == null && (turn.open || work.own) && !(limit != null && !turn.open)`.
+    /// `!dialog && (turn.open || work.own) && !(limit != null && !turn.open)`
+    /// (an ask the agent raised with agent-needs-you does not block it).
     pub pausable: Verdict<bool>,
-    /// `ask != null || (!turn.open && !work.own)`.
+    /// `dialog || (!turn.open && !work.own)`.
     pub stopped_for_pause: Verdict<bool>,
     pub busy: Verdict<Busy>,
     /// Without `--deep` ([`safe_to_close_deep`] adds the caffeinate input).
@@ -179,6 +189,11 @@ pub struct Verdicts {
     pub returned: Verdict<Option<u8>>,
     /// Null while `W`.
     pub final_for_spawn: Verdict<Option<Final>>,
+    /// A real dialog is on screen: `ask != null && ask.raised != needs-you`
+    /// (a permission prompt, AskUserQuestion, plan approval, or a harness
+    /// dialog whose hook never landed). why = which. An ask the agent raised
+    /// with agent-needs-you puts nothing on screen: false.
+    pub dialog: Verdict<bool>,
     pub tint: Tint,
     pub glyph: Glyph,
     /// `show == working`.
@@ -224,6 +239,7 @@ impl Verdicts {
             "final_for_spawn" => {
                 text_out(self.final_for_spawn.value.map_or("", Final::as_str), &self.final_for_spawn.why)
             }
+            "dialog" => bool_out(&self.dialog),
             "loud" => bool_out(&Verdict { value: self.show.loud, why: show_why.clone() }),
             "motion" => bool_out(&Verdict { value: self.motion, why: show_why.clone() }),
             "tint" => text_out(self.tint.as_str(), show_why),
@@ -267,6 +283,7 @@ impl Verdicts {
                     ("why", self.final_for_spawn.why.as_str())
                 ]
             ),
+            ("dialog", b(&self.dialog)),
             ("tint", self.tint.as_str()),
             ("glyph", self.glyph.as_str()),
             ("motion", self.motion),
@@ -398,7 +415,10 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
         && !turn.seen
     {
         (ShowValue::Paused, false, format!("{} paused", plural(rec.kids.paused, "subagent", "subagents")))
-    } else if ts == TurnState::Done && !turn.seen && turn.result.as_deref() != Some("quiet") {
+    } else if ts == TurnState::Done && !turn.seen && (turn.result.as_deref() != Some("quiet") || s == "done") {
+        // A quiet turn's result hides a finish only when the window did not
+        // stay `done`: a quiet follow-up restores an UNSEEN `done` (its prior)
+        // with TE "<e> <id> quiet", and that finish is still Mack's to see.
         (ShowValue::Done, true, "turn done, unseen".into())
     } else if s.is_empty() && rec.family.parent.is_some() {
         (ShowValue::Idle, false, "starting".into())
@@ -410,13 +430,42 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
     let show = Show { value, loud, why: clean_why(&why) };
     let sv = show.value;
 
-    // pausable
+    // dialog: a real dialog on screen (any ask but one the agent raised with
+    // agent-needs-you, which puts nothing on screen).
+    let dialog_ask = ask.filter(|a| a.raised != AskRaised::NeedsYou);
+    let dialog_why = match (dialog_ask, ask) {
+        (Some(a), _) => {
+            let what = match (a.raised, a.kind) {
+                (AskRaised::Harness, _) => "a dialog whose hook never landed",
+                (_, AskKind::Perm) => "permission prompt",
+                (_, AskKind::Ask) => "question",
+                (_, AskKind::Note) => "note",
+            };
+            let from = match a.from.trim() {
+                "" | "main" => String::new(),
+                f => format!(" from subagent {f}"),
+            };
+            let detail = a.detail.trim();
+            if detail.is_empty() {
+                format!("{what}{from}")
+            } else {
+                format!("{what}{from}: {detail}")
+            }
+        }
+        (None, Some(_)) => "no dialog: the agent raised its ask with agent-needs-you".to_string(),
+        (None, None) if shell => "no record (plain shell)".to_string(),
+        (None, None) => "no dialog".to_string(),
+    };
+    let dialog = Verdict { value: dialog_ask.is_some(), why: clean_why(&dialog_why) };
+
+    // pausable: a dialog blocks it (the PAUSE's Escape would answer it); an
+    // ask the agent raised does not (nothing on screen to answer).
     let own_terms = working_terms(rec, false);
     let limited_closed = rec.limit.is_some() && !turn.open;
-    let pausable_v = ask.is_none() && (turn.open || rec.work.own) && !limited_closed;
+    let pausable_v = dialog_ask.is_none() && (turn.open || rec.work.own) && !limited_closed;
     let pausable_why = if shell {
         "no record (plain shell)".to_string()
-    } else if ask.is_some() {
+    } else if dialog_ask.is_some() {
         "asking: a PAUSE would answer its prompt".to_string()
     } else if limited_closed {
         "rate-limited".to_string()
@@ -424,14 +473,17 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
         own_terms.join(", ")
     } else if rec.kids.running + rec.kids.asking > 0 {
         "held only by its subagents (they are paused instead)".to_string()
+    } else if ask.is_some() {
+        "waiting on you, nothing running".to_string()
     } else {
         "nothing running".to_string()
     };
     let pausable = Verdict { value: pausable_v, why: clean_why(&pausable_why) };
 
-    // stopped_for_pause
-    let stopped_v = ask.is_some() || (!turn.open && !rec.work.own);
-    let stopped_why = if ask.is_some() {
+    // stopped_for_pause: a dialog counts as stopped; a raised ask does only
+    // once nothing of its own runs (the mirror of pausable).
+    let stopped_v = dialog_ask.is_some() || (!turn.open && !rec.work.own);
+    let stopped_why = if stopped_v && ask.is_some() {
         "waiting on you".to_string()
     } else if stopped_v {
         "turn ended, nothing of its own out".to_string()
@@ -580,6 +632,7 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
         family_busy,
         returned,
         final_for_spawn,
+        dialog,
         tint,
         glyph,
         motion,

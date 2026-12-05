@@ -104,18 +104,30 @@ fn derive_world(rows: Vec<WindowRow>, cache: &mut HarnessCache) -> World {
 
 /// Section 4 TARGET -> the index of its record in `world.records`: `@N`
 /// window, `%N` pane (its window), `SESSION:INDEX`, or `.` (the window of
-/// `$TMUX_PANE`). Err = no such window (exit 2).
+/// `$TMUX_PANE`). Err = the reason: no such window/pane (it starts with
+/// [`NO_SUCH_WINDOW`]: [`is_no_such_window`], exit 3), or a malformed
+/// target / `.` without `$TMUX_PANE` (exit 2).
 pub fn resolve_target(world: &World, target: &str) -> Result<usize, String> {
     let t = target.trim();
-    let missing = || format!("no such window: {}", one_line(t));
+    let missing = || format!("{NO_SUCH_WINDOW}: {}", one_line(t));
     if t == "." {
         let pane = env_nonempty("TMUX_PANE").ok_or_else(|| "target .: $TMUX_PANE is not set".to_string())?;
-        return pane_window(world, &pane).ok_or_else(|| format!("no such window: . ({})", one_line(&pane)));
+        return pane_window(world, &pane).ok_or_else(|| format!("{NO_SUCH_WINDOW}: . ({})", one_line(&pane)));
     }
-    if t.starts_with('@') {
+    // `@N` / `%N` need N all digits: `@abc` / `%` are malformed (exit 2);
+    // only a well-formed id that is not there is "no such window" (exit 3).
+    let bad = || format!("bad target: {} (want @N, %N, SESSION:INDEX or .)", one_line(t));
+    let digits = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = t.strip_prefix('@') {
+        if !digits(rest) {
+            return Err(bad());
+        }
         return world.records.iter().position(|r| r.window_id == t).ok_or_else(missing);
     }
-    if t.starts_with('%') {
+    if let Some(rest) = t.strip_prefix('%') {
+        if !digits(rest) {
+            return Err(bad());
+        }
         return pane_window(world, t).ok_or_else(missing);
     }
     if let Some((session, index)) = t.rsplit_once(':') {
@@ -133,7 +145,17 @@ pub fn resolve_target(world: &World, target: &str) -> Result<usize, String> {
                 .ok_or_else(missing);
         }
     }
-    Err(format!("bad target: {} (want @N, %N, SESSION:INDEX or .)", one_line(t)))
+    Err(bad())
+}
+
+/// The prefix of [`resolve_target`]'s reason for a target that names no
+/// window in the snapshot (consumers such as agent-pause.py match it).
+pub const NO_SUCH_WINDOW: &str = "no such window";
+
+/// A [`resolve_target`] error is "no such window" (exit 3), not a broken
+/// target (exit 2).
+pub fn is_no_such_window(reason: &str) -> bool {
+    reason.starts_with(NO_SUCH_WINDOW)
 }
 
 /// The record index of the window holding pane `%N`.

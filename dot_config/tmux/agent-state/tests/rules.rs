@@ -622,7 +622,11 @@ fn table_20_ask_while_work_out() {
             ("loud", "1"),
             ("glyph", "gear"),
             ("working", "1"),
-            ("pausable", "0"),
+            // A raised ask (agent-needs-you) puts no dialog on screen: its own
+            // work out makes it a PAUSE target (2026-12-05).
+            ("dialog", "0"),
+            ("pausable", "1"),
+            ("stopped_for_pause", "0"),
             ("safe_to_close", "0"),
             ("final_for_spawn", "needs-input"),
             ("tint", "ask"),
@@ -956,8 +960,205 @@ fn rule_needs_input_plus_gear() {
     ck(
         "3.1 ask+gear",
         &r,
-        &[("show", "needs-you"), ("loud", "1"), ("glyph", "gear"), ("working", "1"), ("pausable", "0"), ("safe_to_close", "0")],
+        &[
+            ("show", "needs-you"),
+            ("loud", "1"),
+            ("glyph", "gear"),
+            ("working", "1"),
+            ("dialog", "1"),
+            ("pausable", "0"),
+            ("stopped_for_pause", "1"),
+            ("safe_to_close", "0"),
+        ],
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fixes of 2026-12-05 (pause-interrupt audit): quiet-restored done, live
+// parents, loop roots, raised asks vs dialogs.
+// ---------------------------------------------------------------------------
+
+/// A quiet follow-up that restored an UNSEEN `done` (TE "<e> t2 quiet", S
+/// done) still shows done, loud, returned 2: it stays in the jump queue and
+/// agent-refresh (show=idle) leaves it alone.
+#[test]
+fn fix_quiet_restored_done_still_shows_done() {
+    let r = one(win("@1", "done").ts(100).tid("t2").ended(TurnState::Done, 300, "t2", "quiet"));
+    ck("quiet-restored done", &r, &[("show", "done"), ("loud", "1"), ("returned", "2"), ("tint", "done")]);
+    assert!(!r.v.check_show("idle").truthy, "agent-refresh's show=idle must say no");
+    // A quiet turn that ended idle (seen or held-then-drained) stays idle.
+    let r = one(win("@1", "running").ts(100).tid("t2").ended(TurnState::Idle, 300, "t2", "quiet"));
+    ck("quiet idle", &r, &[("show", "idle"), ("returned", "")]);
+}
+
+#[test]
+fn pipeline_quiet_restored_done() {
+    // The audit's case: @agent_since "<9h ago> done", TE "<e> t2 quiet".
+    let now = 100_000;
+    let since = (now - 9 * 3600).to_string();
+    let since_v = format!("{since} done");
+    let end = (now - 60).to_string();
+    let te = format!("{end} t2 quiet");
+    let rows = vec![prow(
+        "@1",
+        &[
+            ("@agent_kind", "codex"),
+            ("@agent_state", "done"),
+            ("@agent_since", &since_v),
+            ("@agent_turn_start", &since),
+            ("@agent_turn_origin", "agent t2 @5"),
+            ("@agent_turn_end", &te),
+        ],
+    )];
+    let r = verdict::derive(&rows, &[], &Default::default(), now).remove(0);
+    assert_eq!(r.turn.result.as_deref(), Some("quiet"));
+    ck("p quiet-restored", &r, &[("show", "done"), ("loud", "1"), ("returned", "2")]);
+}
+
+/// A parent parked in stash (hidden), a home or with no state is not LIVE:
+/// its done child is returned as a root, labelled as itself.
+#[test]
+fn fix_child_of_parked_parent_is_its_own_root() {
+    let done_kid = |pairs: &[(&'static str, &'static str)]| {
+        let mut v = vec![("@agent_state", "done"), ("@agent_kind", "codex"), ("@agent_turn_end", "300 - loud")];
+        v.extend_from_slice(pairs);
+        prow("@2", &v)
+    };
+    let parked = prow("@1", &[("session_name", "stash"), ("@space_hidden", "1"), ("@agent_state", "idle"), ("@agent_kind", "codex")]);
+    let home = prow("@1", &[("@space_home", "1"), ("@agent_state", "idle"), ("@agent_kind", "codex")]);
+    let stateless = prow("@1", &[("@agent_kind", "codex")]);
+    for (case, p) in [("parked", parked), ("home", home), ("stateless", stateless)] {
+        for link in ["@agent_parent", "@agent_child"] {
+            let m = derive_map(vec![p.clone(), done_kid(&[(link, "@1")])], &[]);
+            let c = &m["@2"];
+            assert_eq!(c.family.parent, None, "{case} {link}");
+            assert_eq!(c.family.root, "@2", "{case} {link}");
+            ck(case, c, &[("show", "done"), ("returned", "2")]);
+            assert_eq!(m["@1"].kids.total, 0, "{case} {link}");
+        }
+    }
+    // A live parent keeps it (done child: its parent reports it).
+    let m = derive_map(vec![prow("@1", &[("@agent_state", "idle"), ("@agent_kind", "codex")]), done_kid(&[("@agent_parent", "@1")])], &[]);
+    assert_eq!(m["@2"].family.root, "@1");
+    ck("live parent", &m["@2"], &[("returned", "")]);
+}
+
+/// A parent loop has no root: each window is its own (the old jump script,
+/// test_agent_kids.py "A loop: no root, its own label").
+#[test]
+fn fix_loop_root_is_the_window_itself() {
+    let m = fam(vec![
+        win("@4", "failed").state(TurnState::Failed).parent("@5"),
+        win("@5", "running").open().parent("@4"),
+        win("@6", "running").open().parent("@4"),
+    ]);
+    assert_eq!(m["@4"].family.root, "@4");
+    assert_eq!(m["@5"].family.root, "@5");
+    assert_eq!(m["@6"].family.root, "@6", "a chain into a loop: no root either");
+    ck("loop", &m["@4"], &[("show", "failed"), ("returned", "0")]);
+}
+
+/// An ask the agent raised with agent-needs-you (ask.raised needs-you) puts
+/// no dialog on screen: a running turn or own work out with it is pausable;
+/// with nothing running it is stopped and not pausable. A real dialog (gate
+/// or harness) blocks pausing.
+#[test]
+fn fix_raised_ask_does_not_block_pause() {
+    let raised = |b: B| {
+        let mut b = b.since(900).ask(AskKind::Ask, AskRaised::NeedsYou, false);
+        b.row.ask_bg = "1".into();
+        b
+    };
+    // A wake-up turn running over the raised ask.
+    let r = one(raised(win("@1", "needs-input").ts(100).tid("t2").open()));
+    ck(
+        "raised+turn",
+        &r,
+        &[("show", "needs-you"), ("working", "1"), ("dialog", "0"), ("pausable", "1"), ("stopped_for_pause", "0"), ("busy", "ask")],
+    );
+    assert!(r.v.dialog.why.contains("agent-needs-you"), "{}", r.v.dialog.why);
+    // Nothing running: waiting on Mack only.
+    let r = one(raised(win("@1", "needs-input").ts(100).tid("t1").ended(TurnState::Done, 300, "t1", "loud")));
+    ck("raised idle", &r, &[("working", "0"), ("dialog", "0"), ("pausable", "0"), ("stopped_for_pause", "1")]);
+    assert_eq!(r.v.pausable.why, "waiting on you, nothing running");
+    assert_eq!(r.v.stopped_for_pause.why, "waiting on you");
+    // Rate-limited and closed: still not pausable.
+    let r = one(raised(win("@1", "needs-input").gear().limit("500 seven_day 300")));
+    ck("raised limited", &r, &[("pausable", "0")]);
+    // A real dialog: gate (from a subagent too) and a harness dialog.
+    let mut g = win("@1", "needs-input").ts(100).open().ask(AskKind::Perm, AskRaised::Gate, false);
+    if let Some(a) = g.rec.ask.as_mut() {
+        a.from = "agent-7".into();
+        a.detail = "Bash: ls".into();
+    }
+    let r = one(g);
+    ck("gate", &r, &[("dialog", "1"), ("pausable", "0"), ("stopped_for_pause", "1")]);
+    assert_eq!(r.v.dialog.why, "permission prompt from subagent agent-7: Bash: ls");
+    let r = one(win("@1", "running").ts(100).open().ask(AskKind::Perm, AskRaised::Harness, false).approx("A3"));
+    ck("harness", &r, &[("dialog", "1"), ("pausable", "0")]);
+    let r = one(win("@1", "running").ts(100).open());
+    ck("no ask", &r, &[("dialog", "0"), ("pausable", "1")]);
+    assert_eq!(r.v.dialog.why, "no dialog");
+    let j = r.v.to_json();
+    assert_eq!(j.get("dialog").and_then(|d| d.get("value")).and_then(|v| v.as_bool()), Some(false));
+}
+
+/// A raised ask end to end. TE.id != TO.id alone never opens the turn: only
+/// Claude's own status busy (a wake-up turn running over the ask) does, or
+/// own work out (gear) makes it pausable. Waiting on Mack only: not working,
+/// not pausable, stopped.
+#[test]
+fn pipeline_raised_ask_wake_up_turn() {
+    let raised = |kind: &'static str, to: &'static str, te: &'static str, extra: &[(&'static str, &'static str)]| {
+        let mut v = vec![
+            ("@agent_state", "needs-input"),
+            ("@agent_kind", kind),
+            ("@agent_ask_bg", "1"),
+            ("@agent_ask_from", "main"),
+            ("@agent_detail_kind", "ask"),
+            ("@agent_detail", "Desk section?"),
+            ("@agent_since", "900 needs-input"),
+            ("@agent_turn_start", "100"),
+            ("@agent_turn_origin", to),
+            ("@agent_turn_end", te),
+        ];
+        v.extend_from_slice(extra);
+        let mut r = prow("@1", &v);
+        r.panes = vec![agent_state::tmux::Pane { id: "%1".into(), index: 0, active: true, dash: false, pid: Some(4001) }];
+        r
+    };
+    let one_h = |row: WindowRow, h: Option<HarnessRec>| -> Record {
+        let hs: Vec<HarnessRec> = h.into_iter().collect();
+        derive_map(vec![row], &hs).remove("@1").unwrap()
+    };
+    let waiting = [("show", "needs-you"), ("working", "0"), ("dialog", "0"), ("pausable", "0"), ("stopped_for_pause", "1")];
+    // The Stop that raised it: closed, nothing running.
+    let r = one_h(raised("claude", "user t1 -", "300 t1 loud", &[]), Some(hrec("@1", "idle", 300_000, true)));
+    assert!(!r.turn.open);
+    ck("p raised", &r, &waiting);
+    // (a) Claude split-case raise: TO t1, TE t2 (loud / quiet), Claude idle.
+    for te in ["300 t2 loud", "300 t2 quiet"] {
+        let r = one_h(raised("claude", "user t1 -", te, &[]), Some(hrec("@1", "idle", 300_000, true)));
+        assert!(!r.turn.open, "(a) {te}");
+        ck("p split-case", &r, &waiting);
+    }
+    // (b) An Esc'd Claude wake-up over the ask: TO t2, TE t1, Claude idle /
+    // no session file.
+    let r = one_h(raised("claude", "agent t2 -", "300 t1 loud", &[]), Some(hrec("@1", "idle", 500_000, true)));
+    ck("p esc'd wake-up", &r, &waiting);
+    let r = one_h(raised("claude", "agent t2 -", "300 t1 loud", &[]), None);
+    ck("p esc'd wake-up, no H", &r, &waiting);
+    // The legitimate case: a wake-up turn running over it, Claude busy.
+    let r = one_h(raised("claude", "agent t2 -", "300 t1 loud", &[]), Some(hrec("@1", "busy", 500_000, true)));
+    assert!(r.turn.open);
+    ck("p raised+wake", &r, &[("show", "needs-you"), ("working", "1"), ("dialog", "0"), ("pausable", "1"), ("stopped_for_pause", "0")]);
+    // No harness signal (codex): ids apart stays closed...
+    let r = one_h(raised("codex", "agent t2 @7", "300 t1 loud", &[]), None);
+    assert!(!r.turn.open);
+    ck("p codex ids apart", &r, &waiting);
+    // ...but its own work out (gear) makes it pausable.
+    let r = one_h(raised("codex", "agent t2 @7", "300 t1 loud", &[("@agent_workflow", "wf")]), None);
+    ck("p codex gear", &r, &[("working", "1"), ("dialog", "0"), ("pausable", "1"), ("stopped_for_pause", "0")]);
 }
 
 #[test]
@@ -1171,7 +1372,7 @@ fn pipeline_gates() {
     let r = d1(&[("@agent_state", "idle"), ("@agent_kind", "codex"), ("@agent_turn_start", "100"), ("@agent_pending", "300")]);
     ck("p16b", &r, &[("show", "idle")]);
     let r = d1(&[("@agent_state", "needs-input"), ("@agent_kind", "codex"), ("@agent_ask_bg", "1"), ("@agent_workflow", "wf"), ("@agent_turn_start", "100"), ("@agent_turn_origin", "user t1"), ("@agent_turn_end", "300 t1 loud"), ("@agent_since", "900")]);
-    ck("p20", &r, &[("show", "needs-you"), ("loud", "1"), ("glyph", "gear"), ("working", "1"), ("pausable", "0"), ("safe_to_close", "0")]);
+    ck("p20", &r, &[("show", "needs-you"), ("loud", "1"), ("glyph", "gear"), ("working", "1"), ("dialog", "0"), ("pausable", "1"), ("safe_to_close", "0")]);
 }
 
 #[test]
