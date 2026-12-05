@@ -165,7 +165,11 @@ class ConfigShape(unittest.TestCase):
         # Pinned agent N is ⌥W then N: the jump table's digits, the letters' pattern.
         pin = [f'bind -T jump {n} {{ set -g @space_pin_n {n} ; run-shell -C "#{{E:@space_pin_go}}" ; '
                f'run-shell -b "notifyutil -p com.mackhaymond.tmux.focus" }}' for n in range(1, 10)]
-        self.assertEqual([l for l in on_branch().splitlines() if re.match(r"bind -T jump [0-9] ", l)], pin)
+        self.assertEqual([l for l in on_branch().splitlines() if re.match(r"bind -T jump [1-9] ", l)], pin)
+        # 0 is no pin: with - and = beside it, it is one of the three "done
+        # with this tab" keys (0 snooze, - settle, = park).
+        [zero] = [l for l in on_branch().splitlines() if re.match(r"bind -T jump 0 ", l)]
+        self.assertIn("snooze.sh menu", zero)
         # ⌥W then a capital: that agent's diff, the letter lowercased into the
         # same @space_jump_key; all 26, nothing else in capitals.
         diff = [f'bind -T jump {c.upper()} {{ set -g @space_jump_key {c} ; run-shell -C "#{{E:@space_diff_go}}" ; '
