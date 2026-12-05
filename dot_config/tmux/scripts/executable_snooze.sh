@@ -427,6 +427,8 @@ do_apply() {
             seen=0
             for s in ${left[@]+"${left[@]}"}; do [ "$s" = "${park_sess[$i]}" ] && seen=1; done
             [ "$seen" = 1 ] || left+=("${park_sess[$i]}")
+        else
+            log "apply: stash.sh snooze took nothing of $w (refused; its reason is in the stash log)"
         fi
         i=$((i + 1))
     done
@@ -517,7 +519,10 @@ do_menu() {
             *)
                 reason=$(stash_sh check --snooze "$t" 2>/dev/null); rc=$?
                 [ -n "$reason" ] || reason="not snoozing it"
-                if [ "$rc" = 3 ]; then refused+=("$reason")
+                # Logged (stash.sh's own log has which check refused, as
+                # "check: refused to hide …"): a menu refusal is a toast
+                # Mack sees and must be traceable afterwards.
+                if [ "$rc" = 3 ]; then refused+=("$reason"); log "menu: refused $t — $reason"
                 else targets+=("w:$t")
                 fi ;;
         esac

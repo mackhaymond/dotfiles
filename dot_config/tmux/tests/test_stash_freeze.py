@@ -483,8 +483,9 @@ classify_window '{w}'; printf '%s|%s' "$CL_KIND" "$CL_WHY"
         self.assertEqual(out, "refuse|unsent text in the agent's composer")
         out = self.source(f"has_unsent_input() {{ return 1; }}\nclassify_window '{w}'; printf '%s|%s' \"$CL_KIND\" \"$CL_AGENT\"")
         self.assertEqual(out, "pin|abby")
-        for agent, setup, why in (("codex", "@agent_state running", "that agent is still working"),
-                                  ("opencode", "@agent_workflow 1", "that agent is still working"),
+        for agent, setup, why in (("codex", "@agent_state running", "that agent is still working: its tab says running"),
+                                  ("opencode", "@agent_workflow 1",
+                                   "that agent is still working: its tab shows a workflow in flight"),
                                   ("abby", "", "unsent text in the agent's composer")):
             with self.subTest(agent=agent):
                 for o in ("@agent_state", "@agent_workflow"):

@@ -258,7 +258,13 @@ hidden_sessions() {
 # match, the rest of hidden_sessions then dies of SIGPIPE, and pipefail turns
 # that 141 into "not hidden" — for every built-in name once tmux.conf sets
 # @space_hidden_sessions to the same list (2026-10-22 review).
-is_hidden_session() { [ -n "${1:-}" ] && grep -qxF -- "$1" <<< "$(hidden_sessions)"; }
+# tmux-pty-mcp's own sessions (ptymcp-*, tmux.conf's resurrect exclusions)
+# are hidden by name, flagged or not.
+is_hidden_session() {
+    [ -n "${1:-}" ] || return 1
+    case "$1" in ptymcp-*) return 0 ;; esac
+    grep -qxF -- "$1" <<< "$(hidden_sessions)"
+}
 
 # revive_space <name> <dir> [<colour>]: `space.sh revive` (docs/spaces.md
 # "Snoozed tabs bring their space back"): prints the session id a snoozed tab
@@ -1766,9 +1772,13 @@ transcript_mtime() {
 # appended per message, so a very recent write means something is happening now
 # whatever the field says. Stale-BUSY only over-refuses (safe); stale-IDLE is
 # the dangerous direction, which the mtime check covers.
+# IS_WORKING_WHY: which of the checks below said so (a busy detail, see
+# BUSY_WORDS), empty when it is not working.
+IS_WORKING_WHY=""
 is_working() {
     local status="$1" sid="$2" pid="$3" win="${4:-}" mt tab
-    [ "$status" = "busy" ] && return 0
+    IS_WORKING_WHY=""
+    [ "$status" = "busy" ] && { IS_WORKING_WHY="its turn is still running (Claude says busy)"; return 0; }
     # claude holds a `caffeinate -i -t 300` child while it works. Its 300s timer
     # means it lingers ~5min past a turn, which made it a bad signal for an
     # idle-timer — but here it is exactly right: parking is explicit, and the
@@ -1778,6 +1788,7 @@ is_working() {
     # minutes and has no `status` field on a session that never reported one.
     if [ -n "$pid" ] && ps -eo ppid=,command= 2>/dev/null \
          | awk -v r="$pid" '$1==r && $2 ~ /(^|\/)caffeinate$/{f=1} END{exit !f}'; then
+        IS_WORKING_WHY="its turn is still running (Claude holds caffeinate)"
         return 0
     fi
     # The TAB'S OWN STATE settles it when it has an opinion, and the transcript
@@ -1800,14 +1811,19 @@ is_working() {
     if [ -n "$win" ]; then
         tab=$(tmux show -wqv -t "$win" @agent_state 2>/dev/null)
         case "$tab" in
-            running)                    return 0 ;;   # definitely working
+            running)                    IS_WORKING_WHY="its tab says running"; return 0 ;;   # definitely working
             idle|done|paused|needs-*|failed) return 1 ;;   # definitely not; skip the proxy
         esac
     fi
 
     mt=$(transcript_mtime "$sid")
     case "$mt" in ''|*[!0-9]*) mt=0 ;; esac
-    [ "$mt" -gt 0 ] && [ $(( $(date +%s) - mt )) -lt "$ACTIVE_SECS" ]
+    local age=$(( $(date +%s) - mt ))
+    if [ "$mt" -gt 0 ] && [ "$age" -lt "$ACTIVE_SECS" ]; then
+        IS_WORKING_WHY="its transcript was written ${age}s ago"
+        return 0
+    fi
+    return 1
 }
 
 # Background subagents and workflows — the "looks finished and is not" class.
@@ -2362,6 +2378,37 @@ unset_origin() {   # <win>
     tmux set-option -uw -t "$1" @stash_origin_color 2>/dev/null
 }
 
+# A "still working" refusal says WHICH check refused (2026-12-04: a tab
+# showing idle was refused with the same sentence as a running one, and
+# nothing on screen or in the log said that Claude's own session record
+# still read busy). Every busy refusal is BUSY_WORDS, a colon, and a detail:
+#   its tab says <state>                  the watcher's @agent_state
+#   its tab shows a workflow in flight    @agent_workflow
+#   its tab shows it driving an app (cua) @agent_cua
+#   its turn is still running (Claude says busy)        sessions file status
+#   its turn is still running (Claude holds caffeinate) the caffeinate child
+#   its transcript was written Ns ago     the transcript-mtime fallback
+# Counting code tests a reason with is_busy_why, never by equality.
+BUSY_WORDS="that agent is still working"
+busy_why() { if [ -n "${1:-}" ]; then printf '%s: %s' "$BUSY_WORDS" "$1"; else printf '%s' "$BUSY_WORDS"; fi; }   # <detail>
+is_busy_why() { case "${1:-}" in "$BUSY_WORDS"|"$BUSY_WORDS: "*) return 0 ;; esac; return 1; }
+busy_detail() { local d="${1#"$BUSY_WORDS"}"; printf '%s' "${d#: }"; }
+
+# What the watcher's options say is in flight in <win>, as a busy detail, or
+# nothing: the state (anything but a resting one: `running`, and a state the
+# watcher grows later), else the workflow flag, else the cua flag.
+tab_flag_why() {   # <win>
+    local tab
+    tab=$(tmux show -wqv -t "$1" @agent_state 2>/dev/null)
+    case "$tab" in
+        ""|idle|done|paused|needs-*|failed) ;;
+        *) printf 'its tab says %s' "$tab"; return 0 ;;
+    esac
+    [ -n "$(tmux show -wqv -t "$1" @agent_workflow 2>/dev/null)" ] && { printf 'its tab shows a workflow in flight'; return 0; }
+    [ -n "$(tmux show -wqv -t "$1" @agent_cua 2>/dev/null)" ] && { printf 'its tab shows it driving an app (cua)'; return 0; }
+    return 0
+}
+
 # Is this window's agent working right now, per the TAB'S OWN STATE?
 #
 # Reads the options the tab watcher maintains — the same ones the tab bar
@@ -2381,27 +2428,19 @@ unset_origin() {   # <win>
 # "still working" on a tab that looks done is undebuggable from the outside.
 AGENT_RUNNING_WHY=""
 agent_running() {
-    local win="$1" rec pid sid cwd tab flagged=0
+    local win="$1" rec pid sid cwd detail
     AGENT_RUNNING_WHY=""
-    tab=$(tmux show -wqv -t "$win" @agent_state 2>/dev/null)
-    case "$tab" in
-        ""|idle|done|paused|needs-*|failed) : ;;
-        # `running`, and anything this script has never heard of. A state the
-        # watcher grows later must read as "working" here — is_working treats
-        # the unknown as unknown and falls back to its proxies, but a refusal
-        # has nothing to fall back to, so it errs the harmless way.
-        *) flagged=1 ;;
-    esac
-    [ -n "$(tmux show -wqv -t "$win" @agent_workflow 2>/dev/null)" ] && flagged=1
-    [ -n "$(tmux show -wqv -t "$win" @agent_cua 2>/dev/null)" ] && flagged=1
+    # `running`, and any state this script has never heard of (tab_flag_why):
+    # a refusal has nothing to fall back to, so it errs the harmless way.
+    detail=$(tab_flag_why "$win")
     # The one escape hatch a tab-derived refusal needs: the watcher can die
     # (its own header says so) with `running` frozen on a window whose agent
     # has long since exited — and that window would then be unparkable forever,
     # with a message that is a lie. A flag only counts if an agent is actually
     # registered in the window; a bare shell under a stale flag parks normally.
-    if [ "$flagged" = "1" ]; then
+    if [ -n "$detail" ]; then
         if [ -n "$(window_agent "$win")" ]; then
-            AGENT_RUNNING_WHY="tab state [${tab:-flag}] with a live agent registered"
+            AGENT_RUNNING_WHY=$(busy_why "$detail")
             return 0
         fi
         return 1
@@ -2517,7 +2556,7 @@ agent_guard() {
     [ "$n" -eq 0 ] && return 1
     if [ "$n" -gt 1 ]; then GUARD_WHY="that tab holds $n agents"; return 0; fi
     if is_working "$a_status" "$a_sid" "$a_pid" "$win"; then
-        GUARD_WHY="that agent is still working"; return 0
+        GUARD_WHY=$(busy_why "$IS_WORKING_WHY"); return 0
     fi
     if check_unsent_input "$a_pane"; then
         GUARD_WHY="unsent text in the agent's composer"; return 0
@@ -2537,15 +2576,15 @@ agent_guard() {
 # Any agent's tab, by the watcher's options: working, or a workflow or cua
 # flag. For the harnesses agent_guard cannot see (codex, opencode, …), whose
 # tab state agent_running ignores because no claude is registered there. Only
-# consulted once the tab's agent was found.
+# consulted once the tab's agent was found. TAB_BUSY_WHY: the busy refusal.
+TAB_BUSY_WHY=""
 tab_busy() {
-    case "$(tmux show -wqv -t "$1" @agent_state 2>/dev/null)" in
-        ""|idle|done|paused|needs-*|failed) ;;
-        *) return 0 ;;
-    esac
-    [ -n "$(tmux show -wqv -t "$1" @agent_workflow 2>/dev/null)" ] && return 0
-    [ -n "$(tmux show -wqv -t "$1" @agent_cua 2>/dev/null)" ] && return 0
-    return 1
+    local d
+    TAB_BUSY_WHY=""
+    d=$(tab_flag_why "$1")
+    [ -n "$d" ] || return 1
+    TAB_BUSY_WHY=$(busy_why "$d")
+    return 0
 }
 
 # The cheap guards, again, right before `close --pin` kills the agent: the
@@ -2556,13 +2595,13 @@ tab_busy() {
 RECHECK_WHY=""
 pin_recheck() {   # <win> <pane> <agent>
     RECHECK_WHY=""
-    if tab_busy "$1"; then RECHECK_WHY="that agent is still working"; return 0; fi
+    if tab_busy "$1"; then RECHECK_WHY="$TAB_BUSY_WHY"; return 0; fi
     case "$3" in
         claude|abby)
             if has_unsent_input "$2"; then RECHECK_WHY="unsent text in the agent's composer"; return 0; fi ;;
     esac
     if live_sessions | awk -F"$SEP" -v w="$1" '$4 == w && $3 == "busy" { f = 1 } END { exit !f }'; then
-        RECHECK_WHY="that agent is still working"; return 0
+        RECHECK_WHY=$(busy_why "its turn is still running (Claude says busy)"); return 0
     fi
     return 1
 }
@@ -2612,7 +2651,7 @@ classify_window() {
         if [ "$n" -gt 1 ]; then CL_WHY="split tab with an agent — can't park it yet"; return 0; fi
         agent_guard "$win"
         [ "$?" = 0 ] && { CL_WHY="$GUARD_WHY"; return 0; }
-        tab_busy "$win" && { CL_WHY="that agent is still working"; return 0; }
+        tab_busy "$win" && { CL_WHY="$TAB_BUSY_WHY"; return 0; }
         case "$agent" in
             claude|abby) check_unsent_input "$CL_PANE" && { CL_WHY="unsent text in the agent's composer"; return 0; } ;;
         esac
@@ -3171,18 +3210,26 @@ refuse() {
     if [ -n "$STASH_DRY" ]; then printf '%s\n' "$*"; DRY_RC=3
     else msg -k warn "$*"; fi
 }
-slog() { [ -n "$STASH_DRY" ] || log "$@"; }
+# Except `check --snooze`: that is the prefix Z menu asking before it opens,
+# and its refusal is a toast Mack sees, so it is logged too, marked "check:"
+# (2026-12-04: a menu refusal left no line anywhere). Plain `check` stays
+# silent: agent-refresh.sh polls it for every idle tab.
+CHECK_LOG=""
+slog() {
+    if [ -z "$STASH_DRY" ]; then log "$@"
+    elif [ -n "$CHECK_LOG" ]; then log "check: $*"; fi
+}
 
 # check [--snooze] [<win>]: would `stash` (or, with --snooze, `snooze`) take
 # this tab? The same classification and refusals — the deep guards included —
 # with no side effect: nothing moves, freezes or closes, no toast, no log
-# line. A refusal prints its reason (the toast's text, no "stash: ") and
+# line (but --snooze logs its refusals, "check: …"; see slog). A refusal prints its reason (the toast's text, no "stash: ") and
 # exits 3; parkable is silent, 0.
 do_check() {
-    [ "${1:-}" = --snooze ] && { SNOOZE_WORDS=1; shift; }
+    [ "${1:-}" = --snooze ] && { SNOOZE_WORDS=1; CHECK_LOG=1; shift; }
     STASH_DRY=1; DRY_RC=0
     do_stash_many "$(sel_win "${1:-}")"
-    STASH_DRY=""
+    STASH_DRY=""; CHECK_LOG=""
     return "$DRY_RC"
 }
 
@@ -3236,6 +3283,9 @@ do_stash_many() {
     # Per accepted window, beside `wins`: what classify_window decided, and
     # its pane for a pin. Refusals with a reason go to `kept_why`.
     local kinds=() cpanes=() cagents=() kept_why=() pre="" line
+    # Beside `busy`: each busy refusal's detail (BUSY_WORDS), so the toast
+    # says which check refused, not just that one did.
+    local busy_whys=()
 
     # FAMILIES (external subagents, docs/agent-tab-indicator.md §8): a parent
     # parks with every subagent under it (closed-tabs.sh `family`: the same
@@ -3271,6 +3321,7 @@ do_stash_many() {
         s=$(tmux display-message -p -t "$w" '#{session_name}' 2>/dev/null) || continue
         [ -n "$s" ] && [ "$s" != "$HOLD" ] || continue
         [ "$(tmux show -wqv -t "$w" @space_home 2>/dev/null)" = "1" ] && continue
+        is_hidden_session "$s" && continue                # refused under the lock
         classify_window "$w"
         pre="${pre}${w}${SEP}${CL_KIND}${SEP}${CL_PANE}${SEP}${CL_AGENT}${SEP}${CL_WHY}"$'\n'
     done
@@ -3278,7 +3329,7 @@ do_stash_many() {
     # Everything from here to the moves reads tmux state and then acts on it, so
     # it runs under the lock — moves, freezes and pins, each window refreshing
     # the lock's age (lock_touch) so a long range never reads as stale.
-    [ -n "$STASH_DRY" ] || lock_acquire || { msg -k warn "busy — try again"; return 0; }   # 0: see the note on the refusal below
+    [ -n "$STASH_DRY" ] || lock_acquire || { log "refused to hide $* — the stash lock is busy"; msg -k warn "busy — try again"; return 0; }   # 0: see the note on the refusal below
 
     # A family goes whole or not at all (FAMILIES above): one reason per
     # root, "root SEP why" lines, read under the lock like agent_running is.
@@ -3289,8 +3340,8 @@ do_stash_many() {
             case "$fam_bad" in *"$fr$SEP"*) continue ;; esac
             fwhy=""
             if agent_running "$fw"; then
-                fwhy="that agent is still working"
-                [ "$fw" = "$fr" ] || fwhy="its subagent is still working"
+                fwhy="$AGENT_RUNNING_WHY"
+                [ "$fw" = "$fr" ] || fwhy="its subagent is still working: $(busy_detail "$AGENT_RUNNING_WHY")"
             else
                 line=$(printf '%s' "$pre" | awk -F"$SEP" -v w="$fw" '$1 == w { print; exit }')
                 IFS="$SEP" read -r _ fk fpane _ fwhy <<< "$line"
@@ -3304,8 +3355,10 @@ do_stash_many() {
                     park) fwhy="$(fam_name "$fw") has no agent left" ;;
                     *) fwhy="" ;;
                 esac
-                [ -n "$fwhy" ] && [ "$fw" != "$fr" ] && fwhy="its subagent: $fwhy"
-                [ "$fwhy" = "its subagent: that agent is still working" ] && fwhy="its subagent is still working"
+                if [ -n "$fwhy" ] && [ "$fw" != "$fr" ]; then
+                    if is_busy_why "$fwhy"; then fwhy="its subagent is still working: $(busy_detail "$fwhy")"
+                    else fwhy="its subagent: $fwhy"; fi
+                fi
             fi
             [ -n "$fwhy" ] && fam_bad="${fam_bad}${fr}${SEP}${fwhy}"$'\n'
         done <<< "$fam_rows"
@@ -3326,6 +3379,16 @@ do_stash_many() {
         # one working agent twice and report "all 2 of those agents".
         case " $seen " in *" $w "*) continue ;; esac
         seen="$seen $w"
+        # A window of a HIDDEN session (agents, tasks, scratch, btop-popup,
+        # pending, a tmux-pty-mcp ptymcp-* one: hidden_sessions) is no tab:
+        # nobody put it on a bar, so nobody can park or snooze it (2026-12-04:
+        # `snooze.sh apply … w:@27` parked a tmux-pty-mcp shell out of
+        # `agents`, and its wake then landed it in main as a stray tab).
+        if is_hidden_session "$s"; then
+            slog "refused to hide $w — it is in the hidden session $s, not a tab"
+            kept_why+=("it's in the hidden session $s, not a tab")
+            continue
+        fi
         # A space's HOME never parks (2026-10-22). M-m and x/C-l already refuse
         # it, but H did not — and a range always reaches it, since sel_order
         # walks the home first. Parked, the space grew a new home; brought back,
@@ -3342,7 +3405,7 @@ do_stash_many() {
             [ -n "$fr" ] && fwhy=$(awk -F"$SEP" -v r="$fr" '$1 == r { print $2; exit }' <<< "$fam_bad")
             if [ -n "$fwhy" ]; then
                 if [ "$w" = "$fr" ]; then
-                    if [ "$fwhy" = "that agent is still working" ]; then busy=$((busy + 1)); else kept_why+=("$fwhy"); fi
+                    if is_busy_why "$fwhy"; then busy=$((busy + 1)); busy_whys+=("$(busy_detail "$fwhy")"); else kept_why+=("$fwhy"); fi
                     slog "refused to hide $w and its subagents — $fwhy"
                 fi
                 continue
@@ -3355,7 +3418,7 @@ do_stash_many() {
         # now", and "not now" is not a thing to say to a turn in flight.
         if agent_running "$w"; then
             slog "refused to hide $w — $AGENT_RUNNING_WHY"
-            busy=$((busy + 1)); continue
+            busy=$((busy + 1)); busy_whys+=("$(busy_detail "$AGENT_RUNNING_WHY")"); continue
         fi
         # Everything else that would leave something running in the stash,
         # or lose work, was settled above — before anything moves (the old
@@ -3373,8 +3436,8 @@ do_stash_many() {
             [ -n "$pwhy" ] && { CL_KIND=refuse; CL_WHY="$pwhy"; }
         fi
         if [ "$CL_KIND" = refuse ]; then
-            if [ "$CL_WHY" = "that agent is still working" ]; then
-                busy=$((busy + 1))
+            if is_busy_why "$CL_WHY"; then
+                busy=$((busy + 1)); busy_whys+=("$(busy_detail "$CL_WHY")")
             else
                 kept_why+=("$CL_WHY")
             fi
@@ -3391,13 +3454,13 @@ do_stash_many() {
             refuse "$(why_list "${kept_why[@]}") — not $ING $([ "$nk" -eq 1 ] && echo it || echo them)"
         elif [ "$nk" -gt 0 ]; then
             local parts; parts=$(why_list "${kept_why[@]}")
-            [ "$busy" -gt 0 ]  && parts="$parts; $busy still working"
+            [ "$busy" -gt 0 ]  && parts="$parts; $busy still working$(busy_paren)"
             [ "$homes" -gt 0 ] && parts="$parts; the home tab stays"
             refuse "nothing $DONE — $parts"
         elif [ "$busy" -eq 1 ]; then
-            refuse "that agent is still working — not $HIDING it"
+            refuse "$(busy_why "$(why_list ${busy_whys[@]+"${busy_whys[@]}"})") — not $HIDING it"
         elif [ "$busy" -gt 1 ]; then
-            refuse "all $busy of those agents are still working — not $HIDING them"
+            refuse "all $busy of those agents are still working$(busy_paren) — not $HIDING them"
         elif [ "$homes" -gt 0 ]; then
             refuse "that's the space's home tab — it stays"
         else
@@ -3414,6 +3477,7 @@ do_stash_many() {
     case "$total" in ''|*[!0-9]*) total=0 ;; esac
     if [ "$total" -le "${#wins[@]}" ]; then
         lock_release
+        slog "refused to hide ${wins[*]} — that would empty $sess"
         if [ "${#wins[@]}" -eq 1 ]; then
             refuse "that's the only tab in this session — not $ING it"
         else
@@ -3491,9 +3555,9 @@ do_stash_many() {
                 if [ -n "$fr" ] && [ "$w" != "$fr" ]; then
                     # A child refused: the rest of its family stays too.
                     fam_dead="$fam_dead$fr "
-                    if [ "$RECHECK_WHY" = "that agent is still working" ]; then kept_why+=("its subagent is still working")
+                    if is_busy_why "$RECHECK_WHY"; then kept_why+=("its subagent is still working: $(busy_detail "$RECHECK_WHY")")
                     else kept_why+=("its subagent: $RECHECK_WHY"); fi
-                elif [ "$RECHECK_WHY" = "that agent is still working" ]; then busy=$((busy + 1)); else kept_why+=("$RECHECK_WHY"); fi
+                elif is_busy_why "$RECHECK_WHY"; then busy=$((busy + 1)); busy_whys+=("$(busy_detail "$RECHECK_WHY")"); else kept_why+=("$RECHECK_WHY"); fi
                 slog "refused to hide $w — $RECHECK_WHY (re-check)${fr:+; its family stays}"
                 continue
             fi
@@ -3584,7 +3648,7 @@ do_stash_many() {
         elif [ "${#kept_why[@]}" -gt 0 ] && [ "$failed" -eq 0 ]; then
             msg -k warn "$(why_list "${kept_why[@]}") — not $ING $([ "${#kept_why[@]}" -eq 1 ] && echo it || echo them)"
         elif [ "$busy" -gt 0 ]; then
-            msg -k error "could not park it — and left $busy still working"
+            msg -k error "could not park it — and left $busy still working$(busy_paren)"
         else
             msg -k error "could not park it"
         fi
@@ -3615,6 +3679,14 @@ do_stash_many() {
     # windows suspended before 2026-11-11 until they are migrated.)
 }
 
+# " (<detail>; <detail>)", the busy refusals' details de-duplicated, or
+# nothing: reads do_stash_many's busy_whys (bash's dynamic scope).
+busy_paren() {
+    local l; l=$(why_list ${busy_whys[@]+"${busy_whys[@]}"})
+    [ -n "$l" ] && printf ' (%s)' "$l"
+    return 0
+}
+
 # The reasons tabs were kept, de-duplicated, joined for one message.
 why_list() {
     local out="" w
@@ -3637,7 +3709,7 @@ stash_report() {   # <pinned> <parked> <busy> <homes> <failed> <note> [<why>...]
         report="${report:+$report, }stashed $pinned agent$s"
     fi
     [ "$#" -gt 0 ]      && report="$report — kept $#: $(why_list "$@")"
-    [ "$busy" -gt 0 ]   && report="$report — left $busy still working"
+    [ "$busy" -gt 0 ]   && report="$report — left $busy still working$(busy_paren)"
     [ "$homes" -gt 0 ]  && report="$report — the home tab stays"
     [ "$failed" -gt 0 ] && report="$report — could not park $failed"
     [ -n "$note" ]      && report="$report — $note"
@@ -3726,9 +3798,9 @@ any_session() {
     local hidden o
     hidden=$(hidden_sessions)
     o=$(tmux list-sessions -F '#{?#{@space_closing},,#{?session_attached,#{session_name},}}' 2>/dev/null |
-        grep -v '^$' | grep -vxF -f <(printf '%s\n' "$hidden") | head -1)
+        grep -v -e '^$' -e '^ptymcp-' | grep -vxF -f <(printf '%s\n' "$hidden") | head -1)
     [ -n "$o" ] || o=$(tmux list-sessions -F '#{?#{@space_closing},,#{session_name}}' 2>/dev/null |
-                       grep -v '^$' | grep -vxF -f <(printf '%s\n' "$hidden") | head -1)
+                       grep -v -e '^$' -e '^ptymcp-' | grep -vxF -f <(printf '%s\n' "$hidden") | head -1)
     printf '%s' "$o"
 }
 
@@ -3745,24 +3817,33 @@ revive_origin() {
     printf '%s' "$name"
 }
 
-# Where a woken window goes: its origin — unless that is gone, a hidden
-# session or being closed. Gone, with the folder park_one recorded (@stash_origin_dir): that
-# space brought back (revive_origin). Else main, else a visible session
+# Where a woken window goes: the session it came from (@stash_origin),
+# whatever client is looking at which session — a wake moves no client, so
+# landing it where nobody looks is right, and a hidden origin is no
+# exception: a window parked out of one (only possible before parks refused
+# them, 2026-12-04) goes back there, not onto main's bar as a stray tab.
+# FALLBACK, logged: the origin gone or being closed. A visible space gone,
+# with the folder park_one recorded (@stash_origin_dir), is brought back
+# (revive_origin); a hidden one never is. Else main, else a visible session
 # somebody is attached to, else any visible one. Nothing (empty) when there is
 # no visible session at all; the window then stays parked. A snoozed window
 # unparked by hand brings its space back too (do_unstash_many); a plain
 # stashed one lands where you are.
 wake_target() {   # <origin> [<origin dir> [<origin colour>]]
-    local o="${1:-}"
-    if [ -n "$o" ] && [ "$o" != "$HOLD" ] && ! is_hidden_session "$o"; then
+    local o="${1:-}" d
+    if [ -n "$o" ] && [ "$o" != "$HOLD" ]; then
         if session_open "$o"; then
             printf '%s' "$o"; return 0
         fi
         # (A closing one is refused by space.sh revive too.)
-        revive_origin "$o" "${2:-}" "${3:-}" && return 0
+        if ! is_hidden_session "$o" && d=$(revive_origin "$o" "${2:-}" "${3:-}"); then
+            log "wake: origin $o was gone — brought it back as $d"
+            printf '%s' "$d"; return 0
+        fi
     fi
-    if session_open main && ! is_hidden_session main; then printf 'main'; return 0; fi
-    any_session
+    if session_open main && ! is_hidden_session main; then d=main; else d=$(any_session); fi
+    log "wake: origin ${o:-(none)} is gone or closing — falling back to ${d:-nothing}"
+    printf '%s' "$d"
 }
 
 # wake <win…>: the alarm went off (snooze.sh wake-due). Each window still

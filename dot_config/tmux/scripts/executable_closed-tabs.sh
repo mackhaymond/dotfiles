@@ -1081,6 +1081,20 @@ do_close() {
     if [ "$shid" != 1 ] && [ "$sess" != stash ] && [[ " $hlist " != *" $sess "* ]]; then
         sdir=$spath scol=$scolor inspace=1
     fi
+    # A pinned close is a PARK (stash.sh / snooze), and a window of a hidden
+    # session — or of the stash itself, or a tmux-pty-mcp ptymcp-* one — is no
+    # tab to park: refused before anything is captured or killed (2026-12-04:
+    # a snooze parked a tmux-pty-mcp shell out of `agents`). stash.sh refuses
+    # these first; this holds for any other caller.
+    # The built-in names are stash.sh hidden_sessions' floor, for a server
+    # running without the spaces config.
+    if [ -n "$pin" ] && { [ -z "$inspace" ] || [[ "$sess" == ptymcp-* ]] \
+            || [[ " agents tasks scratch btop-popup pending " == *" $sess "* ]]; }; then
+        local hwhy="it's in the hidden session $sess, not a tab"
+        log "close --pin $sess:$widx refused: $hwhy"
+        printf 'closed-tabs: not stashed — %s\n' "$hwhy" >&2
+        return 3
+    fi
     # A window closed out of the stash (stash.sh kill-many, ⌃x in the picker)
     # belongs to the space it was parked from, not to the hidden session that
     # held it: recorded there, at the end of its bar, so a reopen lands it

@@ -150,12 +150,16 @@ class Snooze(Base):
         self.assertTrue(out.endswith("\tmain\n"), out)
         self.assertEqual(self.session_of(w), "main")
 
-    def test_wake_never_lands_in_a_hidden_session(self):
+    def test_wake_never_falls_back_into_a_hidden_session(self):
+        # A hidden session is never a FALLBACK (origin gone): main is. One
+        # that IS the origin and still there gets its window back
+        # (test_stash_hidden.py, 2026-12-04).
         self.keep_one()
         w = self.new_window()
         self.script("snooze", self.when, w)
         self.t("new-session", "-d", "-s", "agents")
-        self.t("set", "-w", "-t", w, "@stash_origin", "agents")
+        self.t("set", "-w", "-t", w, "@stash_origin", "gone-space")
+        self.t("set", "-uw", "-t", w, "@stash_origin_dir")          # nothing to revive it from
         self.script("wake", w)
         self.assertEqual(self.session_of(w), "main")
 
@@ -448,10 +452,13 @@ class Snooze(Base):
         w = self.new_window()
         job = self.run_job(self.pane(w), f"'{self.fake('ssh')}' 1000")
         self.assertEqual(self.check(w), (3, "ssh in the foreground — not parking it\n"))
+        self.assertNotIn("refused", self.log())                  # plain check: silent
         self.assertEqual(self.check("--snooze", w), (3, "ssh in the foreground — not snoozing it\n"))
         self.assertEqual(self.session_of(w), "main")
         self.assertFalse(self.state(job).startswith("T"))
-        self.assertNotIn("refused", self.log())
+        # The prefix Z menu's check logs its refusal, marked (2026-12-04).
+        self.assertEqual(self.log().count("refused"), 1)
+        self.assertIn(f"check: refused to hide {w} — ssh in the foreground", self.log())
 
     def test_check_covers_home_only_tab_and_already_parked(self):
         home = self.t("list-windows", "-t", "main", "-F", "#{window_id}").split()[0]

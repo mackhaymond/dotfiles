@@ -240,7 +240,7 @@ itself never survives a close.
   all: a working child, one close --pin would refuse (asked up front,
   `pin_dry_why`), or one with no agent left (it would park as a window,
   outside the group; named in the message) keeps the family, "its subagent
-  is still working — not parking it". A refusal at the commit itself (the
+  is still working: <which check> — not parking it". A refusal at the commit itself (the
   re-check, close --pin) skips the rest of that family, the parent included
   (it comes last), as does a family that would empty the session; children
   pinned before it stay pinned. Each group pinned then gets its sids
