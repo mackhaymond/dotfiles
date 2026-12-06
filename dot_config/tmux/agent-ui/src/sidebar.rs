@@ -1699,13 +1699,15 @@ impl App {
         drawn
     }
 
-    /// The options [`App::paint`] lays its frame out with, at clock `now`.
-    fn frame_opts(&self, now: f64) -> Opts {
+    /// [`App::draw`]'s frame at `width` x `height`, unless the rendered
+    /// buffer is what is on screen.
+    fn paint(&mut self, term: &mut Terminal<CrosstermBackend<Stdout>>, width: u16, height: u16) -> io::Result<()> {
+        let now = text::now();
         let msg = self.msg.as_ref().filter(|(_, until)| *until > now).map(|(m, _)| m.clone());
         let spin = self.spin_at(Instant::now());
         // Ages at this frame's clock (no tmux call), so a spinner frame
         // between snapshots never shows a stale one.
-        Opts {
+        let opts = Opts {
             msg,
             bar: self.shown_bar(),
             spin,
@@ -1715,13 +1717,7 @@ impl App {
             glow_off: self.glow_off,
             kids_open: self.kids_open.clone(),
             mode: self.mode,
-        }
-    }
-
-    /// [`App::draw`]'s frame at `width` x `height`, unless the rendered
-    /// buffer is what is on screen.
-    fn paint(&mut self, term: &mut Terminal<CrosstermBackend<Stdout>>, width: u16, height: u16) -> io::Result<()> {
-        let opts = self.frame_opts(text::now());
+        };
         let frame = layout(&self.view, width, height, &opts);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         layout::paint(&frame, &mut buf);
@@ -2497,59 +2493,6 @@ mod tests {
         let mut a = App::new(tmux, link, Notices::default());
         a.shown = layout(&a.view, 34, 30, &Opts::default());
         a
-    }
-
-    /// The overview's LEFT COLUMN is what this sidebar paints for the same
-    /// snapshot: the sidebar's own read (the raw snapshot's bar, homes
-    /// hidden, [`build_view`]) and its own options ([`App::frame_opts`],
-    /// what [`App::paint`] lays out with) against the overview's feed and
-    /// options, cell for cell.
-    #[test]
-    fn the_overview_left_column_is_what_the_sidebar_paints() {
-        let client = "/dev/ttys999";
-        let rows = [
-            row("main", 0, "@1", &[("home", "1"), ("space_index", "1"), ("space_color", "#b4befe")]),
-            row("main", 1, "@2", &[("state", "running"), ("summary", "Busy one"), ("space_index", "1"), ("space_color", "#b4befe")]),
-            row("main", 2, "@3", &[("state", "needs-input"), ("summary", "Asking one"), ("detail_kind", "ask"), ("detail", "Which?"), ("space_index", "1")]),
-            row("main", 3, "@4", &[("state", "idle"), ("summary", "Pinned one"), ("pinned", "100"), ("space_index", "1")]),
-            row("tmux", 0, "@10", &[("home", "1"), ("space_index", "2")]),
-            row("tmux", 1, "@11", &[("state", "idle"), ("summary", "Idle one"), ("space_index", "2")]),
-            row("tmux", 2, "@12", &[("path", "/x/sh"), ("space_index", "2")]),
-            row("stash", 1, "@901", &[("summary", "x"), ("stash_label", "Parked one"), ("stash_ts", "5")]),
-            format!("\x1fclient\x1f{client}\x1f@2\x1fmain"),
-        ]
-        .join("\n");
-        let snap = Snapshot::parse(&rows);
-        // The overview's side.
-        let mut feed = crate::overview::feed::Feed::bare(app().core.tmux.clone(), Some(client.into()), crate::insight::Insights::off());
-        feed.core.snapshot = snap.clone();
-        let (view, left) = feed.build();
-        // The sidebar's side, the same pause and glow as the feed read.
-        let mut a = app();
-        a.link.client = Some(client.into());
-        a.core.snapshot = snap;
-        a.bar = Bar::build(&a.core.snapshot, Some(client));
-        hide_homes(&mut a.core.snapshot);
-        a.view = build_view(&mut a.core, Some(client), None).0;
-        (a.pause_phase, a.glow_off, a.mode) = (left.pause.clone(), left.glow_off, mode::Mode::Full);
-        let now = text::now();
-        let o = a.frame_opts(now);
-        let (w, h) = (200u16, 55u16);
-        let top = crate::overview::render::TOP;
-        let lw = crate::overview::render::LEFT_W;
-        let side = layout(&a.view, lw, h - top, &o);
-        let mut want = Buffer::empty(Rect::new(0, 0, lw, h - top));
-        layout::paint(&side, &mut want);
-        let ro = crate::overview::render::Opts { left: Opts { now: Some(now), spin: o.spin, ..left }, ..Default::default() };
-        let f = crate::overview::render::layout(&view, w, h, &ro);
-        let mut got = Buffer::empty(Rect::new(0, 0, w, h));
-        crate::overview::render::paint(&f, None, &mut got);
-        for y in 0..h - top {
-            for x in 0..lw {
-                assert_eq!(got[(x, y + top)], want[(x, y)], "cell ({x}, {y})\n{}", crate::menu::render::dump(&want, false).join("\n"));
-            }
-        }
-        assert!(crate::menu::render::dump(&want, false).join("\n").contains("Busy one"));
     }
 
     /// A failed snapshot (here: no server) keeps the last good snapshot,

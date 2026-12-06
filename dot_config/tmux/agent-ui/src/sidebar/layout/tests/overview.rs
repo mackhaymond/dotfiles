@@ -1,8 +1,8 @@
-//! THE OVERVIEW (`crate::overview`, ⌥W ⇥): the left column IS the sidebar's
-//! frame (same code, byte for byte, either view); the right side holds every
-//! agent and shell exactly once, drawn or counted, at every size; every line
-//! and hit inside the screen; navigation moves, letters select, ⏎ and a
-//! click go to the right window; nothing panics at 1 x 1 or 500 x 200.
+//! THE OVERVIEW (`crate::overview`, ⌥W ⇥): NEEDS YOU first, then every
+//! agent and shell exactly once, drawn or counted, at every size, over the
+//! full width; every line and hit inside the screen; navigation moves,
+//! letters select, ⏎ and a click go to the right window; nothing panics at
+//! 1 x 1 or 500 x 200.
 
 use super::desk::{many, three};
 use super::inbox::{ag, built_of, inbox_rows};
@@ -13,7 +13,7 @@ use crate::menu::letters::Letter;
 use crate::overview::model;
 use crate::overview::nav::{self, Dir, Nav, Shown};
 use std::time::{Duration, Instant};
-use crate::overview::render::{self as ov, Frame as OFrame, LEFT_W, TOP};
+use crate::overview::render::{self as ov, Frame as OFrame};
 use std::collections::BTreeMap;
 
 const SIZES: [(u16, u16); 6] = [(200, 55), (140, 40), (100, 30), (120, 32), (250, 70), (60, 30)];
@@ -114,9 +114,6 @@ fn every_agent_is_drawn_or_counted_once_at_every_size() {
         for (w, h) in SIZES.into_iter().chain([(101, 31), (160, 45), (100, 60), (300, 30)]) {
             let f = lay(&v, w, h);
             check_bounds(&name, &f);
-            if f.narrow {
-                continue;
-            }
             check_accounting(&name, &v, &f);
         }
     }
@@ -135,53 +132,11 @@ fn the_crowd_is_cut_and_counted() {
     assert_eq!(lay(&v, 200, 55).step, Some(ov::Step::Full));
 }
 
-/// The left column is the sidebar's frame at 40 columns, cell for cell.
-#[test]
-fn the_left_column_is_the_sidebar() {
-    for (name, v) in fixtures() {
-        for (w, h) in SIZES {
-            let f = lay(&v, w, h);
-            let buf = paint(&f, None);
-            if f.narrow {
-                let side = crate::sidebar::layout::layout(&v, w, h, &Opts::default());
-                let mut want = Buffer::empty(Rect::new(0, 0, w, h));
-                crate::sidebar::layout::paint(&side, &mut want);
-                assert_eq!(buf, want, "{name} {w}x{h}: narrow is the sidebar alone");
-                continue;
-            }
-            let side = crate::sidebar::layout::layout(&v, LEFT_W, h - TOP, &Opts::default());
-            let mut want = Buffer::empty(Rect::new(0, 0, LEFT_W, h - TOP));
-            crate::sidebar::layout::paint(&side, &mut want);
-            for y in 0..h - TOP {
-                for x in 0..LEFT_W {
-                    assert_eq!(buf[(x, y + TOP)], want[(x, y)], "{name} {w}x{h}: left column cell ({x}, {y})");
-                }
-            }
-            // The same rows the sidebar hands out; of their clicks, the ones
-            // the overview acts on (the jumps).
-            let mut quiet = side.clone();
-            quiet.rows.iter_mut().for_each(|r| r.targets.retain(|(_, _, t)| ov::jumps(t)));
-            assert_eq!(f.left, quiet, "{name} {w}x{h}");
-        }
-    }
-}
-
-#[test]
-fn the_left_column_follows_the_sidebar_view() {
-    let by_space = lay(&built_of(families(), ("@2", "main"), "all", "spaces"), 200, 55);
-    let inbox = lay(&built_of(families(), ("@2", "main"), "all", "inbox"), 200, 55);
-    assert_ne!(by_space.left.rows, inbox.left.rows);
-    // DESK is in the left column too.
-    let f = lay(&built_of(three(), ("@2", "main"), "all", "spaces"), 200, 55);
-    assert!(f.left.rows.iter().any(|r| r.text().contains("DESK")), "{:#?}", f.left.rows.iter().map(Row::text).collect::<Vec<_>>());
-    assert!(f.titles.iter().any(|t| t == "DESK"), "{:?}", f.titles);
-}
-
 #[test]
 fn regions_follow_the_space_order_with_desk_and_parked() {
     let v = built_of(three(), ("@2", "main"), "all", "spaces");
     let f = lay(&v, 200, 55);
-    assert_eq!(f.titles, ["1 main", "DESK", "2 tmux", "3 school", "PARKED"]);
+    assert_eq!(f.titles, ["NEEDS YOU", "1 main", "DESK", "2 tmux", "3 school", "PARKED"]);
     // Pins sit in their space's region: @5 is drawn in 1 main's region.
     let t = ov::plain(&paint(&f, None)).join("\n");
     assert!(t.contains("PINNED"), "{t}");
@@ -268,7 +223,7 @@ fn arrows_move_to_the_nearest_card_that_way() {
     let (shown, now) = on_screen(&f);
     let mut nav = Nav::default();
     nav.settle(&f, Some("@2"));
-    assert_eq!(nav.sel.as_deref(), Some("@2"), "starts on the client's own card");
+    assert_eq!(nav.sel.as_deref(), Some("needs:@3"), "starts on the first NEEDS YOU row");
     let first = hit_of(&f, "@2").clone();
     let mut fx = Fx::default();
     // In tmux: @11's card, then @12's, its kids' rows (@16, @17), and back up.
@@ -394,12 +349,6 @@ fn a_click_is_enter_and_a_kid_row_is_the_kid() {
     assert!(!nav.act(Key::Mouse(Mouse { button: 64, col: h.x, row: h.y, press: true }), &shown, now, &mut fx));
     assert!(!nav.act(click(f.width - 1, 1), &shown, now, &mut fx));
     assert!(fx.went.is_empty());
-    // A click on the left column's row is the sidebar's own target.
-    let (y, row) = f.left.rows.iter().enumerate().find(|(_, r)| r.covers.iter().any(|c| c.1 == "@12")).expect("@12 in the left column");
-    let (x0, _, t) = row.targets.iter().find(|(_, _, t)| matches!(t, Target::Go { .. })).expect("a go target").clone();
-    let mut fx = Fx::default();
-    assert!(nav.act(click(x0, y as u16 + TOP), &shown, now, &mut fx));
-    assert_eq!(fx.went, [t]);
 }
 
 /// Input resolves against the frame ON SCREEN, and a card that only just
@@ -453,8 +402,8 @@ fn the_ways_out_and_the_reserved_slash() {
     let mut nav = Nav::default();
     nav.settle(&f, Some("@2"));
     assert!(!nav.act(Key::Char('/'), &shown, now, &mut fx));
-    assert_eq!(nav.sel.as_deref(), Some("@2"));
-    let r0 = hit_of(&f, "@2").region;
+    assert_eq!(nav.sel.as_deref(), Some("needs:@3"));
+    let r0 = hit_of(&f, "needs:@3").region;
     assert!(!nav.act(Key::Tab, &shown, now, &mut fx));
     assert_ne!(hit_of(&f, nav.sel.as_deref().unwrap()).region, r0);
     assert!(!nav.act(Key::BackTab, &shown, now, &mut fx));
@@ -511,14 +460,18 @@ fn the_selection_holds_across_a_redraw_and_falls_back() {
     assert_eq!(nav.sel.as_deref(), Some("@12"));
     nav.sel = Some("@gone".into());
     nav.settle(&f, Some("@nowhere"));
-    assert_eq!(nav.sel.as_deref(), Some("@3"), "no own card: the first asking one");
+    assert_eq!(nav.sel.as_deref(), Some("needs:@3"), "no own card: the first asking one (NEEDS YOU's row)");
 }
 
+/// A small window: the same boxes, one column, down the ladder; the
+/// selection still moves, shows, and goes.
 #[test]
-fn narrow_is_the_sidebar_and_still_moves_and_shows_the_selection() {
+fn a_small_window_is_one_column_of_boxes() {
     let v = built_of(families(), ("@2", "main"), "all", "spaces");
     let f = lay(&v, 60, 30);
-    assert!(f.narrow);
+    assert!(f.regions.iter().all(|r| r.x == 0 && r.span == 1), "{:?}", f.regions);
+    assert!(f.step >= Some(ov::Step::OneLine), "{:?}", f.step);
+    check_accounting("families", &v, &f);
     assert!(f.hit("@2").is_some(), "{:?}", f.hits);
     let (shown, now) = on_screen(&f);
     let mut nav = Nav::default();
@@ -552,28 +505,12 @@ fn the_right_side_speaks_the_sidebars_words() {
     assert!(t.contains("· sp7 task number"), "{t}");
 }
 
-/// In the left column only what the overview acts on is clickable.
+/// The dormancy and stale thresholds are the sidebar's (the feed reads
+/// them off its status block into the options); none set: the defaults.
 #[test]
-fn the_left_column_has_no_dead_chips() {
-    for (name, v) in fixtures() {
-        for (w, h) in [(200, 55), (60, 30)] {
-            let f = lay(&v, w, h);
-            for r in &f.left.rows {
-                for (_, _, t) in &r.targets {
-                    assert!(ov::jumps(t), "{name} {w}x{h}: {t:?} in the left column");
-                }
-            }
-        }
-    }
-}
-
-/// The left column's dormancy threshold is the right side's too.
-#[test]
-fn both_halves_fold_at_the_same_age() {
+fn the_thresholds_are_the_sidebars() {
     let v = built_of(families(), ("@2", "main"), "all", "spaces");
-    let mut o = ov::Opts::default();
-    o.left.bar.fold_after = Some(60);
-    o.left.bar.stale_after = Some(120);
+    let o = ov::Opts { fold_after: Some(60), stale_after: Some(120), ..ov::Opts::default() };
     let f = ov::layout(&v, 200, 55, &o);
     assert_eq!((f.fold_after, f.stale_after), (60, 120));
     let f = lay(&v, 200, 55);
@@ -586,8 +523,8 @@ fn both_halves_fold_at_the_same_age() {
 fn regions_span_only_when_they_must() {
     for (name, v) in fixtures() {
         let f = lay(&v, 200, 55);
-        for (t, span, _) in &f.regions {
-            assert_eq!(*span, 1, "{name}: {t} spans {span} at 200x55");
+        for r in &f.regions {
+            assert_eq!(r.span, 1, "{name}: {} spans {} at 200x55", r.title, r.span);
         }
     }
     let f = lay(&built_of(crowd(8, 9), ("@2", "main"), "all", "spaces"), 200, 55);
@@ -603,9 +540,7 @@ fn hits_do_not_overlap_or_repeat() {
         for (w, h) in [(99u16, 30u16), (100, 29), (101, 31), (143, 40), (300, 12), (100, 200), (100, 30), (199, 54), (101, 30), (145, 31), (190, 30), (500, 40), (102, 100)] {
             let f = lay(&v, w, h);
             check_bounds(&name, &f);
-            if !f.narrow {
-                check_accounting(&name, &v, &f);
-            }
+            check_accounting(&name, &v, &f);
             for (i, a) in f.hits.iter().enumerate() {
                 for b in &f.hits[i + 1..] {
                     let meet = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
@@ -641,14 +576,161 @@ fn the_first_frame_is_fast() {
         let mut feed = crate::overview::feed::Feed::bare(tmux.clone(), Some(CLIENT.into()), crate::insight::Insights::off());
         feed.core.snapshot = Snapshot::parse(&rows.join("\n"));
         let t = Instant::now();
-        let (view, left) = feed.build();
-        let f = ov::layout(&view, 200, 55, &ov::Opts { left, ..ov::Opts::default() });
+        let (view, base) = feed.build();
+        let f = ov::layout(&view, 200, 55, &base);
         let _ = paint(&f, None);
         best = best.min(t.elapsed());
         assert!(f.hit("@12").is_some());
     }
     eprintln!("overview first frame (families, 200x55, this build): {:.1} ms", best.as_secs_f64() * 1e3);
     assert!(best < std::time::Duration::from_millis(100), "{best:?}");
+}
+
+/// NEEDS YOU comes first, in the sidebar's order, a row each that goes to
+/// the window the prompt is in; only when someone needs him; yellow-edged,
+/// as nothing else on screen is.
+#[test]
+fn needs_you_comes_first_and_stands_out() {
+    for (name, v) in fixtures() {
+        let f = lay(&v, 200, 55);
+        let first = f.titles.first().map(String::as_str);
+        assert_eq!(first == Some("NEEDS YOU"), !v.needs.is_empty(), "{name}: {:?}", f.titles);
+        assert_eq!(f.titles.iter().filter(|t| *t == "NEEDS YOU").count(), usize::from(!v.needs.is_empty()), "{name}");
+    }
+    let v = built_of(families(), ("@2", "main"), "all", "spaces");
+    let f = lay(&v, 200, 55);
+    // Its rows in view.needs' order (the sidebar's), drawn as hits.
+    let rows: Vec<&ov::Hit> = f.hits.iter().filter(|h| h.key.starts_with("needs:")).collect();
+    let want: Vec<String> = v.needs.iter().map(|n| format!("needs:{}", n.target().window_id)).collect();
+    assert_eq!(rows.iter().map(|h| h.key.clone()).collect::<Vec<_>>(), want);
+    assert!(rows.iter().all(|h| h.region == 0 && h.asks));
+    let t = ov::plain(&paint(&f, None)).join("\n");
+    assert!(t.contains("asks: Which deck?"), "{t}");
+    // The selection's fallback is the first asking row; ⏎ goes to its window.
+    let (shown, now) = on_screen(&f);
+    let mut nav = Nav::default();
+    nav.settle(&f, Some("@nowhere"));
+    assert_eq!(nav.sel.as_deref(), Some(want[0].as_str()));
+    let mut fx = Fx::default();
+    assert!(nav.act(Key::Enter, &shown, now, &mut fx));
+    let n0 = v.needs[0].target();
+    assert_eq!(fx.went, [Target::Go { win: n0.window_id.clone(), session: n0.session.clone() }]);
+    // Yellow edges: its box's corner, and no other box's.
+    let buf = paint(&f, None);
+    let yellow = Ink::Pal("yellow").color();
+    let corners: Vec<&ov::Placement> = f.regions.iter().filter(|r| buf[(r.x, r.y)].fg == yellow).collect();
+    assert_eq!(corners.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["NEEDS YOU"]);
+    // Small and crowded, still first and still there.
+    let v = built_of(crowd(8, 9), ("@2", "main"), "all", "spaces");
+    for (w, h) in [(60, 30), (100, 30), (200, 55)] {
+        let f = lay(&v, w, h);
+        assert_eq!(f.titles.first().map(String::as_str), Some("NEEDS YOU"), "{w}x{h}");
+        let t = ov::plain(&paint(&f, None)).join("\n");
+        assert!(t.contains("NEEDS YOU"), "{w}x{h}\n{t}");
+    }
+}
+
+/// A wide popup gets more columns, never wider boxes.
+#[test]
+fn the_width_goes_to_more_columns() {
+    let v = built_of(crowd(8, 9), ("@2", "main"), "all", "spaces");
+    for w in [120u16, 160, 197, 250, 300] {
+        let f = lay(&v, w, 55);
+        let mut xs: Vec<u16> = f.regions.iter().map(|r| r.x).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        let cols = (usize::from(w) + 2) / (ov::MIN_COL + 2);
+        assert_eq!(xs.len(), cols, "{w}: {:?}", f.regions);
+        for r in &f.regions {
+            assert!(usize::from(r.w) <= r.span * ov::MAX_COL + (r.span - 1) * 2, "{w}: {r:?}");
+        }
+    }
+}
+
+/// The header's keys are never cut at 120 wide; a small window keeps the
+/// way out.
+#[test]
+fn the_header_hint_fits() {
+    for (name, v) in fixtures() {
+        let t = ov::plain(&paint(&lay(&v, 120, 32), None))[0].clone();
+        assert!(t.contains("a-z select · ⏎ go · ⌥W ⇥ / esc → back to main:1"), "{name}: {t}");
+        let t = ov::plain(&paint(&lay(&v, 40, 20), None))[0].clone();
+        assert!(t.contains("esc"), "{name}: {t}");
+    }
+}
+
+/// The coordinator's live day: one space, `main`, its window 0 a plain
+/// shell (the client is on it), window 1 an agent asking; a long PARKED.
+fn lone() -> Vec<String> {
+    let sp = [("space_index", "1"), ("space_color", "#b4befe")];
+    let mut rows = vec![
+        row("main", 0, "@0", &[("path", "/x/sh"), sp[0], sp[1]]),
+        ag("main", 1, "@1", "needs-input", "Asks one", 60, &[("detail_kind", "ask"), ("detail", "Which?"), sp[0], sp[1]]),
+    ];
+    for k in 1..=8 {
+        let id = format!("@{}", 900 + k);
+        let label = format!("Parked {k}");
+        let ts = k.to_string();
+        rows.push(row("stash", k, &id, &[("summary", "x"), ("stash_label", label.as_str()), ("stash_ts", ts.as_str())]));
+    }
+    rows
+}
+
+/// Someone needs him: the overview opens on the first NEEDS YOU row, so ⏎
+/// at once goes to the asking window (not the one he is on).
+#[test]
+fn enter_at_once_goes_to_the_one_who_needs_him() {
+    let v = built_of(lone(), ("@0", "main"), "all", "spaces");
+    let f = lay(&v, 160, 45);
+    assert!(f.hit("@0").is_some(), "his own shell is drawn: {:?}", f.hits);
+    let (shown, now) = on_screen(&f);
+    let mut nav = Nav::default();
+    nav.settle(&f, v.cur_win.as_deref());
+    assert_eq!(nav.sel.as_deref(), Some("needs:@1"));
+    let mut fx = Fx::default();
+    assert!(nav.act(Key::Enter, &shown, now, &mut fx));
+    assert_eq!(fx.went, [Target::Go { win: "@1".into(), session: "main".into() }]);
+    // A go that fails stays open and says why.
+    let mut nav = Nav::default();
+    nav.settle(&f, v.cur_win.as_deref());
+    let mut fx = Fx { fail: Some("no such window".into()), ..Fx::default() };
+    assert!(!nav.act(Key::Enter, &shown, now, &mut fx));
+    assert_eq!(nav.msg.as_deref(), Some("no such window"));
+    // Nobody needs him: his own window.
+    let calm: Vec<String> = lone().into_iter().map(|r| r.replace("needs-input", "idle")).collect();
+    let v = built_of(calm, ("@0", "main"), "all", "spaces");
+    let f = lay(&v, 160, 45);
+    let mut nav = Nav::default();
+    nav.settle(&f, v.cur_win.as_deref());
+    assert_eq!(nav.sel.as_deref(), Some("@0"));
+}
+
+/// NEEDS YOU | main | PARKED side by side: → from the NEEDS YOU row is
+/// main's card (the box right next to it), → again PARKED's FIRST row.
+#[test]
+fn right_goes_to_the_next_box_over() {
+    let v = built_of(lone(), ("@0", "main"), "all", "spaces");
+    let f = lay(&v, 160, 45);
+    let xs: Vec<(&str, u16)> = f.regions.iter().map(|r| (r.title.as_str(), r.x)).collect();
+    assert_eq!(xs.len(), 3, "{xs:?}");
+    assert!(xs[0].0 == "NEEDS YOU" && xs[1].0 == "1 main" && xs[2].0 == "PARKED" && xs[0].1 < xs[1].1 && xs[1].1 < xs[2].1, "{xs:?}");
+    let parked = f.hits.iter().position(|h| h.region == 2).expect("parked rows");
+    let first_parked = f.hits[parked].clone();
+    assert!(f.hits.iter().filter(|h| h.region == 2).all(|h| h.y >= first_parked.y));
+    let (shown, now) = on_screen(&f);
+    let mut nav = Nav::default();
+    nav.settle(&f, v.cur_win.as_deref());
+    let mut fx = Fx::default();
+    assert!(!nav.act(Key::Char(crate::review::view::RIGHT), &shown, now, &mut fx));
+    assert_eq!(nav.sel.as_deref(), Some("@1"));
+    assert!(!nav.act(Key::Char(crate::review::view::RIGHT), &shown, now, &mut fx));
+    assert_eq!(nav.sel.as_deref(), Some(first_parked.key.as_str()));
+    // And back: ← lands on main's card, then the NEEDS YOU row.
+    assert!(!nav.act(Key::Char(crate::review::view::LEFT), &shown, now, &mut fx));
+    assert_eq!(nav.sel.as_deref(), Some("@1"));
+    assert!(!nav.act(Key::Char(crate::review::view::LEFT), &shown, now, &mut fx));
+    assert_eq!(nav.sel.as_deref(), Some("needs:@1"));
+    assert!(fx.went.is_empty());
 }
 
 /// The frames, for a person to look at (writes the review file).

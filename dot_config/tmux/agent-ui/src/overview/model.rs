@@ -1,8 +1,8 @@
-//! The overview's right-hand side as data: every space a REGION, the desk
-//! tabs one of their own, the parked tabs one more, each holding what it
-//! draws ([`Region`]). Built from THE bands ([`crate::bands::bands`], the
+//! The overview as data: NEEDS YOU first (when anyone needs him), then
+//! every space a REGION, the desk tabs one of their own, the parked tabs one
+//! more, each holding what it draws ([`Region`]). Built from THE bands ([`crate::bands::bands`], the
 //! by-space view over every space), so membership and order are the
-//! sidebar's: a pin goes back to its space's region (the right side is by
+//! sidebar's: a pin goes back to its space's region (the overview is by
 //! space, not by band), a desk tab to DESK, a child under its root's card
 //! ([`crate::view::Agent::nested`]).
 //!
@@ -13,11 +13,15 @@
 
 use crate::bands::{self, Band, BandOpts, View};
 use crate::model::Cat;
-use crate::view::{Agent, Parked, Scope, Space, ViewModel, DESK_SPACE};
+use crate::view::{Agent, Need, Parked, Scope, Space, ViewModel, DESK_SPACE};
 
 /// What a region is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// NEEDS YOU: the sidebar's NEEDS YOU band (`view.needs`, its order:
+    /// failed, then asking, then done unseen), a line each; every one of
+    /// them is also in its own region, so this one accounts for nobody.
+    Needs,
     /// One space (its ⌘N, name and colour on the header).
     Space,
     /// DESK: the desk tabs ([`Agent::is_desk`]), both views' DESK band plus
@@ -27,7 +31,7 @@ pub enum Kind {
     Parked,
 }
 
-/// One region of the right-hand side.
+/// One region of the overview.
 #[derive(Debug, Clone)]
 pub struct Region<'a> {
     pub kind: Kind,
@@ -49,13 +53,15 @@ pub struct Region<'a> {
     pub home: Option<&'a Agent>,
     /// PARKED's rows.
     pub parked: Vec<&'a Parked>,
+    /// NEEDS YOU's rows.
+    pub needs: Vec<&'a Need>,
     /// Folded as dormant in the sidebar ([`bands::dormant`]).
     pub dormant: bool,
 }
 
 impl<'a> Region<'a> {
     fn new(kind: Kind, space: Option<&'a Space>) -> Region<'a> {
-        Region { kind, space, cards: Vec::new(), idle: Vec::new(), pinned: Vec::new(), shells: Vec::new(), home: None, parked: Vec::new(), dormant: false }
+        Region { kind, space, cards: Vec::new(), idle: Vec::new(), pinned: Vec::new(), shells: Vec::new(), home: None, parked: Vec::new(), needs: Vec::new(), dormant: false }
     }
 
     /// Its title: `1 main`, `DESK`, `PARKED`.
@@ -68,21 +74,23 @@ impl<'a> Region<'a> {
                     None => name,
                 }
             }
+            (Kind::Needs, _) => "NEEDS YOU".into(),
             (Kind::Desk, _) => "DESK".into(),
             (Kind::Parked, _) => "PARKED".into(),
             (Kind::Space, None) => "?".into(),
         }
     }
 
-    /// Every agent (and shell) this region places, cards' kids aside.
+    /// Every agent (and shell) this region places, cards' kids aside
+    /// (NEEDS YOU's are placed in their own regions: none).
     pub fn members(&self) -> impl Iterator<Item = &'a Agent> + '_ {
         self.cards.iter().chain(&self.idle).chain(&self.pinned).chain(&self.shells).copied().chain(self.parked.iter().map(|&p| &p.agent))
     }
 
-    /// The header's counts, in words: `2 working · 1 asks · 5 idle · 4
+    /// The header's counts, in words: `2 working · 1 asking · 5 idle · 4
     /// pinned · 3 shells` (nonzero only).
     pub fn counts(&self) -> Vec<(usize, &'static str, &'static str)> {
-        let all: Vec<&Agent> = self.cards.iter().chain(&self.idle).chain(&self.pinned).copied().collect();
+        let all: Vec<&Agent> = self.cards.iter().chain(&self.idle).chain(&self.pinned).copied().chain(self.needs.iter().map(|n| &n.agent)).collect();
         let n = |c: Cat| all.iter().filter(|a| a.cat == Some(c)).count();
         let mut v = vec![
             (n(Cat::Working), "working", "blue"),
@@ -95,6 +103,10 @@ impl<'a> Region<'a> {
             (self.shells.len(), "shells", "overlay2"),
             (self.parked.len(), "parked", "overlay2"),
         ];
+        if self.kind == Kind::Needs {
+            // (What they need him for, nothing else.)
+            v.retain(|(_, w, _)| matches!(*w, "asking" | "failed" | "done"));
+        }
         v.retain(|(k, _, _)| *k > 0);
         for (k, word, _) in v.iter_mut() {
             if *k == 1 && *word == "shells" {
@@ -111,7 +123,7 @@ pub fn is_task(a: &Agent) -> bool {
     matches!(a.cat, Some(c) if c != Cat::Idle) || bands::marked(a) || a.kids_running() > 0
 }
 
-/// The sidebar's view as the right-hand side lays it out: every space
+/// The sidebar's view as the overview lays it out: every space
 /// shown (all scope: no space scope, no quiet line), kids folded under
 /// their roots, pins and desk tabs split out, as the renderers prepare it
 /// ([`crate::sidebar::layout::layout`] does the same three splits).
@@ -123,9 +135,10 @@ pub fn prepare(view: &ViewModel) -> ViewModel {
     if v.desk.is_empty() && v.has_desk() { v.desk_split() } else { v }
 }
 
-/// The regions of a PREPARED view ([`prepare`]): the spaces in THE space
-/// order (each band of [`bands::bands`]' by-space view), DESK right after
-/// main's (first without one), PARKED last; empty DESK and PARKED left out.
+/// The regions of a PREPARED view ([`prepare`]): NEEDS YOU, then the spaces
+/// in THE space order (each band of [`bands::bands`]' by-space view), DESK
+/// right after main's (first without one), PARKED last; an empty NEEDS YOU,
+/// DESK or PARKED left out.
 pub fn regions<'a>(vm: &'a ViewModel, o: BandOpts) -> Vec<Region<'a>> {
     let bs = bands::bands(vm, View::Spaces, o);
     let mut out: Vec<Region<'a>> = Vec::new();
@@ -184,8 +197,8 @@ pub fn regions<'a>(vm: &'a ViewModel, o: BandOpts) -> Vec<Region<'a>> {
         if is_task(c.agent) { r.cards.push(c.agent) } else { r.pinned.push(c.agent) }
     }
     out.sort_by_key(|r| r.space.map(crate::view::space_order));
-    // DESK: every desk tab (the asking ones too: NEEDS YOU is their only
-    // sidebar place, and the right side has no NEEDS YOU).
+    // DESK: every desk tab (the asking ones too, as every space keeps its
+    // own: NEEDS YOU names them again).
     if !vm.desk.is_empty() {
         let mut d = Region::new(Kind::Desk, None);
         for a in &vm.desk {
@@ -199,10 +212,15 @@ pub fn regions<'a>(vm: &'a ViewModel, o: BandOpts) -> Vec<Region<'a>> {
         p.parked = parked.iter().collect();
         out.push(p);
     }
+    if !vm.needs.is_empty() {
+        let mut n = Region::new(Kind::Needs, None);
+        n.needs = vm.needs.iter().collect();
+        out.insert(0, n);
+    }
     out
 }
 
-/// Everything the right-hand side must account for in a PREPARED view,
+/// Everything the overview must account for in a PREPARED view,
 /// keyed as the frame's covers are ((session, window id)): every agent and
 /// shell of every space, every pin, every desk tab, every parked row, and
 /// the kids riding on any of them.

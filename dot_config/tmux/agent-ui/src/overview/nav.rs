@@ -20,7 +20,7 @@
 //! - `/`: reserved for the route line (a later part): nothing, not even a
 //!   beep.
 
-use super::render::{jumps, Frame, Hit};
+use super::render::{Frame, Hit, NEEDS_KEY};
 use crate::menu::keys::Key;
 use crate::menu::letters::Letter;
 use crate::review::view::{LEFT, RIGHT};
@@ -100,14 +100,16 @@ pub struct Nav {
 
 impl Nav {
     /// Keep the selection on something drawn: the same key if it still is,
-    /// else `here` (the client's own window), else the first asking card,
-    /// else the first hit.
+    /// else the first NEEDS YOU row (someone needs him: ⏎ at once goes
+    /// there), else `here` (the client's own window), else the first asking
+    /// card, else the first hit.
     pub fn settle(&mut self, f: &Frame, here: Option<&str>) {
         if self.sel.as_deref().is_some_and(|k| f.hit(k).is_some()) {
             return;
         }
+        let need = f.hits.iter().find(|h| h.key.starts_with(NEEDS_KEY));
         let ask = f.hits.iter().find(|h| h.asks);
-        self.sel = here.and_then(|w| f.hit(w)).or(ask).or(f.hits.first()).map(|h| h.key.clone());
+        self.sel = need.or_else(|| here.and_then(|w| f.hit(w))).or(ask).or(f.hits.first()).map(|h| h.key.clone());
     }
 
     fn cur<'f>(&self, f: &'f Frame) -> Option<&'f Hit> {
@@ -234,16 +236,13 @@ impl Nav {
         }
     }
 
-    /// A press at (x, y): a card, a kid row (or the left column's row) is ⏎
-    /// on it.
+    /// A press at (x, y): on a card, a kid row, any line with a hit, it is
+    /// ⏎ there.
     fn click(&mut self, x: u16, y: u16, f: &Frame, fx: &mut dyn Effects) -> bool {
-        if let Some(h) = f.hit_at(x, y) {
-            self.sel = Some(h.key.clone());
-        }
-        match f.target(x, y) {
-            Some(t) if jumps(&t) => self.enter_target(&t, fx),
-            _ => false,
-        }
+        let Some(h) = f.hit_at(x, y) else { return false };
+        self.sel = Some(h.key.clone());
+        let t = h.target.clone();
+        self.enter_target(&t, fx)
     }
 
     /// The nearest hit `d` of the selection.

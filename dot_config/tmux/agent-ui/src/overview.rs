@@ -1,14 +1,12 @@
 //! `agent-ui overview`: one full-screen view of everything running, in
-//! place of both the sidebar and the window he is on (⌥W ⇥).
+//! place of the window he is on (⌥W ⇥); his sidebar stays beside it.
 //!
-//! The screen ([`render`]): a header line; on the left, 40 columns of the
-//! sidebar itself (its own layout code over the same view, whichever
-//! `@sidebar_view` says: by space or the inbox, DESK and all); on the right,
-//! every space as a REGION of cards ([`model`]): a card per task agent
-//! (state, letter, title, % done and its bar, age, the activity line, its
-//! kids), the idle ones folded, the pins, the shells, the home; DESK and
-//! PARKED as regions of their own. Smaller than 100 x 30: the left column
-//! alone, full size.
+//! The screen ([`render`]): a header line, then REGIONS over the full width
+//! ([`model`]): NEEDS YOU first when anyone needs him, then every space as a
+//! box of cards (a card per task agent: state, letter, title, % done and
+//! its bar, age, the activity line, its kids), the idle ones folded, the
+//! pins, the shells, the home; DESK and PARKED as regions of their own. A
+//! small window gets one column of boxes, down the ladder.
 //!
 //! Opening: a full-screen popup, `display-popup -E -B -w 100% -h 100%`
 //! running this. Inside ([`nav`]): arrows move, a letter selects its agent
@@ -102,15 +100,15 @@ pub fn run(tmux: Tmux, args: &[String]) -> ExitCode {
     }
 }
 
-/// The frame's options: the left column's (`left`) at spinner frame `spin`
-/// and clock `now` (as the sidebar's `App::paint` passes them), the header's
-/// clock and message.
-fn opts(left: &crate::sidebar::layout::Opts, spin: usize, now: f64, msg: Option<String>) -> render::Opts {
+/// The frame's options: what the feed read from tmux (`base`) at spinner
+/// frame `spin` and clock `now`, the header's clock and message.
+fn opts(base: &render::Opts, spin: usize, now: f64, msg: Option<String>) -> render::Opts {
     render::Opts {
-        left: crate::sidebar::layout::Opts { spin, now: Some(now), ..left.clone() },
+        spin,
+        now: Some(now),
         clock: text::clock_hm(now as i64),
         msg,
-        ..render::Opts::default()
+        ..base.clone()
     }
 }
 
@@ -120,12 +118,12 @@ fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
     let mut feed = feed::Feed::bare(tmux, a.client.clone(), crate::insight::Insights::off());
     feed.core.git.branch_wait = Duration::from_millis(500);
     feed.core.snapshot = feed.core.tmux.snapshot();
-    let (mut view, left) = feed.build();
+    let (mut view, base) = feed.build();
     crate::sidebar::activity::Activity::home().apply(&mut view);
     if !crate::insight::disabled() {
         crate::insight::fill(&mut view, &crate::insight::Engine::home().update(&feed.core.snapshot, text::now()));
     }
-    let f = render::layout(&view, w, h, &opts(&left, 0, text::now(), None));
+    let f = render::layout(&view, w, h, &opts(&base, 0, text::now(), None));
     let mut nav = nav::Nav::default();
     nav.settle(&f, view.cur_win.as_deref());
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
@@ -198,7 +196,8 @@ type Term = ratatui::Terminal<ratatui::backend::CrosstermBackend<BufWriter<io::S
 /// resolves against those, never against `frame` before it is painted).
 struct Screen {
     view: ViewModel,
-    left: crate::sidebar::layout::Opts,
+    /// What the feed read from tmux besides the view.
+    base: render::Opts,
     here: Option<String>,
     nav: nav::Nav,
     spin: usize,
@@ -208,14 +207,14 @@ struct Screen {
 }
 
 impl Screen {
-    fn new(view: ViewModel, left: crate::sidebar::layout::Opts) -> Screen {
+    fn new(view: ViewModel, base: render::Opts) -> Screen {
         let here = view.cur_win.clone();
-        Screen { view, left, here, nav: nav::Nav::default(), spin: 0, frame: render::Frame::default(), shown: nav::Shown::default(), last: None }
+        Screen { view, base, here, nav: nav::Nav::default(), spin: 0, frame: render::Frame::default(), shown: nav::Shown::default(), last: None }
     }
 
     /// Lay out the next frame at `w` x `h`.
     fn lay_at(&mut self, w: u16, h: u16) {
-        self.frame = render::layout(&self.view, w, h, &opts(&self.left, self.spin, text::now(), self.nav.msg.clone()));
+        self.frame = render::layout(&self.view, w, h, &opts(&self.base, self.spin, text::now(), self.nav.msg.clone()));
         self.nav.settle(&self.frame, self.here.as_deref());
     }
 
@@ -257,13 +256,13 @@ impl Screen {
 fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     let t0 = Instant::now();
     let mut feed = feed::Feed::new(tmux.clone(), Some(client.clone()));
-    let (view, left) = match feed.load() {
+    let (view, base) = match feed.load() {
         Some(v) => v,
         None => feed.build(),
     };
     feed.core.git.branch_wait = crate::git::BRANCH_WAIT;
     let mut live = Live { actions: Actions::new(tmux), client, snap: feed.core.snapshot.clone() };
-    let mut s = Screen::new(view, left);
+    let mut s = Screen::new(view, base);
 
     let sig = term::Signals::install()?;
     let notices = Notices::register(&notice::names());
@@ -325,9 +324,9 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         }
         let now = Instant::now();
         if now >= next || due.is_some_and(|d| now >= d) {
-            if let Some((view, left)) = feed.load() {
+            if let Some((view, base)) = feed.load() {
                 s.view = view;
-                s.left = left;
+                s.base = base;
             }
             due = None;
             next = Instant::now() + FALLBACK;

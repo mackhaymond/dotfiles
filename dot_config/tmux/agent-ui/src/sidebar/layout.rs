@@ -2620,7 +2620,7 @@ fn back_age(a: &Agent, cx: Cx) -> String {
 
 /// A state's glyph and word by its category alone (a NEEDS YOU card's: an
 /// asking agent with a workflow flag is in flight, but it still asks).
-pub(crate) fn cat_word(a: &Agent, c: Cat) -> Word {
+fn cat_word(a: &Agent, c: Cat) -> Word {
     match c {
         Cat::Failed => Word { glyph: "✕", word: "error", hue: "red" },
         Cat::NeedsInput => Word { glyph: "◉", word: if a.detail_kind == "perm" { "perm" } else { "asks" }, hue: "yellow" },

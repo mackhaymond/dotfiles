@@ -1,16 +1,22 @@
 //! The overview's pure half: a view and a size in, the whole screen out
-//! ([`Frame`]): the header, the LEFT COLUMN (the sidebar's own frame,
-//! [`crate::sidebar::layout::layout`] at [`LEFT_W`] columns: whichever view
-//! `@sidebar_view` says, the same code, so it cannot drift), and the
-//! regions ([`super::model`]) packed into the columns on its right. No I/O.
+//! ([`Frame`]): the header, then the regions ([`super::model`]) packed into
+//! columns over the full width. No sidebar column: his sidebar is beside
+//! the popup already. No I/O.
 //!
-//! ## The right-hand side
+//! ## The regions
 //!
-//! The regions go into equal COLUMNS (as many of at least [`MIN_COL`]
-//! cells as fit), in order, each where its bottom edge ends highest
-//! (masonry; ties: the narrower, then the leftmost); a region may span up
-//! to half the columns when that ends it higher (more work, more room). The
-//! layout never reshuffles by state: the order is the bands'.
+//! NEEDS YOU comes first (only when someone needs him): a yellow box, one
+//! row each in the sidebar's order (failed, asking, done unseen), with the
+//! question under it while there is room; nothing else on screen is
+//! yellow-edged, so an asking agent is the first thing he sees. Then every
+//! space, DESK, PARKED.
+//!
+//! The regions go into equal COLUMNS (as many of at least [`MIN_COL`] cells
+//! as fit, none wider than [`MAX_COL`]: a wide screen gets more columns,
+//! never wider boxes), in order, each where its bottom edge ends highest
+//! (masonry; ties: the leftmost); a region spans more columns only when one
+//! column cannot hold it. The layout never reshuffles by state: the order
+//! is the bands'.
 //!
 //! A region is a box: `┌─ 1 main ──── 2 working · 5 idle─┐`, then its TASK
 //! CARDS, its idle pins (`PINNED · idle`, a line each), its idle agents
@@ -26,15 +32,15 @@
 //! their kids' rows; then the kids fold into a `↳N` chip; then every card
 //! is one line; then CUT: a region that does not fit whole takes the rows
 //! left in the shortest column and counts the rest on a `… N more` line,
-//! and a region with no room at all is counted on the side's last line
+//! and a region with no room at all is counted on the screen's last line
 //! (`… N more in K regions`). Every agent and shell is on screen exactly
-//! once or counted ([`Frame::covers`]).
+//! once (NEEDS YOU aside: it names them again) or counted
+//! ([`Frame::covers`]).
 //!
 //! ## Sizes
 //!
-//! At [`MIN_W`] x [`MIN_H`] and up: the header (2 rows), the left column
-//! ([`LEFT_W`]), a divider, the regions. Smaller: the sidebar's frame alone,
-//! full size ([`Frame::narrow`]).
+//! The same layout at every size: a small window is one column of boxes,
+//! down the ladder. Below [`TINY_W`] columns, the header alone.
 
 use super::model::{self, Kind, Region};
 use crate::bands::BandOpts;
@@ -43,30 +49,29 @@ use crate::model::Cat;
 use crate::sidebar::layout::{self as sl, bold, clip_segs, fit, on, seg, width, Hue, Ink, Says, Seg, Target};
 use crate::sidebar::status::tmux_colour;
 use crate::text::wez::{clip, dwidth};
-use crate::view::{Agent, Parked, ViewModel};
+use crate::view::{Agent, Need, Parked, ViewModel};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-/// The left column's width: the sidebar's frame, as a Full sidebar draws it.
-pub const LEFT_W: u16 = 40;
-/// Below this width (or [`MIN_H`] rows) the overview is the left column
-/// alone, full size.
-pub const MIN_W: u16 = 100;
-pub const MIN_H: u16 = 30;
+/// A NEEDS YOU row's [`Hit::key`]: this, then the window it goes to.
+pub const NEEDS_KEY: &str = "needs:";
 /// The header's rows (the title line and its rule).
 pub const TOP: u16 = 2;
-/// Where the regions start: the left column, the divider, a blank cell.
-pub const RIGHT_X: u16 = LEFT_W + 2;
 /// The narrowest column of regions.
 pub const MIN_COL: usize = 44;
+/// The widest: past this a box only gets emptier, so the width goes to
+/// more columns instead.
+pub const MAX_COL: usize = 64;
+/// Below this width, no regions (a box needs its edges and a few cells).
+pub const TINY_W: u16 = 16;
 /// Cells between two columns.
 const GAP: usize = 2;
-/// A region's and a card's border ink; the selection's ground.
+/// A region's and a card's border ink; NEEDS YOU's; the selection's ground.
 const EDGE: Hue = "surface2";
+const NEEDS_EDGE: Hue = "yellow";
 const SEL_BG: Hue = "sel";
 
-/// The rung of the ladder the right-hand side settled on (module doc).
+/// The rung of the ladder the regions settled on (module doc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
     Full,
@@ -77,8 +82,8 @@ pub enum Step {
 
 pub const STEPS: [Step; 4] = [Step::Full, Step::NoKids, Step::OneLine, Step::Cut];
 
-/// Something on the right a press or the selection lands on: an agent's
-/// card or line, a fold line's name, a shell, a space's home.
+/// Something a press or the selection lands on: an agent's card or line, a
+/// NEEDS YOU row, a fold line's name, a shell, a space's home, a parked row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub x: u16,
@@ -89,7 +94,7 @@ pub struct Hit {
     /// [`Target::Shell`] a shell, [`Target::Session`] a home.
     pub target: Target,
     /// Its identity across frames: the window id (`home:<space>` for a
-    /// home), what the selection holds.
+    /// home, `needs:<window>` for a NEEDS YOU row), what the selection holds.
     pub key: String,
     /// The window's letter: pressing it selects this.
     pub letter: Option<Letter>,
@@ -113,7 +118,7 @@ impl Hit {
     }
 }
 
-/// One run of text at a place on screen (the header and the right side).
+/// One run of text at a place on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub x: u16,
@@ -121,33 +126,39 @@ pub struct Line {
     pub segs: Vec<Seg>,
 }
 
+/// One region as laid out (tests, the frames for review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub title: String,
+    /// Columns spanned.
+    pub span: usize,
+    /// Folded as dormant.
+    pub dormant: bool,
+    /// Its box's top-left cell and width.
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+}
+
 /// One whole screen.
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
     pub width: u16,
     pub height: u16,
-    /// The sidebar's frame: the left column, or the whole screen when
-    /// [`Frame::narrow`].
-    pub left: sl::Frame,
-    /// Its top-left cell.
-    pub left_at: (u16, u16),
-    /// Too small for the regions: the sidebar's frame alone.
-    pub narrow: bool,
-    /// The header and the right side, every cell they draw.
+    /// The header and the regions, every cell they draw.
     pub lines: Vec<Line>,
     pub hits: Vec<Hit>,
-    /// The right side's accounting: one entry per agent or shell each line
-    /// stands for (drawn, folded or counted), keyed (session, window id).
+    /// The accounting: one entry per agent or shell each line stands for
+    /// (drawn, folded or counted), keyed (session, window id).
     pub covers: Vec<(String, String)>,
     pub step: Option<Step>,
-    /// A spinner is on screen (left or right): redraw on the spinner's clock.
+    /// A spinner is on screen: redraw on the spinner's clock.
     pub spin: bool,
     /// The regions, as many as were laid out, by title (tests, the header).
     pub titles: Vec<String>,
-    /// Each laid-out region's (title, columns spanned, folded as dormant).
-    pub regions: Vec<(String, usize, bool)>,
-    /// The dormancy and stale thresholds the right side went by (seconds):
-    /// the left column's own (`Bar::fold_after`, `Bar::stale_after`).
+    /// Each laid-out region's place.
+    pub regions: Vec<Placement>,
+    /// The dormancy and stale thresholds the regions went by (seconds).
     pub fold_after: i64,
     pub stale_after: i64,
     /// Every lettered agent and shell of the VIEW, drawn or not, and where
@@ -156,14 +167,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// What a press at (x, y) acts on: the left column's own target (the
-    /// sidebar's), else the right side's hit.
+    /// What a press at (x, y) acts on: the hit there.
     pub fn target(&self, x: u16, y: u16) -> Option<Target> {
-        let (lx, ly) = self.left_at;
-        let lw = if self.narrow { self.width } else { LEFT_W };
-        if x >= lx && x < lx + lw && y >= ly {
-            return self.left.target(x - lx, y - ly).cloned();
-        }
         self.hit_at(x, y).map(|h| h.target.clone())
     }
 
@@ -186,11 +191,13 @@ impl Frame {
 /// What the frame needs besides the view.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
-    /// The left column's options (the sidebar's [`sl::Opts`]: its bar, the
-    /// pause, the spinner frame, the clock, the open families).
-    pub left: sl::Opts,
+    /// The clock the ages are measured from (None: the view's).
+    pub now: Option<f64>,
+    /// The spinner's frame.
+    pub spin: usize,
     /// The dormancy and stale thresholds (`@space_fold_hours`,
-    /// `@agent_stale_after`); None: the defaults.
+    /// `@agent_stale_after`, as the sidebar's status block read them); None:
+    /// the defaults.
     pub fold_after: Option<i64>,
     pub stale_after: Option<i64>,
     /// The local clock's `HH:MM` for the header ("" leaves it out).
@@ -202,66 +209,40 @@ pub struct Opts {
 /// The whole screen.
 pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
     let mut f = Frame { width, height, ..Frame::default() };
-    let left_opts = sl::Opts { mode: crate::sidebar::mode::Mode::Full, ..opts.left.clone() };
     f.letters = letters(view);
-    if width < MIN_W || height < MIN_H {
-        f.narrow = true;
-        f.left = quiet(sl::layout(view, width, height, &left_opts));
-        f.spin = f.left.spin;
-        f.hits = left_hits(view, &f.left);
-        return f;
-    }
-    f.left = quiet(sl::layout(view, LEFT_W, height - TOP, &left_opts));
-    f.left_at = (0, TOP);
-    let now = opts.left.now.unwrap_or(view.now);
-    let cx = Cx { now, spin: opts.left.spin };
+    let now = opts.now.unwrap_or(view.now);
+    let cx = Cx { now, spin: opts.spin };
     let prepared = model::prepare(view);
     let bo = BandOpts {
         now,
-        // (The left column's own thresholds, so both halves agree.)
-        fold_after: opts.fold_after.or(opts.left.bar.fold_after).unwrap_or(crate::view::FOLD_AFTER_DEFAULT),
-        stale_after: opts.stale_after.or(opts.left.bar.stale_after).unwrap_or(crate::view::STALE_AFTER_DEFAULT),
+        fold_after: opts.fold_after.unwrap_or(crate::view::FOLD_AFTER_DEFAULT),
+        stale_after: opts.stale_after.unwrap_or(crate::view::STALE_AFTER_DEFAULT),
         shells: prepared.shells,
     };
     (f.fold_after, f.stale_after) = (bo.fold_after, bo.stale_after);
     let regions = model::regions(&prepared, bo);
-    f.lines.extend(header(view, &prepared, &regions, usize::from(width), opts));
-    let rw = usize::from(width - RIGHT_X);
-    let rh = usize::from(height - TOP);
-    let side = right(&regions, rw, rh, cx);
-    for (x, y, l) in side.lines {
-        f.lines.push(Line { x: RIGHT_X + x as u16, y: TOP + y as u16, segs: l });
+    f.lines.extend(header(view, &prepared, &regions, usize::from(width), opts).into_iter().filter(|l| l.y < height));
+    if width < TINY_W || height <= TOP {
+        return f;
     }
-    f.hits = side.hits.into_iter().map(|h| Hit { x: h.x + RIGHT_X, y: h.y + TOP, ..h }).collect();
+    let side = right(&regions, usize::from(width), usize::from(height - TOP), cx);
+    for (x, y, l) in side.lines {
+        f.lines.push(Line { x: x as u16, y: TOP + y as u16, segs: l });
+    }
+    f.hits = side.hits.into_iter().map(|h| Hit { y: h.y + TOP, ..h }).collect();
     f.covers = side.covers;
     f.step = Some(side.step);
-    f.spin = f.left.spin || side.spin;
+    f.spin = side.spin;
     f.titles = side.titles;
-    f.regions = side.regions;
+    f.regions = side.regions.into_iter().map(|p| Placement { y: p.y + TOP, ..p }).collect();
     f
 }
 
-/// The clock and the spinner frame the right side is drawn with.
+/// The clock and the spinner frame the regions are drawn with.
 #[derive(Debug, Clone, Copy)]
 struct Cx {
     now: f64,
     spin: usize,
-}
-
-/// The sidebar frame with only the targets the overview acts on: a jump
-/// (an agent, a shell, a space, a pending space, a held row). Its chips
-/// that act in place (answer, diff, kids, fold, toast, the dock's buttons)
-/// get no hit here, so nothing looks clickable that does nothing.
-fn quiet(mut f: sl::Frame) -> sl::Frame {
-    for r in &mut f.rows {
-        r.targets.retain(|(_, _, t)| jumps(t));
-    }
-    f
-}
-
-/// A target the overview acts on: it goes somewhere.
-pub fn jumps(t: &Target) -> bool {
-    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Held { .. })
 }
 
 /// Every lettered agent (kids too) and shell of `view`, and where its
@@ -282,46 +263,6 @@ fn letters(view: &ViewModel) -> Vec<(Letter, Target)> {
             if !out.iter().any(|(k, _)| *k == l) {
                 out.push((l, Target::Shell { win: s.window_id.clone(), session: s.session.clone() }));
             }
-        }
-    }
-    out
-}
-
-/// Too small for the regions: the sidebar frame's own rows are what moves
-/// and letters select (each window once, its first row).
-fn left_hits(view: &ViewModel, left: &sl::Frame) -> Vec<Hit> {
-    let prepared = model::prepare(view);
-    let all: Vec<&Agent> = prepared
-        .agents()
-        .chain(&prepared.pinned)
-        .chain(&prepared.desk)
-        .chain(prepared.spaces.iter().flat_map(|s| s.plain.iter()))
-        .flat_map(|a| std::iter::once(a).chain(&a.nested))
-        .collect();
-    let mut out: Vec<Hit> = Vec::new();
-    for (y, row) in left.rows.iter().enumerate() {
-        for (x0, x1, t) in &row.targets {
-            let key = match t {
-                Target::Go { win, .. } | Target::Shell { win, .. } => win.clone(),
-                Target::Session(s) => format!("home:{s}"),
-                _ => continue,
-            };
-            if out.iter().any(|h| h.key == key) {
-                continue;
-            }
-            let a = all.iter().find(|a| a.window_id == key);
-            out.push(Hit {
-                x: *x0,
-                y: y as u16,
-                w: x1.saturating_sub(*x0).max(1),
-                h: 1,
-                target: t.clone(),
-                letter: a.and_then(|a| a.letter),
-                asks: a.is_some_and(|a| a.cat == Some(Cat::NeedsInput)),
-                key,
-                region: y,
-                nav_h: 1,
-            });
         }
     }
     out
@@ -357,7 +298,7 @@ fn header(view: &ViewModel, prepared: &ViewModel, regions: &[Region], w: usize, 
         prepared.agents().chain(&prepared.pinned).chain(&prepared.desk).chain(prepared.spaces.iter().flat_map(|s| s.plain.iter())).find(|a| a.window_id == w)
     });
     // The mock's `13:24 · ⌥W ⇥ / esc → back to main:7 t`.
-    let back = |clock: bool| {
+    let back = |clock: bool, place: bool| {
         let mut right = Vec::new();
         // A jump that failed says why, in place of the way back, until the
         // next key.
@@ -378,7 +319,7 @@ fn header(view: &ViewModel, prepared: &ViewModel, regions: &[Region], w: usize, 
         right.push(seg(" / ", "overlay2"));
         right.push(bold("esc", "blue"));
         right.push(seg(" → back", "overlay2"));
-        if let Some(a) = here {
+        if let Some(a) = here.filter(|_| place) {
             right.push(seg(format!(" to {}", a.place()), "overlay2"));
             if let Some(l) = a.letter {
                 right.push(bold(format!(" {}", letter_text(l)), "lavender"));
@@ -399,9 +340,14 @@ fn header(view: &ViewModel, prepared: &ViewModel, regions: &[Region], w: usize, 
         }
         left
     };
-    let mut forms = vec![(line(true, facts.len()), back(true)), (line(false, facts.len()), back(true)), (line(false, facts.len()), back(false))];
+    let mut forms = vec![(line(true, facts.len()), back(true, true)), (line(false, facts.len()), back(true, true)), (line(false, facts.len()), back(false, true))];
     for n in (0..facts.len()).rev() {
-        forms.push((line(false, n), back(false)));
+        forms.push((line(false, n), back(false, true)));
+    }
+    // A small window: the way back without where to, then just the keys.
+    forms.push((line(false, 0), back(false, false)));
+    if opts.msg.as_deref().is_none_or(str::is_empty) {
+        forms.push((vec![bold(" OVERVIEW", "text")], vec![bold("⏎", "blue"), seg(" go · ", "overlay2"), bold("esc", "blue"), seg(" back ", "overlay2")]));
     }
     let n = forms.len();
     let (left, right) = forms.into_iter().enumerate().find(|(i, (l, r))| *i + 1 == n || width(l) + width(r) < w).map(|(_, f)| f).unwrap_or_default();
@@ -549,7 +495,11 @@ fn card_right(a: &Agent, cx: Cx, room: usize, keep: usize, one_line: bool) -> Ve
         let p = pct_segs(a, cx, false);
         forms.push([p, vec![seg(format!(" {ag}"), "overlay2")]].concat());
     } else if !word.is_empty() {
-        forms.push(vec![bold(word, hue), seg(format!(" · {ag}"), "overlay2")]);
+        let mut f = vec![bold(word, hue)];
+        if !ag.is_empty() {
+            f.push(seg(format!(" · {ag}"), "overlay2"));
+        }
+        forms.push(f);
     }
     forms.push(vec![seg(ag.clone(), "overlay2")]);
     forms.push(Vec::new());
@@ -765,6 +715,40 @@ fn home_line(r: &Region, w: usize) -> Option<PLine> {
     Some(PLine { segs, hits: vec![hit], ..PLine::default() })
 }
 
+/// A NEEDS YOU row: glyph, letter, title; where it is, the state word and
+/// age; with `say`, the question (or the failure, or what it did) on the
+/// row below. ⏎ or a press goes to the window the prompt is in
+/// ([`Need::target`]).
+fn need_lines(n: &Need, w: usize, cx: Cx, say: bool) -> Vec<PLine> {
+    let a = &n.agent;
+    let t = n.target();
+    let ink = Ink::Pal("peach");
+    let (g, word, hue) = look(a, cx);
+    let mut left = Vec::new();
+    if !g.is_empty() {
+        left.push(bold(format!("{g} "), hue));
+    }
+    left.extend(letter_seg(t, ink));
+    left.push(bold(a.title.clone(), "text"));
+    let mut right = vec![seg(format!(" {}", t.place()), "overlay2")];
+    if !word.is_empty() {
+        right.push(seg(" · ", "overlay"));
+        right.push(bold(word, hue));
+    }
+    let ag = age(a, cx);
+    if !ag.is_empty() {
+        right.push(seg(format!(" · {ag}"), "overlay2"));
+    }
+    let right = if width(&right) + width(&left).min(16) <= w { right } else { vec![seg(format!(" {ag}"), "overlay2")] };
+    let hit = RHit { x: 0, w, h: 1, target: go(t), key: format!("{NEEDS_KEY}{}", t.window_id), letter: t.letter, asks: a.cat == Some(Cat::NeedsInput), nav_h: 1 };
+    let mut out = vec![PLine { segs: fit(w, left, right, None), hits: vec![hit], covers: Vec::new(), anim: false }];
+    if say && !n.reason.is_empty() {
+        let lead = format!("  {}: ", n.reason_word);
+        out.push(PLine::of(fit(w, vec![seg(lead, hue), seg(n.reason.clone(), "text")], vec![], None)));
+    }
+    out
+}
+
 // ---------------------------------------------------------------- regions
 
 /// A region's blocks at `step`, `w` wide: each block's lines (a block is
@@ -772,6 +756,9 @@ fn home_line(r: &Region, w: usize) -> Option<PLine> {
 fn blocks(r: &Region, step: Step, w: usize, cx: Cx) -> Vec<Vec<PLine>> {
     let ink = space_ink(r.space);
     let mut out: Vec<Vec<PLine>> = Vec::new();
+    for n in &r.needs {
+        out.push(need_lines(n, w, cx, matches!(step, Step::Full | Step::NoKids)));
+    }
     for a in &r.cards {
         let ink = if r.kind == Kind::Desk { Ink::Pal("peach") } else { ink };
         out.push(match step {
@@ -803,9 +790,11 @@ fn blocks(r: &Region, step: Step, w: usize, cx: Cx) -> Vec<Vec<PLine>> {
 /// A region's box `w` wide holding `cols` lines side by side (sub-columns
 /// of `sub` cells, 2 apart), `rows` tall inside.
 fn region_box(r: &Region, w: usize, cols: Vec<Vec<PLine>>, sub: usize) -> Vec<PLine> {
-    let edge = |t: &str| seg(t, EDGE);
+    let edge_ink = if r.kind == Kind::Needs { NEEDS_EDGE } else { EDGE };
+    let edge = |t: &str| seg(t, edge_ink);
     let ink = space_ink(r.space);
     let title_ink = match r.kind {
+        Kind::Needs => Ink::Pal(NEEDS_EDGE),
         Kind::Space if r.dormant => Ink::Pal("overlay2"),
         Kind::Space => ink,
         Kind::Desk => Ink::Pal("peach"),
@@ -821,7 +810,13 @@ fn region_box(r: &Region, w: usize, cols: Vec<Vec<PLine>>, sub: usize) -> Vec<PL
         left.push(on(format!(" {n} "), crate::sidebar::status::ink_on(ink), ink));
         left.push(seg(" ", "text"));
     }
-    left.push(bold(name, title_ink));
+    if r.kind == Kind::Needs {
+        // The loudest thing on screen: the title on yellow.
+        let y = Ink::Pal(NEEDS_EDGE);
+        left.push(on(format!(" {name} "), crate::sidebar::status::ink_on(y), y));
+    } else {
+        left.push(bold(name, title_ink));
+    }
     left.push(seg(" ", "text"));
     let mut right: Vec<Seg> = Vec::new();
     for (i, (n, word, hue)) in r.counts().into_iter().enumerate() {
@@ -839,7 +834,7 @@ fn region_box(r: &Region, w: usize, cols: Vec<Vec<PLine>>, sub: usize) -> Vec<PL
         r2.push(seg(" ", "text"));
         r2.extend(right);
     }
-    top.extend(fit(room, left, r2, Some(('─', EDGE))));
+    top.extend(fit(room, left, r2, Some(('─', edge_ink))));
     top.push(edge("─┐"));
     let rows = cols.iter().map(Vec::len).max().unwrap_or(0);
     let inner = w - 4;
@@ -914,9 +909,9 @@ fn panel(r: &Region, step: Step, w: usize, s: usize, cx: Cx) -> Vec<PLine> {
     region_box(r, w, cols, sub)
 }
 
-/// The right side, laid out.
+/// The regions, laid out.
 struct Side {
-    regions: Vec<(String, usize, bool)>,
+    regions: Vec<Placement>,
     lines: Vec<(usize, usize, Vec<Seg>)>,
     hits: Vec<Hit>,
     covers: Vec<(String, String)>,
@@ -938,7 +933,7 @@ struct Placed {
 /// else cut (module doc).
 fn right(regions: &[Region], rw: usize, rh: usize, cx: Cx) -> Side {
     let ncols = ((rw + GAP) / (MIN_COL + GAP)).max(1);
-    let colw = (rw.saturating_sub(GAP * (ncols - 1)) / ncols).max(1);
+    let colw = (rw.saturating_sub(GAP * (ncols - 1)) / ncols).clamp(1, MAX_COL);
     let cap = if regions.len() > 1 { ncols.div_ceil(2) } else { ncols };
     let mut placed = None;
     let mut step = Step::Cut;
@@ -953,7 +948,9 @@ fn right(regions: &[Region], rw: usize, rh: usize, cx: Cx) -> Side {
     let mut side = Side { regions: Vec::new(), lines: Vec::new(), hits: Vec::new(), covers: Vec::new(), step, spin: false, titles: Vec::new() };
     for p in &placed {
         side.titles.push(regions[p.region].title());
-        side.regions.push((regions[p.region].title(), p.span, regions[p.region].dormant));
+        let r = &regions[p.region];
+        let w = p.lines.first().map_or(0, |l| width(&l.segs));
+        side.regions.push(Placement { title: r.title(), span: p.span, dormant: r.dormant, x: p.x as u16, y: p.y as u16, w: w as u16 });
         for (dy, l) in p.lines.iter().enumerate() {
             let y = p.y + dy;
             if y >= rh {
@@ -979,7 +976,7 @@ fn right(regions: &[Region], rw: usize, rh: usize, cx: Cx) -> Side {
         }
     }
     if !dropped.is_empty() && rh > 0 {
-        // The side's last line counts every region with no room at all.
+        // The last line counts every region with no room at all.
         let mut who: Vec<(String, String)> = Vec::new();
         let mut names = Vec::new();
         for &i in &dropped {
@@ -1038,8 +1035,9 @@ fn pack(regions: &[Region], step: Step, ncols: usize, colw: usize, cap: usize, r
 }
 
 /// The last rung: one-line cards; a region that does not fit whole takes
-/// the rows left in the shortest column, its rest counted on a `… N more`
-/// line; one with no room is dropped (the caller counts it on the side's
+/// the rows left in the shortest column (NEEDS YOU at most half the
+/// height), its rest counted on a `… N more` line; one with no room is
+/// dropped (the caller counts it on the side's
 /// last line, which it keeps free).
 fn cut(regions: &[Region], ncols: usize, colw: usize, cap: usize, rh: usize, cx: Cx) -> (Vec<Placed>, Vec<usize>) {
     let attempt = |rh: usize| {
@@ -1057,7 +1055,12 @@ fn cut(regions: &[Region], ncols: usize, colw: usize, cap: usize, rh: usize, cx:
             }
             // The shortest column's rows left, if a box fits there at all.
             let (c, y) = col_h.iter().copied().enumerate().min_by_key(|&(c, y)| (y, c)).unwrap_or((0, 0));
-            let room = rh.saturating_sub(y);
+            let mut room = rh.saturating_sub(y);
+            // NEEDS YOU cut takes at most half the height: the spaces under
+            // it still show.
+            if r.kind == Kind::Needs {
+                room = room.min((rh / 2).max(6));
+            }
             if room < 4 {
                 dropped.push(i);
                 continue;
@@ -1087,7 +1090,9 @@ fn truncated(r: &Region, w: usize, room: usize, cx: Cx) -> Vec<PLine> {
     let keep = room.saturating_sub(3);
     let mut kept: Vec<PLine> = lines[..keep.min(lines.len())].to_vec();
     let rest: Vec<(String, String)> = lines[kept.len()..].iter().flat_map(|l| l.covers.iter().cloned()).collect();
-    let more = PLine { segs: fit(inner, vec![seg(format!("… {} more", rest.len()), sl::LABEL)], vec![], None), covers: rest, ..PLine::default() };
+    // (NEEDS YOU's rows account for nobody: count its rows.)
+    let n = if r.kind == Kind::Needs { lines[kept.len()..].iter().map(|l| l.hits.len()).sum() } else { rest.len() };
+    let more = PLine { segs: fit(inner, vec![seg(format!("… {n} more"), sl::LABEL)], vec![], None), covers: rest, ..PLine::default() };
     kept.push(more);
     region_box(r, w, vec![kept], inner)
 }
@@ -1100,30 +1105,6 @@ pub fn paint(f: &Frame, sel: Option<&str>, buf: &mut Buffer) {
     let area = buf.area;
     let canvas = Ink::Canvas.color();
     buf.set_style(area, Style::default().fg(crate::palette::color("text")).bg(canvas));
-    if f.narrow {
-        sl::paint(&f.left, buf);
-        lift(f, sel, buf);
-        return;
-    }
-    let (lx, ly) = f.left_at;
-    let lh = f.height.saturating_sub(ly);
-    // (Painted at the origin and copied: Buffer::merge overflows u16 on a
-    // big screen.)
-    let (cw, ch) = (LEFT_W.min(area.width.saturating_sub(lx)), lh.min(area.height.saturating_sub(ly)));
-    let mut left = Buffer::empty(Rect::new(0, 0, cw, ch));
-    sl::paint(&f.left, &mut left);
-    for y in 0..ch {
-        for x in 0..cw {
-            buf[(area.x + lx + x, area.y + ly + y)] = left[(x, y)].clone();
-        }
-    }
-    // The divider.
-    for y in ly..f.height.min(area.height) {
-        if LEFT_W < area.width {
-            let st = Style::default().fg(sl::Ink::Pal("surface1").color()).bg(canvas);
-            buf[(area.x + LEFT_W, area.y + y)].set_symbol("│").set_style(st);
-        }
-    }
     for l in &f.lines {
         if l.y < area.height && l.x < area.width {
             sl::put(buf, usize::from(l.x), area.y + l.y, &l.segs, canvas);
@@ -1132,7 +1113,7 @@ pub fn paint(f: &Frame, sel: Option<&str>, buf: &mut Buffer) {
     lift(f, sel, buf);
 }
 
-/// The selection's ground under its hit (in either mode).
+/// The selection's ground under its hit.
 fn lift(f: &Frame, sel: Option<&str>, buf: &mut Buffer) {
     let area = buf.area;
     if let Some(h) = sel.and_then(|k| f.hit(k)) {
