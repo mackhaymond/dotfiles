@@ -37,7 +37,6 @@ use super::model::{self, Col, Tile};
 use super::shelf;
 use crate::bands::BandOpts;
 use crate::menu::letters::Letter;
-use crate::model::Cat;
 use crate::sidebar::layout::{self as sl, bold, cat_hue, clip_segs, fit, seg, width, Hue, Ink, Seg, Target};
 use crate::view::ViewModel;
 use ratatui::buffer::Buffer;
@@ -91,10 +90,7 @@ pub struct Hit {
     /// Its identity across frames: the window id (`home:<space>` for a
     /// space), what the selection holds.
     pub key: String,
-    pub letter: Option<Letter>,
     pub kind: HitKind,
-    /// A card whose agent needs him (asking, failed).
-    pub needs: bool,
 }
 
 impl Hit {
@@ -147,6 +143,10 @@ pub struct Frame {
     pub band: (u16, u16),
     pub pane: (u16, u16, u16, u16),
     pub shelf: u16,
+    /// The window the live pane shows: the selected card's target (an
+    /// asking child's when the card stands in for one), what ⏎ goes to.
+    /// None in the list (no pane).
+    pub peek: Option<String>,
     /// Every lettered agent and shell of the VIEW, drawn or not, and where
     /// its letter goes.
     pub letters: Vec<(Letter, Target)>,
@@ -166,11 +166,6 @@ impl Frame {
 
     pub fn letter(&self, l: Letter) -> Option<&Target> {
         self.letters.iter().find(|(k, _)| *k == l).map(|(_, t)| t)
-    }
-
-    /// The hit of `key`: its card's when it has one.
-    pub fn hit(&self, key: &str) -> Option<&Hit> {
-        self.hits.iter().find(|h| h.key == key && h.kind == HitKind::Card).or_else(|| self.hits.iter().find(|h| h.key == key))
     }
 
     /// Where card `key` is: (column, place in it).
@@ -195,6 +190,9 @@ pub struct Opts {
     /// The card selected, and the client's own window (the default's).
     pub sel: Option<String>,
     pub here: Option<String>,
+    /// The last frame's scroll ([`Frame::offs`]; the list's in `[0]`): it
+    /// moves only as far as the selection needs.
+    pub offs: [usize; 4],
 }
 
 /// The default selection: `want` while it is a card, else the first
@@ -223,7 +221,7 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
         f.cols[c] = ts.iter().map(|t| t.agent.window_id.clone()).collect();
     }
     f.sel = pick(&b, opts.sel.as_deref(), opts.here.as_deref());
-    f.lines.extend(header(view, &prepared, &b, usize::from(width), opts));
+    f.lines.extend(header(view, &prepared, &b, usize::from(width), opts, width < LIST_W || height < LIST_H));
     if height <= TOP || width == 0 {
         f.lines.retain(|l| l.y < height);
         for l in &mut f.lines {
@@ -232,7 +230,7 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
         return f;
     }
     if width < LIST_W || height < LIST_H {
-        list(&mut f, &b, &prepared, now);
+        list(&mut f, &b, &prepared, now, opts.offs[0]);
         return f;
     }
     let w = usize::from(width);
@@ -244,7 +242,7 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
     let cap = (height * BAND_CAP.0 / BAND_CAP.1).max(1 + CARD_H);
     let band = wanted.min(cap).min(avail.saturating_sub(1 + PANE_MIN)).max(1 + CARD_H);
     f.band = (TOP, band);
-    board(&mut f, &b, &p, content, now);
+    board(&mut f, &b, &p, content, now, opts.offs);
     let rail = TOP + band;
     let pane_h = avail - band - 1;
     f.pane = (0, rail + 1, width, pane_h);
@@ -331,9 +329,30 @@ fn sub_cols(w: usize, k: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// A column's scroll: the first card drawn of `n`, in `k` sub-columns of
+/// `per`, with card `at` selected (None: not in this column). The last
+/// frame's (`prev`) is kept and moves only as far as the selection needs;
+/// with sub-columns, in whole sub-columns (the cards keep their places as
+/// it moves).
+pub fn scroll(prev: usize, at: Option<usize>, n: usize, k: usize, per: usize) -> usize {
+    let (k, per) = (k.max(1), per.max(1));
+    let unit = if k > 1 { per } else { 1 };
+    let window = k * per;
+    let most = if n > window { (n - window).div_ceil(unit) * unit } else { 0 };
+    let off = prev.min(most) / unit * unit;
+    let Some(at) = at else { return off };
+    if at < off {
+        at / unit * unit
+    } else if at >= off + window {
+        (at + 1 - window).div_ceil(unit) * unit
+    } else {
+        off
+    }
+}
+
 /// The four columns, their headers and cards: a column's cards fill its
 /// first sub-column top to bottom, then the next.
-fn board(f: &mut Frame, b: &model::Board, p: &Plan, content: &Content, now: f64) {
+fn board(f: &mut Frame, b: &model::Board, p: &Plan, content: &Content, now: f64, prev: [usize; 4]) {
     let (y0, band) = f.band;
     let rows = usize::from(band - 1);
     let fits = (rows + 1) / CARD_STEP;
@@ -341,18 +360,18 @@ fn board(f: &mut Frame, b: &model::Board, p: &Plan, content: &Content, now: f64)
     for (c, col) in Col::ALL.into_iter().enumerate() {
         let ts = &b.cols[c];
         let cw = p.w[c];
-        f.lines.push(Line { x: x as u16, y: y0, segs: fit(cw, head(col, ts.len()), vec![], None) });
         f.covers.extend(ts.iter().flat_map(|t| covering(t.agent)));
         if ts.is_empty() {
+            f.lines.push(Line { x: x as u16, y: y0, segs: fit(cw, head(col, 0), vec![], None) });
             x += cw + GAP;
             continue;
         }
         // The cards that fit, scrolled to keep the selection in view.
         let k = p.k[c];
         let (per, more) = if p.per[c] <= fits.max(1) { (p.per[c], false) } else { ((rows / CARD_STEP).max(1), true) };
-        let shown = (k * per).min(ts.len());
-        let at = f.sel.as_deref().and_then(|s| ts.iter().position(|t| t.agent.window_id == s)).unwrap_or(0);
-        let off = if at < shown { 0 } else { at + 1 - shown };
+        let at = f.sel.as_deref().and_then(|s| ts.iter().position(|t| t.agent.window_id == s));
+        let off = scroll(prev[c], at, ts.len(), k, per);
+        let shown = (k * per).min(ts.len() - off);
         (f.offs[c], f.subs[c], f.per[c]) = (off, k, per);
         let subs = sub_cols(cw, k);
         for (j, t) in ts.iter().enumerate().skip(off).take(shown) {
@@ -363,16 +382,20 @@ fn board(f: &mut Frame, b: &model::Board, p: &Plan, content: &Content, now: f64)
             f.lines.extend(card::draw(t, content.texts.get(&t.agent.window_id), cx, y, sw, sel, now));
             f.hits.push(card_hit(t, cx, y, sw as u16));
         }
-        if more && rows >= CARD_STEP {
-            let n = ts.len() - shown;
-            f.lines.push(Line { x: x as u16, y: y0 + rows as u16, segs: fit(cw, vec![seg(format!("  +{n} more"), sl::LABEL)], vec![], None) });
+        // Scrolled out above: `↑N` on the header line; below: `+N more` on
+        // the band's last row.
+        let below = ts.len() - off - shown;
+        let up = if off > 0 { vec![seg(format!("↑{off} "), sl::LABEL)] } else { Vec::new() };
+        f.lines.push(Line { x: x as u16, y: y0, segs: fit(cw, head(col, ts.len()), up, None) });
+        if more && below > 0 && rows >= CARD_STEP {
+            f.lines.push(Line { x: x as u16, y: y0 + rows as u16, segs: fit(cw, vec![seg(format!("  +{below} more"), sl::LABEL)], vec![], None) });
         }
         x += cw + GAP;
     }
 }
 
 fn card_hit(t: &Tile, x: u16, y: u16, w: u16) -> Hit {
-    Hit { x, y, w, h: CARD_H, target: go(t.target()), key: t.agent.window_id.clone(), letter: t.agent.letter, kind: HitKind::Card, needs: t.mood.needs() }
+    Hit { x, y, w, h: CARD_H, target: go(t.target()), key: t.agent.window_id.clone(), kind: HitKind::Card }
 }
 
 /// The live rail (at row `y`) and the pane under it: the selected agent
@@ -387,12 +410,21 @@ fn live(f: &mut Frame, t: Option<&Tile>, content: &Content, w: usize, y: u16) {
         return;
     };
     let a = t.agent;
+    // The pane shown is the one ⏎ goes to: an asking child's when the card
+    // stands in for one (the rail names its task).
+    let tg = t.target();
+    f.peek = Some(tg.window_id.clone());
+    let gone = content.gone.as_deref() == Some(tg.window_id.as_str());
     let hue = if t.mood.needs() { t.mood.hue() } else { RAIL };
     let mut left = vec![bold("━━ ", hue), letter_seg(a, space_ink(t.space)), seg(" ", "text"), bold(a.title.clone(), "text")];
+    if tg.window_id != a.window_id {
+        left.extend([seg(" ↳ ", "overlay2"), letter_seg(tg, space_ink(t.space)), bold(tg.kid_title().to_string(), "text")]);
+    }
     if let Some(sp) = t.space {
         left.push(seg(format!(" · {}", sp.label()), "overlay2"));
     }
-    left.push(bold(" · live ", "teal"));
+    // A capture that failed: the old rows dimmed, and said so.
+    left.push(if gone { seg(" · no pane ", "overlay2") } else { bold(" · live ", "teal") });
     // The kids' chips, right-aligned, while they leave the rail's left half.
     let mut chips: Vec<(Vec<Seg>, &crate::view::Agent)> = Vec::new();
     let mut used = 3;
@@ -416,15 +448,16 @@ fn live(f: &mut Frame, t: Option<&Tile>, content: &Content, w: usize, y: u16) {
     for (c, k) in &chips {
         x += 1;
         let cw = width(c) as u16;
-        f.hits.push(Hit { x, y, w: cw, h: 1, target: go(k), key: k.window_id.clone(), letter: k.letter, kind: HitKind::Kid, needs: false });
+        f.hits.push(Hit { x, y, w: cw, h: 1, target: go(k), key: k.window_id.clone(), kind: HitKind::Kid });
         x += cw;
     }
     f.lines.push(Line { x: 0, y, segs: fit(w, left, right, Some(('━', hue))) });
-    f.hits.push(Hit { x: 0, y, w: w as u16, h: ph + 1, target: go(t.target()), key: a.window_id.clone(), letter: None, kind: HitKind::Pane, needs: false });
+    f.hits.push(Hit { x: 0, y, w: w as u16, h: ph + 1, target: go(t.target()), key: a.window_id.clone(), kind: HitKind::Pane });
     // The pane: the newest rows the capture has, left-aligned, cropped on
-    // the right; another agent's last capture dimmed until this one's lands.
+    // the right; another window's last capture dimmed until this one's
+    // lands, this one's dimmed when the last try failed.
     let Some((k, ls)) = &content.peek else { return };
-    let fresh = *k == a.window_id;
+    let fresh = *k == tg.window_id && !gone;
     let n = ls.len().saturating_sub(usize::from(ph));
     for (i, l) in ls[n..].iter().enumerate() {
         let mut segs = styled(l, w - 1);
@@ -502,23 +535,25 @@ fn letters(p: &ViewModel) -> Vec<(Letter, Target)> {
 
 /// The title line and its rule: what is out, the clock, the keys, and
 /// where esc takes him; shorter forms until it fits (never cut).
-fn header(view: &ViewModel, p: &ViewModel, b: &model::Board, w: usize, opts: &Opts) -> Vec<Line> {
-    let all: Vec<&crate::view::Agent> = b.cards().flat_map(|t| std::iter::once(t.agent).chain(&t.agent.nested)).collect();
-    let working = all.iter().filter(|a| a.cat == Some(Cat::Working)).count();
-    let idle = b.cols[Col::Idle as usize].len();
+fn header(view: &ViewModel, p: &ViewModel, b: &model::Board, w: usize, opts: &Opts, list: bool) -> Vec<Line> {
+    // The columns' counts, as the columns show them.
+    let n = |c: Col| b.cols[c as usize].len();
     let mut facts: Vec<Seg> = Vec::new();
     let mut fact = |s: String, hue: &'static str| {
         facts.push(seg(" · ", "overlay"));
         facts.push(seg(s, hue));
     };
-    if working > 0 {
-        fact(format!("{working} working"), "blue");
+    if n(Col::Working) > 0 {
+        fact(format!("{} working", n(Col::Working)), "blue");
     }
-    if !view.needs.is_empty() {
-        fact(format!("{} need{} you", view.needs.len(), if view.needs.len() == 1 { "s" } else { "" }), "yellow");
+    if n(Col::Needs) > 0 {
+        fact(format!("{} need{} you", n(Col::Needs), if n(Col::Needs) == 1 { "s" } else { "" }), "yellow");
     }
-    if idle > 0 {
-        fact(format!("{idle} idle"), "overlay2");
+    if n(Col::Done) > 0 {
+        fact(format!("{} done", n(Col::Done)), "green");
+    }
+    if n(Col::Idle) > 0 {
+        fact(format!("{} idle", n(Col::Idle)), "overlay2");
     }
     if !b.parked.is_empty() {
         fact(format!("{} parked", b.parked.len()), "overlay2");
@@ -536,7 +571,8 @@ fn header(view: &ViewModel, p: &ViewModel, b: &model::Board, w: usize, opts: &Op
             v.push(word(&format!("{} · ", opts.clock)));
         }
         if moves {
-            v.extend([key("←→↑↓"), word(" move · "), key("⇥"), word(" next · ")]);
+            // (The list has no columns: ← → do nothing there.)
+            v.extend([key(if list { "↑↓" } else { "←→↑↓" }), word(" move · "), key("⇥"), word(" next · ")]);
         }
         if select {
             v.extend([key("a-z"), word(" select · ")]);
@@ -574,15 +610,17 @@ fn header(view: &ViewModel, p: &ViewModel, b: &model::Board, w: usize, opts: &Op
 
 // ---------------------------------------------------------------- the list
 
-/// A small window: every card (column by column) and shell one line each
-/// while they fit, the rest counted on the last row.
-fn list(f: &mut Frame, b: &model::Board, p: &ViewModel, now: f64) {
+/// A small window: every card (column by column) and shell one line each;
+/// more than fit, a window of them that holds the selection (it moves only
+/// as far as the selection needs, from the last frame's, `prev`), the rest
+/// counted on the last row.
+fn list(f: &mut Frame, b: &model::Board, p: &ViewModel, now: f64, prev: usize) {
     let w = usize::from(f.width);
     let rows = usize::from(f.height - TOP);
     // (A row's segments, its hit, who it stands for.)
     type Item = (Vec<Seg>, Hit, Vec<(String, String)>);
     let mut items: Vec<Item> = Vec::new();
-    let hit = |target: Target, key: &str, letter: Option<Letter>, kind: HitKind, needs: bool| Hit { x: 0, y: 0, w: w as u16, h: 1, target, key: key.to_string(), letter, kind, needs };
+    let hit = |target: Target, key: &str, kind: HitKind| Hit { x: 0, y: 0, w: w as u16, h: 1, target, key: key.to_string(), kind };
     for t in b.cards() {
         let a = t.agent;
         let left = vec![bold("● ", t.mood.hue()), letter_seg(a, space_ink(t.space)), seg(a.title.clone(), "text")];
@@ -590,19 +628,22 @@ fn list(f: &mut Frame, b: &model::Board, p: &ViewModel, now: f64) {
         if f.sel.as_deref() == Some(a.window_id.as_str()) {
             segs = segs.into_iter().map(|s| Seg { bg: Some(Ink::Pal(SEL_BG)), ..s }).collect();
         }
-        items.push((segs, hit(go(t.target()), &a.window_id, a.letter, HitKind::Card, t.mood.needs()), covering(a)));
+        items.push((segs, hit(go(t.target()), &a.window_id, HitKind::Card), covering(a)));
     }
     for s in &b.shells {
         let segs = fit(w, vec![letter_seg(s, space_ink(crate::bands::space_of(p, s))), seg(s.shell.clone(), "green")], vec![], None);
         let target = Target::Shell { win: s.window_id.clone(), session: s.session.clone() };
-        items.push((segs, hit(target, &s.window_id, s.letter, HitKind::Chip, false), vec![(s.session.clone(), s.window_id.clone())]));
+        items.push((segs, hit(target, &s.window_id, HitKind::Chip), vec![(s.session.clone(), s.window_id.clone())]));
     }
     let n = items.len();
     let show = if n <= rows { n } else { rows.saturating_sub(1) };
+    let at = f.sel.as_deref().and_then(|k| items.iter().position(|(_, h, _)| h.key == k));
+    let off = if show == 0 { 0 } else { scroll(prev, at, n, 1, show) };
+    f.offs[0] = off;
     let mut y = TOP;
     for (i, (segs, mut h, covers)) in items.into_iter().enumerate() {
         f.covers.extend(covers);
-        if i < show {
+        if (off..off + show).contains(&i) {
             h.y = y;
             f.lines.push(Line { x: 0, y, segs });
             f.hits.push(h);
@@ -611,7 +652,15 @@ fn list(f: &mut Frame, b: &model::Board, p: &ViewModel, now: f64) {
     }
     f.covers.extend(b.parked.iter().map(|q| (q.agent.session.clone(), q.agent.window_id.clone())));
     if show < n {
-        f.lines.push(Line { x: 0, y, segs: fit(w, vec![seg(format!("+{} more", n - show), sl::LABEL)], vec![], None) });
+        let below = n - off - show.min(n - off);
+        let mut t = Vec::new();
+        if off > 0 {
+            t.push(seg(format!("↑{off}  "), sl::LABEL));
+        }
+        if below > 0 {
+            t.push(seg(format!("+{below} more"), sl::LABEL));
+        }
+        f.lines.push(Line { x: 0, y: TOP + show as u16, segs: fit(w, t, vec![], None) });
     }
     f.mode = Mode::List;
 }

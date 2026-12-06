@@ -513,6 +513,13 @@ fn a_long_final_message_keeps_its_start() {
     assert!(fin.starts_with("line 0000\n") && fin.len() <= FINAL_MAX && fin.ends_with(|c: char| c.is_ascii_digit()), "{}", fin.len());
     let fin = claude(&[user("go"), says(vec![text(&"é".repeat(FINAL_MAX))])]).text().final_text.unwrap();
     assert!(fin.starts_with('é') && fin.len() <= FINAL_MAX && fin.len() > FINAL_MAX - 2);
+    // A heading over one long paragraph: the paragraph's start kept (a
+    // line-end cut would keep the heading alone), its opening sentence
+    // what a card shows.
+    let long = format!("## Summary\n\nThe fix is in. {}", "More detail follows here. ".repeat(80));
+    let fin = claude(&[user("go"), says(vec![text(&long)])]).text().final_text.unwrap();
+    assert!(fin.starts_with("## Summary\n\nThe fix is in. More") && fin.len() > FINAL_MAX - 4 && fin.len() <= FINAL_MAX, "{fin:?}");
+    assert_eq!(crate::overview::card::opening(&fin).as_deref(), Some("The fix is in."));
 }
 
 /// Any split into two reads, and reads in tiny chunks from a file, say

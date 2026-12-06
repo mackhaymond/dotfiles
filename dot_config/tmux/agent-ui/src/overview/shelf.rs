@@ -7,7 +7,6 @@
 use super::card::{letter_seg, space_ink};
 use super::model::Board;
 use super::render::{Hit, HitKind};
-use crate::menu::letters::Letter;
 use crate::sidebar::layout::{self as sl, bold, seg, width, Seg, Target};
 use crate::text::wez::clip;
 
@@ -15,8 +14,8 @@ use crate::text::wez::clip;
 #[derive(Debug, Clone)]
 pub struct Chip {
     pub segs: Vec<Seg>,
-    /// What ⏎ does there, its key and letter.
-    pub hit: (Target, String, Option<Letter>),
+    /// What ⏎ does there, and its key.
+    pub hit: (Target, String),
     pub covers: Vec<(String, String)>,
 }
 
@@ -38,7 +37,7 @@ pub fn sections(b: &Board, vm: &crate::view::ViewModel) -> Vec<Section> {
             .iter()
             .map(|s| Chip {
                 segs: vec![letter_seg(s, space_ink(crate::bands::space_of(vm, s))), seg(clip(&s.shell, 18), "green")],
-                hit: (Target::Shell { win: s.window_id.clone(), session: s.session.clone() }, s.window_id.clone(), s.letter),
+                hit: (Target::Shell { win: s.window_id.clone(), session: s.session.clone() }, s.window_id.clone()),
                 covers: vec![(s.session.clone(), s.window_id.clone())],
             })
             .collect();
@@ -59,7 +58,7 @@ pub fn sections(b: &Board, vm: &crate::view::ViewModel) -> Vec<Section> {
                     Some(p) => Target::Pending(p.clone()),
                     None => Target::Session(s.name.clone()),
                 };
-                Chip { segs, hit: (target, format!("home:{}", s.name), None), covers: Vec::new() }
+                Chip { segs, hit: (target, format!("home:{}", s.name)), covers: Vec::new() }
             })
             .collect();
         out.push(Section { label: "SPACES".into(), chips, counted: Vec::new() });
@@ -141,7 +140,7 @@ pub fn draw(g: Vec<Section>, w: usize, y: u16) -> Row {
             }
             r.segs.push(seg("  ", "text"));
             x += 2;
-            r.hits.push(Hit { x: x as u16, y, w: cw as u16, h: 1, target: c.hit.0, key: c.hit.1, letter: c.hit.2, kind: HitKind::Chip, needs: false });
+            r.hits.push(Hit { x: x as u16, y, w: cw as u16, h: 1, target: c.hit.0, key: c.hit.1, kind: HitKind::Chip });
             r.covers.extend(c.covers);
             r.segs.extend(c.segs);
             x += cw;

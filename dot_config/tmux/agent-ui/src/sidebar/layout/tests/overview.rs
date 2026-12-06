@@ -152,7 +152,7 @@ fn rows_of(f: &OFrame, key: &str) -> Vec<String> {
 /// counted), nobody else.
 fn check_accounting(name: &str, v: &ViewModel, f: &OFrame) {
     let p = model::prepare(v);
-    let want: BTreeMap<String, usize> = model::want(&p, bo(&p)).into_iter().map(|(_, w)| (w, 1)).collect();
+    let want: BTreeMap<String, usize> = want(&p, bo(&p)).into_iter().map(|(_, w)| (w, 1)).collect();
     let mut got: BTreeMap<String, usize> = BTreeMap::new();
     for c in &f.covers {
         *got.entry(c.1.clone()).or_default() += 1;
@@ -171,8 +171,37 @@ fn check_bounds(name: &str, f: &OFrame) {
     }
 }
 
+/// Everything the overview must account for in a PREPARED view, keyed as
+/// the frame's covers are ((session, window id)): every agent and shell of
+/// every space, every pin, every desk tab, every parked row, and the kids
+/// riding on any of them.
+fn want(vm: &ViewModel, o: BandOpts) -> Vec<(String, String)> {
+    let mut roots: Vec<&crate::view::Agent> = Vec::new();
+    for sp in crate::bands::all_groups(vm) {
+        roots.extend(sp.agents.iter().chain(crate::bands::shells_of(sp, o.shells)));
+    }
+    roots.extend(vm.pinned.iter().chain(&vm.desk).chain(vm.parked.iter().map(|p| &p.agent)));
+    let mut v: Vec<(String, String)> =
+        roots.iter().flat_map(|a| std::iter::once(*a).chain(&a.nested)).map(|a| (a.session.clone(), a.window_id.clone())).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// `win`'s letter in `v` (kids, pins and desk tabs too).
+fn letter_of(v: &ViewModel, win: &str) -> Letter {
+    let p = model::prepare(v);
+    let found = p.agents().chain(&p.pinned).chain(&p.desk).flat_map(|a| std::iter::once(a).chain(&a.nested)).filter(|a| a.window_id == win).find_map(|a| a.letter);
+    found.unwrap_or_else(|| panic!("{win} lettered"))
+}
+
+/// The hit of `key`: its card's when it has one.
+fn hit<'f>(f: &'f OFrame, key: &str) -> Option<&'f ov::Hit> {
+    f.hits.iter().find(|h| h.key == key && h.kind == HitKind::Card).or_else(|| f.hits.iter().find(|h| h.key == key))
+}
+
 fn hit_of<'f>(f: &'f OFrame, win: &str) -> &'f ov::Hit {
-    f.hit(win).unwrap_or_else(|| panic!("{win} not a hit: {:?}", f.hits.iter().map(|h| &h.key).collect::<Vec<_>>()))
+    hit(f, win).unwrap_or_else(|| panic!("{win} not a hit: {:?}", f.hits.iter().map(|h| &h.key).collect::<Vec<_>>()))
 }
 
 fn on_screen(f: &OFrame) -> (Shown, Instant) {
@@ -260,7 +289,7 @@ fn a_cards_rows_per_state() {
     let f = lay_c(&v, &texts(), 222, 73);
     let row2 = |k: &str| rows_of(&f, k)[1].clone();
     let r = rows_of(&f, "@2");
-    let Some(Letter::Single(c)) = hit_of(&f, "@2").letter else { panic!("@2 lettered") };
+    let Letter::Single(c) = letter_of(&v, "@2") else { panic!("@2 a single letter") };
     assert!(r[0].contains(&format!(" {c} Agent collaboration")) && r[0].trim_end().ends_with("main"), "{r:?}");
     assert!(r[0].contains(crate::model::Harness::of("", "claude").glyph()), "the harness logo: {r:?}");
     assert!(row2("@2").trim_start().starts_with("80% running tests") && row2("@2").trim_end().ends_with("5m"), "{}", row2("@2"));
@@ -271,8 +300,10 @@ fn a_cards_rows_per_state() {
     assert!(row2("@22").contains("Lecture 12 is written up.") && !row2("@22").contains("list item"), "the first PROSE paragraph: {}", row2("@22"));
     // A parent: its kids' count before the age.
     assert!(row2("@12").trim_end().ends_with("↳2 3m"), "{}", row2("@12"));
-    // A pin: its digit, not a letter.
-    assert!(rows_of(&f, "@5")[0].contains(" 1 Class planning"), "{:?}", rows_of(&f, "@5"));
+    // A pin: its letter like every card (what selects it), never the digit.
+    let r5 = rows_of(&f, "@5");
+    let l5 = crate::overview::card::letter_text(letter_of(&v, "@5"));
+    assert!(r5[0].contains(&format!(" {l5} Class planning")) && !r5[0].contains(" 1 Class"), "{r5:?}");
     let t = text(&f);
     assert!(!t.contains("You:") && !t.contains("second sentence") && !t.contains("# Notes"), "{t}");
 }
@@ -333,7 +364,7 @@ fn a_full_column_scrolls_and_says_more() {
     let f = lay(&v, 120, 40);
     let idle = &f.cols[3];
     assert_eq!(idle.len(), 12);
-    let drawn: Vec<&String> = idle.iter().filter(|k| f.hit(k).is_some()).collect();
+    let drawn: Vec<&String> = idle.iter().filter(|k| hit(&f, k).is_some()).collect();
     assert!(drawn.len() < 12 && !drawn.is_empty(), "{drawn:?}");
     let t = text(&f);
     let more = format!("+{} more", 12 - drawn.len());
@@ -344,7 +375,7 @@ fn a_full_column_scrolls_and_says_more() {
     let last = idle.last().unwrap().clone();
     let g = ov::layout(&v, &Content::default(), 120, 40, &opts(Some(&last)));
     assert_eq!(g.sel.as_deref(), Some(last.as_str()));
-    assert!(g.hit(&last).is_some() && g.hit(&idle[0]).is_none() && g.offs[3] > 0, "{:?}", g.offs);
+    assert!(hit(&g, &last).is_some() && hit(&g, &idle[0]).is_none() && g.offs[3] > 0, "{:?}", g.offs);
     check_accounting("scrolled", &v, &g);
     // ↓ from the last drawn card: the next one, scrolled in on the next frame.
     let (shown, now) = on_screen(&f);
@@ -354,13 +385,13 @@ fn a_full_column_scrolls_and_says_more() {
     let next = idle[drawn.len()].clone();
     assert_eq!(nav.sel.as_deref(), Some(next.as_str()));
     let g = ov::layout(&v, &Content::default(), 120, 40, &opts(nav.sel.as_deref()));
-    assert!(g.hit(&next).is_some());
+    assert!(hit(&g, &next).is_some());
     // Sub-columns too: 30 idle at 222x40 is three sub-columns of five
     // drawn (the band capped at 16 rows), `+15 more`.
     let v = v_of(calm(30));
     let f = lay(&v, 222, 40);
     assert_eq!((f.subs[3], f.per[3]), (3, 5), "{}", text(&f));
-    let drawn: Vec<&String> = f.cols[3].iter().filter(|k| f.hit(k).is_some()).collect();
+    let drawn: Vec<&String> = f.cols[3].iter().filter(|k| hit(&f, k).is_some()).collect();
     assert_eq!(drawn.len(), 15);
     assert!(text(&f).contains("+15 more"), "{}", text(&f));
     let (shown, now) = on_screen(&f);
@@ -368,9 +399,114 @@ fn a_full_column_scrolls_and_says_more() {
     nav.sel = Some(f.cols[3][14].clone());
     nav.act(Key::Down, &shown, now, &mut Fx::default());
     assert_eq!(nav.sel.as_deref(), Some(f.cols[3][15].as_str()), "↓ past the last drawn scrolls");
-    let g = ov::layout(&v, &Content::default(), 222, 40, &opts(nav.sel.as_deref()));
-    assert!(g.hit(&f.cols[3][15]).is_some() && g.offs[3] == 1, "{:?}", g.offs);
+    let g = relay(&v, 222, 40, nav.sel.as_deref(), f.offs);
+    assert!(hit(&g, &f.cols[3][15]).is_some() && g.offs[3] == 5, "a whole sub-column: {:?}", g.offs);
     check_accounting("scrolled subs", &v, &g);
+    // Scrolled out above: `↑5` on IDLE's header line; `+N more` counts only
+    // those below.
+    let t = text(&g);
+    let lines: Vec<&str> = t.lines().collect();
+    assert!(lines[usize::from(g.band.0)].contains("● IDLE  30") && lines[usize::from(g.band.0)].trim_end().ends_with("↑5"), "{t}");
+    assert!(lines[usize::from(g.band.0 + g.band.1 - 1)].contains("+10 more"), "{t}");
+    assert!(!text(&f).lines().nth(usize::from(f.band.0)).unwrap().contains('↑'), "nothing above at first");
+}
+
+/// A frame laid out after `offs` (the last frame's scroll), `sel` selected.
+fn relay(v: &ViewModel, w: u16, h: u16, sel: Option<&str>, offs: [usize; 4]) -> OFrame {
+    ov::layout(v, &Content::default(), w, h, &ov::Opts { offs, ..opts(sel) })
+}
+
+/// The scroll sticks: it moves only as far as the selection needs (whole
+/// sub-columns), so ← ↑ move the SELECTION on screen, not just the cards
+/// under a selection pinned to the last slot.
+#[test]
+fn the_scroll_sticks_and_the_selection_moves() {
+    let v = v_of(tabs(30, 0));
+    let w = |f: &OFrame| f.cols[1].clone();
+    let f = lay(&v, 200, 50);
+    let cards = w(&f);
+    assert_eq!((f.subs[1], f.per[1]), (3, 6), "{}", text(&f));
+    // #25 selected: scrolled into view, in the last sub-column.
+    let f = relay(&v, 200, 50, Some(&cards[24]), f.offs);
+    let at = |f: &OFrame, k: &str| (hit_of(f, k).x, hit_of(f, k).y);
+    let (x25, y25) = at(&f, &cards[24]);
+    let off = f.offs[1];
+    assert_eq!(off, 12);
+    let step = |f: &OFrame, k: Key| {
+        let (shown, now) = on_screen(f);
+        let mut nav = nav_on(f);
+        nav.act(k, &shown, now, &mut Fx::default());
+        let sel = nav.sel.clone().unwrap();
+        (relay(&v, 200, 50, Some(&sel), f.offs), sel)
+    };
+    // ←: one sub-column left, the cards where they were.
+    let (g, sel) = step(&f, Key::Char(LEFT));
+    assert_eq!(sel, cards[18]);
+    assert_eq!(g.offs[1], off, "the cards stay put");
+    let (x19, y19) = at(&g, &sel);
+    assert!(x19 < x25 && y19 == y25, "visibly left: {x25} -> {x19}");
+    assert_eq!(at(&g, &cards[24]), (x25, y25), "#25 still where it was");
+    // ← again: the first sub-column drawn; again: the column scrolls one
+    // sub-column, the selection stays in the first.
+    let (g, sel) = step(&g, Key::Char(LEFT));
+    assert_eq!((sel.as_str(), g.offs[1]), (cards[12].as_str(), off));
+    let x13 = at(&g, &sel).0;
+    let (g, sel) = step(&g, Key::Char(LEFT));
+    assert_eq!((sel.as_str(), g.offs[1]), (cards[6].as_str(), off - 6));
+    assert_eq!(at(&g, &sel).0, x13);
+    // ↓ ↑: the selection moves down and back, nothing scrolls.
+    let (g, sel) = step(&g, Key::Down);
+    assert_eq!((sel.as_str(), g.offs[1]), (cards[7].as_str(), off - 6));
+    let y8 = at(&g, &sel).1;
+    let (g, sel) = step(&g, Key::Up);
+    assert_eq!((sel.as_str(), g.offs[1]), (cards[6].as_str(), off - 6));
+    assert!(at(&g, &sel).1 < y8);
+    // → back across: no scroll until past the last sub-column drawn.
+    let (g, sel) = step(&g, Key::Char(RIGHT));
+    let (g, sel2) = step(&g, Key::Char(RIGHT));
+    assert_eq!((sel.as_str(), sel2.as_str(), g.offs[1]), (cards[12].as_str(), cards[18].as_str(), off - 6));
+    let (g, sel) = step(&g, Key::Char(RIGHT));
+    assert_eq!((sel.as_str(), g.offs[1]), (cards[24].as_str(), off));
+    check_accounting("sticky", &v, &g);
+}
+
+/// The list (a small window) shows a window of rows that holds the
+/// selection: ↓ ⇥ and letters never leave it off screen, ⏎ always acts;
+/// its header offers no ← →.
+#[test]
+fn the_list_follows_the_selection() {
+    let v = v_of(calm(30));
+    let f = lay(&v, 80, 20);
+    assert_eq!(f.mode, OMode::List);
+    let t = text(&f);
+    assert!(t.lines().next().unwrap().contains("↑↓ move") && !t.contains("←→"), "{t}");
+    let mut f = f;
+    let mut fx = Fx::default();
+    for i in 1..30 {
+        let (shown, now) = on_screen(&f);
+        let mut nav = nav_on(&f);
+        let k = if i % 2 == 0 { Key::Down } else { Key::Tab };
+        assert!(!nav.act(k, &shown, now, &mut fx));
+        f = relay(&v, 80, 20, nav.sel.as_deref(), f.offs);
+        let sel = f.sel.clone().unwrap();
+        assert!(hit(&f, &sel).is_some(), "{i}: {sel} off screen:\n{}", text(&f));
+        check_bounds("list", &f);
+        check_accounting("list", &v, &f);
+    }
+    // At the bottom: the ones above counted, ⏎ goes to the selection.
+    let sel = f.sel.clone().unwrap();
+    assert_eq!(sel, f.cols[3][29]);
+    assert!(text(&f).contains(&format!("↑{}", f.offs[0])) && f.offs[0] > 0, "{}", text(&f));
+    let (shown, now) = on_screen(&f);
+    let mut nav = nav_on(&f);
+    assert!(nav.act(Key::Enter, &shown, now, &mut fx));
+    assert_eq!(fx.went.last(), Some(&Target::Go { win: sel.clone(), session: "main".into() }));
+    // ↑ from there moves the selection up the window, not the window.
+    let mut nav = nav_on(&f);
+    nav.act(Key::Up, &shown, now, &mut Fx::default());
+    let g = relay(&v, 80, 20, nav.sel.as_deref(), f.offs);
+    assert_eq!(g.offs[0], f.offs[0]);
+    assert!(hit_of(&g, nav.sel.as_deref().unwrap()).y < hit_of(&f, &sel).y);
 }
 
 /// The band's width goes where the cards are: an empty column is as wide
@@ -586,7 +722,7 @@ fn letters_select_and_go() {
     let f = lay(&v, 197, 62);
     let (shown, now) = on_screen(&f);
     // @12's letter, typed: its card selected; ⏎: go there and close.
-    let Some(Letter::Single(c)) = hit_of(&f, "@12").letter else { panic!("@12 has a single letter") };
+    let Letter::Single(c) = letter_of(&v, "@12") else { panic!("@12 has a single letter") };
     let mut nav = Nav::default();
     let mut fx = Fx::default();
     assert!(!nav.act(Key::Char(c), &shown, now, &mut fx));
@@ -701,6 +837,86 @@ fn the_live_pane_shows_the_newest_rows() {
     assert_eq!(f.sel, None);
 }
 
+/// [`families`] plus an asking tab child (@18) of @12: @12's card stands in
+/// for it.
+fn asking_kid() -> Vec<String> {
+    let mut rows = families();
+    let tmux = [("space_index", "2"), ("space_color", "#94e2d5")];
+    rows.push(ag("tmux", 8, "@18", "needs-input", "Kid asks about the merge", 20, &[("child", "@12"), ("detail_kind", "ask"), ("detail", "Merge it?"), tmux[0], tmux[1]]));
+    rows
+}
+
+/// A card standing in for an asking child: the live pane shows the CHILD's
+/// window (where ⏎ goes), and the rail names the child's task.
+#[test]
+fn the_pane_is_the_window_enter_goes_to() {
+    let v = v_of(asking_kid());
+    let cap: String = (1..=10).map(|i| format!("\x1b[32mrow {i}\x1b[0m\n")).collect();
+    let lines = crate::actions::peek_from_capture(&cap, 10);
+    let c = Content { peek: Some(("@18".into(), lines.clone())), ..Content::default() };
+    let f = ov::layout(&v, &c, 222, 73, &opts(Some("@12")));
+    assert!(f.cols[0].iter().any(|k| k == "@12"), "@12 stands in for its asking kid: {:?}", f.cols);
+    assert_eq!(f.peek.as_deref(), Some("@18"));
+    let go18 = Target::Go { win: "@18".into(), session: "tmux".into() };
+    assert_eq!(hit_of(&f, "@12").target, go18, "the card goes to the child");
+    let pane = f.hits.iter().find(|h| h.kind == HitKind::Pane).unwrap();
+    assert_eq!(pane.target, go18, "so does the pane");
+    let p = model::prepare(&v);
+    let kid = p.agents().flat_map(|a| std::iter::once(a).chain(&a.nested)).find(|a| a.window_id == "@18").unwrap();
+    let buf = paint(&f);
+    let rail = &ov::plain(&buf)[usize::from(f.pane.1 - 1)];
+    let root = p.agents().find(|a| a.window_id == "@12").unwrap();
+    let after = rail.split_once(&format!("{} ↳ ", root.title)).map(|(_, r)| r).unwrap_or_else(|| panic!("the root, then ↳: {rail}"));
+    assert!(after.contains(&format!("{} · tmux · live", kid.kid_title())), "the child's task named: {rail}");
+    assert!(rail.contains("· live"), "{rail}");
+    // The child's capture is the live one; the parent's is not.
+    assert_eq!(buf[(1, f.pane.1)].fg, Ink::Idx(2).color());
+    let c = Content { peek: Some(("@12".into(), lines)), ..Content::default() };
+    let g = ov::layout(&v, &c, 222, 73, &opts(Some("@12")));
+    assert_eq!(paint(&g)[(1, g.pane.1)].fg, Ink::Pal("surface2").color(), "the parent's rows: not this pane");
+}
+
+/// A capture that failed for the window shown: its last rows dimmed and
+/// the rail says `no pane`, never `live`.
+#[test]
+fn a_failed_capture_says_no_pane() {
+    let v = v_of(families());
+    let cap: String = (1..=10).map(|i| format!("\x1b[32mrow {i}\x1b[0m\n")).collect();
+    let mut c = Content { peek: Some(("@24".into(), crate::actions::peek_from_capture(&cap, 10))), ..Content::default() };
+    let rail = |f: &OFrame| ov::plain(&paint(f))[usize::from(f.pane.1 - 1)].clone();
+    let f = lay_c(&v, &c, 197, 62);
+    assert!(rail(&f).contains("· live") && !rail(&f).contains("no pane"), "{}", rail(&f));
+    c.gone = Some("@24".into());
+    let f = lay_c(&v, &c, 197, 62);
+    assert!(rail(&f).contains("· no pane") && !rail(&f).contains("· live"), "{}", rail(&f));
+    let buf = paint(&f);
+    assert!(ov::plain(&buf)[usize::from(f.pane.1)..usize::from(f.shelf)].iter().any(|l| l.contains("row 10")), "the old rows stay");
+    assert_eq!(buf[(1, f.pane.1)].fg, Ink::Pal("surface2").color(), "dimmed");
+    // Another window gone: this one is still live.
+    c.gone = Some("@3".into());
+    assert!(rail(&lay_c(&v, &c, 197, 62)).contains("· live"));
+}
+
+/// The header's counts are the columns' (needs you = NEEDS YOU, and DONE
+/// counted), at every fixture.
+#[test]
+fn the_header_counts_the_columns() {
+    for (name, v) in fixtures() {
+        let f = lay(&v, 222, 73);
+        let head = text(&f).lines().next().unwrap().to_string();
+        let n: Vec<usize> = f.cols.iter().map(Vec::len).collect();
+        let want = [(n[1], format!("{} working", n[1])), (n[0], format!("{} need{} you", n[0], if n[0] == 1 { "s" } else { "" })), (n[2], format!("{} done", n[2])), (n[3], format!("{} idle", n[3]))];
+        for (k, s) in want {
+            assert_eq!(head.contains(&format!("· {s}")), k > 0, "{name}: {s:?} in {head:?}");
+        }
+        if n[0] == 0 {
+            assert!(!head.contains("need"), "{name}: {head}");
+        }
+    }
+    let f = lay(&v_of(families()), 222, 73);
+    assert!(text(&f).starts_with(" OVERVIEW · 3 working · 3 need you · 1 done · 6 idle"), "{}", text(&f));
+}
+
 /// Input resolves against the frame ON SCREEN, and a card that only just
 /// moved under the pointer takes no press.
 #[test]
@@ -738,7 +954,7 @@ fn a_queued_enter_acts_on_the_selection_drawn() {
     let drawn = nav.sel.clone().unwrap();
     let gone = |r: &String| r.split('\x1f').any(|f| f == drawn);
     let b = lay(&built_of(families().into_iter().filter(|r| !gone(r)).collect(), here, "all", "spaces"), 197, 62);
-    assert!(b.hit(&drawn).is_none());
+    assert!(hit(&b, &drawn).is_none());
     let (shown, now) = on_screen(&a);
     let mut fx = Fx::default();
     assert!(nav.handle(&[Key::Enter], &shown, now, &mut fx));
@@ -779,9 +995,10 @@ fn a_failed_jump_says_why_until_the_next_key() {
 /// typing one letter still selects.
 #[test]
 fn a_paste_is_swallowed() {
-    let f = lay(&v_of(families()), 197, 62);
+    let v = v_of(families());
+    let f = lay(&v, 197, 62);
     let (shown, now) = on_screen(&f);
-    let Some(Letter::Single(c)) = hit_of(&f, "@12").letter else { panic!("@12 has a single letter") };
+    let Letter::Single(c) = letter_of(&v, "@12") else { panic!("@12 has a single letter") };
     let mut nav = Nav::default();
     nav.sel = Some("@2".into());
     let mut fx = Fx::default();
@@ -800,7 +1017,7 @@ fn a_paste_is_swallowed() {
 fn the_shelf_is_one_row_and_parked_is_a_count() {
     let v = v_of(three());
     let f = lay(&v, 197, 62);
-    assert!(f.hit("@901").is_none(), "{:?}", f.hits.iter().map(|h| &h.key).collect::<Vec<_>>());
+    assert!(hit(&f, "@901").is_none(), "{:?}", f.hits.iter().map(|h| &h.key).collect::<Vec<_>>());
     assert!(f.letters.iter().all(|(_, t)| !matches!(t, Target::Go { win, .. } if win == "@901")));
     let s = ov::plain(&paint(&f))[usize::from(f.shelf)].clone();
     for w in ["SHELLS", "SPACES", "⌘1 main", "PARKED 1"] {
@@ -942,7 +1159,7 @@ fn the_first_frame_is_fast() {
         let f = ov::layout(&view, &c, 197, 62, &base);
         let _ = paint(&f);
         best = best.min(t.elapsed());
-        assert!(f.hit("@12").is_some());
+        assert!(hit(&f, "@12").is_some());
     }
     eprintln!("overview first frame (families, 197x62, this build): {:.1} ms", best.as_secs_f64() * 1e3);
     assert!(best < Duration::from_millis(100), "{best:?}");

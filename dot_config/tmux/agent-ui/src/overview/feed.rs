@@ -30,6 +30,9 @@ pub struct Content {
     /// The live pane: the selected agent's capture (window id, lines), or
     /// the last one's until it lands.
     pub peek: Option<(String, Vec<crate::ansi::StyledLine>)>,
+    /// The window whose last capture failed (its pane gone): the live pane
+    /// says so until a capture of it lands.
+    pub gone: Option<String>,
 }
 
 pub struct Feed {

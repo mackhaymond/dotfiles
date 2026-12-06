@@ -6,8 +6,8 @@
 //! ▎ 40% running the overview tests                          ↳3 25m
 //! ```
 //!
-//! Row 1: the harness logo (AgentMarks), the letter (a pin's digit for a
-//! pinned agent), the title; the space on the right. Row 2 ([`detail`]):
+//! Row 1: the harness logo (AgentMarks), the letter (a pinned agent's too:
+//! the letter is what selects), the title; the space on the right. Row 2 ([`detail`]):
 //! ONE dim line, cut with `…`, never wrapped; the kids (`↳3`) and the time
 //! in its state on the right. The selected card is lifted and gets an edge
 //! in its state's colour.
@@ -16,7 +16,7 @@ use super::model::{Mood, Tile};
 use super::render::Line;
 use crate::insight::AgentText;
 use crate::menu::letters::Letter;
-use crate::sidebar::layout::{self as sl, bold, fit, on, seg, Hue, Ink, Says, Seg, Target};
+use crate::sidebar::layout::{self as sl, bold, fit, seg, Hue, Ink, Says, Seg, Target};
 use crate::sidebar::status::tmux_colour;
 use crate::view::{Agent, Space};
 
@@ -173,13 +173,8 @@ pub fn draw(t: &Tile, text: Option<&AgentText>, x: u16, y: u16, w: usize, sel: b
     let inner = w.saturating_sub(2);
     // Row 1.
     let mut left = vec![seg(" ", "text"), logo(a, w >= WIDE_LOGO), seg(" ", "text")];
-    match a.pin_key.filter(|_| a.is_pinned()) {
-        Some(k) => {
-            left.push(Seg { bold: true, ..on(k.to_string(), "text", "surface2") });
-            left.push(seg(" ", "text"));
-        }
-        None => left.push(letter_seg(a, space_ink(t.space))),
-    }
+    // The letter, a pinned agent's too (what selects it here).
+    left.push(letter_seg(a, space_ink(t.space)));
     left.push(bold(a.title.clone(), "text"));
     // (The title first: the space takes what it leaves, cut, or goes.)
     let space = t.space.map(|s| s.label()).unwrap_or_default();

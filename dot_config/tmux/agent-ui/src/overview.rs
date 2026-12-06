@@ -127,11 +127,14 @@ fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
     feed.content(&view, &mut content);
     let o = opts(&base, text::now(), None, None, view.cur_win.clone());
     let mut f = render::layout(&view, &content, w, h, &o);
-    if let Some(win) = f.sel.clone().and_then(|k| windows_of(&feed.core.snapshot, &[k]).pop()) {
-        if let Some(lines) = capture::peek_now(tmux, &win, usize::from(f.pane.3).max(1)) {
-            content.peek = Some((win.id.clone(), lines));
-            f = render::layout(&view, &content, w, h, &o);
+    // The live pane: the window ⏎ would go to (an asking child's when the
+    // selected card stands in for one).
+    if let Some(win) = f.peek.clone().and_then(|k| windows_of(&feed.core.snapshot, &[k]).pop()) {
+        match capture::peek_now(tmux, &win, usize::from(f.pane.3).max(1)) {
+            Some(lines) => content.peek = Some((win.id.clone(), lines)),
+            None => content.gone = Some(win.id.clone()),
         }
+        f = render::layout(&view, &content, w, h, &o);
     }
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
     render::paint(&f, &mut buf);
@@ -221,7 +224,8 @@ impl Screen {
 
     fn lay(&mut self) -> io::Result<()> {
         let (w, h) = crossterm::terminal::size()?;
-        let o = opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone());
+        // The scroll moves from the last frame's only as far as needed.
+        let o = render::Opts { offs: self.frame.offs, ..opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone()) };
         self.frame = render::layout(&self.view, &self.content, w, h, &o);
         Ok(())
     }
@@ -286,28 +290,32 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     // The live pane's capture: the window asked for, and when next.
     let mut peek_at: Option<(String, Instant)> = None;
     loop {
-        let now = Instant::now();
-        // The selected agent's capture, every PEEK_EVERY, a new one at once
-        // (the last one stays, dimmed, until it lands).
-        match &s.nav.sel {
-            Some(k) if peek_at.as_ref().is_some_and(|(was, at)| was == k && now < *at) => {}
-            Some(k) => {
-                // (The list has no pane.)
-                if let Some(w) = windows_of(&feed.core.snapshot, std::slice::from_ref(k)).pop().filter(|_| s.frame.pane.3 > 0) {
-                    worker.ask(capture::Req(w, usize::from(s.frame.pane.3).max(1)));
-                }
-                peek_at = Some((k.clone(), now + capture::PEEK_EVERY));
-            }
-            None => {
-                peek_at = None;
-                relay |= s.content.peek.take().is_some();
-            }
-        }
         if relay {
             s.lay()?;
             if !term::readable(0, Duration::ZERO)? {
                 s.draw(&mut term)?;
             }
+        }
+        let now = Instant::now();
+        // The live pane's window (the frame just laid out: the selected
+        // card's target), every PEEK_EVERY, a new one at once (the last
+        // one stays, dimmed, until it lands). The list has no pane.
+        match s.frame.peek.clone() {
+            Some(k) if peek_at.as_ref().is_some_and(|(was, at)| *was == k && now < *at) => {}
+            Some(k) => {
+                match windows_of(&feed.core.snapshot, std::slice::from_ref(&k)).pop() {
+                    Some(w) => worker.ask(capture::Req(w, usize::from(s.frame.pane.3).max(1))),
+                    // (Not in the snapshot: no pane to show.)
+                    None if s.content.gone.as_ref() != Some(&k) => {
+                        s.content.gone = Some(k.clone());
+                        s.lay()?;
+                        s.draw(&mut term)?;
+                    }
+                    None => {}
+                }
+                peek_at = Some((k, now + capture::PEEK_EVERY));
+            }
+            None => peek_at = None,
         }
         let now = Instant::now();
         let mut wake = next.min(due.unwrap_or(next));
@@ -329,10 +337,19 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         }
         if captured {
             for capture::Got(k, lines) in worker.take() {
-                if let Some(lines) = lines.filter(|_| s.nav.sel.as_deref() == Some(k.as_str())) {
-                    s.content.peek = Some((k, lines));
-                    relay = true;
+                if s.frame.peek.as_deref() != Some(k.as_str()) {
+                    continue;
                 }
+                // A failed capture marks the pane gone (dimmed, said on
+                // the rail) instead of leaving the old rows looking live.
+                match lines {
+                    Some(lines) => {
+                        s.content.peek = Some((k, lines));
+                        s.content.gone = None;
+                    }
+                    None => s.content.gone = Some(k),
+                }
+                relay = true;
             }
         }
         if has_input {

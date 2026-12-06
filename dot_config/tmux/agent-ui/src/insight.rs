@@ -568,8 +568,9 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
     }
 }
 
-/// Keep `s`'s first `max` bytes at most, to a line end (else, one line
-/// longer than that, a char boundary): whether anything was cut.
+/// Keep `s`'s first `max` bytes at most: to a line end when that keeps at
+/// least half of them, else to a char boundary (a heading over one long
+/// paragraph keeps the paragraph's start): whether anything was cut.
 pub fn keep_head(s: &mut String, max: usize) -> bool {
     if s.len() <= max {
         return false;
@@ -578,7 +579,7 @@ pub fn keep_head(s: &mut String, max: usize) -> bool {
     while !s.is_char_boundary(at) {
         at -= 1;
     }
-    if let Some(nl) = s[..at].rfind('\n') {
+    if let Some(nl) = s[..at].rfind('\n').filter(|&nl| nl >= max / 2) {
         at = nl;
     }
     s.truncate(at);

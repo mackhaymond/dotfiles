@@ -190,20 +190,3 @@ pub fn board<'a>(vm: &'a ViewModel, o: BandOpts) -> Board<'a> {
     b.parked = vm.parked.iter().collect();
     b
 }
-
-/// Everything the overview must account for in a PREPARED view, keyed as
-/// the frame's covers are ((session, window id)): every agent and shell of
-/// every space, every pin, every desk tab, every parked row, and the kids
-/// riding on any of them.
-pub fn want(vm: &ViewModel, o: BandOpts) -> Vec<(String, String)> {
-    let mut roots: Vec<&Agent> = Vec::new();
-    for sp in bands::all_groups(vm) {
-        roots.extend(sp.agents.iter().chain(bands::shells_of(sp, o.shells)));
-    }
-    roots.extend(vm.pinned.iter().chain(&vm.desk).chain(vm.parked.iter().map(|p| &p.agent)));
-    let mut v: Vec<(String, String)> =
-        roots.iter().flat_map(|a| std::iter::once(*a).chain(&a.nested)).map(|a| (a.session.clone(), a.window_id.clone())).collect();
-    v.sort();
-    v.dedup();
-    v
-}

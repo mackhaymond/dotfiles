@@ -273,12 +273,20 @@ impl Nav {
             (Dir::Up, _) => (row > 0 || rel == 0).then(|| i.checked_sub(1)).flatten().map(|j| &f.cols[c][j]),
             (Dir::Down, _) => ((rel + 1) % per != 0 || rel + 1 == k * per).then(|| f.cols[c].get(i + 1)).flatten(),
             (_, Mode::List) => None,
-            (Dir::Left, _) => s.checked_sub(1).and_then(|s| at(c, s)).or_else(|| {
-                let k = (0..c).rev().find(|&k| !f.cols[k].is_empty())?;
-                let (off, subs, per, n) = grid(k);
-                at(k, ((n - off).min(subs * per) - 1) / per)
-            }),
-            (Dir::Right, _) => at(c, s + 1).or_else(|| (c + 1..4).find(|&k| !f.cols[k].is_empty()).and_then(|k| at(k, 0))),
+            // Past the first or last sub-column drawn, a column of several
+            // scrolls one sub-column; past its ends, the next column.
+            (Dir::Left, _) => s
+                .checked_sub(1)
+                .and_then(|s| at(c, s))
+                .or_else(|| (k > 1 && s == 0 && off > 0).then(|| &f.cols[c][i.saturating_sub(per)]))
+                .or_else(|| {
+                    let k = (0..c).rev().find(|&k| !f.cols[k].is_empty())?;
+                    let (off, subs, per, n) = grid(k);
+                    at(k, ((n - off).min(subs * per) - 1) / per)
+                }),
+            (Dir::Right, _) => at(c, s + 1)
+                .or_else(|| (k > 1 && s + 1 == k && off + k * per < f.cols[c].len()).then(|| &f.cols[c][(i + per).min(f.cols[c].len() - 1)]))
+                .or_else(|| (c + 1..4).find(|&k| !f.cols[k].is_empty()).and_then(|k| at(k, 0))),
         };
         if let Some(k) = to {
             self.sel = Some(k.clone());
