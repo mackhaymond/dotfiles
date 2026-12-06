@@ -1,26 +1,21 @@
-//! The overview as data: THE WALL ([`Wall`]). Every live agent is a TILE
-//! (asking, failed, done unseen, working, paused, back from a snooze, a
-//! parent with busy kids, and idle ones whose last activity is younger than
-//! the sidebar's fold threshold); everything else sits on the SHELF: the
-//! idle pins, the older idle agents, the shells, the spaces (their homes)
-//! and the parked count.
+//! The overview as data: THE BOARD ([`Board`]). Every agent (a spawn-tree
+//! root: a tab child rides on its root, [`Agent::nested`]) is a CARD in
+//! the column of its state ([`Col`]): NEEDS YOU (asking, failed), WORKING,
+//! DONE (finished, not seen yet), IDLE. Pins sit in their state's column
+//! like any other. Besides the cards: the shells, the spaces (their homes)
+//! and the parked count, for the shelf.
 //!
 //! Built from the view AS THE SIDEBAR PREPARES IT ([`prepare`]: kids folded
-//! under their roots, pins and desk tabs split out), so a tab child is never
-//! a tile of its own: it rides on its root's ([`Agent::nested`]).
+//! under their roots, pins and desk tabs split out).
 //!
-//! The tiles' order is STABLE: by space (THE space order, ⌘N) then window
-//! index. Attention never reshuffles them; it shows on the tile's border.
+//! Order inside a column: NEEDS YOU oldest first (agent-jump's order, the
+//! view's NEEDS YOU list); the others most recently active first.
 
 use crate::bands::{self, BandOpts};
 use crate::model::Cat;
-use crate::view::{space_order, Agent, Need, Parked, Scope, Space, ViewModel};
+use crate::view::{Agent, Need, Parked, Scope, Space, ViewModel};
 
-/// Fewer live tiles than this: the most recently active idle agents join
-/// the wall until it has this many (when that many exist).
-pub const MIN_TILES: usize = 3;
-
-/// What a tile is doing, as its border and title say it.
+/// What a card's agent is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Mood {
     /// Waits on Mack: a question or a permission prompt.
@@ -30,40 +25,71 @@ pub enum Mood {
     Done,
     /// A turn in progress (paused and rate-limited ones too).
     Working,
-    /// Nothing out (a young idle agent, one back from a snooze, a filler).
+    /// Nothing out.
     Idle,
 }
 
 impl Mood {
-    /// Needs Mack: a saturated border, never overflowed to the shelf.
+    /// Needs Mack (asking, failed).
     pub fn needs(self) -> bool {
         matches!(self, Mood::Asking | Mood::Failed)
     }
 
-    /// The order tiles are kept in when the wall is too small for all of
-    /// them (needs-you first, never dropped).
-    pub fn keep_rank(self) -> u8 {
+    /// Its column.
+    pub fn col(self) -> Col {
         match self {
-            Mood::Asking | Mood::Failed => 0,
-            Mood::Done => 1,
-            Mood::Working => 2,
-            Mood::Idle => 3,
+            Mood::Asking | Mood::Failed => Col::Needs,
+            Mood::Working => Col::Working,
+            Mood::Done => Col::Done,
+            Mood::Idle => Col::Idle,
         }
     }
 
-    /// The overflow chip's word.
-    pub fn word(self) -> &'static str {
+    /// Its colour (a selected card's edge, the rail's when it needs him).
+    pub fn hue(self) -> &'static str {
         match self {
-            Mood::Asking => "asking",
-            Mood::Failed => "failed",
-            Mood::Done => "done",
-            Mood::Working => "working",
-            Mood::Idle => "idle",
+            Mood::Asking => "yellow",
+            Mood::Failed => "red",
+            Mood::Done => "green",
+            Mood::Working => "blue",
+            Mood::Idle => "overlay2",
         }
     }
 }
 
-/// One tile: an agent (a spawn-tree root), its space, its NEEDS YOU entry
+/// A column of the board, left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Col {
+    Needs,
+    Working,
+    Done,
+    Idle,
+}
+
+impl Col {
+    pub const ALL: [Col; 4] = [Col::Needs, Col::Working, Col::Done, Col::Idle];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Col::Needs => "NEEDS YOU",
+            Col::Working => "WORKING",
+            Col::Done => "DONE",
+            Col::Idle => "IDLE",
+        }
+    }
+
+    /// The header dot's colour.
+    pub fn hue(self) -> &'static str {
+        match self {
+            Col::Needs => "yellow",
+            Col::Working => "blue",
+            Col::Done => "green",
+            Col::Idle => "overlay2",
+        }
+    }
+}
+
+/// One card: an agent (a spawn-tree root), its space, its NEEDS YOU entry
 /// (its own, or the one it stands in for an asking child).
 #[derive(Debug, Clone)]
 pub struct Tile<'a> {
@@ -71,42 +97,34 @@ pub struct Tile<'a> {
     pub space: Option<&'a Space>,
     pub need: Option<&'a Need>,
     pub mood: Mood,
-    /// Idle and on the wall only to fill it up to [`MIN_TILES`].
-    pub filler: bool,
 }
 
 impl Tile<'_> {
-    /// The window the tile acts on: an asking child's when it stands in for
+    /// The window the card acts on: an asking child's when it stands in for
     /// one ([`Need::target`]), else its own.
     pub fn target(&self) -> &Agent {
         self.need.map_or(self.agent, Need::target)
     }
-
-    /// Idle longer than [`QUIET_AFTER`] (or since when unknown): its body is
-    /// drawn a step dimmer and its row of the wall may be shorter.
-    pub fn quiet(&self, now: f64) -> bool {
-        self.mood == Mood::Idle && self.agent.since.is_none_or(|s| now - (s as f64) > QUIET_AFTER)
-    }
 }
-
-/// Idle this long (seconds): a quiet tile.
-pub const QUIET_AFTER: f64 = 1800.0;
 
 /// The overview's content, before any geometry.
 #[derive(Debug, Clone, Default)]
-pub struct Wall<'a> {
-    /// Every tile in the stable order (fillers included).
-    pub tiles: Vec<Tile<'a>>,
-    /// Idle pins, pin order.
-    pub pinned: Vec<&'a Agent>,
-    /// The other idle agents, most recently active first.
-    pub idle: Vec<&'a Agent>,
+pub struct Board<'a> {
+    /// The cards, by column ([`Col::ALL`]'s order), each in its order.
+    pub cols: [Vec<Tile<'a>>; 4],
     /// Every shell, by space then window index.
     pub shells: Vec<&'a Agent>,
     /// The spaces the dock lists (each one's home), ⌘N order.
     pub spaces: Vec<&'a Space>,
     /// The parked rows: counted, never drawn one by one.
     pub parked: Vec<&'a Parked>,
+}
+
+impl<'a> Board<'a> {
+    /// Every card, column by column.
+    pub fn cards(&self) -> impl Iterator<Item = &Tile<'a>> {
+        self.cols.iter().flatten()
+    }
 }
 
 /// The sidebar's view as the overview reads it: every space (all scope),
@@ -135,74 +153,42 @@ fn mood(a: &Agent, need: Option<&Need>) -> Mood {
     }
 }
 
-/// On the wall by itself: anything but plain idle, or idle and active
-/// within `fold_after` (0: nothing folds, every idle agent is young).
-fn live(a: &Agent, m: Mood, o: BandOpts) -> bool {
-    if m != Mood::Idle || bands::marked(a) {
-        return true;
-    }
-    o.fold_after <= 0 || a.since.is_some_and(|s| o.now - (s as f64) < o.fold_after as f64)
-}
-
-/// The stable order: THE space order, then the space's name, then the
-/// window index.
-fn place_key(t: &Tile) -> ((bool, Option<u32>), String, u32) {
-    (t.space.map_or((true, None), space_order), t.space.map_or_else(|| t.agent.session.clone(), |s| s.name.clone()), t.agent.index)
-}
-
-/// THE WALL of a PREPARED view ([`prepare`]).
-pub fn wall<'a>(vm: &'a ViewModel, o: BandOpts) -> Wall<'a> {
-    let mut w = Wall::default();
+/// THE BOARD of a PREPARED view ([`prepare`]).
+pub fn board<'a>(vm: &'a ViewModel, o: BandOpts) -> Board<'a> {
+    let mut b = Board::default();
     let mut seen = std::collections::HashSet::new();
-    let pinned: std::collections::HashSet<&str> = vm.pinned.iter().map(|a| a.window_id.as_str()).collect();
     let groups = bands::all_groups(vm);
     // Every root once: the spaces' agents, the pins, the desk tabs.
     let roots = groups.iter().flat_map(|sp| sp.agents.iter()).chain(&vm.pinned).chain(&vm.desk);
-    let mut quiet: Vec<&'a Agent> = Vec::new();
     for a in roots {
         if !seen.insert(a.window_id.as_str()) {
             continue;
         }
         if a.state.is_empty() {
             // (The client's own stateless window in the classic view: a shell.)
-            w.shells.push(a);
+            b.shells.push(a);
             continue;
         }
         let need = vm.needs.iter().find(|n| n.agent.window_id == a.window_id);
         let m = mood(a, need);
-        if live(a, m, o) {
-            w.tiles.push(Tile { agent: a, space: bands::space_of(vm, a), need, mood: m, filler: false });
-        } else {
-            quiet.push(a);
-        }
+        b.cols[m.col() as usize].push(Tile { agent: a, space: bands::space_of(vm, a), need, mood: m });
     }
-    // Too few: the most recently active idle ones fill the wall up.
-    quiet.sort_by_key(|a| (a.since.is_none(), std::cmp::Reverse(a.since), crate::view::id_num(&a.window_id)));
-    while w.tiles.len() < MIN_TILES && !quiet.is_empty() {
-        let a = quiet.remove(0);
-        let need = vm.needs.iter().find(|n| n.agent.window_id == a.window_id);
-        w.tiles.push(Tile { agent: a, space: bands::space_of(vm, a), need, mood: mood(a, need), filler: true });
+    let jump = |t: &Tile| vm.needs.iter().position(|n| n.agent.window_id == t.agent.window_id).unwrap_or(usize::MAX);
+    let id = |t: &Tile| crate::view::id_num(&t.agent.window_id);
+    b.cols[Col::Needs as usize].sort_by_key(|t| (jump(t), t.agent.since.unwrap_or(i64::MAX), id(t)));
+    for c in &mut b.cols[1..] {
+        c.sort_by_key(|t| (t.agent.since.is_none(), std::cmp::Reverse(t.agent.since), id(t)));
     }
-    w.tiles.sort_by_key(place_key);
-    for a in quiet {
-        if pinned.contains(a.window_id.as_str()) {
-            continue;
-        }
-        w.idle.push(a);
-    }
-    // The idle pins in pin order (the live ones are tiles).
-    let tiled: std::collections::HashSet<&str> = w.tiles.iter().map(|t| t.agent.window_id.as_str()).collect();
-    w.pinned = vm.pinned.iter().filter(|a| !tiled.contains(a.window_id.as_str()) && !a.state.is_empty()).collect();
     for sp in &groups {
         for s in bands::shells_of(sp, o.shells) {
             if seen.insert(s.window_id.as_str()) {
-                w.shells.push(s);
+                b.shells.push(s);
             }
         }
     }
-    w.spaces = bands::space_list(vm);
-    w.parked = vm.parked.iter().collect();
-    w
+    b.spaces = bands::space_list(vm);
+    b.parked = vm.parked.iter().collect();
+    b
 }
 
 /// Everything the overview must account for in a PREPARED view, keyed as

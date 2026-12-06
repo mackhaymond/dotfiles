@@ -2,62 +2,84 @@
 //! screen out ([`Frame`]). No I/O.
 //!
 //! ```text
-//!  OVERVIEW · 3 working · 1 needs you · 5 idle · 9 parked    16:20 · ←↑↓→ move · … · esc back to main
-//! ────────────────────────────────────────────────────────────────────────────────────────────────
-//! ┌─ tile ─────────────────┐┌─ tile ─────────────────┐┌─ tile ─────────────────┐
-//! │                        ││                        ││                        │
-//! └────────────────────────┘└────────────────────────┘└────────────────────────┘
-//!  PINNED  ⌥W 1 d CCI Hartree 1h   …
-//!  IDLE  k Weekly Bus Factor 15h  …                       SPACES  ⌘1 main  ⌘2 tmux   PARKED 9
+//!  OVERVIEW · 3 working · 1 needs you · 5 idle       16:20 · ←→↑↓ move · … · esc back
+//! ────────────────────────────────────────────────────────────────────────────────────
+//!  ● NEEDS YOU 1        ● WORKING 2          ● DONE 0             ● IDLE 5
+//! ▎ ◆ y Agent coll… main  ◆ k Board     main                        ◆ d CCI…   cs35l
+//! ▎ Can I delete…    4m   40% tests       2m                        The fix is in.  1h
+//!                                                                    +3 more
+//! ━━ y  Agent collaboration · main · live ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ● kid task ━━
+//! (the selected agent's pane, live, its newest rows)
+//!  SHELLS  e zsh  │  SPACES  ⌘1 main  ⌘2 tmux  │  PARKED 9
 //! ```
 //!
-//! The header line and its rule; the WALL ([`super::model::wall`], laid
-//! out by [`super::grid`], each tile by [`super::tile`]) filling everything
-//! between them and the SHELF ([`super::shelf`]) at the bottom. More tiles
-//! than the wall holds at the minimum sizes: the least urgent go to the
-//! shelf as chips (needs-you never do), the rest keep their stable order.
+//! The header line and its rule; the BOARD band ([`super::model::board`]:
+//! four columns, NEEDS YOU, WORKING, DONE, IDLE, each a header and its
+//! cards, [`super::card`]); the LIVE rail (the selected card's agent, its
+//! tab children as chips on the right) and the LIVE PANE (that agent's
+//! pane, its newest rows, as the capture worker last read it) filling the
+//! rest; the SHELF ([`super::shelf`]) on the last row.
 //!
-//! PEEK: one tile, the selected agent's, over the whole wall area, its
-//! body the pane's live colour capture; the shelf stays.
+//! An empty column is only as wide as its header; the others share the
+//! rest by how many sub-columns of cards each lays out ([`plan`]: the
+//! counts that make the band the shortest), a column's cards filling one
+//! sub-column top to bottom, then the next. The band is as tall as its
+//! tallest column wants, at most [`BAND_CAP`] of the screen and never so
+//! tall the pane gets under [`PANE_MIN`] rows; a column with more cards
+//! than fit scrolls to keep the selection in view, a dim `+N more` on its
+//! last row.
 //!
 //! A window under [`LIST_W`] x [`LIST_H`]: a list of one-line rows.
 
+use super::card::{self, covering, go, letter_seg, space_ink};
 use super::feed::Content;
-use super::grid;
-use super::model::{self, Mood, Tile};
+use super::model::{self, Col, Tile};
 use super::shelf;
-use super::tile::{self, covering, go, letter_seg, space_ink, Cx};
 use crate::bands::BandOpts;
 use crate::menu::letters::Letter;
 use crate::model::Cat;
-use crate::sidebar::layout::{self as sl, bold, fit, seg, width, Ink, Seg, Target};
+use crate::sidebar::layout::{self as sl, bold, cat_hue, clip_segs, fit, seg, width, Hue, Ink, Seg, Target};
 use crate::view::ViewModel;
 use ratatui::buffer::Buffer;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 
 /// The header's rows (the title line and its rule).
 pub const TOP: u16 = 2;
 /// Smaller than this: the list.
-pub const LIST_W: u16 = 40;
-pub const LIST_H: u16 = 12;
-/// The selection's ground (a chip or a list row) and a selected tile's
-/// border when nothing louder colours it.
-const SEL_BG: &str = "sel";
-const SEL_EDGE: &str = "lavender";
+pub const LIST_W: u16 = 100;
+pub const LIST_H: u16 = 20;
+/// The band's most, as a share of the screen's height (2/5).
+pub const BAND_CAP: (u16, u16) = (2, 5);
+/// The live pane's fewest rows (the band shrinks first).
+pub const PANE_MIN: u16 = 8;
+/// Between two columns.
+const GAP: usize = 1;
+/// A card's rows, and with the gap under it.
+pub const CARD_H: u16 = 2;
+const CARD_STEP: usize = 3;
+/// A card's narrowest (more sub-columns only while they stay this wide)
+/// and widest.
+pub const CARD_MIN: usize = 44;
+pub const CARD_MAX: usize = 72;
+/// The selection's ground in the list.
+const SEL_BG: Hue = "sel";
+/// The rail when nothing needs him.
+const RAIL: Hue = "surface2";
 
 /// What a hit is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitKind {
-    /// A tile (the whole of it).
-    Tile,
-    /// A kid's row inside its root's tile: a click goes to the kid; arrows
-    /// skip it.
+    /// A card (both its rows), or a card's row in the list.
+    Card,
+    /// The live rail and pane: a click goes to the selected agent.
+    Pane,
+    /// A tab child's chip on the rail.
     Kid,
-    /// A shelf chip, or a row of the small-window list.
+    /// A shelf chip (a shell, a space), or a shell's row in the list.
     Chip,
 }
 
-/// Something a press or the selection lands on.
+/// Something a press lands on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub x: u16,
@@ -71,7 +93,7 @@ pub struct Hit {
     pub key: String,
     pub letter: Option<Letter>,
     pub kind: HitKind,
-    /// A tile whose agent needs him (asking, failed).
+    /// A card whose agent needs him (asking, failed).
     pub needs: bool,
 }
 
@@ -89,22 +111,11 @@ pub struct Line {
     pub segs: Vec<Seg>,
 }
 
-/// A tile as placed (paint redraws a selected one's border heavy).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Placed {
-    pub key: String,
-    pub cell: grid::Cell,
-    pub mood: Mood,
-    /// An old idle tile ([`Tile::quiet`]).
-    pub quiet: bool,
-}
-
 /// How the frame is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
-    Wall,
-    Peek,
+    Board,
     List,
 }
 
@@ -116,29 +127,29 @@ pub struct Frame {
     pub mode: Mode,
     pub lines: Vec<Line>,
     pub hits: Vec<Hit>,
-    /// The accounting: one entry per agent or shell each tile, chip or
-    /// count stands for, keyed (session, window id).
+    /// The accounting: one entry per agent or shell each card, chip, `+N
+    /// more` or count stands for, keyed (session, window id).
     pub covers: Vec<(String, String)>,
-    /// A spinner is on screen: redraw on the spinner's clock.
-    pub spin: bool,
-    /// The tiles drawn, in order.
-    pub tiles: Vec<Placed>,
-    /// The wall's tiles (drawn on the wall, or the wall's when peeking) in
-    /// order, and whether each needs him: what ⇥ cycles through.
-    pub order: Vec<(String, bool)>,
-    /// The wall's area (x, y, w, h).
-    pub wall: (u16, u16, u16, u16),
-    /// The shelf's first row and how many.
-    pub shelf: (u16, u16),
-    /// The drawn tiles whose body is a pane tail (the loop refreshes them).
-    pub tails: Vec<String>,
-    /// The window peeked, when this is a peek frame.
-    pub peek: Option<String>,
+    /// Every card's key by column ([`Col::ALL`]'s order), in order, drawn
+    /// or scrolled out: what the arrows and ⇥ walk.
+    pub cols: [Vec<String>; 4],
+    /// Each column's first card drawn (its scroll), its sub-columns and
+    /// the cards in each: card `i` is in sub-column `(i - off) / per`,
+    /// row `(i - off) % per`.
+    pub offs: [usize; 4],
+    pub subs: [usize; 4],
+    pub per: [usize; 4],
+    /// The selected card: the one asked for while it is on the board, else
+    /// the default ([`pick`]).
+    pub sel: Option<String>,
+    /// The band (first row, rows), the live pane's area (x, y, w, h: the
+    /// rail is the row above it) and the shelf's row.
+    pub band: (u16, u16),
+    pub pane: (u16, u16, u16, u16),
+    pub shelf: u16,
     /// Every lettered agent and shell of the VIEW, drawn or not, and where
     /// its letter goes.
     pub letters: Vec<(Letter, Target)>,
-    pub fold_after: i64,
-    pub stale_after: i64,
 }
 
 impl Frame {
@@ -147,8 +158,8 @@ impl Frame {
         self.hit_at(x, y).map(|h| h.target.clone())
     }
 
-    /// The hit at (x, y): the smallest holding it (a kid's row inside its
-    /// tile is the kid).
+    /// The hit at (x, y): the smallest holding it (a kid's chip on the rail
+    /// is the kid).
     pub fn hit_at(&self, x: u16, y: u16) -> Option<&Hit> {
         self.hits.iter().filter(|h| h.contains(x, y)).min_by_key(|h| u32::from(h.w) * u32::from(h.h))
     }
@@ -157,43 +168,15 @@ impl Frame {
         self.letters.iter().find(|(k, _)| *k == l).map(|(_, t)| t)
     }
 
+    /// The hit of `key`: its card's when it has one.
     pub fn hit(&self, key: &str) -> Option<&Hit> {
-        self.hits.iter().find(|h| h.key == key)
+        self.hits.iter().find(|h| h.key == key && h.kind == HitKind::Card).or_else(|| self.hits.iter().find(|h| h.key == key))
     }
 
-    /// The cells a spinner glyph is drawn in: a segment that is the glyph
-    /// alone (or with one space after it), as the titles, the steps and the
-    /// kids draw it ([`respin`] turns only these).
-    pub fn spin_cells(&self) -> Vec<(u16, u16)> {
-        let mut out = Vec::new();
-        for l in &self.lines {
-            let mut x = usize::from(l.x);
-            for s in &l.segs {
-                let g = s.text.strip_suffix(' ').unwrap_or(&s.text);
-                if sl::SPIN.contains(&g) {
-                    out.push((x as u16, l.y));
-                }
-                x += crate::text::wez::dwidth(&s.text);
-            }
-        }
-        out
+    /// Where card `key` is: (column, place in it).
+    pub fn place(&self, key: &str) -> Option<(usize, usize)> {
+        self.cols.iter().enumerate().find_map(|(c, ks)| ks.iter().position(|k| k == key).map(|i| (c, i)))
     }
-}
-
-/// The spinner's next step on a painted `buf`: each of `cells` holding a
-/// spinner glyph gets glyph `spin` → anything changed. (The 125 ms tick:
-/// no layout, no wrapping, the rest of the screen as it is.)
-pub fn respin(buf: &mut Buffer, cells: &[(u16, u16)], spin: usize) -> bool {
-    let g = sl::SPIN[spin % sl::SPIN.len()];
-    let mut changed = false;
-    for &(x, y) in cells {
-        let Some(c) = buf.cell_mut((x, y)) else { continue };
-        if sl::SPIN.contains(&c.symbol()) && c.symbol() != g {
-            c.set_symbol(g);
-            changed = true;
-        }
-    }
-    changed
 }
 
 /// What the frame needs besides the view and its content.
@@ -201,7 +184,6 @@ pub fn respin(buf: &mut Buffer, cells: &[(u16, u16)], spin: usize) -> bool {
 pub struct Opts {
     /// The clock the ages are measured from (None: the view's).
     pub now: Option<f64>,
-    pub spin: usize,
     /// `@space_fold_hours` and `@agent_stale_after` in seconds as the
     /// sidebar's status block read them; None: the defaults.
     pub fold_after: Option<i64>,
@@ -210,8 +192,18 @@ pub struct Opts {
     pub clock: String,
     /// Why the last jump failed: on the header until the next key.
     pub msg: Option<String>,
-    /// The window to peek (Space), when peeking.
-    pub peek: Option<String>,
+    /// The card selected, and the client's own window (the default's).
+    pub sel: Option<String>,
+    pub here: Option<String>,
+}
+
+/// The default selection: `want` while it is a card, else the first
+/// needs-you card, else the client's own tab's (`here`), else the first
+/// working card, else the first card.
+pub fn pick(b: &model::Board, want: Option<&str>, here: Option<&str>) -> Option<String> {
+    let has = |k: &&str| b.cards().any(|t| t.agent.window_id == *k);
+    let first = |c: Col| b.cols[c as usize].first().map(|t| t.agent.window_id.as_str());
+    want.filter(has).or_else(|| first(Col::Needs)).or_else(|| here.filter(has)).or_else(|| first(Col::Working)).or_else(|| b.cards().next().map(|t| t.agent.window_id.as_str())).map(str::to_string)
 }
 
 /// The whole screen.
@@ -225,188 +217,263 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
         stale_after: opts.stale_after.unwrap_or(crate::view::STALE_AFTER_DEFAULT),
         shells: prepared.shells,
     };
-    (f.fold_after, f.stale_after) = (bo.fold_after, bo.stale_after);
     f.letters = letters(&prepared);
-    let wall = model::wall(&prepared, bo);
-    let cx = Cx { now, spin: opts.spin, content };
-    let peeking = opts.peek.as_deref().filter(|k| wall.tiles.iter().any(|t| t.agent.window_id == *k) || prepared.agents().chain(&prepared.pinned).chain(&prepared.desk).any(|a| a.window_id == *k));
-    f.lines.extend(header(view, &prepared, &wall, usize::from(width), opts, peeking.is_some()));
+    let b = model::board(&prepared, bo);
+    for (c, ts) in b.cols.iter().enumerate() {
+        f.cols[c] = ts.iter().map(|t| t.agent.window_id.clone()).collect();
+    }
+    f.sel = pick(&b, opts.sel.as_deref(), opts.here.as_deref());
+    f.lines.extend(header(view, &prepared, &b, usize::from(width), opts));
     if height <= TOP || width == 0 {
         f.lines.retain(|l| l.y < height);
         for l in &mut f.lines {
-            l.segs = sl::clip_segs(std::mem::take(&mut l.segs), usize::from(width));
+            l.segs = clip_segs(std::mem::take(&mut l.segs), usize::from(width));
         }
         return f;
     }
     if width < LIST_W || height < LIST_H {
-        list(&mut f, &wall, &prepared, cx);
+        list(&mut f, &b, &prepared, now);
         return f;
     }
-    let (w, h) = (width, height - TOP);
-    // The shelf's rows: its sections without overflow first, then again
-    // with it (the overflow needs the wall's capacity, which needs the
-    // shelf's rows).
-    let max_rows = shelf::MAX_ROWS.min(usize::from(h) / 4).max(1);
-    let mut srows = shelf::rows_for(&shelf::sections(&wall, &[], &prepared, now), usize::from(w), max_rows);
-    let keep = |rows: usize| plan(&wall.tiles, now, w, h - rows as u16);
-    let mut p = keep(srows);
-    let with = |over: &[usize]| {
-        let ts: Vec<&Tile> = over.iter().map(|&i| &wall.tiles[i]).collect();
-        shelf::rows_for(&shelf::sections(&wall, &ts, &prepared, now), usize::from(w), max_rows)
-    };
-    let need = with(&p.over);
-    if need != srows {
-        srows = need;
-        p = keep(srows);
-    }
-    let Plan { big, strip, over, strip_h } = p;
-    let wall_h = h - srows as u16;
-    f.wall = (0, TOP, w, wall_h);
-    let mut shown: Vec<usize> = big.iter().chain(&strip).copied().collect();
-    shown.sort_unstable();
-    f.order = shown.iter().map(|&i| (wall.tiles[i].agent.window_id.clone(), wall.tiles[i].mood.needs())).collect();
-    let peek_tile = peeking.and_then(|k| wall.tiles.iter().find(|t| t.agent.window_id == k).cloned());
-    let peek_tile = peek_tile.or_else(|| {
-        // A chip's agent peeked: a tile of its own for the peek.
-        let k = peeking?;
-        let a = prepared.agents().chain(&prepared.pinned).chain(&prepared.desk).find(|a| a.window_id == k)?;
-        Some(Tile { agent: a, space: crate::bands::space_of(&prepared, a), need: None, mood: Mood::Idle, filler: true })
-    });
-    if let Some(t) = peek_tile {
-        f.mode = Mode::Peek;
-        f.peek = Some(t.agent.window_id.clone());
-        let cell = grid::Cell { x: 0, y: TOP, w, h: wall_h };
-        let d = tile::draw(&t, cell, cx, true);
-        place(&mut f, &t, cell, d, now);
-        // The tiles not drawn are still accounted for: the wall's.
-        for &i in shown.iter() {
-            if wall.tiles[i].agent.window_id != t.agent.window_id {
-                f.covers.extend(covering(wall.tiles[i].agent));
-            }
-        }
-    } else if shown.is_empty() {
-        empty(&mut f, w, wall_h);
-    } else {
-        let big_h = wall_h - strip_h;
-        let quiet: Vec<bool> = big.iter().map(|&i| wall.tiles[i].quiet(now)).collect();
-        let cells = grid::cells(&quiet, 0, TOP, w, big_h);
-        let strip_cells = grid::row(strip.len(), 0, TOP + big_h, w, strip_h);
-        for (&i, cell) in big.iter().zip(cells).chain(strip.iter().zip(strip_cells)) {
-            let t = &wall.tiles[i];
-            let d = tile::draw(t, cell, cx, false);
-            place(&mut f, t, cell, d, now);
-        }
-    }
-    let over_tiles: Vec<&Tile> = over.iter().map(|&i| &wall.tiles[i]).collect();
-    let secs = shelf::sections(&wall, &over_tiles, &prepared, now);
-    let sy = TOP + wall_h;
-    f.shelf = (sy, srows as u16);
-    let rows = shelf::draw(secs, usize::from(w), srows, sy);
-    let drawn = rows.len();
-    for (k, r) in rows.into_iter().enumerate() {
-        f.lines.push(Line { x: 0, y: sy + k as u16, segs: r.segs });
-        f.hits.extend(r.hits);
-        f.covers.extend(r.covers);
-    }
-    for k in drawn..srows {
-        f.lines.push(Line { x: 0, y: sy + k as u16, segs: vec![seg(" ".repeat(usize::from(w)), "text")] });
-    }
+    let w = usize::from(width);
+    // The rows: the band, the rail, the pane, the shelf.
+    let avail = height - TOP - 1;
+    let p = plan(&b, w);
+    let most = p.per.iter().copied().max().unwrap_or(0).max(1);
+    let wanted = 1 + (CARD_STEP * most - 1) as u16;
+    let cap = (height * BAND_CAP.0 / BAND_CAP.1).max(1 + CARD_H);
+    let band = wanted.min(cap).min(avail.saturating_sub(1 + PANE_MIN)).max(1 + CARD_H);
+    f.band = (TOP, band);
+    board(&mut f, &b, &p, content, now);
+    let rail = TOP + band;
+    let pane_h = avail - band - 1;
+    f.pane = (0, rail + 1, width, pane_h);
+    let sel = f.sel.as_deref().and_then(|k| b.cards().find(|t| t.agent.window_id == k));
+    live(&mut f, sel, content, w, rail);
+    f.shelf = height - 1;
+    let r = shelf::draw(shelf::sections(&b, &prepared), w, f.shelf);
+    f.lines.push(Line { x: 0, y: f.shelf, segs: r.segs });
+    f.hits.extend(r.hits);
+    f.covers.extend(r.covers);
     f
 }
 
-/// No agent at all: one quiet panel over the wall (never a blank screen).
-fn empty(f: &mut Frame, w: u16, h: u16) {
-    let (w, h) = (usize::from(w), usize::from(h));
-    let e = |s: String| seg(s, tile::EDGE);
-    f.lines.push(Line { x: 0, y: TOP, segs: vec![e(format!("┌{}┐", "─".repeat(w - 2)))] });
-    for i in 1..h - 1 {
-        let t = if i == (h - 1) / 2 { crate::text::wez::clip("no agents running · the spaces are on the shelf", w - 4) } else { String::new() };
-        let pad = (w - 4 - crate::text::wez::dwidth(&t)) / 2;
-        let mid = fit(w - 4, vec![seg(" ".repeat(pad), "text"), seg(t, sl::PLACEHOLDER)], vec![], None);
-        let mut v = vec![e("│ ".into())];
-        v.extend(mid);
-        v.push(e(" │".into()));
-        f.lines.push(Line { x: 0, y: TOP + i as u16, segs: v });
-    }
-    f.lines.push(Line { x: 0, y: TOP + h as u16 - 1, segs: vec![e(format!("└{}┘", "─".repeat(w - 2)))] });
+/// A column's header: its dot, name and count (dim when empty).
+fn head(col: Col, n: usize) -> Vec<Seg> {
+    let (dot, name) = if n == 0 { ("overlay", "overlay") } else { (col.hue(), "text") };
+    vec![seg(" ", "text"), bold("● ", dot), bold(col.name(), name), seg(format!("  {n}"), "overlay2")]
 }
 
-/// A tile drawn into the frame.
-fn place(f: &mut Frame, t: &Tile, cell: grid::Cell, d: tile::Drawn, now: f64) {
-    f.lines.extend(d.lines);
-    f.hits.extend(d.hits);
-    f.covers.extend(d.covers);
-    f.spin |= d.spin;
-    if d.tail {
-        f.tails.push(t.agent.window_id.clone());
-    }
-    f.tiles.push(Placed { key: t.agent.window_id.clone(), cell, mood: t.mood, quiet: t.quiet(now) });
-}
-
-/// The quiet strip's tiles: this tall (title border, headline, You, three
-/// lines of reply, footer border), at least [`grid::MIN_W`] wide.
-pub const STRIP_H: u16 = 7;
-/// A lone active tile is at most about this wide: quiet ones join it.
-const LONE_W: u16 = 110;
-
-/// Where the wall's tiles go (indices into the wall's, each list in the
-/// stable order): the BIG grid, the quiet STRIP under it, the shelf.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// How the band's width is shared ([`plan`]).
+#[derive(Debug, Clone, Default)]
 struct Plan {
-    big: Vec<usize>,
-    strip: Vec<usize>,
-    over: Vec<usize>,
-    /// The strip's height (0: no strip).
-    strip_h: u16,
+    /// Each column's width.
+    w: [usize; 4],
+    /// Its sub-columns (0 for an empty column).
+    k: [usize; 4],
+    /// Its cards per sub-column with nothing cut: `ceil(n / k)`.
+    per: [usize; 4],
 }
 
-/// The wall's plan in `w` x `wh`. ACTIVE tiles (needs-you, failed, done,
-/// working, idle within [`super::model::QUIET_AFTER`]) take the big grid;
-/// QUIET ones (older idle) one strip of short tiles under it, as many
-/// across as fit, the rest the shelf's. No active tile: the most recent
-/// quiet ones are promoted (never an empty wall); a lone active tile: the
-/// next most recent beside it, so it is at most about [`LONE_W`] wide.
-fn plan(tiles: &[Tile], now: f64, w: u16, wh: u16) -> Plan {
-    let (active, quiet): (Vec<usize>, Vec<usize>) = (0..tiles.len()).partition(|&i| !tiles[i].quiet(now));
-    // The quiet ones, most recent first.
-    let mut recent = quiet.clone();
-    recent.sort_by_key(|&i| (std::cmp::Reverse(tiles[i].agent.since.unwrap_or(i64::MIN)), i));
-    let promote = match active.len() {
-        0 => model::MIN_TILES,
-        1 if w >= LONE_W + grid::MIN_W => usize::from(w.div_ceil(LONE_W)) - 1,
-        _ => 0,
+/// The band's columns: an empty one only as wide as its header (and a
+/// gutter); the rest of the width shared among the others by how many
+/// sub-columns of cards each takes, the counts that make the band the
+/// shortest with cards at least [`CARD_MIN`] wide; a card at most
+/// [`CARD_MAX`] (what is left over stays blank on the right).
+fn plan(b: &model::Board, w: usize) -> Plan {
+    let n: [usize; 4] = std::array::from_fn(|c| b.cols[c].len());
+    let mut p = Plan::default();
+    for (c, col) in Col::ALL.into_iter().enumerate() {
+        if n[c] == 0 {
+            p.w[c] = width(&head(col, 0)) + 2;
+        }
     }
-    .min(recent.len());
-    let mut big: Vec<usize> = active.iter().copied().chain(recent[..promote].iter().copied()).collect();
-    big.sort_unstable();
-    let rest: Vec<usize> = recent[promote..].to_vec();
-    let min_big = if w < grid::ONE_COLUMN_UNDER { grid::MIN_H_NARROW } else { grid::MIN_H };
-    // (The strip only when the big grid keeps every tile it would hold
-    // without it: a quiet tile never pushes an active one to the shelf.)
-    let strip_h = if !rest.is_empty() && wh >= STRIP_H + min_big && grid::fits(w, wh - STRIP_H) >= big.len().min(grid::fits(w, wh)) { STRIP_H } else { 0 };
-    let across = if strip_h > 0 { usize::from((w / grid::MIN_W).max(1)) } else { 0 };
-    let mut strip: Vec<usize> = rest.iter().take(across).copied().collect();
-    strip.sort_unstable();
-    let big_h = wh - strip_h;
-    let (keep, over_big) = split(tiles, &big, grid::fits(w, big_h), grid::most(w, big_h));
-    let mut over: Vec<usize> = over_big.into_iter().chain(rest.iter().skip(across).copied()).collect();
-    over.sort_unstable();
-    Plan { big: keep, strip, over, strip_h }
+    let full: Vec<usize> = (0..4).filter(|&c| n[c] > 0).collect();
+    let Some(most) = full.iter().map(|&c| n[c]).max() else { return p };
+    let room = w.saturating_sub(p.w.iter().sum::<usize>() + 3 * GAP);
+    // The least height whose sub-columns all fit (else one each).
+    for h in 1..=most {
+        let k: Vec<usize> = full.iter().map(|&c| n[c].div_ceil(h)).collect();
+        let subs: usize = k.iter().sum();
+        if subs * CARD_MIN + (subs - full.len()) * GAP <= room || h == most {
+            for (&c, &k) in full.iter().zip(&k) {
+                p.k[c] = k;
+                p.per[c] = n[c].div_ceil(k);
+            }
+            break;
+        }
+    }
+    let subs: usize = p.k.iter().sum();
+    let cells = room.saturating_sub((subs - full.len()) * GAP);
+    let cw = (cells / subs).min(CARD_MAX);
+    let mut spare = if cw == CARD_MAX { 0 } else { cells - cw * subs };
+    for &c in &full {
+        let extra = spare.min(p.k[c]);
+        spare -= extra;
+        p.w[c] = p.k[c] * cw + (p.k[c] - 1) * GAP + extra;
+    }
+    p
 }
 
-/// Of the tiles `idx` (in order), those kept on a grid holding `cap` and
-/// the rest: needs-you always kept (up to `most`, all the grid holds
-/// squeezed: past that not even they fit); then done, working, idle, the
-/// stable order breaking ties.
-fn split(tiles: &[Tile], idx: &[usize], cap: usize, most: usize) -> (Vec<usize>, Vec<usize>) {
-    let needs = idx.iter().filter(|&&i| tiles[i].mood.needs()).count();
-    let cap = cap.max(needs).min(most);
-    let mut rank: Vec<usize> = idx.to_vec();
-    rank.sort_by_key(|&i| (tiles[i].mood.keep_rank(), tiles[i].filler, i));
-    let mut keep: Vec<usize> = rank[..cap.min(rank.len())].to_vec();
-    keep.sort_unstable();
-    let over = idx.iter().copied().filter(|i| !keep.contains(i)).collect();
-    (keep, over)
+/// A column `w` wide's `k` sub-columns: each one's x (from the column's)
+/// and width.
+fn sub_cols(w: usize, k: usize) -> Vec<(usize, usize)> {
+    let k = k.max(1);
+    let cells = w.saturating_sub((k - 1) * GAP);
+    let mut x = 0;
+    (0..k)
+        .map(|s| {
+            let cw = cells / k + usize::from(s < cells % k);
+            let at = x;
+            x += cw + GAP;
+            (at, cw)
+        })
+        .collect()
+}
+
+/// The four columns, their headers and cards: a column's cards fill its
+/// first sub-column top to bottom, then the next.
+fn board(f: &mut Frame, b: &model::Board, p: &Plan, content: &Content, now: f64) {
+    let (y0, band) = f.band;
+    let rows = usize::from(band - 1);
+    let fits = (rows + 1) / CARD_STEP;
+    let mut x = 0usize;
+    for (c, col) in Col::ALL.into_iter().enumerate() {
+        let ts = &b.cols[c];
+        let cw = p.w[c];
+        f.lines.push(Line { x: x as u16, y: y0, segs: fit(cw, head(col, ts.len()), vec![], None) });
+        f.covers.extend(ts.iter().flat_map(|t| covering(t.agent)));
+        if ts.is_empty() {
+            x += cw + GAP;
+            continue;
+        }
+        // The cards that fit, scrolled to keep the selection in view.
+        let k = p.k[c];
+        let (per, more) = if p.per[c] <= fits.max(1) { (p.per[c], false) } else { ((rows / CARD_STEP).max(1), true) };
+        let shown = (k * per).min(ts.len());
+        let at = f.sel.as_deref().and_then(|s| ts.iter().position(|t| t.agent.window_id == s)).unwrap_or(0);
+        let off = if at < shown { 0 } else { at + 1 - shown };
+        (f.offs[c], f.subs[c], f.per[c]) = (off, k, per);
+        let subs = sub_cols(cw, k);
+        for (j, t) in ts.iter().enumerate().skip(off).take(shown) {
+            let (s, r) = ((j - off) / per, (j - off) % per);
+            let (sx, sw) = subs[s];
+            let (cx, y) = ((x + sx) as u16, y0 + 1 + (r * CARD_STEP) as u16);
+            let sel = f.sel.as_deref() == Some(t.agent.window_id.as_str());
+            f.lines.extend(card::draw(t, content.texts.get(&t.agent.window_id), cx, y, sw, sel, now));
+            f.hits.push(card_hit(t, cx, y, sw as u16));
+        }
+        if more && rows >= CARD_STEP {
+            let n = ts.len() - shown;
+            f.lines.push(Line { x: x as u16, y: y0 + rows as u16, segs: fit(cw, vec![seg(format!("  +{n} more"), sl::LABEL)], vec![], None) });
+        }
+        x += cw + GAP;
+    }
+}
+
+fn card_hit(t: &Tile, x: u16, y: u16, w: u16) -> Hit {
+    Hit { x, y, w, h: CARD_H, target: go(t.target()), key: t.agent.window_id.clone(), letter: t.agent.letter, kind: HitKind::Card, needs: t.mood.needs() }
+}
+
+/// The live rail (at row `y`) and the pane under it: the selected agent
+/// (`t`), its tab children as chips, its pane's newest rows.
+fn live(f: &mut Frame, t: Option<&Tile>, content: &Content, w: usize, y: u16) {
+    let (_, py, _, ph) = f.pane;
+    let Some(t) = t else {
+        f.lines.push(Line { x: 0, y, segs: vec![seg("━".repeat(w), RAIL)] });
+        let msg = "no agents running · the spaces are on the shelf";
+        let pad = w.saturating_sub(crate::text::wez::dwidth(msg)) / 2;
+        f.lines.push(Line { x: 0, y: py + ph / 2, segs: fit(w, vec![seg(" ".repeat(pad), "text"), seg(msg, sl::PLACEHOLDER)], vec![], None) });
+        return;
+    };
+    let a = t.agent;
+    let hue = if t.mood.needs() { t.mood.hue() } else { RAIL };
+    let mut left = vec![bold("━━ ", hue), letter_seg(a, space_ink(t.space)), seg(" ", "text"), bold(a.title.clone(), "text")];
+    if let Some(sp) = t.space {
+        left.push(seg(format!(" · {}", sp.label()), "overlay2"));
+    }
+    left.push(bold(" · live ", "teal"));
+    // The kids' chips, right-aligned, while they leave the rail's left half.
+    let mut chips: Vec<(Vec<Seg>, &crate::view::Agent)> = Vec::new();
+    let mut used = 3;
+    for k in a.family() {
+        let c = vec![seg(" ", "text"), seg("● ", k.cat.map_or("overlay", cat_hue)), seg(crate::text::wez::clip(k.kid_title(), 24), "text"), seg(" ", "text")];
+        if used + width(&c) + 1 > w / 2 {
+            break;
+        }
+        used += width(&c) + 1;
+        chips.push((c, k));
+    }
+    let mut right: Vec<Seg> = Vec::new();
+    for (c, _) in &chips {
+        right.push(seg("━", hue));
+        right.extend(c.iter().cloned());
+    }
+    if !right.is_empty() {
+        right.push(seg("━━━", hue));
+    }
+    let mut x = (w - width(&right)) as u16;
+    for (c, k) in &chips {
+        x += 1;
+        let cw = width(c) as u16;
+        f.hits.push(Hit { x, y, w: cw, h: 1, target: go(k), key: k.window_id.clone(), letter: k.letter, kind: HitKind::Kid, needs: false });
+        x += cw;
+    }
+    f.lines.push(Line { x: 0, y, segs: fit(w, left, right, Some(('━', hue))) });
+    f.hits.push(Hit { x: 0, y, w: w as u16, h: ph + 1, target: go(t.target()), key: a.window_id.clone(), letter: None, kind: HitKind::Pane, needs: false });
+    // The pane: the newest rows the capture has, left-aligned, cropped on
+    // the right; another agent's last capture dimmed until this one's lands.
+    let Some((k, ls)) = &content.peek else { return };
+    let fresh = *k == a.window_id;
+    let n = ls.len().saturating_sub(usize::from(ph));
+    for (i, l) in ls[n..].iter().enumerate() {
+        let mut segs = styled(l, w - 1);
+        if !fresh {
+            segs = segs.into_iter().map(|s| Seg { fg: Ink::Pal("surface2"), bg: None, bold: false, ..s }).collect();
+        }
+        f.lines.push(Line { x: 1, y: py + i as u16, segs });
+    }
+}
+
+/// A ratatui colour as a segment ink (a capture's colours).
+fn ink_of(c: Color) -> Option<Ink> {
+    Some(match c {
+        Color::Reset => return None,
+        Color::Rgb(r, g, b) => Ink::Rgb(r, g, b),
+        Color::Indexed(n) => Ink::Idx(n),
+        Color::Black => Ink::Idx(0),
+        Color::Red => Ink::Idx(1),
+        Color::Green => Ink::Idx(2),
+        Color::Yellow => Ink::Idx(3),
+        Color::Blue => Ink::Idx(4),
+        Color::Magenta => Ink::Idx(5),
+        Color::Cyan => Ink::Idx(6),
+        Color::Gray => Ink::Idx(7),
+        Color::DarkGray => Ink::Idx(8),
+        Color::LightRed => Ink::Idx(9),
+        Color::LightGreen => Ink::Idx(10),
+        Color::LightYellow => Ink::Idx(11),
+        Color::LightBlue => Ink::Idx(12),
+        Color::LightMagenta => Ink::Idx(13),
+        Color::LightCyan => Ink::Idx(14),
+        Color::White => Ink::Idx(15),
+    })
+}
+
+/// One captured line as segments, clipped to `w`.
+pub fn styled(l: &crate::ansi::StyledLine, w: usize) -> Vec<Seg> {
+    let segs = l
+        .spans
+        .iter()
+        .map(|(st, t)| Seg {
+            text: t.clone(),
+            fg: st.fg.and_then(ink_of).unwrap_or(Ink::Pal("text")),
+            bg: st.bg.and_then(ink_of),
+            bold: st.add_modifier.contains(Modifier::BOLD),
+            italic: st.add_modifier.contains(Modifier::ITALIC),
+        })
+        .collect();
+    clip_segs(segs, w)
 }
 
 /// Every lettered agent (kids too) and shell of `p`, and where its letter
@@ -435,11 +502,10 @@ fn letters(p: &ViewModel) -> Vec<(Letter, Target)> {
 
 /// The title line and its rule: what is out, the clock, the keys, and
 /// where esc takes him; shorter forms until it fits (never cut).
-fn header(view: &ViewModel, p: &ViewModel, wall: &model::Wall, w: usize, opts: &Opts, peek: bool) -> Vec<Line> {
-    let roots = wall.tiles.iter().map(|t| t.agent).chain(wall.pinned.iter().copied()).chain(wall.idle.iter().copied());
-    let all: Vec<&crate::view::Agent> = roots.flat_map(|a| std::iter::once(a).chain(&a.nested)).collect();
+fn header(view: &ViewModel, p: &ViewModel, b: &model::Board, w: usize, opts: &Opts) -> Vec<Line> {
+    let all: Vec<&crate::view::Agent> = b.cards().flat_map(|t| std::iter::once(t.agent).chain(&t.agent.nested)).collect();
     let working = all.iter().filter(|a| a.cat == Some(Cat::Working)).count();
-    let idle = wall.tiles.iter().filter(|t| t.mood == Mood::Idle).count() + wall.pinned.len() + wall.idle.len();
+    let idle = b.cols[Col::Idle as usize].len();
     let mut facts: Vec<Seg> = Vec::new();
     let mut fact = |s: String, hue: &'static str| {
         facts.push(seg(" · ", "overlay"));
@@ -454,8 +520,8 @@ fn header(view: &ViewModel, p: &ViewModel, wall: &model::Wall, w: usize, opts: &
     if idle > 0 {
         fact(format!("{idle} idle"), "overlay2");
     }
-    if !wall.parked.is_empty() {
-        fact(format!("{} parked", wall.parked.len()), "overlay2");
+    if !b.parked.is_empty() {
+        fact(format!("{} parked", b.parked.len()), "overlay2");
     }
     let back = view.cur_session.as_deref().and_then(|s| p.spaces.iter().find(|sp| sp.name == s)).map(|sp| sp.label());
     let key = |k: &str| bold(k.to_string(), "blue");
@@ -470,39 +536,35 @@ fn header(view: &ViewModel, p: &ViewModel, wall: &model::Wall, w: usize, opts: &
             v.push(word(&format!("{} · ", opts.clock)));
         }
         if moves {
-            v.extend([key("←↑↓→"), word(" move · ")]);
+            v.extend([key("←→↑↓"), word(" move · "), key("⇥"), word(" next · ")]);
         }
         if select {
             v.extend([key("a-z"), word(" select · ")]);
         }
-        if peek {
-            v.extend([key("␣"), word("/"), key("esc"), word(" back to the wall · "), key("⏎"), word(" go")]);
-        } else {
-            v.extend([key("␣"), word(" peek · "), key("⏎"), word(" go · "), key("esc"), word(" back")]);
-            if let Some(b) = back.as_ref().filter(|_| place) {
-                v.push(word(&format!(" to {b}")));
-            }
+        v.extend([key("⏎"), word(" go · "), key("esc"), word(" back")]);
+        if let Some(b) = back.as_ref().filter(|_| place) {
+            v.push(word(&format!(" to {b}")));
         }
         v.push(seg(" ", "text"));
         v
     };
     let title = |n: usize| {
-        let mut v = vec![bold(if peek { " OVERVIEW · PEEK" } else { " OVERVIEW" }, "text")];
+        let mut v = vec![bold(" OVERVIEW", "text")];
         v.extend(facts.iter().take(n * 2).cloned());
         v
     };
     let nf = facts.len() / 2;
-    let mut forms: Vec<(Vec<Seg>, Vec<Seg>)> = Vec::new();
-    forms.push((title(nf), right(true, true, true, true)));
-    forms.push((title(nf), right(false, true, true, true)));
-    forms.push((title(nf), right(false, false, true, true)));
-    forms.push((title(nf), right(false, false, false, true)));
+    let mut forms: Vec<(Vec<Seg>, Vec<Seg>)> = vec![
+        (title(nf), right(true, true, true, true)),
+        (title(nf), right(false, true, true, true)),
+        (title(nf), right(false, false, true, true)),
+        (title(nf), right(false, false, false, true)),
+    ];
     for n in (0..nf).rev() {
         forms.push((title(n), right(false, false, false, true)));
     }
     forms.push((title(0), right(false, false, false, false)));
     if opts.msg.as_deref().is_none_or(str::is_empty) {
-        forms.push((vec![bold(" OVERVIEW", "text")], vec![key("⏎"), word(" go · "), key("esc"), word(" back ")]));
         forms.push((Vec::new(), vec![key("esc"), word(" back ")]));
     }
     let n = forms.len();
@@ -512,135 +574,58 @@ fn header(view: &ViewModel, p: &ViewModel, wall: &model::Wall, w: usize, opts: &
 
 // ---------------------------------------------------------------- the list
 
-/// A small window: every tile, pin, idle agent, shell and space one line
-/// each while they fit, the rest counted on the last row.
-fn list(f: &mut Frame, wall: &model::Wall, p: &ViewModel, cx: Cx) {
+/// A small window: every card (column by column) and shell one line each
+/// while they fit, the rest counted on the last row.
+fn list(f: &mut Frame, b: &model::Board, p: &ViewModel, now: f64) {
     let w = usize::from(f.width);
     let rows = usize::from(f.height - TOP);
-    struct Item {
-        segs: Vec<Seg>,
-        hit: (Target, String, Option<Letter>),
-        covers: Vec<(String, String)>,
-        needs: bool,
-    }
+    // (A row's segments, its hit, who it stands for.)
+    type Item = (Vec<Seg>, Hit, Vec<(String, String)>);
     let mut items: Vec<Item> = Vec::new();
-    for t in &wall.tiles {
+    let hit = |target: Target, key: &str, letter: Option<Letter>, kind: HitKind, needs: bool| Hit { x: 0, y: 0, w: w as u16, h: 1, target, key: key.to_string(), letter, kind, needs };
+    for t in b.cards() {
         let a = t.agent;
-        let mut left = Vec::new();
-        if let Some(wd) = sl::word_at(a, cx.spin).filter(|w| !w.glyph.is_empty()) {
-            left.push(bold(format!("{} ", wd.glyph), wd.hue));
+        let left = vec![bold("● ", t.mood.hue()), letter_seg(a, space_ink(t.space)), seg(a.title.clone(), "text")];
+        let mut segs = fit(w, left, vec![seg(format!(" {}", crate::text::ago(a.since, now)), "overlay2")], None);
+        if f.sel.as_deref() == Some(a.window_id.as_str()) {
+            segs = segs.into_iter().map(|s| Seg { bg: Some(Ink::Pal(SEL_BG)), ..s }).collect();
         }
-        left.push(letter_seg(a, space_ink(t.space)));
-        left.push(seg(a.title.clone(), "text"));
-        let ag = crate::text::ago(a.since, cx.now);
-        f.spin |= a.cat == Some(Cat::Working);
-        items.push(Item { segs: fit(w, left, vec![seg(format!(" {ag}"), "overlay2")], None), hit: (go(t.target()), a.window_id.clone(), a.letter), covers: covering(a), needs: t.mood.needs() });
+        items.push((segs, hit(go(t.target()), &a.window_id, a.letter, HitKind::Card, t.mood.needs()), covering(a)));
     }
-    let sp = |a: &crate::view::Agent| crate::bands::space_of(p, a);
-    for a in wall.pinned.iter().chain(&wall.idle) {
-        let segs = fit(w, vec![letter_seg(a, space_ink(sp(a))), seg(a.title.clone(), "overlay2")], vec![], None);
-        items.push(Item { segs, hit: (go(a), a.window_id.clone(), a.letter), covers: covering(a), needs: false });
+    for s in &b.shells {
+        let segs = fit(w, vec![letter_seg(s, space_ink(crate::bands::space_of(p, s))), seg(s.shell.clone(), "green")], vec![], None);
+        let target = Target::Shell { win: s.window_id.clone(), session: s.session.clone() };
+        items.push((segs, hit(target, &s.window_id, s.letter, HitKind::Chip, false), vec![(s.session.clone(), s.window_id.clone())]));
     }
-    for s in &wall.shells {
-        let segs = fit(w, vec![letter_seg(s, space_ink(sp(s))), seg(s.shell.clone(), "green")], vec![], None);
-        items.push(Item { segs, hit: (Target::Shell { win: s.window_id.clone(), session: s.session.clone() }, s.window_id.clone(), s.letter), covers: vec![(s.session.clone(), s.window_id.clone())], needs: false });
-    }
-    let parked: Vec<(String, String)> = wall.parked.iter().map(|q| (q.agent.session.clone(), q.agent.window_id.clone())).collect();
     let n = items.len();
     let show = if n <= rows { n } else { rows.saturating_sub(1) };
-    // Needs-you first when they do not all fit.
-    let mut order: Vec<usize> = (0..n).collect();
-    if show < n {
-        order.sort_by_key(|&i| (!items[i].needs, i));
-    }
-    let mut kept: Vec<usize> = order[..show].to_vec();
-    kept.sort_unstable();
     let mut y = TOP;
-    let mut rest: Vec<(String, String)> = Vec::new();
-    for (i, it) in items.into_iter().enumerate() {
-        if kept.contains(&i) {
-            f.lines.push(Line { x: 0, y, segs: it.segs });
-            f.hits.push(Hit { x: 0, y, w: w as u16, h: 1, target: it.hit.0, key: it.hit.1, letter: it.hit.2, kind: HitKind::Chip, needs: it.needs });
-            f.covers.extend(it.covers);
+    for (i, (segs, mut h, covers)) in items.into_iter().enumerate() {
+        f.covers.extend(covers);
+        if i < show {
+            h.y = y;
+            f.lines.push(Line { x: 0, y, segs });
+            f.hits.push(h);
             y += 1;
-        } else {
-            rest.extend(it.covers);
         }
     }
-    f.covers.extend(parked);
+    f.covers.extend(b.parked.iter().map(|q| (q.agent.session.clone(), q.agent.window_id.clone())));
     if show < n {
         f.lines.push(Line { x: 0, y, segs: fit(w, vec![seg(format!("+{} more", n - show), sl::LABEL)], vec![], None) });
-        f.covers.extend(rest);
     }
     f.mode = Mode::List;
-    f.order = wall.tiles.iter().filter(|t| f.hits.iter().any(|h| h.key == t.agent.window_id)).map(|t| (t.agent.window_id.clone(), t.mood.needs())).collect();
 }
 
 // ---------------------------------------------------------------- painting
 
-/// Draw `f` into `buf` (its area the frame's size), the selection (`sel`, a
-/// [`Hit::key`]) marked: a tile's border heavy (lavender unless its mood
-/// colours it), a chip or row on the selection's ground.
-pub fn paint(f: &Frame, sel: Option<&str>, buf: &mut Buffer) {
+/// Draw `f` into `buf` (its area the frame's size).
+pub fn paint(f: &Frame, buf: &mut Buffer) {
     let area = buf.area;
     let canvas = Ink::Canvas.color();
     buf.set_style(area, Style::default().fg(crate::palette::color("text")).bg(canvas));
     for l in &f.lines {
         if l.y < area.height && l.x < area.width {
             sl::put(buf, usize::from(l.x), area.y + l.y, &l.segs, canvas);
-        }
-    }
-    let Some(h) = sel.and_then(|k| f.hit(k)) else { return };
-    if h.kind == HitKind::Tile {
-        if let Some(p) = f.tiles.iter().find(|p| p.key == h.key) {
-            heavy(buf, p);
-        }
-        return;
-    }
-    let bg = Ink::Pal(SEL_BG).color();
-    for y in h.y..(h.y + h.h).min(area.height) {
-        for x in h.x..(h.x + h.w).min(area.width) {
-            buf[(area.x + x, area.y + y)].set_bg(bg);
-        }
-    }
-}
-
-/// A selected tile's border redrawn heavy.
-fn heavy(buf: &mut Buffer, p: &Placed) {
-    let area = buf.area;
-    let c = p.cell;
-    let ink = match p.mood {
-        Mood::Asking | Mood::Failed => tile::edge_ink(p.mood),
-        _ => Ink::Pal(SEL_EDGE),
-    }
-    .color();
-    let swap = |s: &str| -> Option<&'static str> {
-        Some(match s {
-            "┌" => "┏",
-            "┐" => "┓",
-            "└" => "┗",
-            "┘" => "┛",
-            "─" => "━",
-            "│" => "┃",
-            _ => return None,
-        })
-    };
-    let edge = |x: u16, y: u16| y == c.y || y + 1 == c.y + c.h || x == c.x || x + 1 == c.x + c.w;
-    for y in c.y..(c.y + c.h).min(area.height) {
-        for x in c.x..(c.x + c.w).min(area.width) {
-            if !edge(x, y) {
-                continue;
-            }
-            let cell = &mut buf[(area.x + x, area.y + y)];
-            // (The border's own glyphs only: the title, the timeline and the
-            // facts on it stay.)
-            if let Some(h) = swap(cell.symbol()) {
-                if cell.fg == tile::edge_ink(p.mood).color() {
-                    cell.set_symbol(h);
-                    cell.set_fg(ink);
-                    cell.modifier.insert(Modifier::BOLD);
-                }
-            }
         }
     }
 }

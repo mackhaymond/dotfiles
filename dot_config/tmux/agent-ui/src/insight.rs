@@ -71,23 +71,22 @@
 //!   busy, starts the engine afresh, and after [`PANICS_MAX`] in a row
 //!   turns insights off.
 //! - **What it said** ([`AgentText`]). Since the newest real prompt (the
-//!   one `prompt` shows, same rules): that prompt in full
-//!   ([`clean_prompt_full`], [`PROMPT_FULL_MAX`]), the main chain's reply
-//!   text (Claude assistant `text` blocks, Codex assistant `output_text`;
-//!   the last [`REPLY_MAX`] bytes, cut at a line start) and its tool calls
-//!   as steps (the last [`STEPS_MAX`], phrased by
-//!   [`crate::sidebar::activity::phrase`] / `codex_call`, as the sidebar's
-//!   blurb phrases the current one). Read like the prompt: the assistant
-//!   records' places are remembered ([`Cand::Said`]) and only those after
-//!   the newest prompt are parsed, newest first, until the bounds are full;
-//!   a new prompt starts all three afresh, a read without one adds to them.
-//!   No sidebar card draws them.
+//!   one `prompt` shows, same rules): the main chain's LAST text block (the
+//!   turn's final message, Claude assistant `text`, Codex assistant
+//!   `output_text`; its first [`FINAL_MAX`] bytes) and its last tool call
+//!   that is not bookkeeping ([`BOOKKEEPING`]), phrased by
+//!   [`crate::sidebar::activity::phrase`] / `codex_call` as the sidebar's
+//!   blurb phrases it. Read like the prompt: the assistant records' places
+//!   are remembered ([`Cand::Said`]) and only those after the newest prompt
+//!   are parsed, newest first, until both are had; a new prompt clears
+//!   them, a read that says neither keeps them. No sidebar card draws them.
 //!
-//! **For the overview** (the agent tiles). An [`Insight`] made by an
-//! [`Engine`] here (`Insights::home()`, `Engine::home().update(..)`) has
-//! its `prompt_full` / `reply` / `steps` filled; the overview runs an
-//! engine of its own for them. The board ([`Board`]) never carries them:
-//! the text lives only in memory in the process that draws it.
+//! **For the overview** (its board cards' second line). An [`Insight`]
+//! made by an [`Engine`] here (`Insights::home()`,
+//! `Engine::home().update(..)`) has `final_text` / `last_step` filled; the
+//! overview runs an engine of its own for them. The board ([`Board`])
+//! never carries them: the text lives only in memory in the process that
+//! draws it.
 
 use crate::json::{self, Value};
 use crate::pins::{self, Procs};
@@ -134,14 +133,11 @@ pub const WINDOW_200K: u64 = 200_000;
 pub const WINDOW_1M: u64 = 1_000_000;
 /// A prompt is kept to this many characters (the card clips it further).
 const PROMPT_MAX: usize = 200;
-/// The full prompt is kept to this many bytes (`…` included).
-pub const PROMPT_FULL_MAX: usize = 4096;
-/// The reply is kept to its last this many bytes (the `…` line included).
-pub const REPLY_MAX: usize = 8192;
-/// The reply's text kept, without the `…` line a cut one starts with.
-const REPLY_BODY_MAX: usize = REPLY_MAX - "…\n".len();
-/// Tool calls kept as steps (the newest).
-pub const STEPS_MAX: usize = 12;
+/// The final message is kept to its first this many bytes (enough for its
+/// opening sentence past a heading or two), cut at a char boundary.
+pub const FINAL_MAX: usize = 1024;
+/// Tool calls that are bookkeeping, not the work: never the last step.
+pub const BOOKKEEPING: [&str; 3] = ["Tmux: progress", "Loading tools", "Tmux: whoami"];
 /// Edit calls awaiting their result, at most.
 const PENDING_MAX: usize = 64;
 /// An untracked file's lines are counted in at most this many bytes.
@@ -206,38 +202,22 @@ pub struct Insight {
     pub dirty_files: Vec<PathBuf>,
     /// How many files it edited in all (dirty or not).
     pub touched: usize,
-    /// The user's latest prompt in full ([`clean_prompt_full`]: whitespace
-    /// normalised per line, blank runs collapsed), at most
-    /// [`PROMPT_FULL_MAX`] bytes, cut at a char boundary with `…`.
-    pub prompt_full: Option<String>,
-    /// The assistant's reply on the main chain since that prompt: every
-    /// `text` block, joined with blank lines, line breaks kept (markdown as
-    /// written); its last [`REPLY_MAX`] bytes when longer (cut at a line
-    /// start, a `…` line first). None: nothing said since the prompt.
-    pub reply: Option<String>,
-    /// The LAST text block of that reply on its own (the turn's final
-    /// message, which leads with its conclusion; an earlier block is
-    /// mostly a preamble before tool calls), from its START: its first
-    /// [`REPLY_MAX`] bytes or so (cut at a line end, a `…` line last).
-    /// `reply` ends with it when neither was cut. Memory only, like the
-    /// text: never on the board.
+    /// The LAST text block on the main chain since the latest prompt (the
+    /// turn's final message, which leads with its conclusion; an earlier
+    /// block is mostly a preamble before tool calls), markdown as written,
+    /// its first [`FINAL_MAX`] bytes. Memory only: never on the board.
     pub final_text: Option<String>,
-    /// That block is the newest thing said: no tool call came after it.
-    pub text_last: bool,
-    /// Its tool calls since that prompt, oldest first, the last
-    /// [`STEPS_MAX`]: one short line each (`Running cargo test`).
-    pub steps: Vec<String>,
+    /// The last tool call since that prompt that is not bookkeeping,
+    /// phrased (`Running cargo test`).
+    pub last_step: Option<String>,
 }
 
 /// What an agent said since its latest prompt (see [`Insight`]'s fields of
 /// the same names).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentText {
-    pub prompt_full: Option<String>,
-    pub reply: Option<String>,
     pub final_text: Option<String>,
-    pub text_last: bool,
-    pub steps: Vec<String>,
+    pub last_step: Option<String>,
 }
 
 impl Insight {
@@ -263,20 +243,9 @@ pub struct Facts {
     tasks: Vec<(String, String)>,
     /// The last real prompt, cleaned.
     pub prompt: Option<String>,
-    /// ...and in full ([`clean_prompt_full`]).
-    pub prompt_full: Option<String>,
-    /// The reply's text since that prompt, its last [`REPLY_BODY_MAX`]
-    /// bytes ([`keep_tail`])...
-    reply: String,
-    /// ...and whether older text was cut off.
-    reply_cut: bool,
-    /// The last text block since that prompt, from its start
-    /// ([`Insight::final_text`])...
-    pub final_text: Option<String>,
-    /// ...and whether no tool call was said after it.
-    pub text_last: bool,
-    /// The tool calls since that prompt, phrased, the last [`STEPS_MAX`].
-    pub steps: Vec<String>,
+    /// What was said since that prompt ([`Insight::final_text`],
+    /// [`Insight::last_step`]).
+    pub said: AgentText,
     /// Lines taken so far (a line's place, to say what came after what).
     seq: u64,
     /// The places of the latest todo-list change, of the prompt, and of
@@ -352,19 +321,9 @@ impl Facts {
         self.todo().map(str::to_string).or_else(|| self.prompt.clone())
     }
 
-    /// The reply since the last prompt: a cut one starts with a `…` line;
-    /// None when nothing was said.
-    pub fn reply(&self) -> Option<String> {
-        let body = self.reply.trim_start_matches('\n');
-        if body.is_empty() {
-            return None;
-        }
-        Some(if self.reply_cut { format!("…\n{body}") } else { body.to_string() })
-    }
-
     /// What it said since the last prompt.
     pub fn text(&self) -> AgentText {
-        AgentText { prompt_full: self.prompt_full.clone(), reply: self.reply(), final_text: self.final_text.clone(), text_last: self.text_last, steps: self.steps.clone() }
+        self.said.clone()
     }
 
     pub fn ctx_window(&self, kind: Kind) -> u64 {
@@ -525,8 +484,7 @@ fn claude_decide(f: &mut Facts, c: Cand, v: &Value, main: bool) -> bool {
 impl Facts {
     /// A prompt's raw text: Some(()) when it is a real one (then taken).
     fn set_prompt(&mut self, text: &str) -> Option<()> {
-        let (one, full) = (clean_prompt(text)?, clean_prompt_full(text)?);
-        (self.prompt, self.prompt_full) = (Some(one), Some(full));
+        self.prompt = Some(clean_prompt(text)?);
         Some(())
     }
 }
@@ -560,34 +518,29 @@ fn decide<T>(f: &mut Facts, kind: Kind, main: bool, cands: &Cands<T>, text: impl
     }
 }
 
-/// One thing said: reply text, or a tool call phrased.
+/// One thing said: a text block, or a tool call phrased.
 enum Said {
     Text(String),
     Step(String),
 }
 
-/// The reply text and steps of this read's [`Cand::Said`] records after
-/// the newest prompt: parsed newest first, only until [`REPLY_BODY_MAX`]
-/// bytes of text and [`STEPS_MAX`] steps are had (once the steps are, a
-/// record with no text is not parsed); added to what earlier reads said,
-/// or in its place when this read had a new prompt (`fresh`). Two reads
-/// say what one read of both would.
+/// The final message and the last step of this read's [`Cand::Said`]
+/// records after the newest prompt: parsed newest first, only until both
+/// are had (once the step is, a record with no text is not parsed); each
+/// replaces what earlier reads said, and a new prompt in this read
+/// (`fresh`) clears both first. Two reads say what one read of both would.
 fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text: &impl Fn(&T) -> Option<String>) {
     let mark = match kind {
         Kind::Claude => "\"type\":\"text\"",
         Kind::Codex => "\"role\":\"assistant\"",
     };
-    // Newest first.
-    let (mut texts, mut len, mut steps): (Vec<String>, usize, Vec<String>) = (Vec::new(), 0, Vec::new());
-    // The newest thing said in this read is text (Some(true)) or a step.
-    let mut newest: Option<bool> = None;
+    let (mut last_text, mut last_step): (Option<String>, Option<String>) = (None, None);
     for (seq, at) in list.iter().rev() {
-        let (want_text, want_steps) = (len <= REPLY_BODY_MAX, steps.len() < STEPS_MAX);
-        if *seq <= f.prompt_at || !want_text && !want_steps {
+        if *seq <= f.prompt_at || last_text.is_some() && last_step.is_some() {
             break;
         }
         let Some(line) = text(at) else { continue };
-        if !want_steps && !line.contains(mark) {
+        if last_step.is_some() && !line.contains(mark) {
             continue;
         }
         let Ok(v) = json::parse(&line) else { continue };
@@ -596,46 +549,23 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
             Kind::Codex => codex_said(&v),
         };
         for s in said.into_iter().rev() {
-            newest.get_or_insert(matches!(s, Said::Text(_)));
             match s {
-                Said::Text(t) if len <= REPLY_BODY_MAX => {
-                    len += t.len() + if texts.is_empty() { 0 } else { 2 };
-                    texts.push(t);
-                }
-                Said::Step(s) if steps.len() < STEPS_MAX => steps.push(s),
+                Said::Text(t) if last_text.is_none() => last_text = Some(t),
+                Said::Step(s) if last_step.is_none() && !BOOKKEEPING.iter().any(|b| s.starts_with(b)) => last_step = Some(s),
                 _ => {}
             }
         }
     }
     if fresh {
-        f.reply.clear();
-        f.reply_cut = false;
-        f.final_text = None;
-        f.text_last = false;
-        f.steps.clear();
+        f.said = AgentText::default();
     }
-    // The turn's final message: this read's newest text block, whole from
-    // its start (a block is never split: the boundary is real).
-    if let Some(t) = texts.first() {
-        let mut head = t.clone();
-        if keep_head(&mut head, REPLY_BODY_MAX) {
-            head.push_str("\n…");
-        }
-        f.final_text = Some(head);
+    if let Some(mut t) = last_text {
+        keep_head(&mut t, FINAL_MAX);
+        f.said.final_text = Some(t);
     }
-    if let Some(n) = newest {
-        f.text_last = n;
+    if last_step.is_some() {
+        f.said.last_step = last_step;
     }
-    for t in texts.into_iter().rev() {
-        if !f.reply.is_empty() {
-            f.reply.push_str("\n\n");
-        }
-        f.reply.push_str(&t);
-    }
-    f.reply_cut |= keep_tail(&mut f.reply, REPLY_BODY_MAX);
-    f.steps.extend(steps.into_iter().rev());
-    let excess = f.steps.len().saturating_sub(STEPS_MAX);
-    f.steps.drain(..excess);
 }
 
 /// Keep `s`'s first `max` bytes at most, to a line end (else, one line
@@ -652,21 +582,6 @@ pub fn keep_head(s: &mut String, max: usize) -> bool {
         at = nl;
     }
     s.truncate(at);
-    true
-}
-
-/// Keep `s`'s last `max` bytes at most, from a line start (else, one line
-/// longer than that, a char boundary): whether anything was cut. (Cutting
-/// `a` then `a + b` keeps what cutting `a + b` once keeps.)
-pub fn keep_tail(s: &mut String, max: usize) -> bool {
-    if s.len() <= max {
-        return false;
-    }
-    let from = s.len() - max;
-    // (A line start just past a last newline counts: all of it goes.)
-    let line = s.as_bytes()[from - 1..].iter().position(|&b| b == b'\n').map(|i| from + i);
-    let at = line.unwrap_or_else(|| (from..=s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len()));
-    s.drain(..at);
     true
 }
 
@@ -865,40 +780,6 @@ pub fn clean_prompt(text: &str) -> Option<String> {
     let one = crate::text::sanitize(line).split_whitespace().collect::<Vec<_>>().join(" ");
     let one: String = one.chars().take(PROMPT_MAX).collect();
     (!one.is_empty()).then_some(one)
-}
-
-/// A prompt in full, as [`clean_prompt`] reads it (Some exactly when it
-/// is): every line's whitespace collapsed, runs of blank lines one blank
-/// line, none first or last; at most [`PROMPT_FULL_MAX`] bytes, a longer
-/// one cut at a char boundary and ended with `…`.
-pub fn clean_prompt_full(text: &str) -> Option<String> {
-    let t = prompt_body(text)?;
-    let mut out = String::new();
-    let mut blank = false;
-    for l in t.lines() {
-        let one = crate::text::sanitize(l).split_whitespace().collect::<Vec<_>>().join(" ");
-        if one.is_empty() {
-            blank = true;
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str(if blank { "\n\n" } else { "\n" });
-        }
-        out.push_str(&one);
-        blank = false;
-    }
-    if out.is_empty() {
-        return None;
-    }
-    if out.len() > PROMPT_FULL_MAX {
-        let mut at = PROMPT_FULL_MAX - "…".len();
-        while !out.is_char_boundary(at) {
-            at -= 1;
-        }
-        out.truncate(at);
-        out.push('…');
-    }
-    Some(out)
 }
 
 /// A prompt's text with its wrappers read ([`clean_prompt`]): None for a
@@ -1545,11 +1426,8 @@ impl Engine {
                 diff_known: false,
                 dirty_files: Vec::new(),
                 touched,
-                prompt_full: text.prompt_full,
-                reply: text.reply,
                 final_text: text.final_text,
-                text_last: text.text_last,
-                steps: text.steps,
+                last_step: text.last_step,
             };
             got.push((w.id.clone(), ins, edits));
         }
@@ -2150,9 +2028,8 @@ pub fn to_json(win: &str, i: &Insight) -> Value {
         ("diff_known", i.diff_known),
         ("dirty_files", dirty),
         ("touched", i.touched),
-        ("prompt_full", i.prompt_full.clone()),
-        ("reply", i.reply.clone()),
-        ("steps", i.steps.clone()),
+        ("final_text", i.final_text.clone()),
+        ("last_step", i.last_step.clone()),
     ]
 }
 

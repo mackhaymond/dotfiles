@@ -1,28 +1,25 @@
-//! Moving around the overview: the selection (a [`Hit::key`], so it holds
-//! across redraws), the peek, the keys, the clicks. Pure but for
-//! [`Effects`].
+//! Moving around the board: the selection (a card's key, so it holds
+//! across redraws), the keys, the clicks. Pure but for [`Effects`].
 //!
 //! Everything resolves against the frame ON SCREEN ([`Shown`]), never one
 //! laid out but not painted yet: a key or a press was aimed at what he saw.
 //!
-//! - ← ↑ ↓ →: the nearest tile or shelf chip that way (overlapping it
-//!   across first), so ↓ from the bottom row goes into the shelf and ↑ out
-//!   of it. A kid's row is a click target, not an arrow stop.
+//! - ← →: the next non-empty column that way, at the same row where it has
+//!   one (else its last card); ↑ ↓: the card above, below in the column.
+//!   (The list: ↑ ↓ walk it.)
 //! - A letter (`;` + a letter for an overflow one): selects that agent's
-//!   tile or chip; when it has neither, goes straight there.
-//! - ⇥ / ⇧⇥: the next / previous tile, the needs-you tiles first (in
-//!   peek: peeks that one instead).
-//! - ⏎, or a press: close and go there ([`Effects::go`]). A press on what
-//!   only just moved under the pointer ([`crate::answer::SETTLE`]) does
-//!   nothing. A go that fails stays open and says why on the header.
-//! - Space: peek the selected agent (its live pane over the wall); Space
-//!   or esc back to the wall.
-//! - esc on the wall, ^C, and ⌥W ⇥ (the key that opened it): close.
-//!   ⌥W + a letter: straight to that agent.
+//!   card; when it has none (a kid, a shell), goes straight there.
+//! - ⇥ / ⇧⇥: the next / previous card, NEEDS YOU's first, wrapping.
+//! - ⏎, or a press on a card or the live pane: close and go there
+//!   ([`Effects::go`]). A press on what only just moved under the pointer
+//!   ([`crate::answer::SETTLE`]) does nothing. A go that fails stays open
+//!   and says why on the header.
+//! - esc, ^C, and ⌥W ⇥ (the key that opened it): close. ⌥W + a letter:
+//!   straight to that agent. Space does nothing.
 //! - A paste (a burst of printable keys) does nothing ([`Nav::handle`]).
 
-use super::render::{Frame, Hit, HitKind};
-use super::tile::letter_text;
+use super::card::letter_text;
+use super::render::{Frame, Mode};
 use crate::menu::keys::Key;
 use crate::menu::letters::Letter;
 use crate::review::view::{LEFT, RIGHT};
@@ -86,10 +83,8 @@ impl Shown {
 /// The overview's input state.
 #[derive(Debug, Clone, Default)]
 pub struct Nav {
-    /// The selected hit's key.
+    /// The selected card's key.
     pub sel: Option<String>,
-    /// The window peeked (Space), while peeking.
-    pub peek: Option<String>,
     /// ⌥W pressed: the next key is ⇥ (close) or a letter (go).
     armed: bool,
     /// `;` pressed: the next letter is an overflow one.
@@ -107,27 +102,11 @@ pub const BURST_KEYS: usize = 2;
 pub const BURST: Duration = Duration::from_millis(30);
 
 impl Nav {
-    /// Keep the selection on something drawn: the same key if it still is,
-    /// else the first needs-you tile, else the client's own tab's tile
-    /// (`here`) when it is an active one, else the first working tile, else
-    /// the first active tile, else the first tile, else the first hit. (Call
-    /// it with the frame being PAINTED, never one that may not reach the
-    /// screen: the selection is what he sees.)
-    pub fn settle(&mut self, f: &Frame, here: Option<&str>) {
-        if self.sel.as_deref().is_some_and(|k| f.hit(k).is_some()) {
-            return;
-        }
-        let tiles = || f.tiles.iter().filter(|p| f.hit(&p.key).is_some_and(|h| h.kind == HitKind::Tile));
-        let need = tiles().find(|p| p.mood.needs()).map(|p| p.key.as_str());
-        let own = here.filter(|w| tiles().any(|p| p.key == *w && !p.quiet));
-        let working = tiles().find(|p| p.mood == super::model::Mood::Working).map(|p| p.key.as_str());
-        let active = tiles().find(|p| !p.quiet).map(|p| p.key.as_str());
-        let first = tiles().next().map(|p| p.key.as_str());
-        self.sel = need.or(own).or(working).or(active).or(first).or(f.hits.first().map(|h| h.key.as_str())).map(str::to_string);
-    }
-
-    fn cur<'f>(&self, f: &'f Frame) -> Option<&'f Hit> {
-        self.sel.as_deref().and_then(|k| f.hit(k))
+    /// The selection the PAINTED frame `f` shows (its own, or its default
+    /// when the one asked for is gone). Call it with the frame being
+    /// painted, never one that may not reach the screen.
+    pub fn settle(&mut self, f: &Frame) {
+        self.sel.clone_from(&f.sel);
     }
 
     /// The keys of one read, against the frame on screen, at `now` → true to
@@ -191,18 +170,9 @@ impl Nav {
             };
         }
         match key {
-            Key::CtrlC => true,
-            Key::Esc if self.peek.is_some() => {
-                self.peek = None;
-                false
-            }
-            Key::Esc => true,
+            Key::CtrlC | Key::Esc => true,
             Key::AltW => {
                 self.armed = true;
-                false
-            }
-            Key::Char(' ') => {
-                self.toggle_peek(f);
                 false
             }
             Key::Enter => self.enter(f, fx),
@@ -221,30 +191,13 @@ impl Nav {
         }
     }
 
-    /// Space: peek the selection (an agent's window), or back to the wall.
-    fn toggle_peek(&mut self, f: &Frame) {
-        if self.peek.take().is_some() {
-            return;
-        }
-        if let Some(h) = self.cur(f).filter(|h| matches!(h.target, Target::Go { .. })) {
-            self.peek = Some(h.key.clone());
-        }
-    }
-
-    /// A letter typed: its tile or chip selected when drawn (peeking: the
-    /// peek moves to it when it is a tile); else straight there.
+    /// A letter typed: its agent's card selected when it has one (drawn or
+    /// scrolled out); else straight there.
     fn letter_key(&mut self, l: Letter, f: &Frame, fx: &mut dyn Effects) -> bool {
-        if let Some(h) = f.hits.iter().find(|h| h.letter == Some(l) && h.kind != HitKind::Kid) {
-            self.sel = Some(h.key.clone());
-            return false;
-        }
-        if self.peek.is_some() {
-            if let Some(Target::Go { win, .. }) = f.letter(l) {
-                if f.order.iter().any(|(k, _)| k == win) {
-                    self.peek = Some(win.clone());
-                    self.sel = Some(win.clone());
-                    return false;
-                }
+        if let Some(Target::Go { win, .. }) = f.letter(l) {
+            if f.place(win).is_some() {
+                self.sel = Some(win.clone());
+                return false;
             }
         }
         self.go_letter(l, f, fx)
@@ -261,8 +214,10 @@ impl Nav {
         }
     }
 
+    /// ⏎: the selected card's target.
     fn enter(&mut self, f: &Frame, fx: &mut dyn Effects) -> bool {
-        match self.cur(f).map(|h| h.target.clone()) {
+        let t = self.sel.as_deref().and_then(|k| f.hits.iter().find(|h| h.key == k && f.place(&h.key).is_some())).map(|h| h.target.clone());
+        match t {
             Some(t) => self.enter_target(&t, fx),
             None => false,
         }
@@ -281,29 +236,60 @@ impl Nav {
     /// A press at (x, y): ⏎ on the hit there.
     fn click(&mut self, x: u16, y: u16, f: &Frame, fx: &mut dyn Effects) -> bool {
         let Some(h) = f.hit_at(x, y) else { return false };
-        self.sel = Some(h.key.clone());
+        if f.place(&h.key).is_some() {
+            self.sel = Some(h.key.clone());
+        }
         let t = h.target.clone();
         self.enter_target(&t, fx)
     }
 
-    /// The nearest arrow stop `d` of the selection.
+    /// An arrow: within the sub-column (↑ ↓; past the first or last card
+    /// drawn the column scrolls), to the neighbouring sub-column, else the
+    /// next non-empty column, at the same row on screen (← →).
     fn step(&mut self, d: Dir, f: &Frame) -> bool {
-        let stops: Vec<&Hit> = f.hits.iter().filter(|h| h.kind != HitKind::Kid).collect();
-        let Some(cur) = self.cur(f) else {
-            self.sel = stops.first().map(|h| h.key.clone());
+        let Some((c, i)) = self.sel.as_deref().and_then(|k| f.place(k)) else {
+            self.sel = f.cols.iter().flatten().next().cloned();
             return false;
         };
-        if let Some(n) = nearest(cur, d, &stops) {
-            self.sel = Some(n.key.clone());
+        // A column's scroll, sub-columns, cards per sub-column and cards.
+        let grid = |c: usize| (f.offs[c], f.subs[c].max(1), f.per[c].max(1), f.cols[c].len());
+        let (off, k, per, _) = grid(c);
+        let rel = i.saturating_sub(off);
+        let (s, row) = (rel / per, rel % per);
+        // Sub-column `s` of column `c`'s card at `row` (its last when
+        // shorter), while it has any drawn.
+        let at = |c: usize, s: usize| {
+            let (off, k, per, n) = grid(c);
+            let a = off + s * per;
+            (s < k && a < n).then(|| &f.cols[c][(a + row).min((a + per).min(n) - 1)])
+        };
+        let to = match (d, f.mode) {
+            (Dir::Up | Dir::Down, Mode::List) => {
+                let all: Vec<&String> = f.cols.iter().flatten().collect();
+                let at = f.cols[..c].iter().map(Vec::len).sum::<usize>() + i;
+                let j = if d == Dir::Up { at.checked_sub(1) } else { Some(at + 1) };
+                j.and_then(|j| all.get(j).copied())
+            }
+            (Dir::Up, _) => (row > 0 || rel == 0).then(|| i.checked_sub(1)).flatten().map(|j| &f.cols[c][j]),
+            (Dir::Down, _) => ((rel + 1) % per != 0 || rel + 1 == k * per).then(|| f.cols[c].get(i + 1)).flatten(),
+            (_, Mode::List) => None,
+            (Dir::Left, _) => s.checked_sub(1).and_then(|s| at(c, s)).or_else(|| {
+                let k = (0..c).rev().find(|&k| !f.cols[k].is_empty())?;
+                let (off, subs, per, n) = grid(k);
+                at(k, ((n - off).min(subs * per) - 1) / per)
+            }),
+            (Dir::Right, _) => at(c, s + 1).or_else(|| (c + 1..4).find(|&k| !f.cols[k].is_empty()).and_then(|k| at(k, 0))),
+        };
+        if let Some(k) = to {
+            self.sel = Some(k.clone());
         }
         false
     }
 
-    /// ⇥: the needs-you tiles in order, then the others, wrapping; `by`
-    /// steps from the selection. Peeking, the peek follows.
+    /// ⇥: every card in column order (NEEDS YOU's first), wrapping; `by`
+    /// steps from the selection.
     fn cycle(&mut self, by: i32, f: &Frame) -> bool {
-        let mut ring: Vec<&str> = f.order.iter().filter(|(_, n)| *n).map(|(k, _)| k.as_str()).collect();
-        ring.extend(f.order.iter().filter(|(_, n)| !*n).map(|(k, _)| k.as_str()));
+        let ring: Vec<&String> = f.cols.iter().flatten().collect();
         if ring.is_empty() {
             return false;
         }
@@ -314,43 +300,7 @@ impl Nav {
             None if by > 0 => ring[0],
             None => ring[ring.len() - 1],
         };
-        self.sel = Some(to.to_string());
-        if self.peek.is_some() {
-            self.peek = Some(to.to_string());
-        }
+        self.sel = Some(to.clone());
         false
     }
-}
-
-/// The hit nearest `cur` in direction `d`: among those wholly past it that
-/// way, the overlapping ones (in its columns for ↑ ↓, its rows for ← →)
-/// first; then the least distance along `d` plus the gap across it,
-/// across counted double; ties the topmost, then leftmost.
-pub fn nearest<'h>(cur: &Hit, d: Dir, hits: &[&'h Hit]) -> Option<&'h Hit> {
-    let span = |a0: u16, a1: u16, b0: u16, b1: u16| -> u32 {
-        if a1 <= b0 {
-            u32::from(b0 - a1) + 1
-        } else if b1 <= a0 {
-            u32::from(a0 - b1) + 1
-        } else {
-            0
-        }
-    };
-    let (cy0, cy1) = (cur.y, cur.y + cur.h);
-    hits.iter()
-        .copied()
-        .filter(|h| h.key != cur.key)
-        .filter_map(|h| {
-            let (hy0, hy1) = (h.y, h.y + h.h);
-            let (along, across) = match d {
-                Dir::Down if hy0 >= cy1 => (hy0 - cy1, span(cur.x, cur.x + cur.w, h.x, h.x + h.w)),
-                Dir::Up if hy1 <= cy0 => (cy0 - hy1, span(cur.x, cur.x + cur.w, h.x, h.x + h.w)),
-                Dir::Right if h.x >= cur.x + cur.w => (h.x - (cur.x + cur.w), span(cy0, cy1, hy0, hy1)),
-                Dir::Left if h.x + h.w <= cur.x => (cur.x - (h.x + h.w), span(cy0, cy1, hy0, hy1)),
-                _ => return None,
-            };
-            Some((across > 0, u32::from(along) + 2 * across, h.y, h.x, h))
-        })
-        .min_by_key(|&(apart, score, y, x, _)| (apart, score, y, x))
-        .map(|(_, _, _, _, h)| h)
 }

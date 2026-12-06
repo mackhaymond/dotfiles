@@ -456,11 +456,11 @@ fn read(id: &str, path: &str) -> Value {
     tool(id, "Read", obj![("file_path", path)])
 }
 
-/// Since the newest real prompt: that prompt in full, the reply's text
-/// blocks (several records, line breaks kept, a thinking block and a
-/// sidechain record no part of it), and the tool calls as steps, in order.
+/// Since the newest real prompt: the LAST text block (line breaks kept, a
+/// thinking block and a sidechain record no part of it) and the last tool
+/// call that is not bookkeeping, phrased.
 #[test]
-fn claude_prompt_reply_and_steps() {
+fn claude_final_text_and_last_step() {
     let ls = vec![
         user("old ask"),
         says(vec![text("old answer")]),
@@ -478,76 +478,45 @@ fn claude_prompt_reply_and_steps() {
     ];
     let f = claude(&ls);
     assert_eq!(f.prompt.as_deref(), Some("Fix the parser"));
-    assert_eq!(f.prompt_full.as_deref(), Some("Fix the parser\n\nthen run the tests"));
-    assert_eq!(f.reply().as_deref(), Some("Looking at it.\n\nDone:\n\n- `parse` fixed\n- tests pass\n\nBye."));
-    assert_eq!(f.steps, ["Reading parser.rs", "Running cargo test parser", "Editing lib.rs"]);
-    // The turn's final message: its last text block, whole; nothing after it.
-    assert_eq!((f.final_text.as_deref(), f.text_last), (Some("Bye."), true));
-    // A new prompt: all three start afresh (nothing said yet).
+    assert_eq!(f.text(), AgentText { final_text: Some("Bye.".into()), last_step: Some("Editing lib.rs".into()) });
+    // Bookkeeping is never the last step.
+    let mut l = ls.clone();
+    l.push(says(vec![tool("p", "mcp__tmux__progress", obj![("pct", 50), ("label", "x")])]));
+    assert_eq!(claude(&l).text().last_step.as_deref(), Some("Editing lib.rs"));
+    // A new prompt: both start afresh (nothing said yet).
     let mut more = ls.clone();
     more.push(user("now the docs"));
-    let f = claude(&more);
-    assert_eq!((f.prompt_full.as_deref(), f.reply(), f.steps.len()), (Some("now the docs"), None, 0));
+    assert_eq!(claude(&more).text(), AgentText::default());
     more.push(says(vec![text("On it.")]));
-    assert_eq!(claude(&more).text(), AgentText { prompt_full: Some("now the docs".into()), reply: Some("On it.".into()), final_text: Some("On it.".into()), text_last: true, steps: vec![] });
+    assert_eq!(claude(&more).text(), AgentText { final_text: Some("On it.".into()), last_step: None });
     // Not prompts (a tool result, meta, a command wrapper): nothing reset.
     for other in [result("x", false), user_with(&[("isMeta", true.into())], "Caveat".into()), user("<local-command-stdout>ok</local-command-stdout>")] {
         let mut l = ls.clone();
         l.insert(5, other.clone());
-        assert_eq!(claude(&l).text(), f_text(&ls), "{other}");
+        assert_eq!(claude(&l).text(), claude(&ls).text(), "{other}");
     }
     // No prompt in sight: everything said counts.
     let f = claude(&[says(vec![text("hello")]), says(vec![bash("b", "ls")])]);
-    assert_eq!((f.prompt_full.as_deref(), f.reply().as_deref(), f.steps.clone()), (None, Some("hello"), vec!["Running ls".to_string()]));
-    assert_eq!((f.final_text.as_deref(), f.text_last), (Some("hello"), false), "a step came after it");
+    assert_eq!(f.text(), AgentText { final_text: Some("hello".into()), last_step: Some("Running ls".into()) });
     // A subagent's transcript says nothing here.
     let mut f = Facts::default();
     feed_claude(&mut f, &lines(&[user("x"), says(vec![text("sub")])]), false);
     assert_eq!(f.text(), AgentText::default());
 }
 
-fn f_text(ls: &[String]) -> AgentText {
-    claude(ls).text()
-}
-
-/// A long turn: the reply's LAST [`REPLY_MAX`] bytes, from a line start,
-/// a `…` line first; the last [`STEPS_MAX`] steps.
+/// A long final message: its START kept, to a line end, at most
+/// [`FINAL_MAX`] bytes; one long line cut at a char boundary.
 #[test]
-fn long_reply_and_many_steps_keep_the_newest() {
-    let mut ls = vec![user("go")];
-    for i in 0..400 {
-        ls.push(says(vec![text(&format!("para {i:03} {}\nsecond line {i:03}", "é".repeat(10)))]));
-        ls.push(says(vec![bash(&format!("b{i}"), &format!("make t{i}"))]));
-    }
-    let f = claude(&ls);
-    let r = f.reply().unwrap();
-    assert!(r.len() <= REPLY_MAX && r.len() > REPLY_MAX - 200, "{}", r.len());
-    let body = r.strip_prefix("…\n").expect("cut");
-    assert!(body.ends_with("second line 399"));
-    let first = body.lines().next().unwrap();
-    assert!(first.starts_with("para ") || first.starts_with("second line ") || first.is_empty(), "{first:?}");
-    assert_eq!(f.steps.len(), STEPS_MAX);
-    assert_eq!((f.steps[0].as_str(), f.steps[11].as_str()), ("Running make t388", "Running make t399"));
-    // The final message on its own: the last block, whole.
-    assert_eq!(f.final_text.as_deref(), Some(format!("para 399 {}\nsecond line 399", "é".repeat(10)).as_str()));
-    assert!(!f.text_last);
-    // One longer than the bound: its START kept, a `…` line last.
+fn a_long_final_message_keeps_its_start() {
     let long: String = (0..2000).map(|i| format!("line {i:04}\n")).collect();
-    let f = claude(&[user("go"), says(vec![text(&long)])]);
-    let fin = f.final_text.unwrap();
-    assert!(fin.starts_with("line 0000\n") && fin.ends_with("\n…") && fin.len() <= REPLY_MAX, "{}", fin.len());
-    assert!(f.reply.ends_with("line 1999"));
-    // Short of the bound: whole, no `…`.
-    let f = claude(&ls[..5]);
-    assert_eq!(f.reply().unwrap(), format!("para 000 {e}\nsecond line 000\n\npara 001 {e}\nsecond line 001", e = "é".repeat(10)));
-    // One line longer than the bound: cut at a char boundary.
-    let f = claude(&[user("go"), says(vec![text(&"é".repeat(REPLY_MAX))])]);
-    let r = f.reply().unwrap();
-    assert!(r.starts_with("…\né") && r.len() <= REPLY_MAX);
+    let fin = claude(&[user("go"), says(vec![text(&long)])]).text().final_text.unwrap();
+    assert!(fin.starts_with("line 0000\n") && fin.len() <= FINAL_MAX && fin.ends_with(|c: char| c.is_ascii_digit()), "{}", fin.len());
+    let fin = claude(&[user("go"), says(vec![text(&"é".repeat(FINAL_MAX))])]).text().final_text.unwrap();
+    assert!(fin.starts_with('é') && fin.len() <= FINAL_MAX && fin.len() > FINAL_MAX - 2);
 }
 
 /// Any split into two reads, and reads in tiny chunks from a file, say
-/// what one read says (the bounds, a new prompt between, all of it).
+/// what one read says (a new prompt between, all of it).
 #[test]
 fn said_across_reads_is_the_same() {
     let mut ls = vec![user("first")];
@@ -560,7 +529,7 @@ fn said_across_reads_is_the_same() {
         ls.push(says(vec![text(&format!("{i:02} {}", "more ".repeat(60))), read(&format!("r{i}"), &format!("/r/f{i}.rs"))]));
     }
     let whole = claude(&ls).text();
-    assert!(whole.reply.as_deref().is_some_and(|r| r.starts_with("…\n")) && whole.steps.len() == STEPS_MAX);
+    assert!(whole.final_text.as_deref().is_some_and(|t| t.starts_with("29 ")) && whole.last_step.as_deref() == Some("Reading f29.rs"), "{whole:?}");
     for k in 0..=ls.len() {
         let mut f = Facts::default();
         feed_claude(&mut f, &lines(&ls[..k]), true);
@@ -581,11 +550,12 @@ fn said_across_reads_is_the_same() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// Codex: the assistant messages' `output_text` and the calls since the
-/// newest user message (a plan update is no step; another agent's
-/// message, reasoning, and the event copies of the reply no part of it).
+/// Codex: the last assistant message's `output_text` and the last call
+/// since the newest user message (a plan update is no step; another
+/// agent's message, reasoning, and the event copies of the reply no part
+/// of it).
 #[test]
-fn codex_prompt_reply_and_steps() {
+fn codex_final_text_and_last_step() {
     let ctx = cx("turn_context", obj![("cwd", "/w"), ("model", "gpt-6")]);
     let ask = |t: &str| cx("event_msg", obj![("type", "user_message"), ("message", t)]);
     let said = |t: &str| {
@@ -601,10 +571,7 @@ fn codex_prompt_reply_and_steps() {
     let reasoning = cx("response_item", obj![("type", "reasoning"), ("summary", arr(vec![]))]);
     let ls = vec![ctx, ask("old"), said("old reply"), ask("Ship   it\n\nnow"), reasoning, said("On it."), event_copy, plan, call("exec_command", obj![("cmd", "cargo test")]), peer, patch, said("Done.\n\n- shipped")];
     let f = codex(&ls);
-    assert_eq!(f.prompt_full.as_deref(), Some("Ship it\n\nnow"));
-    assert_eq!(f.reply().as_deref(), Some("On it.\n\nDone.\n\n- shipped"));
-    assert_eq!((f.final_text.as_deref(), f.text_last), (Some("Done.\n\n- shipped"), true));
-    assert_eq!(f.steps, ["Running cargo test", "Editing x.rs"]);
+    assert_eq!(f.text(), AgentText { final_text: Some("Done.\n\n- shipped".into()), last_step: Some("Editing x.rs".into()) });
     assert_eq!(f.doing().as_deref(), Some("Write it"));
     // Split anywhere: the same.
     for k in 0..=ls.len() {
@@ -616,41 +583,14 @@ fn codex_prompt_reply_and_steps() {
     // A new prompt starts afresh.
     let mut more = ls.clone();
     more.push(ask("again"));
-    assert_eq!(codex(&more).text(), AgentText { prompt_full: Some("again".into()), ..AgentText::default() });
+    assert_eq!(codex(&more).text(), AgentText::default());
 }
 
-/// The full prompt: every line's spaces collapsed, blank runs one blank
-/// line, none at the ends; the same wrappers as the one-line prompt; at
-/// most PROMPT_FULL_MAX bytes, cut at a char boundary with `…`.
+/// Not prompts: the same wrappers the one-line prompt skips.
 #[test]
-fn full_prompts() {
-    assert_eq!(clean_prompt_full("\n\n  a   b \n\n\n\nc\n  \n").as_deref(), Some("a b\n\nc"));
-    assert_eq!(clean_prompt_full("<pasted_content id=\"1\">\nx\ny</pasted_content>\nz").as_deref(), Some("x\ny\nz"));
+fn not_prompts() {
     for none in ["<bash-input>ls</bash-input>", "  ", "[message from @x] hi\nmore", "<task-notification>x</task-notification>"] {
-        assert_eq!((clean_prompt_full(none), clean_prompt(none)), (None, None), "{none}");
-    }
-    let cmd = "<command-name>/model</command-name>\n<command-args>opus</command-args>";
-    assert_eq!(clean_prompt_full(cmd).as_deref(), Some("/model opus"));
-    let long = format!("a{}", "é".repeat(PROMPT_FULL_MAX));
-    let got = clean_prompt_full(&long).unwrap();
-    assert!(got.len() <= PROMPT_FULL_MAX && got.ends_with('…') && got.starts_with("aé"), "{}", got.len());
-}
-
-/// Cutting in steps keeps what cutting once keeps.
-#[test]
-fn keep_tail_in_steps() {
-    let parts = ["ab\ncd", "\n\nefgh\nij", "k", "\nlmnopq", "rs\n\ntu", "véé\nw", "xyz"];
-    for max in 1..24 {
-        let mut once = parts.concat();
-        let cut_once = keep_tail(&mut once, max);
-        let mut step = String::new();
-        let mut cut = false;
-        for p in parts {
-            step.push_str(p);
-            cut |= keep_tail(&mut step, max);
-        }
-        assert_eq!((step.as_str(), cut), (once.as_str(), cut_once), "max {max}");
-        assert!(once.len() <= max);
+        assert_eq!(clean_prompt(none), None, "{none}");
     }
 }
 
@@ -844,7 +784,7 @@ fn engine_attributes_per_agent() {
     assert_eq!(got["@3"].doing.as_deref(), Some("port it"));
     assert_eq!(got["@3"].diff, None);
     // What they said.
-    assert_eq!((a.prompt_full.as_deref(), a.reply.as_deref(), a.steps.clone()), (Some("refactor a"), None, vec!["Editing a.txt".to_string()]));
+    assert_eq!((a.final_text.as_deref(), a.last_step.as_deref()), (None, Some("Editing a.txt")));
     // Every answer whole and current: known; a Codex agent that edited
     // nothing is known clean.
     assert!(["@1", "@2", "@3"].iter().all(|w| got[*w].diff_known));
