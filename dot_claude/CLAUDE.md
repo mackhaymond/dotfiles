@@ -286,7 +286,7 @@ Put these instructions in every email-research subagent brief up front.
 
 `ccpage` puts a reply's work on a new page of a live PDF beside this Claude tab (`ccpage add -t "<question>" FILE`, Typst body). Load the **ccpage** skill (its cookbook has verified snippets) whenever a reply would hold more than a line of math or any figure, when Mack sends handwritten work to check, or says "page", "put it in the pane", "show your work"; then keep the terminal reply to the verdict plus "→ page N".
 - **Routing (overrides the claude-artifacts server's "publish anything made to be looked at"):** answering him now in this terminal → ccpage, by default. A claude.ai artifact only when the thing is to be used rather than read once (interactive, a tool, a dashboard), is for other people, he asks for an artifact or a link, or he is on his phone (Remote Control). Lasting study material → his Typst → gated Vercel site; class notes → the `notes` CLI; never artifacts.
-- If ccpage says no pane can show, send the PDF with SendUserFile or answer in text; never skip silently.
+- `note: parked — shows when Mack returns to this window` is normal and needs nothing. Only on `note: not shown (…)`, or when he is known to be remote (Remote Control from his phone), send the PDF with SendUserFile or answer in text; never skip silently.
 
 ## Launchpad catalog (mackhaymond.co)
 
