@@ -236,58 +236,145 @@ fn title(t: &Tile, cx: Cx, room: usize, peek: bool) -> (Vec<Seg>, Vec<Seg>) {
     (left, right)
 }
 
-/// The opening sentence of `reply`'s last paragraph that is prose (not a
-/// list item, heading, table, quote or code), markdown dropped.
-pub fn opening(reply: &str) -> Option<String> {
-    let mut paras: Vec<Vec<&str>> = vec![Vec::new()];
+/// Which prose paragraph of a reply a headline comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Para {
+    First,
+    Last,
+}
+
+/// `reply`'s prose paragraphs (not a list item, heading, table, quote or
+/// code, nor a cut reply's `…` line), as line ranges, in order.
+fn prose_paras(reply: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = reply.lines().collect();
+    let mut out = Vec::new();
     let mut fence = false;
-    for l in reply.lines() {
+    let mut at: Option<usize> = None;
+    let close = |at: &mut Option<usize>, end: usize, out: &mut Vec<(usize, usize)>| {
+        if let Some(a) = at.take() {
+            let f = lines[a].trim();
+            let list = f.starts_with("- ") || f.starts_with("* ") || f.starts_with("+ ") || f.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !list && !f.starts_with('#') && !f.starts_with('|') && !f.starts_with('>') {
+                out.push((a, end));
+            }
+        }
+    };
+    for (i, l) in lines.iter().enumerate() {
         let t = l.trim();
         if t.starts_with("```") {
+            close(&mut at, i, &mut out);
             fence = !fence;
-            paras.push(Vec::new());
-            continue;
-        }
-        if fence {
-            continue;
-        }
-        if t.is_empty() {
-            paras.push(Vec::new());
-        } else if let Some(p) = paras.last_mut() {
-            p.push(t);
+        } else if fence {
+        } else if t.is_empty() || t == "…" {
+            close(&mut at, i, &mut out);
+        } else if at.is_none() {
+            at = Some(i);
         }
     }
-    let prose = |p: &&Vec<&str>| {
-        p.first().is_some_and(|f| {
-            let list = f.starts_with("- ") || f.starts_with("* ") || f.starts_with("+ ") || f.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            !list && !f.starts_with('#') && !f.starts_with('|') && !f.starts_with('>') && *f != "…"
-        })
-    };
-    let p = paras.iter().rev().find(prose)?;
-    let text = crate::text::plain(&p.join(" "));
-    let end = text.char_indices().find(|&(i, c)| matches!(c, '.' | '!' | '?') && text[i + 1..].starts_with(' ')).map_or(text.len(), |(i, c)| i + c.len_utf8());
-    let s = text[..end].trim().to_string();
+    close(&mut at, lines.len(), &mut out);
+    out
+}
+
+/// A paragraph's text, markdown dropped, its lines one line.
+fn para_text(reply: &str, (a, b): (usize, usize)) -> String {
+    let ls: Vec<&str> = reply.lines().skip(a).take(b - a).map(str::trim).collect();
+    crate::text::plain(&ls.join(" "))
+}
+
+/// The opening sentence of `text`: up to the first `.`, `!` or `?` that a
+/// space or the end follows.
+fn first_sentence(text: &str) -> &str {
+    let end = text.char_indices().find(|&(i, c)| matches!(c, '.' | '!' | '?') && text[i + c.len_utf8()..].starts_with(' ')).map_or(text.len(), |(i, c)| i + c.len_utf8());
+    text[..end].trim()
+}
+
+/// The opening sentence of `reply`'s first or last prose paragraph,
+/// markdown dropped.
+pub fn opening(reply: &str, which: Para) -> Option<String> {
+    let ps = prose_paras(reply);
+    let p = match which {
+        Para::First => ps.first(),
+        Para::Last => ps.last(),
+    }?;
+    let s = first_sentence(&para_text(reply, *p)).to_string();
     (!s.is_empty()).then_some(s)
 }
 
-/// The headline: one bold line saying where the agent stands. Working: its
-/// progress label (else the step it is on, else its run detail); asking:
-/// the question's first line; failed: the reason; done or idle: the
-/// opening sentence of the reply's last prose paragraph, else its detail.
-fn headline(t: &Tile, text: Option<&Text>) -> Option<Vec<Seg>> {
+/// `reply` without `sentence` at the start of its `which` prose paragraph
+/// (the headline says it): the rest of that paragraph stays (as plain
+/// text), an emptied one goes with the blank line after it.
+pub fn without(reply: &str, which: Para, sentence: &str) -> String {
+    let ps = prose_paras(reply);
+    let Some(&(a, b)) = (match which {
+        Para::First => ps.first(),
+        Para::Last => ps.last(),
+    }) else {
+        return reply.to_string();
+    };
+    let text = para_text(reply, (a, b));
+    let Some(rest) = text.strip_prefix(sentence) else { return reply.to_string() };
+    let rest = rest.trim();
+    let lines: Vec<&str> = reply.lines().collect();
+    let mut out: Vec<&str> = lines[..a].to_vec();
+    if !rest.is_empty() {
+        out.push(rest);
+        out.extend(&lines[b..]);
+    } else {
+        let skip = usize::from(lines.get(b).is_some_and(|l| l.trim().is_empty()));
+        out.extend(&lines[(b + skip).min(lines.len())..]);
+    }
+    // (No blank line left hanging at either end.)
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    while out.first().is_some_and(|l| l.trim().is_empty()) {
+        out.remove(0);
+    }
+    out.join("\n")
+}
+
+/// The headline: one line saying where the agent stands, bold. Working: its
+/// progress label, else the step it is on, else its run detail, else a dim
+/// `working · no activity yet`; asking: the question's first line; failed:
+/// the reason; done or idle: the reply's OPENING sentence (its first prose
+/// paragraph's: a reply leads with its answer; [`Text::reply_head`] when
+/// the kept reply is only its tail), else the opening of its last prose
+/// paragraph, else its detail. → (the line, the paragraph of `reply` the
+/// sentence was taken from with the sentence: the body leaves it out).
+fn headline(t: &Tile, text: Option<&Text>) -> (Option<Vec<Seg>>, Option<(Para, String)>) {
     let a = t.agent;
     let said = || t.need.map(|n| n.reason.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| a.detail.clone());
     let first = |s: String| crate::text::sanitize(s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim());
+    let mut strip = None;
     let (s, hue): (String, Hue) = match t.mood {
         Mood::Working => {
             let step = || text.and_then(|x| steps_of(&x.steps).pop()).map(|(s, _)| s);
-            (label(a).or_else(step).unwrap_or_else(|| first(a.detail.clone())), "text")
+            let s = label(a).or_else(step).unwrap_or_else(|| first(a.detail.clone()));
+            if s.trim().is_empty() {
+                return (Some(vec![seg("working · no activity yet", "overlay2")]), None);
+            }
+            (s, "text")
         }
         Mood::Asking => (Some(first(said())).filter(|s| !s.is_empty()).unwrap_or_else(|| "waiting on you".into()), "yellow"),
         Mood::Failed => (Some(first(said())).filter(|s| !s.is_empty()).unwrap_or_else(|| "failed".into()), "red"),
-        Mood::Done | Mood::Idle => (text.and_then(|x| x.reply.as_deref()).and_then(opening).unwrap_or_else(|| first(crate::text::plain(&a.detail))), "text"),
+        Mood::Done | Mood::Idle => {
+            let reply = text.and_then(|x| x.reply.as_deref());
+            let whole = reply.filter(|r| !r.starts_with("…\n"));
+            let open = match whole {
+                Some(r) => opening(r, Para::First).map(|s| (s, Some(Para::First))),
+                None => text.and_then(|x| x.reply_head.as_deref()).and_then(|h| opening(h, Para::First)).map(|s| (s, None)),
+            };
+            let open = open.or_else(|| reply.and_then(|r| opening(r, Para::Last)).map(|s| (s, Some(Para::Last))));
+            match open {
+                Some((s, p)) => {
+                    strip = p.map(|p| (p, s.clone()));
+                    (crate::text::sanitize(&s), "text")
+                }
+                None => (first(crate::text::plain(&a.detail)), "text"),
+            }
+        }
     };
-    (!s.trim().is_empty()).then(|| vec![bold(s, hue)])
+    ((!s.trim().is_empty()).then(|| vec![bold(s, hue)]), strip)
 }
 
 /// The footer's facts, the most that fit `room`: `+272 −77 · 3 files ·
@@ -371,7 +458,7 @@ pub fn styled(l: &crate::ansi::StyledLine, w: usize) -> Vec<Seg> {
 /// (reply, pane tail, or a placeholder), the steps under it while working,
 /// the ask or the failure pinned at the bottom. → (lines, a spinner drawn,
 /// the main text is a pane tail).
-fn body(t: &Tile, cx: Cx, text: Option<&Text>, iw: usize, rows: usize) -> (Vec<Vec<Seg>>, bool, bool) {
+fn body(t: &Tile, cx: Cx, text: Option<&Text>, strip: Option<&(Para, String)>, iw: usize, rows: usize) -> (Vec<Vec<Seg>>, bool, bool) {
     if rows == 0 {
         return (Vec::new(), false, false);
     }
@@ -394,10 +481,18 @@ fn body(t: &Tile, cx: Cx, text: Option<&Text>, iw: usize, rows: usize) -> (Vec<V
     let left = rows - bottom.len().min(rows);
     // The main text.
     let tail = !has_transcript(a);
+    let mut said_all = false;
     let main: Rc<Vec<md::Row>> = if tail {
         Rc::new(cx.content.tails.get(&a.window_id).map(|ls| ls.iter().map(|l| md::Row { segs: vec![seg(clip(&crate::text::sanitize(l), iw), "text")], cont: false }).collect()).unwrap_or_default())
     } else {
-        text.and_then(|t| t.reply.as_deref()).map(|r| cx.content.reply_rows(r, iw)).unwrap_or_default()
+        // (Without the sentence the headline already says.)
+        let reply = text.and_then(|t| t.reply.as_deref()).map(|r| match strip {
+            Some((p, s)) => std::borrow::Cow::Owned(without(r, *p, s)),
+            None => std::borrow::Cow::Borrowed(r),
+        });
+        // (All of it in the headline: nothing more to say, not nothing said.)
+        said_all = reply.as_deref().is_some_and(|r| r.trim().is_empty());
+        reply.filter(|r| !r.trim().is_empty()).map(|r| cx.content.reply_rows(&r, iw)).unwrap_or_default()
     };
     let working = t.mood == Mood::Working && !tail;
     // A new turn with nothing said yet: the turn before's reply, dim.
@@ -425,9 +520,13 @@ fn body(t: &Tile, cx: Cx, text: Option<&Text>, iw: usize, rows: usize) -> (Vec<V
         }
     }
     let mut out: Vec<Vec<Seg>> = Vec::new();
-    if main.is_empty() && steps.is_empty() && bottom.is_empty() && earlier.is_empty() {
+    if main.is_empty() && steps.is_empty() && bottom.is_empty() && earlier.is_empty() && !said_all {
         // Nothing from the transcript yet: the sidebar's own line.
-        match sl::says(a, cx.now) {
+        let says = match sl::says(a, cx.now) {
+            Says::Now(s) | Says::Said(s) if s.trim().is_empty() => Says::Nothing,
+            s => s,
+        };
+        match says {
             // (A working agent's run detail is what it does now, too.)
             Says::Now(s) => out.push(clip_segs(vec![seg("› ", "blue"), seg(s, "text")], iw)),
             Says::Said(s) if t.mood == Mood::Working => out.push(clip_segs(vec![seg("› ", "blue"), seg(s, "text")], iw)),
@@ -466,12 +565,27 @@ fn steps_of(raw: &[String]) -> Vec<(String, usize)> {
     out
 }
 
+/// A body this short or shorter is cut without blank lines ([`cut`]).
+const SHORT_CUT: usize = 4;
+
 /// The last of `rows` that fit `room`. Cut at the top: a dim `⋮` first,
 /// and the text starts at a paragraph or bullet when one is at most two
-/// rows further down.
+/// rows further down (in a body of [`SHORT_CUT`] rows or fewer: blank
+/// lines dropped, every row text).
 fn cut(rows: &[md::Row], room: usize) -> Vec<Vec<Seg>> {
     if rows.len() <= room {
         return rows.iter().map(|r| r.segs.clone()).collect();
+    }
+    if room <= SHORT_CUT {
+        // A few rows (a quiet tile): every one of them text, no blank line
+        // anywhere, no paragraph snap that would leave one empty.
+        let text: Vec<&md::Row> = rows.iter().filter(|r| !r.segs.is_empty()).collect();
+        if text.len() <= room {
+            return text.into_iter().map(|r| r.segs.clone()).collect();
+        }
+        let k = if room >= 3 { room - 1 } else { room };
+        let tail = text[text.len() - k..].iter().map(|r| r.segs.clone());
+        return if room >= 3 { std::iter::once(vec![seg("⋮", RULE)]).chain(tail).collect() } else { tail.collect() };
     }
     if room < 3 {
         return rows[rows.len() - room..].iter().map(|r| r.segs.clone()).collect();
@@ -569,7 +683,10 @@ pub fn draw(t: &Tile, cell: Cell, cx: Cx, peek: bool) -> Drawn {
         rows.extend(ls[k..].iter().map(|l| (styled(l, iw), None)));
     } else {
         // The headline, then You (2 lines, 1 in a quiet tile), the body.
-        if let Some(hl) = headline(t, text).filter(|_| ih >= 3) {
+        let (hl, strip) = headline(t, text);
+        // (No headline drawn: the body keeps its sentence.)
+        let strip = strip.filter(|_| hl.is_some() && ih >= 3);
+        if let Some(hl) = hl.filter(|_| ih >= 3) {
             rows.push((clip_segs(hl, iw), None));
         }
         let you_max = if quiet || ih < 8 { usize::from(ih >= 4) } else { 2 };
@@ -588,7 +705,7 @@ pub fn draw(t: &Tile, cell: Cell, cx: Cx, peek: bool) -> Drawn {
         }
         let kid_room = ih.saturating_sub(rows.len() + 2);
         let kids = kid_rows(a, cx, iw, kid_room);
-        let (mut b, spin, tail) = body(t, cx, text, iw, ih - rows.len() - kids.len());
+        let (mut b, spin, tail) = body(t, cx, text, strip.as_ref(), iw, ih - rows.len() - kids.len());
         if quiet {
             b = b.into_iter().map(dimmer).collect();
         }

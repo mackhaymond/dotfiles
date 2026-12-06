@@ -98,12 +98,13 @@ fn texts() -> Content {
         Text {
             prompt_full: Some("make the overview a wall of tiles, one per live agent, showing what each was asked and what it says, big enough to triage without attaching; every tile fills its space and nothing is left blank anywhere on the screen at all".into()),
             reply: Some(format!("# Plan\n\n{long}\n\nThe **last** line of the reply.")),
+            reply_head: None,
             steps: vec!["Reading render.rs".into(), "Editing tile.rs".into(), "Running cargo test".into()],
         },
     );
-    c.texts.insert("@3".into(), Text { prompt_full: Some("time the focus blocks".into()), reply: Some("I drafted two decks.\n- deck A\n- deck B".into()), steps: Vec::new() });
-    c.texts.insert("@12".into(), Text { prompt_full: None, reply: Some("日本語の文章はスペースが無いので文字の境界で折り返す 🎉🎉 emoji 🎉 too".into()), steps: Vec::new() });
-    c.texts.insert("@11".into(), Text { prompt_full: None, reply: None, steps: vec!["Running cargo test".into()] });
+    c.texts.insert("@3".into(), Text { prompt_full: Some("time the focus blocks".into()), reply: Some("I drafted two decks.\n- deck A\n- deck B".into()), reply_head: None, steps: Vec::new() });
+    c.texts.insert("@12".into(), Text { prompt_full: None, reply: Some("日本語の文章はスペースが無いので文字の境界で折り返す 🎉🎉 emoji 🎉 too".into()), reply_head: None, steps: Vec::new() });
+    c.texts.insert("@11".into(), Text { prompt_full: None, reply: None, reply_head: None, steps: vec!["Running cargo test".into()] });
     c.stats.insert("@2".into(), Stats { diff: Some(crate::insight::DiffStat { added: 272, removed: 77, files: 3 }), files: 3, ctx: Some(0.43), branch: "main".into() });
     c
 }
@@ -349,13 +350,13 @@ fn steps_are_the_work_and_an_empty_turn_shows_the_one_before() {
     let v = v_of(families());
     let mut c = Content::default();
     let steps: Vec<String> = ["Reading a.rs", "Tmux: progress", "Loading tools", "Running cargo test", "Running cargo test", "Running cargo test", "Editing b.rs", "Editing c.rs", "Editing d.rs", "Reading e.rs"].iter().map(|s| s.to_string()).collect();
-    c.texts.insert("@11".into(), Text { prompt_full: Some("go".into()), reply: Some("Working on it.".into()), steps: steps.clone() });
+    c.texts.insert("@11".into(), Text { prompt_full: Some("go".into()), reply: Some("Working on it.".into()), reply_head: None, steps: steps.clone() });
     let t = text(&lay_c(&v, &c, 197, 62));
     assert!(!t.contains("Tmux: progress") && !t.contains("Loading tools"), "{t}");
     assert!(!t.contains("Reading a.rs") && !t.contains("Running cargo test") && t.contains("› Editing b.rs"), "4 under a reply: {t}");
     assert!(t.contains("⠋ Reading e.rs"), "{t}");
     // No reply on this turn: the one before's, then every step.
-    c.texts.insert("@11".into(), Text { prompt_full: Some("next".into()), reply: None, steps });
+    c.texts.insert("@11".into(), Text { prompt_full: Some("next".into()), reply: None, reply_head: None, steps });
     c.earlier.insert("@11".into(), (Some("next".into()), "The **previous** answer.".into()));
     let f = lay_c(&v, &c, 197, 62);
     let t = text(&f);
@@ -422,7 +423,7 @@ fn escapes_never_reach_the_terminal() {
     let mut c = Content::default();
     let evil = "ok \x1b]52;c;ZXZpbA==\x07 \x1b[2J\u{9b}31m \x07 end";
     for i in 0..3 {
-        c.texts.insert(format!("@{}", 100 + i), Text { prompt_full: Some(evil.into()), reply: Some(format!("{evil}\n> {evil}")), steps: vec![evil.into()] });
+        c.texts.insert(format!("@{}", 100 + i), Text { prompt_full: Some(evil.into()), reply: Some(format!("{evil}\n> {evil}")), reply_head: None, steps: vec![evil.into()] });
     }
     let buf = paint(&lay_c(&v, &c, 197, 62), None);
     let bad = |ch: char| (ch as u32) < 0x20 || (0x7f..=0x9f).contains(&(ch as u32));
@@ -1040,24 +1041,75 @@ fn quiet_tiles_take_a_strip_of_short_ones() {
 /// The headline: one bold line where the agent stands.
 #[test]
 fn every_tile_leads_with_a_headline() {
-    assert_eq!(crate::overview::tile::opening("Intro.\n\n- a\n- b\n\nAll **done** here. Next steps follow.\n\n1. one"), Some("All done here.".into()));
-    assert_eq!(crate::overview::tile::opening("- only\n- items"), None);
-    assert_eq!(crate::overview::tile::opening("Done. ```\ncode\n```"), Some("Done.".into()));
+    use crate::overview::tile::{opening, without, Para};
+    let r = "# Title\n\nIntro **said**. More.\n\n- a\n- b\n\nAll **done** here. Next steps follow.\n\n1. one";
+    assert_eq!(opening(r, Para::First), Some("Intro said.".into()), "headings and lists are not prose");
+    assert_eq!(opening(r, Para::Last), Some("All done here.".into()));
+    assert_eq!(opening("- only\n- items", Para::First), None);
+    assert_eq!(opening("…\ncut text. More", Para::First), Some("cut text.".into()), "a cut reply's `…` line is no paragraph");
+    assert_eq!(without(r, Para::First, "Intro said."), "# Title\n\nMore.\n\n- a\n- b\n\nAll **done** here. Next steps follow.\n\n1. one");
+    assert_eq!(without("All set.\n\n- x", Para::First, "All set."), "- x");
+    assert_eq!(without("All set.", Para::First, "All set."), "");
     let v = v_of(families());
     let mut c = texts();
-    c.texts.insert("@14".into(), Text { reply: Some("Looked around.\n\nThe fix is in. Tests pass.\n\n- a.rs".into()), ..Text::default() });
+    // Done: the OPENING sentence (replies lead with the answer).
+    c.texts.insert("@14".into(), Text { reply: Some("The fix is in. Tests pass.\n\n- a.rs\n\nSources: - somewhere".into()), ..Text::default() });
+    // Cut to its tail: the start from reply_head.
+    c.texts.insert("@22".into(), Text { reply: Some("…\nfootnote para.\n\n- x".into()), reply_head: Some("**Answer:** it works. More".into()), ..Text::default() });
+    // A reply that is only the one sentence.
+    c.texts.insert("@5".into(), Text { reply: Some("All set.".into()), ..Text::default() });
     let f = lay_c(&v, &c, 197, 62);
     let buf = paint(&f, None);
     let lines = ov::plain(&buf);
+    let inner = |k: &str| -> Vec<String> {
+        let p = f.tiles.iter().find(|t| t.key == k).unwrap().cell;
+        (p.y + 1..p.y + p.h - 1).map(|y| lines[usize::from(y)].chars().skip(usize::from(p.x) + 2).take(usize::from(p.w) - 4).collect::<String>().trim_end().to_string()).collect()
+    };
     let first = |k: &str| {
         let p = f.tiles.iter().find(|t| t.key == k).unwrap().cell;
         assert!(buf[(p.x + 2, p.y + 1)].modifier.contains(ratatui::style::Modifier::BOLD), "{k}");
-        lines[usize::from(p.y + 1)].chars().skip(usize::from(p.x) + 2).take(usize::from(p.w) - 4).collect::<String>().trim_end().to_string()
+        inner(k)[0].clone()
     };
     assert_eq!(first("@14"), "The fix is in.");
+    assert_eq!(first("@22"), "Answer: it works.");
+    assert_eq!(first("@5"), "All set.");
     assert_eq!(first("@3"), "Which deck?", "the question");
     assert_eq!(first("@2"), "running tests", "the progress label");
     assert_eq!(first("@11"), "Running cargo test", "no label: the step");
+    // Never said twice: the body goes on after it; a reply that was only
+    // the sentence leaves the body blank (not `no reply yet`).
+    let b14 = inner("@14");
+    assert_eq!(b14.iter().filter(|l| l.contains("The fix is in")).count(), 1, "{b14:#?}");
+    assert!(b14.iter().any(|l| l.contains("Tests pass.")), "{b14:#?}");
+    let b5 = inner("@5");
+    assert_eq!(b5.iter().filter(|l| l.contains("All set")).count(), 1, "{b5:#?}");
+    assert!(!b5.iter().any(|l| l.contains("no reply yet")), "{b5:#?}");
+    // The tail it came from is not the start: drawn whole.
+    assert!(inner("@22").iter().any(|l| l.contains("footnote para.")));
+    // Working with nothing at all to say: a dim line, not a blank one.
+    let f = lay(&v_of(calm(1, 0)), 197, 62);
+    let buf = paint(&f, None);
+    let p = f.tiles[0].cell;
+    assert!(ov::plain(&buf)[usize::from(p.y + 1)].contains("working · no activity yet"));
+    assert_eq!(buf[(p.x + 2, p.y + 1)].fg, Ink::Pal("overlay2").color());
+}
+
+/// A quiet strip tile uses every row: the cut reply has no blank line
+/// above or below its `⋮`.
+#[test]
+fn a_quiet_tile_wastes_no_row() {
+    let v = v_of(families());
+    let mut c = texts();
+    let long: String = (1..=12).map(|i| format!("Paragraph {i} goes on for a while.")).collect::<Vec<_>>().join("\n\n");
+    c.texts.insert("@5".into(), Text { prompt_full: Some("plan".into()), reply: Some(long), ..Text::default() });
+    let f = lay_c(&v, &c, 197, 62);
+    let p = f.tiles.iter().find(|t| t.key == "@5").unwrap();
+    assert_eq!(p.cell.h, ov::STRIP_H);
+    let lines = ov::plain(&paint(&f, None));
+    let inner: Vec<String> = (p.cell.y + 1..p.cell.y + p.cell.h - 1).map(|y| lines[usize::from(y)].chars().skip(usize::from(p.cell.x) + 2).take(usize::from(p.cell.w) - 4).collect::<String>().trim_end().to_string()).collect();
+    assert!(inner.iter().all(|l| !l.is_empty()), "{inner:#?}");
+    assert_eq!(inner[2], "⋮", "{inner:#?}");
+    assert!(inner[4].contains("Paragraph 12"), "{inner:#?}");
 }
 
 /// The default selection is never a quiet tile while an active one is up:

@@ -215,10 +215,17 @@ pub struct Insight {
     /// written); its last [`REPLY_MAX`] bytes when longer (cut at a line
     /// start, a `…` line first). None: nothing said since the prompt.
     pub reply: Option<String>,
+    /// The START of that reply, which `reply` may have cut: its first text
+    /// block's first [`REPLY_HEAD_MAX`] chars (a reply leads with its
+    /// answer). Memory only, like the text: never on the board.
+    pub reply_head: Option<String>,
     /// Its tool calls since that prompt, oldest first, the last
     /// [`STEPS_MAX`]: one short line each (`Running cargo test`).
     pub steps: Vec<String>,
 }
+
+/// How much of the reply's first text block [`Insight::reply_head`] keeps.
+pub const REPLY_HEAD_MAX: usize = 300;
 
 /// What an agent said since its latest prompt (see [`Insight`]'s fields of
 /// the same names).
@@ -226,6 +233,7 @@ pub struct Insight {
 pub struct AgentText {
     pub prompt_full: Option<String>,
     pub reply: Option<String>,
+    pub reply_head: Option<String>,
     pub steps: Vec<String>,
 }
 
@@ -259,6 +267,9 @@ pub struct Facts {
     reply: String,
     /// ...and whether older text was cut off.
     reply_cut: bool,
+    /// The first text block since that prompt, its first
+    /// [`REPLY_HEAD_MAX`] chars.
+    pub reply_head: Option<String>,
     /// The tool calls since that prompt, phrased, the last [`STEPS_MAX`].
     pub steps: Vec<String>,
     /// Lines taken so far (a line's place, to say what came after what).
@@ -348,7 +359,7 @@ impl Facts {
 
     /// What it said since the last prompt.
     pub fn text(&self) -> AgentText {
-        AgentText { prompt_full: self.prompt_full.clone(), reply: self.reply(), steps: self.steps.clone() }
+        AgentText { prompt_full: self.prompt_full.clone(), reply: self.reply(), reply_head: self.reply_head.clone(), steps: self.steps.clone() }
     }
 
     pub fn ctx_window(&self, kind: Kind) -> u64 {
@@ -591,7 +602,26 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
     if fresh {
         f.reply.clear();
         f.reply_cut = false;
+        f.reply_head = None;
         f.steps.clear();
+    }
+    // The reply's start, once: the first text after the prompt, oldest
+    // first (the loop above may have stopped short of it). Earlier reads
+    // since the prompt said nothing, or it would be had already. (No prompt
+    // seen: the read began past it, so its start is not known.)
+    if f.reply_head.is_none() && f.prompt.is_some() {
+        for (_, at) in list.iter().filter(|(seq, _)| *seq > f.prompt_at) {
+            let Some(line) = text(at).filter(|l| l.contains(mark)) else { continue };
+            let Ok(v) = json::parse(&line) else { continue };
+            let said = match kind {
+                Kind::Claude => claude_said(&v),
+                Kind::Codex => codex_said(&v),
+            };
+            if let Some(t) = said.into_iter().find_map(|s| if let Said::Text(t) = s { Some(t) } else { None }) {
+                f.reply_head = Some(t.chars().take(REPLY_HEAD_MAX).collect());
+                break;
+            }
+        }
     }
     for t in texts.into_iter().rev() {
         if !f.reply.is_empty() {
@@ -1497,6 +1527,7 @@ impl Engine {
                 touched,
                 prompt_full: text.prompt_full,
                 reply: text.reply,
+                reply_head: text.reply_head,
                 steps: text.steps,
             };
             got.push((w.id.clone(), ins, edits));
