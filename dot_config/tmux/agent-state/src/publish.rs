@@ -685,6 +685,9 @@ impl Daemon<'_> {
         // on a SIGKILL), so connect(2) to it; a dead server refuses.
         if !server_listening(&self.tmux.socket_path()) {
             self.gone.fail(Instant::now());
+            // Wait a full period before the next try: without this the
+            // timeout stays at its 50 ms floor for the whole 60 s.
+            self.last_full = Some(Instant::now());
             return;
         }
         if self.gone.failing() || self.full_due(Instant::now()) {

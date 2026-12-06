@@ -45,7 +45,8 @@ is_valid_session_name() {
 # seen or not (yellow) > done (green) > working (pink) > any other shown
 # state (idle, paused, limited). A window with no @agent_show (agent-status
 # has no record, or is not running) is not counted: no rollup rather than a
-# guess. A child tab (@agent_child) counts only while it asks or failed. One
+# guess; the same while the publisher is down (@agent_status_down), when the
+# published values are stale. A child tab (@agent_child) counts only while it asks or failed. One
 # list-windows for all sessions; fields split on US because an empty option
 # must stay a field.
 decorate() {
@@ -54,7 +55,7 @@ decorate() {
   # EMPTY, NR == FNR then holds for the session list too, every row was
   # swallowed into d[] and the picker showed nothing at all.
   awk -F '\t' 'FILENAME == ARGV[1] { d[$1] = $2; next } { print $1 "\t" d[$1] }' \
-    <(tmux list-windows -a -F "#{session_name}${us}#{@agent_show}${us}#{@agent_child}" 2>/dev/null |
+    <(tmux list-windows -a -F "#{session_name}${us}#{?#{@agent_status_down},,#{@agent_show}}${us}#{@agent_child}" 2>/dev/null |
       awk -F "$us" '
         BEGIN { R["failed"] = 0; R["needs-you"] = 1; R["done"] = 2; R["working"] = 3 }
         {
