@@ -72,7 +72,8 @@ A child tab opened by `agent-spawn` is its own pause target; its saved
 target also records `parent` (the live parent's window id) for the log. A
 parent whose only work out is busy children is not pausable (`held only by
 its subagents (they are paused instead)`): the children get the PAUSE, and
-once none is running or asking, agent-status shows the parent paused. A
+once none is running or asking, agent-status shows the parent paused (its
+held turn Mack's or an agent's; nothing writes the parent's own state). A
 parent with work of its own out is paused too. The RESUME goes to the saved
 set, so a held parent is never messaged.
 

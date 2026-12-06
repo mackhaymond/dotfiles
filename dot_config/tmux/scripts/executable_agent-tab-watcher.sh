@@ -2607,31 +2607,18 @@ EOF
         if [ "$k_run" -gt 0 ] || [ "$k_pause" -gt 0 ]; then
             wf=1; any_workflow=1; bg_held=1
         fi
-        # PAUSED DRAIN (docs/agent-pause.md; §8 of the indicator doc): a Stop
-        # held for its children (@agent_kids_hold) whose busy children are
-        # ALL paused reads `paused` itself, back to `running` once one runs
-        # again, and finishes (as the KIDS release below would) when none is
-        # busy any more. Never over its own pause flag (@agent_paused: that
-        # turn end is agent-pause.py's). Each write lands only over the state
-        # it was decided from, with the hold still set (CONDITIONAL WRITES).
-        if [ -n "${W_KHOLD[$win]:-}" ] && [ -z "${W_PAUSED[$win]:-}" ]; then
-            if [ "$state" = running ] && [ "$k_run" = 0 ] && [ "$k_pause" -gt 0 ]; then
-                cas_write "$win" "#{&&:#{==:#{@agent_state},running},#{!=:#{@agent_kids_hold},}}" \
-                    "set-option -w -t $win @agent_state paused ; set-option -w -t $win @agent_since '$tick_now paused'" \
-                    && [ "$state" = paused ] && { changed=1; state_moved=1; }
-            elif [ "$state" = paused ] && [ "$k_run" -gt 0 ]; then
-                cas_write "$win" "#{&&:#{==:#{@agent_state},paused},#{!=:#{@agent_kids_hold},}}" \
-                    "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running'" \
-                    && [ "$state" = running ] && { changed=1; state_moved=1; }
-            elif [ "$state" = paused ] && [ "$k_run" = 0 ] && [ "$k_pause" = 0 ]; then
-                lim_cmd=""
-                if [ -n "${W_PRIOR[$win]:-}" ]; then
-                    # An agent-originated turn's quiet restore, as below.
-                    prior_restore "$win" "$wac" paused && { changed=1; state_moved=1; W_PRIOR[$win]=""; }
-                else
-                    kids_finish "$win" "$wac" paused
-                fi
-            fi
+        # ALL KIDS PAUSED: nothing is written here. A Stop held for its
+        # children (@agent_kids_hold) whose busy children are all paused
+        # stays `running` (held: bg_held above), and agent-status's show
+        # reads it `paused` (contract section 3, show rule 5; docs/agent-pause.md).
+        # The PAUSED DRAIN that used to write raw `paused` over it is gone
+        # (2026-12-05). A window a drain left `paused` (hold still set, no
+        # pause flag of its own: nothing else writes that pair) goes back to
+        # the held `running` once, so the KIDS release below can finish it.
+        if [ "$state" = paused ] && [ -n "${W_KHOLD[$win]:-}" ] && [ -z "${W_PAUSED[$win]:-}" ]; then
+            cas_write "$win" "#{&&:#{==:#{@agent_state},paused},#{&&:#{!=:#{@agent_kids_hold},},#{==:#{@agent_paused},}}}" \
+                "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running'" \
+                && [ "$state" = running ] && { changed=1; state_moved=1; }
         fi
         if [ "$cua" = 1 ] && [ "$had_cua" = 0 ]; then
             tmux set-option -w -t "$win" @agent_cua 1 2>/dev/null && changed=1

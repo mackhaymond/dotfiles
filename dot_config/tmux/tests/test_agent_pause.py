@@ -1235,8 +1235,19 @@ class PauseKey(Harness):
         st = self.state()
         self.assertEqual([(t["pane_id"], t.get("parent")) for t in st["targets"]], [(run, pwin)])
         self.assertEqual(self.t("display", "-p", "-t", parent, "#{@agent_paused}"), "")
-        # The drain: the watcher shows the held parent paused; resume mirrors.
-        self.t("set", "-w", "-t", parent, "@agent_state", "paused")
+        # The child's turn ends paused (its Stop under the flag) and the ask
+        # is answered and done: every busy child is paused. Nothing writes the
+        # held parent (its raw state stays `running`, the Stop held for the
+        # children), and agent-status shows it paused (show rule 5; quiet
+        # held turn, this family's `200 - quiet`). Resume mirrors the pause.
+        self.t("set", "-w", "-t", parent, "@agent_kids_hold", "1")
+        self.t("set", "-w", "-t", run, "@agent_state", "paused")
+        self.t("set", "-w", "-t", ask, "@agent_state", "idle")
+        r = subprocess.run([AGENT_STATUS, "publish"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shown = [self.t("show", "-wqv", "-t", parent, o) for o in ("@agent_state", "@agent_show", "@agent_busy",
+                                                                    "@agent_glyph")]
+        self.assertEqual(shown, ["running", "paused", "paused", "paused"])
         self.press()
         self.assertEqual(self.stub.panes(AP.RESUME_MSG), [run])
         self.assertIsNone(self.state())

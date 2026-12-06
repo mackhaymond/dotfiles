@@ -1447,6 +1447,88 @@ fn pipeline_families() {
 }
 
 #[test]
+fn pipeline_kids_paused_without_drain() {
+    // Rule 5 for a parent held for its kids, every one of them paused: the
+    // held `running` reads exactly as the watcher's old PAUSED DRAIN (raw
+    // `paused` written over it) did, for a loud AND a quiet turn end (an
+    // agent-originated turn: turn.state idle, held). Every verdict value but
+    // show's why matches.
+    let parent = |raw: &'static str, verdict: &str, extra: &[(&'static str, &'static str)]| {
+        let (origin, te, result) = match verdict {
+            "quiet" => ("agent t1 x", "300 t1 quiet", "t1 quiet running"),
+            _ => ("user t1", "300 t1 loud", "t1 loud"),
+        };
+        let mut v = vec![
+            ("@agent_state", raw),
+            ("@agent_kind", "codex"),
+            ("@agent_turn_start", "100"),
+            ("@agent_turn_origin", origin),
+            ("@agent_turn_end", te),
+            ("@agent_turn_result", result),
+            ("@agent_kids_hold", "1"),
+            ("@agent_workflow", "wf"),
+        ];
+        v.extend_from_slice(extra);
+        prow("@1", &v)
+    };
+    let paused_kid = |id: &str| {
+        prow(id, &[("@agent_state", "paused"), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_turn_end", "600 - paused"), ("@agent_parent", "@1")])
+    };
+    let running_kid = |id: &str| prow(id, &[("@agent_state", "running"), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_parent", "@1")]);
+    let asking_kid = |id: &str| prow(id, &[("@agent_state", "needs-input"), ("@agent_kind", "codex"), ("@agent_parent", "@1"), ("@agent_since", "600")]);
+    let names: Vec<&str> =
+        VERDICT_NAMES.iter().copied().chain(["show", "loud", "tint", "glyph", "motion"]).collect();
+    let vals = |r: &Record| -> Vec<(String, String)> {
+        names.iter().map(|n| (n.to_string(), r.v.by_name(n).unwrap().value)).collect()
+    };
+    for verdict in ["loud", "quiet"] {
+        let held = derive_map(vec![parent("running", verdict, &[]), paused_kid("@2")], &[]);
+        let drained = derive_map(vec![parent("paused", verdict, &[]), paused_kid("@2")], &[]);
+        assert_eq!(vals(&held["@1"]), vals(&drained["@1"]), "{verdict}: held running vs drained paused");
+        ck(
+            &format!("kp-{verdict}"),
+            &held["@1"],
+            &[
+                ("show", "paused"),
+                ("busy", "paused"),
+                ("glyph", "paused"),
+                ("safe_to_close", "0"),
+                ("final_for_spawn", "paused"),
+                ("pausable", "0"),
+                ("stopped_for_pause", "1"),
+                ("working", "0"),
+            ],
+        );
+        assert_eq!(held["@1"].v.show.why, "1 subagent paused", "{verdict}");
+        // Mixed kids: one paused, one running -> working through its kid.
+        let m = derive_map(vec![parent("running", verdict, &[]), paused_kid("@2"), running_kid("@3")], &[]);
+        ck(&format!("kp-{verdict}-mixed"), &m["@1"], &[("show", "working"), ("busy", "run"), ("safe_to_close", "0"), ("final_for_spawn", "")]);
+        // One paused, one asking -> working (the asking kid is busy).
+        let m = derive_map(vec![parent("running", verdict, &[]), paused_kid("@2"), asking_kid("@3")], &[]);
+        ck(&format!("kp-{verdict}-ask"), &m["@1"], &[("show", "working"), ("tint", "ask")]);
+        // No kids at all: the gear is its own work.
+        let m = derive_map(vec![parent("running", verdict, &[])], &[]);
+        ck(&format!("kp-{verdict}-none"), &m["@1"], &[("show", "working"), ("pausable", "1")]);
+    }
+    // The quiet arm stays as narrow as the drain was. Not held FOR the kids
+    // (no @agent_kids_hold): idle, as the drain never wrote it.
+    let m = derive_map(vec![prow("@1", &[("@agent_state", "running"), ("@agent_kind", "codex"), ("@agent_turn_start", "100"), ("@agent_turn_origin", "agent t1 x"), ("@agent_turn_end", "300 t1 quiet"), ("@agent_workflow", "wf")]), paused_kid("@2")], &[]);
+    ck("kp-quiet-nohold", &m["@1"], &[("show", "idle"), ("safe_to_close", "1"), ("final_for_spawn", "done")]);
+    // Its own (voided) pause flag set: the drain left it alone, so does rule 5.
+    let m = derive_map(vec![parent("running", "quiet", &[("@agent_paused", "250"), ("@agent_pause_voided", "1")]), paused_kid("@2")], &[]);
+    ck("kp-quiet-voided", &m["@1"], &[("show", "idle")]);
+    // A plain idle parent (not held) with a stale hold mark: idle.
+    let m = derive_map(
+        vec![
+            prow("@1", &[("@agent_state", "idle"), ("@agent_kind", "codex"), ("@agent_turn_start", "100"), ("@agent_turn_origin", "agent t1 x"), ("@agent_turn_end", "300 t1 quiet"), ("@agent_kids_hold", "1")]),
+            paused_kid("@2"),
+        ],
+        &[],
+    );
+    ck("kp-idle-plain", &m["@1"], &[("show", "idle"), ("safe_to_close", "1")]);
+}
+
+#[test]
 fn pipeline_claude_harness_cases() {
     // Claude rows join H by window_id and a pane in the window (`panes` set
     // directly). The H-driven rules: A1 (6), stop race (7), A2

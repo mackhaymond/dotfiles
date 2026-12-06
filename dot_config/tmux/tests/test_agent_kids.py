@@ -54,6 +54,23 @@ def clean_env(**extra):
     return e
 
 
+def as_publish(socket, win, *opts):
+    """One real `agent-status publish` on the private server at `socket` (its
+    status, session and pause dirs private, no notice), then WIN's OPTS as
+    published -> [value, ...]."""
+    d = Path(tempfile.mkdtemp(prefix="pub-", dir=AS_DIR))
+    for n in ("status", "sessions", "pause"):
+        (d / n).mkdir()
+    env = clean_env(AGENT_STATUS_TMUX_SOCKET=socket, AGENT_STATUS_DIR=str(d / "status"),
+                    AGENT_STATUS_CLAUDE_SESSIONS=str(d / "sessions"), AGENT_PAUSE_STATE_DIR=str(d / "pause"),
+                    AGENT_STATE_NOTICE="")
+    r = subprocess.run([AGENT_STATUS, "publish"], env=env, capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise AssertionError("agent-status publish: %s" % r.stderr)
+    return [subprocess.run([REAL_TMUX, "-S", socket, "show-options", "-wqv", "-t", win, o], env=env,
+                           capture_output=True, text=True, timeout=10).stdout.rstrip("\n") for o in opts]
+
+
 # The real agent-status cannot read test_agent_jump_watcher's fake tmux, so
 # the watcher tests get a stand-in: `batch` answers "WIN busy" with the
 # window's @agent_busy when the test set one (what the service would have
@@ -954,8 +971,26 @@ class KidsIndicatorTests(ao.OriginHarness):
         self.prompt("delegate it", "u1")
         self.set_opt("@agent_kids", "1 1")
         self.stop("u1")
-        self.assertEqual(self.opt("@agent_state"), "running")       # held; the watcher drains it
+        self.assertEqual(self.opt("@agent_state"), "running")       # held, and stays so
         self.assertEqual(self.opt("@agent_kids_hold"), "1")
+        # agent-status shows the held parent paused (show rule 5): no raw
+        # `paused` is written over it (the watcher's PAUSED DRAIN is gone).
+        self.assertEqual(as_publish(self.socket, self.win, "@agent_show", "@agent_busy", "@agent_glyph",
+                                    "@agent_state"), ["paused", "paused", "paused", "running"])
+
+    def test_quiet_parent_held_by_paused_children_only(self):
+        # An agent-originated turn (a peer's message) held for its children:
+        # its turn ends quiet, and it reads paused all the same.
+        self.set_opt("@agent_state", "idle")
+        self.make_parent("paused")
+        self.prompt(self.deliver("delegate it"), "p1")
+        self.set_opt("@agent_kids", "1 1")
+        self.stop("p1")
+        self.assertEqual(self.opt("@agent_state"), "running")
+        self.assertEqual(self.opt("@agent_kids_hold"), "1")
+        self.assertRegex(self.opt("@agent_turn_end"), r"^\d+ p1 quiet$")
+        self.assertEqual(as_publish(self.socket, self.win, "@agent_show", "@agent_busy", "@agent_glyph",
+                                    "@agent_state"), ["paused", "paused", "paused", "running"])
 
 
 class KidsWatcherTests(unittest.TestCase):
@@ -1108,34 +1143,92 @@ class KidsWatcherTests(unittest.TestCase):
 
     # --- EXTERNAL SUBAGENTS ---
 
-    def test_paused_children_drain_the_held_parent(self):
+    def held_turn(self, verdict):
+        """Give the held parent @1 its Stop's turn fields: a closed turn,
+        Mack's (loud) or a peer's (quiet, with the prior it restores)."""
+        now = int(time.time())
+        o = {"@agent_turn_start": str(now - 40)}
+        if verdict == "quiet":
+            o.update({"@agent_turn_origin": "agent u1 peer", "@agent_turn_end": "%d u1 quiet" % (now - 30),
+                      "@agent_turn_result": "u1 quiet idle", "@agent_bg_owner": "agent",
+                      "@agent_prior_state": "idle"})
+        else:
+            o.update({"@agent_turn_origin": "user u1 -", "@agent_turn_end": "%d u1 loud" % (now - 30),
+                      "@agent_turn_result": "u1 loud"})
+        self.edit(lambda s: s["windows"]["@1"]["opts"].update(o))
+        return o["@agent_turn_end"]
+
+    def published(self):
+        """The fake server's @1/@2 options, copied onto a real private server
+        (ids mapped), through one real `agent-status publish`: @1's
+        [show, busy, glyph]."""
+        srv = Server(self)
+        fake = self.f.read()["windows"]
+        ids = {w: srv.window() for w in ("@1", "@2")}
+        for w, real in ids.items():
+            srv.set(real, **{k: ids.get(v, v) for k, v in fake[w]["opts"].items()
+                             if k.startswith("@") and k != "@agent_parent_pane"})
+        return as_publish(srv.socket, ids["@1"], "@agent_show", "@agent_busy", "@agent_glyph")
+
+    def test_paused_children_leave_a_loud_held_parent_running_shown_paused(self):
+        self.paused_children_cycle("loud")
+
+    def test_paused_children_leave_a_quiet_held_parent_running_shown_paused(self):
+        self.paused_children_cycle("quiet")
+
+    def paused_children_cycle(self, verdict):
         def child(state):
             self.edit(lambda s: s["windows"]["@2"]["opts"].update({"@agent_state": state}))
+        te = self.held_turn(verdict)
         child("paused")
         self.ticks(2)
         p = self.opts("@1")
-        self.assertEqual(p["@agent_state"], "paused")
-        self.assertEqual(p.get("@agent_kids_hold"), "1")             # still held for them
+        self.assertEqual(p["@agent_state"], "running")         # nothing written over it
+        self.assertEqual(p.get("@agent_kids_hold"), "1")       # still held for them
         self.assertEqual(p.get("@agent_workflow"), "1")
         self.assertEqual(p.get("@agent_kids"), "1 1")
-        child("running")                                             # resumed
+        self.assertEqual(self.published(), ["paused", "paused", "paused"])
+        child("running")                                       # resumed
         self.ticks(1)
         self.assertEqual(self.opts("@1")["@agent_state"], "running")
+        self.assertEqual(self.published(), ["working", "run", "gear"])
         child("paused")
         self.ticks(1)
-        self.assertEqual(self.opts("@1")["@agent_state"], "paused")
-        child("idle")                                                # done while drained
-        self.ticks(1)
+        self.assertEqual(self.opts("@1")["@agent_state"], "running")
+        child("idle")                                          # done while paused
+        self.ticks(4)
         p = self.opts("@1")
-        self.assertEqual(p["@agent_state"], "done")
+        # The KIDS release finishes it as its Stop would have: Mack's
+        # turn green, a peer's back to its prior (seen-it rules aside).
+        self.assertEqual(p["@agent_state"], "done" if verdict == "loud" else "idle")
         self.assertNotIn("@agent_kids_hold", p)
-        self.assertRegex(p.get("@agent_turn_end", ""), r"^\d+ - loud$")
+        self.assertEqual(p.get("@agent_turn_end"), te)         # the held Stop's own end
 
-    def test_own_pause_flag_is_not_drained_here(self):
+    def test_own_pause_flag_parent_stays_as_it_is(self):
         self.edit(lambda s: (s["windows"]["@2"]["opts"].update({"@agent_state": "paused"}),
                              s["windows"]["@1"]["opts"].update({"@agent_paused": "5"})))
         self.ticks(2)
         self.assertEqual(self.opts("@1")["@agent_state"], "running")
+        # A `paused` that is the flag's (agent-pause.py's turn end) is left.
+        self.edit(lambda s: s["windows"]["@1"]["opts"].update({"@agent_state": "paused"}))
+        self.ticks(2)
+        self.assertEqual(self.opts("@1")["@agent_state"], "paused")
+
+    def test_a_leftover_drained_parent_goes_back_to_held_running(self):
+        # A raw `paused` the old PAUSED DRAIN left (hold set, no flag of its
+        # own) is put back to the held `running` once; the release then
+        # finishes it when the child is done.
+        self.edit(lambda s: (s["windows"]["@2"]["opts"].update({"@agent_state": "paused"}),
+                             s["windows"]["@1"]["opts"].update({"@agent_state": "paused",
+                                                                "@agent_since": "5 paused"})))
+        self.ticks(2)
+        p = self.opts("@1")
+        self.assertEqual(p["@agent_state"], "running")
+        self.assertRegex(p["@agent_since"], r"^\d+ running$")
+        self.assertEqual(p.get("@agent_kids_hold"), "1")
+        self.edit(lambda s: s["windows"]["@2"]["opts"].update({"@agent_state": "idle"}))
+        self.ticks(4)
+        self.assertEqual(self.opts("@1")["@agent_state"], "done")
 
     def test_intermediate_is_held_then_finishes_seen(self):
         now = int(time.time())

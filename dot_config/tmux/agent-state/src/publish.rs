@@ -1025,7 +1025,10 @@ mod tests {
         let l2 = OpenOptions::new().write(true).open(dir.join("publish.lock")).unwrap();
         assert!(matches!(l2.try_lock(), Err(TryLockError::WouldBlock)));
         drop(l1);
-        assert!(l2.try_lock().is_ok());
+        // Another test's fork can hold a copy of l1's fd until it execs
+        // (the lock is the open file's), so give the release a moment.
+        let freed = (0..100).any(|_| l2.try_lock().is_ok() || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        assert!(freed, "the lock is released with its handle");
         fs::remove_dir_all(&dir).unwrap();
     }
 

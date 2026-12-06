@@ -3645,10 +3645,9 @@ sel_bind_root_keys() {
 # (The idle fold and the shells' pill line only squeeze rows that are
 # already in this order.) agent-ui/tests/sidebar.rs checks the two agree
 # against a rendered frame. One list-windows, already in index order.
-# `sel_order SESS rows` prints the whole row (id, @space_home, @agent_state,
-# @agent_workflow, @agent_cua).
+# `sel_order SESS rows` prints the whole row (id, @space_home, @agent_state).
 sel_order() {
-    tmux list-windows -t "=$1" -F "#{window_id}${SEP}#{@space_home}${SEP}#{@agent_state}${SEP}#{@agent_workflow}${SEP}#{@agent_cua}" 2>/dev/null |
+    tmux list-windows -t "=$1" -F "#{window_id}${SEP}#{@space_home}${SEP}#{@agent_state}" 2>/dev/null |
         awk -F "$SEP" -v rows="${2:-}" '
             { r = (rows != "" ? $0 : $1) }
             $2 == "1" { home[++nh] = r; next }
@@ -3819,46 +3818,66 @@ do_sel_commit() {
 
 # What x would do to the selection in session $1, as globals: KILL_IDS (the
 # non-home selected windows, sel_order), KILL_N, KILL_AGENTS, KILL_RUN
-# (running), KILL_ASK (needs-input), KILL_HOMES (selected homes, skipped) and
+# (working), KILL_ASK (needs you), KILL_HOMES (selected homes, skipped),
 # KILL_ALL (1: they are every window of the session, so closing them would end
-# it). With $2.. given, those ids instead of the tint (sel-kill-go: the ones the
-# question named, re-checked).
+# it) and KILL_WHY (set: agent-status could not say how the agents are, so
+# the question can not be asked; the callers refuse). With $2.. given, those
+# ids instead of the tint (sel-kill-go: the ones the question named,
+# re-checked).
 sel_kill_survey() {
     local sess="$1"; shift
-    local want wid home state flow cua
-    KILL_IDS=""; KILL_N=0; KILL_AGENTS=0; KILL_RUN=0; KILL_ASK=0; KILL_HOMES=0; KILL_ALL=0
+    local want wid home state agents=""
+    KILL_IDS=""; KILL_N=0; KILL_AGENTS=0; KILL_RUN=0; KILL_ASK=0; KILL_HOMES=0; KILL_ALL=0; KILL_WHY=""
     if [ "$#" -gt 0 ]; then want=" $* "; else want=" $(sel_ids "$sess" | tr '\n' ' ') "; fi
     local total=0
-    while IFS="$SEP" read -r wid home state flow cua; do
+    while IFS="$SEP" read -r wid home state; do
         [ -n "$wid" ] || continue
         total=$((total + 1))
         case "$want" in *" $wid "*) ;; *) continue ;; esac
         if [ "$home" = 1 ]; then KILL_HOMES=$((KILL_HOMES + 1)); continue; fi
         KILL_IDS="$KILL_IDS $wid"; KILL_N=$((KILL_N + 1))
         [ -n "$state" ] || continue
-        KILL_AGENTS=$((KILL_AGENTS + 1))
-        # Waiting on you first (the sidebar's rank puts attention before
-        # work), then working exactly as the sidebar counts it
-        # (agent-ui model::in_flight): running, or a workflow or cua flag
-        # whatever the state. One count per agent, never both.
-        if [ "$state" = needs-input ]; then
-            KILL_ASK=$((KILL_ASK + 1))
-        elif [ "$state" = running ] || [ -n "$flow" ] || [ -n "$cua" ]; then
-            KILL_RUN=$((KILL_RUN + 1))
-        fi
+        KILL_AGENTS=$((KILL_AGENTS + 1)); agents="$agents $wid"
     done < <(sel_order_rows "$sess")
     KILL_IDS="${KILL_IDS# }"
     [ "$KILL_N" -gt 0 ] && [ "$KILL_N" -eq "$total" ] && KILL_ALL=1
+    [ -n "$agents" ] && sel_kill_count $agents
     return 0
 }
 
-# sel_order's walk with each window's @space_home, @agent_state,
-# @agent_workflow and @agent_cua beside it.
+# How the agents among the selection are, from agent-status (the one place
+# agent status is derived), all in one fork: needs you first (show
+# needs-you, seen or loud: the sidebar's rank puts attention before work),
+# else working (the `working` verdict: a turn, a held one, or background
+# work out). One count per agent, never both. A window gone since the walk
+# counts as neither. No answer, or a line it could not judge, sets KILL_WHY
+# and no counts: like the park gates, it never guesses.
+sel_kill_count() {
+    local out w ask run
+    out=$(for w in "$@"; do printf '%s show=needs-you\n%s working\n' "$w" "$w"; done |
+        "$AGENT_STATUS" batch 2>/dev/null) || { KILL_WHY="$GATE_UNAVAILABLE"; return 0; }
+    {
+        for w in "$@"; do
+            IFS= read -r ask || ask=""
+            IFS= read -r run || run=""
+            case "$ask" in [013]$'\t'*) ;; *) KILL_WHY="$GATE_UNAVAILABLE${ask:+: ${ask##*$'\t'}}"; break ;; esac
+            case "$run" in [013]$'\t'*) ;; *) KILL_WHY="$GATE_UNAVAILABLE${run:+: ${run##*$'\t'}}"; break ;; esac
+            case "$ask" in
+                0$'\t'*) KILL_ASK=$((KILL_ASK + 1)) ;;
+                *) case "$run" in 0$'\t'*) KILL_RUN=$((KILL_RUN + 1)) ;; esac ;;
+            esac
+        done
+    } <<< "$out"
+    [ -z "$KILL_WHY" ] || { KILL_RUN=0; KILL_ASK=0; }
+    return 0
+}
+
+# sel_order's walk with each window's @space_home and @agent_state beside it.
 sel_order_rows() { sel_order "$1" rows; }
 
 # The question, from the survey: "close 3 tabs (2 agents, 1 working, 1 needs
-# input)? · home stays". Running and needs-input agents are named because
-# those are the ones a close interrupts.
+# input)? · home stays". Working agents and those waiting on you are named
+# because those are the ones a close interrupts (sel_kill_count).
 sel_kill_prompt() {
     local p d s=""
     [ "$KILL_N" -eq 1 ] || s=s
@@ -3876,12 +3895,17 @@ sel_kill_prompt() {
     printf '%s' "$p"
 }
 
+# The warning instead of the question when the survey has no counts
+# (KILL_WHY): a close that interrupts agents is not asked about blind.
+sel_kill_refusal() { printf '%s' "$KILL_WHY · not closing agent tabs"; }
+
 do_sel_kill_prompt() {
     local cur sess
     cur=$(sel_win "${1:-}"); [ -n "$cur" ] || return 0
     sess=$(sel_sess_of "$cur"); [ -n "$sess" ] || return 0
     sel_kill_survey "$sess"
-    sel_kill_prompt; echo
+    if [ -n "$KILL_WHY" ]; then sel_kill_refusal; else sel_kill_prompt; fi
+    echo
 }
 
 do_sel_kill() {
@@ -3908,6 +3932,11 @@ do_sel_kill() {
     fi
     if [ "$KILL_ALL" = 1 ]; then
         notify_user ${client:+-c "$client"} -k warn -- "closing every tab would end $sess · leave one out"
+        return 0
+    fi
+    # No counts for its agents: warn and keep the selection, as after a "no".
+    if [ -n "$KILL_WHY" ]; then
+        notify_user ${client:+-c "$client"} -k warn -- "$(sel_kill_refusal)"
         return 0
     fi
     # Sized to its two lines (sel_kill_ask prints them), prefix x's colours.
@@ -3940,6 +3969,11 @@ do_sel_kill_ask() {
     [ -n "$sess" ] || return 0
     sel_kill_survey "$sess" "$@"
     KILL_HOMES="$homes"
+    # agent-status stopped answering since sel-kill asked: no question.
+    if [ -n "$KILL_WHY" ]; then
+        notify_user ${client:+-c "$client"} -k warn -- "$(sel_kill_refusal)"
+        return 0
+    fi
     printf ' %s\n \033[1;31m%s\033[0m' "$(sel_kill_prompt)" "$(sel_kill_yes)"
     IFS= read -rsn1 k
     [ "$k" = Y ] || return 0

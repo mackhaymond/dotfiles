@@ -559,8 +559,8 @@ session_has_running_workflow() {
 # BUSY is split for the HOLD (not for the counts above, which stay as they
 # were): KIDS_RUN[P] = P's busy descendants that are NOT paused, and
 # KIDS_PAUSE[P] = the paused ones, for every live parent P. A parent held only
-# by paused children drains to `paused` (the watcher), and back to `running`
-# when one resumes. The verdicts are ONE `agent-status batch` per plan, and
+# by paused children shows `paused` (agent-status's show rule 5; its raw state
+# stays the held `running`). The verdicts are ONE `agent-status batch` per plan, and
 # only while some live child is counted. agent-status unreachable (missing,
 # exit 2): kids_plan still plans every write that does not hang on busy (the
 # orphan sever and its grace, @agent_child, @agent_kid_since, @agent_kids_ask,

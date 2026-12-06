@@ -363,6 +363,18 @@ fn working_terms(rec: &Record, with_kids: bool) -> Vec<String> {
     t
 }
 
+/// Show rule 5's quiet arm: a closed `running` held FOR its children
+/// (`@agent_kids_hold`) whose turn ended quiet (`turn.state == idle`, held: an
+/// agent-originated turn waiting on its kids), with no pause flag of its own
+/// (`@agent_paused` empty: a flagged window is rule 5's pause-flag arm, or the
+/// limit's). The watcher's old PAUSED DRAIN condition, read instead of written.
+fn quiet_kids_hold(rec: &Record, row: &WindowRow) -> bool {
+    rec.turn.state == TurnState::Idle
+        && rec.work.held
+        && !row.kids_hold.trim().is_empty()
+        && row.paused.trim().is_empty()
+}
+
 /// One record's verdicts (section 3), given its own row (for `S`, `TS`,
 /// `@agent_kid_since`) and its descendants `D(w)` with their `v` already
 /// set (for `family_busy`; `kids` is already applied to `rec`).
@@ -411,8 +423,7 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
     } else if rec.kids.paused > 0
         && rec.kids.running == 0
         && rec.kids.asking == 0
-        && ts == TurnState::Done
-        && !turn.seen
+        && ((ts == TurnState::Done && !turn.seen) || quiet_kids_hold(rec, row))
     {
         (ShowValue::Paused, false, format!("{} paused", plural(rec.kids.paused, "subagent", "subagents")))
     } else if ts == TurnState::Done && !turn.seen && (turn.result.as_deref() != Some("quiet") || s == "done") {

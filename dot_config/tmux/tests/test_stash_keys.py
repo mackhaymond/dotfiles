@@ -53,6 +53,11 @@ FOCUS_KNOCKS = _tmux_version() < (3, 8)
 KNOCK = b"\x1b[O\x1b[I" if FOCUS_KNOCKS else b"z"
 COLS, ROWS = 120, 20
 CLOSED_TABS = HERE / "scripts" / "executable_closed-tabs.sh"
+# x counts a selection's agents through agent-status (agent-state's built
+# binary), the one place agent status is derived.
+AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
+    "~/.cache/agent-state/target/release/agent-status")
+HAVE_AS = os.access(AGENT_STATUS, os.X_OK)
 KEYS = ["h", "l", "j", "k", "H", "Enter", "m", "a", "x", "Escape", "q", "C-c", "Space"]
 TYPED = {"h": b"h", "l": b"l", "j": b"j", "k": b"k", "H": b"H", "Enter": b"\r", "m": b"m", "a": b"a",
          "x": b"x", "Escape": b"\x1b", "q": b"q", "C-c": b"\x03", "Space": b" "}
@@ -112,7 +117,16 @@ class Keys(unittest.TestCase):
         self.env.update(TERM="xterm-256color", HOME=self.tmp, TMPDIR=self.tmp + "/",
                         AGENT_FOCUS_NOTICE="", XDG_STATE_HOME=os.path.join(self.tmp, "state"),
                         NOTIFY_SH=os.path.join(self.tmp, "no-notify"),   # messages: display-message
-                        STASH_LOG=os.path.join(self.tmp, "Library/Logs/tmux-stash.log"), STASH_NO_DESCRIBE="1")
+                        STASH_LOG=os.path.join(self.tmp, "Library/Logs/tmux-stash.log"), STASH_NO_DESCRIBE="1",
+                        # agent-status (x's counts): this test's server by its
+                        # -L name, its state, pause and session files here.
+                        AGENT_STATUS_BIN=AGENT_STATUS, AGENT_STATUS_TMUX_SOCKET=self.sock,
+                        AGENT_STATUS_DIR=os.path.join(self.tmp, "agent-status"),
+                        AGENT_PAUSE_STATE_DIR=os.path.join(self.tmp, "pause"),
+                        AGENT_STATUS_CLAUDE_SESSIONS=os.path.join(self.tmp, "sessions"),
+                        AGENT_STATUS_NOTICE="", AGENT_STATE_NOTICE="")
+        for d in ("agent-status", "pause", "sessions"):
+            Path(self.tmp, d).mkdir()
         self.child = None
         self.path = None
         self.addCleanup(self.reap)
@@ -206,8 +220,8 @@ class Keys(unittest.TestCase):
         have = set(re.findall(r"(?m)^bind-key\s+-T root\s+(\S+)", self.t("list-keys", "-T", "root")))
         return [k for k in KEYS if k in have]
 
-    def script(self, *args):
-        r = subprocess.run(["bash", str(STASH), *args], env=dict(self.env, TMUX=f"{self.path},0,0"),
+    def script(self, *args, **env):
+        r = subprocess.run(["bash", str(STASH), *args], env=dict(self.env, TMUX=f"{self.path},0,0", **env),
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
@@ -476,6 +490,34 @@ class Keys(unittest.TestCase):
         self.t("set-environment", "-g", "NOTIFY_SH", str(sh))
         return lambda: log.read_text().splitlines()
 
+    def status(self, *wins):
+        """Each window's (show, working) as agent-status itself says: a real
+        `agent-status publish` on this server (its @agent_show), and its
+        `working` verdict."""
+        env = dict(self.env)
+        r = subprocess.run([AGENT_STATUS, "publish"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = []
+        for w in wins:
+            r = subprocess.run([AGENT_STATUS, "check", w, "working"], env=env, capture_output=True,
+                               text=True, timeout=30)
+            self.assertIn(r.returncode, (0, 1), r.stderr)
+            out.append((self.t("show", "-wqv", "-t", w, "@agent_show"), r.returncode == 0))
+        return out
+
+    def claude_busy(self, w):
+        """`w` a claude whose session file says busy (agent-status joins it by
+        session, window and pane), its last Stop 10 s ago: a blocked Stop."""
+        pane = self.t("display", "-p", "-t", w, "#{pane_id}")
+        now = time.time()
+        self.t("set", "-w", "-t", w, "@agent_kind", "claude")
+        self.t("set", "-w", "-t", w, "@agent_turn_end", f"{int(now) - 10} - loud")
+        import json
+        Path(self.tmp, "sessions", "busy.json").write_text(json.dumps({
+            "pid": os.getpid(), "sessionId": "s-busy", "tmux": f"main:{w}.{pane}", "status": "busy",
+            "statusUpdatedAt": int(now * 1000), "updatedAt": int(now * 1000)}))
+
+    @unittest.skipUnless(HAVE_AS, "agent-status not built")
     def test_x_prompt_names_tabs_agents_and_the_home(self):
         home, (a3, a5), (s2, s4) = self.sidebar_space()
         self.t("set", "-w", "-t", a3, "@agent_state", "running")
@@ -484,25 +526,54 @@ class Keys(unittest.TestCase):
         self.script("sel-start", "here", home)
         for _ in range(3):
             self.script("sel-move", "right", home)              # home, a3, a5, s2
+        self.assertEqual(self.status(a3, a5), [("working", True), ("needs-you", True)])
         self.assertEqual(prompt(), "close 3 tabs (2 agents, 1 working, 1 needs input)? · home stays")
         self.script("sel-start", "here", s2)
         self.assertEqual(prompt(), "close 1 tab?")
         self.t("set", "-w", "-t", a5, "@agent_state", "idle")
         self.script("sel-start", "here", a5)
         self.script("sel-move", "left", a5)                     # a3 (running), a5 (idle)
+        self.assertEqual(self.status(a3, a5), [("working", True), ("idle", False)])
         self.assertEqual(prompt(), "close 2 tabs (2 agents, 1 working)?")
-        # Working the way the sidebar counts it (model::in_flight): running,
-        # or a workflow / cua flag on any agent state.
+        # Working is agent-status's `working` verdict: own background work
+        # out on an idle agent counts; a cua flag after the turn ended (the
+        # linger) does not, while the turn is open it does.
         self.t("set", "-w", "-t", a3, "@agent_state", "idle")
         self.t("set", "-w", "-t", a3, "@agent_workflow", "1")
         self.t("set", "-w", "-t", a5, "@agent_cua", "1")
+        self.assertEqual(self.status(a3, a5), [("working", True), ("idle", False)])
+        self.assertEqual(prompt(), "close 2 tabs (2 agents, 1 working)?")
+        self.t("set", "-w", "-t", a5, "@agent_state", "running")
         self.assertEqual(prompt(), "close 2 tabs (2 agents, 2 working)?")
         self.t("set", "-w", "-t", a5, "@agent_state", "needs-input")   # waiting on you wins
+        self.assertEqual(self.status(a5), [("needs-you", True)])
         self.assertEqual(prompt(), "close 2 tabs (2 agents, 1 working, 1 needs input)?")
-        self.t("set", "-uw", "-t", a3, "@agent_workflow")
+        # A seen gate (idle, its prompt still pending) still needs you: it
+        # counts there, once, though its turn is still open.
         self.t("set", "-uw", "-t", a5, "@agent_cua")
-        self.t("set", "-w", "-t", a3, "@agent_state", "running")
         self.t("set", "-w", "-t", a5, "@agent_state", "idle")
+        self.t("set", "-w", "-t", a5, "@agent_pending", str(int(time.time())))
+        self.assertEqual(self.status(a5), [("needs-you", True)])
+        self.assertEqual(self.t("show", "-wqv", "-t", a5, "@agent_loud"), "")
+        self.assertEqual(prompt(), "close 2 tabs (2 agents, 1 working, 1 needs input)?")
+        # A held turn: done, but Claude says busy (a blocked Stop) is working.
+        self.t("set", "-uw", "-t", a3, "@agent_workflow")
+        self.t("set", "-w", "-t", a3, "@agent_state", "done")
+        self.t("set", "-uw", "-t", a5, "@agent_pending")
+        self.assertEqual(prompt(), "close 2 tabs (2 agents)?")
+        self.claude_busy(a3)
+        self.assertEqual(self.status(a3), [("working", True)])
+        self.assertEqual(prompt(), "close 2 tabs (2 agents, 1 working)?")
+        # No answer from agent-status: no counts, never the raw options.
+        gone = os.path.join(self.tmp, "no-agent-status")
+        self.assertEqual(self.script("sel-kill-prompt", home, AGENT_STATUS_BIN=gone).strip(),
+                         "agent-status unavailable · not closing agent tabs")
+        self.script("sel-start", "here", s2)                    # a shell needs no verdict
+        self.assertEqual(self.script("sel-kill-prompt", home, AGENT_STATUS_BIN=gone).strip(), "close 1 tab?")
+        Path(self.tmp, "sessions", "busy.json").unlink()
+        self.t("set", "-uw", "-t", a3, "@agent_turn_end")
+        self.t("set", "-uw", "-t", a3, "@agent_kind")
+        self.t("set", "-w", "-t", a3, "@agent_state", "running")
         # Typed, the box asks exactly that, and names its one yes.
         self.t("select-window", "-t", a3)
         self.script("sel-cancel")
@@ -512,6 +583,23 @@ class Keys(unittest.TestCase):
         self.menu("close 2 tabs (2 agents, 1 working)?")
         self.assertIn("⇧Y close 2 tabs", self.drawn())
         self.type(b"q")
+
+    def test_x_without_agent_status_warns_and_keeps_the_selection(self):
+        home, (a3, a5), (s2, s4) = self.sidebar_space()
+        toasts = self.toasts()
+        self.t("set-environment", "-g", "AGENT_STATUS_BIN", os.path.join(self.tmp, "no-agent-status"))
+        self.t("select-window", "-t", a3)
+        self.start_on(a3)
+        self.type(b"l")
+        self.wait(lambda: sorted(self.selected()), sorted([a3, a5]))
+        self.type(b"x", 0.5)
+        self.wait(lambda: any(l.endswith("agent-status unavailable · not closing agent tabs") for l in toasts()),
+                  True)
+        self.assertNotIn("close 2 tabs", self.box())            # no question asked
+        self.assertEqual(sorted(self.selected()), sorted([a3, a5]))
+        self.assertEqual(self.table(), "stash")
+        self.assertEqual(self.windows(), [home, s2, a3, s4, a5])
+        self.assertEqual(self.history(), [])
 
     def test_x_then_anything_but_Y_keeps_the_selection_live(self):
         self.t("select-window", "-t", "main:2")
@@ -612,6 +700,7 @@ class Keys(unittest.TestCase):
                          ["closed 1 of 2 tabs · ⌘Z reopens"])
         self.assertEqual(self.windows(), [self.wins[0], self.wins[2], self.wins[3]])
 
+    @unittest.skipUnless(HAVE_AS, "agent-status not built")
     def test_x_then_yes_closes_them_through_closed_tabs(self):
         home, (a3, a5), (s2, s4) = self.sidebar_space()
         self.t("select-window", "-t", home)
@@ -635,6 +724,7 @@ class Keys(unittest.TestCase):
         self.type(b"xl", 0.3)
         self.assertEqual(self.read(out), b"xl")
 
+    @unittest.skipUnless(HAVE_AS, "agent-status not built")
     def test_x_skips_the_home(self):
         home, (a3, a5), (s2, s4) = self.sidebar_space()
         toasts = self.toasts()
