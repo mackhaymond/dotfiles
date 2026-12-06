@@ -186,6 +186,9 @@ pub fn sweep_others(dir: &Path, mine: &str) {
     }
 }
 
+/// One window's record. The insight's TEXT (`prompt_full`, `reply`,
+/// `steps`) is never written: only the process that draws it holds it, in
+/// memory (the overview runs an engine of its own).
 fn insight_value(i: &Insight) -> Value {
     let diff = i.diff.map(|d| crate::obj![("added", d.added), ("removed", d.removed), ("files", d.files)]).unwrap_or(Value::Null);
     let dirty: Vec<String> = i.dirty_files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -204,6 +207,7 @@ fn insight_value(i: &Insight) -> Value {
     ]
 }
 
+/// One window's record back (its text empty: see [`insight_value`]).
 fn insight_of(v: &Value) -> Option<Insight> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(String::from);
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).map(|x| x.max(0.0) as u64);
@@ -230,6 +234,7 @@ fn insight_of(v: &Value) -> Option<Insight> {
         diff_known: v.get("diff_known").and_then(Value::as_bool).unwrap_or(false),
         dirty_files: dirty,
         touched: n(v, "touched").unwrap_or(0) as usize,
+        ..Insight::default()
     })
 }
 
@@ -581,7 +586,19 @@ mod tests {
             diff_known: true,
             dirty_files: vec!["/r/a.rs".into()],
             touched: 4,
+            ..Insight::default()
         }
+    }
+
+    /// What an agent said never goes on disk: an insight with its text
+    /// encodes without it and decodes as one without.
+    #[test]
+    fn the_text_is_never_written() {
+        let said = Insight { prompt_full: Some("secret prompt".into()), reply: Some("secret reply".into()), steps: vec!["Secret step".into()], ..one() };
+        let map: BTreeMap<String, Insight> = [("@3".to_string(), said)].into_iter().collect();
+        let text = encode("1 2 1", &map);
+        assert!(!text.contains("secret") && !text.contains("Secret") && !text.contains("prompt_full") && !text.contains("schema"), "{text}");
+        assert_eq!(decode(&text).unwrap()["@3"], one());
     }
 
     #[test]

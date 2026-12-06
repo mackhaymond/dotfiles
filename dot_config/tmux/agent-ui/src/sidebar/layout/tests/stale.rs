@@ -24,6 +24,7 @@ pub(super) fn ins(diff: Option<(u64, u64, usize)>, known: bool) -> Insight {
         diff_known: known,
         dirty_files: Vec::new(),
         touched: diff.map_or(0, |d| d.2),
+        ..Default::default()
     }
 }
 

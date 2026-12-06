@@ -2037,6 +2037,7 @@ mod tests {
             diff_known: true,
             touched: dirty.len(),
             dirty_files: dirty,
+            ..Default::default()
         }
     }
 

@@ -198,6 +198,7 @@ fn the_short_form_has_no_diff_click() {
         diff_known: true,
         dirty_files: Vec::new(),
         touched: 3,
+        ..Default::default()
     };
     let map: std::collections::BTreeMap<String, Insight> = [("@1".to_string(), ins)].into_iter().collect();
     let (mut shorts, mut badges) = (0, 0);

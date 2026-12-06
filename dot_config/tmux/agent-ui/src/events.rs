@@ -96,6 +96,12 @@ const O_NOFOLLOW: i32 = 0o400000;
 /// forever, and a symlink could point anywhere. Anything but a regular file
 /// reads as no log.
 pub fn read_tail(path: &std::path::Path) -> Vec<Event> {
+    read_tail_n(path, TAIL_BYTES)
+}
+
+/// [`read_tail`] of the last `bytes` (the overview's hour-long timelines
+/// read more than [`TAIL_BYTES`]).
+pub fn read_tail_n(path: &std::path::Path, bytes: u64) -> Vec<Event> {
     use std::os::unix::fs::OpenOptionsExt;
     let opened = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW).open(path);
     let Ok(mut f) = opened else { return Vec::new() };
@@ -104,12 +110,12 @@ pub fn read_tail(path: &std::path::Path) -> Vec<Event> {
         return Vec::new();
     }
     let len = meta.len();
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = len.saturating_sub(bytes);
     if f.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
     let mut buf = Vec::with_capacity((len - start) as usize);
-    if f.take(TAIL_BYTES).read_to_end(&mut buf).is_err() {
+    if f.take(bytes).read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
     parse_tail(&buf, start == 0)

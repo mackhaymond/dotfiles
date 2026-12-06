@@ -437,6 +437,210 @@ fn codex_patches_without_file_changes() {
     assert_eq!(patch_paths("*** Update File: a.rs\\n*** Move to: b.rs\\n", "/w"), paths(&["/w/a.rs", "/w/b.rs"]));
 }
 
+// ---------------------------------------------------------------- said
+
+fn text(t: &str) -> Value {
+    obj![("type", "text"), ("text", t)]
+}
+
+/// An assistant record of `blocks`.
+fn says(blocks: Vec<Value>) -> String {
+    asst(blocks, [1, 0, 0], "claude-opus-5-5", None)
+}
+
+fn bash(id: &str, cmd: &str) -> Value {
+    tool(id, "Bash", obj![("command", cmd)])
+}
+
+fn read(id: &str, path: &str) -> Value {
+    tool(id, "Read", obj![("file_path", path)])
+}
+
+/// Since the newest real prompt: that prompt in full, the reply's text
+/// blocks (several records, line breaks kept, a thinking block and a
+/// sidechain record no part of it), and the tool calls as steps, in order.
+#[test]
+fn claude_prompt_reply_and_steps() {
+    let ls = vec![
+        user("old ask"),
+        says(vec![text("old answer")]),
+        user("Fix   the parser\n\n\n  then   run\tthe tests  \n"),
+        says(vec![obj![("type", "thinking"), ("thinking", "hmm")]]),
+        says(vec![text("Looking at it.\n")]),
+        says(vec![read("r1", "/r/src/parser.rs")]),
+        result("r1", false),
+        says(vec![bash("b1", "cd /r && cargo test parser")]),
+        result("b1", false),
+        says(vec![text("sidechain words")]).replace("\"isSidechain\":false", "\"isSidechain\":true"),
+        user("[message from @peer] fyi"),
+        says(vec![text("Done:\n\n- `parse` fixed  \n- tests pass"), tool("e1", "Edit", obj![("file_path", "/r/src/lib.rs")]), text("Bye.")]),
+        todo(&[("Fix", "in_progress")]),
+    ];
+    let f = claude(&ls);
+    assert_eq!(f.prompt.as_deref(), Some("Fix the parser"));
+    assert_eq!(f.prompt_full.as_deref(), Some("Fix the parser\n\nthen run the tests"));
+    assert_eq!(f.reply().as_deref(), Some("Looking at it.\n\nDone:\n\n- `parse` fixed\n- tests pass\n\nBye."));
+    assert_eq!(f.steps, ["Reading parser.rs", "Running cargo test parser", "Editing lib.rs"]);
+    // A new prompt: all three start afresh (nothing said yet).
+    let mut more = ls.clone();
+    more.push(user("now the docs"));
+    let f = claude(&more);
+    assert_eq!((f.prompt_full.as_deref(), f.reply(), f.steps.len()), (Some("now the docs"), None, 0));
+    more.push(says(vec![text("On it.")]));
+    assert_eq!(claude(&more).text(), AgentText { prompt_full: Some("now the docs".into()), reply: Some("On it.".into()), steps: vec![] });
+    // Not prompts (a tool result, meta, a command wrapper): nothing reset.
+    for other in [result("x", false), user_with(&[("isMeta", true.into())], "Caveat".into()), user("<local-command-stdout>ok</local-command-stdout>")] {
+        let mut l = ls.clone();
+        l.insert(5, other.clone());
+        assert_eq!(claude(&l).text(), f_text(&ls), "{other}");
+    }
+    // No prompt in sight: everything said counts.
+    let f = claude(&[says(vec![text("hello")]), says(vec![bash("b", "ls")])]);
+    assert_eq!((f.prompt_full.as_deref(), f.reply().as_deref(), f.steps.clone()), (None, Some("hello"), vec!["Running ls".to_string()]));
+    // A subagent's transcript says nothing here.
+    let mut f = Facts::default();
+    feed_claude(&mut f, &lines(&[user("x"), says(vec![text("sub")])]), false);
+    assert_eq!(f.text(), AgentText::default());
+}
+
+fn f_text(ls: &[String]) -> AgentText {
+    claude(ls).text()
+}
+
+/// A long turn: the reply's LAST [`REPLY_MAX`] bytes, from a line start,
+/// a `…` line first; the last [`STEPS_MAX`] steps.
+#[test]
+fn long_reply_and_many_steps_keep_the_newest() {
+    let mut ls = vec![user("go")];
+    for i in 0..400 {
+        ls.push(says(vec![text(&format!("para {i:03} {}\nsecond line {i:03}", "é".repeat(10)))]));
+        ls.push(says(vec![bash(&format!("b{i}"), &format!("make t{i}"))]));
+    }
+    let f = claude(&ls);
+    let r = f.reply().unwrap();
+    assert!(r.len() <= REPLY_MAX && r.len() > REPLY_MAX - 200, "{}", r.len());
+    let body = r.strip_prefix("…\n").expect("cut");
+    assert!(body.ends_with("second line 399"));
+    let first = body.lines().next().unwrap();
+    assert!(first.starts_with("para ") || first.starts_with("second line ") || first.is_empty(), "{first:?}");
+    assert_eq!(f.steps.len(), STEPS_MAX);
+    assert_eq!((f.steps[0].as_str(), f.steps[11].as_str()), ("Running make t388", "Running make t399"));
+    // Short of the bound: whole, no `…`.
+    let f = claude(&ls[..5]);
+    assert_eq!(f.reply().unwrap(), format!("para 000 {e}\nsecond line 000\n\npara 001 {e}\nsecond line 001", e = "é".repeat(10)));
+    // One line longer than the bound: cut at a char boundary.
+    let f = claude(&[user("go"), says(vec![text(&"é".repeat(REPLY_MAX))])]);
+    let r = f.reply().unwrap();
+    assert!(r.starts_with("…\né") && r.len() <= REPLY_MAX);
+}
+
+/// Any split into two reads, and reads in tiny chunks from a file, say
+/// what one read says (the bounds, a new prompt between, all of it).
+#[test]
+fn said_across_reads_is_the_same() {
+    let mut ls = vec![user("first")];
+    for i in 0..60 {
+        ls.push(says(vec![text(&format!("{i:02} {}", "word ".repeat(40)))]));
+        ls.push(says(vec![bash(&format!("b{i}"), &format!("make t{i}"))]));
+    }
+    ls.push(user("second ask"));
+    for i in 0..30 {
+        ls.push(says(vec![text(&format!("{i:02} {}", "more ".repeat(60))), read(&format!("r{i}"), &format!("/r/f{i}.rs"))]));
+    }
+    let whole = claude(&ls).text();
+    assert!(whole.reply.as_deref().is_some_and(|r| r.starts_with("…\n")) && whole.steps.len() == STEPS_MAX);
+    for k in 0..=ls.len() {
+        let mut f = Facts::default();
+        feed_claude(&mut f, &lines(&ls[..k]), true);
+        feed_claude(&mut f, &lines(&ls[k..]), true);
+        assert_eq!(f.text(), whole, "split at {k}");
+    }
+    // From a file: appended in two parts, read in tiny chunks.
+    let d = scratch("said");
+    let p = d.join("s.jsonl");
+    let half = ls.len() / 3;
+    fs::write(&p, lines(&ls[..half])).unwrap();
+    let mut t = Transcript::new(Kind::Claude, true);
+    t.chunk = 97;
+    t.sync(&p, FIRST_MAX).unwrap();
+    append(&p, &lines(&ls[half..]));
+    t.sync(&p, FIRST_MAX).unwrap();
+    assert_eq!(t.facts.text(), whole);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Codex: the assistant messages' `output_text` and the calls since the
+/// newest user message (a plan update is no step; another agent's
+/// message, reasoning, and the event copies of the reply no part of it).
+#[test]
+fn codex_prompt_reply_and_steps() {
+    let ctx = cx("turn_context", obj![("cwd", "/w"), ("model", "gpt-6")]);
+    let ask = |t: &str| cx("event_msg", obj![("type", "user_message"), ("message", t)]);
+    let said = |t: &str| {
+        cx("response_item", obj![("type", "message"), ("status", "completed"), ("id", "m"), ("role", "assistant"),
+            ("content", arr(vec![obj![("type", "output_text"), ("text", t), ("annotations", arr(vec![]))]]))])
+    };
+    let call = |name: &str, args: Value| cx("response_item", obj![("type", "function_call"), ("name", name), ("arguments", args.to_json()), ("call_id", "c")]);
+    let patch = cx("response_item", obj![("type", "custom_tool_call"), ("name", "apply_patch"), ("call_id", "c2"),
+        ("input", "*** Begin Patch\n*** Update File: /w/src/x.rs\n@@\n-a\n+b\n*** End Patch\n")]);
+    let plan = call("update_plan", obj![("plan", arr(vec![obj![("step", "Write it"), ("status", "in_progress")]]))]);
+    let peer = cx("response_item", obj![("type", "agent_message"), ("author", "/root/a"), ("content", arr(vec![obj![("type", "input_text"), ("text", "hi")]]))]);
+    let event_copy = cx("event_msg", obj![("type", "item_completed"), ("item", obj![("type", "AgentMessage"), ("id", "m"), ("content", arr(vec![obj![("type", "Text"), ("text", "On it.")]]))])]);
+    let reasoning = cx("response_item", obj![("type", "reasoning"), ("summary", arr(vec![]))]);
+    let ls = vec![ctx, ask("old"), said("old reply"), ask("Ship   it\n\nnow"), reasoning, said("On it."), event_copy, plan, call("exec_command", obj![("cmd", "cargo test")]), peer, patch, said("Done.\n\n- shipped")];
+    let f = codex(&ls);
+    assert_eq!(f.prompt_full.as_deref(), Some("Ship it\n\nnow"));
+    assert_eq!(f.reply().as_deref(), Some("On it.\n\nDone.\n\n- shipped"));
+    assert_eq!(f.steps, ["Running cargo test", "Editing x.rs"]);
+    assert_eq!(f.doing().as_deref(), Some("Write it"));
+    // Split anywhere: the same.
+    for k in 0..=ls.len() {
+        let mut g = Facts::default();
+        feed_codex(&mut g, &lines(&ls[..k]));
+        feed_codex(&mut g, &lines(&ls[k..]));
+        assert_eq!(g.text(), f.text(), "split at {k}");
+    }
+    // A new prompt starts afresh.
+    let mut more = ls.clone();
+    more.push(ask("again"));
+    assert_eq!(codex(&more).text(), AgentText { prompt_full: Some("again".into()), reply: None, steps: vec![] });
+}
+
+/// The full prompt: every line's spaces collapsed, blank runs one blank
+/// line, none at the ends; the same wrappers as the one-line prompt; at
+/// most PROMPT_FULL_MAX bytes, cut at a char boundary with `…`.
+#[test]
+fn full_prompts() {
+    assert_eq!(clean_prompt_full("\n\n  a   b \n\n\n\nc\n  \n").as_deref(), Some("a b\n\nc"));
+    assert_eq!(clean_prompt_full("<pasted_content id=\"1\">\nx\ny</pasted_content>\nz").as_deref(), Some("x\ny\nz"));
+    for none in ["<bash-input>ls</bash-input>", "  ", "[message from @x] hi\nmore", "<task-notification>x</task-notification>"] {
+        assert_eq!((clean_prompt_full(none), clean_prompt(none)), (None, None), "{none}");
+    }
+    let cmd = "<command-name>/model</command-name>\n<command-args>opus</command-args>";
+    assert_eq!(clean_prompt_full(cmd).as_deref(), Some("/model opus"));
+    let long = format!("a{}", "é".repeat(PROMPT_FULL_MAX));
+    let got = clean_prompt_full(&long).unwrap();
+    assert!(got.len() <= PROMPT_FULL_MAX && got.ends_with('…') && got.starts_with("aé"), "{}", got.len());
+}
+
+/// Cutting in steps keeps what cutting once keeps.
+#[test]
+fn keep_tail_in_steps() {
+    let parts = ["ab\ncd", "\n\nefgh\nij", "k", "\nlmnopq", "rs\n\ntu", "véé\nw", "xyz"];
+    for max in 1..24 {
+        let mut once = parts.concat();
+        let cut_once = keep_tail(&mut once, max);
+        let mut step = String::new();
+        let mut cut = false;
+        for p in parts {
+            step.push_str(p);
+            cut |= keep_tail(&mut step, max);
+        }
+        assert_eq!((step.as_str(), cut), (once.as_str(), cut_once), "max {max}");
+        assert!(once.len() <= max);
+    }
+}
+
 // ---------------------------------------------------------------- git
 
 fn has_git() -> bool {
@@ -626,6 +830,8 @@ fn engine_attributes_per_agent() {
     assert_eq!((b.diff, b.touched), (Some(DiffStat { added: 1, removed: 1, files: 1 }), 2));
     assert_eq!(got["@3"].doing.as_deref(), Some("port it"));
     assert_eq!(got["@3"].diff, None);
+    // What they said.
+    assert_eq!((a.prompt_full.as_deref(), a.reply.as_deref(), a.steps.clone()), (Some("refactor a"), None, vec!["Editing a.txt".to_string()]));
     // Every answer whole and current: known; a Codex agent that edited
     // nothing is known clean.
     assert!(["@1", "@2", "@3"].iter().all(|w| got[*w].diff_known));

@@ -1,132 +1,118 @@
-//! The overview as data: NEEDS YOU first (when anyone needs him), then
-//! every space a REGION, the desk tabs one of their own, the parked tabs one
-//! more, each holding what it draws ([`Region`]). Built from THE bands ([`crate::bands::bands`], the
-//! by-space view over every space), so membership and order are the
-//! sidebar's: a pin goes back to its space's region (the overview is by
-//! space, not by band), a desk tab to DESK, a child under its root's card
-//! ([`crate::view::Agent::nested`]).
+//! The overview as data: THE WALL ([`Wall`]). Every live agent is a TILE
+//! (asking, failed, done unseen, working, paused, back from a snooze, a
+//! parent with busy kids, and idle ones whose last activity is younger than
+//! the sidebar's fold threshold); everything else sits on the SHELF: the
+//! idle pins, the older idle agents, the shells, the spaces (their homes)
+//! and the parked count.
 //!
-//! One struct per region, so the later parts (ptys and processes, subagents
-//! and workflows from `agent-bg-pending --list`, message and route edges,
-//! LEFTOVERS, MACHINE) are fields or regions added here, never a second
-//! walk over the view.
+//! Built from the view AS THE SIDEBAR PREPARES IT ([`prepare`]: kids folded
+//! under their roots, pins and desk tabs split out), so a tab child is never
+//! a tile of its own: it rides on its root's ([`Agent::nested`]).
+//!
+//! The tiles' order is STABLE: by space (THE space order, ⌘N) then window
+//! index. Attention never reshuffles them; it shows on the tile's border.
 
-use crate::bands::{self, Band, BandOpts, View};
+use crate::bands::{self, BandOpts};
 use crate::model::Cat;
-use crate::view::{Agent, Need, Parked, Scope, Space, ViewModel, DESK_SPACE};
+use crate::view::{space_order, Agent, Need, Parked, Scope, Space, ViewModel};
 
-/// What a region is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// NEEDS YOU: the sidebar's NEEDS YOU band (`view.needs`, its order:
-    /// failed, then asking, then done unseen), a line each; every one of
-    /// them is also in its own region, so this one accounts for nobody.
-    Needs,
-    /// One space (its ⌘N, name and colour on the header).
-    Space,
-    /// DESK: the desk tabs ([`Agent::is_desk`]), both views' DESK band plus
-    /// the ones asking (whose sidebar place is NEEDS YOU alone).
-    Desk,
-    /// PARKED: the stash (the dock's PARKED count), one line each.
-    Parked,
+/// Fewer live tiles than this: the most recently active idle agents join
+/// the wall until it has this many (when that many exist).
+pub const MIN_TILES: usize = 3;
+
+/// What a tile is doing, as its border and title say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Mood {
+    /// Waits on Mack: a question or a permission prompt.
+    Asking,
+    Failed,
+    /// Finished and not seen yet.
+    Done,
+    /// A turn in progress (paused and rate-limited ones too).
+    Working,
+    /// Nothing out (a young idle agent, one back from a snooze, a filler).
+    Idle,
 }
 
-/// One region of the overview.
+impl Mood {
+    /// Needs Mack: a saturated border, never overflowed to the shelf.
+    pub fn needs(self) -> bool {
+        matches!(self, Mood::Asking | Mood::Failed)
+    }
+
+    /// The order tiles are kept in when the wall is too small for all of
+    /// them (needs-you first, never dropped).
+    pub fn keep_rank(self) -> u8 {
+        match self {
+            Mood::Asking | Mood::Failed => 0,
+            Mood::Done => 1,
+            Mood::Working => 2,
+            Mood::Idle => 3,
+        }
+    }
+
+    /// The overflow chip's word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mood::Asking => "asking",
+            Mood::Failed => "failed",
+            Mood::Done => "done",
+            Mood::Working => "working",
+            Mood::Idle => "idle",
+        }
+    }
+}
+
+/// One tile: an agent (a spawn-tree root), its space, its NEEDS YOU entry
+/// (its own, or the one it stands in for an asking child).
 #[derive(Debug, Clone)]
-pub struct Region<'a> {
-    pub kind: Kind,
-    /// Its space ([`Kind::Space`]); None for DESK and PARKED.
+pub struct Tile<'a> {
+    pub agent: &'a Agent,
     pub space: Option<&'a Space>,
-    /// The TASK CARDS (spawn-tree roots doing something: working, asking,
-    /// failed, done, paused, back from a snooze, or holding busy kids), in
-    /// the bands' order (window index), pinned ones after them in pin
-    /// order. Each card's kids ride on it ([`Agent::nested`]).
-    pub cards: Vec<&'a Agent>,
-    /// The idle agents, unpinned: one folded list (IDLE).
-    pub idle: Vec<&'a Agent>,
-    /// The idle PINNED agents: their own folded list (PINNED · idle), pin
-    /// order.
+    pub need: Option<&'a Need>,
+    pub mood: Mood,
+    /// Idle and on the wall only to fill it up to [`MIN_TILES`].
+    pub filler: bool,
+}
+
+impl Tile<'_> {
+    /// The window the tile acts on: an asking child's when it stands in for
+    /// one ([`Need::target`]), else its own.
+    pub fn target(&self) -> &Agent {
+        self.need.map_or(self.agent, Need::target)
+    }
+
+    /// Idle longer than [`QUIET_AFTER`] (or since when unknown): its body is
+    /// drawn a step dimmer and its row of the wall may be shorter.
+    pub fn quiet(&self, now: f64) -> bool {
+        self.mood == Mood::Idle && self.agent.since.is_none_or(|s| now - (s as f64) > QUIET_AFTER)
+    }
+}
+
+/// Idle this long (seconds): a quiet tile.
+pub const QUIET_AFTER: f64 = 1800.0;
+
+/// The overview's content, before any geometry.
+#[derive(Debug, Clone, Default)]
+pub struct Wall<'a> {
+    /// Every tile in the stable order (fillers included).
+    pub tiles: Vec<Tile<'a>>,
+    /// Idle pins, pin order.
     pub pinned: Vec<&'a Agent>,
-    /// Its shells ([`bands::shells_of`]).
+    /// The other idle agents, most recently active first.
+    pub idle: Vec<&'a Agent>,
+    /// Every shell, by space then window index.
     pub shells: Vec<&'a Agent>,
-    /// Its home window (the space itself: a click goes home).
-    pub home: Option<&'a Agent>,
-    /// PARKED's rows.
+    /// The spaces the dock lists (each one's home), ⌘N order.
+    pub spaces: Vec<&'a Space>,
+    /// The parked rows: counted, never drawn one by one.
     pub parked: Vec<&'a Parked>,
-    /// NEEDS YOU's rows.
-    pub needs: Vec<&'a Need>,
-    /// Folded as dormant in the sidebar ([`bands::dormant`]).
-    pub dormant: bool,
 }
 
-impl<'a> Region<'a> {
-    fn new(kind: Kind, space: Option<&'a Space>) -> Region<'a> {
-        Region { kind, space, cards: Vec::new(), idle: Vec::new(), pinned: Vec::new(), shells: Vec::new(), home: None, parked: Vec::new(), needs: Vec::new(), dormant: false }
-    }
-
-    /// Its title: `1 main`, `DESK`, `PARKED`.
-    pub fn title(&self) -> String {
-        match (self.kind, self.space) {
-            (Kind::Space, Some(sp)) => {
-                let name = if sp.pending.is_some() { "creating…".to_string() } else { sp.name.clone() };
-                match sp.index {
-                    Some(n) => format!("{n} {name}"),
-                    None => name,
-                }
-            }
-            (Kind::Needs, _) => "NEEDS YOU".into(),
-            (Kind::Desk, _) => "DESK".into(),
-            (Kind::Parked, _) => "PARKED".into(),
-            (Kind::Space, None) => "?".into(),
-        }
-    }
-
-    /// Every agent (and shell) this region places, cards' kids aside
-    /// (NEEDS YOU's are placed in their own regions: none).
-    pub fn members(&self) -> impl Iterator<Item = &'a Agent> + '_ {
-        self.cards.iter().chain(&self.idle).chain(&self.pinned).chain(&self.shells).copied().chain(self.parked.iter().map(|&p| &p.agent))
-    }
-
-    /// The header's counts, in words: `2 working · 1 asking · 5 idle · 4
-    /// pinned · 3 shells` (nonzero only).
-    pub fn counts(&self) -> Vec<(usize, &'static str, &'static str)> {
-        let all: Vec<&Agent> = self.cards.iter().chain(&self.idle).chain(&self.pinned).copied().chain(self.needs.iter().map(|n| &n.agent)).collect();
-        let n = |c: Cat| all.iter().filter(|a| a.cat == Some(c)).count();
-        let mut v = vec![
-            (n(Cat::Working), "working", "blue"),
-            (n(Cat::NeedsInput), "asking", "yellow"),
-            (n(Cat::Failed), "failed", "red"),
-            (n(Cat::Done), "done", "green"),
-            (n(Cat::Paused), "paused", crate::model::PAUSED_HUE),
-            (self.idle.len() + self.pinned.len(), "idle", "overlay2"),
-            (all.iter().filter(|a| a.pinned.is_some()).count(), "pinned", "overlay2"),
-            (self.shells.len(), "shells", "overlay2"),
-            (self.parked.len(), "parked", "overlay2"),
-        ];
-        if self.kind == Kind::Needs {
-            // (What they need him for, nothing else.)
-            v.retain(|(_, w, _)| matches!(*w, "asking" | "failed" | "done"));
-        }
-        v.retain(|(k, _, _)| *k > 0);
-        for (k, word, _) in v.iter_mut() {
-            if *k == 1 && *word == "shells" {
-                *word = "shell";
-            }
-        }
-        v
-    }
-}
-
-/// A card or a fold line: a root doing something gets a card; idle ones
-/// (nothing out, no busy kid, not back from a snooze) fold.
-pub fn is_task(a: &Agent) -> bool {
-    matches!(a.cat, Some(c) if c != Cat::Idle) || bands::marked(a) || a.kids_running() > 0
-}
-
-/// The sidebar's view as the overview lays it out: every space
-/// shown (all scope: no space scope, no quiet line), kids folded under
-/// their roots, pins and desk tabs split out, as the renderers prepare it
-/// ([`crate::sidebar::layout::layout`] does the same three splits).
+/// The sidebar's view as the overview reads it: every space (all scope),
+/// kids folded under their roots, pins and desk tabs split out, as the
+/// renderers prepare it ([`crate::sidebar::layout::layout`] does the same
+/// three splits).
 pub fn prepare(view: &ViewModel) -> ViewModel {
     let mut v = view.clone();
     v.scope = Scope { session: None, opt: "all".into(), ..v.scope.clone() };
@@ -135,95 +121,94 @@ pub fn prepare(view: &ViewModel) -> ViewModel {
     if v.desk.is_empty() && v.has_desk() { v.desk_split() } else { v }
 }
 
-/// The regions of a PREPARED view ([`prepare`]): NEEDS YOU, then the spaces
-/// in THE space order (each band of [`bands::bands`]' by-space view), DESK
-/// right after main's (first without one), PARKED last; an empty NEEDS YOU,
-/// DESK or PARKED left out.
-pub fn regions<'a>(vm: &'a ViewModel, o: BandOpts) -> Vec<Region<'a>> {
-    let bs = bands::bands(vm, View::Spaces, o);
-    let mut out: Vec<Region<'a>> = Vec::new();
-    let mut pins: Vec<bands::Card<'a>> = Vec::new();
-    let mut parked: &'a [Parked] = &[];
-    let place = |out: &mut Vec<Region<'a>>, sp: &'a Space| -> usize {
-        match out.iter().position(|r| r.space.is_some_and(|s| std::ptr::eq(s, sp))) {
-            Some(i) => i,
-            None => {
-                let mut r = Region::new(Kind::Space, Some(sp));
-                r.home = sp.plain.iter().find(|a| a.home);
-                out.push(r);
-                out.len() - 1
-            }
-        }
-    };
-    for b in &bs {
-        match b {
-            Band::Space(sb) => {
-                let i = place(&mut out, sb.space);
-                let r = &mut out[i];
-                r.dormant = sb.dormant;
-                for c in &sb.cards {
-                    if is_task(c.agent) { r.cards.push(c.agent) } else { r.idle.push(c.agent) }
-                }
-                r.shells.extend(sb.shells.iter().map(|c| c.agent));
-            }
-            // (All scope has none; a dormant space's members are its own.)
-            Band::Quiet(q) => {
-                for sp in q {
-                    let i = place(&mut out, sp);
-                    let r = &mut out[i];
-                    r.dormant = true;
-                    for a in &sp.agents {
-                        if is_task(a) { r.cards.push(a) } else { r.idle.push(a) }
-                    }
-                    r.shells.extend(bands::shells_of(sp, o.shells));
-                }
-            }
-            Band::Pins(p) => pins.extend(p.iter().copied()),
-            Band::Dock { parked: p, .. } => parked = p,
-            Band::NeedsYou(_) | Band::Desk(_) | Band::Working(_) | Band::Open(_) | Band::Shells(_) => {}
-        }
+/// `a`'s mood: its NEEDS YOU entry's state when it has one (a root standing
+/// in for an asking child wears the child's), else its own.
+fn mood(a: &Agent, need: Option<&Need>) -> Mood {
+    let cat = need.map_or(a.cat, |n| n.agent.cat);
+    match cat {
+        Some(Cat::NeedsInput) => Mood::Asking,
+        Some(Cat::Failed) => Mood::Failed,
+        Some(Cat::Done) => Mood::Done,
+        Some(Cat::Working | Cat::Paused) => Mood::Working,
+        _ if a.kids_running() > 0 || a.nested.iter().any(|k| k.cat == Some(Cat::Working)) => Mood::Working,
+        _ => Mood::Idle,
     }
-    // The pins back at their spaces (a space all of whose agents are pinned
-    // gets its region here).
-    for c in pins {
-        let i = match c.space {
-            Some(sp) => place(&mut out, sp),
-            None => {
-                out.push(Region::new(Kind::Space, None));
-                out.len() - 1
-            }
-        };
-        let r = &mut out[i];
-        if is_task(c.agent) { r.cards.push(c.agent) } else { r.pinned.push(c.agent) }
-    }
-    out.sort_by_key(|r| r.space.map(crate::view::space_order));
-    // DESK: every desk tab (the asking ones too, as every space keeps its
-    // own: NEEDS YOU names them again).
-    if !vm.desk.is_empty() {
-        let mut d = Region::new(Kind::Desk, None);
-        for a in &vm.desk {
-            if is_task(a) { d.cards.push(a) } else { d.idle.push(a) }
-        }
-        let at = out.iter().position(|r| r.space.is_some_and(|s| s.name == DESK_SPACE)).map_or(0, |i| i + 1);
-        out.insert(at, d);
-    }
-    if !parked.is_empty() {
-        let mut p = Region::new(Kind::Parked, None);
-        p.parked = parked.iter().collect();
-        out.push(p);
-    }
-    if !vm.needs.is_empty() {
-        let mut n = Region::new(Kind::Needs, None);
-        n.needs = vm.needs.iter().collect();
-        out.insert(0, n);
-    }
-    out
 }
 
-/// Everything the overview must account for in a PREPARED view,
-/// keyed as the frame's covers are ((session, window id)): every agent and
-/// shell of every space, every pin, every desk tab, every parked row, and
-/// the kids riding on any of them.
+/// On the wall by itself: anything but plain idle, or idle and active
+/// within `fold_after` (0: nothing folds, every idle agent is young).
+fn live(a: &Agent, m: Mood, o: BandOpts) -> bool {
+    if m != Mood::Idle || bands::marked(a) {
+        return true;
+    }
+    o.fold_after <= 0 || a.since.is_some_and(|s| o.now - (s as f64) < o.fold_after as f64)
+}
+
+/// The stable order: THE space order, then the space's name, then the
+/// window index.
+fn place_key(t: &Tile) -> ((bool, Option<u32>), String, u32) {
+    (t.space.map_or((true, None), space_order), t.space.map_or_else(|| t.agent.session.clone(), |s| s.name.clone()), t.agent.index)
+}
+
+/// THE WALL of a PREPARED view ([`prepare`]).
+pub fn wall<'a>(vm: &'a ViewModel, o: BandOpts) -> Wall<'a> {
+    let mut w = Wall::default();
+    let mut seen = std::collections::HashSet::new();
+    let pinned: std::collections::HashSet<&str> = vm.pinned.iter().map(|a| a.window_id.as_str()).collect();
+    let groups = bands::all_groups(vm);
+    // Every root once: the spaces' agents, the pins, the desk tabs.
+    let roots = groups.iter().flat_map(|sp| sp.agents.iter()).chain(&vm.pinned).chain(&vm.desk);
+    let mut quiet: Vec<&'a Agent> = Vec::new();
+    for a in roots {
+        if !seen.insert(a.window_id.as_str()) {
+            continue;
+        }
+        if a.state.is_empty() {
+            // (The client's own stateless window in the classic view: a shell.)
+            w.shells.push(a);
+            continue;
+        }
+        let need = vm.needs.iter().find(|n| n.agent.window_id == a.window_id);
+        let m = mood(a, need);
+        if live(a, m, o) {
+            w.tiles.push(Tile { agent: a, space: bands::space_of(vm, a), need, mood: m, filler: false });
+        } else {
+            quiet.push(a);
+        }
+    }
+    // Too few: the most recently active idle ones fill the wall up.
+    quiet.sort_by_key(|a| (a.since.is_none(), std::cmp::Reverse(a.since), crate::view::id_num(&a.window_id)));
+    while w.tiles.len() < MIN_TILES && !quiet.is_empty() {
+        let a = quiet.remove(0);
+        let need = vm.needs.iter().find(|n| n.agent.window_id == a.window_id);
+        w.tiles.push(Tile { agent: a, space: bands::space_of(vm, a), need, mood: mood(a, need), filler: true });
+    }
+    w.tiles.sort_by_key(place_key);
+    for a in quiet {
+        if pinned.contains(a.window_id.as_str()) {
+            continue;
+        }
+        w.idle.push(a);
+    }
+    // The idle pins in pin order (the live ones are tiles).
+    let tiled: std::collections::HashSet<&str> = w.tiles.iter().map(|t| t.agent.window_id.as_str()).collect();
+    w.pinned = vm.pinned.iter().filter(|a| !tiled.contains(a.window_id.as_str()) && !a.state.is_empty()).collect();
+    for sp in &groups {
+        for s in bands::shells_of(sp, o.shells) {
+            if seen.insert(s.window_id.as_str()) {
+                w.shells.push(s);
+            }
+        }
+    }
+    w.spaces = bands::space_list(vm);
+    w.parked = vm.parked.iter().collect();
+    w
+}
+
+/// Everything the overview must account for in a PREPARED view, keyed as
+/// the frame's covers are ((session, window id)): every agent and shell of
+/// every space, every pin, every desk tab, every parked row, and the kids
+/// riding on any of them.
 pub fn want(vm: &ViewModel, o: BandOpts) -> Vec<(String, String)> {
     let mut roots: Vec<&Agent> = Vec::new();
     for sp in bands::all_groups(vm) {

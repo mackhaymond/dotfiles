@@ -70,6 +70,24 @@
 //! - **Panics.** The worker catches a panic in its engine, never stays
 //!   busy, starts the engine afresh, and after [`PANICS_MAX`] in a row
 //!   turns insights off.
+//! - **What it said** ([`AgentText`]). Since the newest real prompt (the
+//!   one `prompt` shows, same rules): that prompt in full
+//!   ([`clean_prompt_full`], [`PROMPT_FULL_MAX`]), the main chain's reply
+//!   text (Claude assistant `text` blocks, Codex assistant `output_text`;
+//!   the last [`REPLY_MAX`] bytes, cut at a line start) and its tool calls
+//!   as steps (the last [`STEPS_MAX`], phrased by
+//!   [`crate::sidebar::activity::phrase`] / `codex_call`, as the sidebar's
+//!   blurb phrases the current one). Read like the prompt: the assistant
+//!   records' places are remembered ([`Cand::Said`]) and only those after
+//!   the newest prompt are parsed, newest first, until the bounds are full;
+//!   a new prompt starts all three afresh, a read without one adds to them.
+//!   No sidebar card draws them.
+//!
+//! **For the overview** (the agent tiles). An [`Insight`] made by an
+//! [`Engine`] here (`Insights::home()`, `Engine::home().update(..)`) has
+//! its `prompt_full` / `reply` / `steps` filled; the overview runs an
+//! engine of its own for them. The board ([`Board`]) never carries them:
+//! the text lives only in memory in the process that draws it.
 
 use crate::json::{self, Value};
 use crate::pins::{self, Procs};
@@ -116,14 +134,23 @@ pub const WINDOW_200K: u64 = 200_000;
 pub const WINDOW_1M: u64 = 1_000_000;
 /// A prompt is kept to this many characters (the card clips it further).
 const PROMPT_MAX: usize = 200;
+/// The full prompt is kept to this many bytes (`…` included).
+pub const PROMPT_FULL_MAX: usize = 4096;
+/// The reply is kept to its last this many bytes (the `…` line included).
+pub const REPLY_MAX: usize = 8192;
+/// The reply's text kept, without the `…` line a cut one starts with.
+const REPLY_BODY_MAX: usize = REPLY_MAX - "…\n".len();
+/// Tool calls kept as steps (the newest).
+pub const STEPS_MAX: usize = 12;
 /// Edit calls awaiting their result, at most.
 const PENDING_MAX: usize = 64;
 /// An untracked file's lines are counted in at most this many bytes.
 const UNTRACKED_MAX: u64 = 8 << 20;
 
 /// Whose transcript format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Kind {
+    #[default]
     Claude,
     Codex,
 }
@@ -153,8 +180,9 @@ impl DiffStat {
     }
 }
 
-/// One agent window's insight.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One agent window's insight. (`Default`: for tests and partial literals,
+/// `Insight { kind, .., ..Default::default() }`.)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Insight {
     pub kind: Kind,
     pub transcript: PathBuf,
@@ -178,6 +206,27 @@ pub struct Insight {
     pub dirty_files: Vec<PathBuf>,
     /// How many files it edited in all (dirty or not).
     pub touched: usize,
+    /// The user's latest prompt in full ([`clean_prompt_full`]: whitespace
+    /// normalised per line, blank runs collapsed), at most
+    /// [`PROMPT_FULL_MAX`] bytes, cut at a char boundary with `…`.
+    pub prompt_full: Option<String>,
+    /// The assistant's reply on the main chain since that prompt: every
+    /// `text` block, joined with blank lines, line breaks kept (markdown as
+    /// written); its last [`REPLY_MAX`] bytes when longer (cut at a line
+    /// start, a `…` line first). None: nothing said since the prompt.
+    pub reply: Option<String>,
+    /// Its tool calls since that prompt, oldest first, the last
+    /// [`STEPS_MAX`]: one short line each (`Running cargo test`).
+    pub steps: Vec<String>,
+}
+
+/// What an agent said since its latest prompt (see [`Insight`]'s fields of
+/// the same names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentText {
+    pub prompt_full: Option<String>,
+    pub reply: Option<String>,
+    pub steps: Vec<String>,
 }
 
 impl Insight {
@@ -203,6 +252,15 @@ pub struct Facts {
     tasks: Vec<(String, String)>,
     /// The last real prompt, cleaned.
     pub prompt: Option<String>,
+    /// ...and in full ([`clean_prompt_full`]).
+    pub prompt_full: Option<String>,
+    /// The reply's text since that prompt, its last [`REPLY_BODY_MAX`]
+    /// bytes ([`keep_tail`])...
+    reply: String,
+    /// ...and whether older text was cut off.
+    reply_cut: bool,
+    /// The tool calls since that prompt, phrased, the last [`STEPS_MAX`].
+    pub steps: Vec<String>,
     /// Lines taken so far (a line's place, to say what came after what).
     seq: u64,
     /// The places of the latest todo-list change, of the prompt, and of
@@ -278,6 +336,21 @@ impl Facts {
         self.todo().map(str::to_string).or_else(|| self.prompt.clone())
     }
 
+    /// The reply since the last prompt: a cut one starts with a `…` line;
+    /// None when nothing was said.
+    pub fn reply(&self) -> Option<String> {
+        let body = self.reply.trim_start_matches('\n');
+        if body.is_empty() {
+            return None;
+        }
+        Some(if self.reply_cut { format!("…\n{body}") } else { body.to_string() })
+    }
+
+    /// What it said since the last prompt.
+    pub fn text(&self) -> AgentText {
+        AgentText { prompt_full: self.prompt_full.clone(), reply: self.reply(), steps: self.steps.clone() }
+    }
+
     pub fn ctx_window(&self, kind: Kind) -> u64 {
         match kind {
             Kind::Claude => claude_window(&self.model, self.peak),
@@ -344,6 +417,11 @@ pub enum Cand {
     Usage,
     /// May be a real prompt.
     Prompt,
+    /// May say something: reply text or a tool call (a Claude assistant
+    /// record with a `text` or `tool_use` block, also a [`Cand::Usage`]; a
+    /// Codex assistant message or call). Every one after the newest prompt
+    /// counts, not only the newest.
+    Said,
 }
 
 /// At most this many candidates of EACH kind are kept per read (the
@@ -354,21 +432,30 @@ const CANDS_MAX: usize = 1024;
 /// fetch it).
 #[derive(Debug)]
 pub struct Cands<T> {
-    kinds: [Vec<(u64, T)>; 2],
+    kinds: [Vec<(u64, T)>; 3],
 }
 
 impl<T> Default for Cands<T> {
     fn default() -> Self {
-        Cands { kinds: [Vec::new(), Vec::new()] }
+        Cands { kinds: [Vec::new(), Vec::new(), Vec::new()] }
     }
 }
 
-impl<T> Cands<T> {
+impl<T: Copy> Cands<T> {
     fn push(&mut self, c: Cand, seq: u64, at: T) {
         let v = &mut self.kinds[c as usize];
         v.push((seq, at));
         if v.len() >= 2 * CANDS_MAX {
             v.drain(..CANDS_MAX);
+        }
+    }
+
+    /// `line`'s candidate kept; a Claude assistant record that may say
+    /// something is a [`Cand::Said`] too.
+    fn keep(&mut self, kind: Kind, c: Cand, seq: u64, at: T, line: &str) {
+        self.push(c, seq, at);
+        if kind == Kind::Claude && c == Cand::Usage && (line.contains("\"type\":\"text\"") || line.contains("\"type\":\"tool_use\"")) {
+            self.push(Cand::Said, seq, at);
         }
     }
 }
@@ -413,15 +500,27 @@ pub fn claude_line(f: &mut Facts, line: &str, main: bool) -> Option<Cand> {
 fn claude_decide(f: &mut Facts, c: Cand, v: &Value, main: bool) -> bool {
     match c {
         Cand::Usage => claude_usage(v, main).map(|(u, m)| f.model_usage(u, m)),
-        Cand::Prompt => claude_prompt(v).map(|p| f.prompt = Some(p)),
+        Cand::Prompt => claude_prompt_text(v).and_then(|t| f.set_prompt(&t)),
+        Cand::Said => None,
     }
     .is_some()
 }
 
+impl Facts {
+    /// A prompt's raw text: Some(()) when it is a real one (then taken).
+    fn set_prompt(&mut self, text: &str) -> Option<()> {
+        let (one, full) = (clean_prompt(text)?, clean_prompt_full(text)?);
+        (self.prompt, self.prompt_full) = (Some(one), Some(full));
+        Some(())
+    }
+}
+
 /// The end of a read: the newest usage and prompt among `cands`, each
 /// parsed only as far back as it takes (a usage never from before the last
-/// compaction); `text` fetches a candidate's line.
+/// compaction), then what was said after the prompt ([`take_said`]);
+/// `text` fetches a candidate's line.
 fn decide<T>(f: &mut Facts, kind: Kind, main: bool, cands: &Cands<T>, text: impl Fn(&T) -> Option<String>) {
+    let mut fresh = false;
     for c in [Cand::Usage, Cand::Prompt] {
         for (seq, at) in cands.kinds[c as usize].iter().rev() {
             if c == Cand::Usage && *seq < f.compact_at {
@@ -434,21 +533,154 @@ fn decide<T>(f: &mut Facts, kind: Kind, main: bool, cands: &Cands<T>, text: impl
             };
             if done {
                 if c == Cand::Prompt {
-                    f.prompt_at = *seq;
+                    (f.prompt_at, fresh) = (*seq, true);
                 }
                 break;
             }
         }
     }
+    if main {
+        take_said(f, kind, fresh, &cands.kinds[Cand::Said as usize], &text);
+    }
+}
+
+/// One thing said: reply text, or a tool call phrased.
+enum Said {
+    Text(String),
+    Step(String),
+}
+
+/// The reply text and steps of this read's [`Cand::Said`] records after
+/// the newest prompt: parsed newest first, only until [`REPLY_BODY_MAX`]
+/// bytes of text and [`STEPS_MAX`] steps are had (once the steps are, a
+/// record with no text is not parsed); added to what earlier reads said,
+/// or in its place when this read had a new prompt (`fresh`). Two reads
+/// say what one read of both would.
+fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text: &impl Fn(&T) -> Option<String>) {
+    let mark = match kind {
+        Kind::Claude => "\"type\":\"text\"",
+        Kind::Codex => "\"role\":\"assistant\"",
+    };
+    // Newest first.
+    let (mut texts, mut len, mut steps): (Vec<String>, usize, Vec<String>) = (Vec::new(), 0, Vec::new());
+    for (seq, at) in list.iter().rev() {
+        let (want_text, want_steps) = (len <= REPLY_BODY_MAX, steps.len() < STEPS_MAX);
+        if *seq <= f.prompt_at || !want_text && !want_steps {
+            break;
+        }
+        let Some(line) = text(at) else { continue };
+        if !want_steps && !line.contains(mark) {
+            continue;
+        }
+        let Ok(v) = json::parse(&line) else { continue };
+        let said = match kind {
+            Kind::Claude => claude_said(&v),
+            Kind::Codex => codex_said(&v),
+        };
+        for s in said.into_iter().rev() {
+            match s {
+                Said::Text(t) if len <= REPLY_BODY_MAX => {
+                    len += t.len() + if texts.is_empty() { 0 } else { 2 };
+                    texts.push(t);
+                }
+                Said::Step(s) if steps.len() < STEPS_MAX => steps.push(s),
+                _ => {}
+            }
+        }
+    }
+    if fresh {
+        f.reply.clear();
+        f.reply_cut = false;
+        f.steps.clear();
+    }
+    for t in texts.into_iter().rev() {
+        if !f.reply.is_empty() {
+            f.reply.push_str("\n\n");
+        }
+        f.reply.push_str(&t);
+    }
+    f.reply_cut |= keep_tail(&mut f.reply, REPLY_BODY_MAX);
+    f.steps.extend(steps.into_iter().rev());
+    let excess = f.steps.len().saturating_sub(STEPS_MAX);
+    f.steps.drain(..excess);
+}
+
+/// Keep `s`'s last `max` bytes at most, from a line start (else, one line
+/// longer than that, a char boundary): whether anything was cut. (Cutting
+/// `a` then `a + b` keeps what cutting `a + b` once keeps.)
+pub fn keep_tail(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let from = s.len() - max;
+    // (A line start just past a last newline counts: all of it goes.)
+    let line = s.as_bytes()[from - 1..].iter().position(|&b| b == b'\n').map(|i| from + i);
+    let at = line.unwrap_or_else(|| (from..=s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len()));
+    s.drain(..at);
+    true
+}
+
+/// A reply text block as kept: control characters out, each line's
+/// trailing blanks off, no blank lines before or after.
+fn clean_reply(text: &str) -> Option<String> {
+    let lines: Vec<String> = text.lines().map(|l| crate::text::sanitize(l).trim_end().to_string()).collect();
+    let first = lines.iter().position(|l| !l.is_empty())?;
+    let last = lines.iter().rposition(|l| !l.is_empty())?;
+    Some(lines[first..=last].join("\n"))
+}
+
+/// A tool call's step, phrased as the sidebar's blurb phrases it.
+fn step(said: String) -> Option<Said> {
+    let t = crate::sidebar::activity::tidy(&said);
+    (!t.is_empty()).then_some(Said::Step(t))
+}
+
+/// A main-chain Claude assistant record's text blocks and tool calls, in
+/// order.
+fn claude_said(v: &Value) -> Vec<Said> {
+    if s(v, "type") != Some("assistant") || v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    let blocks = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array).unwrap_or(&[]);
+    blocks
+        .iter()
+        .filter_map(|b| match s(b, "type") {
+            Some("text") => s(b, "text").and_then(clean_reply).map(Said::Text),
+            Some("tool_use") => crate::sidebar::activity::phrase(s(b, "name").unwrap_or(""), b.get("input").unwrap_or(&Value::Null)).and_then(step),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A Codex `response_item`: an assistant message's `output_text` blocks, or
+/// a call phrased (a plan update is no step).
+fn codex_said(v: &Value) -> Vec<Said> {
+    use crate::sidebar::activity::{codex_call, Codex};
+    let Some(p) = v.get("payload").filter(|_| s(v, "type") == Some("response_item")) else { return Vec::new() };
+    if s(p, "type") == Some("message") {
+        if s(p, "role") != Some("assistant") {
+            return Vec::new();
+        }
+        let blocks = p.get("content").and_then(Value::as_array).unwrap_or(&[]);
+        return blocks
+            .iter()
+            .filter(|b| matches!(s(b, "type"), Some("output_text" | "text")))
+            .filter_map(|b| s(b, "text").and_then(clean_reply).map(Said::Text))
+            .collect();
+    }
+    match codex_call(p) {
+        Codex::Said(t) => step(t).into_iter().collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Feed whole lines of a Claude transcript ([`claude_line`], then the
-/// newest usage and prompt).
+/// newest usage and prompt, and what was said since).
 pub fn feed_claude(f: &mut Facts, chunk: &str, main: bool) {
     let mut cands = Cands::default();
     for l in chunk.lines() {
         if let Some(c) = claude_line(f, l, main) {
-            cands.push(c, f.seq, l);
+            cands.keep(Kind::Claude, c, f.seq, l, l);
         }
     }
     decide(f, Kind::Claude, main, &cands, |l| Some(l.to_string()));
@@ -544,6 +776,11 @@ fn claude_results(f: &mut Facts, line: &str) {
 /// sidechain, a compact summary, transcript-only, a task notification or a
 /// peer's message (`origin.kind` other than `human`), nor a tool result.
 pub fn claude_prompt(v: &Value) -> Option<String> {
+    clean_prompt(&claude_prompt_text(v)?)
+}
+
+/// [`claude_prompt`]'s record, its text as written (not yet cleaned).
+fn claude_prompt_text(v: &Value) -> Option<String> {
     let yes = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
     if s(v, "type") != Some("user")
         || yes("isMeta")
@@ -564,7 +801,7 @@ pub fn claude_prompt(v: &Value) -> Option<String> {
         }
         _ => return None,
     };
-    clean_prompt(&text)
+    Some(text)
 }
 
 /// A prompt as one short line: `<pasted_content …>` tags taken off (the
@@ -573,6 +810,50 @@ pub fn claude_prompt(v: &Value) -> Option<String> {
 /// `<bash-input>`, …: a wrapper, not words typed) is none. Then the first
 /// non-blank line, whitespace collapsed, at most [`PROMPT_MAX`] characters.
 pub fn clean_prompt(text: &str) -> Option<String> {
+    let t = prompt_body(text)?;
+    let line = t.lines().find(|l| !l.trim().is_empty())?;
+    let one = crate::text::sanitize(line).split_whitespace().collect::<Vec<_>>().join(" ");
+    let one: String = one.chars().take(PROMPT_MAX).collect();
+    (!one.is_empty()).then_some(one)
+}
+
+/// A prompt in full, as [`clean_prompt`] reads it (Some exactly when it
+/// is): every line's whitespace collapsed, runs of blank lines one blank
+/// line, none first or last; at most [`PROMPT_FULL_MAX`] bytes, a longer
+/// one cut at a char boundary and ended with `…`.
+pub fn clean_prompt_full(text: &str) -> Option<String> {
+    let t = prompt_body(text)?;
+    let mut out = String::new();
+    let mut blank = false;
+    for l in t.lines() {
+        let one = crate::text::sanitize(l).split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.is_empty() {
+            blank = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        out.push_str(&one);
+        blank = false;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.len() > PROMPT_FULL_MAX {
+        let mut at = PROMPT_FULL_MAX - "…".len();
+        while !out.is_char_boundary(at) {
+            at -= 1;
+        }
+        out.truncate(at);
+        out.push('…');
+    }
+    Some(out)
+}
+
+/// A prompt's text with its wrappers read ([`clean_prompt`]): None for a
+/// wrapper, nothing typed, or another agent's message.
+fn prompt_body(text: &str) -> Option<String> {
     let mut t = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = [rest.find("<pasted_content"), rest.find("</pasted_content>")].into_iter().flatten().min() {
@@ -594,9 +875,7 @@ pub fn clean_prompt(text: &str) -> Option<String> {
     if line.trim_start().starts_with("[message from @") {
         return None;
     }
-    let one = crate::text::sanitize(line).split_whitespace().collect::<Vec<_>>().join(" ");
-    let one: String = one.chars().take(PROMPT_MAX).collect();
-    (!one.is_empty()).then_some(one)
+    Some(t)
 }
 
 /// The text of `<name>…</name>` in `t`.
@@ -647,9 +926,18 @@ pub fn codex_line(f: &mut Facts, line: &str) -> Option<Cand> {
                 }
             }
         }
+        let said = line.contains("\"payload\":{\"type\":\"message\"") && line.contains("\"role\":\"assistant\"")
+            || CODEX_CALLS.iter().any(|c| line.contains(c));
+        return said.then_some(Cand::Said);
     }
     None
 }
+
+/// The `response_item` payloads that are calls (each a step).
+const CODEX_CALLS: [&str; 5] = [
+    "\"payload\":{\"type\":\"function_call\"", "\"payload\":{\"type\":\"custom_tool_call\"", "\"payload\":{\"type\":\"local_shell_call\"",
+    "\"payload\":{\"type\":\"web_search_call\"", "\"payload\":{\"type\":\"tool_search_call\"",
+];
 
 /// A Codex candidate, parsed: whether it settled its kind.
 fn codex_decide(f: &mut Facts, c: Cand, v: &Value) -> bool {
@@ -667,17 +955,18 @@ fn codex_decide(f: &mut Facts, c: Cand, v: &Value) -> bool {
             }
             true
         }
-        Cand::Prompt => codex_prompt(v).map(|p| f.prompt = Some(p)).is_some(),
+        Cand::Prompt => codex_prompt_text(v).and_then(|t| f.set_prompt(&t)).is_some(),
+        Cand::Said => false,
     }
 }
 
 /// Feed whole lines of a Codex rollout ([`codex_line`], then the newest
-/// usage and prompt).
+/// usage and prompt, and what was said since).
 pub fn feed_codex(f: &mut Facts, chunk: &str) {
     let mut cands = Cands::default();
     for l in chunk.lines() {
         if let Some(c) = codex_line(f, l) {
-            cands.push(c, f.seq, l);
+            cands.keep(Kind::Codex, c, f.seq, l, l);
         }
     }
     decide(f, Kind::Codex, true, &cands, |l| Some(l.to_string()));
@@ -762,8 +1051,9 @@ pub fn patch_paths(text: &str, cwd: &str) -> Vec<PathBuf> {
 
 /// A Codex user message → the prompt: `user_message` events, completed
 /// `UserMessage` items, and `user` response messages (the injected
-/// `<environment_context>` and `# AGENTS.md` ones are none).
-fn codex_prompt(v: &Value) -> Option<String> {
+/// `<environment_context>` and `# AGENTS.md` ones are none); its text as
+/// written (cleaned by [`Facts::set_prompt`]).
+fn codex_prompt_text(v: &Value) -> Option<String> {
     let p = v.get("payload")?;
     let texts = |c: Option<&Value>| -> Vec<String> {
         c.and_then(Value::as_array).unwrap_or(&[]).iter().filter_map(|b| s(b, "text")).map(str::to_string).collect()
@@ -786,7 +1076,7 @@ fn codex_prompt(v: &Value) -> Option<String> {
         }
         _ => return None,
     };
-    clean_prompt(&text)
+    Some(text)
 }
 
 // ---------------------------------------------------------------- files
@@ -925,7 +1215,7 @@ impl Transcript {
                 Kind::Codex => codex_line(&mut self.facts, &line),
             };
             if let Some(c) = c {
-                cands.push(c, self.facts.seq, (at, raw.len()));
+                cands.keep(self.kind, c, self.facts.seq, (at, raw.len()), &line);
             }
         }
     }
@@ -943,7 +1233,7 @@ const O_NONBLOCK: i32 = 0o4000;
 /// checked on the open fd (git.rs `read_small`'s way), so a FIFO or a
 /// device named like a transcript or an untracked file never blocks the
 /// worker. (Non-blocking changes nothing for a regular file's reads.)
-fn open_regular(p: &Path) -> std::io::Result<fs::File> {
+pub fn open_regular(p: &Path) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(p)?;
     if !f.metadata()?.is_file() {
@@ -1178,6 +1468,7 @@ impl Engine {
             let f = &t.facts;
             let (doing, ctx_used, ctx_window) = (f.doing(), f.ctx_used, f.ctx_window(kind));
             let (todo, prompt) = (f.todo().map(str::to_string), f.prompt.clone());
+            let text = f.text();
             let edits_of = |t: &Transcript, tr: &Path| -> Vec<Edits> {
                 t.facts.edits().into_iter().map(|(p, n)| (p, tr.to_path_buf(), t.resets, n)).collect()
             };
@@ -1204,6 +1495,9 @@ impl Engine {
                 diff_known: false,
                 dirty_files: Vec::new(),
                 touched,
+                prompt_full: text.prompt_full,
+                reply: text.reply,
+                steps: text.steps,
             };
             got.push((w.id.clone(), ins, edits));
         }
@@ -1804,6 +2098,9 @@ pub fn to_json(win: &str, i: &Insight) -> Value {
         ("diff_known", i.diff_known),
         ("dirty_files", dirty),
         ("touched", i.touched),
+        ("prompt_full", i.prompt_full.clone()),
+        ("reply", i.reply.clone()),
+        ("steps", i.steps.clone()),
     ]
 }
 
