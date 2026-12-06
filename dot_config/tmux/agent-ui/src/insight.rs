@@ -215,17 +215,19 @@ pub struct Insight {
     /// written); its last [`REPLY_MAX`] bytes when longer (cut at a line
     /// start, a `…` line first). None: nothing said since the prompt.
     pub reply: Option<String>,
-    /// The START of that reply, which `reply` may have cut: its first text
-    /// block's first [`REPLY_HEAD_MAX`] chars (a reply leads with its
-    /// answer). Memory only, like the text: never on the board.
-    pub reply_head: Option<String>,
+    /// The LAST text block of that reply on its own (the turn's final
+    /// message, which leads with its conclusion; an earlier block is
+    /// mostly a preamble before tool calls), from its START: its first
+    /// [`REPLY_MAX`] bytes or so (cut at a line end, a `…` line last).
+    /// `reply` ends with it when neither was cut. Memory only, like the
+    /// text: never on the board.
+    pub final_text: Option<String>,
+    /// That block is the newest thing said: no tool call came after it.
+    pub text_last: bool,
     /// Its tool calls since that prompt, oldest first, the last
     /// [`STEPS_MAX`]: one short line each (`Running cargo test`).
     pub steps: Vec<String>,
 }
-
-/// How much of the reply's first text block [`Insight::reply_head`] keeps.
-pub const REPLY_HEAD_MAX: usize = 300;
 
 /// What an agent said since its latest prompt (see [`Insight`]'s fields of
 /// the same names).
@@ -233,7 +235,8 @@ pub const REPLY_HEAD_MAX: usize = 300;
 pub struct AgentText {
     pub prompt_full: Option<String>,
     pub reply: Option<String>,
-    pub reply_head: Option<String>,
+    pub final_text: Option<String>,
+    pub text_last: bool,
     pub steps: Vec<String>,
 }
 
@@ -267,9 +270,11 @@ pub struct Facts {
     reply: String,
     /// ...and whether older text was cut off.
     reply_cut: bool,
-    /// The first text block since that prompt, its first
-    /// [`REPLY_HEAD_MAX`] chars.
-    pub reply_head: Option<String>,
+    /// The last text block since that prompt, from its start
+    /// ([`Insight::final_text`])...
+    pub final_text: Option<String>,
+    /// ...and whether no tool call was said after it.
+    pub text_last: bool,
     /// The tool calls since that prompt, phrased, the last [`STEPS_MAX`].
     pub steps: Vec<String>,
     /// Lines taken so far (a line's place, to say what came after what).
@@ -359,7 +364,7 @@ impl Facts {
 
     /// What it said since the last prompt.
     pub fn text(&self) -> AgentText {
-        AgentText { prompt_full: self.prompt_full.clone(), reply: self.reply(), reply_head: self.reply_head.clone(), steps: self.steps.clone() }
+        AgentText { prompt_full: self.prompt_full.clone(), reply: self.reply(), final_text: self.final_text.clone(), text_last: self.text_last, steps: self.steps.clone() }
     }
 
     pub fn ctx_window(&self, kind: Kind) -> u64 {
@@ -574,6 +579,8 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
     };
     // Newest first.
     let (mut texts, mut len, mut steps): (Vec<String>, usize, Vec<String>) = (Vec::new(), 0, Vec::new());
+    // The newest thing said in this read is text (Some(true)) or a step.
+    let mut newest: Option<bool> = None;
     for (seq, at) in list.iter().rev() {
         let (want_text, want_steps) = (len <= REPLY_BODY_MAX, steps.len() < STEPS_MAX);
         if *seq <= f.prompt_at || !want_text && !want_steps {
@@ -589,6 +596,7 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
             Kind::Codex => codex_said(&v),
         };
         for s in said.into_iter().rev() {
+            newest.get_or_insert(matches!(s, Said::Text(_)));
             match s {
                 Said::Text(t) if len <= REPLY_BODY_MAX => {
                     len += t.len() + if texts.is_empty() { 0 } else { 2 };
@@ -602,26 +610,21 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
     if fresh {
         f.reply.clear();
         f.reply_cut = false;
-        f.reply_head = None;
+        f.final_text = None;
+        f.text_last = false;
         f.steps.clear();
     }
-    // The reply's start, once: the first text after the prompt, oldest
-    // first (the loop above may have stopped short of it). Earlier reads
-    // since the prompt said nothing, or it would be had already. (No prompt
-    // seen: the read began past it, so its start is not known.)
-    if f.reply_head.is_none() && f.prompt.is_some() {
-        for (_, at) in list.iter().filter(|(seq, _)| *seq > f.prompt_at) {
-            let Some(line) = text(at).filter(|l| l.contains(mark)) else { continue };
-            let Ok(v) = json::parse(&line) else { continue };
-            let said = match kind {
-                Kind::Claude => claude_said(&v),
-                Kind::Codex => codex_said(&v),
-            };
-            if let Some(t) = said.into_iter().find_map(|s| if let Said::Text(t) = s { Some(t) } else { None }) {
-                f.reply_head = Some(t.chars().take(REPLY_HEAD_MAX).collect());
-                break;
-            }
+    // The turn's final message: this read's newest text block, whole from
+    // its start (a block is never split: the boundary is real).
+    if let Some(t) = texts.first() {
+        let mut head = t.clone();
+        if keep_head(&mut head, REPLY_BODY_MAX) {
+            head.push_str("\n…");
         }
+        f.final_text = Some(head);
+    }
+    if let Some(n) = newest {
+        f.text_last = n;
     }
     for t in texts.into_iter().rev() {
         if !f.reply.is_empty() {
@@ -633,6 +636,23 @@ fn take_said<T>(f: &mut Facts, kind: Kind, fresh: bool, list: &[(u64, T)], text:
     f.steps.extend(steps.into_iter().rev());
     let excess = f.steps.len().saturating_sub(STEPS_MAX);
     f.steps.drain(..excess);
+}
+
+/// Keep `s`'s first `max` bytes at most, to a line end (else, one line
+/// longer than that, a char boundary): whether anything was cut.
+pub fn keep_head(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut at = max;
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    if let Some(nl) = s[..at].rfind('\n') {
+        at = nl;
+    }
+    s.truncate(at);
+    true
 }
 
 /// Keep `s`'s last `max` bytes at most, from a line start (else, one line
@@ -1527,7 +1547,8 @@ impl Engine {
                 touched,
                 prompt_full: text.prompt_full,
                 reply: text.reply,
-                reply_head: text.reply_head,
+                final_text: text.final_text,
+                text_last: text.text_last,
                 steps: text.steps,
             };
             got.push((w.id.clone(), ins, edits));

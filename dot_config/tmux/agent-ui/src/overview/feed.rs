@@ -35,15 +35,17 @@ pub struct Text {
     pub prompt_full: Option<String>,
     /// The agent's latest reply, markdown as written.
     pub reply: Option<String>,
-    /// The reply's start ([`Insight::reply_head`]: `reply` may be its tail).
-    pub reply_head: Option<String>,
+    /// The turn's final message, from its start ([`Insight::final_text`]).
+    pub final_text: Option<String>,
+    /// Nothing (no step) came after it.
+    pub text_last: bool,
     /// The tool calls since the prompt, oldest first ("Running cargo test").
     pub steps: Vec<String>,
 }
 
 /// The insight's text (the overview's own engine fills it).
 pub fn text_of(i: &Insight) -> Text {
-    Text { prompt_full: i.prompt_full.clone(), reply: i.reply.clone(), reply_head: i.reply_head.clone(), steps: i.steps.clone() }
+    Text { prompt_full: i.prompt_full.clone(), reply: i.reply.clone(), final_text: i.final_text.clone(), text_last: i.text_last, steps: i.steps.clone() }
 }
 
 /// A tile's footer facts.

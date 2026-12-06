@@ -481,15 +481,15 @@ fn claude_prompt_reply_and_steps() {
     assert_eq!(f.prompt_full.as_deref(), Some("Fix the parser\n\nthen run the tests"));
     assert_eq!(f.reply().as_deref(), Some("Looking at it.\n\nDone:\n\n- `parse` fixed\n- tests pass\n\nBye."));
     assert_eq!(f.steps, ["Reading parser.rs", "Running cargo test parser", "Editing lib.rs"]);
-    // The reply's start: its first text block since the prompt.
-    assert_eq!(f.reply_head.as_deref(), Some("Looking at it."));
+    // The turn's final message: its last text block, whole; nothing after it.
+    assert_eq!((f.final_text.as_deref(), f.text_last), (Some("Bye."), true));
     // A new prompt: all three start afresh (nothing said yet).
     let mut more = ls.clone();
     more.push(user("now the docs"));
     let f = claude(&more);
     assert_eq!((f.prompt_full.as_deref(), f.reply(), f.steps.len()), (Some("now the docs"), None, 0));
     more.push(says(vec![text("On it.")]));
-    assert_eq!(claude(&more).text(), AgentText { prompt_full: Some("now the docs".into()), reply: Some("On it.".into()), reply_head: Some("On it.".into()), steps: vec![] });
+    assert_eq!(claude(&more).text(), AgentText { prompt_full: Some("now the docs".into()), reply: Some("On it.".into()), final_text: Some("On it.".into()), text_last: true, steps: vec![] });
     // Not prompts (a tool result, meta, a command wrapper): nothing reset.
     for other in [result("x", false), user_with(&[("isMeta", true.into())], "Caveat".into()), user("<local-command-stdout>ok</local-command-stdout>")] {
         let mut l = ls.clone();
@@ -499,7 +499,7 @@ fn claude_prompt_reply_and_steps() {
     // No prompt in sight: everything said counts.
     let f = claude(&[says(vec![text("hello")]), says(vec![bash("b", "ls")])]);
     assert_eq!((f.prompt_full.as_deref(), f.reply().as_deref(), f.steps.clone()), (None, Some("hello"), vec!["Running ls".to_string()]));
-    assert_eq!(f.reply_head, None, "its start is not known");
+    assert_eq!((f.final_text.as_deref(), f.text_last), (Some("hello"), false), "a step came after it");
     // A subagent's transcript says nothing here.
     let mut f = Facts::default();
     feed_claude(&mut f, &lines(&[user("x"), says(vec![text("sub")])]), false);
@@ -528,11 +528,15 @@ fn long_reply_and_many_steps_keep_the_newest() {
     assert!(first.starts_with("para ") || first.starts_with("second line ") || first.is_empty(), "{first:?}");
     assert_eq!(f.steps.len(), STEPS_MAX);
     assert_eq!((f.steps[0].as_str(), f.steps[11].as_str()), ("Running make t388", "Running make t399"));
-    // The start, which the kept tail lost: its first block, at most
-    // REPLY_HEAD_MAX chars.
-    assert_eq!(f.reply_head.as_deref(), Some(format!("para 000 {}\nsecond line 000", "é".repeat(10)).as_str()));
-    let f = claude(&[user("go"), says(vec![text(&"é".repeat(REPLY_MAX))])]);
-    assert_eq!(f.reply_head.as_deref().map(|h| h.chars().count()), Some(REPLY_HEAD_MAX));
+    // The final message on its own: the last block, whole.
+    assert_eq!(f.final_text.as_deref(), Some(format!("para 399 {}\nsecond line 399", "é".repeat(10)).as_str()));
+    assert!(!f.text_last);
+    // One longer than the bound: its START kept, a `…` line last.
+    let long: String = (0..2000).map(|i| format!("line {i:04}\n")).collect();
+    let f = claude(&[user("go"), says(vec![text(&long)])]);
+    let fin = f.final_text.unwrap();
+    assert!(fin.starts_with("line 0000\n") && fin.ends_with("\n…") && fin.len() <= REPLY_MAX, "{}", fin.len());
+    assert!(f.reply.ends_with("line 1999"));
     // Short of the bound: whole, no `…`.
     let f = claude(&ls[..5]);
     assert_eq!(f.reply().unwrap(), format!("para 000 {e}\nsecond line 000\n\npara 001 {e}\nsecond line 001", e = "é".repeat(10)));
@@ -599,7 +603,7 @@ fn codex_prompt_reply_and_steps() {
     let f = codex(&ls);
     assert_eq!(f.prompt_full.as_deref(), Some("Ship it\n\nnow"));
     assert_eq!(f.reply().as_deref(), Some("On it.\n\nDone.\n\n- shipped"));
-    assert_eq!(f.reply_head.as_deref(), Some("On it."));
+    assert_eq!((f.final_text.as_deref(), f.text_last), (Some("Done.\n\n- shipped"), true));
     assert_eq!(f.steps, ["Running cargo test", "Editing x.rs"]);
     assert_eq!(f.doing().as_deref(), Some("Write it"));
     // Split anywhere: the same.

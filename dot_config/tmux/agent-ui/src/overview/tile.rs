@@ -333,23 +333,40 @@ pub fn without(reply: &str, which: Para, sentence: &str) -> String {
     out.join("\n")
 }
 
+/// Where a headline's sentence came from (the body leaves it out there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Src {
+    /// The first prose paragraph of the turn's final message
+    /// ([`Text::final_text`]).
+    Final,
+    /// The last prose paragraph of the whole reply.
+    Last,
+}
+
 /// The headline: one line saying where the agent stands, bold. Working: its
-/// progress label, else the step it is on, else its run detail, else a dim
+/// progress label, else the final message's opening sentence when nothing
+/// came after it, else the step it is on, else its run detail, else a dim
 /// `working · no activity yet`; asking: the question's first line; failed:
-/// the reason; done or idle: the reply's OPENING sentence (its first prose
-/// paragraph's: a reply leads with its answer; [`Text::reply_head`] when
-/// the kept reply is only its tail), else the opening of its last prose
-/// paragraph, else its detail. → (the line, the paragraph of `reply` the
-/// sentence was taken from with the sentence: the body leaves it out).
-fn headline(t: &Tile, text: Option<&Text>) -> (Option<Vec<Seg>>, Option<(Para, String)>) {
+/// the reason; done or idle: the opening sentence of the turn's FINAL
+/// message (its first prose paragraph: the final message leads with its
+/// conclusion; an earlier block is a preamble), else of the reply's last
+/// prose paragraph, else its detail. → (the line, where the sentence came
+/// from with the sentence: the body leaves it out).
+fn headline(t: &Tile, text: Option<&Text>) -> (Option<Vec<Seg>>, Option<(Src, String)>) {
     let a = t.agent;
     let said = || t.need.map(|n| n.reason.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| a.detail.clone());
     let first = |s: String| crate::text::sanitize(s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim());
+    let fin = || text.and_then(|x| x.final_text.as_deref()).and_then(|f| opening(f, Para::First));
     let mut strip = None;
     let (s, hue): (String, Hue) = match t.mood {
         Mood::Working => {
+            let said_last = || {
+                let s = fin().filter(|_| text.is_some_and(|x| x.text_last))?;
+                strip = Some((Src::Final, s.clone()));
+                Some(crate::text::sanitize(&s))
+            };
             let step = || text.and_then(|x| steps_of(&x.steps).pop()).map(|(s, _)| s);
-            let s = label(a).or_else(step).unwrap_or_else(|| first(a.detail.clone()));
+            let s = label(a).or_else(said_last).or_else(step).unwrap_or_else(|| first(a.detail.clone()));
             if s.trim().is_empty() {
                 return (Some(vec![seg("working · no activity yet", "overlay2")]), None);
             }
@@ -359,15 +376,10 @@ fn headline(t: &Tile, text: Option<&Text>) -> (Option<Vec<Seg>>, Option<(Para, S
         Mood::Failed => (Some(first(said())).filter(|s| !s.is_empty()).unwrap_or_else(|| "failed".into()), "red"),
         Mood::Done | Mood::Idle => {
             let reply = text.and_then(|x| x.reply.as_deref());
-            let whole = reply.filter(|r| !r.starts_with("…\n"));
-            let open = match whole {
-                Some(r) => opening(r, Para::First).map(|s| (s, Some(Para::First))),
-                None => text.and_then(|x| x.reply_head.as_deref()).and_then(|h| opening(h, Para::First)).map(|s| (s, None)),
-            };
-            let open = open.or_else(|| reply.and_then(|r| opening(r, Para::Last)).map(|s| (s, Some(Para::Last))));
+            let open = fin().map(|s| (s, Src::Final)).or_else(|| reply.and_then(|r| opening(r, Para::Last)).map(|s| (s, Src::Last)));
             match open {
                 Some((s, p)) => {
-                    strip = p.map(|p| (p, s.clone()));
+                    strip = Some((p, s.clone()));
                     (crate::text::sanitize(&s), "text")
                 }
                 None => (first(crate::text::plain(&a.detail)), "text"),
@@ -375,6 +387,28 @@ fn headline(t: &Tile, text: Option<&Text>) -> (Option<Vec<Seg>>, Option<(Para, S
         }
     };
     ((!s.trim().is_empty()).then(|| vec![bold(s, hue)]), strip)
+}
+
+/// What the body draws of `text` with the headline's sentence (`strip`)
+/// left out: (the whole reply, the final message on its own).
+fn shown_text(text: &Text, strip: Option<&(Src, String)>) -> (Option<String>, Option<String>) {
+    let (reply, fin) = (text.reply.clone(), text.final_text.clone());
+    match strip {
+        Some((Src::Final, s)) => {
+            let f = fin.as_deref().map(|f| without(f, Para::First, s));
+            // (The reply ends with the final message when neither was cut.)
+            let r = match (reply.as_deref(), fin.as_deref(), &f) {
+                (Some(r), Some(old), Some(new)) if r.ends_with(old) => {
+                    let pre = r[..r.len() - old.len()].trim_end();
+                    Some(if pre.is_empty() { new.clone() } else if new.is_empty() { pre.to_string() } else { format!("{pre}\n\n{new}") })
+                }
+                _ => reply,
+            };
+            (r, f)
+        }
+        Some((Src::Last, s)) => (reply.map(|r| without(&r, Para::Last, s)), fin),
+        None => (reply, fin),
+    }
 }
 
 /// The footer's facts, the most that fit `room`: `+272 −77 · 3 files ·
@@ -458,7 +492,7 @@ pub fn styled(l: &crate::ansi::StyledLine, w: usize) -> Vec<Seg> {
 /// (reply, pane tail, or a placeholder), the steps under it while working,
 /// the ask or the failure pinned at the bottom. → (lines, a spinner drawn,
 /// the main text is a pane tail).
-fn body(t: &Tile, cx: Cx, text: Option<&Text>, strip: Option<&(Para, String)>, iw: usize, rows: usize) -> (Vec<Vec<Seg>>, bool, bool) {
+fn body(t: &Tile, cx: Cx, text: Option<&Text>, strip: Option<&(Src, String)>, iw: usize, rows: usize) -> (Vec<Vec<Seg>>, bool, bool) {
     if rows == 0 {
         return (Vec::new(), false, false);
     }
@@ -482,16 +516,19 @@ fn body(t: &Tile, cx: Cx, text: Option<&Text>, strip: Option<&(Para, String)>, i
     // The main text.
     let tail = !has_transcript(a);
     let mut said_all = false;
+    // The final message on its own (done or idle: drawn from its start
+    // when the whole reply does not fit).
+    let mut fin_rows: Rc<Vec<md::Row>> = Rc::default();
     let main: Rc<Vec<md::Row>> = if tail {
         Rc::new(cx.content.tails.get(&a.window_id).map(|ls| ls.iter().map(|l| md::Row { segs: vec![seg(clip(&crate::text::sanitize(l), iw), "text")], cont: false }).collect()).unwrap_or_default())
     } else {
         // (Without the sentence the headline already says.)
-        let reply = text.and_then(|t| t.reply.as_deref()).map(|r| match strip {
-            Some((p, s)) => std::borrow::Cow::Owned(without(r, *p, s)),
-            None => std::borrow::Cow::Borrowed(r),
-        });
+        let (reply, fin) = text.map(|x| shown_text(x, strip)).unwrap_or_default();
         // (All of it in the headline: nothing more to say, not nothing said.)
         said_all = reply.as_deref().is_some_and(|r| r.trim().is_empty());
+        if t.mood != Mood::Working {
+            fin_rows = fin.filter(|f| !f.trim().is_empty()).map(|f| cx.content.reply_rows(&f, iw)).unwrap_or_default();
+        }
         reply.filter(|r| !r.trim().is_empty()).map(|r| cx.content.reply_rows(&r, iw)).unwrap_or_default()
     };
     let working = t.mood == Mood::Working && !tail;
@@ -535,7 +572,11 @@ fn body(t: &Tile, cx: Cx, text: Option<&Text>, strip: Option<&(Para, String)>, i
         }
     }
     let room = left.saturating_sub(steps.len());
-    if !main.is_empty() {
+    if main.len() > room && fin_rows.len() >= room {
+        // Done or idle, too long: the final message from its START (its
+        // conclusion; the tail of everything is footnotes), `⋮` under it.
+        out.extend(head_cut(&fin_rows, room));
+    } else if !main.is_empty() {
         out.extend(cut(&main, room));
     } else if !earlier.is_empty() && room >= 3 {
         out.push(vec![seg("── earlier ──", RULE)]);
@@ -561,6 +602,34 @@ fn steps_of(raw: &[String]) -> Vec<(String, usize)> {
             Some((last, n)) if *last == s => *n += 1,
             _ => out.push((s, 1)),
         }
+    }
+    out
+}
+
+/// The first of `rows` that fit `room`, every row used: cut at the bottom
+/// with a dim `⋮` (never right under a blank line); in a body of
+/// [`SHORT_CUT`] rows or fewer, blank lines dropped.
+fn head_cut(rows: &[md::Row], room: usize) -> Vec<Vec<Seg>> {
+    let rows: Vec<&md::Row> = if room <= SHORT_CUT { rows.iter().filter(|r| !r.segs.is_empty()).collect() } else { rows.iter().collect() };
+    if rows.len() <= room {
+        return rows.into_iter().map(|r| r.segs.clone()).collect();
+    }
+    let k = if room >= 2 { room - 1 } else { room };
+    let mut v: Vec<&md::Row> = rows[..k].to_vec();
+    let mut i = k;
+    while v.last().is_some_and(|r| r.segs.is_empty()) && i < rows.len() {
+        v.pop();
+        while i < rows.len() && rows[i].segs.is_empty() {
+            i += 1;
+        }
+        if let Some(r) = rows.get(i) {
+            v.push(r);
+            i += 1;
+        }
+    }
+    let mut out: Vec<Vec<Seg>> = v.into_iter().map(|r| r.segs.clone()).collect();
+    if room >= 2 {
+        out.push(vec![seg("⋮", RULE)]);
     }
     out
 }
