@@ -385,6 +385,46 @@ impl Actions {
         self.tmux.run_bg(&self.script_line(name, args));
     }
 
+    /// An asking KEPT card's click ([`crate::sidebar::layout::Target::Kept`]):
+    /// `kept.sh menu <win> --client <client>`, its "Still need …?" menu on
+    /// that client (run-shell -b: tmux draws it once this returns).
+    pub fn kept_menu(&self, client: &str, win: &str) {
+        self.run_bg_script("kept.sh", &["menu", win, "--client", client]);
+    }
+
+    /// The menu's Space k: keep or unkeep window `win` (`kept.sh toggle
+    /// --no-ask <win>`: never its question's menu, the popup is up), run
+    /// here and waited for (3 s). Ok = what it says (its stdout), for the
+    /// footer; Err when it refused (exit 1) or could not run.
+    pub fn keep(&self, win: &str) -> Result<String, String> {
+        self.keep_with(win, std::time::Duration::from_secs(3))
+    }
+
+    /// [`keep`](Self::keep) with its deadline. Past it (or not run at all),
+    /// `@agent_kept` is read again: changed, the toggle took (`kept` /
+    /// `let go`), whatever its words; unchanged, it did not.
+    pub fn keep_with(&self, win: &str, deadline: std::time::Duration) -> Result<String, String> {
+        let kept = || -> Option<String> {
+            let o = self.tmux.run(&["show-options", "-wqv", "-t", win, crate::pins::KEPT_OPTION]).ok().filter(|o| o.ok())?;
+            Some(o.stdout.trim().to_string())
+        };
+        let before = kept();
+        let mut c = std::process::Command::new("/bin/bash");
+        c.arg(self.script("kept.sh")).args(["toggle", "--no-ask", "--print", win]);
+        self.tmux.script_env(&mut c);
+        match crate::proc::run(c, None, deadline) {
+            Ok(o) if o.ok() => Ok(o.stdout.trim().to_string()),
+            Ok(o) if o.status.code().is_some() => {
+                Err(Some(o.stdout.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "keep: refused".into()))
+            }
+            // (Cut off at the deadline, or never started: what is set now says.)
+            _ => match kept() {
+                Some(now) if Some(&now) != before.as_ref() => Ok(if now.is_empty() { format!("let go of {win}") } else { format!("kept {win}") }),
+                _ => Err("keep: kept.sh did not finish · nothing changed".into()),
+            },
+        }
+    }
+
     /// What [`park`](Self::park) hands `run-shell -b`: `stash.sh stash <win>`
     /// (prefix H's command for one given window; it records @stash_origin).
     pub fn park_line(&self, win: &str) -> String {

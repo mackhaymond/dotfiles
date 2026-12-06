@@ -52,7 +52,7 @@ impl Procs for Fake {
 }
 
 fn entry(sid: &str, at: i64, server: &str, win: &str, seen: i64) -> Entry {
-    Entry { sid: sid.into(), at, server: server.into(), win: win.into(), seen }
+    Entry { sid: sid.into(), at, server: server.into(), win: win.into(), seen, asked: 0 }
 }
 
 fn agent(id: &str, index: u32, pin: &str) -> String {
@@ -69,7 +69,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 #[test]
 fn the_store_round_trips_and_shrugs_off_junk() {
-    let s = Store { entries: vec![entry("a-1", 100, "1700", "@3", 150), entry("b-2", 0, "", "", 0)] };
+    let s = Store { entries: vec![entry("a-1", 100, "1700", "@3", 150), entry("b-2", 0, "", "", 0)], ..Store::default() };
     assert_eq!(Store::parse(&s.to_json()), s);
     assert_eq!(Store::parse("not json"), Store::default());
     assert_eq!(Store::parse("{\"pins\": [{\"at\": 1}, {\"sid\": \"x\"}]}").entries, vec![entry("x", 0, "", "", 0)]);
@@ -243,7 +243,7 @@ fn a_grok_window_is_known_by_its_active_session() {
     assert!(grok_active("not json").is_empty() && grok_active("{}").is_empty());
     // A restore: @6's grok resumed the pinned old-6 (its new id not yet in
     // Grok's map); the pin comes back on it, still under old-6.
-    let mut store = Store { entries: vec![entry("old-6", 50, "B", "@9", 60)] };
+    let mut store = Store { entries: vec![entry("old-6", 50, "B", "@9", 60)], ..Store::default() };
     let plans = reconcile(&mut store, &s, &got, "A", 100);
     assert_eq!(plans, vec![Plan::Set("@6".into(), 50)]);
     assert_eq!(store.entries, vec![entry("old-6", 50, "A", "@6", 100)]);
@@ -274,7 +274,7 @@ fn procargs_parse() {
 /// its new id absorbs the old entry.
 #[test]
 fn a_pin_survives_a_resume_that_changes_the_id() {
-    let mut st = Store { entries: vec![entry("old-1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("old-1", 100, "A", "@1", 50)], ..Store::default() };
     let s = snap(&[agent("@3", 3, "")], "B");
     let ss = Sessions { now: map(&[("@3", "new-1")]), resumed: HashMap::from([("@3".to_string(), vec!["old-1".to_string()])]), ..Default::default() };
     assert_eq!(reconcile(&mut st, &s, &ss, "B", 900), vec![Plan::Set("@3".into(), 100)]);
@@ -284,11 +284,11 @@ fn a_pin_survives_a_resume_that_changes_the_id() {
     assert!(reconcile(&mut st, &s, &ss, "B", 950).is_empty());
     assert_eq!(st.entries, vec![entry("new-1", 100, "B", "@3", 950)]);
     // The pinned window absorbs a stale old-id entry.
-    let mut st = Store { entries: vec![entry("old-1", 100, "A", "@1", 50), entry("new-1", 100, "B", "@3", 60)] };
+    let mut st = Store { entries: vec![entry("old-1", 100, "A", "@1", 50), entry("new-1", 100, "B", "@3", 60)], ..Store::default() };
     assert!(reconcile(&mut st, &s, &ss, "B", 990).is_empty());
     assert_eq!(st.entries, vec![entry("new-1", 100, "B", "@3", 990)]);
     // Same server, same window, resumed in place but unpinned: unpinned for good.
-    let mut st = Store { entries: vec![entry("old-1", 100, "B", "@3", 50)] };
+    let mut st = Store { entries: vec![entry("old-1", 100, "B", "@3", 50)], ..Store::default() };
     let s = snap(&[agent("@3", 3, "")], "B");
     assert!(reconcile(&mut st, &s, &ss, "B", 990).is_empty());
     assert!(st.entries.is_empty());
@@ -344,13 +344,13 @@ fn a_pin_is_recorded() {
 /// (same server, its old window gone).
 #[test]
 fn a_restore_or_a_reopen_puts_the_pin_back() {
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)], ..Store::default() };
     let s = snap(&[agent("@1", 1, ""), agent("@3", 3, "")], "B");
     let plans = reconcile(&mut st, &s, &sids(&[("@3", "s1"), ("@1", "other")]), "B", 900);
     assert_eq!(plans, vec![Plan::Set("@3".into(), 100)]);
     assert_eq!(st.entries, vec![entry("s1", 100, "B", "@3", 900)]);
     // Reopened in the same server, a new window.
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)], ..Store::default() };
     let s = snap(&[agent("@5", 5, "")], "A");
     assert_eq!(reconcile(&mut st, &s, &sids(&[("@5", "s1")]), "A", 900), vec![Plan::Set("@5".into(), 100)]);
 }
@@ -359,12 +359,12 @@ fn a_restore_or_a_reopen_puts_the_pin_back() {
 /// taken off (by a toggle whose file write was lost, or by hand).
 #[test]
 fn an_unpin_here_is_final() {
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)], ..Store::default() };
     let s = snap(&[agent("@1", 1, "")], "A");
     assert!(reconcile(&mut st, &s, &sids(&[("@1", "s1")]), "A", 900).is_empty());
     assert!(st.entries.is_empty());
     // Its session unknown now (the agent exited), the window still here: gone too.
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)], ..Store::default() };
     assert!(reconcile(&mut st, &s, &sids(&[]), "A", 900).is_empty());
     assert!(st.entries.is_empty());
 }
@@ -373,14 +373,14 @@ fn an_unpin_here_is_final() {
 /// for EXPIRE seconds after it was last seen.
 #[test]
 fn a_session_running_nowhere_is_kept_then_expires() {
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 1000)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 1000)], ..Store::default() };
     let s = snap(&[agent("@2", 2, "")], "B");
     assert!(reconcile(&mut st, &s, &sids(&[]), "B", 1000 + EXPIRE).is_empty());
     assert_eq!(st.entries.len(), 1);
     reconcile(&mut st, &s, &sids(&[]), "B", 1001 + EXPIRE);
     assert!(st.entries.is_empty());
     // Same server, its window gone (closed): kept.
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 1000)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 1000)], ..Store::default() };
     reconcile(&mut st, &s, &sids(&[]), "A", 2000);
     assert_eq!(st.entries.len(), 1);
 }
@@ -390,11 +390,11 @@ fn a_session_running_nowhere_is_kept_then_expires() {
 /// agent) keeps its entry, freshly seen.
 #[test]
 fn a_pinned_window_keeps_its_entry() {
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)], ..Store::default() };
     let s = snap(&[agent("@1", 1, "100")], "A");
     reconcile(&mut st, &s, &sids(&[("@1", "s2")]), "A", 900);
     assert_eq!(st.entries, vec![entry("s2", 100, "A", "@1", 900)]);
-    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)] };
+    let mut st = Store { entries: vec![entry("s1", 100, "A", "@1", 50)], ..Store::default() };
     reconcile(&mut st, &s, &sids(&[]), "A", 900);
     assert_eq!(st.entries, vec![entry("s1", 100, "A", "@1", 900)]);
 }
@@ -413,7 +413,7 @@ fn the_sync_runs_when_the_windows_change() {
     assert_eq!(sy.tick(&s0, 1000.0, &alive), None);
     assert_eq!(sy.runs, 0);
     // A pin kept from an old server; its session now runs in @1.
-    Store { entries: vec![entry("s1", 100, "A", "@7", 900)] }.save(&path).unwrap();
+    Store { entries: vec![entry("s1", 100, "A", "@7", 900)], ..Store::default() }.save(&path).unwrap();
     let v = obj![("pid", 1), ("sessionId", "s1"), ("tmux", "main:@1.%1"), ("startedAt", 5)];
     std::fs::write(dir.join("1.json"), v.to_json()).unwrap();
     // (Same windows, inside EVERY: no run yet.)
@@ -505,4 +505,130 @@ fn only_the_default_server_keeps_pins_by_default() {
         assert_eq!(store_for(&other), None);
     }
     assert!(store_path().ends_with("agent-ui/pins.json") || std::env::var("AGENT_UI_PINS").is_ok());
+}
+
+// ---------------------------------------------------------------- KEPT
+
+fn kept_agent(id: &str, index: u32, kept: &str, pin: &str) -> String {
+    row("main", index, id, &[("state", "idle"), ("kept", kept), ("pinned", pin)])
+}
+
+/// The file keeps KEPT tabs in a `kept` array beside `pins`, same fields; it
+/// round-trips, an OLD file (no `kept`) loads as nothing kept, a file with
+/// nothing kept is written exactly as an older binary writes it (no `kept`
+/// key), and a session pinned is never also kept.
+#[test]
+fn kept_entries_round_trip_and_old_files_still_load() {
+    let s = Store { entries: vec![entry("p-1", 100, "1700", "@3", 150)], kept: vec![entry("k-1", 200, "1700", "@4", 250)] };
+    let text = s.to_json();
+    assert!(text.contains("\"kept\"") && text.contains("\"version\": 1"), "{text}");
+    assert_eq!(Store::parse(&text), s);
+    // An old file, as today's binary writes it: no kept.
+    let old = r#"{"version": 1, "pins": [{"sid": "p-1", "at": 100, "server": "1700", "win": "@3", "seen": 150}]}"#;
+    let got = Store::parse(old);
+    assert_eq!((got.entries.len(), got.kept.len()), (1, 0));
+    // Nothing kept: no `kept` key at all (an older binary's very bytes).
+    let plain = Store { entries: vec![entry("p-1", 100, "1700", "@3", 150)], ..Store::default() };
+    assert!(!plain.to_json().contains("kept"), "{}", plain.to_json());
+    // Junk in `kept` is skipped like junk in `pins`; a pinned sid is not kept.
+    let both = r#"{"version":1,"pins":[{"sid":"x","at":1}],"kept":[{"at":1},{"sid":"x","at":2},{"sid":"y","at":3}]}"#;
+    assert_eq!(Store::parse(both).kept, vec![entry("y", 3, "", "", 0)]);
+    // On disk, too.
+    let d = scratch("kept-store");
+    let p = d.join("pins.json");
+    s.save(&p).unwrap();
+    assert_eq!(Store::load(&p), s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The sync keeps a kept window's entry current (its `at` follows a
+/// confirm), puts a kept tab back after a restore (`Plan::Keep`, never a
+/// pin), drops the entry once it is unkept in place, and never keeps a
+/// window that is pinned: a pin wins.
+#[test]
+fn kept_tabs_survive_a_restore_and_never_become_pins() {
+    let mut st = Store::default();
+    // Kept in server A: recorded.
+    let s = snap(&[kept_agent("@1", 1, "500", "")], "A");
+    assert!(reconcile(&mut st, &s, &sids(&[("@1", "s1")]), "A", 600).is_empty());
+    assert_eq!((st.entries.len(), st.kept.clone()), (0, vec![entry("s1", 500, "A", "@1", 600)]));
+    // Confirmed (kept again at 700): the entry follows.
+    let s = snap(&[kept_agent("@1", 1, "700", "")], "A");
+    reconcile(&mut st, &s, &sids(&[("@1", "s1")]), "A", 710);
+    assert_eq!(st.kept[0].at, 700);
+    // A restore: server B, the session in @5, nothing set: put back as KEPT.
+    let s = snap(&[kept_agent("@5", 1, "", "")], "B");
+    let plans = reconcile(&mut st, &s, &sids(&[("@5", "s1")]), "B", 900);
+    assert_eq!(plans, vec![Plan::Keep("@5".into(), 700, 0)]);
+    assert_eq!(command(&plans).unwrap(), ["set-option", "-w", "-t", "@5", "@agent_kept", "700"]);
+    assert!(st.entries.is_empty());
+    // Unkept in place: the entry goes.
+    reconcile(&mut st, &s, &sids(&[("@5", "s1")]), "B", 950);
+    assert!(st.kept.is_empty());
+    // A window pinned AND kept is a pin: the pin's entry only.
+    let mut st = Store::default();
+    let s = snap(&[kept_agent("@2", 2, "500", "400")], "A");
+    reconcile(&mut st, &s, &sids(&[("@2", "s2")]), "A", 600);
+    assert_eq!((st.entries.len(), st.kept.len()), (1, 0));
+    // A kept entry whose session comes back in a window the same sync pins
+    // again (both entries survived a race): the pin goes back, the keep not.
+    let mut st = Store { entries: vec![entry("s3", 100, "A", "@1", 50)], kept: vec![entry("s3", 200, "A", "@1", 50)] };
+    let s = snap(&[kept_agent("@7", 1, "", "")], "B");
+    assert_eq!(reconcile(&mut st, &s, &sids(&[("@7", "s3")]), "B", 900), vec![Plan::Set("@7".into(), 100)]);
+    assert!(st.kept.is_empty());
+}
+
+/// A kept window whose agent is gone (no `@agent_state`, no session running
+/// in it: it exited to a shell) loses its keep and its entry, so a new agent
+/// there later starts unkept; a kept agent with no state YET but its
+/// session running (a restore before the hook stamped it) keeps it; a pin
+/// is untouched by this.
+#[test]
+fn a_kept_window_that_is_a_shell_again_is_unkept() {
+    let shell = row("main", 1, "@1", &[("kept", "500")]);
+    let mut st = Store { kept: vec![entry("s1", 500, "A", "@1", 50)], ..Store::default() };
+    let s = snap(&[shell.clone()], "A");
+    let plans = reconcile(&mut st, &s, &sids(&[]), "A", 600);
+    assert_eq!(plans, vec![Plan::Unkeep("@1".into())]);
+    assert_eq!(command(&plans).unwrap(),
+        ["set-option", "-q", "-wu", "-t", "@1", "@agent_kept", ";", "set-option", "-q", "-wu", "-t", "@1", "@agent_kept_asked"]);
+    assert!(st.kept.is_empty());
+    // Its session still runs there (no state stamped yet): kept.
+    let mut st = Store::default();
+    assert!(reconcile(&mut st, &s, &sids(&[("@1", "s1")]), "A", 600).is_empty());
+    assert_eq!(st.kept.len(), 1);
+    // No shell in it (a restore before the hook): kept.
+    let mut st = Store::default();
+    let restoring = row("main", 1, "@1", &[("kept", "500"), ("name", "claude")]);
+    assert!(reconcile(&mut st, &snap(&[restoring], "A"), &sids(&[]), "A", 600).is_empty());
+    // A pinned shell: the pin's business, nothing here.
+    let pinned = row("main", 2, "@2", &[("pinned", "400")]);
+    let mut st = Store::default();
+    assert!(!reconcile(&mut st, &snap(&[pinned], "A"), &sids(&[]), "A", 600).iter().any(|p| matches!(p, Plan::Unkeep(_))));
+}
+
+/// The asked mark rides with the kept entry: recorded from
+/// `@agent_kept_asked`, written as `asked` (only when set), and put back
+/// with the keep after a restore when it is the same episode (equal to the
+/// keep), so the tick does not toast again; a stale mark is not put back.
+#[test]
+fn the_asked_mark_survives_a_restore() {
+    let mut st = Store::default();
+    let s = snap(&[row("main", 1, "@1", &[("state", "idle"), ("kept", "500"), ("kept_asked", "500")])], "A");
+    reconcile(&mut st, &s, &sids(&[("@1", "s1")]), "A", 600);
+    assert_eq!(st.kept[0].asked, 500);
+    let text = st.to_json();
+    assert!(text.contains("\"asked\": 500"), "{text}");
+    assert_eq!(Store::parse(&text), st);
+    let s = snap(&[row("main", 1, "@5", &[("state", "idle")])], "B");
+    let plans = reconcile(&mut st, &s, &sids(&[("@5", "s1")]), "B", 900);
+    assert_eq!(plans, vec![Plan::Keep("@5".into(), 500, 500)]);
+    assert_eq!(command(&plans).unwrap(),
+        ["set-option", "-w", "-t", "@5", "@agent_kept", "500", ";", "set-option", "-w", "-t", "@5", "@agent_kept_asked", "500"]);
+    // A mark from an older episode is not put back.
+    let mut st = Store { kept: vec![Entry { asked: 400, ..entry("s2", 500, "A", "@2", 50) }], ..Store::default() };
+    let plans = reconcile(&mut st, &s, &sids(&[("@5", "s2")]), "B", 900);
+    assert_eq!(command(&plans).unwrap(), ["set-option", "-w", "-t", "@5", "@agent_kept", "500"]);
+    // No mark: no `asked` key (an older reader's very file).
+    assert!(!Store { kept: vec![entry("s3", 1, "", "", 0)], ..Store::default() }.to_json().contains("asked"));
 }

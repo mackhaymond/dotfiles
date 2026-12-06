@@ -1383,6 +1383,73 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
     (`pins::is_default_server`); any other needs an explicit
     `$AGENT_UI_PINS`, so tests, previews and a private server running the
     real config never rewrite it.
+- **Kept tabs** (`scripts/kept.sh`, `layout::kept_block`; Mack 2026-12-06:
+  pinned-permanently and kept-for-a-while "should literally just be two
+  different sections where the kept for a bit ones prompt after a number of
+  days like you still need this"):
+  - **What**: the window option `@agent_kept` = the epoch it was kept or
+    last confirmed. A tab is a PIN or KEPT, never both (`Agent::is_kept`: kept
+    and not pinned, an agent, never a home or a child): keeping a pinned tab
+    unpins it (kept.sh runs `agent-ui pin off`), pinning a kept tab unkeeps
+    it (`pins::toggle` unsets `@agent_kept`). A kept tab has NO ⌥W digit and
+    no `@pin_key`; the pins' digits stay 1..N over the pins alone.
+  - **Where**: a section ` KEPT` (its count; `? N` in peach while any asks)
+    right under PINNED, in BOTH views and at every width, mirroring PINNED
+    at each step (full, short, narrow, compact ` kept`, the rail): the
+    view's top block (`ViewModel::pinned` holds the pins, then the kept
+    tabs, keep order: `@agent_kept`, then the window id), so a kept tab
+    leaves its space's group, its lifecycle band and DESK exactly as a pin
+    does, and folds, collapses and gets cut as one. Its card is a pin's
+    without the digit; the age slot says `kept 2d`. The full-screen
+    overview ignores the keep (its board is by state).
+  - **Protected like a pin**: settle.sh refuses it (`settle: kept`),
+    desk-sweep.sh never closes it (not a desk tab while `@agent_kept` is set;
+    `kept` when its session is in pins.json's `kept`), review skips it, and
+    `pins.json` keeps it across a restore and park / unpark: a `kept` array
+    beside `pins` (same fields, `at` = `@agent_kept`, and `asked` = its
+    `@agent_kept_asked` when set, put back with it so a restore or ⌘Z
+    reopen never asks twice for one episode), synced by the same
+    reconcile (`Plan::Keep` puts it back) and by `agent-ui pin sync`, which
+    kept.sh runs after every change. Still `"version": 1`: an old file loads
+    as nothing kept; with nothing kept the file is what an older binary
+    writes (an older binary that rewrites it drops `kept`; the next sync of
+    a live kept window puts its entry back).
+  - **The ask**: `@kept_ask_days` (global, whole days, default 3; `0` never
+    asks). Kept that long, a tab ASKS (by age only, no status): its row
+    turns peach (the snooze's "back" accent, never NEEDS YOU red), two
+    lines `title` / `? still need this?` (one line: `still need?` beside the
+    title), and a click opens its question's menu. ONE toast per asking
+    episode ("Still need <title>? It has been kept N days", a click on it
+    opens the menu too), from `kept.sh tick`, deduplicated by
+    `@agent_kept_asked` (= the `@agent_kept` it asked about). It never
+    enters NEEDS YOU and never touches `@agent_state`; unanswered, it just
+    keeps asking, with no more toasts. An asking tab that also asks a
+    question of its own or failed (its state, as the view has it) keeps
+    those words on its second line; the peach rail stays. The tick reads the
+    keep again right before it asks, so an answer in between wins.
+  - **Agent gone**: a kept window whose agent exited to its shell (no
+    `@agent_state`, a shell in the pane, no session running in it) is no
+    kept tab: the sidebar's sync (`Plan::Unkeep`) and the tick (the
+    backstop) clear `@agent_kept`, its asked mark and its entry, so a new
+    agent there starts unkept. Pins are unchanged by this.
+  - **The tick**: snooze.sh's LaunchAgent (`wake-due`, every 60 s) looks
+    only once `~/.local/state/tmux-kept` exists (the first keep makes it),
+    reads `tmux-kept/tick-next` with builtins and runs `kept.sh tick` (30 s
+    cap) when it is due: the earliest moment a kept tab not asked yet will
+    ask, an hour at most; every keep, confirm and let-go lowers it to at
+    most an hour from then (a lowered `@kept_ask_days` is seen within the
+    hour).
+  - **The answer**: a tmux menu "Still need <title>?": `k` Keep N more days
+    (`@agent_kept` = now, the asked mark cleared), `l` Let it go (unkept: an
+    ordinary tab again, NOT closed), `p` Pin permanently (unkept, then
+    pinned). It opens on a click on the asking row, on the toast, or on
+    prefix T on an asking tab.
+  - **Keys**: prefix T keeps this tab, or lets a kept one go (on an asking
+    one: the menu); the agent menu's Space k (keep / unkeep, never the
+    menu; offered only where kept.sh keeps: an agent, no child, no home,
+    nothing parked or pending; always on a kept row); prefix t pins as
+    before. On an asking row a click opens the menu, a right-click parks
+    and a middle-click pins, as on any card.
 - **Density ladder** (`layout::STEPS`): agents lose detail last. Before
   anything else the dock's gap and one line of chips are held back, with
   the PARKED line; the first two steps (with the gaps, and the one right

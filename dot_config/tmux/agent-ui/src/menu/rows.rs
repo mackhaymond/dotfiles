@@ -185,6 +185,13 @@ pub struct Target {
     /// The window was pinned (`@agent_pinned`) as the row showed it: Space p
     /// unpins it then, else pins it.
     pub pinned: bool,
+    /// The window was KEPT (`@agent_kept`, not pinned) as the row showed
+    /// it: Space k unkeeps it then, else keeps it.
+    pub kept: bool,
+    /// kept.sh would keep it (Space k is offered): an agent (a state) that
+    /// is no delegated child (`@agent_child`); a home, a parked or a pending
+    /// row are ruled out by their own flags.
+    pub keepable: bool,
     /// A permission prompt was waiting on it as the row showed it
     /// ([`crate::answer::answerable`]): Space y / Space n answer it, and only
     /// that prompt ([`crate::answer::prompt_key`]).
@@ -213,6 +220,8 @@ impl Target {
             index: a.index,
             title: a.title.clone(),
             pinned: a.pinned.is_some(),
+            kept: a.kept.is_some() && a.pinned.is_none(),
+            keepable: !a.state.is_empty() && a.parent.is_none() && a.child_of.is_none(),
             perm: crate::answer::answerable(a).then(|| crate::answer::prompt_key(a)),
             pending: a.pending.is_some() || a.session == PENDING,
             home: a.home,

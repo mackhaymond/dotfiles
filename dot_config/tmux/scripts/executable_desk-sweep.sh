@@ -26,7 +26,8 @@
 #
 # WHAT A DESK TAB IS — the sidebar's `Agent::is_desk` (agent-ui view.rs),
 # derived the same way: a window of session `main` with an @agent_state, not
-# a space's home (@space_home), not pinned (@agent_pinned), not a child
+# a space's home (@space_home), not pinned (@agent_pinned), not KEPT
+# (@agent_kept, kept.sh: kept tabs are protected as pins are), not a child
 # (agent-status family.parent), whose pane's current path is ~/desk or under
 # it (text compare, a trailing / aside; ~/desktop is not under ~/desk).
 # Anything else is not listed and never touched.
@@ -63,10 +64,11 @@
 #   no record / agent-status unavailable   (any error: a keep, never a guess)
 #   first sweep: recording only            (no seen.json yet)
 #   pins unreadable      agent-ui's pins.json is there but unreadable: ALL kept
-#   pinned               its agent_session_id, or an id its pane's process
+#   pinned / kept        its agent_session_id, or an id its pane's process
 #                        was started to resume (`--resume X`, `-r X`,
 #                        `--resume=X`, as agent-ui pins.rs reads argv), is
-#                        in pins.json (a missing file is no pins)
+#                        in pins.json's `pins` / `kept` (a KEPT tab's, not
+#                        put back yet; a missing file is none)
 #   not resumable        no agent_session_id: ⌘Z could not bring it back
 #   split tab · copy mode
 #   on screen            some attached client has it on screen
@@ -276,7 +278,7 @@ restore_pending() {
     [ $((NOW - p)) -lt 900 ]
 }
 
-WFMT="#{window_id}${US}#{@agent_state}${US}#{@agent_pinned}${US}#{@space_home}${US}#{@snooze_back}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{@agent_since}${US}#{@agent_seen_at}${US}#{@thread_at}${US}#{@agent_turn_start}${US}#{@agent_turn_end}${US}#{pane_current_path}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}"
+WFMT="#{window_id}${US}#{@agent_state}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{@space_home}${US}#{@snooze_back}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{@agent_since}${US}#{@agent_seen_at}${US}#{@thread_at}${US}#{@agent_turn_start}${US}#{@agent_turn_end}${US}#{pane_current_path}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}"
 
 # windows: main's rows (WFMT). Status 1: tmux unreachable or no main.
 windows() { t list-windows -t "=$DESK_SPACE:" -F "$WFMT" 2>/dev/null; }
@@ -292,18 +294,20 @@ read_viewed() {
     fi
 }
 
-# read_pins: PINS " sid sid " from agent-ui's pins.json; PINS_BAD 1 when the
-# file is there but cannot be read (or is a newer format). Missing: no pins.
+# read_pins: PINS " sid sid " and KEPTS (its `kept` array: kept.sh's KEPT
+# tabs) from agent-ui's pins.json; PINS_BAD 1 when the file is there but
+# cannot be read (or is a newer format). Missing: none.
 read_pins() {
     local out
-    PINS=" " PINS_BAD=0
+    PINS=" " KEPTS=" " PINS_BAD=0
     [ -e "$PINS_FILE" ] || return 0
     command -v jq >/dev/null 2>&1 || { PINS_BAD=1; return 0; }
     out=$(jq -r 'if type == "object" and ((.version // 1) | type) == "number" and (.version // 1) <= 1
-                    and ((.pins // []) | type) == "array"
-                 then (.pins // [])[] | .sid | strings
+                    and ((.pins // []) | type) == "array" and ((.kept // []) | type) == "array"
+                 then ((.pins // [])[] | .sid | strings | "p " + .), ((.kept // [])[] | .sid | strings | "k " + .)
                  else error("unreadable") end' "$PINS_FILE" </dev/null 2>/dev/null) || { PINS_BAD=1; return 0; }
-    PINS=" $(printf '%s' "$out" | tr '\n' ' ') "
+    PINS=" $(printf '%s\n' "$out" | sed -n 's/^p //p' | tr '\n' ' ') "
+    KEPTS=" $(printf '%s\n' "$out" | sed -n 's/^k //p' | tr '\n' ' ') "
 }
 
 # resume_ids PANE_PID: the session ids the pane's processes (it and every
@@ -330,14 +334,15 @@ resume_ids() {
         }'
 }
 
-# pinned_tab SID: status 0 when SID, or an id the pane (W_PPID) resumed, is
-# in PINS.
+# pinned_tab SID [SET]: status 0 when SID, or an id the pane (W_PPID)
+# resumed, is in SET (default PINS; KEPTS for the kept tabs).
 pinned_tab() {
-    [ "$PINS" != " " ] || return 1
-    case "$PINS" in *" $1 "*) return 0 ;; esac
+    local set="${2:-$PINS}"
+    [ "$set" != " " ] || return 1
+    case "$set" in *" $1 "*) return 0 ;; esac
     local id
     for id in $(resume_ids "$W_PPID"); do
-        case "$PINS" in *" $id "*) return 0 ;; esac
+        case "$set" in *" $id "*) return 0 ;; esac
     done
     return 1
 }
@@ -381,13 +386,13 @@ write_record() {
 
 # row_fields ROW: sets W_* from one WFMT row.
 row_fields() {
-    IFS="$US" read -r W_ID W_STATE W_PINNED W_HOME W_BACK W_PANES W_PANE W_PPID W_MODE W_SINCE W_SEEN W_THREAD W_TSTART W_TEND W_PATH W_TITLE <<<"$1"
+    IFS="$US" read -r W_ID W_STATE W_PINNED W_KEPT W_HOME W_BACK W_PANES W_PANE W_PPID W_MODE W_SINCE W_SEEN W_THREAD W_TSTART W_TEND W_PATH W_TITLE <<<"$1"
     W_TITLE=$(one_line "$W_TITLE")
 }
 
 # raw_desk: the row (row_fields) passes the tmux half of the desk test.
 raw_desk() {
-    [ -n "$W_STATE" ] && [ -z "$W_HOME" ] && [ -z "$W_PINNED" ] && in_desk "$W_PATH"
+    [ -n "$W_STATE" ] && [ -z "$W_HOME" ] && [ -z "$W_PINNED" ] && [ -z "$W_KEPT" ] && in_desk "$W_PATH"
 }
 
 # rec_lookup: R_FIRST / R_VIEWED / R_TOUCHED for the row in W_* from PREV
@@ -505,6 +510,7 @@ judge() {
     if [ "$PINS_BAD" = 1 ]; then J_WHY="pins unreadable"; return; fi
     if [ -z "$sid" ]; then J_WHY="not resumable"; return; fi
     if pinned_tab "$sid"; then J_WHY="pinned"; return; fi
+    if pinned_tab "$sid" "$KEPTS"; then J_WHY="kept"; return; fi
     if ! is_num "$W_PANES" || [ "$W_PANES" != 1 ]; then J_WHY="split tab"; return; fi
     if [ "$W_MODE" != 0 ]; then J_WHY="copy mode"; return; fi
     if [ "$VIEW_OK" != 1 ]; then J_WHY="clients unreadable"; return; fi

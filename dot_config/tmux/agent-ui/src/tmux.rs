@@ -274,9 +274,12 @@ impl Tmux {
 /// (contract section 2.1), so a refresh stays ONE tmux call: `start_time`
 /// (`#{start_time}`, the server's start: paused.json's trust rule),
 /// `turn_end`, `turn_result`, `turn_origin`, `bg_owner`, `kids_hold`,
-/// `kid_since`, `seen_at` (`@agent_*` of the same names).
+/// `kid_since`, `seen_at` (`@agent_*` of the same names). Last of all
+/// `kept` (`@agent_kept`: a KEPT tab, the epoch it was kept or last
+/// confirmed; the sidebar's KEPT section, [`crate::pins`] and kept.sh) and
+/// `kept_asked` (`@agent_kept_asked`, the keep it last asked about).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 67] = [
+pub const FIELDS: [&str; 69] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -285,6 +288,7 @@ pub const FIELDS: [&str; 67] = [
     "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "ask_from", "pause_voided",
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
+    "kept", "kept_asked",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -306,7 +310,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 67] = [
+pub const FORMATS: [&str; 69] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -321,6 +325,7 @@ pub const FORMATS: [&str; 67] = [
     "#{@snooze_back}", "#{@agent_progress}", "#{@agent_turn_start}",
     "#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}", "#{@agent_bg_owner}",
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
+    "#{@agent_kept}", "#{@agent_kept_asked}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -472,7 +477,7 @@ pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
 /// instead of status-right, read in the same one call (no script runs).
-pub const STATUS_FORMATS: [&str; 41] = [
+pub const STATUS_FORMATS: [&str; 42] = [
     "#{client_key_table}", "#{@sidebar_open}", "#{@sidebar_pids}", "#{@resurrect_stale}",
     "#{@codex_session_text}", "#{@codex_session_color}", "#{@codex_weekly_text}", "#{@codex_weekly_color}",
     "#{@codex_scoped_icon}", "#{@codex_scoped_text}", "#{@codex_scoped_color}", "#{@codex_account_label}",
@@ -520,6 +525,9 @@ pub const STATUS_FORMATS: [&str; 41] = [
     // The sidebar's body, a GLOBAL: `inbox` (by state) or the by-space view
     // (anything else; [`crate::bands::View::of`]).
     "#{@sidebar_view}",
+    // Days a KEPT tab waits before it asks "still need this?" (a GLOBAL;
+    // "" = the default, 3; `0` = never; [`crate::view::kept_ask_after`]).
+    "#{@kept_ask_days}",
 ];
 
 /// One usage window's numeric options (`@codex_<w>_used`, `_expected`,
@@ -603,6 +611,8 @@ pub struct Status {
     /// `@sidebar_view`, raw ("" = unset: the by-space view;
     /// [`crate::bands::View::of`]).
     pub sidebar_view: String,
+    /// `@kept_ask_days`, raw ("" = unset: the default).
+    pub kept_ask_days: String,
 }
 
 impl Status {
@@ -645,6 +655,7 @@ impl Status {
             wide: f(38).contains('1'),
             sidebar_cols_full: f(39),
             sidebar_view: f(40),
+            kept_ask_days: f(41),
         }
     }
 
@@ -771,6 +782,12 @@ pub struct Window {
     /// Raw `@pin_key` ("" = none): a pinned agent's ⌥W digit as stored. Only a
     /// stamp: the number shown is [`crate::pins::pin_keys`]'.
     pub pin_key: String,
+    /// `@agent_kept`: None when unset; else when it was kept or last
+    /// confirmed (epoch seconds; 0 for a value that is not all digits).
+    pub kept: Option<i64>,
+    /// `@agent_kept_asked`: the `@agent_kept` value kept.sh's tick last
+    /// asked about (digits; None otherwise).
+    pub kept_asked: Option<i64>,
     /// `@pending_space`: the space number a pending space's claude holds
     /// (digits, no leading zero; None when unset or junk). Only counts in
     /// the [`PENDING`] session ([`Window::is_pending`]).
@@ -955,6 +972,8 @@ impl Window {
             pinned: Some(p[34].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
             session_id: p[35].trim().into(),
             pin_key: p[36].trim().into(),
+            kept: Some(p[67].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
+            kept_asked: num(p[68].trim()),
             pending_space: parse_slot(p[37].trim()),
             pending_request: p[38].into(),
             pending_color: p[39].trim().into(),
@@ -1400,11 +1419,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 67);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 68] {
+        assert_eq!(FIELDS.len(), 69);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 70] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 67].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 69].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1480,6 +1499,22 @@ pub(crate) mod tests {
         assert_eq!(c.status.fold_hours, "6");
     }
 
+    /// `@agent_kept` rides last in the window row (guarded): unset is None,
+    /// digits the keep time, anything else still kept (0); `@kept_ask_days`
+    /// rides last in the client row.
+    #[test]
+    fn kept_fields() {
+        assert_eq!((FORMATS[FIELDS.len() - 2], FORMATS[FIELDS.len() - 1]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
+        assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
+        let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
+        assert_eq!((w(""), w("1792418628"), w(" 12 "), w("yes")), (None, Some(1_792_418_628), Some(12), Some(0)));
+        assert_eq!(STATUS_FORMATS[41], "#{@kept_ask_days}");
+        let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
+        f.extend((0..STATUS_FORMATS.len()).map(|i| if i == 41 { "5".into() } else { String::new() }));
+        assert_eq!(Client::parse(&f.join("\x1f")).unwrap().status.kept_ask_days, "5");
+    }
+
     /// `@sidebar_view` rides the status tail's last field (40), guarded like
     /// any user option; an older, shorter row reads as unset.
     #[test]
@@ -1500,10 +1535,10 @@ pub(crate) mod tests {
     #[test]
     fn mode_fields() {
         assert_eq!((STATUS_FORMATS[37], STATUS_FORMATS[38]), ("#{@sidebar_mode_pin}", WIDE_FORMAT));
-        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 41));
+        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 42));
         assert_eq!(guarded(WIDE_FORMAT), WIDE_FORMAT);
-        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}", guarded("#{@sidebar_mode_pin}"),
-            guarded("#{@sidebar_cols_full}"), guarded("#{@sidebar_view}"))));
+        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}\x1f{}", guarded("#{@sidebar_mode_pin}"),
+            guarded("#{@sidebar_cols_full}"), guarded("#{@sidebar_view}"), guarded("#{@kept_ask_days}"))));
         let parse = |pin: &str, wide: &str| {
             let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
             f.extend((0..STATUS_FORMATS.len()).map(|i| match i {
@@ -1549,7 +1584,7 @@ pub(crate) mod tests {
     /// plain, the rest guarded), last.
     fn progress_tail() -> String {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
-            "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}"]
+            "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_kept}", "#{@agent_kept_asked}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

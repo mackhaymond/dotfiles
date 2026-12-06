@@ -232,6 +232,12 @@ impl Effects for Live {
         crate::sidebar::notice::post(&crate::sidebar::notice::names()[0]);
         Ok(crate::pins::said(&t))
     }
+    fn keep(&mut self, win: &str) -> Result<String, String> {
+        let r = self.actions.keep(win);
+        // Every sidebar redraws at once (kept.sh posts the notice too).
+        crate::sidebar::notice::post(&crate::sidebar::notice::names()[0]);
+        r
+    }
     fn answer(&mut self, win: &str, allow: bool, prompt: &str) -> Result<String, String> {
         let v = if allow { crate::answer::Verdict::Allow } else { crate::answer::Verdict::Deny };
         crate::answer::answer(&self.actions, &self.snap, win, v, Some(prompt))

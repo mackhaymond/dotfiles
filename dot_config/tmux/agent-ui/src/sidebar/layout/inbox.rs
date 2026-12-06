@@ -15,6 +15,9 @@
 //!  PINNED                  ⌥W 1   ● 1    as today, its cards naming their space
 //!     q  class planning
 //!     [C] > the plan       main · 1.9d
+//!  KEPT                             1    PINNED's twin, right under it: no
+//!     r  tax forms                       digit, `kept 2d` in the age slot
+//!        > file the 1099  main · kept 2d
 //!
 //!  DESK              ⌥W / new  2         desk tabs ([`desk`]): not work out,
 //!  ▎  g  scooter under $800  ⠋  40%     so outside WORKING and OPEN and
@@ -427,7 +430,8 @@ impl<'a> Body<'a> {
         }
         let shown = (budget - 1).min(block.len());
         let mut rows = block[..shown].to_vec();
-        let rest: Vec<&Agent> = view.pinned.iter().skip(shown.saturating_sub(1)).chain(others()).collect();
+        // (The top block's agents no shown row stands for: PINNED's and KEPT's.)
+        let rest: Vec<&Agent> = super::top_rest(view, &rows).into_iter().chain(others()).collect();
         if !rest.is_empty() {
             rows.push(Row { pinned: true, ..more_line(w, &rest, "more") });
         }

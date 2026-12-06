@@ -378,7 +378,8 @@ fn interactive_menu_in_a_pane() {
     s.keys(&p, &["n"]);
     s.wait_screen(&p, "⌥W  last");
     s.keys(&p, &["Space"]);
-    s.wait_screen(&p, "esc  cancel");
+    // (The strip is up: at 120 columns its `esc cancel` gave way to `k keep`.)
+    s.wait_screen(&p, "k  keep");
     s.keys(&p, &["s"]);
     s.wait_screen(&p, "y/n");
     s.keys(&p, &["y"]);

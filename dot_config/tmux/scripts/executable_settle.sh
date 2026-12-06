@@ -41,6 +41,7 @@
 #                        resumes it", "rate-limited: ...", "just started"
 #   agent-status unavailable   the binary is missing or failed: never a guess
 #   pinned               @agent_pinned (prefix t unpins)
+#   kept                 @agent_kept, a KEPT tab (kept.sh; prefix T lets it go)
 #   split tab            more than one pane: a close takes one pane, so it
 #                        would not settle the tab (close it the usual way)
 # Both verdicts come from ONE `agent-status batch` (contract §3, §4).
@@ -194,9 +195,9 @@ do_settle() {
         client_where || exit 0
         win="$cur_win"
     fi
-    local info wid hidden home pinned panes pane label
-    info=$(t display-message -p -t "$win" "#{window_id}${US}#{@space_hidden}${US}#{@space_home}${US}#{@agent_pinned}${US}#{window_panes}${US}#{pane_id}${US}#{@notify_sh}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
-    IFS="$US" read -r wid hidden home pinned panes pane notify_words label <<<"$info"
+    local info wid hidden home pinned kept panes pane label
+    info=$(t display-message -p -t "$win" "#{window_id}${US}#{@space_hidden}${US}#{@space_home}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{window_panes}${US}#{pane_id}${US}#{@notify_sh}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
+    IFS="$US" read -r wid hidden home pinned kept panes pane notify_words label <<<"$info"
     # display-message against a dead target can succeed with an empty expansion.
     if [ -z "$wid" ] || [ "$wid" != "$win" ]; then
         say warn "settle: that tab is gone"; exit 0
@@ -208,6 +209,7 @@ do_settle() {
         why=$(status_why "$wid")
         if [ -z "$why" ]; then
             if [ -n "$pinned" ]; then why="pinned"
+            elif [ -n "$kept" ]; then why="kept"
             elif [[ "$panes" =~ ^[0-9]+$ ]] && [ "$panes" -gt 1 ]; then why="split tab · close it the usual way"
             fi
         fi

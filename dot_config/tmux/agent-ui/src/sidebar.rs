@@ -485,8 +485,11 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
 /// A press on one that only just moved under the pointer does nothing
 /// ([`App::moved_here`]). (Tracked here, not with [`guarded`]'s chips: a
 /// row under the message keeps its times, [`Landed`].)
+/// An asking KEPT card's question ([`Target::Kept`]) is a card too: it
+/// moves with its row like any, and a right / middle press parks / pins it.
 fn navigates(t: &Target) -> bool {
-    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::View | Target::Scope)
+    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::View
+        | Target::Scope | Target::Kept(_))
 }
 
 /// What a press at cell (x, y) of `f` would go to or act on: the cell's own
@@ -504,6 +507,22 @@ fn nav_in(row: &layout::Row, x: u16) -> Option<&Target> {
         t if navigates(t) => Some(t),
         Target::Diff(_) | Target::Answer { .. } => row.targets.iter().map(|(_, _, t)| t).find(|t| matches!(t, Target::Go { .. })),
         Target::Kids(win) => row.targets.iter().map(|(_, _, t)| t).find(|t| matches!(t, Target::Go { win: w, .. } if w == win)),
+        _ => None,
+    }
+}
+
+/// The CARD a press resolves to ([`App::card_at`]): an agent row or card
+/// ([`Target::Go`]), or an asking KEPT card's question ([`Target::Kept`]),
+/// which is that window's card: a Go on it, in the session it is listed
+/// under (a shown one, else its first). Anything else is no card.
+fn card_of(snap: &crate::tmux::Snapshot, t: Target) -> Option<Target> {
+    match t {
+        Target::Go { .. } => Some(t),
+        Target::Kept(win) => {
+            let shown = |w: &&crate::tmux::Window| w.session != crate::tmux::HOLD && !w.space_hidden;
+            let session = snap.rows(&win).find(shown).or_else(|| snap.rows(&win).next())?.session.clone();
+            Some(Target::Go { win, session })
+        }
         _ => None,
     }
 }
@@ -1332,7 +1351,7 @@ impl App {
     /// pins the card; on a family chip or a strip's `↳`, the PARENT
     /// ([`nav_at`]). Never a shell row or a space (its other answers).
     fn card_at(&self, x: u16, y: u16) -> Option<Target> {
-        nav_at(&self.shown, x, y).filter(|t| matches!(t, Target::Go { .. }))
+        card_of(&self.core.snapshot, nav_at(&self.shown, x, y)?)
     }
 
     /// Strip.handle, events in order. Any press (modifiers too, not the
@@ -1378,8 +1397,12 @@ impl App {
                 // A plain middle press (SGR button 1): pin or unpin, on an
                 // agent row or card only.
                 1 | 2 => {
+                    // (The moved guard on what the cell resolves to, an
+                    // asking kept card's question included; then its card.)
+                    // (Only a press that would act on a card: a header's
+                    // or a shell's does nothing, moved or not.)
                     let card = self.card_at(x, y);
-                    let card = if moved(&card) {
+                    let card = if card.is_some() && moved(&nav_at(&self.shown, x, y)) {
                         unsettled = true;
                         None
                     } else {
@@ -1574,6 +1597,12 @@ impl App {
             Target::Session(s) => self.actions.goto_session(snap, &client, &s).map(|_| true),
             // A popup: the client stays where it is.
             Target::Pending(win) => self.actions.open_pending(snap, &client, &win).map(|_| false),
+            // An asking KEPT card: kept.sh's "Still need …?" menu on this
+            // client (it stays where it is).
+            Target::Kept(win) => {
+                self.actions.kept_menu(&client, &win);
+                Ok(false)
+            }
             Target::Next => self.actions.next(&client).map(|_| true),
             Target::Back => self.actions.back(&client).map(|_| true),
             // The menu is this binary's (the Python popup it fell back to is
@@ -2626,6 +2655,34 @@ mod tests {
         assert_eq!(a.kids_open, ["@1"]);
         a.handle(b"\x1b[<0;5;1M");
         assert!(a.kids_open.is_empty());
+    }
+
+    /// An asking KEPT card's question ([`Target::Kept`]) is that window's
+    /// card: a right press parks it, a middle press pins it (resolved to a
+    /// Go on it, in its listed session), and a row that just moved under the
+    /// pointer is refused like any card.
+    #[test]
+    fn an_asking_kept_card_parks_and_pins_like_any() {
+        let mut a = app();
+        a.core.snapshot = crate::tmux::Snapshot::parse(&crate::tmux::tests::row("work", 3, "@7", &[("state", "idle"), ("kept", "5")]));
+        let kept = crate::sidebar::layout::Row { targets: vec![(0, 34, Target::Kept("@7".into()))], ..Default::default() };
+        let other = crate::sidebar::layout::Row { targets: vec![(0, 34, Target::Go { win: "@1".into(), session: "main".into() })], ..Default::default() };
+        assert!(navigates(&Target::Kept("@7".into())));
+        // Just moved under the pointer: refused.
+        a.show(Frame { width: 34, height: 1, rows: vec![other], ..Frame::default() }, Instant::now() - Duration::from_secs(2));
+        a.show(Frame { width: 34, height: 1, rows: vec![kept.clone()], ..Frame::default() }, Instant::now() - Duration::from_millis(30));
+        a.handle(b"\x1b[<2;5;1M");
+        assert_eq!((a.last_park.clone(), a.msg.as_ref().map(|m| m.0.clone())), (None, Some("that card just moved · click again".into())));
+        // Settled (a fresh sidebar, the row on screen 2 s): the window's card.
+        let snap = a.core.snapshot.clone();
+        let mut a = app();
+        a.core.snapshot = snap;
+        a.show(Frame { width: 34, height: 1, rows: vec![kept], ..Frame::default() }, Instant::now() - Duration::from_secs(2));
+        assert_eq!(a.card_at(5, 0), Some(Target::Go { win: "@7".into(), session: "work".into() }));
+        a.handle(b"\x1b[<2;5;1M");
+        assert_eq!(a.last_park, Some(("@7".into(), "work".into())));
+        // A gone window is no card.
+        assert_eq!(card_of(&crate::tmux::Snapshot::default(), Target::Kept("@9".into())), None);
     }
 
     /// `PARKED N` runs exactly prefix h's line (tmux.conf.tmpl, read when

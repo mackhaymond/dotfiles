@@ -310,6 +310,11 @@ pub struct Agent {
     /// A pinned agent's ⌥W digit (1-9, [`crate::pins::pin_keys`]): set by the UIs
     /// from the snapshot, None from [`Agent::from_window`] alone.
     pub pin_key: Option<u8>,
+    /// `@agent_kept` (when it was kept or last confirmed, epoch seconds): the
+    /// sidebar lists a KEPT agent ([`Agent::is_kept`]) in its KEPT section,
+    /// right under PINNED ([`ViewModel::pins_split`]). A pin wins: a window
+    /// with both is a pin.
+    pub kept: Option<i64>,
     /// A PENDING SPACE's claude ([`Window::is_pending`]) in a view with
     /// `@spaces` on: the space it is building. None otherwise (spaces off:
     /// the classic view, unchanged).
@@ -443,6 +448,21 @@ pub enum Stale {
 /// `@agent_stale_after` unset: 3 hours.
 pub const STALE_AFTER_DEFAULT: i64 = 3 * 3600;
 
+/// How long a KEPT tab waits before it asks "still need this?" when
+/// `@kept_ask_days` is unset: 3 days (kept.sh's default too).
+pub const KEPT_ASK_DEFAULT: i64 = 3 * 86_400;
+
+/// `@kept_ask_days` (raw, whole days) → seconds: digits as given (`0`: it
+/// never asks); unset or anything that is not all digits, the default
+/// ([`KEPT_ASK_DEFAULT`]). kept.sh reads the option the same way.
+pub fn kept_ask_after(raw: &str) -> i64 {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return KEPT_ASK_DEFAULT;
+    }
+    s.parse::<i64>().map_or(KEPT_ASK_DEFAULT, |d| d * 86_400)
+}
+
 /// `@agent_stale_after` (raw) → the sweep's threshold in seconds: digits
 /// as given (`0` turns the sweep off); unset, or anything that is not all
 /// digits, the default ([`STALE_AFTER_DEFAULT`]).
@@ -539,6 +559,7 @@ impl Agent {
             shell: shell_label(w),
             pinned: w.pinned,
             pin_key: None,
+            kept: w.kept,
             pending: None,
             limit,
             thread_at: w.thread_at,
@@ -638,6 +659,24 @@ impl Agent {
         self.pinned.is_some() && !self.state.is_empty() && !self.home && self.child_of.is_none()
     }
 
+    /// Listed in KEPT (kept.sh, docs/agent-roster.md "Kept tabs"): kept
+    /// (`@agent_kept`), not pinned (a pin wins), and otherwise as a pin: an
+    /// agent, never a home, never a child.
+    pub fn is_kept(&self) -> bool {
+        self.kept.is_some() && self.pinned.is_none() && !self.state.is_empty() && !self.home && self.child_of.is_none()
+    }
+
+    /// In the top block, PINNED or KEPT: moved out of its space's group.
+    pub fn is_top(&self) -> bool {
+        self.is_pinned() || self.is_kept()
+    }
+
+    /// A kept agent ASKING "still need this?" at `now`: kept `after` seconds
+    /// or more ([`kept_ask_after`]; 0 never asks). By age alone: no status.
+    pub fn kept_asking(&self, now: f64, after: i64) -> bool {
+        after > 0 && self.is_kept() && self.kept.is_some_and(|k| now - k as f64 >= after as f64)
+    }
+
     /// A DESK TAB: an agent (a state) in space [`DESK_SPACE`] whose pane
     /// folder is `~/desk` or under it ([`in_desk`], [`desk_root`]: the
     /// test desk-new.sh, agent-birth.conf and agent-tab-indicator.sh's
@@ -654,7 +693,7 @@ impl Agent {
             && self.child_of.is_none()
             && self.pending.is_none()
             && self.session == DESK_SPACE
-            && !self.is_pinned()
+            && !self.is_top()
             && desk_root().is_some_and(|r| in_desk(&self.path, r))
     }
 
@@ -683,7 +722,7 @@ impl Agent {
         let i = self.insight.as_ref().filter(|i| i.diff_known)?;
         match i.diff {
             Some(_) => Some(Stale::Unsaved),
-            None if self.is_pinned() => None,
+            None if self.is_top() => None,
             None => Some(Stale::Close),
         }
     }
@@ -710,7 +749,7 @@ impl Agent {
                 ("color", c)])),
             ("attention", self.attention), ("in_flight", self.in_flight), ("run_detail", self.run_detail),
             ("is_current", self.is_current), ("active", self.active), ("panes", self.panes),
-            ("path", &self.path), ("slot", self.slot), ("loud", self.loud), ("why", &self.why), ("pinned", self.pinned),
+            ("path", &self.path), ("slot", self.slot), ("loud", self.loud), ("why", &self.why), ("pinned", self.pinned), ("kept", self.kept),
             ("limit", self.limit.as_ref().map(|l| obj![
                 ("resets_at", l.resets_at), ("type", &l.kind), ("since", l.since), ("lifted", l.lifted)])),
             ("child_of", self.child_of.clone()),
@@ -1258,9 +1297,16 @@ pub struct ViewModel {
     /// [`crate::bands::View::of`]: the Inbox for `inbox`, else the by-space
     /// view. The Inbox ignores the scope (every space, always).
     pub view: crate::bands::View,
-    /// The PINNED agents once [`pins_split`](Self::pins_split) moved them
-    /// out of their spaces (in pin order); empty in a view built as is.
+    /// THE TOP BLOCK once [`pins_split`](Self::pins_split) moved it out of
+    /// the spaces: the PINNED agents (in pin order), then the KEPT ones
+    /// ([`Agent::is_kept`], first kept first); empty in a view built as is.
+    /// Every rule that keeps a pin out of its group, the folds and the
+    /// lifecycle bands treats a kept agent the same; only the drawing tells
+    /// them apart (two sections, PINNED and KEPT).
     pub pinned: Vec<Agent>,
+    /// `@kept_ask_days` in seconds ([`kept_ask_after`]): when a kept agent
+    /// asks "still need this?" ([`Agent::kept_asking`]).
+    pub kept_ask: i64,
     /// The DESK TABS ([`Agent::is_desk`]) once [`desk_split`](Self::desk_split)
     /// moved them out of their space (window order); empty in a view built
     /// as is.
@@ -1371,7 +1417,7 @@ fn card_row<'a>(windows: &'a [Window], id: &str, scope: Option<&str>) -> Option<
             && !r.home
             && !model::HIDDEN.contains(&r.session.as_str())
             && r.session != HOLD
-            && scope.is_none_or(|s| r.session == s || r.pinned.is_some())
+            && scope.is_none_or(|s| r.session == s || r.pinned.is_some() || r.kept.is_some())
     })
 }
 
@@ -1666,6 +1712,7 @@ impl ViewModel {
             shells: spaces_on,
             view: cl.or(snap.clients.first()).map_or_else(crate::bands::View::default, |c| crate::bands::View::of(&c.status.sidebar_view)),
             pinned: Vec::new(),
+            kept_ask: kept_ask_after(cl.or(snap.clients.first()).map_or("", |c| c.status.kept_ask_days.as_str())),
             desk: Vec::new(),
             kids,
         }
@@ -1677,30 +1724,48 @@ impl ViewModel {
     /// linked into two spaces is listed once: its copy in the client's
     /// session, else its first in THE space order.
     pub fn pinned_agents(&self) -> Vec<&Agent> {
+        self.top_of(Agent::is_pinned, |a| a.pinned)
+    }
+
+    /// The KEPT agents ([`Agent::is_kept`]) in KEEP order: first kept (or
+    /// last confirmed) first (`@agent_kept`, then the window id's number),
+    /// each window once as [`pinned_agents`](Self::pinned_agents) lists it.
+    pub fn kept_agents(&self) -> Vec<&Agent> {
+        self.top_of(Agent::is_kept, |a| a.kept)
+    }
+
+    /// The agents `pick` takes, each window once (its copy in the client's
+    /// session, else its first in THE space order), ordered by `at` then
+    /// the window id's number.
+    fn top_of(&self, pick: fn(&Agent) -> bool, at: fn(&Agent) -> Option<i64>) -> Vec<&Agent> {
         let mut seen = std::collections::HashSet::new();
         let cur = self.cur_session.as_deref();
         let spaces = self.ordered_spaces();
         let mine = spaces.iter().filter(|s| Some(s.name.as_str()) == cur);
         let rest = spaces.iter().filter(|s| Some(s.name.as_str()) != cur);
-        let mut v: Vec<&Agent> = mine
-            .chain(rest)
-            .flat_map(|s| s.agents.iter())
-            .filter(|a| a.is_pinned() && seen.insert(a.window_id.as_str()))
-            .collect();
-        v.sort_by_key(|a| (a.pinned.unwrap_or(0), id_num(&a.window_id)));
+        let mut v: Vec<&Agent> =
+            mine.chain(rest).flat_map(|s| s.agents.iter()).filter(|a| pick(a) && seen.insert(a.window_id.as_str())).collect();
+        v.sort_by_key(|a| (at(a).unwrap_or(0), id_num(&a.window_id)));
         v
     }
 
-    /// The view the sidebar lays out: every pinned agent MOVED out of its
-    /// space (each copy of a linked window) into [`pinned`](Self::pinned),
-    /// in pin order. The spaces keep their counts (still the whole space's)
-    /// and their shells.
+    /// The KEPT agents of the top block (a split view's [`pinned`](Self::pinned)
+    /// past its pins).
+    pub fn kept(&self) -> impl Iterator<Item = &Agent> {
+        self.pinned.iter().filter(|a| a.is_kept())
+    }
+
+    /// The view the sidebar lays out: every pinned agent, then every kept
+    /// one, MOVED out of its space (each copy of a linked window) into
+    /// [`pinned`](Self::pinned), the pins in pin order, the kept in keep
+    /// order. The spaces keep their counts (still the whole space's) and
+    /// their shells.
     pub fn pins_split(&self) -> ViewModel {
-        let pinned: Vec<Agent> = self.pinned_agents().into_iter().cloned().collect();
+        let pinned: Vec<Agent> = self.pinned_agents().into_iter().chain(self.kept_agents()).cloned().collect();
         let mut v = self.clone();
         let ids: std::collections::HashSet<&str> = pinned.iter().map(|a| a.window_id.as_str()).collect();
         for sp in &mut v.spaces {
-            sp.agents.retain(|a| !(a.is_pinned() && ids.contains(a.window_id.as_str())));
+            sp.agents.retain(|a| !(a.is_top() && ids.contains(a.window_id.as_str())));
         }
         v.pinned = pinned;
         v
@@ -1779,7 +1844,7 @@ impl ViewModel {
         let drawn = |root: &str| {
             scope.is_none_or(|s| {
                 // (A desk tab is drawn in every scope, as a pin is.)
-                self.agents().chain(&self.pinned).any(|a| a.window_id == root && (a.session == s || a.is_pinned() || a.is_desk()))
+                self.agents().chain(&self.pinned).any(|a| a.window_id == root && (a.session == s || a.is_top() || a.is_desk()))
             })
         };
         let mut kids: HashMap<String, Vec<Agent>> = HashMap::new();

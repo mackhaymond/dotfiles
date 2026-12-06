@@ -871,6 +871,11 @@ pub enum Target {
     /// window's children under its card. View state of THIS sidebar only
     /// ([`Opts::kids_open`]), never a tmux option; folded by default.
     Kids(String),
+    /// A KEPT card that ASKS "still need this?" ([`kept_block`]): kept.sh's
+    /// menu for that window on this sidebar's client (`kept.sh menu <win>
+    /// --client <client>`: keep 3 more days, let it go, pin permanently).
+    /// A kept card that does not ask is a [`Target::Go`] like any card.
+    Kept(String),
 }
 
 /// One screen line.
@@ -1129,6 +1134,24 @@ struct Cx<'a> {
     open: &'a [String],
     /// How an OPEN family is drawn at this rung of the ladder ([`KidForm`]).
     kids: KidForm,
+    /// The card drawn is a KEPT row ([`kept_block`]): its age slot says how
+    /// long it has been kept, and an asking one its question.
+    kept: KeptForm,
+}
+
+/// What a card's KEPT form is ([`Cx::kept`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptForm {
+    /// Any card but a KEPT row.
+    No,
+    /// A KEPT row: `kept 2d` in its age slot.
+    Kept,
+    /// A KEPT row that ASKS ([`crate::view::Agent::kept_asking`]): the
+    /// highlighted form, peach as a card back from a snooze ([`back_bg`]),
+    /// its second line ` ? still need this?` (a one-line card: `still
+    /// need?` beside its title), a click its question's menu
+    /// ([`Target::Kept`]).
+    Asking,
 }
 
 /// How an open family ([`Target::Kids`]) is drawn under its parent's card:
@@ -3126,9 +3149,11 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     let edged = mine && cx.seconds();
     let busy = word.as_ref().filter(|x| !x.idle()).map(|x| x.hue);
     let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);
-    let bg = agent_bg(a, k, mine, a.cat == Some(Cat::Done) && busy == Some(cat_hue(Cat::Done)), back);
+    let bg = agent_bg(a, k, mine, a.cat == Some(Cat::Done) && busy == Some(cat_hue(Cat::Done)), back || cx.kept == KeptForm::Asking);
     let rail = if a.selected {
         seg(" ", "text")
+    } else if cx.kept == KeptForm::Asking {
+        seg(RAIL, BACK_HUE)
     } else if let Some(h) = busy {
         seg(RAIL, h)
     } else if mine {
@@ -3137,7 +3162,21 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
         seg(" ", "text")
     };
     // (Back from a snooze, the age is since it woke: [`back_age`].)
-    let age = Some(if back { back_age(a, cx) } else { age_of(a, cx) }).filter(|g| cx.ages() && !g.is_empty() && word.is_some());
+    // (A KEPT row: how long it has been kept, `kept 2d`.)
+    let kept_age = || a.kept.map(|k| format!("kept {}", crate::text::ago(Some(k), cx.now))).unwrap_or_default();
+    let age = Some(if cx.kept != KeptForm::No {
+        kept_age()
+    } else if back {
+        back_age(a, cx)
+    } else {
+        age_of(a, cx)
+    })
+    .filter(|g| cx.ages() && !g.is_empty() && word.is_some());
+    let asking = cx.kept == KeptForm::Asking;
+    // (Its own ask or failure, agent-status's verdict as the view has it,
+    // keeps its words: "still need this?" yields to it; the peach rail stays.)
+    let question = asking && !matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed));
+    let side = if question && side.is_none() { Some(vec![bold(KEPT_ASK_SHORT, BACK_HUE)]) } else { side };
     // Dim text on a tile needs the surface's dim; the own card's lift
     // needs `sub` (overlay2 is about 3:1 there).
     let dimc = if mine { MINE_DIM } else { dim(true) };
@@ -3371,6 +3410,8 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     let indent = if cx.b.on { lead - 1 } else { 3 };
     let faint = if mine { "overlay2" } else { PLACEHOLDER };
     let text: Vec<Seg> = match m {
+        // A KEPT row that asks: its question, in the snooze's peach.
+        _ if question => vec![seg("? ", BACK_HUE), bold(KEPT_ASK, BACK_HUE)],
         Says::Now(t) => vec![seg("› ", "blue"), seg(t, dimc)],
         Says::Prompt(p) => vec![seg(PROMPT_MARK, faint), seg(p, dimc)],
         Says::Said(m) => {
@@ -4212,7 +4253,7 @@ fn quiet_row(w: usize, quiet: &[&Space]) -> Row {
 fn agents_one_line(view: &ViewModel, cx: Cx) -> usize {
     // (DESK folded, as every step past its own keeps it: [`desk`].)
     let dcards = crate::bands::desk_cards(view);
-    let pins = if view.pinned.is_empty() { 0 } else { 1 + view.pinned.len() } + desk::block(view, cx, &dcards, desk::least(&desk::rank(&dcards, cx))).len();
+    let pins = top_one_line(view) + desk::block(view, cx, &dcards, desk::least(&desk::rank(&dcards, cx))).len();
     let (groups, quiet) = scope_groups(view, cx);
     let quiet = usize::from(!quiet.is_empty());
     let space = view.scope.session.is_some();
@@ -4317,17 +4358,81 @@ fn pinned_header(pins: &[Agent], w: usize) -> Row {
 /// everywhere. Never folded: a pin says "keep this in view". Empty when
 /// nothing is pinned.
 fn pin_block(view: &ViewModel, cx: Cx, two: &[Key]) -> Vec<Row> {
-    if view.pinned.is_empty() {
-        return Vec::new();
-    }
-    let mut rows = vec![pinned_header(&view.pinned, cx.w)];
-    for (k, a) in view.pinned.iter().enumerate() {
+    let pins: Vec<Agent> = view.pinned.iter().filter(|a| !a.is_kept()).cloned().collect();
+    let mut rows = if pins.is_empty() { Vec::new() } else { vec![pinned_header(&pins, cx.w)] };
+    for (k, a) in pins.iter().enumerate() {
         // (A pending space's claude: its space has no name yet.)
         let tag = if a.pending.is_some() { CREATING } else { &a.session };
         let cards = agent_rows(a, cx, two.contains(&key(a)), k, space_ink(view, a), Some(tag));
         rows.extend(cards.into_iter().map(|r| Row { pinned: true, ..r }));
     }
+    // KEPT, right under it ([`kept_block`]).
+    rows.extend(kept_block(view, cx, two));
     rows
+}
+
+/// A KEPT row's question on its second line ([`KeptForm::Asking`]).
+pub const KEPT_ASK: &str = "still need this?";
+/// The question beside the title of a one-line asking row.
+pub const KEPT_ASK_SHORT: &str = "still need?";
+
+/// KEPT's header: ` KEPT` like PINNED, and on the right how many (dim; in
+/// peach and bold, `? N` before it, while any asks).
+fn kept_header(kept: &[&Agent], asking: usize, w: usize) -> Row {
+    let mut right = Vec::new();
+    if asking > 0 && dwidth(" KEPT") + 8 <= w {
+        right.extend([bold(format!("? {asking}"), BACK_HUE), seg("  ", LABEL)]);
+    }
+    right.push(seg(kept.len().to_string(), LABEL));
+    Row { pinned: true, ..section_header(w, "KEPT", right) }
+}
+
+/// A row's go-to clicks ON window `win` made `t` (an asking KEPT card: its
+/// question's menu). Its children's rows and pills keep their own clicks.
+fn retarget(mut row: Row, win: &str, t: &Target) -> Row {
+    for (_, _, x) in row.targets.iter_mut().filter(|(_, _, x)| matches!(x, Target::Go { win: w, .. } if w == win)) {
+        *x = t.clone();
+    }
+    row
+}
+
+/// The KEPT block, right under PINNED ([`pin_block`] draws both): its
+/// header, then each kept agent (the rest of [`ViewModel::pinned`], keep
+/// order) as a pinned card is drawn (no ⌥W digit: a kept tab has none),
+/// its age slot `kept 2d`; an ASKING one ([`crate::view::Agent::kept_asking`])
+/// in the highlighted form ([`KeptForm::Asking`]), a click its menu. Empty
+/// when nothing is kept.
+fn kept_block(view: &ViewModel, cx: Cx, two: &[Key]) -> Vec<Row> {
+    let kept: Vec<&Agent> = view.kept().collect();
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let asks = |a: &Agent| a.kept_asking(cx.now, view.kept_ask);
+    let mut rows = vec![kept_header(&kept, kept.iter().filter(|a| asks(a)).count(), cx.w)];
+    for (k, a) in kept.into_iter().enumerate() {
+        let tag = if a.pending.is_some() { CREATING } else { &a.session };
+        let form = if asks(a) { KeptForm::Asking } else { KeptForm::Kept };
+        let cards = agent_rows(a, Cx { kept: form, ..cx }, two.contains(&key(a)), k, space_ink(view, a), Some(tag));
+        let ask = Target::Kept(a.window_id.clone());
+        rows.extend(cards.into_iter().map(|r| {
+            let r = if form == KeptForm::Asking { retarget(r, &a.window_id, &ask) } else { r };
+            Row { pinned: true, ..r }
+        }));
+    }
+    rows
+}
+
+/// The rows of the top block on one line each (PINNED, then KEPT): a
+/// header and a row per agent, each section only when it lists any.
+fn top_one_line(view: &ViewModel) -> usize {
+    let kept = view.kept().count();
+    let pins = view.pinned.len() - kept;
+    (if pins > 0 { 1 + pins } else { 0 }) + if kept > 0 { 1 + kept } else { 0 }
+}
+
+/// The top block's agents (PINNED's and KEPT's) none of `rows` stands for.
+fn top_rest<'a>(view: &'a ViewModel, rows: &[Row]) -> Vec<&'a Agent> {
+    view.pinned.iter().filter(|a| !rows.iter().any(|r| r.covers.iter().any(|(s, w)| *s == a.session && *w == a.window_id))).collect()
 }
 
 /// ` AGENTS` and the scope on the right (`this space` / `active` / `all
@@ -4405,10 +4510,12 @@ fn agents_section(view: &ViewModel, cx: Cx, budget: usize, spaced: bool, heads: 
     let none = |gs: &[&Space]| if space { gs.iter().all(|g| bare_group(view, g)) } else { gs.is_empty() };
     let bare = none(&groups);
     let mine_pinned = view.pinned.iter().any(|a| Some(&a.session) == view.scope.session.as_ref());
+    // (Above in KEPT alone, never a pin: say so.)
+    let above = if view.pinned.iter().all(|a| a.is_kept()) { "   all kept above" } else { "   all pinned above" };
     let empty = match (space, pins) {
-        (true, _) if mine_pinned => "   all pinned above",
+        (true, _) if mine_pinned => above,
         (true, _) => "   no agents in this space",
-        (false, true) => "   all pinned above",
+        (false, true) => above,
         (false, false) if !quiet.is_empty() => "   all quiet",
         (false, false) => "   no agents running",
     };
@@ -4629,7 +4736,7 @@ fn pins_cut(view: &ViewModel, cx: Cx, groups: &[&Space], desk: &[&Agent], header
     let block = pin_block(view, cx, &[]);
     let shown = (budget - 1).min(block.len());
     let mut rows: Vec<Row> = block[..shown].to_vec();
-    let rest: Vec<&Agent> = view.pinned.iter().skip(shown.saturating_sub(1)).chain(in_groups()).collect();
+    let rest: Vec<&Agent> = top_rest(view, &rows).into_iter().chain(in_groups()).collect();
     rows.push(if rest.is_empty() { header.clone() } else { Row { pinned: true, ..more_row(w, &rest, 0) } });
     (rows, 5)
 }
@@ -5296,6 +5403,7 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
         stale_after: opts.bar.stale_after.unwrap_or(crate::view::STALE_AFTER_DEFAULT),
         fold_after: opts.bar.fold_after.unwrap_or(crate::view::FOLD_AFTER_DEFAULT),
         open: &opts.kids_open,
+        kept: KeptForm::No,
         // (The agents section opens the families it has room for: [`agents_section`].)
         kids: KidForm::Fold,
     };
@@ -5317,7 +5425,7 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
         view
     };
     let split;
-    let view = if view.pinned.is_empty() && !selecting && view.agents().any(|a| a.is_pinned()) {
+    let view = if view.pinned.is_empty() && !selecting && view.agents().any(|a| a.is_top()) {
         split = view.pins_split();
         &split
     } else {

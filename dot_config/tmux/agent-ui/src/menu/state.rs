@@ -98,6 +98,9 @@ pub trait Effects {
     /// Space p: pin (`pin`) or unpin window `win` ([`crate::pins::toggle`]).
     /// Ok = footer text.
     fn pin(&mut self, win: &str, pin: bool) -> Result<String, String>;
+    /// Space k: keep or unkeep window `win` (kept.sh `toggle --no-ask`).
+    /// Ok = footer text.
+    fn keep(&mut self, win: &str) -> Result<String, String>;
     /// Space y / Space n: allow or deny window `win`'s permission prompt,
     /// the one the row showed (`prompt`, [`crate::answer::prompt_key`];
     /// [`crate::answer::answer`]). Ok = footer text.
@@ -134,6 +137,9 @@ impl Effects for NoEffects {
         "read-only".into()
     }
     fn pin(&mut self, _: &str, _: bool) -> Result<String, String> {
+        Err("read-only".into())
+    }
+    fn keep(&mut self, _: &str) -> Result<String, String> {
         Err("read-only".into())
     }
     fn answer(&mut self, _: &str, _: bool, _: &str) -> Result<String, String> {
@@ -179,6 +185,8 @@ pub enum Act {
     Peek,
     /// Pin or unpin (the sidebar's PINNED section).
     Pin,
+    /// Keep or unkeep (the sidebar's KEPT section, kept.sh).
+    Keep,
     Park,
     Close,
     Restart,
@@ -214,6 +222,12 @@ pub fn strip(t: &Target) -> Vec<(char, Act, &'static str)> {
     }
     if !t.parked() {
         v.push(('p', Act::Pin, if t.pinned { "unpin" } else { "pin" }));
+        // (kept.sh's refusals: a pending claude is in no space yet; a home,
+        // a shell or a delegated child is never kept. A kept one can always
+        // be let go.)
+        if t.kept || (!t.pending && !t.home && t.keepable) {
+            v.push(('k', Act::Keep, if t.kept { "unkeep" } else { "keep" }));
+        }
         if !t.pending && !t.home {
             v.push(('s', Act::Park, "park"));
         }
@@ -498,6 +512,10 @@ impl Menu {
             }
             Act::Pin => {
                 let r = fx.pin(&t.win, !t.pinned);
+                self.say(r.unwrap_or_else(|e| e));
+            }
+            Act::Keep => {
+                let r = fx.keep(&t.win);
                 self.say(r.unwrap_or_else(|e| e));
             }
             Act::Park if t.parked() => self.say("already parked"),
@@ -889,6 +907,10 @@ pub(crate) mod tests {
             self.calls.push(format!("{} {win}", if pin { "pin" } else { "unpin" }));
             Ok(format!("{} {win}", if pin { "pinned" } else { "unpinned" }))
         }
+        fn keep(&mut self, win: &str) -> Result<String, String> {
+            self.calls.push(format!("keep {win}"));
+            Ok(format!("kept {win}"))
+        }
         fn answer(&mut self, win: &str, allow: bool, prompt: &str) -> Result<String, String> {
             self.calls.push(format!("{} {win} [{prompt}]", if allow { "allow" } else { "deny" }));
             Ok(format!("{} {win}", if allow { "allowed" } else { "denied" }))
@@ -1273,6 +1295,33 @@ pub(crate) mod tests {
         assert_eq!(m.confirm.as_ref().map(|c| c.verb()), Some("discard"));
     }
 
+    /// Space k is offered only where kept.sh would keep (an agent, no
+    /// delegated child, no home, nothing pending; never a parked row), and
+    /// always where the row is kept (to let it go).
+    #[test]
+    fn space_k_only_where_kept_sh_keeps() {
+        let m = menu();
+        let t = m.selected_target().unwrap();
+        let ks = |t: &Target| strip(t).iter().find(|(k, _, _)| *k == 'k').map(|x| x.2);
+        assert_eq!(ks(&t), Some("keep"));
+        for (name, f) in [("shell or child", (|t: &mut Target| t.keepable = false) as fn(&mut Target)),
+            ("home", |t: &mut Target| t.home = true), ("pending", |t: &mut Target| t.pending = true),
+            ("parked", |t: &mut Target| t.session = crate::tmux::HOLD.into())] {
+            let mut u = t.clone();
+            f(&mut u);
+            assert_eq!(ks(&u), None, "{name}");
+        }
+        let mut u = t.clone();
+        (u.keepable, u.kept) = (false, true);
+        assert_eq!(ks(&u), Some("unkeep"));
+        // Target::of: a shell and a delegated child are not keepable.
+        let w = |opts: &[(&str, &str)]| crate::tmux::Window::parse(&crate::tmux::tests::row("main", 2, "@2", opts)).unwrap();
+        let of = |w: &crate::tmux::Window| Target::of(t.key.clone(), &crate::view::Agent::from_window(w, false, None, 0.0));
+        assert!(of(&w(&[("state", "idle")])).keepable);
+        assert!(!of(&w(&[])).keepable);
+        assert!(!of(&w(&[("state", "idle"), ("child", "@9")])).keepable);
+    }
+
     /// Space p pins the selected agent at once (no y/n), or unpins it when
     /// its row showed it pinned; the footer says which. A parked row is
     /// offered no pin.
@@ -1282,7 +1331,7 @@ pub(crate) mod tests {
         let mut m = menu();
         let t = m.selected_target().unwrap();
         assert_eq!(strip(&t).iter().map(|(k, _, w)| format!("{k} {w}")).collect::<Vec<_>>(),
-            ["p pin", "s park", "z snooze", "x close", "d diff", "v preview", "r restart watcher"]);
+            ["p pin", "k keep", "s park", "z snooze", "x close", "d diff", "v preview", "r restart watcher"]);
         assert!(!m.handle(&keys(" p"), &mut fx));
         assert_eq!((fx.calls.as_slice(), m.msg.as_str(), m.confirm.is_none()), (&["pin @6".to_string()][..], "pinned @6", true));
         // The same window, pinned in tmux: p unpins.

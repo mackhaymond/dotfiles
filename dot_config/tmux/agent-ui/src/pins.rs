@@ -52,6 +52,22 @@
 //!    here (same server) without the pin, else kept for [`EXPIRE`] seconds
 //!    (a parked or closed agent may come back).
 //!
+//! ## KEPT tabs ride the same file
+//!
+//! A KEPT tab (kept.sh; the window option [`KEPT_OPTION`], `@agent_kept` =
+//! when it was kept or last confirmed; the sidebar's KEPT section) is kept
+//! across a restore exactly as a pin: an [`Entry`] in the file's `kept`
+//! array (beside `pins`, same fields, `at` = `@agent_kept`, plus `asked`,
+//! the `@agent_kept_asked` mark, when it has one), synced by the
+//! same [`reconcile`] and put back the same way. A tab is a pin OR kept,
+//! never both: pinning clears `@agent_kept` ([`toggle`]), kept.sh unpins
+//! before it keeps, and a session with a pin entry has no kept one.
+//! The file stays `"version": 1`: an older binary reads `pins` and ignores
+//! `kept` (it drops it when IT rewrites the file; the next newer sync puts
+//! entries for live kept windows back), and a file without `kept` is one
+//! with nothing kept. `agent-ui pin sync` runs one sync now (kept.sh calls
+//! it after every change, so the file follows without a sidebar open).
+//!
 //! Several writers (sidebars, the pin command, the menu) can race: each
 //! writes the whole file atomically (temp file, rename), and the next sync
 //! repairs what a lost write dropped. A sync never re-pins a window it saw
@@ -66,6 +82,13 @@ use std::time::SystemTime;
 
 /// The window option.
 pub const OPTION: &str = "@agent_pinned";
+
+/// A KEPT tab's window option (kept.sh): when it was kept or last confirmed.
+pub const KEPT_OPTION: &str = "@agent_kept";
+
+/// The mark kept.sh's tick leaves once it asked "still need this?" (the
+/// `@agent_kept` value it asked for): cleared with the keep.
+pub const KEPT_ASKED: &str = "@agent_kept_asked";
 
 /// The pin glyph (nf-oct-pin, U+F435: one cell, a Nerd Font glyph in the
 /// BMP's private use area like the sidebar's branch glyph).
@@ -152,12 +175,19 @@ pub struct Entry {
     pub win: String,
     /// When it was last seen (epoch seconds).
     pub seen: i64,
+    /// A KEPT entry's asked mark: the `@agent_kept` its tab was last asked
+    /// about ("still need this?", `@agent_kept_asked`), so a restore does not
+    /// ask again for the same episode; 0 none (and always 0 for a pin).
+    pub asked: i64,
 }
 
 /// The state file's contents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Store {
+    /// The pins (`pins`).
     pub entries: Vec<Entry>,
+    /// The KEPT tabs (`kept`; `at` is `@agent_kept`).
+    pub kept: Vec<Entry>,
 }
 
 impl Store {
@@ -166,24 +196,47 @@ impl Store {
         let Ok(v) = json::parse(text) else { return Store::default() };
         let num = |e: &Value, k: &str| e.get(k).and_then(Value::as_f64).map_or(0, |n| n as i64);
         let s = |e: &Value, k: &str| e.get(k).and_then(Value::scalar_string).unwrap_or_default();
-        let entries = v
-            .get("pins")
-            .and_then(Value::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .filter(|e| !s(e, "sid").is_empty())
-            .map(|e| Entry { sid: s(e, "sid"), at: num(e, "at"), server: s(e, "server"), win: s(e, "win"), seen: num(e, "seen") })
-            .collect();
-        Store { entries }
+        let list = |k: &str| -> Vec<Entry> {
+            v.get(k)
+                .and_then(Value::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|e| !s(e, "sid").is_empty())
+                .map(|e| Entry { sid: s(e, "sid"), at: num(e, "at"), server: s(e, "server"), win: s(e, "win"), seen: num(e, "seen"),
+                    asked: num(e, "asked") })
+                .collect()
+        };
+        let mut entries = list("pins");
+        entries.iter_mut().for_each(|e| e.asked = 0);
+        // (A session pinned is never kept too.)
+        let kept = list("kept").into_iter().filter(|k| !entries.iter().any(|p| p.sid == k.sid)).collect();
+        Store { entries, kept }
     }
 
+    /// `{"version": 1, "pins": [...]}`, and `"kept": [...]` only when
+    /// anything is kept (so a file with nothing kept is byte for byte what
+    /// an older binary writes).
     pub fn to_json(&self) -> String {
-        let pins: Vec<Value> = self
-            .entries
-            .iter()
-            .map(|e| obj![("sid", &e.sid), ("at", e.at), ("server", &e.server), ("win", &e.win), ("seen", e.seen)])
-            .collect();
-        obj![("version", 1), ("pins", Value::Arr(pins))].to_json_pretty() + "\n"
+        // (`asked` only on a kept entry that has one: older readers skip it.)
+        let arr = |v: &[Entry]| -> Value {
+            Value::Arr(
+                v.iter()
+                    .map(|e| {
+                        if e.asked != 0 {
+                            obj![("sid", &e.sid), ("at", e.at), ("server", &e.server), ("win", &e.win), ("seen", e.seen), ("asked", e.asked)]
+                        } else {
+                            obj![("sid", &e.sid), ("at", e.at), ("server", &e.server), ("win", &e.win), ("seen", e.seen)]
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let doc = if self.kept.is_empty() {
+            obj![("version", 1), ("pins", arr(&self.entries))]
+        } else {
+            obj![("version", 1), ("pins", arr(&self.entries)), ("kept", arr(&self.kept))]
+        };
+        doc.to_json_pretty() + "\n"
     }
 
     /// The file's store (empty when missing or unreadable).
@@ -204,15 +257,15 @@ impl Store {
         })
     }
 
-    fn remove_sid(&mut self, sid: &str) {
-        self.entries.retain(|e| e.sid != sid);
-    }
-
     fn upsert(&mut self, e: Entry) {
-        match self.entries.iter_mut().find(|x| x.sid == e.sid) {
-            Some(x) => *x = e,
-            None => self.entries.push(e),
-        }
+        upsert(&mut self.entries, e);
+    }
+}
+
+fn upsert(list: &mut Vec<Entry>, e: Entry) {
+    match list.iter_mut().find(|x| x.sid == e.sid) {
+        Some(x) => *x = e,
+        None => list.push(e),
     }
 }
 
@@ -592,12 +645,19 @@ pub fn session_ids(snap: &Snapshot, dir: &Path, procs: &dyn Procs) -> HashMap<St
     sessions(snap, dir, procs).now
 }
 
-/// A change to a window's pin.
+/// A change to a window's pin (or its keep).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     /// `@agent_pinned` = the time, on the window.
     Set(String, i64),
     Unset(String),
+    /// `@agent_kept` = the time, on the window (a kept tab put back), and
+    /// its asked mark (`@agent_kept_asked`) when that was asked about the
+    /// same keep (the third field equal to the second; 0: none).
+    Keep(String, i64, i64),
+    /// `@agent_kept` and its asked mark unset: the window holds no agent
+    /// any more (its agent exited to a shell), so it is no kept tab.
+    Unkeep(String),
 }
 
 /// The tmux command for `plans`, in one call (None: nothing to do).
@@ -610,6 +670,16 @@ pub fn command(plans: &[Plan]) -> Option<Vec<String>> {
         match p {
             Plan::Set(w, at) => args.extend(["set-option", "-w", "-t", w, OPTION, &at.to_string()].map(String::from)),
             Plan::Unset(w) => args.extend(["set-option", "-wu", "-t", w, OPTION].map(String::from)),
+            Plan::Keep(w, at, asked) => {
+                args.extend(["set-option", "-w", "-t", w, KEPT_OPTION, &at.to_string()].map(String::from));
+                if asked == at {
+                    args.extend([";", "set-option", "-w", "-t", w, KEPT_ASKED, &asked.to_string()].map(String::from));
+                }
+            }
+            Plan::Unkeep(w) => {
+                args.extend(["set-option", "-q", "-wu", "-t", w, KEPT_OPTION, ";", "set-option", "-q", "-wu", "-t", w, KEPT_ASKED]
+                    .map(String::from))
+            }
         }
     }
     (!args.is_empty()).then_some(args)
@@ -636,30 +706,73 @@ pub fn server_start(tmux: &Tmux, snap: &Snapshot) -> Option<String> {
 /// agent was started to RESUME ([`Sessions::resumed`]: a resumed claude may
 /// report a new id); found that way it is re-keyed to the new id.
 pub fn reconcile(store: &mut Store, snap: &Snapshot, s: &Sessions, server: &str, now: i64) -> Vec<Plan> {
+    let pinned: HashMap<&str, (i64, i64)> = snap.windows.iter().filter_map(|w| Some((w.id.as_str(), (w.pinned?, 0)))).collect();
+    let mut plans: Vec<Plan> =
+        reconcile_list(&mut store.entries, &pinned, snap, s, server, now).into_iter().map(|(w, at, _)| Plan::Set(w, at)).collect();
+    // KEPT, the same way: a kept window (a pin wins: a pinned one is no
+    // kept tab), never put back onto a window pinned now or by this sync.
+    // A kept window whose agent is gone (no `@agent_state`, no session
+    // running in it, a shell in its pane: it exited to its shell) is no kept tab: its keep goes,
+    // with its entry, so a NEW agent there later starts unkept. (Pins are
+    // the pin's business, unchanged.)
+    // (A shell in its pane, by the window's automatic name: a window whose
+    // agent has not stamped its state YET, a restore, is never one.)
+    let gone_agent = |w: &&Window| {
+        w.kept.is_some() && w.raw_state.trim().is_empty() && !s.now.contains_key(&w.id) && crate::view::is_shell_name(&w.name)
+    };
+    let mut unkeep: Vec<&str> = snap.windows.iter().filter(gone_agent).map(|w| w.id.as_str()).collect();
+    unkeep.sort();
+    unkeep.dedup();
+    store.kept.retain(|e| !(e.server == server && unkeep.contains(&e.win.as_str())));
+    let kept: HashMap<&str, (i64, i64)> = snap
+        .windows
+        .iter()
+        .filter(|w| w.pinned.is_none() && !unkeep.contains(&w.id.as_str()))
+        .filter_map(|w| Some((w.id.as_str(), (w.kept?, w.kept_asked.unwrap_or(0)))))
+        .collect();
+    let mut keeps = reconcile_list(&mut store.kept, &kept, snap, s, server, now);
+    let pin_to: HashSet<String> = plans.iter().filter_map(|p| if let Plan::Set(w, _) = p { Some(w.clone()) } else { None }).collect();
+    let taken = |w: &str| pinned.contains_key(w) || pin_to.contains(w);
+    let gone: Vec<String> =
+        store.kept.iter().filter(|e| keeps.iter().any(|(w, _, _)| *w == e.win && taken(w))).map(|e| e.sid.clone()).collect();
+    keeps.retain(|(w, _, _)| !taken(w));
+    // (A session pinned is never kept too.)
+    store.kept.retain(|e| !gone.contains(&e.sid) && !store.entries.iter().any(|p| p.sid == e.sid));
+    plans.extend(keeps.into_iter().map(|(w, at, asked)| Plan::Keep(w, at, asked)));
+    plans.extend(unkeep.into_iter().map(|w| Plan::Unkeep(w.to_string())));
+    plans
+}
+
+/// [`reconcile`] over one list (`list`: the pins' entries or the kept
+/// ones; `marked`: the windows that carry the mark now, with its time and
+/// asked mark) → the marks to put back, (window, time, asked mark).
+fn reconcile_list(list: &mut Vec<Entry>, marked: &HashMap<&str, (i64, i64)>, snap: &Snapshot, s: &Sessions, server: &str, now: i64)
+    -> Vec<(String, i64, i64)> {
     let sids = &s.now;
-    let pinned: HashMap<&str, i64> = snap.windows.iter().filter_map(|w| Some((w.id.as_str(), w.pinned?))).collect();
+    let pinned = marked;
     let exists: HashSet<&str> = snap.windows.iter().map(|w| w.id.as_str()).collect();
     let runs: HashMap<&str, &str> = sids.iter().map(|(w, s)| (s.as_str(), w.as_str())).collect();
     let resumed_in: HashMap<&str, &str> =
         s.resumed.iter().flat_map(|(w, olds)| olds.iter().map(move |o| (o.as_str(), w.as_str()))).collect();
     let mut touched: HashSet<String> = HashSet::new();
-    // 1. Pinned windows.
-    let mut wins: Vec<(&str, i64)> = pinned.iter().map(|(w, a)| (*w, *a)).collect();
+    // 1. Marked windows.
+    let mut wins: Vec<(&str, (i64, i64))> = pinned.iter().map(|(w, a)| (*w, *a)).collect();
     wins.sort();
-    for (win, at) in wins {
+    for (win, (at, asked)) in wins {
         match sids.get(win) {
             Some(sid) => {
-                // Its old ids (this window here, the ones it resumed) are this pin.
+                // Its old ids (this window here, the ones it resumed) are this mark.
                 let olds = s.resumed.get(win).cloned().unwrap_or_default();
-                store.entries.retain(|e| !(olds.contains(&e.sid) || e.server == server && e.win == win && e.sid != *sid));
-                store.upsert(Entry { sid: sid.clone(), at, server: server.into(), win: win.into(), seen: now });
+                list.retain(|e| !(olds.contains(&e.sid) || e.server == server && e.win == win && e.sid != *sid));
+                upsert(list, Entry { sid: sid.clone(), at, server: server.into(), win: win.into(), seen: now, asked });
                 touched.insert(sid.clone());
             }
             None => {
                 // Its session unknown (a parked, suspended agent; opencode):
                 // whatever entry names this window here stays as it is.
-                for e in store.entries.iter_mut().filter(|e| e.server == server && e.win == win) {
+                for e in list.iter_mut().filter(|e| e.server == server && e.win == win) {
                     e.seen = now;
+                    e.asked = asked;
                     touched.insert(e.sid.clone());
                 }
             }
@@ -668,15 +781,15 @@ pub fn reconcile(store: &mut Store, snap: &Snapshot, s: &Sessions, server: &str,
     // 2 and 3. The other entries.
     let mut plans = Vec::new();
     let mut drop: Vec<String> = Vec::new();
-    for e in store.entries.iter_mut().filter(|e| !touched.contains(&e.sid)) {
+    for e in list.iter_mut().filter(|e| !touched.contains(&e.sid)) {
         let here = e.server == server;
         let found = runs.get(e.sid.as_str()).map(|&w| (w, false)).or_else(|| resumed_in.get(e.sid.as_str()).map(|&w| (w, true)));
         match found {
             Some((w, _)) if here && e.win == w => drop.push(e.sid.clone()),
-            // (A window pinned already holds its own entry: nothing to put back.)
+            // (A window marked already holds its own entry: nothing to put back.)
             Some((w, true)) if pinned.contains_key(w) => drop.push(e.sid.clone()),
             Some((w, by_resume)) => {
-                plans.push(Plan::Set(w.to_string(), e.at));
+                plans.push((w.to_string(), e.at, e.asked));
                 e.server = server.into();
                 e.win = w.into();
                 e.seen = now;
@@ -691,12 +804,10 @@ pub fn reconcile(store: &mut Store, snap: &Snapshot, s: &Sessions, server: &str,
             None => {}
         }
     }
-    for sid in drop {
-        store.remove_sid(&sid);
-    }
+    list.retain(|e| !drop.contains(&e.sid));
     // A re-keyed entry may meet one already under its new id: one each.
     let mut ids = HashSet::new();
-    store.entries.retain(|e| ids.insert(e.sid.clone()));
+    list.retain(|e| ids.insert(e.sid.clone()));
     plans.dedup();
     plans
 }
@@ -743,7 +854,7 @@ impl Sync {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for w in &snap.windows {
-            (&w.id, w.pinned, w.state.is_empty(), &w.session_id).hash(&mut h);
+            (&w.id, w.pinned, w.kept, w.state.is_empty(), &w.session_id).hash(&mut h);
         }
         h.finish()
     }
@@ -760,7 +871,7 @@ impl Sync {
             return None;
         }
         self.reload();
-        if self.store.entries.is_empty() && snap.windows.iter().all(|w| w.pinned.is_none()) {
+        if self.store.entries.is_empty() && self.store.kept.is_empty() && snap.windows.iter().all(|w| w.pinned.is_none() && w.kept.is_none()) {
             (self.sig, self.last) = (sig, now);
             return None;
         }
@@ -966,7 +1077,14 @@ pub fn toggle(tmux: &Tmux, snap: &Snapshot, win: &str, want: Want, now: i64, pat
     let last = snap.windows.iter().filter_map(|w| w.pinned).max().unwrap_or(0);
     let at = now.max(last + 1);
     let plan = if pin { Plan::Set(win.into(), at) } else { Plan::Unset(win.into()) };
-    let args = command(std::slice::from_ref(&plan)).expect("one plan");
+    let mut args = command(std::slice::from_ref(&plan)).expect("one plan");
+    // A pin is never kept too: pinning a kept tab unkeeps it (kept.sh's
+    // options, its asked mark with it).
+    if pin && w.kept.is_some() {
+        for o in [KEPT_OPTION, KEPT_ASKED] {
+            args.extend([";", "set-option", "-q", "-wu", "-t", win, o].map(String::from));
+        }
+    }
     match tmux.run(&args) {
         Ok(o) if o.ok() => {}
         _ => return Err(format!("couldn't set {OPTION}")),
@@ -982,10 +1100,14 @@ pub fn toggle(tmux: &Tmux, snap: &Snapshot, win: &str, want: Want, now: i64, pat
     let before = store.clone();
     // The ids this window resumed are this pin too (superseded).
     store.entries.retain(|e| !olds.contains(&e.sid));
+    // (Pinned: it is no kept tab any more, under any of its ids.)
+    if pin {
+        store.kept.retain(|e| !(olds.contains(&e.sid) || sid.as_ref() == Some(&e.sid) || e.server == server && e.win == win));
+    }
     match (&sid, pin) {
         (Some(s), true) if !server.is_empty() => {
             store.entries.retain(|e| !(e.server == server && e.win == win && e.sid != *s));
-            store.upsert(Entry { sid: s.clone(), at, server: server.clone(), win: win.into(), seen: now });
+            store.upsert(Entry { sid: s.clone(), at, server: server.clone(), win: win.into(), seen: now, asked: 0 });
         }
         (_, false) => {
             store.entries.retain(|e| sid.as_ref() != Some(&e.sid) && !(e.server == server && e.win == win));
@@ -1009,7 +1131,8 @@ pub fn said(t: &Toggled) -> String {
 }
 
 const USAGE: &str = "usage: agent-ui pin [toggle|on|off] [--window <@id>] [--client <tty>]
-       agent-ui pin renumber";
+       agent-ui pin renumber
+       agent-ui pin sync";
 
 /// `agent-ui pin [toggle|on|off] [--window @id] [--client tty]`: pin or
 /// unpin a window (default: the client's current one), post the agent-state
@@ -1020,6 +1143,32 @@ const USAGE: &str = "usage: agent-ui pin [toggle|on|off] [--window <@id>] [--cli
 /// ⌥W digit runs it on a miss, for a gap no sidebar was open to repair).
 pub fn run(tmux: Tmux, args: &[String]) -> std::process::ExitCode {
     use std::process::ExitCode;
+    if args.first().map(String::as_str) == Some("sync") {
+        // One sync of the state file with the windows, now (kept.sh after
+        // a keep / unkeep / confirm): the marks it puts back are set and
+        // every sidebar redraws. Nothing off the default server without
+        // `$AGENT_UI_PINS` ([`store_for`]).
+        if args.len() > 1 {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        let Some(path) = store_for(&tmux) else { return ExitCode::SUCCESS };
+        let snap = tmux.snapshot();
+        // (No window at all: a server that did not answer; nothing to sync.)
+        let Some(server) = server_start(&tmux, &snap).filter(|_| !snap.windows.is_empty()) else { return ExitCode::SUCCESS };
+        let mut store = Store::load(&path);
+        let before = store.clone();
+        let ss = sessions(&snap, &claude_sessions_dir(), &LiveProcs);
+        let plans = reconcile(&mut store, &snap, &ss, &server, crate::text::now() as i64);
+        if store != before {
+            let _ = store.save(&path);
+        }
+        if let Some(args) = command(&plans) {
+            let _ = tmux.run(&args);
+            crate::sidebar::notice::post(&crate::sidebar::notice::names()[0]);
+        }
+        return ExitCode::SUCCESS;
+    }
     if args.first().map(String::as_str) == Some("renumber") {
         if args.len() > 1 {
             eprintln!("{USAGE}");

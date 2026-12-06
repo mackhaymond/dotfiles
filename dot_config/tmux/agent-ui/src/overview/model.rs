@@ -131,8 +131,17 @@ impl<'a> Board<'a> {
 /// kids folded under their roots, pins and desk tabs split out, as the
 /// renderers prepare it ([`crate::sidebar::layout::layout`] does the same
 /// three splits).
+///
+/// A KEPT tab (`@agent_kept`, the sidebar's KEPT section) is nothing here:
+/// the board is by state, so its keep is dropped before the splits and it
+/// is prepared exactly as before keeping existed (in its space's group, a
+/// desk tab still a desk tab, its column its mood).
 pub fn prepare(view: &ViewModel) -> ViewModel {
     let mut v = view.clone();
+    let plain = v.spaces.iter_mut().flat_map(|s| s.agents.iter_mut().chain(s.plain.iter_mut()));
+    for a in plain.chain(v.needs.iter_mut().map(|n| &mut n.agent)).chain(v.pinned.iter_mut()) {
+        a.kept = None;
+    }
     v.scope = Scope { session: None, opt: "all".into(), ..v.scope.clone() };
     let v = if v.has_kids() { v.kids_split() } else { v };
     let v = if v.pinned.is_empty() && v.agents().any(|a| a.is_pinned()) { v.pins_split() } else { v };

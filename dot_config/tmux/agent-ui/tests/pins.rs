@@ -18,7 +18,10 @@ struct Server {
 impl Server {
     fn start() -> Server {
         isolate_status();
-        let name = format!("agentui-pin-{}", std::process::id());
+        // (One server per test: tests run in parallel.)
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = format!("agentui-pin-{}-{n}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
@@ -171,6 +174,57 @@ fn pin_toggles_the_window_and_the_state_file() {
     // Bad usage.
     assert_eq!(s.agent_ui(&["pin", "sideways"]).status.code(), Some(2));
     assert_eq!(s.agent_ui(&["pin", "renumber", "x"]).status.code(), Some(2));
+}
+
+/// A KEPT tab (`@agent_kept`, kept.sh): `pin sync` records it in the state
+/// file's `kept` array by its session id; the sidebar lists it under KEPT
+/// with no ⌥W digit; pinning it unkeeps it (its option, its asked mark and
+/// its `kept` entry go) and gives it the digit.
+#[test]
+fn kept_syncs_and_a_pin_unkeeps() {
+    let s = Server::start();
+    let win = s.tmux(&["display-message", "-p", "-t", "main:1", "#{window_id}"]);
+    let pane = s.tmux(&["display-message", "-p", "-t", "main:1", "#{pane_id}"]);
+    let me = std::process::id();
+    std::fs::write(s.dir.join(format!("sessions/{me}.json")),
+        format!("{{\"pid\":{me},\"sessionId\":\"sid-k\",\"tmux\":\"main:{win}.{pane}\",\"startedAt\":5}}")).unwrap();
+    s.tmux(&["set-option", "-w", "-t", &win, "@agent_kept", "1000"]);
+    s.tmux(&["set-option", "-w", "-t", &win, "@agent_kept_asked", "1000"]);
+    assert!(s.agent_ui(&["pin", "sync"]).status.success());
+    let st = store_text(&s.store());
+    assert!(st.contains("\"kept\"") && st.contains("\"sid\": \"sid-k\"") && st.contains("\"at\": 1000"), "{st}");
+    let o = s.agent_ui(&["sidebar", "--once", "34x40", "--client", "/dev/ttys999"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("KEPT") && !text.contains("PINNED") && text.contains("Pin me"), "{text}");
+    assert_eq!(s.opt(&win, "@pin_key"), "");
+    // Pin it: no longer kept, anywhere.
+    assert!(s.agent_ui(&["pin", "on", "--window", &win]).status.success());
+    assert_eq!((s.opt(&win, "@agent_kept"), s.opt(&win, "@agent_kept_asked"), s.opt(&win, "@pin_key")),
+        (String::new(), String::new(), "1".to_string()));
+    let st = store_text(&s.store());
+    assert!(!st.contains("\"kept\""), "{st}");
+    assert_eq!(s.agent_ui(&["pin", "sync", "x"]).status.code(), Some(2));
+}
+
+/// The agent menu's Space k past its deadline: kept.sh cut off after it
+/// set `@agent_kept` is reported as done (the option says so), one cut off
+/// before it changed anything as not.
+#[test]
+fn a_slow_keep_is_judged_by_the_option() {
+    let s = Server::start();
+    let win = s.tmux(&["display-message", "-p", "-t", "main:1", "#{window_id}"]);
+    let scripts = s.dir.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let kept = scripts.join("kept.sh");
+    let tmux = agent_ui::Tmux::with_socket(Some(Socket::Name(s.name.clone())));
+    let actions = agent_ui::Actions { tmux, scripts: scripts.clone() };
+    std::fs::write(&kept, "#!/bin/bash\nsleep 5\n").unwrap();
+    let r = actions.keep_with(&win, std::time::Duration::from_millis(300));
+    assert!(r.as_ref().is_err_and(|e| e.contains("nothing changed")), "{r:?}");
+    std::fs::write(&kept, "#!/bin/bash\ntmux set-option -w -t \"$4\" @agent_kept 123\nsleep 5\n").unwrap();
+    let r = actions.keep_with(&win, std::time::Duration::from_millis(1500));
+    assert_eq!(r, Ok(format!("kept {win}")));
+    assert_eq!(s.opt(&win, "@agent_kept"), "123");
 }
 
 /// The status library reads Claude's session files and the pause files

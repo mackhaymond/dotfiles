@@ -122,6 +122,8 @@
 # beside this script), XDG_STATE_HOME. All but SNOOZE_NOW are carried into the menu's re-entry:
 # commands tmux runs get the SERVER's environment, not this process's.
 #
+# KEPT_SH / KEPT_TICK_CAP (tests): the kept tabs' tick script and its cap.
+#
 # Bash 3.2 (launchd runs /bin/bash): no associative arrays, no ${x,,}, and an
 # empty array is expanded as ${a[@]+"${a[@]}"} under set -u.
 set -uo pipefail
@@ -166,6 +168,36 @@ if [ "${1:-}" = wake-due ]; then
         # short (its tmux calls time out, 3 closes at most); the alarm ends a
         # stuck one, so a wake is never held up for more than the cap.
         [ -f "$desk_sh" ] && /usr/bin/perl -e 'alarm shift; exec @ARGV' "${DESK_SWEEP_CAP:-90}" /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1
+    fi
+    # THE KEPT TABS' TICK rides it too (kept.sh's header), the same way:
+    # only once ARMED (the directory tmux-kept exists: `kept.sh keep` makes
+    # it), its own tick-next read with builtins; due, malformed or missing →
+    # `kept.sh tick` in the foreground under a cap (one toast per tab that
+    # starts asking "still need this?"; it rewrites tick-next itself).
+    kept_next=""
+    if [ -d "$STATE_HOME/tmux-kept" ]; then
+        kept_next=0
+        if [ -f "$STATE_HOME/tmux-kept/tick-next" ]; then
+            read -r kept_next <"$STATE_HOME/tmux-kept/tick-next" 2>/dev/null
+            case "$kept_next" in
+                ''|*[!0-9]*) kept_next=0 ;;
+                *) if [ -z "${now:-}" ]; then
+                       if [ -n "${SNOOZE_NOW:-}" ]; then now="$SNOOZE_NOW"; else now=$(date +%s); fi
+                   fi ;;
+            esac
+        fi
+    fi
+    if [ -n "$kept_next" ] && { [ "$kept_next" = 0 ] || [ "$kept_next" -le "$now" ]; }; then
+        kept_sh="${KEPT_SH:-}"
+        if [ -z "$kept_sh" ]; then
+            kept_sh="${BASH_SOURCE[0]%/*}"
+            [ "$kept_sh" = "${BASH_SOURCE[0]}" ] && kept_sh=.
+            if [ -f "$kept_sh/kept.sh" ]; then kept_sh="$kept_sh/kept.sh"
+            elif [ -f "$kept_sh/executable_kept.sh" ]; then kept_sh="$kept_sh/executable_kept.sh"
+            else kept_sh="$HOME/.config/tmux/scripts/kept.sh"
+            fi
+        fi
+        [ -f "$kept_sh" ] && /usr/bin/perl -e 'alarm shift; exec @ARGV' "${KEPT_TICK_CAP:-30}" /bin/bash "$kept_sh" tick </dev/null >/dev/null 2>&1
     fi
     [ -f "$NEXT_FILE" ] || exit 0
     next=""

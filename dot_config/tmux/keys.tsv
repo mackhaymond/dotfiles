@@ -32,7 +32,7 @@ Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
-Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, home, kids busy
+Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, kept, home, kids busy
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
 Jump	⌥W ⇥	Overview: everything running, full screen	jump	Tab	⏎ jumps · esc or ⌥W ⇥ closes
 Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused
@@ -69,7 +69,8 @@ Tabs	⌘Z	Reopen a closed tab (agent resumed)	prefix	X	⌃S X
 Tabs	click tab	Status line: go to that tab or space	root	MouseDown1Status	[+] opens a shell
 
 Agents	⌃S q	Agent menu	prefix	q C-q
-Agents	⌃S t	Pin / unpin this agent	prefix	t	⌥W 1-9 reach pins
+Agents	⌃S t	Pin / unpin this agent	prefix	t	⌥W 1-9 reach pins; pinning a kept tab unkeeps it
+Agents	⌃S T	Keep this agent a while, or let it go	prefix	T	KEPT section; asks after 3 days (then its menu: keep · let go · pin); keeping a pin unpins it
 Agents	⌃S P	Pause working agents; again resumes	prefix	P	asks first: space confirms, any other key cancels
 Agents	⌃S O	Review old agents (idle 8h+), one by one	prefix	O	c close · p park · s snooze · k keep
 
@@ -97,6 +98,7 @@ Sidebar	⌥⇧V	Spaces view scope: this space → active → all	root	M-V
 Sidebar	click	Go to that agent, shell or space
 Sidebar	right-click	Park that agent
 Sidebar	middle-click	Pin / unpin that agent
+Sidebar	click asking row	Kept tab "still need?": keep more · let go · pin
 Sidebar	click PARKED	Unpark picker
 Sidebar	click ▸	Keep a dormant space open (again: let it fold)
 
@@ -113,6 +115,7 @@ Agent menu	␣ s	Park it
 Agent menu	␣ z	Snooze it
 Agent menu	␣ x	Close it
 Agent menu	␣ p	Pin / unpin it
+Agent menu	␣ k	Keep / unkeep it			KEPT: protected like a pin, no digit, asks after 3 days
 Agent menu	␣ d	Its uncommitted diff
 Agent menu	␣ v	Preview its pane
 Agent menu	⌥S / ⌥X	Next that needs you / back

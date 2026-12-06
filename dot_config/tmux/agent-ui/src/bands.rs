@@ -7,20 +7,23 @@
 //!
 //! Two views ([`View`], ⌥V flips between them):
 //!
-//! - [`View::Spaces`], today's sidebar: NEEDS YOU, PINNED, DESK, one band
+//! - [`View::Spaces`], today's sidebar: NEEDS YOU, PINNED, KEPT, DESK, one band
 //!   per space in the scope's order ([`groups`], [`scope_groups`]: the
 //!   current space alone in `space` scope; active scope's dormant spaces
 //!   counted on one quiet line), then the dock.
 //! - [`View::Inbox`], by lifecycle state over every visible space: PINNED,
-//!   NEEDS YOU, DESK, WORKING, OPEN, the shells, the dock. Drawn while
+//!   KEPT, NEEDS YOU, DESK, WORKING, OPEN, the shells, the dock. Drawn while
 //!   `@sidebar_view` is `inbox` ([`View::of`]; `sidebar::layout`'s "The
 //!   inbox view").
 //!
 //! [`bands`] reads the view AS PREPARED by the renderer: kids folded under
 //! their roots ([`ViewModel::kids_split`]), pins moved out of their spaces
 //! ([`ViewModel::pins_split`]) and desk tabs too ([`ViewModel::desk_split`]),
-//! or none of it (prefix v's selection, a test). [`Band::Pins`] is exactly
-//! [`ViewModel::pinned`]; [`Band::NeedsYou`] is exactly [`ViewModel::needs`]
+//! or none of it (prefix v's selection, a test). [`Band::Pins`] and
+//! [`Band::Kept`] are exactly [`ViewModel::pinned`] (its pins, then its kept
+//! agents: KEPT is PINNED's twin, a section of its own right under it, and
+//! every rule below that names a pin holds for a kept agent alike);
+//! [`Band::NeedsYou`] is exactly [`ViewModel::needs`]
 //! ([`crate::model::needs_order`]'s order, which `agent-jump.sh list` must
 //! match byte for byte), never re-derived.
 //!
@@ -174,9 +177,13 @@ impl SpaceBand<'_> {
 /// A typed section of the sidebar with its members, in drawing order.
 #[derive(Debug, Clone)]
 pub enum Band<'a> {
-    /// The PINNED agents: exactly [`ViewModel::pinned`], pin order. Empty
+    /// The PINNED agents: [`ViewModel::pinned`]'s pins, pin order. Empty
     /// when the view was not pin-split.
     Pins(Vec<Card<'a>>),
+    /// The KEPT agents ([`crate::view::Agent::is_kept`]): the rest of
+    /// [`ViewModel::pinned`], keep order. Empty when the view was not
+    /// pin-split.
+    Kept(Vec<Card<'a>>),
     /// NEEDS YOU: exactly [`ViewModel::needs`] (agent-jump.sh's order).
     NeedsYou(&'a [Need]),
     /// DESK, both views: [`ViewModel::desk`] in window order, less any with
@@ -205,6 +212,7 @@ pub enum Band<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Pins,
+    Kept,
     NeedsYou,
     Desk,
     Space,
@@ -219,6 +227,7 @@ impl<'a> Band<'a> {
     pub fn kind(&self) -> Kind {
         match self {
             Band::Pins(_) => Kind::Pins,
+            Band::Kept(_) => Kind::Kept,
             Band::NeedsYou(_) => Kind::NeedsYou,
             Band::Desk(_) => Kind::Desk,
             Band::Space(_) => Kind::Space,
@@ -235,7 +244,7 @@ impl<'a> Band<'a> {
     /// the quiet line (spaces) and the dock.
     pub fn cards(&self) -> Vec<&Card<'a>> {
         match self {
-            Band::Pins(v) | Band::Desk(v) | Band::Working(v) | Band::Open(v) | Band::Shells(v) => v.iter().collect(),
+            Band::Pins(v) | Band::Kept(v) | Band::Desk(v) | Band::Working(v) | Band::Open(v) | Band::Shells(v) => v.iter().collect(),
             Band::Space(b) => b.cards.iter().chain(&b.shells).collect(),
             Band::NeedsYou(_) | Band::Quiet(_) | Band::Dock { .. } => Vec::new(),
         }
@@ -262,16 +271,17 @@ pub fn cards_of<'b, 'a>(bs: &'b [Band<'a>], kind: Kind) -> Vec<&'b Card<'a>> {
 /// or not, except [`Band::Space`] (one per space the scope lists, Spaces
 /// only):
 ///
-/// - Spaces: NeedsYou, Pins, Desk, Space…, Quiet, Dock.
-/// - Inbox: Pins, NeedsYou, Desk, Working, Open, Shells, Dock.
+/// - Spaces: NeedsYou, Pins, Kept, Desk, Space…, Quiet, Dock.
+/// - Inbox: Pins, Kept, NeedsYou, Desk, Working, Open, Shells, Dock.
 pub fn bands<'a>(vm: &'a ViewModel, view: View, o: BandOpts) -> Vec<Band<'a>> {
-    let pins: Vec<Card<'a>> = vm.pinned.iter().map(|a| Card::of(vm, a)).collect();
+    let (kept, pins): (Vec<Card<'a>>, Vec<Card<'a>>) = vm.pinned.iter().map(|a| Card::of(vm, a)).partition(|c| c.agent.is_kept());
+    let kept = Band::Kept(kept);
     let desk = Band::Desk(desk_cards(vm));
     let dock = Band::Dock { spaces: space_list(vm), parked: &vm.parked };
     match view {
         View::Spaces => {
             let (shown, quiet) = scope_groups(vm, o);
-            let mut v = vec![Band::NeedsYou(&vm.needs), Band::Pins(pins), desk];
+            let mut v = vec![Band::NeedsYou(&vm.needs), Band::Pins(pins), kept, desk];
             v.extend(shown.into_iter().map(|sp| {
                 Band::Space(SpaceBand {
                     space: sp,
@@ -286,7 +296,7 @@ pub fn bands<'a>(vm: &'a ViewModel, view: View, o: BandOpts) -> Vec<Band<'a>> {
         }
         View::Inbox => {
             let (working, open, shells) = inbox(vm, o);
-            vec![Band::Pins(pins), Band::NeedsYou(&vm.needs), desk, Band::Working(working), Band::Open(open), Band::Shells(shells), dock]
+            vec![Band::Pins(pins), kept, Band::NeedsYou(&vm.needs), desk, Band::Working(working), Band::Open(open), Band::Shells(shells), dock]
         }
     }
 }

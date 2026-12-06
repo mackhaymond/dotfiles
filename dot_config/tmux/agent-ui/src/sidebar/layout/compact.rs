@@ -115,7 +115,7 @@
 use super::{
     block, bold, cat_hue, cat_word, chip_colour, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
     blink_on, pause_bg, pause_hue, pct_short, sel_row, seg, short_title, space_colour, space_ink, space_list,
-    space_num, space_target, split_idle_by, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KidForm,
+    space_num, space_target, split_idle_by, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KeptForm, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
     BACK_HUE, TERM_BG, TOAST_BG,
 };
@@ -170,6 +170,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
         fold_after: opts.bar.fold_after.unwrap_or(crate::view::FOLD_AFTER_DEFAULT),
         open: &opts.kids_open,
         kids: KidForm::Fold,
+        kept: KeptForm::No,
     };
     // The same view prep as the full layout: kids fold under their parents,
     // then pins move out of their spaces; neither while prefix v selects.
@@ -182,7 +183,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
         view
     };
     let split;
-    let view = if view.pinned.is_empty() && !selecting && view.agents().any(|a| a.is_pinned()) {
+    let view = if view.pinned.is_empty() && !selecting && view.agents().any(|a| a.is_top()) {
         split = view.pins_split();
         &split
     } else {
@@ -810,6 +811,76 @@ fn pinned_header(w: usize) -> Row {
     label_row(w, "pinned", QUIET)
 }
 
+/// KEPT's label (` kept`, dim; peach while any asks).
+fn kept_header(w: usize, asking: bool) -> Row {
+    label_row(w, "kept", if asking { BACK_HUE } else { QUIET })
+}
+
+/// One KEPT agent: its card as a pin's ([`agent_item`], no digit: a kept
+/// tab has none). One that ASKS "still need this?" is peach (its card's
+/// tint; the rail, its row) and a click its question's menu
+/// ([`Target::Kept`]) instead of the tab.
+fn kept_item(a: &Agent, k: K, space: Ink, level: u8, asking: bool) -> It {
+    let mut it = agent_item(a, k, space, None, level);
+    it.urgency = it.urgency.min(1);
+    if asking {
+        let ask = Target::Kept(a.window_id.clone());
+        for r in it.forms.iter_mut().flatten() {
+            for (_, _, t) in r.targets.iter_mut().filter(|(_, _, t)| matches!(t, Target::Go { .. })) {
+                *t = ask.clone();
+            }
+            if k.rail {
+                r.bg = Some(Ink::Mix(BACK_HUE, 14));
+            }
+        }
+        if !k.rail && it.tint.is_none() {
+            it.tint = Some((BACK_HUE, PANEL));
+        }
+    }
+    it
+}
+
+/// The TOP block's two sections (PINNED, then KEPT) into `out`, the idle
+/// ones of each folded as a space's (`fold_row`: the view's own fold line).
+/// `others`: anything else is listed (a section's label shows only then, or
+/// beside the other section).
+#[allow(clippy::too_many_arguments)]
+fn top_items(view: &ViewModel, k: K, level: u8, deco: bool, pins: &[&Agent], kept: &[&Agent], others: bool,
+    foldable: &dyn Fn(&Agent) -> bool, ink: &dyn Fn(&Agent) -> Ink, fold_row: &dyn Fn(&[&Agent]) -> Row) -> Vec<It> {
+    let mut out = Vec::new();
+    let pin = |a: &Agent| {
+        let mut it = agent_item(a, k, ink(a), a.pin_key.filter(|&d| d > 0), level);
+        it.urgency = it.urgency.min(1);
+        it
+    };
+    let asks = |a: &Agent| a.kept_asking(k.now, view.kept_ask);
+    let keep = |a: &Agent| kept_item(a, k, ink(a), level, asks(a));
+    for (list, is_kept) in [(pins, false), (kept, true)] {
+        if list.is_empty() {
+            continue;
+        }
+        // (An asking kept card never folds: it waits for an answer.)
+        let foldable = |a: &Agent| foldable(a) && !(is_kept && asks(a));
+        let folds = list.iter().filter(|a| foldable(a)).count() >= 2;
+        let idle: Vec<&Agent> = list.iter().copied().filter(|a| folds && foldable(a)).collect();
+        let beside = if is_kept { !pins.is_empty() } else { !kept.is_empty() };
+        if !k.rail && (others || beside) {
+            let head = if is_kept { kept_header(k.w, list.iter().any(|a| asks(a))) } else { pinned_header(k.w) };
+            out.push(It::deco(head, deco).pinned());
+        }
+        let item = |a: &Agent| if is_kept { keep(a) } else { pin(a) };
+        for a in list.iter().filter(|a| !(folds && foldable(a))) {
+            out.push(item(a).pinned());
+        }
+        if !idle.is_empty() {
+            let mut it = It::new(fold_row(&idle), 3, idle.len());
+            it.unfold = idle.iter().map(|a| item(a)).collect();
+            out.push(it.pinned());
+        }
+    }
+    out
+}
+
 /// A space's HEADER, the first row of its block (COMPACT only, 2+ spaces
 /// shown): its number in the cap column (` 1 `), bold in its colour, then
 /// its name in bold `text` in every other cell (`creating…`, dim and
@@ -1126,29 +1197,14 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
-    // PINNED first (its idle ones folded like a space's).
+    // PINNED first, then KEPT (the idle ones of each folded like a space's).
     let pins: Vec<&Agent> = cards_of(&bs, BandKind::Pins).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
-    let folds = pins.iter().filter(|a| foldable(a)).count() >= 2;
-    let idle: Vec<&Agent> = pins.iter().copied().filter(|a| folds && foldable(a)).collect();
-    if !pins.is_empty() && !k.rail && !(groups.is_empty() && quiet.is_empty() && dcards.is_empty()) {
-        out.push(It::deco(pinned_header(k.w), deco).pinned());
-    }
-    let pin = |a: &Agent| {
-        let mut it = agent_item(a, k, space_ink(view, a), a.pin_key.filter(|&d| d > 0), level);
-        it.urgency = it.urgency.min(1);
-        it
-    };
-    for a in pins.iter().filter(|a| !(folds && foldable(a))) {
-        out.push(pin(a).pinned());
-    }
-    if !idle.is_empty() {
-        let mut it = It::new(fold_row(&idle, k), 3, idle.len());
-        it.unfold = idle.iter().map(|a| pin(a)).collect();
-        out.push(it.pinned());
-    }
+    let kept: Vec<&Agent> = cards_of(&bs, BandKind::Kept).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
+    let others = !(groups.is_empty() && quiet.is_empty() && dcards.is_empty());
+    out.extend(top_items(view, k, level, deco, &pins, &kept, others, &foldable, &|a| space_ink(view, a), &|idle| fold_row(idle, k)));
     blocks.push(std::mem::take(&mut out));
     // DESK, the first group ([`desk_block`]).
-    let alone = pins.is_empty() && groups.is_empty() && quiet.is_empty();
+    let alone = pins.is_empty() && kept.is_empty() && groups.is_empty() && quiet.is_empty();
     blocks.push(desk_block(view, k, level, &dcards, !alone));
     let heads = !k.rail && groups.len() > 1;
     for b in groups {
@@ -1235,6 +1291,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
         None => false,
     };
     let pins: Vec<&Agent> = cards_of(&bs, BandKind::Pins).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
+    let kept: Vec<&Agent> = cards_of(&bs, BandKind::Kept).into_iter().filter(|c| !taken(*c)).map(|c| c.agent).collect();
     // Every other agent asking: NEEDS YOU is its place, its card covers it.
     for (y, n) in view.needs.iter().enumerate() {
         if n.via.is_none() && !view.pinned.iter().any(|p| p.window_id == n.agent.window_id) {
@@ -1249,28 +1306,12 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a);
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
-    // PINNED, as in the by-space body.
-    let folds = pins.iter().filter(|a| foldable(a)).count() >= 2;
-    let idle: Vec<&Agent> = pins.iter().copied().filter(|a| folds && foldable(a)).collect();
-    if !pins.is_empty() && !k.rail && !(working.is_empty() && open.is_empty() && shells.is_empty() && dcards.is_empty()) {
-        out.push(It::deco(pinned_header(k.w), deco).pinned());
-    }
-    let pin = |a: &Agent| {
-        let mut it = agent_item(a, k, ink(a), a.pin_key.filter(|&d| d > 0), level);
-        it.urgency = it.urgency.min(1);
-        it
-    };
-    for a in pins.iter().filter(|a| !(folds && foldable(a))) {
-        out.push(pin(a).pinned());
-    }
-    if !idle.is_empty() {
-        let mut it = It::new(inbox_fold(&idle, k, &ink), 3, idle.len());
-        it.unfold = idle.iter().map(|a| pin(a)).collect();
-        out.push(it.pinned());
-    }
+    // PINNED, then KEPT, as in the by-space body.
+    let others = !(working.is_empty() && open.is_empty() && shells.is_empty() && dcards.is_empty());
+    out.extend(top_items(view, k, level, deco, &pins, &kept, others, &foldable, &ink, &|idle| inbox_fold(idle, k, &ink)));
     blocks.push(std::mem::take(&mut out));
     // DESK ([`desk_block`]): outside WORKING and OPEN.
-    let alone = pins.is_empty() && working.is_empty() && open.is_empty() && shells.is_empty();
+    let alone = pins.is_empty() && kept.is_empty() && working.is_empty() && open.is_empty() && shells.is_empty();
     blocks.push(desk_block(view, k, level, &dcards, !alone));
     // WORKING.
     if !working.is_empty() {

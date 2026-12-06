@@ -1207,3 +1207,37 @@ fn overview_frames_for_review() {
     }
     std::fs::write(&out, s).expect("write the frames");
 }
+
+/// A KEPT tab changes nothing on the board: the same columns, cards and
+/// order (and the same painted frame) with `@agent_kept` on some agents
+/// (an idle one, a working one, one asking for days) as without, a pin
+/// beside them included.
+#[test]
+fn kept_tabs_change_nothing_on_the_board() {
+    let plain = families();
+    let with = |rows: &[String], set: &[(&str, &str)]| -> Vec<String> {
+        let at = crate::tmux::FIELDS.iter().position(|f| *f == "kept").unwrap();
+        rows.iter()
+            .map(|r| {
+                let mut f: Vec<String> = r.split('\x1f').map(String::from).collect();
+                if let Some((_, v)) = set.iter().find(|(w, _)| f.len() == crate::tmux::FIELDS.len() && f[2] == *w) {
+                    f[at] = v.to_string();
+                }
+                f.join("\x1f")
+            })
+            .collect()
+    };
+    let old = (NOW - 5 * 86_400).to_string();
+    let kept = with(&plain, &[("@4", "999000"), ("@12", "999500"), ("@21", old.as_str())]);
+    let (a, b) = (v_of(plain), v_of(kept));
+    assert!(b.agents().any(|x| x.is_kept()), "the fixture keeps something");
+    let (pa, pb) = (model::prepare(&a), model::prepare(&b));
+    let ids = |p: &ViewModel| {
+        let bd = model::board(p, bo(p));
+        bd.cols.iter().map(|c| c.iter().map(|t| t.agent.window_id.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&pa), ids(&pb));
+    for (w, h) in SIZES {
+        assert_eq!(text(&lay(&a, w, h)), text(&lay(&b, w, h)), "{w}x{h}");
+    }
+}

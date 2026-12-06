@@ -14,7 +14,8 @@
 //!   or failed with its `safe_to_close` verdict holding (never working,
 //!   asking, paused, rate-limited or just started; derived live, session
 //!   files included), idle for at least [`MIN_IDLE`] by its `@agent_since` epoch, not
-//!   pinned (`@agent_pinned`), not a delegated child (an external subagent; its parent's card
+//!   pinned (`@agent_pinned`) nor a sidebar KEPT tab (`@agent_kept`,
+//!   kept.sh), not a delegated child (an external subagent; its parent's card
 //!   owns it), and not KEPT: `@review_kept` holds the `@agent_since` epoch
 //!   it was kept at, so it comes back only once the agent has changed state
 //!   since. Order ([`candidates`]): space by space in THE space order
@@ -197,6 +198,7 @@ pub fn is_candidate(w: &Window, kept: &HashMap<String, String>, now: i64, min_id
         && !w.is_pending()
         && !w.home
         && w.pinned.is_none()
+        && w.kept.is_none()
         && w.child.is_empty()
         && now - since >= min_idle
         && kept.get(&w.id).map(String::as_str) != Some(since.to_string().as_str())
@@ -402,6 +404,9 @@ pub fn recheck_in<'a>(st: &'a State, c: &Window) -> Result<&'a Window, String> {
     }
     if w.pinned.is_some() {
         return Err(format!("{l} is pinned now · left alone"));
+    }
+    if w.kept.is_some() {
+        return Err(format!("{l} is kept now · left alone"));
     }
     Ok(w)
 }

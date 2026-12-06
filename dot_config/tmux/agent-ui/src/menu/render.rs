@@ -669,7 +669,7 @@ fn footer(m: &Menu, buf: &mut Buffer, w: u16, y: u16, now: f64) {
         items.push(("esc".into(), "cancel".into()));
         // The least needed go first; the answers, the diff and ⏎ go last.
         key_items(buf, cx, y, end, items,
-            &["cancel", "restart watcher", "preview", "snooze", "park", "discard", "close", "unpin", "pin", "go", "diff"]);
+            &["cancel", "restart watcher", "keep", "unkeep", "preview", "snooze", "park", "discard", "close", "unpin", "pin", "go", "diff"]);
         return;
     }
     if m.overflow {
@@ -974,8 +974,9 @@ mod tests {
         m.act(Key::Esc, &mut NoEffects); // the search moved the selection to Kua; it stays
         m.act(Key::Char(' '), &mut NoEffects);
         let f = frame(&mut m, 110, 34);
-        // (At 110 columns `esc cancel` is the first to go.)
-        assert!(f[32].starts_with("│ Kua Yu focus timing  p  pin  s  park  z  snooze  x  close  d  diff  v  preview  r  restart watcher  ⏎  go"),
+        // (At 110 columns `esc cancel` is the first to go, then, with `k
+        // keep` in the strip, `r restart watcher`.)
+        assert!(f[32].starts_with("│ Kua Yu focus timing  p  pin  k  keep  s  park  z  snooze  x  close  d  diff  v  preview  ⏎  go"),
             "{}", f[32]);
         m.act(Key::Char('x'), &mut NoEffects);
         let f = frame(&mut m, 110, 34);
