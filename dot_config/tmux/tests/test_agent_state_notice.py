@@ -91,6 +91,7 @@ class IndicatorNoticeTests(unittest.TestCase):
         write_exe(self.bin / "tmux", FAKE_TMUX_WRAPPER % REAL_TMUX)
         self.script = self.root / "agent-tab-indicator.sh"
         shutil.copyfile(INDICATOR, self.script)
+        shutil.copy(SCRIPTS / "agent-core-lib.sh", self.root)
 
         self.server = "agent-notice-test-" + uuid.uuid4().hex[:12]
         self.tmuxcmd = [REAL_TMUX, "-L", self.server, "-f", "/dev/null"]

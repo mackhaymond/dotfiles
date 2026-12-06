@@ -1,5 +1,5 @@
 """Sticky agent number slots (@agent_slot): agent-tab-watcher.sh's tick and
-agent-tab-indicator.sh's stamp, which share the SLOT CORE.
+agent-tab-indicator.sh's stamp, which share the SLOT CORE (agent-core-lib.sh).
 
 Reuses test_agent_jump_watcher's fake-tmux harness (isolated HOME and TMPDIR,
 fake `tmux`, `pgrep`, `ps`). Like test_agent_events_log, the fake replays a
@@ -585,15 +585,9 @@ class SlotTests(unittest.TestCase):
         for w, v in slots.items():
             self.assertEqual(self.slots(s2)[w], v)
 
-    def test_slot_core_is_identical_in_both_scripts(self):
-        def core(p):
-            t = p.read_text()
-            return t[t.index("# >>> SLOT CORE >>>"):t.index("# <<< SLOT CORE <<<")]
-        self.assertEqual(core(jw.WATCHER), core(INDICATOR))
-
     def test_exclude_list_is_agent_jumps(self):
         m = re.search(r'^EXCLUDE="([^"]*)"$', jw.JUMP.read_text(), re.M)
-        n = re.search(r'^SLOT_EXCLUDE="([^"]*)"$', jw.WATCHER.read_text(), re.M)
+        n = re.search(r'^SLOT_EXCLUDE="([^"]*)"$', (jw.SCRIPTS / "agent-core-lib.sh").read_text(), re.M)
         self.assertTrue(m and n)
         self.assertEqual(n.group(1), m.group(1))
         self.assertEqual(m.group(1).split(), list(HIDDEN))

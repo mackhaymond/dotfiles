@@ -288,7 +288,7 @@ class DashHints(unittest.TestCase):
             "printf 'S%s%%1%sproj%s/nonexistent%s#cba6f7%s⌘2%s%s%s9%s0%s0\\n' "
             '"$U" "$U" "$U" "$U" "$U" "$U" "$FAKE_W" "$U" "$U" "$U"\n'
             "i=0; while [ $i -lt $FAKE_AGENTS ]; do\n"
-            "  printf 'W%sidle%s%s%s%s%sagent %s%s%s\\n' \"$U\" \"$U\" \"$U\" \"$U\" \"$U\" \"$U\" $i \"$U\" \"$U\"\n"
+            "  printf 'W%sa%sidle%s%s%s%sagent %s%s%s\\n' \"$U\" \"$U\" \"$U\" \"$U\" \"$U\" \"$U\" $i \"$U\" \"$U\"\n"
             "  i=$((i + 1)); done\n")
         os.chmod(cls.fake, 0o755)
 
@@ -1023,6 +1023,20 @@ class Spaces(Server):
         self.assertIn("◐  ", text)                                     # running (no letter yet)
         self.assertIn("○  ", text)                                     # idle
         self.assertNotRegex(text, r"[◐○◉✓✕] ⌘")                          # agents have no number
+        # The status is agent-status's @agent_show: a pause flag on an idle
+        # agent publishes paused (no fold of its own here) ...
+        self.t("set", "-w", "-t", self.M5, "@agent_paused", str(int(time.time())))
+        self.t("respawn-pane", "-k", "-t", d, f"bash {DASH}")
+        self.wait(lambda: "⏸  " in self.dash_text(d), True, timeout=6)
+        self.assertNotIn("○  ", self.dash_text(d))
+        # ... and while the publisher is down, no status at all (no stale
+        # guess), the agents still listed.
+        self.t("set", "-g", "@agent_status_down", "1")
+        self.t("respawn-pane", "-k", "-t", d, f"bash {DASH}")
+        self.wait(lambda: re.search(r"[◐○◉✓✕⏸]", self.dash_text(d)) is None
+                  and "q  tmux/fix the bar" in self.dash_text(d), True, timeout=6)
+        self.assertIn("3 agents · 1 shell · 1 parked", self.dash_text(d))
+        self.t("set", "-gu", "@agent_status_down")
         # The hints: two rows (3 agents leave one spare, and 140 columns fit
         # neither all of them on one row nor need any dropped from a row).
         self.assertIn("  ⌘1-9 space · ⌥W letter jump · ⌥W digit pin · ⌥W ⇧letter diff · ⌥` agent↔shell\n", text)
@@ -2082,8 +2096,14 @@ class Spaces(Server):
         self.t("set", "-w", "-t", self.M3, "@agent_key", ";s")
         r = self.script("preview-tab", "s:" + self.sid("main").lstrip("$"))
         self.assertRegex(r.stdout.split("\nagents\n")[0].splitlines()[2], r"^  ;s \S")
-        self.assertIn("  d  my.proj/Fix it  (needs-input)", agents)
+        self.assertIn("  d  my.proj/Fix it  (needs-you)", agents)     # the published @agent_show
         self.assertEqual(len(agents.strip().splitlines()), 3)
+        # The publisher down: no status rather than a stale one.
+        self.t("set", "-g", "@agent_status_down", "1")
+        r = self.script("preview-tab", "s:" + self.sid("main").lstrip("$"))
+        self.assertIn("  d  my.proj/Fix it\n", r.stdout)
+        self.assertNotIn("(", r.stdout.split("\nagents\n")[1])
+        self.t("set", "-gu", "@agent_status_down")
         Path(self.proj, "README").write_text("")
         r = self.script("preview-tab", "d:" + self.proj)
         self.assertEqual(r.stdout.strip(), "README")

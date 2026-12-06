@@ -185,22 +185,24 @@ VISIBLE=0
 render() {
   local out
   out="$(t display-message -p -t "$PANE" "S${US}#{pane_id}${US}#{session_name}${US}#{session_path}${US}#{@space_color}${US}#{@space_key}${US}#{pane_width}${US}#{pane_height}${US}#{&&:#{session_attached},#{window_active}}${US}#{?window_zoomed_flag,0,#{window_height}}" \
-    ";" list-windows -t "$PANE" -F "W${US}#{?#{&&:#{@agent_paused},#{m/r:^(done|idle)$,#{@agent_state}}},paused,#{@agent_state}}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_key}${US}#{@agent_summary}${US}#{window_name}${US}#{window_id}${US}#{@agent_child}${US}#{@agent_detail}" \
+    ";" list-windows -t "$PANE" -F "W${US}#{?#{@agent_state},a,}${US}#{?#{@agent_status_down},,#{@agent_show}}${US}#{?#{@agent_status_down},,#{@agent_glyph}}${US}#{@agent_key}${US}#{@agent_summary}${US}#{window_name}${US}#{window_id}${US}#{@agent_child}${US}#{@agent_detail}" \
     ";" list-windows -t "=stash" -F "P${US}#{@stash_origin}" 2>/dev/null)"
   [[ -n "$out" ]] || return 1
-  # W rows: the window id and @agent_child (its live parent's id: an
-  # external subagent, docs/agent-tab-indicator.md §8) ride BEFORE the free-
-  # text detail, so the read's last variable (j) still soaks up a detail that
-  # holds the separator itself.
+  # W rows: an agent (@agent_state set), then the status agent-status
+  # publishes (@agent_show, @agent_glyph; none while it is down, rather
+  # than a stale guess). The window id and @agent_child (its live parent's
+  # id: an external subagent, docs/agent-tab-indicator.md §8) ride BEFORE
+  # the free-text detail, so the read's last variable (j) still soaks up a
+  # detail that holds the separator itself.
   local kind me="" name="" path="" color="" key="" H=9 WH=0 a b c d e f g h i j
-  local -a A_STATE=() A_WF=() A_CUA=() A_KEY=() A_LABEL=() A_DETAIL=() A_WID=() A_UP=()
+  local -a A_SHOW=() A_GLYPH=() A_KEY=() A_LABEL=() A_DETAIL=() A_WID=() A_UP=()
   local shells=0 parked=0 origins=()
   while IFS="$US" read -r kind a b c d e f g h i j; do
     case "$kind" in
       S) IFS="$US" read -r me name path color key W H VISIBLE WH <<<"$a$US$b$US$c$US$d$US$e$US$f$US$g$US$h$US$i" ;;
       W)
         if [[ -n "$a" ]]; then
-          A_STATE+=("$a") A_WF+=("$b") A_CUA+=("$c") A_KEY+=("$d") A_LABEL+=("${e:-$f}")
+          A_SHOW+=("$b") A_GLYPH+=("$c") A_KEY+=("$d") A_LABEL+=("${e:-$f}")
           A_WID+=("$g") A_UP+=("$h") A_DETAIL+=("$i${j:+ $j}")
         else
           shells=$((shells + 1))
@@ -238,7 +240,7 @@ render() {
   # agents" are the tops, the children ride under them. Bash 3.2: no
   # associative arrays.
   local -a ORD=() DEP=() PLACED=()
-  local n=${#A_STATE[@]} i jj tops=0
+  local n=${#A_SHOW[@]} i jj tops=0
   for ((i = 0; i < n; i++)); do PLACED[i]=0; done
   dash_tree() {
     local at=$1 d=$2 k
@@ -325,13 +327,14 @@ render() {
       seg "" "  "; seg "$C_DIM" "+$((n - o)) more"; emit; rows=0; break
     fi
     i=${ORD[o]} dep=${DEP[o]}
-    st="${A_STATE[i]}"
+    st="${A_SHOW[i]}"
     if [[ "$st" == failed ]]; then glyph="✕" gc="$C_RED"
-    elif [[ "$st" == needs-* ]]; then glyph="◉" gc="$C_YEL"
-    elif [[ "$st" == done && -z "${A_WF[i]}" ]]; then glyph="✓" gc="$C_GRN"
-    elif [[ "$st" == running || -n "${A_WF[i]}" || -n "${A_CUA[i]}" ]]; then glyph="◐" gc="$C_PINK"
+    elif [[ "$st" == needs-you ]]; then glyph="◉" gc="$C_YEL"
+    elif [[ "$st" == done && "${A_GLYPH[i]}" != gear ]]; then glyph="✓" gc="$C_GRN"
+    elif [[ "$st" == working || "${A_GLYPH[i]}" == gear || "${A_GLYPH[i]}" == cua ]]; then glyph="◐" gc="$C_PINK"
     elif [[ "$st" == paused ]]; then glyph="⏸" gc="$C_VIO"
-    else glyph="○" gc="$C_DIM"; fi
+    elif [[ -n "$st" ]]; then glyph="○" gc="$C_DIM"
+    else glyph=" " gc=""; fi
     seg "" "  "; seg "$gc" "$glyph"; seg "" " "
     # (Padded to the widest key here: an overflow `;a` is two cells.)
     printf -v pk '%-*s' "$kw" "${A_KEY[i]}"

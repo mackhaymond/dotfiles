@@ -33,6 +33,7 @@ class OpencodeIndicatorTests(unittest.TestCase):
         self.state.write_text(json.dumps({"calls": [], "windows": {"@7": {}, "@99": {"@agent_state": "unrelated"}}}))
         self.script = self.root / "agent-tab-indicator.sh"
         shutil.copyfile(SOURCE, self.script)
+        shutil.copy(SOURCE.parent / "agent-core-lib.sh", self.root)
         for name, source in [("tmux", FAKE_TMUX), ("copilot", FAILING_COPILOT)]:
             path = self.bin / name
             path.write_text(source)

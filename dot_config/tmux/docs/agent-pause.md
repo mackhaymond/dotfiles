@@ -12,6 +12,7 @@ correction), so a fresh scan would resume the wrong set.
 | binding | `dot_config/tmux/agent-pause.conf` (sourced from `tmux.conf.tmpl`) |
 | script | `dot_config/tmux/scripts/executable_agent-pause.py` (python3, stdlib only) |
 | tests | `dot_config/tmux/tests/test_agent_pause.py` |
+| who is working | `dot_config/tmux/agent-state` (bin `agent-status`) |
 
 ## It asks first
 
@@ -25,88 +26,55 @@ cancel is `cancel`). Only the box's own exit code 42 counts as a yes: a popup
 that failed to open or lost its client sends nothing. The sidebar's click
 (`resume`), the notch and the opt-in popup's Enter do not ask.
 
-## What counts as working
+## Who it pauses
 
-It reads the per-window options that the tab indicator hooks and
-`agent-tab-watcher.sh` keep (see [agent-tab-indicator.md](agent-tab-indicator.md)):
+The script does not decide who is working. It asks agent-status
+(`AGENT_STATUS_BIN`, else `~/.local/bin/agent-status`) for two verdicts:
 
-| window option | meaning |
-|---|---|
-| `@agent_state` = `running` | a turn is in progress |
-| `@agent_workflow` non-empty | a background workflow or subagent is still out, even if the main agent is idle or done waiting for it |
-| `@agent_cua` non-empty | it is driving an app |
+- **`pausable`**: who gets the PAUSE. Read once per press from `agent-status
+  list --json`, then re-checked for the box's targets with one `agent-status
+  batch` after the yes. A window with a dialog on screen (a permission
+  prompt, a question) is never pausable, because the PAUSE would answer it.
+  An ask the agent raised with `agent-needs-you` puts nothing on screen, so
+  it does not block a pause, and it stays open through one: needs-you shows
+  above paused.
+- **`stopped_for_pause`**: whether a saved target has stopped (the popup's
+  `stopped ✓`, the sidebar's stopping/safe phases). A dialog counts as
+  stopped.
 
-Anything else is **not** working: `idle`, `done`, `needs-input`, and `failed`
-with neither flag. A `needs-input` agent is already blocked on Mack, and
-tmux-mcp would only hold the message behind its dialog anyway.
+If agent-status is missing or fails, the press refuses (`⏸ nothing paused:
+agent-status …`) and the popup shows `status unknown (agent-status failed)`
+rather than a stop. Nothing falls back to reading window options. The rules
+themselves (working, dialog, pausable, stopped_for_pause) are in
+`agent-state/src/verdict.rs`, specified in the agent-state contract §3
+(`~/.claude/projects/-Users-mackhaymond--config-tmux/pause-interrupt/audit/contract.md`).
+`dry-run` prints each skipped window with agent-status's reason.
 
-**The agent pane** in a working window is the one tmux-mcp itself recognises
-as an agent. That is a pane named by the `env.tmux_pane` of a live
-`claude-<pid>.json`, `codex-<pid>.json`, `opencode-<pid>.json` or
-`grok-<pid>.json` record in
-tmux-assistant-resurrect's directory, found the same way and in the same search
-order as tmux-mcp's `readAgents`. An opencode record counts only when its
-process is the interactive TUI, never `opencode serve`, `web`, `attach` and the
-like (the same argv rule as agent-tab-watcher.sh). A grok record
-(grok-session-track.sh writes it at the TUI's SessionStart) is dropped only
-for a headless argv (`grok -p`, `--single`, `--prompt-*`, help or version:
-`grok_tui_args` with `recorded=True`, since the record itself proves a TUI
-against a prompt `ps` makes read like a subcommand). **Grok's compat Claude
-hooks** (on unless `GROK_CLAUDE_HOOKS_ENABLED=0`) make the resurrect plugin
-file a Grok session as `claude-<pid>.json`, recognisable by `"tool":"grok"`
-or Grok's camelCase `hookEventName`, which no Claude payload has. The pid
-decides (tmux-mcp's `readAgents` guard, ported): a grok process makes it the
-grok record it really is (TUI rule and all); anything else, e.g. a `grok -p`
-in a Claude tab's Bash tool that overwrote THAT Claude's record, stays a
-claude record with its session id unknown (Claude's own sessions file can
-still name it). `message_agent` refuses any
-pane without such a record. If a window has no record, the script falls back to
-a pane whose command looks like an agent (`claude`, `codex`, Claude's
-version-named binary, or `opencode` / grok in a window marked `@agent_kind
-opencode` / `grok`, which tmux-mcp also accepts without a record). Grok's
-`pane_current_command` is its p_comm cut to 15 (`grok-macos-aarc`), so that
-match is a prefix past the platform word (`GROK_CMD`); like opencode it
-counts only in a grok window, because `grok -p` and `grok sessions` look the
-same there. **Copilot and agy** (2026-11-10): a `copilot-<pid>.json` /
-`agy-<pid>.json` record (copilot-agy-session-track.sh; resurrect-cadence.md
-"Copilot and agy sessions") counts when its pid is that CLI's TUI
-(`copilot_tui_args` / `agy_tui_args`, the watcher's rule, ported); without
-one (Copilot files its session only at the first prompt) a `copilot` /
-`agy` pane is the command fallback in a window marked with that kind only
-(`copilot -p`, `agy --print` share the comm; `MARKED_KINDS`). tmux-mcp
-accepts both the same way, and its draft guard reads their prompt boxes, so
-PAUSE/RESUME land as a bracketed paste like the others'. They never carry a
-rate-limit mark (usage limits there are a plain `failed`), and `cswap_blind`
-counts them out of any account switch. The other fallback deliveries
-will probably be refused, and they show up as failures. Pausing an OpenCode
-agent is the same text message as for the others, with no signal sent. A working window with
-neither is reported as "no agent pane", on the key's message line and in
-`dry-run`.
+**The agent pane** in a pausable window is the one tmux-mcp recognises as an
+agent: the pane named by `env.tmux_pane` in a live `<kind>-<pid>.json`
+record (claude, codex, opencode, grok, copilot, agy) in
+tmux-assistant-resurrect's directory, found as tmux-mcp's `readAgents` finds
+it. Opencode, grok, copilot and agy records count only for the interactive
+TUI, never a server or headless run (`grok -p`, `copilot -p`, `agy
+--print`). A `claude-<pid>.json` written by Grok's compat hooks
+(`"tool":"grok"` or a camelCase `hookEventName`) is a grok record only when
+its pid is a grok process. With no record, the script falls back to a pane
+whose command looks like an agent (`AGENT_CMD`; opencode, grok, copilot and
+agy only in a window whose `@agent_kind` names that kind, `MARKED_KINDS`).
+tmux-mcp may refuse such a delivery, and it then shows as a failure. A
+pausable window with no agent pane is reported as "no agent pane" on the
+key's message line and in `dry-run`. Every kind gets the same text message;
+no signal is ever sent.
 
 ### External subagents
 
-A child tab opened by `agent-spawn` (agent-tab-indicator.md §8, "External
-subagents") is an agent window of its own, so the rule above applies to it
-as is. What changes is its parent (plan §2.5, "Pause all"):
-
-| window | pause press |
-|---|---|
-| a working child (`@agent_child` set) | paused like any working agent, alone or with its family; its saved target also records `parent` (the live parent's window id) for the log |
-| a parent running a turn of its own | paused as usual; its busy children are working agents too, so they are paused with it |
-| a parent held ONLY by its children: `@agent_kids_hold` set, a busy child (`@agent_kids_sub`'s second number, else `@agent_kids`'), no `@agent_cua` | **not** paused. Its own turn is over (the Stop was held for the children), so its `running` and its gear are the hold, and a PAUSE would land as a new prompt on a finished turn. Its busy children get the PAUSE instead; once every busy child is paused, the watcher's PAUSED DRAIN shows the parent `paused` |
-| a child that asks (`needs-input`) | not working, as for any agent; it is the parent's ask |
-
-`held_by_kids` in the script is that third row; `dry-run` lists such a parent
-under "skipped, not working" as `held by N subagents`, so the dry run stays
-the safe way to check who would be told. The RESUME goes to the saved set,
-so it mirrors the pause: the children come back, the held parent is never
-messaged, and the watcher puts it back to `running` as soon as a child runs
-again. Pausing one child alone (a rate-limited child, say) touches nothing
-else in its family.
-
-One limit: `@agent_workflow` is one gear for a native background workflow
-and for busy children, so a held parent that ALSO has a native workflow out
-is not messaged either; its children still are.
+A child tab opened by `agent-spawn` is its own pause target; its saved
+target also records `parent` (the live parent's window id) for the log. A
+parent whose only work out is busy children is not pausable (`held only by
+its subagents (they are paused instead)`): the children get the PAUSE, and
+once none is running or asking, agent-status shows the parent paused. A
+parent with work of its own out is paused too. The RESUME goes to the saved
+set, so a held parent is never messaged.
 
 ## Messages and delivery
 
@@ -136,14 +104,11 @@ urgent and waits for a clear box as before.
   would be left broken: finish or undo the one edit in flight so no file is
   half-written, stop your own dev servers and long jobs, and stop subagents and
   workflows now. A message reaches a subagent only after its current tool call,
-  so one in a long build kept a pause waiting for minutes (2026-10-19): stop it
-  outright (TaskStop) and kill its pty, noting where it was for the RESUME.
-  **In that order** (2026-10-25): agent k killed its shells first, a workflow
-  agent still alive re-created one 9 s later with a `sleep 240` poll, and the
-  TaskStop that followed cancelled the agent's call but not the command, so
-  k's tab read `running` (a busy pty, agent-bg-pending) for 6.5 min. Start nothing else (no edits, tests, builds, commits
-  or pushes), reply in 2-3 lines with where you stopped and what's next, and
-  stay stopped until RESUME.
+  so stop it outright (TaskStop) FIRST and only then kill its pty (a live
+  subagent re-creates a killed shell), noting where it was for the RESUME.
+  Start nothing else (no edits, tests, builds, commits or pushes), reply in
+  2-3 lines with where you stopped and what's next, and stay stopped until
+  RESUME.
 - **RESUME**: pick up from the noted next steps, and restart anything you
   stopped if you still need it.
 
@@ -225,11 +190,11 @@ popup instead:
 
 - **PAUSE popup** (peach `#fab387`). A block-letter **PAUSING** banner sits
   over one live row per agent: its label, its location, and one of
-  `pausing…`, `held (draft in box)`, `stopped ✓`, `failed`, `gone`, or
-  `not messaged (no agent pane)`. Rows are re-read from the window options
-  once a second. When none of `@agent_state`=running, `@agent_workflow` or
-  `@agent_cua` holds any more for every row (failed and gone rows count as
-  settled), the banner flips to **SAFE TO CLOSE** and the tint turns green.
+  `pausing…`, `held (draft in box)`, `stopped ✓`, `failed`, `gone`,
+  `not messaged (no agent pane)`, or `status unknown (agent-status failed)`.
+  Once a second one `agent-status batch` asks each row's `stopped_for_pause`.
+  When every row is stopped, failed, gone or not messaged, the banner flips
+  to **SAFE TO CLOSE** and the tint turns green; an unknown row holds it.
   The time since the press is shown. After 3 minutes with agents still
   pausing, a line reads `still working: <names> — close anyway or wait`. This
   is the popup Mack closes the lid on, and it stays open across the sleep
@@ -284,11 +249,12 @@ Everything lives in `~/.local/state/agent-pause/` (override:
 
 | file | contents |
 |---|---|
-| `paused.json` | while paused: `paused_at` plus `targets`, one entry per agent the PAUSE reached (`pane_id`, `window_id`, `location`, `label` (= `@agent_summary`), `kind`, `session_id`, `pid`, `why`, `result`, and after a resume miss `miss_count` and `first_miss_at`). Also `resume_attempts`, plus `failed` and `unidentified` (kept for the record). Written atomically. |
+| `paused.json` | while paused: `paused_at` plus `targets`, one entry per agent the PAUSE reached (`pane_id`, `window_id`, `location`, `label` (= `@agent_summary`), `kind`, `session_id`, `pid`, `pane_pid`, `pane_cmd`, `why` (agent-status's), `result`, `parent` for a child, and after a resume miss `miss_count` and `first_miss_at`). Also `resume_attempts`, plus `failed` and `unidentified` (kept for the record). Written atomically. |
 | `paused.last.json` | the latest resume attempt: the saved state it started from, plus `resumed_at`, `resume` (every target's result), `still_paused` (how many stayed in `paused.json`) and `resume_attempts` |
 | `progress.json` | the press in flight, or the last one, for the popup: `press`, `mode`, `done`, `outcome` (`paused`/`failed`, or `resumed`/`not_resumed`/`failed`), `message`, and `targets` with `result` (`sending` until it lands). **Display data only**: the toggle never reads it. |
 | `log` | one JSON line per press (mode, the message shown, every target and its result), plus a `popup` line with the geometry. Rolled to `log.1` at 1 MB. |
 | `lock` | `flock`ed for the whole press |
+| `view.pid` | the open PAUSE popup's pid, while it is up |
 | `limited.json` | the rate-limited set (see "Rate-limited agents"): `targets`, one per limited agent window (`pane_id`, `window_id`, `session_id`, `kind`, `label`, `resets_at`, `type`, `since`, `account` (never on a grok target), `attempts`, and once they happen `lifted_at`, `resumed_at`, `last_attempt`, `last_result`; plus `location`, `pane_pid` and `pane_cmd` for `locate`; `held_at` while a held RESUME may still be queued in tmux-mcp, with `held_why`, tmux-mcp's reason; `dialog` `{at, choice, result}`, the last answer to Claude's limit dialog). Written atomically. Separate from `paused.json`: a limited agent is never in the pause key's saved set. |
 | `limit.lock` | `flock`ed while `limited.json` is read, changed and written (`limit-add`, `limit-tick`, `limit-resume`, and a resume press's limit half, after it has released the pause lock). Never the same lock as the pause key's, and never held together with it. |
 
@@ -309,26 +275,27 @@ whole saved set has stopped and kept until the resume.
 | `@agent_state` = `paused` | the tab hook: wherever a turn end would write `done` or `idle`, or do a quiet restore, while `@agent_paused` is set. `needs-input` and `failed` are written as always: only Mack can answer, and a failure must show. | the agent has stopped for the pause |
 | `paused` → `idle` | agent-pause.py, when it clears the flag for a resume (the RESUME's prompt then makes it `running`); back to `paused` if that RESUME is refused | |
 
-Every reader:
+Surfaces read these options through agent-status, which folds them into
+its `show` verdict (contract §3), published as `@agent_show paused` and the
+`⏸` glyph. It also shows `paused` for a flagged window whose turn has ended
+as `done` or `idle`, so a tile is right before the hook writes `paused`.
 
-- `paused` is not working (agent-pause's own rule, and the safe-to-close
-  check) and not attention. It never appears in NEEDS YOU, ⌥S, agent-jump or
-  the mru tiers, and it gets no done notification and no per-agent glow.
+- `paused` is not working and not attention. It never appears in NEEDS YOU,
+  ⌥S or agent-jump, and it gets no done notification and no per-agent glow.
 - The watcher's reconciles (the seen-it discharge, the stuck-`running`
   reconcile, the idle seed) leave `paused` alone.
 - **Display:** `⏸` in violet `#7f6bff` on the tab, the sidebar tile, the
   agent menu, the space dashboard and CuaNotch's row. It is the same colour on
   every surface (cua-notch `dev/check-invariants` §65 enforces it), and the
   sidebar's banners use it too (a dimmer `#6c5bd9` while pausing or
-  resuming). It was lavender `#b4befe`, then Mack asked for something more
-  interesting; `#9d6bff` was 2.8° from CuaNotch's backup-running violet, so
-  the two rings would have looked the same. Readers
-  also count `@agent_paused` with `done` or `idle` as paused (the sidebar
-  does, b1e2795), so a tile is right even before the hook writes `paused`.
+  resuming). Keep it away from CuaNotch's backup-running violet: `#9d6bff`
+  was 2.8° from it, so the two rings looked the same.
 - agent-pause.py posts `notifyutil -p com.mackhaymond.tmux.agent-state`
-  after setting or clearing the flag, so the sidebar redraws at once.
-- **All paused** = `paused.json` lists targets and none of their windows is
-  working (the sidebar's safe and ready phases).
+  (`$AGENT_STATE_NOTICE`) after setting or clearing the flag, so agent-status
+  republishes and the sidebar and CuaNotch redraw at once.
+- **All paused** = `paused.json` lists targets and every one of their
+  windows is `stopped_for_pause` or gone (the sidebar's safe and ready
+  phases).
 - **The notch, two phases** (Mack, 2026-10-19: "pulse while it's pausing and
   some strong solid glow of another color when it's done"; cua-notch
   fffa8f1). **Pausing** (a pause press in flight, or a saved target still
@@ -413,17 +380,17 @@ ways out besides the resume:
 ## In the sidebar
 
 Mack closes the popup (Esc) or a tab and still wants to see where the pause
-stands, so the sidebar (agent-ui) shows it too. It reads the files above plus
-its own window options; the script publishes nothing extra. Phases, first
-match wins:
+stands, so the sidebar (agent-ui) shows it too. It reads the files above and
+judges each target's window with the agent-state library's
+`stopped_for_pause`, run on its own snapshot. Phases, first match wins:
 
 | phase | when | shows |
 |---|---|---|
 | resuming | `progress.json`: `mode` resume, `done` false | resuming N agents… |
 | pausing (sending) | `progress.json`: `mode` pause, `done` false | pausing, sending to N agents (K of N done; K = targets whose `result` is no longer `sending`) |
 | ready to resume | `paused.json` has targets AND the last wake (`sysctl kern.waketime`) is after `paused_at` | N agents paused, prefix P (or a click) resumes; their labels |
-| pausing (stopping) | `paused.json` has targets and any target window is still WORKING (`@agent_state` running, `@agent_workflow` or `@agent_cua` set) | pausing, K of N stopped; who is still working |
-| safe to close | `paused.json` has targets, none working, no wake since `paused_at` | paused, safe to close |
+| pausing (stopping) | `paused.json` has targets and a target window is not yet `stopped_for_pause` | pausing, K of N stopped; who is still working, and apart from them the ones whose PAUSE tmux-mcp holds, with its reason |
+| safe to close | `paused.json` has targets, all stopped, no wake since `paused_at` | paused, safe to close |
 | (nothing) | no `paused.json` and no press in flight | nothing |
 
 A target's window is its `window_id`; after a resurrect restore that may be
@@ -868,9 +835,10 @@ tmux-mcp's line).
 
 ### With the pause key
 
-- **Pause** never targets a limited window: it is not working, even with a
-  workflow still out (that one is limited too). Only its own RESUME's turn
-  (running, `@agent_limit` kept) is working, and is paused like any other.
+- **Pause** never targets a limited window between turns: agent-status
+  calls it not pausable (`rate-limited`), even with background work still
+  out. Only a turn running over the limit (its own RESUME's, `@agent_limit`
+  kept) is pausable, and is paused like any other.
 - **Resume** (prefix P, the sidebar's banner, Enter in the popup): a saved
   target whose window now carries `@agent_limit` and is **not running** (its
   PAUSE reply's turn hit the limit) gets **no** pause RESUME, which would
@@ -927,7 +895,8 @@ an older tmux-mcp). The pure rules (`Units`:
 | tmux-mcp refusing connections, before anything was sent | `… tmux-mcp unreachable (…), fix: launchctl kickstart -k gui/501/com.mackhaymond.tmux-mcp` | pause writes nothing; resume keeps `paused.json`, so the next press retries |
 | tmux-mcp not answering `initialize` (nothing sent yet) | `… no reply from tmux-mcp (…)`, with **no** kickstart advice: a kickstart drops the messages tmux-mcp is holding | same as above |
 | token missing or rejected | `tmux-mcp token missing …` / `rejected the token …` | same as above |
-| a message went out but no reply came back (timeout after 60 s, reset, malformed HTTP) | `… · n unconfirmed` | counted as reached and saved (see the toggle rule) |
+| agent-status missing or failing | `⏸ nothing paused: agent-status …` (`dry-run`: `cannot tell who is working: …`, exit 1) | nothing sent, nothing written |
+| a message went out but no reply came back (timeout after 60 s, reset, malformed HTTP) | `… · n unconfirmed (no reply…)` | counted as reached and saved (see the toggle rule) |
 | some deliveries refused | `… · FAILED n: labels` | pause saves only the reached ones; resume keeps the failed ones for a retry (see "When a miss is dropped") |
 | a saved agent's pane is gone | `… · gone n: labels` | kept for a retry; dropped after 2+ misses spanning 60 s |
 | double press | `pause key busy` (the second press sends nothing) | untouched |
@@ -952,8 +921,8 @@ to 30 s) instead of blinking shut.
 `agent-pause.py resume <client_name>` is the key's resume half alone (same
 popup), and does nothing when nothing is saved. The sidebar's click uses it.
 
-`dry-run` only reads tmux and the session records. It takes no lock, opens no
-MCP connection and writes nothing.
+`dry-run` only reads (tmux, the session records, agent-status, the state
+files). It takes no lock, opens no MCP connection and writes nothing.
 
 Tests use a private tmux server under its own `TMUX_TMPDIR`, a stub MCP
 server, and a private HOME and state dir, never the live server or port 7998.

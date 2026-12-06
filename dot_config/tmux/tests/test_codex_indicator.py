@@ -177,6 +177,7 @@ class IndicatorIntegrationTests(unittest.TestCase):
         self.owners.write_text("{}")
         self.script = self.root / "agent-tab-indicator.sh"
         shutil.copyfile(SOURCE, self.script)
+        shutil.copy(SOURCE.parent / "agent-core-lib.sh", self.root)
         for name, source in [("tmux", FAKE_TMUX), ("codex-terminal-owner", FAKE_OWNER), ("copilot", FAKE_COPILOT),
                              ("ai-exec", FAKE_AI_EXEC),
                              ("ps", FAKE_PS), ("stat", FAKE_STAT)]:

@@ -2366,8 +2366,10 @@ cmd_preview_tab() {
     d:*) preview_dir "${key#d:}"; return 0 ;;
     *) return 0 ;;
   esac
+  # An agent's status is the @agent_show agent-status publishes; none while
+  # it is down (@agent_status_down), rather than a stale guess.
   local sid="\$${key#s:}" rows k home letter summary state wname cmd path
-  rows="$(t list-windows -t "$sid" -F "#{?#{@agent_state},a,s}${US}#{@space_home}${US}#{@agent_key}${US}#{@agent_summary}${US}#{@agent_state}${US}#{window_name}${US}#{pane_current_command}${US}#{pane_current_path}" 2>/dev/null)" || return 0
+  rows="$(t list-windows -t "$sid" -F "#{?#{@agent_state},a,s}${US}#{@space_home}${US}#{@agent_key}${US}#{@agent_summary}${US}#{?#{@agent_status_down},,#{@agent_show}}${US}#{window_name}${US}#{pane_current_command}${US}#{pane_current_path}" 2>/dev/null)" || return 0
   local n=0 mark sep
   # Shells as the status line marks them: home unlettered (⌘N reaches it),
   # the others by their ⌥W letter, · until they have one.
@@ -2385,7 +2387,7 @@ cmd_preview_tab() {
     [[ "$k" == a ]] || continue
     n=$((n + 1))
     sep="  "; [[ "$letter" == \;? ]] && sep=" "
-    printf '  %s%s%s  (%s)\n' "${letter:--}" "$sep" "${summary:-$wname}" "$state"
+    printf '  %s%s%s%s\n' "${letter:--}" "$sep" "${summary:-$wname}" "${state:+  ($state)}"
   done <<<"$rows"
   ((n)) || printf '  none\n'
 }

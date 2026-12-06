@@ -14,7 +14,7 @@ use crate::notice;
 use crate::obj;
 use crate::record::Record;
 use crate::tmux::{one_line, Tmux};
-use crate::verdict::{self, Busy};
+use crate::verdict;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -29,10 +29,6 @@ pub const STATUS_DIR_ENV: &str = "AGENT_STATUS_DIR";
 /// Section 6 `pause.phase`: a press is in flight while `progress.json` has
 /// `done:false` and its mtime age < 600 s (PY:2202).
 pub const PRESS_TTL: f64 = 600.0;
-/// Section 5.3 timeouts: 2 s while any record depends on a clock or a
-/// harness file, else 30 s.
-pub const FAST_TICK_MS: u64 = 2_000;
-pub const SLOW_TICK_MS: u64 = 30_000;
 /// Section 5.3: "tmux unreachable 30 times in a row and for >= 60 s".
 pub const GONE_TRIES: u32 = 30;
 pub const GONE_SECS: u64 = 60;
@@ -83,23 +79,14 @@ pub struct World {
 /// unreachable: ..." text (section 4: exit 2, nothing on stdout).
 pub fn observe(tmux: &Tmux, cache: &mut HarnessCache) -> Result<World, String> {
     let raw = tmux.snapshot().map_err(|e| format!("{UNREACHABLE}{e}"))?;
-    Ok(derive_world(input::rows(&raw), cache))
-}
-
-/// Section 5.3 timeout path: re-derive from `last.rows` with re-read
-/// harness / pause files and a new now (0 forks).
-pub fn rederive(last: &World, cache: &mut HarnessCache) -> World {
-    derive_world(last.rows.clone(), cache)
-}
-
-fn derive_world(rows: Vec<WindowRow>, cache: &mut HarnessCache) -> World {
+    let rows = input::rows(&raw);
     cache.scan();
     let harness = cache.records();
     let files = files::read(&files::pause_dir());
     let now = clock::now_secs();
     let start_time = rows.iter().find_map(|r| r.start_time);
     let records = verdict::derive(&rows, &harness, &files, now);
-    World { rows, records, files, start_time, now }
+    Ok(World { rows, records, files, start_time, now })
 }
 
 /// Section 4 TARGET -> the index of its record in `world.records`: `@N`
@@ -567,19 +554,6 @@ pub fn publish_world(tmux: &Tmux, cache: &mut HarnessCache) -> Result<(World, Ve
     Ok((world, lines))
 }
 
-/// Section 5.3: a record depends on a clock or a harness file (the 2 s
-/// tick): a claude record with `S` running/done/needs-input, a fresh
-/// `pend`, a `starting` child; also a pause press in flight (its phase
-/// expires by the clock).
-pub fn needs_fast_tick(world: &World) -> bool {
-    world.records.iter().any(|r| {
-        r.tracked
-            && ((r.kind == "claude" && matches!(r.legacy_state.as_str(), "running" | "done" | "needs-input"))
-                || r.v.busy.value == Busy::Starting)
-    }) || world.rows.iter().any(|row| !row.pending.is_empty() && row.pend(world.now).is_some())
-        || press_in_flight(&world.files, clock::now()).is_some()
-}
-
 /// Section 5.3's exit rule: tmux unreachable [`GONE_TRIES`] times in a row
 /// and for >= [`GONE_SECS`].
 #[derive(Debug, Default, Clone)]
@@ -633,7 +607,7 @@ fn server_listening(sock: &Path) -> bool {
 /// write that posted no notice is published within about this long. Cost:
 /// one `tmux list-windows -a` per period; nothing is written when nothing
 /// changed (the option diff and the snapshot comparison).
-pub const BACKSTOP_MS: u64 = FAST_TICK_MS;
+pub const BACKSTOP_MS: u64 = 2_000;
 
 /// The daemon's state between wakes.
 struct Daemon<'a> {
@@ -669,13 +643,13 @@ impl Daemon<'_> {
             .is_none_or(|t| at.duration_since(t) + Duration::from_millis(50) >= Duration::from_millis(BACKSTOP_MS))
     }
 
-    /// The timeout path. The backstop first: a full publish whenever the
-    /// last one is [`BACKSTOP_MS`] old, so a raw write that posted no notice
-    /// (or a harness file change on any window) is published within about
-    /// 2 s; the option diff and the snapshot comparison keep it write-free
-    /// when nothing changed. Otherwise (a wake soon after a notice publish)
-    /// re-stat files, re-derive from the last snapshot, and publish only if
-    /// an output would change (0 forks otherwise).
+    /// The timeout path: a full publish whenever the last one is
+    /// [`BACKSTOP_MS`] old, so a raw write that posted no notice (or a
+    /// harness file change on any window) is published within about 2 s; the
+    /// option diff and the snapshot comparison keep it write-free when
+    /// nothing changed. A notice wake never comes here (it publishes), and
+    /// [`timeout`](Self::timeout) runs to the backstop, so a wake that is not
+    /// yet due (none in practice) just waits out the rest.
     fn tick(&mut self) {
         if self.world.is_none() {
             return self.publish();
@@ -691,30 +665,12 @@ impl Daemon<'_> {
             return;
         }
         if self.gone.failing() || self.full_due(Instant::now()) {
-            return self.publish();
-        }
-        let Some(last) = &self.world else { return };
-        let fresh = rederive(last, &mut self.cache);
-        let now = clock::now();
-        let differs = !changes(&fresh).is_empty() || {
-            let prev = read_snapshot(&self.dir);
-            snapshot_differs(
-                prev.as_ref(),
-                &server_value(self.tmux, &fresh),
-                &pause_value(&fresh, now, clock::woke_at()),
-                &agents_value(&fresh, false),
-            )
-        };
-        if differs {
             self.publish();
-        } else {
-            self.world = Some(fresh);
         }
     }
 
     /// Until the next backstop publish (at most [`BACKSTOP_MS`], at least
-    /// 50 ms). The old 2 s / 30 s split ([`needs_fast_tick`]) is subsumed:
-    /// the backstop's period is the fast tick.
+    /// 50 ms).
     fn timeout(&self) -> Duration {
         let period = Duration::from_millis(BACKSTOP_MS);
         let left = self.last_full.map_or(Duration::ZERO, |t| period.saturating_sub(t.elapsed()));
@@ -867,7 +823,7 @@ pub fn serve(tmux: &Tmux, args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::files::PausedTarget;
-    use crate::verdict::{Glyph, ShowValue, Tint};
+    use crate::verdict::{Busy, Glyph, ShowValue, Tint};
 
     fn rec(w: &str, session: &str, index: i64, tracked: bool) -> Record {
         let mut r = Record { window_id: w.into(), session: session.into(), window_index: index, tracked, ..Record::default() };

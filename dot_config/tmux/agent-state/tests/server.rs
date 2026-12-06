@@ -821,7 +821,9 @@ fn serve_backstop_publishes_raw_writes_without_a_notice() {
     s.set(&w, &kv(&[("@agent_paused", &(now() - 5).to_string())]));
     let took = within(5, || s.derived(&w)["show"] == "paused").expect("not published within 5 s without a notice");
     assert!(took <= Duration::from_millis(2_600), "took {took:?}, the backstop is 2 s");
-    assert!(s.gen() > gen);
+    // The same publish rewrites the snapshot just after the options: a read
+    // in between sees the new options and the old gen.
+    within(1, || s.gen() > gen).expect("the backstop publish did not rewrite the snapshot");
     assert!(d.running());
 }
 

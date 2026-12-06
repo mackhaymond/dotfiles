@@ -124,6 +124,7 @@ class WatcherEnv:
             body = body.replace(old, new)
         self.script.write_text(body)
         shutil.copy(LIB, scripts / "agent-session-lib.sh")
+        shutil.copy(SCRIPTS / "agent-core-lib.sh", scripts)
         for name, text in (("tmux", FAKE_TMUX), ("ps", FAKE_PS), ("pgrep", FAKE_PGREP)):
             f = self.bin / name; f.write_text(text); f.chmod(0o755)
         self.procs = self.dir / "procs"; self.procs.write_text(jw.DEFAULT_PROCS)

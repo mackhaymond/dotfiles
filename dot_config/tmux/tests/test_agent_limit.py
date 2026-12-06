@@ -45,6 +45,7 @@ TZ_NAME = "America/Los_Angeles"
 TZ = ZoneInfo(TZ_NAME)
 TMUX_CONF = ao.SCRIPTS.parent / "tmux.conf.tmpl"
 WATCHER = ao.SCRIPTS / "executable_agent-tab-watcher.sh"
+CORE_LIB = ao.SCRIPTS / "agent-core-lib.sh"
 MARK_ORDER = ["@agent_paused", "@agent_limit", "@agent_detail_kind", "@agent_detail",
               "@agent_turn_result", "@agent_since", "@agent_state"]
 LABEL = {"five_hour": "session limit", "seven_day": "weekly limit", "seven_day_opus": "Opus weekly limit",
@@ -607,18 +608,11 @@ class CodexStopTests(LimitHookHarness):
 
 
 class LimitCoreTests(unittest.TestCase):
-    def test_limit_core_is_byte_identical(self):
-        pat = re.compile(r"^# >>> LIMIT CORE >>>.*?^# <<< LIMIT CORE <<<$", re.S | re.M)
-        a = pat.search(ao.INDICATOR.read_text()).group(0)
-        b = pat.search(WATCHER.read_text()).group(0)
-        self.assertEqual(a, b)
-
     def run_core(self, cases):
-        core = re.search(r"^# >>> LIMIT CORE >>>.*?^# <<< LIMIT CORE <<<$", ao.INDICATOR.read_text(),
-                         re.S | re.M).group(0)
-        script = core + "\n" + "\n".join(
+        """limit_text from agent-core-lib.sh, the one copy both scripts source."""
+        script = '. "$1"\n' + "\n".join(
             'limit_text %d %s %d; printf "%%s\\n" "$LIM_TXT"' % (r, t, now) for r, t, now in cases)
-        out = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
+        out = subprocess.run(["bash", "-c", script, "_", str(CORE_LIB)], text=True, capture_output=True,
                              env=dict(os.environ, TZ=TZ_NAME), timeout=5)
         return out.stdout.splitlines()
 
@@ -642,16 +636,16 @@ class LimitCoreTests(unittest.TestCase):
         self.assertRegex(want[4], r"resets [A-Z][a-z]{2} \d{1,2} 11:00 PM$")
 
     def test_limit_text_formats(self):
-        core = re.search(r"^# >>> LIMIT CORE >>>.*?^# <<< LIMIT CORE <<<$", ao.INDICATOR.read_text(),
-                         re.S | re.M).group(0)
         now = int(time.time())
         cases = [(now + 300, "five_hour"), (now + 2 * 86400, "seven_day"), (now + 10 * 86400, "codex"),
                  (0, "model"), (now + 86400, "seven_day_opus"), (0, "grok"), (now + 3600, "grok")]
-        script = core + "\n" + "\n".join(
-            'limit_text %d %s %d; printf "%%s\\n" "$LIM_TXT"' % (r, t, now) for r, t in cases)
-        out = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
-                             env=dict(os.environ, TZ=TZ_NAME), timeout=5)
-        self.assertEqual(out.stdout.splitlines(), [ltext(r, t, now) for r, t in cases])
+        self.assertEqual(self.run_core([(r, t, now) for r, t in cases]), [ltext(r, t, now) for r, t in cases])
+
+    def test_both_scripts_source_the_one_core(self):
+        for script in (WATCHER, ao.INDICATOR):
+            text = script.read_text()
+            self.assertIn('. "$CORE_LIB"', text, script.name)
+            self.assertNotRegex(text, r"(?m)^(limit_text|codex_limit_parse|slot_lock|reconcile_slots)\(\)", script.name)
 
 
 # ------------------------------------------------------------ the watcher

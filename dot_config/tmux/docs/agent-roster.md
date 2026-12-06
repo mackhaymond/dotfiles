@@ -53,14 +53,11 @@ Python function each one was ported from); the script is in git history.
   "The paused state"): a state of its own, `⏸` in electric violet (`violet`,
   `#7f6bff`, the same on every surface; it was lavender `#b4befe`) on the
   row's glyph, its letter badge and a `⏸ N paused` header count (between working and idle). Paused is
-  `@agent_state` `paused`, or `done` / `idle` on a window whose
-  `@agent_paused` is set (before the tab hook writes `paused`); a window
-  still running or asking with the flag keeps its live state. Never in
-  NEEDS YOU, the Needs you or Active filters, never done-green; ranked with
-  the quiet states. agent-ui folds it in where it parses a row
-  (`model::paused_state`, so every reader sees one state), reading
-  `#{@agent_paused}` in its window format (then the limit's two fields,
-  below).
+  the agent-state library's `show` verdict `paused` (contract §3; agent-ui
+  derives it from its own snapshot in `status.rs` and reads it through
+  `Window::show`); a window still working or asking with the pause flag
+  keeps its live state. Never in NEEDS YOU, the Needs you or Active
+  filters, never done-green; ranked with the quiet states.
 - **Rate-limited** (see [Rate-limited agents](#rate-limited-agents)): a
   paused agent with `@agent_limit`. Its glyph and letter badge are the limit
   mark in peach, the header counts it apart (`󱎫 N limit`, the paused count
@@ -188,10 +185,11 @@ is missing (the agent-ui `if-shell` block re-binds `a` and `C-a`,
 
 - **Rows**: sessions by `session_last_attached`, newest first (ties by name,
   like the script's `sort -k1,1nr`), minus the client's own session and
-  `scratch`, `agents`, `tasks`, `stash`. Each row: the name, then the agent
-  rollup exactly as the script's `decorate()` computes it: a ● in the colour
-  of the most urgent window (failed red > needs-input yellow > done green,
-  not while `@agent_workflow` is set > in flight pink > idle overlay), then
+  hidden ones (`@space_hidden`, or a name in `@space_hidden_sessions`). Each
+  row: the name, then the agent rollup exactly as the script's `decorate()`
+  computes it from `@agent_show`: a ● in the colour of the most urgent
+  window (failed red > needs-you yellow > done green > working pink > idle
+  overlay; a child counts only while it asks or failed), then
   `N needs you · M working` or `N idle`. The dot does not pulse (the
   script's static colours, not the core's `dot_color`). Unit tests run the
   script's own `decorate()` and list pipeline (tmux faked) and diff them.
@@ -991,8 +989,8 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
   lift marks the client's own shell row and, while the client is on its
   space's home, that space's header.
 
-- **The second line** (`layout::second_line`): a WORKING agent's live
-  activity, a few words of what it does right now, after a blue `›`
+- **The second line** (`layout::says`; the blurb is `sidebar/activity.rs`'s):
+  a WORKING agent's live activity, a few words of what it does right now, after a blue `›`
   (`Running cargo test`, `Editing layout.rs`, a Bash or Agent call's own
   `description`, an in-progress todo's `activeForm`, `Thinking…` before its
   first tool call), changing as the turn goes on, like Claude's subagent
@@ -1115,8 +1113,9 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
   ` N selected  j/k extend · ⏎ park · m move · x close · esc cancel` (as
   many keys as fit). x closes the selected tabs once confirmed: a small
   popup says what is at stake, e.g. `close 3 tabs (2 agents, 1 working,
-  1 needs input)? · home stays` (working counted as this sidebar does,
-  `model::in_flight`; a needs-input agent counts as that, not both), over
+  1 needs input)? · home stays` (stash.sh `sel_kill_survey`: working is
+  `@agent_state` running or a workflow or cua flag; a needs-input agent
+  counts as that, not both), over
   `⇧Y close 3 tabs · any other key cancels`, and reads one key. ⇧Y closes
   each tab through closed-tabs.sh (CMD+Z reopens it) and ends the
   selection; every other key, y, ⏎, Esc and q included, cancels, is
@@ -1556,10 +1555,10 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
   banner; its record-only rows (a pause's `unidentified`, a resume's
   `gone`) are not counted. A wake OR a boot after `paused_at` is ready. A
   tmux server started after `paused_at` numbers windows from @0 again, so
-  then every saved `window_id` counts as gone. WORKING is the script's rule on the RAW snapshot
-  (`@agent_state` running, `@agent_workflow` or `@agent_cua` set, before
-  homes are blanked); a gone window counts as stopped. While a press is in
-  flight the files are re-stat'ed on the spinner's ticks (the script posts
+  then every saved `window_id` counts as gone. WORKING is an agent window
+  whose `stopped_for_pause` verdict is false, on the RAW snapshot (before
+  homes are blanked; `pause::windows`); a gone window counts as stopped.
+  While a press is in flight the files are re-stat'ed on the spinner's ticks (the script posts
   no notice per delivery). Malformed or torn files show nothing. The
   banner is the very top: one tile tinted in its phase's colour, a heavy
   `▌` rail, glyph and word bold in that colour, the meaning after it; a
@@ -1712,19 +1711,20 @@ model limit) and, once the limit has passed but the agent waits for Mack,
 (on unless `off` / `0` / `false` / `no`, trimmed, any case, as
 agent-pause.py reads it; unset = on).
 
-- **Read**: agent-ui's window format ends with `#{@agent_limit}` and
-  `#{@agent_limit_lifted}` (`tmux.rs` `FIELDS`, 43), parsed into
+- **Read**: agent-ui's window format carries `#{@agent_limit}` and
+  `#{@agent_limit_lifted}` (`tmux.rs` `FIELDS`), parsed into
   `model::Limit` (a junk reset reads 0, never a guess); the global setting
-  rides on the client row (`STATUS_FORMATS`' last, `Status::limit_autoresume`,
+  rides on the client row (`STATUS_FORMATS`, `Status::limit_autoresume`,
   no extra fork).
-- **What it is**: `model::limited`: `@agent_limit` is
-  set, the folded state is `paused` OR `idle`, nothing in flight. Idle
+- **What it is**: `Window::limited` (`status.rs`), the library's `show`
+  verdict `limited` (contract §3): `@agent_limit` is set, the turn state is
+  `paused` OR `idle`, and the window is not working. Idle
   counts because agent-pause.py's `limit_send` unsets `@agent_paused` and
   flips paused → idle just before its RESUME: a paste held behind a draft
   (up to 2 h) or lost leaves the window idle with the limit (maybe lifted),
-  and it must still read limited (its card, its chip). `cat` files every
-  limited window in the paused bucket: never attention, never NEEDS YOU nor
-  agent-jump.sh's queue (whose rule is unchanged), never idle-folded or
+  and it must still read limited (its card, its chip). `Cat::of_show` files
+  every limited window in the paused bucket: never attention, never NEEDS
+  YOU nor agent-jump.sh's queue, never idle-folded or
   stale. Slots follow the RAW state, mirroring the watcher's `slot_active`:
   `paused` holds none; `idle` holds one only with a fresh `@agent_pending`
   (an answered prompt), limited or not, so the two never disagree on a
@@ -2243,8 +2243,8 @@ its one call (agent-ui `tmux.rs` FIELDS, 56).
   list` and ⌥S do); the card, its answer chips, a right-click and the
   menu's Needs row act on the child's pane. Never a card of the child's
   own. A parent asking itself has its own card besides. `agent-ui needs`
-  mirrors `agent-jump.sh list` (`model::needs_order`; `tests/parity.rs`
-  checks it).
+  mirrors `agent-jump.sh list`: both are the library's `returned` order
+  (`model::returned`, `agent-status returned`; `tests/parity.rs` checks it).
 - **Kin tags**: in space scope a child in this space whose root lives in
   another space is drawn as its own card here (it still counts nowhere),
   its second line tagged `↳ a · work` (the root's letter and space); an

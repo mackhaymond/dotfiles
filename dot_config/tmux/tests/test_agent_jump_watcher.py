@@ -303,6 +303,7 @@ class FakeEnv:
         scripts = self.home / ".config/tmux/scripts"; scripts.mkdir(parents=True)
         shutil.copy(WATCHER, scripts / "agent-tab-watcher.sh")
         shutil.copy(LIB, scripts / "agent-session-lib.sh")
+        shutil.copy(SCRIPTS / "agent-core-lib.sh", scripts)
         shutil.copy(JUMP, scripts / "agent-jump.sh")
         # The jump's chips go through notify.sh (to the fake tmux on PATH;
         # no sidebar there, so its display-message fallback is what lands).

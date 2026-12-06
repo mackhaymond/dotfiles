@@ -47,7 +47,8 @@ to an agent window other than the child's parent (13). A caller that resolves
 to no agent window (Mack's own shell) is allowed.
 
 Exit codes: 0 done, 10 needs-input, 11 failed, 12 gone/cancelled, 13 refused,
-75 timeout, 2 usage, 1 error (no tmux, no such id, tmux-mcp unreachable).
+14 paused (the pause key stopped the child), 75 timeout, 2 usage, 1 error
+(no tmux, no such id, tmux-mcp unreachable).
 The registry is $AGENT_SPAWN_DIR (default ~/.local/state/agent-spawn).
 
 The child opens in the background (focus never moves) right after the

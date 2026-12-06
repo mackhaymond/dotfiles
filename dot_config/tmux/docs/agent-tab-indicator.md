@@ -1389,9 +1389,9 @@ other agent keeps its own. agent-ui reads the per-window option `@agent_slot`
 the same assignment itself, so the rule below is a contract. Change every
 side or none.
 
-Two writers share one implementation, the **SLOT CORE**. It is a block that
-`agent-tab-watcher.sh` and `agent-tab-indicator.sh` carry byte for byte, and
-`tests/test_agent_slots.py` fails if the two copies drift.
+Two writers share one implementation, the **SLOT CORE** in
+`scripts/agent-core-lib.sh`, which `agent-tab-watcher.sh` and
+`agent-tab-indicator.sh` both source.
 
 - **Eligible** means the window is in the **Active** set:
   - `@agent_state` is `running`, `failed`, `needs-input` or `done`;
@@ -2349,8 +2349,8 @@ in `tmux.conf.tmpl`'s `set -g @agent_limit_fg "#fab387"` and
 `dev/check-invariants` §65 keeps its palette in step with that line.
 
 **Shared code.** The detail formatter (`limit_text`) and the Codex rollout
-reader (`codex_reset_epoch`, `codex_limit_parse`) are the LIMIT CORE block,
-byte-identical in both scripts (the test fails on drift).
+reader (`codex_reset_epoch`, `codex_limit_parse`) are the LIMIT CORE in
+`scripts/agent-core-lib.sh`, sourced by both scripts.
 
 Not handled here: the `Notification` `quota_auto_resume_stale` ("treat as due
 now") is not wired to this script; the watcher's wake trigger covers the

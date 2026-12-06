@@ -159,7 +159,8 @@ check the work, and act. Don't poll in a loop; a wait is for when you have
 nothing else to do.
 
 **Exit codes** (CLI; the MCP tools report the same words): 0 done,
-10 needs-input, 11 failed, 12 gone or cancelled, 13 refused, 75 timeout
+10 needs-input, 11 failed, 12 gone or cancelled, 13 refused, 14 paused
+(the pause key stopped the child; prefix P resumes it), 75 timeout
 (still running: wait again), 2 usage, 1 error (no tmux, no such id, tmux-mcp
 down). `wait --all` returns at once if any child asks or fails.
 
