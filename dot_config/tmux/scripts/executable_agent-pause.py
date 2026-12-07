@@ -1658,6 +1658,11 @@ LIMIT_EPISODE_GAP = 900
 # for at most LIMIT_SWITCH_WAIT s after the switch.
 LIMIT_SWITCH_POLL = 20
 LIMIT_SWITCH_WAIT = 300
+# While the limited account is the one in use, the tick re-reads it this
+# often for an early reset (early_eligible): Anthropic sometimes resets a
+# window hours before its resets_at, and no clock, switch or pool moment
+# fires for that.
+LIMIT_EARLY_POLL = 300
 SCOPED_TYPES = ("seven_day_opus", "seven_day_sonnet")
 # THE POOL (docs/agent-pause.md, "Pool-aware resume"). cswap pools Claude
 # accounts; codexbar-usage-status.sh publishes each one's window under
@@ -2000,6 +2005,57 @@ def pool_eligible(t, now, usage, sw):
     return "pool" if slot_free(t, usage, sw, active, now) else ""
 
 
+def own_slot_free(t, usage, sw, slot, now):
+    """Does the limited account's own slot show room again, before its
+    reset? Stricter than slot_free: every family the target needs
+    (pool_families, plus the limit's own family: a five_hour limit is never
+    freed by its slot's week alone) must have a member with a number for
+    `used`, at least POOL_MIN_HEADROOM under its effective cap, from an
+    ENDPOINT reading taken after the limit: usage.json's root describes this
+    account and its `endpoint_at` is after `since` and within USAGE_FRESH.
+    Not the member's `as_of`: for the active slot the publisher stamps it
+    with the render time, which live merges and same-numbers confirmations
+    move with no new reading (a pre-limit 98% would pass). No reset
+    shortcut and no weekly-only pass: before resets_at only a reading can
+    prove room. Pure."""
+    if not usage_trusted(usage, now) or usage.get("account") != t.get("account"):
+        return False
+    since, ep = num(t.get("since")), num(usage.get("endpoint_at"))
+    if not (ep > since and now - ep <= USAGE_FRESH):
+        return False
+    fams = set(pool_families(t, usage, slot)) | {limit_family(t.get("type"), usage)}
+    for fam in fams:
+        m, _ = pool_member(usage, fam, slot)
+        if not (m and is_num(m.get("used"))
+                and m["used"] <= eff_cap(fam, slot, usage, sw) - POOL_MIN_HEADROOM):
+            return False
+    return True
+
+
+def early_eligible(t, now, usage, sw):
+    """"early" when the account the limit was hit on is the one Claude uses
+    now and a fresh reading shows its window has room again before
+    resets_at: Anthropic reset the limit early (2026-12-07: weekly read 0%
+    at 10:58 AM, resets_at still 5 PM, and nothing fired). Only BEFORE
+    resets_at, so it never races Claude's native auto-continue (the clock
+    rule's LIMIT_GRACE covers the reset itself), and not inside
+    SWITCH_SETTLE of a switch back to it (Claude may still hold the other
+    account's token). Not within LIMIT_MATCH of resets_at either: the
+    publisher rolls a member to 0 at ITS reset, which may sit up to
+    LIMIT_MATCH s off the limit's. Never an opus/sonnet limit: the
+    publisher's scoped window is another model's (Fable), so no reading
+    describes the window that was hit. Codex and grok never (pool_ready).
+    Pure."""
+    if not pool_ready(t, usage, sw, now) or t.get("type") in SCOPED_TYPES:
+        return ""
+    active = sw["active"]
+    if sw["slots"].get(active) != t.get("account") or now < sw["mtime"] + SWITCH_SETTLE:
+        return ""
+    if now >= int(num(t.get("resets_at"))) - LIMIT_MATCH:
+        return ""
+    return "early" if own_slot_free(t, usage, sw, active, now) else ""
+
+
 def slot_free(t, usage, sw, slot, now):
     """Does `slot` have every window this target needs free (pool_families,
     member_free)? A five_hour target is not judged on the active slot's
@@ -2051,6 +2107,12 @@ def pool_due(t, now, usage, sw):
     active = sw["active"]
     if sw["slots"].get(active) != t.get("account") and now < sw["mtime"] + SWITCH_SETTLE:
         at.append(sw["mtime"] + SWITCH_SETTLE)
+    if (sw["slots"].get(active) == t.get("account") and t.get("type") not in SCOPED_TYPES
+            and now < num(t.get("resets_at")) - LIMIT_MATCH):
+        # The limited account is in use: re-read it every LIMIT_EARLY_POLL s
+        # for an early reset (early_eligible), never sooner than a switch
+        # back to it has settled.
+        at.append(max(now + LIMIT_EARLY_POLL, sw["mtime"] + SWITCH_SETTLE))
     for n in sw["slots"]:
         if n in (active, mine) or not slot_free(t, usage, sw, n, now):
             continue
@@ -2124,7 +2186,8 @@ def limit_eligible(t, now, seq_mtime, usage, sw=None):
     """Has this target's limit lifted? -> "lifted" (it was, and nothing has
     re-marked it since), "reset" (resets_at + LIMIT_GRACE has passed),
     "pool" (pool_eligible: another account Claude uses now has headroom;
-    sw from swap_state, None skips it), "switch" (swap_freed), or "" (not
+    sw from swap_state, None skips it), "early" (early_eligible: the limited
+    account, in use, shows room before its reset), "switch" (swap_freed), or "" (not
     yet). resets_at 0 is never eligible (a grok limit has none: rolling
     24 h); codex only by the clock. Pure."""
     resets = int(num(t.get("resets_at")))
@@ -2136,6 +2199,8 @@ def limit_eligible(t, now, seq_mtime, usage, sw=None):
         return "reset"
     if sw and pool_eligible(t, now, usage, sw):
         return "pool"
+    if sw and early_eligible(t, now, usage, sw):
+        return "early"
     return "switch" if swap_freed(t, seq_mtime, usage, sw) else ""
 
 

@@ -572,6 +572,9 @@ For each target in `limited.json`:
    - **the pool frees it:** the account Claude uses NOW is another pooled
      account with every window the target needs free (see [Pool-aware
      resume](#pool-aware-resume)); or
+   - **its own account reset early:** the account the limit was hit on is
+     the one Claude uses now, and a fresh reading shows room before
+     `resets_at` (`early`, see [Early reset](#early-reset)); or
    - **a cswap switch freed it**, which needs all four of:
      - `~/.claude-swap-backup/sequence.json`'s mtime is newer than the
        target's `since`;
@@ -782,6 +785,40 @@ describes, which lags a switch); the pool rule reads every member.
 The pool rule runs wherever eligibility is asked: `limit-tick`,
 `limit-resume`, the resume press's limit half, `@agent_limit_due` and
 `dry-run`.
+
+### Early reset
+
+Anthropic sometimes resets a window hours before its `resets_at`
+(2026-12-07: all four agents were weekly-limited on account 1, which read 0%
+at 10:58 AM while `resets_at` still said 5:00 PM). Account 1 was still the
+active one, so no switch happened, the pool rule skips the limited account
+itself, and the clock said 5:02 PM. Nothing fired. The early rule covers it:
+
+- **Eligible, `early`** (`early_eligible`): `pool_ready`; the active slot
+  IS the account the limit was hit on, and any switch to it is at least
+  `SWITCH_SETTLE` old; `now < resets_at − LIMIT_MATCH` (at the reset the
+  clock rule waits its 120 s so Claude's native auto-continue goes first,
+  and the publisher rolls a member to 0 at ITS reset, which may sit up to
+  `LIMIT_MATCH` off the limit's); not a `seven_day_opus` /
+  `seven_day_sonnet` limit (the publisher's scoped window is another
+  model's, Fable, so no reading describes the window that was hit); and
+  `own_slot_free`: usage.json is trusted, its root `account` IS the limited
+  account, and its `endpoint_at` is after the target's `since` and within
+  `USAGE_FRESH`; and every family the target needs (`pool_families` plus
+  the limit's own family, so a `five_hour` limit needs a session member of
+  its own and is never freed by a free week) has a member with a numeric
+  `used <= cap − 2`. Not the member's `as_of`: for the active slot the
+  publisher stamps it with the render time, which live merges and
+  same-numbers confirmations move with no new reading, so a pre-limit 98%
+  re-rendered after the limit would pass. No reset shortcut and no
+  weekly-only pass: before `resets_at` only an endpoint reading can prove
+  room.
+- **When to look** (`pool_due`): while the limited account is the active one
+  and its reset is more than `LIMIT_MATCH` ahead (not for opus/sonnet),
+  every `LIMIT_EARLY_POLL` (300 s), never before a switch back to it has
+  settled. One `limit-tick` every 5 min while
+  a limit holds; a false lift re-marks as usual and counts toward
+  `LIMIT_MAX_ATTEMPTS`.
 
 ### The limit dialog
 

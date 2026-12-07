@@ -2998,10 +2998,74 @@ class Units(unittest.TestCase):
 
     def test_pool_limited_account_active_is_the_clock_rule(self):
         n, t = self.P_NOW, self.target()
-        u = self.pool_usage(w2={"resets_at": n - 1000, "used": 0})      # its own window even reset
+        u = self.pool_usage(w2={"resets_at": n - 1000, "used": 100})    # its own window, still full
         self.assertEqual(AP.pool_eligible(t, n, u, self.sw(active="2")), "")
         self.assertEqual(AP.limit_eligible(t, n, 0, u, self.sw(active="2")), "")
         self.assertEqual(AP.limit_eligible(t, t["resets_at"] + AP.LIMIT_GRACE, 0, u, self.sw(active="2")), "reset")
+        # Read empty again: that is the early rule's, not the pool's.
+        u0 = self.pool_usage(w2={"resets_at": n - 1000, "used": 0}, endpoint_at=n - 30)
+        self.assertEqual(AP.pool_eligible(t, n, u0, self.sw(active="2")), "")
+        self.assertEqual(AP.limit_eligible(t, n, 0, u0, self.sw(active="2")), "early")
+
+    def test_early_reset_on_the_limited_account(self):
+        # 2026-12-07: the limited account (in use) read 0% hours before resets_at.
+        n, t = self.P_NOW, self.target()
+        E = lambda u, sw=None, now=n, tt=t: AP.early_eligible(tt, now, u, sw or self.sw(active="2"))
+        U = lambda w2, ep=n - 30, **kw: self.pool_usage(w2=w2, endpoint_at=ep, **kw)
+        self.assertEqual(E(U({"used": 0})), "early")
+        self.assertEqual(AP.limit_eligible(t, n, 0, U({"used": 0}), self.sw(active="2")), "early")
+        self.assertEqual(E(U({"used": 98})), "early")                            # cap 100 - 2
+        self.assertEqual(E(U({"used": 99})), "")                                 # no headroom
+        self.assertEqual(E(U({"used": 100})), "")
+        # Only a fresh ENDPOINT reading from after the limit proves it; the
+        # active member's as_of is the render time and proves nothing.
+        self.assertEqual(E(U({"used": 0}, ep=t["since"] - 5)), "")
+        self.assertEqual(E(U({"used": 0}, ep=None)), "")
+        self.assertEqual(E(U({"used": 0}, ep=n - AP.USAGE_FRESH - 5)), "")
+        self.assertEqual(E(U({"used": 0}, state="error")), "")
+        self.assertEqual(E(U({"used": 0}, updated=n - AP.USAGE_FRESH - 5)), "")
+        self.assertEqual(E(U({"used": None})), "")
+        # usage.json's root must describe the limited account (it lags a switch).
+        self.assertEqual(E(U({"used": 0}, account=self.SLOTS["1"])), "")
+        # Opus/sonnet: the scoped window published is another model's.
+        self.assertEqual(E(U({"used": 0}), tt=dict(t, type="seven_day_opus")), "")
+        self.assertEqual(E(U({"used": 0}), tt=dict(t, type="seven_day_sonnet")), "")
+        # Within LIMIT_MATCH of resets_at: the member may have rolled at its own reset.
+        r = t["resets_at"]
+        late = lambda: U({"used": 0}, ep=r - 300, updated=r - 300)
+        self.assertEqual(E(late(), now=r - AP.LIMIT_MATCH), "")
+        self.assertEqual(E(late(), now=r - AP.LIMIT_MATCH - 1), "early")
+        # Not the account in use (the pool rule's), nor inside a switch's settle.
+        self.assertEqual(E(U({"used": 0}), self.sw(active="1")), "")
+        self.assertEqual(E(U({"used": 0}), self.sw(active="2", mtime=n - 10)), "")
+        # At or after resets_at it is the clock rule's (Claude's native continue first).
+        self.assertEqual(E(U({"used": 0}), now=t["resets_at"]), "")
+        # A five_hour limit needs its own session member: a free week is not enough.
+        t5 = dict(t, type="five_hour")
+        self.assertEqual(E(U({"used": 0}), tt=t5), "")
+        sess = [{"slot": "2", "used": 100, "resets_at": n + 3600, "as_of": n - 30}]
+        self.assertEqual(E(U({"used": 0}, session=sess), tt=t5), "")
+        sess = [{"slot": "2", "used": 3, "resets_at": n + 3600, "as_of": n - 30}]
+        self.assertEqual(E(U({"used": 0}, session=sess), tt=t5), "early")
+        self.assertEqual(E(U({"used": 100}, session=sess), tt=t5), "")   # week still full
+        # Codex and grok never.
+        self.assertEqual(E(U({"used": 0}), tt=dict(t, type="codex")), "")
+        self.assertEqual(E(U({"used": 0}), tt=dict(t, kind="grok")), "")
+
+    def test_early_poll_while_the_limited_account_is_in_use(self):
+        n, t = self.P_NOW, self.target()
+        u = self.pool_usage({"used": 100, "resets_at": n + 90000}, {"used": 100, "resets_at": t["resets_at"]})
+        self.assertEqual(AP.pool_due(t, n, u, self.sw(active="2")), n + AP.LIMIT_EARLY_POLL)
+        # Just switched back to it: not before the switch settles (poll is later anyway).
+        self.assertEqual(AP.pool_due(t, n, u, self.sw(active="2", mtime=n)), n + AP.LIMIT_EARLY_POLL)
+        # Another account in use: no early poll (its reset is the pool's moment).
+        self.assertEqual(AP.pool_due(t, n, u, self.sw(active="1")), n + 90000 + AP.POOL_GRACE)
+        # Past resets_at (or within LIMIT_MATCH of it): the clock rule has it.
+        self.assertIsNone(AP.pool_due(t, t["resets_at"], u, self.sw(active="2")))
+        self.assertIsNone(AP.pool_due(t, t["resets_at"] - AP.LIMIT_MATCH, u, self.sw(active="2")))
+        # Opus/sonnet: no early rule, so no early poll.
+        self.assertNotEqual(AP.pool_due(dict(t, type="seven_day_opus"), n, u, self.sw(active="2")),
+                            n + AP.LIMIT_EARLY_POLL)
 
     def test_pool_five_hour_needs_weekly_headroom_too(self):
         # The publisher's real shapes (usage.json, 2026-11-02): it never pools
@@ -3052,7 +3116,8 @@ class Units(unittest.TestCase):
             if now < weekly["since"] + AP.LIMIT_SWITCH_WAIT:
                 self.assertEqual(due, now + P, now - n)                              # cswap may switch
             else:
-                self.assertEqual(due, n + 6 * 86400 + AP.POOL_GRACE, now - n)        # back to the resets
+                # Back to the slow early-reset poll: the limited slot 1 is in use.
+                self.assertEqual(due, now + AP.LIMIT_EARLY_POLL, now - n)
 
     def test_limit_sync_fills_an_account_as_limit_add_would(self):
         # limit-add refused to guess inside a switch's settle window: a
@@ -3156,7 +3221,9 @@ class Units(unittest.TestCase):
         # Another slot free but not active (limited one in use): poll for cswap's switch.
         u2 = self.pool_usage({"used": 10, "resets_at": n - 200, "as_of": n - 1000})
         self.assertEqual(AP.pool_due(t, n, u2, self.sw(active="2")), n + AP.LIMIT_SWITCH_POLL)
-        self.assertIsNone(AP.pool_due(t, n + 600, u2, self.sw(active="2")))   # past LIMIT_SWITCH_WAIT
+        # Past LIMIT_SWITCH_WAIT the switch poll stops; the limited account is
+        # still in use, so only the early-reset poll remains.
+        self.assertEqual(AP.pool_due(t, n + 600, u2, self.sw(active="2")), n + 600 + AP.LIMIT_EARLY_POLL)
         # A scoped (opus/sonnet) limit wakes at the earliest pooled scoped reset.
         rs = n + 5000
         us = dict(u, scoped_pace={"scope": "pool", "window_minutes": 10080, "members": [
