@@ -1400,6 +1400,29 @@ set-hook -g 'window-layout-changed[70]' {
   }
 }
 
+# The PDF pane's keys, pressed in the Claude pane (pdfpane.nvim's
+# docs/ccpage.md, "The pane"):
+#   ⌥K  ccpage flip: the last `ccpage view`ed PDF <-> Claude's pages
+#   ⌥U  ccpage toggle: hide the pane / bring it back on what it showed
+#   ⌥I  into the viewer (the keys, as a click on the page): pdfpane-wez
+#       focus for a native WezTerm viewer (ccpage's or nvim's :PdfPane), a
+#       select-pane for a sixel split (pane option @pdfpane); C-h / Esc in
+#       the viewer give the keys back
+# Not ⌥O / ⌥P / ⌥J: Claude Code binds meta+o (fast mode), meta+p (model
+# picker) and meta+j itself. The test is a format, so no fork for a key
+# that isn't ours: ⌥K / ⌥U act in a pane ccpage has shown a page for (the
+# pane option @ccpage_session, which ccpage sets on every show) or in a
+# Claude tab (@agent_kind; ccpage toasts "nothing shown yet" there, and
+# hands the key on itself when the pane holds no Claude); ⌥I in a window
+# with a viewer. Anywhere else the chord goes on to the pane (send-keys),
+# so nvim and shells keep their M-k / M-u / M-i. ccpage is ~/.local/bin's
+# (contrib/ccpage-install.sh); missing, the key goes on too.
+set -g @ccpage_bin '{{ .chezmoi.homeDir }}/.local/bin/ccpage'
+set -g @ccpage_here '#{||:#{n:#{@ccpage_session}},#{==:#{@agent_kind},claude}}'
+bind -n M-k if -F "#{E:@ccpage_here}" { run-shell -b "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' flip --key M-k --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-k; fi >/dev/null 2>&1" } { send-keys M-k }
+bind -n M-u if -F "#{E:@ccpage_here}" { run-shell -b "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' toggle --key M-u --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-u; fi >/dev/null 2>&1" } { send-keys M-u }
+bind -n M-i if -F "#{n:#{@pdfpane_wez}}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' focus '#{client_tty}' >/dev/null 2>&1" } { if -F "#{P:#{?#{@pdfpane},1,}}" { run-shell -C "select-pane -t '#{s/ .*//:#{P:#{?#{@pdfpane},#{pane_id} ,}}}'" } { send-keys M-i } }
+
 # Where Mack IS moved: the agent-ui sidebar (CMD+B) waits on this notice
 # instead of polling, so its "here" row follows a switch in ~10 ms
 # (docs/agent-roster.md "agent-ui sidebar: layout, sync, lifecycle").
