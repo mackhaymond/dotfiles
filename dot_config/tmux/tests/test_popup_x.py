@@ -60,6 +60,8 @@ class ConfigShape(unittest.TestCase):
                     # Only the -x of THIS command: up to the next popup/menu on the line.
                     nxt = re.search(r"(display-popup|display-menu)\b", rest[len(m.group(0)):])
                     rest = rest[:len(m.group(0)) + nxt.start()] if nxt else rest
+                    if "-w 100% -h 100%" in rest:
+                        continue   # full screen (the ⌥W ⇥ overview): nothing to centre
                     want = "-x '##{E:@popup_x}'" if m.group(1) else "-x '#{E:@popup_x}'"
                     self.assertIn(want, rest, "%s:%d" % (path.name, n))
                     self.assertNotRegex(rest, r"-x C\b", "%s:%d" % (path.name, n))
@@ -85,8 +87,8 @@ class ConfigShape(unittest.TestCase):
                 self.assertIn(FALLBACK, text, path.name)
                 self.assertNotRegex(text, r"\(-x C -y C", path.name)
         self.assertEqual(seen, {"codexbar-usage-key.sh", "executable_closed-tabs.sh",
-                                "executable_snooze.sh", "executable_space.sh", "executable_stash.sh",
-                                "executable_toggle-btop-popup.sh"})
+                                "executable_review.sh", "executable_snooze.sh", "executable_space.sh",
+                                "executable_stash.sh", "executable_toggle-btop-popup.sh"})
         # Each popup call in them passes it (space.sh builds its menu's argv);
         # a call may continue over `\`-ended lines (stash.sh's sel-kill box).
         # snooze.sh: its Custom… prompt popup (its menu passes it too).
