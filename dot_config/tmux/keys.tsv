@@ -128,7 +128,7 @@ Agent launcher	Esc	Close the launcher			q too
 
 PDF pane	⌥K	Flip: viewed PDF ↔ Claude's pages	root	M-k	ccpage; each at the page it was left on
 PDF pane	⌥U	Show / hide the PDF pane	root	M-u	ccpage; Claude's next page shows it again
-PDF pane	⌥I	Into the PDF pane (j k g G i there)	root	M-i	⌃H / Esc back; nvim's :PdfPane too
+PDF pane	⌥I	Into the PDF pane (j k g G i there)	root	M-i	⌥I again, ⌃H or Esc back; nvim's :PdfPane too
 
 Panes & more	⌃S "	Split down	prefix	"
 Panes & more	⌃S %	Split right	prefix	%
