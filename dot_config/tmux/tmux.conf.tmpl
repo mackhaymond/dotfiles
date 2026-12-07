@@ -1431,9 +1431,13 @@ set-hook -g 'window-layout-changed[70]' {
 #   one {"cmd":"open"} line to the viewer's FIFO (it keeps every PDF it
 #   showed, page and images), a toast when there is nothing to flip to, and
 #   shown again if hidden.
-# - ⌥I hands pdfpane-wez the window, its viewer and its zoom and hide flags:
-#   one `wezterm cli activate-pane` when its tabs file says that viewer is
-#   shown there. A hidden viewer (never nvim's) is no viewer: ⌥I goes on to
+# - ⌥I runs `pdfpane-wez focus`, a toggle: the keys into the viewer, or back
+#   to the client when the viewer has them (pressed in the viewer, ⌥I never
+#   reaches tmux: the viewer gives the keys back itself). Every activation is
+#   checked against a fresh `wezterm cli list` (the viewer shown in the
+#   client's tab, its tty and title; a ccpage viewer of the current
+#   protocol, @pdfpane_proto), and only the client or the viewer is ever
+#   activated. A hidden viewer (never nvim's) is no viewer: ⌥I goes on to
 #   the pane.
 # Otherwise (a sixel split, a closed pane, nothing shown yet) ccpage itself
 # runs, as before. ccpage is ~/.local/bin's (contrib/ccpage-install.sh);
@@ -1442,11 +1446,15 @@ set -g @ccpage_bin '{{ .chezmoi.homeDir }}/.local/bin/ccpage'
 set -g @ccpage_key_bin '{{ .chezmoi.homeDir }}/code/projects/nvim_dev/pdfpane.nvim/bin/ccpage-key'
 set -g @ccpage_here '#{||:#{n:#{@ccpage_session}},#{==:#{@agent_kind},claude}}'
 set -g @ccpage_fast '#{&&:#{&&:#{n:#{@pdfpane_wez}},#{!:#{@pdfpane_nvim}}},#{m:*owner-event --pane #{pane_id},#{@pdfpane_owner}}}'
-set -g @ccpage_py_k "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' flip --key M-k --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-k; fi >/dev/null 2>&1"
-set -g @ccpage_py_u "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' toggle --key M-u --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-u; fi >/dev/null 2>&1"
-# DISABLED 2026-12-07 (broke focus, under investigation): bind -n M-k if -F "#{E:@ccpage_here}" { if -F "#{E:@ccpage_fast}" { run-shell -b "if [ -x '#{@ccpage_key_bin}' ]; then exec '#{@ccpage_key_bin}' flip '#{@ccpage_bin}' '#{pane_id}' '#{client_name}' '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{window_zoomed_flag}' '#{@pdfpane_hidden}' '#{@pdfpane_wez_bin}' #{?#{@ccpage_flip},#{@ccpage_flip},'' 1 '' 1}; fi >/dev/null 2>&1; #{E:@ccpage_py_k}" } { run-shell -b "#{E:@ccpage_py_k}" } } { send-keys M-k }
-# DISABLED 2026-12-07 (broke focus, under investigation): bind -n M-u if -F "#{E:@ccpage_here}" { if -F "#{E:@ccpage_fast}" { if -F "#{@pdfpane_hidden}" { set -wu @pdfpane_hidden } { set -w @pdfpane_hidden 1 } ; run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' toggle '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{window_zoomed_flag}' '#{@pdfpane_hidden}' >/dev/null 2>&1" } { run-shell -b "#{E:@ccpage_py_u}" } } { send-keys M-u }
-# DISABLED 2026-12-07 (broke focus, under investigation): bind -n M-i if -F "#{n:#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' focus '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{window_zoomed_flag}' '#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},1,}' >/dev/null 2>&1" } { if -F "#{P:#{?#{@pdfpane},1,}}" { run-shell -C "select-pane -t '#{s/ .*//:#{P:#{?#{@pdfpane},#{pane_id} ,}}}'" } { send-keys M-i } }
+# Every run-shell below ends in `true`, never in the command's own exit
+# status: tmux shows a failed run-shell -b ("… returned 1") in view mode on
+# the current pane, which then takes every key typed after it (a "nothing to
+# do" exit 1 of ccpage, ccpage-key or pdfpane-wez focus ate his typing).
+set -g @ccpage_py_k "if [ -x '#{@ccpage_bin}' ]; then '#{@ccpage_bin}' --pane '#{pane_id}' flip --key M-k --client '#{client_name}'; else tmux send-keys -t '#{pane_id}' M-k; fi"
+set -g @ccpage_py_u "if [ -x '#{@ccpage_bin}' ]; then '#{@ccpage_bin}' --pane '#{pane_id}' toggle --key M-u --client '#{client_name}'; else tmux send-keys -t '#{pane_id}' M-u; fi"
+bind -n M-k if -F "#{E:@ccpage_here}" { if -F "#{E:@ccpage_fast}" { run-shell -b "if [ -x '#{@ccpage_key_bin}' ]; then '#{@ccpage_key_bin}' flip '#{@ccpage_bin}' '#{pane_id}' '#{client_name}' '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{window_zoomed_flag}' '#{@pdfpane_hidden}' '#{@pdfpane_wez_bin}' #{?#{@ccpage_flip},#{@ccpage_flip},'' 1 '' 1}; else #{E:@ccpage_py_k}; fi >/dev/null 2>&1; true" } { run-shell -b "{ #{E:@ccpage_py_k}; } >/dev/null 2>&1; true" } } { send-keys M-k }
+bind -n M-u if -F "#{E:@ccpage_here}" { if -F "#{E:@ccpage_fast}" { if -F "#{@pdfpane_hidden}" { set -wu @pdfpane_hidden } { set -w @pdfpane_hidden 1 } ; run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || '#{@pdfpane_wez_bin}' toggle '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{window_zoomed_flag}' '#{@pdfpane_hidden}' >/dev/null 2>&1; true" } { run-shell -b "{ #{E:@ccpage_py_u}; } >/dev/null 2>&1; true" } } { send-keys M-u }
+bind -n M-i if -F "#{n:#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || '#{@pdfpane_wez_bin}' focus '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{window_zoomed_flag}' '#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},1,}' >/dev/null 2>&1; true" } { if -F "#{P:#{?#{@pdfpane},1,}}" { run-shell -C "select-pane -t '#{s/ .*//:#{P:#{?#{@pdfpane},#{pane_id} ,}}}'" } { send-keys M-i } }
 
 # Where Mack IS moved: the agent-ui sidebar (CMD+B) waits on this notice
 # instead of polling, so its "here" row follows a switch in ~10 ms

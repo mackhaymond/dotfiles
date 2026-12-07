@@ -107,6 +107,14 @@ def targets(tokens):
     return out
 
 
+def disabled_root():
+    """Root keys whose binding tmux.conf.tmpl holds commented out as
+    `# DISABLED <why>: bind -n KEY …` (switched off on purpose, kept in the
+    catalog for when they come back)."""
+    text = (HERE / "tmux.conf.tmpl").read_text()
+    return set(re.findall(r"^# DISABLED [^:\n]*: bind -n (\S+) ", text, re.M))
+
+
 def catalogued():
     """Every (table, tmux key) some catalog row names, `=key`s included."""
     return {(table, k) for _, _, _, _, table, keys, _ in rows() for k, _ in targets(keys)}
@@ -299,6 +307,8 @@ class Live(unittest.TestCase):
                 checked += 1
                 where = f"keys.tsv:{n} {key!r}: {table} {k}"
                 line = ours.get((table, k))
+                if not line and table == "root" and k in disabled_root():
+                    continue    # (its bind line is commented out `# DISABLED …:` for now)
                 if not line:
                     problems.append(f"{where}: not bound")
                 elif stock_ok and line != stock.get((table, k)):

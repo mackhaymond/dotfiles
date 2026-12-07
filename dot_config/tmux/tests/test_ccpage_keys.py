@@ -19,6 +19,7 @@ Each pane runs `cat -v`, so what reached it shows as ^[k / ^[u / ^[i.
 Teardown kill-servers exactly that socket and removes the temp dir.
 """
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -33,7 +34,8 @@ TMUX = shutil.which("tmux")
 
 
 def snippet(home):
-    lines = CONF.read_text().splitlines()
+    # (the bind lines as they are once switched back on: `# DISABLED …: ` off)
+    lines = [re.sub(r"^# DISABLED [^:]*: (bind -n )", r"\1", l) for l in CONF.read_text().splitlines()]
     out = [l for l in lines if l.startswith("set -g @pdfpane_wez_bin ")]
     start = next(i for i, l in enumerate(lines) if l.startswith("set -g @ccpage_bin "))
     end = next(i for i, l in enumerate(lines) if l.startswith("bind -n M-i "))
@@ -209,6 +211,25 @@ class TestCcpageKeys(unittest.TestCase):
         self.press("fast", "M-u")
         self.assertTrue(self.wait(lambda: len(self.calls()) == 7), self.calls())
         self.assertEqual(self.calls()[6], f"ccpage|--pane|{self.fast}|toggle|--key|M-u|--client|{self.name}|")
+
+    def test_a_failing_command_leaves_no_mode(self):
+        """ccpage, ccpage-key and pdfpane-wez exit 1 for "nothing to do";
+        tmux shows a failed run-shell -b in view mode on the current pane,
+        which then eats the keys typed after it. The bindings end in true."""
+        for name in ("ccpage", "pdfpane-wez", "ccpage-key"):
+            p = os.path.join(self.tmp, name)
+            with open(p, "a") as f:
+                f.write("echo failing; exit 1\n")
+        for win, key in (("wez", "M-i"), ("cc", "M-k"), ("cc", "M-u"), ("fast", "M-k"), ("fast", "M-u")):
+            n = len(self.calls())
+            self.press(win, key)
+            self.assertTrue(self.wait(lambda: len(self.calls()) > n), (win, key))
+            time.sleep(0.3)                                   # (the job's end, its message)
+            pane = f"k:{win}.0"
+            self.assertEqual(self.t("display", "-p", "-t", pane, "#{pane_in_mode}"), "0", (win, key))
+            self.t("send-keys", "-t", pane, "z")
+            self.assertTrue(self.wait(lambda: self.got(win).endswith("z")), (win, key, self.got(win)))
+            self.t("send-keys", "-t", pane, "C-l")
 
 
 if __name__ == "__main__":
