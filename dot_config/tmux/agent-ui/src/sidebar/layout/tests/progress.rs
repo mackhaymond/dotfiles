@@ -241,3 +241,185 @@ fn the_short_form_has_no_diff_click() {
     }
     assert!(shorts > 0 && badges > 0, "{shorts} {badges}");
 }
+
+/// A report `ago` seconds old with an ETR whose deadline is `left` seconds
+/// from NOW (negative: over): `@agent_progress` and `@agent_progress_eta`.
+fn with_etr(pct: u8, ago: i64, left: i64) -> [(&'static str, String); 2] {
+    [("progress", report(pct, ago, None)), ("progress_eta", (NOW + left).to_string())]
+}
+
+fn working_etr(pct: u8, ago: i64, left: i64, more: &[(&str, &str)]) -> ViewModel {
+    let e = with_etr(pct, ago, left);
+    let mut set: Vec<(&str, &str)> = e.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    set.extend_from_slice(more);
+    working(&set)
+}
+/// The last non-blank segment of @1's first row (its % cell).
+fn last_seg(f: &Frame) -> Seg {
+    card_row(f).1.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap()
+}
+
+/// The ETR segment of @1's first row (` ~12m`, ` +3m`), if drawn.
+fn etr_of(f: &Frame) -> Option<Seg> {
+    card_row(f).1.iter().find(|s| s.text.starts_with(" ~") || s.text.starts_with(" +")).cloned()
+}
+
+/// The column of the `%` on @1's first row (None: no `%`).
+fn pct_col(f: &Frame) -> Option<usize> {
+    let t = card_row(f).0;
+    t.find('%').map(|i| dwidth(&t[..i]))
+}
+
+/// A working card's ETR sits right BEFORE its number, one token in the
+/// number's ink, never bold (`⠋  ~12m  80%`): the % stays the row's last
+/// cell. At 44 columns the state word gives way to it (the spinner stays).
+/// From an hour, 5-minute steps.
+#[test]
+fn the_etr_sits_before_a_working_number() {
+    let v = working_etr(80, 10, 720, &[]);
+    let f = layout(&v, 44, 30, &Opts::default());
+    let (t, segs) = card_row(&f);
+    assert!(t.contains("Tmux Agent Sidebar") && t.trim_end().ends_with("⠋  ~12m  80%"), "{t:?}");
+    assert_eq!(last_seg(&f), bold(" 80%", "sky"));
+    assert!(segs.contains(&seg(" ~12m", "sky")), "{segs:?}");
+    let t = card_row(&layout(&working_etr(40, 10, 95 * 60, &[]), 44, 30, &Opts::default())).0;
+    assert!(t.trim_end().ends_with(" ~1h35  40%"), "{t:?}");
+    // A stale number's ETR is dim like it; an old one's faint.
+    assert_eq!(etr_of(&layout(&working_etr(42, 400, 600, &[]), 44, 30, &Opts::default())), Some(seg(" ~10m", dim(true))));
+    assert_eq!(etr_of(&layout(&working_etr(42, 1000, 600, &[]), 44, 30, &Opts::default())), Some(seg(" ~10m", PLACEHOLDER)));
+}
+
+/// The % keeps its column whatever the ETR says or whether there is one:
+/// rows with and without an ETR line their % up at every width, and the
+/// ETR's own width changing (`~10m` → `~9m`, `~1h` → `~1h05`, `+9m` →
+/// `+10m`) never moves it.
+#[test]
+fn the_pct_keeps_its_column() {
+    let more = [("detail_kind", "run"), ("detail", "Bash cargo test")];
+    let none = working(&[("progress", &report(80, 10, None)), more[0], more[1]]);
+    for w in 16u16..=60 {
+        let base = pct_col(&layout(&none, w, 30, &Opts::default()));
+        for (ago, left) in [(10, 600), (10, 540), (10, 3600), (10, 3900), (290, -9 * 60), (290, -10 * 60 + 20), (10, 95 * 60)] {
+            let f = layout(&working_etr(80, ago, left, &more), w, 30, &Opts::default());
+            fits(&f, w);
+            assert_eq!(pct_col(&f), base, "{w} {left}: {:?}", card_row(&f).0);
+        }
+    }
+}
+
+/// Past its deadline: `+3m`, time over, in peach (the `?%` cell's warning
+/// colour, not NEEDS YOU's red), still counting.
+#[test]
+fn an_overdue_etr_counts_up_in_peach() {
+    let v = working_etr(63, 290, -180, &[]);
+    let f = layout(&v, 44, 30, &Opts::default());
+    assert!(card_row(&f).0.trim_end().ends_with(" +3m  63%"), "{:?}", card_row(&f).0);
+    assert_eq!(etr_of(&f), Some(seg(" +3m", "peach")));
+    let later = layout(&v, 44, 30, &Opts { now: Some((NOW + 120) as f64), ..Opts::default() });
+    assert_eq!(etr_of(&later).map(|s| s.text), Some(" +5m".into()));
+}
+
+/// No new report: the ETR counts down from its deadline at each redraw
+/// (a fixed clock moved by hand), to `~1m` at it, then over.
+#[test]
+fn the_etr_counts_down_live() {
+    let v = working_etr(80, 10, 720, &[]);
+    let at = |dt: i64| etr_of(&layout(&v, 44, 30, &Opts { now: Some((NOW + dt) as f64), ..Opts::default() })).unwrap().text;
+    assert_eq!((at(0), at(240), at(690), at(720), at(781)), (" ~12m".into(), " ~8m".into(), " ~1m".into(), " ~1m".into(), " +1m".into()));
+}
+
+/// Nothing before an asking card's frozen number, a done card, `?%`, `⋯`,
+/// or a report without an ETR.
+#[test]
+fn no_etr_but_beside_a_working_number() {
+    let e = with_etr(70, 10, 600);
+    let ask = a("main", 1, "needs-input", "Tmux Agent Sidebar").with("detail_kind", "ask").with("detail", "Which deck?")
+        .with(e[0].0, &e[0].1).with(e[1].0, &e[1].1);
+    let done = a("main", 1, "done", "Tmux Agent Sidebar").with(e[0].0, &e[0].1).with(e[1].0, &e[1].1);
+    for v in [lettered(view(vec![ask], None)), lettered(view(vec![done], None))] {
+        let t = texts(&layout(&v, 44, 30, &Opts::default()));
+        assert!(!t.iter().any(|l| l.contains("~10m")), "{t:#?}");
+    }
+    // An ETR with no report (the indicator unset it): `?%`, no ETR.
+    let t = card_row(&layout(&working(&[("turn_start", &(NOW - 300).to_string()), ("progress_eta", &(NOW + 600).to_string())]), 44, 30, &Opts::default())).0;
+    assert!(t.trim_end().ends_with("?%") && !t.contains('~'), "{t:?}");
+    let t = card_row(&layout(&working(&[("progress", &report(42, 10, None))]), 44, 30, &Opts::default())).0;
+    assert!(t.trim_end().ends_with(" 42%"), "{t:?}");
+}
+
+/// Short of room the ETR is the FIRST thing to go, whole (never cut): the
+/// title keeps DOING_MIN with it (34), past that it goes while the glyph
+/// and the number stay (26), and the narrowest is the number alone (16).
+/// Every width from 16 to 60 still fits, with the ETR or without it.
+#[test]
+fn the_etr_goes_first_and_whole() {
+    let v = working_etr(80, 10, 720, &[("detail_kind", "run"), ("detail", "Bash cargo test")]);
+    let at = |w: u16| card_row(&layout(&v, w, 30, &Opts::default())).0;
+    assert!(at(40).contains("Tmux Agent Sidebar ") && at(40).ends_with("⠋  ~12m  80%  "), "{:?}", at(40));
+    assert!(at(34).ends_with("⠋  ~12m  80%  "), "{:?}", at(34));
+    assert!(at(26).ends_with("⠋  80%  ") && !at(26).contains('~'), "{:?}", at(26));
+    assert!(at(16).trim_end().ends_with(" 80") && !at(16).contains('~'), "{:?}", at(16));
+    for w in 16u16..=60 {
+        let f = layout(&v, w, 30, &Opts::default());
+        fits(&f, w);
+        let t = card_row(&f).0;
+        // Whole or not at all, and only ever right before the number.
+        assert!(t.trim_end().ends_with("~12m  80%") || !t.contains('~'), "{w}: {t:?}");
+        assert!(t.contains("80%") || t.trim_end().ends_with(" 80"), "{w}: {t:?}");
+    }
+}
+
+/// The ETR goes BEFORE the state glyph: wherever the card without an ETR
+/// keeps its spinner, the card with one keeps it too (a short title, 4
+/// cells, is where an ETR could otherwise win by dropping the glyph).
+#[test]
+fn the_etr_goes_before_the_glyph() {
+    for title in ["tmux", "ab", "Tmux Agent Sidebar"] {
+        let x = |etr: bool| {
+            let mut x = a("main", 1, "running", title).with("progress", &report(80, 10, None));
+            if etr {
+                x = x.with("progress_eta", &(NOW + 720).to_string());
+            }
+            lettered(view(vec![x], None))
+        };
+        let (plain, with) = (x(false), x(true));
+        let mut shown = 0;
+        for w in 16u16..=60 {
+            let row = |v: &ViewModel| {
+                let f = layout(v, w, 30, &Opts::default());
+                let y = f.agents.clone().find(|&y| f.rows[y].covers.iter().any(|c| c.1 == "@1")).unwrap();
+                texts(&f)[y].clone()
+            };
+            let (p, e) = (row(&plain), row(&with));
+            if p.contains('⠋') {
+                assert!(e.contains('⠋'), "{title} {w}: {p:?} / {e:?}");
+            }
+            shown += usize::from(e.contains("~12m"));
+        }
+        assert!(shown > 0, "{title}: never shown");
+    }
+}
+
+/// The renders the report quotes (`cargo test print_etr -- --nocapture`).
+#[test]
+fn print_etr_cards() {
+    let e = |pct: u8, ago: i64, left: i64| with_etr(pct, ago, left);
+    let (x, y, z) = (e(80, 10, 720), e(63, 290, -180), e(40, 10, 95 * 60));
+    let rows = [
+        a("main", 1, "running", "Tmux Agent Sidebar").with(x[0].0, &x[0].1).with(x[1].0, &x[1].1)
+            .with("detail_kind", "run").with("detail", "Bash cargo test"),
+        a("main", 2, "running", "Parser rewrite").with(y[0].0, &y[0].1).with(y[1].0, &y[1].1),
+        a("main", 3, "running", "Notch hover spring").with(z[0].0, &z[0].1).with(z[1].0, &z[1].1),
+        a("main", 4, "running", "No estimate").with("progress", &report(30, 10, None)),
+        a("main", 5, "needs-input", "Kua Yu focus timing").with("detail_kind", "ask").with("detail", "Which deck?")
+            .with(x[0].0, &x[0].1).with(x[1].0, &x[1].1),
+    ];
+    let v = lettered(view(rows.into_iter().collect(), Some("@9")));
+    for w in [44u16, 40, 34, 26, 16] {
+        let f = layout(&v, w, 30, &Opts::default());
+        println!("--- full {w}");
+        for l in texts(&f).iter().filter(|l| !l.trim().is_empty()) {
+            println!("|{l}|");
+        }
+    }
+}

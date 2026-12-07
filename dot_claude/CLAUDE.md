@@ -210,7 +210,7 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   subagent or workflow agent (a tab child counts as a subagent) never runs
   it; it reports to its orchestrator, which decides.
 - **Report % done (required, every agent).** Report how far you are with
-  the tmux MCP tool `progress(pct, label)`: pct 0-99 (never 100), label a
+  the tmux MCP tool `progress(pct, label, etr)`: pct 0-99 (never 100), label a
   few words. Put it FIRST in the same batch as a real tool call, never on
   its own. Report early in any turn longer than a minute, at each
   milestone, and at least every ~5 min. A hook reminds you when a report
@@ -218,7 +218,13 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   - **Main agent of a tab:** the % is toward handing back to Mack, for the
     WHOLE task. While waiting on subagents or tab children, pass `until` =
     where you'll be when they're back: `progress(40, "3 kids out",
-    until=80)`. No tmux MCP: `agent-progress <pct> "<label>" [--until N]`.
+    until=80, etr=25)`. No tmux MCP: `agent-progress <pct> "<label>"
+    [--until N] [--etr MIN]`.
+  - **ETR:** every report also passes `etr` = minutes left until you hand
+    back, in agent time, not human-engineer time (for anything over a few
+    minutes load the `agent-time-estimate` skill once and use it). Update
+    it at each report; it may go up. While waiting on subagents it is the
+    time until they are back plus your own remaining work.
   - **In-process subagent or workflow agent:** report % of YOUR OWN task
     with the same tool (if it is deferred, load it once with ToolSearch
     `select:mcp__tmux__progress`); never the `agent-progress` CLI. Your

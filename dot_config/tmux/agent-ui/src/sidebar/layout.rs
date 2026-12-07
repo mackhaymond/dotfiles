@@ -2699,6 +2699,25 @@ fn pct_short(c: Pct, dimc: Hue, w: usize) -> Seg {
     }
 }
 
+/// A working card's ETR, drawn right BEFORE its % cell
+/// ([`crate::progress::Etr`]): ` ~12m` in the cell's own ink, never bold (a
+/// stale number's dim, an old one's faint); past its deadline ` +3m` in
+/// peach, the `?%` cell's warning colour (not NEEDS YOU's red). One token:
+/// drawn whole or not at all. Its leading space parts it from what is left
+/// of it.
+pub(crate) fn etr_seg(c: Pct, e: crate::progress::Etr, dimc: Hue) -> Seg {
+    seg(format!(" {}", e.text()), etr_hue(c, e, dimc))
+}
+
+/// [`etr_seg`]'s ink.
+pub(crate) fn etr_hue(c: Pct, e: crate::progress::Etr, dimc: Hue) -> Hue {
+    if e.over() {
+        "peach"
+    } else {
+        pct_ink(c, dimc).0
+    }
+}
+
 /// A resumable rate-limited card's resume chip ([`Target::LimitResume`]):
 /// square, dark ink on solid [`LIMIT_HUE`], the one thing on the card that
 /// asks for a click.
@@ -3186,6 +3205,10 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // is its done mark: no second `✓`.)
     let cell = a.progress_cell(cx.now).filter(|c| *c != Pct::Done);
     let pct = cell.map(|c| pct_seg(c, dimc));
+    // Its ETR beside the number ([`etr_seg`], a working one's only): the
+    // FIRST thing to go short of room, before the word, the glyph and the
+    // number (`etr` false in the forms below).
+    let etr = cell.zip(a.etr(cx.now)).map(|(c, e)| etr_seg(c, e, dimc));
     // A family: its chip after the title ([`kid_chips`], a click opens it).
     // The watcher lights the workflow's gear for busy children too, so with
     // a child busy the chip says it and no gear shows; the gear stays for a
@@ -3243,7 +3266,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // it works; an asking or failed one keeps its glyph). Past that, the
     // narrowest working card's cell is the number alone, [`pct_short`].)
     let drops = pct.is_some() && word.as_ref().is_some_and(Word::working);
-    let right_of = |full: bool, with_age: bool, level: u8, said: bool| -> Vec<Seg> {
+    let right_of = |full: bool, with_age: bool, level: u8, said: bool, e: bool| -> Vec<Seg> {
         let said = said || !drops;
         let mut r = Vec::new();
         if msg.is_none() {
@@ -3269,8 +3292,16 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
             }
         }
         // The % cell last, the right end (a space parts it from anything
-        // before it; its own pad right-aligns the number).
+        // before it; its own pad right-aligns the number), its ETR right
+        // before it (` ~12m`): the number keeps its column, the ETR's width
+        // moves only what is left of it.
         if let Some(p) = &pct {
+            if let Some(x) = etr.as_ref().filter(|_| e) {
+                if !r.is_empty() {
+                    r.push(seg(" ", "text"));
+                }
+                r.push(x.clone());
+            }
             if !r.is_empty() {
                 r.push(seg(" ", "text"));
             }
@@ -3318,45 +3349,72 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // (pass, cells the title keeps): pass 0 tries the richest chip only.
     let least = dwidth(&full).clamp(1, DOING_MIN);
     let keeps: Vec<(u8, usize)> = if pct.is_some() { vec![(0, dwidth(&full).max(1)), (1, least)] } else { vec![(1, least)] };
-    let (ci, words, said, level) = keeps
-        .iter()
-        .find_map(|&(pass, keep)| {
-            // (A working card with a % cell spells its word out only beside
-            // a whole title: its spinner says it.)
-            tries.iter().filter(|t| if pass == 0 { t.0 == 0 } else { !(drops && t.1) }).find_map(|&(i, wf, sd)| {
-                (0..EXTRA_LEVELS)
-                    .find(|&l| {
-                        let f = fixed(&right_of(wf, true, l, sd), chip_w(i));
-                        f <= w && w - f >= keep
-                    })
-                    .map(|l| (i, wf, sd, l))
+    // The right side, with the ETR (`e`) or without: (chip form, words,
+    // said: the glyph as DRAWN, extras level, the side, short).
+    let plan = |e: bool| {
+        let (ci, words, said, level) = keeps
+            .iter()
+            .find_map(|&(pass, keep)| {
+                // (A working card with a % cell spells its word out only beside
+                // a whole title: its spinner says it.)
+                tries.iter().filter(|t| if pass == 0 { t.0 == 0 } else { !(drops && t.1) }).find_map(|&(i, wf, sd)| {
+                    (0..EXTRA_LEVELS)
+                        .find(|&l| {
+                            let f = fixed(&right_of(wf, true, l, sd, e), chip_w(i));
+                            f <= w && w - f >= keep
+                        })
+                        .map(|l| (i, wf, sd, l))
+                })
             })
-        })
-        .unwrap_or((forms - 1, true, true, EXTRA_LEVELS - 1));
+            .unwrap_or((forms - 1, true, true, EXTRA_LEVELS - 1));
+        let cw = chip_w(ci);
+        // The title before the age: an age that would clip it goes (a working
+        // agent's age is the least of what the row says).
+        let mut right = right_of(words, true, level, said, e);
+        if fixed(&right, cw) + dwidth(&full) > w {
+            right = right_of(words, false, level, said, e);
+        }
+        if w < fixed(&right, cw) + 6 {
+            right = right_of(false, false, level, said, e);
+        }
+        // (Still short: the word's glyph goes, the % cell stays; then it is
+        // the number alone.)
+        let mut said = said;
+        if w < fixed(&right, cw) + 6 {
+            right = right_of(false, false, level, false, e);
+            said = !drops;
+        }
+        // (The short forms draw no extras: no diff badge to click.)
+        let mut short = false;
+        if cell.is_some() && w < fixed(&right, cw) + 6 {
+            right = right_short(true);
+            short = true;
+        }
+        if cell.is_some() && !drops && w < fixed(&right, cw) + 6 {
+            right = right_short(false);
+        }
+        (ci, words, said, level, right, short)
+    };
+    // The ETR stays only where it costs nothing but title cells past
+    // [`DOING_MIN`] (and the word spelled out, and the age): the same chip,
+    // extras, glyph (as drawn, the fallback's drop included) and full %
+    // cell as without it, the title keeping its whole or DOING_MIN cells.
+    // Else it is the first thing to go.
+    let without = plan(false);
+    let (ci, _, _, level, right, short) = match etr.as_ref() {
+        Some(_) => {
+            let with = plan(true);
+            let keeps_rest = (with.0, with.2, with.3, with.5) == (without.0, without.2, without.3, without.5) && !with.5;
+            let has = with.4.iter().any(|s| etr.as_ref().is_some_and(|x| *x == *s));
+            if keeps_rest && has && w.saturating_sub(fixed(&with.4, chip_w(with.0))) >= least {
+                with
+            } else {
+                without
+            }
+        }
+        None => without,
+    };
     let (chip, cw) = (chips.get(ci).cloned(), chip_w(ci));
-    // The title before the age: an age that would clip it goes (a working
-    // agent's age is the least of what the row says).
-    let mut right = right_of(words, true, level, said);
-    if fixed(&right, cw) + dwidth(&full) > w {
-        right = right_of(words, false, level, said);
-    }
-    if w < fixed(&right, cw) + 6 {
-        right = right_of(false, false, level, said);
-    }
-    // (Still short: the word's glyph goes, the % cell stays; then it is
-    // the number alone.)
-    if w < fixed(&right, cw) + 6 {
-        right = right_of(false, false, level, false);
-    }
-    // (The short forms draw no extras: no diff badge to click.)
-    let mut short = false;
-    if cell.is_some() && w < fixed(&right, cw) + 6 {
-        right = right_short(true);
-        short = true;
-    }
-    if cell.is_some() && !drops && w < fixed(&right, cw) + 6 {
-        right = right_short(false);
-    }
     let room = w.saturating_sub(fixed(&right, cw));
     let title = clip(&full, room);
     let title = if busy.is_some() || mine { bold(title, "text") } else { seg(title, "text") };

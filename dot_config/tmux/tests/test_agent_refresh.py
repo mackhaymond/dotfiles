@@ -464,7 +464,8 @@ class Restart(Base):
         since = self.opt(win, "@agent_since")
         saved = {"@agent_summary": "proj/My agent; it's #{here};", "@agent_summary_cond": "1", "@agent_summary_key": "-k",
                  "@agent_detail": "100%H done;", "@agent_detail_kind": "done", "@agent_pinned": "1792455117",
-                 "@review_kept": since.split()[0], "@agent_progress": "40 1796400000 0 - running tests"}
+                 "@review_kept": since.split()[0], "@agent_progress": "40 1796400000 0 - running tests",
+                 "@agent_progress_eta": "1796400720"}
         for o, v in saved.items():
             self.opt(win, o, v.replace("here};", "here}\\;") if v.endswith("};") else (v[:-1] + "\\;" if v.endswith(";") else v))
             self.assertEqual(self.opt(win, o), v)

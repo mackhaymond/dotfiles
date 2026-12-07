@@ -72,6 +72,9 @@ pub struct Record {
     pub detail: Detail,
     /// Raw `@agent_progress`.
     pub progress: String,
+    /// Raw `@agent_progress_eta`: the report's ETR as a deadline (unix
+    /// seconds; empty: no ETR).
+    pub progress_eta: String,
     /// `@agent_key`.
     pub key: String,
     /// `@agent_slot`.
@@ -544,6 +547,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         since,
         detail: Detail { kind: row.detail_kind.clone(), text: row.detail.clone() },
         progress: row.progress.clone(),
+        progress_eta: row.progress_eta.clone(),
         key: row.key.clone(),
         slot: row.slot.clone(),
         seen_at: row.seen_at_epoch(),
@@ -681,6 +685,7 @@ impl Record {
             ("since", self.since),
             ("detail", crate::obj![("kind", &self.detail.kind), ("text", &self.detail.text)]),
             ("progress", &self.progress),
+            ("progress_eta", &self.progress_eta),
             ("key", &self.key),
             ("slot", &self.slot),
             ("seen_at", self.seen_at),
@@ -1107,6 +1112,7 @@ mod tests {
                 ("@agent_detail_kind", "done"),
                 ("@agent_detail", "replied"),
                 ("@agent_progress", "40 tests"),
+                ("@agent_progress_eta", "1720"),
                 ("@agent_key", "d"),
                 ("@agent_slot", "2"),
                 ("@agent_seen_at", "950"),
@@ -1117,6 +1123,7 @@ mod tests {
         assert_eq!(r.since, Some(900));
         assert_eq!(r.detail, Detail { kind: "done".into(), text: "replied".into() });
         assert_eq!((r.progress.as_str(), r.key.as_str(), r.slot.as_str(), r.seen_at), ("40 tests", "d", "2", Some(950)));
+        assert_eq!(r.progress_eta, "1720");
         assert_eq!((r.family.spawn_id.as_deref(), r.family.root.as_str(), r.family.parent.as_ref()), (Some("s-1"), "@1", None));
         assert_eq!(r.kids, Kids::default());
         assert_eq!(b(&[("@agent_since", "")], None).since, None);
@@ -1135,7 +1142,7 @@ mod tests {
             [
                 "window_id", "session", "window_index", "linked", "hidden", "home", "pane_id", "pane_pid", "pid",
                 "agent_session_id", "kind", "harness", "label", "alive", "harness_record", "legacy_state", "turn", "ask",
-                "work", "kids", "family", "pause", "limit", "since", "detail", "progress", "key", "slot", "seen_at", "approx",
+                "work", "kids", "family", "pause", "limit", "since", "detail", "progress", "progress_eta", "key", "slot", "seen_at", "approx",
             ]
         );
         assert!(!keys.contains(&"tracked"));

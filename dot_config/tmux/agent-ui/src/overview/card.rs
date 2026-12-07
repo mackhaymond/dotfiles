@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ▎ ◆   y  Agent collaboration                          config-tmux
-//! ▎ 40% running the overview tests                          ↳3 25m
+//! ▎ ~12m 40% running the overview tests                     ↳3 25m
 //! ```
 //!
 //! Row 1: the harness logo (AgentMarks), the letter (a pinned agent's too:
@@ -27,6 +27,9 @@ pub const LIFT_BG: Hue = sl::MINE_BG;
 const DIM: Hue = "overlay2";
 /// Narrower than this: the one-cell logo instead of the 3-cell one.
 const WIDE_LOGO: usize = 24;
+/// Row 2 keeps this many cells for its words before a working card's ETR
+/// is drawn: the ETR goes first, whole.
+const ETR_TEXT_ROOM: usize = 8;
 
 /// A letter as typed: `a`, `;a`.
 pub fn letter_text(l: Letter) -> String {
@@ -112,11 +115,12 @@ pub fn opening(text: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Row 2's text: working, `NN% ` and the progress label (else the last
-/// step, else its run detail); asking, the question; failed, the reason;
-/// done or idle, the opening sentence of the turn's final message (else
-/// its detail). Else what the sidebar's card says.
-pub fn detail(t: &Tile, text: Option<&AgentText>, now: f64) -> Vec<Seg> {
+/// Row 2's text: working, `NN% ` (its ETR before it, `~12m NN% `, while the
+/// words keep [`ETR_TEXT_ROOM`] of the `room` cells) and the progress label
+/// (else the last step, else its run detail); asking, the question; failed,
+/// the reason; done or idle, the opening sentence of the turn's final
+/// message (else its detail). Else what the sidebar's card says.
+pub fn detail(t: &Tile, text: Option<&AgentText>, now: f64, room: usize) -> Vec<Seg> {
     let a = t.agent;
     let reason = || one_line(&t.need.map(|n| n.reason.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| a.detail.clone()));
     let mut v = Vec::new();
@@ -125,6 +129,14 @@ pub fn detail(t: &Tile, text: Option<&AgentText>, now: f64) -> Vec<Seg> {
             if let Some(c) = a.progress_cell(now) {
                 let (hue, b) = sl::pct_ink(c, DIM);
                 let p = c.text().trim().to_string();
+                // Its ETR right before the number (`~12m 80%`,
+                // [`sl::etr_hue`]): the first thing to go.
+                if let Some(e) = a.etr(now) {
+                    let x = e.text();
+                    if crate::text::wez::dwidth(&x) + 1 + crate::text::wez::dwidth(&p) + 1 + ETR_TEXT_ROOM <= room {
+                        v.extend([seg(x, sl::etr_hue(c, e, DIM)), seg(" ", DIM)]);
+                    }
+                }
                 v.push(if b { bold(p, hue) } else { seg(p, hue) });
                 v.push(seg(" ", DIM));
             }
@@ -193,7 +205,7 @@ pub fn draw(t: &Tile, text: Option<&AgentText>, x: u16, y: u16, w: usize, sel: b
         right.push(seg(format!(" {ag}"), DIM));
     }
     let mut left = vec![seg(" ", "text")];
-    left.extend(detail(t, text, now));
+    left.extend(detail(t, text, now, inner.saturating_sub(1 + sl::width(&right))));
     let mut r2 = vec![edge()];
     r2.extend(fit(inner, left, right, None));
     r2.push(seg(" ", "text"));

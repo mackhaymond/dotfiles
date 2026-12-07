@@ -1431,6 +1431,84 @@ fn the_rail_gives_the_number_a_spare_row() {
     }
 }
 
+/// COMPACT: a working card's ETR right before its number (`~12m 42`: the
+/// number keeps its column), only where the first row still keeps the name
+/// ETR_NAME_ROOM cells and the card keeps its height; at 14 columns it is
+/// the first thing to go (the number stays). Past its deadline, peach.
+#[test]
+fn compact_shows_the_etr_where_it_has_room() {
+    let mut rows = progress_rows();
+    let eta = |y: &mut String, at: i64| {
+        let mut c: Vec<String> = y.split('\x1f').map(String::from).collect();
+        let k = crate::tmux::FIELDS.iter().position(|f| *f == "progress_eta").unwrap();
+        c[k] = at.to_string();
+        *y = c.join("\x1f");
+    };
+    // @2 fresh 42% with 12 min left; @7 (asking, frozen) one too: never shown.
+    eta(&mut rows[1], NOW + 720);
+    eta(&mut rows[6], NOW + 720);
+    let v = view_of_rows(rows.clone(), "@9");
+    let first = |w: u16, win: &str| {
+        let f = layout(&v, w, 40, &opts(Mode::Compact));
+        let y = rows_of(&f, win)[0];
+        (texts(&f)[y].clone(), f.rows[y].segs.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap())
+    };
+    let (t, s) = first(14, "@2");
+    assert!(t.ends_with(" 42") && !t.contains('~'), "{t:?}");
+    assert_eq!(s, bold("42", "sky"));
+    let (t, s) = first(20, "@2");
+    assert!(t.ends_with(" ~12m 42"), "{t:?}");
+    println!("|{t}|");
+    assert_eq!((dwidth(&t), s), (20, bold("42", "sky")));
+    let segs = |w: u16, win: &str| {
+        let f = layout(&v, w, 40, &opts(Mode::Compact));
+        f.rows[rows_of(&f, win)[0]].segs.clone()
+    };
+    assert!(segs(20, "@2").contains(&seg(" ~12m", "sky")));
+    assert!(!first(20, "@7").0.contains('~'), "{:?}", first(20, "@7").0);
+    // Over its deadline: peach.
+    eta(&mut rows[1], NOW - 5);
+    let v = view_of_rows(rows, "@9");
+    let f = layout(&v, 20, 40, &opts(Mode::Compact));
+    let y = rows_of(&f, "@2")[0];
+    assert!(f.rows[y].segs.contains(&seg(" +1m", "peach")), "{:?}", f.rows[y].segs);
+    assert!(texts(&f)[y].ends_with(" +1m 42"), "{:?}", texts(&f)[y]);
+    for w in 10u16..=30 {
+        for h in [10u16, 40] {
+            check_shape(&layout(&v, w, h, &opts(Mode::Compact)), w, h, "etr compact");
+        }
+    }
+}
+
+/// COMPACT: the ETR never changes a card's height (it would re-wrap the
+/// name: dropped) and never moves its number: at every width each card has
+/// as many rows, and its number sits in the same column, as without it.
+#[test]
+fn compact_etr_keeps_height_and_column() {
+    let base = progress_rows();
+    let mut rows = base.clone();
+    let k = crate::tmux::FIELDS.iter().position(|f| *f == "progress_eta").unwrap();
+    for i in [1, 2, 3] {
+        let mut c: Vec<String> = rows[i].split('\x1f').map(String::from).collect();
+        c[k] = (NOW + 3900).to_string();
+        rows[i] = c.join("\x1f");
+    }
+    let (plain, with) = (view_of_rows(base, "@9"), view_of_rows(rows, "@9"));
+    let mut shown = 0;
+    for w in 10u16..=30 {
+        let (fp, fw) = (layout(&plain, w, 60, &opts(Mode::Compact)), layout(&with, w, 60, &opts(Mode::Compact)));
+        for win in ["@2", "@3", "@4"] {
+            let (yp, yw) = (rows_of(&fp, win), rows_of(&fw, win));
+            assert_eq!(yp.len(), yw.len(), "{w} {win}: {:#?} / {:#?}", texts(&fp), texts(&fw));
+            let (tp, tw) = (&texts(&fp)[yp[0]], &texts(&fw)[yw[0]]);
+            assert_eq!(dwidth(tp), dwidth(tw));
+            assert!(tw.ends_with(&tp[tp.rfind(' ').unwrap()..]), "{w} {win}: {tp:?} / {tw:?}");
+            shown += usize::from(tw.contains("~1h05"));
+        }
+    }
+    assert!(shown > 0);
+}
+
 /// The renders the report quotes (`cargo test print_progress_compact -- --nocapture`).
 #[test]
 fn print_progress_compact() {

@@ -68,7 +68,7 @@
 //! frame's steps ask (tests count them: `DRAWS`).
 
 use super::{
-    desk, age_of, agent_rows, agent_rows_with, back_age, bold, dim_line, expanded, fold_indent, fold_line, inner, key, name_ink, pin_block,
+    desk, age_of, agent_rows, agent_rows_with, back_age, bold, dim_line, etr_hue, expanded, fold_indent, fold_line, inner, key, name_ink, pin_block,
     section_header, seg, shade, shell_row_with, shells_line_by, short_title, space_ink, state_word, width, Cx, Key, KidForm, Row, Seg,
     Target, BACK_WORD, CREATING, DOING_MIN, LABEL, PCT_HUE, TAG_W, VIEW_KEY,
 };
@@ -546,12 +546,13 @@ fn space_word(a: &Agent) -> &str {
 }
 
 /// ` WORKING` and on the right who comes back next and who is silent:
-/// `next d 80% · ?1`. NEXT is the working card with the highest FRESH %
+/// `next d ~12m 80% · ?1`. NEXT is the working card with the highest FRESH %
 /// (the first of them in the band's order on a tie): `next`, its letter
 /// bold in its space's colour, the number bold sky ([`PCT_HUE`], the card's
 /// own); none without a fresh number. `?N` (peach, the `?%` cell's) counts
 /// the cards with no report past their first minute; none when 0. Short of
-/// room: the `next ` word goes, then the `?N`, then all of it.
+/// room: its ETR goes (`~12m`, [`etr_hue`]: shown only beside a fresh number
+/// that has one), then the `next ` word, then the `?N`, then all of it.
 fn working_header(view: &ViewModel, w: usize, cards: &[Card], now: f64) -> Row {
     let best = cards
         .iter()
@@ -562,7 +563,7 @@ fn working_header(view: &ViewModel, w: usize, cards: &[Card], now: f64) -> Row {
         })
         .min_by_key(|&(i, n, _)| (std::cmp::Reverse(n), i));
     let unknown = cards.iter().filter(|c| c.agent.progress_cell(now) == Some(Pct::Unknown)).count();
-    let next = |word: bool| -> Vec<Seg> {
+    let next = |word: bool, etr: bool| -> Vec<Seg> {
         let Some((_, n, a)) = best else { return Vec::new() };
         let mut v = Vec::new();
         if word {
@@ -571,19 +572,24 @@ fn working_header(view: &ViewModel, w: usize, cards: &[Card], now: f64) -> Row {
         if let Some(l) = a.letter {
             v.extend([bold(l.to_string(), name_ink(space_ink(view, a))), seg(" ", "text")]);
         }
+        // Its ETR right before the number (`~12m 80%`, [`etr_hue`]), the
+        // first thing to go.
+        if let Some(e) = a.etr(now).filter(|_| etr) {
+            v.extend([seg(e.text(), etr_hue(Pct::Fresh(n), e, LABEL)), seg(" ", "text")]);
+        }
         v.push(bold(format!("{n}%"), PCT_HUE));
         v
     };
     let silent = || if unknown > 0 { vec![seg(format!("?{unknown}"), "peach")] } else { Vec::new() };
-    let both = |word: bool| {
-        let (mut a, b) = (next(word), silent());
+    let both = |word: bool, etr: bool| {
+        let (mut a, b) = (next(word, etr), silent());
         if !a.is_empty() && !b.is_empty() {
             a.push(seg(" · ", LABEL));
         }
         a.extend(b);
         a
     };
-    let forms = [both(true), both(false), next(false), silent(), Vec::new()];
+    let forms = [both(true, true), both(true, false), both(false, false), next(false, false), silent(), Vec::new()];
     let right = forms.into_iter().find(|r| dwidth(" WORKING") + width(r) + 2 <= w).unwrap_or_default();
     section_header(w, "WORKING", right)
 }

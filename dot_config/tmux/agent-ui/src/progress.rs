@@ -43,6 +43,23 @@
 //!
 //! The number shown is capped at [`CAP`] until the state is done (agents
 //! run high and early: the research's calibration guard).
+//!
+//! ETR (estimated time remaining, Mack 2026-12-07: "have agents give ETRs
+//! and have that displayed next to % done"): the report's `etr` minutes,
+//! stored by the same writers as a DEADLINE in a second window option,
+//!
+//! ```text
+//! @agent_progress_eta "<unix seconds>"   report epoch + etr × 60
+//! ```
+//!
+//! set in the same tmux call as `@agent_progress` and unset by a report
+//! without one. It rides on the [`Report`] ([`Report::eta`]; no report, no
+//! ETR) and is drawn right before a WORKING agent's number, which keeps its
+//! column ([`etr`], [`Etr`]), counting down from the deadline at each
+//! redraw: `~12m 80%`, `~1h20`
+//! from an hour (5-minute steps), `~1m` under a minute, and past the
+//! deadline `+3m` (time over, the warning colour). None for an asking,
+//! idle or done agent, a `?%` / `⋯` cell, or a report without one.
 
 use crate::tmux::Window;
 
@@ -56,6 +73,9 @@ pub const FIRST_REPORT: i64 = 60;
 pub const CAP: u8 = 95;
 /// The cell's width in a full card.
 pub const WIDTH: usize = 4;
+/// The furthest an ETR's deadline may lie past its report (seconds): the
+/// writers' cap, a day.
+pub const ETA_MAX: i64 = 1440 * 60;
 /// How deep a parent's span reads its children's own spans (a grandchild's
 /// progress fills its parent's, which fills the root's).
 const DEPTH: u8 = 3;
@@ -73,6 +93,9 @@ pub struct Report {
     pub until: Option<u8>,
     /// What it is doing, one line, control characters blanked.
     pub label: String,
+    /// Its ETR's deadline (epoch seconds, `@agent_progress_eta`,
+    /// [`Report::with_eta`]); None: it gave none.
+    pub eta: Option<i64>,
 }
 
 fn digits(s: &str) -> bool {
@@ -98,7 +121,17 @@ impl Report {
             _ => return None,
         };
         let label = crate::text::sanitize(label).trim().to_string();
-        Some(Report { pct, at: at.parse().ok()?, turn_start: ts.parse().ok()?, until, label })
+        Some(Report { pct, at: at.parse().ok()?, turn_start: ts.parse().ok()?, until, label, eta: None })
+    }
+
+    /// This report with its ETR deadline, `@agent_progress_eta` (`raw`,
+    /// trimmed digits): kept only when it falls within [`ETA_MAX`] after the
+    /// report itself (the writers stamp it from the same epoch), so a junk
+    /// or foreign value is no ETR, never a wild one.
+    pub fn with_eta(mut self, raw: &str) -> Report {
+        let t = raw.trim();
+        self.eta = if digits(t) { t.parse::<i64>().ok().filter(|&d| d >= self.at && d - self.at <= ETA_MAX) } else { None };
+        self
     }
 
     /// The number this report stands for, before any cap: its pct, or for
@@ -209,6 +242,62 @@ pub fn cell(state: &str, report: Option<&Report>, started: Option<i64>, kids: Op
     }
 }
 
+/// A working agent's ETR at a moment: the time left to its deadline, or,
+/// past it, the time over. Whole seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Etr {
+    /// Before the deadline (0 at it): `~12m`.
+    Left(i64),
+    /// Past the deadline: `+3m`, the warning colour.
+    Over(i64),
+}
+
+impl Etr {
+    /// The ETR of deadline `eta` at `now` (epoch seconds).
+    pub fn at(eta: i64, now: f64) -> Etr {
+        let d = eta as f64 - now;
+        if d >= 0.0 {
+            Etr::Left(d.round() as i64)
+        } else {
+            Etr::Over((-d).round() as i64)
+        }
+    }
+
+    /// Past its deadline.
+    pub fn over(self) -> bool {
+        matches!(self, Etr::Over(_))
+    }
+
+    /// Its text, one token: `~12m` (whole minutes, at least `~1m`), from an
+    /// hour `~1h20` (5-minute steps, `~2h` on the hour); over, `+3m`,
+    /// `+1h05`.
+    pub fn text(self) -> String {
+        let (mark, secs) = match self {
+            Etr::Left(s) => ('~', s),
+            Etr::Over(s) => ('+', s),
+        };
+        let m = ((secs.max(0) as f64) / 60.0).round().max(1.0) as i64;
+        if m < 60 {
+            return format!("{mark}{m}m");
+        }
+        let r = ((m as f64) / 5.0).round() as i64 * 5;
+        match (r / 60, r % 60) {
+            (h, 0) => format!("{mark}{h}h"),
+            (h, mm) => format!("{mark}{h}h{mm:02}"),
+        }
+    }
+}
+
+/// The ETR a card draws beside its % `cell` at `now`: only beside a
+/// WORKING agent's number (fresh, stale or old: never an asking agent's
+/// frozen one, `⋯`, `?%` or `✓`), and only when its `report` gave one.
+pub fn etr(cell: Option<Cell>, report: Option<&Report>, now: f64) -> Option<Etr> {
+    match cell? {
+        Cell::Fresh(_) | Cell::Stale(_) | Cell::Old(_) => report?.eta.map(|e| Etr::at(e, now)),
+        _ => None,
+    }
+}
+
 /// Reporting can be ENFORCED on this agent (Unit C's hooks are Claude
 /// Code's): its `@agent_kind` is `claude` (Claude Code's own hooks set it)
 /// and its harness ([`crate::model::Harness::of`]) is `claude` or `abby`
@@ -262,7 +351,46 @@ mod tests {
     use crate::tmux::tests::row;
 
     fn rep(pct: u8, at: i64, ts: i64, until: Option<u8>, label: &str) -> Report {
-        Report { pct, at, turn_start: ts, until, label: label.into() }
+        Report { pct, at, turn_start: ts, until, label: label.into(), eta: None }
+    }
+
+    /// The ETR's text at 0, 1, 12, 59, 60, 95 and 600 minutes left, under
+    /// a minute, in 5-minute steps from an hour, and over.
+    #[test]
+    fn the_etr_text() {
+        let left = |m: f64| Etr::Left((m * 60.0) as i64).text();
+        let got: Vec<String> = [0.0, 1.0, 12.0, 59.0, 60.0, 95.0, 600.0].iter().map(|&m| left(m)).collect();
+        assert_eq!(got, ["~1m", "~1m", "~12m", "~59m", "~1h", "~1h35", "~10h"]);
+        assert_eq!((left(0.2), left(62.0), left(63.0), left(1440.0)), ("~1m".into(), "~1h".into(), "~1h05".into(), "~24h".into()));
+        assert_eq!((Etr::Over(10).text(), Etr::Over(180).text(), Etr::Over(80 * 60).text()), ("+1m".into(), "+3m".into(), "+1h20".into()));
+        assert!(Etr::Over(1).over() && !Etr::Left(0).over());
+    }
+
+    /// The deadline counts down with the clock, no new report: 12 min left,
+    /// then 5 min later 7, at the deadline `~1m`, then over.
+    #[test]
+    fn the_etr_counts_down_from_its_deadline() {
+        let r = rep(80, 1000, 0, None, "").with_eta("1720");
+        assert_eq!(r.eta, Some(1720));
+        let at = |now: f64| etr(Some(Cell::Fresh(80)), Some(&r), now).map(Etr::text);
+        assert_eq!(at(1000.0).as_deref(), Some("~12m"));
+        assert_eq!(at(1300.0).as_deref(), Some("~7m"));
+        assert_eq!(at(1720.0).as_deref(), Some("~1m"));
+        assert_eq!(at(1900.0).as_deref(), Some("+3m"));
+        assert!(etr(Some(Cell::Fresh(80)), Some(&r), 1900.0).unwrap().over());
+        // Beside a working number only (stale and old too).
+        for c in [Cell::Stale(80), Cell::Old(80)] {
+            assert!(etr(Some(c), Some(&r), 1000.0).is_some(), "{c:?}");
+        }
+        for c in [Some(Cell::Frozen(80)), Some(Cell::Unknown), Some(Cell::Starting), Some(Cell::Done), None] {
+            assert_eq!(etr(c, Some(&r), 1000.0), None, "{c:?}");
+        }
+        // No ETR given, junk, or a deadline outside its report's day: none.
+        for raw in ["", " ", "soon", "-5", "999", "1720.5", &(1000 + ETA_MAX + 1).to_string()] {
+            assert_eq!(rep(80, 1000, 0, None, "").with_eta(raw).eta, None, "{raw:?}");
+        }
+        assert_eq!(rep(80, 1000, 0, None, "").with_eta(" 1000 ").eta, Some(1000));
+        assert_eq!(etr(Some(Cell::Fresh(80)), Some(&rep(80, 1000, 0, None, "")), 1000.0), None);
     }
 
     #[test]
@@ -381,7 +509,11 @@ mod tests {
         let a = crate::view::Agent::from_window(&w, false, None, 1000.0);
         assert_eq!(a.progress_cell(1000.0), Some(Cell::Fresh(40)));
         let j = a.to_json().to_json();
-        assert!(j.contains(r#""turn_start":900"#) && j.contains(r#""progress":{"pct":40,"at":1000,"turn_start":900,"until":80,"label":"kids out","kids":null}"#), "{j}");
+        assert!(j.contains(r#""turn_start":900"#) && j.contains(r#""progress":{"pct":40,"at":1000,"turn_start":900,"until":80,"label":"kids out","eta":null,"kids":null}"#), "{j}");
+        let w = Window::parse(&row("main", 1, "@1", &[("state", "running"), ("progress", "40 1000 900 - x"), ("progress_eta", "1720")])).unwrap();
+        let a = crate::view::Agent::from_window(&w, false, None, 1000.0);
+        assert!(a.to_json().to_json().contains(r#""eta":1720"#));
+        assert_eq!(a.etr(1000.0), Some(Etr::Left(720)));
         let none = Window::parse(&row("main", 1, "@1", &[("state", "running")])).unwrap();
         assert!(crate::view::Agent::from_window(&none, false, None, 1000.0).to_json().to_json().contains(r#""progress":null"#));
     }

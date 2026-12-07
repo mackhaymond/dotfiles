@@ -237,6 +237,34 @@ fn the_working_header_says_who_is_next() {
     }
 }
 
+/// With an ETR, the header's NEXT carries it before the number (`next d
+/// ~12m 80% · ?1`), and
+/// it is the first part to go short of room, whole; the cards carry their
+/// own beside their number.
+#[test]
+fn the_working_header_carries_the_etr() {
+    let mut rows = inbox_rows();
+    let eta = (NOW + 720).to_string();
+    let i = rows.iter().position(|r| r.contains("Agent collaboration")).unwrap();
+    let mut cells: Vec<String> = rows[i].split('\x1f').map(String::from).collect();
+    let k = crate::tmux::FIELDS.iter().position(|f| *f == "progress_eta").unwrap();
+    cells[k] = eta;
+    rows[i] = cells.join("\x1f");
+    let v = built_of(rows, ("@2", "main"), "all", "inbox");
+    let l = |w: u16| texts(&layout(&v, w, 60, &Opts::default())).into_iter().find(|l| l.contains("WORKING")).unwrap();
+    let next = v.spaces.iter().flat_map(|s| s.agents.iter()).find(|a| a.window_id == "@2").and_then(|a| a.letter).unwrap();
+    assert!(l(44).contains(&format!("next {next} ~12m 80% · ?1")), "{:?}", l(44));
+    for w in [20u16, 24, 28, 32, 36, 40] {
+        let h = l(w);
+        assert_eq!(dwidth(&h), usize::from(w), "{h:?}");
+        assert!(h.contains("~12m 80%") || !h.contains('~'), "{w}: {h:?}");
+    }
+    assert!(!l(28).contains('~') && l(28).contains("80%"), "{:?}", l(28));
+    let f = layout(&v, 44, 60, &Opts::default());
+    let (_, r) = row_of(&f, "@2");
+    assert!(r.text().contains("~12m  80%"), "{:?}", r.text());
+}
+
 /// Clicks: a WORKING card and an OPEN row go to their agent, a shell row
 /// to its shell, as in the by-space view.
 #[test]

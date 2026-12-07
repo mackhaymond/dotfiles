@@ -71,6 +71,7 @@ fn ui_index(field: &str) -> Option<usize> {
         "@agent_spawn_id" => "spawn_id",
         "@agent_seen_at" => "seen_at",
         "@agent_progress" => "progress",
+        "@agent_progress_eta" => "progress_eta",
         "@agent_key" => "key",
         "@agent_slot" => "slot",
         _ => return None,

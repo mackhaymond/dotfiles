@@ -114,7 +114,7 @@
 
 use super::{
     block, bold, cat_hue, cat_word, chip_colour, fit, home_of, ink_on, italic, limit_rows, marked, name_ink, on, over, own, pace_ink,
-    blink_on, pause_bg, pause_hue, pct_short, sel_row, seg, short_title, space_colour, space_ink, space_list,
+    blink_on, etr_seg, pause_bg, pause_hue, pct_short, sel_row, seg, short_title, space_colour, space_ink, space_list,
     space_num, space_target, split_idle_by, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KeptForm, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
     BACK_HUE, TERM_BG, TOAST_BG,
@@ -671,7 +671,23 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
     } else {
         let loud = hue.is_some() || mine;
         let style = move |t: String| if loud { bold(t, "text") } else { seg(t, IDLE_INK) };
-        card(w, cap, Vec::new(), &short_title(a), &style, pct_tail(pct))
+        let title = short_title(a);
+        let plain = card(w, cap.clone(), Vec::new(), &title, &style, pct_tail(pct));
+        // (Its ETR right before the number, where the first row keeps the
+        // name ETR_NAME_ROOM cells and the card keeps its exact shape:
+        // [`etr_tail`]. Never a row more, never more of the name cut.)
+        match etr_tail(pct, a.etr(k.now), w.saturating_sub(dwidth(&cap.text))) {
+            Some(tail) => {
+                let with = card(w, cap, Vec::new(), &title, &style, tail);
+                let shape = |c: &Card| (c.forms.iter().map(Vec::len).collect::<Vec<_>>(), c.rough.clone());
+                if shape(&with) == shape(&plain) {
+                    with
+                } else {
+                    plain
+                }
+            }
+            None => plain,
+        }
     };
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
     let done = |row: Row| {
@@ -701,6 +717,21 @@ const PCT_DIM: Hue = "overlay2";
 /// [`pct_short`]); nothing without a cell.
 fn pct_tail(pct: Option<crate::progress::Cell>) -> Vec<Seg> {
     pct.map_or_else(Vec::new, |c| vec![seg(" ", "text"), pct_short(c, PCT_DIM, 0)])
+}
+
+/// The cells a COMPACT card's first row keeps for its name before its ETR
+/// is drawn ([`etr_tail`]).
+const ETR_NAME_ROOM: usize = 6;
+
+/// COMPACT: a working card's [`pct_tail`] with its ETR right before the
+/// number (` ~12m 42`, [`etr_seg`]; ` +3m` peach once over: the number
+/// keeps its column), when it has one and the first row still keeps
+/// [`ETR_NAME_ROOM`] of its `room` cells (past the cap) for the name; None
+/// otherwise. It is the first thing to go.
+fn etr_tail(pct: Option<crate::progress::Cell>, etr: Option<crate::progress::Etr>, room: usize) -> Option<Vec<Seg>> {
+    let (c, e) = (pct?, etr?);
+    let t = vec![etr_seg(c, e, PCT_DIM), seg(" ", "text"), pct_short(c, PCT_DIM, 0)];
+    (room >= width(&t) + ETR_NAME_ROOM).then_some(t)
 }
 
 /// A RAIL card: its one row, and, when it has a % cell, a second form with

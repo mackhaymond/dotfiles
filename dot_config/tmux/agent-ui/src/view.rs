@@ -594,6 +594,12 @@ impl Agent {
         crate::progress::cell(state, self.progress.as_ref(), started, self.kids_progress, now, enforced)
     }
 
+    /// Its ETR at `now` ([`crate::progress::etr`]): beside a WORKING
+    /// number only, from its report's deadline; None without one.
+    pub fn etr(&self, now: f64) -> Option<crate::progress::Etr> {
+        crate::progress::etr(self.progress_cell(now), self.progress.as_ref(), now)
+    }
+
     /// The title a kid row shows: its task (`@agent_spawn_task`), else its
     /// title without its `project/`.
     pub fn kid_title(&self) -> &str {
@@ -757,7 +763,7 @@ impl Agent {
             ("turn_start", self.turn_start),
             ("progress", self.progress.as_ref().map(|r| obj![
                 ("pct", r.pct), ("at", r.at), ("turn_start", r.turn_start), ("until", r.until), ("label", &r.label),
-                ("kids", self.kids_progress)])),
+                ("eta", r.eta), ("kids", self.kids_progress)])),
         ]
     }
 }

@@ -308,6 +308,43 @@ fn a_cards_rows_per_state() {
     assert!(!t.contains("You:") && !t.contains("second sentence") && !t.contains("# Notes"), "{t}");
 }
 
+/// A working card's row 2 carries its ETR right before its number (`~12m
+/// 80% running tests`), `+1m` peach once over; never on an asking card; a
+/// narrow card drops it whole before its words get under 8 cells.
+#[test]
+fn a_working_cards_row_2_carries_its_etr() {
+    let with = |rows: &mut Vec<String>, id: &str, at: i64| {
+        let i = rows.iter().position(|r| r.split('\x1f').nth(2) == Some(id)).unwrap();
+        let mut c: Vec<String> = rows[i].split('\x1f').map(String::from).collect();
+        let k = crate::tmux::FIELDS.iter().position(|f| *f == "progress_eta").unwrap();
+        c[k] = at.to_string();
+        rows[i] = c.join("\x1f");
+    };
+    let mut rows = families();
+    with(&mut rows, "@2", NOW + 720);
+    with(&mut rows, "@3", NOW + 720);
+    let v = v_of(rows.clone());
+    let f = lay_c(&v, &texts(), 222, 73);
+    let row2 = |f: &OFrame, k: &str| rows_of(f, k)[1].clone();
+    assert!(row2(&f, "@2").trim_start().starts_with("~12m 80% running tests"), "{}", row2(&f, "@2"));
+    println!("|{}|\n|{}|", rows_of(&f, "@2")[0], row2(&f, "@2"));
+    assert!(!row2(&f, "@3").contains('~'), "{}", row2(&f, "@3"));
+    for (w, h) in SIZES {
+        let f = lay_c(&v, &texts(), w, h);
+        if hit(&f, "@2").is_some() {
+            let r = rows_of(&f, "@2");
+            let t = r[1].trim_start();
+            assert!(t.starts_with("~12m 80% ") || (t.starts_with("80% ") && !t.contains('~')), "{w}x{h}: {t}");
+        }
+    }
+    // Over (its deadline 15 s past, its report 20 s old): `+1m`, in peach.
+    with(&mut rows, "@2", NOW - 15);
+    let a = v_of(rows).agents().find(|a| a.window_id == "@2").cloned().unwrap();
+    assert_eq!(a.etr(NOW as f64).map(|e| (e.text(), e.over())), Some(("+1m".to_string(), true)));
+    let x = crate::sidebar::layout::etr_seg(crate::progress::Cell::Fresh(80), a.etr(NOW as f64).unwrap(), "overlay2");
+    assert_eq!(x, seg(" +1m", "peach"));
+}
+
 /// Row 2 is one line, cut with `…`, never wrapped: the row under a card is
 /// its gap (blank), whatever the width.
 #[test]

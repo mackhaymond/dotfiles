@@ -2173,6 +2173,21 @@ order. Top to bottom:
   second line names the space (`tmux · 3m`). The header's right side reads
   `next d 80% · ?1`: the card with the highest fresh %, then how many still
   show `?%`. Either part is left out when it has nothing to say.
+- **ETR before the %** (every view, `progress.rs` `Etr`): a report's `etr`
+  (minutes left until the agent hands back; `progress(pct, label, until?,
+  etr?)`, `agent-progress … --etr MIN`) is stored as a deadline,
+  `@agent_progress_eta` = report epoch + etr × 60 (unix seconds, set in the
+  same tmux call, unset by a report without one; the indicator unsets it
+  with `@agent_progress`). A WORKING card draws it right BEFORE its number,
+  which keeps its column (`⠋  ~12m  80%`: the ETR's changing width moves
+  only the gap and the title), counting down at each redraw: `~12m`,
+  `~1h20` from an hour (5-minute steps), `~1m` under a minute; past the
+  deadline `+3m` in peach, still counting. Nothing on an asking, idle or done card, a
+  `?%` / `⋯` cell, or without an etr. It is the first thing to go short of
+  room, whole (the title keeps `DOING_MIN`, the glyph and the number stay):
+  full cards, compact (`~12m 42`, only while the name keeps 6 cells of the
+  first row and the card its height), the header (`next d ~12m 80% · ?1`)
+  and the overview card's row 2 (`~12m 80% label`); never the rail.
 - **OPEN** shows idle and seen agents, newest return first, ONE row each:
   key-cap, title, the space tag (its name in the space's colour, or `⌘N`
   when the name would cut the title), then the age.

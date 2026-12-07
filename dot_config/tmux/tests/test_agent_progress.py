@@ -92,14 +92,19 @@ class AgentProgress(unittest.TestCase):
         before = int(time.time())
         r = self.run_cli("40", "running", "tests")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "progress 40%: running tests on " + self.awin)
+        out = r.stdout.strip().split("\n")
+        self.assertEqual(out[0], "progress 40%: running tests on " + self.awin)
+        # No --etr: taken, and a second line asks for one next time.
+        self.assertEqual(len(out), 2)
+        self.assertIn("--etr", out[1])
+        self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), "")
         pct, epoch, rest = self.opt(self.awin).split(" ", 2)
         self.assertEqual(pct, "40")
         self.assertGreaterEqual(int(epoch), before)
         self.assertEqual(rest, "1700000000 - running tests")
         self.assertEqual(self.log_lines(), [{
             "ts": int(epoch), "win": self.awin, "pane": self.apane, "sid": SID, "harness": "claude",
-            "pct": 40, "until": None, "label": "running tests", "via": "cli"}])
+            "pct": 40, "until": None, "etr": None, "label": "running tests", "via": "cli"}])
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
 
     def test_from_pty_shell_lands_on_agent_tab(self):
@@ -124,6 +129,35 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 60 waiting$")
         self.assertEqual([(l["pct"], l["until"]) for l in self.log_lines()], [(99, 99), (40, 80), (40, 60)])
+
+    def test_etr_is_a_deadline_and_no_etr_unsets_it(self):
+        r = self.run_cli("60", "wiring", "--etr", "12.4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "progress 60%%, ~12m left: wiring on %s\n" % self.awin)
+        epoch = int(self.opt(self.awin).split(" ")[1])
+        self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), str(epoch + 12 * 60))
+        # --etr=MIN, after the label, half up, a trailing "m"; over a day is a day.
+        for args, mins, words in ((["61", "x", "--etr=12.5"], 13, "~13m left"),
+                                  (["--etr", "95m", "62", "y"], 95, "~1h35 left"),
+                                  (["63", "z", "--until", "90", "--etr", "99999"], 1440, "~24h left"),
+                                  (["64", "--etr", "0"], 0, "~1m left")):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertIn(words, r.stdout.split("\n")[0])
+            self.assertEqual(len(r.stdout.strip().split("\n")), 1, args)
+            epoch = int(self.opt(self.awin).split(" ")[1])
+            self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), str(epoch + mins * 60), args)
+        self.assertRegex(self.opt(self.awin), r"^64 \d+ 1700000000 -$")
+        # A label ending in ";" and an etr: both reach tmux whole.
+        r = self.run_cli("65", "a;", "--etr", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^65 \d+ 1700000000 - a;$")
+        self.assertNotEqual(self.opt(self.awin, "@agent_progress_eta"), "")
+        # No --etr: the deadline goes with the old report.
+        r = self.run_cli("70", "no estimate")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), "")
+        self.assertEqual([l["etr"] for l in self.log_lines()], [12, 13, 95, 1440, 0, 3, None])
 
     def test_fractional_pct_floors(self):
         r = self.run_cli("4.5", "x", "--until", "60.9")
@@ -164,7 +198,8 @@ class AgentProgress(unittest.TestCase):
 
     def test_usage_errors(self):
         for args in (["abc"], ["-5"], ["-0.5"], ["1e3"], ["."], [], ["40", "--until", "20"], ["40", "--until", "x"],
-                     ["40", "--bogus"], ["40", "waiting", "--until"]):
+                     ["40", "--bogus"], ["40", "waiting", "--until"], ["40", "x", "--etr", "-3"], ["40", "--etr", "soon"],
+                     ["40", "--etr", "1e3"], ["40", "--etr", "."], ["40", "x", "--etr"]):
             r = self.run_cli(*args)
             self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
         self.assertEqual(self.opt(self.awin), "")

@@ -84,6 +84,7 @@ pub struct WindowRow {
     pub spawn_id: String,
     pub seen_at: String,
     pub progress: String,
+    pub progress_eta: String,
     pub key: String,
     pub slot: String,
     // --- the six derived options as the snapshot read them (5.2 diff) ---
@@ -199,6 +200,7 @@ impl WindowRow {
             "@agent_spawn_id" => &mut self.spawn_id,
             "@agent_seen_at" => &mut self.seen_at,
             "@agent_progress" => &mut self.progress,
+            "@agent_progress_eta" => &mut self.progress_eta,
             "@agent_key" => &mut self.key,
             "@agent_slot" => &mut self.slot,
             "@agent_show" => &mut self.published.show,
