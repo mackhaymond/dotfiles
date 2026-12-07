@@ -2912,8 +2912,14 @@ def s: if type == "string" then . elif . == null then "" else tostring end;
 # its first line is shown); an agent-spawn child's (AGENT_SPAWN_ID in its env,
 # agent-spawn's new-window -e: the `watched` read comes later) is kept whole
 # up to the copilot tail's own 256 KiB, for its reply.md (EXTERNAL SUBAGENTS).
+# An ADOPTED child (agent-spawn adopt) has no AGENT_SPAWN_ID in its env: at a
+# Stop its window's @agent_spawn_id decides (one read, copilot/agy Stops only).
 REPLY_CAP=4000
-[ -z "${AGENT_SPAWN_ID:-}" ] || REPLY_CAP=262144
+if [ -n "${AGENT_SPAWN_ID:-}" ]; then
+    REPLY_CAP=262144
+elif [ "$mode" = done ] && { [ "$agent" = copilot ] || [ "$agent" = agy ]; }; then
+    case "$(tmux show-options -wqv -t "$win" @agent_spawn_id 2>/dev/null)" in s-?*) REPLY_CAP=262144 ;; esac
+fi
 cp_tp=""
 agy_bg=0   # 1 = an agy Stop with fullyIdle false (background tasks still out)
 if { [ "$agent" = copilot ] || [ "$agent" = agy ]; } && [ -n "$JQ" ] && [ -n "$payload" ]; then

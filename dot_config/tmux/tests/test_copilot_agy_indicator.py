@@ -423,6 +423,36 @@ class AgyIndicatorTests(Harness):
         w = self.hook("done", terminationReason="NO_TOOL_CALL", finalModelOutput="From the Stop itself.\nmore")
         self.assertEqual(w["@agent_detail"], "From the Stop itself.")
 
+    def test_an_agent_spawn_childs_reply_is_kept_whole(self):
+        # The fake answers the hook's `watched` read from @7's options (it
+        # prints "0" by default), so the Stop sees @agent_spawn_id.
+        fake = FAKE_TMUX.replace(
+            "   elif target=='@7': print('0')",
+            "   elif target=='@7': print(__import__('re').sub(r'#\\{([^}]*)\\}', lambda m: '0' if m.group(1)"
+            " == 'window_active_clients' else s['windows']['@7'].get(m.group(1), ''), fmt))")
+        self.assertNotEqual(fake, FAKE_TMUX)
+        (self.bin / "tmux").write_text(fake)
+        sid = "s-adopt123"
+        reg = self.root / ".local/state/agent-spawn" / sid
+        reg.mkdir(parents=True)
+        long = "Report.\n" + "y" * 6000
+        cases = [("no spawn id: 4000", {}, None, 4000),
+                 ("spawned: AGENT_SPAWN_ID in its env", {"@agent_spawn_id": sid}, sid, len(long)),
+                 ("adopted: only the window says so", {"@agent_spawn_id": sid}, None, len(long))]
+        for name, opts, env_id, want in cases:
+            with self.subTest(name):
+                (reg / "reply.md").unlink(missing_ok=True)
+                self.put(**dict({"@agent_spawn_id": None, "@agent_turn_end": None}, **opts))
+                env = dict(self.env, AGENT_SPAWN_BIN="/nonexistent")
+                if env_id:
+                    env["AGENT_SPAWN_ID"] = env_id
+                self.pre(env=env)
+                self.hook("done", env=env, terminationReason="NO_TOOL_CALL", finalModelOutput=long)
+                if not opts:
+                    self.assertFalse((reg / "reply.md").exists())
+                    continue
+                self.assertEqual(len((reg / "reply.md").read_text()), want)
+
     def test_a_previous_turns_reply_is_never_this_turns(self):
         self.steps("Old turn's reply.", None)
         self.pre()

@@ -2330,6 +2330,16 @@ its one call (agent-ui `tmux.rs` FIELDS, 56).
   reach it. A filter that leaves the root out lists it in its own space.
 - **The review popup** (prefix O) never offers a child; a parent's card
   says `↳ N kids`.
+- **Adopted and detached children** (`agent-spawn adopt` / `detach`,
+  2026-12-07). An existing agent tab adopted as a child gets the same
+  options a spawned one is born with and is reconciled at once, so it folds
+  into its new root's chip, its asks route to the root's NEEDS YOU card,
+  and it drops off the AGENTS list and out of the pool on the next draw.
+  `adopt` unsets its `@agent_key` itself (the allocator would otherwise keep
+  the stale key until another window took the letter), so nothing caches a
+  letter for it. A detached tab has every child option unset: it is a plain
+  agent again on the next snapshot and the allocator gives it a letter (not
+  necessarily its old one). The sidebar has no code of its own for either.
 
 ### Answering a permission prompt (`src/answer.rs`)
 

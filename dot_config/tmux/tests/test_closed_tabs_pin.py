@@ -766,6 +766,35 @@ class OnAServer(ServerBase):
         self.assertEqual(len(self.windows()), len(before) + 2)
         self.stash_calls("publish-count")
 
+    def test_reopen_never_starts_a_claude_session_twice(self):
+        # closed-tabs.sh's own session_live (never agent-spawn's Python: ⌘Z
+        # can't wait for its start-up): here a process resuming it.
+        # tests/test_agent_spawn.py holds the two to the same answers.
+        live = "0e3c1f9a-1111-4222-8333-123456789abc"
+        calls = Path(self.tmp, "agent-spawn-calls")
+        stub = Path(self.tmp, "agent-spawn")
+        stub.write_text('#!/bin/sh\necho "$*" >> "%s"\nexit 1\n' % calls)
+        stub.chmod(0o755)
+        self.env["AGENT_SPAWN_BIN"] = str(stub)
+        now = int(time.time())
+        before = self.windows()
+        rec = entry("c", now, cwd=self.tmp, tool="claude", session_id=live, cmd="claude --resume " + live)
+        self.write(rec)
+        p = subprocess.Popen(["python3", "-c", "import time; time.sleep(60)", "--resume", live])
+        try:
+            time.sleep(0.3)
+            self.run_script("reopen", "main", "")
+            self.assertEqual(self.windows(), before)
+            self.assertEqual(self.ids(), ["c"])                 # kept in the history
+        finally:
+            p.kill()
+            p.wait()
+        # Not live any more: it comes back as ever.
+        self.run_script("reopen", "main", "")
+        self.assertEqual(len(self.windows()), len(before) + 1)
+        self.assertEqual(self.ids(), [])
+        self.assertNotIn("_session-live", calls.read_text() if calls.exists() else "")
+
     def test_a_window_rows_preview_comes_from_stash_sh(self):
         win = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{window_id}",
                      "printf 'live-screen-marker\\n'; exec sleep 600")

@@ -2049,6 +2049,82 @@ fallback_session() {
 # <after>: a window this one goes right after when it lands in that window's
 # session (a family's member after the one before it; not with wake).
 #   reopen_one <rec> <client_session> <client_tty> [wake] [<after>]
+# session_live SID: where session SID is running ("pane %N" / "pid N
+# (<command>)") and status 0, else status 1. agent-spawn's running_session
+# (its `_session-live`) in shell, because ⌘Z can't afford Python's start-up;
+# the same sources, read the same way:
+#   1. a session tracker's record, <dir>/<kind>-<pid>.json (the dirs of
+#      agent-spawn's resurrect_dirs: $TMUX_ASSISTANT_RESURRECT_DIR alone when
+#      set, else $XDG_RUNTIME_DIR, $TMPDIR and /tmp, each
+#      /tmux-assistant-resurrect), whose session_id is SID and whose pid's
+#      tty is the tty of the live pane its env.tmux_pane names;
+#   2. a process started to resume it: the word after --resume / -r, or
+#      glued --resume= / -r=, exact (never a value starting with "-"), not
+#      counting this script, its parent or an agent-spawn command line.
+# agent-spawn's registry, its third source, adds nothing here: a live
+# resumed child runs `claude --resume SID`, which (2) finds.
+# tests/test_agent_spawn.py feeds both the same fixtures and compares.
+session_live() {
+    local sid="$1" d f base pid pane ptty ptyp hits="" out cands
+    local -a dirs=()
+    case "$sid" in '' | -* | *[!0-9A-Za-z_-]*) return 1 ;; esac
+    if [ -n "${TMUX_ASSISTANT_RESURRECT_DIR:-}" ]; then
+        [ -d "$TMUX_ASSISTANT_RESURRECT_DIR" ] && dirs=("$TMUX_ASSISTANT_RESURRECT_DIR")
+    else
+        for d in ${XDG_RUNTIME_DIR:+"${XDG_RUNTIME_DIR%/}/tmux-assistant-resurrect"} \
+            ${TMPDIR:+"${TMPDIR%/}/tmux-assistant-resurrect"} /tmp/tmux-assistant-resurrect; do
+            [ -d "$d" ] && dirs+=("$d")
+        done
+    fi
+    for d in ${dirs[@]+"${dirs[@]}"}; do
+        hits+=$(grep -lF -- "$sid" "$d"/*-*.json 2>/dev/null)$'\n'
+    done
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base=${f##*/}
+        case "$base" in claude-*.json | codex-*.json | opencode-*.json | grok-*.json | copilot-*.json | agy-*.json) ;;
+            *) continue ;;
+        esac
+        pid=${base%.json}; pid=${pid#*-}
+        case "$pid" in '' | *[!0-9]*) continue ;; esac
+        pane=$(jq -r --arg s "$sid" 'if type == "object" and .session_id == $s
+                                     then (.env.tmux_pane // "") | strings else "" end' "$f" 2>/dev/null)
+        case "$pane" in %[0-9]*) ;; *) continue ;; esac
+        ptty=$(tmux display-message -p -t "$pane" '#{pane_tty}' 2>/dev/null) || continue
+        ptyp=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')
+        if [ -n "$ptty" ] && [ -n "$ptyp" ] && [ "$ptyp" != "??" ] && [ "/dev/$ptyp" = "$ptty" ]; then
+            printf 'pane %s\n' "$pane"
+            return 0
+        fi
+    done <<<"$hits"
+    # Listing every process's argv costs ~55 ms here (ps -A, ~1800 processes);
+    # pgrep -f only names the processes whose argv holds SID at all (~30 ms),
+    # and only those are read in full and judged by exact words. Of our own
+    # ancestors only this script and its parent are skipped: walking the
+    # chain costs ~25 ms, and the rest of it is tmux (⌘Z runs from tmux), or,
+    # run from inside a `claude --resume SID`, that very session: live.
+    # (running_session skips all of its own because `agent-spawn spawn
+    # --resume SID` names the id itself; that command line is skipped here
+    # too, by name.)
+    cands=$(pgrep -f -- "$sid" 2>/dev/null | tr '\n' ',')
+    cands=${cands%,}
+    [ -n "$cands" ] || return 1
+    out=$(ps -ww -o pid=,args= -p "$cands" 2>/dev/null | awk -v sid="$sid" -v mine=" $$ $PPID " '
+        { pid = $1
+          if (index(mine, " " pid " ")) next
+          for (j = 2; j <= 3 && j <= NF; j++) { b = $j; sub(/.*\//, "", b)
+              if (b == "agent-spawn" || b == "executable_agent-spawn") next }
+          a = $0; sub(/^[ \t]*[0-9]+[ \t]*/, "", a)
+          for (j = 2; j <= NF; j++) {
+              x = $j; v = ""
+              if ((x == "--resume" || x == "-r") && j < NF) v = $(j + 1)
+              else if (x ~ /^(--resume|-r)=./) { v = x; sub(/^[^=]*=/, "", v) }
+              if (v != "" && substr(v, 1, 1) != "-" && v == sid) { print "pid " pid " (" substr(a, 1, 60) ")"; exit }
+          } }')
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+
 reopen_one() {
     local rec="$1" client_sess="$2" client_tty="${3:-}" mode="${4:-}" after="${5:-}"
     local sess tsess tcreated idx cwd cmd tool label
@@ -2057,6 +2133,17 @@ reopen_one() {
     tool=$(jq -r '.tool // empty' <<<"$rec"); label=$(jq -r '.label // empty' <<<"$rec")
     tsess=$(jq -r '.tmux_session // empty' <<<"$rec")
     tcreated=$(jq -r '.session_created // empty' <<<"$rec")
+
+    # A Claude session that is running already (resumed as an agent-spawn
+    # child, say) is never started twice (session_live). The entry stays in
+    # the history.
+    local rsid live
+    rsid=$(jq -r '.session_id // empty' <<<"$rec")
+    if [ "$tool" = claude ] && [ -n "$cmd" ] && [ -n "$rsid" ] && live=$(session_live "$rsid"); then
+        msg -k warn "closed-tabs: that Claude session is open already (${live:-running}): not started twice"
+        log "reopen refused: session $rsid is live (${live:-?})"
+        return 1
+    fi
 
     # Back in its own session, found by identity first: the tmux id survives a
     # rename, but ids are handed out again after a server restart, so the
@@ -2890,6 +2977,7 @@ pick-tab)   shift; do_pick_tab "$@" ;;
 pick-act)   shift; do_pick_act "$@" ;;
 preview)    shift; do_preview "$@" ;;
 reopen)     shift; do_reopen "$@" ;;
+session-live) shift; session_live "${1:-}" ;;   # for tests: reopen's own check
 pin)        shift; do_pin pin "$@" ;;
 unpin)      shift; do_pin unpin "$@" ;;
 forget)     shift; do_forget "$@" ;;

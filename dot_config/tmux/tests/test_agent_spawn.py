@@ -125,6 +125,22 @@ class Unit(unittest.TestCase):
             self.assertEqual(AS.launch_line(t["codex"], f, header="[task from @a · agent-spawn s-x]",
                                             on_exit="command '/b/agent-spawn' _exited s-x $?"),
                              "command codex -- " + hq + "; command '/b/agent-spawn' _exited s-x $?")
+            # --resume (claude only): `--resume ID` before the pointer; with no
+            # prompt, no pointer and no --add-dir at all.
+            self.assertEqual(AS.launch_line(t["claude"], f, resume="abc-123-def", prompt=False,
+                                            on_exit="command '/b/agent-spawn' _exited s-x $?"),
+                             "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; "
+                             "command claude --resume 'abc-123-def'; command '/b/agent-spawn' _exited s-x $?")
+            self.assertEqual(AS.launch_line(t["claude"], f, resume="abc-123-def"),
+                             "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; "
+                             "command claude --resume 'abc-123-def' " + ad + "-- " + q)
+            for h in ("codex", "abby"):
+                with self.assertRaises(AS.Fail) as c:
+                    AS.launch_line(t[h], f, resume="abc-123-def")
+                self.assertEqual(c.exception.code, 13)
+            with self.assertRaises(AS.Fail) as c:
+                AS.launch_line(t["claude"], f, prompt=False)
+            self.assertEqual(c.exception.code, 2)
             with self.assertRaises(AS.Fail) as c:
                 AS.launch_line(dict(t["copilot"], prompt="-p"), f)
             self.assertEqual(c.exception.code, 13)
@@ -1120,6 +1136,598 @@ class Live(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("could not mark", r.stderr)
         self.assertEqual(self.tm("list-windows", "-a", "-F", "#{window_id}").stdout.split(), before)
+
+    # --- adopt / detach / spawn --resume ---
+
+    def adopt(self, pane, *a, **env):
+        r = self.cli("adopt", pane, "--json", *a, **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def active(self, session):
+        return self.tm("display-message", "-p", "-t", session + ":", "#{window_id}").stdout.strip()
+
+    def test_adopt_moves_the_tab_beside_its_siblings_and_drops_its_letter(self):
+        s1, p1, w1 = self.spawn("--", "first")
+        self.tm("new-session", "-d", "-s", "work", "sleep 600")
+        ap, aw = self.agent_window("work", **{"@agent_kind": "codex", "@agent_key": "d",
+                                              "@agent_summary": "proj/Fix the parser"})
+        now = int(time.time())
+        self.start_turn(aw, "p1", ts=now - 30)
+        self.end_turn(aw, "p1", epoch=now - 20)
+        main_active, work_before = self.active("main"), self.tm("list-windows", "-t", "work", "-F", "#{window_id}").stdout.split()
+        info = self.adopt(ap)
+        sid = info["id"]
+        self.assertEqual((info["pane"], info["window"], info["letter"], info["was_letter"], info["harness"], info["task"]),
+                         (ap, aw, "-", "d", "codex", "Fix the parser"))
+        self.assertTrue(info["moved"].startswith("moved from work:"), info)
+        # Moved into the parent's space, right after its last child; no view moved.
+        self.assertEqual(self.tm("list-windows", "-t", "main", "-F", "#{window_id}").stdout.split()[:3], [self.pwin, w1, aw])
+        self.assertNotIn(aw, self.tm("list-windows", "-t", "work", "-F", "#{window_id}").stdout.split())
+        self.assertEqual(len(work_before) - 1, len(self.tm("list-windows", "-t", "work", "-F", "#{window_id}").stdout.split()))
+        self.assertEqual(self.active("main"), main_active)
+        # A spawned child's window options; its letter gone; its finished turn
+        # already collected (no ✓ for old news).
+        want = {"@agent_parent": self.pwin, "@agent_parent_pane": self.ppane, "@agent_spawn_id": sid,
+                "@agent_spawn_task": "Fix the parser", "@agent_spawn_mode": "async", "@agent_key": "",
+                "@agent_spawn_result": "read", "@agent_child": self.pwin}
+        self.assertEqual({k: self.opt(aw, k) for k in want}, want)
+        self.assertEqual(self.opt(self.pwin, "@agent_kids"), "2 1")    # w1 starting, the adopted tab idle
+        m = self.meta(sid)
+        self.assertEqual((m["adopted"]["letter"], m["adopted"]["session"], m["child"]["window"], m["child"]["harness"]),
+                         ("d", "work", aw, "codex"))
+        self.assertEqual((m["turns"][0]["status"], m["turns"][0]["turn_start"]), ("done", now - 30))
+        self.assertTrue(m["turns"][0]["collected"])
+        self.assertEqual({x["id"] for x in json.loads(self.cli("list", "--json").stdout)}, {s1, sid})
+        self.assertEqual(self.cli("result", sid).returncode, 0)
+        # send / the wake / wait, exactly as on a spawned child.
+        r = self.cli("send", sid, "next", "step")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.mcp.calls[-1]["name"], self.mcp.calls[-1]["args"]["pane"]), ("message_agent", ap))
+        self.assertEqual(self.opt(aw, "@agent_spawn_result"), "")
+        self.start_turn(aw, "p2")
+        (self.state / sid / "reply.md").write_text("did the next step\n")
+        self.setw(aw, **{"@agent_reply_at": int(time.time())})
+        self.end_turn(aw, "p2")
+        self.assertEqual(self.cli("_deliver", sid).returncode, 0)
+        wake = self.mcp.calls[-1]
+        self.assertEqual((wake["name"], wake["args"]["pane"]), ("message_agent", self.ppane))
+        self.assertIn("[agent-spawn] %s (codex child %s) 'Fix the parser' finished (done)" % (sid, ap), wake["args"]["message"])
+        r = self.cli("wait", sid, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)[0]["reply"], "did the next step\n")
+
+    def test_adopt_a_working_tab_waits_for_its_turn(self):
+        ap, aw = self.agent_window(**{"@agent_kind": "claude"})
+        self.start_turn(aw, "p1")
+        sid = self.adopt(ap)["id"]
+        self.assertEqual(self.opt(aw, "@agent_spawn_result"), "")
+        self.assertEqual(self.opt(self.pwin, "@agent_kids"), "1 1")
+        self.assertEqual(self.cli("wait", sid, "--timeout", "0.5").returncode, 75)
+        (self.state / sid / "reply.md").write_text("finished it\n")
+        self.setw(aw, **{"@agent_reply_at": int(time.time())})
+        self.end_turn(aw, "p1")
+        r = self.cli("wait", sid, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)[0]["reply"], "finished it\n")
+
+    def test_adopt_an_idle_tab_that_never_ran_a_turn(self):
+        ap, aw = self.agent_window(**{"@agent_kind": "claude"})
+        sid = self.adopt(ap)["id"]
+        # Not `starting`: its parent is not held for a turn nobody asked for.
+        self.assertLessEqual(int(self.opt(aw, "@agent_kid_since")), int(time.time()) - AS.KIDS_START_GRACE)
+        self.assertEqual(self.opt(self.pwin, "@agent_kids"), "1 0")
+        r = self.cli("wait", sid, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no turn since it was adopted", json.loads(r.stdout)[0]["detail"])
+        # Its answer to the note, in the very second it was adopted: no task
+        # turn, nobody woken.
+        note_at = self.meta(sid)["notice"]["at"]
+        self.start_turn(aw, "n1", ts=note_at)
+        self.setw(aw, **{"@agent_spawn_result": "ready"})
+        self.end_turn(aw, "n1")
+        n = len(self.mcp.calls)
+        self.assertEqual(self.cli("_deliver", sid).returncode, 0)
+        self.assertEqual((self.mcp.calls[n:], len(self.meta(sid)["turns"])), ([], 1))
+        self.assertEqual(self.opt(aw, "@agent_spawn_result"), "read")
+
+    def test_adopt_refusals(self):
+        def agent(session="main", **o):
+            return self.agent_window(session, **dict({"@agent_kind": "claude"}, **o))
+
+        def refused(target, *a, **env):
+            r = self.cli("adopt", target, *a, **env)
+            self.assertEqual(r.returncode, 13, (target, a, r.stdout, r.stderr))
+            return r.stderr
+        self.assertIn("no such pane", refused("%999"))
+        self.assertIn("is you", refused(self.ppane))
+        sp = self.tm("new-window", "-d", "-t", "main", "-P", "-F", "#{pane_id}", "sleep 600").stdout.strip()
+        self.assertIn("shell", refused(sp))
+        hp, _ = self.agent_window(**{"@space_home": "1"})
+        self.assertIn("home", refused(hp))
+        for sess, word in (("stash", "parked"), ("agents", "hidden session")):
+            self.tm("new-session", "-d", "-s", sess, "sleep 600")
+            self.tm("set-option", "-t", sess, "@space_hidden", "1")
+            xp, _ = self.agent_window(sess)
+            self.assertIn(word, refused(xp))
+        pp, _ = self.agent_window(**{"@agent_pinned": "1"})
+        self.assertIn("pinned", refused(pp))
+        kp_, _ = self.agent_window(**{"@agent_kept": str(int(time.time()))})
+        self.assertIn("kept", refused(kp_))
+        ap, _ = self.agent_window(**{"@agent_kind": "aider"})
+        self.assertIn("no hooks", refused(ap))
+        # Someone else's child: refused, --force re-parents (its old record detached).
+        op, ow = agent()
+        os_, cp, cw = self.spawn("--", "theirs", TMUX_PANE=op)
+        self.assertIn("--force re-parents", refused(cp))
+        self.assertEqual(self.opt(ow, "@agent_kids"), "1 1")
+        info = self.adopt(cp, "--force")
+        self.assertEqual(info["reparented_from"], os_)
+        self.assertEqual((self.opt(cw, "@agent_parent"), self.opt(cw, "@agent_spawn_id")), (self.pwin, info["id"]))
+        self.assertEqual(self.opt(ow, "@agent_kids"), "")
+        self.assertTrue(self.meta(os_)["detached_at"])
+        self.assertEqual(self.cli("result", os_, TMUX_PANE=op).returncode, 12)
+        self.assertIn("already your child", refused(cp))
+        self.assertIn("already your child", refused(cp, "--force"))
+        # Your own ancestor: a cycle, refused even with --force.
+        rp, rw = agent()
+        bp, bw = agent(**{"@agent_parent": rw})
+        self.assertIn("ancestor", refused(rp, TMUX_PANE=bp))
+        self.assertIn("ancestor", refused(rp, "--force", TMUX_PANE=bp))
+        # Depth: a child adopting a tab with children of its own makes 3.
+        dp, dw = agent()
+        agent(**{"@agent_parent": dw})
+        self.assertIn("deep", refused(dp, TMUX_PANE=bp))
+        fp, fw = agent()
+        self.adopt(fp, TMUX_PANE=bp)                       # a grandchild of rw: fine
+        # Fan-out: rw's family has bw and fw; 4 more is 6, the tab's own children count.
+        for _ in range(3):
+            agent(**{"@agent_parent": rw})
+        gp, gw = agent()
+        agent(**{"@agent_parent": gw})
+        self.assertIn("live children", refused(gp, TMUX_PANE=rp))   # 5 + 1 + 1 = 7
+        lp, _ = agent()
+        self.adopt(lp, TMUX_PANE=rp)                       # 5 + 1 = 6: the limit, allowed
+        mp, _ = agent()
+        self.assertIn("live children", refused(mp, TMUX_PANE=rp))
+        self.adopt(mp, "--force", TMUX_PANE=rp)
+        # The parent: not an agent, a home.
+        self.assertIn("not an agent window", refused(dp, "--parent", sp))
+        self.assertIn("can't tell which agent", refused(dp, TMUX_PANE=sp))
+        self.assertIn("home", refused(dp, TMUX_PANE=hp))
+
+    def test_detach_restores_a_standalone_agent(self):
+        s, p, w = self.spawn("--", "middle")
+        g, gp, gw = self.spawn("--", "grandchild", TMUX_PANE=p)
+        self.start_turn(w, "t1")
+        (self.state / s / "reply.md").write_text("first reply\n")
+        self.setw(w, **{"@agent_reply_at": int(time.time())})
+        self.end_turn(w, "t1")
+        op, ow = self.agent_window()
+        r = self.cli("detach", s, TMUX_PANE=op)
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("not your child", r.stderr)
+        r = self.cli("detach", s, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"id": s, "status": "detached", "pane": p, "window": w, "by": "parent",
+                                                "parent": self.pwin, "note": "sent"})
+        note = self.mcp.calls[-1]
+        self.assertEqual((note["name"], note["args"]["pane"], note["pane"]), ("message_agent", p, self.ppane))
+        self.assertIn("You are a standalone tab again", note["args"]["message"])
+        for k in AS.CHILD_OPTS:
+            self.assertEqual(self.opt(w, k), "", k)
+        # The parent's counts at once; the grandchild stays the tab's child.
+        self.assertEqual(self.opt(self.pwin, "@agent_kids"), "")
+        self.assertEqual((self.opt(gw, "@agent_parent"), self.opt(gw, "@agent_child")), (w, w))
+        self.assertEqual(self.opt(w, "@agent_kids"), "1 1")
+        m = self.meta(s)
+        self.assertEqual(m["detached_by"], "parent")
+        self.assertEqual(json.loads(self.cli("list", "--json").stdout), [])
+        self.assertTrue({x["id"]: x for x in json.loads(self.cli("list", "--all", "--json").stdout)}[s]["detached"])
+        self.assertIn("detach", self.cli("list", "--all").stdout)
+        # Its turn was still held open by its own (busy) grandchild when it
+        # was detached: the record says detached (12), with the reply it had.
+        r = self.cli("result", s, "--json")
+        self.assertEqual(r.returncode, 12, r.stderr)
+        self.assertEqual((json.loads(r.stdout)["status"], json.loads(r.stdout)["reply"]), ("detached", "first reply\n"))
+        r = self.cli("send", s, "more")
+        self.assertEqual(r.returncode, 12)
+        self.assertIn("detached", r.stderr)
+        self.assertIn("already detached", self.cli("detach", s).stderr)
+        # A later turn wakes nobody.
+        self.start_turn(w, "t2")
+        self.end_turn(w, "t2")
+        self.assertEqual(self.cli("_deliver", s).returncode, 0)
+        self.assertEqual(self.cli("_notify-closed", s, "--busy").returncode, 0)
+        self.assertEqual([c for c in self.mcp.calls if c["args"].get("pane") == self.ppane], [])
+        # The child itself may detach (by its pane); a parent by pane too.
+        s2, p2, w2 = self.spawn("--", "self")
+        r = self.cli("detach", p2, "--json", TMUX_PANE=p2)
+        self.assertEqual((r.returncode, json.loads(r.stdout)["by"]), (0, "child"), r.stderr)
+        s3, p3, w3 = self.spawn("--", "by pane")
+        self.assertEqual(self.cli("detach", p3).returncode, 0)
+        self.assertEqual(self.opt(w3, "@agent_spawn_id"), "")
+        self.assertIn("no agent-spawn child", self.cli("detach", op).stderr)
+        # Detached, then adopted again: a new record.
+        info = self.adopt(p3)
+        self.assertNotEqual(info["id"], s3)
+        self.assertEqual(self.opt(w3, "@agent_parent"), self.pwin)
+
+    # --- adopt: views, the gap, the note; a wait cut short by a detach ---
+
+    def control_client(self, session):
+        """A real client (control mode) attached to SESSION: its name."""
+        p = subprocess.Popen([REAL_TMUX, "-L", self.name, "-f", "/dev/null", "-C", "attach", "-t", session],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.base)
+
+        def stop():
+            p.kill()
+            p.wait(timeout=5)
+        self.addCleanup(stop)
+        for _ in range(50):
+            for line in self.tm("list-clients", "-F", "#{client_pid} #{client_name}").stdout.splitlines():
+                pid, name = line.split(" ", 1)
+                if pid == str(p.pid):
+                    return name
+            time.sleep(0.1)
+        self.fail("no control client")
+
+    def nav_hooks(self):
+        nav = SCRIPTS / "executable_nav.sh"
+        self.tm("set-hook", "-g", "client-session-changed[30]",
+                "run-shell -b \"bash '%s' record client '#{hook_client}'\"" % nav)
+        self.tm("set-hook", "-g", "session-window-changed[30]",
+                "run-shell -b \"bash '%s' record session '#{hook_session}'\"" % nav)
+
+    def nav(self, client):
+        key = "".join(ch if ch.isalnum() else "_" for ch in client)
+        time.sleep(1)                   # the hooks run in the background
+        return self.tm("show-options", "-gqv", "@nav_" + key).stdout.strip()
+
+    def client_on(self, client):
+        for line in self.tm("list-clients", "-F", "#{client_name}\t#{session_name}\t#{window_id}").stdout.splitlines():
+            n, sess, win = line.split("\t")
+            if n == client:
+                return sess, win
+        return None
+
+    def nav_record(self, client):
+        subprocess.run(["bash", str(SCRIPTS / "executable_nav.sh"), "record", "client", client], env=self.env,
+                       timeout=10, capture_output=True)
+
+    def test_adopt_keeps_a_client_on_the_tab_it_is_looking_at(self):
+        self.nav_hooks()
+        # Across spaces: a client on work, looking at the tab.
+        self.tm("new-session", "-d", "-s", "work", "sleep 600")
+        w0 = self.active("work")
+        ap, aw = self.agent_window("work", **{"@agent_kind": "claude"})
+        self.tm("select-window", "-t", aw)
+        c = self.control_client("work")
+        self.nav_record(c)
+        before = self.nav(c)
+        self.assertEqual(before.split("|")[0].split(":")[1], aw, before)
+        self.adopt(ap, "--quiet")
+        self.assertEqual(self.client_on(c), ("main", aw))
+        self.assertEqual(self.tm("list-windows", "-t", "main", "-F", "#{window_id}").stdout.split()[:2], [self.pwin, aw])
+        after = self.nav(c)
+        self.assertEqual(after.split("|")[0].split(":")[1], aw, after)   # the same window via main: no step
+        self.assertNotIn(w0, after)                                       # tmux's bounce never recorded
+        self.assertEqual(after.split("|")[1:], before.split("|")[1:])
+        # Within a space: the tab is main's current window, and moves.
+        self.tm("new-window", "-d", "-t", "main", "sleep 600")
+        bp, bw = self.agent_window("main", **{"@agent_kind": "claude"})
+        self.tm("select-window", "-t", bw)
+        self.nav_record(c)
+        before = self.nav(c)
+        self.assertEqual(self.client_on(c), ("main", bw))
+        self.adopt(bp, "--quiet")
+        self.assertEqual(self.tm("list-windows", "-t", "main", "-F", "#{window_id}").stdout.split()[:3],
+                         [self.pwin, aw, bw])
+        self.assertEqual(self.client_on(c), ("main", bw))
+        self.assertEqual(self.nav(c), before)
+        # Nobody looking at it: the client stays where it is.
+        self.tm("new-session", "-d", "-s", "other", "sleep 600")
+        xp, xw = self.agent_window("other", **{"@agent_kind": "claude"})
+        self.adopt(xp, "--quiet")
+        self.assertEqual(self.client_on(c), ("main", bw))
+        self.assertEqual(self.nav(c), before)
+
+    def test_adopt_a_turn_ending_mid_adopt_still_wakes_the_parent(self):
+        sess = "0e3c1f9a-3333-4222-8333-123456789abc"
+        self.claude_session(sess, self.tmp)
+        ap, aw = self.agent_window(**{"@agent_kind": "claude"})
+        pid = self.tm("display-message", "-p", "-t", ap, "#{pane_pid}").stdout.strip()
+        (self.res / ("claude-%s.json" % pid)).write_text(json.dumps({"session_id": sess, "env": {"tmux_pane": ap}}))
+        ts = self.start_turn(aw, "p1")
+        # agent-spawn's first status read of the tab is followed, at once, by
+        # the turn's end: its Stop then saw no @agent_spawn_id.
+        wrapper = self.tmp / "gap.py"
+        wrapper.write_text(
+            "import importlib.machinery, importlib.util, os, subprocess, sys\n"
+            "loader = importlib.machinery.SourceFileLoader('agent_spawn_gap', sys.argv[1])\n"
+            "spec = importlib.util.spec_from_loader('agent_spawn_gap', loader)\n"
+            "AS = importlib.util.module_from_spec(spec); loader.exec_module(AS)\n"
+            "orig, done = AS.status_of, []\n"
+            "def status_of(tm, win):\n"
+            "    r = orig(tm, win)\n"
+            "    if not done and win == os.environ['GAP_WIN']:\n"
+            "        done.append(1)\n"
+            "        subprocess.run(os.environ['GAP_CMD'], shell=True, check=True)\n"
+            "    return r\n"
+            "AS.status_of = status_of\n"
+            "sys.exit(AS.main(sys.argv[2:]))\n")
+        end = "tmux set-option -w -t %s @agent_state idle \\; set-option -w -t %s @agent_turn_end '%d p1 loud'" % (
+            aw, aw, ts + 1)
+        r = subprocess.run(["python3", str(wrapper), str(SPAWN), "adopt", ap, "--json"], capture_output=True, text=True,
+                           env=dict(self.env, GAP_WIN=aw, GAP_CMD=end), timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        self.assertEqual(info["note"], "after its turn (it just ended)")
+        sid = info["id"]
+        self.assertEqual((self.state / sid / "reply.md").read_text(), "Built.")
+        self.assertRegex(self.opt(aw, "@agent_reply_at"), r"^\d+$")
+        for _ in range(100):            # _deliver, detached: the wake, then the note
+            if any(c["args"].get("pane") == ap for c in self.mcp.calls):
+                break
+            time.sleep(0.1)
+        wakes = [c for c in self.mcp.calls if c["args"].get("pane") == self.ppane]
+        self.assertEqual(len(wakes), 1, self.mcp.calls)
+        self.assertIn("'%s' finished (done)" % info["task"], wakes[0]["args"]["message"])
+        notes = [c for c in self.mcp.calls if c["args"].get("pane") == ap]
+        self.assertEqual(len(notes), 1, self.mcp.calls)
+        self.assertIn("You are now a subagent of @a", notes[0]["args"]["message"])
+        self.assertEqual(json.loads(self.cli("result", sid, "--json").stdout)["reply"], "Built.")
+
+    def test_the_adoption_note_is_no_task_turn(self):
+        ap, aw = self.agent_window(**{"@agent_kind": "claude"})
+        now = int(time.time())
+        self.start_turn(aw, "p1", ts=now - 30)
+        self.end_turn(aw, "p1", epoch=now - 20)
+        info = self.adopt(ap)
+        sid = info["id"]
+        self.assertEqual(info["note"], "sent")
+        note = self.mcp.calls[-1]
+        self.assertEqual((note["name"], note["args"]["pane"], note["pane"]), ("message_agent", ap, self.ppane))
+        for want in ("You are now a subagent of @a (pane %s), as agent-spawn %s" % (self.ppane, sid),
+                     "agent-needs-you", "don't commit"):
+            self.assertIn(want, note["args"]["message"])
+        frozen = (self.state / sid / "reply-1.md").read_text()
+        # The tab answers the note: a turn, its Stop's reply.md, _deliver.
+        self.start_turn(aw, "n1")
+        r = self.cli("wait", sid, "--json", "--timeout", "5")
+        self.assertEqual((r.returncode, json.loads(r.stdout)[0]["status"]), (0, "done"), r.stderr)
+        (self.state / sid / "reply.md").write_text("Understood.\n")
+        self.setw(aw, **{"@agent_reply_at": int(time.time()), "@agent_spawn_result": "ready"})
+        self.end_turn(aw, "n1")
+        n = len(self.mcp.calls)
+        self.assertEqual(self.cli("_deliver", sid).returncode, 0)
+        self.assertEqual(self.mcp.calls[n:], [])                        # nobody woken
+        self.assertEqual(self.opt(aw, "@agent_spawn_result"), "read")    # no ✓
+        m = self.meta(sid)
+        self.assertEqual(len(m["turns"]), 1)
+        self.assertTrue(m["notice"]["turn_start"])
+        res = json.loads(self.cli("result", sid, "--json").stdout)
+        self.assertEqual((res["status"], res["reply"]), ("done", frozen))
+        # Real work after it is a turn of its own, and wakes the parent.
+        self.assertEqual(self.cli("send", sid, "now", "the", "task").returncode, 0)
+        later = int(time.time()) + 1
+        self.start_turn(aw, "p2", ts=later)
+        (self.state / sid / "reply.md").write_text("Task done.\n")
+        self.setw(aw, **{"@agent_reply_at": later})
+        self.end_turn(aw, "p2", epoch=later)
+        self.assertEqual(self.cli("_deliver", sid).returncode, 0)
+        self.assertEqual(self.mcp.calls[-1]["args"]["pane"], self.ppane)
+        self.assertEqual(len(self.meta(sid)["turns"]), 2)
+        self.assertEqual(json.loads(self.cli("result", sid, "--json").stdout)["reply"], "Task done.\n")
+        # --quiet: no note; a tab detaching itself gets none either.
+        bp, _ = self.agent_window(**{"@agent_kind": "claude"})
+        n = len(self.mcp.calls)
+        self.assertEqual(self.adopt(bp, "--quiet")["note"], "quiet")
+        r = self.cli("detach", bp, "--json", TMUX_PANE=bp)
+        self.assertEqual(json.loads(r.stdout)["note"], "not needed (it detached itself)")
+        cp, _ = self.agent_window(**{"@agent_kind": "claude"})
+        self.adopt(cp, "--quiet")
+        r = self.cli("detach", cp, "--quiet", "--json")
+        self.assertEqual(json.loads(r.stdout)["note"], "quiet")
+        self.assertEqual(self.mcp.calls[n:], [])
+
+    def test_a_wait_cut_short_by_a_detach_says_detached(self):
+        s, p, w = self.spawn("--", "long job")
+        self.start_turn(w, "t1")
+        waiter = subprocess.Popen(["python3", str(SPAWN), "wait", s, "--timeout", "20"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1)
+        self.assertEqual(self.cli("detach", s, "--quiet").returncode, 0)
+        out, err = waiter.communicate(timeout=20)
+        self.assertEqual(waiter.returncode, 12, err)
+        self.assertTrue(out.startswith("%s detached: detached from its parent (parent)" % s), out)
+
+    def test_close_family_takes_an_adopted_child(self):
+        ap, aw = self.agent_window(**{"@agent_kind": "claude"})
+        self.tm("new-session", "-d", "-s", "work", "sleep 600")
+        bp, bw = self.agent_window("work", **{"@agent_kind": "claude"})
+        sid = self.adopt(ap)["id"]
+        sid2 = self.adopt(bp)["id"]
+
+        def family():
+            r = subprocess.run(["bash", str(SCRIPTS / "executable_closed-tabs.sh"), "family", self.pwin],
+                               env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return {f[0]: f for f in (l.split("\t") for l in r.stdout.splitlines())}
+        fam = family()
+        self.assertEqual(set(fam), {self.pwin, aw, bw})
+        self.assertEqual((fam[aw][3], fam[aw][5], fam[bw][5]), (self.pwin, sid, sid2))
+        self.assertEqual(self.cli("detach", sid).returncode, 0)
+        self.assertEqual(set(family()), {self.pwin, bw})
+
+    def claude_session(self, sid, cwd, first="Build the widget\nand test it"):
+        d = self.home / ".claude/projects/-proj"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (sid + ".jsonl")).write_text(
+            json.dumps({"type": "user", "cwd": str(cwd), "message": {"role": "user", "content": first}}) + "\n"
+            + json.dumps({"type": "assistant", "cwd": str(cwd), "message": {"role": "assistant",
+                                                                             "content": [{"type": "text", "text": "Built."}]}}) + "\n")
+
+    def autostart(self, sid):
+        for _ in range(50):
+            f = self.fake / ("autostart-" + sid)
+            if f.exists() and f.read_text().strip():
+                return f.read_text().strip()
+            time.sleep(0.1)
+        self.fail("no autostart for " + sid)
+
+    def test_spawn_resume(self):
+        sess = "0e3c1f9a-1111-4222-8333-123456789abc"
+        proj = self.tmp / "proj"
+        proj.mkdir()
+        self.claude_session(sess, proj)
+        # No prompt: `claude --resume ID` in the session's own directory, nothing sent.
+        r = self.cli("spawn", "--resume", sess, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        line = self.autostart(info["id"])
+        self.assertIn("command claude --resume '%s'; command '%s' _exited %s $?" % (sess, self.bin / "agent-spawn", info["id"]), line)
+        self.assertNotIn("--add-dir", line)
+        self.assertNotIn("task brief", line)
+        self.assertEqual(info["dir"], os.path.realpath(proj))
+        self.assertEqual(self.tm("display-message", "-p", "-t", info["pane"], "#{pane_current_path}").stdout.strip(),
+                         os.path.realpath(proj))
+        self.assertEqual(self.opt(info["window"], "@agent_spawn_task"), "resumed: Build the widget")
+        self.assertLessEqual(int(self.opt(info["window"], "@agent_kid_since")), int(time.time()) - AS.KIDS_START_GRACE)
+        self.assertNotIn("[task from", (self.state / info["id"] / "task.md").read_text())
+        m = self.meta(info["id"])
+        self.assertEqual((m["resume"], m["child"]["session_id"]), (sess, sess))
+        r = self.cli("wait", info["id"], "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)[0]
+        self.assertIn("no turn since it was resumed", res["detail"])
+        self.assertEqual(res["reply"], "Built.")                       # the session's own last reply
+        # A live child already resuming it: never twice.
+        r = self.cli("spawn", "--resume", sess, "--", "go on")
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("already running", r.stderr)
+        self.tm("kill-window", "-t", info["window"])
+        # With a prompt: wrapped as any brief, the pointer after --resume.
+        r = self.cli("spawn", "--resume", sess, "--json", "--", "now", "add", "docs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info2 = json.loads(r.stdout)
+        line = self.autostart(info2["id"])
+        self.assertIn("command claude --resume '%s' '--add-dir=%s' -- " % (sess, self.state / info2["id"]), line)
+        self.assertIn("Your task brief is in", line)
+        self.assertNotIn("now add docs", line)
+        self.assertTrue((self.state / info2["id"] / "task.md").read_text().startswith(
+            "[task from @a · agent-spawn %s]\n\nnow add docs\n" % info2["id"]))
+        self.assertEqual(self.opt(info2["window"], "@agent_spawn_task"), "now add docs")
+        self.tm("kill-window", "-t", info2["window"])
+        # A tab already running that session (its tracker record on a live pane).
+        xp, _ = self.agent_window()
+        pid = self.tm("display-message", "-p", "-t", xp, "#{pane_pid}").stdout.strip()
+        (self.res / ("claude-%s.json" % pid)).write_text(json.dumps({"session_id": sess, "env": {"tmux_pane": xp}}))
+        r = self.cli("spawn", "--resume", sess)
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("already running in pane %s" % xp, r.stderr)
+        # Refusals and usage errors.
+        for args, code, word in ((["--resume", "1111aaaa-0000-0000-0000-000000000000"], 13, "no Claude session"),
+                                 (["--resume", sess, "--harness", "codex"], 13, "Claude only"),
+                                 (["--resume", sess, "--dir", str(self.tmp)], 2, "not session"),
+                                 (["--resume", "../../etc"], 2, "not a Claude session id")):
+            r = self.cli("spawn", *args)
+            self.assertEqual(r.returncode, code, (args, r.stderr))
+            self.assertIn(word, r.stderr)
+
+    def test_resume_never_twice_processes_and_the_lock(self):
+        self.assertEqual(AS.resumed_ids(["claude", "--resume", "abc", "-r", "def", "--resume=ghi", "-r=jkl",
+                                         "--resume", "--x", "-r"]), ["abc", "def", "ghi", "jkl"])
+        self.assertEqual(AS.resumed_ids(["claude", "--resumeabc", "x--resume", "abc", "-rabc"]), [])
+        sess = "0e3c1f9a-2222-4222-8333-123456789abc"
+        proj = self.tmp / "proj"
+        proj.mkdir()
+        self.claude_session(sess, proj)
+        self.assertEqual(self.cli("_session-live", sess).returncode, 1)
+        # A process started to resume it, anywhere (exact words only).
+        for argv, live in (([sess + "x"], False), (["--resume", sess + "x"], False), (["--resume", sess], True),
+                           (["--resume=" + sess], True), (["-r", sess], True)):
+            with self.subTest(argv=argv):
+                p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)", *argv])
+                try:
+                    time.sleep(0.2)
+                    r = self.cli("spawn", "--resume", sess)
+                    if live:
+                        self.assertEqual(r.returncode, 13, r.stderr)
+                        self.assertIn("already running in pid %d" % p.pid, r.stderr)
+                        r2 = self.cli("_session-live", sess)
+                        self.assertEqual((r2.returncode, r2.stdout.split()[:2]), (0, ["pid", str(p.pid)]))
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.tm("kill-window", "-t", r.stdout.split()[2])
+                finally:
+                    p.kill()
+                    p.wait()
+        # Two at once: the lock (held here as a racing spawn would) refuses.
+        import fcntl
+        with open(self.state / (".resume-%s.lock" % sess), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = self.cli("spawn", "--resume", sess)
+            self.assertEqual(r.returncode, 13, r.stderr)
+            self.assertIn("being resumed right now", r.stderr)
+        r = self.cli("spawn", "--resume", sess)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_session_live_shell_and_python_agree(self):
+        """closed-tabs.sh's session_live (⌘Z's check, shell) and agent-spawn's
+        running_session (`_session-live`) on the same fixtures."""
+        closed = SCRIPTS / "executable_closed-tabs.sh"
+        sess = "0e3c1f9a-4444-4222-8333-123456789abc"
+        ap, aw = self.agent_window(**{"@agent_kind": "claude"})
+        pane_pid = self.tm("display-message", "-p", "-t", ap, "#{pane_pid}").stdout.strip()
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        fake_spawn = self.tmp / "agent-spawn"
+        fake_spawn.write_text("import time; time.sleep(30)\n")
+
+        def both():
+            py = self.cli("_session-live", sess)
+            sh = [subprocess.run([bash, str(closed), "session-live", sess], env=self.env, capture_output=True,
+                                 text=True, timeout=20) for bash in ("/bin/bash", "bash")]
+            return py, sh
+
+        def record(pid, pane=ap, sid=sess):
+            f = self.res / ("claude-%s.json" % pid)
+            f.write_text(json.dumps({"session_id": sid, "env": {"tmux_pane": pane}}))
+            return f
+
+        cases = [("nothing", None, None, False),
+                 ("tracker: its pid on the pane's tty", lambda: record(pane_pid), None, True),
+                 ("tracker: another session's record", lambda: record(pane_pid, sid=sess[:-1] + "d"), None, False),
+                 ("tracker: a stale record, its pid dead", lambda: record(dead.pid), None, False),
+                 ("tracker: a live pid on another tty", lambda: record(os.getpid()), None, False),
+                 ("tracker: a pane that is gone", lambda: record(pane_pid, pane="%999"), None, False)]
+        for argv, live in (([sess + "x"], False), (["--resume", sess + "x"], False), (["x--resume", sess], False),
+                           (["--resume", sess], True), (["--resume=" + sess], True), (["-r", sess], True),
+                           (["-r=" + sess], True)):
+            cases.append(("argv %s" % " ".join(argv), None, ["python3", "-c", "import time; time.sleep(30)", *argv],
+                          live))
+        cases.append(("argv of an agent-spawn command line", None,
+                      ["python3", str(fake_spawn), "spawn", "--resume", sess], False))
+        for name, setup, argv, live in cases:
+            with self.subTest(name):
+                f = setup() if setup else None
+                p = subprocess.Popen(argv) if argv else None
+                try:
+                    if p:
+                        time.sleep(0.3)
+                    py, sh = both()
+                    self.assertEqual(py.returncode, 0 if live else 1, py.stderr)
+                    for r in sh:
+                        self.assertEqual(r.returncode, py.returncode, r.stderr)
+                        if live:      # the same place: "pane %N…" or "pid N…"
+                            self.assertEqual(r.stdout.split()[:2], py.stdout.replace(",", " ").split()[:2])
+                finally:
+                    if p:
+                        p.kill()
+                        p.wait()
+                    if f:
+                        f.unlink()
 
     # --- the abby-delegate shim ---
 

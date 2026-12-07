@@ -2489,6 +2489,32 @@ are append-only, don't rename or reformat):
   again.
 - The parent's own `@agent_state` is never written for a child; surfacing
   an ask is the readers' job.
+- **Adopted, detached and resumed children** (2026-12-07). `agent-spawn
+  adopt PANE` makes an existing agent tab a child: it writes the same
+  window options a spawn's birth does (`@agent_parent`,
+  `@agent_parent_pane`, `@agent_spawn_id`, `@agent_spawn_task`,
+  `@agent_spawn_mode async`) plus a registry record, unsets the tab's
+  `@agent_key` at once (the allocator alone would leave a stale key until
+  another window took the letter), moves it with `move-window -d` right
+  after the parent's last child in the parent's space (a client that was
+  looking at it is put back on it in the same tmux command list, so it
+  follows the tab and nav.sh records no visit; no other view moves), and runs
+  `kids_reconcile`. Nothing else is special: every reader above sees a
+  spawned child. Two writes keep it honest: a tab adopted between turns
+  gets `@agent_spawn_result read` (its old finish is not a new ✓), and one
+  that never ran a turn gets `@agent_kid_since` back-dated past
+  `KIDS_START_GRACE`, so it is not `starting` and does not hold the parent.
+  `agent-spawn detach ID|PANE` unsets the whole child set (`@agent_parent`,
+  `@agent_parent_pane`, `@agent_child`, `@agent_kid_since`,
+  `@agent_kid_orphan`, `@agent_kid_orphan_at`, `@agent_spawn_id`,
+  `@agent_spawn_task`, `@agent_spawn_mode`, `@agent_spawn_result`,
+  `@agent_reply_at`) in one command and reconciles: the parent's counts drop
+  at once, the allocator letters the tab again on its next pass, and its own
+  children keep their `@agent_parent` (their window). With no spawn id the
+  indicator's Stop writes no `reply.md` and runs no `_deliver`, so the old
+  parent is never woken again; the record is marked detached. `agent-spawn
+  spawn --resume SID` is a spawn whose launch line is `claude --resume SID`
+  (no brief unless a prompt is given): the same birth.
 
 **The reconcile** is `kids_*` in `scripts/agent-session-lib.sh`: fold rows
 (`kids_row`), plan the writes (`kids_plan`), apply them (`kids_apply`, ONE
@@ -2534,7 +2560,8 @@ something). It runs in four places:
 | Codex child's aborted turn (watcher) | Codex fires no failure hook: a rollout `turn_aborted` after the state's stamp on a codex agent-spawn or delegated child is written `failed` (detail `fail` "turn aborted", verdict `failed`), best effort. |
 | Parent's agent exits | SessionEnd (not `/clear`, `--resume`) or the GC clears its state; the reconcile (at once from the indicator's `clear`) stamps `@agent_kid_orphan_at` on its children and orphans them once the parent has stayed stateless 5 s (the watcher's ticks). A parent window that closed orphans them at once. |
 | Window killed outright | `window-unlinked[3]` reconciles at once (guarded by `@agent_kids_any`); the watcher's tick otherwise. |
-| Letters (agent-ui) | Children get none, from birth (raw link or spawn id); abby-era orphans do. |
+| Letters (agent-ui) | Children get none, from birth (raw link or spawn id); abby-era orphans do. An adopted tab's key is unset by `adopt`; a detached tab is lettered again. |
+| `agent-spawn adopt` / `detach` | Adopt writes the birth's options on an existing agent tab and moves it beside the parent's children; detach unsets them all. Both reconcile at once (counts, `↳N`, chip, NEEDS YOU routing, close-family and park/snooze follow the options). |
 | Tab bar (`tmux.conf.tmpl`) | A child (`@agent_child`) is NOT DRAWN: after tpm, catppuccin's built `window-status-format` is kept in `@agent_tab_default` and wrapped to render nothing for a child; its index still exists. It is drawn only while it is the current window (`window-status-current-format`, `@agent_tab_current`, is never wrapped, so a jump onto a child's ask lands on a highlighted tab) or under the stash range tint (`@stash_sel`); then it is the plain tab with a grey `↳`. The parent's tab ends with ` ↳N` (`@agent_kids_tab`): N = the total of `@agent_kids_sub`, else `@agent_kids`, and ` ↳N?` while `@agent_kids_ask` is set; the mark adds no tint and never pulses (crust ink on a tinted body, grey otherwise). A parent with `@agent_kids_ask`, its own state not `needs-*`/`failed`, still renders as the child's state (red for `failed`, else yellow). The `@catppuccin_window_*` formats keep their structure (cua-notch `check-invariants` §65). |
 | NEEDS YOU / ⌥S (`agent-jump.sh list`, agent-ui `model::needs_order`) | Every live child in `needs-input`/`failed` is one row with its own id, session, index, stamp and state and the ROOT's label. |
 | Restore, ⌘Z, stash, snooze | They open new windows, so a reopened child or parent comes back plain (the registry keeps the history). Parking a parent makes it not live (its children plain, not orphaned) while parked in place. |

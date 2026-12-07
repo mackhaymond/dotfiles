@@ -1,6 +1,6 @@
 ---
 name: agent-spawn
-description: Start another coding agent (Claude, Codex, OpenCode, Grok, Copilot, agy or abby) as a CHILD in its own background tmux tab, then wait for it, read its result, follow up or cancel it, with the `agent-spawn` CLI or the tmux MCP tools (spawn_subagent, wait_subagents, subagent_result, send_subagent, list_subagents, cancel_subagent). Load when you want a tab subagent, an external subagent, a child agent, "another harness" or "a codex/opencode/grok/copilot/agy agent" to do a piece of work; when a message starting `[agent-spawn] s-…` arrives (a child finished, asks, or closed); when your prompt starts `[task from @… · agent-spawn s-…]` (you ARE a child); or when Mack says child, kids, ↳ or subagent tab.
+description: Start another coding agent (Claude, Codex, OpenCode, Grok, Copilot, agy or abby) as a CHILD in its own background tmux tab, then wait for it, read its result, follow up, cancel it, or adopt/detach an existing tab as a child (or resume a closed Claude session as one), with the `agent-spawn` CLI or the tmux MCP tools (spawn_subagent, wait_subagents, subagent_result, send_subagent, list_subagents, cancel_subagent, adopt_subagent, detach_subagent). Load when you want a tab subagent, an external subagent, a child agent, "another harness" or "a codex/opencode/grok/copilot/agy agent" to do a piece of work; when a message starting `[agent-spawn] s-…` arrives (a child finished, asks, or closed); when your prompt starts `[task from @… · agent-spawn s-…]` (you ARE a child); or when Mack says child, kids, ↳ or subagent tab.
 ---
 
 # Tab subagents (agent-spawn)
@@ -59,8 +59,8 @@ through OpenCode.
 
 - **MCP** (Claude Code, abby and Codex: `mcp__tmux__*`; OpenCode's
   orchestrator: `tmux_*`): `spawn_subagent`, `wait_subagents`,
-  `subagent_result`, `send_subagent`, `list_subagents`, `cancel_subagent`.
-  The parent is always the calling tab (never an argument).
+  `subagent_result`, `send_subagent`, `list_subagents`, `cancel_subagent`,
+  `adopt_subagent`, `detach_subagent`. The parent is always the calling tab (never an argument).
 - **CLI** (every harness, including Grok, Copilot and agy): run `agent-spawn`
   in your shell. In Claude Code that is the pty `run` tool; it resolves to
   your tab even from a pty helper shell. If a sandbox refuses (it needs the
@@ -75,6 +75,9 @@ through OpenCode.
 | `send_subagent {id, message}` | `agent-spawn send ID MSG` (or `-`) |
 | `list_subagents {all?}` | `agent-spawn list [--all]` |
 | `cancel_subagent {id, close?}` | `agent-spawn cancel ID [--close]`, `agent-spawn close ID` |
+| `adopt_subagent {pane, task?}` | `agent-spawn adopt PANE [--task T] [--force]` |
+| `detach_subagent {id}` | `agent-spawn detach ID\|PANE` |
+| (none: CLI only) | `agent-spawn spawn --resume CLAUDE_SESSION_ID [-- PROMPT]` |
 | (whoami also says whose subagent you are) | `agent-spawn whoami` |
 
 `--auto`, `--space` and `--force` exist only on the CLI: `spawn_subagent` has
@@ -211,6 +214,42 @@ there is. Ignore other dirty paths.
 - You act only on your own children (exit 13 otherwise). After ⌘Z, an unpark
   or a snooze wake you are a new tab; your children still count as yours by
   your session id.
+
+## Adopting, detaching, resuming
+
+- **Adopt** an agent tab that is already open (`agent-spawn adopt PANE`,
+  `adopt_subagent {pane}`): it becomes your child exactly as if you had
+  spawned it (an id, no letter, moved right after your other children in
+  your space), and wait/result/send/cancel/close and the wake work on it.
+  Whoever was looking at that tab keeps looking at it (their view follows
+  it into your space); nobody else's view moves. No brief is sent: give it
+  work with `send`. It does get one short note with the subagent rules
+  (when idle at once, else after its current turn; `--quiet` skips it);
+  answering the note wakes nobody. If it is mid-turn, you are woken when
+  that turn ends; if it was idle, `wait` returns `done` with its last reply
+  only after the follow-up grace (about 15 s: a collected turn waits that
+  long for a new one). `--task T` titles it (default: its session title);
+  `--parent PANE` adopts it for another tab.
+  Refused (13): a home, a shell, a parked or hidden tab, the only tab of
+  its session, yourself, a pinned
+  (prefix t unpins) or kept (prefix T) tab, an unhooked harness, someone
+  else's child (`--force` re-parents it and marks the old record detached),
+  your own ancestor (never, even forced), and past depth 2 or 6 open
+  children per family (`--force` passes those, as on spawn).
+- **Detach** (`agent-spawn detach ID|PANE`, `detach_subagent {id}`): the
+  tab becomes a standalone agent again, gets a letter back, keeps its own
+  children, and never wakes you again; it gets a one-line note that it is
+  standalone (`--quiet` skips it). Its record stays: `result` still reads
+  its reply under a `detached` header; a `wait` on it ends `detached`
+  (12); `send`/`cancel`/`close` refuse it.
+  Run by the parent, by the child itself (cut yourself loose), or by Mack
+  from a shell. Adopting it again makes a new record.
+- **Resume** a closed Claude session as your child (`agent-spawn spawn
+  --resume SESSION_ID [-- PROMPT]`, Claude only, CLI only): the tab runs
+  `claude --resume ID` in the session's own directory. With no prompt
+  nothing is sent (wait returns `done` with the session's last reply); a
+  prompt is wrapped and sent as its first new message. Refused when a live
+  tab already runs that session, or for an unknown id.
 
 ## Limits and refusals (exit 13)
 

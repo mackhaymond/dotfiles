@@ -5,8 +5,15 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn spawn  [--harness claude|abby|codex|opencode|grok|copilot|agy]
                      [--dir D] [--model M] [--task T] [--notify|--no-notify]
                      [--close-on-done] [--auto] [--space NAME] [--parent PANE]
-                     [--force] [--json] -- PROMPT|-
+                     [--force] [--resume CLAUDE_SESSION_ID] [--json] [-- PROMPT|-]
         -> "<id> <pane> <window> <letter>" | {id,pane,window,letter,harness,dir}
+  agent-spawn adopt  PANE [--parent PANE] [--task T] [--no-notify] [--force] [--quiet] [--json]
+        make an existing agent tab YOUR child, as if you had spawned it
+        -> "<id> <pane> <window> -" | {id,pane,window,letter,harness,dir,task,
+           was_letter,moved,reparented_from,note}
+  agent-spawn detach ID|PANE [--parent PANE] [--quiet] [--json]
+        make a child a standalone agent again (its parent, or the child itself)
+        -> "<id> detached: …" | {id,status,pane,window,by,parent,note}
   agent-spawn run    (spawn's flags) [--timeout S]   spawn --no-notify, then wait
   agent-spawn wait   ID... [--any|--all] [--timeout S=540] [--json]
   agent-spawn result ID [--turn N] [--max-chars N] [--json]
@@ -44,9 +51,53 @@ AGENT_SPAWN_FOLLOWUP_GRACE (15) s to start.
 
 Ownership: send, cancel, close, wait and result refuse a caller that resolves
 to an agent window other than the child's parent (13). A caller that resolves
-to no agent window (Mack's own shell) is allowed.
+to no agent window (Mack's own shell) is allowed. detach is allowed for the
+parent, the child itself, and Mack's shell.
 
-Exit codes: 0 done, 10 needs-input, 11 failed, 12 gone/cancelled, 13 refused,
+Adopt (an existing agent tab becomes the caller's child, or --parent's):
+the tab gets the window options and registry record a spawned child has, so
+wait, result, send, list, cancel, close, the wake message, close-family and
+park/snooze treat it as one. It loses its letter (a child holds none) and
+moves right after the parent's last child in the parent's space (another
+space's tab moves over). A client that was looking at the tab keeps looking
+at it (it follows the tab into the parent's space, which then shows it); no
+other client's view and no other session's current window moves, and the
+tab-history (nav.sh) records no visit. Its turn 1 is its own latest turn:
+one running now (wait waits for it, its end wakes you), else the last
+finished one, already collected (status done; result reads its reply), or
+none yet ("idle: no turn since it was adopted"). No brief is sent: `send` the
+first task. Unless --quiet, the tab gets ONE note (the subagent rules: its
+final replies are reports to you, no asking Mack, no agent-needs-you, no
+commits unless told), at once if it is idle, else when its current turn
+ends; the turn that answers it is no task turn (no wake, no ✓, no new turn
+in the record). Refused (13): a home, a shell, a parked or hidden-session
+tab, the only tab of its session, yourself, a pinned or kept tab
+(unpin/unkeep first: adopt never does), a harness without hooks, a tab that
+is already a child (--force re-parents it: its old record is marked
+detached), your own ancestor (a cycle), and a family past depth 2 or 6 open
+children counting the tab's own children (--force goes past those, as on
+spawn).
+
+Detach: the child's options are cleared (@agent_parent, @agent_spawn_id and
+the rest), its parent's counts are reconciled at once, the sidebar gives it
+a letter again on its next draw, and its own children stay its children. The
+record is marked detached: result still reads the last turn (its reply
+frozen at the detach) under a `detached` header, list (without --all) drops
+it, a wait on it ends with `detached` (12), send/cancel/close say detached
+(12), and no later turn wakes the old parent. Unless --quiet (or the child
+detached itself) the tab gets a one-line note that it is standalone again.
+
+spawn --resume ID (Claude only for now): the child tab runs `claude --resume
+ID` in the session's own directory (from its transcript; a different --dir
+is refused) instead of a fresh session. With no PROMPT nothing is sent (no
+task header or footer; turn 1 reads done, "idle: no turn since it was
+resumed"); with one, it goes in as the first new message, wrapped as for any
+child. Refused when no transcript ~/.claude/projects/*/ID.jsonl exists, or
+when that session already runs in a live tab (the session trackers' records
+on a live pane's tty, or a live agent-spawn child resuming it): one session
+never runs twice.
+
+Exit codes: 0 done, 10 needs-input, 11 failed, 12 gone/cancelled/detached, 13 refused,
 14 paused (the pause key stopped the child), 75 timeout, 2 usage, 1 error
 (no tmux, no such id, tmux-mcp unreachable).
 The registry is $AGENT_SPAWN_DIR (default ~/.local/state/agent-spawn).
@@ -88,8 +139,8 @@ import urllib.request
 EXIT_DONE, EXIT_ERR, EXIT_USAGE = 0, 1, 2
 EXIT_NEEDS, EXIT_FAILED, EXIT_GONE, EXIT_REFUSED, EXIT_PAUSED, EXIT_TIMEOUT = 10, 11, 12, 13, 14, 75
 STATUS_EXIT = {"done": EXIT_DONE, "needs-input": EXIT_NEEDS, "failed": EXIT_FAILED,
-               "gone": EXIT_GONE, "cancelled": EXIT_GONE, "paused": EXIT_PAUSED}
-FINAL = ("done", "needs-input", "failed", "gone", "cancelled", "paused")
+               "gone": EXIT_GONE, "cancelled": EXIT_GONE, "detached": EXIT_GONE, "paused": EXIT_PAUSED}
+FINAL = ("done", "needs-input", "failed", "gone", "cancelled", "detached", "paused")
 
 HOME = os.path.expanduser("~")
 AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.join(HOME, ".local/bin/agent-status")
@@ -111,6 +162,16 @@ RETRY = float(os.environ.get("AGENT_SPAWN_RETRY_S") or 2)
 FOLLOWUP_GRACE = float(os.environ.get("AGENT_SPAWN_FOLLOWUP_GRACE") or 15)
 MCP_URL = os.environ.get("TMUX_MCP_URL", "http://127.0.0.1:7998/mcp")
 MAX_DEPTH, MAX_KIDS = 2, 6
+# agent-status's KIDS_START_GRACE: a child whose @agent_kid_since is younger
+# and that has not started a turn counts as busy (`starting`). A tab that is
+# adopted idle, or resumed with no prompt, will not start one: its stamp is
+# written this much older, so its parent is not held for it.
+KIDS_START_GRACE = 60
+# Window options a child carries (agent-spawn's identity and the family
+# link), all cleared by detach.
+CHILD_OPTS = ("@agent_parent", "@agent_parent_pane", "@agent_child", "@agent_kid_since", "@agent_kid_orphan",
+              "@agent_kid_orphan_at", "@agent_spawn_id", "@agent_spawn_task", "@agent_spawn_mode",
+              "@agent_spawn_result", "@agent_reply_at")
 US = "\x1f"
 HARNESSES = ("claude", "abby", "codex", "opencode", "grok", "copilot", "agy")
 # --auto: each harness's own "don't ask me" flag (none known for opencode;
@@ -538,13 +599,18 @@ def channels_arg():
     return m.group(1) if m else ""
 
 
-def launch_line(row, task_path, model="", auto=False, header="", on_exit=None):
+def launch_line(row, task_path, model="", auto=False, header="", on_exit=None, resume="", prompt=True):
     """The ZSH_AUTOSTART line that starts harness ROW with a pointer at the
     task file as its first prompt (ADD_DIR lets it read that file without a
     permission prompt), then, when the harness exits, runs ON_EXIT (the
-    `_exited` record; zsh hands it the harness's $?). Refuses headless (-p)
-    lines."""
+    `_exited` record; zsh hands it the harness's $?). RESUME (claude only): a
+    session id, `--resume ID`; with PROMPT false the line has no prompt at
+    all (the resumed session sits at its box). Refuses headless (-p) lines."""
     hid = row["id"]
+    if resume and hid != "claude":
+        raise Fail(EXIT_REFUSED, "--resume is Claude only for now")
+    if not prompt and not resume:
+        raise Fail(EXIT_USAGE, "empty prompt")
     pre = ""
     if hid == "claude":
         pre = "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; "
@@ -565,17 +631,21 @@ def launch_line(row, task_path, model="", auto=False, header="", on_exit=None):
         args += [row["model"], sq(model)]
     if auto:
         args += AUTO.get(hid, [])
-    if hid in ADD_DIR:
-        # `=` form: claude's --add-dir is variadic and would eat abby's
-        # positional prompt as a second directory.
-        args += [sq("--add-dir=" + os.path.dirname(task_path))]
-    prompt = sq(pointer_prompt(task_path, header))
-    pf = row["prompt"]
-    if pf == "-":
-        raise Fail(EXIT_REFUSED, "%s takes no launch prompt" % hid)
-    args += [prompt] if pf == "pos" else ["--", prompt] if pf == "--" else [pf, prompt]
+    if resume:
+        args += ["--resume", sq(resume)]
+    ptext = ""
+    if prompt:
+        if hid in ADD_DIR:
+            # `=` form: claude's --add-dir is variadic and would eat abby's
+            # positional prompt as a second directory.
+            args += [sq("--add-dir=" + os.path.dirname(task_path))]
+        ptext = sq(pointer_prompt(task_path, header))
+        pf = row["prompt"]
+        if pf == "-":
+            raise Fail(EXIT_REFUSED, "%s takes no launch prompt" % hid)
+        args += [ptext] if pf == "pos" else ["--", ptext] if pf == "--" else [pf, ptext]
     line = pre + exe + " " + " ".join(args)
-    if re.search(r"(^|\s)(-p|--print|--prompt-file)(\s|=|$)", line.replace(prompt, "")):
+    if re.search(r"(^|\s)(-p|--print|--prompt-file)(\s|=|$)", line.replace(ptext, "") if ptext else line):
         raise Fail(EXIT_REFUSED, "refusing a headless launch line for %s: %s" % (hid, line))
     if on_exit:
         line += "; " + on_exit
@@ -681,6 +751,215 @@ def find_session(kind, pane, row, since=None):
         path = os.path.join(os.environ.get("COPILOT_HOME") or os.path.join(HOME, ".copilot"),
                             "session-state", sid, "events.jsonl")
     return sid, path
+
+
+# ---------------------------------------------------------------- resume
+
+def claude_session_path(sid):
+    """The transcript of Claude session SID (~/.claude/projects/*/SID.jsonl;
+    the newest when several), or ""."""
+    hits = glob.glob(os.path.join(HOME, ".claude/projects/*/%s.jsonl" % glob.escape(sid)))
+    return max(hits, key=mtime) if hits else ""
+
+
+def session_cwd(path, limit=262144):
+    """The working directory a Claude transcript records (each record's
+    "cwd"; the last one in the file's head wins), or ""."""
+    cwd = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(limit)
+    except OSError:
+        return ""
+    for line in head.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and isinstance(e.get("cwd"), str) and e["cwd"]:
+            cwd = e["cwd"]
+    return cwd
+
+
+def resumed_title(path, sid):
+    """A title for a resumed session with no prompt: its first prompt's
+    first line, else `resumed <id>`."""
+    first = next((l for l in first_user_text(path).splitlines() if l.strip()), "")
+    return ("resumed: " + first) if first else "resumed session %s" % sid[:8]
+
+
+RESUME_FLAGS = ("--resume", "-r")
+
+
+def resumed_ids(argv):
+    """The session ids ARGV (a whitespace-split command line) was started to
+    resume: the word after --resume / -r, or glued --resume=X / -r=X, never
+    a value that is itself a flag. Exact words, as agent-ui pins.rs
+    `resumed_ids` and desk-sweep.sh's resume_ids read them."""
+    out = []
+    for j, w in enumerate(argv):
+        if w in RESUME_FLAGS and j + 1 < len(argv) and argv[j + 1] and not argv[j + 1].startswith("-"):
+            out.append(argv[j + 1])
+        else:
+            k, eq, v = w.partition("=")
+            if eq and k in RESUME_FLAGS and v and not v.startswith("-"):
+                out.append(v)
+    return out
+
+
+def resuming_process(sid):
+    """"pid N (<command>)" of a running process started to resume SID, or "".
+    agent-spawn itself and its ancestors (an `agent-spawn spawn --resume SID`
+    names the id too) are not counted; the lock covers a concurrent spawn."""
+    try:
+        r = subprocess.run(["ps", "-Ao", "pid=,ppid=,args="], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    procs = {}
+    for line in r.stdout.splitlines():
+        f = line.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            procs[int(f[0])] = (int(f[1]), f[2] if len(f) > 2 else "")
+    mine, p = set(), os.getpid()
+    while p and p not in mine:
+        mine.add(p)
+        p = procs.get(p, (0, ""))[0]
+    for pid, (_, args) in sorted(procs.items()):
+        if pid in mine:
+            continue
+        words = args.split()
+        if any(os.path.basename(w) in ("agent-spawn", "executable_agent-spawn") for w in words[:2]):
+            continue
+        if sid in resumed_ids(words):
+            return "pid %d (%s)" % (pid, one_line(args, 60))
+    return ""
+
+
+def running_session(tm, sid):
+    """Where Claude session SID is running live ("pane %N, window @W" on
+    tm's server, or "pid N (...)" anywhere), or "": the session trackers'
+    records whose pid is on that pane's tty (live_sessions, relink's rule),
+    every live record of ours already resuming it, and any process started
+    to resume it (resuming_process)."""
+    rows = pane_rows(tm) or {}
+    pane = live_sessions(rows).get(sid)
+    if pane:
+        return "pane %s, window %s" % (pane, rows[pane]["win"])
+    for i in all_ids():
+        m = load_meta(i)
+        if not m or m.get("detached_at") or (m.get("child") or {}).get("session_id") != sid:
+            continue
+        r = child_row(m, rows)
+        if r is not None:
+            return "pane %s, window %s (agent-spawn %s)" % (r["pane"], r["win"], i)
+    return resuming_process(sid)
+
+
+_RESUME_LOCKS = []
+
+
+def lock_resume(sid):
+    """An exclusive lock on resuming SID, held until release_resume (or the
+    process ends): two spawns of one session at once can't both pass the
+    running check before either has its window. A held lock is a refusal."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    f = open(os.path.join(STATE, ".resume-%s.lock" % sid), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Fail(EXIT_REFUSED, "session %s is being resumed right now by another agent-spawn: one session "
+                   "never runs twice" % sid)
+    _RESUME_LOCKS.append(f)
+
+
+def release_resume():
+    while _RESUME_LOCKS:
+        f = _RESUME_LOCKS.pop()
+        try:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        finally:
+            f.close()
+
+
+def cmd_session_live(a):
+    """`_session-live SID`: exit 0 and where, when Claude session SID is
+    running (running_session); 1 when it is not. For scripts that can
+    afford Python's start-up; ⌘Z (closed-tabs.sh reopen) has its own shell
+    copy, session_live, held to the same answers by test_agent_spawn.py."""
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,80}", a.sid or ""):
+        raise Fail(EXIT_USAGE, "not a Claude session id: %s" % a.sid)
+    srv = server_of(Tmux())
+    live = running_session(Tmux(srv["socket"]) if srv else Tmux(), a.sid)
+    if live:
+        print(live)
+        return 0
+    return 1
+
+
+# ---------------------------------------------------------------- families
+
+def pane_fields(tm, target, names):
+    """NAMES (tmux format variables) of TARGET as a dict, or None when tmux
+    can't resolve it. The last name may hold free text."""
+    o = tm.out("display-message", "-p", "-t", target, US.join("#{%s}" % n for n in names))
+    if o is None:
+        return None
+    vals = o.rstrip("\n").split(US, len(names) - 1)
+    return dict(zip(names, vals + [""] * (len(names) - len(vals))))
+
+
+def parent_links(wins):
+    """window -> its raw @agent_parent (window_rows)."""
+    parent_of = {}
+    for w in wins:
+        parent_of.setdefault(w["win"], w["parent"])
+    return parent_of
+
+
+def ancestors(parent_of, win):
+    """WIN's live ancestors, nearest first (spawn's depth chain)."""
+    chain, cur = [], win
+    while parent_of.get(cur) and parent_of[cur] in parent_of and parent_of[cur] not in chain and len(chain) < 32:
+        cur = parent_of[cur]
+        chain.append(cur)
+    return chain
+
+
+def root_in(parent_of, w):
+    seen = set()
+    while parent_of.get(w) in parent_of and w not in seen:
+        seen.add(w)
+        w = parent_of[w]
+    return w
+
+
+def descendants(parent_of, win):
+    """{descendant: its depth below WIN (1 = a child)}, bounded."""
+    out, frontier, depth = {}, [win], 0
+    while frontier and depth < 32:
+        depth += 1
+        nxt = [w for w, p in parent_of.items() if p in frontier and w != win and w not in out]
+        for w in nxt:
+            out[w] = depth
+        frontier = nxt
+    return out
+
+
+def place_after(wins, pwin, psid, vis, skip=""):
+    """(session id, window to place after) for a new child of PWIN: the
+    parent's visible session, right after its last child there (SKIP: the
+    window being placed, never its own anchor)."""
+    tsid = psid if any(w["sid"] == psid for w in vis) else vis[0]["sid"]
+    in_sess = sorted((w for w in wins if w["sid"] == tsid and w["win"] != skip), key=lambda w: int(w["index"] or 0))
+    after = None
+    for w in in_sess:
+        if w["parent"] == pwin:
+            after = w["win"]
+    if after is None:
+        after = pwin if any(w["win"] == pwin for w in in_sess) else in_sess[-1]["win"]
+    return tsid, after
 
 
 # ---------------------------------------------------------------- transcript readers
@@ -843,6 +1122,18 @@ def refresh(meta, row):
     if row is None or not meta.get("turns"):
         return meta
     ts, tid = row["rec"]["turn"]["start"] or 0, row["rec"]["turn"]["id"]
+    nt = meta.get("notice") or {}
+    if nt.get("at") and not nt.get("void") and ts:
+        # THE ADOPTION NOTE's turn is no recorded turn.
+        if nt.get("turn_start"):
+            if ts == nt["turn_start"]:
+                return meta
+        elif nt["at"] <= ts <= nt["at"] + NOTICE_WINDOW and (meta["turns"][-1].get("sent_at") or 0) <= nt["at"]:
+            def mark(m):
+                m.setdefault("notice", {}).update(turn_start=ts, turn_id=tid)
+            m = update_meta(meta["id"], mark) or meta
+            log_event(meta["id"], "the adoption note's turn (turn_start %d): not a task turn" % ts)
+            return m
 
     def new_turn(m):
         last = m["turns"][-1]
@@ -945,11 +1236,21 @@ def observe_live(meta, row, tm=None, t=None):
     if turn.get("status") == "cancelled":
         return "cancelled", (row or {}).get("state", ""), "cancelled by the parent", ch
     if row is None:
+        if meta.get("detached_at"):
+            # Detached (its tab lives on as a standalone agent): what it does
+            # now is no longer this record's. Always "detached"; the reply it
+            # had still reads (a finished turn's result exits by that turn).
+            last = turn.get("status")
+            return "detached", "", "detached from its parent (%s)%s" % (
+                meta.get("detached_by") or "?", "; its last turn was %s" % last if last in ("done", "failed") else ""), ch
         if turn.get("status") in ("done", "failed"):
             return turn["status"], "", "finished; the tab is gone", ch
         why = "closed" if meta.get("closed_at") else "the tab is gone"
         return "gone", "", why, ch
     rec, state = row["rec"], row["state"]
+    if note_turn(meta, row):
+        st = turn.get("status") if turn.get("status") in FINAL else "done"
+        return st, state, "reading its adoption note (not a task turn)", ch
     tr, fin = rec["turn"], rec["v"]["final_for_spawn"]["value"]
     ts, tid = tr["start"] or 0, tr["id"]
     prev_ts = turns[-2].get("turn_start") if len(turns) > 1 else None
@@ -1000,6 +1301,12 @@ def observe_live(meta, row, tm=None, t=None):
         d = startup_dialog(tm, row["pane"])
         if d:
             return "needs-input", state, "startup dialog: " + d, ch
+    if turn.get("idle_ok") and len(turns) == 1:
+        # Adopted while idle, or resumed with no prompt: nothing was asked of
+        # it, so a turn that never starts is not a failure. Its latest reply
+        # (the transcript's) is what there is.
+        return "done", state, "idle: no turn since it was %s (send it a message)" % (
+            "adopted" if meta.get("adopted") else "resumed"), ch
     ref = sent
     if len(turns) == 1 and digits(row.get("kid_since")):
         ref = digits(row["kid_since"])
@@ -1028,6 +1335,10 @@ def look(meta, row, tm=None):
         row["rec"] = status_of(tm, row["win"])
     if row is not None and row["rec"] is None:    # closed since the row was read
         row = None
+    if row is None:
+        # Gone, or no longer this record's (detached since a wait began):
+        # the registry, not the caller's copy, says which.
+        meta = load_meta(meta["id"]) or meta
     meta = refresh(meta, row)
     st, state, detail, ch = observe(meta, row, tm)
     if ch:
@@ -1407,13 +1718,37 @@ def cmd_spawn(a, mode="async"):
     if words[:1] == ["--"]:
         words = words[1:]
     prompt = sys.stdin.read() if words == ["-"] else " ".join(words)
-    if not prompt.strip():
+    resume = getattr(a, "resume", None) or ""
+    rpath = rcwd = ""
+    if resume:
+        # A closed Claude session, resumed as the child (Claude only for now:
+        # its session id and transcript are the ones agent-spawn can find).
+        if a.harness != "claude":
+            raise Fail(EXIT_REFUSED, "--resume is Claude only for now (not %s)" % a.harness)
+        if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,80}", resume):
+            raise Fail(EXIT_USAGE, "not a Claude session id: %s" % resume)
+        rpath = claude_session_path(resume)
+        if not rpath:
+            raise Fail(EXIT_REFUSED, "no Claude session %s under ~/.claude/projects" % resume)
+        rcwd = session_cwd(rpath)
+        if not rcwd or not os.path.isdir(rcwd):
+            raise Fail(EXIT_REFUSED, "session %s's directory %s is gone" % (resume, rcwd or "(unknown)"))
+        if a.dir and os.path.realpath(a.dir) != os.path.realpath(rcwd):
+            raise Fail(EXIT_USAGE, "--dir %s is not session %s's directory (%s): claude --resume only finds "
+                       "it there" % (a.dir, resume, rcwd))
+    elif not prompt.strip():
         raise Fail(EXIT_USAGE, "empty prompt")
     tm, pwin, ppane = resolve_caller(a.parent)
     srv = server_of(tm)
     if not srv:
         raise Fail(EXIT_ERR, "no tmux server")
     tm = Tmux(srv["socket"])
+    if resume:
+        lock_resume(resume)             # held until the window and its record exist (cmd_spawn's end)
+        live = running_session(tm, resume)
+        if live:
+            raise Fail(EXIT_REFUSED, "session %s is already running in %s: one session never runs twice"
+                       % (resume, live))
     o = tm.out("display-message", "-p", "-t", ppane, US.join((
         "#{window_id}", "#{session_id}", "#{session_name}", "#{@space_hidden}", "#{@space_home}",
         "#{@agent_state}", "#{@agent_kind}", "#{@agent_harness}", "#{@agent_key}", "#{@pane_alias}",
@@ -1481,7 +1816,7 @@ def cmd_spawn(a, mode="async"):
             after = w["win"]
     if after is None:
         after = pwin if any(w["win"] == pwin for w in in_sess) else in_sess[-1]["win"]
-    d = a.dir or (pcwd if a.parent else os.getcwd())
+    d = rcwd or a.dir or (pcwd if a.parent else os.getcwd())
     if not os.path.isdir(d):
         raise Fail(EXIT_USAGE, "no such directory: %s" % d)
     d = os.path.realpath(d)
@@ -1490,12 +1825,22 @@ def cmd_spawn(a, mode="async"):
         sid = new_id()
     os.makedirs(reg(sid), mode=0o700)
     handle = palias or pkey or pwin.lstrip("@")
-    task = one_line(a.task or next((l for l in prompt.splitlines() if l.strip()), ""), 80)
-    header = "[task from @%s · agent-spawn %s]" % (handle, sid)
-    body = "%s\n\n%s\n\n%s\n" % (header, prompt.strip("\n"), PREAMBLE.format(handle=handle))
+    has_prompt = bool(prompt.strip())
+    task = one_line(a.task or next((l for l in prompt.splitlines() if l.strip()), "")
+                    or (resume and resumed_title(rpath, resume)), 80)
+    if has_prompt:
+        header = "[task from @%s · agent-spawn %s]" % (handle, sid)
+        body = "%s\n\n%s\n\n%s\n" % (header, prompt.strip("\n"), PREAMBLE.format(handle=handle))
+    else:
+        # --resume with no prompt: the session resumes at its box and nothing
+        # is sent (no header, no footer: it is not a new task).
+        header = ""
+        body = "[Claude session %s resumed as a subagent of @%s · agent-spawn %s; no new prompt]\n" % (
+            resume, handle, sid)
     write_file(reg(sid, "task.md"), body)
     auto = launch_line(row, reg(sid, "task.md"), a.model or "", a.auto, header=header,
-                       on_exit="command %s _exited %s $?" % (sq(SPAWN_BIN), sid))
+                       on_exit="command %s _exited %s $?" % (sq(SPAWN_BIN), sid), resume=resume,
+                       prompt=has_prompt)
     t0 = now()
     psess_rec = session_record(ppane, "", ("claude", "codex", "opencode", "grok", "copilot", "agy"))
     meta = {
@@ -1507,12 +1852,17 @@ def cmd_spawn(a, mode="async"):
                    "claude_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or ppty_sid or "",
                    "cua_agent_id": os.environ.get("CUA_AGENT_ID", "")},
         "child": {"pane": "", "window": "", "kind": row["kind"], "harness": a.harness, "letter": "",
-                  "session_id": "", "transcript": "", "model": a.model or "", "auto": bool(a.auto)},
+                  "session_id": resume, "transcript": rpath, "model": a.model or "", "auto": bool(a.auto)},
         "turns": [{"n": 1, "sent_at": t0, "turn_start": None, "turn_id": None, "turn_end": None,
                    "status": "pending", "parent_session_id": (psess_rec or {}).get("session_id", "")}],
     }
+    if resume:
+        meta["resume"] = resume
+        if not has_prompt:
+            meta["turns"][0]["idle_ok"] = True
     write_file(reg(sid, "meta.json"), json.dumps(meta, indent=1, ensure_ascii=False) + "\n")
-    log_event(sid, "spawn %s by %s (%s) in %s" % (a.harness, pwin, ppane, d))
+    log_event(sid, "spawn %s by %s (%s) in %s%s" % (a.harness, pwin, ppane, d,
+                                                   " resuming session %s" % resume if resume else ""))
     # -d: no client's view moves. With -d the rest of new-window's own
     # command list targets the CURRENT window, not the new one, so the birth
     # is a second call with an explicit -t (all of it in that one call).
@@ -1531,7 +1881,10 @@ def cmd_spawn(a, mode="async"):
              ("@agent_summary", one_line(proj, 20) + "/New Session"), ("@agent_kind", row["kind"])]
     if row["harness"] != "-":
         birth.append(("@agent_harness", row["harness"]))
-    birth += [("@agent_parent", pwin), ("@agent_parent_pane", ppane), ("@agent_kid_since", str(t1)),
+    # A resumed session with no prompt starts no turn: its stamp is old
+    # enough that it never counts as starting (KIDS_START_GRACE).
+    ks = t1 - KIDS_START_GRACE - 1 if resume and not has_prompt else t1
+    birth += [("@agent_parent", pwin), ("@agent_parent_pane", ppane), ("@agent_kid_since", str(ks)),
               ("@agent_spawn_id", sid), ("@agent_spawn_task", task or a.harness), ("@agent_spawn_mode", mode)]
     argv = []
     for k, v in birth:
@@ -1553,6 +1906,7 @@ def cmd_spawn(a, mode="async"):
     # allocator keys off, exists before anyone draws the tab.
     kids_reconcile(tm)
     log_event(sid, "born %s %s" % (pane, win))
+    release_resume()                # its window and record now say it runs
     return {"id": sid, "pane": pane, "window": win, "letter": "-", "harness": a.harness, "dir": d}
 
 
@@ -1657,7 +2011,7 @@ def cmd_result(a):
     # status decides the exit (0 for a stored done turn), not the tab's.
     tr = next((x for x in r["turns"] if x.get("n") == r["reply_turn"]), {})
     stored = r["reply_source"] != "none" and r["reply"] is not None
-    if stored and tr.get("status") in ("done", "failed") and (a.turn or r["status"] in ("gone", "cancelled")):
+    if stored and tr.get("status") in ("done", "failed") and (a.turn or r["status"] in ("gone", "cancelled", "detached")):
         r["turn_status"] = tr["status"]
     if a.json:
         print(json.dumps(r, ensure_ascii=False))
@@ -1685,7 +2039,7 @@ def list_rows(a):
             continue
         same = srv and (m.get("server") or {}).get("start_time") == srv["start_time"] \
             and (m.get("server") or {}).get("socket") == srv["socket"]
-        if not a.all and (not same or (m.get("parent") or {}).get("window") != caller[1]):
+        if not a.all and (not same or (m.get("parent") or {}).get("window") != caller[1] or m.get("detached_at")):
             continue
         if not same and not a.all:
             continue
@@ -1707,7 +2061,7 @@ def list_rows(a):
                     "status": st, "state": state, "detail": detail,
                     "result": (row or {}).get("result") or None, "task": m.get("task"),
                     "parent": (m.get("parent") or {}).get("window"), "created": m.get("created"),
-                    "live": row is not None})
+                    "live": row is not None, "detached": bool(m.get("detached_at"))})
     return out
 
 
@@ -1720,7 +2074,8 @@ def cmd_list(a):
         print("(none)")
     for r in rows:
         print("%s  %-8s %-5s %-11s %-6s %s" % (r["id"], r["harness"], r["pane"] or "-", r["status"],
-                                             r["result"] or "-", r["task"] or ""))
+                                             "detach" if r.get("detached") else r["result"] or "-",
+                                             r["task"] or ""))
     return 0
 
 
@@ -1753,6 +2108,13 @@ def owner_ok(m, c):
     raise Fail(EXIT_REFUSED, "%s is not your child (its parent is %s, you are %s)" % (m["id"], p.get("window"), c[1]))
 
 
+def not_detached(m):
+    """send/cancel/close: a detached child's tab is a standalone agent now."""
+    if m.get("detached_at"):
+        raise Fail(EXIT_GONE, "%s is detached (%s): its tab is a standalone agent now" % (
+            m["id"], m.get("detached_by") or "?"))
+
+
 def check_owner(m, a):
     """send/cancel/close, and wait/result (which mark read and may close),
     act only on the caller's own children. A caller that is no agent window
@@ -1763,6 +2125,7 @@ def check_owner(m, a):
 def cmd_send(a):
     m = need_meta(a.id)
     check_owner(m, a)
+    not_detached(m)
     words = a.msg[1:] if a.msg[:1] == ["--"] else a.msg
     msg = sys.stdin.read() if words == ["-"] else " ".join(words)
     if not msg.strip():
@@ -1784,6 +2147,10 @@ def cmd_send(a):
         tr.append({"n": n, "sent_at": t0, "turn_start": None, "turn_id": None, "turn_end": None,
                    "status": "pending", "parent_session_id": (psr or {}).get("session_id", "")})
     update_meta(a.id, fn)
+    if (m.get("notice") or {}).get("at"):
+        # From here on every turn is real work: the note's turn (started or
+        # not) is skipped no more, and a turn that takes this message is a task.
+        update_meta(a.id, lambda x: x.setdefault("notice", {}).update(void=True))
     tm.run("set-option", "-uw", "-t", row["win"], "@agent_spawn_result")
     text = mcp_call("message_agent", {"pane": row["pane"], "message": msg},
                     pane_hint=(m.get("parent") or {}).get("pane"))
@@ -1813,6 +2180,7 @@ def close_child(m, tm, row, by="parent"):
 def cmd_cancel(a):
     m = need_meta(a.id)
     check_owner(m, a)
+    not_detached(m)
     tm, rows = live_tm(m)
     row = child_row(m, rows)
     if row is None:
@@ -1855,6 +2223,7 @@ def cmd_cancel(a):
 def cmd_close(a):
     m = need_meta(a.id)
     check_owner(m, a)
+    not_detached(m)
     tm, rows = live_tm(m)
     row = child_row(m, rows)
     if row is None:
@@ -1865,6 +2234,401 @@ def cmd_close(a):
     else:
         print("%s %s" % (a.id, "closed (⌘Z brings it back)" if ok else "close failed"))
     return 0 if ok else EXIT_ERR
+
+
+ADOPT_FIELDS = ("pane_id", "window_id", "session_id", "session_name", "window_index", "@space_hidden", "@space_home",
+                "@agent_state", "@agent_kind", "@agent_harness", "@agent_key", "@agent_parent", "@agent_child",
+                "@agent_spawn_id", "@agent_kid_orphan", "@agent_pinned", "@agent_kept", "@pane_alias",
+                "pane_current_path", "@agent_turn_start", "pane_tty", "@agent_rollout", "@agent_record",
+                "@agent_spawn_task", "window_name", "@agent_summary")
+
+
+# THE ADOPTION NOTE. An adopted tab was never briefed as a subagent, so adopt
+# (unless --quiet) sends it ONE note through tmux-mcp message_agent (the
+# delivery `send` uses, attributed to the parent). It is not a task: the turn
+# the note causes is no recorded turn (refresh skips it, observe reports the
+# record's own turn through it, _deliver wakes nobody for it and marks its ✓
+# read), and turn 1's reply is frozen first so the note's answer never
+# stands in for it. A tab adopted mid-turn gets the note once that turn is
+# over (_deliver sends it), so the note never lands inside, or right after,
+# the work its parent waits on. The turn counted as the note's is the first
+# one starting within NOTICE_WINDOW s of it; any `send` voids the skip (a turn
+# that takes the parent's message is real work, even the note's own).
+NOTICE_WINDOW = 120
+
+
+def adopt_note(handle, ppane, sid):
+    return ("[agent-spawn] You are now a subagent of @%s (pane %s), as agent-spawn %s. From now on your final "
+            "reply to each task is your report to it: make it complete. Don't ask Mack anything directly and don't "
+            "run agent-needs-you (your permission prompts still reach him through your parent); don't commit or "
+            "push unless your parent says to. No reply is needed to this note." % (handle, ppane, sid))
+
+
+def detach_note(m):
+    p = m.get("parent") or {}
+    return ("[agent-spawn] You are a standalone tab again: no longer a subagent of @%s (agent-spawn %s ended). "
+            "Talk to Mack as usual from here on. No reply is needed to this note."
+            % (p.get("handle") or p.get("window") or "?", m["id"]))
+
+
+def note_turn(meta, row):
+    """True when ROW's current agent-status turn is the adoption note's (see
+    THE ADOPTION NOTE) and nothing was sent since the note."""
+    nt = meta.get("notice") or {}
+    if row is None or not nt.get("turn_start") or nt.get("void"):
+        return False
+    tr = (row.get("rec") or {}).get("turn") or {}
+    last = (meta.get("turns") or [{}])[-1]
+    return (tr.get("start") or 0) == nt["turn_start"] and (last.get("sent_at") or 0) <= (nt.get("at") or 0)
+
+
+def send_note(m, tm, row):
+    """Send the pending adoption note (once): freeze turn 1's reply, then
+    message_agent. Records notice.at (or why it was not sent)."""
+    nt = m.get("notice") or {}
+    if not nt.get("pending") or row is None:
+        return
+    n = (m.get("turns") or [{"n": 1}])[-1]["n"]
+    if not os.path.exists(reg(m["id"], "reply-%d.md" % n)):
+        try:
+            reply, src, _ = reply_for(m, n, "done", row, tm)
+            write_file(reg(m["id"], "reply-%d.md" % n), reply or "")
+            update_meta(m["id"], lambda x: [t.update(reply_source=t.get("reply_source") or src)
+                                            for t in x.get("turns") or [] if t.get("n") == n])
+        except Fail as e:
+            log_event(m["id"], "note: could not freeze turn %d's reply (%s)" % (n, e.msg))
+    t = now()
+    try:
+        mcp_call("message_agent", {"pane": row["pane"], "message": nt.get("text") or ""},
+                 pane_hint=(m.get("parent") or {}).get("pane"))
+        update_meta(m["id"], lambda x: x.update(notice={"at": t, "turn_start": None, "turn_id": None}))
+        log_event(m["id"], "adoption note sent")
+    except Fail as e:
+        update_meta(m["id"], lambda x: x.update(notice={"failed": e.msg}))
+        log_event(m["id"], "adoption note not sent: " + e.msg)
+
+
+def adopt_gap(tm, sid, twin, ts, tid, kind, csid, cpath):
+    """The turn adopt saw running ended before adopt's options were written:
+    its Stop read no @agent_spawn_id, so it wrote no reply.md and woke
+    nobody. Do what it would have (the reply from the transcript: the Stop's
+    payload is gone), then _deliver once. True when it did."""
+    rec = status_of(tm, twin) or {}
+    tr = rec.get("turn") or {}
+    if tr.get("open") or not tr.get("end"):
+        return False
+    if (tr.get("start") or 0) != ts and not (tid and tr.get("id") == tid):
+        return False                    # a newer turn: refresh() records it, its own Stop wakes
+    o = pane_fields(tm, twin, ("@agent_spawn_result", "@agent_reply_at"))
+    if o is None or o["@agent_spawn_result"] or digits(o["@agent_reply_at"]) >= ts:
+        return False                    # its Stop saw the id after all
+    text = read_transcript("claude" if kind == "abby" else kind, csid, cpath)
+    argv = ["set-option", "-w", "-t", twin, "@agent_spawn_result", "ready"]
+    if text:
+        write_file(reg(sid, "reply.md"), text)
+        argv += [";", "set-option", "-w", "-t", twin, "@agent_reply_at", str(now())]
+    tm.run(*argv)
+    log_event(sid, "its turn ended while it was being adopted: reply %s, waking the parent"
+              % ("from the transcript" if text else "not found"))
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_deliver", sid],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as e:
+        log_event(sid, "could not wake the parent (%s)" % e)
+    return True
+
+
+def move_beside(tm, sid, t, twin, tsid, after, wins):
+    """Move the adopted window TWIN to right after AFTER in session TSID.
+    `move-window -d` alone moves no client to it, but a session whose
+    CURRENT window it was picks another one, so a client looking at the tab
+    would be bounced off it (and nav.sh would record that bounce as a
+    visit). So, in the SAME tmux command list as the move: the tab is
+    selected again in its new session, and each client that was looking at
+    it from another session is switched there (select first, then switch:
+    nav.sh's order). nav.sh's hooks read where a client is once the list has
+    run, and a window seen through another session is no step, so no visit
+    is recorded. Every other session's current window is untouched; a
+    session that showed the tab with no client on it keeps tmux's pick.
+    Returns the `moved` text ("" when it already sits there)."""
+    order = [w["win"] for w in sorted((w for w in wins if w["sid"] == tsid), key=lambda w: int(w["index"] or 0))]
+    if t["session_id"] == tsid and twin in order and order.index(twin) > 0 \
+            and order[order.index(twin) - 1] == after:
+        return ""
+    looking = []
+    for line in (tm.out("list-clients", "-F", "#{client_name}\t#{session_id}\t#{window_id}") or "").splitlines():
+        f = line.split("\t")
+        if len(f) == 3 and f[2] == twin:
+            looking.append((f[0], f[1]))
+    argv = ["move-window", "-d", "-a", "-s", twin, "-t", "%s:%s" % (tsid, after)]
+    if looking:
+        argv += [";", "select-window", "-t", twin]
+        for name, csid in looking:
+            if csid != tsid:
+                argv += [";", "switch-client", "-c", name, "-t", tsid]
+    r = tm.run(*argv)
+    if r.returncode != 0:
+        log_event(sid, "move failed: " + (r.stderr or "").strip())
+        return "not moved (%s)" % one_line(r.stderr, 80)
+    if looking:
+        log_event(sid, "kept on the tab: client%s %s" % ("s" if len(looking) > 1 else "",
+                                                         ", ".join(n for n, _ in looking)))
+    return "moved from %s:%s" % (t["session_name"], t["window_index"]) if t["session_id"] != tsid \
+        else "moved beside its siblings"
+
+
+def cmd_adopt(a):
+    """Make an existing agent tab a child of the caller (or --parent): the
+    same registry record and window options a spawned child has, placed
+    beside the parent's other children. Refusals: exit 13."""
+    tm, pwin, ppane = resolve_caller(a.parent)
+    srv = server_of(tm)
+    if not srv:
+        raise Fail(EXIT_ERR, "no tmux server")
+    tm = Tmux(srv["socket"])
+    target = (a.pane or "").strip()
+    rows = tm.out("list-panes", "-a", "-F", "#{pane_id}")
+    t = pane_fields(tm, target, ADOPT_FIELDS) if target else None
+    if not t or rows is None or t["pane_id"] not in rows.split() \
+            or (target.startswith("%") and t["pane_id"] != target):
+        raise Fail(EXIT_REFUSED, "no such pane: %s" % target)
+    p = pane_fields(tm, ppane, ("window_id", "session_id", "@space_home", "@agent_state", "@agent_kind",
+                                "@agent_harness", "@agent_key", "@pane_alias"))
+    if not p:
+        raise Fail(EXIT_ERR, "can't read the parent pane %s" % ppane)
+    tpane, twin = t["pane_id"], t["window_id"]
+    wins = window_rows(tm)
+    tvis = [w for w in wins if w["win"] == twin and not hidden(w["hidden"])]
+    pvis = [w for w in wins if w["win"] == pwin and not hidden(w["hidden"])]
+    who = "%s (%s)" % (tpane, twin)
+    # The tab itself.
+    if twin == pwin:
+        raise Fail(EXIT_REFUSED, "%s is you: an agent can't adopt itself" % who)
+    if not t["@agent_state"]:
+        raise Fail(EXIT_REFUSED, "%s is a shell (no @agent_state), not an agent" % who)
+    if t["@space_home"] or any(w["home"] for w in wins if w["win"] == twin):
+        raise Fail(EXIT_REFUSED, "%s is a space's home tab: a home is never a child" % who)
+    if not tvis:
+        raise Fail(EXIT_REFUSED, "%s is %s: unpark it into a space first" % (
+            who, "parked" if any(w["sname"] == "stash" for w in wins if w["win"] == twin) else "in a hidden session"))
+    if t["@agent_pinned"]:
+        raise Fail(EXIT_REFUSED, "%s is pinned: a child can't be pinned, and adopt never unpins "
+                   "(prefix t unpins it, then adopt again)" % who)
+    if t["@agent_kept"]:
+        raise Fail(EXIT_REFUSED, "%s is kept: a child can't be kept, and adopt never unkeeps "
+                   "(prefix T lets it go, then adopt again)" % who)
+    harness = t["@agent_harness"] if t["@agent_harness"] in HARNESSES else t["@agent_kind"]
+    if harness not in HARNESSES:
+        raise Fail(EXIT_REFUSED, "%s runs %s, which has no hooks agent-spawn can follow; children can be: %s"
+                   % (who, harness or "an unknown harness", ", ".join(HARNESSES)))
+    # The parent.
+    if not p["@agent_state"]:
+        raise Fail(EXIT_REFUSED, "the parent %s is not an agent window (no @agent_state)" % ppane)
+    if p["@space_home"] or not pvis:
+        raise Fail(EXIT_REFUSED, "the parent is %s; a child would not show there" % (
+            "a space's home tab" if p["@space_home"] else "in a hidden session"))
+    if t["session_id"] != p["session_id"] and sum(1 for w in wins if w["sid"] == t["session_id"]) < 2:
+        # Moving a session's last window ends the session (and with
+        # detach-on-destroy, detaches its clients). A space always keeps its home.
+        raise Fail(EXIT_REFUSED, "%s is the only tab of session %s: moving it beside its new parent would close "
+                   "that session" % (who, t["session_name"]))
+    # Family: already someone's, cycles, depth and fan-out.
+    orphan = bool(t["@agent_kid_orphan"])
+    cur_parent = t["@agent_child"] or ("" if orphan else t["@agent_parent"])
+    old_sid = t["@agent_spawn_id"] if valid_id(t["@agent_spawn_id"]) and not orphan else ""
+    if cur_parent == pwin:
+        raise Fail(EXIT_REFUSED, "%s is already your child%s" % (who, " (%s)" % old_sid if old_sid else ""))
+    if (cur_parent or old_sid) and not a.force:
+        raise Fail(EXIT_REFUSED, "%s is already %s's child%s (--force re-parents it)" % (
+            who, cur_parent or "another agent", " (%s)" % old_sid if old_sid else ""))
+    parent_of = parent_links(wins)
+    parent_of[twin] = ""                     # as it will be: cut from any old parent
+    chain = ancestors(parent_of, pwin)
+    if twin in chain:
+        raise Fail(EXIT_REFUSED, "%s is your own ancestor: adopting it would make a cycle" % who)
+    sub = descendants(parent_of, twin)
+    depth = len(chain) + 1 + (max(sub.values()) if sub else 0)
+    if depth > MAX_DEPTH and not a.force:
+        raise Fail(EXIT_REFUSED, "adopting %s%s would make a family %d deep (limit %d; --force to go past)" % (
+            who, " and its %d children" % len(sub) if sub else "", depth, MAX_DEPTH))
+    root = chain[-1] if chain else pwin
+    kids = sum(1 for w in parent_of if w != root and parent_of.get(w) and w != twin and w not in sub
+               and root_in(parent_of, w) == root)
+    if kids + 1 + len(sub) > MAX_KIDS and not a.force:
+        raise Fail(EXIT_REFUSED, "%s already has %d live children; adopting %s%s makes %d (limit %d; --force "
+                   "to go past)" % (root, kids, who, " with its %d" % len(sub) if sub else "",
+                                    kids + 1 + len(sub), MAX_KIDS))
+    # The record (before the window says so: the indicator writes reply.md
+    # only into a registry dir that exists).
+    rec = status_of(tm, twin) or {}
+    tr = rec.get("turn") or {}
+    ts, tid, topen, tend = tr.get("start") or 0, tr.get("id") or None, bool(tr.get("open")), tr.get("end") or None
+    t0 = now()
+    sid = new_id()
+    while os.path.exists(reg(sid)):
+        sid = new_id()
+    os.makedirs(reg(sid), mode=0o700)
+    handle = p["@pane_alias"] or p["@agent_key"] or pwin.lstrip("@")
+    title = (t["@agent_summary"].split("/", 1)[-1] if t["@agent_summary"] else "") or t["window_name"]
+    task = one_line(a.task or t["@agent_spawn_task"] or title or harness, 80)
+    psess_rec = session_record(ppane, "", SESSION_KINDS)
+    csid, cpath = find_session(t["@agent_kind"] or harness, tpane,
+                               {"tty": t["pane_tty"], "rollout": t["@agent_rollout"], "record": t["@agent_record"]})
+    # Turn 1 is the tab's own latest turn: running now (a wait waits for it,
+    # its end wakes the parent), or the finished one (already collected:
+    # nothing new), or none yet (idle_ok: done, nothing asked of it).
+    turn = {"n": 1, "sent_at": ts or t0, "turn_start": ts or None, "turn_id": tid, "turn_end": None,
+            "status": "running" if topen else "pending", "implicit": True, "adopted": True,
+            "parent_session_id": (psess_rec or {}).get("session_id", "")}
+    if not ts:
+        turn.update(idle_ok=True, status="done", collected=t0)
+    elif not topen:
+        turn.update(status="done", turn_end=tend, collected=t0)
+    meta = {
+        "id": sid, "created": t0, "mode": "async", "notify": bool(a.notify), "close_on_done": False,
+        "cwd": t["pane_current_path"], "task": task, "server": srv,
+        "adopted": {"at": t0, "session": t["session_name"], "index": t["window_index"], "letter": t["@agent_key"],
+                    "parent": cur_parent, "spawn_id": old_sid},
+        "parent": {"window": pwin, "pane": ppane, "kind": p["@agent_kind"],
+                   "harness": p["@agent_harness"] or p["@agent_kind"], "handle": handle, "key": p["@agent_key"],
+                   "session_id": (psess_rec or {}).get("session_id", ""),
+                   "claude_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or "",
+                   "cua_agent_id": os.environ.get("CUA_AGENT_ID", "")},
+        "child": {"pane": tpane, "window": twin, "kind": t["@agent_kind"] or harness, "harness": harness,
+                  "letter": "", "session_id": csid, "transcript": cpath, "model": "", "auto": False},
+        "turns": [turn],
+    }
+    if not a.quiet:
+        meta["notice"] = {"pending": True, "text": adopt_note(handle, ppane, sid)}
+    write_file(reg(sid, "task.md"), "[%s adopted by @%s · agent-spawn %s; no brief was sent]\n" % (who, handle, sid))
+    write_file(reg(sid, "meta.json"), json.dumps(meta, indent=1, ensure_ascii=False) + "\n")
+    log_event(sid, "adopt %s %s by %s (%s)%s" % (harness, who, pwin, ppane,
+                                                 ", re-parented from %s %s" % (cur_parent, old_sid) if cur_parent or old_sid else ""))
+    if old_sid:
+        def gone(m):
+            m["detached_at"] = t0
+            m["detached_by"] = "re-parented to %s (%s)" % (pwin, sid)
+            for x in m.get("turns") or []:
+                x["notified"] = sorted(set(x.get("notified") or []) | {"done", "failed", "needs-input", "cancelled"})
+        update_meta(old_sid, gone)
+        log_event(old_sid, "re-parented: adopted by %s as %s" % (pwin, sid))
+    # Beside the parent's other children, in its space (moved there from
+    # another space). See move_beside: a client looking at the tab keeps
+    # looking at it; nobody else's view moves.
+    tsid, after = place_after(wins, pwin, p["session_id"], pvis, skip=twin)
+    moved = move_beside(tm, sid, t, twin, tsid, after, wins)
+    # The window: what a spawned child carries. Its letter goes (a child holds
+    # none: the allocator would only free it later, while ⌥W and tmux-mcp
+    # still reached the child by it), any orphan label, and a stale result.
+    opts = [("@agent_parent", pwin), ("@agent_parent_pane", ppane), ("@agent_spawn_id", sid),
+            ("@agent_spawn_task", task or harness), ("@agent_spawn_mode", "async")]
+    if not ts:
+        opts.append(("@agent_kid_since", str(t0 - KIDS_START_GRACE - 1)))
+    if not topen:
+        opts.append(("@agent_spawn_result", "read"))
+    argv = []
+    for k, v in opts:
+        argv += (([";"] if argv else []) + ["set-option", "-w", "-t", twin, k, v])
+    unset = ["@agent_key", "@agent_kid_orphan", "@agent_kid_orphan_at", "@agent_reply_at"]
+    if topen:
+        unset.append("@agent_spawn_result")
+    for k in unset:
+        argv += [";", "set-option", "-uw", "-t", twin, k]
+    r = tm.run(*argv)
+    if r.returncode != 0:
+        log_event(sid, "adopt failed: " + r.stderr)
+        update_meta(sid, lambda m: m.update(detached_at=now(), detached_by="adopt failed"))
+        raise Fail(EXIT_ERR, "could not mark %s as a child (%s)" % (who, r.stderr.strip()))
+    kids_reconcile(tm)
+    log_event(sid, "adopted %s %s%s" % (tpane, twin, "; " + moved if moved else ""))
+    # Its turn may have ended between the status read and the options: then
+    # its Stop saw no spawn id (adopt_gap does what it would have).
+    gap = adopt_gap(tm, sid, twin, ts, tid, t["@agent_kind"] or harness, csid, cpath) if topen else False
+    note = "quiet"
+    if not a.quiet:
+        note = "after its current turn"
+        if not topen:
+            prow = (pane_rows(tm) or {}).get(tpane)
+            if prow is not None:
+                prow["rec"] = status_of(tm, twin)
+            send_note(load_meta(sid) or meta, tm, prow)
+            n2 = (load_meta(sid) or {}).get("notice") or {}
+            note = "sent" if n2.get("at") else "not sent (%s)" % (n2.get("failed") or "tab gone")
+        elif gap:
+            note = "after its turn (it just ended)"
+    return {"id": sid, "pane": tpane, "window": twin, "letter": "-", "harness": harness,
+            "dir": t["pane_current_path"], "task": task, "was_letter": t["@agent_key"] or None,
+            "moved": moved or None, "reparented_from": old_sid or cur_parent or None, "note": note}
+
+
+def cmd_detach(a):
+    """The reverse of adopt (and of spawn): the child's tab becomes a
+    standalone agent. Its parent, the child itself, or Mack's shell may."""
+    target = (a.target or "").strip()
+    if valid_id(target):
+        m = need_meta(target)
+    else:
+        c = resolve_caller(a.parent, required=False)
+        tm0 = c[0] if c else Tmux()
+        f = pane_fields(tm0, target, ("pane_id", "window_id", "@agent_spawn_id")) if target else None
+        if not f or not f["pane_id"]:
+            raise Fail(EXIT_REFUSED, "no such pane or spawn id: %s" % target)
+        if not valid_id(f["@agent_spawn_id"]):
+            raise Fail(EXIT_REFUSED, "%s (%s) is no agent-spawn child" % (f["pane_id"], f["window_id"]))
+        m = need_meta(f["@agent_spawn_id"])
+    if m.get("detached_at"):
+        raise Fail(EXIT_REFUSED, "%s is already detached (%s)" % (m["id"], m.get("detached_by") or "?"))
+    tm, rows = live_tm(m)
+    row = child_row(m, rows)
+    if row is None:
+        raise Fail(EXIT_GONE, "%s's tab is gone" % m["id"])
+    caller = caller_of(a)
+    by = "user"
+    if caller is not None and caller[1] == row["win"]:
+        by = "child"
+    elif caller is not None:
+        owner_ok(m, caller)
+        by = "parent"
+    # The record keeps what it knew: the latest turn's status, and its reply
+    # frozen if that turn is over (the transcript runs on past this point).
+    try:
+        attach_records(tm, rows)
+        if rows.get(row["pane"]) is not None:
+            collect(m, rows, tm, mark_read=False)
+    except Fail as e:               # no verdict: detach anyway, the record keeps what it had
+        log_event(m["id"], "detach: %s" % e.msg)
+    t = now()
+
+    def fn(x):
+        x["detached_at"] = t
+        x["detached_by"] = by
+        for tr in x.get("turns") or []:
+            tr["notified"] = sorted(set(tr.get("notified") or []) | {"done", "failed", "needs-input", "cancelled"})
+    update_meta(m["id"], fn)
+    argv = []
+    for k in CHILD_OPTS:
+        argv += (([";"] if argv else []) + ["set-option", "-uw", "-t", row["win"], k])
+    r = tm.run(*argv)
+    if r.returncode != 0:
+        log_event(m["id"], "detach failed: " + r.stderr)
+        update_meta(m["id"], lambda x: [x.pop("detached_at", None), x.pop("detached_by", None)])
+        raise Fail(EXIT_ERR, "could not clear %s's child options (%s)" % (row["win"], r.stderr.strip()))
+    # The parent's counts at once; the tab's own children stay its children
+    # (their links name its window), now a root of their own.
+    kids_reconcile(tm)
+    log_event(m["id"], "detached by %s: %s %s is a standalone agent" % (by, row["pane"], row["win"]))
+    note = "quiet" if a.quiet else "not needed (it detached itself)" if by == "child" else ""
+    if not note:
+        try:
+            mcp_call("message_agent", {"pane": row["pane"], "message": detach_note(m)},
+                     pane_hint=(m.get("parent") or {}).get("pane") if by == "parent" else None)
+            note = "sent"
+        except Fail as e:
+            note = "not sent (%s)" % one_line(e.msg, 80)
+        log_event(m["id"], "detach note " + note)
+    return {"id": m["id"], "status": "detached", "pane": row["pane"], "window": row["win"], "by": by,
+            "parent": (m.get("parent") or {}).get("window"), "note": note}
 
 
 def cmd_report(a):
@@ -1927,11 +2691,33 @@ def child_label(m):
 
 def cmd_deliver(a):
     m = need_meta(a.id)
-    if m.get("mode") != "async" or not m.get("notify"):
+    nt = m.get("notice") or {}
+    if m.get("detached_at"):
+        return 0
+    if (m.get("mode") != "async" or not m.get("notify")) and not (nt.get("pending") or nt.get("at")):
         return 0
     tm, rows = live_tm(m)
     row = child_row(m, rows)
     m, st, state, detail = look(m, row, tm)
+    if note_turn(m, row):
+        # The adoption note's own turn ended: nobody is woken, no ✓.
+        tm.run("set-option", "-w", "-t", row["win"], "@agent_spawn_result", "read")
+        return 0
+    if (m.get("notice") or {}).get("pending") and st in ("done", "failed", "cancelled") and row is not None:
+        # Adopted mid-turn: that turn is over, so now the note (after the
+        # wake below is queued; the note's own turn then wakes nobody).
+        try:
+            return deliver_wake(a, m, tm, row, st, detail)
+        finally:
+            send_note(load_meta(m["id"]) or m, tm, row)
+    if m.get("mode") != "async" or not m.get("notify"):
+        return 0
+    return deliver_wake(a, m, tm, row, st, detail)
+
+
+def deliver_wake(a, m, tm, row, st, detail):
+    if m.get("mode") != "async" or not m.get("notify"):
+        return 0
     if row is not None and row.get("result") == "read":
         return 0
     # Paused is final for wait, but a wake now would reach a parent the same
@@ -2124,7 +2910,7 @@ def cmd_notify_closed(a):
     by_parent = m.get("closed_by") == "parent" and now() - (m.get("closed_at") or 0) < 120
     update_meta(a.id, fn)
     log_event(a.id, "tab closed%s" % (" with its parent" if a.parent_closing else ""))
-    if a.parent_closing or by_parent:
+    if a.parent_closing or by_parent or m.get("detached_at"):
         return 0
     tm, rows = live_tm(m)
     row = child_row(m, rows)
@@ -2406,7 +3192,8 @@ def cmd_relink(a):
         if not a.id:
             # Only records the restart cut: not closed, of the server the
             # layout describes (an older record needs --id).
-            if m.get("closed_at") or st == srv["start_time"] or not layout[0] or st != layout[0]:
+            if m.get("closed_at") or m.get("detached_at") or st == srv["start_time"] or not layout[0] \
+                    or st != layout[0]:
                 continue
         cands[i] = m
     olds = {"_src": (layout, sessions), "_expected": set(sessions.values())}
@@ -2460,9 +3247,24 @@ def parser():
         s.add_argument("--space")
         s.add_argument("--parent")
         s.add_argument("--force", action="store_true")
+        s.add_argument("--resume", metavar="CLAUDE_SESSION_ID")
         s.add_argument("--json", action="store_true")
         s.add_argument("prompt", nargs=argparse.REMAINDER)
     spawn_flags(sub.add_parser("spawn"))
+    s = sub.add_parser("adopt")
+    s.add_argument("pane")
+    s.add_argument("--parent")
+    s.add_argument("--task")
+    s.add_argument("--notify", dest="notify", action="store_true", default=True)
+    s.add_argument("--no-notify", dest="notify", action="store_false")
+    s.add_argument("--force", action="store_true")
+    s.add_argument("--quiet", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("detach")
+    s.add_argument("target", metavar="ID|PANE")
+    s.add_argument("--parent")
+    s.add_argument("--quiet", action="store_true")
+    s.add_argument("--json", action="store_true")
     r = sub.add_parser("run")
     r.add_argument("--timeout", type=float, default=540)
     spawn_flags(r)
@@ -2516,6 +3318,8 @@ def parser():
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("_deliver")
     s.add_argument("id")
+    s = sub.add_parser("_session-live")
+    s.add_argument("sid")
     s = sub.add_parser("_exited")
     s.add_argument("id")
     s.add_argument("status", nargs="?", default="")
@@ -2542,11 +3346,26 @@ def main(argv=None):
             else:
                 print("%s %s %s %s" % (info["id"], info["pane"], info["window"], info["letter"]))
             return 0
+        if v == "adopt":
+            info = cmd_adopt(a)
+            if a.json:
+                print(json.dumps(info, ensure_ascii=False))
+            else:
+                print("%s %s %s %s" % (info["id"], info["pane"], info["window"], info["letter"]))
+            return 0
+        if v == "detach":
+            info = cmd_detach(a)
+            if a.json:
+                print(json.dumps(info))
+            else:
+                print("%s detached: %s %s is a standalone agent again (it gets a letter back)" % (
+                    info["id"], info["pane"], info["window"]))
+            return 0
         if v in ("send", "cancel", "close", "result", "_deliver", "_exited", "_notify-closed") and not valid_id(a.id):
             raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
         return {"run": cmd_run, "wait": cmd_wait, "result": cmd_result, "list": cmd_list, "send": cmd_send,
                 "cancel": cmd_cancel, "close": cmd_close, "report": cmd_report, "whoami": cmd_whoami,
-                "relink": cmd_relink, "_deliver": cmd_deliver, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
+                "relink": cmd_relink, "_deliver": cmd_deliver, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
     except Fail as e:
         print("agent-spawn: %s" % e.msg, file=sys.stderr)
         return e.code
