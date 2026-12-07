@@ -1290,14 +1290,15 @@ set-hook -g 'window-unlinked[3]' { if -F '#{@agent_kids_any}' { run-shell -b "ba
 # (@hop_eat): a hop between a PDF window and another shows the final
 # layout in its first frame too, with the sidebar's mode change and the PDF
 # pane's park / unpark both landing as client resizes. Not while the
-# window is zoomed (pdfpane-wez parks the pane then).
+# window is zoomed or its viewer hidden (@pdfpane_hidden, ⌥U below):
+# pdfpane-wez keeps the pane parked then.
 set -g @sidebar_cols_compact 14
 set -g @sidebar_cols_rail 4
 # A window's mode and that mode's strip columns (#{E:} them in the window's
 # context). The truth test is agent-ui's WIDE_FORMAT (src/tmux.rs).
 set -g @hop_mode '#{?#{m/r:^(full|compact|rail)$,#{@sidebar_mode_pin}},#{@sidebar_mode_pin},#{?#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}},compact,full}}'
 set -g @hop_cols '#{?#{==:#{E:@hop_mode},rail},#{@sidebar_cols_rail},#{?#{==:#{E:@hop_mode},compact},#{@sidebar_cols_compact},#{@sidebar_cols_full}}}'
-set -g @hop_eat '#{e|+:#{E:@hop_cols},#{?#{&&:#{&&:#{n:#{@pdfpane_wez}},#{m/r:^[0-9]+$,#{@pdfpane_cols}}},#{!:#{window_zoomed_flag}}},#{e|+:#{@pdfpane_cols},1},0}}'
+set -g @hop_eat '#{e|+:#{E:@hop_cols},#{?#{&&:#{&&:#{n:#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}},#{m/r:^[0-9]+$,#{@pdfpane_cols}}},#{!:#{window_zoomed_flag}}},#{e|+:#{@pdfpane_cols},1},0}}'
 # The hopping client's width ("" = none with a sidebar: nothing runs), one
 # format per hook. Inside #{L:} the session is still the hook's.
 set -g @hop_cw_w '#{L:#{?#{&&:#{==:#{client_session},#{session_name}},#{m:* #{client_tty} *, #{@sidebar_clients} }},#{client_width} ,}}'
@@ -1373,10 +1374,11 @@ set -g @pdfpane_wez_bin '{{ .chezmoi.homeDir }}/code/projects/nvim_dev/pdfpane.n
 # The two hop hooks hand pdfpane-wez the hop itself (`sync --hop`): the
 # clients on the session, the new window, its viewer, width, FIFO and sidebar
 # mode, and the window it came from with its viewer and FIFO, all expanded by
-# tmux as the hook fires, so its first change needs no tmux call or list.
-set -g @pdfpane_hop "'#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{E:@hop_mode}' '#{@sidebar_cols_compact}' '#{@sidebar_cols_rail}' '#{window_zoomed_flag}'"
-set-hook -g 'session-window-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync --hop '#{L:#{?#{==:#{client_session},#{session_name}},#{client_tty} ,}}' #{E:@pdfpane_hop} '#{W:#{?window_last_flag,#{window_id}=#{@pdfpane_wez}=#{@pdfpane_fifo},}}'" } }
-set-hook -g 'client-session-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync --hop '#{hook_client}' #{E:@pdfpane_hop} '#{S:#{?#{==:#{session_name},#{L:#{?#{==:#{client_name},#{hook_client}},#{client_last_session},}}},#{window_id}=#{@pdfpane_wez}=#{@pdfpane_fifo},}}'" } }
+# tmux as the hook fires, so its first change needs no tmux call or list. A
+# hidden viewer (@pdfpane_hidden) is handed over as none: it stays parked.
+set -g @pdfpane_hop "'#{window_id}' '#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{E:@hop_mode}' '#{@sidebar_cols_compact}' '#{@sidebar_cols_rail}' '#{window_zoomed_flag}'"
+set-hook -g 'session-window-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync --hop '#{L:#{?#{==:#{client_session},#{session_name}},#{client_tty} ,}}' #{E:@pdfpane_hop} '#{W:#{?window_last_flag,#{window_id}=#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}=#{@pdfpane_fifo},}}'" } }
+set-hook -g 'client-session-changed[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync --hop '#{hook_client}' #{E:@pdfpane_hop} '#{S:#{?#{==:#{session_name},#{L:#{?#{==:#{client_name},#{hook_client}},#{client_last_session},}}},#{window_id}=#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}=#{@pdfpane_fifo},}}'" } }
 set-hook -g 'client-attached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync '#{hook_client}'" } }
 set-hook -g 'client-detached[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
 set-hook -g 'window-unlinked[70]' { if -F "#{E:@pdfpane_any}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' sync" } }
@@ -1402,8 +1404,8 @@ set-hook -g 'window-layout-changed[70]' {
 
 # The PDF pane's keys, pressed in the Claude pane (pdfpane.nvim's
 # docs/ccpage.md, "The pane"):
-#   ⌥K  ccpage flip: the last `ccpage view`ed PDF <-> Claude's pages
-#   ⌥U  ccpage toggle: hide the pane / bring it back on what it showed
+#   ⌥K  flip: the last `ccpage view`ed PDF <-> Claude's pages
+#   ⌥U  hide the pane / bring it back as it was
 #   ⌥I  into the viewer (the keys, as a click on the page): pdfpane-wez
 #       focus for a native WezTerm viewer (ccpage's or nvim's :PdfPane), a
 #       select-pane for a sixel split (pane option @pdfpane); C-h / Esc in
@@ -1415,13 +1417,36 @@ set-hook -g 'window-layout-changed[70]' {
 # Claude tab (@agent_kind; ccpage toasts "nothing shown yet" there, and
 # hands the key on itself when the pane holds no Claude); ⌥I in a window
 # with a viewer. Anywhere else the chord goes on to the pane (send-keys),
-# so nvim and shells keep their M-k / M-u / M-i. ccpage is ~/.local/bin's
-# (contrib/ccpage-install.sh); missing, the key goes on too.
+# so nvim and shells keep their M-k / M-u / M-i.
+# Fast path, no Python (@ccpage_fast: the window's native viewer is this
+# pane's ccpage one, @pdfpane_owner naming the pane, never nvim's): the
+# viewer process stays up and only moves or turns.
+# - ⌥U flips the window option @pdfpane_hidden here, in the server, then
+#   `pdfpane-wez toggle` parks the viewer (hidden) or splits it back in at
+#   its width, from what tmux expands (the one layout writer, under its
+#   lock; its sync honours the flag on every hop after). The next ccpage
+#   show (an add) clears the flag too.
+# - ⌥K runs bin/ccpage-key with the two PDFs ccpage keeps in the pane option
+#   @ccpage_flip (shell words, so written into the command as they are):
+#   one {"cmd":"open"} line to the viewer's FIFO (it keeps every PDF it
+#   showed, page and images), a toast when there is nothing to flip to, and
+#   shown again if hidden.
+# - ⌥I hands pdfpane-wez the window, its viewer and its zoom and hide flags:
+#   one `wezterm cli activate-pane` when its tabs file says that viewer is
+#   shown there. A hidden viewer (never nvim's) is no viewer: ⌥I goes on to
+#   the pane.
+# Otherwise (a sixel split, a closed pane, nothing shown yet) ccpage itself
+# runs, as before. ccpage is ~/.local/bin's (contrib/ccpage-install.sh);
+# missing, the key goes on too.
 set -g @ccpage_bin '{{ .chezmoi.homeDir }}/.local/bin/ccpage'
+set -g @ccpage_key_bin '{{ .chezmoi.homeDir }}/code/projects/nvim_dev/pdfpane.nvim/bin/ccpage-key'
 set -g @ccpage_here '#{||:#{n:#{@ccpage_session}},#{==:#{@agent_kind},claude}}'
-bind -n M-k if -F "#{E:@ccpage_here}" { run-shell -b "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' flip --key M-k --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-k; fi >/dev/null 2>&1" } { send-keys M-k }
-bind -n M-u if -F "#{E:@ccpage_here}" { run-shell -b "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' toggle --key M-u --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-u; fi >/dev/null 2>&1" } { send-keys M-u }
-bind -n M-i if -F "#{n:#{@pdfpane_wez}}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' focus '#{client_tty}' >/dev/null 2>&1" } { if -F "#{P:#{?#{@pdfpane},1,}}" { run-shell -C "select-pane -t '#{s/ .*//:#{P:#{?#{@pdfpane},#{pane_id} ,}}}'" } { send-keys M-i } }
+set -g @ccpage_fast '#{&&:#{&&:#{n:#{@pdfpane_wez}},#{!:#{@pdfpane_nvim}}},#{m:*owner-event --pane #{pane_id},#{@pdfpane_owner}}}'
+set -g @ccpage_py_k "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' flip --key M-k --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-k; fi >/dev/null 2>&1"
+set -g @ccpage_py_u "if [ -x '#{@ccpage_bin}' ]; then exec '#{@ccpage_bin}' --pane '#{pane_id}' toggle --key M-u --client '#{client_name}'; else exec tmux send-keys -t '#{pane_id}' M-u; fi >/dev/null 2>&1"
+bind -n M-k if -F "#{E:@ccpage_here}" { if -F "#{E:@ccpage_fast}" { run-shell -b "if [ -x '#{@ccpage_key_bin}' ]; then exec '#{@ccpage_key_bin}' flip '#{@ccpage_bin}' '#{pane_id}' '#{client_name}' '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{window_zoomed_flag}' '#{@pdfpane_hidden}' '#{@pdfpane_wez_bin}' #{?#{@ccpage_flip},#{@ccpage_flip},'' 1 '' 1}; fi >/dev/null 2>&1; #{E:@ccpage_py_k}" } { run-shell -b "#{E:@ccpage_py_k}" } } { send-keys M-k }
+bind -n M-u if -F "#{E:@ccpage_here}" { if -F "#{E:@ccpage_fast}" { if -F "#{@pdfpane_hidden}" { set -wu @pdfpane_hidden } { set -w @pdfpane_hidden 1 } ; run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' toggle '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{@pdfpane_cols}' '#{@pdfpane_fifo}' '#{window_zoomed_flag}' '#{@pdfpane_hidden}' >/dev/null 2>&1" } { run-shell -b "#{E:@ccpage_py_u}" } } { send-keys M-u }
+bind -n M-i if -F "#{n:#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},,#{@pdfpane_wez}}}" { run-shell -b "[ ! -x '#{@pdfpane_wez_bin}' ] || exec '#{@pdfpane_wez_bin}' focus '#{client_tty}' '#{window_id}' '#{@pdfpane_wez}' '#{window_zoomed_flag}' '#{?#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}},1,}' >/dev/null 2>&1" } { if -F "#{P:#{?#{@pdfpane},1,}}" { run-shell -C "select-pane -t '#{s/ .*//:#{P:#{?#{@pdfpane},#{pane_id} ,}}}'" } { send-keys M-i } }
 
 # Where Mack IS moved: the agent-ui sidebar (CMD+B) waits on this notice
 # instead of polling, so its "here" row follows a switch in ~10 ms
