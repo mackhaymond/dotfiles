@@ -11,7 +11,9 @@
 #       moves on FIRST, while still on the tab: to the next returned tab
 #       (below), then the tab it just left is closed, so a close that takes a
 #       while never pulls the client back from wherever Mack went meanwhile.
-#       Nothing returned: closed in place, and tmux lands the client. The
+#       Nothing returned: closed in place, and tmux lands the client (in
+#       the INBOX view the client lands first, as a hand close does there:
+#       the tab it came from, else the next row; inbox-nav.sh land). The
 #       state is read again right before the close, so an agent that just
 #       took a message is not killed mid-turn. WINDOW_ID defaults to the
 #       client's current window (the binding passes #{window_id}).
@@ -87,6 +89,12 @@ sibling() {
 }
 CLOSED_TABS_SH="${CLOSED_TABS_SH:-$(sibling closed-tabs)}"
 AGENT_JUMP_SH="${AGENT_JUMP_SH:-$(sibling agent-jump)}"
+# inbox_view / inbox_land (the INBOX view's landing, below).
+INBOX_LIB="$HERE/inbox-view-lib.sh"
+[ -r "$INBOX_LIB" ] || INBOX_LIB="$HOME/.config/tmux/scripts/inbox-view-lib.sh"
+# shellcheck source=inbox-view-lib.sh
+. "$INBOX_LIB" 2>/dev/null || { inbox_view() { return 1; }; inbox_land() { return 2; }; inbox_unland() { return 0; }; }
+INBOX_VIEW_TMUX="$TMUX_BIN"
 
 mode="${1:-}"
 [ $# -gt 0 ] && shift
@@ -225,7 +233,6 @@ do_settle() {
     # Nothing returned: close in place and tmux lands the client.
     local moved=0
     go_next "$wid" && moved=1
-
     # The last look: an idle agent that just took a message (or a workflow,
     # a pause, a busy subagent) is not killed mid-turn.
     if [ "$(t display-message -p -t "$wid" '#{window_id}' 2>/dev/null)" != "$wid" ]; then
@@ -237,7 +244,20 @@ do_settle() {
         exit 0
     fi
 
+    # Nothing returned, in the INBOX view: a client on the tab (or on a
+    # subagent closing with it) lands as a hand close does (inbox_land: the
+    # tab it came from, else the next row of the inbox), not where tmux would
+    # put it; AFTER the last look, so nobody is moved off a tab that stays.
+    # A close that fails after all puts it back (inbox_unland). The by-space
+    # view: as before.
+    local landed=""
+    if [ "$moved" = 0 ] && inbox_view; then
+        # shellcheck disable=SC2046  # window ids: no spaces, no globs
+        landed=$(inbox_land ${client:+--client "$client"} "$wid" $(bash "$CLOSED_TABS_SH" family "$wid" 2>/dev/null </dev/null | awk -F '\t' '$1 ~ /^@[0-9]+$/ { print $1 }'))
+    fi
+
     bash "$CLOSED_TABS_SH" close-family "$pane" </dev/null >/dev/null 2>&1
+    inbox_unland "$landed"
     if [ -n "$(t display-message -p -t "$wid" '#{window_id}' 2>/dev/null)" ]; then
         if [ "$moved" = 1 ]; then say error "settle: couldn't close $label · it is still open"
         else say error "settle: couldn't close $label"

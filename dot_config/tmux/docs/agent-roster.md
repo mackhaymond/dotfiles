@@ -2153,6 +2153,13 @@ sets the option the same way. Either posts the focus notice, so every
 sidebar redraws at once. A click on the INBOX header's `⌥V by space`
 hint, or on the classic title in the inbox, flips it too.
 
+The keys follow the view: in the inbox ⌥L / ⌥H walk its rows and a close,
+park, snooze or settle lands the client where it came from (else the next
+row), never asking to close a space (docs/nav.md "Keys in the inbox view").
+Scripts read the rows with `agent-ui order --client <tty> [--json]`
+(`sidebar/order.rs`: `bands::listed` over the renderers' own view prep,
+`layout::prepared`), never a second copy of the order.
+
 `bands::bands(…, View::Inbox, …)` decides who goes where and in what
 order. Top to bottom:
 

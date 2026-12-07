@@ -5372,16 +5372,8 @@ pub const STEPS: [Step; 4] = [
 /// spaces, the last row; then the live toasts as cards over its top. Always
 /// exactly `height` rows of exactly `width` cells.
 pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
-    // The inbox is every space whatever the scope: laid out unscoped (the
-    // kids fold under their roots as in all scope, the title is the
-    // agents').
-    let unscoped;
-    let view = if view.view == View::Inbox && view.scope.session.is_some() {
-        unscoped = ViewModel { scope: crate::view::Scope { session: None, ..view.scope.clone() }, ..view.clone() };
-        &unscoped
-    } else {
-        view
-    };
+    let unscoped = unscoped(view);
+    let view: &ViewModel = &unscoped;
     // Compact and rail have their own renderer (the one hook into this file).
     if opts.mode != Mode::Full {
         return compact::layout(view, width, height, opts);
@@ -5416,31 +5408,12 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
     // The KIDS (external subagents: children of any harness) fold under their parents' cards
     // first ([`ViewModel::kids_split`]: a child is never pinned), and, like
     // the pins, not while the selection wants every tab in its place.
-    let kids;
-    let selecting = opts.bar.selecting.is_some();
-    let view = if !selecting && view.has_kids() {
-        kids = view.kids_split();
-        &kids
-    } else {
-        view
-    };
-    let split;
-    let view = if view.pinned.is_empty() && !selecting && view.agents().any(|a| a.is_top()) {
-        split = view.pins_split();
-        &split
-    } else {
-        view
-    };
     // Then the DESK TABS move out of main into DESK ([`desk`]), as the pins
     // do, and not while the selection reads in tab order. (No desk tab:
-    // nothing moves, the frame is exactly what it was.)
-    let desked;
-    let view = if view.desk.is_empty() && !selecting && view.has_desk() {
-        desked = view.desk_split();
-        &desked
-    } else {
-        view
-    };
+    // nothing moves, the frame is exactly what it was.) All three:
+    // [`prepared`], which `agent-ui order` lays its rows out from too.
+    let prep = prepared(view, opts.bar.selecting.is_some());
+    let view: &ViewModel = &prep;
     let keep = sections(view, &mut frame, opts, cx).min(frame.rows.len());
     // The toasts float over whatever is there: nothing beneath moves, and
     // the rows they hide still stand for their agents (back when they go).
@@ -5460,6 +5433,43 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
     frame.toast_until = until;
     frame.spin = frame.rows.iter().any(|r| r.anim);
     frame
+}
+
+/// The view as [`layout`] reads it before any renderer (Full, Compact) sees
+/// it: the inbox is every space whatever the scope, so it is laid out
+/// unscoped (the kids fold under their roots as in all scope, the title is
+/// the agents'). Anything else as it is.
+pub(crate) fn unscoped(view: &ViewModel) -> std::borrow::Cow<'_, ViewModel> {
+    if view.view == View::Inbox && view.scope.session.is_some() {
+        std::borrow::Cow::Owned(ViewModel { scope: crate::view::Scope { session: None, ..view.scope.clone() }, ..view.clone() })
+    } else {
+        std::borrow::Cow::Borrowed(view)
+    }
+}
+
+/// THE VIEW PREP every renderer lays out (the full layout, the compact one)
+/// and `agent-ui order` lists from: the KIDS fold under their parents
+/// ([`ViewModel::kids_split`]), then the pins and kept agents move out of
+/// their spaces ([`ViewModel::pins_split`]), then the desk tabs
+/// ([`ViewModel::desk_split`]); none of it while prefix v's selection is
+/// live (`selecting`: every tab in its place), and a view already split is
+/// left as it is.
+pub(crate) fn prepared(view: &ViewModel, selecting: bool) -> std::borrow::Cow<'_, ViewModel> {
+    use std::borrow::Cow;
+    let mut v = Cow::Borrowed(view);
+    if selecting {
+        return v;
+    }
+    if v.has_kids() {
+        v = Cow::Owned(v.kids_split());
+    }
+    if v.pinned.is_empty() && v.agents().any(|a| a.is_top()) {
+        v = Cow::Owned(v.pins_split());
+    }
+    if v.desk.is_empty() && v.has_desk() {
+        v = Cow::Owned(v.desk_split());
+    }
+    v
 }
 
 /// [`layout`]'s sections, into `frame`.

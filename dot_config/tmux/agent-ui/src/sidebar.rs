@@ -111,6 +111,7 @@ mod input;
 pub mod layout;
 pub mod mode;
 pub mod notice;
+pub mod order;
 pub mod pause;
 pub mod status;
 pub(crate) mod term;

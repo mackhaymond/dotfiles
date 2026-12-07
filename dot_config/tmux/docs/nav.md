@@ -60,6 +60,66 @@ double-tap toggles Arc's tabs with Ctrl+Tab.
   flipping back and forth does not grow back.
 - With nothing to flip to, a chip says "no previous tab".
 
+## Keys in the inbox view
+
+The sidebar has two views, flipped with ⌥V (`@sidebar_view`,
+`scripts/sidebar-view.sh`): the INBOX (every space's agents in one list, by
+state) and BY SPACE. In the inbox, the keys that walk or leave a tab follow
+the inbox's list instead of one space's window order. In the by-space view
+every key below does exactly what it did before. The test is
+`scripts/inbox-view-lib.sh`'s `inbox_view` (the sidebar's own rule: the
+option, trimmed, in any case, says `inbox`), and the same rule as a format in
+spaces.conf's ⌥L / ⌥H bindings.
+
+| Key | By space (unchanged) | Inbox view |
+|---|---|---|
+| ⌘W, ⌘⇧W (prefix x, C-l), the agent menu's x, ⌃S O's c | tmux lands the client (the session's last window, often its home); the last tab of a space asks "close space?" | the client lands FIRST, then the tab closes: the tab it came from, else the next row of the inbox, else the row before it, else tmux's landing. Never the "close space?" box (⌃S O's popup asks none either): the space keeps its home. A split tab survives the close: nobody moves |
+| park (prefix H, ⌥W =), snooze (prefix Z, ⌥W 0), prefix v's range close | tmux lands it; a snooze of the last tab asks | the same landing as a close; never the box |
+| settle (⌥W -) | the next returned agent, else tmux lands it | the next returned agent, else the same landing as a close |
+| ⌥L / ⌥H | the next / previous agent (or shell) of this space | the next / previous row of the inbox, across spaces, wrapping; from a tab that is no row (a home), the first / last row |
+| ⌘R (prefix k), both views | | on a desk tab (cwd `~/desk` or under it): a new desk tab, as ⌥W / (`desk-new.sh --switch`); in a hidden session: refused with a toast |
+| ⌘E, both views | | claude (⏎) from a desk tab: a new desk tab, as ⌘R there (`agent-launch.sh go`); in a hidden session: refused with a toast before the launcher opens |
+| the double-tap | | unchanged; after a landing it flips between the landing tab and the tab before it |
+
+How it works:
+
+- **The rows.** `agent-ui order --client <tty> [--json]` prints the window
+  ids the sidebar lists for that client in its current view and scope, top
+  to bottom: NEEDS YOU, PINNED, KEPT, DESK, then WORKING, OPEN and the shells
+  (inbox) or each space's cards and shells (by space). Each window once, at
+  its first row; no homes, no parked tabs, no folded subagents (an asking
+  one's NEEDS YOU card is its row), no dormant space's cards. It is built from
+  the same view prep and bands as the sidebar (`layout::prepared`,
+  `bands::listed`), from one tmux snapshot. It is BAND order, not what the
+  sidebar's height lets it draw: agents folded into one line when rows run
+  short (a space's idle line, OPEN's `+N more`, `… N more`) are still listed,
+  each at its band position, so ⌥L / ⌥H visit them there.
+- **The landing.** `scripts/inbox-nav.sh land <window_id>...` runs before the
+  kill or the move, for every client ON one of those tabs (a client anywhere
+  else never moves, so closing a tab that is not on screen moves nobody):
+  first `nav.sh last <client> --skip "<the windows>" --quiet`, the
+  double-tap's own move with the closing tabs read as already gone (one
+  history write, in the same command list as the move); with no usable
+  history, the next row after the closing tab in `agent-ui order` that is not
+  closing too, else the row before it. The tab left becomes `<prev>`; it is
+  dead once closed, so the next double-tap skips it and goes to back's end:
+  the tab before the landing one. `nav.sh peek-last <client> [--skip ...]`
+  prints that target without moving. The client that pressed the key
+  (`--client`) lands first; every other client's window is read again right
+  before it moves, since landing one client moves another on the same
+  session too (one current window per session): one already off the closing
+  tabs is left where it is. `agent-ui order` is capped at 1 s
+  (`INBOX_ORDER_CAP`); a hung one leaves the landing to tmux.
+- **Never off a tab that stays.** The landing comes after every refusal the
+  caller can make first (settle's last look; a park's per-window checks, so
+  stash.sh lands each tab's clients right before that tab moves; only
+  windows that close whole: a split tab keeps its client). A close or park
+  refused or failed after the landing leaves the tab on its bar: `inbox-nav.sh
+  unland` puts the client back on it (one ordinary move), unless it moved on
+  meanwhile.
+- **⌥L / ⌥H.** `inbox-nav.sh step next|prev <client>`: one `agent-ui order`
+  call and one tmux move per press (about 35 ms with a debug build).
+
 ## How it works
 
 `scripts/nav.sh` keeps two global options per client:

@@ -8,6 +8,19 @@
 #   nav.sh forget <client_name>           the client detached: drop its history
 #   nav.sh back|forward <client_name>     the keys
 #   nav.sh last <client_name>             the double-tap: flip to the previous tab
+#   nav.sh last <client_name> --skip "<window_id>..." [--quiet]
+#                                         the inbox view's close landing
+#                                         (inbox-nav.sh land): the same move,
+#                                         as if those windows were already
+#                                         gone; --quiet: no toast, exit 3
+#                                         whenever it did not move (nowhere
+#                                         to go, or every try lost a race
+#                                         or failed), so the caller falls
+#                                         back
+#   nav.sh peek-last <client_name> [--skip "<window_id>..."]
+#                                         print the "<session_id>:<window_id>"
+#                                         last would go to, moving nothing
+#                                         (exit 1: nowhere)
 #   nav.sh show <client_name>             debugging: the history, one per line
 #
 # HISTORY, per client. tmux has no client-scoped user options, so it lives in
@@ -71,6 +84,16 @@
 # entry is dropped first when it IS the target, so flipping does not grow
 # back), forward is cleared, and <prev> becomes the tab left, so the next
 # double-tap returns: a true A<->B flip, the way Arc's Ctrl+Tab flips tabs.
+#
+# LANDING BEFORE A CLOSE (the inbox view, inbox-nav.sh land). `last --skip
+# W...` is that same move, made while the client is still on the tab about to
+# close (or park), with the windows about to go read as gone already: resolve
+# refuses them, so <prev> or a back entry naming one is skipped (and dropped)
+# like a dead one. The tab left goes onto back and becomes <prev> as in any
+# move; once it is closed it is dead, so the next double-tap skips it and
+# pops back's end: the tab before the landing one. One move, one history
+# write, in the same command list as the move (as back's), so the hooks it
+# fires record nothing more.
 
 set -o pipefail
 
@@ -85,15 +108,18 @@ US=$'\x1f'
 NL=$'\n'
 CAP="${NAV_CAP:-50}"
 HIDDEN='#{?#{||:#{@space_hidden},#{m:* #{session_name} *, #{@space_hidden_sessions} }},1,0}'
-MAX_RACES=50                           # lost compare-and-sets in a row
-MAX_FAILS=3                            # moves that failed (target vanished)
+SKIP=" "                                # windows read as gone (--skip)
+QUIET=                                 # --quiet: no toast, status 3 (last)
+PEEK=                                  # peek-last: print, never move
+MAX_RACES="${NAV_MAX_RACES:-50}"       # lost compare-and-sets in a row
+MAX_FAILS="${NAV_MAX_FAILS:-3}"        # moves that failed (target vanished)
 TRIES=5                                # attach's reset
 ROWS=$NL
 
 mode="${1:-}"
 
 usage() {
-    echo "usage: nav.sh record client <client> | record session <session_id> | attach|forget|back|forward|last|show <client>" >&2
+    echo "usage: nav.sh record client <client> | record session <session_id> | attach|forget|back|forward|last|show <client> | last|peek-last <client> [--skip \"<window_id>...\"] [--quiet]" >&2
     exit 2
 }
 
@@ -221,6 +247,7 @@ catch_up() {
 # Fails if the window is gone or only lives in hidden sessions. Needs ROWS.
 resolve() {
     local w=${1#*:} s row
+    case "$SKIP" in *" $w "*) return 1 ;; esac
     case "$ROWS" in *"$NL$1 0$NL"*) go=$1; return 0 ;; esac
     s=${act%%:*}
     case "$ROWS" in *"$NL$s:$w 0$NL"*) go="$s:$w"; return 0 ;; esac
@@ -270,9 +297,15 @@ move() {                               # move back|forward|last
             [ "${e#*:}" = "${cur#*:}" ] && continue
             resolve "$e" && found=1
         done
+        if [ -n "$PEEK" ]; then
+            [ -n "$found" ] || return 1
+            printf '%s\n' "$go"
+            return 0
+        fi
         if [ -z "$found" ]; then
             commit                     # keep the catch-up and the dropped entries
             if [ $? -eq 1 ] && ((++races < MAX_RACES)); then continue; fi
+            [ -n "$QUIET" ] && return 3
             case $dir in
                 back) say "nothing to go back to" ;;
                 forward) say "nothing to go forward to" ;;
@@ -293,10 +326,19 @@ move() {                               # move back|forward|last
         commit "$moves"; rc=$?
         case $rc in
             0) return 0 ;;
-            1) ((++races < MAX_RACES)) || return 0 ;;
-            *) ((++fails < MAX_FAILS)) || return 0; list=windows ;;
+            1) ((++races < MAX_RACES)) || { gave_up; return; } ;;
+            *) ((++fails < MAX_FAILS)) || { gave_up; return; }; list=windows ;;
         esac
     done
+    # (Not attached any more.)
+    gave_up
+}
+
+# gave_up: move ends without having moved: status 3 with --quiet (the
+# caller falls back), else 0 (plain back / forward / last, as always).
+gave_up() {
+    [ -n "$QUIET" ] && return 3
+    return 0
 }
 
 case "$mode" in
@@ -333,10 +375,25 @@ case "$mode" in
         K=${client//[^A-Za-z0-9]/_}
         tmux set-option -gu "@nav_${K}" \; set-option -gu "@nav_seq_${K}" 2>/dev/null
         ;;
-    back | forward | last)
+    back | forward)
         client="${2:-}"; [ -n "$client" ] || usage
         K=${client//[^A-Za-z0-9]/_}
         move "$mode"
+        ;;
+    last | peek-last)
+        client="${2:-}"; [ -n "$client" ] || usage
+        K=${client//[^A-Za-z0-9]/_}
+        shift 2
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --skip) [ $# -ge 2 ] || usage; SKIP=" $2 "; shift 2 ;;
+                --quiet) QUIET=1; shift ;;
+                *) usage ;;
+            esac
+        done
+        [ "$mode" = peek-last ] && PEEK=1
+        move last; rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
         ;;
     show)
         client="${2:-}"; [ -n "$client" ] || usage

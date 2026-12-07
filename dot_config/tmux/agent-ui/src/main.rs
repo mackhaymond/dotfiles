@@ -6,6 +6,7 @@
 //! agent-ui [--socket <name|path>] needs
 //! agent-ui [--socket <name|path>] sidebar ...   (see sidebar.rs)
 //! agent-ui [--socket <name|path>] sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]   (sidebar/mode.rs; ⌘⇧B)
+//! agent-ui [--socket <name|path>] order --client <tty> [--json]   (sidebar/order.rs: the rows, top to bottom)
 //! agent-ui [--socket <name|path>] menu ...      (see menu.rs)
 //! agent-ui [--socket <name|path>] sessions ...  (see sessions.rs; prefix a)
 //! agent-ui [--socket <name|path>] pin [toggle|on|off] [--window <@id>] [--client <tty>]   (pins.rs; prefix t)
@@ -29,6 +30,7 @@ const USAGE: &str = "usage: agent-ui [--socket <name|path>] dump [--client <tty>
        agent-ui [--socket <name|path>] needs
        agent-ui sidebar [--client <tty>] | --once <W>x<H> [--mode full|compact|rail]
        agent-ui sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]
+       agent-ui order --client <tty> [--json]
        agent-ui menu --client <tty> [--tab <tab>] | --once <W>x<H>
        agent-ui overview --client <tty> | --once <W>x<H> [--client <tty>] [--plain]
        agent-ui sessions --client <tty> | --once <W>x<H> [--client <tty>] [--query <q>] [--ansi]
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
         "dump" => dump(tmux, rest),
         "sidebar" => agent_ui::sidebar::run(tmux, rest),
         "sidebar-mode" => agent_ui::sidebar::mode::run(tmux, rest),
+        "order" => agent_ui::sidebar::order::run(tmux, rest),
         "menu" => agent_ui::menu::run(tmux, rest),
         "overview" => agent_ui::overview::run(tmux, rest),
         "sessions" => agent_ui::sessions::run(tmux, rest),

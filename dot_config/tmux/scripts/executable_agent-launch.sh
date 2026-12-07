@@ -16,7 +16,12 @@
 #                                           (agent-spawn's harness table)
 #   agent-launch.sh go LETTER CLIENT PANE   that agent in a new tab after PANE's
 #                                           window, in PANE's folder (⌘E's
-#                                           popup: ⏎ / a letter, as ⌘R)
+#                                           popup: ⏎ / a letter, as ⌘R);
+#                                           refused, with a toast, in a hidden
+#                                           session (@space_hidden), as ⌘R is;
+#                                           claude from a desk tab (pane in
+#                                           ~/desk) is desk-new.sh --switch,
+#                                           as ⌘R there
 #   agent-launch.sh pick [--print] [--after PID] LETTER CLIENT PANE
 #                                           the same agent, ⌘⇧R's space picker
 #                                           first (⌘⇧E's popup: space.sh
@@ -283,10 +288,28 @@ open_window() {
 }
 
 cmd_go() {
-  local letter="${1:-}" client="${2:-}" pane="${3:-}" wid dir new
+  local letter="${1:-}" client="${2:-}" pane="${3:-}" wid dir hidden pcwd new
   resolve "$letter" "$client" || return 0
-  IFS="$US" read -r wid dir <<<"$(t display-message -p -t "$pane" "#{window_id}${US}#{?@tab_dir,#{E:@tab_dir},#{pane_current_path}}" 2>/dev/null)"
+  IFS="$US" read -r wid hidden pcwd dir <<<"$(t display-message -p -t "$pane" "#{window_id}${US}#{@space_hidden}${US}#{pane_current_path}${US}#{?@tab_dir,#{E:@tab_dir},#{pane_current_path}}" 2>/dev/null)"
   [[ "$wid" == @* ]] || { say "$client" warn "no tab to open beside"; return 0; }
+  # A hidden session (@space_hidden: agents, stash, a popup's...) is no
+  # space: no tab grows there (⌘R refuses the same, spaces.conf's prefix k;
+  # the User27 binding refuses before the popup, this is the backstop).
+  [[ "$hidden" == 1 ]] && { say "$client" warn "not a space · no new tab here"; return 0; }
+  # Claude from a DESK tab (its pane in ~/desk or under it, the desk test;
+  # DESK_DIR in tests, as desk-new.sh's): a new desk tab through
+  # desk-new.sh (@desk_sh), exactly as ⌘R does there.
+  local desk_dir="${DESK_DIR:-$HOME/desk}" desk
+  local -a dcmd
+  if [[ "$R_ID" == claude ]] && [[ "$pcwd" == "$desk_dir" || "$pcwd" == "$desk_dir"/* ]]; then
+    desk="$(t show -gqv @desk_sh 2>/dev/null)"
+    [[ -n "$desk" ]] || desk="$HOME/.config/tmux/scripts/desk-new.sh"
+    read -ra dcmd <<<"$desk"
+    if [[ ! -x "${dcmd[0]}" && -f "${dcmd[0]}" ]]; then dcmd=(bash "${dcmd[@]}"); fi
+    "${dcmd[@]}" --switch ${client:+--client "$client"} </dev/null >/dev/null 2>&1
+    focus
+    return 0
+  fi
   [[ -d "$dir" ]] || dir="$HOME"
   new="$(open_window "$wid" "$dir")" || { say "$client" error "could not open $R_ID"; return 0; }
   [[ -n "$client" ]] && t switch-client -c "$client" -t "$new" 2>/dev/null

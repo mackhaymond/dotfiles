@@ -301,6 +301,75 @@ pub fn bands<'a>(vm: &'a ViewModel, view: View, o: BandOpts) -> Vec<Band<'a>> {
     }
 }
 
+/// One window the sidebar lists as a row ([`listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed<'a> {
+    pub window_id: &'a str,
+    pub session: &'a str,
+    /// The band it is listed in first (NEEDS YOU for an asking agent).
+    pub kind: Kind,
+}
+
+/// THE ROWS, top to bottom, as the sidebar draws them for `view` (`agent-ui
+/// order`, ⌥L / ⌥H and the close landing in the inbox view): NEEDS YOU first
+/// (it is drawn above the body in both views; an entry standing in for an
+/// asking child is the CHILD's row: [`Need::target`], where its click goes),
+/// then every band's cards in [`bands`]' order (Spaces: PINNED, KEPT, DESK,
+/// each space's cards then its shells; Inbox: PINNED, KEPT, DESK, WORKING,
+/// OPEN, the shells). Each window ONCE, at its first row: the duplication
+/// rule's second copy (an asking agent's card in its space, its pin) is not
+/// a row of its own here. Not listed: a DORMANT space's cards (its header
+/// alone is drawn), the quiet line's spaces, the dock, the homes (no card),
+/// parked tabs and the kids folded under their root (rows only while their
+/// family is opened by a click, which tmux does not hold). This is BAND
+/// order, not what a given height draws: when the sidebar is short of rows
+/// and folds cards (a space's idle agents into one line, OPEN's oldest into
+/// `+N more`, `… N more`), those agents are still listed here, each at its
+/// band position, so ⌥L visits them there even though no card of their own
+/// is on screen. `vm` as prepared ([`crate::sidebar::layout::prepared`]).
+pub fn listed<'a>(vm: &'a ViewModel, view: View, o: BandOpts) -> Vec<Listed<'a>> {
+    let bs = bands(vm, view, o);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |a: &'a Agent, kind: Kind| {
+        if seen.insert(a.window_id.as_str()) {
+            out.push(Listed { window_id: &a.window_id, session: &a.session, kind });
+        }
+    };
+    for n in &vm.needs {
+        push(n.target(), Kind::NeedsYou);
+    }
+    for b in &bs {
+        match b {
+            Band::Space(sb) if sb.dormant => {}
+            Band::Space(sb) => sb.cards.iter().chain(&sb.shells).for_each(|c| push(c.agent, Kind::Space)),
+            Band::Pins(v) | Band::Kept(v) | Band::Desk(v) | Band::Working(v) | Band::Open(v) | Band::Shells(v) => {
+                v.iter().for_each(|c| push(c.agent, b.kind()))
+            }
+            Band::NeedsYou(_) | Band::Quiet(_) | Band::Dock { .. } => {}
+        }
+    }
+    out
+}
+
+impl Kind {
+    /// Its word in `agent-ui order --json`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Pins => "pinned",
+            Kind::Kept => "kept",
+            Kind::NeedsYou => "needs",
+            Kind::Desk => "desk",
+            Kind::Space => "space",
+            Kind::Quiet => "quiet",
+            Kind::Working => "working",
+            Kind::Open => "open",
+            Kind::Shells => "shell",
+            Kind::Dock => "dock",
+        }
+    }
+}
+
 /// DESK's cards: [`ViewModel::desk`] in its (window) order, less any with
 /// its own NEEDS YOU entry (NEEDS YOU is its place, both views).
 pub fn desk_cards(vm: &ViewModel) -> Vec<Card<'_>> {

@@ -123,6 +123,15 @@ CLOSED_TABS_SH="${CLOSED_TABS_SH:-$HOME/.config/tmux/scripts/closed-tabs.sh}"
 # keeps it: $XDG_STATE_HOME/tmux-closed-tabs.
 CLOSED_HISTORY="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-closed-tabs/history.jsonl"
 
+# The sidebar's INBOX view (inbox-view-lib.sh, docs/nav.md "Keys in the inbox
+# view"): a park, snooze or range close of the tab a client is on lands that
+# client first (inbox_land), so tmux never picks where it goes. By-space: as
+# before.
+INBOX_LIB="${BASH_SOURCE[0]%/*}/inbox-view-lib.sh"
+[ -r "$INBOX_LIB" ] || INBOX_LIB="$HOME/.config/tmux/scripts/inbox-view-lib.sh"
+# shellcheck source=inbox-view-lib.sh
+. "$INBOX_LIB" 2>/dev/null || { inbox_view() { return 1; }; inbox_land() { return 2; }; inbox_unland() { return 0; }; }
+
 SESS_DIR="$HOME/.claude/sessions"
 TERM_WAIT=12          # seconds to allow for a graceful exit
 RESUME_WAIT=360       # 0.25s ticks => 90s; a big transcript takes a while to replay
@@ -3121,6 +3130,16 @@ do_stash_many() {
     # `check`: everything above is the whole verdict — nothing is acted on.
     [ -n "$STASH_DRY" ] && return 0
 
+    # The INBOX view: a client on one of these tabs lands right BEFORE that
+    # tab moves or closes (inbox_here, below: the tab it came from, else the
+    # next row of the inbox; never on another of these), so tmux never picks
+    # its landing, and never before a refusal this loop can still make. A tab
+    # that stays on its bar after all (refused late, a freeze moved it back)
+    # gets its client back (inbox_unland, after the loop). Clients elsewhere
+    # are never moved. The by-space view: tmux lands it, as before.
+    local inbox="" landed=""
+    inbox_view && inbox=1
+
     local parked=() pinned=0 failed=0 left i kind rc hold_made=""
     # Families at the commit (FAMILIES above): fam_dead = roots a refusal
     # here keeps whole (the rest of the family is skipped: the parent comes
@@ -3184,6 +3203,7 @@ do_stash_many() {
                 slog "refused to hide $w — $RECHECK_WHY (re-check)${fr:+; its family stays}"
                 continue
             fi
+            [ -n "$inbox" ] && inbox_here "$w" "${wins[@]:$((i + 1))}"
             # A family's member: one ⌘Z group per root (FAMILIES above).
             PIN_GROUP="" PIN_ORD="" PIN_PARENT=""
             if [ -n "$fam_rows" ]; then
@@ -3215,6 +3235,7 @@ do_stash_many() {
         local o_idx o_act
         IFS="$SEP" read -r o_idx o_act < <(tmux display-message -p -t "$w" "#{window_index}${SEP}#{window_active}" 2>/dev/null)
         if [ -z "$hold_made" ]; then ensure_hold; hold_made=1; fi
+        [ -n "$inbox" ] && inbox_here "$w" "${wins[@]:$((i + 1))}"
         if ! park_one "$w" "$sess"; then failed=$((failed + 1)); continue; fi
         if freeze_window "$w"; then
             parked+=("$w")
@@ -3246,6 +3267,7 @@ do_stash_many() {
             parked+=("$w")
         fi
     done
+    inbox_unland "$landed"
     # Each family pinned: its entries' parent_sid / child_sids from the
     # group's own entries (closed-tabs.sh family-link; fail-open).
     for g in $fam_groups; do
@@ -3298,6 +3320,16 @@ do_stash_many() {
     # No suspend any more: an agent tab is pinned, never parked, and
     # everything parked is frozen. (resume_agent stays for the windows
     # suspended before 2026-11-11 until they are migrated.)
+}
+
+# inbox_here WIN LATER…: the inbox view's landing for the clients on WIN,
+# right before it moves (do_stash_many), avoiding the tabs still to go;
+# appended to `landed` for inbox_unland. A client on none of them: one tmux
+# call, no fork.
+inbox_here() {
+    local w="$1"; shift
+    tmux list-clients -F '#{window_id}' 2>/dev/null | grep -qxF -- "$w" || return 0
+    landed="$landed$(inbox_land --skip "$*" "$w")"$'\n'
 }
 
 # The reasons tabs were kept, de-duplicated, joined for one message.
@@ -4014,6 +4046,12 @@ do_sel_kill_go() {
             { if (index(ids, " " $0 " ")) { if (prev != "") { print prev; exit } ; hit = 1; next }
               prev = $0; if (hit) { print; exit } }')
     fi
+    # The INBOX view: a client on one of them lands first, as a single close
+    # does there (inbox_land), wherever its landing is; the session's own
+    # landing below still keeps tmux from hopping through the closing ones.
+    # shellcheck disable=SC2086  # window ids: no spaces, no globs
+    local landed=""
+    inbox_view && landed=$(inbox_land ${client:+--client "$client"} $KILL_IDS)
     act=$(tmux display-message -p -t "=$sess:" '#{window_id}' 2>/dev/null)
     case " $KILL_IDS " in *" $act "*) [ -n "$land" ] && tmux select-window -t "$land" 2>/dev/null ;; esac
 
@@ -4029,6 +4067,8 @@ do_sel_kill_go() {
         # (or a pane the filter kept) leaves it standing.
         [ -n "$(tmux display-message -p -t "$w" '#{window_id}' 2>/dev/null)" ] || n=$((n + 1))
     done
+    # A tab a close left standing: its landed client goes back to it.
+    inbox_unland "$landed"
     sel_notice
     local kind=ok what
     s=s; [ "$KILL_N" -eq 1 ] && s=""

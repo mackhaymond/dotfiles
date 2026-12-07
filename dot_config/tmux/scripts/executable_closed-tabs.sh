@@ -197,6 +197,15 @@ AGENT_SPAWN_DIR="${AGENT_SPAWN_DIR:-${AGENT_SPAWN_STATE:-$HOME/.local/state/agen
 
 mkdir -p "$STATE_DIR" "$PREVIEWS"
 
+# The sidebar's INBOX view (inbox-view-lib.sh, docs/nav.md "Keys in the inbox
+# view"): a hand close of the tab a client is on lands that client first
+# (inbox_land: the tab it came from, else the next row of the inbox), and the
+# last tab of a space never asks to close the space. By-space: as before.
+INBOX_LIB="${BASH_SOURCE[0]%/*}/inbox-view-lib.sh"
+[ -r "$INBOX_LIB" ] || INBOX_LIB="$HOME/.config/tmux/scripts/inbox-view-lib.sh"
+# shellcheck source=inbox-view-lib.sh
+. "$INBOX_LIB" 2>/dev/null || { inbox_view() { return 1; }; inbox_land() { return 2; }; inbox_unland() { return 0; }; }
+
 # snooze_sh <args…>: run snooze.sh with this copy, history and stash.sh as
 # its peers; status 1 when there is none.
 snooze_sh() {
@@ -1376,6 +1385,11 @@ ask_space() {
     fi
     local client="${1:-}" row sid name pane on
     [ -n "$client" ] && [ -n "${2:-}" ] || return 0
+    # The INBOX view: never the box, never a move to the space's home. The
+    # inbox lists every space's agents in one list, so a space left with its
+    # home alone is no question there: it keeps its home (the client already
+    # landed by inbox_land, wherever it came from).
+    inbox_view && return 0
     row=$(space_home_only "$2") || return 0
     IFS="$US" read -r sid name pane <<<"$row"
     on=$(client_session "$client") || return 0
@@ -1594,11 +1608,21 @@ do_yn_draw() {
 #   close --ask-space <client> <pane> [<close option>…]   (the options: a
 #   family root's --group / --group-ord, from close-family)
 do_close_ask() {
-    local client="${1:-}" pane="${2:-}" info="" sid="" win=""
+    local client="${1:-}" pane="${2:-}" info="" sid="" win="" panes=""
     if [ $# -ge 2 ]; then shift 2; else set --; fi
-    [ -n "$pane" ] && info=$(tmux display-message -p -t "$pane" "#{session_id}${US}#{window_id}" 2>/dev/null)
-    IFS="$US" read -r sid win <<<"$info"
-    do_close "$@" "$pane" || return
+    [ -n "$pane" ] && info=$(tmux display-message -p -t "$pane" "#{session_id}${US}#{window_id}${US}#{window_panes}" 2>/dev/null)
+    IFS="$US" read -r sid win panes <<<"$info"
+    # The inbox view: a client on the tab moves to its landing BEFORE the kill
+    # (the tab goes with its one pane), so tmux never picks one; a client
+    # elsewhere is never moved (inbox-nav.sh land). ask_space then asks
+    # nothing. A split tab outlives the close: nobody moves. A close that
+    # was refused or failed leaves the tab on its bar: the client goes back
+    # to it (inbox_unland).
+    local landed="" rc=0
+    [ -n "$win" ] && [ "$panes" = 1 ] && inbox_view && landed=$(inbox_land ${client:+--client "$client"} "$win")
+    do_close "$@" "$pane" || rc=$?
+    inbox_unland "$landed"
+    [ "$rc" -eq 0 ] || return "$rc"
     [ -n "${FAMILY_GROUP:-}" ] && family_link "$FAMILY_GROUP"
     [ -n "$sid" ] && [ -n "$win" ] || return 0
     [ -z "$(tmux display-message -p -t "$win" '#{window_id}' 2>/dev/null)" ] || return 0
@@ -1649,6 +1673,21 @@ do_close_family() {
     win=$(tmux display-message -p -t "$pane" '#{window_id}' 2>/dev/null)
     [ -n "$win" ] || return 1
     rows=$(family_rows "$win")
+    # A hand close (--ask-space) in the inbox view: a client on a tab of the
+    # family that goes WHOLE (every child's tab: all its panes close; the
+    # parent's only when the close takes its one pane, as do_close_ask asks)
+    # lands first, on no other tab of it; do_close_ask then finds nobody on
+    # the parent. Any of them left on its bar after all: back on it (below).
+    local landed="" closing="" wp
+    if [ -n "$ask" ] && inbox_view; then
+        wp=$(tmux display-message -p -t "$win" '#{window_panes}' 2>/dev/null)
+        [ "$wp" = 1 ] && closing="$win"
+        for w in $(awk -F '\t' '$1 ~ /^@[0-9]+$/ { print $1 }' <<<"$rows"); do
+            [ "$w" != "$win" ] && closing="$closing $w"
+        done
+        # shellcheck disable=SC2086  # window ids: no spaces, no globs
+        [ -n "$closing" ] && landed=$(inbox_land ${client:+--client "$client"} $closing)
+    fi
     if [ "$(grep -c . <<<"$rows")" -gt 1 ]; then
         g="g-$(date +%s)-$$"
         while IFS=$'\t' read -r w _ ord par _; do
@@ -1665,6 +1704,7 @@ do_close_family() {
     FAMILY_GROUP="$g"
     if [ -n "$ask" ]; then
         do_close_ask "$client" "$pane" ${g:+--group "$g" --group-ord 0}
+        inbox_unland "$landed"
     else
         do_close ${g:+--group "$g" --group-ord 0} "$pane" || return
         [ -n "$g" ] && family_link "$g"

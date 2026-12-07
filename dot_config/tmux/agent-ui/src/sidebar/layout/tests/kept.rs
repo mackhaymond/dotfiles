@@ -13,7 +13,7 @@ const DAY: i64 = 86_400;
 
 /// `rows` with `@agent_kept` (and anything else in `set`) set on the windows
 /// named.
-fn with(rows: &[String], set: &[(&str, &str, &str)]) -> Vec<String> {
+pub(super) fn with(rows: &[String], set: &[(&str, &str, &str)]) -> Vec<String> {
     rows.iter()
         .map(|r| {
             let mut f: Vec<String> = r.split('\x1f').map(String::from).collect();

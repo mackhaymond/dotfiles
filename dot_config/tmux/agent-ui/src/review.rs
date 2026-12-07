@@ -33,7 +33,9 @@
 //!   still there means its script refused (its toast says why): nothing is
 //!   recorded and the card stays undecided.
 //!   - `c`: `closed-tabs.sh close <agent pane>` (⌘Z reopens it; no
-//!     `--ask-space`: this popup asks itself, below); a split tab is
+//!     `--ask-space`: this popup asks itself, below; in the INBOX view
+//!     `close --ask-space <client> <pane>`, which lands the client as any
+//!     close there and asks nothing, [`inbox`]); a split tab is
 //!     refused ([`close_refusal`]); on a parent (`↳ N kids`) it asks first
 //!     ([`view::Mode::Family`]): y `closed-tabs.sh close-family <pane>` (it
 //!     and every subagent, one ⌘Z group), k the plain close (its children
@@ -46,7 +48,8 @@
 //!   - `k` / Space: `set-option -w @review_kept <since epoch>`;
 //!   - `v`: the popup closes, then [`Actions::go`] takes the client there.
 //! - **Close the space**: when this review took the last agent out of a
-//!   space that is not main nor hidden ([`space_emptied`]), the popup asks;
+//!   space that is not main nor hidden ([`space_emptied`]), the popup asks
+//!   (never in the INBOX view: the space keeps its home);
 //!   y runs `review.sh close-space <sid> <client> <wins…>`, which waits for
 //!   those windows to be gone and then runs `space.sh close` (prefix Q's).
 //! - `--count`: just the number of candidates (one call, no TUI; the nudge
@@ -221,6 +224,11 @@ pub fn candidates<'a>(snap: &'a Snapshot, kept: &HashMap<String, String>, now: i
 /// ids) are gone, and it may be closed (not main, not hidden, still there,
 /// its id known); None otherwise.
 pub fn space_emptied(st: &State, session: &str, removed: &[String]) -> Option<SpaceInfo> {
+    // The INBOX view never asks to close a space (docs/nav.md "Keys in the
+    // inbox view"): the space keeps its home.
+    if inbox(st) {
+        return None;
+    }
     let rows: Vec<&Window> = st.snap.windows.iter().filter(|w| w.session == session).collect();
     let first = rows.first()?;
     if session == "main" || session == HOLD || first.space_hidden || HIDDEN.contains(&session) {
@@ -232,6 +240,12 @@ pub fn space_emptied(st: &State, session: &str, removed: &[String]) -> Option<Sp
     let shells = rows.iter().filter(|w| w.state.is_empty() && !removed.contains(&w.id)).count();
     let sid = st.sids.get(session)?.clone();
     Some(SpaceInfo { sid, name: session.into(), shells, wins: removed.to_vec() })
+}
+
+/// The sidebar is in the INBOX view (`@sidebar_view`, global: any client
+/// row of the snapshot says it; [`crate::bands::View::of`]).
+pub fn inbox(st: &State) -> bool {
+    st.snap.clients.first().is_some_and(|c| crate::bands::View::of(&c.status.sidebar_view) == crate::bands::View::Inbox)
 }
 
 /// `#rrggbb` → its colour.
@@ -622,7 +636,15 @@ impl Runner {
         close_refusal(&w)?;
         let pane = if self.dry { w.id.clone() } else { self.actions.agent_pane(&w.id, &w.kind)? };
         let verb = if family { "close-family" } else { "close" };
-        let line = format!("{} {verb} {}", self.script("closed-tabs.sh"), sh_quote(&pane));
+        // The INBOX view: the hand close's own path (`--ask-space <client>`),
+        // which there lands this client first when it is on the tab (the tab
+        // it came from, else the next row) and asks about no space; by space
+        // the plain close, this popup asking itself (below).
+        let line = if inbox(&self.st) && !self.client.is_empty() {
+            format!("{} {verb} --ask-space {} {}", self.script("closed-tabs.sh"), sh_quote(&self.client), sh_quote(&pane))
+        } else {
+            format!("{} {verb} {}", self.script("closed-tabs.sh"), sh_quote(&pane))
+        };
         self.bg(line);
         let with = if family { kids_words(w.kids.map_or(0, |k| k.total)) } else { String::new() };
         Ok(format!("closed {}{with} · ⌘Z brings it back", text::sanitize(&w.label)))
@@ -958,6 +980,53 @@ mod tests {
         // No id for it: no prompt (space.sh close needs one).
         let st2 = state(&rows, &[]);
         assert_eq!(space_emptied(&st2, "solo", &rm(&["@7"])), None);
+    }
+
+    /// A client row of `view` (`@sidebar_view`, the status tail's field 40).
+    fn client_row(view: &str) -> String {
+        let mut f: Vec<String> = vec![String::new(), "client".into(), "/dev/ttys004".into(), "@2".into(), "notes".into(), "on".into(),
+            "all".into(), String::new(), String::new()];
+        f.extend((0..crate::tmux::STATUS_FORMATS.len()).map(|i| if i == 40 { view.to_string() } else { String::new() }));
+        f.join("\x1f")
+    }
+
+    /// The INBOX view: no "close space?" question, and `c` closes through
+    /// the hand close (`--ask-space <client>`), which lands the client there.
+    #[test]
+    fn the_inbox_view_lands_and_never_asks_about_a_space() {
+        let rows = [
+            agent("notes", 2, "@2", 20 * H, "idle", &[("space_index", "2")]),
+            agent("work", 2, "@4", 9 * H, "idle", &[("space_index", "3")]),
+            client_row("inbox"),
+        ];
+        let st = state(&rows, &[("notes", "$2"), ("work", "$3")]);
+        assert!(inbox(&st));
+        assert_eq!(space_emptied(&st, "work", &["@4".to_string()]), None);
+        let spaces = state(&[rows[0].clone(), rows[1].clone(), client_row("spaces")], &[("notes", "$2"), ("work", "$3")]);
+        assert!(!inbox(&spaces));
+        assert!(space_emptied(&spaces, "work", &["@4".to_string()]).is_some());
+        let wins: Vec<Window> = candidates(&st.snap, &st.kept, NOW, MIN_IDLE).into_iter().cloned().collect();
+        let mut r = Review::new(wins.iter().map(cand_of).collect(), NOW, 10, MIN_IDLE);
+        let mut run = Runner {
+            tmux: Tmux::with_socket(None),
+            actions: Actions { tmux: Tmux::with_socket(None), scripts: "/s".into() },
+            client: "/dev/ttys004".into(),
+            dry: true,
+            st,
+            wins,
+            log: vec![],
+            pending: None,
+        };
+        for key in parse_keyspec("cc") {
+            if let Some(req) = r.key(key) {
+                assert_eq!(run.apply(&mut r, req), Flow::Stay);
+            }
+        }
+        assert!(!matches!(r.mode, view::Mode::Space(_)), "{:?}", r.mode);
+        assert_eq!(run.log, [
+            "run-shell -b '/s/closed-tabs.sh' close --ask-space '/dev/ttys004' '@2'".to_string(),
+            "run-shell -b '/s/closed-tabs.sh' close --ask-space '/dev/ttys004' '@4'".to_string(),
+        ]);
     }
 
     #[test]

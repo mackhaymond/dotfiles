@@ -161,7 +161,13 @@ class Shape(unittest.TestCase):
             self.assertIn("-w '#{?#{e|<:#{client_width},46},#{client_width},46}'", popup)
             self.assertIn("-h '#{e|+:#{?#{n:@launch_count},#{@launch_count},9},6}'", popup)
             self.assertIn("-x '##{E:@popup_x}'", popup)
-            self.assertTrue(popup.endswith(f"'#{{@space_agent_ui}}' launch {flag}--client '#{{client_tty}}' --pane '#{{pane_id}}'\""), popup)
+            # ⌘E refuses in a hidden session before any popup opens (⌘⇧E
+            # picks a space, so it may start from one).
+            tail = '" }' if key == "User27" else '"'
+            if key == "User27":
+                self.assertTrue(popup.startswith('bind -n User27 if -F "#{@space_hidden}" { run-shell -b "#{@notify_sh} -k warn '
+                                                 "-c '#{client_name}' -- 'launch: not a space · no new tab here'\" } { "), popup)
+            self.assertTrue(popup.endswith(f"'#{{@space_agent_ui}}' launch {flag}--client '#{{client_tty}}' --pane '#{{pane_id}}'{tail}"), popup)
             self.assertIn("  " + popup + "\n", on[on.index("if-shell \"test -x '#{@space_agent_ui}'\" {\n"):])
         # The popup's width and its chrome are agent-ui's numbers.
         src = (HERE / "agent-ui" / "src" / "launch.rs").read_text()
@@ -427,6 +433,53 @@ class Launch(ts.Server):
         self.assertEqual(self.all_rows().keys(), before.keys())
         # A miss refreshed the installed set.
         self.assertEqual(self.t("show", "-gv", "@launch_agents"), INSTALLED_SET)
+
+    def test_go_refuses_in_a_hidden_session(self):
+        # ⌘E from a hidden session (agents, stash, a popup's): no tab grows
+        # there, a toast says why (as ⌘R, spaces.conf's prefix k).
+        self.t("new-session", "-d", "-s", "agents", "-c", self.proj)
+        self.t("set", "-t", "agents", "@space_hidden", "1")
+        pane = self.t("display", "-p", "-t", "=agents:", "#{pane_id}")
+        before = self.all_rows()
+        r = self.script("go", "c", self.client, pane)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.wait(lambda: ["warn", self.client, "launch: not a space · no new tab here"] in self.said(), True)
+        time.sleep(0.3)
+        self.assertEqual(self.all_rows().keys(), before.keys())
+        # The key itself refuses before the launcher's popup opens.
+        if AGENT_UI:
+            self.t("switch-client", "-c", self.client, "-t", "=agents")
+            self.wait(lambda: self.on("#{session_name}"), "agents")
+            n = len(self.said())
+            self.key("User27")
+            self.wait(lambda: len(self.said()) > n, True)
+            self.assertEqual(self.said()[-1], ["warn", self.client, "launch: not a space · no new tab here"])
+            self.assertFalse(os.path.exists(self.ready), "the launcher popup opened")
+
+    def test_go_claude_from_a_desk_tab_is_a_new_desk_tab(self):
+        # ⌘E ⏎ on a desk tab (its pane in the desk folder): desk-new.sh
+        # --switch, as ⌘R there; nothing opened beside it here.
+        base = os.path.realpath(self.tmp)       # pane_current_path is the real one
+        desk = os.path.join(base, "desk", "2026-12-07-t1")
+        os.makedirs(desk)
+        log = os.path.join(self.tmp, "desk.log")
+        stub = os.path.join(self.tmp, "desk-new.sh")
+        Path(stub).write_text(f'printf "%s\\n" "$*" >> {log}\n')
+        self.t("set", "-g", "@desk_sh", f"bash {stub}")
+        w = self.new_window("main", path=desk)
+        pane = self.rows()[w]["pane_id"]
+        self.wait(lambda: self.rows()[w]["pane_current_path"], os.path.realpath(desk))
+        before = self.all_rows()
+        r = self.script("go", "c", self.client, pane, env={"DESK_DIR": os.path.join(base, "desk")})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(Path(log).read_text(), f"--switch --client {self.client}\n")
+        self.assertEqual(self.all_rows().keys(), before.keys())
+        # Another agent from it: a tab beside it, as before.
+        before = self.rows()
+        r = self.script("go", "x", self.client, pane, env={"DESK_DIR": os.path.join(base, "desk")})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.new_one(before)
+        self.assertEqual(Path(log).read_text().count("\n"), 1)
 
     def test_run_shell_paths_always_exit_0_and_say_nothing(self):
         # run-shell -b shows a nonzero exit ("... returned 1") or any output

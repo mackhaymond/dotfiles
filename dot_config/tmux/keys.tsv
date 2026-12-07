@@ -32,11 +32,11 @@ Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
-Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, kept, home, kids busy
+Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, kept, home, kids busy · nothing returned, inbox view: lands where you came from, else the next row
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
 Jump	⌥W ⇥	Overview: everything running, full screen	jump	Tab	⏎ jumps · esc or ⌥W ⇥ closes
-Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused
-Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom
+Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused · inbox view: lands where you came from, else the next row
+Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · inbox view: lands as a close does
 Jump	⌘ + ⌘	Appshot: front window into an agent tab			last-used tab (60 s) else new desk tab; any app (Karabiner)
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
@@ -44,8 +44,8 @@ Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 l
 Jump	⌥W ; ⇧A-Z	That overflow agent's diff (popup)	jump2	A..Z
 Jump	⌥W ; Esc	Cancel the overflow jump	jump2	Escape Enter Space C-c
 
-Move around	⌥L	Next of this kind (agent or shell)	root	M-l
-Move around	⌥H	Previous of this kind	root	M-h
+Move around	⌥L	Next of this kind (agent or shell)	root	M-l	inbox view: the next row of the inbox, any space (wraps)
+Move around	⌥H	Previous of this kind	root	M-h	inbox view: the previous row of the inbox, any space (wraps)
 Move around	⌥`	Agent ↔ last shell of this space	root	M-`
 Move around	⌥S	Next tab that needs you	root	M-s	CuaNotch may own it
 Move around	⌥X	Back through visited tabs	root	M-x
@@ -55,16 +55,16 @@ Move around	⌃S D	Back to where the ⌥S run began	prefix	D
 Move around	hyper ×2	Flip to the previous tab, any space			or right ⇧ ×2 (Karabiner)
 
 Tabs	⌘T	New shell tab, this folder	prefix	c	⌃S c
-Tabs	⌘R	New claude tab, this folder	prefix	k	⌃S k
+Tabs	⌘R	New claude tab, this folder	prefix	k	⌃S k · on a desk tab: a new desk tab (as ⌥W /) · refused in a hidden session
 Tabs	⌘⇧T	New shell tab in a space… (picker)	prefix	C-t	⌃S ⌃T
 Tabs	⌘⇧R	New claude tab in a space… (picker)	prefix	K	⌃S K
-Tabs	⌘E	New agent tab, this folder… (launcher)	root	User27	⌘E ⏎ = claude, as ⌘R
+Tabs	⌘E	New agent tab, this folder… (launcher)	root	User27	⌘E ⏎ = claude, as ⌘R (on a desk tab: a new desk tab) · refused in a hidden session
 Tabs	⌘⇧E	New agent tab in a space… (launcher, picker)	root	User28	the agent, then ⌘⇧R's picker
 Tabs	⌘⌥T	Replace this tab with a fresh shell	prefix	R	⌃S R
 Tabs	⌘⌥R	Replace this tab with claude	prefix	C-k	⌃S ⌃K
 Tabs	⌃⌘T	New nushell tab	prefix	N	⌃S N
-Tabs	⌘W	Close tab (y/n; refused on home)	prefix	x	⌃S x · a parent asks: + children / keep / cancel
-Tabs	⌘⇧W	Close tab, no y/n	prefix	C-l	⌃S ⌃L · a parent still asks about its children
+Tabs	⌘W	Close tab (y/n; refused on home)	prefix	x	⌃S x · a parent asks: + children / keep / cancel · inbox view: lands where you came from (else the next row), never asks to close the space
+Tabs	⌘⇧W	Close tab, no y/n	prefix	C-l	⌃S ⌃L · a parent still asks about its children · inbox view: lands as ⌘W does
 Tabs	⌘Z	Reopen a closed tab (agent resumed)	prefix	X	⌃S X
 Tabs	click tab	Status line: go to that tab or space	root	MouseDown1Status	[+] opens a shell
 
@@ -74,9 +74,9 @@ Agents	⌃S T	Keep this agent a while, or let it go	prefix	T	KEPT section; asks 
 Agents	⌃S P	Pause working agents; again resumes	prefix	P	asks first: space confirms, any other key cancels
 Agents	⌃S O	Review old agents (idle 8h+), one by one	prefix	O	c close · p park · s snooze · k keep
 
-Park	⌃S H	Park this tab (agent kept, jobs frozen)	prefix	H	refused if it can't be paused
+Park	⌃S H	Park this tab (agent kept, jobs frozen)	prefix	H	refused if it can't be paused · inbox view: lands where you came from, else the next row
 Park	⌃S h	Unpark (⌘Z picker, on its Stashed tab)	prefix	h
-Park	⌃S Z	Snooze this tab: parked, back on its own	prefix	Z	1h · 3h · evening · tomorrow · Monday · custom ("next monday")
+Park	⌃S Z	Snooze this tab: parked, back on its own	prefix	Z	1h · 3h · evening · tomorrow · Monday · custom ("next monday") · inbox view: lands as a close does, never asks to close the space
 Park	⌃S v	Select a range of tabs (again cancels)	prefix	v
 Park	h / l	Range: move its far end left / right	stash	h l j k	k / j too
 Park	H / ⏎	Range: park the selection	stash	H Enter

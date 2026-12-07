@@ -3461,6 +3461,7 @@ mod desk;
 mod fold;
 mod harness;
 mod inbox;
+mod order;
 mod overview;
 mod insight;
 mod kept;

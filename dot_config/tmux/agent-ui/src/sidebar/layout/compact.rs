@@ -174,29 +174,10 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     };
     // The same view prep as the full layout: kids fold under their parents,
     // then pins move out of their spaces; neither while prefix v selects.
-    let kids;
-    let selecting = opts.bar.selecting.is_some();
-    let view = if !selecting && view.has_kids() {
-        kids = view.kids_split();
-        &kids
-    } else {
-        view
-    };
-    let split;
-    let view = if view.pinned.is_empty() && !selecting && view.agents().any(|a| a.is_top()) {
-        split = view.pins_split();
-        &split
-    } else {
-        view
-    };
-    // (Then the desk tabs into DESK, as the full layout does.)
-    let desked;
-    let view = if view.desk.is_empty() && !selecting && view.has_desk() {
-        desked = view.desk_split();
-        &desked
-    } else {
-        view
-    };
+    // (Then the desk tabs into DESK, as the full layout does: one prep,
+    // [`super::prepared`].)
+    let prep = super::prepared(view, opts.bar.selecting.is_some());
+    let view: &ViewModel = &prep;
     let k = K { w, rail: opts.mode == Mode::Rail, now: cx.now, armed: opts.bar.jump, prefix: opts.bar.prefix, cx, inbox: view.view == View::Inbox };
 
     // The top: the pause banner, the rate-limit banner, the marks and usage.
