@@ -51,7 +51,7 @@ use crate::model::Cat;
 use crate::progress::Etr;
 use crate::sidebar::layout::{self as sl, bold, fit, seg, width, Hue, Ink, Says, Seg, Target};
 use crate::sidebar::status::tmux_colour;
-use crate::text::wez::{clip, dwidth};
+use crate::text::wez::{clip, clusters, dwidth};
 use crate::view::{Agent, Space};
 
 /// A card's ground, and the selected card's (one step lighter each, over
@@ -524,41 +524,122 @@ fn progress<'a>(a: &Agent, cw: usize, now: f64) -> Part<'a> {
     }
 }
 
+/// `text` wrapped to at most `max` lines `width` cells wide, at the spaces;
+/// a word wider than a line (a URL, a path, a sentence with no spaces)
+/// breaks at the line's edge, between grapheme clusters (WezTerm's cells,
+/// [`crate::text::wez::clusters`]), starting on the line it would follow
+/// when that has room for a few cells of it. Text past the last line cuts
+/// it with ` …`.
+pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    /// Room a broken word needs left on a line to start there.
+    const START: usize = 8;
+    let mut out: Vec<String> = Vec::new();
+    if width == 0 || max == 0 {
+        return out;
+    }
+    let (mut line, mut lw) = (String::new(), 0);
+    for word in text.split_whitespace() {
+        let ww = dwidth(word);
+        let gap = usize::from(lw > 0);
+        if lw + gap + ww <= width {
+            if gap == 1 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            lw += gap + ww;
+            continue;
+        }
+        if ww <= width || width.saturating_sub(lw + gap) < START {
+            if lw > 0 {
+                out.push(std::mem::take(&mut line));
+                lw = 0;
+            }
+            if ww <= width {
+                line.push_str(word);
+                lw = ww;
+                continue;
+            }
+        } else if gap == 1 {
+            line.push(' ');
+            lw += 1;
+        }
+        // Too wide for any line: a cluster at a time.
+        for (g, gw) in clusters(word) {
+            if lw + gw > width && lw > 0 {
+                out.push(std::mem::take(&mut line));
+                lw = 0;
+            }
+            line.push_str(&g);
+            lw += gw;
+        }
+    }
+    if lw > 0 {
+        out.push(line);
+    }
+    if out.len() > max {
+        out.truncate(max);
+        let last = out.pop().unwrap_or_default();
+        let keep = width.saturating_sub(2);
+        let mut cut = String::new();
+        let mut n = 0;
+        for (g, gw) in clusters(last.trim_end()) {
+            if n + gw > keep {
+                break;
+            }
+            cut.push_str(&g);
+            n += gw;
+        }
+        out.push(if width < 2 { "…".to_string() } else { format!("{} …", cut.trim_end()) });
+    }
+    out
+}
+
 /// `s` wrapped to `n` lines of `w` (the last cut with `…`), as parts in `ink`.
 fn lines<'a>(s: &str, w: usize, n: usize, ink: Hue, cw: usize) -> Vec<Part<'a>> {
-    crate::review::view::wrap(s, w.max(1), n).into_iter().map(|l| part(cw, vec![seg(l, ink)], vec![])).collect()
+    wrap(s, w.max(1), n).into_iter().map(|l| part(cw, vec![seg(l, ink)], vec![])).collect()
 }
 
 /// How many lines `s` takes wrapped to `w`, at most `max`.
 fn wrapped(s: &str, w: usize, max: usize) -> usize {
-    crate::review::view::wrap(s, w.max(1), max).len()
+    wrap(s, w.max(1), max).len()
 }
 
 /// The card of `t` `w` wide and `h` tall, as content ([`Body`]): what fits,
 /// spent as the module says. `text`: what it said (its transcript).
-pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, now: f64) -> Body<'a> {
+/// `form`: the height its band's shortest card has, which picks the form
+/// (full from [`FULL_H`], compact from [`COMPACT_H`], tighter below), so
+/// every card of a band has the same one; a taller row only adds lines.
+pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form: usize, now: f64) -> Body<'a> {
     let cw = content(w);
     let mut b = Body::default();
     if h == 0 || cw == 0 {
         return b;
     }
+    let form = form.min(h);
     let a = t.agent;
     match t.mood {
         Mood::Working => {
             let first = doing(a, text);
             let doing_seg = |s: String| if s.is_empty() { seg("no activity yet", sl::PLACEHOLDER) } else { seg(s, DIM) };
-            if h < FULL_H {
-                if h < COMPACT_H {
+            if form < FULL_H {
+                let bar = form >= COMPACT_H;
+                if bar {
+                    b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
+                } else {
                     let mut right = vec![seg(" ", DIM)];
                     right.extend(stat_segs(stat(a, now).as_ref()));
                     b.top.push(part(cw, lead(t, cw, true), right));
-                } else {
-                    b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
                 }
-                if h >= 2 {
-                    b.top.push(part(cw, vec![doing_seg(first)], vec![]));
+                // The words in every row between (up to three lines).
+                let n = (h - 1 - usize::from(bar)).min(DOING_LINES);
+                if n > 0 {
+                    if first.is_empty() {
+                        b.top.push(part(cw, vec![doing_seg(first)], vec![]));
+                    } else {
+                        b.top.extend(lines(&first, cw, n, DIM, cw));
+                    }
                 }
-                if h >= COMPACT_H {
+                if bar {
                     b.bottom.push(progress(a, cw, now));
                 }
                 return b;
@@ -605,12 +686,12 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, now:
             };
             let s = words(t, text, now);
             let q = if s.is_empty() { (if t.mood == Mood::Failed { "failed" } else { "waiting on you" }).to_string() } else { s };
-            if h < FULL_H {
+            if form < FULL_H {
                 b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
                 if h >= 2 {
                     // The label and the question on one row, its rest under it.
                     let lw = dwidth(name) + 2;
-                    let ls = crate::review::view::wrap(&q, cw.saturating_sub(2 + lw).max(1), h - 1);
+                    let ls = wrap(&q, cw.saturating_sub(2 + lw).max(1), h - 1);
                     for (i, l) in ls.into_iter().enumerate() {
                         let head = if i == 0 { bold(format!("{name}  "), hue) } else { seg(" ".repeat(lw), "text") };
                         b.top.push(boxed(vec![head, seg(l, "text")]));
@@ -630,7 +711,7 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, now:
             b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
             b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
             b.top.push(boxed(vec![bold(name, hue)]));
-            for l in crate::review::view::wrap(&q, cw.saturating_sub(2).max(1), 1 + extra) {
+            for l in wrap(&q, cw.saturating_sub(2).max(1), 1 + extra) {
                 b.top.push(boxed(vec![seg(l, "text")]));
             }
             b.bottom.extend(kid_parts(a, kn, cw, now));
@@ -638,10 +719,10 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, now:
         Mood::Done | Mood::Idle => {
             let s = said(t, text, now, paragraph);
             let reply = |n: usize| if s.is_empty() { vec![part(cw, vec![seg("nothing said yet", sl::PLACEHOLDER)], vec![])] } else { lines(&s, cw, n, DIM, cw) };
-            if h < FULL_H {
+            if form < FULL_H {
                 b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
                 if h >= 2 {
-                    b.top.extend(reply(h - 1));
+                    b.top.extend(reply((h - 1).min(REPLY_LINES)));
                 }
                 return b;
             }

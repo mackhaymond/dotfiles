@@ -1231,11 +1231,104 @@ fn a_long_line_wraps_then_is_cut() {
         check_bounds("long", &f);
         let f = ov::layout(&v, &Content::default(), w, h, &opts(Some("@3")));
         let q = rows_of(&f, "@3");
-        let told: Vec<&String> = q[3..].iter().filter(|l| !l.trim().trim_start_matches('▎').trim().is_empty()).collect();
-        assert!(q[2].contains("ASKS YOU") && (1..=6).contains(&told.len()), "{w}x{h}: {q:?}");
-        let all = told.iter().map(|l| l.trim().trim_start_matches('▎').trim()).collect::<Vec<_>>().join(" ");
+        // (Full form: the label on a row of its own; compact: beside the
+        // question's first line.)
+        let k = q.iter().position(|l| l.contains("ASKS YOU")).unwrap_or_else(|| panic!("{w}x{h}: {q:?}"));
+        let told: Vec<String> = q[k..].iter().map(|l| l.replace("ASKS YOU", "").trim().trim_start_matches('▎').trim().to_string()).filter(|l| !l.is_empty()).collect();
+        assert!((1..=6).contains(&told.len()), "{w}x{h}: {q:?}");
+        let all = told.join(" ");
         assert!(all.ends_with('…') || all.ends_with("another row"), "{w}x{h}: {q:?}");
     }
+}
+
+/// The title an agent has (cards, kids, needs and all).
+fn title_of(v: &ViewModel, win: &str) -> String {
+    v.agents().chain(&v.pinned).chain(&v.desk).chain(v.needs.iter().map(|n| &n.agent)).find(|a| a.window_id == win).map(|a| a.title.clone()).unwrap_or_default()
+}
+
+/// Whether `key`'s card is in its full form: the title on a row of its own
+/// under the meta line (compact: on the meta line).
+fn full_form(f: &OFrame, v: &ViewModel, key: &str) -> Option<bool> {
+    let t: String = title_of(v, key).chars().take(10).collect();
+    if t.is_empty() {
+        return None;
+    }
+    let r = rows_of(f, key);
+    Some(r.len() >= 2 && r[1].trim_start_matches('▎').trim_start().starts_with(&t))
+}
+
+/// Every card of a band has the same form, also when the band's rows come
+/// out of different heights (the spare rows only add lines).
+#[test]
+fn a_band_has_one_form() {
+    let mut uneven = 0;
+    let mut cases: Vec<(String, ViewModel, Content, (u16, u16))> = Vec::new();
+    for (wk, i) in [(1, 9), (10, 2), (4, 4), (6, 6), (0, 6), (4, 0), (6, 0), (2, 0), (1, 0)] {
+        for s in [(150, 30), (120, 22), (200, 50)] {
+            let (v, c) = day(wk, i);
+            cases.push((format!("day({wk}, {i})"), v, c, s));
+        }
+    }
+    for s in [(197, 62), (60, 24), (132, 40), (80, 30)] {
+        cases.push(("crowd(8, 9)".into(), v_of(crowd(8, 9)), texts(), s));
+        cases.push(("families".into(), timed(), texts(), s));
+    }
+    for (name, v, c, (w, h)) in &cases {
+        let f = lay_c(v, c, *w, *h);
+        for li in 0..f.lanes.len() {
+            let keys: Vec<&str> = f.grid.iter().filter(|s| s.lane == li).map(|s| s.key.as_str()).filter(|k| f.hits.iter().any(|h| h.key == *k && h.kind == HitKind::Card)).collect();
+            let forms: Vec<(&str, bool)> = keys.iter().filter_map(|k| full_form(&f, v, k).map(|b| (*k, b))).collect();
+            assert!(forms.windows(2).all(|p| p[0].1 == p[1].1), "{name} {w}x{h} lane {li}: {forms:?}\n{}", text(&f));
+            let mut ys: Vec<(u16, u16)> = keys.iter().map(|k| hit_of(&f, k)).filter(|h| !f.hits.iter().any(|k| k.kind == HitKind::Kid && k.x == h.x && k.y >= h.y && k.y <= h.y + 12)).map(|h| (h.y, h.h)).collect();
+            ys.dedup();
+            if ys.iter().any(|r| r.1 != ys[0].1) {
+                uneven += 1;
+            }
+        }
+    }
+    assert!(uneven > 0, "no case had rows of different heights: the test proves nothing");
+}
+
+/// A word wider than its line (a URL, a path, CJK with no spaces) breaks at
+/// the line's edge, never inside a grapheme, and a card grows lines for it.
+#[test]
+fn a_word_wider_than_the_line_breaks() {
+    use crate::overview::card::wrap;
+    use crate::text::wez::dwidth;
+    let url = format!("https://example.com/{}", "a1b2c3d4e5".repeat(18));
+    assert_eq!(url.len(), 200);
+    let ls = wrap(&url, 40, 10);
+    assert_eq!(ls.len(), 5, "{ls:?}");
+    assert_eq!(ls.concat(), url);
+    let ls = wrap(&url, 40, 3);
+    assert!(ls.len() == 3 && ls.iter().all(|l| dwidth(l) <= 40) && ls[2].ends_with(" …"), "{ls:?}");
+    // It starts on the line before when that has room for a few cells.
+    let ls = wrap(&format!("see {url}"), 40, 10);
+    assert!(ls[0].starts_with("see https://") && dwidth(&ls[0]) == 40, "{ls:?}");
+    let cjk = "我们已经把论文交上去了，引用也都检查过了。两个来源换成了更新的版本，其余的保持不变。";
+    let ls = wrap(cjk, 30, 10);
+    assert!(ls.len() >= 3 && ls.iter().all(|l| dwidth(l) <= 30), "{ls:?}");
+    assert_eq!(ls.concat(), cjk);
+    // A combining mark stays with its letter.
+    let e = "e\u{301}".repeat(30);
+    let ls = wrap(&e, 7, 10);
+    assert!(ls.iter().all(|l| !l.starts_with('\u{301}') && dwidth(l) <= 7), "{ls:?}");
+    assert_eq!(ls.concat(), e);
+    // On a card: what it is doing, and a question.
+    let mut rows = families();
+    let i = rows.iter().position(|r| r.split('\x1f').nth(2) == Some("@2")).unwrap();
+    rows[i] = rows[i].replace("running tests", &url);
+    let i = rows.iter().position(|r| r.split('\x1f').nth(2) == Some("@3")).unwrap();
+    rows[i] = rows[i].replace("Which deck?", cjk);
+    let v = v_of(rows);
+    let f = ov::layout(&v, &Content::default(), 197, 62, &opts(Some("@2")));
+    let r = rows_of(&f, "@2");
+    let words = r[2..bar_at(&r)].iter().filter(|l| l.contains("a1b2")).count();
+    assert!(words >= 2, "{r:?}\n{}", text(&f));
+    let q = rows_of(&f, "@3");
+    let told = q.iter().filter(|l| l.contains('的') || l.contains('了')).count();
+    assert!(told >= 2, "{q:?}\n{}", text(&f));
+    check_bounds("wide words", &f);
 }
 
 /// Input resolves against the frame ON SCREEN, and a card that only just

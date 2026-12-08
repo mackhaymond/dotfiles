@@ -658,6 +658,18 @@ fn band<'t>(f: &mut Frame, kind: Band, cols: &[Col], b: &model::Board, ts: &[&Ti
     let mut yy = y + 1;
     let mut i: usize = g.per_row[..g.off.min(g.per_row.len())].iter().sum();
     let sel = f.sel.clone();
+    // Every card of the band in one form: its shortest row's
+    // ([`card::body`]); the leftover rows only add lines.
+    let mut form = usize::MAX;
+    let mut fy = yy;
+    for (vi, &rh) in g.heights.iter().enumerate() {
+        let rh = rh.min(end.saturating_sub(fy));
+        if g.per_row.get(g.off + vi).is_none() || rh == 0 {
+            break;
+        }
+        form = form.min(usize::from(rh));
+        fy += rh + 1;
+    }
     for (vi, &rh) in g.heights.iter().enumerate() {
         let Some(&k) = g.per_row.get(g.off + vi) else { break };
         let rh = rh.min(end.saturating_sub(yy));
@@ -667,7 +679,7 @@ fn band<'t>(f: &mut Frame, kind: Band, cols: &[Col], b: &model::Board, ts: &[&Ti
         let row: Vec<&Tile> = ts[i..i + k].to_vec();
         let sp = spans(k, w);
         let text_of = |t: &Tile| texts(&t.target().window_id).or_else(|| texts(&t.agent.window_id));
-        let bodies: Vec<card::Body> = row.iter().zip(&sp).map(|(t, (_, sw))| card::body(t, text_of(t), usize::from(*sw), usize::from(rh), now)).collect();
+        let bodies: Vec<card::Body> = row.iter().zip(&sp).map(|(t, (_, sw))| card::body(t, text_of(t), usize::from(*sw), usize::from(rh), form, now)).collect();
         let top = bodies.iter().map(|b| b.top.len()).max().unwrap_or(0);
         for ((t, (sx, sw)), body) in row.iter().zip(&sp).zip(bodies) {
             let cx = x + sx;
@@ -865,7 +877,9 @@ fn chips_row(f: &mut Frame, lead: Vec<Seg>, ts: &[&Tile], bx: u16, y: u16, bw: u
     for (i, t) in ts.iter().enumerate() {
         let a = t.agent;
         let done = t.mood == Mood::Done;
-        let mut chip = vec![card::letter_seg(a, space_ink(t.space)), seg(clip(&a.title, 28), if done { "sub" } else { DIM })];
+        // (Past the letter pool, no `·` mark: the separator is one already.)
+        let mut chip = if a.letter.is_some() { vec![card::letter_seg(a, space_ink(t.space))] } else { Vec::new() };
+        chip.push(seg(clip(&a.title, 28), if done { "sub" } else { DIM }));
         if done {
             let ag = crate::text::ago(a.since, now);
             if !ag.is_empty() {
