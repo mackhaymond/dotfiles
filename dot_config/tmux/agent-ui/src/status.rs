@@ -60,6 +60,7 @@ fn ui_index(field: &str) -> Option<usize> {
         "@agent_limit_lifted" => "limit_lifted",
         "@agent_turn_start" => "turn_start",
         "@agent_turn_end" => "turn_end",
+        "@agent_turn_next" => "turn_next",
         "@agent_turn_result" => "turn_result",
         "@agent_turn_origin" => "turn_origin",
         "@agent_bg_owner" => "bg_owner",

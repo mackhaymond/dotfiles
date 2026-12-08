@@ -76,8 +76,8 @@
 //!   files IT edited), what it is doing, how full its context is.
 //! - [`diff`]: that uncommitted diff in a popup (`agent-ui diff`).
 //! - [`launch`]: ⌘E, the agent launcher popup (`agent-ui launch`).
-//! - [`overview`]: ⌥W ⇥, everything running on one full screen (`agent-ui
-//!   overview`): NEEDS YOU and every space's cards, full width.
+//! - [`overview`]: ⌥W ⇥, every agent on one full screen (`agent-ui
+//!   overview`): one list by state, what each is doing, its ETR and % done.
 //! - [`review`]: prefix O, the "review old agents" popup (`agent-ui review`).
 //! - [`git`]: `git_head` (pure file reads) and the [`GitCache`].
 //! - [`events`]: the event log reader.

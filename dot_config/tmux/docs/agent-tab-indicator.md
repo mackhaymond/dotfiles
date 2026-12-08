@@ -2572,6 +2572,39 @@ and on a child and the hook line run on private tmux servers; the watcher
 and the needs-you list on the fake harness. The tab formats, the wrapper
 and a real catppuccin render are `tests/test_agent_kids_tabs.py`.
 
+### Stop settle: no done flash between two turns (2026-12-08)
+
+Mack: "when an agent has a sub-agent that finishes, it pastes some text into
+my chat and then ends generation for a very brief moment. It shows as NEEDS
+YOU / done in the sidebar before going back to still working". Two causes,
+both a Stop that says "finished" for an agent that is not:
+
+- **A queued wake.** A subagent's hand-back or `<task-notification>` (or a
+  peer's message, or a prompt Mack queued) waits in Claude's queue when the
+  turn ends; Claude starts the next turn from it 0.01-2 s later. But
+  agent-bg-pending (and the lib's `notified_ids`) count a queued
+  notification as delivered, so the Stop wrote `done` and the tab was
+  NEEDS YOU until the next UserPromptSubmit (~0.3 s, or never when that
+  prompt's hook already ran as Mack queued it). The Stop now reads the
+  transcript's queue (`queue_waiting`: an enqueue from the last
+  `QUEUE_FRESH` = 45 s that no dequeue, remove, user record or
+  `queued_command` attachment consumed) and writes `@agent_turn_next
+  "<TE epoch> <turn id>"` beside `@agent_turn_end` (`turn_result_add`;
+  every other turn end clears it). agent-state keeps that turn open for
+  `STOP_SETTLE` = 5 s after TE (record.rs): by then the next turn's
+  UserPromptSubmit or Claude's own busy (A1's 3 s rule) carries it.
+- **A held Stop before the gear.** A Stop that held `running` for
+  background work (`@agent_bg_owner`) closed the turn, but the watcher asks
+  agent-bg-pending for the gear only on a later tick, once Claude reads
+  idle; between the two the verdicts read done. agent-state now counts such
+  a Stop as own work out for `STOP_SETTLE` s, until the gear lands.
+
+Cost: a wrong marker (7% of queued Stops over 7 days: an old enqueue nothing
+consumed) or work that drained within 5 s delays that finish by at most 5 s.
+A Stop with nothing queued and nothing held is finished at once, as before.
+Tests: `agent-state/tests/rules.rs` `pipeline_stop_settle_no_false_done`,
+`tests/test_stop_settle.py`.
+
 ## Troubleshooting
 
 - **How long is a tick?** `: > "$TMPDIR/agent-tab-watcher.$(id -u).trace"`

@@ -1,17 +1,22 @@
 //! The overview as data: THE BOARD ([`Board`]). Every agent (a spawn-tree
-//! root: a tab child rides on its root, [`Agent::nested`]) is a CARD in
-//! the column of its state ([`Col`]): NEEDS YOU (asking, failed), WORKING,
-//! DONE (finished, not seen yet), IDLE. Pins sit in their state's column
-//! like any other. Besides the cards: the shells, the spaces (their homes)
-//! and the parked count, for the shelf.
+//! root: a tab child rides on its root, [`Agent::nested`]) is in the
+//! section of its state ([`Col`]): WORKING, NEEDS YOU (asking, failed),
+//! DONE (finished, not seen yet), IDLE, drawn in [`ORDER`]. Pins and desk
+//! tabs sit in their state's section like any other. Shells are not
+//! agents: the overview never lists them (their letters still go there).
+//! Parked rows are only counted.
+//!
+//! The state is the view's (`cat`, from the one status generator's `show`
+//! verdict, as every sidebar card reads it): nothing here derives status
+//! from raw tmux options.
 //!
 //! Built from the view AS THE SIDEBAR PREPARES IT ([`prepare`]: kids folded
 //! under their roots, pins and desk tabs split out).
 //!
-//! Order inside a column: NEEDS YOU oldest first (agent-jump's order, the
+//! Order inside a section: NEEDS YOU oldest first (agent-jump's order, the
 //! view's NEEDS YOU list); the others most recently active first.
 
-use crate::bands::{self, BandOpts};
+use crate::bands;
 use crate::model::Cat;
 use crate::view::{Agent, Need, Parked, Scope, Space, ViewModel};
 
@@ -57,7 +62,7 @@ impl Mood {
     }
 }
 
-/// A column of the board, left to right.
+/// A section of the board ([`ORDER`] is the order drawn).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Col {
     Needs,
@@ -67,6 +72,7 @@ pub enum Col {
 }
 
 impl Col {
+    /// Index order of [`Board::cols`].
     pub const ALL: [Col; 4] = [Col::Needs, Col::Working, Col::Done, Col::Idle];
 
     pub fn name(self) -> &'static str {
@@ -78,7 +84,17 @@ impl Col {
         }
     }
 
-    /// The header dot's colour.
+    /// Its header's glyph (the menu's), and its colour.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Col::Needs => "◉",
+            Col::Working => "◐",
+            Col::Done => "✓",
+            Col::Idle => "○",
+        }
+    }
+
+    /// The header's colour.
     pub fn hue(self) -> &'static str {
         match self {
             Col::Needs => "yellow",
@@ -88,6 +104,11 @@ impl Col {
         }
     }
 }
+
+/// The sections top to bottom: who is working first (what the overview is
+/// for), then who needs him, then the unseen finishes, idle last (folded to
+/// one or two lines of chips).
+pub const ORDER: [Col; 4] = [Col::Working, Col::Needs, Col::Done, Col::Idle];
 
 /// One card: an agent (a spawn-tree root), its space, its NEEDS YOU entry
 /// (its own, or the one it stands in for an asking child).
@@ -110,20 +131,22 @@ impl Tile<'_> {
 /// The overview's content, before any geometry.
 #[derive(Debug, Clone, Default)]
 pub struct Board<'a> {
-    /// The cards, by column ([`Col::ALL`]'s order), each in its order.
+    /// The agents, by section (indexed by [`Col::ALL`]'s order), each in
+    /// its order.
     pub cols: [Vec<Tile<'a>>; 4],
-    /// Every shell, by space then window index.
-    pub shells: Vec<&'a Agent>,
-    /// The spaces the dock lists (each one's home), ⌘N order.
-    pub spaces: Vec<&'a Space>,
     /// The parked rows: counted, never drawn one by one.
     pub parked: Vec<&'a Parked>,
 }
 
 impl<'a> Board<'a> {
-    /// Every card, column by column.
+    /// The agents of section `c`.
+    pub fn col(&self, c: Col) -> &[Tile<'a>] {
+        &self.cols[c as usize]
+    }
+
+    /// Every agent, section by section in [`ORDER`].
     pub fn cards(&self) -> impl Iterator<Item = &Tile<'a>> {
-        self.cols.iter().flatten()
+        ORDER.into_iter().flat_map(move |c| self.cols[c as usize].iter())
     }
 }
 
@@ -163,7 +186,7 @@ fn mood(a: &Agent, need: Option<&Need>) -> Mood {
 }
 
 /// THE BOARD of a PREPARED view ([`prepare`]).
-pub fn board<'a>(vm: &'a ViewModel, o: BandOpts) -> Board<'a> {
+pub fn board(vm: &ViewModel) -> Board<'_> {
     let mut b = Board::default();
     let mut seen = std::collections::HashSet::new();
     let groups = bands::all_groups(vm);
@@ -174,8 +197,8 @@ pub fn board<'a>(vm: &'a ViewModel, o: BandOpts) -> Board<'a> {
             continue;
         }
         if a.state.is_empty() {
-            // (The client's own stateless window in the classic view: a shell.)
-            b.shells.push(a);
+            // (The client's own stateless window in the classic view: a
+            // shell, not an agent.)
             continue;
         }
         let need = vm.needs.iter().find(|n| n.agent.window_id == a.window_id);
@@ -188,14 +211,6 @@ pub fn board<'a>(vm: &'a ViewModel, o: BandOpts) -> Board<'a> {
     for c in &mut b.cols[1..] {
         c.sort_by_key(|t| (t.agent.since.is_none(), std::cmp::Reverse(t.agent.since), id(t)));
     }
-    for sp in &groups {
-        for s in bands::shells_of(sp, o.shells) {
-            if seen.insert(s.window_id.as_str()) {
-                b.shells.push(s);
-            }
-        }
-    }
-    b.spaces = bands::space_list(vm);
     b.parked = vm.parked.iter().collect();
     b
 }

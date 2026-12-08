@@ -22,17 +22,13 @@ use crate::view::{Core, ViewModel};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// What the board draws besides the view.
+/// What the list draws besides the view.
 #[derive(Debug, Clone, Default)]
 pub struct Content {
-    /// What each agent said (kids too), by window id: its cards' second line.
+    /// What each agent said (kids too), by window id: its card's second
+    /// line when it has no report of its own (its last step, the first
+    /// sentence of its reply).
     pub texts: HashMap<String, AgentText>,
-    /// The live pane: the selected agent's capture (window id, lines), or
-    /// the last one's until it lands.
-    pub peek: Option<(String, Vec<crate::ansi::StyledLine>)>,
-    /// The window whose last capture failed (its pane gone): the live pane
-    /// says so until a capture of it lands.
-    pub gone: Option<String>,
 }
 
 pub struct Feed {
@@ -91,7 +87,7 @@ impl Feed {
     }
 
     /// What every agent of `view` (kids too) said, from the insights
-    /// filled in; `into`'s peek kept.
+    /// filled in.
     pub fn content(&mut self, view: &ViewModel, into: &mut Content) {
         into.texts.clear();
         let agents = view.spaces.iter().flat_map(|s| s.agents.iter()).chain(view.needs.iter().map(|n| &n.agent));

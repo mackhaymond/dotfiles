@@ -132,11 +132,14 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual(r.stdout, "progress 60%%, ~12m left: wiring on %s\n" % self.awin)
         epoch = int(self.opt(self.awin).split(" ")[1])
         self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), str(epoch + 12 * 60))
-        # --etr=MIN, after the label, half up, a trailing "m"; over a day is a day.
+        # --etr=MIN, after the label, half up, a trailing "m"; over a day is a
+        # day; under a minute is 1 (never a deadline at the report's own moment,
+        # which the sidebar would show as over at once).
         for args, mins, words in ((["61", "x", "--etr=12.5"], 13, "~13m left"),
                                   (["--etr", "95m", "62", "y"], 95, "~1h35 left"),
                                   (["63", "z", "--until", "90", "--etr", "99999"], 1440, "~24h left"),
-                                  (["64", "--etr", "0"], 0, "~1m left")):
+                                  (["64", "--etr", "0"], 1, "~1m left"),
+                                  (["64", "--etr", "0.4"], 1, "~1m left")):
             r = self.run_cli(*args)
             self.assertEqual(r.returncode, 0, (args, r.stderr))
             self.assertIn(words, r.stdout.split("\n")[0])
@@ -156,7 +159,7 @@ class AgentProgress(unittest.TestCase):
         self.assertIn("--etr MIN is required", r.stderr)
         self.assertRegex(self.opt(self.awin), r"^65 ")
         self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), eta)
-        self.assertEqual([l["etr"] for l in self.log_lines()], [12, 13, 95, 1440, 0, 3])
+        self.assertEqual([l["etr"] for l in self.log_lines()], [12, 13, 95, 1440, 1, 1, 3])
 
     def test_fractional_pct_floors(self):
         r = self.run_cli("--etr=5", "4.5", "x", "--until", "60.9")

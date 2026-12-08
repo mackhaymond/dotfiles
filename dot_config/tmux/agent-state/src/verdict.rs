@@ -347,11 +347,19 @@ fn plural(n: u32, one: &str, many: &str) -> String {
 /// subagent term out (pausable / stopped_for_pause exclude kids).
 fn working_terms(rec: &Record, with_kids: bool) -> Vec<String> {
     let mut t = Vec::new();
+    // The STOP SETTLE terms (record.rs) say which Stop verdict holds.
     if rec.turn.open {
-        t.push("turn running".to_string());
+        t.push(if rec.settle == crate::record::Settle::Queued { "turn running (next queued)" } else { "turn running" }.to_string());
     }
     if rec.work.own {
-        t.push("own background work out".to_string());
+        t.push(
+            if rec.settle == crate::record::Settle::Held && !rec.work.gear && !rec.h_busy_fresh {
+                "own background work out (Stop held)"
+            } else {
+                "own background work out"
+            }
+            .to_string(),
+        );
     }
     let kids = rec.kids.running + rec.kids.asking;
     if with_kids && kids > 0 {

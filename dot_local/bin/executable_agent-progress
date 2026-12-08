@@ -62,8 +62,10 @@ cap99() {
 }
 
 # A non-negative number of minutes rounded to the nearest whole minute (half
-# up: "12.5" reads as 13), leading zeros dropped, capped at ETR_MAX. Fails
-# for anything else (negatives, words, "1e3", ".").
+# up: "12.5" reads as 13), leading zeros dropped, clamped to 1..ETR_MAX
+# (under a minute is 1, as in the progress tool: a deadline at the report's
+# own moment would show an on-time agent as over at once). Fails for anything
+# else (negatives, words, "1e3", ".").
 minutes() {
     local i="$1" f=""
     case "$1" in *.*) i=${1%%.*} f=${1#*.} ;; esac
@@ -74,6 +76,7 @@ minutes() {
         case "$f" in [5-9]*) v=$((v + 1)) ;; esac
         [ "$v" -gt "$ETR_MAX" ] && v=$ETR_MAX
     fi
+    [ "$v" -lt 1 ] && v=1
     printf '%s' "$v"
 }
 

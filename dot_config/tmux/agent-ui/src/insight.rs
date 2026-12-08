@@ -81,7 +81,7 @@
 //!   are parsed, newest first, until both are had; a new prompt clears
 //!   them, a read that says neither keeps them. No sidebar card draws them.
 //!
-//! **For the overview** (its board cards' second line). An [`Insight`]
+//! **For the overview** (its cards' second line). An [`Insight`]
 //! made by an [`Engine`] here (`Insights::home()`,
 //! `Engine::home().update(..)`) has `final_text` / `last_step` filled; the
 //! overview runs an engine of its own for them. The board ([`Board`])

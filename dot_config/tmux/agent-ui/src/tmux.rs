@@ -281,7 +281,7 @@ impl Tmux {
 /// `progress_eta` (`@agent_progress_eta`: the progress report's ETR as a
 /// deadline, unix seconds, [`crate::progress::Report::eta`]).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 70] = [
+pub const FIELDS: [&str; 71] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -290,7 +290,7 @@ pub const FIELDS: [&str; 70] = [
     "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "ask_from", "pause_voided",
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
-    "kept", "kept_asked", "progress_eta",
+    "kept", "kept_asked", "progress_eta", "turn_next",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -312,7 +312,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 70] = [
+pub const FORMATS: [&str; 71] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -327,7 +327,7 @@ pub const FORMATS: [&str; 70] = [
     "#{@snooze_back}", "#{@agent_progress}", "#{@agent_turn_start}",
     "#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}", "#{@agent_bg_owner}",
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
-    "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}",
+    "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -1306,7 +1306,7 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 1], FORMATS[FIELDS.len() - 1]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!((FIELDS[FIELDS.len() - 2], FORMATS[FIELDS.len() - 2]), ("progress_eta", "#{@agent_progress_eta}"));
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
@@ -1417,7 +1417,7 @@ pub(crate) mod tests {
         assert_eq!((w.session.as_str(), w.label.as_str()), ("日本", "🫠 x\tz"));
     }
 
-    /// A row from an older format (69 fields, before `progress_eta`; 57,
+    /// A row from an older format (70 fields, before `turn_next`; 69, before `progress_eta`; 57,
     /// before `progress` and
     /// `turn_start`; 56, before `snooze_back`; 53,
     /// before `spawn_task`,
@@ -1431,11 +1431,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 70);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 71] {
+        assert_eq!(FIELDS.len(), 71);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 72] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 70].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 71].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1517,7 +1517,7 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 3], FORMATS[FIELDS.len() - 2]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((FORMATS[FIELDS.len() - 4], FORMATS[FIELDS.len() - 3]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
@@ -1598,7 +1598,7 @@ pub(crate) mod tests {
     fn progress_tail() -> String {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
             "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_kept}", "#{@agent_kept_asked}",
-            "#{@agent_progress_eta}"]
+            "#{@agent_progress_eta}", "#{@agent_turn_next}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

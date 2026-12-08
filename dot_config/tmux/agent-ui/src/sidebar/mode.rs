@@ -144,16 +144,27 @@ impl Ask {
 
 const USAGE: &str = "usage: agent-ui sidebar-mode <cycle|full|compact|rail|auto> [--client <tty>]";
 
-/// The one read: `display-message -p [-c <client>]` of the client's window
-/// id, its pin, the client's tty and its window's wide flag (US-separated).
-/// (tmux 3.7 answers a `-c` naming no client for its best client instead
-/// of failing: the tty says which one answered.)
+/// The one read: `display-message -p [-c <client> -t '<client>:']` of the
+/// client's window id, its pin, the client's tty and its window's wide
+/// flag, then the session the format ran in and the client's own session
+/// (US-separated).
+///
+/// `-c` alone does NOT pick the window: with no `-t`, display-message
+/// formats against the caller's pane, or (outside tmux, as the WezTerm
+/// sidebar runs it) tmux's best session, the most recently active one, and
+/// fills `#{client_tty}` from tmux's best client whatever `-c` names
+/// (measured on tmux 3.8: after a `new-session -d`, the new session's
+/// window came back with our tty). `-t '<tty>:'` targets the client's own
+/// session, so the window, its pin and the tty are all the client's. A tty
+/// that names no client exits 0 with every field empty, which
+/// [`parse_read`] rejects (no window id). The tty and the two sessions are
+/// still checked ([`Read::is_client`]).
 pub fn read_command(client: Option<&str>) -> Vec<String> {
     let mut v: Vec<String> = vec!["display-message".into(), "-p".into()];
     if let Some(c) = client {
-        v.extend(["-c".into(), c.to_string()]);
+        v.extend(["-c".into(), c.to_string(), "-t".into(), format!("{c}:")]);
     }
-    v.push(format!("#{{window_id}}{US}#{{{PIN_OPTION}}}{US}#{{client_tty}}{US}{WIDE_FORMAT}"));
+    v.push(format!("#{{window_id}}{US}#{{{PIN_OPTION}}}{US}#{{client_tty}}{US}{WIDE_FORMAT}{US}#{{session_name}}{US}#{{client_session}}"));
     v
 }
 
@@ -166,6 +177,19 @@ pub struct Read {
     /// The client that answered ("" when tmux had none).
     pub tty: String,
     pub wide: bool,
+    /// The session the format ran in (its name), and the answering
+    /// client's own ("" when tmux had none). (tmux has no
+    /// `client_session_id`: names, unique per server.)
+    pub session: String,
+    pub client_session: String,
+}
+
+impl Read {
+    /// tmux answered for `client` itself, in its own session: the window
+    /// is the one `client` shows.
+    pub fn is_client(&self, client: &str) -> bool {
+        self.tty == client && !self.session.is_empty() && self.session == self.client_session
+    }
 }
 
 /// [`read_command`]'s output → what it read. None unless the window is an
@@ -173,17 +197,19 @@ pub struct Read {
 pub fn parse_read(out: &str) -> Option<Read> {
     let line = out.lines().next()?;
     let mut p = line.split(US);
-    let (win, pin, tty, wide) = (p.next()?, p.next()?, p.next().unwrap_or(""), p.next().unwrap_or(""));
-    win.starts_with('@').then(|| Read { window: win.into(), pin: Mode::parse(pin), tty: tty.into(), wide: wide.contains('1') })
+    let (win, pin) = (p.next()?, p.next()?);
+    let mut next = || p.next().unwrap_or("").to_string();
+    let (tty, wide, session, client_session) = (next(), next(), next(), next());
+    win.starts_with('@').then(|| Read { window: win.into(), pin: Mode::parse(pin), tty, wide: wide.contains('1'), session, client_session })
 }
 
 /// The live sidebar's quick read on a focus notice: [`read_command`]`(Some(client))`'s
 /// output → the mode the client's window shows ([`resolve`]). None unless
-/// tmux answered for that very client (it answers a `-c` naming no client
-/// for its best one) with a window id.
+/// tmux answered for that very client in its own session
+/// ([`Read::is_client`]) with a window id.
 pub fn probe(out: &str, client: &str) -> Option<Mode> {
     let r = parse_read(out)?;
-    (r.tty == client).then(|| resolve(r.pin, r.wide))
+    r.is_client(client).then(|| resolve(r.pin, r.wide))
 }
 
 /// Set (`-wq`) or drop (`-wqu`) window `win`'s pin.
@@ -243,10 +269,11 @@ pub fn set(tmux: &Tmux, ask: Ask, client: Option<&str>) -> Result<(String, Mode)
     if !o.ok() {
         return Err(format!("tmux: {}", o.stderr.trim()));
     }
-    let Read { window: win, pin, tty, wide } = parse_read(&o.stdout).ok_or_else(|| format!("no window: {:?}", o.stdout.trim()))?;
-    if let Some(c) = client.filter(|c| *c != tty) {
+    let r = parse_read(&o.stdout).ok_or_else(|| format!("no window: {:?}", o.stdout.trim()))?;
+    if let Some(c) = client.filter(|c| !r.is_client(c)) {
         return Err(format!("no client {c}"));
     }
+    let Read { window: win, pin, wide, .. } = r;
     let new = ask.new_pin(pin, wide);
     if new != pin {
         let o = tmux.run(&pin_command(&win, new)).map_err(|e| format!("tmux: {e:?}"))?;
@@ -375,13 +402,20 @@ mod tests {
 
     #[test]
     fn the_read_and_the_write() {
-        assert_eq!(read_command(Some("/dev/ttys3")), ["display-message", "-p", "-c", "/dev/ttys3",
-            &format!("#{{window_id}}\x1f#{{@sidebar_mode_pin}}\x1f#{{client_tty}}\x1f{WIDE_FORMAT}")]);
+        // A client given: `-t '<tty>:'` too, so the window is the client's
+        // own session's, not the caller's or tmux's best session's.
+        assert_eq!(read_command(Some("/dev/ttys3")), ["display-message", "-p", "-c", "/dev/ttys3", "-t", "/dev/ttys3:",
+            &format!("#{{window_id}}\x1f#{{@sidebar_mode_pin}}\x1f#{{client_tty}}\x1f{WIDE_FORMAT}\x1f#{{session_name}}\x1f#{{client_session}}")]);
         assert_eq!(read_command(None).len(), 3);
-        let read = |w: &str, pin, tty: &str, wide| Some(Read { window: w.into(), pin, tty: tty.into(), wide });
-        assert_eq!(parse_read("@4\x1frail\x1f/dev/t\x1f1\n"), read("@4", Some(Mode::Rail), "/dev/t", true));
-        assert_eq!(parse_read("@4\x1f\x1f/dev/t\x1f\n"), read("@4", None, "/dev/t", false));
-        assert_eq!(parse_read("@4\x1fjunk\x1f\x1f11"), read("@4", None, "", true));
+        let read = |w: &str, pin, tty: &str, wide, s: &str, cs: &str| Some(Read { window: w.into(), pin, tty: tty.into(), wide, session: s.into(), client_session: cs.into() });
+        assert_eq!(parse_read("@4\x1frail\x1f/dev/t\x1f1\x1f$1\x1f$1\n"), read("@4", Some(Mode::Rail), "/dev/t", true, "$1", "$1"));
+        assert_eq!(parse_read("@4\x1f\x1f/dev/t\x1f\x1f$2\x1f$1\n"), read("@4", None, "/dev/t", false, "$2", "$1"));
+        assert_eq!(parse_read("@4\x1fjunk\x1f\x1f11"), read("@4", None, "", true, "", ""));
+        // Ours only for our tty in our own session.
+        let r = parse_read("@4\x1f\x1f/dev/t\x1f\x1f$1\x1f$1").unwrap();
+        assert!(r.is_client("/dev/t") && !r.is_client("/dev/u"));
+        assert!(!parse_read("@4\x1f\x1f/dev/t\x1f\x1f$2\x1f$1").unwrap().is_client("/dev/t"));
+        assert!(!parse_read("@4\x1f\x1f/dev/t\x1f").unwrap().is_client("/dev/t"));
         assert_eq!((parse_read(""), parse_read("\x1f\x1f\x1f")), (None, None));
         assert_eq!(pin_command("@4", Some(Mode::Rail)), ["set-option", "-wq", "-t", "@4", PIN_OPTION, "rail"]);
         assert_eq!(pin_command("@4", None), ["set-option", "-wqu", "-t", "@4", PIN_OPTION]);
@@ -391,11 +425,16 @@ mod tests {
     /// only when tmux answered for that client.
     #[test]
     fn the_probe_reads_the_clients_mode() {
-        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f1\n", "/dev/t"), Some(Mode::Compact));
-        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f\n", "/dev/t"), Some(Mode::Full));
-        assert_eq!(probe("@4\x1frail\x1f/dev/t\x1f1\n", "/dev/t"), Some(Mode::Rail));
+        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f1\x1f$1\x1f$1\n", "/dev/t"), Some(Mode::Compact));
+        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f\x1f$1\x1f$1\n", "/dev/t"), Some(Mode::Full));
+        assert_eq!(probe("@4\x1frail\x1f/dev/t\x1f1\x1f$1\x1f$1\n", "/dev/t"), Some(Mode::Rail));
         // Another client answered (ours is gone): nothing.
-        assert_eq!(probe("@4\x1f\x1f/dev/other\x1f1\n", "/dev/t"), None);
+        assert_eq!(probe("@4\x1f\x1f/dev/other\x1f1\x1f$1\x1f$1\n", "/dev/t"), None);
+        // Our tty, but the window of a session that is not the client's
+        // (tmux's best session, the caller's): nothing.
+        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f1\x1f$3\x1f$1\n", "/dev/t"), None);
+        // An old tmux with no session fields: nothing rather than a guess.
+        assert_eq!(probe("@4\x1f\x1f/dev/t\x1f1\n", "/dev/t"), None);
         assert_eq!((probe("", "/dev/t"), probe("no server\n", "/dev/t")), (None, None));
     }
 }

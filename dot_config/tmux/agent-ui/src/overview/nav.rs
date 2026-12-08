@@ -1,16 +1,15 @@
-//! Moving around the board: the selection (a card's key, so it holds
+//! Moving around the list: the selection (a card's key, so it holds
 //! across redraws), the keys, the clicks. Pure but for [`Effects`].
 //!
 //! Everything resolves against the frame ON SCREEN ([`Shown`]), never one
 //! laid out but not painted yet: a key or a press was aimed at what he saw.
 //!
-//! - ← →: the next non-empty column that way, at the same row where it has
-//!   one (else its last card); ↑ ↓: the card above, below in the column.
-//!   (The list: ↑ ↓ walk it.)
+//! - ↑ ↓: the card above, below in the list.
 //! - A letter (`;` + a letter for an overflow one): selects that agent's
-//!   card; when it has none (a kid, a shell), goes straight there.
-//! - ⇥ / ⇧⇥: the next / previous card, NEEDS YOU's first, wrapping.
-//! - ⏎, or a press on a card or the live pane: close and go there
+//!   card; when it has none (an idle agent, a kid, a shell), goes straight
+//!   there.
+//! - ⇥ / ⇧⇥: the next / previous card, wrapping.
+//! - ⏎, or a press on a card, a kid's row or an idle chip: close and go there
 //!   ([`Effects::go`]). A press on what only just moved under the pointer
 //!   ([`crate::answer::SETTLE`]) does nothing. A go that fails stays open
 //!   and says why on the header.
@@ -19,7 +18,7 @@
 //! - A paste (a burst of printable keys) does nothing ([`Nav::handle`]).
 
 use super::card::letter_text;
-use super::render::{Frame, Mode};
+use super::render::Frame;
 use crate::menu::keys::Key;
 use crate::menu::letters::Letter;
 use crate::review::view::{LEFT, RIGHT};
@@ -243,50 +242,17 @@ impl Nav {
         self.enter_target(&t, fx)
     }
 
-    /// An arrow: within the sub-column (↑ ↓; past the first or last card
-    /// drawn the column scrolls), to the neighbouring sub-column, else the
-    /// next non-empty column, at the same row on screen (← →).
+    /// ↑ ↓: the card above, below in the list (no wrap; the next frame
+    /// scrolls it into view). ← → do nothing.
     fn step(&mut self, d: Dir, f: &Frame) -> bool {
-        let Some((c, i)) = self.sel.as_deref().and_then(|k| f.place(k)) else {
-            self.sel = f.cols.iter().flatten().next().cloned();
+        let Some(i) = self.sel.as_deref().and_then(|k| f.place(k)) else {
+            self.sel = f.order.first().cloned();
             return false;
         };
-        // A column's scroll, sub-columns, cards per sub-column and cards.
-        let grid = |c: usize| (f.offs[c], f.subs[c].max(1), f.per[c].max(1), f.cols[c].len());
-        let (off, k, per, _) = grid(c);
-        let rel = i.saturating_sub(off);
-        let (s, row) = (rel / per, rel % per);
-        // Sub-column `s` of column `c`'s card at `row` (its last when
-        // shorter), while it has any drawn.
-        let at = |c: usize, s: usize| {
-            let (off, k, per, n) = grid(c);
-            let a = off + s * per;
-            (s < k && a < n).then(|| &f.cols[c][(a + row).min((a + per).min(n) - 1)])
-        };
-        let to = match (d, f.mode) {
-            (Dir::Up | Dir::Down, Mode::List) => {
-                let all: Vec<&String> = f.cols.iter().flatten().collect();
-                let at = f.cols[..c].iter().map(Vec::len).sum::<usize>() + i;
-                let j = if d == Dir::Up { at.checked_sub(1) } else { Some(at + 1) };
-                j.and_then(|j| all.get(j).copied())
-            }
-            (Dir::Up, _) => (row > 0 || rel == 0).then(|| i.checked_sub(1)).flatten().map(|j| &f.cols[c][j]),
-            (Dir::Down, _) => ((rel + 1) % per != 0 || rel + 1 == k * per).then(|| f.cols[c].get(i + 1)).flatten(),
-            (_, Mode::List) => None,
-            // Past the first or last sub-column drawn, a column of several
-            // scrolls one sub-column; past its ends, the next column.
-            (Dir::Left, _) => s
-                .checked_sub(1)
-                .and_then(|s| at(c, s))
-                .or_else(|| (k > 1 && s == 0 && off > 0).then(|| &f.cols[c][i.saturating_sub(per)]))
-                .or_else(|| {
-                    let k = (0..c).rev().find(|&k| !f.cols[k].is_empty())?;
-                    let (off, subs, per, n) = grid(k);
-                    at(k, ((n - off).min(subs * per) - 1) / per)
-                }),
-            (Dir::Right, _) => at(c, s + 1)
-                .or_else(|| (k > 1 && s + 1 == k && off + k * per < f.cols[c].len()).then(|| &f.cols[c][(i + per).min(f.cols[c].len() - 1)]))
-                .or_else(|| (c + 1..4).find(|&k| !f.cols[k].is_empty()).and_then(|k| at(k, 0))),
+        let to = match d {
+            Dir::Up => i.checked_sub(1).and_then(|j| f.order.get(j)),
+            Dir::Down => f.order.get(i + 1),
+            Dir::Left | Dir::Right => None,
         };
         if let Some(k) = to {
             self.sel = Some(k.clone());
@@ -294,10 +260,10 @@ impl Nav {
         false
     }
 
-    /// ⇥: every card in column order (NEEDS YOU's first), wrapping; `by`
-    /// steps from the selection.
+    /// ⇥: every card in list order, wrapping; `by` steps from the
+    /// selection.
     fn cycle(&mut self, by: i32, f: &Frame) -> bool {
-        let ring: Vec<&String> = f.cols.iter().flatten().collect();
+        let ring: Vec<&String> = f.order.iter().collect();
         if ring.is_empty() {
             return false;
         }

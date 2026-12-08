@@ -34,7 +34,7 @@ Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
 Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, kept, home, kids busy · nothing returned, inbox view: lands where you came from, else the next row
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
-Jump	⌥W ⇥	Overview: everything running, full screen	jump	Tab	⏎ jumps · esc or ⌥W ⇥ closes
+Jump	⌥W ⇥	Overview: every agent, what it's doing, ETR and %	jump	Tab	↑↓ ⇥ move · a-z selects · ⏎ jumps · esc or ⌥W ⇥ closes
 Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused · inbox view: lands where you came from, else the next row
 Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · inbox view: lands as a close does
 Jump	⌘ + ⌘	Appshot: front window into an agent tab			last-used tab (60 s) else new desk tab; any app (Karabiner)

@@ -659,6 +659,8 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
     let class = if hue.is_some() { Class::Live } else { Class::Idle };
     // (Done: its colour is its done mark, no `✓` beside it.)
     let pct = a.progress_cell(k.now).filter(|c| *c != crate::progress::Cell::Done);
+    // A [`stat_card`] ([`It::stat`]).
+    let mut stat = false;
     let c = if k.rail {
         let edge = match pin {
             _ if mine => seg(RAIL_HEAVY, MINE_HUE),
@@ -678,15 +680,35 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         // exact shape ([`etr_tail`]); else on a row of its own under the
         // name ([`stat_card`]: 14 columns never have the room). The ETR is
         // always shown while the card has more than its one-row form.
+        //
+        // Which of the two is decided at the WIDEST the tail gets as the
+        // clock runs ([`etr_tail`]'s probe: `~1h05`, an old `~42`), not at
+        // this minute's text: `~10m` → `~9m` (or `42` → `~42`) never flips
+        // the card between them, so its height holds from tick to tick.
         let etr = a.etr(k.now);
-        let inline = etr_tail(pct, etr, w.saturating_sub(dwidth(&cap.text))).and_then(|tail| {
-            let with = card(w, cap.clone(), Vec::new(), &title, &style, tail);
-            let shape = |c: &Card| (c.forms.iter().map(Vec::len).collect::<Vec<_>>(), c.rough.clone());
-            (shape(&with) == shape(&plain)).then_some(with)
+        let shape = |c: &Card| (c.forms.iter().map(Vec::len).collect::<Vec<_>>(), c.rough.clone());
+        let inline = etr_tail(pct, etr, w.saturating_sub(dwidth(&cap.text))).and_then(|(tail, probe)| {
+            let widest = card(w, cap.clone(), Vec::new(), &title, &style, probe.clone());
+            (shape(&widest) == shape(&plain)).then(|| {
+                // This minute's text, when it keeps that shape too (more
+                // room: it nearly always does); else the probe's spacing.
+                let with = card(w, cap.clone(), Vec::new(), &title, &style, tail);
+                if shape(&with) == shape(&plain) {
+                    with
+                } else {
+                    widest
+                }
+            })
         });
         match (inline, pct, etr) {
             (Some(with), ..) => with,
-            (None, Some(c), Some(e)) => stat_card(w, cap, &title, &style, plain, c, e),
+            (None, Some(c), Some(e)) => match stat_card(w, cap, &title, &style, &plain, c, e) {
+                Some(s) => {
+                    stat = true;
+                    s
+                }
+                None => plain,
+            },
             _ => plain,
         }
     };
@@ -700,8 +722,16 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         }
     };
     let mut it = It::of(c, class, urgency(a, k), &done);
+    it.stat = stat;
     // (The rail's % row is only ever given back, [`rail_card`].)
     it.size = usize::from(!k.rail && if class == Class::Idle { level < 1 } else { level < LAST }).min(it.forms.len() - 1);
+    // A stat card's name cut on its one line: at the level that gives every
+    // idle card its two lines, its two-line name too (a live cut name comes
+    // before an idle one; the next level sheds this row first, and [`fill`]
+    // gives it back first).
+    if stat && level < 1 && it.rough.get(1) == Some(&true) {
+        it.size = 2.min(it.forms.len() - 1);
+    }
     it.cover(a);
     it.forms.iter_mut().for_each(|f| f[0].anim = turns);
     // (A selected card is solid mauve whatever its state.)
@@ -724,15 +754,32 @@ fn pct_tail(pct: Option<crate::progress::Cell>) -> Vec<Seg> {
 /// is drawn ([`etr_tail`]).
 const ETR_NAME_ROOM: usize = 6;
 
+/// The cells an ETR ([`etr_seg`], its leading space with it) takes at its
+/// widest under ten hours (` ~1h05`, ` +1h05`): what a COMPACT card plans
+/// its first row for, whatever this minute's text ([`etr_tail`]).
+const ETR_WIDEST: usize = 6;
+
+/// The cells a working card's number ([`pct_short`]) plans for: an old
+/// one's `~42` (fresh `42` turns old as the clock runs), `100`.
+const PCT_WIDEST: usize = 3;
+
 /// COMPACT: a working card's [`pct_tail`] with its ETR right before the
 /// number (` ~12m 42`, [`etr_seg`]; ` +3m` peach once over: the number
 /// keeps its column), when it has one and the first row still keeps
 /// [`ETR_NAME_ROOM`] of its `room` cells (past the cap) for the name; None
-/// otherwise. It is the first thing to go.
-fn etr_tail(pct: Option<crate::progress::Cell>, etr: Option<crate::progress::Etr>, room: usize) -> Option<Vec<Seg>> {
+/// otherwise. It is the first thing to go. → (the tail, the same tail
+/// padded to its widest, [`ETR_WIDEST`] and [`PCT_WIDEST`]): the card
+/// decides by the padded one, so a minute's tick (`~10m` → `~9m`) or a
+/// number turning old never changes its shape. The room check is the
+/// padded one's for the same reason.
+fn etr_tail(pct: Option<crate::progress::Cell>, etr: Option<crate::progress::Etr>, room: usize) -> Option<(Vec<Seg>, Vec<Seg>)> {
     let (c, e) = (pct?, etr?);
-    let t = vec![etr_seg(c, e, PCT_DIM), seg(" ", "text"), pct_short(c, PCT_DIM, 0)];
-    (room >= width(&t) + ETR_NAME_ROOM).then_some(t)
+    let es = etr_seg(c, e, PCT_DIM);
+    let mut wide = es.clone();
+    wide.text = format!("{:>1$}", es.text, ETR_WIDEST);
+    let t = vec![es, seg(" ", "text"), pct_short(c, PCT_DIM, 0)];
+    let probe = vec![wide, seg(" ", "text"), pct_short(c, PCT_DIM, PCT_WIDEST)];
+    (room >= width(&probe) + ETR_NAME_ROOM).then_some((t, probe))
 }
 
 /// COMPACT: a working card whose first row has no room for its ETR: the
@@ -740,12 +787,12 @@ fn etr_tail(pct: Option<crate::progress::Cell>, etr: Option<crate::progress::Etr
 /// (`   ~12m 42`), so the name keeps its whole first row. Forms: `plain`'s
 /// one row (the number alone at its end: what is left when rows run out,
 /// `rough` so [`fill`] gives the row back first), then the name on one line
-/// and on two, each with the stat row under it. `plain` itself when the
-/// card is too narrow for the stat row.
-fn stat_card(w: usize, cap: Seg, name: &str, style: &dyn Fn(String) -> Seg, plain: Card, c: crate::progress::Cell, e: crate::progress::Etr) -> Card {
+/// and on two, each with the stat row under it. None (`plain` stays) when
+/// the card is too narrow for the stat row at its widest.
+fn stat_card(w: usize, cap: Seg, name: &str, style: &dyn Fn(String) -> Seg, plain: &Card, c: crate::progress::Cell, e: crate::progress::Etr) -> Option<Card> {
     let stat = vec![etr_seg(c, e, PCT_DIM), seg(" ", "text"), pct_short(c, PCT_DIM, 0)];
-    if w < width(&stat) {
-        return plain;
+    if w < ETR_WIDEST.max(width(&stat[..1])) + 1 + PCT_WIDEST.max(width(&stat[2..])) {
+        return None;
     }
     let under = seg(" ".repeat(dwidth(&cap.text).min(w - width(&stat))), "text");
     let stat = Row::new(fit(w, vec![under], stat, None));
@@ -757,7 +804,7 @@ fn stat_card(w: usize, cap: Seg, name: &str, style: &dyn Fn(String) -> Seg, plai
         out.forms.push(rows);
         out.rough.push(rough);
     }
-    out
+    Some(out)
 }
 
 /// A RAIL card: its one row, and, when it has a % cell, a second form with
@@ -1097,11 +1144,15 @@ struct It {
     /// An ACTIVE card (COMPACT): its state's colour and what it is tinted
     /// over ([`zebra`] paints its rows).
     tint: Option<(Hue, Hue)>,
+    /// A working card's [`stat_card`]: its form 1 is the name on ONE line
+    /// over the stat row, so a cut name there is a live card's cut name
+    /// ([`fill`] gives it its two-line form first).
+    stat: bool,
 }
 
 impl It {
     fn new(row: Row, urgency: u8, count: usize) -> It {
-        It { forms: vec![vec![row]], rough: vec![false], size: 0, shown: true, class: Class::Other, urgency, count, unfold: Vec::new(), tint: None }
+        It { forms: vec![vec![row]], rough: vec![false], size: 0, shown: true, class: Class::Other, urgency, count, unfold: Vec::new(), tint: None, stat: false }
     }
 
     /// A header, drawn when `shown`.
@@ -1127,7 +1178,7 @@ impl It {
     /// A card's forms, each row through `done` (its background, its click).
     fn of(c: Card, class: Class, urgency: u8, done: &dyn Fn(Row) -> Row) -> It {
         let forms = c.forms.into_iter().map(|f| f.into_iter().map(done).collect()).collect();
-        It { forms, rough: c.rough, class, urgency, count: 1, size: 0, shown: true, unfold: Vec::new(), tint: None }
+        It { forms, rough: c.rough, class, urgency, count: 1, size: 0, shown: true, unfold: Vec::new(), tint: None, stat: false }
     }
 
     /// The rows it takes as drawn.
@@ -1508,6 +1559,11 @@ fn fill(needs: &mut [It], agents: &mut Vec<It>, mut left: usize) -> usize {
     for rough in [true, false] {
         grow(needs, agents, 1, &|i| i.class == Class::Need && i.rough[0] == rough, &mut left);
         grow(needs, agents, 1, &|i| i.class == Class::Live && i.rough[0] == rough, &mut left);
+        // A working stat card's name cut on its one line ([`It::stat`]):
+        // a live card's cut name too, so before the folds and idle cards.
+        if rough {
+            grow(needs, agents, 2, &|i| i.class == Class::Live && i.stat && i.rough.get(1) == Some(&true), &mut left);
+        }
     }
     let mut y = 0;
     while y < agents.len() {

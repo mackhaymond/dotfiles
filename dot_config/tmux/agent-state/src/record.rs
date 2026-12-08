@@ -25,6 +25,44 @@ pub const A2: &str = "A2";
 pub const A3: &str = "A3";
 pub const A4: &str = "A4";
 
+/// STOP SETTLE (2026-12-08, Mack: a subagent finishes, its hand-back lands
+/// in the chat, the turn ends "for a very brief moment" and the tab flashes
+/// NEEDS YOU / done before going back to working). A Stop's own verdict
+/// that the agent is NOT finished stands for this many seconds after TE,
+/// until the slower signals that confirm it have landed:
+///
+/// - QUEUED: the Stop saw a prompt still waiting in Claude's queue
+///   (`@agent_turn_next` names this TE). Claude starts that turn at once
+///   (measured over 7 days of transcripts: 119 of 128 such Stops, the next
+///   turn 0.01-2 s later), but its UserPromptSubmit lands ~0.3 s after the
+///   Stop, or never (a prompt Mack queued mid-turn ran its hook when he
+///   queued it), and the detectors had already counted the queued
+///   <task-notification> as finished. The turn reads open.
+/// - HELD: the Stop held `running` for background work (`@agent_bg_owner`,
+///   written only by a held Stop) before the watcher's gear says so: for a
+///   background task the gear is asked only once Claude's session reads
+///   idle, a tick (1 s) and an agent-bg-pending fork after the Stop. The
+///   work reads out (`work.own`).
+///
+/// Both end by themselves: within the window the next turn's own events (or
+/// Claude's fresh busy, [A1]'s 3 s rule) or the watcher's gear take over.
+/// The cost: a Stop whose verdict was wrong (a queued item that never runs:
+/// 9 of 128 over the same 7 days; work that drained within the window)
+/// shows its finish up to this long (plus the publisher's 2 s backstop)
+/// later. A Stop that said "finished" is never delayed.
+pub const STOP_SETTLE: i64 = 5;
+
+/// Which STOP SETTLE term holds a record (NOT in the JSON; the `why`s say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Settle {
+    #[default]
+    None,
+    /// The next turn is queued: `turn.open`.
+    Queued,
+    /// A Stop held for background work the gear has not lit yet: `work.own`.
+    Held,
+}
+
 /// One window's record (section 2.3).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Record {
@@ -96,6 +134,8 @@ pub struct Record {
     /// TE, when `H.status_at_ms > TE.epoch*1000`, or when `now - TE.epoch
     /// >= 3`, the same test as [A1].
     pub h_busy_fresh: bool,
+    /// NOT in the JSON: a STOP SETTLE term holds this record ([`STOP_SETTLE`]).
+    pub settle: Settle,
 }
 
 /// `harness_record` (section 2.3).
@@ -397,12 +437,35 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     // file) the turn reads closed; their gear still counts as `work.own`
     // (under-reporting is the safe side: the pause key skips the tab).
     let raised_ask_turn = s == "needs-input" && ask_bg && te.is_some() && !closed && h_busy_fresh;
+    // STOP SETTLE (see STOP_SETTLE): the Stop that just closed the turn said
+    // the agent is not finished. QUEUED: a prompt was waiting in Claude's
+    // queue, so the next turn starts at once (not over a pause, a limit or
+    // a failure, which decide the window themselves). HELD: it held
+    // `running` for background work the gear does not show yet. QUEUED does
+    // not ask for `closed`: in Claude's split case the queued prompt's own
+    // UserPromptSubmit ran when Mack queued it, so TO already names the next
+    // turn (TE.id != TO.id) while the Stop wrote `done` under it.
+    let te_fresh = te.as_ref().is_some_and(|t| crate::input::fresh(now, t.epoch, STOP_SETTLE));
+    let te_verdict = te.as_ref().map_or("", |t| t.verdict.as_str());
+    let queued_next = te_fresh
+        && matches!(s, "running" | "done" | "idle")
+        && !matches!(te_verdict, "paused" | "limited" | "failed")
+        && te.as_ref().is_some_and(|t| row.turn_next_names(t));
+    let held_settle = te_fresh && closed && !queued_next && s == "running" && set(&row.bg_owner) && !gear;
+    let settle = if queued_next {
+        Settle::Queued
+    } else if held_settle {
+        Settle::Held
+    } else {
+        Settle::None
+    };
     let open = (s == "running" && !closed)
         || (s == "needs-input" && !ask_bg)
         || raised_ask_turn
         || blocked_stop
         || approved
-        || seen_gate;
+        || seen_gate
+        || queued_next;
     if blocked_stop {
         approx.push(A1.into());
     }
@@ -477,7 +540,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
 
     // --- work (own/out as if no kids; apply_kids finishes them) ------------
     let cua = set(&row.cua);
-    let own = (!open && h_busy_fresh) || gear;
+    let own = (!open && h_busy_fresh) || gear || held_settle;
     let work = Work {
         gear,
         own,
@@ -555,6 +618,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         v: Verdicts::default(),
         tracked,
         h_busy_fresh,
+        settle,
     }
 }
 
@@ -573,7 +637,7 @@ fn set(s: &str) -> bool {
 pub fn apply_kids(rec: &mut Record, kids: Kids) {
     let claude_own = rec.kind == "claude" && !rec.turn.open && rec.h_busy_fresh;
     let gear_own = rec.work.gear && kids.running + kids.asking + kids.paused == 0;
-    rec.work.own = claude_own || gear_own;
+    rec.work.own = claude_own || gear_own || rec.settle == Settle::Held;
     rec.work.out = rec.work.own || kids.running > 0 || kids.asking > 0;
     if rec.work.gear && !claude_own && !rec.approx.iter().any(|a| a == A4) {
         rec.approx.push(A4.into());

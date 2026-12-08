@@ -87,13 +87,16 @@ pub fn pixels(m: &MeterImg, cw: u16, ch: u16) -> (usize, usize, Vec<u8>) {
         }
     };
     span(0, w, line, TRACK);
-    let used = m.used.map_or(0, at);
     let pace = m.expected.map(at);
-    span(0, used, line, FILL);
-    match pace {
-        Some(p) if used < p => span(used, p, line, ROOM),
-        Some(p) if used > p => span(p, used, line * 2 + 1, FILL),
-        _ => {}
+    // Used unknown: the track and the tick only, as the text bar draws it
+    // (no fill and no room band, which would read as "0% used").
+    if let Some(used) = m.used.map(at) {
+        span(0, used, line, FILL);
+        match pace {
+            Some(p) if used < p => span(used, p, line, ROOM),
+            Some(p) if used > p => span(p, used, line * 2 + 1, FILL),
+            _ => {}
+        }
     }
     if let Some(p) = pace {
         let tw = (usize::from(cw) / 5).max(2);
@@ -258,6 +261,18 @@ mod tests {
         }
         // Rows above and below the line are the background (transparent).
         assert_eq!(pixels(&img(Some(500), None), 10, 20).2[0], BG);
+    }
+
+    /// Used unknown with a known pace: the track and the tick, nothing
+    /// filled and no room band (the text bar's own drawing of it).
+    #[test]
+    fn unknown_used_draws_only_track_and_tick() {
+        let m = img(None, Some(600));
+        let (_, _, px) = pixels(&m, 10, 20);
+        assert!(!px.contains(&FILL) && !px.contains(&ROOM));
+        assert_eq!((mid(&m, 0), mid(&m, 60), mid(&m, 120), mid(&m, 199)), (TRACK, TRACK, TICK, TRACK));
+        let (_, _, px) = pixels(&img(None, None), 10, 20);
+        assert!(px.iter().all(|&c| c == BG || c == TRACK));
     }
 
     /// The pictures themselves, to look at (`METER_PNG_OUT=/dir cargo test

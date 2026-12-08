@@ -75,6 +75,11 @@ pub struct WindowRow {
     pub turn_end: String,
     pub turn_result: String,
     pub turn_origin: String,
+    /// `@agent_turn_next` `"<TE epoch> <TE id>"`: the Stop that wrote TE saw
+    /// a prompt still waiting in Claude's queue (a hand-back, a
+    /// <task-notification>, a peer's message, Mack's queued prompt), so the
+    /// harness starts the next turn at once (record.rs, STOP SETTLE).
+    pub turn_next: String,
     pub bg_owner: String,
     pub kids_hold: String,
     pub child: String,
@@ -191,6 +196,7 @@ impl WindowRow {
             "@agent_turn_end" => &mut self.turn_end,
             "@agent_turn_result" => &mut self.turn_result,
             "@agent_turn_origin" => &mut self.turn_origin,
+            "@agent_turn_next" => &mut self.turn_next,
             "@agent_bg_owner" => &mut self.bg_owner,
             "@agent_kids_hold" => &mut self.kids_hold,
             "@agent_child" => &mut self.child,
@@ -280,6 +286,19 @@ impl WindowRow {
         let id = it.next().unwrap_or("-").to_string();
         let verdict = it.next().unwrap_or("").to_string();
         Some(TurnEnd { epoch, id, verdict })
+    }
+
+    /// `@agent_turn_next` names this TE: its id when both are real ids, else
+    /// its epoch. False when unset or unparseable (record.rs, STOP SETTLE).
+    pub fn turn_next_names(&self, te: &TurnEnd) -> bool {
+        let mut it = self.turn_next.split_whitespace();
+        let Some(epoch) = it.next().and_then(digits) else { return false };
+        let id = it.next().unwrap_or("-");
+        if real_id(&te.id) && real_id(id) {
+            te.id == id
+        } else {
+            epoch == te.epoch
+        }
     }
 
     /// `TO` parsed; None when empty.

@@ -1330,6 +1330,119 @@ fn pipeline_07_stop_race() {
     ck("p7", &recs[0], &[("show", "done"), ("loud", "1"), ("returned", "2")]);
 }
 
+/// STOP SETTLE (record.rs, 2026-12-08): a turn that ends while the agent is
+/// not finished must never flash done / NEEDS YOU. Each sequence is the
+/// tmux options as the hooks leave them, read at the seconds after the Stop
+/// (TE = 1000), the way `agent-status serve` reads them.
+#[test]
+fn pipeline_stop_settle_no_false_done() {
+    let at = |pairs: &[(&str, &str)], h: Option<HarnessRec>, now: i64| -> Record {
+        let mut r = prow("@1", pairs);
+        r.panes = vec![agent_state::tmux::Pane { id: "%1".into(), index: 0, active: true, dash: false, pid: Some(4001) }];
+        let hs: Vec<HarnessRec> = h.into_iter().collect();
+        verdict::derive(&[r], &hs, &Default::default(), now).remove(0)
+    };
+    let working = [("show", "working"), ("working", "1"), ("returned", ""), ("tint", ""), ("loud", "0"), ("stopped_for_pause", "0")];
+    let finished = [("show", "done"), ("working", "0"), ("returned", "2"), ("tint", "done"), ("loud", "1")];
+
+    // (1) A TURN THAT ENDS WITH A QUEUED WAKE ABOUT TO START (window @76 /
+    // @47 / @9, 2026-12-08): a subagent's hand-back was queued while the
+    // turn wrote its reply; the detectors counted its notification as
+    // delivered, so the Stop wrote `done`, loud. The next turn's
+    // UserPromptSubmit lands ~0.3 s later. Claude's status still the busy
+    // it wrote at turn start (stamped before TE).
+    let stop = [
+        ("@agent_kind", "claude"),
+        ("@agent_state", "done"),
+        ("@agent_turn_start", "900"),
+        ("@agent_turn_origin", "user t1 -"),
+        ("@agent_turn_end", "1000 t1 loud"),
+        ("@agent_detail_kind", "done"),
+    ];
+    let mut queued = stop.to_vec();
+    queued.push(("@agent_turn_next", "1000 t1"));
+    let stale_busy = || Some(hrec("@1", "busy", 900_500, true));
+    // The flash, as it was: no marker -> done, loud, NEEDS YOU (returned 2).
+    ck("q before fix", &at(&stop, stale_busy(), 1000), &finished);
+    // With the Stop's own verdict: working through the gap.
+    for now in [1000, 1001, 1002, 1004] {
+        let r = at(&queued, stale_busy(), now);
+        assert!(r.turn.open, "queued, +{}s", now - 1000);
+        ck("q settle", &r, &working);
+        assert_eq!(r.v.show.why, "turn running (next queued)");
+    }
+    // The next turn's UserPromptSubmit: running, TO t2 - an ordinary open turn.
+    let mut next = queued.clone();
+    next.retain(|(k, _)| *k != "@agent_state" && *k != "@agent_turn_origin");
+    next.extend([("@agent_state", "running"), ("@agent_turn_origin", "agent t2 -")]);
+    ck("q next turn", &at(&next, stale_busy(), 1001), &working);
+    // No UserPromptSubmit at all (Mack's queued prompt ran its hook mid-turn):
+    // past the window Claude's own busy carries it ([A1], 3 s rule)...
+    ck("q no UPS, A1", &at(&queued, stale_busy(), 1006), &working);
+    // ...and a marker that was wrong (nothing ran: Claude idle after TE)
+    // costs the finish only the window: done again from TE + STOP_SETTLE.
+    let idle_after = || Some(hrec("@1", "shell", 1000_400, true));
+    ck("q wrong, in window", &at(&queued, idle_after(), 1004), &working);
+    ck("q wrong, after", &at(&queued, idle_after(), 1000 + agent_state::record::STOP_SETTLE), &finished);
+    // Claude's split case: the queued prompt's hook already moved TO to t2,
+    // so TE t1 != TO t2 while the Stop wrote `done` under it.
+    let mut split = queued.clone();
+    split.retain(|(k, _)| *k != "@agent_turn_origin");
+    split.push(("@agent_turn_origin", "user t2 -"));
+    ck("q split", &at(&split, idle_after(), 1001), &working);
+    // Viewed: the Stop wrote idle (a quiet restore or Mack looking): working
+    // through the gap too (was `idle` for the whole next turn on @76).
+    let mut viewed = queued.clone();
+    viewed.retain(|(k, _)| *k != "@agent_state");
+    viewed.push(("@agent_state", "idle"));
+    ck("q viewed", &at(&viewed, idle_after(), 1001), &working);
+    // The marker must name THIS turn end: an older one is ignored.
+    let mut old = stop.to_vec();
+    old.push(("@agent_turn_next", "990 t0"));
+    ck("q other TE", &at(&old, idle_after(), 1001), &finished);
+    // A paused turn end stays paused (the indicator writes no marker there;
+    // nor does agent-state honor one).
+    let mut paused = queued.clone();
+    paused.retain(|(k, _)| *k != "@agent_turn_end" && *k != "@agent_state");
+    paused.extend([("@agent_state", "paused"), ("@agent_turn_end", "1000 t1 paused")]);
+    ck("q paused", &at(&paused, idle_after(), 1001), &[("show", "paused")]);
+
+    // (2) A TURN THAT ENDS WITH WORK STILL OUT: the Stop held `running` for
+    // a background task (@agent_bg_owner) before the watcher's gear lit
+    // (asked only once Claude reads idle: a tick and an agent-bg-pending
+    // fork after the Stop). Claude's status: shell after TE.
+    let held = [
+        ("@agent_kind", "claude"),
+        ("@agent_state", "running"),
+        ("@agent_turn_start", "900"),
+        ("@agent_turn_origin", "user t1 -"),
+        ("@agent_turn_end", "1000 t1 loud"),
+        ("@agent_bg_owner", "user"),
+        ("@agent_detail_kind", "done"),
+    ];
+    for now in [1000, 1001, 1002, 1004] {
+        let r = at(&held, idle_after(), now);
+        assert!(!r.turn.open && r.work.own && r.work.held, "held, +{}s", now - 1000);
+        ck("h settle", &r, &working);
+        assert_eq!(r.v.show.why, "own background work out (Stop held)");
+    }
+    // The gear lands: working as before, by the gear.
+    let mut geared = held.to_vec();
+    geared.push(("@agent_workflow", "1"));
+    let r = at(&geared, idle_after(), 1002);
+    ck("h gear", &r, &working);
+    assert_eq!(r.v.show.why, "own background work out");
+    ck("h gear later", &at(&geared, idle_after(), 1060), &working);
+    // The work drained within the window and the gear never lit: done from
+    // TE + STOP_SETTLE (the cost), exactly as before the fix after it.
+    ck("h drained", &at(&held, idle_after(), 1000 + agent_state::record::STOP_SETTLE), &finished);
+    // A Stop that was NOT held (no @agent_bg_owner): finished at once - a
+    // genuinely finished agent is never delayed.
+    let mut plain = held.to_vec();
+    plain.retain(|(k, _)| *k != "@agent_bg_owner");
+    ck("h not held", &at(&plain, idle_after(), 1000), &finished);
+}
+
 fn derive_map(rows: Vec<WindowRow>, hs: &[HarnessRec]) -> HashMap<String, Record> {
     verdict::derive(&rows, hs, &Default::default(), NOW).into_iter().map(|r| (r.window_id.clone(), r)).collect()
 }

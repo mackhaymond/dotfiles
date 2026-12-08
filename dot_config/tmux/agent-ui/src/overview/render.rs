@@ -1,80 +1,60 @@
 //! The overview's pure half: a view, its content and a size in, the whole
 //! screen out ([`Frame`]). No I/O.
 //!
+//! ONE list of agents in the ⌥W menu's chrome (a framed panel, the counts
+//! on its top edge, a rule per section, the keys at the foot), each agent
+//! a herdr-style two-row card ([`super::card`]), the sections in
+//! [`model::ORDER`]: WORKING, NEEDS YOU, DONE, then IDLE folded to one or
+//! two lines of letter chips. Parked rows are a count on the top edge.
+//! Never a pane's contents, never a shell.
+//!
 //! ```text
-//!  OVERVIEW · 3 working · 1 needs you · 5 idle       16:20 · ←→↑↓ move · … · esc back
-//! ────────────────────────────────────────────────────────────────────────────────────
-//!  ● NEEDS YOU 1        ● WORKING 2          ● DONE 0             ● IDLE 5
-//! ▎ ◆ y Agent coll… main  ◆ k Board     main                        ◆ d CCI…   cs35l
-//! ▎ Can I delete…    4m   40% tests       2m                        The fix is in.  1h
-//!                                                                    +3 more
-//! ━━ y  Agent collaboration · main · live ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ● kid task ━━
-//! (the selected agent's pane, live, its newest rows)
-//!  SHELLS  e zsh  │  SPACES  ⌘1 main  ⌘2 tmux  │  PARKED 9
+//! ╭─ overview · ◐ 2 working · ◉ 1 needs you · ○ 6 idle ─────── 10:36 ─╮
+//! │ WORKING ─────────────────────────────────────────────────────── 2 │
+//! │▎w  ✳✳✳ Agent collaboration   config-tmux  ~1h ▰▰▰▱▱▱▱▱▱▱  34%     │
+//! │▎        12 bugs confirmed, dispatching      ↳ 3 of 6 working · 9m │
+//! │         ↳ ◐ Fix done-flash  editing hooks.rs       ~5m        40% │
+//! │ IDLE ────────────────────────────────────────────────────────── 6 │
+//! │  h Pdfpane Artifact · j CS35L Final Prep · s CCI Hartree …  +2    │
+//! ├───────────────────────────────────────────────────────────────────┤
+//! │  a-z go   ↑↓ ⇥ move   ⏎ open   esc close                          │
+//! ╰───────────────────────────────────────────────────────────────────╯
 //! ```
 //!
-//! The header line and its rule; the BOARD band ([`super::model::board`]:
-//! four columns, NEEDS YOU, WORKING, DONE, IDLE, each a header and its
-//! cards, [`super::card`]); the LIVE rail (the selected card's agent, its
-//! tab children as chips on the right) and the LIVE PANE (that agent's
-//! pane, its newest rows, as the capture worker last read it) filling the
-//! rest; the SHELF ([`super::shelf`]) on the last row.
-//!
-//! An empty column is only as wide as its header; the others share the
-//! rest by how many sub-columns of cards each lays out ([`plan`]: the
-//! counts that make the band the shortest), a column's cards filling one
-//! sub-column top to bottom, then the next. The band is as tall as its
-//! tallest column wants, at most [`BAND_CAP`] of the screen and never so
-//! tall the pane gets under [`PANE_MIN`] rows; a column with more cards
-//! than fit scrolls to keep the selection in view, a dim `+N more` on its
-//! last row.
-//!
-//! A window under [`LIST_W`] x [`LIST_H`]: a list of one-line rows.
+//! The panel is at most [`PANEL_MAX`] wide, centred; under [`FRAME_W`] x
+//! [`FRAME_H`] it drops its frame and footer. More cards than fit: the
+//! list scrolls by whole cards to keep the selection in view (moving only
+//! as far as it needs from the last frame's), `↑N`/`↓N more` saying what
+//! is out of view.
 
-use super::card::{self, covering, go, letter_seg, space_ink};
+use super::card::{self, covering, go, space_ink};
 use super::feed::Content;
-use super::model::{self, Col, Tile};
-use super::shelf;
-use crate::bands::BandOpts;
+use super::model::{self, Col, Tile, ORDER};
 use crate::menu::letters::Letter;
-use crate::sidebar::layout::{self as sl, bold, cat_hue, clip_segs, fit, seg, width, Hue, Ink, Seg, Target};
+use crate::sidebar::layout::{self as sl, bold, clip_segs, fit, seg, width, Hue, Ink, Seg, Target};
+use crate::text::wez::{clip, dwidth};
 use crate::view::ViewModel;
 use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 
-/// The header's rows (the title line and its rule).
-pub const TOP: u16 = 2;
-/// Smaller than this: the list.
-pub const LIST_W: u16 = 100;
-pub const LIST_H: u16 = 20;
-/// The band's most, as a share of the screen's height (2/5).
-pub const BAND_CAP: (u16, u16) = (2, 5);
-/// The live pane's fewest rows (the band shrinks first).
-pub const PANE_MIN: u16 = 8;
-/// Between two columns.
-const GAP: usize = 1;
-/// A card's rows, and with the gap under it.
-pub const CARD_H: u16 = 2;
-const CARD_STEP: usize = 3;
-/// A card's narrowest (more sub-columns only while they stay this wide)
-/// and widest.
-pub const CARD_MIN: usize = 44;
-pub const CARD_MAX: usize = 72;
-/// The selection's ground in the list.
-const SEL_BG: Hue = "sel";
-/// The rail when nothing needs him.
-const RAIL: Hue = "surface2";
+/// The panel's widest.
+pub const PANEL_MAX: u16 = 132;
+/// Smaller than this: no frame, no footer.
+pub const FRAME_W: u16 = 30;
+pub const FRAME_H: u16 = 8;
+/// IDLE's chip lines at most.
+pub const IDLE_LINES: usize = 2;
+/// The frame's ink.
+const RULE: Hue = "surface1";
 
 /// What a hit is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitKind {
-    /// A card (both its rows), or a card's row in the list.
+    /// A card (its two rows): what the arrows walk.
     Card,
-    /// The live rail and pane: a click goes to the selected agent.
-    Pane,
-    /// A tab child's chip on the rail.
+    /// A kid's row under its card.
     Kid,
-    /// A shelf chip (a shell, a space), or a shell's row in the list.
+    /// An idle agent's chip.
     Chip,
 }
 
@@ -87,8 +67,7 @@ pub struct Hit {
     pub h: u16,
     /// What ⏎ (or a click) does.
     pub target: Target,
-    /// Its identity across frames: the window id (`home:<space>` for a
-    /// space), what the selection holds.
+    /// Its identity across frames: the window id, what the selection holds.
     pub key: String,
     pub kind: HitKind,
 }
@@ -107,46 +86,27 @@ pub struct Line {
     pub segs: Vec<Seg>,
 }
 
-/// How the frame is laid out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mode {
-    #[default]
-    Board,
-    List,
-}
-
 /// One whole screen.
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
     pub width: u16,
     pub height: u16,
-    pub mode: Mode,
     pub lines: Vec<Line>,
     pub hits: Vec<Hit>,
-    /// The accounting: one entry per agent or shell each card, chip, `+N
-    /// more` or count stands for, keyed (session, window id).
+    /// The accounting: one entry per agent each card, kid row, chip, `+N`
+    /// or count stands for, keyed (session, window id).
     pub covers: Vec<(String, String)>,
-    /// Every card's key by column ([`Col::ALL`]'s order), in order, drawn
-    /// or scrolled out: what the arrows and ⇥ walk.
-    pub cols: [Vec<String>; 4],
-    /// Each column's first card drawn (its scroll), its sub-columns and
-    /// the cards in each: card `i` is in sub-column `(i - off) / per`,
-    /// row `(i - off) % per`.
-    pub offs: [usize; 4],
-    pub subs: [usize; 4],
-    pub per: [usize; 4],
-    /// The selected card: the one asked for while it is on the board, else
-    /// the default ([`pick`]).
+    /// Every card's key in list order, drawn or scrolled out: what the
+    /// arrows and ⇥ walk.
+    pub order: Vec<String>,
+    /// The first block drawn (its scroll): kept to the next frame.
+    pub off: usize,
+    /// The selected card: the one asked for while it is listed, else the
+    /// default ([`pick`]).
     pub sel: Option<String>,
-    /// The band (first row, rows), the live pane's area (x, y, w, h: the
-    /// rail is the row above it) and the shelf's row.
-    pub band: (u16, u16),
-    pub pane: (u16, u16, u16, u16),
-    pub shelf: u16,
-    /// The window the live pane shows: the selected card's target (an
-    /// asking child's when the card stands in for one), what ⏎ goes to.
-    /// None in the list (no pane).
-    pub peek: Option<String>,
+    /// The panel (x, width) and the body's rows (first, count).
+    pub panel: (u16, u16),
+    pub body: (u16, u16),
     /// Every lettered agent and shell of the VIEW, drawn or not, and where
     /// its letter goes.
     pub letters: Vec<(Letter, Target)>,
@@ -158,19 +118,17 @@ impl Frame {
         self.hit_at(x, y).map(|h| h.target.clone())
     }
 
-    /// The hit at (x, y): the smallest holding it (a kid's chip on the rail
-    /// is the kid).
     pub fn hit_at(&self, x: u16, y: u16) -> Option<&Hit> {
-        self.hits.iter().filter(|h| h.contains(x, y)).min_by_key(|h| u32::from(h.w) * u32::from(h.h))
+        self.hits.iter().find(|h| h.contains(x, y))
     }
 
     pub fn letter(&self, l: Letter) -> Option<&Target> {
         self.letters.iter().find(|(k, _)| *k == l).map(|(_, t)| t)
     }
 
-    /// Where card `key` is: (column, place in it).
-    pub fn place(&self, key: &str) -> Option<(usize, usize)> {
-        self.cols.iter().enumerate().find_map(|(c, ks)| ks.iter().position(|k| k == key).map(|i| (c, i)))
+    /// Where card `key` is in the list.
+    pub fn place(&self, key: &str) -> Option<usize> {
+        self.order.iter().position(|k| k == key)
     }
 }
 
@@ -180,7 +138,7 @@ pub struct Opts {
     /// The clock the ages are measured from (None: the view's).
     pub now: Option<f64>,
     /// `@space_fold_hours` and `@agent_stale_after` in seconds as the
-    /// sidebar's status block read them; None: the defaults.
+    /// sidebar's status block read them (the feed reads them; kept for it).
     pub fold_after: Option<i64>,
     pub stale_after: Option<i64>,
     /// The local `HH:MM` for the header ("" leaves it out).
@@ -190,18 +148,29 @@ pub struct Opts {
     /// The card selected, and the client's own window (the default's).
     pub sel: Option<String>,
     pub here: Option<String>,
-    /// The last frame's scroll ([`Frame::offs`]; the list's in `[0]`): it
-    /// moves only as far as the selection needs.
-    pub offs: [usize; 4],
+    /// The last frame's scroll ([`Frame::off`]).
+    pub off: usize,
 }
 
 /// The default selection: `want` while it is a card, else the first
 /// needs-you card, else the client's own tab's (`here`), else the first
-/// working card, else the first card.
+/// working card, else the first card (idle agents are chips, not cards).
 pub fn pick(b: &model::Board, want: Option<&str>, here: Option<&str>) -> Option<String> {
-    let has = |k: &&str| b.cards().any(|t| t.agent.window_id == *k);
-    let first = |c: Col| b.cols[c as usize].first().map(|t| t.agent.window_id.as_str());
-    want.filter(has).or_else(|| first(Col::Needs)).or_else(|| here.filter(has)).or_else(|| first(Col::Working)).or_else(|| b.cards().next().map(|t| t.agent.window_id.as_str())).map(str::to_string)
+    let cards = || b.cards().filter(|t| t.mood.col() != Col::Idle);
+    let has = |k: &&str| cards().any(|t| t.agent.window_id == *k);
+    let first = |c: Col| b.col(c).first().map(|t| t.agent.window_id.as_str());
+    want.filter(has).or_else(|| first(Col::Needs)).or_else(|| here.filter(has)).or_else(|| first(Col::Working)).or_else(|| cards().next().map(|t| t.agent.window_id.as_str())).map(str::to_string)
+}
+
+/// A block of the list: rows `w` wide, relative hits, who it stands for,
+/// and its card's key.
+#[derive(Debug, Clone, Default)]
+struct Block {
+    rows: Vec<Vec<Seg>>,
+    /// (x, row, w, h, target, key, kind), relative to the block.
+    hits: Vec<(u16, u16, u16, u16, Target, String, HitKind)>,
+    covers: Vec<(String, String)>,
+    card: Option<String>,
 }
 
 /// The whole screen.
@@ -209,304 +178,224 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
     let mut f = Frame { width, height, ..Frame::default() };
     let now = opts.now.unwrap_or(view.now);
     let prepared = model::prepare(view);
-    let bo = BandOpts {
-        now,
-        fold_after: opts.fold_after.unwrap_or(crate::view::FOLD_AFTER_DEFAULT),
-        stale_after: opts.stale_after.unwrap_or(crate::view::STALE_AFTER_DEFAULT),
-        shells: prepared.shells,
-    };
     f.letters = letters(&prepared);
-    let b = model::board(&prepared, bo);
-    for (c, ts) in b.cols.iter().enumerate() {
-        f.cols[c] = ts.iter().map(|t| t.agent.window_id.clone()).collect();
-    }
+    let b = model::board(&prepared);
     f.sel = pick(&b, opts.sel.as_deref(), opts.here.as_deref());
-    f.lines.extend(header(view, &prepared, &b, usize::from(width), opts, width < LIST_W || height < LIST_H));
-    if height <= TOP || width == 0 {
-        f.lines.retain(|l| l.y < height);
-        for l in &mut f.lines {
-            l.segs = clip_segs(std::mem::take(&mut l.segs), usize::from(width));
+    let framed = width >= FRAME_W && height >= FRAME_H;
+    let pw = width.min(PANEL_MAX);
+    let px = (width - pw) / 2;
+    f.panel = (px, pw);
+    // The body: inside the frame (a column of margin each side), else the
+    // whole screen under the header line.
+    let (bx, bw, by, bh) = if framed { (px + 1, pw.saturating_sub(2), 1, height.saturating_sub(4)) } else { (px, pw, 1, height.saturating_sub(1)) };
+    f.body = (by, bh);
+    if height > 0 && width > 0 {
+        f.lines.push(Line { x: px, y: 0, segs: header(&b, usize::from(pw), opts, framed, now) });
+    }
+    if framed {
+        for y in 1..height - 3 {
+            f.lines.push(Line { x: px, y, segs: vec![seg("│", RULE)] });
+            f.lines.push(Line { x: px + pw - 1, y, segs: vec![seg("│", RULE)] });
         }
+        let inner = usize::from(pw) - 2;
+        f.lines.push(Line { x: px, y: height - 3, segs: vec![seg(format!("├{}┤", "─".repeat(inner)), RULE)] });
+        let mut foot = vec![seg("│", RULE)];
+        foot.extend(footer(inner));
+        foot.push(seg("│", RULE));
+        f.lines.push(Line { x: px, y: height - 2, segs: foot });
+        f.lines.push(Line { x: px, y: height - 1, segs: vec![seg(format!("╰{}╯", "─".repeat(inner)), RULE)] });
+    }
+    let blocks = blocks(&b, content, usize::from(bw), f.sel.as_deref(), now);
+    f.order = blocks.iter().filter_map(|k| k.card.clone()).collect();
+    f.covers.extend(blocks.iter().flat_map(|k| k.covers.iter().cloned()));
+    f.covers.extend(b.parked.iter().map(|q| (q.agent.session.clone(), q.agent.window_id.clone())));
+    if bw == 0 || bh == 0 {
         return f;
     }
-    if width < LIST_W || height < LIST_H {
-        list(&mut f, &b, &prepared, now, opts.offs[0]);
+    if blocks.is_empty() {
+        let msg = "no agents running";
+        let pad = usize::from(bw).saturating_sub(dwidth(msg)) / 2;
+        f.lines.push(Line { x: bx, y: by + bh / 2, segs: fit(usize::from(bw), vec![seg(" ".repeat(pad), "text"), seg(msg, sl::PLACEHOLDER)], vec![], None) });
         return f;
     }
-    let w = usize::from(width);
-    // The rows: the band, the rail, the pane, the shelf.
-    let avail = height - TOP - 1;
-    let p = plan(&b, w);
-    let most = p.per.iter().copied().max().unwrap_or(0).max(1);
-    let wanted = 1 + (CARD_STEP * most - 1) as u16;
-    let cap = (height * BAND_CAP.0 / BAND_CAP.1).max(1 + CARD_H);
-    let band = wanted.min(cap).min(avail.saturating_sub(1 + PANE_MIN)).max(1 + CARD_H);
-    f.band = (TOP, band);
-    board(&mut f, &b, &p, content, now, opts.offs);
-    let rail = TOP + band;
-    let pane_h = avail - band - 1;
-    f.pane = (0, rail + 1, width, pane_h);
-    let sel = f.sel.as_deref().and_then(|k| b.cards().find(|t| t.agent.window_id == k));
-    live(&mut f, sel, content, w, rail);
-    f.shelf = height - 1;
-    let r = shelf::draw(shelf::sections(&b, &prepared), w, f.shelf);
-    f.lines.push(Line { x: 0, y: f.shelf, segs: r.segs });
-    f.hits.extend(r.hits);
-    f.covers.extend(r.covers);
+    // The window of blocks that holds the selection.
+    let heights: Vec<usize> = blocks.iter().map(|k| k.rows.len()).collect();
+    let at = f.sel.as_deref().and_then(|s| blocks.iter().position(|k| k.card.as_deref() == Some(s)));
+    // (A card's section rule comes with it when it is the first in view.)
+    let at = at.map(|i| if i > 0 && blocks[i - 1].card.is_none() && blocks[i - 1].hits.is_empty() { (i - 1, i) } else { (i, i) });
+    let (off, end) = window(&heights, usize::from(bh), opts.off, at);
+    f.off = off;
+    let mut y = by;
+    let last = by + bh;
+    if off > 0 {
+        let n = blocks[..off].iter().filter(|k| k.card.is_some()).count();
+        let t = if n > 0 { format!("  ↑{n} more") } else { "  ↑".to_string() };
+        f.lines.push(Line { x: bx, y, segs: fit(usize::from(bw), vec![seg(t, sl::LABEL)], vec![], None) });
+        y += 1;
+    }
+    let below = end < blocks.len();
+    let stop = if below { last - 1 } else { last };
+    for k in &blocks[off..end] {
+        for (r, row) in k.rows.iter().enumerate() {
+            let ry = y + r as u16;
+            if ry >= stop {
+                break;
+            }
+            f.lines.push(Line { x: bx, y: ry, segs: clip_segs(row.clone(), usize::from(bw)) });
+        }
+        for (hx, hy, hw, hh, target, key, kind) in &k.hits {
+            let top = y + hy;
+            if top >= stop {
+                continue;
+            }
+            let h = (*hh).min(stop - top);
+            if *hx >= bw {
+                continue;
+            }
+            f.hits.push(Hit { x: bx + hx, y: top, w: (*hw).min(bw - hx), h, target: target.clone(), key: key.clone(), kind: *kind });
+        }
+        y += k.rows.len() as u16;
+    }
+    if below {
+        let n = blocks[end..].iter().filter(|k| k.card.is_some()).count();
+        let t = if n > 0 { format!("  ↓{n} more") } else { "  ↓ more".to_string() };
+        f.lines.push(Line { x: bx, y: last - 1, segs: fit(usize::from(bw), vec![seg(t, sl::LABEL)], vec![], None) });
+    }
     f
 }
 
-/// A column's header: its dot, name and count (dim when empty).
-fn head(col: Col, n: usize) -> Vec<Seg> {
-    let (dot, name) = if n == 0 { ("overlay", "overlay") } else { (col.hue(), "text") };
-    vec![seg(" ", "text"), bold("● ", dot), bold(col.name(), name), seg(format!("  {n}"), "overlay2")]
-}
-
-/// How the band's width is shared ([`plan`]).
-#[derive(Debug, Clone, Default)]
-struct Plan {
-    /// Each column's width.
-    w: [usize; 4],
-    /// Its sub-columns (0 for an empty column).
-    k: [usize; 4],
-    /// Its cards per sub-column with nothing cut: `ceil(n / k)`.
-    per: [usize; 4],
-}
-
-/// The band's columns: an empty one only as wide as its header (and a
-/// gutter); the rest of the width shared among the others by how many
-/// sub-columns of cards each takes, the counts that make the band the
-/// shortest with cards at least [`CARD_MIN`] wide; a card at most
-/// [`CARD_MAX`] (what is left over stays blank on the right).
-fn plan(b: &model::Board, w: usize) -> Plan {
-    let n: [usize; 4] = std::array::from_fn(|c| b.cols[c].len());
-    let mut p = Plan::default();
-    for (c, col) in Col::ALL.into_iter().enumerate() {
-        if n[c] == 0 {
-            p.w[c] = width(&head(col, 0)) + 2;
-        }
+/// Which blocks of `heights` fit `rows` rows: (first, end). `prev` is the
+/// last frame's first; `at` the selection's (first block it needs, its own
+/// block). The window moves only as far as the selection needs; a row goes
+/// to `↑` above when it starts past 0, one to `↓ more` when it ends short.
+pub fn window(heights: &[usize], rows: usize, prev: usize, at: Option<(usize, usize)>) -> (usize, usize) {
+    let n = heights.len();
+    if n == 0 {
+        return (0, 0);
     }
-    let full: Vec<usize> = (0..4).filter(|&c| n[c] > 0).collect();
-    let Some(most) = full.iter().map(|&c| n[c]).max() else { return p };
-    let room = w.saturating_sub(p.w.iter().sum::<usize>() + 3 * GAP);
-    // The least height whose sub-columns all fit (else one each).
-    for h in 1..=most {
-        let k: Vec<usize> = full.iter().map(|&c| n[c].div_ceil(h)).collect();
-        let subs: usize = k.iter().sum();
-        if subs * CARD_MIN + (subs - full.len()) * GAP <= room || h == most {
-            for (&c, &k) in full.iter().zip(&k) {
-                p.k[c] = k;
-                p.per[c] = n[c].div_ceil(k);
+    // The end when drawing from `off` (at least one block).
+    let end_of = |off: usize| {
+        let avail = rows.saturating_sub(usize::from(off > 0));
+        let mut used = 0;
+        let mut e = off;
+        while e < n && used + heights[e] <= avail {
+            used += heights[e];
+            e += 1;
+        }
+        if e < n {
+            // `↓ more` takes a row: drop blocks until it fits.
+            while e > off && used + 1 > avail {
+                e -= 1;
+                used -= heights[e];
             }
-            break;
+        }
+        e.max(off + 1).min(n)
+    };
+    // Everything fits: no scroll.
+    if heights.iter().sum::<usize>() <= rows {
+        return (0, n);
+    }
+    let mut off = prev.min(n - 1);
+    if let Some((first, own)) = at {
+        if own < off || first < off {
+            off = first;
+        }
+        while off < own && end_of(off) <= own {
+            off += 1;
         }
     }
-    let subs: usize = p.k.iter().sum();
-    let cells = room.saturating_sub((subs - full.len()) * GAP);
-    let cw = (cells / subs).min(CARD_MAX);
-    let mut spare = if cw == CARD_MAX { 0 } else { cells - cw * subs };
-    for &c in &full {
-        let extra = spare.min(p.k[c]);
-        spare -= extra;
-        p.w[c] = p.k[c] * cw + (p.k[c] - 1) * GAP + extra;
+    // No blank tail: pull back while an earlier start still holds the rest.
+    while off > 0 && end_of(off - 1) >= n && at.is_none_or(|(_, own)| off - 1 <= own) {
+        off -= 1;
     }
-    p
+    (off, end_of(off))
 }
 
-/// A column `w` wide's `k` sub-columns: each one's x (from the column's)
-/// and width.
-fn sub_cols(w: usize, k: usize) -> Vec<(usize, usize)> {
-    let k = k.max(1);
-    let cells = w.saturating_sub((k - 1) * GAP);
-    let mut x = 0;
-    (0..k)
-        .map(|s| {
-            let cw = cells / k + usize::from(s < cells % k);
-            let at = x;
-            x += cw + GAP;
-            (at, cw)
-        })
-        .collect()
+/// A section's rule: its name and count.
+fn rule(c: Col, n: usize, w: usize) -> Vec<Seg> {
+    let left = vec![seg(" ", "text"), bold(c.name(), c.hue()), seg(" ", "text")];
+    let right = vec![seg(format!(" {n} "), sl::LABEL)];
+    fit(w, left, right, Some(('─', RULE)))
 }
 
-/// A column's scroll: the first card drawn of `n`, in `k` sub-columns of
-/// `per`, with card `at` selected (None: not in this column). The last
-/// frame's (`prev`) is kept and moves only as far as the selection needs;
-/// with sub-columns, in whole sub-columns (the cards keep their places as
-/// it moves).
-pub fn scroll(prev: usize, at: Option<usize>, n: usize, k: usize, per: usize) -> usize {
-    let (k, per) = (k.max(1), per.max(1));
-    let unit = if k > 1 { per } else { 1 };
-    let window = k * per;
-    let most = if n > window { (n - window).div_ceil(unit) * unit } else { 0 };
-    let off = prev.min(most) / unit * unit;
-    let Some(at) = at else { return off };
-    if at < off {
-        at / unit * unit
-    } else if at >= off + window {
-        (at + 1 - window).div_ceil(unit) * unit
-    } else {
-        off
-    }
-}
-
-/// The four columns, their headers and cards: a column's cards fill its
-/// first sub-column top to bottom, then the next.
-fn board(f: &mut Frame, b: &model::Board, p: &Plan, content: &Content, now: f64, prev: [usize; 4]) {
-    let (y0, band) = f.band;
-    let rows = usize::from(band - 1);
-    let fits = (rows + 1) / CARD_STEP;
-    let mut x = 0usize;
-    for (c, col) in Col::ALL.into_iter().enumerate() {
-        let ts = &b.cols[c];
-        let cw = p.w[c];
-        f.covers.extend(ts.iter().flat_map(|t| covering(t.agent)));
+/// The list's blocks: per section in [`ORDER`] its rule, then its cards
+/// (IDLE: its chip lines).
+fn blocks(b: &model::Board, content: &Content, w: usize, sel: Option<&str>, now: f64) -> Vec<Block> {
+    let mut out = Vec::new();
+    let texts = |k: &str| content.texts.get(k);
+    let mut zebra = false;
+    for c in ORDER {
+        let ts = b.col(c);
         if ts.is_empty() {
-            f.lines.push(Line { x: x as u16, y: y0, segs: fit(cw, head(col, 0), vec![], None) });
-            x += cw + GAP;
             continue;
         }
-        // The cards that fit, scrolled to keep the selection in view.
-        let k = p.k[c];
-        let (per, more) = if p.per[c] <= fits.max(1) { (p.per[c], false) } else { ((rows / CARD_STEP).max(1), true) };
-        let at = f.sel.as_deref().and_then(|s| ts.iter().position(|t| t.agent.window_id == s));
-        let off = scroll(prev[c], at, ts.len(), k, per);
-        let shown = (k * per).min(ts.len() - off);
-        (f.offs[c], f.subs[c], f.per[c]) = (off, k, per);
-        let subs = sub_cols(cw, k);
-        for (j, t) in ts.iter().enumerate().skip(off).take(shown) {
-            let (s, r) = ((j - off) / per, (j - off) % per);
-            let (sx, sw) = subs[s];
-            let (cx, y) = ((x + sx) as u16, y0 + 1 + (r * CARD_STEP) as u16);
-            let sel = f.sel.as_deref() == Some(t.agent.window_id.as_str());
-            f.lines.extend(card::draw(t, content.texts.get(&t.agent.window_id), cx, y, sw, sel, now));
-            f.hits.push(card_hit(t, cx, y, sw as u16));
+        out.push(Block { rows: vec![rule(c, ts.len(), w)], ..Block::default() });
+        if c == Col::Idle {
+            out.extend(idle(ts, w));
+            continue;
         }
-        // Scrolled out above: `↑N` on the header line; below: `+N more` on
-        // the band's last row.
-        let below = ts.len() - off - shown;
-        let up = if off > 0 { vec![seg(format!("↑{off} "), sl::LABEL)] } else { Vec::new() };
-        f.lines.push(Line { x: x as u16, y: y0, segs: fit(cw, head(col, ts.len()), up, None) });
-        if more && below > 0 && rows >= CARD_STEP {
-            f.lines.push(Line { x: x as u16, y: y0 + rows as u16, segs: fit(cw, vec![seg(format!("  +{below} more"), sl::LABEL)], vec![], None) });
+        for t in ts {
+            let s = sel == Some(t.agent.window_id.as_str());
+            let rows = card::draw(t, texts, w, s, zebra, now);
+            zebra = !zebra;
+            let mut hits = vec![(0, 0, w as u16, 2, go(t.target()), t.agent.window_id.clone(), HitKind::Card)];
+            // Each kid row goes to its kid.
+            for (i, k) in card::busy_kids(t.agent).into_iter().take(card::KID_ROWS).enumerate() {
+                hits.push((0, 2 + i as u16, w as u16, 1, go(k), k.window_id.clone(), HitKind::Kid));
+            }
+            out.push(Block { rows, hits, covers: covering(t.agent), card: Some(t.agent.window_id.clone()) });
         }
-        x += cw + GAP;
     }
+    out
 }
 
-fn card_hit(t: &Tile, x: u16, y: u16, w: u16) -> Hit {
-    Hit { x, y, w, h: CARD_H, target: go(t.target()), key: t.agent.window_id.clone(), kind: HitKind::Card }
-}
-
-/// The live rail (at row `y`) and the pane under it: the selected agent
-/// (`t`), its tab children as chips, its pane's newest rows.
-fn live(f: &mut Frame, t: Option<&Tile>, content: &Content, w: usize, y: u16) {
-    let (_, py, _, ph) = f.pane;
-    let Some(t) = t else {
-        f.lines.push(Line { x: 0, y, segs: vec![seg("━".repeat(w), RAIL)] });
-        let msg = "no agents running · the spaces are on the shelf";
-        let pad = w.saturating_sub(crate::text::wez::dwidth(msg)) / 2;
-        f.lines.push(Line { x: 0, y: py + ph / 2, segs: fit(w, vec![seg(" ".repeat(pad), "text"), seg(msg, sl::PLACEHOLDER)], vec![], None) });
-        return;
-    };
-    let a = t.agent;
-    // The pane shown is the one ⏎ goes to: an asking child's when the card
-    // stands in for one (the rail names its task).
-    let tg = t.target();
-    f.peek = Some(tg.window_id.clone());
-    let gone = content.gone.as_deref() == Some(tg.window_id.as_str());
-    let hue = if t.mood.needs() { t.mood.hue() } else { RAIL };
-    let mut left = vec![bold("━━ ", hue), letter_seg(a, space_ink(t.space)), seg(" ", "text"), bold(a.title.clone(), "text")];
-    if tg.window_id != a.window_id {
-        left.extend([seg(" ↳ ", "overlay2"), letter_seg(tg, space_ink(t.space)), bold(tg.kid_title().to_string(), "text")]);
-    }
-    if let Some(sp) = t.space {
-        left.push(seg(format!(" · {}", sp.label()), "overlay2"));
-    }
-    // A capture that failed: the old rows dimmed, and said so.
-    left.push(if gone { seg(" · no pane ", "overlay2") } else { bold(" · live ", "teal") });
-    // The kids' chips, right-aligned, while they leave the rail's left half.
-    let mut chips: Vec<(Vec<Seg>, &crate::view::Agent)> = Vec::new();
-    let mut used = 3;
-    for k in a.family() {
-        let c = vec![seg(" ", "text"), seg("● ", k.cat.map_or("overlay", cat_hue)), seg(crate::text::wez::clip(k.kid_title(), 24), "text"), seg(" ", "text")];
-        if used + width(&c) + 1 > w / 2 {
-            break;
+/// IDLE folded: `letter title` chips, ` · ` between, at most
+/// [`IDLE_LINES`] lines `w` wide, the rest `+N` (still a letter away).
+fn idle(ts: &[Tile], w: usize) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::new();
+    let mut cur = Block::default();
+    let mut row: Vec<Seg> = vec![seg("  ", "text")];
+    let more_w = 6;
+    for (i, t) in ts.iter().enumerate() {
+        let a = t.agent;
+        let title = clip(&a.title, 28);
+        let chip = vec![card::letter_seg(a, space_ink(t.space)), seg(title, "sub")];
+        let sep = if width(&row) > 2 { vec![seg(" · ", "overlay")] } else { Vec::new() };
+        let cw = width(&chip) + width(&sep);
+        let last_line = out.len() + 1 == IDLE_LINES;
+        let rest_after = ts.len() - i - 1;
+        let room = w.saturating_sub(if last_line && rest_after > 0 { more_w } else { 0 });
+        if width(&row) + cw > room {
+            if last_line || w < 12 {
+                // The rest counted on this line.
+                let n = ts.len() - i;
+                row.push(seg(format!("  +{n}"), sl::LABEL));
+                cur.covers.extend(ts[i..].iter().flat_map(|t| covering(t.agent)));
+                break;
+            }
+            cur.rows.push(fit(w, std::mem::take(&mut row), vec![], None));
+            out.push(std::mem::take(&mut cur));
+            row = vec![seg("  ", "text")];
+            if width(&row) + width(&chip) > w {
+                // (Not even one chip fits a line: count them all.)
+                row.push(seg(format!("+{}", ts.len() - i), sl::LABEL));
+                cur.covers.extend(ts[i..].iter().flat_map(|t| covering(t.agent)));
+                break;
+            }
+            let x = width(&row) as u16;
+            cur.hits.push((x, 0, width(&chip) as u16, 1, go(a), a.window_id.clone(), HitKind::Chip));
+            row.extend(chip);
+        } else {
+            row.extend(sep);
+            let x = width(&row) as u16;
+            cur.hits.push((x, 0, width(&chip) as u16, 1, go(a), a.window_id.clone(), HitKind::Chip));
+            row.extend(chip);
         }
-        used += width(&c) + 1;
-        chips.push((c, k));
+        cur.covers.extend(covering(a));
     }
-    let mut right: Vec<Seg> = Vec::new();
-    for (c, _) in &chips {
-        right.push(seg("━", hue));
-        right.extend(c.iter().cloned());
-    }
-    if !right.is_empty() {
-        right.push(seg("━━━", hue));
-    }
-    let mut x = (w - width(&right)) as u16;
-    for (c, k) in &chips {
-        x += 1;
-        let cw = width(c) as u16;
-        f.hits.push(Hit { x, y, w: cw, h: 1, target: go(k), key: k.window_id.clone(), kind: HitKind::Kid });
-        x += cw;
-    }
-    f.lines.push(Line { x: 0, y, segs: fit(w, left, right, Some(('━', hue))) });
-    f.hits.push(Hit { x: 0, y, w: w as u16, h: ph + 1, target: go(t.target()), key: a.window_id.clone(), kind: HitKind::Pane });
-    // The pane: the newest rows the capture has, left-aligned, cropped on
-    // the right; another window's last capture dimmed until this one's
-    // lands, this one's dimmed when the last try failed.
-    let Some((k, ls)) = &content.peek else { return };
-    let fresh = *k == tg.window_id && !gone;
-    let n = ls.len().saturating_sub(usize::from(ph));
-    for (i, l) in ls[n..].iter().enumerate() {
-        let mut segs = styled(l, w - 1);
-        if !fresh {
-            segs = segs.into_iter().map(|s| Seg { fg: Ink::Pal("surface2"), bg: None, bold: false, ..s }).collect();
-        }
-        f.lines.push(Line { x: 1, y: py + i as u16, segs });
-    }
-}
-
-/// A ratatui colour as a segment ink (a capture's colours).
-fn ink_of(c: Color) -> Option<Ink> {
-    Some(match c {
-        Color::Reset => return None,
-        Color::Rgb(r, g, b) => Ink::Rgb(r, g, b),
-        Color::Indexed(n) => Ink::Idx(n),
-        Color::Black => Ink::Idx(0),
-        Color::Red => Ink::Idx(1),
-        Color::Green => Ink::Idx(2),
-        Color::Yellow => Ink::Idx(3),
-        Color::Blue => Ink::Idx(4),
-        Color::Magenta => Ink::Idx(5),
-        Color::Cyan => Ink::Idx(6),
-        Color::Gray => Ink::Idx(7),
-        Color::DarkGray => Ink::Idx(8),
-        Color::LightRed => Ink::Idx(9),
-        Color::LightGreen => Ink::Idx(10),
-        Color::LightYellow => Ink::Idx(11),
-        Color::LightBlue => Ink::Idx(12),
-        Color::LightMagenta => Ink::Idx(13),
-        Color::LightCyan => Ink::Idx(14),
-        Color::White => Ink::Idx(15),
-    })
-}
-
-/// One captured line as segments, clipped to `w`.
-pub fn styled(l: &crate::ansi::StyledLine, w: usize) -> Vec<Seg> {
-    let segs = l
-        .spans
-        .iter()
-        .map(|(st, t)| Seg {
-            text: t.clone(),
-            fg: st.fg.and_then(ink_of).unwrap_or(Ink::Pal("text")),
-            bg: st.bg.and_then(ink_of),
-            bold: st.add_modifier.contains(Modifier::BOLD),
-            italic: st.add_modifier.contains(Modifier::ITALIC),
-        })
-        .collect();
-    clip_segs(segs, w)
+    cur.rows.push(fit(w, row, vec![], None));
+    out.push(cur);
+    out
 }
 
 /// Every lettered agent (kids too) and shell of `p`, and where its letter
@@ -531,138 +420,82 @@ fn letters(p: &ViewModel) -> Vec<(Letter, Target)> {
     out
 }
 
-// ---------------------------------------------------------------- the header
+// ---------------------------------------------------------------- the edges
 
-/// The title line and its rule: what is out, the clock, the keys, and
-/// where esc takes him; shorter forms until it fits (never cut).
-fn header(view: &ViewModel, p: &ViewModel, b: &model::Board, w: usize, opts: &Opts, list: bool) -> Vec<Line> {
-    // The columns' counts, as the columns show them.
-    let n = |c: Col| b.cols[c as usize].len();
+/// The top edge: `╭─ overview · ◐ 2 working · … ─── 10:36 ─╮` (framed), or a
+/// plain title line; facts dropped from the right until it fits, never cut.
+fn header(b: &model::Board, w: usize, opts: &Opts, framed: bool, _now: f64) -> Vec<Seg> {
+    let n = |c: Col| b.col(c).len();
     let mut facts: Vec<Seg> = Vec::new();
-    let mut fact = |s: String, hue: &'static str| {
+    let mut fact = |glyph: &str, s: String, hue: &'static str| {
         facts.push(seg(" · ", "overlay"));
-        facts.push(seg(s, hue));
+        facts.push(seg(format!("{glyph} {s}"), hue));
     };
     if n(Col::Working) > 0 {
-        fact(format!("{} working", n(Col::Working)), "blue");
+        fact("◐", format!("{} working", n(Col::Working)), "blue");
     }
     if n(Col::Needs) > 0 {
-        fact(format!("{} need{} you", n(Col::Needs), if n(Col::Needs) == 1 { "s" } else { "" }), "yellow");
+        fact("◉", format!("{} need{} you", n(Col::Needs), if n(Col::Needs) == 1 { "s" } else { "" }), "yellow");
     }
     if n(Col::Done) > 0 {
-        fact(format!("{} done", n(Col::Done)), "green");
+        fact("✓", format!("{} done", n(Col::Done)), "green");
     }
     if n(Col::Idle) > 0 {
-        fact(format!("{} idle", n(Col::Idle)), "overlay2");
+        fact("○", format!("{} idle", n(Col::Idle)), "overlay2");
     }
     if !b.parked.is_empty() {
-        fact(format!("{} parked", b.parked.len()), "overlay2");
+        fact("▪", format!("{} parked", b.parked.len()), "overlay2");
     }
-    let back = view.cur_session.as_deref().and_then(|s| p.spaces.iter().find(|sp| sp.name == s)).map(|sp| sp.label());
-    let key = |k: &str| bold(k.to_string(), "blue");
-    let word = |t: &str| seg(t.to_string(), "overlay2");
-    // The right side, richest first.
-    let right = |clock: bool, moves: bool, select: bool, place: bool| -> Vec<Seg> {
-        if let Some(m) = opts.msg.as_deref().filter(|m| !m.is_empty()) {
-            return vec![bold("✕ ", "red"), seg(m.to_string(), "red"), seg(" ", "text")];
-        }
+    let right = |clock: bool| -> Vec<Seg> {
         let mut v = Vec::new();
-        if clock && !opts.clock.is_empty() {
-            v.push(word(&format!("{} · ", opts.clock)));
+        if let Some(m) = opts.msg.as_deref().filter(|m| !m.is_empty()) {
+            v.extend([bold(" ✕ ", "red"), seg(format!("{m} "), "red")]);
+        } else if clock && !opts.clock.is_empty() {
+            v.push(seg(format!(" {} ", opts.clock), "overlay2"));
         }
-        if moves {
-            // (The list has no columns: ← → do nothing there.)
-            v.extend([key(if list { "↑↓" } else { "←→↑↓" }), word(" move · "), key("⇥"), word(" next · ")]);
+        if framed {
+            v.push(seg("─╮", RULE));
         }
-        if select {
-            v.extend([key("a-z"), word(" select · ")]);
-        }
-        v.extend([key("⏎"), word(" go · "), key("esc"), word(" back")]);
-        if let Some(b) = back.as_ref().filter(|_| place) {
-            v.push(word(&format!(" to {b}")));
-        }
+        v
+    };
+    let title = |k: usize| {
+        let mut v = if framed { vec![seg("╭─ ", RULE)] } else { vec![seg(" ", "text")] };
+        v.push(bold("overview", "text"));
+        v.extend(facts.iter().take(k * 2).cloned());
         v.push(seg(" ", "text"));
         v
     };
-    let title = |n: usize| {
-        let mut v = vec![bold(" OVERVIEW", "text")];
-        v.extend(facts.iter().take(n * 2).cloned());
-        v
-    };
     let nf = facts.len() / 2;
-    let mut forms: Vec<(Vec<Seg>, Vec<Seg>)> = vec![
-        (title(nf), right(true, true, true, true)),
-        (title(nf), right(false, true, true, true)),
-        (title(nf), right(false, false, true, true)),
-        (title(nf), right(false, false, false, true)),
-    ];
-    for n in (0..nf).rev() {
-        forms.push((title(n), right(false, false, false, true)));
+    let fill = if framed { Some(('─', RULE)) } else { None };
+    for k in (0..=nf).rev() {
+        for clock in [true, false] {
+            let (l, r) = (title(k), right(clock));
+            if width(&l) + width(&r) <= w {
+                return fit(w, l, r, fill);
+            }
+        }
     }
-    forms.push((title(0), right(false, false, false, false)));
-    if opts.msg.as_deref().is_none_or(str::is_empty) {
-        forms.push((Vec::new(), vec![key("esc"), word(" back ")]));
-    }
-    let n = forms.len();
-    let (l, r) = forms.into_iter().enumerate().find(|(i, (l, r))| *i + 1 == n || width(l) + width(r) < w).map(|(_, f)| f).unwrap_or_default();
-    vec![Line { x: 0, y: 0, segs: fit(w, l, r, None) }, Line { x: 0, y: 1, segs: vec![seg("─".repeat(w), "surface1")] }]
+    clip_segs(fit(w.max(width(&right(false))), title(0), right(false), fill), w)
 }
 
-// ---------------------------------------------------------------- the list
-
-/// A small window: every card (column by column) and shell one line each;
-/// more than fit, a window of them that holds the selection (it moves only
-/// as far as the selection needs, from the last frame's, `prev`), the rest
-/// counted on the last row.
-fn list(f: &mut Frame, b: &model::Board, p: &ViewModel, now: f64, prev: usize) {
-    let w = usize::from(f.width);
-    let rows = usize::from(f.height - TOP);
-    // (A row's segments, its hit, who it stands for.)
-    type Item = (Vec<Seg>, Hit, Vec<(String, String)>);
-    let mut items: Vec<Item> = Vec::new();
-    let hit = |target: Target, key: &str, kind: HitKind| Hit { x: 0, y: 0, w: w as u16, h: 1, target, key: key.to_string(), kind };
-    for t in b.cards() {
-        let a = t.agent;
-        let left = vec![bold("● ", t.mood.hue()), letter_seg(a, space_ink(t.space)), seg(a.title.clone(), "text")];
-        let mut segs = fit(w, left, vec![seg(format!(" {}", crate::text::ago(a.since, now)), "overlay2")], None);
-        if f.sel.as_deref() == Some(a.window_id.as_str()) {
-            segs = segs.into_iter().map(|s| Seg { bg: Some(Ink::Pal(SEL_BG)), ..s }).collect();
+/// The keys: `a-z go   ↑↓ ⇥ move   ⏎ open   esc close`, the last ones
+/// dropped first when narrow.
+fn footer(w: usize) -> Vec<Seg> {
+    let items = [("a-z", "go"), ("↑↓ ⇥", "move"), ("⏎", "open"), ("esc", "close")];
+    let item = |(k, t): (&str, &str)| vec![seg("  ", "text"), bold(k.to_string(), "blue"), seg(format!(" {t}"), "overlay2")];
+    // The way out first: esc stays longest.
+    for keep in (1..=items.len()).rev() {
+        let mut chosen: Vec<(&str, &str)> = items[..keep - 1].to_vec();
+        chosen.push(items[items.len() - 1]);
+        if keep == items.len() {
+            chosen = items.to_vec();
         }
-        items.push((segs, hit(go(t.target()), &a.window_id, HitKind::Card), covering(a)));
-    }
-    for s in &b.shells {
-        let segs = fit(w, vec![letter_seg(s, space_ink(crate::bands::space_of(p, s))), seg(s.shell.clone(), "green")], vec![], None);
-        let target = Target::Shell { win: s.window_id.clone(), session: s.session.clone() };
-        items.push((segs, hit(target, &s.window_id, HitKind::Chip), vec![(s.session.clone(), s.window_id.clone())]));
-    }
-    let n = items.len();
-    let show = if n <= rows { n } else { rows.saturating_sub(1) };
-    let at = f.sel.as_deref().and_then(|k| items.iter().position(|(_, h, _)| h.key == k));
-    let off = if show == 0 { 0 } else { scroll(prev, at, n, 1, show) };
-    f.offs[0] = off;
-    let mut y = TOP;
-    for (i, (segs, mut h, covers)) in items.into_iter().enumerate() {
-        f.covers.extend(covers);
-        if (off..off + show).contains(&i) {
-            h.y = y;
-            f.lines.push(Line { x: 0, y, segs });
-            f.hits.push(h);
-            y += 1;
+        let v: Vec<Seg> = chosen.into_iter().flat_map(item).collect();
+        if width(&v) <= w {
+            return fit(w, v, vec![], None);
         }
     }
-    f.covers.extend(b.parked.iter().map(|q| (q.agent.session.clone(), q.agent.window_id.clone())));
-    if show < n {
-        let below = n - off - show.min(n - off);
-        let mut t = Vec::new();
-        if off > 0 {
-            t.push(seg(format!("↑{off}  "), sl::LABEL));
-        }
-        if below > 0 {
-            t.push(seg(format!("+{below} more"), sl::LABEL));
-        }
-        f.lines.push(Line { x: 0, y: TOP + show as u16, segs: fit(w, t, vec![], None) });
-    }
-    f.mode = Mode::List;
+    fit(w, vec![], vec![], None)
 }
 
 // ---------------------------------------------------------------- painting
@@ -674,7 +507,8 @@ pub fn paint(f: &Frame, buf: &mut Buffer) {
     buf.set_style(area, Style::default().fg(crate::palette::color("text")).bg(canvas));
     for l in &f.lines {
         if l.y < area.height && l.x < area.width {
-            sl::put(buf, usize::from(l.x), area.y + l.y, &l.segs, canvas);
+            let segs = clip_segs(l.segs.clone(), usize::from(area.width - l.x));
+            sl::put(buf, usize::from(l.x), area.y + l.y, &segs, canvas);
         }
     }
 }

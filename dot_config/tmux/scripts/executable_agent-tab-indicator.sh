@@ -825,6 +825,11 @@ held_detail_take() {
 #                       only turn-end signal agent-spawn's `wait` trusts: a
 #                       quiet finish restores @agent_since, so the old
 #                       since-based wait hung on it (EXTERNAL SUBAGENTS).
+#   @agent_turn_next    "<epoch> <turn_id>": that turn end's Stop saw a prompt
+#                       still waiting in Claude's queue, so the next turn
+#                       starts at once (STOP SETTLE, queue_waiting). Written
+#                       beside @agent_turn_end, cleared by every other turn
+#                       end; agent-state reads it for STOP_SETTLE s only.
 #   @agent_reply_at     "<epoch>" of the last reply.md write (EXTERNAL
 #                       SUBAGENTS, child_reply).
 #   @agent_spawn_result "ready": a child's turn ended and its parent has not
@@ -834,7 +839,7 @@ ORIGIN_OPTS=(@agent_turn_origin @agent_turn_result @agent_prior_state @agent_pri
              @agent_prior_detail_kind @agent_prior_detail @agent_inbound @agent_inbound_seen
              @agent_for_user @agent_awaiting @agent_quiet @agent_bg_owner @agent_paused
              @agent_pause_voided @agent_turn_start @agent_limit @agent_limit_lifted
-             @agent_kids_hold @agent_turn_end @agent_reply_at @agent_spawn_result)
+             @agent_kids_hold @agent_turn_end @agent_turn_next @agent_reply_at @agent_spawn_result)
 PRIOR_OPTS=(@agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail)
 INBOUND_TTL=180
 US=$'\x1f'
@@ -852,6 +857,66 @@ turn_result_add() {
     printf -v e '%(%s)T' -1 2>/dev/null || e=$(now_epoch)
     ss_add set-option -w -t "$1" @agent_turn_result "$2 $3"
     ss_add set-option -w -t "$1" @agent_turn_end "$e $2 $v"
+    # STOP SETTLE (queue_waiting): this turn end names the next turn as
+    # already queued, in the same command list; every other turn end clears
+    # a stale one.
+    if [ "${s_next:-0}" = 1 ]; then
+        ss_add set-option -w -t "$1" @agent_turn_next "$e $2"
+    else
+        ss_add set-option -uw -t "$1" @agent_turn_next
+    fi
+}
+
+# STOP SETTLE (2026-12-08; agent-state record.rs STOP_SETTLE). A subagent's
+# hand-back or <task-notification>, a peer's message or a prompt Mack typed
+# can be waiting in Claude's queue when a turn ends: Claude starts the next
+# turn from it at once (0.01-2 s later in 119 of 128 such Stops over 7
+# days), but agent-bg-pending (and the lib's notified_ids) already count a
+# queued notification as delivered, so this Stop said "nothing out" and the
+# tab flashed done / NEEDS YOU until the next turn's UserPromptSubmit landed
+# ~0.3 s later - or never, when that prompt's hook ran as Mack queued it
+# (window @76, 2026-12-08 09:44:10: idle for a 24 s turn). queue_waiting TP:
+# true when the transcript holds a queue-operation enqueue from the last
+# QUEUE_FRESH s that nothing has consumed yet. Consumed = a dequeue (pops the
+# oldest), a remove, or a user record / queued_command attachment whose text
+# contains the item's opening (Claude does not always write the dequeue).
+# The 9 of 128 queued Stops with no next turn were all items 59-491 s old
+# that nothing ever consumed; the real ones were 0-50 s old (p90 11 s).
+# A wrong yes costs a finish up to STOP_SETTLE s; agent-state bounds it.
+# Claude only (its transcript); one bounded tail and one jq per Stop.
+QUEUE_FRESH=45
+QUEUE_JQ='
+def ep: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
+def key: tostring | sub("^\\s+"; "") | .[0:200];
+def txt: if type == "string" then .
+         elif type == "array" then [.[] | select(type == "object" and .type == "text") | (.text // "" | tostring)] | join("\n")
+         else "" end;
+def take($t; $fallback):
+  ($t | tostring) as $s
+  | (first(range(length) as $i | .[$i].k as $k | select($k != "" and ($s | contains($k))) | $i) // null) as $j
+  | if $j != null then del(.[$j]) elif $fallback then .[1:] else . end;
+reduce (inputs | fromjson? | objects) as $r ([];
+  if $r.type == "queue-operation" then
+    if $r.operation == "enqueue" then . + [{t: ($r.timestamp // "" | ep), k: ($r.content // "" | key)}]
+    elif $r.operation == "dequeue" then .[1:]
+    elif $r.operation == "remove" then take($r.content // ""; true)
+    else . end
+  elif $r.type == "attachment" then
+    (if ($r.attachment | type) == "object" and $r.attachment.type == "queued_command"
+     then take($r.attachment.prompt // ""; false) else . end)
+  elif $r.type == "user" and ($r.isSidechain | not) then take(($r.message.content // "") | txt; false)
+  else . end)
+| map(select(.t != null and ($now - .t) < $fresh and ($now - .t) > -60)) | length'
+queue_waiting() {
+    local tp="$1" now n
+    [ -n "$tp" ] && [ -f "$tp" ] && [ -n "$JQ" ] || return 1
+    printf -v now '%(%s)T' -1 2>/dev/null || now=$(now_epoch)
+    n=$(tail -c 262144 "$tp" 2>/dev/null \
+        | LC_ALL=C grep -aE '"type":"(queue-operation|queued_command|user)"' \
+        | LC_ALL=C grep -av '^{"type":"api-request' \
+        | "$JQ" -Rn --argjson now "$now" --argjson fresh "$QUEUE_FRESH" "$QUEUE_JQ" 2>/dev/null || true)
+    case "$n" in ''|0|*[!0-9]*) return 1 ;; esac
+    return 0
 }
 prior_unset() {
     local o
@@ -2791,6 +2856,7 @@ if [ "$mode" = "heartbeat" ]; then
             "done"|idle)
                 case "$O_RESULT" in *" quiet "*) prior_save "$win" ;; esac
                 ss_add set-option -uw -t "$win" @agent_turn_end
+                ss_add set-option -uw -t "$win" @agent_turn_next
                 ss_add set-option -uw -t "$win" @agent_spawn_result
                 set_state "$win" running ;;
         esac
@@ -3257,6 +3323,8 @@ case "$mode" in
         # no @agent_turn_result is written for it, as before), so a `wait`
         # on an Esc'd child returns.
         stop_fields
+        # An interrupt's turn end never names a queued next turn (STOP SETTLE).
+        ss_add set-option -uw -t "$win" @agent_turn_next
         if [ -n "$O_PAUSED" ]; then
             # Paused beats idle and the restore; flag re-checked in the same
             # command list, as the Stop does.
@@ -4034,6 +4102,13 @@ case "$mode" in
         # split case or a harness wake-up, settled from the transcript row.
         origin_read "$win"
         stop_fields
+        # STOP SETTLE: is the next turn already queued? (turn_result_add
+        # writes the answer beside @agent_turn_end.) Not over a pause flag:
+        # that turn end is `paused` whatever follows.
+        s_next=0
+        if [ "$agent" = claude ] && [ "$s_id" != - ] && [ -z "$O_PAUSED" ] && queue_waiting "$s_tp"; then
+            s_next=1
+        fi
         # RATE-LIMITED AGENTS: a turn that finished is past its limit. The
         # limit and its lifted stamp go in this Stop's command list; so does
         # @agent_paused while it is still the limit's own (a held wake-up

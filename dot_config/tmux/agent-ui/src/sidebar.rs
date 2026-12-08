@@ -388,6 +388,23 @@ fn cell_px() -> Option<(u16, u16)> {
     (w >= 4 && h >= 8).then_some((w, h))
 }
 
+/// The cells under the meter pictures `place` ((row, first cell, cells)
+/// each) as `on_screen` holds them, to write again: a cell written over
+/// drops the picture it carried, and the diff never writes these (blank
+/// before and after), so this is how a picture that moved or went is wiped
+/// without clearing the screen. Cells outside the buffer are skipped.
+fn picture_cells<'a>(on_screen: &'a Buffer, place: &[(u16, u16, u16)]) -> Vec<(u16, u16, &'a ratatui::buffer::Cell)> {
+    let mut out = Vec::new();
+    for &(y, x0, n) in place {
+        for x in x0..x0.saturating_add(n) {
+            if let Some(c) = on_screen.cell((x, y)) {
+                out.push((x, y, c));
+            }
+        }
+    }
+    out
+}
+
 /// The menu popup's `-w`: tmux.conf's menu cap (at most 100 columns, the
 /// whole client when narrower). display-popup neither expands formats in
 /// `-w` nor clamps a width wider than the client (it fails), so the client's
@@ -1782,30 +1799,53 @@ impl App {
         layout::paint(&frame, &mut buf);
         // The meters' pictures ([`meter`]): where they sit (the frame's
         // size and the cell's pixels with it) and what they show. Moved,
-        // gone or new: the whole screen is redrawn, since the blank cells
-        // under a picture never change and so would keep it. Only what one
-        // shows changed: it is drawn again over itself.
+        // gone or new: the old pictures' cells are written again (from the
+        // buffer on screen) before the diff, since the blank cells under a
+        // picture never change and so would keep it; then every picture is
+        // emitted at its new place. A new frame size clears the whole
+        // screen instead. Only what one shows changed: it is drawn again
+        // over itself.
         let imgs = meter::placements(&frame);
         let place: Vec<(u16, u16, u16)> = imgs.iter().map(|(y, m)| (*y, m.x, m.cells)).collect();
         let geo = (width, height, cell, place);
         let moved = self.meter_geo.as_ref() != Some(&geo);
-        if moved && (self.meter_geo.as_ref().is_some_and(|g| !g.3.is_empty()) || !imgs.is_empty()) {
-            self.force = true;
-        }
+        let old = self.meter_geo.take().filter(|_| moved).map(|g| (g.0, g.1, g.3)).unwrap_or_default();
         let stale = moved || self.meter_shown != imgs;
         self.meter_geo = Some(geo);
         let (cw, ch) = cell.unwrap_or((0, 0));
+        let mut wiped = false;
+        if !self.force && !old.2.is_empty() {
+            match self.buf.as_ref().filter(|b| (old.0, old.1) == (width, height) && b.area == buf.area) {
+                Some(on_screen) => {
+                    ratatui::backend::Backend::draw(term.backend_mut(), picture_cells(on_screen, &old.2).into_iter())?;
+                    wiped = true;
+                }
+                // (Another size: the whole screen is redrawn.)
+                None => self.force = true,
+            }
+        }
         if !self.force && self.buf.as_ref() == Some(&buf) {
             if stale {
                 meter::emit(term.backend_mut(), &imgs, cw, ch)?;
                 self.meter_shown = imgs;
+            }
+            if wiped {
+                io::Write::flush(term.backend_mut())?;
             }
             self.show(frame, Instant::now());
             return Ok(());
         }
         let cleared = std::mem::take(&mut self.force);
         if cleared {
-            term.clear()?;
+            // A full clear WITHOUT asking the terminal where its cursor is:
+            // `Terminal::clear` sends a cursor-position query (DSR) and
+            // reads the answer through crossterm, which swallows any click or
+            // key that arrives with it (the sidebar reads fd 0 itself) and
+            // ends the sidebar if no answer comes in 2 s. `resize` to the
+            // terminal's own size clears the screen and resets ratatui's
+            // back buffer (the next draw writes every cell), no query.
+            let size = term.size()?;
+            term.resize(Rect::new(0, 0, size.width, size.height))?;
         }
         term.draw(|f| {
             if f.area() == buf.area {
@@ -2046,6 +2086,25 @@ mod tests {
 
     fn args(c: &Command) -> Vec<String> {
         c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// A meter picture that moved or went is wiped by writing its old cells
+    /// again, as the screen holds them (no clear, no cursor query): written
+    /// through the backend, they land at their own positions with their
+    /// own content, and cells past the buffer are skipped.
+    #[test]
+    fn old_picture_cells_are_written_again() {
+        let mut on_screen = Buffer::empty(Rect::new(0, 0, 10, 4));
+        on_screen[(3, 1)].set_symbol("a");
+        let cells = picture_cells(&on_screen, &[(1, 2, 3), (3, 8, 5)]);
+        let at: Vec<(u16, u16, &str)> = cells.iter().map(|(x, y, c)| (*x, *y, c.symbol())).collect();
+        assert_eq!(at, [(2, 1, " "), (3, 1, "a"), (4, 1, " "), (8, 3, " "), (9, 3, " ")]);
+        let mut bytes = Vec::<u8>::new();
+        ratatui::backend::Backend::draw(&mut CrosstermBackend::new(&mut bytes), cells.into_iter()).unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        // (crossterm's MoveTo is 1-based: row 2, column 3; then row 4, column 9.)
+        assert!(out.starts_with("\x1b[2;3H") && out.contains(" a ") && out.contains("\x1b[4;9H  "), "{out:?}");
+        assert!(!out.contains("\x1b[6n") && !out.contains("\x1b[2J"));
     }
 
     #[test]
@@ -3031,10 +3090,14 @@ mod tests {
         a.follow_mode();
         assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
         // tmux answered for another client: nothing.
-        a.take_probe("@2\x1f\x1f/dev/ttys1\x1f1\n", tty);
+        a.take_probe("@2\x1f\x1f/dev/ttys1\x1f1\x1f$1\x1f$1\n", tty);
+        assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
+        // Our tty, but another session's window (tmux's best session, not
+        // the client's): nothing.
+        a.take_probe("@2\x1f\x1f/dev/ttys999\x1f1\x1f$3\x1f$1\n", tty);
         assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Full, None, false));
         // ⌥W to a PDF window: the focus notice's probe switches at once.
-        a.take_probe("@2\x1f\x1f/dev/ttys999\x1f1\n", tty);
+        a.take_probe("@2\x1f\x1f/dev/ttys999\x1f1\x1f$1\x1f$1\n", tty);
         assert_eq!((a.mode, a.mode_out.clone(), a.force), (Mode::Compact, Some(wezterm::mode_var(Mode::Compact)), true));
         // (The draw writes it and clears the force.)
         a.mode_out = None;

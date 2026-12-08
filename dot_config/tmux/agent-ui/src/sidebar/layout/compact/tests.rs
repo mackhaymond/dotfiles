@@ -1527,12 +1527,104 @@ fn compact_etr_sits_before_the_number_at_every_width() {
         }
     }
     assert!(inline > 0 && under > 0, "{inline} {under}");
-    // No rows to spare: one row each, the number still at its end.
-    let f = layout(&with, 14, 9, &opts(Mode::Compact));
+    // No rows to spare: one row each, the number still at its end, no ETR:
+    // the very row the card shows without an ETR.
+    let (fp, fw) = (layout(&plain, 14, TIGHT, &opts(Mode::Compact)), layout(&with, 14, TIGHT, &opts(Mode::Compact)));
     for win in ["@2", "@3", "@4"] {
-        let ys = rows_of(&f, win);
-        assert!(ys.len() <= 1, "{win}: {:#?}", texts(&f));
+        let (yp, yw) = (rows_of(&fp, win), rows_of(&fw, win));
+        assert_eq!((yp.len(), yw.len()), (1, 1), "{win}: {:#?}", texts(&fw));
+        let t = &texts(&fw)[yw[0]];
+        assert!(!t.contains("~1h05") && t.ends_with(if win == "@4" { " ~42" } else { " 42" }), "{win}: {t:?}");
+        assert_eq!(t, &texts(&fp)[yp[0]], "{win}");
     }
+}
+
+/// [`compact_etr_sits_before_the_number_at_every_width`]'s height with no
+/// rows to spare: every card of [`progress_rows`] on its one row.
+const TIGHT: u16 = 9;
+
+/// `field` of a snapshot row set to `val`.
+fn set_field(r: &mut String, field: &str, val: &str) {
+    let mut c: Vec<String> = r.split('\x1f').map(String::from).collect();
+    let k = crate::tmux::FIELDS.iter().position(|f| *f == field).unwrap();
+    c[k] = val.to_string();
+    *r = c.join("\x1f");
+}
+
+/// COMPACT: a working card's height does not follow the clock. Its ETR's
+/// text grows and shrinks as the minutes pass (`~10m` → `~9m`, `~1h05` →
+/// `~1h` → `~59m`, `+9m` → `+10m`), and whether it sits on the first row or
+/// on a stat row of its own is decided at its widest, so the same card one
+/// minute later is exactly as tall, at every width.
+#[test]
+fn compact_card_height_holds_as_the_etr_ticks() {
+    // (Seconds left at one tick; the next tick is a minute later. Over its
+    // deadline, a report older than the deadline: a stale number.)
+    let runs: [(i64, &[i64]); 2] = [(10, &[600, 540, 3900, 3600, 3540]), (700, &[-540, -600])];
+    for name in ["abcdefghij", "Sidebar", "refactor sidebar", "abcdefghijklmnopq"] {
+        for w in 10u16..=30 {
+            for (age, ticks) in runs {
+                let mut seen: Option<(usize, usize)> = None;
+                for &left in ticks {
+                    let mut rows = progress_rows();
+                    set_field(&mut rows[1], "summary", name);
+                    set_field(&mut rows[1], "progress", &format!("42 {} 0 - running tests", NOW - age));
+                    set_field(&mut rows[1], "progress_eta", &(NOW + left).to_string());
+                    let f = layout(&view_of_rows(rows, "@9"), w, 60, &opts(Mode::Compact));
+                    let ys = rows_of(&f, "@2");
+                    // (The ETR is on the card: the run is what it claims.)
+                    assert!(ys.iter().any(|y| texts(&f)[*y].contains(['~', '+'])), "{name:?} w={w} {left}s: {:#?}", texts(&f));
+                    let got = (ys.len(), rows_of(&f, "@3")[0]);
+                    assert_eq!(*seen.get_or_insert(got), got, "{name:?} w={w} {left}s left: {:#?}", texts(&f));
+                }
+            }
+        }
+    }
+}
+
+/// COMPACT: with rows to spare after the cards' own, a working card whose
+/// name its stat card cuts on one line gets its two-line name BEFORE an
+/// idle card's name takes a second line ([`fill`]: live cut names first).
+#[test]
+fn a_working_cut_name_gets_rows_before_idle_cards() {
+    let main = [("space_index", "1"), ("space_color", "#b4befe")];
+    let agent = |i: u32, id: &str, st: &str, title: &str, more: &[(&str, &str)]| {
+        let since = since(600, st);
+        let mut set: Vec<(&str, &str)> = vec![("state", st), ("summary", title), ("since", &since), ("kind", "claude")];
+        set.extend_from_slice(&main);
+        set.extend_from_slice(more);
+        row("main", i, id, &set)
+    };
+    let rep = format!("42 {} 0 - running tests", NOW - 10);
+    let eta = (NOW + 720).to_string();
+    let rows = vec![
+        row("main", 0, "@1", &[("home", "1"), ("space_index", "1"), ("space_color", "#b4befe")]),
+        agent(1, "@2", "running", "refactor sidebar", &[("progress", &rep), ("progress_eta", &eta)]),
+        agent(2, "@3", "idle", "waiting on review comments", &[]),
+        agent(3, "@4", "idle", "another long idle name", &[]),
+    ];
+    let v = view_of_rows(rows, "@1");
+    let mut grown = false;
+    let mut last = 0;
+    for h in 4u16..=16 {
+        let f = layout(&v, 14, h, &opts(Mode::Compact));
+        let t = texts(&f);
+        let work = rows_of(&f, "@2");
+        // The stat card with its name on one line, cut: 2 rows, the stat row last.
+        let cut = work.len() == 2 && t[work[1]].contains("~12m");
+        // No idle card on two lines while the working name is cut, whether
+        // [`fill`] gave the row or the roomiest level did.
+        let two = ["@3", "@4"].iter().filter(|w| rows_of(&f, w).len() == 2).count();
+        assert!(!(cut && two > 0), "h={h}: {t:#?}");
+        // The case itself: the spare row went to the working card's name.
+        grown |= work.len() == 3 && two == 0;
+        // More rows never make the working card shorter.
+        if (6..=14).contains(&h) {
+            assert!(work.len() >= last, "h={h}: {} < {last}: {t:#?}", work.len());
+            last = work.len();
+        }
+    }
+    assert!(grown);
 }
 
 /// The renders the report quotes (`cargo test print_progress_compact -- --nocapture`).

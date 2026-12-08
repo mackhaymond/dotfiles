@@ -1,36 +1,33 @@
-//! `agent-ui overview`: one full-screen view of everything running, in
-//! place of the window he is on (⌥W ⇥); his sidebar stays beside it.
+//! `agent-ui overview`: one full-screen view of every agent, in place of
+//! the window he is on (⌥W ⇥); his sidebar stays beside it.
 //!
-//! A BOARD (herdr's): every agent a small card in the column of its state,
-//! NEEDS YOU, WORKING, DONE, IDLE ([`model`], [`card`]), and under it the
-//! selected agent's LIVE PANE, its real terminal in colour ([`capture`]);
-//! the header on top, a one-row SHELF at the bottom ([`render`],
-//! [`shelf`]).
+//! ONE LIST (the ⌥W menu's chrome, herdr's two-row agent and its by-state
+//! inbox): who is working, each with what it is doing now, its ETR and %
+//! done, its working children under it; then who needs him, the unseen
+//! finishes, and the idle ones folded to a line of letters ([`model`],
+//! [`card`], [`render`]). Never any pane's contents.
 //!
 //! Opening: a full-screen popup, `display-popup -E -B -w 100% -h 100%`
-//! running this. Inside ([`nav`]): arrows move across and down the
-//! columns, a letter selects its agent's card (goes straight there when it
-//! has none), ⏎ or a click on a card or the pane closes the overview and
-//! goes there, esc / ⌥W ⇥ close it.
+//! running this. Inside ([`nav`]): ↑ ↓ ⇥ move, a letter selects its
+//! agent's card (goes straight there when it has none), ⏎ or a click
+//! closes the overview and goes there, esc / ⌥W ⇥ close it.
 //!
 //! Live like the sidebar: the agent-state and focus Darwin notices wake a
-//! debounced re-read, a 5 s safety net besides, the insight worker's result
-//! when it lands and the capture worker's (the first frame never waits for
-//! either: [`feed`]); nothing runs while it is closed (it is a popup
-//! process). Read-only: no `@agent_key` writes.
+//! debounced re-read, a 5 s safety net besides, and the insight worker's
+//! result when it lands (the first frame never waits for it: [`feed`]);
+//! nothing runs while it is closed (it is a popup process). Read-only: no
+//! `@agent_key` writes.
 //!
 //! ```text
 //! agent-ui overview --client <tty>
 //! agent-ui overview --once <W>x<H> [--client <tty>] [--plain]
 //! ```
 
-pub mod capture;
 pub mod card;
 pub mod feed;
 pub mod model;
 pub mod nav;
 pub mod render;
-pub mod shelf;
 
 use crate::actions::Actions;
 use crate::menu::keys::{KeyReader, ESC_WAIT};
@@ -39,7 +36,7 @@ use crate::sidebar::notice::{self, Notices};
 use crate::sidebar::term;
 use crate::sidebar::{FALLBACK, TICK};
 use crate::text;
-use crate::tmux::{Snapshot, Tmux, Window};
+use crate::tmux::{Snapshot, Tmux};
 use crate::view::ViewModel;
 use feed::Content;
 use ratatui::buffer::Buffer;
@@ -107,14 +104,8 @@ fn opts(base: &render::Opts, now: f64, msg: Option<String>, sel: Option<String>,
     render::Opts { now: Some(now), clock: text::clock_hm(now as i64), msg, sel, here, ..base.clone() }
 }
 
-/// The snapshot's rows for `keys` (each window once).
-fn windows_of(snap: &Snapshot, keys: &[String]) -> Vec<Window> {
-    keys.iter().filter_map(|k| snap.windows.iter().find(|w| &w.id == k).cloned()).collect()
-}
-
 /// `--once`: one frame of the live server, read-only (the insight read in
-/// place, as `sidebar --once` does, and the live pane captured: a one-shot
-/// may wait for it).
+/// place, as `sidebar --once` does).
 fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
     let mut feed = feed::Feed::bare(tmux.clone(), a.client.clone(), crate::insight::Insights::off());
     feed.core.snapshot = feed.core.tmux.snapshot();
@@ -126,16 +117,7 @@ fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
     let mut content = Content::default();
     feed.content(&view, &mut content);
     let o = opts(&base, text::now(), None, None, view.cur_win.clone());
-    let mut f = render::layout(&view, &content, w, h, &o);
-    // The live pane: the window ⏎ would go to (an asking child's when the
-    // selected card stands in for one).
-    if let Some(win) = f.peek.clone().and_then(|k| windows_of(&feed.core.snapshot, &[k]).pop()) {
-        match capture::peek_now(tmux, &win, usize::from(f.pane.3).max(1)) {
-            Some(lines) => content.peek = Some((win.id.clone(), lines)),
-            None => content.gone = Some(win.id.clone()),
-        }
-        f = render::layout(&view, &content, w, h, &o);
-    }
+    let f = render::layout(&view, &content, w, h, &o);
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
     render::paint(&f, &mut buf);
     let mut out = io::stdout().lock();
@@ -225,7 +207,7 @@ impl Screen {
     fn lay(&mut self) -> io::Result<()> {
         let (w, h) = crossterm::terminal::size()?;
         // The scroll moves from the last frame's only as far as needed.
-        let o = render::Opts { offs: self.frame.offs, ..opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone()) };
+        let o = render::Opts { off: self.frame.off, ..opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone()) };
         self.frame = render::layout(&self.view, &self.content, w, h, &o);
         Ok(())
     }
@@ -266,7 +248,6 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         None => feed.build(),
     };
     let actions = Actions::new(tmux);
-    let worker = capture::Worker::spawn(actions.clone())?;
     let mut live = Live { actions, client, snap: feed.core.snapshot.clone() };
     let mut s = Screen::new(view, base);
     feed.content(&s.view, &mut s.content);
@@ -287,8 +268,6 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     let mut next = Instant::now() + FALLBACK;
     let mut due: Option<Instant> = None;
     let mut generation = feed.insight_generation();
-    // The live pane's capture: the window asked for, and when next.
-    let mut peek_at: Option<(String, Instant)> = None;
     loop {
         if relay {
             s.lay()?;
@@ -297,36 +276,12 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
             }
         }
         let now = Instant::now();
-        // The live pane's window (the frame just laid out: the selected
-        // card's target), every PEEK_EVERY, a new one at once (the last
-        // one stays, dimmed, until it lands). The list has no pane.
-        match s.frame.peek.clone() {
-            Some(k) if peek_at.as_ref().is_some_and(|(was, at)| *was == k && now < *at) => {}
-            Some(k) => {
-                match windows_of(&feed.core.snapshot, std::slice::from_ref(&k)).pop() {
-                    Some(w) => worker.ask(capture::Req(w, usize::from(s.frame.pane.3).max(1))),
-                    // (Not in the snapshot: no pane to show.)
-                    None if s.content.gone.as_ref() != Some(&k) => {
-                        s.content.gone = Some(k.clone());
-                        s.lay()?;
-                        s.draw(&mut term)?;
-                    }
-                    None => {}
-                }
-                peek_at = Some((k, now + capture::PEEK_EVERY));
-            }
-            None => peek_at = None,
-        }
-        let now = Instant::now();
         let mut wake = next.min(due.unwrap_or(next));
-        if let Some((_, at)) = &peek_at {
-            wake = wake.min(*at);
-        }
         // Only while the insight worker holds a snapshot: its result.
         if feed.insights.pending() {
             wake = wake.min(now + TICK);
         }
-        let (has_input, [noticed, captured]) = sig.wait(0, [notices.fd(), Some(worker.fd())], wake.saturating_duration_since(now))?;
+        let (has_input, [noticed]) = sig.wait(0, [notices.fd()], wake.saturating_duration_since(now))?;
         let fired = sig.take();
         if fired.exit {
             return Ok(());
@@ -334,23 +289,6 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         relay = fired.resize;
         if noticed && notices.drain() > 0 {
             due.get_or_insert(Instant::now() + notice::DEBOUNCE);
-        }
-        if captured {
-            for capture::Got(k, lines) in worker.take() {
-                if s.frame.peek.as_deref() != Some(k.as_str()) {
-                    continue;
-                }
-                // A failed capture marks the pane gone (dimmed, said on
-                // the rail) instead of leaving the old rows looking live.
-                match lines {
-                    Some(lines) => {
-                        s.content.peek = Some((k, lines));
-                        s.content.gone = None;
-                    }
-                    None => s.content.gone = Some(k),
-                }
-                relay = true;
-            }
         }
         if has_input {
             let Some(data) = term::read_stdin()? else { return Ok(()) };
