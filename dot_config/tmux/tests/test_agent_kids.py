@@ -613,6 +613,11 @@ class KidsIndicatorTests(ao.OriginHarness):
         # The real tmux answers #{window_active_clients} (0: detached), so the
         # hook's one read also carries the kid fields.
         self.env["FAKE_ACTIVE_CLIENTS"] = ""
+        # A child's busy is agent-status's verdict (kids_verdicts): the built
+        # binary, its session and pause dirs private. Without it the fake HOME
+        # has no ~/.local/bin/agent-status, busy is unknown, and no
+        # reconcile writes @agent_kids at all.
+        self.env.update(AS_ENV)
 
     def t(self, *args):
         r = subprocess.run(self.tmuxcmd + list(args), text=True, capture_output=True, timeout=5)
