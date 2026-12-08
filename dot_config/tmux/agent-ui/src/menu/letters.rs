@@ -264,6 +264,21 @@ pub fn of_view(snap: &Snapshot, view: &ViewModel, keys: Option<&mut KeyMemo>) ->
             kids.insert(w.id.as_str());
         }
     }
+    // A SET still in flight for a window that holds no pool letter any more
+    // (it became a child or a home since) is forgotten: its key was cleared
+    // on purpose (agent-spawn adopt), and re-sending the write after
+    // RESEND_AFTER put the letter back on the child.
+    if let Some(k) = keys.as_deref_mut() {
+        let holders: HashSet<&str> = lettered(view)
+            .into_iter()
+            .filter(|a| {
+                let id = a.window_id.as_str();
+                !homes.contains(id) && !kids.contains(id) && a.child_of.is_none()
+            })
+            .map(|a| a.window_id.as_str())
+            .collect();
+        k.keep_sets(&holders);
+    }
     let eff = |id: &str| {
         let r = raw.get(id).copied().unwrap_or("");
         keys.as_deref().map_or_else(|| r.to_string(), |k| k.effective(id, r))
@@ -363,6 +378,12 @@ impl KeyMemo {
             (Some(raw), Some(c)) => parse_key(raw) != Some(c),
             (Some(raw), None) => !raw.is_empty(),
         });
+    }
+
+    /// Forget every in-flight SET whose window is not among `holders` (the
+    /// windows that hold a pool letter now). Unsets stay.
+    pub fn keep_sets(&mut self, holders: &HashSet<&str>) {
+        self.sent.retain(|id, s| s.key.is_none() || holders.contains(id.as_str()));
     }
 
     /// The key to assign from: an in-flight write, else the snapshot's.
@@ -788,6 +809,21 @@ mod tests {
         m.fresh(vec![("@9".into(), Some(s('g')))], t0);
         m.settle([("@9", "g")]);
         assert!(m.due(t0 + RESEND_AFTER * 2).is_empty());
+    }
+
+    /// Seen live 2026-12-07: a tab got its letter, was adopted as a child 3 s
+    /// later (agent-spawn cleared the key) before any snapshot had shown the
+    /// write, and the re-send put the letter back on the child. A set for a
+    /// window that holds no letter any more is forgotten; an unset stays.
+    #[test]
+    fn memo_forgets_a_set_for_a_window_that_stopped_holding_a_letter() {
+        let t0 = Instant::now();
+        let mut m = KeyMemo::default();
+        m.fresh(vec![("@4".into(), Some(s('w'))), ("@5".into(), Some(s('e'))), ("@6".into(), None)], t0);
+        m.settle([("@4", ""), ("@5", ""), ("@6", "a")]);
+        m.keep_sets(&HashSet::from(["@5"])); // @4 became a child
+        assert_eq!(m.effective("@4", ""), "");
+        assert_eq!(m.due(t0 + RESEND_AFTER), [("@5".to_string(), Some(s('e'))), ("@6".to_string(), None)]);
     }
 
     #[test]

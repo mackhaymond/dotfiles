@@ -1385,6 +1385,16 @@ def reply_for(meta, n, status, row, tm):
     # or its mtime (tab gone) is at or after this turn's start.
     rp = reg(sid, "reply.md")
     at = digits((row or {}).get("reply_at")) if row is not None else int(mtime(rp))
+    if row is not None and at < tstart and tm is not None and row.get("win"):
+        # The row was read before its status record: a turn that ended in
+        # between reads done with the PREVIOUS turn's @agent_reply_at, and its
+        # reply was dropped. Ask tmux once more.
+        try:
+            o = pane_fields(tm, row["win"], ("@agent_reply_at",))
+        except Exception:
+            o = None
+        if o:
+            at = digits(o["@agent_reply_at"])
     if at and at >= tstart:
         t = read_file(rp)
         if t and t.strip():
