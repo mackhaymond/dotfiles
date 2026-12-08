@@ -109,6 +109,7 @@ pub mod activity;
 pub mod fold;
 mod input;
 pub mod layout;
+pub mod meter;
 pub mod mode;
 pub mod notice;
 pub mod order;
@@ -299,7 +300,7 @@ fn once(tmux: Tmux, args: &[String], (w, h): (u16, u16)) -> ExitCode {
     }
     // Else the mode `--client`'s window shows (its pin, else auto), else full.
     let mode = asked.unwrap_or_else(|| once_mode(&core.snapshot, arg_after(args, "--client")));
-    let opts = Opts { msg: None, bar, spin: 0, now: None, pause, void_armed, glow_off, kids_open, mode };
+    let opts = Opts { msg: None, bar, spin: 0, now: None, pause, void_armed, glow_off, kids_open, mode, meter_img: false };
     let frame = layout(&view, w, h, &opts);
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
     layout::paint(&frame, &mut buf);
@@ -373,6 +374,18 @@ pub(crate) fn build_view(core: &mut Core, client: Option<&str>, keys: Option<&mu
         }
     }
     (view, if persist { assigned.writes } else { Vec::new() })
+}
+
+/// One cell's size in pixels (width, height), as the terminal reports its
+/// window (TIOCGWINSZ: WezTerm fills in the pixels); None when it does not,
+/// or the cell would be too small to draw a line in.
+fn cell_px() -> Option<(u16, u16)> {
+    let s = crossterm::terminal::window_size().ok()?;
+    if s.columns == 0 || s.rows == 0 {
+        return None;
+    }
+    let (w, h) = (s.width / s.columns, s.height / s.rows);
+    (w >= 4 && h >= 8).then_some((w, h))
 }
 
 /// The menu popup's `-w`: tmux.conf's menu cap (at most 100 columns, the
@@ -776,6 +789,15 @@ struct App {
     /// flushed the moment the mode switches when [`App::mode_direct`],
     /// else by the next draw, before its frame.
     mode_out: Option<String>,
+    /// The usage meters' bars are drawn as images ([`meter`]): off with
+    /// `AGENT_UI_METER_IMG=0`.
+    meter_img: bool,
+    /// Where the last frame's meter pictures sat: (frame width, height, a
+    /// cell's pixels, each picture's (row, first cell, cells)).
+    #[allow(clippy::type_complexity)]
+    meter_geo: Option<(u16, u16, Option<(u16, u16)>, Vec<(u16, u16, u16)>)>,
+    /// The meter pictures on screen.
+    meter_shown: Vec<(u16, meter::MeterImg)>,
     /// Write the user var straight to stdout as the switch happens
     /// ([`App::send_mode`]), before the rest of the refresh and the frame,
     /// so WezTerm starts resizing as early as possible. Set by `live` only:
@@ -864,6 +886,9 @@ impl App {
             mode: mode::Mode::Full,
             mode_sent: None,
             mode_out: None,
+            meter_img: std::env::var_os("AGENT_UI_METER_IMG").is_none_or(|v| v != "0"),
+            meter_geo: None,
+            meter_shown: Vec::new(),
             mode_direct: false,
         }
     }
@@ -1735,6 +1760,9 @@ impl App {
         let now = text::now();
         let msg = self.msg.as_ref().filter(|(_, until)| *until > now).map(|(m, _)| m.clone());
         let spin = self.spin_at(Instant::now());
+        // A cell's pixels, for the meters' pictures: the full sidebar only,
+        // and only while the terminal says its pixel size.
+        let cell = (self.mode == mode::Mode::Full && self.meter_img).then(cell_px).flatten();
         // Ages at this frame's clock (no tmux call), so a spinner frame
         // between snapshots never shows a stale one.
         let opts = Opts {
@@ -1747,15 +1775,36 @@ impl App {
             glow_off: self.glow_off,
             kids_open: self.kids_open.clone(),
             mode: self.mode,
+            meter_img: cell.is_some(),
         };
         let frame = layout(&self.view, width, height, &opts);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         layout::paint(&frame, &mut buf);
+        // The meters' pictures ([`meter`]): where they sit (the frame's
+        // size and the cell's pixels with it) and what they show. Moved,
+        // gone or new: the whole screen is redrawn, since the blank cells
+        // under a picture never change and so would keep it. Only what one
+        // shows changed: it is drawn again over itself.
+        let imgs = meter::placements(&frame);
+        let place: Vec<(u16, u16, u16)> = imgs.iter().map(|(y, m)| (*y, m.x, m.cells)).collect();
+        let geo = (width, height, cell, place);
+        let moved = self.meter_geo.as_ref() != Some(&geo);
+        if moved && (self.meter_geo.as_ref().is_some_and(|g| !g.3.is_empty()) || !imgs.is_empty()) {
+            self.force = true;
+        }
+        let stale = moved || self.meter_shown != imgs;
+        self.meter_geo = Some(geo);
+        let (cw, ch) = cell.unwrap_or((0, 0));
         if !self.force && self.buf.as_ref() == Some(&buf) {
+            if stale {
+                meter::emit(term.backend_mut(), &imgs, cw, ch)?;
+                self.meter_shown = imgs;
+            }
             self.show(frame, Instant::now());
             return Ok(());
         }
-        if std::mem::take(&mut self.force) {
+        let cleared = std::mem::take(&mut self.force);
+        if cleared {
             term.clear()?;
         }
         term.draw(|f| {
@@ -1765,6 +1814,10 @@ impl App {
                 layout::paint(&frame, f.buffer_mut());
             }
         })?;
+        if stale || cleared {
+            meter::emit(term.backend_mut(), &imgs, cw, ch)?;
+            self.meter_shown = imgs;
+        }
         self.buf = Some(buf);
         self.show(frame, Instant::now());
         Ok(())

@@ -727,7 +727,8 @@ fn into_tile(row: Row, w: usize, bg: Ink) -> Row {
     let m = margin(w) as u16;
     let mut t = tile_row(w, bg, row.segs, vec![]);
     t.targets = row.targets.into_iter().map(|(a, b, x)| (a + m, b + m, x)).collect();
-    Row { covers: row.covers, anim: row.anim, ..t }
+    let meter = row.meter.map(|i| super::meter::MeterImg { x: i.x + m, ..i });
+    Row { covers: row.covers, anim: row.anim, meter, ..t }
 }
 
 /// The half-block above the usage panel (`▄`, its top padding: half a row
@@ -895,6 +896,9 @@ pub struct Row {
     /// The row is part of the PINNED block (its header, its cards, its
     /// `… more` line), at the top of the agents section.
     pub pinned: bool,
+    /// A usage meter whose bar is drawn as an image over this row's blank
+    /// bar cells ([`super::meter`]); None: the text bar, or no meter.
+    pub meter: Option<super::meter::MeterImg>,
 }
 
 impl Row {
@@ -1035,6 +1039,9 @@ pub struct Opts {
     /// The width mode ([`super::mode`]): anything but Full is drawn by
     /// [`compact`] instead of the ladder below.
     pub mode: Mode,
+    /// The usage meters' bars are drawn as images ([`super::meter`]): their
+    /// cells are left blank and each meter row says where they are.
+    pub meter_img: bool,
 }
 
 /// The working spinner: braille, one cell, ten frames.
@@ -1387,7 +1394,15 @@ fn until(at: i64, now: f64) -> Option<String> {
 /// "over" reads before the number) and, when it fits, when the window
 /// resets (`↻3h`, dim). The reset goes first, then the delta, when the bar
 /// would be too short. Dim is `overlay2`: the meter sits on the usage panel.
+#[cfg(test)]
 fn meter_row(u: &Usage, w: usize, now: f64) -> Row {
+    meter_row_as(u, w, now, false)
+}
+
+/// [`meter_row`]; with `img` its bar's cells are left blank and the row
+/// says where they are ([`Row::meter`]): the sidebar draws the bar there as
+/// an image, to the pixel ([`super::meter`]).
+fn meter_row_as(u: &Usage, w: usize, now: f64, img: bool) -> Row {
     let hue = pace_ink(u);
     let label = clip(&sanitize(&u.label), 6);
     let pct = if u.idle {
@@ -1418,6 +1433,17 @@ fn meter_row(u: &Usage, w: usize, now: f64) -> Row {
     }
     let bw = w.saturating_sub(lw + width(&right) + 1);
     let mut left = vec![seg(" ", "text"), bold(label, hue), seg(" ", "text")];
+    if bw >= 3 && img {
+        let meter = super::meter::MeterImg {
+            x: width(&left) as u16,
+            cells: bw as u16,
+            used: u.used.map(super::meter::per_mille),
+            expected: u.expected.map(super::meter::per_mille),
+            hue,
+        };
+        left.push(seg(" ".repeat(bw), "text"));
+        return Row { meter: Some(meter), ..Row::new(fit(w, left, right, None)) };
+    }
     if bw >= 3 {
         // The fill and tick are clamped to the bar; the percent is not.
         let cells = |v: f64| ((v.clamp(0.0, 100.0) / 100.0) * bw as f64).round() as usize;
@@ -1702,7 +1728,7 @@ struct Top {
 /// too); the selection hint 6. Short of the panel, the marks get a row of
 /// their own and the content sits on the canvas. Without a bar: the
 /// classic title.
-fn top_rows(view: &ViewModel, bar: &Bar, w: usize, h: usize, now: f64) -> Top {
+fn top_rows(view: &ViewModel, bar: &Bar, w: usize, h: usize, now: f64, meter_img: bool) -> Top {
     let mut top = Top { rows: Vec::new(), status: 0..0, card: 0..0, keep: 0 };
     if !bar_shown(bar) {
         top.rows.push(title_row(view, w));
@@ -1720,7 +1746,7 @@ fn top_rows(view: &ViewModel, bar: &Bar, w: usize, h: usize, now: f64) -> Top {
         content.extend(hint_rows(n, iw));
     }
     if h >= 30 {
-        content.extend(bar.usage.iter().map(|u| meter_row(u, iw, now)));
+        content.extend(bar.usage.iter().map(|u| meter_row_as(u, iw, now, meter_img)));
     } else if h >= 12 {
         content.extend(usage_row(bar, iw));
     }
@@ -5543,7 +5569,7 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     // pause's glow), while some agent is rate-limited.
     banner.extend(limit_rows(view, cx, limit_lines(h), !bar.limit_auto_off));
     let nb = banner.len();
-    let Top { rows: top, status, card, keep } = top_rows(view, bar, w, h - nb, cx.now);
+    let Top { rows: top, status, card, keep } = top_rows(view, bar, w, h - nb, cx.now, opts.meter_img);
     let shift = |r: Range<usize>| r.start + nb..r.end + nb;
     let (status, card, keep) = (shift(status), shift(card), keep + nb);
     frame.pause = 0..np;
