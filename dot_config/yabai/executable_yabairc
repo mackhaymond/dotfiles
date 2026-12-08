@@ -149,11 +149,19 @@ yabai_pin_rules_add
 # Nub a few seconds after the call window appears; a title change catches Zoom turning
 # into "Zoom Meeting" or a Meet tab coming to the front; focus catches a meeting window
 # sent to another space. Filtered in yabai to $YABAI_NUB_APPS_RE (yabai_common.sh).
+# The title and focus triggers are also filtered to meeting-like titles: the app list
+# holds every browser, and without a title filter each browser tab switch or page
+# title update forked the script (bash + yabai query + jq) only to find no meeting.
+# YABAI_NUB_TITLES_RE is a superset of the script's matchers (its header lists them;
+# keep the two in step): Zoom Meeting/Webinar, "meeting"/"call"/"huddle" in any case,
+# and a Google Meet tab ("Meet - ..."). yabai regexes are POSIX ERE, so no (?i).
+# window_created stays unfiltered: a meeting window is often born with another title.
 # Log: ~/Library/Logs/yabai/granola_nub.log.
 YABAI_GRANOLA_NUB="${HOME}/code/various_scripts/yabai_granola_nub.sh"
+YABAI_NUB_TITLES_RE='^Zoom (Meeting|Webinar)|[Mm][Ee][Ee][Tt][Ii][Nn][Gg]|[Cc][Aa][Ll][Ll]|[Hh][Uu][Dd][Dd][Ll][Ee]|^Meet '
 yabai -m signal --add event=window_created       label=granola_nub_created app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB' --settle"
-yabai -m signal --add event=window_title_changed label=granola_nub_title   app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB'"
-yabai -m signal --add event=window_focused       label=granola_nub_focused app="$YABAI_NUB_APPS_RE" action="'$YABAI_GRANOLA_NUB'"
+yabai -m signal --add event=window_title_changed label=granola_nub_title   app="$YABAI_NUB_APPS_RE" title="$YABAI_NUB_TITLES_RE" action="'$YABAI_GRANOLA_NUB'"
+yabai -m signal --add event=window_focused       label=granola_nub_focused app="$YABAI_NUB_APPS_RE" title="$YABAI_NUB_TITLES_RE" action="'$YABAI_GRANOLA_NUB'"
 "$YABAI_GRANOLA_NUB" &
 
 # Zen 1.25b keeps a 2x1 untitled window on EVERY space while it is not the active app

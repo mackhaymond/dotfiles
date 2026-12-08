@@ -1,24 +1,23 @@
 #!/bin/bash
-# yabai browser-focus helpers: build ~/.local/bin/yabai-axfocus and
-# ~/.local/bin/yabai-hover-reset from dot_config/yabai/axfocus/ in the chezmoi
-# SOURCE tree (that folder is in .chezmoiignore, so nothing from it is deployed).
+# yabai browser-focus helper: build ~/.local/bin/yabai-axfocus from
+# dot_config/yabai/axfocus/ in the chezmoi SOURCE tree (that folder is in
+# .chezmoiignore, so nothing from it is deployed).
 #   yabai-axfocus      yabai_workspace.sh keys Zen/Arc windows with it, without
 #                      yabai's fake mouse-event records (axfocus.swift)
-#   yabai-hover-reset  the yabairc window_focused signal for Zen/Arc runs it to
-#                      undo what those records do to hover (hover_reset.swift)
+# (yabai-hover-reset, built here until 2026-12-08, is gone: its yabairc signal
+# was dropped in ba1b9fd because it visibly jumped the pointer. A copy already
+# in ~/.local/bin is unused and can be deleted by hand.)
 #
 # run_onchange: re-runs whenever a source hash below changes.
 # Failure policy: compile in a scratch dir, install by rename, keep the previous
 # binary on failure, and exit 0 either way. Without yabai-axfocus the workspace
-# script falls back to `yabai -m window --focus`; without yabai-hover-reset the
-# signal's action just fails (hover stays as broken as before).
+# script falls back to `yabai -m window --focus`.
 #
 # By hand:
 #   chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_build-yabai-axfocus.sh.tmpl | bash
 {{- $src := joinPath .chezmoi.sourceDir "dot_config/yabai/axfocus" }}
 #
 # axfocus.swift     sha256 {{ include (joinPath $src "axfocus.swift") | sha256sum }}
-# hover_reset.swift sha256 {{ include (joinPath $src "hover_reset.swift") | sha256sum }}
 {{- if ne .chezmoi.os "darwin" }}
 echo "[yabai-helpers] not macOS; nothing to build"
 exit 0
@@ -49,5 +48,4 @@ build() {
 }
 
 build axfocus.swift yabai-axfocus
-build hover_reset.swift yabai-hover-reset
 exit 0

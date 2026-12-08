@@ -272,11 +272,12 @@ function arcDiag()
 end
 
 -- ============================================================================
--- System-wide keybind help overlay (skhd binds hyper+? -> `hs -c "yabaiHelpToggle()"`).
+-- System-wide keybind help overlay (skhdrc binds hyper+fn+? -> `hs -c "yabaiHelpToggle()"`;
+-- Karabiner fires it, the skhd daemon is retired).
 --
 -- A non-interactive hs.canvas HUD drawn on ALL spaces (canJoinAllSpaces), above
--- normal windows, that NEVER takes keyboard focus -- so the same hyper+? that shows
--- it also reaches skhd to toggle it back off. Toggling deletes/rebuilds the canvas,
+-- normal windows, that NEVER takes keyboard focus -- so the same hyper+fn+? that
+-- shows it also toggles it back off. Toggling deletes/rebuilds the canvas,
 -- so it always re-centers on the screen under the mouse (laptop or external).
 --
 -- yabaiHelpToggle + yabaiHelpCanvas are GLOBAL (reachable via `hs -c`, and persistent
