@@ -1,0 +1,4 @@
+# real → fake table for scrub.py: holds the real values, never commit it
+.scrub-map.json
+# the incident logs are fixtures (the repo ignores *.log)
+!fixtures/incident3/*.log

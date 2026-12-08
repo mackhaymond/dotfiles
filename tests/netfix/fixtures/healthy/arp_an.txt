@@ -1,0 +1,4 @@
+? (10.20.2.1) at 02:00:5e:00:00:fe on en0 ifscope [ethernet]
+? (10.20.2.59) at 02:00:5e:00:01:00 on en0 ifscope [ethernet]
+? (10.20.2.62) at 02:00:5e:00:01:01 on en0 ifscope [ethernet]
+? (10.20.2.63) at 02:00:5e:00:01:02 on en0 ifscope [ethernet]

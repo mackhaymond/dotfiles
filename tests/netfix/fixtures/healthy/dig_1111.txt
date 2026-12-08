@@ -1,0 +1,24 @@
+
+; <<>> DiG 9.10.6 <<>> @1.1.1.1 +time=2 +tries=1 www.apple.com
+; (1 server found)
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 60803
+;; flags: qr rd ra; QUERY: 1, ANSWER: 4, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; QUESTION SECTION:
+;www.apple.com.			IN	A
+
+;; ANSWER SECTION:
+www.apple.com.		263	IN	CNAME	www-apple-com.v.aaplimg.com.
+www-apple-com.v.aaplimg.com. 263 IN	CNAME	www.apple.com.edgekey.net.
+www.apple.com.edgekey.net. 263	IN	CNAME	e6858.dsce9.akamaiedge.net.
+e6858.dsce9.akamaiedge.net. 3	IN	A	23.62.133.47
+
+;; Query time: 20 msec
+;; SERVER: 1.1.1.1#53(1.1.1.1)
+;; WHEN: Tue Dec 08 08:52:35 PST 2026
+;; MSG SIZE  rcvd: 172
+

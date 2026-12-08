@@ -1,0 +1,4 @@
+Enabled: No
+Server: 127.0.0.1
+Port: 9090
+Authenticated Proxy Enabled: 0

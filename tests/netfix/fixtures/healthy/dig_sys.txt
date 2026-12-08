@@ -1,0 +1,21 @@
+
+; <<>> DiG 9.10.6 <<>> +time=2 +tries=1 www.apple.com
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 17376
+;; flags: qr rd ra; QUERY: 1, ANSWER: 4, AUTHORITY: 0, ADDITIONAL: 0
+
+;; QUESTION SECTION:
+;www.apple.com.			IN	A
+
+;; ANSWER SECTION:
+www.apple.com.		4	IN	CNAME	www-apple-com.v.aaplimg.com.
+www-apple-com.v.aaplimg.com. 4	IN	CNAME	www.apple.com.edgekey.net.
+www.apple.com.edgekey.net. 4	IN	CNAME	e6858.dsce9.akamaiedge.net.
+e6858.dsce9.akamaiedge.net. 4	IN	A	23.62.133.47
+
+;; Query time: 5 msec
+;; SERVER: 10.20.2.1#53(10.20.2.1)
+;; WHEN: Tue Dec 08 08:52:35 PST 2026
+;; MSG SIZE  rcvd: 161
+

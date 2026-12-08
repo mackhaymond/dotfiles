@@ -1,0 +1,2 @@
+Available network connection services in the current set (*=enabled):
+* (Connected)      00000000-0000-4000-8000-000000000003 VPN (io.tailscale.ipn.macsys) "Tailscale"                      [VPN:io.tailscale.ipn.macsys]

@@ -1,0 +1,76 @@
+<dictionary> {
+  BSSID : <redacted>
+  ConnectionID : 1
+  IPv4 : <array> {
+    0 : <dictionary> {
+      Addresses : <array> {
+        0 : 10.20.3.37
+      }
+      ChildServiceID : LINKLOCAL-en0
+      ConfigMethod : DHCP
+      DHCP : <dictionary> {
+        LeaseExpirationTime : 12/08/2026 12:26:49
+        LeaseStartTime : 12/08/2026 08:26:49
+        Packet : op = BOOTREPLY
+htype = 1
+flags = 0x0
+hlen = 6
+hops = 0
+xid = 0x362eae5e
+secs = 1
+ciaddr = 0.0.0.0
+yiaddr = 10.20.3.37
+siaddr = 0.0.0.0
+giaddr = 0.0.0.0
+chaddr = 2:0:5e:0:0:1
+sname = 
+file = 
+options:
+Options count is 9
+dhcp_message_type (uint8): ACK 0x5
+server_identifier (ip): 10.20.2.1
+lease_time (uint32): 0x3840
+subnet_mask (ip): 255.255.254.0
+router (ip_mult): {10.20.2.1}
+domain_name_server (ip_mult): {10.20.2.1}
+domain_name (string): localdomain
+domain_search (dns_namelist): {localdomain}
+end (none): 
+
+        State : BOUND
+      }
+      IsPublished : TRUE
+      Router : 10.20.2.1
+      RouterARPVerified : TRUE
+      ServiceID : 00000000-0000-4000-8000-000000000002
+      SubnetMasks : <array> {
+        0 : 255.255.254.0
+      }
+    }
+    1 : <dictionary> {
+      ConfigMethod : LinkLocal
+      IsPublished : TRUE
+      ParentServiceID : 00000000-0000-4000-8000-000000000002
+      ServiceID : LINKLOCAL-en0
+    }
+  }
+  IPv6 : <array> {
+    0 : <dictionary> {
+      ConfigMethod : Automatic
+      DHCPv6 : <dictionary> {
+        Mode : None
+        State : Inactive
+      }
+      IsPublished : TRUE
+      RTADV : <dictionary> {
+        State : Solicit
+      }
+      ServiceID : 00000000-0000-4000-8000-000000000002
+    }
+  }
+  InterfaceType : WiFi
+  LinkStatusActive : TRUE
+  NetworkID : <redacted>
+  SSID : <redacted>
+  Security : WPA2_PSK
+}

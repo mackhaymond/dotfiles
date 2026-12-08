@@ -1,0 +1,9 @@
+name: e6858.dsce9.akamaiedge.net
+alias: www.apple.com www-apple-com.v.aaplimg.com www.apple.com.edgekey.net 
+ipv6_address: 2600:1406:bc00:c8f::1aca
+ipv6_address: 2600:1406:bc00:c85::1aca
+
+name: e6858.dsce9.akamaiedge.net
+alias: www.apple.com www-apple-com.v.aaplimg.com www.apple.com.edgekey.net 
+ip_address: 23.62.133.47
+

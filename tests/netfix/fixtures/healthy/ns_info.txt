@@ -1,0 +1,9 @@
+DHCP Configuration
+IP address: 10.20.3.37
+Subnet mask: 255.255.254.0
+Router: 10.20.2.1
+Client ID: 
+IPv6: Automatic
+IPv6 IP address: none
+IPv6 Router: none
+Wi-Fi ID: 02:00:5e:00:01:4e

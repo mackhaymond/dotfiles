@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+Content-Length: 69
+Cache-Control: max-age=31536000
+Last-Modified: Mon, 07 Dec 2026 23:39:11 GMT
+Content-Type: text/html
+Date: Mon, 07 Dec 2026 23:39:11 GMT
+Age: 62256
+Connection: keep-alive
+Via: http/1.1 uslax1-edge-fx-019.ts.apple.com (acdn/28.17863)
+X-Cache: hit-fresh
+CDNUUID: 00000000-0000-4000-8000-000000000001-7648305784
+Access-Control-Allow-Origin: *
+
+<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>

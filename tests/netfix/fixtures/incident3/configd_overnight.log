@@ -1,0 +1,245 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-08 00:27:24.174 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: INIT/REBOOT
+2026-12-08 00:27:24.174 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 00:27:24.174 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: ARP detect router starting
+2026-12-08 00:27:24.174 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 0 for 1.360230
+2026-12-08 00:27:24.211 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: got response for sender 10.20.3.37 target 10.20.2.1
+2026-12-08 00:27:24.211 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: identified lease for 10.20.3.37
+2026-12-08 00:27:24.211 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: setting 10.20.3.37 netmask 255.255.254.0 broadcast 10.20.3.255
+2026-12-08 00:27:24.212 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: publish success { IPv4, DNS, DHCP }
+2026-12-08 00:27:25.145 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) gathering began at 0.970822
+2026-12-08 00:27:26.154 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: BOUND
+2026-12-08 00:27:26.813 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: publish success { IPv4, DNS, DHCP }
+2026-12-08 00:44:17.278 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: INIT/REBOOT
+2026-12-08 00:44:17.278 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 00:44:17.278 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: ARP detect router starting
+2026-12-08 00:44:17.278 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 0 for 1.638015
+2026-12-08 00:44:17.309 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: got response for sender 10.20.3.37 target 10.20.2.1
+2026-12-08 00:44:17.310 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: identified lease for 10.20.3.37
+2026-12-08 00:44:17.310 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: setting 10.20.3.37 netmask 255.255.254.0 broadcast 10.20.3.255
+2026-12-08 00:44:17.310 Df configd[337:79b2563] [com.apple.IPConfiguration:Server] DHCP en0: publish success { IPv4, DNS, DHCP }
+2026-12-08 00:44:18.924 Df configd[337:79b4177] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 1.64573 for 2.585406
+2026-12-08 00:44:21.516 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 4.23647 for 4.049283
+2026-12-08 00:59:15.172 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: INIT/REBOOT
+2026-12-08 00:59:15.172 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 00:59:15.172 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 0 for 1.260432
+2026-12-08 00:59:16.438 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: ARP detect router starting
+2026-12-08 00:59:16.439 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 1.26617 for 2.851751
+2026-12-08 00:59:16.441 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: got response for sender 10.20.3.37 target 10.20.2.1
+2026-12-08 00:59:16.441 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: identified lease for 10.20.3.37
+2026-12-08 00:59:16.441 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: setting 10.20.3.37 netmask 255.255.254.0 broadcast 10.20.3.255
+2026-12-08 00:59:16.442 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: publish success { IPv4, DNS, DHCP }
+2026-12-08 00:59:19.297 Df configd[337:79b4d63] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) waiting at 4.12374 for 4.583305
+2026-12-08 00:59:23.888 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: INIT-REBOOT (10.20.3.37) timed out
+2026-12-08 00:59:23.888 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: removing 10.20.3.37
+2026-12-08 00:59:23.889 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: status = 'server not responding'
+2026-12-08 00:59:23.889 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 00:59:23.889 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 00:59:23.889 Df configd[337:79b2deb] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 8.71494 for 1.353939
+2026-12-08 00:59:25.253 Df configd[337:79b2dec] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 10.0784 for 2.007527
+2026-12-08 04:32:35.184 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: status = 'lease expired'
+2026-12-08 04:32:35.184 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 04:32:35.184 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 04:32:35.184 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.220210
+2026-12-08 04:32:36.414 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.22929 for 2.997028
+2026-12-08 04:32:39.414 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.2297 for 4.019841
+2026-12-08 04:50:34.994 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 04:50:34.994 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 04:50:34.994 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.746408
+2026-12-08 04:50:36.747 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.75267 for 2.073223
+2026-12-08 04:50:38.830 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.8355 for 4.469466
+2026-12-08 05:06:59.155 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 05:06:59.155 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 05:06:59.155 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.627124
+2026-12-08 05:07:00.791 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.63506 for 2.293723
+2026-12-08 05:07:03.087 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.93175 for 4.108902
+2026-12-08 05:23:06.041 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 05:23:06.041 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 05:23:06.042 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.295844
+2026-12-08 05:23:07.343 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.30122 for 2.243199
+2026-12-08 05:23:09.593 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.5512 for 4.787866
+2026-12-08 05:38:26.162 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 05:38:26.162 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 05:38:26.162 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.000869
+2026-12-08 05:38:27.170 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.00832 for 2.468256
+2026-12-08 05:38:29.642 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.47994 for 4.769071
+2026-12-08 05:56:02.150 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 05:56:02.151 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 05:56:02.151 Df configd[337:79bf078] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.148748
+2026-12-08 05:56:03.310 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.15873 for 2.311344
+2026-12-08 05:56:05.627 Df configd[337:79c0249] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.47586 for 4.038837
+2026-12-08 06:01:00.066 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 06:01:00.066 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 06:01:00.067 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.310940
+2026-12-08 06:01:01.386 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.31947 for 2.005689
+2026-12-08 06:01:03.395 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.3278 for 4.150975
+2026-12-08 06:01:07.553 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 06:01:07.554 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 7.48676 for 8.754367
+2026-12-08 06:18:07.129 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 06:18:07.129 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 06:18:07.130 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.682381
+2026-12-08 06:18:08.822 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.69166 for 2.799645
+2026-12-08 06:35:55.034 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1067.9 for 4.449695
+2026-12-08 06:35:55.084 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 06:35:55.084 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 06:35:55.085 Df configd[337:79bf077] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.307714
+2026-12-08 06:35:56.397 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.31198 for 2.414756
+2026-12-08 06:35:58.821 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.73653 for 4.996280
+2026-12-08 06:52:16.172 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 06:52:16.172 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 06:52:16.173 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.529664
+2026-12-08 06:52:17.711 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.53842 for 2.289277
+2026-12-08 06:52:20.011 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.83799 for 4.942795
+2026-12-08 07:08:41.051 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 07:08:41.051 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 07:08:41.051 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.493867
+2026-12-08 07:08:42.553 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.50121 for 2.605627
+2026-12-08 07:08:45.165 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.11386 for 4.513188
+2026-12-08 07:26:34.172 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 07:26:34.172 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 07:26:34.172 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.766728
+2026-12-08 07:26:35.944 Df configd[337:79c370c] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.77238 for 2.863500
+2026-12-08 07:42:59.975 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 985.806 for 4.959604
+2026-12-08 07:42:59.986 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 07:42:59.986 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 07:42:59.987 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.513074
+2026-12-08 07:43:01.507 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.52038 for 2.484889
+2026-12-08 07:43:03.999 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.01216 for 4.221073
+2026-12-08 07:58:23.026 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 07:58:23.027 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 07:58:23.027 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.197667
+2026-12-08 07:58:24.230 Df configd[337:79c370c] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.20286 for 2.378449
+2026-12-08 07:58:26.613 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.58623 for 4.320005
+2026-12-08 07:59:18.554 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 07:59:18.555 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 07:59:18.555 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.213628
+2026-12-08 07:59:18.669 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: status = 'media inactive'
+2026-12-08 07:59:18.669 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INACTIVE
+2026-12-08 07:59:23.337 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: status = 'network changed'
+2026-12-08 07:59:23.337 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 07:59:23.337 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 07:59:23.341 Df configd[337:79bf0a6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.656139
+2026-12-08 07:59:25.003 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.66479 for 2.885154
+2026-12-08 07:59:27.894 Df configd[337:79c40d6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.55647 for 4.595728
+2026-12-08 07:59:32.494 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 07:59:32.495 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 9.15704 for 8.604662
+2026-12-08 08:02:00.019 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:02:00.019 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:02:00.019 Df configd[337:79c0bd6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.080675
+2026-12-08 08:02:01.108 Df configd[337:79c370c] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.08826 for 2.590712
+2026-12-08 08:02:03.708 Df configd[337:79c6ee7] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.68827 for 4.618746
+2026-12-08 08:02:08.332 Df configd[337:79c370c] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:02:08.333 Df configd[337:79c370c] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 8.31325 for 8.005270
+2026-12-08 08:12:19.762 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:12:19.762 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:12:19.763 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.839308
+2026-12-08 08:12:21.606 Df configd[337:79c6ee7] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.84409 for 2.624385
+2026-12-08 08:12:24.232 Df configd[337:79c8944] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.46926 for 4.827353
+2026-12-08 08:12:29.059 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:12:29.060 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 9.2974 for 8.745627
+2026-12-08 08:12:37.810 Df configd[337:79c94ad] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:12:37.810 Df configd[337:79c94ad] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 18.048 for 8.443385
+2026-12-08 08:12:39.435 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] LINKLOCAL en0: setting 169.254.13.155 netmask 255.255.0.0 broadcast 169.254.255.255
+2026-12-08 08:12:39.436 Df configd[337:79c8945] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:12:46.258 Df configd[337:79c94ae] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:12:46.258 Df configd[337:79c94ae] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 26.4959 for 8.986392
+2026-12-08 08:12:55.247 Df configd[337:79c94ae] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:12:55.248 Df configd[337:79c94ae] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 35.4855 for 8.728244
+2026-12-08 08:13:03.981 Df configd[337:79c9cf8] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:13:03.981 Df configd[337:79c9cf8] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 44.219 for 8.451231
+2026-12-08 08:13:12.433 Df configd[337:79ca0c5] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:13:12.434 Df configd[337:79ca0c5] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 52.6717 for 8.088892
+2026-12-08 08:13:20.523 Df configd[337:79ca0c6] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:13:20.523 Df configd[337:79ca0c6] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 60.7611 for 8.006245
+2026-12-08 08:13:28.534 Df configd[337:79ca7aa] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:13:28.535 Df configd[337:79ca7aa] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:13:28.535 Df configd[337:79ca7aa] [com.apple.IPConfiguration:Server] DHCP en0: status = 'no server'
+2026-12-08 08:14:28.535 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:14:28.535 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:14:28.536 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.954935
+2026-12-08 08:14:30.494 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.95839 for 2.802775
+2026-12-08 08:14:33.302 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.76621 for 4.255611
+2026-12-08 08:14:37.562 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:14:37.562 Df configd[337:79cc2c2] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 9.02657 for 8.465047
+2026-12-08 08:14:46.031 Df configd[337:79cca4a] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:14:46.031 Df configd[337:79cca4a] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 17.4959 for 8.237145
+2026-12-08 08:14:54.273 Df configd[337:79cca4a] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:14:54.273 Df configd[337:79cca4a] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 25.7378 for 8.117843
+2026-12-08 08:15:02.393 Df configd[337:79cca4a] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:15:02.394 Df configd[337:79cca4a] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 33.8584 for 8.526057
+2026-12-08 08:15:10.923 Df configd[337:79ccfaa] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:15:10.923 Df configd[337:79ccfaa] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 42.3877 for 8.991911
+2026-12-08 08:15:19.918 Df configd[337:79cd9de] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:15:19.919 Df configd[337:79cd9de] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 51.3834 for 8.033887
+2026-12-08 08:15:27.955 Df configd[337:79cdee4] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:15:27.956 Df configd[337:79cdee4] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 59.4204 for 8.160737
+2026-12-08 08:15:36.119 Df configd[337:79cdee6] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:15:36.119 Df configd[337:79cdee6] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:15:36.119 Df configd[337:79cdee6] [com.apple.IPConfiguration:Server] DHCP en0: status = 'no server'
+2026-12-08 08:16:36.122 Df configd[337:79cef54] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:16:36.122 Df configd[337:79cef54] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:16:36.123 Df configd[337:79cef54] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.768546
+2026-12-08 08:16:37.895 Df configd[337:79cef54] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.77244 for 2.950902
+2026-12-08 08:16:40.847 Df configd[337:79cef54] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.7254 for 4.504747
+2026-12-08 08:16:45.356 Df configd[337:79cf356] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:16:45.356 Df configd[337:79cf356] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 9.23375 for 8.034506
+2026-12-08 08:16:53.391 Df configd[337:79cf67c] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:16:53.392 Df configd[337:79cf67c] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 17.2693 for 8.790451
+2026-12-08 08:17:02.186 Df configd[337:79cfceb] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:17:02.187 Df configd[337:79cfceb] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 26.0644 for 8.445192
+2026-12-08 08:17:10.635 Df configd[337:79cfcec] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:17:10.635 Df configd[337:79cfcec] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 34.5129 for 8.952411
+2026-12-08 08:17:19.587 Df configd[337:79d0017] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:17:19.588 Df configd[337:79d0017] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 43.4658 for 8.826762
+2026-12-08 08:17:28.418 Df configd[337:79d0359] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:17:28.418 Df configd[337:79d0359] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 52.2963 for 8.645933
+2026-12-08 08:17:37.068 Df configd[337:79d0359] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:17:37.068 Df configd[337:79d0359] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 60.9462 for 8.166807
+2026-12-08 08:17:45.238 Df configd[337:79d0358] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:17:45.238 Df configd[337:79d0358] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:17:45.238 Df configd[337:79d0358] [com.apple.IPConfiguration:Server] DHCP en0: status = 'no server'
+2026-12-08 08:18:25.314 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:18:25.314 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] DHCP en0: status = 'media inactive'
+2026-12-08 08:18:25.314 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] DHCP en0: INACTIVE
+2026-12-08 08:18:25.314 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] LINKLOCAL en0: removing 169.254.13.155
+2026-12-08 08:18:25.314 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] LINKLOCAL en0: status = 'media inactive'
+2026-12-08 08:18:25.330 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] LINKLOCAL en0: status = 'success'
+2026-12-08 08:18:31.039 Df configd[337:79d2aec] [com.apple.IPConfiguration:Server] DHCP en0: status = 'network changed'
+2026-12-08 08:18:31.040 Df configd[337:79d2aec] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:18:31.040 Df configd[337:79d2aec] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:18:31.045 Df configd[337:79d2aec] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.423645
+2026-12-08 08:18:32.472 Df configd[337:79d1865] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.43191 for 2.453884
+2026-12-08 08:18:34.930 Df configd[337:79d2aec] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 3.89028 for 4.838287
+2026-12-08 08:18:39.770 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:18:39.770 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 8.73045 for 8.581988
+2026-12-08 08:18:48.353 Df configd[337:79d1109] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:18:48.354 Df configd[337:79d1109] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 17.3137 for 8.947022
+2026-12-08 08:18:49.976 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] LINKLOCAL en0: setting 169.254.13.155 netmask 255.255.0.0 broadcast 169.254.255.255
+2026-12-08 08:18:49.977 Df configd[337:79d1867] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:18:57.305 Df configd[337:79d2f5d] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:18:57.305 Df configd[337:79d2f5d] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 26.2652 for 8.337821
+2026-12-08 08:19:05.645 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:19:05.645 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 34.6053 for 8.624872
+2026-12-08 08:19:14.270 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:19:14.271 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 43.2309 for 8.233596
+2026-12-08 08:19:22.509 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:19:22.509 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 51.4695 for 8.079012
+2026-12-08 08:19:28.482 Df configd[337:79d5e6f] [com.apple.IPConfiguration:Server] LINKLOCAL en0: publish success { IPv4 }
+2026-12-08 08:19:28.482 Df configd[337:79d5e6f] [com.apple.IPConfiguration:Server] DHCP en0: status = 'media inactive'
+2026-12-08 08:19:28.482 Df configd[337:79d5e6f] [com.apple.IPConfiguration:Server] DHCP en0: INACTIVE
+2026-12-08 08:19:28.482 Df configd[337:79d5e6f] [com.apple.IPConfiguration:Server] LINKLOCAL en0: removing 169.254.13.155
+2026-12-08 08:19:28.482 Df configd[337:79d5e6f] [com.apple.IPConfiguration:Server] LINKLOCAL en0: status = 'media inactive'
+2026-12-08 08:19:28.496 Df configd[337:79d5e6f] [com.apple.IPConfiguration:Server] LINKLOCAL en0: status = 'success'
+2026-12-08 08:19:40.272 Df configd[337:79d6378] [com.apple.IPConfiguration:Server] DHCP en0: status = 'network changed'
+2026-12-08 08:19:40.273 Df configd[337:79d6378] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:19:40.273 Df configd[337:79d6378] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:19:40.278 Df configd[337:79d6378] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.526885
+2026-12-08 08:19:41.810 Df configd[337:79d6378] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 1.53671 for 2.620999
+2026-12-08 08:19:44.434 Df configd[337:79d6378] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 4.16171 for 4.465522
+2026-12-08 08:19:48.905 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:19:48.905 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 8.63212 for 8.648209
+2026-12-08 08:19:57.556 Df configd[337:79d6875] [com.apple.IPConfiguration:Server] DHCP en0: ARP router: No leases to query for
+2026-12-08 08:19:57.556 Df configd[337:79d6875] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 17.2831 for 8.849182
+2026-12-08 08:19:58.769 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: INIT
+2026-12-08 08:19:58.769 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: supplying device type 'Mac'
+2026-12-08 08:19:58.769 Df configd[337:79d4de9] [com.apple.IPConfiguration:Server] DHCP en0: INIT waiting at 0 for 1.467516

@@ -1,0 +1,1 @@
+lo0 gif0 stf0 anpi0 anpi1 anpi2 en12 en15 en16 en1 en2 en3 bridge0 pktap0 utun0 utun1 ap1 en0 awdl0 llw0 utun2 utun3 utun4 utun5 utun6

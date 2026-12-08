@@ -1,0 +1,25 @@
+op = BOOTREPLY
+htype = 1
+flags = 0x0
+hlen = 6
+hops = 0
+xid = 0x362eae5e
+secs = 1
+ciaddr = 0.0.0.0
+yiaddr = 10.20.3.37
+siaddr = 0.0.0.0
+giaddr = 0.0.0.0
+chaddr = 2:0:5e:0:0:1
+sname = 
+file = 
+options:
+Options count is 9
+dhcp_message_type (uint8): ACK 0x5
+server_identifier (ip): 10.20.2.1
+lease_time (uint32): 0x3840
+subnet_mask (ip): 255.255.254.0
+router (ip_mult): {10.20.2.1}
+domain_name_server (ip_mult): {10.20.2.1}
+domain_name (string): localdomain
+domain_search (dns_namelist): {localdomain}
+end (none): 

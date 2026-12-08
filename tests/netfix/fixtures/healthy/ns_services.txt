@@ -1,0 +1,10 @@
+An asterisk (*) denotes that a network service is disabled.
+RNDIS/Ethernet Gadget
+USB 10/100/1G/2.5G LAN
+Ethernet Gadget
+Paper Pro
+USB 10/100/1000 LAN
+Thunderbolt Bridge
+Wi-Fi
+iPhone USB
+Tailscale

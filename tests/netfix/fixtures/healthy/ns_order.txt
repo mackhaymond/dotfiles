@@ -1,0 +1,28 @@
+An asterisk (*) denotes that a network service is disabled.
+(1) RNDIS/Ethernet Gadget
+(Hardware Port: RNDIS/Ethernet Gadget, Device: en8)
+
+(2) USB 10/100/1G/2.5G LAN
+(Hardware Port: USB 10/100/1G/2.5G LAN, Device: en11)
+
+(3) Ethernet Gadget
+(Hardware Port: Ethernet Gadget, Device: en7)
+
+(4) Paper Pro
+(Hardware Port: Paper Pro, Device: en17)
+
+(5) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en18)
+
+(6) Thunderbolt Bridge
+(Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+(7) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(8) iPhone USB
+(Hardware Port: iPhone USB, Device: en9)
+
+(9) Tailscale
+(Hardware Port: io.tailscale.ipn.macsys, Device: )
+

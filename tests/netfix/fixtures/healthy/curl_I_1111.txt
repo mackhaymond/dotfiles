@@ -1,0 +1,9 @@
+HTTP/1.1 301 Moved Permanently
+Server: cloudflare
+Date: Tue, 08 Dec 2026 16:56:47 GMT
+Content-Type: text/html
+Content-Length: 167
+Connection: keep-alive
+Location: https://1.1.1.1/
+CF-RAY: a66d4e2eeba05846-LAX
+
