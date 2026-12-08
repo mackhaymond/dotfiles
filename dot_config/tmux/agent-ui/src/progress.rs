@@ -33,6 +33,8 @@
 //!   ` 42%`  fresh: reported in the last 5 min (bright)
 //!   ` 42%`  stale: last report over 5 min old (dim)
 //!   `~42%`  old: over 15 min (grey)
+//!   `~35%`  a SEED, no report yet: the % its ETR's clock implies (dim;
+//!           see THE SEED below)
 //!   `   ⋯`  no report yet, the turn under 60 s old; or a harness that
 //!           cannot be made to report (not Claude Code), however old
 //!   `  ?%`  no report yet, past that, on a harness that can (the warning
@@ -60,6 +62,24 @@
 //! from an hour (5-minute steps), `~1m` under a minute, and past the
 //! deadline `+3m` (time over, the warning colour). None for an asking,
 //! idle or done agent, a `?%` / `⋯` cell, or a report without one.
+//!
+//! THE SEED (Mack 2026-12-08: "I want sidebar to always show ETR and % on
+//! it"): when a tab's job opens, tmux-mcp writes a placeholder before the
+//! agent's first report, a 0% `@agent_progress` with no label and agent-time's
+//! ETR in `@agent_progress_eta`, marked by a third window option,
+//!
+//! ```text
+//! @agent_progress_seed "1"   unset by the first real report (same tmux call)
+//! ```
+//!
+//! ([`Report::seed`]). A seeded WORKING agent's cell is an ESTIMATE from the
+//! clock ([`Cell::Estimate`], [`estimate`]): elapsed ÷ (elapsed + remaining),
+//! elapsed since the seed and remaining to its deadline, clamped to
+//! [`EST_MIN`]..[`CAP`], drawn `~35%` in the card's dim (an estimate, not a
+//! reported number), its ETR beside it counting down as any ETR does; past
+//! the deadline `~95%` and the ETR over (`+3m`). Asking with only a seed:
+//! no cell (there is no number of the agent's to freeze). A seed counts as
+//! no progress for a parent's span (its 0).
 
 use crate::tmux::Window;
 
@@ -76,6 +96,9 @@ pub const WIDTH: usize = 4;
 /// The furthest an ETR's deadline may lie past its report (seconds): the
 /// writers' cap, a day.
 pub const ETA_MAX: i64 = 1440 * 60;
+/// The lowest an estimate ([`Cell::Estimate`]) shows: a seeded row says it
+/// has begun.
+pub const EST_MIN: u8 = 1;
 /// How deep a parent's span reads its children's own spans (a grandchild's
 /// progress fills its parent's, which fills the root's).
 const DEPTH: u8 = 3;
@@ -96,6 +119,9 @@ pub struct Report {
     /// Its ETR's deadline (epoch seconds, `@agent_progress_eta`,
     /// [`Report::with_eta`]); None: it gave none.
     pub eta: Option<i64>,
+    /// A SEED, not the agent's own report (`@agent_progress_seed` is `1`,
+    /// [`Report::with_seed`]): drawn as an [`estimate`] from the clock.
+    pub seed: bool,
 }
 
 fn digits(s: &str) -> bool {
@@ -121,7 +147,7 @@ impl Report {
             _ => return None,
         };
         let label = crate::text::sanitize(label).trim().to_string();
-        Some(Report { pct, at: at.parse().ok()?, turn_start: ts.parse().ok()?, until, label, eta: None })
+        Some(Report { pct, at: at.parse().ok()?, turn_start: ts.parse().ok()?, until, label, eta: None, seed: false })
     }
 
     /// This report with its ETR deadline, `@agent_progress_eta` (`raw`,
@@ -131,6 +157,16 @@ impl Report {
     pub fn with_eta(mut self, raw: &str) -> Report {
         let t = raw.trim();
         self.eta = if digits(t) { t.parse::<i64>().ok().filter(|&d| d >= self.at && d - self.at <= ETA_MAX) } else { None };
+        self
+    }
+
+    /// This report marked a seed or not by `@agent_progress_seed` (`raw`):
+    /// digits other than 0 (trimmed; the seed's write time, its identity,
+    /// or an older writer's `1`) are a seed; anything else, unset included,
+    /// a report.
+    pub fn with_seed(mut self, raw: &str) -> Report {
+        let t = raw.trim();
+        self.seed = digits(t) && t.bytes().any(|b| b != b'0');
         self
     }
 
@@ -160,6 +196,9 @@ pub enum Cell {
     Old(u8),
     /// Asking (needs-input): the last number, frozen (no staleness).
     Frozen(u8),
+    /// A SEEDED working agent, no report of its own yet: the % its ETR's
+    /// clock implies ([`estimate`]), `~35%`, dim.
+    Estimate(u8),
     /// No report yet, the turn under [`FIRST_REPORT`] old (or a harness
     /// that cannot be made to report, however old): `⋯`.
     Starting,
@@ -176,7 +215,7 @@ impl Cell {
     pub fn text(self) -> String {
         let t = match self {
             Cell::Fresh(n) | Cell::Stale(n) | Cell::Frozen(n) => format!("{n}%"),
-            Cell::Old(n) => format!("~{n}%"),
+            Cell::Old(n) | Cell::Estimate(n) => format!("~{n}%"),
             Cell::Starting => "⋯".into(),
             Cell::Unknown => "?%".into(),
             Cell::Done => "✓".into(),
@@ -189,7 +228,7 @@ impl Cell {
     pub fn short(self) -> String {
         match self {
             Cell::Fresh(n) | Cell::Stale(n) | Cell::Frozen(n) => n.to_string(),
-            Cell::Old(n) => format!("~{n}"),
+            Cell::Old(n) | Cell::Estimate(n) => format!("~{n}"),
             Cell::Starting => "⋯".into(),
             Cell::Unknown => "?".into(),
             Cell::Done => "✓".into(),
@@ -199,7 +238,7 @@ impl Cell {
     /// The number shown, when there is one.
     pub fn pct(self) -> Option<u8> {
         match self {
-            Cell::Fresh(n) | Cell::Stale(n) | Cell::Old(n) | Cell::Frozen(n) => Some(n),
+            Cell::Fresh(n) | Cell::Stale(n) | Cell::Old(n) | Cell::Frozen(n) | Cell::Estimate(n) => Some(n),
             _ => None,
         }
     }
@@ -215,13 +254,18 @@ impl Cell {
 /// `?%` where reporting is enforced and `⋯` still where it is not (an agent
 /// that cannot report is never flagged for not reporting). Asking: the last
 /// number frozen (no report: no cell). Done: `✓`. Any other state (idle,
-/// failed, paused, a shell): no cell.
+/// failed, paused, a shell): no cell. A SEED ([`Report::seed`]) is no
+/// report of the agent's: working, its [`estimate`] (`~35%`); a seed with
+/// no deadline is no report at all; asking, no cell.
 pub fn cell(state: &str, report: Option<&Report>, started: Option<i64>, kids: Option<f64>, now: f64, enforced: bool) -> Option<Cell> {
     let shown = |r: &Report| r.value(kids).min(CAP);
+    let est = report.filter(|r| r.seed).and_then(|r| estimate(r, now));
+    let report = report.filter(|r| !r.seed);
     match state {
         "done" => Some(Cell::Done),
         "needs-input" => report.map(|r| Cell::Frozen(shown(r))),
         "running" => Some(match report {
+            None if est.is_some() => Cell::Estimate(est.unwrap_or(EST_MIN)),
             Some(r) => {
                 let age = now - r.at as f64;
                 if age > OLD_AFTER as f64 {
@@ -240,6 +284,21 @@ pub fn cell(state: &str, report: Option<&Report>, started: Option<i64>, kids: Op
         }),
         _ => None,
     }
+}
+
+/// A seed's estimated % at `now`: the share of its ETR's span (the seed's
+/// epoch to its deadline) gone by, elapsed ÷ (elapsed + remaining), rounded,
+/// clamped to [`EST_MIN`]..[`CAP`] (past the deadline, [`CAP`]). None
+/// without a deadline.
+pub fn estimate(r: &Report, now: f64) -> Option<u8> {
+    let eta = r.eta? as f64;
+    let elapsed = (now - r.at as f64).max(0.0);
+    let remaining = eta - now;
+    if remaining <= 0.0 {
+        return Some(CAP);
+    }
+    let f = elapsed / (elapsed + remaining);
+    Some(((f * 100.0).round() as i64).clamp(i64::from(EST_MIN), i64::from(CAP)) as u8)
 }
 
 /// A working agent's ETR at a moment: the time left to its deadline, or,
@@ -289,11 +348,12 @@ impl Etr {
 }
 
 /// The ETR a card draws beside its % `cell` at `now`: only beside a
-/// WORKING agent's number (fresh, stale or old: never an asking agent's
-/// frozen one, `⋯`, `?%` or `✓`), and only when its `report` gave one.
+/// WORKING agent's number (fresh, stale or old, or a seed's estimate: never
+/// an asking agent's frozen one, `⋯`, `?%` or `✓`), and only when its
+/// `report` gave one.
 pub fn etr(cell: Option<Cell>, report: Option<&Report>, now: f64) -> Option<Etr> {
     match cell? {
-        Cell::Fresh(_) | Cell::Stale(_) | Cell::Old(_) => report?.eta.map(|e| Etr::at(e, now)),
+        Cell::Fresh(_) | Cell::Stale(_) | Cell::Old(_) | Cell::Estimate(_) => report?.eta.map(|e| Etr::at(e, now)),
         _ => None,
     }
 }
@@ -351,7 +411,7 @@ mod tests {
     use crate::tmux::tests::row;
 
     fn rep(pct: u8, at: i64, ts: i64, until: Option<u8>, label: &str) -> Report {
-        Report { pct, at, turn_start: ts, until, label: label.into(), eta: None }
+        Report { pct, at, turn_start: ts, until, label: label.into(), eta: None, seed: false }
     }
 
     /// The ETR's text at 0, 1, 12, 59, 60, 95 and 600 minutes left, under
@@ -391,6 +451,84 @@ mod tests {
         }
         assert_eq!(rep(80, 1000, 0, None, "").with_eta(" 1000 ").eta, Some(1000));
         assert_eq!(etr(Some(Cell::Fresh(80)), Some(&rep(80, 1000, 0, None, "")), 1000.0), None);
+    }
+
+    /// A SEED's estimate: elapsed ÷ (elapsed + remaining) of its ETR's span,
+    /// 1..95; past the deadline 95. A 12-minute seed at 1000.
+    #[test]
+    fn a_seeds_estimate_is_its_clocks_share() {
+        let s = rep(0, 1000, 0, None, "").with_eta("1720").with_seed("1");
+        assert!(s.seed);
+        let at = |now: f64| estimate(&s, now);
+        // 0 of 12 min (1, never 0), 4 of 12, 6 of 12, 11 2/3 of 12 (97: 95),
+        // at the deadline and past it 95; a clock before the seed 1.
+        assert_eq!([at(1000.0), at(1240.0), at(1360.0), at(1700.0), at(1720.0), at(1900.0), at(900.0)],
+            [Some(1), Some(33), Some(50), Some(95), Some(95), Some(95), Some(1)]);
+        assert_eq!(at(1003.0), Some(1));
+        assert_eq!((at(1360.0 + 7.2), at(1360.0 + 2.0)), (Some(51), Some(50))); // rounded
+        // No deadline: no estimate.
+        assert_eq!(estimate(&rep(0, 1000, 0, None, "").with_seed("1"), 1200.0), None);
+        // The mark: digits other than 0 (a write time, or `1`).
+        for raw in ["", "0", "00", "true", "-5", "1.5", "17e8"] {
+            assert!(!rep(0, 1000, 0, None, "").with_seed(raw).seed, "{raw:?}");
+        }
+        for raw in ["1", "11", " 1765230000 "] {
+            assert!(rep(0, 1000, 0, None, "").with_seed(raw).seed, "{raw:?}");
+        }
+    }
+
+    /// A seeded WORKING agent: `~33%` (an estimate), its ETR beside it
+    /// counting down; past the deadline `~95%` and the ETR over. Asking with
+    /// only a seed: no cell; done `✓`. A seed with no deadline is no report.
+    /// Its first real report replaces it: the reported number, fresh.
+    #[test]
+    fn a_seed_is_an_estimate_until_the_first_report() {
+        let s = rep(0, 1000, 0, None, "").with_eta("1720").with_seed("1");
+        let c = |st: &str, r: &Report, now: f64| cell(st, Some(r), Some(1000), None, now, true);
+        assert_eq!(c("running", &s, 1240.0), Some(Cell::Estimate(33)));
+        assert_eq!((Cell::Estimate(33).text(), Cell::Estimate(33).short()), ("~33%".into(), "~33".into()));
+        assert_eq!((Cell::Estimate(1).text(), Cell::Estimate(95).text()), (" ~1%".into(), "~95%".into()));
+        assert_eq!(Cell::Estimate(33).pct(), Some(33));
+        assert_eq!(etr(c("running", &s, 1240.0), Some(&s), 1240.0), Some(Etr::Left(480)));
+        assert_eq!(etr(c("running", &s, 1240.0), Some(&s), 1240.0).map(Etr::text).as_deref(), Some("~8m"));
+        // Overdue: ~95%, +3m.
+        assert_eq!(c("running", &s, 1900.0), Some(Cell::Estimate(95)));
+        assert_eq!(etr(c("running", &s, 1900.0), Some(&s), 1900.0), Some(Etr::Over(180)));
+        // Never aged like a report (it is no report): an hour on, still the estimate.
+        let long = rep(0, 1000, 0, None, "").with_eta(&(1000 + 7200).to_string()).with_seed("1");
+        assert_eq!(c("running", &long, 1000.0 + 3600.0), Some(Cell::Estimate(50)));
+        // Asking: nothing of the agent's to freeze. Done: ✓. Idle: none.
+        assert_eq!(c("needs-input", &s, 1240.0), None);
+        assert_eq!(c("done", &s, 1240.0), Some(Cell::Done));
+        assert_eq!(c("idle", &s, 1240.0), None);
+        // A seed with no deadline: as no report (`⋯`, then `?%`).
+        let bare = rep(0, 1000, 0, None, "").with_seed("1");
+        assert_eq!(c("running", &bare, 1030.0), Some(Cell::Starting));
+        assert_eq!(c("running", &bare, 1200.0), Some(Cell::Unknown));
+        // The first report: the same options without the mark, the agent's number.
+        let r = rep(20, 1240, 0, None, "wiring").with_eta("1600");
+        assert_eq!(c("running", &r, 1250.0), Some(Cell::Fresh(20)));
+        assert_eq!(etr(c("running", &r, 1250.0), Some(&r), 1250.0).map(Etr::text).as_deref(), Some("~6m"));
+        // An unseeded 0% report is the agent's own 0: ` 0%`, not an estimate.
+        let zero = rep(0, 1000, 0, None, "").with_eta("1720");
+        assert_eq!(c("running", &zero, 1240.0), Some(Cell::Fresh(0)));
+    }
+
+    /// The window row carries the mark; a seeded child counts 0 in its
+    /// parent's span, as a child with no report did.
+    #[test]
+    fn a_seed_rides_the_row_and_counts_nothing_for_a_parent() {
+        let set = [("state", "running"), ("progress", "0 1000 900 -"), ("progress_eta", "1720"), ("progress_seed", "1"), ("turn_start", "1000")];
+        let w = Window::parse(&row("main", 1, "@2", &set)).unwrap();
+        let a = crate::view::Agent::from_window(&w, false, None, 1240.0);
+        assert_eq!(a.progress_cell(1240.0), Some(Cell::Estimate(33)));
+        assert_eq!(a.etr(1240.0), Some(Etr::Left(480)));
+        assert!(a.to_json().to_json().contains(r#""eta":1720,"seed":true"#));
+        let p = |id: &str, s: &[(&str, &str)]| Window::parse(&row("main", 1, id, s)).unwrap();
+        let mut kid = set.to_vec();
+        kid.push(("child", "@1"));
+        let all = vec![p("@1", &[("state", "running"), ("progress", "40 1000 0 80 waiting")]), p("@2", &kid)];
+        assert_eq!(kids_progress("@1", &all), Some(0.0));
     }
 
     #[test]
@@ -509,7 +647,7 @@ mod tests {
         let a = crate::view::Agent::from_window(&w, false, None, 1000.0);
         assert_eq!(a.progress_cell(1000.0), Some(Cell::Fresh(40)));
         let j = a.to_json().to_json();
-        assert!(j.contains(r#""turn_start":900"#) && j.contains(r#""progress":{"pct":40,"at":1000,"turn_start":900,"until":80,"label":"kids out","eta":null,"kids":null}"#), "{j}");
+        assert!(j.contains(r#""turn_start":900"#) && j.contains(r#""progress":{"pct":40,"at":1000,"turn_start":900,"until":80,"label":"kids out","eta":null,"seed":false,"kids":null}"#), "{j}");
         let w = Window::parse(&row("main", 1, "@1", &[("state", "running"), ("progress", "40 1000 900 - x"), ("progress_eta", "1720")])).unwrap();
         let a = crate::view::Agent::from_window(&w, false, None, 1000.0);
         assert!(a.to_json().to_json().contains(r#""eta":1720"#));

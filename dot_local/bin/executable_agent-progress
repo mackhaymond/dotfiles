@@ -25,6 +25,8 @@
 #   window option  @agent_progress_eta "<unix seconds>": the ETR as a
 #                  DEADLINE (report epoch + MIN * 60), set in the same tmux
 #                  call
+#   window option  @agent_progress_seed: unset in that same call (tmux-mcp's
+#                  seed, a job's 0% placeholder, is not a report; this is)
 #   log            one JSON line per report, append-only, mode 0600:
 #                  ~/.local/state/agent-progress/log.jsonl ($AGENT_PROGRESS_LOG)
 #
@@ -175,8 +177,10 @@ val="$pct $now $turn $until"
 [ -n "$label" ] && val="$val $label"
 # tmux ends a command at an argument ending in ";" (and strips it): "\;" keeps it.
 case "$val" in *';') val="${val%;}\\;" ;; esac
-# The ETR as a deadline, in the same tmux call.
-eta_cmd=(set-option -w -t "$AGENT_SELF_WIN" @agent_progress_eta "$((now + etr * 60))")
+# The ETR as a deadline, in the same tmux call; a seed's mark goes with it
+# (this is a real report now).
+eta_cmd=(set-option -w -t "$AGENT_SELF_WIN" @agent_progress_eta "$((now + etr * 60))" \;
+    set-option -uw -t "$AGENT_SELF_WIN" @agent_progress_seed)
 agent_self_tm set-option -w -t "$AGENT_SELF_WIN" @agent_progress "$val" \; "${eta_cmd[@]}" 2>/dev/null \
     || die 1 "tmux refused to set @agent_progress on $AGENT_SELF_WIN"
 

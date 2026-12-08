@@ -151,8 +151,9 @@ DRAFTS="$STATE_DIR/drafts"
 # are touched by neither today; they are here in case that changes.
 # @agent_progress (the agent's own % done) is unset by clear_state too, and
 # only the agent's next report would bring it back; @agent_progress_eta (its
-# ETR deadline) rides with it.
-SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @agent_detail @agent_detail_kind @agent_harness @agent_pinned @review_kept @agent_progress @agent_progress_eta"
+# ETR deadline) rides with it, and @agent_progress_seed (it is tmux-mcp's
+# seed, not a report) too.
+SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @agent_detail @agent_detail_kind @agent_harness @agent_pinned @review_kept @agent_progress @agent_progress_eta @agent_progress_seed"
 
 dry=0 force_idle=0 verb="" only="" c_draft=""
 while [ $# -gt 0 ]; do

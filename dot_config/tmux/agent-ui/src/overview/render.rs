@@ -2,38 +2,64 @@
 //! screen out ([`Frame`]). No I/O.
 //!
 //! THE DECK: a state board in Mack's terms (app-like, square, still a
-//! terminal), herdr's board and overview pages as the reference.
+//! terminal), herdr's board and overview pages as the reference. Sized for
+//! the common case (four agents, six a normal most): the cards FILL the
+//! panel.
 //!
 //! ```text
-//!  OVERVIEW                                   ◉ 1 needs you  ◐ 4 working  ✓ 2 done  ○ 9 idle   12:04
+//!  OVERVIEW                                   ◉ 1 needs you  ◐ 3 working  ○ 4 idle   12:04
 //!
 //!  LANDING   now               5m              15m             30m              1h
 //!            ┴──●─────────●────┴───────────●───┴───────────────┴────────────────●
 //!               w         q                m                                    x
 //!
-//!  NEXT MOVE  b ✳ School asks: “Which class?”                                          ⏎ go
-//!             school · waiting 4m                                           +1 more needs you
+//!  NEXT MOVE  b ✳ School asks: “Which class?”                                  ⏎ go
+//!             school · waiting 4m
 //!
-//!  ◐ WORKING  4                                             ◉ NEEDS YOU  2
-//!  ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔   ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
-//!  ▎ w  ✳✳✳  config-tmux   9m   ▎ q  ✳✳✳  notes       4m   ▎ b  ✳✳✳  school   waiting 4m
-//!  ▎ Agent collaboration        ▎ Lecture 12 notes          ▎ School asks
-//!  ▎ dispatching 2 fixers       ▎ writing section 3         ▎  ASKS YOU
-//!  ▎ ▰▰▰▰▰▰▱▱▱▱▱▱▱  ~12m  34%    ▎ ▰▰▰▰▰▰▰▰▱▱  ~4m  80%      ▎  Which class?
+//!  ◉ NEEDS YOU  1   ◐ WORKING  3
+//!  ▎ b  ✳✳✳  school     waiting 4m   ▎ w  ✳✳✳  config-tmux   ↳ 1/2 · 9m
+//!  ▎ School asks                     ▎ Agent collaboration
+//!  ▎  ASKS YOU                       ▎ dispatching 2 fixers
+//!  ▎  Which class?                   ▎ ▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱  ~12m  34%
+//!  ▎                                 ▎   ↳ ◐ Fix done-flash  ~5m  40%
 //!
-//!  ✓ DONE  2   d ✳ Finished essay 3m · e ✳ Lint pass 12m
-//!  ○ IDLE  9   h Pdfpane · j CS35L Final Prep · s CCI Hartree · …                       +4
+//!  ▎ q  ✳✳✳  notes          4m       ▎ m  ✳✳✳  math            21m
+//!  ▎ Lecture 12 notes                ▎ Problem set 7
+//!  ▎ writing section 3               ▎ checking 4b
+//!  ▎ ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱  ~4m  80%    ▎ ▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱  ~20m  22%
+//!
+//!  ✓ DONE  1   ○ IDLE  4
+//!  ▎ d ✳ Finished essay  done 3m  ▎ h ✳ Pdfpane   idle 2h  ▎ j ✳ CS35L prep  idle 5h
+//!  ▎ The essay is in; the         ▎ Rendering fixed for    ▎ Practice exam 2 is
+//!  ▎ citations are checked.       ▎ the scanned pages.     ▎ graded, 3 left.
 //!  a-z go   ←→↑↓ ⇥ move   ⏎ open   esc close
 //! ```
 //!
 //! Top to bottom: the header (summary pills, the clock); the LANDING strip
-//! ([`super::strip`]) when anyone works; the NEXT MOVE banner, the most
+//! ([`super::strip`]) when anyone works (three rows on a tall screen, two on
+//! a shorter one, none on a short one); the NEXT MOVE banner, the most
 //! urgent question (NEEDS YOU's first, agent-jump's order) and how long it
-//! has waited, when anyone needs him; the LANES: WORKING cards in a grid in
-//! the left two thirds, NEEDS YOU cards in the right third, each lane its
-//! own scroll ([`window`]); an empty lane gives its room to the other; a
-//! narrow screen stacks them (NEEDS YOU on top). DONE as one line of chips,
-//! IDLE as one dim line; the keys. Never a pane's contents, never a shell.
+//! has waited, when anyone needs him; THE MAIN BAND: every agent that needs
+//! him or works, NEEDS YOU first, as cards in one grid ([`fill`]); THE LOW
+//! BAND: the unseen finishes and the idle ones as short cards (DONE first,
+//! each newest first); the keys. With nobody working or waiting, the low
+//! band's cards take the main grid. Never a pane's contents, never a shell.
+//!
+//! THE GRID ([`shape`]): the number of rows whose cards come closest to an
+//! [`ASPECT`] (a card about twice as wide as tall, in pixels), each row's
+//! cards sharing its width (so a short last row has wider cards, never a
+//! hole), the rows sharing the band's height (a blank row between). One card:
+//! one wide card; two: side by side; three or four: two by two; five or six:
+//! three by two (two by three when the panel is tall and narrow).
+//!
+//! THE ROOM, in this order ([`plan`]): the main cards at their full height
+//! ([`card::want`]) and every low card short (3 rows, then 2); the main
+//! cards COMPACT (3 rows); then the oldest low cards fold, a row at a time,
+//! into one row of chips (`+N`, each a letter away); past that the main
+//! band scrolls by whole rows to keep the selection in view (the low band
+//! one row of chips). The rows to spare past that are shared: the low band
+//! its count's share against twice the main band's (up to its cards at
+//! [`LOW_TALL`], regridded to its new height), the rest to the main cards.
 //!
 //! Shapes have a picture layer ([`super::pics`]): the frame's lines carry
 //! the glyph fallback, [`Frame::pics`] where the pictures go.
@@ -52,16 +78,31 @@ use ratatui::style::Style;
 
 /// Between card columns.
 pub const GAP: u16 = 2;
-/// A card column's narrowest.
-pub const CARD_MIN: u16 = 54;
+/// A main card's narrowest (one column is always allowed).
+pub const CARD_MIN: u16 = 34;
+/// A low card's narrowest.
+pub const LOW_MIN: u16 = 30;
+/// A low card's height: at least (3 rows; 2 when tight), and the tallest
+/// it grows to with room to spare (the meta line, the title, six lines of
+/// its reply).
+pub const LOW_H: u16 = 3;
+pub const LOW_TALL: u16 = 8;
 /// Shorter than this: no landing strip.
-pub const STRIP_MIN_H: u16 = 22;
+pub const STRIP_MIN_H: u16 = 18;
 /// Shorter than this: no NEXT MOVE banner (the selection still starts on it).
 pub const BANNER_MIN_H: u16 = 14;
-/// At least this tall: a blank row between the bands.
+/// At least this tall: a blank row between the bands, a three-row strip.
 pub const AIRY_H: u16 = 30;
 /// The landing strip's gutter (`LANDING`).
 pub const GUTTER: u16 = 10;
+/// The card shape the grid aims for: px wide over px high at a 14 x 32 px
+/// cell.
+pub const ASPECT: f64 = 2.0;
+/// Narrower than this, a card's shape scores worse with every cell lost
+/// (its words get cut).
+pub const ROOMY: u16 = 48;
+/// A card's full height counts at most this many rows when planning.
+const WANT_MAX: usize = 8;
 
 /// What a hit is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +111,7 @@ pub enum HitKind {
     Card,
     /// A kid's row on its card.
     Kid,
-    /// A DONE or IDLE chip.
+    /// A folded agent's chip.
     Chip,
     /// The NEXT MOVE banner (its agent's card key).
     Banner,
@@ -104,11 +145,20 @@ pub struct Line {
     pub segs: Vec<Seg>,
 }
 
-/// A lane of cards: its section, its box (header included), its grid's
-/// columns and rows.
+/// A band of the deck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Band {
+    /// Needs you and working.
+    Main,
+    /// Done and idle.
+    Low,
+}
+
+/// A band's box (its label row included), its grid's widest row and its
+/// rows (scrolled out too).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lane {
-    pub col: Col,
+    pub band: Band,
     pub x: u16,
     pub y: u16,
     pub w: u16,
@@ -117,14 +167,17 @@ pub struct Lane {
     pub rows: u16,
 }
 
-/// A card's place in its lane's grid (drawn or scrolled out).
+/// A card's place in its band's grid (drawn or scrolled out): its row and
+/// column, and its cells across (x, w), what ↑ ↓ line up by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
     pub key: String,
-    /// Its lane ([`Frame::lanes`]'s index).
+    /// Its band ([`Frame::lanes`]'s index).
     pub lane: usize,
     pub col: u16,
     pub row: u16,
+    pub x: u16,
+    pub w: u16,
 }
 
 /// One whole screen.
@@ -137,13 +190,13 @@ pub struct Frame {
     /// The accounting: one entry per agent each card, kid row, chip, `+N`
     /// or count stands for, keyed (session, window id).
     pub covers: Vec<(String, String)>,
-    /// Every card's key, lane by lane, row by row: what ⇥ walks.
+    /// Every card's key, band by band, row by row: what ⇥ walks.
     pub order: Vec<String>,
-    /// Where each card is in its lane's grid: what the arrows walk.
+    /// Where each card is in its band's grid: what the arrows walk.
     pub grid: Vec<Slot>,
     pub lanes: Vec<Lane>,
-    /// Each lane's scroll ([`lane_ix`]): the first grid row drawn, kept to
-    /// the next frame.
+    /// The main band's scroll (`[0]`; `[1]` unused): the first grid row
+    /// drawn, kept to the next frame.
     pub offs: [usize; 2],
     /// The selected card: the one asked for while it is a card, else the
     /// default ([`pick`]).
@@ -213,19 +266,19 @@ pub struct Opts {
     pub landing: Vec<Landing>,
 }
 
-/// A lane's slot in [`Frame::offs`].
-pub fn lane_ix(c: Col) -> usize {
-    usize::from(c != Col::Working)
-}
-
 /// The default selection: `want` while it is a card, else the first
-/// needs-you card, else the client's own tab's (`here`), else the first
-/// working card. Done and idle agents are chips, not cards.
-pub fn pick(b: &model::Board, want: Option<&str>, here: Option<&str>) -> Option<String> {
-    let cards = || b.col(Col::Needs).iter().chain(b.col(Col::Working));
-    let has = |k: &&str| cards().any(|t| t.agent.window_id == *k);
+/// needs-you card, else the client's own tab's when it needs him or works,
+/// else the first working card, else his own tab's card. `card`: whether a
+/// key has a card.
+pub fn pick(b: &model::Board, card: impl Fn(&str) -> bool, want: Option<&str>, here: Option<&str>) -> Option<String> {
+    let main = |k: &&str| b.col(Col::Needs).iter().chain(b.col(Col::Working)).any(|t| t.agent.window_id == *k);
     let first = |c: Col| b.col(c).first().map(|t| t.agent.window_id.as_str());
-    want.filter(has).or_else(|| first(Col::Needs)).or_else(|| here.filter(has)).or_else(|| first(Col::Working)).map(str::to_string)
+    want.filter(|k| card(k))
+        .or_else(|| first(Col::Needs))
+        .or_else(|| here.filter(main))
+        .or_else(|| first(Col::Working))
+        .or_else(|| here.filter(|k| card(k)))
+        .map(str::to_string)
 }
 
 /// The whole screen.
@@ -235,13 +288,13 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
     let prepared = model::prepare(view);
     f.letters = letters(&prepared);
     let b = model::board(&prepared);
-    f.sel = pick(&b, opts.sel.as_deref(), opts.here.as_deref());
     // The accounting first: everyone, drawn or not.
     for c in Col::ALL {
         f.covers.extend(b.col(c).iter().flat_map(|t| covering(t.agent)));
     }
     f.covers.extend(b.parked.iter().map(|q| (q.agent.session.clone(), q.agent.window_id.clone())));
     if width == 0 || height == 0 {
+        f.sel = pick(&b, |_| false, None, None);
         return f;
     }
     let mx: u16 = if width >= 80 { 2 } else { u16::from(width >= 20) };
@@ -249,234 +302,410 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
     let airy = u16::from(height >= AIRY_H);
     f.line(0, 0, header(&b, usize::from(width), opts));
     if height < 3 || bw == 0 {
+        f.sel = pick(&b, |_| false, None, None);
         return f;
     }
-    // The foot, bottom up: the keys, IDLE, DONE.
-    let mut bottom = height - 1;
-    f.line(bx, bottom, footer(usize::from(bw)));
-    let texts = |k: &str| content.texts.get(k);
-    for c in [Col::Idle, Col::Done] {
-        if !b.col(c).is_empty() && bottom > 2 {
-            bottom -= 1;
-            chips_row(&mut f, c, b.col(c), bx, bottom, bw, now);
-        }
-    }
-    let foot = bottom.saturating_sub(airy);
+    f.line(bx, height - 1, footer(usize::from(bw)));
     let mut y = 1 + airy;
     // The landing strip.
     let working = b.col(Col::Working);
     if !working.is_empty() && height >= STRIP_MIN_H && bw >= 30 {
-        landing(&mut f, working, bx, y, bw, opts, now);
-        y += 3 + airy;
+        let rows = if airy > 0 { 3 } else { 2 };
+        landing(&mut f, working, bx, y, bw, rows, opts, now);
+        y += rows + airy;
     }
-    // The banner.
-    if let Some(t) = b.col(Col::Needs).first().filter(|_| height >= BANNER_MIN_H) {
-        banner(&mut f, t, b.col(Col::Needs).len(), bx, y, bw, now);
+    // The banner (its hit pushed once the selection is known).
+    let banner_at = b.col(Col::Needs).first().filter(|_| height >= BANNER_MIN_H).map(|_| y);
+    if banner_at.is_some() {
         y += 2 + airy;
     }
-    let region = foot.saturating_sub(y);
-    lanes(&mut f, &b, &texts, bx, y, bw, region, now);
+    let end = (height - 1).saturating_sub(airy);
+    let texts = |k: &str| content.texts.get(k);
+    deck(&mut f, &b, &texts, bx, y, bw, end.saturating_sub(y), airy, opts, now);
+    if let (Some(by), Some(t)) = (banner_at, b.col(Col::Needs).first()) {
+        banner(&mut f, t, b.col(Col::Needs).len(), bx, by, bw, now);
+    }
     f
 }
 
-// ---------------------------------------------------------------- the lanes
+// ---------------------------------------------------------------- the plan
 
-/// The lanes' boxes in `region` rows from `y`: WORKING and NEEDS YOU side
-/// by side (NEEDS YOU one card column on the right), or stacked when only
-/// one card column fits (NEEDS YOU on top: its natural height `needs_h` up
-/// to half, but room for its tallest card `tall` when there is, and four
-/// rows left for WORKING; too short for both, NEEDS YOU alone, WORKING a
-/// letter away); an empty one gives its room to the other.
-fn boxes(b: &model::Board, (needs_h, tall): (u16, u16), bx: u16, y: u16, bw: u16, region: u16) -> Vec<Lane> {
-    let n = ((bw + GAP) / (CARD_MIN + GAP)).max(1);
-    let (wk, nd) = (!b.col(Col::Working).is_empty(), !b.col(Col::Needs).is_empty());
-    let lane = |col, x, y, w, h, cols| Lane { col, x, y, w, h, cols, rows: 0 };
-    match (wk, nd) {
-        (true, true) if n >= 2 => {
-            let cw = (bw - GAP * (n - 1)) / n;
-            let wl = (n - 1) * cw + (n - 2) * GAP;
-            vec![lane(Col::Working, bx, y, wl, region, n - 1), lane(Col::Needs, bx + wl + GAP, y, bw - wl - GAP, region, 1)]
-        }
-        (true, true) if region < tall + 10 => vec![lane(Col::Needs, bx, y, bw, region, 1)],
-        (true, true) => {
-            let top = needs_h.min(region / 2).max(needs_h.min(2 + tall + 2)).min(region.saturating_sub(4));
-            vec![lane(Col::Needs, bx, y, bw, top, 1), lane(Col::Working, bx, y + top, bw, region - top, 1)]
-        }
-        (true, false) => vec![lane(Col::Working, bx, y, bw, region, n)],
-        (false, true) => vec![lane(Col::Needs, bx, y, bw, region, n)],
-        (false, false) => Vec::new(),
+/// `n` cards in `rows` rows as even as can be, the first rows the fuller.
+pub fn split(n: usize, rows: usize) -> Vec<usize> {
+    if rows == 0 {
+        return Vec::new();
     }
+    (0..rows).map(|i| n / rows + usize::from(i < n % rows)).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lanes<'t>(f: &mut Frame, b: &model::Board, texts: &impl Fn(&str) -> Option<&'t crate::insight::AgentText>, bx: u16, y: u16, bw: u16, region: u16, now: f64) {
-    // A stacked NEEDS YOU lane's natural height, and its tallest card's.
-    let hs: Vec<u16> = b.col(Col::Needs).iter().map(|t| card::draw(t, texts, usize::from(bw), false, now).rows.len() as u16).collect();
-    let needs = (2 + hs.iter().map(|h| h + 1).sum::<u16>(), hs.iter().copied().max().unwrap_or(0));
-    let boxes = boxes(b, needs, bx, y, bw, region);
-    if boxes.is_empty() || region == 0 {
-        if region > 0 {
-            let any = Col::ALL.iter().any(|c| !b.col(*c).is_empty()) || !b.parked.is_empty();
-            let msg = if any { "nobody is working or waiting on you" } else { "no agents running" };
-            let pad = usize::from(bw).saturating_sub(dwidth(msg)) / 2;
-            f.line(bx, y + region / 2, fit(usize::from(bw), vec![seg(" ".repeat(pad), "text"), seg(msg, sl::PLACEHOLDER)], vec![], None));
-        }
-        return;
+/// A row of `k` cards across `w` cells, [`GAP`] between: each card's (x
+/// offset, width), the first ones a cell wider when it does not divide.
+pub fn spans(k: usize, w: u16) -> Vec<(u16, u16)> {
+    if k == 0 {
+        return Vec::new();
     }
-    f.lanes = boxes;
-    for li in 0..f.lanes.len() {
-        let l = f.lanes[li].clone();
-        lane(f, li, &l, b.col(l.col), texts, now);
-    }
+    let k16 = k as u16;
+    let room = w.saturating_sub(GAP * (k16 - 1));
+    let (base, extra) = (room / k16, room % k16);
+    let mut x = 0;
+    (0..k16)
+        .map(|i| {
+            let cw = base + u16::from(i < extra);
+            let s = (x, cw);
+            x += cw + GAP;
+            s
+        })
+        .collect()
 }
 
-/// One lane: its header and underline, then its cards in a grid of whole
-/// rows, scrolled to keep the selection in view.
-fn lane<'t>(f: &mut Frame, li: usize, l: &Lane, ts: &[Tile], texts: &impl Fn(&str) -> Option<&'t crate::insight::AgentText>, now: f64) {
-    let lw = usize::from(l.w);
-    let hue = l.col.hue();
-    let mut y = l.y;
-    let end = l.y + l.h;
-    if l.h >= 4 {
-        let left = vec![seg(" ", "text"), bold(format!("{} {}", l.col.glyph(), l.col.name()), hue), seg(format!("  {}", ts.len()), DIM)];
-        f.line(l.x, y, fit(lw, left, vec![], None));
-        f.line(l.x, y + 1, vec![seg(pics::UNDER_GLYPH.repeat(lw), hue)]);
-        f.pics.push(Placed { x: l.x, y: y + 1, w: l.w, h: 1, pic: Pic::Under(Ink::Pal(hue)) });
-        y += 2;
-    }
-    let k = usize::from(l.cols.max(1));
-    let cw = (l.w.saturating_sub(GAP * (l.cols.max(1) - 1)) / l.cols.max(1)).max(1);
-    // Every card drawn (their heights make the grid), in rows of `k`.
-    let sel = f.sel.clone();
-    let drawn: Vec<card::Drawn> = ts.iter().map(|t| card::draw(t, texts, usize::from(cw), sel.as_deref() == Some(t.agent.window_id.as_str()), now)).collect();
-    let rows: Vec<std::ops::Range<usize>> = (0..ts.len()).step_by(k).map(|i| i..(i + k).min(ts.len())).collect();
-    let heights: Vec<usize> = rows.iter().map(|r| drawn[r.clone()].iter().map(|d| d.rows.len()).max().unwrap_or(0) + 1).collect();
-    for (ri, r) in rows.iter().enumerate() {
-        for (ci, i) in r.clone().enumerate() {
-            let key = ts[i].agent.window_id.clone();
-            f.order.push(key.clone());
-            f.grid.push(Slot { key, lane: li, col: ci as u16, row: ri as u16 });
-        }
-    }
-    f.lanes[li].rows = rows.len() as u16;
-    let at = sel.as_deref().and_then(|s| f.slot(s)).filter(|s| s.lane == li).map(|s| (usize::from(s.row), usize::from(s.row)));
-    let avail = usize::from(end.saturating_sub(y));
-    let ix = lane_ix(l.col);
-    // (Each row's height counts the blank after it; the last one's may fall
-    // off the end.)
-    let (off, stop_row) = window(&heights, avail + 1, f.offs[ix], at);
-    f.offs[ix] = off;
-    if avail == 0 {
-        return;
-    }
-    if off > 0 && avail >= 3 {
-        let n: usize = rows[..off].iter().map(|r| r.len()).sum();
-        f.line(l.x, y, vec![seg(format!("  ↑ {n} more"), sl::LABEL)]);
-        y += 1;
-    }
-    let below = stop_row < rows.len();
-    let stop = if below { end - 1 } else { end };
-    for (ri, r) in rows.iter().enumerate().take(stop_row).skip(off) {
-        let hr = (heights[ri] - 1) as u16;
-        for (ci, i) in r.clone().enumerate() {
-            let t = &ts[i];
-            let x = l.x + ci as u16 * (cw + GAP);
-            let s = sel.as_deref() == Some(t.agent.window_id.as_str());
-            let d = &drawn[i];
-            for dy in 0..hr {
-                let yy = y + dy;
-                if yy >= stop {
-                    break;
-                }
-                let row = d.rows.get(usize::from(dy)).cloned().unwrap_or_else(|| card::blank(t, usize::from(cw), s));
-                f.line(x, yy, row);
-            }
-            let vis = hr.min(stop.saturating_sub(y));
-            if vis == 0 {
-                continue;
-            }
-            for (ky, kid) in &d.kids {
-                if *ky < vis {
-                    f.hits.push(Hit { x, y: y + ky, w: cw, h: 1, target: go(kid), key: kid.window_id.clone(), kind: HitKind::Kid });
-                }
-            }
-            // (The card's own rows: its kids' rows are theirs.)
-            let head = d.kids.first().map_or(vis, |k| k.0.min(vis));
-            f.hits.push(Hit { x, y, w: cw, h: head, target: go(t.target()), key: t.agent.window_id.clone(), kind: HitKind::Card });
-            for p in &d.pics {
-                if p.y >= vis {
-                    continue;
-                }
-                let h = if matches!(p.pic, Pic::Rule(_)) { vis } else { p.h.min(vis - p.y) };
-                f.pics.push(Placed { x: x + p.x, y: y + p.y, w: p.w, h, pic: p.pic.clone() });
-            }
-        }
-        y += heights[ri] as u16;
-    }
-    if below {
-        let n: usize = rows[stop_row..].iter().map(|r| r.len()).sum();
-        f.line(l.x, end - 1, vec![seg(format!("  ↓ {n} more"), sl::LABEL)]);
-    }
+/// How many columns of cards at least `min_w` wide fit `w` (at least one).
+fn cols(w: u16, min_w: u16) -> usize {
+    usize::from((w + GAP) / (min_w + GAP)).max(1)
 }
 
-/// Which blocks of `heights` fit `rows` rows: (first, end). `prev` is the
-/// last frame's first; `at` the selection's (first block it needs, its own
-/// block). The window moves only as far as the selection needs; a row goes
-/// to `↑` above when it starts past 0, one to `↓ more` when it ends short.
-pub fn window(heights: &[usize], rows: usize, prev: usize, at: Option<(usize, usize)>) -> (usize, usize) {
-    let n = heights.len();
+/// The rows for `n` cards to fill `w` x `h` (a blank row between rows):
+/// the number whose cards come closest to [`ASPECT`], every card at least
+/// `min_w` wide (one column always may), at least `min_h` and at most
+/// `max_h` tall. None: no number fits.
+pub fn shape(n: usize, w: u16, h: u16, min_w: u16, (min_h, max_h): (u16, u16)) -> Option<usize> {
     if n == 0 {
-        return (0, 0);
+        return None;
     }
-    // The end when drawing from `off` (at least one block).
-    let end_of = |off: usize| {
-        let avail = rows.saturating_sub(usize::from(off > 0));
-        let mut used = 0;
-        let mut e = off;
-        while e < n && used + heights[e] <= avail {
-            used += heights[e];
-            e += 1;
+    let score = |r: usize| -> Option<f64> {
+        let c = n.div_ceil(r);
+        // (Only the fewest rows for its columns: no row of a sparse grid.)
+        if n.div_ceil(c) != r {
+            return None;
         }
-        if e < n {
-            // `↓ more` takes a row: drop blocks until it fits.
-            while e > off && used + 1 > avail {
-                e -= 1;
-                used -= heights[e];
+        let cw = (usize::from(w).saturating_sub(usize::from(GAP) * (c - 1))) / c;
+        let room = usize::from(h).saturating_sub(r - 1);
+        let ch = room / r;
+        if (c > 1 && cw < usize::from(min_w)) || ch < usize::from(min_h.max(1)) || room.div_ceil(r) > usize::from(max_h) {
+            return None;
+        }
+        let aspect = (cw as f64 * 14.0) / (ch as f64 * 32.0);
+        // (A card narrower than ROOMY cuts its words: worth avoiding.)
+        let narrow = usize::from(ROOMY).saturating_sub(cw) as f64 / 16.0;
+        Some((aspect / ASPECT).ln().abs() + narrow)
+    };
+    (1..=n).filter_map(|r| score(r).map(|s| (r, s))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(r, _)| r)
+}
+
+/// A band's grid: the cards in each row, each drawn row's height, the first
+/// row drawn (a scrolled band).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Grid {
+    pub per_row: Vec<usize>,
+    pub heights: Vec<u16>,
+    pub off: usize,
+}
+
+impl Grid {
+    /// `n` cards in `r` rows filling `h` rows.
+    fn filling(n: usize, r: usize, h: u16) -> Grid {
+        let hs = split(usize::from(h).saturating_sub(r - 1), r).into_iter().map(|x| x as u16).collect();
+        Grid { per_row: split(n, r), heights: hs, off: 0 }
+    }
+
+    /// `n` cards to fill `w` x `h`, each at least `min_h` tall ([`shape`]).
+    fn fill(n: usize, w: u16, h: u16, min_w: u16, min_h: u16) -> Option<Grid> {
+        Grid::fill_to(n, w, h, min_w, (min_h, u16::MAX))
+    }
+
+    /// [`Grid::fill`], every card at most `max_h` tall.
+    fn fill_to(n: usize, w: u16, h: u16, min_w: u16, hs: (u16, u16)) -> Option<Grid> {
+        shape(n, w, h, min_w, hs).map(|r| Grid::filling(n, r, h))
+    }
+
+    /// `n` cards at most `cols` a row, each `sh` tall.
+    fn rows_of(n: usize, cols: usize, sh: u16) -> Grid {
+        let r = n.div_ceil(cols.max(1));
+        Grid { per_row: split(n, r), heights: vec![sh; r], off: 0 }
+    }
+
+    /// Its height on screen: the rows drawn, a blank between.
+    pub fn height(&self) -> u16 {
+        let n = self.heights.len() as u16;
+        self.heights.iter().sum::<u16>() + n.saturating_sub(1)
+    }
+
+    pub fn cards(&self) -> usize {
+        self.per_row.iter().sum()
+    }
+}
+
+/// The deck's room shared out: the main band's grid and height (its label
+/// row included), the low band's grid, how many low cards fold into chips,
+/// and its height (its blank above, its label row, its chip row included).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Plan {
+    pub main: Grid,
+    pub main_h: u16,
+    pub low: Grid,
+    pub fold: usize,
+    pub low_h: u16,
+}
+
+/// The low band's height: a blank above when `airy` (and a main band is
+/// above it), its label, its grid, the chip row when any fold. All folded:
+/// the chip row alone (it carries the label).
+fn low_height(g: &Grid, fold: usize, gap: u16) -> u16 {
+    if g.cards() == 0 {
+        return if fold > 0 { gap + 1 } else { 0 };
+    }
+    gap + 1 + g.height() + u16::from(fold > 0)
+}
+
+/// Share `h` rows `w` wide between `nm` main cards (each wanting `want`
+/// rows to show in full) and `nl` low cards, as the module says.
+pub fn plan(nm: usize, want: u16, nl: usize, w: u16, h: u16, airy: u16) -> Plan {
+    if nm == 0 {
+        // The low cards take the grid: full, short, then the oldest fold.
+        for m in [card::FULL_H as u16, LOW_H, 2] {
+            if let Some(g) = Grid::fill(nl, w, h.saturating_sub(1), LOW_MIN, m) {
+                return Plan { low: g, fold: 0, low_h: h, ..Plan::default() };
             }
         }
-        e.max(off + 1).min(n)
+        for k in (1..nl).rev() {
+            if let Some(g) = Grid::fill(k, w, h.saturating_sub(2), LOW_MIN, 2) {
+                return Plan { low: g, fold: nl - k, low_h: h, ..Plan::default() };
+            }
+        }
+        return Plan { fold: nl, low_h: h.min(1), ..Plan::default() };
+    }
+    let lc = cols(w, LOW_MIN).min(nl.max(1));
+    let lr = nl.div_ceil(lc);
+    let gap = airy;
+    // (rows of low cards, their height, the main cards' least height)
+    let mut tiers: Vec<(usize, u16, u16)> = vec![(lr, LOW_H, want), (lr, 2, want), (lr, 2, card::COMPACT_H as u16)];
+    tiers.extend((0..lr).rev().map(|r| (r, 2, card::COMPACT_H as u16)));
+    let low_of = |rows: usize, sh: u16| {
+        let shown = (rows * lc).min(nl);
+        let g = Grid::rows_of(shown, lc, sh);
+        let fold = nl - shown;
+        let lh = low_height(&g, fold, gap);
+        (g, fold, lh)
     };
-    // Everything fits: no scroll.
-    if heights.iter().sum::<usize>() <= rows {
-        return (0, n);
-    }
-    let mut off = prev.min(n - 1);
-    if let Some((first, own)) = at {
-        if own < off || first < off {
-            off = first;
+    for (rows, sh, m) in tiers {
+        let (g, fold, lh) = low_of(rows, sh);
+        let avail = h.saturating_sub(lh + 1);
+        if Grid::fill(nm, w, avail, CARD_MIN, m).is_none() {
+            continue;
         }
-        while off < own && end_of(off) <= own {
-            off += 1;
+        // The rows to spare past both bands' least: the low band's share
+        // (a main card counts twice), up to its cards at their tallest.
+        let (mut g, mut lh) = (g, lh);
+        if fold == 0 && nl > 0 && m == want {
+            // (As many main rows as the shape takes in the room it has now.)
+            let rm = shape(nm, w, avail, CARD_MIN, (m, u16::MAX)).unwrap_or(1) as u16;
+            let main_min = rm * m + rm - 1 + 1;
+            let spare = h.saturating_sub(lh + main_min);
+            let extra = (u32::from(spare) * nl as u32 / (2 * nm as u32 + nl as u32)) as u16;
+            // (The most of it whose grid keeps every card at most LOW_TALL.)
+            let mut lh2 = lh + extra;
+            while lh2 > lh {
+                match Grid::fill_to(nl, w, lh2 - gap - 1, LOW_MIN, (sh, LOW_TALL)) {
+                    Some(g2) => {
+                        (g, lh) = (g2, lh2);
+                        break;
+                    }
+                    _ => lh2 -= 1,
+                }
+            }
+        }
+        let mh = h.saturating_sub(lh);
+        let main = Grid::fill(nm, w, mh.saturating_sub(1), CARD_MIN, m).unwrap_or_default();
+        return Plan { main, main_h: mh, low: g, fold, low_h: lh };
+    }
+    // Too many to fill: the main band scrolls by whole rows of compact cards,
+    // the low band one row of chips.
+    let lh = low_height(&Grid::default(), nl, gap).min(h);
+    let mh = h - lh;
+    let avail = mh.saturating_sub(1);
+    let c = cols(w, CARD_MIN).min(nm);
+    let per_row = split(nm, nm.div_ceil(c));
+    let compact = card::COMPACT_H as u16;
+    let vis = (usize::from(avail + 1) / usize::from(compact + 1)).clamp(1, per_row.len());
+    let heights = split(usize::from(avail).saturating_sub(vis - 1), vis).into_iter().map(|x| x as u16).collect();
+    Plan { main: Grid { per_row, heights, off: 0 }, main_h: mh, low: Grid::default(), fold: nl, low_h: lh }
+}
+
+/// The first row drawn of `rows` when `vis` fit: the last frame's (`prev`),
+/// moved only as far as the selection's row `at` needs.
+pub fn scroll(rows: usize, vis: usize, prev: usize, at: Option<usize>) -> usize {
+    let top = rows.saturating_sub(vis);
+    let mut off = prev.min(top);
+    if let Some(a) = at.filter(|&a| a < rows) {
+        if a < off {
+            off = a;
+        } else if a >= off + vis {
+            off = a + 1 - vis.max(1);
         }
     }
-    // No blank tail: pull back while an earlier start still holds the rest.
-    while off > 0 && end_of(off - 1) >= n && at.is_none_or(|(_, own)| off - 1 <= own) {
-        off -= 1;
-    }
-    (off, end_of(off))
+    off.min(top)
 }
 
 // ---------------------------------------------------------------- the bands
 
-/// The landing strip, three rows from `y`: the labels, the axis with a dot
-/// per landing, the letters under the dots ([`super::strip`]).
-fn landing(f: &mut Frame, working: &[Tile], bx: u16, y: u16, bw: u16, opts: &Opts, now: f64) {
+type Texts<'t> = dyn Fn(&str) -> Option<&'t crate::insight::AgentText> + 't;
+
+/// The bands in `h` rows from `y`: the plan, the selection, the main band
+/// and the low band (or the low cards in the main band's place).
+#[allow(clippy::too_many_arguments)]
+fn deck<'t>(f: &mut Frame, b: &model::Board, texts: &Texts<'t>, bx: u16, y: u16, bw: u16, h: u16, airy: u16, opts: &Opts, now: f64) {
+    let main: Vec<&Tile> = b.col(Col::Needs).iter().chain(b.col(Col::Working)).collect();
+    let low: Vec<&Tile> = b.col(Col::Done).iter().chain(b.col(Col::Idle)).collect();
+    if (main.is_empty() && low.is_empty()) || h == 0 {
+        if h > 0 {
+            let any = !b.parked.is_empty();
+            let msg = if any { "nobody is working or waiting on you" } else { "no agents running" };
+            let pad = usize::from(bw).saturating_sub(dwidth(msg)) / 2;
+            f.line(bx, y + h / 2, fit(usize::from(bw), vec![seg(" ".repeat(pad), "text"), seg(msg, sl::PLACEHOLDER)], vec![], None));
+        }
+        f.sel = pick(b, |_| false, opts.sel.as_deref(), opts.here.as_deref());
+        return;
+    }
+    let want = main.iter().map(|t| card::want(t)).max().unwrap_or(card::FULL_H).min(WANT_MAX) as u16;
+    let mut p = plan(main.len(), want, low.len(), bw, h, airy);
+    let carded = low.len() - p.fold;
+    // The selection, then the main band's scroll to keep it in view.
+    let is_card = |k: &str| main.iter().chain(&low[..carded]).any(|t| t.agent.window_id == k);
+    f.sel = pick(b, is_card, opts.sel.as_deref(), opts.here.as_deref());
+    if p.main.heights.len() < p.main.per_row.len() {
+        let mut at = None;
+        let mut i = 0;
+        for (r, k) in p.main.per_row.iter().enumerate() {
+            if main[i..i + k].iter().any(|t| f.sel.as_deref() == Some(t.agent.window_id.as_str())) {
+                at = Some(r);
+            }
+            i += k;
+        }
+        p.main.off = scroll(p.main.per_row.len(), p.main.heights.len(), opts.offs[0], at);
+    }
+    f.offs = [p.main.off, 0];
+    let mut y = y;
+    if !main.is_empty() {
+        let above: usize = p.main.per_row[..p.main.off].iter().sum();
+        let below: usize = p.main.per_row[(p.main.off + p.main.heights.len()).min(p.main.per_row.len())..].iter().sum();
+        band(f, Band::Main, &[Col::Needs, Col::Working], b, &main, &p.main, (above, below), bx, y, bw, p.main_h, texts, now);
+        y += p.main_h;
+    }
+    let lh = if main.is_empty() { h } else { p.low_h };
+    if lh == 0 || low.is_empty() {
+        return;
+    }
+    // (A blank row above it under a main band, on a tall screen.)
+    let gap = if main.is_empty() { 0 } else { airy };
+    let (ly, lh) = (y + gap, lh.saturating_sub(gap));
+    if p.low.cards() > 0 {
+        band(f, Band::Low, &[Col::Done, Col::Idle], b, &low[..carded], &p.low, (0, 0), bx, ly, bw, lh, texts, now);
+        if p.fold > 0 {
+            let lead = vec![seg(" ", "text"), seg(format!("+{} more", p.fold), sl::LABEL), seg("   ", "text")];
+            chips_row(f, lead, &low[carded..], bx, ly + lh - 1, bw, now);
+        }
+    } else if p.fold > 0 {
+        let mut lead = label(b, &[Col::Done, Col::Idle]);
+        lead.push(seg("   ", "text"));
+        chips_row(f, lead, &low, bx, ly, bw, now);
+    }
+}
+
+/// A band's label: each of its states that has anyone, its glyph and name
+/// in its colour and its count: ` ◉ NEEDS YOU  1   ◐ WORKING  3`.
+fn label(b: &model::Board, cols: &[Col]) -> Vec<Seg> {
+    let mut v = vec![seg(" ", "text")];
+    for c in cols.iter().filter(|c| !b.col(**c).is_empty()) {
+        if v.len() > 1 {
+            v.push(seg("   ", "text"));
+        }
+        v.push(bold(format!("{} {}", c.glyph(), c.name()), c.hue()));
+        v.push(seg(format!("  {}", b.col(*c).len()), DIM));
+    }
+    v
+}
+
+/// One band: its label row (and, scrolled, how many cards are above and
+/// below), then its grid of cards from `ts` (a band's slots for every row,
+/// its cards for the rows drawn).
+#[allow(clippy::too_many_arguments)]
+fn band<'t>(f: &mut Frame, kind: Band, cols: &[Col], b: &model::Board, ts: &[&Tile], g: &Grid, (above, below): (usize, usize), x: u16, y: u16, w: u16, h: u16, texts: &Texts<'t>, now: f64) {
+    let li = f.lanes.len();
+    let widest = g.per_row.iter().copied().max().unwrap_or(0) as u16;
+    f.lanes.push(Lane { band: kind, x, y, w, h, cols: widest, rows: g.per_row.len() as u16 });
+    let mut more = Vec::new();
+    if above > 0 {
+        more.push(format!("↑ {above}"));
+    }
+    if below > 0 {
+        more.push(format!("↓ {below}"));
+    }
+    let right = if more.is_empty() { vec![] } else { vec![seg(format!("{} more ", more.join("  ")), sl::LABEL)] };
+    if h > 0 {
+        f.line(x, y, fit(usize::from(w), label(b, cols), right, None));
+    }
+    // Every slot, drawn or not.
+    let mut i = 0;
+    for (ri, &k) in g.per_row.iter().enumerate() {
+        for (ci, (sx, sw)) in spans(k, w).into_iter().enumerate() {
+            let key = ts[i + ci].agent.window_id.clone();
+            f.order.push(key.clone());
+            f.grid.push(Slot { key, lane: li, col: ci as u16, row: ri as u16, x: x + sx, w: sw });
+        }
+        i += k;
+    }
+    // The rows drawn.
+    let end = y + h;
+    let mut yy = y + 1;
+    let mut i: usize = g.per_row[..g.off.min(g.per_row.len())].iter().sum();
+    let sel = f.sel.clone();
+    for (vi, &rh) in g.heights.iter().enumerate() {
+        let Some(&k) = g.per_row.get(g.off + vi) else { break };
+        let rh = rh.min(end.saturating_sub(yy));
+        if rh == 0 {
+            break;
+        }
+        let row: Vec<&Tile> = ts[i..i + k].to_vec();
+        let sp = spans(k, w);
+        let text_of = |t: &Tile| texts(&t.target().window_id).or_else(|| texts(&t.agent.window_id));
+        let bodies: Vec<card::Body> = row.iter().zip(&sp).map(|(t, (_, sw))| card::body(t, text_of(t), usize::from(*sw), usize::from(rh), now)).collect();
+        let top = bodies.iter().map(|b| b.top.len()).max().unwrap_or(0);
+        for ((t, (sx, sw)), body) in row.iter().zip(&sp).zip(bodies) {
+            let cx = x + sx;
+            let s = sel.as_deref() == Some(t.agent.window_id.as_str());
+            let d = card::draw(t, body, usize::from(*sw), usize::from(rh), top, s);
+            for (dy, r) in d.rows.into_iter().enumerate() {
+                f.line(cx, yy + dy as u16, r);
+            }
+            for (ky, kid) in &d.kids {
+                f.hits.push(Hit { x: cx, y: yy + ky, w: *sw, h: 1, target: go(kid), key: kid.window_id.clone(), kind: HitKind::Kid });
+            }
+            // (The card's own rows: its kids' rows are theirs.)
+            let head = d.kids.first().map_or(rh, |k| k.0.min(rh));
+            if head > 0 {
+                f.hits.push(Hit { x: cx, y: yy, w: *sw, h: head, target: go(t.target()), key: t.agent.window_id.clone(), kind: HitKind::Card });
+            }
+            for p in d.pics {
+                f.pics.push(Placed { x: cx + p.x, y: yy + p.y, ..p });
+            }
+        }
+        i += k;
+        yy += rh + 1;
+    }
+}
+
+// ---------------------------------------------------------------- the strip
+
+/// The landing strip, `rows` rows from `y` ([`super::strip`]): three, the
+/// labels, the axis with a dot per landing, the letters under the dots; two,
+/// the axis, then the letters with the labels between them.
+#[allow(clippy::too_many_arguments)]
+fn landing(f: &mut Frame, working: &[Tile], bx: u16, y: u16, bw: u16, rows: u16, opts: &Opts, now: f64) {
     let g = if bw >= 50 { GUTTER } else { 0 };
     let (x0, n) = (bx + g, bw - g);
     let nn = usize::from(n);
     // The labels: `now` from its cell, `1h` back from the end, the rest
     // centred on theirs; one that would touch the last is left out.
-    let mut labels: Vec<Seg> = Vec::new();
+    let mut labels: Vec<(usize, &str)> = Vec::new();
     let mut used = 0usize;
     let late = working.iter().any(|t| matches!(t.agent.etr(now), Some(crate::progress::Etr::Left(s)) if s > 3600));
     for (i, (m, l)) in strip::TICKS.iter().enumerate() {
@@ -487,14 +716,9 @@ fn landing(f: &mut Frame, working: &[Tile], bx: u16, y: u16, bw: u16, opts: &Opt
         if at < used + usize::from(used > 0) || at + lw > nn {
             continue;
         }
-        labels.push(seg(" ".repeat(at - used), "text"));
-        labels.push(seg(l, sl::LABEL));
+        labels.push((at, l));
         used = at + lw;
     }
-    if g > 0 {
-        f.line(bx, y, vec![seg("LANDING", sl::LABEL)]);
-    }
-    f.line(x0, y, labels);
     // Where each lands, smoothed.
     let mut cells: Vec<(&'static str, Hue)> = vec![(pics::AXIS_GLYPH, pics::ROOM); nn];
     let ticks: Vec<u16> = strip::TICKS.iter().map(|(m, _)| strip::per_mille(*m)).collect();
@@ -543,23 +767,27 @@ fn landing(f: &mut Frame, working: &[Tile], bx: u16, y: u16, bw: u16, opts: &Opt
             _ => axis.push(seg(g, h)),
         }
     }
-    f.line(x0, y + 1, axis);
-    f.pics.push(Placed { x: x0, y: y + 1, w: n, h: 1, pic: Pic::Axis { ticks, marks } });
-    // The letters under their dots.
-    let at = strip::spread(&letters.iter().map(|(c, w, _)| (*c, *w)).collect::<Vec<_>>(), n);
-    let mut order: Vec<usize> = (0..letters.len()).collect();
-    order.sort_by_key(|&i| at[i]);
-    let mut row: Vec<Seg> = Vec::new();
-    let mut used = 0u16;
-    for i in order {
-        if at[i] < used {
-            continue;
-        }
-        row.push(seg(" ".repeat(usize::from(at[i] - used)), "text"));
-        row.push(letters[i].2.clone());
-        used = at[i] + letters[i].1;
+    let ay = if rows >= 3 { y + 1 } else { y };
+    let ly = ay + 1;
+    if g > 0 {
+        f.line(bx, y, vec![seg("LANDING", sl::LABEL)]);
     }
-    f.line(x0, y + 2, row);
+    f.line(x0, ay, axis);
+    f.pics.push(Placed { x: x0, y: ay, w: n, h: 1, pic: Pic::Axis { ticks, marks } });
+    // The letters under their dots; on two rows the labels between them.
+    let at = strip::spread(&letters.iter().map(|(c, w, _)| (*c, *w)).collect::<Vec<_>>(), n);
+    let mut items: Vec<(u16, u16, Seg)> = letters.iter().zip(&at).map(|((_, w, s), a)| (*a, *w, s.clone())).collect();
+    let label_items: Vec<(u16, u16, Seg)> = labels.iter().map(|(a, l)| (*a as u16, dwidth(l) as u16, seg(*l, sl::LABEL))).collect();
+    if rows >= 3 {
+        f.line(x0, y, pack(label_items));
+    } else {
+        for l in label_items {
+            if items.iter().all(|(a, w, _)| l.0 + l.1 < *a || a + w < l.0) {
+                items.push(l);
+            }
+        }
+    }
+    f.line(x0, ly, pack(items));
     if g > 0 && !unknown.is_empty() {
         // (No ETR to place: `?` and their letters, as many as fit.)
         let mut v = vec![seg("? ", sl::LABEL)];
@@ -567,9 +795,28 @@ fn landing(f: &mut Frame, working: &[Tile], bx: u16, y: u16, bw: u16, opts: &Opt
             v.push(s);
             v.push(seg(" ", "text"));
         }
-        f.line(bx, y + 2, clip_segs(v, usize::from(g - 1)));
+        f.line(bx, ly, clip_segs(v, usize::from(g - 1)));
     }
 }
+
+/// Items at their cells (x, width, segment) as one row, left to right; one
+/// that would overlap the last is left out.
+fn pack(mut items: Vec<(u16, u16, Seg)>) -> Vec<Seg> {
+    items.sort_by_key(|i| i.0);
+    let mut row: Vec<Seg> = Vec::new();
+    let mut used = 0u16;
+    for (x, w, s) in items {
+        if x < used {
+            continue;
+        }
+        row.push(seg(" ".repeat(usize::from(x - used)), "text"));
+        row.push(s);
+        used = x + w;
+    }
+    row
+}
+
+// ---------------------------------------------------------------- the rest
 
 /// NEXT MOVE: the most urgent question, two rows on its colour's tint.
 fn banner(f: &mut Frame, t: &Tile, n: usize, bx: u16, y: u16, bw: u16, now: f64) {
@@ -607,19 +854,19 @@ fn banner(f: &mut Frame, t: &Tile, n: usize, bx: u16, y: u16, bw: u16, now: f64)
     f.hits.push(Hit { x: bx, y, w: bw, h: 2, target: go(t.target()), key: a.window_id.clone(), kind: HitKind::Banner });
 }
 
-/// DONE or IDLE as one line of chips: its label, then `letter title` (DONE
-/// with its age), ` · ` between, the rest `+N` (still a letter away).
-fn chips_row(f: &mut Frame, c: Col, ts: &[Tile], bx: u16, y: u16, bw: u16, now: f64) {
+/// Folded agents as one line of chips after `lead`: `letter title` (a
+/// finished one with its age), ` · ` between, the rest `+N` (still a letter
+/// away).
+fn chips_row(f: &mut Frame, lead: Vec<Seg>, ts: &[&Tile], bx: u16, y: u16, bw: u16, now: f64) {
     let w = usize::from(bw);
-    let hue = c.hue();
-    let mut row = vec![seg(" ", "text"), bold(format!("{} {}", c.glyph(), c.name()), hue), seg(format!("  {}", ts.len()), DIM), seg("   ", "text")];
-    let title_ink: Hue = if c == Col::Done { "sub" } else { DIM };
+    let mut row = lead;
     let more_w = 6;
     let mut hits = Vec::new();
     for (i, t) in ts.iter().enumerate() {
         let a = t.agent;
-        let mut chip = vec![card::letter_seg(a, space_ink(t.space)), seg(clip(&a.title, 28), title_ink)];
-        if c == Col::Done {
+        let done = t.mood == Mood::Done;
+        let mut chip = vec![card::letter_seg(a, space_ink(t.space)), seg(clip(&a.title, 28), if done { "sub" } else { DIM })];
+        if done {
             let ag = crate::text::ago(a.since, now);
             if !ag.is_empty() {
                 chip.push(seg(format!(" {ag}"), DIM));
@@ -639,7 +886,7 @@ fn chips_row(f: &mut Frame, c: Col, ts: &[Tile], bx: u16, y: u16, bw: u16, now: 
     }
     f.line(bx, y, fit(w, row, vec![], None));
     for (x, cw, target, key) in hits {
-        if x < bw {
+        if x < bw && y < f.height {
             f.hits.push(Hit { x: bx + x, y, w: cw.min(bw - x), h: 1, target, key, kind: HitKind::Chip });
         }
     }
@@ -666,8 +913,6 @@ fn letters(p: &ViewModel) -> Vec<(Letter, Target)> {
     }
     out
 }
-
-// ---------------------------------------------------------------- the edges
 
 /// The header: ` OVERVIEW` on the left; the summary pills (each state's
 /// count on its tint) and the clock (or why the last jump failed) on the

@@ -127,8 +127,12 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual([(l["pct"], l["until"]) for l in self.log_lines()], [(99, 99), (40, 80), (40, 60)])
 
     def test_etr_is_a_deadline_and_no_etr_is_refused(self):
+        # A seed's mark (tmux-mcp's, a job's 0% placeholder) goes in the
+        # report's own call.
+        self.tm("set-option", "-w", "-t", self.awin, "@agent_progress_seed", "1")
         r = self.run_cli("60", "wiring", "--etr", "12.4")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.opt(self.awin, "@agent_progress_seed"), "")
         self.assertEqual(r.stdout, "progress 60%%, ~12m left: wiring on %s\n" % self.awin)
         epoch = int(self.opt(self.awin).split(" ")[1])
         self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), str(epoch + 12 * 60))

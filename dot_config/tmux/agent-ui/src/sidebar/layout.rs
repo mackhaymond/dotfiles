@@ -2690,11 +2690,13 @@ pub const PCT_HUE: Hue = "sky";
 /// (sky); a stale one (no report for 5 min) the card's
 /// dim; an old one (15 min, `~42%`) the faint [`PLACEHOLDER`]; `⋯` (no
 /// report yet, the turn under a minute old) dim; `?%` (no report past that)
-/// peach, the warning colour; `✓` (done) green, bold.
+/// peach, the warning colour; `✓` (done) green, bold. A seed's estimate
+/// (`~35%`, no report yet but agent-time's ETR) dim, like the secondary
+/// text it is: an estimate, never the agent's number.
 pub(crate) fn pct_ink(c: Pct, dimc: Hue) -> (Hue, bool) {
     match c {
         Pct::Fresh(_) | Pct::Frozen(_) => (PCT_HUE, true),
-        Pct::Stale(_) | Pct::Starting => (dimc, false),
+        Pct::Stale(_) | Pct::Starting | Pct::Estimate(_) => (dimc, false),
         Pct::Old(_) => (PLACEHOLDER, false),
         Pct::Unknown => ("peach", false),
         Pct::Done => (cat_hue(Cat::Done), true),

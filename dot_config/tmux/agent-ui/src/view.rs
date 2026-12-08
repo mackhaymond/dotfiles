@@ -763,7 +763,7 @@ impl Agent {
             ("turn_start", self.turn_start),
             ("progress", self.progress.as_ref().map(|r| obj![
                 ("pct", r.pct), ("at", r.at), ("turn_start", r.turn_start), ("until", r.until), ("label", &r.label),
-                ("eta", r.eta), ("kids", self.kids_progress)])),
+                ("eta", r.eta), ("seed", r.seed), ("kids", self.kids_progress)])),
         ]
     }
 }

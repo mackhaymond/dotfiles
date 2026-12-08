@@ -1,29 +1,47 @@
 //! One agent of the Deck: a CARD on its own ground, square, a rule in its
-//! state's colour down its left edge (herdr's board card).
+//! state's colour down its left edge (herdr's board card), drawn at the
+//! height its grid gives it ([`body`], [`draw`]).
 //!
 //! ```text
-//! ▎ w  ✳✳✳ config-tmux                              ↳ 3/6 · 9m
+//! ▎ w  ✳✳✳ config-tmux                           ↳ 2 of 3 working · 9m
 //! ▎ Agent collaboration
-//! ▎ 12 bugs confirmed, dispatching 2 fixers
-//! ▎ ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ~12m  34%
-//! ▎   ↳ ◐ Fix done-flash               ▰▰▰▱▱▱▱▱  ~5m  40%
-//! ▎   ↳ +2 more · 3 idle
+//! ▎ 12 bugs confirmed, dispatching 2 fixers to the render and the nav
+//! ▎ modules
+//! ▎ ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ~12m  34%
+//! ▎   ↳ ◐ Fix done-flash                     ▰▰▰▱▱▱▱▱  ~5m  40%
+//! ▎   ↳ ○ Lint pass                                       idle 3m
+//! ▎
 //! ```
 //!
-//! WORKING ([`draw`]): the meta line (letter, AgentMarks logo, space; its
-//! kids summed up and its age on the right), the title bright, what it is
-//! doing now in its own words (dim, one line), then its PROGRESS: a bar to
-//! its %, an even pace's tick on the picture ([`pace`]), its ETR and %,
-//! both always there (`--` when not known, never a blank).
-//! NEEDS YOU: the meta line says `waiting 4m` (`permission`, `failed`) on
-//! the right in its colour, and under the title an inset box, ASKS YOU and
-//! the question (FAILED and the reason), two lines at most.
-//! Children: one row each for those working or asking (their own mini bar,
-//! ETR, %), at most [`KID_ROWS`]; the rest and the idle ones only counted.
+//! Two blocks: the TOP (the meta line, the title, the words) from the top
+//! edge, the BOTTOM (a working card's progress row, then its children)
+//! under it; the card's ground below. A row of cards pads its tops to one
+//! height ([`draw`]'s `top`), so their bars line up.
+//!
+//! What the room is spent on, by state, as the card grows:
+//!
+//! - WORKING: the meta line (letter, AgentMarks logo, space; its kids summed
+//!   up and its age on the right), the title bright, what it is doing now
+//!   in its own words (dim: its report's label, its activity blurb, its
+//!   transcript's last step), the PROGRESS row (a bar to its %, an even
+//!   pace's tick on the picture, its ETR and %, `--` when not known); then
+//!   its busy children one row each (their own mini bar, ETR, %), the words
+//!   wrapped to three lines, every child (the idle ones too), a second
+//!   source of words (the blurb under a label).
+//! - NEEDS YOU: the meta line says `waiting 4m` (`permission`, `failed`) in
+//!   its colour; under the title an inset box, ASKS YOU and the question
+//!   (FAILED and the reason), wrapped to as many lines as it has room for,
+//!   up to [`ASK_LINES`]; its children under it.
+//! - DONE, IDLE: the meta line says `done 3m` (`idle 2h`); under the title
+//!   the start of its last reply (its opening paragraph), wrapped.
+//!
+//! COMPACT (3 rows): letter, logo and title share the first row; then the
+//! words (the question in its inset) and a working card's progress row.
+//! Shorter still: the first row and one line of words.
 //!
 //! Never anything from a pane: the words are the agent's own report (its
 //! `@agent_progress` label), its activity blurb, its transcript's last step
-//! or the first sentence of its reply.
+//! or the opening of its reply.
 
 use super::model::{Mood, Tile};
 use super::pics::{self, Pic, Placed};
@@ -33,7 +51,7 @@ use crate::model::Cat;
 use crate::progress::Etr;
 use crate::sidebar::layout::{self as sl, bold, fit, seg, width, Hue, Ink, Says, Seg, Target};
 use crate::sidebar::status::tmux_colour;
-use crate::text::wez::clip;
+use crate::text::wez::{clip, dwidth};
 use crate::view::{Agent, Space};
 
 /// A card's ground, and the selected card's (one step lighter each, over
@@ -52,10 +70,18 @@ pub const STAT_W: usize = 1 + 5 + 2 + 4;
 pub const UNKNOWN: &str = "--";
 /// A kid's mini bar.
 pub const KID_BAR: usize = 8;
-/// Most kid rows under a card; past it one `+N more` row.
+/// Busy kids shown before the words get a second line.
 pub const KID_ROWS: usize = 3;
 /// The question's lines at most.
-const ASK_LINES: usize = 2;
+pub const ASK_LINES: usize = 6;
+/// What it is doing: its lines at most.
+const DOING_LINES: usize = 3;
+/// A finished card's reply: its lines at most.
+const REPLY_LINES: usize = 6;
+/// At least this tall: the meta line and the title on rows of their own.
+pub const FULL_H: usize = 4;
+/// The compact form's height.
+pub const COMPACT_H: usize = 3;
 
 /// A letter as typed: `a`, `;a`.
 pub fn letter_text(l: Letter) -> String {
@@ -100,10 +126,9 @@ fn label(a: &Agent) -> Option<String> {
     a.progress.as_ref().map(|r| one_line(&r.label)).filter(|s| !s.is_empty())
 }
 
-/// The opening sentence of `text`'s first prose paragraph (not a list
-/// item, heading, table, quote or code), markdown dropped: up to the first
-/// `.`, `!` or `?` that a space or the end follows.
-pub fn opening(text: &str) -> Option<String> {
+/// The first prose paragraph of `text` (not a list item, heading, table,
+/// quote or code), markdown dropped, as one line.
+pub fn paragraph(text: &str) -> Option<String> {
     let (mut fence, mut skip) = (false, false);
     let mut para: Vec<&str> = Vec::new();
     for l in text.lines().map(str::trim) {
@@ -135,7 +160,14 @@ pub fn opening(text: &str) -> Option<String> {
         }
         para.push(l);
     }
-    let p = crate::text::plain(&para.join(" "));
+    let p = one_line(&crate::text::plain(&para.join(" ")));
+    (!p.is_empty()).then_some(p)
+}
+
+/// The opening sentence of `text`'s first prose paragraph ([`paragraph`]):
+/// up to the first `.`, `!` or `?` that a space or the end follows.
+pub fn opening(text: &str) -> Option<String> {
+    let p = paragraph(text)?;
     let end = p.char_indices().find(|&(i, c)| matches!(c, '.' | '!' | '?') && p[i + c.len_utf8()..].starts_with(' ')).map_or(p.len(), |(i, c)| i + c.len_utf8());
     let s = p[..end].trim().to_string();
     (!s.is_empty()).then_some(s)
@@ -151,17 +183,31 @@ pub fn doing(a: &Agent, text: Option<&AgentText>) -> String {
         .unwrap_or_else(|| one_line(&a.detail))
 }
 
+/// A second source of what it is doing, for a card with room: the first of
+/// its activity blurb, its in-progress todo, its transcript's last step that
+/// says something [`doing`] did not.
+fn also_doing(a: &Agent, text: Option<&AgentText>, first: &str) -> Option<String> {
+    let todo = a.insight.as_ref().and_then(|i| i.todo.as_deref());
+    let last = text.and_then(|x| x.last_step.as_deref());
+    [a.blurb.as_deref(), todo, last].into_iter().flatten().map(one_line).find(|s| !s.is_empty() && !s.eq_ignore_ascii_case(first))
+}
+
 /// A card's words by state: working, what it is doing ([`doing`]); asking,
 /// the question; failed, the reason; done or idle, the opening sentence of
 /// the turn's final message (else its detail). Else what the sidebar's
 /// card says. Empty: nothing at all to say.
 pub fn words(t: &Tile, text: Option<&AgentText>, now: f64) -> String {
+    said(t, text, now, opening)
+}
+
+/// [`words`], a finished card's reply as its whole opening paragraph.
+fn said(t: &Tile, text: Option<&AgentText>, now: f64, reply: fn(&str) -> Option<String>) -> String {
     let a = t.agent;
     let reason = || one_line(&t.need.map(|n| n.reason.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| a.detail.clone()));
     let s = match t.mood {
         Mood::Working => doing(a, text),
         Mood::Asking | Mood::Failed => reason(),
-        Mood::Done | Mood::Idle => text.and_then(|x| x.final_text.as_deref()).and_then(opening).map(|s| one_line(&s)).unwrap_or_else(|| one_line(&crate::text::plain(&a.detail))),
+        Mood::Done | Mood::Idle => text.and_then(|x| x.final_text.as_deref()).and_then(reply).map(|s| one_line(&s)).unwrap_or_else(|| one_line(&crate::text::plain(&a.detail))),
     };
     if !s.is_empty() {
         return s;
@@ -207,6 +253,15 @@ pub fn stat(a: &Agent, now: f64) -> Option<Stat> {
     Some(Stat { done: c.pct().map(|p| u16::from(p.min(100)) * 10), pct, etr, hue })
 }
 
+/// The ETR and % of `s`, `--` for what is not known: `  ~12m  34%`.
+fn stat_segs(s: Option<&Stat>) -> Vec<Seg> {
+    vec![
+        s.and_then(|s| s.etr.clone()).unwrap_or_else(|| seg(format!("{UNKNOWN:>5}"), sl::PLACEHOLDER)),
+        seg("  ", DIM),
+        s.map_or_else(|| seg(format!("{UNKNOWN:>4}"), sl::PLACEHOLDER), |s| s.pct.clone()),
+    ]
+}
+
 /// A non-working state in a word and its colour.
 fn word(t: &Tile) -> (&'static str, Hue) {
     match t.mood {
@@ -231,9 +286,20 @@ fn ground(segs: Vec<Seg>, bg: Ink) -> Vec<Seg> {
     segs.into_iter().map(|s| Seg { bg: Some(s.bg.unwrap_or(bg)), ..s }).collect()
 }
 
-/// The children that get a row: working (paused too) or asking/failed.
+fn busy(k: &Agent) -> bool {
+    matches!(k.cat, Some(Cat::Working | Cat::Paused | Cat::NeedsInput | Cat::Failed))
+}
+
+/// The children that get a row first: working (paused too) or asking/failed.
 pub fn busy_kids(a: &Agent) -> Vec<&Agent> {
-    a.family().into_iter().filter(|k| matches!(k.cat, Some(Cat::Working | Cat::Paused | Cat::NeedsInput | Cat::Failed))).collect()
+    a.family().into_iter().filter(|k| busy(k)).collect()
+}
+
+/// Every child, the busy ones first (each part in family order).
+fn all_kids(a: &Agent) -> Vec<&Agent> {
+    let (mut b, rest): (Vec<&Agent>, Vec<&Agent>) = a.family().into_iter().partition(|k| busy(k));
+    b.extend(rest);
+    b
 }
 
 /// The kids summed up: `↳ 3 of 6 working`, `↳ 1 needs you`, `↳ 6`; `short`:
@@ -258,6 +324,38 @@ pub fn kids_sum(a: &Agent, short: bool) -> Option<String> {
     Some(if parts.is_empty() { format!("↳ {n}") } else { format!("↳ {}", parts.join(", ")) })
 }
 
+/// One row of a card's content: its segments (exactly the content's
+/// width), the kid it stands for, its picture (x in the content, width).
+#[derive(Debug, Clone)]
+pub struct Part<'a> {
+    pub segs: Vec<Seg>,
+    pub kid: Option<&'a Agent>,
+    pub pic: Option<(usize, usize, Pic)>,
+}
+
+/// A card's content at one size: the top block and the bottom block
+/// ([`body`]); together never taller than the card.
+#[derive(Debug, Clone, Default)]
+pub struct Body<'a> {
+    pub top: Vec<Part<'a>>,
+    pub bottom: Vec<Part<'a>>,
+}
+
+impl Body<'_> {
+    pub fn len(&self) -> usize {
+        self.top.len() + self.bottom.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// `left` and `right` fitted to `cw`.
+fn part<'a>(cw: usize, left: Vec<Seg>, right: Vec<Seg>) -> Part<'a> {
+    Part { segs: fit(cw, left, right, None), kid: None, pic: None }
+}
+
 /// A card drawn: its rows (each exactly its width), its pictures (cells
 /// relative to the card), the rows that are a kid's (row, kid).
 #[derive(Debug, Clone, Default)]
@@ -272,18 +370,13 @@ pub fn bg(sel: bool) -> Ink {
     Ink::Pal(if sel { LIFT_BG } else { CARD_BG })
 }
 
-/// One row of a card `w` wide: the rule, a cell, `left` and `right` fitted
-/// to the content's width, a cell; on the card's ground.
-fn row(t: &Tile, w: usize, sel: bool, left: Vec<Seg>, right: Vec<Seg>) -> Vec<Seg> {
+/// One row of a card `w` wide: the rule, a cell, the content, a cell; on
+/// the card's ground.
+fn row(t: &Tile, w: usize, sel: bool, content_segs: Vec<Seg>) -> Vec<Seg> {
     let mut r = vec![seg(pics::RULE_GLYPH, t.mood.hue()), seg(" ", "text")];
-    r.extend(fit(content(w), left, right, None));
+    r.extend(fit(content(w), content_segs, vec![], None));
     r.push(seg(" ", "text"));
     ground(sl::clip_segs(r, w), bg(sel))
-}
-
-/// A row of nothing but the rule and the ground (the grid's padding).
-pub fn blank(t: &Tile, w: usize, sel: bool) -> Vec<Seg> {
-    row(t, w, sel, vec![], vec![])
 }
 
 /// The content's width in a card `w` wide.
@@ -297,118 +390,64 @@ pub fn bar(done: Option<u16>, n: usize, hue: Hue) -> Vec<Seg> {
     vec![seg(pics::FILL_GLYPH.repeat(f), hue), seg(pics::ROOM_GLYPH.repeat(n - f), pics::ROOM)]
 }
 
-/// A kid's row `w` wide (content): `↳`, its glyph, its task; its mini bar,
-/// ETR and % (or its state's word) on the right. Its picture's offset in the
-/// content when it has a bar.
-fn kid_row(k: &Agent, w: usize, now: f64) -> (Vec<Seg>, Option<(usize, Pic)>) {
-    let asking = matches!(k.cat, Some(Cat::NeedsInput | Cat::Failed));
+/// A kid's row `w` wide (content): `↳`, its glyph, its task; on the right
+/// its mini bar, ETR and % (working), its state's word (asking, failed), or
+/// its state and age (idle, done). Its bar's picture with it.
+fn kid_row(k: &Agent, w: usize, now: f64) -> Part<'_> {
     let left = vec![seg("  ↳ ", DIM), seg(format!("{} ", k.glyph), k.color.unwrap_or(DIM)), seg(k.kid_title().to_string(), "sub")];
     let mut right = Vec::new();
     let mut pic = None;
-    if asking {
-        let (wd, hue) = if k.cat == Some(Cat::Failed) { ("failed", "red") } else { ("needs you", "yellow") };
-        right.push(bold(format!("  {wd}"), hue));
-    } else {
-        // Always an ETR and a %: `--` for what is not known.
-        let s = stat(k, now);
-        let (done, hue) = s.as_ref().map_or((None, DIM), |s| (s.done, s.hue));
-        let with_bar = w >= 50;
-        right.push(seg("  ", DIM));
-        if with_bar {
-            right.extend(bar(done, KID_BAR, hue));
-            right.push(seg(" ", DIM));
+    match k.cat {
+        Some(Cat::NeedsInput | Cat::Failed) => {
+            let (wd, hue) = if k.cat == Some(Cat::Failed) { ("failed", "red") } else { ("needs you", "yellow") };
+            right.push(bold(format!("  {wd}"), hue));
         }
-        if w >= 30 {
-            right.push(s.as_ref().and_then(|s| s.etr.clone()).unwrap_or_else(|| seg(format!("{UNKNOWN:>5}"), sl::PLACEHOLDER)));
-            right.push(seg(" ", DIM));
-        }
-        right.push(s.map_or_else(|| seg(format!("{UNKNOWN:>4}"), sl::PLACEHOLDER), |s| s.pct));
-        if with_bar {
-            let x = w - width(&right) + 2;
-            pic = Some((x, Pic::Bar { done, pace: None, hue: Ink::Pal(hue) }));
-        }
-    }
-    (fit(w, left, right, None), pic)
-}
-
-/// The card of `t`, `w` wide; `sel` lifts it. `texts` finds what each agent
-/// said (by window id).
-pub fn draw<'a, 't>(t: &Tile<'a>, texts: impl Fn(&str) -> Option<&'t AgentText>, w: usize, sel: bool, now: f64) -> Drawn<'a> {
-    let a = t.agent;
-    let cw = content(w);
-    let mut d = Drawn::default();
-    let said = words(t, texts(&t.target().window_id).or_else(|| texts(&a.window_id)), now);
-    // The meta line: letter, logo, space; kids and age, or the state.
-    let mut left = vec![match a.letter {
-        Some(l) => bold(format!("{:<2} ", letter_text(l)), space_ink(t.space)),
-        None => seg("·  ", sl::PLACEHOLDER),
-    }];
-    left.extend([logo(a, cw >= WIDE), seg("  ", "text")]);
-    if let Some(sp) = t.space.map(Space::label).filter(|s| !s.is_empty()) {
-        left.push(seg(clip(&sp, 24), DIM));
-    }
-    let ag = crate::text::ago(a.since, now);
-    let right = if t.mood == Mood::Working {
-        let s = [kids_sum(a, cw < 2 * WIDE), Some(ag).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        vec![seg(format!("  {s}"), DIM)]
-    } else {
-        let (wd, hue) = word(t);
-        let s = if ag.is_empty() { wd.to_string() } else { format!("{wd} {ag}") };
-        vec![seg("  ", DIM), bold(s, hue)]
-    };
-    d.rows.push(row(t, w, sel, left, right));
-    // The title.
-    d.rows.push(row(t, w, sel, vec![bold(a.title.clone(), "text")], vec![]));
-    match t.mood {
-        Mood::Asking | Mood::Failed => {
-            // The inset: its label, the question.
-            let (name, hue) = match t.mood {
-                Mood::Failed => ("FAILED", "red"),
-                _ if t.target().prompt_up => ("PERMISSION", "yellow"),
-                _ => ("ASKS YOU", "yellow"),
-            };
-            let inset = Ink::Mix(hue, 12);
-            let box_row = |segs: Vec<Seg>| vec![Seg { bg: Some(inset), ..seg(" ", "text") }].into_iter().chain(ground(fit(cw.saturating_sub(1), segs, vec![], None), inset)).collect::<Vec<_>>();
-            d.rows.push(row(t, w, sel, box_row(vec![bold(name, hue)]), vec![]));
-            let q = if said.is_empty() { (if t.mood == Mood::Failed { "failed" } else { "waiting on you" }).to_string() } else { said };
-            for l in crate::review::view::wrap(&q, cw.saturating_sub(2).max(1), ASK_LINES) {
-                d.rows.push(row(t, w, sel, box_row(vec![seg(l, "text")]), vec![]));
+        Some(Cat::Working | Cat::Paused) => {
+            // Always an ETR and a %: `--` for what is not known.
+            let s = stat(k, now);
+            let (done, hue) = s.as_ref().map_or((None, DIM), |s| (s.done, s.hue));
+            let with_bar = w >= 50;
+            right.push(seg("  ", DIM));
+            if with_bar {
+                right.extend(bar(done, KID_BAR, hue));
+                right.push(seg(" ", DIM));
+            }
+            if w >= 30 {
+                right.push(s.as_ref().and_then(|s| s.etr.clone()).unwrap_or_else(|| seg(format!("{UNKNOWN:>5}"), sl::PLACEHOLDER)));
+                right.push(seg(" ", DIM));
+            }
+            right.push(s.map_or_else(|| seg(format!("{UNKNOWN:>4}"), sl::PLACEHOLDER), |s| s.pct));
+            if with_bar {
+                let x = w - width(&right) + 2;
+                pic = Some((x, KID_BAR, Pic::Bar { done, pace: None, hue: Ink::Pal(hue) }));
             }
         }
         _ => {
-            let s = if said.is_empty() { seg("no activity yet", sl::PLACEHOLDER) } else { seg(said, DIM) };
-            d.rows.push(row(t, w, sel, vec![s], vec![]));
-            // The progress row.
-            let y = d.rows.len() as u16;
-            let st = stat(a, now);
-            let mut right = vec![seg(" ", DIM)];
-            // Always an ETR and a %: `--` for what is not known.
-            right.push(st.as_ref().and_then(|s| s.etr.clone()).unwrap_or_else(|| seg(format!("{UNKNOWN:>5}"), sl::PLACEHOLDER)));
-            right.push(seg("  ", DIM));
-            right.push(st.as_ref().map_or_else(|| seg(format!("{UNKNOWN:>4}"), sl::PLACEHOLDER), |s| s.pct.clone()));
-            let n = cw.saturating_sub(width(&right));
-            let (done, hue) = st.as_ref().map_or((None, DIM), |s| (s.done, s.hue));
-            let left = if cw >= BAR_MIN { bar(done, n, hue) } else { vec![] };
-            if cw >= BAR_MIN && n > 0 {
-                d.pics.push(Placed { x: 2, y, w: n as u16, h: 1, pic: Pic::Bar { done, pace: pace(a, now), hue: Ink::Pal(hue) } });
-            }
-            d.rows.push(row(t, w, sel, left, right));
+            let wd = if k.cat == Some(Cat::Done) { "done" } else { "idle" };
+            let ag = crate::text::ago(k.since, now);
+            right.push(seg(if ag.is_empty() { format!("  {wd}") } else { format!("  {wd} {ag}") }, DIM));
         }
     }
-    // The kids: those at work or asking, the rest counted.
-    let kids = busy_kids(a);
-    for k in kids.iter().take(KID_ROWS) {
-        let y = d.rows.len() as u16;
-        let (r, pic) = kid_row(k, cw, now);
-        if let Some((x, p)) = pic {
-            d.pics.push(Placed { x: 2 + x as u16, y, w: KID_BAR as u16, h: 1, pic: p });
-        }
-        d.kids.push((y, *k));
-        d.rows.push(row(t, w, sel, r, vec![]));
+    Part { segs: fit(w, left, right, None), kid: Some(k), pic }
+}
+
+/// The kid rows for `n` rows of room: every kid when they fit, else the
+/// first `n - 1` and a row counting the rest (`+2 more · 3 idle`); one row:
+/// the first kid alone (the meta line sums them up).
+fn kid_parts<'a>(a: &'a Agent, n: usize, cw: usize, now: f64) -> Vec<Part<'a>> {
+    let kids = all_kids(a);
+    if kids.is_empty() || n == 0 {
+        return Vec::new();
     }
-    let more = kids.len().saturating_sub(KID_ROWS);
-    let idle = a.nested.len().saturating_sub(kids.len());
-    if more > 0 || (idle > 0 && !kids.is_empty()) {
+    if n == 1 {
+        return vec![kid_row(kids[0], cw, now)];
+    }
+    let shown = if kids.len() <= n { kids.len() } else { n - 1 };
+    let mut out: Vec<Part> = kids[..shown].iter().map(|k| kid_row(k, cw, now)).collect();
+    let hidden = &kids[shown..];
+    if !hidden.is_empty() {
+        let more = hidden.iter().filter(|k| busy(k)).count();
+        let idle = hidden.len() - more;
         let mut parts = Vec::new();
         if more > 0 {
             parts.push(format!("+{more} more"));
@@ -416,8 +455,248 @@ pub fn draw<'a, 't>(t: &Tile<'a>, texts: impl Fn(&str) -> Option<&'t AgentText>,
         if idle > 0 {
             parts.push(format!("{idle} idle"));
         }
-        d.rows.push(row(t, w, sel, vec![seg(format!("  ↳ {}", parts.join(" · ")), sl::LABEL)], vec![]));
+        out.push(part(cw, vec![seg(format!("  ↳ {}", parts.join(" · ")), sl::LABEL)], vec![]));
     }
-    d.pics.insert(0, Placed { x: 0, y: 0, w: 1, h: d.rows.len() as u16, pic: Pic::Rule(Ink::Pal(t.mood.hue())) });
+    out
+}
+
+/// The rows a card's busy kids want: one each (up to [`KID_ROWS`]) and one
+/// counting the rest.
+fn busy_rows(a: &Agent) -> usize {
+    let b = busy_kids(a).len().min(KID_ROWS);
+    if b == 0 {
+        0
+    } else {
+        b + usize::from(b < a.nested.len())
+    }
+}
+
+/// The first row's left: the letter, the logo, then the title (`title`) or
+/// the space.
+fn lead(t: &Tile, cw: usize, title: bool) -> Vec<Seg> {
+    let a = t.agent;
+    let mut left = vec![match a.letter {
+        Some(l) => bold(format!("{:<2} ", letter_text(l)), space_ink(t.space)),
+        None => seg("·  ", sl::PLACEHOLDER),
+    }];
+    left.extend([logo(a, cw >= WIDE), seg("  ", "text")]);
+    if title {
+        left.push(bold(a.title.clone(), "text"));
+    } else if let Some(sp) = t.space.map(Space::label).filter(|s| !s.is_empty()) {
+        left.push(seg(clip(&sp, 24), DIM));
+    }
+    left
+}
+
+/// The first row's right: a working card's kids and age, else its state
+/// and age in the state's colour.
+fn tail(t: &Tile, cw: usize, now: f64) -> Vec<Seg> {
+    let a = t.agent;
+    let ag = crate::text::ago(a.since, now);
+    if t.mood == Mood::Working {
+        let s = [kids_sum(a, cw < 2 * WIDE), Some(ag).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        return vec![seg(format!("  {s}"), DIM)];
+    }
+    let (wd, hue) = word(t);
+    let s = if ag.is_empty() { wd.to_string() } else { format!("{wd} {ag}") };
+    let mut v = vec![seg("  ", DIM)];
+    if let Some(k) = kids_sum(a, true).filter(|_| cw >= WIDE) {
+        v.push(seg(format!("{k} · "), DIM));
+    }
+    v.push(bold(s, hue));
+    v
+}
+
+/// A working card's progress row `cw` wide: a bar to its % (from
+/// [`BAR_MIN`]), its ETR and %.
+fn progress<'a>(a: &Agent, cw: usize, now: f64) -> Part<'a> {
+    let st = stat(a, now);
+    let mut right = vec![seg(" ", DIM)];
+    right.extend(stat_segs(st.as_ref()));
+    let n = cw.saturating_sub(width(&right));
+    let (done, hue) = st.as_ref().map_or((None, DIM), |s| (s.done, s.hue));
+    if cw >= BAR_MIN && n > 0 {
+        let mut p = part(cw, bar(done, n, hue), right);
+        p.pic = Some((0, n, Pic::Bar { done, pace: pace(a, now), hue: Ink::Pal(hue) }));
+        p
+    } else {
+        part(cw, vec![], right)
+    }
+}
+
+/// `s` wrapped to `n` lines of `w` (the last cut with `…`), as parts in `ink`.
+fn lines<'a>(s: &str, w: usize, n: usize, ink: Hue, cw: usize) -> Vec<Part<'a>> {
+    crate::review::view::wrap(s, w.max(1), n).into_iter().map(|l| part(cw, vec![seg(l, ink)], vec![])).collect()
+}
+
+/// How many lines `s` takes wrapped to `w`, at most `max`.
+fn wrapped(s: &str, w: usize, max: usize) -> usize {
+    crate::review::view::wrap(s, w.max(1), max).len()
+}
+
+/// The card of `t` `w` wide and `h` tall, as content ([`Body`]): what fits,
+/// spent as the module says. `text`: what it said (its transcript).
+pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, now: f64) -> Body<'a> {
+    let cw = content(w);
+    let mut b = Body::default();
+    if h == 0 || cw == 0 {
+        return b;
+    }
+    let a = t.agent;
+    match t.mood {
+        Mood::Working => {
+            let first = doing(a, text);
+            let doing_seg = |s: String| if s.is_empty() { seg("no activity yet", sl::PLACEHOLDER) } else { seg(s, DIM) };
+            if h < FULL_H {
+                if h < COMPACT_H {
+                    let mut right = vec![seg(" ", DIM)];
+                    right.extend(stat_segs(stat(a, now).as_ref()));
+                    b.top.push(part(cw, lead(t, cw, true), right));
+                } else {
+                    b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
+                }
+                if h >= 2 {
+                    b.top.push(part(cw, vec![doing_seg(first)], vec![]));
+                }
+                if h >= COMPACT_H {
+                    b.bottom.push(progress(a, cw, now));
+                }
+                return b;
+            }
+            // Full: meta, title, progress, and one line of words.
+            let mut room = h - FULL_H;
+            let second = also_doing(a, text, &first);
+            // The busy kids, as many as fit (and a row counting the rest).
+            let mut kn = busy_rows(a).min(room);
+            room -= kn;
+            // The words to three lines.
+            let want = if first.is_empty() { 1 } else { wrapped(&first, cw, DOING_LINES) };
+            let extra = (want - 1).min(room);
+            room -= extra;
+            // Every kid that fits.
+            let all = a.nested.len().max(kn).min(kn + room);
+            room -= all - kn;
+            kn = all;
+            b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
+            b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
+            if first.is_empty() {
+                b.top.push(part(cw, vec![doing_seg(first)], vec![]));
+            } else {
+                b.top.extend(lines(&first, cw, 1 + extra, DIM, cw));
+            }
+            // A second source of words, with a row to spare.
+            if let Some(s) = second.filter(|_| room >= 1) {
+                b.top.extend(lines(&format!("› {s}"), cw, room.min(2), sl::LABEL, cw));
+            }
+            b.bottom.push(progress(a, cw, now));
+            b.bottom.extend(kid_parts(a, kn, cw, now));
+        }
+        Mood::Asking | Mood::Failed => {
+            let (name, hue) = match t.mood {
+                Mood::Failed => ("FAILED", "red"),
+                _ if t.target().prompt_up => ("PERMISSION", "yellow"),
+                _ => ("ASKS YOU", "yellow"),
+            };
+            let inset = Ink::Mix(hue, 12);
+            let boxed = |segs: Vec<Seg>| -> Part<'a> {
+                let mut v = vec![Seg { bg: Some(inset), ..seg(" ", "text") }];
+                v.extend(ground(fit(cw.saturating_sub(1), segs, vec![], None), inset));
+                Part { segs: v, kid: None, pic: None }
+            };
+            let s = words(t, text, now);
+            let q = if s.is_empty() { (if t.mood == Mood::Failed { "failed" } else { "waiting on you" }).to_string() } else { s };
+            if h < FULL_H {
+                b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
+                if h >= 2 {
+                    // The label and the question on one row, its rest under it.
+                    let lw = dwidth(name) + 2;
+                    let ls = crate::review::view::wrap(&q, cw.saturating_sub(2 + lw).max(1), h - 1);
+                    for (i, l) in ls.into_iter().enumerate() {
+                        let head = if i == 0 { bold(format!("{name}  "), hue) } else { seg(" ".repeat(lw), "text") };
+                        b.top.push(boxed(vec![head, seg(l, "text")]));
+                    }
+                }
+                return b;
+            }
+            // Full: meta, title, the inset's label and one line.
+            let mut room = h - FULL_H;
+            let mut kn = busy_rows(a).min(room);
+            room -= kn;
+            let want = wrapped(&q, cw.saturating_sub(2), ASK_LINES);
+            let extra = (want - 1).min(room);
+            room -= extra;
+            let all = a.nested.len().max(kn).min(kn + room);
+            kn = all;
+            b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
+            b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
+            b.top.push(boxed(vec![bold(name, hue)]));
+            for l in crate::review::view::wrap(&q, cw.saturating_sub(2).max(1), 1 + extra) {
+                b.top.push(boxed(vec![seg(l, "text")]));
+            }
+            b.bottom.extend(kid_parts(a, kn, cw, now));
+        }
+        Mood::Done | Mood::Idle => {
+            let s = said(t, text, now, paragraph);
+            let reply = |n: usize| if s.is_empty() { vec![part(cw, vec![seg("nothing said yet", sl::PLACEHOLDER)], vec![])] } else { lines(&s, cw, n, DIM, cw) };
+            if h < FULL_H {
+                b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
+                if h >= 2 {
+                    b.top.extend(reply(h - 1));
+                }
+                return b;
+            }
+            b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
+            b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
+            b.top.extend(reply((h - 2).min(REPLY_LINES)));
+        }
+    }
+    b
+}
+
+/// What `t` needs to show its full form, rows: the meta line, the title,
+/// one line of words, its progress row (working) or the inset's label and
+/// two lines (asking), its busy kids (up to [`KID_ROWS`], and their count).
+pub fn want(t: &Tile) -> usize {
+    let kids = busy_rows(t.agent);
+    match t.mood {
+        Mood::Working => FULL_H + kids,
+        Mood::Asking | Mood::Failed => FULL_H + 1 + kids,
+        Mood::Done | Mood::Idle => FULL_H,
+    }
+}
+
+/// The card of `t`, `w` wide and `h` tall, from its [`body`]: the top block,
+/// the ground to row `top` (its row's tallest top, so the bars line up),
+/// the bottom block, the ground to the bottom. `sel` lifts it.
+pub fn draw<'a>(t: &Tile<'a>, b: Body<'a>, w: usize, h: usize, top: usize, sel: bool) -> Drawn<'a> {
+    let mut d = Drawn::default();
+    let blank = || row(t, w, sel, vec![]);
+    let start = top.max(b.top.len()).min(h.saturating_sub(b.bottom.len()));
+    let put = |d: &mut Drawn<'a>, p: Part<'a>| {
+        let y = d.rows.len() as u16;
+        if let Some((x, pw, pic)) = p.pic {
+            d.pics.push(Placed { x: 2 + x as u16, y, w: pw as u16, h: 1, pic });
+        }
+        if let Some(k) = p.kid {
+            d.kids.push((y, k));
+        }
+        d.rows.push(row(t, w, sel, p.segs));
+    };
+    for p in b.top {
+        put(&mut d, p);
+    }
+    while d.rows.len() < start {
+        d.rows.push(blank());
+    }
+    for p in b.bottom {
+        put(&mut d, p);
+    }
+    d.rows.truncate(h);
+    while d.rows.len() < h {
+        d.rows.push(blank());
+    }
+    d.pics.retain(|p| usize::from(p.y) < h);
+    d.kids.retain(|k| usize::from(k.0) < h);
+    d.pics.insert(0, Placed { x: 0, y: 0, w: 1, h: h as u16, pic: Pic::Rule(Ink::Pal(t.mood.hue())) });
     d
 }

@@ -21,17 +21,22 @@ ETA = "1796400720"
 
 class ProgressResetTests(ao.OriginHarness):
     def seed(self):
+        # (With tmux-mcp's seed mark, @agent_progress_seed: it travels with
+        # the two, unset wherever they are.)
         self.set_opt("@agent_progress", REPORT)
         self.set_opt("@agent_progress_eta", ETA)
+        self.set_opt("@agent_progress_seed", "1")
         self.assert_kept()
 
     def assert_cleared(self):
         self.assertFalse(self.has("@agent_progress"))
         self.assertFalse(self.has("@agent_progress_eta"))
+        self.assertFalse(self.has("@agent_progress_seed"))
 
     def assert_kept(self, msg=None):
         self.assertEqual(self.opt("@agent_progress"), REPORT, msg)
         self.assertEqual(self.opt("@agent_progress_eta"), ETA, msg)
+        self.assertEqual(self.opt("@agent_progress_seed"), "1", msg)
 
     def source_prompt(self, src, pid, text="keep going"):
         payload = {"session_id": "s1", "cwd": str(self.root), "hook_event_name": "UserPromptSubmit",

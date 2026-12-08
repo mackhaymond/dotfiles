@@ -2193,6 +2193,32 @@ order. Top to bottom:
   still keeps 6 cells there and the card its height, else on a row of its
   own under the name, right-aligned (14 columns: always that row). Only a
   card squeezed to its one row drops it (the number stays).
+- **The seed: an ETR and a % from the turn's start** (Mack 2026-12-08:
+  "always show ETR and %"). When a tab's job opens, reopens, or goes on
+  under Mack's prompt (tmux-mcp's progress hooks: Mack's own prompt opening
+  or continuing a job, a tab child's first prompt, a reopened round),
+  tmux-mcp asks agent-time for the job's ETR at the job's last reported %
+  (the main agent's own reports, remembered by the hooks; 0 at a job's
+  opening), as a bare query, and with an answer writes a SEED:
+  `@agent_progress` `<P> <epoch> <turn_start> -` (no label),
+  `@agent_progress_eta`, and `@agent_progress_seed <write time>` (the
+  seed's identity; agent-ui takes any nonzero digits as a seed). The epoch
+  is set back (now − ETR × P ÷ (100 − P), never before the job's start) so
+  the estimate below reads P at once and grows from there. One tmux call,
+  landing only on the session's own agent window (`@agent_session_id` the
+  same, `@agent_state` set) while it has no real report or an older seed;
+  written again ~2 s later, past the indicator's new-ask unset, unless a
+  later prompt asked for another seed or the session ended. Every real
+  report (the tool, `agent-progress`) unsets `@agent_progress_seed` in its
+  own call; whoever unsets `@agent_progress` (the indicator's new-ask unset
+  and `clear_state`) unsets it too, and agent-refresh carries it across a
+  restart. No agent-time answer, no seed.
+  A seed is not a report: the reminder hook never counts it. While seeded,
+  a WORKING row shows the ETR as above and an ESTIMATED % from the clock,
+  elapsed ÷ (elapsed + remaining) since the seed, clamped 1..95, with a
+  leading `~` in the dim ink (`⠋  ~8m ~33%`; compact `~8m ~33`; the rail
+  `~33` alone); past the deadline `~95%` and the ETR `+3m`. An asking card
+  with only a seed shows no %. A seeded child counts 0 in its parent's span.
 - **OPEN** shows idle and seen agents, newest return first, ONE row each:
   key-cap, title, the space tag (its name in the space's colour, or `⌘N`
   when the name would cut the title), then the age.

@@ -706,6 +706,7 @@ clear_state() {
          set-option -uw -t "$win" @agent_ask_seen \; \
          set-option -uw -t "$win" @agent_progress \; \
          set-option -uw -t "$win" @agent_progress_eta \; \
+         set-option -uw -t "$win" @agent_progress_seed \; \
          set-option -uw -t "$win" @agent_held_detail 2>/dev/null || true
     # AGENT-ORIGINATED TURNS: the session is gone, and so is every turn,
     # message and flag that belonged to it (one call).
@@ -3719,10 +3720,12 @@ case "$mode" in
             # number ages to stale by itself and the next report replaces
             # it. Decided inside the command list, on the window as it is
             # then: no extra read. Its ETR deadline (@agent_progress_eta)
-            # goes with it.
+            # goes with it, and so does the seed's mark
+            # (@agent_progress_seed: tmux-mcp writes a new seed for the new
+            # job itself, after this).
             if [ "$p_mack" = 1 ] && [ "$t_src" != system ]; then
                 ss_add if-shell -F -t "$win" '#{&&:#{==:#{@agent_workflow},},#{==:#{@agent_pending},}}' \
-                    "set-option -uw -t $win @agent_progress ; set-option -uw -t $win @agent_progress_eta"
+                    "set-option -uw -t $win @agent_progress ; set-option -uw -t $win @agent_progress_eta ; set-option -uw -t $win @agent_progress_seed"
             fi
         fi
         # ASKER GATE (see heartbeat and Stop), 2026-12-04: a turn Mack did

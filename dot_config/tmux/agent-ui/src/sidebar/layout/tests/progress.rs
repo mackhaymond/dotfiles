@@ -400,6 +400,87 @@ fn the_etr_goes_before_the_glyph() {
     }
 }
 
+/// A SEED `ago` seconds old (tmux-mcp's, a job's opening: 0%, no label)
+/// whose ETR's deadline is `left` seconds from NOW, marked
+/// `@agent_progress_seed`.
+fn seeded(ago: i64, left: i64) -> [(&'static str, String); 3] {
+    [("progress", format!("0 {} 0 -", NOW - ago)), ("progress_eta", (NOW + left).to_string()), ("progress_seed", "1".into())]
+}
+
+fn working_seeded(ago: i64, left: i64, more: &[(&str, &str)]) -> ViewModel {
+    let s = seeded(ago, left);
+    let mut set: Vec<(&str, &str)> = s.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    set.extend_from_slice(more);
+    working(&set)
+}
+
+/// A SEEDED working card (no report of its own yet, agent-time's ETR): the
+/// ETR as any working card's, then `~33%` in the card's dim (an estimate,
+/// never the bold sky of a reported number), its `%` in a reported card's
+/// column at every width; counting with the clock; overdue `+3m ~95%`. An
+/// asking card with only a seed shows neither. The first report: the
+/// agent's own number, bold.
+#[test]
+fn a_seed_shows_an_estimate_beside_its_etr() {
+    let v = working_seeded(240, 480, &[]);
+    let f = layout(&v, 44, 30, &Opts::default());
+    let (t, segs) = card_row(&f);
+    assert!(t.contains("Tmux Agent Sidebar") && t.trim_end().ends_with("⠋  ~8m ~33%"), "{t:?}");
+    assert_eq!(last_seg(&f), seg("~33%", dim(true)));
+    assert!(segs.contains(&seg(" ~8m", dim(true))), "{segs:?}");
+    // The clock runs, nothing is written: halfway `~6m ~50%`; at the deadline
+    // `~1m ~95%`; past it `+3m ~95%`, the ETR in peach.
+    let at = |dt: i64| card_row(&layout(&v, 44, 30, &Opts { now: Some((NOW + dt) as f64), ..Opts::default() })).0;
+    assert!(at(120).trim_end().ends_with("⠋  ~6m ~50%"), "{:?}", at(120));
+    assert!(at(480).trim_end().ends_with("⠋  ~1m ~95%"), "{:?}", at(480));
+    let f = layout(&working_seeded(900, -180, &[]), 44, 30, &Opts::default());
+    assert!(card_row(&f).0.trim_end().ends_with("⠋  +3m ~95%"), "{:?}", card_row(&f).0);
+    assert_eq!((etr_of(&f), last_seg(&f)), (Some(seg(" +3m", "peach")), seg("~95%", dim(true))));
+    // Beside a reported card with the same ETR: the `%` in its column, every
+    // row exactly the width, the estimate (`~33%`, or `~33` alone) at its end.
+    let more = [("detail_kind", "run"), ("detail", "Bash cargo test")];
+    let (seed, rep) = (working_seeded(240, 480, &more), working_etr(33, 10, 480, &more));
+    for w in 16u16..=60 {
+        let (fs, fr) = (layout(&seed, w, 30, &Opts::default()), layout(&rep, w, 30, &Opts::default()));
+        fits(&fs, w);
+        assert_eq!(pct_col(&fs), pct_col(&fr), "{w}: {:?} / {:?}", card_row(&fs).0, card_row(&fr).0);
+        let t = card_row(&fs).0;
+        assert!(t.trim_end().ends_with("~33%") || t.trim_end().ends_with(" ~33"), "{w}: {t:?}");
+        assert!(t.contains("~8m ~33%") || !t.contains("~8m"), "{w}: {t:?}");
+    }
+    // Asking with only a seed: no number to freeze, no ETR.
+    let s = seeded(240, 480);
+    let ask = a("main", 1, "needs-input", "Tmux Agent Sidebar").with("detail_kind", "ask").with("detail", "Which deck?")
+        .with(s[0].0, &s[0].1).with(s[1].0, &s[1].1).with(s[2].0, &s[2].1);
+    let t = texts(&layout(&lettered(view(vec![ask], None)), 44, 30, &Opts::default()));
+    assert!(!t.iter().any(|l| l.contains('%') || l.contains("~8m")), "{t:#?}");
+    // The first report (the mark gone with it): the agent's number, bold.
+    let f = layout(&working_etr(20, 5, 360, &[]), 44, 30, &Opts::default());
+    assert!(card_row(&f).0.trim_end().ends_with("⠋  ~6m  20%"), "{:?}", card_row(&f).0);
+    assert_eq!(last_seg(&f), bold(" 20%", "sky"));
+}
+
+/// The seed renders the report quotes, beside reported ones
+/// (`cargo test print_seed -- --nocapture`).
+#[test]
+fn print_seed_cards() {
+    let x = |a: A<'static>, set: &[(&'static str, String)]| set.iter().fold(a, |a, (k, v)| a.with(k, v));
+    let rows = [
+        x(a("main", 1, "running", "Seeded sidebar"), &seeded(240, 480)),
+        x(a("main", 2, "running", "Reported sidebar"), &with_etr(33, 10, 480)),
+        x(a("main", 3, "running", "Seed overdue"), &seeded(900, -180)),
+        x(a("main", 4, "running", "Seed just in"), &seeded(5, 720)),
+    ];
+    let v = lettered(view(rows.into_iter().collect(), Some("@9")));
+    for w in [44u16, 40, 34, 26, 16] {
+        let f = layout(&v, w, 30, &Opts::default());
+        println!("--- full {w}");
+        for l in texts(&f).iter().filter(|l| !l.trim().is_empty()) {
+            println!("|{l}|");
+        }
+    }
+}
+
 /// The renders the report quotes (`cargo test print_etr -- --nocapture`).
 #[test]
 fn print_etr_cards() {

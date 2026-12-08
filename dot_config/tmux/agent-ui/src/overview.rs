@@ -1,13 +1,17 @@
 //! `agent-ui overview`: one full-screen view of every agent, in place of
 //! the window he is on (⌥W ⇥); his sidebar stays beside it.
 //!
-//! THE DECK (herdr's board and overview as the reference): who is working,
-//! as cards in a grid, each with what it is doing now, its ETR, a bar to
-//! its % and its working children; who needs him, in a lane of their own
-//! with the question, the most urgent on a NEXT MOVE banner; when each will
+//! THE DECK (herdr's board and overview as the reference): who needs him
+//! and who is working, as cards in a grid that fills the panel (1 wide, 2
+//! side by side, 2x2, 3x2 or 2x3 by aspect), needs-you first, each with
+//! the question or what it is doing now (wrapped), its ETR, a bar to its %
+//! and its children; the most urgent on a NEXT MOVE banner; when each will
 //! land, on a strip from now to an hour out; the unseen finishes and the
-//! idle ones as one line of letters each ([`model`], [`card`], [`strip`],
-//! [`render`]). Never any pane's contents.
+//! idle ones as smaller cards in a low band (the start of the last reply,
+//! how long ago), or the whole grid when nobody works. Short of room the
+//! cards go compact first, then the oldest idle ones fold into a `+N` line
+//! of letters ([`model`], [`card`], [`strip`], [`render`]). Never any
+//! pane's contents.
 //!
 //! Shapes (the cards' state rules, the bars, the underlines, the strip's
 //! axis) are pictures when the terminal can show them ([`pics`]: WezTerm's
@@ -16,7 +20,8 @@
 //! keeps the glyphs.
 //!
 //! Opening: a full-screen popup, `display-popup -E -B -w 100% -h 100%`
-//! running this. Inside ([`nav`]): ← → ↑ ↓ ⇥ move, a letter selects its
+//! running this. Inside ([`nav`]): ← → ↑ ↓ move through the grid as drawn
+//! (↑ ↓ cross between bands), ⇥ walks every card, a letter selects its
 //! agent's card (goes straight there when it has none), ⏎ or a click
 //! closes the overview and goes there, esc / ⌥W ⇥ close it.
 //!

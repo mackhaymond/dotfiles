@@ -1582,6 +1582,95 @@ fn compact_card_height_holds_as_the_etr_ticks() {
     }
 }
 
+/// COMPACT and the RAIL: a SEEDED working card (no report yet, agent-time's
+/// ETR) shows its estimate `~33` in the stale number's ink, with its ETR
+/// before it in COMPACT (`~8m ~33`, a stat row at 14, the first row at 20);
+/// the RAIL the estimate alone on its spare row (`▎~33`). Its height holds
+/// as the clock moves the estimate (`~1` → `~95`) and the ETR, and the
+/// first report shows the agent's own number, bold.
+#[test]
+fn a_seed_shows_an_estimate_in_compact_and_the_rail() {
+    let seed = |rows: &mut Vec<String>, age: i64, left: i64| {
+        set_field(&mut rows[1], "progress", &format!("0 {} 0 -", NOW - age));
+        set_field(&mut rows[1], "progress_eta", &(NOW + left).to_string());
+        set_field(&mut rows[1], "progress_seed", "1");
+    };
+    let mut rows = progress_rows();
+    seed(&mut rows, 240, 480);
+    let v = view_of_rows(rows, "@9");
+    let last = |f: &crate::sidebar::Frame, y: usize| f.rows[y].segs.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap();
+    // 14 columns: the stat row under the name.
+    let f = layout(&v, 14, 40, &opts(Mode::Compact));
+    let y = *rows_of(&f, "@2").last().unwrap();
+    let t = &texts(&f)[y];
+    assert!(t.ends_with(" ~8m ~33") && dwidth(t) == 14, "{t:?}");
+    assert_eq!(last(&f, y), seg("~33", PCT_DIM));
+    assert!(f.rows[y].segs.contains(&seg(" ~8m", PCT_DIM)), "{:?}", f.rows[y].segs);
+    // 20 columns: on the first row.
+    let f = layout(&v, 20, 40, &opts(Mode::Compact));
+    let y = rows_of(&f, "@2")[0];
+    assert!(texts(&f)[y].ends_with(" ~8m ~33"), "{:?}", texts(&f)[y]);
+    // The rail: the estimate alone, on its spare row.
+    let f = layout(&v, 4, 40, &opts(Mode::Rail));
+    let ys = rows_of(&f, "@2");
+    assert_eq!((ys.len(), texts(&f)[ys[1]].as_str()), (2, "▎~33"), "{:#?}", texts(&f));
+    assert_eq!(last(&f, ys[1]), seg("~33", PCT_DIM));
+    for h in 1..=40u16 {
+        check_shape(&layout(&v, 14, h, &opts(Mode::Compact)), 14, h, "seed compact");
+        check_shape(&layout(&v, 4, h, &opts(Mode::Rail)), 4, h, "seed rail");
+    }
+    // The card's height holds while the clock runs (a 12-minute seed from
+    // just in to overdue), at every width.
+    for w in 10u16..=30 {
+        let mut seen: Option<(usize, usize)> = None;
+        for (age, left) in [(5, 715), (240, 480), (660, 60), (719, 1), (900, -180)] {
+            let mut rows = progress_rows();
+            seed(&mut rows, age, left);
+            let f = layout(&view_of_rows(rows, "@9"), w, 60, &opts(Mode::Compact));
+            check_shape(&f, w, 60, "seed ticks");
+            let ys = rows_of(&f, "@2");
+            assert!(ys.iter().any(|y| texts(&f)[*y].contains(" ~") && texts(&f)[*y].contains(['m'])), "w={w} {age}: {:#?}", texts(&f));
+            let got = (ys.len(), rows_of(&f, "@3")[0]);
+            assert_eq!(*seen.get_or_insert(got), got, "w={w} {age}s in: {:#?}", texts(&f));
+        }
+    }
+    // The first report replaces it: the agent's number, bold sky.
+    let mut rows = progress_rows();
+    seed(&mut rows, 240, 480);
+    set_field(&mut rows[1], "progress", &format!("20 {} 0 - wiring", NOW - 5));
+    set_field(&mut rows[1], "progress_seed", "");
+    let f = layout(&view_of_rows(rows.clone(), "@9"), 20, 40, &opts(Mode::Compact));
+    let y = rows_of(&f, "@2")[0];
+    assert!(texts(&f)[y].ends_with(" ~8m 20"), "{:?}", texts(&f)[y]);
+    assert_eq!(last(&f, y), bold("20", "sky"));
+    let f = layout(&view_of_rows(rows, "@9"), 4, 40, &opts(Mode::Rail));
+    assert_eq!(texts(&f)[rows_of(&f, "@2")[1]], "▎ 20");
+}
+
+/// The seed in COMPACT and the RAIL beside reported numbers, the frames the
+/// report quotes (`cargo test print_seed -- --nocapture`).
+#[test]
+fn print_seed_compact() {
+    let mut rows = progress_rows();
+    set_field(&mut rows[1], "progress", &format!("0 {} 0 -", NOW - 240));
+    set_field(&mut rows[1], "progress_eta", &(NOW + 480).to_string());
+    set_field(&mut rows[1], "progress_seed", "1");
+    set_field(&mut rows[1], "summary", "Seeded");
+    set_field(&mut rows[2], "progress", &format!("33 {} 0 - x", NOW - 10));
+    set_field(&mut rows[2], "progress_eta", &(NOW + 480).to_string());
+    set_field(&mut rows[2], "summary", "Reported");
+    let v = view_of_rows(rows, "@9");
+    for (mode, w) in [(Mode::Compact, 20u16), (Mode::Compact, 14), (Mode::Rail, 4)] {
+        let f = layout(&v, w, 40, &opts(mode));
+        println!("--- {mode:?} {w}");
+        for (y, l) in texts(&f).iter().enumerate() {
+            if ["@2", "@3"].iter().any(|win| rows_of(&f, win).contains(&y)) {
+                println!("|{l}|");
+            }
+        }
+    }
+}
+
 /// COMPACT: with rows to spare after the cards' own, a working card whose
 /// name its stat card cuts on one line gets its two-line name BEFORE an
 /// idle card's name takes a second line ([`fill`]: live cut names first).
