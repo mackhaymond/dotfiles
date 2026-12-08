@@ -18,6 +18,18 @@
 # a model that runs `env` can see it: it only opens agy's own loopback ports,
 # and the 0600 file is readable by the same user anyway.
 #
+# Folder trust: agy asks "Do you trust the contents of this project?" in
+# every folder that is not, by exact path, in settings.json's
+# trustedWorkspaces (a trusted parent does not count, and there is no off
+# switch), so each new desk tab or subagent folder stopped on that dialog.
+# An interactive run therefore starts with
+#   --settings '{"trustedWorkspaces":["<physical cwd>"]}'
+# which trusts the folder for that run only and saves nothing. Left alone:
+# a run that names --settings itself, a subcommand (agy mcp, agy update…),
+# and a folder whose path has whitespace, a quote or a backslash (the tab
+# restore keeps agy's leading options word by word, so such a value would
+# come back broken; that folder just gets the dialog).
+#
 # The real agy: the first `agy` on PATH that is not this wrapper (by file
 # identity, so a symlink or a copy of it is skipped too), else Homebrew's.
 # AGY_REAL overrides (tests). AGY_WRAPPED=<pid> marks a process that went
@@ -60,6 +72,28 @@ if [ -t 0 ] && [ -t 1 ]; then
     if [ ${#tok} -eq 48 ] && (umask 077 && printf '%s\n' "$tok" >"$dir/agy-inbox-$$.token") 2>/dev/null; then
       export ANTIGRAVITY_SERVER_CSRF_TOKEN=$tok
     fi
+  fi
+
+  auto=1
+  case "${1:-}" in
+  acp|agent|agents|agentapi|changelog|conversations|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update|usage) auto=0 ;;
+  esac
+  for a in "$@"; do
+    case $a in
+    --) break ;;
+    -settings|--settings|-settings=*|--settings=*) auto=0 ;;
+    esac
+  done
+  wd=$(pwd -P 2>/dev/null)
+  case $wd in
+  /*) ;;
+  *) auto=0 ;;
+  esac
+  case $wd in
+  *[[:space:][:cntrl:]\"\\]*) auto=0 ;;
+  esac
+  if [ "$auto" = 1 ]; then
+    exec "$real" --settings "{\"trustedWorkspaces\":[\"$wd\"]}" "$@"
   fi
 fi
 

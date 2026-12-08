@@ -15,10 +15,17 @@ import unittest
 
 WRAPPER = Path(__file__).resolve().parents[3] / "dot_local/bin/executable_agy"
 
-# Prints its pid, argv and the token it was given.
-FAKE_AGY = """#!/bin/bash
-printf '{"pid": %s, "args": "%s", "token": "%s"}\\n' "$$" "$*" "${ANTIGRAVITY_SERVER_CSRF_TOKEN:-}"
-"""
+# Prints its pid, argv (double quotes shown as single ones, to stay JSON) and
+# the token it was given.
+FAKE_AGY = r'''#!/bin/bash
+a=$(printf '%s' "$*" | tr '"' "'")
+printf '{"pid": %s, "args": "%s", "token": "%s"}\n' "$$" "$a" "${ANTIGRAVITY_SERVER_CSRF_TOKEN:-}"
+'''
+
+
+def trust(folder):
+    """The option an interactive run gets in front, as the fake prints it."""
+    return "--settings {'trustedWorkspaces':['%s']}" % os.path.realpath(folder)
 
 
 class AgyWrapperTests(unittest.TestCase):
@@ -40,10 +47,12 @@ class AgyWrapperTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_tty(self, *args):
+    def run_tty(self, *args, cwd=None):
         """Run the wrapper on a pseudo-terminal (stdin and stdout are ttys)."""
         pid, fd = pty.fork()
         if pid == 0:
+            if cwd:
+                os.chdir(cwd)
             os.execve(str(self.mine / "agy"), ["agy", *args], self.env)
         out = b""
         while True:
@@ -63,12 +72,31 @@ class AgyWrapperTests(unittest.TestCase):
     def test_interactive_run_gets_a_token_file_and_keeps_its_pid(self):
         pid, got = self.run_tty("--model", "x y")
         self.assertEqual(got["pid"], pid)  # exec: agy is the wrapper's process
-        self.assertEqual(got["args"], "--model x y")
+        self.assertEqual(got["args"], trust(os.getcwd()) + " --model x y")
         tok = self.dir / f"agy-inbox-{pid}.token"
         self.assertEqual(tok.read_text().strip(), got["token"])
         self.assertRegex(got["token"], r"^[a-f0-9]{48}$")
         self.assertEqual(tok.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.dir.stat().st_mode & 0o077, 0)
+
+    def test_interactive_run_trusts_its_own_folder_for_that_run(self):
+        d = Path(self.tmp.name) / "proj"
+        d.mkdir()
+        self.assertEqual(self.run_tty(cwd=d)[1]["args"], trust(d))
+        self.assertEqual(self.run_tty("-i", "do it", cwd=d)[1]["args"], trust(d) + " -i do it")
+
+    def test_folder_trust_is_left_alone_when_it_cannot_apply(self):
+        d = Path(self.tmp.name) / "proj"
+        d.mkdir()
+        # A subcommand, and a run that brings its own --settings.
+        self.assertEqual(self.run_tty("mcp", "list", cwd=d)[1]["args"], "mcp list")
+        self.assertEqual(self.run_tty("--settings", "x.json", cwd=d)[1]["args"], "--settings x.json")
+        self.assertEqual(self.run_tty("--settings=x.json", cwd=d)[1]["args"], "--settings=x.json")
+        # A path the tab restore could not carry word by word.
+        for name in ("my proj", 'q"uote', "back\\slash"):
+            odd = Path(self.tmp.name) / name
+            odd.mkdir()
+            self.assertEqual(self.run_tty("--model", "m", cwd=odd)[1]["args"], "--model m", name)
 
     def test_each_run_gets_its_own_token(self):
         a = self.run_tty()[1]["token"]
