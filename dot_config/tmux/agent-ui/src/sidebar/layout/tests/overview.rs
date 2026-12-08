@@ -1,10 +1,11 @@
-//! THE OVERVIEW (`crate::overview`, ⌥W ⇥): ONE LIST of agents in the ⌥W
-//! menu's chrome, by state (WORKING, NEEDS YOU, DONE, then IDLE folded to
-//! chips), each a two-row card with what it is doing, its ETR and % done,
-//! its working children as rows under it. Never a pane's contents, never a
-//! shell. Every agent reachable exactly once (a card, a kid row, a chip, a
-//! `+N`, or counted); one dim line per row, never wrapped; the keys (a
-//! paste swallowed); nothing panics.
+//! THE OVERVIEW (`crate::overview`, ⌥W ⇥): THE DECK. WORKING cards in a
+//! grid, NEEDS YOU in a lane of its own, the most urgent on a NEXT MOVE
+//! banner, a landing strip of who lands when, DONE and IDLE one line each;
+//! each card its state rule, letter, logo, title, words, bar, ETR and %,
+//! its working children. Shapes have a picture layer over glyphs that
+//! stand alone. Never a pane's contents, never a shell. Every agent
+//! reachable exactly once (a card, a kid row, a chip, a `+N`, or counted);
+//! the keys (a paste swallowed); nothing panics.
 
 use super::desk::{many, three};
 use super::inbox::{ag, built_of, inbox_rows, report};
@@ -15,7 +16,9 @@ use crate::menu::letters::Letter;
 use crate::overview::feed::Content;
 use crate::overview::model::{self, Col};
 use crate::overview::nav::{self, Nav, Shown};
+use crate::overview::pics::{self, Pic};
 use crate::overview::render::{self as ov, Frame as OFrame, HitKind};
+use crate::overview::strip;
 use crate::review::view::{LEFT, RIGHT};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -151,11 +154,6 @@ fn lay_c(v: &ViewModel, c: &Content, w: u16, h: u16) -> OFrame {
     ov::layout(v, c, w, h, &opts(None))
 }
 
-/// A frame laid out after `off` (the last frame's scroll), `sel` selected.
-fn relay(v: &ViewModel, w: u16, h: u16, sel: Option<&str>, off: usize) -> OFrame {
-    ov::layout(v, &Content::default(), w, h, &ov::Opts { off, ..opts(sel) })
-}
-
 fn paint(f: &OFrame) -> Buffer {
     let mut buf = Buffer::empty(Rect::new(0, 0, f.width, f.height));
     ov::paint(f, &mut buf);
@@ -277,136 +275,161 @@ fn y_of(f: &OFrame, s: &str) -> usize {
     ov::plain(&paint(f)).iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s:?} not drawn:\n{}", text(f)))
 }
 
-/// The sections top to bottom: WORKING (most recently active first), NEEDS
-/// YOU (agent-jump's order), DONE; IDLE last, as chips, never cards. Kids
-/// are never cards.
+/// `rows` with ETRs: @2 in 12 m, @11 in 2 m (it has no report: no ETR
+/// shows), @12 in 90 m (past the axis: `1h+`), kid @16 in 5 m.
+fn timed() -> ViewModel {
+    let mut rows = families();
+    with_eta(&mut rows, "@2", NOW + 720);
+    with_eta(&mut rows, "@12", NOW + 5400);
+    with_eta(&mut rows, "@16", NOW + 300);
+    v_of(rows)
+}
+
+fn lane_of(f: &OFrame, c: Col) -> &ov::Lane {
+    f.lanes.iter().find(|l| l.col == c).unwrap_or_else(|| panic!("no {c:?} lane:\n{}", text(f)))
+}
+
+/// THE DECK at the popup's real size: WORKING two cards a row in the left
+/// two thirds, NEEDS YOU in the right third, each under its header and
+/// underline; the landing strip and the NEXT MOVE banner above; DONE and
+/// IDLE as one line each at the foot. ⇥ walks working row by row, then
+/// needs you.
 #[test]
-fn the_sections_and_their_order() {
-    let f = lay(&v_of(families()), 197, 62);
-    assert_eq!(f.order, ["@12", "@2", "@11", "@24", "@3", "@23", "@25"], "{}", text(&f));
-    let ys: Vec<usize> = ["WORKING", "NEEDS YOU", "DONE", "IDLE"].iter().map(|s| y_of(&f, &format!(" {s} ─"))).collect();
-    assert!(ys.windows(2).all(|p| p[0] < p[1]), "{ys:?}\n{}", text(&f));
-    for (s, n) in [("WORKING", 3), ("NEEDS YOU", 3), ("DONE", 1), ("IDLE", 6)] {
-        let l = &ov::plain(&paint(&f))[y_of(&f, &format!(" {s} ─"))];
-        assert!(l.trim_end().trim_end_matches('│').trim_end().ends_with(&format!(" {n}")), "{s}: {l}");
-    }
+fn the_deck_at_197_by_62() {
+    let v = timed();
+    let f = lay_c(&v, &texts(), 197, 62);
+    let (wk, nd) = (lane_of(&f, Col::Working).clone(), lane_of(&f, Col::Needs).clone());
+    assert_eq!((wk.x, wk.w, wk.cols, nd.cols), (2, 128, 2, 1), "{}", text(&f));
+    assert_eq!((nd.x, nd.x + nd.w), (132, 195));
+    assert_eq!(f.order, ["@12", "@2", "@11", "@24", "@3", "@23"]);
+    let lines = ov::plain(&paint(&f));
+    let hy = usize::from(wk.y);
+    assert!(lines[hy].contains("◐ WORKING  3") && lines[hy].contains("◉ NEEDS YOU  3"), "{}", lines[hy]);
+    assert!(lines[hy + 1].trim_start().starts_with("▔▔▔"), "{}", lines[hy + 1]);
+    // Two working cards side by side, a third under the first.
+    let (a, b, c) = (hit_of(&f, "@12"), hit_of(&f, "@2"), hit_of(&f, "@11"));
+    assert_eq!((a.y, b.y, a.x, b.x, a.w), (b.y, a.y, 2, 2 + 63 + 2, 63));
+    assert!(c.y > a.y && c.x == a.x);
+    // The strip, the banner, the foot.
+    let at = |s: &str| y_of(&f, s);
+    assert!(at("LANDING") < at("NEXT MOVE") && at("NEXT MOVE") < hy, "{}", text(&f));
+    assert!(lines[at("NEXT MOVE")].contains("Broken build failed: “3 tests failed in render.rs”"), "{}", lines[at("NEXT MOVE")]);
+    assert!(lines[at("NEXT MOVE") + 1].contains("school · failed") && lines[at("NEXT MOVE") + 1].contains("+2 more need you"), "{}", lines[at("NEXT MOVE") + 1]);
+    assert!(lines[at("✓ DONE")].contains("✓ DONE  1") && lines[at("✓ DONE")].contains("Finished essay"), "{}", lines[at("✓ DONE")]);
+    assert!(lines[at("○ IDLE")].contains("○ IDLE  6") && at("○ IDLE") == usize::from(f.height) - 2);
+    assert!(lines[usize::from(f.height) - 1].contains("esc close"));
+    assert_eq!(hit_of(&f, "@25").kind, HitKind::Chip, "done: a chip");
     for k in ["@14", "@22", "@5", "@4", "@13", "@21"] {
         assert_eq!(hit_of(&f, k).kind, HitKind::Chip, "{k} idle: a chip");
     }
-    assert!(!f.order.iter().any(|k| k == "@16" || k == "@17"));
-    // An empty section has no rule at all.
-    let t = text(&lay(&v_of(tabs(1, 3)), 140, 40));
-    assert!(t.contains(" WORKING ─") && t.contains(" IDLE ─") && !t.contains("NEEDS YOU") && !t.contains(" DONE ─"), "{t}");
+    check_accounting("deck", &v, &f);
+    check_bounds("deck", &f);
 }
 
-/// A working card: row 1 its letter, logo, title, space, ETR, a ten-cell
-/// bar and its %; row 2 what it is doing (its report's label, else its
-/// last step) and its age. The % lines up down the list.
+/// A working card: the meta line (letter, the 3-cell logo, its space; its
+/// age), the title, what it is doing, the progress row (a bar to its %, its
+/// ETR and % on the right, in the sidebar's inks).
 #[test]
 fn a_working_card() {
-    let mut rows = families();
-    with_eta(&mut rows, "@2", NOW + 720);
-    let v = v_of(rows);
+    let v = timed();
     let f = lay_c(&v, &texts(), 132, 40);
     let r = rows_of(&f, "@2");
     let Letter::Single(c) = letter_of(&v, "@2") else { panic!("@2 a single letter") };
-    assert!(r[0].contains(&format!(" {c}  ")) && r[0].contains("Agent collaboration"), "{r:?}");
-    assert!(r[0].contains(crate::model::Harness::of("", "claude").glyph()), "the harness logo: {r:?}");
-    assert!(r[0].contains("main") && r[0].contains("~12m ▰▰▰▰▰▰▰▰▱▱  80%"), "{r:?}");
-    assert!(r[1].trim_start().starts_with("running tests") && r[1].trim_end().ends_with("5m"), "{r:?}");
-    // No label: the last step.
-    assert!(rows_of(&f, "@11")[1].contains("Running cargo test"), "{:?}", rows_of(&f, "@11"));
-    // The % column: every working card's ends at the same x.
-    let lines = ov::plain(&paint(&f));
-    let end = |k: &str| lines[usize::from(hit_of(&f, k).y)].find('%').map(|i| lines[usize::from(hit_of(&f, k).y)][..i].chars().count());
-    assert_eq!(end("@2"), end("@12"), "{}", text(&f));
-    // The ink: the bar and number in the sidebar's % colour.
+    assert!(r[0].contains(&format!("▎ {c}  ")) && r[0].contains("main") && r[0].trim_end().ends_with("5m"), "{r:?}");
+    assert!(r[1].contains("Agent collaboration") && r[2].contains("running tests"), "{r:?}");
+    assert!(r[3].contains('▰') && r[3].trim_end().ends_with("~12m   80%"), "{r:?}");
+    // No label: the last step. No ETR: `--`, never a blank.
+    assert!(rows_of(&f, "@11")[2].contains("Running cargo test"), "{:?}", rows_of(&f, "@11"));
+    assert!(rows_of(&f, "@11")[3].trim_end().ends_with("--    ?%"), "{:?}", rows_of(&f, "@11"));
+    let kid = f.hits.iter().find(|k| k.key == "@16").unwrap();
+    assert!(ov::plain(&paint(&f))[usize::from(kid.y)].contains("~5m  40%"));
+    let g = lay(&v_of(families()), 132, 40);
+    let kid = g.hits.iter().find(|k| k.key == "@16").unwrap();
+    assert!(ov::plain(&paint(&g))[usize::from(kid.y)].trim_end().ends_with("--  40%"), "a kid without an ETR: {}", ov::plain(&paint(&g))[usize::from(kid.y)]);
     let buf = paint(&f);
     let h = hit_of(&f, "@2");
-    let x = lines[usize::from(h.y)][..lines[usize::from(h.y)].find('▰').unwrap()].chars().count() as u16;
-    assert_eq!(buf[(x, h.y)].fg, Ink::Pal(crate::sidebar::layout::pct_ink(crate::progress::Cell::Fresh(80), "overlay2").0).color());
+    let line = &ov::plain(&buf)[usize::from(h.y + 3)];
+    let x = line[..line.find('▰').unwrap()].chars().count() as u16;
+    assert_eq!(buf[(x, h.y + 3)].fg, Ink::Pal(crate::sidebar::layout::pct_ink(crate::progress::Cell::Fresh(80), "overlay2").0).color());
+    assert_eq!(buf[(h.x, h.y)].symbol(), "▎");
+    assert_eq!(buf[(h.x, h.y)].fg, Ink::Pal("blue").color(), "the rule in working's colour");
     // Over its deadline: `+1m`.
     let mut rows = families();
     with_eta(&mut rows, "@2", NOW - 15);
     let f = lay(&v_of(rows), 132, 40);
-    assert!(rows_of(&f, "@2")[0].contains("+1m"), "{:?}", rows_of(&f, "@2"));
+    assert!(rows_of(&f, "@2")[3].contains("+1m"), "{:?}", rows_of(&f, "@2"));
 }
 
-/// Asking, failed and done cards: row 1 their state in a word where the
-/// stat goes; row 2 the question, the reason, the reply's first sentence.
+/// NEEDS YOU cards: `waiting 2m` (`failed`) on the meta line in its
+/// colour, the title, an inset box of its colour with ASKS YOU (FAILED) and
+/// the question (the reason); no %.
 #[test]
-fn needs_you_failed_and_done_cards() {
+fn needs_you_cards() {
     let v = v_of(families());
     let f = lay_c(&v, &texts(), 132, 40);
     let r = |k: &str| rows_of(&f, k);
-    assert!(r("@3")[0].trim_end().ends_with("needs you") && r("@3")[1].contains("Which deck?"), "{:?}", r("@3"));
-    assert!(r("@24")[0].trim_end().ends_with("failed") && r("@24")[1].contains("3 tests failed in render.rs"), "{:?}", r("@24"));
-    assert!(r("@25")[0].trim_end().ends_with("done") && r("@25")[1].contains("The essay is in.") && !r("@25")[1].contains("second sentence"), "{:?}", r("@25"));
+    assert!(r("@3")[0].trim_end().ends_with("waiting 2m") && r("@3")[2].contains("ASKS YOU") && r("@3")[3].contains("Which deck?"), "{:?}", r("@3"));
+    assert!(r("@24")[0].contains("failed") && r("@24")[2].contains("FAILED") && r("@24")[3].contains("3 tests failed in render.rs"), "{:?}", r("@24"));
+    assert!(!r("@3").concat().contains('%'));
     let buf = paint(&f);
     let h = hit_of(&f, "@3");
-    let line = &ov::plain(&buf)[usize::from(h.y)];
-    let x = line[..line.find("needs you").unwrap()].chars().count() as u16;
-    assert_eq!(buf[(x, h.y)].fg, Ink::Pal("yellow").color());
-    // No % on them, no reply body, no "You:".
-    assert!(!r("@3")[0].contains('%') && !r("@25")[0].contains('%'));
+    assert_eq!(buf[(h.x, h.y)].fg, Ink::Pal("yellow").color());
+    assert_eq!(buf[(h.x + 3, h.y + 2)].bg, Ink::Mix("yellow", 12).color(), "the inset's tint");
+    assert_eq!(buf[(h.x + 3, h.y + 1)].bg, Ink::Pal(crate::overview::card::CARD_BG).color());
     let t = text(&f);
     assert!(!t.contains("You:") && !t.contains("second sentence") && !t.contains("# Notes"), "{t}");
 }
 
-/// Children fold under their root's card: a row for each one that works
-/// or asks (its task, its words, its own ETR and %), the idle ones only
-/// counted on row 2; past three, `+N more`. A kid's row goes to the kid.
+/// Children ride on their card: a row each for those working or asking
+/// (glyph, task, a mini bar, ETR, %), the idle ones counted; past three
+/// `+N more`. A kid's row goes to the kid.
 #[test]
 fn children_fold_under_their_card() {
-    let v = v_of(families());
+    let v = timed();
     let f = lay(&v, 132, 40);
     let h = hit_of(&f, "@12");
     let lines = ov::plain(&paint(&f));
-    let row2 = &lines[usize::from(h.y + 1)];
-    assert!(row2.contains("↳ 1 of 2 working ·"), "{row2}");
+    assert!(lines[usize::from(h.y)].contains("↳ 1/2 · 3m"), "{}", lines[usize::from(h.y)]);
     let kid = f.hits.iter().find(|k| k.key == "@16").expect("@16's row");
-    assert_eq!((kid.kind, kid.y), (HitKind::Kid, h.y + 2));
+    assert_eq!((kid.kind, kid.y), (HitKind::Kid, h.y + 4));
+    assert_eq!(h.h, 4, "the card's hit stops at its kids");
     let kr = &lines[usize::from(kid.y)];
-    assert!(kr.contains("↳ ◐ kid one") && kr.contains("running tests") && kr.contains("40%"), "{kr}");
-    assert!(!text(&f).contains("kid two"), "an idle kid is only counted");
-    assert!(f.hits.iter().all(|k| k.key != "@17"));
+    assert!(kr.contains("↳ ◐ kid one") && kr.contains("▰▰▰") && kr.contains("~5m") && kr.contains("40%"), "{kr}");
+    assert!(lines[usize::from(kid.y) + 1].contains("↳ 1 idle"), "{}", lines[usize::from(kid.y) + 1]);
+    assert!(!text(&f).contains("kid two") && f.hits.iter().all(|k| k.key != "@17"));
     let (shown, now) = on_screen(&f);
     let mut fx = Fx::default();
     assert!(Nav::default().act(click(kid.x + 3, kid.y), &shown, now, &mut fx));
     assert_eq!(fx.went, [Target::Go { win: "@16".into(), session: "tmux".into() }]);
-    // Six working kids: three rows, then `+3 more`; all on one ground.
+    // Six working kids: three rows, then `+3 more`; all on the card's ground.
     let v = v_of(brood(6));
     let f = lay(&v, 132, 40);
     let h = hit_of(&f, "@500");
     let lines = ov::plain(&paint(&f));
-    assert!(lines[usize::from(h.y + 1)].contains("↳ 6 of 6 working"), "{}", text(&f));
     for i in 0..3 {
-        assert!(lines[usize::from(h.y) + 2 + i].contains(&format!("kid task {i}")), "{}", text(&f));
+        assert!(lines[usize::from(h.y) + 4 + i].contains(&format!("kid task {i}")), "{}", text(&f));
     }
-    assert!(lines[usize::from(h.y) + 5].contains("↳ +3 more"), "{}", text(&f));
+    assert!(lines[usize::from(h.y) + 7].contains("↳ +3 more"), "{}", text(&f));
     let buf = paint(&f);
-    let bg = buf[(h.x + 3, h.y)].bg;
-    for dy in 1..6 {
-        assert_eq!(buf[(h.x + 3, h.y + dy)].bg, bg, "row {dy} on the card's ground");
+    for dy in 0..8 {
+        assert_eq!(buf[(h.x + 3, h.y + dy)].bg, Ink::Pal(crate::overview::card::LIFT_BG).color(), "row {dy} on the (selected) card's ground");
     }
     check_accounting("brood", &v, &f);
 }
 
-/// A card standing in for an asking child: it sits in NEEDS YOU, its row 2
-/// is the child's question, ⏎ goes to the child, and the child's row says
-/// so.
+/// A card standing in for an asking child sits in NEEDS YOU with the
+/// child's question; ⏎ goes to the child; the child's row says so.
 #[test]
 fn an_asking_child_raises_its_card() {
     let v = v_of(asking_kid());
     let f = ov::layout(&v, &Content::default(), 132, 40, &opts(Some("@12")));
-    let needs = y_of(&f, " NEEDS YOU ─");
+    assert_eq!(f.slot("@12").map(|s| f.lanes[s.lane].col), Some(Col::Needs), "{}", text(&f));
     let h = hit_of(&f, "@12");
-    assert!(usize::from(h.y) > needs, "{}", text(&f));
     assert_eq!(h.target, Target::Go { win: "@18".into(), session: "tmux".into() }, "the card goes to the child");
-    let lines = ov::plain(&paint(&f));
-    assert!(lines[usize::from(h.y + 1)].contains("Merge it?"), "{}", text(&f));
+    let r = rows_of(&f, "@12");
+    assert!(r[2].contains("ASKS YOU") && r[3].contains("Merge it?"), "{r:?}");
     let kid = f.hits.iter().find(|k| k.key == "@18").expect("@18's row");
-    assert!(lines[usize::from(kid.y)].contains("needs you") && lines[usize::from(kid.y)].contains("Merge it?"), "{}", lines[usize::from(kid.y)]);
+    assert!(ov::plain(&paint(&f))[usize::from(kid.y)].contains("needs you"));
 }
 
 /// [`families`] plus an asking tab child (@18) of @12.
@@ -417,133 +440,414 @@ fn asking_kid() -> Vec<String> {
     rows
 }
 
-/// Nothing at all: says so; only idle agents: their chips and no cards.
+/// The landing strip: each working agent's letter under its dot at its
+/// ETR's place on the log-ish axis; later than an hour at the end (`1h+`);
+/// no ETR in the gutter; the axis picture's dots at the same places.
 #[test]
-fn empty_and_all_idle() {
+fn the_landing_strip() {
+    let v = timed();
+    let f = lay(&v, 197, 62);
+    let lines = ov::plain(&paint(&f));
+    let y = y_of(&f, "LANDING");
+    let (x0, n) = (2 + ov::GUTTER, 193 - ov::GUTTER);
+    assert!(lines[y].contains("now") && lines[y].contains("5m") && lines[y].contains("15m") && lines[y].trim_end().ends_with("1h+"), "{}", lines[y]);
+    let col = |mins: f64| usize::from(x0 + strip::cell(strip::per_mille(mins), n));
+    let letter = |w: &str| match letter_of(&v, w) {
+        Letter::Single(c) => c,
+        l => panic!("{l:?}"),
+    };
+    let axis: Vec<char> = lines[y + 1].chars().collect();
+    let lets: Vec<char> = lines[y + 2].chars().collect();
+    assert_eq!((axis[col(12.0)], lets[col(12.0)]), ('●', letter("@2")), "{}\n{}", lines[y + 1], lines[y + 2]);
+    assert_eq!((axis[col(60.0)], lets[col(60.0)]), ('●', letter("@12")), "past an hour: the end");
+    assert_eq!(axis[usize::from(x0)], '┴', "now's tick");
+    assert!(lines[y + 2].starts_with(&format!("  ? {}", letter("@11"))), "{}", lines[y + 2]);
+    let Some(pics::Placed { x, y: py, w, pic: Pic::Axis { marks, .. }, .. }) = f.pics.iter().find(|p| matches!(p.pic, Pic::Axis { .. })) else { panic!("no axis picture") };
+    assert_eq!((*x, usize::from(*py), *w), (x0, y + 1, n));
+    let pms: Vec<u16> = marks.iter().map(|m| m.0).collect();
+    assert_eq!(pms[0], 1000, "@12 at the end");
+    assert!(pms[1].abs_diff(strip::per_mille(12.0)) <= 1000 / (4 * n) + 1, "@2 to a quarter cell: {pms:?}");
+    assert_eq!(f.landing.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["@12", "@2"]);
+    // Past its deadline: at now, in the warning colour.
+    let mut rows = families();
+    with_eta(&mut rows, "@2", NOW - 15);
+    let f = lay(&v_of(rows), 197, 62);
+    let y = y_of(&f, "LANDING");
+    let buf = paint(&f);
+    assert_eq!(buf[(x0, y as u16 + 1)].symbol(), "●", "{}", text(&f));
+    assert_eq!(buf[(x0, y as u16 + 1)].fg, Ink::Pal("peach").color());
+    // Nobody working: no strip.
+    assert!(!text(&lay(&v_of(calm(3)), 197, 62)).contains("LANDING"));
+}
+
+/// One noisy report moves a landing a cell, not across the strip: the
+/// frame starts from the last frame's landings.
+#[test]
+fn a_landing_is_smoothed_across_frames() {
+    let v = timed();
+    let o = ov::Opts { now: Some(NOW as f64), ..opts(None) };
+    let a = ov::layout(&v, &Content::default(), 197, 62, &o);
+    let was = a.landing.iter().find(|l| l.key == "@2").unwrap().clone();
+    // The same @2, drawn a moment ago at the far left: one cell from there.
+    let prev = vec![strip::Landing { key: "@2".into(), pm: 0, at: NOW as f64 - 5.0 }];
+    let b = ov::layout(&v, &Content::default(), 197, 62, &ov::Opts { landing: prev, ..o.clone() });
+    let now = b.landing.iter().find(|l| l.key == "@2").unwrap();
+    let n = 193 - ov::GUTTER;
+    assert_eq!(strip::cell(now.pm, n), 1, "one cell toward {}", was.pm);
+    assert!(b.settling, "still walking: the next frame is due a step from now");
+    // Where it was a moment ago (within a cell): exactly where its ETR says.
+    let c = ov::layout(&v, &Content::default(), 197, 62, &ov::Opts { landing: a.landing.clone(), ..o.clone() });
+    assert_eq!(c.landing, a.landing);
+    assert!(!a.settling && !c.settling);
+    // An ETR gone for a frame keeps its landing, so its return walks.
+    let mut rows = families();
+    with_eta(&mut rows, "@12", NOW + 5400);
+    let d = ov::layout(&v_of(rows), &Content::default(), 197, 62, &ov::Opts { landing: a.landing.clone(), ..o });
+    assert_eq!(d.landing.iter().find(|l| l.key == "@2"), a.landing.iter().find(|l| l.key == "@2"), "@2 has no ETR here: kept");
+}
+
+/// The picture layer: a rule down each drawn card's left cell (its whole
+/// height), a bar over each progress row's glyphs, the headers'
+/// underlines, the axis; [`ov::paint`] keeps the glyphs (the fallback),
+/// [`ov::paint_pics`] blanks every cell under a picture to its ground.
+#[test]
+fn the_pictures_sit_on_their_glyphs() {
+    let v = timed();
+    let f = lay(&v, 197, 62);
+    let glyphs = paint(&f);
+    let mut with = Buffer::empty(Rect::new(0, 0, f.width, f.height));
+    ov::paint_pics(&f, &mut with);
+    for h in f.hits.iter().filter(|h| h.kind == HitKind::Card) {
+        let r = f.pics.iter().find(|p| p.pic == Pic::Rule(Ink::Pal(if f.slot(&h.key).map(|s| f.lanes[s.lane].col) == Some(Col::Working) { "blue" } else { "red" })) && p.x == h.x && p.y == h.y);
+        let r = r.or_else(|| f.pics.iter().find(|p| matches!(p.pic, Pic::Rule(_)) && p.x == h.x && p.y == h.y)).unwrap_or_else(|| panic!("{}: no rule", h.key));
+        assert!((r.w, r.h >= h.h) == (1, true), "{}: {r:?}", h.key);
+    }
+    let bars: Vec<&pics::Placed> = f.pics.iter().filter(|p| matches!(p.pic, Pic::Bar { .. })).collect();
+    assert!(bars.len() >= 3, "{bars:?}");
+    for p in f.pics.iter().filter(|p| !matches!(p.pic, Pic::Axis { .. })) {
+        for y in p.y..p.y + p.h {
+            for x in p.x..p.x + p.w {
+                let g = glyphs[(x, y)].symbol();
+                assert!([pics::RULE_GLYPH, pics::FILL_GLYPH, pics::ROOM_GLYPH, pics::UNDER_GLYPH].contains(&g), "({x},{y}) under {p:?}: {g:?}");
+                assert_eq!((with[(x, y)].symbol(), with[(x, y)].bg), (" ", glyphs[(x, y)].bg), "blanked to its ground");
+            }
+        }
+    }
+    // @2's bar: done 80%, its pace somewhere before the end, over its glyphs.
+    let h = hit_of(&f, "@2");
+    let b = bars.iter().find(|p| p.y == h.y + 3 && p.x == h.x + 2).expect("@2's bar");
+    let Pic::Bar { done, pace, .. } = &b.pic else { unreachable!() };
+    assert_eq!(*done, Some(800));
+    assert!(pace.is_some_and(|p| p > 0 && p < 1000), "{pace:?}");
+    assert_eq!(usize::from(b.w), 63 - 3 - crate::overview::card::STAT_W);
+    // Every placement inside the screen.
+    for (w, h) in SIZES {
+        let f = lay(&v, w, h);
+        for p in &f.pics {
+            assert!(p.x + p.w <= w && p.y + p.h <= h && p.w > 0 && p.h > 0, "{w}x{h}: {p:?}");
+        }
+    }
+}
+
+/// Nothing: says so. Only idle: their line and no lanes. Only working: one
+/// lane, the whole width, three cards a row. Only needing him: the same for
+/// NEEDS YOU, and no strip.
+#[test]
+fn empty_and_one_lane() {
     let f = lay(&v_of(vec![row("main", 0, "@1", &[("home", "1"), ("space_index", "1")])]), 120, 30);
     assert!(text(&f).contains("no agents running"), "{}", text(&f));
-    assert!(f.sel.is_none() && f.order.is_empty() && f.hits.is_empty());
+    assert!(f.sel.is_none() && f.order.is_empty() && f.hits.is_empty() && f.lanes.is_empty());
     let (shown, now) = on_screen(&f);
     let mut fx = Fx::default();
     let mut nav = nav_on(&f);
-    for k in [Key::Enter, Key::Down, Key::Tab] {
+    for k in [Key::Enter, Key::Down, Key::Tab, Key::Char(RIGHT)] {
         assert!(!nav.act(k, &shown, now, &mut fx));
     }
     assert!(fx.went.is_empty());
     let v = v_of(calm(4));
     let f = lay(&v, 120, 30);
-    assert!(f.order.is_empty() && f.sel.is_none(), "{:?}", f.order);
     let t = text(&f);
-    assert!(t.contains("○ 4 idle") && t.contains(" IDLE ─") && !t.contains("WORKING"), "{t}");
-    assert!(f.hits.iter().all(|h| h.kind == HitKind::Chip) && f.hits.len() == 4);
+    assert!(t.contains("nobody is working or waiting on you") && t.contains("○ IDLE  4") && !t.contains("WORKING"), "{t}");
+    assert!(f.hits.iter().all(|h| h.kind == HitKind::Chip) && f.hits.len() == 4 && f.sel.is_none());
     check_accounting("calm", &v, &f);
+    let v = v_of(tabs(4, 1));
+    let f = lay(&v, 197, 62);
+    assert_eq!(f.lanes.len(), 1);
+    assert_eq!((lane_of(&f, Col::Working).w, lane_of(&f, Col::Working).cols), (193, 3));
+    assert!(!text(&f).contains("NEXT MOVE"));
+    let asks: Vec<String> = families().into_iter().map(|r| r.replace("running", "idle")).collect();
+    let f = lay(&v_of(asks), 197, 62);
+    assert_eq!(f.lanes.iter().map(|l| (l.col, l.w)).collect::<Vec<_>>(), [(Col::Needs, 193)]);
+    assert!(!text(&f).contains("LANDING") && text(&f).contains("NEXT MOVE"));
 }
 
-/// IDLE folds to at most two lines of chips, the rest `+N` (each still a
-/// letter away); every idle agent accounted for.
+/// Narrow: one card column, the lanes stacked (NEEDS YOU on top); ↓ off
+/// its last card goes on into WORKING. Short: no strip, then no banner.
 #[test]
-fn idle_folds_to_two_lines() {
-    let v = v_of(calm(30));
-    for w in [60u16, 100, 132, 197] {
-        let f = lay(&v, w, 30);
-        let lines = ov::plain(&paint(&f));
-        let at = y_of(&f, " IDLE ─");
-        let chip_rows: Vec<u16> = {
-            let mut ys: Vec<u16> = f.hits.iter().filter(|h| h.kind == HitKind::Chip).map(|h| h.y).collect();
-            ys.dedup();
-            ys
-        };
-        assert!(!chip_rows.is_empty() && chip_rows.len() <= ov::IDLE_LINES, "{w}: {chip_rows:?}");
-        assert!(chip_rows.iter().all(|&y| usize::from(y) > at));
-        let last = &lines[usize::from(*chip_rows.last().unwrap())];
-        assert!(last.contains("  +"), "{w}: {last}");
-        check_accounting("calm30", &v, &f);
-        check_bounds("calm30", &f);
-    }
-    // A letter on an idle agent goes straight there.
-    let f = lay(&v, 132, 30);
-    let (shown, now) = on_screen(&f);
-    let Letter::Single(c) = letter_of(&v, "@105") else { panic!("@105 a single letter") };
-    let mut fx = Fx::default();
-    assert!(Nav::default().act(Key::Char(c), &shown, now, &mut fx));
-    assert_eq!(fx.went, [Target::Go { win: "@105".into(), session: "main".into() }]);
-}
-
-/// Narrow: the bar goes under a card 80 wide (the screen 84: the frame
-/// and the card's edges take 4), the space under 60, the ETR under 36;
-/// the % stays; still two rows a card; the frame goes under 30 columns or
-/// 8 rows.
-#[test]
-fn narrow_widths_degrade() {
-    let mut rows = families();
-    with_eta(&mut rows, "@2", NOW + 720);
-    let v = v_of(rows);
-    for (w, bar, space, etr) in [(132u16, true, true, true), (84, true, true, true), (83, false, true, true), (64, false, true, true), (63, false, false, true), (40, false, false, true), (39, false, false, false), (30, false, false, false)] {
+fn narrow_stacks_the_lanes() {
+    let v = timed();
+    for w in [60u16, 80, 100, 109] {
         let f = lay(&v, w, 40);
+        let (nd, wk) = (lane_of(&f, Col::Needs).clone(), lane_of(&f, Col::Working).clone());
+        assert!(nd.y < wk.y && nd.x == wk.x && nd.cols == 1 && wk.cols == 1, "{w}: {:?}", f.lanes);
+        assert!(nd.h <= (nd.h + wk.h) / 2 + 1);
         check_bounds("narrow", &f);
         check_accounting("narrow", &v, &f);
-        let r = rows_of(&f, "@2");
-        assert!(r[0].contains("80%"), "{w}: {r:?}");
-        assert_eq!(r[0].contains('▰'), bar, "{w} bar: {r:?}");
-        assert_eq!(r[0].contains(" main "), space, "{w} space: {r:?}");
-        assert_eq!(r[0].contains("~12m"), etr, "{w} etr: {r:?}");
-        assert!(r[1].contains("running"), "{w} row 2: {r:?}");
-        assert_eq!(hit_of(&f, "@2").h, 2);
-        let t = text(&f);
-        assert!(t.starts_with("╭─ overview"), "{w}: framed: {t}");
+        assert!(rows_of(&f, "@24")[0].contains("failed"));
     }
-    let f = lay(&v, 29, 40);
-    assert!(!text(&f).contains('╭') && text(&f).starts_with(" overview"), "{}", text(&f));
-    let f = lay(&v, 80, 7);
-    assert!(!text(&f).contains('╭'), "{}", text(&f));
-    check_bounds("short", &f);
+    let f = lay(&v, 80, 40);
+    let (shown, now) = on_screen(&f);
+    let mut nav = nav_on(&f);
+    assert_eq!(nav.sel.as_deref(), Some("@24"));
+    let mut fx = Fx::default();
+    for want in ["@3", "@23", "@12"] {
+        nav.act(Key::Down, &shown, now, &mut fx);
+        assert_eq!(nav.sel.as_deref(), Some(want));
+    }
+    nav.act(Key::Up, &shown, now, &mut fx);
+    assert_eq!(nav.sel.as_deref(), Some("@23"));
+    // Too short for both stacked: NEEDS YOU alone (WORKING a letter away),
+    // its card whole, no `↑` on top of `↓`.
+    for h in [15u16, 16, 18, 20] {
+        let f = ov::layout(&v, &Content::default(), 80, h, &opts(Some("@3")));
+        if h < 18 {
+            assert_eq!(f.lanes.iter().map(|l| l.col).collect::<Vec<_>>(), [Col::Needs], "{h}:\n{}", text(&f));
+        }
+        assert!(hit_of(&f, "@3").h >= 4, "{h}:\n{}", text(&f));
+        check_accounting("short", &v, &f);
+    }
+    // At 110 two columns fit: side by side again.
+    let f = lay(&v, 114, 40);
+    assert_eq!(lane_of(&f, Col::Needs).y, lane_of(&f, Col::Working).y);
+    let t = |h: u16| text(&lay(&v, 120, h));
+    assert!(t(22).contains("LANDING") && !t(21).contains("LANDING") && t(21).contains("NEXT MOVE"));
+    assert!(t(14).contains("NEXT MOVE") && !t(13).contains("NEXT MOVE"));
+    assert!(t(13).contains("WORKING"));
 }
 
-/// A long line is cut with `…`, never wrapped.
+/// ← → ↑ ↓ walk the grid, crossing into the lane beside it at an edge;
+/// ⇥ ⇧⇥ walk every card and wrap.
 #[test]
-fn a_long_line_is_cut_never_wrapped() {
+fn the_arrows_and_tab() {
+    let f = lay(&v_of(families()), 197, 62);
+    let (shown, now) = on_screen(&f);
+    let mut fx = Fx::default();
+    let mut nav = nav_on(&f);
+    assert_eq!(nav.sel.as_deref(), Some("@24"));
+    let mut go = |k: Key, want: &str| {
+        assert!(!nav.act(k, &shown, now, &mut fx));
+        assert_eq!(nav.sel.as_deref(), Some(want), "{k:?}");
+    };
+    go(Key::Char(RIGHT), "@24");
+    go(Key::Char(LEFT), "@2");
+    go(Key::Char(LEFT), "@12");
+    go(Key::Char(LEFT), "@12");
+    go(Key::Down, "@11");
+    go(Key::Down, "@11");
+    go(Key::Char(RIGHT), "@3");
+    go(Key::Up, "@24");
+    go(Key::Down, "@3");
+    go(Key::Down, "@23");
+    go(Key::Down, "@23");
+    go(Key::Up, "@3");
+    go(Key::Char(LEFT), "@11");
+    go(Key::Up, "@12");
+    go(Key::Char(RIGHT), "@2");
+    go(Key::Down, "@11");
+    go(Key::Tab, "@24");
+    go(Key::BackTab, "@11");
+    go(Key::Tab, "@24");
+    go(Key::Tab, "@3");
+    go(Key::Tab, "@23");
+    go(Key::Tab, "@12");
+    assert!(fx.went.is_empty(), "moving goes nowhere");
+}
+
+/// ← → into the other lane land on the card drawn beside, not the same
+/// row number (the lanes scroll apart).
+#[test]
+fn across_lanes_by_what_is_on_screen() {
+    let mut rows = tabs(12, 0);
+    for (i, id) in ["@900", "@901", "@902"].iter().enumerate() {
+        rows.push(ag("main", 60 + i as u32, id, "needs-input", &format!("asks {i}"), 30, &[("detail_kind", "ask"), ("detail", "Which?"), ("space_index", "1")]));
+    }
+    let v = v_of(rows);
+    let (w, h) = (197u16, 40u16);
+    // Scroll WORKING to its last row.
+    let mut f = ov::layout(&v, &Content::default(), w, h, &opts(Some("@311")));
+    f = ov::layout(&v, &Content::default(), w, h, &ov::Opts { offs: f.offs, ..opts(Some("@311")) });
+    assert!(f.offs[0] > 0, "{}", text(&f));
+    let (shown, now) = on_screen(&f);
+    let mut nav = nav_on(&f);
+    nav.act(Key::Char(RIGHT), &shown, now, &mut Fx::default());
+    let to = nav.sel.clone().unwrap();
+    let (a, b) = (hit_of(&f, "@311"), hit_of(&f, &to));
+    assert!(f.slot(&to).map(|s| f.lanes[s.lane].col) == Some(Col::Needs), "{to}");
+    assert!(f.grid.iter().filter(|o| f.lanes[o.lane].col == Col::Needs).all(|o| hit(&f, &o.key).is_none_or(|h| h.y.abs_diff(a.y) >= b.y.abs_diff(a.y))), "{to} is the nearest drawn");
+}
+
+/// More cards than fit: each lane scrolls by whole rows to keep the
+/// selection in view, says what is out of view, and moves only as far as
+/// the selection needs; the other lane keeps its own.
+#[test]
+fn a_lane_scrolls_with_the_selection() {
+    let v = v_of(tabs(30, 2));
+    let (w, h) = (100, 24);
+    let mut f = lay(&v, w, h);
+    assert_eq!(f.order.len(), 30);
+    assert!(text(&f).contains("↓") && text(&f).contains("more"), "{}", text(&f));
+    assert_eq!(f.offs, [0, 0]);
+    let mut fx = Fx::default();
+    for i in 1..30 {
+        let (shown, now) = on_screen(&f);
+        let mut nav = nav_on(&f);
+        let k = if i % 2 == 0 { Key::Down } else { Key::Tab };
+        assert!(!nav.act(k, &shown, now, &mut fx));
+        f = ov::layout(&v, &Content::default(), w, h, &ov::Opts { offs: f.offs, ..opts(nav.sel.as_deref()) });
+        let sel = f.sel.clone().unwrap();
+        assert_eq!(sel, f.order[i], "{i}");
+        let hh = hit(&f, &sel).unwrap_or_else(|| panic!("{i}: {sel} off screen:\n{}", text(&f)));
+        assert!(hh.h >= 4, "{i}: whole: {hh:?}");
+        check_bounds("scroll", &f);
+        check_accounting("scroll", &v, &f);
+    }
+    assert!(f.offs[0] > 0 && text(&f).contains("↑"), "{}", text(&f));
+    // ↑ moves the selection up the window, not the window.
+    let (shown, now) = on_screen(&f);
+    let mut nav = nav_on(&f);
+    let was = hit_of(&f, f.sel.as_deref().unwrap()).y;
+    nav.act(Key::Up, &shown, now, &mut Fx::default());
+    let g = ov::layout(&v, &Content::default(), w, h, &ov::Opts { offs: f.offs, ..opts(nav.sel.as_deref()) });
+    assert_eq!(g.offs, f.offs);
+    assert!(hit_of(&g, nav.sel.as_deref().unwrap()).y < was);
+    let (shown, now) = on_screen(&g);
+    let mut fx = Fx::default();
+    assert!(nav_on(&g).act(Key::Enter, &shown, now, &mut fx));
+    assert_eq!(fx.went, [Target::Go { win: g.sel.clone().unwrap(), session: "main".into() }]);
+}
+
+/// The window arithmetic itself.
+#[test]
+fn the_window() {
+    assert_eq!(ov::window(&[1, 2, 2], 5, 0, None), (0, 3));
+    let hs = [2; 10];
+    assert_eq!(ov::window(&hs, 9, 0, Some((0, 0))), (0, 4));
+    let (off, end) = ov::window(&hs, 9, 0, Some((5, 5)));
+    assert!(off <= 5 && end > 5, "{off} {end}");
+    assert_eq!(ov::window(&hs, 9, off, Some((off, off))).0, off);
+    let (off, end) = ov::window(&hs, 9, 9, Some((9, 9)));
+    assert_eq!(end, 10);
+    assert!(off >= 6, "{off}");
+    assert_eq!(ov::window(&[20], 5, 0, Some((0, 0))), (0, 1));
+}
+
+/// The default: the first needs-you card, else his own tab's, else the
+/// first working card; a selection holds while its card is there.
+#[test]
+fn the_default_selection() {
+    let pick = |rows: Vec<String>, here: Option<&str>| {
+        let f = ov::layout(&v_of(rows), &Content::default(), 132, 40, &ov::Opts { here: here.map(str::to_string), ..ov::Opts::default() });
+        nav_on(&f).sel
+    };
+    assert_eq!(pick(families(), Some("@2")).as_deref(), Some("@24"));
+    let calm_fam: Vec<String> = families().into_iter().map(|r| r.replace("needs-input", "idle").replace("failed", "idle")).collect();
+    assert_eq!(pick(calm_fam.clone(), Some("@2")).as_deref(), Some("@2"), "his own tab");
+    assert_eq!(pick(calm_fam.clone(), Some("@14")).as_deref(), Some("@12"), "his own idle tab is a chip: the first working");
+    assert_eq!(pick(calm_fam, Some("@nowhere")).as_deref(), Some("@12"));
     let v = v_of(families());
-    let mut c = texts();
-    let long = "This opening sentence is far too long for any card on the list to show in full, so it goes on and on and on past the edge of even the widest panel, without wrapping onto another row of it.";
-    c.texts.insert("@25".into(), AgentText { final_text: Some(long.into()), last_step: None });
-    for (w, h) in SIZES {
-        let f = lay_c(&v, &c, w, h);
-        let r = rows_of(&f, "@25");
-        assert!(r[1].contains('…') && !r[1].contains("another row"), "{w}x{h}: {r:?}");
-        assert_eq!(hit_of(&f, "@25").h, 2);
-    }
+    let f = ov::layout(&v, &Content::default(), 132, 40, &opts(Some("@3")));
+    assert_eq!(f.sel.as_deref(), Some("@3"));
+    let f = ov::layout(&v, &Content::default(), 132, 40, &opts(Some("@25")));
+    assert_eq!(f.sel.as_deref(), Some("@24"), "a done chip is no card: the default");
 }
 
-/// The selected card is lifted with an edge in its state's colour; the
-/// others alternate the zebra's two shades.
 #[test]
-fn the_selection_and_the_zebra() {
+fn letters_select_and_go() {
     let v = v_of(families());
     let f = lay(&v, 132, 40);
-    assert_eq!(f.sel.as_deref(), Some("@24"));
-    let buf = paint(&f);
-    let s = hit_of(&f, "@24");
-    assert_eq!(buf[(s.x, s.y)].symbol(), "▎");
-    assert_eq!(buf[(s.x, s.y)].fg, Ink::Pal("red").color());
-    assert_eq!(buf[(s.x + 3, s.y + 1)].bg, Ink::Pal(crate::overview::card::LIFT_BG).color());
-    let (a, b) = (hit_of(&f, "@12"), hit_of(&f, "@2"));
-    assert_ne!(buf[(a.x + 3, a.y)].bg, buf[(b.x + 3, b.y)].bg, "neighbours apart");
-    assert_ne!(buf[(a.x, a.y)].symbol(), "▎");
-}
-
-#[test]
-fn every_agent_is_reachable_once_at_every_size() {
-    for (name, v) in fixtures() {
-        for (w, h) in SIZES.into_iter().chain([(101, 31), (250, 70), (300, 30), (99, 40), (120, 19), (60, 30), (40, 12), (29, 10)]) {
-            let f = lay_c(&v, &texts(), w, h);
-            check_bounds(&name, &f);
-            check_accounting(&name, &v, &f);
-        }
+    let (shown, now) = on_screen(&f);
+    let Letter::Single(c) = letter_of(&v, "@12") else { panic!("@12 has a single letter") };
+    let mut nav = Nav::default();
+    let mut fx = Fx::default();
+    assert!(!nav.act(Key::Char(c), &shown, now, &mut fx));
+    assert_eq!(nav.sel.as_deref(), Some("@12"));
+    assert!(nav.act(Key::Enter, &shown, now, &mut fx), "⏎ closes");
+    assert_eq!(fx.went, [Target::Go { win: "@12".into(), session: "tmux".into() }]);
+    // A done or idle agent's letter: straight there.
+    let Letter::Single(d) = letter_of(&v, "@25") else { panic!("@25 has a single letter") };
+    let mut fx = Fx::default();
+    assert!(Nav::default().act(Key::Char(d), &shown, now, &mut fx));
+    assert_eq!(fx.went, [Target::Go { win: "@25".into(), session: "school".into() }]);
+    // ⌥W + letter: straight there.
+    let mut fx = Fx::default();
+    let mut nav = Nav::default();
+    assert!(!nav.act(Key::AltW, &shown, now, &mut fx));
+    assert!(nav.act(Key::Char(c), &shown, now, &mut fx));
+    assert_eq!(fx.went.len(), 1);
+    if let Some(c) = ('a'..='z').find(|c| !f.letters.iter().any(|(l, _)| *l == Letter::Single(*c))) {
+        let mut fx = Fx::default();
+        let mut nav = Nav::default();
+        assert!(!nav.act(Key::Char(c), &shown, now, &mut fx));
+        assert!(nav.msg.is_some() && fx.went.is_empty());
     }
 }
 
-/// No pane: nothing from any terminal, no shell rows (their letters still
-/// go there), no spaces shelf.
+/// A click on a card, a kid's row, a chip or the banner goes there; a
+/// release, the wheel, the header, the strip do nothing.
+#[test]
+fn clicks() {
+    let v = timed();
+    let f = lay(&v, 197, 62);
+    let (shown, now) = on_screen(&f);
+    for (k, kind) in [("@2", HitKind::Card), ("@3", HitKind::Card), ("@16", HitKind::Kid), ("@14", HitKind::Chip), ("@25", HitKind::Chip)] {
+        let h = f.hits.iter().find(|h| h.key == k && h.kind == kind).unwrap_or_else(|| panic!("{k} {kind:?}")).clone();
+        let mut fx = Fx::default();
+        assert!(Nav::default().act(click(h.x + h.w - 1, h.y + h.h - 1), &shown, now, &mut fx), "{k}");
+        let Target::Go { win, .. } = &fx.went[0] else { panic!("{:?}", fx.went) };
+        assert_eq!(win, k);
+    }
+    let b = f.hits.iter().find(|h| h.kind == HitKind::Banner).expect("the banner's hit").clone();
+    assert_eq!(b.key, "@24");
+    let mut fx = Fx::default();
+    let mut nav = Nav::default();
+    assert!(nav.act(click(b.x + 5, b.y + 1), &shown, now, &mut fx));
+    assert_eq!((fx.went.len(), nav.sel.as_deref()), (1, Some("@24")));
+    let h = hit_of(&f, "@2").clone();
+    let mut fx = Fx::default();
+    let mut nav = Nav::default();
+    assert!(!nav.act(Key::Mouse(Mouse { button: 0, col: h.x, row: h.y, press: false }), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Mouse(Mouse { button: 64, col: h.x, row: h.y, press: true }), &shown, now, &mut fx));
+    assert!(!nav.act(click(10, 0), &shown, now, &mut fx));
+    assert!(!nav.act(click(40, y_of(&f, "LANDING") as u16 + 1), &shown, now, &mut fx));
+    assert!(fx.went.is_empty());
+}
+
+/// The header's pills count each state (and parked), dropped from the right
+/// when narrow; the footer's keys keep esc longest.
+#[test]
+fn the_edges() {
+    let f = lay(&v_of(families()), 197, 62);
+    let top = text(&f).lines().next().unwrap().to_string();
+    assert!(top.starts_with("  OVERVIEW") && top.contains("◉ 3 need you   ◐ 3 working   ✓ 1 done   ○ 6 idle"), "{top}");
+    let buf = paint(&f);
+    let x = top[..top.find("◉ 3").unwrap()].chars().count() as u16;
+    assert_eq!((buf[(x, 0)].fg, buf[(x, 0)].bg), (Ink::Pal("yellow").color(), Ink::Mix("yellow", 16).color()));
+    let foot = ov::plain(&buf)[usize::from(f.height - 1)].clone();
+    assert!(foot.contains("a-z go") && foot.contains("←→↑↓ ⇥ move") && foot.contains("⏎ open") && foot.contains("esc close"), "{foot}");
+    for (name, v) in fixtures() {
+        for w in [30u16, 44, 60, 120, 197] {
+            let f = lay(&v, w, 30);
+            let lines = ov::plain(&paint(&f));
+            assert!(lines[0].contains("OVERVIEW"), "{name} {w}: {}", lines[0]);
+            assert!(lines[usize::from(f.height - 1)].contains("esc close"), "{name} {w}: {}", lines[usize::from(f.height - 1)]);
+        }
+    }
+    let t = text(&lay(&v_of(families()), 60, 30));
+    assert!(t.lines().next().unwrap().contains("◉ 3 need you") && !t.lines().next().unwrap().contains("idle"), "{t}");
+}
+
+/// No pane: nothing from any terminal, no shell (its letter still goes
+/// there), parked only counted.
 #[test]
 fn no_pane_and_no_shells() {
     let v = v_of(three());
@@ -561,195 +865,38 @@ fn no_pane_and_no_shells() {
     assert_eq!(fx.went, [tg]);
 }
 
-/// More cards than fit: the list scrolls by whole cards to keep the
-/// selection in view, says what is out of view, and moves only as far as
-/// the selection needs.
 #[test]
-fn the_list_scrolls_with_the_selection() {
-    let v = v_of(tabs(30, 2));
-    let (w, h) = (100, 24);
-    let mut f = lay(&v, w, h);
-    assert_eq!(f.order.len(), 30);
-    assert!(text(&f).contains("↓") && text(&f).contains("more"), "{}", text(&f));
-    assert_eq!(f.off, 0);
-    let mut fx = Fx::default();
-    for i in 1..30 {
-        let (shown, now) = on_screen(&f);
-        let mut nav = nav_on(&f);
-        let k = if i % 2 == 0 { Key::Down } else { Key::Tab };
-        assert!(!nav.act(k, &shown, now, &mut fx));
-        f = relay(&v, w, h, nav.sel.as_deref(), f.off);
-        let sel = f.sel.clone().unwrap();
-        assert_eq!(sel, f.order[i], "{i}");
-        let hh = hit(&f, &sel).unwrap_or_else(|| panic!("{i}: {sel} off screen:\n{}", text(&f)));
-        assert_eq!(hh.h, 2, "{i}: whole");
-        check_bounds("scroll", &f);
-        check_accounting("scroll", &v, &f);
-    }
-    assert!(f.off > 0 && text(&f).contains("↑"), "{}", text(&f));
-    // ↑ moves the selection up the window, not the window.
-    let (shown, now) = on_screen(&f);
-    let mut nav = nav_on(&f);
-    let was = hit_of(&f, f.sel.as_deref().unwrap()).y;
-    nav.act(Key::Up, &shown, now, &mut Fx::default());
-    let g = relay(&v, w, h, nav.sel.as_deref(), f.off);
-    assert_eq!(g.off, f.off);
-    assert!(hit_of(&g, nav.sel.as_deref().unwrap()).y < was);
-    // ⏎ goes to the selection.
-    let (shown, now) = on_screen(&g);
-    let mut nav = nav_on(&g);
-    let mut fx = Fx::default();
-    assert!(nav.act(Key::Enter, &shown, now, &mut fx));
-    assert_eq!(fx.went, [Target::Go { win: g.sel.clone().unwrap(), session: "main".into() }]);
-}
-
-/// The window arithmetic itself.
-#[test]
-fn the_window() {
-    // All fit.
-    assert_eq!(ov::window(&[1, 2, 2], 5, 0, None), (0, 3));
-    // Ten cards of 2 in 9 rows: four, then `↓ more`.
-    let hs = [2; 10];
-    assert_eq!(ov::window(&hs, 9, 0, Some((0, 0))), (0, 4));
-    // The 6th selected: the window starts as late as needed, `↑` taking a row.
-    let (off, end) = ov::window(&hs, 9, 0, Some((5, 5)));
-    assert!(off <= 5 && end > 5, "{off} {end}");
-    // Back up inside the window: it stays.
-    assert_eq!(ov::window(&hs, 9, off, Some((off, off))).0, off);
-    // At the end: no blank tail.
-    let (off, end) = ov::window(&hs, 9, 9, Some((9, 9)));
-    assert_eq!(end, 10);
-    assert!(off >= 6, "{off}");
-    // A block taller than the window still shows (cut).
-    assert_eq!(ov::window(&[20], 5, 0, Some((0, 0))), (0, 1));
-}
-
-/// ↑ ↓ walk the list without wrapping; ⇥ ⇧⇥ wrap; ← → do nothing.
-#[test]
-fn the_arrows_and_tab() {
-    let f = lay(&v_of(families()), 132, 40);
-    let (shown, now) = on_screen(&f);
-    let mut fx = Fx::default();
-    let mut nav = nav_on(&f);
-    let mut go = |k: Key, want: &str| {
-        assert!(!nav.act(k, &shown, now, &mut fx));
-        assert_eq!(nav.sel.as_deref(), Some(want), "{k:?}");
-    };
-    go(Key::Up, "@11");
-    go(Key::Down, "@24");
-    go(Key::Down, "@3");
-    go(Key::Char(LEFT), "@3");
-    go(Key::Char(RIGHT), "@3");
-    go(Key::Tab, "@23");
-    go(Key::Tab, "@25");
-    go(Key::Tab, "@12");
-    go(Key::BackTab, "@25");
-    go(Key::Down, "@25");
-    go(Key::Up, "@23");
-    assert!(fx.went.is_empty(), "moving goes nowhere");
-}
-
-/// The default: the first needs-you card, else his own tab's, else the
-/// first working card, else the first card; a selection holds while its
-/// card is listed.
-#[test]
-fn the_default_selection() {
-    let pick = |rows: Vec<String>, here: Option<&str>| {
-        let f = ov::layout(&v_of(rows), &Content::default(), 132, 40, &ov::Opts { here: here.map(str::to_string), ..ov::Opts::default() });
-        nav_on(&f).sel
-    };
-    assert_eq!(pick(families(), Some("@2")).as_deref(), Some("@24"));
-    let calm_fam: Vec<String> = families().into_iter().map(|r| r.replace("needs-input", "idle").replace("failed", "idle")).collect();
-    assert_eq!(pick(calm_fam.clone(), Some("@2")).as_deref(), Some("@2"), "his own tab");
-    assert_eq!(pick(calm_fam.clone(), Some("@14")).as_deref(), Some("@12"), "his own idle tab is a chip: the first working");
-    assert_eq!(pick(calm_fam, Some("@nowhere")).as_deref(), Some("@12"));
-    let v = v_of(families());
-    let f = ov::layout(&v, &Content::default(), 132, 40, &opts(Some("@25")));
-    assert_eq!(f.sel.as_deref(), Some("@25"));
-    let gone: Vec<String> = families().into_iter().filter(|r| !r.split('\x1f').any(|x| x == "@25")).collect();
-    let f = ov::layout(&v_of(gone), &Content::default(), 132, 40, &opts(Some("@25")));
-    assert_eq!(f.sel.as_deref(), Some("@24"), "gone: the default");
-}
-
-#[test]
-fn letters_select_and_go() {
-    let v = v_of(families());
-    let f = lay(&v, 132, 40);
-    let (shown, now) = on_screen(&f);
-    let Letter::Single(c) = letter_of(&v, "@12") else { panic!("@12 has a single letter") };
-    let mut nav = Nav::default();
-    let mut fx = Fx::default();
-    assert!(!nav.act(Key::Char(c), &shown, now, &mut fx));
-    assert_eq!(nav.sel.as_deref(), Some("@12"));
-    assert!(nav.act(Key::Enter, &shown, now, &mut fx), "⏎ closes");
-    assert_eq!(fx.went, [Target::Go { win: "@12".into(), session: "tmux".into() }]);
-    // ⌥W + letter: straight there.
-    let mut fx = Fx::default();
-    let mut nav = Nav::default();
-    assert!(!nav.act(Key::AltW, &shown, now, &mut fx));
-    assert!(nav.act(Key::Char(c), &shown, now, &mut fx));
-    assert_eq!(fx.went.len(), 1);
-    // A letter on nobody says so.
-    if let Some(c) = ('a'..='z').find(|c| !f.letters.iter().any(|(l, _)| *l == Letter::Single(*c))) {
-        let mut fx = Fx::default();
-        let mut nav = Nav::default();
-        assert!(!nav.act(Key::Char(c), &shown, now, &mut fx));
-        assert!(nav.msg.is_some() && fx.went.is_empty());
-    }
-}
-
-/// A click on a card, a kid's row or a chip goes there; a release, the
-/// wheel, the frame do nothing.
-#[test]
-fn clicks() {
-    let v = v_of(families());
-    let f = lay(&v, 132, 40);
-    let (shown, now) = on_screen(&f);
-    for (k, session, kind) in [("@2", "main", HitKind::Card), ("@14", "tmux", HitKind::Chip)] {
-        let h = hit_of(&f, k).clone();
-        assert_eq!(h.kind, kind);
-        let mut fx = Fx::default();
-        assert!(Nav::default().act(click(h.x + h.w - 1, h.y + h.h - 1), &shown, now, &mut fx), "{k}");
-        let Target::Go { win, session: s } = &fx.went[0] else { panic!("{:?}", fx.went) };
-        assert_eq!(win, k);
-        let _ = (s, session);
-    }
-    let h = hit_of(&f, "@2").clone();
-    let mut fx = Fx::default();
-    let mut nav = Nav::default();
-    assert!(!nav.act(Key::Mouse(Mouse { button: 0, col: h.x, row: h.y, press: false }), &shown, now, &mut fx));
-    assert!(!nav.act(Key::Mouse(Mouse { button: 64, col: h.x, row: h.y, press: true }), &shown, now, &mut fx));
-    assert!(!nav.act(click(f.panel.0, 0), &shown, now, &mut fx));
-    assert!(!nav.act(click(f.panel.0, f.height - 2), &shown, now, &mut fx));
-    assert!(fx.went.is_empty());
-}
-
-/// The top edge counts the sections (and parked); the footer carries the
-/// keys; neither is ever cut past the frame.
-#[test]
-fn the_edges() {
-    let f = lay(&v_of(families()), 132, 40);
-    let t = text(&f);
-    let top = t.lines().next().unwrap();
-    assert!(top.trim_start().starts_with("╭─ overview · ◐ 3 working · ◉ 3 need you · ✓ 1 done · ○ 6 idle"), "{top}");
-    assert!(top.trim_end().ends_with("─╮"));
-    let foot = ov::plain(&paint(&f))[usize::from(f.height - 2)].clone();
-    assert!(foot.contains("a-z go") && foot.contains("⏎ open") && foot.contains("esc close"), "{foot}");
+fn every_agent_is_reachable_once_at_every_size() {
     for (name, v) in fixtures() {
-        for w in [30u16, 44, 60, 120, 197] {
-            let f = lay(&v, w, 30);
-            let lines = ov::plain(&paint(&f));
-            assert!(lines[0].trim().starts_with("╭─ overview") && lines[0].trim_end().ends_with('╮'), "{name} {w}: {}", lines[0]);
-            assert!(lines[usize::from(f.height - 2)].contains("esc close"), "{name} {w}: {}", lines[usize::from(f.height - 2)]);
-            let n: Vec<usize> = Col::ALL.iter().map(|c| model::board(&model::prepare(&v)).col(*c).len()).collect();
-            if w >= 120 && n[0] == 0 {
-                assert!(!lines[0].contains("need"), "{name}: {}", lines[0]);
-            }
+        for (w, h) in SIZES.into_iter().chain([(101, 31), (250, 70), (300, 30), (99, 40), (120, 19), (60, 30), (40, 12), (29, 10)]) {
+            let f = lay_c(&v, &texts(), w, h);
+            check_bounds(&name, &f);
+            check_accounting(&name, &v, &f);
         }
     }
-    // Centred, at most PANEL_MAX wide.
-    let f = lay(&v_of(families()), 222, 40);
-    assert_eq!(f.panel, ((222 - ov::PANEL_MAX) / 2, ov::PANEL_MAX));
+}
+
+/// A long line is cut with `…`, never wrapped; a question wraps to two
+/// lines at most.
+#[test]
+fn a_long_line_is_cut_never_wrapped() {
+    let mut rows = families();
+    let long = "This label is far too long for any card on the deck to show in full so it goes on and on past the edge of even the widest card on the widest screen anybody owns, without ever wrapping onto another row";
+    let i = rows.iter().position(|r| r.split('\x1f').nth(2) == Some("@2")).unwrap();
+    rows[i] = rows[i].replace("running tests", long);
+    let i = rows.iter().position(|r| r.split('\x1f').nth(2) == Some("@3")).unwrap();
+    rows[i] = rows[i].replace("Which deck?", long);
+    let v = v_of(rows);
+    // (Tall enough for a whole card in each stacked lane.)
+    for (w, h) in SIZES.into_iter().filter(|s| s.1 >= 30) {
+        let f = ov::layout(&v, &Content::default(), w, h, &opts(Some("@2")));
+        let r = rows_of(&f, "@2");
+        assert!(r[2].contains('…') && !r[2].contains("another row"), "{w}x{h}: {r:?}");
+        let f = ov::layout(&v, &Content::default(), w, h, &opts(Some("@3")));
+        let q = rows_of(&f, "@3");
+        assert_eq!(q.len(), 5, "{w}x{h}: {q:?}");
+        assert!(q[4].contains('…'), "{w}x{h}: {q:?}");
+    }
 }
 
 /// Input resolves against the frame ON SCREEN, and a card that only just
@@ -877,7 +1024,8 @@ fn hits_do_not_overlap_or_repeat() {
                     }
                 }
             }
-            let mut keys: Vec<&String> = f.hits.iter().map(|h| &h.key).collect();
+            // (The banner shares its card's key and target.)
+            let mut keys: Vec<&String> = f.hits.iter().filter(|h| h.kind != HitKind::Banner).map(|h| &h.key).collect();
             keys.sort();
             let n = keys.len();
             keys.dedup();
@@ -943,12 +1091,13 @@ fn the_first_frame_is_fast() {
     assert!(best < Duration::from_millis(100), "{best:?}");
 }
 
-/// The insight's text reaches the cards through the feed.
+/// The insight's text reaches the cards through the feed: @11 (no report
+/// label) says its transcript's last step.
 #[test]
 fn the_insight_text_reaches_the_cards() {
     let mut v = v_of(families());
     for a in v.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()) {
-        if a.window_id == "@25" {
+        if a.window_id == "@11" {
             a.insight = Some(crate::insight::Insight { final_text: Some("Shipped the **fix**. Details follow.".into()), last_step: Some("Editing x.rs".into()), ..Default::default() });
         }
     }
@@ -956,10 +1105,10 @@ fn the_insight_text_reaches_the_cards() {
     let mut feed = crate::overview::feed::Feed::bare(tmux, Some(CLIENT.into()), crate::insight::Insights::off());
     let mut c = Content::default();
     feed.content(&v, &mut c);
-    assert_eq!(c.texts["@25"].last_step.as_deref(), Some("Editing x.rs"));
+    assert_eq!(c.texts["@11"].last_step.as_deref(), Some("Editing x.rs"));
     let f = lay_c(&v, &c, 132, 40);
-    let r = rows_of(&f, "@25");
-    assert!(r[1].contains("Shipped the fix.") && !r[1].contains("Details"), "{r:?}");
+    let r = rows_of(&f, "@11");
+    assert!(r[2].contains("Editing x.rs"), "{r:?}");
 }
 
 /// A KEPT tab changes nothing: the same sections, cards and order (and
@@ -990,18 +1139,17 @@ fn kept_tabs_change_nothing() {
     }
 }
 
-/// The frames, for a person to look at (writes the review file).
+/// The frames, for a person to look at (writes the review file):
+/// `OVERVIEW_FRAMES=<file> cargo test overview_frames_for_review --
+/// --ignored`.
 #[test]
 #[ignore]
 fn overview_frames_for_review() {
     let out = std::env::var("OVERVIEW_FRAMES").expect("OVERVIEW_FRAMES=<file>");
     let mut s = String::new();
-    let mut fam = families();
-    with_eta(&mut fam, "@2", NOW + 720);
-    with_eta(&mut fam, "@16", NOW + 300);
-    let sets: Vec<(&str, ViewModel)> = vec![("families", v_of(fam)), ("asking kid", v_of(asking_kid())), ("brood(6)", v_of(brood(6))), ("crowd: 8 more spaces of 9", v_of(crowd(8, 9))), ("calm(12)", v_of(calm(12)))];
+    let sets: Vec<(&str, ViewModel)> = vec![("families (ETRs)", timed()), ("asking kid", v_of(asking_kid())), ("brood(6)", v_of(brood(6))), ("crowd: 8 more spaces of 9", v_of(crowd(8, 9))), ("tabs(4, 1): working only", v_of(tabs(4, 1))), ("calm(12)", v_of(calm(12)))];
     for (name, v) in &sets {
-        for (w, h) in [(197, 40), (100, 30), (60, 24), (40, 16)] {
+        for (w, h) in [(197, 62), (132, 40), (80, 30), (60, 24)] {
             let f = lay_c(v, &texts(), w, h);
             s.push_str(&format!("==== {name} · {w}x{h} · selected {:?}\n", f.sel));
             for l in ov::plain(&paint(&f)) {

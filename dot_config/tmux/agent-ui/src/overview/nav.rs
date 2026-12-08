@@ -1,10 +1,12 @@
-//! Moving around the list: the selection (a card's key, so it holds
+//! Moving around the Deck: the selection (a card's key, so it holds
 //! across redraws), the keys, the clicks. Pure but for [`Effects`].
 //!
 //! Everything resolves against the frame ON SCREEN ([`Shown`]), never one
 //! laid out but not painted yet: a key or a press was aimed at what he saw.
 //!
-//! - ↑ ↓: the card above, below in the list.
+//! - ← → ↑ ↓: the card beside, above, below in its lane's grid
+//!   ([`neighbour`]); off the grid's edge, into the lane on that side (the
+//!   row nearest), else nothing. The next frame scrolls it into view.
 //! - A letter (`;` + a letter for an overflow one): selects that agent's
 //!   card; when it has none (an idle agent, a kid, a shell), goes straight
 //!   there.
@@ -18,7 +20,7 @@
 //! - A paste (a burst of printable keys) does nothing ([`Nav::handle`]).
 
 use super::card::letter_text;
-use super::render::Frame;
+use super::render::{Frame, HitKind, Slot};
 use crate::menu::keys::Key;
 use crate::menu::letters::Letter;
 use crate::review::view::{LEFT, RIGHT};
@@ -242,26 +244,21 @@ impl Nav {
         self.enter_target(&t, fx)
     }
 
-    /// ↑ ↓: the card above, below in the list (no wrap; the next frame
-    /// scrolls it into view). ← → do nothing.
+    /// An arrow: the [`neighbour`] that way (none: stay). No selection yet:
+    /// the first card.
     fn step(&mut self, d: Dir, f: &Frame) -> bool {
-        let Some(i) = self.sel.as_deref().and_then(|k| f.place(k)) else {
+        let Some(s) = self.sel.as_deref().and_then(|k| f.slot(k)) else {
             self.sel = f.order.first().cloned();
             return false;
         };
-        let to = match d {
-            Dir::Up => i.checked_sub(1).and_then(|j| f.order.get(j)),
-            Dir::Down => f.order.get(i + 1),
-            Dir::Left | Dir::Right => None,
-        };
-        if let Some(k) = to {
-            self.sel = Some(k.clone());
+        if let Some(k) = neighbour(f, s, d) {
+            self.sel = Some(k);
         }
         false
     }
 
-    /// ⇥: every card in list order, wrapping; `by` steps from the
-    /// selection.
+    /// ⇥: every card, lane by lane and row by row, wrapping; `by` steps
+    /// from the selection.
     fn cycle(&mut self, by: i32, f: &Frame) -> bool {
         let ring: Vec<&String> = f.order.iter().collect();
         if ring.is_empty() {
@@ -277,4 +274,64 @@ impl Nav {
         self.sel = Some(to.clone());
         false
     }
+}
+
+/// The card next to `s` going `d`: in its lane's grid the one beside it
+/// (← →) or in the row above or below at its column, the row's last when
+/// that row is shorter (↑ ↓); past the grid's edge, the lane on that side
+/// ([`adjacent`]): the card drawn nearest its height on screen, at that
+/// edge (← →; none drawn: the same row), its last or first row (↑ ↓).
+pub fn neighbour(f: &Frame, s: &Slot, d: Dir) -> Option<String> {
+    let at = |lane: usize, row: u16, col: u16| -> Option<&Slot> {
+        let row: Vec<&Slot> = f.grid.iter().filter(|o| o.lane == lane && o.row == row).collect();
+        row.iter().find(|o| o.col == col).or_else(|| row.iter().max_by_key(|o| o.col)).copied()
+    };
+    let here = match d {
+        Dir::Up => s.row.checked_sub(1).and_then(|r| at(s.lane, r, s.col)),
+        Dir::Down => at(s.lane, s.row + 1, s.col),
+        Dir::Left => s.col.checked_sub(1).and_then(|c| f.grid.iter().find(|o| o.lane == s.lane && o.row == s.row && o.col == c)),
+        Dir::Right => f.grid.iter().find(|o| o.lane == s.lane && o.row == s.row && o.col == s.col + 1),
+    };
+    if let Some(o) = here {
+        return Some(o.key.clone());
+    }
+    let next = adjacent(f, s.lane, d)?;
+    // ← →: the card in that lane drawn nearest its height on screen.
+    if matches!(d, Dir::Left | Dir::Right) {
+        let y = |k: &str| f.hits.iter().find(|h| h.key == k && h.kind == HitKind::Card).map(|h| h.y);
+        if let Some(cy) = y(&s.key) {
+            let near = f.grid.iter().filter(|o| o.lane == next).filter_map(|o| Some((o, y(&o.key)?))).min_by_key(|(o, oy)| (oy.abs_diff(cy), if d == Dir::Left { u16::MAX - o.col } else { o.col }));
+            if let Some((o, _)) = near {
+                return Some(o.key.clone());
+            }
+        }
+    }
+    let rows = f.lanes[next].rows;
+    let o = match d {
+        Dir::Up => at(next, rows.checked_sub(1)?, s.col),
+        Dir::Down => at(next, 0, s.col),
+        Dir::Left => at(next, s.row.min(rows.checked_sub(1)?), u16::MAX),
+        Dir::Right => at(next, s.row.min(rows.checked_sub(1)?), 0),
+    };
+    o.map(|o| o.key.clone())
+}
+
+/// The lane beside lane `i` going `d` (wholly on that side), the nearest.
+fn adjacent(f: &Frame, i: usize, d: Dir) -> Option<usize> {
+    let l = f.lanes.get(i)?;
+    f.lanes
+        .iter()
+        .enumerate()
+        .filter(|(j, o)| {
+            *j != i
+                && o.rows > 0
+                && match d {
+                    Dir::Right => o.x >= l.x + l.w,
+                    Dir::Left => o.x + o.w <= l.x,
+                    Dir::Down => o.y >= l.y + l.h,
+                    Dir::Up => o.y + o.h <= l.y,
+                }
+        })
+        .min_by_key(|(_, o)| (i32::from(o.x) - i32::from(l.x)).abs() + (i32::from(o.y) - i32::from(l.y)).abs())
+        .map(|(j, _)| j)
 }

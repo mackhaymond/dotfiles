@@ -1,14 +1,22 @@
 //! `agent-ui overview`: one full-screen view of every agent, in place of
 //! the window he is on (⌥W ⇥); his sidebar stays beside it.
 //!
-//! ONE LIST (the ⌥W menu's chrome, herdr's two-row agent and its by-state
-//! inbox): who is working, each with what it is doing now, its ETR and %
-//! done, its working children under it; then who needs him, the unseen
-//! finishes, and the idle ones folded to a line of letters ([`model`],
-//! [`card`], [`render`]). Never any pane's contents.
+//! THE DECK (herdr's board and overview as the reference): who is working,
+//! as cards in a grid, each with what it is doing now, its ETR, a bar to
+//! its % and its working children; who needs him, in a lane of their own
+//! with the question, the most urgent on a NEXT MOVE banner; when each will
+//! land, on a strip from now to an hour out; the unseen finishes and the
+//! idle ones as one line of letters each ([`model`], [`card`], [`strip`],
+//! [`render`]). Never any pane's contents.
+//!
+//! Shapes (the cards' state rules, the bars, the underlines, the strip's
+//! axis) are pictures when the terminal can show them ([`pics`]: WezTerm's
+//! inline images, through tmux's passthrough out of the popup), drawn over
+//! cells that already carry a glyph fallback; `AGENT_UI_OVERVIEW_IMG=0`
+//! keeps the glyphs.
 //!
 //! Opening: a full-screen popup, `display-popup -E -B -w 100% -h 100%`
-//! running this. Inside ([`nav`]): ↑ ↓ ⇥ move, a letter selects its
+//! running this. Inside ([`nav`]): ← → ↑ ↓ ⇥ move, a letter selects its
 //! agent's card (goes straight there when it has none), ⏎ or a click
 //! closes the overview and goes there, esc / ⌥W ⇥ close it.
 //!
@@ -20,14 +28,19 @@
 //!
 //! ```text
 //! agent-ui overview --client <tty>
-//! agent-ui overview --once <W>x<H> [--client <tty>] [--plain]
+//! agent-ui overview --once <W>x<H> [--client <tty>] [--plain] [--pics <dir>]
 //! ```
+//!
+//! `--pics <dir>`: the frame's pictures as PNGs (a 14 x 32 px cell), one
+//! file each, named by kind and cells.
 
 pub mod card;
 pub mod feed;
 pub mod model;
 pub mod nav;
+pub mod pics;
 pub mod render;
+pub mod strip;
 
 use crate::actions::Actions;
 use crate::menu::keys::{KeyReader, ESC_WAIT};
@@ -46,13 +59,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: agent-ui overview --client <tty>
-       agent-ui overview --once <W>x<H> [--client <tty>] [--plain]";
+       agent-ui overview --once <W>x<H> [--client <tty>] [--plain] [--pics <dir>]";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     client: Option<String>,
     once: Option<(u16, u16)>,
     plain: bool,
+    pics: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -67,6 +81,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.once = Some((w.parse().map_err(|_| format!("bad size {s:?}"))?, h.parse().map_err(|_| format!("bad size {s:?}"))?));
             }
             "--plain" => a.plain = true,
+            "--pics" => a.pics = Some(it.next().ok_or("--pics needs a directory")?.clone()),
             _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
@@ -120,6 +135,12 @@ fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
     let f = render::layout(&view, &content, w, h, &o);
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
     render::paint(&f, &mut buf);
+    if let Some(dir) = &a.pics {
+        if let Err(e) = dump_pics(&f, dir) {
+            eprintln!("agent-ui overview: {dir}: {e}");
+            return ExitCode::from(1);
+        }
+    }
     let mut out = io::stdout().lock();
     if a.plain {
         for l in render::plain(&buf) {
@@ -129,6 +150,36 @@ fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
         let _ = out.write_all(crate::sidebar::layout::to_ansi(&buf).as_bytes());
     }
     ExitCode::SUCCESS
+}
+
+/// `f`'s pictures as PNGs in `dir` at a 14 x 32 px cell (Mack's), named
+/// `NN-kind-XxY-WxH.png`.
+fn dump_pics(f: &render::Frame, dir: &str) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (i, p) in f.pics.iter().enumerate() {
+        let kind = match p.pic {
+            pics::Pic::Rule(_) => "rule",
+            pics::Pic::Bar { .. } => "bar",
+            pics::Pic::Under(_) => "under",
+            pics::Pic::Axis { .. } => "axis",
+        };
+        std::fs::write(format!("{dir}/{i:02}-{kind}-{}x{}-{}x{}.png", p.x, p.y, p.w, p.h), pics::png(p, 14, 32))?;
+    }
+    Ok(())
+}
+
+/// Where the pictures go on the client: the cell's pixels (the terminal's,
+/// else tmux's `#{client_cell_width}`), the popup's offset on it, and
+/// whether tmux's passthrough carries them. None: no cell size, pictures
+/// off.
+fn surface(tmux: &Tmux, client: &str, w: u16, h: u16) -> Option<pics::Surface> {
+    let q = tmux
+        .run(&["display-message", "-p", "-c", client, "#{client_cell_width} #{client_cell_height} #{client_width} #{client_height}"])
+        .ok()
+        .and_then(|o| pics::parse_client(&o.stdout));
+    let (cw, ch) = pics::cell_px().or(q.map(|(a, b, _, _)| (a, b)))?;
+    let off = q.map_or((0, 0), |(_, _, c, r)| pics::popup_off(c, r, w, h));
+    Some(pics::Surface { cw, ch, off, tmux: std::env::var_os("TMUX").is_some() })
 }
 
 /// The real effects: the core's [`Actions`] against the latest snapshot
@@ -196,18 +247,38 @@ struct Screen {
     frame: render::Frame,
     shown: nav::Shown,
     last: Option<Buffer>,
+    /// The picture layer's surface (None: glyphs only), and the pictures
+    /// on screen.
+    surface: Option<pics::Surface>,
+    on_screen: Vec<pics::Placed>,
 }
 
 impl Screen {
     fn new(view: ViewModel, base: render::Opts) -> Screen {
         let here = view.cur_win.clone();
-        Screen { view, base, content: Content::default(), here, nav: nav::Nav::default(), frame: render::Frame::default(), shown: nav::Shown::default(), last: None }
+        Screen {
+            view,
+            base,
+            content: Content::default(),
+            here,
+            nav: nav::Nav::default(),
+            frame: render::Frame::default(),
+            shown: nav::Shown::default(),
+            last: None,
+            surface: None,
+            on_screen: Vec::new(),
+        }
     }
 
     fn lay(&mut self) -> io::Result<()> {
         let (w, h) = crossterm::terminal::size()?;
-        // The scroll moves from the last frame's only as far as needed.
-        let o = render::Opts { off: self.frame.off, ..opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone()) };
+        // The scrolls move from the last frame's only as far as needed; the
+        // landings from where they were drawn ([`strip::settle`]).
+        let o = render::Opts {
+            offs: self.frame.offs,
+            landing: self.frame.landing.clone(),
+            ..opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone())
+        };
         self.frame = render::layout(&self.view, &self.content, w, h, &o);
         Ok(())
     }
@@ -217,21 +288,50 @@ impl Screen {
     /// selection settles HERE, on the frame painted: a frame laid out but
     /// never painted (input was pending) must not move it, or a queued ⏎
     /// would act on a card he never saw selected.
+    ///
+    /// The pictures ([`pics`]) after the cells: those that went or moved
+    /// are wiped (their cells written again from the new frame: a written
+    /// cell drops the picture it carried, and the diff never writes the
+    /// blank cells under one), then the new ones and any a wipe touched are
+    /// put. So is any kept picture whose cells the diff rewrote (a card's
+    /// ground changes with the selection: the cells under its pictures are
+    /// written again, which drops them). Another size: every picture again
+    /// (the screen was cleared).
     fn draw(&mut self, term: &mut Term) -> io::Result<()> {
         self.nav.settle(&self.frame);
         let mut buf = Buffer::empty(Rect::new(0, 0, self.frame.width, self.frame.height));
-        render::paint(&self.frame, &mut buf);
+        let paint = |f: &render::Frame, b: &mut Buffer, pics: bool| if pics { render::paint_pics(f, b) } else { render::paint(f, b) };
+        let with = self.surface.is_some();
+        paint(&self.frame, &mut buf, with);
+        let resized = self.last.as_ref().is_none_or(|l| l.area != buf.area);
         if self.last.as_ref() != Some(&buf) {
             term.draw(|f| {
                 let b = f.buffer_mut();
                 if b.area == buf.area {
                     b.content.clone_from(&buf.content);
                 } else {
-                    render::paint(&self.frame, b);
+                    paint(&self.frame, b, with);
                 }
             })?;
-            self.last = Some(buf);
         }
+        if let Some(s) = self.surface {
+            let new = &self.frame.pics;
+            let old = if resized { Vec::new() } else { std::mem::take(&mut self.on_screen) };
+            let (gone, mut put) = pics_diff(&old, new);
+            if let Some(last) = self.last.as_ref().filter(|_| !resized) {
+                let again: Vec<pics::Placed> = rewritten(last, &buf, new).into_iter().filter(|p| !put.contains(p)).collect();
+                put.extend(again);
+            }
+            if !gone.is_empty() {
+                let cells = gone.iter().flat_map(|p| (p.y..p.y + p.h).flat_map(move |y| (p.x..p.x + p.w).map(move |x| (x, y)))).filter_map(|(x, y)| buf.cell((x, y)).map(|c| (x, y, c)));
+                ratatui::backend::Backend::draw(term.backend_mut(), cells)?;
+            }
+            if !put.is_empty() || !gone.is_empty() {
+                pics::emit(term.backend_mut(), &put, s)?;
+            }
+            self.on_screen = new.clone();
+        }
+        self.last = Some(buf);
         self.shown.show(self.frame.clone(), Instant::now());
         Ok(())
     }
@@ -251,6 +351,11 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     let mut live = Live { actions, client, snap: feed.core.snapshot.clone() };
     let mut s = Screen::new(view, base);
     feed.content(&s.view, &mut s.content);
+    let want_pics = pics::wanted();
+    let size = crossterm::terminal::size()?;
+    if want_pics {
+        s.surface = surface(&feed.core.tmux, &live.client, size.0, size.1);
+    }
 
     let sig = term::Signals::install()?;
     let notices = Notices::register(&notice::names());
@@ -277,6 +382,11 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         }
         let now = Instant::now();
         let mut wake = next.min(due.unwrap_or(next));
+        // A landing still walking to its place: the next step's frame.
+        let walk = s.frame.settling.then(|| now + Duration::from_secs_f64(strip::STEP));
+        if let Some(w) = walk {
+            wake = wake.min(w);
+        }
         // Only while the insight worker holds a snapshot: its result.
         if feed.insights.pending() {
             wake = wake.min(now + TICK);
@@ -286,7 +396,11 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         if fired.exit {
             return Ok(());
         }
-        relay = fired.resize;
+        relay = fired.resize || walk.is_some_and(|w| Instant::now() >= w);
+        if fired.resize && want_pics {
+            let (w, h) = crossterm::terminal::size()?;
+            s.surface = surface(&feed.core.tmux, &live.client, w, h);
+        }
         if noticed && notices.drain() > 0 {
             due.get_or_insert(Instant::now() + notice::DEBOUNCE);
         }
@@ -334,6 +448,22 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     }
 }
 
+/// The pictures to wipe and to put going from `old` to `new`: wipe those
+/// gone (or moved: a placement is its picture and its cells); put those new,
+/// and any kept one whose cells a wipe touches.
+fn pics_diff(old: &[pics::Placed], new: &[pics::Placed]) -> (Vec<pics::Placed>, Vec<pics::Placed>) {
+    let gone: Vec<pics::Placed> = old.iter().filter(|p| !new.contains(p)).cloned().collect();
+    let meets = |a: &pics::Placed, b: &pics::Placed| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    let put = new.iter().filter(|p| !old.contains(p) || gone.iter().any(|g| meets(g, p))).cloned().collect();
+    (gone, put)
+}
+
+/// The pictures of `pics` whose cells differ between `last` and `buf`: the
+/// diff writes those cells again, which drops the picture on them.
+fn rewritten(last: &Buffer, buf: &Buffer, pics: &[pics::Placed]) -> Vec<pics::Placed> {
+    pics.iter().filter(|p| (p.y..p.y + p.h).any(|y| (p.x..p.x + p.w).any(|x| last.cell((x, y)) != buf.cell((x, y))))).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +480,32 @@ mod tests {
         assert_eq!((a.once, a.plain), (Some((200, 55)), true));
         assert!(parse_args(&s(&["--once", "200"])).is_err());
         assert!(parse_args(&s(&["--nope"])).is_err());
+        let a = parse_args(&s(&["--once", "197x62", "--pics", "/tmp/x"])).unwrap();
+        assert_eq!(a.pics.as_deref(), Some("/tmp/x"));
+    }
+
+    #[test]
+    fn pictures_that_went_are_wiped_and_new_ones_put() {
+        use crate::sidebar::layout::Ink;
+        let p = |x: u16, y: u16, done: u16| pics::Placed { x, y, w: 10, h: 1, pic: pics::Pic::Bar { done: Some(done), pace: None, hue: Ink::Pal("blue") } };
+        let rule = pics::Placed { x: 0, y: 0, w: 1, h: 6, pic: pics::Pic::Rule(Ink::Pal("blue")) };
+        // Nothing changed: nothing.
+        let (g, put) = pics_diff(&[p(2, 3, 400), rule.clone()], &[p(2, 3, 400), rule.clone()]);
+        assert!(g.is_empty() && put.is_empty());
+        // A bar's % moved: the old one wiped, the new put; the rule stays.
+        let (g, put) = pics_diff(&[p(2, 3, 400), rule.clone()], &[p(2, 3, 450), rule.clone()]);
+        assert_eq!((g, put), (vec![p(2, 3, 400)], vec![p(2, 3, 450)]));
+        // A card moved under a kept picture's cells: that one put again.
+        let wide = pics::Placed { x: 0, y: 2, w: 30, h: 1, pic: pics::Pic::Under(Ink::Pal("blue")) };
+        let (g, put) = pics_diff(&[rule.clone(), wide.clone()], &[wide.clone()]);
+        assert_eq!((g.len(), put.len()), (1, 1));
+        // First frame: everything put.
+        assert_eq!(pics_diff(&[], &[rule.clone()]).1, vec![rule.clone()]);
+        // The same pictures, a card's ground changed under the rule (the
+        // selection moved): the rule is put again, the bar elsewhere not.
+        let area = Rect::new(0, 0, 20, 8);
+        let (a, mut b) = (Buffer::empty(area), Buffer::empty(area));
+        b[(0, 2)].set_bg(ratatui::style::Color::Red);
+        assert_eq!(rewritten(&a, &b, &[rule.clone(), p(2, 7, 400)]), vec![rule]);
     }
 }

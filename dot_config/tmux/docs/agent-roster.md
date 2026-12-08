@@ -1401,7 +1401,7 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
     leaves its space's group, its lifecycle band and DESK exactly as a pin
     does, and folds, collapses and gets cut as one. Its card is a pin's
     without the digit; the age slot says `kept 2d`. The full-screen
-    overview ignores the keep (its list is by state).
+    overview ignores the keep (its deck is by state).
   - **Protected like a pin**: settle.sh refuses it (`settle: kept`),
     desk-sweep.sh never closes it (not a desk tab while `@agent_kept` is set;
     `kept` when its session is in pins.json's `kept`), review skips it, and
@@ -2187,7 +2187,8 @@ order. Top to bottom:
   `?%` / `⋯` cell, or without an etr. It is the first thing to go short of
   room, whole (the title keeps `DOING_MIN`, the glyph and the number stay):
   full cards, the header (`next d ~12m 80% · ?1`)
-  and the overview card's row 1 stat (`~12m ▰▰▰▰▰▰▰▰▱▱  80%`); never the rail.
+  the overview card's progress row (`▰▰▰▰▱▱ ~12m   80%`) and its landing
+  strip (the letter at its ETR, now to an hour out); never the rail.
   COMPACT always shows it: on the first row (`~12m 42`) where the name
   still keeps 6 cells there and the card its height, else on a row of its
   own under the name, right-aligned (14 columns: always that row). Only a
