@@ -52,6 +52,7 @@ class Base(unittest.TestCase):
 
     def run_at(self, *args, at=0, me=None, expect=0):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.home,
+               "AGENT_SPAWN_DIR": os.path.join(self.tmp.name, "spawn"),
                "AGENT_TIME_DIR": self.state, "AGENT_PROGRESS_LOG": self.plog,
                "AGENT_PROGRESS_COMPLIANCE": self.clog, "AGENT_TIME_NOW": str(T + at),
                "AGENT_TIME_SELF": json.dumps(self.me if me is None else me),
@@ -455,6 +456,153 @@ class Etr(Base):
         last = self.j("start", "u", "--kind", "implement", "--size", "XS", "--level", "unit", at=t)
         self.assertGreater(last["estimate"]["p50"], 3 * 1.5 * math.exp(0.25))
         self.assertIn("etr correction (from 10 checkpoints)", self.run_at("stats", at=t).stdout)
+
+
+class Continuity(Base):
+    """2026-12-08: job continuity, pace inside the task, waiting on children,
+    the typed anchor. Hook events as in Auto."""
+
+    hook = Auto.hook
+    P50 = 25.0  # an undescribed job's prior median (S=job:?), no records
+
+    def etr(self, pct, at, *extra):
+        return self.j("etr", "--pct", str(pct), "--sid", "S1", "--win", "@1", *extra, at=at, me={})
+
+    def last_etr_event(self):
+        return [x for x in self.events() if x["ev"] == "etr"][-1]
+
+    def spawn_meta(self, sid_, meta):
+        d = os.path.join(self.tmp.name, "spawn", sid_)
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "meta.json")
+        with open(p, "w") as f:
+            json.dump(meta, f)
+        os.utime(p, (T, T))
+
+    def test_observed_case_a_follow_up_mid_task_no_longer_says_3m(self):
+        # 12:24 live: the job opened at Mack's follow-up, the first report
+        # already said 50%, then 52% and 55% within a minute. The old pace
+        # (elapsed 0.7 min x 45/55) said ~3m.
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.etr(50, 11)
+        self.etr(52, 44)
+        e = self.etr(55, 68)
+        self.assertAlmostEqual(e["etr"], self.P50 * 0.45, delta=0.2)  # joined: median total x (100-P)/100
+        ev = self.last_etr_event()
+        self.assertEqual((ev["p0"], ev.get("joined")), (50, True))
+        # what the old rule gave: the conditional model blended (w = pct) with
+        # pace = elapsed x (100-P)/P, trusting 55% over 1.1 min
+        e_, mu = 68 / 60, math.log(self.P50)
+        r_model = AT.remaining(mu, 0.75, e_, None, 1.0)[0]
+        old = math.exp(0.45 * math.log(r_model) + 0.55 * math.log(e_ * 45 / 55))
+        self.assertLess(old, 5)
+        self.assertGreater(e["etr"], 2.5 * old)
+
+    def test_pace_uses_progress_seen_inside_the_task(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.etr(5, 60)
+        self.etr(30, 90)  # 25 points in 0.5 min: too little time for pace
+        self.assertEqual(self.last_etr_event()["model"], self.last_etr_event()["raw"])
+        e = self.etr(55, 20 * 60)
+        ev = self.last_etr_event()
+        self.assertEqual((ev["p0"], ev["e0"]), (5, 1.0))
+        self.assertNotIn("joined", ev)
+        mu = math.log(self.P50)
+        sd = [x for x in self.events() if x["ev"] == "label"][-1]["est"]["sigma"]
+        want = AT.remaining(mu, sd, 20, 55, 1.0, p0=5, e0=1.0)[0]
+        self.assertAlmostEqual(e["etr"], want, delta=0.1)
+        # a re-plan (pct drops) re-bases the pace
+        self.etr(20, 21 * 60)
+        self.etr(22, 22 * 60)
+        self.assertEqual(self.last_etr_event()["p0"], 20)
+
+    def test_until_with_a_subagent_out_adds_its_etr_and_our_share(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.add(self.plog, [{"ts": T + 600, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 20, "relayed": True}])
+        e = self.etr(40, 660, "--until", "70")
+        own = self.P50 * 0.6                   # joined at 40%
+        self.assertAlmostEqual(e["own"], own, delta=0.2)
+        self.assertEqual(e["kids"], [{"who": "aU1", "rem": 19.0}])
+        self.assertAlmostEqual(e["etr"], 19 + own * 30 / 60, delta=0.2)
+        # the child's ETR runs down; a stale one (past KID_FRESH_S) says nothing
+        e2 = self.etr(40, 660 + int(2.5 * 3600), "--until", "70")
+        self.assertNotIn("kids", e2)
+
+    def test_tab_child_in_the_registry_counts_by_its_window(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.spawn_meta("s-kid1", {"parent": {"session_id": "S1", "window": "@1"}, "child": {"window": "@9"},
+                                   "turns": [{"n": 1, "sent_at": T, "status": "running"}]})
+        self.spawn_meta("s-kid2", {"parent": {"session_id": "S1"}, "child": {"window": "@8"},
+                                   "turns": [{"n": 1, "sent_at": T, "status": "done"}]})
+        self.add(self.plog, [{"ts": T + 300, "win": "@9", "sid": "", "pct": 60, "etr": 30, "label": "x"},
+                             {"ts": T + 300, "win": "@8", "sid": "", "pct": 99, "etr": 50, "label": "y"}])
+        e = self.etr(50, 360, "--until", "90")
+        self.assertEqual(e["kids"], [{"who": "s-kid1", "rem": 29.0}])
+        self.assertAlmostEqual(e["etr"], 29 + self.P50 * 0.5 * 10 / 50, delta=0.2)
+
+    def test_hook_tagged_tab_child_links_to_the_parent_job_and_outlives_it(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aK", ts=5, level="job", sid="S9", spawn="s-kid1", parent_sid="S1", win="@9")
+        tasks = None
+        out = self.run_at("list", at=6).stdout
+        self.assertRegex(out, r"aK\s+open\s+unit .*@9 <- aJ")
+        self.add(self.plog, [{"ts": T + 300, "win": "@9", "sid": "S9", "pct": 60, "etr": 30, "label": "x"}])
+        self.assertEqual(self.etr(50, 360)["kids"], [{"who": "aK", "rem": 29.0}])
+        # the child's own `agent-time etr` finds its task
+        self.assertEqual(self.j("etr", "--pct", "70", "--sid", "S9", at=400, me={})["id"], "aK")
+        # Mack's next prompt in the parent tab closes the parent's job, not the child's task
+        self.hook(ev="auto_open", id="aJ2", ts=1000, level="job", sid="S1")
+        self.run_at("list", at=1001)
+        self.assertNotIn(("aK", "abandon"), {(x["id"], x["ev"]) for x in self.events()})
+        # its own session's next prompt does
+        self.hook(ev="auto_open", id="aK2", ts=2000, level="job", sid="S9", spawn="s-kid1", parent_sid="S1")
+        self.run_at("list", at=2001)
+        done = {x["id"]: x for x in self.events() if x["ev"] == "done"}
+        self.assertIn("aK", done)
+        self.assertRegex(self.run_at("list", at=2002).stdout, r"aK2\s+open\s+unit .*<- aJ2")
+        del tasks
+
+    def test_spawn_id_alone_is_resolved_from_the_registry(self):
+        self.spawn_meta("s-kid3", {"parent": {"session_id": "S1", "window": "@1"}, "child": {"window": "@9"},
+                                   "turns": [{"n": 1, "sent_at": T, "status": "running"}]})
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aK", ts=5, level="job", sid="S9", spawn="s-kid3")
+        self.assertRegex(self.run_at("list", at=6).stdout, r"aK\s+open\s+unit .*@9 <- aJ")
+
+    def test_auto_continue_keeps_the_job_open(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_continue", ts=600, sid="S1", why=["tab-kids"])
+        self.assertRegex(self.run_at("list", "--all", at=700).stdout, r"aJ\s+open")
+
+    def test_the_job_learns_its_window_once(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.etr(10, 30)
+        self.etr(12, 60)
+        labels = [x for x in self.events() if x["ev"] == "label" and x.get("win")]
+        self.assertEqual([x["win"] for x in labels], ["@1"])
+
+    def test_a_tab_childs_start_finds_the_parent_job_by_its_session(self):
+        os.makedirs(os.path.join(self.home, ".claude", "sessions"))
+        with open(os.path.join(self.home, ".claude", "sessions", "1.json"), "w") as f:
+            json.dump({"sessionId": "S1", "tmux": "main:@1.0", "updatedAt": 1}, f)
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        kid = self.j("start", "deck", "--size", "M", at=10,
+                     me={"win": "@7", "sid": "S7", "harness": "claude", "parent_win": "@1"})
+        self.assertEqual((kid["parent"], kid["level"]), ("aJ", "unit"))
+
+    def test_typed_etr_is_a_sanity_anchor(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        e = self.etr(50, 30, "--typed", "100")      # agent-time says 12.5: under a quarter of 100
+        self.assertAlmostEqual(e["etr"], math.sqrt(12.5 * 100), delta=0.2)
+        self.assertTrue(e["blend"])
+        ev = self.last_etr_event()
+        self.assertEqual((ev["typed"], ev["agent_time"], ev["blend"]), (100, 12.5, True))
+        e = self.etr(50, 40, "--typed", "30")       # inside x4: agent-time's own
+        self.assertAlmostEqual(e["etr"], 12.5, delta=0.2)
+        self.assertNotIn("blend", e)
+        self.assertEqual(self.last_etr_event()["typed"], 30)
 
 
 class Backfill(Base):

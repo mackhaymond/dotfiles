@@ -8,16 +8,21 @@ the estimator from every finished task, so the next estimate is better.
 
   agent-time estimate --kind K --size S [--agents N] [--level job|unit]
   agent-time start "<what>" --kind K --size S|--calls N [--agents N] [--parent ID]
-  agent-time etr [ID] --pct P            minutes left (one number, for progress etr=)
+  agent-time etr [ID] --pct P [--until U] [--typed E]   minutes left (one number, for progress etr=)
   agent-time done [ID]                   measure, record, compare with the estimate
   agent-time abandon [ID] [--reason R]   never enters the fit
   agent-time list                        open tasks
   agent-time stats                       what the model has learned, how calibrated it is
   agent-time backfill [--since DATE]     seed from subagent transcripts + progress logs
 
-AUTOMATIC. The progress hooks in tmux-mcp open a job at each of Mack's own
-prompts (closing the session's previous one) and a unit at each
-SubagentStart, closed at SubagentStop (see load_tasks). `start` then only
+AUTOMATIC. The progress hooks in tmux-mcp open a job at Mack's own prompt
+when the tab had finished (closing the session's previous one); while its
+task is still running (mid-turn, subagents or tab children out, waiting with
+`until`) his prompt continues the open job instead (an auto_continue line;
+the rule is in progress-hooks.ts, JOB CONTINUITY). They open a unit at each
+SubagentStart, closed at SubagentStop (see load_tasks). A tab child's jobs
+carry spawn / parent_sid / parent_win: they become units of the parent's
+open job (tab_child). `start` then only
 DESCRIBES the task the hooks opened; explicit start/done still work and win.
 Closed tasks are measured lazily (finalize) by the next agent-time call; an
 auto job with no work for AUTO_IDLE_S closes at its last work; under
@@ -57,9 +62,20 @@ clipped so one bad record cannot drag a bucket. The spread is the pooled log
 residual s.d. per level, shrunk to SIGMA0. The range is the lognormal p25-p75
 (p10, p90). With no records it reproduces the prior; every done task moves it.
 ETR = the model's median remaining time GIVEN the measured elapsed time
-(lognormal conditional), blended with the pace (elapsed x (100-pct)/pct,
-weighted by pct), times a correction factor learned from past checkpoints
-(actual remaining / predicted), shrunk toward 1.
+(lognormal conditional), blended with the pace, times a correction factor
+learned from past checkpoints (actual remaining / predicted), shrunk toward 1.
+  Pace trusts only progress seen INSIDE the task: from its first pct
+  checkpoint P0 at active time e0 (re-based at a drop in pct), pace =
+  (e - e0) x (100-P)/(P-P0), used once P-P0 >= PACE_MIN_DP and e-e0 >=
+  PACE_MIN_MIN, weighted (P-P0)/(100-P0). A task whose first report is past
+  JOINED_P0 was joined in progress: the model term is then the median total
+  x (100-P)/100, not conditioned on a tiny elapsed time.
+  Waiting on children (--until U, or open units / tab-child jobs of the task,
+  or tab children in agent-spawn's registry): the ETR is at least the
+  largest child ETR (its latest logged ETR minus the time since, floor 1)
+  plus the parent's own share after them, own x (100-U)/(100-P).
+  The agent's typed etr (--typed) is a sanity anchor: an answer under a
+  quarter or over 4x of it becomes their geometric mean (both logged).
 
 Files (mode 0600): $AGENT_TIME_DIR (default ~/.local/state/agent-time)
   tasks.jsonl     events: start, etr, done, abandon (append-only)
@@ -101,6 +117,13 @@ ETR_FINALIZE_S = 0.3                  # etr (on the progress tool's clock) final
 WAKE_GAP_MAX_S = 30 * 60             # a non-Mack wake vouches for at most this much idle
 SLEEP_LEAD_S = 300                   # a mac-vitals gap starts at the last sample before sleep
 MIN_MIN = 0.25
+PACE_MIN_DP = 5.0                    # pace needs this many points of pct seen inside the task ...
+PACE_MIN_MIN = 3.0                   # ... over at least this many active minutes
+JOINED_P0 = 15.0                     # a first report past this: the task was joined in progress
+KID_FRESH_S = 2 * 3600               # a child's ETR older than this says nothing
+TAB_KID_MAX_AGE_S = 12 * 3600        # a tab child's turn sent longer ago is not at work
+SPAWN_FINAL = ("done", "failed", "gone", "cancelled", "detached", "paused")
+TYPED_X = 4.0                        # typed etr anchor: outside [typed/X, typed*X] -> geometric mean
 
 # PRIOR, in log minutes. Units: the skill's calibration (1,228 subagent runs,
 # 2026-10-15..12-04): minutes by tool calls (<20: 2, 20-50: 5.5, 50-100: 11.5,
@@ -258,11 +281,103 @@ def sid_for_win(win):
     return None
 
 
+# ── agent-spawn's registry (tab children) ────────────────────────────────────
+
+def spawn_dir():
+    return (os.environ.get("AGENT_SPAWN_DIR") or os.environ.get("AGENT_SPAWN_STATE")
+            or os.path.expanduser("~/.local/state/agent-spawn"))
+
+
+SPAWN_ID_RE = re.compile(r"s-[a-z0-9]{4,24}")
+_META = {}
+
+
+def spawn_meta(sid_):
+    """A tab child's meta.json (dict), or {}. Cached per run."""
+    if not isinstance(sid_, str) or not SPAWN_ID_RE.fullmatch(sid_):
+        return {}
+    if sid_ not in _META:
+        try:
+            p = os.path.join(spawn_dir(), sid_, "meta.json")
+            if os.path.getsize(p) > 256 * 1024:
+                raise OSError
+            with open(p) as f:
+                m = json.load(f)
+            _META[sid_] = m if isinstance(m, dict) else {}
+        except (OSError, ValueError):
+            _META[sid_] = {}
+    return _META[sid_]
+
+
+def tab_kids(parent_sid, parent_win, t_now):
+    """Tab children of a session/window still at work: [{spawn, win, sid,
+    sent_at}] (not closed, last turn not final, sent in TAB_KID_MAX_AGE_S)."""
+    out = []
+    if not parent_sid and not parent_win:
+        return out
+    try:
+        names = os.listdir(spawn_dir())
+    except OSError:
+        return out
+    for n in names:
+        if not SPAWN_ID_RE.fullmatch(n):
+            continue
+        try:
+            if os.path.getmtime(os.path.join(spawn_dir(), n, "meta.json")) < t_now - TAB_KID_MAX_AGE_S:
+                continue
+        except OSError:
+            continue
+        m = spawn_meta(n)
+        if not m or m.get("closed_at"):
+            continue
+        p, c = m.get("parent") or {}, m.get("child") or {}
+        turns = m.get("turns") or [{}]
+        last = turns[-1] if isinstance(turns[-1], dict) else {}
+        psid = p.get("session_id") or last.get("parent_session_id")
+        if not ((parent_sid and psid == parent_sid) or (parent_win and p.get("window") == parent_win)):
+            continue
+        if last.get("status") in SPAWN_FINAL:
+            continue
+        try:
+            sent = float(last.get("sent_at") or m.get("created") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not t_now - TAB_KID_MAX_AGE_S <= sent <= t_now:
+            continue
+        out.append({"spawn": n, "win": c.get("window") or None, "sid": c.get("session_id") or None, "sent_at": sent})
+    return out
+
+
 # ── the task log ─────────────────────────────────────────────────────────────
 
+def _jobish(t):
+    """A tab's own task: a job, or a tab child's (a unit of its parent's job,
+    but opened and closed by its own session's prompts like a job)."""
+    return t["level"] == "job" or bool(t.get("tab_child"))
+
+
 def _open_jobs_of(tasks, sid):
-    return [t for t in tasks.values() if t["status"] == "open" and t["level"] == "job"
+    return [t for t in tasks.values() if t["status"] == "open" and _jobish(t)
             and not t.get("agent_id") and sid and t.get("sid") == sid]
+
+
+def _link_tab_child(t, tasks):
+    """A hook-opened job of a tab child (spawn / parent_sid / parent_win):
+    a unit of its parent's newest open job (or the parent's own tab-child
+    unit, for a grandchild)."""
+    psid, pwin = t.get("parent_sid"), t.get("parent_win")
+    if t.get("spawn") and not (psid or pwin):
+        m = spawn_meta(t["spawn"])
+        psid = (m.get("parent") or {}).get("session_id")
+        pwin = (m.get("parent") or {}).get("window")
+        t.setdefault("win", (m.get("child") or {}).get("window"))
+    if not (psid or pwin):
+        return
+    t["tab_child"], t["level"] = True, "unit"
+    ups = [j for j in tasks.values() if j["status"] == "open" and not j.get("agent_id") and _jobish(j)
+           and j["id"] != t["id"] and ((psid and j.get("sid") == psid) or (pwin and j.get("win") == pwin))]
+    if ups:
+        t["parent"] = max(ups, key=lambda j: j["ts"])["id"]
 
 
 def load_tasks(finalize_budget=None):
@@ -271,9 +386,12 @@ def load_tasks(finalize_budget=None):
     abandoned / stale), checks (etr events) and the done event.
 
     Auto events come from the progress hooks (tmux-mcp, src/progress-hooks.ts):
-      auto_open job   Mack's own prompt (no subagent of the session running):
-                      every open job of that session closes NOW (status
-                      closing), then a new job opens.
+      auto_open job   Mack's own prompt with the tab finished: every open
+                      job of that session closes NOW (status closing), then
+                      a new job opens (a tab child's: a unit of its
+                      parent's job, tab_child, see _link_tab_child).
+      auto_continue   Mack's prompt while the task still runs: no-op here
+                      (no id; why = the hooks' reasons).
       auto_open unit  SubagentStart (agent_id; round 2+ = a resumed agent).
       auto_close      SubagentStop: its open unit closes now.
     A closing task is measured and written as done by finalize()."""
@@ -296,6 +414,8 @@ def load_tasks(finalize_budget=None):
                 if t["level"] == "job":
                     for j in _open_jobs_of(tasks, t.get("sid")):
                         j["status"], j["close"] = "closing", {"ts": t["ts"], "why": "next prompt"}
+                    if t.get("spawn") or t.get("parent_sid") or t.get("parent_win"):
+                        _link_tab_child(t, tasks)
                 else:
                     for u in tasks.values():  # a previous round that never stopped
                         if u["status"] == "open" and u.get("agent_id") and u["agent_id"] == t.get("agent_id"):
@@ -359,7 +479,7 @@ def finalize(tasks, budget=None):
     t_now = now()
     todo = [t for t in tasks.values() if t["status"] == "closing"]
     for t in tasks.values():
-        if (t["status"] == "open" and t.get("auto") and t["level"] == "job" and t.get("sid")
+        if (t["status"] == "open" and t.get("auto") and _jobish(t) and t.get("sid")
                 and t_now - t["ts"] > AUTO_IDLE_S):
             last = last_activity(t["sid"], float(t["ts"]))
             if t_now - last > AUTO_IDLE_S:
@@ -759,27 +879,35 @@ def etr_correction(tasks):
     return math.exp(num / (den + CORR_N0)), n
 
 
-def remaining(mu, sd, elapsed_min, pct, corr):
-    """Minutes left: conditional median of a lognormal given T > elapsed,
-    blended with pace by pct, times the learned correction."""
+def remaining(mu, sd, elapsed_min, pct, corr, p0=0.0, e0=0.0, joined=False):
+    """Minutes left: conditional median of a lognormal given T > elapsed
+    (joined: the median total scaled by (100-pct)/100), blended with the pace
+    seen inside the task (from pct p0 at active minute e0), times the learned
+    correction."""
     e = max(elapsed_min, 0.0)
     sd = max(sd, 0.05)
-    z = (math.log(e) - mu) / sd if e > 0 else -math.inf
-    surv = ND.cdf(-z) if e > 0 else 1.0     # P(T > e), accurate far into the tail
-    if surv > 1e-300:
-        t_med = math.exp(mu - sd * ND.inv_cdf(max(surv / 2, 5e-324))) if surv < 1 else math.exp(mu)
-        r_model = t_med - e
+    if joined and pct is not None:
+        # Joined in progress: elapsed covers only our part, so conditioning
+        # on it would claim nearly the whole task is still ahead.
+        r_model = math.exp(mu) * (100 - pct) / 100
     else:
-        r_model = 0.0
-    if z > 3:
-        # Far past the model, T | T>e has an exponential tail in log t:
-        # median remaining ~ e * (exp(sd^2 ln2 / (z sd)) - 1). Never below it.
-        r_model = max(r_model, e * math.expm1(sd * math.log(2) / z))
+        z = (math.log(e) - mu) / sd if e > 0 else -math.inf
+        surv = ND.cdf(-z) if e > 0 else 1.0     # P(T > e), accurate far into the tail
+        if surv > 1e-300:
+            t_med = math.exp(mu - sd * ND.inv_cdf(max(surv / 2, 5e-324))) if surv < 1 else math.exp(mu)
+            r_model = t_med - e
+        else:
+            r_model = 0.0
+        if z > 3:
+            # Far past the model, T | T>e has an exponential tail in log t:
+            # median remaining ~ e * (exp(sd^2 ln2 / (z sd)) - 1). Never below it.
+            r_model = max(r_model, e * math.expm1(sd * math.log(2) / z))
     r_model = max(r_model, 0.5)
     r = r_model
-    if pct is not None and pct >= 5 and e >= 0.5:
-        r_pace = max(e * (100 - pct) / pct, 0.5)
-        w = min(pct, 95) / 100
+    p0 = p0 or 0.0
+    if pct is not None and pct - p0 >= PACE_MIN_DP and e - e0 >= PACE_MIN_MIN:
+        r_pace = max((e - e0) * (100 - pct) / (pct - p0), 0.5)
+        w = min(0.95, (pct - p0) / max(100 - p0, 1.0))
         r = math.exp((1 - w) * math.log(r_model) + w * math.log(r_pace))
     # (corrected, uncorrected, model-only): the correction is learned on the
     # uncorrected number, so it never compounds on itself.
@@ -850,7 +978,7 @@ def cmd_start(a):
                  and t.get("agent_id") == me["agent_id"]]
         else:
             c = [t for t in tasks.values() if t["status"] == "open" and t.get("auto") and not t.get("labeled")
-                 and t["level"] == "job" and not t.get("agent_id")
+                 and _jobish(t) and not t.get("agent_id")
                  and ((me.get("sid") and t.get("sid") == me["sid"]) or (me.get("win") and t.get("win") == me["win"]))]
         auto = max(c, key=lambda t: t["ts"]) if c else None
     if not parent:
@@ -864,6 +992,12 @@ def cmd_start(a):
             if home:
                 ups = [t for t in tasks.values() if t["status"] == "open" and not t.get("agent_id")
                        and t.get("win") == home and (not auto or t["id"] != auto["id"])]
+                if not ups and not me.get("agent_id"):
+                    # The parent's hook-opened job knows its session, not
+                    # always its window.
+                    hsid = sid_for_win(home)
+                    ups = [t for t in tasks.values() if t["status"] == "open" and not t.get("agent_id")
+                           and hsid and t.get("sid") == hsid and (not auto or t["id"] != auto["id"])]
                 jobs = [t for t in ups if t["level"] == "job"] or ups
                 if jobs:
                     parent = max(jobs, key=lambda t: t["ts"])["id"]
@@ -901,28 +1035,128 @@ def ensure_est(t, tasks):
     return t["est"]
 
 
+def pace_baseline(t, iv, pct, el):
+    """(P0, e0 active minutes, joined) for the pace: the task's first pct
+    checkpoint, re-based at a later one that dropped PACE_MIN_DP or more
+    below the one before it (a re-plan); no checkpoint yet = this report.
+    joined: the FIRST report was past JOINED_P0."""
+    cs = sorted((c for c in t.get("checks", []) if isinstance(c.get("pct"), (int, float))), key=lambda c: c["ts"])
+    if not cs:
+        return (pct, el, pct is not None and pct > JOINED_P0)
+    base = prev = cs[0]
+    for c in cs[1:]:
+        if c["pct"] <= prev["pct"] - PACE_MIN_DP:
+            base = c
+        prev = c
+    if pct is not None and pct <= prev["pct"] - PACE_MIN_DP:
+        return (pct, el, cs[0]["pct"] > JOINED_P0)
+    return (float(base["pct"]), active_until(iv, float(base["ts"])) / 60, cs[0]["pct"] > JOINED_P0)
+
+
+def kid_etrs(t, tasks, ts):
+    """The task's children still out, with their ETR as of now: [{who, rem}].
+    Open units of the task (subagents, tab-child tasks, declared units), and
+    tab children of the task's session/window in agent-spawn's registry that
+    no unit covers. A child's ETR = its latest logged one (an etr checkpoint,
+    or a progress-log line) minus the minutes since, floor 1; a child with
+    none in KID_FRESH_S says nothing."""
+    plog = read_jsonl(progress_log())
+    out, covered = [], set()
+
+    def latest(match, since=0.0):
+        best = None
+        for r in plog:
+            rts, e = r.get("ts"), r.get("etr")
+            if (isinstance(rts, (int, float)) and isinstance(e, (int, float)) and since <= rts <= ts and match(r)
+                    and (best is None or rts > best[0])):
+                best = (float(rts), float(e))
+        return best
+
+    for c in tasks.values():
+        if c.get("parent") != t["id"] or c["status"] != "open":
+            continue
+        best = None
+        for ck in c.get("checks", []):
+            if isinstance(ck.get("pred"), (int, float)) and (best is None or ck["ts"] > best[0]):
+                best = (float(ck["ts"]), float(ck["pred"]))
+        if c.get("agent_id"):
+            lg = latest(lambda r: r.get("agent_id") == c["agent_id"], c["ts"])
+        else:
+            lg = latest(lambda r: not r.get("agent_id") and ((c.get("win") and r.get("win") == c["win"]) or
+                                                            (c.get("sid") and r.get("sid") == c["sid"])), c["ts"])
+        if lg and (best is None or lg[0] > best[0]):
+            best = lg
+        if c.get("win"):
+            covered.add(c["win"])
+        if c.get("sid"):
+            covered.add(c["sid"])
+        if best and ts - best[0] <= KID_FRESH_S:
+            out.append({"who": c["id"], "rem": max(1.0, best[1] - (ts - best[0]) / 60)})
+    if not t.get("agent_id"):
+        for k in tab_kids(t.get("sid"), t.get("win"), ts):
+            if (k["win"] and k["win"] in covered) or (k["sid"] and k["sid"] in covered):
+                continue
+            lg = latest(lambda r: not r.get("agent_id") and ((k["win"] and r.get("win") == k["win"]) or
+                                                            (k["sid"] and r.get("sid") == k["sid"])), k["sent_at"])
+            if lg and ts - lg[0] <= KID_FRESH_S:
+                out.append({"who": k["spawn"], "rem": max(1.0, lg[1] - (ts - lg[0]) / 60)})
+    return out
+
+
 def cmd_etr(a):
     me = ident(a)
     tasks = load_tasks(finalize_budget=ETR_FINALIZE_S)
     t = find_open(tasks, me, a.id)
     if t["status"] != "open":
         die(1, f"{t['id']} is {t['status']}")
+    if (not t.get("win") and me.get("win") and not me.get("agent_id") and not t.get("agent_id")
+            and me.get("sid") and t.get("sid") == me["sid"]):
+        # A hook-opened job knows its session only: learn its tab once, so
+        # its reports, its current turn and its tab children are found by window.
+        t["win"] = me["win"]
+        append_event({"ev": "label", "id": t["id"], "ts": round(now(), 1), "win": me["win"]})
     est = ensure_est(t, tasks)
     ts = now()
     m = measure_task(t, tasks, me, ts)
     el = m["active_s"] / 60
     corr, ncorr = etr_correction(tasks)
-    r, raw, r_model = remaining(est["mu"], est["sigma"], el, a.pct, corr)
+    p0, e0, joined = pace_baseline(t, m["iv"], a.pct, el)
+    r, raw, r_model = remaining(est["mu"], est["sigma"], el, a.pct, corr, p0=p0, e0=e0, joined=joined)
+    own = final = r
+    kids = kid_etrs(t, tasks, ts)
+    if kids:
+        # Waiting on children: at least the slowest of them, plus our share after them.
+        p = a.pct if a.pct is not None else 0.0
+        share = own * (100 - a.until) / max(100 - p, 1.0) if a.until is not None and a.until > p else 0.0
+        final = max(own, max(k["rem"] for k in kids) + share)
     ev = {"ev": "etr", "id": t["id"], "ts": round(ts, 1), "pct": a.pct, "elapsed": round(el, 2),
-          "pred": round(r, 2), "raw": round(raw, 2), "model": round(r_model, 2), "corr": round(corr, 3)}
+          "pred": round(final, 2), "raw": round(raw, 2), "model": round(r_model, 2), "corr": round(corr, 3),
+          "p0": p0, "e0": round(e0, 2)}
+    if joined:
+        ev["joined"] = True
+    if a.until is not None:
+        ev["until"] = a.until
+    if kids:
+        ev["own"] = round(own, 2)
+        ev["kids"] = [{"who": k["who"], "rem": round(k["rem"], 1)} for k in kids[:8]]
     if a.typed is not None:
         ev["typed"] = a.typed
+        if a.typed > 0 and (final < a.typed / TYPED_X or final > a.typed * TYPED_X):
+            # Far from the agent's own number: neither is trusted alone.
+            ev["agent_time"] = round(final, 2)
+            final = math.sqrt(max(final, MIN_MIN) * a.typed)
+            ev["pred"], ev["blend"] = round(final, 2), True
     append_event(ev)
     if a.json:
-        print(json.dumps({"id": t["id"], "etr": round(r, 1), "elapsed": round(el, 1), "model": round(r_model, 1),
-                          "corr": round(corr, 3), "corr_n": ncorr}))
+        out = {"id": t["id"], "etr": round(final, 1), "elapsed": round(el, 1), "model": round(r_model, 1),
+               "corr": round(corr, 3), "corr_n": ncorr, "own": round(own, 1)}
+        if kids:
+            out["kids"] = ev["kids"]
+        if ev.get("blend"):
+            out["blend"], out["agent_time"] = True, ev["agent_time"]
+        print(json.dumps(out))
     else:
-        print(max(1, round(r)))
+        print(max(1, round(final)))
 
 
 def measure_task(t, tasks, me, ts):
@@ -934,9 +1168,10 @@ def measure_task(t, tasks, me, ts):
 
 def close_children(tasks, parent_id, ts):
     """Open units under a finished task (at any depth) never got a done:
-    they are dropped, not guessed."""
+    they are dropped, not guessed. A tab child's task is not: its own
+    session's next prompt (or idleness) closes and measures it."""
     for c in tasks.values():
-        if c.get("parent") == parent_id and c["status"] in ("open", "stale"):
+        if c.get("parent") == parent_id and c["status"] in ("open", "stale") and not c.get("tab_child"):
             append_event({"ev": "abandon", "id": c["id"], "ts": round(ts, 1), "reason": "orphaned: parent closed"})
             c["status"] = "abandoned"
             close_children(tasks, c["id"], ts)
@@ -1269,7 +1504,8 @@ def main(argv=None):
     p = sub.add_parser("etr", help="minutes left, for progress(etr=...)")
     p.add_argument("id", nargs="?")
     p.add_argument("--pct", type=float, help="how far the task is, 0-99")
-    p.add_argument("--typed", type=float, help="the agent's own guess (logged for calibration)")
+    p.add_argument("--typed", type=float, help="the agent's own guess (logged; a sanity anchor)")
+    p.add_argument("--until", type=float, help="the report's until: the %% reached once its children are done")
     p.add_argument("--json", action="store_true")
     who(p)
     p = sub.add_parser("done", help="mark done; the time is measured")
