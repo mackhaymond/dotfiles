@@ -43,8 +43,10 @@ class Watchdog(unittest.TestCase):
         con.commit()
         con.close()
 
-    def run_dog(self, *args):
-        e = dict(os.environ, MAC_VITALS_DB=self.db, MAC_VITALS_NOTIFY_CMD=self.hook, HOME=self.tmp, TZ="America/Los_Angeles")
+    def run_dog(self, *args, woke_ago=86400):
+        # the Mac has been awake a day unless a test says otherwise (the real wake time would make tests flaky)
+        e = dict(os.environ, MAC_VITALS_DB=self.db, MAC_VITALS_NOTIFY_CMD=self.hook, HOME=self.tmp,
+                 TZ="America/Los_Angeles", MAC_VITALS_WAKE_TS=str(int(time.time()) - woke_ago))
         t0 = time.time()
         p = subprocess.run([PY, BIN, "watchdog"] + list(args), capture_output=True, text=True, timeout=60, env=e)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -95,6 +97,35 @@ class Watchdog(unittest.TestCase):
         self.assertFalse(os.path.exists(self.state))
         self.run_dog()
         self.assertEqual(len(self.notices()), 3)
+
+    def test_stale_right_after_a_wake_is_not_judged(self):
+        # 2026-12-05 08:39: the watchdog ran in a dark wake, saw the record stale from the sleep, and alerted
+        now = int(time.time())
+        self.make([(now - 3 * 3600, None)])
+        out = self.run_dog(woke_ago=20)
+        self.assertIn("not judging yet", out)
+        self.assertEqual(self.notices(), [])
+        self.assertFalse(os.path.exists(self.state))
+        self.assertIn("no sample for 3 hours", self.run_dog(woke_ago=30 * 60))   # awake 30 min: a real outage
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_wake_during_an_outage_keeps_it_open(self):
+        now = int(time.time())
+        self.make([(now - 3 * 3600, None)])
+        self.run_dog()
+        with open(self.state) as fh:
+            st = json.load(fh)
+        self.assertIn("not judging yet", self.run_dog(woke_ago=60))
+        with open(self.state) as fh:
+            self.assertEqual(json.load(fh), st, "a wake must neither close nor restart the outage")
+        self.assertEqual(len(self.notices()), 1, "no all-clear and no second alert")
+
+    def test_a_wake_does_not_hide_other_problems(self):
+        now = int(time.time())
+        self.make([(now - 300 * i - 5, "battery failed: boom") for i in range(12)])
+        self.assertIn("missing data", self.run_dog(woke_ago=60))
+        self.make([])
+        self.assertIn("no samples have been recorded", self.run_dog(woke_ago=60))
 
     def test_just_inside_the_stale_limit_is_healthy(self):
         self.make([(int(time.time()) - 20 * 60, None)])

@@ -152,6 +152,40 @@ def libc():
     return _libc
 
 
+def sysctl_raw(name, size=64):
+    """sysctlbyname(3) in-process: the raw bytes of one value (no fork; the sampler runs 288 times a day)."""
+    fn = libc().sysctlbyname
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(size)
+    n = ctypes.c_size_t(size)
+    if fn(name.encode(), buf, ctypes.byref(n), None, 0) != 0:
+        raise OSError("sysctlbyname(%s) failed" % name)
+    return buf.raw[:n.value]
+
+
+def sysctl_num(name):
+    """An integer sysctl (int or int64). Falls back to forking sysctl(8) if the in-process call fails."""
+    try:
+        raw = sysctl_raw(name)
+        if len(raw) in (4, 8):
+            return int.from_bytes(raw, sys.byteorder, signed=True)
+    except (OSError, AttributeError):
+        pass
+    return int(sysctl(name))
+
+
+def sysctl_time(name):
+    """The seconds of a struct timeval sysctl (kern.boottime, kern.waketime); falls back to sysctl(8)."""
+    try:
+        raw = sysctl_raw(name)
+        if len(raw) == 16:
+            return int.from_bytes(raw[:8], sys.byteorder, signed=True)
+    except (OSError, AttributeError):
+        pass
+    return int(sysctl(name).split("sec = ")[1].split(",")[0])
+
+
 def cpu_ticks():
     # host_statistics(HOST_CPU_LOAD_INFO): cumulative user/system/idle/nice
     # ticks summed over all CPUs since boot (uint32, wraps; report handles it).
@@ -200,6 +234,12 @@ def vm():
 
 
 def swap_used():
+    try:  # struct xsw_usage {u64 total, avail, used; u32 pagesize; boolean_t encrypted}
+        raw = sysctl_raw("vm.swapusage")
+        if len(raw) == 32:
+            return int.from_bytes(raw[16:24], sys.byteorder)
+    except (OSError, AttributeError):
+        pass
     s = sysctl("vm.swapusage")  # total = 7168.00M  used = 5876.75M  free = ...
     val = s.split("used = ")[1].split()[0]
     mult = {"K": 1024, "M": 1024 ** 2, "G": GB}[val[-1]]
@@ -363,18 +403,18 @@ def collect_sample():
             errors.append("%s: %s" % (label, e))
 
     def basics():
-        row["boot_ts"] = int(sysctl("kern.boottime").split("sec = ")[1].split(",")[0])
-        row["ncpu"] = int(sysctl("hw.ncpu"))
-        row["mem_total"] = int(sysctl("hw.memsize"))
+        row["boot_ts"] = sysctl_time("kern.boottime")
+        row["ncpu"] = sysctl_num("hw.ncpu")
+        row["mem_total"] = sysctl_num("hw.memsize")
         row["load1"], row["load5"], row["load15"] = map(float, os.getloadavg())
-        row["pressure"] = int(sysctl("kern.memorystatus_vm_pressure_level"))
+        row["pressure"] = sysctl_num("kern.memorystatus_vm_pressure_level")
 
     def cpu():
         row["cpu_user"], row["cpu_sys"], row["cpu_idle"], row["cpu_nice"] = cpu_ticks()
 
     def cores():
         row["core_ticks"] = json.dumps(core_ticks())
-        row["n_ecores"] = int(sysctl("hw.perflevel1.logicalcpu"))
+        row["n_ecores"] = sysctl_num("hw.perflevel1.logicalcpu")
 
     def disk():
         st = os.statvfs("/System/Volumes/Data")
@@ -1696,30 +1736,53 @@ WATCH_RENOTIFY = 24 * 3600   # repeat the alert once a day while the problem las
 WATCH_PARTIAL_N = 12         # this many consecutive partial samples (an hour) is a problem
 
 
+def last_wake():
+    """When the Mac last woke (dark wakes count) or booted, unix seconds; None if unknown.
+    MAC_VITALS_WAKE_TS overrides it (tests)."""
+    env = os.environ.get("MAC_VITALS_WAKE_TS")
+    if env:
+        return int(env)
+    try:
+        return max(sysctl_time("kern.waketime"), sysctl_time("kern.boottime"))
+    except Exception:
+        return None
+
+
 def watchdog_problem():
-    """One line describing what is wrong with the recording, or None."""
+    """(one line describing what is wrong with the recording, or None; True when that line is a stale record)."""
     try:
         db = open_ro()
         try:
             s = build_status(db)
             if s["last_ts"] is None:
-                return "no samples have been recorded"
+                return "no samples have been recorded", False
             if not s["healthy"]:
                 return "no sample for %s (last one %s)" % (
-                    human_age(s["age_s"]), time.strftime("%b %-d %H:%M", time.localtime(s["last_ts"])))
+                    human_age(s["age_s"]), time.strftime("%b %-d %H:%M", time.localtime(s["last_ts"]))), True
             try:
                 rows = db.execute("SELECT errors FROM sample ORDER BY ts DESC LIMIT ?", (WATCH_PARTIAL_N,)).fetchall()
             except sqlite3.OperationalError:
                 rows = []
             if len(rows) == WATCH_PARTIAL_N and all(r[0] for r in rows):
-                return "every sample in the last hour is missing data (%s)" % str(rows[0][0])[:120]
-            return None
+                return "every sample in the last hour is missing data (%s)" % str(rows[0][0])[:120], False
+            return None, False
         finally:
             close_ro()
     except ApiError as e:
-        return "cannot read the database (%s)" % e.message
+        return "cannot read the database (%s)" % e.message, False
     except Exception as e:
-        return "cannot read the database (%s: %s)" % (type(e).__name__, e)
+        return "cannot read the database (%s: %s)" % (type(e).__name__, e), False
+
+
+def just_woke():
+    """Seconds since the Mac woke when that is under the stale limit, else None. Snapshots are taken only
+    while awake, so a stale record this soon after a wake (often a minute-long dark wake in the night)
+    says nothing yet about the sampler."""
+    w = last_wake()
+    if w is None:
+        return None
+    since = int(time.time()) - w
+    return since if 0 <= since < STALE_AFTER else None
 
 
 def human_age(sec):
@@ -1759,8 +1822,9 @@ def watchdog_notify(title, text):
 def watchdog_main(argv):
     """Run hourly by its own LaunchAgent: alert when the sampler has stopped recording.
 
-    A stale record right after a long sleep is normal (both jobs wake together),
-    so a stale reading first kicks the sampler and looks again before alerting.
+    A stale record right after a sleep is normal (both jobs wake together, often
+    in a short dark wake), so a stale record is judged only once the Mac has been
+    awake 25 minutes; then it first kicks the sampler and looks again before alerting.
     One alert when a problem starts, one a day while it lasts, one when it ends."""
     dry = "--dry-run" in argv
     if any(a in ("-h", "--help", "help") for a in argv):
@@ -1771,15 +1835,21 @@ def watchdog_main(argv):
         print("watchdog: test alert sent")
         return 0
     live = not os.environ.get("MAC_VITALS_DB")
-    problem = watchdog_problem()
-    if problem and live and not dry:
+    problem, stale = watchdog_problem()
+    woke = just_woke() if stale else None
+    if problem and woke is None and live and not dry:
         try:
             subprocess.run(["/bin/launchctl", "kickstart", "gui/%d/%s" % (os.getuid(), LABEL)],
                            capture_output=True, timeout=10)
         except Exception:
             pass
-        time.sleep(45)
-        problem = watchdog_problem()
+        time.sleep(45)  # the Mac can sleep in here; just_woke() below then sees the new wake
+        problem, stale = watchdog_problem()
+        woke = just_woke() if stale else None
+    if woke is not None:
+        # Neither an alert nor an all-clear: the state (an outage already reported) stays as it is.
+        print("watchdog: %s, but the Mac woke %s ago; not judging yet" % (problem, human_age(woke)))
+        return 0
     if problem and live and not launchd_state()["loaded"]:
         problem += "; its LaunchAgent is not loaded"
     try:

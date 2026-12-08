@@ -2527,6 +2527,14 @@ class SampleTest(Base):
                   "disk_used", "swapouts"):
             self.assertIsNotNone(new[k], "%s missing in a real sample (errors: %s)" % (k, new["errors"]))
         self.assertEqual(new["mem_total"] % PAGE, 0)
+        # the in-process sysctl reads agree with sysctl(8)
+        sc = lambda n: subprocess.run(["/usr/sbin/sysctl", "-n", n], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(new["ncpu"], int(sc("hw.ncpu")))
+        self.assertEqual(new["mem_total"], int(sc("hw.memsize")))
+        self.assertEqual(new["n_ecores"], int(sc("hw.perflevel1.logicalcpu")))
+        self.assertEqual(new["boot_ts"], int(sc("kern.boottime").split("sec = ")[1].split(",")[0]))
+        self.assertIn(new["pressure"], (1, 2, 4))
+        self.assertGreaterEqual(new["swap_used"], 0)
         # the second and third samples are an interval with the first, so top_cpu is there
         self.assertIsNotNone(new["top_cpu"], "top_cpu missing on a follow-up sample (errors: %s)" % new["errors"])
         # the sidecar lives next to the DB in use, not in the default directory
