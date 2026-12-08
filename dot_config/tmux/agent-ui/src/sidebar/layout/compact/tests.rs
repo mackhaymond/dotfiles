@@ -1431,12 +1431,12 @@ fn the_rail_gives_the_number_a_spare_row() {
     }
 }
 
-/// COMPACT: a working card's ETR right before its number (`~12m 42`: the
-/// number keeps its column), only where the first row still keeps the name
-/// ETR_NAME_ROOM cells and the card keeps its height; at 14 columns it is
-/// the first thing to go (the number stays). Past its deadline, peach.
+/// COMPACT: a working card's ETR right before its number (`~12m 42`),
+/// always shown: on the first row where that row still keeps the name
+/// ETR_NAME_ROOM cells and the card keeps its height (20 columns), else on
+/// a row of its own under the name (14 columns). Past its deadline, peach.
 #[test]
-fn compact_shows_the_etr_where_it_has_room() {
+fn compact_always_shows_the_etr() {
     let mut rows = progress_rows();
     let eta = |y: &mut String, at: i64| {
         let mut c: Vec<String> = y.split('\x1f').map(String::from).collect();
@@ -1448,31 +1448,39 @@ fn compact_shows_the_etr_where_it_has_room() {
     eta(&mut rows[1], NOW + 720);
     eta(&mut rows[6], NOW + 720);
     let v = view_of_rows(rows.clone(), "@9");
-    let first = |w: u16, win: &str| {
+    // (which of the card's rows, its text, its last inked segment, its segments)
+    let row = |w: u16, win: &str, last: bool| {
         let f = layout(&v, w, 40, &opts(Mode::Compact));
-        let y = rows_of(&f, win)[0];
-        (texts(&f)[y].clone(), f.rows[y].segs.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap())
+        let ys = rows_of(&f, win);
+        let y = if last { *ys.last().unwrap() } else { ys[0] };
+        (ys.len(), texts(&f)[y].clone(), f.rows[y].segs.iter().rev().find(|s| !s.text.trim().is_empty()).cloned().unwrap(), f.rows[y].segs.clone())
     };
-    let (t, s) = first(14, "@2");
-    assert!(t.ends_with(" 42") && !t.contains('~'), "{t:?}");
-    assert_eq!(s, bold("42", "sky"));
-    let (t, s) = first(20, "@2");
-    assert!(t.ends_with(" ~12m 42"), "{t:?}");
+    // 14 columns: the name alone on the first row, the stat row under it.
+    let (n, t, ..) = row(14, "@2", false);
+    assert!(n >= 2 && !t.contains('~') && !t.contains("42"), "{n} {t:?}");
+    let (_, t, s, segs) = row(14, "@2", true);
     println!("|{t}|");
+    assert!(t.ends_with(" ~12m 42") && t.trim() == "~12m 42", "{t:?}");
+    assert_eq!((dwidth(&t), s), (14, bold("42", "sky")));
+    assert!(segs.contains(&seg(" ~12m", "sky")));
+    // 20 columns: on the first row, the card no taller for it.
+    let (_, t, s, segs) = row(20, "@2", false);
+    assert!(t.ends_with(" ~12m 42"), "{t:?}");
     assert_eq!((dwidth(&t), s), (20, bold("42", "sky")));
-    let segs = |w: u16, win: &str| {
+    assert!(segs.contains(&seg(" ~12m", "sky")));
+    for w in [14, 20] {
         let f = layout(&v, w, 40, &opts(Mode::Compact));
-        f.rows[rows_of(&f, win)[0]].segs.clone()
-    };
-    assert!(segs(20, "@2").contains(&seg(" ~12m", "sky")));
-    assert!(!first(20, "@7").0.contains('~'), "{:?}", first(20, "@7").0);
+        assert!(rows_of(&f, "@7").iter().all(|y| !texts(&f)[*y].contains('~')), "{:#?}", texts(&f));
+    }
     // Over its deadline: peach.
     eta(&mut rows[1], NOW - 5);
     let v = view_of_rows(rows, "@9");
-    let f = layout(&v, 20, 40, &opts(Mode::Compact));
-    let y = rows_of(&f, "@2")[0];
-    assert!(f.rows[y].segs.contains(&seg(" +1m", "peach")), "{:?}", f.rows[y].segs);
-    assert!(texts(&f)[y].ends_with(" +1m 42"), "{:?}", texts(&f)[y]);
+    for w in [14u16, 20] {
+        let f = layout(&v, w, 40, &opts(Mode::Compact));
+        let y = *rows_of(&f, "@2").iter().find(|y| texts(&f)[**y].contains('+')).unwrap();
+        assert!(f.rows[y].segs.contains(&seg(" +1m", "peach")), "{:?}", f.rows[y].segs);
+        assert!(texts(&f)[y].ends_with(" +1m 42"), "{:?}", texts(&f)[y]);
+    }
     for w in 10u16..=30 {
         for h in [10u16, 40] {
             check_shape(&layout(&v, w, h, &opts(Mode::Compact)), w, h, "etr compact");
@@ -1480,11 +1488,13 @@ fn compact_shows_the_etr_where_it_has_room() {
     }
 }
 
-/// COMPACT: the ETR never changes a card's height (it would re-wrap the
-/// name: dropped) and never moves its number: at every width each card has
-/// as many rows, and its number sits in the same column, as without it.
+/// COMPACT: at every width a working card with an ETR shows it exactly
+/// once, right before its number, and the number is the one the card shows
+/// without an ETR. On the first row the card is no taller for it; on the
+/// stat row the name has the first row to itself. With no rows to spare the
+/// card is its one row again, the number at its end.
 #[test]
-fn compact_etr_keeps_height_and_column() {
+fn compact_etr_sits_before_the_number_at_every_width() {
     let base = progress_rows();
     let mut rows = base.clone();
     let k = crate::tmux::FIELDS.iter().position(|f| *f == "progress_eta").unwrap();
@@ -1494,19 +1504,35 @@ fn compact_etr_keeps_height_and_column() {
         rows[i] = c.join("\x1f");
     }
     let (plain, with) = (view_of_rows(base, "@9"), view_of_rows(rows, "@9"));
-    let mut shown = 0;
+    let (mut inline, mut under) = (0, 0);
     for w in 10u16..=30 {
         let (fp, fw) = (layout(&plain, w, 60, &opts(Mode::Compact)), layout(&with, w, 60, &opts(Mode::Compact)));
         for win in ["@2", "@3", "@4"] {
             let (yp, yw) = (rows_of(&fp, win), rows_of(&fw, win));
-            assert_eq!(yp.len(), yw.len(), "{w} {win}: {:#?} / {:#?}", texts(&fp), texts(&fw));
-            let (tp, tw) = (&texts(&fp)[yp[0]], &texts(&fw)[yw[0]]);
-            assert_eq!(dwidth(tp), dwidth(tw));
-            assert!(tw.ends_with(&tp[tp.rfind(' ').unwrap()..]), "{w} {win}: {tp:?} / {tw:?}");
-            shown += usize::from(tw.contains("~1h05"));
+            let tp = &texts(&fp)[yp[0]];
+            let num = &tp[tp.rfind(' ').unwrap()..];
+            let hits: Vec<usize> = yw.iter().copied().filter(|y| texts(&fw)[*y].contains("~1h05")).collect();
+            assert_eq!(hits.len(), 1, "{w} {win}: {:#?}", texts(&fw));
+            let t = &texts(&fw)[hits[0]];
+            assert!(t.ends_with(&format!(" ~1h05{num}")) && dwidth(t) == usize::from(w), "{w} {win}: {tp:?} / {t:?}");
+            if hits[0] == yw[0] {
+                assert_eq!(yp.len(), yw.len(), "{w} {win}: {:#?} / {:#?}", texts(&fp), texts(&fw));
+                inline += 1;
+            } else {
+                assert_eq!(hits[0], *yw.last().unwrap());
+                assert_eq!(t.trim(), format!("~1h05{num}"));
+                assert!(!texts(&fw)[yw[0]].ends_with(num), "{w} {win}: {:#?}", texts(&fw));
+                under += 1;
+            }
         }
     }
-    assert!(shown > 0);
+    assert!(inline > 0 && under > 0, "{inline} {under}");
+    // No rows to spare: one row each, the number still at its end.
+    let f = layout(&with, 14, 9, &opts(Mode::Compact));
+    for win in ["@2", "@3", "@4"] {
+        let ys = rows_of(&f, win);
+        assert!(ys.len() <= 1, "{win}: {:#?}", texts(&f));
+    }
 }
 
 /// The renders the report quotes (`cargo test print_progress_compact -- --nocapture`).

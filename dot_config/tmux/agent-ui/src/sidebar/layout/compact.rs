@@ -673,20 +673,21 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         let style = move |t: String| if loud { bold(t, "text") } else { seg(t, IDLE_INK) };
         let title = short_title(a);
         let plain = card(w, cap.clone(), Vec::new(), &title, &style, pct_tail(pct));
-        // (Its ETR right before the number, where the first row keeps the
-        // name ETR_NAME_ROOM cells and the card keeps its exact shape:
-        // [`etr_tail`]. Never a row more, never more of the name cut.)
-        match etr_tail(pct, a.etr(k.now), w.saturating_sub(dwidth(&cap.text))) {
-            Some(tail) => {
-                let with = card(w, cap, Vec::new(), &title, &style, tail);
-                let shape = |c: &Card| (c.forms.iter().map(Vec::len).collect::<Vec<_>>(), c.rough.clone());
-                if shape(&with) == shape(&plain) {
-                    with
-                } else {
-                    plain
-                }
-            }
-            None => plain,
+        // Its ETR right before the number: on the first row where that row
+        // still keeps the name ETR_NAME_ROOM cells and the card keeps its
+        // exact shape ([`etr_tail`]); else on a row of its own under the
+        // name ([`stat_card`]: 14 columns never have the room). The ETR is
+        // always shown while the card has more than its one-row form.
+        let etr = a.etr(k.now);
+        let inline = etr_tail(pct, etr, w.saturating_sub(dwidth(&cap.text))).and_then(|tail| {
+            let with = card(w, cap.clone(), Vec::new(), &title, &style, tail);
+            let shape = |c: &Card| (c.forms.iter().map(Vec::len).collect::<Vec<_>>(), c.rough.clone());
+            (shape(&with) == shape(&plain)).then_some(with)
+        });
+        match (inline, pct, etr) {
+            (Some(with), ..) => with,
+            (None, Some(c), Some(e)) => stat_card(w, cap, &title, &style, plain, c, e),
+            _ => plain,
         }
     };
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
@@ -732,6 +733,31 @@ fn etr_tail(pct: Option<crate::progress::Cell>, etr: Option<crate::progress::Etr
     let (c, e) = (pct?, etr?);
     let t = vec![etr_seg(c, e, PCT_DIM), seg(" ", "text"), pct_short(c, PCT_DIM, 0)];
     (room >= width(&t) + ETR_NAME_ROOM).then_some(t)
+}
+
+/// COMPACT: a working card whose first row has no room for its ETR: the
+/// ETR and the number on a row of their own under the name, right-aligned
+/// (`   ~12m 42`), so the name keeps its whole first row. Forms: `plain`'s
+/// one row (the number alone at its end: what is left when rows run out,
+/// `rough` so [`fill`] gives the row back first), then the name on one line
+/// and on two, each with the stat row under it. `plain` itself when the
+/// card is too narrow for the stat row.
+fn stat_card(w: usize, cap: Seg, name: &str, style: &dyn Fn(String) -> Seg, plain: Card, c: crate::progress::Cell, e: crate::progress::Etr) -> Card {
+    let stat = vec![etr_seg(c, e, PCT_DIM), seg(" ", "text"), pct_short(c, PCT_DIM, 0)];
+    if w < width(&stat) {
+        return plain;
+    }
+    let under = seg(" ".repeat(dwidth(&cap.text).min(w - width(&stat))), "text");
+    let stat = Row::new(fit(w, vec![under], stat, None));
+    let named = card(w, cap, Vec::new(), name, style, Vec::new());
+    let mut out = Card { forms: vec![plain.forms[0].clone()], rough: vec![true] };
+    for (rows, rough) in named.forms.into_iter().zip(named.rough).take(2) {
+        let mut rows = rows;
+        rows.push(stat.clone());
+        out.forms.push(rows);
+        out.rough.push(rough);
+    }
+    out
 }
 
 /// A RAIL card: its one row, and, when it has a % cell, a second form with

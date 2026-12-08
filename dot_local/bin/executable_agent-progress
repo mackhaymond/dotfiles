@@ -4,7 +4,7 @@
 # tmux-mcp `progress` tool (same contract), for harnesses without tmux-mcp
 # (Codex) or a session whose MCP connection is down.
 #
-#   agent-progress <pct> [label...] [--until N] [--etr MIN]
+#   agent-progress <pct> [label...] --etr MIN [--until N]
 #
 #   pct      0-99: progress toward ending the turn with nothing still out.
 #            100 and above are clamped to 99 (the row shows a check only when
@@ -15,9 +15,8 @@
 #            value this report rises to as they finish (the parent range).
 #   --etr    MIN: the ETR, minutes left until this agent hands back to Mack
 #            (whole task, agent time). Fractions round to the minute; over
-#            1440 is 1440; negatives and non-numbers are refused. Expected
-#            on every report; without it the report is still taken, shows
-#            no ETR, and a second output line asks for it next time.
+#            1440 is 1440; negatives and non-numbers are refused. REQUIRED,
+#            like pct: a report without it is refused (exit 2).
 #
 # CONTRACT (S/build/work-orders-wave1.md, "Shared contract: @agent_progress"):
 #   window option  @agent_progress "<pct> <epoch> <turn_start> <until> <label>"
@@ -25,7 +24,7 @@
 #                  until = N or "-"
 #   window option  @agent_progress_eta "<unix seconds>": the ETR as a
 #                  DEADLINE (report epoch + MIN * 60), set in the same tmux
-#                  call; a report without --etr UNSETS it
+#                  call
 #   log            one JSON line per report, append-only, mode 0600:
 #                  ~/.local/state/agent-progress/log.jsonl ($AGENT_PROGRESS_LOG)
 #
@@ -37,12 +36,12 @@
 # command (CUA_AGENT_ID set by the pty tools) is refused. A subagent running a
 # shell that carries no CUA_AGENT_ID reads as its parent; the lib cannot tell.
 #
-# Exit: 0 reported; 2 usage (bad pct/--until/--etr, unknown option); 1 no agent
+# Exit: 0 reported; 2 usage (bad pct/--until/--etr, no --etr, unknown option); 1 no agent
 # tab could be resolved, a subagent, or tmux refused the write.
 
 set -u
 
-USAGE='usage: agent-progress <pct 0-99> [label...] [--until N] [--etr MIN]'
+USAGE='usage: agent-progress <pct 0-99> [label...] --etr MIN [--until N]'
 LABEL_MAX=48
 ETR_MAX=1440
 
@@ -116,10 +115,8 @@ if [ "$have_until" = 1 ]; then
     until=$(cap99 "${until_arg%\%}") || usage "--until must be a number $pct-99, got '$until_arg'"
     [ "$until" -ge "$pct" ] || usage "--until ($until) must be at least pct ($pct)"
 fi
-etr=""
-if [ "$have_etr" = 1 ]; then
-    etr=$(minutes "${etr_arg%m}") || usage "--etr must be the minutes left until you hand back, 0-$ETR_MAX, got '$etr_arg'"
-fi
+[ "$have_etr" = 1 ] || usage "--etr MIN is required: the minutes left until you hand back to Mack (agent time), e.g. --etr 12"
+etr=$(minutes "${etr_arg%m}") || usage "--etr must be the minutes left until you hand back, 0-$ETR_MAX, got '$etr_arg'"
 
 # Any byte >= 0x80 in $1 (byte-wise: the C locale only inside this function;
 # bash restores the caller's locale when the local goes away).
@@ -175,12 +172,8 @@ val="$pct $now $turn $until"
 [ -n "$label" ] && val="$val $label"
 # tmux ends a command at an argument ending in ";" (and strips it): "\;" keeps it.
 case "$val" in *';') val="${val%;}\\;" ;; esac
-# The ETR as a deadline, in the same tmux call: no --etr unsets the last one.
-if [ -n "$etr" ]; then
-    eta_cmd=(set-option -w -t "$AGENT_SELF_WIN" @agent_progress_eta "$((now + etr * 60))")
-else
-    eta_cmd=(set-option -uw -t "$AGENT_SELF_WIN" @agent_progress_eta)
-fi
+# The ETR as a deadline, in the same tmux call.
+eta_cmd=(set-option -w -t "$AGENT_SELF_WIN" @agent_progress_eta "$((now + etr * 60))")
 agent_self_tm set-option -w -t "$AGENT_SELF_WIN" @agent_progress "$val" \; "${eta_cmd[@]}" 2>/dev/null \
     || die 1 "tmux refused to set @agent_progress on $AGENT_SELF_WIN"
 
@@ -191,7 +184,7 @@ jl=${label//\\/\\\\}; jl=${jl//\"/\\\"}
 case "$sid" in *[!A-Za-z0-9._:-]*) sid="" ;; esac
 case "$harness" in *[!A-Za-z0-9._-]*) harness="" ;; esac
 if [ "$until" = "-" ]; then ju=null; else ju=$until; fi
-je=${etr:-null}
+je=$etr
 printf -v line '{"ts":%s,"win":"%s","pane":"%s","sid":"%s","harness":"%s","pct":%s,"until":%s,"etr":%s,"label":"%s","via":"cli"}' \
     "$now" "$AGENT_SELF_WIN" "$AGENT_SELF_PANE" "$sid" "$harness" "$pct" "$ju" "$je" "$jl"
 log=${AGENT_PROGRESS_LOG:-$HOME/.local/state/agent-progress/log.jsonl}
@@ -214,8 +207,7 @@ etr_words() {
 
 msg="progress $pct%"
 [ "$until" != "-" ] && msg="$msg (until $until%)"
-[ -n "$etr" ] && msg="$msg, $(etr_words "$etr")"
+msg="$msg, $(etr_words "$etr")"
 [ -n "$label" ] && msg="$msg: $label"
 printf '%s on %s\n' "$msg" "$AGENT_SELF_WIN"
-[ -n "$etr" ] || printf '%s\n' "Next time also pass --etr MIN: the minutes left until you hand back (agent time), so Mack sees an ETR beside your %."
 exit 0

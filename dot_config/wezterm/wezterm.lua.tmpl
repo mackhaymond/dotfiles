@@ -264,7 +264,12 @@ end
 -- pdfpane-wez sync, in the background (it serializes and coalesces its runs);
 -- `before`: a command line to run first, in the same process
 local function pdfpane_sync(active, before)
-    local env = "PDFPANE_TMUX_SOCKET=\"$1\" PDFPANE_WEZTERM=\"$3\" exec \"$2\" sync"
+    -- PATH: a WezTerm launched from the Dock has /usr/bin:/bin only, and
+    -- pdfpane-wez calls `tmux` by name: without Homebrew's bin its one tmux
+    -- read fails and the sync does nothing, silently (⌘⇧B changed the
+    -- sidebar's layout and never its width while a PDF window existed).
+    local env = "PATH=\"{{ .homebrew_prefix }}/bin:/usr/bin:/bin:/usr/sbin:/sbin\" "
+        .. "PDFPANE_TMUX_SOCKET=\"$1\" PDFPANE_WEZTERM=\"$3\" exec \"$2\" sync"
     wezterm.background_child_process {
         "/bin/sh", "-c", (before and (before .. "; ") or "") .. env,
         "pdfpane-wez", active.tmux or "", active.bin, wezterm.executable_dir .. "/wezterm",

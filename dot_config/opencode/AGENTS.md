@@ -187,6 +187,6 @@ normal file inspection. If `codegraph` is unavailable or initialization fails,
 report the issue and fall back to normal file inspection.
 <!-- CODEGRAPH_END -->
 
-## Report % done
+## Report % done and ETR
 
-Report % done toward handing back to Mack (0-99, never 100) with the tmux MCP progress tool (pct, label, until while children are out), FIRST in the same batch as a real tool call: early in any turn over a minute, at milestones, at least every ~5 min. Main agent only.
+Report % done toward handing back to Mack (0-99, never 100) and your ETR (both required: a report without etr is refused) with the tmux MCP progress tool (pct, label, etr = minutes left until you hand back, in agent time; until while children are out), FIRST in the same batch as a real tool call: early in any turn over a minute, at milestones, at least every ~5 min. Main agent only.

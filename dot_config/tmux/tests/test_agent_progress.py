@@ -90,47 +90,43 @@ class AgentProgress(unittest.TestCase):
 
     def test_sets_option_on_own_window_and_logs(self):
         before = int(time.time())
-        r = self.run_cli("40", "running", "tests")
+        r = self.run_cli("--etr=5", "40", "running", "tests")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout.strip().split("\n")
-        self.assertEqual(out[0], "progress 40%: running tests on " + self.awin)
-        # No --etr: taken, and a second line asks for one next time.
-        self.assertEqual(len(out), 2)
-        self.assertIn("--etr", out[1])
-        self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), "")
+        self.assertEqual(out, ["progress 40%, ~5m left: running tests on " + self.awin])
         pct, epoch, rest = self.opt(self.awin).split(" ", 2)
         self.assertEqual(pct, "40")
         self.assertGreaterEqual(int(epoch), before)
         self.assertEqual(rest, "1700000000 - running tests")
         self.assertEqual(self.log_lines(), [{
             "ts": int(epoch), "win": self.awin, "pane": self.apane, "sid": SID, "harness": "claude",
-            "pct": 40, "until": None, "etr": None, "label": "running tests", "via": "cli"}])
+            "pct": 40, "until": None, "etr": 5, "label": "running tests", "via": "cli"}])
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
 
     def test_from_pty_shell_lands_on_agent_tab(self):
         # A tmux-pty-mcp shell window: TMUX_PANE is the pty's pane; the agent
         # that owns it (@pty_claude_pid) sits on the agent tab's tty.
         self.tm("set-option", "-w", "-t", self.ptywin, "@pty_claude_pid", self.apid)
-        r = self.run_cli("55", "from the pty", pane=self.ptypane)
+        r = self.run_cli("--etr=5", "55", "from the pty", pane=self.ptypane)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^55 \d+ 1700000000 - from the pty$")
         self.assertEqual(self.opt(self.ptywin), "")
 
     def test_clamps_100_and_until(self):
-        r = self.run_cli("100", "3 kids out", "--until", "120")
+        r = self.run_cli("--etr=5", "100", "3 kids out", "--until", "120")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^99 \d+ 1700000000 99 3 kids out$")
         self.log.chmod(0o644)               # an existing log with a looser mode is tightened
-        r = self.run_cli("--until=80", "40", "waiting")
+        r = self.run_cli("--etr=5", "--until=80", "40", "waiting")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 80 waiting$")
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
-        r = self.run_cli("40", "waiting", "--until", "60")   # --until after the label
+        r = self.run_cli("--etr=5", "40", "waiting", "--until", "60")   # --until after the label
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 60 waiting$")
         self.assertEqual([(l["pct"], l["until"]) for l in self.log_lines()], [(99, 99), (40, 80), (40, 60)])
 
-    def test_etr_is_a_deadline_and_no_etr_unsets_it(self):
+    def test_etr_is_a_deadline_and_no_etr_is_refused(self):
         r = self.run_cli("60", "wiring", "--etr", "12.4")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "progress 60%%, ~12m left: wiring on %s\n" % self.awin)
@@ -153,23 +149,26 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^65 \d+ 1700000000 - a;$")
         self.assertNotEqual(self.opt(self.awin, "@agent_progress_eta"), "")
-        # No --etr: the deadline goes with the old report.
+        # No --etr: refused (it is required), the last report and its deadline stand.
+        eta = self.opt(self.awin, "@agent_progress_eta")
         r = self.run_cli("70", "no estimate")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), "")
-        self.assertEqual([l["etr"] for l in self.log_lines()], [12, 13, 95, 1440, 0, 3, None])
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("--etr MIN is required", r.stderr)
+        self.assertRegex(self.opt(self.awin), r"^65 ")
+        self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), eta)
+        self.assertEqual([l["etr"] for l in self.log_lines()], [12, 13, 95, 1440, 0, 3])
 
     def test_fractional_pct_floors(self):
-        r = self.run_cli("4.5", "x", "--until", "60.9")
+        r = self.run_cli("--etr=5", "4.5", "x", "--until", "60.9")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^4 \d+ 1700000000 60 x$")
         self.assertEqual(self.log_lines()[0]["pct"], 4)
 
     def test_dash_words_inside_the_label_are_text(self):
-        r = self.run_cli("40", "check", "-h", "flag")
+        r = self.run_cli("--etr=5", "40", "check", "-h", "flag")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 - check -h flag$")
-        r = self.run_cli("40", "a", "--verbose", "b")
+        r = self.run_cli("--etr=5", "40", "a", "--verbose", "b")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^40 \d+ 1700000000 - a --verbose b$")
         self.assertEqual([l["label"] for l in self.log_lines()], ["check -h flag", "a --verbose b"])
@@ -180,7 +179,7 @@ class AgentProgress(unittest.TestCase):
 
     def test_invalid_utf8_bytes_dropped(self):
         # "\udce9" is the raw byte 0xE9 in argv (surrogateescape): latin-1 é.
-        r = self.run_cli("41", "\udce9latin1 café")
+        r = self.run_cli("--etr=5", "41", "\udce9latin1 café")
         self.assertEqual(r.returncode, 0, r.stderr)
         raw = self.tm("show-options", "-wqv", "-t", self.awin, "@agent_progress")
         self.assertRegex(raw.stdout.rstrip("\n"), r"^41 \d+ 1700000000 - latin1 café$")
@@ -188,7 +187,7 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual(self.log_lines()[0]["label"], "latin1 café")
 
     def test_strips_tab_and_newline_from_label(self):
-        r = self.run_cli("12", "a\tb\nc  é" + "x" * 60)
+        r = self.run_cli("--etr=5", "12", "a\tb\nc  é" + "x" * 60)
         self.assertEqual(r.returncode, 0, r.stderr)
         label = self.opt(self.awin).split(" ", 4)[4]
         self.assertTrue(label.startswith("a b c éx"), label)
@@ -199,18 +198,18 @@ class AgentProgress(unittest.TestCase):
     def test_usage_errors(self):
         for args in (["abc"], ["-5"], ["-0.5"], ["1e3"], ["."], [], ["40", "--until", "20"], ["40", "--until", "x"],
                      ["40", "--bogus"], ["40", "waiting", "--until"], ["40", "x", "--etr", "-3"], ["40", "--etr", "soon"],
-                     ["40", "--etr", "1e3"], ["40", "--etr", "."], ["40", "x", "--etr"]):
+                     ["40", "--etr", "1e3"], ["40", "--etr", "."], ["40", "x", "--etr"], ["40"], ["40", "x", "--until", "60"]):
             r = self.run_cli(*args)
             self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
         self.assertEqual(self.opt(self.awin), "")
         self.assertEqual(self.log_lines(), [])
 
     def test_refuses_non_agent_window_and_subagent(self):
-        r = self.run_cli("10", "x", pane=self.shpane)
+        r = self.run_cli("--etr=5", "10", "x", pane=self.shpane)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("no agent tab", r.stderr)
         self.assertEqual(self.opt(self.shwin), "")
-        r = self.run_cli("10", "x", CUA_AGENT_ID="a1b2c3")
+        r = self.run_cli("--etr=5", "10", "x", CUA_AGENT_ID="a1b2c3")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("subagent", r.stderr)
         self.assertEqual(self.opt(self.awin), "")
@@ -222,7 +221,7 @@ class AgentProgress(unittest.TestCase):
         cpane, cwin = self.new_window("main", "child")
         for k, v in {"@agent_state": "running", "@agent_kind": "codex", "@agent_parent": self.awin}.items():
             self.tm("set-option", "-w", "-t", cwin, k, v)
-        r = self.run_cli("30", "child work", pane=cpane, AGENT_ROLE="child")
+        r = self.run_cli("--etr=5", "30", "child work", pane=cpane, AGENT_ROLE="child")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(cwin), r"^30 \d+ 0 - child work$")
         self.assertEqual(self.opt(self.awin), "")
