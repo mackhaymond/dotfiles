@@ -2205,10 +2205,13 @@ order. Top to bottom:
   seed's identity; agent-ui takes any nonzero digits as a seed). The epoch
   is set back (now − ETR × P ÷ (100 − P), never before the job's start) so
   the estimate below reads P at once and grows from there. One tmux call,
-  landing only on the session's own agent window (`@agent_session_id` the
-  same, `@agent_state` set) while it has no real report or an older seed;
-  written again ~2 s later, past the indicator's new-ask unset, unless a
-  later prompt asked for another seed or the session ended. Every real
+  landing only on the session's own agent window (`@agent_state` set,
+  `@agent_session_id` empty or the same; ordinary tabs carry none, so the
+  window is found by `@agent_session_id`, then tmux-mcp's agent records,
+  then `~/.claude/sessions/<pid>.json`) while it has no real report or an
+  older seed; written again ~2 s later, past the indicator's new-ask
+  unset, only if the session still resolves to that window and no later
+  prompt asked for another seed and the session has not ended. Every real
   report (the tool, `agent-progress`) unsets `@agent_progress_seed` in its
   own call; whoever unsets `@agent_progress` (the indicator's new-ask unset
   and `clear_state`) unsets it too, and agent-refresh carries it across a
