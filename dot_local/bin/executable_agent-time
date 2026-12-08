@@ -810,7 +810,11 @@ def ident(a):
     (the progress tool passes them: no tmux lookup, fast), else whoami()."""
     if any(getattr(a, k, None) for k in ("win", "sid", "agent_id", "turn_start")):
         ts = getattr(a, "turn_start", None)
-        return {"win": a.win, "sid": a.sid, "agent_id": a.agent_id, "harness": getattr(a, "harness", None),
+        # A tab whose window has no @agent_session_id reaches us with a
+        # window and no session: the hooks' jobs are keyed by session, so
+        # look it up (a subagent, --agent-id, is found by its own id).
+        sid = a.sid or (sid_for_win(a.win) if a.win and not a.agent_id else None)
+        return {"win": a.win, "sid": sid, "agent_id": a.agent_id, "harness": getattr(a, "harness", None),
                 "turn_start": int(ts) if ts and str(ts).isdigit() else None, "parent_win": None, "model": None}
     return whoami()
 
