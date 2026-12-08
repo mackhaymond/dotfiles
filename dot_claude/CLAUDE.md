@@ -209,29 +209,31 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   still out (that finish already notifies him). Main agent only: a
   subagent or workflow agent (a tab child counts as a subagent) never runs
   it; it reports to its orchestrator, which decides.
-- **Report % done and ETR (both required, every agent).** Report how far
-  you are with the tmux MCP tool `progress(pct, label, etr)`: pct 0-99
-  (never 100), label a few words, etr the minutes left until you hand back,
-  in agent time (not human-engineer time; for anything over a few minutes
-  load the `agent-time-estimate` skill once). A report without etr is
-  refused. Update etr at each report; it may go up. Put it FIRST in the same batch as a real tool call, never on
-  its own. Report early in any turn longer than a minute, at each
-  milestone, and at least every ~5 min. A hook reminds you when a report
-  is due and refuses one tool call if you ignore the reminder.
-  - **Main agent of a tab:** the % is toward handing back to Mack, for the
-    WHOLE task. While waiting on subagents or tab children, pass `until` =
-    where you'll be when they're back: `progress(40, "3 kids out",
-    until=80, etr=25)` (etr then is the time until they are back plus your
-    own remaining work). No tmux MCP: `agent-progress <pct> "<label>"
-    --etr <min> [--until N]`.
-  - **In-process subagent or workflow agent:** report % of YOUR OWN task
-    with the same tool (if it is deferred, load it once with ToolSearch
-    `select:mcp__tmux__progress`); never the `agent-progress` CLI. Your
-    number is not shown on the tab: it is relayed to your main agent.
-  - **When a subagent's number reaches you** (a "Subagent progress" note,
-    or a `[message from @progress-relay]` wake), restate the tab's
-    whole-task % with your own `progress` call; nothing else is needed.
-  - A tab child reports on its own tab.
+- **Report % done (every agent).** `progress(pct, label)`: pct 0-99 (never
+  100), label a few words. You don't type the ETR: agent-time tracks every
+  task (Mack's ask opens a job, each subagent run a unit; time is measured,
+  not typed) and the tool's reply says which ETR it used. Pass `etr=<min>`
+  only when that reply says agent-time could not answer. Put the report
+  FIRST in a batch with a real tool call, never alone; early in any turn
+  over a minute, at each milestone, at least every ~5 min (a hook reminds,
+  then refuses one call).
+  - **Describe the task once** (over a few minutes, first batch):
+    `agent-time start "<what>" --kind
+    implement|review|research|verify|gui|other|mixed --size XS|S|M|L|XL
+    [--agents N]` (size = tool calls for the whole task, all agents: <10 /
+    10-30 / 30-80 / 80-150 / 150+). If Mack drops or redirects it:
+    `agent-time abandon --reason "<why>"`. Nothing to do at the end. For
+    any "how long" or plan, load `agent-time-estimate`.
+  - **Main agent:** the % is for the WHOLE task; while subagents or tab
+    children are out, pass `until` = where you'll be when they're back.
+    Restate the tab's % when a "Subagent progress" note or
+    `@progress-relay` wake arrives.
+  - **Subagent / workflow agent:** report YOUR task's % the same way (load
+    with ToolSearch `select:mcp__tmux__progress` if deferred); it is
+    relayed, never the CLI. A tab child reports on its own tab.
+  - No tmux MCP: `agent-progress <pct> "<label>" --etr "$(agent-time etr
+    --pct <pct>)"` after `agent-time start` (Codex isn't tracked
+    automatically).
 
 ## Referencing other agents and panes (`tmux` MCP server)
 
