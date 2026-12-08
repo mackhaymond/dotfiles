@@ -302,6 +302,18 @@ class Observe(unittest.TestCase):
         r = self.row(m, state="idle", start=t - 20, end=t - 20)
         self.assertEqual(AS.observe(m, r, None)[0], "starting")
 
+    def test_a_follow_up_answered_in_its_own_second_is_done(self):
+        # agy's rpc delivery starts the turn in the second the message was
+        # sent. Seen live 2026-12-07: it read running, then (ended) "failed:
+        # no turn started 60s after the message".
+        t = self.t
+        m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "done"},
+                       {"n": 2, "sent_at": t - 90, "status": "pending"}])
+        self.assertEqual(AS.observe(m, self.row(m, fin=None, state="running", start=t - 90, end=None), None)[0],
+                         "running")
+        st, _, _, ch = AS.observe(m, self.row(m, state="idle", start=t - 90, end=t - 88), None)
+        self.assertEqual((st, ch.get("turn_end")), ("done", t - 88))
+
     def test_a_dead_harness_fails_its_turn(self):
         t = self.t
         m = self.meta([{"n": 1, "sent_at": t - 300, "turn_start": t - 290, "status": "running"}])

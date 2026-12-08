@@ -1258,8 +1258,13 @@ def observe_live(meta, row, tm=None, t=None):
         started = ts >= sent > 0
     elif len(turns) > 1 and not tid:
         # A `send` follow-up with no turn id: strictly after the message, or
-        # running a turn newer than the previous one.
-        started = ts > sent or (tr["open"] and bool(prev_ts) and ts > prev_ts)
+        # a turn newer than the previous one that is running, or that began
+        # in the message's own second and has since ended later than it began
+        # (agy's rpc delivery starts the turn at once; without this the turn
+        # counted while it ran and then, ended, read "no turn started").
+        # A zero-length turn in that second is still no start.
+        newer = bool(prev_ts) and ts > prev_ts
+        started = ts > sent or (newer and (tr["open"] or (ts == sent and (tr["end"] or 0) > ts)))
     else:
         started = ts >= sent and ts > 0
     fresh = started or (rec["since"] or 0) >= sent
