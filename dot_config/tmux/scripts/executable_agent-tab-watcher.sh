@@ -162,8 +162,8 @@
 # own call after it (a set on a window closed since the read fails, and a
 # failure ends the rest of a tmux command list).
 #
-# Singleton + lifecycle follow coffee-watcher.sh: PID-file guard, exits when
-# the tmux server goes away, writes only on change then refresh-client -S.
+# Singleton + lifecycle: PID-file guard, exits when the tmux server goes
+# away, writes only on change then refresh-client -S.
 # Spawned from tmux.conf via `run-shell -b`. set -u/-e relaxed: a daemon
 # must survive transient tmux command failures mid-loop.
 
