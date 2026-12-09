@@ -1,0 +1,1286 @@
+#!/usr/bin/env python3
+"""swan: move an abby session into native Claude Code and resume it there.
+
+usage: swan [SESSION] [--pick] [--model M] [--yes] [--no-launch]
+       swan --test [--keep]
+
+  (no args)    the newest abby session for this directory (any directory if
+               this one has none); shows it and asks before going on
+  SESSION      a session uuid (or a unique prefix of one) instead
+  --pick       list recent abby sessions and choose one
+  --model M    model to resume under and to record on the copied replies
+               (default: "model" in ~/.claude/settings.json)
+  --yes        don't ask: not for the pick, not for the leftover-mention check
+  --no-launch  transplant only; print the resume command instead of running it
+  --test       self-test in scratch dirs (a fake API, no real config touched)
+
+The copy goes from ~/.claude-abby/projects/<slug>/<sid>.jsonl (never
+modified) to ~/.claude/projects/<slug>/<sid>.jsonl, with its sidecars
+(subagents/, tool-results/, file-history, plans). On the way it strips every
+thinking block (abby's signatures are not Anthropic's), records the chosen
+model on every reply, points session-owner at your account, rewrites
+~/.claude-abby/ paths to ~/.claude/, renames the model in the "You are
+powered by" note, and drops abby's wire cache rows (api-request*, cost-state,
+data-flow-*, atis-latch). Everything else is kept byte for byte. Then it
+cds to the session's directory and execs `claude --resume <sid> --model M`.
+
+Test hooks (env): SWAN_ABBY_DIR, SWAN_NATIVE_DIR, SWAN_SESSIONS_DIRS
+(os.pathsep list), SWAN_ACCOUNT_UUID, SWAN_SETTINGS.
+"""
+import argparse
+import collections
+import contextlib
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid as uuidlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOME = os.path.expanduser("~")
+REAL_ABBY = os.path.join(HOME, ".claude-abby")
+REAL_NATIVE = os.path.join(HOME, ".claude")
+
+DROP_TYPES = {"api-request", "api-request-blob", "api-request-shape",
+              "api-request-route", "cost-state", "atis-latch"}
+DROP_PREFIXES = ("data-flow-",)
+THINKING = {"thinking", "redacted_thinking"}
+# Row fields that hold another row's uuid: re-pointed past deleted rows.
+UUID_REFS = ("parentUuid", "logicalParentUuid", "leafUuid", "sourceToolAssistantUUID")
+# Fields naming a model; any abby-backend value among them gets the new id.
+MODEL_KEYS = {"model", "requestedModel", "resolvedModel", "pickedEffortModel", "modelId"}
+ABBY_MODEL = re.compile(r"abliterat|glm", re.I)
+FLAG = re.compile(r"abby|obliterated|abliterat|claude-abby", re.I)
+NOTE = re.compile(r"You are powered by the model (?!named )\S+?\.(?=\s|$|<|\")")
+# Base64 payloads (images, files): random letters, never meaningful hits.
+OPAQUE_KEYS = {"data", "base64"}
+# Last resort for an alias; history of native sessions is asked first.
+ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+           "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
+
+
+def die(msg, code=1):
+    print(f"swan: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def slug_of(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def short(s, n=70):
+    s = s.replace("\n", "⏎")
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+class Cfg:
+    def __init__(self, env=os.environ):
+        self.src = os.path.abspath(env.get("SWAN_ABBY_DIR") or REAL_ABBY)
+        self.dst = os.path.abspath(env.get("SWAN_NATIVE_DIR") or REAL_NATIVE)
+        sd = env.get("SWAN_SESSIONS_DIRS")
+        self.sessions_dirs = (sd.split(os.pathsep) if sd else
+                              [os.path.join(self.dst, "sessions"), os.path.join(self.src, "sessions")])
+        self.account = env.get("SWAN_ACCOUNT_UUID")
+        self.settings = env.get("SWAN_SETTINGS") or os.path.join(REAL_NATIVE, "settings.json")
+        self.claude_json = os.path.join(HOME, ".claude.json")
+
+    def account_uuid(self):
+        if self.account:
+            return self.account
+        return ((load_json(self.claude_json, {}) or {}).get("oauthAccount") or {}).get("accountUuid")
+
+    def replacements(self):
+        # Content names the real abby dir; a scratch source (tests) is mapped too.
+        reps = [(REAL_ABBY + "/", self.dst + "/")]
+        if self.src != REAL_ABBY:
+            reps.append((self.src + "/", self.dst + "/"))
+        return reps
+
+
+# ---------------------------------------------------------------- models
+
+def history_model(native, family):
+    """The id native Claude Code last recorded for this family, or None."""
+    files = glob.glob(os.path.join(native, "projects", "*", "*.jsonl"))
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    pat = re.compile(r'"model":"(claude-' + re.escape(family) + r'-[a-z0-9-]+)"')
+    for p in files[:40]:
+        try:
+            with open(p, "rb") as f:
+                f.seek(max(0, os.path.getsize(p) - 512 * 1024))
+                hits = pat.findall(f.read().decode("utf-8", "replace"))
+        except OSError:
+            continue
+        if hits:
+            return hits[-1]
+    return None
+
+
+def default_model(cfg):
+    return (load_json(cfg.settings, {}) or {}).get("model") or "opus"
+
+
+def bare_model(m, native=REAL_NATIVE):
+    """'opus' / 'opus[1m]' / 'claude-opus-5-5[1m]' -> 'claude-opus-5-5'."""
+    b = re.sub(r"\[[^\]]*\]$", "", m.strip())
+    if b.startswith("claude-"):
+        return b
+    fam = b.lower()
+    if fam in ALIASES:
+        return history_model(native, fam) or ALIASES[fam]
+    die(f"can't map model {m!r} to a model id; pass a full one, e.g. --model claude-opus-5-5")
+
+
+def marketing(model_id):
+    m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d+))?$", model_id)
+    if not m:
+        return None
+    return f"{m.group(1).capitalize()} {m.group(2)}" + (f".{m.group(3)}" if m.group(3) else "")
+
+
+def note_for(model_id):
+    name = marketing(model_id)
+    if name:
+        return f"You are powered by the model named {name}. The exact model ID is {model_id}."
+    return f"You are powered by the model {model_id}."
+
+
+# ---------------------------------------------------------------- sanitize
+
+class Ctx:
+    def __init__(self, model_id, account, reps):
+        self.model_id, self.account, self.reps = model_id, account, reps
+        self.note = note_for(model_id)
+
+    def fix_str(self, s):
+        for a, b in self.reps:
+            if a in s:
+                s = s.replace(a, b)
+        if "You are powered by the model" in s:
+            s = NOTE.sub(lambda _m: self.note, s)
+        return s
+
+    def fix(self, o, key=None):
+        """Strings and model fields anywhere in o. Returns (new, changed)."""
+        if isinstance(o, str):
+            if key in MODEL_KEYS and ABBY_MODEL.search(o):
+                return self.model_id, True
+            n = self.fix_str(o)
+            return n, n != o
+        if isinstance(o, dict):
+            ch = False
+            for k, v in o.items():
+                n, c = self.fix(v, k)
+                if c:
+                    o[k], ch = n, True
+            return o, ch
+        if isinstance(o, list):
+            ch = False
+            for i, v in enumerate(o):
+                n, c = self.fix(v)
+                if c:
+                    o[i], ch = n, True
+            return o, ch
+        return o, False
+
+
+def dropped_type(t):
+    return t in DROP_TYPES or (isinstance(t, str) and t.startswith(DROP_PREFIXES))
+
+
+def thinking_only(d):
+    if d.get("type") != "assistant":
+        return False
+    c = (d.get("message") or {}).get("content")
+    return isinstance(c, list) and all(isinstance(b, dict) and b.get("type") in THINKING for b in c)
+
+
+def dumps(d):
+    s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogates: keep them escaped
+        s = json.dumps(d, separators=(",", ":"))
+    return s
+
+
+def sanitize_jsonl(src, dst, ctx):
+    """Stream-copy one transcript, sanitized. Two passes: the first finds the
+    rows that go (so references to them, forward ones too, can be re-pointed)."""
+    gone = {}           # uuid of a removed row -> its parentUuid
+    with open(src, "rb") as f:
+        for raw in f:
+            if not raw.strip():
+                continue
+            d = json.loads(raw)
+            if (dropped_type(d.get("type")) or thinking_only(d)) and d.get("uuid"):
+                gone[d["uuid"]] = d.get("parentUuid")
+
+    def resolve(u):
+        seen = set()
+        while u in gone and u not in seen:
+            seen.add(u)
+            u = gone[u]
+        return u
+
+    st = collections.Counter()
+    meta = {"slugs": set(), "cwd": None, "last_ts": None, "title": None, "prompt": None}
+    tmp = dst + ".swan-tmp"
+    with open(src, "rb") as f, open(tmp, "w", encoding="utf-8") as o:
+        for raw in f:
+            if not raw.strip():
+                continue
+            d = json.loads(raw)
+            t = d.get("type")
+            if dropped_type(t):
+                st["dropped:" + t] += 1
+                continue
+            if thinking_only(d):
+                st["thinking rows removed"] += 1
+                continue
+            ch = False
+            if t == "assistant":
+                m = d.get("message") or {}
+                c = m.get("content")
+                if isinstance(c, list):
+                    keep = [b for b in c if not (isinstance(b, dict) and b.get("type") in THINKING)]
+                    if len(keep) != len(c):
+                        st["thinking blocks stripped"] += len(c) - len(keep)
+                        m["content"], ch = keep, True
+                if m.get("model") not in (None, "<synthetic>", ctx.model_id):
+                    m["model"], ch = ctx.model_id, True
+                if d.get("requestedModel") and d["requestedModel"] != ctx.model_id:
+                    d["requestedModel"], ch = ctx.model_id, True
+            for k in UUID_REFS:
+                v = d.get(k)
+                if v in gone:
+                    d[k], ch = resolve(v), True
+                    st["re-linked"] += 1
+            if t == "session-owner":
+                if not ctx.account:
+                    st["dropped:session-owner (no account)"] += 1
+                    continue
+                if d.get("accountUuid") != ctx.account:
+                    d["accountUuid"], ch = ctx.account, True
+            _, c2 = ctx.fix(d)
+            ch = ch or c2
+            # what the picker and launcher want to know
+            if d.get("slug"):
+                meta["slugs"].add(d["slug"])
+            if d.get("cwd"):
+                meta["cwd"] = d["cwd"]
+            if d.get("timestamp"):
+                meta["last_ts"] = d["timestamp"]
+            if t == "ai-title" and d.get("aiTitle"):
+                meta["title"] = d["aiTitle"]
+            if ch:
+                st["rows modified"] += 1
+                o.write(dumps(d) + "\n")
+            else:
+                line = raw.decode("utf-8")
+                o.write(line if line.endswith("\n") else line + "\n")
+            st["rows kept"] += 1
+    os.replace(tmp, dst)
+    return st, meta
+
+
+def sanitize_json(src, dst, ctx):
+    raw = open(src, "rb").read()
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return sanitize_text(src, dst, ctx)
+    _, ch = ctx.fix(d)
+    if ch:
+        with open(dst, "w", encoding="utf-8") as o:
+            o.write(dumps(d) + ("\n" if raw.endswith(b"\n") else ""))
+    else:
+        shutil.copy2(src, dst)
+
+
+def sanitize_text(src, dst, ctx):
+    raw = open(src, "rb").read()
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        shutil.copy2(src, dst)
+        return
+    n = ctx.fix_str(s)
+    if n == s:
+        shutil.copy2(src, dst)
+    else:
+        with open(dst, "w", encoding="utf-8") as o:
+            o.write(n)
+
+
+def sanitize_tree(src_dir, dst_dir, ctx):
+    """subagents/, tool-results/ and whatever else sits beside the transcript."""
+    st = collections.Counter()
+    for root, _dirs, files in os.walk(src_dir):
+        out = os.path.join(dst_dir, os.path.relpath(root, src_dir))
+        os.makedirs(out, exist_ok=True)
+        for fn in files:
+            s, d = os.path.join(root, fn), os.path.join(out, fn)
+            if fn.endswith(".jsonl"):
+                sst, _ = sanitize_jsonl(s, d, ctx)
+                st.update(sst)
+            elif fn.endswith(".json"):
+                sanitize_json(s, d, ctx)
+            else:
+                sanitize_text(s, d, ctx)
+            st["sidecar files"] += 1
+    return st
+
+
+# ---------------------------------------------------------------- sessions
+
+def session_info(path):
+    info = {"path": path, "sid": os.path.basename(path)[:-6], "slug": os.path.basename(os.path.dirname(path)),
+            "mtime": os.path.getmtime(path), "title": None, "prompt": None, "last_ts": None, "cwd": None}
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                if b'"ai-title"' in raw or b'"timestamp"' in raw or (info["prompt"] is None and b'"user"' in raw):
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if d.get("type") == "ai-title" and d.get("aiTitle"):
+                        info["title"] = d["aiTitle"]
+                    if d.get("timestamp"):
+                        info["last_ts"] = d["timestamp"]
+                    if d.get("cwd"):
+                        info["cwd"] = d["cwd"]
+                    if info["prompt"] is None and d.get("type") == "user" and not d.get("isMeta"):
+                        c = (d.get("message") or {}).get("content")
+                        if isinstance(c, str) and not c.startswith("<"):
+                            info["prompt"] = c
+    except OSError:
+        pass
+    return info
+
+
+def sessions_in(src, slug=None):
+    files = glob.glob(os.path.join(src, "projects", slug or "*", "*.jsonl"))
+    files.sort(key=os.path.getmtime, reverse=True)
+    return files
+
+
+def cwd_slugs():
+    out = []
+    for p in (os.environ.get("PWD"), os.getcwd()):
+        if p:
+            for q in (p, os.path.realpath(p)):
+                s = slug_of(q)
+                if s not in out:
+                    out.append(s)
+    return out
+
+
+def latest_session(cfg):
+    """Newest session for this directory, else newest anywhere; (path, scope)."""
+    for s in cwd_slugs():
+        f = sessions_in(cfg.src, s)
+        if f:
+            return f[0], "this directory"
+    f = sessions_in(cfg.src)
+    return (f[0], "all directories (none for this one)") if f else (None, None)
+
+
+def live_session_ids(dirs):
+    """Mirror of abby's: sessions/<pid>.json whose pid is alive."""
+    ids, seen = set(), set()
+    for d in dirs:
+        rd = os.path.realpath(d)
+        if rd in seen or not os.path.isdir(rd):
+            continue
+        seen.add(rd)
+        for f in os.scandir(rd):
+            if not f.name.endswith(".json"):
+                continue
+            try:
+                os.kill(int(f.name[:-5]), 0)
+            except (ValueError, ProcessLookupError):
+                continue
+            except PermissionError:
+                pass
+            sid = (load_json(f.path, {}) or {}).get("sessionId")
+            if sid:
+                ids.add(sid)
+    return ids
+
+
+def when(info):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(info["mtime"]))
+
+
+def describe(info):
+    title = info["title"] or short(info["prompt"] or "(untitled)", 60)
+    return (f"  session  {info['sid']}\n  title    {title}\n"
+            f"  last     {info['last_ts'] or when(info)}\n  cwd      {info['cwd'] or '?'}")
+
+
+def ask(q):
+    if not sys.stdin.isatty() and os.environ.get("SWAN_FORCE_ASK") != "1":
+        print(q + " [no tty: treated as no; use --yes]")
+        return False
+    try:
+        return input(q + " [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def pick(cfg, limit=25):
+    files = sessions_in(cfg.src)[:limit]
+    if not files:
+        die(f"no abby sessions under {cfg.src}/projects")
+    infos = [session_info(p) for p in files]
+    for i, inf in enumerate(infos, 1):
+        title = inf["title"] or short(inf["prompt"] or "(untitled)", 50)
+        print(f"{i:3}  {when(inf)}  {inf['sid']}  {short(title, 50):50}  {short(inf['cwd'] or inf['slug'], 40)}")
+    try:
+        n = input("pick a number: ").strip()
+    except EOFError:
+        die("nothing picked")
+    if not n.isdigit() or not 1 <= int(n) <= len(infos):
+        die("nothing picked")
+    return infos[int(n) - 1]["path"]
+
+
+def find_sid(cfg, sid):
+    hits = [p for p in glob.glob(os.path.join(cfg.src, "projects", "*", "*.jsonl"))
+            if os.path.basename(p).startswith(sid)]
+    if len(hits) != 1:
+        die(f"{len(hits)} abby sessions match {sid!r}")
+    return hits[0]
+
+
+# ---------------------------------------------------------------- transplant
+
+def transplant(cfg, src_path, model_id, log=print):
+    slug = os.path.basename(os.path.dirname(src_path))
+    sid = os.path.basename(src_path)[:-6]
+    out_dir = os.path.join(cfg.dst, "projects", slug)
+    out = os.path.join(out_dir, sid + ".jsonl")
+    if os.path.exists(out):
+        raise FileExistsError(out)
+    account = cfg.account_uuid()
+    if not account:
+        log("swan: no oauthAccount.accountUuid in ~/.claude.json; session-owner rows will be dropped")
+    ctx = Ctx(model_id, account, cfg.replacements())
+    os.makedirs(out_dir, exist_ok=True)
+    written = []
+    # Sidecars first, the transcript last: a resume never sees a half copy.
+    side_src, side_dst = os.path.join(os.path.dirname(src_path), sid), os.path.join(out_dir, sid)
+    st = collections.Counter()
+    if os.path.isdir(side_src):
+        if os.path.exists(side_dst):
+            log(f"swan: {side_dst} exists; leaving it as is")
+        else:
+            st.update(sanitize_tree(side_src, side_dst, ctx))
+            written.append(side_dst)
+    fh_src, fh_dst = os.path.join(cfg.src, "file-history", sid), os.path.join(cfg.dst, "file-history", sid)
+    if os.path.isdir(fh_src):
+        if os.path.realpath(fh_src) == os.path.realpath(fh_dst):
+            st["file-history shared already"] += 1
+        elif not os.path.exists(fh_dst):
+            shutil.copytree(fh_src, fh_dst)
+            st["file-history copied"] += 1
+    tmp_out = out + ".swan-part"
+    mst, meta = sanitize_jsonl(src_path, tmp_out, ctx)
+    st.update(mst)
+    # plans: the session's slug(s), plus any plan file it names by path
+    names = set()
+    for s in meta["slugs"]:
+        names.update(os.path.basename(p) for p in glob.glob(os.path.join(cfg.src, "plans", glob.escape(s) + "*.md")))
+    with open(tmp_out, encoding="utf-8") as f:
+        for line in f:
+            if "/plans/" in line:
+                names.update(re.findall(re.escape(cfg.dst) + r"/plans/([A-Za-z0-9._-]+\.md)", line))
+    for n in sorted(names):
+        ps, pd = os.path.join(cfg.src, "plans", n), os.path.join(cfg.dst, "plans", n)
+        if not os.path.isfile(ps):
+            continue
+        if os.path.exists(pd):
+            st["plans already present (kept)"] += 1
+            continue
+        os.makedirs(os.path.dirname(pd), exist_ok=True)
+        sanitize_text(ps, pd, ctx)
+        written.append(pd)
+        st["plans copied"] += 1
+    os.replace(tmp_out, out)
+    written.insert(0, out)
+    return out, st, meta, written
+
+
+def scan(paths):
+    """Leftover abby mentions in the copies, grouped by where they sit."""
+    groups = collections.OrderedDict()
+
+    def add(key, s, m):
+        g = groups.setdefault(key, [0, None])
+        g[0] += 1
+        if g[1] is None:
+            a, b = max(0, m.start() - 60), min(len(s), m.end() + 60)
+            g[1] = ("…" if a else "") + s[a:b].replace("\n", "⏎") + ("…" if b < len(s) else "")
+
+    def walk(o, path, where, key=None):
+        if isinstance(o, str):
+            if key in OPAQUE_KEYS:
+                return
+            for m in FLAG.finditer(o):
+                add((where, path), o, m)
+        elif isinstance(o, dict):
+            for k, v in o.items():
+                walk(v, f"{path}.{k}", where, k)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, path + "[]", where)
+
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            files += [os.path.join(r, f) for r, _, fs in os.walk(p) for f in fs]
+        elif os.path.isfile(p):
+            files.append(p)
+    for p in files:
+        name = os.path.basename(p)
+        try:
+            text = open(p, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if p.endswith(".jsonl"):
+            for line in text.splitlines():
+                if line.strip() and FLAG.search(line):
+                    d = json.loads(line)
+                    walk(d, "", f"{name} {d.get('type')}")
+        elif p.endswith(".json"):
+            try:
+                walk(json.loads(text), "", name)
+            except ValueError:
+                pass
+        else:
+            for m in FLAG.finditer(text):
+                add((name, "text"), text, m)
+    return groups
+
+
+def print_scan(groups, limit=40):
+    total = sum(g[0] for g in groups.values())
+    print(f"\nswan: {total} leftover mention(s) of abby/abliteration in the copy "
+          f"(usually prose worth a glance), by place:")
+    for i, ((where, path), (n, ctx)) in enumerate(groups.items()):
+        if i == limit:
+            print(f"  … and {len(groups) - limit} more places")
+            break
+        print(f"  {n:4}x  {where}  {path or '(text)'}\n          {ctx}")
+
+
+def clean_env(env):
+    """No abby backend may leak into the native launch (swan run inside abby)."""
+    env = dict(env)
+    cd = env.get("CLAUDE_CONFIG_DIR")
+    inside_abby = bool(cd) and os.path.realpath(os.path.expanduser(cd)) == os.path.realpath(REAL_ABBY)
+    if inside_abby:
+        env.pop("CLAUDE_CONFIG_DIR")
+        for v in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"):
+            env.pop(v, None)
+    if "abliteration" in env.get("ANTHROPIC_CUSTOM_HEADERS", ""):
+        env.pop("ANTHROPIC_CUSTOM_HEADERS")
+    return env
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="swan", add_help=False)
+    ap.add_argument("session", nargs="?")
+    ap.add_argument("--pick", action="store_true")
+    ap.add_argument("--model")
+    ap.add_argument("--yes", "-y", action="store_true")
+    ap.add_argument("--no-launch", action="store_true")
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("-h", "--help", action="store_true")
+    a = ap.parse_args(argv)
+    if a.help:
+        print(__doc__.strip())
+        return 0
+    if a.test:
+        return run_test(keep=a.keep)
+
+    cfg = Cfg()
+    model = a.model or default_model(cfg)
+    model_id = bare_model(model, cfg.dst)
+
+    if a.session:
+        path, scope = find_sid(cfg, a.session), "named"
+    elif a.pick:
+        path, scope = pick(cfg), "picked"
+    else:
+        path, scope = latest_session(cfg)
+        if not path:
+            die(f"no abby sessions under {cfg.src}/projects")
+    info = session_info(path)
+    sid = info["sid"]
+    print(f"swan: abby session ({scope}):\n{describe(info)}")
+    print(f"  model    {model} (replies recorded as {model_id})")
+
+    if sid in live_session_ids(cfg.sessions_dirs):
+        die(f"session {sid} is live (an open claude is using it); close it first")
+    out = os.path.join(cfg.dst, "projects", info["slug"], sid + ".jsonl")
+    if os.path.exists(out):
+        die(f"already transplanted: {out}")
+    if not a.yes and not ask("transplant it to native Claude Code and resume?"):
+        print("swan: nothing done")
+        return 1
+
+    try:
+        out, st, meta, written = transplant(cfg, path, model_id)
+    except FileExistsError as e:
+        die(f"already transplanted: {e}")
+    print(f"swan: wrote {out}")
+    for k in sorted(st):
+        print(f"  {st[k]:6}  {k}")
+
+    groups = scan(written)
+    if groups:
+        print_scan(groups)
+    cwd = meta["cwd"] or info["cwd"]
+    cmd = ["claude", "--resume", sid, "--model", model]
+    if a.no_launch:
+        print(f"\nswan: transplanted; resume with:\n  cd {cwd} && {' '.join(cmd)}")
+        return 0
+    if groups and not a.yes and not ask("\nlaunch anyway?"):
+        print(f"\nswan: not launched. The copy stays at {out}; resume later with:\n"
+              f"  cd {cwd} && {' '.join(cmd)}")
+        return 1
+    if cwd and os.path.isdir(cwd):
+        os.chdir(cwd)
+    else:
+        print(f"swan: recorded cwd {cwd!r} is gone; resuming from {os.getcwd()}")
+    env = clean_env(os.environ)
+    print(f"swan: exec {' '.join(cmd)}  (in {os.getcwd()})", flush=True)
+    os.execvpe("claude", cmd, env)
+
+
+# ================================================================ self-test
+
+class FakeAPI:
+    """A local Anthropic API stand-in: records every request, answers
+    /v1/messages with a short streamed (or plain) text reply."""
+
+    def __init__(self):
+        self.caps = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body, ctype="application/json"):
+                self.send_response(code)
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                outer.caps.append({"method": "GET", "path": self.path})
+                self._send(200, json.dumps({"data": [], "has_more": False}).encode())
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("content-length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = {"_raw": raw.decode("utf-8", "replace")}
+                outer.caps.append({"method": "POST", "path": self.path, "body": body})
+                if "count_tokens" in self.path:
+                    return self._send(200, json.dumps({"input_tokens": 1234}).encode())
+                if not self.path.startswith("/v1/messages"):
+                    return self._send(200, b"{}")
+                model = body.get("model", "x")
+                mid = "msg_" + uuidlib.uuid4().hex
+                usage = {"input_tokens": 10, "output_tokens": 5,
+                         "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+                text = "SWAN-FAKE-REPLY"
+                if not body.get("stream"):
+                    return self._send(200, json.dumps({
+                        "id": mid, "type": "message", "role": "assistant", "model": model,
+                        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                        "stop_sequence": None, "usage": usage}).encode())
+
+                def sse(ev, data):
+                    return f"event: {ev}\ndata: {json.dumps(data)}\n\n".encode()
+                out = b"".join([
+                    sse("message_start", {"type": "message_start", "message": {
+                        "id": mid, "type": "message", "role": "assistant", "model": model, "content": [],
+                        "stop_reason": None, "stop_sequence": None, "usage": usage}}),
+                    sse("content_block_start", {"type": "content_block_start", "index": 0,
+                                                "content_block": {"type": "text", "text": ""}}),
+                    sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                                "delta": {"type": "text_delta", "text": text}}),
+                    sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                    sse("message_delta", {"type": "message_delta", "delta": {
+                        "stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 5}}),
+                    sse("message_stop", {"type": "message_stop"}),
+                ])
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("cache-control", "no-cache")
+                self.send_header("connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
+                self.wfile.flush()
+                self.close_connection = True
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+
+
+class T:
+    def __init__(self):
+        self.fails = 0
+        self.n = 0
+
+    def ok(self, cond, msg, detail=""):
+        self.n += 1
+        if cond:
+            print(f"  PASS  {msg}")
+        else:
+            self.fails += 1
+            print(f"  FAIL  {msg}" + (f"\n        {detail}" if detail else ""))
+        return cond
+
+
+def rows(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def raw_lines(path):
+    with open(path, "rb") as f:
+        return [l for l in f if l.strip()]
+
+
+def blocks_of_type(o, types):
+    """Content blocks of these types anywhere in o (rows, API messages, bodies)."""
+    if isinstance(o, dict):
+        ty = o.get("type")
+        return (isinstance(ty, str) and ty in types and ("thinking" in o or "data" in o or "signature" in o)) + \
+            sum(blocks_of_type(v, types) for v in o.values())
+    if isinstance(o, list):
+        return sum(blocks_of_type(v, types) for v in o)
+    return 0
+
+
+def api_tool_ids(msgs):
+    uses, results = set(), set()
+    for m in msgs:
+        c = m.get("content")
+        for b in c if isinstance(c, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                uses.add(b["id"])
+            elif isinstance(b, dict) and b.get("type") == "tool_result":
+                results.add(b["tool_use_id"])
+    return uses, results
+
+
+def strings(o, key=None):
+    if isinstance(o, str):
+        if key not in OPAQUE_KEYS:
+            yield o
+    elif isinstance(o, dict):
+        for k, v in o.items():
+            yield from strings(v, k)
+    elif isinstance(o, list):
+        for v in o:
+            yield from strings(v)
+
+
+def tool_ids(rs):
+    uses, results = set(), set()
+    for d in rs:
+        c = (d.get("message") or {}).get("content")
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    uses.add(b["id"])
+                elif isinstance(b, dict) and b.get("type") == "tool_result":
+                    results.add(b["tool_use_id"])
+    return uses, results
+
+
+def gone_map(src_rows):
+    gone = {}
+    for d in src_rows:
+        if (dropped_type(d.get("type")) or thinking_only(d)) and d.get("uuid"):
+            gone[d["uuid"]] = d.get("parentUuid")
+    return gone
+
+
+def check_sanitized(t, label, src, out, ctx, strict_assistant=True):
+    """The spec's invariants for one sanitized transcript against its source."""
+    S, O = rows(src), rows(out)
+    t.ok(blocks_of_type(O, THINKING) == 0,
+         f"{label}: no thinking/redacted_thinking blocks (source had {blocks_of_type(S, THINKING)})")
+    bad_paths = sum(1 for d in O for s in strings(d) if REAL_ABBY + "/" in s)
+    t.ok(bad_paths == 0, f"{label}: no {REAL_ABBY}/ path strings", f"{bad_paths} left")
+    am = [d["message"].get("model") for d in O if d.get("type") == "assistant"]
+    t.ok(all(m in (ctx.model_id, "<synthetic>") for m in am),
+         f"{label}: message.model == {ctx.model_id} on all {len(am)} assistant rows (<synthetic> kept)",
+         str(collections.Counter(am)))
+    # Metadata must be clean; what the model visibly said or ran (content,
+    # and wireToolInputs which mirrors tool inputs) is kept verbatim, so a
+    # session that talks about abby keeps those words.
+    a_meta, a_prose = [], 0
+    for d in O:
+        if d.get("type") != "assistant":
+            continue
+        dd = {k: v for k, v in d.items() if k != "wireToolInputs"}
+        dd["message"] = {k: v for k, v in d["message"].items() if k != "content"}
+        a_meta += [s for s in strings(dd) if ABBY_MODEL.search(s)]
+        a_prose += sum(1 for s in strings(d["message"]["content"]) if ABBY_MODEL.search(s))
+    if strict_assistant:
+        t.ok(not a_meta, f"{label}: no 'abliterated'/'GLM' strings in assistant rows' metadata"
+             + (f" (visible content: {a_prose} prose mentions, kept verbatim)" if a_prose
+                else " or content"), short(a_meta[0], 200) if a_meta else "")
+    t.ok(all(d["message"].get("content") not in ([], "", None) for d in O if d.get("type") == "assistant"),
+         f"{label}: no assistant row with empty content")
+    dt = [d.get("type") for d in O if dropped_type(d.get("type"))]
+    t.ok(not dt, f"{label}: dropped row types absent", str(collections.Counter(dt)))
+    # chain: every reference resolves, root count unchanged, one non-compaction root
+    uu = {d["uuid"] for d in O if d.get("uuid")}
+    su_all = {d["uuid"] for d in S if d.get("uuid")}
+    # refs already dangling in the source (e.g. a subagent's compaction pointing
+    # into its parent's transcript) are not ours to fix
+    pre = {d.get(k) for d in S for k in UUID_REFS if d.get(k) and d.get(k) not in su_all}
+    orphans = [(k, d.get(k)) for d in O for k in UUID_REFS if d.get(k) and d.get(k) not in uu and d.get(k) not in pre]
+    t.ok(not orphans, f"{label}: parentUuid chain intact ({len(uu)} rows, no new orphan refs"
+         + (f"; {len(pre)} dangling in source too" if pre else "") + ")", str(orphans[:3]))
+    roots_o = [d for d in O if "parentUuid" in d and d["parentUuid"] is None]
+    roots_s = [d for d in S if "parentUuid" in d and d["parentUuid"] is None and not thinking_only(d)]
+    plain = [d for d in roots_o if d.get("subtype") != "compact_boundary"]
+    t.ok(len(plain) == 1 and len(roots_o) == len(roots_s),
+         f"{label}: exactly one root (+{len(roots_o) - len(plain)} compaction boundaries, as in source)",
+         f"out roots {len(roots_o)} plain {len(plain)}, source roots {len(roots_s)}")
+    # walk to the root from every leaf: no cycles, ends at a root
+    by = {d["uuid"]: d for d in O if d.get("uuid")}
+    broken = 0
+    for d in O:
+        u, seen = d.get("uuid"), set()
+        while u and u not in seen:
+            seen.add(u)
+            u = by[u].get("parentUuid") if u in by else None
+        broken += bool(u)
+    t.ok(broken == 0, f"{label}: walking parentUuid from every row reaches a root (no cycles)")
+    su, sr = tool_ids(S)
+    ou, orr = tool_ids(O)
+    t.ok(ou == su and orr == sr and orr <= ou,
+         f"{label}: tool_use/tool_result pairs intact ({len(ou)} uses, {len(orr)} results)")
+    # tool_result's row follows its tool_use row in the chain (pairs not split)
+    pos = {}
+    for i, d in enumerate(O):
+        for b in (d.get("message") or {}).get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                pos[b["id"]] = i
+    order_bad = sum(1 for i, d in enumerate(O) for b in (d.get("message") or {}).get("content") or []
+                    if isinstance(b, dict) and b.get("type") == "tool_result" and pos.get(b["tool_use_id"], i) > i)
+    t.ok(order_bad == 0, f"{label}: every tool_result comes after its tool_use")
+    # byte identity: kept rows unchanged unless the change is an allowed one
+    gone = gone_map(S)
+
+    def resolve(u):
+        while u in gone:
+            u = gone[u]
+        return u
+    SR = [r for r in raw_lines(src) if not (dropped_type(json.loads(r).get("type")) or thinking_only(json.loads(r)))]
+    ORw = raw_lines(out)
+    if not t.ok(len(SR) == len(ORw), f"{label}: kept row count matches ({len(ORw)})", f"{len(SR)} vs {len(ORw)}"):
+        return
+    ident = mod = unexplained = 0
+    first_bad = ""
+
+    def explained(a, b, key, top):
+        if a == b:
+            return True
+        if isinstance(a, dict) and isinstance(b, dict):
+            if set(a) != set(b):
+                return False
+            return all(explained(a[k], b[k], k, top) for k in a)
+        if isinstance(a, list) and isinstance(b, list):
+            if key == "content" and top.get("type") == "assistant":
+                a = [x for x in a if not (isinstance(x, dict) and x.get("type") in THINKING)]
+            return len(a) == len(b) and all(explained(x, y, None, top) for x, y in zip(a, b))
+        if isinstance(a, str) and isinstance(b, str):
+            if key in UUID_REFS:
+                return b == resolve(a)
+            if key in MODEL_KEYS:
+                return b == ctx.model_id
+            if key == "accountUuid":
+                return top.get("type") == "session-owner" and b == ctx.account
+            return b == ctx.fix_str(a)
+        return False
+    for a_raw, b_raw in zip(SR, ORw):
+        if a_raw.rstrip(b"\n") == b_raw.rstrip(b"\n"):
+            ident += 1
+            continue
+        mod += 1
+        a, b = json.loads(a_raw), json.loads(b_raw)
+        if not explained(a, b, None, a):
+            unexplained += 1
+            first_bad = first_bad or f"{a.get('type')} {a.get('uuid')}"
+    t.ok(unexplained == 0,
+         f"{label}: {ident} rows byte-identical; {mod} changed, all only by the allowed rewrites",
+         f"{unexplained} unexplained, first: {first_bad}")
+
+
+def mini_fixture(path, sid, cwd):
+    """Hand-made edge cases: redacted thinking, thinking + text in one row,
+    a deleted row under a compaction boundary, a thinking-only leaf."""
+    base = {"isSidechain": False, "sessionId": sid, "cwd": cwd, "version": "2.1.341",
+            "userType": "external", "entrypoint": "cli"}
+    U = {k: str(uuidlib.uuid4()) for k in "u1 a1 a2 u2 a3 a4 a5 c1 u3 a6 at".split()}
+    ts = iter(f"2026-12-01T10:{i:02d}:00.000Z" for i in range(60))
+
+    def row(kind, key, parent, **kw):
+        r = dict(base, type=kind, uuid=U[key], parentUuid=parent, timestamp=next(ts))
+        r.update(kw)
+        return r
+
+    def am(mid, *blocks):
+        return {"id": mid, "type": "message", "role": "assistant", "model": "abliterated-model-large-v2",
+                "content": list(blocks), "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+    sig = "0123456789abcdef0123456789abcdef"
+    R = [
+        {"type": "last-prompt", "leafUuid": U["a6"], "sessionId": sid},
+        {"type": "atis-latch", "atis": "", "sessionId": sid},
+        {"type": "api-request-route", "provider": "customEndpoint", "credential": "token", "sessionId": sid},
+        {"type": "session-owner", "accountUuid": "apiKeyHelper", "sessionId": sid},
+        row("user", "u1", None, message={"role": "user", "content": "please list the files"}),
+        row("attachment", "at", U["u1"], attachment={"type": "model", "identity": {
+            "modelId": "abliterated-model-large-v2[1m]"}, "text": "You are powered by the model abliterated-model-large-v2[1m]."},
+            rendered=[{"content": "<system-reminder>\nYou are powered by the model abliterated-model-large-v2[1m].\n</system-reminder>"}]),
+        row("assistant", "a1", U["at"], message=am("m1", {"type": "thinking", "thinking": "GLM ponders", "signature": sig}),
+            requestedModel="abliterated-model-large-v2[1m]"),
+        row("assistant", "a2", U["a1"], message=am("m1", {"type": "tool_use", "id": "toolu_mini1", "name": "Bash",
+                                                          "input": {"command": "ls " + REAL_ABBY + "/plans"}}),
+            requestedModel="abliterated-model-large-v2[1m]"),
+        row("user", "u2", U["a2"], message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_mini1", "content": REAL_ABBY + "/plans/x.md"}]},
+            sourceToolAssistantUUID=U["a2"]),
+        {"type": "cost-state", "sessionId": sid, "usd": 0.01},
+        {"type": "data-flow-records", "v": 1, "sessionId": sid, "records": []},
+        {"type": "api-request", "sessionId": sid, "params": {"model": "abliterated-model-large-v2"}},
+        row("assistant", "a3", U["u2"], message=am("m2", {"type": "redacted_thinking", "data": "QUJCWQ=="})),
+        row("assistant", "a4", U["a3"], message=am("m2", {"type": "thinking", "thinking": "hm", "signature": sig},
+                                                    {"type": "text", "text": "There is one plan file."})),
+        row("assistant", "a5", U["a4"], message=am("m3", {"type": "thinking", "thinking": "done?", "signature": sig})),
+        row("system", "c1", None, subtype="compact_boundary", content="Conversation compacted", logicalParentUuid=U["a5"]),
+        row("user", "u3", U["c1"], message={"role": "user", "content": "and now?"}),
+        row("assistant", "a6", U["u3"], message=am("m4", {"type": "thinking", "thinking": "trailing", "signature": sig})),
+        {"type": "ai-title", "aiTitle": "Mini fixture", "sessionId": sid},
+    ]
+    with open(path, "w") as f:
+        for r in R:
+            f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    return U
+
+
+def pick_fixture():
+    env = os.environ.get("SWAN_TEST_SESSION")
+    cands = ([env] if env else []) + ["fd3e22ce-ceca-4b78-8bb1-b117b14b14c4", "edd95919-dd0c-4268-aca6-1413a6ae7b61"]
+    for c in cands:
+        hits = glob.glob(os.path.join(REAL_ABBY, "projects", "*", c + ".jsonl"))
+        if hits:
+            return hits[0]
+    f = sessions_in(REAL_ABBY)
+    return f[0] if f else None
+
+
+def run_swan(args, env, cwd, stdin=""):
+    p = subprocess.run([sys.executable, os.path.abspath(__file__)] + args, cwd=cwd, env=env,
+                       input=stdin, capture_output=True, text=True, timeout=300)
+    return p.returncode, p.stdout + p.stderr
+
+
+def dead_pid():
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
+def run_test(keep=False):
+    t = T()
+    root = os.path.realpath(tempfile.mkdtemp(prefix="swan-t-"))
+    print(f"swan --test in {root}")
+    model = default_model(Cfg())
+    model_id = bare_model(model)
+    print(f"model: {model} -> {model_id}")
+    acct = "00000000-5a5a-4000-8000-000000000000"
+
+    # ---- 1. fixture: a real abby session (+ sidecars), moved to a scratch cwd
+    real = pick_fixture()
+    if not real:
+        print("no abby session to use as a fixture")
+        return 1
+    sid = os.path.basename(real)[:-6]
+    rinfo = session_info(real)
+    work = os.path.join(root, "cwd")
+    other_cwd = os.path.join(root, "elsewhere")
+    os.makedirs(work)
+    os.makedirs(other_cwd)
+    abby = os.path.join(root, "abby")
+    slug = slug_of(work)
+    pdir = os.path.join(abby, "projects", slug)
+    os.makedirs(pdir)
+    old_cwd = rinfo["cwd"]
+    fx = os.path.join(pdir, sid + ".jsonl")
+
+    def relocate(src, dst):
+        with open(src, "rb") as f, open(dst, "wb") as o:
+            for line in f:
+                o.write(line.replace(old_cwd.encode(), work.encode()) if old_cwd else line)
+    relocate(real, fx)
+    side = os.path.join(os.path.dirname(real), sid)
+    if os.path.isdir(side):
+        for r, _, fs in os.walk(side):
+            od = os.path.join(pdir, sid, os.path.relpath(r, side))
+            os.makedirs(od, exist_ok=True)
+            for fn in fs:
+                relocate(os.path.join(r, fn), os.path.join(od, fn))
+    fx_slugs = {d["slug"] for d in rows(fx) if d.get("slug")}
+    for s in fx_slugs:
+        os.makedirs(os.path.join(abby, "plans"), exist_ok=True)
+        with open(os.path.join(abby, "plans", s + ".md"), "w") as f:
+            f.write(f"# plan\nsee {REAL_ABBY}/plans/{s}.md\n")
+    print(f"\n[1] fixture: {real}\n    -> {fx} ({os.path.getsize(fx) // 1024} KB, "
+          f"sidecar files: {sum(len(fs) for _, _, fs in os.walk(os.path.join(pdir, sid)))})")
+    t.ok(os.path.getsize(fx) > 0, "fixture copied into scratch abby dir (real ~/.claude-abby untouched)")
+
+    # ---- 2. sanitize, then check every invariant
+    print("\n[2] sanitize")
+    env0 = dict(os.environ)
+    for v in ("SWAN_ABBY_DIR", "SWAN_NATIVE_DIR", "SWAN_SESSIONS_DIRS", "SWAN_ACCOUNT_UUID"):
+        env0.pop(v, None)
+    cfg1 = Cfg(dict(env0, SWAN_ABBY_DIR=abby, SWAN_NATIVE_DIR=os.path.join(root, "native1"),
+                    SWAN_SESSIONS_DIRS=os.path.join(root, "sessions-none"), SWAN_ACCOUNT_UUID=acct))
+    out1, st, meta, written = transplant(cfg1, fx, model_id, log=lambda *a: None)
+    print("    " + ", ".join(f"{k}={v}" for k, v in sorted(st.items())))
+    ctx = Ctx(model_id, acct, cfg1.replacements())
+    check_sanitized(t, "main", fx, out1, ctx)
+    subs = sorted(glob.glob(os.path.join(pdir, sid, "subagents", "*.jsonl")))
+    sub_fail = 0
+    for s in subs:
+        o = os.path.join(cfg1.dst, "projects", slug, sid, "subagents", os.path.basename(s))
+        tt = T()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            check_sanitized(tt, os.path.basename(s), s, o, ctx, strict_assistant=False)
+        if tt.fails:
+            sub_fail += 1
+            print(buf.getvalue())
+    t.ok(sub_fail == 0, f"subagents: all {len(subs)} transcripts pass the same checks")
+    metas = glob.glob(os.path.join(cfg1.dst, "projects", slug, sid, "subagents", "*.meta.json"))
+    pm = [load_json(m, {}).get("pickedEffortModel") for m in metas]
+    t.ok(all(p in (None, model_id) for p in pm) and (metas or not subs),
+         f"subagents: {len(metas)} meta.json pickedEffortModel -> {model_id}", str(collections.Counter(pm)))
+    left = scan([os.path.join(cfg1.dst, "projects", slug, sid)])
+    t.ok(not any(ABBY_MODEL.search(c or "") and "pickedEffortModel" in p for (w, p), (n, c) in left.items()),
+         "subagents: no abliterated model names left in meta files")
+    if fx_slugs:
+        t.ok(all(os.path.isfile(os.path.join(cfg1.dst, "plans", s + ".md")) for s in fx_slugs),
+             f"plan file(s) for slug {sorted(fx_slugs)} copied")
+        ptxt = open(os.path.join(cfg1.dst, "plans", sorted(fx_slugs)[0] + ".md")).read()
+        t.ok(REAL_ABBY not in ptxt, "plan file paths rewritten")
+    owner = [d for d in rows(out1) if d.get("type") == "session-owner"]
+    n_owner = sum(1 for d in rows(fx) if d.get("type") == "session-owner")
+    t.ok(len(owner) == n_owner and all(d["accountUuid"] == acct for d in owner),
+         f"session-owner.accountUuid rewritten on {len(owner)}/{n_owner} rows (mini fixture covers it too)")
+    t.ok(bool(Cfg().account_uuid()), "real ~/.claude.json has an oauthAccount.accountUuid to use")
+    # the model attachment's note (prose quoting the note elsewhere is kept)
+    notes = [s for d in rows(out1) if d.get("type") == "attachment" and (d.get("attachment") or {}).get("type") == "model"
+             for s in [d["attachment"].get("text", "")] + [r.get("content", "") for r in d.get("rendered") or []]]
+    t.ok(notes and all(ctx.note in s for s in notes),
+         f"model attachment notes name {model_id} ({len(notes)} strings)", short(notes[0], 120) if notes else "none found")
+
+    # mini fixture: edge cases the real one may lack
+    mini_sid = str(uuidlib.uuid4())
+    mini = os.path.join(pdir, mini_sid + ".jsonl")
+    U = mini_fixture(mini, mini_sid, work)
+    mout, mst, _, _ = transplant(cfg1, mini, model_id, log=lambda *a: None)
+    check_sanitized(t, "mini", mini, mout, ctx)
+    M = {d.get("uuid") or d["type"]: d for d in rows(mout)}
+    t.ok(M["last-prompt"]["leafUuid"] == U["u3"], "mini: last-prompt leaf re-pointed past a thinking-only leaf")
+    t.ok(M[U["c1"]]["logicalParentUuid"] == U["a4"], "mini: compaction logicalParentUuid re-linked")
+    t.ok(M[U["a2"]]["parentUuid"] == U["at"] and M[U["a4"]]["parentUuid"] == U["u2"],
+         "mini: children of deleted rows adopt the deleted rows' parents")
+    t.ok([b["type"] for b in M[U["a4"]]["message"]["content"]] == ["text"], "mini: thinking stripped beside text")
+    t.ok(M[U["a2"]]["requestedModel"] == model_id, "mini: requestedModel rewritten")
+    t.ok(M["session-owner"]["accountUuid"] == acct, "mini: session-owner.accountUuid -> the account's")
+    t.ok(M[U["at"]]["attachment"]["identity"]["modelId"] == model_id
+         and M[U["at"]]["rendered"][0]["content"] == f"<system-reminder>\n{ctx.note}\n</system-reminder>",
+         "mini: model attachment (identity + rendered) names the chosen model")
+    t.ok(M[U["u2"]]["message"]["content"][0]["content"] == cfg1.dst + "/plans/x.md",
+         "mini: tool_result path rewritten to the native dir")
+    os.remove(mini)  # keep the CLI pick tests below about the real fixture
+
+    # ---- 3. CLI transplant into a second config dir, then a real claude resume on a fake API
+    print("\n[3] transplant via the CLI + resume with claude -p against a fake API")
+    native2 = os.path.join(root, "native2")
+    sess_dir = os.path.join(root, "sessions")
+    os.makedirs(sess_dir)
+    envs = dict(env0, SWAN_ABBY_DIR=abby, SWAN_NATIVE_DIR=native2, SWAN_SESSIONS_DIRS=sess_dir,
+                SWAN_ACCOUNT_UUID=acct, PWD=work)
+    # decoy: a newer session in another project dir, to prove the cwd wins
+    decoy_slug = slug_of(os.path.join(root, "other-project"))
+    os.makedirs(os.path.join(abby, "projects", decoy_slug))
+    decoy_sid = str(uuidlib.uuid4())
+    decoy = os.path.join(abby, "projects", decoy_slug, decoy_sid + ".jsonl")
+    mini_fixture(decoy, decoy_sid, os.path.join(root, "other-project"))
+    now = time.time()
+    os.utime(fx, (now - 600, now - 600))
+    os.utime(decoy, (now, now))
+
+    # [4a] live-session refusal (this process's pid is alive)
+    with open(os.path.join(sess_dir, f"{os.getpid()}.json"), "w") as f:
+        json.dump({"pid": os.getpid(), "sessionId": sid}, f)
+    rc, out = run_swan(["--yes", "--no-launch"], envs, work)
+    t.ok(rc != 0 and "is live" in out and not os.path.exists(os.path.join(native2, "projects", slug, sid + ".jsonl")),
+         "refuses a live session (sessions/<live pid>.json names it), writes nothing", out[-300:])
+    os.remove(os.path.join(sess_dir, f"{os.getpid()}.json"))
+    dp = dead_pid()
+    with open(os.path.join(sess_dir, f"{dp}.json"), "w") as f:
+        json.dump({"pid": dp, "sessionId": sid}, f)
+    # [4b] confirmation declined -> nothing written
+    rc, out = run_swan(["--no-launch"], dict(envs, SWAN_FORCE_ASK="1"), work, stdin="n\n")
+    t.ok(rc != 0 and "nothing done" in out and not os.path.exists(os.path.join(native2, "projects", slug)),
+         "declining the confirmation writes nothing", out[-300:])
+    # [4c] no-args pick: this directory's newest, not the newer one elsewhere; dead pid file ignored
+    rc, out = run_swan(["--yes", "--no-launch", "--model", model], envs, work)
+    out2 = os.path.join(native2, "projects", slug, sid + ".jsonl")
+    t.ok(rc == 0 and sid in out and "this directory" in out and os.path.isfile(out2),
+         "no-args pick: newest session for the cwd (a newer one elsewhere ignored; dead-pid session file ignored)",
+         out[-600:])
+    title = rinfo["title"]
+    t.ok(not title or title in out, f"pick shows the ai-title ({title!r}) and last timestamp")
+    # [4d] destination exists -> refuse, print path
+    rc, out = run_swan(["--yes", "--no-launch"], envs, work)
+    t.ok(rc != 0 and "already transplanted" in out and out2 in out, "refuses when the destination exists (prints it)")
+    # [4e] no session for this cwd -> newest anywhere
+    rc, out = run_swan(["--yes", "--no-launch"], dict(envs, PWD=other_cwd), other_cwd)
+    t.ok(rc == 0 and decoy_sid in out and "all directories" in out,
+         "no-args pick with no session for the cwd falls back to the newest anywhere", out[-400:])
+    # [4f] --pick by number
+    os.utime(decoy, (now - 1200, now - 1200))
+    rc, out = run_swan(["--pick", "--yes", "--no-launch"], dict(envs, SWAN_NATIVE_DIR=os.path.join(root, "native3")),
+                       work, stdin="2\n")
+    t.ok(rc == 0 and decoy_sid in out.split("pick a number")[-1], "--pick lists sessions and takes the chosen number",
+         out[-400:])
+
+    # resume in native2 with the fake API; note the active chain (leaf back to
+    # the last compaction) first, since the resume appends to the file
+    O = rows(out2)
+    by = {d["uuid"]: d for d in O if d.get("uuid")}
+    leaf = [d for d in O if d.get("uuid") and d.get("type") in ("user", "assistant")][-1]["uuid"]
+    chain, u = [], leaf
+    while u in by:
+        chain.append(by[u])
+        u = by[u].get("parentUuid")
+    if shutil.which("claude"):
+        api = FakeAPI()
+        cenv = {k: v for k, v in env0.items()
+                if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDECODE")) and k != "CLAUDE_CONFIG_DIR"}
+        cenv.update(CLAUDE_CONFIG_DIR=native2, ANTHROPIC_BASE_URL=api.url, ANTHROPIC_API_KEY="sk-ant-swan-test-fake",
+                    DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", PWD=work)
+        marker = "SWAN-TEST-PROMPT continue"
+        try:
+            p = subprocess.run(["claude", "-p", marker, "--resume", sid, "--model", model], cwd=work, env=cenv,
+                               capture_output=True, text=True, timeout=240)
+            cout = p.stdout + p.stderr
+        except subprocess.TimeoutExpired as e:
+            cout = f"timeout: {e}"
+            p = None
+        api.close()
+        t.ok(p is not None and p.returncode == 0 and "SWAN-FAKE-REPLY" in cout,
+             "claude -p --resume ran on the transplanted session and got the fake reply", short(cout, 400))
+        main_reqs = [c for c in api.caps if c["method"] == "POST" and c["path"].startswith("/v1/messages")
+                     and "count_tokens" not in c["path"] and marker in json.dumps(c["body"].get("messages", []))]
+        if t.ok(main_reqs, f"captured the resumed request ({len(api.caps)} requests total)"):
+            body = main_reqs[-1]["body"]
+            msgs = body["messages"]
+            t.ok(body.get("model") == model_id, f"request model == {model_id} (alias {model!r} resolved as claude does)",
+                 str(body.get("model")))
+            t.ok(blocks_of_type(msgs, THINKING) == 0, "request carries no thinking/redacted_thinking blocks")
+            wire = json.dumps(body, ensure_ascii=False)
+            t.ok(REAL_ABBY + "/" not in wire, "request names no ~/.claude-abby/ path")
+            t.ok("<system-reminder>\\nYou are powered by the model abliterat" not in wire
+                 and "<system-reminder>\nYou are powered by the model abliterat" not in wire,
+                 "request has no abliterated model note")
+            texts, uses = [], []
+            for d in chain:
+                if d.get("type") != "assistant":
+                    continue
+                for b in d["message"]["content"]:
+                    if b.get("type") == "text" and b["text"].strip():
+                        texts.append(b["text"].strip()[:60])
+                    elif b.get("type") == "tool_use":
+                        uses.append(b["id"])
+            missing_t = [x for x in texts if json.dumps(x, ensure_ascii=False)[1:-1] not in wire]
+            missing_u = [x for x in uses if x not in wire]
+            t.ok(texts and not missing_t, f"all {len(texts)} assistant texts on the active chain are in the request",
+                 str(missing_t[:2]))
+            t.ok(not missing_u, f"all {len(uses)} tool_use ids on the active chain are in the request", str(missing_u[:3]))
+            wu, wr = api_tool_ids(msgs)
+            t.ok(wu and wu == wr, f"request tool_use/tool_result pairs match ({len(wu)})", str((wu ^ wr)))
+            # each tool_result sits in the message right after its tool_use
+            split = 0
+            for i, m in enumerate(msgs):
+                if m["role"] == "assistant" and isinstance(m["content"], list):
+                    ids = {b["id"] for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use"}
+                    nxt = msgs[i + 1]["content"] if i + 1 < len(msgs) else []
+                    got = {b.get("tool_use_id") for b in nxt if isinstance(b, dict)} if isinstance(nxt, list) else set()
+                    split += len(ids - got)
+            t.ok(split == 0, "every tool_use is answered in the very next request message")
+            hist = [m for m in msgs if m["role"] == "assistant"]
+            t.ok(len(hist) > 5, f"request carries the transplanted history ({len(msgs)} messages, "
+                 f"{len(hist)} from the assistant)")
+    else:
+        t.ok(False, "claude is on PATH for the resume test")
+
+    print(f"\nswan --test: {t.n - t.fails}/{t.n} passed")
+    if t.fails or keep:
+        print(f"scratch kept: {root}")
+    else:
+        shutil.rmtree(root, ignore_errors=True)
+    return 1 if t.fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
