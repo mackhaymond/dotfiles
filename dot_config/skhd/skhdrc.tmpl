@@ -154,9 +154,6 @@ hyper - y : /usr/bin/pkill -USR1 -x tv-picker || {{ .chezmoi.homeDir }}/.local/b
 # default TV), aborting a Bloomberg start still in flight on it. No window.
 hyper + fn - y : {{ .chezmoi.homeDir }}/.local/bin/tv off --hud
 
-# both ⌘ keys together (Karabiner chord in karabiner-base.json -> F17) : Appshot
-# (ChatGPT-Appshots for agent tabs) — capture the frontmost window (image + AX text)
-# and paste it into the agent tab Mack used in the last 60 s, else a new desk tab; he
-# types the question. Re-runs itself under tmux for Screen Recording.
-# Script: ~/.config/tmux/scripts/appshot.sh (header has the details).
-f17 : {{ .chezmoi.homeDir }}/.config/tmux/scripts/appshot.sh # left_command+right_command -> F17
+# both ⌘ keys together : Appshot. Owned by CuaNotch since 2026-12-09 (it watches the
+# two ⌘ keys itself; ⇧ + both ⌘ = a new desk tab), so there is no Karabiner chord and
+# no bind here. The old script (~/.config/tmux/scripts/appshot.sh) is kept, unbound.

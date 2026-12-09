@@ -7,23 +7,6 @@
                     {
                         "manipulators": [
                             {
-                                "description": "Change left_command+right_command (both ⌘ together, ChatGPT-Appshots style) to F17 (skhdrc binds that key: appshot.sh; skhd-to-karabiner.py rewrites it to run the bind).",
-                                "from": {
-                                    "modifiers": { "optional": ["any"] },
-                                    "simultaneous": [
-                                        { "key_code": "left_command" },
-                                        { "key_code": "right_command" }
-                                    ],
-                                    "simultaneous_options": {
-                                        "key_down_order": "insensitive",
-                                        "key_up_order": "insensitive",
-                                        "to_after_key_up": [{ "key_code": "vk_none" }]
-                                    }
-                                },
-                                "to": [{ "key_code": "f17" }],
-                                "type": "basic"
-                            },
-                            {
                                 "description": "Change hyper+F1 to F13 (skhdrc binds that key; skhd-to-karabiner.py rewrites it to run the bind).",
                                 "from": {
                                     "key_code": "f1",

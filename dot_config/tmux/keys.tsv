@@ -39,7 +39,8 @@ Jump	⌥W ⇥ then /	Overview: route an ask from its bottom line			the text goes
 Jump	⌥W ⇥ then ⇧X	Overview: clean up leftovers (asks y/n)			only pty-mcp ptys orphaned past their 1h grace, idle, owner gone; the rest are listed with why they stay · plain x stays agent x's letter
 Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused · inbox view: lands where you came from, else the next row
 Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · an agent that ended "RECOMMEND SNOOZE UNTIL <date>": that time first (r, ⏎) · inbox view: lands as a close does
-Jump	⌘ + ⌘	Appshot: front window into an agent tab			last-used tab (60 s) else new desk tab; any app (Karabiner)
+Jump	⌘ + ⌘	Appshot: front window into your agent tab's box			unsent; from a shell, the agent tab you were last in; any app (CuaNotch)
+Jump	⇧ + ⌘ + ⌘	Appshot into a new desk tab			unsent; your next ⇧⌥ talks into it and sends (CuaNotch)
 Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
