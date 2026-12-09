@@ -850,9 +850,6 @@ if-shell "test -x '{{ .chezmoi.homeDir }}/.local/bin/agent-ui'" {
 # Change it live, no reload needed: tmux set -g @double_tap_target window
 set -g @double_tap_target 'global'
 
-set -g @plugin '27medkamal/tmux-session-wizard'
-set -g @session-wizard 'T'
-
 set -g @plugin 'sainnhe/tmux-fzf'
 TMUX_FZF_LAUNCH_KEY="C-m"
 

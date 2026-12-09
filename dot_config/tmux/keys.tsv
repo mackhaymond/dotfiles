@@ -144,7 +144,6 @@ Panes & more	⌃S u	Usage bar: show reset times			codexbar
 Panes & more	⌃S ⌃S	Save the layout now	prefix	C-s	resurrect
 Panes & more	⌃S r	Reload the tmux config	prefix	r
 Panes & more	⌃S ?	This key help	prefix	?	type to filter
-Panes & more	⌃S T	Session wizard			tmux-session-wizard
 Panes & more	⌃S ⏎	tmux-fzf: commands, windows, panes…			tmux-fzf (⌃S ⌃M)
 Panes & more	⌘Q	Quit WezTerm: press it 5× quickly			WezTerm
 Panes & more	⌘N	Off: no new WezTerm window			WezTerm
