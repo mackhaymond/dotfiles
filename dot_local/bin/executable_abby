@@ -601,6 +601,10 @@ def ensure_guard():
 
 
 def main():
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        # Help is not a launch: no key check, no guard (re)start, no settings rewrite.
+        print(__doc__.strip() + "\n\nEvery other flag is claude's own:\n", flush=True)
+        os.execvp("claude", ["claude", "--help"])
     if not os.path.isdir(SRC):
         die(f"{SRC} not found")
     check_key()

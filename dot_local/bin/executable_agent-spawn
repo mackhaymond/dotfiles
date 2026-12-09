@@ -19,8 +19,8 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn result ID [--turn N] [--max-chars N] [--json]
   agent-spawn list   [--all] [--parent PANE] [--json]   default: YOUR children
   agent-spawn send   ID MSG|- [--parent PANE] [--json]   a follow-up (tmux-mcp)
-  agent-spawn cancel ID [--close] [--parent PANE]   interrupt (Escape)
-  agent-spawn close  ID [--parent PANE]           closed-tabs.sh close (⌘Z-able)
+  agent-spawn cancel ID [--close] [--parent PANE] [--json]   interrupt (Escape)
+  agent-spawn close  ID [--parent PANE] [--json]           closed-tabs.sh close (⌘Z-able)
   agent-spawn report [--status ok|blocked|failed] [--file F|-] [TEXT]   (child)
   agent-spawn whoami [--parent PANE] [--json]
   agent-spawn relink [--id ID] [--dry-run] [--wait S] [--layout F] [--sessions F] [--json]

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # abby-delegate: abby's hands, now a shim over agent-spawn (~/.local/bin),
 # which any agent can use to start a child agent of any hooked harness. Kept
-# one release so abby's prompt keeps working; prefer agent-spawn's ids.
+# because abby's orchestrator prompt (executable_abby) still teaches it;
+# prefer agent-spawn's ids.
 #
 #   abby-delegate spawn [--dir DIR] [--model MODEL] [--] PROMPT|-
 #       = agent-spawn spawn --harness claude: a claude child in a background
@@ -54,7 +55,7 @@ cmd_spawn() {
     local -a args=(spawn --harness claude)
     while [ $# -gt 0 ]; do
         case "$1" in
-        --dir|--model) args+=("$1" "${2:-}"); shift 2 ;;
+        --dir|--model) [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift 2 ;;
         --) shift; break ;;
         -) break ;;
         -*) die "unknown option $1" ;;
@@ -73,7 +74,7 @@ cmd_wait() {
     local pane="" timeout=540 id out rc
     while [ $# -gt 0 ]; do
         case "$1" in
-        --timeout) timeout="${2:-540}"; shift 2 ;;
+        --timeout) [ $# -ge 2 ] || die "--timeout needs a value"; timeout="$2"; shift 2 ;;
         *) pane="$1"; shift ;;
         esac
     done

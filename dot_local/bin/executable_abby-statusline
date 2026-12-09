@@ -19,6 +19,7 @@ now=$(date +%s)
 
 credits="" usage="" fetched=0
 [ -r "$cache" ] && read -r credits usage fetched < "$cache"
+case $fetched in ''|*[!0-9]*) fetched=0 ;; esac   # a torn or corrupt cache line: refresh it
 
 # A refresher killed mid-run leaves its lock behind; it is stale after 30s.
 if [ -d "$lock" ] && [ $((now - $(stat -f %m "$lock" 2>/dev/null || echo "$now"))) -gt 30 ]; then
