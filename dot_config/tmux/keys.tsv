@@ -41,7 +41,7 @@ Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused 
 Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · an agent that ended "RECOMMEND SNOOZE UNTIL <date>": that time first (r, ⏎) · inbox view: lands as a close does
 Jump	⌘ + ⌘	Appshot: front window into your agent tab's box			unsent; from a shell, the agent tab you were last in; any app (CuaNotch)
 Jump	⇧ + ⌘ + ⌘	Appshot into a new desk tab			unsent; your next ⇧⌥ talks into it and sends (CuaNotch)
-Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels
+Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels · within 30 min of a ⇧ + ⌘ + ⌘ shot: into that tab, sent with the shot
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
 Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 letters

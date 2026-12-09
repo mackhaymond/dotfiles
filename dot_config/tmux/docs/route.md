@@ -48,6 +48,9 @@ route --in lost-and-found "add a filter" --in: a space, a folder, a folder NAME 
 route --undo · --retry ID [--force] · --drafts
 route --dry-run …                        the decision, nothing done (with --undo and --retry too)
 route --new --draft --json -f -          a new desk tab with the ask in its prompt box, UNSENT (the notch's appshots)
+        --show                           with --new --draft: the terminal turns to the new tab as soon as it exists
+        --then TEXT                      with --draft: a second unsent paste (a space, then TEXT) 80 ms after the first,
+                                         the appshot's "(window text: FILE)"
 route --to PANE --draft -f -             the ask into an existing tab's box at the cursor, never sent (PANE may be `active`)
 route --to PANE --onto-draft -f -        on an appshot tab route opened: newline + the ask after its box, then Enter
 ```
@@ -154,7 +157,9 @@ submit) is never typed into: `old_server`, exit 1, kept.
 
 | form | what happens | JSON |
 |---|---|---|
-| `--new --draft` | the desk tab starts with NO launch prompt (`desk-new.sh` / `agent-launch.sh start` without `--prompt-file`). Route then waits for its box: a `/route/typed` `mode: draft` dry run every `ROUTE_DRAFT_POLL_S` (0.5 s) until it answers `would_draft` (its agent is known, no dialog, its prompt box on screen), for at most `ROUTE_DRAFT_WAIT_S` (45 s); not-ready answers (`not_agent`, `unknown_state`, `busy`, `dialog`, …, or tmux-mcp not answering) mean "keep waiting", `caller_not_user` / `caller_unknown` / `self` / `bad_request` end it. Then the real paste, pinned (pane id, pane pid, the agent pid the dry run saw), no Enter. | `{"outcome": "drafted", "mode": "draft", "pane": "%N", "pane_pid", "window", "letter", "decision": "desk", "exit": 0, …}` |
+| `--new --draft` | the desk tab starts with NO launch prompt (`desk-new.sh` / `agent-launch.sh start` without `--prompt-file`). Route then waits for its box: a `/route/typed` `mode: draft` dry run every `ROUTE_DRAFT_POLL_S` (0.15 s) until it answers `would_draft` (its agent is known, no dialog, its prompt box on screen), for at most `ROUTE_DRAFT_WAIT_S` (45 s); not-ready answers (`not_agent`, `unknown_state`, `busy`, `dialog`, …, or tmux-mcp not answering) mean "keep waiting", `caller_not_user` / `caller_unknown` / `self` / `bad_request` end it. Then the real paste, pinned (pane id, pane pid, the agent pid the dry run saw), no Enter. | `{"outcome": "drafted", "mode": "draft", "pane": "%N", "pane_pid", "window", "letter", "decision": "desk", "exit": 0, …}` |
+| `--show` (with `--new --draft`) | the terminal (`--client`, else the most recently active tmux client) switches to the new tab as soon as it exists, before its box is ready, so a new-tab appshot does not feel slow. | unchanged |
+| `--then TEXT` (with `--draft`) | one line; pasted unsent after a space, 80 ms after the first paste, in the same `/route/typed` call (`then`). Not pasted when the first paste was refused. | unchanged |
 | … box not ready in time | the tab stays open; the ask is kept as a TAB draft pinned to that new pane (`reason: box_not_ready`, `mode: draft`), so `--retry` drafts it into that same tab (no second tab). | `outcome: kept`, `reason: box_not_ready`, `pane`, exit 3 |
 | … interrupted while waiting | the ask is kept pinned to the new pane BEFORE the wait starts (`reason: box_waiting`) and dropped once the draft is in; ^C or SIGTERM (a caller's timeout) during the wait turns it into `reason: interrupted`, logs a line, tab stays. | `outcome: kept`, `reason: interrupted`, `pane`, exit 3 |
 | … interrupted during the real paste | once the real draft call has gone out, the paste may be in the box: never reported as not drafted (a caller must not open a second tab). Kept (unless `--no-keep`) as `maybe_drafted`; check the tab's box. | `outcome: maybe_drafted`, `reason: maybe_drafted`, `pane`, `pane_pid`, exit 3 |
