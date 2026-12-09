@@ -2283,7 +2283,8 @@ def adopt_note(handle, ppane, sid):
 def detach_note(m):
     p = m.get("parent") or {}
     return ("[agent-spawn] You are a standalone tab again: no longer a subagent of @%s (agent-spawn %s ended). "
-            "Talk to Mack as usual from here on. No reply is needed to this note."
+            "This is not a cancellation: your task is unchanged, so carry on with it, now reporting to Mack instead. "
+            "No reply is needed to this note."
             % (p.get("handle") or p.get("window") or "?", m["id"]))
 
 
