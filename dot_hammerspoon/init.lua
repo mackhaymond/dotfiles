@@ -376,7 +376,7 @@ local HELP_COL3 = {
   { k = "hyper+fn+s",  d = "sleep displays + lock" },
   { k = "hyper+y",     d = "TV picker: Bloomberg live + remote" },
   { k = "hyper+fn+y",  d = "TV off (stop)" },
-  { k = "⌘ + ⌘",       d = "appshot: window → agent tab" },
+  { k = "⌘ + ⌘",       d = "appshot → agent tab (CuaNotch)" },
   { k = "hyper+fn+?",  d = "toggle this help" },
   { k = "esc",         d = "close this help" },
 }
@@ -437,79 +437,6 @@ function yabaiHelpToggle()
   yabaiHelpCanvas:show()
   helpEscHotkey = helpEscHotkey or hs.hotkey.new({}, "escape", yabaiHelpHide)
   helpEscHotkey:enable()
-end
-
--- ---------------------------------------------------------------------------
--- Appshot fly-in (both ⌘ -> ~/.config/tmux/scripts/appshot.sh calls this).
---   appshotFly(png, x, y, w, h, tx, ty, tw, th)
--- x,y,w,h: the shot window's frame; tx..th: where it lands (the agent's prompt
--- box in WezTerm), all in yabai/hs global top-left coordinates. The captured
--- image sits exactly over the window, a white glow flashes round it while it
--- lifts a touch, then it shrinks into the target and fades. The canvas joins
--- every Space, so it keeps flying while yabai switches to `terminal` under it.
--- Hammerspoon only DRAWS a file the script already captured: no Screen
--- Recording needed here. Returns at once; frames run on an hs.timer.
-local appshotCanvas, appshotTimer
-function appshotFly(png, x, y, w, h, tx, ty, tw, th)
-  if appshotTimer then appshotTimer:stop(); appshotTimer = nil end
-  if appshotCanvas then appshotCanvas:delete(); appshotCanvas = nil end
-  local img = hs.image.imageFromPath(png)
-  if not img then return end
-  local PAD = 36                 -- room for the glow outside the image (at full size)
-  local LIFT, FLY = 0.08, 0.26   -- seconds: glow + lift, then fly-in
-  local function easeInOut(t) return t < 0.5 and 4*t*t*t or 1 - (-2*t + 2)^3 / 2 end
-  local function easeOut(t) return 1 - (1 - t)^3 end
-  -- Elements are laid out in PERCENT of the canvas and the canvas only ever
-  -- scales uniformly, so a frame is just c:frame() + c:alpha(): no per-element
-  -- rebuilds (the first version set 9 element properties a frame and stuttered).
-  local fw, fh = w + 2*PAD, h + 2*PAD
-  local px, py = PAD / fw * 100, PAD / fh * 100
-  local inner = { x = px .. "%", y = py .. "%", w = (100 - 2*px) .. "%", h = (100 - 2*py) .. "%" }
-  local c = hs.canvas.new({ x = x - PAD, y = y - PAD, w = fw, h = fh })
-  c:level(hs.canvas.windowLevels.overlay)
-  c:behavior({ "canJoinAllSpaces", "stationary", "ignoresCycle" })
-  c:clickActivating(false)
-  c:canvasMouseEvents(false, false, false, false)
-  c[1] = { type = "rectangle", action = "stroke", frame = inner, strokeWidth = 4,
-           strokeColor = { white = 1, alpha = 0 }, roundedRectRadii = { xRadius = 12, yRadius = 12 },
-           withShadow = true,
-           shadow = { blurRadius = 28, color = { white = 1, alpha = 1 }, offset = { h = 0, w = 0 } } }
-  c[2] = { type = "image", frame = inner, image = img, imageScaling = "scaleToFit" }
-  appshotCanvas = c
-  local glowShown = -1
-  local function place(rx, ry, rw, rh, glow, alpha)
-    local s = rw / w
-    c:frame({ x = rx - PAD*s, y = ry - PAD*s, w = fw*s, h = fh*s })
-    c:alpha(alpha)
-    -- the glow changes only in coarse steps, so it rarely rebuilds element 1
-    local g = math.floor(glow * 10 + 0.5) / 10
-    if g ~= glowShown then
-      glowShown = g
-      c[1].strokeColor = { white = 1, alpha = g }
-    end
-  end
-  place(x, y, w, h, 0, 1)
-  c:show()
-  local k = math.min(tw / w, th / h)   -- land aspect-correct inside the target box
-  local ew, eh = w * k, h * k
-  local ex, ey = tx + (tw - ew)/2, ty + (th - eh)/2
-  local t0 = hs.timer.secondsSinceEpoch()
-  appshotTimer = hs.timer.doEvery(1/120, function()
-    local t = hs.timer.secondsSinceEpoch() - t0
-    if t < LIFT then -- glow in, lift by 2%
-      local p = easeOut(t / LIFT)
-      local s = 1 + 0.02 * p
-      place(x - w*(s-1)/2, y - h*(s-1)/2, w*s, h*s, p, 1)
-    elseif t < LIFT + FLY then -- shrink into the target; glow out, fade at the very end
-      local p = easeInOut((t - LIFT) / FLY)
-      local sx, sy, sw, sh = x - w*0.01, y - h*0.01, w*1.02, h*1.02
-      local alpha = p < 0.75 and 1 or 1 - (p - 0.75) / 0.25
-      place(sx + (ex - sx)*p, sy + (ey - sy)*p, sw + (ew - sw)*p, sh + (eh - sh)*p, 1 - p, alpha)
-    else
-      appshotTimer:stop(); appshotTimer = nil
-      c:delete(); if appshotCanvas == c then appshotCanvas = nil end
-    end
-  end)
 end
 
 hs.alert.show("Hammerspoon: Arc pin + keybind help loaded")

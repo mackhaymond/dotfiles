@@ -3,3 +3,5 @@
 # withdrawn patch must not linger there (zz-ax-key-window: reverted 2026-12-05,
 # it left browsers with no key window on cross-space focus).
 .config/yabai/patches/zz-ax-key-window.patch
+# The old both-⌘ appshot script (retired 2026-12-09): CuaNotch owns the key.
+.config/tmux/scripts/appshot.sh
