@@ -1775,6 +1775,9 @@ class Spaces(Server):
         self.chord("CMD", 3); self.wait(lambda: self.on("#{session_name}"), "zed")
 
     def test_next_prev_are_kind_aware(self):
+        # The spaces view's ⌥L/⌥H. The default view is the inbox (spaces.conf,
+        # 2026-12-08), where they step the inbox's rows (test_inbox_keys.py).
+        self.t("set", "-g", "@sidebar_view", "spaces")
         self.key("M-l"); self.wait(self.on, f"main:{self.M3}")   # from the home shell: next shell
         self.key("M-l"); self.wait(self.on, f"main:{self.M1}")   # wraps, agents skipped
         self.key("M-h"); self.wait(self.on, f"main:{self.M3}")

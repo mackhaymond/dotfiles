@@ -355,22 +355,23 @@ class RealBarTests(unittest.TestCase):
 @unittest.skipUnless(REAL_TMUX, "tmux executable required")
 class SpaceDashTests(unittest.TestCase):
     """space-dash.sh --once: children sit indented under their parent and
-    are folded out of the agent count."""
+    are folded out of the agent count. Its glyphs are what agent-status
+    publishes (@agent_show), as on Mack's machine, not the raw state."""
 
     def test_kids_render_under_their_parent(self):
         s = Server(self)
-        p = s.window("p", **{"@agent_state": "running", "@agent_key": "a", "@agent_summary": "proj/parent",
+        p = s.window("p", **{"@agent_state": "running", "@agent_show": "working", "@agent_key": "a", "@agent_summary": "proj/parent",
                              "@agent_workflow": "1"})
-        k1 = s.window("k1", **{"@agent_state": "running", "@agent_child": p, "@agent_summary": "proj/kid-one"})
-        s.window("o", **{"@agent_state": "idle", "@agent_key": "b", "@agent_summary": "proj/other",
+        k1 = s.window("k1", **{"@agent_state": "running", "@agent_show": "working", "@agent_child": p, "@agent_summary": "proj/kid-one"})
+        s.window("o", **{"@agent_state": "idle", "@agent_show": "idle", "@agent_key": "b", "@agent_summary": "proj/other",
                          "@agent_detail": "x\x1fy"})
-        s.window("g", **{"@agent_state": "needs-input", "@agent_child": k1, "@agent_summary": "proj/grandkid",
+        s.window("g", **{"@agent_state": "needs-input", "@agent_show": "needs-you", "@agent_child": k1, "@agent_summary": "proj/grandkid",
                          "@agent_key": ";z"})   # a stale key on a child: not shown, never widens the column
-        s.window("k2", **{"@agent_state": "done", "@agent_child": p, "@agent_summary": "proj/kid-two"})
+        s.window("k2", **{"@agent_state": "done", "@agent_show": "done", "@agent_child": p, "@agent_summary": "proj/kid-two"})
         # A loop (the reconcile never writes one): drawn from its first
         # window, counted as one agent, the other nested under it.
-        la = s.window("la", **{"@agent_state": "idle", "@agent_summary": "proj/loop-a"})
-        lb = s.window("lb", **{"@agent_state": "idle", "@agent_summary": "proj/loop-b", "@agent_child": la})
+        la = s.window("la", **{"@agent_state": "idle", "@agent_show": "idle", "@agent_summary": "proj/loop-a"})
+        lb = s.window("lb", **{"@agent_state": "idle", "@agent_show": "idle", "@agent_summary": "proj/loop-b", "@agent_child": la})
         s.set(la, **{"@agent_child": lb})
         env = s.path_env()
         env.update({"TMUX": "%s,1,0" % s.socket, "TMUX_PANE": s.tmux("display", "-p", "-t", s.w0, "#{pane_id}"),
