@@ -104,5 +104,77 @@ class RollupTests(unittest.TestCase):
         self.assertEqual(self.decorate("fam")["fam"], ("yellow", "● 1 needs you · 1 working"))
 
 
+@unittest.skipUnless(shutil.which("tmux"), "tmux required")
+class PickTests(unittest.TestCase):
+    """main's pick: a stub fzf on PATH picks the row, a tmux shim logs every
+    call (then runs the private server's tmux), NOTIFY_SH logs any message."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="mru-", dir="/private/tmp"))     # short: sun_path
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.name = f"mrupick{os.getpid()}"
+        base = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        self.tenv = dict(base, TMUX_TMPDIR=str(self.dir))
+        self.addCleanup(subprocess.run, ["tmux", "-L", self.name, "kill-server"], env=self.tenv, capture_output=True)
+        self.t("-f", "/dev/null", "new-session", "-d", "-s", "home", "/bin/sleep 600")
+        sock = self.t("display", "-p", "-t", "home", "#{socket_path}")
+        bin_ = self.dir / "bin"
+        bin_.mkdir()
+        self.calls, self.notes = self.dir / "tmux-calls", self.dir / "notes"
+        real = shutil.which("tmux")
+        (bin_ / "tmux").write_text(f'#!/bin/sh\nprintf "%s|" "$@" >> "{self.calls}"\necho >> "{self.calls}"\n'
+                                   f'exec "{real}" "$@"\n')
+        (bin_ / "notify").write_text(f'#!/bin/sh\necho "$*" >> "{self.notes}"\n')
+        for f in ("tmux", "notify"):
+            (bin_ / f).chmod(0o755)
+        self.bin = bin_
+        self.env = dict(base, HOME=str(self.dir), TMUX=f"{sock},0,0", TMUX_TMPDIR=str(self.dir),
+                        PATH=f"{bin_}:{base['PATH']}", NOTIFY_SH=str(bin_ / "notify"), PREVIEW_DISABLED="1")
+
+    def t(self, *args):
+        r = subprocess.run(["tmux", "-L", self.name, *args], env=self.tenv, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, (args, r.stderr))
+        return r.stdout.strip()
+
+    def pick(self, selection, query=""):
+        (self.bin / "fzf").write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n%s\\n' '{query}' '{selection}'\n")
+        (self.bin / "fzf").chmod(0o755)
+        subprocess.run(["bash", str(MRU)], env=self.env, capture_output=True, text=True, timeout=30)
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        notes = self.notes.read_text() if self.notes.exists() else ""
+        return calls, notes
+
+    def session(self, name):
+        """Make session NAME; its id ($N), what the switch must name."""
+        return self.t("new-session", "-d", "-s", name, "-P", "-F", "#{session_id}", "/bin/sleep 600")
+
+    def test_an_existing_session_with_a_space_is_switched_to(self):
+        sid = self.session("my proj")
+        calls, notes = self.pick("my proj")
+        self.assertEqual(notes, "")
+        self.assertIn(f"switch-client|-t|{sid}|", calls)
+        self.assertFalse([c for c in calls if c.startswith("command-prompt|")], calls)
+
+    def test_an_existing_session_with_a_colon_or_dot_is_switched_to(self):
+        # As a target "a:b" is session a, window b: the pick goes by exact name.
+        for name in ("a:b", "c.d"):
+            sid = self.session(name)
+            self.calls.unlink(missing_ok=True)
+            calls, notes = self.pick(name)
+            self.assertEqual(notes, "", name)
+            self.assertIn(f"switch-client|-t|{sid}|", calls)
+
+    def test_typing_session_colon_window_does_not_jump_to_that_window(self):
+        self.session("p")
+        calls, notes = self.pick("", query="p:0")
+        self.assertIn("Invalid session name", notes)
+        self.assertFalse([c for c in calls if c.startswith(("command-prompt|", "switch-client|"))], calls)
+
+    def test_a_new_name_with_a_space_is_still_refused(self):
+        calls, notes = self.pick("", query="new proj")
+        self.assertIn("Invalid session name", notes)
+        self.assertFalse([c for c in calls if c.startswith(("command-prompt|", "switch-client|"))], calls)
+
+
 if __name__ == "__main__":
     unittest.main()

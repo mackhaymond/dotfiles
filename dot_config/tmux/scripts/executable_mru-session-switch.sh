@@ -156,13 +156,21 @@ main() {
     exit 0
   fi
 
-  if ! is_valid_session_name "$target"; then
-    notify_user -k warn -- "Invalid session name (allowed: A-Z a-z 0-9 _ -): $target"
+  # An existing session first, whatever its name: one made elsewhere ("my
+  # proj", "a:b", "c.d") is picked from the list and must switch. Matched by
+  # exact name and switched to by id, not `-t "=$target"`: a target parses
+  # "a:b" as session a, window b (so a typed "p:0" would land in p's window
+  # 0) and drops a trailing ';'. The name rule is only for the create path.
+  local sid
+  sid="$(tmux list-sessions -F $'#{session_id}\t#{session_name}' 2>/dev/null |
+    MRU_TARGET="$target" awk -F '\t' '{ id = $1; sub(/^[^\t]*\t/, "") } $0 == ENVIRON["MRU_TARGET"] { print id; exit }' || true)"
+  if [[ -n "$sid" ]]; then
+    tmux switch-client -t "$sid"
     exit 0
   fi
 
-  if tmux has-session -t "=$target" 2>/dev/null; then
-    tmux switch-client -t "=$target"
+  if ! is_valid_session_name "$target"; then
+    notify_user -k warn -- "Invalid session name (allowed: A-Z a-z 0-9 _ -): $target"
     exit 0
   fi
 
