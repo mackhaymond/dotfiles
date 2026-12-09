@@ -234,6 +234,25 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   - No tmux MCP: `agent-progress <pct> "<label>" --etr "$(agent-time etr
     --pct <pct>)"` after `agent-time start` (Codex isn't tracked
     automatically).
+- **Say when you're safe to settle.** When your work is fully wrapped, end
+  your reply with ONE of these lines, in bold caps, and nothing like it
+  otherwise (no line = not safe; never write a "not safe" line):
+  - **SAFE TO SETTLE**: all of it is committed, pushed where that applies,
+    deployed or running where that applies, and no follow-ups are open (or
+    each one is listed above and Mack has acknowledged it). Closing this
+    tab loses nothing.
+  - **SAFE TO SETTLE, RECOMMEND PARK**: the same, but this tab's context is
+    worth keeping (likely picked up again, or costly to rebuild). Say why
+    in a few words.
+  - **SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL \<date\>**: the same, and the
+    work should come back at a known time. Give the date and what happens
+    then.
+
+  Check before you claim it (`git status`, running ptys, subagents,
+  background tasks, anything you promised): never write the line while
+  something is out or a question to Mack is unanswered. You only
+  recommend: Mack settles, parks or snoozes; never do it yourself. A
+  subagent says it to its orchestrator, not to Mack.
 
 ## Referencing other agents and panes (`tmux` MCP server)
 
