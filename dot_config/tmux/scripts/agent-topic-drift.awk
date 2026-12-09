@@ -40,8 +40,11 @@
 # @…'), pause-key broadcasts ('[pause key] PAUSE NOW…' / '[pause key]
 # RESUME…', agent-pause.py: 2 of the first 13 live retitles were these),
 # compaction continuations ('This session is being continued from a
-# previous conversation…'), and anything with fewer than min_words content
-# words ("yes", "do it", "lgtm" — most prompts).
+# previous conversation…'), machine-made turns that are not Mack's goal
+# (agent-spawn task pointers '[task from @…', '[agent-spawn] …' wakes, a
+# subagent's hand-back 'Another Claude session sent a message: …', the
+# harness's 'Stop hook feedback: …'), and anything with fewer than min_words
+# content words ("yes", "do it", "lgtm" — most prompts).
 # overlap >= drift_t: on topic — W joins the ring, strikes and candidates
 # reset. Below: a strike, +1 more if the drifted prompt has a pivot phrase
 # ("switching gears" & co.), and the prompt is kept as a candidate. Enough
@@ -65,6 +68,11 @@
 #   retitle_prev                      label shown when retitle fired; appended
 #                                     by the HOOK after a RETITLE verdict,
 #                                     carried through here, cleared on the next
+#   task  task_at                     the agent's own words for its current
+#                                     job (`agent-time start "<what>"`) and
+#                                     when it said them; appended by the
+#                                     HOOK's heartbeat (task_seen), carried
+#                                     through here untouched
 #   bag   <words>                     one per ring slot, oldest first
 #   cand  <words><TAB><text>          drifted prompts since the last on-topic
 
@@ -239,6 +247,7 @@ BEGIN {
     turns = 0; strikes = 0; retitle_at = 0
     launch_custom = ""; seen_custom = ""; seen_ai = ""
     retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
+    task = ""; task_at = 0
     NBAG = 0; NC = 0
 }
 
@@ -256,6 +265,8 @@ bad { next }
     else if (k == "retitle_raw") retitle_raw = v
     else if (k == "retitle_custom") retitle_custom = v
     else if (k == "retitle_prev") retitle_prev = v
+    else if (k == "task") task = v
+    else if (k == "task_at") task_at = int_or0(v)
     else if (k == "bag") { if (v ~ /^[a-z0-9 ]+$/) BAG[++NBAG] = v }
     else if (k == "cand") {
         j = index(v, "\t")
@@ -271,6 +282,7 @@ END {
         turns = 0; strikes = 0; retitle_at = 0
         launch_custom = ""; seen_custom = ""; seen_ai = ""
         retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
+        task = ""; task_at = 0
         split("", BAG); NBAG = 0; cands_reset()
     }
     while (NBAG > keep) ring_shift()
@@ -304,6 +316,9 @@ END {
 
     if (p == "" || substr(p, 1, 1) == "<" || substr(p, 1, 1) == "/" || index(p, "[message from @") == 1 \
         || index(p, "[pause key]") == 1 \
+        || index(p, "[task from @") == 1 || index(p, "[agent-spawn] ") == 1 \
+        || index(p, "Another Claude session sent a message:") == 1 \
+        || index(p, "Stop hook feedback:") == 1 \
         || index(p, "This session is being continued from a previous conversation") == 1) {
         verdict = verdict "skip tag"
     } else {
@@ -362,6 +377,7 @@ END {
         if (retitle_raw != "") printf "retitle_raw\t%s\n", retitle_raw > state_out
         if (retitle_custom != "") printf "retitle_custom\t%s\n", retitle_custom > state_out
         if (retitle_prev != "") printf "retitle_prev\t%s\n", retitle_prev > state_out
+        if (task != "") printf "task\t%s\ntask_at\t%d\n", task, task_at > state_out
         for (i = 1; i <= NBAG; i++) printf "bag\t%s\n", BAG[i] > state_out
         for (i = 1; i <= NC; i++) printf "cand\t%s\t%s\n", CW[i], CT[i] > state_out
         close(state_out)

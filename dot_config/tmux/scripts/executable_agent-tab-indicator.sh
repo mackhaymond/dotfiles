@@ -1702,6 +1702,47 @@ valid_short() {
     return 0
 }
 
+# grounded LABEL INPUT: every word of a model's NEW label must come from its
+# input — the word itself, an abbreviation of an input word (its letters in
+# order, same first letter: "Mgmt" from "management", "CLIs" from "CLIs"),
+# or one of the generic label words below that a condenser may add ("fix",
+# "cleanup", "review"). A word found nowhere is the model's invention: a
+# name, acronym or product that would make the tab read as some other job.
+# Single characters are let through (nothing to invent in one letter).
+# A refused label is a failed condense (negative cache, the old label
+# stays). Detached worker only (one awk). AGENT_TAB_GROUND=0 turns it off:
+# for test harnesses whose fake condenser answers a fixed label (the real
+# tmux server's run-shell never carries it: spawn_condense's env list is
+# explicit).
+GROUND_GENERIC=" fix fixes bug bugs cleanup refactor review reviews sweep setup prep plan planning test tests testing doc docs design debug debugging rework audit notes study research port migration support tweaks polish update updates overhaul redesign build check checks triage analysis feature features ideas questions work and the for of to in on with a an vs new "
+grounded() {
+    [ "${AGENT_TAB_GROUND:-1}" != 0 ] || return 0
+    # Text through ENVIRON, never -v (which processes backslash escapes).
+    G_LABEL="$1" G_SRC="$2" G_GEN="$GROUND_GENERIC" LC_ALL=C awk '
+    function subseq(a, b,    i, k, la) {
+        la = length(a); k = 1
+        for (i = 1; i <= length(b) && k <= la; i++) if (substr(b, i, 1) == substr(a, k, 1)) k++
+        return k > la
+    }
+    function found(x,    j) {
+        for (j = 1; j <= n; j++)
+            if (substr(w[j], 1, 1) == substr(x, 1, 1) && subseq(x, w[j])) return 1
+        return 0
+    }
+    BEGIN {
+        gen = ENVIRON["G_GEN"]
+        s = tolower(ENVIRON["G_SRC"]); gsub(/[^a-z0-9]+/, " ", s); n = split(s, w, " ")
+        t = tolower(ENVIRON["G_LABEL"]); gsub(/[^a-z0-9]+/, " ", t); m = split(t, lw, " ")
+        for (i = 1; i <= m; i++) {
+            x = lw[i]
+            if (length(x) < 2 || index(gen, " " x " ") || found(x)) continue
+            if (x ~ /s$/ && length(x) > 2 && found(substr(x, 1, length(x) - 1))) continue
+            exit 1
+        }
+        exit 0
+    }' 2>/dev/null
+}
+
 agent_cwd() {
     # The hook payload's cwd, falling back to the agent pane's current path,
     # into AGENT_CWD: a variable, not stdout, so a caller pays no subshell of
@@ -1772,6 +1813,7 @@ compose_summary() {
     kin="$raw"
     [ -z "$prev" ] || kin="retitle"$'\n'"$prev"$'\n'"$raw"
     [ "$src" != custom ] || kin="custom"$'\n'"$raw"
+    [ "$src" != task ] || kin="task"$'\n'"$raw"
     # SUMMARY KEY. The window remembers which condense its label should come
     # from (@agent_summary_key = this kin's title_key), written with every
     # final paint (set_summary's 4th argument, in the flag's tmux call) and
@@ -1801,6 +1843,25 @@ compose_summary() {
         fi
         set_summary "$win" "${proj:+$proj/}$(fit_words "$(custom_words "$raw")" 24)" 1
         spawn_condense "$win" "$proj" "$raw" "" custom "$key"
+        return 0
+    fi
+    # A stated task (TASK TITLES: task_seen, spawn_task) is the agent's own
+    # sentence about its job: shown as written when it fits the budget (the
+    # worker checks, no model call), else condensed, keyed apart
+    # ("task\n<what>"). Over a label already condensed nothing stands in: the
+    # old label stays until the new one is ready, so the tab changes once.
+    # Over a placeholder or raw text, the words trimmed to 24 do (raw: the
+    # worker's label replaces them).
+    if [ "$src" = task ]; then
+        short=$(cached_short_key "$key")
+        if [ -n "$short" ]; then
+            set_summary "$win" "${proj:+$proj/}$short" 1 "$key"
+            return 0
+        fi
+        if [ "$(tmux show-options -wqv -t "$win" @agent_summary_cond 2>/dev/null || true)" != 1 ]; then
+            set_summary "$win" "${proj:+$proj/}$(fit_words "$raw" 24)"
+        fi
+        spawn_condense "$win" "$proj" "$raw" "" task "$key"
         return 0
     fi
     short=$(cached_short_key "$key")
@@ -1925,14 +1986,20 @@ claude_titles() {
 # drift_read: this session's drift state (format: agent-topic-drift.awk's
 # header) into DR_OK (1 = a state exists), DR_RAW / DR_CUSTOM / DR_PREV
 # (retitle_raw / _custom / _prev), DR_LAUNCH (launch_custom), DR_SEEN_CUSTOM,
-# DR_SEEN_AI. Builtins only — it runs on every claude event.
+# DR_SEEN_AI, DR_TASK / DR_TASK_AT (task / task_at: the agent's stated job,
+# see task_seen), DR_RT_AT (retitle_at). Builtins only — it runs on every
+# claude event.
 drift_read() {
     DR_OK=0; DR_RAW=""; DR_CUSTOM=""; DR_PREV=""; DR_LAUNCH=""; DR_SEEN_CUSTOM=""; DR_SEEN_AI=""
+    DR_TASK=""; DR_TASK_AT=0; DR_RT_AT=0
     { [ -n "$P_SID" ] && [ -f "$DRIFT_DIR/$P_SID" ]; } || return 0
     local k v
     while IFS=$'\t' read -r k v || [ -n "$k" ]; do
         case "$k" in
             v) [ "$v" != 1 ] || DR_OK=1 ;;
+            task) DR_TASK="$v" ;;
+            task_at) if [[ $v =~ ^[0-9]{1,12}$ ]]; then DR_TASK_AT=$((10#$v)); fi ;;
+            retitle_at) if [[ $v =~ ^[0-9]{1,12}$ ]]; then DR_RT_AT=$((10#$v)); fi ;;
             retitle_raw) DR_RAW="$v" ;;
             retitle_custom) DR_CUSTOM="$v" ;;
             retitle_prev) DR_PREV="$v" ;;
@@ -2007,6 +2074,97 @@ drift_update() {
     fi
 }
 
+# --- task titles: the agent's own words for its job ------------------------
+#
+# A tab is re-titled only at a title event (a prompt, a finish), and the
+# title is built from what the user typed. Two ways that went wrong
+# (2026-12-08): an agent-spawn child's only prompt is a pointer ("[task from
+# @w · agent-spawn s-…] Your task brief is in …/task.md"), so Claude named
+# it "Agent-spawn task brief" and nine tabs read "<project>/Agent spawn" for
+# their whole run; and a long orchestrator session kept whichever fragment
+# last tripped the drift detector ("CUA Overview Rendering", from three
+# prompts about overview images, hours into a day of unrelated work). The
+# agent says what its job is, in its own words, and that is the title
+# material:
+#   * agent-time start "<what>" — CLAUDE.md asks every agent to describe any
+#     task over a few minutes this way. task_seen catches the call in the
+#     heartbeat (PostToolUse) the call itself fires and records it in the
+#     session's drift state (task, task_at). Claude only (the drift state is).
+#   * an agent-spawn child's task (spawn_task): the parent's own name for
+#     the job, in meta.json; any harness.
+# Precedence (extract_summary): a user's rename > the stated task, or a drift
+# retitle that fired after it (Mack moved the conversation on) > an older
+# retitle > the spawn task > the ai-title > the prompt. The title changes
+# only when the agent states a different task: no flicker.
+
+# spawn_task: SP_TASK = the task agent-spawn gave this child, when this hook
+# runs in one (AGENT_SPAWN_ID in its env, agent-spawn's new-window -e; an
+# adopted tab has none, and its title is its own). One jq, at title events
+# of spawned children only. Returns 1 with no task.
+SP_DONE=0; SP_TASK=""
+spawn_task() {
+    if [ "$SP_DONE" != 1 ]; then
+        SP_DONE=1
+        local id="${AGENT_SPAWN_ID:-}" f
+        case "$id" in
+            s-?*) case "${id#s-}" in *[!0-9A-Za-z]*) id="" ;; esac ;;
+            *) id="" ;;
+        esac
+        f="${AGENT_SPAWN_DIR:-${AGENT_SPAWN_STATE:-$HOME/.local/state/agent-spawn}}/$id/meta.json"
+        if [ -n "$id" ] && [ -n "$JQ" ] && [ -f "$f" ]; then
+            SP_TASK=$("$JQ" -r '.task // "" | tostring | gsub("[\\r\\n\\t]"; " ") | .[0:200]' \
+                "$f" 2>/dev/null || true)
+        fi
+    fi
+    [ -n "$SP_TASK" ]
+}
+
+# task_seen HEAD (heartbeat, claude): HEAD is the PostToolUse payload's first
+# TASK_PEEK bytes, read by the heartbeat with the read builtin (no fork; ~0.6
+# ms of one-byte reads). A plain tool call ends at the first test below. Only
+# a main-agent Bash / pty run whose command holds `agent-time start "<what>"`
+# (or '<what>') goes on: <what> becomes the session's task (appended to an
+# existing drift state; none yet = no prompt yet, nothing to title) and the
+# title is re-composed — the forks of any title event, once per stated task.
+# The same task restated changes nothing, unless a retitle fired since (the
+# agent picked its job back up). Values come from the payload's JSON text as
+# is: the patterns admit no quote or backslash, so they re-embed safely.
+TASK_PEEK=1536
+task_seen() {
+    local h="$1" pre desc sid tp="" cwd="" now f mini
+    # Only what the agent RAN counts: a short command's output (a grep of
+    # CLAUDE.md, which quotes `agent-time start "<what>"`) is in the peek too.
+    h="${h%%'"tool_response"'*}"
+    [[ $h == *'agent-time start'* ]] || return 0
+    pre="${h%%'"hook_event_name"'*}"
+    [[ $pre != *'"agent_id"'* ]] || return 0
+    local re_tool='"tool_name"[[:space:]]*:[[:space:]]*"(Bash|mcp__pty__run)"'
+    local re_dq='agent-time start[[:space:]]+\\"([^\\"]{3,200})\\"'
+    local re_sq="agent-time start[[:space:]]+'([^'\\\\\"]{3,200})'"
+    local re_sid='"session_id"[[:space:]]*:[[:space:]]*"([0-9a-fA-F-]{8,64})"'
+    local re_tp='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
+    local re_cwd='"cwd"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
+    [[ $h =~ $re_tool ]] || return 0
+    if [[ $h =~ $re_dq ]] || [[ $h =~ $re_sq ]]; then desc="${BASH_REMATCH[1]}"; else return 0; fi
+    [[ $h =~ $re_sid ]] || return 0
+    sid="${BASH_REMATCH[1]}"
+    if [[ $h =~ $re_tp ]]; then tp="${BASH_REMATCH[1]}"; fi
+    if [[ $h =~ $re_cwd ]]; then cwd="${BASH_REMATCH[1]}"; fi
+    desc="${desc//[$'\t\r\n']/ }"
+    f="$DRIFT_DIR/$sid"
+    [ -f "$f" ] || return 0
+    P_SID="$sid"
+    drift_read
+    [ "$DR_OK" = 1 ] || return 0
+    if [ "$DR_TASK" = "$desc" ] && [ "$DR_TASK_AT" -ge "$DR_RT_AT" ]; then
+        return 0
+    fi
+    printf -v now '%(%s)T' -1 2>/dev/null || now=$(now_epoch)
+    printf 'task\t%s\ntask_at\t%s\n' "$desc" "$now" >> "$f" 2>/dev/null || return 0
+    printf -v mini '{"session_id":"%s","transcript_path":"%s","cwd":"%s"}' "$sid" "$tp" "$cwd"
+    compose_summary "$win" "$(extract_summary "$mini")" "$mini"
+}
+
 # Conversation title, best source first. Emits "<src>\t<title>", where <src>
 # distinguishes the agent's own conversation title (`final`) from the turn's
 # prompt standing in until that title exists (`interim`) — both condense, the
@@ -2020,7 +2178,9 @@ drift_update() {
 #           by recency: the rename wins unless a retitle fired after it (the
 #           retitle records the custom-title in force when it fired; a
 #           different one now means the user renamed since). Otherwise the
-#           retitle if there is one, else the latest ai-title, else
+#           agent's stated task (`task`, TASK TITLES) unless a retitle fired
+#           after it, else the retitle if there is one, else an agent-spawn
+#           child's task (`task`), else the latest ai-title, else
 #           session_title, else the turn's prompt. Title lines missing from
 #           the 64KB tail fall back to the drift state's seen_custom/seen_ai.
 #           A custom-title is a user rename only if it differs from
@@ -2055,12 +2215,18 @@ extract_summary() {
             fi
             if [ "$blessed" = 1 ] && { [ -z "$DR_RAW" ] || [ "$cust" != "$DR_CUSTOM" ]; }; then
                 title="$cust"; src="custom"
+            elif [ -n "$DR_TASK" ] && { [ -z "$DR_RAW" ] || [ "$DR_TASK_AT" -ge "$DR_RT_AT" ]; }; then
+                # The agent's own words for its job, unless Mack moved the
+                # conversation on (a retitle) after the agent said them.
+                title="$DR_TASK"; src="task"
             elif [ -n "$DR_RAW" ]; then
                 title="$DR_RAW"; src="interim"
                 # retitle_prev was sanitized when drift_update stored it; a tab
                 # (only a corrupt file could hold one) would break the format.
                 prev="${DR_PREV//$'\t'/ }"
                 [ -z "$prev" ] || src="retitle"
+            elif spawn_task; then
+                title="$SP_TASK"; src="task"
             elif [ -n "$ai" ]; then
                 title="$ai"
             elif [ -n "$P_STITLE" ]; then
@@ -2139,12 +2305,19 @@ extract_summary() {
             src="interim"
             ;;
     esac
+    # A spawned child of another harness: its prompt, and any title made from
+    # it, is agent-spawn's pointer to task.md, never the job. The spawn's task
+    # beats all but the user's own rename (claude's chain places it itself).
+    if [ "$agent" != claude ] && [ "$src" != custom ] && spawn_task; then
+        title="$SP_TASK"; src="task"
+    fi
 
     # An agent-written title is already short and is displayed as-is if the
     # condense fails; a prompt is a whole sentence whose first 60 chars can cut
     # off the identifying words the condenser exists to find, so give it room.
     # Display is unaffected — compose_summary trims to 24 chars either way.
-    if [ "$src" = "interim" ] || [ "$src" = "retitle" ]; then
+    # A task is the agent's sentence about its job: condenser input too.
+    if [ "$src" = "interim" ] || [ "$src" = "retitle" ] || [ "$src" = "task" ]; then
         title=$(printf '%s' "$title" | sanitize_summary 200 || true)
     else
         title=$(printf '%s' "$title" | sanitize_summary || true)
@@ -2393,10 +2566,11 @@ fi
 if [ "$mode" = "condense" ] || [ "$mode" = "condense-locked" ]; then
     win="${2:-}"; proj="${3:-}"; raw="${4:-}"; prev="${5:-}"; kind="${6:-}"
     { [ -n "$win" ] && [ -n "$raw" ]; } || exit 0
-    [ "$kind" != custom ] || prev=""
+    case "$kind" in custom|task) prev="" ;; esac
     kin="$raw"   # = compose_summary's
     [ -z "$prev" ] || kin="retitle"$'\n'"$prev"$'\n'"$raw"
     [ "$kind" != custom ] || kin="custom"$'\n'"$raw"
+    [ "$kind" != task ] || kin="task"$'\n'"$raw"
     key=$(title_key "$kin")
     if [ "$mode" = "condense" ]; then
         # A mkdir lock survives SIGKILL and then rejects this title forever.
@@ -2436,10 +2610,11 @@ PYLOCK
         negative_fresh "$key" && exit 0
         budget=$(title_budget)
 
-        if [ "$kind" = custom ]; then
-            disp=$(custom_words "$raw")
+        if [ "$kind" = custom ] || [ "$kind" = task ]; then
+            disp="$raw"
+            [ "$kind" != custom ] || disp=$(custom_words "$raw")
             if [ "${#disp}" -le "$budget" ]; then
-                # It fits: the user's own words, no model call.
+                # It fits: the user's (or the agent's) own words, no model call.
                 cache_put "$key" "$disp"
                 paint "$disp"
                 exit 0
@@ -2451,6 +2626,9 @@ PYLOCK
         if [ "$kind" = custom ]; then
             PROMPT="The user named this coding session: $disp
 Shorten it to a tab label of at most $budget characters (1-4 words) that keeps its meaning and its most distinctive words. Output ONLY the label - no punctuation, quotes, or explanation."
+        elif [ "$kind" = task ]; then
+            PROMPT="An AI coding agent describes the job it is working on as: $raw
+Name that job in a tab label of at most $budget characters (2-4 words), built from the MOST SPECIFIC, distinctive words of that description: the concrete subject, target, feature, file, or tech. Use its own words or plain short forms of them; never add a name, acronym, or product it does not mention. DROP generic filler (task, work, session, various, stuff, changes, update, improve). Output ONLY the label - no punctuation, quotes, or explanation."
         elif [ -n "$prev" ]; then
             PROMPT="Current tab label: $prev
 The user's latest messages: $raw
@@ -2508,6 +2686,7 @@ Title: $raw"
                 short=$(printf '%s' "$line" | cut -d' ' -f1-4 || true)
                 short=$(fit_words "$short" "$budget")
                 valid_short "$short" "$budget" || short=""
+                [ -z "$short" ] || grounded "$short" "$prev $raw" || short=""
             fi
         else
             short=""
@@ -2817,6 +2996,13 @@ if [ "$mode" = "heartbeat" ]; then
             fi
             ;;
     esac
+    # TASK TITLES (task_seen): when nothing above read the payload, peek at
+    # its head with the read builtin (no fork) for `agent-time start`.
+    if [ "$agent" = claude ] && [ -z "${hb_head+x}" ]; then
+        hb_peek=""
+        IFS= read -r -N "$TASK_PEEK" -t 1 hb_peek 2>/dev/null || true
+        task_seen "$hb_peek" || true
+    fi
     [ "$agent" = codex ] || ( cat <&0 >/dev/null 2>&1 & ) 2>/dev/null
     case "$hb_state" in
         running) ;;

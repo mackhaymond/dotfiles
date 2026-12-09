@@ -835,9 +835,12 @@ are dropped outright — the old active-window fallback let pane-less codex
 contexts (ChatGPT-app threads) paint whatever tab the user was looking at.
 
 **Summary sources** (best first): Claude — a `/rename` title or a topic-drift
-retitle, whichever is more recent (see "Renames and topic drift" below), then
+retitle, whichever is more recent (see "Renames and topic drift" below), with
+the agent's own stated task beating a retitle older than it ("Task titles"
+below), then an agent-spawn child's task, then
 the last `ai-title` entry in the transcript tail (`transcript_path` from the
-payload), else `session_title`, else the submitted prompt; Codex — `threads.name` from
+payload), else `session_title`, else the submitted prompt; any other harness
+in an agent-spawn child — its spawn task, unless the user renamed it; Codex — `threads.name` from
 `~/.codex/state_5.sqlite` keyed by `session_id` (0.148 stopped writing
 `session_index.jsonl`), else `threads.title` (the first user message,
 treated as interim), else the prompt; OpenCode — the payload's
@@ -853,7 +856,8 @@ output `final\t<title>` (the agent's own conversation title),
 exists; kept to 200 chars because it is the condenser's input),
 `custom\t<title>` (a `/rename`: shown as written when it fits the title
 budget, else shortened to fit by the condenser, see "Renames and topic
-drift") or
+drift"), `task\t<what>` (the agent's stated job, the same way: see "Task
+titles"; 200 chars, condenser input) or
 `retitle\t<label>\t<prompts>` (a drift retitle, for the condenser to judge
 against the label on screen when it fired).
 
@@ -1013,7 +1017,10 @@ ways out, both read on every event:
   `[message from @…` peer agents, `[pause key] …` broadcasts from
   agent-pause.py (2 of the first 13 live retitles were "PAUSE NOW" /
   "RESUME"), "This session is being continued from a
-  previous conversation…" compaction continuations, and a paste with nothing
+  previous conversation…" compaction continuations, machine-made turns
+  (agent-spawn's `[task from @…` pointer and `[agent-spawn] …` wakes, a
+  subagent hand-back "Another Claude session sent a message: …", the
+  harness's "Stop hook feedback: …"), and a paste with nothing
   else. The rest is compared with a **bag**: the union of the last 6 on-topic
   prompts' words, seeded with the title's words the first time a session is
   seen (an empty bag takes the first prompt as on topic). Overlap = shared
@@ -1082,6 +1089,66 @@ title changed since it last looked), so the detector anchors to the user's own
 naming. One blind spot: re-running `/rename` with the *same* name it had
 before a retitle is indistinguishable from no rename, so the retitle keeps the
 tab. Tests: `tests/test_topic_drift.py`.
+
+**Task titles: the agent's own words for its job** (2026-12-08). Everything
+above titles a tab from what the *user* typed, and only at a title event (a
+prompt, a finish). Both failed on the day's real tabs. An agent-spawn child's
+only prompt is a pointer ("[task from @w · agent-spawn s-…] Your task brief is
+in …/task.md"), so Claude named it "Agent-spawn task brief" and nine tabs read
+`<project>/Agent spawn` for their whole run (~20 such rows in titles.tsv that
+day). A long orchestrator session read "CUA Overview Rendering", the judge's
+name for three prompts about overview images and a passing mention of the cua
+system, hours into a day of unrelated work; when Mack's next prompts drifted
+again the judge, seeing only those prompts and that label, kept it. The agent
+states its job in its own words (CLAUDE.md asks every agent to run
+`agent-time start "<what>"` at the start of any task over a few minutes), and
+that is the title material:
+
+- **Caught in the heartbeat the call fires.** For a claude window whose
+  payload nothing else read (the running state: almost every tool call), the
+  heartbeat reads the payload's first 1536 bytes with the `read` builtin
+  (`TASK_PEEK`): no fork, ~0.6 ms of one-byte reads (bash reads a pipe a byte
+  at a time; 8 KB measured 3.4 ms). `task_seen` stops at a bash pattern test
+  unless the head holds `agent-time start`, then needs a main-agent (no
+  `agent_id` before `hook_event_name`) `Bash` or `mcp__pty__run` call whose
+  command has `agent-time start "<what>"` or `'<what>'` (3–200 chars, no quote
+  or backslash). `<what>` and the time are appended to the session's drift
+  state as `task` / `task_at` (the awk carries them through), and the title is
+  re-composed from a mini payload rebuilt from the head. Measured on the
+  harness: a plain tool call runs 3 subshells and 3 external commands before
+  and after; an `agent-time start` call pays a title event's forks, once per
+  stated task (the same task restated is a no-op). No state yet means no
+  prompt yet: nothing to title.
+- **An agent-spawn child's task** (`spawn_task`): with `AGENT_SPAWN_ID` in the
+  hook's env (agent-spawn's `new-window -e`; an adopted tab has none, and its
+  title is its own), `meta.json`'s `task`, the parent's own name for the job.
+  One jq, at title events of spawned children only. Any harness: for copilot,
+  agy, codex, opencode and grok it beats every source except a user rename.
+- **Precedence** (claude): a user's rename (unless a retitle fired after it,
+  as before) > the stated task, unless a drift retitle fired after it (Mack
+  moved the conversation on: the retitle is judged as before until the agent
+  states its next task) > an older retitle > the spawn task > ai-title >
+  `session_title` > prompt. So a long multi-topic session is titled by its
+  current job, and the title changes only when the agent states a different
+  one.
+- **Display**: `custom`'s rules under its own key (`task\n<what>`): shown as
+  written when it fits the title budget (no model call), else one condense
+  ("An AI coding agent describes the job it is working on as: … Name that job
+  in a tab label of at most N characters … never add a name, acronym, or
+  product it does not mention"). Over a label already condensed nothing stands
+  in while the worker runs (the tab changes once); over a placeholder or raw
+  text the words trimmed to 24 do.
+
+**Grounded labels.** Every NEW model label (plain, judge, rename, task; not a
+judge's "keep") must come from its input: each word is an input word, an
+abbreviation of one (its letters in order, same first letter: "Mgmt" from
+"management"), a plural of one, a single character, or one of a short list of
+generic label words a condenser may add (fix, cleanup, review, sweep, prep…,
+`GROUND_GENERIC`). Anything else is the model's invention (a name or acronym
+that would make the tab read as another job): the condense fails (negative
+row, old label stays). One awk in the detached worker, text through
+`ENVIRON`. `AGENT_TAB_GROUND=0` turns it off for test harnesses whose fake
+condenser answers a fixed label; the real `run-shell` never carries it.
 
 ### 2. `scripts/agent-tab-watcher.sh` (presence daemon)
 

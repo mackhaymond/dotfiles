@@ -191,6 +191,37 @@ class DriftAwkTests(unittest.TestCase):
             self.assertEqual(self.feed(p), "skip tag", repr(p))
         self.assertEqual(self.state.read_text(), before)
 
+    def test_machine_made_turns_skipped(self):
+        # Not Mack's goal: agent-spawn's task pointer and wakes, a subagent's
+        # hand-back, the harness's Stop-hook feedback (2026-12-08: the
+        # pointer named nine tabs "Agent spawn").
+        self.feed(ON_TOPIC[0])
+        before = self.state.read_text()
+        for p in ["[task from @w · agent-spawn s-tpr57he3d1] Your task brief is in "
+                  "/Users/x/.local/state/agent-spawn/s-tpr57he3d1/task.md: read that whole file first",
+                  "[agent-spawn] s-tpr3n6e1fz (claude child %789) 'Invoice pdf margins' finished: read its reply",
+                  "Another Claude session sent a message: <agent-message from=\"a47f\"> [Subagent hand-back] "
+                  "the invoice pdf export margins footer pages are fixed",
+                  "Stop hook feedback: chezmoi-guard: unfinished dotfile work in the invoice pdf export"]:
+            self.assertEqual(self.feed(p), "skip tag", repr(p))
+        self.assertEqual(self.state.read_text(), before)
+
+    def test_task_carried_through(self):
+        # task / task_at are the hook's (task_seen): every later run keeps them.
+        self.feed(ON_TOPIC[0])
+        with self.state.open("a") as f:
+            f.write("task\tport the watcher to rust\ntask_at\t9000\n")
+        self.feed(ON_TOPIC[1])
+        self.drift_to_retitle()
+        self.assertEqual(self.fields()["task"], ["port the watcher to rust"])
+        self.assertEqual(self.fields()["task_at"], ["9000"])
+        # A later append wins (last line), and is what the next run keeps.
+        with self.state.open("a") as f:
+            f.write("task\tinvoice margins\ntask_at\t9500\n")
+        self.feed("yes")
+        self.assertEqual(self.fields()["task"], ["invoice margins"])
+        self.assertEqual(self.fields()["task_at"], ["9500"])
+
     def test_pasted_content_is_cut_before_tokenizing(self):
         self.feed(ON_TOPIC[0])
         paste = "kubernetes ingress grpc nginx upstream keepalive " * 20
@@ -385,6 +416,11 @@ elif 'The user named this coding session: ' in p:
     name=p.split('The user named this coding session: ',1)[1].split('\n',1)[0]
     entry='CUSTOM '+name
     ans='I cannot shorten that.' if (r/'customfail').exists() else 'R '+first(name,2)
+elif 'describes the job it is working on as: ' in p:
+    kind='task'
+    job=p.split('describes the job it is working on as: ',1)[1].split('\n',1)[0]
+    entry='TASK '+job
+    ans=(r/'taskanswer').read_text().strip() if (r/'taskanswer').exists() else 'T '+first(job,2)
 else:
     kind='plain'
     entry=p.rsplit('Title: ',1)[1]
@@ -407,6 +443,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.tp = self.root / "t.jsonl"
         self.tp.write_text("")
         self.drift_dir = self.root / ".cache/agent-tab/drift"
+        self.env.pop("AGENT_TAB_GROUND", None)   # this fake's answers come from its input
 
     def lines(self, *objs):
         with self.tp.open("a") as f:
@@ -842,6 +879,184 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         w = self.claude("running", prompt=ON_TOPIC[0])
         self.assertEqual(w["@agent_state"], "running")
         self.assertFalse(self.drift_dir.exists() and any(self.drift_dir.iterdir()))
+
+    # --- task titles: the agent's own words for its job ---------------------
+
+    def heartbeat(self, command=None, tool="Bash", agent_id=None, tool_input=None, _env=None, **extra):
+        payload = {"transcript_path": str(self.tp)}
+        if agent_id:
+            payload["agent_id"] = agent_id
+        payload.update(hook_event_name="PostToolUse", tool_name=tool,
+                       tool_input=tool_input if tool_input is not None else {"command": command},
+                       tool_response=extra.pop("tool_response", {"stdout": "x" * 20000}), **extra)
+        return self.hook("heartbeat", sid=self.SID, agent="claude", _env=_env, **payload)
+
+    def test_stated_task_beats_ai_title_verbatim_when_it_fits(self):
+        self.ai("Agent-spawn task brief s-tpr3n6e1fz")
+        self.drift_state(task="Websocket reconnect", task_at="5")
+        w = self.claude("done")
+        self.assertEqual(w["@agent_summary"], "project/Websocket reconnect")   # 19 chars: stands in
+        rows = self.wait_rows()
+        self.assertEqual([r[1] for r in rows], ["Websocket reconnect"])         # cached as written
+        time.sleep(.2)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.window()["@agent_summary_cond"], "1")
+
+    def test_long_stated_task_is_condensed_without_a_flash(self):
+        self.set_width("45")   # budget 22
+        self.set_label("project/Old label")
+        self.drift_state(task="title generation rework (child) + settle-recommendation rule draft", task_at="5")
+        (self.cond / "block").touch()
+        w = self.claude("done")
+        self.assertEqual(w["@agent_summary"], "project/Old label")   # a condensed label stays up
+        self.wait_for("calls")
+        (self.cond / "block").unlink()
+        self.assertEqual(self.summary_after("project/T title generation"), "project/T title generation")
+        self.assertEqual(self.calls(), ["TASK title generation rework (child) + settle-recommendation rule draft"])
+        self.assertEqual(self.budgets(), ["task 22"])
+        # Cached: the next title event repaints it with no call.
+        self.set_label("project/something else")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/T title generation")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_task_and_retitle_by_recency(self):
+        # A retitle that fired after the task (Mack moved the conversation on) wins...
+        self.drift_state(task="Websocket reconnect", task_at="100",
+                         retitle_raw="port the watcher to rust", retitle_prev="Websocket reconnect")
+        (self.drift_dir / self.SID).write_text((self.drift_dir / self.SID).read_text()
+                                               .replace("retitle_at\t1\n", "retitle_at\t200\n"))
+        self.judge("new")
+        self.claude("done")
+        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
+        # ...and a task stated after the retitle wins back.
+        with (self.drift_dir / self.SID).open("a") as f:
+            f.write("task\tRust watcher port\ntask_at\t300\n")
+        self.claude("done")
+        self.assertEqual(self.summary_after("project/Rust watcher port"), "project/Rust watcher port")
+
+    def test_user_rename_beats_stated_task(self):
+        self.drift_state(task="Websocket reconnect", task_at="999999999999")
+        self.custom("invoice-margins")
+        w = self.claude("done")
+        self.assertEqual(w["@agent_summary"], "project/invoice margins")
+
+    def test_heartbeat_catches_agent_time_start(self):
+        self.ai("Agent-spawn task brief")
+        self.claude("running", prompt="[task from @w · agent-spawn s-abc] Your task brief is in /x/task.md: read it")
+        self.assertIn("v\t1", (self.drift_dir / self.SID).read_text())
+        self.set_label("project/Agent spawn")
+        w = self.heartbeat('cd ~/x && agent-time start "Invoice pdf margins" --kind implement --size M')
+        self.assertEqual(w["@agent_state"], "running")
+        self.assertEqual(self.summary_after("project/Invoice pdf margins"), "project/Invoice pdf margins")
+        f = self.state_fields()
+        self.assertEqual(f["task"], "Invoice pdf margins")
+        self.assertTrue(f["task_at"].isdigit())
+        # Kept through the next prompt's detector run, and by every title event.
+        self.claude("running", prompt="yes")
+        self.assertEqual(self.state_fields()["task"], "Invoice pdf margins")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/Invoice pdf margins")
+        # A pty run counts too, single quotes too; a new task re-titles.
+        self.claude("running", prompt="yes")
+        self.heartbeat(tool="mcp__pty__run",
+                       tool_input={"pty": "main", "command": "agent-time start 'Footer overlap' --kind other"})
+        self.assertEqual(self.summary_after("project/Footer overlap"), "project/Footer overlap")
+
+    def test_heartbeat_ignores_what_is_not_the_agents_job(self):
+        self.claude("running", prompt=ON_TOPIC[0])
+        self.summary_after("project/C the websocket")   # its condense is done painting
+        time.sleep(.2)
+        self.set_label("project/Websocket")
+        before = (self.drift_dir / self.SID).read_text()
+        self.heartbeat('agent-time start "Subagent unit"', agent_id="a47f31c9")         # a subagent's
+        self.heartbeat(tool="Write", tool_input={"file_path": "/x/CLAUDE.md",
+                                                 "content": 'run agent-time start "Docs example"'})
+        self.heartbeat('grep -n "agent-time start" CLAUDE.md')                         # no task text
+        self.heartbeat("grep -n agent-time CLAUDE.md",                                 # its OUTPUT quotes one
+                       tool_response={"stdout": 'run `agent-time start "Docs example" --kind other`'})
+        self.heartbeat("ls -la")                                                         # plain call
+        self.assertEqual((self.drift_dir / self.SID).read_text(), before)
+        self.assertEqual(self.window()["@agent_summary"], "project/Websocket")
+
+    def test_heartbeat_same_task_restated_is_a_no_op(self):
+        self.claude("running", prompt=ON_TOPIC[0])
+        self.summary_after("project/C the websocket")   # the prompt's condense is done
+        self.heartbeat('agent-time start "Websocket reconnect"')
+        self.wait_rows(2)                                # the task's worker cached it...
+        self.summary_after("project/Websocket reconnect")
+        time.sleep(.3)                                   # ...and is done painting
+        st = (self.drift_dir / self.SID).read_text()
+        n = len(json.loads(self.state.read_text())["calls"])
+        self.heartbeat('agent-time start "Websocket reconnect"')
+        self.assertEqual((self.drift_dir / self.SID).read_text(), st)
+        calls = json.loads(self.state.read_text())["calls"][n:]
+        self.assertFalse([c for c in calls if c[0] == "set-option"], calls)
+
+    def test_plain_heartbeat_makes_no_new_tmux_calls(self):
+        # The hot path: a plain tool call on a running claude window reads its
+        # state and nothing else (the payload peek is the read builtin).
+        self.claude("running", prompt=ON_TOPIC[0])
+        n = len(json.loads(self.state.read_text())["calls"])
+        self.heartbeat("ls -la " + "q" * 4000)
+        # (the watcher watchdog's run-shell is every hook's, and async here)
+        calls = [c for c in json.loads(self.state.read_text())["calls"][n:]
+                 if not (c[0] == "run-shell" and "agent-tab-watcher.sh" in c[-1])]
+        self.assertEqual([c[0] for c in calls], ["display-message", "show-options"], calls)
+
+    def spawn_meta(self, task, sid="s-abc123"):
+        d = self.root / ".local/state/agent-spawn" / sid
+        d.mkdir(parents=True)
+        (d / "meta.json").write_text(json.dumps({"task": task, "child": {"kind": "claude"}}))
+        return {"AGENT_SPAWN_ID": sid}
+
+    def test_spawned_child_titled_by_its_task_not_the_pointer(self):
+        env = self.spawn_meta("Sweep: invoice pdf bugs and cleanup")
+        self.ai("Agent-spawn task brief s-abc123")
+        self.hook("running", sid=self.SID, agent="claude", transcript_path=str(self.tp), _env=env,
+                  prompt="[task from @w · agent-spawn s-abc123] Your task brief is in /x/task.md")
+        self.assertEqual(self.summary_after("project/T Sweep invoice"), "project/T Sweep invoice")
+        self.assertEqual(self.calls(), ["TASK Sweep: invoice pdf bugs and cleanup"])
+        # The agent's own stated task, later, wins over the spawn's.
+        self.heartbeat('agent-time start "Invoice margins"', _env=env)
+        self.assertEqual(self.summary_after("project/Invoice margins"), "project/Invoice margins")
+
+    def test_spawned_child_of_another_harness_uses_its_task(self):
+        env = self.spawn_meta("Footer overlap")
+        self.hook("running", sid="sess-1", agent="copilot", prompt="[task from @w] Your task brief is in /x/task.md",
+                  _env=dict(env, TMUX="/fake/owned,12,0", TMUX_PANE="%42", COPILOT_HOOK_DEPTH="1"))
+        self.assertEqual(self.summary_after("project/Footer overlap"), "project/Footer overlap")
+        # No env (an adopted tab, any other tab): the prompt as before.
+        self.hook("running", sid="sess-1", agent="copilot", prompt="investigate the websocket reconnect drops",
+                  _env={"TMUX": "/fake/owned,12,0", "TMUX_PANE": "%42", "COPILOT_HOOK_DEPTH": "1"})
+        self.assertEqual(self.summary_after("project/C investigate the"), "project/C investigate the")
+
+    def test_invented_words_are_refused(self):
+        # The model's label must come from its input: "Kubernetes" was never said.
+        self.set_label("project/Old label")
+        (self.cond / "plainanswer").write_text("Kubernetes websocket fix\n")
+        self.ai("Fix websocket reconnect bug")
+        self.claude("done")
+        self.assertEqual(self.wait_rows()[-1][1], "")   # a negative row
+        time.sleep(.3)
+        self.assertEqual(self.window()["@agent_summary"], "project/Old label")
+        # An abbreviation of an input word, and generic label words, pass.
+        (self.cond / "plainanswer").write_text("Websocket reconn bug\n")
+        self.ai("Fix the websocket reconnect")
+        self.claude("done")
+        self.assertEqual(self.summary_after("project/Websocket reconn bug"), "project/Websocket reconn bug")
+
+    def test_grounded_rules(self):
+        def grounded(label, src):
+            return subprocess.run(["bash", "-c", 'source <(sed -n "/^GROUND_GENERIC=/,/^}/p" "$0"); grounded "$1" "$2"',
+                                   str(ci.SOURCE), label, src]).returncode == 0
+        self.assertTrue(grounded("Window Mgmt", "Sweep: yabai and skhd window management"))   # abbreviation
+        self.assertTrue(grounded("Vitals CLIs", "mac-vitals and the local CLI"))              # plural of an input word
+        self.assertTrue(grounded("R topic drift", "topic-drift-detector-hook"))               # one letter passes
+        self.assertTrue(grounded("Websocket bug fix", "the websocket drops"))                  # generic words
+        self.assertFalse(grounded("Kubernetes deploy", "fix the websocket reconnect"))
+        self.assertFalse(grounded("CUA overview", "images flashing in the overview"))
+        # Text arrives through ENVIRON: newlines and backslashes are input, not awk syntax.
+        self.assertTrue(grounded("Path fix", "C:\\new\\path\nsecond line"))
+        self.assertTrue(grounded("Second line", "C:\\new\\path\nsecond line"))
 
     def test_session_start_gcs_old_state(self):
         self.drift_dir.mkdir(parents=True)

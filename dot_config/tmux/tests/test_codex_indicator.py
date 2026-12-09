@@ -191,6 +191,9 @@ class IndicatorIntegrationTests(unittest.TestCase):
                         FAKE_CONDENSER=str(self.cond), AGENT_TAB_CONDENSE_MODEL="",
                         TMUX_ASSISTANT_RESURRECT_DIR=str(self.root / "tmux-assistant-resurrect"),
                         FAKE_FORK_LOG=str(self.forks),
+                        # The fake condenser answers a fixed "Condensed title",
+                        # in no input: grounding off (test_topic_drift tests it).
+                        AGENT_TAB_GROUND="0",
                         FAKE_FRONTEND="1")  # hooks descend from their Codex frontend
         # CODEX_*: a run from inside a codex tool shell must not read as one
         # (A FOREIGN AGENT'S TOOL SHELL); the tests that want it set it.
