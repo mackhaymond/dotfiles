@@ -23,6 +23,7 @@ model on every reply, points session-owner at your account, rewrites
 powered by" note, and drops abby's wire cache rows (api-request*, cost-state,
 data-flow-*, atis-latch). Everything else is kept byte for byte. Then it
 cds to the session's directory and execs `claude --resume <sid> --model M`.
+Declining at the leftover-mention check removes the copy again.
 
 Test hooks (env): SWAN_ABBY_DIR, SWAN_NATIVE_DIR, SWAN_SESSIONS_DIRS
 (os.pathsep list), SWAN_ACCOUNT_UUID, SWAN_SETTINGS.
@@ -501,6 +502,7 @@ def transplant(cfg, src_path, model_id, log=print):
         elif not os.path.exists(fh_dst):
             shutil.copytree(fh_src, fh_dst)
             st["file-history copied"] += 1
+            written.append(fh_dst)
     tmp_out = out + ".swan-part"
     mst, meta = sanitize_jsonl(src_path, tmp_out, ctx)
     st.update(mst)
@@ -526,6 +528,25 @@ def transplant(cfg, src_path, model_id, log=print):
     os.replace(tmp_out, out)
     written.insert(0, out)
     return out, st, meta, written
+
+
+def undo_written(cfg, written):
+    """Remove a transplanted copy the user declined to keep (and prune the
+    directories it emptied, but only inside the native config dir)."""
+    for p in written:
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    stop = os.path.realpath(cfg.dst)
+    for p in written:
+        d = os.path.dirname(os.path.realpath(p))
+        while d.startswith(stop + os.sep) and os.path.isdir(d) and not os.listdir(d):
+            os.rmdir(d)
+            d = os.path.dirname(d)
 
 
 def scan(paths):
@@ -665,8 +686,8 @@ def main(argv=None):
         print(f"\nswan: transplanted; resume with:\n  cd {cwd} && {' '.join(cmd)}")
         return 0
     if groups and not a.yes and not ask("\nlaunch anyway?"):
-        print(f"\nswan: not launched. The copy stays at {out}; resume later with:\n"
-              f"  cd {cwd} && {' '.join(cmd)}")
+        undo_written(cfg, written)
+        print("\nswan: declined; the copy was removed. Run swan again to retry.")
         return 1
     if cwd and os.path.isdir(cwd):
         os.chdir(cwd)
@@ -1000,7 +1021,7 @@ def mini_fixture(path, sid, cwd):
         {"type": "api-request", "sessionId": sid, "params": {"model": "abliterated-model-large-v2"}},
         row("assistant", "a3", U["u2"], message=am("m2", {"type": "redacted_thinking", "data": "QUJCWQ=="})),
         row("assistant", "a4", U["a3"], message=am("m2", {"type": "thinking", "thinking": "hm", "signature": sig},
-                                                    {"type": "text", "text": "There is one plan file."})),
+                                                    {"type": "text", "text": "There is one plan file, abby reckons."})),
         row("assistant", "a5", U["a4"], message=am("m3", {"type": "thinking", "thinking": "done?", "signature": sig})),
         row("system", "c1", None, subtype="compact_boundary", content="Conversation compacted", logicalParentUuid=U["a5"]),
         row("user", "u3", U["c1"], message={"role": "user", "content": "and now?"}),
@@ -1203,6 +1224,12 @@ def run_test(keep=False):
                        work, stdin="2\n")
     t.ok(rc == 0 and decoy_sid in out.split("pick a number")[-1], "--pick lists sessions and takes the chosen number",
          out[-400:])
+    # [4g] decline at the leftover-mention check -> the copy is removed
+    n4 = os.path.join(root, "native4")
+    rc, out = run_swan([decoy_sid, "--model", model], dict(envs, SWAN_NATIVE_DIR=n4, SWAN_FORCE_ASK="1"),
+                       work, stdin="y\nn\n")
+    t.ok(rc != 0 and "copy was removed" in out and not os.path.exists(os.path.join(n4, "projects", decoy_slug)),
+         "declining at the leftover-mention check removes the transplanted copy", out[-400:])
 
     # resume in native2 with the fake API; note the active chain (leaf back to
     # the last compaction) first, since the resume appends to the file
