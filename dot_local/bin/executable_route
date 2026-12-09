@@ -21,7 +21,10 @@ TEXT may start with a target (only when no --to/--in/--new is given):
 With no target: a new desk tab, always.
 
 Options (before TEXT):
-  --to PANE        an existing tab (letter, @handle, %id): send and stay
+  --to PANE        an existing tab (letter, @handle, %id): send and stay;
+                   `active`: the agent tab of the active window of the most
+                   recently active client (not a home, a shell or a hidden
+                   session: else exit 4, nothing kept)
   --in SPACE|DIR   a new tab there: a space, a folder (also a name under
                    $ROUTE_FOLDER_ROOTS or zoxide's); not found: ask Claude
   --new            a new desk tab
@@ -37,6 +40,52 @@ Options (before TEXT):
   --retry ID       send a kept ask again, where it was meant to go
   --force          with --retry: also an ask that may already have been sent
   --drafts         list the kept asks
+  --draft          (with --new or --to) the text goes into the prompt box
+                   as a DRAFT, pasted byte for byte and NOT submitted
+  --onto-draft     (with --to) on an appshot tab route opened with --new
+                   --draft: a newline, the text, then Enter (one prompt with
+                   whatever is in the box); otherwise exactly a plain --to send
+  --no-keep        a non-delivery keeps nothing and posts no receipt
+                   (except "Maybe sent"); JSON adds "kept": false
+  --expect-pane-pid N
+                   (with --to %PANE) refused (stale, exit 4) unless that
+                   pane's pid is N
+
+DRAFTS (Mack only; an agent or an unknown caller is refused, exit 4, kept):
+  route --new --draft -f -      a new desk tab with NO launch prompt; once its
+                                agent shows its prompt box (polled through
+                                /route/typed dry runs, every 0.5 s, up to
+                                $ROUTE_DRAFT_WAIT_S, default 45 s) the text
+                                is pasted there unsent: outcome "drafted",
+                                exit 0, "pane" in --json. Not ready in time:
+                                the tab stays, the ask is kept for that tab,
+                                exit 3. Checked before the tab opens: a
+                                leading / ! #, over 64 KiB, control chars
+                                (refused, exit 4)
+  route --to PANE --draft -f -  an appshot goes to the tab's box, end of
+                                story: pasted at the cursor, never Enter,
+                                idle or working, empty box or not (after one
+                                space when it has text). Refused, nothing
+                                typed: a dialog or menu showing, copy mode,
+                                held messages, not an agent tab, a multi-line
+                                text with bracketed paste off, a leading
+                                / ! # into an EMPTY box. PANE may be `active`:
+                                the agent tab Mack is on, else the one he was
+                                last on ("resolved": "active" | "recent");
+                                none: exit 4, reason no_agent
+  route --to PANE --onto-draft -f -
+                                on an appshot tab route opened (--new --draft;
+                                same pane, pane pid and agent pid, no turn
+                                since, under 30 minutes; Claude only): a
+                                newline and the text at the cursor, then
+                                Enter, whatever the box holds. Its box empty,
+                                or no such tab: a plain --to send. A leading
+                                / ! # is fine here (not the prompt's start)
+  Only --new --draft records drafted/<pane>.json (0600: pane, pane pid,
+  agent pid, time; never the text); a later --draft into that tab leaves it.
+  A kept draft ask is retried as a draft. --undo of a --new --draft tab
+  under 10 minutes closes it like any new tab; a draft into an existing tab
+  can't be unsent.
 
 WHO IS CALLING: every route, retry and undo first asks tmux-mcp (POST
 /route/caller) whether its caller is Mack (a key binding, the notch, a shell,
@@ -64,7 +113,7 @@ send's answer is lost, the ask is kept as "maybe sent" (retry needs --force).
 NEW TABS get the ask as their launch prompt by file (agent-launch.sh start
 --prompt-file / desk-new.sh), in the background: nothing moves.
 
-Exit codes: 0 delivered (sent, messaged, started, asked); 3 kept: nothing
+Exit codes: 0 delivered (sent, messaged, started, asked, drafted); 3 kept: nothing
 sent, try later (the tab is busy, has a dialog or a draft, a restore is
 running; or typed but not submitted); 4 refused (no such tab, not an agent,
 stale, the caller's own tab, a leading / ! #, a consequential verb, unknown
@@ -89,7 +138,8 @@ ROUTE_DESK, ROUTE_SPACE_SH, ROUTE_NOTIFY, ROUTE_CLOSED_TABS (command lines;
 default: the tmux options @launch_sh, @desk_sh, @space_sh, @notify_sh, else
 ~/.config/tmux/scripts/*), ROUTE_FOLDER_ROOTS (colon-separated),
 ROUTE_ZOXIDE ("" = none), ROUTE_HISTORY (closed-tabs history.jsonl),
-ROUTE_REGISTRY (spaces.tsv). Python 3 stdlib only.
+ROUTE_REGISTRY (spaces.tsv), ROUTE_DRAFT_WAIT_S / ROUTE_DRAFT_POLL_S (the
+new tab's box wait). Python 3 stdlib only.
 """
 import argparse
 import datetime
@@ -100,6 +150,7 @@ import os
 import random
 import re
 import shlex
+import signal
 import string
 import subprocess
 import sys
@@ -120,6 +171,12 @@ DESK_DIR = os.environ.get("DESK_DIR") or os.path.join(HOME, "desk")
 
 UNDO_S = 600          # rule 5: a new tab under 10 minutes old
 KEEP_DAYS = 14        # req/ and drafts/
+DRAFT_RECORD_S = 1800  # --onto-draft: route's own draft, under 30 minutes old
+# --new --draft: how long the new tab's prompt box may take to be ready.
+DRAFT_WAIT_S = float(os.environ.get("ROUTE_DRAFT_WAIT_S") or 45)
+DRAFT_POLL_S = float(os.environ.get("ROUTE_DRAFT_POLL_S") or 0.5)
+# A new tab's dry-run refusals that end the wait at once (the rest: not ready yet).
+DRAFT_WAIT_HARD = {"caller_not_user", "caller_unknown", "self", "bad_request"}
 LOCK_STALE_S = float(os.environ.get("ROUTE_LOCK_STALE_S") or 10)
 TYPED_MAX = 64 * 1024  # tmux-mcp's ROUTE_TEXT_MAX
 TEXT_MAX = 1024 * 1024
@@ -137,7 +194,8 @@ US = "\x1f"
 # tmux-mcp's refusals, by what route does about them.
 WAIT = {"busy", "dialog", "draft", "held", "copy_mode", "unknown_state"}   # kept: try later
 NOT_MACK = "caller_not_user"
-DELIVERED = ("sent", "messaged", "started", "asked")
+DELIVERED = ("sent", "messaged", "started", "asked", "drafted")
+MODE_FLAG = {"draft": "--draft", "onto": "--onto-draft"}
 SAY = {
     "busy": "is busy",
     "dialog": "is showing a dialog",
@@ -151,19 +209,37 @@ SAY = {
     "not_agent": "is no agent tab",
     "caller_unknown": "can't be typed into: tmux-mcp could not tell who is calling",
     "bad_request": "can't take this text",
+    "no_draft": "has no draft in its box",
+    "starts_with": "has an empty box, and the text starts with / ! or #, which Claude takes as a command",
+    "append_unsupported": "can't take an addition to its draft",
+    "no_bracketed_paste": "has bracketed paste off, so a multi-line text would be submitted line by line",
+    "old_server": "can't be drafted into: tmux-mcp is too old",
 }
+# --onto-draft: tmux-mcp found no draft of route's own in the box (nothing
+# typed): go on as a plain send, which keeps the ask if the box is not empty.
+APPEND_FALLBACK = {"no_draft", "append_unsupported"}
 LEAD = {"slash": "/", "bang": "!", "hash": "#"}
 LEAD_WHY = {"slash": "a slash command", "bang": "Claude's shell mode", "hash": "the memory key"}
 
 
 class Fail(Exception):
-    def __init__(self, code, msg):
+    def __init__(self, code, msg, reason=None):
         super().__init__(msg)
-        self.code, self.msg = code, msg
+        self.code, self.msg, self.reason = code, msg, reason
+
+
+# --no-keep: the caller holds the ask itself. A non-delivery keeps no draft,
+# leaves no req/ text and posts no receipt (warn / error); set by main().
+NO_KEEP = False
 
 
 class MaybeSent(Fail):
     """The real send went out and its answer was lost: it may have landed."""
+
+
+# --onto-draft found no draft of route's own in the box (and typed nothing):
+# go on as a plain send.
+FALLBACK = object()
 
 
 def now():
@@ -243,7 +319,16 @@ TM = Tmux()
 
 PANE_FIELDS = ["pane_id", "pane_pid", "window_id", "window_index", "session_id", "session_name",
                "@agent_key", "@agent_state", "@agent_summary", "pane_dead", "pane_index",
-               "pane_current_command", "@pane_alias"]
+               "pane_current_command", "@pane_alias", "window_name", "@agent_turn_start", "@agent_turn_end"]
+
+
+def tab_fields(info):
+    """What a result says about a tab: where it is and, for a card, its
+    letter (None for a tab with none) and title (its agent summary, else the
+    window name)."""
+    return {"pane": info["pane_id"], "pane_pid": info["pane_pid"], "window": info["window_id"],
+            "letter": info["@agent_key"] or None, "space": info["session_name"],
+            "title": info["@agent_summary"] or info["window_name"] or None}
 
 
 def _pane_row(line):
@@ -291,6 +376,73 @@ def resolve_tab(spec):
 def pinned_alive(pane, pane_pid):
     i = pane_info(pane) if pane else None
     return bool(i and i["pane_id"] == pane and i["pane_pid"] == pane_pid and i["pane_dead"] != "1")
+
+
+def flag_on(v):
+    return bool(v) and v != "0"
+
+
+def agent_tab(target):
+    """The agent pane of window target (a session id: its active window; or a
+    window id), or None when it is not an agent tab in a visible space (a
+    shell, a home, a hidden session, gone)."""
+    fields = ["#{window_id}", "#{session_name}", "#{@space_home}", "#{@space_hidden}", "#{@agent_state}"]
+    w = (TM.out("display-message", "-p", "-t", target, US.join(fields)) or "").rstrip("\n").split(US)
+    if len(w) != len(fields) or not w[0].startswith("@"):
+        return None
+    wid, sname, home, hid, state = w
+    if sname in hidden_names() or flag_on(hid) or flag_on(home) or not state:
+        return None
+    panes = [p for p in all_panes() if p["window_id"] == wid]
+    if not panes:
+        return None
+    agents = [p for p in panes if p["pane_current_command"] not in SHELLS]
+    pick = agents if len(agents) == 1 else sorted(panes, key=lambda p: int(p["pane_index"] or 0))
+    return pick[0]
+
+
+def nav_recent(client):
+    """The windows client was on, newest first, from nav.sh's history
+    (docs/nav.md): @nav_<key> = "<cur>|<back...>|<forward...>|<prev>", key the
+    client name with non-alphanumerics as _, entries "<session_id>:<window_id>",
+    back and forward oldest first."""
+    key = re.sub(r"[^A-Za-z0-9]", "_", client)
+    parts = (TM.opt("@nav_" + key) or "").split("|")
+    cur, back, fwd, prev = (parts + ["", "", "", ""])[:4]
+    seq = [cur, prev] + back.split()[::-1] + fwd.split()[::-1]
+    out = []
+    for e in seq:
+        w = e.rpartition(":")[2]
+        if w.startswith("@") and w not in out:
+            out.append(w)
+    return out
+
+
+def resolve_active():
+    """`--to active`: the agent pane of the active window of the most recently
+    active tmux client, when that window is an agent tab in a visible space
+    ("active"). A shell, a home or a hidden session instead: the agent tab
+    that client was most recently on, by its back/forward history ("recent").
+    (pane row, "active" | "recent"); Fail(4, reason no_agent) when there is
+    none: nothing done, nothing kept."""
+    o = TM.out("list-clients", "-F", US.join(["#{client_activity}", "#{client_name}", "#{session_id}"]))
+    rows = []
+    for line in (o or "").splitlines():
+        p = line.split(US)
+        if len(p) == 3 and p[0].isdigit() and p[2].startswith("$"):
+            rows.append((int(p[0]), p[1], p[2]))
+    if not rows:
+        raise Fail(EXIT_REFUSED, "no tmux client is attached: there is no active tab", reason="no_agent")
+    _, client, sid = max(rows)
+    pane = agent_tab(sid)
+    if pane:
+        return pane, "active"
+    for wid in nav_recent(client):
+        pane = agent_tab(wid)
+        if pane:
+            return pane, "recent"
+    raise Fail(EXIT_REFUSED, "the active tab is not an agent tab and client %s has been on no agent tab that is "
+               "still open: nothing done" % client, reason="no_agent")
 
 
 def hidden_names():
@@ -644,9 +796,70 @@ def read_log(limit=400):
     return out
 
 
+def record_path(pane):
+    """drafted/<pane>.json: the appshot tab route itself opened with --new
+    --draft, so --onto-draft knows the tab is one."""
+    return os.path.join(sdir("drafted"), "p%s.json" % pane.lstrip("%"))
+
+
+def save_record(pane, pane_pid, agent_pid, rid):
+    """Only --new --draft writes one; a later --to that tab --draft (another
+    appshot) leaves it as it is."""
+    if not (pane and re.fullmatch(r"%\d+", pane)):
+        return
+    try:
+        write_private(record_path(pane), json.dumps({
+            "pane": pane, "pane_pid": pane_pid, "agent_pid": agent_pid, "id": rid, "t": now(), "new": True}))
+    except OSError as e:
+        warn("could not record the draft (%s): --onto-draft will not add to it" % e)
+
+
+def turn_since(info, t):
+    """Has the tab started (or ended) a turn since time t? The window's
+    @agent_turn_start / @agent_turn_end stamps (unix seconds first), the ones
+    the agent-state code and tmux-mcp's caller check read. Whole seconds, so
+    a stamp in the very second the record was written does not count."""
+    for k in ("@agent_turn_start", "@agent_turn_end"):
+        m = re.match(r"\d+", (info or {}).get(k) or "")
+        if m and int(m.group(0)) > int(t):
+            return True
+    return False
+
+
+def load_record(pane, pane_pid, info=None):
+    """The record of the appshot tab route opened in pane (--new --draft),
+    when it still holds: the same pane and pane pid, an agent pid (the dry run
+    must see the same one), under 30 minutes old, and no turn started in the
+    tab since. Else None, and a record that no longer holds is dropped."""
+    if not (pane and re.fullmatch(r"%\d+", pane)):
+        return None
+    try:
+        with open(os.path.join(STATE, "drafted", "p%s.json" % pane[1:])) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if info is None:
+        info = pane_info(pane)
+    ok = isinstance(r, dict) and r.get("new") is True and r.get("pane") == pane and r.get("pane_pid") == pane_pid \
+        and isinstance(r.get("agent_pid"), int) and isinstance(r.get("t"), (int, float)) \
+        and 0 <= now() - r["t"] < DRAFT_RECORD_S and info is not None and not turn_since(info, r["t"])
+    if not ok:
+        drop_record(pane)
+        return None
+    return r
+
+
+def drop_record(pane):
+    if pane and re.fullmatch(r"%\d+", pane):
+        try:
+            os.unlink(os.path.join(STATE, "drafted", "p%s.json" % pane[1:]))
+        except OSError:
+            pass
+
+
 def prune():
     cut = now() - KEEP_DAYS * 86400
-    for sub in ("req", "drafts"):
+    for sub in ("req", "drafts", "drafted"):
         d = os.path.join(STATE, sub)
         try:
             names = os.listdir(d)
@@ -722,11 +935,15 @@ def post_json(path, body, real=False, timeout=30):
     return r
 
 
-def typed(pane, text, dry_run, expect_pid=None):
+def typed(pane, text, dry_run, expect_pid=None, mode="send", quiet=False, timeout=30):
     body = {"pane": pane, "text": text, "dry_run": bool(dry_run)}
     if expect_pid:
         body["expect_pid"] = expect_pid
-    r = post_json("/route/typed", body, real=not dry_run)
+    if mode != "send":
+        body["mode"] = mode
+    if quiet:
+        body["quiet"] = True
+    r = post_json("/route/typed", body, real=not dry_run, timeout=timeout)
     if "outcome" not in r:
         raise (Fail if dry_run else MaybeSent)(EXIT_ERR, "tmux-mcp sent an unexpected answer")
     return r
@@ -813,7 +1030,9 @@ def mcp_call(tool, args, timeout=60):
 
 # ---------------------------------------------------------------- receipts
 
-def notify(client, kind, title, text, action=None):
+def notify(client, kind, title, text, action=None, always=False):
+    if NO_KEEP and kind in ("warn", "error") and not always:
+        return                    # the caller holds the ask and says so itself
     cmd = words("ROUTE_NOTIFY", "@notify_sh", os.path.join(SCRIPTS, "notify.sh"))
     argv = cmd + (["-c", client] if client else []) + ["-k", kind, "-T", title]
     if action:
@@ -843,14 +1062,19 @@ def tab_where(info):
 # ---------------------------------------------------------------- acting
 
 class Route:
-    def __init__(self, a, text, author=None, forced_not_mack=False, retry_of=None):
+    def __init__(self, a, text, author=None, forced_not_mack=False, retry_of=None, mode=None):
         self.a = a
         self.text = text
         self.id = new_id()
         self.t0 = now()
         self.dry = a.dry_run
         self.client = a.client or ""
+        # send (paste + Enter, or a launch prompt), draft (--draft: pasted,
+        # never submitted), onto (--onto-draft: after route's own draft).
+        self.mode = mode or ("draft" if getattr(a, "draft", False) else "onto" if getattr(a, "onto_draft", False) else "send")
         self.res = {"id": self.id, "dry_run": self.dry}
+        if self.mode != "send":
+            self.res["mode"] = {"draft": "draft", "onto": "onto_draft"}[self.mode]
         self.req = None
         self.mack = None          # set by who(); None: unknown (tmux-mcp did not say)
         self.author = author      # the handle a not-mack ask came from
@@ -884,6 +1108,9 @@ class Route:
         was (never a mack ask turned not-mack, or an unknown one decided)."""
         if self.dry:
             return None
+        if NO_KEEP:
+            self.res["kept"] = False
+            return None
         if self.retry_of and self.origin != self.retry_of[1]:
             self.kept_original = True
             self.res["draft"] = self.retry_of[2]
@@ -891,11 +1118,14 @@ class Route:
         self.keep_text()
         raw = self.text.encode("utf-8")
         p = os.path.join(sdir("drafts"), self.id + ".json")
-        write_private(p, json.dumps({"id": self.id, "ts": iso(self.t0), "t": self.t0, "reason": reason,
-                                     "kind": kind, "target": target, "pane_pid": pane_pid,
-                                     "origin": self.origin, "author": self.author,
-                                     "sha1": hashlib.sha1(raw).hexdigest(), "bytes": len(raw),
-                                     "req": self.req}))
+        d = {"id": self.id, "ts": iso(self.t0), "t": self.t0, "reason": reason,
+             "kind": kind, "target": target, "pane_pid": pane_pid,
+             "origin": self.origin, "author": self.author,
+             "sha1": hashlib.sha1(raw).hexdigest(), "bytes": len(raw),
+             "req": self.req}
+        if self.mode != "send":
+            d["mode"] = self.mode          # a retry drafts (or adds to a draft) again, never sends
+        write_private(p, json.dumps(d))
         self.res["draft"] = p
         return p
 
@@ -907,7 +1137,20 @@ class Route:
         return None
 
     def kept_hint(self):
+        if NO_KEEP:
+            return "nothing kept (--no-keep: the caller holds the ask)"
         return "the ask is kept (route --retry %s)" % self.kept_id
+
+    def unkeep(self, draft_path=None):
+        """Drop a draft this route kept for itself (box_waiting, once the
+        draft is in the box); never a retried one."""
+        if draft_path and not self.kept_original and os.path.basename(draft_path) == self.id + ".json":
+            try:
+                os.unlink(draft_path)
+            except OSError:
+                pass
+            if self.res.get("draft") == draft_path:
+                del self.res["draft"]
 
     def verb_hit(self, *targets):
         """A consequential verb in the ask or in the target it names (an
@@ -917,13 +1160,24 @@ class Route:
     def finish(self, outcome, code, msg, **kw):
         self.res.update(kw)
         self.res.update({"outcome": outcome, "exit": code, "message": msg, "origin": self.origin})
+        if NO_KEEP and not self.dry and outcome not in DELIVERED:
+            # The caller holds the ask: no draft (keep_draft wrote none) and
+            # no req/ text left behind.
+            self.res["kept"] = False
+            for p in (self.req, os.path.join(STATE, "req", self.id + ".launch.txt")):
+                try:
+                    if p:
+                        os.unlink(p)
+                except OSError:
+                    pass
+            self.req = None
         if not self.dry:
             entry = {"v": 1, "ts": iso(self.t0), "t": round(self.t0, 3), "id": self.id, "caller": caller_key(),
                      "outcome": outcome, "origin": self.origin,
                      "sha": sha(self.text), "bytes": len(self.text.encode("utf-8")),
                      "lines": self.text.count("\n") + 1,
                      "req": os.path.relpath(self.req, STATE) if self.req else None}
-            for k in ("how", "target", "decision", "reason", "pane", "pane_pid", "window", "handle", "letter",
+            for k in ("how", "mode", "target", "decision", "reason", "pane", "pane_pid", "window", "handle", "letter",
                       "space", "dir", "agent", "server_id", "starts_with", "created", "draft", "retried",
                       "caller_reason", "caller_handle"):
                 if self.res.get(k) is not None:
@@ -971,10 +1225,12 @@ class Route:
             self.keep_draft("maybe_sent", kind, target, pane_pid)
             where = self.res.get("letter") or target
             if not self.dry:
-                notify(self.client, "warn", "Maybe sent to %s" % where, "check %s before sending it again" % where)
-            return None, self.finish("failed", EXIT_ERR, "may have been sent: check %s (%s); the ask is kept, "
-                                     "route --retry %s --force sends it again" % (where, e.msg, self.kept_id),
-                                     reason="maybe_sent")
+                # Shown even under --no-keep: the one receipt such a caller must not lose.
+                notify(self.client, "warn", "Maybe sent to %s" % where, "check %s before sending it again" % where,
+                       always=True)
+            again = "" if NO_KEEP else ", route --retry %s --force sends it again" % self.kept_id
+            return None, self.finish("failed", EXIT_ERR, "may have been sent: check %s (%s); %s%s"
+                                     % (where, e.msg, self.kept_hint(), again), reason="maybe_sent")
         except Fail as e:
             self.keep_draft("unreachable", kind, target, pane_pid)
             if not self.dry:
@@ -994,12 +1250,13 @@ class Route:
 
     def to_tab(self, spec, how, token, pin=None):
         """Send and stay into tab spec (a letter, handle or %id). pin:
-        (pane, pane_pid) fixed when the target was parsed or kept (a retry)."""
-        self.res.update({"how": how, "target": token, "decision": "typed"})
+        (pane, pane_pid) fixed when the target was parsed or kept (a retry).
+        Mode draft: pasted, not submitted. Mode onto: after route's own
+        draft when its record fits, else exactly a plain send."""
+        self.res.update({"how": how, "target": token, "decision": "draft" if self.mode == "draft" else "typed"})
         pane, ppid, info = self.pin_of(spec, pin)
         if info:
-            self.res.update({"pane": pane, "pane_pid": ppid, "window": info["window_id"],
-                             "letter": info["@agent_key"] or None, "space": info["session_name"]})
+            self.res.update(dict(tab_fields(info), pane=pane, pane_pid=ppid))
         letter = (info or {}).get("@agent_key") or spec
         tgt = pane or spec
         if pin and not pinned_alive(pin[0], pin[1]):
@@ -1017,8 +1274,28 @@ class Route:
             return self.finish("refused", EXIT_REFUSED, "not typed into %s: it has control characters a prompt "
                                "box can't take" % letter, reason="control_chars")
         if not self.mack:
+            if self.mode != "send":
+                return self.not_mack_draft("tab", tgt, ppid)
             return self.message_fallback(spec, pane, ppid, info)
-        dry, err = self.server("tab", tgt, ppid, typed, tgt, self.text, True)
+        if self.mode == "onto":
+            rec = load_record(pane, ppid, info)
+            if rec:
+                res = self.typed_send(spec, pane, ppid, info, "append", rec)
+                if res is not FALLBACK:
+                    return res
+                self.res["decision"] = "typed"
+            # Not route's draft (or no longer there): exactly a plain send. The
+            # record stays (only a confirmed append uses it up; a turn voids it).
+        return self.typed_send(spec, pane, ppid, info, "draft" if self.mode == "draft" else "send")
+
+    def typed_send(self, spec, pane, ppid, info, smode, rec=None):
+        """/route/typed, dry run first, then the real one pinned. smode: send
+        (paste + Enter), draft (paste only) or append (after route's own
+        draft, then Enter; rec is its record). FALLBACK when an append finds
+        no draft of route's there and nothing was typed."""
+        letter = (info or {}).get("@agent_key") or spec
+        tgt = pane or spec
+        dry, err = self.server("tab", tgt, ppid, typed, tgt, self.text, True, mode=smode)
         if err:
             return err
         if not pane and dry.get("pane"):
@@ -1028,25 +1305,37 @@ class Route:
             ppid = (info or {}).get("pane_pid")
             letter = (info or {}).get("@agent_key") or spec
             if info:
-                self.res.update({"pane": pane, "pane_pid": ppid, "window": info["window_id"],
-                                 "letter": info["@agent_key"] or None, "space": info["session_name"]})
+                self.res.update(tab_fields(info))
         tgt = pane or spec
         self.res.update({"handle": dry.get("handle"), "server_id": dry.get("id"), "starts_with": dry.get("starts_with")})
         if pane and dry.get("pane") and dry["pane"] != pane:
             self.keep_draft("stale", "tab", pane, ppid)
             return self.finish("refused", EXIT_REFUSED, "not sent: %s now names another pane (%s, not %s); %s"
                                % (spec, dry["pane"], pane, self.kept_hint()), reason="stale")
+        if smode != "send" and dry.get("pane") and dry.get("mode") != smode:
+            # An older tmux-mcp ignores "mode": its real send would submit.
+            return self.old_server(smode, tgt, ppid)
         if dry.get("outcome") == "refused":
             reason = dry.get("reason") or "refused"
             if reason == NOT_MACK:
                 self.mack = False
+                if self.mode != "send":
+                    return self.not_mack_draft("tab", tgt, ppid)
                 return self.message_fallback(spec, pane, ppid, info)
+            if smode == "append" and reason in APPEND_FALLBACK:
+                return FALLBACK
             return self.refused(reason, letter, dry, tgt, ppid)
-        if dry.get("outcome") != "would_send":
+        if dry.get("outcome") != ("would_draft" if smode == "draft" else "would_send"):
             self.keep_draft("error", "tab", tgt, ppid)
             return self.finish("failed", EXIT_ERR, "tmux-mcp's dry run said %s; %s" % (dry.get("outcome"), self.kept_hint()),
                                reason=dry.get("reason") or "error")
-        lead = dry.get("starts_with") or lead_of(self.text)
+        if smode == "append" and dry.get("pid") != rec["agent_pid"]:
+            return FALLBACK           # another agent runs there now: not route's appshot tab
+        # The rule is for what a prompt STARTS with: an append goes after
+        # what is in the box, and a draft into a box with text goes in after a
+        # space (tmux-mcp says which box it saw; no answer: taken as empty).
+        starts = not (smode == "append" or (smode == "draft" and dry.get("box") == "text"))
+        lead = (dry.get("starts_with") or lead_of(self.text)) if starts else None
         if lead:
             self.keep_draft("starts_with_" + lead, "tab", tgt, ppid)
             msg = ("not typed into %s: it starts with %s, which Claude takes as %s; reword it, or type it there "
@@ -1054,9 +1343,17 @@ class Route:
             if not self.dry:
                 notify(self.client, "warn", "Not sent to %s" % letter, "starts with %s: %s" % (LEAD.get(lead, lead), LEAD_WHY.get(lead, "")))
             return self.finish("refused", EXIT_REFUSED, msg, reason="starts_with")
+        where = tab_where(info) or tgt
         if self.dry:
+            if smode == "draft":
+                return self.finish("would_draft", EXIT_OK, "would paste into %s's prompt box as a draft, not "
+                                   "submitted (%s); you stay where you are" % (letter, where))
+            if smode == "append":
+                return self.finish("would_send", EXIT_OK, "would type into %s after what is in its box (an appshot "
+                                   "tab route opened) and submit it all as one prompt (%s); you stay where you are"
+                                   % (letter, where))
             return self.finish("would_send", EXIT_OK, "would type into %s and submit (%s); you stay where you are"
-                               % (letter, tab_where(info) or tgt))
+                               % (letter, where))
         self.keep_text()
         # Re-checked right before acting: the same pane, not respawned; the
         # server pins the agent pid its dry run saw.
@@ -1064,14 +1361,24 @@ class Route:
             self.keep_draft("stale", "tab", pane, ppid)
             return self.finish("refused", EXIT_REFUSED, "not sent: %s changed since route looked; %s"
                                % (letter, self.kept_hint()), reason="stale")
-        r, err = self.server("tab", tgt, ppid, typed, tgt, self.text, False, expect_pid=dry.get("pid"))
+        r, err = self.server("tab", tgt, ppid, typed, tgt, self.text, False, expect_pid=dry.get("pid"), mode=smode)
         if err:
             return err
         self.res["server_id"] = r.get("id")
         out = r.get("outcome")
-        if out == "sent":
+        if smode == "draft" and out == "drafted":
+            # No record here: only a tab route opened with --new --draft is an
+            # appshot tab, and a second appshot into it leaves its record be.
+            notify(self.client, "ok", "Drafted into %s" % letter, "in its box, not sent · ⌥W %s to finish it" % letter)
+            return self.finish("drafted", EXIT_OK, "drafted into %s (%s): in its prompt box, not sent" % (letter, where))
+        if smode != "draft" and out == "sent":
+            if smode == "append":
+                drop_record(pane)     # used up, only now that the append is confirmed sent
+                self.res["decision"] = "appended"
+                notify(self.client, "ok", "Sent to %s" % letter, "after its draft, as one prompt · can't be unsent")
+                return self.finish("sent", EXIT_OK, "sent to %s after its draft, as one prompt (%s)" % (letter, where))
             notify(self.client, "ok", "Sent to %s" % letter, "%s · can't be unsent" % (tab_where(info) or letter))
-            return self.finish("sent", EXIT_OK, "sent to %s (%s)" % (letter, tab_where(info) or tgt))
+            return self.finish("sent", EXIT_OK, "sent to %s (%s)" % (letter, where))
         if out == "unsubmitted":
             notify(self.client, "warn", "Typed into %s, not sent" % letter, "⏎ there to send · ⌥W %s" % letter)
             return self.finish("unsubmitted", EXIT_KEPT, "typed into %s but not submitted: press ⏎ there" % letter,
@@ -1079,7 +1386,11 @@ class Route:
         if out == "refused":
             if r.get("reason") == NOT_MACK:
                 self.mack = False
+                if self.mode != "send":
+                    return self.not_mack_draft("tab", tgt, ppid)
                 return self.message_fallback(spec, pane, ppid, info)
+            if smode == "append" and r.get("reason") in APPEND_FALLBACK:
+                return FALLBACK       # changed since the dry run; nothing typed
             return self.refused(r.get("reason") or "refused", letter, r, tgt, ppid)
         self.keep_draft("failed", "tab", tgt, ppid)
         notify(self.client, "error", "Not sent to %s" % letter, "tmux-mcp: %s · the ask is kept" % (r.get("reason") or "failed"),
@@ -1102,6 +1413,23 @@ class Route:
         if not self.dry:
             notify(self.client, "warn", "Not sent to %s" % letter, what)
         return self.finish("refused", EXIT_REFUSED, msg, reason=reason)
+
+    def not_mack_draft(self, kind, target, pane_pid=None):
+        """--draft and --onto-draft are Mack's only: an agent's words never go
+        into a prompt box as his draft (nor after one). Refused, kept."""
+        self.keep_draft("not_mack_draft", kind, target, pane_pid)
+        if not self.dry:
+            notify(self.client, "warn", "Not drafted", "only Mack's own words go into a prompt box as a draft")
+        return self.finish("refused", EXIT_REFUSED, "not done: %s is for Mack's own words only (the caller is %s); %s"
+                           % (MODE_FLAG.get(self.mode, self.mode), self.author_label(), self.kept_hint()),
+                           reason="not_mack_draft")
+
+    def old_server(self, smode, target, pane_pid):
+        self.keep_draft("old_server", "tab", target, pane_pid)
+        if not self.dry:
+            notify(self.client, "error", "Not drafted", "tmux-mcp is too old for drafts · the ask is kept")
+        return self.finish("failed", EXIT_ERR, "tmux-mcp has no %s mode (an older server? restart it): nothing "
+                           "typed; %s" % (smode, self.kept_hint()), reason="old_server")
 
     def message_fallback(self, spec, pane, ppid, info):
         """Not Mack: an ordinary peer-labelled message_agent, never a typed
@@ -1158,6 +1486,30 @@ class Route:
                          "space": place.get("space"), "dir": place.get("dir"), "agent": self.a.agent or None})
         kind = place["kind"]
         ptok = place_token(place)
+        if self.mode == "draft":
+            # Checked before anything opens: the draft goes into the new
+            # tab's box through /route/typed, which takes Mack's words only,
+            # 64 KiB, no control characters, and never a leading / ! #.
+            if not self.mack:
+                return self.not_mack_draft("place", ptok)
+            bad = None
+            if kind == "ask":
+                bad = ("no_folder", "%s is no space or folder route knows: a draft needs a tab to go into"
+                       % place.get("name"))
+            elif len(self.text.encode("utf-8")) > TYPED_MAX:
+                bad = ("too_large", "over 64 KiB: too large for a prompt box draft; route --new -f FILE starts it")
+            elif CONTROL.search(self.text):
+                bad = ("control_chars", "it has control characters a prompt box can't take")
+            elif lead_of(self.text):
+                ld = lead_of(self.text)
+                bad = ("starts_with", "it starts with %s, which Claude takes as %s; reword it"
+                       % (LEAD[ld], LEAD_WHY[ld]))
+            if bad:
+                self.keep_draft(bad[0], "place", ptok)
+                if not self.dry:
+                    notify(self.client, "warn", "Not started", bad[1])
+                return self.finish("refused", EXIT_REFUSED, "not started: %s; %s" % (bad[1], self.kept_hint()),
+                                   reason=bad[0])
         if not self.mack and self.verb_hit(token, ptok if kind == "ask" else None):
             self.keep_draft("consequential", "place", ptok)
             if not self.dry:
@@ -1192,13 +1544,18 @@ class Route:
             }[kind]
             if not self.mack:
                 say += ", marked as routed by %s, not typed by Mack" % self.author_label()
+            if self.mode == "draft":
+                say = say.replace(" with the ask as its first prompt", "") + \
+                    " with no prompt, then, once its prompt box is ready (up to %g s), paste the ask there as a " \
+                    "draft, not submitted" % DRAFT_WAIT_S
             return self.finish("would_start" if kind != "ask" else "would_ask", EXIT_OK, say)
         self.keep_text()
-        launch_file = self.launch_prompt()
         if kind == "ask":
             return self.ask_claude(place, ptok)
+        # A draft's tab starts with no prompt: the text goes into its box.
+        pf = ["--prompt-file", self.launch_prompt()] if self.mode != "draft" else []
         if kind == "desk":
-            argv = words("ROUTE_DESK", "@desk_sh", os.path.join(SCRIPTS, "desk-new.sh")) + ["--prompt-file", launch_file]
+            argv = words("ROUTE_DESK", "@desk_sh", os.path.join(SCRIPTS, "desk-new.sh")) + pf
             if self.client:
                 argv += ["--client", self.client]
         else:
@@ -1213,7 +1570,7 @@ class Route:
                                        % (place["space"], place["dir"], self.kept_hint()), reason="revive_failed")
                 self.res["created"] = kind
             argv = words("ROUTE_LAUNCH", "@launch_sh", os.path.join(SCRIPTS, "agent-launch.sh")) + \
-                ["start", "--prompt-file", launch_file] + (["--agent", self.a.agent] if self.a.agent else []) + \
+                ["start"] + pf + (["--agent", self.a.agent] if self.a.agent else []) + \
                 ["--", sid, place["dir"]]
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=TM.env(), stdin=subprocess.DEVNULL)
@@ -1231,16 +1588,114 @@ class Route:
         letter = (info or {}).get("@agent_key") or ""
         self.res.update({"window": wid, "pane": (info or {}).get("pane_id"), "pane_pid": (info or {}).get("pane_pid"),
                          "letter": letter or None})
+        if info and self.mode == "draft":
+            self.res.update(dict(tab_fields(info), space=self.res.get("space") or info["session_name"]))
         where = "on the desk" if kind == "desk" else "in %s" % place["space"]
         if kind == "revive":
             where += " (reopened)"
         elif kind == "new_space":
             where += " (new space)"
         who = letter or wid
+        if self.mode == "draft":
+            return self.draft_into_new(info, who, where, wid)
         notify(self.client, "ok", "Started %s %s" % (who, where), '"%s"' % head(self.text),
                action="%s --undo %s" % (self_cmd(), self.id))
         return self.finish("started", EXIT_OK, "started %s %s (%s)" % (who, where, wid)
                            + ("" if self.mack else ", marked as routed by an agent"))
+
+    def draft_into_new(self, info, who, where, wid):
+        """--new --draft, once the tab is up: wait (dry runs of /route/typed
+        mode draft, every DRAFT_POLL_S, at most DRAFT_WAIT_S) until its agent
+        is known, idle, and shows an empty prompt box; then paste the ask
+        there, unsent. Not ready in time: the tab stays, the ask is kept,
+        pinned to that tab (a retry drafts it there), exit 3."""
+        pane, ppid = (info or {}).get("pane_id"), (info or {}).get("pane_pid")
+        if not pane:
+            self.keep_draft("launch_failed", "none", None)
+            return self.finish("failed", EXIT_ERR, "started %s %s, but route can't see its pane; %s"
+                               % (who, where, self.kept_hint()), reason="launch_failed")
+        # Kept (pinned to the new tab) BEFORE the wait, so a ^C, a SIGTERM or
+        # a caller's timeout leaves the ask findable; dropped once drafted.
+        # (A retry's own draft is already claimed and comes back if it dies.)
+        waiting = None if self.retry_of else self.keep_draft("box_waiting", "tab", pane, ppid)
+        self.draft_sent = False
+        try:
+            return self.wait_and_draft(pane, ppid, who, where, wid, waiting)
+        except KeyboardInterrupt:
+            if self.draft_sent:
+                # The real paste went out: it may be in the box. Never "not
+                # drafted", so a caller does not open a second tab.
+                self.keep_draft("maybe_drafted", "tab", pane, ppid)
+                return self.finish("maybe_drafted", EXIT_KEPT, "started %s %s (%s), then interrupted while the draft "
+                                   "was being pasted: check its box; %s" % (who, where, wid, self.kept_hint()),
+                                   reason="maybe_drafted")
+            self.keep_draft("interrupted", "tab", pane, ppid)
+            return self.finish("kept", EXIT_KEPT, "started %s %s (%s), then interrupted before the draft was in its "
+                               "box: the tab stays; %s" % (who, where, wid, self.kept_hint()), reason="interrupted")
+
+    def wait_and_draft(self, pane, ppid, who, where, wid, waiting):
+        deadline = now() + DRAFT_WAIT_S
+        last = "not checked"
+        first = True
+        while True:
+            try:
+                # Each poll bounded by what is left of the wait (a hung
+                # tmux-mcp can't stretch it), and only the first one logged.
+                dry = typed(pane, self.text, True, mode="draft", quiet=not first,
+                            timeout=max(1.0, min(5.0, deadline - now())))
+            except Fail as e:          # tmux-mcp busy restarting, say: try again until the deadline
+                dry = {"outcome": "failed", "reason": "unreachable", "detail": e.msg}
+            first = False
+            if dry.get("pane") and dry.get("mode") != "draft":
+                return self.old_server("draft", pane, ppid)
+            if dry.get("outcome") == "would_draft" and dry.get("pane") == pane:
+                break
+            reason = dry.get("reason") or dry.get("outcome") or "?"
+            if reason == NOT_MACK:
+                self.mack = False
+                return self.not_mack_draft("tab", pane, ppid)
+            if reason in DRAFT_WAIT_HARD:
+                return self.refused(reason, who, dry, pane, ppid)
+            last = reason
+            if now() + DRAFT_POLL_S > deadline:
+                self.keep_draft("box_not_ready", "tab", pane, ppid)
+                notify(self.client, "warn", "Started %s %s · no draft" % (who, where),
+                       "its prompt box was not ready in %g s · click to put the draft there" % DRAFT_WAIT_S,
+                       action=self.retry_action())
+                return self.finish("kept", EXIT_KEPT, "started %s %s (%s), but its prompt box was not ready within "
+                                   "%g s (last: %s): nothing typed; %s" % (who, where, wid, DRAFT_WAIT_S, last,
+                                                                          self.kept_hint()), reason="box_not_ready")
+            time.sleep(DRAFT_POLL_S)
+        self.res["handle"] = dry.get("handle")
+        if not pinned_alive(pane, ppid):
+            self.keep_draft("stale", "tab", pane, ppid)
+            return self.finish("refused", EXIT_REFUSED, "not drafted: %s changed while route waited; %s"
+                               % (who, self.kept_hint()), reason="stale")
+        self.draft_sent = True
+        r, err = self.server("tab", pane, ppid, typed, pane, self.text, False, expect_pid=dry.get("pid"), mode="draft")
+        if err:
+            return err
+        self.res["server_id"] = r.get("id")
+        out = r.get("outcome")
+        self.draft_sent = out != "refused"   # a refusal typed nothing; anything else may be in the box
+        if out == "drafted":
+            save_record(pane, ppid, dry.get("pid"), self.id)
+            self.unkeep(waiting)
+            self.res.pop("kept", None)
+            notify(self.client, "ok", "Started %s %s" % (who, where), 'draft in its box, not sent: "%s"' % head(self.text),
+                   action="%s --undo %s" % (self_cmd(), self.id))
+            return self.finish("drafted", EXIT_OK, "started %s %s (%s) with the ask in its prompt box as a draft, "
+                               "not sent" % (who, where, wid))
+        if out == "refused":
+            if r.get("reason") == NOT_MACK:
+                self.mack = False
+                return self.not_mack_draft("tab", pane, ppid)
+            return self.refused(r.get("reason") or "refused", who, r, pane, ppid)
+        self.keep_draft("failed", "tab", pane, ppid)
+        notify(self.client, "error", "Not drafted into %s" % who, "tmux-mcp: %s · the ask is kept" % (r.get("reason") or "failed"),
+               action=self.retry_action())
+        return self.finish("failed", EXIT_ERR, "started %s %s, but the draft was not typed: tmux-mcp %s (%s); %s"
+                           % (who, where, out, r.get("reason") or "?", self.kept_hint()), reason=r.get("reason") or "error")
 
     def launch_prompt(self):
         """The file the new tab's first prompt is read from: the ask, or for
@@ -1304,7 +1759,15 @@ def undone_ids(entries):
 def run_route(a, text):
     # Parse first (nothing acts), so a kept ask knows where it was going.
     target, rest = None, text
-    if a.to:
+    resolved = None
+    if a.to == "active":
+        # The agent tab Mack is looking at, else the one he was last on
+        # (resolved now; none: exit 4).
+        pane, resolved = resolve_active()
+        target = {"tab": pane["pane_id"], "token": "active"}
+    elif a.to and a.expect_pane_pid is not None and not re.fullmatch(r"%\d+", a.to):
+        raise Fail(EXIT_USAGE, "--expect-pane-pid goes with --to %PANE (a pane id)")
+    elif a.to:
         spec = a.to[1:] if a.to.startswith("@") else a.to
         target = {"tab": spec, "token": a.to}
     elif a.new:
@@ -1318,10 +1781,17 @@ def run_route(a, text):
         if target and not rest.strip():
             raise Fail(EXIT_USAGE, "nothing to send after %s" % target["token"])
     r = Route(a, rest)
+    if resolved:
+        r.res["resolved"] = resolved
     pin = None
     if target and "tab" in target:
         i = resolve_tab(target["tab"])
         pin = (i["pane_id"], i["pane_pid"]) if i else None
+        if a.expect_pane_pid is not None and not (pin and pin[1] == a.expect_pane_pid and i["pane_dead"] != "1"):
+            # The pane id the caller remembered now names another process (a
+            # tmux server restart reuses ids), or is gone: nothing typed or kept.
+            raise Fail(EXIT_REFUSED, "not sent: %s is not the tab the caller meant (its pane pid is %s, not %d)"
+                       % (a.to, pin[1] if pin else "gone", a.expect_pane_pid), reason="stale")
         err = r.who("tab", pin[0] if pin else target["tab"], pin[1] if pin else None)
     elif target:
         err = r.who("place", place_token(target["place"]))
@@ -1408,9 +1878,12 @@ def do_undo(a):
         return done("the ask %s is no longer kept" % rid, EXIT_REFUSED)
     if out in ("sent", "messaged"):
         return done("a %s ask can't be unsent" % ("typed" if out == "sent" else "messaged"), EXIT_REFUSED)
+    if out == "drafted" and e.get("decision") == "draft":
+        return done("a draft typed into an existing tab can't be unsent: it was never submitted; clear it in "
+                    "its box (⌥W %s)" % (e.get("letter") or e.get("pane") or "there"), EXIT_REFUSED)
     if out == "asked":
         return done("an ask handed to Claude can't be undone here: close its pending tab", EXIT_REFUSED)
-    if out != "started":
+    if out not in ("started", "drafted"):
         return done("route %s was %s: nothing to undo" % (rid, out), EXIT_REFUSED)
     if age > UNDO_S:
         return done("the tab is over 10 minutes old: close it yourself (⌘W)", EXIT_REFUSED)
@@ -1481,8 +1954,10 @@ def do_retry(a):
         # A not-mack ask stays not-mack; an "unknown" one (tmux-mcp did not
         # answer when it was kept) is decided by whoever retries it now.
         origin = d.get("origin") if d.get("origin") in ("mack", "unknown") else "not-mack"
+        # A kept draft is drafted again (an --onto-draft ask goes after
+        # route's draft again, when it still fits), never sent instead.
         r = Route(a, text, author=d.get("author"), forced_not_mack=origin == "not-mack",
-                  retry_of=(a.retry, origin, p))
+                  retry_of=(a.retry, origin, p), mode=d.get("mode") if d.get("mode") in ("draft", "onto") else "send")
         r.res["retried"] = a.retry
         kind, target = d.get("kind") or "tab", d.get("target")
         if kind == "tab":
@@ -1652,13 +2127,36 @@ def main(argv=None):
     p.add_argument("--retry")
     p.add_argument("--force", action="store_true")
     p.add_argument("--drafts", action="store_true")
+    p.add_argument("--draft", action="store_true")
+    p.add_argument("--onto-draft", action="store_true")
+    p.add_argument("--no-keep", action="store_true")
+    p.add_argument("--expect-pane-pid", type=int)
     p.add_argument("rest", nargs=argparse.REMAINDER)
     a = p.parse_args(argv)
     if a.rest and a.rest[0] == "--":
         a.rest = a.rest[1:]
+    global NO_KEEP
+    NO_KEEP = bool(a.no_keep)
+
+    def term(*_):
+        raise KeyboardInterrupt  # a caller's kill: handled like ^C (a box wait keeps its ask, logs a line)
+    signal.signal(signal.SIGTERM, term)
     try:
+        if (a.no_keep or a.expect_pane_pid is not None) and (a.drafts or a.undo is not None or a.retry):
+            raise Fail(EXIT_USAGE, "--no-keep and --expect-pane-pid go with a new ask, not --drafts, --undo or --retry")
+        if a.expect_pane_pid is not None and not a.to:
+            raise Fail(EXIT_USAGE, "--expect-pane-pid goes with --to %PANE")
         if sum(bool(x) for x in (a.to, a.in_, a.new)) > 1:
             raise Fail(EXIT_USAGE, "one of --to, --in, --new")
+        if a.draft and a.onto_draft:
+            raise Fail(EXIT_USAGE, "one of --draft, --onto-draft")
+        if (a.draft or a.onto_draft) and (a.drafts or a.undo is not None or a.retry):
+            raise Fail(EXIT_USAGE, "--draft and --onto-draft go with a new ask, not --drafts, --undo or --retry "
+                       "(a kept draft is retried as a draft)")
+        if a.draft and not (a.new or a.to):
+            raise Fail(EXIT_USAGE, "--draft needs --new or --to PANE")
+        if a.onto_draft and not a.to:
+            raise Fail(EXIT_USAGE, "--onto-draft needs --to PANE")
         if a.drafts:
             res = do_drafts(a)
         elif a.undo is not None:
@@ -1672,7 +2170,12 @@ def main(argv=None):
             res = run_route(a, text)
     except Fail as e:
         if a.json:
-            print(json.dumps({"outcome": "error", "exit": e.code, "message": e.msg}))
+            out = {"outcome": "error", "exit": e.code, "message": e.msg}
+            if e.reason:          # a refusal before anything was kept (--to active, --expect-pane-pid)
+                out.update(outcome="refused", reason=e.reason, kept=False)
+            elif NO_KEEP:
+                out["kept"] = False
+            print(json.dumps(out))
         else:
             warn(e.msg)
         return e.code

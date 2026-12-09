@@ -99,26 +99,49 @@ class StubMCP(http.server.ThreadingHTTPServer):
         self.caller = {"ok": True, "mack": True, "reason": None}
         self.drop_real = 0      # drop the connection of the next N real sends, unanswered
         self.drop_tool = 0      # the same for the next N /mcp tools/call
+        # --draft / --onto-draft (mode draft / append):
+        self.old = False        # an older server: no "mode" echoed, a draft dry run says would_send
+        self.not_ready = 0      # the next N mode-draft dry runs answer not_agent (a new tab starting)
+        self.no_draft = set()   # panes whose box is empty: mode append is refused no_draft
+        self.box_text = set()   # panes whose box has text: a mode-draft answer says box "text"
+        self.any_pane = False   # a %id the test never registered (a new tab) is a pane too
+        self.hang = 0           # seconds every mode-draft dry run stalls before answering
+        self.hang_real = 0      # the same for real mode-draft calls
 
     def not_mack(self, handle="peer"):
         self.caller = {"ok": True, "mack": False, "reason": "caller_not_user", "handle": handle, "pane": "%77"}
 
     def typed(self, body):
         spec = body.get("pane")
-        pane = self.panes.get(spec)
+        pane = self.panes.get(spec) or (spec if self.any_pane and str(spec).startswith("%") else None)
         base = {"id": uuid.uuid4().hex[:12]}
         if not pane:
             return dict(base, ok=False, outcome="refused", reason="no_target", detail="no pane %s" % spec)
         lead = body["text"].lstrip(" \t\r\n")[:1]
+        mode = body.get("mode", "send")
         where = dict(base, pane=pane, handle="h-" + pane[1:], loc="x:1.1", kind="claude", session_id="sid",
                      pid=PID, starts_with={"/": "slash", "!": "bang", "#": "hash"}.get(lead))
+        if not self.old:
+            where["mode"] = mode
+        draft = mode == "draft" and not self.old
+        if draft:
+            where["box"] = "text" if pane in self.box_text else "empty"
+        if mode == "append" and not self.old:
+            if pane in self.no_draft:
+                return dict(where, ok=False, outcome="refused", reason="no_draft", detail="its box is empty")
+        if draft and body.get("dry_run") and self.hang:
+            time.sleep(self.hang)
         if body.get("dry_run"):
-            r = dict(where, ok=True, outcome="would_send", detail="every check passed")
+            with self.lock:
+                if draft and self.not_ready > 0:
+                    self.not_ready -= 1
+                    return dict(where, ok=False, outcome="refused", reason="not_agent", detail="no agent yet")
+            r = dict(where, ok=True, outcome="would_draft" if draft else "would_send", detail="every check passed")
             r.update(self.dry.get(pane, {}))
             return r
         if body.get("expect_pid") not in (None, PID):
             return dict(where, ok=False, outcome="refused", reason="stale", detail="pid")
-        r = dict(where, ok=True, outcome="sent", detail="typed")
+        r = dict(where, ok=True, outcome="drafted" if draft else "sent", detail="typed")
         r.update(self.real.get(pane, {}))
         return r
 
@@ -171,6 +194,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     srv.drop_real -= 1
                 self.close_connection = True       # "pasted", then the answer is lost
                 return
+            if not body.get("dry_run") and body.get("mode") == "draft" and srv.hang_real:
+                time.sleep(srv.hang_real)          # the real draft call stalls (a SIGTERM lands meanwhile)
             r = srv.typed(body)
             return self.reply(400 if r.get("reason") == "bad_request" else 200, r)
         if self.path == "/mcp":
@@ -1304,6 +1329,538 @@ class DryRunLogSecrets(RouteHarness):
                 r = self.ok(self.route(*args, stdin=stdin), 2)
                 self.assertTrue(r.stderr.startswith(b"route: "), r.stderr)
                 self.assertNotIn(b"route: route:", r.stderr)
+
+
+# Every byte a shell or JSON could trip on, kept as typed.
+DRAFT_TEXT = "appshot: Safari — \"Docs\" page\nit's $HOME; `x` $(whoami) ' $ ;\n\tindented ünïcode ✓ 🙂\n"
+
+
+class Drafts(RouteHarness):
+    """--draft and --onto-draft (the notch's appshots): pasted, unsent."""
+
+    def setUp(self):
+        super().setUp()
+        # tmux list-clients answers from FAKE_CLIENTS when set (the private
+        # server has no client attached); everything else is the real tmux.
+        self.wrap = self.root / "tmuxwrap.sh"
+        self.wrap.write_text('#!/bin/sh\nif [ "$1" = list-clients ] && [ -n "$FAKE_CLIENTS" ]; then cat "$FAKE_CLIENTS"; '
+                             'exit 0; fi\nexec %s "$@"\n' % REAL_TMUX)
+        self.wrap.chmod(0o755)
+
+    def js(self, r):
+        return json.loads(r.stdout)
+
+    def records(self):
+        d = self.state / "drafted"
+        return sorted(d.iterdir()) if d.exists() else []
+
+    def test_new_draft_waits_for_the_box_then_pastes_unsent(self):
+        self.srv.any_pane, self.srv.not_ready = True, 2
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=DRAFT_TEXT.encode(), ROUTE_DRAFT_POLL_S="0.05"))
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["mode"], res["exit"], res["decision"]), ("drafted", "draft", 0, "desk"))
+        self.assertRegex(res["pane"], r"^%\d+$")
+        [launch] = self.launches()
+        self.assertEqual(launch["kind"], "desk")
+        self.assertNotIn("--prompt-file", launch["argv"])        # no launch prompt: the text goes in the box
+        dry, real = self.srv.typed_calls(True), self.srv.typed_calls(False)
+        self.assertEqual(len(dry), 3)                             # two "not ready", then ready
+        self.assertEqual(len(real), 1)
+        for b in dry + real:
+            self.assertEqual((b["pane"], b["mode"], b["text"]), (res["pane"], "draft", DRAFT_TEXT))
+        self.assertEqual(real[0]["expect_pid"], PID)
+        [rec] = self.records()
+        self.assertEqual(stat.S_IMODE(rec.stat().st_mode), 0o600)
+        rd = json.loads(rec.read_text())
+        self.assertEqual((rd["pane"], rd["agent_pid"], rd["pane_pid"]), (res["pane"], PID, res["pane_pid"]))
+        self.assertNotIn("whoami", rec.read_text())
+        [e] = self.log()
+        self.assertEqual((e["outcome"], e["mode"], e["pane"]), ("drafted", "draft", res["pane"]))
+        self.assertNotIn("whoami", (self.state / "route.jsonl").read_text())
+        self.assertEqual(self.drafts(), [])
+        self.assertTrue(any(n[1].startswith("Started") and "not sent" in n[2] for n in self.notes()), self.notes())
+
+    def test_new_draft_box_never_ready_keeps_the_tab_and_the_ask_then_retry_drafts_there(self):
+        self.srv.any_pane, self.srv.not_ready = True, 10 ** 6
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=DRAFT_TEXT.encode(),
+                               ROUTE_DRAFT_WAIT_S="0.4", ROUTE_DRAFT_POLL_S="0.05"), 3)
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["reason"]), ("kept", "box_not_ready"))
+        pane = res["pane"]
+        self.assertEqual(self.t("display-message", "-p", "-t", pane, "#{pane_id}").strip(), pane)   # the tab stays
+        self.assertEqual(self.srv.typed_calls(False), [])
+        d = self.draft()
+        self.assertEqual((d["kind"], d["target"], d["mode"], d["reason"]), ("tab", pane, "draft", "box_not_ready"))
+        # Ready now: the retry drafts into THAT tab (no second launch), never sends.
+        self.srv.not_ready = 0
+        self.srv.panes[pane] = pane
+        r2 = self.ok(self.route("--retry", d["id"], "--json"))
+        self.assertEqual(self.js(r2)["outcome"], "drafted")
+        self.assertEqual(len(self.launches()), 1)
+        [real] = self.srv.typed_calls(False)
+        self.assertEqual((real["pane"], real["mode"], real["text"]), (pane, "draft", DRAFT_TEXT))
+        self.assertEqual(self.drafts(), [])
+
+    def test_new_draft_checks_before_launching_and_dry_run(self):
+        for text, reason in (("/compact now", "starts_with"), ("!ls", "starts_with"), ("a\x07b", "control_chars")):
+            with self.subTest(text=text):
+                r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=text.encode()), 4)
+                self.assertEqual(self.js(r)["reason"], reason)
+        self.assertEqual(self.launches(), [])
+        r = self.ok(self.route("--new", "--draft", "--dry-run", "-f", "-", stdin=b"look at this"))
+        self.assertIn(b"draft, not submitted", r.stdout)
+        self.assertEqual((self.launches(), self.srv.typed_calls()), ([], []))
+
+    def test_draft_into_an_existing_empty_idle_tab_and_undo_says_it_cant(self):
+        pane = self.agent("main", "k")
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=DRAFT_TEXT.encode()))
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["pane"], res["decision"], res["mode"]), ("drafted", pane, "draft", "draft"))
+        dry, real = self.srv.typed_calls(True), self.srv.typed_calls(False)
+        self.assertEqual([(b["mode"], b["text"]) for b in dry + real], [("draft", DRAFT_TEXT)] * 2)
+        self.assertEqual(real[0]["expect_pid"], PID)
+        self.assertEqual(self.records(), [])      # only --new --draft makes an appshot tab
+        u = self.ok(self.route("--undo", "--json"), 4)
+        self.assertIn("can't be unsent", self.js(u)["message"])
+        # Dry run: the decision only.
+        r = self.ok(self.route("--to", "k", "--draft", "--dry-run", "-f", "-", stdin=b"x"))
+        self.assertIn(b"as a draft, not submitted", r.stdout)
+        self.assertEqual(len(self.srv.typed_calls(False)), 1)
+
+    def test_draft_refused_on_a_dialog_copy_mode_held_and_leading_chars_into_an_empty_box(self):
+        pane = self.agent("main", "k")
+        for reason in ("dialog", "copy_mode", "held"):
+            with self.subTest(reason=reason):
+                self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": reason}
+                r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"look"), 3)
+                self.assertEqual((self.js(r)["outcome"], self.js(r)["reason"]), ("kept", reason))
+                d = self.draft()
+                self.assertEqual((d["mode"], d["target"]), ("draft", pane))
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "no_bracketed_paste"}
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"a\nb"), 4)
+        self.assertEqual((self.js(r)["outcome"], self.js(r)["reason"], self.draft()["mode"]),
+                         ("refused", "no_bracketed_paste", "draft"))
+        self.srv.dry.clear()
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"# remember"), 4)
+        self.assertEqual(self.js(r)["reason"], "starts_with")
+        self.assertEqual(self.srv.typed_calls(False), [])
+        # A box with text: the leading # goes in after a space, harmless: drafted.
+        self.srv.box_text.add(pane)
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"# remember"))
+        self.assertEqual(self.js(r)["outcome"], "drafted")
+        self.assertEqual([b["text"] for b in self.srv.typed_calls(False)], ["# remember"])
+        self.assertEqual(self.records(), [])
+
+    def test_kept_draft_is_retried_as_a_draft_never_sent(self):
+        pane = self.agent("main", "k")
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "dialog"}
+        self.ok(self.route("--to", "k", "--draft", "-f", "-", stdin=b"later"), 3)
+        self.srv.dry.clear()
+        self.ok(self.route("--retry", self.draft()["id"]))
+        [real] = self.srv.typed_calls(False)
+        self.assertEqual(real["mode"], "draft")
+
+    def clients(self, *rows):
+        f = self.root / "clients.txt"
+        f.write_text("".join("\x1f".join(r) + "\n" for r in rows))
+        return {"ROUTE_TMUX": str(self.wrap), "FAKE_CLIENTS": str(f)}
+
+    def sid(self, session):
+        return self.t("display-message", "-p", "-t", "=%s:" % session, "#{session_id}").strip()
+
+    def test_active_is_the_agent_tab_mack_is_looking_at(self):
+        pane = self.agent("main", "k")
+        self.agent("main", "j")
+        self.t("select-window", "-t", pane)
+        self.space("work")
+        other = self.agent("work", "w")
+        self.t("select-window", "-t", other)
+        # Two clients: the most recently active one's tab wins.
+        env = self.clients(("100", "/dev/ttys901", self.sid("work")), ("200", "/dev/ttys902", self.sid("main")))
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"see this", **env))
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["pane"], res["target"], res["resolved"]), ("drafted", pane, "active", "active"))
+        self.assertEqual(self.srv.typed_calls()[0]["pane"], pane)
+
+    def test_active_on_a_shell_home_or_hidden_session_is_the_agent_tab_last_visited(self):
+        main_sid = self.sid("main")
+        self.t("select-window", "-t", "=main:0")              # a shell
+        older = self.agent("main", "j")
+        last = self.agent("main", "k")
+        shell_win = self.t("display-message", "-p", "-t", "=main:0", "#{window_id}").strip()
+        win = lambda p: self.t("display-message", "-p", "-t", p, "#{window_id}").strip()
+        # nav.sh's history for the client: cur the shell, prev the agent tab k, back ... j.
+        self.t("set-option", "-g", "@nav__dev_ttys903", "%s:%s|%s:%s %s:%s||%s:%s" % (
+            main_sid, shell_win, main_sid, win(older), main_sid, shell_win, main_sid, win(last)))
+        env = self.clients(("300", "/dev/ttys903", main_sid))
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env))
+        res = self.js(r)
+        self.assertEqual((res["pane"], res["resolved"], res["letter"]), (last, "recent", "k"))
+        # prev gone: the newest agent tab on back.
+        self.t("kill-window", "-t", last)
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env))
+        self.assertEqual((self.js(r)["pane"], self.js(r)["resolved"]), (older, "recent"))
+
+    def test_active_with_no_agent_tab_to_go_to_is_no_agent(self):
+        main_sid = self.sid("main")
+        # main's first window (sleep, no @agent_state): a shell.
+        self.t("select-window", "-t", "=main:0")
+        cases = [("shell", main_sid)]
+        home = self.agent("main", None)
+        self.t("set-option", "-w", "-t", home, "@space_home", "1")
+        self.t("new-session", "-d", "-s", "stash", "/bin/sleep 600")
+        hid = self.agent("stash", "s")
+        for what, pane, sess in (("home", home, "main"), ("hidden session", hid, "stash")):
+            cases.append((what, (pane, sess)))
+        for what, where in cases:
+            with self.subTest(what=what):
+                if isinstance(where, tuple):
+                    self.t("select-window", "-t", where[0])
+                    sid = self.sid(where[1])
+                else:
+                    sid = where
+                env = self.clients(("300", "/dev/ttys903", sid))
+                r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env), 4)
+                self.assertEqual((self.js(r)["outcome"], self.js(r)["reason"], self.js(r)["kept"]),
+                                 ("refused", "no_agent", False))
+        self.assertEqual(self.srv.typed_calls(), [])
+        self.assertEqual(self.drafts(), [])               # nothing kept
+        self.assertEqual(self.log(), [])
+
+    def appshot_tab(self, text=b"look"):
+        """A tab route opened with --new --draft (its record written)."""
+        self.srv.any_pane = True
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=text))
+        return self.js(r)["pane"]
+
+    def test_onto_draft_appends_on_an_appshot_tab_route_opened_and_submits(self):
+        pane = self.appshot_tab(DRAFT_TEXT.encode())
+        [rec] = self.records()
+        self.assertIs(json.loads(rec.read_text())["new"], True)
+        # A second appshot into that tab (--to --draft) leaves the record be.
+        self.srv.box_text.add(pane)
+        self.ok(self.route("--to", pane, "--draft", "-f", "-", stdin=b"another shot"))
+        self.assertEqual(len(self.records()), 1)
+        n = len(self.srv.typed_calls())
+        words = "/why is this button grey?\n$(no) `expansion`"
+        r = self.ok(self.route("--to", pane, "--onto-draft", "--json", "-f", "-", stdin=words.encode()))
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["decision"], res["mode"]), ("sent", "appended", "onto_draft"))
+        calls = self.srv.typed_calls()[n:]
+        self.assertEqual([(b["dry_run"], b["mode"], b["text"]) for b in calls],
+                         [(True, "append", words), (False, "append", words)])
+        self.assertEqual(calls[1]["expect_pid"], PID)
+        self.assertTrue(all("draft" not in b for b in calls))   # no draft text is passed any more
+        self.assertEqual(self.records(), [])               # used up
+        # The record is gone: the next --onto-draft is a plain send.
+        self.ok(self.route("--to", pane, "--onto-draft", "-f", "-", stdin=b"again"))
+        last = self.srv.typed_calls()[-2:]
+        self.assertEqual([("mode" in b, b["dry_run"]) for b in last], [(False, True), (False, False)])
+
+    def test_onto_draft_without_an_appshot_record_is_a_plain_send(self):
+        pane = self.agent("main", "k")
+        # No record at all.
+        r = self.ok(self.route("--to", "k", "--onto-draft", "--json", "-f", "-", stdin=b"hello"))
+        self.assertEqual((self.js(r)["outcome"], self.js(r)["decision"]), ("sent", "typed"))
+        self.assertTrue(all("mode" not in b for b in self.srv.typed_calls()))
+        # A tab route only drafted into (--to --draft): no record, so never an append;
+        # with text in its box the plain send is refused and kept.
+        self.ok(self.route("--to", "k", "--draft", "-f", "-", stdin=b"draft"))
+        self.assertEqual(self.records(), [])
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "draft"}
+        n = len(self.srv.typed_calls())
+        r = self.ok(self.route("--to", "k", "--onto-draft", "--json", "-f", "-", stdin=b"more"), 3)
+        self.assertEqual((self.js(r)["outcome"], self.js(r)["reason"]), ("kept", "draft"))
+        self.assertEqual([(b.get("mode"), b["dry_run"]) for b in self.srv.typed_calls()[n:]], [(None, True)])
+        self.srv.dry.clear()
+        # An appshot tab whose box is empty now: append refused no_draft, then a plain send.
+        tab = self.appshot_tab()
+        self.srv.no_draft.add(tab)
+        n = len(self.srv.typed_calls())
+        r = self.ok(self.route("--to", tab, "--onto-draft", "--json", "-f", "-", stdin=b"more"))
+        self.assertEqual(self.js(r)["decision"], "typed")
+        self.assertEqual([(b.get("mode"), b["dry_run"]) for b in self.srv.typed_calls()[n:]],
+                         [("append", True), (None, True), (None, False)])
+        self.assertEqual(len(self.records()), 1)   # stays: only a confirmed append uses it up (a turn voids it)
+        # A record over 30 minutes old: never trusted.
+        self.srv.no_draft.clear()
+        rec = [p for p in self.records() if json.loads(p.read_text())["pane"] == tab][0]
+        rd = json.loads(rec.read_text())
+        rd["t"] -= 1801
+        rec.write_text(json.dumps(rd))
+        n = len(self.srv.typed_calls())
+        self.ok(self.route("--to", tab, "--onto-draft", "-f", "-", stdin=b"more"))
+        self.assertTrue(all("mode" not in b for b in self.srv.typed_calls()[n:]))
+        # A busy appshot tab: kept, exactly as a plain send would be.
+        tab = self.appshot_tab()
+        self.srv.dry[tab] = {"ok": False, "outcome": "refused", "reason": "busy"}
+        r = self.ok(self.route("--to", tab, "--onto-draft", "--json", "-f", "-", stdin=b"more"), 3)
+        self.assertEqual(self.js(r)["reason"], "busy")
+        self.assertEqual(self.draft()["mode"], "onto")
+
+    def test_not_mack_is_refused_every_draft_and_unknown_is_kept(self):
+        pane = self.agent("main", "k", state="idle")
+        self.srv.not_mack("agent-x")
+        for args in (("--to", "k", "--draft"), ("--to", "k", "--onto-draft"), ("--new", "--draft")):
+            with self.subTest(args=args):
+                r = self.ok(self.route(*args, "--json", "-f", "-", stdin=b"look"), 4)
+                self.assertEqual(self.js(r)["reason"], "not_mack_draft")
+                self.assertEqual(self.draft()["origin"], "not-mack")
+        self.assertEqual((self.srv.typed_calls(), self.srv.tool_calls(), self.launches()), ([], [], []))
+        # tmux-mcp's own dry run says not Mack: refused too, never a peer message.
+        self.srv.caller = {"ok": True, "mack": True, "reason": None}
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "caller_not_user"}
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"look"), 4)
+        self.assertEqual(self.js(r)["reason"], "not_mack_draft")
+        self.assertEqual((self.srv.typed_calls(False), self.srv.tool_calls()), ([], []))
+        # Unreachable caller check: nothing done, kept as unknown (exit 1), still a draft.
+        self.srv.caller = None
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"look"), 1)
+        self.assertEqual((self.draft()["origin"], self.draft()["mode"]), ("unknown", "draft"))
+
+    def test_an_older_server_without_modes_is_never_typed_into(self):
+        self.agent("main", "k")
+        self.srv.old = True
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"look"), 1)
+        self.assertEqual(self.js(r)["reason"], "old_server")
+        self.assertEqual(self.srv.typed_calls(False), [])
+
+    def test_undo_of_a_new_draft_tab_closes_it(self):
+        self.srv.any_pane = True
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=b"look"))
+        u = self.ok(self.route("--undo", self.js(r)["id"]))
+        self.assertIn(b"closed the new tab", u.stdout)
+        (c,) = self.calls("closed")
+        self.assertEqual(c["argv"], ["close", "--no-describe", self.js(r)["pane"]])
+
+    def test_usage(self):
+        for args in (("--draft", "x"), ("--onto-draft", "--new", "x"), ("--in", "work", "--draft", "x"),
+                     ("--to", "k", "--draft", "--onto-draft", "x"), ("--retry", "abc", "--draft"),
+                     ("--to", "k", "--expect-pane-pid", "5", "x"), ("--new", "--expect-pane-pid", "5", "x"),
+                     ("--retry", "abc", "--no-keep")):
+            with self.subTest(args=args):
+                self.ok(self.route(*args), 2)
+
+    # -- review round 1
+
+    def test_onto_draft_after_mack_started_a_turn_is_a_plain_send(self):
+        """Bug: route drafts X; Mack sends (or clears) it himself, types his own
+        Y; a later --onto-draft must never submit his Y."""
+        pane = self.appshot_tab(b"X")
+        win = self.t("display-message", "-p", "-t", pane, "#{window_id}").strip()
+        self.t("set-option", "-w", "-t", win, "@agent_turn_start", "%d" % (int(time.time()) + 2))
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "draft"}   # his Y is in the box
+        n = len(self.srv.typed_calls())
+        r = self.ok(self.route("--to", pane, "--onto-draft", "--json", "-f", "-", stdin=b"Z"), 3)
+        self.assertEqual((self.js(r)["outcome"], self.js(r)["reason"]), ("kept", "draft"))
+        later = self.srv.typed_calls()[n:]
+        self.assertEqual([(b.get("mode"), b["dry_run"]) for b in later], [(None, True)])   # never an append, never real
+        self.assertEqual(self.records(), [])                                          # the record is void
+
+    def test_onto_draft_record_must_match_the_tab(self):
+        pane = self.appshot_tab(b"X")
+        [rec] = self.records()
+        good = json.loads(rec.read_text())
+        # Another pane pid, another agent pid, not a --new --draft record: no append.
+        for change in ({"pane_pid": good["pane_pid"] + 1}, {"agent_pid": PID + 1}, {"new": False}):
+            with self.subTest(change=change):
+                rec.write_text(json.dumps(dict(good, **change)))
+                n = len(self.srv.typed_calls())
+                self.ok(self.route("--to", pane, "--onto-draft", "-f", "-", stdin=b"Z"))
+                calls = self.srv.typed_calls()[n:]
+                self.assertNotIn(("append", False), [(b.get("mode"), b["dry_run"]) for b in calls])
+
+    def test_old_server_guard_for_new_draft_append_and_retry(self):
+        # --new --draft: the tab opens, nothing is typed into it.
+        self.srv.any_pane, self.srv.old = True, True
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=b"look"), 1)
+        res = self.js(r)
+        self.assertEqual(res["reason"], "old_server")
+        self.assertRegex(res["pane"], r"^%\d+$")
+        self.assertEqual(self.srv.typed_calls(False), [])
+        # append
+        self.srv.old = False
+        tab = self.appshot_tab(b"X")
+        pane = self.agent("main", "k")
+        self.srv.old = True
+        n = len(self.srv.typed_calls(False))
+        r = self.ok(self.route("--to", tab, "--onto-draft", "--json", "-f", "-", stdin=b"Z"), 1)
+        self.assertEqual(self.js(r)["reason"], "old_server")
+        self.assertEqual(len(self.srv.typed_calls(False)), n)
+        # a retry of a kept draft
+        self.srv.old = False
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "dialog"}
+        self.ok(self.route("--to", "k", "--draft", "-f", "-", stdin=b"later"), 3)
+        rid = self.draft()["id"]
+        self.srv.dry.clear()
+        self.srv.old = True
+        r = self.ok(self.route("--retry", rid, "--json"), 1)
+        self.assertEqual(self.js(r)["reason"], "old_server")
+        self.assertEqual(len(self.srv.typed_calls(False)), n)
+
+    def run_bg(self, *args, stdin=b"", **env):
+        f = self.root / ("stdin-%s" % uuid.uuid4().hex[:6])
+        f.write_bytes(stdin)
+        with open(f, "rb") as fh:
+            p = subprocess.Popen([sys.executable, str(ROUTE), *args], env=self.env(**env), stdin=fh,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def wait_for(self, pred, s=10):
+        end = time.time() + s
+        while time.time() < end:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_interrupted_box_wait_keeps_the_ask_pinned_to_the_tab_and_logs(self):
+        self.srv.any_pane, self.srv.not_ready = True, 10 ** 6
+        p = self.run_bg("--new", "--draft", "--json", "-f", "-", stdin=DRAFT_TEXT.encode(),
+                        ROUTE_DRAFT_WAIT_S="30", ROUTE_DRAFT_POLL_S="0.05")
+        self.assertTrue(self.wait_for(lambda: self.drafts() and self.draft()["reason"] == "box_waiting"))
+        p.terminate()                                       # SIGTERM: a caller's timeout
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 3, err)
+        res = json.loads(out)
+        self.assertEqual((res["outcome"], res["reason"]), ("kept", "interrupted"))
+        d = self.draft()
+        self.assertEqual((d["kind"], d["target"], d["mode"], d["reason"]), ("tab", res["pane"], "draft", "interrupted"))
+        self.assertEqual(self.log()[-1]["reason"], "interrupted")
+        self.assertEqual(self.t("display-message", "-p", "-t", res["pane"], "#{pane_id}").strip(), res["pane"])
+
+    def test_box_wait_polls_are_bounded_and_only_the_first_is_logged(self):
+        self.srv.any_pane, self.srv.not_ready = True, 3
+        self.ok(self.route("--new", "--draft", "-f", "-", stdin=b"look", ROUTE_DRAFT_POLL_S="0.05"))
+        dry = self.srv.typed_calls(True)
+        self.assertEqual([b.get("quiet", False) for b in dry], [False, True, True, True])
+        # A hung tmux-mcp can't stretch the wait: each poll's timeout is what is left.
+        self.srv.not_ready, self.srv.hang = 0, 20
+        t0 = time.time()
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=b"look", ROUTE_DRAFT_WAIT_S="1.5",
+                               ROUTE_DRAFT_POLL_S="0.05"), 3)
+        self.assertLess(time.time() - t0, 6)
+        self.assertEqual(self.js(r)["reason"], "box_not_ready")
+
+    def test_no_keep_keeps_nothing_and_says_nothing_on_a_non_delivery(self):
+        pane = self.agent("main", "k")
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "busy"}
+        r = self.ok(self.route("--to", "k", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look"), 3)
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["reason"], res["kept"]), ("kept", "busy", False))
+        self.assertNotIn("draft", res)
+        self.assertEqual(self.drafts(), [])
+        self.assertEqual(list((self.state / "req").iterdir()) if (self.state / "req").exists() else [], [])
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(self.log()[-1]["reason"], "busy")
+        # A new tab whose box is never ready: the tab stays, "pane" is there, nothing kept.
+        self.srv.dry.clear()
+        self.srv.any_pane, self.srv.not_ready = True, 10 ** 6
+        r = self.ok(self.route("--new", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look",
+                               ROUTE_DRAFT_WAIT_S="0.3", ROUTE_DRAFT_POLL_S="0.05"), 3)
+        res = self.js(r)
+        self.assertEqual((res["reason"], res["kept"]), ("box_not_ready", False))
+        self.assertEqual(self.t("display-message", "-p", "-t", res["pane"], "#{pane_id}").strip(), res["pane"])
+        # Interrupted: the same.
+        p = self.run_bg("--new", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look",
+                        ROUTE_DRAFT_WAIT_S="30", ROUTE_DRAFT_POLL_S="0.05")
+        self.assertTrue(self.wait_for(lambda: len(self.launches()) == 2))
+        time.sleep(0.3)
+        p.terminate()
+        out, _ = p.communicate(timeout=10)
+        self.assertEqual((json.loads(out)["reason"], json.loads(out)["kept"]), ("interrupted", False))
+        self.assertEqual(self.drafts(), [])
+        self.assertEqual([n for n in self.notes() if n[0] in ("warn", "error")], [])
+        # Delivered: as usual (receipt, record).
+        self.srv.not_ready = 0
+        r = self.ok(self.route("--to", "k", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look"))
+        self.assertEqual(self.js(r)["outcome"], "drafted")
+        self.assertNotIn("kept", self.js(r))
+        self.assertTrue(any(n[1].startswith("Drafted") for n in self.notes()))
+
+    # -- review round 2
+
+    def test_no_keep_on_maybe_sent_and_on_a_caller_check_failure(self):
+        pane = self.agent("main", "k")
+        self.srv.drop_real = 1                       # the real draft's answer is lost
+        r = self.ok(self.route("--to", "k", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look"), 1)
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["reason"], res["kept"]), ("failed", "maybe_sent", False))
+        self.assertNotIn("--retry", res["message"])
+        self.assertIn("nothing kept", res["message"])
+        self.assertEqual(self.drafts(), [])
+        # The one receipt a no-keep caller must not lose.
+        self.assertEqual([n[:2] for n in self.notes()], [("warn", "Maybe sent to k")])
+        # Caller check unreachable: nothing done, nothing kept, no receipt.
+        self.srv.caller = None
+        r = self.ok(self.route("--to", "k", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look"), 1)
+        self.assertEqual(self.js(r)["kept"], False)
+        self.assertEqual(self.drafts(), [])
+        self.assertEqual(len(self.notes()), 1)
+        req = self.state / "req"
+        self.assertEqual(list(req.iterdir()) if req.exists() else [], [])
+
+    def test_onto_draft_keeps_the_record_until_an_append_is_confirmed(self):
+        pane = self.appshot_tab(b"X")
+        # The real append's answer is lost: the record is NOT used up.
+        self.srv.drop_real = 1
+        r = self.ok(self.route("--to", pane, "--onto-draft", "--json", "-f", "-", stdin=b"Z"), 1)
+        self.assertEqual(self.js(r)["reason"], "maybe_sent")
+        self.assertEqual(len(self.records()), 1)
+        # A refusal the append can't fall back from (a dialog): kept, record kept.
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "dialog"}
+        self.ok(self.route("--to", pane, "--onto-draft", "-f", "-", stdin=b"Z"), 3)
+        self.assertEqual(len(self.records()), 1)
+        # Confirmed sent: used up.
+        self.srv.dry.clear()
+        r = self.ok(self.route("--to", pane, "--onto-draft", "--json", "-f", "-", stdin=b"Z"))
+        self.assertEqual(self.js(r)["decision"], "appended")
+        self.assertEqual(self.records(), [])
+
+    def test_sigterm_during_the_real_draft_call_is_maybe_drafted(self):
+        self.srv.any_pane, self.srv.hang_real = True, 5
+        p = self.run_bg("--new", "--draft", "--json", "-f", "-", stdin=b"look", ROUTE_DRAFT_POLL_S="0.05")
+        self.assertTrue(self.wait_for(lambda: self.srv.typed_calls(False)))
+        time.sleep(0.2)
+        p.terminate()
+        out, err = p.communicate(timeout=15)
+        res = json.loads(out)
+        self.assertEqual((p.returncode, res["outcome"], res["reason"]), (3, "maybe_drafted", "maybe_drafted"), err)
+        self.assertRegex(res["pane"], r"^%\d+$")
+        self.assertIsInstance(res["pane_pid"], int)
+        self.assertEqual(self.draft()["reason"], "maybe_drafted")
+        self.assertEqual(len(self.launches()), 1)
+        # --no-keep: the same answer, nothing kept.
+        p = self.run_bg("--new", "--draft", "--no-keep", "--json", "-f", "-", stdin=b"look", ROUTE_DRAFT_POLL_S="0.05")
+        self.assertTrue(self.wait_for(lambda: len(self.srv.typed_calls(False)) == 2))
+        time.sleep(0.2)
+        p.terminate()
+        out, _ = p.communicate(timeout=15)
+        res = json.loads(out)
+        self.assertEqual((res["reason"], res["kept"]), ("maybe_drafted", False))
+        self.assertEqual(len(self.drafts()), 1)
+
+    def test_expect_pane_pid_and_the_card_keys(self):
+        pane = self.agent("main", "k", summary="Fix the blink")
+        ppid = int(self.t("display-message", "-p", "-t", pane, "#{pane_pid}").strip())
+        r = self.ok(self.route("--to", pane, "--draft", "--json", "--expect-pane-pid", str(ppid), "-f", "-", stdin=b"a"))
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["pane"], res["pane_pid"], res["letter"], res["title"]),
+                         ("drafted", pane, ppid, "k", "Fix the blink"))
+        n = len(self.srv.typed_calls())
+        r = self.ok(self.route("--to", pane, "--onto-draft", "--json", "--expect-pane-pid", str(ppid + 1),
+                               "-f", "-", stdin=b"b"), 4)
+        self.assertEqual((self.js(r)["outcome"], self.js(r)["reason"], self.js(r)["kept"]), ("refused", "stale", False))
+        self.assertEqual(len(self.srv.typed_calls()), n)
+        self.assertEqual(self.drafts(), [])
+        # --to active: the same card keys, resolved.
+        self.t("select-window", "-t", pane)
+        env = self.clients(("1", "/dev/ttys901", self.sid("main")))
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "draft"}
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"c", **env), 3)
+        res = self.js(r)
+        self.assertEqual((res["target"], res["letter"], res["title"], res["pane"]), ("active", "k", "Fix the blink", pane))
 
 
 if __name__ == "__main__":

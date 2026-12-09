@@ -27,7 +27,9 @@ find goes to `space.sh ask-claude`, not the desk.
 **Install precondition**: the running tmux-mcp must serve `POST
 /route/caller` (tmux-mcp commit c90d533 or later). Against an older server
 every route, retry and undo does nothing and exits 1 (route asks it first,
-and a 404 counts as "can't tell who is calling").
+and a 404 counts as "can't tell who is calling"). `--draft` and
+`--onto-draft` also need `/route/typed`'s `mode` (draft, append): against a
+server without it they type nothing (`old_server`, exit 1, kept).
 
 ### What he types
 
@@ -45,6 +47,9 @@ route --in lost-and-found "add a filter" --in: a space, a folder, a folder NAME 
                                          not found → space.sh ask-claude
 route --undo · --retry ID [--force] · --drafts
 route --dry-run …                        the decision, nothing done (with --undo and --retry too)
+route --new --draft --json -f -          a new desk tab with the ask in its prompt box, UNSENT (the notch's appshots)
+route --to PANE --draft -f -             the ask into an existing tab's box at the cursor, never sent (PANE may be `active`)
+route --to PANE --onto-draft -f -        on an appshot tab route opened: newline + the ask after its box, then Enter
 ```
 
 Options go before the text. In the text, a `NAME:` that is not the exact name
@@ -135,14 +140,99 @@ same way.
      "may have been sent: check d", no click retry, and `--retry` needs
      `--force`.
 
+### Drafts: `--draft` and `--onto-draft`
+
+Built for the notch's appshots (a screenshot plus text that lands in a tab's
+prompt box for Mack to finish). Mack only: when `/route/caller` (or
+tmux-mcp's own dry run) says the caller is not Mack, every draft form is
+refused (`not_mack_draft`, exit 4, kept as `not-mack`): never a peer
+message, never a marked new tab. Unreachable: as everywhere, nothing done,
+exit 1, kept as `unknown`. All three need tmux-mcp's `/route/typed` `mode`
+(`draft`, `append`; tmux-mcp README "The router's typed send"); a server that
+does not echo `mode` in its dry run (an older one, which would ignore it and
+submit) is never typed into: `old_server`, exit 1, kept.
+
+| form | what happens | JSON |
+|---|---|---|
+| `--new --draft` | the desk tab starts with NO launch prompt (`desk-new.sh` / `agent-launch.sh start` without `--prompt-file`). Route then waits for its box: a `/route/typed` `mode: draft` dry run every `ROUTE_DRAFT_POLL_S` (0.5 s) until it answers `would_draft` (its agent is known, no dialog, its prompt box on screen), for at most `ROUTE_DRAFT_WAIT_S` (45 s); not-ready answers (`not_agent`, `unknown_state`, `busy`, `dialog`, …, or tmux-mcp not answering) mean "keep waiting", `caller_not_user` / `caller_unknown` / `self` / `bad_request` end it. Then the real paste, pinned (pane id, pane pid, the agent pid the dry run saw), no Enter. | `{"outcome": "drafted", "mode": "draft", "pane": "%N", "pane_pid", "window", "letter", "decision": "desk", "exit": 0, …}` |
+| … box not ready in time | the tab stays open; the ask is kept as a TAB draft pinned to that new pane (`reason: box_not_ready`, `mode: draft`), so `--retry` drafts it into that same tab (no second tab). | `outcome: kept`, `reason: box_not_ready`, `pane`, exit 3 |
+| … interrupted while waiting | the ask is kept pinned to the new pane BEFORE the wait starts (`reason: box_waiting`) and dropped once the draft is in; ^C or SIGTERM (a caller's timeout) during the wait turns it into `reason: interrupted`, logs a line, tab stays. | `outcome: kept`, `reason: interrupted`, `pane`, exit 3 |
+| … interrupted during the real paste | once the real draft call has gone out, the paste may be in the box: never reported as not drafted (a caller must not open a second tab). Kept (unless `--no-keep`) as `maybe_drafted`; check the tab's box. | `outcome: maybe_drafted`, `reason: maybe_drafted`, `pane`, `pane_pid`, exit 3 |
+| `--to PANE --draft` | an appshot goes to the tab's box, end of story: `/route/typed` `mode: draft`, dry run then real, pasted at the cursor, NEVER Enter. Any box: empty, or with text in it (then one space goes in first, so the text does not glue onto the last word). Idle or working: in a working tab the draft just waits in the box. Refused, nothing typed, kept (exit 3): a dialog, permission prompt or menu showing, copy mode, held messages, not an agent tab; also (exit 4) a multi-line text into a pane with bracketed paste off, and a text starting with `/ ! #` into an EMPTY box (after the space in a box with text it is harmless: typed). | `outcome: drafted`, `decision: draft`, exit 0 |
+| `--to PANE --onto-draft` | on an appshot tab route opened itself with `--new --draft` whose record holds (below), Claude only: `mode: append`, dry run then real. tmux-mcp re-checks the pane, agent and box immediately before pasting, then pastes `"\n" + ask` (one bracketed paste) at the cursor and presses Enter: whatever the box holds (the appshot, more appshots drafted after it, anything Mack typed there) goes with the words as one prompt. Its box empty (`no_draft`), not Claude (`append_unsupported`), another agent in the tab, or no record that holds: exactly a plain `--to PANE` send (an empty idle box: paste + Enter; a box with text: refused `draft`, kept, exit 3). The record is used up only once the append is confirmed `sent`. | `outcome: sent`, `decision: appended` (or `typed` for the plain send), `mode: onto_draft` |
+
+- **The record**: only `--new --draft` writes one, `drafted/p<N>.json`
+  (0600: pane, pane pid, agent pid, route id, time, `new: true`; never the
+  text). It holds when the pane id and pane pid are the same now, the dry
+  run sees the same agent pid, it is under 30 minutes old, and the tab has
+  not started a turn since (the window's `@agent_turn_start` /
+  `@agent_turn_end`, whole seconds, later than the record: Mack sent or
+  cleared it). A record that does not hold is dropped; a fallback to a plain
+  send or a lost answer leaves it. A later `--to %N --draft` into the same
+  tab (a second appshot) leaves it as it is.
+- **Known limit, plainly**: the words go in at the cursor. The paste leaves
+  the cursor at the end of the box; if Mack moved it inside the text, the
+  words land there.
+- **Bracketed paste**: a multi-line draft, and every append (it starts with a
+  newline), needs the pane's bracketed paste on (`#{bracket_paste_flag}`),
+  else `no_bracketed_paste`: without it every newline would submit.
+- **The box wait**: each poll's HTTP timeout is what is left of the wait (1-5
+  s), so a hung tmux-mcp cannot stretch it; only the first poll is logged to
+  tmux-mcp's messages log (`quiet` dry runs), then the final outcome.
+- **`--no-keep`** (the notch holds the ask itself): any non-delivery keeps no
+  draft, removes the `req/` text and posts no warn/error receipt; the outcome,
+  reason, exit code and JSON are unchanged plus `"kept": false` (a `--new`
+  tab that never got the draft stays open and `pane` is still in the JSON).
+  A delivery is as usual (receipt, record). One receipt is still posted: the
+  "Maybe sent" warning when a real send's answer is lost (`maybe_sent`), and
+  its message names no `--retry`.
+- **`--expect-pane-pid N`** (with `--to %PANE`): refused unless the pane's pane
+  pid is N now (`outcome: refused`, `reason: stale`, `kept: false`, exit 4,
+  nothing typed or kept, no log line): a pane id reused after a tmux server
+  restart can't get the words. Pass the `pane` and `pane_pid` of the drafted
+  JSON.
+- **Card keys**: every tab result carries `pane`, `pane_pid`, `window`,
+  `space` (session name), `letter` (`@agent_key`, null for none), `title`
+  (`@agent_summary`, else the window name) and `handle` (tmux-mcp's); `target`
+  is the token as typed (`active` for `--to active`).
+- **Leading `/ ! #`**: refused for `--to PANE --draft` into an EMPTY box
+  (tmux-mcp's dry run says `box: "empty"` or `"text"`), and for `--new
+  --draft` (checked before the tab opens: in an empty box `!` and `#` are
+  Claude's modes). Into a box with text it goes in after a space: typed. An
+  `--onto-draft` append is not the start of the prompt, so it may start with
+  one.
+- Also checked before a new tab opens: over 64 KiB, control characters
+  (refused, exit 4, kept).
+- **`--to active`** (any mode): the pane of the active window of the most
+  recently active tmux client (`list-clients`, highest `client_activity`)
+  when that window is an agent tab (`@agent_state`) in a visible space
+  (`"resolved": "active"`). When it is a shell, a home (`@space_home`) or in a
+  hidden session (`@space_hidden` / `@space_hidden_sessions`): the agent tab
+  that client was most recently on (`"resolved": "recent"`), read from
+  nav.sh's back/forward history (docs/nav.md: `@nav_<client key>`, newest
+  first: current, previous, back from its end, forward from its end), the
+  first entry that is still an agent tab in a visible space. None at all (or
+  no client attached): exit 4, `reason: no_agent`, nothing kept, nothing
+  logged. A split window: its one non-shell pane, else its first.
+- A kept draft ask (`drafts/<id>.json` carries `mode: draft|onto`) is retried
+  as a draft (or an append), never as a send.
+- `--undo` of a `--new --draft` tab under 10 minutes closes it like any new
+  tab (⌘Z-able); a draft typed into an existing tab can't be unsent (it was
+  never submitted: clear it in its box).
+- `--dry-run` prints the decision: "would paste into k's prompt box as a
+  draft, not submitted", "would type into k after route's own draft …",
+  "would start a desk tab … with no prompt, then … paste the ask there as a
+  draft"; it calls only `/route/caller` and tmux-mcp's dry run, and never
+  waits for a new tab.
+
 ### Exit codes and output
 
 | code | meaning | ask kept |
 |---|---|---|
-| 0 | delivered: sent, messaged, started, asked | no |
-| 3 | kept, try later: busy, dialog, draft, held, copy mode, unknown state, a restore running; or typed but not submitted (it is in the box) | yes (not for unsubmitted) |
-| 4 | refused: no such tab, not an agent, stale, the caller's own tab, a leading / ! #, too large, control characters, a consequential verb (not Mack), caller unknown, a new-space request (not Mack); a retry whose kept text changed on disk or whose draft id does not match its file, an undo of a route that is not the agent's own | yes (a refused retry or undo leaves the draft as it was) |
-| 1 | error: tmux-mcp unreachable or no `/route/caller`, a lost answer (`maybe_sent`), a dry run answering neither would_send nor refused, a real send answering failed, `space.sh revive` / `ask-claude` / the launch failing | yes, with its target or place, and the message says `route --retry ID` |
+| 0 | delivered: sent, messaged, started, asked, drafted | no |
+| 3 | kept, try later: busy, dialog, draft, held, copy mode, unknown state, a restore running, a new draft tab's box not ready in time; or typed but not submitted (it is in the box) | yes (not for unsubmitted) |
+| 4 | refused: no such tab, not an agent, stale, the caller's own tab, a leading / ! #, too large, control characters, a consequential verb (not Mack), caller unknown, a new-space request (not Mack), a draft for a caller that is not Mack; a retry whose kept text changed on disk or whose draft id does not match its file, an undo of a route that is not the agent's own; `--to active` on no agent tab | yes (a refused retry or undo leaves the draft as it was; `--to active` keeps nothing) |
+| 1 | error: tmux-mcp unreachable or no `/route/caller`, a lost answer (`maybe_sent`), a dry run answering neither would_send nor refused, a real send answering failed, a server too old for drafts, `space.sh revive` / `ask-claude` / the launch failing | yes, with its target or place, and the message says `route --retry ID` |
 | 2 | usage | — |
 
 One line on stdout (0, 3) or stderr (`route: …`); `--json` prints the whole
@@ -153,7 +243,10 @@ never the exit code.
 
 | outcome | title | text | click |
 |---|---|---|---|
-| sent | `Sent to k` | `space · summary · can't be unsent` | — |
+| sent | `Sent to k` | `space · summary · can't be unsent` (an append: `after its draft, as one prompt · …`) | — |
+| drafted (existing tab) | `Drafted into k` | `in its box, not sent · ⌥W k to finish it` | — |
+| drafted (new tab) | `Started y on the desk` | `draft in its box, not sent: "…"` | `route --undo ID` |
+| box not ready | `Started y on the desk · no draft` | `its prompt box was not ready in 45 s · click to put the draft there` | `route --retry ID` |
 | messaged | `Messaged k` | `as a peer message, not as Mack · can't be unsent` | — |
 | started | `Started y in school-sync` (`(reopened)`, `(new space)`, `on the desk`) | the ask's first 40 characters | `route --undo ID` |
 | asked | `Asked Claude to find NAME` | — | — |
@@ -168,7 +261,8 @@ never the exit code.
 - `route.jsonl`, 0600, one line per route (and per undo):
   `{v, ts, t, id, caller ($TMUX_PANE or null: --undo with no ID finds
   this caller's last route by it), origin (mack|not-mack|unknown),
-  caller_reason, caller_handle, how (explicit|default|retry), target (the
+  caller_reason, caller_handle, how (explicit|default|retry), mode
+  (draft|onto_draft; absent for a plain route), target (the
   token he typed: "@d", "school-sync", a path; never ask text), decision (typed|message|space|
   revive|new_space|ask|desk), outcome, reason, pane, pane_pid, window,
   handle, letter, space, dir, agent, created, server_id (tmux-mcp's delivery
@@ -181,7 +275,11 @@ never the exit code.
   marked prompt). `drafts/<id>.json`: a kept ask (`reason`, `kind`
   tab|place|none, `target` (a pane id, a folder, `new`, a name), `pane_pid`,
   `origin` mack|not-mack|unknown, `author`, `sha1` and `bytes` of the text,
-  `req` (informational only)). Both pruned after 14 days.
+  `req` (informational only), `mode` draft|onto for a draft ask). Both
+  pruned after 14 days.
+- `drafted/p<N>.json`, 0600: route's record of the draft it last typed into
+  pane %N (`--onto-draft`'s check, above). Used up by an append, replaced by
+  the next draft into that pane; trusted for 30 minutes, pruned after 14 days.
 
 `--dry-run` writes nothing and calls nothing but `/route/caller` and
 tmux-mcp's own dry run.
@@ -232,5 +330,6 @@ not-mack routes, see above):
 `ROUTE_CLOSED_TABS` (command lines; else the tmux options `@launch_sh`,
 `@desk_sh`, `@space_sh`, `@notify_sh`, else `~/.config/tmux/scripts/*`),
 `ROUTE_FOLDER_ROOTS`, `ROUTE_ZOXIDE` (`""` = none), `ROUTE_HISTORY`,
-`ROUTE_REGISTRY`, `ROUTE_LOCK_STALE_S`, `DESK_DIR`. The token is read from its
+`ROUTE_REGISTRY`, `ROUTE_LOCK_STALE_S`, `ROUTE_DRAFT_WAIT_S` (45),
+`ROUTE_DRAFT_POLL_S` (0.5), `DESK_DIR`. The token is read from its
 file inside route, never from argv or the environment.
