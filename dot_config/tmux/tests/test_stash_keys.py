@@ -457,6 +457,48 @@ class Keys(unittest.TestCase):
         self.wait(lambda: self.t("list-windows", "-t", "stash", "-F", "#{window_id}", check=False).split(), [a5, s2])
         self.assertEqual(self.t("list-windows", "-t", "main", "-F", "#{window_id}").split(), [home, a3, s4])
 
+    def test_sel_move_costs_at_most_three_tmux_calls(self):
+        # h/l are a foreground run-shell each, so a held key (~30/s) must stay
+        # cheap: the session, anchor and cursor in one display-message, the
+        # order and flags in one list-windows, every change plus the redraw in
+        # one command list. A shim on PATH logs each tmux the script forks.
+        home, (a3, a5), (s2, s4) = self.sidebar_space()
+        shim = Path(self.tmp, "shim")
+        shim.mkdir()
+        log = Path(self.tmp, "tmux-calls")
+        (shim / "tmux").write_text(f'#!/bin/sh\necho "$1" >> "{log}"\nexec "{TMUX}" "$@"\n')
+        (shim / "tmux").chmod(0o755)
+        path = f"{shim}:{self.env['PATH']}"
+        sel = lambda: sorted(self.selected())
+        self.script("sel-start", "here", a3)
+        # Growing, shrinking back past the anchor, and holding at the edge.
+        for d, cur, want in (("right", a5, [a3, a5]), ("right", s2, [a3, a5, s2]),
+                             ("left", a5, [a3, a5]), ("left", a3, [a3]), ("left", home, [home, a3]),
+                             ("left", home, [home, a3])):
+            log.write_text("")
+            self.script("sel-move", d, a3, PATH=path)
+            calls = log.read_text().split()
+            self.assertLessEqual(len(calls), 3, calls)
+            self.assertEqual((self.cursor(), sel()), (cur, sorted(want)))
+
+    def test_sel_move_survives_a_window_closing_mid_move(self):
+        # The flag changes go out as one command list; a window closed between
+        # the list-windows and that list must not cut off the changes after it.
+        home, (a3, a5), (s2, s4) = self.sidebar_space()
+        self.script("sel-start", "here", a3)
+        for w in (home, s4):                                     # stray flags to clear
+            self.t("set", "-w", "-t", w, "@stash_sel", "1")
+        # Plan, in sidebar order: unset home, set a5, unset s4. The shim closes
+        # home just before the joined command list runs.
+        shim = Path(self.tmp, "shim")
+        shim.mkdir()
+        (shim / "tmux").write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "set-option -g @stash_cursor" ] && '
+                                   f'"{TMUX}" kill-window -t "{home}"\nexec "{TMUX}" "$@"\n')
+        (shim / "tmux").chmod(0o755)
+        self.script("sel-move", "right", a3, PATH=f"{shim}:{self.env['PATH']}")
+        self.assertNotIn(home, self.t("list-windows", "-a", "-F", "#{window_id}").split())
+        self.assertEqual((self.cursor(), sorted(self.selected())), (a5, sorted([a3, a5])))
+
     # -- x closes the selection after a y/n ------------------------------
     def drawn(self):
         """What the client has drawn so far, escapes stripped."""

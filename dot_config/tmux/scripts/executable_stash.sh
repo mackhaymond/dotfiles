@@ -3785,22 +3785,65 @@ do_sel_start() {
     sel_apply "$sess" $(sel_range "$sess" "$cur" "$nxt")
 }
 
+# h/l/j/k: a foreground run-shell per key, so a held key (~30 a second) must
+# keep up. Three tmux calls, one awk: the session, anchor and cursor in one
+# display-message (the two are global user options, which formats see); the
+# order (sel_order's: home, agents, shells) and each window's flag in one
+# list-windows; the cursor, every flag that changes and the redraw in one
+# command list. Same result as sel_neighbour + sel_range + sel_apply.
 do_sel_move() {
-    local dir="${1:-right}" cur sess anchor cursor nxt
+    local dir="${1:-right}" cur sess anchor cursor nxt plan op wid cmd=()
     cur=$(sel_win "${2:-}"); [ -n "$cur" ] || return 0
-    sess=$(sel_sess_of "$cur"); [ -n "$sess" ] || return 0
+    IFS="$SEP" read -r sess anchor cursor < <(tmux display-message -p -t "$cur" \
+        "#{session_name}${SEP}#{@stash_anchor}${SEP}#{@stash_cursor}" 2>/dev/null)
+    [ -n "$sess" ] || return 0
     case "$sess" in "$HOLD") return 0 ;; esac
-    anchor=$(tmux show -gqv @stash_anchor 2>/dev/null)
-    cursor=$(tmux show -gqv @stash_cursor 2>/dev/null)
+    # Line 1 the new cursor, then `set ID` / `unset ID` for each flag that
+    # changes. Nothing (and nonzero) if anchor or cursor is not in the session.
+    plan=$(tmux list-windows -t "=$sess" -F "#{window_id}${SEP}#{@space_home}${SEP}#{@agent_state}${SEP}#{@stash_sel}" 2>/dev/null |
+        awk -F "$SEP" -v a="$anchor" -v c="$cursor" -v d="$dir" '
+            { flag[$1] = $4 }
+            $2 == "1" { home[++nh] = $1; next }
+            $3 != ""  { agent[++na] = $1; next }
+                      { shell[++ns] = $1 }
+            END {
+                n = 0
+                for (k = 1; k <= nh; k++) id[++n] = home[k]
+                for (k = 1; k <= na; k++) id[++n] = agent[k]
+                for (k = 1; k <= ns; k++) id[++n] = shell[k]
+                for (k = 1; k <= n; k++) { if (id[k] == a) ai = k; if (id[k] == c) ci = k }
+                if (a == "" || c == "" || !ai || !ci) exit 1
+                j = (d == "left" ? ci - 1 : ci + 1)
+                if (j < 1 || j > n) j = ci
+                print id[j]
+                lo = (ai < j ? ai : j); hi = (ai < j ? j : ai)
+                for (k = 1; k <= n; k++) {
+                    w = id[k]
+                    if (k >= lo && k <= hi) { if (flag[w] == "") print "set " w }
+                    else if (flag[w] != "") print "unset " w
+                }
+            }')
     # No live selection, or one whose windows have since gone: start a fresh one
     # rather than doing nothing, so a key in the table is never a dead end.
-    if [ -z "$anchor" ] || [ -z "$cursor" ] || [ -z "$(sel_range "$sess" "$anchor" "$cursor")" ]; then
+    if [ -z "$plan" ]; then
         do_sel_start "$dir" "$cur"
         return
     fi
-    nxt=$(sel_neighbour "$sess" "$cursor" "$dir")
-    tmux set-option -g @stash_cursor "$nxt" 2>/dev/null
-    sel_apply "$sess" $(sel_range "$sess" "$anchor" "$nxt")
+    while read -r op wid; do
+        case "$op" in
+            # -q: a window closed since the list-windows is "no such window",
+            # which without it stops the list (the other flags, the redraw).
+            set)   cmd+=(set-option -qw -t "$wid" @stash_sel 1 ';') ;;
+            unset) cmd+=(set-option -quw -t "$wid" @stash_sel ';') ;;
+            *)     nxt="$op" ;;                       # line 1
+        esac
+    done <<< "$plan"
+    cmd=(set-option -g @stash_cursor "$nxt" ';' "${cmd[@]}")
+    # The redraw last: with no client to refresh it fails, and a failed command
+    # skips the rest of its list. status-interval is 5s, so without it the tab
+    # bar keeps showing the previous selection and the key feels dead.
+    tmux "${cmd[@]}" refresh-client -S 2>/dev/null
+    sel_notice
 }
 
 do_sel_cancel() {
