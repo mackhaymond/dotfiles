@@ -842,7 +842,7 @@ fn banner(f: &mut Frame, t: &Tile, n: usize, bx: u16, y: u16, bw: u16, now: f64)
         _ if t.target().prompt_up => " wants permission: ",
         _ => " asks: ",
     };
-    let mut left = vec![bold(" NEXT MOVE  ", hue), card::letter_seg(a, space_ink(t.space)), seg(format!("{} ", a.harness.glyph()), a.harness.hue()), bold(a.title.clone(), "text")];
+    let mut left = vec![bold(" NEXT MOVE  ", hue), card::letter_seg(a, space_ink(t.space)), seg(format!("{} ", a.harness.glyph()), a.harness.hue()), bold(sl::short_title(a), "text")];
     if !q.is_empty() {
         left.push(seg(verb, DIM));
         left.push(seg(format!("“{q}”"), "text"));
@@ -854,6 +854,10 @@ fn banner(f: &mut Frame, t: &Tile, n: usize, bx: u16, y: u16, bw: u16, now: f64)
     let mut meta: Vec<String> = Vec::new();
     if let Some(sp) = t.space.map(crate::view::Space::label).filter(|s| !s.is_empty()) {
         meta.push(sp);
+    }
+    // (Its project: on this line under the title, never in the title.)
+    if let Some(p) = sl::project_of(a) {
+        meta.push(p);
     }
     if !wait.is_empty() {
         meta.push(format!("{} {wait}", if t.mood == Mood::Failed { "failed" } else { "waiting" }));
@@ -879,7 +883,8 @@ fn chips_row(f: &mut Frame, lead: Vec<Seg>, ts: &[&Tile], bx: u16, y: u16, bw: u
         let done = t.mood == Mood::Done;
         // (Past the letter pool, no `·` mark: the separator is one already.)
         let mut chip = if a.letter.is_some() { vec![card::letter_seg(a, space_ink(t.space))] } else { Vec::new() };
-        chip.push(seg(clip(&a.title, 28), if done { "sub" } else { DIM }));
+        // (One line: the title alone, as on the sidebar's folded lines.)
+        chip.push(seg(clip(&sl::short_title(a), 28), if done { "sub" } else { DIM }));
         if done {
             let ag = crate::text::ago(a.since, now);
             if !ag.is_empty() {

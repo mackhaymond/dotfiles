@@ -38,13 +38,18 @@ fn answer(win: &str, allow: bool) -> Option<Target> {
 fn perm_cards_carry_answer_chips() {
     let v = perms();
     let go = Some(Target::Go { win: "@1".into(), session: "main".into() });
-    for w in [44u16, 60] {
+    // (Its project leads line 2, `proj · `: the words need 46 columns, so
+    // the detail keeps ANSWER_DETAIL past it; at 44, the caps alone.)
+    let f = layout(&v, 44, 40, &Opts::default());
+    let l2 = &texts(&f)[need_row(&f, "Fix the") + 1];
+    assert!(l2.starts_with(" ▌     proj · perm Bash touch") && l2.ends_with(" y   n   "), "{l2:?}");
+    for w in [46u16, 60] {
         let f = layout(&v, w, 40, &Opts::default());
         let t = texts(&f);
         let y = need_row(&f, "Fix the");
         assert!(t[y].trim_end().ends_with("◉ perm 1m"), "{w}: {t:#?}");
         let l2 = &t[y + 1];
-        assert!(l2.starts_with(" ▌     perm Bash") && l2.ends_with(" y  allow   n  deny  "), "{w}: {l2:?}");
+        assert!(l2.starts_with(" ▌     proj · perm Bash") && l2.ends_with(" y  allow   n  deny  "), "{w}: {l2:?}");
         assert!(t.iter().all(|l| dwidth(l) == usize::from(w)), "{w}: {t:#?}");
         let (yx, nx) = (col(l2, " y "), col(l2, " n "));
         for x in yx..yx + 9 {
@@ -76,7 +81,8 @@ fn narrow_perm_cards_keep_the_caps() {
     let t = texts(&f);
     let y = need_row(&f, "Fix the");
     let l2 = &t[y + 1];
-    assert!(l2.ends_with(" y   n   ") && !l2.contains("allow") && l2.contains("perm Bash touch"), "{l2:?}");
+    // (The project first, `proj · `: the detail clips before it.)
+    assert!(l2.ends_with(" y   n   ") && !l2.contains("allow") && l2.contains("proj · perm Bash"), "{l2:?}");
     assert_eq!(dwidth(l2), 34);
     let (yx, nx) = (col(l2, " y "), col(l2, " n "));
     assert_eq!((f.target(yx, y as u16 + 1).cloned(), f.target(yx + 2, y as u16 + 1).cloned()), (answer("@1", true), answer("@1", true)));

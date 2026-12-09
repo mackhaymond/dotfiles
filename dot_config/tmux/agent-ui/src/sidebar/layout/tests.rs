@@ -66,7 +66,12 @@ struct A<'a> {
 /// Its `@agent_since` is `60 * i + 30` seconds ago (so `1m`, `2m`, ...).
 fn a<'a>(s: &'a str, i: u32, st: &'a str, title: &'a str) -> A<'a> {
     let since = format!("{} {st}", NOW - 60 * i64::from(i) - 30);
-    let mut set = vec![("since", since), ("kind", "claude".into()), ("path", format!("/nonexistent/{s}"))];
+    let mut set = vec![("since", since), ("path", format!("/nonexistent/{s}"))];
+    // An agent's kind; a shell has none (the indicator clears it on exit,
+    // and a set kind makes a window an agent: the library's record).
+    if !st.is_empty() {
+        set.push(("kind", "claude".into()));
+    }
     if i == 1 {
         set.push(("active", "1".into()));
     }
@@ -846,7 +851,8 @@ fn click_targets() {
 }
 
 /// The second line: the latest message only for working, asking and
-/// (recently) done agents; markup is plain text; never `~/` or `project/`.
+/// (recently) done agents; markup is plain text; never `~/`; a `project/`
+/// leads it as `project · `, never on the title line.
 #[test]
 fn titles_and_second_lines() {
     let old = (NOW - 3600).to_string();
@@ -872,9 +878,10 @@ fn titles_and_second_lines() {
     // never the old outcome; then, right under it, the next agent.
     let c = at("Commodities Job Tracker");
     assert!(!t[c].contains("~/") && body(&t[c + 1]).starts_with("no activity yet") && body(&t[c + 1]).ends_with(" 1m") && f.rows[c + 2].covers.len() == 1, "{t:#?}");
-    // Working with what it runs: plain text under it; `project/` dropped.
+    // Working with what it runs: plain text under it; `project/` off the
+    // title, leading the second line (tests/project.rs).
     let r = at("Tmux Agent Sidebar");
-    assert!(!t[r].contains("tmux/") && t[r + 1].starts_with(" ▎   cargo test "), "{:?}", t[r + 1]);
+    assert!(!t[r].contains("tmux/") && t[r + 1].starts_with(" ▎   tmux · cargo test "), "{:?}", t[r + 1]);
     let m = at("Markup only");
     assert!(body(&t[m + 1]).starts_with("no activity yet") && body(&t[m + 1]).ends_with(" 5m"), "{t:#?}");
     // Done 4 min ago and seen (idle): no "✓ done" (the library's show),
@@ -2271,7 +2278,9 @@ fn space_scope_shows_one_session() {
     assert!(!b.iter().any(|l| l.contains("other") || l.contains("o/one") || l.contains("zsh")), "{b:#?}");
     // NEEDS YOU stays global, as do the spaces.
     let needs = &t[f.needs.clone()];
-    assert!(needs.iter().any(|l| l.starts_with(" ▌ p/five")) && needs.iter().any(|l| l.starts_with(" ▌ p/twelve")), "{needs:#?}");
+    // (The project leads line two, not the title.)
+    assert!(needs.iter().any(|l| l.starts_with(" ▌ five")) && needs.iter().any(|l| l.starts_with(" ▌ twelve")), "{needs:#?}");
+    assert_eq!(needs.iter().filter(|l| l.starts_with(" ▌   p · ")).count(), 2, "{needs:#?}");
     assert!(t[f.spaces.clone()].iter().any(|l| l.contains("other")), "{t:#?}");
     // The title toggles, and so does the scope button; the counts do not.
     assert_eq!((f.target(0, 0), f.target(1, 0), f.target(5, 0), f.target(6, 0), f.target(30, 0)),
@@ -3505,5 +3514,6 @@ mod kids;
 mod pending;
 mod pinned;
 mod progress;
+mod project;
 mod limit;
 mod stale;

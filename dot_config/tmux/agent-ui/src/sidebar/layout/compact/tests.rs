@@ -1028,6 +1028,38 @@ fn wide_names_fit_any_size() {
     }
 }
 
+/// A name in two lines breaks at the LAST break that leaves the rest whole
+/// on line two: line one as full as it gets. A hyphen is a break, but no
+/// better than a later space: `Cua-notch task` / `removal` at 22 to 24
+/// columns, never `Cua-` / `notch task removal`.
+#[test]
+fn a_two_line_name_fills_its_first_line() {
+    // (The rooms a card has at 22, 23 and 24 columns: past its 3-cell cap.)
+    for r in [19, 20, 21] {
+        let (l, rough) = wrap2("Cua-notch task removal", r, r);
+        assert_eq!(l, vec!["Cua-notch task".to_string(), "removal".to_string()], "{r}");
+        assert!(!rough, "{r}");
+    }
+    // A hyphen still breaks where it fills line one best.
+    assert_eq!(wrap2("tmux-pty-mcp sweep", 10, 10).0, vec!["tmux-pty-".to_string(), "mcp sweep".to_string()]);
+    // A rest too long for line two: the break that shows the most still
+    // wins (a dropped space counts as shown).
+    assert_eq!(wrap2("Tmux agent sidebar overhaul", 12, 12).0, vec!["Tmux agent".to_string(), "sidebar ove…".to_string()]);
+    // On a card at 22, 23 and 24 columns.
+    let since = since(300, "running");
+    let set = [("state", "running"), ("summary", "cua-notch/Cua-notch task removal"), ("since", since.as_str()), ("kind", "claude"), ("space_index", "1")];
+    let rows = vec![row("main", 0, "@1", &[("home", "1"), ("space_index", "1")]), row("main", 1, "@2", &set)];
+    let v = view_of_rows(rows, "@2");
+    for w in [22u16, 23, 24] {
+        let f = layout(&v, w, 40, &opts(Mode::Compact));
+        let t = texts(&f);
+        let ys = rows_of(&f, "@2");
+        // (Less the `?` its % cell says without a report.)
+        let lines: Vec<String> = ys.iter().map(|&y| t[y].chars().skip(3).collect::<String>().trim_end().trim_end_matches('?').trim().to_string()).collect();
+        assert_eq!(lines, vec!["Cua-notch task".to_string(), "removal".to_string()], "{w}: {t:#?}");
+    }
+}
+
 fn render(f: &Frame) -> (String, String) {
     let mut buf = Buffer::empty(Rect::new(0, 0, f.width, f.height));
     paint(f, &mut buf);

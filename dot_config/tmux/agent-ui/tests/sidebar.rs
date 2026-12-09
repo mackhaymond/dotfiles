@@ -223,8 +223,9 @@ fn once_renders_the_fixture() {
     // Needs in agent-jump.sh order: failed first; each card starts with the
     // agent's letter key-cap (display order: work a s d, zeta f).
     let fail = at(&lines, " ▌  f  Broken thing");
-    let ask = at(&lines, " ▌  a  proj/Which deck");
-    assert!(fail < ask);
+    // The title alone; the project leads the card's second line.
+    let ask = at(&lines, " ▌  a  Which deck");
+    assert!(fail < ask && lines[ask + 1].contains(" proj · pick one"), "{lines:#?}");
     // Cards are tinted surfaces; the title and section headers sit on the
     // sidebar's own canvas (mantle), never the terminal's default.
     const CANVAS: &str = ";48;2;24;24;37";

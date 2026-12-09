@@ -1601,3 +1601,120 @@ fn overview_frames_for_review() {
     }
     std::fs::write(&out, s).expect("write the frames");
 }
+
+/// The families with projects: @2 `agent-ui/`, @3 `tmux/`, @25 `essays/`
+/// (@11 none).
+fn projected() -> ViewModel {
+    let rows = families()
+        .into_iter()
+        .map(|r| r.replace("Agent collaboration", "agent-ui/Agent collaboration").replace("Kua Yu focus timing", "tmux/Kua Yu focus timing").replace("Finished essay", "essays/Finished essay"))
+        .collect();
+    v_of(rows)
+}
+
+/// A card's PROJECT is never in its title: it leads the line under the
+/// title (`agent-ui · running tests`), at every size the Deck is opened
+/// at; an asking card's inset label carries it at its right end; a card
+/// with no project reads as before; the NEXT MOVE banner says it on its
+/// second row, beside the space.
+#[test]
+fn the_project_leads_the_line_under_the_title() {
+    let v = projected();
+    for (w, h) in SIZES {
+        let f = lay_c(&v, &texts(), w, h);
+        for (id, title, proj) in [("@2", "Agent collaboration", "agent-ui"), ("@25", "Finished essay", "essays")] {
+            if hit(&f, id).is_none() {
+                continue;
+            }
+            let r = rows_of(&f, id);
+            let Some(i) = r.iter().position(|l| l.contains(title)) else { continue };
+            assert!(!r.iter().any(|l| l.contains(&format!("{proj}/"))), "{w}x{h} {id}: {r:#?}");
+            if let Some(next) = r.get(i + 1).filter(|l| !l.contains('▰') && !l.contains('▱') && !l.trim_start_matches(['▎', ' ']).is_empty()) {
+                assert!(next.contains(&format!("{proj} · ")), "{w}x{h} {id}: {r:#?}");
+            }
+        }
+        assert!(!text(&f).contains("tmux/Kua") && !text(&f).contains("agent-ui/Agent"), "{w}x{h}:\n{}", text(&f));
+    }
+    let f = lay_c(&v, &texts(), 132, 40);
+    let r = rows_of(&f, "@2");
+    assert!(r[1].contains("Agent collaboration") && r[2].contains("agent-ui · running tests"), "{r:#?}");
+    // No project: as before.
+    let m = rows_of(&f, "@11");
+    assert!(m[2].contains("Running cargo test") && !m[2].contains(" · "), "{m:?}");
+    // An asking card's inset label: its project at the right end.
+    let q = rows_of(&f, "@3");
+    assert!(!q.iter().any(|l| l.contains("tmux/")), "{q:#?}");
+    if let Some(l) = q.iter().find(|l| l.contains("ASKS YOU") && !l.contains("Which deck")) {
+        assert!(l.trim_end().ends_with("tmux"), "{q:#?}");
+    }
+    // The banner: the title alone, the project on its second row.
+    let all = text(&f);
+    let lines: Vec<&str> = all.lines().collect();
+    if let Some(b) = lines.iter().position(|l| l.contains("NEXT MOVE") && l.contains("Kua Yu")) {
+        assert!(lines[b + 1].contains("tmux"), "{}\n{}", lines[b], lines[b + 1]);
+    }
+}
+
+/// The working card's words wrap to what the project leaves on their
+/// first line, and the card's whole width after it.
+#[test]
+fn led_words_wrap_past_the_project() {
+    use crate::overview::card::wrap;
+    let long = "fixing the remaining findings in the render and the nav modules before the next review round";
+    let mut rows = families();
+    for r in rows.iter_mut().filter(|r| r.split('\x1f').nth(2) == Some("@2")) {
+        *r = r.replace("Agent collaboration", "agent-ui/Agent collaboration").replace("running tests", long);
+    }
+    let f = lay_c(&v_of(rows), &Content::default(), 132, 40);
+    let r = rows_of(&f, "@2");
+    let i = r.iter().position(|l| l.contains("agent-ui · fixing")).unwrap_or_else(|| panic!("{r:#?}"));
+    assert!(r[i + 1].trim_start_matches(['▎', ' ']).starts_with(|c: char| c.is_alphabetic()), "{r:#?}");
+    check_bounds("led words", &f);
+    // Without a lead, the wrap as it always was.
+    assert_eq!(wrap("a b c", 3, 5), vec!["a b".to_string(), "c".to_string()]);
+}
+
+/// The project's line never starts a word it would break with under
+/// START cells: a word a whole line holds, or one with too few cells beside
+/// the project, begins on the next line (the project alone on its own);
+/// with room, words still start beside it.
+#[test]
+fn the_first_word_never_breaks_beside_the_project() {
+    use crate::overview::card::wrap_from;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(wrap_from("Running tests now", 3, 30, 3), s(&["", "Running tests now"]));
+    assert_eq!(wrap_from("Supercalifragilisticexpialidocious", 5, 20, 3), s(&["", "Supercalifragilistic", "expialidocious"]));
+    assert_eq!(wrap_from("Running tests now", 10, 30, 3), s(&["Running", "tests now"]));
+    // A word no line holds, with START cells beside the project: it starts there.
+    assert_eq!(wrap_from("Supercalifragilisticexpialidocious", 10, 20, 3), s(&["Supercalif", "ragilisticexpialidoc", "ious"]));
+    // One line: the word is cut on it, never an empty line.
+    assert!(!wrap_from("Running tests now", 3, 30, 1)[0].is_empty());
+}
+
+/// An asking card's label row never draws a project cut under four cells
+/// (`a…`, `…`): whole, at least its short form, or none.
+#[test]
+fn an_asking_cards_project_is_never_a_stub() {
+    let v = projected();
+    for (w, h) in SIZES.into_iter().chain([(50, 30), (44, 24)]) {
+        let f = lay_c(&v, &texts(), w, h);
+        if hit(&f, "@3").is_none() {
+            continue;
+        }
+        for l in rows_of(&f, "@3").iter().filter(|l| l.contains("ASKS YOU")) {
+            let last = l.split_whitespace().last().unwrap_or("");
+            assert!(!last.ends_with('…') || UnicodeWidthStr::width(last) >= 4, "{w}x{h}: {l:?}");
+        }
+    }
+}
+
+/// The renders the report quotes (`cargo test print_project_deck --
+/// --ignored --nocapture`).
+#[test]
+#[ignore]
+fn print_project_deck() {
+    let v = projected();
+    for (w, h) in [(132u16, 40u16), (100, 30)] {
+        println!("--- deck {w}x{h}\n{}", text(&lay_c(&v, &texts(), w, h)));
+    }
+}

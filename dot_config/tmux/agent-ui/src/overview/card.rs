@@ -5,8 +5,8 @@
 //! ```text
 //! ▎ w  ✳✳✳ config-tmux                           ↳ 2 of 3 working · 9m
 //! ▎ Agent collaboration
-//! ▎ 12 bugs confirmed, dispatching 2 fixers to the render and the nav
-//! ▎ modules
+//! ▎ agent-ui · 12 bugs confirmed, dispatching 2 fixers to the render and
+//! ▎ the nav modules
 //! ▎ ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ~12m  34%
 //! ▎   ↳ ◐ Fix done-flash                     ▰▰▰▱▱▱▱▱  ~5m  40%
 //! ▎   ↳ ○ Lint pass                                       idle 3m
@@ -38,6 +38,12 @@
 //! COMPACT (3 rows): letter, logo and title share the first row; then the
 //! words (the question in its inset) and a working card's progress row.
 //! Shorter still: the first row and one line of words.
+//!
+//! The title is the title alone: the agent's PROJECT (the `proj/` of its
+//! summary, [`sl::project_of`]) leads the line under it, dim, then a faint
+//! ` · ` (`agent-ui · running tests`); an asking card's inset carries it at
+//! its first row's right end. Short of room the words wrap past it and the
+//! project keeps its short form.
 //!
 //! Never anything from a pane: the words are the agent's own report (its
 //! `@agent_progress` label), its activity blurb, its transcript's last step
@@ -481,7 +487,8 @@ fn lead(t: &Tile, cw: usize, title: bool) -> Vec<Seg> {
     }];
     left.extend([logo(a, cw >= WIDE), seg("  ", "text")]);
     if title {
-        left.push(bold(a.title.clone(), "text"));
+        // (The title alone: its project leads the line under it.)
+        left.push(bold(sl::short_title(a), "text"));
     } else if let Some(sp) = t.space.map(Space::label).filter(|s| !s.is_empty()) {
         left.push(seg(clip(&sp, 24), DIM));
     }
@@ -531,17 +538,27 @@ fn progress<'a>(a: &Agent, cw: usize, now: f64) -> Part<'a> {
 /// when that has room for a few cells of it. Text past the last line cuts
 /// it with ` …`.
 pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    wrap_from(text, width, width, max)
+}
+
+/// [`wrap`] with a first line `first` cells wide (what a lead before it,
+/// the project's, leaves), the rest `width`.
+pub(crate) fn wrap_from(text: &str, first: usize, width: usize, max: usize) -> Vec<String> {
     /// Room a broken word needs left on a line to start there.
     const START: usize = 8;
     let mut out: Vec<String> = Vec::new();
     if width == 0 || max == 0 {
         return out;
     }
+    let first = first.min(width).max(1);
+    // (Line `n`'s cells.)
+    let cap = |n: usize| if n == 0 { first } else { width };
     let (mut line, mut lw) = (String::new(), 0);
     for word in text.split_whitespace() {
+        let w = cap(out.len());
         let ww = dwidth(word);
         let gap = usize::from(lw > 0);
-        if lw + gap + ww <= width {
+        if lw + gap + ww <= w {
             if gap == 1 {
                 line.push(' ');
             }
@@ -549,12 +566,22 @@ pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
             lw += gap + ww;
             continue;
         }
-        if ww <= width || width.saturating_sub(lw + gap) < START {
-            if lw > 0 {
-                out.push(std::mem::take(&mut line));
-                lw = 0;
-            }
+        // (The lead's line, still empty, too narrow for a word a whole line
+        // holds, or with under START cells for one none does: the words
+        // begin on the next line, the lead alone on its own.)
+        if lw == 0 && out.is_empty() && first < width && max > 1 && (ww <= width || first < START) {
+            out.push(String::new());
             if ww <= width {
+                line.push_str(word);
+                lw = ww;
+                continue;
+            }
+        }
+        // (An empty line's word too wide for it breaks at its edge.)
+        if lw > 0 && (ww <= cap(out.len() + 1) || w.saturating_sub(lw + gap) < START) {
+            out.push(std::mem::take(&mut line));
+            lw = 0;
+            if ww <= cap(out.len()) {
                 line.push_str(word);
                 lw = ww;
                 continue;
@@ -565,7 +592,7 @@ pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
         }
         // Too wide for any line: a cluster at a time.
         for (g, gw) in clusters(word) {
-            if lw + gw > width && lw > 0 {
+            if lw + gw > cap(out.len()) && lw > 0 {
                 out.push(std::mem::take(&mut line));
                 lw = 0;
             }
@@ -579,6 +606,7 @@ pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
     if out.len() > max {
         out.truncate(max);
         let last = out.pop().unwrap_or_default();
+        let width = cap(max - 1);
         let keep = width.saturating_sub(2);
         let mut cut = String::new();
         let mut n = 0;
@@ -597,6 +625,49 @@ pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
 /// `s` wrapped to `n` lines of `w` (the last cut with `…`), as parts in `ink`.
 fn lines<'a>(s: &str, w: usize, n: usize, ink: Hue, cw: usize) -> Vec<Part<'a>> {
     wrap(s, w.max(1), n).into_iter().map(|l| part(cw, vec![seg(l, ink)], vec![])).collect()
+}
+
+/// The words a project ([`sl::project_of`]) gets past it on its line before
+/// it shortens to [`sl::PROJECT_MIN`].
+const PROJECT_WORDS: usize = 10;
+
+/// A clipped project keeps at least this many cells, or is not drawn.
+const PROJECT_SHOWN: usize = 4;
+
+/// What leads the line under the title: its project, then a faint ` · `
+/// (`agent-ui · `); short of room the project's short form; nothing
+/// without a project or under a few cells of words past it.
+fn project_lead(a: &Agent, cw: usize) -> Vec<Seg> {
+    let Some(p) = sl::project_of(a) else { return Vec::new() };
+    let full = dwidth(&p);
+    let pw = if full + 3 + PROJECT_WORDS <= cw { full } else { full.min(sl::PROJECT_MIN) };
+    if pw + 3 + 3 > cw {
+        return Vec::new();
+    }
+    vec![seg(clip(&p, pw), sl::PROJECT_INK), seg(" · ", sl::PLACEHOLDER)]
+}
+
+/// [`lines`] `cw` wide, the first led by `lead` ([`project_lead`]) and
+/// wrapped to what it leaves. `s` empty: `empty` after the lead.
+fn led_lines<'a>(lead: Vec<Seg>, s: &str, n: usize, ink: Hue, cw: usize, empty: Option<Seg>) -> Vec<Part<'a>> {
+    if s.is_empty() {
+        let mut v = lead;
+        v.extend(empty);
+        return vec![part(cw, v, vec![])];
+    }
+    if lead.is_empty() {
+        return lines(s, cw, n, ink, cw);
+    }
+    let lw = width(&lead);
+    let mut lead = Some(lead);
+    wrap_from(s, cw.saturating_sub(lw), cw.max(1), n)
+        .into_iter()
+        .map(|l| {
+            let mut v = lead.take().unwrap_or_default();
+            v.push(seg(l, ink));
+            part(cw, v, vec![])
+        })
+        .collect()
 }
 
 /// How many lines `s` takes wrapped to `w`, at most `max`.
@@ -630,14 +701,11 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
                     right.extend(stat_segs(stat(a, now).as_ref()));
                     b.top.push(part(cw, lead(t, cw, true), right));
                 }
-                // The words in every row between (up to three lines).
+                // The words in every row between (up to three lines), led
+                // by its project.
                 let n = (h - 1 - usize::from(bar)).min(DOING_LINES);
                 if n > 0 {
-                    if first.is_empty() {
-                        b.top.push(part(cw, vec![doing_seg(first)], vec![]));
-                    } else {
-                        b.top.extend(lines(&first, cw, n, DIM, cw));
-                    }
+                    b.top.extend(led_lines(project_lead(a, cw), &first, n, DIM, cw, Some(doing_seg(String::new()))));
                 }
                 if bar {
                     b.bottom.push(progress(a, cw, now));
@@ -650,8 +718,9 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
             // The busy kids, as many as fit (and a row counting the rest).
             let mut kn = busy_rows(a).min(room);
             room -= kn;
-            // The words to three lines.
-            let want = if first.is_empty() { 1 } else { wrapped(&first, cw, DOING_LINES) };
+            // The words to three lines, led by its project.
+            let plead = project_lead(a, cw);
+            let want = if first.is_empty() { 1 } else { wrap_from(&first, cw.saturating_sub(width(&plead)), cw, DOING_LINES).len() };
             let extra = (want - 1).min(room);
             room -= extra;
             // Every kid that fits.
@@ -659,12 +728,8 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
             room -= all - kn;
             kn = all;
             b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
-            b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
-            if first.is_empty() {
-                b.top.push(part(cw, vec![doing_seg(first)], vec![]));
-            } else {
-                b.top.extend(lines(&first, cw, 1 + extra, DIM, cw));
-            }
+            b.top.push(part(cw, vec![bold(sl::short_title(a), "text")], vec![]));
+            b.top.extend(led_lines(plead, &first, 1 + extra, DIM, cw, Some(doing_seg(String::new()))));
             // A second source of words, with a row to spare.
             if let Some(s) = second.filter(|_| room >= 1) {
                 b.top.extend(lines(&format!("› {s}"), cw, room.min(2), sl::LABEL, cw));
@@ -679,22 +744,38 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
                 _ => ("ASKS YOU", "yellow"),
             };
             let inset = Ink::Mix(hue, 12);
-            let boxed = |segs: Vec<Seg>| -> Part<'a> {
+            let boxed_lr = |segs: Vec<Seg>, right: Vec<Seg>| -> Part<'a> {
                 let mut v = vec![Seg { bg: Some(inset), ..seg(" ", "text") }];
-                v.extend(ground(fit(cw.saturating_sub(1), segs, vec![], None), inset));
+                v.extend(ground(fit(cw.saturating_sub(1), segs, right, None), inset));
                 Part { segs: v, kid: None, pic: None }
             };
+            let boxed = |segs: Vec<Seg>| boxed_lr(segs, vec![]);
             let s = words(t, text, now);
             let q = if s.is_empty() { (if t.mood == Mood::Failed { "failed" } else { "waiting on you" }).to_string() } else { s };
             if form < FULL_H {
                 b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
                 if h >= 2 {
                     // The label and the question on one row, its rest under it.
+                    // (Its project at the first row's right end, as on the
+                    // full form's label row; the question's first line wraps
+                    // to what it leaves.)
                     let lw = dwidth(name) + 2;
-                    let ls = wrap(&q, cw.saturating_sub(2 + lw).max(1), h - 1);
+                    let qw = cw.saturating_sub(2 + lw).max(1);
+                    let tag = sl::project_of(a)
+                        .map(|p| {
+                            let full = dwidth(&p);
+                            clip(&p, if full + 2 + PROJECT_WORDS <= qw { full } else { full.min(sl::PROJECT_MIN) })
+                        })
+                        .filter(|p| dwidth(p) + 2 + 3 <= qw);
+                    let tw = tag.as_ref().map_or(0, |p| dwidth(p) + 2);
+                    let ls = wrap_from(&q, qw - tw, qw, h - 1);
                     for (i, l) in ls.into_iter().enumerate() {
                         let head = if i == 0 { bold(format!("{name}  "), hue) } else { seg(" ".repeat(lw), "text") };
-                        b.top.push(boxed(vec![head, seg(l, "text")]));
+                        let right = match tag.as_ref().filter(|_| i == 0) {
+                            Some(p) => vec![seg(p.clone(), sl::PROJECT_INK), seg(" ", "text")],
+                            None => Vec::new(),
+                        };
+                        b.top.push(boxed_lr(vec![head, seg(l, "text")], right));
                     }
                 }
                 return b;
@@ -709,8 +790,19 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
             let all = a.nested.len().max(kn).min(kn + room);
             kn = all;
             b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
-            b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
-            b.top.push(boxed(vec![bold(name, hue)]));
+            b.top.push(part(cw, vec![bold(sl::short_title(a), "text")], vec![]));
+            // The line under the title: the inset's label, its project at
+            // the right end (the label's form of [`project_lead`]).
+            // (Whole, or at least PROJECT_SHOWN cells of it: never a bare
+            // `…` or `a…`; else none.)
+            let proj = sl::project_of(a).and_then(|p| {
+                let room = cw.saturating_sub(1 + dwidth(name) + 3);
+                let full = dwidth(&p);
+                let pw = if full <= room { full } else { room.min(sl::PROJECT_MIN) };
+                (pw == full || pw >= PROJECT_SHOWN).then(|| clip(&p, pw)).filter(|p| !p.is_empty())
+            });
+            let right = proj.map(|p| vec![seg(p, sl::PROJECT_INK), seg(" ", "text")]).unwrap_or_default();
+            b.top.push(boxed_lr(vec![bold(name, hue)], right));
             for l in wrap(&q, cw.saturating_sub(2).max(1), 1 + extra) {
                 b.top.push(boxed(vec![seg(l, "text")]));
             }
@@ -718,7 +810,8 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
         }
         Mood::Done | Mood::Idle => {
             let s = said(t, text, now, paragraph);
-            let reply = |n: usize| if s.is_empty() { vec![part(cw, vec![seg("nothing said yet", sl::PLACEHOLDER)], vec![])] } else { lines(&s, cw, n, DIM, cw) };
+            // (Led by its project, as a working card's words.)
+            let reply = |n: usize| led_lines(project_lead(a, cw), &s, n, DIM, cw, Some(seg("nothing said yet", sl::PLACEHOLDER)));
             if form < FULL_H {
                 b.top.push(part(cw, lead(t, cw, true), tail(t, cw, now)));
                 if h >= 2 {
@@ -727,7 +820,7 @@ pub fn body<'a>(t: &Tile<'a>, text: Option<&AgentText>, w: usize, h: usize, form
                 return b;
             }
             b.top.push(part(cw, lead(t, cw, false), tail(t, cw, now)));
-            b.top.push(part(cw, vec![bold(a.title.clone(), "text")], vec![]));
+            b.top.push(part(cw, vec![bold(sl::short_title(a), "text")], vec![]));
             b.top.extend(reply((h - 2).min(REPLY_LINES)));
         }
     }

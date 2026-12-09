@@ -548,11 +548,15 @@ fn breaks(name: &str, r: usize) -> Vec<(String, String, bool)> {
 /// `name` in two lines, `r1` cells beside the cap and `r2` under it: the
 /// break ([`breaks`]) that shows the most of the name wins, a mid-word one
 /// counted [`MID_WORD`] cells short; the rest clipped with `…` to `r2`. →
-/// (the lines, rough: clipped or broken mid-word).
+/// (the lines, rough: clipped or broken mid-word). Every break that shows
+/// the whole name ties, so the LAST one wins: line one as full as it gets
+/// (`Cua-notch task` / `removal`, never `Cua-` / `notch task removal`).
 fn wrap2(name: &str, r1: usize, r2: usize) -> (Vec<String>, bool) {
     let shown = |(h, t, mid): &(String, String, bool)| {
+        // (A space the break drops is shown too: the line break is it.)
+        let gap = dwidth(name).saturating_sub(dwidth(h) + dwidth(t));
         let tail = if dwidth(t) <= r2 { dwidth(t) } else { r2.saturating_sub(1) };
-        (dwidth(h) + tail).saturating_sub(if *mid { MID_WORD } else { 0 })
+        (dwidth(h) + gap + tail).saturating_sub(if *mid { MID_WORD } else { 0 })
     };
     // (Ties: between words, then the later break, the fuller first line.)
     let best = breaks(name, r1).into_iter().enumerate().max_by_key(|(i, b)| (shown(b), !b.2, *i)).map(|(_, b)| b);

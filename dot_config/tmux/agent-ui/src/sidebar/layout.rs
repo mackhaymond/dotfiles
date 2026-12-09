@@ -507,7 +507,7 @@ use crate::palette;
 use crate::progress::Cell as Pct;
 // WezTerm draws the sidebar, so its cells are WezTerm's (2026-10-22: they
 // were tmux's, see [`crate::text::wez`]).
-use crate::text::wez::{clip, clusters, dwidth, fit_label};
+use crate::text::wez::{clip, clusters, dwidth};
 use crate::text::{plain, sanitize};
 pub use crate::view::space_order;
 use crate::view::{Agent, Need, Space, Stale, ViewModel};
@@ -3132,8 +3132,92 @@ fn no_home(title: &str) -> &str {
 
 /// The title under its space's header: the `project/` prefix dropped (the
 /// space already says where it is).
-fn short_title(a: &Agent) -> String {
-    sanitize(if a.short_title.is_empty() { no_home(&a.title) } else { &a.short_title })
+pub(crate) fn short_title(a: &Agent) -> String {
+    if a.short_title.trim().is_empty() {
+        // (A bare `foo/`: the project is all the title there is, said once.)
+        let t = no_home(&a.title);
+        return sanitize(t.strip_suffix('/').filter(|s| !s.trim().is_empty()).unwrap_or(t));
+    }
+    sanitize(&a.short_title)
+}
+
+/// An agent's project as its card's second line leads with it: the
+/// `project/` of its title ([`Agent::project`]) without the slash, trimmed;
+/// None without one, for a blank or bare `~` one (a summary made in $HOME
+/// says nowhere), or when it is the whole title (`foo/`: [`short_title`]
+/// says it). The title line never carries it.
+pub(crate) fn project_of(a: &Agent) -> Option<String> {
+    if a.short_title.trim().is_empty() {
+        return None;
+    }
+    let p = sanitize(a.project.trim_end_matches('/')).trim().to_string();
+    (!p.is_empty() && p != "~").then_some(p)
+}
+
+/// The project's ink on a second line: a step brighter than the words
+/// after it (`overlay2`), a step under the bold title.
+pub const PROJECT_INK: Hue = "sub";
+
+/// A project short of room keeps this many cells (`tmux-pt…`) before the
+/// words after it go.
+pub const PROJECT_MIN: usize = 8;
+
+/// The words after a project keep this many cells (their mark included,
+/// or their whole) before the project shortens to [`PROJECT_MIN`].
+const PROJECT_WORDS: usize = 10;
+
+/// The cells between a project and the words after it ([`project_line`]):
+/// none without words, a space before a `›` / `>` mark, else ` · `.
+fn project_sep(words: bool, marked: bool) -> usize {
+    match (words, marked) {
+        (false, _) => 0,
+        (true, true) => 1,
+        (true, false) => 3,
+    }
+}
+
+/// The cells a project's line takes before its words at the least
+/// ([`project_line`]: its short form and the separator): what a card's
+/// right side leaves for the words is counted past it. 0 without one.
+fn project_pre(proj: Option<&str>, words: bool, marked: bool) -> usize {
+    proj.map_or(0, |p| dwidth(p).min(PROJECT_MIN) + project_sep(words, marked))
+}
+
+/// Whether a second line's words open with a `›` / `>` mark (the space
+/// form after a project); a KEPT row's `? ` is not one.
+fn opens_with_mark(text: &[Seg]) -> bool {
+    text.len() > 1 && matches!(text[0].text.trim_end(), "›" | ">")
+}
+
+/// A second line led by the project ([`project_of`]): `proj` in
+/// [`PROJECT_INK`], then `words` (the line's own segments, `marked` when
+/// they open with a `›` / `>` mark), all in `room` cells. Parted by a space
+/// before a mark (`agent-ui › Running grep`), else by a faint ` · `
+/// (`agent-ui · Which deck?`); no words, the project alone. Short of room
+/// the words clip first, down to [`PROJECT_WORDS`] cells; then the project
+/// shortens to [`PROJECT_MIN`] and the words take what is left; under
+/// `least` cells of words (3, or a word that must stay whole: `paused`),
+/// they go and the project has the line.
+pub(crate) fn project_line(proj: &str, words: Vec<Seg>, marked: bool, room: usize, faint: Hue, least: usize) -> Vec<Seg> {
+    let tw = width(&words);
+    let sw = project_sep(tw > 0, marked);
+    let sep = match sw {
+        0 => "",
+        1 => " ",
+        _ => " · ",
+    };
+    let full = dwidth(proj);
+    let pw = if full + sw + tw.min(PROJECT_WORDS) <= room { full } else { full.min(PROJECT_MIN) };
+    let left = room.saturating_sub(pw + sw);
+    let mut out = Vec::new();
+    if tw == 0 || left < tw.min(least.max(1)) {
+        out.push(seg(clip(proj, room), PROJECT_INK));
+        return out;
+    }
+    out.push(seg(clip(proj, pw), PROJECT_INK));
+    out.push(seg(sep, faint));
+    out.extend(clip_segs(words, left));
+    out
 }
 
 /// The ONE colour an agent's card sits on, both its rows: prefix v's
@@ -3186,7 +3270,9 @@ fn agent_bg(a: &Agent, k: usize, mine: bool, done: bool, back: bool) -> Ink {
 /// key-cap ([`mark_lead`]) and a second line under the title ([`says`]: `overlay2`, `sub` when it asks or failed, what it does now
 /// after a blue `›`, your last prompt after a faint `> `, else a faint
 /// placeholder) with the age at its end, so every agent row is the same
-/// height; the insight's diff badge ([`extras`]) before
+/// height; that line led by the agent's project ([`project_line`]:
+/// `agent-ui › Edit layout.rs`; the title line never carries it; a
+/// one-line card shows none); the insight's diff badge ([`extras`]) before
 /// the age (a one-line card's before its word), the badge a click into the
 /// diff ([`Target::Diff`]). Both lines click through. `tag`: a dim word
 /// before the second line's age (a PINNED card's space, `cs35l · 4m`),
@@ -3591,9 +3677,16 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
         .into_iter()
         .chain(kin_tries)
         .chain([(last, gone - 1, None, true), (last, gone, None, true)]);
+    // Its project leads the line ([`project_line`]): the title line has the
+    // title alone. Its short form and separator (`pre`) come off the room
+    // before the words are measured, so the extras, the hint and the tag
+    // give way before the words go under it.
+    let proj = project_of(a);
+    let marks = !word_below && opens_with_mark(&text);
+    let pre = project_pre(proj.as_deref(), tw > 0 || mark > 0, marks);
     let fits = |(r, _, some): &(Vec<Seg>, Option<(usize, usize)>, bool), t: Option<&str>| {
         let fit = 1 + indent + width(r) <= inner(cx.w);
-        (!some || fit && room(r) >= mark + tw.clamp(1, DOING_MIN)) && (t.is_none() || room(r) >= TAG_ROOM)
+        (!some || fit && room(r) >= pre + mark + tw.clamp(1, DOING_MIN)) && (t.is_none() || room(r) >= pre + TAG_ROOM)
     };
     let (r2, span, _) = tries
         .map(|(l, f, t, aged)| (right2(l, f, t, aged), t))
@@ -3604,13 +3697,30 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     let mut l2 = mark_lead(a, rail.clone(), indent, cx.b.on);
     let mut chip = None;
     if word_below {
-        let (line, at) = below(room(&r2));
-        // (The chip's cells on the row: past the margin and the rail/indent.)
-        let x = margin(cx.w) + width(&l2);
-        chip = at.map(|(x0, x1)| ((x + x0) as u16, (x + x1) as u16));
-        l2.extend(line);
+        let mut r = room(&r2);
+        if let Some(p) = &proj {
+            // (The paused line's words, measured whole, decide the project's
+            // form; then the line gets what the project leaves, or none
+            // under its shortest form: `paused`, `limit` stay whole.)
+            let least = width(&below(0).0);
+            let pre: Vec<Seg> = project_line(p, below(usize::MAX).0, false, r, faint, least).into_iter().take(2).collect();
+            let alone = pre.len() < 2;
+            r = if alone { 0 } else { r.saturating_sub(width(&pre)) };
+            l2.extend(pre);
+        }
+        if r > 0 || proj.is_none() {
+            let (line, at) = below(r);
+            // (The chip's cells on the row: past the margin, the rail/indent
+            // and the project.)
+            let x = margin(cx.w) + width(&l2);
+            chip = at.map(|(x0, x1)| ((x + x0) as u16, (x + x1) as u16));
+            l2.extend(line);
+        }
     } else {
-        l2.extend(text);
+        match &proj {
+            Some(p) => l2.extend(project_line(p, text, marks, room(&r2), faint, 3)),
+            None => l2.extend(text),
+        }
     }
     let rw = width(&r2);
     let mut second = diff_click(tile_row(cx.w, bg, l2, r2).click(cx.w, go), cx.w, rw, span, &a.window_id);
@@ -4874,13 +4984,15 @@ const NEED_TINT: [u8; 2] = [14, 9];
 /// detail IS the content; a `perm` prompt says so), or the state in words;
 /// the age at its end. A permission prompt Claude waits on
 /// ([`crate::answer::answerable`]) ends its line 2 with the answer chips
-/// instead ([`answer_chips`]), and its age moves up beside the state:
+/// instead ([`answer_chips`]), and its age moves up beside the state. The
+/// title line is the title alone: its project leads line 2
+/// ([`project_line`], the reason clipping first):
 ///
 /// ```text
-///  ▌  s  tmux/Answer from the sid… ◉ perm 2m      44 columns
-///  ▌     perm Bash carg…  y  allow   n  deny
-///  ▌  s  tmux/Answer fr… ◉ perm 2m                34: the caps alone
-///  ▌     perm Bash cargo …  y   n
+///  ▌  s  Answer from the sidebar         ◉ perm 2m      50 columns
+///  ▌     tmux · perm Bash carg…  y  allow   n  deny
+///  ▌  s  Answer from th… ◉ perm 2m                      34: the caps alone
+///  ▌     tmux · perm Bash …  y   n
 /// ```
 fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     let w = cx.w;
@@ -4934,14 +5046,16 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
             form(false, false, short.as_ref()), form(false, false, None)],
         None => vec![form(true, one, None), form(false, one, None), form(false, false, None)],
     };
-    let want = dwidth(no_home(&a.title)).min(10);
+    // The title alone: its project leads the second line ([`project_line`]).
+    let full = short_title(a);
+    let want = dwidth(&full).min(10);
     let right = rights.iter().find(|r| lead + width(r) + 1 + want <= iw).unwrap_or(&rights[rights.len() - 1]).clone();
-    let (proj, title) = fit_label(no_home(&a.title), iw.saturating_sub(lead + width(&right) + 1));
+    let title = clip(&full, iw.saturating_sub(lead + width(&right) + 1));
     let mut first = vec![rail(), seg(" ", "text")];
     if cx.b.on {
         first.extend([cx.b.seg(a, space, bg, true), seg(" ", "text")]);
     }
-    first.extend([seg(proj, dim(true)), bold(title, "text")]);
+    first.push(bold(title, "text"));
     let mut rows = vec![card(bg, first, right)];
     if lines >= 2 {
         let indent = if cx.b.on { lead - 1 } else { 3 };
@@ -4962,13 +5076,30 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
             }
             l2.push(seg(plain(&n.reason), "text"));
         }
+        // Its project leads the words ([`project_line`]; they clip first),
+        // in the cells the right side leaves.
+        let words = l2.split_off(head);
+        let proj = project_of(a);
+        let lead_w = width(&l2);
+        let led = |words: Vec<Seg>, r2: &[Seg]| -> Vec<Seg> {
+            match &proj {
+                Some(p) => project_line(p, words, false, iw.saturating_sub(lead_w + width(r2)), PLACEHOLDER, 3),
+                None => words,
+            }
+        };
+        // (The project's short form and ` · `: off the room before the
+        // reason is measured.)
+        let pre = project_pre(proj.as_deref(), true, false);
         if answering {
-            let room = iw.saturating_sub(width(&l2[..head]) + 1);
+            // (The detail keeps ANSWER_DETAIL cells past the project's
+            // short form before the chips' words go.)
+            let room = iw.saturating_sub(lead_w + 1 + pre);
             let (chips, spans) = answer_chips(room);
             let at = (margin(w) + iw - 1 - width(&chips)) as u16;
             let mut r2 = vec![seg(" ", "text")];
             r2.extend(chips);
             r2.push(seg(" ", "text"));
+            l2.extend(led(words, &r2));
             let mut row = card(bg, l2, r2);
             for (k, (x0, x1)) in spans.into_iter().enumerate() {
                 let ans = Target::Answer { win: t.window_id.clone(), session: t.session.clone(), allow: k == 0,
@@ -4980,7 +5111,7 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
         }
         // The diff badge before the age, while the reason keeps its whole
         // or DOING_MIN cells (its file count first to go).
-        let tw = width(&l2[head..]);
+        let tw = width(&words);
         let right2 = |level: u8| {
             let (mut r, span) = extras(a, level, bg, dim(true));
             r.extend(age.clone());
@@ -4990,10 +5121,11 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
         let (r2, span) = (0..2)
             .map(right2)
             .find(|(r, span)| {
-                let used = width(&l2[..head]) + width(r);
-                span.is_some() && used <= iw && iw - used >= tw.clamp(1, DOING_MIN)
+                let used = lead_w + width(r);
+                span.is_some() && used <= iw && iw - used >= pre + tw.clamp(1, DOING_MIN)
             })
             .unwrap_or_else(|| right2(EXTRA_LEVELS - 1));
+        l2.extend(led(words, &r2));
         let rw = width(&r2);
         rows.push(diff_click(card(bg, l2, r2), w, rw, span, &a.window_id));
     }
