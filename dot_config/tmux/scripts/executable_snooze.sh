@@ -30,7 +30,13 @@
 #                                  --snooze`, exit 3) is not offered: its
 #                                  refusal text ("… not snoozing it") is the
 #                                  toast, and no menu opens when nothing is
-#                                  left.
+#                                  left. ONE agent window whose latest reply
+#                                  ends "SAFE TO SETTLE, RECOMMEND SNOOZE
+#                                  UNTIL <date>" gets that time first:
+#                                  "Recommended: Sun Jan 3 9:00" (key r,
+#                                  selected, so Enter takes it), applied as
+#                                  the epoch read at open (THE RECOMMENDATION
+#                                  at do_menu); else the menu is as above.
 #   snooze.sh apply [-c <client>] [--ask-space] <epoch|unsnooze> <target…>
 #                                  dispatch. p:<id> / b:<id> → closed-tabs.sh
 #                                  snooze <epoch> / unsnooze; w:@N (or a bare
@@ -121,6 +127,8 @@
 # installed ones; SNOOZE_WHEN is the time reader, else the snooze-when.py
 # beside this script), XDG_STATE_HOME. All but SNOOZE_NOW are carried into the menu's re-entry:
 # commands tmux runs get the SERVER's environment, not this process's.
+# SNOOZE_REC: the recommendation reader (else the snooze-recommend.py beside
+# this script); only the menu runs it, so it is not carried.
 #
 # KEPT_SH / KEPT_TICK_CAP (tests): the kept tabs' tick script and its cap.
 #
@@ -389,16 +397,21 @@ entry_info() {
 # A window's label: @stash_label, else @agent_summary, else its name, each
 # read as a plain value (tmux never expands a value's own #{…}) and chosen
 # here, so a tab named "a#{client_tty}" stays exactly that.
-WIN_FIELDS_FMT="#{session_name}${US}#{@stash_wake}${US}#{@stash_label}${US}#{@agent_summary}${US}#{window_name}"
+# The same read also takes what finds an agent's latest reply (THE
+# RECOMMENDATION, at do_menu): its state, kind, harness, pane, rollout and
+# record, last, so a window that is no agent leaves them empty.
+WIN_FIELDS_FMT="#{session_name}${US}#{@stash_wake}${US}#{@stash_label}${US}#{@agent_summary}${US}#{window_name}${US}#{@agent_state}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{pane_id}${US}#{@agent_rollout}${US}#{@agent_record}"
 
 # describe <target…>: sets D_LABELS (one per live target, entries first),
-# D_SNOOZED (1 if any target has an alarm) and D_WSESS (each window's
-# session, beside T_WINS; "" = gone).
-D_LABELS=() D_SNOOZED=0 D_WSESS=()
+# D_SNOOZED (1 if any target has an alarm), D_WSESS (each window's session,
+# beside T_WINS; "" = gone) and D_AGENT (the LAST window's agent fields for
+# snooze-recommend.py, US-joined: kind, harness, window, pane, rollout,
+# record; "" when it is no agent).
+D_LABELS=() D_SNOOZED=0 D_WSESS=() D_AGENT=""
 describe() {
-    local id label wake w line sess slabel summary name
+    local id label wake w line sess slabel summary name astate akind aharn apane aroll arec
     split_targets "$@"
-    D_LABELS=() D_SNOOZED=0 D_WSESS=()
+    D_LABELS=() D_SNOOZED=0 D_WSESS=() D_AGENT=""
     while IFS="$TAB" read -r id label wake; do
         [ -n "$id" ] || continue
         D_LABELS+=("${label:-$id}")
@@ -408,11 +421,14 @@ $(entry_info ${T_IDS[@]+"${T_IDS[@]}"})
 EOF
     for w in ${T_WINS[@]+"${T_WINS[@]}"}; do
         line=$(tmux display-message -p -t "$w" "$WIN_FIELDS_FMT" 2>/dev/null) || line=""
-        if [ -z "$line" ]; then D_WSESS+=(""); continue; fi
-        IFS="$US" read -r sess wake slabel summary name <<EOF
+        if [ -z "$line" ]; then D_WSESS+=(""); D_AGENT=""; continue; fi
+        astate="" akind="" aharn="" apane="" aroll="" arec=""
+        IFS="$US" read -r sess wake slabel summary name astate akind aharn apane aroll arec <<EOF
 $line
 EOF
         D_WSESS+=("$sess")
+        D_AGENT=""
+        [ -n "$astate" ] && [ -n "$akind" ] && D_AGENT="$akind$US$aharn$US$w$US$apane$US$aroll$US$arec"
         [ -n "$wake" ] && D_SNOOZED=1
         label="${slabel:-${summary:-$name}}"
         D_LABELS+=("${label:-$w}")
@@ -571,6 +587,39 @@ targets_q() { local t; for t in "$@"; do printf ' %s' "$(sq "$t")"; done; }
 
 POPUP_X='#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}'
 
+# THE RECOMMENDATION. An agent that has wrapped up ends its reply with "SAFE
+# TO SETTLE, RECOMMEND SNOOZE UNTIL <date>" (~/.claude/CLAUDE.md). recommend
+# asks snooze-recommend.py (SNOOZE_REC, else beside this script; its header
+# has where each harness's reply is and which lines count) for the time the
+# agent of D_AGENT recommends: R_EPOCH (in the future) and R_LABEL ("tomorrow
+# 9:00", "Sun Jan 3 9:00"), both "" for none. Only when the menu opens, under
+# a 3 s cap: a slow or broken helper costs the menu its first item, never the
+# menu.
+R_EPOCH="" R_LABEL=""
+recommend() {
+    R_EPOCH="" R_LABEL=""
+    [ -n "$D_AGENT" ] || return 0
+    local f d="${BASH_SOURCE[0]%/*}" out e l kind harn win pane roll rec
+    [ "$d" = "${BASH_SOURCE[0]}" ] && d=.
+    for f in "${SNOOZE_REC:-}" "$d/snooze-recommend.py" "$d/executable_snooze-recommend.py" "$SCRIPTS/snooze-recommend.py"; do
+        [ -n "$f" ] && [ -f "$f" ] && break
+    done
+    [ -f "$f" ] && when_py || return 0
+    IFS="$US" read -r kind harn win pane roll rec <<EOF
+$D_AGENT
+EOF
+    out=$(SNOOZE_WHEN="$W_FILE" /usr/bin/perl -e 'alarm shift; exec @ARGV' 3 \
+          "$W_PY" -I -S "$f" window "$kind" "$harn" "$win" "$pane" "$roll" "$rec" 2>/dev/null </dev/null)
+    IFS="$TAB" read -r e l <<EOF
+$out
+EOF
+    case "$e" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$e" -gt "$(now_epoch)" ] || return 0
+    case "$l" in ''|*[!A-Za-z0-9:\ ]*) l=$(clock_label "$e") ;; esac
+    R_EPOCH="$e" R_LABEL="$l"
+    log "menu: $win recommends $e ($l)"
+}
+
 do_menu() {
     local tty="${1:-}"; [ $# -gt 0 ] && shift
     [ -n "$tty" ] || { echo "snooze: menu needs a client tty" >&2; return 0; }
@@ -626,7 +675,22 @@ do_menu() {
     what_s=$(what "${D_LABELS[@]}")
     title="#[align=centre] snooze ${what_s//#/##} "
 
+    # One agent window whose latest reply recommends a time: that time first,
+    # under its own key, and selected (-C 0), so Enter takes it. It is applied
+    # as the epoch read when the menu opened (the agent's date, read as of its
+    # reply), not re-read when picked as the presets are.
+    local first=() start=()
+    R_EPOCH="" R_LABEL=""
+    if [ ${#targets[@]} -eq 1 ]; then
+        case "${targets[0]}" in w:*) recommend ;; esac
+    fi
+    if [ -n "$R_EPOCH" ]; then
+        first=("Recommended: $R_LABEL" r "$(item apply --ask-space "$R_EPOCH")" "")
+        start=(-C 0)
+    fi
+
     local items=(
+        ${first[@]+"${first[@]}"}
         "1 hour" 1 "$(at_item 1h)"
         "3 hours" 3 "$(at_item 3h)"
         "$evening_label" e "$(at_item "$evening_text")"
@@ -637,7 +701,7 @@ do_menu() {
     )
     [ "$D_SNOOZED" = 1 ] && items+=("" "Unsnooze" u "$(item apply unsnooze)")
     tmux display-menu -c "$tty" -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' -S 'fg=#f9e2af' \
-        -H 'bg=#45475a,fg=#cdd6f4,bold' -T "$title" \
+        -H 'bg=#45475a,fg=#cdd6f4,bold' -T "$title" ${start[@]+"${start[@]}"} \
         -x "$POPUP_X" -y C "${items[@]}"
     return 0
 }

@@ -742,6 +742,126 @@ class Menu(Base):
         self.assertIn("nothing to snooze", self.calls("notify.sh")[0][-1])
 
 
+PRESETS = ["1 hour", "3 hours", "This evening 18:00", "Tomorrow 9:00", "Monday 9:00", "Custom…"]
+
+
+def agent_setup(test, win, session, reply, pane="%12", label="agent seven", kind="claude", prompt_after=False):
+    """An agent window for the fake tmux (WIN_FIELDS_FMT's 11 fields) whose
+    Claude session (a fake CLAUDE_CONFIG_DIR, pid = this test runner) ended
+    its latest turn with `reply`."""
+    (test.fake / f"win{win}").write_text(US.join(
+        [session, "", label, "", "", "done", kind, "", pane, "", ""]) + "\n")
+    cdir = Path(test.tmp, "claude")
+    (cdir / "sessions").mkdir(parents=True, exist_ok=True)
+    (cdir / "projects" / "-p").mkdir(parents=True, exist_ok=True)
+    sid = "sid" + pane.strip("%")
+    (cdir / "sessions" / f"{os.getpid()}.json").write_text(json.dumps(
+        {"pid": os.getpid(), "sessionId": sid, "tmux": f"{session}:{win}.{pane}", "updatedAt": 1}))
+    ts = datetime.fromtimestamp(test.now - 300, ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    entries = [{"type": "user", "message": {"role": "user", "content": "go"}},
+               {"type": "assistant", "timestamp": ts,
+                "message": {"role": "assistant", "id": "m1", "content": [{"type": "text", "text": reply}]}}]
+    if prompt_after:
+        entries.append({"type": "user", "message": {"role": "user", "content": "one more thing"}})
+    (cdir / "projects" / "-p" / f"{sid}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
+    test.env["CLAUDE_CONFIG_DIR"] = str(cdir)
+
+
+REC = "Done.\n\n**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL tomorrow 2pm** — CI reruns then."
+
+
+class MenuRecommendation(Base):
+    """THE RECOMMENDATION: one agent window whose latest reply recommends a
+    snooze gets that time first (key r, selected with -C 0); anything else
+    gets the menu exactly as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_tmux()
+        self.history(entry("A", label="alpha"))
+        self.window("@5", "stash", "", "parked five")
+
+    menu_call = Menu.menu_call
+    items = Menu.items
+
+    def test_recommended_first_and_selected(self):
+        agent_setup(self, "@7", "main", REC)
+        self.run_script("menu", "/dev/ttys999", "@7")
+        argv = self.menu_call()
+        items = self.items(argv)
+        self.assertEqual(list(items), ["Recommended: tomorrow 14:00"] + PRESETS)
+        key, cmd = items["Recommended: tomorrow 14:00"]
+        self.assertEqual(key, "r")
+        self.assertTrue(cmd.startswith("run-shell -b "), cmd)
+        self.assertIn(f" apply -c '/dev/ttys999' --ask-space {local(2026, 11, 17, 14)} 'w:@7' || true", cmd)
+        self.assertEqual(argv[argv.index("-C") + 1], "0")
+        # A separator after it; the presets keep their keys.
+        i = argv.index("Recommended: tomorrow 14:00")
+        self.assertEqual(argv[i + 3], "")
+        self.assertEqual(items["1 hour"][0], "1")
+        self.assertIn(f"menu: @7 recommends {local(2026, 11, 17, 14)}", (self.sdir / "log").read_text())
+
+    def test_parked_agent_too(self):
+        agent_setup(self, "@5", "stash", REC)
+        self.run_script("menu", "/dev/ttys999", "w:@5")
+        self.assertIn("Recommended: tomorrow 14:00", self.items(self.menu_call()))
+
+    def test_menu_as_before_without_one(self):
+        cases = {
+            "plain": dict(reply="Done.\n\n**SAFE TO SETTLE**"),
+            "park": dict(reply="**SAFE TO SETTLE, RECOMMEND PARK**: context"),
+            "unreadable": dict(reply="**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL the grades post**"),
+            "past": dict(reply="**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL today 9am**"),
+            "newer prompt": dict(reply=REC, prompt_after=True),
+            "other pane": dict(reply=REC, pane="%99"),
+        }
+        for name, kw in cases.items():
+            with self.subTest(case=name):
+                p = self.fake / "calls.log"
+                p.exists() and p.unlink()
+                agent_setup(self, "@7", "main", **kw)
+                if name == "other pane":      # the window's pane is %12, the session's %99
+                    (self.fake / "win@7").write_text(US.join(
+                        ["main", "", "agent seven", "", "", "done", "claude", "", "%12", "", ""]) + "\n")
+                self.run_script("menu", "/dev/ttys999", "@7")
+                argv = self.menu_call()
+                self.assertEqual(list(self.items(argv)), PRESETS)
+                self.assertNotIn("-C", argv)
+
+    def test_only_for_one_agent_window(self):
+        agent_setup(self, "@7", "main", REC)
+        self.run_script("menu", "/dev/ttys999", "p:A", "w:@7")
+        self.assertEqual(list(self.items(self.menu_call())), PRESETS)
+        # Not an agent (no @agent_state): the reader is never asked.
+        (self.fake / "calls.log").unlink()
+        mark = Path(self.tmp, "asked")
+        self.env["SNOOZE_REC"] = str(self.script("rec.py", f"open({str(mark)!r}, 'w')\n"))
+        self.window("@7", "main", "", "seven")
+        self.run_script("menu", "/dev/ttys999", "w:@7")
+        self.assertEqual(list(self.items(self.menu_call())), PRESETS)
+        self.assertFalse(mark.exists())
+
+    def test_a_slow_or_broken_reader_costs_only_the_item(self):
+        agent_setup(self, "@7", "main", REC)
+        for body in ("import time; time.sleep(20)", "raise SystemError",
+                     "print('1797000000\\tx#{pid}')", "print('soon\\tx')", "print('100\\tlong ago')"):
+            with self.subTest(body=body):
+                p = self.fake / "calls.log"
+                p.exists() and p.unlink()
+                self.env["SNOOZE_REC"] = str(self.script("rec.py", body + "\n"))
+                t0 = time.time()
+                self.run_script("menu", "/dev/ttys999", "@7")
+                self.assertLess(time.time() - t0, 10)
+                items = self.items(self.menu_call())
+                if "1797000000" in body:
+                    # A label it would not print is made here instead.
+                    self.assertEqual(list(items)[1:], PRESETS)
+                    self.assertTrue(list(items)[0].startswith("Recommended: "), list(items))
+                    self.assertNotIn("#", list(items)[0])
+                else:
+                    self.assertEqual(list(items), PRESETS)
+
+
 @unittest.skipUnless(TMUX, "tmux not installed")
 class MenuCommandsOnAServer(Base):
     """The menu's item commands, run by a real (private) tmux: they parse, and
@@ -827,6 +947,22 @@ class MenuCommandsOnAServer(Base):
         self.assertEqual(self.wait_calls("closed-tabs.sh")[0],
                          ["ask-space", "--snoozed", "/dev/ttys999", "=main:"])
         self.assertIn(["snooze", str(self.now + 3600), w], self.calls("stash.sh"))
+
+    def test_recommended_item_parses_and_snoozes_to_its_time(self):
+        w = self.t("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "main:", "sleep 600")
+        agent_setup(self, w, "main", REC)
+        env = dict(self.env, PATH=f"{Path(self.tmp, 'recbin')}:{self.env['PATH']}")
+        subprocess.run([BASH, str(SCRIPT), "menu", "/dev/ttys999", w], env=env, check=True,
+                       capture_output=True, timeout=30)
+        menu = [c for c in self.calls("tmux") if c and c[0] == "display-menu"][0]
+        items = Menu.items(None, menu)
+        rec = items["Recommended: tomorrow 14:00"][1]
+        f = Path(self.tmp, "item.conf")
+        f.write_text(rec + "\n")
+        self.t("source-file", "-n", str(f))
+        self.t("if-shell", "true", rec)
+        self.wait_calls("closed-tabs.sh")       # the ask-space, last of all
+        self.assertIn(["snooze", str(local(2026, 11, 17, 14)), w], self.calls("stash.sh"))
 
     def test_every_item_parses_as_tmux_commands(self):
         # A bad flag (command-prompt -c) is a parse error tmux only reports

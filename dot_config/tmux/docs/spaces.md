@@ -134,7 +134,9 @@ the toast "space has tabs again · not closed".
 - **Snoozing the last tab asks too.** "snoozing the last agent/tab in a space
   should also ask to close that space and it'll be rbought back on szooze
   reopen" (Mack, 2026-11-23). snooze.sh's menu (prefix Z, the agent-ui menu's
-  z), presets and Custom…, runs `apply-text` / `custom` with `--ask-space`
+  z), presets and Custom…, runs `apply-text` / `custom` with `--ask-space`,
+  and so does its first item when an agent recommended a time ("Recommended:
+  …", `apply --ask-space <epoch>`; snooze.sh's THE RECOMMENDATION)
   (the ⌘Z picker's ⌃z opens the same menu, but its rows are stashed or closed
   already, so there is never anything to ask): once the park has worked and the toast is out, it runs
   `closed-tabs.sh ask-space --snoozed <client> =SESSION:` once per session a

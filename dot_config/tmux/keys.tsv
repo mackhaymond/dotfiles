@@ -36,7 +36,7 @@ Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; re
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
 Jump	⌥W ⇥	Overview: every agent, what it's doing, ETR and %	jump	Tab	←→↑↓ ⇥ move · a-z selects · ⏎ jumps · esc or ⌥W ⇥ closes
 Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused · inbox view: lands where you came from, else the next row
-Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · inbox view: lands as a close does
+Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · an agent that ended "RECOMMEND SNOOZE UNTIL <date>": that time first (r, ⏎) · inbox view: lands as a close does
 Jump	⌘ + ⌘	Appshot: front window into an agent tab			last-used tab (60 s) else new desk tab; any app (Karabiner)
 Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
@@ -77,7 +77,7 @@ Agents	⌃S O	Review old agents (idle 8h+), one by one	prefix	O	c close · p par
 
 Park	⌃S H	Park this tab (agent kept, jobs frozen)	prefix	H	refused if it can't be paused · inbox view: lands where you came from, else the next row
 Park	⌃S h	Unpark (⌘Z picker, on its Stashed tab)	prefix	h
-Park	⌃S Z	Snooze this tab: parked, back on its own	prefix	Z	1h · 3h · evening · tomorrow · Monday · custom ("next monday") · inbox view: lands as a close does, never asks to close the space
+Park	⌃S Z	Snooze this tab: parked, back on its own	prefix	Z	1h · 3h · evening · tomorrow · Monday · custom ("next monday") · an agent that ended "RECOMMEND SNOOZE UNTIL <date>": that time first (r, ⏎) · inbox view: lands as a close does, never asks to close the space
 Park	⌃S v	Select a range of tabs (again cancels)	prefix	v
 Park	h / l	Range: move its far end left / right	stash	h l j k	k / j too
 Park	H / ⏎	Range: park the selection	stash	H Enter
