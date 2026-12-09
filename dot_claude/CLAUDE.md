@@ -238,9 +238,14 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   your reply with ONE of these lines, in bold caps, and nothing like it
   otherwise (no line = not safe; never write a "not safe" line):
   - **SAFE TO SETTLE**: all of it is committed, pushed where that applies,
-    deployed or running where that applies, and no follow-ups are open (or
-    each one is listed above and Mack has acknowledged it). Closing this
-    tab loses nothing.
+    INSTALLED and seen working where that applies (chezmoi applied, the
+    binary rebuilt, the app relaunched, the service restarted: the thing
+    Mack uses now runs your change), and no follow-ups are open (or each
+    one is listed above and Mack has acknowledged it). Closing this tab
+    loses nothing. An install step left for Mack, or for "later", means
+    it is NOT safe: do the install yourself, or write no line and say
+    what is waiting. This holds even if your brief said not to install:
+    then you are done with your part, not safe to settle.
   - **SAFE TO SETTLE, RECOMMEND PARK**: the same, but this tab's context is
     worth keeping (likely picked up again, or costly to rebuild). Say why
     in a few words.
