@@ -1084,7 +1084,6 @@ san() {
   s="${s##-}"
   REPLY="${s:-space}"
 }
-sanitize() { san "$1"; printf '%s' "$REPLY"; }
 
 # A folder as the reuse matches compare it: no trailing /, but / stays /.
 norm_dir() {

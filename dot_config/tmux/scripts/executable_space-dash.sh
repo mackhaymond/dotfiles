@@ -94,7 +94,6 @@ seg() {
   ((${#s} > room)) && s="${s:0:room-1}…"
   LINE+="$1$s$RST" LW=$((LW + ${#s}))
 }
-pad() { local n=$(($1 - LW)); ((n > 0)) && seg "" "$(printf '%*s' "$n" '')"; return 0; }
 FRAME=()
 emit() { FRAME+=("$LINE"); LINE="" LW=0; }
 
