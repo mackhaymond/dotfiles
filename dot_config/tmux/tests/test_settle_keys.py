@@ -4,7 +4,8 @@ settle: an agent agent-status calls safe_to_close, with no busy subagent
 then the client goes to the next returned agent), ⌥W . jumps
 to the next returned agent (settle.sh next: agent-jump.sh list's `done` rows,
 oldest first, through agent-jump.sh jump), and ⌥V flips the sidebar view
-(scripts/sidebar-view.sh: @sidebar_view inbox <-> spaces, unset = spaces);
+(scripts/sidebar-view.sh: @sidebar_view inbox <-> spaces, inbox at config
+load, read trimmed and in any case);
 the old scope cycle moved to ⌥⇧V (M-V).
 
 Live, on test_spaces' harness: a PRIVATE `-L` server started with
@@ -373,12 +374,13 @@ class Keys(ts.Server):
         return self.t("show", "-gqv", "@sidebar_view")
 
     def test_option_v_flips_the_view_and_option_shift_v_keeps_the_scope_cycle(self):
-        self.assertEqual(self.view(), "")
+        # spaces.conf starts a server in the inbox view (unset at load → inbox).
+        self.assertEqual(self.view(), "inbox")
         env = dict(self.env, **self.job_env, TMUX=f"{self.path},0,0")
         get = lambda: subprocess.run(["bash", str(VIEW), "get"], env=env, capture_output=True,
                                      text=True, timeout=20).stdout
-        self.assertEqual(get(), "spaces\n")
-        for want in ("inbox", "spaces", "inbox"):
+        self.assertEqual(get(), "inbox\n")
+        for want in ("spaces", "inbox"):
             self.key("M-v")
             self.wait(self.view, want, timeout=10)
             self.wait(lambda: self.toasts()[-1:], [f"sidebar: {want}"], timeout=10)
@@ -394,6 +396,28 @@ class Keys(ts.Server):
             self.key("M-V")
             self.wait(lambda: self.t("show", "-gqv", "@strip_scope"), want)
         self.assertEqual(self.view(), "spaces")
+
+    def test_view_reads_the_option_trimmed_in_any_case(self):
+        # The sidebar (agent-ui View::of) and inbox-view-lib.sh read " Inbox"
+        # as the inbox view; get and toggle must too, or the first ⌥V press
+        # "flips" to the inbox it already shows.
+        env = dict(self.env, **self.job_env, TMUX=f"{self.path},0,0")
+        run = lambda *a: subprocess.run(["bash", str(VIEW), *a], env=env, capture_output=True,
+                                        text=True, timeout=20)
+        self.t("set", "-g", "@sidebar_view", " Inbox")
+        self.assertEqual(run("get").stdout, "inbox\n")
+        self.assertEqual(run("toggle").returncode, 0)
+        self.assertEqual(self.view(), "spaces")
+        self.assertEqual(run("get").stdout, "spaces\n")
+        self.t("set", "-g", "@sidebar_view", "Spaces ")
+        self.assertEqual(run("get").stdout, "spaces\n")
+        self.assertEqual(run("toggle").returncode, 0)
+        self.assertEqual(self.view(), "inbox")
+        # Unset after all (the config sets it at load): reads as spaces.
+        self.t("set", "-gu", "@sidebar_view")
+        self.assertEqual(run("get").stdout, "spaces\n")
+        self.assertEqual(run("toggle").returncode, 0)
+        self.assertEqual(self.view(), "inbox")
 
 
 if __name__ == "__main__":

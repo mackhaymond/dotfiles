@@ -4,7 +4,10 @@
 #   inbox   by state: pins, NEEDS YOU, WORKING, OPEN, shells
 #   spaces  by space, as before the inbox (current space first, shells under
 #           their space); the old scope (@strip_scope, ⌥⇧V) still filters it
-# One GLOBAL tmux option, @sidebar_view; unset reads as `spaces`.
+# One GLOBAL tmux option, @sidebar_view, read trimmed and in any case (the
+# sidebar's rule, inbox-view-lib.sh). spaces.conf sets it to `inbox` at config
+# load when it is unset, so a server starts in the inbox view; were it unset
+# anyway, it reads as `spaces`.
 #
 #   sidebar-view.sh toggle [--client CLIENT]   inbox <-> spaces (unset → inbox)
 #   sidebar-view.sh inbox|spaces [--client CLIENT]
@@ -37,12 +40,26 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# The view rule is inbox-view-lib.sh's (the sidebar's own View::of): the
+# option trimmed, in any case. `toggle` tests it as the same format the ⌥L/⌥H
+# bindings in spaces.conf use.
+INBOX_LIB="${BASH_SOURCE[0]%/*}/inbox-view-lib.sh"
+[ -r "$INBOX_LIB" ] || INBOX_LIB="$HOME/.config/tmux/scripts/inbox-view-lib.sh"
+# shellcheck source=inbox-view-lib.sh
+. "$INBOX_LIB" 2>/dev/null || inbox_view_is() {   # the lib's rule, if it is missing
+    local v="${1:-}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    case "$v" in [Ii][Nn][Bb][Oo][Xx]) return 0 ;; esac
+    return 1
+}
+
 case "$mode" in
     get)
         v=$(t show -gqv @sidebar_view 2>/dev/null)
-        [ "$v" = inbox ] && echo inbox || echo spaces
+        inbox_view_is "$v" && echo inbox || echo spaces
         exit 0 ;;
-    toggle) flip=(if -F "#{==:#{@sidebar_view},inbox}" "set -g @sidebar_view spaces" "set -g @sidebar_view inbox") ;;
+    toggle) flip=(if -F "#{m/ri:^ *inbox *$,#{@sidebar_view}}" "set -g @sidebar_view spaces" "set -g @sidebar_view inbox") ;;
     inbox|spaces) flip=(set -g @sidebar_view "$mode") ;;
     *) usage ;;
 esac
