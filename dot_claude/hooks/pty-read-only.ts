@@ -29,6 +29,12 @@
 // classifier even when they're read-only, because reading a secret is the
 // risk there, not writing.
 //
+// One deliberate exception to "read-only": a short list of reMarkable
+// commands Mack approved for auto mode on 2026-12-09 (see REMARKABLE_AUTO).
+// They write only their own outputs or put a PDF on his tablet. They are
+// auto-mode-only: plan mode and isReadOnlyCommand (which chezmoi-guard also
+// uses to skip write attribution) never accept them.
+//
 // The read_pty / list_ptys / spawn_pty / send_keys / kill_pty tools need no
 // hook: they carry honest readOnlyHint annotations in the server itself.
 
@@ -65,6 +71,171 @@ const READ_ONLY_HEADS = new Set([
   "node", "bun", "python3", "git", "gh", "docker", "tmux", "npm", "cargo",
   "go", "rustc", "swift", "brew", "kubectl", "terraform", "claude",
 ]);
+
+// ── reMarkable tools ──────────────────────────────────────────────────────
+// Mack's own CLIs for his tablet (rmk, rmshare, rmprint) plus rmapi. Mack
+// approved these on 2026-12-09 so agents can grab his screen, read and render
+// his documents, and put PDFs on the tablet without a prompt. The word right
+// after the head must be the subcommand (none of these take a global flag
+// that could swallow it). Anything else, including rmk rm/mv/mkdir,
+// rmapi rm/mv/put/mkdir/get, rmprint pair/unpair/install/uninstall/cancel/
+// retry/serve and rmshare login/start/stop, goes to the classifier.
+//
+// READ: list or inspect only. These count as read-only everywhere (plan
+// mode, auto mode, chezmoi-guard). `-h`/`--help` only as the sole argument.
+const REMARKABLE_READ: Record<string, Set<string>> = {
+  rmk: new Set(["ls", "stat", "status", "wait", "-h", "--help"]),
+  rmshare: new Set(["status", "-h", "--help"]),
+  rmprint: new Set(["status", "wait"]),
+  rmapi: new Set(["ls", "stat"]),
+};
+// AUTO: write their own outputs or put a PDF on the tablet. Auto mode only;
+// never read-only. Each has an argument checker below, because the args are
+// where the risk is (2026-12-09 review):
+//   • put / lp send FILE CONTENTS to the cloud. CUPS turns any text file into
+//     a PDF, so `lp -d reMarkable ~/.ss''h/id_rsa` was credential exfiltration.
+//     Operands must be literal .pdf paths (pdfOperandOk), at least one, never
+//     stdin, and lp may not sit after a `|`.
+//   • grab takes --out PATH (any file); only the default output is allowed.
+//   • render clears manifest.json/p*.png in OUTDIR, get writes into OUTDIR
+//     (default: cwd); OUTDIR must be absent or under a temp dir.
+type ArgCheck = (args: string[]) => boolean;
+const REMARKABLE_AUTO: Record<string, Record<string, ArgCheck>> = {
+  rmk: {
+    put: (a) => putArgsOk(a),
+    get: (a) => docOutdirArgsOk(a, { json: "bare" }),
+    render: (a) => docOutdirArgsOk(a, { json: "bare", all: "bare", pages: "value", dpi: "value" }),
+    grab: (a) => grabArgsOk(a, { json: "bare", out: "deny", wait: "value", "no-notify": "bare" }),
+    doctor: (a) => a.every((x) => x === "--json"),
+  },
+  rmshare: {
+    grab: (a) => grabArgsOk(a, { out: "deny", wait: "value", "no-notify": "bare" }),
+  },
+};
+
+// A head counts only as a bare name or at its known install path: `./rmk` or
+// `/tmp/x/lp` could be any program.
+const HOME = process.env.HOME ?? "/Users/mackhaymond";
+const REMARKABLE_PATHS: Record<string, string[]> = {
+  rmk: ["~/.local/bin/rmk", `${HOME}/.local/bin/rmk`],
+  rmshare: ["~/.local/bin/rmshare", `${HOME}/.local/bin/rmshare`],
+  rmprint: ["~/.local/bin/rmprint", `${HOME}/.local/bin/rmprint`],
+  rmapi: ["~/bin/rmapi", `${HOME}/bin/rmapi`],
+  lp: ["/usr/bin/lp"],
+};
+
+// A file operand, after the tokenizer has removed quoting: literal text only.
+// Plain quoting ("My Exam.pdf") is fine; anything the shell could still expand
+// (globs, braces, $, a substitution, ~ past the start, history `!`, a leading
+// `=`) is not, and neither is `..` or a secret-looking path.
+const EXPANDABLE = /[*?[\]{}$`<>|&;!^#\\]|SUBST/;
+function literalPathOk(p: string): boolean {
+  if (!p || p === "-" || p.startsWith("-") || p.startsWith("=")) return false;
+  if (EXPANDABLE.test(p) || p.indexOf("~", 1) >= 0) return false;
+  if (p.startsWith("~") && !p.startsWith("~/")) return false; // ~user
+  if (p.split("/").includes("..")) return false;
+  return !SENSITIVE.test(p);
+}
+const pdfOperandOk = (p: string) => literalPathOk(p) && /\.pdf$/i.test(p);
+
+// OUTDIR under /tmp, /private/tmp or this process's $TMPDIR (by its literal
+// value: a `$TMPDIR` in the command is the shell's, which an agent can change).
+const TEMP_ROOTS = ["/tmp/", "/private/tmp/", ...(process.env.TMPDIR ? [process.env.TMPDIR.replace(/\/?$/, "/")] : [])];
+const tempDirOk = (p: string) => literalPathOk(p) && TEMP_ROOTS.some((r) => p.startsWith(r) && p.length > r.length);
+
+// argparse long options: `--name`, `--name=v`, or any unambiguous prefix.
+// Returns the full name, or null (unknown or ambiguous).
+function argparseLong(a: string, names: string[]): string | null {
+  if (!a.startsWith("--") || a === "--") return null;
+  const n = a.slice(2).split("=")[0];
+  if (names.includes(n)) return n;
+  const hits = names.filter((x) => x.startsWith(n));
+  return n && hits.length === 1 ? hits[0] : null;
+}
+type OptKind = "bare" | "value" | "deny";
+// Walk argparse-style args: returns the positionals, or null when any option
+// is unknown, denied, or missing its value. `-h` is fine anywhere (it exits).
+function argparsePositionals(args: string[], opts: Record<string, OptKind>): string[] | null {
+  const names = Object.keys(opts);
+  const pos: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "-h" || a === "--help") continue;
+    if (!a.startsWith("-")) { pos.push(a); continue; }
+    const name = argparseLong(a, names);
+    if (!name || opts[name] === "deny") return null;
+    if (opts[name] === "bare") { if (a.includes("=")) return null; continue; }
+    if (!a.includes("=") && args[++k] === undefined) return null;
+  }
+  return pos;
+}
+
+function grabArgsOk(args: string[], opts: Record<string, OptKind>): boolean {
+  const pos = argparsePositionals(args, opts);
+  return !!pos && pos.length === 0;
+}
+
+// rmk get|render DOC [OUTDIR]: DOC literal (a glob could expand into an extra
+// OUTDIR), OUTDIR absent or a temp dir.
+function docOutdirArgsOk(args: string[], opts: Record<string, OptKind>): boolean {
+  const pos = argparsePositionals(args, opts);
+  if (!pos || pos.length < 1 || pos.length > 2) return false;
+  if (!literalPathOk(pos[0])) return false;
+  return pos.length === 1 || tempDirOk(pos[1]);
+}
+
+// rmk put FILE…: at least one, every one a literal .pdf.
+function putArgsOk(args: string[]): boolean {
+  const pos = argparsePositionals(args, { json: "bare", title: "value", folder: "value", "no-wait": "bare", timeout: "value" });
+  return !!pos && pos.length > 0 && pos.every(pdfOperandOk);
+}
+
+// `lp` printing to the reMarkable CUPS queue (rmprint's printer) and nowhere
+// else: exactly one `-d reMarkable`, only flags that shape the job, and at
+// least one file operand, every one a literal .pdf (no stdin). -h (another
+// server), -i (modify an existing job), -U, -H, -E, -m and anything unknown
+// are rejected.
+const LP_VALUE_FLAGS = new Set(["-d", "-t", "-n", "-o", "-q", "-P"]);
+const LP_BARE_FLAGS = new Set(["-s", "-c"]);
+function lpToRemarkable(args: string[]): boolean {
+  let dests = 0;
+  const files: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "--") { files.push(...args.slice(k + 1)); break; }
+    if (a === "-" || !a.startsWith("-")) { files.push(a); continue; }
+    const flag = a.slice(0, 2);
+    if (LP_BARE_FLAGS.has(a)) continue;
+    if (!LP_VALUE_FLAGS.has(flag)) return false;
+    const v = a.length > 2 ? a.slice(2) : args[++k];
+    if (v === undefined) return false;
+    if (flag === "-d") {
+      if (v !== "reMarkable") return false;
+      dests++;
+    }
+  }
+  return dests === 1 && files.length > 0 && files.every(pdfOperandOk);
+}
+
+type Level = "read" | "auto";
+
+// null: not a reMarkable head, decide as usual. `piped`: this segment reads
+// the previous one's output (it follows a `|`).
+function remarkableAllowed(argv0: string, head: string, args: string[], level: Level, piped: boolean): boolean | null {
+  const paths = REMARKABLE_PATHS[head];
+  if (!paths) return null;
+  if (argv0 !== head && !paths.includes(argv0)) return false;
+  if (head === "lp") return level === "auto" && !piped && lpToRemarkable(args);
+  const read = REMARKABLE_READ[head];
+  const sub = args[0];
+  if (sub === undefined) return false; // bare rmapi is an interactive shell
+  if (sub === "-h" || sub === "--help") return args.length === 1 && read.has(sub);
+  if (read.has(sub)) return true;
+  const check = REMARKABLE_AUTO[head]?.[sub];
+  if (level !== "auto" || !check) return false;
+  if (piped && sub === "put") return false;
+  return check(args.slice(1));
+}
 
 // Heads that send their arguments off the machine. A literal hostname is
 // fine; anything expanded into it ($VAR, $(…)) could carry data out.
@@ -166,10 +337,18 @@ function tokenize(segment: string): string[] | null {
 // Split on shell separators that are OUTSIDE quotes. Anything hidden inside
 // quotes stays in its segment, where it either parses as a normal argument or
 // trips the head check — both safe outcomes.
-function splitSegments(command: string): string[] | null {
-  const segs: string[] = [];
+// `piped` marks a segment that reads the previous one's output (after `|` or
+// zsh's `|&`, not `||`).
+function splitSegments(command: string): { text: string; piped: boolean }[] | null {
+  const segs: { text: string; piped: boolean }[] = [];
   let cur = "";
   let quote: string | null = null;
+  let pipeNext = false;
+  const push = (text: string, nextPiped: boolean) => {
+    if (text.trim()) segs.push({ text, piped: pipeNext });
+    // an empty segment (the `&` of `|&`) keeps a pending pipe
+    pipeNext = text.trim() ? nextPiped : pipeNext || nextPiped;
+  };
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     if (quote) {
@@ -183,16 +362,17 @@ function splitSegments(command: string): string[] | null {
     // `2>&1`, `<&0`, `&>/dev/null` are redirections, not separators
     if (c === "&" && (command[i - 1] === ">" || command[i - 1] === "<" || command[i + 1] === ">")) { cur += c; continue; }
     if (c === ";" || c === "\n" || c === "&" || c === "|") {
-      if ((c === "&" || c === "|") && command[i + 1] === c) i++; // && ||
-      segs.push(cur);
+      const doubled = (c === "&" || c === "|") && command[i + 1] === c;
+      if (doubled) i++; // && ||
+      push(cur, c === "|" && !doubled);
       cur = "";
       continue;
     }
     cur += c;
   }
   if (quote) return null;
-  segs.push(cur);
-  return segs.filter((s) => s.trim());
+  push(cur, false);
+  return segs;
 }
 
 // Unquoted constructs whose quoting or extent this parser doesn't model.
@@ -542,7 +722,7 @@ function sedScriptIsSafe(script: string): boolean {
   return true;
 }
 
-function segmentIsReadOnly(segment: string): boolean {
+function segmentIsReadOnly(segment: string, level: Level = "read", piped = false): boolean {
   if (hasWritingRedirect(segment)) return false;
   const tokens = tokenize(segment);
   if (!tokens || !tokens.length) return false;
@@ -559,6 +739,8 @@ function segmentIsReadOnly(segment: string): boolean {
   const head = argv[0].replace(/^.*\//, ""); // /bin/ls → ls
   const args = argv.slice(1);
   if (head === "sudo" || head === "doas" || head === "env" && args.length) return false;
+  const rm = remarkableAllowed(argv[0], head, args, level, piped);
+  if (rm !== null) return rm;
   if (!READ_ONLY_HEADS.has(head)) return false;
 
   // Heads whose flags write files or run programs.
@@ -701,24 +883,35 @@ function segmentIsReadOnly(segment: string): boolean {
   return true;
 }
 
-function classify(ex: ReturnType<typeof extractSubstitutions>): boolean {
+function classify(ex: ReturnType<typeof extractSubstitutions>, level: Level): boolean {
   if (!ex) return false;
   // each substitution body is a full command line of its own (fresh quoting,
   // possibly more substitutions inside)
-  if (!ex.inner.every(isReadOnlyCommand)) return false;
+  if (!ex.inner.every((c) => classifyCommand(c, level))) return false;
   const segs = splitSegments(ex.stripped);
   if (!segs || !segs.length) return false;
-  return segs.every(segmentIsReadOnly);
+  return segs.every((s) => segmentIsReadOnly(s.text, level, s.piped));
 }
 
-export function isReadOnlyCommand(command: string): boolean {
+function classifyCommand(command: string, level: Level): boolean {
   if (!command.trim()) return false;
   const ex = extractSubstitutions(command);
   // A trailing comment is a comment only if the shell has
   // interactive_comments on; otherwise its words are more arguments
   // (`tmux ls # \; kill-server`). Both readings must be read-only.
-  if (ex?.comment && !classify(extractSubstitutions(command, true))) return false;
-  return classify(ex);
+  if (ex?.comment && !classify(extractSubstitutions(command, true), level)) return false;
+  return classify(ex, level);
+}
+
+export function isReadOnlyCommand(command: string): boolean {
+  return classifyCommand(command, "read");
+}
+
+// Read-only, or built only from read-only parts and the reMarkable commands
+// Mack approved for auto mode (REMARKABLE_AUTO, lp -d reMarkable). Same
+// parser, same chaining and substitution rules: every segment must pass.
+export function isAutoAllowedCommand(command: string): boolean {
+  return classifyCommand(command, "auto");
 }
 
 // ── auto mode: reads that still deserve the classifier ────────────────────
@@ -735,6 +928,8 @@ const SENSITIVE = new RegExp(
     "tmux-pty-mcp/", "keychain", "cookies", "login data",
     String.raw`library/(messages|mail)\b`, String.raw`chat\.db`,
     "credential", String.raw`secrets?([^a-z]|$)`, "passw",
+    // token-bearing configs and shell history (pasted secrets live there)
+    String.raw`rmapi\.conf`, String.raw`rclone\.conf`, String.raw`_history\b`,
     String.raw`(^|[^a-z])(api[_-]?)?tokens?([^a-z]|$)`,
     // environment dumps and secret-named variables
     String.raw`(^|[\s;|&(])(env|printenv)(\s|$|;|\|)`, String.raw`\$ENV\b`, String.raw`(^|[^.\w])env\.`,
@@ -745,6 +940,9 @@ const SENSITIVE = new RegExp(
 
 export function isSensitive(command: string): boolean {
   if (SENSITIVE.test(command)) return true;
+  // and with quoting and escapes removed, which the shell does before the
+  // path is opened: `~/.ss''h/id_rsa`, `~/.s\sh/id_rsa`, `.e""nv`
+  if (SENSITIVE.test(command.replace(/['"\\]/g, ""))) return true;
   // DNS lookups carry their argument off the machine: literal names only
   const heads = command.split(/[;&|\n(`]/).map((s) => s.trim().split(/\s+/)[0]?.replace(/^.*\//, ""));
   if (heads.some((h) => h && NETWORK_HEADS.has(h)) && /[$`]/.test(command)) return true;
@@ -755,7 +953,8 @@ export function decide(input: HookInput): "allow" | null {
   const mode = input.permission_mode;
   if (mode !== "plan" && mode !== "auto") return null;
   const command = input.tool_input?.command;
-  if (typeof command !== "string" || !isReadOnlyCommand(command)) return null;
+  if (typeof command !== "string") return null;
+  if (!(mode === "plan" ? isReadOnlyCommand(command) : isAutoAllowedCommand(command))) return null;
   if (mode === "auto" && isSensitive(command)) return null;
   return "allow";
 }
@@ -776,7 +975,9 @@ if (import.meta.main) {
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
         permissionDecision: "allow",
-        permissionDecisionReason: `Read-only command is allowed in ${input.permission_mode} mode (same rule Claude Code applies to Bash)`,
+        permissionDecisionReason: isReadOnlyCommand(input.tool_input!.command!)
+          ? `Read-only command is allowed in ${input.permission_mode} mode (same rule Claude Code applies to Bash)`
+          : "reMarkable command Mack approved for auto mode (2026-12-09: rmshare grab, rmk get/render/grab/put/doctor, lp -d reMarkable)",
       },
     }),
   );
