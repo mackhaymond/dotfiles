@@ -45,6 +45,8 @@ Options (before TEXT):
   --onto-draft     (with --to) on an appshot tab route opened with --new
                    --draft: a newline, the text, then Enter (one prompt with
                    whatever is in the box); otherwise exactly a plain --to send
+  --show           (with --new --draft) switch Mack's terminal to the new tab
+                   as soon as it exists, before its box is ready
   --then TEXT      (with --draft) a second paste right after the draft, after
                    a space, also unsent: an appshot's "(window text: FILE)",
                    so the picture path arrives alone and Claude attaches it
@@ -57,7 +59,7 @@ Options (before TEXT):
 DRAFTS (Mack only; an agent or an unknown caller is refused, exit 4, kept):
   route --new --draft -f -      a new desk tab with NO launch prompt; once its
                                 agent shows its prompt box (polled through
-                                /route/typed dry runs, every 0.5 s, up to
+                                /route/typed dry runs, every 0.15 s, up to
                                 $ROUTE_DRAFT_WAIT_S, default 45 s) the text
                                 is pasted there unsent: outcome "drafted",
                                 exit 0, "pane" in --json. Not ready in time:
@@ -177,7 +179,7 @@ KEEP_DAYS = 14        # req/ and drafts/
 DRAFT_RECORD_S = 1800  # --onto-draft: route's own draft, under 30 minutes old
 # --new --draft: how long the new tab's prompt box may take to be ready.
 DRAFT_WAIT_S = float(os.environ.get("ROUTE_DRAFT_WAIT_S") or 45)
-DRAFT_POLL_S = float(os.environ.get("ROUTE_DRAFT_POLL_S") or 0.5)
+DRAFT_POLL_S = float(os.environ.get("ROUTE_DRAFT_POLL_S") or 0.15)
 # A new tab's dry-run refusals that end the wait at once (the rest: not ready yet).
 DRAFT_WAIT_HARD = {"caller_not_user", "caller_unknown", "self", "bad_request"}
 LOCK_STALE_S = float(os.environ.get("ROUTE_LOCK_STALE_S") or 10)
@@ -234,6 +236,7 @@ class Fail(Exception):
 # --no-keep: the caller holds the ask itself. A non-delivery keeps no draft,
 # leaves no req/ text and posts no receipt (warn / error); set by main().
 NO_KEEP = False
+SHOW = False  # --show: with --new --draft, switch the terminal to the new tab at once
 THEN = None   # --then: a second paste right after a draft (the appshot's window text)
 
 
@@ -1603,6 +1606,17 @@ class Route:
                          "letter": letter or None})
         if info and self.mode == "draft":
             self.res.update(dict(tab_fields(info), space=self.res.get("space") or info["session_name"]))
+            if SHOW and info.get("pane_id"):
+                # --show: Mack's terminal turns to the new tab now, while its
+                # box is still coming up (an appshot must not feel slow).
+                c = self.client
+                if not c:
+                    rows = [l.split(US) for l in (TM.out("list-clients", "-F", US.join(
+                        ["#{client_activity}", "#{client_name}", "#{client_control_mode}"])) or "").splitlines()]
+                    rows = [r for r in rows if len(r) == 3 and r[2] != "1" and r[1]]
+                    c = max(rows, key=lambda r: int(r[0] or 0))[1] if rows else ""
+                if c:
+                    TM.run("switch-client", "-c", c, "-t", info["pane_id"])
         where = "on the desk" if kind == "desk" else "in %s" % place["space"]
         if kind == "revive":
             where += " (reopened)"
@@ -2144,13 +2158,15 @@ def main(argv=None):
     p.add_argument("--onto-draft", action="store_true")
     p.add_argument("--no-keep", action="store_true")
     p.add_argument("--then")
+    p.add_argument("--show", action="store_true")
     p.add_argument("--expect-pane-pid", type=int)
     p.add_argument("rest", nargs=argparse.REMAINDER)
     a = p.parse_args(argv)
     if a.rest and a.rest[0] == "--":
         a.rest = a.rest[1:]
-    global NO_KEEP, THEN
+    global NO_KEEP, THEN, SHOW
     NO_KEEP = bool(a.no_keep)
+    SHOW = bool(a.show and a.new and a.draft)
     if a.then is not None:
         if not a.draft or not a.then.strip() or len(a.then) > 2000 or re.search(r"[\x00-\x1f\x7f]", a.then):
             p.error("--then: one line of text, with --draft")
