@@ -234,7 +234,13 @@ end
 -- whatever width the strip last drew at). With none, all is as before.
 local PDFPANE_STATE = wezterm.home_dir .. "/.local/state/pdfpane-wez"
 local PDFPANE_PARKED = "pdfpane-parked"   -- pdfpane-wez's workspace for viewers not shown
-local STRIP_COMPACT_COLS = 14             -- the strip's compact width (WIDTH MODES, below)
+-- The strip's compact width (WIDTH MODES, below). The same number is tmux's
+-- @sidebar_cols_compact (tmux.conf.tmpl, beside the hop hooks): pdfpane-wez
+-- reads that one, and narrows it toward 14 beside a viewer where the client
+-- would keep under 80 columns (its compact_cols). Change the two together.
+-- (24: a card's title on one line where 14 wrapped it, and a working card's
+-- ETR and % on its title row.)
+local STRIP_COMPACT_COLS = 24
 
 -- → { tmux = socket, bin = script, full = the strip's full width it keeps }
 -- of a pdfpane-wez that owns the widths, or nil

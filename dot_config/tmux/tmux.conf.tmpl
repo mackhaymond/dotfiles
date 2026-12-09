@@ -1289,7 +1289,7 @@ set-hook -g 'window-unlinked[3]' { if -F '#{@agent_kids_any}' { run-shell -b "ba
 # pane's park / unpark both landing as client resizes. Not while the
 # window is zoomed or its viewer hidden (@pdfpane_hidden, ⌥U below):
 # pdfpane-wez keeps the pane parked then.
-set -g @sidebar_cols_compact 14
+set -g @sidebar_cols_compact 24
 set -g @sidebar_cols_rail 4
 # A window's mode and that mode's strip columns (#{E:} them in the window's
 # context). The truth test is agent-ui's WIDE_FORMAT (src/tmux.rs).
