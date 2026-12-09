@@ -27,7 +27,7 @@ use crate::tmux::Snapshot;
 
 /// Sessions the picker never lists: tmux.conf's `@space_hidden_sessions`,
 /// which the script reads live (exact names).
-pub const EXCLUDE: [&str; 6] = ["agents", "tasks", "stash", "scratch", "btop-popup", "pending"];
+pub const EXCLUDE: [&str; 5] = ["agents", "stash", "scratch", "btop-popup", "pending"];
 
 /// A session's agent rollup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -275,7 +275,6 @@ pub(crate) mod tests {
             ("workshop", "300", &[("running", "", ""), ("", "1", "")]),
             ("scratch", "900", &[]),
             ("agents", "900", &[("failed", "", "")]),
-            ("tasks", "900", &[]),
             ("stash", "900", &[("needs-input", "", "")]),
             ("wiki", "", &[]),
             ("beta", "", &[("done", "1", "")]),
@@ -288,7 +287,7 @@ pub(crate) mod tests {
         let c = Collator::new("C");
         let s = build(&fixture(), Some("/dev/ttys001"), &c);
         let names: Vec<&str> = s.rows.iter().map(|r| r.name.as_str()).collect();
-        // home is the client's own session; the four hidden ones never show;
+        // home is the client's own session; the three hidden ones never show;
         // never-attached ties (beta, wiki) by name.
         assert_eq!(names, ["alpha", "work", "workshop", "beta", "wiki"]);
         assert_eq!(s.current.as_deref(), Some("home"));

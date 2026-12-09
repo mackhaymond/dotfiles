@@ -17,7 +17,7 @@
 #   Both caches are keyed on the resolved binary path + mtime, so an upgrade
 #   invalidates them.
 #
-# Sessions in @resurrect-exclude-sessions (agents, tasks) are dropped from the
+# Sessions in @resurrect-exclude-sessions (agents, ptymcp-*, pending) are dropped from the
 # sidecar: resurrect-save.sh no longer writes their panes, so a row there could
 # only resume an agent into a window that does not exist.
 
@@ -461,7 +461,7 @@ ca_rows() {
 ca_rows
 
 EXCLUDE="$(tmux show-option -gqv @resurrect-exclude-sessions 2>/dev/null || true)"
-EXCLUDE="${EXCLUDE:-agents tasks}"
+EXCLUDE="${EXCLUDE:-agents}"
 # Entries are shell `case` patterns (`ptymcp-*`), as in resurrect-save.sh,
 # resurrect-guard.sh and the repair; an exact name is its own pattern. The
 # sessions they match are handed to jq by exact name, newline-delimited.

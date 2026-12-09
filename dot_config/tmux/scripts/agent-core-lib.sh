@@ -146,7 +146,7 @@ if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
 #   visible = linked into at least one session outside SLOT_EXCLUDE (which is
 #             agent-jump.sh's EXCLUDE byte for byte).
 # Numbers are taken lowest first and never move while held. Bash 4+.
-SLOT_EXCLUDE=" agents tasks stash scratch btop-popup "
+SLOT_EXCLUDE=" agents stash scratch btop-popup "
 SLOT_US=$'\x1f'
 # One `list-windows -a` row per window link, for slot_fold.
 SLOT_FMT="#{window_id}${SLOT_US}#{session_name}${SLOT_US}#{window_index}${SLOT_US}#{@agent_slot}${SLOT_US}#{@agent_state}${SLOT_US}#{@agent_pending}${SLOT_US}#{@agent_workflow}${SLOT_US}#{@agent_cua}"

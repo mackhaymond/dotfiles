@@ -1,6 +1,6 @@
 """stash.sh / closed-tabs.sh / snooze.sh: the 2026-12-04 snooze incidents.
 
-1. A window of a HIDDEN session (agents, tasks, scratch, a session flagged
+1. A window of a HIDDEN session (agents, scratch, a session flagged
    @space_hidden, a tmux-pty-mcp ptymcp-* one) is no tab: park, snooze,
    `check --snooze` (the prefix Z menu) and `closed-tabs.sh close --pin`
    refuse it with a reason, and nothing moves.

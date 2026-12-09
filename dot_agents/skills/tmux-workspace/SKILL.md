@@ -42,7 +42,7 @@ tmux server (default socket)
 │   │            itself (dashboard pane on top, the home shell pane below; no letter)
 │   ├── shells  = every other window WITHOUT @agent_state "shell E" (⌥W e), cua-notch:2
 │   └── agents  = windows WITH @agent_state               "agent D" (⌥W d)
-└── hidden sessions (@space_hidden=1): agents tasks stash scratch btop-popup pending
+└── hidden sessions (@space_hidden=1): agents stash scratch btop-popup pending
     (no number, no home, never shown as spaces; `stash` holds parked tabs,
      `agents` holds the pty MCP helper shells)
 ```

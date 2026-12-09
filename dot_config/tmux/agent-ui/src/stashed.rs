@@ -150,7 +150,9 @@ pub fn pick_title(label: &str, desc: &str, tool: &str, sess: &str, widx: u32, cw
         "", "zsh", "bash", "sh", "fish", "-zsh", "home", "login", "New Session", "New session", "new", "Claude Code", "claude",
         "codex", "grok", "copilot", "agy", "opencode", "abby", "gemini",
     ];
-    if !(GENERIC.contains(&bare) || bare == tool) {
+    // A bare version number (`2.1.341`, `v1.2`) is no name either: a Claude
+    // tab closed before it had a title is named by what its pane printed.
+    if !(GENERIC.contains(&bare) || bare == tool || is_version(bare)) {
         return (label.to_string(), desc.to_string());
     }
     if !desc.is_empty() {
@@ -163,6 +165,14 @@ pub fn pick_title(label: &str, desc: &str, tool: &str, sess: &str, widx: u32, cw
     let base = place.rsplit('/').next().unwrap_or(&place);
     let tool = if tool.is_empty() { "shell" } else { tool };
     (format!("{tool} in {base} ({sess}:{widx})"), String::new())
+}
+
+/// A bare version number, closed-tabs.sh's `^v?[0-9]+(\.[0-9]+)+$`.
+fn is_version(s: &str) -> bool {
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let mut parts = s.split('.');
+    let n = parts.clone().count();
+    n >= 2 && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Every PINNED entry of a history file's text, in file order; any other
@@ -351,6 +361,27 @@ pub(crate) mod tests {
         assert_eq!(last_closed(&more).map(|c| c.title), Some("Using rmprint".into()));
         assert_eq!(last_closed(r#"{"id":"1-1","ts":1,"pinned":true}"#), None);
         assert_eq!(last_closed(""), None);
+    }
+
+    /// The live history's shape (2026-12-09): a Claude tab closed before it
+    /// had a title is labelled by what its pane printed, Claude's version.
+    /// That is no name: its one-liner leads, else where it lived; a label
+    /// that only starts with digits stays.
+    #[test]
+    fn a_version_label_is_no_title() {
+        let line = r##"{"id":"1796854718-52450","ts":1796854718,"session":"vlt","tmux_session":"$12","session_created":"1796849895","index":4,"cwd":"/Users/mackhaymond/code/projects/vlt","label":"2.1.341","tool":"claude","session_id":"","cmd":"","space_dir":"/Users/mackhaymond/code/projects/vlt","space_color":"#74c7ec","desc":"Waiting for a prompt to create a utility logging.py file"}"##;
+        let text = format!("{HISTORY}{line}\n");
+        let c = last_closed(&text).unwrap();
+        assert_eq!((c.id.as_str(), c.title.as_str()), ("1796854718-52450", "Waiting for a prompt to create a utility logging.py file"));
+        let no_desc = line.replace("Waiting for a prompt to create a utility logging.py file", "");
+        assert_eq!(last_closed(&no_desc).map(|c| c.title), Some("claude in vlt (vlt:4)".into()));
+        let t = |label: &str| pick_title(label, "d", "claude", "work", 3, "/x").0;
+        for v in ["2.1.341", "v1.2", "proj/0.9.10"] {
+            assert_eq!(t(v), "d", "{v}");
+        }
+        for name in ["2.1.341 notes", "3", "1.", "v", "2024 taxes", "v1.x"] {
+            assert_eq!(t(name), name, "{name}");
+        }
     }
 
     /// closed-tabs.sh `pick_title`, case by case.

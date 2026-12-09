@@ -277,7 +277,7 @@ class HiddenTargets(Base):
                                env=self.env, capture_output=True).returncode, 0, target)
 
     def test_the_configured_list_and_the_session_flag_count(self):
-        self.t("set", "-g", "@space_hidden_sessions", "agents tasks stash scratch btop-popup pending lab")
+        self.t("set", "-g", "@space_hidden_sessions", "agents stash scratch btop-popup pending lab")
         self.t("new-session", "-d", "-s", "flagged")
         self.t("set", "-t", "flagged", "@space_hidden", "1")
         for target in ("lab", "flagged"):
@@ -321,15 +321,15 @@ class HiddenConfigured(Base):
 
     def setUp(self):
         super().setUp()
-        self.t("set", "-g", "@space_hidden_sessions", "agents tasks stash scratch btop-popup pending")
+        self.t("set", "-g", "@space_hidden_sessions", "agents stash scratch btop-popup pending")
         self.new_window("main")
         self.a = self.new_window("main")
 
     def test_every_floor_name_is_hidden(self):
-        out = self.source("for s in stash agents tasks scratch btop-popup pending main; do "
+        out = self.source("for s in stash agents scratch btop-popup pending main; do "
                           "is_hidden_session \"$s\"; echo \"$s $?\"; done")
         got = dict(l.split() for l in out.splitlines())
-        for s in ("stash", "agents", "tasks", "scratch", "btop-popup", "pending"):
+        for s in ("stash", "agents", "scratch", "btop-popup", "pending"):
             self.assertEqual(got[s], "0", s)
         self.assertEqual(got["main"], "1")
 

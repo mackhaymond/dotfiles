@@ -35,7 +35,7 @@ SCRIPT = HERE / "scripts" / "executable_nav.sh"
 DTAP = HERE / "scripts" / "executable_double-tap-switch.sh"
 LIVE_PATH = "#{HOME}/.config/tmux/scripts/nav.sh"
 TMUX = shutil.which("tmux")
-HIDDEN = "agents tasks stash scratch btop-popup"
+HIDDEN = "agents stash scratch btop-popup"
 COLS, ROWS = 120, 20
 
 

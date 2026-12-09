@@ -127,7 +127,7 @@ log() { printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$LOG"; }
 # older save holding 70 `agents` panes is not 70 panes better. Entries are
 # shell `case` patterns (`ptymcp-*`), the same rule as the save and repair.
 EXCLUDE="${RESURRECT_EXCLUDE:-$(tmux show-option -gqv @resurrect-exclude-sessions 2>/dev/null || true)}"
-EXCLUDE="${EXCLUDE:-agents tasks}"
+EXCLUDE="${EXCLUDE:-agents}"
 is_excluded() {
 	local p IFS=$' \t\n'
 	set -f

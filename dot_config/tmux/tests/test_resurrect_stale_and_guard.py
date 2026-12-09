@@ -233,7 +233,7 @@ class ResurrectGuardTests(unittest.TestCase):
         # Server facts resurrect-save.sh passes in. Set-but-empty = unknown
         # (no tmux query): the guard then never treats the server as a
         # replacement, its behaviour before replacement detection existed.
-        self.env = dict(os.environ, RESURRECT_DIR=str(self.dir), RESURRECT_EXCLUDE="agents tasks",
+        self.env = dict(os.environ, RESURRECT_DIR=str(self.dir), RESURRECT_EXCLUDE="agents",
                         TMUX="/nonexistent/unitA-guard-sock,0,0", RESURRECT_SERVER_START="",
                         RESURRECT_RESTORED="", RESURRECT_RESTORING="")
         self.env.pop("RESURRECT_SAVE_MODE", None)
@@ -481,7 +481,7 @@ class ResurrectGuardTests(unittest.TestCase):
         self.assertEqual(self.state(), dict(good_file=good, streak="0", first_reject=""))
 
     def test_exclusions_are_shell_patterns(self):
-        self.env["RESURRECT_EXCLUDE"] = "agents tasks ptymcp-*"
+        self.env["RESURRECT_EXCLUDE"] = "agents ptymcp-*"
         self.save(10, extra=(("ptymcp-1", 20), ("ptymcp-two", 5)))
         same = self.save(10)        # the throwaways went away: not a shrink
         self.assertEqual(self.last(), same)

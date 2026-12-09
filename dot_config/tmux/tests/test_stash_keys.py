@@ -320,11 +320,11 @@ class Keys(unittest.TestCase):
                 self.wait(lambda: wid in self.t("list-windows", "-t", "stash", "-F", "#{window_id}",
                                                 check=False).split(), True)
                 time.sleep(0.5)
-        # sel-send's refusal (a tasks window) ends it too.
-        self.t("new-session", "-d", "-s", "tasks")
+        # sel-send's refusal (an agents window) ends it too.
+        self.t("new-session", "-d", "-s", "agents")
         self.t("select-window", "-t", "main:1")
         self.start_on(self.t("display", "-p", "-t", "main:1", "#{window_id}"))
-        self.script("sel-send", self.t("display", "-p", "-t", "tasks:", "#{window_id}"), self.client)
+        self.script("sel-send", self.t("display", "-p", "-t", "agents:", "#{window_id}"), self.client)
         self.assertEqual((self.root_bound(), self.selected()), ([], []))
         # ...and so does backing out of its picker.
         if shutil.which("fzf"):

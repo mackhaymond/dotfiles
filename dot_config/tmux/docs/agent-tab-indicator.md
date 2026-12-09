@@ -1501,7 +1501,7 @@ Two writers share one implementation, the **SLOT CORE** in
   state, and no agent are not Active either.
 
   The window must also have at least one link in a session outside
-  agent-jump.sh's `EXCLUDE` (`agents tasks stash scratch btop-popup`). The core
+  agent-jump.sh's `EXCLUDE` (`agents stash scratch btop-popup`). The core
   keeps that list as `SLOT_EXCLUDE`, and the test pins it to agent-jump's byte
   for byte. A window linked into several sessions has one window option, so it
   holds one slot.

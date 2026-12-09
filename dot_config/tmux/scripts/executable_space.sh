@@ -784,7 +784,7 @@ load_session() {
   out="$(t list-windows -t "$sid" -F '#{window_id}|#{window_active}|#{?#{@agent_state},a,s}|#{@space_last_agent}|#{@space_last_shell}|#{session_path}|#{@space_hidden}')" || return 1
   # The bindings already refuse hidden sessions without forking; this is the
   # backstop for any other caller. Never select or create windows in agents,
-  # stash, tasks, ... (status 2 = refused).
+  # stash, scratch, ... (status 2 = refused).
   if [[ "${out##*|}" == "1" ]]; then
     msg -k warn "not a space (hidden session)"
     return 2
@@ -1151,7 +1151,7 @@ new_space_name() {
   local rows name base hidden k=2
   rows="$(t list-sessions -F '#{session_id}|#{session_name}|#{session_path}|#{@space_hidden}')" || return 1
   # Every hidden name counts as taken even with no such session yet: a folder
-  # called stash/tasks/agents/... must become stash-2, never a hidden session.
+  # called stash/scratch/agents/... must become stash-2, never a hidden session.
   hidden=" $(t show -gqv @space_hidden_sessions 2>/dev/null) "
   space_base "$1"; base="$REPLY"
   name="$base"

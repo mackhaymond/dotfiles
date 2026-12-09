@@ -62,7 +62,7 @@ set -g @spaces on
 # whatever @spaces says. The ONE list; spaces.conf and space.sh read it.
 # pending holds the claudes a picker's sentence started, until each has made
 # its space (space.sh: pending spaces).
-set -g @space_hidden_sessions 'agents tasks stash scratch btop-popup pending'
+set -g @space_hidden_sessions 'agents stash scratch btop-popup pending'
 
 #### end general setup ####
 
@@ -1132,12 +1132,10 @@ bind-key C-s run-shell '{{ .chezmoi.homeDir }}/.config/tmux/scripts/resurrect-sa
 #   agents  tmux-pty-mcp shells. It owns windows by @pty_* window options, which
 #           resurrect cannot save, so a restored copy is an unownable idle zsh
 #           (80 at once on 2026-08-29; saves had reached 173 panes).
-#   tasks   was the CuaNotch task broker's session (agentd, removed 2026-12);
-#           nothing creates it now, the name just stays excluded.
 #   pending claudes a picker's sentence started (space.sh, pending spaces).
 #           What makes one pending is window options resurrect cannot save,
 #           and a restart frees the space numbers they held anyway.
-set -g @resurrect-exclude-sessions 'agents tasks ptymcp-* pending'
+set -g @resurrect-exclude-sessions 'agents ptymcp-* pending'
 
 # After every save:
 #   assistant-save.sh  the plugin's assistant detection with its --help parse

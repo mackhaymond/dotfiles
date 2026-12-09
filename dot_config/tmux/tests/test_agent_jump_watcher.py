@@ -188,7 +188,7 @@ if os.environ.get("FAKE_AGENT_STATUS_RC"):
 if sys.argv[1:] != ["returned"]:
     sys.exit(2)
 W = json.load(open(os.environ["FAKE_TMUX_STATE"]))["windows"]
-EX = " agents tasks stash scratch btop-popup "
+EX = " agents stash scratch btop-popup "
 o = lambda w, k: W[w].get("opts", {}).get(k, "")
 on = lambda v: v.strip() not in ("", "0")
 def hidden(w):
@@ -704,7 +704,7 @@ class JumpTests(unittest.TestCase):
             "@13": W("work", 1, **{"@agent_state": "failed", "@agent_since": "400 failed"}),
             "@14": W("work", 2, **{"@agent_state": "done", "@agent_workflow": "1", "@agent_since": "50 done"}),
             "@15": W("stash", 1, **{"@agent_state": "failed", "@agent_since": "10 failed"}),
-            "@16": W("tasks", 1, **{"@agent_state": "done", "@agent_since": "10 done"}),
+            "@16": W("scratch", 1, **{"@agent_state": "done", "@agent_since": "10 done"}),
             "@17": W("bai", 3, **{"@agent_state": "needs-input"}),                     # no stamp: last in tier
         }
         windows.update(extra_windows)
@@ -802,7 +802,7 @@ class JumpTests(unittest.TestCase):
 
     def test_goto_refuses_excluded_session(self):
         f = self.make()
-        f.run("agent-jump.sh", "goto", self.TTY, "@16")      # lives in `tasks`
+        f.run("agent-jump.sh", "goto", self.TTY, "@16")      # lives in `scratch`
         s = f.read()
         self.assertFalse([c for c in s["calls"] if c[0] in ("select-window", "switch-client")], s["calls"])
         self.assertEqual(s["clients"][0]["session"], "main")
@@ -1041,7 +1041,7 @@ class JumpTests(unittest.TestCase):
     def test_jump_refused_is_4(self):
         w20 = W("stash", 5)                                 # parked since the caller listed it
         f = self.make(**{"@20": w20})
-        for args in (("@15", "stash"), ("@16", "tasks"), ("@20", "main")):
+        for args in (("@15", "stash"), ("@16", "scratch"), ("@20", "main")):
             r = f.run("agent-jump.sh", "jump", self.TTY, *args)
             self.assertEqual(r.returncode, 4, args)
         s = f.read()
@@ -1050,7 +1050,7 @@ class JumpTests(unittest.TestCase):
         self.assertNotIn("@agent_jump__dev_ttys000", s["globals"])
         msgs = [m[1] for m in s["messages"]]
         self.assertIn("parked", msgs[0])
-        self.assertIn("tasks", msgs[1])
+        self.assertIn("scratch", msgs[1])
         self.assertIn("parked", msgs[2])
         for m in msgs:
             self.assertNotRegex(m, r"^(no|not|can't|cannot|invalid|unknown|failed|error)\b")

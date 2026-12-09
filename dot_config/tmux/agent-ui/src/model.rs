@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 /// Sessions never shown as spaces or agents (agent-roster.py `HIDDEN`); the
 /// stash (`HOLD`) is shown separately, as `parked`. Exact name match.
-pub const HIDDEN: [&str; 4] = ["agents", "tasks", "scratch", "btop-popup"];
+pub const HIDDEN: [&str; 3] = ["agents", "scratch", "btop-popup"];
 /// What a NEEDS YOU stamp reads when the window has none: the library's
 /// `returned` sort key for a missing `since` (it sorts last in its tier).
 pub const NO_STAMP: &str = "9999999999";
@@ -766,7 +766,7 @@ mod tests {
         let mut set = vec![("state", state), ("workflow", workflow)];
         // The hidden sessions carry @space_hidden, as live (it decides a
         // linked window's place).
-        if ["agents", "tasks", "stash", "scratch", "btop-popup"].contains(&session) {
+        if ["agents", "stash", "scratch", "btop-popup"].contains(&session) {
             set.push(("space_hidden", "1"));
         }
         if let Some(s) = since {
@@ -794,11 +794,10 @@ mod tests {
             win("main", 9, "@13", "failed", Some("99999999999 failed"), ""),
             win("main", 10, "@14", "done", Some("300 done"), "0"),
             win("agents", 1, "@20", "failed", Some("1 failed"), ""),
-            win("tasks", 1, "@21", "failed", Some("1 failed"), ""),
             win("stash", 1, "@22", "failed", Some("1 failed"), ""),
             win("scratch", 1, "@23", "failed", Some("1 failed"), ""),
             win("btop-popup", 1, "@24", "failed", Some("1 failed"), ""),
-            win("tasks stash", 1, "@25", "failed", Some("1 failed"), ""),
+            win("agents stash", 1, "@25", "failed", Some("1 failed"), ""),
             win("stash2", 1, "@26", "failed", Some("1 failed"), ""),
             win("B", 1, "@30", "done", Some("500 done"), ""),
             win("a", 1, "@31", "done", Some("500 done"), ""),
@@ -831,7 +830,7 @@ mod tests {
         let got = returned(&ws);
         let g = ids(&got);
         assert_eq!(&g[..3], ["@26", "@50", "@51"]); // failed, oldest first; linked rows once
-        for wid in ["@4", "@14", "@5", "@6", "@20", "@21", "@22", "@23", "@24", "@25"] {
+        for wid in ["@4", "@14", "@5", "@6", "@20", "@22", "@23", "@24", "@25"] {
             assert!(!g.contains(&wid), "{wid} queued");
         }
         let pos = |id: &str| g.iter().position(|x| *x == id).unwrap();

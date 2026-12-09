@@ -15,7 +15,7 @@ An agent window (`@agent_state` set) is up for review when all of these hold:
 
 | rule | why |
 |---|---|
-| its session is a space: not `@space_hidden`, not `agents`/`tasks`/`scratch`/`btop-popup`, not `stash`, not a pending space | hidden sessions are not Mack's tabs |
+| its session is a space: not `@space_hidden`, not `agents`/`scratch`/`btop-popup`, not `stash`, not a pending space | hidden sessions are not Mack's tabs |
 | not a space's home window | a home is never parked or closed |
 | state is `idle`, `done`, `failed` or `needs-input` | never `running`, `paused` or an unknown state |
 | no `@agent_workflow` / `@agent_cua` | background work is still out |

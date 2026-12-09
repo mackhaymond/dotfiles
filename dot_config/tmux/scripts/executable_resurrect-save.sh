@@ -23,7 +23,7 @@
 #     only to be restored as unownable idle zsh windows and immediately killed
 #     by agent-restore-prune.sh. Sessions matching @resurrect-exclude-sessions
 #     (shell `case` patterns, e.g. `ptymcp-*`) are never written (default:
-#     agents tasks).
+#     agents).
 #   * concurrent saves (continuum + prefix C-s) shared one scratch dir; now
 #     serialised by a lock.
 #   * hook output went to the active pane via run-shell; now to save.log.
@@ -156,7 +156,7 @@ DELETE_AFTER="${DELETE_AFTER:-30}"
 # Unset means the default list; set-but-empty (`set -g @resurrect-exclude-sessions ''`)
 # cannot be told apart from unset through a format, so use a placeholder like
 # `none` to save everything.
-EXCLUDE="${EXCLUDE:-agents tasks}"
+EXCLUDE="${EXCLUDE:-agents}"
 
 case "$GRACE" in '' | *[!0-9]*) GRACE=120 ;; esac
 case "$FULL_EVERY" in '' | *[!0-9]*) FULL_EVERY=15 ;; esac

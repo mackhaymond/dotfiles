@@ -44,7 +44,7 @@ SPACES = HERE / "spaces.conf"
 CONF = HERE / "tmux.conf.tmpl"
 TMUX = shutil.which("tmux")
 LIFE = "sleep 600"
-HIDDEN = "agents tasks stash scratch btop-popup pending"
+HIDDEN = "agents stash scratch btop-popup pending"
 NAV_LIVE = "#{HOME}/.config/tmux/scripts/nav.sh"
 
 

@@ -1129,7 +1129,7 @@ do_close() {
     # The built-in names are stash.sh hidden_sessions' floor, for a server
     # running without the spaces config.
     if [ -n "$pin" ] && { [ -z "$inspace" ] || [[ "$sess" == ptymcp-* ]] \
-            || [[ " agents tasks scratch btop-popup pending " == *" $sess "* ]]; }; then
+            || [[ " agents scratch btop-popup pending " == *" $sess "* ]]; }; then
         local hwhy="it's in the hidden session $sess, not a tab"
         log "close --pin $sess:$widx refused: $hwhy"
         printf 'closed-tabs: not stashed — %s\n' "$hwhy" >&2
@@ -1997,7 +1997,7 @@ EOF
 # session_visible <target>: (a session id, or `=name:` — a bare `=name` is
 # read as a window) the target session's name when it is one a tab may
 # land in — not hidden (@space_hidden, or named in @space_hidden_sessions:
-# stash, agents, tasks…), and not a space being closed (@space_closing: its
+# stash, agents…), and not a space being closed (@space_closing: its
 # kill-session would take the tab with it, on no record); status 1 otherwise
 # or when there is none. An empty target is none, never tmux's "current"
 # session.
@@ -2616,6 +2616,9 @@ when() {
 pick_title() {
     local label=$1 desc=$2 tool=$3 sess=$4 widx=$5 cwd=$6
     local bare=${label##*/}
+    # A bare version number ("2.1.341": a Claude tab closed before it had a
+    # title, named by what its pane printed) is no name either.
+    [[ $bare =~ ^v?[0-9]+(\.[0-9]+)+$ ]] && bare=""
     case "$bare" in
     ''|zsh|bash|sh|fish|-zsh|home|login|'New Session'|'New session'|new|'Claude Code'|\
     claude|codex|grok|copilot|agy|opencode|abby|gemini|"$tool")

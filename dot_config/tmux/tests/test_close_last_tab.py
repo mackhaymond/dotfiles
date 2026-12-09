@@ -31,7 +31,7 @@ SNOOZE = HERE / "scripts" / "executable_snooze.sh"
 SPACES = HERE / "spaces.conf"
 TMUX = shutil.which("tmux")
 LIFE = "sleep 600"
-HIDDEN = "agents tasks stash scratch btop-popup pending"
+HIDDEN = "agents stash scratch btop-popup pending"
 
 
 @unittest.skipUnless(TMUX and shutil.which("jq"), "tmux / jq not installed")

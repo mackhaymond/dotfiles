@@ -835,7 +835,7 @@ class OnAServer(ServerBase):
         now = int(time.time())
         agents = self.hidden("agents")
         self.hidden("stash", how="name")                   # hidden by name alone
-        self.t("set", "-g", "@space_hidden_sessions", "agents tasks stash scratch")
+        self.t("set", "-g", "@space_hidden_sessions", "agents stash scratch")
         gone = entry("g", now, session="vanished", cwd=self.tmp)
         # No session and no client given (the sidebar, run-shell -b): main,
         # never tmux's "best" session.

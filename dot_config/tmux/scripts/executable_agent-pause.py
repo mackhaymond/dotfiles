@@ -130,7 +130,7 @@ RESUME_MSG = (
 
 # Sessions that only park or mirror windows (agent-jump.sh's EXCLUDE): a
 # window linked into one of these AND a real session is shown by the real one.
-EXCLUDE = {"agents", "tasks", "stash", "scratch", "btop-popup"}
+EXCLUDE = {"agents", "stash", "scratch", "btop-popup"}
 # Claude Code's kernel p_comm is its version ("2.1.170"); see the watcher's
 # AGENT_PAT. Only the fallback for a pane with no session record. An
 # `opencode` pane counts only in a window the watcher or plugin marked

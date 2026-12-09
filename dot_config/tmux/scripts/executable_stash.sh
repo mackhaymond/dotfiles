@@ -255,7 +255,7 @@ hold_exists() { tmux has-session -t "=$HOLD" 2>/dev/null; }
 # whose sweep deletes an untagged window — and switch the client there.
 hidden_sessions() {
     local s
-    printf '%s\n' "$HOLD" agents tasks scratch btop-popup pending
+    printf '%s\n' "$HOLD" agents scratch btop-popup pending
     # read -a, not an unquoted expansion: no pathname expansion of the names.
     local -a cfg=()
     read -r -a cfg <<< "$(tmux show -gqv @space_hidden_sessions 2>/dev/null)"
@@ -3027,7 +3027,7 @@ do_stash_many() {
         # count one working agent twice.
         case " $seen " in *" $w "*) continue ;; esac
         seen="$seen $w"
-        # A window of a HIDDEN session (agents, tasks, scratch, btop-popup,
+        # A window of a HIDDEN session (agents, scratch, btop-popup,
         # pending, a tmux-pty-mcp ptymcp-* one: hidden_sessions) is no tab:
         # nobody put it on a bar, so nobody can park or snooze it (2026-12-04:
         # `snooze.sh apply … w:@27` parked a tmux-pty-mcp shell out of
@@ -4001,7 +4001,6 @@ do_sel_kill() {
     case "$sess" in
         "$HOLD") unarm; return 0 ;;
         agents) do_sel_cancel; unarm; msg -k warn "agents windows belong to tmux-pty-mcp — not closing them"; return 0 ;;
-        tasks) do_sel_cancel; unarm; msg -k warn "tasks windows belong to CuaNotch — not closing them"; return 0 ;;
     esac
     sel_kill_survey "$sess"
     if [ "$KILL_N" -eq 0 ]; then
@@ -4079,7 +4078,7 @@ do_sel_kill_go() {
     do_sel_cancel
     [ -n "$client" ] && tmux switch-client -c "$client" -T root 2>/dev/null
     [ -n "$sess" ] || return 0
-    case "$sess" in "$HOLD"|agents|tasks) return 0 ;; esac
+    case "$sess" in "$HOLD"|agents) return 0 ;; esac
     sel_kill_survey "$sess" "$@"
     [ "$KILL_N" -gt 0 ] || return 0
     [ "$KILL_ALL" = 1 ] && { notify_user ${client:+-c "$client"} -k warn -- "closing every tab would end $sess · leave one out"; return 0; }
@@ -4164,7 +4163,6 @@ do_sel_send() {
     # Its windows belong to tmux-pty-mcp, which tracks them by session.
     case "$sess" in
         agents) do_sel_cancel; msg -k warn "agents windows belong to tmux-pty-mcp — not moving them"; return 0 ;;
-        tasks) do_sel_cancel; msg -k warn "tasks windows belong to CuaNotch — not moving them"; return 0 ;;
     esac
     ids=$(sel_ids "$sess")
     [ -n "$ids" ] || ids="$cur"
@@ -4262,7 +4260,7 @@ do_send_many() {
     for w in "$@"; do
         [ -n "$w" ] || continue
         s=$(tmux display-message -p -t "$w" '#{session_name}' 2>/dev/null) || continue
-        [ -n "$s" ] && [ "$s" != "$HOLD" ] && [ "$s" != "tasks" ] || continue
+        [ -n "$s" ] && [ "$s" != "$HOLD" ] || continue
         [ -n "$src" ] || src="$s"
         [ "$s" = "$src" ] || continue
         case " $seen " in *" $w "*) continue ;; esac
@@ -4550,8 +4548,8 @@ do_unstash_many() {
             # anything is parked — so it can answer `stash`, and moving a parked
             # window to `stash` succeeds while leaving it exactly where it was:
             # parked, with its origin now cleared, and no way left to tell it
-            # had ever been anywhere else. It can equally answer `agents`,
-            # `tasks` or `pending` — a hidden session, where the tab is off
+            # had ever been anywhere else. It can equally answer `agents`
+            # or `pending` — a hidden session, where the tab is off
             # every bar and the client is then switched INTO it (2026-10-22:
             # landed in tmux-pty-mcp's `agents` from the sidebar). Every hidden
             # session is refused, not only $HOLD.

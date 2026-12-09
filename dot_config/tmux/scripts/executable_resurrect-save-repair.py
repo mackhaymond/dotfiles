@@ -47,7 +47,7 @@ def excluded_sessions(socket):
     shell `case` patterns (`ptymcp-*`), matched against whole session names.
 
     resurrect-save.sh exports it as RESURRECT_EXCLUDE before running this hook;
-    run by hand, tmux is asked. Unset means "agents tasks", like the save.
+    run by hand, tmux is asked. Unset means "agents", like the save.
     """
     value = os.environ.get("RESURRECT_EXCLUDE")
     if value is None:
@@ -55,7 +55,7 @@ def excluded_sessions(socket):
             value = run(["tmux", "-S", socket, "show-option", "-gqv", "@resurrect-exclude-sessions"])
         except (OSError, subprocess.SubprocessError):
             value = ""
-    return set((value or "agents tasks").split())
+    return set((value or "agents").split())
 
 
 def is_excluded(session, patterns):

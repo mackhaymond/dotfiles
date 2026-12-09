@@ -34,7 +34,7 @@ pub const GONE_TRIES: u32 = 30;
 pub const GONE_SECS: u64 = 60;
 /// Section 3 `returned`: agent-jump's `EXCLUDE`, byte for byte; a session
 /// is excluded when `" <session> "` is a substring.
-pub const EXCLUDE: &str = " agents tasks stash scratch btop-popup ";
+pub const EXCLUDE: &str = " agents stash scratch btop-popup ";
 /// Section 3 `returned`: the sort key of a missing `since`.
 pub const MISSING_SINCE: i64 = 9_999_999_999;
 
@@ -159,7 +159,7 @@ pub fn excluded(session: &str) -> bool {
 /// Section 3 `returned` / section 4 `returned`: indices of the records with a
 /// non-null `v.returned`, sorted by tier, then `since` (missing =
 /// 9999999999), then session and window_index; sessions matching
-/// agent-jump's `EXCLUDE` (" agents tasks stash scratch btop-popup ",
+/// agent-jump's `EXCLUDE` (" agents stash scratch btop-popup ",
 /// substring test, byte for byte) dropped.
 pub fn returned_order(world: &World) -> Vec<usize> {
     let recs = &world.records;
@@ -929,9 +929,9 @@ mod tests {
         let w = world(v, vec![]);
         let ids: Vec<&str> = returned_order(&w).into_iter().map(|i| w.records[i].window_id.as_str()).collect();
         assert_eq!(ids, ["@7", "@5", "@8", "@3", "@2", "@1"]);
-        assert!(excluded("btop-popup") && excluded("tasks") && !excluded("task"));
+        assert!(excluded("btop-popup") && !excluded("tasks") && !excluded("task"));
         // Byte for byte like awk's index(): a name spanning two entries matches too.
-        assert!(excluded("agents tasks"));
+        assert!(excluded("agents stash"));
     }
 
     #[test]

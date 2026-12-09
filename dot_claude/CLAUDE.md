@@ -157,7 +157,7 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
 
 - **Space** = a tmux session not marked `@space_hidden`, numbered ⌘N by
   `@space_index` (main = 1); it lasts until closed (prefix Q). Hidden
-  sessions (agents, tasks, stash, scratch, btop-popup) are never spaces;
+  sessions (agents, stash, scratch, btop-popup) are never spaces;
   `stash` holds parked tabs.
 - **Home** = each space's uncloseable first window; a space IS its home
   (⌘N lands there). **Shell** = any other window of a space without

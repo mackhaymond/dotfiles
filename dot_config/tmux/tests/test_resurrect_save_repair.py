@@ -246,13 +246,13 @@ class SaveRepairTests(unittest.TestCase):
         rows = "\n".join([
             "%7\tmain:7.1\t/shared\t1\tzsh\t77",
             "%90\tagents:3.1\t\t1\tzsh\t90",          # excluded session, empty cwd
-            "%91\ttasks:1.1\trelative\t1\tzsh\t91",   # excluded session
+            "%91\tpending:1.1\trelative\t1\tzsh\t91", # excluded session
             "%8\twork:2.1\t\t0\tzsh\t78",             # NOT excluded, empty cwd: skipped, reported
             "%9\twork:3.1\t/w\t0\tzsh\t79\t:a\tb\t:c",  # bad parked metadata: skipped, reported
             "junk",
         ])
         with patch.object(repair, "run", return_value=rows), patch("sys.stderr", new=io.StringIO()) as err:
-            panes = repair.pane_snapshot(self.socket, {"agents", "tasks"})
+            panes = repair.pane_snapshot(self.socket, {"agents", "pending"})
         self.assertEqual(set(panes), {"%7"})
         self.assertNotIn("%90", err.getvalue())
         self.assertNotIn("%91", err.getvalue())
@@ -276,7 +276,7 @@ class SaveRepairTests(unittest.TestCase):
                 return snapshot
             return "codex --remote unix:///tmp/cx-tmux-xx/s"
         with patch.object(repair, "run", side_effect=command), patch("sys.stdout", new=io.StringIO()) as out, \
-                patch.dict(repair.os.environ, RESURRECT_EXCLUDE="agents tasks"):
+                patch.dict(repair.os.environ, RESURRECT_EXCLUDE="agents"):
             repair.main(["--resurrect-dir", str(self.root), "--bindings", str(bindings), "--socket", self.socket,
                          "--owner-helper", str(helper), "--codex-home", str(self.codex),
                          "--tracker-dir", str(self.tracker)])
@@ -297,7 +297,7 @@ class SaveRepairTests(unittest.TestCase):
             return snapshot if arguments[0] == "tmux" else "codex --remote unix:///tmp/cx-tmux-xx/s"
         with patch.object(repair, "run", side_effect=command), patch("sys.stdout", new=io.StringIO()) as out, \
                 patch("sys.stderr", new=io.StringIO()) as err, \
-                patch.dict(repair.os.environ, RESURRECT_EXCLUDE="agents tasks ptymcp-*"):
+                patch.dict(repair.os.environ, RESURRECT_EXCLUDE="agents ptymcp-*"):
             repair.main(["--resurrect-dir", str(self.root), "--bindings", str(self.root / "none.json"),
                          "--socket", self.socket, "--owner-helper", str(helper), "--codex-home", str(self.codex),
                          "--tracker-dir", str(self.tracker)])
@@ -309,7 +309,7 @@ class SaveRepairTests(unittest.TestCase):
 
     def test_exclusion_list_defaults_like_the_save(self):
         with patch.dict(repair.os.environ, RESURRECT_EXCLUDE=""):
-            self.assertEqual(repair.excluded_sessions(self.socket), {"agents", "tasks"})
+            self.assertEqual(repair.excluded_sessions(self.socket), {"agents"})
         with patch.dict(repair.os.environ, RESURRECT_EXCLUDE="none"):
             self.assertEqual(repair.excluded_sessions(self.socket), {"none"})
         with patch.dict(repair.os.environ, clear=False) as env, \

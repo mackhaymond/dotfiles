@@ -64,7 +64,7 @@
 # back/forward first catch up with a move whose hook has not run yet (moved,
 # then pressed Option-X at once), then pop. They skip, and drop, entries whose
 # window is gone or now only lives in a hidden session (@space_hidden 1, or
-# named in @space_hidden_sessions: agents tasks stash scratch btop-popup; e.g.
+# named in @space_hidden_sessions: agents stash scratch btop-popup; e.g.
 # a tab parked into stash). A window moved to another visible session is
 # followed there. Never into a hidden session; across spaces is fine
 # (select-window, then switch-client: the order agent-jump.sh uses so the

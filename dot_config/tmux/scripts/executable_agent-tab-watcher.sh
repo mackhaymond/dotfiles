@@ -126,7 +126,7 @@
 # number stays; an older or junk stamp is unset by the tick), OR
 # @agent_workflow set, OR @agent_cua set (so a done with a gear counts, as
 # working) - AND at least one of the window's links in a session outside
-# SLOT_EXCLUDE (agent-jump.sh's EXCLUDE, byte for byte: agents tasks stash
+# SLOT_EXCLUDE (agent-jump.sh's EXCLUDE, byte for byte: agents stash
 # scratch btop-popup). A seen done (idle, no pending), no state, or no agent
 # at all is not active. A window linked into several sessions has one window
 # option, so it holds one slot. The rules live in the SLOT CORE (agent-core-lib.sh,

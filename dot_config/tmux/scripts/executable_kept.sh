@@ -32,7 +32,7 @@
 # only to tell an agent from a shell.
 #
 # WHAT IT REFUSES (keep), with a toast `keep: <why>` (exit 1): a gone tab, a
-# parked one (the stash), a hidden session's (agents, tasks, scratch,
+# parked one (the stash), a hidden session's (agents, scratch,
 # btop-popup, pending, @space_hidden), a space's home, a shell (no
 # @agent_state), a delegated child (@agent_child).
 #
@@ -99,7 +99,7 @@ STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 KDIR="$STATE_HOME/tmux-kept"
 NEXT_FILE="$KDIR/tick-next"
 DAY=86400
-HIDDEN=" agents tasks scratch btop-popup pending stash "
+HIDDEN=" agents scratch btop-popup pending stash "
 
 if [ -n "${KEPT_NOW:-}" ]; then NOW="$KEPT_NOW"; else NOW=$(date +%s); fi
 

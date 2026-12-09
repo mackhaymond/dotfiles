@@ -75,7 +75,7 @@ if [ -z "$sock_real" ] || { [ "$sock_real" != "$default_real" ] && [ "$sock_real
 fi
 
 EXCLUDE="$(tmux show-option -gqv @resurrect-exclude-sessions 2>/dev/null)"
-EXCLUDE="${EXCLUDE:-agents tasks}"
+EXCLUDE="${EXCLUDE:-agents}"
 # Entries are shell `case` patterns (`ptymcp-*`), as in resurrect-save.sh; an
 # exact name is its own pattern.
 is_excluded() {

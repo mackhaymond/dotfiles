@@ -8,7 +8,7 @@
 //!   `list` print). Each entry is the window's row in its record's session
 //!   (a linked window's first non-hidden one), where a jump lands.
 //! - `spaces`: one per tmux session, sorted by name (code point order, the
-//!   Python `sorted()`), minus HIDDEN (agents, tasks, scratch, btop-popup;
+//!   Python `sorted()`), minus HIDDEN (agents, scratch, btop-popup;
 //!   exact names) and the stash. Each carries its counts, its ACTIVE window's
 //!   cwd and branch, and the repo's ahead/behind/dirty when known.
 //! - `spaces[i].agents`: that session's windows that have an agent state, plus
@@ -89,7 +89,7 @@ pub(crate) fn id_num(id: &str) -> u64 {
 /// stamps the same numbers within about a second):
 ///
 /// 1. Eligible: [`holds_slot`], and linked into at least one session outside
-///    agent-jump.sh's EXCLUDE (`agent_state::publish::excluded`: agents, tasks,
+///    agent-jump.sh's EXCLUDE (`agent_state::publish::excluded`: agents,
 ///    stash, scratch, btop-popup). Its VISIBLE link is the one with the
 ///    byte-order SMALLEST session name (then the lower index). A parked or
 ///    hidden-only window, and every non-Active one, gets nothing.

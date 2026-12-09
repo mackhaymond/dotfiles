@@ -112,8 +112,7 @@ class FingerprintTests(Cadence):
 
     def test_excluded_sessions_never_force_a_full_save(self):
         self.auto()
-        self.tmux("new-session", "-d", "-s", "agents", ";", "new-window", "-d", "-t", "agents:", ";",
-                  "new-session", "-d", "-s", "tasks")
+        self.tmux("new-session", "-d", "-s", "agents", ";", "new-window", "-d", "-t", "agents:")
         self.auto()
         self.assertEqual(self.full_saves(), 1)
 
@@ -432,7 +431,7 @@ class ReviewRound1Tests(Cadence):
     # LOW-7
     def test_exclusions_take_shell_patterns(self):
         self.tmux("set", "-g", "@resurrect-capture-pane-contents", "on", ";",
-                  "set", "-g", "@resurrect-exclude-sessions", "agents tasks ptymcp-*", ";",
+                  "set", "-g", "@resurrect-exclude-sessions", "agents pending ptymcp-*", ";",
                   "new-session", "-d", "-s", "ptymcp-1")
         self.auto()
         layout = (self.dir / "last").resolve().read_text()

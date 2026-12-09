@@ -197,7 +197,7 @@ fn needs_fixture(s: &Server) {
     s.agent("main", 8, "needs-input", Some("0150\tneeds-input"), "", "");
     s.agent("main", 9, "failed", Some("99999999999 failed"), "", "");
     s.agent("main", 10, "done", Some("300 done"), "0", "");
-    for sess in ["agents", "tasks", "stash", "scratch", "btop-popup", "tasks stash", "stash2"] {
+    for sess in ["agents", "stash", "scratch", "btop-popup", "agents stash", "stash2"] {
         s.agent(sess, 1, "failed", Some("1 failed"), "", "");
     }
     for (sess, idx) in [("B", 1), ("a", 1), ("_x", 1), ("Ä", 1), ("aa", 1), ("a-b", 1), ("Z", 1), ("10", 1), ("9", 1), ("a", 10), ("a", 2)] {
@@ -377,10 +377,10 @@ fn dump_json_over_a_real_server() {
     let v = json::parse(&run(c)).expect("dump is JSON");
     assert_eq!(v.get("client_gone").and_then(Value::as_bool), Some(true));
     let names: Vec<&str> = v.get("spaces").unwrap().as_array().unwrap().iter().map(|x| x.get("name").unwrap().as_str().unwrap()).collect();
-    for hidden in ["agents", "tasks", "stash", "scratch", "btop-popup"] {
+    for hidden in ["agents", "stash", "scratch", "btop-popup"] {
         assert!(!names.contains(&hidden), "{hidden} shown: {names:?}");
     }
-    assert!(names.contains(&"tasks stash") && names.contains(&"stash2") && names.contains(&"boot"));
+    assert!(names.contains(&"agents stash") && names.contains(&"stash2") && names.contains(&"boot"));
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(names, sorted, "spaces by name");

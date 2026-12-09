@@ -43,7 +43,7 @@ CLOSED = HERE / "scripts" / "executable_closed-tabs.sh"
 STASH_ROOT_CONF = HERE / "scripts" / "stash-root-keys.conf"
 WEZTERM =HERE.parent / "wezterm" / "wezterm.lua.tmpl"
 TMUX = shutil.which("tmux")
-HIDDEN = "agents tasks stash scratch btop-popup pending"
+HIDDEN = "agents stash scratch btop-popup pending"
 COLS, ROWS = 140, 20
 # agent-status's outputs: writing these is not a raw status change.
 PUBLISHED = ("@agent_show", "@agent_loud", "@agent_tint", "@agent_motion", "@agent_glyph", "@agent_busy",
@@ -1887,7 +1887,7 @@ class Spaces(Server):
         self.wait(lambda: self.on("#{session_name}"), "proj")
 
     def test_open_dir_never_takes_a_hidden_name(self):
-        for name in ("stash", "tasks"):
+        for name in ("stash", "pending"):
             d = os.path.join(self.tmp, name)
             os.mkdir(d)
             self.script("open-dir", d, self.client)
@@ -1895,7 +1895,7 @@ class Spaces(Server):
             self.wait(lambda: self.on("#{@space_hidden}|#{?#{@space_index},n,}"), "|n")
         names = self.t("list-sessions", "-F", "#{session_name}").split()
         self.assertNotIn("stash", names)
-        self.assertNotIn("tasks", names)
+        self.assertNotIn("pending", names)
 
     # -- new tab in a chosen space (CMD+SHIFT+T / CMD+SHIFT+R) ----------------
     def no_real_shells(self):

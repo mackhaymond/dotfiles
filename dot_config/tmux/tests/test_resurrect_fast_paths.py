@@ -245,15 +245,15 @@ class RestoreHookTests(ThrowawayServer):
 
     def test_exclusions_are_shell_patterns(self):
         # A matching session exists, so only the exclusion can stop the resume.
-        self.tmux("new-session", "-d", "-s", "ptymcp-1", ";", "new-session", "-d", "-s", "tasks", ";",
-                  "set", "-g", "@resurrect-exclude-sessions", "agents tasks ptymcp-*")
+        self.tmux("new-session", "-d", "-s", "ptymcp-1", ";", "new-session", "-d", "-s", "pending", ";",
+                  "set", "-g", "@resurrect-exclude-sessions", "agents pending ptymcp-*")
         self.wait_for_prompt("ptymcp-1:")
         self.sidecar(dict(pane="ptymcp-1:0.0", tool="claude", session_id="glob", cwd=""),
-                     dict(pane="tasks:0.0", tool="claude", session_id="exact", cwd=""))
+                     dict(pane="pending:0.0", tool="claude", session_id="exact", cwd=""))
         subprocess.run(["bash", str(RESTORE_HOOK)], env=self.env, check=True, capture_output=True, timeout=60)
         log = (self.dir / "assistant-restore.log").read_text()
         self.assertIn("session 'ptymcp-1' is excluded", log)
-        self.assertIn("session 'tasks' is excluded", log)
+        self.assertIn("session 'pending' is excluded", log)
         self.assertFalse(self.stub_log.exists())
 
 
@@ -282,10 +282,10 @@ class AssistantSaveExclusionTests(ThrowawayServer):
         for tool in ("tmux", "jq"):
             (bin_dir / tool).symlink_to(shutil.which(tool))
         rows = [dict(pane=p, tool="claude", session_id=p) for p in
-                ("main:0.0", "ptymcp-1:0.0", "ptymcp-x:2.1", "tasks:0.0", "agents:3.0", "ptymcp:0.0")]
+                ("main:0.0", "ptymcp-1:0.0", "ptymcp-x:2.1", "pending:0.0", "agents:3.0", "ptymcp:0.0")]
         (self.root / "in.json").write_text(json.dumps(dict(timestamp="t", sessions=rows)))
         out = self.dir / "assistant-sessions.json"
-        self.tmux("set", "-g", "@resurrect-exclude-sessions", "agents tasks ptymcp-*")
+        self.tmux("set", "-g", "@resurrect-exclude-sessions", "agents pending ptymcp-*")
         env = dict(self.env, TMUX_ASSISTANT_RESURRECT_PLUGIN=str(plugin), FAKE_STATE=str(state),
                    FAKE_OUTPUT=str(out), FAKE_INPUT=str(self.root / "in.json"),
                    PATH=f"{bin_dir}:/usr/bin:/bin")

@@ -77,7 +77,7 @@ for old, new in PATCHES:
 # jw.DEFAULT_PROCS: claude pid 4242 owns this tty, so no window here is ever
 # GC'd and every one of them has a live agent; only its state decides.
 AGENT_TTY = "/dev/ttys900"
-HIDDEN = ("agents", "tasks", "stash", "scratch", "btop-popup")
+HIDDEN = ("agents", "stash", "scratch", "btop-popup")
 
 
 def A(session, index, state=None, slot=None, **opts):
@@ -264,7 +264,7 @@ class SlotTests(unittest.TestCase):
     def test_linked_window_gets_one_slot_if_any_link_is_visible(self):
         w1 = A("stash", 1, "running"); w1["links"] = ["main"]      # visible via main
         w2 = A("main", 2, "done"); w2["links"] = ["agents", "work"]
-        w3 = A("agents", 3, "running"); w3["links"] = ["tasks"]     # hidden everywhere
+        w3 = A("agents", 3, "running"); w3["links"] = ["scratch"]   # hidden everywhere
         self.env({"@1": w1, "@2": w2, "@3": w3})
         s = self.run_ticks(2)
         # Ordered by the FIRST VISIBLE link: main:1 (@1 via its link), main:2.

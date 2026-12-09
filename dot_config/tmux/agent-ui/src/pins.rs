@@ -900,7 +900,7 @@ pub const KEYS: usize = 9;
 /// set, an agent (a state), never a home, never a delegated child (an external subagent)
 /// ([`crate::view::kid_roots`] over EVERY space: the digits are global, so
 /// every client must agree on them), in a shown session (not the
-/// stash, not agents / tasks / scratch / btop-popup); first pinned first
+/// stash, not agents / scratch / btop-popup); first pinned first
 /// (the pin's time, then the window id's number); each window once.
 pub fn pin_order(snap: &Snapshot) -> Vec<&str> {
     let kids = crate::view::kid_roots(&snap.windows, None);

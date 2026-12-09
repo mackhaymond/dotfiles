@@ -465,13 +465,6 @@ costs only the snapshot itself. It runs at most once per layout change or per
 ~30MB). save.log is capped at 3000 lines, trimmed to 1500. Sidecar archives
 stay at 30.
 
-## Why `tasks` stays excluded
-
-agentd (CuaNotch's task broker) used to recreate the `tasks` session and resume
-its tasks on demand, so restoring those panes would have launched them twice.
-The broker was removed in 2026-12 and nothing creates the session now; the
-name stays on the exclusion list until the hidden-session lists are cleaned up.
-
 ## Failure modes and residual risks
 
 - **Startup restore.** The pre-restore marker hook sits above the tpm line, so

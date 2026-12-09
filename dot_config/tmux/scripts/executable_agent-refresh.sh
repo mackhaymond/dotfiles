@@ -608,7 +608,7 @@ fi
 # Free text last. No state here: that is agent-status's (status_ok). FAMILY:
 # either side of a delegation (the links, not their state).
 FAMILY="#{?#{||:#{@agent_child},#{@agent_parent}},delegated-child,#{?#{@agent_kids},delegating,}}"
-HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents tasks scratch btop-popup pending #{@space_hidden_sessions} }},1,0}"
+HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents scratch btop-popup pending #{@space_hidden_sessions} }},1,0}"
 ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_since}${US}#{@agent_key}${US}${FAMILY}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
 
 all_rows() { tmux list-windows -a -F "$ROW_FMT" 2>/dev/null; }

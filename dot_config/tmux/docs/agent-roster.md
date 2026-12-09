@@ -244,7 +244,7 @@ Shells draw from the SAME pool (one set of letters for agents and shells,
 letter pressed there still goes to that shell.
 
 - **Who has one**: every agent window (an `@agent_state`, in a shown
-  session: not parked, not in `agents`/`tasks`/`scratch`/`btop-popup`),
+  session: not parked, not in `agents`/`scratch`/`btop-popup`),
   idle ones included, AND every shell of every space (a window without an
   `@agent_state` in a session that is not `@space_hidden`). Never a space's
   home window (`@space_home`: the space itself, reached by ⌘N), never a
@@ -326,7 +326,7 @@ letters above).
   the watcher's rule: you went to answer it and its turn has not resumed
   yet; a junk or empty stamp never counts, and once the stamp is 601 s old,
   say after answering No, the agent is plain idle and lets its number go),
-  in a session outside agent-jump.sh's `EXCLUDE` (agents, tasks,
+  in a session outside agent-jump.sh's `EXCLUDE` (agents,
   stash, scratch, btop-popup). The answered agent stays on the Active tab
   with its number (drawn as idle `○`) and is never folded into the
   sidebar's idle line, so jumping to a question never costs it its number;
@@ -498,7 +498,7 @@ covers the WezTerm side and the rules the sidebar shares with the menu.
   ⌥⇧V's cycle, see [Dormant spaces](#dormant-spaces-layoutrs-dormant-spaces-sidebarfoldrs)).
   Unset, the scope is `space` when `@spaces` is `on` (exactly `on`,
   spaces.conf's test), else `all`. The scope in effect is `all` whenever the
-  client's session is unknown, one of the hidden ones (`agents`, `tasks`,
+  client's session is unknown, one of the hidden ones (`agents`,
   `scratch`, `btop-popup`) or `stash`, none of which is a space. In space
   scope the header's counts are that session's and the agents section
   (`agents  this space`, else `by space`) holds only the client's session's
