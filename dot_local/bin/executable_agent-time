@@ -248,9 +248,10 @@ def model_family(m):
 def fmt_min(m):
     if m < 1:
         return "<1m"
+    m = round(m)  # round first: 59.6 is "1h", not "60m"
     if m < 60:
-        return f"{round(m)}m"
-    h, mm = divmod(round(m), 60)
+        return f"{m}m"
+    h, mm = divmod(m, 60)
     return f"{h}h{mm:02d}" if mm else f"{h}h"
 
 

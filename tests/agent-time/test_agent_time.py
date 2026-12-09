@@ -108,6 +108,12 @@ class Prior(Base):
         self.run_at("done", expect=1)  # nothing open
         self.run_at("etr", "--pct", "150", expect=2)
 
+    def test_fmt_min_rounds_before_picking_the_unit(self):
+        self.assertEqual(AT.fmt_min(0.4), "<1m")
+        self.assertEqual(AT.fmt_min(59.4), "59m")
+        self.assertEqual(AT.fmt_min(59.6), "1h")  # was "60m"
+        self.assertEqual(AT.fmt_min(90), "1h30")
+
 
 class Flow(Base):
     def test_start_etr_done_wall_clock(self):
