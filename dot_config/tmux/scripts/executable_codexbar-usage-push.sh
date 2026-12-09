@@ -35,6 +35,13 @@ PENDING="$CACHE_DIR/push.pending"
 # rate_limit_error often enough to hold the numbers still for minutes.
 MIN_GAP=60
 LOCK_STALE=120    # a holder older than this is dead; take the lock
+# A LIVE holder past this is hung (a fetch stuck on codexbar or the Keychain)
+# and loses the lock anyway. A pass re-stamps started_at, then sleeps at most
+# MIN_GAP and runs one --refresh, which the status script itself bounds by its
+# own LOCK_STALE_SECONDS (120 s: past that it calls a --refresh run dead).
+# Twice that pass (360 s) leaves room even if a re-stamp were missed.
+FETCH_MAX=120
+LOCK_MAX=$(( 2 * (MIN_GAP + FETCH_MAX) ))
 
 [[ -x "$SRC" ]] || exit 0
 mkdir -p "$CACHE_DIR" 2>/dev/null || exit 0
@@ -50,20 +57,92 @@ provider() {
   printf '%s' "${p:-claude}"
 }
 
-acquire() {
-  if mkdir "$LOCK" 2>/dev/null; then
-    printf '%s\n' "$(now)" >"$LOCK/started_at" 2>/dev/null || true
+dir_mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null; }
+
+# stamp: the lock holds our pid (written first, with a builtin, so the
+# pid-alive guard protects it as early as possible) and when this pass began.
+# The pid is written noclobber: a pid file already there means this is no
+# longer the dir we made (moved aside and replaced), and it is not ours to
+# overwrite.
+stamp() {
+  local rc
+  set -C
+  printf '%s\n' "$$" >"$LOCK/pid" 2>/dev/null
+  rc=$?
+  set +C
+  (( rc == 0 )) || return 1
+  printf '%s\n' "$(now)" >"$LOCK/started_at" 2>/dev/null || return 1
+}
+
+# is_stale DIR: is the lock in DIR abandoned? Modelled on the status script's
+# clear_stale_lock_if_needed.
+#   - pid recorded and alive: live while started_at is under LOCK_MAX (a
+#     holder's pass can sleep MIN_GAP and fetch, past LOCK_STALE), unless the
+#     pid was reused by an unrelated process past LOCK_STALE. Past LOCK_MAX
+#     it is hung and the lock is taken; it is not signalled: TERM would end
+#     only this wrapper, not the stuck --refresh under it, and the status
+#     script's own lock already keeps a second --refresh from fetching
+#     alongside that one. Its release cannot remove the new holder's lock.
+#   - pid recorded and dead: stale (a killed session mid-fetch).
+#   - nothing recorded yet: an acquirer between its mkdir and its writes. The
+#     dir's own mtime (set by that mkdir) decides, with a 2 s grace. Reading
+#     a missing started_at as 0 broke exactly these live locks.
+#   - started_at but no pid (a lock from before pids): age past LOCK_STALE.
+is_stale() {
+  local dir="$1" pid started mtime
+  pid="$(cat "$dir/pid" 2>/dev/null || true)"
+  started="$(cat "$dir/started_at" 2>/dev/null || true)"
+  if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )); then
+    kill -0 "$pid" 2>/dev/null || return 0
+    [[ "$started" =~ ^[0-9]+$ ]] || return 1        # between its two writes
+    (( $(now) - started > LOCK_MAX )) && return 0
+    (( $(now) - started > LOCK_STALE )) || return 1
+    [[ "$(ps -p "$pid" -o command= 2>/dev/null)" == *codexbar-usage-push* ]] && return 1
     return 0
   fi
-  # Someone holds it. Dead holder (a killed session mid-fetch) or live one?
-  local started
-  started="$(cat "$LOCK/started_at" 2>/dev/null || echo 0)"
-  [[ "$started" =~ ^[0-9]+$ ]] || started=0
-  if (( $(now) - started > LOCK_STALE )); then
-    rm -rf "$LOCK" 2>/dev/null
-    mkdir "$LOCK" 2>/dev/null && printf '%s\n' "$(now)" >"$LOCK/started_at" && return 0
+  if [[ "$started" =~ ^[0-9]+$ ]]; then
+    (( $(now) - started > LOCK_STALE ))
+    return
   fi
-  return 1
+  mtime="$(dir_mtime "$dir")"
+  [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+  (( $(now) - mtime > 2 ))
+}
+
+acquire() {
+  # A failed stamp removes the lock only if it holds our pid (release): it may
+  # have been moved aside and replaced by now. An empty dir left behind goes
+  # stale on its mtime.
+  if mkdir "$LOCK" 2>/dev/null; then
+    stamp || { release; return 1; }
+    return 0
+  fi
+  # Someone holds it. Dead holder or live one?
+  is_stale "$LOCK" || return 1
+  # Break it by moving it aside, then judge what was MOVED: another breaker
+  # may have replaced the stale lock with its own fresh one between our look
+  # and our mv. If what we moved is live, put it back and stand down.
+  local aside="$LOCK.stale.$$"
+  mv "$LOCK" "$aside" 2>/dev/null || return 1
+  if ! is_stale "$aside"; then
+    # macOS mv has no atomic rename-unless-exists: should a third process
+    # mkdir the lock between this test and the mv, the put-back nests inside
+    # that new lock, and its holder's rm -rf removes it with the lock.
+    [[ -e "$LOCK" ]] || mv "$aside" "$LOCK" 2>/dev/null
+    rm -rf "$aside" 2>/dev/null
+    return 1
+  fi
+  rm -rf "$aside" 2>/dev/null
+  mkdir "$LOCK" 2>/dev/null || return 1
+  stamp || { release; return 1; }
+  return 0
+}
+
+# release: remove the lock only while it is still ours. Unconditional removal
+# let a holder whose lock had been broken delete the new holder's lock.
+release() {
+  [[ "$(cat "$LOCK/pid" 2>/dev/null || true)" == "$$" ]] && rm -rf "$LOCK" 2>/dev/null
+  return 0
 }
 
 if ! acquire; then
@@ -74,12 +153,15 @@ if ! acquire; then
 fi
 # This is a short-lived script, not a persistent shell: an EXIT trap here
 # fires when THIS process ends, which is the right moment.
-trap 'rm -rf "$LOCK"' EXIT
+trap release EXIT
 
 PROVIDER="$(provider)"
 
 for pass in 1 2; do
   rm -f "$PENDING"
+  # Each pass is a fresh start for the staleness clock.
+  [[ "$(cat "$LOCK/pid" 2>/dev/null || true)" == "$$" ]] &&
+    printf '%s\n' "$(now)" >"$LOCK/started_at" 2>/dev/null
 
   # The script's backoff: "fail_count next_allowed". It is written on failure
   # and cleared on success or by prefix+u, and --refresh ignores it — so it
