@@ -1803,7 +1803,9 @@ def human_age(sec):
         return "%d days" % (sec // 86400)
     if sec >= 2 * 3600:
         return "%d hours" % (sec // 3600)
-    return "1 minute" if 60 <= sec < 120 else "%d minutes" % (sec // 60)
+    if sec < 60:
+        return "under a minute"
+    return "1 minute" if sec < 120 else "%d minutes" % (sec // 60)
 
 
 def watchdog_notify(title, text):

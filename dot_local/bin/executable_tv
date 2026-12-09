@@ -809,7 +809,7 @@ def fire_key(ctx, name):
                  f"(or turn on ADB: tv pair --adb --tv {ctx.tv['id']})")
         fire_off(ctx) if power == "PowerOn" else fire_power_on(ctx)
     else:
-        fail(f"{name} isn't a Fire TV key (Fire TV keys: {', '.join(FIRE_ACTIONS)}, play)")
+        raise TVError(f"{name} isn't a Fire TV key (Fire TV keys: {', '.join(FIRE_ACTIONS)}, play)", code="usage")
 
 
 def fire_keys(ctx, names):

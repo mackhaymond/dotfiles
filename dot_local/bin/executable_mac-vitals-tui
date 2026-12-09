@@ -2070,7 +2070,10 @@ class VitalsApp(App[None]):
             l.line(err_text(st))
         elif isinstance(st, dict):
             fine = bool(st.get("healthy")) and not self.is_stale()
-            l.kv("state", "healthy" if fine else "NOT healthy", "bold " + (GREEN if fine else RED))
+            if not fine and st.get("just_woke"):
+                l.kv("state", "just woke", "bold " + YELLOW)
+            else:
+                l.kv("state", "healthy" if fine else "NOT healthy", "bold " + (GREEN if fine else RED))
             l.kv("last sample", when(st.get("last_ts"), True))
             l.kv("first sample", when(st.get("first_ts")))
             l.kv("samples", format(st.get("samples"), ",") if isnum(st.get("samples")) else "—")
