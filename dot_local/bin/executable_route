@@ -23,8 +23,11 @@ With no target: a new desk tab, always.
 Options (before TEXT):
   --to PANE        an existing tab (letter, @handle, %id): send and stay;
                    `active`: the agent tab of the active window of the most
-                   recently active client (not a home, a shell or a hidden
-                   session: else exit 4, nothing kept)
+                   recently active terminal client ("resolved": "active");
+                   on a home, a shell, a hidden session or a window with no
+                   live agent pane, the agent tab that client was most
+                   recently on, by nav.sh's history ("resolved": "recent");
+                   none: exit 4, reason no_agent, nothing kept
   --in SPACE|DIR   a new tab there: a space, a folder (also a name under
                    $ROUTE_FOLDER_ROOTS or zoxide's); not found: ask Claude
   --new            a new desk tab
@@ -46,10 +49,15 @@ Options (before TEXT):
                    --draft: a newline, the text, then Enter (one prompt with
                    whatever is in the box); otherwise exactly a plain --to send
   --show           (with --new --draft) switch Mack's terminal to the new tab
-                   as soon as it exists, before its box is ready
+                   as soon as it exists, before its box is ready; only if
+                   that client still shows the window it showed before the
+                   launch (JSON "shown": true|false)
   --then TEXT      (with --draft) a second paste right after the draft, after
                    a space, also unsent: an appshot's "(window text: FILE)",
-                   so the picture path arrives alone and Claude attaches it
+                   so the picture path arrives alone and Claude attaches it.
+                   One line, at most 2000 UTF-16 units (else usage, exit 2);
+                   kept with a kept draft; a tmux-mcp that does not echo
+                   "then" is old_server (exit 1, nothing typed)
   --no-keep        a non-delivery keeps nothing and posts no receipt
                    (except "Maybe sent"); JSON adds "kept": false
   --expect-pane-pid N
@@ -72,9 +80,10 @@ DRAFTS (Mack only; an agent or an unknown caller is refused, exit 4, kept):
                                 idle or working, empty box or not (after one
                                 space when it has text). Refused, nothing
                                 typed: a dialog or menu showing, copy mode,
-                                held messages, not an agent tab, a multi-line
-                                text with bracketed paste off, a leading
-                                / ! # into an EMPTY box. PANE may be `active`:
+                                held messages (kept, exit 3); not an agent
+                                tab, a multi-line text with bracketed paste
+                                off, a leading / ! # into an EMPTY box
+                                (refused, exit 4). PANE may be `active`:
                                 the agent tab Mack is on, else the one he was
                                 last on ("resolved": "active" | "recent");
                                 none: exit 4, reason no_agent
@@ -88,7 +97,11 @@ DRAFTS (Mack only; an agent or an unknown caller is refused, exit 4, kept):
                                 / ! # is fine here (not the prompt's start)
   Only --new --draft records drafted/<pane>.json (0600: pane, pane pid,
   agent pid, time; never the text); a later --draft into that tab leaves it.
-  A kept draft ask is retried as a draft. --undo of a --new --draft tab
+  A paste that went out before tmux-mcp failed (its unsubmitted /
+  maybe_pasted) is never "not typed": a draft is outcome maybe_drafted, a
+  send or append outcome unsubmitted reason maybe_sent (retry needs
+  --force), exit 3, "server_reason": "maybe_pasted".
+  A kept draft ask is retried as a draft (with its --then). --undo of a --new --draft tab
   under 10 minutes closes it like any new tab; a draft into an existing tab
   can't be unsent.
 
@@ -120,12 +133,14 @@ NEW TABS get the ask as their launch prompt by file (agent-launch.sh start
 
 Exit codes: 0 delivered (sent, messaged, started, asked, drafted); 3 kept: nothing
 sent, try later (the tab is busy, has a dialog or a draft, a restore is
-running; or typed but not submitted); 4 refused (no such tab, not an agent,
+running; or typed but not submitted, or maybe typed: maybe_drafted /
+maybe_sent); 4 refused (no such tab, not an agent,
 stale, the caller's own tab, a leading / ! #, a consequential verb, unknown
 caller, an agent's new-space request or undo of another's route, a kept text
 changed on disk); 1 error (tmux-mcp unreachable, a lost answer, a launch failed); 2
-usage. Every outcome but 0, 2 and an unsubmitted send (the text is in the
-tab's box already) keeps the ask (`route --drafts`).
+usage. Every outcome but 0, 2 and an unsubmitted send whose Enter was
+withheld (not_submitted: the text is in the tab's box already) keeps the ask
+(`route --drafts`).
 
 State ($ROUTE_STATE_DIR, default ~/.local/state/route, 0700): route.jsonl
 (one line per route, 0600: who, where, how, the outcome, the text's sha1 and
@@ -282,6 +297,21 @@ def lead_of(text):
     return {"/": "slash", "!": "bang", "#": "hash"}.get(c)
 
 
+THEN_MAX = 2000  # tmux-mcp's cap on `then`, in UTF-16 code units (JavaScript's length)
+
+
+def then_problem(s):
+    """Why s can't be a --then (one line, at most THEN_MAX UTF-16 units once
+    trimmed, no control characters), or None: tmux-mcp's own check."""
+    if not isinstance(s, str) or not s.strip():
+        return "one line of text, not empty"
+    if re.search(r"[\x00-\x1f\x7f]", s):
+        return "one line of text, no control characters"
+    if len(s.strip().encode("utf-16-le", "surrogatepass")) // 2 > THEN_MAX:
+        return "at most %d characters (UTF-16 units)" % THEN_MAX
+    return None
+
+
 def warn(msg):
     print("route: " + msg, file=sys.stderr)
 
@@ -399,7 +429,8 @@ def flag_on(v):
 def agent_tab(target):
     """The agent pane of window target (a session id: its active window; or a
     window id), or None when it is not an agent tab in a visible space (a
-    shell, a home, a hidden session, gone)."""
+    shell, a home, a hidden session, gone) or has no live agent pane in it (a
+    dead pane, or only shells while an @agent_state lingers)."""
     fields = ["#{window_id}", "#{session_name}", "#{@space_home}", "#{@space_hidden}", "#{@agent_state}"]
     w = (TM.out("display-message", "-p", "-t", target, US.join(fields)) or "").rstrip("\n").split(US)
     if len(w) != len(fields) or not w[0].startswith("@"):
@@ -407,12 +438,26 @@ def agent_tab(target):
     wid, sname, home, hid, state = w
     if sname in hidden_names() or flag_on(hid) or flag_on(home) or not state:
         return None
-    panes = [p for p in all_panes() if p["window_id"] == wid]
-    if not panes:
+    agents = [p for p in all_panes() if p["window_id"] == wid and p["pane_dead"] != "1"
+              and p["pane_current_command"] not in SHELLS]
+    if not agents:
         return None
-    agents = [p for p in panes if p["pane_current_command"] not in SHELLS]
-    pick = agents if len(agents) == 1 else sorted(panes, key=lambda p: int(p["pane_index"] or 0))
-    return pick[0]
+    # A split window: its one non-shell pane, else the first of them.
+    return sorted(agents, key=lambda p: int(p["pane_index"] or 0))[0]
+
+
+def tmux_clients():
+    """The attached tmux clients that are terminals (never a control-mode
+    client, which has no screen of Mack's): [{activity, name, sid, where}],
+    where = "<session_id>:<window_id>", the window it shows now."""
+    o = TM.out("list-clients", "-F", US.join(["#{client_activity}", "#{client_name}", "#{client_control_mode}",
+                                              "#{session_id}", "#{window_id}"]))
+    rows = []
+    for line in (o or "").splitlines():
+        p = line.split(US)
+        if len(p) == 5 and p[0].isdigit() and p[1] and p[2] != "1" and p[3].startswith("$"):
+            rows.append({"activity": int(p[0]), "name": p[1], "sid": p[3], "where": p[3] + ":" + p[4]})
+    return rows
 
 
 def nav_recent(client):
@@ -438,16 +483,12 @@ def resolve_active():
     ("active"). A shell, a home or a hidden session instead: the agent tab
     that client was most recently on, by its back/forward history ("recent").
     (pane row, "active" | "recent"); Fail(4, reason no_agent) when there is
-    none: nothing done, nothing kept."""
-    o = TM.out("list-clients", "-F", US.join(["#{client_activity}", "#{client_name}", "#{session_id}"]))
-    rows = []
-    for line in (o or "").splitlines():
-        p = line.split(US)
-        if len(p) == 3 and p[0].isdigit() and p[2].startswith("$"):
-            rows.append((int(p[0]), p[1], p[2]))
+    none: nothing done, nothing kept. Control-mode clients never count."""
+    rows = tmux_clients()
     if not rows:
         raise Fail(EXIT_REFUSED, "no tmux client is attached: there is no active tab", reason="no_agent")
-    _, client, sid = max(rows)
+    c = max(rows, key=lambda r: (r["activity"], r["name"]))
+    client, sid = c["name"], c["sid"]
     pane = agent_tab(sid)
     if pane:
         return pane, "active"
@@ -1141,6 +1182,8 @@ class Route:
              "req": self.req}
         if self.mode != "send":
             d["mode"] = self.mode          # a retry drafts (or adds to a draft) again, never sends
+        if self.mode == "draft" and THEN:
+            d["then"] = THEN               # and pastes its --then again after it
         write_private(p, json.dumps(d))
         self.res["draft"] = p
         return p
@@ -1195,7 +1238,7 @@ class Route:
                      "req": os.path.relpath(self.req, STATE) if self.req else None}
             for k in ("how", "mode", "target", "decision", "reason", "pane", "pane_pid", "window", "handle", "letter",
                       "space", "dir", "agent", "server_id", "starts_with", "created", "draft", "retried",
-                      "caller_reason", "caller_handle"):
+                      "caller_reason", "caller_handle", "server_reason"):
                 if self.res.get(k) is not None:
                     entry[k] = os.path.relpath(self.res[k], STATE) if k == "draft" else self.res[k]
             log(entry)
@@ -1331,6 +1374,9 @@ class Route:
         if smode != "send" and dry.get("pane") and dry.get("mode") != smode:
             # An older tmux-mcp ignores "mode": its real send would submit.
             return self.old_server(smode, tgt, ppid)
+        if smode == "draft" and THEN and dry.get("pane") and dry.get("then") is not True:
+            # One that does not echo "then" would drop the second paste.
+            return self.old_server(smode, tgt, ppid, what="then (--then)")
         if dry.get("outcome") == "refused":
             reason = dry.get("reason") or "refused"
             if reason == NOT_MACK:
@@ -1395,6 +1441,8 @@ class Route:
                 return self.finish("sent", EXIT_OK, "sent to %s after its draft, as one prompt (%s)" % (letter, where))
             notify(self.client, "ok", "Sent to %s" % letter, "%s · can't be unsent" % (tab_where(info) or letter))
             return self.finish("sent", EXIT_OK, "sent to %s (%s)" % (letter, where))
+        if out == "unsubmitted" and r.get("reason") == "maybe_pasted":
+            return self.maybe_typed(smode, letter, tgt, ppid)
         if out == "unsubmitted":
             notify(self.client, "warn", "Typed into %s, not sent" % letter, "⏎ there to send · ⌥W %s" % letter)
             return self.finish("unsubmitted", EXIT_KEPT, "typed into %s but not submitted: press ⏎ there" % letter,
@@ -1413,6 +1461,27 @@ class Route:
                action=self.retry_action())
         return self.finish("failed", EXIT_ERR, "not sent to %s: tmux-mcp %s (%s); %s"
                            % (letter, out, r.get("reason") or "?", self.kept_hint()), reason=r.get("reason") or "error")
+
+    def maybe_typed(self, smode, who, tgt, ppid, prefix=""):
+        """tmux-mcp's unsubmitted / maybe_pasted: a paste had gone out when
+        something failed, so the text may or may not be in the box (a send or
+        append: maybe even submitted). Never "not typed": a caller must not
+        send it again. Exit 3; kept as maybe_drafted (a draft) or maybe_sent
+        (its retry needs --force); "server_reason": "maybe_pasted"."""
+        self.res["server_reason"] = "maybe_pasted"
+        if smode == "draft":
+            self.keep_draft("maybe_drafted", "tab", tgt, ppid)
+            notify(self.client, "warn", "Maybe drafted into %s" % who, "check its box before putting it there again")
+            return self.finish("maybe_drafted", EXIT_KEPT, "%smay be in %s's box: the paste went out, then tmux-mcp "
+                               "failed (maybe_pasted); check there; %s" % (prefix, who, self.kept_hint()),
+                               reason="maybe_drafted")
+        self.keep_draft("maybe_sent", "tab", tgt, ppid)
+        # Shown even under --no-keep, like every "Maybe sent".
+        notify(self.client, "warn", "Maybe sent to %s" % who, "check %s before sending it again" % who, always=True)
+        again = "" if NO_KEEP else ", route --retry %s --force sends it again" % self.kept_id
+        return self.finish("unsubmitted", EXIT_KEPT, "may have been typed into %s, maybe submitted: the paste went "
+                           "out, then tmux-mcp failed (maybe_pasted); check there; %s%s"
+                           % (who, self.kept_hint(), again), reason="maybe_sent")
 
     def refused(self, reason, letter, r, tgt, ppid):
         self.keep_draft(reason, "tab", tgt, ppid)
@@ -1440,12 +1509,12 @@ class Route:
                            % (MODE_FLAG.get(self.mode, self.mode), self.author_label(), self.kept_hint()),
                            reason="not_mack_draft")
 
-    def old_server(self, smode, target, pane_pid):
+    def old_server(self, smode, target, pane_pid, what=None):
         self.keep_draft("old_server", "tab", target, pane_pid)
         if not self.dry:
             notify(self.client, "error", "Not drafted", "tmux-mcp is too old for drafts · the ask is kept")
-        return self.finish("failed", EXIT_ERR, "tmux-mcp has no %s mode (an older server? restart it): nothing "
-                           "typed; %s" % (smode, self.kept_hint()), reason="old_server")
+        return self.finish("failed", EXIT_ERR, "tmux-mcp has no %s (an older server? restart it): nothing "
+                           "typed; %s" % (what or "%s mode" % smode, self.kept_hint()), reason="old_server")
 
     def message_fallback(self, spec, pane, ppid, info):
         """Not Mack: an ordinary peer-labelled message_agent, never a typed
@@ -1588,6 +1657,10 @@ class Route:
             argv = words("ROUTE_LAUNCH", "@launch_sh", os.path.join(SCRIPTS, "agent-launch.sh")) + \
                 ["start"] + pf + (["--agent", self.a.agent] if self.a.agent else []) + \
                 ["--", sid, place["dir"]]
+        # --show: the terminal to turn, and the window it shows, read BEFORE
+        # the launch (which takes hundreds of ms, up to 60 s): it is turned
+        # only if it still shows that window once the tab exists.
+        show_from = self.show_client() if SHOW and self.mode == "draft" else None
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=TM.env(), stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as e:
@@ -1609,14 +1682,7 @@ class Route:
             if SHOW and info.get("pane_id"):
                 # --show: Mack's terminal turns to the new tab now, while its
                 # box is still coming up (an appshot must not feel slow).
-                c = self.client
-                if not c:
-                    rows = [l.split(US) for l in (TM.out("list-clients", "-F", US.join(
-                        ["#{client_activity}", "#{client_name}", "#{client_control_mode}"])) or "").splitlines()]
-                    rows = [r for r in rows if len(r) == 3 and r[2] != "1" and r[1]]
-                    c = max(rows, key=lambda r: int(r[0] or 0))[1] if rows else ""
-                if c:
-                    TM.run("switch-client", "-c", c, "-t", info["pane_id"])
+                self.show(show_from, info["pane_id"])
         where = "on the desk" if kind == "desk" else "in %s" % place["space"]
         if kind == "revive":
             where += " (reopened)"
@@ -1630,12 +1696,33 @@ class Route:
         return self.finish("started", EXIT_OK, "started %s %s (%s)" % (who, where, wid)
                            + ("" if self.mack else ", marked as routed by an agent"))
 
+    def show_client(self):
+        """--show, before the launch: the client to turn (--client, else the
+        most recently active terminal client) and the window it shows now:
+        {activity, name, sid, where}, or None (no such client attached)."""
+        rows = tmux_clients()
+        if self.client:
+            rows = [r for r in rows if r["name"] == self.client]
+        return max(rows, key=lambda r: (r["activity"], r["name"])) if rows else None
+
+    def show(self, before, pane):
+        """--show, once the tab exists: switch the client chosen before the
+        launch to it, only while that client still shows the window it showed
+        then (its activity may have changed by typing; the window is the
+        test). Moved, or gone: left where Mack is. JSON "shown": true|false."""
+        now_on = next((r for r in tmux_clients() if before and r["name"] == before["name"]), None)
+        ok = bool(now_on and now_on["where"] == before["where"])
+        if ok:
+            ok = TM.run("switch-client", "-c", before["name"], "-t", pane).returncode == 0
+        self.res["shown"] = ok
+
     def draft_into_new(self, info, who, where, wid):
         """--new --draft, once the tab is up: wait (dry runs of /route/typed
-        mode draft, every DRAFT_POLL_S, at most DRAFT_WAIT_S) until its agent
-        is known, idle, and shows an empty prompt box; then paste the ask
-        there, unsent. Not ready in time: the tab stays, the ask is kept,
-        pinned to that tab (a retry drafts it there), exit 3."""
+        mode draft, every DRAFT_POLL_S, at most DRAFT_WAIT_S) until it answers
+        would_draft (its agent known, no dialog, a prompt box on screen: any
+        box, empty or with text, like any --draft); then paste the ask there,
+        unsent. Not ready in time: the tab stays, the ask is kept, pinned to
+        that tab (a retry drafts it there), exit 3."""
         pane, ppid = (info or {}).get("pane_id"), (info or {}).get("pane_pid")
         if not pane:
             self.keep_draft("launch_failed", "none", None)
@@ -1675,6 +1762,8 @@ class Route:
             first = False
             if dry.get("pane") and dry.get("mode") != "draft":
                 return self.old_server("draft", pane, ppid)
+            if THEN and dry.get("pane") and dry.get("then") is not True:
+                return self.old_server("draft", pane, ppid, what="then (--then)")
             if dry.get("outcome") == "would_draft" and dry.get("pane") == pane:
                 break
             reason = dry.get("reason") or dry.get("outcome") or "?"
@@ -1718,6 +1807,11 @@ class Route:
                 self.mack = False
                 return self.not_mack_draft("tab", pane, ppid)
             return self.refused(r.get("reason") or "refused", who, r, pane, ppid)
+        if out == "unsubmitted":
+            # maybe_pasted: the paste went out, then tmux-mcp failed. It may be
+            # in the box, so this tab may be the appshot tab: recorded.
+            save_record(pane, ppid, dry.get("pid"), self.id)
+            return self.maybe_typed("draft", who, pane, ppid, prefix="started %s %s (%s); the draft " % (who, where, wid))
         self.keep_draft("failed", "tab", pane, ppid)
         notify(self.client, "error", "Not drafted into %s" % who, "tmux-mcp: %s · the ask is kept" % (r.get("reason") or "failed"),
                action=self.retry_action())
@@ -1943,7 +2037,9 @@ def do_retry(a):
     now), or its place. A not-mack ask stays not-mack, whoever retries it.
     The draft is claimed by an atomic rename first, so two clicks send once;
     it goes once the new route has delivered the ask or kept it again (as a
-    new draft), and comes back otherwise."""
+    new draft), and comes back otherwise. A kept draft's then (--then) is
+    pasted again after it."""
+    global THEN
     if not re.fullmatch(r"[0-9A-Za-z-]+", a.retry):
         raise Fail(EXIT_USAGE, "no kept ask %s" % a.retry)
     ddir = os.path.join(STATE, "drafts")
@@ -1975,6 +2071,13 @@ def do_retry(a):
         give_back()
         raise Fail(EXIT_REFUSED, "the ask %s may already have been sent to %s: check there; --force sends it again"
                    % (a.retry, d.get("target")))
+    if d.get("then") is not None:
+        # A kept draft's --then goes with it again (checked as --then is).
+        why = then_problem(d["then"]) if d.get("mode") == "draft" else "--then goes with a draft"
+        if why:
+            give_back()
+            raise Fail(EXIT_REFUSED, "not retried: the kept ask %s has a bad then (%s)" % (a.retry, why))
+        THEN = d["then"].strip()
     try:
         if not a.dry_run:
             prune()
@@ -2167,10 +2270,6 @@ def main(argv=None):
     global NO_KEEP, THEN, SHOW
     NO_KEEP = bool(a.no_keep)
     SHOW = bool(a.show and a.new and a.draft)
-    if a.then is not None:
-        if not a.draft or not a.then.strip() or len(a.then) > 2000 or re.search(r"[\x00-\x1f\x7f]", a.then):
-            p.error("--then: one line of text, with --draft")
-        THEN = a.then.strip()
 
     def term(*_):
         raise KeyboardInterrupt  # a caller's kill: handled like ^C (a box wait keeps its ask, logs a line)
@@ -2191,6 +2290,11 @@ def main(argv=None):
             raise Fail(EXIT_USAGE, "--draft needs --new or --to PANE")
         if a.onto_draft and not a.to:
             raise Fail(EXIT_USAGE, "--onto-draft needs --to PANE")
+        if a.then is not None:
+            why = then_problem(a.then) if a.draft else "it goes with --draft"
+            if why:
+                raise Fail(EXIT_USAGE, "--then: %s" % why)
+            THEN = a.then.strip()
         if a.drafts:
             res = do_drafts(a)
         elif a.undo is not None:

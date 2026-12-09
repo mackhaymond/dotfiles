@@ -21,6 +21,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -67,6 +68,8 @@ if kind == "launch":
     print(agent_window(sid + ":", cwd))
 elif kind == "desk":
     os.makedirs(os.environ["DESK_DIR"], exist_ok=True)
+    if os.environ.get("STUB_CLIENTS_AFTER"):         # Mack moves while the tab is being made
+        shutil.copyfile(os.environ["STUB_CLIENTS_AFTER"], os.environ["FAKE_CLIENTS"])
     print(agent_window("=main:", os.environ["DESK_DIR"]))
 elif kind == "space" and args[0] == "revive":
     if os.environ.get("STUB_FAIL_REVIVE"):
@@ -107,6 +110,8 @@ class StubMCP(http.server.ThreadingHTTPServer):
         self.any_pane = False   # a %id the test never registered (a new tab) is a pane too
         self.hang = 0           # seconds every mode-draft dry run stalls before answering
         self.hang_real = 0      # the same for real mode-draft calls
+        self.no_then = False    # a server that drops "then" without echoing it
+        self.real_all = {}      # response overrides for every real call (a new tab's pane too)
 
     def not_mack(self, handle="peer"):
         self.caller = {"ok": True, "mack": False, "reason": "caller_not_user", "handle": handle, "pane": "%77"}
@@ -117,7 +122,9 @@ class StubMCP(http.server.ThreadingHTTPServer):
         base = {"id": uuid.uuid4().hex[:12]}
         if not pane:
             return dict(base, ok=False, outcome="refused", reason="no_target", detail="no pane %s" % spec)
-        lead = body["text"].lstrip(" \t\r\n")[:1]
+        # As tmux-mcp's startsWith: a picture path alone (an appshot) is none.
+        lead = "" if re.fullmatch(r"/\S+\.(?:png|jpe?g|gif|webp|heic)", body["text"].strip(), re.I) \
+            else body["text"].lstrip(" \t\r\n")[:1]
         mode = body.get("mode", "send")
         where = dict(base, pane=pane, handle="h-" + pane[1:], loc="x:1.1", kind="claude", session_id="sid",
                      pid=PID, starts_with={"/": "slash", "!": "bang", "#": "hash"}.get(lead))
@@ -126,6 +133,8 @@ class StubMCP(http.server.ThreadingHTTPServer):
         draft = mode == "draft" and not self.old
         if draft:
             where["box"] = "text" if pane in self.box_text else "empty"
+        if body.get("then") and not self.old and not self.no_then:
+            where["then"] = True
         if mode == "append" and not self.old:
             if pane in self.no_draft:
                 return dict(where, ok=False, outcome="refused", reason="no_draft", detail="its box is empty")
@@ -142,6 +151,7 @@ class StubMCP(http.server.ThreadingHTTPServer):
         if body.get("expect_pid") not in (None, PID):
             return dict(where, ok=False, outcome="refused", reason="stale", detail="pid")
         r = dict(where, ok=True, outcome="drafted" if draft else "sent", detail="typed")
+        r.update(self.real_all)
         r.update(self.real.get(pane, {}))
         return r
 
@@ -1343,8 +1353,11 @@ class Drafts(RouteHarness):
         # tmux list-clients answers from FAKE_CLIENTS when set (the private
         # server has no client attached); everything else is the real tmux.
         self.wrap = self.root / "tmuxwrap.sh"
+        # switch-client (--show) is recorded to FAKE_SWITCHES when set: there
+        # is no client to switch.
         self.wrap.write_text('#!/bin/sh\nif [ "$1" = list-clients ] && [ -n "$FAKE_CLIENTS" ]; then cat "$FAKE_CLIENTS"; '
-                             'exit 0; fi\nexec %s "$@"\n' % REAL_TMUX)
+                             'exit 0; fi\nif [ "$1" = switch-client ] && [ -n "$FAKE_SWITCHES" ]; then '
+                             'echo "$*" >> "$FAKE_SWITCHES"; exit 0; fi\nexec %s "$@"\n' % REAL_TMUX)
         self.wrap.chmod(0o755)
 
     def js(self, r):
@@ -1460,9 +1473,22 @@ class Drafts(RouteHarness):
         [real] = self.srv.typed_calls(False)
         self.assertEqual(real["mode"], "draft")
 
-    def clients(self, *rows):
-        f = self.root / "clients.txt"
-        f.write_text("".join("\x1f".join(r) + "\n" for r in rows))
+    def client_rows(self, *rows):
+        """list-clients' answer as route asks for it: activity, name, control
+        mode, session id, window id. A row is (activity, name, sid[, window
+        (default: that session's active window)[, control mode ("0")]])."""
+        out = []
+        for r in rows:
+            act, name, sid = r[:3]
+            win = r[3] if len(r) > 3 and r[3] else \
+                self.t("display-message", "-p", "-t", sid, "#{window_id}").strip()
+            ctl = r[4] if len(r) > 4 else "0"
+            out.append("\x1f".join((act, name, ctl, sid, win)) + "\n")
+        return "".join(out)
+
+    def clients(self, *rows, name="clients.txt"):
+        f = self.root / name
+        f.write_text(self.client_rows(*rows))
         return {"ROUTE_TMUX": str(self.wrap), "FAKE_CLIENTS": str(f)}
 
     def sid(self, session):
@@ -1861,6 +1887,173 @@ class Drafts(RouteHarness):
         r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"c", **env), 3)
         res = self.js(r)
         self.assertEqual((res["target"], res["letter"], res["title"], res["pane"]), ("active", "k", "Fix the blink", pane))
+
+    # -- review round 3
+
+    MAYBE = {"ok": False, "outcome": "unsubmitted", "reason": "maybe_pasted", "detail": "exit 1: timed out"}
+
+    def test_a_paste_that_may_have_landed_is_never_not_typed(self):
+        """Finding 1: tmux-mcp's unsubmitted / maybe_pasted (a paste went out,
+        then it failed) is maybe_drafted / maybe_sent, exit 3, never "failed"."""
+        pane = self.agent("main", "k")
+        self.srv.real[pane] = dict(self.MAYBE)
+        # --to --draft
+        r = self.ok(self.route("--to", "k", "--draft", "--json", "-f", "-", stdin=b"look"), 3)
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["reason"], res["server_reason"], res["exit"]),
+                         ("maybe_drafted", "maybe_drafted", "maybe_pasted", 3))
+        self.assertNotIn("not typed", res["message"])
+        self.assertEqual((self.draft()["reason"], self.draft()["mode"]), ("maybe_drafted", "draft"))
+        self.assertEqual(self.notes()[-1][:2], ("warn", "Maybe drafted into k"))
+        self.assertEqual(self.log()[-1]["server_reason"], "maybe_pasted")
+        # --to (send): maybe submitted, so maybe_sent: a retry needs --force.
+        r = self.ok(self.route("--to", "k", "--json", "-f", "-", stdin=b"hello"), 3)
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["reason"], res["server_reason"]), ("unsubmitted", "maybe_sent", "maybe_pasted"))
+        self.assertEqual(self.draft()["reason"], "maybe_sent")
+        self.assertEqual(self.notes()[-1][:2], ("warn", "Maybe sent to k"))
+        self.ok(self.route("--retry", self.draft()["id"]), 4)
+        # --no-keep: the same answer, nothing kept, the Maybe sent receipt all the same.
+        n = len(self.drafts())
+        r = self.ok(self.route("--to", "k", "--no-keep", "--json", "-f", "-", stdin=b"hello"), 3)
+        self.assertEqual((self.js(r)["reason"], self.js(r)["kept"]), ("maybe_sent", False))
+        self.assertEqual(len(self.drafts()), n)
+        self.assertEqual(self.notes()[-1][:2], ("warn", "Maybe sent to k"))
+        # --new --draft: the tab exists, maybe_drafted, its record written.
+        self.srv.real.clear()
+        self.srv.any_pane, self.srv.real_all = True, dict(self.MAYBE)
+        r = self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=b"look", ROUTE_DRAFT_POLL_S="0.05"), 3)
+        res = self.js(r)
+        self.assertEqual((res["outcome"], res["reason"], res["server_reason"]), ("maybe_drafted", "maybe_drafted", "maybe_pasted"))
+        self.assertRegex(res["pane"], r"^%\d+$")
+        self.assertIn(res["pane"], [json.loads(p.read_text())["pane"] for p in self.records()])
+        d = self.draft()
+        self.assertEqual((d["reason"], d["target"]), ("maybe_drafted", res["pane"]))
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_show_switches_only_if_the_client_has_not_moved(self):
+        """Finding 2: the client and its window are read before the launch;
+        the switch happens only if it still shows that window."""
+        self.srv.any_pane = True
+        sw = self.root / "switches.txt"
+        main_sid = self.sid("main")
+        before = self.client_rows(("50", "/dev/ttys950", main_sid), ("90", "/dev/ttys990", main_sid, "", "1"))
+        env = self.clients(("50", "/dev/ttys950", main_sid), ("90", "/dev/ttys990", main_sid, "", "1"))
+        env["FAKE_SWITCHES"] = str(sw)
+        r = self.ok(self.route("--new", "--draft", "--show", "--json", "-f", "-", stdin=b"look", **env))
+        res = self.js(r)
+        self.assertIs(res["shown"], True)
+        # The terminal client, never the control-mode one with more activity.
+        self.assertEqual(sw.read_text().split(), ["switch-client", "-c", "/dev/ttys950", "-t", res["pane"]])
+        # He moved (another window) while the tab was being made: left there.
+        sw.unlink()
+        moved = self.root / "moved.txt"
+        moved.write_text(before.replace(main_sid + "\x1f@", main_sid + "\x1f@9999", 1))
+        (self.root / "clients.txt").write_text(before)
+        r = self.ok(self.route("--new", "--draft", "--show", "--json", "-f", "-", stdin=b"look",
+                               STUB_CLIENTS_AFTER=str(moved), **env))
+        self.assertIs(self.js(r)["shown"], False)
+        self.assertFalse(sw.exists())
+        # Activity changed (typing) but the same window: switched.
+        (self.root / "clients.txt").write_text(before)
+        typed = self.root / "typed.txt"
+        typed.write_text(before.replace("50\x1f", "77\x1f", 1))
+        r = self.ok(self.route("--new", "--draft", "--show", "--json", "-f", "-", stdin=b"look",
+                               STUB_CLIENTS_AFTER=str(typed), **env))
+        self.assertIs(self.js(r)["shown"], True)
+        self.assertEqual(len(sw.read_text().splitlines()), 1)
+
+    def test_then_is_kept_with_a_kept_draft_and_pasted_again_on_retry(self):
+        """Finding 4."""
+        pane = self.agent("main", "k")
+        then = "(window text: /tmp/w.txt)"
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "dialog"}
+        self.ok(self.route("--to", "k", "--draft", "--then", then, "-f", "-", stdin=b"/tmp/shot.png"), 3)
+        d = self.draft()
+        self.assertEqual((d["mode"], d["then"]), ("draft", then))
+        self.srv.dry.clear()
+        r = self.ok(self.route("--retry", d["id"], "--json"))
+        self.assertEqual(self.js(r)["outcome"], "drafted")
+        [real] = self.srv.typed_calls(False)
+        self.assertEqual((real["mode"], real["text"], real["then"]), ("draft", "/tmp/shot.png", then))
+        # A send kept with no --then carries none.
+        self.srv.dry[pane] = {"ok": False, "outcome": "refused", "reason": "busy"}
+        self.ok(self.route("--to", "k", "-f", "-", stdin=b"later"), 3)
+        self.assertNotIn("then", self.draft())
+
+    def test_a_server_that_does_not_echo_then_is_old_server(self):
+        """Finding 5: an older tmux-mcp would drop the second paste silently."""
+        self.agent("main", "k")
+        self.srv.no_then = True
+        r = self.ok(self.route("--to", "k", "--draft", "--then", "(window text: x)", "--json", "-f", "-", stdin=b"look"), 1)
+        self.assertEqual(self.js(r)["reason"], "old_server")
+        self.assertIn("then", self.js(r)["message"])
+        self.assertEqual(self.srv.typed_calls(False), [])
+        # --new --draft: the tab opens, nothing typed.
+        self.srv.any_pane = True
+        r = self.ok(self.route("--new", "--draft", "--then", "(window text: x)", "--json", "-f", "-", stdin=b"look",
+                               ROUTE_DRAFT_POLL_S="0.05"), 1)
+        self.assertEqual(self.js(r)["reason"], "old_server")
+        self.assertEqual(self.srv.typed_calls(False), [])
+        # Without --then the same server is fine.
+        self.ok(self.route("--to", "k", "--draft", "-f", "-", stdin=b"look"))
+
+    def test_then_is_checked_in_utf16_units_and_answers_json(self):
+        """Finding 6."""
+        self.agent("main", "k")
+        for bad in ("a\nb", "  ", "x" * 2001, "\U0001F600" * 1000 + "a"):
+            with self.subTest(bad=bad[:5]):
+                r = self.ok(self.route("--to", "k", "--draft", "--then", bad, "--json", "-f", "-", stdin=b"look"), 2)
+                res = self.js(r)
+                self.assertEqual((res["outcome"], res["exit"]), ("error", 2))
+                self.assertIn("--then", res["message"])
+        r = self.ok(self.route("--to", "k", "--then", "x", "--json", "-f", "-", stdin=b"look"), 2)
+        self.assertIn("--draft", self.js(r)["message"])
+        self.assertEqual(self.srv.typed_calls(), [])
+        # 2000 UTF-16 units exactly (1000 astral characters) is fine.
+        self.ok(self.route("--to", "k", "--draft", "--then", "\U0001F600" * 1000, "-f", "-", stdin=b"look"))
+        self.assertEqual(self.srv.typed_calls(False)[0]["then"], "\U0001F600" * 1000)
+
+    def test_active_never_counts_a_control_mode_client(self):
+        """Finding 7."""
+        pane = self.agent("main", "k")
+        self.t("select-window", "-t", pane)
+        self.space("work")                      # its active window: a plain sleep, no agent
+        env = self.clients(("100", "/dev/ttys901", self.sid("main")), ("900", "ctl-client", self.sid("work"), "", "1"))
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env))
+        self.assertEqual((self.js(r)["pane"], self.js(r)["resolved"]), (pane, "active"))
+        # Only a control-mode client: no client at all.
+        env = self.clients(("900", "ctl-client", self.sid("main"), "", "1"))
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env), 4)
+        self.assertEqual(self.js(r)["reason"], "no_agent")
+
+    def test_active_skips_a_dead_pane_or_a_shell_left_with_an_agent_state(self):
+        """Finding 8: the loop goes on to the next agent tab in nav history."""
+        main_sid = self.sid("main")
+        real = self.agent("main", "k")
+        # A shell whose @agent_state lingers (the agent exited to its shell).
+        o = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{window_id}|#{pane_id}", "/bin/sh").strip()
+        shell_win, shell_pane = o.split("|")
+        self.t("set-option", "-w", "-t", shell_win, "@agent_state", "idle")
+        # A dead pane (remain-on-exit) with its @agent_state.
+        dead_win = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{window_id}", "/bin/sleep 0.5").strip()
+        self.t("set-option", "-w", "-t", dead_win, "remain-on-exit", "on")
+        self.t("set-option", "-w", "-t", dead_win, "@agent_state", "idle")
+        win = lambda p: self.t("display-message", "-p", "-t", p, "#{window_id}").strip()
+        self.assertTrue(self.wait_for(lambda: self.t("display-message", "-p", "-t", dead_win, "#{pane_dead}").strip() == "1"
+                                      and self.t("display-message", "-p", "-t", shell_pane,
+                                                 "#{pane_current_command}").strip() in ("sh", "bash")))
+        # He is on the dead tab; before it the shell tab, before that k.
+        self.t("select-window", "-t", dead_win)
+        self.t("set-option", "-g", "@nav__dev_ttys903", "%s:%s|%s:%s||%s:%s" % (
+            main_sid, dead_win, main_sid, win(real), main_sid, shell_win))
+        env = self.clients(("300", "/dev/ttys903", main_sid))
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env))
+        self.assertEqual((self.js(r)["pane"], self.js(r)["resolved"]), (real, "recent"))
+        # k gone too: no agent tab left (the shell and the dead one never count).
+        self.t("kill-window", "-t", real)
+        r = self.ok(self.route("--to", "active", "--draft", "--json", "-f", "-", stdin=b"x", **env), 4)
+        self.assertEqual(self.js(r)["reason"], "no_agent")
 
 
 if __name__ == "__main__":
