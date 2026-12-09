@@ -119,6 +119,7 @@ Agent menu	␣ p	Pin / unpin it
 Agent menu	␣ k	Keep / unkeep it			KEPT: protected like a pin, no digit, asks after 3 days
 Agent menu	␣ d	Its uncommitted diff
 Agent menu	␣ v	Preview its pane
+Agent menu	␣ r	Restart the tab watcher			the sidebar's red ⟳ does the same
 Agent menu	⌥S / ⌥X	Next that needs you / back
 Agent menu	Esc	Close the menu
 
