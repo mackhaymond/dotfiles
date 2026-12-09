@@ -9,7 +9,6 @@
 //!   column of cells (`▎`).
 //! - [`Pic::Bar`]: a progress bar, a solid fill to the %, the rest hatched,
 //!   a tick where an even pace would be by now (`▰▱`).
-//! - [`Pic::Under`]: a column header's 2 px underline (`▔`).
 //! - [`Pic::Axis`]: the landing strip's axis, its ticks and one dot per
 //!   landing (`─┴●`).
 //!
@@ -23,6 +22,19 @@
 //! `display-popup`; tmux 3.8 forwards a popup's passthrough to the client
 //! as it does a pane's, with `allow-passthrough` on). Off:
 //! `AGENT_UI_OVERVIEW_IMG=0`, or no cell size.
+//!
+//! WHY THEY FLASH (measured 2026-12-08, tmux 3.8, a private server with its
+//! client recorded by `script -F`): tmux keeps no passthrough image, and it
+//! rewrites EVERY cell of the popup (and of every pane) on a full client
+//! redraw, which a `set-option` of any window or pane option (`@agent_state`,
+//! the progress options...), a status format change, `select-pane`,
+//! `split-window`, `display-message` or `refresh-client` all cause. WezTerm
+//! keeps an image on its cells only until they are written (an image is a
+//! cell attribute there; that half not measured live), so each such
+//! event wipes every picture; this painter cannot see it and puts back only
+//! the pictures its own frame changed. With agents setting options all the
+//! time, the pictures blink out and back. The sidebar's meters
+//! ([`crate::sidebar::meter`]) are in a pane and are wiped the same way.
 
 use crate::sidebar::layout::Ink;
 use crate::sidebar::meter::encode;
@@ -37,8 +49,6 @@ pub enum Pic {
     /// A progress bar: filled to `done` (per-mille; None: unknown, the
     /// track alone), an even pace's tick at `pace` (per-mille), in `hue`.
     Bar { done: Option<u16>, pace: Option<u16>, hue: Ink },
-    /// A header's underline.
-    Under(Ink),
     /// The landing strip's axis: ticks at per-mille, one dot per landing.
     Axis { ticks: Vec<u16>, marks: Vec<(u16, Ink)> },
 }
@@ -47,7 +57,6 @@ pub enum Pic {
 pub const RULE_GLYPH: &str = "▎";
 pub const FILL_GLYPH: &str = "▰";
 pub const ROOM_GLYPH: &str = "▱";
-pub const UNDER_GLYPH: &str = "▔";
 pub const AXIS_GLYPH: &str = "─";
 pub const TICK_GLYPH: &str = "┴";
 pub const MARK_GLYPH: &str = "●";
@@ -139,11 +148,6 @@ pub fn raster(p: &Pic, w: u16, h: u16, cw: u16, ch: u16) -> Raster {
             let t = ((cw as f64) * 0.28).round().max(2.0) as usize;
             let c = r.ink(*ink);
             r.rect(0, 0, t, r.h, c);
-        }
-        Pic::Under(ink) => {
-            let t = ((ch as f64) * 0.07).round().max(2.0) as usize;
-            let c = r.ink(*ink);
-            r.rect(0, 0, r.w, t, c);
         }
         Pic::Bar { done, pace, hue } => {
             // A band a third of the cell high, in the middle of it.
@@ -330,13 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn an_underline_is_two_pixels_at_the_top() {
-        let r = raster(&Pic::Under(Ink::Pal("yellow")), 3, 1, 14, 32);
-        let y = ink_rgb(Ink::Pal("yellow"));
-        assert_eq!((r.at(0, 0), r.at(41, 1), r.at(5, 2)), (Some(y), Some(y), None));
-    }
-
-    #[test]
     fn png_sizes_are_the_cells() {
         let p = png(&placed(Pic::Bar { done: Some(500), pace: None, hue: Ink::Pal("blue") }, 12, 1), 14, 32);
         assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
@@ -386,7 +383,6 @@ mod tests {
             ("bar-ahead", placed(Pic::Bar { done: Some(800), pace: Some(450), hue: Ink::Pal("blue") }, 44, 1)),
             ("bar-unknown", placed(Pic::Bar { done: None, pace: None, hue: Ink::Pal("blue") }, 44, 1)),
             ("kid-bar", placed(Pic::Bar { done: Some(400), pace: None, hue: Ink::Pal("blue") }, 8, 1)),
-            ("under", placed(Pic::Under(Ink::Pal("yellow")), 30, 1)),
             ("axis", placed(Pic::Axis { ticks: vec![0, 365, 623, 807, 1000], marks: vec![(120, Ink::Pal("blue")), (400, Ink::Pal("blue")), (900, Ink::Pal("peach"))] }, 120, 1)),
         ];
         for (name, p) in shapes {

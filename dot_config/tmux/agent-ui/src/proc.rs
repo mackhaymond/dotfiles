@@ -131,7 +131,13 @@ pub fn run(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Result<
                 thread::sleep(sleep);
                 sleep = (sleep * 2).min(Duration::from_millis(20));
             }
-            Err(e) => return Err(RunError::Spawn(e.to_string())),
+            Err(e) => {
+                // Not left running unbounded (nor its group) for nobody.
+                kill_group();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::Spawn(e.to_string()));
+            }
         }
     };
     let closed = out.wait(deadline) && err.wait(deadline);

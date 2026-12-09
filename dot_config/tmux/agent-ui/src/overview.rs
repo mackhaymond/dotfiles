@@ -165,7 +165,6 @@ fn dump_pics(f: &render::Frame, dir: &str) -> io::Result<()> {
         let kind = match p.pic {
             pics::Pic::Rule(_) => "rule",
             pics::Pic::Bar { .. } => "bar",
-            pics::Pic::Under(_) => "under",
             pics::Pic::Axis { .. } => "axis",
         };
         std::fs::write(format!("{dir}/{i:02}-{kind}-{}x{}-{}x{}.png", p.x, p.y, p.w, p.h), pics::png(p, 14, 32))?;
@@ -501,7 +500,7 @@ mod tests {
         let (g, put) = pics_diff(&[p(2, 3, 400), rule.clone()], &[p(2, 3, 450), rule.clone()]);
         assert_eq!((g, put), (vec![p(2, 3, 400)], vec![p(2, 3, 450)]));
         // A card moved under a kept picture's cells: that one put again.
-        let wide = pics::Placed { x: 0, y: 2, w: 30, h: 1, pic: pics::Pic::Under(Ink::Pal("blue")) };
+        let wide = pics::Placed { x: 0, y: 2, w: 30, h: 1, pic: pics::Pic::Bar { done: None, pace: None, hue: Ink::Pal("blue") } };
         let (g, put) = pics_diff(&[rule.clone(), wide.clone()], &[wide.clone()]);
         assert_eq!((g.len(), put.len()), (1, 1));
         // First frame: everything put.

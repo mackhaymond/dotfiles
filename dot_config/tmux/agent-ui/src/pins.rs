@@ -1218,10 +1218,12 @@ pub fn run(tmux: Tmux, args: &[String]) -> std::process::ExitCode {
     code
 }
 
-/// notify.sh on `client` (a toast in its sidebar, else tmux's message line).
+/// notify.sh on `client` (a toast in its sidebar, else tmux's message line);
+/// `#` doubled, notify.sh expands formats (a pinned title `#(cmd)` would
+/// otherwise run `cmd`).
 fn notify(tmux: &Tmux, client: &str, kind: &str, text: &str) {
     let mut c = std::process::Command::new(crate::actions::scripts_dir().join("notify.sh"));
-    c.args(["-k", kind, "-c", client, "--", text]);
+    c.args(["-k", kind, "-c", client, "--", &text.replace('#', "##")]);
     tmux.script_env(&mut c);
     let _ = crate::proc::run(c, None, std::time::Duration::from_secs(3));
 }

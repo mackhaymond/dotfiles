@@ -805,7 +805,7 @@ fn the_pictures_sit_on_their_glyphs() {
         for y in p.y..p.y + p.h {
             for x in p.x..p.x + p.w {
                 let g = glyphs[(x, y)].symbol();
-                assert!([pics::RULE_GLYPH, pics::FILL_GLYPH, pics::ROOM_GLYPH, pics::UNDER_GLYPH].contains(&g), "({x},{y}) under {p:?}: {g:?}");
+                assert!([pics::RULE_GLYPH, pics::FILL_GLYPH, pics::ROOM_GLYPH].contains(&g), "({x},{y}) under {p:?}: {g:?}");
                 assert_eq!((with[(x, y)].symbol(), with[(x, y)].bg), (" ", glyphs[(x, y)].bg), "blanked to its ground");
             }
         }

@@ -71,7 +71,7 @@
 //!   restore in `pins.json` by session id.
 //! - [`stashed`]: the stashed agents that are no window any more: the
 //!   pinned entries of closed-tabs.sh's history, listed as Parked rows.
-//! - [`hotkeys`]: number-key labels and digit matching.
+//! - [`hotkeys`]: the sticky slots' number labels.
 //! - [`insight`]: per agent, from its transcript: its uncommitted diff (the
 //!   files IT edited), what it is doing, how full its context is.
 //! - [`diff`]: that uncommitted diff in a popup (`agent-ui diff`).

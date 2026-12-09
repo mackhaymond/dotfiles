@@ -582,7 +582,7 @@ impl Runner {
                         let back = text::wake_phrase(&text::wake(t, text::now()));
                         let m = format!("snoozed {}{} · back {back}", text::sanitize(&r.cands[i].title),
                             kids_words(r.cands[i].kids));
-                        self.start(r, Pending::new(i, Outcome::Snoozed, m, "snoozing", "stash.sh"));
+                        self.start(r, Pending::new(i, Outcome::Snoozed, m, "snoozing", "snooze.sh"));
                     }
                     Err(e) => r.refused(e),
                 }

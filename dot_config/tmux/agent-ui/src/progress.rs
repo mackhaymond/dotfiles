@@ -244,7 +244,8 @@ impl Cell {
     }
 }
 
-/// The cell for an agent in `state` (`@agent_state`, the pause folded in)
+/// The cell for an agent in `state` (its library-derived state word,
+/// [`crate::view::Agent::state`]; "" for a closed parent's turn)
 /// with its `report` (None: none), its turn's start `started`
 /// (`@agent_turn_start`, else its state stamp; None unknown), its
 /// children's mean progress `kids` (a parent's span, [`kids_progress`]), at

@@ -14,7 +14,9 @@
 //!   the list; ⏎ goes to the selected match; Esc leaves the search and clears
 //!   it (a second Esc closes); Backspace on an empty query leaves it.
 //! - **Actions** (Space): the footer lists what the selected row offers
-//!   (`p` pin / unpin: the sidebar's PINNED section, `s` park, `z` snooze
+//!   (`p` pin / unpin: the sidebar's PINNED section, `k` keep / unkeep
+//!   (kept.sh; not a pending claude, a home, a shell or a delegated child),
+//!   `s` park, `z` snooze
 //!   (snooze.sh's durations menu, after this popup closes; on a parked row
 //!   too: set or clear its wake), `x` close or discard, `d` its uncommitted
 //!   diff in a popup (closes the menu), `v` the preview strip, `r` restart
@@ -312,7 +314,7 @@ pub struct Menu {
     /// `;` was typed: the next letter is an OVERFLOW key (`;a`); anything
     /// else (Esc included) only cancels this.
     pub overflow: bool,
-    /// The bottom preview strip is on (Space p). Off by default.
+    /// The bottom preview strip is on (Space v). Off by default.
     pub preview: bool,
     pub msg: String,
     pub msg_until: f64,
