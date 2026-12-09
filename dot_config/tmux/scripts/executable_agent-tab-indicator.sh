@@ -837,11 +837,21 @@ held_detail_take() {
 #   @agent_spawn_result "ready": a child's turn ended and its parent has not
 #                       collected it (agent-spawn result/wait set `read`,
 #                       send clears it).
+#   @agent_settle       "settle" | "park" | "snooze <epoch>": the agent SAID it
+#                       is safe to settle (a bold SAFE TO SETTLE line ENDING
+#                       its final reply, ~/.claude/CLAUDE.md) and what it
+#                       recommends (THE SETTLE VERDICT, settle_publish). Set
+#                       or unset by every Stop, unset at any turn start, with
+#                       the session and by stash.sh's park / unpark / wake;
+#                       never on a tab child. The sidebar's
+#                       inbox shelf lists it (SETTLE) while the status
+#                       library's safe_to_close also holds.
 ORIGIN_OPTS=(@agent_turn_origin @agent_turn_result @agent_prior_state @agent_prior_since
              @agent_prior_detail_kind @agent_prior_detail @agent_inbound @agent_inbound_seen
              @agent_for_user @agent_awaiting @agent_quiet @agent_bg_owner @agent_paused
              @agent_pause_voided @agent_turn_start @agent_limit @agent_limit_lifted
-             @agent_kids_hold @agent_turn_end @agent_turn_next @agent_reply_at @agent_spawn_result)
+             @agent_kids_hold @agent_turn_end @agent_turn_next @agent_reply_at @agent_spawn_result
+             @agent_settle)
 PRIOR_OPTS=(@agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail)
 INBOUND_TTL=180
 US=$'\x1f'
@@ -1217,6 +1227,29 @@ stop_fields() {
     { IFS= read -r s_id; IFS= read -r s_tp; } <<<"$out" || true
     [ -n "$s_id" ] || s_id=-
     case "$agent" in grok|copilot|agy) s_tp="" ;; esac
+}
+
+# THE SETTLE VERDICT (@agent_settle, see ORIGIN_OPTS): this Stop's final
+# reply (the payload's last_assistant_message: Claude from 2.1.294, codex,
+# and copilot / agy as their Stops normalize it) read by snooze-recommend.py
+# `settle` (its parser, the snooze menu's own; one python run, and only when
+# the payload holds the words at all). Its answer set, or the option unset,
+# in this Stop's command list. A TAB CHILD (@agent_parent, @agent_child,
+# agent-spawn's id) reports to its parent, never to Mack: always unset.
+SETTLE_PY="${AGENT_SETTLE_PY:-$HOME/.config/tmux/scripts/snooze-recommend.py}"
+settle_publish() {
+    local v="" msg
+    if [ -z "$KIDS_PARENT$KIDS_CHILD$KIDS_SPAWN" ] && [ -n "$JQ" ] && [ -f "$SETTLE_PY" ] \
+       && [[ $payload == *[Ss][Aa][Ff][Ee]" "[Tt][Oo]" "[Ss][Ee][Tt][Tt][Ll][Ee]* ]]; then
+        msg=$("$JQ" -r '.last_assistant_message // empty | tostring' <<<"$payload" 2>/dev/null || true)
+        if [ -n "$msg" ]; then
+            v=$(python3 "$SETTLE_PY" settle --at "$(now_epoch)" <<<"$msg" 2>/dev/null | head -n 1 || true)
+        fi
+    fi
+    case "$v" in
+        settle|park|"snooze "[0-9]*) ss_add set-option -w -t "$win" @agent_settle "$v" ;;
+        *) ss_add set-option -uw -t "$win" @agent_settle ;;
+    esac
 }
 
 # A for_user reason as a sidebar detail: DETAIL_JQ's own sanitizer.
@@ -3873,6 +3906,10 @@ case "$mode" in
         # DELEGATED CHILDREN: a new turn is not the held one; its own Stop
         # decides again whether children hold it (@agent_kids_hold).
         ss_add set-option -uw -t "$win" @agent_kids_hold
+        # THE SETTLE VERDICT was the last turn's word: ANY turn start drops
+        # it, a harness wake-up's included (one that ends by interrupt has no
+        # Stop to say again); a turn that ends normally republishes it.
+        ss_add set-option -uw -t "$win" @agent_settle
         # ASKS WHILE WORK IS OUT: a REAL prompt (not a harness wake-up, the
         # same "sys" test as the origin above) starts the turn an ask is
         # scoped to (agent-turn-asks --since: a peer's message counts, as
@@ -4323,6 +4360,10 @@ case "$mode" in
         fi
         limit_end "$win" "$O_LIMIT" "$O_LIFTED" "$O_PAUSED"
         [ "$LIM_UNPAUSED" = 0 ] || O_PAUSED=""
+        # THE SETTLE VERDICT (@agent_settle): this reply's, set or unset in
+        # this Stop's command list, whichever way the Stop goes below (held,
+        # quiet, paused or loud: the sidebar gates it on safe_to_close).
+        settle_publish
         # EXTERNAL SUBAGENTS: an agent-spawn child's reply.md (see child_reply).
         child_reply "$win"
         s_cls=user; s_unseen=0

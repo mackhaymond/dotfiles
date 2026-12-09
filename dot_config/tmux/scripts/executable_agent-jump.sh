@@ -63,7 +63,7 @@
 # and window index. What is still working (a fleet out, a blocked Stop) or
 # paused (a done tab with the pause key's flag) is in no tier.
 #
-# NEVER INTO: agents (pty-MCP shells), tasks (CuaNotch's broker), stash (the
+# NEVER INTO: agents (pty-MCP shells), tasks (CuaNotch's old broker, gone 2026-12), stash (the
 # parked-tab holding session — switching there would land you inside the
 # park), scratch, btop-popup (toggle-btop-popup.sh's session). `returned`
 # drops them (agent-status keeps EXCLUDE byte for byte); go_to refuses them

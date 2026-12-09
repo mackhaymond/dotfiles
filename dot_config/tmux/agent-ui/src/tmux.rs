@@ -283,8 +283,11 @@ impl Tmux {
 /// `turn_next`, `progress_seed` (`@agent_progress_seed`: `1` while the
 /// report is tmux-mcp's SEED, a job's 0% placeholder with agent-time's
 /// ETR, not the agent's own report: [`crate::progress::Report::seed`]).
+/// Last of all `settle` (`@agent_settle`: the agent's SAFE TO SETTLE line
+/// and its recommendation, [`crate::view::SettleRec`]: the inbox shelf's
+/// SETTLE block).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 72] = [
+pub const FIELDS: [&str; 73] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -293,7 +296,7 @@ pub const FIELDS: [&str; 72] = [
     "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "ask_from", "pause_voided",
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
-    "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed",
+    "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -315,7 +318,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 72] = [
+pub const FORMATS: [&str; 73] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -331,7 +334,7 @@ pub const FORMATS: [&str; 72] = [
     "#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}", "#{@agent_bg_owner}",
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
     "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
-    "#{@agent_progress_seed}",
+    "#{@agent_progress_seed}", "#{@agent_settle}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -478,7 +481,7 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 72, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 73, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
@@ -806,6 +809,10 @@ pub struct Window {
     /// `@agent_kept_asked`: the `@agent_kept` value kept.sh's tick last
     /// asked about (digits; None otherwise).
     pub kept_asked: Option<i64>,
+    /// `@agent_settle`, trimmed: the agent's own SAFE TO SETTLE line and its
+    /// recommendation, as published for it ([`crate::view::SettleRec`]);
+    /// "" when unset.
+    pub settle: String,
     /// `@pending_space`: the space number a pending space's claude holds
     /// (digits, no leading zero; None when unset or junk). Only counts in
     /// the [`PENDING`] session ([`Window::is_pending`]).
@@ -992,6 +999,7 @@ impl Window {
             pin_key: p[36].trim().into(),
             kept: Some(p[67].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
             kept_asked: num(p[68].trim()),
+            settle: p[72].trim().into(),
             pending_space: parse_slot(p[37].trim()),
             pending_request: p[38].into(),
             pending_color: p[39].trim().into(),
@@ -1322,14 +1330,15 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 3], FORMATS[FIELDS.len() - 3]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!((FIELDS[FIELDS.len() - 4], FORMATS[FIELDS.len() - 4]), ("progress_eta", "#{@agent_progress_eta}"));
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
         assert_eq!(e("", "1720"), None);
-        // Its seed mark, `@agent_progress_seed`, rides LAST and on the
-        // report too: `1` a seed; anything else (unset) a real report.
-        assert_eq!((FIELDS[FIELDS.len() - 1], FORMATS[FIELDS.len() - 1]), ("progress_seed", "#{@agent_progress_seed}"));
+        // Its seed mark, `@agent_progress_seed`, rides last but one (before
+        // `@agent_settle`) and on the report too: `1` a seed; anything else
+        // (unset) a real report.
+        assert_eq!((FIELDS[FIELDS.len() - 2], FORMATS[FIELDS.len() - 2]), ("progress_seed", "#{@agent_progress_seed}"));
         let s = |p: &str, seed: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_seed", seed)])).unwrap().progress;
         assert_eq!(s("0 1000 900 -", "1").map(|r| r.seed), Some(true));
         assert_eq!(s("0 1000 900 -", " 1 ").map(|r| r.seed), Some(true));
@@ -1457,11 +1466,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 72);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 73] {
+        assert_eq!(FIELDS.len(), 73);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 74] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 72].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 73].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1543,11 +1552,15 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 5], FORMATS[FIELDS.len() - 4]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((FORMATS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 5]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
         assert_eq!((w(""), w("1792418628"), w(" 12 "), w("yes")), (None, Some(1_792_418_628), Some(12), Some(0)));
+        // `@agent_settle` rides last of all, trimmed.
+        assert_eq!(FORMATS[FIELDS.len() - 1], "#{@agent_settle}");
+        let s = |v: &str| Window::parse(&row("main", 1, "@1", &[("settle", v)])).unwrap().settle;
+        assert_eq!((s("").as_str(), s(" park ").as_str()), ("", "park"));
         assert_eq!(STATUS_FORMATS[41], "#{@kept_ask_days}");
         let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
         f.extend((0..STATUS_FORMATS.len()).map(|i| if i == 41 { "5".into() } else { String::new() }));
@@ -1627,7 +1640,7 @@ pub(crate) mod tests {
     fn progress_tail() -> String {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
             "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_kept}", "#{@agent_kept_asked}",
-            "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}"]
+            "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}", "#{@agent_settle}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

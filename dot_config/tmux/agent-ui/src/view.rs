@@ -315,6 +315,12 @@ pub struct Agent {
     /// right under PINNED ([`ViewModel::pins_split`]). A pin wins: a window
     /// with both is a pin.
     pub kept: Option<i64>,
+    /// The agent SAID it is safe to settle, and what it recommends
+    /// (`@agent_settle`, [`SettleRec::parse`]); None for a window that is
+    /// no agent, or with nothing published. Read, never derived: the
+    /// inbox shelf's SETTLE block lists it only while the library's
+    /// `safe_to_close` verdict also holds ([`Agent::settles`]).
+    pub settle: Option<SettleRec>,
     /// A PENDING SPACE's claude ([`Window::is_pending`]) in a view with
     /// `@spaces` on: the space it is building. None otherwise (spaces off:
     /// the classic view, unchanged).
@@ -560,6 +566,7 @@ impl Agent {
             pinned: w.pinned,
             pin_key: None,
             kept: w.kept,
+            settle: SettleRec::parse(&w.settle).filter(|_| !w.state.is_empty()),
             pending: None,
             limit,
             thread_at: w.thread_at,
@@ -681,6 +688,22 @@ impl Agent {
     /// or more ([`kept_ask_after`]; 0 never asks). By age alone: no status.
     pub fn kept_asking(&self, now: f64, after: i64) -> bool {
         after > 0 && self.is_kept() && self.kept.is_some_and(|k| now - k as f64 >= after as f64)
+    }
+
+    /// Listed in the inbox shelf's SETTLE block: it SAID it is safe to
+    /// settle ([`Agent::settle`]) and the library agrees (`safe_to_close`),
+    /// idle or done (never working, asking, failed, paused or limited),
+    /// never PINNED or KEPT (kept on purpose), a home, a child or a pending
+    /// space's claude. Its recommendation, when it qualifies, as of `now`: a
+    /// snooze whose time has come is a plain settle (never "snooze till
+    /// now").
+    pub fn settles(&self, now: f64) -> Option<SettleRec> {
+        let quiet = matches!(self.cat, Some(Cat::Idle | Cat::Done)) && self.limit.is_none();
+        let plain = !self.is_top() && self.pinned.is_none() && self.kept.is_none() && !self.home && self.child_of.is_none() && self.pending.is_none();
+        self.settle.filter(|_| self.safe_to_close && quiet && plain).map(|r| match r {
+            SettleRec::Snooze(t) if t as f64 <= now => SettleRec::Settle,
+            r => r,
+        })
     }
 
     /// A DESK TAB: an agent (a state) in space [`DESK_SPACE`] whose pane
@@ -1041,6 +1064,33 @@ impl Space {
     }
 }
 
+/// What an agent recommends in its SAFE TO SETTLE line (~/.claude/CLAUDE.md
+/// "Say when you're safe to settle"), as `@agent_settle` carries it:
+/// `settle`, `park`, or `snooze <epoch>` (the wake time snooze-recommend.py
+/// reads off the line). Anything else is no recommendation (None), a snooze
+/// without a usable epoch included. The sidebar only READS it: whatever
+/// reads the agent's reply publishes it (and unsets it when a new turn
+/// starts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleRec {
+    Settle,
+    Park,
+    Snooze(i64),
+}
+
+impl SettleRec {
+    pub fn parse(raw: &str) -> Option<SettleRec> {
+        let mut words = raw.split_whitespace();
+        let rec = match words.next()?.to_ascii_lowercase().as_str() {
+            "settle" => SettleRec::Settle,
+            "park" => SettleRec::Park,
+            "snooze" => SettleRec::Snooze(words.next()?.parse::<i64>().ok().filter(|&t| t > 0)?),
+            _ => return None,
+        };
+        words.next().is_none().then_some(rec)
+    }
+}
+
 /// A PARKED row: a `stash` window, or a STASHED agent that is no window any
 /// more (a pinned closed-tabs.sh history entry, [`crate::stashed`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -1320,6 +1370,10 @@ pub struct ViewModel {
     /// THE kids' verdict this view was built on ([`kid_roots`]): each
     /// delegated child's (an external subagent's) window id → the root it folds under.
     pub kids: HashMap<String, String>,
+    /// The last close of ⌘Z's backlog ([`crate::stashed::Closed`]): the
+    /// inbox shelf's CLOSED line. None from a build alone; the UIs set it
+    /// beside the stashed entries ([`ViewModel::add_closed`]).
+    pub closed: Option<crate::stashed::Closed>,
 }
 
 /// The sidebar's SCOPE (agent-roster.py `Strip.scope`): `"space"` shows only
@@ -1721,6 +1775,7 @@ impl ViewModel {
             kept_ask: kept_ask_after(cl.or(snap.clients.first()).map_or("", |c| c.status.kept_ask_days.as_str())),
             desk: Vec::new(),
             kids,
+            closed: None,
         }
     }
 
@@ -1984,6 +2039,12 @@ impl ViewModel {
         order_parked(&mut self.parked);
     }
 
+    /// The stash's last close ([`crate::stashed::Stash::closed`], read with
+    /// its entries) as this view's [`ViewModel::closed`].
+    pub fn add_closed(&mut self, stash: &crate::stashed::Stash) {
+        self.closed = stash.closed().cloned();
+    }
+
     /// The SNOOZED parked rows ([`Parked::wake_at`]): the first ones, by
     /// [`order_parked`].
     pub fn snoozed(&self) -> impl Iterator<Item = &Parked> {
@@ -2068,6 +2129,7 @@ impl Core {
             &mut self.slots,
         );
         v.add_stashed(self.stashed.entries());
+        v.add_closed(&self.stashed);
         v
     }
 }

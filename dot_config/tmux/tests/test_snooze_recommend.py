@@ -143,6 +143,43 @@ class Line(Base):
         self.assertEqual(self.rec(snooze + "\n\n**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL Jan 5**")[0],
                          local(2027, 1, 5, 9))
 
+    def test_settle_verdict(self):
+        """THE SETTLE VERDICT (@agent_settle): the reply's last non-empty
+        line, when bold, decides; park, snooze with its epoch, else settle (a
+        date that does not read or has passed included); a reason after the
+        bold part changes nothing; no bold line (prose, a bullet, a fence) is
+        none."""
+        v = lambda reply: self.m.settle_verdict(reply, NOW)
+        self.assertEqual(v("Done.\n\n**SAFE TO SETTLE**"), "settle")
+        self.assertEqual(v("**SAFE TO SETTLE, RECOMMEND PARK**: worth keeping, likely picked up again"), "park")
+        self.assertEqual(v("__SAFE TO SETTLE; recommend park__"), "park")
+        self.assertEqual(v("**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL Jan 3**: the grades post then"),
+                         "snooze %d" % local(2027, 1, 3, 9))
+        for unread in ("**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL the grades post**",
+                       "**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL today 9am**"):
+            self.assertEqual(v(unread), "settle", unread)
+        self.assertEqual(v("**SAFE TO SETTLE, RECOMMEND PARK**\n\nlater:\n\n**SAFE TO SETTLE**"), "settle")
+        for none in ("", "All done.", "SAFE TO SETTLE", "I'd say SAFE TO SETTLE",
+                     "- **SAFE TO SETTLE**", "```\n**SAFE TO SETTLE**\n```"):
+            self.assertIsNone(v(none), none)
+
+    def test_settle_verdict_ends_the_reply(self):
+        """The verdict must END the reply: a bold line mid-reply with more
+        after it (prose, a sentence starting with the words, a code block) is
+        none; trailing blank lines and a reason on the line itself are fine;
+        a code block before it is no matter. The snooze menu keeps its looser
+        rule (the last such line anywhere)."""
+        v = lambda reply: self.m.settle_verdict(reply, NOW)
+        self.assertEqual(v("Done.\n\n**SAFE TO SETTLE, RECOMMEND PARK**: likely picked up again\n\n  \n"), "park")
+        self.assertEqual(v("```\nls\n```\n\n**SAFE TO SETTLE**"), "settle")
+        for mid in ("**SAFE TO SETTLE**\n\nOne more thing: CI is still running.",
+                    "**SAFE TO SETTLE, RECOMMEND PARK**\nSAFE TO SETTLE means nothing is out.",
+                    "**SAFE TO SETTLE**\n\n```\nlog\n```"):
+            self.assertIsNone(v(mid), mid)
+        snooze = "**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL Jan 3**\n\nThen re-check."
+        self.assertIsNone(v(snooze))
+        self.assertEqual(self.rec(snooze)[0], local(2027, 1, 3, 9))
+
     def test_read_as_of_the_reply(self):
         S = "**SAFE TO SETTLE, RECOMMEND SNOOZE UNTIL %s**"
         # Written Sunday 20:00: "tomorrow 9am" is Monday 9:00 — past by now (10:15).
@@ -352,6 +389,12 @@ class Lookup(Base):
     def test_text_verb(self):
         self.assertEqual(self.cli("text", "--at", str(NOW), stdin=SNOOZE), "%d\ttomorrow 14:00\n" % WANT)
         self.assertEqual(self.cli("text", stdin="**SAFE TO SETTLE**"), "")
+
+    def test_settle_verb(self):
+        self.assertEqual(self.cli("settle", "--at", str(NOW), stdin=SNOOZE), "snooze %d\n" % WANT)
+        self.assertEqual(self.cli("settle", stdin="ok\n**SAFE TO SETTLE**"), "settle\n")
+        self.assertEqual(self.cli("settle", stdin="**SAFE TO SETTLE, RECOMMEND PARK**"), "park\n")
+        self.assertEqual(self.cli("settle", stdin="nothing to say"), "")
 
 
 if __name__ == "__main__":

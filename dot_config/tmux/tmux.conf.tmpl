@@ -1132,8 +1132,8 @@ bind-key C-s run-shell '{{ .chezmoi.homeDir }}/.config/tmux/scripts/resurrect-sa
 #   agents  tmux-pty-mcp shells. It owns windows by @pty_* window options, which
 #           resurrect cannot save, so a restored copy is an unownable idle zsh
 #           (80 at once on 2026-08-29; saves had reached 173 panes).
-#   tasks   the task broker (CuaNotch agentd) recreates it and resumes tasks
-#           on demand; resurrect must never relaunch its panes.
+#   tasks   was the CuaNotch task broker's session (agentd, removed 2026-12);
+#           nothing creates it now, the name just stays excluded.
 #   pending claudes a picker's sentence started (space.sh, pending spaces).
 #           What makes one pending is window options resurrect cannot save,
 #           and a restart frees the space numbers they held anyway.

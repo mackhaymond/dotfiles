@@ -2067,7 +2067,13 @@ park_one() {
     # A plain park has no alarm; a snooze sets it once the park has worked.
     tmux set-option -uw -t "$win" @stash_wake 2>/dev/null
 
-    tmux move-window -s "$win" -t "$HOLD": 2>/dev/null && return 0
+    if tmux move-window -s "$win" -t "$HOLD": 2>/dev/null; then
+        # The agent's settle verdict (@agent_settle, agent-tab-indicator.sh)
+        # is acted on: parked or snoozed, it must not come back on the
+        # sidebar's shelf with the tab. Its next Stop says again.
+        tmux set-option -uw -t "$win" @agent_settle 2>/dev/null
+        return 0
+    fi
 
     # A window still sitting on the tab bar must not be left claiming it was
     # parked: @stash_origin is what `list` and the restore hook read, and a
@@ -3531,6 +3537,8 @@ do_wake() {
         unset_origin "$win"
         tmux set-option -uw -t "$win" @stash_label 2>/dev/null
         tmux set-option -uw -t "$win" @stash_wake 2>/dev/null
+        # (A verdict from before its park is acted on: never back with it.)
+        tmux set-option -uw -t "$win" @agent_settle 2>/dev/null
         # Back by itself, so marked: @snooze_back = when it woke (the tab
         # bar's and the sidebar's peach 󰀠, "back, not urgent"; never NEEDS
         # YOU). Cleared when a client lands on it (tmux.conf's [60] hooks) or
@@ -4573,6 +4581,8 @@ do_unstash_many() {
         fi
         unset_origin "$win"
         tmux set-option -uw -t "$win" @stash_label 2>/dev/null
+        # (A verdict from before its park is acted on: never back with it.)
+        tmux set-option -uw -t "$win" @agent_settle 2>/dev/null
         # Brought back before its alarm: the snooze is over too.
         if [ -n "$(tmux show -wqv -t "$win" @stash_wake 2>/dev/null)" ]; then
             tmux set-option -uw -t "$win" @stash_wake 2>/dev/null

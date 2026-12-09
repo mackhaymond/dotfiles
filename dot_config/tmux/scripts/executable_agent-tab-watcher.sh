@@ -1706,9 +1706,10 @@ ORIGIN_OPTS=(@agent_turn_origin @agent_turn_result @agent_prior_state @agent_pri
              @agent_prior_detail_kind @agent_prior_detail @agent_inbound @agent_inbound_seen
              @agent_for_user @agent_awaiting @agent_quiet @agent_bg_owner @agent_paused
              @agent_pause_voided @agent_turn_start @agent_limit @agent_limit_lifted
-             @agent_kids_hold @agent_turn_end @agent_reply_at @agent_spawn_result)
+             @agent_kids_hold @agent_turn_end @agent_reply_at @agent_spawn_result @agent_settle)
 # (@agent_turn_end / @agent_reply_at / @agent_spawn_result: EXTERNAL
-# SUBAGENTS, the indicator's option table; per session like the rest.)
+# SUBAGENTS, the indicator's option table; per session like the rest.
+# @agent_settle: THE SETTLE VERDICT, the indicator's, per turn.)
 # (@agent_limit / @agent_limit_lifted: RATE-LIMITED AGENTS, dropped with the
 # session wherever @agent_paused is; so is @agent_pause_voided, the void's
 # orphan mark - agent-tab-indicator.sh's option table.)

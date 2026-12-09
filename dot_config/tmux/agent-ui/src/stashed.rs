@@ -178,6 +178,37 @@ pub fn parse_pinned(text: &str) -> Vec<StashEntry> {
     out
 }
 
+/// The LAST CLOSE of ⌘Z's backlog: the history's last unpinned line, the one
+/// a bare ⌘Z reopens (closed-tabs.sh `do_reopen`: `select(.pinned != true)
+/// | tail -n 1`). A reopened entry is gone from the file, so it is never
+/// this one. The inbox shelf's CLOSED line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub id: String,
+    /// When it closed (epoch seconds).
+    pub ts: i64,
+    /// Its title as closed-tabs.sh's picker names it ([`pick_title`]).
+    pub title: String,
+}
+
+/// [`Closed`] of a history file's text: scanned from the end, only the lines
+/// after the last close parsed (a pinned line is skipped by its key before
+/// any parse; a garbled or id-less line is skipped).
+pub fn last_closed(text: &str) -> Option<Closed> {
+    text.lines().rev().filter(|l| !l.trim().is_empty()).find_map(|l| {
+        let v = json::parse(l.trim()).ok()?;
+        if v.get("pinned").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let id = v.get("id").and_then(Value::scalar_string).filter(|id| usable_id(id))?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let ts = v.get("ts").and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0).map_or(0, |f| f as i64);
+        let index = v.get("index").and_then(Value::as_f64).and_then(|f| u32::try_from(f as i64).ok()).unwrap_or(0);
+        let title = pick_title(&s("label"), &s("desc"), &s("tool"), &s("session"), index, &s("cwd")).0;
+        Some(Closed { id, ts, title })
+    })
+}
+
 /// What tells a changed file: (mtime, size, inode).
 type Stamp = (Option<SystemTime>, u64, u64);
 
@@ -195,12 +226,20 @@ pub struct Stash {
     path: Option<PathBuf>,
     seen: Option<Stamp>,
     entries: Vec<StashEntry>,
+    /// The last close ([`last_closed`]), from the same read.
+    closed: Option<Closed>,
 }
 
 impl Stash {
     /// The entries of the history file at `path` (None: none, ever).
     pub fn at(path: Option<PathBuf>) -> Stash {
-        Stash { path, seen: None, entries: Vec::new() }
+        Stash { path, seen: None, entries: Vec::new(), closed: None }
+    }
+
+    /// The last close as last read ([`Stash::entries`] reads it, with the
+    /// pinned ones, only when the file changed; no `stat` here).
+    pub fn closed(&self) -> Option<&Closed> {
+        self.closed.as_ref()
     }
 
     /// The live history ([`history_path`]); a unit-test build reads none, so
@@ -221,15 +260,19 @@ impl Stash {
         if now.is_none() {
             self.seen = None;
             self.entries.clear();
+            self.closed = None;
         } else if now != self.seen {
             match std::fs::read(p) {
                 Ok(bytes) => {
-                    self.entries = parse_pinned(&String::from_utf8_lossy(&bytes));
+                    let text = String::from_utf8_lossy(&bytes);
+                    self.entries = parse_pinned(&text);
+                    self.closed = last_closed(&text);
                     self.seen = now;
                 }
                 Err(_) => {
                     self.seen = None;
                     self.entries.clear();
+                    self.closed = None;
                 }
             }
         }
@@ -293,6 +336,23 @@ pub(crate) mod tests {
         assert!(StashEntry::parse(r#"{"id":"","pinned":true}"#).is_none());
     }
 
+    /// The last close: the last unpinned line with a usable id (what a bare
+    /// ⌘Z reopens), titled as the picker titles it; pinned, garbled and
+    /// half-written lines after it are skipped; none without one.
+    #[test]
+    fn last_close_is_the_last_unpinned_line() {
+        let c = last_closed(HISTORY).unwrap();
+        assert_eq!((c.id.as_str(), c.ts, c.title.as_str()), ("1790000000-11", 1790000000, "shell in a (main:2)"));
+        let more = format!(
+            "{HISTORY}{}\n{}\n",
+            r#"{"id":"1790000400-15","ts":1790000400,"session":"work","index":5,"cwd":"/x","label":"new","tool":"claude","desc":"Using rmprint"}"#,
+            r#"{"id":"1790000500-16","ts":1790000500,"pinned":true}"#
+        );
+        assert_eq!(last_closed(&more).map(|c| c.title), Some("Using rmprint".into()));
+        assert_eq!(last_closed(r#"{"id":"1-1","ts":1,"pinned":true}"#), None);
+        assert_eq!(last_closed(""), None);
+    }
+
     /// closed-tabs.sh `pick_title`, case by case.
     #[test]
     fn titles_mirror_pick_title() {
@@ -321,6 +381,7 @@ pub(crate) mod tests {
         assert!(s.entries().is_empty());
         std::fs::write(&p, HISTORY).unwrap();
         assert_eq!(s.entries().len(), 2);
+        assert_eq!(s.closed().map(|c| c.id.as_str()), Some("1790000000-11"), "the last close, from the same read");
         // The same stamp: the cached entries, not the file (proved by
         // poking the cache and seeing it kept).
         s.entries.pop();
@@ -333,7 +394,7 @@ pub(crate) mod tests {
         assert_eq!(lines.iter().map(|l| l.plain()).collect::<Vec<_>>(), ["one", "two"]);
         assert!(s.preview("1790000100-12", 10).is_none() && s.preview("../x", 10).is_none());
         std::fs::remove_file(&p).unwrap();
-        assert!(s.entries().is_empty());
+        assert!(s.entries().is_empty() && s.closed().is_none());
         assert!(Stash::from_env().entries().is_empty(), "a test build never reads the live history");
         let _ = std::fs::remove_dir_all(&dir);
     }

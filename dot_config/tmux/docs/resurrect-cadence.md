@@ -467,9 +467,10 @@ stay at 30.
 
 ## Why `tasks` stays excluded
 
-agentd (CuaNotch's task broker) recreates the `tasks` session and resumes its
-tasks on demand. If resurrect restored those panes, they would launch a second
-time, outside the broker's bookkeeping.
+agentd (CuaNotch's task broker) used to recreate the `tasks` session and resume
+its tasks on demand, so restoring those panes would have launched them twice.
+The broker was removed in 2026-12 and nothing creates the session now; the
+name stays on the exclusion list until the hidden-session lists are cleaned up.
 
 ## Failure modes and residual risks
 

@@ -2687,6 +2687,54 @@ A Stop with nothing queued and nothing held is finished at once, as before.
 Tests: `agent-state/tests/rules.rs` `pipeline_stop_settle_no_false_done`,
 `tests/test_stop_settle.py`.
 
+### The settle verdict: `@agent_settle` (2026-12-09)
+
+Every agent ends a finished piece of work with one bold line
+(`~/.claude/CLAUDE.md`, "Say when you're safe to settle"): **SAFE TO
+SETTLE**, **SAFE TO SETTLE, RECOMMEND PARK** or **SAFE TO SETTLE, RECOMMEND
+SNOOZE UNTIL \<date\>**. The Stop publishes what that line said, so the
+sidebar's inbox shelf (agent-ui `layout/shelf.rs`, SETTLE) can list it with
+no parsing of its own:
+
+- **`@agent_settle`** = `settle` | `park` | `snooze <epoch>`. Written by the
+  `done` arm's `settle_publish`, in the Stop's own command list, on every
+  Stop (held, quiet, paused or loud alike): the payload's
+  `last_assistant_message` read by `snooze-recommend.py settle` (the snooze
+  menu's parser, `settle_verdict`). The verdict must END the reply: its
+  last non-empty line, when that is a **bold** SAFE TO SETTLE line, decides
+  (`final_line`; a reason after the bold part on that line changes
+  nothing); such a line mid-reply with more after it, a code block
+  included, is none. (The snooze menu's `recommended` keeps its looser
+  rule.) RECOMMEND SNOOZE UNTIL a date that does not read, or has passed,
+  is a plain `settle`. A Stop without such a line unsets it.
+- **Unset** at ANY turn start (the `running` arm, a harness wake-up's
+  included: one that ends by interrupt has no Stop to say again), with the
+  session (`ORIGIN_OPTS` in the indicator's `clear_state` and the watcher's
+  GC), when the tab is parked, snoozed, unparked or woken (stash.sh
+  `park_one`, `do_unstash_many`, `do_wake`: acted on), and always on a TAB
+  CHILD (`@agent_parent`, `@agent_child` or an agent-spawn id): a child
+  reports to its parent, never to Mack.
+- **Expired:** agent-ui reads `snooze <epoch>` whose time has come as a
+  plain settle (`Agent::settles(now)`), never "snooze till now".
+- **Cost:** one python run per Stop, and only when the payload holds the
+  words "safe to settle" at all (a bash glob first); nothing per sidebar
+  refresh (agent-ui reads the option in its one snapshot).
+- **Harnesses:** whichever Stop payload carries `last_assistant_message`:
+  Claude (from 2.1.294) and abby, Codex, and Copilot / agy as their Stops
+  normalize it. An older Claude without the field (the transcript-tail
+  fallback of `detail_for`) and Grok / OpenCode publish nothing. Copilot /
+  agy normalize only the first `REPLY_CAP` = 4000 bytes of a reply (all of
+  it for an agent-spawn child), so a longer reply's closing line is cut and
+  publishes nothing.
+- **Display gate:** the shelf lists a tab only while agent-state's
+  `safe_to_close` also holds (idle or done, nothing out), so a stale verdict
+  on a tab that has work out again never shows.
+
+Tests: `tests/test_agent_settle.py` (the hook), `tests/test_snooze_recommend.py`
+`test_settle_verdict` / `test_settle_verdict_ends_the_reply` /
+`test_settle_verb` (the parser), `tests/test_stash_snooze.py`
+`test_park_snooze_unpark_and_wake_drop_the_settle_verdict`.
+
 ## Troubleshooting
 
 - **How long is a tick?** `: > "$TMPDIR/agent-tab-watcher.$(id -u).trace"`

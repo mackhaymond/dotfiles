@@ -115,6 +115,10 @@
 //!
 //! ## The bottom: the dock
 //!
+//! (The INBOX view's dock is its SHELF instead, [`shelf`]: no space list,
+//! nothing held back for it; SETTLE, NEXT, KEPT, PARKED, CLOSED, the corner
+//! on its last line. What follows is the by-space view's.)
+//!
 //! Spaces are listed nowhere else, so the dock's gap and one line of chips
 //! are held back before anything else is laid out ([`spaces_min`]), with
 //! the PARKED line (the old last row). The first steps (with the gaps, and
@@ -818,6 +822,10 @@ pub enum Target {
     /// PARKED (its one line): the stash picker, exactly prefix h's
     /// `stash.sh unstash '' <client>`.
     Stash,
+    /// The inbox shelf's CLOSED line: ⌘Z's backlog picker on this client,
+    /// exactly prefix X's `closed-tabs.sh pick-popup <session_id> <client>`
+    /// (the client's own session, where a reopened tab lands).
+    Restore,
     /// The `⌃S ? keys` hint on PARKED's right ([`keys_hint`]): the keybind
     /// help popup on this sidebar's client, exactly prefix ?'s
     /// (`agent-ui keys --client <client>`, [`crate::keys::popup_command`]).
@@ -5557,10 +5565,35 @@ fn parked_header(view: &ViewModel, w: usize, msg: Option<&str>) -> Row {
             left.extend(when);
         }
     }
+    corner_row(view, w, left, Vec::new(), Vec::new(), Some(Target::Stash), msg)
+}
+
+/// A dock line that holds THE CORNER (the dock's last line: PARKED in the
+/// by-space view, the shelf's last line in the inbox, [`shelf`]): `left`
+/// (its `spans`, inner-relative cells, each its own target; the rest of the
+/// line `target`) and on the right a message (Roster.say) or the watcher's
+/// problem in red (click: restart); else the line's own `own` right side
+/// (a SETTLE row's recommendation), else the keybind help's hint
+/// ([`keys_hint`], `⌃S ? keys`: a click opens it, [`Target::Keys`]),
+/// shortened as the line narrows, gone before `left` is ever clipped.
+fn corner_row(
+    view: &ViewModel,
+    w: usize,
+    left: Vec<Seg>,
+    spans: Vec<(usize, usize, Target)>,
+    own: Vec<Seg>,
+    target: Option<Target>,
+    msg: Option<&str>,
+) -> Row {
     let lw = width(&left);
     let (right, restart, keys) = match (msg, watcher_problem(view.watcher_age)) {
         (Some(m), _) => (vec![seg(format!("{} ", sanitize(m)), "sub")], false, false),
         (None, Some(p)) => (vec![seg(format!("watcher {p} "), "red")], true, false),
+        (None, None) if !own.is_empty() => {
+            let mut own = own;
+            own.push(seg(" ", "text"));
+            (own, false, false)
+        }
         (None, None) => match keys_hint(inner(w).saturating_sub(lw)) {
             Some(mut hint) => {
                 hint.push(seg(" ", "text"));
@@ -5569,20 +5602,29 @@ fn parked_header(view: &ViewModel, w: usize, msg: Option<&str>) -> Row {
             None => (vec![], false, false),
         },
     };
+    // (The line's own right side is the line's: its target runs through it.)
+    let mine = msg.is_none() && watcher_problem(view.watcher_age).is_none() && !keys;
     let rw = width(&clip_segs(right.clone(), inner(w)));
     let mut row = tile_row(w, Ink::Pal(PANEL), left, right);
     // The corner (and the margin beside it) is the message's or the
-    // watcher's; the rest of the line is the stash's. The keys hint is its
-    // own cells only (not the cell after it, not the margin): the line's
-    // ends stay the stash's.
-    let edge = if rw > 0 && !keys { (w - margin(w) - rw) as u16 } else { w as u16 };
+    // watcher's; the rest of the line is the line's own target. The keys
+    // hint is its own cells only (not the cell after it, not the margin):
+    // the line's ends stay the line's.
+    let edge = if rw > 0 && !keys && !mine { (w - margin(w) - rw) as u16 } else { w as u16 };
     let w16 = w as u16;
     if keys {
         let x1 = w - margin(w) - 1;
         row.targets.push(((x1 + 1 - rw) as u16, x1 as u16, Target::Keys));
     }
-    if edge > 0 {
-        row.targets.push((0, edge, Target::Stash));
+    let m = margin(w);
+    for (a, b, t) in spans {
+        let (a, b) = ((a + m) as u16, ((b + m) as u16).min(edge));
+        if a < b {
+            row.targets.push((a, b, t));
+        }
+    }
+    if let Some(t) = target.filter(|_| edge > 0) {
+        row.targets.push((0, edge, t));
     }
     if restart && edge < w16 {
         row.targets.push((edge, w16, Target::Restart));
@@ -5848,7 +5890,8 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
                 view.pinned.iter().chain(&view.desk).chain(groups(view).into_iter().flat_map(|s| s.agents.iter())).collect();
             rows.push(if all.is_empty() { Row::blank(w) } else { more_row(w, &all, 0) });
         }
-        rows.push(parked_header(view, w, opts.msg.as_deref()));
+        // (The inbox: its shelf's one line, [`shelf`].)
+        rows.push(if view.view == View::Inbox { shelf::line(view, cx, opts.msg.as_deref()) } else { parked_header(view, w, opts.msg.as_deref()) });
         rows.truncate(h);
         // (Its line is the third row: empty when the frame cut it.)
         frame.parked = if rows.len() == 3 { 2..3 } else { rows.len()..rows.len() };
@@ -5862,9 +5905,14 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
         frame.limit = if np == 0 { 0..nb.min(1) } else { 1..1 };
         return keep.min(1);
     }
-    // The dock's gap and one line of chips are held back first: spaces are
-    // listed nowhere else, so they never go before the agents lose detail.
-    let min = spaces_min(view, avail);
+    // The inbox lists no space in its dock (its shelf, [`shelf`]: one line
+    // at least, the one `avail` already leaves): nothing held back, the
+    // body first, the shelf what is left.
+    let inboxed = view.view == View::Inbox;
+    // By space, the dock's gap and one line of chips are held back first:
+    // spaces are listed nowhere else, so they never go before the agents
+    // lose detail.
+    let min = if inboxed { 0 } else { spaces_min(view, avail) };
     let avail = avail - min;
     // The spaces stood on end say something (each space's counts): the
     // steps that keep them ([`Step::listed`]) leave the dock its rows; the
@@ -5872,7 +5920,6 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     let reserve = if min == 0 { 0 } else { spaces_listed(view, w).saturating_sub(min) };
     // The bare spaces' headers (all scope) stand only while the dock lists
     // every space a row: both list spaces, and the headers say less.
-    let inboxed = view.view == View::Inbox;
     // The body: the inbox's bands ([`inbox::Body`], its cards drawn once
     // for the whole frame), else the agents section by space.
     let ib = inboxed.then(|| inbox::Body::new(view, cx));
@@ -5937,7 +5984,7 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     // Never a gap between cards: they stack, in the zebra.
     let used = |n: &[Row], a: &[Row], g: [bool; 2]| top.len() + n.len() + a.len() + g.iter().filter(|x| **x).count();
     let room = h.saturating_sub(used(&needs, &agents, [gap_needs, gap_agents]));
-    let dock = bottom(view, w, room, bar.prefix, opts.msg.as_deref());
+    let dock = if inboxed { shelf::bottom(view, cx, room, opts.msg.as_deref()) } else { bottom(view, w, room, bar.prefix, opts.msg.as_deref()) };
     let mut spare = room.saturating_sub(dock.len());
     // 1. The gap above each section header: AGENTS, NEEDS YOU.
     for (gap, there) in [(&mut gap_agents, !agents.is_empty()), (&mut gap_needs, !top.is_empty())] {
@@ -6121,6 +6168,7 @@ pub fn to_ansi(buf: &Buffer) -> String {
 mod compact;
 mod desk;
 mod inbox;
+mod shelf;
 
 #[cfg(test)]
 mod tests;

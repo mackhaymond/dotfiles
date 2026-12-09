@@ -17,6 +17,11 @@ agent's latest reply recommends a time; if so the menu's first item is it.
         the same, from a transcript file (tests, debugging)
   snooze-recommend.py text [--at <epoch>]
         the same, from a reply on stdin written at <epoch> (default: now)
+  snooze-recommend.py settle [--at <epoch>]
+        THE SETTLE VERDICT of a reply on stdin (the tab indicator's Stop, for
+        @agent_settle; settle_verdict): `settle`, `park` or `snooze <epoch>`
+        when its last non-empty line is a BOLD SAFE TO SETTLE line, else
+        nothing
 
 Always exit 0 with nothing printed when there is no recommendation: no
 transcript, no reply, a newer prompt after it, no line of the form, a date
@@ -142,9 +147,14 @@ AMPM = re.compile(r"\b([ap])\.\s?m\.?(?=\s|$|[,;)])", re.I)
 CUT = re.compile(r"\s*[—–]|\s+--?\s|\s*[(\[;!?]|:\s|:$|\.\s|\.$")
 
 
+PARK = re.compile(r"^\s*SAFE\s+TO\s+SETTLE\s*[,:;—–-]?\s*RECOMMEND\s+PARK\b", re.I)
+BOLD = re.compile(r"^\s*(\*\*|__)")
+
+
 def settle_line(reply):
     """The last SAFE TO SETTLE line of the reply (outside code fences), with
-    emphasis dropped, or None."""
+    emphasis dropped, or None. (The snooze menu's rule, `recommended`; the
+    settle verdict's is stricter, `final_line`.)"""
     last, fence = None, False
     for line in reply.splitlines():
         if line.lstrip().startswith("```"):
@@ -156,6 +166,43 @@ def settle_line(reply):
         if SETTLE.match(s):
             last = s.strip()
     return last
+
+
+def final_line(reply):
+    """The reply's last non-empty line, with emphasis dropped, when it is a
+    BOLD SAFE TO SETTLE line (it starts with ** or __, as the rule writes
+    it): the verdict ENDS the reply. A code block after it counts as more
+    reply (its closing fence is the last line); one before it is no matter."""
+    last = None
+    for line in (reply or "").splitlines():
+        if line.strip():
+            last = line
+    if last is None or not BOLD.match(last):
+        return None
+    s = last.replace("*", "").replace("__", "").replace("`", "")
+    return s.strip() if SETTLE.match(s) else None
+
+
+def settle_verdict(reply, at):
+    """THE SETTLE VERDICT the tab indicator publishes as @agent_settle at a
+    turn's end, from the reply's LAST non-empty line when that is a bold
+    SAFE TO SETTLE line (`final_line`; a reason after the bold part on that
+    line changes nothing; such a line mid-reply, with more after it, is no
+    verdict) → `park` (RECOMMEND PARK), `snooze <epoch>` (RECOMMEND SNOOZE
+    UNTIL a date that reads, still ahead, as `recommended` reads it), else
+    `settle` (a plain one, any other recommendation, or a date that does not
+    read or has passed). None: no such line. The snooze menu's `recommended`
+    keeps its own looser rule (the last such line anywhere)."""
+    line = final_line(reply)
+    if not line:
+        return None
+    if PARK.match(line):
+        return "park"
+    if SNOOZE.match(line):
+        rec = recommended(line, at)
+        if rec:
+            return "snooze %d" % rec[0]
+    return "settle"
 
 
 def date_text(rest):
@@ -449,9 +496,14 @@ def main(argv):
         elif verb == "text" and (not args or (len(args) == 2 and args[0] == "--at" and args[1].isdigit())):
             at = int(args[1]) if args else now_epoch()
             answer(recommended(sys.stdin.read(), at))
+        elif verb == "settle" and (not args or (len(args) == 2 and args[0] == "--at" and args[1].isdigit())):
+            at = int(args[1]) if args else now_epoch()
+            v = settle_verdict(sys.stdin.read(), at)
+            if v:
+                sys.stdout.write(v + "\n")
         else:
             sys.stderr.write("usage: snooze-recommend.py window <kind> <harness> <window> <pane> <rollout> "
-                             "<record> | file <kind> <path> | text [--at <epoch>]\n")
+                             "<record> | file <kind> <path> | text [--at <epoch>] | settle [--at <epoch>]\n")
             return 2
     except Exception:           # no recommendation, never a broken menu
         return 0

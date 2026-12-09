@@ -235,6 +235,29 @@ class Snooze(Base):
         self.assertEqual(self.session_of(w), "main")
 
     # -- early unpark and discard ------------------------------------------
+    def test_park_snooze_unpark_and_wake_drop_the_settle_verdict(self):
+        """@agent_settle (the agent's SAFE TO SETTLE verdict, the sidebar
+        shelf's SETTLE) is acted on by a park or snooze: gone with the park,
+        and never back with the tab, by hand or by its alarm."""
+        self.keep_one()
+        w = self.new_window()
+        for verb in (("stash",), ("snooze", self.when)):
+            with self.subTest(verb=verb[0]):
+                self.t("set", "-w", "-t", w, "@agent_settle", "park")
+                self.script(*verb, w)
+                self.assertEqual(self.session_of(w), "stash")
+                self.assertEqual(self.opt(w, "@agent_settle"), "")
+                # One set while parked (from before this change) never rides back.
+                self.t("set", "-w", "-t", w, "@agent_settle", "settle")
+                self.script("unstash-many", w)
+                self.assertEqual(self.session_of(w), "main")
+                self.assertEqual(self.opt(w, "@agent_settle"), "")
+        self.script("snooze", self.when, w)
+        self.t("set", "-w", "-t", w, "@agent_settle", "settle")
+        self.script("wake", w)
+        self.assertEqual(self.session_of(w), "main")
+        self.assertEqual(self.opt(w, "@agent_settle"), "")
+
     def test_unstash_before_the_alarm_clears_it(self):
         self.keep_one()
         w = self.new_window()

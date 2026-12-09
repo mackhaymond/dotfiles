@@ -2227,13 +2227,75 @@ order. Top to bottom:
   when the name would cut the title), then the age.
 - **Shells**: every space's shells, one row each, tagged with their space;
   folded, one line of pills.
-- The **dock** is as today.
+- The **dock** is the SHELF (below): no space list.
 
 There are no space headers. The scope (⌥⇧V) plays no part: the inbox
 always covers every space.
 
+**The shelf (`layout/shelf.rs`, 2026-12-09).** Spaces are secondary in the
+lifecycle view, so the inbox's dock lists none: no space rows, no chips,
+no ⌘N map, no click to a space's home (on purpose, no replacement; ⌥V's
+by-space view keeps today's dock, and compact and rail keep their own).
+It is one raised panel (`tile_lo`, `▄` / `▀` caps), bottom anchored, that
+answers what no other surface shows. Top to bottom, each block gone when
+it has nothing:
+
+```text
+ SETTLE 4                       +1 more   said SAFE TO SETTLE, oldest idle
+  l  Todoist CS35L             → settle   first, at most 3 (`→ park` mauve,
+  j  Weekly Bus Factor → snooze tmrw 5:46 `→ snooze …` peach, `→ settle`
+  d  BBG TV feature              → park   green); a click goes to it
+ NEXT     Westwood apt · 6:46  +1         the soonest snoozed tab, +the rest
+ PARKED 3  Roth IRA 1d · UCLA Westw… 11d  newest, oldest (snoozed: NEXT's)
+ CLOSED   Using rmprint · 2h   ⌃S ? keys  ⌘Z's last close, THE CORNER
+```
+
+- **SETTLE** lists an agent that SAID it is safe to settle (`@agent_settle`:
+  `settle`, `park` or `snooze <epoch>`, the recommendation of its "SAFE TO
+  SETTLE…" line) while the status library's `safe_to_close` holds, idle or
+  done: never pinned, kept, working, asking, failed, paused or limited, a
+  child, a home or a pending space's claude (`Agent::settles`). The
+  sidebar only READS the option, from the one snapshot. The tab indicator's
+  Stop publishes it from the agent's final reply (its last bold SAFE TO
+  SETTLE line, when it ends the reply, read by snooze-recommend.py
+  `settle`), unsets it at any turn start, with the session, on a park,
+  snooze, unpark or wake, and on a tab child (agent-tab-indicator.md, "The
+  settle verdict"). A `snooze` whose time has come shows as a plain
+  `→ settle`. The recommendation
+  shortens with the width (`→ snooze till
+  <when>`, `→ snooze <when>`, `→ snooze`), then goes before the title is cut
+  under a third of the line (14 cells at most).
+- **NEXT**: the soonest wake still ahead (`ViewModel::snoozed`), `+K` the
+  rest. Click: the stash picker (`Target::Stash`, as prefix h).
+- Kept tabs due for "still need this?" have no shelf line: the inbox body's
+  KEPT section already asks on their rows.
+- **PARKED**: the count (mauve chip) of the parked tabs that are not
+  snoozed, then the newest and the oldest with their ages; the titles share
+  what is left, each cut with `…`, gone under 4 cells. Click: the stash
+  picker.
+- **CLOSED**: the last close of ⌘Z's backlog, the history's last unpinned
+  line (what a bare ⌘Z reopens; a reopened entry is gone from the file),
+  titled as closed-tabs.sh's picker titles it, and its age. Read with the
+  stash's pinned entries (`stashed.rs`, only when the file's mtime, size or
+  inode changed; the scan stops at the last unpinned line). Click: ⌘Z's
+  backlog picker (`Target::Restore`, prefix X's `closed-tabs.sh pick-popup
+  '' <client>`; closed-tabs.sh finds the client's session from its tty).
+- **THE CORNER** moves to the shelf's last line: a message, the watcher's
+  warning, else the `⌃S ? keys` hint (its whole form kept at 36+ inner
+  cells: the last line's words leave it room). A quiet day is that line
+  alone, empty but for the hint.
+
+The body has priority: the inbox holds no rows back for its dock (the
+by-space view's space reserve is gone here), the shelf takes what the body
+leaves, at least one line. Short of rows the caps go first, then SETTLE's
+rows one by one (`+K more`, then the header with the agents' letters),
+then CLOSED, PARKED and NEXT whole, the gap above the dock last of all.
+The one line left is never empty while a block has something (SETTLE's
+header, else NEXT, PARKED, CLOSED).
+
 **Short of rows.** The frame's own steps come first, as in the by-space
-view: the gaps, the dock's reserve, NEEDS YOU's second lines. Then:
+view: the gaps, NEEDS YOU's second lines (the dock holds no reserve in the
+inbox). Then:
 
 1. OPEN folds from its oldest row up into one `+N more · k Name, …` line.
    Each letter is in its space's colour, and a click on a name goes to it.

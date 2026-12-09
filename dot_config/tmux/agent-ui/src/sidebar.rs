@@ -343,6 +343,7 @@ pub(crate) fn build_view(core: &mut Core, client: Option<&str>, keys: Option<&mu
     let mut view = ViewModel::build_with(&core.snapshot, args, &mut core.slots);
     // The stashed agents that are no window (PARKED's count holds them too).
     view.add_stashed(core.stashed.entries());
+    view.add_closed(&core.stashed);
     let persist = keys.is_some();
     let assigned = letters::of_view(&core.snapshot, &view, keys);
     let letter = |a: &mut crate::view::Agent| a.letter = assigned.letters.get(&a.window_id).copied();
@@ -452,6 +453,20 @@ pub fn stash_command(tmux: &Tmux, client: &str, scripts: &std::path::Path) -> Co
     c
 }
 
+/// The shelf's CLOSED line ([`Target::Restore`]): exactly what prefix X runs
+/// (tmux.conf.tmpl `bind X run-shell "…/closed-tabs.sh pick-popup
+/// '#{session_id}' '#{client_tty}'"`), with the sidebar's client for the
+/// tty and no session: closed-tabs.sh's `fallback_session` reads the
+/// client's own session from the tty when a reopened tab needs one (no tmux
+/// call here). Foreground, as [`stash_command`]: the script raises ⌘Z's
+/// backlog picker with `display-popup -c <client>`.
+pub fn restore_command(tmux: &Tmux, client: &str, scripts: &std::path::Path) -> Command {
+    let closed = scripts.join("closed-tabs.sh");
+    let mut c = tmux.command();
+    c.args(["run-shell", &format!("{} pick-popup '' {}", sh_quote(&closed.to_string_lossy()), sh_quote(client))]);
+    c
+}
+
 /// A card's diff badge ([`Target::Diff`]): `agent-ui [--socket S] diff
 /// <win> [--client <tty>]`, this binary against the same server (it raises
 /// its own popup on the client). None without this binary's path.
@@ -511,15 +526,15 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
 /// [`App::card_at`], parks or pins a card): an agent row or NEEDS YOU card
 /// ([`Target::Go`]), a shell row ([`Target::Shell`]), a space header or
 /// dock row or chip ([`Target::Session`], [`Target::Pending`]); and
-/// PARKED's chip ([`Target::Stash`]: the stash picker), which reflows with
-/// the dock's caps and, under a compact message, moves to the row's start.
+/// PARKED's chip ([`Target::Stash`]: the stash picker; the shelf's CLOSED
+/// line, [`Target::Restore`], likewise), which reflows with the dock's caps and, under a compact message, moves to the row's start.
 /// A press on one that only just moved under the pointer does nothing
 /// ([`App::moved_here`]). (Tracked here, not with [`guarded`]'s chips: a
 /// row under the message keeps its times, [`Landed`].)
 /// An asking KEPT card's question ([`Target::Kept`]) is a card too: it
 /// moves with its row like any, and a right / middle press parks / pins it.
 fn navigates(t: &Target) -> bool {
-    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::View
+    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::Restore | Target::View
         | Target::Scope | Target::Kept(_))
 }
 
@@ -1693,6 +1708,13 @@ impl App {
                 }
                 Err(e) => Err(format!("stash failed: {e}")),
             },
+            Target::Restore => match proc::spawn_detached(restore_command(&self.core.tmux, &client, &self.actions.scripts)) {
+                Ok(child) => {
+                    self.children.push(child);
+                    Ok(false)
+                }
+                Err(e) => Err(format!("restore failed: {e}")),
+            },
             Target::Resume => {
                 // prefix P's resume half alone (run-shell -b, as its
                 // binding): its popup on this client. `resume` does nothing
@@ -2814,6 +2836,20 @@ mod tests {
         if let Ok(conf) = std::fs::read_to_string(conf) {
             let bind = conf.lines().find(|l| l.starts_with("bind-key h ")).expect("prefix h");
             assert_eq!(bind, "bind-key h run-shell \"#{HOME}/.config/tmux/scripts/stash.sh unstash '' '#{client_name}'\"");
+        }
+    }
+
+    /// The shelf's CLOSED line runs prefix X's line, the client for its tty
+    /// and the session left to closed-tabs.sh (its fallback_session).
+    #[test]
+    fn restore_click_is_prefix_x() {
+        let t = Tmux::with_socket(Some(Socket::Name("priv".into())));
+        let c = restore_command(&t, "/dev/ttys999", std::path::Path::new("/s"));
+        assert_eq!(args(&c), ["-u", "-L", "priv", "run-shell", "'/s/closed-tabs.sh' pick-popup '' '/dev/ttys999'"]);
+        let conf = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tmux.conf.tmpl");
+        if let Ok(conf) = std::fs::read_to_string(conf) {
+            let bind = conf.lines().find(|l| l.starts_with("bind X ")).expect("prefix X");
+            assert!(bind.contains("/closed-tabs.sh pick-popup '#{session_id}' '#{client_tty}'"), "{bind}");
         }
     }
 

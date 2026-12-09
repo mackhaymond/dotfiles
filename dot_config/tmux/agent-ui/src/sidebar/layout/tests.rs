@@ -3528,6 +3528,7 @@ mod kids;
 mod pending;
 mod pinned;
 mod progress;
+mod shelf;
 mod project;
 mod limit;
 mod stale;
