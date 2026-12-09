@@ -188,6 +188,55 @@ class Unit(unittest.TestCase):
             os.environ.pop("GROK_HOME", None)
 
 
+class DetachTitle(unittest.TestCase):
+    """A detached Claude tab keeps its task title: agent-spawn writes it into
+    the transcript as a rename (keep_task_title)."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.tp = self.d / "t.jsonl"
+        self.meta = {"id": "s-x", "task": "Sweep: cua-notch bugs", "created": 1,
+                     "child": {"kind": "claude", "harness": "claude", "session_id": "abc", "transcript": str(self.tp)}}
+        old, oldd = AS.load_meta, AS.TITLE_DRIFT_DIR
+        AS.load_meta = lambda sid: self.meta
+        AS.TITLE_DRIFT_DIR = str(self.d)
+        self.addCleanup(setattr, AS, "load_meta", old)
+        self.addCleanup(setattr, AS, "TITLE_DRIFT_DIR", oldd)
+        (self.d / "abc").write_text("v\t1\nseen_ai\tAgent-spawn task brief\n")
+
+    def test_the_task_title_is_appended_as_a_rename(self):
+        self.tp.write_text("x" * (AS.TITLE_HEAD + 1))           # no trailing newline
+        self.assertEqual(AS.keep_task_title("s-x", "%1", paint=False), "written")
+        last = self.tp.read_text().splitlines()[-1]
+        self.assertEqual(json.loads(last), {"type": "custom-title", "customTitle": "Sweep: cua-notch bugs", "sessionId": "abc"})
+        self.assertEqual((self.d / "abc").read_text().splitlines()[-1], "seen_custom\tSweep: cua-notch bugs")
+
+    def test_no_drift_state_yet_waits(self):
+        self.tp.write_text("x" * (AS.TITLE_HEAD + 1))
+        (self.d / "abc").unlink()
+        self.assertEqual(AS.keep_task_title("s-x", "%1", paint=False), "wait")
+
+    def test_fit_title_cuts_at_a_word(self):
+        self.assertEqual(AS.fit_title("Sweep: tmux scripts and their failing tests"), "Sweep: tmux scripts and")
+        self.assertEqual(AS.fit_title("short"), "short")
+
+    def test_a_transcript_still_inside_the_launch_read_waits(self):
+        self.tp.write_text("{}\n")
+        self.assertEqual(AS.keep_task_title("s-x", "%1", paint=False), "wait")
+        self.assertEqual(self.tp.read_text(), "{}\n")
+
+    def test_an_adopted_tab_and_another_harness_are_left_alone(self):
+        self.tp.write_text("x" * (AS.TITLE_HEAD + 1) + "\n")
+        before = self.tp.read_text()
+        self.meta["adopted"] = {"at": 1}
+        self.assertEqual(AS.keep_task_title("s-x", "%1", paint=False), "skip")
+        del self.meta["adopted"]
+        self.meta["child"]["kind"] = "codex"
+        self.assertEqual(AS.keep_task_title("s-x", "%1", paint=False), "skip")
+        self.assertEqual(self.tp.read_text(), before)
+
+
 class Observe(unittest.TestCase):
     """observe/collect on hand-made rows (no tmux)."""
 

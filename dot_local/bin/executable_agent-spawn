@@ -26,6 +26,7 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn relink [--id ID] [--dry-run] [--wait S] [--layout F] [--sessions F] [--json]
         after a tmux restart: re-link parent/child tabs by harness session id
   agent-spawn _deliver ID          internal: the async "finished" wake message
+  agent-spawn _title ID PANE       internal: a detached tab's task title, once its transcript can take it
   agent-spawn _exited ID STATUS    internal: the launch line's record of the harness's exit
   agent-spawn _notify-closed ID [--busy|--idle] [--result R] [--parent-closing]
 
@@ -2577,6 +2578,80 @@ def cmd_adopt(a):
             "moved": moved or None, "reparented_from": old_sid or cur_parent or None, "note": note}
 
 
+TITLE_HEAD = 8192       # the tab indicator's launch_custom read: a rename inside it is not trusted
+TITLE_WAIT_S = 180
+TITLE_DRIFT_DIR = os.path.join(os.path.expanduser("~"), ".cache", "agent-tab", "drift")
+
+
+def fit_title(s, n=24):
+    """S cut to N characters at a word break (the indicator's fit_words)."""
+    if len(s) <= n:
+        return s
+    cut = s[:n + 1].rsplit(" ", 1)[0] if " " in s[:n + 1] else s[:n]
+    return cut.rstrip(" :,-") or s[:n]
+
+
+def keep_task_title(sid, pane, paint=True):
+    """A detached tab is named by its conversation title again, and a spawned
+    Claude's title was made from the pointer prompt ("Agent-spawn task
+    brief"): every detached tab read "<project>/Agent spawn" (Mack,
+    2026-12-08). So the task title becomes the conversation's rename, in the
+    three places the tab indicator reads one:
+      * the transcript, as the record /rename writes (found only while it is
+        in the last 64KB at a prompt or a finish);
+      * the session's drift state (seen_custom), which outlives that tail;
+      * @agent_summary itself, since a tab at work may see no title event
+        for an hour (PAINT; the project in front is kept).
+    Not for an adopted tab (its title was its own) or another harness.
+    Returns "written", "wait" (no transcript or drift state yet, or a
+    transcript still inside the indicator's launch read, where a rename
+    counts as the launcher's) or "skip"."""
+    m = load_meta(sid) or {}
+    ch, task = m.get("child") or {}, one_line(m.get("task") or "", 80)
+    if m.get("adopted") or (ch.get("kind") or ch.get("harness")) != "claude" or not task:
+        return "skip"
+    csid, path = ch.get("session_id") or "", ch.get("transcript") or ""
+    if not (csid and path):
+        csid, path = find_session("claude", pane, None, since=m.get("created"))[:2]
+    drift = os.path.join(TITLE_DRIFT_DIR, csid or "-")
+    try:
+        if not (csid and path) or os.path.getsize(path) <= TITLE_HEAD or not os.path.isfile(drift):
+            return "wait"
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            nl = f.read(1) == b"\n"
+        with open(path, "a") as f:
+            f.write(("" if nl else "\n") + json.dumps(
+                {"type": "custom-title", "customTitle": task, "sessionId": csid}, separators=(",", ":")) + "\n")
+        with open(drift, "a") as f:
+            f.write("seen_custom\t%s\n" % task.replace("\t", " "))
+    except OSError:
+        return "wait"
+    if paint and pane:
+        try:
+            tm = live_tm(m)[0]
+            cur = tm.run("display-message", "-p", "-t", pane, "#{@agent_summary}").stdout.strip()
+            proj = cur.split("/", 1)[0] + "/" if "/" in cur else ""
+            tm.run("set-option", "-w", "-t", pane, "@agent_summary", proj + fit_title(task), ";",
+                   "set-option", "-w", "-t", pane, "@agent_summary_cond", "1", ";",
+                   "set-option", "-uw", "-t", pane, "@agent_summary_key")
+        except (Fail, OSError):
+            pass
+    return "written"
+
+
+def cmd_title(a):
+    """internal: detach's follow-up, for a child whose transcript was not
+    ready to take its title (detached seconds after the spawn)."""
+    end = now() + TITLE_WAIT_S
+    while True:
+        r = keep_task_title(a.id, a.pane)
+        if r != "wait" or now() >= end:
+            log_event(a.id, "detach title " + (r if r != "wait" else "gave up"))
+            return 0
+        time.sleep(3)
+
+
 def cmd_detach(a):
     """The reverse of adopt (and of spawn): the child's tab becomes a
     standalone agent. Its parent, the child itself, or Mack's shell may."""
@@ -2633,6 +2708,13 @@ def cmd_detach(a):
     # (their links name its window), now a root of their own.
     kids_reconcile(tm)
     log_event(m["id"], "detached by %s: %s %s is a standalone agent" % (by, row["pane"], row["win"]))
+    r = keep_task_title(m["id"], row["pane"])
+    if r == "wait":
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_title", m["id"], row["pane"]],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    else:
+        log_event(m["id"], "detach title " + r)
     note = "quiet" if a.quiet else "not needed (it detached itself)" if by == "child" else ""
     if not note:
         try:
@@ -3331,6 +3413,9 @@ def parser():
     s.add_argument("--layout")
     s.add_argument("--sessions")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("_title")
+    s.add_argument("id")
+    s.add_argument("pane")
     s = sub.add_parser("_deliver")
     s.add_argument("id")
     s = sub.add_parser("_session-live")
@@ -3380,7 +3465,7 @@ def main(argv=None):
             raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
         return {"run": cmd_run, "wait": cmd_wait, "result": cmd_result, "list": cmd_list, "send": cmd_send,
                 "cancel": cmd_cancel, "close": cmd_close, "report": cmd_report, "whoami": cmd_whoami,
-                "relink": cmd_relink, "_deliver": cmd_deliver, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
+                "relink": cmd_relink, "_deliver": cmd_deliver, "_title": cmd_title, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
     except Fail as e:
         print("agent-spawn: %s" % e.msg, file=sys.stderr)
         return e.code
