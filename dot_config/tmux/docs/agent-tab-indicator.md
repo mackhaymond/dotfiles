@@ -1112,7 +1112,18 @@ that is the title material:
   unless the head holds `agent-time start`, then needs a main-agent (no
   `agent_id` before `hook_event_name`) `Bash` or `mcp__pty__run` call whose
   command has `agent-time start "<what>"` or `'<what>'` (3–200 chars, no quote
-  or backslash). `<what>` and the time are appended to the session's drift
+  or backslash) in command position: first in the command or after `;` `&`
+  `|` `(` `{` or a newline, before any `<<` (a heredoc body is text), and not
+  a bare `<placeholder>`. Live on 2026-12-08 the first version took any
+  mention: the orchestrator spawned a child with its brief in a heredoc, the
+  brief quoted the CLAUDE.md template, and the tab read `tmux/<what>`. The
+  real payload (Claude Code 2026-12) is compact JSON in the order
+  `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`,
+  `effort`, `hook_event_name`, `tool_name`, `tool_input`, `tool_response`,
+  `tool_use_id`, `duration_ms`, so the command sits a few hundred bytes in,
+  well inside the peek. PostToolUse fires when the call has returned: a
+  check in the same call (`agent-time start …; sleep 25; grep task …`) can
+  never see the result; look from the next call. `<what>` and the time are appended to the session's drift
   state as `task` / `task_at` (the awk carries them through), and the title is
   re-composed from a mini payload rebuilt from the head. Measured on the
   harness: a plain tool call runs 3 subshells and 3 external commands before

@@ -977,6 +977,66 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.assertEqual((self.drift_dir / self.SID).read_text(), before)
         self.assertEqual(self.window()["@agent_summary"], "project/Websocket")
 
+    def real_heartbeat(self, command, tool="mcp__pty__run"):
+        """A PostToolUse payload as Claude Code really sends it (captured
+        2026-12-08): compact JSON, this key order, tool_input before
+        tool_response, no agent_id for the main agent."""
+        tool_input = {"command": command} if tool == "Bash" else {"pty": "main", "command": command}
+        payload = {
+            "session_id": self.SID, "transcript_path": str(self.tp), "cwd": "/work/project",
+            "prompt_id": "ae4a3463-5487-4f43-8718-5fc67fa9e804", "permission_mode": "default",
+            "effort": {"level": "medium"}, "hook_event_name": "PostToolUse", "tool_name": tool,
+            "tool_input": tool_input,
+            "tool_response": [{"type": "text", "text": "exit 0\n" + "x" * 20000}],
+            "tool_use_id": "toolu_015GWG8V9cXGUk8vynXWWF25", "duration_ms": 27000,
+        }
+        env = dict(self.env, TMUX="/fake/owned,12,0", TMUX_PANE="%42")
+        r = subprocess.run(["bash", str(self.script), "heartbeat", "claude"],
+                           input=json.dumps(payload, separators=(",", ":")),
+                           text=True, capture_output=True, env=env, cwd=self.root, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.window()
+
+    def test_real_payload_task_is_caught(self):
+        # Live, 2026-12-08 17:00: the orchestrator's own call. (Its `sleep 25;
+        # grep` in the same call could never see the result: PostToolUse fires
+        # when the call has returned.)
+        self.claude("running", prompt=ON_TOPIC[0])
+        self.summary_after("project/C the websocket")
+        self.real_heartbeat('agent-time start "sweep follow-through: titles, settle rule, sidebar'
+                            ' project line" --kind verify --size S 2>&1 | tail -1; sleep 25; tmux'
+                            " display -p -t %3 '[#{@agent_summary}]'")
+        self.assertEqual(self.state_fields()["task"],
+                         "sweep follow-through: titles, settle rule, sidebar project line")
+        # After a separator, in a subshell, single-quoted, from Bash: all count.
+        for cmd, want in (("cd ~/x && agent-time start 'Footer overlap' --kind other", "Footer overlap"),
+                          ("(cd ~/x; agent-time start \"Rust watcher port\")", "Rust watcher port"),
+                          ("ls\nagent-time start \"Docs pass\" --size S", "Docs pass")):
+            self.real_heartbeat(cmd, tool="Bash" if want == "Docs pass" else "mcp__pty__run")
+            self.assertEqual(self.state_fields()["task"], want, cmd)
+
+    def test_quoted_agent_time_start_is_not_a_stated_task(self):
+        # Live, 2026-12-08 17:24: the orchestrator spawned a child whose brief,
+        # a heredoc in the same pty command, quoted the CLAUDE.md template
+        # `agent-time start "<what>"`; the tab read "tmux/<what>". Only a call
+        # in command position, before any heredoc, states the agent's task.
+        self.claude("running", prompt=ON_TOPIC[0])
+        self.summary_after("project/C the websocket")
+        time.sleep(.2)
+        self.set_label("project/Websocket")
+        before = (self.drift_dir / self.SID).read_text()
+        for cmd in (
+            "cd ~/x && agent-spawn spawn --parent %3 --task \"Titles\" - <<'EOF'\n"
+            "Goal: when the tool call was `agent-time start \"<what>\"` (Bash or\n"
+            "mcp__pty__run) it writes task/task_at.\nEOF",
+            "cat > brief.md <<'EOF'\nagent-time start \"Docs example\" --kind other\nEOF",
+            "echo 'run agent-time start \"Docs example\" first'",
+            "printf '%s\\n' 'agent-time start \"<what>\"'",
+        ):
+            self.real_heartbeat(cmd)
+        self.assertEqual((self.drift_dir / self.SID).read_text(), before)
+        self.assertEqual(self.window()["@agent_summary"], "project/Websocket")
+
     def test_heartbeat_same_task_restated_is_a_no_op(self):
         self.claude("running", prompt=ON_TOPIC[0])
         self.summary_after("project/C the websocket")   # the prompt's condense is done

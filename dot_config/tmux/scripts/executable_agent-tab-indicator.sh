@@ -2122,8 +2122,8 @@ spawn_task() {
 # task_seen HEAD (heartbeat, claude): HEAD is the PostToolUse payload's first
 # TASK_PEEK bytes, read by the heartbeat with the read builtin (no fork; ~0.6
 # ms of one-byte reads). A plain tool call ends at the first test below. Only
-# a main-agent Bash / pty run whose command holds `agent-time start "<what>"`
-# (or '<what>') goes on: <what> becomes the session's task (appended to an
+# a main-agent Bash / pty run whose command RUNS `agent-time start "<what>"`
+# (or '<what>'; command position, before any heredoc) goes on: <what> becomes the session's task (appended to an
 # existing drift state; none yet = no prompt yet, nothing to title) and the
 # title is re-composed — the forks of any title event, once per stated task.
 # The same task restated changes nothing, unless a retitle fired since (the
@@ -2139,13 +2139,23 @@ task_seen() {
     pre="${h%%'"hook_event_name"'*}"
     [[ $pre != *'"agent_id"'* ]] || return 0
     local re_tool='"tool_name"[[:space:]]*:[[:space:]]*"(Bash|mcp__pty__run)"'
-    local re_dq='agent-time start[[:space:]]+\\"([^\\"]{3,200})\\"'
-    local re_sq="agent-time start[[:space:]]+'([^'\\\\\"]{3,200})'"
+    # Only a call in COMMAND POSITION states the task: first in the command,
+    # or after ; & | ( { or a newline (JSON \n). Text that merely quotes it
+    # (a brief in a heredoc, an echo, markdown `agent-time start "<what>"`)
+    # does not: live 2026-12-08, a spawn whose heredoc brief quoted the
+    # CLAUDE.md template retitled the orchestrator "tmux/<what>". A heredoc
+    # body is cut off (cmd, below) — it is text however its lines start.
+    local re_at='("command"[[:space:]]*:[[:space:]]*"|[;&|({]|\\n)[[:space:]]*agent-time start[[:space:]]+'
+    local re_dq="$re_at"'\\"([^\\"]{3,200})\\"'
+    local re_sq="$re_at""'([^'\\\\\"]{3,200})'"
     local re_sid='"session_id"[[:space:]]*:[[:space:]]*"([0-9a-fA-F-]{8,64})"'
     local re_tp='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
     local re_cwd='"cwd"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
+    local cmd="${h%%'<<'*}"
     [[ $h =~ $re_tool ]] || return 0
-    if [[ $h =~ $re_dq ]] || [[ $h =~ $re_sq ]]; then desc="${BASH_REMATCH[1]}"; else return 0; fi
+    if [[ $cmd =~ $re_dq ]] || [[ $cmd =~ $re_sq ]]; then desc="${BASH_REMATCH[2]}"; else return 0; fi
+    # A template's placeholder is never a task.
+    [[ $desc != '<'*'>' ]] || return 0
     [[ $h =~ $re_sid ]] || return 0
     sid="${BASH_REMATCH[1]}"
     if [[ $h =~ $re_tp ]]; then tp="${BASH_REMATCH[1]}"; fi
