@@ -263,7 +263,14 @@ def head(text, n=40):
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 
+IMAGE_PATH = re.compile(r"/\S+\.(?:png|jpe?g|gif|webp|heic)\Z", re.I)
+
+
 def lead_of(text):
+    # An absolute path to a picture, alone (an appshot): Claude attaches it
+    # as an image; it is not a slash command.
+    if IMAGE_PATH.match(text.strip(" \t\r\n")):
+        return None
     c = text.lstrip(" \t\r\n")[:1]
     return {"/": "slash", "!": "bang", "#": "hash"}.get(c)
 
