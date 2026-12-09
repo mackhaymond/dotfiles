@@ -45,7 +45,7 @@ pub fn strip_marker() -> String {
 
 /// The user var the sidebar tells WezTerm its width mode by
 /// ([`crate::sidebar::mode`]); wezterm.lua's user-var-changed handler
-/// resizes the split on it (compact 14 columns, rail 4, full the width
+/// resizes the split on it (compact 24 columns, rail 4, full the width
 /// remembered for that tab).
 pub const MODE_VAR: &str = "agent_strip_mode";
 

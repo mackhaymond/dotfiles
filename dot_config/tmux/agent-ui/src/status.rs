@@ -107,11 +107,14 @@ pub fn word(show: ShowValue) -> &'static str {
 
 impl Window {
     /// Take `rec` (this window's record): [`Window::rec`], the state word and
-    /// the kid counts. A window whose `@agent_state` is unset stays a plain
-    /// shell (state ""), whatever record a stale `@agent_kind` gives it.
+    /// the kid counts. Agent or shell is the LIBRARY's call (its record:
+    /// `@agent_state`, `@agent_kind`, `@agent_parent` or `@agent_spawn_id`
+    /// set), never raw `@agent_state`'s: a child agent-spawn just made (a
+    /// parent and a spawn id, no state yet) is the idle "starting" agent the
+    /// tab and its parent's kid count already show, not a shell.
     pub fn apply(&mut self, rec: &Record) {
         self.rec = rec.clone();
-        self.state = if self.raw_state.trim().is_empty() { String::new() } else { word(rec.v.show.value).to_string() };
+        self.state = word(rec.v.show.value).to_string();
         self.kids = (rec.kids.total > 0).then_some(crate::model::Kids { total: rec.kids.total, running: rec.kids.running });
     }
 
@@ -273,16 +276,20 @@ mod tests {
         assert_eq!((get("window_id"), get("session_name"), get("window_index"), get("start_time")), ("@9".into(), "main".into(), "4".into(), "12".into()));
     }
 
-    /// The state word is the `show` verdict's; no state, a plain shell,
-    /// whatever `@agent_kind` it holds.
+    /// The state word is the `show` verdict's, and so is agent-or-shell:
+    /// no record (nothing set), a plain shell.
     #[test]
     fn the_state_word_is_the_show_verdict() {
         let w = |set: &[(&str, &str)]| Window::parse(&row("main", 1, "@1", set)).unwrap();
         assert_eq!(w(&[("state", "running")]).state, "running");
         assert_eq!(w(&[("state", "needs-input")]).state, "needs-input");
-        // A stale kind on a shell: still a shell.
-        let sh = w(&[("kind", "claude")]);
+        // Nothing set: a shell.
+        let sh = w(&[("path", "/tmp")]);
         assert_eq!((sh.state.as_str(), sh.cat()), ("", None));
+        // A child agent-spawn just made (parent + spawn id, no state yet):
+        // the library's idle agent, as on its tab, not a shell.
+        let kid = w(&[("parent", "@5"), ("spawn_id", "s-1")]);
+        assert_eq!((kid.state.as_str(), kid.cat().is_some()), ("idle", true));
         // Done with the pause flag set: paused (contract 3.1 (a)).
         assert_eq!(w(&[("state", "done"), ("paused", "290")]).state, "paused");
         // Done with work out: working.

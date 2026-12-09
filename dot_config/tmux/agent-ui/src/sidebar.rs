@@ -731,6 +731,9 @@ struct App {
     /// `@sidebar_cols_full` as tmux holds it: the last snapshot's value, or
     /// what this sidebar wrote since ([`App::sync_cols_full`]).
     cols_full_seen: String,
+    /// The narrow modes' columns, (compact, rail), from the last snapshot
+    /// ([`status::narrow_cols`]): never published as the full width.
+    narrow_cols: (u16, u16),
     /// Runs the status line's `#()` jobs while it is hidden.
     keeper: Keeper,
     /// Re-reads the client's key table while it is not `root` ([`KeyPoll`]).
@@ -867,6 +870,7 @@ impl App {
             leader: false,
             width_seen: String::new(),
             cols_full_seen: String::new(),
+            narrow_cols: (status::COMPACT_COLS, status::RAIL_COLS),
             keeper: Keeper::default(),
             keypoll: KeyPoll::default(),
             key_reads: 0,
@@ -1273,6 +1277,7 @@ impl App {
         self.width_seen = st.sidebar_width.trim().to_string();
         self.sync_width();
         self.cols_full_seen = st.sidebar_cols_full.trim().to_string();
+        self.narrow_cols = status::narrow_cols(&st.sidebar_cols_compact, &st.sidebar_cols_rail);
         self.sync_cols_full();
     }
 
@@ -1284,7 +1289,7 @@ impl App {
     /// unset). The same guards as [`App::sync_width`].
     fn sync_cols_full(&mut self) {
         let (Some(cols), true, true) = (self.cols, self.leader, self.registry.is_some()) else { return };
-        let Some(want) = status::cols_full_value(self.mode, cols) else { return };
+        let Some(want) = status::cols_full_value(self.mode, cols, self.narrow_cols) else { return };
         if self.cols_full_seen == want {
             return;
         }

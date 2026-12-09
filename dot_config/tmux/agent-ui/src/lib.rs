@@ -100,6 +100,7 @@ pub mod git;
 pub mod hotkeys;
 pub mod insight;
 pub mod json;
+pub use agent_state::obj;
 pub mod keys;
 pub mod launch;
 pub mod menu;

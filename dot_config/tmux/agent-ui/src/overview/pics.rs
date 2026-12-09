@@ -33,8 +33,11 @@
 //! cell attribute there; that half not measured live), so each such
 //! event wipes every picture; this painter cannot see it and puts back only
 //! the pictures its own frame changed. With agents setting options all the
-//! time, the pictures blink out and back. The sidebar's meters
-//! ([`crate::sidebar::meter`]) are in a pane and are wiped the same way.
+//! time, the pictures blinked out and back. So the painter puts EVERY
+//! picture again on each new snapshot and fallback tick (`Screen::repics`
+//! in overview.rs): a wipe lasts until then, not until the next change.
+//! The sidebar's meters ([`crate::sidebar::meter`]) are not affected: the
+//! sidebar is a WezTerm split, not a tmux pane, so tmux never redraws it.
 
 use crate::sidebar::layout::Ink;
 use crate::sidebar::meter::encode;

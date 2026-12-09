@@ -483,7 +483,7 @@ pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
 /// instead of status-right, read in the same one call (no script runs).
-pub const STATUS_FORMATS: [&str; 42] = [
+pub const STATUS_FORMATS: [&str; 44] = [
     "#{client_key_table}", "#{@sidebar_open}", "#{@sidebar_pids}", "#{@resurrect_stale}",
     "#{@codex_session_text}", "#{@codex_session_color}", "#{@codex_weekly_text}", "#{@codex_weekly_color}",
     "#{@codex_scoped_icon}", "#{@codex_scoped_text}", "#{@codex_scoped_color}", "#{@codex_account_label}",
@@ -534,6 +534,10 @@ pub const STATUS_FORMATS: [&str; 42] = [
     // Days a KEPT tab waits before it asks "still need this?" (a GLOBAL;
     // "" = the default, 3; `0` = never; [`crate::view::kept_ask_after`]).
     "#{@kept_ask_days}",
+    // The narrow modes' columns (GLOBALs tmux.conf.tmpl sets from
+    // wezterm.lua's STRIP_COMPACT_COLS / STRIP_RAIL_COLS): a full sidebar
+    // drawn at one of them is mid-switch, not a full width to publish.
+    "#{@sidebar_cols_compact}", "#{@sidebar_cols_rail}",
 ];
 
 /// One usage window's numeric options (`@codex_<w>_used`, `_expected`,
@@ -619,6 +623,12 @@ pub struct Status {
     pub sidebar_view: String,
     /// `@kept_ask_days`, raw ("" = unset: the default).
     pub kept_ask_days: String,
+    /// `@sidebar_cols_compact` / `@sidebar_cols_rail`: the narrow modes'
+    /// columns (tmux.conf.tmpl's copies of wezterm.lua's STRIP_*_COLS); ""
+    /// when unset. A full sidebar at either width is still mid-switch
+    /// ([`crate::sidebar::status::cols_full_value`]).
+    pub sidebar_cols_compact: String,
+    pub sidebar_cols_rail: String,
 }
 
 impl Status {
@@ -662,6 +672,8 @@ impl Status {
             sidebar_cols_full: f(39),
             sidebar_view: f(40),
             kept_ask_days: f(41),
+            sidebar_cols_compact: f(42),
+            sidebar_cols_rail: f(43),
         }
     }
 
@@ -1562,23 +1574,26 @@ pub(crate) mod tests {
     #[test]
     fn mode_fields() {
         assert_eq!((STATUS_FORMATS[37], STATUS_FORMATS[38]), ("#{@sidebar_mode_pin}", WIDE_FORMAT));
-        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 42));
+        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 44));
         assert_eq!(guarded(WIDE_FORMAT), WIDE_FORMAT);
-        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}\x1f{}", guarded("#{@sidebar_mode_pin}"),
-            guarded("#{@sidebar_cols_full}"), guarded("#{@sidebar_view}"), guarded("#{@kept_ask_days}"))));
+        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}", guarded("#{@sidebar_mode_pin}"),
+            guarded("#{@sidebar_cols_full}"), guarded("#{@sidebar_view}"), guarded("#{@kept_ask_days}"),
+            guarded("#{@sidebar_cols_compact}"), guarded("#{@sidebar_cols_rail}"))));
         let parse = |pin: &str, wide: &str| {
             let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
             f.extend((0..STATUS_FORMATS.len()).map(|i| match i {
                 37 => pin.to_string(),
                 38 => wide.to_string(),
                 39 => "44".to_string(),
+                42 => "24".to_string(),
+                43 => "4".to_string(),
                 _ => String::new(),
             }));
             Client::parse(&f.join("\x1f")).unwrap().status
         };
         let st = parse("rail", "1");
         assert_eq!((st.mode_pin, st.wide, st.mode()), (Some(Mode::Rail), true, Mode::Rail));
-        assert_eq!(st.sidebar_cols_full, "44");
+        assert_eq!((st.sidebar_cols_full.as_str(), st.sidebar_cols_compact.as_str(), st.sidebar_cols_rail.as_str()), ("44", "24", "4"));
         let st = parse("", "11");
         assert_eq!((st.mode_pin, st.wide, st.mode()), (None, true, Mode::Compact));
         let st = parse("bogus", "");

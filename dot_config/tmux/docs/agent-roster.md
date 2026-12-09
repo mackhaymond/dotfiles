@@ -603,7 +603,7 @@ covers the WezTerm side and the rules the sidebar shares with the menu.
   | mode | cols | rows |
   |---|---|---|
   | `full` | the remembered width (34 the first time) | the full layout ([agent-ui sidebar](#agent-ui-sidebar-layout-sync-lifecycle)) |
-  | `compact` | 14 (`STRIP_COMPACT_COLS`) | blocks of cards: a letter cap, the short name (below) |
+  | `compact` | 24 (`STRIP_COMPACT_COLS`) | blocks of cards: a letter cap, the short name (below) |
   | `rail` | 4 (`STRIP_RAIL_COLS`) | letter caps only |
 
   **Compact's look** (`sidebar/layout/compact.rs`; "readability and

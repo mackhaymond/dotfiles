@@ -1924,8 +1924,9 @@ impl ViewModel {
         self.scope = scope;
     }
 
-    /// `a`'s number label as drawn and typed (zero-padded to
-    /// `slot_width`), None when it holds no slot.
+    /// `a`'s number label (zero-padded to `slot_width`), None when it holds
+    /// no slot. Tests only: no UI draws the number labels any more.
+    #[cfg(test)]
     pub fn slot_label(&self, a: &Agent) -> Option<String> {
         a.slot.map(|s| hotkeys::slot_label(s, self.slot_width))
     }

@@ -255,6 +255,11 @@ struct Screen {
     /// on screen.
     surface: Option<pics::Surface>,
     on_screen: Vec<pics::Placed>,
+    /// Put every picture again at the next draw, changed or not: tmux
+    /// redraws the popup's cells (dropping the pictures) on routine events
+    /// it never tells this process about ([`pics`], WHY THEY FLASH), so each
+    /// new snapshot and fallback tick restores them.
+    repics: bool,
 }
 
 impl Screen {
@@ -271,6 +276,7 @@ impl Screen {
             last: None,
             surface: None,
             on_screen: Vec::new(),
+            repics: false,
         }
     }
 
@@ -300,7 +306,8 @@ impl Screen {
     /// put. So is any kept picture whose cells the diff rewrote (a card's
     /// ground changes with the selection: the cells under its pictures are
     /// written again, which drops them). Another size: every picture again
-    /// (the screen was cleared).
+    /// (the screen was cleared); so too after a new snapshot or a fallback
+    /// tick ([`Screen::repics`]).
     fn draw(&mut self, term: &mut Term) -> io::Result<()> {
         self.nav.settle(&self.frame);
         let mut buf = Buffer::empty(Rect::new(0, 0, self.frame.width, self.frame.height));
@@ -321,7 +328,7 @@ impl Screen {
         if let Some(s) = self.surface {
             let new = &self.frame.pics;
             let old = if resized { Vec::new() } else { std::mem::take(&mut self.on_screen) };
-            let (gone, mut put) = pics_diff(&old, new);
+            let (gone, mut put) = pics_plan(&old, new, std::mem::take(&mut self.repics));
             if let Some(last) = self.last.as_ref().filter(|_| !resized) {
                 let again: Vec<pics::Placed> = rewritten(last, &buf, new).into_iter().filter(|p| !put.contains(p)).collect();
                 put.extend(again);
@@ -440,6 +447,9 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
             due = None;
             next = Instant::now() + FALLBACK;
             relay = true;
+            // A notice (an option set: tmux just redrew this popup) or the
+            // fallback tick: restore any picture a redraw dropped.
+            s.repics = true;
         }
         // An insight result landed: the same view, its insights filled in.
         let g = feed.insight_generation();
@@ -460,6 +470,13 @@ fn pics_diff(old: &[pics::Placed], new: &[pics::Placed]) -> (Vec<pics::Placed>, 
     let meets = |a: &pics::Placed, b: &pics::Placed| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
     let put = new.iter().filter(|p| !old.contains(p) || gone.iter().any(|g| meets(g, p))).cloned().collect();
     (gone, put)
+}
+
+/// [`pics_diff`], except that with `all` (restoring after a redraw tmux
+/// never reported, [`Screen::repics`]) every picture of `new` is put.
+fn pics_plan(old: &[pics::Placed], new: &[pics::Placed], all: bool) -> (Vec<pics::Placed>, Vec<pics::Placed>) {
+    let (gone, put) = pics_diff(old, new);
+    (gone, if all { new.to_vec() } else { put })
 }
 
 /// The pictures of `pics` whose cells differ between `last` and `buf`: the
@@ -505,6 +522,12 @@ mod tests {
         assert_eq!((g.len(), put.len()), (1, 1));
         // First frame: everything put.
         assert_eq!(pics_diff(&[], &[rule.clone()]).1, vec![rule.clone()]);
+        // Restoring after a redraw tmux never reported: every picture put,
+        // the changed ones' old places still wiped; without it, only changes.
+        let (g, put) = pics_plan(&[p(2, 3, 400), rule.clone()], &[p(2, 3, 450), rule.clone()], true);
+        assert_eq!((g, put), (vec![p(2, 3, 400)], vec![p(2, 3, 450), rule.clone()]));
+        assert_eq!(pics_plan(&[rule.clone()], &[rule.clone()], true).1, vec![rule.clone()]);
+        assert!(pics_plan(&[rule.clone()], &[rule.clone()], false).1.is_empty());
         // The same pictures, a card's ground changed under the rule (the
         // selection moved): the rule is put again, the bar elsewhere not.
         let area = Rect::new(0, 0, 20, 8);

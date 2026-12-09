@@ -687,16 +687,26 @@ pub fn width_command(value: &str) -> Vec<String> {
 /// publishes it again from its first full-width frame.
 pub const COLS_FULL: &str = "@sidebar_cols_full";
 
-/// The narrowest a full sidebar is taken to be: one column more than
-/// compact (wezterm.lua's `STRIP_COMPACT_COLS`).
-pub const COLS_FULL_MIN: u16 = 15;
+/// The narrow modes' columns when tmux does not say (`@sidebar_cols_compact`
+/// / `@sidebar_cols_rail` unset): wezterm.lua's `STRIP_COMPACT_COLS` and
+/// `STRIP_RAIL_COLS`.
+pub const COMPACT_COLS: u16 = 24;
+pub const RAIL_COLS: u16 = 4;
+
+/// The narrow modes' columns from tmux's options (raw), each else its
+/// default: (compact, rail).
+pub fn narrow_cols(compact: &str, rail: &str) -> (u16, u16) {
+    let n = |s: &str, d: u16| s.trim().parse::<u16>().ok().filter(|&v| v > 0).unwrap_or(d);
+    (n(compact, COMPACT_COLS), n(rail, RAIL_COLS))
+}
 
 /// [`COLS_FULL`]'s value for a sidebar drawn `cols` wide while it shows
-/// `mode`: its columns, in full mode only, and only at a width that is not
-/// a narrower mode's (WezTerm resizes the split AFTER the mode switches, so
-/// the first frame of full is still compact's or rail's width).
-pub fn cols_full_value(mode: crate::sidebar::mode::Mode, cols: u16) -> Option<String> {
-    (mode == crate::sidebar::mode::Mode::Full && cols >= COLS_FULL_MIN).then(|| cols.to_string())
+/// `mode`: its columns, in full mode only, and never at a narrower mode's
+/// width (`narrow`: compact's and rail's, [`narrow_cols`]) or under rail's
+/// (WezTerm resizes the split AFTER the mode switches, so the first frame
+/// of full is still compact's or rail's width).
+pub fn cols_full_value(mode: crate::sidebar::mode::Mode, cols: u16, narrow: (u16, u16)) -> Option<String> {
+    (mode == crate::sidebar::mode::Mode::Full && cols > narrow.1 && cols != narrow.0 && cols != narrow.1).then(|| cols.to_string())
 }
 
 /// The one tmux command storing [`COLS_FULL`].
@@ -1428,10 +1438,17 @@ mod tests {
         // (no divider); nothing in the other modes, nor at their widths (the
         // frame drawn between the switch to full and WezTerm's resize).
         use crate::sidebar::mode::Mode;
-        assert_eq!((cols_full_value(Mode::Full, 44), cols_full_value(Mode::Full, 15)), (Some("44".into()), Some("15".into())));
-        assert_eq!((cols_full_value(Mode::Full, 14), cols_full_value(Mode::Full, 4)), (None, None));
-        assert_eq!((cols_full_value(Mode::Compact, 14), cols_full_value(Mode::Compact, 44), cols_full_value(Mode::Rail, 44)),
+        let n = narrow_cols("24", "4");
+        assert_eq!((cols_full_value(Mode::Full, 44, n), cols_full_value(Mode::Full, 15, n), cols_full_value(Mode::Full, 25, n)),
+            (Some("44".into()), Some("15".into()), Some("25".into())));
+        // Compact is 24 now: the first full frame after compact must not
+        // publish 24 (the old floor, 15, let it through); nor rail's 4.
+        assert_eq!((cols_full_value(Mode::Full, 24, n), cols_full_value(Mode::Full, 4, n), cols_full_value(Mode::Full, 3, n)), (None, None, None));
+        assert_eq!((cols_full_value(Mode::Compact, 14, n), cols_full_value(Mode::Compact, 44, n), cols_full_value(Mode::Rail, 44, n)),
             (None, None, None));
+        // tmux's values when set, else wezterm.lua's.
+        assert_eq!((narrow_cols("30", "6"), narrow_cols("", " "), narrow_cols("x", "0")), ((30, 6), (24, 4), (24, 4)));
+        assert_eq!(cols_full_value(Mode::Full, 30, narrow_cols("30", "6")), None);
         assert_eq!(cols_full_command("44"), ["set-option", "-gq", "@sidebar_cols_full", "44"]);
         assert_eq!(POPUP_X, "#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}");
         // The cheap check.
