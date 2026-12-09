@@ -1500,6 +1500,32 @@ class Lock(Base):
         self.hold(holder, start="Mon Jan 5 00:00:00 2026")
         self.past_the_lock(win)
 
+    def test_a_lock_retaken_between_the_look_and_the_mv_is_left_alone(self):
+        """Two breakers: A breaks the stale lock and takes it after B judged it
+        stale but before B's mv. B must not move A's live lock aside."""
+        dead = self.popen()
+        dead.kill()
+        dead.wait()
+        self.hold(dead, start="Mon Jan 5 00:00:00 2026")       # stale: B will break it
+        live = self.popen()
+        start = " ".join(subprocess.run(["ps", "-o", "lstart=", "-p", str(live.pid)], capture_output=True,
+                                        text=True, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.split())
+        # A's whole break-and-take lands at B's mv: deterministic, through a mv
+        # first on PATH that replaces the lock once, then does the real move.
+        (self.home / "retake").write_text(f"{live.pid}\n{start}\n")
+        self.exe(self.home / "bin/mv",
+                 '#!/bin/sh\n'
+                 'if [ "$1" = "$XDG_STATE_HOME/agent-refresh/lock" ] && [ -e "$HOME/retake" ]; then\n'
+                 '  rm -rf "$1"; mkdir "$1"; /bin/mv "$HOME/retake" "$1/pid"\n'
+                 'fi\n'
+                 'exec /bin/mv "$@"\n')
+        self.run_it("check")
+        self.assertIn("another agent-refresh is running", self.log())
+        lock = self.state / "lock"
+        self.assertEqual((lock / "pid").read_text().split("\n")[0], str(live.pid))
+        self.assertEqual(list(self.state.glob("lock.stale.*")), [])
+        self.assertIsNone(live.poll())
+
     def test_a_hung_holder_is_ended_by_age(self):
         win, _ = self.agent()
         holder = self.popen()

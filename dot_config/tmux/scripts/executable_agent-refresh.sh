@@ -1567,12 +1567,14 @@ holder_ours() {   # <pid> <lstart>
     return 1
 }
 lock() {
-    local pid="" start="" mt age i
+    local pid="" start="" mt age i aside mpid="" mstart="" mmt
     mkdir -p "$STATE_DIR"
     if ! mkdir "$LOCK" 2>/dev/null; then
+        # The pid before the mtime: a lock retaken in between then shows the
+        # new mtime with the old pid, which the check after the mv catches.
+        [ -f "$LOCK/pid" ] && { read -r pid; read -r start; } <"$LOCK/pid"
         mt=$(stat -f %m "$LOCK" 2>/dev/null) || return 1
         age=$(( $(date +%s) - mt ))
-        [ -f "$LOCK/pid" ] && { read -r pid; read -r start; } <"$LOCK/pid"
         case "$pid" in
             ''|*[!0-9]*)
                 # No pid yet: being taken right now, or left by a crash.
@@ -1588,11 +1590,38 @@ lock() {
                 fi ;;
         esac
         # Stale: renamed first, so of two breakers only one takes it. (A holder
-        # that just ended may have removed it itself.)
-        mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null && rm -rf "$LOCK.stale.$$"
+        # that just ended may have removed it itself.) Then the renamed dir must
+        # be the one judged stale (same pid, start and mtime; mv keeps the
+        # mtime): another breaker may have broken it and taken a fresh one
+        # between our look and our mv. That live lock goes back, and this tick
+        # stands down.
+        aside="$LOCK.stale.$$"
+        if mv "$LOCK" "$aside" 2>/dev/null; then
+            [ -f "$aside/pid" ] && { read -r mpid; read -r mstart; } <"$aside/pid"
+            mmt=$(stat -f %m "$aside" 2>/dev/null)
+            if [ "$mpid" != "$pid" ] || [ "$mstart" != "$start" ] || [ "$mmt" != "$mt" ]; then
+                # macOS mv has no atomic rename-unless-exists: should a third
+                # tick mkdir the lock between this test and the mv, the
+                # put-back nests inside that new lock, and its unlock's rm -rf
+                # removes it with the lock.
+                [ -e "$LOCK" ] || mv "$aside" "$LOCK" 2>/dev/null
+                rm -rf "$aside"
+                return 1
+            fi
+            rm -rf "$aside"
+        fi
         mkdir "$LOCK" 2>/dev/null || return 1
     fi
-    printf '%s\n%s\n' $$ "$(lstart $$)" >"$LOCK/pid"
+    # Our pid, noclobber: a failed write means the dir we made was moved
+    # aside meanwhile (gone, or replaced by another tick's lock, its pid file
+    # not ours to overwrite). This tick stands down; nothing here is ours to
+    # remove.
+    local wrote
+    set -C
+    printf '%s\n%s\n' $$ "$(lstart $$)" >"$LOCK/pid" 2>/dev/null
+    wrote=$?
+    set +C
+    [ "$wrote" = 0 ] || return 1
     LOCKED=1
     trap unlock EXIT
     trap 'exit 1' INT TERM HUP
