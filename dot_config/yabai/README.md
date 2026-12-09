@@ -60,7 +60,6 @@ This is a single-laptop-first tiling window manager setup optimized for seamless
 | `…/dot_hammerspoon/init.lua` | `~/.hammerspoon/init.lua` | Lua config | **Hammerspoon**: classify Arc windows via AXIdentifier; pin the two main windows to main/school (Little Arc left managed). Required dependency, launches at login |
 | (unmanaged) `~/code/projects/layerbar` → `~/Applications/LayerBar.app` | LaunchAgent `com.mackhaymond.layerbar` | Native menu bar app | **LayerBar** — the **live** status indicator. Shows current/total stack layer (e.g. `2 / 3`), or `BSP`/`FLOAT`. Refreshed instantly by the yabai signals poking `notifyutil -p com.mackhaymond.layerbar.refresh`; queries yabai over its unix socket. Read-only/passive (no window-manager effect) |
 | `…/swiftbar_plugins/executable_yabai_layers.30s.sh` | `~/swiftbar_plugins/yabai_layers.30s.sh` | Executable plugin | **Dormant/superseded** SwiftBar version of the layer indicator (ignored via `.swiftbarignore`). Kept as the fallback if LayerBar is ever uninstalled |
-| `…/dot_config/sketchybar/{items,plugins}/yabai_layers.sh` | `~/.config/sketchybar/{items,plugins}/yabai_layers.sh` | Shell scripts | **Dead/superseded** sketchybar version of the same layer indicator. sketchybar is **not running**. Kept in-tree only as a dormant alternative |
 | `…/code/various_scripts/executable_restart-yabai.sh` | `~/code/various_scripts/restart-yabai.sh` | Executable script (Raycast) | Soft-restart yabai (`yabai --restart-service`), invoked from Raycast. Not wired into any signal/bind |
 
 ### Shared State: Display Topology Cache

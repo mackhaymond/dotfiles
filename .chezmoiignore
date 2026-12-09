@@ -163,7 +163,6 @@ code/various_scripts/.DS_Store
 {{ if ne .chezmoi.os "darwin" -}}
 .config/yabai/**
 .config/skhd/**
-.config/sketchybar/**
 .config/karabiner/**
 .config/raycast/**
 {{ end -}}

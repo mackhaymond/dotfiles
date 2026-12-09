@@ -29,7 +29,7 @@ fork, adapt, and steal patterns. Don't blindly apply this to your machine.
 - **Editor**: neovim (managed as a separate repo via [`.chezmoiexternal.toml`](./.chezmoiexternal.toml)) + ideavim
 - **Multiplexers**: tmux ([tpm](https://github.com/tmux-plugins/tpm)-managed plugins) and zellij
 - **Terminal**: [WezTerm](https://wezfurlong.org/wezterm/) primarily, iTerm2 fallback
-- **Window management** (macOS): [yabai](https://github.com/koekeishiya/yabai) + [skhd](https://github.com/koekeishiya/skhd) + [sketchybar](https://github.com/FelixKratz/SketchyBar)
+- **Window management** (macOS): [yabai](https://github.com/koekeishiya/yabai) + [Karabiner-Elements](https://karabiner-elements.pqrs.org/) (fires the binds declared in an [skhd](https://github.com/koekeishiya/skhd)-format file) + [Hammerspoon](https://www.hammerspoon.org/)
 - **Secrets**: [age](https://age-encryption.org/) for whole-file encryption, [1Password](https://1password.com/) `op://` templates for rotatable tokens
 - **Git**: [delta](https://github.com/dandavison/delta) pager, SSH commit signing via 1Password agent
 - **Bootstrap**: `chezmoi init --apply` plus a handful of `run_once_after_*` scripts
@@ -156,7 +156,7 @@ git clone https://github.com/mackhaymond/dotfiles.git ~/Code/dotfiles
 cd ~/Code/dotfiles
 
 # Drop macOS-only window-management bundle:
-rm -rf dot_config/yabai dot_config/skhd dot_config/sketchybar dot_config/karabiner
+rm -rf dot_config/yabai dot_config/skhd dot_config/private_karabiner dot_hammerspoon
 
 # Drop the AI tooling configs:
 rm -rf dot_config/opencode dot_agents
@@ -179,7 +179,7 @@ The components most likely to be unwanted on a non-primary machine:
 | Component | How to skip |
 |---|---|
 | Brewfile install (250 packages) | `--exclude=scripts` OR delete `Brewfile.tmpl` + the brew-bundle script |
-| macOS window management (yabai/skhd/sketchybar/karabiner) | Auto-skipped on non-darwin; on darwin delete the `dot_config/{yabai,skhd,sketchybar,karabiner}/` trees |
+| macOS window management (yabai/skhd/karabiner/hammerspoon) | Auto-skipped on non-darwin; on darwin delete the `dot_config/{yabai,skhd,private_karabiner}/` and `dot_hammerspoon/` trees |
 | macOS defaults script (modifies system settings) | `--exclude=scripts` OR delete `.chezmoiscripts/run_once_after_set-macos-defaults.sh.tmpl` |
 | External repo clones (nvim, tpm) | `--exclude=externals` OR remove entries from `.chezmoiexternal.toml` |
 | AI tooling configs | Delete `dot_config/opencode/`, `dot_agents/`, `dot_config/cursor/` |
@@ -212,7 +212,7 @@ Templates reference data variables computed at init time:
 | `.chezmoi.os`, `.chezmoi.arch`, `.chezmoi.homeDir`, `.chezmoi.hostname` | auto-populated by chezmoi |
 
 `.chezmoiignore` uses Go-template conditionals so macOS-only configs
-(yabai, skhd, sketchybar, karabiner, raycast) get filtered out on Linux:
+(yabai, skhd, karabiner, raycast) get filtered out on Linux:
 
 ```
 {{ if ne .chezmoi.os "darwin" -}}
@@ -240,7 +240,6 @@ Hybrid approach with two patterns:
 |---|---|
 | `~/.tmate.conf` | `op://Developer/tmate-api-key/credential` |
 | `~/.config/raycast/config.json` | `op://Developer/raycast-access-token/credential` |
-| `~/.config/sketchybar/plugins/todos.sh` | `op://Developer/todoist-api-token/credential` |
 | `~/.gitconfig` (just the `signingkey` field) | `op://Personal/Github SSH Key/public_key` |
 
 Templates contain only `{{ onepasswordRead "..." }}` placeholders — never
@@ -268,7 +267,7 @@ If you want to use this as a starting point, **fork first**. Then:
    Run `brew bundle dump --describe --force --file=Brewfile.tmpl` after
    pruning, or strip what you don't want.
 6. **Strip macOS-only configs** if you're on Linux (delete the
-   `dot_config/{yabai,skhd,sketchybar,karabiner,raycast}/` trees and the
+   `dot_config/{yabai,skhd,private_karabiner,raycast}/` trees and the
    matching `.chezmoiignore` darwin block).
 7. **Replace `.chezmoiexternal.toml` URLs** with your own nvim repo (or
    delete the entry entirely if you vendor your nvim config).

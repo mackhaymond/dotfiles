@@ -443,7 +443,7 @@ For files using `{{ onepasswordRead "op://Developer/X/credential" }}`:
 
 1. Open 1Password → Developer vault → the item → edit `credential` field with the new value
 2. On each machine: `chezmoi apply` (renders the template with the new value)
-3. Restart the consuming app (sketchybar, raycast, etc.) if it caches at startup
+3. Restart the consuming app (raycast, etc.) if it caches at startup
 
 **No git commit. No re-encryption. No key rotation.** This is the entire
 reason op:// templates are preferred for rotatable tokens.
@@ -754,7 +754,7 @@ chezmoi apply --include=encrypted             # only age-decrypt the secret file
 # Fork-and-delete (for permanent exclusion)
 git clone https://github.com/mackhaymond/dotfiles.git ~/Code/dotfiles
 cd ~/Code/dotfiles
-rm -rf dot_config/yabai dot_config/skhd dot_config/sketchybar    # drop window mgmt
+rm -rf dot_config/yabai dot_config/skhd dot_hammerspoon          # drop window mgmt
 rm Brewfile.tmpl                                                  # skip the brew install
 chezmoi init --source=~/Code/dotfiles --apply
 ```
