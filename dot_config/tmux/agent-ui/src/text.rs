@@ -617,6 +617,33 @@ pub fn local(epoch: i64) -> Option<Local> {
     })
 }
 
+/// `epoch` as tmux-pty-mcp's `stamp()` writes it, in local time:
+/// `2026-12-08T20:37:54-0800`.
+pub fn iso_stamp(epoch: i64) -> String {
+    let mut tm = Tm {
+        tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0, tm_wday: 0, tm_yday: 0,
+        tm_isdst: 0, tm_gmtoff: 0, tm_zone: std::ptr::null(),
+    };
+    // SAFETY: as in `local`.
+    if unsafe { localtime_r(&epoch, &mut tm).is_null() } {
+        return epoch.to_string();
+    }
+    let off = tm.tm_gmtoff as i64 / 60;
+    let abs = off.abs();
+    format!(
+        "{}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        if off < 0 { "-" } else { "+" },
+        abs / 60,
+        abs % 60
+    )
+}
+
 const WDAY: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 

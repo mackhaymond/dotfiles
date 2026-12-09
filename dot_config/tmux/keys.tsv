@@ -34,7 +34,9 @@ Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
 Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, kept, home, kids busy · nothing returned, inbox view: lands where you came from, else the next row
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
-Jump	⌥W ⇥	Overview: every agent, what it's doing, ETR and %	jump	Tab	←→↑↓ ⇥ move · a-z selects · ⏎ jumps · esc or ⌥W ⇥ closes
+Jump	⌥W ⇥	Overview: every agent, what it's doing, ETR and %	jump	Tab	←→↑↓ ⇥ move · a-z selects · ⏎ jumps · / routes · ⇧X cleans leftovers · esc or ⌥W ⇥ closes · LEFTOVERS and the MACHINE line (cpu · mem · battery) at the bottom
+Jump	⌥W ⇥ then /	Overview: route an ask from its bottom line			the text goes to `route` as typed: @k … · space: … · new: … · bare text = new desk tab · ⏎ sends · esc cancels · route's answer shows on that line
+Jump	⌥W ⇥ then ⇧X	Overview: clean up leftovers (asks y/n)			only pty-mcp ptys orphaned past their 1h grace, idle, owner gone; the rest are listed with why they stay · plain x stays agent x's letter
 Jump	⌥W =	Park this tab (same as ⌃S H)	jump	=	refused if it can't be paused · inbox view: lands where you came from, else the next row
 Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomorrow · Monday · custom · an agent that ended "RECOMMEND SNOOZE UNTIL <date>": that time first (r, ⏎) · inbox view: lands as a close does
 Jump	⌘ + ⌘	Appshot: front window into an agent tab			last-used tab (60 s) else new desk tab; any app (Karabiner)

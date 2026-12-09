@@ -211,6 +211,12 @@ pub struct Frame {
     /// due a [`strip::STEP`] from now).
     pub landing: Vec<Landing>,
     pub settling: bool,
+    /// What ⇧X would clean up (window id, name), and when nothing, why not.
+    pub clean: Vec<(String, String)>,
+    pub clean_why: String,
+    /// The bottom row is drawn (a popup too small has none: `/` and ⇧X do
+    /// nothing then).
+    pub has_bottom: bool,
 }
 
 impl Frame {
@@ -264,6 +270,32 @@ pub struct Opts {
     /// The last frame's scrolls ([`Frame::offs`]) and landings.
     pub offs: [usize; 2],
     pub landing: Vec<Landing>,
+    /// What the bottom row shows ([`Bottom`]).
+    pub bottom: Bottom,
+}
+
+/// How a [`Bottom::Said`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Warn,
+    Bad,
+}
+
+/// The bottom row: the keys and the MACHINE line, or the `/` prompt, a
+/// route in flight, ⇧X's y/n, or what the last of those came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Bottom {
+    #[default]
+    Keys,
+    /// `/`: the text typed so far.
+    Prompt(String),
+    /// Handed to route, its answer not back yet.
+    Routing(String),
+    /// ⇧X: the ptys it would clean up (window id, name), waiting for y/n.
+    Confirm(Vec<(String, String)>),
+    /// What happened: until the next key.
+    Said(Tone, String),
 }
 
 /// The default selection: `want` while it is a card, else the first
@@ -305,7 +337,15 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
         f.sel = pick(&b, |_| false, None, None);
         return f;
     }
-    f.line(bx, height - 1, footer(usize::from(bw)));
+    bottom(&mut f, content, &opts.bottom, bx, height - 1, bw);
+    f.has_bottom = true;
+    match &content.left {
+        Some(l) => {
+            f.clean.clone_from(&l.clean);
+            f.clean_why.clone_from(&l.why);
+        }
+        None => f.clean_why = "leftovers not read yet".into(),
+    }
     let mut y = 1 + airy;
     // The landing strip.
     let working = b.col(Col::Working);
@@ -320,8 +360,15 @@ pub fn layout(view: &ViewModel, content: &Content, width: u16, height: u16, opts
         y += 2 + airy;
     }
     let end = (height - 1).saturating_sub(airy);
+    // LEFTOVERS above the bottom row (a blank between it and the deck on a
+    // tall screen).
+    let lr = left_rows(content.left.as_ref(), height);
+    let deck_end = if lr > 0 { end.saturating_sub(lr + airy).max(y) } else { end };
     let texts = |k: &str| content.texts.get(k);
-    deck(&mut f, &b, &texts, bx, y, bw, end.saturating_sub(y), airy, opts, now);
+    deck(&mut f, &b, &texts, bx, y, bw, deck_end.saturating_sub(y), airy, opts, now);
+    if lr > 0 && end > deck_end {
+        leftovers(&mut f, content.left.as_ref(), bx, end - lr.min(end - deck_end), bw, lr.min(end - deck_end));
+    }
     if let (Some(by), Some(t)) = (banner_at, b.col(Col::Needs).first()) {
         banner(&mut f, t, b.col(Col::Needs).len(), bx, by, bw, now);
     }
@@ -976,20 +1023,176 @@ fn header(b: &model::Board, w: usize, opts: &Opts) -> Vec<Seg> {
     clip_segs(fit(w.max(width(&left) + width(&tail())), left, tail(), None), w)
 }
 
-/// The keys: `a-z go   ←→↑↓ ⇥ move   ⏎ open   esc close`, the middle ones
-/// dropped first when narrow (esc stays).
-fn footer(w: usize) -> Vec<Seg> {
-    let items = [("a-z", "go"), ("←→↑↓ ⇥", "move"), ("⏎", "open"), ("esc", "close")];
+/// The keys: `a-z go   / route   ⏎ open   ←→↑↓ ⇥ move   ⇧X clean up   esc
+/// close` (⇧X only while something is proven orphaned; the LEFTOVERS label
+/// says it too), the later ones dropped first when narrow (esc stays).
+fn footer(w: usize, clean: bool) -> Vec<Seg> {
+    let mut items = vec![("a-z", "go"), ("/", "route"), ("⏎", "open"), ("←→↑↓ ⇥", "move")];
+    if clean {
+        items.push(("⇧X", "clean up"));
+    }
+    items.push(("esc", "close"));
     let item = |(k, t): (&str, &str)| vec![bold(k.to_string(), "blue"), seg(format!(" {t}   "), "overlay2")];
     for keep in (1..=items.len()).rev() {
         let mut chosen: Vec<(&str, &str)> = items[..keep - 1].to_vec();
         chosen.push(items[items.len() - 1]);
         let v: Vec<Seg> = std::iter::once(seg(" ", "text")).chain(chosen.into_iter().flat_map(item)).collect();
         if width(&v) <= w {
-            return fit(w, v, vec![], None);
+            return v;
         }
     }
-    fit(w, vec![], vec![], None)
+    Vec::new()
+}
+
+/// The prompt's text on its one line: a newline shown `↵`, a tab `⇥`, any
+/// other control character `·` (the text itself is sent as is).
+pub fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\r' => '↵',
+            '\t' => '⇥',
+            c if c.is_control() => '·',
+            c => c,
+        })
+        .collect()
+}
+
+/// The tail of `s` that fits `w` cells, `…` in front when cut.
+fn tail(s: &str, w: usize) -> String {
+    if dwidth(s) <= w {
+        return s.to_string();
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 1;
+    for c in s.chars().rev() {
+        let cw = crate::text::char_width(c);
+        if used + cw > w {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    std::iter::once('…').chain(out.into_iter().rev()).collect()
+}
+
+/// The bottom row ([`Bottom`]): the keys with the MACHINE line on the
+/// right, or the `/` prompt, a route in flight, ⇧X's question, an outcome.
+fn bottom(f: &mut Frame, content: &Content, b: &Bottom, x: u16, y: u16, bw: u16) {
+    let w = usize::from(bw);
+    let row = match b {
+        Bottom::Keys => {
+            let m = content.machine.text();
+            let right = if m.is_empty() { vec![] } else { vec![seg(format!("{m} "), if content.machine.hot() { "peach" } else { "overlay2" })] };
+            let clean = content.left.as_ref().is_some_and(|l| !l.clean.is_empty());
+            let keys = footer(w.saturating_sub(width(&right) + 1), clean);
+            fit(w, keys, right, None)
+        }
+        Bottom::Prompt(t) => {
+            let hint = vec![seg("⏎ route · esc cancel ", "overlay2")];
+            let room = w.saturating_sub(width(&hint) + 5);
+            fit(w, vec![bold(" / ", "blue"), seg(tail(&one_line(t), room), "text"), seg("▏", "blue")], hint, None)
+        }
+        Bottom::Routing(t) => {
+            let hint = vec![seg("routing… ", "blue")];
+            let room = w.saturating_sub(width(&hint) + 4);
+            fit(w, vec![bold(" / ", DIM), seg(tail(&one_line(t), room), DIM)], hint, None)
+        }
+        Bottom::Confirm(items) => {
+            let n = items.len();
+            let names: Vec<&str> = items.iter().map(|(_, n)| n.as_str()).collect();
+            let q = format!("clean up {n} orphan pty{}: {}?", if n == 1 { "" } else { "s" }, names.join(", "));
+            let right = vec![bold("y", "blue"), seg(" yes   ", "overlay2"), bold("n", "blue"), seg(" no ", "overlay2")];
+            fit(w, vec![bold(" ⇧X ", "yellow"), seg(q, "text")], right, None)
+        }
+        Bottom::Said(tone, s) => {
+            let (g, hue) = match tone {
+                Tone::Good => (" ✓ ", "green"),
+                Tone::Warn => (" ◷ ", "peach"),
+                Tone::Bad => (" ✕ ", "red"),
+            };
+            fit(w, vec![bold(g, hue), seg(one_line(s), hue)], vec![], None)
+        }
+    };
+    f.line(x, y, row);
+}
+
+/// The LEFTOVERS box's rows on a screen `height` tall: none on a tiny one
+/// or before they were first read; one (the label, the items inline)
+/// below [`AIRY_H`]; else the label and a row per item, at most
+/// [`LEFT_MAX`].
+fn left_rows(l: Option<&crate::overview::leftovers::Summary>, height: u16) -> u16 {
+    let Some(l) = l.filter(|_| height >= 10) else { return 0 };
+    let n = l.rows.len() as u16;
+    if height < AIRY_H || n == 0 {
+        1
+    } else {
+        1 + n.min(LEFT_MAX)
+    }
+}
+
+/// The most item rows the LEFTOVERS box takes.
+pub const LEFT_MAX: u16 = 3;
+
+/// LEFTOVERS, `h` rows from `y`: ` ◌ LEFTOVERS  2   things no open tab
+/// owns` and on the right the live ptys and ⇧X; then a row per item (one
+/// row: the items inline after the label).
+fn leftovers(f: &mut Frame, l: Option<&crate::overview::leftovers::Summary>, x: u16, y: u16, bw: u16, h: u16) {
+    let w = usize::from(bw);
+    let mut left = vec![seg(" ", "text"), bold("◌ LEFTOVERS", "overlay2")];
+    let Some(l) = l else {
+        left.push(seg("  ?", DIM));
+        f.line(x, y, fit(w, left, vec![], None));
+        return;
+    };
+    left.push(seg(if l.rows.is_empty() { "  none".to_string() } else { format!("  {}", l.rows.len()) }, DIM));
+    let shown = usize::from(h.saturating_sub(1));
+    let more = if h > 1 { l.rows.len().saturating_sub(shown) } else { 0 };
+    let mut count = format!("{} pty{} in {}", l.live_ptys, if l.live_ptys == 1 { "" } else { "s" }, crate::overview::leftovers::PTY_SESSION);
+    if l.busy_ptys > 0 {
+        count.push_str(&format!(" · {} busy", l.busy_ptys));
+    }
+    let more_s = (more > 0).then(|| format!("+{more} more"));
+    let x_s: Vec<Seg> = if l.clean.is_empty() { vec![seg(" ", "text")] } else { vec![seg("   ", "text"), bold("⇧X", "blue"), seg(" clean up ", "overlay2")] };
+    let tagline = h > 1;
+    if h == 1 {
+        // The items inline: `pty x (why) · claude y (why)`.
+        for (i, it) in l.rows.iter().enumerate() {
+            left.push(seg(if i == 0 { "   " } else { " · " }, "overlay"));
+            left.push(seg(it.what.clone(), "text"));
+            let why = if it.clean { "⇧X cleans it" } else { it.why.as_str() };
+            left.push(seg(format!(" ({why})"), DIM));
+        }
+    }
+    // Narrow: the tagline goes first, then the pty count, then ⇧X; the
+    // items and `+N more` stay.
+    let build = |tag: bool, cnt: bool, xs: bool| -> (Vec<Seg>, Vec<Seg>) {
+        let mut lt = left.clone();
+        if tag {
+            lt.push(seg("   things no open tab owns", DIM));
+        }
+        let parts: Vec<String> = [cnt.then(|| count.clone()), more_s.clone()].into_iter().flatten().collect();
+        let mut rt = if parts.is_empty() { vec![] } else { vec![seg(parts.join(" · "), DIM)] };
+        if xs {
+            rt.extend(x_s.clone());
+        } else {
+            rt.push(seg(" ", "text"));
+        }
+        (lt, rt)
+    };
+    let (lt, rt) = [(tagline, true, true), (false, true, true), (false, false, true), (false, false, false)]
+        .into_iter()
+        .map(|(a, b, c)| build(a, b, c))
+        .find(|(lt, rt)| width(lt) + width(rt) <= w)
+        .unwrap_or_else(|| build(false, false, false));
+    f.line(x, y, fit(w, lt, rt, None));
+    if h == 1 {
+        return;
+    }
+    for (i, it) in l.rows.iter().take(shown).enumerate() {
+        let lead = vec![seg("   ▸ ", "overlay2"), seg(it.what.clone(), "text"), seg(format!("   {}", it.detail), DIM)];
+        let why = if it.clean { vec![seg("⇧X cleans it ", "blue")] } else { vec![seg(format!("{} ", it.why), DIM)] };
+        f.line(x, y + 1 + i as u16, fit(w, lead, why, None));
+    }
 }
 
 // ---------------------------------------------------------------- painting

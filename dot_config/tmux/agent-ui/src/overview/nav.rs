@@ -17,10 +17,19 @@
 //!   and says why on the header.
 //! - esc, ^C, and ⌥W ⇥ (the key that opened it): close. ⌥W + a letter:
 //!   straight to that agent. Space does nothing.
-//! - A paste (a burst of printable keys) does nothing ([`Nav::handle`]).
+//! - A paste (a burst of printable keys) does nothing ([`Nav::handle`]),
+//!   except into the `/` prompt.
+//! - `/`: a one-line prompt on the bottom row ([`Bottom::Prompt`]): what
+//!   is typed goes to route as is on ⏎ ([`Effects::route`]; ⌫ and ^U
+//!   edit, esc cancels); its answer stays on that row until the next key.
+//!   One route at a time.
+//! - ⇧X: clean up the leftovers proven orphaned, after a y/n on the bottom
+//!   row ([`Bottom::Confirm`]; anything but y leaves them); nothing proven:
+//!   why not, on that row. (Plain x is agent x's letter: every letter is.)
 
 use super::card::letter_text;
-use super::render::{Frame, Slot};
+use super::render::{Bottom, Frame, Slot, Tone};
+use super::route::Outcome;
 use crate::menu::keys::Key;
 use crate::menu::letters::Letter;
 use crate::review::view::{LEFT, RIGHT};
@@ -32,6 +41,17 @@ use std::time::{Duration, Instant};
 pub trait Effects {
     /// Go to `t`; Err says why it could not.
     fn go(&mut self, t: &Target) -> Result<(), String>;
+
+    /// Hand `text` to route (`/`): Ok once it is on its way (its outcome
+    /// comes back through [`Nav::routed`]), Err why it could not start.
+    fn route(&mut self, _text: &str) -> Result<(), String> {
+        Err("no route here".into())
+    }
+
+    /// Clean up these leftovers (⇧X, after y): how it went, in a line.
+    fn clean(&mut self, _items: &[(String, String)]) -> (Tone, String) {
+        (Tone::Bad, "no cleanup here".into())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +116,162 @@ pub struct Nav {
     recent: VecDeque<Instant>,
     /// ...and until when a paste in progress is swallowed.
     burst_until: Option<Instant>,
+    /// The bottom row: the keys, the `/` prompt, a route in flight, ⇧X's
+    /// y/n, an outcome.
+    pub bottom: Bottom,
+    /// A route is out: its answer not back yet.
+    routing_out: bool,
+    /// Its answer, back while the prompt or a y/n was open.
+    held: Option<(Tone, String)>,
+}
+
+/// Bracketed paste's markers (`\e[?2004h` asks the terminal for them).
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+pub const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// One piece of input: keys for the key reader, or a pasted text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chunk {
+    Keys(Vec<u8>),
+    Paste(String),
+}
+
+/// Splits raw input into keys and bracketed pastes, across reads: a paste
+/// still open at a read's end continues into the next; a marker cut by a
+/// read's end waits for its rest (only from its third byte: a lone ESC or
+/// `ESC [` goes on to the key reader at once, which owns those waits).
+///
+/// Never stuck: a paste whose end marker does not come within
+/// [`PASTE_IDLE`] of its last byte ends there (what came is the paste; esc
+/// and ⌥W work again), one longer than [`PASTE_MAX`] goes out in pieces,
+/// and a held marker prefix goes on as keys after [`HOLD_WAIT`] ([`expire`]
+/// on the loop's clock, [`deadline`] its wake).
+///
+/// [`expire`]: PasteSplit::expire
+/// [`deadline`]: PasteSplit::deadline
+#[derive(Debug, Clone, Default)]
+pub struct PasteSplit {
+    inside: Option<Vec<u8>>,
+    hold: Vec<u8>,
+    /// When the last bytes came.
+    last: Option<Instant>,
+}
+
+/// A paste open this long with no byte: ended.
+pub const PASTE_IDLE: Duration = Duration::from_secs(1);
+/// A paste piece's most bytes.
+pub const PASTE_MAX: usize = 1 << 20;
+/// A held start-marker prefix this long: keys after all.
+pub const HOLD_WAIT: Duration = crate::menu::keys::ESC_WAIT;
+
+/// `p`'s first piece of at most [`PASTE_MAX`] bytes, cut on a character's
+/// first byte.
+fn piece(p: &mut Vec<u8>) -> String {
+    let mut cut = PASTE_MAX.min(p.len());
+    while cut > 0 && cut < p.len() && p[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    let rest = p.split_off(cut);
+    let head = std::mem::replace(p, rest);
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// The longest proper prefix of `pat` that `buf` ends with.
+fn cut_marker(buf: &[u8], pat: &[u8]) -> usize {
+    (1..pat.len()).rev().find(|&k| buf.ends_with(&pat[..k])).unwrap_or(0)
+}
+
+fn find(hay: &[u8], pat: &[u8]) -> Option<usize> {
+    hay.windows(pat.len()).position(|w| w == pat)
+}
+
+impl PasteSplit {
+    /// A paste is open (its end marker not seen yet).
+    pub fn open(&self) -> bool {
+        self.inside.is_some() || !self.hold.is_empty()
+    }
+
+    /// When [`PasteSplit::expire`] would act next (None: nothing open).
+    pub fn deadline(&self) -> Option<Instant> {
+        let last = self.last?;
+        if self.inside.is_some() {
+            Some(last + PASTE_IDLE)
+        } else if !self.hold.is_empty() {
+            Some(last + HOLD_WAIT)
+        } else {
+            None
+        }
+    }
+
+    /// What times out at `now`: an open paste (ended with what came, a cut
+    /// end marker's bytes included) or a held prefix (keys after all).
+    pub fn expire(&mut self, now: Instant) -> Vec<Chunk> {
+        match self.deadline() {
+            Some(d) if now >= d => {}
+            _ => return vec![],
+        }
+        let hold = std::mem::take(&mut self.hold);
+        match self.inside.take() {
+            Some(mut p) => {
+                p.extend_from_slice(&hold);
+                vec![Chunk::Paste(String::from_utf8_lossy(&p).into_owned())]
+            }
+            None => vec![Chunk::Keys(hold)],
+        }
+    }
+
+    pub fn feed(&mut self, data: &[u8], now: Instant) -> Vec<Chunk> {
+        let mut out = self.expire(now);
+        self.last = Some(now);
+        let mut buf = std::mem::take(&mut self.hold);
+        buf.extend_from_slice(data);
+        let mut keys: Vec<u8> = Vec::new();
+        let mut i = 0;
+        loop {
+            let rest = &buf[i..];
+            match self.inside.as_mut() {
+                Some(p) => match find(rest, PASTE_END) {
+                    Some(j) => {
+                        p.extend_from_slice(&rest[..j]);
+                        let text = String::from_utf8_lossy(&std::mem::take(p)).into_owned();
+                        self.inside = None;
+                        out.push(Chunk::Paste(text));
+                        i += j + PASTE_END.len();
+                    }
+                    None => {
+                        let k = cut_marker(rest, PASTE_END);
+                        p.extend_from_slice(&rest[..rest.len() - k]);
+                        while p.len() > PASTE_MAX {
+                            out.push(Chunk::Paste(piece(p)));
+                        }
+                        self.hold = rest[rest.len() - k..].to_vec();
+                        break;
+                    }
+                },
+                None => match find(rest, PASTE_START) {
+                    Some(j) => {
+                        keys.extend_from_slice(&rest[..j]);
+                        if !keys.is_empty() {
+                            out.push(Chunk::Keys(std::mem::take(&mut keys)));
+                        }
+                        self.inside = Some(Vec::new());
+                        i += j + PASTE_START.len();
+                    }
+                    None => {
+                        let k = cut_marker(rest, PASTE_START);
+                        let k = if k >= 3 { k } else { 0 };
+                        keys.extend_from_slice(&rest[..rest.len() - k]);
+                        self.hold = rest[rest.len() - k..].to_vec();
+                        break;
+                    }
+                },
+            }
+        }
+        if !keys.is_empty() {
+            out.push(Chunk::Keys(keys));
+        }
+        out
+    }
 }
 
 /// More printable keys than this within [`BURST`]: a paste.
@@ -124,7 +300,108 @@ impl Nav {
         if burst && n > 0 {
             self.burst_until = Some(now + BURST);
         }
-        keys.iter().any(|k| !(burst && printable(k)) && self.act(*k, shown, now, fx))
+        keys.iter().any(|k| {
+            let typing = matches!(self.bottom, Bottom::Prompt(_));
+            // Into the prompt, a burst's ⏎ and ⇥ are text (a paste the
+            // terminal did not bracket): never a send halfway through it,
+            // the rest leaking out as letters.
+            if let (true, true, Bottom::Prompt(t)) = (typing, burst, &mut self.bottom) {
+                match k {
+                    Key::Enter => {
+                        t.push('\n');
+                        return false;
+                    }
+                    Key::Tab => {
+                        t.push('\t');
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            !(burst && !typing && printable(k)) && self.act(*k, shown, now, fx)
+        })
+    }
+
+    /// A bracketed paste ([`PasteSplit`]): into the `/` prompt as is,
+    /// newlines and tabs included; anywhere else, nothing.
+    pub fn paste(&mut self, text: &str) {
+        if let Bottom::Prompt(t) = &mut self.bottom {
+            t.push_str(text);
+        }
+    }
+
+    /// Whether a route is out (its answer not back).
+    pub fn routing(&self) -> bool {
+        self.routing_out
+    }
+
+    /// Route's answer came back: on the bottom row, unless the prompt or a
+    /// y/n is open there (then it waits until that closes).
+    pub fn routed(&mut self, o: Outcome) {
+        self.routing_out = false;
+        let tone = match o {
+            Outcome::Done(_) => Tone::Good,
+            Outcome::Kept(_) | Outcome::Running(_) => Tone::Warn,
+            Outcome::Failed(_) => Tone::Bad,
+        };
+        let said = (tone, format!("route: {}", o.text()));
+        match self.bottom {
+            Bottom::Prompt(_) | Bottom::Confirm(_) => self.held = Some(said),
+            _ => self.bottom = Bottom::Said(said.0, said.1),
+        }
+    }
+
+    /// The prompt or the y/n closed, to `next`: with a route answer held,
+    /// that too (the worse tone).
+    fn close(&mut self, next: Bottom) {
+        let Some((ht, hs)) = self.held.take() else {
+            self.bottom = next;
+            return;
+        };
+        let rank = |t: Tone| match t {
+            Tone::Good => 0,
+            Tone::Warn => 1,
+            Tone::Bad => 2,
+        };
+        self.bottom = match next {
+            Bottom::Said(t, s) => Bottom::Said(if rank(t) >= rank(ht) { t } else { ht }, format!("{s} · {hs}")),
+            Bottom::Routing(t) => Bottom::Routing(t),
+            _ => Bottom::Said(ht, hs),
+        };
+    }
+
+    /// A key while the `/` prompt is up → it stays open.
+    fn prompt_key(&mut self, key: Key, fx: &mut dyn Effects) -> bool {
+        let Bottom::Prompt(t) = &mut self.bottom else { return false };
+        match key {
+            Key::Esc | Key::CtrlC => self.close(Bottom::Keys),
+            Key::Enter => {
+                let text = std::mem::take(t);
+                let next = if text.trim().is_empty() {
+                    Bottom::Keys
+                } else if self.routing_out {
+                    // (Kept typed: one route at a time.)
+                    self.bottom = Bottom::Prompt(text);
+                    return false;
+                } else {
+                    match fx.route(&text) {
+                        Ok(()) => {
+                            self.routing_out = true;
+                            Bottom::Routing(text)
+                        }
+                        Err(e) => Bottom::Said(Tone::Bad, e),
+                    }
+                };
+                self.close(next);
+            }
+            Key::Backspace => {
+                t.pop();
+            }
+            Key::CtrlU => t.clear(),
+            Key::Char(c) if c != LEFT && c != RIGHT && !c.is_control() => t.push(c),
+            _ => {}
+        }
+        false
     }
 
     /// One key → true to close.
@@ -133,6 +410,31 @@ impl Nav {
             return matches!(key, Key::Esc | Key::CtrlC);
         };
         self.msg = None;
+        // The popup shrank past its bottom row: an open prompt or y/n is
+        // not on screen, so it is cancelled, never answered by this key.
+        if !f.has_bottom && matches!(self.bottom, Bottom::Prompt(_) | Bottom::Confirm(_)) {
+            let was_confirm = matches!(self.bottom, Bottom::Confirm(_));
+            self.close(if was_confirm { Bottom::Said(Tone::Warn, "left as is".into()) } else { Bottom::Keys });
+            return false;
+        }
+        match &self.bottom {
+            Bottom::Prompt(_) => return self.prompt_key(key, fx),
+            Bottom::Confirm(items) => {
+                let items = items.clone();
+                match key {
+                    Key::Char('y' | 'Y') => {
+                        let (tone, said) = fx.clean(&items);
+                        self.close(Bottom::Said(tone, said));
+                    }
+                    // (A stray click is no answer.)
+                    Key::Mouse(_) => {}
+                    _ => self.close(Bottom::Said(Tone::Warn, "left as is".into())),
+                }
+                return false;
+            }
+            Bottom::Said(..) if !matches!(key, Key::Mouse(_)) => self.bottom = Bottom::Keys,
+            _ => {}
+        }
         if let Key::Mouse(m) = key {
             self.armed = false;
             self.overflow = false;
@@ -187,6 +489,22 @@ impl Nav {
                 self.overflow = true;
                 false
             }
+            // (No bottom row drawn, a popup too small: neither acts.)
+            Key::Char('/') if f.has_bottom => {
+                if self.routing_out {
+                    if !matches!(self.bottom, Bottom::Routing(_)) {
+                        self.bottom = Bottom::Said(Tone::Warn, "a route is still out: one at a time".into());
+                    }
+                } else {
+                    self.bottom = Bottom::Prompt(String::new());
+                }
+                false
+            }
+            Key::Char('X') if f.has_bottom => {
+                self.bottom = if f.clean.is_empty() { Bottom::Said(Tone::Warn, f.clean_why.clone()) } else { Bottom::Confirm(f.clean.clone()) };
+                false
+            }
+            Key::Char('/' | 'X') => false,
             Key::Char(c) if c.is_ascii_alphabetic() => self.letter_key(letter(c, false), f, fx),
             _ => false,
         }

@@ -25,11 +25,19 @@
 //! agent's card (goes straight there when it has none), ⏎ or a click
 //! closes the overview and goes there, esc / ⌥W ⇥ close it.
 //!
+//! Above the keys, LEFTOVERS ([`leftovers`]): orphan ptys and tabless
+//! Claude sessions, things no open tab owns; ⇧X cleans up those proven
+//! orphaned after a y/n. On the keys' row, the MACHINE line ([`machine`]):
+//! CPU, memory, battery. `/` opens a one-line prompt there whose text goes
+//! to the `route` CLI byte for byte ([`route`]), its answer shown on the
+//! same row.
+//!
 //! Live like the sidebar: the agent-state and focus Darwin notices wake a
 //! debounced re-read, a 5 s safety net besides, and the insight worker's
 //! result when it lands (the first frame never waits for it: [`feed`]);
-//! nothing runs while it is closed (it is a popup process). Read-only: no
-//! `@agent_key` writes.
+//! the MACHINE line every 2 s and LEFTOVERS every 10 s (redrawn only on a
+//! change); nothing runs while it is closed (it is a popup process).
+//! Read-only but for ⇧X's kills and `/`'s route: no `@agent_key` writes.
 //!
 //! ```text
 //! agent-ui overview --client <tty>
@@ -41,10 +49,13 @@
 
 pub mod card;
 pub mod feed;
+pub mod leftovers;
+pub mod machine;
 pub mod model;
 pub mod nav;
 pub mod pics;
 pub mod render;
+pub mod route;
 pub mod strip;
 
 use crate::actions::Actions;
@@ -136,6 +147,11 @@ fn once(tmux: Tmux, a: &Args, w: u16, h: u16) -> ExitCode {
     }
     let mut content = Content::default();
     feed.content(&view, &mut content);
+    // (Two samples a moment apart: the CPU's share needs a span.)
+    feed.sampler.sample();
+    std::thread::sleep(Duration::from_millis(250));
+    feed.sampler.force();
+    feed.extras(&mut content, true);
     let o = opts(&base, text::now(), None, None, view.cur_win.clone());
     let f = render::layout(&view, &content, w, h, &o);
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
@@ -192,11 +208,50 @@ fn surface(tmux: &Tmux, client: &str, w: u16, h: u16) -> Option<pics::Surface> {
 /// up: `space.sh pending-popup` waits for this process to exit first.
 struct Live {
     actions: Actions,
+    tmux: Tmux,
     client: String,
     snap: Snapshot,
+    /// A route in flight: its outcome arrives here.
+    routing: Option<std::sync::mpsc::Receiver<route::Outcome>>,
+    /// ⇧X killed something: read LEFTOVERS again now.
+    reread: bool,
+}
+
+impl Live {
+    /// Route's outcome, once it is back.
+    fn routed(&mut self) -> Option<route::Outcome> {
+        let rx = self.routing.as_ref()?;
+        let o = match rx.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => route::Outcome::Failed("route's thread died".into()),
+        };
+        self.routing = None;
+        Some(o)
+    }
 }
 
 impl nav::Effects for Live {
+    fn route(&mut self, text: &str) -> Result<(), String> {
+        if self.routing.is_some() {
+            return Err("still routing the last one".into());
+        }
+        let Some(bin) = route::binary() else { return Err("route not found (~/.local/bin/route)".into()) };
+        self.routing = Some(route::start(bin, Some(self.client.clone()), text.to_string()));
+        Ok(())
+    }
+
+    fn clean(&mut self, items: &[(String, String)]) -> (render::Tone, String) {
+        let (n, skipped) = leftovers::clean(&self.tmux, items, &leftovers::LiveAlive);
+        self.reread = true;
+        let did = format!("cleaned up {n} pty{}", if n == 1 { "" } else { "s" });
+        if skipped.is_empty() {
+            (render::Tone::Good, did)
+        } else {
+            (if n > 0 { render::Tone::Warn } else { render::Tone::Bad }, format!("{did}; left: {}", skipped.join(" · ")))
+        }
+    }
+
     fn go(&mut self, t: &Target) -> Result<(), String> {
         let me = std::process::id();
         match t {
@@ -213,7 +268,28 @@ impl nav::Effects for Live {
     }
 }
 
-/// Raw mode, the alternate screen, SGR mouse, no cursor; undone on drop.
+/// One read's input, in order: keys, or a bracketed paste's text.
+enum Input {
+    Keys(Vec<crate::menu::keys::Key>),
+    Paste(String),
+}
+
+/// `chunks` into `evs`: their key bytes through `reader` (a paste first
+/// flushes what the reader held: it came before it).
+fn input(chunks: Vec<nav::Chunk>, reader: &mut KeyReader, evs: &mut Vec<Input>) {
+    for c in chunks {
+        match c {
+            nav::Chunk::Keys(b) => evs.push(Input::Keys(reader.feed(&crate::review::arrows(&b)))),
+            nav::Chunk::Paste(t) => {
+                evs.push(Input::Keys(reader.flush()));
+                evs.push(Input::Paste(t));
+            }
+        }
+    }
+}
+
+/// Raw mode, the alternate screen, SGR mouse, bracketed paste, no cursor;
+/// undone on drop.
 struct TermGuard;
 
 impl TermGuard {
@@ -221,7 +297,7 @@ impl TermGuard {
         crossterm::terminal::enable_raw_mode()?;
         let g = TermGuard;
         let mut o = io::stdout().lock();
-        o.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[?1000h\x1b[?1006h")?;
+        o.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[?1000h\x1b[?1006h\x1b[?2004h")?;
         o.flush()?;
         Ok(g)
     }
@@ -230,7 +306,7 @@ impl TermGuard {
 impl Drop for TermGuard {
     fn drop(&mut self) {
         let mut o = io::stdout().lock();
-        let _ = o.write_all(b"\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = o.write_all(b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l");
         let _ = o.flush();
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -287,6 +363,7 @@ impl Screen {
         let o = render::Opts {
             offs: self.frame.offs,
             landing: self.frame.landing.clone(),
+            bottom: self.nav.bottom.clone(),
             ..opts(&self.base, text::now(), self.nav.msg.clone(), self.nav.sel.clone(), self.here.clone())
         };
         self.frame = render::layout(&self.view, &self.content, w, h, &o);
@@ -358,10 +435,14 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         Some(v) => v,
         None => feed.build(),
     };
-    let actions = Actions::new(tmux);
-    let mut live = Live { actions, client, snap: feed.core.snapshot.clone() };
+    let actions = Actions::new(tmux.clone());
+    let mut live = Live { actions, tmux, client, snap: feed.core.snapshot.clone(), routing: None, reread: false };
     let mut s = Screen::new(view, base);
     feed.content(&s.view, &mut s.content);
+    // (The machine's first sample: CPU % from the next. LEFTOVERS are
+    // read at the first tick, after the first frame.)
+    s.content.machine = feed.sampler.sample();
+    let mut tick = Instant::now() + Duration::from_millis(300);
     let want_pics = pics::wanted();
     let size = crossterm::terminal::size()?;
     if want_pics {
@@ -381,6 +462,7 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     }
     let mut relay = false;
     let mut reader = KeyReader::new();
+    let mut paste = nav::PasteSplit::default();
     let mut next = Instant::now() + FALLBACK;
     let mut due: Option<Instant> = None;
     let mut generation = feed.insight_generation();
@@ -398,9 +480,16 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         if let Some(w) = walk {
             wake = wake.min(w);
         }
-        // Only while the insight worker holds a snapshot: its result.
-        if feed.insights.pending() {
+        // Only while the insight worker holds a snapshot, or a route is out:
+        // its result.
+        if feed.insights.pending() || live.routing.is_some() {
             wake = wake.min(now + TICK);
+        }
+        wake = wake.min(tick);
+        // A paste whose end marker never came, a held marker prefix: their
+        // timeout.
+        if let Some(d) = paste.deadline() {
+            wake = wake.min(d);
         }
         let (has_input, [noticed]) = sig.wait(0, [notices.fd()], wake.saturating_duration_since(now))?;
         let fired = sig.take();
@@ -415,25 +504,38 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         if noticed && notices.drain() > 0 {
             due.get_or_insert(Instant::now() + notice::DEBOUNCE);
         }
+        let mut evs: Vec<Input> = Vec::new();
         if has_input {
             let Some(data) = term::read_stdin()? else { return Ok(()) };
-            // A read that ended mid-sequence (or on a bare ESC) waits
+            // Bracketed pastes split off first (their text never reaches
+            // the key reader: a pasted newline is no ⏎). A read that ended
+            // mid-sequence (or on a bare ESC), or inside a paste, waits
             // ESC_WAIT for the rest; only silence makes a lone ESC "esc".
-            let mut keys = reader.feed(&crate::review::arrows(&data));
-            for _ in 0..8 {
-                if !reader.pending() || !term::readable(0, ESC_WAIT)? {
+            input(paste.feed(&data, Instant::now()), &mut reader, &mut evs);
+            for _ in 0..64 {
+                if !(reader.pending() || paste.open()) || !term::readable(0, ESC_WAIT)? {
                     break;
                 }
                 match term::read_stdin()? {
-                    Some(more) => keys.extend(reader.feed(&crate::review::arrows(&more))),
+                    Some(more) => input(paste.feed(&more, Instant::now()), &mut reader, &mut evs),
                     None => return Ok(()),
                 }
             }
-            keys.extend(reader.flush());
+        }
+        input(paste.expire(Instant::now()), &mut reader, &mut evs);
+        if !evs.is_empty() {
+            evs.push(Input::Keys(reader.flush()));
             live.snap = feed.core.snapshot.clone();
-            // Against the frame ON SCREEN (s.shown), not s.frame.
-            if s.nav.handle(&keys, &s.shown, Instant::now(), &mut live) {
-                return Ok(());
+            for ev in evs {
+                match ev {
+                    // Against the frame ON SCREEN (s.shown), not s.frame.
+                    Input::Keys(keys) => {
+                        if !keys.is_empty() && s.nav.handle(&keys, &s.shown, Instant::now(), &mut live) {
+                            return Ok(());
+                        }
+                    }
+                    Input::Paste(t) => s.nav.paste(&t),
+                }
             }
             relay = true;
         }
@@ -450,6 +552,18 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
             // A notice (an option set: tmux just redrew this popup) or the
             // fallback tick: restore any picture a redraw dropped.
             s.repics = true;
+        }
+        // The MACHINE line and LEFTOVERS (each on its own clock; right
+        // away after a cleanup).
+        if now >= tick || live.reread {
+            if feed.extras(&mut s.content, std::mem::take(&mut live.reread)) {
+                relay = true;
+            }
+            tick = Instant::now() + machine::EVERY;
+        }
+        if let Some(o) = live.routed() {
+            s.nav.routed(o);
+            relay = true;
         }
         // An insight result landed: the same view, its insights filled in.
         let g = feed.insight_generation();

@@ -1718,3 +1718,393 @@ fn print_project_deck() {
         println!("--- deck {w}x{h}\n{}", text(&lay_c(&v, &texts(), w, h)));
     }
 }
+
+// ------------------------------------------------ LEFTOVERS, MACHINE, `/`
+
+/// A content with LEFTOVERS (`n` rows, the first proven orphaned) and a
+/// MACHINE reading.
+fn extras(n: usize) -> Content {
+    use crate::overview::leftovers::{Row, Summary};
+    use crate::overview::machine::{Battery, Machine};
+    let mut c = texts();
+    let rows: Vec<Row> = (0..n)
+        .map(|i| Row { what: format!("pty orphan-{i}"), detail: "zsh · owner gone 2h".into(), why: if i == 0 { String::new() } else { "resumable 40m more".into() }, clean: i == 0 })
+        .collect();
+    let clean = if n > 0 { vec![("@900".to_string(), "orphan-0".to_string())] } else { vec![] };
+    c.left = Some(Summary { rows, live_ptys: 9, busy_ptys: 2, clean, why: if n > 0 { String::new() } else { "nothing to clean up".into() } });
+    let gb = 1u64 << 30;
+    c.machine = Machine { cpu: Some(23), mem_used: Some(31 * gb), mem_total: Some(48 * gb), battery: Some(Battery { pct: 64, ac: false, charging: false, mins: Some(192) }) };
+    c
+}
+
+/// LEFTOVERS sit between the deck and the keys, MACHINE on the keys' row,
+/// at every size: nothing drawn past the frame, no card under the box,
+/// everyone still accounted for.
+#[test]
+fn leftovers_and_the_machine_line_at_every_size() {
+    for v in [v_of(families()), timed(), day(6, 4).0] {
+        for n in [0usize, 1, 5] {
+            let c = extras(n);
+            for (w, h) in SIZES.into_iter().chain([(200, 55), (140, 40), (90, 30)]) {
+                let name = format!("{w}x{h} n={n}");
+                let f = lay_c(&v, &c, w, h);
+                check_bounds(&name, &f);
+                check_accounting(&name, &v, &f);
+                let lines = ov::plain(&paint(&f));
+                let ly = lines.iter().position(|l| l.contains("◌ LEFTOVERS")).unwrap_or_else(|| panic!("{name}: no LEFTOVERS\n{}", lines.join("\n")));
+                assert!(lines[usize::from(h) - 1].contains("cpu 23% · mem 31/48G · bat 64% ↓ 3:12"), "{name}: no MACHINE\n{}", lines.join("\n"));
+                for hit in &f.hits {
+                    assert!(usize::from(hit.y + hit.h) <= ly, "{name}: {hit:?} reaches the LEFTOVERS row {ly}\n{}", lines.join("\n"));
+                }
+                if n == 0 {
+                    assert!(lines[ly].contains("none"), "{name}: {}", lines[ly]);
+                } else {
+                    assert!(lines[ly].contains("⇧X clean up") || w < 100, "{name}: {}", lines[ly]);
+                    assert!(lines[ly..].iter().any(|l| l.contains("orphan-0")), "{name}");
+                }
+                if h >= ov::AIRY_H && n == 5 {
+                    // The label, three rows, the rest counted.
+                    assert!(lines[ly].contains("+2 more"), "{name}: {}", lines[ly]);
+                    assert!(lines[ly + 3].contains("orphan-2") && !lines.iter().any(|l| l.contains("orphan-3")), "{name}");
+                }
+                assert_eq!(f.clean.len(), usize::from(n > 0), "{name}");
+            }
+        }
+    }
+    // Not read yet: no box at all (the deck as before).
+    let v = v_of(families());
+    let f = lay(&v, 140, 40);
+    assert!(!text(&f).contains("LEFTOVERS"));
+    assert_eq!(f.clean_why, "leftovers not read yet");
+}
+
+/// The bottom row's other faces: the prompt (its tail when long), a route
+/// in flight, the y/n, an outcome.
+#[test]
+fn the_bottom_row() {
+    let v = v_of(families());
+    let c = extras(1);
+    let at = |b: ov::Bottom, w: u16| {
+        let f = ov::layout(&v, &c, w, 40, &ov::Opts { bottom: b, ..opts(None) });
+        check_bounds("bottom", &f);
+        ov::plain(&paint(&f))[39].clone()
+    };
+    let l = at(ov::Bottom::Prompt("@k hello".into()), 140);
+    assert!(l.contains("/ @k hello▏") && l.contains("⏎ route · esc cancel") && !l.contains("cpu"), "{l}");
+    let long = "x".repeat(300) + "END";
+    let l = at(ov::Bottom::Prompt(long), 90);
+    assert!(l.contains("…") && l.contains("END▏"), "{l}");
+    assert!(at(ov::Bottom::Routing("@k hello".into()), 140).contains("routing…"));
+    let l = at(ov::Bottom::Confirm(vec![("@9".into(), "orphan-0".into())]), 140);
+    assert!(l.contains("clean up 1 orphan pty: orphan-0?") && l.contains("y yes") && l.contains("n no"), "{l}");
+    assert!(at(ov::Bottom::Said(ov::Tone::Bad, "no such tab: q".into()), 140).contains("✕ no such tab: q"));
+    let l = at(ov::Bottom::Keys, 140);
+    assert!(l.contains("/ route") && l.contains("⇧X clean up") && l.contains("cpu 23%"), "{l}");
+}
+
+/// Runs the real route executor against `path` (a stub `route` on it) and
+/// records the ⇧X cleanups asked for.
+#[derive(Default)]
+struct RouteFx {
+    path: String,
+    out: Option<crate::overview::route::Outcome>,
+    cleaned: Vec<Vec<(String, String)>>,
+}
+
+impl nav::Effects for RouteFx {
+    fn go(&mut self, _: &Target) -> Result<(), String> {
+        Ok(())
+    }
+    fn route(&mut self, text: &str) -> Result<(), String> {
+        use crate::overview::route;
+        let bin = route::find_on("route", &self.path).ok_or("no route on PATH")?;
+        self.out = Some(route::run(&bin, Some("/dev/ttys099"), text, Duration::from_secs(10)));
+        Ok(())
+    }
+    fn clean(&mut self, items: &[(String, String)]) -> (ov::Tone, String) {
+        self.cleaned.push(items.to_vec());
+        (ov::Tone::Good, format!("cleaned up {}", items.len()))
+    }
+}
+
+/// `/` opens the prompt; what is typed (letters too: no agent selected, a
+/// paste kept) goes to route on ⏎, byte for byte on its stdin; its answer
+/// stays on the bottom row until the next key; esc cancels without
+/// closing.
+#[test]
+fn slash_hands_the_text_to_route() {
+    use crate::overview::route::{self, Outcome};
+    let stub = route::tests::stub(0, "Started y in school-sync");
+    let v = v_of(families());
+    let f = lay_c(&v, &extras(1), 140, 40);
+    let (shown, now) = on_screen(&f);
+    let mut nav = nav_on(&f);
+    let sel = nav.sel.clone();
+    let mut fx = RouteFx { path: format!("/nonexistent:{}", stub.display()), ..RouteFx::default() };
+    assert!(!nav.act(Key::Char('/'), &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Prompt(String::new()));
+    let text = "@k it's $(touch /nonexistent/x) `x` \"q\" ünï 🙂;|&";
+    // Typed one key per read, a typo fixed, then the rest pasted at once.
+    for c in "@k itz".chars() {
+        assert!(!nav.handle(&[Key::Char(c)], &shown, now, &mut fx));
+    }
+    assert!(!nav.handle(&[Key::Backspace], &shown, now, &mut fx));
+    let rest: Vec<Key> = text["@k it".len()..].chars().map(Key::Char).collect();
+    assert!(!nav.handle(&rest, &shown, now, &mut fx), "typing never closes");
+    assert_eq!(nav.bottom, ov::Bottom::Prompt(text.into()));
+    assert_eq!(nav.sel, sel, "letters typed into the prompt select nobody");
+    assert!(!nav.act(Key::Enter, &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Routing(text.into()));
+    assert_eq!(std::fs::read(stub.join("stdin")).unwrap(), text.as_bytes());
+    assert_eq!(std::fs::read_to_string(stub.join("argv")).unwrap(), "--client\n/dev/ttys099\n-f\n-\n");
+    let out = fx.out.take().unwrap();
+    assert_eq!(out, Outcome::Done("Started y in school-sync".into()));
+    nav.routed(out);
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Good, "route: Started y in school-sync".into()));
+    // The next key clears it (and still acts).
+    assert!(!nav.act(Key::Tab, &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Keys);
+    // Esc cancels the prompt and keeps the overview open; ^U clears it; an
+    // empty ⏎ routes nothing.
+    let _ = std::fs::remove_file(stub.join("stdin"));
+    assert!(!nav.act(Key::Char('/'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Char('a'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Esc, &shown, now, &mut fx), "esc cancels the prompt, not the overview");
+    assert_eq!(nav.bottom, ov::Bottom::Keys);
+    assert!(!nav.act(Key::Char('/'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Char('a'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::CtrlU, &shown, now, &mut fx));
+    assert!(!nav.act(Key::Enter, &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Keys);
+    assert!(!stub.join("stdin").exists(), "nothing was routed");
+    // Refused by route: its reason, in red.
+    let refuse = route::tests::stub(4, "route: no such tab: q");
+    let mut fx = RouteFx { path: refuse.display().to_string(), ..RouteFx::default() };
+    for k in [Key::Char('/'), Key::Char('@'), Key::Char('q'), Key::Char(' '), Key::Char('h'), Key::Enter] {
+        nav.act(k, &shown, now, &mut fx);
+    }
+    nav.routed(fx.out.take().unwrap());
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Bad, "route: no such tab: q".into()));
+    // No route at all: said at once.
+    let mut fx = RouteFx { path: "/nonexistent".into(), ..RouteFx::default() };
+    for k in [Key::Char('/'), Key::Char('h'), Key::Enter] {
+        nav.act(k, &shown, now, &mut fx);
+    }
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Bad, "no route on PATH".into()));
+    let _ = std::fs::remove_dir_all(&stub);
+    let _ = std::fs::remove_dir_all(&refuse);
+}
+
+/// ⇧X asks first: y cleans up exactly what the frame proved orphaned, n
+/// (or anything else) leaves it; with nothing proven it says why and asks
+/// nothing. Plain x stays agent x's letter.
+#[test]
+fn shift_x_asks_then_cleans() {
+    let v = v_of(families());
+    let f = lay_c(&v, &extras(2), 140, 40);
+    let (shown, now) = on_screen(&f);
+    let items = vec![("@900".to_string(), "orphan-0".to_string())];
+    // ⇧X → y.
+    let mut nav = nav_on(&f);
+    let mut fx = RouteFx::default();
+    assert!(!nav.act(Key::Char('X'), &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Confirm(items.clone()));
+    assert!(!nav.act(Key::Char('y'), &shown, now, &mut fx));
+    assert_eq!(fx.cleaned, vec![items.clone()]);
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Good, "cleaned up 1".into()));
+    // ⇧X → n: nothing cleaned; neither y nor n selected an agent.
+    let mut nav = nav_on(&f);
+    let sel = nav.sel.clone();
+    let mut fx = RouteFx::default();
+    assert!(!nav.act(Key::Char('X'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Char('n'), &shown, now, &mut fx));
+    assert!(fx.cleaned.is_empty());
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Warn, "left as is".into()));
+    assert_eq!(nav.sel, sel);
+    // ⇧X → esc: left as is, the overview stays open.
+    assert!(!nav.act(Key::Char('X'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Esc, &shown, now, &mut fx));
+    assert!(fx.cleaned.is_empty());
+    // Nothing proven: why, no question.
+    let g = lay_c(&v, &extras(0), 140, 40);
+    let (gs, gn) = on_screen(&g);
+    let mut nav = nav_on(&g);
+    assert!(!nav.act(Key::Char('X'), &gs, gn, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Warn, "nothing to clean up".into()));
+    assert!(fx.cleaned.is_empty());
+    // Plain x: a letter as before (selects or goes; never a cleanup).
+    let mut nav = nav_on(&f);
+    let _ = nav.act(Key::Char('x'), &shown, now, &mut fx);
+    assert!(fx.cleaned.is_empty() && !matches!(nav.bottom, ov::Bottom::Confirm(_)));
+}
+
+/// A multi-line paste into `/`: a bracketed one goes in as is (newlines
+/// and tabs kept, shown as marks on the one line) and is sent byte for
+/// byte on ⏎; an unbracketed one (a burst) keeps its ⏎s and ⇥s as text,
+/// never sending halfway.
+#[test]
+fn a_multi_line_paste_is_one_ask() {
+    use crate::overview::route;
+    let stub = route::tests::stub(0, "Started");
+    let v = v_of(families());
+    let f = lay_c(&v, &extras(1), 140, 40);
+    let (shown, now) = on_screen(&f);
+    let mut fx = RouteFx { path: stub.display().to_string(), ..RouteFx::default() };
+    // Bracketed.
+    let mut nav = nav_on(&f);
+    nav.paste("no prompt: dropped");
+    assert_eq!(nav.bottom, ov::Bottom::Keys);
+    nav.act(Key::Char('/'), &shown, now, &mut fx);
+    let text = "@k first line\nsecond\tcol\nthird";
+    nav.paste(text);
+    assert_eq!(nav.bottom, ov::Bottom::Prompt(text.into()));
+    let fr = ov::layout(&v, &extras(1), 140, 40, &ov::Opts { bottom: nav.bottom.clone(), ..opts(None) });
+    let l = ov::plain(&paint(&fr))[39].clone();
+    assert!(l.contains("/ @k first line↵second⇥col↵third▏"), "{l}");
+    assert!(fx.out.is_none(), "a pasted newline sends nothing");
+    nav.act(Key::Enter, &shown, now, &mut fx);
+    assert_eq!(std::fs::read(stub.join("stdin")).unwrap(), text.as_bytes());
+    // Unbracketed: one burst of keys, ⏎ and ⇥ in it.
+    let mut nav = nav_on(&f);
+    let mut fx = RouteFx { path: stub.display().to_string(), ..RouteFx::default() };
+    nav.act(Key::Char('/'), &shown, now, &mut fx);
+    let mut keys: Vec<Key> = "@k one".chars().map(Key::Char).collect();
+    keys.push(Key::Enter);
+    keys.extend("two".chars().map(Key::Char));
+    keys.push(Key::Tab);
+    keys.extend("x".chars().map(Key::Char));
+    assert!(!nav.handle(&keys, &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Prompt("@k one\ntwo\tx".into()));
+    assert!(fx.out.is_none());
+    // A ⏎ typed on its own later sends it all.
+    nav.handle(&[Key::Enter], &shown, now + Duration::from_secs(1), &mut fx);
+    assert_eq!(std::fs::read(stub.join("stdin")).unwrap(), b"@k one\ntwo\tx");
+    let _ = std::fs::remove_dir_all(&stub);
+}
+
+/// Bracketed paste split from the keys, across reads and markers cut in
+/// two; never stuck: an end marker that never comes, a held prefix, a
+/// paste too big for one piece.
+#[test]
+fn paste_markers_split_across_reads() {
+    use nav::{Chunk, PasteSplit, HOLD_WAIT, PASTE_IDLE, PASTE_MAX};
+    let t = Instant::now();
+    let mut p = PasteSplit::default();
+    assert_eq!(p.feed(b"ab\x1b[200~x\ny\x1b[201~c", t), vec![Chunk::Keys(b"ab".to_vec()), Chunk::Paste("x\ny".into()), Chunk::Keys(b"c".to_vec())]);
+    assert_eq!(p.deadline(), None);
+    // The paste spans reads; its end marker is cut.
+    assert_eq!(p.feed(b"\x1b[200~one\r", t), vec![]);
+    assert!(p.open());
+    assert_eq!(p.feed(b"two\x1b[20", t), vec![]);
+    assert_eq!(p.feed(b"1~z", t), vec![Chunk::Paste("one\rtwo".into()), Chunk::Keys(b"z".to_vec())]);
+    assert!(!p.open());
+    // A start marker cut after its third byte waits; a lone ESC never does.
+    assert_eq!(p.feed(b"q\x1b[2", t), vec![Chunk::Keys(b"q".to_vec())]);
+    assert_eq!(p.feed(b"00~hi\x1b[201~", t), vec![Chunk::Paste("hi".into())]);
+    assert_eq!(p.feed(b"\x1b", t), vec![Chunk::Keys(b"\x1b".to_vec())]);
+    assert_eq!(p.feed(b"\x1b[A", t), vec![Chunk::Keys(b"\x1b[A".to_vec())]);
+    // A held prefix with nothing after it: keys after HOLD_WAIT, on the
+    // clock alone (no keypress needed).
+    assert_eq!(p.feed(b"\x1b[20", t), vec![]);
+    assert_eq!(p.deadline(), Some(t + HOLD_WAIT));
+    assert_eq!(p.expire(t), vec![]);
+    assert_eq!(p.expire(t + HOLD_WAIT), vec![Chunk::Keys(b"\x1b[20".to_vec())]);
+    assert!(!p.open());
+    // A paste whose end never comes: ended PASTE_IDLE after its last byte
+    // (a cut end marker's bytes kept as text); esc works again.
+    assert_eq!(p.feed(b"\x1b[200~lost", t), vec![]);
+    assert_eq!(p.feed(b" more\x1b[2", t + PASTE_IDLE / 2), vec![]);
+    assert_eq!(p.expire(t + PASTE_IDLE), vec![], "idle counts from the last byte");
+    assert_eq!(p.expire(t + PASTE_IDLE / 2 + PASTE_IDLE), vec![Chunk::Paste("lost more\x1b[2".into())]);
+    assert_eq!(p.feed(b"\x1b", t + 3 * PASTE_IDLE), vec![Chunk::Keys(b"\x1b".to_vec())]);
+    // …or, the next bytes coming late, ended before they are read as keys.
+    p.feed(b"\x1b[200~old", t);
+    assert_eq!(p.feed(b"\x1b", t + 2 * PASTE_IDLE), vec![Chunk::Paste("old".into()), Chunk::Keys(b"\x1b".to_vec())]);
+    // Too big: out in pieces of at most PASTE_MAX bytes, none split inside
+    // a character.
+    let big = "é".repeat(PASTE_MAX);
+    let mut got = p.feed(format!("\x1b[200~{big}").as_bytes(), t);
+    assert!(!got.is_empty() && got.iter().all(|c| matches!(c, Chunk::Paste(s) if s.len() <= PASTE_MAX && !s.contains('\u{FFFD}'))), "{}", got.len());
+    got.extend(p.feed(b"\x1b[201~", t));
+    let joined: String = got.iter().map(|c| if let Chunk::Paste(s) = c { s.as_str() } else { "" }).collect();
+    assert_eq!(joined, big);
+}
+
+/// Route's answer never replaces an open prompt or y/n (it waits, then
+/// shows with what closed them), and `/` stays shut while a route is out,
+/// whatever the bottom row shows.
+#[test]
+fn a_route_answer_waits_and_one_route_at_a_time() {
+    use crate::overview::route::{self, Outcome};
+    let stub = route::tests::stub(0, "Started");
+    let v = v_of(families());
+    let f = lay_c(&v, &extras(1), 140, 40);
+    let (shown, now) = on_screen(&f);
+    let mut fx = RouteFx { path: stub.display().to_string(), ..RouteFx::default() };
+    let mut nav = nav_on(&f);
+    for k in [Key::Char('/'), Key::Char('h'), Key::Enter] {
+        nav.act(k, &shown, now, &mut fx);
+    }
+    assert!(nav.routing());
+    assert_eq!(nav.bottom, ov::Bottom::Routing("h".into()));
+    // A key clears nothing of it; `/` is refused while out (here: the
+    // routing face is left as is) …
+    nav.act(Key::Char('/'), &shown, now, &mut fx);
+    assert_eq!(nav.bottom, ov::Bottom::Routing("h".into()));
+    // … and from any other face too: ⇧X asks, n answers, `/` still shut.
+    nav.act(Key::Char('X'), &shown, now, &mut fx);
+    assert!(matches!(nav.bottom, ov::Bottom::Confirm(_)));
+    // The answer lands under the y/n: held.
+    nav.routed(Outcome::Done("Started".into()));
+    assert!(!nav.routing());
+    assert!(matches!(nav.bottom, ov::Bottom::Confirm(_)), "the y/n stays up");
+    nav.act(Key::Char('n'), &shown, now, &mut fx);
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Warn, "left as is · route: Started".into()));
+    // `/` shut while out, from the Keys face.
+    let mut nav = nav_on(&f);
+    for k in [Key::Char('/'), Key::Char('h'), Key::Enter] {
+        nav.act(k, &shown, now, &mut fx);
+    }
+    // (The row showing the keys again, the route still out.)
+    nav.bottom = ov::Bottom::Keys;
+    nav.act(Key::Char('/'), &shown, now, &mut fx);
+    assert!(matches!(&nav.bottom, ov::Bottom::Said(ov::Tone::Warn, s) if s.contains("still out")), "{:?}", nav.bottom);
+    // The answer lands while a NEW prompt is open: held until it closes.
+    nav.routed(Outcome::Kept("k busy; kept".into()));
+    nav.act(Key::Char('/'), &shown, now, &mut fx);
+    nav.act(Key::Char('z'), &shown, now, &mut fx);
+    nav.routed(Outcome::Failed("late".into()));
+    assert_eq!(nav.bottom, ov::Bottom::Prompt("z".into()), "the prompt keeps its text");
+    nav.act(Key::Esc, &shown, now, &mut fx);
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Bad, "route: late".into()));
+    let _ = std::fs::remove_dir_all(&stub);
+}
+
+/// A popup too small for the bottom row: `/` and ⇧X do nothing (no
+/// invisible prompt, no invisible y/n).
+#[test]
+fn no_bottom_row_no_prompt() {
+    let v = v_of(families());
+    let f = lay_c(&v, &extras(1), 40, 2);
+    assert!(!f.has_bottom);
+    let (shown, now) = on_screen(&f);
+    let mut nav = nav_on(&f);
+    let mut fx = RouteFx::default();
+    assert!(!nav.act(Key::Char('/'), &shown, now, &mut fx));
+    assert!(!nav.act(Key::Char('X'), &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Keys);
+    let big = lay_c(&v, &extras(1), 140, 40);
+    assert!(big.has_bottom);
+    // A y/n open when the popup shrinks: cancelled by the next key, never
+    // answered by it.
+    let (bs, bn) = on_screen(&big);
+    nav.act(Key::Char('X'), &bs, bn, &mut fx);
+    assert!(matches!(nav.bottom, ov::Bottom::Confirm(_)));
+    assert!(!nav.act(Key::Char('y'), &shown, now, &mut fx));
+    assert!(fx.cleaned.is_empty(), "y with no question on screen cleans nothing");
+    assert_eq!(nav.bottom, ov::Bottom::Said(ov::Tone::Warn, "left as is".into()));
+    // A prompt likewise: closed, the key not typed.
+    nav.act(Key::Char('/'), &bs, bn, &mut fx);
+    assert!(!nav.act(Key::Char('a'), &shown, now, &mut fx));
+    assert_eq!(nav.bottom, ov::Bottom::Keys);
+}

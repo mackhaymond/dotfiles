@@ -56,6 +56,17 @@ folder names are for `--in` only). `%N` counts only when followed by a space
 and pane N is an agent's ("%12 of users see it" is text). Hidden sessions
 (stash, agents, pending, …) are never spaces.
 
+**From the overview** (⌥W ⇥, then `/`): the overview's bottom line takes
+the same text (a paste keeps its newlines and tabs, shown `↵` and `⇥`) and,
+on ⏎, runs `route --client <its tty> -f -` with the text on stdin, byte for
+byte, never through a shell. Route's one line (stdout on 0 and 3, its
+`route: …` stderr otherwise) shows on that line: ✓ delivered, ◷ kept, ✕
+refused or failed. One route at a time; route is never killed (it runs in
+a session of its own; past 4 min the line says "still running" and the
+receipt has the rest). The overview's binary is `$AGENT_UI_ROUTE`, else
+`~/.local/bin/route`, else `route` on `$PATH` outside the system
+directories (macOS's `/sbin/route` is something else).
+
 ### Who is calling
 
 Every route, `--retry` and `--undo` first asks tmux-mcp `POST /route/caller`
