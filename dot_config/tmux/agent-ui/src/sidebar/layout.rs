@@ -1356,20 +1356,49 @@ fn delta_text(u: &Usage) -> String {
     format!("{sign}{}%", d.unsigned_abs())
 }
 
-/// How far over its pace a window may run before the meter turns red
-/// (percentage points); up to it, peach.
+/// The pace bands (percentage points over the pace): green up to
+/// `PACE_OK`, yellow up to `PACE_SLACK`, red beyond. The publisher's
+/// (codexbar-usage-status.sh `color_for_pace_delta`), as UsageBar's and
+/// CuaNotch's.
+pub const PACE_OK: i32 = 5;
 pub const PACE_SLACK: i32 = 15;
+/// The level bands (percent used; its `@codexbar_warn_percent` /
+/// `@codexbar_critical_percent` defaults).
+pub const LEVEL_WARN: f64 = 80.0;
+pub const LEVEL_CRITICAL: f64 = 95.0;
 
-/// A usage window's colour by its pace: `green` on or under it, `peach`
-/// up to [`PACE_SLACK`] points over, `red` beyond. Without a pace, the
-/// status line's own colour (`@codex_<w>_color`), else dim.
+/// A usage window's colour: the status line's own (`@codex_<w>_color`),
+/// which the publisher already decided from the level AND the pace
+/// (`color_for_level_and_pace`, `pool_window_color`), so the sidebar,
+/// the status line, UsageBar and CuaNotch never disagree. Without one,
+/// the same rule here ([`level_pace_ink`]).
 fn pace_ink(u: &Usage) -> Ink {
-    match u.delta {
-        Some(d) if d <= 0 => Ink::Pal("green"),
-        Some(d) if d <= PACE_SLACK => Ink::Pal("peach"),
-        Some(_) => Ink::Pal("red"),
-        None => u.color.unwrap_or(Ink::Pal("overlay2")),
-    }
+    u.color.unwrap_or_else(|| level_pace_ink(u))
+}
+
+/// The publisher's rule: the pace's band (by the used % when there is no
+/// pace: green ≤ 49, yellow ≤ 79), the level's (red at critical or 100,
+/// yellow at warn), the worse of the two, red when both are yellow or
+/// worse; and red whatever the pool says when the active account is at its
+/// cap or critical. Nothing known: dim.
+fn level_pace_ink(u: &Usage) -> Ink {
+    let pace = match (u.delta, u.used) {
+        (Some(d), _) if d <= PACE_OK => 0,
+        (Some(d), _) if d <= PACE_SLACK => 1,
+        (Some(_), _) => 2,
+        (None, Some(p)) if p < 50.0 => 0,
+        (None, Some(p)) if p < 80.0 => 1,
+        (None, Some(_)) => 2,
+        (None, None) => return Ink::Pal("overlay2"),
+    };
+    let level = match u.used {
+        Some(p) if p >= LEVEL_CRITICAL || p >= 100.0 => 2,
+        Some(p) if p >= LEVEL_WARN => 1,
+        _ => 0,
+    };
+    let blocked = u.members.iter().any(|m| m.active && (m.used >= m.cap || f64::from(m.used) >= LEVEL_CRITICAL));
+    let rank = if blocked || (pace >= 1 && level >= 1) { 2 } else { pace.max(level) };
+    Ink::Pal(["green", "yellow", "red"][rank])
 }
 
 /// Time until `at` as the meter's reset hint says it: `45m`, `3h`, `2d`.
@@ -1386,8 +1415,8 @@ fn until(at: i64, now: f64) -> Option<String> {
     })
 }
 
-/// One usage window as a meter: its label bold in its pace's colour
-/// ([`pace_ink`]), a progress bar (Textual's: `━` filled in that colour over
+/// One usage window as a meter: its label bold in its colour ([`pace_ink`]:
+/// the status line's, level and pace), a progress bar (Textual's: `━` filled in that colour over
 /// a `surface1` track, to the half cell: the fill ends on `╸` or the track
 /// starts on `╺`) with a tick (`┃`, `text`) where the pace expects it,
 /// the percent (bold), the signed delta in the pace's colour (so "fine" or

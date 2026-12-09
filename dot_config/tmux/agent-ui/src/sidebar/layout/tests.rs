@@ -1649,7 +1649,7 @@ fn the_panel_replaces_the_status_line() {
     assert!(!t[f.card.clone()].iter().any(|l| l.contains("main") || l.contains('⌥')), "{t:#?}");
     // The meters: label, bar, percent, delta (a real minus, no brackets),
     // no Σ even for a pooled pace; the label, the fill and the delta in the
-    // pace's colour: green under it, red well over it.
+    // status line's colour (the publisher's): green under, red well over.
     assert!(t[1].starts_with("  S ━") && t[1].contains(" 13%  −38% "), "{:?}", t[1]);
     assert!(t[2].starts_with("  W ━") && t[2].contains(" 60%  +17% "), "{:?}", t[2]);
     assert!(!t.iter().any(|l| l.contains('Σ')), "{t:#?}");
@@ -1972,14 +1972,43 @@ fn meters_fill_to_the_half_cell() {
     assert!(at(100.0).iter().all(|x| *x == ('━', Ink::Pal("red"))));
 }
 
+/// The colour rule without a published colour is the publisher's
+/// (`color_for_level_and_pace`, `pool_window_color`): the three readings
+/// where the old sidebar rule disagreed with the status line, UsageBar and
+/// CuaNotch, then the bands' edges.
+#[test]
+fn meter_colour_is_the_publishers_rule() {
+    use super::super::status::Member;
+    let at = |used: f64, delta: Option<i32>, members: Vec<Member>| level_pace_ink(&Usage { used: Some(used), delta, members, ..Usage::default() });
+    let me = |used: u32| vec![Member { slot: Some(1), used, active: true, cap: 100 }, Member { slot: Some(2), used: 20, active: false, cap: 100 }];
+    // 64% at +3: green (was peach); 85% at +2: yellow (was green); the
+    // pool at 60% −10 with the active account at 96%: red (was green).
+    assert_eq!(at(64.0, Some(3), vec![]), Ink::Pal("green"));
+    assert_eq!(at(85.0, Some(2), vec![]), Ink::Pal("yellow"));
+    assert_eq!(at(60.0, Some(-10), me(96)), Ink::Pal("red"));
+    assert_eq!(at(60.0, Some(-10), me(40)), Ink::Pal("green"));
+    // At its own cap (a reserve): red.
+    assert_eq!(at(60.0, Some(-10), vec![Member { slot: Some(1), used: 90, active: true, cap: 90 }]), Ink::Pal("red"));
+    // Pace edges: 5 green, 6 yellow, 15 yellow, 16 red; both yellow: red.
+    let edges: Vec<Ink> = [5, 6, 15, 16].iter().map(|&d| at(40.0, Some(d), vec![])).collect();
+    assert_eq!(edges, [Ink::Pal("green"), Ink::Pal("yellow"), Ink::Pal("yellow"), Ink::Pal("red")]);
+    assert_eq!(at(80.0, Some(6), vec![]), Ink::Pal("red"));
+    // Level: critical or 100 red whatever the pace.
+    assert_eq!((at(95.0, Some(-30), vec![]), at(100.0, Some(-30), vec![])), (Ink::Pal("red"), Ink::Pal("red")));
+    // No pace: the used % bands; nothing known: dim.
+    assert_eq!((at(49.0, None, vec![]), at(50.0, None, vec![]), at(80.0, None, vec![])), (Ink::Pal("green"), Ink::Pal("yellow"), Ink::Pal("red")));
+    assert_eq!(level_pace_ink(&Usage::default()), Ink::Pal("overlay2"));
+}
+
 /// A meter: Textual's progress bar, filled to the used percent over a
 /// `surface1` track, the tick where the pace expects it, the reset hint
 /// only when the bar keeps its length. The label, the fill and the delta
-/// wear the pace's colour: green on or under it, peach up to 15 points
-/// over, red beyond; without a pace, the status line's colour.
+/// wear the status line's colour (the publisher's, level and pace); with
+/// none, the same rule: green up to 5 points over the pace, yellow up to
+/// 15, red beyond, worse at the warn / critical levels.
 #[test]
 fn meters_fill_and_tick() {
-    let u = Usage { label: "W".into(), color: Some(Ink::Pal("blue")), used: Some(60.0), expected: Some(43.0), delta: Some(17),
+    let u = Usage { label: "W".into(), color: None, used: Some(60.0), expected: Some(43.0), delta: Some(17),
         resets: Some(NOW + 3 * 3600), ..Usage::default() };
     let r = meter_row(&u, 40, NOW as f64);
     let t = r.text();
@@ -2001,17 +2030,23 @@ fn meters_fill_and_tick() {
     assert!(r.segs.contains(&bold("W", "red")) && r.segs.contains(&seg("  +17%", "red")), "{:?}", r.segs);
     // Wide: the reset hint too.
     assert!(meter_row(&u, 60, NOW as f64).text().ends_with(" 60%  +17%  ↻3h "), "{:?}", meter_row(&u, 60, NOW as f64).text());
-    // A little over: peach; under pace: green, a real minus; on pace:
-    // `±0%`, green; no pace: the status line's colour.
+    // A little over: yellow; a hair over or under pace: green, a real
+    // minus; on pace: `±0%`, green.
     let little = Usage { delta: Some(15), ..u.clone() };
-    assert!(meter_row(&little, 40, 0.0).segs.contains(&seg("  +15%", "peach")));
+    assert!(meter_row(&little, 40, 0.0).segs.contains(&seg("  +15%", "yellow")));
+    let hair = Usage { delta: Some(3), ..u.clone() };
+    assert!(meter_row(&hair, 40, 0.0).segs.contains(&seg("   +3%", "green")), "{:?}", meter_row(&hair, 40, 0.0).segs);
     let under = Usage { delta: Some(-4), ..u.clone() };
     assert!(meter_row(&under, 40, 0.0).segs.contains(&seg("   −4%", "green")), "{:?}", meter_row(&under, 40, 0.0).segs);
     let even = Usage { delta: Some(0), pooled: true, ..u.clone() };
     assert!(meter_row(&even, 40, 0.0).text().contains(" 60%   ±0% "), "{:?}", meter_row(&even, 40, 0.0).text());
     assert!(meter_row(&even, 40, 0.0).segs.contains(&bold("W", "green")));
+    // The status line's colour, when published, wins: it is the same
+    // decision the status line, UsageBar and CuaNotch show.
+    let published = Usage { color: Some(Ink::Pal("blue")), ..u.clone() };
+    assert!(meter_row(&published, 40, 0.0).segs.contains(&bold("W", "blue")));
     let paceless = Usage { delta: None, expected: None, ..u.clone() };
-    assert!(meter_row(&paceless, 40, 0.0).segs.contains(&bold("W", "blue")));
+    assert!(meter_row(&paceless, 40, 0.0).segs.contains(&bold("W", "yellow")), "60% with no pace: its level band");
     let idle = Usage { label: "S".into(), idle: true, ..Usage::default() };
     let r = meter_row(&idle, 34, 0.0);
     let bar = bar_cells(&r);

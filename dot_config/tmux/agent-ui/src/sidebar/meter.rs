@@ -281,7 +281,7 @@ mod tests {
     #[ignore]
     fn print_meter_png() {
         let dir = std::env::var("METER_PNG_OUT").expect("METER_PNG_OUT");
-        for (name, used, pace, hue) in [("under", 430, 600, "green"), ("over", 720, 550, "peach"), ("far", 950, 400, "red"), ("even", 500, 500, "green")] {
+        for (name, used, pace, hue) in [("under", 430, 600, "green"), ("over", 720, 550, "yellow"), ("far", 950, 400, "red"), ("even", 500, 500, "green")] {
             let m = MeterImg { x: 0, cells: 22, used: Some(used), expected: Some(pace), hue: Ink::Pal(hue) };
             std::fs::write(format!("{dir}/{name}.png"), png(&m, 18, 42)).unwrap();
         }

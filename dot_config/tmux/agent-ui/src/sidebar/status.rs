@@ -101,6 +101,14 @@ pub fn tmux_colour(raw: &str) -> Option<Ink> {
     if let Some(n) = s.strip_prefix("colour").or_else(|| s.strip_prefix("color")) {
         return n.parse::<u8>().ok().map(Ink::Idx);
     }
+    // Black as WezTerm's scheme draws it ([`xterm`]): `brightblack` (the
+    // publisher's idle / stale usage colour) is surface2, not crust, which
+    // would vanish into the panel.
+    match s.as_str() {
+        "black" => return Some(Ink::Pal("surface1")),
+        "brightblack" => return Some(Ink::Pal("surface2")),
+        _ => {}
+    }
     let pal = match s.strip_prefix("bright").unwrap_or(&s) {
         "red" => "red",
         "green" => "green",
@@ -109,7 +117,6 @@ pub fn tmux_colour(raw: &str) -> Option<Ink> {
         "magenta" => "mauve",
         "cyan" => "sky",
         "white" => "text",
-        "black" => "crust",
         _ => return None,
     };
     Some(Ink::Pal(pal))
@@ -1039,6 +1046,7 @@ mod tests {
         assert_eq!(tmux_colour("color2"), Some(Ink::Idx(2)));
         assert_eq!(tmux_colour("green"), Some(Ink::Pal("green")));
         assert_eq!(tmux_colour("brightmagenta"), Some(Ink::Pal("mauve")));
+        assert_eq!((tmux_colour("brightblack"), tmux_colour("black")), (Some(Ink::Pal("surface2")), Some(Ink::Pal("surface1"))));
         for junk in ["", "default", "terminal", "#12345", "#zzzzzz", "colour300", "pink"] {
             assert_eq!(tmux_colour(junk), None, "{junk:?}");
         }
