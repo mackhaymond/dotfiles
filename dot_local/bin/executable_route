@@ -45,6 +45,9 @@ Options (before TEXT):
   --onto-draft     (with --to) on an appshot tab route opened with --new
                    --draft: a newline, the text, then Enter (one prompt with
                    whatever is in the box); otherwise exactly a plain --to send
+  --then TEXT      (with --draft) a second paste right after the draft, after
+                   a space, also unsent: an appshot's "(window text: FILE)",
+                   so the picture path arrives alone and Claude attaches it
   --no-keep        a non-delivery keeps nothing and posts no receipt
                    (except "Maybe sent"); JSON adds "kept": false
   --expect-pane-pid N
@@ -231,6 +234,7 @@ class Fail(Exception):
 # --no-keep: the caller holds the ask itself. A non-delivery keeps no draft,
 # leaves no req/ text and posts no receipt (warn / error); set by main().
 NO_KEEP = False
+THEN = None   # --then: a second paste right after a draft (the appshot's window text)
 
 
 class MaybeSent(Fail):
@@ -948,6 +952,8 @@ def typed(pane, text, dry_run, expect_pid=None, mode="send", quiet=False, timeou
         body["expect_pid"] = expect_pid
     if mode != "send":
         body["mode"] = mode
+    if mode == "draft" and THEN:
+        body["then"] = THEN
     if quiet:
         body["quiet"] = True
     r = post_json("/route/typed", body, real=not dry_run, timeout=timeout)
@@ -2137,13 +2143,18 @@ def main(argv=None):
     p.add_argument("--draft", action="store_true")
     p.add_argument("--onto-draft", action="store_true")
     p.add_argument("--no-keep", action="store_true")
+    p.add_argument("--then")
     p.add_argument("--expect-pane-pid", type=int)
     p.add_argument("rest", nargs=argparse.REMAINDER)
     a = p.parse_args(argv)
     if a.rest and a.rest[0] == "--":
         a.rest = a.rest[1:]
-    global NO_KEEP
+    global NO_KEEP, THEN
     NO_KEEP = bool(a.no_keep)
+    if a.then is not None:
+        if not a.draft or not a.then.strip() or len(a.then) > 2000 or re.search(r"[\x00-\x1f\x7f]", a.then):
+            p.error("--then: one line of text, with --draft")
+        THEN = a.then.strip()
 
     def term(*_):
         raise KeyboardInterrupt  # a caller's kill: handled like ^C (a box wait keeps its ask, logs a line)
