@@ -439,6 +439,15 @@ class NotifyTests(unittest.TestCase):
 
     # -- the CLI ----------------------------------------------------------
 
+    def test_quiet_from_a_caller_at_nice_20(self):
+        # zsh's BG_NICE reniced the focus notice's `&!` job +5, which fails
+        # (stderr "nice(5) failed") when the caller is already at nice 20.
+        self.open_sidebar()
+        e = dict(self.env)
+        out = subprocess.run(["nice", "-n", "20", ZSH, "-f", str(NOTIFY), "x"], env=e,
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""))
+
     def test_kinds_and_ttls(self):
         self.open_sidebar()
         for args, kind, ttl in [

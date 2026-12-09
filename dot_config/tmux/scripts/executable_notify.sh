@@ -86,6 +86,10 @@
 #   AGENT_FOCUS_NOTICE   the notice name (the sidebar honours it too); set
 #                        but empty: post nothing
 
+# Background jobs (`&!`, the focus notice) keep this script's priority: zsh's
+# BG_NICE would renice them +5, and from a caller already at nice 20 that
+# fails with "nice(5) failed" on stderr (seen under a niced test run).
+setopt no_bg_nice
 zmodload zsh/datetime 2>/dev/null
 
 # A UTF-8 locale, always (as stash.sh): a tmux client without one prints every
