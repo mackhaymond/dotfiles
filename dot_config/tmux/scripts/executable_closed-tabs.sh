@@ -1780,7 +1780,7 @@ do_close_ask_family() {
         0) ;;
         *) working=" · $busy working" ;;
     esac
-    local title="#[align=centre] close #{?#{@agent_key},#{@agent_key} · ,}#{=/24/…:#{?#{@agent_summary},#{s|^[^/]*/||:@agent_summary},#{window_name}}} + $kids$working? "
+    local title="#[align=centre] close #{?#{@agent_key},#{@agent_key} · ,}#{=/32/…:#{?#{@agent_summary},#{s|^[^/]*/||:@agent_summary},#{window_name}}} + $kids$working? "
     log "close-ask $pane: $n subagent(s), $busy working"
     family_box "$client" "$pane" "$title" "Cancel" n "" \
         "Close + $kids" y "$env bash '$SELF' close-family --ask-space '$client' '$pane'" \

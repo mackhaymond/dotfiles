@@ -1632,7 +1632,7 @@ fit_words() {
 # line to itself, and a card wraps a title longer than its row instead of
 # clipping it. (Until 2026-12-08 it was derived from @sidebar_width and capped
 # at 24, ~22 at the sidebar's 45 columns.) AGENT_TAB_TITLE_BUDGET overrides
-# it (tests); a value that is not a positive integer is ignored. Pure shell:
+# it (tests); a value that is not an integer from 1 to 9999 is ignored. Pure shell:
 # no tmux call, so the hook's hot path (the stand-ins in compose_summary) can
 # read it too.
 TITLE_BUDGET_DEFAULT=32

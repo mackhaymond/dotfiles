@@ -880,7 +880,7 @@ the card row's 23 cells of chrome, clamped 12–24: 22 at 45 columns), because
 the project shared the title's line and the sidebar clipped the rest. Now the
 project leads the card's second line and a card wraps a long title, so the
 budget is flat and the width is not read. `AGENT_TAB_TITLE_BUDGET` overrides
-it (tests; anything but a positive integer is ignored). It is plain shell, no
+it (tests; anything but an integer from 1 to 9999 is ignored). It is plain shell, no
 tmux call, so the hook's stand-ins (`fit_words` with no length) and the
 detached condense worker read the same number. Every NEW label is held to
 it: the prompts ask for "at most N characters" and 2–6 words, the worker

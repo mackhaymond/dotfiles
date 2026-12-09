@@ -173,7 +173,7 @@ bind N new-window -a -c "#{pane_current_path}" nu
 # what closes (@close_title: an agent by its letter and title, else the tab
 # or pane by its command); Cancel is the first item, so ⏎ / n / Esc / q keep
 # it and only y closes, as before. prefix Q (spaces.conf) asks the same way.
-set -g @close_title '#[align=centre]#{?#{@agent_state}, close agent #{?#{@agent_key},#{@agent_key} · ,}#{=/30/…:#{?#{@agent_summary},#{s|^[^/]*/||:@agent_summary},#{window_name}}} , close #{?#{==:#{window_panes},1},tab,pane} #{=/24/…:pane_current_command} }'
+set -g @close_title '#[align=centre]#{?#{@agent_state}, close agent #{?#{@agent_key},#{@agent_key} · ,}#{=/32/…:#{?#{@agent_summary},#{s|^[^/]*/||:@agent_summary},#{window_name}}} , close #{?#{==:#{window_panes},1},tab,pane} #{=/24/…:pane_current_command} }'
 #
 # An agent with external subagents (@agent_kids / @agent_kids_sub) asks more:
 # closed-tabs.sh close-ask raises "close + N children / keep them (they
