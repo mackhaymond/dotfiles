@@ -146,7 +146,8 @@ impl HarnessCache {
 
     /// Re-list the dirs and re-stat every file; re-read only changed ones.
     /// True when any file was added, removed or changed since the last scan
-    /// (the daemon's timeout path re-derives only then, section 5.3).
+    /// (no caller uses it now: the daemon publishes in full on every
+    /// backstop, [`crate::publish`], whatever the scan found).
     /// A missing dir is empty, never an error.
     pub fn scan(&mut self) -> bool {
         let mut seen: HashSet<PathBuf> = HashSet::new();

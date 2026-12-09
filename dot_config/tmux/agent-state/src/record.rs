@@ -451,7 +451,9 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         && matches!(s, "running" | "done" | "idle")
         && !matches!(te_verdict, "paused" | "limited" | "failed")
         && te.as_ref().is_some_and(|t| row.turn_next_names(t));
-    let held_settle = te_fresh && closed && !queued_next && s == "running" && set(&row.bg_owner) && !gear;
+    // Not a Stop held FOR children (`@agent_kids_hold`): that hold is their
+    // work, not its own, and show rule 5 decides it (paused/working by kids).
+    let held_settle = te_fresh && closed && !queued_next && s == "running" && set(&row.bg_owner) && !set(&row.kids_hold) && !gear;
     let settle = if queued_next {
         Settle::Queued
     } else if held_settle {

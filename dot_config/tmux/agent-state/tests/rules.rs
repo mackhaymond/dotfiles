@@ -1441,6 +1441,14 @@ fn pipeline_stop_settle_no_false_done() {
     let mut plain = held.to_vec();
     plain.retain(|(k, _)| *k != "@agent_bg_owner");
     ck("h not held", &at(&plain, idle_after(), 1000), &finished);
+    // A Stop held FOR its children (@agent_kids_hold) is not its own work:
+    // no settle, so show rule 5 decides it (a 5 s "working, gear" flash
+    // before `paused` was the regression).
+    let mut for_kids = held.to_vec();
+    for_kids.push(("@agent_kids_hold", "1"));
+    let r = at(&for_kids, idle_after(), 1001);
+    assert!(r.settle != agent_state::record::Settle::Held && !r.work.own, "held for kids is not own work");
+    assert_ne!(r.v.show.why, "own background work out (Stop held)");
 }
 
 fn derive_map(rows: Vec<WindowRow>, hs: &[HarnessRec]) -> HashMap<String, Record> {
@@ -1529,6 +1537,23 @@ fn pipeline_families() {
         &[],
     );
     ck("p10P", &m["@1"], &[("show", "paused"), ("glyph", "paused"), ("stopped_for_pause", "1")]);
+    // 10, the Stop that held it just now (within STOP_SETTLE, @agent_bg_owner
+    // set as the indicator writes it for a kids hold): still paused, never
+    // the "own background work out (Stop held)" working of a settle.
+    let fresh = vec![
+        ("@agent_state", "running"),
+        ("@agent_kind", "claude"),
+        ("@agent_turn_start", "900"),
+        ("@agent_turn_origin", "user t1 -"),
+        ("@agent_turn_end", "999 t1 loud"),
+        ("@agent_kids_hold", "1"),
+        ("@agent_bg_owner", "user"),
+    ];
+    let m = derive_map(
+        vec![prow("@1", &fresh), prow("@2", &[("@agent_state", "paused"), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_turn_end", "600 - paused"), ("@agent_parent", "@1")])],
+        &[],
+    );
+    ck("p10P held now", &m["@1"], &[("show", "paused"), ("glyph", "paused")]);
     // 27: kid asking.
     let m = derive_map(vec![p(&[]), prow("@2", &[("@agent_state", "needs-input"), ("@agent_kind", "codex"), ("@agent_parent", "@1"), ("@agent_since", "600")])], &[]);
     ck("p27P", &m["@1"], &[("show", "working"), ("tint", "ask"), ("returned", "")]);
