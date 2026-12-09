@@ -276,6 +276,20 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   recommend: Mack settles, parks or snoozes; never do it yourself. A
   subagent says it to its orchestrator, not to Mack.
 
+  **Pinned and kept tabs** (the tmux MCP `whoami` says if you are one, on
+  its `tab:` line; check before writing any settle line):
+  - **Pinned:** Mack keeps this tab open on purpose. Never write a settle
+    line. Finishing a piece of work here is just a finished turn.
+  - **Kept:** this tab stays until its purpose ends (a final's study tab
+    until that exam is over, a trip's tab until the trip). Work out that
+    purpose from what the tab is for. While it is live, write no settle
+    line, however wrapped the current piece of work is, and don't
+    announce the end date ahead of time. Once it has clearly ended (the
+    exam date has passed, Mack says it's done), write **SAFE TO SETTLE**
+    and say what ended.
+  - Everything else about the line is unchanged: a kept tab still never
+    claims it while something is uncommitted, uninstalled or unanswered.
+
 ## Referencing other agents and panes (`tmux` MCP server)
 
 Other Claude sessions run in sibling tmux tabs, and the `tmux` MCP server
