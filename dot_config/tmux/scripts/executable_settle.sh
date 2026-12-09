@@ -166,7 +166,7 @@ go_next() {
         skip="$skip $nwin"
         tries=$((tries + 1))
     done
-    return 0
+    return 1                              # every row tried went away: no move
 }
 
 do_next() {

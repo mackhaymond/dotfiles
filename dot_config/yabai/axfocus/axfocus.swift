@@ -19,8 +19,9 @@
 //
 // Built by .chezmoiscripts/run_onchange_after_build-yabai-axfocus.sh.tmpl into
 // ~/.local/bin/yabai-axfocus. Needs Accessibility, which the calling process
-// already has (Karabiner-Console-User-Server for the hyper keys, yabai for its
-// signals). Without it the first AX call fails (exit 2) and the caller falls back.
+// already has (Karabiner-Console-User-Server, which runs the hyper keys that call
+// yabai_workspace.sh). Without it the first AX call fails (exit 2) and the caller
+// falls back.
 
 import ApplicationServices
 

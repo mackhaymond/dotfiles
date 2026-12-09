@@ -416,6 +416,28 @@ class InboxKeys(unittest.TestCase):
         self.assertIn("settled beta one", self.toasts())
         self.assert_no_box()
 
+    @unittest.skipUnless(os.access(AGENT_STATUS, os.X_OK), "agent-status not built")
+    def test_settle_when_every_returned_row_vanishes_is_no_move(self):
+        # Two returned tabs listed, both gone by the jump (agent-jump exit 3):
+        # nothing moved, so the close still lands by the inbox rule.
+        self.two_spaces()
+        self.go(self.a2)
+        self.go(self.b1)
+        jump = Path(self.tmp, "agent-jump.sh")
+        jump.write_text('case "$1" in\n'
+                        '  list) printf "@998\\tmain\\tx\\tdone\\n@999\\tmain\\ty\\tdone\\n" ;;\n'
+                        '  jump) exit 3 ;;\n'
+                        'esac\n')
+        sessions = Path(self.tmp, "claude-sessions")
+        sessions.mkdir()
+        self.run_script(SETTLE, "settle", "--client", self.client, "--window", self.b1,
+                        AGENT_JUMP_SH=str(jump),
+                        AGENT_STATUS_BIN=AGENT_STATUS, AGENT_STATUS_CLAUDE_SESSIONS=str(sessions),
+                        AGENT_PAUSE_STATE_DIR=os.path.join(self.tmp, "agent-pause"), AGENT_STATUS_NOTICE="")
+        self.assertFalse(self.alive(self.b1))
+        self.assertEqual(self.where(), ("main", self.a2))
+        self.assert_no_box()
+
     # -- ⌥L / ⌥H -----------------------------------------------------------
     def test_option_l_and_h_walk_the_inbox_across_spaces_and_wrap(self):
         self.two_spaces()
