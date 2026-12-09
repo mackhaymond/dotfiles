@@ -144,14 +144,10 @@ impl HarnessCache {
         HarnessCache { dirs, entries: HashMap::new() }
     }
 
-    /// Re-list the dirs and re-stat every file; re-read only changed ones.
-    /// True when any file was added, removed or changed since the last scan
-    /// (no caller uses it now: the daemon publishes in full on every
-    /// backstop, [`crate::publish`], whatever the scan found).
-    /// A missing dir is empty, never an error.
-    pub fn scan(&mut self) -> bool {
+    /// Re-list the dirs and re-stat every file; re-read only changed ones
+    /// and forget removed ones. A missing dir is empty, never an error.
+    pub fn scan(&mut self) {
         let mut seen: HashSet<PathBuf> = HashSet::new();
-        let mut changed = false;
         for dir in &self.dirs {
             let Ok(rd) = std::fs::read_dir(dir) else { continue };
             for e in rd.flatten() {
@@ -172,12 +168,9 @@ impl HarnessCache {
                 // this scan; its stamp is kept so the next change re-reads it.
                 let rec = std::fs::read_to_string(&path).ok().and_then(|t| parse(&path, &t));
                 self.entries.insert(path, (st, rec));
-                changed = true;
             }
         }
-        let before = self.entries.len();
         self.entries.retain(|p, _| seen.contains(p));
-        changed || self.entries.len() != before
     }
 
     /// Every parsed record of the last scan, `alive` re-checked now, in
@@ -326,20 +319,26 @@ mod tests {
         }
         let _rm = Rm(dir.clone());
         let mut c = HarnessCache::with_dirs(vec![dir.clone(), dir.join("missing")]);
-        assert!(!c.scan(), "empty dir: nothing changed");
+        c.scan();
+        assert!(c.entries.is_empty(), "empty dir");
         std::fs::write(dir.join("1.json"), FILE).unwrap();
         std::fs::write(dir.join("2.json"), "not json").unwrap();
         std::fs::write(dir.join("3.txt"), FILE).unwrap();
-        assert!(c.scan());
+        c.scan();
+        assert_eq!(c.entries.len(), 2, "both json files stamped, the .txt not");
         let r = c.records();
         assert_eq!(r.len(), 1, "malformed and non-json skipped");
         assert_eq!(r[0].window_id, "@135");
-        assert!(!c.scan(), "unchanged: no re-read");
-        std::fs::write(dir.join("1.json"), FILE.replace("busy", "idle!")).unwrap();
-        assert!(c.scan(), "size changed");
-        assert_eq!(c.records()[0].status, "idle!");
+        // Unchanged: not re-read (a marker planted in the cache survives).
+        let one = dir.join("1.json");
+        c.entries.get_mut(&one).unwrap().1.as_mut().unwrap().status = "cached".into();
+        c.scan();
+        assert_eq!(c.records()[0].status, "cached", "unchanged: no re-read");
+        std::fs::write(&one, FILE.replace("busy", "idle!")).unwrap();
+        c.scan();
+        assert_eq!(c.records()[0].status, "idle!", "size changed: re-read");
         std::fs::remove_file(dir.join("2.json")).unwrap();
-        assert!(c.scan(), "removed");
-        assert!(!c.scan());
+        c.scan();
+        assert_eq!(c.entries.len(), 1, "removed: forgotten");
     }
 }

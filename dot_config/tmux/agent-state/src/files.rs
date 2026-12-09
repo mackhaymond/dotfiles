@@ -9,13 +9,9 @@
 use crate::clock;
 use crate::json::{self, Value};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// The env var naming the pause state dir.
 pub const PAUSE_DIR_ENV: &str = "AGENT_PAUSE_STATE_DIR";
-
-/// A file's (mtime, size), for change detection (None: missing).
-pub type Stamp = Option<(Option<SystemTime>, u64)>;
 
 /// One saved target of `paused.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -54,8 +50,6 @@ pub struct ProgressFile {
 pub struct PauseFiles {
     pub paused: Option<PausedFile>,
     pub progress: Option<ProgressFile>,
-    pub paused_stamp: Stamp,
-    pub progress_stamp: Stamp,
 }
 
 /// `${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}`.
@@ -113,23 +107,15 @@ pub fn parse_progress(text: &str, mtime: Option<f64>) -> Option<ProgressFile> {
     })
 }
 
-/// (mtime, size) of `path`; None when missing.
-pub fn stamp(path: &Path) -> Stamp {
-    std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
-}
-
 /// Read both files from `dir` (missing or malformed: None).
 pub fn read(dir: &Path) -> PauseFiles {
     let (pp, gp) = (dir.join("paused.json"), dir.join("progress.json"));
-    let paused_stamp = stamp(&pp);
-    let paused = paused_stamp.and_then(|_| std::fs::read_to_string(&pp).ok()).and_then(|t| parse_paused(&t));
-    let progress_md = std::fs::metadata(&gp).ok();
-    let progress_stamp = progress_md.as_ref().map(|m| (m.modified().ok(), m.len()));
-    let progress = progress_md
-        .as_ref()
-        .and_then(|m| Some((std::fs::read_to_string(&gp).ok()?, clock::mtime_secs(m))))
+    let paused = std::fs::read_to_string(&pp).ok().and_then(|t| parse_paused(&t));
+    let progress = std::fs::metadata(&gp)
+        .ok()
+        .and_then(|m| Some((std::fs::read_to_string(&gp).ok()?, clock::mtime_secs(&m))))
         .and_then(|(t, mt)| parse_progress(&t, mt));
-    PauseFiles { paused, progress, paused_stamp, progress_stamp }
+    PauseFiles { paused, progress }
 }
 
 impl PauseFiles {
@@ -149,12 +135,6 @@ impl PauseFiles {
         let Some(p) = self.trusted_paused(start_time) else { return false };
         !window_id.is_empty()
             && p.targets.iter().any(|t| t.window_id == window_id && t.pane_id.as_deref().is_none_or(|tp| Some(tp) == pane_id))
-    }
-
-    /// True when either file's [`Stamp`] differs from `dir`'s files now
-    /// (the daemon's timeout re-stat, section 5.3).
-    pub fn changed_on_disk(&self, dir: &Path) -> bool {
-        stamp(&dir.join("paused.json")) != self.paused_stamp || stamp(&dir.join("progress.json")) != self.progress_stamp
     }
 }
 
@@ -209,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn read_dir_and_restat() {
+    fn read_dir() {
         let base = std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let dir = base.join(format!("as-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -223,15 +203,11 @@ mod tests {
         let _rm = Rm(dir.clone());
         let f = read(&dir);
         assert_eq!(f, PauseFiles::default());
-        assert!(!f.changed_on_disk(&dir));
         std::fs::write(dir.join("paused.json"), PAUSED).unwrap();
         std::fs::write(dir.join("progress.json"), "{bad").unwrap();
-        assert!(f.changed_on_disk(&dir));
         let f = read(&dir);
         assert_eq!(f.paused.as_ref().unwrap().targets.len(), 3);
         assert_eq!(f.progress, None, "malformed reads as absent");
-        assert!(f.progress_stamp.is_some());
-        assert!(!f.changed_on_disk(&dir));
         std::fs::write(dir.join("progress.json"), r#"{"mode":"pause","done":false}"#).unwrap();
         let f = read(&dir);
         let p = f.progress.unwrap();

@@ -1,7 +1,8 @@
-//! A small JSON value with a writer and a parser, without serde. A verbatim
-//! copy of agent-ui's src/json.rs (contract section 1: step 3 makes agent-ui
-//! re-use this one): the Record and snapshot.json writer, and the reader of
-//! Claude session files, paused.json and progress.json.
+//! A small JSON value with a writer and a parser, without serde. THE copy:
+//! agent-ui re-uses this module (its src/json.rs is `pub use
+//! agent_state::json::*;` and its lib re-exports [`obj!`]; contract section
+//! 1, step 3). The Record and snapshot.json writer, and the reader of Claude
+//! session files, paused.json and progress.json.
 
 use std::fmt::Write as _;
 

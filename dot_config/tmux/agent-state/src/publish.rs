@@ -533,16 +533,9 @@ fn lock_publish(dir: &Path) -> Result<File, String> {
 /// Section 5.2 `publish`: lock `<dir>/publish.lock` for the run; observe;
 /// write the option diff (retry once on failure after a re-snapshot); write
 /// snapshot.json with gen+1 and post the status notice only if `agents` or
-/// `pause` changed. Ok = what changed (lines for `-v`). Err = tmux
-/// unreachable (exit 2).
-pub fn publish(tmux: &Tmux, cache: &mut HarnessCache, verbose: bool) -> Result<Vec<String>, String> {
-    let _ = verbose; // every line is collected; main prints them only with -v
-    publish_world(tmux, cache).map(|(_, lines)| lines)
-}
-
-/// [`publish`], also handing back the World the options now match (the
-/// daemon re-derives from it on a timeout).
-pub fn publish_world(tmux: &Tmux, cache: &mut HarnessCache) -> Result<(World, Vec<String>), String> {
+/// `pause` changed. Ok = what changed (every line is collected; main prints
+/// them only with `-v`). Err = tmux unreachable (exit 2).
+pub fn publish(tmux: &Tmux, cache: &mut HarnessCache) -> Result<Vec<String>, String> {
     let dir = state_dir(tmux);
     let _lock = dir.as_deref().map(lock_publish).transpose()?;
     let mut lines = Vec::new();
@@ -551,7 +544,7 @@ pub fn publish_world(tmux: &Tmux, cache: &mut HarnessCache) -> Result<(World, Ve
     if let Some(d) = &dir {
         write_snapshot_if_changed(tmux, &world, d, &mut lines)?;
     }
-    Ok((world, lines))
+    Ok(lines)
 }
 
 /// Section 5.3's exit rule: tmux unreachable [`GONE_TRIES`] times in a row
@@ -614,7 +607,8 @@ struct Daemon<'a> {
     tmux: &'a Tmux,
     dir: PathBuf,
     cache: HarnessCache,
-    world: Option<World>,
+    /// A full publish has succeeded at least once.
+    published: bool,
     gone: Gone,
     /// When the last full publish was attempted (the backstop's clock).
     last_full: Option<Instant>,
@@ -624,9 +618,9 @@ impl Daemon<'_> {
     /// A full publish (1 tmux read, at most 1 write).
     fn publish(&mut self) {
         self.last_full = Some(Instant::now());
-        match publish_world(self.tmux, &mut self.cache) {
-            Ok((w, _)) => {
-                self.world = Some(w);
+        match publish(self.tmux, &mut self.cache) {
+            Ok(_) => {
+                self.published = true;
                 self.gone.ok();
             }
             Err(e) if e.starts_with(UNREACHABLE) => self.gone.fail(Instant::now()),
@@ -651,7 +645,7 @@ impl Daemon<'_> {
     /// [`timeout`](Self::timeout) runs to the backstop, so a wake that is not
     /// yet due (none in practice) just waits out the rest.
     fn tick(&mut self) {
-        if self.world.is_none() {
+        if !self.published {
             return self.publish();
         }
         // The server gone: count an unreachable try without a fork. A stat is
@@ -770,7 +764,7 @@ pub fn serve(tmux: &Tmux, args: &[String]) -> i32 {
     let exe = std::env::current_exe().ok();
     let exe_was = exe.as_deref().and_then(exe_id);
     let mut d =
-        Daemon { tmux, dir, cache: HarnessCache::from_env(), world: None, gone: Gone::default(), last_full: None };
+        Daemon { tmux, dir, cache: HarnessCache::from_env(), published: false, gone: Gone::default(), last_full: None };
     d.publish();
 
     loop {

@@ -432,7 +432,7 @@ fn run(argv: &[String]) -> i32 {
             0
         }
         Cmd::Serve => publish::serve(&tmux, argv),
-        Cmd::Publish => match publish::publish(&tmux, &mut HarnessCache::from_env(), cli.verbose) {
+        Cmd::Publish => match publish::publish(&tmux, &mut HarnessCache::from_env()) {
             Ok(lines) => {
                 if cli.verbose && !lines.is_empty() {
                     emit(&lines.iter().map(|l| format!("{}\n", cell(l))).collect::<String>());

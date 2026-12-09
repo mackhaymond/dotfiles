@@ -9,9 +9,11 @@
 //! (plain `tmux`: `$TMUX`'s socket, else tmux's default, which honours
 //! `TMUX_TMPDIR`).
 
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,35 +103,77 @@ impl std::fmt::Display for RunError {
     }
 }
 
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+const POLLIN: i16 = 0x1;
+#[cfg(target_os = "macos")]
+type NFds = std::os::raw::c_uint;
+#[cfg(not(target_os = "macos"))]
+type NFds = std::os::raw::c_ulong;
+
 extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
+    fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
 }
 const SIGKILL: i32 = 9;
 
+/// How often a drain blocked on a silent pipe looks at its stop flag (ms).
+const DRAIN_POLL_MS: i32 = 25;
+
+/// Wait until `fd` has data, EOF or an error for `read` to report (true), or
+/// `stop` is set or poll(2) fails (false).
+fn readable(fd: i32, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut p = PollFd { fd, events: POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd we own; fd stays open for the call.
+        let n = unsafe { poll(&mut p, 1, DRAIN_POLL_MS) };
+        if n > 0 {
+            return true;
+        }
+        if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
 /// A pipe drained on its own thread into a shared buffer (agent-ui proc.rs).
+/// Dropping it stops the thread within [`DRAIN_POLL_MS`], so a grandchild
+/// that left the group (setsid) with the pipe open cannot pin it in `read`.
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
     done: mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Drain {
-    fn start<R: Read + Send + 'static>(r: Option<R>) -> Drain {
+    /// Start draining `r`; the thread's handle goes to `threads`.
+    fn start<R: Read + AsRawFd + Send + 'static>(r: Option<R>, threads: &mut Vec<thread::JoinHandle<()>>) -> Drain {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let (tx, done) = mpsc::channel();
-        let b = buf.clone();
-        thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (b, s) = (buf.clone(), stop.clone());
+        threads.push(thread::spawn(move || {
             if let Some(mut r) = r {
                 let mut chunk = [0u8; 8192];
-                loop {
+                while readable(r.as_raw_fd(), &s) {
                     match r.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
                         Ok(n) => b.lock().map(|mut v| v.extend_from_slice(&chunk[..n])).unwrap_or(()),
                     }
                 }
             }
             let _ = tx.send(());
-        });
-        Drain { buf, done }
+        }));
+        Drain { buf, done, stop }
     }
 
     fn wait(&self, deadline: Instant) -> bool {
@@ -143,17 +187,31 @@ impl Drain {
     }
 }
 
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Run `cmd` to completion or `timeout` (agent-ui proc::run, without stdin):
 /// the child runs in its own process group, SIGKILLed as a group at the
 /// deadline; stdout/stderr drained on their own threads, decoded lossily.
-pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, RunError> {
+/// Those threads end once this returns, even if an escaped (setsid)
+/// grandchild still holds a pipe.
+pub fn run_with_timeout(cmd: Command, timeout: Duration) -> Result<Output, RunError> {
+    run_drained(cmd, timeout, &mut Vec::new())
+}
+
+/// [`run_with_timeout`], handing the two drain threads' handles to `threads`
+/// (tests check that they end; the public call detaches them).
+fn run_drained(mut cmd: Command, timeout: Duration, threads: &mut Vec<thread::JoinHandle<()>>) -> Result<Output, RunError> {
     use std::os::unix::process::CommandExt;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let deadline = Instant::now() + timeout;
     let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
     let pgid = child.id() as i32;
-    let out = Drain::start(child.stdout.take());
-    let err = Drain::start(child.stderr.take());
+    let out = Drain::start(child.stdout.take(), threads);
+    let err = Drain::start(child.stderr.take(), threads);
     let kill_group = || {
         // SAFETY: plain syscall; pgid is our child's own group (process_group(0)).
         unsafe { killpg(pgid, SIGKILL) };
@@ -508,6 +566,57 @@ mod tests {
         assert!(r.get("start_time").parse::<i64>().is_ok());
         assert_eq!(parse_pane_flags(r.get("panes")).len(), 1);
         assert!(!t.is_default_server());
+    }
+
+    /// A grandchild that setsid()s out of the group (so the killpg misses
+    /// it) writes its pid to a file and holds stdout/stderr for 5 s. Whether
+    /// the child exits at once (the pipe-still-held path) or outlives the
+    /// deadline (the timeout path), the call returns promptly and both drain
+    /// threads end soon after. The grandchild is killed by that pid.
+    #[test]
+    fn drain_threads_end_when_an_escaped_grandchild_holds_the_pipes() {
+        for (case, parent) in [("held", "print \"hi\\n\"; exit 0"), ("timeout", "sleep 5; exit 0")] {
+            let pidfile = std::env::temp_dir().join(format!("agentstate-tmux-drain-{case}-{}.pid", std::process::id()));
+            let _ = std::fs::remove_file(&pidfile);
+            let mut c = Command::new("perl");
+            c.args([
+                "-e",
+                &format!(
+                    "use POSIX; if (fork) {{ {parent} }} POSIX::setsid(); \
+                     open(my $f, '>', $ARGV[0]) or die; print $f $$; close $f; sleep 5;"
+                ),
+            ]);
+            c.arg(&pidfile);
+            let mut threads = Vec::new();
+            let t = Instant::now();
+            let r = run_drained(c, Duration::from_millis(300), &mut threads);
+            let took = t.elapsed();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !threads.iter().all(|h| h.is_finished()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let ended = threads.iter().all(|h| h.is_finished());
+            // Kill the grandchild by the pid it wrote (never by pattern).
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let pid = loop {
+                let p = std::fs::read_to_string(&pidfile).ok().and_then(|s| s.trim().parse::<i32>().ok());
+                if p.is_some() || Instant::now() >= deadline {
+                    break p;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            if let Some(pid) = pid.filter(|p| *p > 1) {
+                let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+            }
+            let _ = std::fs::remove_file(&pidfile);
+            match case {
+                "held" => assert_eq!(r.unwrap().stdout, "hi\n"),
+                _ => assert_eq!(r.unwrap_err(), RunError::Timeout),
+            }
+            assert!(took < Duration::from_secs(2), "{case}: run took {took:?}");
+            assert_eq!(threads.len(), 2);
+            assert!(ended, "{case}: a drain thread is still blocked on the escaped grandchild's pipe");
+        }
     }
 
     #[test]
