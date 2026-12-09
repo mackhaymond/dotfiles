@@ -1930,7 +1930,7 @@ blink_loop() {
     # sit pending for up to POLL_SECONDS while a successor's child was already
     # toggling. `wait` is interrupted by the trap at once (same one sleep fork
     # per beat); the trap reaps the orphaned nap with the kill builtin.
-    local owner nap=""
+    local owner nap="" phase=0
     trap '[ -n "$nap" ] && kill "$nap" 2>/dev/null; exit 0' INT TERM HUP
     while :; do
         sleep "$POLL_SECONDS" & nap=$!
@@ -1970,11 +1970,11 @@ blink_loop() {
             case "$line" in off:* | "") ;; *) shown=1 ;; esac
         done <<< "$clients"
         [ -n "$shown" ] || continue                 # no status line (or no client)
-        if [ "$(tmux show-options -gqv @agent_blink 2>/dev/null)" = "1" ]; then
-            tmux set-option -g @agent_blink 0 \; refresh-client -S 2>/dev/null
-        else
-            tmux set-option -g @agent_blink 1 \; refresh-client -S 2>/dev/null
-        fi
+        # The phase lives here, not in a read of the option: this child is
+        # its only writer (rule 1), so a show-options per beat was one tmux
+        # fork a second for nothing.
+        phase=$((1 - ${phase:-0}))
+        tmux set-option -g @agent_blink "$phase" \; refresh-client -S 2>/dev/null
     done
 }
 blink_loop &
