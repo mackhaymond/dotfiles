@@ -18,17 +18,29 @@ subagents"); tmux side `~/.config/tmux/docs/agent-tab-indicator.md` §8 and
 
 ## Tab subagent or your own Agent tool?
 
-| Use your in-process Agent/Task tool when | Use a tab subagent when |
-|---|---|
-| a quick search, read or review that only you need to see | the unit should run in a DIFFERENT harness or model (Codex for a second opinion, Claude from abby, agy, Grok…) |
-| the result is all you want, not the process | Mack may want to watch it, answer its permission prompts, or talk to it |
-| the work is short and you will wait for it anyway | it is long, so you can end your turn and be woken when it finishes |
-| it needs your context window's knowledge passed along cheaply | it needs its own full context, tools and MCP servers, or a different directory |
+Default to your in-process Agent/Task tool. Use a tab subagent only when one
+of these is true, and say which when you spawn (Mack's rule, 2026-12-08):
+
+1. **Another harness.** The work should run in agy, Codex, Copilot, OpenCode,
+   Grok or abby (or Claude, from abby). The only case that requires a tab.
+2. **Mack should be able to watch or steer it.** Risky or large enough that
+   he may want to read along, answer its prompts or talk to it (a big
+   deletion, a migration, anything touching his data or a live app).
+3. **It outlives your turn.** Roughly an L or XL job (`agent-time` sizes):
+   you should end your turn and be woken, and its result must survive your
+   context being summarized.
+4. **It becomes its own work.** Mack asked for an independent tab, or the job
+   will be detached and report to him, not you.
+
+Never a tab for reviews, searches, reads, verification, or any unit where
+only you need the result: reviewers are always in-process. "It is a separate
+unit", "it needs its own context" or "another directory" is not a reason by
+itself. On battery, each tab needs one of the four reasons on its own.
 
 A tab child costs more: each Claude child is 0.6-1.4 GB of RAM plus usage,
 abby spends abliteration.ai money, and every tab is one more thing on Mack's
-screen. Don't spawn for a one-liner. Only abby has a special reason to always
-use it: its own Agent tool runs on its own model, never Claude.
+screen. Only abby has a special reason to always use it: its own Agent tool
+runs on its own model, never Claude.
 
 ## Which harness for what (Mack's setup, 2026-11-25)
 

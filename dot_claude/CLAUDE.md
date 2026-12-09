@@ -177,6 +177,23 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   send_keys into an agent's pane.
 - **External subagents** (a child agent of any harness in its own tab):
   load the `agent-spawn` skill, also when you are one (`[task from @…]`).
+  **In-process or tab:** default to your own Agent tool. Use a tab
+  subagent only when one of these is true, and say which when you spawn:
+  1. **Another harness.** The work should run in agy, Codex, Copilot,
+     OpenCode, Grok or abby (the only case that requires a tab).
+  2. **Mack should be able to watch or steer it.** Risky or large enough
+     that he may want to read along, answer its prompts or talk to it (a
+     big deletion, a migration, anything touching his data or a live app).
+  3. **It outlives your turn.** Roughly an L or XL job: you should end
+     your turn and be woken, and its result must survive your context
+     being summarized.
+  4. **It becomes its own work.** Mack asked for an independent tab, or
+     the job will be detached and report to him, not you.
+
+  Never a tab for reviews, searches, reads, verification, or any unit
+  where only you need the result; reviewers are always in-process. On
+  battery each tab needs one of the four reasons on its own: "it's a
+  separate unit" is not one.
   Routing: `agy` (free Gemini quota) for bulk mechanical edits, test
   scaffolding, repo skims and video/audio input; keep design, vision,
   research and judgment work on Claude; Copilot only for cloud PR
@@ -343,8 +360,8 @@ is the orchestrator, not the typist:
   Mark which units are independent (dispatch those together in one message)
   and which wait on others. Parallel implementers must own disjoint files or
   run with `isolation: "worktree"`, and each uses its own named pty.
-  A unit that needs another harness, or its own tab Mack can watch, can go
-  to a tab subagent instead (the `agent-spawn` skill).
+  A unit goes to a tab subagent instead (the `agent-spawn` skill) only
+  under the "In-process or tab" rule above.
 - **The main agent coordinates.** Dispatch units, read the diffs that come
   back, integrate, resolve conflicts, keep the user posted. Don't take over
   the bulk edits yourself; if a result is wrong, send it back to that agent
