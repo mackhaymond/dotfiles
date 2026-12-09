@@ -5,6 +5,8 @@
 //! first; the project keeps its short form ([`PROJECT_MIN`]).
 
 use super::*;
+// (Titles clipped on their row: these test the card's other parts.)
+use super::clipped as layout;
 
 /// The row under the first row holding `needle` (a card's second line).
 fn under(t: &[String], needle: &str) -> (usize, String) {

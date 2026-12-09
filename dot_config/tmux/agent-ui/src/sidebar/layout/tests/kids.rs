@@ -8,6 +8,8 @@
 //! surfaces on its root's NEEDS YOU card, which acts on the child.
 
 use super::*;
+// (Titles clipped on their row: these test the card's other parts.)
+use super::clipped as layout;
 
 /// main: @1 the abby parent (`parent` state, 3 children, 2 running, `ask`
 /// its `@agent_kids_ask` when given), its children @2 running, @3 done

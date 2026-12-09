@@ -884,7 +884,7 @@ fn chips_row(f: &mut Frame, lead: Vec<Seg>, ts: &[&Tile], bx: u16, y: u16, bw: u
         // (Past the letter pool, no `·` mark: the separator is one already.)
         let mut chip = if a.letter.is_some() { vec![card::letter_seg(a, space_ink(t.space))] } else { Vec::new() };
         // (One line: the title alone, as on the sidebar's folded lines.)
-        chip.push(seg(clip(&sl::short_title(a), 28), if done { "sub" } else { DIM }));
+        chip.push(seg(clip(&sl::short_title(a), 32), if done { "sub" } else { DIM }));
         if done {
             let ag = crate::text::ago(a.since, now);
             if !ag.is_empty() {

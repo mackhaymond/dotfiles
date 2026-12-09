@@ -461,6 +461,12 @@ fn agent_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, a: &Agent, pl
     if room(right_w(&tag, here)) < want {
         here = false;
     }
+    // A title the tag would clip: the tag takes its short form first
+    // (`config-…`, the sidebar's PROJECT_MIN), so a 32-cell title stays whole
+    // where that frees the cells for it.
+    if (room(right_w(&tag, here)) as usize) < dwidth(&title) && cells(&tag) as usize > crate::sidebar::layout::PROJECT_MIN {
+        tag = clip(&tag, crate::sidebar::layout::PROJECT_MIN);
+    }
     let avail = room(right_w(&tag, here)) as usize;
     // A rate-limited agent (never in NEEDS YOU) says its limit where an
     // asking one says what it asks: `limit  resets Tue 1:00 AM`.
@@ -661,7 +667,7 @@ fn footer(m: &Menu, buf: &mut Buffer, w: u16, y: u16, now: f64) {
         return;
     }
     if let Some(t) = &m.actions {
-        let title = clip(&sanitize(shown_title(&t.title)), 24);
+        let title = clip(&sanitize(shown_title(&t.title)), 32);
         let cx = put(buf, x, y, end, &format!("{title} "), bold(fg("text")));
         let mut items: Vec<(String, String)> =
             strip(t).into_iter().map(|(k, _, wd)| (k.to_string(), wd.to_string())).collect();

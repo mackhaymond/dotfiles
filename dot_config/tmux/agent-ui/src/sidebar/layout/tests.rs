@@ -20,7 +20,7 @@ fn idle_says_nothing_and_every_state_has_its_rail() {
     for (name, v) in all().into_iter().chain([("coloured", coloured())]).flat_map(|(n, v)| [(n, v.clone()), (n, lettered(v))]) {
         for (w, h) in [(34u16, 58u16), (42, 90), (42, 30), (24, 40)] {
             let f = layout(&v, w, h, &Opts::default());
-            let cx = Cx { w: usize::from(w), b: Badge::of(&v, &Bar::default()), now: v.now, spin: 0, home: None, cur: None, shells: true, resumes: false, stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No };
+            let cx = Cx { w: usize::from(w), b: Badge::of(&v, &Bar::default()), now: v.now, spin: 0, home: None, cur: None, shells: true, resumes: false, stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No, wrap: false, would_wrap: None };
             let t = texts(&f);
             for y in f.agents.clone().filter(|&y| f.rows[y].covers.len() == 1 && !is_group_header(&f.rows[y], usize::from(w))) {
                 let r = &f.rows[y];
@@ -554,14 +554,28 @@ fn blank_rows_are_spent_first() {
 /// The agents section's (first lines, second lines): a row that clicks
 /// through to an agent and stands for it, and one that clicks through
 /// without standing for anyone (its second line).
+/// (A card whose title wraps, [`title_wrap`], has two such rows: counted
+/// once, as one card with its second line.)
 fn agent_lines(f: &Frame) -> (usize, usize) {
     let go = |y: usize| f.rows[y].target_at(0).is_some_and(|x| matches!(x, Target::Go { .. }));
-    let firsts = f.agents.clone().filter(|&y| go(y) && f.rows[y].covers.len() == 1).count();
-    let seconds = f.agents.clone().filter(|&y| go(y) && f.rows[y].covers.is_empty()).count();
+    let first = |y: usize| go(y) && f.rows[y].covers.len() == 1;
+    let firsts = f.agents.clone().filter(|&y| first(y)).count();
+    let seconds = f.agents.clone().filter(|&y| first(y) && f.agents.contains(&(y + 1)) && go(y + 1) && f.rows[y + 1].covers.is_empty()).count();
     (firsts, seconds)
 }
 
-/// Every agent row in a frame is the same height: all two lines or all one.
+/// [`layout`] with every title clipped on its card's first row ([`Cx::wrap`]
+/// off: the form every frame short of spare rows takes), for the tests of a
+/// card's other parts; titles.rs has the wraps.
+fn clipped(v: &ViewModel, w: u16, h: u16, o: &Opts) -> Frame {
+    if o.mode != Mode::Full {
+        return layout(v, w, h, o);
+    }
+    full_layout(&unscoped(v), w, h, o, false, None)
+}
+
+/// Every agent card in a frame is the same height: all two lines or all
+/// one (a wrapped title's own row aside).
 #[test]
 fn agent_rows_are_one_height() {
     for (name, v) in all() {
@@ -607,7 +621,7 @@ fn shrinking_never_brings_detail_back() {
 #[test]
 fn quiet_is_roomy() {
     let v = quiet();
-    let f = layout(&v, 34, 58, &Opts::default());
+    let f = clipped(&v, 34, 58, &Opts::default());
     let t = texts(&f);
     assert_eq!((f.step, f.agents_step), (0, 0), "{t:#?}");
     assert!(t[0].starts_with(" agents") && t[0].ends_with("◉1 ◐2 ○8 "), "{:?}", t[0]);
@@ -910,7 +924,7 @@ fn tiny_heights() {
         assert_eq!(f.target(3, y as u16), Some(&Target::Menu(Some("all"))));
     }
     // Nothing pending in one row: the header saying so, never ` … 0 need you`.
-    let cx = Cx { w: 34, b: Badge::OFF, now: NOW as f64, spin: 0, home: None, cur: None, shells: true, resumes: false, stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No };
+    let cx = Cx { w: 34, b: Badge::OFF, now: NOW as f64, spin: 0, home: None, cur: None, shells: true, resumes: false, stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No, wrap: false, would_wrap: None };
     assert_eq!(needs_cut(&empty(), cx, 1).iter().map(Row::text).collect::<Vec<_>>(), [needs_header(&empty(), 34).text()]);
 }
 
@@ -1575,7 +1589,7 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     for sp in v.spaces.iter_mut().filter(|s| s.name == "main") {
         sp.color = "#a6e3a1".into();
     }
-    let f = layout(&v, 34, 58, &blink_off());
+    let f = clipped(&v, 34, 58, &blink_off());
     let t = texts(&f);
     // The client's own: solid (working too, in the blink's off second).
     let r = find(&f, "Tmux Agent S");
@@ -1596,26 +1610,26 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     // Space scope: the same letters.
     let mut sv = lettered(quiet());
     sv.scope.session = Some("main".into());
-    let f = layout(&sv, 34, 58, &Opts::default());
+    let f = clipped(&sv, 34, 58, &Opts::default());
     find(&f, " f  Tmux Agent S");
     find(&f, "▌  g  Kua Yu");
     // ⌥W armed (key table `jump`): every cap inverted (peach on crust); the
     // mark and the hint a tab on the panel's top pad, the panel no taller
     // for it.
-    let f = layout(&v, 34, 58, &with_bar(Bar { jump: true, ..demo_bar() }));
+    let f = clipped(&v, 34, 58, &with_bar(Bar { jump: true, ..demo_bar() }));
     let top = &f.rows[f.card.start];
     assert!(top.segs.contains(&block(" ⌥W jump ", "crust", "peach")), "{:?}", top.segs);
     assert_eq!(top.text(), format!(" ▄ ⌥W jump  type a letter {} ", "▄".repeat(7)));
-    assert_eq!(f.card, layout(&v, 34, 58, &with_bar(demo_bar())).card);
+    assert_eq!(f.card, clipped(&v, 34, 58, &with_bar(demo_bar())).card);
     for (title, k) in [("Tmux Agent S", 'f'), ("▌  g  Kua Yu", 'g'), ("Commodities Job", 'h'), ("Application link", 'a')] {
         assert_eq!(cap_of(&f.rows[find(&f, title)]), block(format!(" {k} "), "peach", "crust"), "{title}");
     }
     // Narrow: the hint gives way, the mark stays whole, the pad's ends too.
-    let f = layout(&v, 22, 58, &with_bar(Bar { jump: true, ..demo_bar() }));
+    let f = clipped(&v, 22, 58, &with_bar(Bar { jump: true, ..demo_bar() }));
     let top = f.rows[f.card.start].text();
     assert!(top.starts_with(" ▄ ⌥W jump  type") && top.ends_with("▄ ") && dwidth(&top) == 22, "{top:?}");
     // ⌥W ; armed (key table `jump2`): armed the same, the mark says the `;`.
-    let f = layout(&v, 34, 58, &with_bar(Bar { jump: true, jump2: true, ..demo_bar() }));
+    let f = clipped(&v, 34, 58, &with_bar(Bar { jump: true, jump2: true, ..demo_bar() }));
     let top = &f.rows[f.card.start];
     assert!(top.segs.contains(&block(" ⌥W ; jump ", "crust", "peach")), "{:?}", top.segs);
     assert_eq!(cap_of(&f.rows[find(&f, "Tmux Agent S")]), block(" f ", "peach", "crust"));
@@ -1623,13 +1637,13 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     // letter in a single's column), the title aligned with every other.
     let x = lettered(extreme());
     let ov = x.agents().find(|a| a.letter == Some(crate::menu::letters::Letter::Overflow('a'))).expect("an agent on ;a");
-    let f = layout(&x, 60, 400, &Opts::default());
+    let f = clipped(&x, 60, 400, &Opts::default());
     let k = f.rows.iter().position(|r| r.covers.iter().any(|(s, id)| *s == ov.session && *id == ov.window_id)).unwrap();
     assert_eq!(cap_of(&f.rows[k]).text, ";a ", "{:?}", f.rows[k].text());
     let single = f.rows.iter().position(|r| r.segs.len() > 4 && cap_of(r).text == " s ").unwrap();
     let title_col = |r: &Row| r.segs[..5].iter().map(|s| dwidth(&s.text)).sum::<usize>();
     assert_eq!(title_col(&f.rows[k]), title_col(&f.rows[single]), "{:?} vs {:?}", f.rows[k].text(), f.rows[single].text());
-    let f2 = layout(&x, 60, 400, &with_bar(Bar { jump: true, ..Bar::default() }));
+    let f2 = clipped(&x, 60, 400, &with_bar(Bar { jump: true, ..Bar::default() }));
     assert_eq!(cap_of(&f2.rows[k]), block(";a ", "peach", "crust"));
     // Past 52: a blank cap, the title still aligned.
     let none = x.agents().find(|a| a.letter.is_none()).expect("an agent past 52");
@@ -1638,7 +1652,7 @@ fn letter_key_caps_lead_every_agent_row_and_card() {
     assert!(f.rows[k].text().chars().skip(2).collect::<String>().starts_with("     An agent"), "{:?}", f.rows[k].text());
     // ⌥W armed: its cap joins the armed column (a dim dot on crust), so the
     // column reads as one.
-    let f = layout(&x, 60, 400, &with_bar(Bar { jump: true, ..Bar::default() }));
+    let f = clipped(&x, 60, 400, &with_bar(Bar { jump: true, ..Bar::default() }));
     assert_eq!(cap_of(&f.rows[k]), on(" · ", "overlay2", "crust"), "{:?}", f.rows[k].text());
 }
 
@@ -1937,7 +1951,7 @@ fn shells_fold_into_one_line() {
     let refs: Vec<&Agent> = many.iter().collect();
     for w in [16usize, 24, 34, 60, 200] {
         for on in [true, false] {
-            let cx = Cx { w, b: Badge { on, loud: false }, now: NOW as f64, spin: 0, home: None, cur: None, shells: true, resumes: false, stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No };
+            let cx = Cx { w, b: Badge { on, loud: false }, now: NOW as f64, spin: 0, home: None, cur: None, shells: true, resumes: false, stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No, wrap: false, would_wrap: None };
             let r = shells_line(&refs, cx, Ink::Pal("peach"));
             let text = r.text();
             assert_eq!(width(&r.segs), w, "{w}: {text:?}");
@@ -2831,7 +2845,7 @@ fn a_working_agent_shows_its_activity() {
     for a in v.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()) {
         a.blurb = Some(format!("Running {}", a.window_id));
     }
-    let f = layout(&v, 34, 58, &Opts::default());
+    let f = clipped(&v, 34, 58, &Opts::default());
     let t = texts(&f);
     let r = find(&f, "Tmux Agent S");
     assert!(t[r + 1].starts_with(" ▎     › Running @2") && t[r + 1].ends_with(" 2m █ "), "{:?}", t[r + 1]);
@@ -2844,7 +2858,7 @@ fn a_working_agent_shows_its_activity() {
     let (firsts, seconds) = agent_lines(&f);
     assert_eq!(firsts, seconds);
     // No blurb: what it runs, as before.
-    let f = layout(&lettered(quiet()), 34, 58, &Opts::default());
+    let f = clipped(&lettered(quiet()), 34, 58, &Opts::default());
     let r = find(&f, "Tmux Agent S");
     assert!(texts(&f)[r + 1].starts_with(" ▎     Edit agent-roster.py"), "{:#?}", texts(&f));
 }
@@ -3517,3 +3531,4 @@ mod progress;
 mod project;
 mod limit;
 mod stale;
+mod titles;

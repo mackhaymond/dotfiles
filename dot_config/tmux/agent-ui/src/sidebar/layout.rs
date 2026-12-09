@@ -1144,6 +1144,13 @@ struct Cx<'a> {
     /// The card drawn is a KEPT row ([`kept_block`]): its age slot says how
     /// long it has been kept, and an asking one its question.
     kept: KeptForm,
+    /// A two-line card whose title does not fit its first row wraps it onto
+    /// a row of its own ([`title_wrap`]). The full layout keeps it only on
+    /// spare rows: at the step the frame takes without it ([`layout`]).
+    wrap: bool,
+    /// Set when a card drawn would wrap its title were [`Cx::wrap`] on (the
+    /// unwrapped pass tells [`layout`] whether a wrapped one can differ).
+    would_wrap: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// What a card's KEPT form is ([`Cx::kept`]).
@@ -3125,6 +3132,34 @@ fn diff_click(mut row: Row, w: usize, right_w: usize, span: Option<(usize, usize
     row
 }
 
+/// A title too wide for the `room` cells of its card's first row, in two:
+/// (line one, the rest), broken at the LAST break between words (a space,
+/// `-`, `/` or `_`) that leaves line one in `room`, so line one is as full
+/// as it gets (`Sidebar titles wrap at` / `32 chars`). None when it fits,
+/// or when no such break does (one long word: clipped as before, never
+/// broken mid-word).
+fn title_wrap(full: &str, room: usize) -> Option<(String, String)> {
+    if dwidth(full) <= room {
+        return None;
+    }
+    compact::breaks(full, room)
+        .into_iter()
+        .rev()
+        .find(|(h, t, mid)| !mid && !h.is_empty() && !t.is_empty())
+        .map(|(h, t, _)| (h, t))
+}
+
+/// A title's continuation row under its card's first ([`title_wrap`]):
+/// `lead` (the rail and indent, or the harness mark under the letter), the
+/// rest of the title clipped to what the row leaves, in the first line's
+/// weight; `right` its right end (the pad, the own card's edge).
+fn title_rest(w: usize, bg: Ink, mut lead: Vec<Seg>, rest: &str, strong: bool, right: Vec<Seg>, go: Target) -> Row {
+    let room = inner(w).saturating_sub(width(&lead) + width(&right));
+    let t = clip(rest, room);
+    lead.push(if strong { bold(t, "text") } else { seg(t, "text") });
+    tile_row(w, bg, lead, right).click(w, go)
+}
+
 /// A title without a bare `~/` "project" (a summary made in $HOME).
 fn no_home(title: &str) -> &str {
     title.strip_prefix("~/").unwrap_or(title)
@@ -3559,8 +3594,19 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     };
     let (chip, cw) = (chips.get(ci).cloned(), chip_w(ci));
     let room = w.saturating_sub(fixed(&right, cw));
-    let title = clip(&full, room);
-    let title = if busy.is_some() || mine { bold(title, "text") } else { seg(title, "text") };
+    // A two-line card's title too wide for its row wraps at a break between
+    // words, the rest on a row of its own under it ([`title_wrap`]).
+    let wrapped = if msg.is_some() && (cx.wrap || cx.would_wrap.is_some()) { title_wrap(&full, room) } else { None };
+    if let Some(c) = cx.would_wrap.filter(|_| wrapped.is_some()) {
+        c.set(true);
+    }
+    let wrapped = wrapped.filter(|_| cx.wrap);
+    let strong = busy.is_some() || mine;
+    let title = match &wrapped {
+        Some((head, _)) => head.clone(),
+        None => clip(&full, room),
+    };
+    let title = if strong { bold(title, "text") } else { seg(title, "text") };
     let mut left = vec![rail.clone(), seg(" ", "text")];
     if cx.b.on {
         let cap = if blinks(a, word.as_ref()) && blink_on(cx.now) {
@@ -3693,8 +3739,13 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
         .find(|(x, t)| fits(x, *t))
         .map_or_else(|| right2(last, gone, None, true), |(x, _)| x);
     // The harness mark under the letter (a pinned card's ⌥W digit sits
-    // beside the letter on the first line, `inline`).
-    let mut l2 = mark_lead(a, rail.clone(), indent, cx.b.on);
+    // beside the letter on the first line, `inline`): on the title's own
+    // second row when it wraps, the project's line then plainly indented.
+    let rest = wrapped.as_ref().map(|(_, t)| {
+        let l = mark_lead(a, rail.clone(), indent, cx.b.on);
+        title_rest(cx.w, bg, l, t, strong, edge(vec![seg(" ", "text")]), go.clone())
+    });
+    let mut l2 = if rest.is_some() { vec![rail.clone(), seg(" ".repeat(indent), "text")] } else { mark_lead(a, rail.clone(), indent, cx.b.on) };
     let mut chip = None;
     if word_below {
         let mut r = room(&r2);
@@ -3731,7 +3782,9 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // A), or the one-row strip on a tighter rung (Design B). Folded (the
     // default, and every one-line card but a strip's), the card's first row
     // stands for them ([`Row::covering`]); the rows under it cover nothing.
-    let mut rows = vec![first, second];
+    let mut rows = vec![first];
+    rows.extend(rest);
+    rows.push(second);
     if expanded(a, cx) {
         match cx.kids {
             KidForm::Rows => rows.extend(a.family().into_iter().map(|k| kid_row(k, cx, bg, space, rail.clone(), edged, dimc))),
@@ -5050,7 +5103,18 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     let full = short_title(a);
     let want = dwidth(&full).min(10);
     let right = rights.iter().find(|r| lead + width(r) + 1 + want <= iw).unwrap_or(&rights[rights.len() - 1]).clone();
-    let title = clip(&full, iw.saturating_sub(lead + width(&right) + 1));
+    let room = iw.saturating_sub(lead + width(&right) + 1);
+    // Too wide for its row, a two-line card's title wraps at a break
+    // between words onto a row of its own ([`title_wrap`]).
+    let wrapped = if lines >= 2 && (cx.wrap || cx.would_wrap.is_some()) && cx.seconds() { title_wrap(&full, room) } else { None };
+    if let Some(c) = cx.would_wrap.filter(|_| wrapped.is_some()) {
+        c.set(true);
+    }
+    let wrapped = wrapped.filter(|_| cx.wrap);
+    let title = match &wrapped {
+        Some((head, _)) => head.clone(),
+        None => clip(&full, room),
+    };
     let mut first = vec![rail(), seg(" ", "text")];
     if cx.b.on {
         first.extend([cx.b.seg(a, space, bg, true), seg(" ", "text")]);
@@ -5059,8 +5123,12 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     let mut rows = vec![card(bg, first, right)];
     if lines >= 2 {
         let indent = if cx.b.on { lead - 1 } else { 3 };
-        // The harness mark under the solid letter cap ([`mark_lead`]).
-        let mut l2 = mark_lead(a, rail(), indent, cx.b.on);
+        // The harness mark under the solid letter cap ([`mark_lead`]): on
+        // the title's second row when it wraps.
+        if let Some((_, rest)) = &wrapped {
+            rows.push(title_rest(w, bg, mark_lead(a, rail(), indent, cx.b.on), rest, true, vec![seg(" ", "text")], go.clone()));
+        }
+        let mut l2 = if wrapped.is_some() { vec![rail(), seg(" ".repeat(indent), "text")] } else { mark_lead(a, rail(), indent, cx.b.on) };
         let head = l2.len();
         // A parent standing in for its child: the child's letter first
         // (`↳ k: perm Bash`), so ⌥W + k reaches the prompt.
@@ -5625,6 +5693,30 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
     if opts.mode != Mode::Full {
         return compact::layout(view, width, height, opts);
     }
+    // Titles too wide for their card's first row wrap onto a row of their
+    // own ([`title_wrap`]) while the rows are spare: the frame at the very
+    // step it takes without them. Else every title clips on its row as
+    // before (the wraps are the first thing a shrinking frame gives up, so
+    // nothing comes back as it shrinks), and the ladder goes on from there.
+    // (Unwrapped first: wraps only add rows, so a frame past the gaps
+    // without them is past them with them, and one pass is all a tight
+    // frame costs; nor is there a second when no title would wrap.)
+    let seen = std::cell::Cell::new(false);
+    let plain = full_layout(view, width, height, opts, false, Some(&seen));
+    if !seen.get() || plain.step > 1 || plain.agents_step > 0 {
+        return plain;
+    }
+    let wrapped = full_layout(view, width, height, opts, true, None);
+    if wrapped.step == plain.step && wrapped.agents_step == 0 {
+        wrapped
+    } else {
+        plain
+    }
+}
+
+/// [`layout`]'s full mode, titles wrapping (`wrap`, [`Cx::wrap`]) or not;
+/// `seen` set when a title would ([`Cx::would_wrap`]).
+fn full_layout(view: &ViewModel, width: u16, height: u16, opts: &Opts, wrap: bool, seen: Option<&std::cell::Cell<bool>>) -> Frame {
     let (w, h) = (usize::from(width), usize::from(height));
     let mut frame = Frame { width, height, ..Frame::default() };
     if w == 0 || h == 0 {
@@ -5645,6 +5737,8 @@ pub fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> Frame {
         kept: KeptForm::No,
         // (The agents section opens the families it has room for: [`agents_section`].)
         kids: KidForm::Fold,
+        wrap,
+        would_wrap: seen,
     };
     // Pinned agents move out of their spaces into PINNED (a view already
     // split is laid out as it is). The letters, the client's own card and

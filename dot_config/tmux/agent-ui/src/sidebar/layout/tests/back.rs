@@ -160,7 +160,7 @@ fn a_shell_wears_the_alarm() {
     assert!(r.segs.contains(&bold(PROMPT, "green")) && !r.text().contains(BACK_GLYPH), "{:?}", r.segs);
     // The shells' line (the folding steps).
     let cx = Cx { w: 34, b: Badge::of(&v, &Bar::default()), now: v.now, spin: 0, home: None, cur: None, shells: true, resumes: false,
-        stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No };
+        stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No, wrap: false, would_wrap: None };
     let main = v.spaces.iter().find(|s| s.name == "main").unwrap();
     let line = shells_line(&shells_of(main, true), cx, space_colour(main));
     assert!(line.segs.iter().any(|s| s.text.contains("agent-ui") && s.fg == Ink::Pal(BACK_HUE)), "{:?}", line.segs);
@@ -394,7 +394,7 @@ fn the_whole_row_is_peach() {
     assert!(!tinted(&g.rows[y]), "{:?}", g.rows[y]);
     // The shells' line: the marked pill's bare cells peach, never its cap.
     let cx = Cx { w: 34, b: Badge::of(&v, &Bar::default()), now: v.now, spin: 0, home: None, cur: None, shells: true, resumes: false,
-        stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No };
+        stale_after: crate::view::STALE_AFTER_DEFAULT, fold_after: crate::view::FOLD_AFTER_DEFAULT, open: &[], kids: KidForm::Fold, kept: KeptForm::No, wrap: false, would_wrap: None };
     let main = v.spaces.iter().find(|s| s.name == "main").unwrap();
     let line = shells_line(&shells_of(main, true), cx, space_colour(main));
     assert!(line.segs.iter().any(|s| s.text.contains("agent-ui") && s.bg == Some(back_bg())), "{:?}", line.segs);

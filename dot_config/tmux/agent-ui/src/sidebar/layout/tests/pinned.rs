@@ -2,6 +2,8 @@
 //! of their own above AGENTS, in pin order, in every scope.
 
 use super::*;
+// (Titles clipped on their row: these test the card's other parts.)
+use super::clipped as layout;
 
 /// [`quiet`] with Lost suit jacket (@6, idle) pinned first and Kua Yu (@3,
 /// asking) second; the client on Tmux Agent Sidebar (@2).

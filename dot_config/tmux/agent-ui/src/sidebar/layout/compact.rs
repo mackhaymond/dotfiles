@@ -171,6 +171,8 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
         open: &opts.kids_open,
         kids: KidForm::Fold,
         kept: KeptForm::No,
+        wrap: false,
+        would_wrap: None,
     };
     // The same view prep as the full layout: kids fold under their parents,
     // then pins move out of their spaces; neither while prefix v selects.
@@ -523,7 +525,7 @@ impl Card {
 /// Where `name` can break with `r` cells for its first line: (the head, the
 /// rest, mid-word), after a space (dropped), `-`, `/` or `_` that fits, and
 /// at `r` cells mid-word (the last). None of them when it fits whole.
-fn breaks(name: &str, r: usize) -> Vec<(String, String, bool)> {
+pub(super) fn breaks(name: &str, r: usize) -> Vec<(String, String, bool)> {
     let cl = clusters(name);
     let join = |a: usize, b: usize| cl[a..b].iter().map(|(c, _)| c.as_str()).collect::<String>();
     let at = |h: usize, t: usize, mid: bool| (join(0, h).trim_end().to_string(), join(t, cl.len()).trim_start().to_string(), mid);
