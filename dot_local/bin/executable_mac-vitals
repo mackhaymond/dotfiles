@@ -1734,18 +1734,26 @@ WATCH_LABEL = "com.mackhaymond.mac-vitals-watchdog"
 WATCH_STATE = os.path.join(DB_DIR, "watchdog.json")
 WATCH_RENOTIFY = 24 * 3600   # repeat the alert once a day while the problem lasts
 WATCH_PARTIAL_N = 12         # this many consecutive partial samples (an hour) is a problem
+WATCH_RECHECK_S = 45         # after kicking a stale sampler, look again this much later
 
 
 def last_wake():
-    """When the Mac last woke (dark wakes count) or booted, unix seconds; None if unknown.
-    MAC_VITALS_WAKE_TS overrides it (tests)."""
-    env = os.environ.get("MAC_VITALS_WAKE_TS")
-    if env:
-        return int(env)
-    try:
-        return max(sysctl_time("kern.waketime"), sysctl_time("kern.boottime"))
-    except Exception:
-        return None
+    """When the Mac last woke (dark wakes count) or booted, unix seconds; None if neither can be read."""
+    ts = []
+    for name in ("kern.waketime", "kern.boottime"):
+        try:
+            ts.append(sysctl_time(name))
+        except Exception:
+            pass
+    return max(ts) if ts else None
+
+
+def slept_during(wake_before, wake_after, elapsed):
+    """Did the Mac sleep while the watchdog waited WATCH_RECHECK_S for the kicked sampler? A wait that took
+    far longer than asked (the clock ran on while asleep) or a new wake time says so."""
+    if elapsed > WATCH_RECHECK_S + 60:
+        return True
+    return wake_before is not None and wake_after is not None and wake_after != wake_before
 
 
 def watchdog_problem():
@@ -1772,17 +1780,6 @@ def watchdog_problem():
         return "cannot read the database (%s)" % e.message, False
     except Exception as e:
         return "cannot read the database (%s: %s)" % (type(e).__name__, e), False
-
-
-def just_woke():
-    """Seconds since the Mac woke when that is under the stale limit, else None. Snapshots are taken only
-    while awake, so a stale record this soon after a wake (often a minute-long dark wake in the night)
-    says nothing yet about the sampler."""
-    w = last_wake()
-    if w is None:
-        return None
-    since = int(time.time()) - w
-    return since if 0 <= since < STALE_AFTER else None
 
 
 def human_age(sec):
@@ -1822,9 +1819,10 @@ def watchdog_notify(title, text):
 def watchdog_main(argv):
     """Run hourly by its own LaunchAgent: alert when the sampler has stopped recording.
 
-    A stale record right after a sleep is normal (both jobs wake together, often
-    in a short dark wake), so a stale record is judged only once the Mac has been
-    awake 25 minutes; then it first kicks the sampler and looks again before alerting.
+    A stale record right after a long sleep is normal (both jobs wake together),
+    so a stale reading first kicks the sampler and looks again before alerting;
+    if the Mac went back to sleep during that wait (a short dark wake), it does
+    not judge this run at all.
     One alert when a problem starts, one a day while it lasts, one when it ends."""
     dry = "--dry-run" in argv
     if any(a in ("-h", "--help", "help") for a in argv):
@@ -1836,19 +1834,21 @@ def watchdog_main(argv):
         return 0
     live = not os.environ.get("MAC_VITALS_DB")
     problem, stale = watchdog_problem()
-    woke = just_woke() if stale else None
-    if problem and woke is None and live and not dry:
+    slept = False
+    if problem and live and not dry:
+        wake0, t0 = last_wake(), time.time()
         try:
             subprocess.run(["/bin/launchctl", "kickstart", "gui/%d/%s" % (os.getuid(), LABEL)],
                            capture_output=True, timeout=10)
         except Exception:
             pass
-        time.sleep(45)  # the Mac can sleep in here; just_woke() below then sees the new wake
+        time.sleep(WATCH_RECHECK_S)
         problem, stale = watchdog_problem()
-        woke = just_woke() if stale else None
-    if woke is not None:
+        slept = slept_during(wake0, last_wake(), time.time() - t0)
+    if problem and stale and slept:
+        # Run in a short dark wake that ended before the kicked sampler could write (2026-12-05 08:39).
         # Neither an alert nor an all-clear: the state (an outage already reported) stays as it is.
-        print("watchdog: %s, but the Mac woke %s ago; not judging yet" % (problem, human_age(woke)))
+        print("watchdog: %s, but the Mac slept while waiting for the sampler; not judging" % problem)
         return 0
     if problem and live and not launchd_state()["loaded"]:
         problem += "; its LaunchAgent is not loaded"
