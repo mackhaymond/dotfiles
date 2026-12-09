@@ -609,6 +609,7 @@ TICK_COLS = ("cpu_user", "cpu_sys", "cpu_idle", "cpu_nice")
 AGGS = ("avg", "min", "max", "sum", "last", "p50", "p90", "p95", "p99", "count")
 EVENT_TYPES = ("boot", "gap", "report", "partial_sample", "note")
 STALE_AFTER = 3 * INTERVAL + 600
+WAKE_GRACE = 2 * INTERVAL  # after a wake, a stale record is "just woke" this long, not "stopped"
 BUSY_WAIT = 20     # sampler: SQLite busy timeout per write attempt
 WRITE_WAIT = 120   # sampler: keep retrying a locked database this long in total
 SQL_WAIT = 20      # api sql: stop a query after this long (below the sampler's busy timeout)
@@ -1685,9 +1686,14 @@ def build_status(db):
         size = os.path.getsize(DB)
     except OSError:
         size = None
-    return {"healthy": bool(last is not None and age <= STALE_AFTER), "samples": n or 0, "first_ts": first,
+    healthy = bool(last is not None and age <= STALE_AFTER)
+    woke = last_wake()
+    # Stale only because the Mac was asleep and its first sample since waking is not due yet.
+    just_woke = bool(last is not None and not healthy and woke is not None and woke > last
+                     and 0 <= time.time() - woke < WAKE_GRACE)
+    return {"healthy": healthy, "samples": n or 0, "first_ts": first,
             "last_ts": last, "age_s": age, "stale_after_s": STALE_AFTER, "interval_s": INTERVAL,
-            "db_bytes": size, "last_error": err}
+            "db_bytes": size, "last_error": err, "woke_ts": woke, "just_woke": just_woke}
 
 
 def launchd_state(label=None):
@@ -1720,8 +1726,14 @@ def status_main():
     if s["last_ts"] is None:
         print("no samples yet")
         return 1
-    print("%d samples · last %.0f min ago%s" % (
-        s["samples"], s["age_s"] / 60.0, "" if s["healthy"] else "  ⚠️ sampler looks dead"))
+    if s["healthy"]:
+        note = ""
+    elif s["just_woke"]:
+        note = "  (the Mac woke %s ago; its first sample since then is not due yet)" % human_age(
+            time.time() - s["woke_ts"])
+    else:
+        note = "  ⚠️ sampler looks dead"
+    print("%d samples · last %.0f min ago%s" % (s["samples"], s["age_s"] / 60.0, note))
     if s["last_error"]:
         print("last partial sample %s: %s" % (
             time.strftime("%F %T", time.localtime(s["last_error"]["ts"])), s["last_error"]["errors"]))
@@ -1738,7 +1750,10 @@ WATCH_RECHECK_S = 45         # after kicking a stale sampler, look again this mu
 
 
 def last_wake():
-    """When the Mac last woke (dark wakes count) or booted, unix seconds; None if neither can be read."""
+    """When the Mac last woke (dark wakes count) or booted, unix seconds; None if neither can be read.
+    MAC_VITALS_WAKE_TS overrides it (tests)."""
+    if os.environ.get("MAC_VITALS_WAKE_TS", "").isdigit():
+        return int(os.environ["MAC_VITALS_WAKE_TS"])
     ts = []
     for name in ("kern.waketime", "kern.boottime"):
         try:
@@ -1788,7 +1803,7 @@ def human_age(sec):
         return "%d days" % (sec // 86400)
     if sec >= 2 * 3600:
         return "%d hours" % (sec // 3600)
-    return "%d minutes" % (sec // 60)
+    return "1 minute" if 60 <= sec < 120 else "%d minutes" % (sec // 60)
 
 
 def watchdog_notify(title, text):
@@ -2450,7 +2465,7 @@ RESOURCES = [
     _res("schema", r_schema, False, [],
          "This document: every table column and metric with unit and meaning, every resource with its options, and the conventions. Needs no database."),
     _res("status", r_status, False, [],
-         "Sampler health: {healthy, samples, first_ts, last_ts, age_s, stale_after_s, interval_s, db_bytes, last_error:{ts,errors}|null, launchd:{label,loaded,last_exit}, watchdog:{label,loaded,last_exit}}. healthy = a sample exists and age_s <= stale_after_s. watchdog is the hourly LaunchAgent that notifies Mack when recording stops (`mac-vitals watchdog`); its alert state is watchdog.json beside the DB."),
+         "Sampler health: {healthy, samples, first_ts, last_ts, age_s, stale_after_s, interval_s, db_bytes, last_error:{ts,errors}|null, woke_ts, just_woke, launchd:{label,loaded,last_exit}, watchdog:{label,loaded,last_exit}}. healthy = a sample exists and age_s <= stale_after_s. woke_ts = when the Mac last woke or booted (null if unknown); just_woke = not healthy, but only because the Mac woke under 10 minutes ago, after the last sample, and its first sample since is not due yet. watchdog is the hourly LaunchAgent that notifies Mack when recording stops (`mac-vitals watchdog`); its alert state is watchdog.json beside the DB."),
     _res("latest", r_latest, False, [],
          "The newest sample: {sample:{every sample column, JSON decoded}, derived:{every derived metric for the latest interval; rates/totals null if the last two samples are not a valid interval}}. sample is null on an empty database."),
     _res("metrics", r_metrics, False, [], "The metric catalogue {metrics:[...]}, same as schema.metrics. Needs no database."),

@@ -680,6 +680,25 @@ class StatusTest(Base):
                 db = make_db(scratch(), [S(int(time.time()) - age, 1)])
                 self.assertIs(self.api("status", db=db)["healthy"], healthy)
 
+    def test_status_just_after_a_wake(self):
+        now = int(time.time())
+        db = make_db(scratch(), [S(now - 3 * 3600, 1)])
+        e = dict(os.environ, TZ=TZNAME, HOME=FAKE_HOME, MAC_VITALS_DB=db)
+        for woke_ago, just in ((60, True), (3600, False)):
+            with self.subTest(woke_ago=woke_ago):
+                e["MAC_VITALS_WAKE_TS"] = str(now - woke_ago)
+                p = subprocess.run([PY, BIN, "api", "status"], capture_output=True, text=True, env=e, timeout=60)
+                doc = json.loads(p.stdout)
+                self.assertIs(doc["healthy"], False)
+                self.assertIs(doc["just_woke"], just)
+                self.assertEqual(doc["woke_ts"], now - woke_ago)
+                text = subprocess.run([PY, BIN, "status"], capture_output=True, text=True, env=e, timeout=60).stdout
+                self.assertEqual("first sample since then is not due yet" in text, just, text)
+                self.assertEqual("looks dead" in text, not just, text)
+        e["MAC_VITALS_WAKE_TS"] = str(now - 4 * 3600)            # woke before the last sample: just stale
+        self.assertIs(json.loads(subprocess.run([PY, BIN, "api", "status"], capture_output=True, text=True,
+                                                env=e, timeout=60).stdout)["just_woke"], False)
+
     def test_status_empty_db(self):
         doc = self.api("status", db=make_db(scratch()))
         self.assertIs(doc["healthy"], False)

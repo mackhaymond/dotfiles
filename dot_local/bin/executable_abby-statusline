@@ -60,4 +60,6 @@ fi
 [ -n "$spent" ] && printf '\033[2m · $%.2f this session\033[0m' "$spent"
 printf ' '
 
-[ -n "$1" ] && printf '%s' "$input" | bash -c "$1"
+if [ -n "${1:-}" ]; then
+    printf '%s' "$input" | bash -c "$1"
+fi

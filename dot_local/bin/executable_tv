@@ -2507,7 +2507,7 @@ class Context:
 
 
 def fail(message):
-    raise TVError(message)
+    raise TVError(message, code="usage" if message.startswith("usage:") else None)
 
 
 # ---------------------------------------------------------------- apps
@@ -2568,7 +2568,7 @@ def fire_app_id(ctx, query):
     if "." in query and " " not in query:
         return query, next((n for p, n in apps if p == query), FIRE_APP_NAMES.get(query))
     if not apps:
-        fail(f"can't read the Fire TV's app list — use the package name (tv app com.example.app)")
+        fail("can't read the Fire TV's app list — use the package name (tv app com.example.app)")
     low = query.lower()
     hits = [(p, n) for p, n in apps if low in n.lower()]
     exact = [(p, n) for p, n in hits if n.lower() == low]
@@ -3374,6 +3374,25 @@ def feed_arg(args):
     return asked[0] if asked else "plus"
 
 
+B_FLAGS = {"--airplay", "--app-only", "--fallback", "--restart", "--force", "--full", "--fullscreen",
+           "--via=airplay", "--via=app"}
+
+
+def check_b_args(args):
+    """`tv b` takes only its own flags: a typo (--airpaly) must not quietly start the app instead."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--via", "--feed"):
+            i += 1  # the value: --via's is checked here, --feed's by feed_arg
+            if arg == "--via" and (i >= len(args) or args[i] not in ("airplay", "app")):
+                raise TVError("usage: tv b [--airplay | --via airplay|app | --app-only] [--feed full|plus]",
+                              code="usage")
+        elif arg not in B_FLAGS and not arg.startswith("--feed="):
+            raise TVError(f"tv b: unknown argument {arg!r} (tv help)", code="usage")
+        i += 1
+
+
 def fire_spec(ctx):
     """--tv names a Fire TV: a firetv: id, or it matches only cached Fire TVs on this
     network (looked up even while Fire TV support is off, which hides them elsewhere)."""
@@ -3447,6 +3466,7 @@ def run(ctx, cmd, args):
         # the session and result as switched from AirPlay. --feed full (--full,
         # --fullscreen) casts the full-screen channel instead of BTV+: AirPlay only, so it
         # implies --airplay and can't go with --via app; --feed plus is the default.
+        check_b_args(args)
         asked = args[args.index("--via") + 1:][:1] if "--via" in args else []
         if "--airplay" in args or "--via=airplay" in args or asked == ["airplay"]:
             via = "airplay"
@@ -3695,7 +3715,7 @@ def run(ctx, cmd, args):
     elif cmd in ("-h", "--help", "help"):
         return out({"ok": True, "help": __doc__.strip()}, __doc__.strip())
     else:
-        fail(f"unknown command '{cmd}' (tv help)")
+        raise TVError(f"unknown command '{cmd}' (tv help)", code="usage")
     return None
 
 
@@ -3713,7 +3733,7 @@ def parse(argv):
             HUD = True
         elif not literal and arg == "--tv":
             if i + 1 >= len(argv):
-                raise TVError("usage: --tv <serial|name|ip>")
+                raise TVError("usage: --tv <serial|name|ip>", code="usage")
             spec = argv[i + 1]
             i += 1
         elif not literal and arg.startswith("--tv="):
@@ -3740,7 +3760,7 @@ def main():
                              ensure_ascii=False))
         else:
             print(f"tv: {error}", file=sys.stderr)
-        return 1
+        return 2 if error.code == "usage" else 1
     except KeyboardInterrupt:
         return 130
     except Exception as error:  # Anything unforeseen still answers in the promised shape.

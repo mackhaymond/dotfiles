@@ -1143,7 +1143,11 @@ class VitalsApp(App[None]):
             return [Text("● no samples yet", style="bold " + RED)]
         age = max(0, time.time() - last)
         stale = self.is_stale()
-        head = Text("● SAMPLER STALE" if stale else "● sampling", style="bold " + (RED if stale else GREEN))
+        if stale and st.get("just_woke"):  # asleep until a moment ago; the first sample since is not due yet
+            head = Text("● just woke", style="bold " + YELLOW)
+            stale = False
+        else:
+            head = Text("● SAMPLER STALE" if stale else "● sampling", style="bold " + (RED if stale else GREEN))
         short = head.copy()
         short.append(" · %s ago" % dur(age), style=RED if stale else "")
         mid = head.copy()
@@ -1182,7 +1186,7 @@ class VitalsApp(App[None]):
         if msg is not None:
             fatal.update(msg)
         warn = None
-        if msg is None and isinstance(st, dict) and self.is_stale():
+        if msg is None and isinstance(st, dict) and self.is_stale() and not st.get("just_woke"):
             last = st.get("last_ts") or 0
             warn = ("[b]The sampler has stopped:[/b] the last sample is from %s (%s ago). LaunchAgent loaded: %s, "
                     "last exit: %s. Everything below ends there; see [b]mac-vitals status[/b]."

@@ -13,6 +13,10 @@ When the turn's last assistant message has no tool call and either no text or
 text ending in ":", this blocks the stop once with a reason that tells the
 model to make the call. stop_hook_active (set while continuing from a Stop
 hook) means at most one nudge per natural stop, so it can never loop.
+
+Debugging: ABBY_NUDGE_DEBUG=/path/file.jsonl (in abby's environment) appends
+every Stop payload it receives to that file, to see what CC passed when a
+nudge did or didn't fire. Unset, it writes nothing.
 """
 import json
 import os
