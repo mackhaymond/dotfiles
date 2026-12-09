@@ -2513,6 +2513,20 @@ class RateLimits(Harness):
 
 
 class Units(unittest.TestCase):
+    def test_display_never_raises(self):
+        # It runs after a press did its work: a tmux/notify.sh timeout must not
+        # turn the press into a "pause key error" or skip the limit half.
+        calls = []
+
+        def slow(cmd, **kw):
+            calls.append(cmd[0])
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))
+        for notify_ok in (True, False):
+            with unittest.mock.patch.object(AP.subprocess, "run", side_effect=slow), \
+                 unittest.mock.patch.object(AP.os, "access", return_value=notify_ok):
+                self.assertIsNone(AP.display("/dev/ttys001", "⏸ paused 1 #a"))
+        self.assertEqual(calls, ["tmux", "tmux"])   # list-clients; display-message
+
     def test_classify(self):
         ok = lambda t, err=False: {"result": {"content": [{"type": "text", "text": t}], "isError": err}}
         self.assertEqual(AP.classify(ok("sent to @a (m:1.0, pane %1)"))[0], "sent")

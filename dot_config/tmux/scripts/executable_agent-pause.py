@@ -362,8 +362,16 @@ def display(client, msg, kind="info"):
     formats, so every '#' in the text is doubled. A vanished client falls
     back to none (notify: every sidebar, else tmux's current client); no
     notify.sh, the plain display-message; nothing at all is fine (the log
-    has it)."""
-    msg = msg.replace("#", "##")
+    has it). Never raises: it runs after a press has done its work, and a
+    tmux or notify.sh timeout here must not turn that press into an error or
+    skip what follows it (a resume's limit half)."""
+    try:
+        _display(client, msg.replace("#", "##"), kind)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _display(client, msg, kind):
     if os.access(NOTIFY, os.X_OK):
         if client:
             names = subprocess.run(["tmux", "list-clients", "-F", "#{client_name}"],
