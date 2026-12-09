@@ -22,8 +22,9 @@
 #                   never by listing one.
 #   @agent_summary  "<project>/<ultra-short title>" shown as the tab name;
 #                   project = basename of the agent's cwd, title = the
-#                   conversation title condensed to its 2-4 identifying
-#                   words by a cached background copilot/haiku call
+#                   conversation title condensed to its 2-6 identifying
+#                   words (at most 32 characters: TITLE BUDGET) by a
+#                   cached background copilot/haiku call
 #                   (interim: the raw title until the condensation lands).
 #                   A DESK tab (cwd ~/desk or below) has no project: its
 #                   label is the bare title, and "new" until it has one
@@ -1558,9 +1559,14 @@ set_summary() {
 
 # --- summary composition: @agent_summary = "<project>/<ultra-short title>" -
 
-# Cache rows are TAB-separated: <key> <short> <epoch>. A row with an empty
-# <short> is a NEGATIVE entry (a failed/garbage condense) used to back off
-# retries for NEG_TTL seconds instead of re-calling the model every turn.
+# Cache rows are TAB-separated: <key> <short> <epoch> <budget>. A row with an
+# empty <short> is a NEGATIVE entry (a failed/garbage condense) used to back
+# off retries for NEG_TTL seconds instead of re-calling the model every turn.
+# <budget> is "b<TITLE_BUDGET>" when the row was written: a label is reused
+# only under the budget it was made for, so a budget change re-condenses each
+# title once, the next time its tab shows it (the old label stays on screen
+# until then; nothing is deleted). Rows from before the column (made for the
+# old 24-character budget) have no <budget> and are never reused.
 CACHE="$HOME/.cache/agent-tab/titles.tsv"
 NEG_TTL=600
 
@@ -1590,11 +1596,12 @@ title_key() {
     printf '%s' "$1" | /usr/bin/shasum -a 256 | cut -c1-16
 }
 
-# Last non-empty short for a title_key (skips negative rows; last writer wins).
+# Last non-empty short for a title_key made for this TITLE BUDGET (skips
+# negative rows and other budgets' rows; last writer wins).
 cached_short_key() {
     [ -f "$CACHE" ] || return 0
-    awk -F'\t' -v k="$1" \
-        '$1==k && $2!=""{v=$2} END{if(v!="")print v}' "$CACHE" 2>/dev/null || true
+    awk -F'\t' -v k="$1" -v g="b$TITLE_BUDGET" \
+        '$1==k && $2!="" && $4==g{v=$2} END{if(v!="")print v}' "$CACHE" 2>/dev/null || true
 }
 
 # True if the most recent row for this key is a negative within NEG_TTL —
@@ -1608,58 +1615,33 @@ negative_fresh() {
 
 cache_put() {
     mkdir -p "$(dirname "$CACHE")" 2>/dev/null || true
-    printf '%s\t%s\t%s\n' "$1" "$2" "$(now_epoch)" >> "$CACHE" 2>/dev/null || true
+    printf '%s\t%s\t%s\tb%s\n' "$1" "$2" "$(now_epoch)" "$TITLE_BUDGET" >> "$CACHE" 2>/dev/null || true
 }
 
-# Trim to <=N chars on whole-word boundaries (never mid-word unless the first
-# word alone is longer than N).
+# Trim to <=N chars (default: the TITLE BUDGET) on whole-word boundaries
+# (never mid-word unless the first word alone is longer than N).
 fit_words() {
-    local s="$1" n="${2:-24}"
+    local s="$1" n="${2:-$TITLE_BUDGET}"
     while [ "${#s}" -gt "$n" ] && [ "${s% *}" != "$s" ]; do s="${s% *}"; done
     printf '%s' "$s" | cut -c1-"$n"
 }
 
-# TITLE BUDGET: the cells a label gets in the agent-ui sidebar, which shows
-# @agent_summary minus its `project/` (layout.rs short_title) and clips it to
-# what its card row leaves (layout.rs agent_rows). Derived from that code, for
-# the worst common card — two lines, working, a ⚙/◎ flag, the client's own:
-#   pane  = |@sidebar_width| - 1     the value includes WezTerm's divider and
-#                                    is negative for a left sidebar
-#                                    (status.rs width_value)
-#   inner = pane - 2                 a 1-cell margin each side (inner/margin)
-#   fixed = 6 + 2 + 10 + 1 + 1       lead: rail, pad, the 3-cell key-cap
-#                                    (BADGE_W), pad (Badge::lead); the flag
-#                                    " ⚙"/" ◎"; "◐ working" + its pad
-#                                    (right_of: "working" is the longest state
-#                                    word); the 1 in `fixed`; `marked` (the
-#                                    client's own card's edge)
-#   room  = @sidebar_width - 23      22 at today's 45 columns
-# Clamped to 12..24 (24: the tab bar's own cap; 12: below that a label is
-# useless, the sidebar clips). Unset or non-numeric width → 24.
-# AGENT_TAB_TITLE_BUDGET overrides (tests). Read ONLY in the detached
-# condense worker: never a tmux call on the hook's hot path. A width change
-# later does not re-condense cached labels — the sidebar clips with an
-# ellipsis. If agent_rows' chrome changes, change TITLE_CHROME with it.
-TITLE_CHROME=23
-TITLE_BUDGET_MIN=12
-TITLE_BUDGET_MAX=24
-title_budget() {
-    local w="${AGENT_TAB_TITLE_BUDGET:-}"
-    if [[ $w =~ ^[0-9]+$ ]] && [ "$w" -ge 1 ]; then
-        printf '%s' "$((10#$w))"
-        return 0
-    fi
-    w=$(tmux show-options -gqv @sidebar_width 2>/dev/null || true)
-    w="${w#-}"
-    if ! [[ $w =~ ^[0-9]{1,4}$ ]]; then
-        printf '%s' "$TITLE_BUDGET_MAX"
-        return 0
-    fi
-    w=$((10#$w - TITLE_CHROME))
-    [ "$w" -ge "$TITLE_BUDGET_MIN" ] || w=$TITLE_BUDGET_MIN
-    [ "$w" -le "$TITLE_BUDGET_MAX" ] || w=$TITLE_BUDGET_MAX
-    printf '%s' "$w"
-}
+# TITLE BUDGET: the most characters a label (the part after `project/`) may
+# have, and the most words (TITLE_WORDS). A flat 32, about six words: the
+# project moved to the sidebar card's second line, so the title has the first
+# line to itself, and a card wraps a title longer than its row instead of
+# clipping it. (Until 2026-12-08 it was derived from @sidebar_width and capped
+# at 24, ~22 at the sidebar's 45 columns.) AGENT_TAB_TITLE_BUDGET overrides
+# it (tests); a value that is not a positive integer is ignored. Pure shell:
+# no tmux call, so the hook's hot path (the stand-ins in compose_summary) can
+# read it too.
+TITLE_BUDGET_DEFAULT=32
+TITLE_WORDS=6
+TITLE_BUDGET=$TITLE_BUDGET_DEFAULT
+if [[ ${AGENT_TAB_TITLE_BUDGET:-} =~ ^[0-9]{1,4}$ ]] && [ "$((10#$AGENT_TAB_TITLE_BUDGET))" -ge 1 ]; then
+    TITLE_BUDGET=$((10#$AGENT_TAB_TITLE_BUDGET))
+fi
+title_budget() { printf '%s' "$TITLE_BUDGET"; }
 
 # A /rename title as words: Claude's generated names are kebab slugs, so a
 # space-free one with -/_ reads as words; anything with a space is shown as
@@ -1677,19 +1659,19 @@ custom_words() {
     printf '%s' "${s:-$1}"
 }
 
-# Gate model output before caching: accept only title-like text (1-4 words,
-# <= $2 chars — the title budget, default 24 — has a letter, no colon /
-# sentence-final punctuation, not an apology / refusal / auth-error /
-# first-person reply). This is what stops copilot error strings ("Credit
-# balance is too…") from poisoning the cache.
+# Gate model output before caching: accept only title-like text (1 to
+# TITLE_WORDS words, <= $2 chars — default the title budget — has a letter,
+# no colon / sentence-final punctuation, not an apology / refusal /
+# auth-error / first-person reply). This is what stops copilot error strings
+# ("Credit balance is too…") from poisoning the cache.
 valid_short() {
-    local s="$1" max="${2:-24}" lc wc
+    local s="$1" max="${2:-$TITLE_BUDGET}" lc wc
     [ -n "$s" ] || return 1
     [ "${#s}" -le "$max" ] || return 1
     case "$s" in *:*|*.|*!|*\?) return 1 ;; esac
     case "$s" in *[A-Za-z]*) ;; *) return 1 ;; esac
     wc=$(printf '%s' "$s" | wc -w | tr -d ' ')
-    [ "$wc" -ge 1 ] && [ "$wc" -le 4 ] || return 1
+    [ "$wc" -ge 1 ] && [ "$wc" -le "$TITLE_WORDS" ] || return 1
     # Refusal/error preambles START with these — anchor to the front so a
     # legit title that merely CONTAINS a word like "login" or "error"
     # ("Add login flow", "Error boundary component") isn't rejected. Errors
@@ -1833,7 +1815,7 @@ compose_summary() {
     # written when it fits the title budget, else shortened by the condenser
     # to fit — keyed apart from every other source ("custom\n<title>"), so a
     # rename never shares a cache row with the same text as a prompt. Until
-    # the worker answers (or if it fails), the words trimmed to 24 stand in.
+    # the worker answers (or if it fails), the words trimmed to the budget stand in.
     # Marked condensed (1) either way, so no raw stand-in repaints over it.
     if [ "$src" = custom ]; then
         short=$(cached_short_key "$key")
@@ -1841,7 +1823,7 @@ compose_summary() {
             set_summary "$win" "${proj:+$proj/}$short" 1 "$key"
             return 0
         fi
-        set_summary "$win" "${proj:+$proj/}$(fit_words "$(custom_words "$raw")" 24)" 1
+        set_summary "$win" "${proj:+$proj/}$(fit_words "$(custom_words "$raw")")" 1
         spawn_condense "$win" "$proj" "$raw" "" custom "$key"
         return 0
     fi
@@ -1850,7 +1832,7 @@ compose_summary() {
     # worker checks, no model call), else condensed, keyed apart
     # ("task\n<what>"). Over a label already condensed nothing stands in: the
     # old label stays until the new one is ready, so the tab changes once.
-    # Over a placeholder or raw text, the words trimmed to 24 do (raw: the
+    # Over a placeholder or raw text, the words trimmed to the budget do (raw: the
     # worker's label replaces them).
     if [ "$src" = task ]; then
         short=$(cached_short_key "$key")
@@ -1859,7 +1841,7 @@ compose_summary() {
             return 0
         fi
         if [ "$(tmux show-options -wqv -t "$win" @agent_summary_cond 2>/dev/null || true)" != 1 ]; then
-            set_summary "$win" "${proj:+$proj/}$(fit_words "$raw" 24)"
+            set_summary "$win" "${proj:+$proj/}$(fit_words "$raw")"
         fi
         spawn_condense "$win" "$proj" "$raw" "" task "$key"
         return 0
@@ -1879,7 +1861,7 @@ compose_summary() {
     # the label", which is what is on screen.
     if [ "$src" != retitle ] &&
        [ "$(tmux show-options -wqv -t "$win" @agent_summary_cond 2>/dev/null || true)" != 1 ]; then
-        set_summary "$win" "${proj:+$proj/}$(fit_words "$raw" 24)"
+        set_summary "$win" "${proj:+$proj/}$(fit_words "$raw")"
     fi
     # $src is condensed either way. The agent writes its own title only at the
     # END of the first turn, so gating on `final` meant a whole turn of raw
@@ -2325,7 +2307,7 @@ extract_summary() {
     # An agent-written title is already short and is displayed as-is if the
     # condense fails; a prompt is a whole sentence whose first 60 chars can cut
     # off the identifying words the condenser exists to find, so give it room.
-    # Display is unaffected — compose_summary trims to 24 chars either way.
+    # Display is unaffected — compose_summary trims to the TITLE BUDGET either way.
     # A task is the agent's sentence about its job: condenser input too.
     if [ "$src" = "interim" ] || [ "$src" = "retitle" ] || [ "$src" = "task" ]; then
         title=$(printf '%s' "$title" | sanitize_summary 200 || true)
@@ -2555,7 +2537,7 @@ if [ "$mode" = "clear-current" ]; then
 fi
 
 # Detached condenser (spawned by compose_summary): distill the raw title to
-# its 2-4 identifying words with a one-shot copilot/haiku call, cache it,
+# its 2-6 identifying words with a one-shot copilot/haiku call, cache it,
 # update the tab. argv: condense <window_id> <project> <raw-title> [<prev>].
 # With <prev> (a topic-drift retitle: <raw-title> is the drifted prompts,
 # <prev> the label on screen when it fired) the model JUDGES instead: the
@@ -2565,8 +2547,8 @@ fi
 # Cached under the composed input, so it is one call per trigger.
 # <kind> custom (argv 6): a /rename title, shown verbatim when it fits the
 # title budget (no model call), else shortened to fit it. Every new label is
-# held to the budget (title_budget: the sidebar card's room), in the prompt
-# and in valid_short. Never invoked by hooks directly, so a slow/failed model
+# held to the budget (TITLE_BUDGET, 32) and to TITLE_WORDS, in the
+# prompt and in valid_short. Never invoked by hooks directly, so a slow/failed model
 # call only delays the title swap.
 if [ "$mode" = "title-budget" ]; then
     title_budget; echo
@@ -2635,17 +2617,17 @@ PYLOCK
         TO=$(command -v timeout || command -v gtimeout || true)
         if [ "$kind" = custom ]; then
             PROMPT="The user named this coding session: $disp
-Shorten it to a tab label of at most $budget characters (1-4 words) that keeps its meaning and its most distinctive words. Output ONLY the label - no punctuation, quotes, or explanation."
+Shorten it to a tab label of at most $budget characters (1-$TITLE_WORDS words) that keeps its meaning and its most distinctive words. Output ONLY the label - no punctuation, quotes, or explanation."
         elif [ "$kind" = task ]; then
             PROMPT="An AI coding agent describes the job it is working on as: $raw
-Name that job in a tab label of at most $budget characters (2-4 words), built from the MOST SPECIFIC, distinctive words of that description: the concrete subject, target, feature, file, or tech. Use its own words or plain short forms of them; never add a name, acronym, or product it does not mention. DROP generic filler (task, work, session, various, stuff, changes, update, improve). Output ONLY the label - no punctuation, quotes, or explanation."
+Name that job in a tab label of at most $budget characters (2-$TITLE_WORDS words), built from the MOST SPECIFIC, distinctive words of that description: the concrete subject, target, feature, file, or tech. Use its own words or plain short forms of them; never add a name, acronym, or product it does not mention. DROP generic filler (task, work, session, various, stuff, changes, update, improve). Output ONLY the label - no punctuation, quotes, or explanation."
         elif [ -n "$prev" ]; then
             PROMPT="Current tab label: $prev
 The user's latest messages: $raw
 
-If these messages are still about the same work as the label (follow-ups, details, sub-steps, feedback, logistics), output the label EXACTLY as given. Only if the user has clearly moved on to a different task or subject, output a new 2-4 word label of at most $budget characters for the new task, built from the MOST SPECIFIC, distinctive words: the concrete subject, target, feature, file, tech, or action unique to it. Keep proper nouns and real names. DROP generic filler (project, code, app, task, session, various, thing, stuff, update, changes, improve, and a bare fix/add/refactor when what it acts on is unnamed). Output ONLY the label - no punctuation, quotes, or explanation."
+If these messages are still about the same work as the label (follow-ups, details, sub-steps, feedback, logistics), output the label EXACTLY as given. Only if the user has clearly moved on to a different task or subject, output a new 2-$TITLE_WORDS word label of at most $budget characters for the new task, built from the MOST SPECIFIC, distinctive words: the concrete subject, target, feature, file, tech, or action unique to it. Keep proper nouns and real names. DROP generic filler (project, code, app, task, session, various, thing, stuff, update, changes, improve, and a bare fix/add/refactor when what it acts on is unnamed). Output ONLY the label - no punctuation, quotes, or explanation."
         else
-        PROMPT="From the coding-session title or first message below, output a 2-4 word tab label of at most $budget characters, built from the MOST SPECIFIC, distinctive words in it: the concrete subject, target, feature, file, tech, or action unique to THIS task. Keep proper nouns and real names. DROP generic filler (project, code, app, task, session, various, deep, inspection, thing, stuff, update, changes, improve, and a bare fix/add/refactor when what it acts on is unnamed). Someone reading the label should be able to guess the task back. Prefer the unusual identifying word over the category word. Output ONLY the label - no punctuation, quotes, or explanation.
+        PROMPT="From the coding-session title or first message below, output a 2-$TITLE_WORDS word tab label of at most $budget characters, built from the MOST SPECIFIC, distinctive words in it: the concrete subject, target, feature, file, tech, or action unique to THIS task. Keep proper nouns and real names. DROP generic filler (project, code, app, task, session, various, deep, inspection, thing, stuff, update, changes, improve, and a bare fix/add/refactor when what it acts on is unnamed). Someone reading the label should be able to guess the task back. Prefer the unusual identifying word over the category word. Output ONLY the label - no punctuation, quotes, or explanation.
 
 Examples:
 - 'deep inspection of this project docs, I wanna open source it, make sure nothing reads like AI or oddly specific to me' => Open-source doc cleanup
@@ -2693,7 +2675,7 @@ Title: $raw"
                 # judge kept it, and blanking it would be worse.
                 short="$prev"
             else
-                short=$(printf '%s' "$line" | cut -d' ' -f1-4 || true)
+                short=$(printf '%s' "$line" | cut -d" " -f1-"$TITLE_WORDS" || true)
                 short=$(fit_words "$short" "$budget")
                 valid_short "$short" "$budget" || short=""
                 [ -z "$short" ] || grounded "$short" "$prev $raw" || short=""

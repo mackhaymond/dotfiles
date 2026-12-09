@@ -862,38 +862,42 @@ titles"; 200 chars, condenser input) or
 against the label on screen when it fired).
 
 **Tab name format**: `project/short-title`. Project is the basename of the
-hook's `cwd` (`~` for `$HOME`). The raw title is condensed to its 2–4 most
+hook's `cwd` (`~` for `$HOME`). The raw title is condensed to its 2–6 most
 identifying words by a detached `copilot -p …` call (answer on stdout, stats
 footer on stderr; a plain text prompt grants no tool permissions) and cached
 in `~/.cache/agent-tab/titles.tsv` keyed by title hash. The model's output is
-**validated** before caching (1–4 words, within the title budget below, no
+**validated** before caching (1–6 words, within the title budget below, no
 colon/sentence punctuation, not an apology/refusal/auth-error) so error
 strings can't poison the cache; a failed/rejected condense writes a negative
 row that backs off retries for `NEG_TTL` (600 s) instead of re-calling every
 turn. Until the condensation lands (or if `copilot` fails), the tab shows
-`project/<raw title>` (word-trimmed to 24 cells) as an interim.
+`project/<raw title>` (word-trimmed to the title budget) as an interim.
 
-**Title budget** (2026-10-21). The label has to fit where it is read most:
-the agent-ui sidebar, which shows `@agent_summary` without its `project/`
-(layout.rs `short_title`) and clips it to what the card row leaves
-(`agent_rows`). For the worst common card (two lines, working, a ⚙/◎ flag,
-the client's own) that is `@sidebar_width` − 23: the value carries WezTerm's
-1-column divider (and is negative for a sidebar on the left), the tile has a
-1-cell margin each side, and the row spends 6 on the rail, pads and key-cap,
-2 on the flag, 10 on "◐ working" and its pad ("working" is the longest state
-word), 1 more, and 1 on the own card's edge. 22 at today's 45 columns.
-`title_budget` clamps that to 12–24 (24 is the tab bar's own cap) and falls
-back to 24 when the width is unset or not a number; `TITLE_CHROME` (23) is
-the constant to change if `agent_rows` changes, and
-`AGENT_TAB_TITLE_BUDGET` overrides the whole thing (tests). It is read only by
-the detached condense worker — never a tmux call on a hook's hot path — and
-every NEW label is held to it: the prompt asks for "at most N characters",
-and `fit_words`/`valid_short` cut and check at N. Cache keys are unchanged,
-so the labels cached before the budget existed (up to 24) stay. A later
-width change re-condenses nothing that is already cached; the sidebar clips
-those with an ellipsis. `agent-tab-indicator.sh title-budget` prints the
-current value; like every mode it needs `$TMUX` (run it from inside tmux), and
-prints nothing outside.
+**Title budget** (2026-12-08: a flat 32). A label (the part after
+`project/`) is at most `TITLE_BUDGET` = 32 characters and `TITLE_WORDS` = 6
+words. Until 2026-12-08 it was derived from `@sidebar_width` (the width minus
+the card row's 23 cells of chrome, clamped 12–24: 22 at 45 columns), because
+the project shared the title's line and the sidebar clipped the rest. Now the
+project leads the card's second line and a card wraps a long title, so the
+budget is flat and the width is not read. `AGENT_TAB_TITLE_BUDGET` overrides
+it (tests; anything but a positive integer is ignored). It is plain shell, no
+tmux call, so the hook's stand-ins (`fit_words` with no length) and the
+detached condense worker read the same number. Every NEW label is held to
+it: the prompts ask for "at most N characters" and 2–6 words, the worker
+keeps the answer's first 6 words, and `fit_words`/`valid_short` cut and check
+at N. `agent-tab-indicator.sh title-budget` prints the current value; like
+every mode it needs `$TMUX` (run it from inside tmux), and prints nothing
+outside.
+
+Cache rows carry the budget they were made for as a 4th column (`b32`), and
+`cached_short_key` reuses only a row of the current budget. So a budget
+change re-condenses each title once, lazily: the next event that shows a
+cached title misses and spawns the worker, while the old label stays on screen
+(a condensed label is never painted over with raw text; a `/rename` shows its
+words trimmed to the new budget until the answer lands). A task or rename
+that now fits is cached as written with no model call. The rows made for the
+old 24 (three columns) were left in `titles.tsv`, never reused; nothing is
+deleted. Negative rows back off whatever their budget.
 
 **Condenser lifetime and locking.** Title jobs run through `tmux run-shell -b`,
 so hook process-group cleanup cannot kill them. The launch carries shell-quoted
@@ -968,16 +972,16 @@ ways out, both read on every event:
   "make an AI title that is short enough to actually fit, regardless of what
   Claude renames it to"). So the custom branch looks up its own cache key
   (`custom\n<title>`, never shared with the same text as a prompt); on a hit
-  it shows that, on a miss it shows the words trimmed to 24 at once and
+  it shows that, on a miss it shows the words trimmed to the budget at once and
   spawns the worker in custom mode. The worker reads the budget: a title that
   fits is cached verbatim with no model call; a longer one gets one call ("The
   user named this coding session: … Shorten it to a tab label of at most N
-  characters (1-4 words) that keeps its meaning and its most distinctive
+  characters (1-6 words) that keeps its meaning and its most distinctive
   words"), validated at N and cached; a failure writes the negative row and
   leaves the trimmed title up. Same flock, negative cache and window
   ownership as every condense. Marked condensed (`@agent_summary_cond 1`)
-  throughout, so no raw stand-in ever repaints over it. A rename cached at
-  one sidebar width is not re-condensed at another. **But
+  throughout, so no raw stand-in ever repaints over it. A rename cached
+  under one title budget is condensed again under another. **But
   only a rename the user made counts.** CuaNotch's Tasks launcher
   (`~/.claude/projects/-Users-mackhaymond-Tasks-t-*`) writes its own 24-char
   slug as the custom title at line 2, cut mid-word ("check-five-variable-solu"),
@@ -1053,7 +1057,7 @@ ways out, both read on every event:
   gets a different prompt: here is the current label and the user's latest
   messages; if they are still the same work (follow-ups, details, sub-steps,
   feedback, logistics) output the label *exactly*, and only for a clearly
-  different task a new 2–4 word label. The answer is cached under the
+  different task a new 2–6 word label. The answer is cached under the
   composed input (label + prompts), so it is one call per trigger and every
   later event re-displays it for free. "Same" comes back as the old label —
   accepted as-is (case and a trailing period aside) even when `valid_short`
@@ -1148,7 +1152,7 @@ that is the title material:
   in a tab label of at most N characters … never add a name, acronym, or
   product it does not mention"). Over a label already condensed nothing stands
   in while the worker runs (the tab changes once); over a placeholder or raw
-  text the words trimmed to 24 do.
+  text the words trimmed to the budget do.
 
 **Grounded labels.** Every NEW model label (plain, judge, rename, task; not a
 judge's "keep") must come from its input: each word is an input word, an

@@ -125,7 +125,7 @@ class OpencodeIndicatorTests(unittest.TestCase):
         for placeholder in ("New session - 2026-10-16T13:34:12.345Z", "Child session - 2026-10-16T13:00:00.000Z"):
             with self.subTest(placeholder=placeholder):
                 w = self.hook("running", prompt="Repair the flaky login test", session_title=placeholder)
-                self.assertEqual(w["@agent_summary"], "project/Repair the flaky login")
+                self.assertEqual(w["@agent_summary"], "project/Repair the flaky login test")   # 27 chars: within 32
                 self.assertNotIn("New session", w["@agent_summary"])
 
     def test_real_title_wins_and_reconcile_updates_it(self):

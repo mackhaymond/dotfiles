@@ -10,6 +10,7 @@ Two layers:
     compose_summary / the condenser paint.
 Run with pytest or unittest.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -498,14 +499,15 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.assertEqual(self.calls(), [])
 
     def test_custom_title_display_rules(self):
-        # Budget 24 (no @sidebar_width): what doesn't fit shows trimmed to 24
-        # at once, then the condenser's shortening.
+        # Budget 32: what doesn't fit shows trimmed to 32 at once, then the
+        # condenser's shortening.
         self.drift_state()
         self.custom("a-very-long-generated-session-name-here")
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/a very long generated")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/a very long generated session")
         self.assertEqual(self.summary_after("project/R a very"), "project/R a very")
-        self.custom("Hand typed name with-dash")   # has spaces: words as typed (25 chars)
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/Hand typed name")
+        # Has spaces: words as typed, dash and all (40 chars).
+        self.custom("Hand typed name with-dash and more words")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/Hand typed name with-dash and")
         self.assertEqual(self.summary_after("project/R Hand typed"), "project/R Hand typed")
         self.custom("snake_case_name")
         self.assertEqual(self.claude("done")["@agent_summary"], "project/snake case name")
@@ -528,17 +530,14 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
-    def test_title_budget_math(self):
-        # room = @sidebar_width - 23 (agent-ui layout.rs agent_rows), clamped 12..24.
-        cases = {"45": "22", "46": "23", "47": "24", "60": "24", "999": "24",
-                 "36": "13", "35": "12", "30": "12", "1": "12",
-                 "-45": "22",           # a sidebar left of its client: negative
-                 "": "24", "abc": "24", "4.5": "24", None: "24"}
-        for width, want in cases.items():
-            self.assertEqual(self.budget(width), want, width)
+    def test_title_budget_is_flat(self):
+        # A flat 32, whatever the sidebar's width (the card wraps a long title).
+        for width in ("45", "30", "-45", "999", "", "abc", None):
+            self.assertEqual(self.budget(width), "32", width)
         self.assertEqual(self.budget("45", override="18"), "18")
-        self.assertEqual(self.budget("45", override="nope"), "22")
-        self.assertEqual(self.budget("45", override="0"), "22")
+        self.assertEqual(self.budget("45", override="007"), "7")
+        for bad in ("nope", "0", "-3", "4.5", ""):
+            self.assertEqual(self.budget("45", override=bad), "32", bad)
 
     def cache_rows(self):
         p = self.root / ".cache/agent-tab/titles.tsv"
@@ -555,27 +554,26 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         return p.read_text().split("\n")[:-1] if p.exists() else []
 
     def test_rename_that_fits_is_verbatim_without_a_call(self):
-        self.set_width("45")   # budget 22
         self.drift_state()
-        self.custom("drift-detector-hook")   # 19 chars
+        self.custom("topic-drift-detector-hook-tabs")   # 30 chars: over the old 24
         w = self.claude("done")
-        self.assertEqual(w["@agent_summary"], "project/drift detector hook")
+        self.assertEqual(w["@agent_summary"], "project/topic drift detector hook tabs")
         rows = self.wait_rows()
-        self.assertEqual([r[1] for r in rows], ["drift detector hook"])
+        self.assertEqual([r[1] for r in rows], ["topic drift detector hook tabs"])
+        self.assertEqual([r[3] for r in rows], ["b32"])   # made for this budget
         time.sleep(.2)
         self.assertEqual(self.calls(), [])
-        self.assertEqual(self.window()["@agent_summary"], "project/drift detector hook")
+        self.assertEqual(self.window()["@agent_summary"], "project/topic drift detector hook tabs")
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
 
     def test_rename_too_long_is_condensed_to_budget(self):
-        self.set_width("45")   # budget 22
         self.drift_state()
-        self.custom("topic-drift-detector-hook-for-tabs")
+        self.custom("topic-drift-detector-hook-for-tab-titles")
         w = self.claude("done")
-        self.assertEqual(w["@agent_summary"], "project/topic drift detector")   # trimmed to 24 at once
+        self.assertEqual(w["@agent_summary"], "project/topic drift detector hook for")   # trimmed to 32 at once
         self.assertEqual(self.summary_after("project/R topic drift"), "project/R topic drift")
-        self.assertEqual(self.calls(), ["CUSTOM topic drift detector hook for tabs"])
-        self.assertEqual(self.budgets(), ["custom 22"])
+        self.assertEqual(self.calls(), ["CUSTOM topic drift detector hook for tab titles"])
+        self.assertEqual(self.budgets(), ["custom 32"])
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
         # Cached under its own key: the next event shows it with no call.
         self.set_label("project/something else")
@@ -586,10 +584,9 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def test_stale_rename_worker_never_repaints_a_newer_rename(self):
         # Review repro (round 5): a long rename's worker is still waiting on
         # copilot when the user renames again to something short.
-        self.set_width("45")   # budget 22
         self.drift_state()
         (self.cond / "block").touch()
-        self.custom("topic-drift-detector-hook-for-tabs")   # too long: a model call (held)
+        self.custom("topic-drift-detector-hook-for-tabs")   # 34 chars, too long: a model call (held)
         self.claude("done")
         self.wait_for("calls")
         self.custom("short-name")
@@ -633,28 +630,29 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         (self.cond / "customfail").touch()
         self.drift_state()
         self.custom("topic-drift-detector-hook-for-tabs")
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/topic drift detector")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/topic drift detector hook for")
         self.assertEqual(self.wait_rows()[-1][1], "")   # a negative row
-        self.assertEqual(self.window()["@agent_summary"], "project/topic drift detector")
+        self.assertEqual(self.window()["@agent_summary"], "project/topic drift detector hook for")
         # Backed off: the next event makes no new call.
         self.claude("done")
         time.sleep(.3)
         self.assertEqual(len(self.calls()), 1)
-        self.assertEqual(self.window()["@agent_summary"], "project/topic drift detector")
+        self.assertEqual(self.window()["@agent_summary"], "project/topic drift detector hook for")
 
     def test_plain_condense_uses_budget(self):
-        self.set_width("45")   # budget 22
-        (self.cond / "plainanswer").write_text("Websocket reconnect backoff fix\n")   # 31 chars
-        self.ai("Fix websocket reconnect bug")
+        # 7 words: cut to TITLE_WORDS (6), then to 32 characters on a word break.
+        (self.cond / "plainanswer").write_text("Websocket reconnect bug client retry loop fix\n")
+        self.ai("Fix websocket reconnect bug in the client retry loop")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Websocket reconnect"), "project/Websocket reconnect")
-        self.assertEqual(self.budgets(), ["plain 22"])
+        self.assertEqual(self.summary_after("project/Websocket reconnect bug client"),
+                         "project/Websocket reconnect bug client")
+        self.assertEqual(self.budgets(), ["plain 32"])
         # The judge's new labels are held to it too.
         self.drift_state(retitle_raw="port the watcher to rust", retitle_prev="Space detection")
         self.judge("new")
         self.claude("done")
         self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
-        self.assertEqual(self.budgets(), ["plain 22", "judge 22"])
+        self.assertEqual(self.budgets(), ["plain 32", "judge 32"])
 
     def test_budget_env_override_reaches_the_worker(self):
         self.env["AGENT_TAB_TITLE_BUDGET"] = "12"
@@ -663,6 +661,27 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.claude("done")
         self.assertEqual(self.summary_after("project/Websocket"), "project/Websocket")
         self.assertEqual(self.budgets(), ["plain 12"])
+
+    def test_rows_of_another_budget_are_condensed_again(self):
+        # A label is reused only under the budget it was made for: rows from
+        # before the budget column (the old 24) are condensed once more, and
+        # left in the file; a row for this budget is a hit with no call.
+        raw = "Fix websocket reconnect bug"
+        key = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        cache = self.root / ".cache/agent-tab/titles.tsv"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(f"{key}\tOld websocket\t1\n{key}\tTwelve one\t2\tb12\n")
+        self.ai(raw)
+        self.claude("done")
+        self.assertEqual(self.summary_after("project/C Fix websocket"), "project/C Fix websocket")
+        self.assertEqual(self.calls(), ["Fix websocket reconnect bug"])
+        rows = self.cache_rows()
+        self.assertEqual(rows[:2], [[key, "Old websocket", "1"], [key, "Twelve one", "2", "b12"]])
+        self.assertEqual([rows[-1][0], rows[-1][1], rows[-1][3]], [key, "C Fix websocket", "b32"])
+        self.set_label("project/something else")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/C Fix websocket")
+        time.sleep(.2)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_latest_custom_title_wins(self):
         self.drift_state()
@@ -752,8 +771,8 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def test_retitle_judge_keeps_label_valid_short_would_refuse(self):
         # A stored prev is always a CONDENSED label (raw stand-ins are never
         # recorded, see test_raw_label_gets_plain_condense), but a condensed
-        # label can still fail valid_short: a 5-word /rename display.
-        prev = "port the watcher to rust"   # 5 words, 24 chars
+        # label can still fail valid_short: a 7-word /rename display.
+        prev = "port the tab watcher to rust now"   # 7 words, 32 chars
         self.drift_state(retitle_raw="also bump the tokio version in the watcher crate", retitle_prev=prev)
         self.judge("same-lower")   # case and a trailing period differ
         self.claude("done")
@@ -903,7 +922,6 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
 
     def test_long_stated_task_is_condensed_without_a_flash(self):
-        self.set_width("45")   # budget 22
         self.set_label("project/Old label")
         self.drift_state(task="title generation rework (child) + settle-recommendation rule draft", task_at="5")
         (self.cond / "block").touch()
@@ -913,7 +931,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         (self.cond / "block").unlink()
         self.assertEqual(self.summary_after("project/T title generation"), "project/T title generation")
         self.assertEqual(self.calls(), ["TASK title generation rework (child) + settle-recommendation rule draft"])
-        self.assertEqual(self.budgets(), ["task 22"])
+        self.assertEqual(self.budgets(), ["task 32"])
         # Cached: the next title event repaints it with no call.
         self.set_label("project/something else")
         self.assertEqual(self.claude("done")["@agent_summary"], "project/T title generation")
