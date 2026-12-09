@@ -29,6 +29,9 @@
 # window_title_changed (Zoom's window turns into "Zoom Meeting"; a Meet tab comes to
 # the front) and window_focused (covers a meeting window sent to another space, which
 # focus-follows). Common path: one query + one jq, no move.
+# The title and focus triggers are ALSO filtered in yabai to $YABAI_NUB_TITLES_RE
+# (yabairc), which must stay a superset of the meeting matchers below: add a matcher
+# here and widen that regex too, or its title/focus events never reach this script.
 # Log: ~/Library/Logs/yabai/granola_nub.log (moves and failures only).
 
 set -u

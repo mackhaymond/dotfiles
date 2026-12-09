@@ -54,13 +54,11 @@ yabai -m rule --add app="^Steam$" manage=off
 yabai -m rule --add app="^Activity Monitor$" manage=off
 yabai -m rule --add app="^Mail$" manage=off 
 yabai -m rule --add app="^Finder$" manage=off
-yabai -m rule --add app="^BetterZip$" manage=off 
 yabai -m rule --add app="^DevPod$" manage=off 
 yabai -m rule --add app="^Setapp$" manage=off 
 yabai -m rule --add app="^Permute$" manage=off 
 yabai -m rule --add app="^TI-Nspire$" manage=off
 yabai -m rule --add app="^LiveMath Maker$" manage=off
-yabai -m rule --add app="^Antidote$" manage=off
 
 # Granola's meeting "Nub" (the little floating recording widget) is an always-on-top
 # panel Granola puts on EVERY space (setVisibleOnAllWorkspaces). After a space switch

@@ -98,7 +98,7 @@ These applications do not participate in yabai's tiling; they float freely:
 
 **System utilities:** System Settings, Calculator, BetterTouchTool, Karabiner-Elements  
 **Monitoring:** Activity Monitor, DaisyDisk, iStat Menus  
-**Other:** Mail, Finder, Steam, BetterZip, Python REPL windows, DevPod, Setapp, Permute, TI-Nspire, LiveMath Maker, Antidote
+**Other:** Mail, Finder, Steam, Python REPL windows, DevPod, Setapp, Permute, TI-Nspire, LiveMath Maker
 
 #### App-to-Space Pinning Rules
 
