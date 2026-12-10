@@ -4650,6 +4650,7 @@ case "$mode" in
              set-option -uw -t "$win" @agent_kid_since \; \
              set-option -uw -t "$win" @agent_kid_orphan \; \
              set-option -uw -t "$win" @agent_kid_orphan_at \; \
+             set-option -uw -t "$win" @agent_kid_startup \; \
              set-option -uw -t "$win" @agent_spawn_id \; \
              set-option -uw -t "$win" @agent_spawn_task \; \
              set-option -uw -t "$win" @agent_spawn_mode 2>/dev/null || true

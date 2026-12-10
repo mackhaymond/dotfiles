@@ -62,6 +62,37 @@ def write_exe(path, text):
 
 
 class Unit(unittest.TestCase):
+    def test_not_started_screens(self):
+        v = AS.startup_verdict
+        # A known dialog: named by its question, after DIALOG_AFTER.
+        self.assertEqual(v(SCREEN_TRUST, "claude", 10), ("dialog", "startup dialog: Quick safety check: "
+                                                                  "Is this a project you created or one you trust?"))
+        self.assertEqual(v(SCREEN_TRUST, "claude", AS.DIALOG_AFTER - 1), ("wait", None))
+        self.assertEqual(v(" Is this a project you trust?\n \u276f 1. Yes\n", "claude", 10),
+                         ("dialog", "startup dialog: Is this a project you trust?"))
+        codex = ("> You are running Codex in /private/tmp\n\n"
+                 "\u203a 1. Yes, allow Codex to work in this folder without asking for approval\n"
+                 "  2. Require approval of edits and commands\n")
+        self.assertEqual(v(codex, "codex", 10),
+                         ("dialog", "startup dialog: Yes, allow Codex to work in this folder without asking for approval"))
+        # Prompt boxes (a menu row is none): the harness is up.
+        for text, kind in ((SCREEN_CLAUDE_BOX, "claude"), ("\u256d\u2500\u2500\u2500\u2500\u256e\n\u2502 > hi \u2502\n"
+                           "\u2570\u2500\u2500\u2500\u2500\u256f\n", "claude"),
+                           (">_ OpenAI Codex\n\n\u203a Ask Codex to do anything\n", "codex"),
+                           ("  \u2503 Ask anything\n  \u2579\u2580\u2580\u2580\u2580\u2580\u2580\n", "opencode"),
+                           ("\u2500\u2500\u2500\u2500\u2500\u2500\n> \n\u2500\u2500\u2500\u2500\u2500\u2500\n", "agy")):
+            for age in (1, 40, 90):
+                self.assertEqual(v(text, kind, age), ("box", None), text)
+        # Anything else: not started, past NOT_STARTED_AFTER (a prompt line
+        # first); a blank or loading screen only past GRACE.
+        login = "  Welcome to Grok CLI\n\n  Please paste your API key:\n"
+        self.assertEqual(v(login, "grok", AS.NOT_STARTED_AFTER - 1), ("wait", None))
+        self.assertEqual(v(login, "grok", AS.NOT_STARTED_AFTER), ("screen", "not started: Please paste your API key:"))
+        self.assertEqual(v("  Loading MCP servers...\n", "claude", AS.NOT_STARTED_AFTER + 1), ("wait", None))
+        self.assertEqual(v("  Loading MCP servers...\n", "claude", AS.GRACE), ("screen", "not started: Loading MCP servers..."))
+        self.assertEqual(v("", "claude", AS.NOT_STARTED_AFTER + 1), ("wait", None))
+        self.assertEqual(v("\n\n", "claude", 70), ("screen", "not started: nothing on screen 70s after the spawn"))
+
     def test_exit_codes_are_pinned(self):
         self.assertEqual((AS.EXIT_DONE, AS.EXIT_NEEDS, AS.EXIT_FAILED, AS.EXIT_GONE, AS.EXIT_REFUSED,
                           AS.EXIT_PAUSED, AS.EXIT_TIMEOUT, AS.EXIT_USAGE), (0, 10, 11, 12, 13, 14, 75, 2))
@@ -491,6 +522,31 @@ class FakeMcp:
         self.srv.server_close()
 
 
+# What harnesses draw before a first turn (NOT STARTED). Claude Code's trust
+# prompt (2.x) and its prompt box, codex's trust menu and box, an OpenCode
+# box edge, and screens no pattern knows.
+SCREEN_TRUST = """ Accessing workspace:
+
+ /private/tmp
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ \u276f 1. Yes, I trust this folder
+   2. No, exit
+
+ Enter to confirm \u00b7 Esc to cancel
+"""
+SCREEN_CLAUDE_BOX = """ \u273b Welcome to Claude Code!
+
+\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+\u276f\u00a0
+\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+  ? for shortcuts
+"""
+
+
 FAKE_HARNESS = r"""#!/bin/sh
 # The tab's "agent": records what it was launched with, never runs one.
 printf '%s\n' "$ZSH_AUTOSTART" > "$FAKE_DIR/autostart-$AGENT_SPAWN_ID"
@@ -578,7 +634,8 @@ class Live(unittest.TestCase):
                         AGENT_SPAWN_BIN=str(self.bin / "agent-spawn"),
                         # agent-status on this server (agent-spawn passes -S), never Mack's files
                         AGENT_STATUS_BIN=STATUS_BIN, AGENT_STATUS_CLAUDE_SESSIONS=str(self.tmp / "sessions"),
-                        AGENT_PAUSE_STATE_DIR=str(self.tmp / "pause"), AGENT_STATUS_DIR=str(self.tmp / "as"))
+                        AGENT_PAUSE_STATE_DIR=str(self.tmp / "pause"), AGENT_STATUS_DIR=str(self.tmp / "as"),
+                        AGENT_STATE_NOTICE="")
         self.env.pop("AGENT_SPAWN_STATE", None)
         self.state = self.home / ".local/state/agent-spawn"
 
@@ -839,6 +896,194 @@ class Live(unittest.TestCase):
         r = self.cli("wait", s, "--json")
         self.assertEqual(r.returncode, 10, r.stderr)
         self.assertIn("startup dialog: Do you trust", json.loads(r.stdout)[0]["detail"])
+
+    def screen(self, pane, text):
+        """Replace what PANE shows (the tab's options stay)."""
+        (self.fake / "scr").write_text(text)
+        r = self.tm("respawn-pane", "-k", "-t", pane, "cat '%s'; exec sleep 600" % (self.fake / "scr"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        time.sleep(0.3)
+
+    def test_not_started_child_asks_through_its_parent(self):
+        # 2026-12-09: four children sat on Claude's trust prompt, `idle`, the
+        # parent's card "none busy". `_startup` (the watcher's tick) writes
+        # the ask on the tab: needs-input, kind startup, the mark.
+        (self.fake / "dialog").write_text(SCREEN_TRUST)
+        s, p, w = self.spawn("--", "x")
+        time.sleep(0.5)
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        detail = "startup dialog: Quick safety check: Is this a project you created or one you trust?"
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail_kind"), self.opt(w, "@agent_detail")),
+                         ("needs-input", "startup", detail))
+        mark = self.opt(w, "@agent_kid_startup")
+        self.assertRegex(mark, r"^\d+$")
+        self.assertEqual(self.opt(w, "@agent_since"), "%s needs-input" % mark)
+        # On the parent's card (kids_reconcile ran), and through wait/list.
+        self.assertEqual(self.opt(self.pwin, "@agent_kids_ask"), "%s\tneeds-input\t%s" % (w, detail))
+        r = self.cli("wait", s, "--json", AGENT_SPAWN_DIALOG_AFTER="1000")
+        self.assertEqual(r.returncode, 10, r.stderr)
+        self.assertEqual(json.loads(r.stdout)[0]["detail"], detail)
+        r = json.loads(self.cli("list", "--json", AGENT_SPAWN_DIALOG_AFTER="1000").stdout)
+        self.assertEqual((r[0]["status"], r[0]["detail"]), ("needs-input", detail))
+        # Like any child's ask it wakes nobody: the card carries it.
+        self.assertEqual(self.mcp.calls, [])
+        # Asked again with the same screen: nothing written.
+        log = (self.state / s / "events.log").read_text()
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.state / s / "events.log").read_text(), log)
+        self.assertEqual(self.opt(w, "@agent_kid_startup"), mark)
+        # The dialog answered, the box up, no turn yet: taken back (idle, the
+        # ask's detail gone), checked again later.
+        self.screen(p, SCREEN_CLAUDE_BOX)
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="1000").returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail"), self.opt(w, "@agent_kid_startup")),
+                         ("idle", "", ""))
+        self.assertEqual(self.opt(self.pwin, "@agent_kids_ask"), "")
+        # A box past NOT_STARTED_AFTER settles it: never asked again.
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="0").returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_kid_startup")), ("idle", "-"))
+        self.screen(p, SCREEN_TRUST)
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual(self.opt(w, "@agent_state"), "idle")
+
+    def test_not_started_on_an_unknown_screen(self):
+        # No known words: any screen that is no prompt box, past
+        # NOT_STARTED_AFTER; never before (a slow boot).
+        (self.fake / "screen").write_text("  Welcome to Grok CLI\n\n  Please paste your API key:\n")
+        s, p, w = self.spawn("--", "x")
+        time.sleep(0.5)
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="1000").returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_kid_startup")), ("idle", ""))
+        self.assertEqual(self.cli("wait", s, "--timeout", "0.5", AGENT_SPAWN_NOT_STARTED_AFTER="1000").returncode, 75)
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="0").returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail")),
+                         ("needs-input", "not started: Please paste your API key:"))
+        # The child's own first turn ends it: the hooks write running, and a
+        # later check leaves the tab alone.
+        self.start_turn(w, "p1")
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="0").returncode, 0)
+        self.assertEqual(self.opt(w, "@agent_state"), "running")
+        self.assertEqual(self.cli("wait", s, "--timeout", "0.5").returncode, 75)
+
+    def test_not_started_never_paints_over_a_turn_or_an_answered_ask(self):
+        (self.fake / "dialog").write_text(SCREEN_TRUST)
+        s, p, w = self.spawn("--", "x")
+        time.sleep(0.5)
+        # Mack is at it (a seen ask: idle + @agent_pending): his.
+        self.setw(w, **{"@agent_pending": "1"})
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual(self.opt(w, "@agent_state"), "idle")
+        self.tm("set-option", "-uw", "-t", w, "@agent_pending")
+        # A turn that started after the read: the raise's own conditional
+        # write (startup_write under RAISE_COND) lands nothing; with no turn
+        # it lands.
+        tm = AS.Tmux(self.socket)
+        raise_cmds = ["set-option -w -t %s @agent_state needs-input" % w, "set-option -w -t %s @agent_kid_startup 7" % w]
+        self.setw(w, **{"@agent_turn_start": int(time.time()), "@agent_state": "running"})
+        self.assertFalse(AS.startup_write(tm, w, AS.RAISE_COND, raise_cmds, ("needs-input", "7")))
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_kid_startup")), ("running", ""))
+        self.tm("set-option", "-uw", "-t", w, "@agent_turn_start")
+        self.setw(w, **{"@agent_state": "idle"})
+        self.assertTrue(AS.startup_write(tm, w, AS.RAISE_COND, raise_cmds, ("needs-input", "7")))
+        self.setw(w, **{"@agent_state": "idle"})
+        self.tm("set-option", "-uw", "-t", w, "@agent_kid_startup")
+        # A detached record, or an adopted idle tab: settled, nothing asked.
+        m = self.meta(s)
+        m["turns"][0]["idle_ok"] = True
+        (self.state / s / "meta.json").write_text(json.dumps(m))
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_kid_startup")), ("idle", "-"))
+
+    def reconcile(self):
+        bash = "/opt/homebrew/bin/bash" if os.access("/opt/homebrew/bin/bash", os.X_OK) else "bash"
+        r = subprocess.run([bash, "-c", '. "$1" && kids_reconcile', "_", str(SCRIPTS / "agent-session-lib.sh")],
+                           env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def raised(self, screen=None):
+        """A child on Claude's trust prompt, its ask raised: (sid, pane, win, mark)."""
+        (self.fake / "dialog").write_text(screen or SCREEN_TRUST)
+        s, p, w = self.spawn("--", "x")
+        time.sleep(0.5)
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual(self.opt(w, "@agent_state"), "needs-input")
+        return s, p, w, self.opt(w, "@agent_kid_startup")
+
+    def test_not_started_asks_only_while_counted(self):
+        # The parent parked (its space hidden): the child is no longer
+        # counted, so its ask would be a NEEDS YOU row of its own. Taken back
+        # (idle, detail gone, mark unset), never raised while uncounted, and
+        # raised again once it is counted.
+        s, p, w, mark = self.raised()
+        self.tm("set-option", "-t", "main", "@space_hidden", "1")
+        self.reconcile()
+        self.assertEqual(self.opt(w, "@agent_child"), "")
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail_kind"), self.opt(w, "@agent_detail"),
+                          self.opt(w, "@agent_kid_startup")), ("idle", "", "", ""))
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual(self.opt(w, "@agent_state"), "idle")
+        self.assertIn("not counted", (self.state / s / "events.log").read_text())
+        self.tm("set-option", "-u", "-t", "main", "@space_hidden")
+        self.reconcile()
+        self.assertEqual(self.opt(w, "@agent_child"), self.pwin)
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual(self.opt(w, "@agent_state"), "needs-input")
+        self.assertRegex(self.opt(w, "@agent_kid_startup"), r"^\d+$")
+        # Orphaned (its parent's window closed): taken back the same way.
+        self.tm("kill-window", "-t", self.pwin)
+        self.reconcile()
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_kid_startup")), ("idle", ""))
+
+    def test_not_started_dead_harness_or_no_record_settles(self):
+        # The harness exited (_exited's exit.json): settled, the ask taken back.
+        s, p, w, mark = self.raised()
+        (self.state / s / "exit.json").write_text(json.dumps({"at": int(time.time()), "status": 1}))
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail"), self.opt(w, "@agent_kid_startup")),
+                         ("idle", "", "-"))
+        # No record any more: settled on the window the watcher names (only
+        # while it still carries the id), so the watcher stops forking.
+        s, p, w, mark = self.raised()
+        shutil.move(str(self.state / s), str(self.tmp / "gone"))
+        self.assertEqual(self.cli("_startup", s, "@999").returncode, 0)     # another window: untouched
+        self.assertEqual(self.opt(w, "@agent_state"), "needs-input")
+        self.assertEqual(self.cli("_startup", s, w).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail_kind"), self.opt(w, "@agent_kid_startup")),
+                         ("idle", "", "-"))
+
+    def seen(self, w):
+        """The watcher's seen-discharge of a needs-input Mack looked at."""
+        t = int(time.time())
+        self.setw(w, **{"@agent_state": "idle", "@agent_pending": t, "@agent_seen_at": t})
+
+    def test_not_started_after_a_seen_discharge(self):
+        s, p, w, mark = self.raised()
+        detail = self.opt(w, "@agent_detail")
+        self.seen(w)
+        # Mack is at it: his, nothing written.
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_kid_startup")), ("idle", mark))
+        # He left it unanswered (the gate stamp gone): asked again.
+        self.tm("set-option", "-uw", "-t", w, "@agent_pending")
+        time.sleep(1.1)
+        self.assertEqual(self.cli("_startup", s).returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail")), ("needs-input", detail))
+        mark2 = self.opt(w, "@agent_kid_startup")
+        self.assertGreater(int(mark2), int(mark))
+        # Seen again, then answered (a box): the mark goes with the ask's
+        # detail; settled past NOT_STARTED_AFTER.
+        self.seen(w)
+        self.tm("set-option", "-uw", "-t", w, "@agent_pending")
+        self.screen(p, SCREEN_CLAUDE_BOX)
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="1000").returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail_kind"), self.opt(w, "@agent_detail"),
+                          self.opt(w, "@agent_kid_startup")), ("idle", "", "", ""))
+        self.setw(w, **{"@agent_kid_startup": mark2, "@agent_detail_kind": "startup", "@agent_detail": detail})
+        self.assertEqual(self.cli("_startup", s, AGENT_SPAWN_NOT_STARTED_AFTER="0").returncode, 0)
+        self.assertEqual((self.opt(w, "@agent_state"), self.opt(w, "@agent_detail_kind"), self.opt(w, "@agent_detail"),
+                          self.opt(w, "@agent_kid_startup")), ("idle", "", "", "-"))
 
     def test_quiet_follow_up_and_turn_ids(self):
         s, p, w = self.spawn("--", "first")

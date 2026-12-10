@@ -2506,6 +2506,55 @@ are append-only, don't rename or reformat):
   and a finished `idle`/`done` are not busy. For the HOLD only, busy splits
   into paused and not paused (`KIDS_RUN` / `KIDS_PAUSE` in the lib); the
   counts below include both, as before.
+- **A child that never starts** (NOT STARTED, 2026-12-09). Its brief is its
+  launch argument, so its turn 1 starts by itself once the harness is up; a
+  startup dialog (trust, login, an update notice, a picker) holds it before
+  any hook fires. On 2026-12-09 four Claude children sat on "Is this a
+  project you trust?": `idle`, the parent's card "4 children, none busy", no
+  NEEDS YOU, and their parent waiting for results. Now the watcher's tick
+  (`startup_check`, builtins only) runs `agent-spawn _startup ID WIN`,
+  detached, for an agent-spawn child with no `@agent_turn_start` and
+  `@agent_kid_startup` not `-`, when it is either still in its birth shape
+  (no state, or `idle` without `@agent_pending`) `STARTUP_FIRST` (5) s past
+  `@agent_kid_since` AND counted (`@agent_child`: its parent live, it
+  visible; an uncounted child's ask would be a NEEDS YOU row of its own),
+  or NOT STARTED's own ask. At most every `STARTUP_EVERY` (5) s per window
+  before a raise; while it asks, `STARTUP_EVERY_ASKED` (20) s, then the gap
+  doubles per check up to `STARTUP_EVERY_MAX` (300 s); every 5 s once the
+  asking child is no longer counted, so the ask is taken back soon. No fork
+  while no child is waiting to start. `_startup` reads the
+  screen (`capture-pane`): a known dialog (agent-spawn's `DIALOG_RE`) 5 s
+  (`DIALOG_AFTER`) after the spawn, or any screen that is no prompt box 30 s
+  (`AGENT_SPAWN_NOT_STARTED_AFTER`) after it (a blank or loading screen only
+  after 60 s), is an ask: one conditional write (the tab still unstarted,
+  no `@agent_pending`, counted) of `@agent_state needs-input`,
+  `@agent_since`, `@agent_detail_kind startup` (agent-status reads it as a
+  plain ask, kind `ask`: "needs you: question", never a permission prompt,
+  so no allow/deny keys and no PERMISSION in the overview), `@agent_detail`
+  "startup dialog: <its question>"
+  or "not started: <first screen line>", and `@agent_kid_startup` = that
+  epoch, then `kids_reconcile` and the STATE NOTICE. The usual machinery
+  does the rest: the root's `@agent_kids_ask` and NEEDS YOU row (the child
+  has no card of its own), the busy count (an ask is busy, so the parent
+  stays held), and `agent-spawn wait`/`list`/`result` (`needs-input`, exit
+  10; wait also reads the screen itself, so it never hangs on the watcher).
+  Like any child's ask it wakes nobody. A prompt box counts as started-up:
+  the harness's own submit, or wait's `GRACE` "not started" failure, decides
+  (a box 30 s on settles the tab: `-`). It clears by itself: the child's
+  first UserPromptSubmit writes `running` (the mark is never asked about
+  again once `@agent_turn_start` is set); a box on screen again takes the
+  ask back (`idle`, detail unset, the mark unset so the clock restarts), and
+  so does the child no longer being counted (its parent parked, exited or
+  gone: raised again once it is counted). Mack looking at it discharges it
+  to `idle` + `@agent_pending` as any gate, and `_startup` leaves it be while
+  that stamp stands; once the stamp is gone it is asked again (a new mark),
+  and a box then drops the mark together with the ask's `startup` detail
+  (`-` past 30 s). An adopted idle tab, a resumed one with no prompt, a later
+  turn, a dead harness, and a tab whose record is gone or not on this server
+  (`_startup` settles the WIN the watcher named, while it still carries the
+  id) are settled `-` on the first look, an ask of ours taken back with it.
+  Detach, SessionEnd and the GC unset the mark with the rest of the child
+  set.
 - **Grandchildren resolve to the ROOT** for `@agent_kids` / `@agent_kids_ask`
   (a loop, or a chain past 32, has no root and is counted nowhere).
 - **Derived options**, written only by the reconcile. Readers trust these and

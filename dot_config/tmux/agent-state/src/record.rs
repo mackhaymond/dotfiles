@@ -523,7 +523,10 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     }
     let ask = (s == "needs-input" || seen_gate || missed_hook).then(|| Ask {
         kind: match row.detail_kind.trim() {
-            "ask" => AskKind::Ask,
+            // `startup`: agent-spawn's NOT STARTED ask (a child held before
+            // its first turn by a startup dialog): a plain ask that quotes
+            // the screen, never a permission prompt (no allow/deny).
+            "ask" | "startup" => AskKind::Ask,
             "note" => AskKind::Note,
             _ => AskKind::Perm,
         },
@@ -1076,6 +1079,9 @@ mod tests {
         assert_eq!((a.kind, a.raised, a.seen), (AskKind::Note, AskRaised::NeedsYou, true));
         let a = b(&[("@agent_state", "needs-input"), ("@agent_detail_kind", "tool"), ("@agent_since", "900"), ("@agent_seen_at", "899")], None).ask.unwrap();
         assert_eq!((a.kind, a.seen), (AskKind::Perm, false));
+        let a = b(&[("@agent_state", "needs-input"), ("@agent_detail_kind", "startup"), ("@agent_since", "900"),
+                    ("@agent_detail", "startup dialog: Is this a project you trust?")], None).ask.unwrap();
+        assert_eq!((a.kind, a.raised, a.detail.as_str()), (AskKind::Ask, AskRaised::Gate, "startup dialog: Is this a project you trust?"));
         assert!(b(&[("@agent_state", "running")], None).ask.is_none());
     }
 

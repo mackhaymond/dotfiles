@@ -1678,6 +1678,7 @@ declare -A W_KCHILD=() # @agent_child: a live child finishes SEEN on every path 
 # child: ready + the parent's wake), @agent_turn_end / @agent_turn_start
 # (whether a turn end here still has to be recorded: turn_end_cmd).
 declare -A W_SPAWN=() W_SPMODE=() W_TEND=() W_TSTART=()
+declare -A W_KSTARTUP=() # @agent_kid_startup: NOT STARTED's mark (startup_check)
 declare -A W_PAUSED=() # @agent_paused: agent-pause.py's flag (docs/agent-pause.md)
 declare -A W_ASKBG=()  # @agent_ask_bg: the indicator's ASKS WHILE WORK IS OUT raise
 declare -A W_SEENAT=() W_ASKSEEN=() # @agent_seen_at / @agent_ask_seen: a raised ask's look writes once (see the discharge)
@@ -1794,6 +1795,58 @@ spawn_wake() {
     [ -n "$id" ] && [ "${W_SPMODE[$1]:-}" = async ] && [ -x "$bin" ] || return 0
     case "$id" in s-?*) case "${id#s-}" in *[!0-9A-Za-z]*) return 0 ;; esac ;; *) return 0 ;; esac
     ( "$bin" _deliver "$id" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+    return 0
+}
+# NOT STARTED (docs §8 "A child that never starts"; agent-spawn's own
+# section). An agent-spawn child whose turn 1 never began (a startup dialog:
+# trust, login, an update notice, a picker) fires no hook, so nothing else
+# ever looks at it: it sat `idle`, its parent's card said "none busy", and
+# the parent waited for a result that could not come (2026-12-09). Each tick
+# asks, with builtins only, whether a child is still not started - no
+# @agent_turn_start, its mark @agent_kid_startup not `-` (settled), and
+# either the birth shape (no state, or idle with no @agent_pending: a seen
+# ask Mack is answering is his) at least STARTUP_FIRST s past
+# @agent_kid_since while it is COUNTED (@agent_child: its parent live, it
+# visible; an uncounted child's ask would be a NEEDS YOU row of its own),
+# or NOT STARTED's own raise (needs-input + a digit mark) - and then runs
+# `agent-spawn _startup ID WIN` detached: at most once per STARTUP_EVERY s
+# per window before a raise; while it asks, after STARTUP_EVERY_ASKED s,
+# then double the gap per check up to STARTUP_EVERY_MAX (only a box or a
+# new line can change it; its own first turn clears it through the hooks),
+# but every STARTUP_EVERY s once it is no longer counted, so the ask is
+# taken back soon. agent-spawn reads the screen and writes the ask, its
+# update, its take-back or the `-` that ends the checks (a prompt box, an
+# adopted idle tab, a later turn, a dead harness, no record). No fork at
+# all while no child is waiting to start.
+STARTUP_FIRST="${AGENT_STARTUP_FIRST:-5}"
+STARTUP_EVERY="${AGENT_STARTUP_EVERY:-5}"
+STARTUP_EVERY_ASKED="${AGENT_STARTUP_EVERY_ASKED:-20}"
+STARTUP_EVERY_MAX="${AGENT_STARTUP_EVERY_MAX:-300}"
+declare -A SU_LAST=() SU_GAP=()
+startup_check() {
+    local w="$1" st="$2" pend="$3" id="${W_SPAWN[$1]:-}" mk="${W_KSTARTUP[$1]:-}" ks="${W_KSINCE[$1]:-}" every grow=0
+    local bin="${AGENT_SPAWN_BIN:-$HOME/.local/bin/agent-spawn}"
+    [ -n "$id" ] && [ -z "${W_TSTART[$w]:-}" ] && [ "$mk" != - ] || return 0
+    case "$id" in s-?*) case "${id#s-}" in *[!0-9A-Za-z]*) return 0 ;; esac ;; *) return 0 ;; esac
+    if [ "$st" = needs-input ] && [[ $mk =~ ^[0-9]{1,18}$ ]]; then
+        if [ -z "${W_KCHILD[$w]:-}" ]; then
+            every="$STARTUP_EVERY"
+        else
+            every="${SU_GAP[$w]:-$STARTUP_EVERY_ASKED}"; grow=1
+        fi
+    elif [ -n "${W_KCHILD[$w]:-}" ] && { [ -z "$st" ] || { [ "$st" = idle ] && [ -z "$pend" ]; }; } \
+         && [[ $ks =~ ^[0-9]{1,18}$ ]] && [ $((tick_now - 10#$ks)) -ge "$STARTUP_FIRST" ]; then
+        every="$STARTUP_EVERY"; unset 'SU_GAP[$w]'
+    else
+        return 0
+    fi
+    [ $((tick_now - ${SU_LAST[$w]:-0})) -ge "$every" ] && [ -x "$bin" ] || return 0
+    SU_LAST[$w]=$tick_now
+    if [ "$grow" = 1 ]; then
+        every=$((every * 2)); [ "$every" -le "$STARTUP_EVERY_MAX" ] || every="$STARTUP_EVERY_MAX"
+        SU_GAP[$w]=$every
+    fi
+    ( "$bin" _startup "$id" "$w" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
     return 0
 }
 # kids_finish WIN WAC WAS: a Stop held for its children (@agent_kids_hold)
@@ -2234,9 +2287,10 @@ EOF
     # @agent_kid_since and @agent_seen_at (ids, digits and flags) with the
     # bare tokens, and @agent_kids_ask
     # (it carries a child's detail: free text) just before the free text.
-    # EXTERNAL SUBAGENTS add seven bare fields after @agent_seen_at:
+    # EXTERNAL SUBAGENTS add eight bare fields after @agent_seen_at:
     # @agent_kids_sub, @agent_key, the GLOBAL @agent_kids_any and
     # @agent_kid_orphan_at (kids_row's, see KIDS_FMT), @agent_spawn_id and @agent_spawn_mode (ids and words),
+    # @agent_kid_startup (NOT STARTED's mark: `-` or digits),
     # and @agent_turn_end ("<epoch> <id> <verdict>": tokens and spaces).
     # THE PUBLISHER's four ride after @agent_kid_orphan_at, bare tokens all:
     # @agent_busy (kids_row's BUSY when the publisher is live), @agent_motion
@@ -2245,7 +2299,7 @@ EOF
     # (kids_row's SHOW: a child the publisher calls needs-you asks).
     # @agent_ask_seen (a sanitized copy of a detail line) rides just before
     # @agent_detail: a raised ask's look writes once (the seen-it discharge).
-    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_turn_end}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
+    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
         fail_streak=$((fail_streak + 1))
         { [ "$fail_streak" -ge "$FAIL_LIMIT" ] && server_gone; } && exit 0
         sleep "$POLL_SECONDS"
@@ -2270,13 +2324,13 @@ EOF
     W_SEEN=(); W_PID=(); W_STATE=(); W_WAC=(); W_SINCE=(); W_WF=(); W_CUA=(); W_ROLL=(); W_REC=(); W_SUM=(); W_DET=()
     W_DK=(); W_DTXT=(); W_SESS=(); W_IDX=(); W_NAME=(); W_AK=()
     W_PEND=(); W_BORN=(); W_PRIOR=(); W_QUIET=(); W_PAUSED=(); W_ASKBG=(); W_SEENAT=(); W_ASKSEEN=(); W_LIMIT=(); W_KHOLD=(); W_KPAR=(); W_KSINCE=(); S_SLOT=(); S_VIS=(); S_ELIG=()
-    W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_TSTART=()
+    W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_TSTART=(); W_KSTARTUP=()
     wins=()
     lim_due=""
     any_motion=0   # some window's published @agent_motion: the chip pulses
     as_seen=""     # the global @agent_status_down as read
     kids_reset
-    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode tend sess widx wname kask askseen dtxt summary; do
+    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend sess widx wname kask askseen dtxt summary; do
         case "$win" in @*) ;; *) continue ;; esac
         case "$tty" in /dev/?*) ;; *) continue ;; esac
         [ -n "$lim_due" ] || lim_due="$ldue"
@@ -2308,7 +2362,7 @@ EOF
                 W_PEND[$win]="$pend"; W_BORN[$win]="$born"
                 W_KHOLD[$win]="$khold"; W_KPAR[$win]="$kpar"; W_KSINCE[$win]="$kksince"
                 W_KCHILD[$win]="$kchild"; W_SPAWN[$win]="$spid"; W_SPMODE[$win]="$spmode"
-                W_TEND[$win]="$tend"; W_TSTART[$win]="$ktstart"
+                W_TEND[$win]="$tend"; W_TSTART[$win]="$ktstart"; W_KSTARTUP[$win]="$kstartup"
             fi
             # Not part of the fast-path test above: a window holding only a
             # slot (or only a pending stamp) has nothing for the loop to do,
@@ -2509,6 +2563,8 @@ EOF
                 birth_hold=1
             fi
         fi
+        # NOT STARTED: a child that never began its turn 1 (startup_check).
+        [ -z "${W_SPAWN[$win]:-}" ] || startup_check "$win" "$state" "$pending"
         # DELEGATED CHILDREN: a tab abby-delegate marked (@agent_parent) whose
         # claude has not started is held off the GC like a birth, for
         # KIDS_START_GRACE s from @agent_kid_since (the reconcile stamps it
@@ -3041,6 +3097,7 @@ EOF
                 # PARENT collected here has no state now: the next plans
                 # orphan its children after KIDS_ORPHAN_GRACE (kids_plan).
                 gc_cmd+=(\; set-option -uw -t "$win" @agent_kid_orphan \; set-option -uw -t "$win" @agent_kid_orphan_at
+                         \; set-option -uw -t "$win" @agent_kid_startup
                          \; set-option -uw -t "$win" @agent_spawn_id
                          \; set-option -uw -t "$win" @agent_spawn_task \; set-option -uw -t "$win" @agent_spawn_mode)
                 tmux "${gc_cmd[@]}" 2>/dev/null

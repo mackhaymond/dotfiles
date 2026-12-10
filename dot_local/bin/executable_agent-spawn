@@ -26,11 +26,12 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn relink [--id ID] [--dry-run] [--wait S] [--layout F] [--sessions F] [--json]
         after a tmux restart: re-link parent/child tabs by harness session id
   agent-spawn _deliver ID          internal: the async "finished" wake message
+  agent-spawn _startup ID [WIN]    internal: the watcher's NOT STARTED check (a startup dialog)
   agent-spawn _title ID PANE       internal: a detached tab's task title, once its transcript can take it
   agent-spawn _exited ID STATUS    internal: the launch line's record of the harness's exit
   agent-spawn _notify-closed ID [--busy|--idle] [--result R] [--parent-closing]
 
-Every verb but _deliver/_exited/_notify-closed takes --parent PANE (the calling
+Every verb but _deliver/_startup/_exited/_notify-closed takes --parent PANE (the calling
 agent's pane; tmux-mcp passes its callerPane) and --json. `-` as the whole
 prompt or message reads it from stdin. JSON results carry id, harness,
 status, state, detail, reply, reply_source, truncated, result (the child's
@@ -49,6 +50,17 @@ failed "rate limited". result reads the latest turn (--turn N an earlier
 one). wait ends at once on needs-input or failed, even with --all; on a child
 whose latest turn was already collected it first gives a new turn
 AGENT_SPAWN_FOLLOWUP_GRACE (15) s to start.
+
+Not started: a child whose first turn has not begun, sitting on a startup
+dialog (trust, login, an update notice, a picker...) DIALOG_AFTER (5) s
+after the spawn, or on any other screen that is no prompt box
+AGENT_SPAWN_NOT_STARTED_AFTER (30) s after it (blank or loading: 60 s), is
+needs-input (10) "startup dialog: <its question>" / "not started: <first
+screen line>". The watcher's tick writes it on the tab (`_startup`) while
+the child is counted (its parent live, it visible), so it shows on the
+parent's NEEDS YOU card; like any child's ask it wakes nobody. The child's
+first turn, a prompt box on screen again, or the child no longer counted
+takes it back.
 
 Ownership: send, cancel, close, wait and result refuse a caller that resolves
 to an agent window other than the child's parent (13). A caller that resolves
@@ -172,7 +184,7 @@ KIDS_START_GRACE = 60
 # link), all cleared by detach.
 CHILD_OPTS = ("@agent_parent", "@agent_parent_pane", "@agent_child", "@agent_kid_since", "@agent_kid_orphan",
               "@agent_kid_orphan_at", "@agent_spawn_id", "@agent_spawn_task", "@agent_spawn_mode",
-              "@agent_spawn_result", "@agent_reply_at")
+              "@agent_spawn_result", "@agent_reply_at", "@agent_kid_startup")
 US = "\x1f"
 HARNESSES = ("claude", "abby", "codex", "opencode", "grok", "copilot", "agy")
 # --auto: each harness's own "don't ask me" flag (none known for opencode;
@@ -195,11 +207,45 @@ CANCEL_WAIT = float(os.environ.get("AGENT_SPAWN_CANCEL_WAIT") or 0.4)
 # A child that fires no hook may be sitting on a startup dialog (trust,
 # onboarding, login, a model or version notice): tmux-mcp's readBox treats
 # "no recognisable prompt box" as such; these are the dialogs' own words.
+# They only name the dialog for the detail line: NOT STARTED (below) catches
+# any screen that is not a prompt box, known words or not.
 DIALOG_RE = re.compile(
-    r"do you trust|trust (the files|this folder|the contents|this directory|this workspace)"
+    r"do you trust|trust (the files|this folder|the contents|this directory|this workspace|this project)"
+    r"|project you (created or one you )?trust|quick safety check"
     r"|yes, proceed|press enter to continue|select login method|choose the text style"
     r"|sign in with|log ?in to continue|update available|what's new in|choose (a|your) model"
     r"|allow .{0,20} to work in this folder|confirm folder trust", re.I)
+# NOT STARTED (docs §8 "A child that never starts"). A child's brief goes in
+# as its launch argument, so its first turn starts by itself once the
+# harness is up. One whose turn 1 has not started is asked about by the
+# watcher's tick (`_startup ID`, detached, throttled) and by wait/list:
+#   a known dialog (DIALOG_RE) DIALOG_AFTER s after the spawn, or any other
+#   screen that is no prompt box NOT_STARTED_AFTER s after it (a blank or
+#   still-loading one only after GRACE), is needs-input with what is on
+#   screen; a prompt box is not (the harness is up: wait's own GRACE rule).
+# `_startup` WRITES that ask on a COUNTED child (@agent_child set: @agent_state
+# needs-input, kind `startup` - agent-status reads it as a plain ask - and
+# @agent_kid_startup = the raise's epoch), so the parent's NEEDS YOU card,
+# wait, list and result all carry it, and takes it back (idle) when the
+# screen shows a box again or the child is no longer counted. The child's
+# own UserPromptSubmit (running) ends it. @agent_kid_startup `-` = settled,
+# never asked again.
+NOT_STARTED_AFTER = float(os.environ.get("AGENT_SPAWN_NOT_STARTED_AFTER") or 30)
+STARTUP_OPT = "@agent_kid_startup"
+# Box frames, as tmux-mcp's readBox finds them (no cursor here: shape only).
+# Claude / Copilot / agy: a `❯` / `>` row under a `─` rule with one below
+# (Claude's old box: `╭─` over `│ >`); codex: a bare `›` row; OpenCode: its
+# `╹▀▀▀` bottom edge; grok: a `╰─…╯` bottom edge. A numbered option row
+# (`❯ 1. Yes, I trust this folder`) is a menu, never a box.
+BOX_RULE = re.compile(r"^\s*[╭╰┌└]?[─━]{4,}")
+BOX_PROMPT = re.compile(r"^\s*[│┃]?\s*[❯>›](\s|$)")
+BOX_MENU = re.compile(r"^\s*[│┃]?\s*[❯>›]\s*\d+[.)]")
+BOX_CODEX = re.compile(r"^›(\s|$)")
+BOX_OPENCODE = re.compile(r"^ *╹▀{4,}")
+BOX_GROK = re.compile(r"^ *╰─.*╯\s*$")
+BOOTING = re.compile(r"\b(loading|starting|connecting|initiali[sz]ing|booting|warming up)\b", re.I)
+BARE_MENU = re.compile(r"^[❯>›]\s*(\d+[.)]\s*)?")
+FRAME_CHARS = "│┃╭╮╰╯─━═▀▄█▌▐╹╻|·•*✻✽✶✳✢ "
 
 
 class Fail(Exception):
@@ -268,11 +314,12 @@ def server_of(tm):
 # Identity and bookkeeping only: the child's status is its agent-status
 # record (row["rec"]). turn_end is read only for its id (the Record has none).
 ROW_FIELDS = ("start", "pane", "win", "spawn_id", "state", "turn_start", "turn_end", "kid_since", "result",
-              "reply_at", "kind", "harness", "key", "tty", "rollout", "record", "cwd")
+              "reply_at", "kind", "harness", "key", "tty", "rollout", "record", "startup", "cwd")
 ROW_FMT = US.join("#{%s}" % f for f in (
     "start_time", "pane_id", "window_id", "@agent_spawn_id", "@agent_state", "@agent_turn_start",
     "@agent_turn_end", "@agent_kid_since", "@agent_spawn_result", "@agent_reply_at", "@agent_kind",
-    "@agent_harness", "@agent_key", "pane_tty", "@agent_rollout", "@agent_record", "pane_current_path"))
+    "@agent_harness", "@agent_key", "pane_tty", "@agent_rollout", "@agent_record", "@agent_kid_startup",
+    "pane_current_path"))
 
 
 def pane_rows(tm):
@@ -1111,8 +1158,73 @@ def startup_dialog(tm, pane):
     o = tm.out("capture-pane", "-p", "-t", pane) or ""
     for line in o.splitlines():
         if DIALOG_RE.search(line):
-            return one_line(line, 80)
+            return one_line(bare_line(line), 80)
     return None
+
+
+def has_box(lines, kind):
+    """Does the screen show the harness's prompt box (shape only)?"""
+    for i, l in enumerate(lines):
+        if BOX_MENU.match(l):
+            continue
+        if BOX_OPENCODE.match(l) or BOX_CODEX.match(l) or (kind == "grok" and BOX_GROK.match(l)):
+            return True
+        if BOX_PROMPT.match(l) and any(BOX_RULE.match(x) for x in lines[max(0, i - 2):i]) \
+                and any(BOX_RULE.match(x) for x in lines[i + 1:i + 12]):
+            return True
+    return False
+
+
+def bare_line(l):
+    """L without frames, logo art or a menu row's `❯ 1.`; a question ends at
+    its `?` (Claude's trust prompt runs on into a parenthesis)."""
+    s = BARE_MENU.sub("", l.strip(FRAME_CHARS)).strip()
+    q = s.find("?")
+    return s[:q + 1] if q > 0 else s
+
+
+def screen_line(lines):
+    """The first meaningful line of a screen (a question first, then a
+    prompt ending in `:`): what a "not started" detail quotes."""
+    cands = [s for s in (bare_line(l) for l in lines) if sum(c.isalpha() for c in s) >= 3]
+    for end in ("?", ":"):
+        for s in cands:
+            if s.endswith(end):
+                return s
+    return cands[0] if cands else ""
+
+
+def startup_verdict(text, kind, age):
+    """NOT STARTED on one screen of a child whose turn 1 has not started,
+    AGE s after its spawn: (verdict, detail). verdict: dialog / screen (ask:
+    detail is the needs-input line), box (the harness is up), wait (too
+    early to say)."""
+    lines = [l.rstrip() for l in (text or "").splitlines()]
+    hits = [l for l in lines if DIALOG_RE.search(l)]
+    if hits:
+        if age < DIALOG_AFTER:
+            return "wait", None
+        pick = next((l for l in hits if "?" in l), None) \
+            or next((l for l in lines if l.rstrip().endswith("?")), None) or hits[0]
+        return "dialog", "startup dialog: " + one_line(bare_line(pick), 80)
+    if has_box(lines, kind):
+        return "box", None
+    line = screen_line(lines)
+    booting = not line or any(BOOTING.search(l) for l in lines)
+    if age < (max(GRACE, NOT_STARTED_AFTER) if booting else NOT_STARTED_AFTER):
+        return "wait", None
+    return "screen", "not started: " + (one_line(line, 80) if line else "nothing on screen %ds after the spawn" % age)
+
+
+def startup_ask(meta, row, tm, t):
+    """observe's read-only NOT STARTED: the needs-input detail for a child
+    whose turn 1 has not started, or None (a box, too early, not turn 1)."""
+    turns = meta.get("turns") or [{}]
+    if len(turns) != 1 or turns[0].get("idle_ok") or (row.get("startup") or "") == "-":
+        return None
+    sent = turns[0].get("sent_at") or meta.get("created") or t
+    kind = row.get("kind") or (meta.get("child") or {}).get("kind") or ""
+    return startup_verdict(tm.out("capture-pane", "-p", "-t", row["pane"]) or "", kind, int(t - sent))[1]
 
 
 def refresh(meta, row):
@@ -1304,9 +1416,15 @@ def observe_live(meta, row, tm=None, t=None):
     if fin == "limited" and fresh:
         return "failed", state, limited, ch
     if tm is not None and t - sent >= DIALOG_AFTER:
-        d = startup_dialog(tm, row["pane"])
+        # NOT STARTED: turn 1 on any screen that is no prompt box (what
+        # `_startup` writes on the tab, read here too so a wait does not
+        # hang on the watcher); a later turn on a known dialog only.
+        d = startup_ask(meta, row, tm, t) if len(turns) == 1 else None
+        if d is None and len(turns) > 1:
+            d = startup_dialog(tm, row["pane"])
+            d = d and "startup dialog: " + d
         if d:
-            return "needs-input", state, "startup dialog: " + d, ch
+            return "needs-input", state, d, ch
     if turn.get("idle_ok") and len(turns) == 1:
         # Adopted while idle, or resumed with no prompt: nothing was asked of
         # it, so a turn that never starts is not a failure. Its latest reply
@@ -2847,6 +2965,150 @@ def deliver_wake(a, m, tm, row, st, detail):
     return 0
 
 
+def notify_state():
+    """The STATE NOTICE (agent-tab-indicator.sh's notify_state): a write
+    that changed a window's @agent_state; the publisher and CuaNotch re-read.
+    AGENT_STATE_NOTICE overrides the name, empty posts nothing (tests)."""
+    name = os.environ.get("AGENT_STATE_NOTICE", "com.mackhaymond.tmux.agent-state")
+    if not name:
+        return
+    try:
+        subprocess.run(["notifyutil", "-p", name], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def tmux_word(s):
+    """S as one single-quoted word of a tmux command string (if-shell's)."""
+    return "'" + (s or "").replace("'", "’") + "'"
+
+
+# The tab's own fresh not-started shape, and NOT STARTED's own raise (its
+# stamp): the conditions every _startup write lands under (CONDITIONAL
+# WRITES, as the watcher's cas_write), so a turn the hooks start between our
+# read and our write is never painted over.
+FRESH_COND = ("#{&&:#{==:#{@agent_turn_start},},#{&&:#{==:#{@agent_pending},},"
+              "#{||:#{==:#{@agent_state},},#{==:#{@agent_state},idle}}}}")
+# A raise also needs the child COUNTED (@agent_child: its parent live, it
+# visible): an uncounted child's ask would be a NEEDS YOU row of its own.
+RAISE_COND = "#{&&:#{!=:#{@agent_child},},%s}" % FRESH_COND
+
+
+def ours_cond(mark):
+    return ("#{&&:#{==:#{@agent_turn_start},},#{&&:#{==:#{@agent_state},needs-input},"
+            "#{==:#{%s},%s}}}" % (STARTUP_OPT, mark))
+
+
+def startup_write(tm, win, cond, cmds, want):
+    """if-shell -F COND CMDS on WIN, then read back: did WANT
+    (state, startup mark) land?"""
+    o = tm.out("if-shell", "-F", "-t", win, cond, " ; ".join(cmds), ";",
+               "display-message", "-p", "-t", win, "#{@agent_state}" + US + "#{%s}" % STARTUP_OPT)
+    return o is not None and tuple(o.rstrip("\n").split(US, 1)) == want
+
+
+def settle_window(win, sid):
+    """No record or live row to judge WIN by (the record is gone, or its
+    server is not this one): settle it (`-`) on the caller's server so the
+    watcher stops asking, taking an ask of ours back to idle first. Only
+    while WIN still carries SID."""
+    if not re.match(r"^@\d+$", win or ""):
+        return
+    tm, t = Tmux(), now()
+    sid_c = "#{==:#{@agent_spawn_id},%s}" % sid
+    ours_c = ("#{&&:%s,#{&&:#{==:#{@agent_state},needs-input},#{&&:#{!=:#{%s},},#{!=:#{%s},-}}}}"
+              % (sid_c, STARTUP_OPT, STARTUP_OPT))
+    back = " ; ".join(["set-option -w -t %s @agent_state idle" % win,
+                       "set-option -w -t %s @agent_since %s" % (win, tmux_word("%d idle" % t)),
+                       "set-option -uw -t %s @agent_detail_kind" % win, "set-option -uw -t %s @agent_detail" % win])
+    tm.run("if-shell", "-F", "-t", win, ours_c, back, ";",
+           "if-shell", "-F", "-t", win, sid_c, "set-option -w -t %s %s -" % (win, STARTUP_OPT))
+
+
+def cmd_startup(a):
+    """NOT STARTED, written: the watcher's tick runs this (detached, now and
+    then) for a child whose turn 1 has not started. Raises needs-input with
+    what is on screen (only while the child is COUNTED: @agent_child, its
+    parent live and it visible; else it would be a NEEDS YOU row of its
+    own), updates its line, takes it back when a box shows or the child is
+    no longer counted, or settles the tab (`-`) so it is not asked again."""
+    m = load_meta(a.id)
+    if not m or m.get("detached_at"):
+        settle_window(a.win, a.id)
+        return 0
+    tm, rows = live_tm(m)
+    row = child_row(m, rows)
+    if row is None:
+        settle_window(a.win, a.id)
+        return 0
+    win, t = row["win"], now()
+    f = pane_fields(tm, win, ("@agent_pending", "@agent_child", "@agent_detail_kind", "@agent_detail")) or {}
+    mark, state, pending = row.get("startup") or "", row["state"], f.get("@agent_pending", "")
+    counted = bool(f.get("@agent_child"))
+    ours = state == "needs-input" and digits(mark) > 0
+    if digits(row["turn_start"]) or mark == "-":
+        return 0                        # started (the hooks own the state now), or settled
+    turns = m.get("turns") or []
+    t1 = turns[0] if turns else {}
+    applies = (len(turns) == 1 and not t1.get("idle_ok") and not t1.get("turn_start")
+               and t1.get("status") in (None, "pending", "running") and not death_of(m, row))
+    verdict, detail = "wait", None
+    if applies and (state in ("", "idle") or ours) and not (state == "idle" and pending):
+        age = int(t - (t1.get("sent_at") or m.get("created") or t))
+        kind = row.get("kind") or (m.get("child") or {}).get("kind") or ""
+        verdict, detail = startup_verdict(tm.out("capture-pane", "-p", "-t", win) or "", kind, age)
+        settle = verdict == "box" and age >= NOT_STARTED_AFTER
+    else:
+        settle = not applies
+    if detail and counted:
+        if ours and f.get("@agent_detail") == detail:
+            return 0
+        stamp = mark if ours else str(t)
+        cmds = ["set-option -w -t %s @agent_detail_kind startup" % win,
+                "set-option -w -t %s @agent_detail %s" % (win, tmux_word(detail))]
+        if not ours:
+            cmds = ["set-option -w -t %s @agent_state needs-input" % win,
+                    "set-option -w -t %s @agent_since %s" % (win, tmux_word("%d needs-input" % t)),
+                    "set-option -w -t %s %s %s" % (win, STARTUP_OPT, stamp)] + cmds
+        cond = ours_cond(mark) if ours else RAISE_COND
+        if not startup_write(tm, win, cond, cmds, ("needs-input", stamp)):
+            return 0
+        log_event(m["id"], "%s: %s" % ("not started, asked" if not ours else "not started, still", detail))
+        # The parent's card carries it (the reconcile, now); like any child's
+        # ask it wakes nobody (Mack answers it there; a wait returns 10).
+        kids_reconcile(tm)
+        notify_state()
+        return 0
+    if ours:
+        # The screen moved on without a turn (a box again), the child is no
+        # longer counted (its parent parked, gone, or it orphaned), or it is
+        # no longer ours to ask: idle, detail gone; the mark unset (asked
+        # again later, the reconcile restamps the start clock) or `-`.
+        nm = "-" if settle else ""
+        cmds = ["set-option -w -t %s @agent_state idle" % win,
+                "set-option -w -t %s @agent_since %s" % (win, tmux_word("%d idle" % t)),
+                "set-option -uw -t %s @agent_detail_kind" % win, "set-option -uw -t %s @agent_detail" % win,
+                ("set-option -w -t %s %s -" % (win, STARTUP_OPT)) if nm else "set-option -uw -t %s %s" % (win, STARTUP_OPT)]
+        if startup_write(tm, win, ours_cond(mark), cmds, ("idle", nm)):
+            why = "not counted: its parent is parked, gone or hidden" if detail and not counted \
+                else "a prompt box" if verdict == "box" else "no longer asked"
+            log_event(m["id"], "not started: the ask is over (%s)" % why)
+            kids_reconcile(tm)
+            notify_state()
+        return 0
+    if settle or (digits(mark) > 0 and verdict == "box"):
+        # Settled, or a box after an ask Mack already looked at (the seen
+        # discharge left it idle): the mark goes, and with it the ask's own
+        # detail when it is still the one on the tab.
+        cmds = [("set-option -w -t %s %s -" % (win, STARTUP_OPT)) if settle
+                else "set-option -uw -t %s %s" % (win, STARTUP_OPT)]
+        if digits(mark) > 0 and f.get("@agent_detail_kind") == "startup":
+            cmds += ["set-option -uw -t %s @agent_detail_kind" % win, "set-option -uw -t %s @agent_detail" % win]
+        tm.run("if-shell", "-F", "-t", win,
+               "#{&&:#{==:#{%s},%s},#{!=:#{@agent_state},needs-input}}" % (STARTUP_OPT, mark), " ; ".join(cmds))
+    return 0
+
+
 def first_user_text(path, limit=65536):
     """The text of the first real user record of a Claude transcript."""
     try:
@@ -3419,6 +3681,9 @@ def parser():
     s.add_argument("pane")
     s = sub.add_parser("_deliver")
     s.add_argument("id")
+    s = sub.add_parser("_startup")
+    s.add_argument("id")
+    s.add_argument("win", nargs="?", default="")
     s = sub.add_parser("_session-live")
     s.add_argument("sid")
     s = sub.add_parser("_exited")
@@ -3462,11 +3727,11 @@ def main(argv=None):
                 print("%s detached: %s %s is a standalone agent again (it gets a letter back)" % (
                     info["id"], info["pane"], info["window"]))
             return 0
-        if v in ("send", "cancel", "close", "result", "_deliver", "_exited", "_notify-closed") and not valid_id(a.id):
+        if v in ("send", "cancel", "close", "result", "_deliver", "_startup", "_exited", "_notify-closed") and not valid_id(a.id):
             raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
         return {"run": cmd_run, "wait": cmd_wait, "result": cmd_result, "list": cmd_list, "send": cmd_send,
                 "cancel": cmd_cancel, "close": cmd_close, "report": cmd_report, "whoami": cmd_whoami,
-                "relink": cmd_relink, "_deliver": cmd_deliver, "_title": cmd_title, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
+                "relink": cmd_relink, "_deliver": cmd_deliver, "_startup": cmd_startup, "_title": cmd_title, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
     except Fail as e:
         print("agent-spawn: %s" % e.msg, file=sys.stderr)
         return e.code

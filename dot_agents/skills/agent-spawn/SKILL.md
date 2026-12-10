@@ -180,7 +180,10 @@ nothing else to do.
 down). `wait --all` returns at once if any child asks or fails.
 
 **Statuses**: `done`, `needs-input` (a permission prompt or a startup dialog:
-Mack answers it, or you `send` an answer if it asked in words), `failed`
+Mack answers it, or you `send` an answer if it asked in words; a child that
+never began its task, held by a dialog or any screen that is no prompt box,
+reads "startup dialog: …" or "not started: <screen line>" and shows on your
+card too), `failed`
 (with its reason: `weekly reserve`, a limit, "not started", or `died: killed
 by SIGTERM at 17:15:33 (exit 143); last transcript record: …` when its
 harness exited mid-turn, which wakes you as `… died (…)`), `gone` (the tab

@@ -659,6 +659,30 @@ class KidsIndicatorTests(ao.OriginHarness):
         # The parent itself never goes yellow: readers surface the ask.
         self.assertEqual(self.wopt(p, "@agent_state"), "idle")
 
+    def test_child_first_prompt_ends_a_not_started_ask(self):
+        # NOT STARTED (agent-spawn _startup) raised the ask on a child held
+        # by a startup dialog; Mack answers the dialog, the harness submits
+        # the brief: the real UserPromptSubmit hook ends the ask.
+        p = self.make_child()
+        t0 = int(time.time()) - 30
+        for k, v in (("@agent_spawn_id", "s-nst1"), ("@agent_state", "needs-input"),
+                     ("@agent_since", "%d needs-input" % t0), ("@agent_detail_kind", "startup"),
+                     ("@agent_detail", "startup dialog: Is this a project you trust?"),
+                     ("@agent_kid_startup", str(t0))):
+            self.set_opt(k, v)
+        bash = "/opt/homebrew/bin/bash" if os.access("/opt/homebrew/bin/bash", os.X_OK) else "bash"
+        r = subprocess.run([bash, "-c", '. "$1" && kids_reconcile', "_", str(LIB)], env=self.env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wopt(p, "@agent_kids_ask"),
+                         TAB.join([self.win, "needs-input", "startup dialog: Is this a project you trust?"]))
+        self.prompt("read your brief", "u1")
+        self.assertEqual(self.opt("@agent_state"), "running")
+        self.assertRegex(self.opt("@agent_turn_start"), r"^\d+$")       # the watcher never asks again
+        self.assertNotEqual(self.opt("@agent_detail_kind"), "startup")
+        self.assertEqual(self.wopt(p, "@agent_kids_ask"), "")
+        self.assertEqual(self.wopt(p, "@agent_kids"), "1 1")
+
     def test_child_finish_is_seen_never_an_unseen_green(self):
         p = self.make_child()
         self.prompt("build it", "u1")
@@ -1379,6 +1403,85 @@ class KidsCodexChildTests(unittest.TestCase):
         self.assertEqual((c["@agent_detail_kind"], c["@agent_detail"]), ("fail", "turn aborted"))
         self.assertRegex(c.get("@agent_turn_end", ""), r"^\d+ - failed$")
         self.assertEqual(p.get("@agent_kids_ask"), "@2\tfailed\tturn aborted")   # surfaced on the parent
+
+
+class KidsNotStartedTests(unittest.TestCase):
+    """NOT STARTED: the watcher's tick asks agent-spawn `_startup ID` about a
+    child whose turn 1 never began (a startup dialog fires no hook), with
+    builtins only and throttled; never about one that started, settled
+    (`-`), is too fresh, or has a seen ask Mack is answering."""
+
+    def setUp(self):
+        self.f = FakeEnv(windows={}, panes=[])
+        self.addCleanup(self.f.close)
+        self.log = self.f.dir / "startup.log"
+        self.stub = self.f.dir / "agent-spawn"
+        self.stub.write_text('#!/bin/sh\necho "$*" >> "%s"\n' % self.log)
+        self.stub.chmod(0o755)
+
+    def run_ticks(self, kids, ticks=4, **env):
+        now = int(time.time())
+        base = {"@agent_kind": "claude", "@agent_parent": "@1", "@agent_parent_pane": "%1",
+                "@agent_child": "@1", "@agent_spawn_mode": "async"}
+        st = self.f.read()
+        st["windows"] = {"@1": jw.W("main", 1, **{"@agent_state": "idle", "@agent_kind": "claude",
+                                                  "@agent_since": "%d idle" % (now - 100)})}
+        st["panes"] = [{"window": "@1", "tty": "/dev/ttys901"}]
+        procs = "ttys901 4001 claude\n"
+        self.wins = {}
+        for i, (name, opts) in enumerate(kids.items(), start=2):
+            o = dict(base, **{"@agent_spawn_id": "s-" + name})
+            o.update({k: (v(now) if callable(v) else v) for k, v in opts.items()})
+            o = {k: v for k, v in o.items() if v is not None}
+            st["windows"]["@%d" % i] = jw.W("main", i, **o)
+            st["panes"].append({"window": "@%d" % i, "tty": "/dev/ttys9%02d" % i})
+            procs += "ttys9%02d %d claude\n" % (i, 4000 + i)
+            self.wins[name] = "@%d" % i
+        self.f.procs.write_text(procs)
+        self.f.state.write_text(json.dumps(st))
+        r = self.f.run("agent-tab-watcher.sh", timeout=10 + 2 * ticks, AGENT_TAB_WATCHER_MAX_TICKS=str(ticks),
+                       AGENT_SPAWN_BIN=str(self.stub), **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        time.sleep(0.5)                       # the detached runs
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def call(self, name):
+        return "_startup s-%s %s" % (name, self.wins[name])
+
+    def test_only_a_counted_child_still_not_started_is_asked_about(self):
+        lost = {"@agent_parent": "@99", "@agent_child": None}     # its parent is gone: not counted
+        calls = self.run_ticks({
+            "stuck": {"@agent_state": "idle", "@agent_kid_since": lambda t: str(t - 20),
+                      "@agent_since": lambda t: "%d idle" % (t - 20)},
+            "asking": {"@agent_state": "needs-input", "@agent_kid_startup": lambda t: str(t - 10),
+                       "@agent_since": lambda t: "%d needs-input" % (t - 10)},
+            "fresh": {"@agent_state": "idle", "@agent_kid_since": lambda t: str(t)},
+            "started": {"@agent_state": "running", "@agent_turn_start": lambda t: str(t - 20),
+                        "@agent_kid_since": lambda t: str(t - 20)},
+            "settled": {"@agent_state": "idle", "@agent_kid_since": lambda t: str(t - 20), "@agent_kid_startup": "-"},
+            "answering": {"@agent_state": "idle", "@agent_pending": lambda t: str(t - 5),
+                          "@agent_kid_since": lambda t: str(t - 20)},
+            "gateask": {"@agent_state": "needs-input", "@agent_turn_start": lambda t: str(t - 20)},
+            # Not counted: never raised; an ask of ours is asked about (taken back).
+            "lost": dict(lost, **{"@agent_state": "idle", "@agent_kid_since": lambda t: str(t - 20)}),
+            "lostask": dict(lost, **{"@agent_state": "needs-input", "@agent_kid_startup": lambda t: str(t - 10)}),
+        }, ticks=3)
+        # Three 1 s ticks: each one asked about once (the throttle), the rest never.
+        self.assertEqual(sorted(calls), sorted(self.call(n) for n in ("stuck", "asking", "lostask")))
+
+    def test_a_stuck_child_is_asked_again_after_the_throttle(self):
+        calls = self.run_ticks({"stuck": {"@agent_state": "", "@agent_kid_since": lambda t: str(t - 20)}},
+                               ticks=7)
+        self.assertEqual(calls, [self.call("stuck")] * 2)
+
+    def test_an_asking_child_is_checked_less_and_less_often(self):
+        # While it asks: STARTUP_EVERY_ASKED (here 2 s), then double the gap
+        # per check up to STARTUP_EVERY_MAX (8): checks at t0, t4 (then 8 s
+        # gaps) in ten ticks, never every 2 s (five).
+        calls = self.run_ticks({"asking": {"@agent_state": "needs-input", "@agent_kid_startup": lambda t: str(t - 10)}},
+                               ticks=10, AGENT_STARTUP_EVERY_ASKED="2", AGENT_STARTUP_EVERY_MAX="8")
+        self.assertIn(len(calls), (2, 3), calls)
+        self.assertEqual(set(calls), {self.call("asking")})
 
 
 @unittest.skipUnless(REAL_TMUX, "tmux executable required")

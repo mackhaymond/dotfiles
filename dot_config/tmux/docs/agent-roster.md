@@ -1402,9 +1402,16 @@ What `agent-ui sidebar` (CMD+B) draws and how it stays current. Code:
     does, and folds, collapses and gets cut as one. Its card is a pin's
     without the digit; the age slot says `kept 2d`. The full-screen
     overview ignores the keep (its deck is by state).
-  - **Protected like a pin**: settle.sh refuses it (`settle: kept`),
-    desk-sweep.sh never closes it (not a desk tab while `@agent_kept` is set;
-    `kept` when its session is in pins.json's `kept`), review skips it, and
+  - **Protected like a pin**: settle.sh never closes it as it is; ⌥W -
+    on a kept tab that is otherwise done ASKS (Mack 2026-12-10, "how am I
+    supposed to settle a kept tab if it won't let me?"): a menu `Kept:
+    <title>` on his client, `s` Let it go and settle (settle.sh again with
+    `--let-go`: every check runs again, and only once the last look before
+    the close passes does kept.sh's own `unkeep` let the keep go, so a
+    refused settle keeps it) or `k` Keep it (Escape too: nothing changes).
+    No client to ask: `settle: kept · prefix T lets it go`. A pin still
+    just refuses (`settle: pinned · prefix t unpins`). desk-sweep.sh never
+    closes it (not a desk tab while `@agent_kept` is set; `kept` when its session is in pins.json's `kept`), review skips it, and
     `pins.json` keeps it across a restore and park / unpark: a `kept` array
     beside `pins` (same fields, `at` = `@agent_kept`, and `asked` = its
     `@agent_kept_asked` when set, put back with it so a restore or ⌘Z
@@ -2367,7 +2374,12 @@ that parent is a live agent in a visible space), `@agent_kids` (`"<total>
 it). Drawing only: `@agent_spawn_task` (a child's one-line task, its row's
 title), `@agent_spawn_result` (`ready` / `read`: its ✓ green or dim) and
 `@agent_kid_orphan` (an ex-child's tag). The snapshot reads all of them in
-its one call (agent-ui `tmux.rs` FIELDS, 56).
+its one call (agent-ui `tmux.rs` FIELDS, 56). A child stuck before its first
+turn (a startup dialog, or any screen that is no prompt box) is written
+`needs-input` with detail kind `startup` ("startup dialog: …" / "not
+started: …") by agent-spawn's `_startup`, so it is an asking child like any
+other: its root's NEEDS YOU card, no allow/deny keys (docs/agent-tab-
+indicator.md §8, "A child that never starts").
 
 ```text
  NEEDS YOU                             2
