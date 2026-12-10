@@ -1295,6 +1295,33 @@ ask_detail() {
     printf '%s' "${d:-needs your input}"
 }
 
+# ccpage_note: on Mack's own prompt to a Claude tab that has shown a ccpage
+# page (the pane option @ccpage_session, set by ccpage's first show), tell
+# the model whether that PDF pane is up beside it right now, as one line of
+# prompt context on fd 3 (`ccpage status --hook`: open / hidden / closed, and
+# where replies belong in each case). Mack, 2026-12-09: "I need agents to
+# know if ccpage is currently open or not" (a study tab answered a plan in
+# the terminal with its pane open beside it; he had to say "render it").
+# Nothing for a tab that never used ccpage (one tmux read, no python).
+# SIGTERMed after 2 s; any failure prints nothing.
+ccpage_note() {
+    local cc="${CCPAGE_BIN:-$HOME/.local/bin/ccpage}" out pid wd line=""
+    [ -n "$pane" ] && [ -x "$cc" ] || return 0
+    [ -n "$(tmux show-options -pqv -t "$pane" @ccpage_session 2>/dev/null || true)" ] || return 0
+    out=$(mktemp "${TMPDIR:-/tmp}/agent-tab-ccpage.XXXXXX" 2>/dev/null) || return 0
+    "$cc" status --hook --pane "$pane" </dev/null >"$out" 2>/dev/null &
+    pid=$!
+    ( sleep 2; kill -TERM "$pid" ) </dev/null >/dev/null 2>&1 &
+    wd=$!
+    wait "$pid" 2>/dev/null || true
+    kill "$wd" 2>/dev/null || true
+    IFS= read -r line < "$out" 2>/dev/null || true
+    rm -f "$out" 2>/dev/null || true
+    case "$line" in
+        'ccpage pane: '*) printf '%s\n' "$line" >&3 2>/dev/null || true ;;
+    esac
+}
+
 # ask_run BUDGET ARGS... < STDIN: agent-turn-asks ARGS with this stdin,
 # SIGTERMed after BUDGET seconds (never KILL). Sets ask_rc (its exit status,
 # 2 when it is missing, 143 when stopped) and ask_line (its first line).
@@ -3982,6 +4009,10 @@ case "$mode" in
             if [ -n "$ctx_h" ] && [ "$ctx_h" != - ]; then ctx_who="@$ctx_h"; else ctx_who="another agent"; fi
             printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' \
                 "This turn was started by a message from $ctx_who, not by Mack. Mack will not be notified when you finish — his tab stays as it was. If your result needs Mack's own attention or a decision from him, call the tmux MCP tool \`notify_user\` with a one-line reason before you finish (fallback: run \`~/.config/tmux/scripts/agent-notify-user.sh \\\"<reason>\\\"\`). Don't use it for routine replies to $ctx_who." >&3 2>/dev/null || true
+        elif [ "$p_mack" = 1 ] && [ "$agent" = claude ]; then
+            # (plain text: Claude adds it to the prompt as hook context; the
+            # JSON above and this line never print together)
+            ccpage_note || true
         fi
         clear_pending "$win"
         # After the state write (it is what the user is waiting to see),
