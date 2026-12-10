@@ -912,6 +912,11 @@ def classify(resp):
     if first.startswith("held for"):
         return "held", first
     if first.startswith("sent to"):
+        # tmux-mcp checks that a Claude took a channel message (its
+        # transcript shows the <channel> event, 2026-12-10); "not confirmed"
+        # = it had no transcript to check, so it may not have landed.
+        if "not confirmed" in first:
+            return "unknown", first
         return "sent", first
     return "failed", first or "empty reply"
 
@@ -1181,7 +1186,14 @@ def finish_pause(client, prog, targets, unidentified):
     # tmux-mcp's "(channel down: pasted instead; …)": a Claude launched with
     # the channel lost its connection, so it got a paste (2026-12-04: one
     # sat held 41 s). Its tab wants a restart.
-    down = [t for t in targets if "channel down" in (t.get("detail") or "")]
+    # "(channel down: claude did not take the channel event, so it was resent
+    # by paste; …)": the channel went out but the Claude never took it (a
+    # deaf channel, 2026-12-09 17:53: the PAUSE vanished while "sent"), so
+    # tmux-mcp pasted the same PAUSE once. Delivered, and said so.
+    resent = [t for t in targets if "resent by paste" in (t.get("detail") or "")]
+    down = [t for t in targets if "channel down" in (t.get("detail") or "") and t not in resent]
+    if resent:
+        msg += " · channel dead, resent by paste: %s" % names(resent)
     if down:
         msg += " · channel down: %s" % names(down)
     msg += noid

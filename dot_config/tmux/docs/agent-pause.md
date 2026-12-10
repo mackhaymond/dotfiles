@@ -113,6 +113,56 @@ urgent and waits for a clear box as before.
 - **RESUME**: pick up from the noted next steps, and restart anything you
   stopped if you still need it.
 
+### "Sent" means the agent took it (2026-12-10)
+
+**Incident, 2026-12-09 17:53.** A press logged the PAUSE to `@child-startup-dialog-agent`
+(%3) as `sent … via channel (interrupted its running turn)`. The interrupt
+landed (the transcript has `[Request interrupted by user]` at 17:53:23.567), but
+the PAUSE text never reached the model: no `<channel>` event at all, so its two
+background subagents kept running and Mack had to type `pause pause pause`. The
+`c` that resumed the agent at 17:55:21 was typed at the keyboard (`promptSource:
+"typed"`, `origin: human`; tmux-mcp pasted nothing into %3 that minute), not a
+mangled PAUSE. Cause: that tab's channel had been deaf since 15:45. The Mac
+hibernated at 1 % battery (15:39); on waking, Claude's end of the channel's
+event stream timed out, its two reconnects got the MCP SDK's `409 Conflict`
+(tmux-mcp still held the old stream), and Claude gave up on the stream for good
+(its MCP log: `SSE GET-stream reconnection exhausted; leaving transport up`).
+tmux-mcp still saw the old stream as open, so for 15 hours every message to %3
+(13 progress relays, this PAUSE, the next morning's RESUME) went "via channel"
+into nothing and was reported sent. The interrupt-then-notify order was not at
+fault: earlier PAUSEs to the same tab went through the same path fine.
+
+**Fix, in tmux-mcp (one place, for every message, not only the pause key's):**
+
+- A second GET on a channel session replaces the stream tmux-mcp holds instead
+  of getting a 409, since Claude reopens its stream only after losing it. A
+  wake like 15:45's now reconnects on the first try.
+- Every channel send waits for Claude's own record of it: the session
+  transcript gains a `queue-operation` enqueue of the `<channel>` event (Claude
+  writes it on receipt, busy or idle: 824 of 824 deliveries over a week, all
+  within 0.66 s, p99 26 ms). Only that agent's OWN transcript counts (its
+  pid's current session per Claude's `~/.claude/sessions/<pid>.json`, which
+  follows `/clear`): this key sends the identical PAUSE to every working
+  agent at once, so a neighbour's copy in the same project folder must never
+  vouch for a deaf one. Not there within 3 s (polled every 50 ms on the
+  monotonic clock, so a lid closing mid-wait does not spend it; a normal send
+  costs about one poll): the connection is closed as a zombie and
+  the same message is **pasted once** (with the urgent Escape already done).
+  The reply's first line then carries `channel down: claude did not take the
+  channel event, so it was resent by paste; …`, and the toast says
+  `channel dead, resent by paste: <agent>`. A Claude that was in fact still
+  listening sees its stream end, reopens it and is re-adopted, so the next
+  message goes by channel again.
+- A Claude with no transcript to read (no registry entry, no path on its
+  record) cannot be checked: the message goes
+  by channel as before and the reply says `not confirmed: …`, which this
+  script counts as *unknown* (`n unconfirmed`), never plain sent.
+
+RESUME takes the same path, so it gets the same check. It cannot become two
+turns unless Claude takes the channel event more than 3 s late and the paste
+too, a case not seen in a week of deliveries. A tab whose channel is dead keeps
+getting pastes (`channel down`) until it is restarted; %3 needed one.
+
 ## The popup (opt-in)
 
 **Off by default** (Mack, 2026-10-19). The status lives in the sidebar's pause
@@ -935,6 +985,8 @@ an older tmux-mcp). The pure rules (`Units`:
 | token missing or rejected | `tmux-mcp token missing …` / `rejected the token …` | same as above |
 | agent-status missing or failing | `⏸ nothing paused: agent-status …` (`dry-run`: `cannot tell who is working: …`, exit 1) | nothing sent, nothing written |
 | a message went out but no reply came back (timeout after 60 s, reset, malformed HTTP) | `… · n unconfirmed (no reply…)` | counted as reached and saved (see the toggle rule) |
+| a Claude's channel did not take the PAUSE (a deaf channel, 2026-12-09) | `… · channel dead, resent by paste: labels` | tmux-mcp pasted it once: counted as sent |
+| tmux-mcp could not check a channel delivery (no transcript on the record) | `… · n unconfirmed …` | counted as reached and saved, as above |
 | some deliveries refused | `… · FAILED n: labels` | pause saves only the reached ones; resume keeps the failed ones for a retry (see "When a miss is dropped") |
 | a saved agent's pane is gone | `… · gone n: labels` | kept for a retry; dropped after 2+ misses spanning 60 s |
 | double press | `pause key busy` (the second press sends nothing) | untouched |

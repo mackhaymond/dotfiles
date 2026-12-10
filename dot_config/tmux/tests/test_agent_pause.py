@@ -146,6 +146,13 @@ class StubMcp:
                         "held": "held for @x (s:1.0, pane %s): its prompt box has a half-written draft in it." % p,
                         "chandown": "sent to @x (s:1.0, pane %s) (interrupted its running turn; channel "
                                     "down: pasted instead; if it persists, restart the tab)" % p,
+                        # tmux-mcp's channel send that the Claude never took
+                        # (its transcript never showed it): pasted once.
+                        "resent": "sent to @x (s:1.0, pane %s) (interrupted its running turn; channel "
+                                  "down: claude did not take the channel event, so it was resent by "
+                                  "paste; if it persists, restart the tab)" % p,
+                        "unconfirmed": "sent to @x (s:1.0, pane %s) via channel. not confirmed: no "
+                                       "transcript to check it against (interrupted its running turn)" % p,
                         "refuse": "refused: x has no agent session"}.get(how, "no pane " + p)
                 res = {"content": [{"type": "text", "text": text}]}
                 if how == "error":
@@ -888,6 +895,26 @@ class PauseKey(Harness):
         self.stub.reply = {}
         self.press()     # resume: no note
         self.assertNotIn("channel down", self.last_log()["message"])
+
+    def test_lost_channel_pause_is_resent_or_unconfirmed_never_plain_sent(self):
+        """2026-12-09 17:53: a PAUSE went "via channel" into a deaf channel
+        and was logged sent. tmux-mcp now checks the Claude took it: one it
+        never took is pasted once ("resent by paste"), still a pause, and
+        said so; one it could not check is "unconfirmed", never "sent"."""
+        a = self.window("running")
+        b = self.window("running")
+        self.stub.reply = {a: "resent", b: "unconfirmed"}
+        entry = self.press()
+        st = self.state()
+        self.assertEqual(sorted(t["pane_id"] for t in st["targets"]), sorted([a, b]))
+        res = {t["pane_id"]: t["result"] for t in entry["targets"]}
+        self.assertEqual(res, {a: "sent", b: "unknown"})
+        la = next(t["label"] for t in st["targets"] if t["pane_id"] == a)
+        self.assertIn(" · channel dead, resent by paste: %s" % AP.short(la), entry["message"])
+        self.assertNotIn("channel down:", entry["message"])   # said once, as resent
+        self.assertIn("1 unconfirmed", entry["message"])
+        # One message_agent call per agent: tmux-mcp did the resend, not us.
+        self.assertEqual(sorted(c["pane"] for c in self.stub.calls), sorted([a, b]))
 
     def test_all_failed_writes_no_state(self):
         a = self.window("running")
