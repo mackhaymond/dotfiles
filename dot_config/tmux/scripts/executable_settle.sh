@@ -2,7 +2,7 @@
 # settle.sh — the inbox's two jump keys (spaces.conf's `jump` table; the
 # merged inbox plan, 2026-12-04):
 #
-#   settle.sh settle --client CLIENT [--window WINDOW_ID]
+#   settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go]
 #       ⌥W -: SETTLE the tab: an agent that is done with (idle, done or
 #       failed, nothing of its own still out) closes into the ⌘Z backlog
 #       through closed-tabs.sh's own close (close-family: with idle subagents
@@ -42,23 +42,38 @@
 #                        you", "still working: ...", "paused: prefix P
 #                        resumes it", "rate-limited: ...", "just started"
 #   agent-status unavailable   the binary is missing or failed: never a guess
-#   pinned               @agent_pinned (prefix t unpins)
-#   kept                 @agent_kept, a KEPT tab (kept.sh; prefix T lets it go)
+#   pinned · prefix t unpins   @agent_pinned (pins are permanent on purpose)
 #   split tab            more than one pane: a close takes one pane, so it
 #                        would not settle the tab (close it the usual way)
 # Both verdicts come from ONE `agent-status batch` (contract §3, §4).
 # If the tab turned busy between the first read and the close (re-read right
 # before it), the close is skipped and the toast says why, `… · not closed`.
 #
+# A KEPT tab (@agent_kept, kept.sh) that passes every check above ASKS
+# instead of refusing (Mack, 2026-12-10: "how am I supposed to settle a kept
+# tab if it won't let me?"): a menu on the client, "Kept: <title>", with
+#   s  Let it go and settle   settle.sh again with --let-go
+#   k  Keep it                nothing changes (Escape too)
+# --let-go runs every check again (the menu may sit open a while) and only
+# once the last look before the close passes lets the keep go, through
+# kept.sh's own `unkeep` (pins.json sync, the notice, tick-next; its toast
+# silenced by --print), so a refused settle never drops the keep. Only
+# Mack's key in that menu passes --let-go. The menu cannot open (the client
+# is gone): `settle: kept · prefix T lets it go`.
+#
 # Always exits 0 and prints nothing for settle / next: run-shell shows a
 # nonzero exit or any output in the pane's view mode; everything is said
 # through notify.sh (never tmux display-message).
 #
-# Environment (tests): CLOSED_TABS_SH, AGENT_JUMP_SH (the scripts; default
-# beside this one, else ~/.config/tmux/scripts), NOTIFY_SH (default: the
+# Environment (tests): CLOSED_TABS_SH, AGENT_JUMP_SH, KEPT_SH (the scripts;
+# default beside this one, else ~/.config/tmux/scripts), NOTIFY_SH (default: the
 # server's @notify_sh), AGENT_FOCUS_NOTICE (the sidebar notice; set but empty:
 # none), SETTLE_TMUX_BIN (in place of tmux), AGENT_STATUS_BIN (default
-# ~/.local/bin/agent-status; it talks to $TMUX's server).
+# ~/.local/bin/agent-status; it talks to $TMUX's server). kept.sh's own
+# (KEPT_TMUX_BIN, KEPT_AGENT_UI, AGENT_UI_PINS, AGENT_STATE_NOTICE) pass
+# through to it; with SETTLE_TMUX_BIN set and KEPT_TMUX_BIN not, kept.sh
+# gets SETTLE_TMUX_BIN. The kept menu's item carries all of these into its
+# run-shell.
 
 set -uo pipefail
 
@@ -77,6 +92,7 @@ t() { "$TMUX_BIN" "$@"; }
 
 HERE="${BASH_SOURCE[0]%/*}"
 [ "$HERE" = "${BASH_SOURCE[0]}" ] && HERE=.
+SELF="$(cd "$HERE" && pwd)/${BASH_SOURCE[0]##*/}"
 
 # sibling NAME: NAME.sh beside this script (the chezmoi source spells it
 # executable_NAME.sh), else the installed one.
@@ -89,6 +105,7 @@ sibling() {
 }
 CLOSED_TABS_SH="${CLOSED_TABS_SH:-$(sibling closed-tabs)}"
 AGENT_JUMP_SH="${AGENT_JUMP_SH:-$(sibling agent-jump)}"
+KEPT_SH="${KEPT_SH:-$(sibling kept)}"
 # inbox_view / inbox_land (the INBOX view's landing, below).
 INBOX_LIB="$HERE/inbox-view-lib.sh"
 [ -r "$INBOX_LIB" ] || INBOX_LIB="$HOME/.config/tmux/scripts/inbox-view-lib.sh"
@@ -98,12 +115,13 @@ INBOX_VIEW_TMUX="$TMUX_BIN"
 
 mode="${1:-}"
 [ $# -gt 0 ] && shift
-client="" win="" except=""
+client="" win="" except="" let_go=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --client) client="${2:-}"; shift 2 || break ;;
         --window) win="${2:-}"; shift 2 || break ;;
         --except) except="${2:-}"; shift 2 || break ;;
+        --let-go) let_go=1; shift ;;
         *) echo "settle.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -197,8 +215,39 @@ $1 safe_to_close") || { echo "agent-status unavailable"; return; }
     fi
 }
 
+# sq: one shell word; tq: one double-quoted tmux word (kept.sh's own).
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+tq() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//\$/\\\$}"
+    printf '"%s"' "$s"
+}
+
+# reenter: this copy again, with the overrides a run-shell would not have.
+reenter() {
+    local p="env" v set val
+    for v in SETTLE_TMUX_BIN KEPT_TMUX_BIN KEPT_AGENT_UI KEPT_SH CLOSED_TABS_SH AGENT_JUMP_SH \
+             AGENT_STATUS_BIN NOTIFY_SH AGENT_FOCUS_NOTICE AGENT_STATE_NOTICE AGENT_UI_PINS XDG_STATE_HOME; do
+        eval "set=\${$v+x}"
+        if [ -n "$set" ]; then eval "val=\$$v"; p="$p $v=$(sq "$val")"; fi
+    done
+    printf '%s bash %s' "$p" "$(sq "$SELF")"
+}
+
+# kept_menu WIN LABEL: ask on the client whether to let the kept WIN go and
+# settle it (kept.sh's menu style). Status 1: the menu could not open.
+kept_menu() {
+    local cmd title
+    cmd="run-shell -b $(tq "$(reenter) settle --client $(sq "$client") --window $(sq "$1") --let-go >/dev/null 2>&1 || true")"
+    title="#[align=centre] Kept: ${2//#/##} "
+    t display-menu -c "$client" -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' -S 'fg=#fab387' \
+        -H 'bg=#45475a,fg=#cdd6f4,bold' -T "$title" -x C -y C \
+        "Let it go and settle" s "$cmd" \
+        "Keep it" k "" 2>/dev/null
+}
+
 do_settle() {
-    [ -n "$client" ] || { echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID]" >&2; exit 2; }
+    [ -n "$client" ] || { echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go]" >&2; exit 2; }
     if [ -z "$win" ]; then
         client_where || exit 0
         win="$cur_win"
@@ -216,9 +265,13 @@ do_settle() {
     else
         why=$(status_why "$wid")
         if [ -z "$why" ]; then
-            if [ -n "$pinned" ]; then why="pinned"
-            elif [ -n "$kept" ]; then why="kept"
+            # (The keep is asked about last: it is the only one Mack can
+            # lift from here, so it asks only when nothing else refuses.)
+            if [ -n "$pinned" ]; then why="pinned · prefix t unpins"
             elif [[ "$panes" =~ ^[0-9]+$ ]] && [ "$panes" -gt 1 ]; then why="split tab · close it the usual way"
+            elif [ -n "$kept" ] && [ "$let_go" = 0 ]; then
+                kept_menu "$wid" "$label" && exit 0
+                why="kept · prefix T lets it go"
             fi
         fi
     fi
@@ -231,17 +284,34 @@ do_settle() {
     # left: the close takes a while (snapshot, session lookup), and a jump
     # after it could pull the client back from wherever Mack went meanwhile.
     # Nothing returned: close in place and tmux lands the client.
-    local moved=0
+    local moved=0 now_id now_pinned now_kept
     go_next "$wid" && moved=1
     # The last look: an idle agent that just took a message (or a workflow,
-    # a pause, a busy subagent) is not killed mid-turn.
-    if [ "$(t display-message -p -t "$wid" '#{window_id}' 2>/dev/null)" != "$wid" ]; then
+    # a pause, a busy subagent) is not killed mid-turn; nor a tab pinned or
+    # kept meanwhile (a keep only --let-go, Mack's answer, lets go).
+    IFS="$US" read -r now_id now_pinned now_kept <<<"$(t display-message -p -t "$wid" "#{window_id}${US}#{@agent_pinned}${US}#{@agent_kept}" 2>/dev/null)"
+    if [ "$now_id" != "$wid" ]; then
         say warn "settle: that tab is gone"; exit 0
     fi
     why=$(status_why "$wid")
+    if [ -z "$why" ]; then
+        if [ -n "$now_pinned" ]; then why="pinned · prefix t unpins"
+        elif [ -n "$now_kept" ] && [ "$let_go" = 0 ]; then why="kept · prefix T lets it go"
+        fi
+    fi
     if [ -n "$why" ]; then
         say warn "settle: $why · not closed"
         exit 0
+    fi
+    # --let-go: every check passed again, so the keep goes now (kept.sh's
+    # own unkeep: pins.json, the notice, tick-next), never before.
+    if [ -n "$now_kept" ]; then
+        KEPT_TMUX_BIN="${KEPT_TMUX_BIN:-${SETTLE_TMUX_BIN:-}}" \
+            bash "$KEPT_SH" unkeep "$wid" --client "$client" --print </dev/null >/dev/null 2>&1
+        if [ -n "$(t display-message -p -t "$wid" '#{@agent_kept}' 2>/dev/null)" ]; then
+            say error "settle: couldn't let $label go · not closed"
+            exit 0
+        fi
     fi
 
     # Nothing returned, in the INBOX view: a client on the tab (or on a
@@ -272,7 +342,7 @@ case "$mode" in
     settle) do_settle ;;
     next) do_next ;;
     pick) pick_returned $except ;;
-    *) echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] | next --client CLIENT | pick [--except WINDOW_ID]" >&2
+    *) echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go] | next --client CLIENT | pick [--except WINDOW_ID]" >&2
        exit 2 ;;
 esac
 exit 0

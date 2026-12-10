@@ -2,7 +2,8 @@
 unkeep / toggle / confirm / pin, the question's menu, the tick (one toast per
 asking episode) and its two hooks (snooze.sh wake-due starts it when its
 tick-next is due; prefix T in spaces.conf), plus the protection a kept tab
-gets: settle.sh refuses it, desk-sweep.sh never closes it.
+gets: settle.sh asks first (a menu: let it go and settle, or keep it; only
+its --let-go lets the keep go), desk-sweep.sh never closes it.
 
 Live, on a PRIVATE tmux server (`tmux -L <unique> -f /dev/null`, its socket
 under a short private TMUX_TMPDIR, killed in cleanup); HOME and
@@ -363,18 +364,113 @@ class Tick(Base):
 
 @unittest.skipUnless(TMUX and shutil.which("jq"), "tmux / jq not installed")
 class Settle(Base):
-    def test_settle_refuses_a_kept_tab(self):
+    """settle.sh on a kept tab: it asks (a menu on the client) instead of
+    refusing, and only --let-go (the menu's item) lets the keep go, after
+    every check passed again. agent-status is a stub: safe and idle unless
+    $STATUS_BUSY names a file that exists (then: still working)."""
+    STATUS = ("#!/bin/bash\ncat >/dev/null\n"
+              "if [ -e \"${STATUS_BUSY:-/nonexistent}\" ]; then printf '0\\trunning\\t\\n1\\t\\t\\n1\\t\\tstill working: turn running\\n'\n"
+              "else printf '0\\tidle\\t\\n1\\t\\t\\n0\\t\\t\\n'; fi\n")
+
+    def setUp(self):
+        super().setUp()
         st = Path(self.tmp, "agent-status")
-        # A safe, idle agent with no busy family: only the keep stops it.
-        st.write_text("#!/bin/bash\ncat >/dev/null\nprintf '0\\tidle\\t\\n1\\t\\t\\n0\\t\\t\\n'\n")
+        st.write_text(self.STATUS)
         st.chmod(0o755)
+        self.busy = Path(self.tmp, "busy")
+        # closed-tabs.sh stand-in: close-family kills the pane's window.
+        closer = Path(self.tmp, "closed-tabs")
+        closer.write_text(f'#!/bin/bash\n[ "$1" = close-family ] && "{TMUX}" -L {self.sock} -f /dev/null kill-window -t "$2"\nexit 0\n')
+        closer.chmod(0o755)
+        self.senv = dict(AGENT_STATUS_BIN=str(st), STATUS_BUSY=str(self.busy), CLOSED_TABS_SH=str(closer),
+                         SETTLE_TMUX_BIN=str(self.bin / "tmux"))
+
+    def settle(self, w, *more, client="/dev/ttys999", **env):
+        r = subprocess.run(["bash", str(SETTLE), "settle", "--client", client, "--window", w, *more],
+                           env=self.script_env(**{**self.senv, **env}), capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def alive(self, w):
+        return w in self.t("list-windows", "-a", "-F", "#{window_id}").split()
+
+    def texts(self):
+        return [t[-1] for t in self.toasts()]
+
+    def test_a_kept_tab_asks_instead_of_refusing(self):
+        w = self.agent("Kept and #done", agent_kept=self.now)
+        self.settle(w)
+        [m] = self.menus()
+        self.assertEqual(m[m.index("-c") + 1], "/dev/ttys999")
+        self.assertEqual(m[m.index("-T") + 1], "#[align=centre] Kept: Kept and ##done ")
+        labels = [x for x in m if x in ("Let it go and settle", "Keep it")]
+        self.assertEqual(labels, ["Let it go and settle", "Keep it"])
+        self.assertEqual([m[m.index(l) + 1] for l in labels], ["s", "k"])
+        go = m[m.index("Let it go and settle") + 2]
+        self.assertTrue(go.startswith("run-shell -b "), go)
+        self.assertIn(f"--window '{w}' --let-go", go)
+        self.assertEqual(m[m.index("Keep it") + 2], "", "Keep it: nothing runs")
+        # Asking changed nothing: still kept, still open, no toast.
+        self.assertEqual((self.opt(w, "@agent_kept"), self.alive(w), self.texts()), (str(self.now), True, []))
+        # Both items parse as tmux commands (a quoting slip fails silently in a menu).
+        f = Path(self.tmp, "items.conf")
+        f.write_text(go + "\n")
+        self.t("source-file", "-n", str(f))
+        # The item, run as tmux would (in the foreground): let go, then settled.
+        f.write_text("run-shell " + go.removeprefix("run-shell -b ") + "\n")
+        self.t("source-file", str(f))
+        self.assertFalse(self.alive(w))
+        self.assertEqual(self.texts(), ["settled Kept and ##done · ⌘Z undoes"], "no `let go` toast of its own")
+
+    def test_let_go_unkeeps_then_closes(self):
+        w = self.agent("Done with it", agent_kept=self.now, agent_kept_asked=self.now)
+        self.settle(w, "--let-go")
+        self.assertFalse(self.alive(w))
+        self.assertEqual(self.menus(), [])
+        self.assertEqual(self.texts(), ["settled Done with it · ⌘Z undoes"])
+        # Through kept.sh's own unkeep: it re-armed tick-next (an hour on).
+        self.assertAlmostEqual(self.next_at() or 0, int(time.time()) + 3600, delta=60)
+
+    def test_let_go_on_a_tab_that_is_no_longer_settleable_keeps_the_keep(self):
+        w = self.agent("Busy again", agent_kept=self.now)
+        self.busy.touch()
+        self.settle(w, "--let-go")
+        self.assertTrue(self.alive(w))
+        self.assertEqual(self.opt(w, "@agent_kept"), str(self.now))
+        self.assertEqual(self.texts(), ["settle: still working: turn running"])
+        # Turned busy between the first look and the last (agent-jump runs in
+        # between): refused there too, the keep untouched.
+        self.busy.unlink()
+        jump = Path(self.tmp, "busy-jump")
+        jump.write_text(f'#!/bin/bash\ntouch "{self.busy}"\nexit 0\n')
+        jump.chmod(0o755)
+        self.settle(w, "--let-go", AGENT_JUMP_SH=str(jump))
+        self.assertTrue(self.alive(w))
+        self.assertEqual(self.opt(w, "@agent_kept"), str(self.now))
+        self.assertEqual(self.texts()[-1], "settle: still working: turn running · not closed")
+        # Split: refused, kept.
+        self.busy.unlink()
+        self.t("split-window", "-d", "-t", w, "sleep 600")
+        self.settle(w, "--let-go")
+        self.assertEqual(self.texts()[-1], "settle: split tab · close it the usual way")
+        self.assertEqual(self.opt(w, "@agent_kept"), str(self.now))
+        self.assertEqual(self.menus(), [])
+
+    def test_a_pin_never_asks(self):
+        # (A tab is one or the other; were both set, the pin wins.)
+        w = self.agent("Pinned", agent_pinned=1, agent_kept=self.now)
+        for more in ((), ("--let-go",)):
+            self.settle(w, *more)
+        self.assertEqual(self.texts(), ["settle: pinned · prefix t unpins"] * 2)
+        self.assertEqual((self.alive(w), self.opt(w, "@agent_kept"), self.menus()), (True, str(self.now), []))
+
+    def test_no_client_to_ask_says_the_way_out(self):
         w = self.agent("Kept and done", agent_kept=self.now)
-        env = self.script_env(AGENT_STATUS_BIN=str(st), AGENT_FOCUS_NOTICE="", CLOSED_TABS_SH="/nonexistent")
-        r = subprocess.run(["bash", str(SETTLE), "settle", "--client", "/dev/ttys999", "--window", w], env=env,
-                           capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.toasts()[-1][-1], "settle: kept")
-        self.assertIn(w, self.t("list-windows", "-a", "-F", "#{window_id}").split())
+        # The real tmux ($TMUX is this server): no client /dev/ttys999, so
+        # the menu cannot open.
+        self.settle(w, SETTLE_TMUX_BIN="tmux")
+        self.assertEqual(self.texts(), ["settle: kept · prefix T lets it go"])
+        self.assertTrue(self.alive(w))
+        self.assertEqual(self.opt(w, "@agent_kept"), str(self.now))
 
 
 class Shape(unittest.TestCase):

@@ -193,7 +193,7 @@ class Keys(ts.Server):
             (self.agent("main", "running", "busy"), "settle: still working: turn running"),
             (self.agent("main", "paused", "held"), "settle: paused: prefix P resumes it"),
             (self.agent("main", "needs-input", "asks"), "settle: needs you"),
-            (self.agent("main", "idle", "kept", pinned=1700000000), "settle: pinned"),
+            (self.agent("main", "idle", "pinned", pinned=1700000000), "settle: pinned · prefix t unpins"),
             # Work still out whatever the state says (review 1).
             (self.agent("main", "done", "fleet", workflow=1), "settle: still working: own background work out"),
             # A seen gate (idle + a fresh @agent_pending) is a question, not work.
@@ -337,6 +337,70 @@ class Keys(ts.Server):
         self.assertEqual(self.history(), [])
         self.assertEqual(self.on("#{window_id}"), ret)
         self.assertEqual(self.toasts()[-1], "settle: still working: turn running · not closed")
+
+    # -- a kept tab asks first (Mack, 2026-12-10) -------------------------
+    def attach(self, session="main"):
+        """The harness's client, its output also kept (the last 256 KB in
+        self.screen) so a test can see a menu drawn: tmux has no format
+        that says a menu is open."""
+        self.screen = bytearray()
+        real_read = os.read
+        def read(fd, n):
+            b = real_read(fd, n)
+            if fd == getattr(self, "fd", None):
+                self.screen += b
+                del self.screen[:-262144]
+            return b
+        ts.os.read = read             # the drain thread reads through ts.os
+        self.addCleanup(setattr, ts.os, "read", real_read)
+        super().attach(session)
+
+    def drawn(self, text):
+        return text.encode() in bytes(self.screen)
+
+    def kept_tab(self, title):
+        a = self.agent("main", "idle", title, kept=int(time.time()))
+        self.go(a)
+        self.drawn_quiet()
+        self.screen.clear()
+        self.key("M-w", "-")
+        self.wait(lambda: self.drawn("Let it go and settle") and self.drawn("Keep it")
+                  and self.drawn(f"Kept: {title}"), True, timeout=10)
+        self.drawn_quiet()
+        # Asking changed nothing.
+        self.assertTrue(self.alive(a))
+        self.assertEqual(self.t("show", "-wqv", "-t", a, "@agent_kept") != "", True)
+        self.assertEqual(self.history(), [])
+        return a
+
+    def test_option_w_dash_on_a_kept_tab_asks_and_s_lets_it_go_and_settles(self):
+        a = self.kept_tab("kept and done")
+        n = len(self.toasts())
+        self.key("s")
+        self.wait(lambda: self.alive(a), False, timeout=20)
+        self.wait(lambda: [e["label"] for e in self.history()], ["kept and done"], timeout=10)
+        self.wait(lambda: "settled kept and done · ⌘Z undoes" in self.toasts(), True, timeout=10)
+        self.assertFalse(any(t.startswith("let go of") for t in self.toasts()[n:]), self.toasts())
+        # Through kept.sh's own unkeep (it re-armed its tick).
+        self.assertTrue(Path(self.env["XDG_STATE_HOME"], "tmux-kept", "tick-next").exists())
+
+    def test_option_w_dash_on_a_kept_tab_k_or_escape_keeps_it(self):
+        for key in ("k", "Escape"):
+            with self.subTest(key=key):
+                a = self.kept_tab(f"still need it {key}")
+                kept = self.t("show", "-wqv", "-t", a, "@agent_kept")
+                self.key(key)
+                time.sleep(0.5)
+                self.drawn_quiet()
+                # The menu is gone: a key goes to the pane again, not the menu
+                # (an `s` now would have settled it).
+                self.key("s")
+                time.sleep(1.0)
+                self.assertTrue(self.alive(a))
+                self.assertEqual(self.t("show", "-wqv", "-t", a, "@agent_kept"), kept)
+                self.assertEqual(self.on("#{window_id}"), a)
+                self.assertEqual(self.history(), [])
+                self.assertFalse(any("settle" in t for t in self.toasts()), self.toasts())
 
     def test_the_key_refuses_a_working_agent(self):
         a = self.agent("main", "running", "still going")

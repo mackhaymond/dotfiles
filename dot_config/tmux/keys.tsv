@@ -32,7 +32,7 @@ Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
-Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, kept, home, kids busy · nothing returned, inbox view: lands where you came from, else the next row
+Jump	⌥W -	Settle this finished agent: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, home, kids busy; a kept tab asks first (s: let it go and settle · k: keep) · nothing returned, inbox view: lands where you came from, else the next row
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
 Jump	⌥W ⇥	Overview: every agent, what it's doing, ETR and %	jump	Tab	←→↑↓ ⇥ move · a-z selects · ⏎ jumps · / routes · ⇧X cleans leftovers · esc or ⌥W ⇥ closes · LEFTOVERS and the MACHINE line (cpu · mem · battery) at the bottom
 Jump	⌥W ⇥ then /	Overview: route an ask from its bottom line			the text goes to `route` as typed: @k … · space: … · new: … · bare text = new desk tab · ⏎ sends · esc cancels · route's answer shows on that line
@@ -119,7 +119,7 @@ Agent menu	␣ s	Park it
 Agent menu	␣ z	Snooze it
 Agent menu	␣ x	Close it
 Agent menu	␣ p	Pin / unpin it
-Agent menu	␣ k	Keep / unkeep it			KEPT: protected like a pin, no digit, asks after 3 days
+Agent menu	␣ k	Keep / unkeep it			KEPT: protected like a pin (⌥W - asks before settling it), no digit, asks after 3 days
 Agent menu	␣ d	Its uncommitted diff
 Agent menu	␣ v	Preview its pane
 Agent menu	␣ r	Restart the tab watcher			the sidebar's red ⟳ does the same

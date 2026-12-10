@@ -36,7 +36,8 @@
 # btop-popup, pending, @space_hidden), a space's home, a shell (no
 # @agent_state), a delegated child (@agent_child).
 #
-# PROTECTION while kept is a pin's: settle.sh refuses it, desk-sweep.sh never
+# PROTECTION while kept is a pin's: settle.sh asks first (its menu's "Let
+# it go and settle" runs `unkeep` here, then closes), desk-sweep.sh never
 # closes it, review leaves it, and agent-ui's pins.json keeps it (its `kept`
 # array) across a restore or a ⌘Z reopen. Every change runs `agent-ui pin
 # sync` (the file follows at once, sidebar or not) and posts the agent-state
