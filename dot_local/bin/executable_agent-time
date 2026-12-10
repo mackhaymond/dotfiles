@@ -57,9 +57,38 @@ MEASURED TIME = start..done, minus
     (their SubagentStop lines give each run's span) and the part up to the
     last sign of life (a progress report, the session's relayed subagent
     reports, an etr checkpoint) count: an interrupted turn writes no Stop line.
-  - laptop sleep: mac-vitals "gap" events (no sample for a while).
+    Signs of life count only through stretches where each follows the one
+    before within WAKE_GAP_MAX_S (a report after a silent night is not a
+    night of work).
+  - laptop sleep: mac-vitals "gap" events (no sample for a while), found by
+    absolute path (tmux-mcp's PATH has no ~/.local/bin).
+  - paused: the pause key's log (agent-pause.py, ~/.local/state/agent-pause/
+    log): from the session's PAUSE reply to the RESUME that reached it.
   A subagent's own task, or a session with no turn lines (another harness),
-  is measured as wall-clock minus sleep.
+  is measured as wall-clock minus sleep and pauses (its session's).
+  Child ETRs age, and `list` shows ages, in awake, unpaused time.
+
+ONE OPEN JOB PER TAB: an explicit `start` of a job while its tab has an open
+job is a NEW task only if one of Mack's prompts reached the session since
+that job was last described (an auto_open, auto_continue, or an auto_reopen
+listing what was still out), or the session has no hook lines at all
+(another harness). Then the open job closes first (why "next task"; its
+children still out move to the new job; a tab child's stays a tab child's).
+Otherwise `start` only describes the open job again (kind, size, desc; its
+elapsed time and pace are kept). The hooks' own auto_open already closed the
+previous job. Applied at load, so an old log's stacked jobs resolve too.
+
+A STOPPED SUBAGENT (killed, TaskStop'd at a pause: no SubagentStop) is
+abandoned as stopped, out of the data, once its unit shows no sign of life
+(its transcript, a report, a checkpoint) for UNIT_QUIET_S of awake time
+(UNIT_QUIET_NOTX_S with no transcript found), or when the agent is resumed
+into a new round without having stopped. A SubagentStop that still comes,
+or any sign of life (its own report or etr, its transcript written), revives
+it (a revive line); it is then measured over its whole span.
+mac-vitals is asked once per run (a week back), 3 s at most, 250 ms on the
+progress tool's clock (etr); a failure means no sleep known for that run.
+A pause ends at the RESUME line naming the agent (its paused_at within 5 s
+of the press), or earlier at the session's first sign of work.
 
 ESTIMATE. log(minutes) = sum of effects of the task's features (level, size,
 kind, agents bucket, harness, model). Each effect is a ridge (shrinkage) fit
@@ -99,7 +128,9 @@ Reads: ~/.local/state/agent-progress/{log,compliance}.jsonl ($AGENT_PROGRESS_LOG
 $AGENT_PROGRESS_COMPLIANCE), mac-vitals. Test hooks: AGENT_TIME_NOW (epoch s),
 AGENT_TIME_SELF (JSON {win,sid,harness,agent_id,turn_start,parent_win,model}),
 AGENT_TIME_SLEEP (JSON [[start,end],...]; "" = no sleep lookup),
-AGENT_TIME_WINDOWS (JSON list of live tmux window ids; "" = unknown).
+AGENT_TIME_WINDOWS (JSON list of live tmux window ids; "" = unknown),
+AGENT_TIME_PAUSE_LOG (the pause key's log), AGENT_TIME_PROJECTS (Claude's
+transcripts root, for subagent liveness).
 
 Exit: 0 ok; 2 usage; 1 no such task / nothing open.
 """
@@ -138,7 +169,11 @@ AUTO_W = 0.5                          # weight of an auto job the agent never de
 CACHE_VERSION = 2
 ETR_FINALIZE_S = 0.3                  # etr (on the progress tool's clock) finalizes for at most this long
 WAKE_GAP_MAX_S = 30 * 60             # a non-Mack wake vouches for at most this much idle
+                                     # (and two signs of life further apart than this are not one stretch of work)
 SLEEP_LEAD_S = 300                   # a mac-vitals gap starts at the last sample before sleep
+UNIT_QUIET_S = 30 * 60               # an open unit with no sign of life (transcript, report) this long, awake: stopped
+UNIT_QUIET_NOTX_S = 2 * 3600         # ... when its transcript cannot be found (reports only)
+PAUSE_WIND_S = 600                   # a paused agent stops within this of the press (its PAUSE reply turn)
 MIN_MIN = 0.25
 PACE_MIN_DP = 5.0                    # pace needs this many points of pct seen inside the task ...
 PACE_MIN_MIN = 0.5                   # ... over at least this many active minutes
@@ -192,7 +227,42 @@ def compliance_log():
         os.path.dirname(progress_log()), "compliance.jsonl")
 
 
+def pause_log():
+    """agent-pause.py's log (prefix P): JSON lines with ts (ISO), mode
+    pause / resume / void and targets [{session_id, window_id}]."""
+    return os.environ.get("AGENT_TIME_PAUSE_LOG") or os.path.join(
+        os.environ.get("AGENT_PAUSE_STATE_DIR") or os.path.expanduser("~/.local/state/agent-pause"), "log")
+
+
+def projects_dir():
+    """Claude's transcripts: <projects>/<project>/<sid>/subagents/agent-<id>.jsonl."""
+    return os.environ.get("AGENT_TIME_PROJECTS") or os.path.expanduser("~/.claude/projects")
+
+
+_RJ = {}  # read-only logs read more than once per run: (path) -> (sig, rows)
+
+
 def read_jsonl(path):
+    """The dicts of a JSON-lines file ([] if missing). The progress and
+    compliance logs (read many times per run, never written here) are cached
+    while their size and mtime hold; never tasks.jsonl."""
+    cache = not path.endswith("tasks.jsonl")
+    if cache:
+        try:
+            st = os.stat(path)
+            sig = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            sig = None
+        hit = _RJ.get(path)
+        if sig is not None and hit and hit[0] == sig:
+            return hit[1]
+    out = _read_jsonl(path)
+    if cache and sig is not None:
+        _RJ[path] = (sig, out)
+    return out
+
+
+def _read_jsonl(path):
     out = []
     try:
         with open(path, errors="replace") as f:
@@ -407,6 +477,91 @@ def _link_tab_child(t, tasks):
         t["parent"] = max(ups, key=lambda j: j["ts"])["id"]
 
 
+def _same_tab(a, b):
+    """Two tab tasks of one tab: the same session, or (either lacks a
+    session) the same window."""
+    if a.get("sid") and b.get("sid"):
+        return a["sid"] == b["sid"]
+    return bool(a.get("win") and a.get("win") == b.get("win"))
+
+
+_FOLD = {"mack": {}, "hooked": set(), "alias": {}}  # filled by load_tasks
+NOT_MACK = {"prompt", "bg", "parent", "work", "life", "report"}  # auto_reopen whys that are not his prompt
+
+
+def _is_mack_prompt(ev):
+    """A hook line written for Mack's own prompt: a job's auto_open, an
+    auto_continue, or an auto_reopen whose why lists what was still out
+    (progress-hooks.ts: a follow-up that is not his says prompt/bg/parent/
+    work; agent-time's own say life/report)."""
+    e = ev.get("ev")
+    if e == "auto_open":
+        return ev.get("level") == "job"
+    if e == "auto_continue":
+        return True
+    if e == "auto_reopen":
+        return bool(set(ev.get("why") or []) - NOT_MACK)
+    return False
+
+
+def _relabel(t, ev):
+    """Fold a label (or a repeated start's description) into task t."""
+    for k in ("desc", "level", "parent", "win", "est", "tab_child"):
+        if ev.get(k) is not None:
+            t[k] = ev[k]
+    if ev.get("features"):
+        t["features"] = {**(t.get("features") or {}), **{k: v for k, v in ev["features"].items()
+                                                         if v is not None}}
+        t["labeled"] = True
+    if ev.get("desc") is not None or ev.get("features"):
+        t["labeled_at"] = float(ev["ts"])
+
+
+def relabel_target(tasks, t):
+    """The open job a new `start` of a job in this tab only DESCRIBES AGAIN,
+    or None (then it is a new task: _supersede). A start is a new task only
+    if one of Mack's prompts reached the session since its open job was last
+    described (or the session has no hooks at all: another harness, where
+    nothing else marks a new ask). Else it re-describes the job in hand:
+    kind, size and description change, elapsed time and pace are kept."""
+    js = [j for j in tasks.values() if j["status"] == "open" and not j.get("agent_id") and _jobish(j)
+          and j["id"] != t.get("id") and _same_tab(j, t)]
+    if not js:
+        return None
+    j = max(js, key=lambda x: x["ts"])
+    sid = t.get("sid") or j.get("sid")
+    if not sid or sid not in _FOLD["hooked"]:
+        return None
+    seen = j.get("labeled_at") if j.get("labeled") else float(j["ts"])
+    return j if _FOLD["mack"].get(sid, 0.0) <= float(seen or j["ts"]) + 0.5 else None
+
+
+def _supersede(tasks, t):
+    """ONE OPEN JOB PER TAB. An explicit `start` of a job (a tab's main agent,
+    not a unit) while its tab already has an open job: the agent moved on to
+    a new task, so the old one closes first, at this start (an ending one: at
+    the stop that ended it), why "next task", and is measured like any other
+    closed job. Its children still out (units, tab-child jobs) move to the new
+    job, so its ETR still waits on them. Run at load: a log with stacked jobs
+    from before this rule resolves the same way."""
+    ts = float(t["ts"])
+    for j in list(tasks.values()):
+        if j["status"] != "open" or j.get("agent_id") or not _jobish(j) or j["id"] == t["id"] or not _same_tab(j, t):
+            continue
+        j["status"], j["close"] = "closing", ({"ts": j["ending"], "why": "stop"} if j.get("ending") is not None
+                                              else {"ts": ts, "why": "next task"})
+        j.pop("ending", None)
+        for c in tasks.values():
+            if c.get("parent") == j["id"] and c["status"] == "open":
+                c["parent"] = t["id"]
+        if j.get("tab_child"):
+            # the same tab, so the same tab child: its next job too (else the
+            # parent's close would drop it as an orphaned unit)
+            t["tab_child"] = True
+        if t.get("parent") is None and j.get("parent"):
+            t["parent"] = j["parent"]
+
+
 REOPENABLE = ("stop", "idle", "child finished")  # closes a follow-up may undo or follow with round 2
 
 
@@ -453,7 +608,7 @@ def _apply_reopen(tasks, prev, ev):
     return t
 
 
-def load_tasks(finalize_budget=None, hold_sid=None):
+def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
     """Fold tasks.jsonl into {id: task}. A task: its start (or auto_open)
     event, label events folded in, status (open / closing / done / trivial /
     abandoned / stale), checks (etr events) and the done event.
@@ -479,16 +634,43 @@ def load_tasks(finalize_budget=None, hold_sid=None):
                       itself for a report, or other work, after an end
                       that no reopen followed (the hooks restarted).
       auto_open unit  SubagentStart (agent_id; round 2+ = a resumed agent).
-      auto_close      SubagentStop: its open unit closes now.
+                      A previous round still open never stopped (killed,
+                      TaskStop'd): finalize abandons it as stopped.
+      auto_close      SubagentStop: its open unit closes now (one finalize
+                      abandoned as stopped is measured after all).
+      revive          agent-time's own: a unit abandoned as stopped showed
+                      life again: open again.
+    An explicit `start` of a job either describes its tab's open job again
+    (relabel_target; an older log's start id is then an alias of that job)
+    or closes it first (_supersede).
     A closing task is measured and written as done by finalize()."""
     tasks = {}
     last_of_sid = {}  # sid -> its newest jobish task (for auto_reopen)
+    _FOLD["mack"], _FOLD["hooked"], _FOLD["alias"] = {}, set(), {}
     for ev in read_jsonl(os.path.join(state_dir(), "tasks.jsonl")):
         i, e = ev.get("id"), ev.get("ev")
+        if isinstance(e, str) and e.startswith("auto_") and ev.get("sid"):
+            _FOLD["hooked"].add(ev["sid"])
+            if _is_mack_prompt(ev):
+                _FOLD["mack"][ev["sid"]] = max(float(ev["ts"]), _FOLD["mack"].get(ev["sid"], 0.0))
+        if i in _FOLD["alias"] and e not in ("start", "auto_open"):
+            i = _FOLD["alias"][i]  # a repeated start's id: the job it relabeled
+        if e == "revive":
+            t = tasks.get(i)
+            if t and t["status"] == "abandoned" and (t.get("end") or {}).get("stopped"):
+                t["status"], t["end"] = "open", None
+            continue
         if e == "auto_close":
-            for t in tasks.values():
-                if t["status"] == "open" and ev.get("agent_id") and t.get("agent_id") == ev["agent_id"]:
+            mine = [t for t in tasks.values() if ev.get("agent_id") and t.get("agent_id") == ev["agent_id"]]
+            for t in mine:
+                if t["status"] == "open":
                     t["status"], t["close"] = "closing", ev
+            last = max(mine, key=lambda t: t["ts"]) if mine else None
+            if (last and last["status"] == "abandoned" and (last.get("end") or {}).get("stopped")
+                    and float(ev["ts"]) >= float(last["ts"])):
+                # Closed as stopped (quiet), but it was only slow: its
+                # SubagentStop came after all. Measured like any other.
+                last["status"], last["close"], last["end"] = "closing", ev, None
             continue
         if e == "auto_end":
             for j in _open_jobs_of(tasks, ev.get("sid")):
@@ -525,6 +707,15 @@ def load_tasks(finalize_budget=None, hold_sid=None):
                                      "round": t.get("round") or 1, "harness": "claude"}
                     jobs = _open_jobs_of(tasks, t.get("sid"))
                     t["parent"] = max(jobs, key=lambda j: j["ts"])["id"] if jobs else None
+            elif _jobish(t) and not t.get("agent_id"):
+                j = relabel_target(tasks, t)
+                if j:
+                    # (a log from before cmd_start relabeled itself)
+                    _FOLD["alias"][i] = j["id"]
+                    _relabel(j, {**ev, "id": j["id"]})
+                    continue
+                _supersede(tasks, t)
+                t["labeled_at"] = float(t["ts"])
             tasks[i] = t
             if _jobish(t) and not t.get("agent_id") and t.get("sid"):
                 last_of_sid[t["sid"]] = t
@@ -537,14 +728,17 @@ def load_tasks(finalize_budget=None, hold_sid=None):
             elif (e == "done" and t.get("reopened") and ev.get("why") in REOPENABLE
                   and float(ev["ts"]) < t["reopened"]):
                 pass  # a lazy close at a stop the task was since continued from: void
+            elif (e == "done" and ev.get("auto") and t["status"] == "closing"
+                  and (((t.get("close") or {}).get("why") == "next task" and ev.get("why") != "next task")
+                       or ev.get("why") == "resumed")):
+                # Written before the rules above existed: a stacked job's lazy
+                # close at the tab's last stop (hours of other tasks in it),
+                # or a never-stopped subagent round measured as done. Void:
+                # finalize writes the right one (done at the next start, or
+                # abandoned as stopped).
+                pass
             elif e == "label":
-                for k in ("desc", "level", "parent", "win", "est", "tab_child"):
-                    if ev.get(k) is not None:
-                        t[k] = ev[k]
-                if ev.get("features"):
-                    t["features"] = {**(t.get("features") or {}), **{k: v for k, v in ev["features"].items()
-                                                                     if v is not None}}
-                    t["labeled"] = True
+                _relabel(t, ev)
             elif e == "done" and t["status"] in ("open", "closing"):
                 t["status"], t["end"] = ("trivial" if ev.get("trivial") else "done"), ev
                 if ev.get("est") and not t.get("est"):
@@ -554,7 +748,7 @@ def load_tasks(finalize_budget=None, hold_sid=None):
             elif e == "abandon" and t["status"] in ("open", "closing"):
                 t["status"], t["end"] = "abandoned", ev
     if finalize_budget != 0:
-        finalize(tasks, finalize_budget, hold_sid)
+        finalize(tasks, finalize_budget, hold_sid, hold_agent)
     t_now = now()
     for t in tasks.values():
         # Stale = no sign of life (start, etr) for OPEN_TTL_S. It is never
@@ -613,13 +807,100 @@ def first_activity_after(sid, since):
     return first
 
 
-def finalize(tasks, budget=None, hold_sid=None):
+def transcript_of(t):
+    """A subagent unit's transcript file, or None."""
+    sid, aid = t.get("sid"), t.get("agent_id")
+    if not (sid and aid) or "/" in sid or "/" in aid:
+        return None
+    hits = glob.glob(os.path.join(glob.escape(projects_dir()), "*", glob.escape(sid), "subagents",
+                                  f"agent-{glob.escape(aid)}.jsonl"))
+    return hits[0] if hits else None
+
+
+def unit_life(t, upto):
+    """A unit's last sign of life at or before upto: its start, etr
+    checkpoints, its agent's progress reports."""
+    last = max([float(t["ts"])] + [float(c.get("ts", 0)) for c in t["checks"] if float(c.get("ts", 0)) <= upto])
+    for r in task_reports(t, float(t["ts"]), upto):
+        last = max(last, float(r["ts"]))
+    return last
+
+
+def transcript_mtime(t):
+    """When the unit's transcript was last written (every message and tool
+    call of a live subagent writes it), or None: no transcript found."""
+    tx = transcript_of(t)
+    try:
+        return os.path.getmtime(tx) if tx else None
+    except OSError:
+        return None
+
+
+def _abandon_stopped(tasks, t, ts, reason):
+    """A subagent that stopped without finishing (killed, TaskStop'd at a
+    pause, its round never stopped): out of the data, not measured as done.
+    stopped: a SubagentStop that still comes revives it (load_tasks)."""
+    ev = {"ev": "abandon", "id": t["id"], "ts": round(ts, 1), "reason": reason[:200], "stopped": True}
+    append_event(ev)
+    t["status"], t["end"] = "abandoned", ev
+    close_children(tasks, t["id"], ts)
+
+
+def stopped_units(tasks, agent_id=None):
+    """Each subagent's NEWEST unit, where it was abandoned as stopped (an
+    older round, abandoned when a newer one opened, stays abandoned)."""
+    newest = {}
+    for t in tasks.values():
+        a = t.get("agent_id")
+        if a and (agent_id is None or a == agent_id) and (a not in newest or t["ts"] > newest[a]["ts"]):
+            newest[a] = t
+    return [t for t in newest.values() if t["status"] == "abandoned" and (t.get("end") or {}).get("stopped")]
+
+
+def revive(t):
+    """Undo an abandon-as-stopped: the unit is open again and, when it
+    closes, measured over its whole span."""
+    append_event({"ev": "revive", "id": t["id"], "ts": round(now(), 1)})
+    t["status"], t["end"] = "open", None
+
+
+def finalize(tasks, budget=None, hold_sid=None, hold_agent=None):
     """Measure and record what the hooks closed (status closing), and close
     an auto job whose session has shown no work for AUTO_IDLE_S (at its last
     activity). Each one becomes a done event (trivial: under TRIVIAL_S
-    active, kept out of the fit). budget: seconds to spend at most."""
+    active, kept out of the fit). A subagent unit that stopped without a
+    SubagentStop (no sign of life for UNIT_QUIET_S awake, or resumed into a
+    new round without one) is abandoned as stopped. budget: seconds to spend
+    at most."""
     t_start = time.monotonic()
     t_now = now()
+    for t in [t for t in tasks.values() if t["status"] == "closing" and t.get("agent_id")
+              and (t.get("close") or {}).get("why") == "resumed"]:
+        # Its round never got a SubagentStop before the agent was resumed:
+        # it was stopped (killed, a pause's TaskStop), not finished.
+        last = unit_life(t, float(t["close"]["ts"]))
+        _abandon_stopped(tasks, t, last, "stopped: resumed without a SubagentStop")
+    for t in stopped_units(tasks):
+        # Abandoned as stopped, but it shows life again (a report, its
+        # transcript written): it was only quiet (a long nested wait).
+        seen = float(t["end"]["ts"])
+        mt = transcript_mtime(t)
+        if unit_life(t, t_now) > seen + 1 or (mt is not None and mt > seen + 60):
+            revive(t)
+    for t in [t for t in tasks.values() if t["status"] == "open" and t.get("agent_id")
+              and t["agent_id"] != hold_agent]:
+        last = unit_life(t, t_now)
+        if t_now - last <= UNIT_QUIET_S:
+            continue
+        mt = transcript_mtime(t)
+        if mt is not None and t_now - mt <= UNIT_QUIET_S:
+            continue
+        # Quiet in wall time: now count only awake time (a lid shut over a
+        # running subagent freezes it, it does not stop it).
+        seen = max(last, mt or 0)
+        quiet = UNIT_QUIET_S if mt is not None else UNIT_QUIET_NOTX_S
+        if awake_s(seen, t_now) > quiet:
+            _abandon_stopped(tasks, t, seen, f"stopped: no sign of life for {fmt_min(quiet / 60)}")
     todo = [t for t in tasks.values() if t["status"] == "closing"]
 
     def close(t, ts, why):
@@ -714,7 +995,7 @@ def find_open(tasks, me, want_id=None, level="job"):
     newest open job of this tab (an orchestrator's declared units are named
     by id), else its newest open unit."""
     if want_id:
-        t = tasks.get(want_id)
+        t = tasks.get(_FOLD["alias"].get(want_id, want_id))
         if not t:
             die(1, f"no task {want_id}")
         return t
@@ -774,26 +1055,183 @@ def clip(iv, t0, t1):
     return [[max(a, t0), min(b, t1)] for a, b in iv if b > t0 and a < t1]
 
 
+def mac_vitals_bin():
+    """mac-vitals by absolute path: agent-time also runs under tmux-mcp's
+    LaunchAgent, whose PATH has no ~/.local/bin (a bare "mac-vitals" there
+    was ENOENT, so no sleep was ever subtracted from a hook-run measure)."""
+    import shutil
+    for c in (shutil.which("mac-vitals"), os.path.expanduser("~/.local/bin/mac-vitals"),
+              "/opt/homebrew/bin/mac-vitals", "/usr/local/bin/mac-vitals"):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+_SLEEP = {}  # one mac-vitals call per run: {"lo", "hi", "iv"}, or {"failed": True}
+SLEEP_TIMEOUT = [3.0]  # seconds for the mac-vitals call; cmd_etr (the progress tool's clock) sets ETR_SLEEP_TIMEOUT_S
+ETR_SLEEP_TIMEOUT_S = 0.25
+
+
 def sleep_intervals(t0, t1):
+    """Laptop sleep, [[start, end], ...]: mac-vitals "gap" events (no sample
+    for a while). A gap starts at the last sample before sleep, so sleep
+    starts SLEEP_LEAD_S after it, except where a gap starts as the one before
+    it ended (a dark wake took one sample: still asleep)."""
     if "AGENT_TIME_SLEEP" in os.environ:
         raw = os.environ["AGENT_TIME_SLEEP"]
         try:
             return [[float(a), float(b)] for a, b in (json.loads(raw) if raw else [])]
         except (ValueError, TypeError):
             return []
+    if _SLEEP.get("failed"):
+        return []  # one failure (missing, slow, broken) per run: no sleep known, never retried
+    if _SLEEP and _SLEEP["lo"] <= t0 and t1 <= _SLEEP["hi"]:
+        return _SLEEP["iv"]
+    # (a week back at least: one call then covers every task of the run)
+    lo = min(t0, _SLEEP.get("lo", t0), now() - 7 * 86400)
+    hi = max(t1, _SLEEP.get("hi", t1), now())
+    exe = mac_vitals_bin()
     try:
-        r = subprocess.run(["mac-vitals", "api", "events", "--since", str(int(t0) - 86400), "--until", str(int(t1) + 1)],
-                           capture_output=True, text=True, timeout=5)
-        d = json.loads(r.stdout) if r.returncode == 0 else {}
+        if not exe:
+            raise OSError("no mac-vitals")
+        r = subprocess.run([exe, "api", "events", "--since", str(int(lo) - 86400), "--until", str(int(hi) + 1)],
+                           capture_output=True, text=True, timeout=SLEEP_TIMEOUT[0])
+        if r.returncode != 0:
+            raise ValueError(f"exit {r.returncode}")
+        d = json.loads(r.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
+        _SLEEP.clear()
+        _SLEEP["failed"] = True
+        return []
+    gaps = sorted((float(e["start"]), float(e["end"])) for e in d.get("events", [])
+                  if e.get("type") == "gap" and isinstance(e.get("start"), (int, float))
+                  and isinstance(e.get("end"), (int, float)))
+    out, prev_end = [], None
+    for s, e in gaps:
+        a = s if (prev_end is not None and s - prev_end <= SLEEP_LEAD_S) else s + SLEEP_LEAD_S
+        if e > a:
+            out.append([a, e])
+        prev_end = e if prev_end is None else max(prev_end, e)
+    _SLEEP.update(lo=lo, hi=hi, iv=out)
+    return out
+
+
+_PAUSES = []  # parsed once per run, one per paused agent: [{"a", "b", "stamp", "sid", "win"}]
+PAUSE_STAMP_TOL_S = 5  # a resume's paused_at vs its pause line's ts: stamped at different moments
+_PAUSES_READ = []
+
+
+def _iso(s):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def pause_spans():
+    """Mack's pause key (agent-pause.py, prefix P), from its log: each agent
+    a press paused, [{a, b, sid, win}]. a = the press; b = the first RESUME
+    line of that press (its paused_at within PAUSE_STAMP_TOL_S of the press)
+    that names the agent among its reached targets, else (voided, or never
+    resumed) None: see paused_intervals. A resume line with no targets or no
+    paused_at ("nothing is paused") ends nothing."""
+    if _PAUSES_READ:
+        return _PAUSES
+    _PAUSES_READ.append(True)
+    rows = _read_jsonl(pause_log())
+    reached = ("sent", "held", None)
+    for r in rows:
+        if r.get("mode") != "pause":
+            continue
+        a = _iso(r.get("ts"))
+        if a is None:
+            continue
+        for x in r.get("targets") or []:
+            if isinstance(x, dict) and x.get("result") in reached and (x.get("session_id") or x.get("window_id")):
+                _PAUSES.append({"a": a, "b": None, "stamp": r.get("ts"), "sid": x.get("session_id"),
+                                "win": x.get("window_id")})
+    for r in rows:
+        if r.get("mode") != "resume":
+            continue
+        b, pat = _iso(r.get("ts")), _iso(r.get("paused_at"))
+        tg = [x for x in (r.get("targets") or []) if isinstance(x, dict) and x.get("result") in reached]
+        if b is None or pat is None or not tg:
+            continue
+        for p in _PAUSES:
+            if p["b"] is not None or p["a"] >= b or abs(pat - p["a"]) > PAUSE_STAMP_TOL_S:
+                continue
+            if any((p["sid"] and x.get("session_id") == p["sid"])
+                   or (not p["sid"] and x.get("window_id") == p["win"]) for x in tg):
+                p["b"] = b
+    return _PAUSES
+
+
+def paused_intervals(sid, win, t0, t1):
+    """When this session (or, without one, this window) was paused by the
+    pause key, inside [t0, t1]. A pause starts when the agent stopped: the end
+    of its first turn after the press (its PAUSE reply), within PAUSE_WIND_S,
+    else the press. It ends at the RESUME, or earlier at the session's first
+    sign of work PAUSE_WIND_S after the press (it was working again, however
+    it was woken). One never resumed (or voided) ends at that sign of work,
+    else now: still paused. A window-only one (no session known) ends at the
+    window's next report, and without one counts for nothing."""
+    if not sid and not win:
         return []
     out = []
-    for e in d.get("events", []):
-        if e.get("type") == "gap" and isinstance(e.get("start"), (int, float)) and isinstance(e.get("end"), (int, float)):
-            a, b = e["start"] + SLEEP_LEAD_S, e["end"]
-            if b > a:
-                out.append([a, b])
-    return out
+    for p in pause_spans():
+        if not ((sid and p["sid"] == sid) or (not sid and win and p["win"] == win)):
+            continue
+        a, b = p["a"], p["b"]
+        if a >= t1 or (b is not None and b <= t0):
+            continue
+        if sid:
+            ends = [x["e"] for x in session_turns(sid) if a <= x["e"] <= a + PAUSE_WIND_S]
+            if ends:
+                a = min(ends)
+            life = first_work_after(sid, p["a"] + PAUSE_WIND_S)
+        else:
+            life = min((float(r["ts"]) for r in read_jsonl(progress_log())
+                        if r.get("win") == win and isinstance(r.get("ts"), (int, float))
+                        and r["ts"] > p["a"] + PAUSE_WIND_S), default=None)
+        if life is not None and (b is None or life < b):
+            b = life
+        if b is None:
+            if not sid:
+                continue
+            b = now()
+        if b > a:
+            out.append([a, b])
+    return clip(merge(out), t0, t1)
+
+
+def first_work_after(sid, since):
+    """When the session was first at work after `since`: a turn's (or a
+    subagent run's) START, or a progress report; None if never."""
+    best = None
+    for r in read_jsonl(compliance_log()):
+        if r.get("sid") != sid:
+            continue
+        try:
+            e = float(r["ts"]); s = e - float(r.get("turn_s") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        x = s if s > since else e if e > since else None
+        if x is not None and (best is None or x < best):
+            best = x
+    for r in read_jsonl(progress_log()):
+        x = r.get("ts")
+        if r.get("sid") == sid and isinstance(x, (int, float)) and x > since and (best is None or x < best):
+            best = float(x)
+    return best
+
+
+def awake_s(a, b, sid=None, win=None):
+    """Seconds of [a, b] the laptop was awake and the session not paused."""
+    if b <= a:
+        return 0.0
+    cut = clip(sleep_intervals(a, b), a, b) + paused_intervals(sid, win, a, b)
+    return (b - a) - total(merge(cut))
 
 
 def session_turns(sid):
@@ -898,22 +1336,32 @@ def measure(task, t1, turn_start=None, child_wins=()):
                 iv.append([a, b])
                 continue
             iv.extend(clip(kid_iv, a, b))
-            ev = [x for x in evidence if a < x <= b]
-            if ev:
-                iv.append([a, max(ev)])
+            # Up to the last sign of life, but only through stretches where
+            # signs of life follow each other within WAKE_GAP_MAX_S: one
+            # report after a silent night says the agent worked then, not
+            # all night.
+            prev = a
+            for x in (x for x in evidence if a < x <= b):
+                if x - prev <= WAKE_GAP_MAX_S:
+                    iv.append([prev, x])
+                prev = x
         how = "turns"
         iv = merge(clip(iv, t0, t1))
         wait = (t1 - t0) - total(iv)
     sl = clip(sleep_intervals(t0, t1), t0, t1)
     awake = merge(subtract(iv, sl))
     slept = total(iv) - total(awake)
+    # Paused by Mack's pause key (its log): not work, whatever else says so.
+    pz = paused_intervals(task.get("sid"), task.get("win"), t0, t1)
+    unpaused = merge(subtract(awake, pz)) if pz else awake
+    paused = total(awake) - total(unpaused)
     # Waits on the session's own background task (an auto_reopen why bg
     # continued the task across them): waiting, not work.
     waits = clip(merge(sorted([list(map(float, w)) for w in task.get("waits") or []])), t0, t1)
-    active = merge(subtract(awake, waits)) if waits else awake
-    wait += total(awake) - total(active)
+    active = merge(subtract(unpaused, waits)) if waits else unpaused
+    wait += total(unpaused) - total(active)
     return {"iv": active, "active_s": round(total(active)), "wall_s": round(t1 - t0),
-            "sleep_s": round(slept), "wait_s": round(max(wait, 0)), "measure": how}
+            "sleep_s": round(slept), "pause_s": round(paused), "wait_s": round(max(wait, 0)), "measure": how}
 
 
 def active_until(iv, t):
@@ -1219,6 +1667,10 @@ def cmd_start(a):
                  and _jobish(t) and not t.get("agent_id")
                  and ((me.get("sid") and t.get("sid") == me["sid"]) or (me.get("win") and t.get("win") == me["win"]))]
         auto = max(c, key=lambda t: t["ts"]) if c else None
+        if not auto and not me.get("agent_id") and (me.get("sid") or me.get("win")):
+            # The tab's job, already described: a repeated start with no
+            # prompt from Mack since only describes it again (relabel_target).
+            auto = relabel_target(tasks, {"id": None, "sid": me.get("sid"), "win": me.get("win")})
     if not parent:
         if auto and auto.get("parent"):
             parent = auto["parent"]
@@ -1249,6 +1701,7 @@ def cmd_start(a):
     p = predict(fitted(tasks), keys_for_features(level, f), level)
     ts = now()
     desc = " ".join(a.desc)[:200]
+    again = bool(auto and auto.get("labeled"))
     if auto:
         tid = auto["id"]
         ev = {"ev": "label", "id": tid, "ts": round(ts, 1), "desc": desc, "level": level, "parent": parent,
@@ -1263,11 +1716,12 @@ def cmd_start(a):
     append_event(ev)
     if a.json:
         print(json.dumps({"id": tid, "level": level, "parent": parent, "auto": bool(auto), "tab_child": tab_child,
-                          "estimate": p}))
+                          "relabeled": again, "estimate": p}))
     else:
         what = "tab child's job" if tab_child else level
-        print(f"{tid} ({what}{' under ' + parent if parent else ''}"
-              f"{'; the task the hooks opened for this tab, now described' if auto else ''}): " + show_est(p))
+        note = ("; this tab's open job, described again (no new ask from Mack since)" if again
+                else "; the task the hooks opened for this tab, now described" if auto else "")
+        print(f"{tid} ({what}{' under ' + parent if parent else ''}{note}): " + show_est(p))
 
 
 def ensure_est(t, tasks, record=True):
@@ -1361,16 +1815,22 @@ def kid_etrs(t, tasks, ts):
             covered.add(c["win"])
         if c.get("sid"):
             covered.add(c["sid"])
-        if best and ts - best[0] <= KID_FRESH_S:
-            out.append({"who": c["id"], "rem": max(0.0, best[1] - (ts - best[0]) / 60)})
+        if best:
+            # (the time since: awake and not paused, so a night does not
+            # run a child's ETR down to 0 or make it stale)
+            age = awake_s(best[0], ts, c.get("sid"), c.get("win"))
+            if age <= KID_FRESH_S:
+                out.append({"who": c["id"], "rem": max(0.0, best[1] - age / 60)})
     if not t.get("agent_id"):
         for k in tab_kids(t.get("sid"), t.get("win"), ts):
             if (k["win"] and k["win"] in covered) or (k["sid"] and k["sid"] in covered):
                 continue
             lg = latest(lambda r: not r.get("agent_id") and ((k["win"] and r.get("win") == k["win"]) or
                                                             (k["sid"] and r.get("sid") == k["sid"])), k["sent_at"])
-            if lg and ts - lg[0] <= KID_FRESH_S:
-                out.append({"who": k["spawn"], "rem": max(0.0, lg[1] - (ts - lg[0]) / 60)})
+            if lg:
+                age = awake_s(lg[0], ts, k["sid"], k["win"])
+                if age <= KID_FRESH_S:
+                    out.append({"who": k["spawn"], "rem": max(0.0, lg[1] - age / 60)})
     return out
 
 
@@ -1378,7 +1838,14 @@ def cmd_etr(a):
     me = ident(a)
     own_sid = me.get("sid") if (a.log and not me.get("agent_id")) else None
     # A bare query writes nothing at all (no finalize either).
-    tasks = load_tasks(finalize_budget=ETR_FINALIZE_S if a.log else 0, hold_sid=own_sid)
+    SLEEP_TIMEOUT[0] = ETR_SLEEP_TIMEOUT_S  # the progress tool waits ~450 ms for the whole answer
+    tasks = load_tasks(finalize_budget=ETR_FINALIZE_S if a.log else 0, hold_sid=own_sid,
+                       hold_agent=me.get("agent_id") if a.log else None)
+    if a.log and me.get("agent_id") and not a.id and not any(
+            t["status"] == "open" and t.get("agent_id") == me["agent_id"] for t in tasks.values()):
+        # A subagent abandoned as stopped is reporting: it was only quiet.
+        for t in stopped_units(tasks, me["agent_id"]):
+            revive(t)
     if own_sid and not a.id and any(j.get("ending") is not None for j in _open_jobs_of(tasks, own_sid)):
         # Reporting after its own end with no reopen written (the hooks
         # restarted): this report is the reopen, decided like one.
@@ -1518,6 +1985,8 @@ def cmd_done(a):
         excl.append(f"{fmt_min(m['wait_s'] / 60)} waiting on Mack")
     if m["sleep_s"] >= 60:
         excl.append(f"{fmt_min(m['sleep_s'] / 60)} asleep")
+    if m.get("pause_s", 0) >= 60:
+        excl.append(f"{fmt_min(m['pause_s'] / 60)} paused")
     if a.json:
         print(json.dumps({"id": t["id"], "active_min": round(actual, 1), "est_p50": est["p50"], "where": where, **ev}))
     else:
@@ -1545,8 +2014,13 @@ def cmd_list(a):
     t_now = now()
     for t in rows[-50:]:
         f = t.get("features") or {}
+        # Age: since its start, awake and not paused (the wall-clock age in
+        # brackets when a sleep or a pause makes them differ).
+        wall = t_now - t["ts"]
+        up = awake_s(t["ts"], t_now, t.get("sid"), t.get("win")) if t["status"] == "open" else wall
+        age = fmt_min(up / 60) + (f" ({fmt_min(wall / 60)} wall)" if wall - up >= 60 else "")
         print(f"{t['id']}  {t['status']:9} {t['level']:4} {f.get('kind') or '?':9} {f.get('size') or '?':2} "
-              f"est {fmt_min(t['est']['p50']) if t.get('est') else '?':>5}  {fmt_min((t_now - t['ts']) / 60):>5} ago  "
+              f"est {fmt_min(t['est']['p50']) if t.get('est') else '?':>5}  {age:>5} ago  "
               f"{t.get('win') or ''} {('<- ' + t['parent']) if t.get('parent') else ''}  {t.get('desc', '')[:60]}")
     if not rows:
         print("no open tasks")

@@ -63,10 +63,16 @@ class Base(unittest.TestCase):
                "AGENT_TIME_DIR": self.state, "AGENT_PROGRESS_LOG": self.plog,
                "AGENT_PROGRESS_COMPLIANCE": self.clog, "AGENT_TIME_NOW": str(T + at),
                "AGENT_TIME_SELF": json.dumps(self.me if me is None else me),
-               "AGENT_TIME_SLEEP": json.dumps(self.sleep)}
+               "AGENT_TIME_SLEEP": json.dumps(self.sleep),
+               "AGENT_TIME_PAUSE_LOG": os.path.join(self.tmp.name, "pause", "log"),
+               "AGENT_TIME_PROJECTS": os.path.join(self.tmp.name, "projects")}
         if self.windows is not None:
             env["AGENT_TIME_WINDOWS"] = self.windows
-        env.update(extra_env or {})
+        for k, v in (extra_env or {}).items():
+            if v is None:
+                env.pop(k, None)  # None: unset (e.g. AGENT_TIME_SLEEP, to reach the real lookup)
+            else:
+                env[k] = v
         r = subprocess.run([sys.executable, "-I", BIN, *args], env=env, capture_output=True, text=True, timeout=60)
         if expect is not None:
             self.assertEqual(r.returncode, expect, f"{args}: {r.stdout}\n{r.stderr}")
@@ -87,6 +93,12 @@ class Base(unittest.TestCase):
     def turn(self, s, e, mack=True, bg=0, sid="S1"):
         self.add(self.clog, [{"ts": T + e, "sid": sid, "agent_id": None, "mack": mack, "turn_s": e - s, "bg": bg,
                               "calls": 5}])
+
+    def hook(self, **ev):
+        """A line the progress hooks (or an earlier run) wrote to tasks.jsonl."""
+        os.makedirs(self.state, exist_ok=True)
+        ev["ts"] = T + ev["ts"]
+        self.add(os.path.join(self.state, "tasks.jsonl"), [ev])
 
 
 class Prior(Base):
@@ -220,9 +232,24 @@ class Measuring(Base):
         job = self.j("start", "j", "--size", "L", at=0)["id"]
         kid = {"win": "@9", "sid": "S9", "harness": "claude", "parent_win": "@1"}
         self.assertEqual(self.j("start", "c", "--size", "M", at=310, me=kid)["parent"], job)
-        self.add(self.plog, [{"ts": T + 6000, "win": "@9", "sid": "S9", "pct": 90, "etr": 3, "label": "x"}])
+        # (the child reports every 20 min, as a working agent does: signs of
+        # life further apart than WAKE_GAP_MAX_S are not one stretch of work)
+        self.add(self.plog, [{"ts": T + x, "win": "@9", "sid": "S9", "pct": 90, "etr": 3, "label": "x"}
+                             for x in (1500, 2700, 3900, 5100, 6000)])
         d = self.j("done", job, at=7260)
         self.assertEqual(d["active_s"], 6000 + 60)
+
+    def test_one_report_after_a_silent_night_vouches_for_minutes_not_the_night(self):
+        # Turn 1 ends at 300; nothing until a report at 10 h (before the next
+        # turn line's start, as a restamped turn clock leaves it); a wake 2 min on.
+        self.turn(0, 300)
+        self.turn(36000 + 120, 36000 + 600, mack=False)
+        tid = self.j("start", "j", "--size", "M", at=0)["id"]
+        self.add(self.plog, [{"ts": T + 36000, "win": "@1", "sid": "S1", "pct": 70, "etr": 5, "label": "x"},
+                             {"ts": T + 36060, "win": "@1", "sid": "S1", "pct": 75, "etr": 5, "label": "x"}])
+        d = self.j("done", tid, at=36600)
+        # 300 + (36060-36000) + the wake's turn 480; not the 10 h before the first report
+        self.assertEqual(d["active_s"], 300 + 60 + 480)
 
     def test_subagent_work_inside_a_mack_gap_counts(self):
         # Turn 1 ends with a subagent out (it runs 200-1500); Mack answers at 3600.
@@ -991,6 +1018,375 @@ class Backfill(Base):
         p = self.j("estimate", "--kind", "implement", "--size", "M", "--level", "unit")["estimate"]
         self.assertGreater(p["support"], 0.2)
         self.assertIn("typed ETRs: 1 reports", self.run_at("stats").stdout)
+
+
+def iso_local(s):
+    from datetime import datetime, timezone, timedelta
+    return datetime.fromtimestamp(T + s, timezone(timedelta(hours=-8))).isoformat()
+
+
+class SleepAndPause(Base):
+    """2026-12-09: a job 12h41 old and a tab child 10h37 old on 1h estimates,
+    the lid shut for ~10 h of it and the agents paused by the pause key."""
+
+    def pause(self, a, b=None, sids=("S1",), mode="resume"):
+        p = os.path.join(self.tmp.name, "pause", "log")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tg = [{"session_id": s, "window_id": "@" + s[1:], "result": "sent"} for s in sids]
+        rows = [{"ts": iso_local(a), "mode": "pause", "targets": tg}]
+        if b is not None:
+            rows.append({"ts": iso_local(b), "mode": mode, "paused_at": iso_local(a), "targets": tg})
+        self.add(p, rows)
+
+    def fake_mac_vitals(self, gaps):
+        d = os.path.join(self.home, ".local", "bin")
+        os.makedirs(d, exist_ok=True)
+        body = json.dumps({"events": [{"type": "gap", "start": T + a, "end": T + b} for a, b in gaps]})
+        p = os.path.join(d, "mac-vitals")
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\ncat <<'EOF'\n" + body + "\nEOF\n")
+        os.chmod(p, 0o755)
+
+    def test_sleep_is_found_without_mac_vitals_on_path(self):
+        # tmux-mcp runs agent-time with PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:...
+        # (no ~/.local/bin): mac-vitals must still be found. Two chained gaps
+        # (a dark wake's sample at 5000): the lead only before the first.
+        self.fake_mac_vitals([(1000, 5000), (5000, 9000)])
+        env = {"AGENT_TIME_SLEEP": None, "PATH": "/usr/bin:/bin"}
+        self.me = {"harness": "claude"}
+        tid = self.j("start", "u", "--level", "unit", "--size", "S", extra_env=env)["id"]
+        d = self.j("done", tid, at=10000, extra_env=env)
+        self.assertEqual(d["sleep_s"], 9000 - 1000 - AT.SLEEP_LEAD_S)
+        self.assertEqual(d["active_s"], 10000 - d["sleep_s"])
+
+    def test_a_paused_night_is_not_work(self):
+        # A tab child's turn the PAUSE (at 1700) never ended: its turn line
+        # runs 0-37700 across the night; mac-vitals saw no sleep (the lid
+        # stayed open). RESUME at 37000. A subagent of it, opened at 100,
+        # stopped at 37500, is measured by wall clock.
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1", win="@1")
+        self.hook(ev="auto_open", id="aU1", ts=100, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.hook(ev="auto_close", ts=37500, sid="S1", agent_id="k1", calls=30)
+        self.turn(0, 37700)
+        self.pause(1700, 37000)
+        e = self.j("etr", "--pct", "80", "--sid", "S1", "--win", "@1", at=37600, me={})
+        self.assertAlmostEqual(e["elapsed"], (1700 + 600) / 60, delta=0.1)  # not ~10 h
+        self.hook(ev="auto_end", ts=37700, sid="S1", why="session end")
+        self.run_at("list", at=37701)
+        done = {x["id"]: x for x in self.events() if x["ev"] == "done"}
+        self.assertEqual((done["aJ"]["active_s"], done["aJ"]["pause_s"]), (2400, 35300))
+        self.assertEqual((done["aU1"]["active_s"], done["aU1"]["pause_s"]), (37400 - 35300, 35300))
+
+    def test_list_age_counts_awake_unpaused_time(self):
+        self.hook(ev="start", id="tJ", ts=0, level="job", sid="S1", win="@1", desc="x", features={"size": "S"})
+        self.turn(0, 600)
+        self.pause(600, 30600)
+        self.sleep = [[T + 1000, T + 20000]]
+        out = self.run_at("list", at=31200).stdout
+        # 31200 s wall; awake and unpaused: 0-600 and 30600-31200 = 20m
+        self.assertRegex(out, r"tJ\s+open .* 20m \(8h40 wall\) ago")
+        # a pause never resumed (voided) ends at the session's next sign of work
+        self.pause(40000)
+        self.add(self.plog, [{"ts": T + 43000, "win": "@1", "sid": "S1", "pct": 5, "etr": 9, "label": "x"}])
+        # 0-600, 30600-40000, 43000-43600 = 10600 s
+        self.assertRegex(self.run_at("list", at=43600).stdout, r"tJ\s+open .* 2h57 \(12h07 wall\) ago")
+
+    def test_a_childs_etr_does_not_run_down_or_go_stale_while_asleep(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.add(self.plog, [{"ts": T + 600, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 20, "relayed": True}])
+        self.sleep = [[T + 700, T + 700 + 8 * 3600]]
+        e = self.j("etr", "--pct", "40", "--sid", "S1", "--until", "70", at=700 + 8 * 3600 + 60, me={})
+        self.assertEqual(e["kids"], [{"who": "aU1", "rem": 17.3}])  # 160 awake s since, not 8 h
+
+
+class StoppedSubagents(Base):
+    """2026-12-09: a reviewer killed at a pause (TaskStop: no SubagentStop)
+    was still an open unit 10 h later, holding up its parent's numbers."""
+
+    def transcript(self, aid, mtime, sid="S1"):
+        d = os.path.join(self.tmp.name, "projects", "-proj", sid, "subagents")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, f"agent-{aid}.jsonl")
+        with open(p, "a") as f:
+            f.write("{}\n")
+        os.utime(p, (T + mtime, T + mtime))
+        return p
+
+    def setUp(self):
+        super().setUp()
+        # (an explicit job: an auto one would close as idle over the long gaps here)
+        self.hook(ev="start", id="tJ", ts=0, level="job", sid="S1", desc="x", features={"size": "M"})
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="Review the diff", round=1)
+        self.add(self.plog, [{"ts": T + 300, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 10, "relayed": True}])
+
+    def ev_of(self, tid):
+        return [x for x in self.events() if x.get("id") == tid and x["ev"] in ("done", "abandon")]
+
+    def test_a_quiet_subagent_is_abandoned_as_stopped(self):
+        self.transcript("k1", 320)
+        self.run_at("list", at=320 + AT.UNIT_QUIET_S + 60)
+        [ab] = self.ev_of("aU1")
+        self.assertEqual((ab["ev"], ab["stopped"], ab["ts"]), ("abandon", True, T + 320))
+        # no longer one of the parent's children, and never a training record
+        e = self.j("etr", "--pct", "50", "--sid", "S1", "--until", "80", at=320 + AT.UNIT_QUIET_S + 120, me={})
+        self.assertNotIn("kids", e)
+        self.assertEqual(self.j("estimate", "--level", "unit", at=4000)["estimate"]["support"], 0)
+
+    def test_a_slow_subagent_writing_its_transcript_stays_open(self):
+        self.transcript("k1", 320 + AT.UNIT_QUIET_S)  # still writing: a long tool call's result just landed
+        self.run_at("list", at=320 + AT.UNIT_QUIET_S + 60)
+        self.assertEqual(self.ev_of("aU1"), [])
+        # quiet only while the lid was shut: still open
+        self.transcript("k1", 400)
+        self.sleep = [[T + 500, T + 500 + 10 * 3600]]
+        self.run_at("list", at=500 + 10 * 3600 + 60)
+        self.assertEqual(self.ev_of("aU1"), [])
+
+    def test_without_a_transcript_the_bound_is_longer(self):
+        self.run_at("list", at=300 + AT.UNIT_QUIET_S + 60)
+        self.assertEqual(self.ev_of("aU1"), [])
+        self.run_at("list", at=300 + AT.UNIT_QUIET_NOTX_S + 60)
+        self.assertEqual(self.ev_of("aU1")[0]["ev"], "abandon")
+
+    def test_the_reporting_subagent_is_never_closed_under_itself(self):
+        self.transcript("k1", 300)
+        e = self.j("etr", "--pct", "60", "--sid", "S1", "--agent-id", "k1", at=300 + AT.UNIT_QUIET_S + 60, me={})
+        self.assertEqual(e["id"], "aU1")
+
+    def test_a_late_subagentstop_revives_and_measures_it(self):
+        self.transcript("k1", 320)
+        self.run_at("list", at=320 + AT.UNIT_QUIET_S + 60)
+        self.hook(ev="auto_close", ts=320 + AT.UNIT_QUIET_S + 100, sid="S1", agent_id="k1", calls=20)
+        self.run_at("list", at=320 + AT.UNIT_QUIET_S + 200)
+        evs = self.ev_of("aU1")
+        self.assertEqual([x["ev"] for x in evs], ["abandon", "done"])
+        self.assertEqual(evs[1]["active_s"], 320 + AT.UNIT_QUIET_S + 100 - 10)
+
+    def test_a_round_resumed_without_a_stop_was_stopped_not_finished(self):
+        # killed at 22:22, resumed (SendMessage: round 2) 10 h later
+        self.hook(ev="auto_open", id="aU2", ts=36000, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="Review the diff", round=2)
+        self.hook(ev="auto_close", ts=36300, sid="S1", agent_id="k1", calls=10)
+        self.run_at("list", at=36400)
+        self.assertEqual([x["ev"] for x in self.ev_of("aU1")], ["abandon"])
+        self.assertEqual(self.ev_of("aU1")[0]["reason"], "stopped: resumed without a SubagentStop")
+        self.assertEqual(self.ev_of("aU2")[0]["active_s"], 300)  # the resumed round is measured
+
+    def test_an_old_done_of_a_resumed_round_is_voided(self):
+        # what the live log holds: the killed round measured as 10 h of work
+        self.hook(ev="auto_open", id="aU2", ts=36000, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="Review the diff", round=2)
+        self.hook(ev="done", id="aU1", ts=36000, auto=True, why="resumed", active_s=35990, trivial=False)
+        self.run_at("list", at=36100)
+        self.assertEqual([x["ev"] for x in self.ev_of("aU1")], ["done", "abandon"])
+        self.assertEqual(self.j("estimate", "--level", "unit", at=36200)["estimate"]["support"], 0)
+
+
+class OneJobPerTab(Base):
+    """2026-12-08: the orchestrator tab @2 ran `agent-time start` for each new
+    ask inside one long job; ten jobs were open at once in one tab."""
+
+    def test_start_while_a_described_job_is_open_closes_it_first(self):
+        me = {"harness": "claude", "sid": "S1", "win": "@1"}
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.turn(0, 2000)
+        self.assertEqual(self.j("start", "first ask", "--size", "S", at=5, me=me)["id"], "aJ")
+        self.hook(ev="auto_open", id="aU1", ts=100, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.hook(ev="auto_continue", ts=900, sid="S1", why=["subagents"])  # Mack's next ask, mid-task
+        b = self.j("start", "second ask", "--size", "S", at=1000, me=me)
+        self.assertNotEqual(b["id"], "aJ")
+        out = self.run_at("list", "--all", at=1001).stdout
+        self.assertRegex(out, r"aJ\s+done")
+        self.assertEqual(len([ln for ln in out.splitlines() if " open " in ln and " job " in ln]), 1)
+        done = [x for x in self.events() if x["ev"] == "done" and x["id"] == "aJ"][0]
+        self.assertEqual((done["why"], done["ts"], done["active_s"]), ("next task", T + 1000, 1000))
+        # its subagent still out now belongs to the new job (its ETR waits on it)
+        self.assertRegex(out, rf"aU1\s+open .*<- {b['id']}")
+        self.assertNotIn(("aU1", "abandon"), {(x.get("id"), x["ev"]) for x in self.events()})
+        self.assertEqual(self.j("etr", "--pct", "10", "--sid", "S1", at=1100, me={})["id"], b["id"])
+
+    def test_a_stacked_log_resolves_at_load(self):
+        for i, at in enumerate((0, 600, 1200)):
+            self.hook(ev="start", id=f"t{i}", ts=at, level="job", sid="S1", win="@1", desc=f"ask {i}",
+                      features={"size": "S"})
+        self.turn(0, 1500)
+        out = self.run_at("list", at=1300).stdout
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["t2"])
+        done = {x["id"]: x for x in self.events() if x["ev"] == "done"}
+        self.assertEqual((done["t0"]["ts"], done["t1"]["ts"]), (T + 600, T + 1200))
+
+    def test_old_lazy_closes_of_stacked_jobs_are_redone(self):
+        # The live log of 2026-12-09: every stacked job was closed at the
+        # tab's last stop, each "done" with hours of the later tasks in it.
+        for i, at in enumerate((0, 600)):
+            self.hook(ev="start", id=f"t{i}", ts=at, level="job", sid="S1", win="@1", desc=f"ask {i}",
+                      features={"size": "S"})
+        self.turn(0, 1500)
+        for i in range(2):
+            self.hook(ev="done", id=f"t{i}", ts=1500, auto=True, why="stop", active_s=1500 - 600 * i, trivial=False)
+        self.run_at("list", at=1600)
+        tasks = None
+        os.environ["AGENT_TIME_DIR"], old = self.state, os.environ.get("AGENT_TIME_DIR")
+        try:
+            os.environ["AGENT_TIME_SLEEP"] = ""
+            tasks = AT.load_tasks(finalize_budget=0)
+        finally:
+            os.environ.pop("AGENT_TIME_SLEEP", None)
+            if old is None:
+                os.environ.pop("AGENT_TIME_DIR")
+            else:
+                os.environ["AGENT_TIME_DIR"] = old
+        self.assertEqual((tasks["t0"]["end"]["why"], tasks["t0"]["end"]["active_s"]), ("next task", 600))
+        self.assertEqual((tasks["t1"]["end"]["why"], tasks["t1"]["end"]["active_s"]), ("stop", 900))
+
+    def test_other_tabs_jobs_are_untouched(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aK", ts=5, level="job", sid="S9", parent_sid="S1", win="@9")
+        self.j("start", "x", "--size", "S", at=10, me={"harness": "claude", "sid": "S1"})
+        self.j("start", "y", "--size", "S", at=20, me={"harness": "claude", "sid": "S1"})
+        self.assertRegex(self.run_at("list", at=30).stdout, r"aK\s+open")
+
+
+class ReviewRound1(Base):
+    """One test per finding of the review of the sleep/pause/stopped/stacked
+    fixes (2026-12-10)."""
+
+    pause = SleepAndPause.pause
+    transcript = StoppedSubagents.transcript
+
+    def pause_rows(self, rows):
+        p = os.path.join(self.tmp.name, "pause", "log")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        self.add(p, rows)
+
+    def done_of(self, tid):
+        return [x for x in self.events() if x["ev"] == "done" and x["id"] == tid][-1]
+
+    # 1. pause matching
+    def test_a_resume_naming_nobody_ends_no_pause_and_a_late_stamp_still_matches(self):
+        tg = [{"session_id": "S1", "window_id": "@1", "result": "sent"}]
+        self.pause_rows([
+            {"ts": iso_local(1000), "mode": "pause", "targets": tg},
+            {"ts": iso_local(3000), "mode": "resume", "message": "nothing is paused", "targets": []},
+            # paused_at stamped a second after the pause line's ts
+            {"ts": iso_local(30000), "mode": "resume", "paused_at": iso_local(1001), "targets": tg}])
+        self.hook(ev="start", id="tJ", ts=0, level="job", sid="S1", win="@1", desc="x", features={"size": "S"})
+        self.turn(0, 31000)  # one turn line across it all: only the pause cuts it
+        self.hook(ev="auto_end", ts=31000, sid="S1", why="session end")
+        self.run_at("list", at=31001)
+        d = self.done_of("tJ")
+        self.assertEqual((d["active_s"], d["pause_s"]), (1000 + 1000, 29000))
+
+    def test_wake_turns_end_a_pause_nobody_resumed(self):
+        # the reviewer's scenario: no RESUME line for this press (a later
+        # "nothing to resume" one); 4 h of real turns after it
+        tg = [{"session_id": "S1", "window_id": "@1", "result": "sent"}]
+        self.pause_rows([{"ts": iso_local(1000), "mode": "pause", "targets": tg},
+                         {"ts": iso_local(40000), "mode": "resume", "targets": []}])
+        self.hook(ev="start", id="tJ", ts=0, level="job", sid="S1", win="@1", desc="x", features={"size": "S"})
+        self.turn(0, 1100)
+        self.turn(20000, 34400, mack=False)
+        self.hook(ev="auto_end", ts=34400, sid="S1", why="session end")
+        self.run_at("list", at=34401)
+        d = self.done_of("tJ")
+        self.assertEqual((d["active_s"], d["pause_s"]), (1100 + 14400, 0))
+
+    def test_a_window_only_pause_never_resumed_is_not_forever(self):
+        self.pause_rows([{"ts": iso_local(100), "mode": "pause",
+                          "targets": [{"window_id": "@5", "result": "sent"}]}])
+        me = {"win": "@5", "harness": "claude"}  # no session known
+        tid = self.j("start", "x", "--size", "S", at=0, me=me)["id"]
+        d = self.j("done", tid, at=3600, me=me)
+        self.assertEqual((d["active_s"], d["pause_s"]), (3600, 0))
+
+    # 2. a tab child's next job stays a tab child's
+    def test_a_tab_childs_new_job_survives_the_parents_close(self):
+        kid = {"win": "@9", "sid": "S9", "harness": "claude"}  # no parent_win known to it
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aK", ts=5, level="job", sid="S9", parent_sid="S1", win="@9")
+        self.assertEqual(self.j("start", "a", "--size", "S", at=10, me=kid)["id"], "aK")
+        self.hook(ev="auto_continue", ts=300, sid="S9", why=["mid-turn"])  # a new ask reaches the child
+        b = self.j("start", "b", "--size", "S", at=310, me=kid)["id"]
+        self.assertNotEqual(b, "aK")
+        self.hook(ev="auto_open", id="aJ2", ts=1000, level="job", sid="S1")  # the parent's job closes
+        out = self.run_at("list", at=1001).stdout
+        self.assertNotIn((b, "abandon"), {(x.get("id"), x["ev"]) for x in self.events()})
+        self.assertRegex(out, rf"{b}\s+open\s+job .*<- aJ")
+
+    # 3. a repeated start describes the job again unless Mack asked since
+    def test_a_repeated_start_relabels_without_a_new_prompt(self):
+        me = {"harness": "claude", "sid": "S1", "win": "@1"}
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.turn(0, 2000)
+        self.assertEqual(self.j("start", "A", "--size", "S", at=5, me=me)["id"], "aJ")
+        self.j("etr", "--pct", "30", "--sid", "S1", "--win", "@1", at=600, me={})
+        again = self.j("start", "A, sized properly", "--kind", "implement", "--size", "M", at=900, me=me)
+        self.assertEqual((again["id"], again["relabeled"]), ("aJ", True))
+        self.assertNotIn(("aJ", "done"), {(x.get("id"), x["ev"]) for x in self.events()})
+        e = self.j("etr", "--pct", "40", "--sid", "S1", "--win", "@1", at=1200, me={})
+        self.assertEqual(e["id"], "aJ")
+        self.assertAlmostEqual(e["elapsed"], 20.0, delta=0.1)  # its elapsed time kept
+        self.assertRegex(self.run_at("list", at=1201).stdout, r"aJ\s+open\s+job\s+implement\s+M\s.*A, sized properly")
+        # an old log's raw repeated start is an alias of the job it relabeled
+        self.hook(ev="start", id="tOld", ts=1300, level="job", sid="S1", win="@1", desc="A again",
+                  features={"size": "M"})
+        self.assertEqual(self.j("etr", "tOld", "--pct", "50", at=1400, me={})["id"], "aJ")
+        self.assertEqual(self.run_at("list", at=1401).stdout.count(" open "), 1)
+
+    # 4. a report revives a unit abandoned as stopped
+    def test_a_quiet_subagents_own_report_revives_it(self):
+        self.hook(ev="start", id="tJ", ts=0, level="job", sid="S1", desc="x", features={"size": "M"})
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.transcript("k1", 20)
+        self.run_at("list", at=20 + AT.UNIT_QUIET_S + 60)
+        self.assertEqual([x["ev"] for x in self.events() if x.get("id") == "aU1"], ["auto_open", "abandon"])
+        e = self.j("etr", "--pct", "60", "--sid", "S1", "--agent-id", "k1", at=2000, me={})
+        self.assertEqual(e["id"], "aU1")
+        self.assertIn(("aU1", "revive"), {(x.get("id"), x["ev"]) for x in self.events()})
+        self.hook(ev="auto_close", ts=2400, sid="S1", agent_id="k1", calls=20)
+        self.run_at("list", at=2401)
+        self.assertEqual(self.done_of("aU1")["active_s"], 2390)  # its whole span
+
+    def test_a_relayed_report_in_the_log_revives_it_too(self):
+        self.hook(ev="start", id="tJ", ts=0, level="job", sid="S1", desc="x", features={"size": "M"})
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.run_at("list", at=10 + AT.UNIT_QUIET_NOTX_S + 60)
+        self.add(self.plog, [{"ts": T + AT.UNIT_QUIET_NOTX_S + 100, "sid": "S1", "agent_id": "k1", "pct": 70,
+                              "etr": 3, "relayed": True}])
+        out = self.run_at("list", at=AT.UNIT_QUIET_NOTX_S + 200).stdout
+        self.assertRegex(out, r"aU1\s+open")
+        e = self.j("etr", "--pct", "50", "--sid", "S1", "--until", "80", at=AT.UNIT_QUIET_NOTX_S + 220, me={})
+        self.assertEqual([k["who"] for k in e["kids"]], ["aU1"])
+
+    # 5. a slow mac-vitals costs one short wait per run, on the etr path
+    def test_a_hung_mac_vitals_is_asked_once_and_briefly(self):
+        d = os.path.join(self.home, ".local", "bin")
+        os.makedirs(d, exist_ok=True)
+        count = os.path.join(self.tmp.name, "mv-calls")
+        with open(os.path.join(d, "mac-vitals"), "w") as f:
+            f.write(f"#!/bin/sh\necho x >> '{count}'\nexec sleep 3\n")
+        os.chmod(os.path.join(d, "mac-vitals"), 0o755)
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        for k in ("k1", "k2", "k3"):
+            self.hook(ev="auto_open", id="aU" + k, ts=10, level="unit", sid="S1", agent_id=k,
+                      agent_type="general-purpose", desc="", round=1)
+            self.add(self.plog, [{"ts": T + 300, "sid": "S1", "agent_id": k, "pct": 30, "etr": 9, "relayed": True}])
+        import time as _t
+        t0 = _t.monotonic()
+        e = self.j("etr", "--pct", "40", "--sid", "S1", "--until", "70", at=400, me={},
+                   extra_env={"AGENT_TIME_SLEEP": None, "PATH": "/usr/bin:/bin"})
+        took = _t.monotonic() - t0
+        self.assertEqual(len(e["kids"]), 3)  # answered, with no sleep known
+        with open(count) as f:
+            self.assertEqual(len(f.read().split()), 1)
+        self.assertLess(took, 1.5)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ description: Estimate how long agent work takes on Mack's machine with the `agen
 
 Numbers come from `agent-time`, never from your head. Every ask from Mack
 opens a job and every subagent run a unit, automatically; the time each took
-is measured (waiting on Mack and laptop sleep cut out) and every finished
+is measured (waiting on Mack, laptop sleep and pause-key pauses cut out) and every finished
 task refits the model. The progress tool already takes its ETR from it.
 Agents' own typed ETRs ran ~4.5x long here (Dec 2026).
 
@@ -23,9 +23,17 @@ agent-time start "<what>" --kind K --size S [--agents N]
 - `--agents`: subagents and tab children you plan to use (jobs only).
 - It describes the job (or, from a subagent, the unit) already opened for
   you, and prints `~14m (p25 9m - p75 22m, p90 35m)`.
+- One open job per tab. Another `start` in the same tab opens a new job
+  (closing the previous one there and then; subagents still out move to
+  the new job) only if Mack sent a prompt since the job was last
+  described; otherwise it just describes the open job again (kind, size,
+  description; elapsed time kept). So run `start` once per ask from Mack,
+  not per step of one ask.
 - Dropped or redirected by Mack: `agent-time abandon --reason "<why>"`.
   Nothing to do at the end: the next ask closes the job, SubagentStop the
-  unit (`agent-time done` closes one early, if you want the record now).
+  unit (`agent-time done` closes one early, if you want the record now). A
+  subagent stopped without a SubagentStop (TaskStop, killed at a pause) is
+  dropped from the data once its transcript has been quiet 30 awake minutes.
 
 ## Sizing a plan
 
