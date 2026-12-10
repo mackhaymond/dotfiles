@@ -38,7 +38,7 @@ class CcpageNoteTests(OriginHarness):
         r = subprocess.run(self.tmuxcmd + ["show-options", "-pqv", "-t", self.pane, "@ccpage_note"],
                            text=True, capture_output=True, timeout=5)
         self.assertRegex(r.stdout.strip(), r"^\d+ 0 open$")
-        self.assertEqual(self.calls(), ["status --hook --pane %s" % self.pane])
+        self.assertEqual(self.calls(), ["--session s1 status --hook --pane %s" % self.pane])
         self.assertEqual(self.opt("@agent_state"), "running")
 
     def test_a_tab_that_never_used_ccpage_runs_nothing(self):

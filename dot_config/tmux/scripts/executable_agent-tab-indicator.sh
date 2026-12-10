@@ -1305,11 +1305,15 @@ ask_detail() {
 # Nothing for a tab that never used ccpage (one tmux read, no python).
 # SIGTERMed after 2 s; any failure prints nothing.
 ccpage_note() {
-    local cc="${CCPAGE_BIN:-$HOME/.local/bin/ccpage}" out pid wd line=""
+    local cc="${CCPAGE_BIN:-$HOME/.local/bin/ccpage}" out pid wd line="" sid
     [ -n "$pane" ] && [ -x "$cc" ] || return 0
-    [ -n "$(tmux show-options -pqv -t "$pane" @ccpage_session 2>/dev/null || true)" ] || return 0
+    # The session by name: from a hook ccpage can't resolve it (its own way
+    # is the pty window's @pty_claude_sid; here it fell back to "pane-N",
+    # a doc that doesn't exist, and said nothing: 2026-12-09).
+    sid=$(tmux show-options -pqv -t "$pane" @ccpage_session 2>/dev/null || true)
+    case "$sid" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
     out=$(mktemp "${TMPDIR:-/tmp}/agent-tab-ccpage.XXXXXX" 2>/dev/null) || return 0
-    "$cc" status --hook --pane "$pane" </dev/null >"$out" 2>/dev/null &
+    "$cc" --session "$sid" status --hook --pane "$pane" </dev/null >"$out" 2>/dev/null &
     pid=$!
     ( sleep 3; kill -TERM "$pid" ) </dev/null >/dev/null 2>&1 &
     wd=$!
