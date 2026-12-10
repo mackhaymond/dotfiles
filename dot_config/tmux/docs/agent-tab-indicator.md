@@ -2072,6 +2072,13 @@ started, messaged B; B's reply to A within 2 h) counts as Mack's. Then:
   and prints the `additionalContext` JSON telling the model that Mack won't
   be notified and how to flag him. Anything else makes it `user` and drops
   any prior.
+- **ccpage pane state** (`ccpage_note`, 2026-12-09): on Mack's own prompt to
+  a Claude tab whose pane has `@ccpage_session` (ccpage showed a page there),
+  the hook prints one plain line of context from `ccpage status --hook`
+  (`ccpage pane: open beside this tab (…)` / `hidden` / `closed`, and where
+  replies belong). Never with the JSON above, never for another harness,
+  stopped after 2 s, only a line starting `ccpage pane: ` is passed on
+  (`tests/test_ccpage_note.py`).
 - **Same turn**: a non-agent prompt upgrades an `agent` origin to `user`
   (never back). A verified message, either `for`, is appended to
   `@agent_inbound_seen` for the split case.
