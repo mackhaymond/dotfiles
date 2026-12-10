@@ -34,7 +34,10 @@ class CcpageNoteTests(OriginHarness):
     def test_macks_prompt_in_a_ccpage_tab_gets_the_line(self):
         self.used()
         out = self.prompt("what's the plan", "p1", FAKE_CCPAGE_OUT=LINE)
-        self.assertEqual(out, LINE + "\n")
+        self.assertEqual(self.ctx(out), LINE)
+        r = subprocess.run(self.tmuxcmd + ["show-options", "-pqv", "-t", self.pane, "@ccpage_note"],
+                           text=True, capture_output=True, timeout=5)
+        self.assertRegex(r.stdout.strip(), r"^\d+ 0 open$")
         self.assertEqual(self.calls(), ["status --hook --pane %s" % self.pane])
         self.assertEqual(self.opt("@agent_state"), "running")
 

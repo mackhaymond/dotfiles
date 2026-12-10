@@ -1311,14 +1311,24 @@ ccpage_note() {
     out=$(mktemp "${TMPDIR:-/tmp}/agent-tab-ccpage.XXXXXX" 2>/dev/null) || return 0
     "$cc" status --hook --pane "$pane" </dev/null >"$out" 2>/dev/null &
     pid=$!
-    ( sleep 2; kill -TERM "$pid" ) </dev/null >/dev/null 2>&1 &
+    ( sleep 3; kill -TERM "$pid" ) </dev/null >/dev/null 2>&1 &
     wd=$!
-    wait "$pid" 2>/dev/null || true
+    local rc=0
+    wait "$pid" 2>/dev/null || rc=$?
     kill "$wd" 2>/dev/null || true
     IFS= read -r line < "$out" 2>/dev/null || true
     rm -f "$out" 2>/dev/null || true
+    # The breadcrumb (pane option @ccpage_note = "<epoch> <exit> <state>"):
+    # what the last prompt was told, for "did the agent know?" afterwards.
+    local word="${line#ccpage pane: }"
+    tmux set-option -p -t "$pane" @ccpage_note "$(now_epoch) $rc ${word%%[ .]*}" 2>/dev/null || true
+    # JSON, as the origin context and the other hooks print it (plain text
+    # from this hook never reached the model: 2026-12-09, two prompts).
     case "$line" in
-        'ccpage pane: '*) printf '%s\n' "$line" >&3 2>/dev/null || true ;;
+        'ccpage pane: '*)
+            [ -n "$JQ" ] || return 0
+            "$JQ" -cn --arg c "$line" \
+                '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:$c}}' >&3 2>/dev/null || true ;;
     esac
 }
 
