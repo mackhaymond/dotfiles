@@ -439,4 +439,70 @@ function yabaiHelpToggle()
   helpEscHotkey:enable()
 end
 
+-- ── Zen hover keeper ─────────────────────────────────────────────────────────
+-- Bug on this Mac (Zen now, Arc before it in Oct): after a click in the page the
+-- browser acts as if the pointer had LEFT its window. Page hover and the compact
+-- sidebar's edge hover stay dead until a real pointer exit + re-entry (Mission
+-- Control, a trip to the menu bar). Root cause unknown: Dec 5 ruled out yabai,
+-- cua, Bartender, Logi Options+ and every extension, and a freshly launched Zen
+-- had it again on Dec 10. Measured 2026-12-10 with a page mousemove counter: a
+-- synthetic HID click froze it every time; a near-invisible 40 pt window shown
+-- under the pointer for 80 ms brought it back every time (the pointer never
+-- moves); mouse moves posted only to Zen's pid did nothing.
+-- So: after a left click while Zen is frontmost, flash that window under the
+-- pointer on the FIRST mouse move. Waiting for the move (not the mouse-up) keeps
+-- a still double-click off it; a click that still arrives while it is up hides it
+-- first (a session tap runs before the click is routed to a window).
+-- Cost: the click tap sees every click; the move tap runs only from a Zen click to
+-- the next move. Globals, because Hammerspoon GCs taps held only by locals.
+ZenHover = {}
+do
+  local ZEN = "app.zen-browser.zen"
+  local T = hs.eventtap.event.types
+  local SIZE, SHOW_S = 40, 0.08
+  local shield = hs.canvas.new({ x = 0, y = 0, w = SIZE, h = SIZE })
+  shield:level(hs.canvas.windowLevels.screenSaver)
+  shield:behavior({ "canJoinAllSpaces", "stationary", "ignoresCycle" })
+  shield:clickActivating(false)
+  shield[1] = { type = "rectangle", action = "fill", fillColor = { white = 0, alpha = 0.01 } }
+  shield:canvasMouseEvents(true, true, true, true) -- must catch the pointer, or Zen never "loses" it
+  shield:mouseCallback(function() end)
+
+  local hideTimer
+  local function hide()
+    if hideTimer then hideTimer:stop(); hideTimer = nil end
+    shield:hide()
+  end
+  local function flash(p)
+    shield:topLeft({ x = p.x - SIZE / 2, y = p.y - SIZE / 2 })
+    shield:show()
+    hideTimer = hs.timer.doAfter(SHOW_S, hide)
+  end
+
+  local moveTap
+  moveTap = hs.eventtap.new({ T.mouseMoved }, function(e)
+    moveTap:stop()
+    flash(e:location())
+    return false
+  end)
+  local clickTap = hs.eventtap.new({ T.leftMouseDown, T.leftMouseUp }, function(e)
+    if e:getType() == T.leftMouseDown then
+      if shield:isShowing() then hide() end
+      moveTap:stop()
+      return false
+    end
+    local app = hs.application.frontmostApplication()
+    if app and app:bundleID() == ZEN then moveTap:start() end
+    return false
+  end)
+  clickTap:start()
+
+  -- macOS disables a tap whose callback ever runs long; re-arm it.
+  local watchdog = hs.timer.doEvery(60, function()
+    if not clickTap:isEnabled() then clickTap:start() end
+  end)
+  ZenHover.shield, ZenHover.moveTap, ZenHover.clickTap, ZenHover.watchdog = shield, moveTap, clickTap, watchdog
+  ZenHover.flash = function() flash(hs.mouse.absolutePosition()) end -- for testing: hs -c 'ZenHover.flash()'
+end
+
 hs.alert.show("Hammerspoon: Arc pin + keybind help loaded")
