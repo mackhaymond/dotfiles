@@ -672,6 +672,11 @@ ev_pm_recorder() {
     icls=$(awk -F= '$1 == "dhcp_class" { print $2; exit }' "$idir/meta" 2>/dev/null)
     [[ $isum =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9:]{8}:\ (.*)$ ]] && isum=${BASH_REMATCH[1]}
     rec+=("$(ev_pm_t "$(date -r "$ist" '+%Y-%m-%d %H:%M:%S')" "$day0"): ${isum:-incident} (packets: ${icls:-?}; evidence in $idir)")
+    # The incident's own `netfix --check` may have caught the Mac losing
+    # packets itself (ev_postmortem explains those codes; pm_mac is its local).
+    for k in MAC_INBOUND_DROPPED MAC_PROBES_NOT_SENT; do
+      grep -q "\[$k\]" "$idir/summary.txt" "$idir/check.txt" 2>/dev/null && [[ " ${pm_mac-} " != *" $k "* ]] && pm_mac+=" $k"
+    done
     [[ $icls == DHCP_* ]] || continue
     if [[ -n $ff_e ]]; then
       # Weigh only an incident whose packets cover the first DHCP failure:
@@ -861,7 +866,7 @@ ev_postmortem() {
     fi
     case $code in
       DHCP_REPLIES_DROPPED)
-        lines+=("So: the router was up and answering, but DHCP replies never reached the Mac's DHCP client. They were lost inside this Mac (the UDP port-68 path), not at the router. Suspects: the Cisco socket filter, AdGuard's flow divert, or a macOS networking bug. Same as the Dec 8 2026 incident." ) ;;
+        lines+=("So: the router was up and answering, but DHCP replies never reached the Mac's DHCP client. They were lost inside this Mac (the UDP port-68 path), not at the router. Suspects: the Cisco socket filter, AdGuard's flow divert, or a macOS networking bug. Same as the 8 and 10 Dec 2026 incidents; both times only a reboot cured it." ) ;;
       DHCP_NO_OFFER)
         lines+=("So: DHCP got no answers, and the logs don't show whether the router answered. Next time run netfix while it's broken (it captures the DHCP exchange), or save a Wireshark capture and run 'netfix --pcap FILE'.") ;;
       DHCP_NAK)
@@ -952,8 +957,16 @@ ev_postmortem() {
   rpt="$sd/postmortem-$(date '+%Y-%m-%d_%H%M%S')-$$.txt"
 
   # ── packet evidence from netfix's watcher (95-watch.sh), if present ───────
-  local rec=()
+  local rec=() pm_mac='' mc
   ev_pm_recorder "$dir" "${rpt%.txt}.pcap"
+  for mc in $pm_mac; do
+    case $mc in
+      MAC_INBOUND_DROPPED)
+        lines+=("So: during the outage netfix's own check found answers (from the router or the internet) reaching this Mac's network interface while the programs that asked never got them [MAC_INBOUND_DROPPED]. They were lost inside this Mac — a network filter (AdGuard, Cisco's socket filter) or the macOS network stack — not at the router or the provider. Same family as the 8 and 10 Dec 2026 incidents; only a reboot cured those.") ;;
+      MAC_PROBES_NOT_SENT)
+        lines+=("So: during the outage netfix's own check saw its internet probes never leave this Mac [MAC_PROBES_NOT_SENT]: the Mac had no usable address or route, or a filter on it swallowed the traffic. The router and the provider weren't the problem. On 10 Dec 2026 this was the Mac losing its address because it ignored the router's DHCP answers; only a reboot cured it.") ;;
+    esac
+  done
 
   # ── write it out ──────────────────────────────────────────────────────────
   {

@@ -34,7 +34,14 @@ How it works
 * `fixtures/wtf_12-8-26.pcapng` holds the DHCP packets of the 8 Dec 2026
   capture (router offers, Mac ignores). `make_fixtures.py` derives
   `fixtures/dhcp/*.pcap` from it. `fixtures/incident3/` holds that night's
-  configd log.
+  configd log. `fixtures/incident4/ring_dhcp.pcapng` is the background
+  recorder's DHCP (this Mac + its router only) from the 10 Dec 2026 outage,
+  14:55:11–15:15:26 PT; `scenarios._ring_now()` writes it into the fake HOME's ring
+  at run time, shifted so it ends 90 s before "now".
+* Rule flags give a scenario state across calls: `touch=[names]` sets flags
+  when the rule fires; a rule with `if_flag=name` applies only while that
+  flag is set (`consume=True` clears it). Files in a scenario may be
+  callables, made when the run starts.
 
 Privacy (this repo is public)
 

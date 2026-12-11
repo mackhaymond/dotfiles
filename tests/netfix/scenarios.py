@@ -52,6 +52,45 @@ def dig_answer(ip="23.62.133.47", server="10.20.2.1", name="www.apple.com", stat
 
 DIG_TIMEOUT = ";; connection timed out; no servers could be reached\n"
 
+# A live `tcpdump -l -n -q -tt` that attached (it says so on stderr).
+TCPDUMP_LISTENING = ("tcpdump: verbose output suppressed, use -v[v]... for full protocol decode\n"
+                     "listening on en0, link-type EN10MB (Ethernet), snapshot length 524288 bytes\n")
+# 40-internet's capture during its probes (its filter starts "(icmp and").
+INET_CAP = r"-tt -i en0 \(icmp and"
+# 30-route's capture: the router, plus only requests of netfix's own size.
+GW_CAP = r"-tt -i en0 .*src host 10\.20\.2\.1 or \(icmp and dst host 10\.20\.2\.1 and ip\[2:2\] == \d+\)"
+# …when the router is silent: it attaches, sees only our request, and stays
+# up until netfix stops it (then macOS tcpdump prints an empty line).
+GW_CAP_SILENT = R(GW_CAP, "{{E+0}}.100000 IP 10.20.3.37 > 10.20.2.1: ICMP echo request, id 4242, seq 0, length 349\n",
+                  err=TCPDUMP_LISTENING, live=8)
+
+
+def probe_wire(out=True, replies=False, stray=False, syn=True):
+    """What 40-internet's probe capture saw: echo requests to the ping targets
+    and DNS questions leaving the Mac (out), echo replies coming back in time
+    (replies). stray: replies that prove nothing — too late for ping's 4 s,
+    to another address, with an id no captured request had, and a DNS answer
+    after dig's 2 s."""
+    lines = []
+    for i, t in enumerate(("1.1.1.1", "8.8.8.8", "9.9.9.9")):
+        if out:
+            lines.append("{{E+0}}.%06d IP 10.20.3.37 > %s: ICMP echo request, id 77%d, seq 0, length 64" % (100000 + i, t, i))
+        if replies:
+            lines.append("{{E+0}}.%06d IP %s > 10.20.3.37: ICMP echo reply, id 77%d, seq 0, length 64" % (120000 + i, t, i))
+        if stray:
+            lines.append("{{E+0}}.%06d IP %s > 10.20.3.99: ICMP echo reply, id 77%d, seq 0, length 64" % (130000 + i, t, i))
+            lines.append("{{E+0}}.%06d IP %s > 10.20.3.37: ICMP echo reply, id 99%d, seq 0, length 64" % (140000 + i, t, i))
+            lines.append("{{E+4}}.%06d IP %s > 10.20.3.37: ICMP echo reply, id 77%d, seq 0, length 64" % (500000 + i, t, i))
+    if out and syn:   # the web/TCP probes' SYNs (syn=False: they never left)
+        for i, t in enumerate(("1.1.1.1", "1.0.0.1", "8.8.8.8")):
+            lines.append("{{E+0}}.%06d IP 10.20.3.37.5012%d > %s.%d: tcp 0" % (300000 + i, i, t, 80 if i < 2 else 443))
+    if stray:
+        lines.append("{{E+2}}.%06d IP 1.1.1.1.53 > 10.20.3.37.53000: UDP, length 100" % 600000)
+    if out:
+        for i, t in enumerate(("1.1.1.1", "8.8.8.8")):
+            lines.append("{{E+0}}.%06d IP 10.20.3.37.5300%d > %s.53: UDP, length 32" % (200000 + i, i, t))
+    return "".join(l + "\n" for l in lines)
+
 ROUTE_GET = """   route to: {dest}
 destination: {dest}
        mask: default
@@ -398,7 +437,15 @@ fault("ROUTE_SUBNET_MISMATCH", HEALTHY.override("route-subnet-mismatch", rules={
 fault("ROUTE_GATEWAY_DOWN", HEALTHY.override("route-gateway-down", rules={
     "arp": [R(r"10\.20\.2\.1$", "? (10.20.2.1) at (incomplete) on en0 ifscope [ethernet]\n", rc=1)],
     "ping": [R(r"10\.20\.2\.1$", ping_dead("10.20.2.1", 1), rc=2)],
+    "tcpdump": [GW_CAP_SILENT],
 }), why=[r"10\.20\.2\.1", r"(?i)no ARP reply"])
+# The router went silent with its ARP entry still cached: the capture (which
+# then also listens for its MAC) sees only netfix's own request.
+fault("ROUTE_GATEWAY_DOWN", HEALTHY.override("route-gateway-silent-cached", rules={
+    "ping": [R(r"10\.20\.2\.1$", ping_dead("10.20.2.1", 1), rc=2)],
+    "tcpdump": [GW_CAP_SILENT],
+}), id="ROUTE_GATEWAY_DOWN_silent_cached",
+      why=[r"10\.20\.2\.1", r"(?i)isn't answering right now", r"(?i)seen recently"])
 fault("ROUTE_VPN_HIJACK", HEALTHY.override("route-tailscale-exit-dead", rules={
     "route": [R(r"get (default|1\.1\.1\.1)$", route_get(gw="100.100.100.100", iface="utun4"))],
     "ifconfig": [R(r"^utun4$", "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\tinet 100.101.102.103 --> 100.101.102.103 netmask 0xffffffff\n")],
@@ -421,7 +468,9 @@ fault("NET_NO_INTERNET", HEALTHY.override("internet-down", rules={
                err="curl: (28) Connection timed out after 3001 milliseconds\n")],
     "nc": [R(r"", rc=1)],
     "traceroute": [R(r"", " 1  10.20.2.1  3.1 ms\n 2  *\n 3  *\n")],
-}), why=[r"(?i)router.*answers", r"(?i)nothing past it"])
+    # the probes demonstrably left the Mac, and nothing came back
+    "tcpdump": [R(INET_CAP, probe_wire(), err=TCPDUMP_LISTENING)],
+}), why=[r"(?i)router.*answers", r"(?i)nothing past it", r"(?i)requests leave this Mac .*not one answer come back"])
 fault("NET_CAPTIVE_PORTAL", HEALTHY.override("captive-portal", rules={
     "curl": [R(r"-i .*captive\.apple\.com", "HTTP/1.1 302 Found\r\nLocation: https://portal.example.net/login?x=1\r\nContent-Length: 0\r\n\r\n")],
 }), why=[r"(?i)sign-in", r"portal\.example\.net"], yes_only=[])
@@ -621,6 +670,162 @@ fault("LINK_WEAK_SIGNAL", HEALTHY.override("weak-signal", rules={
 }), why=[r"-88 dBm", r"(?i)too weak"])
 
 
+# ─── 10 Dec 2026: the Mac loses what reaches its Wi-Fi ───────────────────────
+MAC_SIDE_LADDER = ["ic_fix_adguard_restart", "ic_fix_cisco_inbound_suspect", "dhcp_fix_tell_reboot"]
+
+# 30-route: ping to the router fails, yet its echo reply is on the wire 4 ms
+# after our request.
+GW_ECHO_ON_WIRE = ("{{E+0}}.100000 IP 10.20.3.37 > 10.20.2.1: ICMP echo request, id 4242, seq 0, length 64\n"
+                   "{{E+0}}.104000 IP 10.20.2.1 > 10.20.3.37: ICMP echo reply, id 4242, seq 0, length 64\n")
+# Both pings fail (the plain one, and the sized one sent while capturing).
+GW_PINGS_DEAD = [R(r"-b en0 10\.20\.2\.1$", ping_dead("10.20.2.1", 1), rc=2)]
+fault("MAC_INBOUND_DROPPED", HEALTHY.override("mac-inbound-dropped", rules={
+    "ping": GW_PINGS_DEAD,
+    "tcpdump": [R(GW_CAP, GW_ECHO_ON_WIRE, err=TCPDUMP_LISTENING)],
+}), why=[r"(?i)incoming packets are being lost inside this Mac", r"10\.20\.2\.1", r"within 4 ms",
+         r"(?i)router and the internet provider are fine"], ladder_has=MAC_SIDE_LADDER)
+
+# Not the Mac: a router echo reply that matches no request netfix captured
+# (a late answer to the first ping, another program's ping), or one that came
+# after ping had stopped waiting, only proves the router is alive.
+NOT_BLAMED = []
+NOT_BLAMED.append(dict(id="gw-unmatched-echo", not_codes=["MAC_INBOUND_DROPPED"], healthy=True,
+    want=[r"(?i)router 10\.20\.2\.1 answers right now \(fresh traffic"],
+    scen=HEALTHY.override("gw-unmatched-echo", rules={
+        "ping": GW_PINGS_DEAD,
+        "tcpdump": [R(GW_CAP, "{{E+0}}.104000 IP 10.20.2.1 > 10.20.3.37: ICMP echo reply, id 999, seq 0, length 64\n",
+                      err=TCPDUMP_LISTENING)]})))
+NOT_BLAMED.append(dict(id="gw-late-echo", not_codes=["MAC_INBOUND_DROPPED"], healthy=True,
+    want=[r"(?i)router 10\.20\.2\.1 answers right now \(fresh traffic"],
+    scen=HEALTHY.override("gw-late-echo", rules={
+        "ping": GW_PINGS_DEAD,
+        "tcpdump": [R(GW_CAP, "{{E+0}}.100000 IP 10.20.3.37 > 10.20.2.1: ICMP echo request, id 4242, seq 0, length 64\n"
+                              "{{E+2}}.200000 IP 10.20.2.1 > 10.20.3.37: ICMP echo reply, id 4242, seq 0, length 64\n",
+                      err=TCPDUMP_LISTENING)]})))
+
+# The internet is "down" for every probe (as in NET_NO_INTERNET)…
+INET_ALL_FAIL = {
+    "ping": INET_DEAD,
+    "dig": [R(r"@(1\.1\.1\.1|8\.8\.8\.8)", DIG_TIMEOUT, rc=9)],
+    "curl": [R(r"http://1\.(1\.1\.1|0\.0\.1)/|captive\.apple\.com", "000 ", rc=28,
+               err="curl: (28) Connection timed out after 3001 milliseconds\n")],
+    "nc": [R(r"", rc=1)],
+    "traceroute": [R(r"", " 1  *\n 2  *\n 3  *\n")],
+}
+# …but the replies were on the wire: the Mac dropped them (40-internet).
+fault("MAC_INBOUND_DROPPED", HEALTHY.override("mac-inbound-dropped-inet", rules=_merge({
+    "tcpdump": [R(INET_CAP, probe_wire(replies=True), err=TCPDUMP_LISTENING)],
+}, INET_ALL_FAIL)), why=[r"(?i)incoming packets are being lost inside this Mac", r"3 ping replies from the internet"],
+      id="MAC_INBOUND_DROPPED_inet", ladder_has=MAC_SIDE_LADDER)
+
+# …and the probes never left: no route out, macOS has no IPv4 state (the
+# 10 Dec run: `sendto: No route to host`, `scutil --nwi`: No IPv4 states found).
+PING_NO_ROUTE = ("PING {h} ({h}): 56 data bytes\nping: sendto: No route to host\n\n--- {h} ping statistics ---\n"
+                 "10 packets transmitted, 0 packets received, 100.0% packet loss\n")
+NWI_NO_IPV4 = ("Network information\n\nIPv4 network interface information\n   No IPv4 states found\n"
+               "   REACH : flags 0x00000000 (Not Reachable)\n\nIPv6 network interface information\n"
+               "   No IPv6 states found\n   REACH : flags 0x00000000 (Not Reachable)\n\nNetwork interfaces: en0\n")
+fault("MAC_PROBES_NOT_SENT", HEALTHY.override("mac-probes-not-sent", rules=_merge({
+    "ping": [R(r"(1\.1\.1\.1|8\.8\.8\.8|9\.9\.9\.9)$", PING_NO_ROUTE.replace("{h}", "{{ARG8}}"), rc=2)],
+    "curl": [R(r"captive\.apple\.com", "", rc=6, err="curl: (6) Could not resolve host: captive.apple.com\n"),
+             R(r"http://1\.(1\.1\.1|0\.0\.1)/", "000 ", rc=7, err="curl: (7) Failed to connect to 1.1.1.1 port 80\n")],
+    "tcpdump": [R(INET_CAP, "", err=TCPDUMP_LISTENING)],
+    "scutil": [R(r"^--nwi", NWI_NO_IPV4)],
+}, INET_ALL_FAIL)), why=[r"(?i)never left this Mac", r"(?i)not the router or the internet provider",
+                         r"No IPv4 states found"], ladder_has=MAC_SIDE_LADDER)
+
+# A real outage on a busy Mac: tcpdump attaches only after the probes went out
+# (it says "listening" 4 s late, its capture is empty). That proves nothing:
+# not MAC_PROBES_NOT_SENT, and NET_NO_INTERNET must not claim it watched.
+fault("NET_NO_INTERNET", HEALTHY.override("internet-down-capture-late", rules=_merge({
+    "tcpdump": [R(INET_CAP, "", err=TCPDUMP_LISTENING, sleep=4)],
+}, INET_ALL_FAIL)), id="NET_NO_INTERNET_capture_late",
+      why=[r"(?i)nothing past it", r"(?i)couldn't watch the wire"])
+# The probes left; the only replies on the wire came after ping/dig stopped
+# waiting, went to another address, or answered no captured request.
+fault("NET_NO_INTERNET", HEALTHY.override("internet-down-stray-replies", rules=_merge({
+    "tcpdump": [R(INET_CAP, probe_wire(stray=True), err=TCPDUMP_LISTENING)],
+    "traceroute": [R(r"", " 1  10.20.2.1  3.1 ms\n 2  *\n 3  *\n")],
+}, INET_ALL_FAIL)), id="NET_NO_INTERNET_stray_replies",
+      why=[r"(?i)nothing past it", r"(?i)requests leave this Mac .*not one answer come back in time"])
+# Pings and DNS left, but not one TCP SYN: the Mac is not cleared.
+fault("NET_NO_INTERNET", HEALTHY.override("internet-down-no-syn", rules=_merge({
+    "tcpdump": [R(INET_CAP, probe_wire(syn=False), err=TCPDUMP_LISTENING)],
+    "traceroute": [R(r"", " 1  10.20.2.1  3.1 ms\n 2  *\n 3  *\n")],
+}, INET_ALL_FAIL)), id="NET_NO_INTERNET_no_syn",
+      why=[r"(?i)nothing past it", r"(?i)connection attempts never left this Mac", r"(?i)isn't cleared"])
+# The probes left, then the access point dropped this Mac mid-check: en0 goes
+# inactive, its address and the default route go, macOS has no IPv4. That is
+# a link drop, never "this Mac isn't sending" (flag "dropped": set when the
+# probe capture runs).
+_EN0_DOWN = ifconfig_en0(inet="").replace("status: active", "status: inactive")
+fault("LINK_NOT_ASSOCIATED", HEALTHY.override("wifi-dropped-mid-probe", rules=_merge({
+    "tcpdump": [R(INET_CAP, probe_wire(), err=TCPDUMP_LISTENING, touch=["dropped"])],
+    "ifconfig": [R(r"^en0$", _EN0_DOWN, if_flag="dropped"), R(r"^(-a)?$", ifconfig_all(_EN0_DOWN), if_flag="dropped")],
+    "ipconfig": [R(r"^getifaddr en0$", "", rc=1, if_flag="dropped")],
+    "route": [R(r"get default$", "", err=ROUTE_NOT_IN_TABLE, rc=1, if_flag="dropped")],
+    "scutil": [R(r"^--nwi", NWI_NO_IPV4, if_flag="dropped")],
+}, INET_ALL_FAIL)), id="LINK_NOT_ASSOCIATED_dropped_mid_probe",
+      why=[r"(?i)Wi-Fi dropped its connection while netfix was checking", r"(?i)requests leave this Mac|watched \d+ of its requests leave",
+           r"en0 went inactive"])
+
+
+# 20-dhcp: the Mac binds while netfix listens, but the recorder's ring (the
+# real 10 Dec capture, scrubbed, moved to "now") shows it ignoring the
+# router's ACKs and offers for the last ~20 min, and configd timed out twice.
+def _ring_now(src="incident4/ring_dhcp.pcapng", end_ago=90):
+    def make():
+        import struct
+        import time
+        import make_fixtures as MF
+        endian, header, recs = MF.read_pcap(os.path.join(FIXTURES, src))
+        last = recs[-1][0] * 10 ** 6 + recs[-1][1]
+        shift = int((time.time() - end_ago) * 1e6) - last
+        out = bytearray(header)
+        for ts, tu, pkt in recs:
+            t = ts * 10 ** 6 + tu + shift
+            out += struct.pack(endian + "IIII", t // 10 ** 6, t % 10 ** 6, len(pkt), len(pkt)) + bytes(pkt)
+        return bytes(out)
+    return make
+
+
+_CD = "{{T-%d}} Df configd[345:1d465e8] [com.apple.IPConfiguration:Server] DHCP en0: %s\n"
+DHCP_LOG_FLAPPING = LOG_EMPTY + "".join(_CD % tm for tm in [
+    (760, "INIT-REBOOT (10.20.3.37) timed out"), (760, "status = 'server not responding'"), (760, "INIT"),
+    (100, "INIT-REBOOT (10.20.3.37) timed out"), (100, "status = 'server not responding'"), (100, "INIT"),
+    (20, "INIT waiting at 66.6597 for 8.592457")])
+_EN0_LL = ifconfig_en0("inet %s netmask 0xffff0000 broadcast 169.254.255.255" % LL)
+_BOUND_SUMMARY = summary(state="BOUND", addr="10.20.3.37", mask="255.255.254.0", router="10.20.2.1")
+_FLAP_RULES = {
+    # The live DHCP listen sees a normal exchange, and the Mac is bound
+    # right after it (flags: the next getsummary + two `ifconfig en0`).
+    "tcpdump": [R(r"^-V ", **{"pass": True}),
+                R(r"-U -w \S*dhcp-live\.pcap", replay="dhcp/ok.pcap", touch=["b-sum", "b-if1", "b-if2"])],
+    "ipconfig": [R(r"^getsummary en0$", _BOUND_SUMMARY, if_flag="b-sum", consume=True)],
+    "ifconfig": [R(r"^en0$", ifconfig_en0(), if_flag="b-if1", consume=True),
+                 R(r"^en0$", ifconfig_en0(), if_flag="b-if2", consume=True),
+                 R(r"^(-a)?$", ifconfig_all(_EN0_LL))],
+    "log": [R(r"DHCP en0", DHCP_LOG_FLAPPING)],
+}
+DHCP_FLAPPING = NOADDR.override("dhcp-flapping", doc="10 Dec 2026: bound while netfix listened; the ring shows ignored ACKs",
+    files={".local/state/netfix/watch/ring/r-20261210-150300-en0.pcap": _ring_now()}, rules=_FLAP_RULES)
+fault("DHCP_REPLIES_DROPPED", DHCP_FLAPPING, id="DHCP_REPLIES_DROPPED_flapping",
+      why=[r"(?i)keeps losing it", r"(?i)router IS answering", r"(?i)ignored \d+ of its ACKs",
+           r"(?i)'server not responding' 2 time"],
+      yes_only=[r"networksetup -setmanual Wi-Fi 10\.20\.3\.37 255\.255\.254\.0 10\.20\.2\.1"])
+# Same, but no packet recording: configd timing out twice while the router
+# answers now is also just a router that rebooted. A warning, not a verdict.
+NOT_BLAMED.append(dict(id="dhcp-timeouts-no-ring", not_codes=["DHCP_REPLIES_DROPPED", "MAC_INBOUND_DROPPED", "MAC_PROBES_NOT_SENT"],
+    want=[r"(?i)the Mac got 10\.20\.3\.37 while netfix was listening", r"(?i)'server not responding' 2 times"],
+    scen=NOADDR.override("dhcp-timeouts-no-ring", rules=_FLAP_RULES)))
+# The ring's ignored answers all predate a reboot 60 s ago (the reboot that
+# cured it): they say nothing about now.
+NOT_BLAMED.append(dict(id="dhcp-ring-before-boot", not_codes=["DHCP_REPLIES_DROPPED"],
+    want=[r"(?i)the Mac got 10\.20\.3\.37 while netfix was listening"],
+    scen=DHCP_FLAPPING.override("dhcp-ring-before-boot", rules={
+        "sysctl": [R(r"kern\.boottime", "{ sec = {{E-60}}, usec = 0 } Thu Dec 10 15:20:00 2026\n")]})))
+
+
 # Keep `ifconfig` (all interfaces) consistent with an overridden `ifconfig en0`.
 def _sync_ifconfig(scen):
     rules = scen.rules.get("ifconfig", [])
@@ -629,6 +834,6 @@ def _sync_ifconfig(scen):
         rules.insert(0, R(r"^(-a)?$", ifconfig_all(en0["out"])))
 
 
-for _f in FAULTS:
+for _f in FAULTS + NOT_BLAMED:
     if _f["scen"].rules.get("ifconfig") is not HEALTHY.rules.get("ifconfig"):
         _sync_ifconfig(_f["scen"])

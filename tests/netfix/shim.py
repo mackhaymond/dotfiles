@@ -14,7 +14,10 @@ The first rule whose `match` regex (re.search over the space-joined argv; for
 tools that read a script on stdin, "argv\\n--stdin--\\n<stdin>") hits wins.
 Rule keys: out | out_file, err, rc (default 0), sleep (seconds, before output),
 pass (exec the real tool; only for read-only uses such as `tcpdump -r FILE`),
-id (a label copied into the log). Output text may hold time templates:
+id (a label copied into the log), if_flag/consume/touch (state across calls:
+see main()), live (seconds: after the output, stay alive like a live tcpdump
+until killed). Killed live fakes and replays write one empty line to stdout,
+as macOS tcpdump does on SIGTERM. Output text may hold time templates:
 {{T-30}} = local time 30 s ago as `log show --style compact` prints it,
 {{T-30:%H:%M:%S}} = the same with a strftime format, {{U…}} = the same in UTC,
 {{E-30}} = epoch seconds. {{ARG1}}… = the call's own arguments.
@@ -93,6 +96,29 @@ def _replay_count(real, pcap, keep):
     return len([l for l in p.stdout.splitlines() if l.strip()])
 
 
+def _term_newline():
+    """macOS tcpdump writes one empty line to stdout when it is stopped by a
+    signal; the fakes do the same, so line-counting bugs show up in tests."""
+    try:
+        os.write(1, b"\n")
+    except OSError:
+        pass
+
+
+def live_hold(hold):
+    """A live capture that printed what it saw stays alive until killed (or
+    `hold` seconds); TERM/INT/HUP → the empty line, then exit 0."""
+    def bye(*_):
+        _term_newline()
+        os._exit(0)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, bye)
+    end = time.time() + hold
+    while time.time() < end:
+        time.sleep(0.1)
+    return 0
+
+
 def replay(real, pcap, keep, hold):
     """A live capture never ends at the end of the data: play the saved packets,
     then stay alive (as tcpdump would, waiting for more) until killed, `-c N`
@@ -102,6 +128,7 @@ def replay(real, pcap, keep, hold):
     def bye(*_):
         if child.poll() is None:
             child.terminate()
+        _term_newline()
         os._exit(0)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, bye)
@@ -152,11 +179,29 @@ def main():
             log(entry)
             sys.stderr.write("sudo: a password is required\n")
             return 1
+    # Flags (files next to $NFT_LOG) give a scenario state across calls: a rule
+    # with "if_flag" only applies while that flag is set ("consume": clear it
+    # when the rule fires); a rule with "touch": [names] sets flags.
+    flagdir = os.path.dirname(os.environ.get("NFT_LOG", "")) or None
+
+    def flag(name):
+        return os.path.join(flagdir, "flag-" + name) if flagdir else None
+
     rule = None
     for r in rules:
+        if r.get("if_flag") and not (flagdir and os.path.exists(flag(r["if_flag"]))):
+            continue
         if re.search(r.get("match", ""), joined, re.S):
             rule = r
             break
+    if rule is not None and flagdir:
+        for name in rule.get("touch", []):
+            open(flag(name), "a").close()
+        if rule.get("if_flag") and rule.get("consume"):
+            try:
+                os.remove(flag(rule["if_flag"]))
+            except FileNotFoundError:
+                pass
     if rule is None:
         entry["rule"] = "UNMATCHED"
         log(entry)
@@ -223,6 +268,9 @@ def main():
     if rule.get("err"):
         sys.stderr.write(render(rule["err"]))
     sys.stdout.flush()
+    sys.stderr.flush()
+    if rule.get("live"):
+        return live_hold(float(rule["live"]))
     return int(rule.get("rc", 0))
 
 

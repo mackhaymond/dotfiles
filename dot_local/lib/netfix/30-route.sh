@@ -7,8 +7,10 @@
 #          340 service order   350 IPv6     430 MTU (needs internet, after 40-*)
 # Verdicts ROUTE_NO_DEFAULT ROUTE_SUBNET_MISMATCH ROUTE_GATEWAY_DOWN
 #          ROUTE_VPN_HIJACK ROUTE_WRONG_SERVICE_ORDER ROUTE_MTU_BLACKHOLE
+#          MAC_INBOUND_DROPPED (the router's echo reply was on the wire, ping
+#          never got it: the Mac loses incoming packets)
 # Facts    default_iface gateway gateway_mac hotspot ipv6_global ipv6_default
-#          vpn_default tailscale_exit cisco_vpn
+#          vpn_default tailscale_exit cisco_vpn inbound_dropped
 # Commands --restore-service-order  --restore-mtu
 #
 # `route` is called by bare name: the driver puts /sbin first on PATH (Mack's
@@ -82,35 +84,83 @@ route__arp_mac() {
   printf '%s' "$mac"
 }
 
+# route__echo_dropped CAPFILE ROUTER MYIP MAXDELAY — did the router answer one
+# of OUR echo requests in time for ping to see it? CAPFILE holds `tcpdump -tt
+# -n -q` lines; the capture filter only lets in requests of netfix's own size
+# (see route__router_alive), so a captured request is ours. A reply counts
+# only when it matches such a request (MYIP > ROUTER, same id/seq; reply
+# ROUTER > MYIP) and came back within MAXDELAY s of it. Any other reply (a late
+# one to the first ping, another program's ping) proves nothing here. Prints
+# the reply's delay in ms.
+route__echo_dropped() {
+  awk -v gw="$2" -v me="$3" -v max="$4" '
+    function key(   k) { k = ""; if (match($0, /id [0-9]+, seq [0-9]+/)) k = substr($0, RSTART, RLENGTH); return k }
+    me == "" { exit }
+    $2 == "IP" && $3 == me && $5 == gw ":" && / ICMP echo request, / { k = key(); if (k != "") Q[k] = $1 + 0; next }
+    $2 == "IP" && $3 == gw && $5 == me ":" && / ICMP echo reply, / {
+      k = key(); if (!(k in Q)) next
+      d = $1 - Q[k]
+      if (d >= 0 && d < max + 0) { printf "%d", d * 1000 + 0.5; found = 1; exit }
+    }
+    END { exit !found }' "$1" 2>/dev/null
+}
+
+# route_why_inbound EVIDENCE — the MAC_INBOUND_DROPPED explanation (40-internet
+# uses it too).
+route_why_inbound() {
+  printf '%s' "Incoming packets are being lost inside this Mac: $1. The packets reach this Mac's network interface, but the programs that asked for them never get them. The router and the internet provider are fine; the fault is inside this Mac — a network filter/extension (AdGuard, Cisco Secure Client's socket filter) or the macOS network stack itself (seen after sleep). Other devices working proves nothing here. The 8 and 10 Dec 2026 outages looked like this, and only a reboot cured them."
+}
+
 # route__router_alive IP DEV — is the router answering RIGHT NOW?
 # A cached ARP entry can be ~20 min old, so it proves nothing by itself.
 # Prints how it answered; returns 0 alive, 1 silent, 2 can't tell (no BPF).
+# Alive but its echo reply to our ping was on the wire and ping still got
+# nothing: also writes the reply's delay (ms) to $RUN_DIR/route-inbound-drop
+# (route_check_gateway turns that into MAC_INBOUND_DROPPED).
 route__router_alive() {
-  local ip=$1 dev=$2 mac filter cap pid p1 p2 seen
+  local ip=$1 dev=$2 mac filter cap p1 p2 rc1 me ms seen psize capok
   if bg_timeout 3 ping -c1 -t1 -b "$dev" "$ip" >/dev/null 2>&1; then
     printf 'ping'; return 0
   fi
   # Ping got nothing (some routers drop it). Listen for ANY fresh frame from the
-  # router (ARP reply, or IP from its address or MAC) while poking it. tcpdump
-  # needs no sudo here (access_bpf group).
+  # router (ARP reply, or IP from its address or MAC), plus our own echo
+  # requests to it, while poking it. tcpdump needs no sudo (access_bpf group).
+  # This ping carries an odd payload size of its own (the capture filter only
+  # lets in requests of exactly that size), so a request in the capture is
+  # this ping's, never the first ping's or another program's. It waits 2 s
+  # for its answer; a reply on the wire within 1.8 s of its request was
+  # there in good time for ping to get it.
   mac=$(route__arp_mac "$ip")
-  filter="src host $ip"; [[ -n $mac ]] && filter+=" or ether src $mac"
+  psize=$(( 100 + $$ % 400 ))
+  filter="src host $ip or (icmp and dst host $ip and ip[2:2] == $(( psize + 28 )))"
+  [[ -n $mac ]] && filter+=" or ether src $mac"
   cap="$RUN_DIR/route-gw-cap.$$"
-  bg_timeout 4 tcpdump -l -n -q -c1 -i "$dev" "$filter" >"$cap" 2>"$cap.err" &
-  pid=$!
-  sleep 0.4
-  bg_timeout 2 ping -c1 -t1 -b "$dev" "$ip" >/dev/null 2>&1 & p1=$!
+  nf_cap_start "$cap" "$cap.err" 6 -l -n -q -tt -i "$dev" "$filter"; capok=$?
+  bg_timeout 3 ping -c1 -t2 -s "$psize" -b "$dev" "$ip" >/dev/null 2>&1 & p1=$!
   bg_timeout 3 "${NF_CURL[@]}" -s -o /dev/null --connect-timeout 1 -m 2 "http://$ip/" >/dev/null 2>&1 & p2=$!
-  wait "$pid" "$p1" "$p2" 2>/dev/null
-  seen=$(grep -c . "$cap" 2>/dev/null)
+  wait "$p1" 2>/dev/null; rc1=$?
+  wait "$p2" 2>/dev/null
+  sleep 0.2
+  nf_cap_stop
+  (( rc1 == 0 )) && { rm -f "$cap" "$cap.err"*; printf 'ping, on the second try'; return 0; }
+  me=$(fact ipv4); [[ -n $me ]] || me=$(route__ifaddr "$dev")
+  if ms=$(route__echo_dropped "$cap" "$ip" "$me" 1.8); then
+    printf '%s' "$ms" > "$RUN_DIR/route-inbound-drop"
+    rm -f "$cap" "$cap.err"*; printf 'its reply to ping reached the Mac'; return 0
+  fi
+  # Anything from the router is "fresh traffic" (a late or unmatched echo
+  # reply too); our own requests are not. Count packet lines only: macOS
+  # tcpdump prints an empty line when it is stopped (SIGTERM).
+  seen=$(grep -v ' ICMP echo request, ' "$cap" 2>/dev/null | grep -c '^[0-9]')
   if (( ${seen:-0} > 0 )); then
-    rm -f "$cap" "$cap.err"; printf 'fresh traffic'; return 0
+    rm -f "$cap" "$cap.err"*; printf 'fresh traffic'; return 0
   fi
   if grep -qiE 'permission|no such device|not permitted|not found|bpf' "$cap.err" 2>/dev/null \
      || ! command -v tcpdump >/dev/null 2>&1; then
-    rm -f "$cap" "$cap.err"; return 2
+    rm -f "$cap" "$cap.err"*; return 2
   fi
-  rm -f "$cap" "$cap.err"
+  (( capok == 0 )) || _log "     router capture on $dev was slow to start; a reply may have been missed"
+  rm -f "$cap" "$cap.err"*
   return 1
 }
 
@@ -260,9 +310,18 @@ route_check_gateway() {
   gw=$(fact gateway); dev=$(fact default_iface)
   route__is_tunnel "$dev" && dev=$(route__phys_iface)
   route__is_ipv4 "$gw" || return 2
+  rm -f "$RUN_DIR/route-inbound-drop"
   how=$(route__router_alive "$gw" "$dev"); rc=$?
   mac=$(route__arp_mac "$gw")
   [[ -n $mac ]] && fact_set gateway_mac "$mac"
+  if (( rc == 0 )) && [[ -s $RUN_DIR/route-inbound-drop ]]; then
+    local ms; ms=$(cat "$RUN_DIR/route-inbound-drop"); rm -f "$RUN_DIR/route-inbound-drop"
+    fact_set inbound_dropped 1
+    ok "router $gw is up: its answer to netfix's ping arrived on $dev within ${ms} ms${mac:+ (MAC $mac)}"
+    bad "but ping never got that answer: incoming packets reach $dev, yet programs on this Mac never receive them"
+    verdict MAC_INBOUND_DROPPED "$(route_why_inbound "the router ($gw) answered netfix's ping within ${ms} ms — the answer is right there in the packet capture on $dev — but ping itself never received it")"
+    return 1
+  fi
   if (( rc == 0 )); then
     ok "router $gw answers right now (${how}${mac:+, MAC $mac})"
     return 0

@@ -5,7 +5,11 @@
 #   400 reach    ping anycast IPs, ask outside DNS servers directly (bypasses
 #                AdGuard), a plain HTTP request and a TCP connect to a known IP.
 #                NET_NO_INTERNET only when ping, outside DNS AND the HTTP probe
-#                all fail (campus/hotel networks block ping and outside DNS).
+#                all fail (campus/hotel networks block ping and outside DNS),
+#                AND a capture during the probes doesn't put the fault on this
+#                Mac: no probe left it → MAC_PROBES_NOT_SENT (also when the
+#                address / default route vanished mid-check); answers reached
+#                the wire but the programs got none → MAC_INBOUND_DROPPED.
 #   405 captive  Apple's captive-portal probe → NET_CAPTIVE_PORTAL
 #   410 loss     packet loss / latency, gateway side vs internet side → NET_PACKET_LOSS
 #   480 clock    clock vs time.apple.com → NET_CLOCK_SKEW (fail > 1 h, warn > 10 s)
@@ -195,11 +199,108 @@ inet_captive_probe() {
   return 2
 }
 
+# ─── wire evidence for the probes ────────────────────────────────────────────
+# Before netfix blames the provider it must know the probes left this Mac and
+# nothing came back (10 Dec 2026: the probes never left, and netfix told Mack
+# to power-cycle a modem that was fine).
+
+# inet__cap_dev — where the probes leave: the default route's interface (a VPN
+# tunnel under a VPN), else the physical one.
+inet__cap_dev() {
+  local d; d=$(fact default_iface)
+  [[ -n $d ]] || d=$(fact iface)
+  [[ -n $d ]] || d=$(inet_wifi_dev)
+  printf '%s' "$d"
+}
+
+# BPF filter: ICMP to/from the ping targets, DNS to/from the DNS servers, and
+# the TCP SYNs of the web/TCP probes going out (SYNs are retried, so they are
+# a second sign that traffic leaves the Mac at all).
+inet__cap_filter() {
+  local t i='' u='' w=''
+  for t in "${INET_PING_TARGETS[@]}"; do i+="${i:+ or }host $t"; done
+  for t in "${INET_DNS_SERVERS[@]}"; do u+="${u:+ or }host $t"; done
+  for t in $(printf '%s\n' "${INET_HTTP_TARGETS[@]}" "${INET_TCP_TARGETS[@]}" | sort -u); do w+="${w:+ or }dst host $t"; done
+  printf '(icmp and (%s)) or (udp port 53 and (%s)) or (tcp and (%s) and (dst port 80 or dst port 443) and tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn)' "$i" "$u" "$w"
+}
+
+# inet__my_addrs DEV — this Mac's IPv4 addresses that probes leave from: the
+# DHCP check's address plus DEV's own (a VPN tunnel has its own).
+inet__my_addrs() {
+  { fact ipv4; echo; bg_timeout 2 ifconfig "$1" 2>/dev/null | awk '$1 == "inet" {print $2}'; } \
+    | awk 'NF && !s[$1]++ {printf "%s%s", (n++ ? " " : ""), $1}'
+}
+
+# inet__cap_counts FILE "ADDR…" → "ICMP_OUT ICMP_IN DNS_OUT DNS_IN TCP_OUT"
+# from `tcpdump -n -q -tt` lines. OUT: echo requests to the ping targets, DNS
+# questions to the DNS servers, TCP SYNs, sent FROM one of this Mac's ADDRs.
+# IN counts only answers the probe that asked was still waiting for: an echo
+# reply TO that address with the id/seq of a captured request, inside ping's
+# 4 s (-t 4; 3.8 s from that ping's first request); a DNS answer to the same
+# address and port the question left from, inside dig's 2 s (+time=2; 1.8 s).
+inet__cap_counts() {
+  awk -v pt="${INET_PING_TARGETS[*]}" -v dt="${INET_DNS_SERVERS[*]}" -v my="${2-}" '
+    function idseq(   k) { k = ""; if (match($0, /id [0-9]+, seq [0-9]+/)) k = substr($0, RSTART, RLENGTH); return k }
+    function idonly(k) { sub(/, seq.*/, "", k); return k }
+    BEGIN { n = split(pt, a, " "); for (i = 1; i <= n; i++) P[a[i]] = 1
+            n = split(dt, a, " "); for (i = 1; i <= n; i++) D[a[i] ".53"] = 1
+            n = split(my, a, " "); for (i = 1; i <= n; i++) M[a[i]] = 1 }
+    $2 == "IP" && $4 == ">" {
+      t = $1 + 0; src = $3; dst = $5; sub(/:$/, "", dst)
+      sip = src; sub(/\.[0-9]+$/, "", sip); dip = dst; sub(/\.[0-9]+$/, "", dip)
+      if ($0 ~ / ICMP echo request/ && (dst in P) && (src in M)) {
+        io++; k = src ">" dst " " idseq(); Q[k] = t
+        f = src ">" dst " " idonly(idseq()); if (!(f in F)) F[f] = t
+      } else if ($0 ~ / ICMP echo reply/ && (src in P) && (dst in M)) {
+        k = dst ">" src " " idseq(); f = dst ">" src " " idonly(idseq())
+        if ((k in Q) && t >= Q[k] && t - F[f] < 3.8 && !(k in R)) { R[k] = 1; ii++ }
+      } else if ((dst in D) && (sip in M)) {
+        dout++; DQ[src ">" dst] = t
+      } else if ((src in D) && (dip in M)) {
+        k = dst ">" src
+        if ((k in DQ) && t >= DQ[k] && t - DQ[k] < 1.8 && !(k in DR)) { DR[k] = 1; din++ }
+      } else if ($0 ~ / tcp / && (sip in M)) tout++
+    }
+    END { printf "%d %d %d %d %d\n", io, ii, dout, din, tout }' "$1" 2>/dev/null || echo "0 0 0 0 0"
+}
+
+# inet__mac_side_signs → "; "-joined plain-English signs that THIS Mac (not the
+# network) has no working path out right now. Returns 0 if one is "hard" (the
+# address or the default route went away, or macOS has no IPv4 network at all).
+inet__mac_side_signs() {
+  local phys before now nwi sigs=() hard=1
+  phys=$(fact iface); [[ -n $phys ]] || phys=$(inet_wifi_dev)
+  before=$(fact ipv4)
+  now=$(bg_timeout 3 ipconfig getifaddr "$phys" 2>/dev/null)
+  if [[ -n $before && $before != 169.254.* ]] && [[ -z $now || $now == 169.254.* ]]; then
+    sigs+=("$phys lost its address $before while netfix was checking (it has ${now:-none} now)"); hard=0
+  fi
+  if ! bg_timeout 3 route -n get default >/dev/null 2>&1; then
+    sigs+=("the routing table has no default route any more"); hard=0
+  fi
+  nwi=$(bg_timeout 3 scutil --nwi 2>/dev/null)
+  if grep -q 'No IPv4 states found' <<<"$nwi"; then
+    sigs+=("macOS itself reports no working IPv4 network (scutil --nwi: \"No IPv4 states found\")"); hard=0
+  fi
+  local out='' x
+  for x in "${sigs[@]+"${sigs[@]}"}"; do out+="${out:+; }$x"; done
+  printf '%s' "$out"
+  return "$hard"
+}
+
 # ─── 400: reachability past the router ───────────────────────────────────────
 inet_check_reach() {
-  local d t s gw pids=()
-  d=$(inet_dir); rm -f "$d"/ping_* "$d"/dig_* "$d"/http_* "$d"/tcp_*
+  local d t s gw pids=() capdev capf
+  d=$(inet_dir); rm -f "$d"/ping_* "$d"/dig_* "$d"/http_* "$d"/tcp_* "$d"/probe-cap*
   gw=$(inet_gateway)
+
+  # Watch the wire while probing: on failure, did the probes leave this Mac,
+  # and did answers come back that the programs never got?
+  capdev=$(inet__cap_dev); capf="$d/probe-cap"
+  printf '%s' "$capdev" > "$d/probe-cap.dev"
+  # Returns only once tcpdump listens (≤2 s); one that didn't attach in time
+  # leaves no .ready mark, and its capture is not used as evidence.
+  nf_cap_start "$capf" "$capf.err" 15 -l -n -q -tt -i "$capdev" "$(inet__cap_filter)"
 
   # Everything in parallel; the slowest probe bounds the check (~1 s healthy).
   for t in "${INET_PING_TARGETS[@]}"; do
@@ -220,6 +321,7 @@ inet_check_reach() {
   local v6; v6=$(fact ipv6_global)
   if [[ -n $v6 ]]; then bg_timeout 4 ping6 -n -c 3 -i 0.2 2606:4700:4700::1111 >"$d/ping_v6" 2>&1 & pids+=($!); fi
   wait "${pids[@]}" 2>/dev/null
+  sleep 0.2; nf_cap_stop
 
   # ICMP
   local icmp=0 best_loss=101 best_t='' rx loss avg summary=()
@@ -332,6 +434,63 @@ inet_check_reach() {
     return 0
   fi
 
+  # Before blaming the router's uplink: did the probes leave this Mac at all,
+  # and did answers come back that the programs never got? (10 Dec 2026.)
+  local cap_ok=0 io=0 ii=0 dout=0 din=0 tout=0 sent=0 signs hard=1 dev wire=''
+  dev=$(cat "$d/probe-cap.dev" 2>/dev/null)
+  if nf_cap_ok "$capf.err"; then
+    cap_ok=1
+    read -r io ii dout din tout < <(inet__cap_counts "$capf" "$(inet__my_addrs "$dev")")
+    sent=$(( io + dout + tout ))
+    note "probe capture on $dev: $io ping(s) out, $ii answered in time; $dout DNS question(s) out, $din answered in time; $tout TCP connection attempt(s) out"
+  else
+    note "couldn't watch the probes on the wire (tcpdump wasn't listening in time: $(head -c 120 "$capf.err" 2>/dev/null | tr '\n' ' '))"
+  fi
+  signs=$(inet__mac_side_signs); hard=$?
+  # (30-route's MAC_INBOUND_DROPPED stops the diagnosis before this check runs.)
+  if (( cap_ok && (ii > 0 || (din > 0 && ! dns53)) )); then
+    fact_set inbound_dropped 1
+    if (( ii > 0 )); then wire="$ii ping repl$( ((ii == 1)) && echo y || echo ies) from the internet"; fi
+    if (( din > 0 && ! dns53 )); then wire+="${wire:+ and }$din DNS answer(s) from ${INET_DNS_SERVERS[*]}"; fi
+    bad "answers came back to this Mac ($wire on $dev, in time), but the programs that asked never got them"
+    wire="$wire reached this Mac's $dev during netfix's probes (packet capture), while ping and dig were still waiting for them, yet they reported no answer at all"
+    if declare -F route_why_inbound >/dev/null; then
+      verdict MAC_INBOUND_DROPPED "$(route_why_inbound "$wire")"
+    else
+      verdict MAC_INBOUND_DROPPED "Incoming packets are being lost inside this Mac: $wire. The router and the internet provider are fine."
+    fi
+    return 1
+  fi
+  # The probes demonstrably left and THEN the way out went away (the access
+  # point dropped this Mac, a cable came out, the lease went): that is not a
+  # Mac that can't send, so never MAC_PROBES_NOT_SENT.
+  local lost=0 phys
+  if (( hard == 0 && cap_ok && sent > 0 )); then
+    lost=1
+    phys=$(fact iface); [[ -n $phys ]] || phys=$(inet_wifi_dev)
+    if [[ $(bg_timeout 2 ifconfig "$phys" 2>/dev/null | awk '$1 == "status:" {print $2; exit}') == inactive ]]; then
+      bad "the $phys link went down while netfix was checking${signs:+ ($signs)}"
+      if [[ $phys == "$(inet_wifi_dev)" ]]; then
+        verdict LINK_NOT_ASSOCIATED "Wi-Fi dropped its connection while netfix was checking: netfix watched $sent of its requests leave this Mac on $dev, then $phys went inactive${signs:+ ($signs)}. The access point or router dropped this Mac (or the signal went), so nothing above Wi-Fi can work until it joins a network again. Run netfix again once it has."
+      else
+        verdict NET_NO_INTERNET "The $phys link went down while netfix was checking: netfix watched $sent of its requests leave this Mac on $dev, then $phys went inactive${signs:+ ($signs)}. The cable, the adapter or the device at the other end dropped the link; this Mac was sending fine until then. Check the cable and adapter, then run netfix again."
+      fi
+      return 1
+    fi
+  fi
+  if (( cap_ok && sent == 0 )) || (( hard == 0 && ! lost )); then
+    local how
+    if (( cap_ok && sent == 0 )); then
+      how="netfix's internet probes never left this Mac: the packet capture on $dev shows not one of its pings, DNS questions or connection attempts going out"
+      bad "the probes never left this Mac: not one ping, DNS question or connection attempt to the internet went out on $dev"
+    else
+      how="this Mac's own network setup fell apart while netfix was checking"
+      bad "this Mac lost its way out while netfix was checking${signs:+ ($signs)}"
+    fi
+    verdict MAC_PROBES_NOT_SENT "${how}${signs:+; also, ${signs}}. So this is not the router or the internet provider — this Mac isn't sending internet traffic out: it has no usable address or default route right now, or a network filter on the Mac (AdGuard, Cisco Secure Client) swallows the traffic. On 10 Dec 2026 this was the Mac repeatedly losing its address because it ignored the router's DHCP answers; only a reboot cured it. Running netfix again shortly usually shows the DHCP side directly."
+    return 1
+  fi
+
   # Where does it stop? A short traceroute (failure path only).
   local tr last_hop='' last_n=0 where=''
   tr=$(bg_timeout 8 traceroute -n -m "$INET_TRACE_HOPS" -w 1 -q 1 1.1.1.1 2>/dev/null)
@@ -348,13 +507,26 @@ inet_check_reach() {
   fi
   local vpn=''; [[ $(fact vpn_default) == 1 ]] && vpn=" All traffic goes through a VPN right now, so the VPN tunnel itself may be what's dead."
   local page=''; [[ -n $rpage ]] && page=" Web requests get the router's own page instead ($rpage) — routers show that when their internet connection is down."
+  # Only proof that the requests left and nothing came back clears the Mac.
+  local proof=''
+  if (( lost )); then
+    proof=" netfix watched $sent of its requests leave this Mac on $dev, but then, while it was still checking, ${signs}. So the Mac isn't cleared: run netfix again in a minute — its DHCP check shows whether the router or this Mac lost the address."
+  elif (( cap_ok )) && [[ -n $tr ]] && (( last_n == 0 )); then
+    proof=" netfix watched $sent of its requests leave this Mac on $dev and no answer come back — but a traceroute got no answer even from the router, which answered moments earlier, so this Mac losing incoming packets isn't ruled out."
+  elif (( cap_ok && tout == 0 )); then
+    proof=" netfix watched $sent of its pings and DNS questions leave this Mac on $dev and no answer come back, but its web/TCP connection attempts never left this Mac (not one TCP SYN on the wire), so a filter on this Mac (AdGuard's proxy, Cisco Secure Client) may be holding them; the Mac itself isn't cleared."
+  elif (( cap_ok )); then
+    proof=" netfix watched $sent of its requests leave this Mac on $dev and not one answer come back in time, so nothing on the Mac itself is broken."
+  else
+    proof=" (netfix couldn't watch the wire this time, so it can't rule out this Mac losing the answers.)"
+  fi
   bad "nothing past the router answers: no ping, no outside DNS, no plain web request"
   if inet_is_hotspot; then
-    verdict NET_NO_INTERNET "The Mac is connected to the iPhone hotspot, but nothing past the phone answers (ping, outside DNS and a direct web request all failed): the phone's cellular data isn't working.${where}${vpn} Nothing on the Mac itself is broken."
+    verdict NET_NO_INTERNET "The Mac is connected to the iPhone hotspot, but nothing past the phone answers (ping, outside DNS and a direct web request all failed): the phone's cellular data isn't working.${where}${vpn}${proof}"
   else
     local who="This network's router" net; net=$(fact ssid)
     inet_is_home && who="Your home router"
-    verdict NET_NO_INTERNET "${who}${net:+ ($net)} answers, but nothing past it does (ping, outside DNS and a direct web request all failed): its internet connection — the modem or the internet provider — is down (or, with a mesh system, the node this Mac is joined to lost its link).${page}${where}${vpn} Nothing on the Mac itself is broken."
+    verdict NET_NO_INTERNET "${who}${net:+ ($net)} answers, but nothing past it does (ping, outside DNS and a direct web request all failed): its internet connection — the modem or the internet provider — is down (or, with a mesh system, the node this Mac is joined to lost its link).${page}${where}${vpn}${proof}"
   fi
   return 1
 }
@@ -641,6 +813,16 @@ inet_ev_captive() {
   bg_timeout 8 "${NF_CURL[@]}" -sS -i --max-time 5 "$INET_CAPTIVE_URL" 2>&1 | head -40 | tr -d '\r'
 }
 
+inet_ev_probe_cap() {
+  local d; d=$(inet_dir)
+  if ! nf_cap_ok "$d/probe-cap.err"; then
+    echo "(no usable capture: tcpdump wasn't listening in time. $(head -c 200 "$d/probe-cap.err" 2>/dev/null | tr '\n' ' '))"; return 0
+  fi
+  local dev; dev=$(cat "$d/probe-cap.dev" 2>/dev/null)
+  echo "# on $dev: pings out, replies in time, DNS out, DNS answers in time, TCP SYNs out = $(inet__cap_counts "$d/probe-cap" "$(inet__my_addrs "$dev")")"
+  head -80 "$d/probe-cap"
+}
+
 # ─── registration ────────────────────────────────────────────────────────────
 register_check 400 internet   inet_check_reach   "reachability past the router: ping, direct DNS, plain HTTP to a known IP"
 register_check 405 captive    inet_check_captive "captive portal (Apple's hotspot-detect page)"
@@ -660,3 +842,4 @@ register_evidence 401 inet_ev_dns     "raw DNS to 1.1.1.1 / 8.8.8.8"
 register_evidence 402 inet_ev_trace   "traceroute -n -m 10 1.1.1.1"
 register_evidence 403 inet_ev_sntp    "clock vs time.apple.com (sntp)"
 register_evidence 404 inet_ev_captive "captive-portal probe (raw response)"
+register_evidence 405 inet_ev_probe_cap "internet probes on the wire (did they leave the Mac, did answers come back?)"

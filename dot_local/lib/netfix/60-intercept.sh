@@ -1104,6 +1104,19 @@ ic_fix_cisco_dhcp_suspect() {
   return 3
 }
 
+# fix: Cisco socket filter as a suspect for incoming packets that reach the
+# Wi-Fi but never reach the program (MAC_INBOUND_DROPPED, 10 Dec 2026) or
+# probes that never leave (MAC_PROBES_NOT_SENT). Same restart as above.
+ic_fix_cisco_inbound_suspect() {
+  [[ $(fact ic_cisco_filter) == 1 ]] || grep -qE $'^ContentFilter\tCisco[^\t]*\t[^\t]*\t1' <<<"$(_ic_ne_inventory)" || return 1
+  if confirm "Cisco's socket filter sees every packet this Mac sends and receives and may be swallowing them. Restart it (needs admin / Touch ID)?" \
+     && need_sudo "restart Cisco's socket filter"; then
+    _ic_cisco_kickstart filter && return 0
+  fi
+  tell "Suspect: Cisco Secure Client's socket filter swallowing this Mac's network traffic. Test: System Settings → Network → Filters → turn off \"Cisco Secure Client - Socket Filter\", then run netfix again. If that fixes it, the filter was the cause; turn it back on afterwards."
+  return 3
+}
+
 # fix: Tailscale — stop using the exit node (confirm).
 ic_fix_tailscale_exit() {
   local cli name; cli=$(_ic_ts_cli)
@@ -1255,7 +1268,11 @@ register_fix PROXY_ADGUARD_UPSTREAM 60 ic_fix_adguard_off         "turn AdGuard 
 register_fix DHCP_REPLIES_DROPPED   18 ic_fix_adguard_restart     "restart AdGuard (its filter reconnecting preceded the lost DHCP replies)"
 # 35: before 20-dhcp's static-IP workaround (40).
 register_fix DHCP_REPLIES_DROPPED   35 ic_fix_cisco_dhcp_suspect  "Cisco socket filter: restart it or test without it (asks; admin)"
-register_fix DHCP_CLIENT_SILENT     18 ic_fix_adguard_restart     "restart AdGuard (its filter sits between the DHCP client and the network)"
+register_fix MAC_INBOUND_DROPPED    18 ic_fix_adguard_restart     "restart AdGuard (its filter sits between the network and every program)"
+register_fix MAC_INBOUND_DROPPED    35 ic_fix_cisco_inbound_suspect "Cisco socket filter: restart it or test without it (asks; admin)"
+register_fix MAC_PROBES_NOT_SENT    18 ic_fix_adguard_restart     "restart AdGuard (its filter sits between the network and every program)"
+register_fix MAC_PROBES_NOT_SENT    35 ic_fix_cisco_inbound_suspect "Cisco socket filter: restart it or test without it (asks; admin)"
+register_fix DHCP_CLIENT_SILENT     18 ic_fix_adguard_restart    "restart AdGuard (its filter sits between the DHCP client and the network)"
 register_fix DHCP_CLIENT_SILENT     35 ic_fix_cisco_dhcp_suspect  "Cisco socket filter: restart it or test without it (asks; admin)"
 # 25: after 50-dns's flush (10), before the AdGuard restart (30).
 register_fix DNS_LOCAL_PATH         25 ic_fix_upstream_diagnose   "check whether this network blocks AdGuard's encrypted DNS upstream"

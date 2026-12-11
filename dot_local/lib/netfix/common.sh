@@ -38,6 +38,7 @@
 #   ipv4 ipv4_mask ipv4_kind(dhcp|manual|linklocal|none) dhcp_state
 #   dhcp_offer_ip dhcp_offer_mask dhcp_offer_router dhcp_offer_dns dhcp_server
 #   gateway gateway_mac default_iface hotspot(0|1)
+#   inbound_dropped(1: a reply was on the wire but the program never got it)
 #   ipv6_global ipv6_default(0|1)
 #   inet_icmp(0|1) inet_raw_dns(0|1) inet_http(0|1) inet_tcp(0|1) inet_ipv6(0|1)
 #   captive(0|1) captive_url inet_loss_side(local|internet|none)
@@ -56,7 +57,10 @@
 #               DHCP_IP_CONFLICT DHCP_MANUAL_MISCONFIG DHCP_NO_ADDRESS
 #   30-route    ROUTE_NO_DEFAULT ROUTE_GATEWAY_DOWN ROUTE_VPN_HIJACK
 #               ROUTE_WRONG_SERVICE_ORDER ROUTE_MTU_BLACKHOLE ROUTE_SUBNET_MISMATCH
+#               MAC_INBOUND_DROPPED (replies reach the Wi-Fi, programs never get them)
 #   40-internet NET_CAPTIVE_PORTAL NET_NO_INTERNET NET_CLOCK_SKEW NET_PACKET_LOSS
+#               MAC_PROBES_NOT_SENT (the Mac's probes never left it)
+#               (40-internet also raises MAC_INBOUND_DROPPED)
 #   50-dns      DNS_ALL_BLOCKED DNS_LOCAL_PATH DNS_BAD_SERVERS DNS_HOSTS_OVERRIDE
 #               DNS_RESOLVER_FILE DNS_SLOW
 #   60-intercept PROXY_ADGUARD_WEDGED PROXY_ADGUARD_UPSTREAM PROXY_CISCO_VPN
@@ -156,6 +160,45 @@ bg_timeout() {
   if [[ -e $mark ]]; then rm -f "$mark"; rc=124; fi
   return "$rc"
 }
+
+# nf_cap_start OUT ERR MAXSECS TCPDUMP-ARGS… — a live `tcpdump` in the
+# background (no sudo: Mack is in access_bpf), text to OUT, stderr to ERR. A
+# watchdog stops it after MAXSECS; nf_cap_stop stops it sooner. Never
+# promiscuous (-p): only this Mac's own traffic. Waits ≤2 s for tcpdump to say
+# it is listening and returns 1 if it didn't (died, or attached too late to
+# trust): then the capture proves nothing either way. One capture at a time
+# per shell (NF_CAP_PID / NF_CAP_WD); captures never change state.
+NF_CAP_PID='' NF_CAP_WD=''
+nf_cap_start() {
+  local out=$1 err=$2 secs=$3 i; shift 3
+  rm -f "$err.ready"
+  tcpdump -p "$@" >"$out" 2>"$err" &
+  NF_CAP_PID=$!
+  local pid=$NF_CAP_PID
+  (
+    s=''
+    trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    sleep "$secs" & s=$!; wait "$s"
+    kill -TERM "$pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
+  NF_CAP_WD=$!
+  for (( i = 0; i < 20; i++ )); do
+    grep -q 'listening on' "$err" 2>/dev/null && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  grep -q 'listening on' "$err" 2>/dev/null || return 1
+  : > "$err.ready"
+}
+nf_cap_stop() {
+  [[ -n $NF_CAP_PID ]] || return 0
+  kill -TERM "$NF_CAP_PID" 2>/dev/null; wait "$NF_CAP_PID" 2>/dev/null
+  kill "$NF_CAP_WD" 2>/dev/null; wait "$NF_CAP_WD" 2>/dev/null
+  NF_CAP_PID='' NF_CAP_WD=''
+}
+# nf_cap_ok ERR — was that capture listening before nf_cap_start returned (so
+# before the probes went out)? A tcpdump that only attached later doesn't count.
+nf_cap_ok() { [[ -e $1.ready ]]; }
 
 can_change() { [[ $NETFIX_MODE != check ]]; }
 is_tty()     { [[ -t 0 && -t 1 ]]; }

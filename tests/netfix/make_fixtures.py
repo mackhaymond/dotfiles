@@ -15,6 +15,9 @@ as it decodes live traffic. UDP checksums are zeroed (= "not computed").
   conflict.pcap  Discover, Offer, Request, ACK, Decline → DHCP_IP_CONFLICT
   silent.pcap    router Offers only, no client packet   → DHCP_CLIENT_SILENT
   empty.pcap     no packets at all                      → DHCP_NONE
+  ack_ignored.pcap   ACKed, then back to Discover 5 s later → DHCP_REPLIES_DROPPED
+  late_rediscover.pcap  ACKed; a new exchange 2 min later   → DHCP_OK (the
+                 first lease was used, then lost for another reason)
 """
 import os
 import struct
@@ -126,6 +129,11 @@ def main():
                      retype(o0, "ACK", 1.05), retype(d0, "Decline", 2.0)],
         "silent": [retype(o, "Offer", 2.0 * i) for i, o in enumerate(offer[:3])],
         "empty": [],
+        "ack_ignored": [retype(d0, "Discover"), retype(o0, "Offer", 0.03), retype(d0, "Request", 1.0),
+                        retype(o0, "ACK", 1.05), retype(d0, "Discover", 6.0)],
+        "late_rediscover": [retype(d0, "Discover"), retype(o0, "Offer", 0.03), retype(d0, "Request", 1.0),
+                            retype(o0, "ACK", 1.05), retype(d0, "Discover", 121.0), retype(o0, "Offer", 121.03),
+                            retype(d0, "Request", 122.0), retype(o0, "ACK", 122.05)],
     }
     for name, rs in sets.items():
         rs.sort(key=lambda r: (r[0], r[1]))

@@ -7,7 +7,10 @@
 #   DHCP_CLIENT_SILENT    the Mac sends no Discover/Request at all
 #   DHCP_NO_OFFER         Discovers go out, nothing comes back (router/AP side)
 #   DHCP_REPLIES_DROPPED  the router's Offer/ACK reaches this Mac, the DHCP
-#                         client never acts on it (8 Dec 2026: a Mac bug)
+#                         client never acts on it (8 Dec 2026: a Mac bug);
+#                         also when the Mac binds while netfix listens but the
+#                         recorder's ring / configd show it keeps losing the
+#                         address that way (10 Dec 2026)
 #   DHCP_NAK              the router refuses the address the Mac asks for
 #   DHCP_IP_CONFLICT      another device already uses the offered address
 #   DHCP_MANUAL_MISCONFIG a manual IP/router that doesn't fit this network
@@ -244,7 +247,7 @@ dhcp__recent_log() {
 }
 
 # ─── wire: classify a DHCP exchange from a capture ───────────────────────────
-# dhcp_pcap_classify FILE [MAC] [END] [FALLBACK_MAC] [GATEWAY] — reads a
+# dhcp_pcap_classify FILE [MAC] [END] [FALLBACK_MAC] [GATEWAY] [START] — reads a
 # pcap/pcapng (live capture or saved Wireshark file) and prints key=value lines:
 #   class   DHCP_OK | DHCP_NO_OFFER | DHCP_REPLIES_DROPPED | DHCP_NAK |
 #           DHCP_IP_CONFLICT | DHCP_UNCLEAR | DHCP_NONE (no DHCP for MAC)
@@ -258,10 +261,14 @@ dhcp__recent_log() {
 # else FALLBACK_MAC (the live interface's) if it's in the file, else the
 # client that sent the most. END: when the capture stopped (epoch; default the
 # file's last packet) — an Offer left unanswered for >3 s before END was ignored.
+# An ACK followed within 60 s by a fresh Discover (or the same Request again)
+# was ignored; a Discover later than that starts a new exchange.
 # GATEWAY picks whose offer to report when several DHCP servers answer.
+# START (epoch): packets before it are ignored (the recorder's ring hands
+# back whole files, which can reach back further than the window asked for).
 # Returns 2 (and prints nothing) if tcpdump can't read FILE.
 dhcp_pcap_classify() {
-  local file=$1 mac=${2:-} cend=${3:-} fb=${4:-} gw=${5:-} out rc
+  local file=$1 mac=${2:-} cend=${3:-} fb=${4:-} gw=${5:-} cstart=${6:-} out rc
   [[ -n $mac ]] && mac=$(dhcp__norm_mac "$mac")
   [[ -n $fb ]] && fb=$(dhcp__norm_mac "$fb")
   out=$(bg_timeout 20 tcpdump -r "$file" -tt -n -e -vv 'udp port 67 or udp port 68' 2>/dev/null); rc=$?
@@ -270,7 +277,7 @@ dhcp_pcap_classify() {
     cend=$(bg_timeout 20 tcpdump -r "$file" -tt -n -q 2>/dev/null | tail -1 | awk '{print $1}')
   fi
   [[ $cend =~ ^[0-9]+(\.[0-9]+)?$ ]] || cend=''
-  awk -v want="$mac" -v fb="$fb" -v cend="$cend" -v gw="$gw" '
+  awk -v want="$mac" -v fb="$fb" -v cend="$cend" -v gw="$gw" -v cstart="$cstart" '
     function norm(m,   a, n, i, o) {
       m = tolower(m); n = split(m, a, ":"); if (n != 6) return m
       o = ""; for (i = 1; i <= 6; i++) { if (length(a[i]) == 1) a[i] = "0" a[i]; o = o (i > 1 ? ":" : "") a[i] }
@@ -278,7 +285,7 @@ dhcp_pcap_classify() {
     }
     function ismac(s) { return s ~ /^[0-9a-fA-F][0-9a-fA-F]?(:[0-9a-fA-F][0-9a-fA-F]?)+$/ }
     function flush() {
-      if (!have || op == "") { have = 0; return }
+      if (!have || op == "" || (cstart != "" && t < cstart + 0)) { have = 0; return }   # START: ignore older packets
       N++; T[N] = t; L2S[N] = l2s; L2D[N] = l2d; OP[N] = op; X[N] = xid; CH[N] = ch; MT[N] = mt
       YI[N] = yi; SID[N] = sid; MK[N] = mk; RT[N] = rt; DN[N] = dn; SIP[N] = sip
       have = 0
@@ -326,7 +333,12 @@ dhcp_pcap_classify() {
           cl++
           if (MT[i] == "Discover") {
             disc++
-            if (pend == "ack") { iga++; res = "ignored"; pend = "" }        # any Discover after an ACK: it was ignored
+            if (pend == "ack") {
+              # Back to Discover within 60 s of an ACK: the ACK was ignored.
+              # Later, the lease was in use and lost for some other reason.
+              if (T[i] - pt < 60) { iga++; res = "ignored" } else { acc++; res = "ok" }
+              pend = ""
+            }
             else if (pend == "offer" && T[i] - po > 0.5) { igo++; res = "ignored"; pend = "" }
             # (a Discover within 0.5 s of the Offer crossed it in flight: keep waiting)
           } else if (MT[i] == "Request") {
@@ -512,6 +524,7 @@ dhcp__listen() {
   done
   dhcp__cap_stop
   DHCP_LISTEN_END=$(date +%s)
+  printf '%s' "$DHCP_LISTEN_END" > "$f.end"
   [[ -f $f ]]
 }
 
@@ -527,10 +540,12 @@ dhcp__wire() {
     age=$(( $(date +%s) - $(stat -f %m "$f" 2>/dev/null || echo 0) ))
     if (( age < 120 )); then
       note "using the DHCP traffic captured during the last fix"
-      b=$(stat -f %B "$f" 2>/dev/null); e=$(cat "$RUN_DIR/dhcp-fix.end" 2>/dev/null)
+      b=$(stat -f %B "$f" 2>/dev/null); e=$(cat "$f.end" 2>/dev/null)
       DHCP_WIRE_SINCE=$(date -r "${b:-$(date +%s)}" '+%Y-%m-%d %H:%M:%S')
       dhcp__pc_load "$f" "$mac" "$e" "" "$gw"; rc=$?
       mv -f "$f" "$RUN_DIR/dhcp-used.pcap"
+      # Its stop time travels with it, so the report judges it the same way.
+      if [[ -n $e ]]; then mv -f "$f.end" "$RUN_DIR/dhcp-used.pcap.end"; else rm -f "$RUN_DIR/dhcp-used.pcap.end"; fi
       return "$rc"
     fi
   fi
@@ -670,6 +685,78 @@ dhcp__renew_wire() {
   esac
 }
 
+# dhcp__history IF MAC SERVER — is this Mac's address coming and going? Fills
+# DHCP_HX from (a) the background recorder's ring, last 30 min (never before
+# this boot), only this
+# MAC's frames and SERVER's (Wi-Fi uses a private MAC per network, so an
+# earlier network's DHCP drops out), classified like a live capture; and (b)
+# configd's 'server not responding' / 'timed out' count, last 15 min.
+#   ring(0|1: the ring had DHCP for this MAC) replies ignored_ack ignored_offer
+#   offer_ip offer_mask offer_router offer_dns server server_mac  fails
+declare -gA DHCP_HX=()
+dhcp__history() {
+  local ifc=$1 mac=$2 srv=${3-} now f k v out filt from boot
+  DHCP_HX=([ring]=0 [replies]=0 [ignored_ack]=0 [ignored_offer]=0 [fails]=0)
+  DHCP_HX[fails]=$(log_since 900 "$(dhcp__log_pred "$ifc")" | awk '
+    /status = .server not responding./ { n++ } / timed out$/ { t++ }
+    END { print (n > t ? n : t) + 0 }')
+  [[ -n $mac ]] && declare -F watch_pcap_window >/dev/null || return 0
+  now=$(date +%s); f="$RUN_DIR/dhcp-ring.pcap"
+  # Not before this boot: answers ignored before the reboot that cured it
+  # say nothing about now.
+  from=$(( now - 1800 ))
+  boot=$(bg_timeout 3 sysctl -n kern.boottime 2>/dev/null | awk -F'[ ,]+' '{ for (i = 1; i < NF; i++) if ($i == "sec") { print $(i + 2); exit } }')
+  [[ $boot =~ ^[0-9]+$ ]] && (( boot > from )) && from=$boot
+  (( from < now )) || return 0
+  bg_timeout 20 watch_pcap_window "$from" "$now" "$f" 2>/dev/null || return 0
+  filt="(udp port 67 or udp port 68) and (ether src $mac${srv:+ or src host $srv})"
+  bg_timeout 10 tcpdump -r "$f" -w "$f.mine" "$filt" >/dev/null 2>&1 || return 0
+  out=$(dhcp_pcap_classify "$f.mine" "$mac" "$now" "" "$srv" "$from") || return 0
+  printf '%s\n' "$out" > "$RUN_DIR/dhcp-ring.txt"
+  while IFS='=' read -r k v; do
+    case $k in
+      class|replies|ignored_ack|ignored_offer|offer_ip|offer_mask|offer_router|offer_dns|server|server_mac) DHCP_HX[$k]=$v ;;
+    esac
+  done <<<"$out"
+  [[ ${DHCP_HX[class]-} == DHCP_NONE || -z ${DHCP_HX[class]-} ]] || DHCP_HX[ring]=1
+  rm -f "$f" "$f.mine"
+  return 0
+}
+
+# dhcp__flapping IF MAC — the Mac is bound right now: is that a real recovery,
+# or one of the brief binds of an address that keeps getting lost (10 Dec
+# 2026)? Returns 0 (and sets DHCP_FLAP_WHY) if it keeps getting lost.
+DHCP_FLAP_WHY=''
+dhcp__flapping() {
+  local ifc=$1 mac=$2 srv ign ev=()
+  srv=${DHCP_PC[server]:-${DHCP_S[server]:-$(fact dhcp_server)}}
+  dhcp__history "$ifc" "$mac" "$srv"
+  ign=$(( ${DHCP_HX[ignored_ack]:-0} + ${DHCP_HX[ignored_offer]:-0} ))
+  DHCP_FLAP_WHY=''
+  # Only packets showing answers TO THIS MAC being ignored count: the ring
+  # (which covers the configd failures too), or the live listen catching one.
+  # configd timing out while the router answers now is just as much a router
+  # that rebooted or dropped out for a while: worth a warning, not a verdict.
+  if (( ${DHCP_HX[ring]:-0} && ign > 0 )); then
+    ev+=("in the last 30 minutes netfix's background recorder saw ${DHCP_HX[server]:-the router} answer this Mac ${DHCP_HX[replies]} time(s), and this Mac ignored ${DHCP_HX[ignored_ack]} of its ACKs and ${DHCP_HX[ignored_offer]} of its offers")
+  elif [[ ${DHCP_PC[class]-} == DHCP_REPLIES_DROPPED ]]; then
+    ev+=("while netfix listened, ${DHCP_PC[server]:-the router} answered this Mac and the Mac ignored ${DHCP_PC[ignored]:-it} of those answers")
+  else
+    if (( ! ${DHCP_HX[ring]:-0} && ${DHCP_HX[fails]:-0} >= 2 )); then
+      warn "macOS's DHCP client gave up with 'server not responding' ${DHCP_HX[fails]} times in the last 15 minutes, though the router answers now: if the address keeps dropping, run netfix again while it's gone (no packet recording covers that time; 'netfix --watch on' records it)"
+    fi
+    return 1
+  fi
+  (( ${DHCP_HX[fails]:-0} > 0 )) && ev+=("macOS's DHCP client gave up on it with 'server not responding' ${DHCP_HX[fails]} time(s) in the last 15 minutes")
+  local x; for x in "${ev[@]}"; do DHCP_FLAP_WHY+="${DHCP_FLAP_WHY:+; }$x"; done
+  # The ring's offer is the one to copy for the static-IP stopgap.
+  for x in offer_ip offer_mask offer_router offer_dns; do
+    [[ -z $(fact "dhcp_$x") && -n ${DHCP_HX[$x]-} ]] && fact_set "dhcp_$x" "${DHCP_HX[$x]}"
+  done
+  [[ -z $(fact dhcp_server_mac) && -n ${DHCP_HX[server_mac]-} ]] && fact_set dhcp_server_mac "${DHCP_HX[server_mac]}"
+  return 0
+}
+
 dhcp__check_noaddr() {
   local ifc=$1 addr=$2 mac=$3 code='' c now
   if [[ -z $addr ]]; then
@@ -684,6 +771,13 @@ dhcp__check_noaddr() {
     now=$(dhcp__ifaddr "$ifc"); now=${now%% *}
     ok "the Mac got $now while netfix was listening"
     fact_set ipv4 "$now"; fact_set ipv4_kind dhcp; fact_set dhcp_state BOUND
+    # …but a bind during the listen is not a fix when the recent history
+    # shows the address being lost again and again (10 Dec 2026).
+    if dhcp__flapping "$ifc" "$mac"; then
+      warn "this address keeps getting lost: $DHCP_FLAP_WHY"
+      verdict DHCP_REPLIES_DROPPED "This Mac has $now right now, but it keeps losing it: $DHCP_FLAP_WHY. The router IS answering, and its answers reach this Mac's network card, but the Mac's DHCP client keeps ignoring them, so the address comes and goes. This is a fault inside this Mac, NOT the router or the internet provider — other devices working proves nothing here. Suspects: AdGuard's or Cisco Secure Client's network filter, or a macOS bug after sleep."
+      return 1
+    fi
     return 0
   fi
   case $c in
@@ -804,7 +898,7 @@ dhcp__check_static() {
 dhcp__renew() {   # IF RELEASE(0|1)
   local ifc=$1 rel=$2 got
   need_sudo "renew the DHCP lease" || return 1
-  if (( ! NETFIX_DRYRUN )); then rm -f "$RUN_DIR/dhcp-fix.pcap"; dhcp__cap_start "$ifc" "$RUN_DIR/dhcp-fix.pcap"; fi
+  if (( ! NETFIX_DRYRUN )); then rm -f "$RUN_DIR/dhcp-fix.pcap"{,.end}; dhcp__cap_start "$ifc" "$RUN_DIR/dhcp-fix.pcap"; fi
   if (( rel )); then
     if ! change "drop $ifc's current address" sudo ipconfig set "$ifc" NONE; then dhcp__cap_stop; return 1; fi
     (( NETFIX_DRYRUN )) || sleep 2
@@ -817,10 +911,10 @@ dhcp__renew() {   # IF RELEASE(0|1)
   (( NETFIX_DRYRUN )) && return 0
   if wait_until 20 dhcp__bound "$ifc"; then
     got=$(dhcp__ifaddr "$ifc"); ok "got an address: ${got%% *}"
-    dhcp__cap_stop; rm -f "$RUN_DIR/dhcp-fix.pcap"
+    dhcp__cap_stop; rm -f "$RUN_DIR/dhcp-fix.pcap"{,.end}
   else
     sleep 1; dhcp__cap_stop
-    date +%s > "$RUN_DIR/dhcp-fix.end"
+    date +%s > "$RUN_DIR/dhcp-fix.pcap.end"
     warn "still no address after 20 s"
   fi
   return 0
@@ -910,7 +1004,12 @@ dhcp_fix_static_from_offer() {
 }
 
 dhcp_fix_tell_reboot() {
-  tell "This Mac's DHCP client is stuck (it's not the router). Save your work and reboot the Mac; then run 'netfix --postmortem' so the cause gets recorded."
+  case ${VERDICT-} in
+    DHCP_REPLIES_DROPPED|MAC_INBOUND_DROPPED|MAC_PROBES_NOT_SENT)
+      tell "This Mac is losing the network's answers inside itself (the router and the internet provider are fine). This exact failure has needed a reboot every time so far (8 Dec and 10 Dec 2026), so if the steps above didn't fix it, save your work and reboot the Mac — don't power-cycle the router or modem, it won't help. After the reboot run 'netfix --postmortem' so the cause gets recorded." ;;
+    *)
+      tell "This Mac's DHCP client is stuck (it's not the router). Save your work and reboot the Mac; then run 'netfix --postmortem' so the cause gets recorded." ;;
+  esac
   return 3
 }
 
@@ -1084,8 +1183,14 @@ dhcp_evidence() {
     [[ -s $p ]] || continue
     echo; echo "### DHCP capture $(basename "$p")"
     bg_timeout 10 tcpdump -r "$p" -n -e 'udp port 67 or udp port 68' 2>&1 | head -60
-    dhcp_pcap_classify "$p" "$(dhcp__mac "$ifc")"
+    # Judge the exchange up to when the capture stopped, not its last packet
+    # (an Offer left unanswered until the end was ignored, not "unclear").
+    dhcp_pcap_classify "$p" "$(dhcp__mac "$ifc")" "$(cat "$p.end" 2>/dev/null)"
   done
+  if [[ -s $RUN_DIR/dhcp-ring.txt ]]; then
+    echo; echo "### DHCP in the recorder's ring, last 30 min (this Mac's MAC and its DHCP server only)"
+    cat "$RUN_DIR/dhcp-ring.txt"
+  fi
   echo; echo "### configd DHCP log, last 30 min"
   log_since 1800 "$(dhcp__log_pred "$ifc")" | tail -300
 }
@@ -1099,7 +1204,12 @@ register_fix DHCP_REPLIES_DROPPED 20 dhcp_fix_toggle_wifi    "turn Wi-Fi off and
 register_fix DHCP_REPLIES_DROPPED 40 dhcp_fix_static_from_offer "temporary static IP copied from the router's offer (asks first)"
 register_fix DHCP_REPLIES_DROPPED 90 dhcp_fix_tell_reboot    "tell you to reboot the Mac"
 
-register_fix DHCP_CLIENT_SILENT 10 dhcp_fix_renew            "renew the DHCP lease (watching the exchange)"
+# Incoming packets lost inside the Mac (30-route / 40-internet): the same
+# Mac-side family as DHCP_REPLIES_DROPPED; 60-intercept adds AdGuard + Cisco.
+register_fix MAC_INBOUND_DROPPED 90 dhcp_fix_tell_reboot     "tell you to reboot the Mac"
+register_fix MAC_PROBES_NOT_SENT 90 dhcp_fix_tell_reboot     "tell you to reboot the Mac"
+
+register_fix DHCP_CLIENT_SILENT 10 dhcp_fix_renew           "renew the DHCP lease (watching the exchange)"
 register_fix DHCP_CLIENT_SILENT 15 dhcp_fix_release_renew    "release and renew the DHCP lease"
 register_fix DHCP_CLIENT_SILENT 20 dhcp_fix_toggle_wifi      "turn Wi-Fi off and on"
 register_fix DHCP_CLIENT_SILENT 90 dhcp_fix_tell_reboot      "tell you to reboot the Mac"

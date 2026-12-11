@@ -155,7 +155,8 @@ class Incident3(unittest.TestCase):
 
     def test_pcap_command_synthetic(self):
         for name, code in [("ok", "DHCP_OK"), ("no_offer", "DHCP_NO_OFFER"), ("nak", "DHCP_NAK"),
-                           ("conflict", "DHCP_IP_CONFLICT")]:
+                           ("conflict", "DHCP_IP_CONFLICT"), ("ack_ignored", "DHCP_REPLIES_DROPPED"),
+                           ("late_rediscover", "DHCP_OK")]:
             with self.subTest(pcap=name):
                 r = nft.run(S.HEALTHY, "--pcap", os.path.join(nft.FIXTURES, "dhcp", name + ".pcap"), dryrun=False)
                 self.assertIn(code, r.out + r.err, r.describe())
@@ -273,6 +274,28 @@ for _f in S.FAULTS:
         continue
     for _n, _t in _make_fault_tests(_f).items():
         setattr(Faults, _n, _t)
+
+
+class NotBlamed(unittest.TestCase):
+    """Evidence that looks Mac-side but proves nothing must not blame the Mac."""
+
+
+def _make_not_blamed_test(n):
+    def t(self):
+        r = run(n["scen"], "check")
+        self.assertNotIn(r.first_verdict(), n["not_codes"], r.describe())
+        if n.get("healthy"):
+            self.assertEqual(r.rc, 0, r.describe())
+            self.assertEqual(r.first_verdict(), "", r.describe())
+        for w in n.get("want", ()):
+            self.assertRegex(r.out, w, r.describe())
+    return t
+
+
+for _n in S.NOT_BLAMED:
+    if ONLY and _n["id"] not in ONLY:
+        continue
+    setattr(NotBlamed, "test_" + _n["id"].replace("-", "_"), _make_not_blamed_test(_n))
 
 
 class Coverage(unittest.TestCase):

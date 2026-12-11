@@ -166,6 +166,8 @@ def run(scenario, *args, assume=None, dryrun=True, timeout=180, extra_env=None, 
     os.makedirs(home)
     os.makedirs(tdir)
     for rel, content in scenario.files.items():
+        if callable(content):   # made at run time (e.g. a capture timed "now")
+            content = content()
         p = os.path.join(home, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         mode = "wb" if isinstance(content, bytes) else "w"
