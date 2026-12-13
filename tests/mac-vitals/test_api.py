@@ -55,12 +55,12 @@ RATES = ["cpu_busy_cores", "cpu_busy_pct", "p_busy_cores", "e_busy_cores", "powe
 TOTALS = ["swapout_bytes", "swapin_bytes", "io_read_bytes", "io_written_bytes", "net_in_bytes", "net_out_bytes",
           "energy_wh", "awake_s", "present_s"]
 ALL_METRICS = GAUGES + DERIVED_GAUGES + RATES + TOTALS
-RESOURCES = ["schema", "status", "latest", "metrics", "series", "summary", "procs", "apps", "events", "samples",
-             "daily", "smart", "notes", "sql", "export"]
+RESOURCES = ["schema", "status", "latest", "metrics", "series", "summary", "procs", "apps", "writers", "events",
+             "samples", "daily", "smart", "notes", "sql", "export"]
 DIST_KEYS = {"avg", "p50", "p90", "p95", "p99", "max"}
 # one valid invocation of every JSON resource
 EVERY = [["schema"], ["status"], ["latest"], ["metrics"], ["series", "--metrics", "mem_used,cpu_busy_cores"],
-         ["summary"], ["procs", "--by", "mem"], ["procs", "--by", "cpu"], ["apps"], ["events"], ["samples"],
+         ["summary"], ["procs", "--by", "mem"], ["procs", "--by", "cpu"], ["apps"], ["writers"], ["events"], ["samples"],
          ["daily"], ["smart"], ["notes"], ["sql", "SELECT count(*) AS c FROM sample"]]
 
 TMP = None      # module temp dir
@@ -75,6 +75,8 @@ def setUpModule():
     TMP = tempfile.mkdtemp(prefix="mac-vitals-test-")
     FAKE_HOME = os.path.join(TMP, "home")
     os.mkdir(FAKE_HOME)
+    # `sample` takes in macOS's "disk writes" reports: keep every run here off the real folder (test_writers.py covers it)
+    os.environ["MAC_VITALS_DIAG_DIR"] = os.path.join(TMP, "no-diag-reports")
     FIX = os.path.join(TMP, "fixture.db")
     FRESH = os.path.join(TMP, "fresh.db")
     gen = os.path.join(HERE, "make_fixture.py")

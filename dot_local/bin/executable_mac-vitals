@@ -16,8 +16,8 @@ Range options (report and every ranged api resource): --since T, --until T,
 (2026-12-01, 2026-12-01T14:30), or an age: 30m, 24h, 7d, 4w. Default: all
 time. since is inclusive, until exclusive.
 
-API resources: schema status latest metrics series summary procs apps events
-samples daily smart notes sql export. Start with `mac-vitals api schema
+API resources: schema status latest metrics series summary procs apps writers
+events samples daily smart notes sql export. Start with `mac-vitals api schema
 --pretty`: it documents every column, metric, resource and option. Output is
 one JSON document on stdout (--pretty indents); a failure is
 {"api_version":1,"error":{"code","message"}} with exit 1 (bad usage: 2).
@@ -37,7 +37,8 @@ Cumulative kernel counters (CPU ticks, swapouts, disk/network bytes, battery
 power accumulators) are stored raw; reads take deltas between consecutive
 samples of the same boot, so each row costs one short process and nothing
 stays resident. Once a day it also snapshots the SSD's SMART log (lifetime
-since purchase), sleep/wake counts and new crash/panic/jetsam reports.
+since purchase), sleep/wake counts and new crash/panic/jetsam reports, and
+takes in macOS's own daily "disk writes" report (bytes written per process).
 
 Nothing here reads TCC-protected folders (Desktop, Documents, Messages,
 Photos...): a background python3 touching them would pop privacy prompts.
@@ -65,6 +66,14 @@ INTERVAL = 300
 GB = 1024 ** 3
 PRESENT_IDLE_S = 300  # no keyboard/mouse input for 5 min = you're away
 DIAG_DIRS = ["/Library/Logs/DiagnosticReports", os.path.expanduser("~/Library/Logs/DiagnosticReports")]
+# macOS writes one "disk writes_<date>_<host>.diag" a day there (MAC_VITALS_DIAG_DIR: another folder, for tests)
+WRITES_DIR = os.environ.get("MAC_VITALS_DIAG_DIR") or DIAG_DIRS[0]
+WRITES_SETTLE_S = 120  # leave a report alone until it is this old: it may still be being written
+STEP_UNITS = {"KB": 1e3, "MB": 1e6, "GB": 1e9}
+CMD_TIMEOUT = 8     # one collector command; each normally answers in milliseconds
+PS_TIMEOUT = 10     # ps reads every process and is the one that stalls on an overloaded machine
+SAMPLE_BUDGET = 30  # every command of one sample together: a hung machine costs this, not 30 s per collector
+PS_RETRY_MIN = 3    # a timed-out ps is tried once more at the end if this much of the budget is left
 
 # (column, type). New columns are appended; ensure_schema() ALTERs old DBs.
 SAMPLE_COLS = [
@@ -123,6 +132,19 @@ CREATE TABLE IF NOT EXISTS daily (
   new_reports TEXT                                           -- JSON list of their names
 );
 CREATE TABLE IF NOT EXISTS note (ts INTEGER, text TEXT, source TEXT);  -- annotations (mac-vitals note add)
+-- macOS's daily "disk writes" reports: one write_windows row per report, one disk_writers row per process in it
+CREATE TABLE IF NOT EXISTS write_windows (
+  ts INTEGER, start_ts INTEGER,                              -- the window's end and start
+  file TEXT PRIMARY KEY,                                     -- report file name: what makes ingesting idempotent
+  steps INTEGER, lost_steps INTEGER, step_bytes INTEGER,
+  bytes INTEGER,                                             -- steps x step_bytes
+  error TEXT                                                 -- why an unreadable report was skipped (rest NULL)
+);
+CREATE TABLE IF NOT EXISTS disk_writers (
+  ts INTEGER, file TEXT, name TEXT, steps INTEGER, bytes INTEGER,
+  PRIMARY KEY (file, name)
+);
+CREATE INDEX IF NOT EXISTS disk_writers_ts ON disk_writers (ts);
 """
 
 
@@ -134,7 +156,24 @@ def ensure_schema(db):
             db.execute("ALTER TABLE sample ADD COLUMN %s %s" % (name, typ.replace(" PRIMARY KEY", "")))
 
 
-def run(*cmd, timeout=30):
+_deadline = None  # time.monotonic() at which the running sample's budget ends; None outside collect_sample
+
+
+class BudgetSpent(Exception):
+    pass
+
+
+def budget_left():
+    return float("inf") if _deadline is None else _deadline - time.monotonic()
+
+
+def run(*cmd, timeout=CMD_TIMEOUT):
+    """Output of a command. Inside collect_sample the timeout is also capped by what is left of
+    SAMPLE_BUDGET, and with nothing left the command is not started at all."""
+    left = budget_left()
+    if left <= 0:
+        raise BudgetSpent("not run: the sample's %d s budget is spent" % SAMPLE_BUDGET)
+    timeout = min(timeout, max(round(left, 1), 0.1))
     return subprocess.run(cmd, capture_output=True, check=True, timeout=timeout).stdout
 
 
@@ -354,7 +393,7 @@ def procs(boot_ts, now):
     """RSS by process name, plus CPU seconds per name since the previous sample."""
     mem, cur = {}, {}
     claude = 0
-    for line in run("/bin/ps", "-axo", "pid=,time=,rss=,comm=").decode().splitlines():
+    for line in run("/bin/ps", "-axo", "pid=,time=,rss=,comm=", timeout=PS_TIMEOUT).decode().splitlines():
         f = line.split(None, 3)
         if len(f) < 4:
             continue
@@ -408,6 +447,18 @@ def stable_boot_ts(b):
 
 
 def collect_sample():
+    """One row of readings. The commands it runs share SAMPLE_BUDGET seconds (see run()), so on a
+    machine too loaded to answer the sample is late by that much at worst, with NULLs for what it
+    could not read, instead of by one long timeout per collector."""
+    global _deadline
+    _deadline = time.monotonic() + SAMPLE_BUDGET
+    try:
+        return _collect_sample()
+    finally:
+        _deadline = None  # the once-a-day extras that follow have their own timeouts
+
+
+def _collect_sample():
     row, errors = {"ts": int(time.time())}, []
 
     def grab(label, fn):
@@ -417,6 +468,7 @@ def collect_sample():
                 row.update(r)
         except Exception as e:  # one bad collector must not drop the row
             errors.append("%s: %s" % (label, e))
+            return e
 
     def basics():
         row["boot_ts"] = stable_boot_ts(sysctl_time("kern.boottime"))
@@ -453,11 +505,17 @@ def collect_sample():
     grab("io", io)
     grab("net", net)
     grab("battery", battery)
-    grab("ps", lambda: procs(row.get("boot_ts"), row["ts"]))
+    ps = lambda: procs(row.get("boot_ts"), row["ts"])
+    ps_err = grab("ps", ps)
     grab("idle", lambda: {"user_idle_s": user_idle()})
     grab("front", lambda: {"front_app": front_app()})
     grab("lid", lambda: {"lid_closed": lid_closed()})
     grab("thermal", lambda: {"thermal": thermal()})
+    # ps timed out (seen 2026-12-13 at load 93): one more try, last, so it can only spend what the
+    # other collectors left of the budget. If that fails too, its error is the one recorded.
+    if isinstance(ps_err, subprocess.TimeoutExpired) and budget_left() >= PS_RETRY_MIN:
+        errors[:] = [e for e in errors if not e.startswith("ps: ")]
+        grab("ps", ps)
     row["errors"] = "; ".join(errors) or None
     if errors:
         print(time.strftime("%F %T"), "partial sample:", row["errors"], file=sys.stderr)
@@ -514,6 +572,68 @@ def take_daily(db, ts, boot_ts, last):
         ts, boot_ts, stats.get("Sleep Count"), stats.get("Dark Wake Count"), stats.get("User Wake Count"),
         kinds.count("panic"), kinds.count("jetsam"), kinds.count("crash"),
         kinds.count("diag"), kinds.count("stall"), json.dumps(sorted(names))))
+
+
+def parse_disk_writes(path):
+    """One "disk writes_*.diag" report as {start_ts, ts (the window's end), steps, lost_steps,
+    step_bytes, procs: {process name: steps}}. macOS samples a process each time it has written
+    another step (10.49 MB) to disk, so steps x step_bytes = bytes written. Read a line at a time:
+    the file is 60k+ lines, nearly all stack frames. A name is kept as printed ("zen (Zen)",
+    "2.1.345"); blocks that share a name (two `node`) are summed."""
+    import datetime
+    import re
+    head, procs, name = {}, {}, None
+    with open(path, "rb") as fh:
+        for line in fh:
+            if line.startswith(b"Powerstats for:"):
+                name = line[15:].decode("utf-8", "replace").strip() or "?"
+            elif name is not None:
+                if line.startswith(b"Num samples:"):
+                    procs[name] = procs.get(name, 0) + int(line[12:].split()[0])
+                    name = None
+            elif not procs:  # still in the header
+                k, _, v = line.partition(b":")
+                if k in (b"Date/Time", b"End time", b"Steps"):
+                    head.setdefault(k, v.decode("utf-8", "replace").strip())
+    when = lambda k: int(datetime.datetime.strptime(head[k], "%Y-%m-%d %H:%M:%S.%f %z").timestamp())
+    m = re.match(r"(\d+)\s*\((?:(\d+) samples? lost,\s*)?([\d.]+) ([KMG]B)/step\)", head[b"Steps"])
+    if not m:
+        raise ValueError("cannot read its Steps line %r" % head[b"Steps"])
+    return {"start_ts": when(b"Date/Time"), "ts": when(b"End time"), "steps": int(m.group(1)),
+            "lost_steps": int(m.group(2) or 0), "step_bytes": int(round(float(m.group(3)) * STEP_UNITS[m.group(4)])),
+            "procs": procs}
+
+
+def take_writers(db):
+    """Take in every daily "disk writes" report not yet in write_windows; the first run backfills
+    whatever macOS still keeps (it prunes old ones). One transaction per report. A report that
+    cannot be read is recorded with its error and not tried again, so it is logged once."""
+    seen = {r[0] for r in db.execute("SELECT file FROM write_windows")}
+    todo, now = [], time.time()
+    try:
+        for e in os.scandir(WRITES_DIR):
+            if e.name.startswith("disk writes_") and e.name.endswith(".diag") and e.name not in seen and e.is_file():
+                mtime = e.stat().st_mtime
+                if now - mtime >= WRITES_SETTLE_S:
+                    todo.append((e.name, e.path, int(mtime)))
+    except OSError:
+        return  # no such folder
+    for name, path, mtime in sorted(todo):
+        try:
+            w = parse_disk_writes(path)
+        except (OSError, ValueError, KeyError, IndexError, OverflowError) as e:
+            err = "%s: %s" % (type(e).__name__, e)
+            print(time.strftime("%F %T"), "disk writes report %s skipped: %s" % (name, err), file=sys.stderr)
+            with db:
+                db.execute("INSERT OR IGNORE INTO write_windows (ts, file, error) VALUES (?,?,?)", (mtime, name, err))
+            continue
+        size = w["step_bytes"]
+        with db:
+            db.execute("INSERT OR IGNORE INTO write_windows (ts, start_ts, file, steps, lost_steps, step_bytes, bytes)"
+                       " VALUES (?,?,?,?,?,?,?)",
+                       (w["ts"], w["start_ts"], name, w["steps"], w["lost_steps"], size, w["steps"] * size))
+            db.executemany("INSERT OR IGNORE INTO disk_writers (ts, file, name, steps, bytes) VALUES (?,?,?,?,?)",
+                           [(w["ts"], name, k, n, n * size) for k, n in w["procs"].items()])
 
 
 # ---------------------------------------------------------------- schema docs
@@ -616,9 +736,27 @@ NOTE_COLS = [
     ("text", "TEXT", "text", "text", "The annotation."),
     ("source", "TEXT", "text", "text", "Who wrote it (default 'cli')."),
 ]
+WINDOW_COLS = [
+    ("ts", "INTEGER", "unix", "time", "End of the window the report covers (its 'End time'). Windows are about 24 h and start when the previous one ended, at whatever time of day macOS wrote the report."),
+    ("start_ts", "INTEGER", "unix", "time", "Start of the window (the report's 'Date/Time')."),
+    ("file", "TEXT", "text", "text", "Name of the report in /Library/Logs/DiagnosticReports ('disk writes_<date>_<host>.diag'); primary key, each report is taken in once."),
+    ("steps", "INTEGER", "count", "delta", "Samples macOS took in the window: one each time a process had written another step_bytes."),
+    ("lost_steps", "INTEGER", "count", "delta", "Samples the report says were lost; counted in no process."),
+    ("step_bytes", "INTEGER", "bytes", "info", "Bytes written per step (the report prints '10.49 MB/step')."),
+    ("bytes", "INTEGER", "bytes", "delta", "steps x step_bytes: what all processes wrote in the window, as macOS attributes it. Covers asleep time too and is not the same count as io_written (block-device traffic while awake), though of the same order."),
+    ("error", "TEXT", "text", "text", "NULL for a report that was read. Otherwise why it was skipped: then ts is the file's modification time and every other column is NULL."),
+]
+WRITER_COLS = [
+    ("ts", "INTEGER", "unix", "time", "End of the window (write_windows.ts)."),
+    ("file", "TEXT", "text", "text", "The report (write_windows.file)."),
+    ("name", "TEXT", "text", "text", "Process name as the report prints it: 'zen (Zen)', 'node', or a bare version such as '2.1.345' (a binary named by its version, as claude's are). All processes of that name in the window are summed."),
+    ("steps", "INTEGER", "count", "delta", "Samples attributed to the name in the window."),
+    ("bytes", "INTEGER", "bytes", "delta", "steps x step_bytes: bytes the name wrote to disk in the window, to the nearest step (about 10 MB). A process that wrote less than one step may be missing."),
+]
 SAMPLE_NAMES = [c for c, _ in SAMPLE_COLS]
 TABLE_NAMES = {"sample": SAMPLE_NAMES, "smart": [c[0] for c in SMART_COLS],
-               "daily": [c[0] for c in DAILY_COLS], "note": [c[0] for c in NOTE_COLS]}
+               "daily": [c[0] for c in DAILY_COLS], "note": [c[0] for c in NOTE_COLS],
+               "write_windows": [c[0] for c in WINDOW_COLS], "disk_writers": [c[0] for c in WRITER_COLS]}
 JSON_COLS = {"top_procs", "core_ticks", "top_cpu", "new_reports"}
 PAGE = 16384
 TICK_COLS = ("cpu_user", "cpu_sys", "cpu_idle", "cpu_nice")
@@ -1322,6 +1460,34 @@ def cpu_list(t, top):
     return sorted(t.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
 
 
+def writer_windows(db, rng):
+    """The disk-writes windows that END in the range, ascending: [{ts, start_ts, file, bytes,
+    lost_bytes}]. A window is never cut to the range. Empty on a DB from before the tables."""
+    if "ts" not in table_cols(db, "write_windows") or "ts" not in table_cols(db, "disk_writers"):
+        return []
+    w, params = where(rng)
+    sql = ("SELECT ts, start_ts, file, bytes, lost_steps * step_bytes FROM write_windows%s error IS NULL "
+           "ORDER BY ts, file" % (w + " AND" if w else " WHERE"))
+    return [dict(zip(("ts", "start_ts", "file", "bytes", "lost_bytes"), r)) for r in db.execute(sql, params).fetchall()]
+
+
+def writers_total(db, rng, top):
+    """Per-process bytes over those windows: {windows, start_ts, end_ts, covered_s, bytes,
+    processes: [{name, bytes, share_pct, windows}]}, or None when no window ends in the range."""
+    wins = writer_windows(db, rng)
+    if not wins:
+        return None
+    w, params = where(rng)
+    all_b = sum(x["bytes"] or 0 for x in wins)
+    rows = db.execute("SELECT name, sum(bytes), count(*) FROM disk_writers%s GROUP BY name ORDER BY 2 DESC, name "
+                      "LIMIT %d" % (w, top), params).fetchall()
+    known = [x for x in wins if x["start_ts"] is not None]
+    return {"windows": len(wins), "start_ts": min(x["start_ts"] for x in known) if known else None,
+            "end_ts": wins[-1]["ts"], "covered_s": sum(x["ts"] - x["start_ts"] for x in known), "bytes": all_b,
+            "processes": [{"name": n, "bytes": b, "share_pct": 100.0 * b / all_b if all_b else None, "windows": c}
+                          for n, b, c in rows]}
+
+
 # ---------------------------------------------------------------- summary
 
 SUMMARY_METRICS = ["awake_s", "cpu_busy_cores", "p_busy_cores", "e_busy_cores", "power_w", "energy_wh", "swapout_bytes",
@@ -1432,7 +1598,7 @@ def build_summary(rng):
 
     storage = {"disk_total": None, "disk_used": None, "disk_free": None, "growth_bytes_per_month": None,
                "months_until_full": None, "written_bytes": sums["io_written_bytes"],
-               "read_bytes": sums["io_read_bytes"], "ssd": None}
+               "read_bytes": sums["io_read_bytes"], "ssd": None, "writers": writers_total(db, rng, TOP)}
     if d1:
         storage.update(disk_total=d1["disk_total"], disk_used=d1["disk_used"], disk_free=_disk_free(d1))
         dspan = (d1["ts"] - d0["ts"]) / 86400.0
@@ -1649,6 +1815,15 @@ def render_report(s, label):
         cl = pc["claude_procs"]
         if cl["avg"] is not None:
             p("  claude sessions  avg %.1f · max %d" % (cl["avg"], cl["max"]))
+
+    wr = st.get("writers")
+    if wr and wr["processes"]:
+        # macOS's own daily reports: whole ~24 h windows, so say which, they do not line up with the range
+        p("\nBiggest disk writers (%s in macOS's %d daily report%s ending in this period: %s → %s)" % (
+            dsize(wr["bytes"]), wr["windows"], "" if wr["windows"] == 1 else "s",
+            fmt_ts(wr["start_ts"]) if wr["start_ts"] is not None else "?", fmt_ts(wr["end_ts"])))
+        for e in wr["processes"][:8]:
+            p("  %-26s %s" % (e["name"][:26], dsize(e["bytes"])))
     return "\n".join(out)
 
 
@@ -1941,7 +2116,8 @@ def r_schema(opts, pos, rng):
     tab = lambda cols: [dict(zip(("name", "type", "unit", "kind", "description"), c)) for c in cols]
     ranged = ["--since T", "--until T", "--days N"]
     return {
-        "tables": {"sample": sample, "smart": tab(SMART_COLS), "daily": tab(DAILY_COLS), "note": tab(NOTE_COLS)},
+        "tables": {"sample": sample, "smart": tab(SMART_COLS), "daily": tab(DAILY_COLS), "note": tab(NOTE_COLS),
+                   "write_windows": tab(WINDOW_COLS), "disk_writers": tab(WRITER_COLS)},
         "metrics": metric_docs(),
         "resources": [{"name": r["name"], "description": r["doc"], "ranged": r["ranged"],
                        "options": r["opts"] + (ranged if r["ranged"] else []) + ["--pretty"]} for r in RESOURCES],
@@ -2081,6 +2257,17 @@ def summary_doc():
                                "unsafe_shutdowns": f("count", "Lifetime unsafe shutdowns."),
                                "written_bytes_per_day": f("bytes", "Write rate between the first SMART row and this one; null unless they are >= 7 days apart."),
                                "rate_since_ts": f("unix", "ts of that first SMART row; null with written_bytes_per_day.")}},
+            "writers": {"type": "object", "description": "Which processes wrote to disk, from macOS's daily 'disk writes' reports (see the writers resource and the write_windows / disk_writers tables). Each report is one whole window of about 24 h; the ones whose END falls in the range are summed, uncut, so start_ts is usually before the range and the newest hours of the range are not covered yet. null when no report ends in the range.",
+                        "fields": {"windows": f("count", "Reports (windows) summed."),
+                                   "start_ts": f("unix", "Start of the earliest of them."),
+                                   "end_ts": f("unix", "End of the latest."),
+                                   "covered_s": f("seconds", "Total length of the windows."),
+                                   "bytes": f("bytes", "Written by all processes in those windows, as macOS attributes it; not the same count as written_bytes."),
+                                   "processes": {"type": "list", "sorted_by": "bytes, descending; top 15",
+                                                 "item": {"name": f("text", "Process name as the report prints it; every process of that name is summed."),
+                                                          "bytes": f("bytes", "Bytes it wrote in those windows (to the nearest ~10 MB step)."),
+                                                          "share_pct": f("percent", "Of bytes above."),
+                                                          "windows": f("count", "Windows it appears in.")}}}},
         },
         "network": {"in_bytes": f("bytes", "Bytes received over Wi-Fi + Ethernet during the intervals in range."),
                     "out_bytes": f("bytes", "Bytes sent.")},
@@ -2300,6 +2487,28 @@ def r_apps(opts, pos, rng):
                      for k, v in sorted(apps.items(), key=lambda kv: (-kv[1], kv[0]))[:top]]}
 
 
+def r_writers(opts, pos, rng):
+    top = int_opt(opts, "top", TOP)
+    db = open_ro()
+    tot = writers_total(db, rng, top)
+    wins = writer_windows(db, rng)
+    for x in wins:
+        x["processes"] = [{"name": n, "bytes": b} for n, b in db.execute(
+            "SELECT name, bytes FROM disk_writers WHERE file = ? ORDER BY bytes DESC, name LIMIT %d" % top, (x["file"],))]
+    out = {"coverage": dict((k, tot[k] if tot else None) for k in ("windows", "start_ts", "end_ts", "covered_s")),
+           "bytes": tot["bytes"] if tot else None, "processes": tot["processes"] if tot else [], "windows": wins}
+    out["coverage"]["windows"] = len(wins)
+    if "name" in opts:
+        out["name"] = opts["name"]
+        out["series"] = []
+        if wins:
+            w, params = where(rng)
+            out["series"] = [{"ts": t, "bytes": b} for t, b in db.execute(
+                "SELECT ts, sum(bytes) FROM disk_writers%s name = ? GROUP BY ts ORDER BY ts" % (
+                    w + " AND" if w else " WHERE"), params + [opts["name"]])]
+    return out
+
+
 def r_events(opts, pos, rng):
     types = [t.strip() for t in opts.get("types", ",".join(EVENT_TYPES)).split(",") if t.strip()]
     for t in types:
@@ -2418,7 +2627,7 @@ def r_sql(opts, pos, rng):
 
 
 def r_export(opts, pos, rng):
-    table = choice_opt(opts, "table", ("sample", "daily", "smart", "note"))
+    table = choice_opt(opts, "table", ("sample", "daily", "smart", "note", "write_windows", "disk_writers"))
     fmt = choice_opt(opts, "format", ("csv", "jsonl"))
     db = open_ro()
     cols = table_cols(db, table)
@@ -2504,6 +2713,9 @@ RESOURCES = [
     _res("apps", r_apps, True, ["--top N (default 15)"],
          "Frontmost app at samples where the user was present: {present_s, apps:[{app, seconds, share_pct}]}; each sample counts its awake_s (300 s, less when taken early), share_pct of present_s. present_s is null when idle time was never recorded in range (or there are no samples).",
          valued=("top",)),
+    _res("writers", r_writers, True, ["--top N (default 15)", "--name NAME (adds series for that process)"],
+         "Which processes wrote to disk, from the report macOS itself writes once a day (taken in by the daily check, so up to a day behind): {coverage:{windows, start_ts, end_ts, covered_s}, bytes, processes:[{name, bytes, share_pct, windows}], windows:[{ts, start_ts, file, bytes, lost_bytes, processes:[{name, bytes}]}]}. Each report is one whole window of about 24 h (start_ts to ts) that starts when the previous one ended, at no fixed time of day. The range selects the windows whose END (ts) falls in it and never cuts one, so coverage says what is really covered: it usually begins before --since and stops short of now. bytes are per process NAME as printed ('zen (Zen)', 'node'; a bare version such as '2.1.345' is a binary named by its version, as claude's are), every process of the name summed, to the nearest step of about 10 MB. processes = totals over the windows, share_pct of bytes; each window lists its own top N. --name adds name and series:[{ts, bytes}], one point per window the name appears in. No report in range: bytes null, lists empty. History starts with the oldest report macOS still kept when this was first recorded (it prunes old ones).",
+         valued=("top", "name")),
     _res("events", r_events, True, ["--types boot,gap,report,partial_sample,note (default all)"],
          "Timeline {events:[{ts, type, ...}]} ascending. boot {boot_ts} at ts=boot_ts; gap {start, end, duration_s} at ts=start when consecutive samples are > 900 s apart (asleep or off), listed if it overlaps the range; report {name, kind: panic|jetsam|crash|diag|stall|other} at the daily row's ts (daily resolution: ts is when the once-a-day check found the report file, up to a day after the crash itself); partial_sample {errors}; note {text, source}.",
          valued=("types",)),
@@ -2516,12 +2728,12 @@ RESOURCES = [
     _res("sql", r_sql, False, ['"<statement>" (positional, required)', "--limit N (default 10000)"],
          "Read-only escape hatch: one SELECT or WITH statement against the tables in `tables`. {columns:[...], rows:[{...}], truncated}. JSON columns come back as text here. Stops after 20 s. Duplicate column names are renamed a, a_2, a_3.",
          valued=("limit",), positional=True),
-    _res("export", r_export, True, ["--table sample|daily|smart|note (required)", "--format csv|jsonl (required)"],
+    _res("export", r_export, True, ["--table sample|daily|smart|note|write_windows|disk_writers (required)", "--format csv|jsonl (required)"],
          "Dump a table. The one resource whose stdout is not a JSON document: CSV with a header row (NULL = empty field, JSON columns as text) or JSON Lines (JSON columns decoded). Errors are still the JSON error envelope.",
          valued=("table", "format")),
 ]
 for _r in RESOURCES:
-    if _r["name"] in ("series", "samples", "events", "daily", "smart", "notes", "procs", "latest"):
+    if _r["name"] in ("series", "samples", "events", "daily", "smart", "notes", "procs", "writers", "latest"):
         _r["flags"] = ("iso",)
         _r["opts"] = _r["opts"] + ['--iso (adds "time", local ISO 8601 with UTC offset, beside every "ts")']
 RES = dict((r["name"], r) for r in RESOURCES)
@@ -2651,6 +2863,7 @@ def sample_main():
                     take_smart(db, row["ts"])
         except Exception as e:
             print(time.strftime("%F %T"), "smart failed:", e, file=sys.stderr)
+    is_due = False
     try:
         is_due, last = due(db, "daily", 20)
         if is_due:
@@ -2658,6 +2871,11 @@ def sample_main():
                 take_daily(db, row["ts"], row.get("boot_ts"), last)
     except Exception as e:
         print(time.strftime("%F %T"), "daily failed:", e, file=sys.stderr)
+    try:  # with the daily check, and on every run until the first report is in (the backfill)
+        if is_due or db.execute("SELECT 1 FROM write_windows LIMIT 1").fetchone() is None:
+            take_writers(db)
+    except Exception as e:
+        print(time.strftime("%F %T"), "disk writers failed:", e, file=sys.stderr)
     return 0
 
 

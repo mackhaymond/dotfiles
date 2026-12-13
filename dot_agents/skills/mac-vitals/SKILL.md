@@ -42,11 +42,12 @@ Before quoting a figure from it, read "Reading the numbers honestly" below.
 | Metric names for `series` | `api metrics` |
 | The last snapshot (up to 5 minutes old) | `api latest` |
 | What uses the memory / the CPU | `api procs --by mem\|cpu [range] [--name claude]` |
+| Which processes write to the SSD | `api writers [range] [--top N] [--name bird]` |
 | Which app was in front while he was there | `api apps [range]` |
 | Reboots, sleeps, crash reports, notes | `api events [range] [--types boot,gap,report,note]` |
 | Raw rows | `api samples [range] --cols ts,mem_used --order desc --limit 20` |
 | Anything else | `api sql "SELECT ..."` (read-only; one SELECT/WITH) |
-| Bulk dump | `api export --table sample --format csv\|jsonl [range]` |
+| Bulk dump | `api export --table sample\|daily\|smart\|note\|write_windows\|disk_writers --format csv\|jsonl [range]` |
 | SSD lifetime, daily counters, notes | `api smart`, `api daily`, `api notes` |
 | Every column, metric, key and option | `api schema` (about 40 KB; send it to a file and search it) |
 
@@ -91,8 +92,10 @@ shut that is still awake (agents keep it up).
 **What the record cannot tell you:** which folders or files fill the disk (it
 has one total; use `du` for that, and this record for when it grew), which app
 drains the battery (power is whole-system; the top CPU processes are the
-nearest proxy), per-process network or GPU, the exact time of a crash (see
-below), and anything before 2026-12-03.
+nearest proxy), per-process network or GPU, which files a process wrote
+(`writers` names the process, not the paths), the exact time of a crash (see
+below), and anything before 2026-12-03 (`writers` reaches back to about
+2026-12-05, the oldest report macOS still kept).
 
 ## Writing to it
 
@@ -166,6 +169,16 @@ the summary has `memory.over_pct` (time above 24, 32 and 40 GB) and
 - **Two different "bytes written".** `storage.written_bytes` is disk traffic
   within the range; `storage.ssd.written_bytes` is the drive's lifetime total,
   whatever the range.
+- **Per-process disk writes come in whole days, a day late.** `api writers`
+  and `storage.writers` are macOS's own daily "disk writes" reports: each is
+  one window of about 24 hours that ends at no fixed time of day, and it is
+  recorded at the next daily check. A range picks the windows that end in it
+  and never cuts one, so quote `coverage` (or `start_ts`/`end_ts`), not the
+  range: the last hours before now are usually not in yet. Names are as macOS
+  prints them, all processes of a name summed (`zen (Zen)`, `node`; a bare
+  version such as `2.1.345` is a claude binary). The byte counts are what each
+  process asked to write, asleep time included, so their total is of the same order as
+  `storage.written_bytes` for the same days but never equal to it.
 - **Disk used includes purgeable space and local snapshots**, so it runs
   higher than Finder's "available" suggests. Growth is null under about 7 days
   of data and "months until full" under about 14; both are a straight line
@@ -195,7 +208,9 @@ while the Mac has been awake means the sampler stopped.
   alert.
 - Errors go to `~/Library/Logs/mac-vitals.log` (empty when all is well).
 - A `partial_sample` event means one collector failed and only its columns are
-  null for that row; usually a macOS update changed a field.
+  null for that row; usually a macOS update changed a field. `timed out` or
+  `not run: the sample's 30 s budget is spent` in its errors means the Mac was
+  too loaded to answer (all of a sample's commands share 30 seconds).
 - If it has stopped, restart it and tell Mack:
   `launchctl kickstart -k gui/$(id -u)/com.mackhaymond.mac-vitals`. Still
   answer from the history that exists.
