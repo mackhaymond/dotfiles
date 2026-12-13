@@ -786,9 +786,19 @@ class Abby(SleepBase):
         return win, sid
 
     def setUp(self):
+        """The real abby layout (~/.local/bin/abby): its sessions/ is a link
+        to ~/.claude/sessions (one registry), its projects/ (transcripts),
+        .claude.json and settings.json its own. agent-bg-pending is the REAL
+        one: its compaction walk knows ~/.claude/projects only (the stub
+        knows any), the gap that left abby tabs unsleepable."""
         super().setUp()
         h = self.home
+        (h / ".claude-abby/sessions").rmdir()
+        (h / ".claude-abby/sessions").symlink_to(h / ".claude/sessions")
         self.env["AGENT_STATUS_CLAUDE_SESSIONS"] = f"{h}/.claude/sessions:{h}/.claude-abby/sessions"
+        if not tar.REAL_BG.exists():
+            self.skipTest("no agent-bg-pending")
+        self.env["AGENT_BG_PENDING"] = str(tar.REAL_BG)
         (h / ".claude-abby/.claude.json").write_text('{"resumeReturnDismissed": true}')
 
     def sessions(self):
@@ -822,9 +832,18 @@ class Abby(SleepBase):
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 60))
         self.transcript(sid, root=".claude-abby", records=tar.tool("CronCreate", {}, {"id": "ab12cd34"}, stamp))
         self.assertIn("cron", self.verdict(win))
-        # An abby tab not marked as one: the resume is no claude's.
+        # agent-bg-pending reads its transcript (under ~/.claude-abby/projects):
+        # a background command it never saw finish refuses, as for Claude.
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 5))
+        self.transcript(sid, root=".claude-abby", records=[{"type": "user", "timestamp": ts, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "Command running in background with ID: bx1"}]}}])
+        self.assertIn("background work still out", self.verdict(win))
+        self.transcript(sid, root=".claude-abby")
+        self.assertEqual(self.verdict(win), "TAKEN")
+        # An abby tab not marked as one: read as Claude's (one shared registry),
+        # whose transcript is not under ~/.claude/projects: refused.
         win2, _ = self.abby(mark=False)
-        self.assertIn("no registered Claude Code process", self.verdict(win2))
+        self.assertIn("its transcript is not under its directory", self.verdict(win2))
 
 
 class Families(SleepBase):

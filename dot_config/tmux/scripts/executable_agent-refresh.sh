@@ -521,7 +521,7 @@ def bg(prog, path, sid, start):
         m.__file__ = prog
         SourceFileLoader("agent_bg_pending", prog).exec_module(m)
         start = float(start)
-        proj, chain = m._session_chain(path)
+        proj, chain = bg_chain(m, path)
         # Its own detectors read a file or a tmux they cannot reach as "none".
         if not start or chain[:1] != [sid] or m._pty_windows() is None or m._pty_procs(set()) is None:
             return 2
@@ -533,6 +533,27 @@ def bg(prog, path, sid, start):
         return 3 if out else 0
     except BaseException:
         return 2
+
+# agent-bg-pending walks a transcript compaction chain only under a path with
+# /.claude/projects/ in it (its _session_chain; any other layout is "no
+# subagents", which bg() above must refuse). Another Claude Code config dir
+# (abby: ~/.claude-abby/projects, its own real dir) is walked by the module
+# itself, through a link of that shape to the real project dir: its own rules,
+# nothing copied here. proj is the real dir again for the detectors.
+def bg_chain(m, path):
+    import shutil, tempfile
+    proj = os.path.dirname(path)
+    if "/.claude/projects/" in proj + "/" or os.path.basename(os.path.dirname(proj)) != "projects":
+        return m._session_chain(path)
+    tmp = tempfile.mkdtemp(prefix="agent-refresh-bg.")
+    try:
+        link = os.path.join(tmp, ".claude", "projects", os.path.basename(proj))
+        os.makedirs(os.path.dirname(link))
+        os.symlink(proj, link)
+        _, chain = m._session_chain(os.path.join(link, os.path.basename(path)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return proj, chain
 
 def tick():
     out = pause_why() + claude_why(os.path.join(HOME, ".claude"))
