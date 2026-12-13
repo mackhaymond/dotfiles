@@ -487,7 +487,7 @@ inet_check_reach() {
       how="this Mac's own network setup fell apart while netfix was checking"
       bad "this Mac lost its way out while netfix was checking${signs:+ ($signs)}"
     fi
-    verdict MAC_PROBES_NOT_SENT "${how}${signs:+; also, ${signs}}. So this is not the router or the internet provider — this Mac isn't sending internet traffic out: it has no usable address or default route right now, or a network filter on the Mac (AdGuard, Cisco Secure Client) swallows the traffic. On 10 Dec 2026 this was the Mac repeatedly losing its address because it ignored the router's DHCP answers; only a reboot cured it. Running netfix again shortly usually shows the DHCP side directly."
+    verdict MAC_PROBES_NOT_SENT "${how}${signs:+; also, ${signs}}. So this is not the router or the internet provider — this Mac isn't sending internet traffic out: it has no usable address or default route right now, or a network filter on the Mac (AdGuard, Cisco Secure Client) swallows the traffic. On 10 Dec 2026 this was the Mac repeatedly losing its address because it ignored the router's DHCP answers. Running netfix again shortly usually shows the DHCP side directly."
     return 1
   fi
 

@@ -1023,6 +1023,100 @@ ic_fix_adguard_ext_restart() {
   return 0
 }
 
+# _ic_ne_active — bundle ids of the activated, enabled network extensions.
+_ic_ne_active() {
+  bg_timeout 10 systemextensionsctl list 2>/dev/null | awk -F'\t' '
+    /^--- / { ne = index($0, "network_extension") > 0; next }
+    ne && /\[activated enabled\]/ { split($4, b, " "); if (b[1] != "") print b[1] }'
+}
+# _ic_ne_procs — "PID BUNDLE" for each running network-extension provider:
+# a process whose argv0 is the provider binary itself,
+# /Library/SystemExtensions/<UUID>/<BUNDLE>.systemextension/Contents/MacOS/…
+# (not `less`, `codesign` or `log stream` with that path as an argument).
+_ic_ne_procs() {
+  local act; act=$(_ic_ne_active | tr '\n' ' ')   # BSD awk -v rejects newlines
+  [[ -n ${act// /} ]] || return 0
+  pgrep -lf '/Library/SystemExtensions/.*\.systemextension/' 2>/dev/null | awk -v act="$act" '
+    BEGIN { n = split(act, a, " "); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+    $1 ~ /^[0-9]+$/ && $2 ~ /^\/Library\/SystemExtensions\/[^\/]+\/[^\/]+\.systemextension\/Contents\/MacOS\// {
+      b = $2; sub(/^\/Library\/SystemExtensions\/[^\/]+\//, "", b); sub(/\.systemextension\/.*/, "", b)
+      if ((b in ok) && !(b in seen)) { seen[b] = 1; print $1, b }
+    }'
+}
+_ic_ne_pid_of() { _ic_ne_procs | awk -v b="$1" '$2 == b { print $1; exit }'; }
+_ic_ne_all_back() {   # "BUNDLE:OLDPID …" — each one runs again with a new pid
+  local e p
+  for e in "$@"; do p=$(_ic_ne_pid_of "${e%%:*}"); [[ -n $p && $p != "${e##*:}" ]] || return 1; done
+}
+# _ic_ne_labels — "BUNDLE LABEL" for each active network extension that has a
+# launchd job; the label carries the version
+# (NetworkExtension.<bundle>.<version>…), so it is looked up, never built.
+_ic_ne_labels() {
+  local act; act=$(_ic_ne_active | tr '\n' ' ')
+  [[ -n ${act// /} ]] || return 0
+  # A running job (numeric pid in the first column) beats a loaded-but-idle
+  # one, e.g. an older version's job left behind by an update.
+  bg_timeout 10 launchctl print system 2>/dev/null | awk -v act="$act" '
+    BEGIN { n = split(act, a, " ") }
+    {
+      for (i = 1; i <= n; i++) {
+        if (index($NF, "NetworkExtension." a[i] ".") != 1) continue
+        run = ($1 ~ /^[0-9]+$/)
+        if (!(a[i] in lab) || (run && !isrun[a[i]])) { lab[a[i]] = $NF; isrun[a[i]] = run }
+      }
+    }
+    END { for (i = 1; i <= n; i++) if (a[i] in lab) print a[i], lab[a[i]] }'
+}
+IC_NE_WAIT=${NETFIX_NE_WAIT:-20}
+
+# fix: reset the network extensions (MAC_*, DHCP_REPLIES_DROPPED). Restart
+# each running provider (AdGuard's filter, Cisco's socket filter, Tailscale's
+# tunnel…) through launchd: `launchctl kickstart -k`, which the providers
+# obey (live test, 10 Dec 2026: SIGTERM by pid was ignored by all three, and
+# kickstart gave every one a new process within 15 s). The kernel drops the
+# flow-divert and content-filter state it held for the old process. The apps
+# themselves are left alone. Proof is a NEW pid for every one of them.
+ic_fix_ne_reset() {
+  local labels b l t0 e p kicked=0 jobs=() names=() olds=() missing=() back=()
+  labels=$(_ic_ne_labels)
+  while read -r b l; do
+    [[ -n $l && -n $(_ic_ne_pid_of "$b") ]] || continue
+    jobs+=("$b $l"); names+=("$b")
+  done <<<"$labels"
+  (( ${#jobs[@]} )) || { note "no running network extension with a launchd job"; return 1; }
+  info "  Running network extensions: ${names[*]}"
+  info "  Restarting them through launchd gives each a fresh process and drops the filter state the kernel keeps"
+  info "  for every connection. Connections through them reset; a VPN (Tailscale, Cisco) reconnects by itself."
+  confirm "Restart the network extensions (${#jobs[@]}: ${names[*]}; admin)?" || return 1
+  need_sudo "restart the network extensions" || return 1
+  # Their pids now, after the prompts (answering them can take a while).
+  for e in "${jobs[@]}"; do olds+=("${e%% *}:$(_ic_ne_pid_of "${e%% *}")"); done
+  t0=$(_ic_now)
+  for e in "${jobs[@]}"; do
+    change "restart ${e%% *} (launchd ${e#* })" sudo launchctl kickstart -k "system/${e#* }" && kicked=$(( kicked + 1 ))
+  done
+  (( NETFIX_DRYRUN )) && return 0
+  if (( ! kicked )); then bad "launchd refused to restart the network extensions"; return 1; fi
+  info "  ${_D}… waiting for each to run as a new process (up to $IC_NE_WAIT s)${_N}"
+  wait_until "$IC_NE_WAIT" _ic_ne_all_back "${olds[@]}"
+  for e in "${olds[@]}"; do
+    p=$(_ic_ne_pid_of "${e%%:*}")
+    if [[ -n $p && $p != "${e##*:}" ]]; then back+=("${e%%:*}"); else missing+=("${e%%:*}${p:+ (still pid $p)}"); fi
+  done
+  if (( ${#missing[@]} )); then
+    bad "not restarted after $IC_NE_WAIT s: ${missing[*]}${back[*]:+ (restarted: ${back[*]})}"
+    tell "These network extensions did not restart: ${missing[*]}. Quit and reopen their apps (AdGuard, Tailscale, Cisco Secure Client), then run netfix again."
+    return 3
+  fi
+  ok "every network extension runs as a new process: ${back[*]}"
+  # AdGuard's app has to reconnect its filter to the new extension.
+  if [[ " ${back[*]} " == *" $IC_AG_EXT "* && -n $(_ic_ag_pids) ]]; then
+    if _ic_ag_wait_connected "$t0" 60; then ok "AdGuard protection is back on"
+    else warn "AdGuard's protection hasn't reconnected yet"; fi
+  fi
+  return 0
+}
+
 # fix: Cisco — disconnect the VPN (confirm).
 ic_fix_cisco_disconnect() {
   local cli st; cli=$(_ic_cisco_cli)
@@ -1272,6 +1366,9 @@ register_fix MAC_INBOUND_DROPPED    18 ic_fix_adguard_restart     "restart AdGua
 register_fix MAC_INBOUND_DROPPED    35 ic_fix_cisco_inbound_suspect "Cisco socket filter: restart it or test without it (asks; admin)"
 register_fix MAC_PROBES_NOT_SENT    18 ic_fix_adguard_restart     "restart AdGuard (its filter sits between the network and every program)"
 register_fix MAC_PROBES_NOT_SENT    35 ic_fix_cisco_inbound_suspect "Cisco socket filter: restart it or test without it (asks; admin)"
+register_fix DHCP_REPLIES_DROPPED   50 ic_fix_ne_reset            "restart every network extension (AdGuard, Cisco, Tailscale…) (asks; admin)"
+register_fix MAC_INBOUND_DROPPED    50 ic_fix_ne_reset            "restart every network extension (AdGuard, Cisco, Tailscale…) (asks; admin)"
+register_fix MAC_PROBES_NOT_SENT    50 ic_fix_ne_reset            "restart every network extension (AdGuard, Cisco, Tailscale…) (asks; admin)"
 register_fix DHCP_CLIENT_SILENT     18 ic_fix_adguard_restart    "restart AdGuard (its filter sits between the DHCP client and the network)"
 register_fix DHCP_CLIENT_SILENT     35 ic_fix_cisco_dhcp_suspect  "Cisco socket filter: restart it or test without it (asks; admin)"
 # 25: after 50-dns's flush (10), before the AdGuard restart (30).

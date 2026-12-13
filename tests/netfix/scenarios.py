@@ -138,6 +138,26 @@ AG_FLOWS = LOG_EMPTY + "".join(
     "10.20.3.37:0 <-> 172.217.116.4:443, filter_id = D89B5B5D, interface = en0\n" % t for t in (40, 20, 5))
 
 # ─── the healthy Mac ─────────────────────────────────────────────────────────
+_NE = [(14017, "108D08A6-0000-4000-8000-000000000001", "com.adguard.mac.adguard.network-extension"),
+       (15102, "2C41A7E0-0000-4000-8000-000000000002", "com.cisco.anyconnect.macos.acsockext"),
+       (16230, "5E9B3D11-0000-4000-8000-000000000003", "io.tailscale.ipn.macsys.network-extension")]
+_NE_BIN = "/Library/SystemExtensions/%s/%s.systemextension/Contents/MacOS/%s"
+# `pgrep -lf` for the providers. The first two lines are decoys that merely
+# name a provider's path (a pager, a log stream): never a provider.
+NE_PROCS = ("777 /usr/bin/less %s\n" % (_NE_BIN % (_NE[0][1], _NE[0][2], _NE[0][2]))
+            + "778 /usr/bin/log stream --predicate process == \"%s\" %s\n" % (_NE[2][2], _NE_BIN % (_NE[2][1], _NE[2][2], _NE[2][2]))
+            + "".join("%d %s\n" % (p, _NE_BIN % (u, b, b)) for p, u, b in _NE))
+# `launchctl print system`, trimmed to its services list: the providers' jobs
+# carry their versions in the label.
+NE_LABELS = {"com.adguard.mac.adguard.network-extension": "2.20.5.2645",
+             "com.cisco.anyconnect.macos.acsockext": "5.1.8.115.5.1.8.115",
+             "io.tailscale.ipn.macsys.network-extension": "1.104.7.101.104.7"}
+# The first line is an older AdGuard job, loaded but idle ("-" for a pid): the
+# running one must win.
+LAUNCHCTL_SYSTEM = ("system = {\n\ttype = system\n\tservices = {\n"
+                    + "\t\t         -      - \tNetworkExtension.com.adguard.mac.adguard.network-extension.2.20.3.2633\n"
+                    + "".join("\t\t%10d      - \tNetworkExtension.%s.%s\n" % (p, b, NE_LABELS[b]) for p, _u, b in _NE)
+                    + "\t\t       345      - \tcom.apple.configd\n\t}\n}\n")
 HEALTHY = Scenario("healthy", doc="home Wi-Fi, everything works (real captures)", env={
     "DNS_HOSTS_FILE": "{FIXTURES}/healthy/hosts",
     "DNS_RESOLVER_DIR": "{HOME}/no-resolver-dir",
@@ -148,6 +168,7 @@ HEALTHY = Scenario("healthy", doc="home Wi-Fi, everything works (real captures)"
 }, files={"Applications/Adguard.app/Contents/Info.plist": ""}, rules={
     "ifconfig": [
         R(r"^en0$", file=H + "ifconfig_en0.txt"),
+        R(r"^-v en0$", file=H + "ifconfig_en0.txt"),
         R(r"^-l", file=H + "ifconfig_l.txt"),
         R(r"^(-a)?$", file=H + "ifconfig.txt"),
         R(r"^utun\d+$", "utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n"
@@ -258,7 +279,9 @@ HEALTHY = Scenario("healthy", doc="home Wi-Fi, everything works (real captures)"
         R(r"", LOG_EMPTY),
     ],
     "pgrep": [
-        R(r"-l.*(?i:network-extension)", "14017 /Library/SystemExtensions/108D08A6/com.adguard.mac.adguard.network-extension.systemextension/Contents/MacOS/com.adguard.mac.adguard.network-extension\n"),
+        # every running network-extension provider (ic_fix_ne_reset)
+        R(r"^-lf /Library/SystemExtensions/", NE_PROCS),
+        R(r"-l.*(?i:network-extension)","14017 /Library/SystemExtensions/108D08A6/com.adguard.mac.adguard.network-extension.systemextension/Contents/MacOS/com.adguard.mac.adguard.network-extension\n"),
         R(r"(?i:network-extension)", "14017\n"),
         R(r"-l.*(?i:adguard)", "12136 /Applications/Adguard.app/Contents/MacOS/Adguard\n"),
         R(r"(?i:adguard)", "12136\n"),
@@ -300,7 +323,7 @@ HEALTHY = Scenario("healthy", doc="home Wi-Fi, everything works (real captures)"
     # State-changing tools: succeed silently (and are logged).
     "killall": [R(r"")], "pkill": [R(r"")], "open": [R(r"")],
     "osascript": [R(r"CoreWLAN", "on\x1f1\x1f-61\x1f-100\x1f173\x1f149\x1f2\x1f1\x1f\x1f\x1f4\n"), R(r"")],
-    "launchctl": [R(r"")],
+    "launchctl": [R(r"^print system$", LAUNCHCTL_SYSTEM), R(r"")],
 })
 # "pass" can't be a Python keyword argument name; fix up the tcpdump -r rule.
 for _r in HEALTHY.rules["tcpdump"]:
@@ -407,6 +430,12 @@ INCIDENT3 = NOADDR.override("incident3-replies-dropped", doc="8 Dec 2026: router
 fault("DHCP_REPLIES_DROPPED", INCIDENT3,
       why=[r"(?i)router IS answering", r"10\.20\.3\.37", r"(?i)NOT the router"],
       yes_only=[r"networksetup -setmanual Wi-Fi 10\.20\.3\.37 255\.255\.254\.0 10\.20\.2\.1"])
+# Incident 3 with "admin rights": the shim's sudo never runs anything, but a
+# rule may answer for it, so `sudo networksetup …` (and `sudo -n true`)
+# "succeed" while every other sudo call is refused. Used for a real (not dry)
+# run where the static IP gets set, the re-check still fails, and it is undone.
+INCIDENT3_STATIC_FAKE_SUDO = INCIDENT3.override("incident3-static-fake-sudo", rules={
+    "sudo": [R(r"^-n true$"), R(r"^networksetup -(setmanual|setdnsservers|setdhcp) ")]})
 fault("DHCP_NO_OFFER", noaddr("dhcp-no-offer", "dhcp/no_offer.pcap"), why=[r"(?i)nothing came back", r"(?i)router"])
 fault("DHCP_NAK", noaddr("dhcp-nak", "dhcp/nak.pcap"), why=[r"(?i)refused", r"NAK"])
 fault("DHCP_IP_CONFLICT", noaddr("dhcp-conflict", "dhcp/conflict.pcap"), why=[r"(?i)already using"])
@@ -632,10 +661,11 @@ UNJOINED = {
     "route": NO_ROUTE,
     "log": [R(r"airportd", LOG_EMPTY)],
 }
-fault("LINK_WIFI_OFF", HEALTHY.override("wifi-off", rules=_merge(UNJOINED, {
+WIFI_OFF = HEALTHY.override("wifi-off", rules=_merge(UNJOINED, {
     "networksetup": [R(r"^-getairportpower", "Wi-Fi Power (en0): Off\n")],
     "osascript": [R(r"CoreWLAN", JXA(["off", "1", "0", "0", "0", "", "", "", "", "", "0"]) + "\n")],
-})), why=[r"(?i)Wi-Fi is turned off"], yes_only=[r"networksetup -setairportpower en0 on"], no_confirm=[r"networksetup -setairportpower en0 on"])
+}))
+fault("LINK_WIFI_OFF", WIFI_OFF, why=[r"(?i)Wi-Fi is turned off"], yes_only=[r"networksetup -setairportpower en0 on"], no_confirm=[r"networksetup -setairportpower en0 on"])
 fault("LINK_NOT_ASSOCIATED", HEALTHY.override("wifi-not-joined", rules=UNJOINED),
       why=[r"(?i)isn't connected to any network"], yes_only=[r"(?i)airportd"])
 fault("LINK_AUTH_FAILED", HEALTHY.override("wifi-bad-password", rules=_merge({
@@ -671,7 +701,12 @@ fault("LINK_WEAK_SIGNAL", HEALTHY.override("weak-signal", rules={
 
 
 # ─── 10 Dec 2026: the Mac loses what reaches its Wi-Fi ───────────────────────
-MAC_SIDE_LADDER = ["ic_fix_adguard_restart", "ic_fix_cisco_inbound_suspect", "dhcp_fix_tell_reboot"]
+MAC_SIDE_LADDER = ["dhcp_fix_rearm", "ic_fix_adguard_restart", "dhcp_fix_bounce_iface", "ic_fix_cisco_inbound_suspect",
+                   "dhcp_fix_restart_configd", "ic_fix_ne_reset", "dhcp_fix_static_from_offer", "dhcp_fix_tell_reboot"]
+# The no-reboot rungs, each asking first (absent when confirm() says no).
+NO_REBOOT_YES = [r"sudo ipconfig set en0 NONE", r"sudo ifconfig en0 down", r"sudo ifconfig en0 up",
+                 r"sudo killall -TERM configd"] + [
+    r"sudo launchctl kickstart -k system/NetworkExtension\.%s\.%s$" % (_re.escape(b), _re.escape(v)) for b, v in NE_LABELS.items()]
 
 # 30-route: ping to the router fails, yet its echo reply is on the wire 4 ms
 # after our request.
@@ -679,11 +714,12 @@ GW_ECHO_ON_WIRE = ("{{E+0}}.100000 IP 10.20.3.37 > 10.20.2.1: ICMP echo request,
                    "{{E+0}}.104000 IP 10.20.2.1 > 10.20.3.37: ICMP echo reply, id 4242, seq 0, length 64\n")
 # Both pings fail (the plain one, and the sized one sent while capturing).
 GW_PINGS_DEAD = [R(r"-b en0 10\.20\.2\.1$", ping_dead("10.20.2.1", 1), rc=2)]
-fault("MAC_INBOUND_DROPPED", HEALTHY.override("mac-inbound-dropped", rules={
+MAC_INBOUND = HEALTHY.override("mac-inbound-dropped", rules={
     "ping": GW_PINGS_DEAD,
     "tcpdump": [R(GW_CAP, GW_ECHO_ON_WIRE, err=TCPDUMP_LISTENING)],
-}), why=[r"(?i)incoming packets are being lost inside this Mac", r"10\.20\.2\.1", r"within 4 ms",
-         r"(?i)router and the internet provider are fine"], ladder_has=MAC_SIDE_LADDER)
+})
+fault("MAC_INBOUND_DROPPED", MAC_INBOUND, why=[r"(?i)incoming packets are being lost inside this Mac", r"10\.20\.2\.1", r"within 4 ms",
+         r"(?i)router and the internet provider are fine"], ladder_has=MAC_SIDE_LADDER, yes_only=NO_REBOOT_YES)
 
 # Not the Mac: a router echo reply that matches no request netfix captured
 # (a late answer to the first ping, another program's ping), or one that came
@@ -716,7 +752,7 @@ INET_ALL_FAIL = {
 fault("MAC_INBOUND_DROPPED", HEALTHY.override("mac-inbound-dropped-inet", rules=_merge({
     "tcpdump": [R(INET_CAP, probe_wire(replies=True), err=TCPDUMP_LISTENING)],
 }, INET_ALL_FAIL)), why=[r"(?i)incoming packets are being lost inside this Mac", r"3 ping replies from the internet"],
-      id="MAC_INBOUND_DROPPED_inet", ladder_has=MAC_SIDE_LADDER)
+      id="MAC_INBOUND_DROPPED_inet", ladder_has=MAC_SIDE_LADDER, yes_only=NO_REBOOT_YES)
 
 # …and the probes never left: no route out, macOS has no IPv4 state (the
 # 10 Dec run: `sendto: No route to host`, `scutil --nwi`: No IPv4 states found).
@@ -725,14 +761,24 @@ PING_NO_ROUTE = ("PING {h} ({h}): 56 data bytes\nping: sendto: No route to host\
 NWI_NO_IPV4 = ("Network information\n\nIPv4 network interface information\n   No IPv4 states found\n"
                "   REACH : flags 0x00000000 (Not Reachable)\n\nIPv6 network interface information\n"
                "   No IPv6 states found\n   REACH : flags 0x00000000 (Not Reachable)\n\nNetwork interfaces: en0\n")
-fault("MAC_PROBES_NOT_SENT", HEALTHY.override("mac-probes-not-sent", rules=_merge({
+MAC_PROBES = HEALTHY.override("mac-probes-not-sent", rules=_merge({
     "ping": [R(r"(1\.1\.1\.1|8\.8\.8\.8|9\.9\.9\.9)$", PING_NO_ROUTE.replace("{h}", "{{ARG8}}"), rc=2)],
     "curl": [R(r"captive\.apple\.com", "", rc=6, err="curl: (6) Could not resolve host: captive.apple.com\n"),
              R(r"http://1\.(1\.1\.1|0\.0\.1)/", "000 ", rc=7, err="curl: (7) Failed to connect to 1.1.1.1 port 80\n")],
     "tcpdump": [R(INET_CAP, "", err=TCPDUMP_LISTENING)],
     "scutil": [R(r"^--nwi", NWI_NO_IPV4)],
-}, INET_ALL_FAIL)), why=[r"(?i)never left this Mac", r"(?i)not the router or the internet provider",
-                         r"No IPv4 states found"], ladder_has=MAC_SIDE_LADDER)
+}, INET_ALL_FAIL))
+fault("MAC_PROBES_NOT_SENT", MAC_PROBES, why=[r"(?i)never left this Mac", r"(?i)not the router or the internet provider",
+                         r"No IPv4 states found"], ladder_has=MAC_SIDE_LADDER, yes_only=NO_REBOOT_YES)
+# The verdict flips mid-run: MAC_INBOUND_DROPPED (the router's echo reply is
+# lost) until the first rung that reads launchd's job list, then the router
+# answers and MAC_PROBES_NOT_SENT shows. The rungs both codes share must not
+# run twice.
+MAC_CODE_FLIPS = MAC_PROBES.override("mac-code-flips", rules={
+    "ping": [R(r"-b en0 10\.20\.2\.1$", HEALTHY.rules["ping"][-1]["out"], if_flag="flipped")] + GW_PINGS_DEAD,
+    "tcpdump": [R(GW_CAP, GW_ECHO_ON_WIRE, err=TCPDUMP_LISTENING)],
+    "launchctl": [R(r"^print system$", LAUNCHCTL_SYSTEM, touch=["flipped"])],
+})
 
 # A real outage on a busy Mac: tcpdump attaches only after the probes went out
 # (it says "listening" 4 s late, its capture is empty). That proves nothing:
@@ -812,7 +858,55 @@ DHCP_FLAPPING = NOADDR.override("dhcp-flapping", doc="10 Dec 2026: bound while n
 fault("DHCP_REPLIES_DROPPED", DHCP_FLAPPING, id="DHCP_REPLIES_DROPPED_flapping",
       why=[r"(?i)keeps losing it", r"(?i)router IS answering", r"(?i)ignored \d+ of its ACKs",
            r"(?i)'server not responding' 2 time"],
-      yes_only=[r"networksetup -setmanual Wi-Fi 10\.20\.3\.37 255\.255\.254\.0 10\.20\.2\.1"])
+      yes_only=[r"networksetup -setmanual Wi-Fi 10\.20\.3\.37 255\.255\.254\.0 10\.20\.2\.1",
+                r"sudo ifconfig en0 down", r"sudo killall -TERM configd", r"sudo launchctl kickstart -k system/NetworkExtension\.com\.adguard\.mac\.adguard\.network-extension\."])
+# MAC_INBOUND_DROPPED with the recorder's ring holding the router's ACKs to
+# this Mac: the static-IP rung has an answer to copy (an ACK, not an Offer).
+fault("MAC_INBOUND_DROPPED", MAC_INBOUND.override("mac-inbound-dropped-ring",
+      files={".local/state/netfix/watch/ring/r-20261210-150300-en0.pcap": _ring_now()},
+      rules={"tcpdump": [R(r"^-V ", **{"pass": True})]}),
+      id="MAC_INBOUND_DROPPED_ring", why=[r"(?i)incoming packets are being lost inside this Mac"],
+      ladder_has=MAC_SIDE_LADDER, yes_only=NO_REBOOT_YES)
+# …but the Mac still holds 10.20.3.37 by DHCP, so a static copy of it would
+# change nothing and outlive the lease: the static rung must skip
+# (NoReboot.test_static_skipped_while_the_mac_holds_an_address).
+MAC_INBOUND_RING = FAULTS[-1]["scen"]
+# MAC_INBOUND_DROPPED on a service set up by hand: re-arming the DHCP client
+# would switch it to DHCP behind networksetup's back.
+MAC_INBOUND_MANUAL = MAC_INBOUND.override("mac-inbound-manual", rules={
+    "networksetup": [R(r"^-getinfo Wi-Fi$", "Manual Configuration\nIP address: 10.20.3.37\nSubnet mask: 255.255.254.0\n"
+                                           "Router: 10.20.2.1\nIPv6: Automatic\nIPv6 IP address: none\nIPv6 Router: none\n"
+                                           "Wi-Fi ID: 02:00:5e:00:01:4e\n")]})
+# MAC_INBOUND_DROPPED, then the Mac loses its address between rungs (as on
+# 10 Dec): the extension rung finds no provider and, as it looks, the address
+# is gone ("gone"), so the static rung (same ladder pass, still MAC_*) runs.
+_ADDR_GONE = {"ifconfig": [R(r"^en0$", ifconfig_en0(inet=""), if_flag="gone")],
+              "pgrep": [R(r"^-lf /Library/SystemExtensions/", rc=1, touch=["gone"])]}
+# …with nothing captured from the router: nothing to copy.
+MAC_ADDR_LOST = MAC_INBOUND.override("mac-inbound-addr-lost", rules=_ADDR_GONE)
+# …with the recorder's ring holding the router's ACKs: copy those.
+MAC_ADDR_LOST_RING = MAC_INBOUND.override("mac-inbound-addr-lost-ring",
+    files={".local/state/netfix/watch/ring/r-20261210-150300-en0.pcap": _ring_now()},
+    rules=dict(_ADDR_GONE, tcpdump=[R(r"^-V ", **{"pass": True})]))
+# Incident 3 where the static IP works: once `sudo networksetup -setmanual`
+# "runs" (flag "static"), address, lease, routes and wire look healthy, but
+# the router's DNS (now the Mac's DNS server) doesn't answer: DNS_BAD_SERVERS.
+# The static IP did its job, so it must stay and the DNS ladder run.
+INCIDENT3_STATIC_THEN_DNS = INCIDENT3.override("incident3-static-then-dns", rules=dict(
+    {t: [dict(r, if_flag="static") for r in HEALTHY.rules[t]]
+     for t in ("arp", "ifconfig", "ipconfig", "log", "netstat", "networksetup", "route", "tcpdump")},
+    python3=[dict(PY_LOOKUP_TIMEOUT, if_flag="static")],
+    dig=[R(r"@10\.20\.2\.1", DIG_TIMEOUT, rc=9, if_flag="static")],
+    sudo=[R(r"^-n true$"), R(r"^networksetup -setmanual ", touch=["static"]),
+          R(r"^networksetup -(setdnsservers|setdhcp) ")]))
+# Same failure, no network extension running: that rung doesn't apply.
+MAC_INBOUND_NO_NE = MAC_INBOUND.override("mac-inbound-no-extensions", rules={
+    "pgrep": [R(r"^-lf /Library/SystemExtensions/", rc=1)]})
+# LINK_WIFI_OFF that a real (not dry) "turn Wi-Fi on" heals: every tool the
+# fault overrides answers like the healthy Mac once the flag "on" is set.
+WIFI_OFF_HEALS = WIFI_OFF.override("wifi-off-heals", rules={
+    t: [dict(r, if_flag="on") for r in HEALTHY.rules[t]] for t in ("ifconfig", "osascript", "ipconfig", "route", "log", "networksetup")})
+WIFI_OFF_HEALS.rules["networksetup"].insert(0, R(r"^-setairportpower en0 on$", touch=["on"]))
 # Same, but no packet recording: configd timing out twice while the router
 # answers now is also just a router that rebooted. A warning, not a verdict.
 NOT_BLAMED.append(dict(id="dhcp-timeouts-no-ring", not_codes=["DHCP_REPLIES_DROPPED", "MAC_INBOUND_DROPPED", "MAC_PROBES_NOT_SENT"],

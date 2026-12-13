@@ -31,6 +31,16 @@
 #       FUNC prints raw diagnostic text for the saved report (ifconfig, logs…).
 #       Runs only when a report is written; may be slow-ish (≤10 s total each).
 #
+#   register_pre_fix FUNC
+#       FUNC CODE runs once, in fix mode, right before the first fix of the
+#       run: it snapshots state that the fixes will destroy (sockets, logs
+#       that age out) into $RUN_DIR for its evidence section. Read-only.
+#
+# When a run ends healthy after fixes, the driver appends
+# "DATE<TAB>FIRST_CODE<TAB>CODE<TAB>FUNC<TAB>DESC" (the code it started from,
+# the code the fix that worked ran under, and that fix) to
+# $STATE_DIR/healed.log; --postmortem lists it.
+#
 # Shared facts: checks publish what they learn with `fact_set KEY VALUE` and
 # read others' with `fact KEY` (empty if unknown). Well-known keys:
 #   wifi_dev wifi_svc iface iface_kind(wifi|ethernet|usb|other) mac
@@ -122,6 +132,8 @@ _CHECKS=() _FIXES=() _EVIDENCE=()
 register_check()    { _CHECKS+=("$(printf '%04d\t%s\t%s\t%s' "$1" "$2" "$3" "${4-}")"); }
 register_fix()      { _FIXES+=("$(printf '%s\t%04d\t%s\t%s' "$1" "$2" "$3" "${4-}")"); }
 register_evidence() { _EVIDENCE+=("$(printf '%04d\t%s\t%s' "$1" "$2" "${3-}")"); }
+_PRE_FIX=()
+register_pre_fix()  { _PRE_FIX+=("$1"); }
 # register_command NAME FUNC "usage line" — adds `netfix --NAME [ARGS…]`.
 # FUNC gets the remaining args and its return value is netfix's exit status.
 _COMMANDS=()
@@ -235,10 +247,19 @@ change() {
   "$@"
 }
 
-# wait_until SECS CMD… — poll CMD every second until it succeeds or SECS pass.
+# undo_if_still_broken FUNC [PATTERN] — called by a fix that just changed
+# something it shouldn't leave in place unless it helped (a static IP): if
+# the driver's re-check right after this fix still finds a fault whose code
+# matches PATTERN ('|'-separated globs, e.g. 'DHCP_*|MAC_*'; empty = any),
+# the driver runs FUNC. A fault past that layer (DNS_*, …) keeps the change.
+undo_if_still_broken() { printf '%s\t%s\n' "$1" "${2-}" >> "$RUN_DIR/undo-if-broken"; }
+
+# wait_until SECS CMD… — poll CMD about every second until it succeeds or SECS
+# seconds of wall-clock time pass (a deadline, not a count of tries: a slow
+# CMD can't stretch it), then try once more.
 wait_until() {
-  local secs=$1 i; shift
-  for (( i = 0; i < secs; i++ )); do "$@" && return 0; sleep 1; done
+  local end=$(( SECONDS + $1 )); shift
+  while (( SECONDS < end )); do "$@" && return 0; sleep 1; done
   "$@"
 }
 

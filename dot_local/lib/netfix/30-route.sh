@@ -108,7 +108,7 @@ route__echo_dropped() {
 # route_why_inbound EVIDENCE — the MAC_INBOUND_DROPPED explanation (40-internet
 # uses it too).
 route_why_inbound() {
-  printf '%s' "Incoming packets are being lost inside this Mac: $1. The packets reach this Mac's network interface, but the programs that asked for them never get them. The router and the internet provider are fine; the fault is inside this Mac — a network filter/extension (AdGuard, Cisco Secure Client's socket filter) or the macOS network stack itself (seen after sleep). Other devices working proves nothing here. The 8 and 10 Dec 2026 outages looked like this, and only a reboot cured them."
+  printf '%s' "Incoming packets are being lost inside this Mac: $1. The packets reach this Mac's network interface, but the programs that asked for them never get them. The router and the internet provider are fine; the fault is inside this Mac — a network filter/extension (AdGuard, Cisco Secure Client's socket filter) or the macOS network stack itself (seen after sleep). Other devices working proves nothing here. The 8 and 10 Dec 2026 outages looked like this; netfix now works through it without a reboot (DHCP client, interface, configd, network extensions)."
 }
 
 # route__router_alive IP DEV — is the router answering RIGHT NOW?

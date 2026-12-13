@@ -866,7 +866,7 @@ ev_postmortem() {
     fi
     case $code in
       DHCP_REPLIES_DROPPED)
-        lines+=("So: the router was up and answering, but DHCP replies never reached the Mac's DHCP client. They were lost inside this Mac (the UDP port-68 path), not at the router. Suspects: the Cisco socket filter, AdGuard's flow divert, or a macOS networking bug. Same as the 8 and 10 Dec 2026 incidents; both times only a reboot cured it." ) ;;
+        lines+=("So: the router was up and answering, but DHCP replies never reached the Mac's DHCP client. They were lost inside this Mac (the UDP port-68 path), not at the router. Suspects: the Cisco socket filter, AdGuard's flow divert, or a macOS networking bug. Same as the 8 and 10 Dec 2026 incidents (a reboot ended both; netfix now tries the no-reboot fixes first, and healed.log below says which worked)." ) ;;
       DHCP_NO_OFFER)
         lines+=("So: DHCP got no answers, and the logs don't show whether the router answered. Next time run netfix while it's broken (it captures the DHCP exchange), or save a Wireshark capture and run 'netfix --pcap FILE'.") ;;
       DHCP_NAK)
@@ -962,9 +962,9 @@ ev_postmortem() {
   for mc in $pm_mac; do
     case $mc in
       MAC_INBOUND_DROPPED)
-        lines+=("So: during the outage netfix's own check found answers (from the router or the internet) reaching this Mac's network interface while the programs that asked never got them [MAC_INBOUND_DROPPED]. They were lost inside this Mac — a network filter (AdGuard, Cisco's socket filter) or the macOS network stack — not at the router or the provider. Same family as the 8 and 10 Dec 2026 incidents; only a reboot cured those.") ;;
+        lines+=("So: during the outage netfix's own check found answers (from the router or the internet) reaching this Mac's network interface while the programs that asked never got them [MAC_INBOUND_DROPPED]. They were lost inside this Mac — a network filter (AdGuard, Cisco's socket filter) or the macOS network stack — not at the router or the provider. Same family as the 8 and 10 Dec 2026 incidents.") ;;
       MAC_PROBES_NOT_SENT)
-        lines+=("So: during the outage netfix's own check saw its internet probes never leave this Mac [MAC_PROBES_NOT_SENT]: the Mac had no usable address or route, or a filter on it swallowed the traffic. The router and the provider weren't the problem. On 10 Dec 2026 this was the Mac losing its address because it ignored the router's DHCP answers; only a reboot cured it.") ;;
+        lines+=("So: during the outage netfix's own check saw its internet probes never leave this Mac [MAC_PROBES_NOT_SENT]: the Mac had no usable address or route, or a filter on it swallowed the traffic. The router and the provider weren't the problem. On 10 Dec 2026 this was the Mac losing its address because it ignored the router's DHCP answers.") ;;
     esac
   done
 
@@ -982,6 +982,7 @@ ev_postmortem() {
       echo "Recorded by netfix's watcher:"
       for v in "${rec[@]}"; do echo "  • $v"; done
     fi
+    ev_pm_healed
     echo
     echo "Key log lines:"
     {
@@ -1027,6 +1028,19 @@ ev_postmortem() {
     [[ -f $v && ! -f ${v%.pcap}.txt ]] && rm -f "$v"
   done
   return 0
+}
+
+# ev_pm_healed — what has fixed which failure before (the driver appends
+# "DATE<TAB>FIRST_CODE<TAB>CODE<TAB>FUNC<TAB>DESC" to healed.log after each run
+# that ended healthy), newest 12. Prints nothing when there is no log yet.
+ev_pm_healed() {
+  local f; f="$(ev_state_dir)/healed.log"
+  [[ -s $f ]] || return 0
+  echo
+  echo "What fixed it before (netfix runs that ended healthy, from $f):"
+  tail -12 "$f" | awk -F'\t' '
+    NF >= 5 { printf "  • %s  %s ← %s%s\n", substr($1, 1, 16), $2, $5, ($3 != $2 ? " (by then " $3 ")" : "") }
+    NF == 4 { printf "  • %s  %s ← %s\n", substr($1, 1, 16), $2, $4 }'
 }
 
 register_command postmortem ev_postmortem "[WHEN]  explain an earlier outage from the logs (default: the 12 h before the last boot; or 3h, 90m, \"yesterday 23:00 to 01:30\", \"YYYY-MM-DD HH:MM to YYYY-MM-DD HH:MM\")"

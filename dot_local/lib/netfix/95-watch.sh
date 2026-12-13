@@ -65,6 +65,7 @@ WATCH_MAX_INCIDENTS=20
 WATCH_NOTIFY_GAP=1800                          # never two notifications within 30 min
 WATCH_INCIDENT_GAP=${NETFIX_WATCH_INCIDENT_GAP:-1800}  # a new outage within 30 min folds into the last incident
 WATCH_INCIDENTS_PER_DAY=6                      # full incidents (each runs a ~12 CPU-s check) per 24 h
+WATCH_DHCP_PROBE=${NETFIX_WATCH_DHCP_PROBE:-12}  # s into an outage: did the Mac ignore DHCP answers?
 
 watch_dir()      { printf '%s' "${NETFIX_WATCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/netfix/watch}"; }
 watch_ring_dir() { printf '%s/ring' "$(watch_dir)"; }
@@ -290,6 +291,7 @@ watch_incidents_between() {
 W_IFC='' W_WIFI='' W_PRIMARY='' W_ROUTER='' W_ADDR='' W_LINK='' W_V6ROUTER='' W_V6ADDR='' W_DIRTY=0
 W_STATE='' W_BAD_SINCE=0 W_DEADLINE=0 W_EPISODE=0 W_INCIDENT='' W_SUP_PID='' W_STOP=0 W_LAST_SUP=0
 W_SC=() W_SC_PID='' W_SC_FAILS=0 W_SC_BACKOFF=5
+W_PROBE_AT=0 W_IPCONF=''
 
 watch__scutil_start() {
   local cmd=${NETFIX_WATCH_SCUTIL:-scutil}
@@ -458,12 +460,12 @@ watch__status_write() {
     "$(watch__now)" "$W_STATE" "$W_IFC" "$W_ADDR" "$W_ROUTER" "$W_BAD_SINCE" "$W_INCIDENT" > "$(watch_dir)/status"
 }
 
-watch__notify() {
-  local text=$1 d last now
+watch__notify() {   # TEXT [STAMP] — STAMP: its own rate limit (default last-notify)
+  local text=$1 stamp=${2:-last-notify} d last now
   d=$(watch_dir); now=$(watch__now)
-  last=$(cat "$d/last-notify" 2>/dev/null); last=${last:-0}
+  last=$(cat "$d/$stamp" 2>/dev/null); [[ $last =~ ^[0-9]+$ ]] || last=0
   if (( now - last < WATCH_NOTIFY_GAP )); then watch__event notify "skipped (one already shown $(( (now - last) / 60 )) min ago): $text"; return 0; fi
-  printf '%s' "$now" > "$d/last-notify"
+  printf '%s' "$now" > "$d/$stamp"
   watch__event notify "$text"
   if [[ -n ${NETFIX_WATCH_NOTIFY:-} ]]; then
     "$NETFIX_WATCH_NOTIFY" "$text"
@@ -492,6 +494,52 @@ watch__incident_fold() {   # DIR REASON
   echo "$line" >> "$dir/events"; echo "$line" >> "$dir/summary.txt"
   W_INCIDENT=$dir
   watch__event incident "$(watch__state_text "$W_STATE") since $(watch__hm "$t0") — folded into $dir ($why)"
+}
+
+# watch__dhcp_probe — runs once, WATCH_DHCP_PROBE s into an outage (a timer
+# set by the state change, not a poll). If the ring shows the router answering
+# this Mac's DHCP (Offer/ACK to its MAC) and the Mac ignoring it — the 8/10 Dec
+# 2026 bug — save IPConfiguration's info/debug log now (macOS discards it
+# within minutes) and tell Mack to run netfix while it is still happening.
+# Every attempt is rate-limited (one per WATCH_PROBE_GAP, hit or not: a
+# flapping link must not re-read the ring each time), a saved log to one per
+# WATCH_INCIDENT_GAP; the incident copies the newest one. Its notification has
+# its own stamp, so it doesn't swallow the incident's.
+WATCH_PROBE_GAP=${NETFIX_WATCH_PROBE_GAP:-600}
+watch__dhcp_probe() {
+  local d now from f out ign mac last log rc
+  declare -F dhcp_pcap_classify >/dev/null || return 0
+  d=$(watch_dir); now=$(watch__now); from=$(( now - 180 ))
+  last=$(cat "$d/last-probe" 2>/dev/null)
+  [[ $last =~ ^[0-9]+$ ]] && (( now - last < WATCH_PROBE_GAP )) && return 0
+  last=$(cat "$d/last-ipconf" 2>/dev/null)
+  [[ $last =~ ^[0-9]+$ ]] && (( now - last < WATCH_INCIDENT_GAP )) && return 0
+  mac=$(cat "$d/mac" 2>/dev/null)
+  [[ -n $mac ]] || return 0
+  printf '%s' "$now" > "$d/last-probe"
+  f="$RUN_DIR/probe.pcap"
+  trap '' USR1                       # we flush the ring ourselves
+  watch_pcap_window "$from" "$now" "$f"; rc=$?
+  trap watch__capture_restart USR1
+  (( rc == 0 )) || { rm -f "$f"; return 0; }
+  out=$(bg_timeout 20 dhcp_pcap_classify "$f" "$mac" "$now" "" "" "$from" 2>/dev/null); rm -f "$f"
+  ign=$(awk -F= '$1 == "ignored" { print $2; exit }' <<<"$out")
+  [[ $ign =~ ^[0-9]+$ ]] && (( ign > 0 )) || return 0
+  printf '%s' "$now" > "$d/last-ipconf"
+  mkdir -p "$d/ipconf"
+  log="$d/ipconf/$(printf '%(%Y-%m-%d_%H%M%S)T' "$now").log"
+  {
+    echo "# $(watch__ts "$now"): $W_IFC $(watch__state_text "$W_STATE") for $(( now - W_BAD_SINCE )) s; DHCP on the wire, last 3 min:"
+    printf '%s\n' "$out"
+    echo; echo "# log show --last 5m --info --debug --predicate 'subsystem == \"com.apple.IPConfiguration\"'"
+    bg_timeout 60 log show --last 5m --info --debug --style compact --predicate 'subsystem == "com.apple.IPConfiguration"' 2>&1 \
+      | grep -vE '^(Timestamp|Filtering the log)'
+  } > "$log" 2>&1
+  W_IPCONF=$log
+  local logs=(); mapfile -t logs < <(compgen -G "$d/ipconf/*.log" | sort)
+  local i; for (( i = 0; i < ${#logs[@]} - WATCH_MAX_INCIDENTS; i++ )); do rm -f -- "${logs[i]}"; done
+  watch__event dhcp "the router answered this Mac's DHCP and the Mac ignored $ign answer(s); IPConfiguration log saved in $log"
+  watch__notify "this Mac is ignoring the router's DHCP answers — run netfix now (logs saved)" last-notify-probe
 }
 
 # watch__incident — the bad state outlived the settle time: save evidence.
@@ -570,6 +618,10 @@ watch__incident() {
     [[ -n $rpt ]] && echo "report: $rpt"
     echo "packets: $dir/ring.pcap  (open in Wireshark, or: netfix --pcap $dir/ring.pcap)"
   } > "$dir/summary.txt"
+  if [[ -n $W_IPCONF && -s $W_IPCONF ]]; then
+    cp "$W_IPCONF" "$dir/ipconfiguration.log" \
+      && echo "IPConfiguration debug log from when the Mac ignored the router's answers: $dir/ipconfiguration.log" >> "$dir/summary.txt"
+  fi
   watch__children_cpu
   echo "incident_cpu_s=$(awk -v a="$c0" -v b="$W_CCPU" 'BEGIN { printf "%.2f", b - a }')" >> "$dir/meta"
   watch__notify "lost internet at $(watch__hm "$t0") — evidence saved, run netfix"
@@ -591,7 +643,7 @@ watch__recovered() {   # STATE (ok | v6only)
   else
     watch__event recovered "after $(watch__dur "$dur") (too short for an incident) — $st"
   fi
-  W_INCIDENT='' W_BAD_SINCE=0 W_DEADLINE=0
+  W_INCIDENT='' W_BAD_SINCE=0 W_DEADLINE=0 W_PROBE_AT=0 W_IPCONF=''
 }
 
 # watch__evaluate — query, react to transitions.
@@ -628,7 +680,9 @@ watch__evaluate() {
   fi
   [[ $new != "$W_STATE" ]] && watch__event state "$W_IFC: $(watch__state_text "$new")"
   if watch__is_bad "$new"; then
-    if (( ! W_BAD_SINCE )); then W_BAD_SINCE=$now W_DEADLINE=$(( now + WATCH_SETTLE )); fi
+    if (( ! W_BAD_SINCE )); then
+      W_BAD_SINCE=$now W_DEADLINE=$(( now + WATCH_SETTLE )) W_PROBE_AT=$(( now + WATCH_DHCP_PROBE ))
+    fi
     (( W_EPISODE )) || W_EPISODE=$now
   elif [[ $new == ok || $new == v6only ]]; then
     if (( W_BAD_SINCE )); then watch__recovered "$new"; fi
@@ -636,7 +690,7 @@ watch__evaluate() {
   else   # nolink / gone: not an outage netfix can explain
     if (( W_BAD_SINCE )) && [[ -z $W_INCIDENT ]]; then
       watch__event state "not an outage: $(watch__state_text "$new") before $WATCH_SETTLE s passed"
-      W_BAD_SINCE=0 W_DEADLINE=0
+      W_BAD_SINCE=0 W_DEADLINE=0 W_PROBE_AT=0
     fi
     (( W_EPISODE )) || W_EPISODE=$now
   fi
@@ -694,6 +748,10 @@ watch_daemon() {
     if (( W_DIRTY )); then t=2
     elif (( W_BAD_SINCE )) && [[ -z $W_INCIDENT ]]; then t=$(( W_DEADLINE - now )); (( t < 1 )) && t=1
     else t=$WATCH_HEARTBEAT; fi
+    # The one-shot DHCP probe of this outage (set when it began; no polling).
+    if (( W_PROBE_AT && ! W_DIRTY && W_PROBE_AT - now < t )); then
+      t=$(( W_PROBE_AT - now )); (( t < 1 )) && t=1
+    fi
     tstart=$now
     IFS= read -r -t "$t" line <&"${W_SC[0]}"; rc=$?
     now=${EPOCHSECONDS:-$(watch__now)}
@@ -713,6 +771,10 @@ watch_daemon() {
     fi
     if ! watch__evaluate; then watch__scutil_failed "stopped answering"; continue; fi
     watch__scutil_ok
+    if (( W_PROBE_AT && now >= W_PROBE_AT )); then
+      W_PROBE_AT=0
+      watch__is_bad "$W_STATE" && watch__dhcp_probe
+    fi
     if (( W_BAD_SINCE )) && [[ -z $W_INCIDENT ]] && (( now >= W_DEADLINE )) && watch__is_bad "$W_STATE"; then
       watch__incident
       watch__status_write

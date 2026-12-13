@@ -456,7 +456,7 @@ dhcp__why() {
   local n=$(( ${DHCP_PC[discover]:-0} + ${DHCP_PC[request]:-0} ))
   case $1 in
     DHCP_REPLIES_DROPPED)
-      printf '%s' "The router IS answering: ${DHCP_PC[server]:-it} answered this Mac $(( ${DHCP_PC[offer]:-0} + ${DHCP_PC[ack]:-0} )) time(s)${DHCP_PC[offer_ip]:+ (giving it ${DHCP_PC[offer_ip]})}${DHCP_PC[lat_max]:+, each within ${DHCP_PC[lat_max]} ms of being asked}, and those answers reached this Mac's network card, but the Mac's DHCP client never acted on them. This is a fault inside this Mac, NOT the router — other devices (your phone) working proves nothing here. Suspects: AdGuard's or Cisco Secure Client's network filter, or a macOS bug after sleep. A reboot cures it." ;;
+      printf '%s' "The router IS answering: ${DHCP_PC[server]:-it} answered this Mac $(( ${DHCP_PC[offer]:-0} + ${DHCP_PC[ack]:-0} )) time(s)${DHCP_PC[offer_ip]:+ (giving it ${DHCP_PC[offer_ip]})}${DHCP_PC[lat_max]:+, each within ${DHCP_PC[lat_max]} ms of being asked}, and those answers reached this Mac's network card, but the Mac's DHCP client never acted on them. This is a fault inside this Mac, NOT the router — other devices (your phone) working proves nothing here. Suspects: AdGuard's or Cisco Secure Client's network filter, or a macOS bug after sleep. netfix works through it without a reboot: re-arming the DHCP client, resetting the interface, restarting configd and the network extensions, then a temporary static IP." ;;
     DHCP_NO_OFFER)
       printf '%s' "This Mac asked for an address $n time(s) and nothing came back — the router (or Wi-Fi access point / hotspot) isn't answering DHCP. The Mac's side is fine; the problem is on the router's side." ;;
     DHCP_CLIENT_SILENT)
@@ -889,7 +889,7 @@ dhcp__check_static() {
     return 1
   fi
   warn "netfix's TEMPORARY static IP is on$since: $addr, router ${DHCP_SV[static_router]:-?} (stopgap for the DHCP bug)"
-  warn "reboot the Mac when you can, then run 'netfix --restore-dhcp' to go back to automatic (DHCP)"
+  warn "run 'netfix --restore-dhcp' within a day to go back to automatic (DHCP); if DHCP fails again, run netfix"
   return 0
 }
 
@@ -901,6 +901,7 @@ dhcp__renew() {   # IF RELEASE(0|1)
   if (( ! NETFIX_DRYRUN )); then rm -f "$RUN_DIR/dhcp-fix.pcap"{,.end}; dhcp__cap_start "$ifc" "$RUN_DIR/dhcp-fix.pcap"; fi
   if (( rel )); then
     if ! change "drop $ifc's current address" sudo ipconfig set "$ifc" NONE; then dhcp__cap_stop; return 1; fi
+    : > "$RUN_DIR/dhcp-rearmed"   # the DHCP client was restarted from scratch this run
     (( NETFIX_DRYRUN )) || sleep 2
   fi
   if ! change "ask the router for a fresh address on $ifc" sudo ipconfig set "$ifc" DHCP; then
@@ -930,6 +931,110 @@ dhcp_fix_release_renew() {
   dhcp__renew "$ifc" 1
 }
 
+# ─── no-reboot recovery (DHCP_REPLIES_DROPPED, MAC_INBOUND_DROPPED,
+# MAC_PROBES_NOT_SENT) ────────────────────────────────────────────────────────
+# The router answers and the answers reach the Wi-Fi, but something inside
+# the Mac loses them. Each rung below resets one more layer of the Mac's own
+# stack, gentlest first: the DHCP client (re-arm), the interface (bounce),
+# configd, the network extensions (60-intercept), then a static copy of the
+# router's last answer. The driver's re-check after each rung is the proof.
+
+# dhcp__svc_is_dhcp IF — the interface's network service is configured by DHCP
+# (not Manual, not netfix's own temporary static IP, not manual-with-DHCP-
+# router). `ipconfig set IF DHCP` on a manual service would leave the
+# interface on DHCP while networksetup still says Manual.
+dhcp__svc_is_dhcp() {
+  local svc m k
+  svc=$(dhcp__service "$1")
+  [[ -n $svc ]] && read -r m _ <<<"$(dhcp__ns_info "$svc")"
+  if [[ -z ${m-} || $m == off || $m == unknown ]]; then
+    k=$(fact ipv4_kind); [[ $k == manual ]] && m=manual
+  fi
+  if [[ ${m-} == manual || ${m-} == manualdhcp || ${m-} == bootp ]]; then
+    note "${svc:-$1} is set up by hand ($m), not by DHCP: leaving its DHCP client alone"; return 1
+  fi
+  return 0
+}
+
+# Re-arm the DHCP client even when the Mac still shows an address (release+
+# renew refuses then): on 10 Dec 2026 the router ACKed every request at the
+# Mac's own address while the client kept asking. Skipped when release+renew
+# already restarted the client from scratch this run.
+dhcp_fix_rearm() {
+  local ifc a; ifc=$(dhcp__iface)
+  if [[ -e $RUN_DIR/dhcp-rearmed ]]; then
+    note "the DHCP client was already restarted from scratch this run"; return 1
+  fi
+  dhcp__svc_is_dhcp "$ifc" || return 1
+
+  a=$(dhcp__ifaddr "$ifc"); a=${a%% *}
+  confirm "Restart this Mac's DHCP client on $ifc from scratch (${a:+drops $a and }asks the router again; a few seconds offline)?" || return 1
+  dhcp__renew "$ifc" 1
+}
+
+# Take the interface down and up: clears the interface's addresses, its
+# autoconfiguration state and the per-interface socket/filter state a Wi-Fi
+# power toggle may keep. Works on Ethernet too.
+dhcp_fix_bounce_iface() {
+  local ifc; ifc=$(dhcp__iface)
+  [[ $ifc =~ ^en[0-9]+$ ]] || return 1
+  confirm "Take $ifc down and back up (resets its addresses; the network drops for ~10 s)?" || return 1
+  need_sudo "take $ifc down and back up" || return 1
+  change "take $ifc down" sudo ifconfig "$ifc" down || return 1
+  (( NETFIX_DRYRUN )) || sleep 2
+  if ! change "bring $ifc back up" sudo ifconfig "$ifc" up; then
+    (( NETFIX_DRYRUN )) || sleep 1
+    if ! change "bring $ifc back up (second try)" sudo ifconfig "$ifc" up; then
+      bad "$ifc may still be DOWN"
+      tell "Bring the network interface back up: run 'sudo ifconfig $ifc up' (or turn Wi-Fi off and on from the menu bar)."
+      return 0
+    fi
+  fi
+  (( NETFIX_DRYRUN )) && return 0
+  # Watch the exchange that follows, so the re-check judges it from the wire.
+  rm -f "$RUN_DIR/dhcp-fix.pcap"{,.end}; dhcp__cap_start "$ifc" "$RUN_DIR/dhcp-fix.pcap"
+  info "  ${_D}… waiting for $ifc to rejoin and get an address (up to 30 s)${_N}"
+  # Any real address counts: a Manual service never shows a DHCP "BOUND".
+  if wait_until 30 dhcp__has_ipv4 "$ifc"; then
+    local got; got=$(dhcp__ifaddr "$ifc"); ok "$ifc is back with ${got%% *}"
+    dhcp__cap_stop; rm -f "$RUN_DIR/dhcp-fix.pcap"{,.end}
+  else
+    sleep 1; dhcp__cap_stop; date +%s > "$RUN_DIR/dhcp-fix.pcap.end"
+    warn "$ifc is up again but has no address after 30 s"
+  fi
+  return 0
+}
+
+dhcp__configd_pid() { pgrep -x configd 2>/dev/null | head -1; }
+dhcp__configd_new() { local p; p=$(dhcp__configd_pid); [[ -n $p && $p != "$1" ]]; }
+dhcp__has_ipv4() { local a; a=$(dhcp__ifaddr "$1"); a=${a%% *}; [[ -n $a && $a != 169.254.* ]]; }
+
+# Restart configd, which runs macOS's DHCP client (IPConfiguration) and the
+# whole network configuration: launchd starts it again at once and it
+# rebuilds every interface's addresses, routes and DNS from scratch.
+dhcp_fix_restart_configd() {
+  local ifc old got; ifc=$(dhcp__iface)
+  old=$(dhcp__configd_pid)
+  info "  configd is the part of macOS that runs the DHCP client and sets up addresses, routes and DNS."
+  info "  Restarting it rebuilds all of that from scratch; the network blinks for a few seconds, apps keep running."
+  confirm "Restart configd (macOS's network configuration service; the network blinks for a few seconds)?" || return 1
+  need_sudo "restart configd" || return 1
+  change "restart configd (SIGTERM; launchd starts it again at once)" sudo killall -TERM configd || return 1
+  (( NETFIX_DRYRUN )) && return 0
+  if wait_until 15 dhcp__configd_new "$old"; then
+    note "configd is back (pid ${old:-?} → $(dhcp__configd_pid))"
+  else
+    warn "configd hasn't come back with a new process yet (launchd normally restarts it within a second)"
+  fi
+  info "  ${_D}… waiting for $ifc to get its address back (up to 30 s)${_N}"
+  if wait_until 30 dhcp__has_ipv4 "$ifc"; then
+    got=$(dhcp__ifaddr "$ifc"); ok "configd restarted; $ifc has ${got%% *}"
+  else
+    warn "configd restarted but $ifc has no address after 30 s"
+  fi
+  return 0
+}
+
 # Prefer 10-link's toggle (bounded, retries, never leaves Wi-Fi off). The
 # fallback is bounded too, retries "on" once, and once Wi-Fi has been turned
 # off it always returns 0 so netfix re-checks (and sees LINK_WIFI_OFF if the
@@ -957,13 +1062,50 @@ dhcp_fix_toggle_wifi() {
   return 0
 }
 
-# DHCP_REPLIES_DROPPED stopgap: use exactly what the router offered, statically.
+# dhcp__reply_facts IF — make sure the dhcp_offer_* facts hold the router's
+# newest answer (Offer or ACK: on 10 Dec 2026 there were only ACKs, to
+# INIT-REBOOT requests) to this Mac: the check's facts, else a capture made
+# this run (a fix's, or the check's listen), else the recorder's ring (last
+# 30 min, this boot). Returns 1 if there is none.
+dhcp__reply_facts() {
+  local ifc=$1 mac f k srv
+  dhcp__is_ip "$(fact dhcp_offer_ip)" && return 0
+  mac=$(dhcp__mac "$ifc")
+  for f in "$RUN_DIR/dhcp-fix.pcap" "$RUN_DIR/dhcp-used.pcap" "$RUN_DIR/dhcp-live.pcap"; do
+    [[ -s $f ]] || continue
+    if dhcp__pc_load "$f" "$mac" "$(cat "$f.end" 2>/dev/null)" "" "$(fact gateway)" && dhcp__is_ip "${DHCP_PC[offer_ip]-}"; then
+      dhcp__pc_facts; note "using the router's answer captured during this run"; return 0
+    fi
+  done
+  if ! dhcp__is_ip "${DHCP_HX[offer_ip]-}"; then
+    srv=$(fact dhcp_server); [[ -n $srv ]] || srv=${DHCP_S[server]:-$(fact gateway)}
+    dhcp__history "$ifc" "$mac" "$srv"
+  fi
+  dhcp__is_ip "${DHCP_HX[offer_ip]-}" || return 1
+  for k in offer_ip offer_mask offer_router offer_dns; do
+    [[ -n ${DHCP_HX[$k]-} ]] && fact_set "dhcp_$k" "${DHCP_HX[$k]}"
+  done
+  [[ -n ${DHCP_HX[server_mac]-} ]] && fact_set dhcp_server_mac "${DHCP_HX[server_mac]}"
+  note "using the router's last answer from netfix's background recorder"
+  return 0
+}
+
+# Stopgap: use exactly what the router last answered this Mac, statically.
+# For MAC_* this also moves the address from the DHCP client to a manual
+# configuration, a different path through configd.
 dhcp_fix_static_from_offer() {
   local ifc svc ip mk rt dns ns f dir
   ifc=$(dhcp__iface); svc=$(dhcp__service "$ifc")
+  # MAC_*: only when the Mac has lost its address. While it holds one, a static
+  # copy of it changes nothing, and it would outlive the lease (the router may
+  # later hand that address to another device).
+  if [[ ${VERDICT-} == MAC_* ]] && dhcp__has_ipv4 "$ifc"; then
+    note "the Mac still holds an address on $ifc: a static copy of it wouldn't change anything"; return 1
+  fi
+  dhcp__reply_facts "$ifc" || { note "no answer from the router to this Mac was captured (live or by the recorder): nothing to copy"; return 1; }
   ip=$(fact dhcp_offer_ip); mk=$(fact dhcp_offer_mask); rt=$(fact dhcp_offer_router); dns=$(fact dhcp_offer_dns)
   if [[ -z $svc ]] || ! dhcp__is_ip "$ip" || ! dhcp__is_ip "$mk" || ! dhcp__is_ip "$rt"; then
-    note "no captured offer to copy (need the router's IP, mask and router)"; return 1
+    note "no captured answer to copy (need the router's IP, mask and router)"; return 1
   fi
   [[ -n $dns ]] || dns=$rt
   if [[ $(fact dhcp_offer_disagree) == 1 ]]; then
@@ -975,8 +1117,8 @@ dhcp_fix_static_from_offer() {
   if [[ -f $(dhcp__static_file) && $(dhcp__ns_info "$svc") == manual* ]]; then
     note "a netfix static IP is already set"; return 1
   fi
-  info "  The router offered $ip / $mk, router $rt, DNS $dns, but this Mac ignores it."
-  info "  Stopgap: set exactly that by hand on $svc until you can reboot."
+  info "  The router's last answer to this Mac gave it $ip / $mk, router $rt, DNS $dns."
+  info "  Stopgap: set exactly that by hand on $svc, so the Mac stops depending on its DHCP client."
   confirm "Set a TEMPORARY static IP on $svc ($ip, router $rt, DNS $dns)?" || return 1
   need_sudo "set a temporary static IP" || return 1
   read -r ns _ <<<"$(dhcp__ns_info "$svc")"
@@ -998,17 +1140,39 @@ dhcp_fix_static_from_offer() {
   # shellcheck disable=SC2086
   change "set $svc's DNS servers to $dns" sudo networksetup -setdnsservers "$svc" $dns
   (( NETFIX_DRYRUN )) && return 0
-  tell "A TEMPORARY static IP ($ip) is set on $svc to get around this Mac ignoring the router. Reboot the Mac soon — that is the real cure — then run 'netfix --restore-dhcp' to go back to automatic (DHCP). Don't leave it for days: the router may give $ip to another device."
-  tell "If you take the laptop to another network (hotspot, campus) before rebooting, run 'netfix --restore-dhcp' first."
+  # Let configd apply it before the driver re-checks (else the re-check races it).
+  wait_until 10 dhcp__has_ipv4 "$ifc" || warn "$ifc doesn't show $ip yet"
+  tell "A TEMPORARY static IP ($ip) is set on $svc to get around this Mac ignoring the router. Undo it with 'netfix --restore-dhcp' (back to automatic DHCP) within a day: the router may give $ip to another device. If DHCP fails again after that, run netfix again."
+  tell "If you take the laptop to another network (hotspot, campus), run 'netfix --restore-dhcp' first."
+  # Not left in place unless it helps: the driver undoes it if the re-check
+  # right after this still fails at the address/router layer it was meant to
+  # fix. A later-layer fault (DNS, AdGuard, HTTP) keeps it: it did its job.
+  undo_if_still_broken dhcp__static_undo 'DHCP_*|MAC_*|ROUTE_*'
+  return 0
+}
+
+# Undo a static IP that didn't help (driver: the re-check after it failed).
+dhcp__static_undo() {
+  warn "the temporary static IP didn't bring the network back; undoing it"
+  if dhcp__restore; then
+    if [[ -f $RUN_DIR/todo ]]; then   # its "undo it later" instructions are moot now
+      grep -v -F -e 'A TEMPORARY static IP (' -e "run 'netfix --restore-dhcp' first" "$RUN_DIR/todo" > "$RUN_DIR/todo.tmp"
+      mv -f "$RUN_DIR/todo.tmp" "$RUN_DIR/todo"
+    fi
+    ok "netfix's temporary static IP is undone (back to how it was)"
+  else
+    bad "netfix couldn't undo its temporary static IP"
+    tell "netfix's temporary static IP is still set and didn't help: run 'netfix --restore-dhcp'."
+  fi
   return 0
 }
 
 dhcp_fix_tell_reboot() {
   case ${VERDICT-} in
     DHCP_REPLIES_DROPPED|MAC_INBOUND_DROPPED|MAC_PROBES_NOT_SENT)
-      tell "This Mac is losing the network's answers inside itself (the router and the internet provider are fine). This exact failure has needed a reboot every time so far (8 Dec and 10 Dec 2026), so if the steps above didn't fix it, save your work and reboot the Mac — don't power-cycle the router or modem, it won't help. After the reboot run 'netfix --postmortem' so the cause gets recorded." ;;
+      tell "This Mac is losing the network's answers inside itself (the router and the internet provider are fine, so don't power-cycle them). Everything netfix can do without a restart has failed: see the steps above. Only as a last resort, save your work and restart the Mac; first keep this run's report (the evidence is in it), and after the restart run 'netfix --postmortem' so the cause gets recorded." ;;
     *)
-      tell "This Mac's DHCP client is stuck (it's not the router). Save your work and reboot the Mac; then run 'netfix --postmortem' so the cause gets recorded." ;;
+      tell "This Mac's DHCP client is stuck (it's not the router) and the fixes above didn't free it. Only as a last resort, save your work and restart the Mac; then run 'netfix --postmortem' so the cause gets recorded." ;;
   esac
   return 3
 }
@@ -1126,7 +1290,7 @@ dhcp__restore() {
   if wait_until 20 dhcp__bound "$ifc"; then
     local a; a=$(dhcp__ifaddr "$ifc"); ok "$svc is back on DHCP with ${a%% *}"
   else
-    warn "$svc is back on DHCP but has no address yet — if it stays that way, run 'netfix' (or reboot first if you haven't)"
+    warn "$svc is back on DHCP but has no address yet — if it stays that way, run 'netfix'"
   fi
   return 0
 }
@@ -1195,24 +1359,79 @@ dhcp_evidence() {
   log_since 1800 "$(dhcp__log_pred "$ifc")" | tail -300
 }
 
+# dhcp__stack_dump IF MINUTES — the Mac-side state that decides whether a
+# DHCP answer (or any answer) reaches its program. No sudo. Used before the
+# first fix (the fixes destroy it) and live in the report.
+dhcp__stack_dump() {
+  local ifc=$1 min=$2
+  echo "### ifconfig -v $ifc   (eflags: look for AUTOCONFIGURING)"
+  bg_timeout 5 ifconfig -v "$ifc" 2>&1
+  echo; echo "### UDP port 68 sockets (netstat -anv -p udp: Recv-Q > 0 = answers waiting unread; pid = who holds it)"
+  bg_timeout 10 netstat -anv -p udp 2>&1 | awk 'NR <= 2 || $4 ~ /[.:]68$/'
+  echo "(configd holds UDP 68 only while a DHCP exchange is running)"
+  echo; echo "### sysctl net.cfil   (content filters: active_count, sock_attached_count)"
+  bg_timeout 5 sysctl net.cfil 2>&1
+  echo; echo "### scutil --nwi"
+  bg_timeout 5 scutil --nwi 2>&1
+  echo; echo "### ipconfig getsummary $ifc"
+  bg_timeout 5 ipconfig getsummary "$ifc" 2>&1
+  echo; echo "### IPConfiguration log (info + debug), last $min min, newest 400 lines"
+  bg_timeout 30 log show --last "${min}m" --info --debug --style compact \
+    --predicate 'subsystem == "com.apple.IPConfiguration"' 2>&1 \
+    | grep -vE '^(Timestamp|Filtering the log)' | tail -400
+}
+
+DHCP_SNAP_CODES=" DHCP_REPLIES_DROPPED DHCP_CLIENT_SILENT DHCP_NO_ADDRESS MAC_INBOUND_DROPPED MAC_PROBES_NOT_SENT "
+# Pre-fix hook (driver): snapshot before the first rung changes anything. The
+# IPConfiguration debug log is gone within minutes; the sockets on port 68
+# and the interface flags are gone after the first renew.
+dhcp_prefix_snapshot() {
+  [[ $DHCP_SNAP_CODES == *" ${1-} "* ]] || return 0
+  { echo "taken $(date '+%Y-%m-%d %H:%M:%S') for ${1}, before any fix"; echo
+    dhcp__stack_dump "$(dhcp__iface)" 10; } > "$RUN_DIR/prefix-snapshot.txt" 2>&1
+}
+
+dhcp_ev_stack() {
+  local ifc; ifc=$(dhcp__iface)
+  if [[ -s $RUN_DIR/prefix-snapshot.txt ]]; then
+    echo "##### BEFORE the first fix"
+    cat "$RUN_DIR/prefix-snapshot.txt"
+    echo; echo "##### NOW (after the fixes)"
+    dhcp__stack_dump "$ifc" 3
+  else
+    dhcp__stack_dump "$ifc" 10
+  fi
+}
+
 # ─── registration ────────────────────────────────────────────────────────────
 register_check 200 dhcp dhcp_check "IPv4 address and DHCP lease"
 
 register_fix DHCP_REPLIES_DROPPED 10 dhcp_fix_renew          "renew the DHCP lease (watching the exchange)"
 register_fix DHCP_REPLIES_DROPPED 15 dhcp_fix_release_renew  "release and renew the DHCP lease"
+register_fix DHCP_REPLIES_DROPPED 16 dhcp_fix_rearm          "restart the DHCP client from scratch (asks first)"
 register_fix DHCP_REPLIES_DROPPED 20 dhcp_fix_toggle_wifi    "turn Wi-Fi off and on"
-register_fix DHCP_REPLIES_DROPPED 40 dhcp_fix_static_from_offer "temporary static IP copied from the router's offer (asks first)"
-register_fix DHCP_REPLIES_DROPPED 90 dhcp_fix_tell_reboot    "tell you to reboot the Mac"
+register_fix DHCP_REPLIES_DROPPED 22 dhcp_fix_bounce_iface   "take the network interface down and up (asks; admin)"
+register_fix DHCP_REPLIES_DROPPED 45 dhcp_fix_restart_configd "restart configd, macOS's network configuration service (asks; admin)"
+register_fix DHCP_REPLIES_DROPPED 60 dhcp_fix_static_from_offer "temporary static IP copied from the router's last answer (asks first)"
+register_fix DHCP_REPLIES_DROPPED 90 dhcp_fix_tell_reboot    "last resort: tell you to restart the Mac"
 
 # Incoming packets lost inside the Mac (30-route / 40-internet): the same
-# Mac-side family as DHCP_REPLIES_DROPPED; 60-intercept adds AdGuard + Cisco.
-register_fix MAC_INBOUND_DROPPED 90 dhcp_fix_tell_reboot     "tell you to reboot the Mac"
-register_fix MAC_PROBES_NOT_SENT 90 dhcp_fix_tell_reboot     "tell you to reboot the Mac"
+# Mac-side family as DHCP_REPLIES_DROPPED, so the same no-reboot ladder;
+# 60-intercept adds AdGuard (18), Cisco (35) and the network extensions (50).
+for _c in MAC_INBOUND_DROPPED MAC_PROBES_NOT_SENT; do
+  register_fix "$_c" 16 dhcp_fix_rearm            "restart the DHCP client from scratch (asks first)"
+  register_fix "$_c" 22 dhcp_fix_bounce_iface     "take the network interface down and up (asks; admin)"
+  register_fix "$_c" 45 dhcp_fix_restart_configd  "restart configd, macOS's network configuration service (asks; admin)"
+  register_fix "$_c" 60 dhcp_fix_static_from_offer "temporary static IP copied from the router's last answer (asks first)"
+  register_fix "$_c" 90 dhcp_fix_tell_reboot      "last resort: tell you to restart the Mac"
+done
+unset _c
 
 register_fix DHCP_CLIENT_SILENT 10 dhcp_fix_renew           "renew the DHCP lease (watching the exchange)"
 register_fix DHCP_CLIENT_SILENT 15 dhcp_fix_release_renew    "release and renew the DHCP lease"
 register_fix DHCP_CLIENT_SILENT 20 dhcp_fix_toggle_wifi      "turn Wi-Fi off and on"
-register_fix DHCP_CLIENT_SILENT 90 dhcp_fix_tell_reboot      "tell you to reboot the Mac"
+register_fix DHCP_CLIENT_SILENT 45 dhcp_fix_restart_configd  "restart configd, macOS's network configuration service (asks; admin)"
+register_fix DHCP_CLIENT_SILENT 90 dhcp_fix_tell_reboot      "last resort: tell you to restart the Mac"
 
 register_fix DHCP_NO_OFFER 10 dhcp_fix_renew                 "renew the DHCP lease (watching the exchange)"
 register_fix DHCP_NO_OFFER 20 dhcp_fix_toggle_wifi           "turn Wi-Fi off and on"
@@ -1232,9 +1451,11 @@ register_fix DHCP_MANUAL_MISCONFIG 10 dhcp_fix_manual_to_dhcp "switch the networ
 register_fix DHCP_NO_ADDRESS 10 dhcp_fix_renew               "renew the DHCP lease (watching the exchange)"
 register_fix DHCP_NO_ADDRESS 15 dhcp_fix_release_renew       "release and renew the DHCP lease"
 register_fix DHCP_NO_ADDRESS 20 dhcp_fix_toggle_wifi         "turn Wi-Fi off and on"
-register_fix DHCP_NO_ADDRESS 90 dhcp_fix_tell_reboot         "tell you to reboot the Mac"
+register_fix DHCP_NO_ADDRESS 90 dhcp_fix_tell_reboot         "last resort: tell you to restart the Mac"
 
 register_evidence 200 dhcp_evidence "IPv4 / DHCP (lease, configd log, captures)"
+register_evidence 205 dhcp_ev_stack "Mac-side receive path (interface flags, UDP 68 sockets, content filters, IPConfiguration log; before the first fix and now)"
+register_pre_fix dhcp_prefix_snapshot
 
 register_command pcap dhcp_cmd_pcap "FILE [--mac MAC]  read a saved capture's DHCP exchange and say who's at fault"
 register_command restore-dhcp dhcp_cmd_restore "undo a temporary static IP set by netfix (back to DHCP)"

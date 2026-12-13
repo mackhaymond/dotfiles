@@ -43,7 +43,11 @@ export PATH
 NETFIX_LIB=${NETFIX_LIB:-$HOME/.local/lib/netfix}
 STATE_DIR=${NETFIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/netfix}
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/netfix.XXXXXX")
-trap 'rm -rf "$RUN_DIR"' EXIT   # script-local; dies with this process
+# Only this process may delete it: bash 5 runs an inherited EXIT trap in a
+# background subshell that is SIGTERMed before its first command (every
+# bg_timeout killer), which wiped RUN_DIR mid-run.
+_NETFIX_PID=$BASHPID
+trap '[[ $BASHPID == "$_NETFIX_PID" ]] && rm -rf "$RUN_DIR"' EXIT
 
 # Environment presets are honored (tests: NETFIX_DRYRUN=1, NETFIX_ASSUME=no).
 NETFIX_MODE=fix NETFIX_DRYRUN=${NETFIX_DRYRUN:-0} NETFIX_ASSUME=${NETFIX_ASSUME:-} VERBOSE=${VERBOSE:-0} WANT_REPORT=0
@@ -150,19 +154,28 @@ diagnose() {
 
 # fix_ladder CODE — run untried fixes for CODE until one changes something.
 # Returns 0 when a fix changed something (re-diagnose), 1 when none did.
-declare -A TRIED=()
+# A fix that acted (rc 0) or told Mack what to do (rc 3) runs once per run,
+# whatever code it is registered under: when the verdict flips between codes
+# that share rungs (MAC_INBOUND_DROPPED ↔ DHCP_REPLIES_DROPPED ↔
+# MAC_PROBES_NOT_SENT), configd is not restarted twice. One that didn't apply
+# (rc 1) may still apply under the next code.
+# Known gap (review, left as is): RAN is global, so under --force a fix the
+# generic ANY ladder already ran is skipped when the real verdict's ladder
+# lists it too (e.g. AdGuard restarted once, not again for HTTP_APP_PATH).
+declare -A TRIED=() RAN=()
+LAST_FIX_FUNC='' LAST_FIX_DESC='' LAST_FIX_CODE=''
 fix_ladder() {
   local code=$1 c p f d rc any=0
   while IFS=$'\t' read -r -u 9 c p f d; do
     [[ $c == "$code" ]] || continue
-    [[ -n ${TRIED[$c:$f]-} ]] && continue
+    [[ -n ${TRIED[$c:$f]-} || -n ${RAN[$f]-} ]] && continue
     TRIED[$c:$f]=1; any=1
     declare -F "$f" >/dev/null || continue
     info "${_B}fix:${_N} $d"
     "$f" 9<&-; rc=$?
     case $rc in
-      0) return 0 ;;
-      3) ;;  # printed instructions for Mack; keep climbing the ladder
+      0) RAN[$f]=1 LAST_FIX_FUNC=$f LAST_FIX_DESC=$d LAST_FIX_CODE=$c; return 0 ;;
+      3) RAN[$f]=1 ;;  # printed instructions for Mack; keep climbing the ladder
       *) note "not applicable" ;;
     esac
   done 9< <(sorted "${_FIXES[@]+"${_FIXES[@]}"}")
@@ -245,21 +258,64 @@ if [[ $NETFIX_MODE == check ]]; then
   finish 1
 fi
 
-rounds=0
-while (( broken && rounds < 10 )); do
+# Snapshot what the fixes are about to destroy (sockets, short-lived logs).
+for _f in "${_PRE_FIX[@]+"${_PRE_FIX[@]}"}"; do
+  declare -F "$_f" >/dev/null && bg_timeout 40 "$_f" "$VERDICT" </dev/null >/dev/null 2>&1
+done
+first_code=$VERDICT
+# Every round consumes at least one untried (code, fix) pair, so the loop ends
+# on its own when the ladders run out (the last-resort tells included); the
+# cap is only a backstop.
+rounds=0 max_rounds=$(( ${#_FIXES[@]} + 1 ))
+while (( broken && rounds < max_rounds )); do
   (( rounds++ ))
   last=$VERDICT
   fix_ladder "$VERDICT" || break
   info "${_D}re-checking…${_N}"
   diagnose; broken=$?
+  # A change that must not outlive a failed re-check (a static IP) is undone,
+  # but only when the re-check still fails at the layer it was meant to fix
+  # (its pattern): a static IP that got DHCP and routing going stays, even if
+  # DNS is the next thing broken.
+  if [[ -s $RUN_DIR/undo-if-broken ]]; then
+    mapfile -t _undo < "$RUN_DIR/undo-if-broken"; rm -f "$RUN_DIR/undo-if-broken"
+    _undone=0
+    for _u in "${_undo[@]}"; do
+      (( broken )) || break
+      IFS=$'\t' read -r _f _pat <<<"$_u"
+      _hit=0
+      if [[ -z $_pat ]]; then _hit=1
+      else
+        IFS='|' read -ra _pats <<<"$_pat"
+        # shellcheck disable=SC2053  # the right side is a glob on purpose
+        for _p in "${_pats[@]}"; do [[ $VERDICT == $_p ]] && _hit=1; done
+      fi
+      (( _hit )) || { note "keeping the change ($_f): the fault now is $VERDICT, past what it fixed"; continue; }
+      declare -F "$_f" >/dev/null && "$_f" 9<&-
+      _undone=1
+    done
+    if (( _undone )); then
+      # The undone change fixed nothing: never credit it in healed.log.
+      LAST_FIX_FUNC='' LAST_FIX_DESC='' LAST_FIX_CODE=''
+      info "${_D}re-checking…${_N}"
+      diagnose; broken=$?
+    fi
+  fi
   (( broken )) && [[ $VERDICT != "$last" ]] && info "${_B}Now:${_N} $VERDICT_WHY  ${_D}[$VERDICT]${_N}"
 done
 
 if (( ! broken )); then
   ok "fixed — every layer passes now."
+  # Learn across incidents: which rung healed which code (never a dry run):
+  # the code the run started with, and the one the winning rung ran under.
+  if [[ -n $LAST_FIX_FUNC ]] && (( ! NETFIX_DRYRUN )); then
+    info "  ${_D}what fixed it: $LAST_FIX_DESC (recorded in $STATE_DIR/healed.log)${_N}"
+    mkdir -p "$STATE_DIR" && printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$first_code" \
+      "$LAST_FIX_CODE" "$LAST_FIX_FUNC" "$LAST_FIX_DESC" >> "$STATE_DIR/healed.log"
+  fi
   finish 0
 fi
 bad "still broken: $VERDICT_WHY"
 [[ $VERDICT == HTTP_APP_PATH ]] || grep -qi 'reboot\|restart the mac' "$RUN_DIR/todo" 2>/dev/null \
-  || tell "If nothing above helped, reboot the Mac, then run 'netfix --postmortem' so the cause gets recorded."
+  || tell "If nothing above helped, restarting the Mac is the last resort; afterwards run 'netfix --postmortem' so the cause gets recorded."
 finish 1
