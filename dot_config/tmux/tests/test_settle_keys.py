@@ -156,8 +156,8 @@ class Keys(ts.Server):
         self.go(a)
         self.key("M-w", "-")
         self.wait(lambda: self.alive(a), False, timeout=20)
+        self.wait(lambda: [e["label"] for e in self.history()], ["fix the #parser"], timeout=10)
         hist = self.history()
-        self.assertEqual([e["label"] for e in hist], ["fix the #parser"])
         self.assertEqual(hist[0]["session"], "main")
         self.assertFalse(hist[0].get("pinned", False))       # the backlog, where ⌘Z reopens
         self.wait(lambda: self.on("#{window_id}"), ret, timeout=10)
@@ -202,7 +202,8 @@ class Keys(ts.Server):
             # A turn kept alive by a blocked Stop is refused.
             (self.blocked_stop("blocked stop"), "settle: still working: turn running"),
             (self.M1, "settle: home"),
-            (shell, "settle: not an agent tab"),
+            # A shell with a command in front, and no client to ask on.
+            (shell, "settle: running sleep · ⌘W closes it"),
         ]
         split = self.agent("main", "idle", "split")
         self.t("split-window", "-d", "-t", split)
@@ -210,7 +211,8 @@ class Keys(ts.Server):
         for wid, why in cases:
             with self.subTest(why=why, wid=wid):
                 n = len(self.toasts())
-                r = self.run_settle("settle", "--client", self.client, "--window", wid)
+                r = self.run_settle("settle", "--client", "/dev/ttys999" if wid == shell else self.client,
+                                    "--window", wid)
                 self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
                 self.assertTrue(self.alive(wid))
                 self.assertEqual(self.toasts()[n:], [why])
@@ -401,6 +403,99 @@ class Keys(ts.Server):
                 self.assertEqual(self.on("#{window_id}"), a)
                 self.assertEqual(self.history(), [])
                 self.assertFalse(any("settle" in t for t in self.toasts()), self.toasts())
+
+    # -- a shell settles too (Mack, 2026-12-12) ---------------------------
+    def shell(self, name, command="/bin/sh"):
+        return self.t("new-window", "-d", "-t", "main:", "-n", name, "-P", "-F", "#{window_id}", command)
+
+    def test_option_w_dash_settles_a_shell_at_its_prompt_and_goes_to_the_returned_one(self):
+        s = self.shell("scratch")
+        # (macOS's /bin/sh shows as bash.)
+        self.wait(lambda: self.t("display", "-p", "-t", s, "#{pane_current_command}") in ("sh", "bash"), True)
+        ret = self.agent("main", "done", "returned one", since=100)
+        self.go(s)
+        self.key("M-w", "-")
+        self.wait(lambda: self.alive(s), False, timeout=20)
+        self.wait(lambda: [e["label"] for e in self.history()], ["scratch"], timeout=10)
+        self.assertFalse(self.history()[0].get("pinned", False))
+        self.wait(lambda: self.on("#{window_id}"), ret, timeout=10)
+        self.wait(lambda: "settled scratch · ⌘Z undoes" in self.toasts(), True, timeout=10)
+
+    def busy_shell(self, name):
+        s = self.shell(name, "sleep 600")
+        self.go(s)
+        self.drawn_quiet()
+        self.screen.clear()
+        self.key("M-w", "-")
+        self.wait(lambda: self.drawn("Settle anyway") and self.drawn("Keep it")
+                  and self.drawn("Running: sleep"), True, timeout=10)
+        self.drawn_quiet()
+        self.assertTrue(self.alive(s))
+        self.assertEqual(self.history(), [])
+        return s
+
+    def test_option_w_dash_on_a_shell_running_a_command_asks_and_s_settles_it(self):
+        s = self.busy_shell("server")
+        self.key("s")
+        self.wait(lambda: self.alive(s), False, timeout=20)
+        self.wait(lambda: [e["label"] for e in self.history()], ["server"], timeout=10)
+        self.wait(lambda: "settled server · ⌘Z undoes" in self.toasts(), True, timeout=10)
+
+    def test_option_w_dash_on_a_shell_running_a_command_k_or_escape_keeps_it(self):
+        for key in ("k", "Escape"):
+            with self.subTest(key=key):
+                s = self.busy_shell(f"server {key}")
+                self.key(key)
+                time.sleep(0.5)
+                self.drawn_quiet()
+                self.key("s")
+                time.sleep(1.0)
+                self.assertTrue(self.alive(s))
+                self.assertEqual(self.on("#{window_id}"), s)
+                self.assertEqual(self.history(), [])
+                self.assertFalse(any("settle" in t for t in self.toasts()), self.toasts())
+
+    def test_a_command_started_after_the_first_look_is_not_killed(self):
+        # The last look reads the command again: --anyway is the only way past.
+        s = self.shell("late", "sleep 600")
+        r = self.run_settle("settle", "--client", "/dev/ttys999", "--window", s, "--let-go")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertTrue(self.alive(s))
+        self.assertEqual(self.toasts()[-1], "settle: running sleep · ⌘W closes it")
+        r = self.run_settle("settle", "--client", "/dev/ttys999", "--window", s, "--anyway")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertFalse(self.alive(s))
+        self.assertEqual(self.toasts()[-1], "settled late · ⌘Z undoes")
+
+    def test_a_script_in_the_foreground_is_not_a_prompt(self):
+        # A running script shows as its interpreter (bash), as a prompt does.
+        s = self.shell("deploy")
+        self.t("send-keys", "-t", s, "sh -c 'sleep 600; :'", "Enter")
+        self.wait(lambda: "sleep 600" in subprocess.run(["ps", "-axo", "command="], capture_output=True,
+                                                         text=True).stdout, True)
+        time.sleep(0.5)
+        r = self.run_settle("settle", "--client", "/dev/ttys999", "--window", s)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertTrue(self.alive(s))
+        self.assertRegex(self.toasts()[-1], r"^settle: running (sh|bash|sleep) · ⌘W closes it$")
+
+    def test_a_shell_with_subagent_tabs_still_linked_is_refused(self):
+        # An agent that just exited: no @agent_state, its child still linked.
+        s = self.shell("was an agent")
+        kid = self.agent("main", "running", "its child", child=s)
+        for more in ((), ("--anyway",)):
+            r = self.run_settle("settle", "--client", "/dev/ttys999", "--window", s, *more)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+            self.assertEqual(self.toasts()[-1], "settle: has subagent tabs · close it the usual way")
+        self.assertTrue(self.alive(s) and self.alive(kid))
+        self.assertEqual(self.history(), [])
+
+    def test_a_tab_with_agent_state_and_no_record_is_not_taken_for_a_shell(self):
+        # (agent-status reads @agent_state, so this cannot be built here: the
+        # guard is that a shell needs BOTH no record and no @agent_state.)
+        src = SETTLE.read_text()
+        self.assertEqual(src.count('[ "$why" = "not an agent tab" ] && [ -z "$astate" ]'), 1)
+        self.assertEqual(src.count('[ "$why" = "not an agent tab" ] && [ -z "$now_state" ]'), 1)
 
     def test_the_key_refuses_a_working_agent(self):
         a = self.agent("main", "running", "still going")

@@ -75,7 +75,7 @@ spaces.conf's ⌥L / ⌥H bindings.
 |---|---|---|
 | ⌘W, ⌘⇧W (prefix x, C-l), the agent menu's x, ⌃S O's c | tmux lands the client (the session's last window, often its home); the last tab of a space asks "close space?" | the client lands FIRST, then the tab closes: the tab it came from, else the next row of the inbox, else the row before it, else tmux's landing. Never the "close space?" box (⌃S O's popup asks none either): the space keeps its home. A split tab survives the close: nobody moves |
 | park (prefix H, ⌥W =), snooze (prefix Z, ⌥W 0), prefix v's range close | tmux lands it; a snooze of the last tab asks | the same landing as a close; never the box |
-| settle (⌥W -) | the next returned agent, else tmux lands it | the next returned agent, else the same landing as a close |
+| settle (⌥W -; an agent or a shell) | the next returned agent, else tmux lands it | the next returned agent, else the same landing as a close |
 | ⌥L / ⌥H | the next / previous agent (or shell) of this space | the next / previous row of the inbox, across spaces, wrapping; from a tab that is no row (a home), the first / last row |
 | ⌘R (prefix k), both views | | on a desk tab (cwd `~/desk` or under it): a new desk tab, as ⌥W / (`desk-new.sh --switch`); in a hidden session: refused with a toast |
 | ⌘E, both views | | claude (⏎) from a desk tab: a new desk tab, as ⌘R there (`agent-launch.sh go`); in a hidden session: refused with a toast before the launcher opens |

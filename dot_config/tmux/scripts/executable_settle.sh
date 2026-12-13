@@ -2,9 +2,10 @@
 # settle.sh — the inbox's two jump keys (spaces.conf's `jump` table; the
 # merged inbox plan, 2026-12-04):
 #
-#   settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go]
+#   settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go] [--anyway]
 #       ⌥W -: SETTLE the tab: an agent that is done with (idle, done or
-#       failed, nothing of its own still out) closes into the ⌘Z backlog
+#       failed, nothing of its own still out), or a SHELL (below), closes
+#       into the ⌘Z backlog
 #       through closed-tabs.sh's own close (close-family: with idle subagents
 #       under it they go too, as one ⌘Z group; with none it is a plain
 #       close) and a toast says `settled <title> · ⌘Z undoes`. The client
@@ -33,8 +34,8 @@
 # Settle REFUSES, with a toast `settle: <why>` and nothing changed:
 #   not a space          the tab is in a hidden session (stash, agents, ...)
 #   home                 a space's home window (prefix Q closes the space)
-#   not an agent tab     agent-status has no record of it: a shell (closed
-#                        the usual way, ⌘W)
+#   not an agent tab     agent-status has no record of a tab that carries
+#                        @agent_state (a shell is not this: below)
 #   has running children agent-status's `family_busy`: a subagent under it,
 #                        at any depth, in its session (what close-family
 #                        closes), is working, asking, paused or starting
@@ -60,6 +61,22 @@
 # silenced by --print), so a refused settle never drops the keep. Only
 # Mack's key in that menu passes --let-go. The menu cannot open (the client
 # is gone): `settle: kept · prefix T lets it go`.
+#
+# A SHELL settles too (Mack, 2026-12-12: "same settle keys should apply to
+# shells as well"): a tab of a space with no @agent_state and no agent-status
+# record, not a home, one pane. At its prompt (pane_current_command is a
+# shell, and that shell itself holds the terminal: a running script shows
+# as bash too) it closes like a done agent: same backlog, same move to the next
+# returned tab, same toast. With a command in the foreground (nvim, a dev
+# server, an agent still starting) it ASKS, as a kept tab does: a menu
+# "Running: <command>", with
+#   s  Settle anyway          settle.sh again with --anyway
+#   k  Keep it                nothing changes (Escape too)
+# and the menu unable to open: `settle: running <command> · ⌘W closes it`.
+# The last look reads the command again: one started meanwhile is not killed
+# without --anyway (`… · not closed`). A tab that still has subagent tabs
+# linked under it (an agent that just exited) is refused: `settle: has
+# subagent tabs · close it the usual way`.
 #
 # Always exits 0 and prints nothing for settle / next: run-shell shows a
 # nonzero exit or any output in the pane's view mode; everything is said
@@ -115,13 +132,14 @@ INBOX_VIEW_TMUX="$TMUX_BIN"
 
 mode="${1:-}"
 [ $# -gt 0 ] && shift
-client="" win="" except="" let_go=0
+client="" win="" except="" let_go=0 anyway=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --client) client="${2:-}"; shift 2 || break ;;
         --window) win="${2:-}"; shift 2 || break ;;
         --except) except="${2:-}"; shift 2 || break ;;
         --let-go) let_go=1; shift ;;
+        --anyway) anyway=1; shift ;;
         *) echo "settle.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -234,16 +252,41 @@ reenter() {
     printf '%s bash %s' "$p" "$(sq "$SELF")"
 }
 
-# kept_menu WIN LABEL: ask on the client whether to let the kept WIN go and
-# settle it (kept.sh's menu style). Status 1: the menu could not open.
-kept_menu() {
-    local cmd title
-    cmd="run-shell -b $(tq "$(reenter) settle --client $(sq "$client") --window $(sq "$1") --let-go >/dev/null 2>&1 || true")"
-    title="#[align=centre] Kept: ${2//#/##} "
+# ask_menu WIN TITLE ITEM FLAG: ask on the client (kept.sh's menu style);
+# `s` (ITEM) runs settle again with FLAG added to the ones this run has,
+# `k` Keep it / Escape changes nothing. Status 1: the menu could not open.
+ask_menu() {
+    local cmd title flags="$4"
+    [ "$let_go" = 1 ] && flags="$flags --let-go"
+    [ "$anyway" = 1 ] && flags="$flags --anyway"
+    cmd="run-shell -b $(tq "$(reenter) settle --client $(sq "$client") --window $(sq "$1") $flags >/dev/null 2>&1 || true")"
+    title="#[align=centre] ${2//#/##} "
     t display-menu -c "$client" -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' -S 'fg=#fab387' \
         -H 'bg=#45475a,fg=#cdd6f4,bold' -T "$title" -x C -y C \
-        "Let it go and settle" s "$cmd" \
+        "$3" s "$cmd" \
         "Keep it" k "" 2>/dev/null
+}
+
+# shell_busy PANE_PID CMD: what a shell tab has in its foreground, or nothing
+# when it waits at its prompt: the pane's command is a shell by name AND the
+# pane's own process holds the terminal (its process group is the foreground
+# one). The name alone is not enough: a running `./deploy.sh` or a nested
+# shell shows as bash / zsh too. ps unable to say: taken as busy.
+shell_busy() {
+    local tp="" pg=""
+    case "${2#-}" in
+        zsh | bash | sh | fish | dash | ksh | tcsh | csh | nu) ;;
+        *) printf '%s\n' "${2:-something}"; return ;;
+    esac
+    read -r tp pg <<<"$(ps -o tpgid=,pgid= -p "$1" 2>/dev/null)"
+    [ -n "$tp" ] && [ "$tp" = "$pg" ] || printf '%s\n' "$2"
+}
+
+# shell_kids WIN: status 0 when another tab is linked under WIN (an agent that
+# just exited keeps its subagents linked for a few seconds; close-family
+# would take them along, busy or not).
+shell_kids() {
+    [ "$(bash "$CLOSED_TABS_SH" family "$1" 2>/dev/null </dev/null | grep -c '^@[0-9]')" -gt 1 ]
 }
 
 do_settle() {
@@ -252,9 +295,9 @@ do_settle() {
         client_where || exit 0
         win="$cur_win"
     fi
-    local info wid hidden home pinned kept panes pane label
-    info=$(t display-message -p -t "$win" "#{window_id}${US}#{@space_hidden}${US}#{@space_home}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{window_panes}${US}#{pane_id}${US}#{@notify_sh}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
-    IFS="$US" read -r wid hidden home pinned kept panes pane notify_words label <<<"$info"
+    local info wid hidden home pinned kept panes pane astate pcmd ppid label running=""
+    info=$(t display-message -p -t "$win" "#{window_id}${US}#{@space_hidden}${US}#{@space_home}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{window_panes}${US}#{pane_id}${US}#{@notify_sh}${US}#{@agent_state}${US}#{pane_current_command}${US}#{pane_pid}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
+    IFS="$US" read -r wid hidden home pinned kept panes pane notify_words astate pcmd ppid label <<<"$info"
     # display-message against a dead target can succeed with an empty expansion.
     if [ -z "$wid" ] || [ "$wid" != "$win" ]; then
         say warn "settle: that tab is gone"; exit 0
@@ -264,14 +307,25 @@ do_settle() {
     elif [ -n "$home" ]; then why="home"
     else
         why=$(status_why "$wid")
+        # A shell: no record and no @agent_state. It settles; a command in
+        # its foreground is asked about (below).
+        if [ "$why" = "not an agent tab" ] && [ -z "$astate" ]; then
+            why=""
+            if shell_kids "$wid"; then why="has subagent tabs · close it the usual way"
+            else running=$(shell_busy "$ppid" "$pcmd")
+            fi
+        fi
         if [ -z "$why" ]; then
-            # (The keep is asked about last: it is the only one Mack can
-            # lift from here, so it asks only when nothing else refuses.)
+            # (The asks come last: they are the only ones Mack can lift
+            # from here, so they ask only when nothing else refuses.)
             if [ -n "$pinned" ]; then why="pinned · prefix t unpins"
             elif [[ "$panes" =~ ^[0-9]+$ ]] && [ "$panes" -gt 1 ]; then why="split tab · close it the usual way"
             elif [ -n "$kept" ] && [ "$let_go" = 0 ]; then
-                kept_menu "$wid" "$label" && exit 0
+                ask_menu "$wid" "Kept: $label" "Let it go and settle" --let-go && exit 0
                 why="kept · prefix T lets it go"
+            elif [ -n "$running" ] && [ "$anyway" = 0 ]; then
+                ask_menu "$wid" "Running: $running" "Settle anyway" --anyway && exit 0
+                why="running $running · ⌘W closes it"
             fi
         fi
     fi
@@ -284,16 +338,25 @@ do_settle() {
     # left: the close takes a while (snapshot, session lookup), and a jump
     # after it could pull the client back from wherever Mack went meanwhile.
     # Nothing returned: close in place and tmux lands the client.
-    local moved=0 now_id now_pinned now_kept
+    local moved=0 now_id now_pinned now_kept now_state now_cmd now_pid now_run
     go_next "$wid" && moved=1
     # The last look: an idle agent that just took a message (or a workflow,
     # a pause, a busy subagent) is not killed mid-turn; nor a tab pinned or
-    # kept meanwhile (a keep only --let-go, Mack's answer, lets go).
-    IFS="$US" read -r now_id now_pinned now_kept <<<"$(t display-message -p -t "$wid" "#{window_id}${US}#{@agent_pinned}${US}#{@agent_kept}" 2>/dev/null)"
+    # kept meanwhile (a keep only --let-go, Mack's answer, lets go); nor a
+    # shell that started a command meanwhile (only --anyway).
+    IFS="$US" read -r now_id now_pinned now_kept now_state now_cmd now_pid <<<"$(t display-message -p -t "$wid" "#{window_id}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{@agent_state}${US}#{pane_current_command}${US}#{pane_pid}" 2>/dev/null)"
     if [ "$now_id" != "$wid" ]; then
         say warn "settle: that tab is gone"; exit 0
     fi
     why=$(status_why "$wid")
+    if [ "$why" = "not an agent tab" ] && [ -z "$now_state" ]; then
+        why=""
+        if shell_kids "$wid"; then why="has subagent tabs · close it the usual way"
+        elif [ "$anyway" = 0 ]; then
+            now_run=$(shell_busy "$now_pid" "$now_cmd")
+            [ -z "$now_run" ] || why="running $now_run · ⌘W closes it"
+        fi
+    fi
     if [ -z "$why" ]; then
         if [ -n "$now_pinned" ]; then why="pinned · prefix t unpins"
         elif [ -n "$now_kept" ] && [ "$let_go" = 0 ]; then why="kept · prefix T lets it go"
@@ -342,7 +405,7 @@ case "$mode" in
     settle) do_settle ;;
     next) do_next ;;
     pick) pick_returned $except ;;
-    *) echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go] | next --client CLIENT | pick [--except WINDOW_ID]" >&2
+    *) echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go] [--anyway] | next --client CLIENT | pick [--except WINDOW_ID]" >&2
        exit 2 ;;
 esac
 exit 0
