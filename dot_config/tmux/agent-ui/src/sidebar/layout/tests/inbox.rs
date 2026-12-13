@@ -648,3 +648,35 @@ fn sixty_agents_timing() {
         }
     }
 }
+
+/// An OPEN (idle) agent's family opens under its one row: a click on its
+/// chip ([`Opts::kids_open`]) draws a row a child, each going to its child;
+/// folded (the default), none. (Mack, 2026-12-13: "can't expand the
+/// subagents in the sidebar for open, not running agents".)
+#[test]
+fn an_open_agents_family_opens_under_its_row() {
+    let rows = vec![
+        ag("main", 2, "@2", "idle", "Here", 60, &[]),
+        ag("main", 3, "@3", "idle", "Idle parent", 600, &[]),
+        ag("main", 4, "@4", "idle", "Kid one", 500, &[("child", "@3"), ("spawn_id", "s-a"), ("spawn_task", "First task")]),
+        ag("main", 5, "@5", "idle", "Kid two", 400, &[("child", "@3"), ("spawn_id", "s-b"), ("spawn_task", "Second task")]),
+    ];
+    let v = built_of(rows, ("@2", "main"), "all", "inbox");
+    let go = |w: &str| Target::Go { win: w.into(), session: "main".into() };
+    let kid_rows = |f: &Frame| -> Vec<String> {
+        texts(f).into_iter().filter(|t| t.contains("First task") || t.contains("Second task")).collect()
+    };
+    let folded = layout(&v, 44, 40, &Opts::default());
+    let (y, parent) = row_of(&folded, "@3");
+    assert!(parent.targets.iter().any(|(_, _, t)| *t == Target::Kids("@3".into())), "its chip: {:#?}", texts(&folded));
+    assert_eq!(kid_rows(&folded), Vec::<String>::new());
+    let open = layout(&v, 44, 40, &Opts { kids_open: vec!["@3".into()], ..Opts::default() });
+    assert_eq!(kid_rows(&open).len(), 2, "{:#?}", texts(&open));
+    assert_eq!(open.rows.len(), folded.rows.len(), "the frame keeps its height");
+    let (y2, _) = row_of(&open, "@3");
+    assert_eq!(y2, y);
+    for (k, w) in ["@4", "@5"].iter().enumerate() {
+        let r = &open.rows[y + 1 + k];
+        assert!(r.targets.iter().any(|(_, _, t)| *t == go(w)), "row {k} goes to {w}: {:#?}", texts(&open));
+    }
+}

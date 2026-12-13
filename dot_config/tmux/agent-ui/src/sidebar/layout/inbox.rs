@@ -612,12 +612,15 @@ fn tags(view: &ViewModel, c: &Card) -> Vec<Vec<Seg>> {
 /// before the age; no diff badge (the title first, as an aged one-liner's,
 /// [`super::aged_row`]). The tag's richest form that leaves the title and
 /// the age whole; else the ⌘N from 30 columns (the title is cut either
-/// way), none narrower. A click goes to the agent as on its card.
+/// way), none narrower. A click goes to the agent as on its card; one on
+/// its family chip opens its children under it, a row each ([`kid_row`]).
 fn open_row(view: &ViewModel, cx: Cx, c: &Card, k: usize) -> Vec<Row> {
     let mut quiet = c.agent.clone();
     quiet.insight = None;
     let a = &quiet;
-    let cx = Cx { kids: KidForm::Fold, ..cx };
+    // (Its family, opened by a click on its chip: a row a child under it.
+    // Mack, 2026-12-13: an OPEN agent's subagents could not be expanded.)
+    let cx = Cx { kids: KidForm::Lines, ..cx };
     let ink = space_ink(view, a);
     let draw = |side: Option<Vec<Seg>>| agent_rows_with(a, cx, false, k, ink, None, side, false);
     let full = short_title(a);

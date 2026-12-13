@@ -1182,6 +1182,8 @@ enum KeptForm {
 enum KidForm {
     /// Design A: one live row per child under a full card ([`kid_row`]).
     Rows,
+    /// Design A under a ONE-LINE card too (the inbox's OPEN rows).
+    Lines,
     /// Design B: the whole family on ONE row ([`kid_strip`]), under a full
     /// or a one-line card.
     Strip,
@@ -3408,12 +3410,13 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
         Flag::Cua => Some(seg(" ◎", if a.attention { "overlay2" } else { "blue" })),
     });
     // (Bold "open" only when this rung draws the family under the card: its
-    // rows under a full card, or its strip; else the folded look, so a
+    // rows (under a full card; the inbox's OPEN rows, under their one
+    // line), or its strip; else the folded look, so a
     // click reads as what it will do.)
     let shown_open = expanded(a, cx)
         && match cx.kids {
             KidForm::Rows => msg.is_some(),
-            KidForm::Strip => true,
+            KidForm::Lines | KidForm::Strip => true,
             KidForm::Fold => false,
         };
     let chips = kid_chips(a, shown_open);
@@ -3652,11 +3655,15 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     first.anim = word.as_ref().is_some_and(Word::working);
     let sel = |rows: Vec<Row>| if a.selected { rows.into_iter().map(sel_row).collect() } else { rows };
     let Some(m) = msg else {
-        // A one-line card keeps an open family as its strip on the rungs
-        // that allow one ([`KidForm::Strip`]).
+        // A one-line card's open family: its rows, or its strip, as the
+        // rung allows ([`KidForm`]), as under a full card.
         let mut rows = vec![first];
-        if cx.kids == KidForm::Strip && expanded(a, cx) {
-            rows.push(kid_strip(a, cx, bg, rail, edged, dimc));
+        if expanded(a, cx) {
+            match cx.kids {
+                KidForm::Lines => rows.extend(a.family().into_iter().map(|k| kid_row(k, cx, bg, space, rail.clone(), edged, dimc))),
+                KidForm::Strip => rows.push(kid_strip(a, cx, bg, rail, edged, dimc)),
+                KidForm::Rows | KidForm::Fold => {}
+            }
         }
         return sel(rows);
     };
@@ -3788,14 +3795,14 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     }
     // Its children, while its family is open: one live row each (Design
     // A), or the one-row strip on a tighter rung (Design B). Folded (the
-    // default, and every one-line card but a strip's), the card's first row
+    // default), the card's first row
     // stands for them ([`Row::covering`]); the rows under it cover nothing.
     let mut rows = vec![first];
     rows.extend(rest);
     rows.push(second);
     if expanded(a, cx) {
         match cx.kids {
-            KidForm::Rows => rows.extend(a.family().into_iter().map(|k| kid_row(k, cx, bg, space, rail.clone(), edged, dimc))),
+            KidForm::Rows | KidForm::Lines => rows.extend(a.family().into_iter().map(|k| kid_row(k, cx, bg, space, rail.clone(), edged, dimc))),
             KidForm::Strip => rows.push(kid_strip(a, cx, bg, rail, edged, dimc)),
             KidForm::Fold => {}
         }
