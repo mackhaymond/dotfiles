@@ -119,6 +119,9 @@ pub struct Record {
     pub slot: String,
     /// `@agent_seen_at` epoch.
     pub seen_at: Option<i64>,
+    /// `@agent_asleep`: agent-sleep.sh ended this tab's agent process (the
+    /// pane shows the sleep viewer until it is woken); null when awake.
+    pub asleep: Option<Asleep>,
     /// The [A1]..[A4] approximations that fired ([`A1`]..[`A4`]).
     pub approx: Vec<String>,
     /// Section 3.
@@ -136,6 +139,15 @@ pub struct Record {
     pub h_busy_fresh: bool,
     /// NOT in the JSON: a STOP SETTLE term holds this record ([`STOP_SETTLE`]).
     pub settle: Settle,
+}
+
+/// `asleep` (section 2.3): the `@agent_asleep` marker, `"<epoch> <kind> <sid>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Asleep {
+    /// When it was put to sleep (0 when the marker's epoch did not parse).
+    pub since: i64,
+    /// The session the wake resumes ("" when the marker had none).
+    pub sid: String,
 }
 
 /// `harness_record` (section 2.3).
@@ -563,9 +575,21 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         .or_else(|| row.panes.iter().find(|p| !p.dash));
     let pane_id = pane.map(|p| p.id.clone());
     let alive = h.and_then(|h| h.pid.map(|_| h.alive));
+    let asleep = row.asleep().map(|(since, sid)| Asleep { since, sid });
     if alive.is_none() && tracked {
         approx.push(A4.into());
     }
+    // A SLEEPING tab (`verdict::asleep_dormant`: the marker set, no live
+    // harness process): its agent process is gone, so nothing of its old
+    // turn, ask or work can still be running, whatever the options left
+    // behind say. Its turn reads closed and idle, no ask, no work, so every
+    // reader of these fields sees the idle agent it was put to sleep as.
+    let dormant = asleep.is_some() && alive != Some(true);
+    let (turn, ask, work, h_busy_fresh, settle) = if dormant {
+        (Turn { open: false, state: TurnState::Idle, seen: false, ..turn }, None, Work::default(), false, Settle::None)
+    } else {
+        (turn, ask, work, h_busy_fresh, settle)
+    };
 
     // --- pause -----------------------------------------------------------
     // limit_mark writes @agent_paused and @agent_limit's 3rd word from one
@@ -589,7 +613,8 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         pid: h.and_then(|h| h.pid),
         agent_session_id: Some(row.session_id.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| h.map(|h| h.session_id.clone()).filter(|s| !s.is_empty())),
+            .or_else(|| h.map(|h| h.session_id.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| asleep.as_ref().map(|a| a.sid.clone()).filter(|s| !s.is_empty())),
         harness: Some(row.harness.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| kind.clone()),
         kind,
         label: if set(&row.summary) { row.summary.clone() } else { row.window_name.clone() },
@@ -619,6 +644,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         key: row.key.clone(),
         slot: row.slot.clone(),
         seen_at: row.seen_at_epoch(),
+        asleep,
         approx,
         v: Verdicts::default(),
         tracked,
@@ -758,6 +784,7 @@ impl Record {
             ("key", &self.key),
             ("slot", &self.slot),
             ("seen_at", self.seen_at),
+            ("asleep", self.asleep.as_ref().map(|a| crate::obj![("since", a.since), ("sid", &a.sid)])),
             ("approx", self.approx.clone()),
         ])
     }
@@ -800,6 +827,7 @@ impl Record {
             ask: Some(Ask::default()),
             limit: Some(Limit::default()),
             harness_record: Some(HarnessInfo::default()),
+            asleep: Some(Asleep::default()),
             ..Record::default()
         };
         r.kids.ask = Some(KidAsk::default());
@@ -1214,10 +1242,17 @@ mod tests {
             [
                 "window_id", "session", "window_index", "linked", "hidden", "home", "pane_id", "pane_pid", "pid",
                 "agent_session_id", "kind", "harness", "label", "alive", "harness_record", "legacy_state", "turn", "ask",
-                "work", "kids", "family", "pause", "limit", "since", "detail", "progress", "progress_eta", "key", "slot", "seen_at", "approx",
+                "work", "kids", "family", "pause", "limit", "since", "detail", "progress", "progress_eta", "key", "slot", "seen_at", "asleep", "approx",
             ]
         );
         assert!(!keys.contains(&"tracked"));
+        assert_eq!(j.get("asleep"), Some(&Value::Null));
+        assert_eq!(r.field("asleep.sid"), Some(Value::Null), "known path under a null object");
+        // A sleeping tab: {since, sid} from the marker.
+        let s = b(&claude(&[("@agent_state", "idle"), ("@agent_asleep", "1700 claude abc-1")]), None);
+        assert_eq!(s.asleep, Some(Asleep { since: 1700, sid: "abc-1".into() }));
+        assert_eq!(s.field("asleep.sid"), Some(Value::from("abc-1")));
+        assert_eq!(s.field("asleep.since"), Some(Value::Num(1700.0)));
         assert_eq!(j.get("turn").unwrap().get("state").unwrap().as_str(), Some("running"));
         assert_eq!(j.get("ask").unwrap().get("raised").unwrap().as_str(), Some("gate"));
         assert_eq!(j.get("harness_record").unwrap().get("source").unwrap().as_str(), Some("claude-session"));

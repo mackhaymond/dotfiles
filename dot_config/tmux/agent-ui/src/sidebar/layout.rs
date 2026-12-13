@@ -2697,6 +2697,31 @@ fn back_bg() -> Ink {
 /// An agent card's state word for it.
 pub const BACK_WORD: &str = "back";
 
+/// An ASLEEP agent's mark ([`Agent::asleep`]: agent-sleep.sh ended its
+/// process; Space Space in its pane wakes it): nf-md-sleep (U+F04B2), the
+/// sleep viewer's own banner icon ([`crate::sleep_view::ICON`]). Mack: "a
+/// little icon that shows this tab's currently sleeping", nothing else: it
+/// sits in an idle row's empty word slot ([`Word::idle`]) in the row's dim
+/// text colour, so the title, its brightness, the background, the key-cap
+/// and the rail are exactly an idle row's. A louder word (a stale state the
+/// library already maps to idle never is one) keeps its own look.
+pub const ASLEEP_ICON: &str = crate::sleep_view::ICON;
+
+/// `a` is asleep and its row says nothing else: the icon goes in its word
+/// slot ([`ASLEEP_ICON`]).
+/// Which form of an agent row's right side was built ([`agent_rows_with`]'s
+/// `right_of` with its arguments, or `right_short`): an ASLEEP row builds
+/// the planned one again, with its icon.
+#[derive(Clone, Copy)]
+enum Right {
+    Of(bool, bool, u8, bool, bool),
+    Short(bool),
+}
+
+fn sleeps(a: &Agent, word: Option<&Word>) -> bool {
+    a.asleep && word.is_some_and(Word::idle)
+}
+
 /// `a` is MARKED back from a snooze ([`crate::bands::marked`]).
 fn marked(a: &Agent) -> bool {
     crate::bands::marked(a)
@@ -3455,19 +3480,29 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // it works; an asking or failed one keeps its glyph). Past that, the
     // narrowest working card's cell is the number alone, [`pct_short`].)
     let drops = pct.is_some() && word.as_ref().is_some_and(Word::working);
+    // ASLEEP ([`ASLEEP_ICON`]): the idle word slot holds the sleep icon, in
+    // every form of the row (one line, two, the desk's, the narrowest). It
+    // is drawn into the right side the plan picks WITHOUT it (below), so it
+    // costs only title cells. (`last`: the right side's last form built, to
+    // build it again with the icon.)
+    let icon = std::cell::Cell::new(false);
+    let last = std::cell::Cell::new(Right::Of(false, false, 0, false, false));
     let right_of = |full: bool, with_age: bool, level: u8, said: bool, e: bool| -> Vec<Seg> {
+        last.set(Right::Of(full, with_age, level, said, e));
         let said = said || !drops;
         let mut r = Vec::new();
         if msg.is_none() {
             r.extend(extras(a, level, bg, dimc).0);
             // (A space between them and the word.)
-            if !r.is_empty() && said && word.as_ref().is_some_and(|x| !x.idle()) {
+            if !r.is_empty() && said && (icon.get() || word.as_ref().is_some_and(|x| !x.idle())) {
                 r.push(seg(" ", "text"));
             }
         }
         if let Some(wd) = word.as_ref().filter(|x| !x.idle() && said) {
             let full = full && !word_below && !terse;
             r.push(bold(if full { format!("{} {}", wd.glyph, wd.word) } else { wd.glyph.to_string() }, wd.hue));
+        } else if icon.get() {
+            r.push(seg(ASLEEP_ICON, dimc));
         }
         if let Some(s) = side.as_ref().filter(|_| msg.is_none()) {
             if !r.is_empty() {
@@ -3503,9 +3538,12 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // failed card keeps its glyph before it), then, but for a working card,
     // the glyph alone (the title before the number there).
     let right_short = |with_cell: bool| -> Vec<Seg> {
+        last.set(Right::Short(with_cell));
         let mut r: Vec<Seg> = Vec::new();
         if let Some(wd) = word.as_ref().filter(|x| !x.idle() && !drops) {
             r.push(bold(wd.glyph, wd.hue));
+        } else if icon.get() {
+            r.push(seg(ASLEEP_ICON, dimc));
         }
         if let Some(c) = cell.filter(|_| with_cell) {
             if !r.is_empty() {
@@ -3582,7 +3620,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
         if cell.is_some() && !drops && w < fixed(&right, cw) + 6 {
             right = right_short(false);
         }
-        (ci, words, said, level, right, short)
+        (ci, words, said, level, right, short, last.get())
     };
     // The ETR stays only where it costs nothing but title cells past
     // [`DOING_MIN`] (and the word spelled out, and the age): the same chip,
@@ -3590,7 +3628,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // cell as without it, the title keeping its whole or DOING_MIN cells.
     // Else it is the first thing to go.
     let without = plan(false);
-    let (ci, _, _, level, right, short) = match etr.as_ref() {
+    let (ci, _, _, level, right, short, form) = match etr.as_ref() {
         Some(_) => {
             let with = plan(true);
             let keeps_rest = (with.0, with.2, with.3, with.5) == (without.0, without.2, without.3, without.5) && !with.5;
@@ -3602,6 +3640,17 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
             }
         }
         None => without,
+    };
+    // ASLEEP: the same right side again, the sleep icon in its word slot
+    // (always: the title is what gives it its cells, cut two sooner).
+    let right = if sleeps(a, word.as_ref()) {
+        icon.set(true);
+        match form {
+            Right::Of(full, with_age, level, said, e) => right_of(full, with_age, level, said, e),
+            Right::Short(with_cell) => right_short(with_cell),
+        }
+    } else {
+        right
     };
     let (chip, cw) = (chips.get(ci).cloned(), chip_w(ci));
     let room = w.saturating_sub(fixed(&right, cw));

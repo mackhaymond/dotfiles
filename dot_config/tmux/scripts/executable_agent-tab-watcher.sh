@@ -1638,6 +1638,14 @@ gc_streak=" "
 # collects it with everything else, mark included. So a birth that never
 # becomes an agent is a shell again after BIRTH_GRACE + GC_TICKS seconds.
 BIRTH_GRACE=30
+#
+# AGENT SLEEP (agent-sleep.sh; docs/agent-tab-indicator.md). A window with
+# @agent_asleep ("<epoch> <kind> <sid>") had its agent terminated on purpose:
+# the pane runs the sleep viewer, and the tab must keep reading as the same
+# idle agent (state, kind, since, title, detail, links, slot) until the wake's
+# SessionStart unsets the marker. It is held like a fresh birth, for as long
+# as the marker is set: no GC streak, no @agent_* unset, no NOT STARTED check.
+# A stale marker (a wake that failed) is agent-sleep.sh sweep's to clear.
 # birth_fresh EPOCH: digits only, within BIRTH_GRACE of tick_now either way (a
 # mark from the future - a clock step - is not trusted beyond the grace).
 birth_fresh() {
@@ -1669,6 +1677,7 @@ declare -A W_DK=() W_DTXT=() W_SESS=() W_IDX=() W_NAME=()   # event-log fields
 declare -A W_AK=()   # @agent_kind alone (W_DET is kind+detail kind, for the GC)
 declare -A W_PEND=() # @agent_pending (agent slots: idle + pending is active)
 declare -A W_BORN=() # @agent_born (BIRTH GRACE)
+declare -A W_ASLEEP=() # @agent_asleep (AGENT SLEEP: held off the GC)
 declare -A W_PRIOR=() # @agent_prior_state (AGENT-ORIGINATED TURNS)
 declare -A W_QUIET=() # @agent_quiet: a quiet restore's one-shot log mark
 declare -A W_KHOLD=() # @agent_kids_hold: the indicator held this Stop for busy children (KIDS)
@@ -2299,7 +2308,7 @@ EOF
     # (kids_row's SHOW: a child the publisher calls needs-you asks).
     # @agent_ask_seen (a sanitized copy of a detail line) rides just before
     # @agent_detail: a raised ask's look writes once (the seen-it discharge).
-    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
+    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_asleep}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
         fail_streak=$((fail_streak + 1))
         { [ "$fail_streak" -ge "$FAIL_LIMIT" ] && server_gone; } && exit 0
         sleep "$POLL_SECONDS"
@@ -2323,14 +2332,14 @@ EOF
     # exits, exactly like any other window.
     W_SEEN=(); W_PID=(); W_STATE=(); W_WAC=(); W_SINCE=(); W_WF=(); W_CUA=(); W_ROLL=(); W_REC=(); W_SUM=(); W_DET=()
     W_DK=(); W_DTXT=(); W_SESS=(); W_IDX=(); W_NAME=(); W_AK=()
-    W_PEND=(); W_BORN=(); W_PRIOR=(); W_QUIET=(); W_PAUSED=(); W_ASKBG=(); W_SEENAT=(); W_ASKSEEN=(); W_LIMIT=(); W_KHOLD=(); W_KPAR=(); W_KSINCE=(); S_SLOT=(); S_VIS=(); S_ELIG=()
+    W_PEND=(); W_BORN=(); W_ASLEEP=(); W_PRIOR=(); W_QUIET=(); W_PAUSED=(); W_ASKBG=(); W_SEENAT=(); W_ASKSEEN=(); W_LIMIT=(); W_KHOLD=(); W_KPAR=(); W_KSINCE=(); S_SLOT=(); S_VIS=(); S_ELIG=()
     W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_TSTART=(); W_KSTARTUP=()
     wins=()
     lim_due=""
     any_motion=0   # some window's published @agent_motion: the chip pulses
     as_seen=""     # the global @agent_status_down as read
     kids_reset
-    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend sess widx wname kask askseen dtxt summary; do
+    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born asleep prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend sess widx wname kask askseen dtxt summary; do
         case "$win" in @*) ;; *) continue ;; esac
         case "$tty" in /dev/?*) ;; *) continue ;; esac
         [ -n "$lim_due" ] || lim_due="$ldue"
@@ -2351,7 +2360,8 @@ EOF
             wins+=("$win")
             # (@agent_parent too: a delegated tab whose claude never
             # started holds nothing else, and must still be collected.)
-            if [ -n "${state}${since}${wf_opt}${cua_opt}${roll}${rec}${akind}${dkind}${born}${prior}${paused}${limit}${summary}${kpar}" ]; then
+            if [ -n "${state}${since}${wf_opt}${cua_opt}${roll}${rec}${akind}${dkind}${born}${asleep}${prior}${paused}${limit}${summary}${kpar}" ]; then
+                W_ASLEEP[$win]="$asleep"
                 W_PRIOR[$win]="$prior"; W_QUIET[$win]="$quiet"; W_PAUSED[$win]="$paused"
                 W_ASKBG[$win]="$askbg"; W_SEENAT[$win]="$kseen"; W_ASKSEEN[$win]="$askseen"; W_LIMIT[$win]="$limit"
                 W_STATE[$win]="$state"; W_WAC[$win]="$wac"; W_SINCE[$win]="$since"
@@ -2563,8 +2573,14 @@ EOF
                 birth_hold=1
             fi
         fi
+        # AGENT SLEEP (see its note): no agent on purpose, held off the GC.
+        asleep_hold=0
+        if [ "$has_agent" = 0 ] && [ -n "${W_ASLEEP[$win]:-}" ]; then
+            birth_hold=1; asleep_hold=1
+        fi
         # NOT STARTED: a child that never began its turn 1 (startup_check).
-        [ -z "${W_SPAWN[$win]:-}" ] || startup_check "$win" "$state" "$pending"
+        # Not a sleeping one: it started, and its viewer is no startup dialog.
+        [ -z "${W_SPAWN[$win]:-}" ] || [ "$asleep_hold" = 1 ] || startup_check "$win" "$state" "$pending"
         # DELEGATED CHILDREN: a tab abby-delegate marked (@agent_parent) whose
         # claude has not started is held off the GC like a birth, for
         # KIDS_START_GRACE s from @agent_kid_since (the reconcile stamps it

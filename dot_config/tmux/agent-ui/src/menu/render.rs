@@ -422,7 +422,9 @@ fn agent_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, a: &Agent, pl
         x += 2 * u16::from(a.depth.max(1) - 1).min(2);
         x = put(buf, x, y, end, crate::sidebar::layout::KID_MARK, ov);
     }
-    x = put(buf, x, y, end, a.glyph, fg(a.color.unwrap_or("overlay")));
+    // (An ASLEEP idle agent: the sidebar's sleep icon in its idle `○`'s cell.)
+    let glyph = if a.asleep && a.cat == Some(Cat::Idle) { crate::sidebar::layout::ASLEEP_ICON } else { a.glyph };
+    x = put(buf, x, y, end, glyph, fg(a.color.unwrap_or("overlay")));
     x = put(buf, x, y, end, " ", ov);
 
     let need = m.reason_of_agent(a);

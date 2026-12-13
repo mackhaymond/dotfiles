@@ -539,6 +539,15 @@ pub fn sessions_with(snap: &Snapshot, dir: &Path, grok: Option<&GrokSources>, pr
         }
         out.now.insert(w, sid);
     }
+    // A SLEEPING tab (agent sleep, `@agent_asleep` "<epoch> <kind> <sid>"):
+    // its agent process is gone, so no session file speaks for it, but the
+    // session it wakes into is the marker's: a pinned tab asleep for days
+    // keeps its pins.json entry (EXPIRE counts days a session runs nowhere).
+    for w in &snap.windows {
+        if let Some(sid) = w.raw.get("@agent_asleep").split_whitespace().nth(2) {
+            out.now.entry(w.id.clone()).or_insert_with(|| sid.to_string());
+        }
+    }
     // Codex (the tab hook sets it only for one): where no claude file spoke.
     for w in snap.windows.iter().filter(|w| !w.session_id.is_empty()) {
         out.now.entry(w.id.clone()).or_insert_with(|| w.session_id.clone());

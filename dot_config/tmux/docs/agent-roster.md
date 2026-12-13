@@ -2107,6 +2107,22 @@ own; close it as ever: prefix q, Space x, or ⌘W on the tab).
   `tmux::STATUS_FORMATS`), so it costs nothing per tick:
   `tmux set -g @agent_stale_after 7200`.
 
+### Sleeping agents (`@agent_asleep`, agent-sleep.sh)
+
+An agent tab idle for long enough (`@sleep_idle`, default 2 h; 30 min
+under memory pressure), or one Mack puts down with ⌥W `,`, is **asleep**:
+its agent process is gone (the memory is freed), but the tab stays where it
+was with its letter, pin, kept mark, title and `@agent_*` options, and its
+pane shows a dimmed snapshot of its last screen with "Space Space to wake"
+(Enter or ⌥W `,` wake it too; the same conversation resumes in that pane).
+Every surface keeps treating it as the idle agent it was: agent-status
+reports `show=idle` (plus `asleep`, `safe_to_close` true, never pausable),
+so the roster row, the stale hint, the jump order and settle/park/snooze are
+unchanged; the only mark is a small sleep icon (`󰒲`) on the row and on the
+tab bar. Closing it (⌘W, settle, park) writes the ⌘Z entry from its sleep
+record, so ⌘Z resumes that conversation. Mechanics: docs/agent-tab-indicator.md
+(`@agent_asleep`) and agent-sleep.sh.
+
 ### Dormant spaces (`layout.rs` "Dormant spaces", `sidebar/fold.rs`)
 
 State and recency fold the agents section, not only row pressure

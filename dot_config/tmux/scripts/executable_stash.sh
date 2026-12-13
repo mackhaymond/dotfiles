@@ -2249,9 +2249,22 @@ agent_guard() {   # <win> <pane> <agent>
 # agent record, its sessions file's busy (agent_guard).
 # 0 = refuse (RECHECK_WHY).
 RECHECK_WHY=""
+# pane_has_agent <pane>: 0 when pane_scan finds an agent process under it
+# (AGENT SLEEP: a marked tab whose agent is back is no sleeping tab).
+pane_has_agent() {
+    local info ppid tty
+    info=$(tmux display-message -p -t "$1" "#{pane_pid}${SEP}#{pane_tty}" 2>/dev/null)
+    IFS="$SEP" read -r ppid tty <<<"$info"
+    case "$ppid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$tty" ] || return 1
+    pane_scan "$ppid" "$tty" | awk -F'\t' '$1 == "agent" { f = 1 } END { exit !f }'
+}
 pin_recheck() {   # <win> <pane> <agent>
     RECHECK_WHY=""
     if gate_one "$1"; then RECHECK_WHY="$GATE_WHY"; return 0; fi
+    # A sleeping tab's screen is the sleep viewer, no composer (classify_window);
+    # but one whose agent is back (woken since the classify) gets every check.
+    [ -n "$(tmux show-options -wqv -t "$1" @agent_asleep 2>/dev/null)" ] && ! pane_has_agent "$2" && return 1
     case "$3" in
         claude|abby) has_unsent_input "$2" && { RECHECK_WHY="unsent text in the agent's composer"; return 0; } ;;
     esac
@@ -2300,6 +2313,24 @@ classify_window() {
     if [ -z "$agent" ]; then
         g=$(window_agent "$win"); g="${g%%"$SEP"*}"
         [ -n "$g" ] && case "$members" in *" $g "*) agent=claude ;; esac
+    fi
+    # AGENT SLEEP (agent-sleep.sh): a sleeping agent tab (@agent_asleep) has
+    # no agent process, only the sleep viewer in its pane, so the scan finds
+    # no agent and it would be parked with the viewer frozen. It is an agent
+    # tab: closed into a pinned entry like any (closed-tabs.sh close --pin
+    # takes its kind, session and resume command from the sleep record). Only
+    # the verdict guards it - no composer (the screen is the viewer's), no
+    # live session (there is none). CL_AGENT is the marker's kind. Only while
+    # NO agent was found: a marked tab whose agent is back (woken, its
+    # SessionStart not in yet) is an ordinary agent tab, every guard on.
+    local slept=""
+    [ -z "$agent" ] && slept=$(tmux show-options -wqv -t "$win" @agent_asleep 2>/dev/null)
+    if [ -n "$slept" ]; then
+        if [ "$n" -gt 1 ]; then CL_WHY="split tab with an agent — can't park it yet"; return 0; fi
+        gate_one "$win" --deep && { CL_WHY="$GATE_WHY"; return 0; }
+        read -r _ a _ <<<"$slept"
+        CL_KIND=pin; CL_AGENT="${a:-claude}"
+        return 0
     fi
 
     if [ -n "$agent" ]; then
@@ -2362,12 +2393,25 @@ pin_dry_why() {   # <pane>
         source "$CLOSED_TABS_SH" pinned-json >/dev/null 2>&1 || exit 0
         set +e
         for f in agent_snapshot agent_session build_cmd; do declare -F "$f" >/dev/null || exit 0; done
-        info=$(tmux display-message -p -t "$1" '#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_path}' 2>/dev/null)
-        IFS='|' read -r pane_id pane_pid pane_tty cwd <<<"$info"
+        info=$(tmux display-message -p -t "$1" '#{pane_id}|#{pane_pid}|#{pane_tty}|#{@agent_asleep}|#{pane_current_path}' 2>/dev/null)
+        IFS='|' read -r pane_id pane_pid pane_tty asleep cwd <<<"$info"
         [ -n "$pane_id" ] || exit 0
         tool="" apid="" args="" copy=""
         snap=$(agent_snapshot "$pane_pid" "$pane_tty")
         [ -n "$snap" ] && IFS=$'\x1f' read -r tool apid args copy <<<"$snap"
+        # AGENT SLEEP: close --pin takes a sleeping tab (marked, and no agent
+        # found: one whose agent is back is ordinary) from its sleep record
+        # (closed-tabs.sh do_close), and refuses only when that is missing.
+        if [ -n "$asleep" ] && [ -z "$tool" ]; then
+            read -r _ _ a_sid _ <<<"$asleep"
+            [[ "$a_sid" =~ ^[0-9A-Za-z_-]+$ ]] || a_sid=""
+            [ -n "$a_sid" ] && jq -e --arg s "$a_sid" \
+                'type == "object" and .sid == $s and (.kind // "") != "" and (.cmd // "") != ""' \
+                "${STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}}/agent-sleep/$a_sid.json" >/dev/null 2>&1 \
+                && exit 0
+            printf "it's asleep, but its sleep record%s is missing" "${a_sid:+ ($a_sid)}"
+            exit 0
+        fi
         why=""
         if [ -z "$tool" ]; then
             why="no agent in this pane"
@@ -2873,7 +2917,9 @@ slog() {
 # this tab? The same classification and refusals — the deep guards included —
 # with no side effect: nothing moves, freezes or closes, no toast, no log
 # line (but --snooze logs its refusals, "check: …"; see slog). A refusal prints its reason (the toast's text, no "stash: ") and
-# exits 3; parkable is silent, 0.
+# exits 3; parkable is silent, 0. A sleeping agent tab (@agent_asleep) is
+# parkable (0) while its sleep record is there: a park closes it into a pinned
+# entry from that record (classify_window, pin_dry_why).
 do_check() {
     [ "${1:-}" = --snooze ] && { SNOOZE_WORDS=1; CHECK_LOG=1; shift; }
     STASH_DRY=1; DRY_RC=0

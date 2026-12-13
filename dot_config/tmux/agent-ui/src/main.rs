@@ -17,6 +17,7 @@
 //! agent-ui keys [--client <tty>]                              (keys.rs: the key help, prefix ?)
 //! agent-ui [--socket <name|path>] launch --client <tty> [--pane <%id>]   (launch.rs: ⌘E, the agent launcher)
 //! agent-ui [--socket <name|path>] review --client <tty> | --count       (review.rs: prefix O, review old agents)
+//! agent-ui sleep-view --record <path> [--once WxH]                      (sleep_view.rs: a sleeping agent tab's pane)
 //! ```
 //!
 //! `needs` prints exactly what `agent-jump.sh list` prints, from the same
@@ -41,7 +42,8 @@ const USAGE: &str = "usage: agent-ui [--socket <name|path>] dump [--client <tty>
        agent-ui diff <@id> --client <tty> [--after <pid>] [--print]
        agent-ui keys [--client <tty>] | --once <W>x<H> [--query <q>] [--ansi]
        agent-ui launch --client <tty> [--pane <%id>] | --once <W>x<H> [--client <tty>] [--plain]
-       agent-ui review --client <tty> | --count | --once <W>x<H> [--keys <script>] [--plain]  [--min-idle SECS]";
+       agent-ui review --client <tty> | --count | --once <W>x<H> [--keys <script>] [--plain]  [--min-idle SECS]
+       agent-ui sleep-view --record <path> [--once <W>x<H> [--plain]]";
 
 fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let i = args.iter().position(|a| a == flag)?;
@@ -83,6 +85,7 @@ fn main() -> ExitCode {
         "keys" => agent_ui::keys::run(tmux, rest),
         "launch" => agent_ui::launch::run(tmux, rest),
         "review" => agent_ui::review::run(tmux, rest),
+        "sleep-view" => agent_ui::sleep_view::run(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             ExitCode::SUCCESS

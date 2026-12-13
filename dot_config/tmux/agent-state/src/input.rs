@@ -92,6 +92,10 @@ pub struct WindowRow {
     pub progress_eta: String,
     pub key: String,
     pub slot: String,
+    /// `@agent_asleep` `"<epoch> <kind> <sid>"`: agent-sleep.sh ended this
+    /// tab's agent process to free its memory; the pane shows the sleep
+    /// viewer until it is woken (`--resume`). [`WindowRow::asleep`] parses it.
+    pub asleep: String,
     // --- the six derived options as the snapshot read them (5.2 diff) ---
     pub published: DerivedOpts,
 }
@@ -209,6 +213,7 @@ impl WindowRow {
             "@agent_progress_eta" => &mut self.progress_eta,
             "@agent_key" => &mut self.key,
             "@agent_slot" => &mut self.slot,
+            "@agent_asleep" => &mut self.asleep,
             "@agent_show" => &mut self.published.show,
             "@agent_loud" => &mut self.published.loud,
             "@agent_tint" => &mut self.published.tint,
@@ -250,8 +255,28 @@ impl WindowRow {
 
     /// Section 2: "A window gets a record when it has a non-empty
     /// `@agent_state`, `@agent_kind`, `@agent_parent` or `@agent_spawn_id`."
+    /// A sleeping tab (`@agent_asleep`) is one too, whatever else its options
+    /// lost.
     pub fn has_record(&self) -> bool {
-        set_opt(&self.state) || set_opt(&self.kind) || set_opt(&self.parent) || set_opt(&self.spawn_id)
+        set_opt(&self.state)
+            || set_opt(&self.kind)
+            || set_opt(&self.parent)
+            || set_opt(&self.spawn_id)
+            || set_opt(&self.asleep)
+    }
+
+    /// `@agent_asleep` `"<epoch> <kind> <sid>"` → (epoch, sid); None when
+    /// unset. A marker whose epoch does not parse still counts as asleep
+    /// (epoch 0): sleep set it, and only the woken agent clears it.
+    pub fn asleep(&self) -> Option<(i64, String)> {
+        if !set_opt(&self.asleep) {
+            return None;
+        }
+        let mut it = self.asleep.split_whitespace();
+        let epoch = it.next().and_then(digits).unwrap_or(0);
+        let _kind = it.next();
+        let sid = it.next().unwrap_or("").to_string();
+        Some((epoch, sid))
     }
 
     /// `@space_hidden` "non-empty, not 0" (section 2.3 `hidden`).

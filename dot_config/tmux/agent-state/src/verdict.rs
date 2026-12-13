@@ -383,6 +383,42 @@ fn quiet_kids_hold(rec: &Record, row: &WindowRow) -> bool {
         && row.paused.trim().is_empty()
 }
 
+/// A SLEEPING tab (agent sleep): `@agent_asleep` is set and no live harness
+/// process answers for the window (`alive` false or unknown). Sleep only
+/// ever takes a tab at show=idle, so whatever its stale options still say
+/// (`@agent_state` done / failed / needs-input left over from before), it is
+/// that idle agent. A LIVE harness (`alive` true) means the wake already
+/// happened and the marker is just not cleared yet: the marker is ignored.
+pub fn asleep_dormant(rec: &Record) -> bool {
+    rec.asleep.is_some() && rec.alive != Some(true)
+}
+
+/// The verdicts of an [`asleep_dormant`] tab: exactly an idle agent's
+/// published values (show idle, quiet, no tint, no glyph, no motion), never
+/// working or busy, not pausable (nothing runs), stopped, safe to close
+/// ("asleep: resumable": closing loses nothing, closed-tabs.sh can resume
+/// the session), not returned. These rules come before every other
+/// (`alive == false`'s "agent process gone", "just started", a stale ask).
+/// `family_busy` is computed as for any window.
+fn asleep_verdicts(family_busy: Verdict<bool>) -> Verdicts {
+    let why = |s: &str| s.to_string();
+    Verdicts {
+        show: Show { value: ShowValue::Idle, loud: false, why: why("asleep") },
+        working: Verdict { value: false, why: why("asleep: no agent process") },
+        pausable: Verdict { value: false, why: why("asleep: nothing running") },
+        stopped_for_pause: Verdict { value: true, why: why("asleep: nothing running") },
+        busy: Verdict { value: Busy::None, why: why("asleep") },
+        safe_to_close: Verdict { value: true, why: why("asleep: resumable") },
+        family_busy,
+        returned: Verdict { value: None, why: why("not returned: asleep") },
+        final_for_spawn: Verdict { value: Some(Final::Done), why: why("turn over (asleep)") },
+        dialog: Verdict { value: false, why: why("no dialog: asleep") },
+        tint: Tint::None,
+        glyph: Glyph::None,
+        motion: false,
+    }
+}
+
 /// One record's verdicts (section 3), given its own row (for `S`, `TS`,
 /// `@agent_kid_since`) and its descendants `D(w)` with their `v` already
 /// set (for `family_busy`; `kids` is already applied to `rec`).
@@ -640,6 +676,10 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
         Glyph::None
     };
     let motion = sv == ShowValue::Working;
+
+    if asleep_dormant(rec) {
+        return asleep_verdicts(family_busy);
+    }
 
     Verdicts {
         show,

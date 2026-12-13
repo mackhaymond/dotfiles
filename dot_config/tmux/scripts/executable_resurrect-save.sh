@@ -135,7 +135,13 @@ GUARD="${RESURRECT_GUARD_SCRIPT:-$HERE/resurrect-guard.sh}"
 # which must stay last), so setting or clearing one is a change worth a save.
 # agent-spawn's links are NOT here: `agent-spawn relink` re-derives them by
 # session id.
-PERSIST_WIN_OPTS="@snooze_back"
+# @agent_asleep (AGENT SLEEP): a sleeping tab has no agent process, so the
+# assistant save holds no session for it and no SessionStart will ever re-mark
+# it. The marker comes back here (by session and index, assistant-restore.sh);
+# `agent-sleep.sh restore` (next in post-restore-all) finds the window by the
+# marker's sid, re-applies the rest of its agent options from the sleep record
+# and re-types the viewer line.
+PERSIST_WIN_OPTS="@snooze_back @agent_asleep"
 PERSIST_FMT="" WIN_PERSIST_FMT=""
 for _po in $PERSIST_WIN_OPTS; do
 	PERSIST_FMT+="#{$_po}${US}"

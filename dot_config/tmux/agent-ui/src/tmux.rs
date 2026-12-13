@@ -274,7 +274,10 @@ impl Tmux {
 /// (contract section 2.1), so a refresh stays ONE tmux call: `start_time`
 /// (`#{start_time}`, the server's start: paused.json's trust rule),
 /// `turn_end`, `turn_result`, `turn_origin`, `bg_owner`, `kids_hold`,
-/// `kid_since`, `seen_at` (`@agent_*` of the same names). Last of all
+/// `kid_since`, `seen_at` (`@agent_*` of the same names), and `asleep`
+/// (`@agent_asleep` `"<epoch> <kind> <sid>"`: agent-sleep.sh ended the
+/// tab's agent process; the sidebar's sleep icon, [`crate::view::Agent::asleep`],
+/// and a sleeping pin's session id, [`crate::pins`]). Last of all
 /// `kept` (`@agent_kept`: a KEPT tab, the epoch it was kept or last
 /// confirmed; the sidebar's KEPT section, [`crate::pins`] and kept.sh) and
 /// `kept_asked` (`@agent_kept_asked`, the keep it last asked about). Last,
@@ -287,7 +290,7 @@ impl Tmux {
 /// and its recommendation, [`crate::view::SettleRec`]: the inbox shelf's
 /// SETTLE block).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 73] = [
+pub const FIELDS: [&str; 74] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -296,7 +299,7 @@ pub const FIELDS: [&str; 73] = [
     "harness", "thread_at", "stash_frozen", "stash_cold", "stash_wake", "child", "ask_from", "pause_voided",
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
-    "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle",
+    "asleep", "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -318,7 +321,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 73] = [
+pub const FORMATS: [&str; 74] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -333,7 +336,7 @@ pub const FORMATS: [&str; 73] = [
     "#{@snooze_back}", "#{@agent_progress}", "#{@agent_turn_start}",
     "#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}", "#{@agent_bg_owner}",
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
-    "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
+    "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
     "#{@agent_progress_seed}", "#{@agent_settle}",
 ];
 
@@ -481,7 +484,7 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 73, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 74, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
@@ -997,9 +1000,9 @@ impl Window {
             pinned: Some(p[34].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
             session_id: p[35].trim().into(),
             pin_key: p[36].trim().into(),
-            kept: Some(p[67].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
-            kept_asked: num(p[68].trim()),
-            settle: p[72].trim().into(),
+            kept: Some(p[68].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
+            kept_asked: num(p[69].trim()),
+            settle: p[73].trim().into(),
             pending_space: parse_slot(p[37].trim()),
             pending_request: p[38].into(),
             pending_color: p[39].trim().into(),
@@ -1022,7 +1025,7 @@ impl Window {
             turn_start: num(p[58].trim()),
             // (Its ETR, `@agent_progress_eta`, and its seed mark,
             // `@agent_progress_seed`, ride on the report: none without one.)
-            progress: crate::progress::Report::parse(p[57]).map(|r| r.with_eta(p[69]).with_seed(p[71])),
+            progress: crate::progress::Report::parse(p[57]).map(|r| r.with_eta(p[70]).with_seed(p[72])),
             label: label.into(),
             session,
             raw,
@@ -1466,11 +1469,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 73);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 74] {
+        assert_eq!(FIELDS.len(), 74);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 75] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 73].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 74].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1639,7 +1642,7 @@ pub(crate) mod tests {
     /// plain, the rest guarded), last.
     fn progress_tail() -> String {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
-            "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_kept}", "#{@agent_kept_asked}",
+            "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}",
             "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}", "#{@agent_settle}"]
             .map(guarded)
             .join("\x1f");

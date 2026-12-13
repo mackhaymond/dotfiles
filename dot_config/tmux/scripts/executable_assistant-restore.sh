@@ -129,7 +129,10 @@ done < <(tmux list-panes -a -F "#{pane_id}${US}#{pane_title}" 2>/dev/null)
 # server rebuilds nothing those marks belong to (its tabs keep their own, and
 # one Mack has since landed on must not come back). @snooze_back is the
 # landing rule's (tmux.conf "BACK FROM A SNOOZE"): not put back on a window
-# some client is already on.
+# some client is already on. @agent_asleep (AGENT SLEEP) comes back on every
+# window that had it: a sleeping tab has no agent in the assistant save, so
+# nothing below resumes it; agent-sleep.sh restore (after this hook) re-applies
+# its agent options from the sleep record and re-types its viewer line.
 TAB_STATE="$RESURRECT_DIR/tab-state.txt"
 if [ -f "$TAB_STATE" ]; then
 	ts_snap="" ts_start="" ts_last="$(readlink "$RESURRECT_DIR/last" 2>/dev/null)"

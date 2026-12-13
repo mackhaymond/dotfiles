@@ -11,6 +11,10 @@
 #   agent-refresh.sh once @W [--force-idle] [--dry-run]
 #                                        one window by hand; --force-idle skips
 #                                        only the 2 h rule
+#   agent-refresh.sh sleep @W [--force-idle] [--dry-run] | wake @W [--wait]
+#                    | sweep [--dry-run] | restore | list
+#                                        agent sleep (agent-sleep.sh is these
+#                                        verbs; docs/agent-sleep.md)
 #
 # docs/agent-refresh.md has the rules in prose. In short: a visible, one-pane,
 # non-home claude tab (no abby), on neither side of a delegation, that
@@ -70,7 +74,9 @@
 # AGENT_REFRESH_EXIT_TICKS / _BACK_TICKS (0.25 s each), _DRAFT_TICKS (0.5 s
 # each), _TMUX_TIMEOUT,
 # _TICK_MAX (s), _PMSET (a stand-in for pmset), STASH_SH, CLOSED_TABS_SH, NOTIFY_SH, SAVE_SOON_SH,
-# AGENT_BG_PENDING, AGENT_PAUSE_STATE_DIR, AGENT_STATE_NOTICE, XDG_STATE_HOME.
+# AGENT_BG_PENDING, AGENT_PAUSE_STATE_DIR, AGENT_STATE_NOTICE, XDG_STATE_HOME;
+# sleep: AGENT_SLEEP_VIEWER (the viewer program, else ~/.local/bin/agent-ui),
+# AGENT_SLEEP_SYSCTL (a stand-in for sysctl, the memory pressure).
 #
 # Bash 3.2 (launchd runs /bin/bash): no associative arrays. closed-tabs.sh and
 # stash.sh run under the `bash` on PATH (the LaunchAgent's has Homebrew's).
@@ -154,15 +160,21 @@ DRAFTS="$STATE_DIR/drafts"
 # ETR deadline) rides with it, and @agent_progress_seed (it is tmux-mcp's
 # seed, not a report) too.
 SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @agent_detail @agent_detail_kind @agent_harness @agent_pinned @review_kept @agent_progress @agent_progress_eta @agent_progress_seed"
+# A sleep keeps these too: the tab must still read as the same idle agent while
+# no process is there (the indicator's SessionEnd skips its clear for a tab
+# with the marker; these are the backstop).
+SLEEP_OPTS="@agent_state @agent_kind @agent_session_id @agent_kept"
+MODE=refresh   # sleep: row_ok, judge_process and last_look apply sleep's rules
 
-dry=0 force_idle=0 verb="" only="" c_draft=""
+dry=0 force_idle=0 verb="" only="" c_draft="" wait_back=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run|-n) dry=1 ;;
         --force-idle) force_idle=1 ;;
-        check) verb=check ;;
-        once) verb=once; only="${2:-}"; [ $# -gt 1 ] && shift ;;
-        -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --wait) wait_back=1 ;;
+        check|sweep|restore|list) verb=$1 ;;
+        once|sleep|wake) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "agent-refresh.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -170,23 +182,25 @@ done
 [ -z "$verb" ] && [ "$dry" = 1 ] && verb=check
 if [ -z "$verb" ]; then
     echo "usage: agent-refresh.sh check | --dry-run | once @W [--force-idle] [--dry-run]" >&2
+    echo "       agent-refresh.sh sleep @W [--force-idle] [--dry-run] | wake @W [--wait] | sweep [--dry-run] | restore | list" >&2
     exit 2
 fi
-if [ "$verb" = once ]; then
-    case "$only" in
-        @*[!0-9]*|@|'') echo "agent-refresh.sh: once needs a window id (@12)" >&2; exit 2 ;;
-        @*) ;;
-        *) echo "agent-refresh.sh: once needs a window id (@12)" >&2; exit 2 ;;
-    esac
-fi
+case "$verb" in
+    once|sleep|wake)
+        case "$only" in
+            @*[!0-9]*|@|'') echo "agent-refresh.sh: $verb needs a window id (@12)" >&2; exit 2 ;;
+            @*) ;;
+            *) echo "agent-refresh.sh: $verb needs a window id (@12)" >&2; exit 2 ;;
+        esac ;;
+esac
 
 now() { if [ -n "${AGENT_REFRESH_NOW:-}" ]; then printf '%s' "$AGENT_REFRESH_NOW"; else date +%s; fi; }
 
 # The decision: printed on a dry run (and by `once`), logged otherwise.
 say() {
     if [ "$dry" = 1 ]; then printf '%s\n' "$*"; return 0; fi
-    [ "$verb" = once ] && printf '%s\n' "$*"
-    mkdir -p "$STATE_DIR" 2>/dev/null
+    case "$verb" in once|sleep|wake|restore) printf '%s\n' "$*" ;; esac
+    mkdir -p "${LOGFILE%/*}" 2>/dev/null
     printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOGFILE" 2>/dev/null
     local n
     n=$(wc -l <"$LOGFILE" 2>/dev/null | tr -d ' ')
@@ -573,7 +587,55 @@ def jload(path):
     except Exception:
         return 1
 
-sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "bg": bg, "setmodel": setmodel, "jset": jset, "jload": jload}[sys.argv[1]](*sys.argv[2:]) or 0)
+# A sleep record (agent-sleep/<sid>.json, 0600): `sset FILE k v...` merges
+# (opt:<name> into "opts", the NUMS as integers, "" as null), `sload FILE
+# FIELDS` prints them as x_<field> assignments, the saved options in x_opts
+# ("name US value", RS-separated, as jload).
+NUMS = {"slept_at", "idle_since", "rss_kb", "cols", "rows", "typed", "woke_seen", "failed_at"}
+def sset(path, *kv):
+    try:
+        d = json.load(open(path))
+    except Exception:
+        d = {}
+    d.setdefault("opts", {})
+    for k, v in zip(kv[::2], kv[1::2]):
+        if k.startswith("opt:"):
+            d["opts"][k[4:]] = v
+        elif k in NUMS:
+            try:
+                d[k] = int(v)
+            except ValueError:
+                d[k] = None
+        else:
+            d[k] = v
+    tmp = "%s.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f, indent=1)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def sload(path, fields):
+    import shlex
+    try:
+        d = json.load(open(path))
+        opts = d.get("opts") or {}
+        out = ["x_%s=%s" % (k, shlex.quote("" if d.get(k) is None else str(d.get(k)))) for k in fields.split()]
+        out.append("x_opts=" + shlex.quote("\x1e".join(k + US + str(v) for k, v in opts.items())))
+        print("\n".join(out))
+    except Exception:
+        return 1
+
+def _guard_sset(path, *kv):
+    # Never made anew by a partial write (a wake racing the record removal).
+    if not os.path.exists(path) and "sid" not in kv[::2]:
+        return 1
+    return sset(path, *kv)
+
+sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "bg": bg, "setmodel": setmodel, "jset": jset, "jload": jload,
+          "sset": _guard_sset, "sload": sload}[sys.argv[1]](*sys.argv[2:]) or 0)
 ' "$@"
 }
 
@@ -588,7 +650,7 @@ resolved_path() {
 server=$(tmux list-windows -a -F "#{socket_path}${US}#{start_time}" 2>/dev/null | head -1)
 if [ -z "$server" ]; then
     say "skip: no tmux server"
-    [ "$verb" = once ] && exit 3
+    case "$verb" in once|sleep|wake) exit 3 ;; esac
     exit 0
 fi
 SOCKET=${server%%"$US"*}
@@ -599,7 +661,7 @@ allow_real=""
 [ -n "${AGENT_REFRESH_ALLOW_SOCKET:-}" ] && allow_real="$(resolved_path "$AGENT_REFRESH_ALLOW_SOCKET")"
 if [ -z "$sock_real" ] || { [ "$sock_real" != "$default_real" ] && [ "$sock_real" != "$allow_real" ]; }; then
     say "skip: not the default tmux server: ${SOCKET:-?}"
-    [ "$verb" = once ] && exit 3
+    case "$verb" in once|sleep|wake) exit 3 ;; esac
     exit 0
 fi
 
@@ -609,12 +671,20 @@ fi
 # either side of a delegation (the links, not their state).
 FAMILY="#{?#{||:#{@agent_child},#{@agent_parent}},delegated-child,#{?#{@agent_kids},delegating,}}"
 HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents scratch btop-popup pending #{@space_hidden_sessions} }},1,0}"
-ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_since}${US}#{@agent_key}${US}${FAMILY}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
+ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_since}${US}#{@agent_key}${US}${FAMILY}${US}#{@agent_asleep}${US}#{@agent_woke}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
 
 all_rows() { tmux list-windows -a -F "$ROW_FMT" 2>/dev/null; }
 row_of() { all_rows | awk -F"$US" -v w="$1" '$1 == w { print; exit }'; }
 parse_row() {
-    IFS="$US" read -r r_win r_sess r_hidden r_home r_panes r_linked r_clients r_pane r_ppid _ r_kind r_harness r_since r_key r_family r_title <<<"$1"
+    IFS="$US" read -r r_win r_sess r_hidden r_home r_panes r_linked r_clients r_pane r_ppid _ r_kind r_harness r_since r_key r_family r_asleep r_woke r_title <<<"$1"
+    # Sleep dates idle time by the epoch of any stamp, whatever its word, as
+    # long as agent-status shows idle, or by the last wake (@agent_woke, the
+    # engine's own stamp) when that is later (docs/agent-sleep.md).
+    r_sepoch=${r_since%% *}
+    case "$r_sepoch" in ''|*[!0-9]*) r_sepoch="" ;; *) r_sepoch=$((10#$r_sepoch)) ;; esac
+    case "$r_woke" in ''|*[!0-9]*) ;; *) [ -n "$r_sepoch" ] && [ "$((10#$r_woke))" -gt "$r_sepoch" ] && r_sepoch=$((10#$r_woke)) ;; esac
+    r_sidle=""
+    [ -n "$r_sepoch" ] && r_sidle=$(( $(now) - r_sepoch ))
     # Idle since when: only an `<epoch> idle` stamp dates it (a timestamp
     # read, not a state: whether it shows idle is agent-status's). Any other
     # stamp (`<epoch> done` left by a done put back, a running one) gives no
@@ -671,13 +741,25 @@ row_ok() {
     [ "$r_kind" = claude ] || { no "not Claude Code (${r_kind:-no agent})"; return 1; }
     case "$r_harness" in ''|claude) ;; *) no "harness $r_harness"; return 1 ;; esac
     [ -z "$r_family" ] || { no "$r_family"; return 1; }
-    [ "${r_clients:-1}" = 0 ] || { no "on screen"; return 1; }
-    [ -n "$r_epoch" ] || { no "idle since when is unknown"; return 1; }
-    if [ "$force_idle" = 0 ] && [ "$r_idle" -lt "$MIN_IDLE" ]; then
-        no "idle under $((MIN_IDLE / 3600))h"; return 1
+    # Asleep (agent-sleep): no process to restart, and nothing to sleep again.
+    [ -z "$r_asleep" ] || { no "asleep"; return 1; }
+    if [ "$MODE" = sleep ]; then
+        # By hand (`sleep @W`, a key) it may be the tab Mack is looking at.
+        [ "${r_clients:-1}" = 0 ] || [ "$verb" = sleep ] || { no "on screen"; return 1; }
+        [ -n "$r_sepoch" ] || { no "idle since when is unknown"; return 1; }
+        if [ "$force_idle" = 0 ] && [ "$r_sidle" -lt "$SLEEP_MIN" ]; then
+            no "idle under $(fmt_secs "$SLEEP_MIN")${PRESSED:+ (memory pressure)}"; return 1
+        fi
+    else
+        [ "${r_clients:-1}" = 0 ] || { no "on screen"; return 1; }
+        [ -n "$r_epoch" ] || { no "idle since when is unknown"; return 1; }
+        if [ "$force_idle" = 0 ] && [ "$r_idle" -lt "$MIN_IDLE" ]; then
+            no "idle under $((MIN_IDLE / 3600))h"; return 1
+        fi
     fi
     status_ok "$r_win"
 }
+fmt_secs() { if [ $(($1 % 3600)) = 0 ]; then printf '%dh' $(($1 / 3600)); else printf '%dm' $(($1 / 60)); fi; }
 
 # --- processes -----------------------------------------------------------------
 # The same process the sessions file was written by (not a reused pid): alive,
@@ -920,6 +1002,18 @@ judge() {
     case "$s_status" in idle|shell) ;; *) no "session status ${s_status:-unknown}"; return 1 ;; esac
     failed_before "$r_win" "$s_sid" "$INSTALLED" && { no "failed before on $INSTALLED (not retried)"; return 1; }
     [ -e "$(journal_of "$r_win")" ] && { no "a restart is already in flight"; return 1; }
+    judge_process || return 1
+    if [ "$c_why" = channel ]; then
+        case "$c_cmd" in *"$CHANNEL_ENTRY"*) ;; *) no "its resume would not add the channel"; return 1 ;; esac
+    fi
+    return 0
+}
+# What a restart and a sleep both judge once the window's one Claude Code is
+# known (s_*): the pane, the process, what only it holds, the resume command
+# (→ c_cmd; c_draft: refresh carries its draft over). MODE=sleep: a draft
+# always refuses (no carry-over in sleep's v1).
+judge_process() {
+    local out tool apid sid rc tp shell model
     [ -d "$s_cwd" ] || { no "its directory is gone: $s_cwd"; return 1; }
 
     # The agent must be the pane shell's foreground job: with no shell under it
@@ -929,6 +1023,7 @@ judge() {
         || { no "not its shell's foreground job"; return 1; }
 
     if ! stash_check "$r_win"; then
+        [ "$MODE" = refresh ] || return 1
         # Idle long enough overrules a draft (never --force-idle): it is carried
         # over. Every other guard still holds.
         case "$WHY" in *"unsent text in the agent's composer"*) ;; *) return 1 ;; esac
@@ -975,9 +1070,6 @@ judge() {
         *) no "its model could not be set"; return 1 ;;
     esac
     case "$c_cmd$s_cwd" in *[[:cntrl:]]*) no "control characters in the resume command"; return 1 ;; esac
-    if [ "$c_why" = channel ]; then
-        case "$c_cmd" in *"$CHANNEL_ENTRY"*) ;; *) no "its resume would not add the channel"; return 1 ;; esac
-    fi
     return 0
 }
 # The leading space keeps it out of the shell's history.
@@ -996,7 +1088,7 @@ post_toast() {   # <file>
     done < <(tmux list-clients -F '#{client_activity}' 2>/dev/null)
     [ -n "$seen" ] || return 0
     { IFS= read -r title; IFS= read -r text; } <"$1"
-    case "$title" in *restarting) kind=warn ttl=120 ;; esac
+    case "$title" in *restarting|*asleep) kind=warn ttl=120 ;; esac
     text=${text//$h/$h$h}   # notify.sh expands formats; ours never means one
     if [ -x "$NOTIFY_SH" ]; then
         bounded 10 "$NOTIFY_SH" -c '*' -k "$kind" -t "$ttl" -T "$title" -- "$text" >/dev/null 2>&1
@@ -1355,11 +1447,14 @@ finish() {   # <journal>
 # mode makes C-u no line-kill, and runs text in vicmd as commands: C-c always
 # gives a fresh insert-mode prompt), then, once that prompt is read (_ready), the
 # line and Enter. 1 = not typed, or tmux did not answer: the journal stays.
-type_line() {   # (p_tty from at_prompt)
+# "any": on screen too (a sleep by hand: Mack asked for it in that tab).
+type_line() {   # [any] (p_tty from at_prompt)
     local buf="agent-refresh-$$" self=$here/${BASH_SOURCE[0]##*/} h='#' rc
+    local cond="#{&&:#{==:#{window_active_clients},0},#{==:#{pane_pid},$j_pane_pid}}"
+    [ "${1:-}" = any ] && cond="#{==:#{pane_pid},$j_pane_pid}"
     self=${self//$h/$h$h}
     tmux set-buffer -b "$buf" -- "$j_line" ';' \
-        if-shell -F -t "$j_pane" "#{&&:#{==:#{window_active_clients},0},#{==:#{pane_pid},$j_pane_pid}}" \
+        if-shell -F -t "$j_pane" "$cond" \
         "copy-mode -q -t $j_pane ; send-keys -t $j_pane C-c ; if-shell \"/bin/bash '$self' _ready $p_tty $j_pane_pid\" \"paste-buffer -d -r -b $buf -t $j_pane ; send-keys -t $j_pane Enter\"" \
         >/dev/null 2>&1
     rc=$?
@@ -1439,8 +1534,11 @@ last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
         has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; }
     fi
     # The state: row_ok's agent-status batch above, moments ago (no second call).
-    [ "$(tmux display-message -p -t "$2" "#{window_active_clients}${US}#{window_id}" 2>/dev/null)" = "0${US}$1" ] \
-        && same_proc "$4" "$5" || { no "it was just used"; return 1; }
+    local on
+    on=$(tmux display-message -p -t "$2" "#{window_active_clients}${US}#{window_id}" 2>/dev/null)
+    # (A sleep by hand may be on screen: only the window must still be it.)
+    [ "$MODE" = sleep ] && [ "$verb" = sleep ] && case "$on" in *"$US"*) on="0$US${on#*"$US"}" ;; esac
+    [ "$on" = "0${US}$1" ] && same_proc "$4" "$5" || { no "it was just used"; return 1; }
 }
 
 # Restart the judged window (r_*, s_*, c_cmd). 3 = refused at the last moment.
@@ -1630,6 +1728,15 @@ lock() {
         sleep 15; kill "KILL", $p if getppid == $p' "$TICK_MAX" $$ >/dev/null 2>&1 </dev/null &
     WATCHDOG=$!
 }
+# By hand (sleep, restore): a few seconds' grace for a tick that holds it.
+lock_wait() {   # <seconds>
+    local i=0
+    until lock; do
+        i=$((i + 1))
+        [ "$i" -lt $(($1 * 2)) ] || return 1
+        sleep 0.5
+    done
+}
 unlock() {
     [ "$LOCKED" = 1 ] || return 0
     unsize
@@ -1650,12 +1757,630 @@ fmt_idle() {
 }
 describe() { printf '%s %s [%s] "%s"' "$r_win" "${r_key:--}" "$r_sess" "$r_title"; }
 
-# Nothing restarts this tick: `check` is done (0), `once` refused (3).
+# Nothing restarts this tick: `check` is done (0), `once` refused (3). A
+# `check` holding the lock still runs the sleep sweep: its own rules decide
+# (battery and the installed version are refresh's alone).
 stop() {
     say "skip: $*"
     [ "$verb" = once ] && exit 3
+    [ "$verb" = check ] && [ "$LOCKED" = 1 ] && sleep_sweep
     exit 0
 }
+
+# --- sleep ---------------------------------------------------------------------------
+# Agent sleep (docs/agent-sleep.md): an idle Claude Code tab's PROCESS ends, its
+# tab stays. Refresh's first half (judge_process, the record, last_look,
+# SIGTERM, the shell back at its prompt), then one line typed there:
+#   <viewer> sleep-view --record <rec> && clear && cd <cwd> && <resume>
+# The viewer shows the last screen until Space Space (or `wake`: SIGUSR1), and
+# exits 0: the shell runs the rest, the resume. Window option @agent_asleep =
+# "<epoch> claude <sid>" marks it from before the kill until the agent is back
+# (the indicator's SessionStart unsets it; so do `wake --wait` and the sweep).
+# The record agent-sleep/<sid>.json (0600) is the journal: written before the
+# kill, removed once the woken agent is seen. Keyed by session id, since
+# window ids change over a tmux restart (`restore`).
+SLEEP_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sleep"
+SLEEP_LOG="$SLEEP_DIR/log"
+VIEWER="${AGENT_SLEEP_VIEWER:-$HOME/.local/bin/agent-ui}"
+SLEEP_IDLE=7200      # s idle before a sweep sleeps a tab (global option @sleep_idle)
+SLEEP_PRESSED=1800   # s, under memory pressure (kern.memorystatus_vm_pressure_level >= 2)
+SLEEP_MAX=4          # sleeps per sweep
+SLEEP_START_MAX=300  # s into a tick: no further sleep is begun
+WAKE_GRACE=90        # s a wake has to bring the agent back
+VIEWER_TICKS=40      # 0.25 s each: the viewer up once its line is typed
+FAILED_DAYS=7        # a given-up record (its resume command) is kept so long
+WAKE_LOCK=${AGENT_SLEEP_WAKE_LOCK:-45}            # s `wake` waits for the lock before typing
+SERVER_SETTLE=${AGENT_SLEEP_SERVER_SETTLE:-600}   # s a new server is given for `restore`
+X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at"
+
+x_load() {   # <record> → x_*; 1 = unreadable or incomplete, 3 = could not ask
+    local f out rc
+    for f in $X_FIELDS opts; do eval "x_$f=''"; done
+    out=$(helper sload "$1" "$X_FIELDS" 2>/dev/null); rc=$?
+    [ "$rc" -le 1 ] || return 3
+    [ "$rc" = 0 ] || return 1
+    eval "$out"
+    [ -n "$x_sid" ] && [ -n "$x_window" ] && [ -n "$x_pane" ] && [ -n "$x_line" ]
+}
+xset() { helper sset "$@" >/dev/null 2>&1; }   # <record> k v...: merged (never made anew)
+
+# The idle a sweep needs → SLEEP_MIN (PRESSED: lowered by memory pressure).
+sleep_min() {
+    local v p
+    PRESSED=""
+    v=$(tmux show-options -gqv @sleep_idle 2>/dev/null)
+    case "$v" in ''|*[!0-9]*) v=$SLEEP_IDLE ;; esac
+    p=$(bounded 5 "${AGENT_SLEEP_SYSCTL:-/usr/sbin/sysctl}" -n kern.memorystatus_vm_pressure_level 2>/dev/null | tr -d ' \n')
+    case "$p" in ''|*[!0-9]*) p=0 ;; esac
+    if [ "$p" -ge 2 ] && [ "$v" -gt "$SLEEP_PRESSED" ]; then v=$SLEEP_PRESSED PRESSED=1; fi
+    SLEEP_MIN=$v
+}
+
+# No viewer, no sleep: the kill would leave a bare shell. Asked once a run.
+VIEWER_OK=""
+viewer_ok() {
+    if [ -z "$VIEWER_OK" ]; then
+        if [ -x "$VIEWER" ] && bounded 5 "$VIEWER" sleep-view --help >/dev/null 2>&1; then VIEWER_OK=1; else VIEWER_OK=0; fi
+    fi
+    [ "$VIEWER_OK" = 1 ] || { no "no sleep viewer ($VIEWER sleep-view)"; return 1; }
+}
+# The leading space keeps it out of the shell's history (as resume_line). The
+# viewer exits 0 only for a wake, so `<record>.woke` (its mtime) says one
+# happened: the sweep tells a failed wake from a viewer that died that way.
+sleep_line() {   # <record> <cwd> <resume>
+    printf ' %s sleep-view --record %s && touch %s && clear && cd %s && %s' "$(squote "$VIEWER")" "$(squote "$1")" \
+        "$(squote "$1.woke")" "$(squote "$2")" "$3"
+}
+# A session id that may become a path: no slash, no leading dot, no "..".
+sid_ok() {
+    case "$1" in [A-Za-z0-9]*) ;; *) return 1 ;; esac
+    case "$1" in *[!A-Za-z0-9._-]*|*..*) return 1 ;; esac
+}
+# A wake was seen in the loaded record's window: @agent_woke dates its idle
+# clock from now (parse_row), whatever SessionStart did or did not restamp.
+woke_stamp() { tmux set-option -w -t "$x_window" @agent_woke "$(date +%s)" >/dev/null 2>&1; return 0; }
+# KB resident in <pid> and everything under it.
+tree_rss() {
+    ps -A -o pid= -o ppid= -o rss= 2>/dev/null | awk -v root="$1" '
+        { pp[$1] = $2; rs[$1] = $3 }
+        END {
+            for (p in pp) {
+                q = p; n = 0
+                while (q != "" && q + 0 > 1 && n < 30) { if (q + 0 == root + 0) { s += rs[p]; break } q = pp[q]; n++ }
+            }
+            print s + 0 }'
+}
+# The pane shell's foreground job is the viewer (of that record, if named): →
+# VPID, its process group.
+viewer_in() {   # <pane pid> [record]
+    local fg cmd
+    VPID=""
+    fg=$(ps_num tpgid "$1")
+    case "$fg" in ''|*[!0-9]*|0) return 1 ;; esac
+    [ "$fg" != "$1" ] || return 1
+    cmd=$(ps -ww -o command= -p "$fg" 2>/dev/null)
+    case "$cmd" in *" sleep-view "*|*" sleep-view") ;; *) return 1 ;; esac
+    [ -z "${2:-}" ] || case "$cmd" in *"$2"*) ;; *) return 1 ;; esac
+    VPID=$fg
+}
+# The loaded record's marker off its tab, if it is still that one.
+unmark() {
+    local mk
+    mk=$(tmux show-options -wqv -t "$x_window" @agent_asleep 2>/dev/null) || return 0
+    case "$mk" in *" $x_sid") tmux set-option -uw -t "$x_window" @agent_asleep >/dev/null 2>&1 ;; esac
+    return 0
+}
+sleep_drop() {   # <record>: it and its snapshot gone
+    rm -f "$1" "$1.woke"
+    case "$x_snapshot" in "$SLEEP_DIR"/*) rm -f "$x_snapshot" ;; esac
+    rm -f "$TOASTS/asleep-${x_window#@}"
+}
+# The saved options back (the backstop for a SessionEnd that cleared them),
+# while the tab is still asleep. One tmux command list.
+put_opts() {
+    local o v set=()
+    [ -n "$(tmux show-options -wqv -t "$x_window" @agent_asleep 2>/dev/null)" ] || return 0
+    while IFS= read -r -d $'\x1e' o; do
+        v=${o#*"$US"}; o=${o%%"$US"*}
+        [ -n "$o" ] && [ -n "$v" ] || continue
+        # An argument ending in ; would end the tmux command (restore_opts).
+        case "$v" in *';') v="${v%;}\\;" ;; esac
+        [ "${#set[@]}" -gt 0 ] && set+=(';')
+        set+=(set-option -w -t "$x_window" -- "$o" "$v")
+    done < <(printf '%s\x1e' "$x_opts")
+    [ "${#set[@]}" -gt 0 ] && tmux "${set[@]}" >/dev/null 2>&1
+    return 0
+}
+# Given up on the loaded record: the marker goes, the record stays (with its
+# resume command, FAILED_DAYS), and Mack is told how to bring it back.
+sleep_fail() {   # <record> <why> [title] [running]
+    unmark
+    rm -f "$TOASTS/asleep-${x_window#@}" "$1.woke"
+    xset "$1" failed "$2" failed_at "$(date +%s)"
+    say "FAILED $x_window ($x_title): $2"
+    if [ -n "${4:-}" ]; then toast "${3:-Agent sleep failed}" "$x_title: $2."
+    else toast "${3:-Agent sleep failed}" "$x_title: $2. Bring it back: cd $(squote "$x_cwd") && $x_cmd"; fi
+}
+
+# The parsed row's window, judged for sleep (contract rule 8): 0 with c_cmd and
+# s_*; 1 = WHY. The window rules are row_ok's (MODE=sleep), the process's
+# judge_process's: refresh's own guards, minus its version rule.
+sleep_judge() {
+    local rc
+    c_cmd="" c_draft="" c_why=""
+    viewer_ok || return 1
+    row_ok || return 1
+    session_in "$r_win" "$r_ppid"; rc=$?
+    case "$rc" in
+        1) no "no registered Claude Code process"; return 1 ;;
+        2) no "two Claude Code processes"; return 1 ;;
+        3) no "the session files could not be read"; return 1 ;;
+    esac
+    case "$s_status" in idle|shell) ;; *) no "session status ${s_status:-unknown}"; return 1 ;; esac
+    [ -e "$(journal_of "$r_win")" ] && { no "an agent-refresh restart is in flight"; return 1; }
+    judge_process
+}
+
+# Put the judged window to sleep (r_*, s_*, c_cmd). 0 asleep, 3 refused at the
+# last moment (WHY), 1 failed, 2 left half done for the sweep.
+sleep_one() {
+    local win=$r_win pid=$s_pid rec snap o v fmt="" vals kv=() wh rss now
+    sid_ok "$s_sid" || { no "its session id cannot name a record: $s_sid"; return 3; }
+    rec="$SLEEP_DIR/$s_sid.json" snap="$SLEEP_DIR/$s_sid.ansi"
+    rm -f "$rec.woke"
+    ( umask 077; mkdir -p "$SLEEP_DIR" ) || { no "$SLEEP_DIR could not be made"; return 3; }
+    # All or nothing, as restart(): a read that failed is no unset option.
+    for o in $SAVE_OPTS $SLEEP_OPTS; do fmt="$fmt#{$o}$US"; done
+    vals=$(tmux display-message -p -t "$win" "${fmt}#{pane_width} #{pane_height}${US}end" 2>/dev/null) \
+        || { no "its options could not be read"; return 3; }
+    for o in $SAVE_OPTS $SLEEP_OPTS; do
+        case "$vals" in *"$US"*) ;; *) no "its options could not be read"; return 3 ;; esac
+        v=${vals%%"$US"*}; vals=${vals#*"$US"}
+        [ -n "$v" ] && kv+=("opt:$o" "$v")
+    done
+    wh=${vals%%"$US"*}; vals=${vals#*"$US"}
+    [ "$vals" = end ] || { no "its options could not be read"; return 3; }
+    case "$wh" in [0-9]*' '[0-9]*) ;; *) no "its size could not be read"; return 3 ;; esac
+    rss=$(tree_rss "$pid")
+    rm -f "$rec" "$snap"
+    # The visible screen as it is, before the kill: the viewer's preview.
+    if ! ( umask 077; tmux capture-pane -e -p -t "$r_pane" >"$snap" ) 2>/dev/null || [ ! -s "$snap" ]; then
+        rm -f "$snap"; no "its screen could not be captured"; return 3
+    fi
+    now=$(date +%s)
+    if ! { helper sset "$rec" sid "$s_sid" kind claude window "$win" pane "$r_pane" pane_pid "$r_ppid" pid "$pid" \
+            pstart "$s_pstart" server "$SERVER_START" cwd "$s_cwd" cmd "$c_cmd" line "$(sleep_line "$rec" "$s_cwd" "$c_cmd")" \
+            slept_at "$now" idle_since "$r_sepoch" rss_kb "$rss" title "$r_title" cols "${wh% *}" rows "${wh#* }" \
+            snapshot "$snap" phase killing typed 0 told "" woke_seen "" failed "" failed_at "" ${kv[@]+"${kv[@]}"} >/dev/null 2>&1 \
+            && x_load "$rec"; }; then
+        rm -f "$rec" "$snap"; no "its record could not be written"; return 3
+    fi
+    if ! last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"; then
+        rm -f "$rec" "$snap"; no "changed at the last moment: $WHY"; return 3
+    fi
+    # The marker after the last look (agent-status reads a marked tab as asleep,
+    # which would answer that look for it), and nothing but the kill after it.
+    if ! tmux set-option -w -t "$win" @agent_asleep "$now claude $s_sid" >/dev/null 2>&1; then
+        rm -f "$rec" "$snap"; no "its marker could not be set"; return 3
+    fi
+    kill -TERM "$pid" 2>/dev/null
+    xset "$rec" phase signalled
+    say "sleeping $win ($x_title): pid $pid, session $x_sid, $((rss / 1024)) MB"
+    sleep_settle "$rec"
+}
+# The loaded record's agent was told to end: its shell's prompt, the options,
+# the line, the viewer. 0 asleep, 1 failed, 2 left for the sweep.
+sleep_settle() {   # <record>
+    local i=0 ok=0 any="" on
+    [ "$verb" = sleep ] && any=any   # by hand: on screen too
+    j_window=$x_window j_pane=$x_pane j_pane_pid=$x_pane_pid j_line=$x_line j_sid=$x_sid
+    while [ "$ok" -lt 3 ]; do
+        if [ "$i" -ge "$EXIT_TICKS" ]; then
+            if kill -0 "$x_pid" 2>/dev/null; then say "$x_window: it has not exited after $((EXIT_TICKS / 4))s (pid $x_pid); the sweep looks again"
+            else say "$x_window: its pane is not at a prompt after $((EXIT_TICKS / 4))s; the sweep looks again"; fi
+            return 2
+        fi
+        if kill -0 "$x_pid" 2>/dev/null; then ok=0
+        elif at_prompt "$x_pane" "$x_pane_pid" "$x_window"; then ok=$((ok + 1))
+        else
+            ok=0
+            pane_gone && { sleep_fail "$1" "its tab closed when the agent exited"; return 1; }
+        fi
+        sleep 0.25; i=$((i + 1))
+    done
+    put_opts
+    if ! type_line $any; then
+        on=$(tmux display-message -p -t "$x_pane" '#{window_active_clients}' 2>/dev/null)
+        case "$on" in
+            ''|0|*[!0-9]*) say "$x_window: its line was not typed; the sweep types it" ;;
+            *)  say "$x_window: on screen, its line was not typed; the sweep types it off screen"
+                if [ -z "$x_told" ] && xset "$1" told 1; then
+                    toast "Agent asleep" "$x_title is asleep; its preview shows when you leave its tab. Or wake it now: cd $(squote "$x_cwd") && $x_cmd" "asleep-${x_window#@}"
+                fi ;;
+        esac
+        return 2
+    fi
+    xset "$1" typed "$(( ${x_typed:-0} + 1 ))" phase asleep
+    i=0
+    until viewer_in "$x_pane_pid" "$1"; do
+        i=$((i + 1))
+        [ "$i" -lt "$VIEWER_TICKS" ] || { say "$x_window: its viewer did not show; the sweep looks again"; return 1; }
+        sleep 0.25
+    done
+    # Hooks repaint late (finish()): the options once more.
+    sleep 2
+    put_opts
+    say "asleep: $x_window ($x_title), session $x_sid, freed $((x_rss_kb / 1024)) MB"
+    return 0
+}
+
+# One record against its tab now, under the lock (the sweep): awake → removed;
+# the viewer up → nothing; a shell at its prompt → the line typed again, once;
+# a wake that brought nothing back, or a line that cannot be typed for 30 min
+# → given up (sleep_fail).
+sleep_check() {   # <record> (x_*, the window that carries its marker)
+    local rc now age wk fg
+    now=$(date +%s)
+    age=$(( now - ${x_slept_at:-0} ))
+    # When a wake was seen: `wake` writes woke_seen; Space Space leaves only
+    # <record>.woke (sleep_line).
+    wk=$x_woke_seen
+    [ -z "$wk" ] && [ -e "$1.woke" ] && wk=$(stat -f %m "$1.woke" 2>/dev/null)
+    case "$wk" in *[!0-9]*) wk="" ;; esac
+    j_window=$x_window j_pane=$x_pane j_pane_pid=$x_pane_pid j_line=$x_line j_sid=$x_sid
+    session_in "$x_window" "$x_pane_pid"; rc=$?
+    case "$rc" in
+        3) say "$x_window: the session files could not be read; later"; return 0 ;;
+        2) say "$x_window: two Claude Code processes in its tab; later"; return 0 ;;
+    esac
+    if [ "$rc" = 0 ]; then
+        if [ "$s_pid" = "$x_pid" ]; then
+            # The process the sleep was for: never signalled (a tick that died
+            # before the kill), or not exiting.
+            if [ "$x_phase" = killing ]; then
+                unmark; sleep_drop "$1"; say "$x_window was never signalled; awake as it was"
+            elif [ "$age" -ge 120 ]; then
+                sleep_fail "$1" "it did not exit on SIGTERM (still running)" "" running
+            fi
+            return 0
+        fi
+        if ours; then
+            woke_stamp; unmark; sleep_drop "$1"; say "$x_window ($x_title) is awake: record removed"
+            return 0
+        fi
+        unmark
+        xset "$1" failed "another Claude Code session is in its tab" failed_at "$now"
+        say "$x_window: another Claude Code session is in its tab; its record is kept"
+        return 0
+    fi
+    if viewer_in "$x_pane_pid" "$1"; then
+        [ -z "$x_woke_seen" ] || xset "$1" woke_seen ""
+        rm -f "$1.woke"
+        return 0
+    fi
+    if ! at_prompt "$x_pane" "$x_pane_pid" "$x_window"; then
+        # Something runs there: the resume starting (a wake), or not ours. A
+        # resume of this conversation still starting is never failed.
+        fg=$(ps_num tpgid "$x_pane_pid")
+        case "$(ps -ww -o command= -p "${fg:-0}" 2>/dev/null) " in
+            *"--resume $x_sid "*|*"--resume=$x_sid "*) return 0 ;;
+        esac
+        if [ "${x_typed:-0}" = 0 ]; then
+            [ "$age" -ge "$JOURNAL_GIVE_UP" ] && sleep_fail "$1" "its pane is not at a prompt"
+        elif [ -z "$wk" ]; then xset "$1" woke_seen "$now"
+        elif [ $((now - wk)) -ge "$WAKE_GRACE" ]; then sleep_fail "$1" "it did not come back from its wake" "Agent wake failed"
+        fi
+        return 0
+    fi
+    if [ -n "$wk" ]; then
+        # Woken (never re-slept): it failed once its grace is past.
+        [ $((now - wk)) -ge "$WAKE_GRACE" ] && sleep_fail "$1" "its wake did not bring it back" "Agent wake failed"
+        return 0
+    fi
+    [ "${x_typed:-0}" -ge 2 ] && { sleep_fail "$1" "it did not stay asleep (its viewer ended twice)"; return 0; }
+    if type_line; then
+        xset "$1" typed "$(( ${x_typed:-0} + 1 ))" phase asleep
+        rm -f "$TOASTS/asleep-${x_window#@}"
+        say "$x_window ($x_title): its sleep line typed (again)"
+        return 0
+    fi
+    # On screen, or tmux did not answer: later. A kill never typed is given up
+    # after 30 min, as refresh's journal is.
+    if [ "${x_typed:-0}" = 0 ] && [ "$age" -ge "$JOURNAL_GIVE_UP" ]; then sleep_fail "$1" "its tab stayed on screen"; fi
+    return 0
+}
+# Every record against the tabs, cheap with none.
+sleep_tidy() {
+    local f marks m mw mp mpp now rc
+    # A wake's stamp outliving its record (closed-tabs.sh removes only the
+    # .json and .ansi).
+    for f in "$SLEEP_DIR"/*.json.woke; do
+        [ -e "$f" ] && [ ! -e "${f%.woke}" ] && rm -f "$f"
+    done
+    set -- "$SLEEP_DIR"/*.json
+    [ -e "$1" ] || return 0
+    marks=$(tmux list-windows -a -F "#{window_id}${US}#{pane_id}${US}#{pane_pid}${US}#{@agent_asleep}" 2>/dev/null) && [ -n "$marks" ] || return 0
+    now=$(date +%s)
+    for f; do
+        x_load "$f"
+        case $? in
+            0) ;;
+            3) continue ;;
+            *) say "unreadable sleep record ${f##*/}: removed"; rm -f "$f"; continue ;;
+        esac
+        m=$(printf '%s\n' "$marks" | awk -F"$US" -v s="$x_sid" '{ n = split($4, a, " "); if (n >= 3 && a[3] == s) { print; exit } }')
+        if [ -z "$m" ]; then
+            # Its tab woke (the indicator cleared the marker) or closed; a given-up
+            # one is kept a while for its resume command. One from before a
+            # tmux restart that no restore marked again (the server up 10 min):
+            # given up, never silently dropped, unless its conversation runs.
+            sid_live "$x_sid"; rc=$?
+            if [ "$rc" = 3 ]; then continue
+            elif [ "$rc" = 0 ]; then sleep_drop "$f"; say "$x_sid ($x_title): running again: record removed"
+            elif [ -z "$x_failed" ] && [ "$x_server" != "$SERVER_START" ]; then
+                [ $((now - SERVER_START)) -ge "$SERVER_SETTLE" ] 2>/dev/null \
+                    && sleep_fail "$f" "tmux restarted and its tab did not come back asleep"
+            elif [ -z "$x_failed" ]; then sleep_drop "$f"; say "$x_sid ($x_title): no tab asleep with it: record removed"
+            elif [ $((now - ${x_failed_at:-0})) -ge $((FAILED_DAYS * 86400)) ]; then sleep_drop "$f"; fi
+            continue
+        fi
+        [ -z "$x_failed" ] || continue
+        IFS="$US" read -r mw mp mpp _ <<<"$m"
+        if [ "$mw $mp $mpp $x_server" != "$x_window $x_pane $x_pane_pid $SERVER_START" ]; then
+            xset "$f" window "$mw" pane "$mp" pane_pid "$mpp" server "$SERVER_START"
+            x_window=$mw x_pane=$mp x_pane_pid=$mpp x_server=$SERVER_START
+        fi
+        sleep_check "$f"
+    done
+}
+# The claude tabs a sweep may sleep (all: every agent, for --dry-run), longest
+# idle first (by any stamp's epoch).
+sleep_rows() {   # <all_rows output> [all]
+    printf '%s\n' "$1" | awk -F"$US" -v OFS="$US" -v all="${2:-}" '
+        (all != "" ? ($11 != "" && $3 == 0) : ($11 == "claude" && $3 == 0 && $16 == "")) {
+            if (seen[$1]++) next
+            t = ($13 ~ /^[0-9]+( |$)/) ? $13 + 0 : 9999999999
+            if (t != 9999999999 && $17 ~ /^[0-9]+$/ && $17 + 0 > t) t = $17 + 0   # @agent_woke
+            print t, $0 }' | sort -t"$US" -k1,1n -s | sed "s/^[0-9]*$US//"
+}
+# The timer's sweep (under the lock): tidy, then up to SLEEP_MAX sleeps.
+sleep_sweep() {
+    local why rows row rc n=0 tried=0 skipped="" mcp_checked=0 down w ppid mk sid
+    MODE=sleep LOGFILE=$SLEEP_LOG
+    sleep_tidy
+    why=$(helper tick 2>/dev/null) || why="its own checks failed"
+    [ -n "$why" ] && { say "sweep: skip: $why"; return 0; }
+    viewer_ok || { say "sweep: skip: $WHY"; return 0; }
+    rows=$(all_rows) && [ -n "$rows" ] || { say "sweep: skip: tmux did not answer"; return 0; }
+    # A marker with no record and no viewer: nothing will wake it; cleared.
+    while IFS="$US" read -r w ppid mk; do
+        [ -n "$w" ] || continue
+        sid=${mk##* }
+        sid_ok "$sid" && [ -f "$SLEEP_DIR/$sid.json" ] && continue
+        viewer_in "$ppid" && continue
+        tmux set-option -uw -t "$w" @agent_asleep >/dev/null 2>&1
+        say "$w: marked asleep with no record and no viewer: marker cleared"
+    done < <(printf '%s\n' "$rows" | awk -F"$US" -v OFS="$US" '$16 != "" && !seen[$1]++ { print $1, $9, $16 }')
+    sleep_min
+    while IFS= read -r row <&4; do
+        [ -n "$row" ] || continue
+        # (Nor one the watchdog could cut short: a sleep takes up to ~45 s.)
+        [ "$n" -lt "$SLEEP_MAX" ] && [ "$SECONDS" -lt "$SLEEP_START_MAX" ] && [ "$SECONDS" -lt $((TICK_MAX - 90)) ] || break
+        parse_row "$row"
+        # (A sleep above took seconds: judge what is there now.)
+        [ "$tried" -gt 0 ] && parse_row "$(row_of "${row%%"$US"*}")"
+        if ! sleep_judge; then skipped="$skipped; $r_win ${r_key:--}: $WHY"; continue; fi
+        if [ "$mcp_checked" = 0 ]; then
+            down=$(mcp_down); mcp_checked=1
+            [ -z "$down" ] || { say "sweep: skip: MCP down: $down"; break; }
+        fi
+        tried=$((tried + 1))
+        sleep_one; rc=$?
+        case "$rc" in
+            0) n=$((n + 1)) ;;
+            3) skipped="$skipped; $r_win ${r_key:--}: $WHY" ;;
+        esac
+    done 4<<<"$(sleep_rows "$rows")"
+    say "sweep: $n asleep${skipped:+$skipped}"
+    return 0
+}
+sleep_sweep_dry() {
+    local why down rows row n=0
+    why=$(helper tick 2>/dev/null) || why="its own checks failed"
+    down=$(mcp_down)
+    for why in "$why" "${down:+MCP down: $down}"; do
+        [ -n "$why" ] && echo "nothing would sleep now: $why"
+    done
+    sleep_min
+    echo "idle needed: $(fmt_secs "$SLEEP_MIN")${PRESSED:+ (memory pressure)}"
+    rows=$(all_rows)
+    while IFS= read -r row; do
+        [ -n "$row" ] || continue
+        parse_row "$row"
+        printf '%s  idle %s\n' "$(describe)" "$(fmt_idle "$r_sidle")"
+        if sleep_judge; then
+            n=$((n + 1))
+            if [ "$n" -gt "$SLEEP_MAX" ]; then printf '    would sleep on a later tick (max %s each):\n' "$SLEEP_MAX"
+            else printf '    WOULD SLEEP:\n'; fi
+            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd")"
+        else
+            printf '    skip: %s\n' "$WHY"
+        fi
+    done <<<"$(sleep_rows "$rows" all)"
+}
+# `sleep @W`, by hand: on screen allowed; --force-idle skips only the idle rule.
+sleep_hand() {
+    local why row rc
+    if [ "$dry" = 0 ]; then
+        lock_wait 5 || { say "refused $only: another agent-refresh or agent-sleep is running"; return 3; }
+    fi
+    why=$(helper tick 2>/dev/null) || why="its own checks failed"
+    [ -n "$why" ] && { say "refused $only: $why"; return 3; }
+    sleep_min
+    row=$(row_of "$only")
+    [ -n "$row" ] || { say "refused $only: no such window"; return 3; }
+    parse_row "$row"
+    sleep_judge || { say "refused $only: $WHY"; return 3; }
+    if [ "$dry" = 1 ]; then
+        printf '%s  idle %s\n    WOULD SLEEP:\n    %s\n' "$(describe)" "$(fmt_idle "$r_sidle")" \
+            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd")"
+        return 0
+    fi
+    sleep_one; rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) say "refused $only: $WHY"; return 3 ;;
+    esac
+    return 1
+}
+# `wake @W [--wait]`: SIGUSR1 to the viewer in its pane (with none, and the
+# shell at its prompt, the resume itself is typed). --wait: until a NEW process
+# of that conversation registers in the window (never the corpse's pid), up to
+# 90 s. 0 awake (or woken), 3 not asleep, 1 failed.
+sleep_wake() {
+    local out w pane ppid mk sid rec i rc f
+    out=$(tmux display-message -p -t "$only" "#{window_id}${US}#{pane_id}${US}#{pane_pid}${US}#{@agent_asleep}" 2>/dev/null)
+    IFS="$US" read -r w pane ppid mk <<<"$out"
+    [ "$w" = "$only" ] || { say "not asleep: no window $only"; return 3; }
+    [ -n "$mk" ] || { say "not asleep: $only"; return 3; }
+    sid=${mk##* }
+    sid_ok "$sid" || { say "$only: its marker is unreadable: $mk"; return 1; }
+    rec="$SLEEP_DIR/$sid.json"
+    wake_load() {
+        x_load "$rec" || { for f in $X_FIELDS opts; do eval "x_$f=''"; done; }
+        x_sid=$sid x_window=$w x_pane=$pane x_pane_pid=$ppid j_sid=$sid
+    }
+    wake_load
+    # Anything but the signal is typed into the pane: under the lock, so a
+    # sleep still settling (or the sweep's re-type) never types there too.
+    # Under it, the viewer may be up after all.
+    if ! viewer_in "$ppid"; then
+        lock_wait "$WAKE_LOCK" || { say "$only: busy (another agent-refresh or agent-sleep is running); try again"; return 1; }
+        wake_load
+    fi
+    if viewer_in "$ppid"; then
+        woke_stamp
+        [ -f "$rec" ] && xset "$rec" woke_seen "$(date +%s)"
+        # Gone in between (it exited by itself): woken all the same.
+        if ! kill -USR1 -- "-$VPID" 2>/dev/null && ! kill -USR1 "$VPID" 2>/dev/null && kill -0 "$VPID" 2>/dev/null; then
+            say "$only: its viewer could not be signalled"; return 1
+        fi
+        say "waking $only (${x_title:-$sid})"
+    else
+        session_in "$w" "$ppid"; rc=$?
+        if [ "$rc" = 0 ] && [ "$s_pid" != "$x_pid" ] && ours; then
+            woke_stamp; unmark; [ -f "$rec" ] && sleep_drop "$rec"
+            say "$only is awake"
+            return 0
+        fi
+        # No viewer (killed, never shown): the resume itself, at its prompt.
+        if [ -n "$x_cmd" ] && [ -n "$x_cwd" ] && [ "$rc" = 1 ] && at_prompt "$pane" "$ppid" "$w"; then
+            j_pane=$pane j_pane_pid=$ppid j_line=$(resume_line "$x_cwd" "$x_cmd")
+            woke_stamp
+            xset "$rec" woke_seen "$(date +%s)"
+            type_line any || { say "$only: its resume could not be typed"; return 1; }
+            say "waking $only ($x_title): no viewer in its pane, its resume typed"
+        else
+            say "$only: no viewer in its pane, and nothing to type its resume into"
+            return 1
+        fi
+    fi
+    unlock   # (the wait needs no lock)
+    [ "$wait_back" = 1 ] || return 0
+    i=0
+    while [ "$i" -lt "$BACK_TICKS" ]; do
+        session_in "$w" "$ppid"; rc=$?
+        if [ "$rc" = 0 ] && [ "$s_pid" != "$x_pid" ] && ours; then
+            woke_stamp; unmark; [ -f "$rec" ] && sleep_drop "$rec"
+            say "$only is awake: pid $s_pid"
+            return 0
+        fi
+        sleep 0.5; i=$((i + 2))
+    done
+    say "$only: not back after $((BACK_TICKS / 4))s"
+    return 1
+}
+# After a tmux-resurrect restore: every marked tab whose record is known (by
+# session id: window ids changed) gets its line again, at its shell's prompt,
+# off screen. Up to 20 s for shells still starting; the rest is the sweep's.
+sleep_restore() {
+    local marks todo left m w pane ppid mk sid rec n=0 i=0
+    lock_wait 60 || { say "restore: another agent-refresh is running"; return 1; }
+    marks=$(tmux list-windows -a -F "#{window_id}${US}#{pane_id}${US}#{pane_pid}${US}#{@agent_asleep}" 2>/dev/null) \
+        || { say "restore: tmux did not answer"; return 1; }
+    todo=$(printf '%s\n' "$marks" | awk -F"$US" '$4 != "" && !seen[$1]++')
+    while [ -n "$todo" ]; do
+        left=""
+        while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            IFS="$US" read -r w pane ppid mk <<<"$m"
+            sid=${mk##* }
+            sid_ok "$sid" || continue
+            rec="$SLEEP_DIR/$sid.json"
+            x_load "$rec" || { say "restore: $w has no readable sleep record ($sid)"; continue; }
+            [ -z "$x_failed" ] || continue
+            if [ "$x_window $x_pane $x_pane_pid $x_server" != "$w $pane $ppid $SERVER_START" ]; then
+                xset "$rec" window "$w" pane "$pane" pane_pid "$ppid" server "$SERVER_START"
+                x_window=$w x_pane=$pane x_pane_pid=$ppid
+            fi
+            j_window=$w j_pane=$pane j_pane_pid=$ppid j_line=$x_line j_sid=$sid
+            session_in "$w" "$ppid"; [ $? = 1 ] || continue   # an agent there (or cannot tell): the sweep's
+            # Only the marker outlives a tmux restart (resurrect's
+            # PERSIST_WIN_OPTS): the rest of the idle agent's options come
+            # from the record, before anything is typed.
+            put_opts
+            viewer_in "$ppid" "$rec" && continue
+            if at_prompt "$pane" "$ppid" "$w" && type_line; then
+                # A fresh start: the sweep's one re-type is still to come.
+                xset "$rec" typed 1 woke_seen "" told "" phase asleep
+                rm -f "$rec.woke"
+                n=$((n + 1))
+                say "restore: $w ($x_title) asleep again"
+            else
+                left="$left$m"$'\n'
+            fi
+        done <<<"$todo"
+        todo=$left
+        [ -n "$todo" ] || break
+        i=$((i + 1))
+        [ "$i" -lt 40 ] || break
+        sleep 0.5
+    done
+    [ -n "$todo" ] && say "restore: not at a prompt or on screen, left to the sweep: $(printf '%s' "$todo" | cut -d"$US" -f1 | tr '\n' ' ')"
+    say "restore: $n asleep again"
+    return 0
+}
+# One row per sleeping tab: window, letter, session, asleep since, MB, title.
+sleep_list() {
+    local marks w key mk sid at mb
+    marks=$(tmux list-windows -a -F "#{window_id}${US}#{@agent_key}${US}#{@agent_asleep}" 2>/dev/null) || return 1
+    while IFS="$US" read -r w key mk; do
+        [ -n "$mk" ] || continue
+        sid=${mk##* } at=${mk%% *}
+        x_load "$SLEEP_DIR/$sid.json"
+        case "$at" in ''|*[!0-9]*) at="?" ;; *) at=$(date -r "$at" '+%Y-%m-%d %H:%M') ;; esac
+        case "$x_rss_kb" in ''|*[!0-9]*) mb="?" ;; *) mb=$((x_rss_kb / 1024)) ;; esac
+        printf '%s\t%s\t%s\t%s\t%s MB\t%s\n' "$w" "${key:--}" "$sid" "$at" "$mb" "$x_title"
+    done < <(printf '%s\n' "$marks" | awk -F"$US" '!seen[$1]++')
+    return 0
+}
+sleep_main() {
+    MODE=sleep LOGFILE=$SLEEP_LOG
+    case "$verb" in
+        list) sleep_list ;;
+        wake) sleep_wake ;;
+        restore) sleep_restore ;;
+        sleep) sleep_hand ;;
+        sweep)
+            if [ "$dry" = 1 ]; then sleep_sweep_dry; return 0; fi
+            lock || { say "sweep: skip: another agent-refresh is running"; return 0; }
+            pending_toasts
+            sleep_sweep ;;
+    esac
+}
+case "$verb" in
+    sleep|wake|sweep|restore|list) sleep_main; exit $? ;;
+esac
 if [ "$dry" = 0 ]; then
     lock || stop "another agent-refresh is running"
     find "$DRAFTS" -name '*.txt' -mtime +"$DRAFT_DAYS" -delete 2>/dev/null
@@ -1742,4 +2467,5 @@ while IFS= read -r row <&3; do
     fi
 done 3<<<"$agents"
 say "tick: $done_n restarted${skipped:+$skipped}"
+[ "$verb" = check ] && sleep_sweep
 exit 0

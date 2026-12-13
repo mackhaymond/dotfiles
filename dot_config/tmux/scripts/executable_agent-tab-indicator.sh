@@ -132,7 +132,9 @@
 # Modes:
 #   idle         SessionStart        → mark present (skipped for compact
 #                                      restarts); a fresh session with no title
-#                                      yet shows "<project>/New Session"
+#                                      yet shows "<project>/New Session";
+#                                      unsets @agent_asleep (AGENT SLEEP: the
+#                                      agent is back)
 #   running      UserPromptSubmit    → turn started; claude: topic-drift check
 #                                      (agent-topic-drift.awk); refresh
 #                                      @agent_summary
@@ -187,7 +189,9 @@
 #                                      reported, once running has stood
 #                                      50 s; inert in every other state
 #   clear        SessionEnd          → remove state (skipped for clear/resume,
-#                                      which are followed by a new SessionStart)
+#                                      which are followed by a new SessionStart,
+#                                      and for a window with @agent_asleep: the
+#                                      sleep's kill, the tab stays the agent)
 #   clear-current  focus hook        → attention states → idle once seen;
 #                                      needs-input also stamps @agent_pending
 #                                      so the answered turn resumes as running
@@ -3672,6 +3676,16 @@ case "$mode" in
         esac
         ss_add set-option -uw -t "$win" @agent_held_detail   # HELD DETAIL
         ss_add set-option -uw -t "$win" @agent_kids_hold     # DELEGATED CHILDREN
+        # AGENT SLEEP: an agent starting in this window (the woken resume, or
+        # any other start there) means it is no longer asleep. Unconditional:
+        # unsetting an unset option is a no-op, and it rides set_state's list.
+        # A tab that WAS asleep kept @agent_state=idle through the sleep, so
+        # set_state sees no change and would leave its hours-old @agent_since:
+        # the wake restamps it, or the next sweep sleeps it straight again.
+        if [ -n "$(tmux show-options -wqv -t "$win" @agent_asleep 2>/dev/null || true)" ]; then
+            ss_add set-option -w -t "$win" @agent_since "$(date +%s) idle"
+        fi
+        ss_add set-option -uw -t "$win" @agent_asleep
         # ASKS WHILE WORK IS OUT: a new or resumed session (compact exited
         # above) has seen no ask of its own yet.
         ss_add set-option -uw -t "$win" @agent_ask_seen
@@ -4631,6 +4645,16 @@ case "$mode" in
         if [ -n "$JQ" ] && [ -n "$payload" ]; then
             reason=$("$JQ" -r '.reason // empty' <<<"$payload" 2>/dev/null || true)
             case "$reason" in clear|resume) exit 0 ;; esac
+        fi
+        # AGENT SLEEP (agent-sleep.sh, docs/agent-tab-indicator.md): sleep set @agent_asleep
+        # on this window BEFORE it SIGTERMed the agent, so this SessionEnd is
+        # the sleep, not an exit. The tab must keep reading as the same idle
+        # agent (its state, kind, since, title, detail, parent/spawn links):
+        # nothing is cleared and no reconcile runs. The agent's next
+        # SessionStart (the wake) unsets the marker (idle, below). $win is the
+        # dying agent's own pane's window, the one the marker is on.
+        if [ -n "$(tmux show-options -wqv -t "$win" @agent_asleep 2>/dev/null || true)" ]; then
+            exit 0
         fi
         clear_state "$win"
         # DELEGATED CHILDREN: a child that ended leaves its parent's counts

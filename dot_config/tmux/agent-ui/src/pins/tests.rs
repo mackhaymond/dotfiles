@@ -114,6 +114,14 @@ fn session_ids_from_claude_files_and_the_codex_option() {
     let procs = Fake { dead: vec![12], ..Fake::default() };
     assert_eq!(session_ids(&s, &d, &procs), map(&[("@1", "new"), ("@4", "cdx-1")]));
     assert!(session_ids(&s, &d.join("none"), &procs).len() == 1);
+    // ASLEEP (agent sleep): its claude is gone (@2's file names a dead pid),
+    // the marker's sid is the session it wakes into: a sleeping pin is not
+    // a session that runs nowhere.
+    let s = snap(&[
+        row("main", 2, "@2", &[("state", "idle"), ("pane_flags", "A0%2 "), ("asleep", "1700 claude sleepy-1")]),
+        row("main", 3, "@3", &[("state", "idle"), ("pane_flags", "A0%3 "), ("asleep", "")]),
+    ], "1700");
+    assert_eq!(session_ids(&s, &d, &procs), map(&[("@2", "sleepy-1")]));
 }
 
 /// A resumed claude: its argv names the id it was started to resume

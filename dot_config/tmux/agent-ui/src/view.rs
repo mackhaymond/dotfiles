@@ -379,6 +379,14 @@ pub struct Agent {
     /// root's card, which carries the mark, so a child's own is ignored
     /// everywhere (its card, the folds, the counts).
     pub back: Option<i64>,
+    /// ASLEEP (agent sleep, `@agent_asleep`): agent-sleep.sh ended its agent
+    /// process to free the memory; the pane shows the sleep viewer until
+    /// Space Space wakes it. The library's `asleep_dormant` (the marker set,
+    /// no live harness), so a woken agent whose marker is not cleared yet
+    /// is not asleep. Its status is an idle agent's in every respect; the
+    /// sidebar adds only a small sleep icon in the row's word slot
+    /// ([`crate::sidebar::layout`] `ASLEEP_ICON`), nothing else changes.
+    pub asleep: bool,
     /// `@agent_progress`: its own % done report
     /// ([`crate::progress::Report::parse`]); None: none (unset by the
     /// indicator when a new ask begins, or malformed).
@@ -580,6 +588,7 @@ impl Agent {
             orphan: text::sanitize(&w.kid_orphan),
             away: None,
             back: w.snooze_back.filter(|_| w.child.is_empty()),
+            asleep: !w.state.is_empty() && agent_state::verdict::asleep_dormant(&w.rec),
             progress: w.progress.clone(),
             turn_start: w.turn_start,
             kids_progress: None,

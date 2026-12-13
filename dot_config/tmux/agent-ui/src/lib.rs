@@ -113,6 +113,7 @@ pub mod progress;
 pub mod review;
 pub mod sessions;
 pub mod sidebar;
+pub mod sleep_view;
 pub mod stamps;
 pub mod stashed;
 pub mod status;

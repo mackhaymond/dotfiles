@@ -76,6 +76,9 @@ All of these must hold:
 13. This (window, session, installed version) has not failed before.
 
 At most 3 per tick, one after another, longest idle first. Pinned tabs count.
+A sleeping tab (`@agent_asleep`, docs/agent-sleep.md) is never restarted; the
+same tick runs the sleep sweep after its own pass, whatever skipped it for
+refresh's own reasons (battery, the installed version).
 
 On battery under 40% a tick begins no restart. It still finishes one it finds
 half done, and `once` by hand ignores the rule.

@@ -1083,14 +1083,47 @@ do_close() {
 
     local info
     info=$(tmux display-message -p -t "$pane" \
-        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
+        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{@agent_asleep}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
     # display-message against a dead target can succeed with an empty
     # expansion — test the expansion, not the exit status.
     local pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor label
-    local win_id spid sres linkp haskids
+    local win_id spid sres linkp haskids asleep
     IFS='|' read -r pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor \
-        win_id spid sres linkp haskids label <<<"$info"
+        win_id spid sres linkp haskids asleep label <<<"$info"
     [ -n "$pane_id" ] || return 1
+    # AGENT SLEEP (agent-sleep.sh): a sleeping tab (@agent_asleep "<epoch>
+    # <kind> <sid>") has no agent process - its pane runs the sleep viewer -
+    # so agent_snapshot would find nothing and ⌘Z would reopen a plain shell,
+    # the conversation lost. Its sleep record ($STATE_HOME/agent-sleep/<sid>.json)
+    # holds what the live agent would have given: kind, session id, resume
+    # command, cwd, and the screen from before the sleep (the preview, not the
+    # viewer's frame). It is used whole or not at all (its sid must be the
+    # marker's), and deleted with its snapshot once the entry is written. No
+    # record: a pinned close refuses (nothing tied to the tab to resume); a
+    # plain one keeps the marker's sid with a generic resume command.
+    local a_kind="" a_sid="" a_tool="" a_cmd="" a_cwd="" a_snapf="" a_why="" a_dir="$STATE_HOME/agent-sleep"
+    if [ -n "$asleep" ]; then
+        read -r _ a_kind a_sid _ <<<"$asleep"
+        [[ "$a_kind" =~ ^[a-z]+$ ]] || a_kind=claude
+        [[ "$a_sid" =~ ^[0-9A-Za-z_-]+$ ]] || a_sid=""
+        local a_fields=""
+        if [ -n "$a_sid" ] && [ -r "$a_dir/$a_sid.json" ]; then
+            a_fields=$(jq -r --arg s "$a_sid" 'select(type == "object" and .sid == $s)
+                | [.kind // "", .cmd // "", .cwd // "", .snapshot // ""]
+                | map(tostring | gsub("[\u001f\n\r]"; " ")) | join("\u001f")' "$a_dir/$a_sid.json" 2>/dev/null)
+        fi
+        [ -n "$a_fields" ] && IFS=$'\x1f' read -r a_tool a_cmd a_cwd a_snapf <<<"$a_fields"
+        if [ -z "$a_tool" ] || [ -z "$a_cmd" ]; then
+            a_tool=$a_kind a_cmd="" a_cwd="" a_snapf=""
+            a_why="it's asleep, but its sleep record${a_sid:+ ($a_sid)} is missing"
+            if [ -n "$a_sid" ]; then
+                a_cmd=$(build_cmd "$a_tool" "$a_sid" "" "" '{}')
+                [ -n "$a_cmd" ] || [ "$a_tool" != claude ] || a_cmd="command claude --resume '$a_sid'"
+            fi
+        fi
+        [ -n "$a_snapf" ] && [ -r "$a_snapf" ] || a_snapf="$a_dir/$a_sid.ansi"
+        [ -n "$a_sid" ] && [ -r "$a_snapf" ] || a_snapf=""
+    fi
     # An agent-spawn child (FAMILIES): its registry id, held to agent-spawn's
     # own shape; its parent as linked now, unless the caller named it (a
     # family closing together: the reconcile may cut the link mid-batch).
@@ -1149,19 +1182,34 @@ do_close() {
     local ts id
     ts=$(date +%s); id="$ts-$$"
 
-    # The screen as it is right now, for the picker, captured alongside the
-    # agent lookup. Trailing blank rows are dropped so the preview (which
-    # follows the bottom) lands on the last line of real output rather than on
-    # empty space under a shell prompt.
-    tmux capture-pane -ep -t "$pane_id" 2>/dev/null | perl -e '
+    local tool="" apid="" args="" copy="" snap
+    snap=$(agent_snapshot "$pane_pid" "$pane_tty")
+    [ -n "$snap" ] && IFS=$'\x1f' read -r tool apid args copy <<<"$snap"
+    if [ -n "$asleep" ]; then
+        if [ -n "$tool" ]; then
+            # A live agent in a marked tab: woken, its SessionStart not in yet
+            # (the indicator unsets the marker then). It is an ordinary agent
+            # tab - SIGTERMed, resolved and guarded like any; the sleep record
+            # is left to agent-sleep.sh sweep, which tidies a closed tab's.
+            asleep=""
+        else
+            # Asleep for real: no process to SIGTERM (apid stays empty); the
+            # kill-pane below ends the viewer and the line waiting to resume.
+            tool=$a_tool
+        fi
+    fi
+    [ -n "$asleep" ] || a_snapf=""
+
+    # The screen as it is right now, for the picker. Trailing blank rows are
+    # dropped so the preview (which follows the bottom) lands on the last line
+    # of real output rather than on empty space under a shell prompt. A
+    # sleeping tab's screen is its sleep snapshot (AGENT SLEEP above); the
+    # viewer's frame only without one.
+    { if [ -n "$a_snapf" ]; then cat -- "$a_snapf"; else tmux capture-pane -ep -t "$pane_id"; fi; } 2>/dev/null | perl -e '
         my @l = <STDIN>;
         while (@l && $l[-1] =~ /^(?:\e\[[0-9;:]*[A-Za-z]|\s)*$/) { pop @l }
         print @l;' >"$PREVIEWS/$id.ansi" &
     local cap_pid=$!
-
-    local tool="" apid="" args="" copy="" snap
-    snap=$(agent_snapshot "$pane_pid" "$pane_tty")
-    [ -n "$snap" ] && IFS=$'\x1f' read -r tool apid args copy <<<"$snap"
 
     # codex is the exception that resolves BEFORE the kill: its fallbacks match
     # threads against the live process's start time, which a dead pid no
@@ -1173,13 +1221,19 @@ do_close() {
     # codex's thread comes from codex_tied_sid instead of the plugin's
     # DB/rollout heuristics.
     local sid="" cli_args="" model="" env_json="" sess_info="" scwd="" cmd="" resolved=""
-    if [ -n "$pin" ] || [ "$tool" = codex ]; then
+    if [ -n "$asleep" ]; then
+        # Everything comes from the sleep record (or the marker), resolved.
+        sid=$a_sid cmd=$a_cmd resolved=1
+        [ -n "$a_cwd" ] && [ -d "$a_cwd" ] && cwd=$a_cwd
+    elif [ -n "$pin" ] || [ "$tool" = codex ]; then
         [ -n "$tool" ] && sess_info=$(agent_session "$tool" "$apid" "$args" "$cwd" "$copy" "${pin:+0}")
         resolved=1
     fi
     if [ -n "$pin" ]; then
         local why="" tied=""
-        if [ -z "$tool" ]; then
+        if [ -n "$asleep" ]; then
+            why=$a_why
+        elif [ -z "$tool" ]; then
             why="no agent in this pane"
         else
             [ -n "$sess_info" ] && IFS=$'\x1f' read -r sid cli_args model env_json scwd <<<"$sess_info"
@@ -1227,7 +1281,7 @@ do_close() {
         sess_info=$(agent_session "$tool" "$apid" "$args" "$cwd" "$copy")
     fi
     [ -n "$copy" ] && rm -rf "$copy"
-    if [ -z "$pin" ]; then
+    if [ -z "$pin" ] && [ -z "$asleep" ]; then
         [ -n "$sess_info" ] && IFS=$'\x1f' read -r sid cli_args model env_json scwd <<<"$sess_info"
         # A grok session is looked up under its own cwd (a -w worktree one too).
         [ -n "$scwd" ] && [ -d "$scwd" ] && cwd="$scwd"
@@ -1285,7 +1339,10 @@ do_close() {
         printf '%s\n' "$rec" >>"$HISTORY"
         log "history lock busy — appended unlocked"
     fi
-    log "close${pin:+ --pin}${wake:+ --wake $wake} $sess:$widx cwd=$cwd tool=${tool:--} sid=${sid:--}${group:+ group=$group/$gord}${spid:+ spawn=$spid}"
+    # AGENT SLEEP: the entry holds the conversation now; the tab's sleep
+    # record and its snapshot go (agent-sleep.sh sweep would tidy them too).
+    [ -n "$asleep" ] && [ -n "$a_sid" ] && rm -f "$a_dir/$a_sid.json" "$a_dir/$a_sid.ansi" 2>/dev/null
+    log "close${pin:+ --pin}${wake:+ --wake $wake} $sess:$widx cwd=$cwd tool=${tool:--} sid=${sid:--}${asleep:+ asleep}${group:+ group=$group/$gord}${spid:+ spawn=$spid}"
     # A child closed: its parent is told (agent-spawn decides whether it is
     # worth a word: only a busy child or an uncollected result, never with
     # the parent going in the same batch). Busy as read before the kill

@@ -18,7 +18,7 @@
 use agent_state::family::{kids_of, Graph, MAX_DEPTH};
 use agent_state::harness::HarnessRec;
 use agent_state::input::WindowRow;
-use agent_state::record::{Ask, AskKind, AskRaised, HarnessInfo, Kids, Limit, Record, TurnState};
+use agent_state::record::{Ask, AskKind, AskRaised, Asleep, HarnessInfo, Kids, Limit, Record, TurnState};
 use agent_state::verdict::{self, safe_to_close_deep, Final, ShowValue, VERDICT_NAMES};
 use std::collections::{HashMap, HashSet};
 
@@ -204,6 +204,12 @@ impl B {
     }
     fn parent(mut self, p: &str) -> Self {
         self.row.parent = p.into();
+        self
+    }
+    /// `@agent_asleep` = "<at> claude <sid>" (agent sleep).
+    fn asleep(mut self, at: i64, sid: &str) -> Self {
+        self.row.asleep = format!("{at} claude {sid}");
+        self.rec.asleep = Some(Asleep { since: at, sid: sid.into() });
         self
     }
     fn kid_since(mut self, t: i64) -> Self {
@@ -1711,4 +1717,87 @@ fn pipeline_claude_harness_cases() {
     let r = mk(&[("@agent_state", "running"), ("@agent_turn_start", "100"), ("@agent_since", "900")], hrec("@1", "waiting", 905_000, true)).unwrap();
     ck("p33", &r, &[("show", "needs-you")]);
     assert!(r.approx.iter().any(|a| a == "A3"));
+}
+
+// ---------------------------------------------------------------------------
+// Agent sleep: `@agent_asleep` set, no live harness process. The tab is the
+// idle agent it was put to sleep as (no new show value), safe to close
+// ("asleep: resumable"), never working, busy or pausable; a LIVE harness
+// (a woken agent whose marker is not cleared yet) wins over the marker.
+// ---------------------------------------------------------------------------
+
+/// What an asleep tab's verdicts are, whatever its stale options say.
+const ASLEEP: [(&str, &str); 11] = [
+    ("show", "idle"), ("loud", "0"), ("working", "0"), ("busy", ""), ("pausable", "0"), ("stopped_for_pause", "1"),
+    ("safe_to_close", "1"), ("returned", ""), ("dialog", "0"), ("tint", ""), ("glyph", ""),
+];
+
+#[test]
+fn table_asleep_idle() {
+    let r = one(win("@1", "idle").ts(100).asleep(900, "sid-1"));
+    ck("asleep-idle", &r, &ASLEEP);
+    assert_eq!((r.v.safe_to_close.why.as_str(), r.v.motion), ("asleep: resumable", false));
+    // safe_to_close --deep: no process, nothing holds caffeinate.
+    assert!(safe_to_close_deep(&r, &HashSet::from([4242])).value);
+}
+
+#[test]
+fn table_asleep_beats_stale_state_and_dead_process() {
+    // A stale unseen done: still idle (sleep only ever takes an idle tab).
+    let r = one(win("@1", "done").ts(100).tid("t1").ended(TurnState::Done, 300, "t1", "loud").asleep(900, "s"));
+    ck("asleep-done", &r, &ASLEEP);
+    // The killed process's session file lingers (alive false): asleep wins
+    // over "agent process gone".
+    let r = one(win("@1", "idle").ts(100).h("idle", 800_000, false).alive(false).asleep(900, "s"));
+    ck("asleep-dead-h", &r, &ASLEEP);
+    assert_eq!(r.v.safe_to_close.why, "asleep: resumable");
+    // A stale limit: not limited.
+    let r = one(win("@1", "idle").ts(100).limit("2000 five_hour 500").asleep(900, "s"));
+    ck("asleep-limit", &r, &ASLEEP);
+    // A just-started child's grace (stateless, fresh kid_since): not "starting".
+    let r = fam(vec![win("@1", "idle").ts(100), win("@2", "").parent("@1").kid_since(990).asleep(900, "s")]);
+    ck("asleep-starting", &r["@2"], &ASLEEP);
+}
+
+#[test]
+fn table_asleep_marker_ignored_when_alive() {
+    // A woken agent (live harness) whose marker is not cleared yet: its own
+    // verdicts, not the asleep ones.
+    let r = one(win("@1", "idle").ts(100).h("idle", 950_000, false).asleep(900, "s"));
+    ck("woken-idle", &r, &[("show", "idle"), ("safe_to_close", "1")]);
+    assert_eq!(r.v.safe_to_close.why, "nothing running");
+    let r = one(win("@1", "running").ts(100).tid("t1").open().h("busy", 990_000, true).asleep(900, "s"));
+    ck("woken-running", &r, &[("show", "working"), ("working", "1"), ("pausable", "1"), ("safe_to_close", "0")]);
+}
+
+#[test]
+fn pipeline_asleep() {
+    // Stale needs-input (a permission prompt left over): no ask, no dialog,
+    // turn closed, idle.
+    let r = d1(&[("@agent_kind", "claude"), ("@agent_state", "needs-input"), ("@agent_detail_kind", "perm"), ("@agent_since", "800"),
+        ("@agent_turn_start", "100"), ("@agent_asleep", "900 claude sid-1"), ("@agent_session_id", "sid-1")]);
+    ck("p-asleep-ask", &r, &ASLEEP);
+    assert!(r.ask.is_none() && !r.turn.open && !r.work.out && r.tracked);
+    assert_eq!(r.asleep, Some(Asleep { since: 900, sid: "sid-1".into() }));
+    // Stale failed, and a stale workflow gear: idle, no gear.
+    let r = d1(&[("@agent_kind", "claude"), ("@agent_state", "failed"), ("@agent_workflow", "wf"), ("@agent_asleep", "900 claude s")]);
+    ck("p-asleep-failed", &r, &ASLEEP);
+    // A claude tab has no `@agent_session_id` (codex-only) and no live
+    // session file asleep: the marker's sid is its session (desk-sweep.sh's
+    // "resumable" reads it).
+    assert_eq!(r.agent_session_id.as_deref(), Some("s"));
+    // Every other option lost: the marker alone keeps it a tracked agent,
+    // and its sid is the session id.
+    let r = d1(&[("@agent_asleep", "900 claude sid-9")]);
+    ck("p-asleep-bare", &r, &ASLEEP);
+    assert_eq!(r.agent_session_id.as_deref(), Some("sid-9"));
+    // Woken: a live claude harness for the window wins over the marker.
+    let mut w = prow("@1", &[("@agent_kind", "claude"), ("@agent_state", "running"), ("@agent_turn_start", "100"), ("@agent_asleep", "900 claude s")]);
+    w.panes = vec![agent_state::tmux::Pane { id: "%1".into(), index: 0, active: true, dash: false, pid: Some(4001) }];
+    let m = derive_map(vec![w], &[hrec("@1", "busy", 990_000, true)]);
+    ck("p-woken", &m["@1"], &[("show", "working"), ("safe_to_close", "0")]);
+    // No marker: as before.
+    let r = d1(&[("@agent_kind", "claude"), ("@agent_state", "failed")]);
+    ck("p-awake-failed", &r, &[("show", "failed")]);
+    assert_eq!(r.asleep, None);
 }

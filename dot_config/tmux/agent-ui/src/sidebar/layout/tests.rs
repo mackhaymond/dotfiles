@@ -3513,6 +3513,7 @@ fn parked_line_says_the_next_wake() {
 }
 
 mod answer;
+mod asleep;
 mod back;
 mod bare;
 mod desk;

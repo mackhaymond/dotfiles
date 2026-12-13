@@ -15,6 +15,12 @@ use std::time::Duration;
 pub const SIGHUP: i32 = 1;
 pub const SIGTERM: i32 = 15;
 pub const SIGWINCH: i32 = 28;
+/// SIGUSR1 differs: 30 on macOS (BSD), 10 on Linux. Only the sleep viewer
+/// (`agent-ui sleep-view`) catches it: agent-sleep.sh's `wake` sends it.
+#[cfg(target_os = "macos")]
+pub const SIGUSR1: i32 = 30;
+#[cfg(not(target_os = "macos"))]
+pub const SIGUSR1: i32 = 10;
 
 #[repr(C)]
 struct PollFd {
@@ -33,10 +39,48 @@ type NFds = std::os::raw::c_uint;
 #[cfg(not(target_os = "macos"))]
 type NFds = std::os::raw::c_ulong;
 
+/// SIGINT / SIGQUIT (the same on macOS and Linux) and SIGTSTP (18 on macOS,
+/// 20 on Linux): only the sleep viewer ignores them ([`ignore`]).
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+#[cfg(target_os = "macos")]
+pub const SIGTSTP: i32 = 18;
+#[cfg(not(target_os = "macos"))]
+pub const SIGTSTP: i32 = 20;
+
+/// tcflush(3)'s "the input queue": 1 on macOS (BSD), 0 on Linux.
+#[cfg(target_os = "macos")]
+const TCIFLUSH: i32 = 1;
+#[cfg(not(target_os = "macos"))]
+const TCIFLUSH: i32 = 0;
+
+/// signal(2)'s SIG_IGN.
+const SIG_IGN: usize = 1;
+
 extern "C" {
     fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    // (The handler as an address: a function's, or SIG_IGN.)
+    fn signal(sig: i32, handler: usize) -> usize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn tcflush(fd: i32, action: i32) -> i32;
+}
+
+/// Ignore `sigs` from now on (SIG_IGN).
+pub fn ignore(sigs: &[i32]) {
+    for &s in sigs {
+        // SAFETY: SIG_IGN installs no code.
+        unsafe {
+            signal(s, SIG_IGN);
+        }
+    }
+}
+
+/// Drop whatever input `fd` (a tty) holds unread: type-ahead.
+pub fn flush_input(fd: RawFd) {
+    // SAFETY: a plain syscall on an fd; a non-tty just fails (ENOTTY).
+    unsafe {
+        tcflush(fd, TCIFLUSH);
+    }
 }
 
 /// The self-pipe's write end, for the handler (-1: not installed).
@@ -63,6 +107,9 @@ pub struct Fired {
     pub exit: bool,
     /// SIGWINCH: redraw in full.
     pub resize: bool,
+    /// SIGUSR1 (only when installed, [`Signals::install_with`]): the sleep
+    /// viewer's "wake now".
+    pub wake: bool,
 }
 
 /// The installed handlers and the self-pipe they write to.
@@ -72,8 +119,10 @@ pub struct Signals {
 }
 
 /// poll(2) over `fds` → the revents, or all zero when a signal interrupted it.
+/// `Duration::MAX` waits with no timeout at all (-1: no wake-up ever, only
+/// an fd or a signal).
 fn poll_fds(fds: &mut [PollFd], timeout: Duration) -> io::Result<()> {
-    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let ms = if timeout == Duration::MAX { -1 } else { timeout.as_millis().min(i32::MAX as u128) as i32 };
     // SAFETY: `fds` is a valid, exclusively borrowed array of pollfd structs.
     let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as NFds, ms) };
     if n < 0 {
@@ -92,14 +141,20 @@ fn ready(f: &PollFd) -> bool {
 
 impl Signals {
     pub fn install() -> io::Result<Signals> {
+        Signals::install_with(&[SIGHUP, SIGTERM, SIGWINCH])
+    }
+
+    /// The handlers for exactly `sigs` (the sidebar's three, or those plus
+    /// [`SIGUSR1`] for the sleep viewer).
+    pub fn install_with(sigs: &[i32]) -> io::Result<Signals> {
         let (rx, tx) = UnixStream::pair()?;
         rx.set_nonblocking(true)?;
         tx.set_nonblocking(true)?;
         WAKE_FD.store(tx.as_raw_fd(), Ordering::SeqCst);
-        for s in [SIGHUP, SIGTERM, SIGWINCH] {
+        for &s in sigs {
             // SAFETY: on_signal only touches atomics and write(2).
             unsafe {
-                signal(s, on_signal);
+                signal(s, on_signal as extern "C" fn(i32) as usize);
             }
         }
         Ok(Signals { rx, tx })
@@ -110,7 +165,11 @@ impl Signals {
         let mut buf = [0u8; 64];
         while matches!((&self.rx).read(&mut buf), Ok(n) if n > 0) {}
         let f = FIRED.swap(0, Ordering::SeqCst);
-        Fired { exit: f & ((1 << SIGHUP) | (1 << SIGTERM)) != 0, resize: f & (1 << SIGWINCH) != 0 }
+        Fired {
+            exit: f & ((1 << SIGHUP) | (1 << SIGTERM)) != 0,
+            resize: f & (1 << SIGWINCH) != 0,
+            wake: f & (1 << SIGUSR1) != 0,
+        }
     }
 
     /// Wait up to `timeout` for `fd`, the `extra` fds (the notice fds, the
@@ -285,7 +344,7 @@ mod tests {
         let t = std::time::Instant::now();
         let _ = s.wait(a.as_raw_fd(), [None, None], Duration::from_secs(5)).unwrap();
         assert!(t.elapsed() < Duration::from_secs(2));
-        assert_eq!(s.take(), Fired { exit: false, resize: true });
+        assert_eq!(s.take(), Fired { exit: false, resize: true, wake: false });
         assert_eq!(s.take(), Fired::default());
     }
 

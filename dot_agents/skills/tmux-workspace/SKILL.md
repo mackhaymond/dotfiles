@@ -109,6 +109,19 @@ tmux server (default socket)
   letter. `@pin_key` (1-9, gap-free, pin order) is its ⌥W digit; trust it only
   while `@agent_pinned` is set. Pins survive a restore (the sidebar keeps
   `~/.local/state/agent-ui/pins.json` by session id) and parking.
+- **Asleep agent**: an agent tab whose process was ended to free memory
+  (`agent-sleep.sh`: the timer sleeps tabs idle 2h+, or Mack presses ⌥W `,`).
+  The window option `@agent_asleep` = `<epoch> <kind> <sid>` says so. It is
+  still an agent: its tab, position, letter, pin, kept mark, title and every
+  `@agent_*` option stay, `@agent_state` stays `idle`, and agent-status
+  reports it as idle (plus `asleep`, safe to close). Its pane shows a dimmed
+  snapshot of its last screen with "Space Space to wake"; waking (Space
+  Space or Enter in it, ⌥W `,`, `agent-sleep.sh wake @W`) resumes the same
+  conversation in place. The only mark is a small `󰒲` on its sidebar row and
+  tab. Closing, settling or parking it keeps the conversation (⌘Z resumes
+  it). `message_agent` to an asleep agent wakes it first (its viewer is
+  signalled; nothing is typed into it), then delivers. Never sleep or wake
+  another agent's tab unless Mack asks: it is his memory budget and his tab.
 - **Tab / window / pane**: Mack's "tab" is a tmux window. A pane is a split
   inside one. "Window" may also mean a macOS/WezTerm window, so ask yourself
   which they mean.
@@ -197,6 +210,9 @@ parked. It has no letter, isn't messageable, and isn't listed by
 | "it's in needs-you", "it's waiting on me" | state `needs-input`/`failed`/`done` | `agent-jump.sh list` |
 | "park it", "stash it" | prefix H on that tab (or right-click it in the sidebar) | they do it; you don't, unless asked |
 | "unpark", "bring it back" | prefix h (picker), or the sidebar's PARKED section | `stash.sh list` shows what's parked |
+| "it's asleep", "D is sleeping", the 󰒲 on a row | its agent process was ended to save memory; the tab is still agent D (`@agent_asleep` set, state `idle`) | `tmux show -wqv -t <win> @agent_asleep`; `agent-sleep.sh list` lists them all |
+| "sleep it", "put D to sleep" | ⌥W `,` on that tab | when he asks you to: `agent-sleep.sh sleep @W --force-idle` (exit 3 = refused, the reason on stdout) |
+| "wake D", "wake it up" | Space Space in its pane, or ⌥W `,` on it | when he asks you to: `agent-sleep.sh wake @W --wait` |
 | "close the space" | prefix Q (y/n; every tab goes through closed-tabs, ⌘Z reopens) | never main, never hidden ones |
 | "this space" / "all spaces" (sidebar) | the scope, ⌥V | `tmux show -gv @strip_scope` |
 | "the menu" | the agent menu: prefix q | |
@@ -381,6 +397,7 @@ catches tmux drift; WezTerm, Karabiner and menu keys have no check.
 | ⌘⇧B | sidebar width for this window: full → compact → rail (pins it; back at auto drops the pin) |
 | prefix q | agent menu (lists agents only; letters jump, a shell's too; Tab filters; Space then y allow / n deny on a permission prompt, s park / x close / p pin / d diff / v preview) |
 | prefix H / prefix h | park this tab / unpark (picker) |
+| ⌥W then `,` | sleep this agent tab (its process ends, the tab stays, 󰒲 on it); on a sleeping tab, wake it. A refusal is a toast. Space Space (or ⏎) in a sleeping tab's pane wakes it too |
 | prefix v | select a range of tabs (h/l extend, H or ⏎ park, m move, x close, ⇧Y confirms, any other key cancels (homes skipped, ⌘Z reopens), Esc) |
 | prefix Q | close this space (y/n; never main) |
 | prefix O | review old agents: a popup walks every agent idle 8h+ (not pinned, not kept), one per screen, space by space: c close / p park / s snooze / k keep (`@review_kept`, until it works again) / v go; emptying a space offers to close it (docs/review.md) |
@@ -399,6 +416,10 @@ catches tmux drift; WezTerm, Karabiner and menu keys have no check.
   own. That covers `kill-window`, `kill-session`, `rename-session`,
   `move-window`, `stash.sh` and `space.sh close`. Spaces and their homes are
   Mack's, and the registry follows renames.
+- Sleep or wake another agent's tab (`agent-sleep.sh sleep|wake`) unless
+  Mack asked for that tab. Never unset `@agent_asleep` or kill a sleep
+  viewer by hand: the wake path does both, and a bare unset leaves a tab
+  that reads idle with no agent behind it.
 - Use `tmux display-message` for anything Mack should see. The status line is
   hidden behind the sidebar, so it reads as a glitch. Use
   `~/.config/tmux/scripts/notify.sh [-c CLIENT] [-k info|ok|warn|error] -- TEXT`
