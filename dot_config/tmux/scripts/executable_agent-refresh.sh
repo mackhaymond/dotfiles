@@ -1522,6 +1522,17 @@ judge() {
 # (→ c_cmd; c_draft: refresh carries its draft over). MODE=sleep: a draft
 # always refuses (no carry-over in sleep's v1).
 judge_process() {
+    local rc
+    JP_TD="" JP_PIDS=""
+    judge_process_; rc=$?
+    if [ -n "$JP_TD" ]; then
+        # shellcheck disable=SC2086  # the pids, word-split
+        wait $JP_PIDS 2>/dev/null
+        rm -rf "$JP_TD"
+    fi
+    return "$rc"
+}
+judge_process_() {
     local out tool apid sid rc tp shell model
     [ -d "$s_cwd" ] || { no "its directory is gone: $s_cwd"; return 1; }
 
@@ -1530,6 +1541,21 @@ judge_process() {
     shell=$(pane_shell "$r_ppid") || { no "the pane runs $shell, not a shell"; return 1; }
     { [ "$(ps_num tpgid "$r_ppid")" != "$r_ppid" ] && [ "$(ps_num pgid "$s_pid")" = "$(ps_num tpgid "$r_ppid")" ]; } \
         || { no "not its shell's foreground job"; return 1; }
+
+    # A Claude Code sleep by hand (a key: Mack waits on it): the three reads
+    # further down run beside the stash check, and are judged in the same order.
+    tp=$s_tp
+    if [ "$verb" = sleep ] && [ -n "$tp" ] && { [ "$r_skind" = claude ] || [ "$r_skind" = abby ]; } \
+        && JP_TD=$(mktemp -d "${TMPDIR:-/tmp}/agent-refresh-judge.XXXXXX" 2>/dev/null); then
+        { helper scan "$tp" "${s_started:-0}" "$(now)" >"$JP_TD/scan" 2>/dev/null; echo $? >"$JP_TD/scan.rc"; } &
+        JP_PIDS=$!
+        { helper bg "$BG_PENDING" "$tp" "$s_sid" "${s_started:-0}" >/dev/null 2>&1; echo $? >"$JP_TD/bg.rc"; } &
+        JP_PIDS="$JP_PIDS $!"
+        { resume_cmd "$r_pane" >"$JP_TD/cmd" 2>/dev/null; } &
+        JP_PIDS="$JP_PIDS $!"
+    else
+        JP_TD=""
+    fi
 
     if ! stash_check "$r_win"; then
         [ "$MODE" = refresh ] || return 1
@@ -1565,16 +1591,23 @@ judge_process() {
             return 0 ;;
     esac
 
-    tp=$s_tp
     [ -n "$tp" ] || { no "its transcript is not under its directory (--resume would miss it)"; return 1; }
-    out=$(helper scan "$tp" "${s_started:-0}" "$(now)" 2>/dev/null); rc=$?
+    if [ -n "$JP_TD" ]; then
+        # shellcheck disable=SC2086
+        wait $JP_PIDS 2>/dev/null
+        out=$(cat "$JP_TD/scan" 2>/dev/null); rc=$(cat "$JP_TD/scan.rc" 2>/dev/null)
+    else
+        out=$(helper scan "$tp" "${s_started:-0}" "$(now)" 2>/dev/null); rc=$?
+    fi
     case "$rc" in
         0) model=$out ;;
         3) no "$out"; return 1 ;;
         *) no "transcript could not be read"; return 1 ;;
     esac
     # What this process started and never saw finish, however quiet.
-    helper bg "$BG_PENDING" "$tp" "$s_sid" "${s_started:-0}" >/dev/null 2>&1; rc=$?
+    if [ -n "$JP_TD" ]; then rc=$(cat "$JP_TD/bg.rc" 2>/dev/null)
+    else helper bg "$BG_PENDING" "$tp" "$s_sid" "${s_started:-0}" >/dev/null 2>&1; rc=$?
+    fi
     case "$rc" in
         0) ;;
         3) no "background work still out"; return 1 ;;
@@ -1582,7 +1615,9 @@ judge_process() {
     esac
 
     # Resolved BEFORE the kill: Claude Code deletes its own records as it exits.
-    out=$(resume_cmd "$r_pane")
+    if [ -n "$JP_TD" ]; then out=$(cat "$JP_TD/cmd" 2>/dev/null)
+    else out=$(resume_cmd "$r_pane")
+    fi
     IFS="$US" read -r tool apid sid c_cmd _ <<<"$out"
     [ "$tool" = claude ] || { no "no agent found in the pane"; return 1; }
     [ "$apid" = "$s_pid" ] || { no "the pane's agent is pid ${apid:-?}, its session file says $s_pid"; return 1; }
@@ -2093,6 +2128,28 @@ last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
     [ "$on" = "0${US}$1" ] && same_proc "$4" "$5" || { no "it was just used"; return 1; }
 }
 
+# last_look for a sleep by hand, moments after its judge: the composer, the
+# tab, its state and the process, read fresh. 1 = WHY.
+last_look_hand() {   # <window> <pane> <pid> <procStart> <pane pid> <sid>
+    local on
+    WHY=""
+    # Its own busy/idle (a turn a channel message started shows there first).
+    agent_now "$1" "$2" "$5" "$r_skind" && [ "$s_pid" = "$3" ] && [ "$s_sid" = "$6" ] || { no "its session changed"; return 1; }
+    case "$r_skind" in claude|abby) ;; *) [ "$s_live" = "$6" ] || { no "its session changed"; return 1; } ;; esac
+    case "$s_status" in idle|shell) ;; *) no "session status $s_status"; return 1 ;; esac
+    case "$r_skind" in
+        claude|abby) has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; } ;;
+        *) box_empty "$2" "$r_skind" || return 1 ;;
+    esac
+    on=$(tmux display-message -p -t "$2" "#{window_id}${US}#{@agent_state}" 2>/dev/null)
+    case "$on" in
+        "$1$US"running|"$1$US"needs-input) no "it is working"; return 1 ;;
+        "$1$US"*) ;;
+        *) no "the tab changed"; return 1 ;;
+    esac
+    same_proc "$3" "$4" || { no "it was just used"; return 1; }
+}
+
 # Restart the judged window (r_*, s_*, c_cmd). 3 = refused at the last moment.
 restart() {
     local j win=$r_win pid=$s_pid o v fmt="" vals kv=()
@@ -2568,7 +2625,9 @@ sleep_judge() {
     [ -e "$(journal_of "$r_win")" ] && { no "an agent-refresh restart is in flight"; return 1; }
     # A subagent's typed line ends with agent-spawn's exit tail (sleep_line).
     if [ -n "$r_child" ]; then spawn_tail "$r_spawn" || return 1; c_tail=$TAIL; fi
-    judge_process
+    JUDGED_AT=""
+    judge_process || return 1
+    JUDGED_AT=$SECONDS
 }
 # Claude Code's own reasons no tab of that config dir may sleep now (helper
 # claudetick: a resume that would stop at a dialog, opusplan), asked once a
@@ -2621,9 +2680,14 @@ sleep_one() {
             && x_load "$rec"; }; then
         rm -f "$rec" "$snap"; no "its record could not be written"; return 3
     fi
-    if ! last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"; then
-        rm -f "$rec" "$snap"; no "changed at the last moment: $WHY"; return 3
-    fi
+    # By hand (a key: Mack waits on it), the judge having ended under 2 s ago:
+    # only the cheap facts again. A full last_look's first read is itself
+    # further from the signal than that judge was.
+    if [ "$verb" = sleep ] && [ -n "${JUDGED_AT:-}" ] && [ $((SECONDS - JUDGED_AT)) -le 1 ]; then
+        last_look_hand "$win" "$r_pane" "$pid" "$s_pstart" "$r_ppid" "$s_sid"
+    else
+        last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"
+    fi || { rm -f "$rec" "$snap"; no "changed at the last moment: $WHY"; return 3; }
     # What the kill must end: every process on its terminal but the shell, all
     # of them the agent or under it (copilot's Homebrew build runs its CLI
     # under a supervisor; a child left on the terminal would draw over the
@@ -2652,11 +2716,14 @@ sleep_one() {
 # gone from its terminal (T_PROCS), its shell's prompt, the options, the line,
 # the viewer. 0 asleep, 1 failed, 2 left for the sweep.
 sleep_settle() {   # <record>
-    local i=0 ok=0 any="" on left
-    [ "$verb" = sleep ] && any=any   # by hand: on screen too
+    local i=0 ok=0 any="" on left max=$EXIT_TICKS need=3 nap=0.25 vmax=$VIEWER_TICKS
     j_window=$x_window j_pane=$x_pane j_pane_pid=$x_pane_pid j_line=$x_line j_sid=$x_sid
-    while [ "$ok" -lt 3 ]; do
-        if [ "$i" -ge "$EXIT_TICKS" ]; then
+    # By hand: on screen too, and Mack waits on it: 0.1 s a look (twice the
+    # looks: about as long a wait), the prompt read twice running (type_line's
+    # own _ready is what gates the typing).
+    [ "$verb" = sleep ] && any=any need=2 nap=0.1 max=$((EXIT_TICKS * 2))
+    while [ "$ok" -lt "$need" ]; do
+        if [ "$i" -ge "$max" ]; then
             left=$(tty_left)
             if kill -0 "$x_pid" 2>/dev/null; then
                 # It ignores (or is slow to take) SIGTERM: undone here, never
@@ -2681,7 +2748,7 @@ sleep_settle() {   # <record>
             ok=0
             pane_gone && { sleep_fail "$1" "its tab closed when the agent exited"; return 1; }
         fi
-        sleep 0.25; i=$((i + 1))
+        sleep "$nap"; i=$((i + 1))
     done
     put_opts
     if ! type_line $any; then
@@ -2699,7 +2766,7 @@ sleep_settle() {   # <record>
     i=0
     until viewer_in "$x_pane_pid" "$1"; do
         i=$((i + 1))
-        [ "$i" -lt "$VIEWER_TICKS" ] || { say "$x_window: its viewer did not show; the sweep looks again"; return 1; }
+        [ "$i" -lt "$vmax" ] || { say "$x_window: its viewer did not show; the sweep looks again"; return 1; }
         sleep 0.25
     done
     # Hooks repaint late (finish()): the options once more.
