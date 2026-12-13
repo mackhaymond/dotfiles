@@ -539,12 +539,14 @@ pub fn sessions_with(snap: &Snapshot, dir: &Path, grok: Option<&GrokSources>, pr
         }
         out.now.insert(w, sid);
     }
-    // A SLEEPING tab (agent sleep, `@agent_asleep` "<epoch> <kind> <sid>"):
-    // its agent process is gone, so no session file speaks for it, but the
-    // session it wakes into is the marker's: a pinned tab asleep for days
-    // keeps its pins.json entry (EXPIRE counts days a session runs nowhere).
+    // A SLEEPING tab (agent sleep, `@agent_asleep` "<epoch> <kind> <sid>"),
+    // any kind: its agent process is gone, so no session file or process
+    // speaks for it, but the session it wakes into is the marker's: a pinned
+    // tab asleep for days keeps its pins.json entry (EXPIRE counts days a
+    // session runs nowhere). Before the codex option (the marker is the
+    // session the wake resumes); the grok pass below keeps it too.
     for w in &snap.windows {
-        if let Some(sid) = w.raw.get("@agent_asleep").split_whitespace().nth(2) {
+        if let Some(sid) = slept_sid(w) {
             out.now.entry(w.id.clone()).or_insert_with(|| sid.to_string());
         }
     }
@@ -590,12 +592,27 @@ pub fn sessions_with(snap: &Snapshot, dir: &Path, grok: Option<&GrokSources>, pr
                     out.resumed.insert(w.id.clone(), olds);
                 }
             }
-            if let Some(sid) = sid.or_else(|| Some(w.session_id.clone()).filter(|s| !s.is_empty())) {
+            // (No Grok process: a sleeping one's marker, before the option.)
+            if let Some(sid) = sid
+                .or_else(|| slept_sid(w).map(str::to_string))
+                .or_else(|| Some(w.session_id.clone()).filter(|s| !s.is_empty()))
+            {
                 out.now.insert(w.id.clone(), sid);
             }
         }
     }
     out
+}
+
+/// AGENT SLEEP: the session a SLEEPING window wakes into, the third word of
+/// its `@agent_asleep` marker, for any kind; None when unset, or when the
+/// window's derived record says its harness is live again (woken, the
+/// marker not cleared yet: `rec.asleep` set and `v.asleep` false; a row not
+/// derived yet keeps the marker's word).
+fn slept_sid(w: &Window) -> Option<&str> {
+    let sid = w.raw.get("@agent_asleep").split_whitespace().nth(2)?;
+    let leftover = w.rec.asleep.is_some() && !agent_state::verdict::asleep_dormant(&w.rec);
+    (!leftover).then_some(sid)
 }
 
 /// The first Grok TUI process at or under `pid` (a few levels: the pane's

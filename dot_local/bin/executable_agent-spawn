@@ -29,9 +29,11 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn _startup ID [WIN]    internal: the watcher's NOT STARTED check (a startup dialog)
   agent-spawn _title ID PANE       internal: a detached tab's task title, once its transcript can take it
   agent-spawn _exited ID STATUS    internal: the launch line's record of the harness's exit
+  agent-spawn _tail ID             internal: prints the launch line's `_exited` tail
+                                   ("; command '<agent-spawn>' _exited ID $?"), for agent-sleep's wake line
   agent-spawn _notify-closed ID [--busy|--idle] [--result R] [--parent-closing]
 
-Every verb but _deliver/_startup/_exited/_notify-closed takes --parent PANE (the calling
+Every verb but _deliver/_startup/_exited/_tail/_notify-closed takes --parent PANE (the calling
 agent's pane; tmux-mcp passes its callerPane) and --json. `-` as the whole
 prompt or message reads it from stdin. JSON results carry id, harness,
 status, state, detail, reply, reply_source, truncated, result (the child's
@@ -127,6 +129,15 @@ child running it, 2026-11-30). The launch line ends with `_exited ID $?`: when
 the harness returns to the tab's zsh before its turn is over, exit.json and a
 `died` event record why, result/wait report failed "died: killed by SIGTERM at
 17:15:33 (exit 143); last transcript record: ...", and the parent is woken.
+AGENT SLEEP (agent-sleep.sh): a child or parent tab may be put to sleep (its
+harness SIGTERMed, the tab kept, @agent_asleep set first). That exit is no
+death: `_exited` records nothing on a marked tab, and agent-sleep's wake line
+ends the resume command with the same tail (`_tail ID`). A sleeping child is
+listed `asleep`; wait and result read it without waking it (a reply that
+falls back to the screen reads its sleep snapshot); send, and every notice to
+a sleeping parent, go through message_agent, which wakes the tab first
+(MSG_TIMEOUT); cancel leaves it asleep, cancel --close closes it through
+closed-tabs.sh.
 Records live in ~/.local/state/agent-spawn/<id>/ (task.md, meta.json, reply.md
 written by the indicator, report.json, exit.json, events.log; mode 0600) and
 outlive the tab;
@@ -313,13 +324,16 @@ def server_of(tm):
 
 # Identity and bookkeeping only: the child's status is its agent-status
 # record (row["rec"]). turn_end is read only for its id (the Record has none).
+# asleep / woke: AGENT SLEEP's marker (`@agent_asleep` "<epoch> <kind> <sid>",
+# agent-sleep.sh) and its last-wake stamp (`@agent_woke` "<epoch>"); cwd stays
+# last (free text).
 ROW_FIELDS = ("start", "pane", "win", "spawn_id", "state", "turn_start", "turn_end", "kid_since", "result",
-              "reply_at", "kind", "harness", "key", "tty", "rollout", "record", "startup", "cwd")
+              "reply_at", "kind", "harness", "key", "tty", "rollout", "record", "startup", "asleep", "woke", "cwd")
 ROW_FMT = US.join("#{%s}" % f for f in (
     "start_time", "pane_id", "window_id", "@agent_spawn_id", "@agent_state", "@agent_turn_start",
     "@agent_turn_end", "@agent_kid_since", "@agent_spawn_result", "@agent_reply_at", "@agent_kind",
     "@agent_harness", "@agent_key", "pane_tty", "@agent_rollout", "@agent_record", "@agent_kid_startup",
-    "pane_current_path"))
+    "@agent_asleep", "@agent_woke", "pane_current_path"))
 
 
 def pane_rows(tm):
@@ -647,6 +661,19 @@ def channels_arg():
     return m.group(1) if m else ""
 
 
+def exit_cmd(sid):
+    """The `_exited` record the launch line runs after the harness: zsh hands
+    it the harness's $?."""
+    return "command %s _exited %s $?" % (sq(SPAWN_BIN), sid)
+
+
+def exit_tail(sid):
+    """EXACTLY what launch_line appends after the harness command (ON_EXIT
+    with its `; `). `_tail ID` prints it, so agent-sleep.sh's wake line can
+    end a child's resume command the same way."""
+    return "; " + exit_cmd(sid)
+
+
 def launch_line(row, task_path, model="", auto=False, header="", on_exit=None, resume="", prompt=True):
     """The ZSH_AUTOSTART line that starts harness ROW with a pointer at the
     task file as its first prompt (ADD_DIR lets it read that file without a
@@ -696,7 +723,7 @@ def launch_line(row, task_path, model="", auto=False, header="", on_exit=None, r
     if re.search(r"(^|\s)(-p|--print|--prompt-file)(\s|=|$)", line.replace(ptext, "") if ptext else line):
         raise Fail(EXIT_REFUSED, "refusing a headless launch line for %s: %s" % (hid, line))
     if on_exit:
-        line += "; " + on_exit
+        line += "; " + on_exit   # = exit_tail(id) for the `_exited` record
     return line
 
 
@@ -1285,7 +1312,34 @@ def death_of(meta, row):
         return None
     if any((x.get("turn_start") or 0) > d["at"] for x in meta.get("turns") or []):
         return None
+    # AGENT SLEEP: sleep only ever takes a live, idle harness, so a sleep
+    # (the marker's epoch) or a wake (@agent_woke) after the exit record says
+    # the harness ran again since: the record is stale, the child not dead.
+    if row is not None and (digits(row.get("asleep")) > d["at"] or digits(row.get("woke")) > d["at"]):
+        return None
     return d
+
+
+def asleep_row(row):
+    """AGENT SLEEP: the child's tab is asleep (@agent_asleep set: its harness
+    was ended on purpose, the tab keeps its options; message_agent wakes it,
+    closed-tabs.sh closes it from its sleep record)."""
+    return bool(row is not None and (row.get("asleep") or "").strip())
+
+
+SLEEP_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agent-sleep")
+ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+
+
+def sleep_snapshot(row):
+    """A sleeping row's last screen: agent-sleep's `<sid>.ansi` beside its
+    record (the marker's sid), escapes dropped; None without one."""
+    parts = (row.get("asleep") or "").split()
+    sid = parts[2] if len(parts) >= 3 else ""
+    if not re.fullmatch(r"[0-9A-Za-z_-]+", sid):
+        return None
+    t = read_file(os.path.join(SLEEP_DIR, sid + ".ansi"))
+    return ANSI_RE.sub("", t) if t else None
 
 
 def death_text(d):
@@ -1538,7 +1592,10 @@ def reply_for(meta, n, status, row, tm):
             # started (a later second: a same-second write proves nothing).
             return t, "transcript", bool(path and int(mtime(path)) > tstart)
     if row is not None:
-        o = tm.out("capture-pane", "-p", "-J", "-t", row["pane"], "-S", "-60")
+        # A SLEEPING child's pane shows the sleep viewer's frame, not its
+        # screen: its last screen is the sleep snapshot (escapes dropped).
+        o = sleep_snapshot(row) if asleep_row(row) else \
+            tm.out("capture-pane", "-p", "-J", "-t", row["pane"], "-S", "-60")
         if o and o.strip():
             # A TUI screen is mostly padding: drop trailing spaces and fold
             # runs of blank lines, so the parent reads the words, not the box.
@@ -1644,7 +1701,7 @@ def collect(meta, rows, tm, turn_n=None, max_chars=None, mark_read=True):
         "pane": child.get("pane"), "window": child.get("window"), "letter": (row or {}).get("key") or None,
         "result": ("read" if final and mark_read and row is not None else (row or {}).get("result") or None),
         "task": meta.get("task"), "started": latest_tr.get("turn_start"), "ended": latest_tr.get("turn_end"),
-        "turns": turns, "chezmoi_paths": cpaths,
+        "turns": turns, "chezmoi_paths": cpaths, "asleep": asleep_row(row),
     }
 
 
@@ -1655,7 +1712,7 @@ def print_result(r):
     if r["detail"] and r["status"] != "done":
         head += ": " + r["detail"]
     src = r["reply_source"]
-    head += " · %s · reply: %s" % (r["harness"], src)
+    head += " · %s%s · reply: %s" % (r["harness"], " (asleep)" if r.get("asleep") else "", src)
     if r["reply_turn"] != (r["turns"][-1]["n"] if r["turns"] else 1):
         head += " (turn %d)" % r["reply_turn"]
     print(head)
@@ -1665,12 +1722,23 @@ def print_result(r):
 
 # ---------------------------------------------------------------- tmux-mcp
 
-def mcp_call(tool, args, pane_hint=None, timeout=60):
+# AGENT SLEEP: message_agent to a SLEEPING tab (a child, or a parent its
+# child's notice is for) wakes it first, inside the call: tmux-mcp bounds that
+# at ~55 s before it delivers. The read timeout leaves room for the whole of
+# it. A call that does time out is safe to retry (flush_outbox does): tmux-mcp
+# never delivers to a caller that gave up, so a retry cannot double-deliver,
+# and by then the wake it started has usually landed.
+MSG_TIMEOUT = float(os.environ.get("AGENT_SPAWN_MSG_TIMEOUT") or 90)
+
+
+def mcp_call(tool, args, pane_hint=None, timeout=None):
     """One tool call on the shared tmux-mcp server (the same protocol and
     token file as tmux-workspace's tmux-mcp-call.py; the token is never on a
     command line). pane_hint goes out as X-Tmux-Pane: the pane the call is
     made on behalf of, which the server verifies. Returns the tool's text;
-    raises Fail(1) on any failure."""
+    raises Fail(1) on any failure. TIMEOUT (the tool call's read timeout):
+    60 s, MSG_TIMEOUT for message_agent (a sleeping target wakes first)."""
+    timeout = timeout or (MSG_TIMEOUT if tool == "message_agent" else 60)
     token_file = os.path.join(os.path.expanduser("~"), ".local/state/tmux-mcp/token")
     try:
         with open(token_file) as f:
@@ -1808,6 +1876,8 @@ def flush_outbox(meta):
             parent = meta.get("parent") or {}
             tm, rows = live_tm(meta)
             prow = (rows or {}).get(parent.get("pane", ""))
+            # (A SLEEPING parent keeps its @agent_state: it is here, and
+            # message_agent wakes it before it delivers.)
             if not prow or prow["win"] != parent.get("window") or not prow["state"]:
                 for f, i in items:
                     log_event(i["id"], "notice dropped: the parent is gone")
@@ -1973,7 +2043,7 @@ def cmd_spawn(a, mode="async"):
             resume, handle, sid)
     write_file(reg(sid, "task.md"), body)
     auto = launch_line(row, reg(sid, "task.md"), a.model or "", a.auto, header=header,
-                       on_exit="command %s _exited %s $?" % (sq(SPAWN_BIN), sid), resume=resume,
+                       on_exit=exit_cmd(sid), resume=resume,
                        prompt=has_prompt)
     t0 = now()
     psess_rec = session_record(ppane, "", ("claude", "codex", "opencode", "grok", "copilot", "agy"))
@@ -2195,7 +2265,8 @@ def list_rows(a):
                     "status": st, "state": state, "detail": detail,
                     "result": (row or {}).get("result") or None, "task": m.get("task"),
                     "parent": (m.get("parent") or {}).get("window"), "created": m.get("created"),
-                    "live": row is not None, "detached": bool(m.get("detached_at"))})
+                    "live": row is not None, "detached": bool(m.get("detached_at")),
+                    "asleep": asleep_row(row)})
     return out
 
 
@@ -2207,7 +2278,9 @@ def cmd_list(a):
     if not rows:
         print("(none)")
     for r in rows:
-        print("%s  %-8s %-5s %-11s %-6s %s" % (r["id"], r["harness"], r["pane"] or "-", r["status"],
+        # A sleeping child reads "<status> asleep" (`done asleep`).
+        print("%s  %-8s %-5s %-11s %-6s %s" % (r["id"], r["harness"], r["pane"] or "-",
+                                             r["status"] + (" asleep" if r.get("asleep") else ""),
                                              "detach" if r.get("detached") else r["result"] or "-",
                                              r["task"] or ""))
     return 0
@@ -2273,6 +2346,7 @@ def cmd_send(a):
         # The tab is a bare zsh now: a pasted message would run as commands.
         raise Fail(EXIT_GONE, "%s's harness %s; nothing to send to" % (a.id, death_text(d)))
     t0 = now()
+    added = []
 
     def fn(x):
         tr = x.setdefault("turns", [])
@@ -2280,14 +2354,47 @@ def cmd_send(a):
         psr = session_record(x["parent"]["pane"], "", ("claude", "codex", "opencode", "grok", "copilot", "agy"))
         tr.append({"n": n, "sent_at": t0, "turn_start": None, "turn_id": None, "turn_end": None,
                    "status": "pending", "parent_session_id": (psr or {}).get("session_id", "")})
+        added[:] = [n]
+
+    def undo(x):
+        # Only our own turn, and only while nothing has claimed it.
+        tr = x.get("turns") or []
+        if tr and added and tr[-1].get("n") == added[0] and tr[-1].get("status") == "pending" \
+                and not tr[-1].get("turn_start"):
+            tr.pop()
+    # The pending turn goes in BEFORE the message (a fast child's turn must
+    # find it), and comes back out if the delivery fails or this process is
+    # stopped mid-call (message_agent may first wake a SLEEPING child, ~1 min):
+    # the parent's resend then counts once. A SIGTERM is turned into an
+    # exception for the call so the rollback runs.
+    was = (tm.out("show-options", "-wqv", "-t", row["win"], "@agent_spawn_result") or "").strip()
     update_meta(a.id, fn)
+    old_term = signal.getsignal(signal.SIGTERM)
+
+    def on_term(signum, frame):
+        raise SystemExit(128 + signum)
+    try:
+        signal.signal(signal.SIGTERM, on_term)
+    except (ValueError, OSError):
+        old_term = None
+    ok = False
+    try:
+        tm.run("set-option", "-uw", "-t", row["win"], "@agent_spawn_result")
+        text = mcp_call("message_agent", {"pane": row["pane"], "message": msg},
+                        pane_hint=(m.get("parent") or {}).get("pane"))
+        ok = True
+    finally:
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
+        if not ok:
+            update_meta(a.id, undo)
+            if was:
+                tm.run("set-option", "-w", "-t", row["win"], "@agent_spawn_result", was)
+            log_event(a.id, "send failed: the pending turn was taken back")
     if (m.get("notice") or {}).get("at"):
         # From here on every turn is real work: the note's turn (started or
         # not) is skipped no more, and a turn that takes this message is a task.
         update_meta(a.id, lambda x: x.setdefault("notice", {}).update(void=True))
-    tm.run("set-option", "-uw", "-t", row["win"], "@agent_spawn_result")
-    text = mcp_call("message_agent", {"pane": row["pane"], "message": msg},
-                    pane_hint=(m.get("parent") or {}).get("pane"))
     log_event(a.id, "send: " + msg)
     print(json.dumps({"id": a.id, "status": "sent", "detail": text}) if a.json else (text or "sent"))
     return 0
@@ -2331,6 +2438,21 @@ def cmd_cancel(a):
     update_meta(a.id, fn)
     log_event(a.id, "cancelled")
     tm.run("set-option", "-w", "-t", row["win"], "@agent_spawn_result", "read")
+    if asleep_row(row):
+        # AGENT SLEEP: a sleeping child has no turn to interrupt (its pane is
+        # the sleep viewer, which ignores Escape): no keys. Like a live child,
+        # it stays (asleep) unless --close, which closes it through
+        # closed-tabs.sh (the ⌘Z entry comes from its sleep record, which goes
+        # with it). Cancel itself still succeeds if that close fails.
+        ok = bool(a.close) and close_child(m, tm, row)
+        log_event(a.id, "cancel: the child was asleep%s" % (
+            ("" if not a.close else ": closed" if ok else ": close failed")))
+        if a.json:
+            print(json.dumps({"id": a.id, "status": "cancelled", "closed": ok, "asleep": True}))
+        else:
+            print("%s cancelled (it was asleep)%s" % (
+                a.id, "" if not a.close else " and closed" if ok else "; close failed"))
+        return 0
     for k, key in enumerate(CANCEL_KEYS.get((m.get("child") or {}).get("kind"), ["Escape"])):
         if k:
             time.sleep(0.3)
@@ -3197,6 +3319,41 @@ def last_record(path, claude=False):
     return ""
 
 
+def exited_asleep(m):
+    """AGENT SLEEP: the child's window (the record's child pane, the one the
+    launch line runs in; else $TMUX_PANE) carries @agent_asleep: the harness
+    was put to sleep. A tmux that cannot answer is not asleep (the exit is
+    recorded, as before).
+    A WOKEN harness that dies at once (before its SessionStart or the
+    watcher unsets the marker) is a real death: the wake line touches
+    `<sid>.json.woke` beside the sleep record right before the resume, so a
+    .woke file at or after the marker's epoch means this exit is the woken
+    harness's, and it is recorded."""
+    pane = (m.get("child") or {}).get("pane") or os.environ.get("TMUX_PANE") or ""
+    if not pane:
+        return False
+    tm = Tmux((m.get("server") or {}).get("socket", ""))
+    parts = (tm.out("show-options", "-wqv", "-t", pane, "@agent_asleep") or "").split()
+    if not parts:
+        return False
+    epoch, sid = digits(parts[0]), (parts[2] if len(parts) >= 3 else "")
+    if re.fullmatch(r"[0-9A-Za-z_-]+", sid):
+        woke = mtime(os.path.join(SLEEP_DIR, sid + ".json.woke"))
+        if woke and woke >= epoch:
+            return False
+    return True
+
+
+def cmd_tail(a):
+    """`_tail ID`: the shell snippet the launch line appends after the
+    harness command (exit_tail), on stdout and nothing else; exit 1, nothing
+    printed, for an id with no record."""
+    if not valid_id(a.id) or not load_meta(a.id):
+        return EXIT_ERR
+    sys.stdout.write(exit_tail(a.id) + "\n")
+    return 0
+
+
 def cmd_exited(a):
     """The harness the child's tab launched has returned to its zsh (the
     launch line's last command, given the harness's $?): record why
@@ -3216,6 +3373,14 @@ def cmd_exited(a):
         log_event(m["id"], "harness suspended (%s): not a death; its later exit goes unrecorded" % sig)
         print("[agent-spawn] %s suspended (%s): `fg` resumes it" % (child.get("harness") or "the harness", sig),
               file=sys.stderr)
+        return 0
+    if exited_asleep(m):
+        # AGENT SLEEP: agent-sleep.sh set @agent_asleep on this tab right
+        # before its SIGTERM, so this exit is the sleep, not a death: nothing
+        # is recorded and nobody is woken. The wake line types the resume
+        # with this same `_exited` tail (`_tail`), so a woken child that
+        # really exits later is still recorded.
+        log_event(m["id"], "harness put to sleep (status %s): not a death" % a.status)
         return 0
     at = now()
     n = (m.get("turns") or [{"n": 1}])[-1]["n"]
@@ -3382,8 +3547,16 @@ def live_sessions(rows):
             pane = ((rec.get("env") or {}).get("tmux_pane")) if isinstance(rec, dict) else None
             if pane in rows and rec.get("session_id"):
                 cand.append((mtime(path), mm.group(2), pane, rec["session_id"]))
+    # AGENT SLEEP: a sleeping tab runs no harness (no tracker record names
+    # it), but its marker (resurrect keeps it, agent-sleep.sh restore types
+    # the viewer back) names the session it will resume.
+    slept = {}
+    for pane, r in rows.items():
+        parts = (r.get("asleep") or "").split()
+        if len(parts) >= 3 and parts[2]:
+            slept.setdefault(parts[2], pane)
     if not cand:
-        return {}
+        return slept
     tty = {}
     try:
         o = subprocess.run(["ps", "-o", "pid=,tty=", "-p", ",".join(sorted({c[1] for c in cand}))],
@@ -3393,8 +3566,8 @@ def live_sessions(rows):
             if len(f) == 2:
                 tty[f[0]] = f[1]
     except (OSError, subprocess.SubprocessError):
-        return {}
-    out = {}
+        return slept
+    out = dict(slept)
     for t, pid, pane, sid in sorted(cand):
         pt = tty.get(pid, "")
         if pt and pt != "??" and "/dev/" + pt == rows[pane]["tty"]:
@@ -3689,6 +3862,8 @@ def parser():
     s = sub.add_parser("_exited")
     s.add_argument("id")
     s.add_argument("status", nargs="?", default="")
+    s = sub.add_parser("_tail")
+    s.add_argument("id")
     s = sub.add_parser("_notify-closed")
     s.add_argument("id")
     b = s.add_mutually_exclusive_group()
@@ -3731,7 +3906,8 @@ def main(argv=None):
             raise Fail(EXIT_USAGE, "not a spawn id: %s" % a.id)
         return {"run": cmd_run, "wait": cmd_wait, "result": cmd_result, "list": cmd_list, "send": cmd_send,
                 "cancel": cmd_cancel, "close": cmd_close, "report": cmd_report, "whoami": cmd_whoami,
-                "relink": cmd_relink, "_deliver": cmd_deliver, "_startup": cmd_startup, "_title": cmd_title, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed}[v](a)
+                "relink": cmd_relink, "_deliver": cmd_deliver, "_startup": cmd_startup, "_title": cmd_title, "_session-live": cmd_session_live, "_exited": cmd_exited, "_notify-closed": cmd_notify_closed,
+                "_tail": cmd_tail}[v](a)
     except Fail as e:
         print("agent-spawn: %s" % e.msg, file=sys.stderr)
         return e.code

@@ -1252,6 +1252,24 @@ restore starts clean and the first publish fills them.
   (AGENT SLEEP: the agent was terminated on purpose and the tab must keep
   reading as that idle agent; a wake that failed is `agent-sleep.sh sweep`'s
   to clear). The marker rides the tick's one `list-panes` read.
+- agent present, `@agent_asleep` set → `asleep_woke`: if the agent's process
+  started AFTER the marker's epoch (`ps -o etime=`), it is the woken one, so
+  the marker is unset and, if the tab still reads `idle`, `@agent_since` is
+  restamped `"<now> idle"` (both guarded on that exact marker, in a
+  `cas_write`). This is the every-harness wake: agy's `--conversation`
+  resume fires no SessionStart, and a hook-less Codex (hooks not trusted)
+  fires none either. A process older than the marker is the one the sleep is
+  killing, and one ps cannot date wakes nothing; both are cached per pid and
+  marker so ps runs once. The SessionStart path below usually wins the race.
+
+Every harness's own hooks honor the marker the same way (round 2): its
+SessionStart (`idle <kind>`: claude, abby, codex, opencode, grok, copilot,
+agy) unsets the marker and restamps the idle clock only when the marker was
+set, and reads the start as a resume, so the title stays (OpenCode's plugin
+always says `startup`); its SessionEnd (`clear <kind>`) leaves every
+`@agent_*` option alone while the marker is set. Codex's owner binding does
+not clear the tab on the wake's session switch when the marker's sid is the
+new owner session.
 
 **Born an agent** (2026-10-15, Mack: "make sure new agent tabs aren't briefly
 new shells, they go right being agents"). A claude tab is a plain zsh that

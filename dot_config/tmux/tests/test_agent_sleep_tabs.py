@@ -108,6 +108,49 @@ class IndicatorSleep(ao.OriginHarness):
                                               "source": "compact", "hook_event_name": "SessionStart"})
         self.assertTrue(self.has("@agent_asleep"))
 
+    # Round 2: every hooked harness. Their SessionStart (`idle <kind>`) and
+    # SessionEnd (`clear <kind>`) run the same two modes; these pin that a
+    # non-claude kind takes the same paths (grok's payload quirks, copilot's
+    # camelCase and opencode's always-`startup` source included).
+    HARNESS_STARTS = {
+        "grok": {"session_id": "g1", "source": "load", "hook_event_name": "SessionStart"},
+        "copilot": {"sessionId": "c1", "source": "resume", "hook_event_name": "sessionStart"},
+        "opencode": {"session_id": "", "source": "startup", "hook_event_name": "SessionStart"},
+    }
+
+    def test_other_harnesses_wake_and_sleep_alike(self):
+        for kind, start in self.HARNESS_STARTS.items():
+            with self.subTest(kind):
+                self.seed_idle_agent()
+                self.set_opt("@agent_kind", kind)
+                self.set_opt("@agent_asleep", marker(kind=kind))
+                before = {k: self.opt(k) for k in self.KEEP}
+                # The sleep's SessionEnd: nothing goes.
+                self.hook("clear", kind, payload={"session_id": "x", "reason": "other",
+                                                   "hook_event_name": "SessionEnd"})
+                self.assertEqual({k: self.opt(k) for k in self.KEEP}, before)
+                # The wake's SessionStart: marker off, idle clock restamped,
+                # the title kept (a wake is a resume, whatever source it names).
+                t0 = int(time.time())
+                self.hook("idle", kind, payload=dict(start, cwd=str(self.root)))
+                self.assertFalse(self.has("@agent_asleep"))
+                self.assertEqual(self.opt("@agent_state"), "idle")
+                self.assertGreaterEqual(int(self.opt("@agent_since").split()[0]), t0)
+                self.assertEqual(self.opt("@agent_summary"), "proj/Sleepy work")
+
+    def test_a_woken_startup_keeps_its_title(self):
+        # OpenCode's plugin (and a claude started fresh by hand there) says
+        # `startup`: on an awake tab that is a new conversation ("New
+        # Session"); on a marked one it is the slept conversation back.
+        self.seed_idle_agent()
+        self.set_opt("@agent_asleep", marker())
+        self.hook("idle", "claude", payload={"session_id": "s1", "cwd": str(self.root),
+                                              "source": "startup", "hook_event_name": "SessionStart"})
+        self.assertEqual(self.opt("@agent_summary"), "proj/Sleepy work")
+        self.hook("idle", "claude", payload={"session_id": "s2", "cwd": str(self.root),
+                                              "source": "startup", "hook_event_name": "SessionStart"})
+        self.assertIn("New Session", self.opt("@agent_summary"))
+
 
 # --- the watcher --------------------------------------------------------------
 
@@ -125,8 +168,21 @@ class WatcherHoldsSleepers(unittest.TestCase):
                             panes=[{"window": "@1", "tty": tty}, {"window": "@2", "tty": "/dev/ttys901"}])
         self.addCleanup(self.f.close)
 
-    def run_ticks(self, n):
-        r = self.f.run("agent-tab-watcher.sh", timeout=30, AGENT_TAB_WATCHER_MAX_TICKS=str(n))
+    def run_ticks(self, n, etime=None, **extra):
+        """ETIME: {pid: "[[dd-]hh:]mm:ss"} for `ps -o etime= -p PID` (the
+        wake check); without it ps answers nothing for the fake pids."""
+        if etime is not None:
+            fake = self.f.bin / "ps"
+            if not (self.f.bin / "ps0").exists():
+                fake.rename(self.f.bin / "ps0")
+                fake.write_text('#!/bin/sh\nif [ $# = 4 ] && [ "$1" = -o ] && [ "$2" = etime= ] && [ "$3" = -p ]; then\n'
+                                '    while read -r pid et; do [ "$pid" = "$4" ] && { echo "  $et"; exit 0; }; done < "$FAKE_ETIME"\n'
+                                '    exit 1\nfi\nexec "%s" "$@"\n' % (self.f.bin / "ps0"))
+                fake.chmod(0o755)
+            et = self.f.dir / "etime"
+            et.write_text("".join("%s %s\n" % kv for kv in etime.items()))
+            extra["FAKE_ETIME"] = str(et)
+        r = self.f.run("agent-tab-watcher.sh", timeout=30, AGENT_TAB_WATCHER_MAX_TICKS=str(n), **extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         return self.f.read()["windows"]["@1"].get("opts", {})
 
@@ -142,13 +198,45 @@ class WatcherHoldsSleepers(unittest.TestCase):
         for k in ("@agent_state", "@agent_kind", "@agent_summary", "@agent_since"):
             self.assertNotIn(k, opts)
 
-    def test_a_woken_agent_is_an_ordinary_agent(self):
-        # jw.DEFAULT_PROCS: claude 4242 on ttys900. The marker is the
-        # indicator's to unset (SessionStart); the watcher never touches it.
+    def test_the_agent_being_put_to_sleep_keeps_the_marker(self):
+        # jw.DEFAULT_PROCS: claude 4242 on ttys900. It started an hour ago,
+        # before the marker (600 s ago): the process the sleep is killing.
         self.env_for(tty="/dev/ttys900")
-        opts = self.run_ticks(2)
+        opts = self.run_ticks(2, etime={"4242": "01:00:00"})
         self.assertEqual(opts.get("@agent_state"), "idle")
         self.assertEqual(opts.get("@agent_asleep"), self.opts0["@agent_asleep"])
+        self.assertEqual(opts.get("@agent_since"), self.opts0["@agent_since"])
+
+    def test_an_agent_ps_cannot_date_keeps_the_marker(self):
+        # "Can't tell" never wakes: the engine's sweep clears it later.
+        self.env_for(tty="/dev/ttys900")
+        opts = self.run_ticks(2, etime={})
+        self.assertEqual(opts.get("@agent_asleep"), self.opts0["@agent_asleep"])
+
+    def test_a_woken_agent_ends_the_sleep_for_any_harness(self):
+        # An agent that started AFTER the marker is the woken one, whatever
+        # its harness fires (agy's resume fires no SessionStart): the marker
+        # goes, the idle clock is restamped, the rest of the tab stays.
+        for comm in ("claude", "agy", "codex"):
+            with self.subTest(comm):
+                self.env_for(tty="/dev/ttys900", **{"@agent_kind": comm, "@agent_asleep": marker(kind=comm)})
+                self.f.procs.write_text("ttys900 4242 %s\nttys901 4343 zsh\n" % comm)
+                args = self.f.dir / "args"     # agy counts as its TUI only (agy_tui_args)
+                args.write_text("4242 %s --conversation c-1\n" % comm)
+                t0 = int(time.time())
+                opts = self.run_ticks(2, etime={"4242": "00:20"}, FAKE_ARGS=str(args))
+                self.assertNotIn("@agent_asleep", opts)
+                epoch, word = opts["@agent_since"].split()
+                self.assertEqual(word, "idle")
+                self.assertGreaterEqual(int(epoch), t0 - 1)
+                for k in ("@agent_state", "@agent_kind", "@agent_summary", "@agent_pinned"):
+                    self.assertEqual(opts.get(k), self.opts0[k], k)
+
+    def test_a_woken_agent_already_working_keeps_its_stamp(self):
+        self.env_for(tty="/dev/ttys900", **{"@agent_state": "running", "@agent_since": "1700000000 running"})
+        opts = self.run_ticks(1, etime={"4242": "00:20"})
+        self.assertNotIn("@agent_asleep", opts)
+        self.assertEqual(opts.get("@agent_state"), "running")
 
 
 # --- closed-tabs.sh -----------------------------------------------------------
@@ -247,6 +335,32 @@ class CloseASleepingTab(ctp.ServerBase):
                 self.assertTrue(self.rec.exists())
                 self.assertTrue(self.snap.exists())
 
+    def test_a_non_claude_record_keeps_its_kind(self):
+        # Round 2: any harness. The entry's tool is the record's kind, its
+        # command the record's resume command.
+        pane = self.sleeping_tab()
+        cmd = "command opencode -s '%s'" % SID
+        self.rec.write_text(json.dumps({"sid": SID, "kind": "opencode", "cmd": cmd, "cwd": str(self.rcwd),
+                                        "snapshot": str(self.snap), "title": "proj/Sleepy work", "opts": {}}))
+        self.run_script("close", "--pin", pane)
+        [e] = self.entries()
+        self.assertEqual((e["tool"], e["session_id"], e["cmd"], e["cwd"]), ("opencode", SID, cmd, str(self.rcwd)))
+        self.assertFalse(self.rec.exists())
+
+    def test_without_a_record_the_marker_kind_builds_the_command(self):
+        # No record: the marker's kind through build_cmd's own resume form,
+        # never a claude command; abby (none there) as its live tabs come back.
+        for kind, tool, want in (("codex", "codex", " resume '%s'" % SID),
+                                 ("abby", "claude", "command abby --resume '%s'" % SID)):
+            with self.subTest(kind):
+                pane = self.sleeping_tab(record=False)
+                self.t("set", "-w", "-t", pane, "@agent_asleep", marker(kind=kind))
+                self.run_script("close", pane)
+                e = self.entries()[-1]
+                self.assertEqual((e["tool"], e["session_id"]), (tool, SID))
+                self.assertTrue(e["cmd"].endswith(want), e["cmd"])
+                self.assertNotIn("claude", e["cmd"])
+
     def test_a_record_for_another_sid_is_not_used(self):
         pane = self.sleeping_tab()
         self.rec.write_text(json.dumps({"sid": "someone-else", "kind": "claude", "cmd": "command claude --resume x"}))
@@ -287,6 +401,18 @@ class StashASleepingTab(sf.Base):
         w = self.sleeping()
         out = self.source(f'classify_window "{w}"; printf "%s|%s|%s|%s" "$CL_KIND" "$CL_AGENT" "$CL_PANE" "$CL_WHY"')
         self.assertEqual(out, f"pin|claude|{self.pane(w)}|")
+
+    def test_a_non_claude_sleeper_is_pin_with_its_kind(self):
+        # Round 2: the marker's kind names the harness; the record makes it
+        # parkable (pin_dry_why reads kind + cmd, any kind).
+        real = dict(CLOSED_TABS_SH=str(sf.HERE / "scripts" / "executable_closed-tabs.sh"))
+        w = self.sleeping()
+        self.t("set", "-w", "-t", w, "@agent_asleep", marker(kind="grok"))
+        (Path(self.tmp, "state", "agent-sleep") / f"{SID}.json").write_text(
+            json.dumps({"sid": SID, "kind": "grok", "cmd": "command grok -r x", "cwd": self.tmp}))
+        out = self.source(f'classify_window "{w}"; printf "%s|%s" "$CL_KIND" "$CL_AGENT"')
+        self.assertEqual(out, "pin|grok")
+        self.assertEqual(self.source(f'pin_dry_why "{self.pane(w)}"', env=real), "")
 
     def live_claude(self):
         """A window whose pane IS a process named claude (a sleep)."""
@@ -330,6 +456,50 @@ class StashASleepingTab(sf.Base):
         r = subprocess.run(["bash", str(sf.STASH), "check", w], capture_output=True, text=True, timeout=60,
                            env=dict(self.script_env(), CLOSED_TABS_SH=str(sf.HERE / "scripts" / "executable_closed-tabs.sh")))
         self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
+
+
+# --- agent-session-lib.sh: families ------------------------------------------
+
+class KidsWithSleepers(unittest.TestCase):
+    """kids_plan (agent-session-lib.sh) with sleeping members: a sleeping
+    parent keeps its state, so its children stay counted (never orphaned); a
+    sleeping child is counted and never busy, whatever a stale published
+    @agent_busy says, and never starts the not-started clock."""
+
+    def plan(self, rows):
+        script = '. "$1"\nKIDS_BUSY_FROM=published\nkids_reset\n%s\nkids_plan\n' \
+                 'printf "%%s|%%s\\n" "${KIDS_RUN[@1]:-}" "${KIDS_CMD[*]}"\n' % rows
+        bash = shutil.which("bash", path=jw.BASH_DIR) or shutil.which("bash")
+        r = subprocess.run([bash, "-c", script, "_", str(jw.LIB)], capture_output=True, text=True,
+                           env=dict(os.environ, AGENT_STATE_NOTICE=""), timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip().split("|", 1)
+
+    # kids_row WIN HIDDEN STATE PARENT CHILD KIDS SINCE DETAIL ASK TURN_START _ HOME
+    #          KID_SINCE SEEN_AT SUB KEY ANY OAT BUSY SHOW ASLEEP
+    def test_a_sleeping_child_is_counted_not_busy(self):
+        run, cmd = self.plan(
+            'kids_row @1 "" idle "" "" "" "1 idle" "" "" 1 "" "" "" "" "" a "" "" "" idle\n'
+            'kids_row @2 "" idle @1 @1 "" "1 idle" "" "" "" "" "" "" "" "" "" "" "" run idle "1700 claude x"\n'
+            'K_EXIST[@1]=1; K_EXIST[@2]=1')
+        self.assertEqual(run, "0")
+        self.assertIn("@agent_kids 1 0", cmd)
+        self.assertNotIn("@agent_kid_since", cmd)     # no not-started clock for a sleeper
+        # The same child awake, its stale busy believed: busy.
+        run, cmd = self.plan(
+            'kids_row @1 "" idle "" "" "" "1 idle" "" "" 1 "" "" "" "" "" a "" "" "" idle\n'
+            'kids_row @2 "" running @1 @1 "" "1 running" "" "" 1 "" "" "" "" "" "" "" "" run working ""\n'
+            'K_EXIST[@1]=1; K_EXIST[@2]=1')
+        self.assertEqual(run, "1")
+
+    def test_a_sleeping_parent_keeps_its_children(self):
+        run, cmd = self.plan(
+            'kids_row @1 "" idle "" "" "" "1 idle" "" "" 1 "" "" "" "" "" a "" "" "" idle "1700 codex y"\n'
+            'kids_row @2 "" running @1 "" "" "1 running" "" "" 1 "" "" "" "" "" "" "" "" run working ""\n'
+            'K_EXIST[@1]=1; K_EXIST[@2]=1')
+        self.assertEqual(run, "1")
+        self.assertIn("@agent_child @1", cmd)
+        self.assertNotIn("@agent_kid_orphan", cmd)
 
 
 if __name__ == "__main__":

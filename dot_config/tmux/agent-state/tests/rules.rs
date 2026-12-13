@@ -207,9 +207,19 @@ impl B {
         self
     }
     /// `@agent_asleep` = "<at> claude <sid>" (agent sleep).
-    fn asleep(mut self, at: i64, sid: &str) -> Self {
-        self.row.asleep = format!("{at} claude {sid}");
-        self.rec.asleep = Some(Asleep { since: at, sid: sid.into() });
+    fn asleep(self, at: i64, sid: &str) -> Self {
+        self.asleep_k(at, "claude", sid)
+    }
+    /// `@agent_asleep` = "<at> <kind> <sid>".
+    fn asleep_k(mut self, at: i64, kind: &str, sid: &str) -> Self {
+        self.row.asleep = format!("{at} {kind} {sid}");
+        self.rec.asleep = Some(Asleep { since: at, kind: kind.into(), sid: sid.into() });
+        self
+    }
+    /// A non-Claude kind's pane runs `cmd` (not a shell, not the viewer):
+    /// record.rs's `fg` (its harness is back).
+    fn fg(mut self, cmd: &str) -> Self {
+        self.rec.fg = Some(cmd.into());
         self
     }
     fn kid_since(mut self, t: i64) -> Self {
@@ -242,6 +252,11 @@ fn finish(b: &B, kids: Kids) -> Record {
     let quiet_kids = kids.running + kids.asking + kids.paused == 0;
     rec.work.own = (rec.kind == "claude" && !rec.turn.open && b.h_busy) || (rec.work.gear && quiet_kids);
     rec.work.out = rec.work.own || kids.running > 0 || kids.asking > 0;
+    // A sleeping record has nothing out of its own (its kids stay in `kids`).
+    if verdict::asleep_dormant(&rec) {
+        rec.work.own = false;
+        rec.work.out = false;
+    }
     rec.work.cua_live = rec.work.cua_tail && rec.turn.open;
     rec.kids = kids;
     rec
@@ -1727,9 +1742,10 @@ fn pipeline_claude_harness_cases() {
 // ---------------------------------------------------------------------------
 
 /// What an asleep tab's verdicts are, whatever its stale options say.
-const ASLEEP: [(&str, &str); 11] = [
+const ASLEEP: [(&str, &str); 13] = [
     ("show", "idle"), ("loud", "0"), ("working", "0"), ("busy", ""), ("pausable", "0"), ("stopped_for_pause", "1"),
     ("safe_to_close", "1"), ("returned", ""), ("dialog", "0"), ("tint", ""), ("glyph", ""),
+    ("final_for_spawn", "done"), ("asleep", "1"),
 ];
 
 #[test]
@@ -1767,7 +1783,194 @@ fn table_asleep_marker_ignored_when_alive() {
     ck("woken-idle", &r, &[("show", "idle"), ("safe_to_close", "1")]);
     assert_eq!(r.v.safe_to_close.why, "nothing running");
     let r = one(win("@1", "running").ts(100).tid("t1").open().h("busy", 990_000, true).asleep(900, "s"));
-    ck("woken-running", &r, &[("show", "working"), ("working", "1"), ("pausable", "1"), ("safe_to_close", "0")]);
+    ck("woken-running", &r, &[("show", "working"), ("working", "1"), ("pausable", "1"), ("safe_to_close", "0"), ("asleep", "")]);
+    assert_eq!(r.v.asleep.why, "awake: claude's process is live, the marker is a leftover");
+    // Every other kind: the pane's foreground (`fg`) is its harness, back.
+    for k in ["codex", "opencode", "grok", "copilot", "agy"] {
+        let r = one(win("@1", "running").kind(k).ts(100).tid("t1").open().asleep_k(900, k, "s").fg("node"));
+        ck(&format!("woken-{k}"), &r, &[("show", "working"), ("safe_to_close", "0"), ("pausable", "1"), ("asleep", "")]);
+        assert_eq!(r.v.asleep.why, format!("awake: {k} (node) is live, the marker is a leftover"));
+        // No foreground of its own: asleep (record.rs closes its stale turn;
+        // the pipeline test below runs that end to end).
+        let r = one(win("@1", "running").kind(k).ts(100).tid("t1").asleep_k(900, k, "s"));
+        ck(&format!("asleep-{k}"), &r, &ASLEEP);
+    }
+    // No marker: "awake".
+    let r = one(win("@1", "idle"));
+    assert_eq!((r.v.asleep.value, r.v.asleep.why.as_str()), (false, "awake"));
+}
+
+// --- Round 2: every harness kind, end to end (record.rs's per-kind
+// liveness: claude/abby by their session file, the rest by the pane's
+// foreground command, `pane_cmds`). ---------------------------------------
+
+/// (kind as `@agent_kind`, `@agent_harness`, the marker's kind, a live
+/// foreground command of that harness).
+const KINDS: [(&str, &str, &str, &str); 7] = [
+    ("claude", "", "claude", "2.1.3"),
+    ("claude", "abby", "abby", "2.1.3"),
+    ("codex", "", "codex", "node"),
+    ("opencode", "", "opencode", "opencode"),
+    ("grok", "", "grok", "grok"),
+    ("copilot", "", "copilot", "node"),
+    ("agy", "", "agy", "agy"),
+];
+
+/// A one-pane window `@1` (pane %1) of `kind`, idle with a stale running
+/// turn, an old `@agent_session_id`, the marker, and the pane running `cmd`.
+fn kind_row(kind: &str, harness: &str, mk: &str, cmd: &str, extra: &[(&str, &str)]) -> WindowRow {
+    let marker = format!("900 {mk} sid-{mk}");
+    let cmds = format!("%1={cmd} ");
+    let mut pairs: Vec<(&str, &str)> = vec![
+        ("@agent_kind", kind),
+        ("@agent_state", "running"),
+        ("@agent_turn_start", "100"),
+        ("@agent_turn_origin", "user t1"),
+        ("@agent_since", "800"),
+        ("@agent_session_id", "old-sid"),
+        ("@agent_asleep", &marker),
+        ("panes", "A0%1:4001 "),
+        ("pane_cmds", &cmds),
+    ];
+    if !harness.is_empty() {
+        pairs.push(("@agent_harness", harness));
+    }
+    pairs.extend_from_slice(extra);
+    prow("@1", &pairs)
+}
+
+#[test]
+fn pipeline_asleep_every_kind() {
+    for (kind, harness, mk, live) in KINDS {
+        let claude = kind == "claude";
+        let case = |s: &str| format!("{mk}-{s}");
+        // The sleep viewer in the pane, no live session file: asleep. Kind
+        // and harness are the window options'; the session is the marker's.
+        for viewer in ["agent-ui", "zsh", "-zsh", "clear", ""] {
+            let r = derive_map(vec![kind_row(kind, harness, mk, viewer, &[])], &[]).remove("@1").unwrap();
+            ck(&case(&format!("viewer {viewer:?}")), &r, &ASLEEP);
+            assert_eq!(r.v.safe_to_close.why, "asleep: resumable", "{mk}");
+            assert_eq!(r.agent_session_id.as_deref(), Some(format!("sid-{mk}").as_str()), "{mk}: the marker's sid");
+            assert_eq!((r.kind.as_str(), r.harness.as_str()), (kind, if harness.is_empty() { kind } else { harness }), "{mk}");
+            assert_eq!(r.asleep.as_ref().map(|a| a.kind.as_str()), Some(mk));
+            assert!(!r.turn.open && !r.work.out && r.ask.is_none() && r.fg.is_none(), "{mk}");
+            assert_eq!(r.v.asleep.why, format!("asleep since 900: {mk} sid-{mk}"));
+        }
+        // Claude's killed process's file lingers (alive false): asleep.
+        if claude {
+            let r = derive_map(vec![kind_row(kind, harness, mk, "agent-ui", &[])], &[hrec("@1", "idle", 800_000, false)]).remove("@1").unwrap();
+            ck(&case("dead-file"), &r, &ASLEEP);
+        }
+        // LIVE (woken, marker not cleared yet): the marker is ignored, its
+        // own verdicts. Claude / abby: a live session file; the rest: the
+        // harness in the pane.
+        let hs = if claude { vec![hrec("@1", "busy", 990_000, true)] } else { Vec::new() };
+        let r = derive_map(vec![kind_row(kind, harness, mk, live, &[])], &hs).remove("@1").unwrap();
+        ck(&case("live"), &r, &[("show", "working"), ("working", "1"), ("safe_to_close", "0"), ("pausable", "1"), ("final_for_spawn", ""), ("asleep", "")]);
+        assert_eq!(r.agent_session_id.as_deref(), Some("old-sid"), "{mk}: awake, the window's own session id");
+        if !claude {
+            assert_eq!(r.fg.as_deref(), Some(live));
+        } else {
+            // Claude by its session file only: a foreground command alone
+            // (no live file) is no proof (a test viewer is a script).
+            let r = derive_map(vec![kind_row(kind, harness, mk, live, &[])], &[]).remove("@1").unwrap();
+            ck(&case("fg-no-file"), &r, &ASLEEP);
+        }
+        // A dashboard pane running something does not count.
+        let dash = [("panes", "D0%2:4002 A1%1:4001 "), ("pane_cmds", "%2=btop %1=agent-ui ")];
+        let r = derive_map(vec![kind_row(kind, harness, mk, "agent-ui", &dash)], &[]).remove("@1").unwrap();
+        ck(&case("dash"), &r, &ASLEEP);
+        // Only the AGENT's pane counts, never a split Mack opened beside it:
+        // vim (or a dev server) in a split, focused or not, leaves the tab
+        // asleep while the viewer runs in a pane.
+        for panes in ["A0%1:4001 p1%2:4002 ", "p0%1:4001 A1%2:4002 "] {
+            let split = [("panes", panes), ("pane_cmds", "%1=agent-ui %2=vim ")];
+            let r = derive_map(vec![kind_row(kind, harness, mk, "agent-ui", &split)], &[]).remove("@1").unwrap();
+            ck(&case(&format!("split-vim {panes}")), &r, &ASLEEP);
+        }
+        if !claude {
+            // Woken: the harness back in the agent's pane, a shell in a split.
+            let cmds = format!("%1={live} %2=zsh ");
+            let split = [("panes", "A0%1:4001 p1%2:4002 "), ("pane_cmds", cmds.as_str())];
+            let r = derive_map(vec![kind_row(kind, harness, mk, "", &split)], &[]).remove("@1").unwrap();
+            ck(&case("split-live"), &r, &[("asleep", ""), ("show", "working")]);
+        }
+    }
+    // Every option lost but the marker: the marker's kind (abby: claude
+    // with harness abby).
+    for (mk, kind, harness) in [("codex", "codex", "codex"), ("abby", "claude", "abby"), ("agy", "agy", "agy")] {
+        let r = d1(&[("@agent_asleep", &format!("900 {mk} s-{mk}")), ("panes", "A0%1:1 "), ("pane_cmds", "%1=agent-ui ")]);
+        ck(&format!("bare-{mk}"), &r, &ASLEEP);
+        assert_eq!((r.kind.as_str(), r.harness.as_str(), r.agent_session_id.as_deref()), (kind, harness, Some(&*format!("s-{mk}"))));
+    }
+    // Harness verdict rules that fire on "process gone" or stale marks
+    // never outrank it: a stale codex limit, a stale failed, a stale
+    // startup ask, a fresh child's "just started".
+    for extra in [
+        &[("@agent_limit", "2000 codex 500"), ("@agent_paused", "500")][..],
+        &[("@agent_state", "failed")][..],
+        &[("@agent_state", "needs-input"), ("@agent_detail_kind", "startup")][..],
+        &[("@agent_paused", "700")][..],
+    ] {
+        let r = derive_map(vec![kind_row("codex", "", "codex", "agent-ui", extra)], &[]).remove("@1").unwrap();
+        ck(&format!("codex-stale {extra:?}"), &r, &ASLEEP);
+    }
+}
+
+// --- Round 2: families with sleeping members. --------------------------
+
+#[test]
+fn pipeline_asleep_families() {
+    let p = |id: &str, pairs: &[(&str, &str)]| {
+        let mut all: Vec<(&str, &str)> = vec![("@agent_kind", "claude"), ("panes", "A0%9:1 ")];
+        all.extend_from_slice(pairs);
+        prow(id, &all)
+    };
+    let idle = [("@agent_state", "idle")];
+    let asleep_codex = |parent: &'static str| {
+        vec![("@agent_kind", "codex"), ("@agent_state", "running"), ("@agent_turn_start", "100"), ("@agent_asleep", "900 codex k-1"),
+            ("@agent_parent", parent), ("@agent_spawn_id", "s-1"), ("pane_cmds", "%9=agent-ui ")]
+    };
+    // A sleeping CHILD (a codex tab subagent whose stale turn says running):
+    // not busy, its spawn final (done); its parent's counts and family_busy
+    // leave it out, and its parent shows idle (no spinner).
+    let m = derive_map(vec![p("@1", &idle), p("@2", &asleep_codex("@1"))], &[]);
+    ck("kid-asleep", &m["@2"], &ASLEEP);
+    assert_eq!(m["@2"].family.parent.as_deref(), Some("@1"));
+    assert_eq!((m["@1"].kids.total, m["@1"].kids.running), (1, 0));
+    ck("parent-of-sleeper", &m["@1"], &[("show", "idle"), ("family_busy", "0"), ("working", "0"), ("asleep", "")]);
+    // A sleeping PARENT with a running child (a child woken by a message
+    // while its parent sleeps): family_busy stays truthful, and it makes
+    // the parent NOT safe to close (closing it would orphan a working
+    // child); it shows idle, not working: its own work.out stays false, no
+    // gear, no motion.
+    let kid_running = [("@agent_state", "running"), ("@agent_turn_start", "100"), ("@agent_parent", "@1")];
+    let parent_asleep = [("@agent_state", "idle"), ("@agent_asleep", "900 claude p-1")];
+    let m = derive_map(vec![p("@1", &parent_asleep), p("@2", &kid_running)], &[]);
+    let busy_family: Vec<(&str, &str)> = ASLEEP.iter().copied().filter(|(k, _)| *k != "safe_to_close").collect();
+    ck("sleeping-parent", &m["@1"], &busy_family);
+    ck("sleeping-parent-fb", &m["@1"], &[("family_busy", "1"), ("safe_to_close", "0")]);
+    assert!(m["@1"].v.safe_to_close.why.starts_with("asleep, but 1 subagent busy"), "{}", m["@1"].v.safe_to_close.why);
+    assert!(!m["@1"].work.out && !m["@1"].work.own && !m["@1"].v.motion);
+    assert_eq!((m["@1"].kids.total, m["@1"].kids.running), (1, 1));
+    ck("kid-of-sleeper", &m["@2"], &[("show", "working"), ("busy", "run")]);
+    // ...and its child is no orphan, even when the parent's @agent_state
+    // was lost: the marker keeps it a live parent.
+    let m = derive_map(vec![p("@1", &[("@agent_asleep", "900 claude p-1")]), p("@2", &kid_running)], &[]);
+    assert_eq!(m["@2"].family.parent.as_deref(), Some("@1"));
+    assert_eq!(m["@1"].family.children, vec!["@2".to_string()]);
+    // Parent and child both asleep: nothing busy anywhere.
+    let m = derive_map(vec![p("@1", &parent_asleep), p("@2", &asleep_codex("@1"))], &[]);
+    ck("both-asleep-parent", &m["@1"], &ASLEEP);
+    ck("both-asleep-parent-fb", &m["@1"], &[("family_busy", "0")]);
+    ck("both-asleep-kid", &m["@2"], &ASLEEP);
+    // A woken child (codex back in its pane, marker not cleared): busy again.
+    let mut woken = asleep_codex("@1");
+    woken.retain(|(k, _)| *k != "pane_cmds");
+    woken.push(("pane_cmds", "%9=node "));
+    let m = derive_map(vec![p("@1", &idle), p("@2", &woken)], &[]);
+    ck("kid-woken", &m["@2"], &[("busy", "run"), ("asleep", "")]);
+    ck("parent-of-woken", &m["@1"], &[("family_busy", "1")]);
 }
 
 #[test]
@@ -1778,7 +1981,7 @@ fn pipeline_asleep() {
         ("@agent_turn_start", "100"), ("@agent_asleep", "900 claude sid-1"), ("@agent_session_id", "sid-1")]);
     ck("p-asleep-ask", &r, &ASLEEP);
     assert!(r.ask.is_none() && !r.turn.open && !r.work.out && r.tracked);
-    assert_eq!(r.asleep, Some(Asleep { since: 900, sid: "sid-1".into() }));
+    assert_eq!(r.asleep, Some(Asleep { since: 900, kind: "claude".into(), sid: "sid-1".into() }));
     // Stale failed, and a stale workflow gear: idle, no gear.
     let r = d1(&[("@agent_kind", "claude"), ("@agent_state", "failed"), ("@agent_workflow", "wf"), ("@agent_asleep", "900 claude s")]);
     ck("p-asleep-failed", &r, &ASLEEP);

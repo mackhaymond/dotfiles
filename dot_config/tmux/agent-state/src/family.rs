@@ -37,8 +37,12 @@ pub fn raw_parent(row: &WindowRow) -> Option<&str> {
 /// is no space's home, and is visible (some session it is linked into is
 /// not hidden; a parked parent sits in stash, which is hidden). Not being
 /// the child and being in the snapshot are [`Graph::build`]'s checks.
+/// AGENT SLEEP: a sleeping parent (`@agent_asleep`) is live too, even if its
+/// `@agent_state` was lost: it is the same agent, its process paused, so
+/// its children are not orphans (their `@agent_parent` / `@agent_child`
+/// links stand through the sleep).
 pub fn live_parent(parent: &WindowRow) -> bool {
-    !parent.state.trim().is_empty() && !parent.home() && !parent.hidden()
+    (!parent.state.trim().is_empty() || parent.asleep().is_some()) && !parent.home() && !parent.hidden()
 }
 
 /// A link from `child` to `parent` stands (LIB's rule): the parent is live

@@ -120,8 +120,16 @@ pub struct Record {
     /// `@agent_seen_at` epoch.
     pub seen_at: Option<i64>,
     /// `@agent_asleep`: agent-sleep.sh ended this tab's agent process (the
-    /// pane shows the sleep viewer until it is woken); null when awake.
+    /// pane shows the sleep viewer until it is woken); null when unset. The
+    /// marker as written: whether it still holds (no live harness answers)
+    /// is `v.asleep` ([`crate::verdict::asleep_dormant`]).
     pub asleep: Option<Asleep>,
+    /// NOT in the JSON (`v.asleep.why` says it): for a marked window of a
+    /// kind with no session file (everything but claude/abby), the
+    /// foreground command of the agent's pane when it is neither a shell nor
+    /// the sleep viewer ([`WindowRow::foreign_fg`]): its harness is back, the marker
+    /// is a leftover. None otherwise.
+    pub fg: Option<String>,
     /// The [A1]..[A4] approximations that fired ([`A1`]..[`A4`]).
     pub approx: Vec<String>,
     /// Section 3.
@@ -146,6 +154,10 @@ pub struct Record {
 pub struct Asleep {
     /// When it was put to sleep (0 when the marker's epoch did not parse).
     pub since: i64,
+    /// The marker's kind (closed-tabs.sh's tool name: `claude`, `abby`,
+    /// `codex`, ...; "" when missing). The record's own `kind` / `harness`
+    /// stay the window options'.
+    pub kind: String,
     /// The session the wake resumes ("" when the marker had none).
     pub sid: String,
 }
@@ -405,7 +417,15 @@ fn ms(secs: i64) -> i64 {
 /// `H` is used only for `@agent_kind == claude` (section 2.2), so a non-claude
 /// `h` is ignored. `alive` is `H.alive` when H has a pid, else null (+A4).
 pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i64) -> Record {
-    let kind = row.kind.trim().to_string();
+    let marker = row.asleep();
+    // A sleeping tab whose every other option was lost keeps the marker's
+    // kind (abby is Claude Code: kind claude, harness abby); with
+    // `@agent_kind` set, kind and harness are the window options', as always.
+    let (kind, marker_harness) = match (row.kind.trim(), marker.as_ref().map(|m| m.kind.as_str())) {
+        ("", Some("abby")) => ("claude".to_string(), Some("abby")),
+        ("", Some(k)) => (k.to_string(), None),
+        (k, _) => (k.to_string(), None),
+    };
     let claude = kind == "claude";
     let h = h.filter(|_| claude);
     let tracked = row.has_record();
@@ -575,16 +595,28 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         .or_else(|| row.panes.iter().find(|p| !p.dash));
     let pane_id = pane.map(|p| p.id.clone());
     let alive = h.and_then(|h| h.pid.map(|_| h.alive));
-    let asleep = row.asleep().map(|(since, sid)| Asleep { since, sid });
+    let asleep = marker.map(|m| Asleep { since: m.since, kind: m.kind, sid: m.sid });
     if alive.is_none() && tracked {
         approx.push(A4.into());
     }
+    // AGENT SLEEP, "does a live harness answer for the window?" per kind:
+    // - claude (abby too: Claude Code, its session files under
+    //   ~/.claude-abby/sessions): H, the session file joined to the window,
+    //   its pid alive (`alive`). A sleeping Claude has none alive.
+    // - every other kind (codex, opencode, grok, copilot, agy) has no
+    //   session file here (`alive` is always null): a pane whose foreground
+    //   command is neither a shell nor the sleep viewer (`pane_cmds`,
+    //   [`WindowRow::foreign_fg`]). Asleep, the pane runs the viewer; woken,
+    //   the resume command runs the harness (as `node`, `codex`, ...).
+    // Only asked of a marked window.
+    // (Only the agent's pane: a split beside it never wakes the tab.)
+    let fg = if asleep.is_some() && !claude { row.foreign_fg(pane_id.as_deref(), crate::input::viewer_comms()) } else { None };
     // A SLEEPING tab (`verdict::asleep_dormant`: the marker set, no live
-    // harness process): its agent process is gone, so nothing of its old
-    // turn, ask or work can still be running, whatever the options left
-    // behind say. Its turn reads closed and idle, no ask, no work, so every
-    // reader of these fields sees the idle agent it was put to sleep as.
-    let dormant = asleep.is_some() && alive != Some(true);
+    // harness): its agent process is gone, so nothing of its old turn, ask
+    // or work can still be running, whatever the options left behind say.
+    // Its turn reads closed and idle, no ask, no work, so every reader of
+    // these fields sees the idle agent it was put to sleep as.
+    let dormant = asleep.is_some() && alive != Some(true) && fg.is_none();
     let (turn, ask, work, h_busy_fresh, settle) = if dormant {
         (Turn { open: false, state: TurnState::Idle, seen: false, ..turn }, None, Work::default(), false, Settle::None)
     } else {
@@ -611,11 +643,21 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         pane_pid: pane.and_then(|p| p.pid),
         pane_id,
         pid: h.and_then(|h| h.pid),
-        agent_session_id: Some(row.session_id.trim().to_string())
+        // Asleep, the marker's sid first: it is the session the wake
+        // resumes, for every kind (closed-tabs.sh tied it to the process
+        // before the kill); awake, a leftover marker's sid comes last.
+        agent_session_id: asleep
+            .as_ref()
+            .filter(|_| dormant)
+            .map(|a| a.sid.clone())
             .filter(|s| !s.is_empty())
+            .or_else(|| Some(row.session_id.trim().to_string()).filter(|s| !s.is_empty()))
             .or_else(|| h.map(|h| h.session_id.clone()).filter(|s| !s.is_empty()))
             .or_else(|| asleep.as_ref().map(|a| a.sid.clone()).filter(|s| !s.is_empty())),
-        harness: Some(row.harness.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| kind.clone()),
+        harness: Some(row.harness.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| marker_harness.map(str::to_string))
+            .unwrap_or_else(|| kind.clone()),
         kind,
         label: if set(&row.summary) { row.summary.clone() } else { row.window_name.clone() },
         alive,
@@ -645,6 +687,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         slot: row.slot.clone(),
         seen_at: row.seen_at_epoch(),
         asleep,
+        fg,
         approx,
         v: Verdicts::default(),
         tracked,
@@ -665,7 +708,21 @@ fn set(s: &str) -> bool {
 /// gear decides `own` without Claude's own status: either way (own via the
 /// gear alone, or busy kids taken to explain the gear) it is the
 /// approximation.
+///
+/// A SLEEPING record ([`crate::verdict::asleep_dormant`]) keeps `work.own`
+/// and `work.out` false whatever its kids do: `work.out` is what spins its
+/// row and lights its gear (agent-ui `in_flight`, `v.glyph`), and a sleeping
+/// agent has nothing out of its own. Its children's work stays truthful
+/// where it belongs: `kids.*` here and `v.family_busy` (agent-sleep.sh
+/// refuses to sleep a parent with a busy child; this is for one that is
+/// asleep anyway, a child spawned or woken under it later).
 pub fn apply_kids(rec: &mut Record, kids: Kids) {
+    if crate::verdict::asleep_dormant(rec) {
+        rec.work.own = false;
+        rec.work.out = false;
+        rec.kids = kids;
+        return;
+    }
     let claude_own = rec.kind == "claude" && !rec.turn.open && rec.h_busy_fresh;
     let gear_own = rec.work.gear && kids.running + kids.asking + kids.paused == 0;
     rec.work.own = claude_own || gear_own || rec.settle == Settle::Held;
@@ -784,7 +841,7 @@ impl Record {
             ("key", &self.key),
             ("slot", &self.slot),
             ("seen_at", self.seen_at),
-            ("asleep", self.asleep.as_ref().map(|a| crate::obj![("since", a.since), ("sid", &a.sid)])),
+            ("asleep", self.asleep.as_ref().map(|a| crate::obj![("since", a.since), ("kind", &a.kind), ("sid", &a.sid)])),
             ("approx", self.approx.clone()),
         ])
     }
@@ -1250,7 +1307,8 @@ mod tests {
         assert_eq!(r.field("asleep.sid"), Some(Value::Null), "known path under a null object");
         // A sleeping tab: {since, sid} from the marker.
         let s = b(&claude(&[("@agent_state", "idle"), ("@agent_asleep", "1700 claude abc-1")]), None);
-        assert_eq!(s.asleep, Some(Asleep { since: 1700, sid: "abc-1".into() }));
+        assert_eq!(s.asleep, Some(Asleep { since: 1700, kind: "claude".into(), sid: "abc-1".into() }));
+        assert_eq!(s.field("asleep.kind"), Some(Value::from("claude")));
         assert_eq!(s.field("asleep.sid"), Some(Value::from("abc-1")));
         assert_eq!(s.field("asleep.since"), Some(Value::Num(1700.0)));
         assert_eq!(j.get("turn").unwrap().get("state").unwrap().as_str(), Some("running"));

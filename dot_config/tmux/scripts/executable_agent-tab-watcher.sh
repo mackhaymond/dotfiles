@@ -1646,6 +1646,64 @@ BIRTH_GRACE=30
 # SessionStart unsets the marker. It is held like a fresh birth, for as long
 # as the marker is set: no GC streak, no @agent_* unset, no NOT STARTED check.
 # A stale marker (a wake that failed) is agent-sleep.sh sweep's to clear.
+#
+# THE WAKE, for every harness (asleep_woke). Not every woken harness fires a
+# SessionStart: agy's is documented for a NEW conversation only (its
+# `--conversation <id>` resume fires none), and a codex whose hooks were never
+# approved fires nothing at all. So the watcher also ends the sleep: an agent
+# process in a marked window that STARTED AFTER the marker's epoch is the
+# woken one (sleep sets the marker before its SIGTERM, so the process being
+# put to sleep always started before it, whatever its harness, and an agent
+# the watcher sees there during the kill is that one: left alone). Then, in
+# one conditional write, the marker goes and @agent_since is restamped
+# "<now> idle" (the state stayed idle through the sleep, so nothing else would
+# restamp it), the indicator's SessionStart rule. The restamp only while the
+# state still reads idle; a turn already under way keeps its own stamp. One
+# `ps -o etime=` per (window, pid) while a marker and an agent are both there
+# (the kill's few seconds, the wake's first tick), remembered in SL_LOOKED;
+# an answer ps cannot give is "can't tell": the marker stays (the engine's
+# sweep and `wake --wait` unset it when they see the agent).
+declare -A SL_LOOKED=()   # win -> "pid marker" already judged NOT the woken agent
+# asleep_woke WIN PID MARKER STATE
+asleep_woke() {
+    local w="$1" p="$2" mk="$3" st="$4" e et d=0 h=0 m=0 s=0 secs cond
+    [ "${SL_LOOKED[$w]:-}" != "$p $mk" ] || return 0
+    e="${mk%% *}"
+    [[ $e =~ ^[0-9]{1,12}$ ]] || { SL_LOOKED[$w]="$p $mk"; return 0; }
+    et=$(ps -o etime= -p "$p" 2>/dev/null) || et=""
+    et="${et//[[:space:]]/}"
+    # [[dd-]hh:]mm:ss
+    if [[ $et =~ ^(([0-9]+)-)?(([0-9]+):)?([0-9]+):([0-9]+)$ ]]; then
+        d="${BASH_REMATCH[2]:-0}" h="${BASH_REMATCH[4]:-0}" m="${BASH_REMATCH[5]}" s="${BASH_REMATCH[6]}"
+        secs=$(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+    else
+        SL_LOOKED[$w]="$p $mk"   # can't tell: never guessed
+        return 0
+    fi
+    if [ $((tick_now - secs)) -le $((10#$e)) ]; then
+        SL_LOOKED[$w]="$p $mk"   # started before the sleep: the agent being put to sleep
+        return 0
+    fi
+    unset 'SL_LOOKED[$w]'
+    # The marker as read, when it has the shape sleep writes (no format
+    # characters); else any marker.
+    if [[ $mk =~ ^[0-9]+\ [a-z]+\ [0-9A-Za-z_-]+$ ]]; then
+        cond="#{==:#{@agent_asleep},$mk}"
+    else
+        cond="#{!=:#{@agent_asleep},}"
+    fi
+    # Two guarded writes (cas_write cannot say whether its condition held):
+    # the restamp with the unset while the state reads idle, then the unset
+    # alone, a no-op once the first has run. cas_write re-reads the loop's
+    # state/pending/since after each.
+    if [ "$st" = idle ]; then
+        cas_write "$w" "#{&&:$cond,#{==:#{@agent_state},idle}}" \
+            "set-option -w -t $w @agent_since '$tick_now idle' ; set-option -uw -t $w @agent_asleep" || true
+    fi
+    cas_write "$w" "$cond" "set-option -uw -t $w @agent_asleep" || true
+    W_ASLEEP[$w]=""
+    return 0
+}
 # birth_fresh EPOCH: digits only, within BIRTH_GRACE of tick_now either way (a
 # mark from the future - a clock step - is not trusted beyond the grace).
 birth_fresh() {
@@ -2354,7 +2412,7 @@ EOF
         [ -z "$state$kpar$kchild$kkids$kask$kksince$ksub" ] \
             || kids_row "$win" "$khid" "$state" "$kpar" "$kchild" "$kkids" "$since" "$dtxt" "$kask" \
                         "$ktstart" "$pend" "$khome" "$kksince" "$kseen" "$ksub" "$kkey" "$kany" "$koat" "$kbusy" \
-                        "$kshow"
+                        "$kshow" "$asleep"
         if [ -z "${W_SEEN[$win]+x}" ]; then
             W_SEEN[$win]=1
             wins+=("$win")
@@ -2577,6 +2635,8 @@ EOF
         asleep_hold=0
         if [ "$has_agent" = 0 ] && [ -n "${W_ASLEEP[$win]:-}" ]; then
             birth_hold=1; asleep_hold=1
+        elif [ "$has_agent" = 1 ] && [ -n "${W_ASLEEP[$win]:-}" ] && [ -n "$pid" ]; then
+            asleep_woke "$win" "$pid" "${W_ASLEEP[$win]}" "$state"
         fi
         # NOT STARTED: a child that never began its turn 1 (startup_check).
         # Not a sleeping one: it started, and its viewer is no startup dialog.

@@ -652,6 +652,10 @@ codex_tied_sid() {
             return 0
         fi
     done
+    # CODEX_TIED_SOURCES=tracker: the tracker record only, the one source that
+    # follows /new and /resume (agent-refresh's sleep: the thread on screen,
+    # never the one it was launched on). Unset for every other caller.
+    [ "${CODEX_TIED_SOURCES:-}" = tracker ] && return 0
     local tags="$HOME/.codex/session-tags.jsonl"
     if [ -s "$tags" ]; then
         sid=$(grep -E "\"pid\": *${apid}[,}]" "$tags" 2>/dev/null | tail -n 1 | jq -r '.session // empty' 2>/dev/null)
@@ -1117,10 +1121,22 @@ do_close() {
             a_tool=$a_kind a_cmd="" a_cwd="" a_snapf=""
             a_why="it's asleep, but its sleep record${a_sid:+ ($a_sid)} is missing"
             if [ -n "$a_sid" ]; then
-                a_cmd=$(build_cmd "$a_tool" "$a_sid" "" "" '{}')
+                # Every harness kind (the marker's second word) through
+                # build_cmd's own resume form; abby has none there (its live
+                # tabs are `claude` with abby's config dir), so it gets the
+                # form build_cmd gives such a tab.
+                if [ "$a_tool" = abby ]; then
+                    a_cmd="command abby$(channels_q "") --resume '$a_sid'"   # sid: [0-9A-Za-z_-] (above)
+                else
+                    a_cmd=$(build_cmd "$a_tool" "$a_sid" "" "" '{}')
+                fi
                 [ -n "$a_cmd" ] || [ "$a_tool" != claude ] || a_cmd="command claude --resume '$a_sid'"
             fi
         fi
+        # abby is recorded as claude, its resume command naming abby (the
+        # history's rule for a live abby tab: the picker tells them apart by
+        # that command).
+        [ "$a_tool" = abby ] && a_tool=claude
         [ -n "$a_snapf" ] && [ -r "$a_snapf" ] || a_snapf="$a_dir/$a_sid.ansi"
         [ -n "$a_sid" ] && [ -r "$a_snapf" ] || a_snapf=""
     fi

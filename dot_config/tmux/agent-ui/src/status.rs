@@ -76,6 +76,7 @@ fn ui_index(field: &str) -> Option<usize> {
         "@agent_key" => "key",
         "@agent_slot" => "slot",
         "@agent_asleep" => "asleep",
+        "pane_cmds" => "pane_cmds",
         _ => return None,
     };
     crate::tmux::FIELDS.iter().position(|f| *f == name)

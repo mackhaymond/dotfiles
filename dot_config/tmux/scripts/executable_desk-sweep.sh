@@ -494,16 +494,19 @@ box_state() {
 # Sets J_DESK (0: not a desk tab after all: a child), J_CLOSE (1 = close),
 # J_WHY, J_IDLE (seconds, or empty), J_DUE (when to look again).
 judge() {
-    local deep="${1:-}" out rc show show_why safe safe_why fam dialog kids children parent sid
+    local deep="${1:-}" out rc show show_why safe safe_why fam dialog kids children parent sid asleep alive
     J_DESK=1 J_CLOSE=0 J_WHY="" J_IDLE="" J_DUE=$((NOW + RECHECK))
     out=$(with_timeout "$TMUX_TIMEOUT" "$AGENT_STATUS" get "$W_ID" --field show --field show.why --field safe_to_close \
         --field safe_to_close.why --field family_busy --field dialog --field kids.total \
-        --field family.children --field family.parent --field agent_session_id </dev/null 2>/dev/null)
+        --field family.children --field family.parent --field agent_session_id \
+        --field asleep --field alive </dev/null 2>/dev/null)
     rc=$?
     if [ "$rc" = 1 ]; then J_WHY="no record"; return; fi
     if [ "$rc" != 0 ]; then J_WHY="agent-status unavailable"; return; fi
+    # (sid: agent_session_id, which agent-status fills from the sleep marker
+    # for a sleeping tab, so the "not resumable" rule holds for one too.)
     { read -r show; read -r show_why; read -r safe; read -r safe_why; read -r fam; read -r dialog
-      read -r kids; read -r children; read -r parent; read -r sid; } <<<"$out"
+      read -r kids; read -r children; read -r parent; read -r sid; read -r asleep; read -r alive; } <<<"$out"
     case "$safe$fam$dialog" in [01][01][01]) ;; *) J_WHY="agent-status unavailable"; return ;; esac
     if [ -n "$parent" ]; then J_DESK=0; J_WHY="a subagent"; return; fi
     if [ "$FIRST_RUN" = 1 ]; then J_WHY="first sweep: recording only"; return; fi
@@ -563,6 +566,16 @@ judge() {
     if [ "$NOW" -lt "$due" ]; then
         J_DUE=$due
         J_WHY="idle $(dur "$J_IDLE") of $(dur "$LIMIT")"
+        return
+    fi
+    # AGENT SLEEP (agent-sleep.sh): a sleeping tab (agent-status `asleep` set,
+    # no live agent: `alive` not 1) shows the sleep viewer, which has no
+    # prompt box, and holds no draft by construction (sleep refuses a tab
+    # with one). Its box is not read: the usual rules above close it, and
+    # closed-tabs.sh takes its conversation from the sleep record. One whose
+    # agent is back (alive) gets the box check like any.
+    if [ -n "$asleep" ] && [ "$alive" != 1 ]; then
+        J_CLOSE=1 J_WHY="idle $(dur "$J_IDLE")"
         return
     fi
     case "$(box_state "$W_PANE")" in

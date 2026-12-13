@@ -30,7 +30,7 @@ const USAGE: &str = "usage: agent-status [-L NAME | -S PATH] [-v] COMMAND
   publish [-v]
   serve
 TARGET: @N, %N, SESSION:INDEX or . ($TMUX_PANE's window)
-VERDICT: working pausable stopped_for_pause safe_to_close family_busy busy returned final_for_spawn dialog
+VERDICT: working pausable stopped_for_pause safe_to_close family_busy busy returned final_for_spawn dialog asleep
 EXIT: 0 ok/true, 1 false/no record, 2 error (tmux unreachable, usage), 3 no such window";
 
 /// Exit code (and `batch` CODE) for a target that names no window (section 4).
@@ -239,7 +239,8 @@ fn columns(rec: &Record) -> Vec<(&'static str, String)> {
     LIST_COLS.into_iter().zip(vals).collect()
 }
 
-/// `get TARGET`: the list columns plus `tint glyph motion turn.state turn.open`.
+/// `get TARGET`: the list columns plus `tint glyph motion turn.state
+/// turn.open asleep` (`asleep`: `1` or empty, the verdict's text form).
 fn get_lines(rec: &Record) -> String {
     let mut cols = columns(rec);
     cols.extend([
@@ -248,6 +249,7 @@ fn get_lines(rec: &Record) -> String {
         ("motion", bit(rec.v.motion)),
         ("turn.state", rec.turn.state.as_str().to_string()),
         ("turn.open", bit(rec.turn.open)),
+        ("asleep", if rec.v.asleep.value { "1" } else { "" }.to_string()),
     ]);
     cols.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
@@ -529,8 +531,11 @@ mod tests {
         let g = get_lines(&r);
         assert!(g.starts_with("window_id=@4\npane_id=%9\n"));
         assert!(g.contains("\nshow=needs-you\n"));
-        assert!(g.ends_with("tint=\nglyph=\nmotion=0\nturn.state=idle\nturn.open=0\n"));
-        assert_eq!(g.lines().count(), 21);
+        assert!(g.ends_with("tint=\nglyph=\nmotion=0\nturn.state=idle\nturn.open=0\nasleep=\n"));
+        assert_eq!(g.lines().count(), 22);
+        r.v.asleep.value = true;
+        assert!(get_lines(&r).ends_with("\nasleep=1\n"));
+        assert_eq!(field_value(&r, "asleep").as_deref(), Some("1"));
         let shell = Record::default();
         assert!(get_lines(&shell).contains("\nshow=\n"));
     }

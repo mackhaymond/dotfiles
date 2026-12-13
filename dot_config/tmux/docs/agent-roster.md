@@ -2123,6 +2123,16 @@ tab bar. Closing it (⌘W, settle, park) writes the ⌘Z entry from its sleep
 record, so ⌘Z resumes that conversation. Mechanics: docs/agent-tab-indicator.md
 (`@agent_asleep`) and agent-sleep.sh.
 
+Every harness the roster knows except opencode can sleep (claude, abby,
+codex, grok, copilot, agy; opencode never, see agent-sleep.md; the marker's second word is its kind, and the row keeps
+its harness logo). In a family nothing changes shape: a sleeping child keeps
+its nested row under its parent (with the same `󰒲`), counts in the parent's
+kids chip and is never busy; a sleeping parent keeps its children (it is
+idle, not gone: no orphan mark), and its kids chip keeps counting them. A
+desk tab that is asleep is closed by desk-sweep's usual idle rules (its
+prompt-box check is skipped: the viewer has none, and a sleeping tab has no
+draft by construction).
+
 ### Dormant spaces (`layout.rs` "Dormant spaces", `sidebar/fold.rs`)
 
 State and recency fold the agents section, not only row pressure

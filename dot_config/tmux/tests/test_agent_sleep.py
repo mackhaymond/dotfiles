@@ -14,10 +14,14 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import unittest
+import uuid
 
 import test_agent_refresh as tar
 from test_agent_refresh import Base, HOUR, NEW, OLD, SCRIPTS
@@ -61,12 +65,154 @@ while True:
 """
 
 
+# The other harnesses: ONE C program, its kind by the name it runs under
+# (home/bin/codex, home/bin/grok: closed-tabs.sh and the resurrect plugin know
+# a harness by its argv0). It plays its hooks' part on the window's options
+# (fake2.py: @agent_kind, an idle state; all cleared on exit, as a pre-sleep
+# SessionEnd would), logs its argv to home/argv2.log, draws its TUI's empty
+# composer as tmux-mcp's readers know it (codex: a bold `›` and the dim
+# placeholder; grok: the rounded `❯` box, the cursor in it), or FAKE_DRAFT in
+# it; FAKE_NOBOX (codex: no `›` line) and FAKE_NOCURSOR (grok: the cursor
+# hidden) make it unreadable. Its session is tied by argv, as closed-tabs.sh
+# ties a `codex resume <uuid>` / `grok -r <uuid>`. Exits on SIGTERM;
+# home/broken2 makes the next start fail.
+FAKE2_C = r"""
+#include <libgen.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t stop_now = 0;
+static void on_term(int s) { (void)s; stop_now = 1; }
+static char kind[64];
+static void hook(const char *what, int argc, char **argv) {
+    char cmd[8192]; int i; size_t n;
+    snprintf(cmd, sizeof cmd, "/usr/bin/env python3 -I \"$HOME/fake2.py\" %s %s %d", what, kind, (int)getpid());
+    for (i = 1; i < argc; i++) { n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " '%s'", argv[i]); }
+    system(cmd);
+}
+static void draw(void) {
+    const char *d = getenv("FAKE_DRAFT");
+    int i, n, w = 40;
+    if (!d) d = "";
+    printf("\033[H\033[2J");
+    if (!strcmp(kind, "codex")) {
+        printf("hello codex\n\n");
+        if (!getenv("FAKE_NOBOX")) {
+            if (*d) printf("\033[1m\xe2\x80\xba\033[0m %s\n", d);
+            else printf("\033[1m\xe2\x80\xba\033[0m \033[2mAsk Codex to do anything\033[0m\n");
+        }
+        printf("\n  status\n");
+    } else {
+        printf("hello grok\n");
+        printf("\xe2\x95\xad"); for (i = 0; i < w - 2; i++) printf("\xe2\x94\x80"); printf("\xe2\x95\xae\n");
+        printf("\xe2\x94\x82 \xe2\x9d\xaf %s", d); n = 4 + (int)strlen(d); for (i = n; i < w - 1; i++) putchar(' '); printf("\xe2\x94\x82\n");
+        printf("\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 Grok 4 "); for (i = 12; i < w - 1; i++) printf("\xe2\x94\x80"); printf("\xe2\x95\xaf\n");
+        printf("  status\n");
+        if (getenv("FAKE_NOCURSOR")) printf("\033[?25l");
+        printf("\033[3;%dH", 5 + (int)strlen(d));
+    }
+    fflush(stdout);
+}
+int main(int argc, char **argv) {
+    char p[2048];
+    struct sigaction sa;
+    snprintf(kind, sizeof kind, "%s", basename(argv[0]));
+    /* The resurrect plugin reads `<tool> --help` for its session flags. */
+    if (argc > 1 && !strcmp(argv[1], "--help")) {
+        printf("Usage: %s [OPTIONS] [PROMPT]\n       %s resume [SESSION_ID]\n  -m, --model <MODEL>\n", kind, kind);
+        return 0;
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
+    snprintf(p, sizeof p, "%s/broken2", getenv("HOME"));
+    if (access(p, F_OK) == 0) { puts("broken"); return 1; }
+    hook("start", argc, argv);
+    draw();
+    /* FAKE_IGNORE_TERM: deaf to SIGTERM. FAKE_CHILD: a child (deaf to it)
+       left on the terminal once this one exits, as a supervisor's CLI. */
+    if (getenv("FAKE_IGNORE_TERM")) { sa.sa_handler = SIG_IGN; sigaction(SIGTERM, &sa, NULL); }
+    if (getenv("FAKE_CHILD") && fork() == 0) {
+        signal(SIGTERM, SIG_IGN);
+        for (;;) pause();
+    }
+    for (;;) { pause(); if (stop_now) break; }
+    hook("stop", argc, argv);
+    return 0;
+}
+"""
+
+FAKE2_PY = r"""
+import json, os, subprocess, sys, time
+what, kind, pid, args = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+H = os.environ["HOME"]
+def t(*a):
+    return subprocess.run(["tmux", *a], capture_output=True, text=True).stdout.strip()
+win = t("display-message", "-p", "-t", os.environ["TMUX_PANE"], "#{window_id}")
+# The session it has open, where each harness keeps it (closed-tabs.sh, and
+# agent-refresh's live_sid): codex-session-track's record (FAKE_TRACK_SID: a
+# /new or /resume since launch), grok's active_sessions.json. FAKE_NOTRACK:
+# neither (only argv names it).
+sid = os.environ.get("FAKE_TRACK_SID") or (args[-1] if args else "")
+ard = os.environ.get("TMUX_ASSISTANT_RESURRECT_DIR", H + "/ard")
+act = H + "/.grok/active_sessions.json"
+if what == "start" and sid and not os.environ.get("FAKE_NOTRACK"):
+    if kind == "codex":
+        start = " ".join(subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True).stdout.split())
+        os.makedirs(ard, exist_ok=True)
+        with open("%s/codex-%d.json" % (ard, pid), "w") as f:
+            json.dump({"ppid": pid, "frontend_start": start, "session_id": sid,
+                       "env": {"tmux_pane": os.environ["TMUX_PANE"], "tmux_socket": t("display-message", "-p", "#{socket_path}")}}, f)
+    elif kind == "grok":
+        os.makedirs(H + "/.grok", exist_ok=True)
+        with open(act, "w") as f:
+            json.dump([{"pid": pid, "session_id": sid, "cwd": os.getcwd()}], f)
+if what == "stop":
+    for f in ("%s/codex-%d.json" % (ard, pid),):
+        if os.path.exists(f):
+            os.remove(f)
+    if kind == "grok" and os.path.exists(act):
+        os.remove(act)
+if what == "start":
+    with open(H + "/argv2.log", "a") as f:
+        f.write(json.dumps([kind, pid] + args) + "\n")
+    if not t("show-options", "-wqv", "-t", win, "@agent_state"):
+        t("set-option", "-w", "-t", win, "@agent_kind", kind, ";", "set-option", "-w", "-t", win, "@agent_state", "idle", ";",
+          "set-option", "-w", "-t", win, "@agent_since", "%d idle" % time.time(), ";",
+          "set-option", "-w", "-t", win, "@agent_summary", "from the hook")
+else:
+    for o in "state summary since kind".split():
+        t("set-option", "-uw", "-t", win, "@agent_" + o)
+"""
+
+# agent-spawn, for a subagent's exit tail: logs its argv to home/spawn.log;
+# `_tail ID` answers only with home/tail-verb (else it is an agent-spawn from
+# before the verb: exit 2, and the engine builds the tail itself).
+FAKE_SPAWN = """#!/bin/sh
+echo "$*" >> "$HOME/spawn.log"
+if [ "$1" = _tail ]; then
+    [ -e "$HOME/tail-verb" ] || exit 2
+    printf '; %s _exited %s $?\\n' "$0" "$2"
+fi
+exit 0
+"""
+
+
 def setUpModule():
+    global BUILD2
     tar.setUpModule()
+    BUILD2 = None
+    if tar.CC:
+        BUILD2 = tempfile.mkdtemp(prefix="agent-sleep-cc-")
+        Path(BUILD2, "fake2.c").write_text(FAKE2_C)
+        subprocess.run([tar.CC, "-w", "-o", f"{BUILD2}/fake2", f"{BUILD2}/fake2.c"], check=True, capture_output=True)
 
 
 def tearDownModule():
     tar.tearDownModule()
+    if BUILD2:
+        shutil.rmtree(BUILD2, ignore_errors=True)
 
 
 def alive(pid):
@@ -84,7 +230,20 @@ class SleepBase(Base):
         self.viewer = h / "viewer"
         self.exe(self.viewer, VIEWER)
         self.exe(h / "sysctl", '#!/bin/sh\ncat "$HOME/pressure" 2>/dev/null || echo 1\n')
-        self.env.update({"AGENT_SLEEP_VIEWER": str(self.viewer), "AGENT_SLEEP_SYSCTL": str(h / "sysctl")})
+        self.exe(h / "agent-spawn", FAKE_SPAWN)
+        # The other harnesses (FAKE2_C), and the fake claude registering under
+        # its CLAUDE_CONFIG_DIR (abby's ~/.claude-abby) as Claude Code does.
+        (h / "fake2.py").write_text(FAKE2_PY)
+        for k in ("codex", "grok"):
+            shutil.copy(f"{BUILD2}/fake2", h / "bin" / k)
+        (h / ".claude-abby/sessions").mkdir(parents=True)
+        fake = tar.FAKE_PY.replace('sess = "%s/.claude/sessions/%d.json" % (H, pid)',
+                                   'sess = "%s/sessions/%d.json" % (os.environ.get("CLAUDE_CONFIG_DIR") or H + "/.claude", pid)')
+        self.assertNotEqual(fake, tar.FAKE_PY)
+        (h / "fake.py").write_text(fake)
+        self.env.pop("GROK_HOME", None)
+        self.env.update({"AGENT_SLEEP_VIEWER": str(self.viewer), "AGENT_SLEEP_SYSCTL": str(h / "sysctl"),
+                         "AGENT_SPAWN_BIN": str(h / "agent-spawn")})
 
     @property
     def sdir(self):
@@ -140,6 +299,34 @@ class SleepBase(Base):
 
     def toasts(self):
         return super().toasts()
+
+    def harness(self, kind, sid=None, idle=3 * HOUR, env=""):
+        """An idle codex or grok (FAKE2_C) in a window of its own, tied to its
+        session by argv → (window id, session id)."""
+        sid = sid or str(uuid.uuid4())
+        win = self.t("new-window", "-d", "-t", "main:", "-c", str(self.home / "work"), "-P", "-F", "#{window_id}")
+        flag = {"codex": "resume", "grok": "-r"}[kind]
+        self.t("send-keys", "-t", win, "-l", f" {env} {kind} {flag} {sid}")
+        self.t("send-keys", "-t", win, "Enter")
+        self.until("its hooks", lambda: self.opt(win, "@agent_kind") == kind)
+        self.until("its composer", lambda: "status" in self.t("capture-pane", "-p", "-t", win))
+        self.opt(win, "@agent_since", f"{int(time.time()) - idle} idle")
+        self.opt(win, "@agent_summary", f"proj/My {kind}")
+        return win, sid
+
+    def fg(self, win):
+        """The pid of the pane shell's foreground job (its agent), or None."""
+        ppid = self.t("display", "-p", "-t", win, "#{pane_pid}")
+        fg = subprocess.run(["ps", "-o", "tpgid=", "-p", ppid], capture_output=True, text=True).stdout.strip()
+        return int(fg) if fg and fg != ppid else None
+
+    def argv2(self):
+        f = self.home / "argv2.log"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def spawn_log(self):
+        f = self.home / "spawn.log"
+        return f.read_text().splitlines() if f.exists() else []
 
 
 class Sleep(SleepBase):
@@ -201,7 +388,6 @@ class Sleep(SleepBase):
         self.assertEqual(self.verdict(win), "TAKEN")
         now = int(time.time())
         for o, v, why in (("@agent_state", "running", "state working"), ("@agent_state", "done", "state done"),
-                          ("@agent_child", "@9", "delegated-child"), ("@agent_kids", "1 0", "delegating"),
                           ("@space_home", "1", "a home tab"),
                           ("@agent_since", f"{now - 1800} idle", "idle under 2h"),
                           ("@agent_since", "junk", "idle since when is unknown")):
@@ -212,6 +398,17 @@ class Sleep(SleepBase):
                 if o != "@agent_since":     # --force-idle lifts the idle rule only
                     self.assertIn(why, self.verdict(win, "--force-idle"))
                 self.opt(win, o, was)
+        # A family member by its own rules (class Families): a parent with no
+        # busy child sleeps; a child needs its agent-spawn id for its tail.
+        self.opt(win, "@agent_kids", "1 0")
+        self.assertEqual(self.verdict(win), "TAKEN")
+        self.opt(win, "@agent_kids", "")
+        self.opt(win, "@agent_child", "@9")
+        self.assertIn("no agent-spawn id", self.verdict(win))
+        self.opt(win, "@agent_child", "")
+        self.opt(win, "@agent_kind", "emacs")
+        self.assertIn("not an agent sleep knows (emacs)", self.verdict(win))
+        self.opt(win, "@agent_kind", "claude")
         # Any stamp's epoch dates it (not only `idle`), while it shows idle.
         self.opt(win, "@agent_since", f"{now - 3 * HOUR} done")
         self.assertEqual(self.verdict(win), "TAKEN")
@@ -282,7 +479,13 @@ class Sleep(SleepBase):
         self.assertNotEqual(rec["pid"], pid)
         self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
         self.assertIn("not asleep", self.sl("wake", win, rc=3))
-        self.sl("wake", "@999", rc=3)
+        # 3 is only ever "not asleep": no such window, or no server, is 1.
+        self.assertIn("no window @999", self.sl("wake", "@999", rc=1))
+        self.assertIn("no such window", self.sl("sleep", "@999", rc=1))
+        empty = Path(tempfile.mkdtemp(prefix="agsl-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, empty, True)
+        for verb in (("wake", win), ("sleep", win)):
+            self.assertIn("no tmux server", self.sl(*verb, rc=1, env={"TMUX_TMPDIR": str(empty)}))
 
     def test_a_failed_wake_is_told_and_the_marker_cleared(self):
         win, sid, pid = self.asleep()
@@ -419,6 +622,331 @@ class Sleep(SleepBase):
         log = (self.sdir / "log").read_text()
         self.assertLess(log.index(f"sleeping {a}"), log.index(f"sleeping {b}"))
         self.assertIn("sweep: 2 asleep", log)
+
+
+class Harnesses(SleepBase):
+    """The other harnesses: tied by closed-tabs.sh's lookup, their composer
+    read from the screen (tmux-mcp's readers), back by that lookup again."""
+
+    def test_codex_sleeps_and_wakes(self):
+        win, sid = self.harness("codex")
+        pid = self.fg(win)
+        self.assertEqual(self.verdict(win), "TAKEN")
+        out = self.sl("sleep", win)
+        self.assertIn(f"asleep: {win}", out)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertFalse(alive(pid))
+        self.assertRegex(self.opt(win, "@agent_asleep"), rf"^\d+ codex {sid}$")
+        r = self.rec(sid)
+        cwd = str(self.home / "work")
+        self.assertEqual((r["kind"], r["cmd"], r["cwd"], r["tail"]), ("codex", f"command codex resume '{sid}'", cwd, ""))
+        self.assertTrue(r["line"].endswith(f" && clear && cd '{cwd}' && command codex resume '{sid}'"), r["line"])
+        # Still the same idle codex to everything else (its exit cleared them).
+        self.assertEqual((self.opt(win, "@agent_state"), self.opt(win, "@agent_kind"), self.opt(win, "@agent_summary")),
+                         ("idle", "codex", "proj/My codex"))
+        self.assertEqual(self.verdict(win), "asleep")
+        out = self.sl("wake", win, "--wait")
+        self.assertIn(f"{win} is awake", out)
+        self.assertEqual(self.argv2()[-1][0::2], ["codex", "resume"])
+        self.assertEqual(self.argv2()[-1][3], sid)
+        self.assertNotEqual(self.fg(win), pid)
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
+
+    def test_codex_composer(self):
+        """A draft refuses; a composer that cannot be read refuses too."""
+        win, _ = self.harness("codex", env="FAKE_DRAFT=half-a-thought")
+        self.assertIn("unsent text in the agent's composer", self.verdict(win))
+        win, _ = self.harness("codex", env="FAKE_NOBOX=1")
+        self.assertIn("can't read codex's composer: no prompt box on screen", self.verdict(win))
+        pid = self.fg(win)
+        self.sl("sleep", win, rc=3)
+        self.assertTrue(alive(pid))
+        self.assertEqual(self.opt(win, "@agent_asleep"), "")
+
+    def test_grok_sleeps_and_wakes_with_space_space_then_the_sweep_tidies(self):
+        win, sid = self.harness("grok")
+        pid = self.fg(win)
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertRegex(self.opt(win, "@agent_asleep"), rf"^\d+ grok {sid}$")
+        self.assertEqual((self.rec(sid)["kind"], self.rec(sid)["cmd"]), ("grok", f"command grok -r '{sid}'"))
+        self.t("send-keys", "-t", win, "Space", "Space")
+        self.until("back", lambda: len(self.argv2()) == 2 and self.fg(win) not in (None, pid))
+        self.assertEqual(self.argv2()[-1][2:], ["-r", sid])
+        self.sl("sweep")
+        self.assertFalse(self.rec_path(sid).exists(), (self.sdir / "log").read_text())
+        self.assertEqual(self.opt(win, "@agent_asleep"), "")
+        self.assertIn("is awake", (self.sdir / "log").read_text())
+        self.assertIn("idle under 2h", self.verdict(win))   # @agent_woke dates it
+
+    def test_grok_composer(self):
+        win, _ = self.harness("grok", env="FAKE_DRAFT=half")
+        self.assertIn("unsent text in the agent's composer", self.verdict(win))
+        win, _ = self.harness("grok", env="FAKE_NOCURSOR=1")
+        self.assertIn("can't read grok's composer: the prompt box does not have the cursor", self.verdict(win))
+
+    def test_the_session_on_screen(self):
+        """A session named only by argv (what it was launched on) is no proof
+        of what is open after a /new or /resume: refused. The tracker's, which
+        follows them, is the one resumed."""
+        win, sid = self.harness("codex", env="FAKE_NOTRACK=1")
+        self.assertIn("can't tie its codex session to what is on screen", self.verdict(win))
+        pid = self.fg(win)
+        self.sl("sleep", win, rc=3)
+        self.assertTrue(alive(pid))
+        self.assertFalse(self.rec_path(sid).exists())
+        win, _ = self.harness("grok", env="FAKE_NOTRACK=1")
+        self.assertIn("can't tie its grok session to what is on screen", self.verdict(win))
+        now = str(uuid.uuid4())
+        win, sid = self.harness("codex", env=f"FAKE_TRACK_SID={now}")
+        r = subprocess.run(["/bin/bash", str(SLEEP), "sleep", win, "--dry-run"], env=self.env,
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(f"command codex resume '{now}'", r.stdout)
+        self.assertNotIn(sid, r.stdout)
+
+    def test_a_kill_that_does_not_end_it(self):
+        """Deaf to SIGTERM: undone in place (never -9, never typed, no toast).
+        Its CLI's child left on the terminal: given up, nothing typed."""
+        win, sid = self.harness("codex", env="FAKE_IGNORE_TERM=1")
+        pid = self.fg(win)
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        out = self.sl("sleep", win, rc=1, env={"AGENT_REFRESH_EXIT_TICKS": "8"})
+        self.assertIn("did not exit on SIGTERM", out)
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists(), self.viewers(), self.toasts()),
+                         ("", False, [], []))
+        self.assertEqual((self.opt(win, "@agent_state"), self.opt(win, "@agent_kind")), ("idle", "codex"))
+        win, sid = self.harness("codex", env="FAKE_CHILD=1")
+        tty = self.t("display", "-p", "-t", win, "#{pane_tty}")
+        shell = self.t("display", "-p", "-t", win, "#{pane_pid}")
+
+        def reap():   # (the child the test left: SIGKILL is the test's own)
+            ps = subprocess.run(["ps", "-t", tty[5:], "-o", "pid="], capture_output=True, text=True).stdout.split()
+            for p in ps:
+                if p != shell:
+                    try:
+                        os.kill(int(p), signal.SIGKILL)
+                    except OSError:
+                        pass
+        self.addCleanup(reap)
+        out = self.sl("sleep", win, rc=1, env={"AGENT_REFRESH_EXIT_TICKS": "8"})
+        self.assertIn("processes still on its terminal", out)
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.viewers()), ("", []))
+        self.assertTrue(self.rec(sid)["failed"])                 # kept, for its command
+        [toast] = self.toasts()
+        self.assertIn(f"command codex resume '{sid}'", toast[9])
+
+    def test_another_process_on_its_terminal(self):
+        win, sid = self.harness("codex", env="sleep 300 & ")
+        self.assertIn("other processes on its terminal", self.sl("sleep", win, rc=3))
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
+
+    def test_a_codex_started_by_hand_is_not_the_wake(self):
+        """A fresh codex in a tab whose sleep line ended: not its resume (its
+        session unknown yet), so the record and its command stay."""
+        win, sid = self.harness("codex")
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        self.t("send-keys", "-t", win, "-l", " FAKE_NOTRACK=1 codex")
+        self.t("send-keys", "-t", win, "Enter")
+        self.until("the new codex", lambda: len(self.argv2()) == 2)
+        self.sl("sweep")
+        self.assertTrue(self.rec_path(sid).exists(), (self.sdir / "log").read_text())
+        self.assertIn("another agent session is in its tab", self.rec(sid)["failed"])
+
+    def test_a_failed_codex_wake_is_told(self):
+        win, sid = self.harness("codex")
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        (self.home / "broken2").touch()
+        self.sl("wake", win, "--wait", rc=1)
+        self.edit_rec(sid, woke_seen=int(time.time()) - 120)
+        self.sl("sweep")
+        [toast] = self.toasts()
+        self.assertEqual(toast[7], "Agent wake failed")
+        self.assertIn(f"command codex resume '{sid}'", toast[9])
+        self.assertEqual(self.opt(win, "@agent_asleep"), "")
+
+
+class Abby(SleepBase):
+    def abby(self, mark=True):
+        sid = str(uuid.uuid4())
+        d = self.home / ".claude-abby"
+        self.t("set", "-g", "@assistant-resurrect-capture-env", "CLAUDE_CONFIG_DIR")
+        self.transcript(sid, root=".claude-abby")
+        self.exe(self.home / "bin/abby",
+                 f'#!/bin/sh\nexport CLAUDE_CONFIG_DIR="{d}" FAKE_ENV=\'{{"CLAUDE_CONFIG_DIR":"{d}"}}\'\nexec claude "$@"\n')
+        win, _ = self.agent(sid=sid, version=NEW, transcript=False,
+                            env=f"CLAUDE_CONFIG_DIR={d} FAKE_ENV='{{\"CLAUDE_CONFIG_DIR\":\"{d}\"}}'")
+        if mark:
+            self.opt(win, "@agent_harness", "abby")
+        return win, sid
+
+    def setUp(self):
+        super().setUp()
+        h = self.home
+        self.env["AGENT_STATUS_CLAUDE_SESSIONS"] = f"{h}/.claude/sessions:{h}/.claude-abby/sessions"
+        (h / ".claude-abby/.claude.json").write_text('{"resumeReturnDismissed": true}')
+
+    def sessions(self):
+        return {d["sessionId"]: d for d in (json.loads(f.read_text())
+                for f in (self.home / ".claude-abby/sessions").glob("*.json"))}
+
+    def records(self):   # (start() waits on it: both config dirs)
+        return dict(super().records(), **self.sessions())
+
+    def test_abby_sleeps_and_wakes_through_abby(self):
+        win, sid = self.abby()
+        pid = self.sessions()[sid]["pid"]
+        self.assertEqual(self.verdict(win), "TAKEN")
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertFalse(alive(pid))
+        self.assertRegex(self.opt(win, "@agent_asleep"), rf"^\d+ abby {sid}$")
+        r = self.rec(sid)
+        self.assertEqual((r["kind"], r["cmd"]), ("abby", f"command abby --resume '{sid}'"))
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait"))
+        self.assertNotEqual(self.sessions()[sid]["pid"], pid)
+        self.assertEqual(self.opt(win, "@agent_asleep"), "")
+
+    def test_abby_rules(self):
+        # Its own config dir's settings: a resume that would stop at a dialog.
+        win, sid = self.abby()
+        (self.home / ".claude-abby/.claude.json").write_text("{}")
+        self.assertIn("resumeReturnDismissed", self.verdict(win))
+        (self.home / ".claude-abby/.claude.json").write_text('{"resumeReturnDismissed": true}')
+        # Its transcript's armed work, as Claude Code's.
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 60))
+        self.transcript(sid, root=".claude-abby", records=tar.tool("CronCreate", {}, {"id": "ab12cd34"}, stamp))
+        self.assertIn("cron", self.verdict(win))
+        # An abby tab not marked as one: the resume is no claude's.
+        win2, _ = self.abby(mark=False)
+        self.assertIn("no registered Claude Code process", self.verdict(win2))
+
+
+class Families(SleepBase):
+    """A subagent sleeps once its job is over, with agent-spawn's exit tail
+    after its resume; a parent once no child of its family is busy."""
+
+    def family(self):
+        p, ps = self.agent(version=NEW)
+        c, cs = self.agent(version=NEW)
+        self.opt(p, "@agent_kids", "1 0")
+        for o, v in (("@agent_child", p), ("@agent_parent", p), ("@agent_spawn_id", "s-abc123")):
+            self.opt(c, o, v)
+        return p, ps, c, cs
+
+    def test_child_sleeps_when_final_with_the_exit_tail(self):
+        p, _, c, cs = self.family()
+        self.opt(c, "@agent_state", "running")
+        self.assertRegex(self.verdict(c, "--force-idle"), "state working|job is not over")
+        self.opt(c, "@agent_state", "idle")
+        self.assertEqual(self.verdict(c), "TAKEN")
+        cpid = self.records()[cs]["pid"]
+        self.sl("sleep", c)
+        self.until("the viewer", lambda: self.viewer_pid(c))
+        spawn = self.home / "agent-spawn"
+        tail = f"command '{spawn}' _exited 's-abc123' $?"     # agent-spawn without _tail: built here
+        r = self.rec(cs)
+        self.assertEqual((r["tail"], r["spawn"]), (tail, "s-abc123"))
+        self.assertTrue(r["line"].endswith(f" && {{ {r['cmd']}; {tail}; }}"), r["line"])
+        self.assertIn("_tail s-abc123", self.spawn_log())
+        # Its links stay as they were.
+        self.assertEqual((self.opt(c, "@agent_child"), self.opt(c, "@agent_spawn_id"), self.opt(p, "@agent_kids")),
+                         (p, "s-abc123", "1 0"))
+        # The viewer ended any other way (exit 1): neither resume nor tail.
+        os.kill(self.viewer_pid(c), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(c))
+        time.sleep(0.5)
+        self.assertEqual([x for x in self.spawn_log() if "_exited" in x], [])
+        # A wake with no viewer types the resume with its tail; a real exit of
+        # the woken child later is recorded with the resume's own status.
+        self.assertIn(f"{c} is awake", self.sl("wake", c, "--wait"))
+        new = self.records()[cs]["pid"]
+        self.assertNotEqual(new, cpid)
+        os.kill(new, signal.SIGTERM)
+        self.until("the exit recorded", lambda: [x for x in self.spawn_log() if "_exited" in x])
+        self.assertEqual([x for x in self.spawn_log() if "_exited" in x], ["_exited s-abc123 0"])
+
+    def test_the_tail_from_agent_spawn_itself(self):
+        _, _, c, cs = self.family()
+        (self.home / "tail-verb").touch()
+        r = subprocess.run(["/bin/bash", str(SLEEP), "sleep", c, "--dry-run"], env=self.env,
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(f"--resume '{cs}'; {self.home}/agent-spawn _exited s-abc123 $?; }}", r.stdout)
+        # Not executable: no tail can be recorded, so no sleep.
+        (self.home / "agent-spawn").chmod(0o644)
+        self.assertIn("no agent-spawn", self.verdict(c))
+
+    def test_a_parent_waits_for_its_busy_child(self):
+        p, ps, c, _ = self.family()
+        # (agent-status shows a parent its busy family's state, so either rule
+        # may be the one that says so; --force-idle lifts neither.)
+        self.opt(c, "@agent_state", "running")
+        self.assertRegex(self.verdict(p), "a parent with a busy subagent|state working")
+        self.assertRegex(self.verdict(p, "--force-idle"), "a parent with a busy subagent|state working")
+        self.opt(c, "@agent_state", "idle")
+        self.assertEqual(self.verdict(p), "TAKEN")
+        self.sl("sleep", p)
+        self.until("the viewer", lambda: self.viewer_pid(p))
+        self.assertRegex(self.opt(p, "@agent_asleep"), rf"^\d+ claude {ps}$")
+        self.assertEqual((self.rec(ps)["tail"], self.opt(p, "@agent_kids"), self.opt(c, "@agent_child")), ("", "1 0", p))
+
+
+class LooseEnds(SleepBase):
+    def test_put_opts_never_writes_over_a_woken_tab(self):
+        """The marker gone between a look and the writes (a woken agent's start
+        unset it and restamped its clock): nothing is written. The race is
+        played by the tmux on PATH, right before the guarded command runs."""
+        win, sid, _ = self.asleep()
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        for o in ("@agent_state", "@agent_since", "@agent_summary"):
+            self.opt(win, o, "")
+        real = shutil.which("tmux", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        self.exe(self.home / "bin/tmux", f"""#!/bin/sh
+if [ "$1" = if-shell ] && [ -e "$HOME/race" ]; then
+    rm -f "$HOME/race"
+    {real} -f /dev/null set-option -uw -t "$4" @agent_asleep
+    {real} -f /dev/null set-option -w -t "$4" @agent_since "fresh idle"
+fi
+exec {real} -f /dev/null "$@"
+""")
+        (self.home / "race").touch()
+        self.sl("restore")
+        self.assertFalse((self.home / "race").exists())        # the guarded command ran
+        self.assertEqual((self.opt(win, "@agent_since"), self.opt(win, "@agent_state"), self.opt(win, "@agent_summary")),
+                         ("fresh idle", "", ""))
+
+    def test_wake_says_it_is_under_way_before_the_lock(self):
+        win, sid, _ = self.asleep()
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        holder = subprocess.Popen(["/bin/bash", "-c", "exec -a agent-refresh.sh sleep 60"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        time.sleep(0.2)
+        start = " ".join(subprocess.run(["ps", "-o", "lstart=", "-p", str(holder.pid)], capture_output=True, text=True,
+                                        env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.split())
+        lock = self.home / "state/agent-refresh/lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text(f"{holder.pid}\n{start}\n")
+        w = subprocess.Popen(["/bin/bash", str(SLEEP), "wake", win, "--wait"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(w.kill)
+        ready, _, _ = select.select([w.stdout], [], [], 10)
+        self.assertTrue(ready, "no first line while the lock is held")
+        self.assertTrue(w.stdout.readline().startswith(f"waking {win} "))
+        self.assertIsNone(w.poll())                              # still waiting for the lock
+        holder.kill()
+        holder.wait()
+        rest, err = w.communicate(timeout=90)
+        self.assertEqual((w.returncode, err), (0, ""), rest)
+        self.assertIn(f"{win} is awake", rest)
 
 
 class RefreshLeavesItAlone(SleepBase):

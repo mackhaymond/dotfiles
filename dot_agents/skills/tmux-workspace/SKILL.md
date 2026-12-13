@@ -122,6 +122,17 @@ tmux server (default socket)
   it). `message_agent` to an asleep agent wakes it first (its viewer is
   signalled; nothing is typed into it), then delivers. Never sleep or wake
   another agent's tab unless Mack asks: it is his memory budget and his tab.
+  Most harnesses can be asleep (claude, abby, codex, grok, copilot, agy:
+  the marker's `<kind>` says which; one whose idle, draft or on-screen
+  session cannot be read is simply never slept, which today means opencode
+  never is). Families: a child sleeps once its job is
+  over (its spawn final and done), a parent only while none of its
+  children is busy; an idle, done or sleeping child never holds it. Kids of
+  a sleeping parent stay its kids (it is not "gone", nothing is orphaned),
+  and a sleeping child stays listed (`agent-spawn list` shows `asleep`):
+  `wait` and `result` read it without waking it, `send` and its finish
+  notices wake whoever they reach, `cancel` leaves it asleep and
+  `cancel --close` closes it (⌘Z-able).
 - **Tab / window / pane**: Mack's "tab" is a tmux window. A pane is a split
   inside one. "Window" may also mean a macOS/WezTerm window, so ask yourself
   which they mean.

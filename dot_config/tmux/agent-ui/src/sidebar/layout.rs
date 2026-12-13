@@ -3925,6 +3925,22 @@ fn kid_state(k: &Agent, cx: Cx, dimc: Hue) -> (Seg, bool, bool) {
     }
 }
 
+/// A child's state cell(s) on its kid row or strip pill, ASLEEP or not
+/// ([`ASLEEP_ICON`], round 1's "a little icon, nothing else" rule): a
+/// sleeping child (the library's asleep: idle, nothing running, its spawn
+/// final) shows the quiet sleep icon in its dim `○`'s place; one whose
+/// result is in shows the icon before its `✓` (still green while unread:
+/// the result is what its parent needs). Title, cap, age, rail unchanged.
+fn kid_sleep(k: &Agent, state: Seg, dimc: Hue) -> Vec<Seg> {
+    if !(k.asleep && k.cat == Some(Cat::Idle)) {
+        return vec![state];
+    }
+    if state.text == "○" {
+        return vec![seg(ASLEEP_ICON, dimc)];
+    }
+    vec![seg(ASLEEP_ICON, dimc), seg(" ", "text"), state]
+}
+
 /// A child's key-cap in its kid row: it holds no letter (the pool skips
 /// children), so the cap speaks by its fill: SOLID in the state's colour
 /// while it asks or failed, BLINKING to the working blue while it works
@@ -3961,7 +3977,7 @@ fn kid_row(k: &Agent, cx: Cx, bg: Ink, space: Ink, rail: Seg, edged: bool, dimc:
         left.push(seg(" ".repeat(indent), "text"));
     }
     left.extend([seg(KID_MARK, dimc), harness_mark(k, false), seg(" ", "text")]);
-    let mut right = vec![state];
+    let mut right = kid_sleep(k, state, dimc);
     if let Some(ag) = Some(age_of(k, cx)).filter(|g| aged && cx.ages() && !g.is_empty()) {
         right.push(seg(format!(" {ag}"), dimc));
     }
@@ -4004,11 +4020,13 @@ fn kid_strip(a: &Agent, cx: Cx, bg: Ink, rail: Seg, edged: bool, dimc: Hue) -> R
     let mut working = false;
     for (i, k) in kids.iter().enumerate() {
         let (state, ..) = kid_state(k, cx, dimc);
-        let pill = vec![harness_mark(k, false), seg(" ", "text"), state];
+        let mut pill = vec![harness_mark(k, false), seg(" ", "text")];
+        pill.extend(kid_sleep(k, state, dimc));
+        let pw = width(&pill);
         let sep = if i > 0 { 2 } else { 0 };
         let rest = kids.len() - i - 1;
         let reserve = if rest > 0 { dwidth(&more(rest)) } else { 0 };
-        if used + sep + width(&pill) + reserve > room {
+        if used + sep + pw + reserve > room {
             break;
         }
         if sep > 0 {
@@ -4017,7 +4035,7 @@ fn kid_strip(a: &Agent, cx: Cx, bg: Ink, rail: Seg, edged: bool, dimc: Hue) -> R
         let x0 = m + width(&left);
         left.extend(pill);
         spans.push((x0, m + width(&left), Target::Go { win: k.window_id.clone(), session: k.session.clone() }));
-        used += sep + width(&left[left.len() - 3..]);
+        used += sep + pw;
         shown += 1;
         working |= k.in_flight || k.cat == Some(Cat::Working);
     }

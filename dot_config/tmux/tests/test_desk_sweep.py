@@ -78,7 +78,7 @@ exec "$REAL_TMUX" "$@"
 
 # `get --field` order desk-sweep.sh asks for.
 FIELDS = ("show", "show.why", "safe_to_close", "safe_to_close.why", "family_busy", "dialog",
-          "kids.total", "family.children", "family.parent", "agent_session_id")
+          "kids.total", "family.children", "family.parent", "agent_session_id", "asleep", "alive")
 
 RULE = "─" * 60
 BOXES = {
@@ -197,7 +197,7 @@ class Base(cp.ServerBase):
 
     def override(self, wid, *, get=None, check=None, rc=None):
         if get is not None:
-            vals = dict(zip(FIELDS, ("idle", "idle", "1", "nothing running", "0", "0", "0", "[]", "", "x-sid")))
+            vals = dict(zip(FIELDS, ("idle", "idle", "1", "nothing running", "0", "0", "0", "[]", "", "x-sid", "", "1")))
             vals.update(get)
             (self.fake_as / f"{wid}.get").write_text("".join(vals[f] + "\n" for f in FIELDS))
         if check is not None:
@@ -514,6 +514,26 @@ class Sweep(Base):
         self.assertEqual(rows[tabs["none"]][:3:2], ("kept", "no prompt box"))
         self.sweep("run")
         self.assertEqual({w for w in tabs.values() if not self.alive(w)}, {tabs["empty"], tabs["placeholder"]})
+
+    def test_a_sleeping_desk_tab_skips_the_box(self):
+        # AGENT SLEEP: the sleep viewer has no prompt box, and a sleeping tab
+        # has no draft by construction: agent-status says asleep (no live
+        # agent), so the box is not read and the usual rules close it. One
+        # whose agent is back (alive) gets the box check like any.
+        asleep = '{"since":1700000000,"sid":"x-sid"}'
+        sleeping = self.desk_tab("sleeping", box="none")
+        self.override(sleeping, get={"asleep": asleep, "alive": ""})
+        woken = self.desk_tab("woken", box="none")
+        self.override(woken, get={"asleep": asleep, "alive": "1"})
+        young = self.desk_tab("young sleeper", box="none", age=600)
+        self.override(young, get={"asleep": asleep, "alive": ""})
+        rows = self.listing()
+        self.assertEqual(rows[sleeping][0], "would-close")
+        self.assertEqual(rows[woken][:3:2], ("kept", "no prompt box"))
+        self.assertEqual(rows[young][0], "kept")   # the idle rule still holds
+        self.sweep("run")
+        self.assertFalse(self.alive(sleeping))
+        self.assertTrue(self.alive(woken) and self.alive(young))
 
     # -- F, G: not resumable, the clients -----------------------------------
     def test_no_session_id_is_not_resumable(self):

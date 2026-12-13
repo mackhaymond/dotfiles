@@ -2810,8 +2810,18 @@ if [ "$agent" = codex ]; then
     # owner_current is this hook's own resolve (OWNER_MEMO), not a second one.
     owner_current || exit 0
     previous_sid=$(tmux show-options -wqv -t "$win" @agent_session_id 2>/dev/null || true)
+    # AGENT SLEEP: a sleeping codex tab woken by `codex resume <thread>` is
+    # the SAME thread back (the marker's sid) under a new frontend: no
+    # session switch, whatever @agent_session_id says (its old owner binding
+    # may be gone with the old frontend). Its title, links and detail stay;
+    # the idle mode below unsets the marker.
     if [ "$previous_sid" != "$AGENT_TAB_OWNER_SESSION" ]; then
-        clear_state "$win"
+        cx_asleep=$(tmux show-options -wqv -t "$win" @agent_asleep 2>/dev/null || true)
+        cx_asleep_sid=""
+        [ -z "$cx_asleep" ] || read -r _ _ cx_asleep_sid _ <<<"$cx_asleep"
+        if [ -z "$cx_asleep_sid" ] || [ "$cx_asleep_sid" != "$AGENT_TAB_OWNER_SESSION" ]; then
+            clear_state "$win"
+        fi
     fi
     tmux set-option -w -t "$win" @agent_session_id "$AGENT_TAB_OWNER_SESSION" \; \
          set-option -w -t "$win" @agent_owner_token "$AGENT_TAB_OWNER_TOKEN" 2>/dev/null || exit 0
@@ -3659,6 +3669,14 @@ case "$mode" in
         if [ "$agent" = grok ]; then
             case "$src" in new) src=startup ;; load) src=resume ;; esac
         fi
+        # AGENT SLEEP: the start of a window carrying @agent_asleep is the
+        # wake, i.e. the slept conversation resumed in its own tab, whatever
+        # source the harness names: OpenCode's plugin says `startup` for every
+        # launch (`opencode -s <id>` too), copilot `resume`, agy none at all.
+        # Read as resume, so the tab keeps its title (no "New Session"
+        # placeholder) like any resume. The marker itself goes below.
+        was_asleep=$(tmux show-options -wqv -t "$win" @agent_asleep 2>/dev/null || true)
+        [ -z "$was_asleep" ] || src=resume
         dkind=-   # SessionStart: a new conversation has no detail yet
         prior_unset "$win"   # no turn is in flight in a fresh/resumed session
         # A fresh conversation (/clear, a new start) is not the paused one:
@@ -3682,7 +3700,11 @@ case "$mode" in
         # A tab that WAS asleep kept @agent_state=idle through the sleep, so
         # set_state sees no change and would leave its hours-old @agent_since:
         # the wake restamps it, or the next sweep sleeps it straight again.
-        if [ -n "$(tmux show-options -wqv -t "$win" @agent_asleep 2>/dev/null || true)" ]; then
+        # Every hooked harness's SessionStart lands here (claude and abby,
+        # codex, opencode's plugin start, grok, copilot, agy's new
+        # conversation); a resume that fires none (agy) is the watcher's
+        # (asleep_woke).
+        if [ -n "$was_asleep" ]; then
             ss_add set-option -w -t "$win" @agent_since "$(date +%s) idle"
         fi
         ss_add set-option -uw -t "$win" @agent_asleep

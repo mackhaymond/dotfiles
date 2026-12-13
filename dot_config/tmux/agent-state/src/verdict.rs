@@ -20,7 +20,7 @@ pub const KIDS_START_GRACE: i64 = 60;
 
 /// The verdict names `check` / `batch` / `get --field` accept (section 4),
 /// besides `show=L1[,L2...]`.
-pub const VERDICT_NAMES: [&str; 9] = [
+pub const VERDICT_NAMES: [&str; 10] = [
     "working",
     "pausable",
     "stopped_for_pause",
@@ -30,6 +30,7 @@ pub const VERDICT_NAMES: [&str; 9] = [
     "returned",
     "final_for_spawn",
     "dialog",
+    "asleep",
 ];
 
 /// `{value, why}`.
@@ -194,6 +195,13 @@ pub struct Verdicts {
     /// dialog whose hook never landed). why = which. An ask the agent raised
     /// with agent-needs-you puts nothing on screen: false.
     pub dialog: Verdict<bool>,
+    /// AGENT SLEEP ([`asleep_dormant`]): the tab is asleep, its agent
+    /// process ended and its marker still holding (no live harness answers
+    /// for the window). The CLI prints it as a text verdict: `1` asleep, ``
+    /// (empty) awake, so `[ -n "$(get --field asleep)" ]` and `= 1` both
+    /// work. why: `asleep since <epoch>: <kind> <sid>`, `awake`, or `awake:
+    /// <who> is live, the marker is a leftover`.
+    pub asleep: Verdict<bool>,
     pub tint: Tint,
     pub glyph: Glyph,
     /// `show == working`.
@@ -240,6 +248,7 @@ impl Verdicts {
                 text_out(self.final_for_spawn.value.map_or("", Final::as_str), &self.final_for_spawn.why)
             }
             "dialog" => bool_out(&self.dialog),
+            "asleep" => text_out(if self.asleep.value { "1" } else { "" }, &self.asleep.why),
             "loud" => bool_out(&Verdict { value: self.show.loud, why: show_why.clone() }),
             "motion" => bool_out(&Verdict { value: self.motion, why: show_why.clone() }),
             "tint" => text_out(self.tint.as_str(), show_why),
@@ -284,6 +293,7 @@ impl Verdicts {
                 ]
             ),
             ("dialog", b(&self.dialog)),
+            ("asleep", b(&self.asleep)),
             ("tint", self.tint.as_str()),
             ("glyph", self.glyph.as_str()),
             ("motion", self.motion),
@@ -384,31 +394,64 @@ fn quiet_kids_hold(rec: &Record, row: &WindowRow) -> bool {
 }
 
 /// A SLEEPING tab (agent sleep): `@agent_asleep` is set and no live harness
-/// process answers for the window (`alive` false or unknown). Sleep only
-/// ever takes a tab at show=idle, so whatever its stale options still say
-/// (`@agent_state` done / failed / needs-input left over from before), it is
-/// that idle agent. A LIVE harness (`alive` true) means the wake already
-/// happened and the marker is just not cleared yet: the marker is ignored.
+/// answers for the window. "Live", per kind (record.rs `build`): claude and
+/// abby, the window's Claude session file with its pid alive (`alive`
+/// true); every other kind, a pane running something that is neither a
+/// shell nor the sleep viewer (`fg`). Sleep only ever takes a tab at
+/// show=idle, so whatever its stale options still say (`@agent_state` done
+/// / failed / needs-input left over from before), it is that idle agent. A
+/// LIVE harness means the wake already happened and the marker is just not
+/// cleared yet: the marker is ignored.
 pub fn asleep_dormant(rec: &Record) -> bool {
-    rec.asleep.is_some() && rec.alive != Some(true)
+    rec.asleep.is_some() && rec.alive != Some(true) && rec.fg.is_none()
+}
+
+/// The `asleep` verdict of any record: why it is or is not asleep.
+fn asleep_verdict(rec: &Record) -> Verdict<bool> {
+    let Some(a) = rec.asleep.as_ref() else {
+        return Verdict { value: false, why: "awake".into() };
+    };
+    if asleep_dormant(rec) {
+        let what = [a.kind.as_str(), a.sid.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+        let what = if what.is_empty() { String::new() } else { format!(": {what}") };
+        return Verdict { value: true, why: clean_why(&format!("asleep since {}{what}", a.since)) };
+    }
+    let who = match rec.fg.as_deref() {
+        Some(c) => format!("{} ({c})", if rec.kind.is_empty() { "an agent" } else { rec.kind.as_str() }),
+        None => format!("{}'s process", if rec.kind.is_empty() { "the agent" } else { rec.kind.as_str() }),
+    };
+    Verdict { value: false, why: clean_why(&format!("awake: {who} is live, the marker is a leftover")) }
 }
 
 /// The verdicts of an [`asleep_dormant`] tab: exactly an idle agent's
 /// published values (show idle, quiet, no tint, no glyph, no motion), never
 /// working or busy, not pausable (nothing runs), stopped, safe to close
 /// ("asleep: resumable": closing loses nothing, closed-tabs.sh can resume
-/// the session), not returned. These rules come before every other
-/// (`alive == false`'s "agent process gone", "just started", a stale ask).
-/// `family_busy` is computed as for any window.
-fn asleep_verdicts(family_busy: Verdict<bool>) -> Verdicts {
+/// the session), not returned, its spawn final (`done`: a sleeping child's
+/// job is over, sleep took it only then). These rules come before every
+/// other, for every kind: `alive == false`'s "agent process gone", "just
+/// started", a stale ask, a stale limit or pause flag, a stale `failed`.
+/// `family_busy` is computed as for any window (its children's truth: a
+/// sleeping parent with a busy child still says so), and it decides
+/// `safe_to_close`: a child woken by a message works while its parent
+/// sleeps, and closing the parent would orphan it, so a sleeping parent
+/// with a busy family is NOT safe to close ("asleep, but 1 subagent busy
+/// (...)"), whatever its own resumable session.
+fn asleep_verdicts(family_busy: Verdict<bool>, asleep: Verdict<bool>) -> Verdicts {
     let why = |s: &str| s.to_string();
+    let safe_to_close = if family_busy.value {
+        Verdict { value: false, why: clean_why(&format!("asleep, but {}", family_busy.why)) }
+    } else {
+        Verdict { value: true, why: why("asleep: resumable") }
+    };
     Verdicts {
+        asleep,
         show: Show { value: ShowValue::Idle, loud: false, why: why("asleep") },
         working: Verdict { value: false, why: why("asleep: no agent process") },
         pausable: Verdict { value: false, why: why("asleep: nothing running") },
         stopped_for_pause: Verdict { value: true, why: why("asleep: nothing running") },
         busy: Verdict { value: Busy::None, why: why("asleep") },
-        safe_to_close: Verdict { value: true, why: why("asleep: resumable") },
+        safe_to_close,
         family_busy,
         returned: Verdict { value: None, why: why("not returned: asleep") },
         final_for_spawn: Verdict { value: Some(Final::Done), why: why("turn over (asleep)") },
@@ -677,11 +720,13 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
     };
     let motion = sv == ShowValue::Working;
 
-    if asleep_dormant(rec) {
-        return asleep_verdicts(family_busy);
+    let asleep = asleep_verdict(rec);
+    if asleep.value {
+        return asleep_verdicts(family_busy, asleep);
     }
 
     Verdicts {
+        asleep,
         show,
         working,
         pausable,

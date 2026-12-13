@@ -347,6 +347,29 @@ pub fn one_line(s: &str) -> String {
 pub const PANE_FLAGS: &str =
     "#{P:#{?#{@space_dash_pane},#{?pane_active,D,d},#{?pane_active,A,p}}#{pane_index}#{pane_id}:#{pane_pid} }";
 
+/// AGENT SLEEP's liveness input for the harnesses with no session file
+/// (codex, opencode, grok, copilot, agy): every pane of the window as
+/// `<pane_id>=<pane_current_command> `, the command cut to
+/// `[A-Za-z0-9._+-]` (anything else `_`, so no separator can appear and the
+/// field needs no guard; tmux already stops the name at a space). Verified
+/// on tmux 3.8 in a `list-windows` format. [`parse_pane_cmds`] reads it;
+/// `record::build` asks it whether a marked (`@agent_asleep`) window's
+/// harness is back ([`crate::record::Record::fg`]).
+pub const PANE_CMDS: &str = "#{P:#{pane_id}=#{s/[^A-Za-z0-9._+-]/_/:pane_current_command} }";
+
+/// [`PANE_CMDS`]' output -> `(pane_id, command)` pairs; tokens that are not
+/// `%<digits>=<command>` are skipped (an empty command is kept: tmux did not
+/// say).
+pub fn parse_pane_cmds(s: &str) -> Vec<(String, String)> {
+    s.split_whitespace()
+        .filter_map(|t| {
+            let (id, cmd) = t.split_once('=')?;
+            let num = id.strip_prefix('%')?;
+            (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then(|| (id.to_string(), cmd.to_string()))
+        })
+        .collect()
+}
+
 /// One pane of a window row ([`PANE_FLAGS`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
@@ -403,8 +426,9 @@ pub const DERIVED_OPTIONS: [&str; 6] = ["@agent_show", "@agent_loud", "@agent_ti
 
 /// Section 2.1's FMT fields, in order: the names [`RawRow::get`] and
 /// `input::WindowRow::set` take. A tmux option keeps its `@` name; a format
-/// variable its bare name; `panes` is [`PANE_FLAGS`].
-pub const FIELDS: [&str; 49] = [
+/// variable its bare name; `panes` is [`PANE_FLAGS`], `pane_cmds` (last)
+/// [`PANE_CMDS`].
+pub const FIELDS: [&str; 50] = [
     "window_id", "session_name", "window_index", "start_time", "@space_hidden", "@space_home", "panes",
     "@agent_state", "@agent_since", "@agent_kind", "@agent_harness", "@agent_session_id", "@agent_summary",
     "window_name", "@agent_detail_kind", "@agent_detail", "@agent_workflow", "@agent_cua", "@agent_pending",
@@ -413,15 +437,19 @@ pub const FIELDS: [&str; 49] = [
     "@agent_turn_next", "@agent_bg_owner", "@agent_kids_hold", "@agent_child", "@agent_parent", "@agent_kid_orphan",
     "@agent_kid_since", "@agent_spawn_id", "@agent_seen_at", "@agent_progress", "@agent_progress_eta", "@agent_key", "@agent_slot",
     "@agent_asleep", "@agent_show", "@agent_loud", "@agent_tint", "@agent_motion", "@agent_glyph", "@agent_busy",
+    "pane_cmds",
 ];
 
-/// Fields tmux prints as digits / ids only: never guarded.
-const PLAIN_FIELDS: [&str; 4] = ["window_id", "window_index", "start_time", "panes"];
+/// Fields tmux prints as digits / ids only (or sanitized at the source,
+/// `pane_cmds`): never guarded.
+const PLAIN_FIELDS: [&str; 5] = ["window_id", "window_index", "start_time", "panes", "pane_cmds"];
 
 /// One FIELDS name -> its tmux format.
 fn format_of(field: &str) -> String {
     if field == "panes" {
         PANE_FLAGS.to_string()
+    } else if field == "pane_cmds" {
+        PANE_CMDS.to_string()
     } else {
         format!("#{{{field}}}")
     }

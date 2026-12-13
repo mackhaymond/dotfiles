@@ -96,8 +96,25 @@ pub struct WindowRow {
     /// tab's agent process to free its memory; the pane shows the sleep
     /// viewer until it is woken (`--resume`). [`WindowRow::asleep`] parses it.
     pub asleep: String,
+    /// `pane_cmds` ([`crate::tmux::PANE_CMDS`]) parsed: every pane's
+    /// `(pane_id, pane_current_command)`; empty when the snapshot had none
+    /// (an older caller, a test row): then nothing is known from it.
+    pub pane_cmds: Vec<(String, String)>,
     // --- the six derived options as the snapshot read them (5.2 diff) ---
     pub published: DerivedOpts,
+}
+
+/// The `@agent_asleep` marker parsed ([`WindowRow::asleep`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Marker {
+    /// When it was put to sleep (0 when the epoch did not parse).
+    pub since: i64,
+    /// The marker's kind, as closed-tabs.sh names the tool (`claude`,
+    /// `abby`, `codex`, `opencode`, `grok`, `copilot`, `agy`; "" when
+    /// missing).
+    pub kind: String,
+    /// The session the wake resumes ("" when missing).
+    pub sid: String,
 }
 
 /// The six derived options (section 5.1), as text: "" = unset. Both what the
@@ -233,6 +250,7 @@ impl WindowRow {
             "window_index" => self.window_index = value.trim().parse().unwrap_or(0),
             "start_time" => self.start_time = digits(value),
             "panes" => self.panes = crate::tmux::parse_pane_flags(value),
+            "pane_cmds" => self.pane_cmds = crate::tmux::parse_pane_cmds(value),
             _ => match self.text_field(field) {
                 Some(f) => *f = value.to_string(),
                 None => return false,
@@ -265,19 +283,78 @@ impl WindowRow {
             || set_opt(&self.asleep)
     }
 
-    /// `@agent_asleep` `"<epoch> <kind> <sid>"` → (epoch, sid); None when
+    /// `@agent_asleep` `"<epoch> <kind> <sid>"` → its [`Marker`]; None when
     /// unset. A marker whose epoch does not parse still counts as asleep
     /// (epoch 0): sleep set it, and only the woken agent clears it.
-    pub fn asleep(&self) -> Option<(i64, String)> {
+    pub fn asleep(&self) -> Option<Marker> {
         if !set_opt(&self.asleep) {
             return None;
         }
         let mut it = self.asleep.split_whitespace();
-        let epoch = it.next().and_then(digits).unwrap_or(0);
-        let _kind = it.next();
+        let since = it.next().and_then(digits).unwrap_or(0);
+        let kind = it.next().unwrap_or("").to_string();
         let sid = it.next().unwrap_or("").to_string();
-        Some((epoch, sid))
+        Some(Marker { since, kind, sid })
     }
+
+    /// AGENT SLEEP: the foreground command of the AGENT's pane when it is
+    /// neither a shell nor the sleep viewer (nor the wake line's `clear`):
+    /// something else runs there, the woken harness. Only the agent's pane
+    /// counts, never a split Mack opened beside it (vim or a dev server in a
+    /// split does not wake the tab):
+    /// - some non-dashboard pane runs the viewer: that is the agent's pane,
+    ///   and it is asleep, whatever the other panes run (None);
+    /// - else `pane`, the pane the record picked (its session file's, else
+    ///   the active non-dashboard one); with no `pane` (tmux named none),
+    ///   any non-dashboard pane.
+    /// None also when tmux did not say ([`Self::pane_cmds`] empty).
+    /// `viewers`: extra command names that count as the viewer
+    /// ([`viewer_comms`]).
+    pub fn foreign_fg(&self, pane: Option<&str>, viewers: &[String]) -> Option<String> {
+        let viewer = |c: &str| c == VIEWER_COMM || viewers.iter().any(|v| v == c);
+        let cmds = || self.pane_cmds.iter().filter(|(id, _)| !self.panes.iter().any(|p| &p.id == id && p.dash));
+        if cmds().any(|(_, c)| viewer(c)) {
+            return None;
+        }
+        cmds()
+            .filter(|(id, _)| pane.is_none_or(|p| p == id))
+            .map(|(_, c)| c.as_str())
+            .find(|c| !idle_comm(c) && !viewer(c))
+            .map(str::to_string)
+    }
+}
+
+/// The sleep viewer's binary as `pane_current_command` shows it
+/// (`~/.local/bin/agent-ui sleep-view`), the name tmux-mcp matches too.
+pub const VIEWER_COMM: &str = "agent-ui";
+
+/// Command names that mean "no harness runs in this pane": an empty name
+/// (tmux did not say), a shell (login shells start with `-`), the sleep
+/// viewer ([`VIEWER_COMM`]), and the wake line's `clear` (it runs for a
+/// moment between the viewer and the resume command).
+pub fn idle_comm(c: &str) -> bool {
+    let c = c.trim_start_matches('-');
+    matches!(c, "" | "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "login" | "clear")
+        || c == VIEWER_COMM
+}
+
+/// Extra viewer names from `$AGENT_SLEEP_VIEWER_COMM` (comma or colon
+/// separated): a test's stand-in viewer (a script shows as its
+/// interpreter). Empty when unset. Read once per process.
+pub fn viewer_comms() -> &'static [String] {
+    static V: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("AGENT_SLEEP_VIEWER_COMM")
+            .unwrap_or_default()
+            .split([',', ':'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+impl WindowRow {
 
     /// `@space_hidden` "non-empty, not 0" (section 2.3 `hidden`).
     pub fn hidden(&self) -> bool {

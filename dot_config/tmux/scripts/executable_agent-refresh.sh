@@ -76,7 +76,8 @@
 # _TICK_MAX (s), _PMSET (a stand-in for pmset), STASH_SH, CLOSED_TABS_SH, NOTIFY_SH, SAVE_SOON_SH,
 # AGENT_BG_PENDING, AGENT_PAUSE_STATE_DIR, AGENT_STATE_NOTICE, XDG_STATE_HOME;
 # sleep: AGENT_SLEEP_VIEWER (the viewer program, else ~/.local/bin/agent-ui),
-# AGENT_SLEEP_SYSCTL (a stand-in for sysctl, the memory pressure).
+# AGENT_SLEEP_SYSCTL (a stand-in for sysctl, the memory pressure),
+# AGENT_SPAWN_BIN (agent-spawn, for a subagent's exit tail).
 #
 # Bash 3.2 (launchd runs /bin/bash): no associative arrays. closed-tabs.sh and
 # stash.sh run under the `bash` on PATH (the LaunchAgent's has Homebrew's).
@@ -286,8 +287,11 @@ def epoch(ts):
 def num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
-def sessions():
-    for f in sorted(glob.glob(os.path.join(HOME, ".claude/sessions/*.json"))):
+def sessions(root=None):
+    # root: a Claude Code config dir (abby: ~/.claude-abby); its sessions
+    # and its projects (the transcripts --resume looks in).
+    root = root or os.path.join(HOME, ".claude")
+    for f in sorted(glob.glob(os.path.join(root, "sessions/*.json"))):
         try:
             d = json.load(open(f))
             m = re.search(r":(@\d+)\.(%\d+)$", d.get("tmux") or "")
@@ -297,7 +301,7 @@ def sessions():
             if not re.match(r"^[A-Za-z0-9_-]+$", sid):
                 continue
             proj = re.sub(r"[^a-zA-Z0-9]", "-", cwd)
-            tp = os.path.join(HOME, ".claude/projects", proj, sid + ".jsonl")
+            tp = os.path.join(root, "projects", proj, sid + ".jsonl")
             row = [d["pid"], sid, d.get("version") or "", d.get("status") or "", m.group(1), m.group(2), cwd,
                    int(d.get("startedAt") or 0) // 1000, d.get("procStart") or "", tp if os.path.isfile(tp) else ""]
             row = [str(x) for x in row]
@@ -531,6 +535,19 @@ def bg(prog, path, sid, start):
         return 2
 
 def tick():
+    out = pause_why() + claude_why(os.path.join(HOME, ".claude"))
+    print("; ".join(out))
+
+# Sleep: the pause part for every harness (`pausetick`), the Claude Code part
+# per config dir (`claudetick ROOT`: ~/.claude, abby ~/.claude-abby), for its
+# claude or abby tabs only.
+def pausetick():
+    print("; ".join(pause_why()))
+
+def claudetick(root):
+    print("; ".join(claude_why(root)))
+
+def pause_why():
     out = []
     base = os.environ.get("AGENT_PAUSE_STATE_DIR") or os.path.join(HOME, ".local/state/agent-pause")
     p = os.path.join(base, "paused.json")
@@ -546,19 +563,26 @@ def tick():
             out.append("agents are being paused (agent-pause)")
     except Exception:
         pass
-    # Without it, resuming a big old session stops at a dialog.
+    return out
+
+def claude_why(root):
+    out = []
+    # Without it, resuming a big old session stops at a dialog. (~/.claude
+    # keeps it in ~/.claude.json; any other config dir inside itself.)
+    std = os.path.realpath(root) == os.path.realpath(os.path.join(HOME, ".claude"))
+    cfg = os.path.join(HOME, ".claude.json") if std else os.path.join(root, ".claude.json")
     try:
-        ok = json.load(open(os.path.join(HOME, ".claude.json"))).get("resumeReturnDismissed") is True
+        ok = json.load(open(cfg)).get("resumeReturnDismissed") is True
     except Exception:
         ok = False
     if not ok:
         out.append("Claude Code would ask how to resume (resumeReturnDismissed is not true)")
     try:
-        if "opusplan" in str(json.load(open(os.path.join(HOME, ".claude/settings.json"))).get("model")):
+        if "opusplan" in str(json.load(open(os.path.join(root, "settings.json"))).get("model")):
             out.append("the default model is opusplan")
     except Exception:
         pass
-    print("; ".join(out))
+    return out
 
 def jset(path, *kv):
     try:
@@ -634,8 +658,300 @@ def _guard_sset(path, *kv):
         return 1
     return sset(path, *kv)
 
-sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "bg": bg, "setmodel": setmodel, "jset": jset, "jload": jload,
-          "sset": _guard_sset, "sload": sload}[sys.argv[1]](*sys.argv[2:]) or 0)
+# `box KIND CAPTURE CURSOR`: is the composer of a codex, opencode, grok,
+# copilot or agy TUI empty? CAPTURE is a `capture-pane -e -p` file, CURSOR
+# "#{cursor_x},#{cursor_y},#{cursor_flag},#{pane_in_mode}". Exit 0 empty, 3 a
+# draft, 2 cannot tell (why on stdout): never guessed empty. A port, rule for
+# rule, of tmux-mcp src/server.ts (its "draft hold", 2026-12-13): undim 3929,
+# codexBox 4214, opencodeBox 4286, grokBox 4440 (styledScreen 4388), ruledBox
+# 4510, readBox 4557. (Claude and abby: stash.sh has_unsent_input.)
+ESC_RE = re.compile(r"\x1b\[([0-9;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[\[?][0-9;:?]*[ -/]*[@-~]|\x1b[@-_]")
+NO_BOX = "no prompt box on screen (a dialog or menu may be up)"
+NO_CURSOR = "the prompt box does not have the cursor (a dialog or menu may be up)"
+RULE_RE = re.compile(r"^─{4,}")
+
+def strip_ansi(s):
+    s = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", s)
+    s = re.sub(r"\x1b[\[?][0-9;:?]*[ -/]*[@-~]", "", s)
+    return re.sub(r"\x1b[@-_]", "", s).replace("\r", "")
+
+def undim(line, grey=False):
+    out, dim, ghost, last = [], False, False, 0
+    hidden = lambda: dim or (grey and ghost)
+    for m in ESC_RE.finditer(line):
+        if not hidden():
+            out.append(line[last:m.start()])
+        last = m.end()
+        if m.group(1) is None:
+            continue
+        ps = ["0"] if m.group(1) == "" else m.group(1).split(";")
+        i = 0
+        while i < len(ps):
+            colon = ":" in ps[i]
+            h = ps[i].split(":")[0]
+            c = int(h) if h.isdigit() else 0
+            if c in (38, 48, 58):
+                if c == 38:
+                    sub = ps[i].split(":")
+                    if colon:
+                        ghost = len(sub) > 2 and sub[1] == "5" and sub[2] == "8"
+                    else:
+                        ghost = ps[i + 1:i + 2] == ["5"] and ps[i + 2:i + 3] == ["8"]
+                if not colon:
+                    nxt = ps[i + 1] if i + 1 < len(ps) else ""
+                    i += 2 if nxt == "5" else 4 if nxt == "2" else 0
+            elif c == 2:
+                dim = True
+            elif c == 22:
+                dim = False
+            elif c == 0:
+                dim = ghost = False
+            elif c == 90:
+                ghost = True
+            elif 30 <= c <= 37 or c == 39 or 91 <= c <= 97:
+                ghost = False
+            i += 1
+    if not hidden():
+        out.append(line[last:])
+    return "".join(out).replace("\xa0", " ").replace("\r", "")
+
+def cursor(s):
+    p = s.strip().split(",")
+    if len(p) < 2 or not p[0].isdigit() or not p[1].isdigit():
+        return None
+    return {"x": int(p[0]), "y": int(p[1]), "visible": p[2:3] == ["1"], "inMode": p[3:4] == ["1"]}
+
+def codex_box(plain, allt):
+    # No frame: emptiness needs the dim placeholder, drawn only when the
+    # whole composer is empty.
+    for i in range(len(plain) - 1, -1, -1):
+        if not re.match(r"^›(\s|$)", plain[i]):
+            continue
+        ph = allt[i][1:].strip() != "" and plain[i][1:].strip() == ""
+        return ("empty", "") if ph else ("draft", "")
+    return ("unknown", NO_BOX)
+
+OC_BOTTOM = re.compile(r"^( *)╹(▀{4,})")
+OC_PLACEHOLDER = re.compile(r"^(Ask anything|Run a command)\b")
+OC_PROMPT_UI = [re.compile(r"^△\s+(Permission required|Always allow|Reject permission)\b"),
+                re.compile(r"\bAllow once\s+Allow always\s+Reject\b"),
+                re.compile(r"^Tell OpenCode what to do differently\b"),
+                re.compile(r"^\d+\.\s+(\[[ ✓]\]\s+)?Type your own answer\b")]
+
+def opencode_box(lines, cur):
+    if not cur:
+        return ("unknown", "could not read the cursor")
+    if cur["inMode"]:
+        return ("unknown", "the pane is in copy mode")
+    for l in lines:
+        s = re.sub(r"^[\s┃│▌▐|]+", "", l).rstrip()
+        if any(r.search(s) for r in OC_PROMPT_UI):
+            return ("unknown", "a permission or question prompt is up")
+    for b in range(len(lines) - 1, 0, -1):
+        m = OC_BOTTOM.match(lines[b])
+        if not m:
+            continue
+        col, width = len(m.group(1)), len(m.group(2))
+        inner = lambda l: l[col + 1:col + 1 + width]
+        barred = lambda l: l[col:col + 1] == "┃" and l[:col].strip() == ""
+        top = b
+        while top > 0 and barred(lines[top - 1]):
+            top -= 1
+        status = b - 1
+        if status - top < 1:
+            return ("unknown", NO_BOX)
+        if not cur["visible"] or cur["y"] < top or cur["y"] >= status:
+            return ("unknown", NO_CURSOR)
+        rows = [inner(l).rstrip() for l in lines[top:status]]
+        body = "\n".join(rows).strip()
+        if not body:
+            return ("empty", "")
+        after = inner(lines[status])
+        input_col = col + 1 + (len(after) - len(after.lstrip()))
+        at = next((k for k, r in enumerate(rows) if r.strip()), -1)
+        if OC_PLACEHOLDER.match(body) and cur["y"] == top + at and cur["x"] == input_col:
+            return ("empty", "")
+        return ("draft", "")
+    return ("unknown", NO_BOX)
+
+def palette_rgb(n):
+    if 232 <= n <= 255:
+        v = 8 + 10 * (n - 232)
+        return "%d,%d,%d" % (v, v, v)
+    if 16 <= n <= 231:
+        c = [(n - 16) // 36, (n - 16) // 6 % 6, (n - 16) % 6]
+        return ",".join(str(55 + 40 * x if x else 0) for x in c)
+    return "?"
+
+def styled_screen(raw):
+    lines, inks = [], []
+    for line in raw.split("\n"):
+        fg, dim, text, ink, last = "", False, [], [], 0
+        def put(s):
+            for ch in s:
+                if ch == "\r":
+                    continue
+                text.append(" " if ch == "\xa0" else ch)
+                ink.append((fg, dim))
+        for m in ESC_RE.finditer(line):
+            put(line[last:m.start()])
+            last = m.end()
+            if m.group(1) is None:
+                continue
+            ps = ["0"] if m.group(1) == "" else m.group(1).split(";")
+            i = 0
+            while i < len(ps):
+                sub = ps[i].split(":")
+                c = int(sub[0]) if sub[0].isdigit() else 0
+                if c in (38, 48, 58):
+                    v = "?"
+                    nx = lambda k: ps[i + k] if i + k < len(ps) else ""
+                    if len(sub) > 1:
+                        v = ",".join(sub[-3:]) if sub[1] == "2" else palette_rgb(int(sub[2])) if sub[1] == "5" and sub[2:3] and sub[2].isdigit() else "?"
+                    elif nx(1) == "2":
+                        v = ",".join(ps[i + 2:i + 5]); i += 4
+                    elif nx(1) == "5":
+                        v = palette_rgb(int(nx(2))) if nx(2).isdigit() else "?"; i += 2
+                    if c == 38:
+                        fg = v
+                elif c == 0:
+                    fg, dim = "", False
+                elif c == 39:
+                    fg = ""
+                elif c == 2:
+                    dim = True
+                elif c == 22:
+                    dim = False
+                elif 30 <= c <= 37 or 90 <= c <= 97:
+                    fg = "?"
+                i += 1
+        put(line[last:])
+        lines.append("".join(text))
+        inks.append(ink)
+    return lines, inks
+
+def grey_level(fg):
+    try:
+        c = [float(x) for x in fg.split(",")]
+    except ValueError:
+        return None
+    if len(c) != 3:
+        return None
+    return sum(c) / 3 if max(c) - min(c) <= 8 else None
+
+GROK_BOTTOM = re.compile(r"^( *)╰─.*╯\s*$")
+GROK_CHIP = re.compile(r"\[(Pasted: \d+ lines?|Image #\d+)\]")
+SCROLL = re.compile(r"[▁-█▐▌]")
+
+def grok_box(lines, cur, inks):
+    if not cur:
+        return ("unknown", "could not read the cursor")
+    if cur["inMode"]:
+        return ("unknown", "the pane is in copy mode")
+    for b in range(len(lines) - 1, 0, -1):
+        m = GROK_BOTTOM.match(lines[b])
+        if not m:
+            continue
+        col = len(m.group(1))
+        right = lines[b].rfind("╯")
+        barred = lambda l: l[col:col + 1] == "│" and l[:col].strip() == ""
+        top = b - 1
+        while top >= 0 and barred(lines[top]):
+            top -= 1
+        if top < 0 or lines[top][col:col + 1] != "╭" or top + 1 >= b:
+            return ("unknown", NO_BOX)
+        if not cur["visible"] or cur["y"] <= top or cur["y"] >= b or cur["x"] <= col or cur["x"] >= right:
+            return ("unknown", NO_CURSOR)
+        bars = []
+        for l in lines[top + 1:b]:
+            r = l.rfind("│")
+            bars.append(r if r > col else len(l))
+        rows = [re.sub(r"\s*[▁-█▐▌]?\s*$", "", l[col + 1:bars[k]]) for k, l in enumerate(lines[top + 1:b])]
+        first = rows[0].lstrip()
+        if first.startswith("!"):
+            return ("unknown", "the prompt box is in shell mode")
+        if not first.startswith("❯"):
+            return ("unknown", NO_BOX)
+        off = rows[0].find("❯") + 2
+        more = [r if r[:off].strip() else r[off:] for r in rows[1:]]
+        body = "\n".join([first[1:]] + more).strip()
+        if not body:
+            return ("empty", "")
+        start = col + 1 + off
+        if cur["y"] == top + 1 and cur["x"] == start and not GROK_CHIP.search(body):
+            y0 = top + 1
+            pi = bars[0] - 1
+            pad = grey_level(inks[y0][pi][0]) if 0 <= pi < len(lines[y0]) and lines[y0][pi] == " " and pi < len(inks[y0]) else None
+            def ghost(k):
+                g = grey_level(k[0])
+                return k[1] or (pad is not None and g is not None and abs(g - pad) >= 48)
+            ok = True
+            for y in range(y0, b):
+                for x in range(start, bars[y - y0]):
+                    ch = lines[y][x] if x < len(lines[y]) else " "
+                    if ch != " " and not SCROLL.match(ch) and not (x < len(inks[y]) and ghost(inks[y][x])):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if ok:
+                return ("empty", "")
+        return ("draft", "")
+    return ("unknown", NO_BOX)
+
+def ruled_box(raw, prompt, cur):
+    if not cur:
+        return ("unknown", "could not read the cursor")
+    if cur["inMode"]:
+        return ("unknown", "the pane is in copy mode")
+    plain = [strip_ansi(l).replace("\xa0", " ") for l in raw]
+    is_rule = lambda l: bool(RULE_RE.match(l.strip()))
+    for i in range(len(plain) - 2, 0, -1):
+        if not (plain[i] == prompt or plain[i].startswith(prompt + " ")) or not is_rule(plain[i - 1]):
+            continue
+        j = i + 1
+        while j < len(plain) and not is_rule(plain[j]):
+            j += 1
+        if j >= len(plain):
+            continue
+        if not cur["visible"] or cur["y"] < i or cur["y"] >= j:
+            return ("unknown", NO_CURSOR)
+        rows = [undim(l, True) for l in raw[i:j]]
+        body = "\n".join([rows[0].lstrip()[len(prompt):]] + rows[1:]).strip()
+        return ("draft", "") if body else ("empty", "")
+    return ("unknown", NO_BOX)
+
+def box(kind, path, cur):
+    try:
+        raw = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        print("its screen could not be read")
+        return 2
+    if raw.endswith("\n"):
+        raw = raw[:-1]
+    lines, c = raw.split("\n"), cursor(cur)
+    if kind == "codex":
+        st, why = codex_box([undim(l) for l in lines], [strip_ansi(l).replace("\xa0", " ") for l in lines])
+    elif kind == "opencode":
+        st, why = opencode_box([strip_ansi(l).replace("\xa0", " ") for l in lines], c)
+    elif kind == "grok":
+        sl, si = styled_screen(raw)
+        st, why = grok_box(sl, c, si)
+    elif kind in ("copilot", "agy"):
+        st, why = ruled_box(lines, "❯" if kind == "copilot" else ">", c)
+    else:
+        print("no composer reader for %s" % kind)
+        return 2
+    if st == "empty":
+        return 0
+    if st == "draft":
+        return 3
+    print(why)
+    return 2
+
+sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "pausetick": pausetick, "claudetick": claudetick, "bg": bg,
+          "setmodel": setmodel, "jset": jset, "jload": jload, "sset": _guard_sset, "sload": sload,
+          "box": box}[sys.argv[1]](*sys.argv[2:]) or 0)
 ' "$@"
 }
 
@@ -648,9 +964,10 @@ resolved_path() {
     printf '%s/%s' "$d" "${1##*/}"
 }
 server=$(tmux list-windows -a -F "#{socket_path}${US}#{start_time}" 2>/dev/null | head -1)
+# (A sleep verb's 3 is a refusal, or "not asleep", only: no server is 1.)
 if [ -z "$server" ]; then
     say "skip: no tmux server"
-    case "$verb" in once|sleep|wake) exit 3 ;; esac
+    case "$verb" in once) exit 3 ;; sleep|wake) exit 1 ;; esac
     exit 0
 fi
 SOCKET=${server%%"$US"*}
@@ -661,7 +978,7 @@ allow_real=""
 [ -n "${AGENT_REFRESH_ALLOW_SOCKET:-}" ] && allow_real="$(resolved_path "$AGENT_REFRESH_ALLOW_SOCKET")"
 if [ -z "$sock_real" ] || { [ "$sock_real" != "$default_real" ] && [ "$sock_real" != "$allow_real" ]; }; then
     say "skip: not the default tmux server: ${SOCKET:-?}"
-    case "$verb" in once|sleep|wake) exit 3 ;; esac
+    case "$verb" in once) exit 3 ;; sleep|wake) exit 1 ;; esac
     exit 0
 fi
 
@@ -671,12 +988,19 @@ fi
 # either side of a delegation (the links, not their state).
 FAMILY="#{?#{||:#{@agent_child},#{@agent_parent}},delegated-child,#{?#{@agent_kids},delegating,}}"
 HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents scratch btop-popup pending #{@space_hidden_sessions} }},1,0}"
-ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_since}${US}#{@agent_key}${US}${FAMILY}${US}#{@agent_asleep}${US}#{@agent_woke}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
+# Sleep's family sides (docs/agent-sleep.md "Families"): a CHILD has a link
+# up or an agent-spawn id, a PARENT children of its own (or under a child).
+SIDES="#{?#{||:#{@agent_child},#{||:#{@agent_parent},#{@agent_spawn_id}}},1,}${US}#{?#{||:#{@agent_kids},#{@agent_kids_sub}},1,}${US}#{@agent_spawn_id}"
+ROW_FMT="#{window_id}${US}#{session_name}${US}${HIDDEN}${US}#{@space_home}${US}#{window_panes}${US}#{window_linked_sessions}${US}#{window_active_clients}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_tty}${US}#{@agent_kind}${US}#{@agent_harness}${US}#{@agent_since}${US}#{@agent_key}${US}${FAMILY}${US}#{@agent_asleep}${US}#{@agent_woke}${US}${SIDES}${US}#{?#{@agent_summary},#{@agent_summary},#{window_name}}"
 
 all_rows() { tmux list-windows -a -F "$ROW_FMT" 2>/dev/null; }
 row_of() { all_rows | awk -F"$US" -v w="$1" '$1 == w { print; exit }'; }
 parse_row() {
-    IFS="$US" read -r r_win r_sess r_hidden r_home r_panes r_linked r_clients r_pane r_ppid _ r_kind r_harness r_since r_key r_family r_asleep r_woke r_title <<<"$1"
+    IFS="$US" read -r r_win r_sess r_hidden r_home r_panes r_linked r_clients r_pane r_ppid _ r_kind r_harness r_since r_key r_family r_asleep r_woke r_child r_parent r_spawn r_title <<<"$1"
+    # The kind sleep knows it as (closed-tabs.sh's tool name; abby is its
+    # own: a claude kind with @agent_harness abby).
+    r_skind=$r_kind
+    [ "$r_kind" = claude ] && [ "$r_harness" = abby ] && r_skind=abby
     # Sleep dates idle time by the epoch of any stamp, whatever its word, as
     # long as agent-status shows idle, or by the last wake (@agent_woke, the
     # engine's own stamp) when that is later (docs/agent-sleep.md).
@@ -738,9 +1062,20 @@ row_ok() {
     [ -z "$r_home" ] || { no "a home tab"; return 1; }
     [ "$r_panes" = 1 ] || { no "split tab"; return 1; }
     [ "${r_linked:-1}" -le 1 ] 2>/dev/null || { no "linked into several sessions"; return 1; }
-    [ "$r_kind" = claude ] || { no "not Claude Code (${r_kind:-no agent})"; return 1; }
-    case "$r_harness" in ''|claude) ;; *) no "harness $r_harness"; return 1 ;; esac
-    [ -z "$r_family" ] || { no "$r_family"; return 1; }
+    if [ "$MODE" = sleep ]; then
+        # Every harness the workspace knows (docs/agent-sleep.md "Harnesses");
+        # a family member by its own rules (sleep_status).
+        case "$r_skind" in
+            claude|abby|codex|opencode|grok|copilot|agy) ;;
+            '') no "no agent"; return 1 ;;
+            *) no "not an agent sleep knows (${r_skind})"; return 1 ;;
+        esac
+        case "$r_harness" in ''|claude|abby|"$r_kind") ;; *) no "harness $r_harness"; return 1 ;; esac
+    else
+        [ "$r_kind" = claude ] || { no "not Claude Code (${r_kind:-no agent})"; return 1; }
+        case "$r_harness" in ''|claude) ;; *) no "harness $r_harness"; return 1 ;; esac
+        [ -z "$r_family" ] || { no "$r_family"; return 1; }
+    fi
     # Asleep (agent-sleep): no process to restart, and nothing to sleep again.
     [ -z "$r_asleep" ] || { no "asleep"; return 1; }
     if [ "$MODE" = sleep ]; then
@@ -750,6 +1085,8 @@ row_ok() {
         if [ "$force_idle" = 0 ] && [ "$r_sidle" -lt "$SLEEP_MIN" ]; then
             no "idle under $(fmt_secs "$SLEEP_MIN")${PRESSED:+ (memory pressure)}"; return 1
         fi
+        sleep_status "$r_win"
+        return
     else
         [ "${r_clients:-1}" = 0 ] || { no "on screen"; return 1; }
         [ -n "$r_epoch" ] || { no "idle since when is unknown"; return 1; }
@@ -758,6 +1095,34 @@ row_ok() {
         fi
     fi
     status_ok "$r_win"
+}
+# Sleep's state rules, ONE agent-status batch (--deep): show=idle and
+# safe_to_close as status_ok, and the family's (docs/agent-sleep.md
+# "Families"): a child only once its spawn's turn is final and done
+# (final_for_spawn), a parent only while no child of its family is busy
+# (family_busy 0). Never derived here; missing or odd: refused. (r_child,
+# r_parent: parse_row.)
+sleep_status() {   # <window>
+    local out l n=0 lines
+    lines=$(printf '%s show=idle\n%s safe_to_close\n%s final_for_spawn\n%s family_busy\n' "$1" "$1" "$1" "$1")
+    # shellcheck disable=SC2016  # the inner sh expands them
+    out=$(bounded 20 sh -c 'printf "%s\n" "$1" | "$2" batch --deep' _ "$lines" "$AS" 2>/dev/null) \
+        && [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" -ge 4 ] || { no "agent-status unavailable"; return 1; }
+    while IFS= read -r l; do
+        n=$((n + 1))
+        status_line "$l"
+        case "$n" in
+            1) case "$st_code" in 0) ;; 1) no "state ${st_value:-unset}"; return 1 ;; *) no "agent-status: $st_why"; return 1 ;; esac ;;
+            2) case "$st_code" in 0) ;; 1) no "$st_why"; return 1 ;; *) no "agent-status: $st_why"; return 1 ;; esac ;;
+            3) [ -z "$r_child" ] && continue
+               case "$st_code" in 0|1) ;; *) no "agent-status: $st_why"; return 1 ;; esac
+               [ "$st_value" = "done" ] || { no "a subagent whose job is not over (final_for_spawn ${st_value:-null}${st_why:+: $st_why})"; return 1; } ;;
+            4) [ -z "$r_parent" ] && continue
+               case "$st_code" in 0|1) ;; *) no "agent-status: $st_why"; return 1 ;; esac
+               [ "$st_value" = 0 ] || { no "a parent with a busy subagent (${st_why:-family_busy})"; return 1; } ;;
+        esac
+    done <<<"$out"
+    return 0
 }
 fmt_secs() { if [ $(($1 % 3600)) = 0 ]; then printf '%dh' $(($1 / 3600)); else printf '%dm' $(($1 / 60)); fi; }
 
@@ -788,10 +1153,10 @@ under() {   # <pid> <ancestor>
 }
 # The one registered Claude Code of <window>, under <pane pid> → s_*; 1 = none,
 # 2 = more than one, 3 = could not ask (never to be read as none).
-session_in() {
+session_in() {   # <window> <pane pid> [config dir: abby's]
     local rows pid sid ver status win cwd started pstart tp n=0
-    s_pid="" s_sid="" s_ver="" s_status="" s_cwd="" s_started="" s_pstart="" s_tp=""
-    rows=$(helper sessions 2>/dev/null) || return 3
+    s_pid="" s_sid="" s_ver="" s_status="" s_cwd="" s_started="" s_pstart="" s_tp="" s_tool=claude
+    rows=$(helper sessions ${3:+"$3"} 2>/dev/null) || return 3
     while IFS="$US" read -r pid sid ver status win _ cwd started pstart tp; do
         [ "$win" = "$1" ] || continue
         same_proc "$pid" "$pstart" && under "$pid" "$2" || continue
@@ -803,13 +1168,56 @@ session_in() {
     return 0
 }
 # Is <sid> held by any live Claude Code process? 0 yes, 1 no, 3 could not ask.
-sid_live() {
+# With a kind (sleep): abby's config dir for abby; for the other harnesses, no
+# registry to ask: any process whose argv names the id as a word (a resume's
+# own `resume <sid>`, `-r <sid>`…; an opencode, whose title hides its argv,
+# reads as not live).
+sid_live() {   # <sid> [kind]
     local rows pid sid pstart
-    rows=$(helper sessions 2>/dev/null) || return 3
+    case "${2:-claude}" in
+        claude|abby) ;;
+        *)  rows=$(ps -A -ww -o command= 2>/dev/null) || return 3
+            case $'\n'"$(printf '%s\n' "$rows" | tr '\t=' '  ' | sed 's/$/ /')" in *" $1 "*) return 0 ;; esac
+            return 1 ;;
+    esac
+    rows=$(helper sessions "$(kind_root "${2:-claude}")" 2>/dev/null) || return 3
     while IFS="$US" read -r pid sid _ _ _ _ _ _ pstart _; do
         [ "$sid" = "$1" ] && same_proc "$pid" "$pstart" && return 0
     done <<<"$rows"
     return 1
+}
+# A Claude Code kind's config dir (sessions, projects, settings).
+kind_root() { case "$1" in abby) printf '%s' "$HOME/.claude-abby" ;; *) printf '%s' "$HOME/.claude" ;; esac; }
+# closed-tabs.sh's name for the tool a sleep kind runs.
+kind_tool() { case "$1" in abby) printf claude ;; *) printf '%s' "$1" ;; esac; }
+
+# The one agent of <kind> in the pane (sleep) → s_* as session_in sets them
+# (s_tool: the tool found; s_ver, s_started, s_tp: Claude Code only). claude
+# and abby: their sessions files (session_in). The other harnesses have no
+# registry of their own: closed-tabs.sh's lookup of the pane (resume_cmd: the
+# process on its terminal, and its session from sources tied to that process
+# only) → s_pid, s_sid (may be empty: not resolved yet), s_cwd, s_pstart (its
+# lstart), and L_cmd, its resume command. 0 = an agent is there (another
+# tool: s_tool says), 1 = none, 2 = two, 3 = could not ask.
+agent_now() {   # <window> <pane> <pane pid> <kind>
+    local out tool apid sid cmd cwd live tty
+    s_live=""
+    case "$4" in
+        claude) session_in "$1" "$3"; return ;;
+        abby) session_in "$1" "$3" "$HOME/.claude-abby"; return ;;
+    esac
+    s_pid="" s_sid="" s_ver="" s_status="" s_cwd="" s_started="" s_pstart="" s_tp="" s_tool="" L_cmd=""
+    out=$(resume_cmd "$2") || return 3
+    case "$out" in *"$US"*) ;; *) return 3 ;; esac
+    IFS="$US" read -r tool apid sid cmd cwd live tty _ <<<"$out"
+    [ -n "$tool" ] || return 1
+    case "$apid" in ''|*[!0-9]*) return 3 ;; esac
+    under "$apid" "$3" || return 1
+    s_tool=$tool s_pid=$apid s_sid=$sid s_cwd=$cwd s_status=idle s_pstart=$(lstart "$apid") L_cmd=$cmd
+    # s_live: the session it has open now (live_sid); a sleep needs s_sid too.
+    s_live=$(live_sid "$tool" "$apid" "$tty" "$live")
+    [ -n "$s_pstart" ] || return 1
+    return 0
 }
 pane_shell() {   # <pane pid>: the shell's name, if it is one we can type to
     local w
@@ -887,7 +1295,12 @@ has_channel() {   # <pid>
 # --- the resume command ----------------------------------------------------------
 # closed-tabs.sh's own lookup, read-only in a subshell that has sourced it
 # (stash.sh's pin_dry_why does exactly this; `pinned-json` is a harmless verb
-# on the way in). Prints "<tool> US <pid> US <sid> US <cmd>".
+# on the way in). Prints "<tool> US <pid> US <sid> US <cmd> US <cwd>".
+# Every harness exactly as `close --pin` resolves it (do_close): only sources
+# tied to this process (agent_session with opencode's DB-by-cwd fallback off;
+# codex's thread from codex_tied_sid, the plugin's cli_args when only that
+# found it), the session's own cwd when it has one (grok, copilot, agy),
+# else the pane's.
 resume_cmd() {   # <pane>
     # shellcheck disable=SC2016  # the inner bash expands it
     bounded 30 bash -c '
@@ -897,17 +1310,76 @@ resume_cmd() {   # <pane>
         info=$(tmux display-message -p -t "$2" "#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_path}" 2>/dev/null)
         IFS="|" read -r pane_id pane_pid pane_tty cwd <<<"$info"
         [ -n "$pane_id" ] || exit 1
-        tool="" apid="" args="" copy="" sid="" cli_args="" model="" env_json="" scwd=""
+        tool="" apid="" args="" copy="" sid="" cli_args="" model="" env_json="" scwd="" cmd=""
         snap=$(agent_snapshot "$pane_pid" "$pane_tty")
         [ -n "$snap" ] && IFS=$'"'\\x1f'"' read -r tool apid args copy <<<"$snap"
-        if [ "$tool" = claude ]; then
+        if [ -n "$tool" ]; then
             sess=$(agent_session "$tool" "$apid" "$args" "$cwd" "$copy" 0)
             [ -n "$sess" ] && IFS=$'"'\\x1f'"' read -r sid cli_args model env_json scwd <<<"$sess"
+            if [ "$tool" = codex ]; then
+                tied=""
+                declare -F codex_tied_sid >/dev/null && tied=$(codex_tied_sid "$apid" "$pane_id" "$pane_tty")
+                if [ -n "$tied" ] && [ -z "$sid" ]; then
+                    cli_args="" model="" env_json="{}"
+                    declare -F plugin_cli_args >/dev/null && cli_args=$(plugin_cli_args codex "$args")
+                fi
+                sid=$tied
+            fi
+            [ -n "$scwd" ] && [ -d "$scwd" ] && cwd=$scwd
             cmd=$(build_cmd "$tool" "$sid" "$cli_args" "$model" "$env_json")
         fi
         [ -n "$copy" ] && [ -d "$copy" ] && rm -rf "$copy"
-        printf "%s\x1f%s\x1f%s\x1f%s\n" "$tool" "$apid" "$sid" "${cmd:-}"
+        # codex: its tracker record alone (live_sid: the other harnesses).
+        live=""
+        [ "$tool" = codex ] && declare -F codex_tied_sid >/dev/null \
+            && live=$(CODEX_TIED_SOURCES=tracker codex_tied_sid "$apid" "$pane_id" "$pane_tty")
+        printf "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n" "$tool" "$apid" "$sid" "${cmd:-}" "$cwd" "$live" "$pane_tty"
     ' _ "$CLOSED_TABS_SH" "$1" 2>/dev/null
+}
+# The session a non-Claude harness has OPEN now, from the one source of each
+# that follows a switch inside its TUI (/new, /resume), → stdout; nothing when
+# it has none, or two. close --pin's lookup (resume_cmd) also falls back to
+# what the agent was LAUNCHED on (argv) or to a record refiled only at a
+# session's start or stop: right for reopening a closed tab, wrong for a tab
+# that will be resumed in place. A sleep needs both to agree.
+#   codex:    codex-session-track's record (resume_cmd's 6th field), which the
+#             tracker rewrites on /new and /resume.
+#   grok:     ~/.grok/active_sessions.json's entry for the pid, which grok
+#             itself rewrites on /new and /resume.
+#   copilot:  the CLI's own session-state/<id>/inuse.<pid>.lock, held by a
+#             copilot process on the pane's terminal (the Homebrew build runs
+#             the CLI under a supervisor of the same name) for the session it
+#             has open; exactly one.
+#   agy:      the presence/<id>.lock the agy process holds open (lsof), the
+#             conversation it has open; exactly one.
+#   opencode: none. Its tracker plugin writes the last session with ANY event
+#             (a subagent's child session too), and opening another session
+#             in the TUI writes nothing: refused.
+live_sid() {   # <tool> <pid> <pane tty> <codex tracker sid>
+    local pids f q ids=""
+    case "$1" in
+        codex) printf '%s' "$4" ;;
+        grok)
+            f="${GROK_HOME:-$HOME/.grok}/active_sessions.json"
+            [ -s "$f" ] || return 0
+            jq -r --arg pid "$2" '(if type == "array" then . else [] end)
+                | map(select((.pid | tostring) == $pid)) | last // {} | .session_id // empty' "$f" 2>/dev/null ;;
+        copilot)
+            pids=" $(ps -t "${3#/dev/}" -o pid=,command= 2>/dev/null \
+                | awk '{ a = $2; sub(/.*\//, "", a); if (a == "copilot") printf "%s ", $1 }')"
+            for f in "${COPILOT_HOME:-$HOME/.copilot}"/session-state/*/inuse.*.lock; do
+                [ -e "$f" ] || continue
+                q=${f##*/inuse.}; q=${q%.lock}
+                case "$pids" in *" $q "*) ;; *) continue ;; esac
+                f=${f%/inuse.*}; f=${f##*/}
+                case " $ids " in *" $f "*) ;; *) ids="$ids${ids:+ }$f" ;; esac
+            done
+            case "$ids" in *' '*|'') ;; *) printf '%s' "$ids" ;; esac ;;
+        agy)
+            ids=$(lsof -a -p "$2" -Fn 2>/dev/null \
+                | sed -n 's#^n.*/antigravity-cli/presence/\([0-9A-Fa-f-]*\)\.lock$#\1#p' | sort -u)
+            case "$ids" in *[[:space:]]*|'') ;; *) printf '%s' "$ids" ;; esac ;;
+    esac
 }
 # Text typed but not sent? stash.sh's own test (its `count` verb runs on the
 # way in, harmlessly). 0 = yes, or cannot tell.
@@ -916,6 +1388,22 @@ has_unsent() {   # <pane>
     bounded 20 bash -c 'source "$1" count >/dev/null 2>&1; declare -F has_unsent_input >/dev/null || exit 0; has_unsent_input "$2"' \
         _ "$STASH_SH" "$1" 2>/dev/null
     case $? in 1) return 1 ;; *) return 0 ;; esac
+}
+# The composer of a codex, opencode, grok, copilot or agy TUI read EMPTY from
+# the screen (helper box: tmux-mcp's per-harness readers). 1 = WHY: a draft,
+# or it cannot be told (never guessed empty).
+box_empty() {   # <pane> <kind>
+    local tmp cur out rc
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-sleep-box.XXXXXX") || { no "can't read $2's composer"; return 1; }
+    cur=$(tmux display-message -p -t "$1" '#{cursor_x},#{cursor_y},#{cursor_flag},#{pane_in_mode}' 2>/dev/null) \
+        && tmux capture-pane -e -p -t "$1" >"$tmp" 2>/dev/null || { rm -f "$tmp"; no "can't read $2's composer: its screen could not be captured"; return 1; }
+    out=$(helper box "$2" "$tmp" "$cur" 2>/dev/null); rc=$?
+    rm -f "$tmp"
+    case "$rc" in
+        0) return 0 ;;
+        3) no "unsent text in the agent's composer"; return 1 ;;
+        *) no "can't read $2's composer${out:+: $out}"; return 1 ;;
+    esac
 }
 # "draft": all but the composer (STASH_CHECK_ALLOW_DRAFT, `check` only).
 stash_check() {   # <window> [draft]: silent 0 = clear; else WHY
@@ -1032,6 +1520,30 @@ judge_process() {
         c_draft=1
     fi
 
+    # Sleep, a harness other than Claude Code (agent_now found it, s_*, L_cmd):
+    # its composer read empty (stash.sh reads Claude's only), and its resume
+    # command its own, ending in the session it was tied to. It has no
+    # in-process timers we know of (ScheduleWakeup, crons, Monitors are Claude
+    # Code's), so no scan.
+    case "$MODE:$r_skind" in
+        sleep:claude|sleep:abby|refresh:*) ;;
+        *)
+            box_empty "$r_pane" "$r_skind" || return 1
+            [ "$s_tool" = "$r_skind" ] || { no "no $r_skind found in the pane"; return 1; }
+            [ -n "$s_sid" ] || { no "couldn't tie its $r_skind session to this tab"; return 1; }
+            # The session it would resume is the one it has open (live_sid), not
+            # the one it was launched on before a /new or /resume.
+            [ -n "$s_live" ] && [ "$s_live" = "$s_sid" ] \
+                || { no "can't tie its $r_skind session to what is on screen (${s_live:-no live source}; lookup $s_sid)"; return 1; }
+            c_cmd=$L_cmd
+            case "$r_skind:$c_cmd" in
+                codex:*" resume '$s_sid'"|opencode:*" -s '$s_sid'"|grok:*" -r '$s_sid'"|copilot:*" --resume '$s_sid'"|agy:*" --conversation '$s_sid'") ;;
+                *) no "no resume command of $r_skind's own: ${c_cmd:-none}"; return 1 ;;
+            esac
+            case "$c_cmd$s_cwd" in *[[:cntrl:]]*) no "control characters in the resume command"; return 1 ;; esac
+            return 0 ;;
+    esac
+
     tp=$s_tp
     [ -n "$tp" ] || { no "its transcript is not under its directory (--resume would miss it)"; return 1; }
     out=$(helper scan "$tp" "${s_started:-0}" "$(now)" 2>/dev/null); rc=$?
@@ -1050,10 +1562,21 @@ judge_process() {
 
     # Resolved BEFORE the kill: Claude Code deletes its own records as it exits.
     out=$(resume_cmd "$r_pane")
-    IFS="$US" read -r tool apid sid c_cmd <<<"$out"
+    IFS="$US" read -r tool apid sid c_cmd _ <<<"$out"
     [ "$tool" = claude ] || { no "no agent found in the pane"; return 1; }
     [ "$apid" = "$s_pid" ] || { no "the pane's agent is pid ${apid:-?}, its session file says $s_pid"; return 1; }
     [ "$sid" = "$s_sid" ] || { no "session ids disagree (${sid:-none} / $s_sid)"; return 1; }
+    # abby (sleep only): closed-tabs.sh resumes it through abby, which
+    # rebuilds its settings, model, effort and gateway guard itself (no
+    # --model of ours, no flags to check).
+    if [ "$MODE:$r_skind" = sleep:abby ]; then
+        case "$c_cmd" in
+            *"command abby --resume '$sid'"|*"command abby "*" --resume '$sid'") ;;
+            *) no "no resume command of abby's own: ${c_cmd:-none}"; return 1 ;;
+        esac
+        case "$c_cmd$s_cwd" in *[[:cntrl:]]*) no "control characters in the resume command"; return 1 ;; esac
+        return 0
+    fi
     case "$c_cmd" in
         *"command claude "*" --resume '$sid'"|*"command claude --resume '$sid'") ;;
         *) no "no resume command of Claude Code's own"; return 1 ;;
@@ -1526,12 +2049,20 @@ last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
     parse_row "$(row_of "$1")"
     [ "$r_win" = "$1" ] && [ "$r_pane" = "$2" ] || { no "the tab changed"; return 1; }
     row_ok || return 1
-    session_in "$1" "$3" && [ "$s_pid" = "$4" ] && [ "$s_sid" = "$6" ] || { no "its session changed"; return 1; }
+    if [ "$MODE" = sleep ]; then
+        agent_now "$1" "$2" "$3" "$r_skind" && [ "$s_pid" = "$4" ] && [ "$s_sid" = "$6" ] || { no "its session changed"; return 1; }
+        case "$r_skind" in claude|abby) ;; *) [ "$s_live" = "$6" ] || { no "its session changed"; return 1; } ;; esac
+    else
+        session_in "$1" "$3" && [ "$s_pid" = "$4" ] && [ "$s_sid" = "$6" ] || { no "its session changed"; return 1; }
+    fi
     case "$s_status" in idle|shell) ;; *) no "session status $s_status"; return 1 ;; esac
     if [ -n "$c_draft" ]; then
         [ "$r_idle" -ge "$DRAFT_IDLE" ] || { no "unsent text in the agent's composer"; return 1; }
     else
-        has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; }
+        case "$MODE:$r_skind" in
+            sleep:claude|sleep:abby|refresh:*) has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; } ;;
+            *) box_empty "$2" "$r_skind" || return 1 ;;
+        esac
     fi
     # The state: row_ok's agent-status batch above, moments ago (no second call).
     local on
@@ -1768,14 +2299,17 @@ stop() {
 }
 
 # --- sleep ---------------------------------------------------------------------------
-# Agent sleep (docs/agent-sleep.md): an idle Claude Code tab's PROCESS ends, its
-# tab stays. Refresh's first half (judge_process, the record, last_look,
-# SIGTERM, the shell back at its prompt), then one line typed there:
+# Agent sleep (docs/agent-sleep.md): an idle agent tab's PROCESS ends, its tab
+# stays. Every harness the workspace knows (claude, abby, codex, opencode, grok,
+# copilot, agy), each only where its session, composer and return can all be
+# read (agent_now, box_empty). Refresh's first half (judge_process, the record,
+# last_look, SIGTERM, the shell back at its prompt), then one line typed there:
 #   <viewer> sleep-view --record <rec> && clear && cd <cwd> && <resume>
-# The viewer shows the last screen until Space Space (or `wake`: SIGUSR1), and
-# exits 0: the shell runs the rest, the resume. Window option @agent_asleep =
-# "<epoch> claude <sid>" marks it from before the kill until the agent is back
-# (the indicator's SessionStart unsets it; so do `wake --wait` and the sweep).
+# (a subagent's: `&& { <resume>; <agent-spawn's exit tail>; }`). The viewer
+# shows the last screen until Space Space (or `wake`: SIGUSR1), and exits 0:
+# the shell runs the rest, the resume. Window option @agent_asleep = "<epoch>
+# <kind> <sid>" marks it from before the kill until the agent is back (the
+# indicator's start hooks unset it; so do `wake --wait` and the sweep).
 # The record agent-sleep/<sid>.json (0600) is the journal: written before the
 # kill, removed once the woken agent is seen. Keyed by session id, since
 # window ids change over a tmux restart (`restore`).
@@ -1791,7 +2325,8 @@ VIEWER_TICKS=40      # 0.25 s each: the viewer up once its line is typed
 FAILED_DAYS=7        # a given-up record (its resume command) is kept so long
 WAKE_LOCK=${AGENT_SLEEP_WAKE_LOCK:-45}            # s `wake` waits for the lock before typing
 SERVER_SETTLE=${AGENT_SLEEP_SERVER_SETTLE:-600}   # s a new server is given for `restore`
-X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at"
+X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd tail spawn line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at"
+SPAWN_BIN="${AGENT_SPAWN_BIN:-$HOME/.local/bin/agent-spawn}"
 
 x_load() {   # <record> → x_*; 1 = unreadable or incomplete, 3 = could not ask
     local f out rc
@@ -1827,18 +2362,76 @@ viewer_ok() {
 # The leading space keeps it out of the shell's history (as resume_line). The
 # viewer exits 0 only for a wake, so `<record>.woke` (its mtime) says one
 # happened: the sweep tells a failed wake from a viewer that died that way.
-sleep_line() {   # <record> <cwd> <resume>
+# A subagent's resume carries agent-spawn's exit tail (spawn_tail) in one
+# group with it, `{ <resume>; <tail>; }`: the tail gets the resume's own $?
+# (a woken child that later really exits is recorded), and a viewer that
+# ends any other way (exit 1) runs neither.
+sleep_line() {   # <record> <cwd> <resume> [tail]
     printf ' %s sleep-view --record %s && touch %s && clear && cd %s && %s' "$(squote "$VIEWER")" "$(squote "$1")" \
-        "$(squote "$1.woke")" "$(squote "$2")" "$3"
+        "$(squote "$1.woke")" "$(squote "$2")" "$(resume_run "$3" "${4:-}")"
+}
+# `wake` with no viewer up: the sleep line's tail, its `touch <record>.woke`
+# included (a wake happened: the sweep's grace, agent-spawn's `_exited`).
+wake_line() {   # <record> <cwd> <resume> [tail]
+    printf ' touch %s && clear && cd %s && %s' "$(squote "$1.woke")" "$(squote "$2")" "$(resume_run "$3" "${4:-}")"
+}
+resume_run() {   # <resume> [tail]
+    if [ -n "${2:-}" ]; then printf '{ %s; %s; }' "$1" "$2"; else printf '%s' "$1"; fi
+}
+# The shell snippet agent-spawn's launch line ends with, for spawn <id>
+# (`agent-spawn _tail ID`; one that does not answer, or answers oddly: built
+# here the way its launch_line builds it) → TAIL, without a leading `;`.
+# 1 = WHY: no id of agent-spawn's shape, or no agent-spawn to record it.
+spawn_tail() {   # <spawn id>
+    local out t
+    TAIL=""
+    case "$1" in s-*) ;; *) no "a subagent with no agent-spawn id (its exit could not be recorded)"; return 1 ;; esac
+    case "${1#s-}" in ''|*[!a-z0-9]*) no "a subagent with an odd agent-spawn id: $1"; return 1 ;; esac
+    [ -x "$SPAWN_BIN" ] || { no "no agent-spawn ($SPAWN_BIN): a woken subagent's exit could not be recorded"; return 1; }
+    out=$(bounded 10 "$SPAWN_BIN" _tail "$1" 2>/dev/null) || out=""
+    t=$out
+    while :; do case "$t" in ' '*|';'*) t=${t#?} ;; *) break ;; esac; done
+    while :; do case "$t" in *' '|*';') t=${t%?} ;; *) break ;; esac; done
+    case "$t" in *[[:cntrl:]]*) t="" ;; *_exited*"$1"*) ;; *) t="" ;; esac
+    [ -n "$t" ] || t="command $(squote "$SPAWN_BIN") _exited $(squote "$1") \$?"
+    TAIL=$t
 }
 # A session id that may become a path: no slash, no leading dot, no "..".
 sid_ok() {
     case "$1" in [A-Za-z0-9]*) ;; *) return 1 ;; esac
-    case "$1" in *[!A-Za-z0-9._-]*|*..*) return 1 ;; esac
+    case "$1" in *[!A-Za-z0-9_-]*) return 1 ;; esac
 }
 # A wake was seen in the loaded record's window: @agent_woke dates its idle
 # clock from now (parse_row), whatever SessionStart did or did not restamp.
 woke_stamp() { tmux set-option -w -t "$x_window" @agent_woke "$(date +%s)" >/dev/null 2>&1; return 0; }
+# Every process on a terminal but <pane pid> (its shell), one "<pid> <lstart>"
+# line each (the start time: a reused pid is another process).
+tty_procs() {   # <pane tty> <pane pid>
+    local t=${1#/dev/} out
+    case "$t" in ''|*/*|*[!A-Za-z0-9]*) return 1 ;; esac
+    out=$(LC_ALL=C ps -t "$t" -o pid= -o lstart= 2>/dev/null) || return 1
+    printf '%s\n' "$out" | awk -v sh="$2" '$1 != sh && $1 ~ /^[0-9]+$/ { p = $1; $1 = ""; sub(/^ +/, ""); print p " " $0 }'
+}
+# T_PROCS's processes still on T_TTY: their pids, space-separated.
+tty_left() {
+    local now line out=""
+    [ -n "${T_PROCS:-}" ] || return 0
+    now=$(tty_procs "$T_TTY" "$x_pane_pid") || return 0
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        printf '%s\n' "$now" | grep -Fxq -- "$line" && out="$out${out:+ }${line%% *}"
+    done <<<"$T_PROCS"
+    printf '%s' "$out"
+}
+# <pid> and every process under it, one pid a line.
+tree_pids() {
+    ps -A -o pid= -o ppid= 2>/dev/null | awk -v root="$1" '
+        { kids[$2] = kids[$2] " " $1 }
+        END {
+            q[++e] = root
+            for (s = 1; s <= e; s++) { print q[s]; n = split(kids[q[s]], c, " "); for (j = 1; j <= n; j++) q[++e] = c[j] }
+        }'
+}
 # KB resident in <pid> and everything under it.
 tree_rss() {
     ps -A -o pid= -o ppid= -o rss= 2>/dev/null | awk -v root="$1" '
@@ -1863,6 +2456,29 @@ viewer_in() {   # <pane pid> [record]
     [ -z "${2:-}" ] || case "$cmd" in *"$2"*) ;; *) return 1 ;; esac
     VPID=$fg
 }
+# An argv that names the loaded record's session as a word (`--resume <sid>`,
+# `resume <sid>`, `-r <sid>`, `--conversation=<sid>`…).
+names_sid() {   # <argv>
+    case " $(printf '%s' "$1" | tr '\t=' '  ') " in *" $x_sid "*) return 0 ;; esac
+    return 1
+}
+# The agent agent_now found (s_*) is the loaded record's conversation, back:
+# of its kind (abby and claude both run claude) and its session id, or, a
+# compaction or a /new giving a new id, launched to resume that id. Only an
+# opencode (its title hides its argv) whose session is not resolved yet, under
+# a new pid, after a wake was issued (woke_seen, or <record>.woke since the
+# sleep), counts as the line's own resume: any other unresolved agent may be
+# one Mack started by hand, and taking it for ours would drop the record.
+x_ours() {
+    local wk
+    [ "$s_tool" = "$(kind_tool "${x_kind:-claude}")" ] || return 1
+    [ -n "$s_sid" ] && [ "$s_sid" = "$x_sid" ] && return 0
+    names_sid "$(ps -ww -o command= -p "$s_pid" 2>/dev/null)" && return 0
+    [ "${x_kind:-}" = opencode ] && [ -z "$s_sid" ] && [ "$s_pid" != "$x_pid" ] || return 1
+    [ -n "$x_woke_seen" ] && return 0
+    wk=$(stat -f %m "$SLEEP_DIR/$x_sid.json.woke" 2>/dev/null) || return 1
+    [ "$wk" -ge "${x_slept_at:-0}" ] 2>/dev/null
+}
 # The loaded record's marker off its tab, if it is still that one.
 unmark() {
     local mk
@@ -1876,20 +2492,28 @@ sleep_drop() {   # <record>: it and its snapshot gone
     rm -f "$TOASTS/asleep-${x_window#@}"
 }
 # The saved options back (the backstop for a SessionEnd that cleared them),
-# while the tab is still asleep. One tmux command list.
+# while the tab is still asleep: the guard and the writes are ONE tmux command
+# (if-shell -F on the marker), so a woken agent whose start unset the marker
+# in between never has its fresh @agent_since or state overwritten.
 put_opts() {
-    local o v set=()
-    [ -n "$(tmux show-options -wqv -t "$x_window" @agent_asleep 2>/dev/null)" ] || return 0
+    local o v cmds=""
+    case "$x_window" in @*[!0-9]*|@|'') return 0 ;; @*) ;; *) return 0 ;; esac
     while IFS= read -r -d $'\x1e' o; do
         v=${o#*"$US"}; o=${o%%"$US"*}
         [ -n "$o" ] && [ -n "$v" ] || continue
-        # An argument ending in ; would end the tmux command (restore_opts).
-        case "$v" in *';') v="${v%;}\\;" ;; esac
-        [ "${#set[@]}" -gt 0 ] && set+=(';')
-        set+=(set-option -w -t "$x_window" -- "$o" "$v")
+        case "$o" in @[A-Za-z0-9_]*) ;; *) continue ;; esac
+        case "$o" in *[!A-Za-z0-9_@-]*) continue ;; esac
+        cmds="$cmds${cmds:+ ; }set-option -w -t $x_window -- $o $(tq "$v")"
     done < <(printf '%s\x1e' "$x_opts")
-    [ "${#set[@]}" -gt 0 ] && tmux "${set[@]}" >/dev/null 2>&1
+    [ -n "$cmds" ] && tmux if-shell -F -t "$x_window" '#{@agent_asleep}' "$cmds" >/dev/null 2>&1
     return 0
+}
+# One word for tmux's command parser (a command string, as if-shell takes):
+# double-quoted, its \ " $ escaped (a ; or # inside quotes is plain text).
+tq() {
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//\$/\\\$}
+    printf '"%s"' "$s"
 }
 # Given up on the loaded record: the marker goes, the record stays (with its
 # resume command, FAILED_DAYS), and Mack is told how to bring it back.
@@ -1907,18 +2531,38 @@ sleep_fail() {   # <record> <why> [title] [running]
 # judge_process's: refresh's own guards, minus its version rule.
 sleep_judge() {
     local rc
-    c_cmd="" c_draft="" c_why=""
+    c_cmd="" c_draft="" c_why="" c_tail=""
     viewer_ok || return 1
     row_ok || return 1
-    session_in "$r_win" "$r_ppid"; rc=$?
-    case "$rc" in
-        1) no "no registered Claude Code process"; return 1 ;;
-        2) no "two Claude Code processes"; return 1 ;;
-        3) no "the session files could not be read"; return 1 ;;
+    case "$r_skind" in claude|abby) kind_tick "$r_skind" || return 1 ;; esac
+    agent_now "$r_win" "$r_pane" "$r_ppid" "$r_skind"; rc=$?
+    case "$r_skind:$rc" in
+        claude:1|abby:1) no "no registered Claude Code process"; return 1 ;;
+        *:1) no "no $r_skind process in the pane"; return 1 ;;
+        *:2) no "two Claude Code processes"; return 1 ;;
+        claude:3|abby:3) no "the session files could not be read"; return 1 ;;
+        *:3) no "its process could not be looked up"; return 1 ;;
     esac
     case "$s_status" in idle|shell) ;; *) no "session status ${s_status:-unknown}"; return 1 ;; esac
     [ -e "$(journal_of "$r_win")" ] && { no "an agent-refresh restart is in flight"; return 1; }
+    # A subagent's typed line ends with agent-spawn's exit tail (sleep_line).
+    if [ -n "$r_child" ]; then spawn_tail "$r_spawn" || return 1; c_tail=$TAIL; fi
     judge_process
+}
+# Claude Code's own reasons no tab of that config dir may sleep now (helper
+# claudetick: a resume that would stop at a dialog, opusplan), asked once a
+# run per kind. 1 = WHY.
+KT_claude="" KT_abby="" KT_claude_done="" KT_abby_done=""
+kind_tick() {   # <claude|abby>
+    local why
+    if [ "$1" = abby ]; then
+        [ -n "$KT_abby_done" ] || { KT_abby=$(helper claudetick "$HOME/.claude-abby" 2>/dev/null) || KT_abby="its own checks failed"; KT_abby_done=1; }
+        why=$KT_abby
+    else
+        [ -n "$KT_claude_done" ] || { KT_claude=$(helper claudetick "$HOME/.claude" 2>/dev/null) || KT_claude="its own checks failed"; KT_claude_done=1; }
+        why=$KT_claude
+    fi
+    [ -z "$why" ] || { no "$why"; return 1; }
 }
 
 # Put the judged window to sleep (r_*, s_*, c_cmd). 0 asleep, 3 refused at the
@@ -1948,8 +2592,9 @@ sleep_one() {
         rm -f "$snap"; no "its screen could not be captured"; return 3
     fi
     now=$(date +%s)
-    if ! { helper sset "$rec" sid "$s_sid" kind claude window "$win" pane "$r_pane" pane_pid "$r_ppid" pid "$pid" \
-            pstart "$s_pstart" server "$SERVER_START" cwd "$s_cwd" cmd "$c_cmd" line "$(sleep_line "$rec" "$s_cwd" "$c_cmd")" \
+    if ! { helper sset "$rec" sid "$s_sid" kind "$r_skind" window "$win" pane "$r_pane" pane_pid "$r_ppid" pid "$pid" \
+            pstart "$s_pstart" server "$SERVER_START" cwd "$s_cwd" cmd "$c_cmd" tail "$c_tail" spawn "${c_tail:+$r_spawn}" \
+            line "$(sleep_line "$rec" "$s_cwd" "$c_cmd" "$c_tail")" \
             slept_at "$now" idle_since "$r_sepoch" rss_kb "$rss" title "$r_title" cols "${wh% *}" rows "${wh#* }" \
             snapshot "$snap" phase killing typed 0 told "" woke_seen "" failed "" failed_at "" ${kv[@]+"${kv[@]}"} >/dev/null 2>&1 \
             && x_load "$rec"; }; then
@@ -1958,29 +2603,58 @@ sleep_one() {
     if ! last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"; then
         rm -f "$rec" "$snap"; no "changed at the last moment: $WHY"; return 3
     fi
+    # What the kill must end: every process on its terminal but the shell, all
+    # of them the agent or under it (copilot's Homebrew build runs its CLI
+    # under a supervisor; a child left on the terminal would draw over the
+    # viewer). Anything else there (a job of the shell's) would outlive it.
+    T_TTY=$(tmux display-message -p -t "$r_pane" '#{pane_tty}' 2>/dev/null)
+    T_PROCS=$(tty_procs "$T_TTY" "$r_ppid") || { rm -f "$rec" "$snap"; no "its terminal's processes could not be listed"; return 3; }
+    local tree line foreign=""
+    tree=" $(tree_pids "$pid" | tr '\n' ' ') "
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$tree" in *" ${line%% *} "*) ;; *) foreign="$foreign ${line%% *}" ;; esac
+    done <<<"$T_PROCS"
+    [ -z "$foreign" ] || { rm -f "$rec" "$snap"; no "other processes on its terminal (pid$foreign)"; return 3; }
     # The marker after the last look (agent-status reads a marked tab as asleep,
     # which would answer that look for it), and nothing but the kill after it.
-    if ! tmux set-option -w -t "$win" @agent_asleep "$now claude $s_sid" >/dev/null 2>&1; then
+    if ! tmux set-option -w -t "$win" @agent_asleep "$now $r_skind $s_sid" >/dev/null 2>&1; then
         rm -f "$rec" "$snap"; no "its marker could not be set"; return 3
     fi
+    # SIGTERM for every harness, as closed-tabs.sh's close sends it (never -9).
     kill -TERM "$pid" 2>/dev/null
     xset "$rec" phase signalled
-    say "sleeping $win ($x_title): pid $pid, session $x_sid, $((rss / 1024)) MB"
+    say "sleeping $win ($x_title): $x_kind, pid $pid, session $x_sid, $((rss / 1024)) MB"
     sleep_settle "$rec"
 }
-# The loaded record's agent was told to end: its shell's prompt, the options,
-# the line, the viewer. 0 asleep, 1 failed, 2 left for the sweep.
+# The loaded record's agent was told to end: every process the kill was for
+# gone from its terminal (T_PROCS), its shell's prompt, the options, the line,
+# the viewer. 0 asleep, 1 failed, 2 left for the sweep.
 sleep_settle() {   # <record>
-    local i=0 ok=0 any="" on
+    local i=0 ok=0 any="" on left
     [ "$verb" = sleep ] && any=any   # by hand: on screen too
     j_window=$x_window j_pane=$x_pane j_pane_pid=$x_pane_pid j_line=$x_line j_sid=$x_sid
     while [ "$ok" -lt 3 ]; do
         if [ "$i" -ge "$EXIT_TICKS" ]; then
-            if kill -0 "$x_pid" 2>/dev/null; then say "$x_window: it has not exited after $((EXIT_TICKS / 4))s (pid $x_pid); the sweep looks again"
-            else say "$x_window: its pane is not at a prompt after $((EXIT_TICKS / 4))s; the sweep looks again"; fi
+            left=$(tty_left)
+            if kill -0 "$x_pid" 2>/dev/null; then
+                # It ignores (or is slow to take) SIGTERM: undone here, never
+                # -9 and never typed, so the tab is not shown asleep (and
+                # every wake failing) while its agent runs. Nothing to tell.
+                put_opts; unmark; sleep_drop "$1"
+                say "$x_window: it did not exit on SIGTERM in $((EXIT_TICKS / 4))s (pid $x_pid); left awake, marker and record removed"
+                return 1
+            elif [ -n "$left" ]; then
+                # The agent ended, something it ran did not: never typed over.
+                # Given up with its resume command (the record stays).
+                put_opts
+                sleep_fail "$1" "processes still on its terminal after SIGTERM (pid $left)"
+                return 1
+            fi
+            say "$x_window: its pane is not at a prompt after $((EXIT_TICKS / 4))s; the sweep looks again"
             return 2
         fi
-        if kill -0 "$x_pid" 2>/dev/null; then ok=0
+        if kill -0 "$x_pid" 2>/dev/null || [ -n "$(tty_left)" ]; then ok=0
         elif at_prompt "$x_pane" "$x_pane_pid" "$x_window"; then ok=$((ok + 1))
         else
             ok=0
@@ -2028,9 +2702,9 @@ sleep_check() {   # <record> (x_*, the window that carries its marker)
     [ -z "$wk" ] && [ -e "$1.woke" ] && wk=$(stat -f %m "$1.woke" 2>/dev/null)
     case "$wk" in *[!0-9]*) wk="" ;; esac
     j_window=$x_window j_pane=$x_pane j_pane_pid=$x_pane_pid j_line=$x_line j_sid=$x_sid
-    session_in "$x_window" "$x_pane_pid"; rc=$?
+    agent_now "$x_window" "$x_pane" "$x_pane_pid" "${x_kind:-claude}"; rc=$?
     case "$rc" in
-        3) say "$x_window: the session files could not be read; later"; return 0 ;;
+        3) say "$x_window: its agent could not be looked up; later"; return 0 ;;
         2) say "$x_window: two Claude Code processes in its tab; later"; return 0 ;;
     esac
     if [ "$rc" = 0 ]; then
@@ -2044,13 +2718,13 @@ sleep_check() {   # <record> (x_*, the window that carries its marker)
             fi
             return 0
         fi
-        if ours; then
+        if x_ours; then
             woke_stamp; unmark; sleep_drop "$1"; say "$x_window ($x_title) is awake: record removed"
             return 0
         fi
         unmark
-        xset "$1" failed "another Claude Code session is in its tab" failed_at "$now"
-        say "$x_window: another Claude Code session is in its tab; its record is kept"
+        xset "$1" failed "another agent session is in its tab" failed_at "$now"
+        say "$x_window: another agent session is in its tab (${s_tool:-?} ${s_sid:-?}); its record is kept"
         return 0
     fi
     if viewer_in "$x_pane_pid" "$1"; then
@@ -2062,9 +2736,7 @@ sleep_check() {   # <record> (x_*, the window that carries its marker)
         # Something runs there: the resume starting (a wake), or not ours. A
         # resume of this conversation still starting is never failed.
         fg=$(ps_num tpgid "$x_pane_pid")
-        case "$(ps -ww -o command= -p "${fg:-0}" 2>/dev/null) " in
-            *"--resume $x_sid "*|*"--resume=$x_sid "*) return 0 ;;
-        esac
+        names_sid "$(ps -ww -o command= -p "${fg:-0}" 2>/dev/null)" && return 0
         if [ "${x_typed:-0}" = 0 ]; then
             [ "$age" -ge "$JOURNAL_GIVE_UP" ] && sleep_fail "$1" "its pane is not at a prompt"
         elif [ -z "$wk" ]; then xset "$1" woke_seen "$now"
@@ -2114,7 +2786,7 @@ sleep_tidy() {
             # one is kept a while for its resume command. One from before a
             # tmux restart that no restore marked again (the server up 10 min):
             # given up, never silently dropped, unless its conversation runs.
-            sid_live "$x_sid"; rc=$?
+            sid_live "$x_sid" "${x_kind:-claude}"; rc=$?
             if [ "$rc" = 3 ]; then continue
             elif [ "$rc" = 0 ]; then sleep_drop "$f"; say "$x_sid ($x_title): running again: record removed"
             elif [ -z "$x_failed" ] && [ "$x_server" != "$SERVER_START" ]; then
@@ -2133,11 +2805,11 @@ sleep_tidy() {
         sleep_check "$f"
     done
 }
-# The claude tabs a sweep may sleep (all: every agent, for --dry-run), longest
+# The agent tabs a sweep may sleep (all: every agent, for --dry-run), longest
 # idle first (by any stamp's epoch).
 sleep_rows() {   # <all_rows output> [all]
     printf '%s\n' "$1" | awk -F"$US" -v OFS="$US" -v all="${2:-}" '
-        (all != "" ? ($11 != "" && $3 == 0) : ($11 == "claude" && $3 == 0 && $16 == "")) {
+        (all != "" ? ($11 != "" && $3 == 0) : ($11 ~ /^(claude|codex|opencode|grok|copilot|agy)$/ && $3 == 0 && $16 == "")) {
             if (seen[$1]++) next
             t = ($13 ~ /^[0-9]+( |$)/) ? $13 + 0 : 9999999999
             if (t != 9999999999 && $17 ~ /^[0-9]+$/ && $17 + 0 > t) t = $17 + 0   # @agent_woke
@@ -2148,7 +2820,7 @@ sleep_sweep() {
     local why rows row rc n=0 tried=0 skipped="" mcp_checked=0 down w ppid mk sid
     MODE=sleep LOGFILE=$SLEEP_LOG
     sleep_tidy
-    why=$(helper tick 2>/dev/null) || why="its own checks failed"
+    why=$(helper pausetick 2>/dev/null) || why="its own checks failed"
     [ -n "$why" ] && { say "sweep: skip: $why"; return 0; }
     viewer_ok || { say "sweep: skip: $WHY"; return 0; }
     rows=$(all_rows) && [ -n "$rows" ] || { say "sweep: skip: tmux did not answer"; return 0; }
@@ -2186,7 +2858,7 @@ sleep_sweep() {
 }
 sleep_sweep_dry() {
     local why down rows row n=0
-    why=$(helper tick 2>/dev/null) || why="its own checks failed"
+    why=$(helper pausetick 2>/dev/null) || why="its own checks failed"
     down=$(mcp_down)
     for why in "$why" "${down:+MCP down: $down}"; do
         [ -n "$why" ] && echo "nothing would sleep now: $why"
@@ -2202,7 +2874,7 @@ sleep_sweep_dry() {
             n=$((n + 1))
             if [ "$n" -gt "$SLEEP_MAX" ]; then printf '    would sleep on a later tick (max %s each):\n' "$SLEEP_MAX"
             else printf '    WOULD SLEEP:\n'; fi
-            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd")"
+            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail")"
         else
             printf '    skip: %s\n' "$WHY"
         fi
@@ -2214,16 +2886,17 @@ sleep_hand() {
     if [ "$dry" = 0 ]; then
         lock_wait 5 || { say "refused $only: another agent-refresh or agent-sleep is running"; return 3; }
     fi
-    why=$(helper tick 2>/dev/null) || why="its own checks failed"
+    why=$(helper pausetick 2>/dev/null) || why="its own checks failed"
     [ -n "$why" ] && { say "refused $only: $why"; return 3; }
     sleep_min
     row=$(row_of "$only")
-    [ -n "$row" ] || { say "refused $only: no such window"; return 3; }
+    # (A failure, not a refusal: 3 is only ever a reason not to sleep it.)
+    [ -n "$row" ] || { say "failed $only: no such window"; return 1; }
     parse_row "$row"
     sleep_judge || { say "refused $only: $WHY"; return 3; }
     if [ "$dry" = 1 ]; then
         printf '%s  idle %s\n    WOULD SLEEP:\n    %s\n' "$(describe)" "$(fmt_idle "$r_sidle")" \
-            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd")"
+            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail")"
         return 0
     fi
     sleep_one; rc=$?
@@ -2238,23 +2911,29 @@ sleep_hand() {
 # of that conversation registers in the window (never the corpse's pid), up to
 # 90 s. 0 awake (or woken), 3 not asleep, 1 failed.
 sleep_wake() {
-    local out w pane ppid mk sid rec i rc f
+    local out w pane ppid mk sid rec i rc f mkind t0=$SECONDS left
     out=$(tmux display-message -p -t "$only" "#{window_id}${US}#{pane_id}${US}#{pane_pid}${US}#{@agent_asleep}" 2>/dev/null)
     IFS="$US" read -r w pane ppid mk <<<"$out"
-    [ "$w" = "$only" ] || { say "not asleep: no window $only"; return 3; }
+    # Exit 3 is "not asleep" only; no such window (or no answer) is a failure.
+    [ "$w" = "$only" ] || { say "failed: no window $only"; return 1; }
     [ -n "$mk" ] || { say "not asleep: $only"; return 3; }
     sid=${mk##* }
+    mkind=$(printf '%s' "$mk" | awk '{ print $2 }')
     sid_ok "$sid" || { say "$only: its marker is unreadable: $mk"; return 1; }
     rec="$SLEEP_DIR/$sid.json"
     wake_load() {
         x_load "$rec" || { for f in $X_FIELDS opts; do eval "x_$f=''"; done; }
         x_sid=$sid x_window=$w x_pane=$pane x_pane_pid=$ppid j_sid=$sid
+        [ -n "$x_kind" ] || x_kind=${mkind:-claude}
     }
     wake_load
     # Anything but the signal is typed into the pane: under the lock, so a
     # sleep still settling (or the sweep's re-type) never types there too.
-    # Under it, the viewer may be up after all.
+    # Under it, the viewer may be up after all. The first line goes out now
+    # (a caller with a deadline of its own sees the wake is under way), and
+    # the lock's wait counts against --wait's own.
     if ! viewer_in "$ppid"; then
+        say "waking $only (${x_title:-$sid}): no viewer up; waiting for the lock to type its resume"
         lock_wait "$WAKE_LOCK" || { say "$only: busy (another agent-refresh or agent-sleep is running); try again"; return 1; }
         wake_load
     fi
@@ -2267,15 +2946,16 @@ sleep_wake() {
         fi
         say "waking $only (${x_title:-$sid})"
     else
-        session_in "$w" "$ppid"; rc=$?
-        if [ "$rc" = 0 ] && [ "$s_pid" != "$x_pid" ] && ours; then
+        agent_now "$w" "$pane" "$ppid" "$x_kind"; rc=$?
+        if [ "$rc" = 0 ] && [ "$s_pid" != "$x_pid" ] && x_ours; then
             woke_stamp; unmark; [ -f "$rec" ] && sleep_drop "$rec"
             say "$only is awake"
             return 0
         fi
-        # No viewer (killed, never shown): the resume itself, at its prompt.
+        # No viewer (killed, never shown): the resume itself, at its prompt
+        # (a subagent's with its exit tail).
         if [ -n "$x_cmd" ] && [ -n "$x_cwd" ] && [ "$rc" = 1 ] && at_prompt "$pane" "$ppid" "$w"; then
-            j_pane=$pane j_pane_pid=$ppid j_line=$(resume_line "$x_cwd" "$x_cmd")
+            j_pane=$pane j_pane_pid=$ppid j_line=$(wake_line "$rec" "$x_cwd" "$x_cmd" "$x_tail")
             woke_stamp
             xset "$rec" woke_seen "$(date +%s)"
             type_line any || { say "$only: its resume could not be typed"; return 1; }
@@ -2287,15 +2967,19 @@ sleep_wake() {
     fi
     unlock   # (the wait needs no lock)
     [ "$wait_back" = 1 ] || return 0
-    i=0
-    while [ "$i" -lt "$BACK_TICKS" ]; do
-        session_in "$w" "$ppid"; rc=$?
-        if [ "$rc" = 0 ] && [ "$s_pid" != "$x_pid" ] && ours; then
+    # BACK_TICKS (0.25 s each) from the start of this wake, the lock's wait
+    # included. Claude Code by its sessions file (0.5 s); the others by
+    # closed-tabs.sh's lookup, a fork of its own (1 s).
+    while :; do
+        agent_now "$w" "$pane" "$ppid" "$x_kind"; rc=$?
+        if [ "$rc" = 0 ] && [ "$s_pid" != "$x_pid" ] && x_ours; then
             woke_stamp; unmark; [ -f "$rec" ] && sleep_drop "$rec"
             say "$only is awake: pid $s_pid"
             return 0
         fi
-        sleep 0.5; i=$((i + 2))
+        left=$(( BACK_TICKS / 4 - (SECONDS - t0) ))
+        [ "$left" -gt 0 ] || break
+        case "$x_kind" in claude|abby) sleep 0.5 ;; *) sleep 1 ;; esac
     done
     say "$only: not back after $((BACK_TICKS / 4))s"
     return 1
@@ -2324,7 +3008,7 @@ sleep_restore() {
                 x_window=$w x_pane=$pane x_pane_pid=$ppid
             fi
             j_window=$w j_pane=$pane j_pane_pid=$ppid j_line=$x_line j_sid=$sid
-            session_in "$w" "$ppid"; [ $? = 1 ] || continue   # an agent there (or cannot tell): the sweep's
+            agent_now "$w" "$pane" "$ppid" "${x_kind:-claude}"; [ $? = 1 ] || continue   # an agent there (or cannot tell): the sweep's
             # Only the marker outlives a tmux restart (resurrect's
             # PERSIST_WIN_OPTS): the rest of the idle agent's options come
             # from the record, before anything is typed.

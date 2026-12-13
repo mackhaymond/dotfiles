@@ -603,10 +603,20 @@ KIDS_US=$'\x1f'
 # orphan label), the GLOBAL @agent_kids_any (a window format resolves it
 # to the global value, so it costs no call of its own) and
 # @agent_kid_orphan_at (the orphan grace's first sighting, digits). Then
-# agent-status's published @agent_show (SHOW below), a bare word.
-KIDS_FMT="#{window_id}${KIDS_US}#{@space_hidden}${KIDS_US}#{@agent_state}${KIDS_US}#{@agent_parent}${KIDS_US}#{@agent_child}${KIDS_US}#{@agent_kids}${KIDS_US}#{@agent_since}${KIDS_US}#{@agent_turn_start}${KIDS_US}#{@space_home}${KIDS_US}#{@agent_kid_since}${KIDS_US}#{@agent_seen_at}${KIDS_US}#{@agent_kids_sub}${KIDS_US}#{@agent_key}${KIDS_US}#{@agent_kids_any}${KIDS_US}#{@agent_kid_orphan_at}${KIDS_US}#{@agent_show}${KIDS_US}#{@agent_detail}${KIDS_US}#{@agent_kids_ask}"
+# agent-status's published @agent_show (SHOW below), a bare word. Then
+# @agent_asleep (AGENT SLEEP, below), spaces but no US.
+#
+# AGENT SLEEP (agent-sleep.sh). A sleeping member (@agent_asleep set: its
+# agent process was ended on purpose, the tab keeps its options) is still
+# THERE: a sleeping parent keeps its @agent_state, so it is live and its
+# children are neither orphaned nor uncounted, and a sleeping child stays
+# counted under its parent. But it is NEVER busy, whatever a stale verdict or
+# a stale @agent_busy says (nothing of it runs: agent-status's own `busy`
+# for such a tab is empty too), and it never starts the not-started clock
+# (@agent_kid_since): sleep only takes a tab that is idle and done.
+KIDS_FMT="#{window_id}${KIDS_US}#{@space_hidden}${KIDS_US}#{@agent_state}${KIDS_US}#{@agent_parent}${KIDS_US}#{@agent_child}${KIDS_US}#{@agent_kids}${KIDS_US}#{@agent_since}${KIDS_US}#{@agent_turn_start}${KIDS_US}#{@space_home}${KIDS_US}#{@agent_kid_since}${KIDS_US}#{@agent_seen_at}${KIDS_US}#{@agent_kids_sub}${KIDS_US}#{@agent_key}${KIDS_US}#{@agent_kids_any}${KIDS_US}#{@agent_kid_orphan_at}${KIDS_US}#{@agent_show}${KIDS_US}#{@agent_asleep}${KIDS_US}#{@agent_detail}${KIDS_US}#{@agent_kids_ask}"
 declare -A K_SEEN K_VIS K_STATE K_PARENT K_CHILD K_KIDS K_SINCE K_DET K_ASK K_TSTART K_HOME K_KSINCE K_SEENAT KIDS_RUN
-declare -A K_SUB K_KEY K_OAT KIDS_PAUSE K_PBUSY K_PSHOW
+declare -A K_SUB K_KEY K_OAT KIDS_PAUSE K_PBUSY K_PSHOW K_SLEPT
 KIDS_BUSY_FROM="${KIDS_BUSY_FROM:-batch}"
 # K_EXIST: every window the read listed, kid fields or not (the caller sets
 # it for EVERY row, before its filter): a parent missing from it is GONE.
@@ -627,12 +637,12 @@ K_KANY=""  # @agent_kids_any (global) as read
 kids_reset() {
     K_SEEN=(); K_VIS=(); K_STATE=(); K_PARENT=(); K_CHILD=(); K_KIDS=()
     K_SINCE=(); K_DET=(); K_ASK=(); K_TSTART=(); K_HOME=(); K_KSINCE=(); K_SEENAT=()
-    K_SUB=(); K_KEY=(); K_OAT=(); K_EXIST=(); K_PBUSY=(); K_PSHOW=()
+    K_SUB=(); K_KEY=(); K_OAT=(); K_EXIST=(); K_PBUSY=(); K_PSHOW=(); K_SLEPT=()
     K_WINS=(); KIDS_CMD=(); K_ANY=""; K_KANY=""
 }
 
 # kids_row WIN HIDDEN STATE PARENT CHILD KIDS SINCE DETAIL ASK TURN_START
-# _ HOME KID_SINCE SEEN_AT [KIDS_SUB KEY KIDS_ANY ORPHAN_AT [BUSY [SHOW]]]: one
+# _ HOME KID_SINCE SEEN_AT [KIDS_SUB KEY KIDS_ANY ORPHAN_AT [BUSY [SHOW [ASLEEP]]]]: one
 # row of a window (the 11th argument, once @agent_pending, is ignored: the
 # watcher still passes it; BUSY = the window's published @agent_busy, read
 # only when KIDS_BUSY_FROM=published; SHOW = its published @agent_show, which
@@ -652,6 +662,7 @@ kids_row() {
         K_TSTART[$w]="${10:-}"; K_HOME[$w]="${12:-}"
         K_KSINCE[$w]="${13:-}"; K_SEENAT[$w]="${14:-}"
         K_SUB[$w]="${15:-}"; K_KEY[$w]="${16:-}"; K_OAT[$w]="${18:-}"; K_PBUSY[$w]="${19:-}"; K_PSHOW[$w]="${20:-}"
+        K_SLEPT[$w]="${21:-}"
         [ -z "$4$5$6$9${13:-}${15:-}${18:-}" ] || K_ANY=1
     fi
     [ -z "${17:-}" ] || { K_KANY=1; K_ANY=1; }
@@ -748,7 +759,9 @@ kids_plan() {
             fi
         fi
         any=1
-        if [ -z "${K_STATE[$w]}" ] || { [ "${K_STATE[$w]}" = idle ] && [ -z "${K_TSTART[$w]}" ]; }; then
+        if [ -n "${K_SLEPT[$w]:-}" ]; then
+            want_ks[$w]="${K_KSINCE[$w]}"    # AGENT SLEEP: kept as it is, never started
+        elif [ -z "${K_STATE[$w]}" ] || { [ "${K_STATE[$w]}" = idle ] && [ -z "${K_TSTART[$w]}" ]; }; then
             ks="${K_KSINCE[$w]}"
             case "$ks" in ''|*[!0-9]*) ks="$now"; new_ks[$w]=1 ;; esac
             want_ks[$w]="$ks"
@@ -783,6 +796,7 @@ kids_plan() {
         n_tot[$r]=$(( ${n_tot[$r]:-0} + 1 ))
         rc="${K_BUSY[$w]:-1}"
         [ -z "${new_ks[$w]:-}" ] || rc=0
+        [ -z "${K_SLEPT[$w]:-}" ] || rc=1    # AGENT SLEEP: never busy
         [ "$rc" = 1 ] || n_run[$r]=$(( ${n_run[$r]:-0} + 1 ))
         # Every ancestor's own subtree (@agent_kids_sub, KIDS_RUN/PAUSE):
         # up the immediate parents to the root (step 2 bounded the chain).
@@ -893,16 +907,16 @@ kids_reconcile() {
     # Busy always fresh here, whatever the caller's env says (the published
     # @agent_busy may predate the event that brought us here).
     local KIDS_BUSY_FROM=batch
-    local rows w h st p c k si ts hm ks sa sub key kany oat sh d a rc=0
+    local rows w h st p c k si ts hm ks sa sub key kany oat sh sl d a rc=0
     rows=$(tmux list-windows -a -F "$KIDS_FMT" 2>/dev/null) || return 1
     kids_reset
-    while IFS="$KIDS_US" read -r w h st p c k si ts hm ks sa sub key kany oat sh d a; do
+    while IFS="$KIDS_US" read -r w h st p c k si ts hm ks sa sub key kany oat sh sl d a; do
         [ -z "$w" ] || K_EXIST[$w]=1
         # (kany: the global, on every row - so a stale guard is cleared here
         # even when no window carries a kid field any more.)
         [ -n "$st$p$c$k$a$ks$sub$kany" ] || continue
         kids_row "$w" "$h" "$st" "$p" "$c" "$k" "$si" "$d" "$a" "$ts" "" "$hm" "$ks" "$sa" "$sub" "$key" "$kany" "$oat" \
-                 "" "$sh"
+                 "" "$sh" "$sl"
     done <<<"$rows"
     kids_plan || rc=1
     kids_apply

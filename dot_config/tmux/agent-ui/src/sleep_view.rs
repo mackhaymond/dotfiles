@@ -96,6 +96,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 pub struct Record {
     /// `@agent_summary` when it went to sleep.
     pub title: String,
+    /// The harness kind (`claude`, `abby`, `codex`, ...): its AgentMarks
+    /// logo follows the sleep icon in the banner ("" or unknown: none).
+    pub kind: String,
     /// Epoch it went to sleep.
     pub slept_at: Option<i64>,
     /// The agent's RSS (process tree) before the kill: what sleeping freed.
@@ -123,6 +126,7 @@ impl Record {
             .or_else(|| Some(path.with_extension("ansi")));
         Some(Record {
             title: v.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            kind: v.get("kind").and_then(Value::as_str).unwrap_or("").trim().to_string(),
             slept_at: num("slept_at").map(|n| n as i64),
             rss_kb: num("rss_kb").map(|n| n as u64),
             cols: size("cols"),
@@ -392,6 +396,11 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
     let right_w: usize = facts.iter().map(|f| width(f)).sum::<usize>() + 3 * facts.len().saturating_sub(1) + 1;
     let x = put(buf, area.x, top, " ", w, Style::default().bg(bar));
     let x = put(buf, x, top, ICON, w.saturating_sub(x - area.x), Style::default().fg(palette::color("lavender")).bg(bar));
+    // Which harness sleeps here: its one-cell AgentMarks logo in its colour.
+    let hn = crate::model::Harness::named(&s.rec.kind);
+    let x = if hn == crate::model::Harness::OTHER { x } else {
+        put(buf, x, top, &format!(" {}", hn.glyph()), w.saturating_sub(x - area.x), Style::default().fg(palette::color(hn.hue())).bg(bar))
+    };
     let x = put(buf, x, top, "  ", w.saturating_sub(x - area.x), Style::default().bg(bar));
     let room = usize::from(w.saturating_sub(x - area.x)).saturating_sub(right_w + 2);
     let t = text::clip(&title, room.max(1));

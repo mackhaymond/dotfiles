@@ -122,6 +122,23 @@ fn session_ids_from_claude_files_and_the_codex_option() {
         row("main", 3, "@3", &[("state", "idle"), ("pane_flags", "A0%3 "), ("asleep", "")]),
     ], "1700");
     assert_eq!(session_ids(&s, &d, &procs), map(&[("@2", "sleepy-1")]));
+    // Every kind asleep (round 2): no process to read, the marker's sid,
+    // before a codex's own option and through the grok pass (no grok TUI
+    // under its pane). A codex whose harness is back (`node` in its pane,
+    // the marker not cleared yet) is its own option's, not the marker's.
+    let s = snap(&[
+        row("main", 5, "@5", &[("state", "idle"), ("kind", "codex"), ("session_id", "cdx-old"), ("pane_flags", "A0%5:5 "),
+            ("asleep", "1700 codex cdx-slept"), ("pane_cmds", "%5=agent-ui ")]),
+        row("main", 6, "@6", &[("state", "idle"), ("kind", "opencode"), ("pane_flags", "A0%6:6 "), ("asleep", "1700 opencode ses_6"),
+            ("pane_cmds", "%6=agent-ui ")]),
+        row("main", 7, "@7", &[("state", "idle"), ("kind", "grok"), ("pane_flags", "A0%7:7 "), ("asleep", "1700 grok g-7"),
+            ("pane_cmds", "%7=agent-ui ")]),
+        row("main", 8, "@8", &[("state", "idle"), ("kind", "codex"), ("session_id", "cdx-live"), ("pane_flags", "A0%8:8 "),
+            ("asleep", "1700 codex cdx-gone"), ("pane_cmds", "%8=node ")]),
+    ], "1700");
+    let none = GrokSources { active: d.join("none.json"), records: d.join("none") };
+    let got = sessions_with(&s, &d, Some(&none), &procs).now;
+    assert_eq!(got, map(&[("@5", "cdx-slept"), ("@6", "ses_6"), ("@7", "g-7"), ("@8", "cdx-live")]));
 }
 
 /// A resumed claude: its argv names the id it was started to resume

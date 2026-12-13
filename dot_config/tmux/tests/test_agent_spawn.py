@@ -1254,6 +1254,120 @@ class Live(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(len(self.mcp.calls), n)
 
+    # --- agent sleep ---
+
+    def test_sleep_is_no_death(self):
+        # agent-sleep.sh sets @agent_asleep right before its SIGTERM: the
+        # launch line's `_exited ID 143` then records nothing, wakes nobody.
+        s, p, w = self.spawn("--task", "Sleeper", "--", "x")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1")
+        self.setw(w, **{"@agent_asleep": "%d claude sess-1" % int(time.time())})
+        r = self.cli("_exited", s, "143")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.state / s / "exit.json").exists())
+        self.assertIn("put to sleep", (self.state / s / "events.log").read_text())
+        time.sleep(0.3)
+        self.assertEqual(self.mcp.calls, [])
+        # Read without waking: done, listed asleep.
+        r = self.cli("result", s, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)
+        self.assertEqual((res["status"], res["asleep"]), ("done", True))
+        [row] = [x for x in json.loads(self.cli("list", "--json").stdout) if x["id"] == s]
+        self.assertTrue(row["asleep"])
+        self.assertIn("done asleep", self.cli("list").stdout)
+        # send goes through message_agent (which wakes the tab first).
+        r = self.cli("send", s, "more please")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.mcp.calls[-1]["args"]["pane"], p)
+
+    def test_a_stale_death_does_not_outlive_a_sleep(self):
+        # exit.json from a death BEFORE the harness was relaunched, slept and
+        # woken: the sleep (or the wake stamp) after it voids it.
+        s, p, w = self.spawn("--", "x")
+        self.start_turn(w, "p1", ts=int(time.time()) - 600)
+        self.end_turn(w, "p1", epoch=int(time.time()) - 590)
+        (self.state / s / "exit.json").write_text(json.dumps({"at": int(time.time()) - 300, "status": 143,
+                                                              "signal": "SIGTERM", "turn": 1}))
+        self.assertEqual(self.cli("send", s, "hi").returncode, 12)        # dead, as before
+        for opt, val in (("@agent_asleep", "%d claude x" % (int(time.time()) - 100)),
+                         ("@agent_woke", str(int(time.time()) - 50))):
+            with self.subTest(opt):
+                self.tm("set-option", "-uw", "-t", w, "@agent_asleep")
+                self.setw(w, **{opt: val})
+                r = self.cli("send", s, "hi")
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_tail_is_the_launch_lines_exited_tail(self):
+        s, p, w = self.spawn("--", "x")
+        r = self.cli("_tail", s)
+        self.assertEqual((r.returncode, r.stdout), (0, "; command '%s' _exited %s $?\n" % (self.bin / "agent-spawn", s)))
+        self.assertEqual(r.stderr, "")
+        # It is exactly what the launch line ends with.
+        self.assertTrue(AS.launch_line({"id": "codex", "cmd": "codex", "model": "-m", "prompt": "--"}, "/t/task.md",
+                                       on_exit=AS.exit_cmd("s-x")).endswith(AS.exit_tail("s-x")))
+        for bad in ("s-nosuch0000", "not-an-id"):
+            r = self.cli("_tail", bad)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+
+    def test_cancel_closes_a_sleeping_child(self):
+        s, p, w = self.spawn("--", "x")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1")
+        self.setw(w, **{"@agent_asleep": "%d claude sess-1" % int(time.time())})
+        # Like a live child: cancel alone keeps the tab (asleep), no keys sent.
+        r = self.cli("cancel", s, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"id": s, "status": "cancelled", "closed": False, "asleep": True})
+        self.assertFalse((self.fake / "closed.log").exists())
+        self.assertIn(w, self.tm("list-windows", "-a", "-F", "#{window_id}").stdout.split())
+        self.assertEqual(self.meta(s)["turns"][-1]["status"], "cancelled")
+        # --close closes it through closed-tabs.
+        r = self.cli("cancel", s, "--close", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"id": s, "status": "cancelled", "closed": True, "asleep": True})
+        self.assertIn("close %s" % p, (self.fake / "closed.log").read_text())
+        self.assertNotIn(w, self.tm("list-windows", "-a", "-F", "#{window_id}").stdout.split())
+
+    def test_a_failed_send_takes_its_turn_back(self):
+        s, p, w = self.spawn("--", "x")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1")
+        self.setw(w, **{"@agent_spawn_result": "read"})
+        n = len(self.meta(s)["turns"])
+        self.mcp.replies.append({"text": "pane is gone", "isError": True})
+        r = self.cli("send", s, "more")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.meta(s)["turns"]), n)
+        self.assertEqual(self.opt(w, "@agent_spawn_result"), "read")
+        # The resend counts once.
+        self.assertEqual(self.cli("send", s, "more").returncode, 0)
+        self.assertEqual(len(self.meta(s)["turns"]), n + 1)
+        self.assertEqual(self.meta(s)["turns"][-1]["status"], "pending")
+
+    def test_a_woken_harness_that_dies_is_recorded(self):
+        # The sleep's own SIGTERM: no .woke, or one from an earlier wake.
+        sleep_dir = self.home / ".local/state/agent-sleep"
+        sleep_dir.mkdir(parents=True)
+        woke = sleep_dir / "sess-1.json.woke"
+        t = int(time.time())
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                s, p, w = self.spawn("--", "x")
+                self.setw(w, **{"@agent_asleep": "%d claude sess-1" % t})
+                if stale:
+                    woke.write_text("")
+                    os.utime(woke, (t - 100, t - 100))
+                self.assertEqual(self.cli("_exited", s, "143").returncode, 0)
+                self.assertFalse((self.state / s / "exit.json").exists())
+        # Woken (the .woke file at/after the marker), the marker still up: dead.
+        s, p, w = self.spawn("--", "x")
+        self.setw(w, **{"@agent_asleep": "%d claude sess-1" % t})
+        os.utime(woke, (t + 1, t + 1))
+        self.assertEqual(self.cli("_exited", s, "1").returncode, 0)
+        self.assertEqual(json.loads((self.state / s / "exit.json").read_text())["status"], 1)
+
     # --- delivery ---
 
     def test_deliver_batches_per_parent_and_close_notices(self):

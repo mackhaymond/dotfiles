@@ -147,6 +147,92 @@ fn frames() {
     std::fs::write(out, format!("{}\x1b[0m\n\n{}\x1b[0m\n", frame(inbox_rows()), frame(one))).unwrap();
 }
 
+/// Round 2 (every harness, families): main has @1 a working parent; its
+/// children @2 a claude child whose stale turn says running, @3 a codex
+/// child whose result is in (`ready`), @4 a born child with nothing
+/// finished; @5 a plain codex agent. `asleep`: @2..@5 are asleep.
+fn naps(asleep: bool) -> ViewModel {
+    let zz = |x: A<'static>, kind: &str, sid: &'static str| {
+        if asleep {
+            x.with("asleep", &format!("999000 {kind} {sid}"))
+        } else {
+            x
+        }
+    };
+    let rows = vec![
+        a("main", 1, "running", "Lead agent"),
+        zz(a("main", 2, "running", "Parser kid").with("child", "@1").with("spawn_id", "s-a").with("spawn_task", "Parser rewrite")
+            .with("detail_kind", "run").with("detail", "Bash cargo test"), "claude", "k-2"),
+        zz(a("main", 3, "idle", "Docs kid").with("child", "@1").with("spawn_id", "s-b").with("spawn_task", "Docs pass")
+            .with("kind", "codex").with("detail_kind", "done").with("detail", "wrote it").with("spawn_result", "ready"), "codex", "k-3"),
+        zz(a("main", 4, "idle", "Born kid").with("child", "@1").with("spawn_id", "s-c").with("spawn_task", "Lint pass")
+            .with("kind", "opencode"), "opencode", "k-4"),
+        zz(a("main", 5, "idle", "Codex agent").with("kind", "codex").with("session_id", "cdx-5"), "codex", "k-5"),
+    ];
+    view(rows, Some("@1"))
+}
+
+/// A sleeping CHILD's kid row (its parent's family open) and its strip pill
+/// wear the same quiet icon: in its dim `○`'s place, or before its `✓`
+/// (still green: its result is unread); nothing else of the row changes
+/// but the state cell. The family chip does not count a sleeping child as
+/// working. A sleeping CODEX agent's own row: the icon, its harness logo
+/// unchanged.
+#[test]
+fn a_sleeping_child_and_a_codex_row() {
+    let icon = ASLEEP_ICON;
+    let (awake, slept) = (naps(false), naps(true));
+    // The library says asleep for every kind, children included.
+    let all = |v: &ViewModel| v.agents().chain(v.agents().flat_map(|a| a.family())).map(|a| (a.window_id.clone(), a.asleep)).collect::<Vec<_>>();
+    for (w, z) in all(&slept) {
+        assert_eq!(z, w != "@1", "{w}");
+    }
+    assert!(all(&awake).iter().all(|(_, z)| !z));
+    let open = Opts { kids_open: ["@1"].iter().map(|s| s.to_string()).collect(), ..Opts::default() };
+    let (fa, fs) = (layout(&awake, 44, 60, &open), layout(&slept, 44, 60, &open));
+    let (ta, ts) = (texts(&fa), texts(&fs));
+    assert_eq!(fa.rows.len(), fs.rows.len(), "{ta:#?}\n{ts:#?}");
+    // The chip: awake, @2 works (`· 1 working`); asleep, nothing does.
+    assert!(ta.iter().any(|l| l.contains("↳ 3 · 1 working")), "{ta:#?}");
+    // (The parent's own `⠋ working` word stays: its own turn runs.)
+    assert!(ts.iter().any(|l| l.contains("Lead agent ↳ 3 ") && !l.contains("↳ 3 ·")), "{ts:#?}");
+    let row_of = |t: &[String], task: &str| t.iter().position(|l| l.contains(task)).unwrap_or_else(|| panic!("{task}: {t:#?}"));
+    for (task, want) in [("Parser rewrite", format!("{icon} ")), ("Docs pass", format!("{icon} ✓ ")), ("Lint pass", format!("{icon} "))] {
+        let y = row_of(&ts, task);
+        assert!(ts[y].contains(&want), "{task}: {:?}", ts[y]);
+        assert_eq!(ts[y].matches(icon).count(), 1, "{task}: one icon");
+        assert!(!ta[row_of(&ta, task)].contains(icon), "{task} awake");
+        // The icon quiet (not bold), the green ✓ kept.
+        let r = &fs.rows[y];
+        assert!(r.segs.iter().any(|s| s.text == icon && !s.bold && s.fg != Ink::Pal("blue")), "{:?}", r.segs);
+        if task == "Docs pass" {
+            assert!(r.segs.iter().any(|s| s.text == "✓" && s.fg == Ink::Pal("green")), "{:?}", r.segs);
+        }
+        // No spinner, no animation on a sleeping child.
+        assert!(!r.anim && !SPIN.iter().any(|g| ts[y].contains(g)), "{:?}", ts[y]);
+        assert_eq!(dwidth(&r.text()), 44);
+    }
+    // The strip (short of rows): its pills wear the icon too.
+    let fs = layout(&slept, 44, 11, &open);
+    let strip = fs.rows.iter().find(|r| r.covers.is_empty() && r.targets.iter().any(|(_, _, t)| matches!(t, Target::Kids(_))));
+    let strip = strip.unwrap_or_else(|| panic!("{:#?}", texts(&fs)));
+    assert_eq!(strip.text().matches(icon).count(), 3, "{:?}", strip.text());
+    // The sleeping codex agent's own card: the icon, and its codex logo.
+    let f = layout(&slept, 44, 60, &Opts::default());
+    let mine: Vec<&Row> = f.rows.iter().filter(|r| matches!(r.covers.as_slice(), [(_, w)] if w == "@5")).collect();
+    assert!(mine.iter().any(|r| r.text().contains(icon)), "{:#?}", texts(&f));
+    // (Its harness marks, wherever the frame draws them, are the awake ones.)
+    let fa = layout(&awake, 44, 60, &Opts::default());
+    for h in ["codex", "claude", "opencode"] {
+        let logo = crate::model::Harness::named(h).glyph();
+        let n = |f: &Frame| f.rows.iter().map(|r| r.text().matches(logo).count()).sum::<usize>();
+        assert_eq!(n(&f), n(&fa), "{h}");
+    }
+    let logo = crate::model::Harness::named("codex").glyph();
+    let fo = layout(&slept, 44, 60, &open);
+    assert!(fo.rows[row_of(&texts(&fo), "Docs pass")].text().contains(logo), "the codex child keeps its mark");
+}
+
 /// The library's verdict, not the raw marker: a woken agent (live harness)
 /// whose marker is not cleared yet is not asleep; a sleeping one's status
 /// is plain idle (no new word, no NEEDS YOU), even over a stale `done`.
