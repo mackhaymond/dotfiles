@@ -391,6 +391,22 @@ def procs(boot_ts, now):
             "nprocs": len(cur)}
 
 
+BOOT_JITTER_S = 5  # two real boots can't start seconds apart; kern.boottime does move when the clock is stepped
+
+
+def stable_boot_ts(b):
+    """kern.boottime, held to the previous sample's value when it has only drifted by a clock step
+    (seen 2026-12-10: a 1 s shift split one boot in two and faked a reboot)."""
+    try:
+        with open(PREV_CPU) as fh:
+            prev = json.load(fh).get("boot_ts")
+    except (OSError, ValueError, AttributeError):
+        return b
+    if b is not None and isinstance(prev, int) and prev != b and abs(b - prev) <= BOOT_JITTER_S:
+        return prev
+    return b
+
+
 def collect_sample():
     row, errors = {"ts": int(time.time())}, []
 
@@ -403,7 +419,7 @@ def collect_sample():
             errors.append("%s: %s" % (label, e))
 
     def basics():
-        row["boot_ts"] = sysctl_time("kern.boottime")
+        row["boot_ts"] = stable_boot_ts(sysctl_time("kern.boottime"))
         row["ncpu"] = sysctl_num("hw.ncpu")
         row["mem_total"] = sysctl_num("hw.memsize")
         row["load1"], row["load5"], row["load15"] = map(float, os.getloadavg())
@@ -775,9 +791,12 @@ def _power_w(p, c, dt):
         wh = (c["batt_raw_mah"] - p["batt_raw_mah"]) * (cmv + pmv) / 2.0 / 1e6
         w_batt = wh / (dt / 3600.0)
     w = w_in - w_batt
+    if w > POWER_MAX_W:
+        return None  # the adapter accumulator jumps by billions across a plug/unplug: not a reading
     return w if w >= 0 else 0.0 if w > -POWER_SLACK_W else None
 
 
+POWER_MAX_W = 250.0  # far above anything this Mac can draw (its adapter tops out at 140 W)
 POWER_SLACK_W = 1.0  # 1 mAh of gauge resolution is 0.15 W over 5 min: a hair below zero is zero, more is a bad reading
 POWER_COLS = ("on_ac", "batt_mv", "batt_ma", "batt_raw_mah", "power_in_acc", "power_in_acc_n")
 
@@ -2295,8 +2314,9 @@ def r_events(opts, pos, rng):
         for r in (r for rows in pages(db, (None, None), ["ts", "boot_ts", "errors"]) for r in rows):
             b = r["boot_ts"]
             if b is not None and b not in boots:
+                same = any(abs(b - x) <= BOOT_JITTER_S for x in boots)  # a clock step, not a reboot
                 boots.add(b)
-                if "boot" in types and lo <= b < hi:
+                if "boot" in types and lo <= b < hi and not same:
                     ev.append({"ts": b, "type": "boot", "boot_ts": b})
             if "gap" in types and prev is not None and r["ts"] - prev > 3 * INTERVAL and r["ts"] > lo and prev < hi:
                 ev.append({"ts": prev, "type": "gap", "start": prev, "end": r["ts"], "duration_s": r["ts"] - prev})
