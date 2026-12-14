@@ -15,6 +15,9 @@
 #                    | sweep [--dry-run] | restore | list
 #                                        agent sleep (agent-sleep.sh is these
 #                                        verbs; docs/agent-sleep.md)
+#   agent-refresh.sh _draft_back <record>
+#                                        (private: a woken sleep's line runs
+#                                        it) its draft back into the composer
 #
 # docs/agent-refresh.md has the rules in prose. In short: a visible, one-pane,
 # non-home claude tab (no abby), on neither side of a delegation, that
@@ -54,7 +57,11 @@
 # pasted-text or image chip, a composer not fully read), kept in the journal
 # and in drafts/, and pasted back, never sent, into the new composer (put_back)
 # once it is idle, off screen, empty and in bracketed paste. Tried once; if it
-# cannot be, the file stays and Mack is told where.
+# cannot be, the file stays and Mack is told where. A SLEEP (claude, abby)
+# carries a draft over on its own idle rule: read the same way before the kill,
+# kept in drafts/ and the sleep record, and pasted back by `_draft_back`, which
+# the sleep's typed line starts right before the resume (on screen too: he just
+# woke it). Other harnesses still refuse a draft.
 #
 # CRASH RECOVERY: the journal is written before the kill and removed once the
 # agent is verified back, so a tick that died (logout, a reboot, a kill) is
@@ -64,7 +71,9 @@
 #
 # State: ${XDG_STATE_HOME:-~/.local/state}/agent-refresh/ — journal/*.json
 # (restarts in flight), archive/*.json (given up on), toasts/ (failures Mack may
-# not have seen), drafts/ (drafts carried over and not yet back; 30 days),
+# not have seen), drafts/ (drafts carried over and not yet back; 30 days;
+# a sleep's, sleep-<sid>-<epoch>.txt, handed-<sid>-<epoch>.txt once Mack is
+# told, 30 days from then: draft_take),
 # resized (a window being read for its draft, and its size before), failed,
 # log (bounded), lock/, launchd.log.
 #
@@ -77,7 +86,8 @@
 # AGENT_BG_PENDING, AGENT_PAUSE_STATE_DIR, AGENT_STATE_NOTICE, XDG_STATE_HOME;
 # sleep: AGENT_SLEEP_VIEWER (the viewer program, else ~/.local/bin/agent-ui),
 # AGENT_SLEEP_SYSCTL (a stand-in for sysctl, the memory pressure),
-# AGENT_SPAWN_BIN (agent-spawn, for a subagent's exit tail).
+# AGENT_SPAWN_BIN (agent-spawn, for a subagent's exit tail),
+# AGENT_SLEEP_DRAFT_TICKS (0.5 s each: how long `_draft_back` waits).
 #
 # Bash 3.2 (launchd runs /bin/bash): no associative arrays. closed-tabs.sh and
 # stash.sh run under the `bash` on PATH (the LaunchAgent's has Homebrew's).
@@ -114,6 +124,14 @@ if [ "${1:-}" = _ready ]; then
         sleep 0.1; i=$((i + 1))
     done
     exit 1
+fi
+# `_draft_back <record>` (started by a woken sleep's own line, just before its
+# resume: docs/agent-sleep.md "Drafts"): first out of the shell's job and off
+# its terminal (a session of its own, no controlling tty: nothing of it is on
+# the pane's terminal or in its process group), then run below (draft_back).
+if [ "${1:-}" = _draft_back ] && [ -z "${AGENT_SLEEP_DETACHED:-}" ]; then
+    export AGENT_SLEEP_DETACHED=1
+    PERL_BADLANG=0 exec perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); exec @ARGV; exit 127' /bin/bash "${BASH_SOURCE[0]}" "$@"
 fi
 
 # bounded SECONDS CMD...: CMD, its whole process group killed (124) when it
@@ -174,8 +192,8 @@ while [ $# -gt 0 ]; do
         --force-idle) force_idle=1 ;;
         --wait) wait_back=1 ;;
         check|sweep|restore|list) verb=$1 ;;
-        once|sleep|wake) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        once|sleep|wake|_draft_back) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
+        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "agent-refresh.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -216,6 +234,7 @@ say() {
 here=${BASH_SOURCE[0]%/*}
 [ "$here" = "${BASH_SOURCE[0]}" ] && here=.
 here=$(cd "$here" 2>/dev/null && pwd) || here="$HOME/.config/tmux/scripts"
+SELF=$here/${BASH_SOURCE[0]##*/}   # this script, as type_line and a sleep's line run it
 sibling() {
     local n
     for n in "$here/$1" "$here/executable_$1" "$HOME/.config/tmux/scripts/$1"; do
@@ -1519,8 +1538,8 @@ judge() {
 }
 # What a restart and a sleep both judge once the window's one Claude Code is
 # known (s_*): the pane, the process, what only it holds, the resume command
-# (→ c_cmd; c_draft: refresh carries its draft over). MODE=sleep: a draft
-# always refuses (no carry-over in sleep's v1).
+# (→ c_cmd; c_draft: its draft is carried over). MODE=sleep: only claude's and
+# abby's (its other harnesses refuse on a draft).
 judge_process() {
     local rc
     JP_TD="" JP_PIDS=""
@@ -1558,11 +1577,12 @@ judge_process_() {
     fi
 
     if ! stash_check "$r_win"; then
-        [ "$MODE" = refresh ] || return 1
-        # Idle long enough overrules a draft (never --force-idle): it is carried
-        # over. Every other guard still holds.
+        # A draft is carried over: by a restart once idle long enough (never
+        # --force-idle), by a Claude Code (claude, abby) sleep on its own idle
+        # rule. Every other guard still holds.
+        case "$MODE:$r_skind" in refresh:*|sleep:claude|sleep:abby) ;; *) return 1 ;; esac
         case "$WHY" in *"unsent text in the agent's composer"*) ;; *) return 1 ;; esac
-        [ "$r_idle" -ge "$DRAFT_IDLE" ] || return 1
+        [ "$MODE" = sleep ] || [ "$r_idle" -ge "$DRAFT_IDLE" ] || return 1
         stash_check "$r_win" draft || return 1
         c_draft=1
     fi
@@ -2028,7 +2048,7 @@ finish() {   # <journal>
 # line and Enter. 1 = not typed, or tmux did not answer: the journal stays.
 # "any": on screen too (a sleep by hand: Mack asked for it in that tab).
 type_line() {   # [any] (p_tty from at_prompt)
-    local buf="agent-refresh-$$" self=$here/${BASH_SOURCE[0]##*/} h='#' rc
+    local buf="agent-refresh-$$" self=$SELF h='#' rc
     local cond="#{&&:#{==:#{window_active_clients},0},#{==:#{pane_pid},$j_pane_pid}}"
     [ "${1:-}" = any ] && cond="#{==:#{pane_pid},$j_pane_pid}"
     self=${self//$h/$h$h}
@@ -2097,7 +2117,8 @@ bring_back() {   # <journal>
 }
 
 # Right before the signal: the deep guards again, then the cheap facts and the
-# composer, read fresh (a draft carried over, c_draft: still idle long enough).
+# composer, read fresh (a draft carried over, c_draft: a restart's still idle
+# long enough).
 # 1 = WHY.
 last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
     WHY=""
@@ -2113,7 +2134,8 @@ last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
     fi
     case "$s_status" in idle|shell) ;; *) no "session status $s_status"; return 1 ;; esac
     if [ -n "$c_draft" ]; then
-        [ "$r_idle" -ge "$DRAFT_IDLE" ] || { no "unsent text in the agent's composer"; return 1; }
+        # (A sleep carries it over on its own idle rule: row_ok's.)
+        [ "$MODE" = sleep ] || [ "$r_idle" -ge "$DRAFT_IDLE" ] || { no "unsent text in the agent's composer"; return 1; }
     else
         case "$MODE:$r_skind" in
             sleep:claude|sleep:abby|refresh:*) has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; } ;;
@@ -2390,7 +2412,8 @@ stop() {
 # indicator's start hooks unset it; so do `wake --wait` and the sweep).
 # The record agent-sleep/<sid>.json (0600) is the journal: written before the
 # kill, removed once the woken agent is seen. Keyed by session id, since
-# window ids change over a tmux restart (`restore`).
+# window ids change over a tmux restart (`restore`). A claude or abby draft
+# rides along (sleep_keep_draft) and goes back after the wake (draft_back).
 SLEEP_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sleep"
 SLEEP_LOG="$SLEEP_DIR/log"
 VIEWER="${AGENT_SLEEP_VIEWER:-$HOME/.local/bin/agent-ui}"
@@ -2403,7 +2426,8 @@ VIEWER_TICKS=40      # 0.25 s each: the viewer up once its line is typed
 FAILED_DAYS=7        # a given-up record (its resume command) is kept so long
 WAKE_LOCK=${AGENT_SLEEP_WAKE_LOCK:-45}            # s `wake` waits for the lock before typing
 SERVER_SETTLE=${AGENT_SLEEP_SERVER_SETTLE:-600}   # s a new server is given for `restore`
-X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd tail spawn line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at"
+X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd tail spawn line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at draft draft_file draft_done"
+DRAFT_BACK_TICKS=${AGENT_SLEEP_DRAFT_TICKS:-180}  # 0.5 s each: 90 s for a woken composer
 SPAWN_BIN="${AGENT_SPAWN_BIN:-$HOME/.local/bin/agent-spawn}"
 
 x_load() {   # <record> → x_*; 1 = unreadable or incomplete, 3 = could not ask
@@ -2444,14 +2468,25 @@ viewer_ok() {
 # group with it, `{ <resume>; <tail>; }`: the tail gets the resume's own $?
 # (a woken child that later really exits is recorded), and a viewer that
 # ends any other way (exit 1) runs neither.
-sleep_line() {   # <record> <cwd> <resume> [tail]
-    printf ' %s sleep-view --record %s && touch %s && clear && cd %s && %s' "$(squote "$VIEWER")" "$(squote "$1")" \
-        "$(squote "$1.woke")" "$(squote "$2")" "$(resume_run "$3" "${4:-}")"
+# A carried-over draft (any 5th argument): `_draft_back` is started, detached,
+# right before the resume, and pastes the draft into its composer once it is
+# up (draft_back). It is the line's own: nothing of ours runs at a Space Space.
+#   ... && cd <cwd> && ( /bin/bash <this script> _draft_back <rec> </dev/null >/dev/null 2>&1 & ) && <resume>
+# (a subshell's `&`: no job, so no job-control line from zsh or bash; it
+# exits 0 at once, so the resume still runs only after a good cd.)
+sleep_line() {   # <record> <cwd> <resume> [tail] [draft]
+    printf ' %s sleep-view --record %s && touch %s && clear && cd %s && %s%s' "$(squote "$VIEWER")" "$(squote "$1")" \
+        "$(squote "$1.woke")" "$(squote "$2")" "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}")"
 }
 # `wake` with no viewer up: the sleep line's tail, its `touch <record>.woke`
 # included (a wake happened: the sweep's grace, agent-spawn's `_exited`).
-wake_line() {   # <record> <cwd> <resume> [tail]
-    printf ' touch %s && clear && cd %s && %s' "$(squote "$1.woke")" "$(squote "$2")" "$(resume_run "$3" "${4:-}")"
+wake_line() {   # <record> <cwd> <resume> [tail] [draft]
+    printf ' touch %s && clear && cd %s && %s%s' "$(squote "$1.woke")" "$(squote "$2")" \
+        "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}")"
+}
+draft_run() {   # <record> [draft]
+    [ -n "${2:-}" ] || return 0
+    printf '( /bin/bash %s _draft_back %s </dev/null >/dev/null 2>&1 & ) && ' "$(squote "$SELF")" "$(squote "$1")"
 }
 resume_run() {   # <resume> [tail]
     if [ -n "${2:-}" ]; then printf '{ %s; %s; }' "$1" "$2"; else printf '%s' "$1"; fi
@@ -2569,6 +2604,96 @@ sleep_drop() {   # <record>: it and its snapshot gone
     case "$x_snapshot" in "$SLEEP_DIR"/*) rm -f "$x_snapshot" ;; esac
     rm -f "$TOASTS/asleep-${x_window#@}"
 }
+# The loaded record's saved draft, gone: only ever while its agent is still
+# alive, the draft still in its own composer (a sleep undone before or despite
+# the kill). Never for a woken tab: that file is draft_back's.
+drop_draft() {
+    case "$x_draft_file" in "$DRAFTS"/sleep-*.txt) rm -f "$x_draft_file" ;; esac
+    x_draft_file=""
+}
+# Where the loaded record's draft waits, if it never went back.
+sleep_draft_note() {
+    [ -n "$x_draft_file" ] && [ -f "$x_draft_file" ] || return 0
+    [ "$x_draft_done" = back ] && return 0
+    printf ' Its unsent draft is in %s.' "$x_draft_file"
+}
+# A sleep's draft file goes through three names in drafts/:
+#   sleep-<sid>-<epoch>.txt         its record's, waiting for the wake
+#   sleep-<sid>-<epoch>.txt.taking  claimed by draft_back (mtime: the claim)
+#   handed-<sid>-<epoch>.txt        Mack's: he was told where it is (mtime:
+#                                   then; pruned DRAFT_DAYS after)
+# A rename moves it on, so of two takers (draft_back, a sweep) only one has it,
+# and nothing is ever pasted or told twice.
+ORPHAN_GRACE=180   # s a waiting file outlives its record before it is handed over
+TAKING_MAX=300     # s a claim may stand (draft_back gives up within ~2 min)
+# <file> → handed-<…>.txt, touched: TAKEN. 1 = it was not there (taken).
+draft_take() {   # <file>
+    local core=${1##*/}
+    core=${core%.taking}; core=${core#sleep-}
+    TAKEN="$DRAFTS/handed-$core"
+    mv "$1" "$TAKEN" 2>/dev/null || return 1
+    touch "$TAKEN" 2>/dev/null
+    return 0
+}
+draft_told() {   # <file> <why> [title]
+    say "${3:-a sleeping tab}: its draft was not put back ($2); it is in $1"
+    if [ -n "${3:-}" ]; then toast "Agent wake" "$3: its unsent draft could not be put back ($2). It is in $1"
+    else toast "Agent wake" "A sleeping tab's unsent draft could not be put back ($2). It is in $1"; fi
+}
+# The loaded record's draft, still waiting in its own file (no draft_back has
+# it, never handed over): handed over now (the caller tells Mack). 1 = none.
+hand_pending() {   # <record>
+    case "$x_draft_file" in "$DRAFTS"/sleep-*.txt) ;; *) return 1 ;; esac
+    [ -f "$x_draft_file" ] && [ -z "$x_draft_done" ] || return 1
+    draft_take "$x_draft_file" || return 1
+    x_draft_file=$TAKEN x_draft_done=handed
+    [ -f "$1" ] && xset "$1" draft_file "$TAKEN" draft_done handed
+    return 0
+}
+# sleep_drop for a tab that will not wake through its line (its conversation
+# resumed another way, its tab closed): a draft still waiting is handed over
+# and told. Just after a wake (a draft_back may be about to claim it) it is
+# only touched: draft_strays hands it over once ORPHAN_GRACE has passed.
+sleep_drop_told() {   # <record> <why>
+    local wk
+    case "$x_draft_file" in "$DRAFTS"/sleep-*.txt) ;; *) sleep_drop "$1"; return 0 ;; esac
+    if [ -f "$x_draft_file" ] && [ -z "$x_draft_done" ]; then
+        wk=$x_woke_seen
+        [ -z "$wk" ] && wk=$(stat -f %m "$1.woke" 2>/dev/null)
+        case "$wk" in ''|*[!0-9]*) wk=0 ;; esac
+        if [ $(( $(date +%s) - wk )) -lt "$ORPHAN_GRACE" ]; then touch "$x_draft_file"
+        elif hand_pending "$1"; then draft_told "$x_draft_file" "$2" "$x_title"
+        fi
+    fi
+    sleep_drop "$1"
+}
+# Drafts no record or draft_back holds any longer, handed over and told once
+# (never pasted): a waiting file whose record is gone past ORPHAN_GRACE
+# (closed-tabs.sh removes the record of an asleep tab it closes), and a claim
+# past TAKING_MAX (its draft_back died: a reboot, a logout).
+draft_strays() {
+    local f s mt now why title r
+    now=$(date +%s)
+    for f in "$DRAFTS"/sleep-*.txt "$DRAFTS"/sleep-*.txt.taking; do
+        [ -f "$f" ] || continue
+        mt=$(stat -f %m "$f" 2>/dev/null) || continue
+        s=${f##*/sleep-}; s=${s%.taking}; s=${s%-*}
+        r="$SLEEP_DIR/$s.json"
+        case "$f" in
+            *.taking) [ $((now - mt)) -ge "$TAKING_MAX" ] || continue
+                      why="its wake was cut short" ;;
+            *)  [ -e "$r" ] && continue
+                [ $((now - mt)) -ge "$ORPHAN_GRACE" ] || continue
+                why="its tab was closed, or resumed another way, while asleep" ;;
+        esac
+        title=""
+        [ -e "$r" ] && x_load "$r" && [ "$x_draft_file" = "${f%.taking}" ] && title=$x_title
+        draft_take "$f" || continue
+        [ -n "$title" ] && xset "$r" draft_file "$TAKEN" draft_done handed
+        draft_told "$TAKEN" "$why" "$title"
+    done
+    return 0
+}
 # The saved options back (the backstop for a SessionEnd that cleared them),
 # while the tab is still asleep: the guard and the writes are ONE tmux command
 # (if-shell -F on the marker), so a woken agent whose start unset the marker
@@ -2599,9 +2724,11 @@ sleep_fail() {   # <record> <why> [title] [running]
     unmark
     rm -f "$TOASTS/asleep-${x_window#@}" "$1.woke"
     xset "$1" failed "$2" failed_at "$(date +%s)"
+    # Never retyped: a draft still waiting is Mack's now (the toast says where).
+    hand_pending "$1"
     say "FAILED $x_window ($x_title): $2"
-    if [ -n "${4:-}" ]; then toast "${3:-Agent sleep failed}" "$x_title: $2."
-    else toast "${3:-Agent sleep failed}" "$x_title: $2. Bring it back: cd $(squote "$x_cwd") && $x_cmd"; fi
+    if [ -n "${4:-}" ]; then toast "${3:-Agent sleep failed}" "$x_title: $2.$(sleep_draft_note)"
+    else toast "${3:-Agent sleep failed}" "$x_title: $2.$(sleep_draft_note) Bring it back: cd $(squote "$x_cwd") && $x_cmd"; fi
 }
 
 # The parsed row's window, judged for sleep (contract rule 8): 0 with c_cmd and
@@ -2645,6 +2772,19 @@ kind_tick() {   # <claude|abby>
     [ -z "$why" ] || { no "$why"; return 1; }
 }
 
+# A sleep's draft (c_draft), read whole (read_draft) and kept: in
+# drafts/sleep-<sid>-<epoch>.txt (0600) and in the record (draft, draft_file;
+# draft_done: "back" once pasted, "handed" once given up on). → x_*; 1 = WHY.
+sleep_keep_draft() {   # <record> <window> <pane>
+    local f
+    read_draft "$2" "$3" || return 1
+    f="$DRAFTS/sleep-$x_sid-$(date +%s).txt"
+    if ! { ( umask 077; mkdir -p "$DRAFTS" && printf '%s\n' "$DRAFT" >"$f" ) \
+            && xset "$1" draft "$DRAFT" draft_file "$f" draft_done "" && x_load "$1" && [ "$x_draft_file" = "$f" ]; }; then
+        rm -f "$f"; no "its draft could not be saved"; return 1
+    fi
+}
+
 # Put the judged window to sleep (r_*, s_*, c_cmd). 0 asleep, 3 refused at the
 # last moment (WHY), 1 failed, 2 left half done for the sweep.
 sleep_one() {
@@ -2674,7 +2814,7 @@ sleep_one() {
     now=$(date +%s)
     if ! { helper sset "$rec" sid "$s_sid" kind "$r_skind" window "$win" pane "$r_pane" pane_pid "$r_ppid" pid "$pid" \
             pstart "$s_pstart" server "$SERVER_START" cwd "$s_cwd" cmd "$c_cmd" tail "$c_tail" spawn "${c_tail:+$r_spawn}" \
-            line "$(sleep_line "$rec" "$s_cwd" "$c_cmd" "$c_tail")" \
+            line "$(sleep_line "$rec" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft")" \
             slept_at "$now" idle_since "$r_sepoch" rss_kb "$rss" title "$r_title" cols "${wh% *}" rows "${wh#* }" \
             snapshot "$snap" phase killing typed 0 told "" woke_seen "" failed "" failed_at "" ${kv[@]+"${kv[@]}"} >/dev/null 2>&1 \
             && x_load "$rec"; }; then
@@ -2682,8 +2822,9 @@ sleep_one() {
     fi
     # By hand (a key: Mack waits on it), the judge having ended under 2 s ago:
     # only the cheap facts again. A full last_look's first read is itself
-    # further from the signal than that judge was.
-    if [ "$verb" = sleep ] && [ -n "${JUDGED_AT:-}" ] && [ $((SECONDS - JUDGED_AT)) -le 1 ]; then
+    # further from the signal than that judge was. (A draft: the full one; the
+    # light one refuses on a composer with text.)
+    if [ "$verb" = sleep ] && [ -z "$c_draft" ] && [ -n "${JUDGED_AT:-}" ] && [ $((SECONDS - JUDGED_AT)) -le 1 ]; then
         last_look_hand "$win" "$r_pane" "$pid" "$s_pstart" "$r_ppid" "$s_sid"
     else
         last_look "$win" "$r_pane" "$r_ppid" "$pid" "$s_pstart" "$s_sid"
@@ -2701,15 +2842,30 @@ sleep_one() {
         case "$tree" in *" ${line%% *} "*) ;; *) foreign="$foreign ${line%% *}" ;; esac
     done <<<"$T_PROCS"
     [ -z "$foreign" ] || { rm -f "$rec" "$snap"; no "other processes on its terminal (pid$foreign)"; return 3; }
+    # Its draft (c_draft: claude, abby), read whole and kept in drafts/ and the
+    # record (the window made wide for a second or two, on screen too: the
+    # snapshot above is at its own size); then, since that took a while, the
+    # cheap facts once more, as restart() does.
+    if [ -n "$c_draft" ]; then
+        if ! sleep_keep_draft "$rec" "$win" "$r_pane"; then
+            rm -f "$rec" "$snap"; no "its draft cannot be carried over: $WHY"; return 3
+        fi
+        local on
+        on=$(tmux display-message -p -t "$r_pane" "#{window_active_clients}${US}#{window_id}" 2>/dev/null)
+        [ "$verb" = sleep ] && case "$on" in *"$US"*) on="0$US${on#*"$US"}" ;; esac
+        if ! still_idle "$win" || ! { [ "$on" = "0${US}$win" ] && same_proc "$pid" "$s_pstart" || no "it was just used"; }; then
+            rm -f "$rec" "$snap" "$x_draft_file"; no "changed at the last moment: $WHY"; return 3
+        fi
+    fi
     # The marker after the last look (agent-status reads a marked tab as asleep,
     # which would answer that look for it), and nothing but the kill after it.
     if ! tmux set-option -w -t "$win" @agent_asleep "$now $r_skind $s_sid" >/dev/null 2>&1; then
-        rm -f "$rec" "$snap"; no "its marker could not be set"; return 3
+        rm -f "$rec" "$snap"; drop_draft; no "its marker could not be set"; return 3
     fi
     # SIGTERM for every harness, as closed-tabs.sh's close sends it (never -9).
     kill -TERM "$pid" 2>/dev/null
     xset "$rec" phase signalled
-    say "sleeping $win ($x_title): $x_kind, pid $pid, session $x_sid, $((rss / 1024)) MB"
+    say "sleeping $win ($x_title): $x_kind, pid $pid, session $x_sid, $((rss / 1024)) MB${x_draft_file:+, its draft kept in $x_draft_file}"
     sleep_settle "$rec"
 }
 # The loaded record's agent was told to end: every process the kill was for
@@ -2729,7 +2885,7 @@ sleep_settle() {   # <record>
                 # It ignores (or is slow to take) SIGTERM: undone here, never
                 # -9 and never typed, so the tab is not shown asleep (and
                 # every wake failing) while its agent runs. Nothing to tell.
-                put_opts; unmark; sleep_drop "$1"
+                put_opts; unmark; sleep_drop "$1"; drop_draft
                 say "$x_window: it did not exit on SIGTERM in $((EXIT_TICKS / 4))s (pid $x_pid); left awake, marker and record removed"
                 return 1
             elif [ -n "$left" ]; then
@@ -2799,9 +2955,12 @@ sleep_check() {   # <record> (x_*, the window that carries its marker)
         if [ "$s_pid" = "$x_pid" ]; then
             # The process the sleep was for: never signalled (a tick that died
             # before the kill), or not exiting.
+            # (A draft it was to carry is still in its composer: the file goes.)
             if [ "$x_phase" = killing ]; then
-                unmark; sleep_drop "$1"; say "$x_window was never signalled; awake as it was"
+                unmark; sleep_drop "$1"; drop_draft; say "$x_window was never signalled; awake as it was"
             elif [ "$age" -ge 120 ]; then
+                drop_draft
+                [ -z "$x_draft" ] || xset "$1" draft "" draft_file "" draft_done ""
                 sleep_fail "$1" "it did not exit on SIGTERM (still running)" "" running
             fi
             return 0
@@ -2852,6 +3011,7 @@ sleep_check() {   # <record> (x_*, the window that carries its marker)
 # Every record against the tabs, cheap with none.
 sleep_tidy() {
     local f marks m mw mp mpp now rc
+    draft_strays
     # A wake's stamp outliving its record (closed-tabs.sh removes only the
     # .json and .ansi).
     for f in "$SLEEP_DIR"/*.json.woke; do
@@ -2876,11 +3036,15 @@ sleep_tidy() {
             # given up, never silently dropped, unless its conversation runs.
             sid_live "$x_sid" "${x_kind:-claude}"; rc=$?
             if [ "$rc" = 3 ]; then continue
-            elif [ "$rc" = 0 ]; then sleep_drop "$f"; say "$x_sid ($x_title): running again: record removed"
+            elif [ "$rc" = 0 ]; then
+                sleep_drop_told "$f" "its conversation was resumed another way"
+                say "$x_sid ($x_title): running again: record removed"
             elif [ -z "$x_failed" ] && [ "$x_server" != "$SERVER_START" ]; then
                 [ $((now - SERVER_START)) -ge "$SERVER_SETTLE" ] 2>/dev/null \
                     && sleep_fail "$f" "tmux restarted and its tab did not come back asleep"
-            elif [ -z "$x_failed" ]; then sleep_drop "$f"; say "$x_sid ($x_title): no tab asleep with it: record removed"
+            elif [ -z "$x_failed" ]; then
+                sleep_drop_told "$f" "its tab was closed, or resumed another way, while asleep"
+                say "$x_sid ($x_title): no tab asleep with it: record removed"
             elif [ $((now - ${x_failed_at:-0})) -ge $((FAILED_DAYS * 86400)) ]; then sleep_drop "$f"; fi
             continue
         fi
@@ -2962,7 +3126,8 @@ sleep_sweep_dry() {
             n=$((n + 1))
             if [ "$n" -gt "$SLEEP_MAX" ]; then printf '    would sleep on a later tick (max %s each):\n' "$SLEEP_MAX"
             else printf '    WOULD SLEEP:\n'; fi
-            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail")"
+            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft")"
+            [ -n "$c_draft" ] && printf '    and the unsent draft in its composer is carried over\n'
         else
             printf '    skip: %s\n' "$WHY"
         fi
@@ -2984,7 +3149,8 @@ sleep_hand() {
     sleep_judge || { say "refused $only: $WHY"; return 3; }
     if [ "$dry" = 1 ]; then
         printf '%s  idle %s\n    WOULD SLEEP:\n    %s\n' "$(describe)" "$(fmt_idle "$r_sidle")" \
-            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail")"
+            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft")"
+        [ -n "$c_draft" ] && printf '    and the unsent draft in its composer is carried over\n'
         return 0
     fi
     sleep_one; rc=$?
@@ -3043,7 +3209,7 @@ sleep_wake() {
         # No viewer (killed, never shown): the resume itself, at its prompt
         # (a subagent's with its exit tail).
         if [ -n "$x_cmd" ] && [ -n "$x_cwd" ] && [ "$rc" = 1 ] && at_prompt "$pane" "$ppid" "$w"; then
-            j_pane=$pane j_pane_pid=$ppid j_line=$(wake_line "$rec" "$x_cwd" "$x_cmd" "$x_tail")
+            j_pane=$pane j_pane_pid=$ppid j_line=$(wake_line "$rec" "$x_cwd" "$x_cmd" "$x_tail" "$([ -n "$x_draft_done" ] || printf '%s' "$x_draft_file")")
             woke_stamp
             xset "$rec" woke_seen "$(date +%s)"
             type_line any || { say "$only: its resume could not be typed"; return 1; }
@@ -3136,6 +3302,100 @@ sleep_list() {
     done < <(printf '%s\n' "$marks" | awk -F"$US" '!seen[$1]++')
     return 0
 }
+# `_draft_back <record>`: a woken Claude Code's draft back into its composer,
+# ONCE. Started (detached, at the top) by the sleep's own line right before the
+# resume, however the wake came (Space Space, `wake`, the no-viewer line).
+# Takes no lock (a tick may hold it for minutes). The draft file is claimed
+# first by renaming it (.taking): of two starts only one has it, and a draft
+# handed over or put back is never tried again. Then, up to 90 s: the same
+# pane, the conversation back in a new process, idle, no turn begun, bracketed
+# paste on and the composer read EMPTY (has_unsent: 1). On screen is fine: he
+# just woke it. One tmux command list checks the pane and paste mode again and
+# pastes (-p), never Enter; it must show. Anything else: the file is handed
+# over (drafts/handed-…) and Mack is told once where. Always 0.
+draft_back() {   # <record>
+    local rec=$1 f take why="" i=0 out w pp st flag turn typed=0 d buf="agent-sleep-draft-$$" t0
+    t0=$(date +%s)   # the wake: this starts right before the resume
+    MODE=sleep LOGFILE=$SLEEP_LOG
+    case "$rec" in "$SLEEP_DIR"/*.json) ;; *) return 0 ;; esac
+    x_load "$rec" || return 0
+    case "$x_kind" in claude|abby) ;; *) return 0 ;; esac
+    f=$x_draft_file
+    [ -n "$x_draft" ] && [ -n "$f" ] || return 0
+    case "$f" in "$DRAFTS"/sleep-*.txt) ;; *) return 0 ;; esac
+    case "$x_draft_done" in back|handed) return 0 ;; esac
+    take="$f.taking"
+    # Touched first: the claim's mtime is its own (draft_strays' TAKING_MAX).
+    if ! { touch -c "$f" 2>/dev/null && [ -f "$f" ] && mv "$f" "$take" 2>/dev/null; }; then
+        say "$x_window ($x_title): its draft is not this wake's to put back (claimed or handed over already)"
+        return 0
+    fi
+    j_draft=$x_draft
+    while :; do
+        out=$(tmux display-message -p -t "$x_pane" "#{window_id}${US}#{pane_pid}${US}#{@agent_state}${US}#{bracket_paste_flag}${US}#{@agent_turn_start}" 2>/dev/null)
+        IFS="$US" read -r w pp st flag turn <<<"$out"
+        # (@agent_turn_start: the epoch of the last turn's start; it outlives
+        # the turn, and a marked tab's SessionEnd leaves it be.)
+        turn=${turn%% *}
+        case "$turn" in ''|*[!0-9]*) turn=0 ;; esac
+        if [ -z "$out" ]; then why="tmux did not answer"
+        elif [ "$w $pp" != "$x_window $x_pane_pid" ]; then why="its tab changed"; break
+        elif [ -n "$st" ] && [ "$st" != idle ]; then why="it was in use first (state $st)"; break
+        elif [ "$turn" -ge "$t0" ]; then why="it was in use first"; break
+        elif ! { agent_now "$x_window" "$x_pane" "$x_pane_pid" "$x_kind" && [ "$s_pid" != "$x_pid" ] && x_ours; }; then
+            why="it did not come back"
+        elif [ -z "$st" ]; then why="it did not come back idle"
+        elif [ "$flag" != 1 ]; then why="Claude Code had no bracketed paste on"
+        elif has_unsent "$x_pane"; then
+            # Text in a composer read whole, twice running: typed in first (a
+            # box not drawn yet reads as nothing, and is waited for).
+            if [ -n "$(box_now "$x_pane" | composer_lines 1000000 2>/dev/null)" ]; then
+                typed=$((typed + 1))
+                [ "$typed" -lt 2 ] || { why="something was typed in it first"; break; }
+            else typed=0
+            fi
+            why="its composer did not read empty"
+        else why=""; break
+        fi
+        i=$((i + 1))
+        # (And 90 s of wall time: hung reads never stretch a claim.)
+        [ "$i" -lt "$DRAFT_BACK_TICKS" ] && [ $(( $(date +%s) - t0 )) -lt 90 ] || break
+        sleep 0.5
+    done
+    [ -z "$why" ] || { draft_handed "$rec" "$take" "$why"; return 0; }
+    # Still ours (a sweep hands over only a claim past TAKING_MAX).
+    [ -f "$take" ] || { say "$x_window ($x_title): its draft was handed over meanwhile; not pasted"; return 0; }
+    d=$x_draft
+    # An argument ending in ; would end the tmux command (restore_opts).
+    case "$d" in *';') d="${d%;}\\;" ;; esac
+    tmux set-buffer -b "$buf" -- "$d" ';' \
+        if-shell -F -t "$x_pane" "#{&&:#{==:#{pane_pid},$x_pane_pid},#{bracket_paste_flag}}" \
+        "paste-buffer -p -d -b $buf -t $x_pane" >/dev/null 2>&1
+    # Pasting deletes the buffer.
+    if tmux show-buffer -b "$buf" >/dev/null 2>&1; then
+        tmux delete-buffer -b "$buf" >/dev/null 2>&1
+        draft_handed "$rec" "$take" "its tab changed, or bracketed paste went off"
+        return 0
+    fi
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 0.25
+        draft_shows "$x_pane" chip || continue
+        has_unsent "$x_pane" || continue
+        rm -f "$take"
+        [ -f "$rec" ] && xset "$rec" draft_done back
+        say "$x_window ($x_title): its draft put back after its wake"
+        return 0
+    done
+    draft_handed "$rec" "$take" "it did not show in the composer"
+    return 0
+}
+# draft_back's claim given up: handed over (handed-…, touched) and told once.
+# Gone meanwhile: a sweep handed it over already, and told.
+draft_handed() {   # <record> <claimed file> <why>
+    draft_take "$2" || { say "$x_window ($x_title): its draft was handed over meanwhile"; return 0; }
+    [ -f "$1" ] && xset "$1" draft_file "$TAKEN" draft_done handed
+    draft_told "$TAKEN" "$3" "$x_title"
+}
 sleep_main() {
     MODE=sleep LOGFILE=$SLEEP_LOG
     case "$verb" in
@@ -3152,10 +3412,18 @@ sleep_main() {
 }
 case "$verb" in
     sleep|wake|sweep|restore|list) sleep_main; exit $? ;;
+    _draft_back) draft_back "$only"; exit 0 ;;
 esac
+# Drafts kept DRAFT_DAYS (a sleep's handed-… one from when Mack was told). A
+# sleep's still waiting (sleep-…, never pruned) is handed over by the sweep
+# once nothing holds it (draft_strays).
+prune_drafts() {
+    find "$DRAFTS" -name '*.txt' ! -name 'sleep-*' -mtime +"$DRAFT_DAYS" -delete 2>/dev/null
+    return 0
+}
 if [ "$dry" = 0 ]; then
     lock || stop "another agent-refresh is running"
-    find "$DRAFTS" -name '*.txt' -mtime +"$DRAFT_DAYS" -delete 2>/dev/null
+    prune_drafts
     unsize   # a window a dead tick left resized
     [ "$verb" = check ] && { pending_toasts; recover; }
 fi

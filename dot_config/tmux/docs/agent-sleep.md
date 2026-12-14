@@ -26,7 +26,8 @@ The viewer blocks on the terminal until Space twice, Enter, or SIGUSR1 (`wake`),
 and exits 0: the shell runs the rest, the resume command. Nothing else is
 needed for a wake by hand. `<record>.woke` (its mtime) is how the sweep knows
 a viewer ended by a wake, not by dying. A subagent's line ends
-`&& { <resume>; <tail>; }` (see *Families*).
+`&& { <resume>; <tail>; }` (see *Families*); a tab with a draft starts
+`_draft_back` right before the resume (see *Drafts*).
 
 ### Harnesses
 
@@ -107,9 +108,10 @@ and battery rules):
 4. Not on screen on any client.
 5. Nothing only the process holds (a wakeup, a cron, a Monitor, a watched
    artifact, background work: refresh's `helper scan` and `bg`), and `stash.sh
-   check` passes. A draft in the composer always refuses (and so does a
-   composer that cannot be read): no carry-over. The scans are Claude Code's
-   (claude and abby); `stash.sh check` runs for every kind.
+   check` passes. A draft in a claude or abby composer is carried over (see
+   *Drafts*); in any other harness's it refuses, and so does a composer that
+   cannot be read. The scans are Claude Code's (claude and abby); `stash.sh
+   check` runs for every kind.
 6. The agent is its shell's foreground job; for claude, its transcript is where
    `--resume` looks and its model is known (refresh's *The model*).
 7. A viewer: `<viewer> sleep-view --help` succeeds. Without one nothing sleeps.
@@ -131,7 +133,8 @@ By hand (`sleep @W`, ⌥W `,`) the same, except the tab may be on screen, and
    tree measured, and the visible screen captured (`capture-pane -e -p`, no
    resize) into `<sid>.ansi`.
 2. The record `<sid>.json` (0600) is written: the journal.
-3. The guards once more (refresh's last look); then the marker
+3. The guards once more (refresh's last look; a draft is read and kept here,
+   see *Drafts*); then the marker
    `@agent_asleep` = `<epoch> <kind> <sid>`, and SIGTERM, never -9. Before the
    marker, every process on the pane's terminal but its shell is listed; all
    must be the agent or under it (else `other processes on its terminal`).
@@ -166,6 +169,52 @@ By hand (`sleep @W`, ⌥W `,`) the same, except the tab may be on screen, and
 The indicator's SessionStart unsets the marker; `wake --wait` and the sweep do
 too when they see the agent back. The record and snapshot go once the woken
 agent is seen.
+
+### Drafts
+
+Text typed in a claude or abby composer and not sent no longer keeps a tab
+awake: it is carried over, on the sleep's own idle rule (refresh's 8 h draft
+rule is refresh's alone). Other harnesses still refuse a draft.
+
+- **Before the kill** (after the last look and the terminal check, before the
+  marker): refresh's `read_draft` reads it whole, the window made 3000 wide for
+  a second or two (on screen too, for a sleep by hand; the viewer's snapshot is
+  taken earlier, at its own size). A draft that cannot be read whole (a pasted
+  text or image chip, a line too long, no redraw) refuses the sleep: `its draft
+  cannot be carried over: …`, nothing killed. Kept in
+  `agent-refresh/drafts/sleep-<sid>-<epoch>.txt` (0600) and in the record
+  (`draft`, `draft_file`, `draft_done`); then the cheap facts once more.
+- **The line** gets one piece before the resume, only with a draft:
+
+  ```
+   … && cd <cwd> && ( /bin/bash <agent-refresh.sh> _draft_back <rec> </dev/null >/dev/null 2>&1 & ) && <resume>
+  ```
+
+  so a Space Space wake, `wake` and its no-viewer line all start it (a
+  subshell's `&`: no job, no job-control line; it exits 0, so the resume still
+  needs a good `cd`). `_draft_back` leaves the terminal (`setsid`), takes no
+  lock, claims the file by renaming it (`.taking`: pasted at most once), and
+  waits up to 90 s for: the same pane, the conversation back in a new process,
+  `@agent_state` idle, no turn begun since, bracketed paste on, the composer
+  read empty. On screen is fine. One tmux command list pastes it
+  (`paste-buffer -p`, never Enter); once it shows, the file goes and the record
+  (if still there) says `draft_done back`.
+- **Not put back** (typed in first, in use, no bracketed paste, timeout): the
+  file is handed over, renamed `drafts/handed-<sid>-<epoch>.txt` and touched,
+  `draft_done handed`, and one toast says where (`Agent wake`).
+- A sleep undone with its agent alive (never signalled, SIGTERM ignored): the
+  draft is still in its composer and the file goes.
+- Every other end hands the waiting file over the same way, once, and says
+  where: a sleep given up (`sleep_fail`: its failure toast names it); a record
+  the sweep drops because the conversation runs again or no tab is asleep with
+  it (closed, reopened or parked: closed-tabs.sh and stash.sh resume it, not
+  the line; just after a wake the sweep waits 3 min first); a file whose record
+  closed-tabs.sh removed (handed over by the sweep 3 min after); and a claim
+  (`.taking`) left over 5 min by a `_draft_back` that died (never pasted
+  again).
+- Files are renamed, never copied: of two takers only one has the file, so
+  nothing is pasted or told twice. A waiting `sleep-…` file is never pruned; a
+  `handed-…` one goes 30 days after Mack was told.
 
 ### The sweep
 
@@ -211,7 +260,7 @@ tmux set -g @sleep_idle 3600                                     # sleep after 1
 State is in `~/.local/state/agent-sleep/`: `<sid>.json` (the record: `sid kind
 window pane pane_pid pid pstart server cwd cmd line slept_at idle_since rss_kb
 title cols rows snapshot phase typed told woke_seen failed failed_at tail spawn
-opts`;
+draft draft_file draft_done opts`;
 the numbers are JSON integers, `opts` an object), `<sid>.ansi` (the snapshot),
 `<sid>.json.woke` (a wake's stamp; one left without its record is removed by
 the sweep), and `log`. Window options: `@agent_asleep`, `@agent_woke`. The lock, toasts and `launchd.log` are agent-refresh's.

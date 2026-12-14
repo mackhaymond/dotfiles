@@ -436,9 +436,13 @@ class Sleep(SleepBase):
                 self.assertIn("no sleep viewer", out)
         self.assertTrue(alive(pid))
         self.assertEqual((self.opt(win, "@agent_asleep"), list(self.sdir.glob("*.json")) if self.sdir.exists() else []), ("", []))
-        # A draft refuses (no carry-over), even past 8 h.
-        d, _ = self.agent(version=NEW, idle=9 * HOUR, env="FAKE_DRAFT=half-a-thought")
-        self.assertIn("unsent text", self.verdict(d))
+        # A draft is carried over (class Drafts), on the sleep's own idle rule:
+        # not refresh's 8 h one.
+        d, _ = self.agent(version=NEW, idle=3 * HOUR, env="FAKE_DRAFT=half-a-thought")
+        self.assertEqual(self.verdict(d), "TAKEN")
+        self.opt(d, "@agent_since", f"{now - 60} idle")
+        self.assertIn("idle under 2h", self.verdict(d))
+        self.assertEqual(self.verdict(d, "--force-idle"), "TAKEN")
         # On screen: by hand yes, the sweep no.
         self.t("select-window", "-t", win)
         self.attach()
@@ -914,6 +918,288 @@ class Families(SleepBase):
         self.until("the viewer", lambda: self.viewer_pid(p))
         self.assertRegex(self.opt(p, "@agent_asleep"), rf"^\d+ claude {ps}$")
         self.assertEqual((self.rec(ps)["tail"], self.opt(p, "@agent_kids"), self.opt(c, "@agent_child")), ("", "1 0", p))
+
+
+class Drafts(SleepBase):
+    """A claude draft is carried over a sleep: read before the kill, kept in
+    drafts/ and the record, pasted back by `_draft_back`, which the line starts
+    right before the resume. The fake claude (test_agent_refresh.py): with
+    home/paste-mode it has bracketed paste on and reads a paste into its
+    composer (home/composer; every byte in home/input.log, a newline outside a
+    paste in home/submitted); home/first-draft is the first start's draft."""
+    DRAFT = "first line: it's #{x} $HOME; \"q\"\n    indented \\ two\n\nlast;"
+
+    def drafted(self, draft=None, paste=True, idle=3 * HOUR, env=""):
+        if paste:
+            (self.home / "paste-mode").touch()
+        (self.home / "first-draft").write_text(draft or self.DRAFT)
+        win, sid = self.agent(version=NEW, idle=idle, env=env)
+        return win, sid, self.records()[sid]["pid"]
+
+    def drafts(self):
+        d = self.state / "drafts"
+        return sorted(d.iterdir()) if d.exists() else []
+
+    def size(self, win):
+        return self.t("display", "-p", "-t", win, "#{window_width}x#{window_height} #{window-size}")
+
+    def piece(self, sid):
+        return f"( /bin/bash '{tar.REFRESH}' _draft_back '{self.rec_path(sid)}' </dev/null >/dev/null 2>&1 & ) && "
+
+    def draft_back(self, rec, env=None):
+        """`_draft_back <rec>`: it detaches at once; its end is in the log."""
+        r = subprocess.run(["/bin/bash", str(tar.REFRESH), "_draft_back", str(rec)], env=dict(self.env, **(env or {})),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def slog(self):
+        f = self.sdir / "log"
+        return f.read_text() if f.exists() else ""
+
+    def test_a_draft_sleeps_and_comes_back_unsent(self):
+        win, sid, pid = self.drafted()
+        size = self.size(win)
+        out = self.sl("sleep", win, "--dry-run")
+        self.assertIn("and the unsent draft in its composer is carried over", out)
+        self.assertIn(self.piece(sid), out)
+        out = self.sl("sleep", win)
+        self.assertIn(f"asleep: {win}", out)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertFalse(alive(pid))
+        self.assertEqual(self.size(win), size)                       # sized back, window-size unset
+        r = self.rec(sid)
+        [f] = self.drafts()
+        self.assertRegex(f.name, rf"^sleep-{sid}-\d+\.txt$")
+        self.assertEqual((f.read_text(), f.stat().st_mode & 0o777), (self.DRAFT + "\n", 0o600))
+        self.assertEqual((r["draft"], r["draft_file"], r["draft_done"]), (self.DRAFT, str(f), ""))
+        cwd = str(self.home / "work")
+        self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{self.rec_path(sid)}' && touch "
+                                    f"'{self.rec_path(sid)}.woke' && clear && cd '{cwd}' && {self.piece(sid)}{r['cmd']}")
+        self.assertIn("first line: it", Path(r["snapshot"]).read_text())   # the preview, at its own size
+        self.assertIn(f"its draft kept in {f}", self.slog())
+        # Space Space: the resume, and the draft pasted once into the new,
+        # empty composer, whole, bracketed, never sent.
+        self.t("send-keys", "-t", win, "Space", "Space")
+        self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
+        self.until("the draft back", lambda: "draft put back" in self.slog(), secs=30)
+        self.assertEqual((self.home / "composer").read_text(), self.DRAFT)
+        time.sleep(0.5)
+        self.assertEqual((self.home / "input.log").read_bytes(),
+                         b"\x1b[200~" + self.DRAFT.replace("\n", "\r").encode() + b"\x1b[201~")
+        self.assertFalse((self.home / "submitted").exists())
+        self.assertEqual((self.drafts(), self.rec(sid)["draft_done"], self.toasts()), ([], "back", []))
+        # Never twice: a second start finds nothing to claim.
+        self.draft_back(self.rec_path(sid))
+        time.sleep(1.5)
+        self.assertEqual((self.home / "composer").read_text(), self.DRAFT)
+        self.assertEqual(self.slog().count("draft put back"), 1)
+        # The sweep drops the record of the awake tab.
+        self.sl("sweep")
+        self.assertFalse(self.rec_path(sid).exists())
+
+    def test_wake_without_a_viewer_puts_it_back_too(self):
+        win, sid, pid = self.drafted("one line")
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        out = self.sl("wake", win, "--wait")
+        self.assertIn(f"{win} is awake", out)
+        self.until("the draft back", lambda: "draft put back" in self.slog(), secs=30)
+        self.assertEqual(((self.home / "composer").read_text(), self.drafts()), ("one line", []))
+        self.assertFalse((self.home / "submitted").exists())
+
+    def test_a_draft_that_cannot_be_read_whole_refuses(self):
+        win, sid, pid = self.drafted("see\n[Pasted text #1 +20 lines] here", paste=False)
+        size = self.size(win)
+        self.assertEqual(self.verdict(win), "TAKEN")                 # (not read on a dry run)
+        out = self.sl("sleep", win, rc=3)
+        self.assertIn("its draft cannot be carried over: its draft holds a placeholder", out)
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists(), self.drafts(), self.viewers()),
+                         ("", False, [], []))
+        self.assertEqual(list(self.sdir.glob("*.json")) + list(self.sdir.glob("*.ansi")), [])
+        self.assertEqual(self.size(win), size)
+
+    def test_a_kill_that_does_not_end_it_drops_the_file(self):
+        """The agent still alive (SIGTERM ignored): the draft is still in its
+        composer, so the saved file goes with the record."""
+        win, sid, pid = self.drafted("kept in place", paste=False)
+        (self.home / "ignore-term").touch()
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        out = self.sl("sleep", win, rc=1, env={"AGENT_REFRESH_EXIT_TICKS": "8"})
+        self.assertIn("did not exit on SIGTERM", out)
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists(), self.drafts(), self.toasts()),
+                         ("", False, [], []))
+        self.assertIn("kept in place", self.t("capture-pane", "-p", "-t", win))
+
+    def a_record(self, win, sid, text, **kw):
+        """A sleep record of the agent in <win> (as if it had been woken) and
+        its draft file → (record, draft file)."""
+        pane, ppid = self.t("display", "-p", "-t", win, "#{pane_id} #{pane_pid}").split()
+        f = self.state / f"drafts/sleep-{sid}-1.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text + "\n")
+        f.chmod(0o600)
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        rec = self.rec_path(sid)
+        rec.write_text(json.dumps(dict({"sid": sid, "kind": "claude", "window": win, "pane": pane, "pane_pid": int(ppid),
+                                        "pid": 1, "line": " x", "title": "proj/My agent", "cwd": str(self.home / "work"),
+                                        "draft": text, "draft_file": str(f), "draft_done": ""}, **kw)))
+        return rec, f
+
+    def handed(self, sid):
+        return self.state / f"drafts/handed-{sid}-1.txt"
+
+    def fresh(self, f):
+        return abs(time.time() - f.stat().st_mtime) < 60
+
+    def test_draft_back_pastes_at_most_once(self):
+        """Two starts at once: both load the record (the tab not idle yet holds
+        them in their wait), only the rename's winner pastes; the other ends at
+        its claim."""
+        (self.home / "paste-mode").touch()
+        win, sid = self.agent(version=NEW)
+        rec, f = self.a_record(win, sid, "only once")
+        self.opt(win, "@agent_state", "")                            # "did not come back idle": wait
+        ps = [subprocess.Popen(["/bin/bash", str(tar.REFRESH), "_draft_back", str(rec)], env=self.env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              for _ in range(2)]
+        for p in ps:
+            p.wait(timeout=30)
+        self.until("the loser at its claim", lambda: "not this wake's to put back" in self.slog(), secs=20)
+        self.assertTrue(Path(f"{f}.taking").exists())                 # the winner, waiting
+        self.opt(win, "@agent_state", "idle")
+        self.until("the draft back", lambda: "draft put back" in self.slog(), secs=30)
+        time.sleep(1.5)
+        self.assertEqual((self.home / "composer").read_text(), "only once")
+        self.assertEqual((self.home / "input.log").read_bytes(), b"\x1b[200~only once\x1b[201~")
+        self.assertEqual((self.drafts(), self.rec(sid)["draft_done"], self.toasts()), ([], "back", []))
+        self.assertEqual((self.slog().count("draft put back"), self.slog().count("not this wake's")), (1, 1))
+
+    def test_draft_back_never_pastes_over_text_or_into_a_busy_tab(self):
+        env = {"AGENT_SLEEP_DRAFT_TICKS": "10"}
+        for case in ("typed", "running", "no paste mode", "a turn since"):
+            with self.subTest(case):
+                for x in ("paste-mode", "input.log", "composer", "toasts"):
+                    (self.home / x).unlink(missing_ok=True)
+                shutil.rmtree(self.state / "toasts", ignore_errors=True)
+                if case != "no paste mode":
+                    (self.home / "paste-mode").touch()
+                win, sid = self.agent(version=NEW, env="FAKE_DRAFT=mine" if case == "typed" else "")
+                if case == "running":
+                    self.opt(win, "@agent_state", "running")
+                if case == "a turn since":
+                    self.opt(win, "@agent_turn_start", str(int(time.time()) + 5))
+                rec, f = self.a_record(win, sid, "the draft")
+                os.utime(f, (time.time() - 40 * 86400,) * 2)        # asleep longer than the prune
+                before = self.slog().count("was not put back")
+                self.draft_back(rec, env=env)
+                self.until("given up", lambda: self.slog().count("was not put back") > before, secs=30)
+                self.assertFalse((self.home / "input.log").exists())   # nothing pasted
+                h = self.handed(sid)
+                self.assertEqual((h.read_text(), self.rec(sid)["draft_done"], self.rec(sid)["draft_file"]),
+                                 ("the draft\n", "handed", str(h)))
+                self.assertTrue(self.fresh(h))                         # its 30 days from now
+                self.assertFalse(f.exists() or Path(f"{f}.taking").exists())
+                [toast] = self.toasts()
+                self.assertEqual(toast[7], "Agent wake")
+                self.assertIn(f"proj/My agent: its unsent draft could not be put back (", toast[9])
+                self.assertIn(f"It is in {h}", toast[9])
+                why = {"typed": "something was typed in it first", "running": "in use first (state running)",
+                       "no paste mode": "no bracketed paste", "a turn since": "it was in use first"}[case]
+                self.assertIn(why, toast[9])
+                # Handed over: never tried again.
+                self.draft_back(rec, env=env)
+                time.sleep(1)
+                self.assertEqual((self.slog().count("was not put back"), len(self.toasts())), (before + 1, 1))
+                self.assertFalse((self.home / "input.log").exists())
+                self.rec_path(sid).unlink()
+                h.unlink()
+
+    def asleep_with_a_draft(self, text):
+        """Asleep with a draft, its viewer gone (no wake can come through the
+        line) → (window, session, its draft file)."""
+        win, sid, _ = self.drafted(text, paste=False)
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        [f] = self.drafts()
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        return win, sid, f
+
+    def handed_now(self, sid):
+        [h] = self.state.glob(f"drafts/handed-{sid}-*.txt")
+        return h
+
+    def test_a_record_dropped_with_its_draft_is_told_once(self):
+        """Its marker gone with no agent back (closed, reopened another way):
+        the sweep drops the record, hands the draft over and says where."""
+        win, sid, f = self.asleep_with_a_draft("dropped one")
+        os.utime(f, (time.time() - 40 * 86400,) * 2)
+        self.opt(win, "@agent_asleep", "")
+        self.sl("sweep")
+        self.assertFalse(self.rec_path(sid).exists())
+        h = self.handed_now(sid)
+        self.assertEqual((h.read_text(), f.exists()), ("dropped one\n", False))
+        self.assertTrue(self.fresh(h))
+        [toast] = self.toasts()
+        self.assertEqual(toast[7], "Agent wake")
+        self.assertIn("proj/My agent: its unsent draft could not be put back (its tab was closed", toast[9])
+        self.assertIn(f"It is in {h}", toast[9])
+        self.sl("sweep")
+        self.assertEqual((len(self.toasts()), self.handed_now(sid)), (1, h))
+        self.run_it("check")                                    # (refresh's prune: kept, it is fresh)
+        self.assertTrue(h.exists())
+
+    def test_an_orphan_draft_is_told_once_after_its_grace(self):
+        """closed-tabs.sh removed the record of the asleep tab it closed: the
+        file is handed over by the sweep, 3 min on, once."""
+        win, sid, f = self.asleep_with_a_draft("orphaned")
+        self.rec_path(sid).unlink()
+        self.opt(win, "@agent_asleep", "")
+        self.sl("sweep")
+        self.assertEqual((f.exists(), self.toasts()), (True, []))   # within the grace
+        os.utime(f, (time.time() - 200,) * 2)
+        self.sl("sweep")
+        h = self.handed_now(sid)
+        self.assertTrue(self.fresh(h))
+        [toast] = self.toasts()
+        self.assertIn("A sleeping tab's unsent draft could not be put back (its tab was closed", toast[9])
+        self.assertIn(f"It is in {h}", toast[9])
+        self.sl("sweep")
+        self.assertEqual(len(self.toasts()), 1)
+
+    def test_a_stranded_claim_is_handed_over_never_pasted(self):
+        """A draft_back that died holding its claim (.taking): handed over by
+        the sweep once no draft_back could still hold it, once."""
+        (self.home / "paste-mode").touch()
+        win, sid = self.agent(version=NEW, idle=60)       # (awake: nothing for the sweep to sleep)
+        t = self.state / f"drafts/sleep-{sid}-1.txt.taking"
+        t.parent.mkdir(parents=True)
+        t.write_text("cut short\n")
+        os.utime(t, (time.time() - 100,) * 2)                  # a draft_back may still hold it
+        self.sl("sweep")
+        self.assertEqual((t.exists(), self.toasts()), (True, []))
+        os.utime(t, (time.time() - 400,) * 2)
+        self.sl("sweep")
+        h = self.handed(sid)
+        self.assertEqual((h.read_text(), t.exists()), ("cut short\n", False))
+        self.assertTrue(self.fresh(h))
+        [toast] = self.toasts()
+        self.assertIn("(its wake was cut short). It is in", toast[9])
+        self.sl("sweep")
+        self.assertEqual(len(self.toasts()), 1)
+        self.assertFalse((self.home / "input.log").exists())
+
+    def test_other_harnesses_still_refuse_a_draft(self):
+        win, _ = self.harness("codex", env="FAKE_DRAFT=half-a-thought")
+        pid = self.fg(win)
+        self.assertIn("unsent text in the agent's composer", self.verdict(win))
+        self.assertIn("unsent text in the agent's composer", self.sl("sleep", win, rc=3))
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.drafts()), ("", []))
 
 
 class LooseEnds(SleepBase):
