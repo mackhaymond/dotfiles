@@ -1,0 +1,999 @@
+#!/usr/bin/python3 -I
+"""codex-limit: what happens when a Codex tab hits its usage limit.
+
+    codex-limit hit WIN RESETS_AT TURN_ID ROLLOUT
+        The indicator / watcher marked WIN rate-limited (agent-core-lib.sh's
+        codex_limit_hit, detached). Records which login the tab ran on and
+        the limit in codex-pool, swaps the live login to the saved one with
+        the most room when the tab's own login is the live one (saved logins
+        with no reading are fetched first; reserves honoured), then hands
+        over to agent-pause.py (limit-add, limit-tick), whose limit engine
+        restarts the tab on the new login (`restart` below) and sends its
+        RESUME. After a swap, idle Codex tabs still on the old login are
+        restarted too (`sweep`). With no login that has room nothing is
+        swapped: the engine resumes it when the limit lifts (its clock), or
+        earlier when a fresh reading shows the limit reset early
+        (agent-pause "early", fed by `tick`). Idempotent per (WIN, TURN_ID).
+        Always exits 0; when the pool is busy the next `tick` adopts it.
+
+    codex-limit tick
+        agent-pause.py's limit-tick runs this while a Codex tab is limited:
+        codex-pool sync; adopts a codex window marked limited (@agent_limit
+        "<resets> codex <since>") that no hit recorded; for a limited tab
+        whose login is live and has no room, a swap to a saved login that
+        has room again; and, while one waits on the live login with no
+        swap, a fresh endpoint reading (codex-pool refresh-live) so an early
+        reset is seen: every 300 s for the first 30 min of the wait, then
+        every 30 min, doubled on battery, and never when the publisher's own
+        reading (every 15 min while tmux runs) is younger than that.
+
+    codex-limit restart WIN [--wait] [--if-stale]
+        Restart WIN's Codex in place on the live login: SIGTERM, then
+        ` clear; cd <cwd> && <resume>` typed at its shell (the resume line
+        closed-tabs.sh builds: model and effort kept), typed as agent-refresh
+        types its resume: one guarded tmux command, `stty sane` on the
+        pane's terminal first (a SIGTERMed Codex leaves it raw), C-c, the
+        line once the shell reads its prompt. A DRAFT in the composer rides
+        along: read byte for byte before the kill and put back into the new
+        composer (agent-refresh.sh `_codex_draft`: Codex's Ctrl+G and
+        codex-editor), kept in state/drafts/ and Mack told when it cannot go
+        back. Refused (exit 3) on a draft that cannot be read whole (a codex
+        not started with codex-editor as its $VISUAL), while Mack typed in
+        that pane in the last 20 s, when the session cannot be tied to the
+        pane, when the live login has no room either, or ("busy:") while
+        agent-refresh holds its lock, has the tab in its journal, or the tab
+        is asleep: restarts of a tab by agent sleep, the version refresh and
+        this exclude each other through agent-refresh's lock, held for the
+        whole restart. The process killed is the pane's own Codex (its
+        record's pid, on the pane's terminal, named codex or node). Before
+        the kill the resume line goes into a journal: a restart cut short
+        after the kill (a timeout, a tmux error) leaves the tab at its shell,
+        and the next restart of that window types the resume from the
+        journal (1 h). --if-stale: only when the process started on another
+        login than the live one (0 otherwise). --wait: until the new process
+        registers (60 s) and its composer is drawn (30 s). 0 done, 1 failed.
+
+    codex-limit sweep
+        After a swap: restart (--if-stale) each idle Codex tab still on the
+        old login, the cswap-rc-revive way: only an idle tab (not running,
+        not asking), Mack not typing in it, a draft carried as above; at most
+        2 tries a tab, a minute apart, for 1 h after the swap ("busy:"
+        refusals spend none). Rerun by `tick` and the usage status tick while
+        tabs are left.
+
+Codex re-reads auth.json only on a 401, and only for the account it started
+on (codex-pool's header), so a restart is the only way a running tab moves to
+another login. cswap-rc-revive is Claude's Remote Control fix-up after a swap;
+Codex has no Remote Control bridge to revive, so this restart is its twin.
+"""
+import contextlib
+import fcntl
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def load_pool_module():
+    path = os.environ.get("CODEX_LIMIT_POOL")
+    if not path:
+        for cand in (os.path.join(HERE, "codex-pool"), os.path.join(HERE, "executable_codex-pool"),
+                     os.path.expanduser("~/.local/bin/codex-pool")):
+            if os.path.exists(cand):
+                path = cand
+                break
+    loader = importlib.machinery.SourceFileLoader("codex_pool", path)
+    spec = importlib.util.spec_from_loader("codex_pool", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+cp = load_pool_module()
+TMUX = os.environ.get("CODEX_LIMIT_TMUX") or "tmux"
+SCRIPTS = os.environ.get("CODEX_LIMIT_SCRIPTS") or os.path.expanduser("~/.config/tmux/scripts")
+AGENT_PAUSE = os.environ.get("CODEX_LIMIT_AGENT_PAUSE") or os.path.join(SCRIPTS, "agent-pause.py")
+CLOSED_TABS = os.environ.get("CLOSED_TABS_SH") or os.path.join(SCRIPTS, "closed-tabs.sh")
+AGENT_REFRESH = os.environ.get("AGENT_REFRESH_SH") or os.path.join(SCRIPTS, "agent-refresh.sh")
+NOTIFY = os.environ.get("CODEX_LIMIT_NOTIFY") or os.path.join(SCRIPTS, "notify.sh")
+LIMIT_LOCK = os.path.join(cp.STATE, "limit.lock")
+JOURNAL = os.path.join(cp.STATE, "restarts.json")
+JOURNAL_LOCK = os.path.join(cp.STATE, "restarts.lock")
+SWEEP = os.path.join(cp.STATE, "sweep.json")
+SWEEP_LOCK = os.path.join(cp.STATE, "sweep.lock")
+EARLY_POLL = 300      # s between early polls for the first EARLY_SLOW_AFTER s of a wait
+EARLY_SLOW = 1800     # s between them after that (x2 on battery)
+EARLY_SLOW_AFTER = 1800
+TYPING_GRACE = 20
+JOURNAL_TTL = 3600
+SWEEP_TTL = 3600
+SWEEP_TRIES = 2
+SWEEP_SPACING = 60
+try:
+    LOCK_WAIT = float(os.environ.get("CODEX_LIMIT_LOCK_WAIT") or 30)   # s a hit waits for the pool
+except ValueError:
+    LOCK_WAIT = 30.0
+EXIT_WAIT = 30
+REGISTER_WAIT = 60
+READY_WAIT = float(os.environ.get("CODEX_LIMIT_READY_WAIT") or 30)
+SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "-fish"}
+CODEX_COMMS = {"codex", "node"}
+DRAFTS = os.path.join(cp.STATE, "drafts")
+# agent-refresh.sh's state: its lock (the mkdir protocol, `lock()` there) and
+# its journal of restarts in flight. Restarts of a tab by agent sleep, a version
+# refresh and this script exclude each other through that one lock.
+AR_STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-refresh")
+AR_LOCK = os.path.join(AR_STATE, "lock")
+AR_JOURNAL = os.path.join(AR_STATE, "journal")
+AR_LOCK_WAIT = 10
+STTY = "/bin/stty"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+RULE = re.compile(r"^\s*─{20,}\s*$")
+
+
+def log(msg):
+    cp.log("limit: " + msg)
+
+
+def tmux(*args, check=True):
+    r = subprocess.run([TMUX, *args], capture_output=True, text=True, timeout=10)
+    if check and r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "tmux exit %d" % r.returncode)
+    return r.stdout
+
+
+def notify(text, kind="info"):
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([NOTIFY, "-k", kind, "-T", "Codex", "--", text.replace("#", "##")],
+                       capture_output=True, timeout=10)
+
+
+@contextlib.contextmanager
+def flock(path, wait=60.0):
+    """An exclusive lock on `path`; yields whether it was got within `wait` s."""
+    os.makedirs(cp.STATE, mode=0o700, exist_ok=True)
+    f = open(path, "w")
+    end = time.time() + wait
+    got = False
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            got = True
+            break
+        except OSError:
+            if time.time() >= end:
+                break
+            time.sleep(0.2)
+    try:
+        yield got
+    finally:
+        if got:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()
+
+
+def limit_lock(wait=60.0):
+    return flock(LIMIT_LOCK, wait)
+
+
+def lstart(pid):
+    """ps's lstart, one blank between words, as agent-refresh.sh's lstart()."""
+    try:
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                           env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return " ".join(r.stdout.split())
+
+
+def ar_holder_alive(pid, start):
+    """The lock's holder lives and is agent-refresh or codex-limit (its
+    recorded start time matches: never a reused pid)."""
+    if not pid.isdigit() or not start or not cp.pid_alive(int(pid)) or lstart(int(pid)) != start:
+        return False
+    try:
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "agent-refresh.sh" in cmd or "codex-limit" in cmd
+
+
+def ar_read_lock():
+    try:
+        with open(os.path.join(AR_LOCK, "pid")) as f:
+            lines = f.read().split("\n")
+    except OSError:
+        lines = []
+    return (lines + ["", ""])[0].strip(), (lines + ["", ""])[1].strip()
+
+
+def ar_try_lock():
+    """One go at agent-refresh's lock. A holder that is gone (dead, or a
+    reused pid) is broken the way lock() breaks it: renamed aside, checked
+    to be the very lock judged stale, then removed. A live holder is never
+    ended here (agent-refresh's 15-min rule is its own)."""
+    try:
+        os.makedirs(AR_STATE, exist_ok=True)
+        os.mkdir(AR_LOCK)
+    except FileExistsError:
+        pid, start = ar_read_lock()
+        try:
+            mt = os.stat(AR_LOCK).st_mtime
+        except OSError:
+            return False
+        if not pid:
+            if time.time() - mt <= 10:
+                return False   # being taken right now
+        elif ar_holder_alive(pid, start):
+            return False
+        aside = "%s.stale.%d" % (AR_LOCK, os.getpid())
+        try:
+            os.rename(AR_LOCK, aside)
+        except OSError:
+            return False
+        pid2, start2 = "", ""
+        try:
+            with open(os.path.join(aside, "pid")) as f:
+                ls = (f.read().split("\n") + ["", ""])
+            pid2, start2 = ls[0].strip(), ls[1].strip()
+            mt2 = os.stat(aside).st_mtime
+        except OSError:
+            mt2 = None
+        if (pid2, start2, mt2) != (pid, start, mt):
+            if not os.path.exists(AR_LOCK):
+                with contextlib.suppress(OSError):
+                    os.rename(aside, AR_LOCK)
+            shutil_rmtree(aside)
+            return False
+        shutil_rmtree(aside)
+        try:
+            os.mkdir(AR_LOCK)
+        except OSError:
+            return False
+    except OSError:
+        return False
+    # our pid, never over another's (noclobber, as lock())
+    try:
+        fd = os.open(os.path.join(AR_LOCK, "pid"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except OSError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write("%d\n%s\n" % (os.getpid(), lstart(os.getpid())))
+    return True
+
+
+def shutil_rmtree(path):
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def refresh_lock(wait=AR_LOCK_WAIT):
+    """agent-refresh.sh's lock for the length of a restart; yields whether it
+    was got within `wait` s."""
+    end, got = time.time() + wait, False
+    while True:
+        got = ar_try_lock()
+        if got or time.time() >= end:
+            break
+        time.sleep(0.5)
+    try:
+        yield got
+    finally:
+        if got and ar_read_lock()[0] == str(os.getpid()):
+            shutil_rmtree(AR_LOCK)
+
+
+# ------------------------------------------------------------------ the pane
+def pane_of(win):
+    """WIN (a window or pane id) -> {pane, window, tty, cwd, cmd, ...} for its
+    one pane running Codex (the first pane when none is recognisable)."""
+    out = tmux("list-panes", "-t", win, "-F",
+               "#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_path}\t#{pane_current_command}"
+               "\t#{window_active}\t#{pane_active}\t#{session_attached}\t#{session_name}\t#{pane_in_mode}"
+               "\t#{window_id}")
+    rows = [l.split("\t") for l in out.splitlines() if l.strip()]
+    if not rows:
+        return None
+    pick = next((r for r in rows if r[0] == win), None) \
+        or next((r for r in rows if r[4] in CODEX_COMMS or "codex" in r[4]), rows[0])
+    return {"pane": pick[0], "pane_pid": int(pick[1]), "tty": pick[2], "cwd": pick[3], "cmd": pick[4],
+            "on_screen": pick[5] == "1" and pick[6] == "1" and pick[7] != "0",
+            "session": pick[8], "in_mode": pick[9] == "1", "window": pick[10]}
+
+
+def tty_comm(pid):
+    """(tty name, command basename) of a process, or (None, None)."""
+    try:
+        r = subprocess.run(["ps", "-o", "tty=,comm=", "-p", str(pid)], capture_output=True, text=True,
+                           timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    parts = r.stdout.strip().split(None, 1)
+    if len(parts) != 2:
+        return None, None
+    return parts[0], os.path.basename(parts[1].strip())
+
+
+def is_codex_on(pid, tty):
+    """The pid is a Codex on that terminal: a stale record's reused pid is not."""
+    t, c = tty_comm(pid)
+    return bool(t) and t == os.path.basename(tty or "") and c in CODEX_COMMS
+
+
+def codex_record(info):
+    """The live codex-session-track record for the pane -> (pid, record) or
+    (None, {}). Only a pid that is a Codex on the pane's terminal counts."""
+    for pid, rec in sorted(cp.codex_records(), reverse=True):
+        if (rec.get("env") or {}).get("tmux_pane") == info["pane"] and is_codex_on(pid, info["tty"]):
+            return pid, rec
+    return None, {}
+
+
+def tty_procs(tty):
+    """[(pid, comm)] on a terminal."""
+    r = subprocess.run(["ps", "-t", tty.replace("/dev/", ""), "-o", "pid=,comm="],
+                       capture_output=True, text=True, timeout=5)
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out.append((int(parts[0]), os.path.basename(parts[1])))
+    return out
+
+
+def at_shell(info):
+    procs = tty_procs(info["tty"])
+    return bool(procs) and all(c in SHELLS for _, c in procs)
+
+
+def proc_start(pid):
+    return cp.proc_starts([pid]).get(pid)
+
+
+def codex_pid(info):
+    pid, rec = codex_record(info)
+    if pid:
+        return pid, rec
+    for p, comm in tty_procs(info["tty"]):
+        if comm == "codex":
+            return p, {}
+    return None, {}
+
+
+def user_typing(info):
+    if not info["on_screen"]:
+        return False
+    now = time.time()
+    with contextlib.suppress(Exception):
+        for line in tmux("list-clients", "-F", "#{client_session}\t#{client_activity}").splitlines():
+            sess, act = (line.split("\t") + [""])[:2]
+            if sess == info["session"] and act.isdigit() and now - int(act) < TYPING_GRACE:
+                return True
+    return False
+
+
+DRAFT_WHY = "unsent text in codex's composer"
+
+
+def composer_clear(pane):
+    """(rc, why): 0 empty, 3 a draft, 2 unreadable (agent-refresh.sh's `box`
+    verb: tmux-mcp's reader)."""
+    if os.environ.get("CODEX_LIMIT_BOX") == "empty":
+        return 0, ""
+    try:
+        r = subprocess.run(["bash", AGENT_REFRESH, "box", pane, "codex"], capture_output=True,
+                           text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 2, "can't read codex's composer: %s" % e
+    if r.returncode == 0:
+        return 0, ""
+    if r.returncode == 3:
+        return 3, DRAFT_WHY
+    return 2, "can't read codex's composer" + (": " + r.stdout.strip().splitlines()[0] if r.stdout.strip() else "")
+
+
+def codex_draft(op, pane, pid, path):
+    """agent-refresh.sh `_codex_draft read|put`: the draft, byte for byte,
+    through Codex's Ctrl+G and codex-editor (U5's codex_read_draft /
+    codex_put_draft; only a codex started with codex-editor as its $VISUAL
+    can be read). -> (rc, why): 0 done, else why not."""
+    try:
+        r = subprocess.run(["bash", AGENT_REFRESH, "_codex_draft", op, pane, str(pid), path],
+                           capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "%s: %s" % (type(e).__name__, e)
+    return r.returncode, (r.stdout.strip().splitlines() or ["exit %d" % r.returncode])[-1]
+
+
+def composer_ready(screen, cursor_y=None):
+    """Codex has drawn its composer: 0.177 frames it in rules, a `›` line
+    with a rule right above it and another within the next 12 lines
+    (fixtures/codex-screens/177-*). A screen with no rule at all (0.171)
+    counts when the cursor's line starts with `›`. Pure."""
+    lines = [ANSI.sub("", l).rstrip() for l in screen.split("\n")]
+    rules = [i for i, l in enumerate(lines) if RULE.match(l)]
+    for i, l in enumerate(lines):
+        if l.lstrip().startswith("›") and i - 1 in rules and any(i < j <= i + 12 for j in rules):
+            return True
+    if not rules and cursor_y is not None and 0 <= cursor_y < len(lines):
+        return lines[cursor_y].lstrip().startswith("›")
+    return False
+
+
+def screen_ready(pane):
+    with contextlib.suppress(Exception):
+        cur = tmux("display-message", "-p", "-t", pane, "#{cursor_y}").strip()
+        return composer_ready(tmux("capture-pane", "-p", "-t", pane), int(cur) if cur.isdigit() else None)
+    return False
+
+
+def resume_line(info, sid):
+    """closed-tabs.sh's build_cmd for codex (the line agent sleep types), else
+    a plain `codex resume <sid>`."""
+    cmd = ""
+    if os.path.exists(CLOSED_TABS):
+        script = ('source "$1" pinned-json >/dev/null 2>&1 || exit 1; set +e; '
+                  'declare -F build_cmd >/dev/null || exit 1; build_cmd codex "$2" "" "" "{}"')
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            r = subprocess.run(["bash", "-c", script, "_", CLOSED_TABS, sid], capture_output=True,
+                               text=True, timeout=30, stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                cmd = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    if not cmd:
+        wrapper = os.environ.get("CODEX_LIMIT_CODEX_BIN") or os.path.expanduser("~/.local/bin/codex")
+        cmd = "%s resume %s" % (shlex.quote(wrapper) if os.access(wrapper, os.X_OK) else "codex",
+                                shlex.quote(sid))
+    return cmd
+
+
+# ------------------------------------------------------------------ journal
+def journal_edit(fn):
+    """Read-modify-write restarts.json under its lock. -> fn's result."""
+    with flock(JOURNAL_LOCK, 10) as got:
+        j = cp.read_json(JOURNAL, {}) or {}
+        if not isinstance(j, dict):
+            j = {}
+        t = time.time()
+        j = {k: v for k, v in j.items() if isinstance(v, dict) and t - float(v.get("at") or 0) <= JOURNAL_TTL}
+        res = fn(j)
+        if got:
+            cp.write_json(JOURNAL, j)
+        return res
+
+
+def journal_get(wid):
+    return journal_edit(lambda j: j.get(wid))
+
+
+def journal_put(wid, entry):
+    journal_edit(lambda j: j.__setitem__(wid, entry))
+
+
+def journal_drop(wid):
+    journal_edit(lambda j: j.pop(wid, None))
+
+
+def type_resume(info, line):
+    """The resume into the pane's shell, as agent-refresh.sh's type_line: ONE
+    tmux command list, only while the pane is still that shell's: the
+    terminal's sane modes back first (a Codex ended by SIGTERM leaves it raw,
+    -isig -icanon: a C-c would land as a literal ^C byte, docs/agent-sleep.md),
+    copy mode off, C-c for a fresh prompt, then, once the shell reads that
+    prompt (agent-refresh.sh _ready), the line and Enter. Raises when it was
+    not typed (the journal keeps the line for the next try)."""
+    tty, pane, ppid = info["tty"], info["pane"], int(info["pane_pid"])
+    if not re.match(r"^/dev/[A-Za-z0-9]+$", tty or "") or not re.match(r"^%[0-9]+$", pane):
+        raise RuntimeError("odd terminal or pane: %r %r" % (tty, pane))
+    buf = "codex-limit-%d" % os.getpid()
+    paste = "paste-buffer -d -r -b %s -t %s ; send-keys -t %s Enter" % (buf, pane, pane)
+    ready = AGENT_REFRESH.replace("#", "##")
+    if os.path.exists(AGENT_REFRESH) and not re.search(r"['\"\\\s]", ready):
+        paste = "if-shell \"/bin/bash '%s' _ready %s %d\" \"%s\"" % (ready, tty, ppid, paste)
+    inner = ("run-shell \"%s -f %s sane >/dev/null 2>&1\" ; copy-mode -q -t %s ; send-keys -t %s C-c ; %s"
+             % (STTY, tty, pane, pane, paste))
+    tmux("set-buffer", "-b", buf, "--", line, ";",
+         "if-shell", "-F", "-t", pane, "#{==:#{pane_pid},%d}" % ppid, inner)
+    # Pasting deletes the buffer.
+    if subprocess.run([TMUX, "show-buffer", "-b", buf], capture_output=True, timeout=10).returncode == 0:
+        tmux("delete-buffer", "-b", buf, check=False)
+        raise RuntimeError("its shell did not come to a prompt (or the pane changed)")
+
+
+def draft_kept(wid, draft, why):
+    """The draft could not go back: it stays in its file, and Mack is told
+    where (never its text)."""
+    log("restart %s: draft not put back (%s), kept in %s" % (wid, why, draft))
+    notify("Codex tab %s restarted on the live login; its unsent draft could not be put back (%s). "
+           "It is saved in %s" % (wid, why, draft), "error")
+
+
+def wait_back(info, old_pid, sid, wid, draft=None):
+    """Until the resumed process registers and draws its composer; then a
+    carried draft goes back into it (agent-refresh.sh `_codex_draft put`)."""
+    deadline = time.time() + REGISTER_WAIT
+    npid = None
+    while time.time() < deadline:
+        time.sleep(1)
+        p, rec = codex_record(info)
+        if p and p != old_pid and rec.get("session_id") == sid:
+            npid = p
+            break
+    if not npid:
+        return 1, "typed the resume in %s, but codex did not register within %d s" % (wid, REGISTER_WAIT)
+    journal_drop(wid)
+    deadline = time.time() + READY_WAIT
+    while time.time() < deadline:
+        if screen_ready(info["pane"]):
+            log("restart %s: back as pid %d" % (wid, npid))
+            note = ""
+            if draft and os.path.exists(draft):
+                rc, why = codex_draft("put", info["pane"], npid, draft)
+                if rc == 0:
+                    with contextlib.suppress(OSError):
+                        os.unlink(draft)
+                    log("restart %s: its draft is back in the composer" % wid)
+                    note = "; its draft is back"
+                else:
+                    draft_kept(wid, draft, why)
+                    note = "; its draft could not go back (%s), kept in %s" % (why, draft)
+            return 0, "restarted %s (pid %s -> %d)%s" % (wid, old_pid or "-", npid, note)
+        time.sleep(0.5)
+    if draft and os.path.exists(draft):
+        draft_kept(wid, draft, "its composer was not drawn")
+    return 1, "codex is back in %s (pid %d) but its composer was not drawn within %d s" % (wid, npid, READY_WAIT)
+
+
+def refresh_busy(wid):
+    """agent-refresh is at this tab: its journal has a restart of it in
+    flight, or it is asleep (agent sleep). "" = neither."""
+    if os.path.exists(os.path.join(AR_JOURNAL, wid.lstrip("@") + ".json")):
+        return "agent-refresh is restarting it"
+    try:
+        if tmux("show-options", "-wqv", "-t", wid, "@agent_asleep", check=False).strip():
+            return "it is asleep (agent sleep)"
+    except (OSError, subprocess.SubprocessError):
+        return "its window options could not be read"
+    return ""
+
+
+def live_room():
+    """The live login's room from codex-pool.json, or None."""
+    view = cp.read_json(cp.OUT, {}) or {}
+    a = next((a for a in view.get("accounts") or [] if isinstance(a, dict) and a.get("active")), None)
+    return a.get("room") if a and cp.is_num(a.get("room")) else None
+
+
+def restart(win, wait=False, if_stale=False):
+    """-> (rc, message): 0 restarted or nothing to do, 3 refused, 1 failed."""
+    try:
+        info = pane_of(win)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        return 1, "no window %s: %s" % (win, e)
+    if not info:
+        return 1, "no pane in %s" % win
+    wid = info["window"]
+    # One restarter at a time per tab: agent sleep and the version refresh
+    # (agent-refresh.sh) kill and type into this same shell. Their lock, held
+    # to the end; a tab they are at is left to them.
+    with refresh_lock() as got:
+        if not got:
+            return 3, "busy: agent-refresh holds its lock (a sleep or refresh at work)"
+        busy = refresh_busy(wid)
+        if busy:
+            return 3, "busy: " + busy
+        return restart_locked(info, win, wid, wait, if_stale)
+
+
+def restart_locked(info, win, wid, wait, if_stale):
+    pid, rec = codex_pid(info)
+    if not pid:
+        # A restart of ours that died after its kill: the tab is at its
+        # shell, the journal has the resume line (and the draft's file).
+        j = journal_get(wid)
+        if j and j.get("pane") == info["pane"] and at_shell(info) and not info["in_mode"]:
+            log("restart %s: no codex, resuming %s from the journal" % (wid, j.get("sid")))
+            try:
+                type_resume(info, j["line"])
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                return 1, "could not type the resume in %s: %s" % (wid, e)
+            draft = j.get("draft")
+            if not wait and not draft:
+                return 0, "resumed %s from the journal (session %s)" % (wid, j.get("sid"))
+            return wait_back(info, None, j.get("sid"), wid, draft)
+        return 3, "no codex process in %s" % win
+    started = proc_start(pid)
+    if if_stale and started is not None:
+        p = cp.load_pool()
+        if p.get("history"):
+            stale = cp.account_at(p, started) != p.get("live")
+        else:
+            stale = started < float((cp.read_json(cp.OUT, {}) or {}).get("switched_at") or 0)
+        if not stale:
+            return 0, "already on the live login (started on it)"
+    rr = live_room()
+    if rr is not None and rr < cp.HEADROOM:
+        return 3, "the live Codex login has no room either (%.0f points)" % rr
+    sid = rec.get("session_id") or ""
+    if not sid:
+        return 3, "couldn't tie the codex session to %s" % win
+    if info["in_mode"]:
+        return 3, "pane in copy mode"
+    if user_typing(info):
+        return 3, "Mack is typing in that tab"
+    rc, why = composer_clear(info["pane"])
+    draft = None
+    if rc == 3:
+        # A draft rides along, exactly (Codex's Ctrl+G and codex-editor, as
+        # agent sleep carries one); refused only when it cannot be read whole.
+        os.makedirs(DRAFTS, mode=0o700, exist_ok=True)
+        draft = os.path.join(DRAFTS, "%s-%d.txt" % (re.sub(r"[^A-Za-z0-9._-]", "_", sid), int(time.time())))
+        drc, dwhy = codex_draft("read", info["pane"], pid, draft)
+        if drc == 0 and not os.path.isfile(draft):
+            drc, dwhy = 1, "no draft came out"
+        if drc != 0:
+            with contextlib.suppress(OSError):
+                os.unlink(draft)
+            return 3, "%s, and it cannot be carried over exactly: %s" % (DRAFT_WHY, dwhy)
+        log("restart %s: its draft read into %s" % (wid, draft))
+    elif rc != 0:
+        return 3, why
+    cwd = rec.get("cwd") or info["cwd"]
+    line = " clear; cd %s && %s" % (shlex.quote(cwd), resume_line(info, sid))
+    entry = {"sid": sid, "line": line, "pane": info["pane"], "at": int(time.time())}
+    if draft:
+        entry["draft"] = draft
+    journal_put(wid, entry)
+    log("restart %s: pid %d, session %s" % (wid, pid, sid))
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
+    # Gone, and only the shell left on the terminal.
+    deadline = time.time() + EXIT_WAIT
+    while time.time() < deadline:
+        time.sleep(0.5)
+        if cp.pid_alive(pid):
+            continue
+        if at_shell(info):
+            break
+    else:
+        # The journal (and a draft's file) stay: should it exit later, the
+        # next restart resumes it from there.
+        return 1, "codex (pid %d) did not exit within %d s" % (pid, EXIT_WAIT)
+    try:
+        type_resume(info, line)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        return 1, "could not type the resume in %s: %s (the next restart types it)" % (wid, e)
+    if not wait and not draft:
+        return 0, "restarted %s (session %s)" % (wid, sid)
+    return wait_back(info, pid, sid, wid, draft)
+
+
+# ------------------------------------------------------------------ hit / tick
+def mark_limit(p, key, resets_at, t):
+    r = p["readings"].setdefault(key, {})
+    wins = r.get("windows") or {}
+    hit = False
+    for m, w in wins.items():
+        if resets_at > 0 and cp.is_num(w.get("resets_at")) and abs(w["resets_at"] - resets_at) <= cp.MATCH:
+            w["used"] = 100.0
+            hit = True
+    if not hit and wins and resets_at > 0:
+        lw = cp.long_window(wins)
+        wins[lw] = {"used": 100.0, "resets_at": int(resets_at)}
+    r["windows"] = wins
+    r["reached"] = {"type": "limit", "at": int(t), "resets_at": int(resets_at) if resets_at > 0 else None}
+
+
+def tab_account(p, win, live_key):
+    """The login WIN's process runs on: the one live when it started
+    (codex-pool's history); the live one when that cannot be told."""
+    with contextlib.suppress(Exception):
+        info = pane_of(win)
+        pid, _ = codex_pid(info) if info else (None, {})
+        started = proc_start(pid) if pid else None
+        if started is not None and cp.history(p):
+            return cp.account_at(p, started) or live_key
+    return live_key
+
+
+def run_agent_pause(*args):
+    if not os.path.exists(AGENT_PAUSE):
+        return
+    cmd = [AGENT_PAUSE] if os.access(AGENT_PAUSE, os.X_OK) else ["python3", AGENT_PAUSE]
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(cmd + list(args), capture_output=True, timeout=900, stdin=subprocess.DEVNULL)
+
+
+def swap_away(p, t, why):
+    """Swap the live login to the saved one with the most room, fetching
+    saved logins with no reading first. -> (name or None, reason)."""
+    unknown = [n for n, m in p["profiles"].items() if cp.room(p, m.get("key"), t, m) is None]
+    if unknown:
+        cp.fetch_unknown(p, t)
+    name, reason = cp.pick_next(p, t, True, False, unknown_ok=True)
+    if name:
+        cp.switch_to(p, name, why)
+    return name, reason
+
+
+def handle_limit(p, live, win, resets_at, turn, t, rollout=""):
+    """The pool side of a limit in WIN. -> (message, login switched to or None)."""
+    if rollout and os.path.exists(rollout):
+        got_tc = cp.last_token_count(rollout)
+        if got_tc:
+            w, ts, reached = got_tc
+            key = cp.reading_account(p, w, ts, live and live["key"])
+            cp.put_reading(p, key, w, ts, "rollout", reached)
+    live_key = live and live["key"]
+    acct = tab_account(p, win, live_key)
+    if acct:
+        mark_limit(p, acct, resets_at, t)
+    p["tabs"][win] = {"account": acct, "resets_at": resets_at, "since": int(t), "turn": turn}
+    meta = next((m for m in p["profiles"].values() if m.get("key") == live_key), None)
+    rr = cp.room(p, live_key, t, meta) if live_key else None
+    if acct and live_key and acct != live_key and (rr is None or rr >= cp.HEADROOM):
+        # An earlier hit swapped already: this tab only has to move.
+        return ("the live login has room (%s): the tab moves to it" % (
+            "%.0f points" % rr if rr is not None else "no reading yet")), None
+    if not acct:
+        return "no Codex login", None
+    name, why = swap_away(p, t, "limit in %s" % win)
+    if name:
+        return "switched to %r (%s)" % (name, why), name
+    return "no swap: %s; waits for %s" % (why, time.strftime("%a %H:%M", time.localtime(resets_at))
+                                          if resets_at else "the limit to lift"), None
+
+
+def start_sweep(to):
+    cp.write_json(SWEEP, {"at": int(time.time()), "to": to, "wins": {}})
+
+
+def hit(win, resets_at, turn, rollout):
+    t = cp.now()
+    try:
+        resets_at = int(float(resets_at or 0))
+    except ValueError:
+        resets_at = 0
+    switched, dup = None, False
+    try:
+        with limit_lock(2 * LOCK_WAIT) as got:
+            if not got:
+                log("hit %s: limit lock busy; the next tick adopts it" % win)
+            else:
+                with cp.locked(LOCK_WAIT, soft=True) as ok:
+                    if not ok:
+                        log("hit %s: pool busy; the next tick adopts it" % win)
+                    else:
+                        p = cp.load_pool()
+                        live = cp.sync(p)
+                        prev = p["tabs"].get(win) or {}
+                        if turn not in ("", "-") and prev.get("turn") == turn:
+                            log("hit %s: turn %s already handled" % (win, turn))
+                            dup = True
+                        else:
+                            msg, switched = handle_limit(p, live, win, resets_at, turn, t, rollout)
+                            cp.save_pool(p)
+                            cp.publish(cp.build_view(p, cp.read_live()[1], t))
+                            log("hit %s (turn %s, resets %s): %s" % (win, turn, resets_at, msg))
+    except SystemExit as e:   # codex-pool's refusals: the hook still exits 0
+        log("hit %s: %s" % (win, e))
+    if dup:
+        return 0
+    if switched:
+        notify("limit hit: Codex switched to %s, restarting the tab" % switched)
+        start_sweep(switched)
+    run_agent_pause("limit-add", win)
+    run_agent_pause("limit-tick")
+    if switched:
+        sweep()
+    return 0
+
+
+def limited_windows():
+    """{window: (resets_at, since)} for codex windows marked limited, or None
+    when tmux cannot be read (nothing is forgotten then)."""
+    try:
+        out = tmux("list-windows", "-a", "-F", "#{window_id}\t#{@agent_limit}")
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return None
+    res = {}
+    for line in out.splitlines():
+        wid, _, lim = line.partition("\t")
+        parts = lim.split()
+        if len(parts) >= 2 and parts[1] == "codex":
+            try:
+                res[wid] = (int(float(parts[0])), int(float(parts[2])) if len(parts) > 2 else 0)
+            except ValueError:
+                res[wid] = (0, 0)
+    return res
+
+
+def on_battery():
+    v = os.environ.get("CODEX_LIMIT_ON_BATTERY")
+    if v in ("0", "1"):
+        return v == "1"
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        r = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5)
+        return "Battery Power" in (r.stdout.splitlines() or [""])[0]
+    return False
+
+
+def early_poll_due(p, live_key, waited, t):
+    """The early-reset poll's back-off (the docstring)."""
+    iv = EARLY_POLL if waited < EARLY_SLOW_AFTER else EARLY_SLOW
+    ep = float((p["readings"].get(live_key) or {}).get("endpoint_at") or 0)
+    last = max(float(p.get("early_polled") or 0), ep)
+    if t - last < iv:
+        return False
+    if on_battery() and t - last < 2 * iv:
+        return False
+    return True
+
+
+def tick():
+    """See the docstring: adopt, sync, swap when a saved login came free,
+    early poll."""
+    t = cp.now()
+    poll, switched = False, None
+    try:
+        with limit_lock(0) as got:
+            if not got:
+                return 0
+            with cp.locked(30, soft=True) as ok:
+                if not ok:
+                    return 0
+                p = cp.load_pool()
+                live = cp.sync(p)
+                lims = limited_windows()
+                if lims is not None:
+                    # forget tabs no longer limited; adopt limited codex
+                    # windows no hit recorded (a hit that found the pool busy)
+                    p["tabs"] = {w: v for w, v in p["tabs"].items() if isinstance(v, dict) and w in lims}
+                    for w, (resets, since) in sorted(lims.items()):
+                        if w in p["tabs"]:
+                            continue
+                        msg, sw = handle_limit(p, live, w, resets, "-", t)
+                        if since:
+                            p["tabs"][w]["since"] = since
+                        log("tick: adopted %s: %s" % (w, msg))
+                        if sw:
+                            switched = sw
+                            live = cp.read_live()[1]
+                live_key = live and live["key"]
+                stuck = [v for v in p["tabs"].values() if v.get("account") == live_key]
+                if stuck and not switched:
+                    meta = next((m for m in p["profiles"].values() if m.get("key") == live_key), None)
+                    rr = cp.room(p, live_key, t, meta)
+                    if rr is None or rr < cp.HEADROOM:
+                        name, why = swap_away(p, t, "tick")
+                        if name:
+                            switched = name
+                            log("tick: switched to %s: %s" % (name, why))
+                        else:
+                            waited = t - min(float(v.get("since") or t) for v in stuck)
+                            if early_poll_due(p, live_key, waited, t):
+                                p["early_polled"] = int(t)
+                                poll = True
+                cp.save_pool(p)
+                cp.publish(cp.build_view(p, cp.read_live()[1], t))
+    except SystemExit as e:
+        log("tick: %s" % e)
+    if switched:
+        notify("Codex switched to %s: a saved login has room" % switched)
+        start_sweep(switched)
+    if poll:
+        cp.refresh_live()
+        with contextlib.suppress(SystemExit):
+            with cp.locked(30, soft=True) as ok:
+                if ok:
+                    p = cp.load_pool()
+                    live = cp.sync(p)
+                    cp.save_pool(p)
+                    cp.publish(cp.build_view(p, live, t))
+    if os.path.exists(SWEEP):
+        sweep()
+    return 0
+
+
+# ------------------------------------------------------------------ sweep
+def sweep():
+    """See the docstring."""
+    st = cp.read_json(SWEEP)
+    if not isinstance(st, dict):
+        return 0
+    t = time.time()
+    if t - float(st.get("at") or 0) > SWEEP_TTL:
+        with contextlib.suppress(OSError):
+            os.unlink(SWEEP)
+        return 0
+    with flock(SWEEP_LOCK, 0) as got:
+        if not got:
+            return 0
+        p = cp.load_pool()
+        live_key = p.get("live")
+        if not cp.history(p):
+            return 0
+        try:
+            out = tmux("list-panes", "-a", "-F", "#{pane_id}\t#{window_id}\t#{@agent_state}\t#{@agent_limit}")
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            return 0
+        rows = {}
+        for line in out.splitlines():
+            f = (line.split("\t") + ["", "", ""])[:4]
+            rows[f[0]] = f[1:]
+        recs = cp.codex_records()
+        starts = cp.proc_starts([pid for pid, _ in recs])
+        wins = st.setdefault("wins", {})
+        pending = False
+        for pid, rec in recs:
+            pane = (rec.get("env") or {}).get("tmux_pane")
+            if pane not in rows or pid not in starts:
+                continue
+            wid, state, lim = rows[pane]
+            if lim or cp.account_at(p, starts[pid]) == live_key:
+                continue   # the limit engine's own, or already on the live login
+            e = wins.setdefault(wid, {"tries": 0})
+            if e.get("done") or e["tries"] >= SWEEP_TRIES:
+                continue
+            if state not in ("idle", "done") or t - float(e.get("at") or 0) < SWEEP_SPACING:
+                pending = True   # working or asking: later, no try spent
+                continue
+            e["tries"] += 1
+            e["at"] = int(t)
+            rc, msg = restart(wid, wait=True, if_stale=True)
+            log("sweep %s (try %d): %s" % (wid, e["tries"], msg))
+            if rc == 0:
+                e["done"] = True
+            elif rc == 3 and msg.startswith("busy:"):
+                e["tries"] -= 1   # agent-refresh is at it: later, no try spent
+                pending = True
+            elif e["tries"] < SWEEP_TRIES:
+                pending = True
+        if pending:
+            cp.write_json(SWEEP, st)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(SWEEP)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    verb, args = argv[0], argv[1:]
+    try:
+        if verb == "hit":
+            a = (args + ["", "0", "-", ""])[:4]
+            return hit(*a)
+        if verb == "tick":
+            return tick()
+        if verb == "sweep":
+            return sweep()
+        if verb == "restart":
+            if not args:
+                raise SystemExit("usage: codex-limit restart WIN [--wait] [--if-stale]")
+            rc, msg = restart(args[0], "--wait" in args, "--if-stale" in args)
+            print(msg)
+            return rc
+    except SystemExit as e:
+        if verb in ("hit", "tick", "sweep"):   # hooks never fail
+            log("%s: %s" % (verb, e))
+            return 0
+        raise
+    except Exception as e:   # a hook must never fail loudly
+        log("%s: %s: %s" % (verb, type(e).__name__, e))
+        return 0 if verb in ("hit", "tick", "sweep") else 1
+    raise SystemExit("codex-limit: unknown verb %r" % verb)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

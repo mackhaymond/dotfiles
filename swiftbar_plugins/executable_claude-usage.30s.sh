@@ -655,6 +655,61 @@ case "$state" in
     ;;
 esac
 
+# ---- Codex CLI (codex-pool.json) --------------------------------------------
+# codex-pool sync (run once a minute by the tmux usage tick) publishes the
+# Codex logins' usage with a display block: `show` (Codex ran in the last 6 h,
+# it is the default agent, or a tab waits on its limit), `primary` (the
+# default agent is codex: @agent_default), `text`, `color`. Shown: its own
+# section in the dropdown while `show`; the menu bar lines become Codex's
+# while `primary` (its short window on line 1, its long one on line 2; a plan
+# with one window keeps Claude's weekly line below it).
+CODEX_POOL_FILE="$CACHE_DIR/codex-pool.json"
+CODEX_POOL_BIN="$HOME/.local/bin/codex-pool"
+codex_show='false' codex_primary='false' codex_text='' codex_color='' codex_saved=0
+if [[ -f "$CODEX_POOL_FILE" ]] && command -v jq >/dev/null 2>&1; then
+  parsed="$(jq -r '[(.display.show // false | tostring), (.display.primary // false | tostring),
+      .display.text // "", .display.color // "", ([.accounts[]? | select(.saved)] | length)] | @tsv' \
+      "$CODEX_POOL_FILE" 2>/dev/null | tr '\t' '\037' || true)"
+  [[ -n "$parsed" ]] && IFS=$'\037' read -r codex_show codex_primary codex_text codex_color codex_saved <<<"$parsed"
+fi
+if [[ "$codex_primary" == 'true' && "$auth_required" == 0 ]]; then
+  # "1d 4% (-10%)" / "5h 23% 7d 40% (+3%)": one "<label> <pct>%" per window.
+  read -r cw1 cp1 cw2 cp2 _ <<<"${codex_text//(*)/}"
+  if [[ -n "${cw1:-}" ]]; then
+    split_pace "$codex_text"
+    if [[ -n "${cw2:-}" ]]; then
+      l1="${cw1}: $(printf '%4s' "$cp1")"; p1=''
+      l2="${cw2}: $(printf '%4s' "$cp2")"; p2="$SPLIT_PACE"
+      c2="$(color_to_hex "$codex_color")"
+    else
+      l1="${cw1}: $(printf '%4s' "$cp1")"; p1="$SPLIT_PACE"
+    fi
+    m1="$TEXTC"; m2="$TEXTC"
+    c1="$(color_to_hex "$codex_color")"
+  fi
+fi
+
+emit_codex_section() {
+  [[ "$codex_show" == 'true' || "$codex_primary" == 'true' ]] || return 0
+  [[ -f "$CODEX_POOL_FILE" ]] || return 0
+  echo '---'
+  printf 'Codex: %s | color=%s\n' "${codex_text:---%}" "$(color_to_hex "$codex_color")"
+  # One row per login: "* name  plan  1d 4% · resets Tue 8:15 PM".
+  jq -r --argjson now "$now" '
+    .accounts[]? |
+    ((if .active then "● " else "○ " end) + (.name // "(unsaved)") + "  " + (.plan // "") + "  "
+     + ([.windows[]? | .label + " " + (if .used == null then "--" else (.used | round | tostring) end) + "%"
+         + (if .reset then " (reset)" else "" end)] | join("  "))
+     + (if (.free_at // 0) > $now then "  · free " + (.free_at | strflocaltime("%a %H:%M")) else "" end)
+     + (if .reserve then "  · reserve " + (.reserve | tostring) + "%" else "" end))
+  ' "$CODEX_POOL_FILE" 2>/dev/null | while IFS= read -r row; do
+    printf '%s | %s color=%s\n' "$row" "$MONO_FONT" "$GRAY"
+  done
+  if [[ -x "$CODEX_POOL_BIN" ]] && (( codex_saved >= 2 )); then
+    printf 'Switch Codex login (most room) | sfimage=arrow.triangle.2.circlepath bash="%s" param1=next terminal=false refresh=true\n' "$CODEX_POOL_BIN"
+  fi
+}
+
 RAW_FILE="$CACHE_DIR/usage-raw.json"
 MONO_FONT='font=Menlo size=12'
 
@@ -1200,6 +1255,7 @@ else
     printf 'No usage data yet | color=%s\n' "$GRAY"
   fi
 fi
+emit_codex_section
 echo '---'
 printf 'Refresh now | sfimage=arrow.clockwise bash="%s" param1=refresh-now terminal=false refresh=true\n' "$PLUGIN_PATH"
 printf 'Usage settings on claude.ai | sfimage=arrow.up.right href=https://claude.ai/settings/usage\n'

@@ -133,19 +133,21 @@ index and their trust.
 |---|---|
 | SessionStart (matcher `startup\|resume` for the indicator) | indicator `idle codex`, `codex-session-track` |
 | UserPromptSubmit | chezmoi-guard, indicator `running codex`, `codex-progress-hook` |
-| PreToolUse | chezmoi-guard, `codex-progress-hook` |
+| PreToolUse | chezmoi-guard, `codex-progress-hook`, `agent-gate wake-hold` (86400 s, fast path) |
 | PermissionRequest | indicator `needs-approval codex` |
 | PostToolUse | chezmoi-guard, indicator `heartbeat codex`, `codex-progress-hook` |
 | Stop | chezmoi-guard (15 s), indicator `done codex`, `codex-progress-hook` |
-| SubagentStop | `codex-progress-hook` (not the guard, see above; not the indicator, see below) |
+| SubagentStop | `codex-progress-hook` (not the guard, see above; it runs the indicator's `subagent-stop codex` itself, see below) |
 | SubagentStart | `codex-progress-hook` |
 | SessionEnd | indicator `clear codex`, `codex-session-track`, `codex-progress-hook` |
 
 Indicator = `bash ~/.config/tmux/scripts/agent-tab-indicator.sh <mode> codex`
-(10 s). Its `subagent-stop` mode is Claude-only today (it exits at once for
-codex), so it is not registered on SubagentStop: agent-spawn's `codex_trust`
-refuses Codex children while any indicator hook is untrusted, and a
-do-nothing group would only block spawns until it was trusted.
+(10 s). It has no SubagentStop group of its own: agent-spawn's
+`codex_trust` refuses Codex children while any indicator hook is untrusted,
+and a new group needs another trust. Its `subagent-stop codex` (clearing a
+finished subagent's needs-input on the parent tab) runs from the
+already-trusted `codex-progress-hook` on SubagentStop instead (THE
+INDICATOR'S SUBAGENTSTOP below).
 
 `codex-progress-hook <EventName>` (tmux-mcp's progress hooks for Codex,
 `dot_local/bin/executable_codex-progress-hook`) is wrapped so it fails open
@@ -154,13 +156,65 @@ timeout 3 s. A missing script or any failure exits 0. Its SubagentStart and
 SubagentStop groups go together: the tmux MCP counts a Codex subagent (one
 that holds the tab's job open) only from its SubagentStart to its
 SubagentStop, and ignores subagent tool events no start vouches for.
-SessionEnd closes the tab's open job at once.
+SessionEnd closes the tab's open job at once. (Codex 0.177.4 clamps every
+SessionEnd hook's timeout to 3 s and says so as a startup warning, "clamping
+SessionEnd hook timeout to 3s"; the 10 s entries above run as 3 s ones.)
 
-Not registered: the DarkWake hold (`~/.claude/hooks/agent-gate.sh pre-tool`).
-That script also runs Claude's weekly-reserve check after the hold and would
-stop Codex with `{"continue":false}` when the Claude main account passes 90%.
-It needs a hold-only mode first; the entry to add is noted in the modify
-script.
+`codex-progress-hook` also carries two jobs that would otherwise need groups
+of their own (each new group is another trust round in `/hooks`):
+
+- THE HOOKED MARK: tmux-mcp asks it (an extra `"tab": "hooked"`, alone, in
+  its answer to a session's first PreToolUse / PostToolUse each turn that has
+  nothing else to say: an older hook drops an answer with a key it does not
+  know) to set `@agent_progress_hooked` ("<epoch> <session id>") on its own
+  pane's window, only while the window's `@agent_session_id` is that
+  session (a Codex subagent's hooks run in the parent's tab and never mark
+  it); its SessionEnd unsets it, only when the mark is its own. The sidebar
+  shows a Codex row's missing report as `?%` (and tmux-mcp reminds, then
+  refuses one call) only while the mark names the window's current session,
+  so a tab whose hooks are untrusted stays exempt, and a mark left by a Codex
+  that died without its SessionEnd counts for nothing. The tmux call runs in
+  a detached child after the hook has printed and exited, so it never holds
+  Codex up.
+- THE INDICATOR'S SUBAGENTSTOP: on SubagentStop it hands its exact stdin to
+  `bash ~/.config/tmux/scripts/agent-tab-indicator.sh subagent-stop codex`
+  (which clears a finished subagent's needs-input on the parent tab), fire
+  and forget from a detached child after the hook has exited, kill switch or
+  not; a missing script is a no-op. So the indicator has no SubagentStop
+  group (an untrusted one makes agent-spawn refuse every Codex child).
+- THE INBOX: on UserPromptSubmit, PostToolUse and Stop it runs U1's
+  `codex-inbox <Event>` (beside it in `~/.local/bin`) with the same stdin, in
+  parallel, killed 2 s after the hook started (the groups' timeout is 3 s;
+  a whole answer it printed before the kill still counts), and merges its
+  answer: additionalContexts joined, Stop's `{"decision":"block"}` passed
+  through.
+
+The DarkWake hold is `~/.claude/hooks/agent-gate.sh wake-hold`, the hold
+only (Claude's weekly-reserve check is not run for Codex), wrapped so a
+missing script exits 0. Codex awaits PreToolUse before the tool's process
+starts, so the tool waits while the Mac is in DarkWake. Proven on 0.177.4
+(fake pmset, scratch CODEX_HOME):
+
+- no clamp: a hold of 627 s (past Codex's 600 s default) ended when the
+  faked DarkWake did, and the command ran then (PostToolUse 627 s after
+  PreToolUse). Only SessionEnd / Interrupt timeouts are clamped (to 3 s,
+  `normalize_command_hook`).
+- a PreToolUse hook that times out fails OPEN: "Hook failed · hook timed out
+  after 3s", the hook is killed and the tool runs (default `on_failure`).
+- with unified exec the MODEL is not held: after its yield time the
+  exec_command call returns "still running" and the turn can end (it did,
+  at 39 s); the held command itself runs only on a real wake, and every
+  later tool call is held the same way.
+
+Its command has a FAST PATH (`GATE` in modify_hooks.json.tmpl): Codex runs
+each hook as `$SHELL -lc` (zsh here), which after an awake check stamps
+`$TMPDIR/agent-gate-awake` with `$EPOCHSECONDS` (builtins only); a call
+within 10 s of a stamp exits at once without the gate. Measured: ~0.6 ms
+over the bare shell start every hook group costs anyway, against ~14 ms
+for sh + pmset; three tool calls in a row ran pmset once. A DarkWake only
+comes after minutes asleep, so a stamp that young is never from before it
+(a held tool proven again with the fast path in place). Another shell, an
+old, future or junk stamp: the gate, as before.
 
 The guard itself is registered on four events, each as one group with **no
 matcher**:

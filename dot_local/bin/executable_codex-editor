@@ -1,0 +1,79 @@
+#!/bin/sh
+# codex-editor: the $VISUAL of every Codex tab (the codex wrapper sets it, and
+# keeps Mack's own editor in CODEX_EDITOR_REAL). Codex's Ctrl+G writes the
+# composer's text to a temp file, runs `$VISUAL <file>`, and on exit 0 reads
+# the file back into the composer (trailing whitespace trimmed).
+#
+# Normally this just runs Mack's editor: CODEX_EDITOR_REAL, else EDITOR, else vi.
+#
+# agent-refresh.sh (agent sleep, version refresh) uses it to carry an unsent
+# draft over a restart EXACTLY (docs/agent-sleep.md "Drafts"): it leaves a
+# request for this terminal, <dir>/<tty>.req, then presses Ctrl+G in the pane.
+# A request is four lines: the verb, an absolute path, the pid of the codex it
+# is for, and the epoch it is good until:
+#   dump <path>    the composer's text, byte for byte, copied to <path>; the
+#                  composer is left as it was (bar trailing blanks)
+#   load <path>    <path>'s text put INTO the composer, only if it is empty;
+#                  <path>.loaded marks it done. A composer with anything in it
+#                  (typed since it read empty) is kept as it is, and copied to
+#                  <path>.busy first.
+#   noop           nothing (a Ctrl+G agent-refresh pressed and stopped waiting
+#                  for: it must not open an editor when it lands late)
+# Then it exits at once: no editor is ever shown. A request is taken once
+# (renamed first); one past its time, or for another codex (not this editor's
+# parent, or its parent's parent: a codex running `sh -c`), is dropped and the
+# real editor runs. <dir> is CODEX_EDITOR_DIR, else
+# ${XDG_STATE_HOME:-~/.local/state}/codex-editor; <tty> the editor's terminal
+# (ttys012), which is the Codex pane's.
+f=""
+for a in "$@"; do f=$a; done
+dir=${CODEX_EDITOR_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-editor}
+t=$(tty 2>/dev/null) || t=""
+case "$t" in /dev/*) t=${t#/dev/} ;; *) t="" ;; esac
+case "$t" in *[!A-Za-z0-9]*) t="" ;; esac
+
+real_editor() {
+    r=${CODEX_EDITOR_REAL:-${EDITOR:-}}
+    # Never itself (a VISUAL that already was this when the wrapper ran).
+    case "$r" in *codex-editor|*codex-editor\ *) r=${EDITOR:-} ;; esac
+    case "$r" in *codex-editor|*codex-editor\ *|'') r=vi ;; esac
+    # As Codex runs $VISUAL: its words, then the file.
+    exec /bin/sh -c "$r \"\$@\"" codex-editor "$@"
+}
+
+[ -n "$t" ] && [ -n "$f" ] && [ -f "$dir/$t.req" ] || real_editor "$@"
+claim="$dir/$t.req.$$"
+mv "$dir/$t.req" "$claim" 2>/dev/null || real_editor "$@"
+verb="" path="" cpid="" until=""
+{ IFS= read -r verb; IFS= read -r path; IFS= read -r cpid; IFS= read -r until; } <"$claim"
+rm -f "$claim"
+case "$cpid$until" in ''|*[!0-9]*) real_editor "$@" ;; esac
+# Past its time: the one who left it gave up long ago (and Mack pressed Ctrl+G).
+[ "$(date +%s)" -le "$until" ] || real_editor "$@"
+# For this codex: its pid is this editor's parent (or the parent's parent).
+p=$$ i=0 ours=""
+while [ "$i" -lt 3 ]; do
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    case "$p" in ''|0|1|*[!0-9]*) break ;; esac
+    [ "$p" = "$cpid" ] && { ours=1; break; }
+    i=$((i + 1))
+done
+[ -n "$ours" ] || real_editor "$@"
+umask 077
+case "$verb" in
+    dump)
+        case "$path" in /*) ;; *) exit 0 ;; esac
+        cp "$f" "$path.part.$$" 2>/dev/null && mv -f "$path.part.$$" "$path" || rm -f "$path.part.$$" ;;
+    load)
+        case "$path" in /*) ;; *) exit 0 ;; esac
+        if [ -s "$f" ]; then
+            # Typed in since it read empty: never over it.
+            cp "$f" "$path.busy.$$" 2>/dev/null && mv -f "$path.busy.$$" "$path.busy" || rm -f "$path.busy.$$"
+            : >"$path.loaded"
+        elif [ -f "$path" ]; then
+            cat "$path" >"$f" && : >"$path.loaded"
+        fi ;;
+esac
+# 0 always: Codex reads the file back (a dump's, a noop's or a refused load's
+# unchanged; a load's the text). Nonzero would print "Failed to open editor".
+exit 0

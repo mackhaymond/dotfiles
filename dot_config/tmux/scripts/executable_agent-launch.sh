@@ -181,6 +181,34 @@ AGENT_ARGS=(
   "aider      -         -"
 )
 
+# HOOKLESS LAUNCH PROMPTS (`start --prompt-file`, so route --agent and
+# desk-new --agent): how an agent with no hooks (AGENT_ARGS prompt -, which
+# agent-spawn keeps refusing) still gets a desk tab's first prompt.
+#   argv   on its command line after `--` (cursor-agent: its positional
+#          prompt starts the interactive TUI with it)
+#   type   no flag starts its TUI with a message (aider's --message runs it
+#          headless and exits), so it is typed in once the agent is ready
+#          (one line only: several would be submitted one by one, so a
+#          multi-line prompt is refused before anything opens):
+#          `type-when-ready` (below) waits for the agent in front, its screen
+#          still for 2 s and its last line matching READY, then pastes the
+#          text (bracketed) and presses Enter.
+#   id       how    READY (an ERE on the last non-blank screen line)
+HOOKLESS_PROMPT=(
+  "cursor    argv   -"
+  "aider     type   >[[:space:]]*$"
+)
+
+# hookless_prompt ID: "<how> <ready>" for ID, nothing (exit 1) when it has none.
+hookless_prompt() {
+  local r id how ready
+  for r in "${HOOKLESS_PROMPT[@]}"; do
+    read -r id how ready <<<"$r"
+    [[ "$id" == "$1" ]] && { printf '%s %s' "$how" "$ready"; return 0; }
+  done
+  return 1
+}
+
 # args_of ID: "<prompt> <model>" for ID, "- -" when it has no row.
 args_of() {
   local r id pf mf
@@ -553,9 +581,11 @@ cmd_start() {
 
   # A hookless agent (cursor, aider: the table's notes) is not born an
   # agent: a shell tab marked with its harness, as `go` opens one (its line
-  # unsets the mark when it exits). Such an agent takes no launch prompt.
-  local auto="$R_CMD" kept
-  [[ "$R_KIND" != - ]] || auto="{ $R_CMD; } always { tmux set-option -uw -t \"\$TMUX_PANE\" @agent_harness 2>/dev/null; }"
+  # unsets the mark when it exits). Its launch prompt goes the HOOKLESS
+  # LAUNCH PROMPTS way: on its command line, or typed once it is ready.
+  local auto="$R_CMD" kept typed="" ready=""
+  local unmark='tmux set-option -uw -t "$TMUX_PANE" @agent_harness 2>/dev/null'
+  [[ "$R_KIND" != - ]] || auto="{ $R_CMD; } always { $unmark; }"
   if [[ -n "$pfile" ]]; then
     [[ -f "$pfile" && -r "$pfile" ]] || { start_err "cannot read prompt file: $pfile"; return 1; }
     # grep: 0 some text, 1 blank (no prompt), anything else an error (never
@@ -563,8 +593,26 @@ cmd_start() {
     grep -q '[^[:space:]]' -- "$pfile" 2>/dev/null
     case $? in
       0)
+        local hp how
+        if [[ "$R_KIND" == - ]]; then
+          hp="$(hookless_prompt "$agent")" || { start_err "$agent takes no launch prompt"; return 1; }
+          read -r how ready <<<"$hp"
+          # Typed in, a prompt of several lines would go in as several
+          # prompts (aider submits each line it is given: no multi-line paste
+          # without its { } block), so only a one-line prompt is typed.
+          if [[ "$how" == type ]] && (($(grep -c '[^[:space:]]' -- "$pfile" 2>/dev/null || echo 2) > 1)); then
+            start_err "$agent takes a one-line launch prompt only (typed in, each line would be sent on its own)"
+            return 1
+          fi
+        fi
         kept="$(keep_prompt "$pfile")" || { start_err "cannot keep the prompt in $PROMPT_DIR"; return 1; }
-        auto="$(prompt_auto "$kept")" || { rm -f -- "$kept"; start_err "$agent takes no launch prompt"; return 1; }
+        if [[ "$R_KIND" != - ]]; then
+          auto="$(prompt_auto "$kept")" || { rm -f -- "$kept"; start_err "$agent takes no launch prompt"; return 1; }
+        elif [[ "$how" == argv ]]; then
+          auto="{ $R_CMD -- \"\$(<$(sq "$kept"))\"; } always { $unmark; }"
+        else
+          typed="$kept"
+        fi
         ;;
       1) ;;
       *) start_err "cannot read prompt file: $pfile"; return 1 ;;
@@ -594,6 +642,13 @@ cmd_start() {
       start_err "opened $wid, but no temp file for its birth"
     fi
   fi
+  # A typed launch prompt: a detached helper waits for the agent, then types
+  # it (it outlives this call; route returns at once, as for any launch).
+  if [[ -n "$typed" ]]; then
+    nohup bash "${BASH_SOURCE[0]}" type-when-ready ${client:+--client "$client"} "$wid" "$typed" "$ready" \
+      </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+  fi
   if ((switch)); then
     t switch-client ${client:+-c "$client"} -t "$sid:$wid" 2>/dev/null || start_err "opened $wid, but could not switch ${client:-the client} to it"
     focus
@@ -601,7 +656,59 @@ cmd_start() {
   printf '%s\n' "$wid"
 }
 
-[[ -n "${TMUX:-}${LAUNCH_TMUX_BIN:-}" ]] || [[ "${1:-}" == list || "${1:-}" == table || "${1:-}" == start || "${1:-}" == default || "${1:-}" == autostart ]] || {
+# type-when-ready [--client C] WID FILE [READY]: start's helper for a
+# hookless agent with a typed launch prompt (HOOKLESS LAUNCH PROMPTS). Polls
+# window WID every LAUNCH_TYPE_POLL_S (0.5) for up to LAUNCH_TYPE_WAIT_S (90):
+# once a non-shell holds its pane's foreground, the screen has not changed
+# for LAUNCH_TYPE_STILL (4) polls in a row and its last non-blank line matches
+# READY (an ERE; - or empty: any), FILE is pasted there bracketed and Enter
+# pressed, and FILE is removed. The window gone: gives up silently. Never
+# ready in time: a warn toast, FILE kept (its path in the toast). Exit 0
+# typed, 1 not.
+cmd_type_when_ready() {
+  local client=""
+  [[ "${1:-}" == --client ]] && { client="${2:-}"; shift 2; }
+  local wid="${1:-}" file="${2:-}" ready="${3:-}"
+  [[ "$wid" == @* && -f "$file" ]] || { echo "agent-launch: type-when-ready: usage: type-when-ready [--client C] WID FILE [READY]" >&2; return 2; }
+  [[ "$ready" == - ]] && ready=""
+  local wait="${LAUNCH_TYPE_WAIT_S:-90}" poll="${LAUNCH_TYPE_POLL_S:-0.5}" need="${LAUNCH_TYPE_STILL:-4}"
+  local start=$SECONDS prev="" still=0 info pane cmd snap last buf
+  while ((SECONDS - start < ${wait%.*})); do
+    info="$(t display-message -p -t "$wid" "#{pane_id}${US}#{pane_current_command}" 2>/dev/null)" || return 1
+    IFS="$US" read -r pane cmd <<<"$info"
+    [[ "$pane" == %* ]] || return 1
+    case "$cmd" in
+      zsh|-zsh|bash|-bash|sh|-sh|fish|login|"") prev=""; still=0 ;;
+      *)
+        snap="$(t capture-pane -p -t "$pane" 2>/dev/null)" || return 1
+        if [[ -n "$prev" && "$snap" == "$prev" ]]; then still=$((still + 1)); else still=0; fi
+        prev="$snap"
+        if ((still >= need)); then
+          last="$(printf '%s\n' "$snap" | grep -v '^[[:space:]]*$' | tail -n 1)"
+          if [[ -z "$ready" ]] || printf '%s\n' "$last" | grep -Eq -- "$ready"; then
+            buf="agentlaunch-$$"
+            # Its one line, without the blank lines or spaces around it.
+            local text
+            text="$(<"$file")"
+            text="${text#"${text%%[![:space:]]*}"}"
+            text="${text%"${text##*[![:space:]]}"}"
+            printf '%s' "$text" | t load-buffer -b "$buf" - 2>/dev/null || return 1
+            t paste-buffer -p -d -b "$buf" -t "$pane" 2>/dev/null || { t delete-buffer -b "$buf" 2>/dev/null; return 1; }
+            sleep 0.3
+            t send-keys -t "$pane" Enter 2>/dev/null
+            rm -f -- "$file"
+            return 0
+          fi
+        fi
+        ;;
+    esac
+    sleep "$poll"
+  done
+  say "$client" warn "the agent in $wid was not ready in ${wait}s: its first prompt was not typed (kept in $file)"
+  return 1
+}
+
+[[ -n "${TMUX:-}${LAUNCH_TMUX_BIN:-}" ]] || [[ "${1:-}" == list || "${1:-}" == table || "${1:-}" == start || "${1:-}" == default || "${1:-}" == autostart || "${1:-}" == type-when-ready ]] || {
   echo "agent-launch: not inside tmux" >&2
   exit 1
 }
@@ -619,8 +726,9 @@ case "${1:-}" in
   default) shift; default_id "${1:-}" ;;
   autostart) shift; cmd_autostart "$@" ;;
   start) shift; cmd_start "$@" ;;
+  type-when-ready) shift; cmd_type_when_ready "$@" ;;
   *)
-    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR" >&2
+    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR | type-when-ready [--client C] WID FILE [READY]" >&2
     exit 2
     ;;
 esac

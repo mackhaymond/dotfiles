@@ -344,7 +344,9 @@ Hidden-ness of a session: `tmux display -p -t '=stash' '#{@space_hidden}'`
    agent takes it at its next tool call). A Claude or abby tab launched with
    the tmux channel gets it directly as a `<channel source="inbox">` event and
    the result says `via channel`; an idle Codex gets it through `codex queue`
-   (`via codex queue`), an OpenCode tab through its tmux-inbox plugin
+   (`via codex queue`; a fresh /new thread `via codex queue table`) and a
+   busy one through its codex-inbox hook (`via codex hook`, at its next
+   tool call or as its turn ends), an OpenCode tab through its tmux-inbox plugin
    (`via opencode inbox`) and a Copilot tab with extensions on through its
    tmux-inbox extension (`via copilot inbox`), and an agy tab through its
    language server (`via agy rpc`), a draft in its box staying; every

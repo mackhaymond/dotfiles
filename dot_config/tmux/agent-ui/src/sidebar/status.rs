@@ -452,6 +452,7 @@ impl Bar {
         let mut bar = Bar::default();
         if let Some(st) = st {
             bar.usage = usage(st);
+            bar.usage.extend(oai_usage(st));
             bar.stale = match st.resurrect_stale.trim() {
                 "" => None,
                 "refused" => Some("save refused".into()),
@@ -520,6 +521,34 @@ fn usage(st: &crate::tmux::Status) -> Vec<Usage> {
     let w_label = if no_session { labelled("W") } else { "W".into() };
     v.push(Usage::read(w_label, text(&st.weekly_text), tmux_colour(&st.weekly_color), m1));
     v.push(Usage::read(if icon.is_empty() { "F".into() } else { icon }, text(&st.scoped_text), tmux_colour(&st.scoped_color), m2));
+    v
+}
+
+/// OpenAI Codex's meters (`@oai_*`, codex-pool's publisher), after
+/// Claude's: `cx S` (its 5 h window) and `cx W` (its weekly one), each only
+/// when it has a number, and none unless `@oai_show` is "1" (Codex used
+/// lately). The text is drawn like status-right's (`12% (+3%)`), the
+/// colour by the same level-and-pace rule as Claude's meters
+/// ([`crate::sidebar::layout`] `level_pace_ink`), dim while the reading is
+/// stale (`@oai_stale` "1").
+pub fn oai_usage(st: &crate::tmux::Status) -> Vec<Usage> {
+    if !st.oai_shown() {
+        return Vec::new();
+    }
+    let num = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let stale = st.oai_stale.trim() == "1";
+    let dim = if stale { tmux_colour("brightblack") } else { None };
+    let mut v = Vec::new();
+    for (label, m) in [("cx S", &st.oai[0]), ("cx W", &st.oai[1])] {
+        let Some(used) = num(&m.used) else { continue };
+        let delta = num(&m.expected).map(|e| (used - e).round() as i32);
+        let text = match delta {
+            Some(d) => format!("{used:.0}% ({}{d}%)", if d >= 0 { "+" } else { "" }),
+            None => format!("{used:.0}%"),
+        };
+        let meter = crate::tmux::Meter { delta: delta.map(|d| d.to_string()).unwrap_or_default(), ..m.clone() };
+        v.push(Usage::read(label.into(), text, dim, &meter));
+    }
     v
 }
 
@@ -1078,6 +1107,39 @@ mod tests {
         st.resize(crate::tmux::STATUS_FORMATS.len(), String::new());
         f.extend(st);
         f.join("\x1f")
+    }
+
+    #[test]
+    fn codex_meters_follow_claudes() {
+        let bar = |oai: &[(usize, &str)]| {
+            let mut st = vec![""; crate::tmux::STATUS_FORMATS.len()];
+            st[4] = "71% (-1%)";
+            for &(i, v) in oai {
+                st[i] = v;
+            }
+            Bar::build(&Snapshot::parse(&[row("main", 1, "@2", &[]), client("main", "@2", &st)].join("\n")), Some("/dev/ttys999"))
+        };
+        let words = |b: &Bar| b.usage.iter().map(|u| (u.label.clone(), u.text.clone())).collect::<Vec<_>>();
+        let pair = |l: &str, t: &str| (l.to_string(), t.to_string());
+        let full = [(44, "12"), (45, "9"), (46, "1800000000"), (47, "40"), (48, "55"), (49, "1800500000"), (50, "0"), (51, "1")];
+        let b = bar(&full);
+        assert_eq!(words(&b)[3..], [pair("cx S", "12% (+3%)"), pair("cx W", "40% (-15%)")]);
+        let s = &b.usage[3];
+        assert_eq!((s.used, s.expected, s.delta, s.resets, s.color), (Some(12.0), Some(9.0), Some(3), Some(1_800_000_000), None));
+        // Not shown (@oai_show "0" or unset): none, Claude's untouched.
+        let mut off = full;
+        off[7] = (51, "0");
+        assert_eq!(words(&bar(&off)), [pair("S", "71% (-1%)"), pair("W", "--%"), pair("F", "--%")]);
+        assert_eq!(bar(&full[..7]).usage.len(), 3);
+        // No data at all: none; a window with no number (a free plan's
+        // single window lands in weekly): only the other one; no pace: the
+        // level alone.
+        assert_eq!(bar(&[(50, "1"), (51, "1")]).usage.len(), 3);
+        assert_eq!(words(&bar(&[(47, "2"), (51, "1")]))[3..], [pair("cx W", "2%")]);
+        // Stale: dimmed.
+        let mut stale = full;
+        stale[6] = (50, "1");
+        assert!(bar(&stale).usage[3..].iter().all(|u| u.color == tmux_colour("brightblack") && u.color.is_some()));
     }
 
     #[test]

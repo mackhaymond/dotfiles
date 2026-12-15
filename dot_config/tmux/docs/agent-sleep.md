@@ -108,10 +108,12 @@ and battery rules):
 4. Not on screen on any client.
 5. Nothing only the process holds (a wakeup, a cron, a Monitor, a watched
    artifact, background work: refresh's `helper scan` and `bg`), and `stash.sh
-   check` passes. A draft in a claude or abby composer is carried over (see
-   *Drafts*); in any other harness's it refuses, and so does a composer that
-   cannot be read. The scans are Claude Code's (claude and abby); `stash.sh
-   check` runs for every kind.
+   check` passes. A draft in a claude, abby or codex composer is carried over
+   (see *Drafts*); in any other harness's it refuses, and so does a composer
+   that cannot be read. The scans are Claude Code's (claude and abby); for a
+   codex, a background terminal still running (a child of codex on a pty of
+   its own: its footer's `1 background terminal running`) refuses, since Codex
+   stops them as it exits. `stash.sh check` runs for every kind.
 6. The agent is its shell's foreground job; for claude, its transcript is where
    `--resume` looks and its model is known (refresh's *The model*).
 7. A viewer: `<viewer> sleep-view --help` succeeds. Without one nothing sleeps.
@@ -172,12 +174,69 @@ agent is seen.
 
 ### Drafts
 
-Text typed in a claude or abby composer and not sent no longer keeps a tab
-awake: it is carried over, on the sleep's own idle rule (refresh's 8 h draft
-rule is refresh's alone). Other harnesses still refuse a draft.
+Text typed in a claude, abby or codex composer and not sent no longer keeps a
+tab awake: it is carried over, on the sleep's own idle rule (refresh's 8 h
+draft rule is refresh's alone; a codex version refresh, being a codex sleep
+woken at once, keeps that 8 h rule too). Other harnesses (opencode, grok,
+copilot, agy) still refuse a draft.
+
+**Codex** goes through its own editor, because its screen cannot prove a
+draft whole (a tab shows as blanks, trailing blanks and wrapped vs typed line
+breaks look alike, a tall draft scrolls). Codex's Ctrl+G writes the composer,
+byte for byte (a `[Pasted Content N chars]` chip comes out expanded), to a
+temp file and runs `$VISUAL` on it; on exit 0 it reads the file back with its
+trailing whitespace trimmed. The codex wrapper (`~/.local/bin/codex`) makes
+`$VISUAL` `~/.local/bin/codex-editor` and keeps Mack's own editor in
+`CODEX_EDITOR_REAL`. codex-editor runs that editor, unless agent-refresh left
+a request for the pane's terminal in `${XDG_STATE_HOME}/codex-editor/<tty>.req`:
+four lines, the verb (`dump`, `load` or `noop`), a path, the pid of the codex
+it is for, and the epoch it is good until. One is taken once (renamed first),
+and only while good and when that pid is codex-editor's parent (or its
+parent's parent); anything else is dropped and Mack's editor runs. Then it
+copies the composer out or the file in and exits at once, no editor shown.
+
+- **Pressing Ctrl+G** (`codex_editor_call`): the request, then ONE tmux
+  command list that presses Ctrl+G only while the pane is still that shell's
+  and not in copy mode. Not pressed: the request is taken back at once. Pressed
+  and not answered in 5 s (a busy codex): the request becomes a `noop` good
+  for 30 s, so the Ctrl+G landing late opens no editor and moves no text (it
+  can only trim the composer's trailing blanks, as any Ctrl+G does); one that
+  codex-editor took just too late has its output waited for and dropped.
+  Outputs go to codex-editor's own folder first (`out-*`, `put-*`, gone after
+  10 min), so a late one is never a stray draft. After every answer,
+  `codex_editor_back` waits for the codex to be back from its editor (no
+  codex-editor under it, bracketed paste on again: Codex turns it off while
+  its editor runs) before anything is pasted.
+- **Read** (`codex_read_draft`): only a codex whose process has `VISUAL=…/codex-editor`
+  (read from its environment; a codex started before the wrapper set it
+  refuses the draft as before), its composer read as a draft by the codex
+  reader right before. What comes back must be the composer on screen (its top
+  `›` row is in it; a chip-only composer: at least the chip's N characters
+  back and no chip left in them; no image placeholder). The trailing blanks
+  Codex trimmed on the way back are pasted back at once, so the composer is
+  byte for byte as it was whatever comes next (a sleep refused after the read
+  leaves it untouched).
+- **Put back** (`codex_put_draft`, from `_draft_back`, once the woken composer
+  reads empty): a `load` through codex-editor (the draft minus its trailing
+  whitespace, which Codex would trim), a `dump` to see it whole, then the
+  trailing whitespace as one bracketed paste. codex-editor never loads over
+  text: anything typed in since the composer read empty stays as typed (its
+  trailing blanks pasted back) and the draft is handed over instead. A woken
+  codex without codex-editor gets the whole file as one bracketed paste (a
+  long one shows as Codex's chip, which expands to the same text). Proven
+  byte-exact on a real Codex 0.177.4, its composer in INSERT and in vim NORMAL
+  (Ctrl+G works in both and leaves the mode as it was; a bracketed paste
+  inserts as text in both): multi-line, tabs, trailing blanks and tab,
+  unicode, a 300-char line, more lines than the composer shows, a pasted chip.
+- **Its terminal**: Codex 0.177.4 leaves the terminal raw when SIGTERM ends it
+  (`-isig -icanon -icrnl`), so the C-c before the sleep line would be a
+  literal byte in zsh's line (it ran as `^C'agent-ui' …`, not found).
+  `type_line` runs `stty sane` on the pane's terminal first, for a codex only,
+  inside its guarded tmux command list (never on a tab the guard turned away).
 
 - **Before the kill** (after the last look and the terminal check, before the
-  marker): refresh's `read_draft` reads it whole, the window made 3000 wide for
+  marker): codex's through codex-editor (above); claude's and abby's by
+  refresh's `read_draft`, which reads it whole, the window made 3000 wide for
   a second or two (on screen too, for a sleep by hand; the viewer's snapshot is
   taken earlier, at its own size). A draft that cannot be read whole (a pasted
   text or image chip, a line too long, no redraw) refuses the sleep: `its draft
@@ -197,8 +256,8 @@ rule is refresh's alone). Other harnesses still refuse a draft.
   waits up to 90 s for: the same pane, the conversation back in a new process,
   `@agent_state` idle, no turn begun since, bracketed paste on, the composer
   read empty. On screen is fine. One tmux command list pastes it
-  (`paste-buffer -p`, never Enter); once it shows, the file goes and the record
-  (if still there) says `draft_done back`.
+  (`paste-buffer -p`, never Enter; a codex: `codex_put_draft`, above); once it
+  shows, the file goes and the record (if still there) says `draft_done back`.
 - **Not put back** (typed in first, in use, no bracketed paste, timeout): the
   file is handed over, renamed `drafts/handed-<sid>-<epoch>.txt` and touched,
   `draft_done handed`, and one toast says where (`Agent wake`).

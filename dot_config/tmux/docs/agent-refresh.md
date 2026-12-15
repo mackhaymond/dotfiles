@@ -166,6 +166,14 @@ over:
    failed restart's toast names the file too. A tick that died before the
    signal keeps the file unless the draft is still to be seen in the composer.
 
+A **codex** tab is restarted as a codex sleep woken at once (`judge_codex`,
+`codex_restart`: outdated when its process started before the installed
+`@openai/codex` package was written, on another version). Its draft rides the
+same 8 h rule, but is read and put back through Codex's own Ctrl+G and
+`codex-editor`, byte for byte (docs/agent-sleep.md *Drafts*); a codex started
+without codex-editor as its `$VISUAL`, or with a background terminal still
+running, is refused.
+
 Kept: whatever the resume command keeps (launch flags), the model, and a
 draft carried over. Not
 kept, as with ⌘Z and a reboot restore: what was changed inside the session

@@ -1,0 +1,1192 @@
+#!/usr/bin/python3 -I
+"""codex-pool: a pool of Codex (ChatGPT) logins, the Codex twin of cswap.
+
+    codex-pool list [--json]              every saved login, its usage and room
+    codex-pool add NAME [--reserve PCT]   save the login Codex uses now as NAME
+    codex-pool use NAME [--allow-reserve] make NAME the login Codex uses
+    codex-pool next [--auto] [--allow-reserve] [--dry-run] [--json]
+                                          switch to the saved login with the most room
+    codex-pool reserve NAME PCT|off       keep NAME's last PCT% of its long window
+    codex-pool remove NAME                forget a saved login (never the live file)
+    codex-pool sync [--publish]           fold new usage readings in; write codex-pool.json
+    codex-pool refresh-live               fetch the live login's usage now (the publisher)
+    codex-pool status [--json]            the pool as readers see it (codex-pool.json)
+
+THE LOGIN is ~/.codex/auth.json ($CODEX_HOME). A saved login is a byte copy
+of it under the state dir (profiles/<name>.json, 0600, the dir 0700). Nothing
+here ever prints a token: identities are read from the id_token's claims
+(email, plan, ChatGPT account and user id) and only those are shown.
+
+NEVER LOSE THE LIVE LOGIN. Before the file is replaced, the live bytes go into
+the profile they belong to (a rotated refresh token is kept that way), or,
+when no profile holds that account, into a new profile named after its email
+(said in the output), and into backups/ (the last 8). The new file is written
+next to the live one and renamed over it (atomic), then read back.
+
+A RUNNING Codex does not see the swap: codex-rs caches auth in memory and
+reloads it only on a 401, and only when the account on disk is the one it
+started with ("External modifications to stored credentials will NOT be
+observed until reload() is called explicitly", login/src/auth/manager.rs; a
+different account is refused with "signed in to another account"). So a tab
+must be restarted (`codex resume`) to use the new login: codex-limit does that
+for a rate-limited tab, and after a swap for idle tabs left on the old login
+(its sweep). Which login a process runs on is told by its start time against
+the history of live-login changes kept here. Its refresh reloads the file and
+skips when the account changed (codex 0.177.4), so a tab on the old login
+does not write over the new one, except in the instant between: sync undoes
+such a write-back within WRITEBACK s of our swap, keeping its tokens.
+
+USAGE per login (docs: dot_config/tmux/docs/agent-pause.md, "Codex"): two
+sources, no polling of our own. (1) codexbar-usage-status.sh's codex block in
+usage.json (the endpoint, through CodexBar, for the live login), attributed by
+the email CodexBar reports; (2) every rollout's token_count event carries the
+rate_limits Codex got with that response (primary/secondary: used_percent,
+window_minutes, resets_at), read incrementally from rollouts that changed
+since the last sync. A reading whose window resets when a known login's does
+belongs to that login; otherwise to the live one, and only when it is newer
+than the last switch. A login whose window has reset counts as 0% there.
+`next` (and codex-limit, for a login with no reading) may fetch a saved
+login's usage once through codexbar with a private CODEX_HOME copy (that
+copy's tokens are written back if CodexBar refreshed them), never a login a
+running Codex is on. sync runs at most once a minute, from the usage status
+tick, and only when something Codex changed.
+
+codex-pool.json (~/.cache/codexbar-tmux/, no secrets) is what every other
+reader uses: tmux, SwiftBar, agent-pause.py, the sidebar, CuaNotch.
+"""
+import base64
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+AUTH = os.path.join(CODEX_HOME, "auth.json")
+STATE = os.environ.get("CODEX_POOL_HOME") or os.path.join(HOME, ".local/state/codex-pool")
+PROFILES = os.path.join(STATE, "profiles")
+BACKUPS = os.path.join(STATE, "backups")
+POOL = os.path.join(STATE, "pool.json")
+LOCK = os.path.join(STATE, "lock")
+LOG = os.path.join(STATE, "log")
+CACHE_DIR = os.path.join(HOME, ".cache/codexbar-tmux")
+OUT = os.environ.get("CODEX_POOL_OUT") or os.path.join(CACHE_DIR, "codex-pool.json")
+USAGE = os.environ.get("CODEX_POOL_USAGE") or os.path.join(CACHE_DIR, "usage.json")
+RAW = os.environ.get("CODEX_POOL_RAW") or os.path.join(CACHE_DIR, "usage-raw-codex.json")
+SESSIONS = os.environ.get("CODEX_POOL_SESSIONS") or os.path.join(CODEX_HOME, "sessions")
+STATUS_SH = os.environ.get("CODEX_POOL_STATUS_SH") or os.path.join(
+    HOME, ".config/tmux/scripts/codexbar-usage-status.sh")
+CODEXBAR = os.environ.get("CODEX_POOL_CODEXBAR") or "codexbar"
+TMUX = os.environ.get("CODEX_POOL_TMUX") or "tmux"   # "none": publish nothing
+
+KEEP_BACKUPS = 8
+MATCH = 120          # s: two readings of one window agree on resets_at within this
+SWITCH_SETTLE = 60   # s after a switch before a rollout reading is the new login's
+FRESH = 1800         # s: a reading this young needs no fetch before `next`
+HEADROOM = 2         # points under the cap a login needs to be picked
+SHOW_RECENT = 6 * 3600   # s: the tmux segment shows while Codex ran this recently
+TAIL = 256 * 1024    # bytes of a changed rollout read for its last token_count
+SHORT_MAX = 360      # min: a window this long or shorter is the "short" (5 h) one
+HISTORY_KEEP = 50    # live-login changes remembered (which login a process started on)
+WRITEBACK = 300      # s after our own switch a write-back of the old login is undone
+
+
+def now():
+    try:
+        return float(os.environ.get("CODEX_POOL_NOW") or time.time())
+    except ValueError:
+        return time.time()
+
+
+def log(msg):
+    try:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        if os.path.getsize(LOG) > 256 * 1024:
+            with open(LOG) as f:
+                lines = f.readlines()[-500:]
+            with open(LOG, "w") as f:
+                f.writelines(lines)
+    except OSError:
+        pass
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_atomic(path, data, mode=0o600):
+    """Write bytes/str next to `path` and rename over it (same dir: atomic)."""
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".codex-pool-", dir=d)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def write_json(path, obj, mode=0o600):
+    write_atomic(path, json.dumps(obj, indent=1, sort_keys=True) + "\n", mode)
+
+
+@contextlib.contextmanager
+def locked(wait=30.0, soft=False):
+    """The pool lock. Busy after `wait` s: SystemExit, or with soft=True
+    yields False (the caller skips its work) instead of True."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    f = open(LOCK, "w")
+    end = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() >= end:
+                f.close()
+                if soft:
+                    yield False
+                    return
+                raise SystemExit("codex-pool: busy (another codex-pool holds the lock)")
+            time.sleep(0.1)
+    try:
+        yield True
+    finally:
+        fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()
+
+
+# ------------------------------------------------------------------ identity
+def jwt_claims(token):
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        c = json.loads(base64.urlsafe_b64decode(part.encode()))
+        return c if isinstance(c, dict) else {}
+    except Exception:
+        return {}
+
+
+def identity(raw):
+    """auth.json bytes -> {key, email, plan, account_id} or None. Never a token."""
+    try:
+        d = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    tok = d.get("tokens") if isinstance(d.get("tokens"), dict) else {}
+    claims = jwt_claims(tok.get("id_token") or "")
+    auth = claims.get("https://api.openai.com/auth") or {}
+    acct = tok.get("account_id") or auth.get("chatgpt_account_id")
+    user = auth.get("chatgpt_user_id") or auth.get("user_id") or claims.get("sub")
+    if acct:
+        key = "%s/%s" % (user or "-", acct)
+    elif d.get("OPENAI_API_KEY"):
+        key = "apikey/%d" % (sum(bytearray(d["OPENAI_API_KEY"].encode())) % 100000)
+    else:
+        return None
+    return {"key": key, "email": claims.get("email") or "", "plan": auth.get("chatgpt_plan_type") or "",
+            "account_id": acct or ""}
+
+
+def read_live():
+    """-> (bytes or None, identity or None)."""
+    try:
+        with open(AUTH, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None, None
+    return raw, identity(raw)
+
+
+def profile_path(name):
+    return os.path.join(PROFILES, name + ".json")
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+
+
+def check_name(name):
+    if not NAME_RE.match(name or ""):
+        raise SystemExit("codex-pool: a name is 1-40 of A-Z a-z 0-9 . _ - (got %r)" % name)
+
+
+# ------------------------------------------------------------------ state
+def load_pool():
+    p = read_json(POOL, {}) or {}
+    p.setdefault("version", 1)
+    p.setdefault("profiles", {})
+    p.setdefault("readings", {})
+    p.setdefault("rollouts", {})
+    p.setdefault("tabs", {})
+    return p
+
+
+def save_pool(p):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    os.makedirs(PROFILES, mode=0o700, exist_ok=True)
+    write_json(POOL, p)
+
+
+def profile_by_key(p, key):
+    for name, meta in sorted(p["profiles"].items()):
+        if meta.get("key") == key:
+            return name
+    return None
+
+
+def unique_name(p, base):
+    base = re.sub(r"[^A-Za-z0-9._-]", "-", base or "codex")[:32].strip("-.") or "codex"
+    if not base[0].isalnum():
+        base = "c" + base
+    name, i = base, 2
+    while name in p["profiles"]:
+        name, i = "%s-%d" % (base, i), i + 1
+    return name
+
+
+def store_profile(p, name, raw, ident):
+    os.makedirs(PROFILES, mode=0o700, exist_ok=True)
+    write_atomic(profile_path(name), raw, 0o600)
+    meta = p["profiles"].setdefault(name, {})
+    meta.update(key=ident["key"], email=ident["email"], plan=ident["plan"],
+                captured_at=int(now()))
+    meta.setdefault("added_at", int(now()))
+    meta.setdefault("reserve", None)
+
+
+def capture_live(p, raw, ident, quiet=False):
+    """Keep the live login's current bytes in its profile (rotated tokens), or
+    save it under a new name when no profile has that account. -> name or None."""
+    if not ident:
+        return None
+    name = profile_by_key(p, ident["key"])
+    if name is None:
+        name = unique_name(p, (ident["email"].split("@")[0] if ident["email"] else "codex"))
+        store_profile(p, name, raw, ident)
+        if not quiet:
+            print("saved the live login as %r (%s): it was in no profile" % (name, ident["email"] or ident["key"]))
+        log("captured unsaved live login as %s" % name)
+        return name
+    try:
+        with open(profile_path(name), "rb") as f:
+            same = f.read() == raw
+    except OSError:
+        same = False
+    if not same:
+        store_profile(p, name, raw, ident)
+    return name
+
+
+def backup_live(raw):
+    os.makedirs(BACKUPS, mode=0o700, exist_ok=True)
+    write_atomic(os.path.join(BACKUPS, "auth.%d.json" % int(now() * 1000)), raw, 0o600)
+    old = sorted(f for f in os.listdir(BACKUPS) if f.startswith("auth."))
+    for f in old[:-KEEP_BACKUPS]:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(BACKUPS, f))
+
+
+# ------------------------------------------------------------------ readings
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def windows_from_rate_limits(rl):
+    """token_count rate_limits -> {"<minutes>": {used, resets_at}}."""
+    out = {}
+    if not isinstance(rl, dict):
+        return out
+    for slot in ("primary", "secondary"):
+        w = rl.get(slot)
+        if isinstance(w, dict) and is_num(w.get("used_percent")) and is_num(w.get("window_minutes")):
+            out[str(int(w["window_minutes"]))] = {
+                "used": float(w["used_percent"]),
+                "resets_at": int(w["resets_at"]) if is_num(w.get("resets_at")) else None}
+    return out
+
+
+def long_window(windows):
+    keys = sorted(windows, key=lambda k: int(k))
+    return keys[-1] if keys else None
+
+
+def reading_account(p, windows, ts, live_key):
+    """Which login a reading is: the one whose same window resets when this
+    one does; else the live login, once the last switch has settled."""
+    for key, r in p["readings"].items():
+        for m, w in (r.get("windows") or {}).items():
+            nw = windows.get(m)
+            if nw and is_num(w.get("resets_at")) and is_num(nw.get("resets_at")) \
+                    and abs(w["resets_at"] - nw["resets_at"]) <= MATCH and ts < w["resets_at"]:
+                return key
+    if live_key and ts >= float(p.get("switched_at") or 0) + SWITCH_SETTLE:
+        return live_key
+    return None
+
+
+def put_reading(p, key, windows, ts, source, reached=None):
+    if not key or not windows:
+        return False
+    r = p["readings"].setdefault(key, {})
+    if float(r.get("as_of") or 0) > ts:
+        return False
+    r.update(windows=windows, as_of=int(ts), source=source)
+    if source == "endpoint":
+        r["endpoint_at"] = int(ts)
+    if reached:
+        full = [w["resets_at"] for w in windows.values()
+                if is_num(w.get("used")) and w["used"] >= 100 - HEADROOM and is_num(w.get("resets_at"))]
+        r["reached"] = {"type": reached, "at": int(ts), "resets_at": max(full) if full else None}
+    elif r.get("reached") and ts > float(r["reached"].get("at") or 0) + MATCH:
+        r.pop("reached", None)
+    return True
+
+
+def iso_epoch(s):
+    try:
+        return datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def last_token_count(path, start=0):
+    """The last token_count with rate_limits in a rollout, reading from
+    max(start, size - TAIL). -> (windows, ts, reached) or None."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(start if start <= size else 0, size - TAIL, 0))
+            data = f.read()
+    except OSError:
+        return None
+    for line in reversed(data.split(b"\n")):
+        if b'"token_count"' not in line or b'"rate_limits"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        pl = ev.get("payload") or {}
+        if pl.get("type") != "token_count":
+            continue
+        rl = pl.get("rate_limits")
+        w = windows_from_rate_limits(rl)
+        if not w:
+            continue
+        ts = iso_epoch(ev.get("timestamp") or "") or os.path.getmtime(path)
+        return w, ts, (rl or {}).get("rate_limit_reached_type")
+    return None
+
+
+def records_dir():
+    for d in (os.environ.get("TMUX_ASSISTANT_RESURRECT_DIR"), os.environ.get("XDG_RUNTIME_DIR"),
+              os.environ.get("TMPDIR"), "/tmp"):
+        if d:
+            return d if d.rstrip("/").endswith("tmux-assistant-resurrect") \
+                else os.path.join(d, "tmux-assistant-resurrect")
+    return "/tmp/tmux-assistant-resurrect"
+
+
+# ------------------------------------------------------------------ processes
+# Which login a Codex process runs on is the one that was live when it
+# started (it never re-reads another account, the header), so the pool keeps
+# a history of live-login changes, [[epoch, key], ...], and a process is
+# judged by its start time against it. Two or more switches in a row keep
+# every older tab on the right login.
+def history(p):
+    h = p.get("history")
+    if not isinstance(h, list):
+        h = []
+        if p.get("live"):
+            if p.get("prev_live") and p.get("switched_at"):
+                h = [[0, p["prev_live"]], [int(p["switched_at"]), p["live"]]]
+            else:
+                h = [[0, p["live"]]]
+        p["history"] = h
+    return h
+
+
+def note_live(p, key, at):
+    """Record that `key` became the live login at `at`."""
+    h = history(p)
+    if h and h[-1][1] == key:
+        p["live"] = key
+        return
+    at = int(max(at, h[-1][0] if h else 0)) if h else 0
+    if p.get("live") and p["live"] != key:
+        p["prev_live"] = p["live"]
+    h.append([at, key])
+    del h[:-HISTORY_KEEP]
+    p["live"] = key
+    if at:
+        p["switched_at"] = at
+
+
+def account_at(p, ts):
+    """The login that was live at epoch `ts` (None: no history)."""
+    h = history(p)
+    key = h[0][1] if h else p.get("live")
+    for at, k in h:
+        if at <= ts:
+            key = k
+        else:
+            break
+    return key
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def codex_records():
+    """[(pid, record)] of codex-session-track records whose process lives."""
+    d, out = records_dir(), []
+    with contextlib.suppress(OSError):
+        for f in os.listdir(d):
+            m = re.match(r"^codex-(\d+)\.json$", f)
+            if m and pid_alive(int(m.group(1))):
+                rec = read_json(os.path.join(d, f), {}) or {}
+                if isinstance(rec, dict):
+                    out.append((int(m.group(1)), rec))
+    return out
+
+
+def proc_starts(pids):
+    """{pid: start epoch} in one ps call (seconds resolution)."""
+    out = {}
+    pids = [int(x) for x in pids]
+    if not pids:
+        return out
+    try:
+        r = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            with contextlib.suppress(ValueError, OverflowError):
+                out[int(parts[0])] = time.mktime(time.strptime(" ".join(parts[1].split()), "%a %b %d %H:%M:%S %Y"))
+    return out
+
+
+def logins_in_use(p):
+    """Keys of the logins running Codex processes run on."""
+    recs = codex_records()
+    return {account_at(p, s) for s in proc_starts([pid for pid, _ in recs]).values()}
+
+
+def candidate_rollouts(since):
+    """Rollouts that may hold news: the live codex records' transcripts, and
+    files in today's and yesterday's session dirs modified after `since`."""
+    out = set()
+    d = records_dir()
+    with contextlib.suppress(OSError):
+        for f in os.listdir(d):
+            if f.startswith("codex-") and f.endswith(".json"):
+                rec = read_json(os.path.join(d, f), {}) or {}
+                tp = rec.get("transcript_path")
+                if isinstance(tp, str) and tp:
+                    out.add(tp)
+    t = now()
+    for day in (t, t - 86400):
+        sub = os.path.join(SESSIONS, time.strftime("%Y/%m/%d", time.localtime(day)))
+        with contextlib.suppress(OSError):
+            for e in os.scandir(sub):
+                if e.name.startswith("rollout-") and e.name.endswith(".jsonl"):
+                    with contextlib.suppress(OSError):
+                        if e.stat().st_mtime > since:
+                            out.add(e.path)
+    return out
+
+
+def ingest_rollouts(p, live_key):
+    seen = p["rollouts"]
+    since = float(p.get("synced_at") or 0) - 5
+    changed = 0
+    for path in sorted(candidate_rollouts(since)):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        prev = seen.get(path)
+        if prev and prev[0] == st.st_size and prev[1] == int(st.st_mtime):
+            continue
+        got = last_token_count(path, prev[0] if prev else 0)
+        seen[path] = [st.st_size, int(st.st_mtime)]
+        if not got:
+            continue
+        windows, ts, reached = got
+        p["last_activity"] = max(float(p.get("last_activity") or 0), ts)
+        key = reading_account(p, windows, ts, live_key)
+        if put_reading(p, key, windows, ts, "rollout", reached):
+            changed += 1
+    # forget files untouched for two days
+    cut = now() - 2 * 86400
+    for path in [k for k, v in seen.items() if v[1] < cut]:
+        del seen[path]
+    return changed
+
+
+def ingest_usage_json(p, live):
+    """The publisher's codex block (endpoint readings through CodexBar)."""
+    u = read_json(USAGE, {}) or {}
+    b = (u.get("providers") or {}).get("codex")
+    if not isinstance(b, dict) or b.get("state") not in (None, "ok"):
+        return False
+    ts = b.get("fetched_at") or b.get("endpoint_at")
+    if not is_num(ts):
+        return False
+    windows = {}
+    for fam in ("session", "weekly"):
+        used, mins = b.get(fam + "_used"), b.get(fam + "_window_minutes")
+        if is_num(used) and is_num(mins):
+            windows[str(int(mins))] = {"used": float(used),
+                                       "resets_at": int(b[fam + "_resets_at"]) if is_num(b.get(fam + "_resets_at")) else None}
+    if not windows:
+        return False
+    raw = read_json(RAW, {}) or {}
+    email = ((raw.get("usage") or {}).get("accountEmail")
+             or ((raw.get("usage") or {}).get("identity") or {}).get("accountEmail") or "")
+    key = None
+    if email:
+        # One email can hold several logins (a personal and a team ChatGPT
+        # account): then the one live when CodexBar fetched (the history),
+        # else the live one, else nobody (a reading is never guessed).
+        cands = {meta["key"] for meta in p["profiles"].values()
+                 if meta.get("key") and (meta.get("email") or "").lower() == email.lower()}
+        if live and (live["email"] or "").lower() == email.lower():
+            cands.add(live["key"])
+        if len(cands) == 1:
+            key = next(iter(cands))
+        elif cands:
+            at = account_at(p, float(ts))
+            key = at if at in cands else (live["key"] if live and live["key"] in cands else None)
+    elif live and ts >= float(p.get("switched_at") or 0) + SWITCH_SETTLE:
+        key = live["key"]
+    return put_reading(p, key, windows, float(ts), "endpoint")
+
+
+# ------------------------------------------------------------------ judging
+def effective(windows, t):
+    """Readings with a reset window counted as 0. -> {m: {used, resets_at, reset}}."""
+    out = {}
+    for m, w in (windows or {}).items():
+        used, r = w.get("used"), w.get("resets_at")
+        reset = is_num(r) and t >= r
+        out[m] = {"used": 0.0 if reset else (float(used) if is_num(used) else None),
+                  "resets_at": r, "reset": bool(reset)}
+    return out
+
+
+def cap_for(meta, m, windows):
+    """100 minus the reserve on the long window; 100 elsewhere."""
+    res = (meta or {}).get("reserve")
+    if is_num(res) and m == long_window(windows):
+        return 100.0 - float(res)
+    return 100.0
+
+
+def room(p, key, t, meta=None):
+    """Points under the cap on the tightest window, or None (no reading)."""
+    r = p["readings"].get(key)
+    if not r:
+        return None
+    reached = r.get("reached") or {}
+    locked = bool(reached) and (not is_num(reached.get("resets_at")) or t < reached["resets_at"])
+    if not r.get("windows"):
+        return 0.0 if locked else None
+    eff = effective(r["windows"], t)
+    best = None
+    for m, w in eff.items():
+        if w["used"] is None:
+            return None
+        rr = cap_for(meta, m, r["windows"]) - w["used"]
+        best = rr if best is None else min(best, rr)
+    # A limit hit and no reading since: no room, whatever the old numbers say.
+    if locked and best is not None:
+        best = min(best, 0.0)
+    return best
+
+
+def raw_room(p, key, t):
+    """Room against 100 (the reserve ignored)."""
+    return room(p, key, t, None)
+
+
+def free_at(p, key, t):
+    """When the tightest exhausted window of a login resets (epoch) or None."""
+    r = p["readings"].get(key) or {}
+    best = None
+    reached = r.get("reached") or {}
+    if is_num(reached.get("resets_at")) and reached["resets_at"] > t:
+        best = reached["resets_at"]
+    for m, w in effective(r.get("windows"), t).items():
+        if w["used"] is not None and w["used"] >= 100 - HEADROOM and is_num(w["resets_at"]):
+            best = w["resets_at"] if best is None else max(best, w["resets_at"])
+    return best
+
+
+def pace(used, mins, resets_at, t):
+    if not (is_num(used) and is_num(mins) and is_num(resets_at)) or mins <= 0:
+        return None
+    total = mins * 60.0
+    left = resets_at - t
+    if left <= 0 or left > total:
+        return None
+    expected = (total - left) / total * 100.0
+    return int(round(used - expected))
+
+
+def window_label(m):
+    m = int(m)
+    if m % 1440 == 0:
+        return "%dd" % (m // 1440)
+    if m % 60 == 0:
+        return "%dh" % (m // 60)
+    return "%dm" % m
+
+
+def color_for(used, locked=False):
+    if locked or used >= 80:
+        return "red"
+    if used >= 50:
+        return "yellow"
+    return "green"
+
+
+def tmux_opt(name):
+    if TMUX == "none":
+        return os.environ.get("CODEX_POOL_OPT_" + name.strip("@").upper(), "")
+    try:
+        r = subprocess.run([TMUX, "show-options", "-gqv", name], capture_output=True, text=True, timeout=3)
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def build_view(p, live, t):
+    """The published object: every login, the pooled numbers, the display."""
+    live_key = live["key"] if live else None
+    rows, known_keys = [], set()
+    for name, meta in sorted(p["profiles"].items()):
+        known_keys.add(meta.get("key"))
+        rows.append((name, meta))
+    if live_key and live_key not in known_keys:
+        rows.append((None, {"key": live_key, "email": live["email"], "plan": live["plan"], "reserve": None}))
+    accounts = []
+    for name, meta in rows:
+        key = meta.get("key")
+        r = p["readings"].get(key) or {}
+        eff = effective(r.get("windows"), t)
+        wins = []
+        for m in sorted(eff, key=int):
+            w = eff[m]
+            wins.append({"window_minutes": int(m), "label": window_label(m), "used": w["used"],
+                         "resets_at": w["resets_at"], "reset": w["reset"],
+                         "cap": cap_for(meta, m, r.get("windows") or {}),
+                         "pace": pace(w["used"], int(m), w["resets_at"], t)})
+        accounts.append({
+            "name": name, "key": key, "email": meta.get("email") or "", "plan": meta.get("plan") or "",
+            "active": key == live_key, "saved": name is not None, "reserve": meta.get("reserve"),
+            "windows": wins, "as_of": r.get("as_of"), "endpoint_at": r.get("endpoint_at"),
+            "source": r.get("source"), "reached": r.get("reached"),
+            "room": room(p, key, t, meta), "free_at": free_at(p, key, t)})
+    active = next((a for a in accounts if a["active"]), None)
+    # Pooled long window: sum(used) over sum(cap), each login's own window.
+    pool = None
+    longs = []
+    for a in accounts:
+        if a["windows"]:
+            w = a["windows"][-1]
+            if w["used"] is not None:
+                longs.append((a, w))
+    if len(longs) >= 2:
+        cap = sum(w["cap"] for _, w in longs)
+        used = sum(min(w["used"], w["cap"]) for _, w in longs)
+        exp = 0.0
+        for _, w in longs:
+            pc = w["pace"]
+            exp += (w["used"] - pc if pc is not None else w["used"]) * w["cap"] / 100.0
+        pool = {"accounts": len(longs), "capacity": cap, "used": round(used / cap * 100, 1) if cap else None,
+                "delta": int(round((used - exp) / cap * 100)) if cap else None}
+    # Display
+    default = tmux_opt("@agent_default")
+    recent = t - float(p.get("last_activity") or 0) <= SHOW_RECENT
+    limited = any(isinstance(v, dict) and v.get("resets_at", 0) > t for v in p["tabs"].values())
+    text, color = "--%", "brightblack"
+    if active and active["windows"]:
+        parts, worst, locked = [], 0.0, False
+        for i, w in enumerate(active["windows"]):
+            used = w["used"]
+            last = i == len(active["windows"]) - 1
+            if last and pool:
+                used, pc = pool["used"], pool["delta"]
+            else:
+                pc = w["pace"]
+            if used is None:
+                parts.append("%s --%%" % w["label"])
+                continue
+            s = "%s %d%%" % (w["label"], int(round(used)))
+            if last and pc is not None:
+                s += " (%+d%%)" % pc
+            parts.append(s)
+            worst = max(worst, used)
+        if active.get("reached") and (active.get("free_at") or 0) > t:
+            locked = True
+        text = " ".join(parts)
+        color = color_for(worst, locked)
+    show = bool(recent or default == "codex" or limited)
+    # The sidebar's numbers (agent-ui reads only tmux in its hot path): the
+    # live login's short (<= 6 h) window as "session" and its long one as
+    # "weekly" (a free plan's single 1-day window is "weekly"), the long one
+    # pooled when two or more logins are saved. Integers; "" = no such window.
+    oai = {"session_used": "", "session_expected": "", "session_resets": "",
+           "weekly_used": "", "weekly_expected": "", "weekly_resets": "",
+           "at": "", "stale": "1", "show": "1" if show else "0"}
+    if active and active["windows"]:
+        for i, w in enumerate(active["windows"]):
+            fam = "session" if w["window_minutes"] <= SHORT_MAX else "weekly"
+            last = i == len(active["windows"]) - 1
+            used, pc = w["used"], w["pace"]
+            if last and pool and fam == "weekly":
+                used, pc = pool["used"], pool["delta"]
+            if used is None:
+                continue
+            oai[fam + "_used"] = str(int(round(used)))
+            oai[fam + "_expected"] = "" if pc is None else str(int(round(used - pc)))
+            oai[fam + "_resets"] = str(int(w["resets_at"])) if is_num(w["resets_at"]) else ""
+        if is_num(active.get("as_of")):
+            oai["at"] = str(int(active["as_of"]))
+            oai["stale"] = "0" if t - active["as_of"] <= FRESH else "1"
+    return {"schema": 1, "updated_at": int(t), "live": live_key, "active": active and active["name"],
+            "switched_at": p.get("switched_at"), "last_activity": p.get("last_activity"),
+            "accounts": accounts, "pool": pool, "tabs": p["tabs"], "oai": oai,
+            "display": {"show": show, "text": text, "color": color,
+                        "primary": default == "codex"}}
+
+
+def publish(view):
+    write_json(OUT, view, 0o644)
+    if TMUX == "none":
+        return
+    d = view["display"]
+    args = [TMUX, "set-option", "-gq", "@codex_cli_text", d["text"], ";",
+            "set-option", "-gq", "@codex_cli_color", d["color"], ";",
+            "set-option", "-gq", "@codex_cli_show", "1" if d["show"] else "0"]
+    for k, v in sorted(view.get("oai", {}).items()):
+        args += [";", "set-option", "-gq", "@oai_" + k, v]
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(args, capture_output=True, timeout=3)
+
+
+def undo_writeback(p, raw, live):
+    """Codex 0.177's refresh reloads auth.json and skips the refresh when the
+    account on disk changed ("Skipping token refresh because auth changed
+    after guarded reload"), so a tab on X never writes X over Y, except in
+    the moment between that reload and its write. A file back on the login
+    we switched away from, within WRITEBACK s of that switch, is such a
+    write: X's new bytes go into X's profile (its old refresh token is spent)
+    and the login we chose is put back. -> the restored identity, or None."""
+    ch = p.get("chose") or {}
+    if not live or live["key"] != ch.get("from") or now() - float(ch.get("at") or 0) > WRITEBACK:
+        return None
+    to = profile_by_key(p, ch.get("key"))
+    if not to:
+        return None
+    with open(profile_path(to), "rb") as f:
+        new = f.read()
+    ident = identity(new)
+    if not ident or ident["key"] != ch["key"]:
+        return None
+    capture_live(p, raw, live, quiet=True)
+    backup_live(raw)
+    write_atomic(AUTH, new, 0o600)
+    log("undid a write-back of %s over %s (a Codex refreshed during the switch)"
+        % (profile_by_key(p, live["key"]) or live["email"], to))
+    p.pop("chose", None)
+    return ident
+
+
+def sync(p, quiet=True):
+    """Fold the live login, its rotated tokens, usage.json and rollouts in."""
+    raw, live = read_live()
+    history(p)
+    if live and p.get("live") and p["live"] != live["key"]:
+        back = undo_writeback(p, raw, live)
+        if back:
+            raw, live = read_live()
+    if live:
+        name = profile_by_key(p, live["key"])
+        if name:
+            capture_live(p, raw, live, quiet=True)
+        if p.get("live") != live["key"]:
+            if p.get("live"):
+                # A login changed outside the pool (`codex login`): it
+                # happened when the file was written, not when we saw it.
+                try:
+                    at = os.path.getmtime(AUTH)
+                except OSError:
+                    at = now()
+                note_live(p, live["key"], min(at, now()))
+                log("live login changed outside codex-pool -> %s" % (name or live["email"]))
+            else:
+                note_live(p, live["key"], 0)
+    ingest_usage_json(p, live)
+    ingest_rollouts(p, live and live["key"])
+    p["synced_at"] = int(now())
+    return live
+
+
+# ------------------------------------------------------------------ fetch
+def fetch_profile(p, name, in_use=None):
+    """One codexbar fetch for a SAVED, NOT LIVE login, through a private
+    CODEX_HOME holding a copy of it. Tokens it refreshed are kept.
+
+    Never for a login a running Codex is on (`in_use`, logins_in_use): if
+    CodexBar refreshed it, that process's refresh token would be spent. Such
+    a login has readings anyway, from its tabs' rollouts."""
+    meta = p["profiles"][name]
+    _, live = read_live()
+    if live and live["key"] == meta.get("key"):
+        return False
+    if in_use is None:
+        in_use = logins_in_use(p)
+    if meta.get("key") in in_use:
+        log("fetch %s: skipped, a running Codex is on it" % name)
+        return False
+    tmp = tempfile.mkdtemp(prefix="codex-pool-")
+    try:
+        os.chmod(tmp, 0o700)
+        src = profile_path(name)
+        dst = os.path.join(tmp, "auth.json")
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o600)
+        env = dict(os.environ, CODEX_HOME=tmp)
+        try:
+            r = subprocess.run([CODEXBAR, "usage", "--provider", "codex", "--source", "oauth",
+                                "--format", "json", "--json-only", "--web-timeout", "5"],
+                               capture_output=True, text=True, timeout=40, env=env)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            return False
+        item = data[0] if isinstance(data, list) and data else data
+        usage = (item or {}).get("usage") if isinstance(item, dict) else None
+        if not isinstance(usage, dict):
+            return False
+        windows = {}
+        for slot in ("primary", "secondary"):
+            w = usage.get(slot)
+            if isinstance(w, dict) and is_num(w.get("usedPercent")) and is_num(w.get("windowMinutes")):
+                ra = iso_epoch(w.get("resetsAt") or "")
+                windows[str(int(w["windowMinutes"]))] = {"used": float(w["usedPercent"]),
+                                                          "resets_at": int(ra) if ra else None}
+        with open(dst, "rb") as f:
+            after = f.read()
+        with open(src, "rb") as f:
+            before = f.read()
+        ident = identity(after)
+        if after != before and ident and ident["key"] == meta.get("key"):
+            store_profile(p, name, after, ident)
+            log("fetch %s: kept tokens CodexBar refreshed" % name)
+        if windows:
+            put_reading(p, meta["key"], windows, now(), "endpoint")
+            return True
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ verbs
+def switch_to(p, name, why):
+    """The swap itself. Caller holds the lock and has checked `name`."""
+    raw, live = read_live()
+    if live and live["key"] == p["profiles"][name]["key"]:
+        return "already"
+    if raw is not None:
+        capture_live(p, raw, live)
+        backup_live(raw)
+    with open(profile_path(name), "rb") as f:
+        new = f.read()
+    if identity(new) is None:
+        raise SystemExit("codex-pool: profile %r does not parse as a Codex login" % name)
+    os.makedirs(CODEX_HOME, exist_ok=True)
+    write_atomic(AUTH, new, 0o600)
+    _, back = read_live()
+    if not back or back["key"] != p["profiles"][name]["key"]:
+        if raw is not None:
+            write_atomic(AUTH, raw, 0o600)
+        raise SystemExit("codex-pool: the new login did not read back; the old one is restored")
+    t = now()
+    note_live(p, back["key"], t)
+    p["switched_at"] = int(t)
+    if live:
+        p["chose"] = {"key": back["key"], "from": live["key"], "at": int(t)}
+    p["active"] = name
+    log("switch -> %s (%s)" % (name, why))
+    return "switched"
+
+
+def fetch_unknown(p, t):
+    """Fetch every saved, not-live login with no usable reading (one codexbar
+    call each, never a login a running Codex is on), so an automatic pick
+    can weigh it. -> how many fetched."""
+    _, live = read_live()
+    in_use, n = None, 0
+    tried = p.setdefault("fetch_tried", {})
+    for name, meta in sorted(p["profiles"].items()):
+        key = meta.get("key")
+        if live and key == live["key"]:
+            continue
+        # one try per login per FRESH s: a login CodexBar cannot read is not
+        # fetched on every limit tick
+        if room(p, key, t, meta) is None and t - float(tried.get(key) or 0) >= FRESH:
+            if in_use is None:
+                in_use = logins_in_use(p)
+            tried[key] = int(t)
+            n += bool(fetch_profile(p, name, in_use))
+    return n
+
+
+def pick_next(p, t, auto, allow_reserve, unknown_ok=False):
+    """-> (name or None, reason). The saved, not-live login with the most room.
+    A login with no reading is picked only by hand, or with unknown_ok when
+    no login with a reading has room (the caller fetched it first,
+    fetch_unknown: a login it still cannot read may well have room)."""
+    _, live = read_live()
+    live_key = live and live["key"]
+    best, best_room, unknown = None, None, []
+    for name, meta in sorted(p["profiles"].items()):
+        if meta.get("key") == live_key:
+            continue
+        rr = room(p, meta["key"], t, None if allow_reserve else meta)
+        if rr is None:
+            unknown.append(name)
+            continue
+        if rr < HEADROOM:
+            continue
+        if best_room is None or rr > best_room:
+            best, best_room = name, rr
+    if best:
+        return best, "%.0f points of room" % best_room
+    if unknown and (not auto or unknown_ok):
+        return unknown[0], "no usage reading yet"
+    others = [n for n, m in p["profiles"].items() if m.get("key") != live_key]
+    if not others:
+        return None, "only one Codex login in the pool: nothing to swap to (codex-pool add NAME after `codex login` as another account)"
+    return None, "no other login has room%s" % (" (reserve kept; --allow-reserve to use it)" if not allow_reserve else "")
+
+
+def cmd_list(p, args, t):
+    view = build_view(p, read_live()[1], t)
+    if "--json" in args:
+        print(json.dumps(view, indent=1))
+        return 0
+    if not view["accounts"]:
+        print("no Codex login (no %s) and no saved logins" % AUTH)
+        return 0
+    for a in view["accounts"]:
+        wins = "  ".join("%s %s%%%s" % (w["label"], "--" if w["used"] is None else int(round(w["used"])),
+                                         " reset" if w["reset"] else "") for w in a["windows"]) or "no reading"
+        flag = "*" if a["active"] else " "
+        name = a["name"] or "(unsaved)"
+        res = "  reserve %d%%" % a["reserve"] if is_num(a.get("reserve")) else ""
+        print("%s %-16s %-28s %-5s %s%s" % (flag, name, a["email"], a["plan"], wins, res))
+    if len(p["profiles"]) <= 1:
+        print("(one login: nothing to swap between; `codex login` as another account, then `codex-pool add NAME`)")
+    return 0
+
+
+def cmd_add(p, args):
+    if not args:
+        raise SystemExit("usage: codex-pool add NAME [--reserve PCT]")
+    name = args[0]
+    check_name(name)
+    raw, live = read_live()
+    if not live:
+        raise SystemExit("codex-pool: no Codex login to save (%s missing or unreadable): run `codex login`" % AUTH)
+    # Refuse first: a rename below would otherwise put this login over
+    # another saved one (its file and its entry).
+    if name in p["profiles"] and p["profiles"][name].get("key") != live["key"]:
+        raise SystemExit("codex-pool: %r already holds another login (%s); pick another name"
+                         % (name, p["profiles"][name].get("email")))
+    other = profile_by_key(p, live["key"])
+    if other and other != name:
+        p["profiles"][name] = p["profiles"].pop(other)
+        os.replace(profile_path(other), profile_path(name))
+        print("this login was saved as %r: renamed to %r" % (other, name))
+    store_profile(p, name, raw, live)
+    if "--reserve" in args:
+        i = args.index("--reserve")
+        set_reserve(p, name, args[i + 1] if i + 1 < len(args) else "")
+    note_live(p, live["key"], now())
+    p["active"] = name
+    print("saved %r: %s (%s)" % (name, live["email"] or live["key"], live["plan"] or "?"))
+    log("add %s" % name)
+    return 0
+
+
+def set_reserve(p, name, v):
+    if name not in p["profiles"]:
+        raise SystemExit("codex-pool: no login named %r" % name)
+    if v in ("off", "0", "none"):
+        p["profiles"][name]["reserve"] = None
+    else:
+        try:
+            pct = float(v)
+        except ValueError:
+            raise SystemExit("codex-pool: reserve is a percent 1-50 or off")
+        if not 0 < pct <= 50:
+            raise SystemExit("codex-pool: reserve is a percent 1-50 or off")
+        p["profiles"][name]["reserve"] = pct
+
+
+def cmd_use(p, args, t):
+    if not args:
+        raise SystemExit("usage: codex-pool use NAME [--allow-reserve]")
+    name = args[0]
+    if name not in p["profiles"]:
+        raise SystemExit("codex-pool: no login named %r (codex-pool list)" % name)
+    meta = p["profiles"][name]
+    if "--allow-reserve" not in args and is_num(meta.get("reserve")):
+        rr, r100 = room(p, meta["key"], t, meta), raw_room(p, meta["key"], t)
+        if rr is not None and rr < HEADROOM and r100 is not None and r100 >= HEADROOM:
+            raise SystemExit("codex-pool: %r is inside its %d%% reserve; --allow-reserve to use it anyway"
+                             % (name, meta["reserve"]))
+    r = switch_to(p, name, "use")
+    print("%s is already the live Codex login" % name if r == "already"
+          else "Codex now logs in as %r (%s). Running Codex tabs keep the old login until restarted."
+          % (name, meta.get("email")))
+    return 0
+
+
+def cmd_next(p, args, t):
+    auto = "--auto" in args
+    allow = "--allow-reserve" in args
+    as_json = "--json" in args
+    if "--no-fetch" not in args:
+        _, live = read_live()
+        for name, meta in sorted(p["profiles"].items()):
+            r = p["readings"].get(meta.get("key")) or {}
+            if live and meta.get("key") == live["key"]:
+                continue
+            if t - float(r.get("as_of") or 0) > FRESH and not all(
+                    w["reset"] for w in effective(r.get("windows"), t).values() or [{"reset": False}]):
+                fetch_profile(p, name)
+    name, why = pick_next(p, t, auto, allow)
+    res = {"switched": False, "to": name, "why": why}
+    if name and "--dry-run" not in args:
+        res["switched"] = switch_to(p, name, "next" + (" auto" if auto else "")) == "switched"
+    if as_json:
+        print(json.dumps(res))
+    elif name is None:
+        print(why)
+    elif "--dry-run" in args:
+        print("would switch to %r: %s" % (name, why))
+    else:
+        print("Codex now logs in as %r: %s" % (name, why))
+    return 0 if name else 3
+
+
+def cmd_remove(p, args):
+    if not args or args[0] not in p["profiles"]:
+        raise SystemExit("usage: codex-pool remove NAME (a saved login)")
+    name = args[0]
+    _, live = read_live()
+    if live and live["key"] == p["profiles"][name].get("key"):
+        raise SystemExit("codex-pool: %r is the live login; switch away first (the live file is never removed)" % name)
+    del p["profiles"][name]
+    with contextlib.suppress(OSError):
+        os.unlink(profile_path(name))
+    print("forgot %r" % name)
+    return 0
+
+
+def refresh_live():
+    """The publisher's own codex fetch, now (an early-reset check)."""
+    env = dict(os.environ, CODEXBAR_USAGE_PROVIDERS="codex", CODEXBAR_USAGE_FORCE_REFRESH="1")
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["bash", STATUS_SH, "--refresh"], env=env, capture_output=True, timeout=60)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.split("\n\n")[1] if "\n\n" in __doc__ else __doc__)
+        return 0
+    verb, args = argv[0], argv[1:]
+    t = now()
+    if verb == "status":
+        v = read_json(OUT)
+        if v is None:
+            with locked():
+                p = load_pool()
+                live = sync(p)
+                save_pool(p)
+                v = build_view(p, live, t)
+                publish(v)
+        print(json.dumps(v, indent=1) if "--json" in args else v["display"]["text"])
+        return 0
+    if verb == "refresh-live":
+        refresh_live()
+        verb, args = "sync", ["--publish"]
+    with locked():
+        p = load_pool()
+        live = sync(p)
+        rc = 0
+        if verb == "sync":
+            pass
+        elif verb == "list":
+            rc = cmd_list(p, args, t)
+        elif verb == "add":
+            rc = cmd_add(p, args)
+        elif verb == "use":
+            rc = cmd_use(p, args, t)
+        elif verb == "next":
+            rc = cmd_next(p, args, t)
+        elif verb == "reserve":
+            if len(args) != 2:
+                raise SystemExit("usage: codex-pool reserve NAME PCT|off")
+            set_reserve(p, args[0], args[1])
+            print("%s: reserve %s" % (args[0], args[1]))
+        elif verb == "remove":
+            rc = cmd_remove(p, args)
+        else:
+            raise SystemExit("codex-pool: unknown verb %r (codex-pool --help)" % verb)
+        save_pool(p)
+        publish(build_view(p, read_live()[1] or live, t))
+        return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

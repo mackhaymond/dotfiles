@@ -658,10 +658,12 @@ class FlagOff(Server):
         Path(f).write_text(conf_line("set -gF @catppuccin_status_modules_right ") + "\n")
         mods = lambda: self.t("show", "-gv", "@catppuccin_status_modules_right").split()
         self.t("source-file", f)
-        self.assertEqual(mods(), ["directory", "codex_session", "codex_weekly", "codex_scoped", "session"])
+        # codex_cli (the Codex CLI's own usage) sits with the other codex
+        # modules, in both: only `session` comes and goes.
+        self.assertEqual(mods(), ["directory", "codex_session", "codex_weekly", "codex_scoped", "codex_cli", "session"])
         self.t("set", "-g", "@spaces", "on")
         self.t("source-file", f)
-        self.assertEqual(mods(), ["directory", "codex_session", "codex_weekly", "codex_scoped"])
+        self.assertEqual(mods(), ["directory", "codex_session", "codex_weekly", "codex_scoped", "codex_cli"])
 
     def test_wezterm_chords_do_the_old_thing_when_off(self):
         # Written into the client's terminal, as WezTerm sends them.

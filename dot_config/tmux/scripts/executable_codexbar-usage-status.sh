@@ -227,6 +227,90 @@ claude_stale_after_seconds() {
   return 0
 }
 
+# CODEX POLLS NO FASTER THAN CLAUDE. Its endpoint fetch (CodexBar, below) used
+# to run every @codexbar_stale_after_seconds (120 s) all day, Codex in use or
+# not. Codex's per-turn numbers now come for free: every rollout token_count
+# carries the rate_limits of that response, and codex-pool sync (spawned by
+# --tick at most once a minute, CODEX_POOL_SYNC_EVERY) folds them into
+# codex-pool.json, which the Codex status module reads. The endpoint is left
+# what only it supplies (credits, the reserve window, a reading while Codex is
+# idle) on Claude's 15-minute clock. Lazy, like Claude's.
+CODEX_STALE_AFTER_SECONDS=''
+codex_stale_after_seconds() {
+  [[ -n "$CODEX_STALE_AFTER_SECONDS" ]] && return 0
+  CODEX_STALE_AFTER_SECONDS="$(parse_int_with_default "$(opt_or_env_or_default '@codexbar_codex_stale_after_seconds' 'CODEXBAR_CODEX_STALE_AFTER_SECONDS' '900')" 900)"
+  if (( CODEXBAR_USAGE_DEBUG == 0 && CODEX_STALE_AFTER_SECONDS < 30 )); then
+    CODEX_STALE_AFTER_SECONDS=30
+  fi
+  return 0
+}
+CODEX_POOL_BIN="${CODEX_POOL_BIN:-$HOME/.local/bin/codex-pool}"
+CODEX_POOL_SYNC_EVERY="${CODEX_POOL_SYNC_EVERY:-60}"
+CODEX_POOL_SYNC_MARKER="${CODEX_POOL_SYNC_MARKER:-${CACHE_DIR}/codex-pool.synced}"
+CODEX_POOL_IDLE_EVERY="${CODEX_POOL_IDLE_EVERY:-1800}"
+CODEX_LIMIT_BIN="${CODEX_LIMIT_BIN:-$HOME/.local/bin/codex-limit}"
+CODEX_POOL_STATE="${CODEX_POOL_HOME:-$HOME/.local/state/codex-pool}"
+
+# codex_pool_news MARKER: 0 when something codex-pool reads may have changed
+# since MARKER was written: a Codex is running (a codex-session-track record
+# whose pid lives), or auth.json, the publisher's raw codex answer or a
+# rollout of today or yesterday is newer. Builtins only (kill -0, -nt, globs,
+# printf %()T): no fork.
+codex_pool_news() {
+  local m="$1" d rec pid f day today yday codex_home
+  [[ -f "$m" ]] || return 0
+  d="${TMUX_ASSISTANT_RESURRECT_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}}"
+  d="${d%/}"; [[ "$d" == */tmux-assistant-resurrect ]] || d="$d/tmux-assistant-resurrect"
+  for rec in "$d"/codex-*.json; do
+    [[ -e "$rec" ]] || continue
+    pid="${rec##*/codex-}"; pid="${pid%.json}"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && return 0
+  done
+  codex_home="${CODEX_HOME:-$HOME/.codex}"
+  for f in "$codex_home/auth.json" "${CACHE_DIR}/usage-raw-codex.json"; do
+    [[ "$f" -nt "$m" ]] && return 0
+  done
+  printf -v today '%(%s)T' -1
+  for day in "$today" "$(( today - 86400 ))"; do
+    printf -v day '%(%Y/%m/%d)T' "$day"
+    for f in "$codex_home/sessions/$day"/rollout-*.jsonl; do
+      [[ "$f" -nt "$m" ]] && return 0
+    done
+  done
+  return 1
+}
+
+# --tick's share of codex-pool: `codex-pool sync --publish` in the background
+# once CODEX_POOL_SYNC_EVERY s have passed since the last one (the marker's
+# mtime; one stat a tick), and only when codex_pool_news says something
+# changed; with no news at most every CODEX_POOL_IDLE_EVERY s (so the
+# segment still hides once Codex has been idle 6 h). It reads only rollouts
+# that changed and writes codex-pool.json plus the @codex_cli_* / @oai_*
+# options (catppuccin-custom/codex_cli.sh, the sidebar). While a swap left
+# idle Codex tabs on the old login (codex-pool's sweep.json), it also runs
+# `codex-limit sweep`, which restarts them.
+codex_pool_sync_if_due() {
+  [[ -x "$CODEX_POOL_BIN" ]] || return 0
+  provider_enabled codex || return 0
+  local now ts=0
+  now="$(now_epoch)"
+  if [[ -f "$CODEX_POOL_SYNC_MARKER" ]]; then
+    ts="$(stat -f %m "$CODEX_POOL_SYNC_MARKER" 2>/dev/null || stat -c %Y "$CODEX_POOL_SYNC_MARKER" 2>/dev/null || echo 0)"
+  fi
+  [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+  (( now - ts >= CODEX_POOL_SYNC_EVERY || now < ts )) || return 0
+  if (( now - ts < ${CODEX_POOL_IDLE_EVERY:-1800} && now >= ts )) && ! codex_pool_news "$CODEX_POOL_SYNC_MARKER"; then
+    return 0
+  fi
+  : >"$CODEX_POOL_SYNC_MARKER" 2>/dev/null || return 0
+  ( "$CODEX_POOL_BIN" sync --publish </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  local lim="${CODEX_LIMIT_BIN:-$HOME/.local/bin/codex-limit}"
+  if [[ -f "${CODEX_POOL_STATE:-$HOME/.local/state/codex-pool}/sweep.json" && -x "$lim" ]]; then
+    ( "$lim" sweep </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  fi
+  return 0
+}
+
 WEB_TIMEOUT_SECONDS="$(clamp_int_range "$(opt_or_env_or_default '@codexbar_web_timeout' 'CODEXBAR_USAGE_WEB_TIMEOUT' '2')" 1 30)"
 AUTH_REQUIRED_COLOR="$(opt_or_env_or_default '@codexbar_auth_required_color' 'CODEXBAR_USAGE_AUTH_REQUIRED_COLOR' '#cba6f7')"
 AUTH_REQUIRED_TEXT="$(opt_or_env_or_default '@codexbar_auth_required_text' 'CODEXBAR_USAGE_AUTH_REQUIRED_TEXT' 'Need to log in')"
@@ -1103,11 +1187,15 @@ provider_refresh_due() {
   local provider="${1:-}" now="${2:-}" ts age fc na saved="$ACTIVE_PROVIDER" due=1
   [[ "$now" =~ ^[0-9]+$ ]] || now="$(now_epoch)"
 
-  # Claude's poll interval is its own (CLAUDE_STALE_AFTER_SECONDS, above).
+  # Claude's poll interval is its own (CLAUDE_STALE_AFTER_SECONDS, above), and
+  # so is Codex's (CODEX_STALE_AFTER_SECONDS, below).
   local stale_after="$STALE_AFTER_SECONDS"
   if [[ "$provider" == 'claude' ]]; then
     claude_stale_after_seconds
     stale_after="$CLAUDE_STALE_AFTER_SECONDS"
+  elif [[ "$provider" == 'codex' ]]; then
+    codex_stale_after_seconds
+    stale_after="$CODEX_STALE_AFTER_SECONDS"
   fi
 
   ts="$(provider_updated_at "$provider")"
@@ -5056,6 +5144,8 @@ main() {
       if [[ -f "$LIVE_SAMPLE_FILE" ]] && ! cmp -s "$LIVE_SAMPLE_FILE" "$LIVE_MERGED_MARKER"; then
         merge_live_claude || true
       fi
+      # Codex's live numbers and account pool (codex-pool.json), once a minute.
+      codex_pool_sync_if_due || true
       if any_provider_refresh_due "$(now_epoch)"; then
         spawn_background_refresh_locked || true
       fi

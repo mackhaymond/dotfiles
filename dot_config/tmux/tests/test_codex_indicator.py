@@ -29,12 +29,28 @@ if a[:1]==['-S']: sock=a[1]; a=a[2:]
 if sock!='/fake/owned': sys.exit(91)
 cmds=[[]]
 for x in a: cmds.append([]) if x==';' else cmds[-1].append(x)  # tmux command lists
+import re,shlex
+def cond(fmt,w):
+ # if-shell -F: #{==:a,b} / #{!=:a,b} over #{@opt} values (enough for the
+ # compare-and-set claims the hooks write).
+ v=re.sub(r'#\{(@[^}]*)\}',lambda m:w.get(m.group(1),''),fmt)
+ m=re.fullmatch(r'#\{(==|!=):(.*),(.*)\}',v)
+ if m: return (m.group(2)==m.group(3))==(m.group(1)=='==')
+ m=re.fullmatch(r'#\{\?([^,]*),([^,]*),([^,]*)\}',v)
+ if m: v=m.group(2) if m.group(1) not in ('','0') else m.group(3)
+ return v not in ('','0')
 with p.with_suffix('.lock').open('a') as lock:
  fcntl.flock(lock,fcntl.LOCK_EX)
  s=json.loads(p.read_text())
- for a in [c for c in cmds if c]:
+ q=[c for c in cmds if c]
+ while q:
+  a=q.pop(0)
   s['calls'].append(a)
   cmd=a[0]; target=a[a.index('-t')+1] if '-t' in a else ''
+  if cmd=='if-shell' and '-F' in a:
+   if cond(a[-2],s['windows'].get(target,{})):
+    q[:0]=[shlex.split(c) for c in a[-1].split(' ; ')]
+   continue
   if cmd=='display-message':
    fmt=a[-1]
    if target=='%42': print('@7' if fmt=='#{window_id}' else '/work/project')

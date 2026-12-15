@@ -1,5 +1,16 @@
 #!/bin/sh
-# Claude Code gate against unattended usage burn. Usage: agent-gate.sh pre-tool|prompt
+# Claude Code gate against unattended usage burn.
+# Usage: agent-gate.sh pre-tool|prompt|wake-hold
+#
+# wake-hold: the DarkWake hold (1.) ONLY, then exit 0 with nothing on
+#    stdout. Codex's PreToolUse registers this mode (~/.codex/hooks.json,
+#    dot_codex/modify_hooks.json.tmpl, timeout 86400): Codex awaits a
+#    PreToolUse hook before the tool runs, so the hold pauses it the same
+#    way; an empty stdout is Codex's "no decision", and a timeout or any
+#    failure lets the tool run (the default on_failure). The weekly reserve
+#    (2.) is Claude's account check and never runs for Codex. The registered
+#    command skips this script within 10 s of an awake check (its zsh
+#    fast path, GATE in that template), so pmset runs rarely.
 #
 # 1. DarkWake hold (pre-tool only). With the lid closed macOS DarkWakes every
 #    few minutes for ~9 s; agents mid-task re-sent their whole ~450k-token
@@ -26,9 +37,12 @@ dark_wake() {
 	return 0
 }
 
-if [ "${1:-}" = pre-tool ]; then
-	while dark_wake; do sleep 5; done
-fi
+case ${1:-} in
+pre-tool | wake-hold)
+	while dark_wake; do sleep "${AGENT_GATE_POLL_S:-5}"; done
+	;;
+esac
+[ "${1:-}" != wake-hold ] || exit 0
 
 acct=$(plutil -extract oauthAccount.emailAddress raw -o - "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" 2>/dev/null) || exit 0
 [ "$acct" = "$MAIN" ] || exit 0

@@ -1,0 +1,30 @@
+
+
+› Now run touch bye.txt, again requesting
+  escalated permissions.
+
+
+• I’ll run touch bye.txt with an escalation
+  request so you can approve it.
+
+    ▸ Running touch bye.txt
+
+
+  Would you like to run the following
+  command?
+
+  Environment: local
+
+  Reason: May I create bye.txt in the
+  workspace?
+
+  $ touch bye.txt
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands
+     that start with `touch bye.txt` (p)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to cancel

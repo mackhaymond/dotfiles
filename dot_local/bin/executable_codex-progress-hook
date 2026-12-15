@@ -15,7 +15,51 @@ only when it is something Codex takes from that event:
                     (one refused call when a progress reminder went unanswered)
   PostToolUse,      {"hookSpecificOutput": {"hookEventName": E,
   UserPromptSubmit   "additionalContext": C}}   (the reminder, a subagent relay)
-  anything else     nothing (Stop is never blocked)
+  anything else     nothing (Stop is never blocked by this hook: see THE INBOX)
+
+THE HOOKED MARK. The sidebar shows a Codex row's missing report as `?%`
+(and tmux-mcp reminds, then refuses one call) only on a tab whose hooks are
+proven live: the window option @agent_progress_hooked ("<epoch> <session
+id>"), honoured only while its session is the window's own Codex session
+(@agent_session_id, the tab hook's), so a mark outlives neither its Codex
+(a crash with no SessionEnd, another agent in the window) nor its session.
+The server says when to set it: its answer to a tool event carries
+`"tab": "hooked"` (the session's first PreToolUse / PostToolUse it sees this
+turn, only on an answer that carries nothing else; the key is taken off
+before the rest is read as above). This script then sets it on its own
+pane's window ($TMUX_PANE: Codex runs its hooks with the tab's
+environment), only while @agent_session_id is the event's session_id (a
+Codex subagent's hooks run in its parent's tab: they never mark it).
+SessionEnd unsets it, server or not, only while the mark is that session's
+(a subagent's SessionEnd leaves its parent's alone). The tmux call runs in
+a detached child after the answer is out and this hook has exited, so it
+never holds Codex up (nor pushes the hook past its group's timeout). No
+$TMUX_PANE, no tmux, no session_id: nothing is marked.
+
+THE INBOX. U1's codex-inbox (messages from peers, delivered into the
+turn: ~/.local/bin/codex-inbox, beside this script) rides these same
+trusted groups instead of three new ones. On UserPromptSubmit, PostToolUse
+and Stop (whatever the server says, kill switch included) it is run as
+`codex-inbox <Event>` with this hook's exact stdin, in parallel with the
+HTTP call, and given until INBOX_S after this hook started (then killed;
+whatever it printed by then is still used when it is a whole answer: it
+claims a message only right before printing). Its
+answer, when it is one of {"hookSpecificOutput": {"hookEventName": E,
+"additionalContext": C}} (UserPromptSubmit, PostToolUse) or {"decision":
+"block", "reason": R} (Stop), is merged with this hook's own: the two
+additionalContexts joined (this hook's first, a blank line between), Stop's
+block passed through. Missing, failed, late or anything else: this hook's
+own answer alone.
+
+THE INDICATOR'S SUBAGENTSTOP. On SubagentStop it also hands this hook's
+exact stdin to the tab indicator, `bash
+~/.config/tmux/scripts/agent-tab-indicator.sh subagent-stop codex` (it
+clears a finished subagent's needs-input on the parent tab), so the
+indicator needs no SubagentStop group of its own (an untrusted one makes
+agent-spawn refuse every Codex child, and each new group is another trust
+round). Fire and forget: run from a detached child after this hook has
+printed and exited, its output dropped, bounded to RELAY_S; kill switch
+or not, server or not; a missing script is a no-op.
 
 FAILS OPEN, always: server down, slow (the whole run is capped at
 DEADLINE_S), an answer that is not one of the above, a bad or oversized
@@ -23,7 +67,10 @@ stdin, any error at all: exit 0 with no output, so Codex goes on as if the
 hook were not there.
 
 Env: CODEX_PROGRESS_HOOK_URL (default http://127.0.0.1:$TMUX_MCP_PORT/hooks/progress,
-port 7998); CODEX_PROGRESS_HOOK_OFF=1 does nothing at all.
+port 7998); CODEX_PROGRESS_HOOK_OFF=1 does nothing at all;
+CODEX_PROGRESS_HOOK_TMUX: the tmux binary (default: tmux on PATH, else
+/opt/homebrew/bin/tmux); CODEX_INBOX_BIN: codex-inbox (default: beside this
+script); CODEX_INDICATOR: the tab indicator script (default under $HOME).
 """
 import json
 import os
@@ -32,8 +79,20 @@ import sys
 
 DEADLINE_S = 0.8      # the whole run, connect to answer
 SOCK_S = 0.6          # each socket operation
+TMUX_S = 1.0          # the mark's tmux call (in a detached child, after this hook exits)
+RELAY_S = 10.0        # the indicator's subagent-stop (detached, after this hook exits)
+INBOX_S = 2.0         # codex-inbox, from this hook's start (the group's timeout is 3 s)
 BODY_MAX = 1024 * 1024
+INBOX_MAX = 64 * 1024 * 1024   # stdin kept for codex-inbox (a PostToolUse may carry a big output)
+INBOX_EVENTS = ("UserPromptSubmit", "PostToolUse", "Stop")
 EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd", "SubagentStart", "SubagentStop")
+HOOKED_OPT = "@agent_progress_hooked"
+
+
+def SID_OK(sid):
+    """A session id safe inside a tmux format and a command: a Codex uuid's
+    characters only."""
+    return 0 < len(sid) <= 100 and all(c.isalnum() or c in "-_" for c in sid)
 
 
 class Late(Exception):
@@ -65,6 +124,15 @@ def answer_for(ev, out):
     return None
 
 
+def tab_action(ev, out):
+    """'mark' when the server's answer to a tool event asks for the hooked
+    mark, else None. Takes the key off `out` either way."""
+    if not isinstance(out, dict) or "tab" not in out:
+        return None
+    want = out.pop("tab")
+    return "mark" if want == "hooked" and ev in ("PreToolUse", "PostToolUse") else None
+
+
 def drain(f):
     """Read stdin to its end (within the deadline), so Codex's write of an
     oversized payload never meets a closed pipe."""
@@ -72,25 +140,46 @@ def drain(f):
         pass
 
 
-def main(argv):
-    """The answer to print for this event (bytes), or None."""
-    if os.environ.get("CODEX_PROGRESS_HOOK_OFF") == "1":
+def read_stdin():
+    """All of stdin (to INBOX_MAX; past that, drained and None)."""
+    raw = sys.stdin.buffer.read(INBOX_MAX + 1)
+    if len(raw) > INBOX_MAX:
         drain(sys.stdin.buffer)
         return None
-    raw = sys.stdin.buffer.read(BODY_MAX + 1)
-    if len(raw) > BODY_MAX:
-        drain(sys.stdin.buffer)
+    return raw
+
+
+def main(argv, state):
+    """The answer to print for this event (bytes), or None. Sets
+    state["tab"] to 'mark' / 'unmark' when the window's hooked mark is to
+    change (see THE HOOKED MARK), and starts codex-inbox (THE INBOX) into
+    state["inbox"]."""
+    raw = read_stdin()
+    if raw is None:
         return None
-    if not raw:
-        return None
-    body = json.loads(raw)
-    if not isinstance(body, dict):
-        return
-    ev = body.get("hook_event_name")
+    arg = argv[1] if len(argv) > 1 else ""
+    try:
+        body = json.loads(raw) if raw else None
+    except ValueError:
+        body = None
+    ev = body.get("hook_event_name") if isinstance(body, dict) else None
     if not isinstance(ev, str) or not ev:
-        ev = argv[1] if len(argv) > 1 else ""
+        ev = arg
+    if ev in INBOX_EVENTS:
+        state["inbox"] = Inbox(ev, raw)
+    if ev == "SubagentStop":
+        state["relay"] = raw
+    if os.environ.get("CODEX_PROGRESS_HOOK_OFF") == "1":
+        return None
+    if not raw or len(raw) > BODY_MAX or not isinstance(body, dict):
+        return None
     if ev not in EVENTS:
         return
+    sid = body.get("session_id")
+    if isinstance(sid, str) and SID_OK(sid):
+        state["sid"] = sid
+    if ev == "SessionEnd":
+        state["tab"] = "unmark"
     body["hook_event_name"] = ev
     body["harness"] = "codex"
     data = json.dumps(body, separators=(",", ":")).encode()
@@ -115,8 +204,119 @@ def main(argv):
         conn.close()
     if not text or len(text) > BODY_MAX:
         return
-    out = answer_for(ev, json.loads(text))
+    out = json.loads(text)
+    act = tab_action(ev, out)
+    if act:
+        state["tab"] = act
+    out = answer_for(ev, out)
     return None if out is None else (json.dumps(out) + "\n").encode()
+
+
+def inbox_bin():
+    b = os.environ.get("CODEX_INBOX_BIN")
+    if b:
+        return b
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-inbox")
+
+
+class Inbox:
+    """codex-inbox <ev> with the hook's own stdin, run in parallel with the
+    HTTP call (a thread feeds it and collects its stdout). result(): its
+    answer as Codex takes it from `ev`, or None (missing, failed, late, or
+    not one of the shapes in THE INBOX)."""
+
+    def __init__(self, ev, raw):
+        import subprocess
+        import threading
+        self.ev, self.p = ev, None
+        exe = inbox_bin()
+        if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+            return
+        try:
+            self.p = subprocess.Popen([exe, ev], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+        except OSError:
+            return
+        self.buf = bytearray()
+        threading.Thread(target=self.feed, args=(raw,), daemon=True).start()
+        self.t = threading.Thread(target=self.collect, daemon=True)
+        self.t.start()
+
+    def feed(self, raw):
+        try:
+            self.p.stdin.write(raw)
+        except BaseException:
+            pass
+        try:
+            self.p.stdin.close()
+        except BaseException:
+            pass
+
+    def collect(self):
+        """Its stdout as it comes (to BODY_MAX + 1), so what it printed
+        before a kill is still here."""
+        try:
+            fd = self.p.stdout.fileno()
+            while len(self.buf) <= BODY_MAX:
+                b = os.read(fd, 65536)
+                if not b:
+                    break
+                self.buf += b
+            self.p.wait()
+        except BaseException:
+            pass
+
+    def result(self, deadline):
+        import time
+        if self.p is None:
+            return None
+        self.t.join(max(0.0, deadline - time.monotonic()))
+        if self.t.is_alive():
+            # Late: killed, but a whole answer it printed first still counts
+            # (it claimed that message: dropping it would lose it).
+            try:
+                self.p.kill()
+            except OSError:
+                pass
+            self.t.join(0.05)
+        text = bytes(self.buf)
+        if not text or len(text) > BODY_MAX:
+            return None
+        try:
+            out = json.loads(text)
+        except ValueError:
+            return None
+        ok = None
+        if self.ev == "Stop":
+            r = out.get("reason") if isinstance(out, dict) else None
+            if isinstance(out, dict) and set(out) == {"decision", "reason"} and out.get("decision") == "block" \
+                    and isinstance(r, str) and r.strip():
+                ok = {"decision": "block", "reason": r}
+        elif self.ev in ("PostToolUse", "UserPromptSubmit"):
+            ok = answer_for(self.ev, out)
+        if ok is None:
+            return None
+        # Exactly that shape: its own bytes can go out as they are.
+        return ok, (text.strip() + b"\n" if ok == out else None)
+
+
+def merged(ev, mine, theirs):
+    """One answer from this hook's own (bytes or None) and codex-inbox's
+    ((its answer as a dict, its own bytes or None) or None): their
+    additionalContexts joined, mine first; Stop's block is theirs (mine is
+    never a block). Nothing of mine: codex-inbox's bytes as it printed them
+    (never re-encoded, so never larger); joined: UTF-8, not \\u escapes."""
+    if theirs is None:
+        return mine
+    d, raw = theirs
+    if mine is None:
+        return raw if raw is not None else (json.dumps(d, ensure_ascii=False) + "\n").encode()
+    m = json.loads(mine)
+    if ev in ("PostToolUse", "UserPromptSubmit"):
+        c = m["hookSpecificOutput"]["additionalContext"] + "\n\n" + d["hookSpecificOutput"]["additionalContext"]
+        return (json.dumps({"hookSpecificOutput": {"hookEventName": ev, "additionalContext": c}}, ensure_ascii=False)
+                + "\n").encode()
+    return mine
 
 
 def emit(b):
@@ -126,12 +326,94 @@ def emit(b):
         b = b[os.write(1, b):]
 
 
+def tmux_bin():
+    t = os.environ.get("CODEX_PROGRESS_HOOK_TMUX")
+    if t:
+        return t
+    import shutil
+    return shutil.which("tmux") or "/opt/homebrew/bin/tmux"
+
+
+def retab_args(act, sid, pane, now):
+    """The tmux arguments that set (mark) or unset (unmark) the hooked mark
+    on `pane`'s window for session `sid`, each guarded in tmux itself: mark
+    only while the window's @agent_session_id is sid, unmark only while the
+    mark is sid's."""
+    if act == "mark":
+        return ["if-shell", "-F", "-t", pane, "#{==:#{@agent_session_id},%s}" % sid,
+                "set-option -w -t %s %s '%d %s'" % (pane, HOOKED_OPT, now, sid)]
+    return ["if-shell", "-F", "-t", pane, "#{m:* %s,#{%s}}" % (sid, HOOKED_OPT),
+            "set-option -wu -t %s %s" % (pane, HOOKED_OPT)]
+
+
+def retab(act, sid):
+    """Change the hooked mark on $TMUX_PANE's window (retab_args). Best
+    effort, bounded by TMUX_S; stdout and stderr go nowhere."""
+    pane = os.environ.get("TMUX_PANE") or ""
+    if not (os.environ.get("TMUX") and pane.startswith("%") and pane[1:].isdigit() and sid and SID_OK(sid)):
+        return
+    import subprocess
+    import time
+    subprocess.run([tmux_bin(), *retab_args(act, sid, pane, int(time.time()))], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TMUX_S, check=False)
+
+
+def indicator():
+    p = os.environ.get("CODEX_INDICATOR")
+    if p:
+        return p
+    return os.path.join(os.environ.get("HOME") or "/nonexistent", ".config", "tmux", "scripts",
+                        "agent-tab-indicator.sh")
+
+
+def relay(raw):
+    """THE INDICATOR'S SUBAGENTSTOP: `bash <indicator> subagent-stop codex`
+    fed `raw`, bounded by RELAY_S, its output dropped. Missing: nothing."""
+    exe = indicator()
+    if not os.path.isfile(exe):
+        return
+    import subprocess
+    p = subprocess.Popen(["bash", exe, "subagent-stop", "codex"], stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p.communicate(raw, timeout=RELAY_S)
+    except subprocess.TimeoutExpired:
+        p.kill()
+
+
+def detached(jobs):
+    """Run each (fn, *args) in a child of its own (new session, stdio on
+    /dev/null) that this hook does not wait for: Codex waits for this hook's
+    exit and its pipes' end, never for that child."""
+    try:
+        pid = os.fork()
+    except OSError:
+        return
+    if pid:
+        return
+    try:
+        os.setsid()
+        dn = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(dn, fd)
+        for fn, *args in jobs:
+            try:
+                fn(*args)
+            except BaseException:
+                pass
+    finally:
+        os._exit(0)
+
+
 if __name__ == "__main__":
+    import time
+    t0 = time.monotonic()
     answer = None
+    state = {}
     try:
         signal.signal(signal.SIGALRM, on_alarm)
         signal.setitimer(signal.ITIMER_REAL, DEADLINE_S)
-        answer = main(sys.argv)
+        answer = main(sys.argv, state)
     except BaseException:
         answer = None
     finally:
@@ -140,9 +422,26 @@ if __name__ == "__main__":
             signal.signal(signal.SIGALRM, signal.SIG_IGN)
         except BaseException:
             answer = None  # can't be sure no alarm is pending: print nothing
+            state = {k: v for k, v in state.items() if k in ("inbox", "relay")}
+    inbox = state.get("inbox")
+    if inbox is not None:
+        try:
+            answer = merged(inbox.ev, answer, inbox.result(t0 + INBOX_S))
+        except BaseException:
+            pass
     if answer:
         try:
             emit(answer)
+        except BaseException:
+            pass
+    jobs = []
+    if state.get("tab") and state.get("sid"):
+        jobs.append((retab, state["tab"], state["sid"]))
+    if state.get("relay"):
+        jobs.append((relay, state["relay"]))
+    if jobs:
+        try:
+            detached(jobs)
         except BaseException:
             pass
     os._exit(0)

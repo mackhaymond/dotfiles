@@ -311,14 +311,17 @@ built-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers
   launched with `--channels=plugin:tmux-channel@tmux-mcp` (every launcher
   adds it) gets it directly as a `<channel source="inbox" from=… pane=…>`
   event, without touching its prompt box; the result says `via channel`.
-  An idle Codex gets it through Codex's own queue (`via codex queue`), and
-  an OpenCode tab through its tmux-inbox plugin (`via opencode inbox`, busy
+  An idle Codex gets it through Codex's own queue (`via codex queue`; a
+  fresh /new thread `via codex queue table`), a busy one through its
+  codex-inbox hook (`via codex hook`, at its next tool call or as its turn
+  ends), and an OpenCode tab through its tmux-inbox plugin (`via opencode inbox`, busy
   or not), a Copilot tab through its tmux-inbox extension when Copilot has
   extensions on (`via copilot inbox`), an agy tab started through the agy
   wrapper through its language server (`via agy rpc`); a draft in its box
-  stays. Anything else (a busy or
-  urgent-messaged Codex, an OpenCode dialog or home screen, other
-  harnesses) gets a bracketed paste into its prompt. Either way it
+  stays. Anything else (an urgent-messaged Codex, which is interrupted with
+  Esc first, a Codex with a popup up or whose hook has not run this turn,
+  an OpenCode dialog or home screen, other harnesses) gets a bracketed
+  paste into its prompt. Either way it
   needs no cooperation from the receiver, and a mid-turn agent mostly takes
   it at its next tool call. Pass `wait_ms` to get its reply back. Messages are
   attributed `[message from @your-handle]` automatically.

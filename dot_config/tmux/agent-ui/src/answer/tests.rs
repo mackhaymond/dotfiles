@@ -11,6 +11,21 @@ const NARROW: &str = include_str!("fixtures/perm_narrow.txt");
 const ASK: &str = include_str!("fixtures/ask.txt");
 const ANSWERED: &str = include_str!("fixtures/answered.txt");
 const DENIED: &str = include_str!("fixtures/denied.txt");
+const CODEX_EXEC: &str = include_str!("fixtures/codex_exec.txt");
+const CODEX_ANSWERED: &str = include_str!("fixtures/codex_answered.txt");
+const CODEX_NARROW: &str = include_str!("fixtures/codex_narrow.txt");
+const CODEX_DENIED: &str = include_str!("fixtures/codex_denied.txt");
+// Captured live too: an apply_patch approval, and two parallel commands'
+// approvals, the first shown, then the queued second in its place.
+const CODEX_PATCH: &str = include_str!("fixtures/codex_patch.txt");
+const CODEX_QUEUED_FIRST: &str = include_str!("fixtures/codex_queued_first.txt");
+const CODEX_QUEUED_SECOND: &str = include_str!("fixtures/codex_queued_second.txt");
+// From Codex 0.177.4's own snapshot tests (tui/src/bottom_pane/…/snapshots).
+const CODEX_NETWORK: &str = include_str!("fixtures/codex_network.txt");
+const CODEX_PERMISSIONS: &str = include_str!("fixtures/codex_permissions.txt");
+const CODEX_THREAD: &str = include_str!("fixtures/codex_thread.txt");
+const CODEX_QUESTION: &str = include_str!("fixtures/codex_question.txt");
+const CODEX_QUESTION_CONFIRM: &str = include_str!("fixtures/codex_question_confirm.txt");
 
 #[test]
 fn claude_permission_dialogs_match() {
@@ -67,8 +82,9 @@ fn keys_for_each_verdict() {
         (Some(Verdict::Allow), Some(Verdict::Deny), None));
 }
 
-/// Codex, OpenCode, Grok, Copilot, agy, an unknown kind and a non-perm detail are refused before
-/// any pane is read; a gone window too. (The server does not exist, so a
+/// OpenCode, Grok, Copilot, agy, an unknown kind and a non-perm detail are refused before
+/// any pane is read; a gone window too. A Codex permission gate gets as far
+/// as its (absent) pane, as Claude's does. (The server does not exist, so a
 /// window that passed would fail at its pane, never send.)
 #[test]
 fn windows_refused_up_front() {
@@ -82,9 +98,9 @@ fn windows_refused_up_front() {
         row("main", 7, "@7", &[("state", "needs-input"), ("kind", "agy"), ("detail_kind", "perm"), ("summary", "Ag")]),
     ].join("\n"));
     let a = Actions::new(Tmux::with_socket(Some(crate::tmux::Socket::Name(format!("agentui-answer-none-{}", std::process::id())))));
-    assert_eq!(answer(&a, &snap, "@1", Verdict::Allow, None), Err("Cx: answer Codex prompts in its tab".into()));
+    assert_eq!(answer(&a, &snap, "@1", Verdict::Allow, None), Err(PANE_GONE.into()));
     assert_eq!(answer(&a, &snap, "@2", Verdict::Allow, None), Err("Asks: no permission prompt pending".into()));
-    assert_eq!(answer(&a, &snap, "@3", Verdict::Deny, None), Err("Oc: not a Claude agent".into()));
+    assert_eq!(answer(&a, &snap, "@3", Verdict::Deny, None), Err("Oc: not a Claude or Codex agent".into()));
     assert_eq!(answer(&a, &snap, "@5", Verdict::Allow, None), Err("Gk: answer Grok prompts in its tab".into()));
     assert_eq!(answer(&a, &snap, "@6", Verdict::Allow, None), Err("Cp: answer Copilot prompts in its tab".into()));
     assert_eq!(answer(&a, &snap, "@7", Verdict::Deny, None), Err("Ag: answer Antigravity prompts in its tab".into()));
@@ -279,8 +295,215 @@ fn answerable_cards() {
     assert!(answerable(&agent(&[("state", "idle"), ("pending", &fresh), ("kind", "claude"), ("detail_kind", "perm")])));
     // An ask the agent raised itself (agent-needs-you): no dialog on screen.
     assert!(!answerable(&agent(&[("state", "needs-input"), ("ask_bg", "1"), ("kind", "claude"), ("detail_kind", "perm")])));
-    // Idle (no fresh stamp), a question, Codex.
+    // Idle (no fresh stamp), a question; Codex is answered as Claude is.
     assert!(!answerable(&agent(&[("state", "idle"), ("kind", "claude"), ("detail_kind", "perm")])));
     assert!(!answerable(&agent(&[("state", "needs-input"), ("kind", "claude"), ("detail_kind", "ask")])));
-    assert!(!answerable(&agent(&[("state", "needs-input"), ("kind", "codex"), ("detail_kind", "perm")])));
+    assert!(answerable(&agent(&[("state", "needs-input"), ("kind", "codex"), ("detail_kind", "perm")])));
+    assert!(!answerable(&agent(&[("state", "needs-input"), ("kind", "opencode"), ("detail_kind", "perm")])));
+}
+
+/// Codex 0.177.4's approval overlay, captured live on a private server
+/// (`fixtures/codex_*.txt`), and the layouts its own snapshot tests draw.
+#[test]
+fn codex_approval_overlays_match() {
+    let run = |c: &str| CodexAsk::Run(c.into());
+    assert_eq!(read_codex(CODEX_EXEC), Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 3 }, ask: run("touch hello.txt") }));
+    // A 44-column pane: the headline, the reason, rows and the footer wrap.
+    assert_eq!(read_codex(CODEX_NARROW), Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 3 }, ask: run("touch bye.txt") }));
+    // Network access: "Yes, just this once" is the single-use yes.
+    assert_eq!(read_codex(CODEX_NETWORK),
+        Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 4 }, ask: CodexAsk::Network("example.com".into()) }));
+    // Permissions: "for this turn" is single-use, the session one is not.
+    assert_eq!(read_codex(CODEX_PERMISSIONS),
+        Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 4 }, ask: CodexAsk::Permissions("need workspace access".into()) }));
+    // A subagent's gate on its parent's tab: a Thread line, a longer footer
+    // (wrapped too).
+    assert_eq!(read_codex(CODEX_THREAD), Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 2 }, ask: run("echo hi") }));
+    let wrapped = CODEX_THREAD.replace("cancel or o to open thread", "cancel or o\n  to open thread");
+    assert_eq!(read_codex(&wrapped).map(|o| o.dialog), Ok(Dialog { yes: 1, no: 2 }));
+    // Edits: the destinations.
+    let edits = "  Would you like to make the following edits?\n\n  Description: Apply proposed file edits\n  \
+                 Destination: /tmp/w/notes.txt\n  Destination: /tmp/w/very/long/\n  path.rs\n\n\n› 1. Yes, proceed (y)\n  \
+                 2. Yes, and don't ask again for these files (a)\n  3. No, and tell Codex what to do differently (esc)\n\n  \
+                 Press enter to confirm or esc to cancel\n";
+    assert_eq!(read_codex(edits).map(|o| o.ask), Ok(CodexAsk::Edits(vec!["/tmp/w/notes.txt".into(), "/tmp/w/very/long/ path.rs".into()])));
+    // A multi-line command: its lines joined.
+    let multi = CODEX_EXEC.replace("  $ touch hello.txt\n", "  $ printf a &&\n    touch hello.txt\n");
+    assert_eq!(read_codex(&multi).map(|o| o.ask), Ok(run("printf a && touch hello.txt")));
+    // The pointer moved off Yes: Codex takes the digit as the pick anyway.
+    let moved = CODEX_EXEC.replace("› 1. Yes, proceed", "  1. Yes, proceed").replace("  3. No,", "› 3. No,");
+    assert_eq!(detect_codex(&moved), Ok(Dialog { yes: 1, no: 3 }));
+}
+
+#[test]
+fn codex_screens_without_an_overlay_do_not() {
+    // Answered or denied: the composer is back.
+    assert_eq!(detect_codex(CODEX_ANSWERED), Err(Refusal::NoDialog));
+    assert_eq!(detect_codex(CODEX_DENIED), Err(Refusal::NoDialog));
+    assert_eq!(detect_codex(""), Err(Refusal::NoDialog));
+    // Claude's dialog is not Codex's, nor the other way round.
+    assert_eq!(detect_codex(BASH), Err(Refusal::NoDialog));
+    assert_eq!(detect(CODEX_EXEC), Err(Refusal::NoDialog));
+    // request_user_input's picker and its confirmation: questions.
+    assert_eq!(detect_codex(CODEX_QUESTION), Err(Refusal::Question));
+    assert_eq!(detect_codex(CODEX_QUESTION_CONFIRM), Err(Refusal::Question));
+    // detect_for picks by kind (Codex: against the window's detail).
+    assert_eq!(detect_for("codex", CODEX_EXEC, "Bash touch hello.txt"), Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("claude", CODEX_EXEC, "Bash touch hello.txt"), Err(Refusal::NoDialog));
+    assert_eq!(detect_for("claude", BASH, "anything"), Ok(Dialog { yes: 1, no: 4 }));
+}
+
+#[test]
+fn codex_unknown_overlays_are_refused() {
+    // Something under the footer (the overlay is not the last thing drawn).
+    let under = format!("{CODEX_EXEC}\n› \n");
+    assert_eq!(detect_codex(&under), Err(Refusal::Unknown));
+    let head = "  Would you like to run the following command?\n\n  $ ls\n\n";
+    // Only the persistent yes: never pick it.
+    let always = format!("{head}› 1. Yes, and don't ask again for this command in this session (a)\n  \
+                  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n");
+    assert_eq!(detect_codex(&always), Err(Refusal::Unknown));
+    // An MCP elicitation form (Accept / Decline / Cancel): not a permission.
+    let form = "  Codex cannot display this form from test-server.\n\n  Server: test-server\n\n› 1. Accept without optional fields (y)\n  \
+                2. Decline and continue (n)\n  3. Cancel this request (esc)\n\n  Press enter to confirm or esc to cancel\n";
+    assert_eq!(detect_codex(form), Err(Refusal::Unknown));
+    // Rows out of order; a last row that is not a No; a single row.
+    let order = format!("{head}› 1. Yes, proceed (y)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n");
+    assert_eq!(detect_codex(&order), Err(Refusal::Unknown));
+    let maybe = format!("{head}› 1. Yes, proceed (y)\n  2. Maybe (m)\n\n  Press enter to confirm or esc to cancel\n");
+    assert_eq!(detect_codex(&maybe), Err(Refusal::Unknown));
+    let one = format!("{head}› 1. Yes, proceed (y)\n\n  Press enter to confirm or esc to cancel\n");
+    assert_eq!(detect_codex(&one), Err(Refusal::Unknown));
+    // A footer with no rows over it.
+    assert_eq!(detect_codex("  hi\n\n  Press enter to confirm or esc to cancel\n"), Err(Refusal::Unknown));
+    // NO HEADLINE: a list with the footer and yes / no rows that is not one
+    // of Codex's approvals, or one clipped so its headline scrolled off.
+    let bare = "› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n";
+    assert_eq!(detect_codex(bare), Err(Refusal::Unknown));
+    let clipped = "  [… 43 lines] ⌃g view all\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do\n     differently (esc)\n  \
+                   Press enter to confirm or esc to\n  cancel\n";
+    assert_eq!(detect_codex(clipped), Err(Refusal::Unknown));
+    // Another popup's headline text above, another footer between.
+    let stale = format!("  Would you like to run the following command?\n\n  Press enter to confirm or esc to cancel\n\n{bare}");
+    assert_eq!(detect_codex(&stale), Err(Refusal::Unknown));
+    // A run overlay without its `$ ` command (clipped header): unreadable.
+    let nocmd = format!("  Would you like to run the following command?\n\n  Reason: x\n\n{bare}");
+    assert_eq!(detect_codex(&nocmd), Err(Refusal::Unknown));
+    // Another footer word ("go back" is request_user_input's).
+    let other = bare.replace("esc to cancel", "esc to dismiss");
+    assert_eq!(detect_codex(&format!("{head}{other}")), Err(Refusal::Unknown));
+}
+
+/// Allow / deny goes to the overlay only when it asks what the card shows:
+/// the window's `@agent_detail` (the latest PermissionRequest; Codex queues
+/// the rest behind the one on screen).
+#[test]
+fn codex_overlay_must_be_the_cards_prompt() {
+    let run = |c: &str| CodexAsk::Run(c.into());
+    // Run: `Bash <command>`, whole or cut at 80 (`…`): the start then.
+    assert!(codex_matches(&run("touch hello.txt"), "Bash touch hello.txt"));
+    assert!(codex_matches(&run("touch hello.txt"), "  Bash  touch hello.txt "));
+    assert!(!codex_matches(&run("touch hello.txt"), "Bash touch bye.txt"));
+    assert!(!codex_matches(&run("touch hello.txt"), "Bash touch hello.txt && rm -rf x"));
+    assert!(!codex_matches(&run("touch hello.txt && rm -rf x"), "Bash touch hello.txt"));
+    assert!(codex_matches(&run("touch hello.txt && rm -rf x"), "Bash touch hello.txt &…"));
+    assert!(!codex_matches(&run("touch other.txt && rm -rf x"), "Bash touch hello.txt &…"));
+    // What DETAIL_JQ drops (`"` `#` `%`) and a wrapped line's spaces.
+    assert!(codex_matches(&run("echo \"a#b%c\"  |  wc"), "Bash echo abc | wc"));
+    // Another tool's detail, an empty one, a Claude-style one.
+    assert!(!codex_matches(&run("ls"), "apply_patch ls"));
+    assert!(!codex_matches(&run("ls"), ""));
+    assert!(!codex_matches(&run("ls"), "Bash "));
+    // Network: the command named the host.
+    let net = CodexAsk::Network("example.com".into());
+    assert!(codex_matches(&net, "Bash curl -s https://example.com/x"));
+    assert!(!codex_matches(&net, "Bash curl -s https://other.org/x"));
+    assert!(!codex_matches(&CodexAsk::Network(String::new()), "Bash curl x"));
+    // Edits: the patch's first file among the destinations.
+    let edits = CodexAsk::Edits(vec!["/tmp/w/notes.txt".into(), "/tmp/w/src/lib.rs".into()]);
+    assert!(codex_matches(&edits, "apply_patch *** Begin Patch *** Add File: notes.txt +hi *** End Patch"));
+    assert!(codex_matches(&edits, "apply_patch *** Begin Patch *** Update File: src/lib.rs @@ -1 +1 @@"));
+    assert!(codex_matches(&edits, "apply_patch *** Begin Patch *** Update File: /tmp/w/src/li…"));
+    assert!(!codex_matches(&edits, "apply_patch *** Begin Patch *** Add File: other.txt +hi *** End Patch"));
+    assert!(!codex_matches(&edits, "apply_patch *** Begin Patch *** Add File: tes.txt"));
+    assert!(!codex_matches(&edits, "apply_patch *** Begin Pa…"));
+    assert!(!codex_matches(&edits, "Bash notes.txt"));
+    // Permissions: the reason.
+    let perms = CodexAsk::Permissions("need workspace access".into());
+    assert!(codex_matches(&perms, "request_permissions need workspace access"));
+    assert!(!codex_matches(&perms, "request_permissions need network"));
+    assert!(!codex_matches(&perms, "request_permissions"));
+    assert!(codex_matches(&CodexAsk::Permissions(String::new()), "request_permissions"));
+    // Stdin: never.
+    assert!(!codex_matches(&CodexAsk::Stdin, "write_stdin y"));
+    // detect_for: a queued request's detail on another overlay is refused.
+    assert_eq!(detect_for("codex", CODEX_EXEC, "Bash rm -rf build"), Err(Refusal::Mismatch));
+    assert_eq!(detect_for("codex", CODEX_NETWORK, "Bash curl example.com"), Ok(Dialog { yes: 1, no: 4 }));
+    assert_eq!(detect_for("codex", CODEX_PERMISSIONS, "request_permissions need workspace access"), Ok(Dialog { yes: 1, no: 4 }));
+    assert_eq!(Refusal::Mismatch.words(), "its screen shows another prompt · answer it in its tab");
+}
+
+/// The live captures: an apply_patch approval (its detail, as the hook
+/// wrote it, was cut inside the path), and Codex's queue of two parallel
+/// commands: the window kept the first's detail when the second came up.
+#[test]
+fn codex_live_patch_and_queue() {
+    assert_eq!(read_codex(CODEX_PATCH),
+        Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 3 }, ask: CodexAsk::Edits(vec!["/tmp/w/notes.txt".into()]) }));
+    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: /tmp/w/no…"), Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: notes.txt +hi *** End Patch"),
+        Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: /tmp/w/other.txt"), Err(Refusal::Mismatch));
+    assert_eq!(read_codex(CODEX_QUEUED_FIRST).map(|o| o.ask), Ok(CodexAsk::Run("touch q1.txt".into())));
+    assert_eq!(read_codex(CODEX_QUEUED_SECOND).map(|o| o.ask), Ok(CodexAsk::Run("touch q2.txt".into())));
+    assert_eq!(detect_for("codex", CODEX_QUEUED_FIRST, "Bash touch q1.txt"), Ok(Dialog { yes: 1, no: 3 }));
+    // The second on screen, the window still naming the first: refused.
+    assert_eq!(detect_for("codex", CODEX_QUEUED_SECOND, "Bash touch q1.txt"), Err(Refusal::Mismatch));
+    // Renamed for the one on screen ([`codex_run_detail`]): answerable.
+    assert_eq!(detect_for("codex", CODEX_QUEUED_SECOND, &codex_run_detail("touch q2.txt")), Ok(Dialog { yes: 1, no: 3 }));
+}
+
+/// DETAIL_JQ's shape for a command: `Bash <cmd>`, whitespace collapsed,
+/// `"` `#` `%` dropped, cut at 80 with `…` (trailing ` ;` off first).
+#[test]
+fn codex_run_details_read_as_the_hooks() {
+    assert_eq!(codex_run_detail("touch  q2.txt\n"), "Bash touch q2.txt");
+    assert_eq!(codex_run_detail("echo \"#1\" 50%"), "Bash echo 1 50");
+    let long = format!("echo {}; ls", "a".repeat(100));
+    let d = codex_run_detail(&long);
+    assert_eq!(d.chars().count(), 80);
+    assert!(d.ends_with('…'));
+    assert!(codex_matches(&CodexAsk::Run(long.clone()), &d));
+    let semi = format!("{}; {}", "b".repeat(72), "c".repeat(20));
+    assert_eq!(codex_run_detail(&semi), format!("Bash {}…", "b".repeat(72)));
+}
+
+/// The plan for a Codex overlay: the yes row's digit, or Escape, guarded the same way.
+#[test]
+fn codex_keys() {
+    let d = detect_codex(CODEX_EXEC).unwrap();
+    assert_eq!(keys(d, Verdict::Allow), ["1"]);
+    assert_eq!(keys(d, Verdict::Deny), ["Escape"]);
+}
+
+/// A Codex card with its permission prompt up offers allow / deny; an ask
+/// or another harness does not.
+#[test]
+fn codex_cards_are_answerable() {
+    let mk = |kind: &str, dk: &str| {
+        let mut w = crate::tmux::Window::parse(&row("main", 1, "@1", &[("state", "needs-input"), ("kind", kind), ("detail_kind", dk)])).unwrap();
+        w.kind = kind.into();
+        let mut a = Agent::from_window(&w, false, None, 600.0);
+        a.prompt_up = true;
+        a
+    };
+    assert!(answerable(&mk("codex", "perm")));
+    assert!(answerable(&mk("claude", "perm")));
+    assert!(!answerable(&mk("codex", "ask")));
+    for k in ["opencode", "grok", "copilot", "agy", ""] {
+        assert!(!answerable(&mk(k, "perm")), "{k}");
+    }
+    let mut a = mk("codex", "perm");
+    a.prompt_up = false;
+    assert!(!answerable(&a));
 }

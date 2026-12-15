@@ -242,6 +242,14 @@ class Desk(ts.Server):
         wid = r.stdout.strip()
         self.assertEqual(self.t("display", "-p", "-t", wid, "#{@agent_state}|#{@agent_harness}"), "|aider")
         self.assertFalse(born(wid))
+        # With an ask (route --agent aider "text"): it opens all the same; the
+        # text is typed in once aider is ready (agent-launch's type-when-ready).
+        pf = os.path.join(self.base, "ask.txt")
+        Path(pf).write_text("do it")
+        r = self.desk_new("--agent", "aider", "--prompt-file", pf)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wid = r.stdout.strip()
+        self.assertEqual(self.t("display", "-p", "-t", wid, "#{@agent_state}|#{@agent_harness}"), "|aider")
 
     def test_option_w_slash_opens_a_desk_tab_and_switches(self):
         before = set(self.rows())

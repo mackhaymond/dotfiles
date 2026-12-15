@@ -481,7 +481,10 @@ class CodexParityTests(unittest.TestCase):
         o1, o2 = s["windows"]["@1"]["opts"], s["windows"]["@2"]["opts"]
         self.assertEqual((o1["@agent_state"], o1["@agent_detail_kind"]), ("failed", "fail"))
         self.assertEqual(o1["@agent_detail"], "Selected model is at capacity. Please try a different model.")
-        self.assertRegex(o1["@agent_turn_end"], r"^\d+ - failed$")
+        # The turn end names the failed turn (A FAILED TURN IS PAGED ONCE):
+        # codex's own Stop for it then writes nothing.
+        self.assertRegex(o1["@agent_turn_end"], r"^\d+ 01a1-turn failed$")
+        self.assertEqual(o1["@agent_turn_result"], "01a1-turn loud")
         self.assertEqual((o2["@agent_state"], o2["@agent_detail_kind"]), ("failed", "fail"))
         self.assertEqual(o2["@agent_detail"], "The gpt-6.1-sol model is not supported when using Codex with a ChatGPT account.")
 

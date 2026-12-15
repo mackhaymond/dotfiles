@@ -473,10 +473,23 @@ if [ -z "$mcp_urls" ] && [ -f "$HOME/.claude.json" ]; then
 	mcp_urls="$(jq -r '(.mcpServers // {})[] | select(.type == "http" or .type == "sse") | .url // empty
 		| select(test("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])[:/]"))' "$HOME/.claude.json" 2>/dev/null | tr '\n' ' ')"
 fi
+# Codex connects to its own (config.toml's `url = "…"` servers) once at
+# startup too: its loopback ones are waited on the same way (one grep: that
+# file holds tokens, nothing else of it is read or logged).
+if [ -z "$(tmux show-option -gqv @assistant-resurrect-mcp-urls 2>/dev/null)" ] && [ -f "$HOME/.codex/config.toml" ]; then
+	for cu in $(grep -E '^[[:space:]]*url[[:space:]]*=' "$HOME/.codex/config.toml" 2>/dev/null \
+			| sed -nE 's#^[^"]*"(https?://(127\.0\.0\.1|localhost|\[::1\])[:/][^" ]*)".*#\1#p'); do
+		case " $mcp_urls " in *" $cu "*) ;; *) mcp_urls="${mcp_urls% } $cu" ;; esac
+	done
+	mcp_urls="${mcp_urls# }"
+fi
+# The down ones, for the log and the toast: each without its query or fragment
+# (a URL's `?…` can carry a token, from ~/.claude.json and config.toml alike).
 mcp_down() {
-	local u down=""
+	local u v down=""
 	for u in $mcp_urls; do
-		[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$u" 2>/dev/null)" = 000 ] && down+=" $u"
+		v=${u%%[?#]*}
+		[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$u" 2>/dev/null)" = 000 ] && down+=" $v"
 	done
 	printf '%s' "${down# }"
 }

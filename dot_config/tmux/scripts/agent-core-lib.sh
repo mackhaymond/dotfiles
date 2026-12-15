@@ -171,6 +171,113 @@ codex_limit_parse() {
     return 0
 }
 
+# CODEX BACKGROUND WORK (2026-12-14, codex 0.177.4; docs "Codex background
+# work"). codex_bg_scan ROLLOUT: what a codex thread left running past its
+# turn, from the rollout's tail (CODEX_BG_TAIL, never the whole file), into
+# CB_TERM (background terminals still running) and CB_KIDS (spawned
+# subagents still out). Both hold a codex tab `running` with its gear, the
+# way agent-bg-pending's answer holds a Claude tab. Real shapes (a 0.177.4
+# run, tests/fixtures/codex-0177/bg-terminal.jsonl, subagent.jsonl):
+#   a terminal still running at its turn's end is reported in the turn's
+#   world_state delta, {"full":false,"state":{"command_sessions":{"sessions":
+#   {"77250":{"session_id":77250,"status":"Running",...}}}}}; a full
+#   world_state (a turn's start) restates every live one; its exit writes
+#   event_msg item_completed {"item":{"type":"CommandExecution",
+#   "process_id":"77250",...,"status":"completed"}} AT ONCE (no turn needed),
+#   and the next world_state says "Exited".
+#   a subagent is event_msg item_completed {"item":{"type":"SubAgentActivity",
+#   "kind":"started","agent_thread_id":"<child>",...}} in the PARENT's
+#   rollout, and {"kind":"completed",...} when it ends (codex writes it as the
+#   child finishes, outside any parent turn). "interacted" (a message between
+#   the two) changes nothing; any other kind ends it. A child still "started"
+#   there whose OWN rollout shows its last turn closed is done too
+#   (codex_kid_done). CB_KID_IDS: the live children's thread ids.
+# A session_meta line after the start (a resume: a new frontend, whose
+# terminals and children are new) forgets both. Builtins + one tail + awk,
+# plus one glob + tail + awk per child still out.
+CODEX_BG_TAIL=262144
+codex_bg_scan() {
+    local rp="$1" out=""
+    CB_TERM=0; CB_KIDS=0; CB_KID_IDS=""
+    [ -n "$rp" ] && [ -f "$rp" ] || return 0
+    out=$(tail -c "$CODEX_BG_TAIL" "$rp" 2>/dev/null | LC_ALL=C awk '
+        function forget(a,   k) { for (k in a) delete a[k] }
+        index($0, "\"type\":\"session_meta\"") { forget(term); forget(kid); next }
+        index($0, "\"type\":\"world_state\"") {
+            if (index($0, "\"full\":true")) forget(term)
+            p = index($0, "\"command_sessions\":{\"sessions\":{")
+            if (p) {
+                s = substr($0, p + 32)
+                while (match(s, /^[ ,]*"[0-9]+":\{[^}]*\}/)) {
+                    one = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+                    match(one, /"[0-9]+"/); id = substr(one, RSTART + 1, RLENGTH - 2)
+                    if (index(one, "\"status\":\"Running\"")) term[id] = 1; else delete term[id]
+                }
+            }
+            next
+        }
+        index($0, "\"type\":\"item_completed\"") && index($0, "\"item\":{\"type\":\"CommandExecution\"") \
+          && !index($0, "\"status\":\"in_progress\"") && match($0, /"process_id":"[0-9]+"/) {
+            delete term[substr($0, RSTART + 14, RLENGTH - 15)]; next
+        }
+        index($0, "\"type\":\"item_completed\"") && index($0, "\"item\":{\"type\":\"SubAgentActivity\"") \
+          && match($0, /"agent_thread_id":"[^"]+"/) {
+            id = substr($0, RSTART + 19, RLENGTH - 20)
+            if (index($0, "\"kind\":\"started\"")) kid[id] = 1
+            else if (!index($0, "\"kind\":\"interacted\"")) delete kid[id]
+        }
+        END { t = 0; for (i in term) t++; printf "%d", t; for (i in kid) printf " %s", i; print "" }' 2>/dev/null) || out=""
+    local id k
+    case "$out" in [0-9]*) CB_TERM="${out%% *}" ;; *) return 0 ;; esac
+    for id in ${out#"$CB_TERM"}; do
+        case "$id" in *[!0-9a-fA-F-]*) continue ;; esac
+        codex_kid_done "$id" && continue
+        CB_KIDS=$((CB_KIDS + 1)); CB_KID_IDS+="${CB_KID_IDS:+ }$id"
+    done
+    return 0
+}
+# codex_kid_done THREAD: the child's OWN rollout shows its work over - its
+# last turn marker is a task_complete or turn_aborted. Codex does not always
+# write the parent's closing SubAgentActivity (review 2026-12-15, a real
+# rollout-2026-08-19T17-54-53-01a01c05…: the parent took the child's
+# wait_agent result and finished; no `completed` line), so without this a
+# finished child would hold the tab for good. The child's file is found by
+# its id (rollout-<time>-<id>.jsonl under ~/.codex/sessions, CODEX_HOME
+# honoured; a builtin glob) and its last 64 KB read. No file, or no marker
+# in the tail (a long turn), is NOT done: the hold's age cap (the watcher's
+# CODEX_BG_HOLD_MAX) bounds that.
+codex_kid_done() {
+    local id="$1" f last
+    local -a g
+    g=("${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*-"$id".jsonl)
+    f="${g[${#g[@]}-1]}"
+    [ -f "$f" ] || return 1
+    last=$(tail -c 65536 "$f" 2>/dev/null | LC_ALL=C awk '
+        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"") { m = "open" }
+        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"") \
+        || index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"") { m = "closed" }
+        END { print m }' 2>/dev/null) || last=""
+    [ "$last" = closed ]
+}
+
+# codex_limit_hit WIN RESETS_AT TURN_ID ROLLOUT: THE ONE PLACE a recognised
+# Codex usage limit is announced, called once per limited turn by whichever
+# writer marked it: the indicator's Stop (its limit_mark landed) or the
+# watcher's codex_limit_mark (its cas_write landed). The marking itself
+# (paused + @agent_limit, type codex) is already written when this runs;
+# what follows here is the account side (swap / early reset), detached and
+# fire-and-forget, so neither the hook nor the tick ever waits on it.
+# RESETS_AT is epoch seconds (0 = unknown), TURN_ID the limited turn's
+# (codex_limit_parse's CL_TID, "-" when none). Safe under set -eu.
+#   The account side is codex-limit (dot_local/bin/executable_codex-limit):
+# idempotent per (WIN, TURN_ID), its own lock, never blocks, exits 0. A
+# missing script is no error. ($CODEX_LIMIT_BIN overrides the path: tests.)
+codex_limit_hit() {
+    local bin="${CODEX_LIMIT_BIN:-$HOME/.local/bin/codex-limit}"
+    [ -x "$bin" ] && ( "$bin" hit "$1" "${2:-0}" "${3:--}" "${4:-}" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+    return 0
+}
+
 # SLOT CORE. Needs bash 4+ (associative arrays); under an older bash it is
 # left undefined and the indicator's SLOT_OK stays 0.
 if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then

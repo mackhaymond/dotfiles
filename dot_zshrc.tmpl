@@ -940,3 +940,12 @@ if [[ -o interactive && -n ${ZSH_AUTOSTART:-} ]]; then
   eval "$_zsh_autostart_cmd"
   unset _zsh_autostart_cmd
 fi
+
+# LM Studio (its installer appends this block to every rc file; kept here
+# verbatim so `chezmoi apply` keeps it, and only where LM Studio is installed)
+if [ -d "$HOME/.lmstudio/bin" ]; then
+# Added by LM Studio CLI (lms)
+export PATH="$PATH:/Users/mackhaymond/.lmstudio/bin"
+# End of LM Studio CLI section
+fi
+

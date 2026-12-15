@@ -287,6 +287,9 @@ set -g @codexbar_reset_key "u"
 set -g @codexbar_reset_view_seconds "3"
 set -g @codexbar_reset_view_scope "both"
 set -g @codexbar_stale_after_seconds "120"
+# Codex's endpoint poll runs on Claude's 15-minute clock: its live numbers come
+# from the rollouts' token_count events (codex-pool sync, once a minute).
+set -g @codexbar_codex_stale_after_seconds "900"
 set -g @codexbar_debug "0"
 set -g @codexbar_web_timeout "2"
 set -g @codexbar_auth_required_color "#cba6f7"
@@ -323,7 +326,10 @@ run-shell -b "bash #{HOME}/.config/tmux/scripts/codexbar-usage-status.sh --tick"
 # the left of the one status line names the session, and turns red on the
 # prefix as this module did. Expanded now, after `set -g @spaces` above; tpm
 # rebuilds status-right from this list on every load (prefix r).
-set -gF @catppuccin_status_modules_right "directory codex_session codex_weekly codex_scoped#{?#{==:#{@spaces},on},, session}"
+# codex_cli is the Codex CLI's own usage (catppuccin-custom/codex_cli.sh), drawn
+# only while @codex_cli_show is 1 (Codex used in the last 6 h, the default
+# agent, or a Codex tab waiting on its limit): otherwise it takes no cells.
+set -gF @catppuccin_status_modules_right "directory codex_session codex_weekly codex_scoped codex_cli#{?#{==:#{@spaces},on},, session}"
 set -g @catppuccin_date_time_text "%I:%M %p | %m-%d-%y"
 set -g @catppuccin_status_left_separator "█"
 

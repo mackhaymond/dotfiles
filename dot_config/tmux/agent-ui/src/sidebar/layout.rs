@@ -1522,21 +1522,56 @@ fn meter_row_as(u: &Usage, w: usize, now: f64, img: bool) -> Row {
     Row::new(fit(w, left, right, None))
 }
 
-/// Usage in one line for a shorter frame: ` S 21%  W 60%  F 2%`.
+/// OpenAI Codex's meters ([`crate::sidebar::status::oai_usage`]: `cx S`,
+/// `cx W`), after Claude's in [`Bar::usage`].
+fn is_codex(u: &Usage) -> bool {
+    u.label.starts_with("cx ")
+}
+
+/// Usage in one line for a shorter frame: ` S 21%  W 60%  F 2%  cx S 12%
+/// W 40%`. Claude's windows exactly as before Codex's came (all of them,
+/// the line cut at the width like any row); Codex's after them (`cx` said
+/// once, dim), each only whole: one that does not fit is left off, with the
+/// one after it, never drawn cut.
 fn usage_row(bar: &Bar, w: usize) -> Option<Row> {
-    if bar.usage.is_empty() {
+    usage_line(&bar.usage.iter().collect::<Vec<_>>(), w)
+}
+
+/// [`usage_row`] of these windows (Codex's alone, too: none fitting, no row).
+fn usage_line(us: &[&Usage], w: usize) -> Option<Row> {
+    if us.is_empty() {
         return None;
     }
+    let pct = |u: &Usage| if u.idle { "idle".into() } else { u.used.map_or("--".to_string(), |x| format!("{x:.0}%")) };
     let mut v = vec![seg(" ", "text")];
-    for (i, u) in bar.usage.iter().enumerate() {
-        if i > 0 {
+    let mut n = 0;
+    for u in us.iter().filter(|u| !is_codex(u)) {
+        if n > 0 {
             v.push(seg("  ", "text"));
         }
         v.push(bold(format!("{} ", clip(&sanitize(&u.label), 6)), pace_ink(u)));
-        let pct = if u.idle { "idle".into() } else { u.used.map_or("--".to_string(), |x| format!("{x:.0}%")) };
-        v.push(seg(pct, "text"));
+        v.push(seg(pct(u), "text"));
+        n += 1;
     }
-    Some(Row::new(fit(w, v, vec![], None)))
+    let mut said_cx = false;
+    for u in us.iter().filter(|u| is_codex(u)) {
+        let mut item = Vec::new();
+        if n > 0 {
+            item.push(seg("  ", "text"));
+        }
+        if !said_cx {
+            item.push(seg("cx ", "overlay2"));
+        }
+        item.push(bold(format!("{} ", clip(&sanitize(&u.label[3..]), 6)), pace_ink(u)));
+        item.push(seg(pct(u), "text"));
+        if width(&v) + width(&item) > w {
+            break;
+        }
+        said_cx = true;
+        v.extend(item);
+        n += 1;
+    }
+    (n > 0).then(|| Row::new(fit(w, v, vec![], None)))
 }
 
 /// The red stale-save chip of status-right (`@resurrect_stale`).
@@ -1792,7 +1827,10 @@ fn top_rows(view: &ViewModel, bar: &Bar, w: usize, h: usize, now: f64, meter_img
         content.extend(hint_rows(n, iw));
     }
     if h >= 30 {
-        content.extend(bar.usage.iter().map(|u| meter_row_as(u, iw, now, meter_img)));
+        // Claude's windows as meters; Codex's on one line under them (one
+        // row, not two more meters).
+        content.extend(bar.usage.iter().filter(|u| !is_codex(u)).map(|u| meter_row_as(u, iw, now, meter_img)));
+        content.extend(usage_line(&bar.usage.iter().filter(|u| is_codex(u)).collect::<Vec<_>>(), iw));
     } else if h >= 12 {
         content.extend(usage_row(bar, iw));
     }

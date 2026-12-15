@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -661,13 +662,92 @@ class Launch(ts.Server):
         time.sleep(0.2)
         row = self.rows()[row["window_id"]]
         self.assertEqual((row["@agent_state"], row["@agent_harness"]), ("", "aider"))
+        # With a launch prompt (route --agent aider "text" on a desk tab):
+        # the same tab, and a detached type-when-ready that types the prompt
+        # once aider is ready. Here the pane is a bare `sleep` that never
+        # shows aider's prompt line: after LAUNCH_TYPE_WAIT_S it gives up
+        # with a toast, and the kept prompt stays.
         pf = os.path.join(self.tmp, "ask.txt")
         Path(pf).write_text("do it")
         before = self.rows()
+        r = self.script("start", "--agent", "aider", "--prompt-file", pf, "main", self.proj,
+                        env={"LAUNCH_TYPE_WAIT_S": "2", "LAUNCH_TYPE_POLL_S": "0.1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), AIDER_AUTOSTART)
+        self.wait(lambda: any("was not ready" in s[2] and row["window_id"] in s[2] for s in self.said()), True, 8)
+        kept = re.search(r"kept in (\S+)\)", next(s[2] for s in self.said() if "was not ready" in s[2])).group(1)
+        self.assertEqual(Path(kept).read_text(), "do it")
+
+    def test_a_typed_launch_prompt_is_one_line_only(self):
+        # aider submits each line typed into it: a multi-line ask is refused
+        # before anything opens (route --agent aider shows the reason).
+        pf = os.path.join(self.tmp, "ask-multi.txt")
+        Path(pf).write_text("first line\nsecond line\n")
+        before = self.rows()
         r = self.script("start", "--agent", "aider", "--prompt-file", pf, "main", self.proj)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("aider takes no launch prompt", r.stderr)
+        self.assertIn("aider takes a one-line launch prompt only", r.stderr)
+        time.sleep(0.2)
         self.assertEqual(self.rows().keys(), before.keys())
+        # one line with blank lines around it is one line
+        Path(pf).write_text("\n  just this  \n\n")
+        r = self.script("start", "--agent", "aider", "--prompt-file", pf, "main", self.proj,
+                        env={"LAUNCH_TYPE_WAIT_S": "1", "LAUNCH_TYPE_POLL_S": "0.1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_start_gives_cursor_its_launch_prompt_on_its_command_line(self):
+        pf = os.path.join(self.tmp, "ask.txt")
+        Path(pf).write_text("fix the build")
+        before = self.rows()
+        r = self.script("start", "--agent", "cursor", "--prompt-file", pf, "main", self.proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        auto = self.autostart(self.new_one(before))
+        m = re.fullmatch(r"""\{ cursor-agent -- "\$\(<'([^']+)'\)"; \} always \{ (.*); \}""", auto)
+        self.assertTrue(m, auto)
+        self.assertEqual(Path(m.group(1)).read_text(), "fix the build")
+        self.assertEqual(m.group(2), UNSET)
+
+    FAKE_TUI = ("import sys, os\n"
+                "out, banner = sys.argv[1], sys.argv[2]\n"
+                "sys.stdout.write('Aider v0.86\\nModel: x\\n' + banner); sys.stdout.flush()\n"
+                "line = sys.stdin.readline()\n"
+                "open(out, 'w').write(line)\n"
+                "import time; time.sleep(60)\n")
+
+    def tui(self, banner):
+        """A window running a stand-in TUI that shows `banner` last and writes
+        the first line it reads to a file; (wid, that file)."""
+        fake = os.path.join(self.tmp, "fake_tui.py")
+        Path(fake).write_text(self.FAKE_TUI)
+        out = os.path.join(self.tmp, "typed-%d.txt" % len(os.listdir(self.tmp)))
+        wid = self.t("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "main:",
+                     "python3 %s %s %s" % (fake, out, shlex.quote(banner)))
+        return wid, out
+
+    def test_type_when_ready_types_once_the_prompt_line_shows(self):
+        wid, out = self.tui("> ")
+        pf = os.path.join(self.tmp, "kept.txt")
+        Path(pf).write_text("\n  hello aider \n")
+        r = self.script("type-when-ready", wid, pf, ">[[:space:]]*$",
+                        env={"LAUNCH_TYPE_POLL_S": "0.1", "LAUNCH_TYPE_WAIT_S": "10"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.wait(lambda: os.path.exists(out) and Path(out).read_text(), "hello aider\n", 5)
+        self.assertFalse(os.path.exists(pf))
+
+    def test_type_when_ready_never_answers_a_question(self):
+        # aider's startup questions ("(Y)es/(N)o [Yes]:") are not its prompt.
+        wid, out = self.tui("Add .aider* to .gitignore? (Y)es/(N)o [Yes]: ")
+        pf = os.path.join(self.tmp, "kept.txt")
+        Path(pf).write_text("hello")
+        r = self.script("type-when-ready", wid, pf, ">[[:space:]]*$",
+                        env={"LAUNCH_TYPE_POLL_S": "0.1", "LAUNCH_TYPE_WAIT_S": "2"})
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(out))
+        self.assertTrue(os.path.exists(pf))
+        # A window that is gone: gives up at once, silently.
+        r = self.script("type-when-ready", "@9999", pf, "-", env={"LAUNCH_TYPE_WAIT_S": "5"})
+        self.assertEqual((r.returncode, r.stderr), (1, ""))
 
     def test_start_without_agent_starts_the_default(self):
         self.t("set", "-g", "@agent_default", "codex")

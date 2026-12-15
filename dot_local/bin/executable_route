@@ -92,7 +92,7 @@ DRAFTS (Mack only; an agent or an unknown caller is refused, exit 4, kept):
   route --to PANE --onto-draft -f -
                                 on an appshot tab route opened (--new --draft;
                                 same pane, pane pid and agent pid, no turn
-                                since, under 30 minutes; Claude only): a
+                                since, under 30 minutes; Claude or Codex): a
                                 newline and the text at the cursor, then
                                 Enter, whatever the box holds. Its box empty,
                                 or no such tab: a plain --to send. A leading

@@ -1436,9 +1436,9 @@ pub(crate) mod tests {
         assert_eq!(fx.calls.len(), n);
     }
 
-    /// Space y / Space n answer a Claude agent's permission prompt at once
+    /// Space y / Space n answer a Claude or Codex agent's permission prompt at once
     /// (the capture is the check, no y/n of the menu's own), listed first in
-    /// the strip; a row without one (an asking, a Codex, a failed agent) is
+    /// the strip; a row without one (an asking, an OpenCode, a failed agent) is
     /// offered neither, and y / n there cancel like any other key.
     #[test]
     fn space_y_n_answer_a_permission_prompt() {
@@ -1468,7 +1468,12 @@ pub(crate) mod tests {
             (&["allow @6 [500 Bash ls]".to_string()][..], "allowed @6", true));
         m.handle(&keys(" n"), &mut fx);
         assert_eq!(fx.calls.last().map(String::as_str), Some("deny @6 [500 Bash ls]"));
-        for (kind, dk) in [("claude", "ask"), ("codex", "perm")] {
+        // Codex: answered the same way.
+        let mut m = perm("codex", "perm");
+        assert_eq!(m.selected_target().unwrap().perm.as_deref(), Some("500 Bash ls"));
+        m.handle(&keys(" y"), &mut fx);
+        assert_eq!(fx.calls.last().map(String::as_str), Some("allow @6 [500 Bash ls]"));
+        for (kind, dk) in [("claude", "ask"), ("opencode", "perm"), ("grok", "perm")] {
             let mut m = perm(kind, dk);
             let t = m.selected_target().unwrap();
             assert!(t.perm.is_none() && !strip(&t).iter().any(|(k, _, _)| matches!(k, 'y' | 'n')), "{kind} {dk}");

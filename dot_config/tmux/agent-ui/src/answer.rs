@@ -52,10 +52,57 @@
 //! through `run-shell` so it runs with the server's `$TMUX`. Without it a
 //! denied prompt (no PostToolUse follows) kept its card, and a click on it
 //! during a long allowed tool would answer the next prompt.
-//! Codex draws its own approval overlay ("Would you like to run the
-//! following command?" `› 1. Yes, proceed`), not verified on a live pane
-//! here, so a Codex agent is refused (as are OpenCode and Grok, whose own
-//! approval dialog is not read here either): go to it.
+//! CODEX (`@agent_kind` codex, its PermissionRequest hook raised the gate):
+//! its own approval overlay, read by [`detect_codex`]. As Codex 0.177.4
+//! draws it (captured live, `fixtures/codex_*.txt`):
+//!
+//! ```text
+//!   Would you like to run the following command?      (or "… make the
+//!                                                       following edits?",
+//!   Reason: May I create hello.txt in the workspace?   "Do you want to
+//!                                                       approve network …",
+//!   $ touch hello.txt                                  "… grant these
+//!                                                       permissions?")
+//! › 1. Yes, proceed (y)
+//!   2. Yes, and don't ask again for commands that start with `touch hello.txt` (p)
+//!   3. No, and tell Codex what to do differently (esc)
+//!
+//!   Press enter to confirm or esc to cancel
+//! ```
+//!
+//! - allow: the digit of the single-use yes (`Yes, proceed`, `Yes, just
+//!   this once`, `Yes, grant these permissions for this turn`; never a
+//!   "don't ask again" or session-wide one). Codex's list takes a digit as
+//!   the pick of that row wherever its `›` is (it has no editable rows), so
+//!   there is no pointer rule.
+//! - deny: Esc, the overlay's cancel (the `No, and tell Codex what to do
+//!   differently (esc)` row: the turn stops and waits for Mack, as Claude's
+//!   Esc does).
+//!
+//! Only an overlay under one of Codex's approval headlines (run a command,
+//! make edits, grant permissions, network access; [`read_codex`]), and only
+//! when it asks what the card shows ([`codex_matches`]): the window's
+//! `@agent_detail` is the LATEST PermissionRequest, but Codex queues
+//! approvals (parallel tool calls, a subagent's gate on its parent's tab),
+//! so the screen can show an earlier one. Its `$ ` command, its edits'
+//! destinations, its network host or its permissions' reason must be the
+//! detail's, else nothing is sent ("its screen shows another prompt").
+//! request_user_input's picker, MCP forms, stdin approvals and a clipped
+//! overlay (its headline scrolled off) are refused. After an answer the
+//! pane is read again: the next queued overlay drawn in its place keeps
+//! the tab needs-input, its card up ([`next_codex`]), naming that command
+//! when it is one ([`renew_codex`]: Codex fires no PermissionRequest for a
+//! queued approval); none, the window is discharged as for Claude.
+//!
+//! Why keys and not Codex's PermissionRequest hook (whose output can carry
+//! allow / deny): Codex runs that hook BEFORE it draws the overlay and
+//! awaits it (codex-rs/hooks/src/events/permission_request.rs), so a hook
+//! waiting for the sidebar's answer would keep the overlay off Mack's tab
+//! and he could no longer answer there. Keys into the drawn overlay leave
+//! both places working, as for Claude.
+//!
+//! OpenCode, Grok, Copilot and agy are refused (their own approval dialogs
+//! are not read here): go to it.
 //!
 //! The command line refuses through notify.sh (a toast in the sidebar, else
 //! tmux's message; `$NOTIFY_SH` names another, as agent-jump.sh), exit 1;
@@ -132,6 +179,9 @@ pub enum Refusal {
     Unknown,
     /// The dialog, but the select's `❯` is not on its `Yes` line.
     Pointer,
+    /// Codex's overlay, but for another request than the card's (the
+    /// window's `@agent_detail`): one queued behind it, or a kind not read.
+    Mismatch,
 }
 
 impl Refusal {
@@ -141,6 +191,7 @@ impl Refusal {
             Refusal::Question => "that's a question, not a permission prompt",
             Refusal::Unknown => "can't read that prompt's options",
             Refusal::Pointer => "its cursor is off Yes · answer it in its tab",
+            Refusal::Mismatch => "its screen shows another prompt · answer it in its tab",
         }
     }
 }
@@ -214,6 +265,295 @@ pub fn detect(capture: &str) -> Result<Dialog, Refusal> {
     Ok(Dialog { yes, no })
 }
 
+/// Codex's select pointer.
+const CODEX_POINTER: char = '\u{203A}';
+
+/// The footer Codex draws under its approval overlay, whole (a narrow pane
+/// wraps it: "Press enter to confirm or esc to" / "cancel"); a subagent's
+/// gate on its parent's tab adds " or o to open thread".
+const CODEX_FOOTER: &str = "Press enter to confirm or esc to";
+const CODEX_FOOTERS: [&str; 2] =
+    ["Press enter to confirm or esc to cancel", "Press enter to confirm or esc to cancel or o to open thread"];
+
+/// Text only Codex's request_user_input picker draws (its question's
+/// footer, and its "Submit with unanswered questions?" confirmation's).
+const CODEX_QUESTION_MARKS: [&str; 2] = ["enter to submit answer", "Press enter to confirm or esc to go back"];
+
+/// Codex's single-use approvals, the only rows allow picks (the label as
+/// drawn, its shortcut hint off).
+const CODEX_YES: [&str; 3] = ["Yes, proceed", "Yes, just this once", "Yes, grant these permissions for this turn"];
+
+/// What a Codex approval overlay asks, from its headline (Codex 0.177.4's
+/// `approval_overlay.rs` titles), and what its header names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexAsk {
+    /// "Would you like to run the following command?": the `$ ` command,
+    /// its lines (wrapped or many) joined with spaces.
+    Run(String),
+    /// "Would you like to make the following edits?": the `Destination: `
+    /// paths (absolute; a wrapped one joined).
+    Edits(Vec<String>),
+    /// "Do you want to approve network access to "<host>"?": the host.
+    Network(String),
+    /// "Would you like to grant these permissions?": the `Reason: ` ("" none).
+    Permissions(String),
+    /// "Would you like to send input to terminal …?": never answered here
+    /// (its hook detail does not name the input).
+    Stdin,
+}
+
+/// The headlines, as each starts (short enough to fit before a narrow
+/// pane wraps it).
+const CODEX_HEADINGS: [&str; 5] = [
+    "Would you like to run the following",
+    "Would you like to make the following",
+    "Would you like to grant these permissions",
+    "Would you like to send input to",
+    "Do you want to approve network access",
+];
+
+/// A Codex approval overlay [`read_codex`] read off the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexOverlay {
+    pub dialog: Dialog,
+    pub ask: CodexAsk,
+}
+
+/// `› 1. Yes, proceed (y)` / `  3. No, … (esc)` → (3, label): a numbered
+/// row of Codex's list (its pointer, if any, at the start).
+fn codex_option(l: &str) -> Option<(u8, &str)> {
+    let s = l.trim_start().trim_start_matches(CODEX_POINTER).trim_start();
+    let (n, label) = s.split_once(". ")?;
+    if n.is_empty() || n.len() > 2 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((n.parse().ok()?, label.trim()))
+}
+
+/// A row's label without its trailing shortcut hint (` (y)`, ` (esc)`).
+fn codex_label(label: &str) -> &str {
+    match label.rfind(" (") {
+        Some(i) if label.ends_with(')') && !label[i + 2..label.len() - 1].contains(['(', ')']) => label[..i].trim_end(),
+        _ => label,
+    }
+}
+
+/// Read Codex's approval overlay off a `capture-pane -p` of the visible
+/// screen. It must be the LAST thing drawn: the footer ([`CODEX_FOOTERS`],
+/// maybe wrapped) with nothing but its wrapped tail and blank lines under
+/// it; right above it (blank lines between allowed) a block of numbered
+/// rows 1, 2, … in order (a wrapped row's indented tail inside it) with one
+/// single-use yes ([`CODEX_YES`]) and a `No…` row last; and above that, with
+/// no other footer between, one of Codex's approval headlines
+/// ([`CODEX_HEADINGS`]) and the header it names the request in. A
+/// request_user_input picker is [`Refusal::Question`]; no footer,
+/// [`Refusal::NoDialog`]; anything else (a clipped overlay whose headline
+/// scrolled off, an MCP form) [`Refusal::Unknown`].
+pub fn read_codex(capture: &str) -> Result<CodexOverlay, Refusal> {
+    let lines: Vec<&str> = capture.lines().collect();
+    let tail_from = |k: usize| lines[k..].iter().map(|l| l.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+    let Some(f) = lines.iter().rposition(|l| l.trim().starts_with(CODEX_FOOTER)) else {
+        return Err(if lines.iter().any(|l| CODEX_QUESTION_MARKS.iter().any(|m| l.contains(m))) {
+            Refusal::Question
+        } else {
+            Refusal::NoDialog
+        });
+    };
+    let footer = tail_from(f);
+    if footer == CODEX_QUESTION_MARKS[1] {
+        return Err(Refusal::Question);
+    }
+    if !CODEX_FOOTERS.contains(&footer.as_str()) {
+        return Err(Refusal::Unknown);
+    }
+    // The rows' block: up from the footer over blanks, then over rows and
+    // their wrapped tails (indented, not a row) to the first other line.
+    let mut i = f;
+    while i > 0 && lines[i - 1].trim().is_empty() {
+        i -= 1;
+    }
+    let end = i;
+    while i > 0 {
+        let l = lines[i - 1];
+        let tail = l.starts_with("    ") && !l.trim().is_empty();
+        if codex_option(l).is_none() && !tail {
+            break;
+        }
+        i -= 1;
+    }
+    let mut opts: Vec<(u8, String)> = Vec::new();
+    for l in &lines[i..end] {
+        match codex_option(l) {
+            Some((n, label)) => opts.push((n, label.to_string())),
+            None => match opts.last_mut() {
+                Some(o) => {
+                    o.1.push(' ');
+                    o.1.push_str(l.trim());
+                }
+                // A tail before any row: not a block this knows.
+                None => return Err(Refusal::Unknown),
+            },
+        }
+    }
+    if opts.len() < 2 || opts.iter().enumerate().any(|(k, o)| usize::from(o.0) != k + 1) {
+        return Err(Refusal::Unknown);
+    }
+    let yes = opts.iter().find(|o| CODEX_YES.contains(&codex_label(&o.1))).ok_or(Refusal::Unknown)?.0;
+    let (no, label) = opts.last().map(|o| (o.0, codex_label(&o.1))).expect("not empty");
+    if !(label == "No" || label.starts_with("No,") || label.starts_with("No ")) || no <= yes {
+        return Err(Refusal::Unknown);
+    }
+    // The headline: the last one above the rows, no other overlay's footer
+    // between (a clipped header, `[… N lines]`, has none: refused).
+    let h = lines[..i].iter().rposition(|l| CODEX_HEADINGS.iter().any(|t| l.trim().starts_with(t))).ok_or(Refusal::Unknown)?;
+    if lines[h + 1..i].iter().any(|l| l.trim().starts_with(CODEX_FOOTER)) {
+        return Err(Refusal::Unknown);
+    }
+    let ask = codex_ask(&lines[h..i])?;
+    Ok(CodexOverlay { dialog: Dialog { yes, no }, ask })
+}
+
+/// The ask of an overlay from its headline down to its rows: the headline
+/// (wrapped lines up to the first blank one) picks the kind, the header's
+/// labelled lines say what it names.
+fn codex_ask(head: &[&str]) -> Result<CodexAsk, Refusal> {
+    let para = |from: usize| -> (String, usize) {
+        let mut k = from;
+        let mut v = Vec::new();
+        while k < head.len() && !head[k].trim().is_empty() {
+            v.push(head[k].trim());
+            k += 1;
+        }
+        (v.join(" "), k)
+    };
+    let (title, _) = para(0);
+    // A labelled header line (`Reason: …`) and its wrapped tail, up to a
+    // blank line or the next labelled one.
+    let labelled = |label: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < head.len() {
+            if let Some(first) = head[k].trim().strip_prefix(label) {
+                let mut v = first.to_string();
+                k += 1;
+                while k < head.len() && !head[k].trim().is_empty() && !head[k].trim().starts_with("Destination: ") {
+                    v.push(' ');
+                    v.push_str(head[k].trim());
+                    k += 1;
+                }
+                out.push(v);
+            } else {
+                k += 1;
+            }
+        }
+        out
+    };
+    if title.starts_with(CODEX_HEADINGS[0]) {
+        // The command: from its `$ ` line to the rows.
+        let at = head.iter().position(|l| l.trim().starts_with("$ ")).ok_or(Refusal::Unknown)?;
+        let cmd: Vec<&str> = head[at..].iter().map(|l| l.trim()).filter(|t| !t.is_empty()).collect();
+        let cmd = cmd.join(" ");
+        return Ok(CodexAsk::Run(cmd.trim_start_matches("$ ").to_string()));
+    }
+    if title.starts_with(CODEX_HEADINGS[1]) {
+        return Ok(CodexAsk::Edits(labelled("Destination: ")));
+    }
+    if title.starts_with(CODEX_HEADINGS[2]) {
+        return Ok(CodexAsk::Permissions(labelled("Reason: ").into_iter().next().unwrap_or_default()));
+    }
+    if title.starts_with(CODEX_HEADINGS[3]) {
+        return Ok(CodexAsk::Stdin);
+    }
+    // Network: the host between the headline's quotes.
+    let (a, b) = (title.find('"'), title.rfind('"'));
+    match (a, b) {
+        (Some(a), Some(b)) if b > a + 1 => Ok(CodexAsk::Network(title[a + 1..b].to_string())),
+        _ => Err(Refusal::Unknown),
+    }
+}
+
+/// Text as the comparison sees it: no whitespace, no control or invisible
+/// characters, and none of what agent-tab-indicator.sh's DETAIL_JQ drops
+/// (`"` `#` `%`) or adds (`…`), so a wrapped overlay line and the hook's
+/// one-line, cut-at-80 detail compare equal.
+fn squash(s: &str) -> String {
+    let invisible = |c: char| matches!(c as u32, 8203..=8207 | 8234..=8238 | 8288..=8297 | 65279 | 1564 | 8232 | 8233);
+    s.chars().filter(|&c| !c.is_whitespace() && !c.is_control() && !invisible(c) && !matches!(c, '"' | '#' | '%' | '…')).collect()
+}
+
+/// The overlay asks what the window's `@agent_detail` (raw, the LATEST
+/// PermissionRequest's: `<tool> <arg>`, cut at 80 with `…`) names. A
+/// cut detail matches the start of the overlay's text, a whole one all of
+/// it. Run: `Bash <command>` against the `$ ` command; network: `Bash
+/// <command>` naming the host; edits: `apply_patch <patch>`, its first
+/// `*** … File: <path>` among the destinations; permissions:
+/// `request_permissions <reason>` against the `Reason: `. Anything else
+/// (stdin, another tool's detail) does not match.
+pub fn codex_matches(ask: &CodexAsk, detail: &str) -> bool {
+    let d = crate::text::sanitize(detail);
+    let d = d.trim();
+    let cut = d.ends_with('…');
+    let same = |want: &str, have: &str| {
+        let (w, h) = (squash(want), squash(have));
+        !w.is_empty() && if cut { h.starts_with(&w) } else { h == w }
+    };
+    match ask {
+        CodexAsk::Run(cmd) => d.strip_prefix("Bash ").is_some_and(|arg| same(arg, cmd)),
+        CodexAsk::Network(host) => {
+            d.starts_with("Bash ") && !squash(host).is_empty() && squash(d).contains(&squash(host))
+        }
+        CodexAsk::Edits(dests) => {
+            let Some(arg) = d.strip_prefix("apply_patch ") else { return false };
+            let Some(rest) = ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
+                .iter()
+                .filter_map(|m| arg.find(m).map(|at| (at, &arg[at + m.len()..])))
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, rest)| rest)
+            else {
+                return false;
+            };
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            // The detail was cut inside the path: only its start is known.
+            let whole = !(cut && rest.trim_end().trim_end_matches('…').trim_end() == tok.trim_end_matches('…'));
+            let path = squash(tok);
+            if path.is_empty() {
+                return false;
+            }
+            // Whole path components: a relative path ends a destination
+            // (an absolute one is it); a cut one starts there.
+            let rel = format!("/{}", path.trim_start_matches("./"));
+            dests.iter().map(|x| squash(x)).any(|x| {
+                if whole { x == path || x.ends_with(&rel) } else { x.starts_with(&path) || x.contains(&rel) }
+            })
+        }
+        CodexAsk::Permissions(reason) => match d.strip_prefix("request_permissions") {
+            Some(rest) if squash(rest).is_empty() => squash(reason).is_empty(),
+            Some(rest) => same(rest, reason),
+            None => false,
+        },
+        CodexAsk::Stdin => false,
+    }
+}
+
+/// [`read_codex`]'s dialog alone.
+pub fn detect_codex(capture: &str) -> Result<Dialog, Refusal> {
+    read_codex(capture).map(|o| o.dialog)
+}
+
+/// The dialog of an agent of `kind` whose window's raw `@agent_detail` is
+/// `detail`, on `capture`: Claude Code's ([`detect`]), or Codex's overlay
+/// ([`read_codex`]) asking what the detail names ([`codex_matches`]; else
+/// [`Refusal::Mismatch`]: Codex queues approvals, so with parallel tool
+/// calls or a subagent's gate the detail, the LATEST request, can name one
+/// the screen does not show yet).
+pub fn detect_for(kind: &str, capture: &str, detail: &str) -> Result<Dialog, Refusal> {
+    if kind.trim() != "codex" {
+        return detect(capture);
+    }
+    let o = read_codex(capture)?;
+    if codex_matches(&o.ask, detail) { Ok(o.dialog) } else { Err(Refusal::Mismatch) }
+}
+
 /// What `send-keys` gets for `v`: the Yes option's digit, or Escape.
 pub fn keys(d: Dialog, v: Verdict) -> Vec<String> {
     match v {
@@ -226,21 +566,20 @@ pub fn keys(d: Dialog, v: Verdict) -> Vec<String> {
 /// and the menu offer allow / deny for: the prompt ON SCREEN (the library's
 /// `dialog` verdict for a permission gate, [`Agent::prompt_up`]; an
 /// idle + fresh `@agent_pending` window counts: the stamp is set when Mack
-/// focuses the tab, not when he answers), a `perm` detail, Claude.
+/// focuses the tab, not when he answers), a `perm` detail, Claude or Codex.
 pub fn answerable(a: &Agent) -> bool {
-    a.prompt_up && a.detail_kind == "perm" && a.kind == "claude"
+    a.prompt_up && a.detail_kind == "perm" && matches!(a.kind.as_str(), "claude" | "codex")
 }
 
 /// The window's own refusal, before any pane is read: not an agent this can
 /// answer for, or no permission gate as its last event.
 fn refuse_window(w: &Window) -> Option<String> {
     match w.kind.as_str() {
-        "claude" => {}
-        "codex" => return Some(format!("{}: answer Codex prompts in its tab", w.label)),
+        "claude" | "codex" => {}
         "grok" => return Some(format!("{}: answer Grok prompts in its tab", w.label)),
         "copilot" => return Some(format!("{}: answer Copilot prompts in its tab", w.label)),
         "agy" => return Some(format!("{}: answer Antigravity prompts in its tab", w.label)),
-        _ => return Some(format!("{}: not a Claude agent", w.label)),
+        _ => return Some(format!("{}: not a Claude or Codex agent", w.label)),
     }
     // The library's `dialog` verdict for a permission gate
     // ([`Window::perm_dialog`]): one answered here is discharged (idle, its
@@ -472,11 +811,20 @@ pub fn answer_seen(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, pr
     };
     let (first, screen) = out.split_once('\n').unwrap_or((&out, ""));
     let st = PaneState::parse(first).ok_or_else(|| format!("{}: can't read its pane", w.label))?;
-    let d = detect(screen).map_err(|r| format!("{}: {}", w.label, r.words()))?;
+    let d = detect_for(&w.kind, screen, &w.detail).map_err(|r| format!("{}: {}", w.label, r.words()))?;
     let asked = Asked { since: &w.since, detail: &w.detail };
     let cmd = plan(&st, d, v, &pane, asked).map_err(|e| format!("{}: {e}", w.label))?;
     match tmux.run(&cmd) {
         Ok(o) if o.ok() && o.stdout.trim() == "sent" => {
+            // Codex queues approvals and draws the next one at once, with no
+            // PermissionRequest of its own: the tab stays needs-input (its
+            // card up) while one is on screen ([`next_codex`]).
+            if w.kind == "codex" {
+                if let Some(next) = next_codex(tmux, &pane, screen) {
+                    renew_codex(tmux, &w.id, &next.ask);
+                    return Ok(format!("{} {} · another prompt is up", v.done(), w.label));
+                }
+            }
             discharge(actions, &w.id);
             Ok(format!("{} {}", v.done(), w.label))
         }
@@ -489,6 +837,64 @@ pub fn answer_seen(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, pr
         Ok(o) if o.ok() => Err(format!("{}: its screen changed · try again", w.label)),
         _ => Err(format!("{}: couldn't send the keys", w.label)),
     }
+}
+
+/// How long [`next_codex`] watches the pane for Codex's redraw.
+const CODEX_REDRAW: Duration = Duration::from_millis(1500);
+
+/// After an answer to Codex: another approval overlay is up on `pane`.
+/// Re-read every 100 ms until the answered overlay (`before`'s) is gone:
+/// another overlay then is the next queued request (true); none, looked at
+/// once more 150 ms later (a frame between the two), false. The answered
+/// one still there after [`CODEX_REDRAW`]: false (Codex was slow; the tab is
+/// discharged as before). Typically one or two reads (~100-250 ms: the
+/// sidebar waits for it).
+fn next_codex(tmux: &Tmux, pane: &str, before: &str) -> Option<CodexOverlay> {
+    let old = read_codex(before).ok();
+    let read = || match tmux.run(&["capture-pane", "-p", "-t", pane]) {
+        Ok(o) if o.ok() => read_codex(&o.stdout).ok(),
+        _ => None,
+    };
+    let t0 = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        match read() {
+            Some(o) if Some(&o) != old.as_ref() => return Some(o),
+            Some(_) if t0.elapsed() < CODEX_REDRAW => {}
+            Some(_) => return None,
+            None => {
+                std::thread::sleep(Duration::from_millis(150));
+                return read().filter(|o| Some(o) != old.as_ref());
+            }
+        }
+    }
+}
+
+/// The detail agent-tab-indicator.sh's DETAIL_JQ would write for a
+/// PermissionRequest running `cmd` (`Bash <cmd>`: `"` `#` `%` dropped,
+/// whitespace collapsed, cut at 80 with `…`), so [`codex_matches`] reads
+/// it as that overlay's.
+pub fn codex_run_detail(cmd: &str) -> String {
+    let kept: String = cmd.chars().filter(|c| !matches!(c, '"' | '#' | '%')).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let d = format!("Bash {}", kept.split_whitespace().collect::<Vec<_>>().join(" "));
+    if d.chars().count() <= 80 {
+        return d;
+    }
+    let cut: String = d.chars().take(79).collect();
+    format!("{}…", cut.trim_end_matches([' ', ';']))
+}
+
+/// A queued overlay came up after an answer: Codex fires no
+/// PermissionRequest for it, so the window still names the answered one.
+/// For a command, name this one (its detail as the hook would write it, a
+/// new `@agent_since`): the card shows what is on screen, and its chips
+/// answer it. Another kind keeps the old detail (its chips then refuse:
+/// answer it in the tab). Best effort.
+fn renew_codex(tmux: &Tmux, win: &str, ask: &CodexAsk) {
+    let CodexAsk::Run(cmd) = ask else { return };
+    let since = format!("{} needs-input", crate::text::now() as i64);
+    let _ = tmux.run(&["set-option", "-w", "-t", win, "@agent_detail", &codex_run_detail(cmd), ";",
+        "set-option", "-w", "-t", win, "@agent_since", &since]);
 }
 
 /// agent-tab-indicator.sh, installed (`agent-tab-indicator.sh`) or in the

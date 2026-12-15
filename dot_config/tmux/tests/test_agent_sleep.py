@@ -83,12 +83,25 @@ while True:
 # status line, and the cursor at the end of the draft (on the `›` row when
 # empty). home/codex-first-draft (read and removed at start) is a first
 # draft that may hold newlines.
+#
+# codex also reads its terminal as Codex 0.177 does, for the draft carry-over
+# (codex-editor): bracketed paste on; a paste goes into the composer whole
+# (CR as newline); Ctrl+G writes the composer to a temp file, runs `$VISUAL
+# <file>` on the terminal and, on exit 0, takes the file back with its trailing
+# whitespace trimmed; Enter or Tab outside a paste submits (home/codex-submitted);
+# other bytes are typed in. The composer, exact, is home/codex-composer after
+# every change; every byte read is in home/codex-input.log, each Ctrl+G a
+# line in home/codex-editor.log.
 FAKE2_C = r"""
+#include <errno.h>
+#include <fcntl.h>
 #include <libgen.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <unistd.h>
 static volatile sig_atomic_t stop_now = 0;
 static void on_term(int s) { (void)s; stop_now = 1; }
@@ -109,8 +122,14 @@ static void draw(void) {
         printf("hello codex\n\n");
         if (!getenv("FAKE_NOBOX")) {
             if (*d) {
+                /* A tall draft scrolls inside the composer, as Codex's: its
+                   last 15 lines, the `›` on the top one shown. */
+                int nl = 1, k = 0, start;
+                for (s = d; *s; s++) if (*s == '\n') nl++;
+                start = nl > 15 ? nl - 15 : 0;
+                for (s = d; *s && k < start; s++) if (*s == '\n') k++;
                 printf("\033[1m\xe2\x80\xba\033[0m ");
-                for (s = d; *s; s++) {
+                for (; *s; s++) {
                     if (*s == '\n') { printf("\n  "); row++; col = 3; } else { putchar(*s); col++; }
                 }
                 printf("\n");
@@ -129,6 +148,76 @@ static void draw(void) {
     }
     fflush(stdout);
 }
+static void put_file(const char *name, const char *data, size_t n, const char *mode) {
+    char p[2048]; FILE *f;
+    home_file(p, sizeof p, name);
+    if ((f = fopen(p, mode))) { fwrite(data, 1, n, f); fclose(f); }
+}
+static void composer_changed(void) { put_file("codex-composer", draft, strlen(draft), "w"); draw(); }
+static void add(char c) { size_t n = strlen(draft); if (n + 1 < sizeof draft) { draft[n] = c; draft[n + 1] = 0; } }
+/* Ctrl+G, as Codex 0.177.4's: bracketed paste off while $VISUAL runs, and on
+   again only a beat after it exits (its file read back first, trailing
+   whitespace trimmed). home/ctrl-g-delay: seconds this Ctrl+G is late (a busy
+   codex), taken once. */
+static void editor(void) {
+    char p[2048], cmd[4096]; const char *v = getenv("VISUAL"); int fd, rc, late = 0; FILE *f; size_t n;
+    home_file(p, sizeof p, "ctrl-g-delay");
+    if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &late) != 1) late = 0; fclose(f); unlink(p); }
+    if (late > 0) sleep((unsigned)late);
+    put_file("codex-editor.log", "ctrl-g\n", 7, "a");
+    if (!v || !*v) return;
+    home_file(p, sizeof p, "codex-edit-XXXXXX");
+    if ((fd = mkstemp(p)) < 0) return;
+    if (write(fd, draft, strlen(draft)) < 0) { close(fd); return; }
+    close(fd);
+    printf("\033[?2004l"); fflush(stdout);
+    snprintf(cmd, sizeof cmd, "%s '%s'", v, p);
+    rc = system(cmd);
+    if (rc == 0 && (f = fopen(p, "r"))) {
+        n = fread(draft, 1, sizeof draft - 1, f); draft[n] = 0; fclose(f);
+        while (n && strchr(" \t\n\r\v\f", draft[n - 1])) draft[--n] = 0;
+    }
+    unlink(p);
+    usleep(300000);
+    printf("\033[?2004h"); fflush(stdout);
+    composer_changed();
+}
+/* Codex's terminal: raw, bracketed paste on; until SIGTERM (or EOF).
+   FAKE_RAW_EXIT: as the real Codex 0.177.4, -isig too, and left raw when a
+   SIGTERM ends it (C-c is then a literal byte to the shell, no interrupt). */
+static void codex_loop(void) {
+    struct termios t0, t; unsigned char c; int paste = 0; char esc[8]; int ne = 0; ssize_t r;
+    int raw_exit = getenv("FAKE_RAW_EXIT") != NULL;
+    tcgetattr(0, &t0); t = t0; t.c_lflag &= ~(ICANON | ECHO); t.c_iflag &= ~(ICRNL); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+    if (raw_exit) t.c_lflag &= ~(ISIG | IEXTEN);
+    tcsetattr(0, TCSANOW, &t);
+    printf("\033[?2004h"); fflush(stdout);
+    composer_changed();
+    while (!stop_now) {
+        r = read(0, &c, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { pause(); continue; }
+        put_file("codex-input.log", (char *)&c, 1, "a");
+        if (ne || c == 27) {
+            esc[ne++] = c; esc[ne] = 0;
+            if (ne == 6 || (ne > 1 && c != '[' && !(c >= '0' && c <= '9') && c != '~')) {
+                if (!strcmp(esc, "\033[200~")) paste = 1;
+                else if (!strcmp(esc, "\033[201~")) { paste = 0; composer_changed(); }
+                ne = 0;
+            } else if (ne > 1 && c == '~') ne = 0;
+            continue;
+        }
+        if (paste) { add(c == '\r' ? '\n' : (char)c); continue; }
+        if (c == 7) { editor(); continue; }
+        if (c == '\r' || c == '\n' || c == '\t') { put_file("codex-submitted", draft, strlen(draft), "a"); draft[0] = 0; composer_changed(); continue; }
+        if (c == 127) { size_t n = strlen(draft); if (n) draft[n - 1] = 0; composer_changed(); continue; }
+        add((char)c); composer_changed();
+    }
+    printf("\033[?2004l"); fflush(stdout);
+    if (!raw_exit) tcsetattr(0, TCSANOW, &t0);
+    /* FAKE_TERM_DELAY: seconds it takes to exit once told to. */
+    if (getenv("FAKE_TERM_DELAY")) sleep((unsigned)atoi(getenv("FAKE_TERM_DELAY")));
+}
 int main(int argc, char **argv) {
     char p[2048];
     struct sigaction sa;
@@ -139,7 +228,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);   /* (no SA_RESTART: a read ends) */
     snprintf(p, sizeof p, "%s/broken2", getenv("HOME"));
     if (access(p, F_OK) == 0) { puts("broken"); return 1; }
     hook("start", argc, argv);
@@ -158,7 +247,22 @@ int main(int argc, char **argv) {
         signal(SIGTERM, SIG_IGN);
         for (;;) pause();
     }
-    for (;;) { pause(); if (stop_now) break; }
+    /* FAKE_BGTERM: a Codex background terminal, a child on a pty of its own
+       (its pid in home/bgterm.pid). */
+    if (getenv("FAKE_BGTERM")) {
+        pid_t k = fork();
+        if (k == 0) {
+            int m, s;
+            setsid();
+            m = posix_openpt(O_RDWR | O_NOCTTY); grantpt(m); unlockpt(m);
+            s = open(ptsname(m), O_RDWR); ioctl(s, TIOCSCTTY, 0);
+            for (;;) pause();
+        }
+        snprintf(p, sizeof p, "%d\n", (int)k);
+        put_file("bgterm.pid", p, strlen(p), "w");
+    }
+    if (!strcmp(kind, "codex")) codex_loop();
+    else for (;;) { pause(); if (stop_now) break; }
     hook("stop", argc, argv);
     return 0;
 }
@@ -321,11 +425,17 @@ class SleepBase(Base):
     def toasts(self):
         return super().toasts()
 
-    def harness(self, kind, sid=None, idle=3 * HOUR, env=""):
+    def harness(self, kind, sid=None, idle=3 * HOUR, env="", zsh_vi=False):
         """An idle codex or grok (FAKE2_C) in a window of its own, tied to its
-        session by argv → (window id, session id)."""
+        session by argv → (window id, session id). zsh_vi: its shell zsh with
+        its line editor in vi mode, as Mack's."""
         sid = sid or str(uuid.uuid4())
         win = self.t("new-window", "-d", "-t", "main:", "-c", str(self.home / "work"), "-P", "-F", "#{window_id}")
+        if zsh_vi:
+            self.t("send-keys", "-t", win, " exec /bin/zsh -f", "Enter")
+            time.sleep(0.5)
+            self.t("send-keys", "-t", win, " bindkey -v; PS1='%% '; : > $HOME/zsh-vi-up", "Enter")
+            self.until("its zsh", (self.home / "zsh-vi-up").exists)
         flag = {"codex": "resume", "grok": "-r"}[kind]
         self.t("send-keys", "-t", win, "-l", f" {env} {kind} {flag} {sid}")
         self.t("send-keys", "-t", win, "Enter")
@@ -677,6 +787,34 @@ class Harnesses(SleepBase):
         self.assertNotEqual(self.fg(win), pid)
         self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
 
+    def test_codexsame_holds_a_chip_to_its_count(self):
+        """What Ctrl+G gave must be the composer on screen: a composer that
+        is only a `[Pasted Content N chars]` chip needs N chars back (Codex
+        counts characters, 0.177.4) and no chip left unexpanded in them."""
+        code = Path(tar.REFRESH).read_text().split("python3 -I -c '", 1)[1].split("\n' \"$@\"", 1)[0]
+        helper = self.home / "helper.py"
+        helper.write_text(code)
+        cap, dump = self.home / "cap.txt", self.home / "dump.txt"
+
+        def same(row, text):
+            cap.write_text(f"hello\n\n{row}\n\n  status\n")
+            dump.write_text(text)
+            return subprocess.run([sys.executable, "-I", str(helper), "codexsame", str(cap), str(dump)],
+                                  capture_output=True, text=True, timeout=20).returncode
+
+        long = "é" * 1004
+        for row, text, rc in (("› [Pasted Content 1004 chars]", long, 0),
+                              ("› [Pasted Content 1004 chars]", long[:500], 1),       # short of its count
+                              ("› [Pasted Content 1004 chars]", "x", 1),
+                              ("› [Pasted Content 1004 chars]", "[Pasted Content 1004 chars]" + long, 1),
+                              ("› before [Pasted Content 1004 chars]", "before " + long, 0),
+                              ("› before [Pasted Content 1004 chars]", "other " + long, 1),
+                              ("› one line", "one\tline  ", 0),
+                              ("› one line", "", 1),
+                              ("› [Image #1]", "x", 1)):
+            with self.subTest(row=row, n=len(text)):
+                self.assertEqual(same(row, text), rc)
+
     def test_codex_box_on_real_codex_screens(self):
         """The codex reader (helper box codex) on captures of a real Codex
         0.171 (fixtures/codex-screens, `capture-pane -e -p` plus the cursor):
@@ -694,24 +832,33 @@ class Harnesses(SleepBase):
             return r.returncode, r.stdout.strip()
 
         self.assertEqual(box("empty"), (0, ""))
+        # Codex 0.177.4 frames its composer in rules (177-*): still empty.
+        self.assertEqual(box("177-empty"), (0, ""))
+        # Mack's codex runs in vim mode: a composer in NORMAL reads the same
+        # (177-normal*: real 0.177.4, NORMAL in its footer; Ctrl+G works there
+        # and leaves it in NORMAL, and a bracketed paste still inserts as text).
+        self.assertEqual(box("177-normal-empty"), (0, ""))
         for name in ("one", "multi", "wrap", "trail", "atpopup", "slash", "tall", "pastetab", "chip",
-                     "update-dialog"):
+                     "update-dialog", "177-one", "177-multi", "177-chip", "177-tallpaste", "177-pastetab",
+                     "177-slash", "177-atpopup", "177-normal"):
             with self.subTest(name):
                 self.assertEqual(box(name)[0], 3)
         # The placeholder alone proves nothing without the cursor on its row.
-        x, y = cursors["empty"].split(",")[:2]
-        for cur, why in ((f"{x},{int(y) - 1},1,0", "does not have the cursor"),
-                         (f"{x},{y},0,0", "does not have the cursor"),
-                         (f"{x},{y},1,1", "copy mode"), ("", "cursor")):
-            with self.subTest(cur=cur):
-                rc, out = box("empty", cur)
-                self.assertEqual(rc, 2)
-                self.assertIn(why, out)
+        for name in ("empty", "177-empty"):
+            x, y = cursors[name].split(",")[:2]
+            for cur, why in ((f"{x},{int(y) - 1},1,0", "does not have the cursor"),
+                             (f"{x},{y},0,0", "does not have the cursor"),
+                             (f"{x},{y},1,1", "copy mode"), ("", "cursor")):
+                with self.subTest(name, cur=cur):
+                    rc, out = box(name, cur)
+                    self.assertEqual(rc, 2)
+                    self.assertIn(why, out)
 
     def test_codex_draft_refuses_the_sleep(self):
-        """A codex draft is never carried over (its screen cannot prove one
-        whole: fixtures/codex-screens): the sleep refuses, the codex keeps
-        running with its draft, one line or several."""
+        """A codex started without codex-editor as its $VISUAL (CodexDrafts)
+        cannot hand its draft over whole (its screen cannot prove one:
+        fixtures/codex-screens): the sleep refuses, the codex keeps running
+        with its draft, one line or several."""
         for name, draft in (("one line", "half a thought"), ("several", "one\n  two\nthree")):
             with self.subTest(name):
                 (self.home / "codex-first-draft").write_text(draft)
@@ -811,6 +958,19 @@ class Harnesses(SleepBase):
         win, sid = self.harness("codex", env="sleep 300 & ")
         self.assertIn("other processes on its terminal", self.sl("sleep", win, rc=3))
         self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
+
+    def test_a_codex_background_terminal_holds_it(self):
+        """A codex with a background terminal still running (a child on a pty
+        of its own): never slept, which would end it."""
+        win, sid = self.harness("codex", env="FAKE_BGTERM=1")
+        self.until("its terminal", lambda: (self.home / "bgterm.pid").exists())
+        k = int((self.home / "bgterm.pid").read_text())
+        self.addCleanup(lambda: alive(k) and os.kill(k, signal.SIGKILL))
+        pid = self.fg(win)
+        self.assertIn("background work still out (1 codex background terminal(s) running)", self.verdict(win))
+        self.sl("sleep", win, rc=3)
+        self.assertTrue(alive(pid) and alive(k))
+        self.assertEqual(self.opt(win, "@agent_asleep"), "")
 
     def test_a_codex_started_by_hand_is_not_the_wake(self):
         """A fresh codex in a tab whose sleep line ended: not its resume (its
@@ -1268,6 +1428,295 @@ class Drafts(SleepBase):
         self.assertEqual((self.opt(win, "@agent_asleep"), self.drafts()), ("", []))
 
 
+EDITOR_SHIM = Path(__file__).resolve().parents[3] / "dot_local" / "bin" / "executable_codex-editor"
+# More than the composer shows, tabs, trailing blanks (one line's and the
+# whole draft's), a line longer than the pane, unicode, shell and tmux syntax.
+NASTY = ("first line, trailing blanks   \n\tindented by a tab\tand one inside\n"
+         "unicode: héllo — ✓ 日本語 🦀\n\n  two leading blanks, a blank line above\n"
+         + "x" * 300 + " end of a long line\n"
+         "it's #{x} $HOME `ticks` \"dq\" \\ back;\n"
+         + "".join(f"filler {i:02d}\n" for i in range(30))
+         + "last line, a trailing tab\t")
+
+
+class CodexDrafts(SleepBase):
+    """A codex draft rides a sleep as a claude one does, read and put back
+    EXACTLY through codex-editor (dot_local/bin), the $VISUAL the codex
+    wrapper gives every codex: Ctrl+G hands the composer to it byte for byte.
+    The pane shells here have it (the server's global environment), with
+    home/real-editor as Mack's own editor (CODEX_EDITOR_REAL)."""
+
+    def setUp(self):
+        super().setUp()
+        self.shim = self.home / "bin" / "codex-editor"
+        shutil.copy(EDITOR_SHIM, self.shim)
+        self.shim.chmod(0o755)
+        self.exe(self.home / "real-editor", '#!/bin/sh\nprintf "by hand" > "$1"\n')
+        self.t("set-environment", "-g", "VISUAL", str(self.shim))
+        self.t("set-environment", "-g", "CODEX_EDITOR_REAL", str(self.home / "real-editor"))
+
+    def drafts(self):
+        d = self.state / "drafts"
+        return sorted(d.iterdir()) if d.exists() else []
+
+    def slog(self):
+        f = self.sdir / "log"
+        return f.read_text() if f.exists() else ""
+
+    def composer(self):
+        f = self.home / "codex-composer"
+        return f.read_bytes().decode() if f.exists() else None
+
+    def ctrl_gs(self):
+        f = self.home / "codex-editor.log"
+        return len(f.read_text().splitlines()) if f.exists() else 0
+
+    def typed(self, win, text, now=None):
+        """<text> pasted into the codex's composer, as Mack pastes (the
+        composer then: <now>, else the text alone)."""
+        src = self.home / "paste.txt"
+        src.write_text(text)
+        self.t("load-buffer", "-b", "p", str(src))
+        self.t("paste-buffer", "-p", "-d", "-b", "p", "-t", win)
+        self.until("the paste", lambda: self.composer() == (text if now is None else now))
+
+    def test_a_codex_draft_sleeps_and_comes_back_exact(self):
+        win, sid = self.harness("codex")
+        pid = self.fg(win)
+        self.typed(win, NASTY)
+        out = self.sl("sleep", win, "--dry-run")
+        self.assertIn("and the unsent draft in its composer is carried over", out)
+        self.assertEqual(self.ctrl_gs(), 0)                          # (not read on a dry run)
+        out = self.sl("sleep", win)
+        self.assertIn(f"asleep: {win}", out)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertFalse(alive(pid))
+        [f] = self.drafts()
+        self.assertRegex(f.name, rf"^sleep-{sid}-\d+\.txt$")
+        self.assertEqual((f.read_bytes(), f.stat().st_mode & 0o777), (NASTY.encode(), 0o600))
+        r = self.rec(sid)
+        self.assertEqual((r["draft"], r["draft_file"], r["draft_done"]), (NASTY, str(f), ""))
+        self.assertIn(f"_draft_back '{self.rec_path(sid)}'", r["line"])
+        self.assertEqual(self.ctrl_gs(), 1)
+        reqs = self.home / "state/codex-editor"                      # (XDG_STATE_HOME/codex-editor)
+        self.assertTrue(reqs.is_dir())
+        self.assertEqual(list(reqs.glob("*.req*")), [])              # its request taken
+        # Space Space: the resume, then the draft into the new composer through
+        # codex-editor (a load, a dump to see it whole), its trailing tab
+        # pasted after: exact, never sent.
+        self.t("send-keys", "-t", win, "Space", "Space")
+        self.until("the draft back", lambda: "its draft put back after its wake" in self.slog(), secs=40)
+        self.assertNotEqual(self.fg(win), pid)
+        self.assertEqual(self.composer(), NASTY)
+        self.assertEqual(self.ctrl_gs(), 3)
+        self.assertFalse((self.home / "codex-submitted").exists())
+        self.assertEqual((self.drafts(), self.rec(sid)["draft_done"], self.toasts()), ([], "back", []))
+        self.assertEqual(list(self.home.glob("codex-edit-*")), [])
+
+    def test_a_codex_that_leaves_its_terminal_raw_still_sleeps(self):
+        # The real Codex leaves its terminal raw on SIGTERM (-isig -icanon):
+        # the sleep line's C-c would be a literal byte in the shell's line
+        # (it ran as `^C'agent-ui' ...`, not found). Sane modes first. In
+        # Mack's shell: zsh, its line editor in vi mode.
+        win, sid = self.harness("codex", env="FAKE_RAW_EXIT=1", zsh_vi=True)
+        self.typed(win, "carry\tthis  ")
+        out = self.sl("sleep", win)
+        self.assertIn(f"asleep: {win}", out)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.t("send-keys", "-t", win, "Space", "Space")
+        self.until("the draft back", lambda: "its draft put back after its wake" in self.slog(), secs=40)
+        self.assertEqual(self.composer(), "carry\tthis  ")
+
+    def test_stty_only_inside_the_typing_guard(self):
+        """The sane modes are part of the guarded typing: a sweep's sleep that
+        finds the tab on screen when it would type touches its terminal not at
+        all; the next sweep, off screen again, sets them and types."""
+        log = self.home / "stty.log"
+        self.exe(self.home / "stty-log", f'#!/bin/sh\necho "$*" >> "{log}"\nexec /bin/stty "$@"\n')
+        env = {"AGENT_REFRESH_STTY": str(self.home / "stty-log")}
+        win, sid = self.harness("codex", env="FAKE_RAW_EXIT=1 FAKE_TERM_DELAY=2", zsh_vi=True)
+        sweep = subprocess.Popen(["/bin/bash", str(SLEEP), "sweep"], env=dict(self.env, **env),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.until("the signal", lambda: self.rec_path(sid).exists() and self.rec(sid).get("phase") == "signalled")
+        self.attach()
+        self.t("select-window", "-t", win)
+        self.until("on screen", lambda: self.t("display", "-p", "-t", win, "#{window_active_clients}") == "1")
+        out, err = sweep.communicate(timeout=60)
+        self.assertIn("on screen, its line was not typed", self.slog())
+        self.assertFalse(log.exists())
+        os.kill(self.child, signal.SIGKILL)
+        os.waitpid(self.child, 0)
+        self.until("off screen", lambda: self.t("display", "-p", "-t", win, "#{window_active_clients}") == "0")
+        self.sl("sweep", env=env)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertEqual(log.read_text().split()[-1:], ["sane"])
+
+    def req_dir(self):
+        return self.home / "state/codex-editor"           # (XDG_STATE_HOME/codex-editor)
+
+    def ask(self, win, verb, path, pid, secs=30):
+        """A codex-editor request for <win>'s terminal, as agent-refresh writes one."""
+        tty = self.t("display", "-p", "-t", win, "#{pane_tty}").rsplit("/", 1)[1]
+        self.req_dir().mkdir(parents=True, exist_ok=True)
+        (self.req_dir() / f"{tty}.req").write_text(f"{verb}\n{path}\n{pid}\n{int(time.time()) + secs}\n")
+
+    def tmux_seam(self, hook):
+        """home/bin/tmux, first on agent-refresh's PATH: runs <hook> (a shell
+        script, the pane in $PANE) just before a Ctrl+G is pressed, once."""
+        self.exe(self.home / "before-ctrl-g", "#!/bin/sh\nrm -f \"$0\"\n" + hook)
+        self.exe(self.home / "bin/tmux",
+                 f'#!/bin/sh\ncase "$*" in *" C-g "*|*" C-g") [ -x "$HOME/before-ctrl-g" ] && "$HOME/before-ctrl-g" ;; esac\n'
+                 f'exec {tar.TMUX} "$@"\n')
+
+    def test_mack_s_own_ctrl_g_opens_his_editor(self):
+        """No request, one past its time, or one for another codex on this
+        terminal: Ctrl+G is his editor's, and the request goes."""
+        win, _ = self.harness("codex")
+        pid = self.fg(win)
+        self.typed(win, "mine")
+        self.t("send-keys", "-t", win, "C-g")
+        self.until("his editor", lambda: self.composer() == "by hand")
+        n = 1
+        for why, kw in (("past its time", dict(pid=pid, secs=-5)), ("another codex", dict(pid=os.getpid())),
+                        ("no pid", dict(pid=""))):
+            with self.subTest(why):
+                self.typed(win, " again", now="by hand again")
+                self.ask(win, "dump", self.home / "stolen", **kw)
+                self.t("send-keys", "-t", win, "C-g")
+                n += 1
+                self.until("his editor again", lambda: self.ctrl_gs() == n and self.composer() == "by hand")
+                self.assertFalse((self.home / "stolen").exists())
+                self.assertEqual(list(self.req_dir().iterdir()), [])
+
+    def test_a_load_never_writes_over_what_was_typed_in_the_gap(self):
+        """Mack types between the woken composer reading empty and the load's
+        Ctrl+G: his text stays exactly (its trailing blanks too), the draft is
+        handed over, nothing is lost on either side."""
+        win, sid = self.harness("codex")
+        pane, ppid = self.t("display", "-p", "-t", win, "#{pane_id} #{pane_pid}").split()
+        f = self.state / f"drafts/sleep-{sid}-1.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("the draft\t")
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        rec = self.rec_path(sid)
+        rec.write_text(json.dumps({"sid": sid, "kind": "codex", "window": win, "pane": pane, "pane_pid": int(ppid),
+                                   "pid": 1, "line": " x", "title": "proj/My codex", "cwd": str(self.home / "work"),
+                                   "draft": "the draft", "draft_file": str(f), "draft_done": ""}))
+        self.tmux_seam(f'{tar.TMUX} -f /dev/null send-keys -t {pane} -l "mine  "\nsleep 0.5\n')
+        subprocess.run(["/bin/bash", str(tar.REFRESH), "_draft_back", str(rec)], env=self.env,
+                       capture_output=True, text=True, timeout=30)
+        self.until("given up", lambda: "was not put back" in self.slog(), secs=30)
+        self.assertIn("something was typed in it first", self.slog())
+        self.until("his blanks back", lambda: self.composer() == "mine  ")
+        self.assertEqual((self.ctrl_gs(), self.rec(sid)["draft_done"]), (1, "handed"))
+        [kept] = [p for p in (self.state / "drafts").iterdir() if p.read_text() == "the draft\t"]
+        self.assertEqual(list(self.req_dir().iterdir()), [])
+
+    def test_a_ctrl_g_never_pressed_takes_its_request_back(self):
+        """The guard turns the Ctrl+G away (the pane went into copy mode in
+        between): the sleep refuses, no request is left to swallow Mack's own
+        Ctrl+G, and his composer is untouched."""
+        win, sid = self.harness("codex")
+        pid = self.fg(win)
+        self.typed(win, "half a thought")
+        self.tmux_seam(f"{tar.TMUX} -f /dev/null copy-mode -t {win}\n")
+        out = self.sl("sleep", win, rc=3)
+        self.assertIn("Ctrl+G could not be pressed in it", out)
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.ctrl_gs(), self.composer(), self.drafts(), self.opt(win, "@agent_asleep")),
+                         (0, "half a thought", [], ""))
+        self.assertEqual([p.name for p in self.req_dir().iterdir()], [])
+        self.t("send-keys", "-t", win, "-X", "cancel")
+        self.t("send-keys", "-t", win, "C-g")
+        self.until("his editor", lambda: self.composer() == "by hand")
+
+    def test_a_late_ctrl_g_opens_no_editor_and_moves_no_text(self):
+        """The codex too busy to take the Ctrl+G in time: the sleep refuses;
+        the Ctrl+G, landing later, finds a noop (no editor, no draft file),
+        and Mack's next Ctrl+G is his editor's again."""
+        win, sid = self.harness("codex")
+        pid = self.fg(win)
+        self.typed(win, "late one")
+        (self.home / "ctrl-g-delay").write_text("3")
+        out = self.sl("sleep", win, rc=3, env={"AGENT_REFRESH_CODEX_EDITOR_TICKS": "10"})
+        self.assertIn("Ctrl+G did not hand its composer over", out)
+        self.assertEqual([p.read_text().split("\n")[0] for p in self.req_dir().glob("*.req")], ["noop"])
+        self.until("the late Ctrl+G", lambda: self.ctrl_gs() == 1, secs=15)
+        self.until("its request taken", lambda: not list(self.req_dir().glob("*.req*")))
+        time.sleep(0.5)
+        self.assertEqual((self.composer(), self.drafts()), ("late one", []))
+        self.assertTrue(alive(pid))
+        self.assertEqual([p.name for p in self.req_dir().iterdir()], [])
+        self.t("send-keys", "-t", win, "C-g")
+        self.until("his editor", lambda: self.composer() == "by hand")
+
+    def test_a_sleep_refused_after_the_read_leaves_the_composer_exact(self):
+        """Codex trims what its editor hands back; the read pastes those
+        trailing blanks back at once, so a sleep refused after it (here: the
+        tab used in between) leaves the composer byte for byte."""
+        win, sid = self.harness("codex")
+        pid = self.fg(win)
+        self.typed(win, "keep  me\t \n\t")
+        self.tmux_seam(f"{tar.TMUX} -f /dev/null set-option -w -t {win} @agent_state running\n")
+        out = self.sl("sleep", win, rc=3)
+        self.assertIn("changed at the last moment", out)
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.ctrl_gs(), self.composer(), self.drafts()), (1, "keep  me\t \n\t", []))
+        self.assertEqual([p.name for p in self.req_dir().iterdir()], [])
+
+    def test_a_codex_without_codex_editor_refuses_a_draft(self):
+        win, sid = self.harness("codex", env="VISUAL=")
+        pid = self.fg(win)
+        self.typed(win, "half a thought")
+        for why in (self.verdict(win), self.sl("sleep", win, rc=3)):
+            self.assertIn("unsent text in the agent's composer, and its codex was not started with codex-editor", why)
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists(), self.drafts(), self.ctrl_gs()),
+                         ("", False, [], 0))
+        self.assertEqual(self.composer(), "half a thought")
+
+    def test_a_woken_codex_without_codex_editor_gets_it_by_paste(self):
+        """The codex back without codex-editor (an older wrapper): one
+        bracketed paste of the file, still exact (tabs, trailing blanks)."""
+        win, sid = self.harness("codex", env="VISUAL=")
+        pane, ppid = self.t("display", "-p", "-t", win, "#{pane_id} #{pane_pid}").split()
+        f = self.state / f"drafts/sleep-{sid}-1.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes("a\tb  \n  c\t".encode())
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        rec = self.rec_path(sid)
+        rec.write_text(json.dumps({"sid": sid, "kind": "codex", "window": win, "pane": pane, "pane_pid": int(ppid),
+                                   "pid": 1, "line": " x", "title": "proj/My codex", "cwd": str(self.home / "work"),
+                                   "draft": "a\tb  \n  c", "draft_file": str(f), "draft_done": ""}))
+        r = subprocess.run(["/bin/bash", str(tar.REFRESH), "_draft_back", str(rec)], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.until("the draft back", lambda: "its draft put back after its wake" in self.slog(), secs=30)
+        self.assertEqual((self.composer(), self.ctrl_gs()), ("a\tb  \n  c\t", 0))
+        self.assertFalse((self.home / "codex-submitted").exists())
+        self.assertEqual((self.drafts(), self.rec(sid)["draft_done"]), ([], "back"))
+
+    def test_draft_back_never_pastes_over_codex_text(self):
+        win, sid = self.harness("codex")
+        self.typed(win, "mine")
+        pane, ppid = self.t("display", "-p", "-t", win, "#{pane_id} #{pane_pid}").split()
+        f = self.state / f"drafts/sleep-{sid}-1.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("the draft")
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        rec = self.rec_path(sid)
+        rec.write_text(json.dumps({"sid": sid, "kind": "codex", "window": win, "pane": pane, "pane_pid": int(ppid),
+                                   "pid": 1, "line": " x", "title": "proj/My codex", "cwd": str(self.home / "work"),
+                                   "draft": "the draft", "draft_file": str(f), "draft_done": ""}))
+        subprocess.run(["/bin/bash", str(tar.REFRESH), "_draft_back", str(rec)], env=dict(self.env, AGENT_SLEEP_DRAFT_TICKS="10"),
+                       capture_output=True, text=True, timeout=30)
+        self.until("given up", lambda: "was not put back" in self.slog(), secs=30)
+        self.assertIn("something was typed in it first", self.slog())
+        self.assertEqual((self.composer(), self.ctrl_gs(), self.rec(sid)["draft_done"]), ("mine", 0, "handed"))
+        [toast] = self.toasts()
+        self.assertIn("proj/My codex: its unsent draft could not be put back (something was typed in it first)", toast[9])
+
+
 class CodexRefresh(SleepBase):
     """agent-refresh takes a codex too: outdated when its process started
     before the installed package was written (AGENT_REFRESH_CODEX_PKG) and
@@ -1335,8 +1784,8 @@ class CodexRefresh(SleepBase):
         self.assertTrue(alive(pid))
 
     def test_a_codex_refresh_is_as_careful_as_claudes(self):
-        # A draft (never carried by a restart), idle under 2 h, no installed
-        # package: refused, the codex left running.
+        # A draft (carried only past 8 h idle, CodexRefreshDrafts), idle under
+        # 2 h, no installed package: refused, the codex left running.
         win, _ = self.harness("codex", env="FAKE_DRAFT=half-a-thought")
         young, _ = self.harness("codex", idle=60)
         self.installed_now()
@@ -1352,6 +1801,44 @@ class CodexRefresh(SleepBase):
         # Claude Code tabs never depend on it.
         cw, _ = self.agent(version=tar.OLD)
         self.assertIn("WOULD RESTART:", self.refresh("once", cw, "--dry-run"))
+
+
+class CodexRefreshDrafts(CodexRefresh):
+    """A codex restart carries its draft as a Claude Code one does: only past
+    8 h idle (DRAFT_IDLE), read and put back through codex-editor."""
+
+    def setUp(self):
+        super().setUp()
+        shim = self.home / "bin" / "codex-editor"
+        shutil.copy(EDITOR_SHIM, shim)
+        shim.chmod(0o755)
+        self.t("set-environment", "-g", "VISUAL", str(shim))
+
+    def test_a_long_idle_codex_restarts_with_its_draft(self):
+        draft = "keep\tme  \n  whole\t"
+        young, _ = self.harness("codex", idle=3 * HOUR)
+        win, sid = self.harness("codex", idle=9 * HOUR)
+        src = self.home / "paste.txt"
+        src.write_text(draft)
+        for w in (young, win):
+            self.t("load-buffer", "-b", "p", str(src))
+            self.t("paste-buffer", "-p", "-d", "-b", "p", "-t", w)
+        composer = self.home / "codex-composer"
+        self.until("the paste", lambda: composer.exists() and composer.read_text() == draft)
+        self.installed_now()
+        self.assertIn("unsent text in the agent's composer", self.refresh("once", young, "--dry-run"))
+        pid = self.fg(win)
+        out = self.refresh("once", win, "--dry-run")
+        self.assertIn("WOULD RESTART:", out)
+        out = self.refresh("once", win)
+        self.assertIn(f"restarted {win}", out)
+        self.assertFalse(alive(pid))
+        log = self.sdir / "log"
+        self.until("the draft back", lambda: log.exists() and "its draft put back after its wake" in log.read_text(), secs=40)
+        self.assertEqual(composer.read_text(), draft)
+        self.assertFalse((self.home / "codex-submitted").exists())
+        d = self.state / "drafts"
+        self.assertEqual(sorted(d.iterdir()) if d.exists() else [], [])
 
 
 class LooseEnds(SleepBase):

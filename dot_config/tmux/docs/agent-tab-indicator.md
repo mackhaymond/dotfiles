@@ -1690,7 +1690,9 @@ every hook invocation (PID-file + `kill -0`; respawn via `tmux run-shell -b`
 so it lands under the server, not under the hook process). So a death now
 self-heals at the next agent event instead of persisting until `prefix r`.
 
-**Background-workflow awareness** (Claude only — codex has no workflows): a
+**Background-workflow awareness** (Claude workflows here; codex's background
+terminals and subagents light the same gear, see "Codex: background work
+holds the tab"): a
 backgrounded Workflow keeps running after the main turn's `Stop` fires, and
 there's no hook for it. But the Workflow runtime writes a live dir
 `~/.claude/projects/<proj>/<session>/subagents/workflows/wf_<id>/` and only
@@ -2459,8 +2461,132 @@ unanswered one as mark `ask` (with the `question` text). On a `running`
 window two ticks in a row raise `needs-input`, detail kind `ask`, the
 question as detail, `@agent_ask_from main` (the agy raise, `ask_dk=ask`);
 the answer (mark back to `started`) clears it to `running` after two ticks,
-only while the detail kind is still `ask` and no `@agent_ask_bg` is set. A
-question the model asks from inside a code-mode `exec` call is not seen.
+only while the detail kind is still `ask` and no `@agent_ask_bg` is set.
+CODE MODE (0.177.4, 2026-12-14): every tool runs inside a JavaScript `exec`
+cell, so a question is a `custom_tool_call` `"name":"exec"` whose input calls
+`tools.<name>request_user_input (` (`tools.message_user__request_user_input({questions:
+[{question: "…"}]})`; only in Plan mode). The call must be real code: the
+input is read with its strings (`"…"`, `'…'`, `` `…` ``) and comments (`//`,
+`/* */`) blanked first, so a mention such as `// never call
+request_user_input(...)` is no ask (review 2026-12-15). Nothing else is
+written while it waits. It counts as an open ask until a `retained_context`
+`verified_answer`, the cell's own `custom_tool_call_output` that is not a
+yield (`Script running with cell ID …` keeps it open), or a turn marker.
+Another cell's output saying `Script completed` is not its answer (it was,
+before 2026-12-15, and closed asks still open). The question text is the call's `question:` value. Same rule in
+agent-state (`rollout_scan`). Checked against a real run (fixtures
+`tests/fixtures/codex-0177/exec-ask-*.jsonl`).
+
+**Codex: a failed turn pages once** (2026-12-14). The watcher can read the
+failed `task_complete` before codex runs the Stop hook. Its turn end then
+names the turn (`@agent_turn_end <now> <id> failed`, `@agent_turn_result <id>
+loud`), the same as the indicator writes. The indicator's codex Stop exits
+without writing when `@agent_turn_end` already says `<its turn id> failed`,
+and the watcher skips a turn the Stop already recorded. Both can read "not
+recorded" at the same moment, so the failure is also CLAIMED (review
+2026-12-15): compare-and-set on `@agent_fail_turn` (`@agent_fail_by` `w` or
+`i<pid>`). The watcher's failed writes run in its `cas_write` only while
+`@agent_fail_turn` is not the turn and set it in the same if-shell
+(`fail_claim`); the indicator claims in one if-shell before its write and
+exits if another writer holds it. tmux runs one command at a time, so
+exactly one writes `failed` and pages.
+
+**Codex: background work holds the tab** (2026-12-14). A codex turn can end
+with a background terminal still running (`exec_command` that outlived its
+yield: the TUI's "1 background terminal running") or a spawned subagent
+still working. `codex_bg_scan` (agent-core-lib.sh, one tail + awk over the
+last 256 KB) counts both from the rollout:
+- terminals (`CB_TERM`): a `world_state` `command_sessions` entry with
+  `"status":"Running"`, until an `item_completed` `CommandExecution` with the
+  same `process_id` (written the moment it exits) or a `world_state` that
+  says otherwise. A full `world_state` restates the set.
+- subagents (`CB_KIDS`): `item_completed` `SubAgentActivity` `kind:"started"`
+  until the same `agent_thread_id` with another kind (`completed`;
+  `interacted` changes nothing).
+- a later `session_meta` (a resume) clears both.
+The codex Stop holds the tab `running` with `@agent_bg_owner` when either
+count is not zero (the Claude bg_pending path). Each tick the watcher asks
+the same function (`codex_bg_cached`: rescans only when the rollout moved,
+at most every 2 ticks), lights the gear and keeps the hold. A child also
+counts as ended when its OWN rollout (`rollout-*-<thread>.jsonl` under
+`$CODEX_HOME/sessions`) shows its last turn closed (`codex_kid_done`):
+codex does not always write the parent's closing `SubAgentActivity`
+(rollout-2026-08-19T17-54-53-01a01c05…). With children out the scan is
+repeated every `CB_RECHECK` ticks (15; `AGENT_TAB_CODEX_BG_RECHECK`) even
+when the parent's rollout is still. No hold outlives
+`AGENT_TAB_CODEX_BG_HOLD_MAX` s (3600, as AGY_HOLD_MAX), counted from the
+held Stop's `@agent_turn_end` epoch. Codex starts no
+wake-up turn when the work ends, so when both counts reach zero the watcher
+finishes a user-owned hold as `done` (the KIDS release, `kids_finish`). An
+agent-owned hold releases to idle as Claude's does. Real fixtures:
+`bg-terminal-*.jsonl`, `subagent-*.jsonl`.
+
+**Codex: subagents on the parent's tab** (2026-12-14). A codex subagent is
+its own thread (`threads.thread_source = subagent`, `thread_spawn_edges`
+child → parent), and its hooks carry its own thread id, which no terminal
+is bound to. Its approval prompt shows in the main TUI and waits on Mack,
+so the indicator routes it: a `needs-approval` from an unbound thread whose
+parent is bound raises the PARENT's tab `needs-input` with `@agent_ask_from
+<child thread id>` (`CX_SUB`). It also drops a marker in
+`$TMPDIR/agent-tab-cxsub.$UID/`. Only that child's next tool call (a
+marked child's heartbeat) or its end (`subagent-stop`) re-arms `running`.
+Other subagent events are inert as before: their Stop, their prompts, other
+children's tool calls. They never set `@agent_rollout` or the title. The
+child's work keeps the parent's gear through `CB_KIDS` above. The parent's
+turn ending while the child's prompt waits does not end the gate: the
+indicator's Stop holds it (sd_hold), and the watcher's codex needs-input
+reconcile skips its turn-end finish while `@agent_ask_from` is a child that
+`codex_bg_scan` still counts as live (`kidgate_live`, list-panes now carries
+`@agent_ask_from`). A child that ended or crashed, its rollout closed, frees
+it; an Esc (`turn_aborted`) still ends it. A crashed child leaves its marker
+behind: it only routes that thread's later calls, which are inert unless the
+tab is in that child's own gate, and the next one removes it.
+
+**Codex: a Stop the inbox continues** (2026-12-15). When a peer's message
+is waiting at a turn's end, `codex-inbox` answers the Stop with decision
+`block` and the turn goes on; it marks this with
+`<root>/<thread>/.continuing` (root `$CODEX_INBOX_DIR`, else
+`${XDG_STATE_HOME:-~/.local/state}/tmux-mcp/codex-inbox`; stale after 10
+minutes). The indicator's codex Stop (`cx_inbox_cont`): a fresh marker
+touched since the hook began means blocked, so it writes nothing (no `done`,
+no page). codex-inbox runs in another hooks.json group, possibly in
+parallel, so its answer may not be on disk yet: while a message waits for it
+(`*.msg`, or one being claimed) or an older fresh marker exists, the Stop is
+undecided, writes nothing, and a detached job re-checks every 0.2 s for up
+to 3 s, then runs the same Stop again (`AGENT_TAB_CX_INBOX_DONE`) unless the
+inbox blocked it. The watcher and agent-state agree as they do for any
+blocked Stop: no `task_complete` is written, so the rollout's turn stays
+open (`cx_cont`, A1).
+
+**Codex: /compact is not the turn going on** (2026-12-14). `/compact` runs
+as a turn of its own: `task_started` with a NEW `turn_id` and no
+`turn_attribution`, then `compacted`, then `task_complete`, with no prompt
+hook. A /compact within 30 s of a Stop used to read as that Stop being
+blocked (`cx_cont`, A1) and revived the tab. Every turn a user or an agent
+starts carries `"turn_attribution":{…}` in 0.177. So `codex_tail` also
+reports the last `task_started`'s `turn_id` and whether it has an
+attribution. An open turn revives a `done` tab only when it is the turn
+`@agent_turn_end` names, or an attributed one. When either id is unknown,
+the old rule applies. agent-state does the same: `HarnessRec.turn_id` /
+`turn_attributed` from `rollout_scan`, applied in record.rs's
+`h_busy_fresh`. Real fixtures: `compact-*.jsonl`. `/review` (checked live
+on 0.177.4, 2026-12-15) is NOT unattributed: its `task_started` carries a
+`turn_attribution` (`turn_trigger` null), and the review itself runs in a
+child thread (`source: {subagent: review}`). A scan of every 0.177 rollout
+on this machine found no unattributed turn other than compaction (fixture
+`review-parent.jsonl`).
+
+**Codex: topic drift and task titles** (2026-12-14). Codex prompts feed
+the same drift detector as Claude's (`drift_update`; `agent_titles` gives
+it `threads.name` as the ai-title, and there is no custom title).
+`task_seen` also reads codex's PostToolUse (tool names `Bash`, `shell`,
+`exec_command`, `local_shell`, `shell_command`, `unified_exec`; key
+`command` or `cmd`). The codex title follows Claude's order: the stated
+task, unless a retitle fired after it, then the retitle, then the spawn
+task, then `threads.name`, then `threads.title`, then the prompt. Before
+this, a codex tab kept `threads.name`, which codex writes once, all day.
+Not checked live: whether code mode's nested shell calls reach PostToolUse
+with one of those tool names.
 
 **Codex blocked Stop** (2026-12-14). A Stop another hook blocked leaves the
 turn open: no `task_complete`. The heartbeat on a `done`/`idle` codex window

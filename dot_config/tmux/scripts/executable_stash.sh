@@ -1902,7 +1902,8 @@ foreign_unsent() {
     return 0
 }
 # As check_unsent_input: STASH_CHECK_ALLOW_DRAFT passes it in `check` only
-# (agent-refresh.sh refuses a codex tab with a draft itself).
+# (agent-refresh.sh carries a codex draft through codex-editor itself, or
+# refuses it).
 check_foreign_unsent() {
     FOREIGN_WHY=""
     [ -n "${STASH_DRY:-}" ] && [ "${STASH_CHECK_ALLOW_DRAFT:-}" = 1 ] && return 1

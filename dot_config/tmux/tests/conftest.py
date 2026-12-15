@@ -1,4 +1,5 @@
 import os
+import signal
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,19 @@ import pytest
 # real tmux server on each one. Tests never post it: an empty name turns the
 # notice off. Harnesses that build their env from scratch set it themselves.
 os.environ["AGENT_STATE_NOTICE"] = ""
+
+# A pytest started as a background job of a shell without job control (`( cmd
+# & )`) inherits SIGINT and SIGQUIT IGNORED and SIGINT BLOCKED (both survive
+# exec, and tmux hands its startup mask to every pane), and so would every
+# tmux server a test starts and every pane shell in it: a C-c typed there is
+# never delivered, and no fresh prompt comes. Mack's tmux server (started from
+# WezTerm) has them at their defaults: so do the test servers, however pytest
+# was started. (Seen: agent-refresh's codex typing, `stty sane` then C-c for a
+# fresh prompt, failed only when detached; tests/test_detached_caller.py.)
+for _sig, _to in ((signal.SIGINT, signal.default_int_handler), (signal.SIGQUIT, signal.SIG_DFL)):
+    if signal.getsignal(_sig) == signal.SIG_IGN:
+        signal.signal(_sig, _to)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT, signal.SIGQUIT])
 
 # MARKERS (tests/README.md). The test files stay plain unittest (each still
 # runs as `python tests/test_x.py`), so the markers are given here, not in them:

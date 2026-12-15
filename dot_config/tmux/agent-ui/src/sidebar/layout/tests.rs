@@ -2027,6 +2027,64 @@ fn meter_colour_is_the_publishers_rule() {
 /// wear the status line's colour (the publisher's, level and pace); with
 /// none, the same rule: green up to 5 points over the pace, yellow up to
 /// 15, red beyond, worse at the warn / critical levels.
+/// Codex's windows (`cx S`, `cx W`) ride after Claude's on the one-line
+/// usage row, `cx` said once; at a narrower width whole windows drop off the
+/// end (Codex's first), never a cut one; and the tall frame puts them on ONE
+/// line under Claude's meters, not two more meters.
+#[test]
+fn codex_usage_fits_or_drops_whole() {
+    let u = |l: &str, v: f64| Usage { label: l.into(), used: Some(v), ..Usage::default() };
+    let bar = Bar { usage: vec![u("S", 21.0), u("W", 60.0), u("F", 2.0), u("cx S", 12.0), u("cx W", 40.0)], ..Bar::default() };
+    let line = |w: usize| usage_row(&bar, w).map(|r| r.text());
+    assert_eq!(line(60).unwrap().trim_end(), " S 21%  W 60%  F 2%  cx S 12%  W 40%");
+    assert_eq!(line(30).unwrap().trim_end(), " S 21%  W 60%  F 2%  cx S 12%");
+    assert_eq!(line(24).unwrap().trim_end(), " S 21%  W 60%  F 2%");
+    // Narrower: Claude's line cut as it always was, Codex's gone whole.
+    for w in 1..60 {
+        let t = line(w).expect("Claude's line is always drawn");
+        assert_eq!(dwidth(&t), w, "{w}: {t:?}");
+        assert!(!t.contains("cx") || t.trim_end().ends_with('%'), "{w}: {t:?}");
+        if w < 29 {
+            assert!(!t.contains("cx"), "{w}: {t:?}");
+        }
+    }
+    // Claude-only: exactly what it drew before Codex's meters came.
+    let before = |bar: &Bar, w: usize| -> Option<Row> {
+        if bar.usage.is_empty() {
+            return None;
+        }
+        let mut v = vec![seg(" ", "text")];
+        for (i, u) in bar.usage.iter().enumerate() {
+            if i > 0 {
+                v.push(seg("  ", "text"));
+            }
+            v.push(bold(format!("{} ", clip(&sanitize(&u.label), 6)), pace_ink(u)));
+            let pct = if u.idle { "idle".into() } else { u.used.map_or("--".to_string(), |x| format!("{x:.0}%")) };
+            v.push(seg(pct, "text"));
+        }
+        Some(Row::new(fit(w, v, vec![], None)))
+    };
+    let mut idle = u("W", 0.0);
+    idle.idle = true;
+    let unknown = Usage { label: "Mack S".into(), ..Usage::default() };
+    for claude in [bar.usage[..3].to_vec(), vec![u("S", 5.0)], vec![unknown, idle, u("F", 99.0)], vec![]] {
+        let b = Bar { usage: claude, ..Bar::default() };
+        for w in 0..60 {
+            assert_eq!(usage_row(&b, w).map(|r| r.segs), before(&b, w).map(|r| r.segs), "{w} {:?}", b.usage);
+        }
+    }
+    // Codex alone (no Claude usage published): its own line, `cx` first.
+    let only = Bar { usage: vec![u("cx S", 12.0), u("cx W", 40.0)], ..Bar::default() };
+    assert_eq!(usage_row(&only, 40).unwrap().text().trim_end(), " cx S 12%  W 40%");
+    // The tall frame: Claude's three meters, then one Codex line.
+    let v = view(vec![], None);
+    let tall = |b: &Bar| top_rows(&v, b, 40, 40, NOW as f64, false);
+    let with = tall(&bar).rows.iter().map(|r| r.text()).collect::<Vec<_>>();
+    let without = tall(&Bar { usage: bar.usage[..3].to_vec(), ..Bar::default() }).rows.iter().map(|r| r.text()).collect::<Vec<_>>();
+    assert_eq!(with.len(), without.len() + 1, "{with:#?}");
+    assert!(with.iter().any(|t| t.contains("cx S 12%  W 40%")), "{with:#?}");
+}
+
 #[test]
 fn meters_fill_and_tick() {
     let u = Usage { label: "W".into(), color: None, used: Some(60.0), expected: Some(43.0), delta: Some(17),

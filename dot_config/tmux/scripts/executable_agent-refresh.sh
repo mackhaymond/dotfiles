@@ -18,6 +18,9 @@
 #   agent-refresh.sh _draft_back <record>
 #                                        (private: a woken sleep's line runs
 #                                        it) its draft back into the composer
+#   agent-refresh.sh _codex_draft read|put %P PID FILE
+#                                        (private: codex-limit's restart) a
+#                                        codex's draft out to / back from FILE
 #
 # docs/agent-refresh.md has the rules in prose. In short: a visible, one-pane,
 # non-home claude tab (no abby), on neither side of a delegation, that
@@ -33,9 +36,10 @@
 # A CODEX tab passes the same window rules (row_ok) and is outdated when its
 # process started before the installed codex package was written
 # (codex_installed). It is restarted as a codex sleep woken at once
-# (judge_codex, codex_restart: the sleep's own guards and resume command, no
-# draft carried), not by the journal below; a failure leaves it asleep with
-# its viewer up, recorded and not retried on that version.
+# (judge_codex, codex_restart: the sleep's own guards and resume command; a
+# draft carried only past DRAFT_IDLE, as a Claude Code restart's), not by the
+# journal below; a failure leaves it asleep with its viewer up, recorded and
+# not retried on that version.
 #
 # A RESTART IS: write a journal record, look again, SIGTERM (never -9), wait for
 # the pane's own shell to be at its prompt, type the resume command there (off
@@ -64,14 +68,17 @@
 # pasted-text or image chip, a composer not fully read), kept in the journal
 # and in drafts/, and pasted back, never sent, into the new composer (put_back)
 # once it is idle, off screen, empty and in bracketed paste. Tried once; if it
-# cannot be, the file stays and Mack is told where. A SLEEP (claude, abby)
-# carries a draft over on its own idle rule: read the same way before the kill,
-# kept in drafts/ and the sleep record, and pasted back by `_draft_back`, which
-# the sleep's typed line starts right before the resume (on screen too: he just
-# woke it). Other harnesses still refuse a draft: codex too, whose screen
-# cannot prove one whole (a pasted tab shows as a space, trailing blanks and
-# wrapped vs typed line breaks look alike, a tall draft scrolls under its `›`;
-# tests/fixtures/codex-screens).
+# cannot be, the file stays and Mack is told where. A SLEEP (claude, abby,
+# codex) carries a draft over on its own idle rule: read the same way before
+# the kill, kept in drafts/ and the sleep record, and pasted back by
+# `_draft_back`, which the sleep's typed line starts right before the resume
+# (on screen too: he just woke it). CODEX's screen cannot prove a draft whole
+# (a pasted tab shows as a space, trailing blanks and wrapped vs typed line
+# breaks look alike, a tall draft scrolls under its `›`;
+# tests/fixtures/codex-screens), so its draft goes through Codex's own Ctrl+G
+# and codex-editor, byte for byte, both ways (codex_read_draft,
+# codex_put_draft); a codex started without codex-editor as its $VISUAL still
+# refuses one. Other harnesses (opencode, grok, copilot, agy) refuse a draft.
 #
 # CRASH RECOVERY: the journal is written before the kill and removed once the
 # agent is verified back, so a tick that died (logout, a reboot, a kill) is
@@ -207,6 +214,10 @@ while [ $# -gt 0 ]; do
         once|sleep|wake|_draft_back) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
         # `box <pane> <kind>`: stash.sh's park guard (box_read).
         box) verb=box; only="${2:-}"; box_kind="${3:-}"; [ $# -gt 1 ] && shift $(($# - 1)) ;;
+        # `_codex_draft read|put <pane> <codex pid> <file>` (private:
+        # codex-limit's restart carries a limited codex's draft over with
+        # codex_read_draft / codex_put_draft; the caller holds the lock).
+        _codex_draft) verb=_codex_draft; cdx_op="${2:-}"; cdx_pane="${3:-}"; cdx_pid="${4:-}"; cdx_file="${5:-}"; break ;;
         -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "agent-refresh.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -796,7 +807,11 @@ def codex_box(plain, allt, c):
             return ("unknown", "the pane is in copy mode")
         if not c["visible"] or c["y"] != i:
             return ("unknown", NO_CURSOR)
-        if i + 1 < len(allt) and allt[i + 1].strip() != "":
+        # (Codex 0.177 frames the composer: a rule right above and right
+        # below the placeholder row is that frame, not more composer.)
+        framed = (i > 0 and i + 1 < len(allt) and RULE_RE.match(allt[i - 1].strip())
+                  and RULE_RE.match(allt[i + 1].strip()))
+        if i + 1 < len(allt) and allt[i + 1].strip() != "" and not framed:
             return ("unknown", "its composer is taller than its placeholder row")
         return ("empty", "")
     return ("unknown", NO_BOX)
@@ -1019,9 +1034,51 @@ def box(kind, path, cur):
     print(why)
     return 2
 
+# `codexsame CAPTURE DUMP`: what Ctrl+G handed codex-editor (DUMP) is the
+# composer on screen (CAPTURE, as box reads it): the top row of the composer
+# (the last `›` row; in a tall draft the top visible one, its `↑` off) is in
+# it, blanks run together (a tab shows as blanks). A paste chip comes out
+# expanded: the text before it must be there, the dump at least as long as
+# the chips on that row say, and no chip left in it unexpanded. An image
+# placeholder anywhere: no (the image would not come back). 0 = yes, 1 = no.
+def codexsame(path, dump):
+    try:
+        raw = open(path, encoding="utf-8", errors="replace").read()
+        text = open(dump, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return 1
+    norm = lambda s: re.sub(r"\s+", " ", s).strip()
+    if re.search(r"\[Image\b", text) or re.search(r"\[Pasted Content", text) or not norm(text):
+        return 1
+    for l in reversed(raw.rstrip("\n").split("\n")):
+        p = undim(l)
+        if not re.match(r"^›(\s|$)", p):
+            continue
+        row = norm(re.sub(r"[↑↓]\s*$", "", p[1:].rstrip()))
+        if not row or "[Image" in row:
+            return 1
+        if "[Pasted Content" in row:
+            chips = [int(n) for n in re.findall(r"\[Pasted Content (\d+) chars?\]", row)]
+            if not chips or len(text) < sum(chips):
+                return 1
+            row = norm(row.split("[Pasted Content", 1)[0])
+        return 0 if row in norm(text) else 1
+    return 1
+
+# `trimsplit FILE BODY TAIL`: the text of FILE with its trailing whitespace off
+# (BODY: what Codex keeps of an editor file, by the White_Space of Rust trim_end)
+# and that whitespace (TAIL), byte for byte.
+def trimsplit(path, body, tail):
+    s = open(path, "rb").read().decode("utf-8", "surrogateescape")
+    ws = "\t\n\x0b\x0c\r \x85\xa0                　"
+    b = s.rstrip(ws)
+    os.umask(0o077)
+    open(body, "wb").write(b.encode("utf-8", "surrogateescape"))
+    open(tail, "wb").write(s[len(b):].encode("utf-8", "surrogateescape"))
+
 sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "pausetick": pausetick, "claudetick": claudetick, "bg": bg,
           "setmodel": setmodel, "jset": jset, "jload": jload, "sset": _guard_sset, "sload": sload,
-          "box": box}[sys.argv[1]](*sys.argv[2:]) or 0)
+          "box": box, "codexsame": codexsame, "trimsplit": trimsplit}[sys.argv[1]](*sys.argv[2:]) or 0)
 ' "$@"
 }
 
@@ -1059,7 +1116,7 @@ server=$(tmux list-windows -a -F "#{socket_path}${US}#{start_time}" 2>/dev/null 
 # (A sleep verb's 3 is a refusal, or "not asleep", only: no server is 1.)
 if [ -z "$server" ]; then
     say "skip: no tmux server"
-    case "$verb" in once) exit 3 ;; sleep|wake) exit 1 ;; esac
+    case "$verb" in once|_codex_draft) exit 3 ;; sleep|wake) exit 1 ;; esac
     exit 0
 fi
 SOCKET=${server%%"$US"*}
@@ -1070,7 +1127,7 @@ allow_real=""
 [ -n "${AGENT_REFRESH_ALLOW_SOCKET:-}" ] && allow_real="$(resolved_path "$AGENT_REFRESH_ALLOW_SOCKET")"
 if [ -z "$sock_real" ] || { [ "$sock_real" != "$default_real" ] && [ "$sock_real" != "$allow_real" ]; }; then
     say "skip: not the default tmux server: ${SOCKET:-?}"
-    case "$verb" in once) exit 3 ;; sleep|wake) exit 1 ;; esac
+    case "$verb" in once|_codex_draft) exit 3 ;; sleep|wake) exit 1 ;; esac
     exit 0
 fi
 
@@ -1653,7 +1710,11 @@ judge_codex() {
     MODE=$m
     s_ver=$started c_why=version
     [ "$rc" = 0 ] || return 1
-    [ -z "$c_draft" ] || { no "unsent text in the agent's composer"; return 1; }
+    # A draft rides along as a Claude Code restart's does: once idle DRAFT_IDLE
+    # (never --force-idle), read through codex-editor (sleep_keep_draft).
+    if [ -n "$c_draft" ] && [ "${r_idle:-0}" -lt "$DRAFT_IDLE" ] 2>/dev/null; then
+        no "unsent text in the agent's composer"; return 1
+    fi
     return 0
 }
 # Restart the judged codex (judge_codex): put to sleep (sleep_one, its record
@@ -1701,8 +1762,8 @@ codex_restart() {
 }
 # What a restart and a sleep both judge once the window's one Claude Code is
 # known (s_*): the pane, the process, what only it holds, the resume command
-# (→ c_cmd; c_draft: its draft is carried over). MODE=sleep: only claude's and
-# abby's (its other harnesses refuse on a draft).
+# (→ c_cmd; c_draft: its draft is carried over). MODE=sleep: claude's, abby's
+# and codex's (the other harnesses refuse on a draft).
 judge_process() {
     local rc
     JP_TD="" JP_PIDS=""
@@ -1741,12 +1802,15 @@ judge_process_() {
 
     if ! stash_check "$r_win"; then
         # A draft is carried over: by a restart once idle long enough (never
-        # --force-idle), by a Claude Code (claude, abby) sleep on its own idle
-        # rule. Every other guard still holds. (Codex: its screen cannot prove
-        # a draft whole, so a codex sleep or refresh refuses one.)
-        case "$MODE:$r_skind" in refresh:claude|sleep:claude|sleep:abby) ;; *) return 1 ;; esac
+        # --force-idle), by a Claude Code (claude, abby) or codex sleep on its
+        # own idle rule (a codex refresh is a codex sleep: judge_codex holds it
+        # to the restart's DRAFT_IDLE). Every other guard still holds. Codex's
+        # is read through its editor (codex_read_draft), so only a codex
+        # started with codex-editor as its $VISUAL carries one.
+        case "$MODE:$r_skind" in refresh:claude|sleep:claude|sleep:abby|sleep:codex) ;; *) return 1 ;; esac
         case "$WHY" in *"unsent text in the agent's composer"*) ;; *) return 1 ;; esac
         [ "$MODE" = sleep ] || [ "$r_idle" -ge "$DRAFT_IDLE" ] || return 1
+        if [ "$r_skind" = codex ]; then codex_editor_on "$s_pid" || return 1; fi
         stash_check "$r_win" draft || return 1
         c_draft=1
     fi
@@ -1759,7 +1823,18 @@ judge_process_() {
     case "$MODE:$r_skind" in
         sleep:claude|sleep:abby|refresh:*) ;;
         *)
-            box_empty "$r_pane" "$r_skind" || return 1
+            if [ -n "$c_draft" ]; then
+                # (codex: its draft, read at the kill by codex_read_draft.)
+                box_read "$r_pane" "$r_skind" >/dev/null
+                [ $? = 3 ] || { no "its composer changed while it was judged"; return 1; }
+            else
+                box_empty "$r_pane" "$r_skind" || return 1
+            fi
+            if [ "$r_skind" = codex ]; then
+                local nt
+                nt=$(codex_bg_terms "$s_pid" "$(tmux display-message -p -t "$r_pane" '#{pane_tty}' 2>/dev/null)")
+                [ "$nt" = 0 ] || { no "background work still out ($nt codex background terminal(s) running)"; return 1; }
+            fi
             [ "$s_tool" = "$r_skind" ] || { no "no $r_skind found in the pane"; return 1; }
             [ -n "$s_sid" ] || { no "couldn't tie its $r_skind session to this tab"; return 1; }
             # The session it would resume is the one it has open (live_sid), not
@@ -2163,6 +2238,202 @@ put_back() {   # <journal>
     return 0
 }
 
+# --- codex's draft, through its editor ------------------------------------------
+# Codex's screen cannot prove a draft whole (tabs show as blanks, trailing
+# blanks and wrapped vs typed line breaks look alike, a tall draft scrolls:
+# tests/fixtures/codex-screens), but its Ctrl+G hands the composer, byte for
+# byte, to $VISUAL, and the codex wrapper makes that codex-editor
+# (dot_local/bin): Mack's own editor, unless a request for the pane's terminal
+# waits in CODEX_EDITOR_DIR. Then it copies the composer out (dump) or a file
+# in (load) and exits at once; Codex reads the file back with its trailing
+# whitespace trimmed (so a dump leaves the composer as it was, bar trailing
+# blanks, and a load is followed by a paste of those). Proven on Codex 0.177.4.
+# Codex's background terminals (its footer's `1 background terminal running`)
+# each run on a pty of their own: a child of codex on ANOTHER terminal than
+# the pane's (its MCP servers and helpers share the pane's). Codex stops them
+# as it exits, so a sleep or a restart would end them, as a kill would end a
+# Claude Code's background Bash (helper bg). Seen on Codex 0.177.4. → the count.
+codex_bg_terms() {   # <pid> <pane tty>
+    ps -A -o ppid= -o tty= 2>/dev/null | awk -v p="$1" -v t="${2#/dev/}" \
+        '$1 == p && $2 != t && $2 ~ /^ttys?[0-9]+$/ { n++ } END { print n + 0 }'
+}
+CODEX_EDITOR_DIR=${CODEX_EDITOR_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-editor}
+CODEX_EDITOR_TICKS=${AGENT_REFRESH_CODEX_EDITOR_TICKS:-50}   # 0.1 s each: 5 s for Ctrl+G to come back
+STTY=${AGENT_REFRESH_STTY:-/bin/stty}   # (type_line's, for a codex's raw terminal)
+case "$STTY" in /*[!/A-Za-z0-9._-]*|'') STTY=/bin/stty ;; /*) ;; *) STTY=/bin/stty ;; esac   # (a tmux command: no blanks, quotes or #)
+# The codex <pid> runs with codex-editor as its $VISUAL (an executable one).
+# 1 = WHY.
+codex_editor_on() {   # <pid>
+    local env v
+    env=" $(ps eww -o command= -p "$1" 2>/dev/null) "
+    v=""
+    if [[ "$env" =~ \ VISUAL=([^ ]*/codex-editor)\  ]]; then v=${BASH_REMATCH[1]}; fi
+    [ -n "$v" ] && [ -x "$v" ] && return 0
+    no "unsent text in the agent's composer, and its codex was not started with codex-editor as its editor (Ctrl+G), so it cannot be read whole"
+}
+# A request for codex-editor (dot_local/bin/codex-editor, its header): <req>
+# holds <verb> <path>, for the codex <pid>, good for <secs>. 1 = not written.
+codex_editor_ask() {   # <req> <verb> <path> <pid> <secs>
+    { ( umask 077; mkdir -p "$CODEX_EDITOR_DIR" \
+          && printf '%s\n%s\n%s\n%s\n' "$2" "$3" "$4" "$(( $(date +%s) + $5 ))" >"$1.$$" ) \
+        && mv -f "$1.$$" "$1"; } || { rm -f "$1.$$"; return 1; }
+}
+# Ask the pane's codex-editor (for the codex <pid>) to <verb> <path> and press
+# Ctrl+G in the pane, in ONE tmux command list, only while it is still that
+# shell's pane and not in copy mode; then up to CODEX_EDITOR_TICKS for <wait
+# file>. 1 = WHY. A Ctrl+G not pressed takes its request back. One pressed and
+# not answered in time may still land (the codex busy): its request becomes a
+# noop for 30 s, so a late Ctrl+G opens no editor and moves no text, and one
+# codex-editor took too late has its output waited for and dropped. What a
+# call leaves in CODEX_EDITOR_DIR (outputs, copies) goes after 10 min.
+codex_editor_call() {   # <pane> <pane pid> <pid> <verb> <path> <wait file>
+    local tty k req i=0 mk="agent-refresh-ctrlg-$$"
+    tty=$(tmux display-message -p -t "$1" "#{pane_tty}" 2>/dev/null)
+    k=${tty#/dev/}
+    case "$k" in ''|*[!A-Za-z0-9]*) no "its terminal could not be read"; return 1 ;; esac
+    find "$CODEX_EDITOR_DIR" -maxdepth 1 -type f \( -name 'out-*' -o -name 'put-*' -o -name '*.req.*' \) \
+        -mmin +10 -delete 2>/dev/null
+    req="$CODEX_EDITOR_DIR/$k.req"
+    rm -f "$6"
+    codex_editor_ask "$req" "$4" "$5" "$3" $((CODEX_EDITOR_TICKS / 10 + 5)) || { no "codex-editor could not be asked"; return 1; }
+    # Pressing deletes the marker buffer.
+    tmux set-buffer -b "$mk" x ';' \
+        if-shell -F -t "$1" "#{&&:#{==:#{pane_pid},$2},#{==:#{pane_in_mode},0}}" \
+        "send-keys -t $1 C-g ; delete-buffer -b $mk" >/dev/null 2>&1
+    if tmux show-buffer -b "$mk" >/dev/null 2>&1; then
+        tmux delete-buffer -b "$mk" >/dev/null 2>&1
+        mv "$req" "$req.back.$$" 2>/dev/null && rm -f "$req.back.$$"
+        no "Ctrl+G could not be pressed in it (its tab changed, or its pane is in copy mode)"; return 1
+    fi
+    while [ ! -e "$6" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt "$CODEX_EDITOR_TICKS" ]; then
+            if mv "$req" "$req.back.$$" 2>/dev/null; then
+                rm -f "$req.back.$$"
+                codex_editor_ask "$req" noop / "$3" 30
+            else
+                # Taken just now: let it finish, and drop what it left.
+                for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                    [ -e "$6" ] && break; sleep 0.1
+                done
+                rm -f "$6"
+            fi
+            no "Ctrl+G did not hand its composer over"; return 1
+        fi
+        sleep 0.1
+    done
+    return 0
+}
+# After a Ctrl+G codex-editor answered: the codex <pid> back from it (no
+# codex-editor under it any more, bracketed paste on again: Codex turns it off
+# while its editor runs, Codex 0.177.4), twice running, up to 3 s. 1 = WHY.
+codex_editor_back() {   # <pane> <pid>
+    local i=0 ok=0
+    while [ "$ok" -lt 2 ]; do
+        [ "$i" -lt 30 ] || { no "its codex did not come back from Ctrl+G"; return 1; }
+        if [ "$(tmux display-message -p -t "$1" '#{bracket_paste_flag}' 2>/dev/null)" = 1 ] \
+            && ! ps -A -o ppid= -o command= 2>/dev/null | awk -v p="$2" \
+                '$1 == p && /codex-editor/ { f = 1 } END { exit !f }'; then
+            ok=$((ok + 1))
+        else
+            ok=0
+        fi
+        sleep 0.1; i=$((i + 1))
+    done
+    return 0
+}
+# The codex in <pane> (its process <pid>, the pane's shell <pane pid>): its
+# composer, byte for byte, into <file> (0600). Its composer must read as a
+# draft right before, and what came out must be that composer (codexsame).
+# Codex trims the trailing blanks of what its editor hands back: they are
+# pasted back at once, so the composer is as it was whatever comes next (a
+# sleep refused after this read leaves Mack's text untouched). 1 = WHY.
+codex_read_draft() {   # <pane> <pane pid> <pid> <file>
+    local tmp rc out
+    codex_editor_on "$3" || return 1
+    box_read "$1" codex >/dev/null; rc=$?
+    case "$rc" in
+        3) ;;
+        0) no "its composer read empty after all"; return 1 ;;
+        *) no "its composer could not be read"; return 1 ;;
+    esac
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-refresh-draft.XXXXXX") || { no "its draft could not be read"; return 1; }
+    if ! tmux capture-pane -e -p -t "$1" >"$tmp" 2>/dev/null; then rm -f "$tmp"; no "its screen could not be captured"; return 1; fi
+    # Out to codex-editor's own folder first: a dump that lands after this gave
+    # up is never a stray draft.
+    out="$CODEX_EDITOR_DIR/out-$$-$RANDOM"
+    if ! codex_editor_call "$1" "$2" "$3" dump "$out" "$out"; then rm -f "$tmp"; return 1; fi
+    if ! codex_editor_back "$1" "$3"; then rm -f "$tmp" "$out"; return 1; fi
+    if ! helper trimsplit "$out" "$out.body" "$out.tail" >/dev/null 2>&1; then
+        rm -f "$tmp" "$out" "$out.body" "$out.tail"; no "its draft could not be read"; return 1
+    fi
+    if [ -s "$out.tail" ] && ! paste_file "$1" "$2" "$out.tail"; then
+        rm -f "$tmp" "$out" "$out.body" "$out.tail"; no "the trailing blanks Ctrl+G took off its draft could not be put back"; return 1
+    fi
+    rm -f "$out.body" "$out.tail"
+    if ! helper codexsame "$tmp" "$out" >/dev/null 2>&1; then
+        rm -f "$tmp" "$out"; no "what Ctrl+G gave is not the composer on its screen (or holds an image)"; return 1
+    fi
+    rm -f "$tmp"
+    if ! { chmod 600 "$out" && mv -f "$out" "$4"; }; then rm -f "$out"; no "its draft could not be saved"; return 1; fi
+    return 0
+}
+# A file into a tmux pane as one bracketed paste (never Enter), only while it
+# is still that shell's pane in bracketed paste. 1 = it was not pasted.
+paste_file() {   # <pane> <pane pid> <file>
+    local buf="agent-refresh-paste-$$"
+    tmux load-buffer -b "$buf" "$3" ';' \
+        if-shell -F -t "$1" "#{&&:#{==:#{pane_pid},$2},#{bracket_paste_flag}}" \
+        "paste-buffer -p -d -b $buf -t $1" >/dev/null 2>&1
+    # Pasting deletes the buffer.
+    if tmux show-buffer -b "$buf" >/dev/null 2>&1; then
+        tmux delete-buffer -b "$buf" >/dev/null 2>&1
+        return 1
+    fi
+    return 0
+}
+# The draft in <file> into a woken codex's EMPTY composer (its process <pid>),
+# exactly: through codex-editor (load; then a dump to see it whole; then its
+# trailing whitespace, which Codex trims from an editor file, pasted once the
+# codex is back from its editor), or, a codex without codex-editor, one
+# bracketed paste (a long one shows as Codex's `[Pasted Content N chars]`
+# chip, which expands to the same text). Then the composer must read as a
+# draft. Text typed in since the composer read empty is never written over:
+# codex-editor keeps it (its trailing blanks pasted back here) and this fails
+# with the draft still in <file>. 1 = WHY.
+codex_put_draft() {   # <pane> <pane pid> <pid> <file>
+    local base="$CODEX_EDITOR_DIR/put-$$-$RANDOM" rc
+    local body="$base.body" tail="$base.tail" chk="$base.check"
+    if codex_editor_on "$3" && ( umask 077; mkdir -p "$CODEX_EDITOR_DIR" ) \
+            && helper trimsplit "$4" "$body" "$tail" >/dev/null 2>&1 && [ -s "$body" ]; then
+        if ! { codex_editor_call "$1" "$2" "$3" load "$body" "$body.loaded" && codex_editor_back "$1" "$3"; }; then
+            rm -f "$base".*; return 1
+        fi
+        if [ -e "$body.busy" ]; then
+            if helper trimsplit "$body.busy" "$base.theirs" "$base.theirtail" >/dev/null 2>&1 && [ -s "$base.theirtail" ]; then
+                paste_file "$1" "$2" "$base.theirtail"
+            fi
+            rm -f "$base".*; no "something was typed in it first"; return 1
+        fi
+        if ! { codex_editor_call "$1" "$2" "$3" dump "$chk" "$chk" && codex_editor_back "$1" "$3" && cmp -s "$chk" "$body"; }; then
+            rm -f "$base".*; no "it did not show in the composer whole"; return 1
+        fi
+        if [ -s "$tail" ] && ! paste_file "$1" "$2" "$tail"; then
+            rm -f "$base".*; no "its trailing blanks could not be pasted after it"; return 1
+        fi
+        rm -f "$base".*
+    else
+        rm -f "$base".*
+        paste_file "$1" "$2" "$4" || { no "its tab changed, or bracketed paste went off"; return 1; }
+    fi
+    for rc in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 0.25
+        box_read "$1" codex >/dev/null
+        [ $? = 3 ] && return 0
+    done
+    no "it did not show in the composer"
+}
+
 # The conversation is back in a new process (s_*): put the options back, close the journal.
 finish() {   # <journal>
     local i=0
@@ -2216,9 +2487,20 @@ type_line() {   # [any] (p_tty from at_prompt)
     local cond="#{&&:#{==:#{window_active_clients},0},#{==:#{pane_pid},$j_pane_pid}}"
     [ "${1:-}" = any ] && cond="#{==:#{pane_pid},$j_pane_pid}"
     self=${self//$h/$h$h}
+    # A codex ended by SIGTERM leaves its terminal raw (-isig -icanon -opost
+    # -icrnl: Codex 0.177.4 does not restore it), and Mack's zsh then never
+    # runs a typed line (its C-c is no interrupt, nothing reaches accept-line).
+    # Sane modes back first, for a codex's pane only (the shell's line editor
+    # sets its own again at the C-c's fresh prompt), inside the guard: never
+    # on a terminal the guard turned away.
+    local sane=""
+    case "${x_kind:-}:${p_tty:-}" in
+        codex:/dev/*[!/A-Za-z0-9]*) ;;
+        codex:/dev/?*) sane="run-shell \"$STTY -f $p_tty sane >/dev/null 2>&1\" ; " ;;
+    esac
     tmux set-buffer -b "$buf" -- "$j_line" ';' \
         if-shell -F -t "$j_pane" "$cond" \
-        "copy-mode -q -t $j_pane ; send-keys -t $j_pane C-c ; if-shell \"/bin/bash '$self' _ready $p_tty $j_pane_pid\" \"paste-buffer -d -r -b $buf -t $j_pane ; send-keys -t $j_pane Enter\"" \
+        "${sane}copy-mode -q -t $j_pane ; send-keys -t $j_pane C-c ; if-shell \"/bin/bash '$self' _ready $p_tty $j_pane_pid\" \"paste-buffer -d -r -b $buf -t $j_pane ; send-keys -t $j_pane Enter\"" \
         >/dev/null 2>&1
     rc=$?
     # Pasting deletes the buffer.
@@ -2306,6 +2588,11 @@ last_look() {   # <window> <pane> <pane pid> <pid> <procStart> <sid>
             *) box_empty "$2" "$r_skind" || return 1 ;;
         esac
     fi
+    if [ "$r_skind" = codex ]; then
+        local nt
+        nt=$(codex_bg_terms "$4" "$(tmux display-message -p -t "$2" '#{pane_tty}' 2>/dev/null)")
+        [ "$nt" = 0 ] || { no "background work still out ($nt codex background terminal(s) running)"; return 1; }
+    fi
     # The state: row_ok's agent-status batch above, moments ago (no second call).
     local on
     on=$(tmux display-message -p -t "$2" "#{window_active_clients}${US}#{window_id}" 2>/dev/null)
@@ -2327,6 +2614,10 @@ last_look_hand() {   # <window> <pane> <pid> <procStart> <pane pid> <sid>
         claude|abby) has_unsent "$2" && { no "unsent text in the agent's composer"; return 1; } ;;
         *) box_empty "$2" "$r_skind" || return 1 ;;
     esac
+    if [ "$r_skind" = codex ]; then
+        on=$(codex_bg_terms "$3" "$(tmux display-message -p -t "$2" '#{pane_tty}' 2>/dev/null)")
+        [ "$on" = 0 ] || { no "background work still out ($on codex background terminal(s) running)"; return 1; }
+    fi
     on=$(tmux display-message -p -t "$2" "#{window_id}${US}#{@agent_state}" 2>/dev/null)
     case "$on" in
         "$1$US"running|"$1$US"needs-input) no "it is working"; return 1 ;;
@@ -2456,7 +2747,10 @@ lstart() { echo $(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null); }
 # and a command line that says so (never a reused pid).
 holder_ours() {   # <pid> <lstart>
     [ -n "$2" ] && kill -0 "$1" 2>/dev/null && [ "$(lstart "$1")" = "$2" ] || return 1
-    case "$(ps -ww -o command= -p "$1" 2>/dev/null)" in *agent-refresh.sh*) return 0 ;; esac
+    # codex-limit's restart takes this lock too (dot_local/bin/codex-limit:
+    # refresh_lock), so a sleep, a refresh and a limit restart never meet in
+    # one tab.
+    case "$(ps -ww -o command= -p "$1" 2>/dev/null)" in *agent-refresh.sh*|*codex-limit*) return 0 ;; esac
     return 1
 }
 lock() {
@@ -2576,8 +2870,8 @@ stop() {
 # indicator's start hooks unset it; so do `wake --wait` and the sweep).
 # The record agent-sleep/<sid>.json (0600) is the journal: written before the
 # kill, removed once the woken agent is seen. Keyed by session id, since
-# window ids change over a tmux restart (`restore`). A claude or abby draft
-# rides along (sleep_keep_draft) and goes back after the wake (draft_back).
+# window ids change over a tmux restart (`restore`). A claude, abby or codex
+# draft rides along (sleep_keep_draft) and goes back after the wake (draft_back).
 SLEEP_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sleep"
 SLEEP_LOG="$SLEEP_DIR/log"
 VIEWER="${AGENT_SLEEP_VIEWER:-$HOME/.local/bin/agent-ui}"
@@ -2941,8 +3235,19 @@ kind_tick() {   # <claude|abby>
 # draft_done: "back" once pasted, "handed" once given up on). → x_*; 1 = WHY.
 sleep_keep_draft() {   # <record> <window> <pane>
     local f
-    read_draft "$2" "$3" || return 1
     f="$DRAFTS/sleep-$x_sid-$(date +%s).txt"
+    # codex: through its editor, byte for byte (the file is the draft; the
+    # record's copy is for reading only: $(…) drops trailing newlines).
+    if [ "$x_kind" = codex ]; then
+        ( umask 077; mkdir -p "$DRAFTS" ) || { no "its draft could not be saved"; return 1; }
+        codex_read_draft "$3" "$x_pane_pid" "$x_pid" "$f" || return 1
+        DRAFT=$(cat "$f")
+        if ! { xset "$1" draft "$DRAFT" draft_file "$f" draft_done "" && x_load "$1" && [ "$x_draft_file" = "$f" ]; }; then
+            rm -f "$f"; no "its draft could not be saved"; return 1
+        fi
+        return 0
+    fi
+    read_draft "$2" "$3" || return 1
     if ! { ( umask 077; mkdir -p "$DRAFTS" && printf '%s\n' "$DRAFT" >"$f" ) \
             && xset "$1" draft "$DRAFT" draft_file "$f" draft_done "" && x_load "$1" && [ "$x_draft_file" = "$f" ]; }; then
         rm -f "$f"; no "its draft could not be saved"; return 1
@@ -3006,10 +3311,11 @@ sleep_one() {
         case "$tree" in *" ${line%% *} "*) ;; *) foreign="$foreign ${line%% *}" ;; esac
     done <<<"$T_PROCS"
     [ -z "$foreign" ] || { rm -f "$rec" "$snap"; no "other processes on its terminal (pid$foreign)"; return 3; }
-    # Its draft (c_draft: claude, abby), read whole and kept in drafts/ and the
-    # record (the window made wide for a second or two, on screen too: the
-    # snapshot above is at its own size); then, since that took a while, the
-    # cheap facts once more, as restart() does.
+    # Its draft (c_draft: claude, abby, codex), read whole and kept in drafts/
+    # and the record (claude's: the window made wide for a second or two, on
+    # screen too: the snapshot above is at its own size; codex's: one Ctrl+G
+    # through codex-editor); then, since that took a while, the cheap facts
+    # once more, as restart() does.
     if [ -n "$c_draft" ]; then
         if ! sleep_keep_draft "$rec" "$win" "$r_pane"; then
             rm -f "$rec" "$snap"; no "its draft cannot be carried over: $WHY"; return 3
@@ -3466,8 +3772,8 @@ sleep_list() {
     done < <(printf '%s\n' "$marks" | awk -F"$US" '!seen[$1]++')
     return 0
 }
-# `_draft_back <record>`: a woken Claude Code's draft back into its composer,
-# ONCE. Started (detached, at the top) by the sleep's own line right before the
+# `_draft_back <record>`: a woken Claude Code's (or codex's: codex_put_draft,
+# its composer read by the codex reader) draft back into its composer, ONCE. Started (detached, at the top) by the sleep's own line right before the
 # resume, however the wake came (Space Space, `wake`, the no-viewer line).
 # Takes no lock (a tick may hold it for minutes). The draft file is claimed
 # first by renaming it (.taking): of two starts only one has it, and a draft
@@ -3483,7 +3789,7 @@ draft_back() {   # <record>
     MODE=sleep LOGFILE=$SLEEP_LOG
     case "$rec" in "$SLEEP_DIR"/*.json) ;; *) return 0 ;; esac
     x_load "$rec" || return 0
-    case "$x_kind" in claude|abby) ;; *) return 0 ;; esac
+    case "$x_kind" in claude|abby|codex) ;; *) return 0 ;; esac
     f=$x_draft_file
     [ -n "$x_draft" ] && [ -n "$f" ] || return 0
     case "$f" in "$DRAFTS"/sleep-*.txt) ;; *) return 0 ;; esac
@@ -3509,7 +3815,19 @@ draft_back() {   # <record>
         elif ! { agent_now "$x_window" "$x_pane" "$x_pane_pid" "$x_kind" && [ "$s_pid" != "$x_pid" ] && x_ours; }; then
             why="it did not come back"
         elif [ -z "$st" ]; then why="it did not come back idle"
-        elif [ "$flag" != 1 ]; then why="Claude Code had no bracketed paste on"
+        elif [ "$flag" != 1 ]; then
+            if [ "$x_kind" = codex ]; then why="codex had no bracketed paste on"; else why="Claude Code had no bracketed paste on"; fi
+        elif [ "$x_kind" = codex ]; then
+            # Its composer as the codex reader reads it: empty, or text read
+            # twice running (typed in first); unreadable (not drawn yet) waits.
+            box_read "$x_pane" codex >/dev/null
+            case $? in
+                0) why=""; break ;;
+                3) typed=$((typed + 1))
+                   [ "$typed" -lt 2 ] || { why="something was typed in it first"; break; }
+                   why="its composer did not read empty" ;;
+                *) typed=0; why="its composer could not be read" ;;
+            esac
         elif has_unsent "$x_pane"; then
             # Text in a composer read whole, twice running: typed in first (a
             # box not drawn yet reads as nothing, and is waited for).
@@ -3529,6 +3847,17 @@ draft_back() {   # <record>
     [ -z "$why" ] || { draft_handed "$rec" "$take" "$why"; return 0; }
     # Still ours (a sweep hands over only a claim past TAKING_MAX).
     [ -f "$take" ] || { say "$x_window ($x_title): its draft was handed over meanwhile; not pasted"; return 0; }
+    if [ "$x_kind" = codex ]; then
+        # The file is the draft, byte for byte (codex_put_draft).
+        if ! codex_put_draft "$x_pane" "$x_pane_pid" "$s_pid" "$take"; then
+            draft_handed "$rec" "$take" "$WHY"
+            return 0
+        fi
+        rm -f "$take"
+        [ -f "$rec" ] && xset "$rec" draft_done back
+        say "$x_window ($x_title): its draft put back after its wake"
+        return 0
+    fi
     d=$x_draft
     # An argument ending in ; would end the tmux command (restore_opts).
     case "$d" in *';') d="${d%;}\\;" ;; esac
@@ -3577,6 +3906,24 @@ sleep_main() {
 case "$verb" in
     sleep|wake|sweep|restore|list) sleep_main; exit $? ;;
     _draft_back) draft_back "$only"; exit 0 ;;
+    _codex_draft)
+        # 0 done; 3 not (WHY on stdout: the draft stays in the composer, or
+        # in <file> for put); 2 bad arguments.
+        case "$cdx_op:$cdx_pane:$cdx_pid" in
+            read:%[0-9]*:[0-9]*|put:%[0-9]*:[0-9]*) ;;
+            *) echo "agent-refresh.sh: _codex_draft read|put <pane> <codex pid> <file>" >&2; exit 2 ;;
+        esac
+        case "$cdx_pane$cdx_pid" in *[!%0-9]*) echo "agent-refresh.sh: _codex_draft: bad pane or pid" >&2; exit 2 ;; esac
+        [ -n "$cdx_file" ] || exit 2
+        cdx_ppid=$(tmux display-message -p -t "$cdx_pane" '#{pane_pid}' 2>/dev/null)
+        case "$cdx_ppid" in ''|*[!0-9]*) echo "its pane is gone"; exit 3 ;; esac
+        if [ "$cdx_op" = read ]; then
+            codex_read_draft "$cdx_pane" "$cdx_ppid" "$cdx_pid" "$cdx_file" || { printf '%s\n' "$WHY"; exit 3; }
+        else
+            [ -s "$cdx_file" ] || { echo "no draft in $cdx_file"; exit 3; }
+            codex_put_draft "$cdx_pane" "$cdx_ppid" "$cdx_pid" "$cdx_file" || { printf '%s\n' "$WHY"; exit 3; }
+        fi
+        exit 0 ;;
 esac
 # Drafts kept DRAFT_DAYS (a sleep's handed-… one from when Mack was told). A
 # sleep's still waiting (sleep-…, never pruned) is handed over by the sweep

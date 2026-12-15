@@ -1796,6 +1796,95 @@ def cswap_blind(t):
     return t.get("type") == "codex" or any(k in (t.get("type"), t.get("kind")) for k in ("grok", "copilot", "agy"))
 
 
+# CODEX (docs/agent-pause.md, "Codex tabs"). cswap never frees a codex limit,
+# but codex-pool does: codex-limit hit (from the indicator/watcher) records
+# the login the tab ran on in codex-pool.json `tabs[<window>].account` and
+# swaps the live login when another saved one has room. A codex target is then
+# "pool" once the live login is not its own and has room (limit_send restarts
+# the tab on it first: a running Codex never re-reads auth.json), and "early"
+# when its own login is live and an ENDPOINT reading taken after the limit
+# shows room before resets_at. codex-limit tick (run by limit-tick while a
+# codex target waits) keeps codex-pool.json fresh, swaps when a saved login
+# came free, and polls the endpoint for the early case (every 300 s for the
+# first 30 min of a wait, then every 30 min, doubled on battery).
+CODEX_POOL_JSON = Path(os.environ.get("AGENT_PAUSE_CODEX_POOL") or HOME / ".cache/codexbar-tmux/codex-pool.json")
+CODEX_LIMIT = os.environ.get("AGENT_PAUSE_CODEX_LIMIT") or str(HOME / ".local/bin/codex-limit")
+# s: a restart waits up to 10 s for agent-refresh's lock, reads the composer
+# (30 s) and builds the resume line (30 s), waits 30 s for the exit, 60 s for
+# the new process and 30 s for its composer, plus its tmux calls: ~190 s at
+# worst, ~370 s with a draft carried (up to 90 s each to read it and put it
+# back). Killing it midway could leave the tab at a bare shell (codex-limit
+# types the resume itself on the next try then, from its journal), so the
+# timeout is well past that.
+CODEX_TIMEOUT = 600
+CODEX_POLL_SLOW = 1800   # s: the early poll's interval once a wait passed 30 min
+
+
+def is_codex(t):
+    return t.get("type") == "codex" or t.get("kind") == "codex"
+
+
+def codex_live(cpv):
+    """codex-pool.json's entry for the live login, or {}. Pure."""
+    live = cpv.get("live")
+    return next((a for a in cpv.get("accounts") or [] if isinstance(a, dict) and a.get("key") == live and live), {})
+
+
+def codex_tab_account(t, cpv):
+    tab = (cpv.get("tabs") or {}).get(t.get("window_id")) or {}
+    return tab.get("account") if isinstance(tab, dict) else None
+
+
+def codex_eligible(t, now, cpv):
+    """"pool" (another login is live and has room), "early" (its own login is
+    live and an endpoint reading after the limit shows room, before
+    resets_at), or "". Pure."""
+    acct, live = codex_tab_account(t, cpv), cpv.get("live")
+    a = codex_live(cpv)
+    if not acct or not live or not a or not is_num(a.get("room")) or a["room"] < POOL_MIN_HEADROOM:
+        return ""
+    if acct != live:
+        return "pool"
+    ep, resets = num(a.get("endpoint_at")), int(num(t.get("resets_at")))
+    if ep > num(t.get("since")) and now - ep <= USAGE_FRESH and (resets <= 0 or now < resets - LIMIT_MATCH):
+        return "early"
+    return ""
+
+
+def codex_due(t, now, cpv):
+    """The next moment codex-limit tick may free this target: while its login
+    is live, every LIMIT_EARLY_POLL s for the first 30 min of the wait, then
+    every CODEX_POLL_SLOW s (the early poll backs off the same way in
+    codex-limit), and at a saved login's window reset (the earliest such +
+    POOL_GRACE). None when nothing is known. Pure."""
+    if t.get("lifted_at"):
+        return None
+    acct, live = codex_tab_account(t, cpv), cpv.get("live")
+    if not acct or not live:
+        return None
+    if acct != live:
+        return now
+    waited = now - num(t.get("since") or now)
+    at = [now + (LIMIT_EARLY_POLL if waited < 1800 else CODEX_POLL_SLOW)]
+    for a in cpv.get("accounts") or []:
+        if isinstance(a, dict) and a.get("saved") and a.get("key") != live and is_num(a.get("free_at")) \
+                and a["free_at"] + POOL_GRACE > now:
+            at.append(a["free_at"] + POOL_GRACE)
+    return min(at)
+
+
+def codex_run(*args, timeout=CODEX_TIMEOUT):
+    """codex-limit ARGS -> (rc, first line). A missing script is (127, why)."""
+    if not os.access(CODEX_LIMIT, os.X_OK):
+        return 127, "no %s" % CODEX_LIMIT
+    try:
+        r = subprocess.run([CODEX_LIMIT, *args], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "%s: %s" % (type(e).__name__, e)
+    return r.returncode, (r.stdout.strip().splitlines() or [""])[-1]
+
+
 def parse_limit(v):
     """@agent_limit "<resets_at> <type> <since>" -> (resets_at, type, since), or
     None. resets_at 0: unknown (a model limit, never auto-resumed). Pure."""
@@ -1847,7 +1936,11 @@ def swap_facts():
         seq = SWAP_SEQ.stat().st_mtime
     except OSError:
         seq = 0.0
-    return seq, read_json(USAGE) or {}
+    usage = read_json(USAGE) or {}
+    # codex-pool's view rides along under its own key (never a root field
+    # of usage.json's): the codex rules read it (codex_eligible, codex_due).
+    usage["codex_pool"] = read_json(CODEX_POOL_JSON) or {}
+    return seq, usage
 
 
 def is_num(v):
@@ -2208,11 +2301,16 @@ def limit_eligible(t, now, seq_mtime, usage, sw=None):
     "pool" (pool_eligible: another account Claude uses now has headroom;
     sw from swap_state, None skips it), "early" (early_eligible: the limited
     account, in use, shows room before its reset), "switch" (swap_freed), or "" (not
-    yet). resets_at 0 is never eligible (a grok limit has none: rolling
-    24 h); codex only by the clock. Pure."""
+    yet). resets_at 0 is never eligible by the clock (a grok limit has none:
+    rolling 24 h); codex by codex_eligible ("pool", "early") or the clock.
+    Pure."""
     resets = int(num(t.get("resets_at")))
     if t.get("lifted_at"):
         return "lifted"
+    if is_codex(t):
+        c = codex_eligible(t, now, usage.get("codex_pool") or {})
+        if c:
+            return c
     if resets <= 0:
         return ""
     if now >= resets + LIMIT_GRACE:
@@ -2258,7 +2356,8 @@ def limit_due_at(targets, auto, now, actionable=None, eligible=(), pool_at=None)
     limit has lifted already, e.g. by a switch) waits only for its backoff,
     never for its reset; one whose held RESUME may still be queued waits for
     that to expire. pool_at {window id: moment} (pool_due) can bring a
-    target's own reset forward. Pure."""
+    target's own reset forward, and is the only moment a CODEX target with
+    resets_at 0 is counted at. Pure."""
     best = None
     pool_at = pool_at or {}
     for t in targets:
@@ -2272,7 +2371,11 @@ def limit_due_at(targets, auto, now, actionable=None, eligible=(), pool_at=None)
         elif wid in eligible:
             at = backoff_until(t)
         elif int(num(t.get("resets_at"))) <= 0:
-            continue
+            # Codex only: its pool may free it (codex_due). Every other kind
+            # with no reset time is left out, as it always was.
+            if not is_codex(t) or pool_at.get(wid) is None:
+                continue
+            at = max(pool_at[wid], backoff_until(t))
         else:
             own = int(num(t["resets_at"])) + LIMIT_GRACE
             if pool_at.get(wid) is not None:
@@ -2477,8 +2580,8 @@ def limit_merge(d, t, account):
     A grok, copilot or agy target never carries a cswap account: those are
     Claude's, and no switch frees their limits (own_limit, cswap_blind).
     -> (the stored target, renewed?)."""
-    if own_limit(t):
-        account = None
+    if own_limit(t) or is_codex(t):
+        account = None   # a codex tab's login lives in codex-pool.json (codex_tab_account)
     sid = t["session_id"]
     matches = [o for o in d["targets"]
                if o.get("window_id") == t["window_id"] or (sid and o.get("session_id") == sid)]
@@ -2509,7 +2612,7 @@ def limit_sync(t, row, usage, sw):
     lim = parse_limit(row["agent_limit"]) if row else None
     if not lim or (lim[0], lim[1], lim[2]) == (t.get("resets_at"), t.get("type"), t.get("since")):
         return False
-    keep = t.get("account") or own_limit(t)
+    keep = t.get("account") or own_limit(t) or is_codex(t)
     account = None if keep else limit_account(dict(t, resets_at=lim[0], type=lim[1], since=lim[2]), usage, sw)
     renewed = limit_renew(t, lim[0], lim[1], lim[2], account)
     if renewed and row["agent_limit_lifted"]:
@@ -2634,7 +2737,8 @@ def limit_recompute(d, floor=None):
             if limit_eligible(t, now, seq_mtime, usage, sw):
                 eligible.add(t.get("window_id"))
                 continue
-            p = pool_due(t, now, usage, sw)
+            p = (codex_due(t, now, usage.get("codex_pool") or {}) if is_codex(t)
+                 else pool_due(t, now, usage, sw))
             if p is not None:
                 pool_at[t.get("window_id")] = p
             if switch_settling(t, now, seq_mtime, usage):
@@ -2676,13 +2780,25 @@ def limit_send(mcp, t, pane):
     would arm Claude's own continue for a moment already past, racing it
     into a duplicate (limit-add's pass is the one that may choose wait).
     -> (status, detail)."""
+    dia = None
     if t.get("kind") == "claude":
         dia = limit_dialog(mcp, t, pane, DIALOG_DISMISS)
         if dia[0] == "unknown":
             res = ("dialog", dia[1])
-    else:
-        dia = None
-    if not (dia and dia[0] == "unknown"):
+    elif is_codex(t):
+        # A Codex process keeps the login it started with: one that started
+        # before the last codex-pool switch is restarted in place on the live
+        # login first (codex-limit restart --if-stale; nothing to do when it
+        # is already on it). Refused or failed: no RESUME, retried after the
+        # backoff like a refused delivery.
+        rc, line = codex_run("restart", pane, "--wait", "--if-stale")
+        if rc == 127:
+            pass   # no codex-limit: deliver as before
+        elif rc != 0:
+            dia, res = ("restart",), ("refused", "codex restart: %s" % line)
+        else:
+            log({"mode": "limit-send", "window": t.get("window_id"), "codex": line})
+    if not (dia and dia[0] in ("unknown", "restart")):
         mark_paused([pane], False)
         res = deliver(mcp, [(0, pane)], LIMIT_RESUME_MSG).get(0, ("unknown", "no result"))
     at = clock()
@@ -2802,6 +2918,12 @@ def _limit_tick():
     # Drop what has moved on: a window gone, or @agent_limit cleared (a Stop
     # after its RESUME or the native auto-continue, or Mack's own prompt).
     keep, dropped, where = [], [], {}
+    if any(is_codex(t) for t in d["targets"]):
+        # codex-pool.json fresh, a swap to a login that came free, the early
+        # poll (CODEX above). Before swap_facts, which reads its result.
+        rc, line = codex_run("tick", timeout=90)
+        if rc not in (0, 127):
+            log({"mode": "limit-tick", "message": "codex-limit tick: rc %s %s" % (rc, line)})
     seq_mtime, usage = swap_facts()
     sw = swap_state(now)
     for t in d["targets"]:

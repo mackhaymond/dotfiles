@@ -9,3 +9,12 @@ export PATH="$HOME/.rd/bin:$PATH"
 command -v atuin >/dev/null && eval "$(atuin init bash)"
 
 if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init bash)"; fi
+
+# LM Studio (its installer appends this block to every rc file; kept here
+# verbatim so `chezmoi apply` keeps it, and only where LM Studio is installed)
+if [ -d "$HOME/.lmstudio/bin" ]; then
+# Added by LM Studio CLI (lms)
+export PATH="$PATH:/Users/mackhaymond/.lmstudio/bin"
+# End of LM Studio CLI section
+fi
+

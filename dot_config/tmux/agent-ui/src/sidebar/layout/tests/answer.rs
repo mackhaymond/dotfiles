@@ -93,19 +93,25 @@ fn narrow_perm_cards_keep_the_caps() {
     assert!(!f.rows.iter().any(|r| r.targets.iter().any(|(_, _, t)| matches!(t, Target::Answer { .. }))));
 }
 
-/// An asking agent and a Codex perm prompt get no chips (their line 2 as
-/// before, the age at its end); nor does a one-line card in a short frame.
+/// An asking agent gets no chips (its line 2 as before, the age at its
+/// end); a Codex perm prompt gets them as Claude's does; a one-line card in
+/// a short frame gets none.
 #[test]
-fn only_claude_perm_prompts_get_chips() {
+fn perm_prompts_of_claude_and_codex_get_chips() {
     let v = perms();
     let f = layout(&v, 44, 40, &Opts::default());
     let t = texts(&f);
-    for title in ["Kua Yu", "Codex thing"] {
-        let y = need_row(&f, title);
-        assert!(!t[y + 1].contains(" y ") && t[y + 1].trim_end().ends_with('m'), "{title}: {:?}", t[y + 1]);
-    }
+    let y = need_row(&f, "Kua Yu");
+    assert!(!t[y + 1].contains(" y ") && t[y + 1].trim_end().ends_with('m'), "{:?}", t[y + 1]);
+    let y = need_row(&f, "Codex thing");
+    // (No project on its line 2: room for the words too.)
+    assert!(t[y + 1].ends_with(" y  allow   n  deny  "), "{:?}", t[y + 1]);
+    let (yx, nx) = (col(&t[y + 1], " y "), col(&t[y + 1], " n "));
+    let at = |x: u16| f.target(x, y as u16 + 1).cloned();
+    assert!(matches!(at(yx), Some(Target::Answer { ref win, allow: true, .. }) if win == "@3"), "{:?}", at(yx));
+    assert!(matches!(at(nx), Some(Target::Answer { ref win, allow: false, .. }) if win == "@3"), "{:?}", at(nx));
     let answers = |f: &Frame| f.rows.iter().flat_map(|r| &r.targets).filter(|(_, _, t)| matches!(t, Target::Answer { .. })).count();
-    assert_eq!(answers(&f), 2);
+    assert_eq!(answers(&f), 4);
     // Squeezed to one-line cards: none.
     let mut many = perms();
     many.needs = (0..20).map(|_| many.needs[0].clone()).collect();

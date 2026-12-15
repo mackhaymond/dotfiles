@@ -243,13 +243,116 @@ JQ="$(command -v jq || true)"
 # whoever originally started the daemon, not necessarily this conversation.
 # Resolve the exact client/thread binding before any tmux reads or mutations.
 payload=""
+# CODEX SUBAGENTS ON THE PARENT'S TAB (2026-12-14). A codex subagent is a
+# thread of its own inside the same frontend (spawn_agent; threads.thread_source
+# `subagent`, thread_spawn_edges child -> parent), and its hooks carry ITS
+# thread id as session_id, which no terminal is bound to. Most of its events
+# are not the tab's (its Stop is not the main turn's end), but its approval
+# prompt IS shown in the main TUI and blocks on Mack: as a Claude subagent's
+# PermissionRequest does, it raises the PARENT's tab needs-input with the
+# subagent as the asker (@agent_ask_from <child thread id>), and only that
+# subagent's next tool call (heartbeat) or its end (subagent-stop) re-arms
+# it. CX_SUB = the subagent's thread id when this hook is one routed so.
+# CXSUB_DIR marks a child with a gate open, so a subagent's ordinary tool
+# calls (the heartbeat) pay nothing beyond the failed resolve they always
+# paid: only a marked child's are routed.
+CX_SUB=""
+CXSUB_DIR="${TMPDIR:-/tmp}"; CXSUB_DIR="${CXSUB_DIR%/}/agent-tab-cxsub.${UID:-0}"
+# CODEX: A STOP THE INBOX CONTINUES (the done mode). HOOK_T0: this hook's
+# start, s; a deferred re-run carries its first run's (AGENT_TAB_CX_T0).
+printf -v HOOK_T0 '%(%s)T' -1 2>/dev/null || HOOK_T0=$(date +%s)
+case "${AGENT_TAB_CX_T0:-}" in ''|*[!0-9]*) ;; *) HOOK_T0="$AGENT_TAB_CX_T0" ;; esac
+CX_INBOX_WAIT=3
+CX_INBOX_STALE=600
+# cx_inbox_cont THREAD T0: 0 = codex-inbox blocked this Stop (THREAD's
+# .continuing touched at or after T0, and not stale); 2 = not decided yet
+# (a message waiting for the inbox, *.msg or one it is claiming, or an
+# older fresh marker it may be about to remove); 1 = no continuation. The
+# root is codex-inbox's: $CODEX_INBOX_DIR, else
+# ${XDG_STATE_HOME:-~/.local/state}/tmux-mcp/codex-inbox. Builtins, plus one
+# stat when a marker exists.
+cx_inbox_cont() {
+    local sid="$1" t0="$2" d m now
+    local -a msgs
+    case "$sid" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+    d="${CODEX_INBOX_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tmux-mcp/codex-inbox}/$sid"
+    [ -d "$d" ] || return 1
+    if [ -f "$d/.continuing" ]; then
+        m=$(stat -f %m "$d/.continuing" 2>/dev/null || true)
+        printf -v now '%(%s)T' -1 2>/dev/null || now=$(date +%s)
+        case "$m" in
+            ''|*[!0-9]*) ;;
+            *) if [ $((now - m)) -lt "$CX_INBOX_STALE" ]; then
+                   [ "$m" -ge "$t0" ] && return 0
+                   return 2
+               fi ;;
+        esac
+    fi
+    msgs=("$d"/[0-9]*.msg "$d"/[0-9]*.msg.claimed.*)
+    local f
+    for f in "${msgs[@]}"; do [ -e "$f" ] && return 2; done
+    return 1
+}
+# cx_inbox_defer: the undecided case. A detached job polls cx_inbox_cont
+# every 0.2 s for CX_INBOX_WAIT s: blocked -> nothing to write; no
+# continuation (or still undecided at the end) -> this same Stop again, with
+# its payload, AGENT_TAB_CX_INBOX_DONE set (no second deferral) and this
+# run's start as its T0.
+cx_inbox_defer() {
+    local tmp self="${BASH_SOURCE[0]}"
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-tab-cxstop.XXXXXX" 2>/dev/null) || return 0
+    printf '%s' "$payload" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    (
+        n=$((CX_INBOX_WAIT * 5)); rc=2
+        while [ "$n" -gt 0 ]; do
+            sleep 0.2; n=$((n - 1))
+            rc=0; cx_inbox_cont "$AGENT_TAB_OWNER_SESSION" "$HOOK_T0" || rc=$?
+            [ "$rc" = 2 ] || break
+        done
+        if [ "$rc" != 0 ]; then
+            AGENT_TAB_CX_INBOX_DONE=1 AGENT_TAB_CX_T0="$HOOK_T0" bash "$self" "$mode" "$agent" < "$tmp"
+        fi
+        rm -f "$tmp"
+    ) </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+    return 0
+}
+cx_parent_of() {
+    local c="$1" db="$HOME/.codex/state_5.sqlite"
+    case "$c" in ''|*[!0-9a-fA-F-]*) return 1 ;; esac
+    [ -f "$db" ] && command -v sqlite3 >/dev/null 2>&1 || return 1
+    sqlite3 -readonly "$db" "select parent_thread_id from thread_spawn_edges where child_thread_id='$c' limit 1" 2>/dev/null
+}
 if [ "$agent" = codex ]; then
     [ -n "$JQ" ] || exit 0
     payload=$(cat 2>/dev/null || true)
-    [ -z "$("$JQ" -r '.agent_id // empty' <<<"$payload" 2>/dev/null || true)" ] || exit 0
+    cx_aid=$("$JQ" -r '.agent_id // empty' <<<"$payload" 2>/dev/null || true)
     owner_sid=$("$JQ" -r '.session_id // empty' <<<"$payload" 2>/dev/null || true)
+    if [ -n "$cx_aid" ]; then
+        # A subagent named by agent_id under the parent's session_id (the
+        # Claude shape): only its end is the tab's business.
+        [ "$mode" = subagent-stop ] || exit 0
+        CX_SUB="${cx_aid//[^A-Za-z0-9_.-]/}"
+    fi
     owner=$("$HOME/.local/bin/codex-terminal-owner" resolve "$owner_sid" 2>/dev/null || true)
-    [ "$("$JQ" -r '.status // empty' <<<"$owner" 2>/dev/null || true)" = bound ] || exit 0
+    if [ "$("$JQ" -r '.status // empty' <<<"$owner" 2>/dev/null || true)" != bound ]; then
+        # Not a bound thread: a subagent's own hook, routed to its parent's
+        # binding for a gate (needs-approval), that gate's answer (a marked
+        # child's heartbeat) or its end (subagent-stop); anything else, and
+        # a thread with no parent, is dropped as before.
+        case "$mode" in
+            needs-approval|subagent-stop) ;;
+            heartbeat) [ -n "$owner_sid" ] && [ -f "$CXSUB_DIR/$owner_sid" ] || exit 0 ;;
+            *) exit 0 ;;
+        esac
+        [ -z "$CX_SUB" ] || exit 0
+        cx_par=$(cx_parent_of "$owner_sid") || exit 0
+        case "$cx_par" in ''|*[!0-9a-fA-F-]*) exit 0 ;; esac
+        owner=$("$HOME/.local/bin/codex-terminal-owner" resolve "$cx_par" 2>/dev/null || true)
+        [ "$("$JQ" -r '.status // empty' <<<"$owner" 2>/dev/null || true)" = bound ] || exit 0
+        CX_SUB="${owner_sid//[^A-Za-z0-9_.-]/}"
+        owner_sid="$cx_par"
+    fi
     export AGENT_TAB_SOCKET=$("$JQ" -r '.tmux_socket' <<<"$owner")
     export TMUX_PANE=$("$JQ" -r '.pane' <<<"$owner")
     export TMUX="$AGENT_TAB_SOCKET,0,0"
@@ -2043,6 +2146,21 @@ claude_titles() {
     { IFS= read -r CT_AI; IFS= read -r CT_CUSTOM; } <<<"$out" || true
 }
 
+# agent_titles: claude_titles for claude; for codex (TOPIC DRIFT AND TASK
+# TITLES FOR CODEX, 2026-12-14) CT_AI = threads.name, the model-written
+# thread title (codex writes it once, after the first turn: the ai-title's
+# counterpart), from ~/.codex/state_5.sqlite; CT_CUSTOM stays "" (codex
+# keeps no separate user rename). One sqlite3, memoized the same way.
+agent_titles() {
+    if [ "$agent" != codex ]; then claude_titles; return 0; fi
+    [ "$CT_DONE" = 1 ] && return 0
+    CT_DONE=1
+    local db="$HOME/.codex/state_5.sqlite"
+    [ -n "$P_SID" ] && [ -f "$db" ] && command -v sqlite3 >/dev/null 2>&1 || return 0
+    CT_AI=$(sqlite3 -readonly "$db" "select coalesce(name,'') from threads where id='$P_SID'" 2>/dev/null || true)
+    CT_AI="${CT_AI//[$'\t\r\n']/ }"
+}
+
 # drift_read: this session's drift state (format: agent-topic-drift.awk's
 # header) into DR_OK (1 = a state exists), DR_RAW / DR_CUSTOM / DR_PREV
 # (retitle_raw / _custom / _prev), DR_LAUNCH (launch_custom), DR_SEEN_CUSTOM,
@@ -2084,10 +2202,13 @@ drift_read() {
 # any failure leaves the old state (or none) in place — never the hook's
 # state write.
 drift_update() {
-    { [ "$agent" = claude ] && [ -n "$JQ" ] && [ -n "$payload" ] && [ -r "$DRIFT_AWK" ]; } || return 0
+    { [ "$agent" = claude ] || [ "$agent" = codex ]; } || return 0
+    { [ -n "$JQ" ] && [ -n "$payload" ] && [ -r "$DRIFT_AWK" ]; } || return 0
     claude_fields "$payload"
     [ -n "$P_SID" ] || return 0
-    claude_titles
+    # A codex subagent's prompt is not the tab's conversation.
+    [ -z "$CX_SUB" ] || return 0
+    agent_titles
     local f="$DRIFT_DIR/$P_SID" in=/dev/null tmp now verdict="" prev launch="" ab=/usr/bin/awk
     [ -x "$ab" ] || ab="awk"
     [ -d "$DRIFT_DIR" ] || mkdir -p "$DRIFT_DIR" 2>/dev/null || return 0
@@ -2198,14 +2319,17 @@ task_seen() {
     [[ $h == *'agent-time start'* ]] || return 0
     pre="${h%%'"hook_event_name"'*}"
     [[ $pre != *'"agent_id"'* ]] || return 0
-    local re_tool='"tool_name"[[:space:]]*:[[:space:]]*"(Bash|mcp__pty__run)"'
+    # (Codex names its shell tools Bash in hooks, shell / exec_command /
+    # local_shell / shell_command / unified_exec in its own tool names, with
+    # the command under "command" or "cmd".)
+    local re_tool='"tool_name"[[:space:]]*:[[:space:]]*"(Bash|mcp__pty__run|shell|exec_command|local_shell|shell_command|unified_exec)"'
     # Only a call in COMMAND POSITION states the task: first in the command,
     # or after ; & | ( { or a newline (JSON \n). Text that merely quotes it
     # (a brief in a heredoc, an echo, markdown `agent-time start "<what>"`)
     # does not: live 2026-12-08, a spawn whose heredoc brief quoted the
     # CLAUDE.md template retitled the orchestrator "tmux/<what>". A heredoc
     # body is cut off (cmd, below) — it is text however its lines start.
-    local re_at='("command"[[:space:]]*:[[:space:]]*"|[;&|({]|\\n)[[:space:]]*agent-time start[[:space:]]+'
+    local re_at='("(command|cmd)"[[:space:]]*:[[:space:]]*"|[;&|({]|\\n)[[:space:]]*agent-time start[[:space:]]+'
     local re_dq="$re_at"'\\"([^\\"]{3,200})\\"'
     local re_sq="$re_at""'([^'\\\\\"]{3,200})'"
     local re_sid='"session_id"[[:space:]]*:[[:space:]]*"([0-9a-fA-F-]{8,64})"'
@@ -2213,7 +2337,8 @@ task_seen() {
     local re_cwd='"cwd"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
     local cmd="${h%%'<<'*}"
     [[ $h =~ $re_tool ]] || return 0
-    if [[ $cmd =~ $re_dq ]] || [[ $cmd =~ $re_sq ]]; then desc="${BASH_REMATCH[2]}"; else return 0; fi
+    # (group 1 the position, 2 the key name inside it, 3 <what>)
+    if [[ $cmd =~ $re_dq ]] || [[ $cmd =~ $re_sq ]]; then desc="${BASH_REMATCH[3]}"; else return 0; fi
     # A template's placeholder is never a task.
     [[ $desc != '<'*'>' ]] || return 0
     [[ $h =~ $re_sid ]] || return 0
@@ -2273,6 +2398,8 @@ extract_summary() {
     local payload="$1" title="" src="final" prev=""
     [ -n "$JQ" ] || return 0
     [ -n "$payload" ] || return 0
+    # A codex subagent's hook routed to its parent's tab never titles it.
+    [ -z "$CX_SUB" ] || return 0
 
     case "$agent" in
         claude)
@@ -2310,13 +2437,28 @@ extract_summary() {
             # is no longer written): threads.name is the model-written thread
             # title (lands after the first turn), threads.title is the first
             # user message — a prompt-grade stand-in, so it condenses like one.
+            # TOPIC DRIFT AND TASK TITLES FOR CODEX (2026-12-14): the same
+            # drift state as claude's (drift_update, task_seen) ranks first -
+            # the agent's stated task unless a retitle fired after it, then
+            # the retitle, then a spawned child's task - before the thread's
+            # own titles. threads.name is written ONCE (after the first
+            # turn), so without this a codex tab kept its first topic all
+            # day.
             local session_id db="$HOME/.codex/state_5.sqlite"
-            session_id=$("$JQ" -r '.session_id // empty' <<<"$payload" 2>/dev/null || true)
-            case "$session_id" in *[!0-9a-fA-F-]*) session_id="" ;; esac
-            if [ -n "$session_id" ] && [ -f "$db" ] && command -v sqlite3 >/dev/null 2>&1; then
-                title=$(sqlite3 -readonly "$db" \
-                    "select coalesce(nullif(name,''),'') from threads where id='$session_id'" \
-                    2>/dev/null || true)
+            claude_fields "$payload"
+            session_id="$P_SID"
+            drift_read
+            if [ -n "$DR_TASK" ] && { [ -z "$DR_RAW" ] || [ "$DR_TASK_AT" -ge "$DR_RT_AT" ]; }; then
+                title="$DR_TASK"; src="task"
+            elif [ -n "$DR_RAW" ]; then
+                title="$DR_RAW"; src="interim"
+                prev="${DR_PREV//$'\t'/ }"
+                [ -z "$prev" ] || src="retitle"
+            elif spawn_task; then
+                title="$SP_TASK"; src="task"
+            elif [ -n "$session_id" ] && [ -f "$db" ] && command -v sqlite3 >/dev/null 2>&1; then
+                agent_titles
+                title="$CT_AI"
                 if [ -z "$title" ]; then
                     title=$(sqlite3 -readonly "$db" \
                         "select title from threads where id='$session_id'" \
@@ -2994,7 +3136,9 @@ AGY_SUB_JQ='(.conversationId // "" | tostring) as $c
 SETTLE_MIN=50
 hb_who() {
     hb_from=main
-    [ "$agent" != codex ] || return 0
+    # CODEX: a subagent's hook was routed here by its thread id (CX_SUB,
+    # CODEX SUBAGENTS ON THE PARENT'S TAB); every other codex hook is main's.
+    if [ "$agent" = codex ]; then hb_from="${CX_SUB:-main}"; return 0; fi
     if [ "$agent" = grok ] || [ "$agent" = copilot ] || [ "$agent" = agy ]; then
         [ -n "$JQ" ] || return 0
         hb_sub="$GROK_SUB_JQ"
@@ -3076,6 +3220,14 @@ if [ "$mode" = "heartbeat" ]; then
     hb_state=$(window_state "$win")
     hb_blocked=0
     hb_ok=1
+    # A codex subagent routed here (CODEX SUBAGENTS ON THE PARENT'S TAB): its
+    # tool call answers ITS gate and nothing else - not main's failed, not a
+    # done/idle turn end, not a running main turn. Its marker goes either way
+    # (the call that answered, or the gate is gone).
+    if [ -n "$CX_SUB" ]; then
+        rm -f "$CXSUB_DIR/$CX_SUB" 2>/dev/null || true
+        case "$hb_state" in needs-*|idle) ;; *) exit 0 ;; esac
+    fi
     case "$hb_state" in
         needs-*)
             hb_ask=$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)
@@ -3100,9 +3252,9 @@ if [ "$mode" = "heartbeat" ]; then
                 hb_head=""
                 hb_who
                 if [ "$hb_from" = main ] && stop_blocked; then hb_blocked=1; fi
-            elif [ "$agent" = codex ]; then
-                # (a codex hook here is always the main thread's: a
-                # subagent thread's exited above)
+            elif [ "$agent" = codex ] && [ -z "$CX_SUB" ]; then
+                # (main's own tool call: a routed subagent's never says
+                # main's turn goes on)
                 if codex_stop_blocked; then hb_blocked=1; fi
             fi
             ;;
@@ -3113,6 +3265,9 @@ if [ "$mode" = "heartbeat" ]; then
         hb_peek=""
         IFS= read -r -N "$TASK_PEEK" -t 1 hb_peek 2>/dev/null || true
         task_seen "$hb_peek" || true
+    elif [ "$agent" = codex ] && [ -z "$CX_SUB" ]; then
+        # Codex's payload is in memory already (the owner resolve read it).
+        task_seen "${payload:0:$TASK_PEEK}" || true
     fi
     [ "$agent" = codex ] || ( cat <&0 >/dev/null 2>&1 & ) 2>/dev/null
     case "$hb_state" in
@@ -3426,8 +3581,15 @@ fi
 # on, or main's turn still going - with a held Stop's stash (HELD DETAIL).
 # Never a heartbeat: from failed or idle + pending it would claim a turn.
 if [ "$mode" = subagent-stop ]; then
-    [ "$agent" = claude ] && [ -n "$JQ" ] && [ -n "$payload" ] || exit 0
-    sa_id=$("$JQ" -r '.agent_id // empty' <<<"$payload" 2>/dev/null || true)
+    # CODEX: the subagent's thread id, routed here at the top (CX_SUB); its
+    # gate marker goes with it.
+    if [ "$agent" = codex ]; then
+        sa_id="$CX_SUB"
+        [ -z "$sa_id" ] || rm -f "$CXSUB_DIR/$sa_id" 2>/dev/null || true
+    else
+        [ "$agent" = claude ] && [ -n "$JQ" ] && [ -n "$payload" ] || exit 0
+        sa_id=$("$JQ" -r '.agent_id // empty' <<<"$payload" 2>/dev/null || true)
+    fi
     sa_id="${sa_id//[^A-Za-z0-9_.-]/}"
     [ -n "$sa_id" ] && [ "$(window_state "$win")" = needs-input ] || exit 0
     [ "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" = "$sa_id" ] || exit 0
@@ -3497,7 +3659,9 @@ if [ "$agent" = codex ] && [ -n "$JQ" ] && [ -n "$payload" ]; then
             2>/dev/null || true)
         tsrc="${crow%%	*}"
         croll="${crow#*	}"
-        case "$tsrc" in ''|user) : ;; *) exit 0 ;; esac
+        # A subagent routed to its parent's tab (CODEX SUBAGENTS ON THE
+        # PARENT'S TAB) passes; its rollout is not the tab's.
+        case "$tsrc" in ''|user) : ;; subagent) [ -n "$CX_SUB" ] || exit 0; croll="" ;; *) exit 0 ;; esac
         if [ -n "$croll" ] && [ "$croll" != "$crow" ]; then
             tmux set-option -w -t "$win" @agent_rollout "$croll" 2>/dev/null || true
         fi
@@ -4154,6 +4318,14 @@ case "$mode" in
                 # Grok's subagent is its subagentType (GROK, hb_who).
                 if [ "$agent" = grok ]; then
                     ask_from=$("$JQ" -r "$GROK_SUB_JQ" <<<"$payload" 2>/dev/null || true)
+                elif [ "$agent" = codex ]; then
+                    # A routed subagent's gate (CODEX SUBAGENTS ON THE
+                    # PARENT'S TAB): marked, so its answer's tool call
+                    # reaches this tab too.
+                    ask_from="$CX_SUB"
+                    if [ -n "$CX_SUB" ]; then
+                        mkdir -p "$CXSUB_DIR" 2>/dev/null && : > "$CXSUB_DIR/$CX_SUB" 2>/dev/null || true
+                    fi
                 else
                     ask_from=$("$JQ" -r '.agent_id // empty' <<<"$payload" 2>/dev/null || true)
                 fi
@@ -4301,6 +4473,25 @@ case "$mode" in
         spawn_deliver
         ;;
     done)
+        # CODEX: A STOP THE INBOX CONTINUES (2026-12-15, U1's codex-inbox).
+        # When a peer's message is waiting at a turn's end, codex-inbox
+        # answers this same Stop with decision "block": the turn goes on
+        # (no task_complete). It runs in ANOTHER hooks.json group
+        # (codex-progress-hook), maybe in parallel, so its answer may not be
+        # on disk yet. cx_inbox_cont says: 0 this Stop was blocked (its
+        # .continuing marker touched since this hook began) - the turn goes
+        # on: no done, no page; 2 undecided (messages waiting, or an older
+        # marker the inbox may be about to remove); 1 no inbox continuation.
+        # Undecided: this hook writes nothing now and re-runs itself,
+        # detached, once the inbox has decided (at most CX_INBOX_WAIT s, the
+        # inbox's own 2 s budget plus slack), with the same payload.
+        if [ "$agent" = codex ] && [ -z "$CX_SUB" ] && [ -z "${AGENT_TAB_CX_INBOX_DONE:-}" ]; then
+            cx_ic=0; cx_inbox_cont "$AGENT_TAB_OWNER_SESSION" "$HOOK_T0" || cx_ic=$?
+            case "$cx_ic" in
+                0) exit 0 ;;
+                2) cx_inbox_defer; exit 0 ;;
+            esac
+        fi
         # A turn that ended WAITING on work it launched has not finished, and
         # this tab must not say it has. Mack's call, 2026-08-21, after the tab
         # went green while CuaNotch went amber for the same session at the same
@@ -4333,6 +4524,17 @@ case "$mode" in
             # watcher releases it once the conversation's step store shows
             # nothing in flight (agy_status), or the next Stop lands.
             bg_pending=$agy_bg
+        elif [ "$agent" = codex ]; then
+            # CODEX BACKGROUND WORK (agent-core-lib.sh codex_bg_scan): a
+            # background terminal still running or a spawned subagent still
+            # out, read from this thread's rollout - the same function the
+            # watcher's hold and release ask. Held `running` with the gear;
+            # the watcher finishes it `done` once both are gone (codex
+            # starts no wake-up turn for them). One show-options, a tail
+            # and an awk, on codex Stops only.
+            cb_roll=$(tmux show-options -wqv -t "$win" @agent_rollout 2>/dev/null || true)
+            codex_bg_scan "$cb_roll"
+            [ "$((CB_TERM + CB_KIDS))" -eq 0 ] || bg_pending=1
         elif [ "$agent" != copilot ] \
              && [ -n "$JQ" ] && [ -n "$payload" ] && [ -x "$BG_PENDING" ]; then
             # (copilot: no transcript_path, so no background check - skip
@@ -4473,9 +4675,30 @@ case "$mode" in
                 if [ "$CL_HIT" = 1 ] && [ "$CL_TID" = "$s_id" ]; then
                     limit_text "$CL_R" codex "$lm_now"
                     limit_mark "$win" "$CL_R" codex "$LIM_TXT" "$s_id"
+                    codex_limit_hit "$win" "$CL_R" "$s_id" "$cx_roll"   # agent-core-lib.sh: the account side
                     exit 0
                 fi
                 [ "$CL_ERR" = 1 ] && [ "$CL_TID" = "$s_id" ] && cx_failed=1
+            fi
+            # A FAILED TURN IS PAGED ONCE (2026-12-14): the watcher can have
+            # ended this very turn `failed` from the rollout before codex ran
+            # this Stop (its turn end names the turn: "<e> <id> failed").
+            # Recorded already: nothing to write, nothing to page again.
+            if [ "${O_TEND#* }" = "$s_id failed" ]; then
+                exit 0
+            fi
+            # ...and at the SAME moment (review 2026-12-15): both may have
+            # read no failure yet. The failure is CLAIMED in one tmux call,
+            # compare-and-set on @agent_fail_turn (the watcher's failed
+            # writes carry the same condition and set it in their own
+            # if-shell): the server runs one command at a time, so exactly
+            # one writer finds the turn unclaimed; @agent_fail_by says who.
+            if [ "$cx_failed" = 1 ]; then
+                [[ $s_id =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || exit 0
+                cx_by=$(tmux if-shell -F -t "$win" "#{!=:#{@agent_fail_turn},$s_id}" \
+                            "set-option -w -t $win @agent_fail_turn $s_id ; set-option -w -t $win @agent_fail_by i$$" \; \
+                            display-message -p -t "$win" 'x#{@agent_fail_by}' 2>/dev/null || true)
+                [ "$cx_by" = "xi$$" ] || exit 0
             fi
         fi
         limit_end "$win" "$O_LIMIT" "$O_LIFTED" "$O_PAUSED"

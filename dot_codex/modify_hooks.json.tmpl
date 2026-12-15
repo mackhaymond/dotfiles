@@ -33,13 +33,28 @@ TRACK = "'" + HOME + "/.local/bin/codex-session-track' # codex-session-track"
 PROGRESS = ("p='" + HOME + "/.local/bin/codex-progress-hook'; "
             "[ -x \"$p\" ] && \"$p\" {event} || true # codex-progress-hook")
 
-# DarkWake hold (Claude's agent-gate.sh pre-tool): NOT registered yet.
-# ~/.claude/hooks/agent-gate.sh also runs Claude's weekly-reserve check after
-# the hold, which would stop Codex with Claude's {"continue":false} once the
-# Claude main account passes 90%. It needs a hold-only mode first (e.g.
-# `agent-gate.sh wake-hold`); then add here, on PreToolUse:
-#   ("PreToolUse", "agent-gate.sh", None,
-#    HOME + "/.claude/hooks/agent-gate.sh wake-hold", 86400),
+# DarkWake hold: Claude's agent-gate.sh in its hold-only mode (`wake-hold`:
+# no weekly-reserve check, which is Claude's account and would stop Codex
+# with Claude's {"continue":false}). Codex awaits PreToolUse before the tool
+# runs, so while the Mac is in DarkWake the tool waits; the long timeout is
+# Claude's own (86400 s). A missing script, a timeout or any failure lets the
+# tool run (Codex's default on_failure is continue).
+# FAST PATH (Codex runs every hook as `$SHELL -lc '<command>'`; zsh here):
+# the gate (sh + pmset, ~13 ms) runs at most once per GATE_TTL s. After it
+# returns the Mac is awake, so zsh stamps $TMPDIR/agent-gate-awake with
+# $EPOCHSECONDS (builtins only); a call within GATE_TTL s of a stamp exits at
+# once, no fork. A DarkWake only ever comes after a sleep of minutes, so a
+# stamp that young is never from before it. Another shell, no stamp, a stamp
+# from the future or junk: the gate, as before. Codex ignores the broken pipe
+# of a hook that exits without reading its stdin.
+GATE_TTL = 10
+GATE = ("f=\"${TMPDIR:-/tmp}/agent-gate-awake\"; "
+        "if [ -n \"$ZSH_VERSION\" ] && zmodload zsh/datetime 2>/dev/null && read -r t < \"$f\" 2>/dev/null "
+        "&& [ \"$t\" -le \"$EPOCHSECONDS\" ] 2>/dev/null && [ $((EPOCHSECONDS - t)) -lt " + str(GATE_TTL) + " ]; "
+        "then exit 0; fi; "
+        "g='" + HOME + "/.claude/hooks/agent-gate.sh'; [ -x \"$g\" ] && \"$g\" wake-hold; "
+        "[ -z \"$ZSH_VERSION\" ] || print -r -- \"$EPOCHSECONDS\" >| \"$f\" 2>/dev/null; "
+        "true # agent-gate wake-hold")
 
 STARTUP = "startup|resume"
 
@@ -59,6 +74,7 @@ WANT = [
     ("PreToolUse", "chezmoi-guard.ts", None, GUARD, 10),
     ("PreToolUse", "codex-progress-hook", None,
      PROGRESS.format(event="PreToolUse"), 3),
+    ("PreToolUse", "agent-gate wake-hold", None, GATE, 86400),
 
     ("PermissionRequest", "agent-tab-indicator.sh' needs-approval codex", None,
      INDICATOR.format(mode="needs-approval"), 10),
@@ -75,10 +91,10 @@ WANT = [
     ("Stop", "codex-progress-hook", None, PROGRESS.format(event="Stop"), 3),
 
     # SubagentStop: Codex 0.171 emits it. The tab indicator is NOT registered
-    # here: its subagent-stop mode exits at once for codex, and agent-spawn's
-    # codex_trust refuses every Codex child while any agent-tab-indicator hook
-    # is untrusted, so a do-nothing group would only block spawns. Add it when
-    # the indicator learns Codex's subagents. chezmoi-guard is deliberately NOT
+    # here: agent-spawn's codex_trust refuses every Codex child while any
+    # agent-tab-indicator hook is untrusted, and a new group needs Mack's
+    # trust. Its `subagent-stop codex` is run by codex-progress-hook's
+    # SubagentStop instead (THE INDICATOR'S SUBAGENTSTOP, detached). chezmoi-guard is deliberately NOT
     # on SubagentStop either (as on Claude): it would route it like Stop and
     # tell a subagent to commit and push, which only the orchestrator does.
     # codex-progress-hook on SubagentStart/SubagentStop (both in 0.171, both

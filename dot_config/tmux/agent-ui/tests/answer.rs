@@ -1,6 +1,7 @@
 //! `agent-ui answer` end to end against a REAL private tmux server (`tmux -L
 //! agentui-answer-<pid>`, `-f /dev/null`, killed by a Drop guard): panes
-//! that draw a captured Claude Code permission dialog (or another screen)
+//! that draw a captured Claude Code permission dialog or Codex approval
+//! overlay (or another screen)
 //! and record the first key they get. allow types the Yes option's digit,
 //! deny Escape; a pane without the dialog gets nothing, and the refusal
 //! goes through notify.sh (`$NOTIFY_SH`, a stub here). A sent answer
@@ -33,7 +34,8 @@ impl Server {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home/.config/tmux/scripts")).unwrap();
         let fake = "#!/bin/bash\nclear; cat \"$1\"\nstty -echo -icanon min 1\n\
-                    k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$k\" > \"$2\"\nclear\nexec sleep 600\n";
+                    k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$k\" > \"$2\"\nclear\n\
+                    [ -z \"$3\" ] || cat \"$3\"\nexec sleep 600\n";
         let notify = format!("#!/bin/bash\nprintf '%s\\n' \"$*\" >> {}\n", dir.join("notify.log").display());
         let watcher = format!("#!/bin/bash\necho spawned >> {}\n", dir.join("watcher.log").display());
         for (f, body) in [("fake.sh", fake.to_string()), ("notify.sh", notify), ("home/.config/tmux/scripts/agent-tab-watcher.sh", watcher)] {
@@ -69,7 +71,15 @@ impl Server {
     /// A window drawing `screen` (a fixture) as agent `kind` with detail
     /// kind `dk`, needs-input → its id. Waits until the screen is drawn.
     fn agent(&self, name: &str, screen: &str, kind: &str, dk: &str) -> String {
-        let cmd = format!("{} {FIXTURES}/{screen}.txt {}", self.dir.join("fake.sh").display(), self.out(name).display());
+        self.agent_then(name, screen, "", kind, dk)
+    }
+
+    /// [`Server::agent`] whose pane, once it took a key, draws `next` (a
+    /// fixture; "" clears), as Codex draws a queued approval in place of the
+    /// answered one.
+    fn agent_then(&self, name: &str, screen: &str, next: &str, kind: &str, dk: &str) -> String {
+        let next = if next.is_empty() { String::new() } else { format!(" {FIXTURES}/{next}.txt") };
+        let cmd = format!("{} {FIXTURES}/{screen}.txt {}{next}", self.dir.join("fake.sh").display(), self.out(name).display());
         let id = self.tmux(&["new-window", "-d", "-P", "-F", "#{window_id}", "-t", "main:", &cmd]);
         for (k, v) in [("state", "needs-input"), ("kind", kind), ("detail_kind", dk), ("summary", name),
             ("since", "1700000000 needs-input")] {
@@ -140,7 +150,14 @@ fn answers_only_a_dialog_on_screen() {
     let deny = s.agent("deny", "perm_write", "claude", "perm");
     let plain = s.agent("plain", "answered", "claude", "perm");
     let ask = s.agent("ask", "ask", "claude", "perm");
+    // A Codex window drawing Claude's dialog: not its overlay, refused.
     let codex = s.agent("codex", "perm_bash", "codex", "perm");
+    // Codex windows drawing Codex 0.177.4's own overlay (live captures).
+    let cx_allow = s.agent("cxallow", "codex_exec", "codex", "perm");
+    let cx_deny = s.agent("cxdeny", "codex_narrow", "codex", "perm");
+    // Their detail: what Codex's PermissionRequest named (the indicator's).
+    s.tmux(&["set-option", "-w", "-t", &cx_allow, "@agent_detail", "Bash touch hello.txt"]);
+    s.tmux(&["set-option", "-w", "-t", &cx_deny, "@agent_detail", "Bash touch bye.txt"]);
 
     let o = s.answer(&allow, "allow");
     assert!(o.status.success(), "{o:?}");
@@ -167,13 +184,25 @@ fn answers_only_a_dialog_on_screen() {
     for (win, name, why) in [
         (&plain, "plain", "plain: no permission prompt on screen"),
         (&ask, "ask", "ask: that's a question, not a permission prompt"),
-        (&codex, "codex", "codex: answer Codex prompts in its tab"),
+        (&codex, "codex", "codex: no permission prompt on screen"),
     ] {
         let o = s.answer(win, "allow");
         assert_eq!(o.status.code(), Some(1), "{name}: {o:?}");
         assert_eq!(s.got(name), "", "{name} got a key");
         assert_eq!(s.opt(win, "@agent_state"), "needs-input", "{name}");
         assert!(s.notified().contains(&format!("-k warn -- {why}")), "{name}: {}", s.notified());
+    }
+    // Codex: allow types the single-use yes row's digit, deny Escape, and
+    // both are discharged the same way.
+    let o = s.answer(&cx_allow, "allow");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "allowed cxallow");
+    assert_eq!(s.got("cxallow"), "31"); // "1": `› 1. Yes, proceed (y)`
+    let o = s.answer(&cx_deny, "deny");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.got("cxdeny"), "1b");
+    for w in [&cx_allow, &cx_deny] {
+        assert_eq!(s.opt(w, "@agent_state"), "idle", "{w}");
     }
     // Usage.
     assert_eq!(s.answer(&allow, "maybe").status.code(), Some(2));
@@ -365,4 +394,38 @@ fn isolate_status() {
         std::env::set_var("AGENT_STATUS_CLAUDE_SESSIONS", d.join("sessions"));
         std::env::set_var("AGENT_PAUSE_STATE_DIR", d.join("pause"));
     });
+}
+
+/// Codex queues approvals: the card (the window's detail, the LATEST
+/// PermissionRequest) can name one the screen does not show yet. Allow /
+/// deny then sends nothing. After an answer, a queued overlay drawn in the
+/// answered one's place keeps the tab needs-input (no discharge); the next
+/// answer, for it, goes through.
+#[test]
+fn codex_queued_approvals() {
+    let s = Server::start("cxq");
+    // The card says `rm -rf build`; the screen asks `touch hello.txt`.
+    let other = s.agent("other", "codex_exec", "codex", "perm");
+    s.tmux(&["set-option", "-w", "-t", &other, "@agent_detail", "Bash rm -rf build"]);
+    let o = s.answer(&other, "allow");
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(s.got("other"), "", "a key went to another prompt");
+    assert!(s.notified().contains("other: its screen shows another prompt · answer it in its tab"), "{}", s.notified());
+    assert_eq!(s.opt(&other, "@agent_state"), "needs-input");
+
+    // Answering the shown one, with another queued behind it.
+    let q = s.agent_then("queued", "codex_exec", "codex_narrow", "codex", "perm");
+    s.tmux(&["set-option", "-w", "-t", &q, "@agent_detail", "Bash touch hello.txt"]);
+    let o = s.answer(&q, "allow");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "allowed queued · another prompt is up");
+    assert_eq!(s.got("queued"), "31");
+    // Not discharged: still needs-input, no @agent_pending stamp; renamed
+    // for the overlay now on screen (Codex fires no PermissionRequest for
+    // a queued one), with a new @agent_since (old chips no longer match).
+    assert_eq!(s.opt(&q, "@agent_state"), "needs-input");
+    assert_eq!(s.opt(&q, "@agent_pending"), "");
+    assert_eq!(s.opt(&q, "@agent_detail"), "Bash touch bye.txt");
+    assert_ne!(s.opt(&q, "@agent_since"), "1700000000 needs-input");
+    assert!(s.opt(&q, "@agent_since").ends_with(" needs-input"));
 }

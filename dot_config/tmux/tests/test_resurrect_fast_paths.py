@@ -243,6 +243,34 @@ class RestoreHookTests(ThrowawayServer):
         titles = self.tmux("list-panes", "-a", "-F", "#{session_name}:#{pane_index}=#{pane_title}=#{pane_active}")
         self.assertEqual(sorted(titles.split()), ["main:0==1", "work:0==0", "work:1=keep:=1"])
 
+    def test_mcp_urls_are_logged_and_toasted_without_their_query(self):
+        # Both routes (~/.claude.json and Codex's config.toml) can carry a
+        # token in a URL's query: the wait's log and toast never show it.
+        (self.root / ".claude.json").write_text(json.dumps(dict(mcpServers=dict(
+            a=dict(type="http", url="http://127.0.0.1:9/mcp?token=CLAUDESECRET")))))
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex/config.toml").write_text(
+            '[mcp_servers.b]\nurl = "http://127.0.0.1:9/codex?key=CODEXSECRET#frag"\nbearer_token = "NOPE"\n')
+        toasts = self.root / "toasts.log"
+        notify = self.root / ".config/tmux/scripts/notify.sh"
+        notify.parent.mkdir(parents=True)
+        notify.write_text(f'#!/bin/sh\necho "$*" >> "{toasts}"\n')
+        notify.chmod(0o755)
+        self.tmux("new-session", "-d", "-s", "work", ";", "set", "-g", "@assistant-resurrect-mcp-wait", "1")
+        self.wait_for_prompt("work:")
+        self.sidecar(dict(pane="work:0.0", tool="claude", session_id="c-1", cwd=""))
+        try:
+            subprocess.run(["bash", str(RESTORE_HOOK)], env=self.env, check=True,
+                           capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail((self.dir / "assistant-restore.log").read_text())
+        log = (self.dir / "assistant-restore.log").read_text()
+        self.assertIn("http://127.0.0.1:9/mcp http://127.0.0.1:9/codex", log)
+        said = log + toasts.read_text()
+        self.assertIn("Agents resumed without MCP: http://127.0.0.1:9/mcp http://127.0.0.1:9/codex down", said)
+        for secret in ("CLAUDESECRET", "CODEXSECRET", "NOPE", "token=", "key=", "#frag"):
+            self.assertNotIn(secret, said)
+
     def test_exclusions_are_shell_patterns(self):
         # A matching session exists, so only the exclusion can stop the resume.
         self.tmux("new-session", "-d", "-s", "ptymcp-1", ";", "new-session", "-d", "-s", "pending", ";",

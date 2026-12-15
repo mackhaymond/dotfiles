@@ -75,6 +75,12 @@ pub struct HarnessRec {
     pub frontend_start: String,
     /// A codex record's `timestamp` (when it was written), epoch ms.
     pub written_ms: Option<i64>,
+    /// A codex record: the rollout's last `task_started` turn_id
+    /// ([`rollout_scan`]; "" unknown or not codex).
+    pub turn_id: String,
+    /// A codex record: that turn carries a `turn_attribution` (not a
+    /// compaction's own turn; None unknown: [`RolloutScan::attributed`]).
+    pub turn_attributed: Option<bool>,
 }
 
 impl HarnessRec {
@@ -224,49 +230,207 @@ pub fn frontend_live(pid: i32, frontend_start: &str) -> bool {
 /// line's own first-key `timestamp` (`"YYYY-MM-DDTHH:MM:SS"` UTC; a line
 /// the tail cut has none: marker kept, time None).
 pub fn rollout_status(tail: &str) -> (String, Option<i64>) {
+    let s = rollout_scan(tail);
+    (s.status, s.at)
+}
+
+/// [`rollout_scan`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RolloutScan {
+    /// `busy|idle|waiting|""`, as [`rollout_status`].
+    pub status: String,
+    /// That marker's epoch ms.
+    pub at: Option<i64>,
+    /// The last `task_started`'s `turn_id` ("" when none is in the tail).
+    pub turn_id: String,
+    /// That `task_started` carries codex 0.177's `"turn_attribution"`: a
+    /// turn a user or an agent started. A COMPACTION's task_started has
+    /// none (/compact runs as a turn of its own: task_started, compacted,
+    /// task_complete; no prompt hook) - the watcher's cx_attr. None when no
+    /// task_started in the tail has one (a codex before 0.177 writes none:
+    /// unknown).
+    pub attributed: Option<bool>,
+}
+
+/// [`rollout_status`] plus the last turn's id and attribution - the
+/// watcher's `codex_tail` (cx_mark/cx_ts, cx_tid, cx_attr), the same rule.
+/// A question is a top-level `request_user_input` function_call, or (CODE
+/// MODE, codex 0.177) a `custom_tool_call` `exec` cell whose JS input calls
+/// `tools.<ns>request_user_input(` (not `_async`) once its strings and
+/// comments are blanked ([`strip_js`]: a mention asks nothing); it stays
+/// open until a `retained_context` `verified_answer`, an output of the same
+/// call_id that is not the cell yielding ("Script running with cell ID"),
+/// or a turn marker - never another cell's output.
+pub fn rollout_scan(tail: &str) -> RolloutScan {
     const STARTED: &str = "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"";
     const COMPLETE: &str = "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"";
     const ABORTED: &str = "\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"";
     const CALL: &str = "\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",";
+    const CCALL: &str = "\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",";
     const OUTPUT: &str = "\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\"";
+    const COUTPUT: &str = "\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\"";
+    const VERIFIED: &str = "\"type\":\"retained_context\",\"payload\":{\"type\":\"verified_answer\"";
     const ASK: &str = "\"name\":\"request_user_input\"";
     let call_id = |l: &str| -> Option<String> {
         let i = l.find("\"call_id\":\"")? + 11;
         let rest = &l[i..];
         Some(rest[..rest.find('"')?].to_string())
     };
+    let field = |l: &str, k: &str| -> String {
+        l.find(k).and_then(|i| {
+            let rest = &l[i + k.len()..];
+            rest.find('"').map(|e| rest[..e].to_string())
+        }).unwrap_or_default()
+    };
+    // `tools.` + [A-Za-z0-9_]* + `request_user_input` + spaces + `(` in the
+    // cell's input with strings and comments blanked: a call, not a mention
+    // and not the _async one (the watcher's exec_asks).
+    let exec_asks = |l: &str| -> bool {
+        let Some(p) = l.find("\"input\":\"") else { return false };
+        let s = strip_js(&l[p + 9..]);
+        s.match_indices("request_user_input").any(|(i, m)| {
+            let after = s[i + m.len()..].trim_start_matches(' ').starts_with('(');
+            let pre = s[..i].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            after && pre.ends_with("tools.")
+        })
+    };
     let mut st = "";
     let mut at: Option<i64> = None;
+    // (call id, its time)
     let mut ask: Option<(String, Option<i64>)> = None;
     let mut meta = false;
     let mut any = false;
+    let mut turn_id = String::new();
+    let mut attr = false;
+    let mut any_attr = false;
     for l in tail.lines() {
         any |= !l.trim().is_empty();
         meta |= l.contains("\"type\":\"session_meta\"");
         if l.contains(STARTED) {
             (st, at, ask) = ("busy", line_ms(l), None);
+            turn_id = field(l, "\"turn_id\":\"");
+            attr = l.contains("\"turn_attribution\":{");
+            any_attr |= attr;
         } else if l.contains(COMPLETE) || l.contains(ABORTED) {
             (st, at, ask) = ("idle", line_ms(l), None);
-        } else if l.contains(CALL) && l.contains(ASK) {
+        } else if (l.contains(CALL) && l.contains(ASK))
+            || (l.contains(CCALL) && l.contains("\"name\":\"exec\"") && exec_asks(l))
+        {
             if let Some(id) = call_id(l) {
                 ask = Some((id, line_ms(l)));
             }
-        } else if l.contains(OUTPUT) {
-            if let (Some((id, _)), Some(got)) = (&ask, call_id(l)) {
-                if *id == got {
+        } else if ask.is_some() && l.contains(VERIFIED) {
+            ask = None;
+            st = "busy";
+        } else if l.contains(OUTPUT) || l.contains(COUTPUT) {
+            if let Some((id, _)) = &ask {
+                if call_id(l).as_deref() == Some(id.as_str()) && !l.contains("Script running with cell ID") {
                     ask = None;
                     st = "busy";
                 }
             }
         }
     }
+    let attributed = any_attr.then_some(attr);
     if let Some((_, t)) = ask {
-        return ("waiting".into(), t);
+        return RolloutScan { status: "waiting".into(), at: t, turn_id, attributed };
     }
     if st.is_empty() && any && !meta {
-        return ("busy".into(), None);
+        return RolloutScan { status: "busy".into(), at: None, turn_id, attributed };
     }
-    (st.to_string(), at)
+    RolloutScan { status: st.to_string(), at, turn_id, attributed }
+}
+
+/// An exec cell's input as the rollout line holds it (JSON-escaped JS) with
+/// its strings and comments blanked, in the watcher's `exec_asks` order of
+/// passes: `\"..\"` (the escaped double quote; inside, any char but a
+/// backslash, or a backslash and a non-quote) -> `""`; `'..'` (no quote or
+/// backslash inside) -> `''`; backquoted -> two backquotes; `/*..*/` and
+/// `//` to the escaped `\n` (or the end) -> nothing. An unclosed opener is
+/// kept as text.
+pub fn strip_js(s: &str) -> String {
+    let b = s.as_bytes();
+    // pass 1: \"...\"
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'"') {
+            let mut j = i + 2;
+            let mut end = None;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    match b.get(j + 1) {
+                        Some(b'"') => { end = Some(j + 2); break; }
+                        Some(_) => j += 2,
+                        None => break,
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(e) = end {
+                out.extend_from_slice(b"\"\"");
+                i = e;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    // passes 2 and 3: '...' and `...`, nothing special inside but the
+    // closer (and, for '...', no backslash).
+    for q in [b'\'', b'`'] {
+        let b = std::mem::take(&mut out);
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == q {
+                let close = b[i + 1..].iter().position(|&c| c == q || (q == b'\'' && c == b'\\'));
+                if let Some(k) = close.filter(|&k| b[i + 1 + k] == q) {
+                    out.extend_from_slice(&[q, q]);
+                    i += k + 2;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    // pass 4: /* ... */
+    let b = std::mem::take(&mut out);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            if let Some(k) = b[i + 2..].windows(2).position(|w| w == b"*/") {
+                i += k + 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    // pass 5: // to the escaped \n
+    let b = std::mem::take(&mut out);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            let mut j = i + 2;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    match b.get(j + 1) {
+                        Some(b'n') | None => break,
+                        Some(_) => j += 2,
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A rollout line's leading `{"timestamp":"YYYY-MM-DDTHH:MM:SS` as epoch ms
@@ -410,7 +574,7 @@ pub struct HarnessCache {
     codex: HashMap<PathBuf, (Stamp, Option<HarnessRec>)>,
     /// rollout path -> (stamp, [`rollout_status`]); kept for the rollouts
     /// the last [`HarnessCache::records_for`] asked about only.
-    rollouts: HashMap<PathBuf, (Stamp, (String, Option<i64>))>,
+    rollouts: HashMap<PathBuf, (Stamp, RolloutScan)>,
 }
 
 /// Every `*.json` file in `dirs` whose name starts with `prefix` (any, for
@@ -515,16 +679,18 @@ impl HarnessCache {
                     if let Ok(md) = std::fs::metadata(&rp) {
                         let st = (md.modified().ok(), md.len());
                         let hit = self.rollouts.get(&rp).filter(|(s, _)| *s == st).map(|(_, x)| x.clone());
-                        let (status, at) = match hit {
+                        let sc = match hit {
                             Some(x) => x,
                             None => {
-                                let x = read_tail(&rp).map(|t| rollout_status(&t)).unwrap_or_default();
+                                let x = read_tail(&rp).map(|t| rollout_scan(&t)).unwrap_or_default();
                                 self.rollouts.insert(rp.clone(), (st, x.clone()));
                                 x
                             }
                         };
-                        r.status = status;
-                        r.status_at_ms = at;
+                        r.status = sc.status;
+                        r.status_at_ms = sc.at;
+                        r.turn_id = sc.turn_id;
+                        r.turn_attributed = sc.attributed;
                         r.updated_at_ms = md.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
                         asked.insert(rp);
                     }
@@ -712,6 +878,98 @@ mod tests {
         assert_eq!(line_ms("{\"timestamp\":\"2026-13-03T17:26:08"), None);
     }
 
+    // A REAL codex 0.177.4 run (2026-12-14, thread 01a277dd-0d01-…),
+    // scrubbed: tests/fixtures/codex-0177/, cut at the moments that matter.
+    // The watcher's tests read the same files through codex_tail.
+    macro_rules! fx {
+        ($n:literal) => {
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/codex-0177/", $n))
+        };
+    }
+
+    #[test]
+    fn rollout_scan_real_codex_0177() {
+        // CODE MODE: a question asked from inside an exec cell is waiting,
+        // at the cell's call; the verified_answer reopens the turn, and the
+        // file at the turn's end is idle.
+        let open = rollout_scan(fx!("exec-ask-open.jsonl"));
+        assert_eq!(open.status, "waiting");
+        assert_eq!(open.at, Some(iso_ms("2026-12-15T04:04:19").unwrap()));
+        assert_eq!(open.attributed, Some(true));
+        let done = fx!("exec-ask-answered.jsonl");
+        assert_eq!(rollout_scan(done).status, "idle");
+        let upto = |s: &str, pat: &str| -> String {
+            let i = s.find(pat).expect(pat);
+            s[..i + s[i..].find('\n').unwrap() + 1].to_string()
+        };
+        assert_eq!(rollout_scan(&upto(done, "\"verified_answer\"")).status, "busy", "answered");
+        // The cell yielding while Mack thought ("Script running with cell
+        // ID"), before any answer line: still waiting; ANOTHER cell's output
+        // saying "Script completed" is not its answer (review 2026-12-15:
+        // only the verified_answer or the ask cell's own output closes it).
+        let call = open.turn_id.clone();
+        let ask_line = open_ask_line(fx!("exec-ask-open.jsonl"));
+        let cid = ask_line.split("\"call_id\":\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        let yielded = format!(
+            "{}{{\"timestamp\":\"2026-12-15T04:04:30.000Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call_output\",\"call_id\":\"{cid}\",\"output\":\"Script running with cell ID 3\"}}}}\n",
+            fx!("exec-ask-open.jsonl")
+        );
+        assert_eq!(rollout_scan(&yielded).status, "waiting", "the cell's yield is no answer");
+        let ran_out = format!(
+            "{yielded}{{\"timestamp\":\"2026-12-15T04:04:40.000Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call_w\",\"output\":\"Script completed\"}}}}\n"
+        );
+        assert_eq!(rollout_scan(&ran_out).status, "waiting", "another cell's output");
+        let own_err = format!(
+            "{yielded}{{\"timestamp\":\"2026-12-15T04:04:41.000Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call_output\",\"call_id\":\"{cid}\",\"output\":\"Script failed\"}}}}\n"
+        );
+        assert_eq!(rollout_scan(&own_err).status, "busy", "the ask cell's own non-yield output");
+        assert!(!call.is_empty());
+        // A MENTION is no ask: in a comment, a string, or without `tools.`.
+        let body = format!("{STARTED}\n{}\n", open_ask_line(fx!("exec-ask-open.jsonl")));
+        assert_eq!(rollout_scan(&body).status, "waiting");
+        for (from, to) in [
+            ("const r = await tools.message_user__request_user_input(", "// tools.message_user__request_user_input(x)\\nconst r = f("),
+            ("const r = await tools.message_user__request_user_input(", "/* tools.request_user_input( */ const r = f("),
+            ("const r = await tools.message_user__request_user_input(", "const r = f(\\\"tools.request_user_input(\\\", "),
+            ("const r = await tools.message_user__request_user_input(", "const r = f('tools.request_user_input(', "),
+            ("const r = await tools.message_user__request_user_input(", "const r = request_user_input("),
+            ("const r = await tools.message_user__request_user_input(", "const r = await tools.message_user__request_user_input_async("),
+        ] {
+            let t = body.replacen(from, to, 1);
+            assert_ne!(t, body);
+            assert_ne!(rollout_scan(&t).status, "waiting", "{to}");
+        }
+        // ...while a real call after a comment still is one.
+        let t = body.replacen("const r = await", "// a note\\nconst r = await", 1);
+        assert_eq!(rollout_scan(&t).status, "waiting");
+        // A codex that writes no turn_attribution at all (< 0.177): unknown.
+        assert_eq!(rollout_scan(&format!("{STARTED}\n")).attributed, None);
+        // NOT A COMPACTION: /compact's own turn is busy, under a NEW turn id
+        // with no turn_attribution; the user turn before it had one.
+        let c = rollout_scan(fx!("compact-running.jsonl"));
+        assert_eq!((c.status.as_str(), c.attributed), ("busy", Some(false)));
+        let first = rollout_scan(&upto(fx!("compact-running.jsonl"), "\"type\":\"task_complete\""));
+        assert!(first.attributed == Some(true) && first.turn_id != c.turn_id && first.status == "idle");
+        assert_eq!(rollout_scan(fx!("compact-done.jsonl")).status, "idle");
+        // A /review (codex 0.177.4, real) is an ATTRIBUTED turn (its
+        // turn_trigger null): never taken for a compaction. While it runs:
+        // busy under its own id.
+        let r = rollout_scan(fx!("review-parent.jsonl"));
+        assert_eq!((r.status.as_str(), r.attributed), ("idle", Some(true)));
+        let rr = rollout_scan(&upto(fx!("review-parent.jsonl"), "\"type\":\"task_started\""));
+        assert_eq!((rr.status.as_str(), rr.attributed), ("busy", Some(true)));
+        // A background terminal or a subagent outliving its turn: the turn
+        // itself is over (idle); the hold is the gear's (codex_bg_scan).
+        for f in [fx!("bg-terminal-running.jsonl"), fx!("subagent-running.jsonl")] {
+            let s = rollout_scan(f);
+            assert_eq!((s.status.as_str(), s.attributed), ("idle", Some(true)));
+        }
+    }
+
+    fn open_ask_line(s: &str) -> &str {
+        s.lines().rev().find(|l| l.contains("\"custom_tool_call\",") && l.contains("request_user_input")).unwrap()
+    }
+
     #[test]
     fn codex_record_and_records_for() {
         let base = std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -762,7 +1020,7 @@ mod tests {
         let v = c.records_for(std::slice::from_ref(&row2), &sock);
         assert_eq!(pick(&v, &row2).unwrap().status, "idle");
         // Cached: an unchanged rollout is not re-read (a planted answer stays).
-        c.rollouts.get_mut(&roll2).unwrap().1 .0 = "planted".into();
+        c.rollouts.get_mut(&roll2).unwrap().1.status = "planted".into();
         assert_eq!(pick(&c.records_for(std::slice::from_ref(&row2), &sock), &row2).unwrap().status, "planted");
         std::fs::write(&roll2, format!("{STARTED}\n{COMPLETE}\n{STARTED}\n")).unwrap();
         assert_eq!(pick(&c.records_for(std::slice::from_ref(&row2), &sock), &row2).unwrap().status, "busy", "moved: re-read");

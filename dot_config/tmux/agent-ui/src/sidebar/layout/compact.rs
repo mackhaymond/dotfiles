@@ -1725,7 +1725,7 @@ fn choose(view: &ViewModel, k: K, room: usize, top: bool, dock: bool) -> Chosen 
 
 /// The 5h window: status-right's `S`, else the first one shown.
 fn five_hours(bar: &Bar) -> Option<&Usage> {
-    bar.usage.iter().find(|u| u.label == "S").or_else(|| bar.usage.first())
+    bar.usage.iter().find(|u| u.label == "S").or_else(|| bar.usage.iter().find(|u| !u.label.starts_with("cx ")))
 }
 
 /// A thin usage bar `n` cells long: `━` filled in its pace's colour

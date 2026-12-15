@@ -398,6 +398,10 @@ pub struct Agent {
     /// (`until`). Set by [`ViewModel::build`] for a report with a span;
     /// None otherwise, and from [`Agent::from_window`] alone.
     pub kids_progress: Option<f64>,
+    /// `@agent_progress_hooked`: its Codex progress hooks are proven live
+    /// ([`crate::tmux::Window::progress_hooked`]), so a missing report reads
+    /// `?%` as on Claude Code ([`crate::progress::enforced`]).
+    pub progress_hooked: bool,
 }
 
 /// What an ex-child's card says once its parent's agent is gone
@@ -592,6 +596,7 @@ impl Agent {
             progress: w.progress.clone(),
             turn_start: w.turn_start,
             kids_progress: None,
+            progress_hooked: w.progress_hooked,
         }
     }
 
@@ -600,9 +605,10 @@ impl Agent {
     /// state stamp) and, for a parent with a span, its children's progress.
     pub fn progress_cell(&self, now: f64) -> Option<crate::progress::Cell> {
         let started = self.turn_start.filter(|&t| t > 0).or(self.since);
-        // (`?%` only where reporting is enforced: Claude Code, not a pending
+        // (`?%` only where reporting is enforced: Claude Code, or a Codex tab
+        // whose progress hooks are marked live; not a pending
         // space's claude still creating its space.)
-        let enforced = crate::progress::enforced(&self.kind, self.harness) && self.pending.is_none() && self.session != crate::tmux::PENDING;
+        let enforced = crate::progress::enforced(&self.kind, self.harness, self.progress_hooked) && self.pending.is_none() && self.session != crate::tmux::PENDING;
         // (A % runs with a turn: working with its own turn open, or its Stop
         // held for its work. A parent whose turn ended while its children
         // work shows theirs on the chip, not a missing report of its own.)

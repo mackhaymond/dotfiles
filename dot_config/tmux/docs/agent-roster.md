@@ -2522,12 +2522,16 @@ allowed or denied without going to its tab:
 
 Every path runs `answer::answer`, which sends nothing unless it is sure:
 
-1. The window (as the current snapshot has it) is a Claude agent still
-   in needs-input on a permission gate. Codex (`answer Codex prompts in its
-   tab`), Grok (`answer Grok prompts in its tab`: its approval dialog is not
-   read here either), OpenCode and unknown kinds are refused: Codex's approval overlay
-   ("Would you like to run the following command?", `› 1. Yes, proceed`)
-   has not been verified on a live pane, so its keys are not guessed.
+1. The window (as the current snapshot has it) is a Claude or Codex agent
+   still in needs-input on a permission gate. Codex's approval overlay
+   (verified on a live 0.177.4 pane) is answered only when its headline is
+   one of Codex's own and what it asks matches the card's detail: allow
+   types the digit of the single-use yes row, deny sends Esc; a question
+   picker, a stdin request or any other layout is refused (`its screen
+   shows another prompt · answer it in its tab`). After an answer the pane
+   is read again, and a queued second approval keeps the tab in needs-input
+   with a card for it. Grok (`answer Grok prompts in its tab`: its approval
+   dialog is not read here), OpenCode and unknown kinds are refused.
 2. It is the prompt the click or key saw: a chip and a menu row carry the
    prompt they drew (`answer::prompt_key`: `@agent_since` and the detail),
    and a window on another prompt by now is refused (`that prompt changed

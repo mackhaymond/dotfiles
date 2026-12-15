@@ -1,3 +1,10 @@
 #!/bin/sh
 # Use each model's advertised maximum, and run with a private backend.
+
+# Ctrl+G's editor: codex-editor is Mack's own editor, except when agent sleep or
+# refresh asks it for (or gives it) the composer's text (docs/agent-sleep.md "Drafts").
+if [ -x "$HOME/.local/bin/codex-editor" ] && [ "${VISUAL:-}" != "$HOME/.local/bin/codex-editor" ]; then
+    CODEX_EDITOR_REAL=${VISUAL:-${EDITOR:-}}; VISUAL=$HOME/.local/bin/codex-editor
+    export CODEX_EDITOR_REAL VISUAL
+fi
 exec python3 "$HOME/.config/tmux/scripts/codex-max-context.py" launch "$@"

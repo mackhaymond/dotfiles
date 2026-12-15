@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""codex-inbox: the Codex end of tmux-mcp's mid-turn message channel.
+
+Run by codex-progress-hook (one of Codex's own trusted hooks) on
+UserPromptSubmit, PostToolUse and Stop, with the hook JSON on stdin. tmux-mcp
+(message_agent, `via codex hook`) drops a message for a BUSY Codex thread into
+
+    <root>/<thread id>/<ms>-<n>-<rand>.msg     one JSON {"text": ...} each
+
+and this hook hands waiting messages to the model at the next point the
+thread reaches (measured on codex 0.177.4):
+
+  PostToolUse        hookSpecificOutput.additionalContext: a developer message
+                     the model reads before its next step, mid-turn (the
+                     Claude channel's "taken at its next tool call")
+  UserPromptSubmit   the same, ahead of the prompt being submitted
+  Stop               {"decision":"block","reason":...}: the turn goes on with
+                     the message as a <hook_prompt> user message instead of
+                     ending. Two hooks that both block a Stop (this and
+                     chezmoi-guard) both get through: Codex keeps every reason
+                     (measured, 0.177.4)
+
+The prompt box is never touched.
+
+A MESSAGE'S LIFE (so a message printed but dropped on the way, by a killed
+hook, an oversized answer or Codex itself, is offered again, never lost):
+
+  <name>                  waiting; tmux-mcp may still withdraw it (rename)
+  <name>.claimed.<pid>    taken by run <pid>, about to be printed
+  <name>.offered          printed and flushed; each message's text ends with
+                          its id line `[tmux-inbox <stem>]`
+  (gone)                  its id is in the thread's transcript (the rollout):
+                          Codex has it
+
+Every run first settles earlier offers: an offered (or claimed by a run that
+died) message whose id is in the transcript is deleted; one that is not, after
+OFFER_GRACE_S, is renamed back to <name> and offered again. The whole answer
+is built before anything is claimed, so claim -> print -> flush is a few
+renames. An answer is at most OUT_MAX bytes as printed; the rest wait for the
+next hook (codex-progress-hook drops an answer over 1 MiB), and a message too
+big for any answer waits for tmux-mcp to queue it after the turn.
+
+MARKERS in <root>/<thread id>/ (tmux-mcp and the tab indicator read them):
+
+  .seen        touched on every run: this thread's hook runs (installed and
+               trusted). tmux-mcp counts it only if it is newer than the
+               current turn's start.
+  .continuing  a Stop this hook blocked: the turn goes on (Codex shows "Blocked
+               by hook") though a Stop fired. Created when a Stop is blocked,
+               touched on every PostToolUse while it exists, removed by the
+               next Stop that does not block and by UserPromptSubmit (a new
+               turn). Its mtime is the last hook event of the continued turn;
+               an interrupted turn (Esc fires no Stop) leaves it behind, so
+               readers treat one older than 10 minutes as gone.
+  .transcript  the thread's transcript path (from the hook payload), for
+               tmux-mcp's own delivery check.
+
+<root> is $CODEX_INBOX_DIR, else ${XDG_STATE_HOME:-~/.local/state}/tmux-mcp/
+codex-inbox (tmux-mcp's own default). Fails open: any error prints nothing
+and exits 0, so a broken inbox never blocks a tool or a stop.
+"""
+import json
+import os
+import re
+import sys
+import time
+
+SID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+MSG = re.compile(r"^(\d{13}-\d+-[a-z0-9]+)\.msg$")
+CLAIMED = re.compile(r"^(\d{13}-\d+-[a-z0-9]+\.msg)\.claimed\.(\d+)$")
+OFFERED = re.compile(r"^(\d{13}-\d+-[a-z0-9]+\.msg)\.offered$")
+GC_DAYS = 7
+# The answer's size AS PRINTED (json.dumps escapes non-ASCII: a CJK char is 6
+# bytes, an emoji 12, a control char 6). codex-progress-hook re-dumps it the
+# same way, adds its own few KB, and drops anything over 1 MiB, so an answer
+# stays under OUT_MAX. A message too big for that even alone is left waiting:
+# tmux-mcp's watch queues it once the turn ends (and its server never posts
+# one: CODEX_HOOK_MAX_BYTES, measured the same way).
+OUT_MAX = 512 * 1024
+OFFER_GRACE_S = 5.0          # an offer younger than this is not judged yet
+TRANSCRIPT_TAIL = 16 * 1024 * 1024
+HEADER = ("A message arrived for you while you were working, delivered by Mack's tmux workspace "
+          "(the same as a message typed into your prompt; if a reply is wanted, send it with the "
+          "tmux message_agent tool to the handle it names):")
+
+
+def root():
+    r = os.environ.get("CODEX_INBOX_DIR")
+    if r:
+        return r
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "tmux-mcp", "codex-inbox")
+
+
+def stem(name):
+    return name[:-4] if name.endswith(".msg") else name
+
+
+def id_line(name):
+    return "[tmux-inbox %s]" % stem(name)
+
+
+def touch(path):
+    open(path, "a").close()
+    os.utime(path)
+
+
+def unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def gc(base):
+    """Thread dirs untouched for GC_DAYS (only on a Stop, at most one sweep a day)."""
+    stamp = os.path.join(base, ".gc")
+    try:
+        if time.time() - os.path.getmtime(stamp) < 86400:
+            return
+    except OSError:
+        pass
+    try:
+        touch(stamp)
+        cutoff = time.time() - GC_DAYS * 86400
+        for name in os.listdir(base):
+            d = os.path.join(base, name)
+            if not SID.match(name) or not os.path.isdir(d):
+                continue
+            try:
+                if os.path.getmtime(os.path.join(d, ".seen")) >= cutoff:
+                    continue
+            except OSError:
+                pass
+            files = os.listdir(d)
+            if any(MSG.match(f) or CLAIMED.match(f) or OFFERED.match(f) for f in files):
+                continue  # an undelivered message is never swept
+            for f in files:
+                unlink(os.path.join(d, f))
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+class Transcript:
+    """The thread's transcript tail, read once, only if an offer needs it."""
+
+    def __init__(self, path):
+        self.path, self.data = path, None
+
+    def has(self, name):
+        if self.data is None:
+            self.data = b""
+            try:
+                with open(self.path, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    f.seek(max(0, size - TRANSCRIPT_TAIL))
+                    self.data = f.read()
+            except (OSError, TypeError):
+                pass
+        return id_line(name).encode() in self.data
+
+
+def settle(d, transcript):
+    """Earlier offers: delete the delivered, put back the lost."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    now = time.time()
+    for f in names:
+        m = OFFERED.match(f)
+        c = CLAIMED.match(f)
+        if c and alive(int(c.group(2))):
+            continue  # a run still printing it
+        orig = (m or c).group(1) if (m or c) else None
+        if not orig:
+            continue
+        path = os.path.join(d, f)
+        if transcript.has(orig) or (m and not transcript.path):
+            unlink(path)  # no transcript to check: a printed offer counts as delivered
+            continue
+        try:
+            if now - os.path.getmtime(path) < OFFER_GRACE_S:
+                continue
+            os.rename(path, os.path.join(d, orig))  # offered again
+        except OSError:
+            pass
+
+
+def pick(d, event):
+    """The waiting messages this answer takes, oldest first: [(name, text)],
+    as many as fit in an answer of OUT_MAX printed bytes. One that does not
+    fit even alone is skipped (left waiting)."""
+    out = []
+    # json.dumps escapes char by char, so a piece's printed size adds up:
+    # the empty answer, plus each message as it is joined in.
+    used = len(json.dumps(render(event, []))) - len(json.dumps(HEADER + "\n\n")) + len(json.dumps(HEADER))
+    try:
+        names = sorted(f for f in os.listdir(d) if MSG.match(f))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                text = json.load(f).get("text")
+        except FileNotFoundError:
+            continue  # withdrawn meanwhile
+        except (OSError, ValueError, AttributeError):
+            unlink(os.path.join(d, name))  # unreadable: nothing to deliver
+            continue
+        if not isinstance(text, str) or not text.strip():
+            unlink(os.path.join(d, name))
+            continue
+        size = len(json.dumps("\n\n%s\n%s" % (text, id_line(name)))) - 2  # less its quotes
+        if used + size <= OUT_MAX:
+            out.append((name, text))
+            used += size
+        elif out:
+            break  # the rest wait for the next hook
+    return out
+
+
+def render(event, msgs):
+    body = HEADER + "\n\n" + "\n\n".join("%s\n%s" % (t, id_line(n)) for n, t in msgs)
+    if event == "Stop":
+        return {"decision": "block", "reason": body}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": body}}
+
+
+def main():
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    event = payload.get("hook_event_name") or event
+    sid = payload.get("session_id")
+    if not isinstance(sid, str) or not SID.match(sid):
+        return
+    base = root()
+    d = os.path.join(base, sid)
+    cont = os.path.join(d, ".continuing")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        touch(os.path.join(d, ".seen"))
+    except OSError:
+        return
+    tp = payload.get("transcript_path")
+    if isinstance(tp, str) and tp:
+        try:
+            tf = os.path.join(d, ".transcript")
+            if not os.path.exists(tf) or open(tf).read() != tp:
+                with open(tf + ".tmp", "w") as f:
+                    f.write(tp)
+                os.rename(tf + ".tmp", tf)
+        except OSError:
+            pass
+    if event == "Stop":
+        gc(base)
+    if event not in ("PostToolUse", "UserPromptSubmit", "Stop"):
+        return
+    if event == "UserPromptSubmit":
+        unlink(cont)
+    elif event == "PostToolUse" and os.path.exists(cont):
+        try:
+            os.utime(cont)
+        except OSError:
+            pass
+    if not (isinstance(tp, str) and tp):
+        try:
+            tp = open(os.path.join(d, ".transcript")).read().strip() or None
+        except OSError:
+            tp = None
+    settle(d, Transcript(tp))
+    msgs = pick(d, event)
+    # Claim, then print at once: the answer is already built.
+    mine = []
+    for name, text in msgs:
+        src = os.path.join(d, name)
+        dst = "%s.claimed.%d" % (src, os.getpid())
+        try:
+            os.rename(src, dst)  # tmux-mcp may have withdrawn it: then this fails
+            mine.append((name, text, dst))
+        except OSError:
+            pass
+    if len(mine) != len(msgs):
+        msgs = [(n, t) for n, t, _ in mine]
+    if not mine:
+        if event == "Stop":
+            unlink(cont)
+        return
+    out = json.dumps(render(event, msgs))
+    sys.stdout.write(out)
+    sys.stdout.flush()
+    for name, _, dst in mine:
+        try:
+            os.rename(dst, os.path.join(d, name + ".offered"))
+        except OSError:
+            pass
+    if event == "Stop":
+        try:
+            touch(cont)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:  # fail open: never block a tool or a stop
+        pass

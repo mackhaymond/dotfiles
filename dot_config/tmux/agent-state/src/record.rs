@@ -459,8 +459,20 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     // Claude term uses it too (8.1 case 7). Codex's busy is its rollout's
     // open turn: a Stop blocked by another Stop hook writes no task_complete,
     // so 3 s after that Stop it still reads busy (A1: the turn goes on).
+    // NOT A COMPACTION (codex 0.177, the watcher's cx_cont): /compact runs
+    // as a turn of its own (task_started with a new turn_id and no
+    // `turn_attribution`, then compacted, task_complete). A blocked Stop's
+    // turn is the very turn TE names; an open codex turn counts only when it
+    // is that turn or an attributed one. Either id unknown: as before.
+    let codex_housekeeping = h.is_some_and(|h| {
+        h.is_codex()
+            && !h.turn_id.is_empty()
+            && h.turn_attributed == Some(false)
+            && te.as_ref().is_some_and(|te| !te.id.is_empty() && te.id != "-" && te.id != h.turn_id)
+    });
     let h_busy_fresh = h.is_some()
         && hs == "busy"
+        && !codex_housekeeping
         && te.as_ref().is_none_or(|te| hat.is_some_and(|a| a > ms(te.epoch)) || now.saturating_sub(te.epoch) >= 3);
     // [A1] a blocked Stop continuing.
     let blocked_stop = s == "done" && h_busy_fresh && !gear;
@@ -1138,6 +1150,16 @@ mod tests {
         assert!(!b(&c, Some(cx("idle", 301_000))).turn.open, "codex task_complete");
         // ...and a codex H never answers for a claude window.
         assert!(!b(&p, Some(cx("busy", 301_000))).turn.open);
+        // NOT A COMPACTION (codex 0.177): a /compact after the Stop opens a
+        // turn of its own - a new turn_id with no turn_attribution. Not the
+        // blocked Stop's turn (TE names t1): no revival. The Stop's own
+        // turn still busy, or an attributed new turn, is A1 as before.
+        let turn = |id: &str, attributed: Option<bool>| HarnessRec { turn_id: id.into(), turn_attributed: attributed, ..cx("busy", 299_000) };
+        assert!(!b_at(&c, Some(turn("t9", Some(false))), 303).turn.open, "codex compaction turn");
+        assert!(b_at(&c, Some(turn("t1", Some(false))), 303).turn.open, "codex blocked Stop, same turn");
+        assert!(b_at(&c, Some(turn("t9", Some(true))), 303).turn.open, "codex attributed new turn");
+        assert!(b_at(&c, Some(turn("", Some(false))), 303).turn.open, "turn id unknown: as before");
+        assert!(b_at(&c, Some(turn("t9", None)), 303).turn.open, "a codex that writes no attribution: as before");
     }
 
     #[test]

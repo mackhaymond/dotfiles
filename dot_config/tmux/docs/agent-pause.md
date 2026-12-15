@@ -652,10 +652,11 @@ For each target in `limited.json`:
        session reading, which proves nothing.
 
    `resets_at` 0 is **never** eligible by itself (every Grok limit: only
-   Mack resumes it). `codex` and `grok` targets go by the clock only
-   (`cswap_blind`: cswap swaps Claude accounts). A target already lifted
-   stays eligible until a re-mark. `dry-run` names the rule (`reset`,
-   `pool`, `switch`, `lifted`).
+   Mack resumes it). `grok` targets go by the clock only, and none of
+   cswap's rules apply to `codex` (`cswap_blind`: cswap swaps Claude
+   accounts); codex has its own pool and early rules (*Codex tabs* below).
+   A target already lifted stays eligible until a re-mark. `dry-run` names
+   the rule (`reset`, `pool`, `early`, `switch`, `lifted`).
 4. **Graces.** The whole tick waits while `now - kern.waketime < 30 s` (the
    later of `kern.waketime` and `kern.boottime`, as the sidebar reads them):
    the network is still coming up. A target is skipped unless its host
@@ -869,6 +870,102 @@ itself, and the clock said 5:02 PM. Nothing fired. The early rule covers it:
   settled. One `limit-tick` every 5 min while
   a limit holds; a false lift re-marks as usual and counts toward
   `LIMIT_MAX_ATTEMPTS`.
+
+### Codex tabs
+
+Codex gets the same three ways out as Claude: another login, an early reset,
+the clock. The pieces:
+
+| piece | source (chezmoi) |
+|---|---|
+| login pool | `dot_local/bin/executable_codex-pool` (state `~/.local/state/codex-pool/`, view `~/.cache/codexbar-tmux/codex-pool.json`) |
+| limit entry point, restart | `dot_local/bin/executable_codex-limit` |
+| the hook-in | `agent-core-lib.sh`'s `codex_limit_hit WIN RESETS_AT TURN_ID ROLLOUT` (indicator Stop and watcher), detached |
+| tests | `dot_config/tmux/tests/test_codex_pool.py` |
+
+- **The pool** (`codex-pool list | add NAME | use NAME | next | reserve NAME
+  PCT|off | remove NAME`). A saved login is a byte copy of
+  `~/.codex/auth.json` (0600, the dir 0700); nothing ever prints a token
+  (identities come from the id_token's claims). A swap first saves the live
+  bytes into the profile of that account (rotated refresh tokens survive),
+  or into a new profile named after its email when it is in none, and into
+  `backups/` (last 8); then writes the new file beside the live one and
+  renames it over (atomic) and reads it back. `next` picks the saved login
+  with the most room, honouring a reserve like cswap's fork (`--allow-reserve`
+  lifts it); with one login it says there is nothing to swap and exits 3.
+- **Usage per login**, with no polling of its own: the publisher's codex block
+  (`usage.json`, the endpoint through CodexBar, now on Claude's 15-min clock,
+  `@codexbar_codex_stale_after_seconds`) and every rollout `token_count`'s
+  `rate_limits` (read incrementally), folded in by `codex-pool sync`, which
+  the usage `--tick` spawns at most once a minute, and only when something
+  changed (a Codex running, auth.json, the raw codex answer or a rollout
+  newer than the last sync; builtins, no fork), else every 30 min. A
+  reading belongs to the login whose same window resets at the same moment,
+  else to the live one once a switch has settled (60 s); an endpoint reading
+  for an email two logins share goes to the one live when it was fetched. A
+  reset window counts as 0. `next` (and a limit hit, for a login with no
+  reading) may fetch a saved login once through `codexbar` with a private
+  `CODEX_HOME` copy, never one a running Codex is on.
+- **Which login a process is on**: the pool keeps a history of live-login
+  changes (its own swaps, and `codex login` by hand, dated by the file's
+  mtime); a process is on the login that was live when it started, however
+  many swaps came since.
+- **A running Codex never sees a swap**: codex-rs caches its auth and reloads
+  it only on a 401, and only for the account it started with (login/src/auth
+  /manager.rs: "External modifications to stored credentials will NOT be
+  observed until reload() is called explicitly"). Its token refresh reloads
+  the file first and skips when the account changed ("Skipping token refresh
+  because auth changed after guarded reload", in the 0.177.4 binary), so a
+  tab on X does not write X over Y, except in the moment between that reload
+  and its write: a file back on the login just swapped away from, within
+  5 min, is put back (X's new tokens kept in its profile). So a tab moves to
+  another login only by a restart: `codex-limit restart W` (SIGTERM to the
+  pane's own Codex only, its pid checked on the pane's terminal and named
+  codex or node; then ` clear; cd <cwd> && <resume>` typed at its shell as
+  agent-refresh's `type_line` types: one guarded tmux command, `stty sane`
+  first, C-c, the line once the shell reads its prompt; closed-tabs.sh's
+  resume line with model and effort). A composer draft rides along, read
+  byte for byte before the kill and put back into the new composer through
+  agent-refresh.sh's `_codex_draft` (Ctrl+G and codex-editor, as a codex
+  sleep carries one; kept in `~/.local/state/codex-pool/drafts/` and Mack
+  told if it cannot go back). Refused on a draft that cannot be read whole
+  (a codex not started with codex-editor), copy mode, while Mack typed in
+  that pane in the last 20 s, when the live login has no room either, and
+  while agent-refresh holds its lock, has the tab in its journal or the tab
+  is asleep: the restart takes agent-refresh's lock for its whole length,
+  so a sleep, a version refresh and a limit restart never meet in one tab
+  (agent-refresh's `holder_ours` counts a codex-limit holder as live). The
+  resume line is journaled before the kill: a restart cut short leaves the
+  tab at its shell, and the next one types it. `--wait` returns once the
+  new process registered and drew its composer (0.177 frames it in rules).
+- **On a limit**: `codex-limit hit` records the login the tab ran on
+  (`tabs[<window>].account` in codex-pool.json, from the history), marks that
+  login full until the reset, and, when it is the live one, swaps to the
+  saved login with the most room (logins with no reading fetched first; one
+  CodexBar cannot read is tried last). Then `limit-add` and `limit-tick`.
+  A hit that finds the pool busy exits 0 anyway; the next `codex-limit tick`
+  adopts every codex window marked limited that no hit recorded. After a
+  swap, `codex-limit sweep` restarts the idle Codex tabs still on the old
+  login (Mack not typing, a draft carried along; 2 tries a tab, 1 h), rerun
+  by the tick and the usage `--tick` while some are left.
+- **Eligible, `pool`** (`codex_eligible`): another login is live and has at
+  least 2 points of room. `limit_send` then runs `codex-limit restart
+  <pane> --wait --if-stale` before the RESUME (no restart when the process
+  already started after the last switch); a refused or failed restart sends
+  nothing and is retried after the backoff, like a refused delivery.
+- **Eligible, `early`**: the tab's own login is live, an endpoint reading
+  taken after the limit (within `USAGE_FRESH`) shows room, and the reset is
+  more than `LIMIT_MATCH` away. Plain RESUME, no restart.
+- **When to look** (`codex_due`): while the tab's login is live, every
+  `LIMIT_EARLY_POLL` for the first 30 min of the wait, then every 30 min, and
+  at a saved login's reset + `POOL_GRACE`. Each `limit-tick` with a codex
+  target runs `codex-limit tick` first: `sync`; a swap when a saved login has
+  room again; and a fresh endpoint reading for the live login
+  (`codex-pool refresh-live`) on the same back-off, doubled on battery, never
+  while the publisher's own reading is younger. `limit_send` gives a restart
+  600 s (one can take ~370 s when it carries a draft).
+- Codex has no Remote Control bridge, so cswap-rc-revive has no Codex half:
+  the restart above is the whole revival.
 
 ### The limit dialog
 

@@ -41,10 +41,13 @@ class AgentProgress(unittest.TestCase):
         self.name = "ap-" + uuid.uuid4().hex[:8]
         self.base = {k: v for k, v in os.environ.items()
                      if k not in ("TMUX", "TMUX_PANE", "CODEX_THREAD_ID", "CUA_AGENT_ID", "AGENT_ROLE",
-                                  "AGENT_PROGRESS_LOG")}
+                                  "AGENT_PROGRESS_LOG", "TMUX_MCP_AGENT_TIME", "AGENT_PROGRESS_AGENT_TIME_S")}
         # UTF-8 for every tmux client here: under a C locale tmux prints a
         # non-ASCII label as "_" (an artifact of reading it back, not the CLI).
-        self.base.update(HOME=str(self.home), TMUX_TMPDIR=str(self.tmpdir), LC_ALL="en_US.UTF-8")
+        # No agent-time here (tests/localbin/test_agent_progress.py has its
+        # answers): the typed ETR is used and the CLI says why.
+        self.base.update(HOME=str(self.home), TMUX_TMPDIR=str(self.tmpdir), LC_ALL="en_US.UTF-8",
+                         AGENT_TIME_BIN=str(self.tmp / "no-agent-time"))
         self.socket = None
         self.addCleanup(self.cleanup)
         r = self.tm("new-session", "-d", "-s", "main", "-n", "agent", "-P", "-F",
@@ -93,14 +96,16 @@ class AgentProgress(unittest.TestCase):
         r = self.run_cli("--etr=5", "40", "running", "tests")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout.strip().split("\n")
-        self.assertEqual(out, ["progress 40%, ~5m left: running tests on " + self.awin])
+        self.assertEqual(out, ["progress 40%, ~5m left (your etr; agent-time: agent-time not installed): "
+                               "running tests on " + self.awin])
         pct, epoch, rest = self.opt(self.awin).split(" ", 2)
         self.assertEqual(pct, "40")
         self.assertGreaterEqual(int(epoch), before)
         self.assertEqual(rest, "1700000000 - running tests")
         self.assertEqual(self.log_lines(), [{
             "ts": int(epoch), "win": self.awin, "pane": self.apane, "sid": SID, "harness": "claude",
-            "pct": 40, "until": None, "etr": 5, "label": "running tests", "via": "cli"}])
+            "pct": 40, "until": None, "etr": 5, "etr_typed": 5, "etr_src": "typed",
+            "label": "running tests", "via": "cli"}])
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
 
     def test_from_pty_shell_lands_on_agent_tab(self):
@@ -133,7 +138,8 @@ class AgentProgress(unittest.TestCase):
         r = self.run_cli("60", "wiring", "--etr", "12.4")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.opt(self.awin, "@agent_progress_seed"), "")
-        self.assertEqual(r.stdout, "progress 60%%, ~12m left: wiring on %s\n" % self.awin)
+        self.assertEqual(r.stdout, "progress 60%%, ~12m left (your etr; agent-time: agent-time not installed): "
+                                   "wiring on %s\n" % self.awin)
         epoch = int(self.opt(self.awin).split(" ")[1])
         self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), str(epoch + 12 * 60))
         # --etr=MIN, after the label, half up, a trailing "m"; over a day is a
@@ -156,11 +162,13 @@ class AgentProgress(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.opt(self.awin), r"^65 \d+ 1700000000 - a;$")
         self.assertNotEqual(self.opt(self.awin, "@agent_progress_eta"), "")
-        # No --etr: refused (it is required), the last report and its deadline stand.
+        # No --etr and no agent-time to ask: refused, the last report and its
+        # deadline stand.
         eta = self.opt(self.awin, "@agent_progress_eta")
         r = self.run_cli("70", "no estimate")
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("--etr MIN is required", r.stderr)
+        self.assertIn("no task tracked by agent-time for this tab (agent-time: agent-time not installed) "
+                      "and no --etr given; pass --etr MIN", r.stderr)
         self.assertRegex(self.opt(self.awin), r"^65 ")
         self.assertEqual(self.opt(self.awin, "@agent_progress_eta"), eta)
         self.assertEqual([l["etr"] for l in self.log_lines()], [12, 13, 95, 1440, 1, 1, 3])

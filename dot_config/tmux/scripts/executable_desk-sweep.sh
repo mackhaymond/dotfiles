@@ -596,10 +596,12 @@ judge() {
     fi
     # AGENT SLEEP (agent-sleep.sh): a sleeping tab (agent-status `asleep` set,
     # no live agent: `alive` not 1) shows the sleep viewer, which has no
-    # prompt box, and holds no draft by construction (sleep refuses a tab
-    # with one). Its box is not read: the usual rules above close it, and
-    # closed-tabs.sh takes its conversation from the sleep record. One whose
-    # agent is back (alive) gets the box check like any.
+    # prompt box, and holds no draft (a draft a claude, abby or codex sleep
+    # carried waits in agent-refresh's drafts/, and is handed to Mack with a
+    # toast once its record goes: draft_strays). Its box is not read: the
+    # usual rules above close it, and closed-tabs.sh takes its conversation
+    # from the sleep record. One whose agent is back (alive) gets the box
+    # check like any.
     if [ -n "$asleep" ] && [ "$alive" != 1 ]; then
         J_CLOSE=1 J_WHY="idle $(dur "$J_IDLE")"
         return

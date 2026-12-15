@@ -302,9 +302,12 @@ impl Tmux {
 /// every pane's `pane_current_command`, sanitized at the source, so plain):
 /// the library's AGENT SLEEP liveness test for the harnesses with no
 /// session file (a sleeping codex tab's pane runs the viewer; a woken one,
-/// codex), read only by [`crate::status`].
+/// codex), read only by [`crate::status`]. Last of all `progress_hooked`
+/// (`@agent_progress_hooked`: codex-progress-hook's mark that a Codex tab's
+/// progress hooks are live, so its missing report reads `?%`:
+/// [`Window::progress_hooked`], [`crate::progress::enforced`]).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 75] = [
+pub const FIELDS: [&str; 76] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -314,6 +317,7 @@ pub const FIELDS: [&str; 75] = [
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
     "asleep", "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle", "pane_cmds",
+    "progress_hooked",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -335,7 +339,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 75] = [
+pub const FORMATS: [&str; 76] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -351,7 +355,7 @@ pub const FORMATS: [&str; 75] = [
     "#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}", "#{@agent_bg_owner}",
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
     "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
-    "#{@agent_progress_seed}", "#{@agent_settle}", agent_state::tmux::PANE_CMDS,
+    "#{@agent_progress_seed}", "#{@agent_settle}", agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -498,12 +502,12 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 74, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 76, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
 /// instead of status-right, read in the same one call (no script runs).
-pub const STATUS_FORMATS: [&str; 44] = [
+pub const STATUS_FORMATS: [&str; 52] = [
     "#{client_key_table}", "#{@sidebar_open}", "#{@sidebar_pids}", "#{@resurrect_stale}",
     "#{@codex_session_text}", "#{@codex_session_color}", "#{@codex_weekly_text}", "#{@codex_weekly_color}",
     "#{@codex_scoped_icon}", "#{@codex_scoped_text}", "#{@codex_scoped_color}", "#{@codex_account_label}",
@@ -558,6 +562,15 @@ pub const STATUS_FORMATS: [&str; 44] = [
     // wezterm.lua's STRIP_COMPACT_COLS / STRIP_RAIL_COLS): a full sidebar
     // drawn at one of them is mid-switch, not a full width to publish.
     "#{@sidebar_cols_compact}", "#{@sidebar_cols_rail}",
+    // OpenAI Codex's usage (codex-pool sync --publish, GLOBALs; "" = no
+    // data): its short (5 h) and long (weekly) windows, each percent used,
+    // percent the pace expects by now and its reset epoch; whether the
+    // reading is stale ("1": older than 30 min, or none) and whether Codex
+    // is worth showing at all ("1": used in the last 6 h, the default
+    // harness, or a Codex tab waiting on its limit). [`Status::oai`].
+    "#{@oai_session_used}", "#{@oai_session_expected}", "#{@oai_session_resets}",
+    "#{@oai_weekly_used}", "#{@oai_weekly_expected}", "#{@oai_weekly_resets}",
+    "#{@oai_stale}", "#{@oai_show}",
 ];
 
 /// One usage window's numeric options (`@codex_<w>_used`, `_expected`,
@@ -649,6 +662,14 @@ pub struct Status {
     /// ([`crate::sidebar::status::cols_full_value`]).
     pub sidebar_cols_compact: String,
     pub sidebar_cols_rail: String,
+    /// OpenAI Codex's usage meters' numbers (`@oai_session_*`,
+    /// `@oai_weekly_*`: used, expected, resets; `delta` and `members`
+    /// stay ""): its 5 h window, its weekly one.
+    pub oai: [Meter; 2],
+    /// `@oai_stale`, raw: "1" the Codex reading is old or missing.
+    pub oai_stale: String,
+    /// `@oai_show`, raw: "1" Codex is worth a meter now ([`Status::oai_shown`]).
+    pub oai_show: String,
 }
 
 impl Status {
@@ -694,7 +715,20 @@ impl Status {
             kept_ask_days: f(41),
             sidebar_cols_compact: f(42),
             sidebar_cols_rail: f(43),
+            oai: [0, 1].map(|k| {
+                let at = 44 + 3 * k;
+                Meter { used: f(at), expected: f(at + 1), resets: f(at + 2), ..Meter::default() }
+            }),
+            oai_stale: f(50),
+            oai_show: f(51),
         }
+    }
+
+    /// OpenAI Codex's meters are drawn: `@oai_show` is "1" (trimmed). The
+    /// windows with no number are dropped on their own
+    /// ([`crate::sidebar::status`]).
+    pub fn oai_shown(&self) -> bool {
+        self.oai_show.trim() == "1"
     }
 
     /// The width mode the client's current window shows
@@ -709,6 +743,13 @@ impl Status {
     pub fn no_session_limit(&self) -> bool {
         self.session_limit.trim() == "0"
     }
+}
+
+/// `@agent_progress_hooked` (raw) is the mark of session `sid` (the
+/// window's `@agent_session_id`, trimmed; empty: no session, no mark).
+pub fn hooked_by(mark: &str, sid: &str) -> bool {
+    let mut w = mark.split_whitespace();
+    !sid.is_empty() && w.next().is_some_and(|e| e.bytes().all(|b| b.is_ascii_digit())) && w.next() == Some(sid) && w.next().is_none()
 }
 
 /// The holding session for parked tabs (agent-roster.py `HOLD`).
@@ -830,6 +871,15 @@ pub struct Window {
     /// recommendation, as published for it ([`crate::view::SettleRec`]);
     /// "" when unset.
     pub settle: String,
+    /// `@agent_progress_hooked` ("<epoch> <session id>") names this
+    /// window's own Codex session (`@agent_session_id`, non-empty):
+    /// codex-progress-hook marked this tab's Codex hooks live (tmux-mcp asks
+    /// for it on the session's first tool event of each turn; its SessionEnd
+    /// unsets it), so reporting is enforced there
+    /// ([`crate::progress::enforced`]). A mark of another session (a Codex
+    /// that died without its SessionEnd, the window's agent since replaced)
+    /// or of the old format (an epoch alone) counts as none.
+    pub progress_hooked: bool,
     /// `@pending_space`: the space number a pending space's claude holds
     /// (digits, no leading zero; None when unset or junk). Only counts in
     /// the [`PENDING`] session ([`Window::is_pending`]).
@@ -1017,6 +1067,7 @@ impl Window {
             kept: Some(p[68].trim()).filter(|s| !s.is_empty()).map(|s| num(s).unwrap_or(0)),
             kept_asked: num(p[69].trim()),
             settle: p[73].trim().into(),
+            progress_hooked: hooked_by(&p[75], p[35].trim()),
             pending_space: parse_slot(p[37].trim()),
             pending_request: p[38].into(),
             pending_color: p[39].trim().into(),
@@ -1353,7 +1404,7 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 5], FORMATS[FIELDS.len() - 5]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("progress_eta", "#{@agent_progress_eta}"));
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
@@ -1361,7 +1412,7 @@ pub(crate) mod tests {
         // Its seed mark, `@agent_progress_seed`, rides last but one (before
         // `@agent_settle`) and on the report too: `1` a seed; anything else
         // (unset) a real report.
-        assert_eq!((FIELDS[FIELDS.len() - 3], FORMATS[FIELDS.len() - 3]), ("progress_seed", "#{@agent_progress_seed}"));
+        assert_eq!((FIELDS[FIELDS.len() - 4], FORMATS[FIELDS.len() - 4]), ("progress_seed", "#{@agent_progress_seed}"));
         let s = |p: &str, seed: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_seed", seed)])).unwrap().progress;
         assert_eq!(s("0 1000 900 -", "1").map(|r| r.seed), Some(true));
         assert_eq!(s("0 1000 900 -", " 1 ").map(|r| r.seed), Some(true));
@@ -1475,7 +1526,7 @@ pub(crate) mod tests {
         assert_eq!((w.session.as_str(), w.label.as_str()), ("日本", "🫠 x\tz"));
     }
 
-    /// A row from an older format (71 fields, before `progress_seed`; 70, before `turn_next`; 69, before `progress_eta`; 57,
+    /// A row from an older format (75 fields, before `progress_hooked`; 71, before `progress_seed`; 70, before `turn_next`; 69, before `progress_eta`; 57,
     /// before `progress` and
     /// `turn_start`; 56, before `snooze_back`; 53,
     /// before `spawn_task`,
@@ -1489,11 +1540,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 75);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 76] {
+        assert_eq!(FIELDS.len(), 76);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 77] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 75].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 76].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1575,14 +1626,27 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 7], FORMATS[FIELDS.len() - 6]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((FORMATS[FIELDS.len() - 8], FORMATS[FIELDS.len() - 7]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
         assert_eq!((w(""), w("1792418628"), w(" 12 "), w("yes")), (None, Some(1_792_418_628), Some(12), Some(0)));
-        // `@agent_settle` rides last but one (before `pane_cmds`), trimmed.
-        assert_eq!(FORMATS[FIELDS.len() - 2], "#{@agent_settle}");
-        assert_eq!((FIELDS[FIELDS.len() - 1], FORMATS[FIELDS.len() - 1]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
+        // `@agent_settle` rides before `pane_cmds`, trimmed; then, last of
+        // all, `@agent_progress_hooked`: true only as "<epoch> <the window's
+        // @agent_session_id>".
+        assert_eq!(FORMATS[FIELDS.len() - 3], "#{@agent_settle}");
+        assert_eq!((FIELDS[FIELDS.len() - 2], FORMATS[FIELDS.len() - 2]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
+        assert_eq!((FIELDS[FIELDS.len() - 1], FORMATS[FIELDS.len() - 1]), ("progress_hooked", "#{@agent_progress_hooked}"));
+        let h = |v: &str, sid: &str| {
+            Window::parse(&row("main", 1, "@1", &[("progress_hooked", v), ("session_id", sid)])).unwrap().progress_hooked
+        };
+        assert!(h("1792418628 01a2-x", "01a2-x") && h(" 1792418628  01a2-x ", " 01a2-x "));
+        // Another session's mark (a dead Codex's, a subagent's), the old
+        // epoch-only format, no session, junk: none.
+        for (v, sid) in [("1792418628 01a2-x", "01a2-y"), ("1792418628", "01a2-x"), ("1792418628 01a2-x", ""), ("", ""),
+            ("", "01a2-x"), ("x 01a2-x", "01a2-x"), ("1792418628 01a2-x more", "01a2-x")] {
+            assert!(!h(v, sid), "{v:?} {sid:?}");
+        }
         let s = |v: &str| Window::parse(&row("main", 1, "@1", &[("settle", v)])).unwrap().settle;
         assert_eq!((s("").as_str(), s(" park ").as_str()), ("", "park"));
         assert_eq!(STATUS_FORMATS[41], "#{@kept_ask_days}");
@@ -1603,6 +1667,30 @@ pub(crate) mod tests {
         assert_eq!(old.status.sidebar_view, "");
     }
 
+    /// OpenAI Codex's usage rides last in the client row (44..52), guarded:
+    /// its two meters' used / expected / resets, then `@oai_stale` and
+    /// `@oai_show`.
+    #[test]
+    fn oai_fields() {
+        assert_eq!(&STATUS_FORMATS[44..], ["#{@oai_session_used}", "#{@oai_session_expected}", "#{@oai_session_resets}",
+            "#{@oai_weekly_used}", "#{@oai_weekly_expected}", "#{@oai_weekly_resets}", "#{@oai_stale}", "#{@oai_show}"]);
+        assert!(client_fmt().ends_with(&guarded("#{@oai_show}")));
+        let mut f: Vec<String> = ["", CLIENT_TAG, "/dev/x", "@1", "main", "on", "", "", "1"].map(String::from).to_vec();
+        f.extend((0..STATUS_FORMATS.len()).map(|i| match i {
+            44 => "12".into(), 45 => "9".into(), 46 => "1800000000".into(),
+            47 => "40".into(), 48 => "".into(), 49 => "1800500000".into(),
+            50 => "0".into(), 51 => " 1 ".into(),
+            _ => String::new(),
+        }));
+        let st = Client::parse(&f.join("\x1f")).unwrap().status;
+        assert_eq!((st.oai[0].used.as_str(), st.oai[0].expected.as_str(), st.oai[0].resets.as_str()), ("12", "9", "1800000000"));
+        assert_eq!((st.oai[1].used.as_str(), st.oai[1].expected.as_str(), st.oai[1].resets.as_str()), ("40", "", "1800500000"));
+        assert_eq!((st.oai_stale.as_str(), st.oai_shown()), ("0", true));
+        // An older row (none of them): nothing shown.
+        let st = Client::parse("\x1fclient\x1f/dev/x\x1f@1\x1fmain\x1f\x1f\x1f\x1f1").unwrap().status;
+        assert!(!st.oai_shown() && st.oai[0].used.is_empty());
+    }
+
     /// The width mode's two fields (37, 38), then the full width the hop
     /// pre-size reads (39): the client's current
     /// window's pin, guarded like any user option, and the wide flag, a
@@ -1611,9 +1699,9 @@ pub(crate) mod tests {
     #[test]
     fn mode_fields() {
         assert_eq!((STATUS_FORMATS[37], STATUS_FORMATS[38]), ("#{@sidebar_mode_pin}", WIDE_FORMAT));
-        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 44));
+        assert_eq!((STATUS_FORMATS[39], STATUS_FORMATS.len()), ("#{@sidebar_cols_full}", 52));
         assert_eq!(guarded(WIDE_FORMAT), WIDE_FORMAT);
-        assert!(client_fmt().ends_with(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}", guarded("#{@sidebar_mode_pin}"),
+        assert!(client_fmt().contains(&format!("{}\x1f{WIDE_FORMAT}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f", guarded("#{@sidebar_mode_pin}"),
             guarded("#{@sidebar_cols_full}"), guarded("#{@sidebar_view}"), guarded("#{@kept_ask_days}"),
             guarded("#{@sidebar_cols_compact}"), guarded("#{@sidebar_cols_rail}"))));
         let parse = |pin: &str, wide: &str| {
@@ -1665,7 +1753,7 @@ pub(crate) mod tests {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
             "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}",
             "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}", "#{@agent_settle}",
-            agent_state::tmux::PANE_CMDS]
+            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

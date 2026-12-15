@@ -36,9 +36,10 @@
 //!   `~35%`  a SEED, no report yet: the % its ETR's clock implies (dim;
 //!           see THE SEED below)
 //!   `   ⋯`  no report yet, the turn under 60 s old; or a harness that
-//!           cannot be made to report (not Claude Code), however old
+//!           cannot be made to report (not Claude Code, nor a Codex tab
+//!           whose hooks are marked live), however old
 //!   `  ?%`  no report yet, past that, on a harness that can (the warning
-//!           colour)
+//!           colour; [`enforced`])
 //!   ` 42%`  asking (needs-input): the last number, frozen, never dimmed
 //!   `   ✓`  done
 //! ```
@@ -359,13 +360,22 @@ pub fn etr(cell: Option<Cell>, report: Option<&Report>, now: f64) -> Option<Etr>
     }
 }
 
-/// Reporting can be ENFORCED on this agent (Unit C's hooks are Claude
-/// Code's): its `@agent_kind` is `claude` (Claude Code's own hooks set it)
-/// and its harness ([`crate::model::Harness::of`]) is `claude` or `abby`
-/// (abby runs Claude Code: its kind is `claude`, `@agent_harness` names
-/// it). Codex, opencode, grok, copilot, agy and anything unknown: not.
-pub fn enforced(kind: &str, harness: crate::model::Harness) -> bool {
-    kind.trim() == "claude" && matches!(harness.name(), "claude" | "abby")
+/// Reporting can be ENFORCED on this agent (tmux-mcp's progress hooks
+/// remind it, then refuse one call): its `@agent_kind` is `claude` (Claude
+/// Code's own hooks set it) and its harness ([`crate::model::Harness::of`])
+/// is `claude` or `abby` (abby runs Claude Code: its kind is `claude`,
+/// `@agent_harness` names it); or it is Codex (kind `codex`, harness
+/// `codex`) and `hooked`: `@agent_progress_hooked`, which codex-progress-hook
+/// sets only once its hooks have run (Codex runs a hook only after Mack
+/// trusts it, so an untrusted tab stays exempt), naming the window's current
+/// Codex session ([`crate::tmux::hooked_by`]). Opencode, grok, copilot,
+/// agy, an unmarked Codex and anything unknown: not.
+pub fn enforced(kind: &str, harness: crate::model::Harness, hooked: bool) -> bool {
+    match kind.trim() {
+        "claude" => matches!(harness.name(), "claude" | "abby"),
+        "codex" => hooked && harness.name() == "codex",
+        _ => false,
+    }
 }
 
 /// A parent's children's mean progress (0..=1) for its span: its TAB
@@ -658,25 +668,40 @@ mod tests {
     }
 
     /// `?%` only where reporting is enforced: Claude Code (abby too, which
-    /// runs it); every other harness, an unknown one, a pending space's
-    /// claude: `⋯`.
+    /// runs it) and a Codex tab marked hooked; every other harness, an
+    /// unknown one, an unmarked Codex, a pending space's claude: `⋯`.
     #[test]
-    fn only_claude_code_is_flagged() {
+    fn only_enforced_harnesses_are_flagged() {
         use crate::model::Harness;
-        assert!(enforced("claude", Harness::of("", "claude")));
-        assert!(enforced(" claude ", Harness::of("abby", "claude")));
-        for (h, k) in [("", "codex"), ("", "opencode"), ("", "grok"), ("copilot", ""), ("agy", ""), ("", ""), ("", "mystery"),
-            ("agy", "claude"), ("codex", "claude")] {
-            assert!(!enforced(k, Harness::of(h, k)), "{h:?} {k:?}");
+        for hooked in [false, true] {
+            assert!(enforced("claude", Harness::of("", "claude"), hooked));
+            assert!(enforced(" claude ", Harness::of("abby", "claude"), hooked));
+            for (h, k) in [("", "opencode"), ("", "grok"), ("copilot", ""), ("agy", ""), ("", ""), ("", "mystery"),
+                ("agy", "claude"), ("codex", "claude"), ("opencode", "codex")] {
+                assert!(!enforced(k, Harness::of(h, k), hooked), "{h:?} {k:?} {hooked}");
+            }
         }
-        let at = |kind: &str, harness: &str| {
-            let w = Window::parse(&row("main", 1, "@1", &[("state", "running"), ("kind", kind), ("harness", harness), ("turn_start", "100")])).unwrap();
+        assert!(enforced("codex", Harness::of("", "codex"), true));
+        assert!(enforced(" codex", Harness::of("codex", "codex"), true));
+        assert!(!enforced("codex", Harness::of("", "codex"), false));
+        let at = |kind: &str, harness: &str, hooked: &str| {
+            let w = Window::parse(&row("main", 1, "@1", &[("state", "running"), ("kind", kind), ("harness", harness),
+                ("turn_start", "100"), ("progress_hooked", hooked), ("session_id", "01a2-x")])).unwrap();
             crate::view::Agent::from_window(&w, false, None, 1000.0).progress_cell(1000.0)
         };
-        assert_eq!(at("claude", ""), Some(Cell::Unknown));
-        assert_eq!(at("claude", "abby"), Some(Cell::Unknown));
+        assert_eq!(at("claude", "", ""), Some(Cell::Unknown));
+        assert_eq!(at("claude", "abby", ""), Some(Cell::Unknown));
         for (k, h) in [("codex", ""), ("opencode", ""), ("grok", ""), ("", "copilot"), ("", "agy"), ("", "")] {
-            assert_eq!(at(k, h), Some(Cell::Starting), "{k:?} {h:?}");
+            assert_eq!(at(k, h, ""), Some(Cell::Starting), "{k:?} {h:?}");
+        }
+        // A Codex tab whose hooks ran: `?%` past the first minute, as Claude.
+        assert_eq!(at("codex", "", "1792418628 01a2-x"), Some(Cell::Unknown));
+        // Another session's mark (a dead Codex's) or the old format: exempt.
+        assert_eq!(at("codex", "", "1792418628 01a2-old"), Some(Cell::Starting));
+        assert_eq!(at("codex", "", "1792418628"), Some(Cell::Starting));
+        // The mark on another harness's window changes nothing.
+        for (k, h) in [("opencode", ""), ("grok", ""), ("", "copilot"), ("", "agy")] {
+            assert_eq!(at(k, h, "1 01a2-x"), Some(Cell::Starting), "{k:?} {h:?}");
         }
     }
 
