@@ -42,7 +42,8 @@ Jump	⌥W 0	Snooze this tab (same as ⌃S Z)	jump	0	1h · 3h · evening · tomor
 Jump	⌥W ,	Sleep this agent tab; on a sleeping one, wake it	jump	,	asleep: its process ends to free memory, the tab keeps its place, letter and pin, 󰒲 on it · idle 2h+ tabs sleep on their own · refused while working, with a draft or kids
 Jump	⌘ + ⌘	Appshot: front window into your agent tab's box			unsent; from a shell, the agent tab you were last in; any app (CuaNotch)
 Jump	⇧ + ⌘ + ⌘	Appshot into a new desk tab			unsent; your next ⇧⌥ talks into it and sends (CuaNotch)
-Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels · within 30 min of a ⇧ + ⌘ + ⌘ shot: into that tab, sent with the shot
+Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels · within 30 min of a ⇧ + ⌘ + ⌘ shot: into that tab, sent with the shot · the window you were on, and any you switch to while holding, go along as screenshots
+Jump	hyper + ␣	New desk tab, and go to it, from any app			Claude at ~/desk in main, like ⌥W /; WezTerm comes forward on it (CuaNotch)
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
 Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 letters
