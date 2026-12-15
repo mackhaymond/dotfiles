@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# chezmoi `modify_` script for ~/.codex/hooks.json: chezmoi pipes the live file
+# in on stdin and writes whatever this prints. The file is SHARED (cua-notch,
+# Bartender NotchBar, herdr and others add their own groups), so this script
+# owns no whole key. It only makes sure each hook this workspace needs is
+# registered, and passes everything else through untouched:
+#
+#   * an entry counts as present when ANY hook of that event has a command
+#     containing its marker; a present entry is never rewritten, even if its
+#     timeout or matcher differ (Mack may have tuned it, and rewriting it
+#     would void its trust);
+#   * a missing entry is APPENDED as a new group at the END of its event's
+#     list. Codex keys hook trust by position ([hooks.state] in config.toml,
+#     "<file>:<event>:<group>:<hook>"), so appending keeps every existing
+#     group's index, and so its trust;
+#   * nothing missing: the input is printed back byte for byte;
+#   * unreadable JSON, or a shape this script does not know: printed back
+#     byte for byte, with a warning on stderr (never breaks `chezmoi apply`).
+#
+# Idempotent: a second run finds every marker and changes nothing.
+# Every NEW group needs Mack's one-time trust in Codex before it runs; see
+# dot_codex/hooks/README.md, "Hook registration (chezmoi)".
+import json
+import sys
+
+HOME = {{ .chezmoi.homeDir | toJson }}
+
+INDICATOR = "bash '" + HOME + "/.config/tmux/scripts/agent-tab-indicator.sh' {mode} codex"
+GUARD = HOME + "/.bun/bin/bun " + HOME + "/.codex/hooks/chezmoi-guard.ts"
+TRACK = "'" + HOME + "/.local/bin/codex-session-track' # codex-session-track"
+# codex-progress-hook (reads the hook JSON on stdin and reports to the tmux MCP)
+# fails open and fast: a missing script, or any failure of it, exits 0.
+PROGRESS = ("p='" + HOME + "/.local/bin/codex-progress-hook'; "
+            "[ -x \"$p\" ] && \"$p\" {event} || true # codex-progress-hook")
+
+# DarkWake hold (Claude's agent-gate.sh pre-tool): NOT registered yet.
+# ~/.claude/hooks/agent-gate.sh also runs Claude's weekly-reserve check after
+# the hold, which would stop Codex with Claude's {"continue":false} once the
+# Claude main account passes 90%. It needs a hold-only mode first (e.g.
+# `agent-gate.sh wake-hold`); then add here, on PreToolUse:
+#   ("PreToolUse", "agent-gate.sh", None,
+#    HOME + "/.claude/hooks/agent-gate.sh wake-hold", 86400),
+
+STARTUP = "startup|resume"
+
+# (event, marker, matcher, command, timeout seconds). Order within an event is
+# the order new groups are appended in.
+WANT = [
+    ("SessionStart", "agent-tab-indicator.sh' idle codex", STARTUP,
+     INDICATOR.format(mode="idle"), 10),
+    ("SessionStart", "codex-session-track", None, TRACK, 10),
+
+    ("UserPromptSubmit", "chezmoi-guard.ts", None, GUARD, 10),
+    ("UserPromptSubmit", "agent-tab-indicator.sh' running codex", None,
+     INDICATOR.format(mode="running"), 10),
+    ("UserPromptSubmit", "codex-progress-hook", None,
+     PROGRESS.format(event="UserPromptSubmit"), 3),
+
+    ("PreToolUse", "chezmoi-guard.ts", None, GUARD, 10),
+    ("PreToolUse", "codex-progress-hook", None,
+     PROGRESS.format(event="PreToolUse"), 3),
+
+    ("PermissionRequest", "agent-tab-indicator.sh' needs-approval codex", None,
+     INDICATOR.format(mode="needs-approval"), 10),
+
+    ("PostToolUse", "chezmoi-guard.ts", None, GUARD, 10),
+    ("PostToolUse", "agent-tab-indicator.sh' heartbeat codex", None,
+     INDICATOR.format(mode="heartbeat"), 10),
+    ("PostToolUse", "codex-progress-hook", None,
+     PROGRESS.format(event="PostToolUse"), 3),
+
+    ("Stop", "chezmoi-guard.ts", None, GUARD, 15),
+    ("Stop", "agent-tab-indicator.sh' done codex", None,
+     INDICATOR.format(mode="done"), 10),
+    ("Stop", "codex-progress-hook", None, PROGRESS.format(event="Stop"), 3),
+
+    # SubagentStop: Codex 0.171 emits it. The tab indicator is NOT registered
+    # here: its subagent-stop mode exits at once for codex, and agent-spawn's
+    # codex_trust refuses every Codex child while any agent-tab-indicator hook
+    # is untrusted, so a do-nothing group would only block spawns. Add it when
+    # the indicator learns Codex's subagents. chezmoi-guard is deliberately NOT
+    # on SubagentStop either (as on Claude): it would route it like Stop and
+    # tell a subagent to commit and push, which only the orchestrator does.
+    # codex-progress-hook on SubagentStart/SubagentStop (both in 0.171, both
+    # with agent_id): the tmux MCP tracks a Codex subagent only from its
+    # start to its stop, so the pair must be wired together.
+    ("SubagentStop", "codex-progress-hook", None,
+     PROGRESS.format(event="SubagentStop"), 3),
+    ("SubagentStart", "codex-progress-hook", None,
+     PROGRESS.format(event="SubagentStart"), 3),
+
+    ("SessionEnd", "agent-tab-indicator.sh' clear codex", None,
+     INDICATOR.format(mode="clear"), 10),
+    ("SessionEnd", "codex-session-track", None, TRACK, 10),
+    ("SessionEnd", "codex-progress-hook", None,
+     PROGRESS.format(event="SessionEnd"), 3),
+]
+
+
+def present(groups, marker):
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for hook in group.get("hooks") or []:
+            if isinstance(hook, dict) and marker in str(hook.get("command", "")):
+                return True
+    return False
+
+
+def merged(raw):
+    """The new file text, or None when nothing is missing."""
+    data = json.loads(raw) if raw.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError("top level is not an object")
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("'hooks' is not an object")
+    for event, *_ in WANT:
+        if not isinstance(hooks.get(event, []), list):
+            raise ValueError("hooks.%s is not a list" % event)
+
+    added = 0
+    for event, marker, matcher, command, timeout in WANT:
+        groups = hooks.setdefault(event, [])
+        if present(groups, marker):
+            continue
+        group = {"hooks": [{"command": command, "timeout": timeout, "type": "command"}]}
+        if matcher:
+            group["matcher"] = matcher
+        groups.append(group)
+        added += 1
+
+    if not added:
+        return None
+    out = json.dumps(data, indent=2, ensure_ascii=False)
+    if raw.endswith("\n") or not raw.strip():
+        out += "\n"
+    return out
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        out = merged(raw)
+    except Exception as e:  # noqa: BLE001 - any surprise: hands off, never break apply
+        sys.stderr.write("codex hooks.json: left as it is (%s: %s)\n" % (type(e).__name__, e))
+        out = None
+    sys.stdout.write(raw if out is None else out)
+
+
+main()

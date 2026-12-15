@@ -4,16 +4,34 @@
 //! by (path, mtime, size). Also the one `--deep` input (`ps`, section 3
 //! `safe_to_close`).
 //!
+//! CODEX (2026-12-14) has an H too: `codex-<pid>.json`, the record
+//! `codex-session-track` writes per frontend (in
+//! `$AGENT_STATUS_CODEX_RECORDS`, else its own state dir, see
+//! [`codex_record_dirs`]) gives the pid (`ppid`), the session and the pane
+//! (`env.tmux_pane`); the status comes from the thread's rollout - the
+//! window's `@agent_rollout`, else the record's `transcript_path` - read
+//! by [`rollout_status`] (cached by (path, mtime, size), bounded tail).
+//!
 //! OWNER: A.
 
 use crate::input::WindowRow;
 use crate::json::{self, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The env var listing the session dirs (colon separated).
 pub const SESSIONS_ENV: &str = "AGENT_STATUS_CLAUDE_SESSIONS";
+/// The env var naming the codex record dirs (colon separated).
+pub const CODEX_RECORDS_ENV: &str = "AGENT_STATUS_CODEX_RECORDS";
+/// [`HarnessRec::tool`] of a codex record (a Claude session file's is "").
+pub const CODEX: &str = "codex";
+/// [`HarnessInfo`](crate::record::HarnessInfo) `source` of a codex H.
+pub const CODEX_SOURCE: &str = "codex-rollout";
+/// How much of a rollout's end [`rollout_status`] reads (the watcher's
+/// CODEX_TAIL_BYTES: the end of a turn fits with room to spare).
+pub const ROLLOUT_TAIL: u64 = 65536;
 
 /// One Claude session file. Keys used: `pid`, `sessionId`, `tmux`
 /// (`"<session>:@W.%P"`), `status` (`busy|idle|waiting`), `statusUpdatedAt`
@@ -42,6 +60,256 @@ pub struct HarnessRec {
     /// false without a pid. Record `alive` (section 2.3) reads this, so tests
     /// can set it directly.
     pub alive: bool,
+    /// Whose record: "" = a Claude session file, [`CODEX`] = a codex one
+    /// (its `window_id` filled from the window holding its pane, and
+    /// `status` / `status_at_ms` from the rollout, by
+    /// [`HarnessCache::records_for`]).
+    pub tool: String,
+    /// A codex record's `transcript_path` (its rollout; "" otherwise).
+    pub transcript: String,
+    /// A codex record's `env.tmux_socket` (codex-terminal-owner's
+    /// `realpath` of the server's socket; "" otherwise).
+    pub socket: String,
+    /// A codex record's `frontend_start`: the frontend's start as `ps -o
+    /// lstart=` prints it, whitespace collapsed ("" otherwise).
+    pub frontend_start: String,
+    /// A codex record's `timestamp` (when it was written), epoch ms.
+    pub written_ms: Option<i64>,
+}
+
+impl HarnessRec {
+    /// A codex record (else a Claude session file).
+    pub fn is_codex(&self) -> bool {
+        self.tool == CODEX
+    }
+}
+
+/// `codex-session-track`'s `state_dir()`, in its order:
+/// `$TMUX_ASSISTANT_RESURRECT_DIR`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/tmp`
+/// (the first set), with `tmux-assistant-resurrect` appended unless it
+/// already ends so. `$AGENT_STATUS_CODEX_RECORDS` (colon list, non-empty)
+/// overrides it (tests).
+pub fn codex_record_dirs() -> Vec<PathBuf> {
+    if let Ok(v) = std::env::var(CODEX_RECORDS_ENV) {
+        if !v.is_empty() {
+            return v.split(':').filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        }
+    }
+    let base = ["TMUX_ASSISTANT_RESURRECT_DIR", "XDG_RUNTIME_DIR", "TMPDIR"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "/tmp".to_string());
+    let base = PathBuf::from(base);
+    if base.file_name().and_then(|n| n.to_str()) == Some("tmux-assistant-resurrect") {
+        vec![base]
+    } else {
+        vec![base.join("tmux-assistant-resurrect")]
+    }
+}
+
+/// One codex record's text (`codex-session-track`: the SessionStart payload
+/// plus `tool`, `ppid` = the frontend pid, `env.tmux_pane`) -> its record:
+/// pid, session id, pane, transcript; status unknown until
+/// [`HarnessCache::records_for`]. None unless a JSON object with tool codex.
+pub fn parse_codex(path: &Path, text_in: &str) -> Option<HarnessRec> {
+    let v = json::parse(text_in).ok()?;
+    if !matches!(v, Value::Obj(_)) || v.get("tool").and_then(Value::as_str) != Some(CODEX) {
+        return None;
+    }
+    let pane = text(v.get("env").and_then(|e| e.get("tmux_pane")));
+    let pane_ok = pane.len() > 1 && pane.starts_with('%') && pane[1..].bytes().all(|b| b.is_ascii_digit());
+    Some(HarnessRec {
+        path: path.to_path_buf(),
+        pid: int(v.get("ppid")).and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0),
+        session_id: text(v.get("session_id")),
+        pane_id: if pane_ok { pane } else { String::new() },
+        tool: CODEX.to_string(),
+        transcript: text(v.get("transcript_path")),
+        socket: text(v.get("env").and_then(|e| e.get("tmux_socket"))),
+        frontend_start: text(v.get("frontend_start")).split_whitespace().collect::<Vec<_>>().join(" "),
+        written_ms: iso_ms(&text(v.get("timestamp"))),
+        ..HarnessRec::default()
+    })
+}
+
+/// A process's start (epoch seconds), from the kernel (`proc_pidinfo`
+/// PROC_PIDTBSDINFO's `pbi_start_tvsec`, no fork); None when it is gone or
+/// unreadable.
+#[cfg(target_os = "macos")]
+pub fn pid_start(pid: i32) -> Option<i64> {
+    extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, buffersize: i32) -> i32;
+    }
+    const PROC_PIDTBSDINFO: i32 = 3;
+    // sizeof(struct proc_bsdinfo); pbi_start_tvsec at byte 120.
+    const SIZE: usize = 136;
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; SIZE];
+    // SAFETY: the buffer is SIZE bytes, as passed; the kernel writes at most that.
+    let n = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, buf.as_mut_ptr(), SIZE as i32) };
+    if n != SIZE as i32 {
+        return None;
+    }
+    let sec = u64::from_ne_bytes(buf[120..128].try_into().ok()?);
+    i64::try_from(sec).ok().filter(|s| *s > 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pid_start(_: i32) -> Option<i64> {
+    None
+}
+
+/// Epoch seconds as `ps -o lstart=` prints them in local time, whitespace
+/// collapsed: `"Mon Dec 14 20:50:01 2026"`, `"Tue Dec 1 09:01:02 2026"`.
+pub fn lstart(epoch: i64) -> Option<String> {
+    #[repr(C)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        wday: i32,
+        yday: i32,
+        isdst: i32,
+        gmtoff: i64,
+        zone: *const std::ffi::c_char,
+    }
+    extern "C" {
+        fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
+    // SAFETY: both pointers are valid for the call; localtime_r is reentrant.
+    if unsafe { localtime_r(&epoch, &mut tm) }.is_null() {
+        return None;
+    }
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    Some(format!(
+        "{} {} {} {:02}:{:02}:{:02} {}",
+        DAYS.get(tm.wday as usize)?,
+        MONS.get(tm.mon as usize)?,
+        tm.mday,
+        tm.hour,
+        tm.min,
+        tm.sec,
+        tm.year + 1900
+    ))
+}
+
+/// Is `pid` the very process a codex record names: alive, and started when
+/// the record says (`frontend_start`)? A pid the kernel reused for another
+/// process fails the start check.
+pub fn frontend_live(pid: i32, frontend_start: &str) -> bool {
+    !frontend_start.is_empty() && pid_start(pid).and_then(lstart).is_some_and(|s| s == frontend_start)
+}
+
+/// A rollout's tail -> (`busy|idle|waiting|""`, that marker's epoch ms):
+/// the LAST of its turn markers decides - event_msg `task_started` busy,
+/// `task_complete` / `turn_aborted` idle - and an open question to the user
+/// (a `request_user_input` function_call with no function_call_output of
+/// the same call_id, and no turn end, after it) waiting, as Claude's
+/// session status says `waiting` while a dialog is up. An answered question
+/// is busy (the turn goes on). No marker in a tail that holds the file's
+/// start (its `session_meta` line) or nothing: "" (unknown). No marker in
+/// a tail that does NOT reach the start: busy, time None - a turn that has
+/// written more than the tail since its task_started (624 of 856 real
+/// turns wrote > 64 KB; the first task_started follows session_meta
+/// within ~22 KB, so a file's start always shows one). The
+/// line shapes are the watcher's `codex_tail`'s (agent-tab-watcher.sh),
+/// matched the same way: as literal substrings of the whole line, the
+/// line's own first-key `timestamp` (`"YYYY-MM-DDTHH:MM:SS"` UTC; a line
+/// the tail cut has none: marker kept, time None).
+pub fn rollout_status(tail: &str) -> (String, Option<i64>) {
+    const STARTED: &str = "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"";
+    const COMPLETE: &str = "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"";
+    const ABORTED: &str = "\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"";
+    const CALL: &str = "\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",";
+    const OUTPUT: &str = "\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\"";
+    const ASK: &str = "\"name\":\"request_user_input\"";
+    let call_id = |l: &str| -> Option<String> {
+        let i = l.find("\"call_id\":\"")? + 11;
+        let rest = &l[i..];
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    let mut st = "";
+    let mut at: Option<i64> = None;
+    let mut ask: Option<(String, Option<i64>)> = None;
+    let mut meta = false;
+    let mut any = false;
+    for l in tail.lines() {
+        any |= !l.trim().is_empty();
+        meta |= l.contains("\"type\":\"session_meta\"");
+        if l.contains(STARTED) {
+            (st, at, ask) = ("busy", line_ms(l), None);
+        } else if l.contains(COMPLETE) || l.contains(ABORTED) {
+            (st, at, ask) = ("idle", line_ms(l), None);
+        } else if l.contains(CALL) && l.contains(ASK) {
+            if let Some(id) = call_id(l) {
+                ask = Some((id, line_ms(l)));
+            }
+        } else if l.contains(OUTPUT) {
+            if let (Some((id, _)), Some(got)) = (&ask, call_id(l)) {
+                if *id == got {
+                    ask = None;
+                    st = "busy";
+                }
+            }
+        }
+    }
+    if let Some((_, t)) = ask {
+        return ("waiting".into(), t);
+    }
+    if st.is_empty() && any && !meta {
+        return ("busy".into(), None);
+    }
+    (st.to_string(), at)
+}
+
+/// A rollout line's leading `{"timestamp":"YYYY-MM-DDTHH:MM:SS` as epoch ms
+/// (UTC, whole seconds); None when the line does not start so.
+fn line_ms(l: &str) -> Option<i64> {
+    iso_ms(l.strip_prefix("{\"timestamp\":\"")?)
+}
+
+/// `"YYYY-MM-DDTHH:MM:SS…"` (UTC) as epoch ms, whole seconds.
+fn iso_ms(s: &str) -> Option<i64> {
+    let t = s.get(..19)?;
+    let b = t.as_bytes();
+    let shape = b.len() == 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':';
+    let n = |r: std::ops::Range<usize>| t.get(r).filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
+    if !shape {
+        return None;
+    }
+    let (y, mo, d, h, mi, s) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), proleptic Gregorian.
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days * 86400 + h * 3600 + mi * 60 + s) * 1000)
+}
+
+/// The last [`ROLLOUT_TAIL`] bytes of `path` as text (a split UTF-8
+/// sequence at the cut is replaced, never an error); None when unreadable.
+fn read_tail(path: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len > ROLLOUT_TAIL {
+        f.seek(SeekFrom::Start(len - ROLLOUT_TAIL)).ok()?;
+    }
+    let mut buf = Vec::with_capacity(len.min(ROLLOUT_TAIL) as usize);
+    f.take(ROLLOUT_TAIL).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// `$AGENT_STATUS_CLAUDE_SESSIONS` split on `:` (empty parts dropped), else
@@ -106,6 +374,7 @@ pub fn parse(path: &Path, text_in: &str) -> Option<HarnessRec> {
         status_at_ms: int(v.get("statusUpdatedAt")),
         updated_at_ms: int(v.get("updatedAt")),
         alive: false,
+        ..HarnessRec::default()
     })
 }
 
@@ -124,53 +393,147 @@ pub fn pid_alive(pid: i32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
 }
 
+/// A file's change stamp: (mtime, size).
+type Stamp = (Option<SystemTime>, u64);
+
 /// The session files, scanned without forks and cached by (path, mtime,
-/// size): an unchanged file is not re-read or re-parsed.
+/// size): an unchanged file is not re-read or re-parsed. The codex records
+/// the same way, and the rollouts their status is read from.
 #[derive(Debug, Default)]
 pub struct HarnessCache {
     dirs: Vec<PathBuf>,
     /// path -> ((mtime, size), parsed record or None for a malformed file).
-    entries: HashMap<PathBuf, ((Option<SystemTime>, u64), Option<HarnessRec>)>,
+    entries: HashMap<PathBuf, (Stamp, Option<HarnessRec>)>,
+    /// The codex record dirs ([`codex_record_dirs`]; none from `with_dirs`).
+    codex_dirs: Vec<PathBuf>,
+    /// Codex records, as `entries`.
+    codex: HashMap<PathBuf, (Stamp, Option<HarnessRec>)>,
+    /// rollout path -> (stamp, [`rollout_status`]); kept for the rollouts
+    /// the last [`HarnessCache::records_for`] asked about only.
+    rollouts: HashMap<PathBuf, (Stamp, (String, Option<i64>))>,
+}
+
+/// Every `*.json` file in `dirs` whose name starts with `prefix` (any, for
+/// ""), into `cache` (re-read only when its stamp moved; a removed one
+/// forgotten), each parsed by `parse_one`.
+fn scan_dirs(
+    dirs: &[PathBuf],
+    prefix: &str,
+    cache: &mut HashMap<PathBuf, (Stamp, Option<HarnessRec>)>,
+    parse_one: fn(&Path, &str) -> Option<HarnessRec>,
+) {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json")
+                || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix))
+            {
+                continue;
+            }
+            // stat follows a symlink; a vanished or non-file entry is skipped.
+            let Ok(md) = std::fs::metadata(&path) else { continue };
+            if !md.is_file() || !seen.insert(path.clone()) {
+                continue;
+            }
+            let st = (md.modified().ok(), md.len());
+            if cache.get(&path).is_some_and(|(s, _)| *s == st) {
+                continue;
+            }
+            // A file that cannot be read now (mid-rename) is malformed for
+            // this scan; its stamp is kept so the next change re-reads it.
+            let rec = std::fs::read_to_string(&path).ok().and_then(|t| parse_one(&path, &t));
+            cache.insert(path, (st, rec));
+        }
+    }
+    cache.retain(|p, _| seen.contains(p));
 }
 
 impl HarnessCache {
-    /// A cache over [`session_dirs`].
+    /// A cache over [`session_dirs`] and [`codex_record_dirs`].
     pub fn from_env() -> HarnessCache {
-        HarnessCache::with_dirs(session_dirs())
+        HarnessCache { codex_dirs: codex_record_dirs(), ..HarnessCache::with_dirs(session_dirs()) }
     }
 
-    /// A cache over `dirs`.
+    /// A cache over `dirs` (Claude session files only).
     pub fn with_dirs(dirs: Vec<PathBuf>) -> HarnessCache {
-        HarnessCache { dirs, entries: HashMap::new() }
+        HarnessCache { dirs, ..HarnessCache::default() }
+    }
+
+    /// A cache over Claude session `dirs` and codex record `codex_dirs`.
+    pub fn with_codex_dirs(dirs: Vec<PathBuf>, codex_dirs: Vec<PathBuf>) -> HarnessCache {
+        HarnessCache { codex_dirs, ..HarnessCache::with_dirs(dirs) }
     }
 
     /// Re-list the dirs and re-stat every file; re-read only changed ones
     /// and forget removed ones. A missing dir is empty, never an error.
+    /// Codex records: `codex-*.json` in the codex dirs.
     pub fn scan(&mut self) {
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        for dir in &self.dirs {
-            let Ok(rd) = std::fs::read_dir(dir) else { continue };
-            for e in rd.flatten() {
-                let path = e.path();
-                if path.extension().and_then(|x| x.to_str()) != Some("json") {
-                    continue;
-                }
-                // stat follows a symlink; a vanished or non-file entry is skipped.
-                let Ok(md) = std::fs::metadata(&path) else { continue };
-                if !md.is_file() || !seen.insert(path.clone()) {
-                    continue;
-                }
-                let st = (md.modified().ok(), md.len());
-                if self.entries.get(&path).is_some_and(|(s, _)| *s == st) {
-                    continue;
-                }
-                // A file that cannot be read now (mid-rename) is malformed for
-                // this scan; its stamp is kept so the next change re-reads it.
-                let rec = std::fs::read_to_string(&path).ok().and_then(|t| parse(&path, &t));
-                self.entries.insert(path, (st, rec));
+        scan_dirs(&self.dirs, "", &mut self.entries, parse);
+        scan_dirs(&self.codex_dirs, "codex-", &mut self.codex, parse_codex);
+    }
+
+    /// [`HarnessCache::records`], then every codex record OF THIS SERVER
+    /// (`socket`, the server `rows` came from: the record's `tmux_socket`
+    /// must name the same file) whose pane is in one of `rows` and that was
+    /// written after that server started (pane ids restart with a server, so
+    /// a record a killed codex left behind from an earlier server would
+    /// otherwise join whatever pane now has its id): `window_id` that
+    /// window's, `alive` checked now - the pid alive AND started when the
+    /// record says ([`frontend_live`]: a reused pid is not the frontend) -
+    /// and, alive only (a dead frontend's record says nothing about a
+    /// turn), `status` / `status_at_ms` from [`rollout_status`] over the
+    /// window's `@agent_rollout`, else the record's transcript. The rollout
+    /// is read only when its (mtime, size) moved since the last call. A
+    /// codex record no window holds is left out (no window to answer for).
+    /// A codex record's `alive` false is NOT "gone" (records outlive a
+    /// killed frontend): record.rs reads it as unknown.
+    pub fn records_for(&mut self, rows: &[WindowRow], socket: &Path) -> Vec<HarnessRec> {
+        let mut v = self.records();
+        let mut asked: HashSet<PathBuf> = HashSet::new();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let sock = canon(socket);
+        let mut codex: Vec<HarnessRec> = self.codex.values().filter_map(|(_, r)| r.clone()).collect();
+        codex.sort_by(|a, b| a.path.cmp(&b.path));
+        for mut r in codex {
+            if r.pane_id.is_empty() || r.socket.is_empty() || canon(Path::new(&r.socket)) != sock {
+                continue;
             }
+            let Some(row) = rows.iter().find(|w| w.panes.iter().any(|p| p.id == r.pane_id)) else { continue };
+            if let (Some(w), Some(st)) = (r.written_ms, row.start_time) {
+                if w < st * 1000 {
+                    continue;
+                }
+            }
+            r.window_id = row.window_id.clone();
+            r.alive = r.pid.is_some_and(|p| frontend_live(p, &r.frontend_start));
+            if r.alive {
+                let rp = Some(row.rollout.trim()).filter(|s| !s.is_empty()).unwrap_or(r.transcript.as_str());
+                if !rp.is_empty() {
+                    let rp = PathBuf::from(rp);
+                    if let Ok(md) = std::fs::metadata(&rp) {
+                        let st = (md.modified().ok(), md.len());
+                        let hit = self.rollouts.get(&rp).filter(|(s, _)| *s == st).map(|(_, x)| x.clone());
+                        let (status, at) = match hit {
+                            Some(x) => x,
+                            None => {
+                                let x = read_tail(&rp).map(|t| rollout_status(&t)).unwrap_or_default();
+                                self.rollouts.insert(rp.clone(), (st, x.clone()));
+                                x
+                            }
+                        };
+                        r.status = status;
+                        r.status_at_ms = at;
+                        r.updated_at_ms = md.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+                        asked.insert(rp);
+                    }
+                }
+            }
+            v.push(r);
         }
-        self.entries.retain(|p, _| seen.contains(p));
+        self.rollouts.retain(|p, _| asked.contains(p));
+        v
     }
 
     /// Every parsed record of the last scan, `alive` re-checked now, in
@@ -190,18 +553,26 @@ impl HarnessCache {
     }
 }
 
-/// Section 2.2: the H for one window. None unless `@agent_kind == claude`.
+/// Section 2.2: the H for one window. None unless `@agent_kind` is `claude`
+/// (a Claude session file) or `codex` (a codex record, see
+/// [`HarnessCache::records_for`]).
 /// Joined by `@W` == window_id and `%P` in its panes. "Several files for one
 /// window: prefer a live pid (`kill(pid,0)` is 0 or EPERM), then the greatest
 /// `updatedAt`." (`alive` is read from the record, as the scan set it; a
 /// tie goes to the first in `recs` order.)
 pub fn pick<'a>(recs: &'a [HarnessRec], row: &WindowRow) -> Option<&'a HarnessRec> {
-    if row.kind.trim() != "claude" {
-        return None;
-    }
+    let codex = match row.kind.trim() {
+        "claude" => false,
+        CODEX => true,
+        _ => return None,
+    };
     let mut best: Option<&HarnessRec> = None;
     for r in recs {
-        if r.window_id.is_empty() || r.window_id != row.window_id || !row.panes.iter().any(|p| p.id == r.pane_id) {
+        if r.is_codex() != codex
+            || r.window_id.is_empty()
+            || r.window_id != row.window_id
+            || !row.panes.iter().any(|p| p.id == r.pane_id)
+        {
             continue;
         }
         let key = |r: &HarnessRec| (r.alive, r.updated_at_ms.unwrap_or(i64::MIN));
@@ -297,6 +668,145 @@ mod tests {
         let codex = WindowRow::from_pairs(&[("window_id", "@1"), ("@agent_kind", "codex"), ("panes", "A0%5:10")]);
         assert_eq!(pick(&recs, &codex), None, "claude only");
         assert_eq!(pick(&[], &row), None);
+    }
+
+    // Real codex rollout lines (trimmed bodies, shapes as written): 0.171
+    // turn markers (rollout-2026-12-03T09-26-02-01a23cf1…) and a 2026-06
+    // request_user_input call and its answer (rollout-2026-06-01T20-05-45-
+    // 019e864b…, 0.163+'s "status"/"id" keys added to one call).
+    const STARTED: &str = r#"{"timestamp":"2026-12-03T17:26:08.137Z","ordinal":5,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1","started_at":1796318768}}"#;
+    const COMPLETE: &str = r#"{"timestamp":"2026-12-03T17:26:41.501Z","ordinal":40,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"done \"error\":{x}"}}"#;
+    const ABORTED: &str = r#"{"timestamp":"2026-10-04T21:53:53.001Z","ordinal":594,"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t1","reason":"interrupted"}}"#;
+    const ASK: &str = r#"{"timestamp":"2026-06-02T03:08:58.924Z","ordinal":118,"type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"header\":\"Direction\",\"id\":\"layout_direction\",\"question\":\"Which?\",\"call_id\":\"decoy\"}]}","call_id":"call_CHeX"}}"#;
+    const ASK_NEW: &str = r#"{"timestamp":"2026-06-02T03:08:58.924Z","ordinal":118,"type":"response_item","payload":{"type":"function_call","status":"completed","id":"fc_1","name":"request_user_input","namespace":"functions","arguments":"{}","call_id":"call_CHeX"}}"#;
+    const ANSWER: &str = r#"{"timestamp":"2026-06-02T03:10:44.790Z","ordinal":119,"type":"response_item","payload":{"type":"function_call_output","call_id":"call_CHeX","output":"{\"answers\":{}}"}}"#;
+    const OTHER_OUT: &str = r#"{"timestamp":"2026-06-02T03:10:44.790Z","ordinal":119,"type":"response_item","payload":{"type":"function_call_output","id":"fco_1","call_id":"call_other","output":"x"}}"#;
+    const TOOLS: &str = r#"{"timestamp":"2026-12-03T17:26:08.137Z","ordinal":2,"type":"response_item","payload":{"type":"additional_tools","tools":[{"type":"function","name":"request_user_input"}]}}"#;
+    const META: &str = r#"{"timestamp":"2026-12-03T17:26:07.406Z","ordinal":0,"type":"session_meta","payload":{"account_scoped":true}}"#;
+
+    #[test]
+    fn rollout_markers() {
+        let j = |ls: &[&str]| ls.join("\n") + "\n";
+        let t1 = line_ms(STARTED).unwrap();
+        assert_eq!(t1, 1_796_318_768_000, "17:26:08Z on 2026-12-03");
+        assert_eq!(rollout_status(&j(&[TOOLS, STARTED])), ("busy".into(), Some(t1)));
+        assert_eq!(rollout_status(&j(&[STARTED, COMPLETE])), ("idle".into(), line_ms(COMPLETE)));
+        assert_eq!(rollout_status(&j(&[STARTED, ABORTED])).0, "idle");
+        assert_eq!(rollout_status(&j(&[COMPLETE, STARTED])).0, "busy", "the last marker decides");
+        assert_eq!(rollout_status(""), (String::new(), None), "no marker: unknown");
+        assert_eq!(rollout_status(&j(&[META, TOOLS])).0, "", "the file's start, no turn yet: unknown");
+        // A tail with no turn marker that does not reach the file's start:
+        // a long turn whose task_started fell out of it (open).
+        assert_eq!(rollout_status(&j(&[TOOLS, ANSWER])), ("busy".into(), None), "no marker, cut tail: open");
+        assert_eq!(rollout_status(&j(&[META, STARTED, TOOLS])).0, "busy");
+        // An open question: waiting, at the call; answered: busy again.
+        for ask in [ASK, ASK_NEW] {
+            assert_eq!(rollout_status(&j(&[STARTED, ask])), ("waiting".into(), line_ms(ask)));
+            assert_eq!(rollout_status(&j(&[STARTED, ask, OTHER_OUT])).0, "waiting", "another call's output");
+            assert_eq!(rollout_status(&j(&[STARTED, ask, ANSWER])).0, "busy");
+            assert_eq!(rollout_status(&j(&[ask, ANSWER])).0, "busy", "answered: the turn goes on");
+            assert_eq!(rollout_status(&j(&[STARTED, ask, ABORTED])).0, "idle", "Esc on the question");
+        }
+        // A line the tail cut: marker kept, no time.
+        assert_eq!(rollout_status(&STARTED[5..]), ("busy".into(), None));
+        assert_eq!(line_ms("{\"timestamp\":\"2026-13-03T17:26:08"), None);
+    }
+
+    #[test]
+    fn codex_record_and_records_for() {
+        let base = std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("as-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Rm(PathBuf);
+        impl Drop for Rm {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _rm = Rm(dir.clone());
+        let me = std::process::id();
+        let roll = dir.join("rollout-a.jsonl");
+        let roll2 = dir.join("rollout-b.jsonl");
+        std::fs::write(&roll, format!("{STARTED}\n")).unwrap();
+        std::fs::write(&roll2, format!("{STARTED}\n{COMPLETE}\n")).unwrap();
+        // This process stands in for the frontend: its real start, as
+        // codex-terminal-owner records it (`ps -o lstart=`).
+        let started = lstart(pid_start(me as i32).expect("own start")).unwrap();
+        let sock = dir.join("sock");
+        std::fs::write(&sock, "").unwrap();
+        // codex-session-track's record: the SessionStart payload + its keys.
+        let rec = format!(
+            r#"{{"session_id":"01a2","transcript_path":"{}","cwd":"/x","hook_event_name":"SessionStart","tool":"codex","ppid":{me},"timestamp":"2026-12-03T17:26:08Z","env":{{"tmux_pane":"%7","tmux_socket":"{}","shell":"/bin/zsh"}},"frontend_start":"{started}","owner_token":"t"}}"#,
+            roll.display(),
+            sock.display()
+        );
+        let mine = dir.join(format!("codex-{me}.json"));
+        std::fs::write(&mine, &rec).unwrap();
+        std::fs::write(dir.join("codex-1.json"), rec.replace("\"%7\"", "\"%99\"")).unwrap(); // no window
+        std::fs::write(dir.join("claude-5.json"), FILE).unwrap(); // not a codex record
+        let r = parse_codex(Path::new("x"), &rec).unwrap();
+        assert_eq!((r.pid, r.session_id.as_str(), r.pane_id.as_str(), r.is_codex()), (Some(me as i32), "01a2", "%7", true));
+        assert_eq!((r.frontend_start.as_str(), r.written_ms), (started.as_str(), iso_ms("2026-12-03T17:26:08Z")));
+        assert_eq!(parse_codex(Path::new("x"), FILE), None, "a claude file is no codex record");
+        let mut c = HarnessCache::with_codex_dirs(vec![], vec![dir.clone()]);
+        c.scan();
+        let row = WindowRow::from_pairs(&[("window_id", "@3"), ("@agent_kind", "codex"), ("panes", "A0%7:10"), ("start_time", "1796300000")]);
+        let v = c.records_for(std::slice::from_ref(&row), &sock);
+        assert_eq!(v.len(), 1, "only the record a window holds: {v:?}");
+        let h = pick(&v, &row).expect("codex H");
+        assert_eq!((h.window_id.as_str(), h.alive, h.status.as_str()), ("@3", true, "busy"), "the record's transcript");
+        // The window's @agent_rollout wins over the record's transcript.
+        let mut row2 = row.clone();
+        row2.rollout = roll2.display().to_string();
+        let v = c.records_for(std::slice::from_ref(&row2), &sock);
+        assert_eq!(pick(&v, &row2).unwrap().status, "idle");
+        // Cached: an unchanged rollout is not re-read (a planted answer stays).
+        c.rollouts.get_mut(&roll2).unwrap().1 .0 = "planted".into();
+        assert_eq!(pick(&c.records_for(std::slice::from_ref(&row2), &sock), &row2).unwrap().status, "planted");
+        std::fs::write(&roll2, format!("{STARTED}\n{COMPLETE}\n{STARTED}\n")).unwrap();
+        assert_eq!(pick(&c.records_for(std::slice::from_ref(&row2), &sock), &row2).unwrap().status, "busy", "moved: re-read");
+        // Not for a claude window, and a claude file never for a codex one.
+        let claude_row = WindowRow::from_pairs(&[("window_id", "@3"), ("@agent_kind", "claude"), ("panes", "A0%7:10")]);
+        assert_eq!(pick(&v, &claude_row), None);
+        // ANOTHER SERVER's record (a test server, or the real one seen from
+        // a test server): never joined, whatever its pane id.
+        let other = dir.join("other-sock");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(pick(&c.records_for(std::slice::from_ref(&row), &other), &row), None, "another server's record");
+        // A REUSED PANE ID: the record was written before this server
+        // started (a killed codex's, from the server before a restart).
+        let mut restarted = row.clone();
+        restarted.start_time = Some(1796400000);
+        assert_eq!(pick(&c.records_for(std::slice::from_ref(&restarted), &sock), &restarted), None, "older than the server");
+        // A REUSED PID: alive, but not the process that started then.
+        std::fs::write(&mine, rec.replace(&started, "Mon Jan 5 01:02:03 2026")).unwrap();
+        c.scan();
+        let v = c.records_for(std::slice::from_ref(&row), &sock);
+        let h = pick(&v, &row).unwrap();
+        assert_eq!((h.alive, h.status.as_str()), (false, ""), "reused pid: not alive, no status");
+        // A dead frontend: its record is there, no status.
+        std::fs::write(&mine, rec.replace(&format!("\"ppid\":{me}"), "\"ppid\":2147483000")).unwrap();
+        c.scan();
+        let v = c.records_for(std::slice::from_ref(&row), &sock);
+        let h = pick(&v, &row).unwrap();
+        assert_eq!((h.alive, h.status.as_str()), (false, ""));
+        // A LIVE codex with no record yet (before its SessionStart): no H.
+        std::fs::remove_file(&mine).unwrap();
+        c.scan();
+        assert_eq!(pick(&c.records_for(std::slice::from_ref(&row), &sock), &row), None);
+    }
+
+    #[test]
+    fn lstart_matches_ps() {
+        let me = std::process::id();
+        let ps = std::process::Command::new("ps").args(["-p", &me.to_string(), "-o", "lstart="]).output().unwrap();
+        let want = String::from_utf8_lossy(&ps.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(lstart(pid_start(me as i32).unwrap()).unwrap(), want);
+        assert!(frontend_live(me as i32, &want));
+        assert!(!frontend_live(me as i32, ""));
+        assert!(!frontend_live(2147483000, &want));
+        assert_eq!(pid_start(2147483000), None);
     }
 
     #[test]

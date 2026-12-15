@@ -18,6 +18,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -76,6 +77,12 @@ while True:
 # hidden) make it unreadable. Its session is tied by argv, as closed-tabs.sh
 # ties a `codex resume <uuid>` / `grok -r <uuid>`. Exits on SIGTERM;
 # home/broken2 makes the next start fail.
+#
+# codex draws its composer as Codex 0.171 does (fixtures/codex-screens): the
+# draft's continuation rows indented 2 under the `›`, a blank row, a coloured
+# status line, and the cursor at the end of the draft (on the `›` row when
+# empty). home/codex-first-draft (read and removed at start) is a first
+# draft that may hold newlines.
 FAKE2_C = r"""
 #include <libgen.h>
 #include <signal.h>
@@ -86,6 +93,8 @@ FAKE2_C = r"""
 static volatile sig_atomic_t stop_now = 0;
 static void on_term(int s) { (void)s; stop_now = 1; }
 static char kind[64];
+static char draft[16384];
+static void home_file(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", getenv("HOME"), name); }
 static void hook(const char *what, int argc, char **argv) {
     char cmd[8192]; int i; size_t n;
     snprintf(cmd, sizeof cmd, "/usr/bin/env python3 -I \"$HOME/fake2.py\" %s %s %d", what, kind, (int)getpid());
@@ -93,17 +102,22 @@ static void hook(const char *what, int argc, char **argv) {
     system(cmd);
 }
 static void draw(void) {
-    const char *d = getenv("FAKE_DRAFT");
-    int i, n, w = 40;
-    if (!d) d = "";
+    const char *d = draft, *s;
+    int i, n, w = 40, row = 3, col = 3;
     printf("\033[H\033[2J");
     if (!strcmp(kind, "codex")) {
         printf("hello codex\n\n");
         if (!getenv("FAKE_NOBOX")) {
-            if (*d) printf("\033[1m\xe2\x80\xba\033[0m %s\n", d);
-            else printf("\033[1m\xe2\x80\xba\033[0m \033[2mAsk Codex to do anything\033[0m\n");
+            if (*d) {
+                printf("\033[1m\xe2\x80\xba\033[0m ");
+                for (s = d; *s; s++) {
+                    if (*s == '\n') { printf("\n  "); row++; col = 3; } else { putchar(*s); col++; }
+                }
+                printf("\n");
+            } else printf("\033[1m\xe2\x80\xba\033[0m \033[2mAsk Codex to do anything\033[0m\n");
         }
-        printf("\n  status\n");
+        printf("\n  \033[38;2;246;226;183mgpt-6.1-sol high\033[39m \xc2\xb7 ~ \xc2\xb7 status\n");
+        if (!getenv("FAKE_NOBOX")) printf("\033[%d;%dH", row, col);
     } else {
         printf("hello grok\n");
         printf("\xe2\x95\xad"); for (i = 0; i < w - 2; i++) printf("\xe2\x94\x80"); printf("\xe2\x95\xae\n");
@@ -129,6 +143,13 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/broken2", getenv("HOME"));
     if (access(p, F_OK) == 0) { puts("broken"); return 1; }
     hook("start", argc, argv);
+    if (getenv("FAKE_DRAFT")) snprintf(draft, sizeof draft, "%s", getenv("FAKE_DRAFT"));
+    home_file(p, sizeof p, "codex-first-draft");
+    if (!strcmp(kind, "codex")) {
+        FILE *f = fopen(p, "r");
+        if (f) { size_t n = fread(draft, 1, sizeof draft - 1, f); draft[n] = 0; fclose(f); unlink(p);
+                 while (n && draft[n - 1] == '\n') draft[--n] = 0; }
+    }
     draw();
     /* FAKE_IGNORE_TERM: deaf to SIGTERM. FAKE_CHILD: a child (deaf to it)
        left on the terminal once this one exits, as a supervisor's CLI. */
@@ -656,10 +677,55 @@ class Harnesses(SleepBase):
         self.assertNotEqual(self.fg(win), pid)
         self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
 
+    def test_codex_box_on_real_codex_screens(self):
+        """The codex reader (helper box codex) on captures of a real Codex
+        0.171 (fixtures/codex-screens, `capture-pane -e -p` plus the cursor):
+        only the empty composer reads empty; every draft, popup, chip and
+        dialog reads as text or as unreadable, never as empty."""
+        code = Path(tar.REFRESH).read_text().split("python3 -I -c '", 1)[1].split("\n' \"$@\"", 1)[0]
+        helper = self.home / "helper.py"
+        helper.write_text(code)
+        fx = Path(__file__).resolve().parent / "fixtures" / "codex-screens"
+        cursors = json.loads((fx / "cursors.json").read_text())
+
+        def box(name, cur=None):
+            r = subprocess.run([sys.executable, "-I", str(helper), "box", "codex", str(fx / f"{name}.ansi"),
+                                cursors[name] if cur is None else cur], capture_output=True, text=True, timeout=20)
+            return r.returncode, r.stdout.strip()
+
+        self.assertEqual(box("empty"), (0, ""))
+        for name in ("one", "multi", "wrap", "trail", "atpopup", "slash", "tall", "pastetab", "chip",
+                     "update-dialog"):
+            with self.subTest(name):
+                self.assertEqual(box(name)[0], 3)
+        # The placeholder alone proves nothing without the cursor on its row.
+        x, y = cursors["empty"].split(",")[:2]
+        for cur, why in ((f"{x},{int(y) - 1},1,0", "does not have the cursor"),
+                         (f"{x},{y},0,0", "does not have the cursor"),
+                         (f"{x},{y},1,1", "copy mode"), ("", "cursor")):
+            with self.subTest(cur=cur):
+                rc, out = box("empty", cur)
+                self.assertEqual(rc, 2)
+                self.assertIn(why, out)
+
+    def test_codex_draft_refuses_the_sleep(self):
+        """A codex draft is never carried over (its screen cannot prove one
+        whole: fixtures/codex-screens): the sleep refuses, the codex keeps
+        running with its draft, one line or several."""
+        for name, draft in (("one line", "half a thought"), ("several", "one\n  two\nthree")):
+            with self.subTest(name):
+                (self.home / "codex-first-draft").write_text(draft)
+                win, sid = self.harness("codex")
+                pid = self.fg(win)
+                self.assertIn("unsent text in the agent's composer", self.verdict(win))
+                self.assertIn("unsent text in the agent's composer", self.sl("sleep", win, rc=3))
+                self.assertTrue(alive(pid))
+                self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
+                d = self.state / "drafts"
+                self.assertEqual(sorted(d.iterdir()) if d.exists() else [], [])
+
     def test_codex_composer(self):
-        """A draft refuses; a composer that cannot be read refuses too."""
-        win, _ = self.harness("codex", env="FAKE_DRAFT=half-a-thought")
-        self.assertIn("unsent text in the agent's composer", self.verdict(win))
+        """A composer that cannot be read refuses."""
         win, _ = self.harness("codex", env="FAKE_NOBOX=1")
         self.assertIn("can't read codex's composer: no prompt box on screen", self.verdict(win))
         pid = self.fg(win)
@@ -1194,12 +1260,98 @@ class Drafts(SleepBase):
         self.assertFalse((self.home / "input.log").exists())
 
     def test_other_harnesses_still_refuse_a_draft(self):
-        win, _ = self.harness("codex", env="FAKE_DRAFT=half-a-thought")
+        win, _ = self.harness("grok", env="FAKE_DRAFT=half-a-thought")
         pid = self.fg(win)
         self.assertIn("unsent text in the agent's composer", self.verdict(win))
         self.assertIn("unsent text in the agent's composer", self.sl("sleep", win, rc=3))
         self.assertTrue(alive(pid))
         self.assertEqual((self.opt(win, "@agent_asleep"), self.drafts()), ("", []))
+
+
+class CodexRefresh(SleepBase):
+    """agent-refresh takes a codex too: outdated when its process started
+    before the installed package was written (AGENT_REFRESH_CODEX_PKG) and
+    the install it started on (state/agent-refresh/codex-installs, every
+    install seen) was another version; then restarted as a codex sleep woken
+    at once, on its own resume command."""
+
+    def setUp(self):
+        super().setUp()
+        self.pkg = self.home / "codex-package.json"
+        self.pkg.write_text('{\n  "name": "@openai/codex",\n  "version": "0.170.0",\n  "bin": {}\n}\n')
+        self.old = int(time.time()) - 3600
+        os.utime(self.pkg, (self.old,) * 2)
+        self.env.update(AGENT_REFRESH_CODEX_PKG=str(self.pkg), AGENT_REFRESH_CODEX_INSTALL_AGE="0")
+        self.installs = self.home / "state/agent-refresh/codex-installs"
+        self.installs.parent.mkdir(parents=True, exist_ok=True)
+        self.installs.write_text(f"{self.old} 0.170.0\n")
+
+    def refresh(self, *args, rc=0):
+        r = subprocess.run(["/bin/bash", str(tar.REFRESH), *args], env=self.env,
+                           capture_output=True, text=True, timeout=150)
+        self.assertEqual((r.returncode, r.stderr), (rc, ""), r.stdout)
+        return r.stdout
+
+    def installed_now(self, version="0.171.0"):
+        time.sleep(1.5)                     # (lstart counts whole seconds)
+        self.pkg.write_text(self.pkg.read_text().replace('"0.170.0"', f'"{version}"').replace('"0.171.0"', f'"{version}"'))
+
+    def test_an_outdated_codex_restarts_on_its_own_session(self):
+        win, sid = self.harness("codex")
+        pid = self.fg(win)
+        self.assertIn("skip: up to date (codex 0.170.0", self.refresh("once", win, "--dry-run"))
+        self.installed_now()
+        out = self.refresh("once", win, "--dry-run")
+        self.assertIn("codex 0.170.0 → codex 0.171.0", out)
+        self.assertIn("WOULD RESTART:", out)
+        self.assertIn(f"command codex resume '{sid}'", out)
+        self.assertTrue(alive(pid))
+        out = self.refresh("once", win)
+        self.assertIn(f"restarted {win}", out)
+        self.assertFalse(alive(pid))
+        self.assertNotIn(self.fg(win), (None, pid))
+        self.assertEqual(self.argv2()[-1][2:], ["resume", sid])
+        self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists(), self.viewer_pid(win)),
+                         ("", False, None))
+        self.assertEqual((self.opt(win, "@agent_state"), self.opt(win, "@agent_kind"), self.opt(win, "@agent_summary")),
+                         ("idle", "codex", "proj/My codex"))
+        # Now newer than the install: nothing to do. The run saw 0.171.0.
+        self.opt(win, "@agent_since", f"{int(time.time()) - 3 * HOUR} idle")
+        self.assertIn("skip: up to date", self.refresh("once", win, "--dry-run"))
+        self.assertRegex(self.installs.read_text(), r"\d+ 0\.171\.0\n$")
+
+    def test_a_reinstall_or_an_unknown_start_restarts_nothing(self):
+        # Its install (0.170.0) written again, same version: up to date.
+        win, _ = self.harness("codex")
+        pid = self.fg(win)
+        self.installed_now("0.170.0")
+        self.assertIn("skip: up to date (codex 0.170.0, reinstalled since it started)",
+                      self.refresh("once", win, "--dry-run"))
+        # Started before any install this has seen: never a restart on a guess.
+        self.installs.write_text(f"{int(time.time())} 0.169.0\n")
+        self.installed_now()
+        self.assertIn("skip: its codex version is unknown", self.refresh("once", win, "--dry-run"))
+        self.refresh("once", win, rc=3)
+        self.assertTrue(alive(pid))
+
+    def test_a_codex_refresh_is_as_careful_as_claudes(self):
+        # A draft (never carried by a restart), idle under 2 h, no installed
+        # package: refused, the codex left running.
+        win, _ = self.harness("codex", env="FAKE_DRAFT=half-a-thought")
+        young, _ = self.harness("codex", idle=60)
+        self.installed_now()
+        self.assertIn("unsent text in the agent's composer", self.refresh("once", win, "--dry-run"))
+        pid = self.fg(win)
+        self.assertIn("unsent text in the agent's composer", self.refresh("once", win, rc=3))
+        self.assertTrue(alive(pid))
+        self.assertEqual((self.opt(win, "@agent_asleep"), list(self.sdir.glob("*.json")) if self.sdir.exists() else []),
+                         ("", []))
+        self.assertIn("skip: idle under 2h", self.refresh("once", young, "--dry-run"))
+        self.pkg.unlink()
+        self.assertIn("skip: no installed codex package", self.refresh("once", win, "--dry-run"))
+        # Claude Code tabs never depend on it.
+        cw, _ = self.agent(version=tar.OLD)
+        self.assertIn("WOULD RESTART:", self.refresh("once", cw, "--dry-run"))
 
 
 class LooseEnds(SleepBase):

@@ -432,6 +432,190 @@ class CodexParityTests(unittest.TestCase):
         self.run_ticks(4)
         self.assertEqual(self.tails(), ["-c 65536 " + rp] * 2, self.tails())
 
+    # --- 2026-12-14: questions, failed turns, blocked Stops ---
+
+    def test_open_question_raises_needs_input_and_its_answer_clears_it(self):
+        now = int(time.time())
+        self.make({}, [])
+        ask = self.rollout("rollout-ask.jsonl", ev(now - 90, "task_started") + filler() + ask_call(now - 20))
+        answered = self.rollout("rollout-ans.jsonl", ev(now - 90, "task_started") + ask_call(now - 80)
+                                + ask_answer(now - 20) + filler())
+        perm = self.rollout("rollout-perm.jsonl", ev(now - 90, "task_started") + filler())
+        self.put({
+            "@1": self.codex_window(1, "running", now - 60, ask, **{"@agent_detail_kind": "run", "@agent_detail": "go"}),
+            # The question this tab raised, answered: back to running.
+            "@2": self.codex_window(2, "needs-input", now - 60, answered, **{
+                "@agent_detail_kind": "ask", "@agent_detail": "Which?", "@agent_ask_from": "main"}),
+            # A PermissionRequest gate on a live turn: never this rule's.
+            "@3": self.codex_window(3, "needs-input", now - 60, perm, **{
+                "@agent_detail_kind": "perm", "@agent_detail": "Bash ls", "@agent_ask_from": "main"}),
+            # A claude window with a stale rollout holding a question: no.
+            "@4": jw.W("main", 4, **{"@agent_state": "running", "@agent_kind": "claude",
+                                     "@agent_since": "%d running" % (now - 60), "@agent_rollout": ask}),
+        }, [{"window": w, "tty": CODEX_TTY} for w in ("@1", "@2", "@3")] + [{"window": "@4", "tty": CLAUDE_TTY}])
+        s = self.run_ticks(1)
+        self.assertEqual(s["windows"]["@1"]["opts"]["@agent_state"], "running", "two ticks, not one")
+        s = self.run_ticks(3)
+        o1 = s["windows"]["@1"]["opts"]
+        self.assertEqual((o1["@agent_state"], o1["@agent_detail_kind"], o1["@agent_ask_from"]),
+                         ("needs-input", "ask", "main"))
+        self.assertEqual(o1["@agent_detail"], "Which homepage redesign direction should the plan lock in?")
+        self.assertRegex(o1["@agent_since"], r"^\d+ needs-input$")
+        o2 = s["windows"]["@2"]["opts"]
+        self.assertEqual(o2["@agent_state"], "running")
+        self.assertNotIn("@agent_ask_from", o2)
+        self.assertEqual(s["windows"]["@3"]["opts"]["@agent_state"], "needs-input")
+        self.assertNotEqual(s["windows"]["@4"]["opts"]["@agent_state"], "needs-input")
+
+    def test_error_turn_end_is_failed_with_its_text(self):
+        now = int(time.time())
+        self.make({}, [])
+        over = self.rollout("rollout-over.jsonl", ev(now - 90, "task_started") + filler()
+                            + err_complete(now - 10, OVERLOADED))
+        other = self.rollout("rollout-other.jsonl", ev(now - 90, "task_started") + err_complete(now - 10, NOT_SUPPORTED))
+        self.put({
+            "@1": self.codex_window(1, "running", now - 60, over, **{"@agent_detail_kind": "run", "@agent_detail": "go"}),
+            "@2": self.codex_window(2, "needs-input", now - 60, other, **{"@agent_detail_kind": "perm"}),
+        }, [{"window": "@1", "tty": CODEX_TTY}, {"window": "@2", "tty": CODEX_TTY}])
+        s = self.run_ticks(4)
+        o1, o2 = s["windows"]["@1"]["opts"], s["windows"]["@2"]["opts"]
+        self.assertEqual((o1["@agent_state"], o1["@agent_detail_kind"]), ("failed", "fail"))
+        self.assertEqual(o1["@agent_detail"], "Selected model is at capacity. Please try a different model.")
+        self.assertRegex(o1["@agent_turn_end"], r"^\d+ - failed$")
+        self.assertEqual((o2["@agent_state"], o2["@agent_detail_kind"]), ("failed", "fail"))
+        self.assertEqual(o2["@agent_detail"], "The gpt-6.1-sol model is not supported when using Codex with a ChatGPT account.")
+
+    def test_done_painted_by_the_stop_then_an_error_is_failed(self):
+        # The Stop hook ran first (done), the task_complete with its error
+        # landed after: the fresh done/idle look turns it failed.
+        now = int(time.time())
+        self.make({}, [])
+        rp = self.rollout("rollout-late.jsonl", ev(now - 90, "task_started") + err_complete(now - 4, OVERLOADED))
+        self.put({"@1": self.codex_window(1, "done", now - 5, rp, **{
+            "@agent_detail_kind": "done", "@agent_detail": "turn finished", "@agent_turn_end": "%d t9 loud" % (now - 5)})},
+            [{"window": "@1", "tty": CODEX_TTY}])
+        s = self.run_ticks(2)
+        o = s["windows"]["@1"]["opts"]
+        self.assertEqual((o["@agent_state"], o["@agent_detail_kind"]), ("failed", "fail"))
+        self.assertEqual(o["@agent_turn_end"].split()[1:], ["01a1-turn", "failed"])
+        self.assertEqual(o["@agent_turn_result"], "01a1-turn loud")
+
+    def test_blocked_stop_turn_that_goes_on_is_running_again(self):
+        now = int(time.time())
+        self.make({}, [])
+        goes_on = self.rollout("rollout-go.jsonl", ev(now - 90, "task_started") + filler()
+                               + line_at(now - 3))
+        ended = self.rollout("rollout-end.jsonl", ev(now - 90, "task_started") + ev(now - 9, "task_complete")
+                             + line_at(now - 3))
+        stale = self.rollout("rollout-stale.jsonl", ev(now - 900, "task_started") + line_at(now - 800))
+        same = self.rollout("rollout-same.jsonl", ev(now - 90, "task_started") + line_at(now - 9))
+        te = {"@agent_turn_end": "%d t1 loud" % (now - 10), "@agent_detail_kind": "done", "@agent_detail": "ok"}
+        self.put({
+            "@1": self.codex_window(1, "done", now - 10, goes_on, **te),
+            "@2": self.codex_window(2, "done", now - 10, ended, **te),
+            "@3": self.codex_window(3, "idle", now - 10, stale),
+            "@4": self.codex_window(4, "done", now - 10, same, **te),     # within CX_CONT_GAP
+            "@5": self.codex_window(5, "done", now - 10, goes_on, **dict(te, **{"@agent_paused": "1"})),
+        }, [{"window": "@%d" % i, "tty": CODEX_TTY} for i in range(1, 6)])
+        s = self.run_ticks(2)
+        o1 = s["windows"]["@1"]["opts"]
+        self.assertEqual(o1["@agent_state"], "running")
+        self.assertRegex(o1["@agent_since"], r"^\d+ running$")
+        self.assertNotIn("@agent_turn_end", o1)
+        for w, st in (("@2", "done"), ("@3", "idle"), ("@4", "done"), ("@5", "done")):
+            self.assertEqual(s["windows"][w]["opts"]["@agent_state"], st, w)
+
+    def test_long_turn_whose_start_left_the_tail_is_open(self):
+        # 624 of 856 real turns wrote more than the 64 KB tail before their
+        # end: no turn marker in the tail at all is an open turn - unless
+        # the tail reaches the file's start (session_meta), where the first
+        # task_started always is.
+        now = int(time.time())
+        self.make({}, [])
+        big = "".join('{"timestamp":"%s","ordinal":9,"type":"response_item","payload":{"type":"message","content":"%s"}}\n'
+                      % (iso(now - 8), "y" * 1000) for _ in range(80))
+        long_turn = self.rollout("rollout-long.jsonl", ev(now - 900, "task_started") + big + line_at(now - 3))
+        fresh = self.rollout("rollout-fresh.jsonl", META + line_at(now - 3))
+        te = {"@agent_turn_end": "%d t1 loud" % (now - 10), "@agent_detail_kind": "done", "@agent_detail": "ok"}
+        self.put({"@1": self.codex_window(1, "done", now - 10, long_turn, **te),
+                  "@2": self.codex_window(2, "done", now - 10, fresh, **te)},
+                 [{"window": "@1", "tty": CODEX_TTY}, {"window": "@2", "tty": CODEX_TTY}])
+        s = self.run_ticks(2)
+        self.assertEqual(s["windows"]["@1"]["opts"]["@agent_state"], "running")
+        self.assertEqual(s["windows"]["@2"]["opts"]["@agent_state"], "done")
+
+    def test_a_failure_is_written_once_per_turn(self):
+        # The Stop (or an earlier tick) already wrote this turn's failure and
+        # Mack looked (idle, a fresh stamp): no second failed, no second page.
+        now = int(time.time())
+        self.make({}, [])
+        rp = self.rollout("rollout-f.jsonl", ev(now - 90, "task_started") + err_complete(now - 4, OVERLOADED))
+        self.put({"@1": self.codex_window(1, "idle", now - 3, rp, **{
+            "@agent_turn_end": "%d 01a1-turn failed" % (now - 4), "@agent_turn_result": "01a1-turn loud"})},
+            [{"window": "@1", "tty": CODEX_TTY}])
+        s = self.run_ticks(2)
+        self.assertEqual(s["windows"]["@1"]["opts"]["@agent_state"], "idle")
+        self.assertFalse([c for c in self.calls(s, "@1") if "failed" in c], self.calls(s, "@1"))
+
+    def test_resume_skips_a_focused_gate_and_keeps_a_quiet_prior(self):
+        now = int(time.time())
+        self.make({}, [])
+        open_turn = self.rollout("rollout-o.jsonl", ev(now - 90, "task_started") + line_at(now - 3))
+        te = "%d t1 loud" % (now - 10)
+        self.put({
+            # idle + @agent_pending: a gate Mack focused; its answer is the
+            # heartbeat's (pending consumed there), not this resume's.
+            "@1": self.codex_window(1, "idle", now - 10, open_turn, **{"@agent_pending": str(now - 10),
+                                                                       "@agent_turn_end": te}),
+            # A quiet turn's Stop restored the prior (done, "Earlier"): the
+            # resume saves it again for the real Stop.
+            "@2": self.codex_window(2, "done", now - 10, open_turn, **{"@agent_turn_end": "%d t1 quiet" % (now - 10),
+                "@agent_turn_result": "t1 quiet done", "@agent_detail_kind": "done", "@agent_detail": "Earlier result"}),
+        }, [{"window": "@1", "tty": CODEX_TTY}, {"window": "@2", "tty": CODEX_TTY}])
+        s = self.run_ticks(2)
+        o1, o2 = s["windows"]["@1"]["opts"], s["windows"]["@2"]["opts"]
+        self.assertEqual((o1["@agent_state"], o1["@agent_pending"], o1["@agent_turn_end"]), ("idle", str(now - 10), te))
+        self.assertEqual(o2["@agent_state"], "running")
+        self.assertEqual((o2["@agent_prior_state"], o2["@agent_prior_since"], o2["@agent_prior_detail_kind"],
+                          o2["@agent_prior_detail"]), ("done", "%d done" % (now - 10), "done", "Earlier result"))
+
+
+# Real line shapes (see codex_tail): the request_user_input call and its
+# answer from rollout-2026-06-01T20-05-45-019e864b… (bodies trimmed), the
+# failed task_completes from rollout-2026-10-12T08-42-21-01a130c7… and
+# rollout-2026-11-10T08-56-20-01a1c663….
+def ask_call(t):
+    return ('{"timestamp":"%s","ordinal":118,"type":"response_item","payload":{"type":"function_call",'
+            '"name":"request_user_input","arguments":"{\\"questions\\":[{\\"header\\":\\"Direction\\",'
+            '\\"id\\":\\"layout_direction\\",\\"question\\":\\"Which homepage redesign direction should the plan '
+            'lock in?\\",\\"options\\":[{\\"label\\":\\"Operating Model (Recommended)\\"}]}]}",'
+            '"call_id":"call_CHeXTdrhYTbjQ8VMhL3Fokrk"}}\n' % iso(t))
+
+
+def ask_answer(t):
+    return ('{"timestamp":"%s","ordinal":119,"type":"response_item","payload":{"type":"function_call_output",'
+            '"call_id":"call_CHeXTdrhYTbjQ8VMhL3Fokrk","output":"{\\"answers\\":{}}"}}\n' % iso(t))
+
+
+OVERLOADED = '{"message":"Selected model is at capacity. Please try a different model.","codex_error_info":"server_overloaded"}'
+NOT_SUPPORTED = ('{"message":"{\\"type\\":\\"error\\",\\"status\\":400,\\"error\\":{\\"type\\":\\"invalid_request_error\\",'
+                 '\\"message\\":\\"The \'gpt-6.1-sol\' model is not supported when using Codex with a ChatGPT account.\\",'
+                 '\\"code\\":\\"model_not_found\\"}}","codex_error_info":"other"}')
+
+
+def err_complete(t, err):
+    return ('{"timestamp":"%s","ordinal":9,"type":"event_msg","payload":{"type":"task_complete",'
+            '"root_turn_id":"01a1-turn","turn_id":"01a1-turn","last_agent_message":null,"error":%s,'
+            '"started_at":1,"completed_at":2,"duration_ms":7205}}\n' % (iso(t), err))
+
+
+META = ('{"timestamp":"2026-12-03T17:26:07.406Z","ordinal":0,"type":"session_meta",'
+        '"payload":{"account_scoped":true}}\n')
+
+
+def line_at(t):
+    return ('{"timestamp":"%s","ordinal":9,"type":"response_item","payload":{"type":"reasoning","summary":[]}}\n' % iso(t))
+
 
 if __name__ == "__main__":
     unittest.main()

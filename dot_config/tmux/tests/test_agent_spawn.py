@@ -27,7 +27,9 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+from unittest import mock
 import threading
 import time
 import unittest
@@ -156,7 +158,7 @@ class Unit(unittest.TestCase):
             self.assertEqual(AS.launch_line(t["codex"], f, header="[task from @a · agent-spawn s-x]",
                                             on_exit="command '/b/agent-spawn' _exited s-x $?"),
                              "command codex -- " + hq + "; command '/b/agent-spawn' _exited s-x $?")
-            # --resume (claude only): `--resume ID` before the pointer; with no
+            # --resume (claude, codex): `--resume ID` before the pointer; with no
             # prompt, no pointer and no --add-dir at all.
             self.assertEqual(AS.launch_line(t["claude"], f, resume="abc-123-def", prompt=False,
                                             on_exit="command '/b/agent-spawn' _exited s-x $?"),
@@ -165,7 +167,14 @@ class Unit(unittest.TestCase):
             self.assertEqual(AS.launch_line(t["claude"], f, resume="abc-123-def"),
                              "unset CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS; "
                              "command claude --resume 'abc-123-def' " + ad + "-- " + q)
-            for h in ("codex", "abby"):
+            # codex: the `resume ID` subcommand after the global flags (as
+            # closed-tabs.sh reopens one), the pointer after it.
+            self.assertEqual(AS.launch_line(t["codex"], f, "m1", resume="abc-123-def", prompt=False,
+                                            on_exit="command '/b/agent-spawn' _exited s-x $?"),
+                             "command codex -m 'm1' resume 'abc-123-def'; command '/b/agent-spawn' _exited s-x $?")
+            self.assertEqual(AS.launch_line(t["codex"], f, resume="abc-123-def"),
+                             "command codex resume 'abc-123-def' -- " + q)
+            for h in ("abby", "opencode", "grok"):
                 with self.assertRaises(AS.Fail) as c:
                     AS.launch_line(t[h], f, resume="abc-123-def")
                 self.assertEqual(c.exception.code, 13)
@@ -2047,13 +2056,219 @@ class Live(unittest.TestCase):
         self.assertEqual(r.returncode, 13, r.stderr)
         self.assertIn("already running in pane %s" % xp, r.stderr)
         # Refusals and usage errors.
-        for args, code, word in ((["--resume", "1111aaaa-0000-0000-0000-000000000000"], 13, "no Claude session"),
-                                 (["--resume", sess, "--harness", "codex"], 13, "Claude only"),
+        for args, code, word in ((["--resume", "1111aaaa-0000-0000-0000-000000000000"], 13,
+                                  "neither a Claude session (~/.claude/projects) nor a Codex session"),
+                                 (["--resume", "1111aaaa-0000-0000-0000-000000000000", "--harness", "claude"], 13,
+                                  "no Claude session"),
+                                 (["--resume", sess, "--harness", "opencode"], 13, "Claude and Codex only"),
+                                 (["--resume", sess, "--harness", "codex"], 13, "no Codex session"),
                                  (["--resume", sess, "--dir", str(self.tmp)], 2, "not session"),
                                  (["--resume", "../../etc"], 2, "not a Claude session id")):
             r = self.cli("spawn", *args)
             self.assertEqual(r.returncode, code, (args, r.stderr))
             self.assertIn(word, r.stderr)
+
+    def codex_session(self, sid, cwd, first="Fix the parser\nthen test it", last_cwd=None, archived=False,
+                      model="gpt-5.5-codex", effort="high"):
+        """A Codex rollout under the fake HOME's ~/.codex/sessions (or
+        archived_sessions), and its tab hooks trusted (codex_trust). Junk
+        lines a real reader must skip: JSON that is no object, a null text,
+        a payload that is no object. Two turn_contexts: the LAST one's model
+        and effort count."""
+        codex = self.home / ".codex"
+        d = codex / ("archived_sessions" if archived else "sessions/2026/12/14")
+        d.mkdir(parents=True, exist_ok=True)
+        recs = [{"type": "session_meta", "payload": {"id": sid, "cwd": str(cwd)}},
+                {"type": "turn_context", "payload": {"cwd": str(cwd), "model": "gpt-old", "effort": "low"}},
+                [1, 2], "a string", None, 7,
+                {"type": "response_item", "payload": "not an object"},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": None}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": None}, "junk"]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "<environment_context>\n  <cwd>%s</cwd>\n</environment_context>" % cwd}]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": first}]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": None}, {"type": "output_text", "text": "Parser fixed."}]}},
+                {"type": "turn_context", "payload": {"cwd": str(last_cwd or cwd), "model": model, "effort": effort}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "Parser fixed."}}]
+        (d / ("rollout-2026-12-14T10-00-00-%s.jsonl" % sid)).write_text("".join(json.dumps(r) + "\n" for r in recs))
+        hp = codex / "hooks.json"
+        hp.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "~/agent-tab-indicator.sh done codex"}]}]}}))
+        (codex / "config.toml").write_text('[hooks.state."%s:stop:0:0"]\ntrusted_hash = "sha256:b"\n' % hp)
+
+    CODEX_SHAPES = (
+        # (shape, live): how `ps` shows a process naming `codex ... resume SID`.
+        ("native", True),     # the native binary, a flag before `resume`
+        ("node", True),       # node + the npm script, the wrapper's --no-daemon -c first
+        ("wrapper", True),    # sh running ~/.local/bin/codex
+        ("maxctx", True),     # python running codex-max-context.py launch
+        ("images", False),    # `-i a.png resume ID`: images, no resume
+        ("prompt", False),    # `codex fix resume ID`: a prompt
+        ("grep", False),      # grep codex resume ID
+        ("pgrep", False),     # pgrep -f codex resume ID
+        ("claude", False),    # claude codex resume ID (a prompt that starts so)
+    )
+
+    def codex_argv(self, shape, sess):
+        """A long-lived process (30 s) whose argv has SHAPE (CODEX_SHAPES):
+        real interpreters under the names ps shows, never a real codex."""
+        d = self.tmp / "shapes"
+        if not d.exists():
+            for sub in ("hosts", "npm", "wrap", "native"):
+                (d / sub).mkdir(parents=True)
+            py = os.path.realpath(sys.executable)
+            for name in ("node",):
+                os.symlink(py, d / "hosts" / name)
+            for name in ("grep", "pgrep", "claude"):
+                os.symlink("/bin/sh", d / "hosts" / name)
+            os.symlink(py, d / "native/codex")
+            (d / "npm/codex").write_text("import time; time.sleep(30)\n")
+            # One-second naps: a killed shell leaves no 30 s orphan behind.
+            (d / "wrap/codex").write_text("i=0; while [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done\n")
+            (d / "codex-max-context.py").write_text("import time; time.sleep(30)\n")
+        nap = "__import__('time').sleep(30)"
+        return {"native": [str(d / "native/codex"), "-c", nap, "resume", sess],
+                "node": [str(d / "hosts/node"), str(d / "npm/codex"), "--no-daemon", "-c", "model_context_window=1",
+                         "resume", sess],
+                "wrapper": ["/bin/sh", str(d / "wrap/codex"), "resume", sess],
+                "maxctx": [os.path.realpath(sys.executable), str(d / "codex-max-context.py"), "launch", "-m", "x",
+                           "resume", sess],
+                "images": [str(d / "native/codex"), "-c", nap, "-i", "a.png", "resume", sess],
+                "prompt": [str(d / "native/codex"), "-c", nap, "fix", "resume", sess],
+                "grep": [str(d / "hosts/grep"), str(d / "wrap/codex"), "resume", sess],
+                "pgrep": [str(d / "hosts/pgrep"), "-f", str(d / "wrap/codex"), "resume", sess],
+                "claude": [str(d / "hosts/claude"), str(d / "wrap/codex"), "resume", sess]}[shape]
+
+    def test_codex_resumed_ids_and_turn_context(self):
+        s = "019b2c3d-3333-7222-8333-123456789abc"
+        for argv, want in ((["/v/codex", "resume", s], [s]),
+                           (["node", "/x/.bun/bin/codex", "--no-daemon", "-c", "resume", "resume", s, "hi"], [s]),
+                           (["/bin/zsh", "/h/.local/bin/codex", "-m", "x", "resume", "--all", s], [s]),
+                           (["/usr/bin/python3", "/s/codex-max-context.py", "launch", "-m", "x", "resume", "-m", "y", s],
+                            [s]),
+                           (["codex", "-i", "a.png", "b.png", "-m", "x", "resume", s], [s]),
+                           (["codex", "-i", "a.png", "resume", s], []),            # images, all of them
+                           (["/v/codex", "resume", "--last"], []),
+                           (["/v/codex", "fix", "resume", s], []),                 # a prompt
+                           (["/v/codex", "--", "resume", s], []),
+                           (["python3", "-c", "x", "/x/codex", "resume", s], []),
+                           (["python3", "/x/codex", "resume", s], []),             # python is no codex host
+                           (["grep", "codex", "resume", s], []),
+                           (["pgrep", "-f", "codex", "resume", s], []),
+                           (["claude", "codex", "resume", s], []),
+                           (["/bin/sh", "/s/codex-max-context.py", "launch", "resume", s], [])):
+            with self.subTest(argv=argv):
+                self.assertEqual(AS.codex_resumed_ids(argv), want)
+        # The LAST turn_context's model and effort; junk lines skipped; a
+        # malformed name is dropped, never passed to the shell line.
+        self.codex_session(s, self.tmp)
+        old = AS.HOME
+        AS.HOME = str(self.home)
+        try:
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
+                path = AS.codex_session_path(s)
+                self.assertEqual(AS.codex_turn_context(path), ("gpt-5.5-codex", "high"))
+                self.assertEqual(AS.codex_first_user_text(path), "Fix the parser\nthen test it")
+                self.assertEqual(AS.read_codex(path), "Parser fixed.")
+                self.codex_session(s, self.tmp, model="gpt; rm -rf ~", effort="High!")
+                self.assertEqual(AS.codex_turn_context(path), ("", ""))
+                self.codex_session(s, self.tmp, model=None, effort=None)
+                self.assertEqual(AS.codex_turn_context(path), ("", ""))
+                self.assertEqual(AS.codex_turn_context(str(self.tmp / "missing.jsonl")), ("", ""))
+        finally:
+            AS.HOME = old
+
+    def test_spawn_resume_codex(self):
+        sess = "019b2c3d-1111-7222-8333-123456789abc"
+        proj, moved = self.tmp / "cproj", self.tmp / "cproj2"
+        proj.mkdir()
+        moved.mkdir()
+        self.codex_session(sess, proj, last_cwd=moved)        # it last ran in cproj2
+        env = {"CODEX_HOME": str(self.home / ".codex")}
+        # No --harness: no Claude transcript, a Codex rollout: codex. No
+        # prompt: `codex resume ID` through the wrapper's path (none here:
+        # `command codex`), in the directory it last ran in, nothing sent.
+        r = self.cli("spawn", "--resume", sess, "--json", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        self.assertEqual(info["harness"], "codex")
+        line = self.autostart(info["id"])
+        # The model and effort it last ran on (the LAST turn_context), as ⌘Z's
+        # build_cmd passes them: never the config default.
+        self.assertIn("command codex -m 'gpt-5.5-codex' -c 'model_reasoning_effort=high' resume '%s'; "
+                      "command '%s' _exited %s $?" % (sess, self.bin / "agent-spawn", info["id"]), line)
+        self.assertNotIn("task brief", line)
+        self.assertEqual(info["dir"], os.path.realpath(moved))
+        self.assertEqual(self.opt(info["window"], "@agent_kind"), "codex")
+        self.assertEqual(self.opt(info["window"], "@agent_spawn_task"), "resumed: Fix the parser")
+        self.assertTrue((self.state / info["id"] / "task.md").read_text().startswith("[Codex session %s resumed" % sess))
+        m = self.meta(info["id"])
+        self.assertEqual((m["resume"], m["child"]["session_id"], m["child"]["harness"], m["child"]["model"]),
+                         (sess, sess, "codex", "gpt-5.5-codex"))
+        self.assertTrue(m["child"]["transcript"].endswith("-%s.jsonl" % sess))
+        r = self.cli("wait", info["id"], "--json", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)[0]
+        self.assertIn("no turn since it was resumed", res["detail"])
+        self.assertEqual(res["reply"], "Parser fixed.")                # the rollout's own last reply
+        # A live child already resuming it: never twice.
+        r = self.cli("spawn", "--resume", sess, "--harness", "codex", "--", "go on", **env)
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("already running", r.stderr)
+        self.tm("kill-window", "-t", info["window"])
+        # With a prompt and a model: global flags, then `resume ID`, then the pointer.
+        r = self.cli("spawn", "--resume", sess, "--harness", "codex", "--model", "m9", "--json", "--",
+                     "now", "add", "docs", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info2 = json.loads(r.stdout)
+        line = self.autostart(info2["id"])
+        self.assertIn("command codex -m 'm9' resume '%s' -- " % sess, line)    # --model wins, no effort
+        self.assertNotIn("model_reasoning_effort", line)
+        self.assertIn("Your task brief is in", line)
+        self.assertNotIn("now add docs", line)
+        self.tm("kill-window", "-t", info2["window"])
+        # A tab already running it (the codex tracker's record on a live pane).
+        xp, _ = self.agent_window(**{"@agent_kind": "codex"})
+        pid = self.tm("display-message", "-p", "-t", xp, "#{pane_pid}").stdout.strip()
+        rec = self.res / ("codex-%s.json" % pid)
+        rec.write_text(json.dumps({"session_id": sess, "env": {"tmux_pane": xp}}))
+        r = self.cli("spawn", "--resume", sess, **env)
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("already running in pane %s" % xp, r.stderr)
+        rec.unlink()
+        # A process started to resume it: `codex [flags] resume ID`, as ps
+        # shows the wrapper's exec (node + the npm script, --no-daemon first).
+        p = subprocess.Popen(self.codex_argv("node", sess))
+        try:
+            time.sleep(0.3)
+            r = self.cli("spawn", "--resume", sess, **env)
+            self.assertEqual(r.returncode, 13, r.stderr)
+            self.assertIn("already running in pid %d" % p.pid, r.stderr)
+        finally:
+            p.kill()
+            p.wait()
+        # Refusals and usage errors. An id in neither store says so (and
+        # where an archived Codex one is), not "no Claude session".
+        gone = "019b2c3d-0000-7222-8333-000000000000"
+        arch = "019b2c3d-9999-7222-8333-000000000000"
+        self.codex_session(arch, proj, archived=True)
+        for args, code, word in ((["--resume", gone, "--harness", "codex"], 13, "no Codex session"),
+                                 (["--resume", gone], 13, "neither a Claude session (~/.claude/projects) nor a "
+                                  "Codex session (~/.codex/sessions) has id " + gone),
+                                 (["--resume", arch], 13, "it is archived: %s" % (self.home / ".codex/archived_sessions")),
+                                 (["--resume", arch, "--harness", "codex"], 13, "unarchive it first"),
+                                 (["--resume", "not-a-uuid-at-all", "--harness", "codex"], 2, "not a Codex session id"),
+                                 (["--resume", sess, "--dir", str(proj)], 2, "not session"),
+                                 (["--resume", sess, "--harness", "grok"], 13, "Claude and Codex only")):
+            r = self.cli("spawn", *args, **env)
+            self.assertEqual(r.returncode, code, (args, r.stderr))
+            self.assertIn(word, r.stderr)
+        shutil.rmtree(moved)
+        r = self.cli("spawn", "--resume", sess, **env)
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("directory %s is gone" % moved, r.stderr)
 
     def test_resume_never_twice_processes_and_the_lock(self):
         self.assertEqual(AS.resumed_ids(["claude", "--resume", "abc", "-r", "def", "--resume=ghi", "-r=jkl",
@@ -2129,6 +2344,10 @@ class Live(unittest.TestCase):
                           live))
         cases.append(("argv of an agent-spawn command line", None,
                       ["python3", str(fake_spawn), "spawn", "--resume", sess], False))
+        # Codex: `codex [flags] resume ID` as the wrapper -> node -> native
+        # chain shows it, and the look-alikes that are no codex resume.
+        for shape, live in self.CODEX_SHAPES:
+            cases.append(("codex argv: %s" % shape, None, self.codex_argv(shape, sess), live))
         for name, setup, argv, live in cases:
             with self.subTest(name):
                 f = setup() if setup else None

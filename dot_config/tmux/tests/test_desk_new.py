@@ -207,6 +207,42 @@ class Desk(ts.Server):
         self.assertEqual(self.on(), f"main:{wid}")
         self.assertEqual(self.autostart(row), "claude")
 
+    def test_agent_flag_and_the_default_agent(self):
+        # --agent codex: a codex desk tab; no --agent: the DEFAULT agent
+        # (@agent_default, resolved by agent-launch.sh start); --agent claude
+        # wins over it. Each armed for the sweep (born/<wid>).
+        Path(self.fake, "codex").write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.fake, "codex"), 0o755)
+        Path(self.fake, "aider").write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.fake, "aider"), 0o755)
+        codex_home = os.path.join(self.base, "codex-home")     # logged in
+        os.makedirs(codex_home)
+        Path(codex_home, "auth.json").write_text("{}")
+        self.env["CODEX_HOME"] = codex_home
+        state = os.path.join(self.base, "state")
+        born = lambda w: os.path.exists(os.path.join(state, "tmux-desk", "born", w))
+        self.env["XDG_STATE_HOME"] = state
+        for args, default, kind in ((("--agent", "codex"), None, "codex"), ((), "codex", "codex"),
+                                    (("--agent", "claude"), "codex", "claude"), ((), "", "claude")):
+            if default is not None:
+                self.t("set", "-g", "@agent_default", default)
+            r = self.desk_new(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            wid = r.stdout.strip()
+            row = self.rows()[wid]
+            self.wait(lambda: self.rows()[wid]["@agent_kind"], kind)
+            self.assertEqual(self.autostart(row), kind, args)
+            self.assertEqual(row["pane_start_path"], self.desk)
+            self.assertTrue(born(wid), args)
+        self.assertNotEqual(self.desk_new("--agent").returncode, 0)
+        # A hookless agent (route --agent aider): it opens, a marked shell at
+        # ~/desk, never born, so not armed for the sweep.
+        r = self.desk_new("--agent", "aider")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wid = r.stdout.strip()
+        self.assertEqual(self.t("display", "-p", "-t", wid, "#{@agent_state}|#{@agent_harness}"), "|aider")
+        self.assertFalse(born(wid))
+
     def test_option_w_slash_opens_a_desk_tab_and_switches(self):
         before = set(self.rows())
         self.key("M-w", "/")

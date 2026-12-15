@@ -24,7 +24,10 @@ SubagentStart, closed at SubagentStop (see load_tasks). A tab child's jobs
 carry spawn / parent_sid / parent_win: they stay jobs (an agent's whole
 task, job-level priors) linked to the parent's open job (tab_child). `start`
 then only DESCRIBES the task the hooks opened; explicit start/done still
-work and win.
+work and win. Codex tabs get the same lines through codex-progress-hook
+(session = the thread id), stamped harness "codex" (lines without one are
+Claude Code's); a Codex thread with no turn lines from the hooks is measured
+from its rollout's turns (~/.codex/sessions, $CODEX_HOME; codex_turns).
 A job ENDS when its tab's turn ends with nothing out (auto_end, after the
 hooks' settle): it closes at that stop once END_GRACE_S passes without a
 follow-up (a follow-up inside it continues the same task; after it, round
@@ -693,6 +696,11 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
             if e == "auto_open":
                 t.setdefault("features", {})
                 if t["level"] == "job":
+                    # A harness other than Claude Code names itself on the
+                    # line (the hooks stamp Codex's); a later `start` that
+                    # describes the job may still say otherwise.
+                    if ev.get("harness") and ev["harness"] != "claude":
+                        t["features"] = {**t["features"], "harness": ev["harness"]}
                     for j in _open_jobs_of(tasks, t.get("sid")):
                         # an ending one closes at the stop that ended it
                         j["status"], j["close"] = "closing", ({"ts": j["ending"], "why": "stop"} if j.get("ending")
@@ -703,8 +711,9 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
                     for u in tasks.values():  # a previous round that never stopped
                         if u["status"] == "open" and u.get("agent_id") and u["agent_id"] == t.get("agent_id"):
                             u["status"], u["close"] = "closing", {"ts": t["ts"], "why": "resumed"}
+                    # (lines from before the hooks named the harness: Claude's)
                     t["features"] = {"kind": classify(t.get("desc"), t.get("agent_type"), 0),
-                                     "round": t.get("round") or 1, "harness": "claude"}
+                                     "round": t.get("round") or 1, "harness": t.get("harness") or "claude"}
                     jobs = _open_jobs_of(tasks, t.get("sid"))
                     t["parent"] = max(jobs, key=lambda j: j["ts"])["id"] if jobs else None
             elif _jobish(t) and not t.get("agent_id"):
@@ -1244,8 +1253,92 @@ def session_turns(sid):
         except (KeyError, TypeError, ValueError):
             continue
         turns.append({"s": s, "e": e, "mack": bool(r.get("mack")), "bg": int(r.get("bg") or 0)})
+    if not turns and CODEX_SID_RE.fullmatch(sid or ""):
+        # A Codex thread the hooks never saw (its hooks untrusted, the server
+        # down): its turns from its own rollout.
+        turns = codex_turns(sid)
     turns.sort(key=lambda x: x["s"])
     return turns
+
+
+# ── Codex rollouts ───────────────────────────────────────────────────────────
+# A Codex thread's id (its hooks' session_id) is a UUIDv7; Claude's are v4.
+CODEX_SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
+_CODEX_TURNS = {}
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def codex_rollout(sid):
+    """The thread's rollout JSONL (sessions/YYYY/MM/DD/rollout-*-<sid>.jsonl,
+    or archived_sessions/), or None."""
+    if not CODEX_SID_RE.fullmatch(sid or ""):
+        return None
+    h = glob.escape(codex_home())
+    for pat in (os.path.join(h, "sessions", "*", "*", "*", f"rollout-*-{sid}.jsonl"),
+                os.path.join(h, "archived_sessions", f"rollout-*-{sid}.jsonl")):
+        hits = glob.glob(pat)
+        if hits:
+            return max(hits, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+    return None
+
+
+def codex_turns(sid):
+    """A Codex thread's turns from its rollout, as session_turns gives them:
+    each event_msg task_started (its turn_trigger "user" or "queue" = Mack
+    typed it, now or while a turn ran, unless its message is another agent's
+    `[message from @…]`; an exec turn is not his) to its
+    task_complete / turn_aborted, else to the last line written before the
+    next turn started (an interrupted turn the rollout never closed)."""
+    p = codex_rollout(sid)
+    if not p:
+        return []
+    try:
+        sig = (p, os.path.getsize(p), os.path.getmtime(p))
+    except OSError:
+        return []
+    if _CODEX_TURNS.get(sid, (None,))[0] == sig:
+        return [dict(x) for x in _CODEX_TURNS[sid][1]]
+    turns, cur, last = [], None, None
+    for r in read_jsonl(p):
+        ts = _iso(r.get("timestamp")) if isinstance(r.get("timestamp"), str) else None
+        pl = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+        kind = pl.get("type") if r.get("type") == "event_msg" else None
+        if kind == "task_started":
+            if cur is not None:
+                cur["e"] = last if last is not None else cur["s"]
+                turns.append(cur)
+            if ts is None:
+                cur = None
+                continue
+            trig = (pl.get("turn_attribution") or {}).get("turn_trigger") if isinstance(
+                pl.get("turn_attribution"), dict) else None
+            cur = {"s": ts, "e": ts, "mack": trig in (None, "user", "queue"), "bg": 0, "turn": pl.get("turn_id")}
+        elif (cur is not None and cur["mack"] and not cur.get("said") and r.get("type") == "response_item"
+              and pl.get("type") == "message" and pl.get("role") == "user"):
+            # Typed into the box, but a peer's message pasted there is not Mack's.
+            for c in pl.get("content") or []:
+                text = (c.get("text") or "").lstrip() if isinstance(c, dict) else ""
+                if text and not text.startswith(("<", "# AGENTS.md")):  # (Codex's own scaffolding)
+                    cur["said"] = True
+                    cur["mack"] = not text.startswith("[message from")
+                    break
+        elif kind in ("task_complete", "turn_aborted") and cur is not None and (
+                not pl.get("turn_id") or not cur.get("turn") or pl.get("turn_id") == cur.get("turn")):
+            e = pl.get("completed_at")
+            cur["e"] = float(e) if isinstance(e, (int, float)) else (ts if ts is not None else last or cur["s"])
+            turns.append(cur)
+            cur = None
+        if ts is not None:
+            last = ts
+    if cur is not None:
+        cur["e"] = last if last is not None else cur["s"]
+        turns.append(cur)
+    out = [{"s": x["s"], "e": max(x["e"], x["s"]), "mack": x["mack"], "bg": 0} for x in turns]
+    _CODEX_TURNS[sid] = (sig, out)
+    return [dict(x) for x in out]
 
 
 def session_kids(sid, t0, t1):

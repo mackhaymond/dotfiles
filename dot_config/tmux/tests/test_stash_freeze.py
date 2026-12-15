@@ -60,6 +60,17 @@ fi
 exit 0
 '''
 
+# agent-refresh.sh stand-in for `box <pane> <kind>` (foreign_unsent).
+BOX_STUB = r'''#!/bin/bash
+d=$(dirname "$0")
+echo "$*" >> "$d/box-calls"
+case "$(cat "$d/box-mode" 2>/dev/null)" in
+    draft) exit 3 ;;
+    unknown) echo "no prompt box on screen (a dialog or menu may be up)"; exit 2 ;;
+esac
+exit 0
+'''
+
 
 @unittest.skipUnless(TMUX, "tmux not installed")
 class Base(unittest.TestCase):
@@ -73,6 +84,12 @@ class Base(unittest.TestCase):
         wrapper.chmod(0o755)
         self.stub = Path(self.tmp, "closed-tabs.sh")
         self.stub.write_text(STUB)
+        # agent-refresh.sh's `box` (the other harnesses' composer, stash.sh's
+        # foreign_unsent): a stub that logs its argv to box-calls and answers
+        # from box-mode (none: empty; "draft"; "unknown"). The real reader on
+        # a codex screen: BoxGuard.
+        self.box_stub = Path(self.tmp, "agent-refresh.sh")
+        self.box_stub.write_text(BOX_STUB)
         self.calls = Path(self.tmp, "closed-calls")
         self.mode = Path(self.tmp, "closed-mode")
         self.rdir = Path(self.tmp, "resurrect")
@@ -90,7 +107,7 @@ class Base(unittest.TestCase):
         self.env.update(TERM="xterm-256color", HOME=self.tmp, TMPDIR=self.tmp + "/", ZDOTDIR=self.tmp,
                         AGENT_FOCUS_NOTICE="", XDG_STATE_HOME=os.path.join(self.tmp, "state"),
                         NOTIFY_SH=os.path.join(self.tmp, "no-notify"), STASH_SELF=str(wrapper),
-                        CLOSED_TABS_SH=str(self.stub), SHELL="/bin/zsh",
+                        CLOSED_TABS_SH=str(self.stub), AGENT_REFRESH_SH=str(self.box_stub), SHELL="/bin/zsh",
                         STASH_LOG=os.path.join(self.tmp, "Library/Logs/tmux-stash.log"), STASH_NO_DESCRIBE="1",
                         # agent-status: the test's server (start_server), its
                         # state, pause and session files all in the temp dir.
@@ -523,6 +540,78 @@ classify_window '{w}'; printf '%s|%s' "$CL_KIND" "$CL_WHY"
                 self.assertEqual(out, f"0|{why}")
         out = self.source(f"has_unsent_input() {{ return 1; }}\npin_recheck '{w}' '{p}' codex; echo $?")
         self.assertEqual(out.strip(), "1")
+
+    def test_a_codex_draft_refuses_the_park_and_the_pin(self):
+        """Codex (and every harness with a reader) gets the composer guard
+        Claude has: a draft, or a composer that cannot be read, refuses before
+        anything moves, and again right before close --pin."""
+        self.mode.write_text("pin")
+        self.keep_one()
+        box_mode = Path(self.tmp, "box-mode")
+        codex = self.fake("codex")
+        for mode, why in (("draft", "unsent text in the agent's composer"),
+                          ("unknown", "can't read codex's composer: no prompt box on screen (a dialog or menu may be up)")):
+            with self.subTest(mode=mode):
+                box_mode.write_text(mode)
+                w = self.new_window()
+                p = self.pane(w)
+                job = self.run_job(p, f"'{codex}' 1000")
+                self.script("stash-many", w)
+                self.assertEqual(self.session_of(w), "main")           # left exactly where it was
+                self.assertFalse(self.state(job).startswith("T"))
+                self.assertFalse(self.calls.exists())                  # never closed
+                self.assertIn(why, self.log())
+                self.assertIn(f"box {p} codex", Path(self.tmp, "box-calls").read_text())
+                out = self.source(f"pin_recheck '{w}' '{p}' codex; printf '%s|%s' $? \"$RECHECK_WHY\"")
+                self.assertEqual(out, f"0|{why}")
+        # `check` for agent-refresh.sh's carried-over draft passes a draft.
+        box_mode.write_text("draft")
+        out = self.source(f"STASH_DRY=1 STASH_CHECK_ALLOW_DRAFT=1; check_foreign_unsent '{p}' codex; echo $?")
+        self.assertEqual(out.strip(), "1")
+        # Read empty: pinned as before.
+        box_mode.unlink()
+        self.script("stash-many", w)
+        self.assertEqual(self.calls.read_text().split()[:3], ["close", "--pin", p])
+
+    def test_the_reader_kinds(self):
+        out = self.source("for a in codex codex.js opencode grok grok-macos-arm64 copilot agy claude abby gemini; do "
+                          "printf '%s=%s ' \"$a\" \"$(foreign_box_kind \"$a\")\"; done")
+        self.assertEqual(out.split(), ["codex=codex", "codex.js=codex", "opencode=opencode", "grok=grok",
+                                       "grok-macos-arm64=grok", "copilot=copilot", "agy=agy", "claude=", "abby=",
+                                       "gemini="])
+        # A harness with no reader is let go, as before; agent-refresh.sh
+        # missing refuses one that has one.
+        out = self.source("foreign_unsent %1 gemini; echo $?")
+        self.assertEqual(out.strip(), "1")
+        out = self.source("foreign_unsent %1 codex; printf '%s|%s' $? \"$FOREIGN_WHY\"",
+                          env={"AGENT_REFRESH_SH": os.path.join(self.tmp, "nope.sh")})
+        self.assertEqual(out, "0|can't read codex's composer: agent-refresh.sh is missing")
+
+    def test_the_real_reader_on_a_codex_screen(self):
+        """agent-refresh.sh's own `box` (tmux-mcp's codex reader) on a screen
+        drawn as codex 0.171 draws it: the dim placeholder is empty, text is a
+        draft."""
+        refresh = HERE / "scripts" / "executable_agent-refresh.sh"
+        screen = Path(self.tmp, "codex-screen.sh")
+        screen.write_text("#!/bin/sh\nprintf '\\033[H\\033[2Jhello\\n\\n'\n"
+                          "if [ -n \"$1\" ]; then printf '\\033[1m›\\033[0m %s\\n' \"$1\"\n"
+                          "else printf '\\033[1m›\\033[0m \\033[2mAsk Codex to do anything\\033[0m\\n'; fi\n"
+                          "printf '\\n  \\033[38;2;246;226;183mgpt-6.1-sol high\\033[39m · Ready\\n'\n"
+                          # The cursor on the composer row (as Codex keeps it).
+                          "[ -n \"$2\" ] || printf '\\033[3;3H'\n"
+                          "exec sleep 1000\n")
+        screen.chmod(0o755)
+        env = {"AGENT_REFRESH_SH": str(refresh)}
+        for draft, want in (("", "1|"), ("half a thought", "0|unsent text in the agent's composer"),
+                            ("' 'away", "0|can't read codex's composer: the prompt box does not have the cursor "
+                                         "(a dialog or menu may be up)")):
+            with self.subTest(draft=draft):
+                w = self.new_window()
+                p = self.pane(w)
+                self.run_job(p, f"'{screen}' '{draft}'")
+                self.wait_for(lambda: "›" in self.t("capture-pane", "-p", "-t", p), "the composer")
+                out = self.source(f"foreign_unsent '{p}' codex; printf '%s|%s' $? \"$FOREIGN_WHY\"", env=env)
+                self.assertEqual(out, want)
 
     def test_a_range_parks_what_it_can_and_keeps_the_rest(self):
         self.keep_one()

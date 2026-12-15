@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
 # CMD+SHIFT+R (wezterm) → prefix+K → this popup: fuzzy-pick a directory from
-# zoxide's frecency list, then open a new claude tab at the end of the tab bar
-# in it. Escape / ^C picks nothing and creates no tab.
+# zoxide's frecency list, then open a new tab of the DEFAULT agent (claude
+# unless @agent_default names another: agent-launch.sh default, read at the
+# invoking pane as ⌘R reads it) at the end of the tab bar in it. Escape / ^C
+# picks nothing and creates no tab.
 #
 # The tab is created from INSIDE the popup rather than by the key binding,
 # because display-popup -E cannot hand a value back to tmux -- it can only
@@ -61,6 +63,24 @@ notify_user() {
   return 0
 }
 
+# agent-launch.sh as the server knows it (@launch_sh, a command line), else
+# beside this script, else the installed one: the one table of agents.
+launch() {
+  local s d="${BASH_SOURCE[0]%/*}"
+  local -a cmd
+  [ "$d" = "${BASH_SOURCE[0]}" ] && d=.
+  s="$(tmux show -gqv @launch_sh 2>/dev/null)"
+  if [[ -n "$s" ]]; then
+    read -ra cmd <<<"$s"
+  else
+    for s in "$d/agent-launch.sh" "$d/executable_agent-launch.sh" "$HOME/.config/tmux/scripts/agent-launch.sh"; do
+      [[ -f "$s" ]] && break
+    done
+    cmd=(bash "$s")
+  fi
+  "${cmd[@]}" "$@"
+}
+
 # stderr is thrown away with the popup, so anything worth seeing goes to the
 # client underneath it (notify.sh: its sidebar, else its status line).
 die() {
@@ -78,6 +98,11 @@ main() {
   [[ -n "$session" ]] || die "could not resolve the session name"
   pane_path="$(tmux display-message -p '#{pane_current_path}')"
   [[ -d "$pane_path" ]] || pane_path="$HOME"
+  # The agent, resolved once (anything that fails: claude, as before).
+  local agent
+  agent="$(launch default "$(tmux display-message -p '#{pane_id}' 2>/dev/null)" 2>/dev/null)" || agent=""
+  agent="${agent%%$'\n'*}"
+  [[ -n "$agent" ]] || agent=claude
 
   # Candidates, best first: $HOME (always the top row, so enter alone keeps
   # the old unconditional destination of this key), this tab's cwd, then
@@ -104,8 +129,8 @@ main() {
     --info=inline \
     --print-query \
     --tiebreak=index \
-    --prompt='claude in: ' \
-    --header='enter: new claude tab at end · esc: cancel' \
+    --prompt="$agent in: " \
+    --header="enter: new $agent tab at end · esc: cancel" \
     --preview "'$SELF' --preview {}" \
     --preview-window=right:50%:nowrap:noinfo)"
   status=$?
@@ -129,6 +154,12 @@ main() {
   # trailing slash (2026-10-22).
   target="$(cd "$target" && pwd)"
 
+  # Another agent than claude: agent-launch.sh opens it (its command, kind,
+  # birth and harness), at the end of this session.
+  if [[ "$agent" != claude ]]; then
+    launch open "$agent" "${session}:{end}" "$target" >/dev/null || die "could not open $agent in $target"
+    exit 0
+  fi
   # Mirrors `bind K`'s old body. claude is NOT the window command (quitting it
   # would close the tab); ZSH_AUTOSTART tells .zshrc to launch it as a child of
   # the login shell, and -e scopes the variable to this window's first process.

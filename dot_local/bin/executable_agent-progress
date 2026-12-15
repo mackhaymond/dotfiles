@@ -4,7 +4,7 @@
 # tmux-mcp `progress` tool (same contract), for harnesses without tmux-mcp
 # (Codex) or a session whose MCP connection is down.
 #
-#   agent-progress <pct> [label...] --etr MIN [--until N]
+#   agent-progress <pct> [label...] [--etr MIN] [--until N]
 #
 #   pct      0-99: progress toward ending the turn with nothing still out.
 #            100 and above are clamped to 99 (the row shows a check only when
@@ -13,10 +13,16 @@
 #            line, control characters and tabs dropped, at most 48 characters.
 #   --until  N (pct..99): while waiting on subagents or tab children, the
 #            value this report rises to as they finish (the parent range).
-#   --etr    MIN: the ETR, minutes left until this agent hands back to Mack
-#            (whole task, agent time). Fractions round to the minute; over
-#            1440 is 1440; negatives and non-numbers are refused. REQUIRED,
-#            like pct: a report without it is refused (exit 2).
+#   --etr    MIN: your own ETR, minutes left until this agent hands back to
+#            Mack (whole task, agent time). Fractions round to the minute;
+#            over 1440 is 1440; negatives and non-numbers are refused.
+#
+# THE ETR, exactly as the MCP tool picks it: agent-time's (`agent-time etr
+# --json --log --pct P --win W [--sid S] [--turn-start T] [--until U]
+# [--typed MIN]`, within AGENT_PROGRESS_AGENT_TIME_S seconds, default 3) when
+# it tracks this tab's task, else the typed --etr. With neither the report is
+# refused (exit 2) and writes nothing. The log line says which was used
+# (etr_src model|typed, etr_typed, etr_kind, task).
 #
 # CONTRACT (S/build/work-orders-wave1.md, "Shared contract: @agent_progress"):
 #   window option  @agent_progress "<pct> <epoch> <turn_start> <until> <label>"
@@ -43,7 +49,7 @@
 
 set -u
 
-USAGE='usage: agent-progress <pct 0-99> [label...] --etr MIN [--until N]'
+USAGE='usage: agent-progress <pct 0-99> [label...] [--etr MIN] [--until N]'
 LABEL_MAX=48
 ETR_MAX=1440
 
@@ -120,8 +126,10 @@ if [ "$have_until" = 1 ]; then
     until=$(cap99 "${until_arg%\%}") || usage "--until must be a number $pct-99, got '$until_arg'"
     [ "$until" -ge "$pct" ] || usage "--until ($until) must be at least pct ($pct)"
 fi
-[ "$have_etr" = 1 ] || usage "--etr MIN is required: the minutes left until you hand back to Mack (agent time), e.g. --etr 12"
-etr=$(minutes "${etr_arg%m}") || usage "--etr must be the minutes left until you hand back, 0-$ETR_MAX, got '$etr_arg'"
+typed=""
+if [ "$have_etr" = 1 ]; then
+    typed=$(minutes "${etr_arg%m}") || usage "--etr must be the minutes left until you hand back, 0-$ETR_MAX, got '$etr_arg'"
+fi
 
 # Any byte >= 0x80 in $1 (byte-wise: the C locale only inside this function;
 # bash restores the caller's locale when the local goes away).
@@ -171,6 +179,46 @@ row=$(agent_self_tm display-message -p -t "$AGENT_SELF_PANE" \
 IFS='|' read -r turn sid harness kind <<<"$row"
 case "$turn" in ''|*[!0-9]*) turn=0 ;; esac
 harness=${harness:-$kind}
+# An ordinary tab has no @agent_session_id; Codex exports its thread id (the
+# session its progress hooks key agent-time's job by).
+if [ -z "$sid" ] && [ "$harness" = codex ] && [ -n "${CODEX_THREAD_ID:-}" ]; then sid=$CODEX_THREAD_ID; fi
+case "$sid" in *[!A-Za-z0-9._:-]*) sid="" ;; esac
+
+# The ETR: agent-time's for this tab's open task (a checkpoint, --log, as the
+# progress tool asks), else the typed one; with neither, refused.
+etr="" etr_src="" etr_kind="" task="" at_why="not asked"
+at_bin=${AGENT_TIME_BIN:-$HOME/.local/bin/agent-time}
+at_s=${AGENT_PROGRESS_AGENT_TIME_S:-3}
+case "$at_s" in ''|*[!0-9]*) at_s=3 ;; esac
+if [ "${TMUX_MCP_AGENT_TIME:-}" = 0 ]; then
+    at_why="off"
+elif [ ! -x "$at_bin" ]; then
+    at_why="agent-time not installed"
+else
+    at_args=(etr --json --log --pct "$pct" --win "$AGENT_SELF_WIN")
+    [ -n "$sid" ] && at_args+=(--sid "$sid")
+    [ "$turn" != 0 ] && at_args+=(--turn-start "$turn")
+    [ "$until" != "-" ] && at_args+=(--until "$until")
+    [ -n "$typed" ] && at_args+=(--typed "$typed")
+    # perl's alarm: macOS has no timeout(1). Killed = no answer in time.
+    at_out=$(perl -e 'alarm shift; exec @ARGV or exit 127' "$at_s" "$at_bin" "${at_args[@]}" 2>/dev/null)
+    at_rc=$?
+    if [ "$at_rc" = 0 ] && [[ $at_out =~ \"etr\":[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
+        etr=$(minutes "${BASH_REMATCH[1]}") || etr=""
+        if [ -n "$etr" ]; then
+            etr_src=model
+            [[ $at_out =~ \"id\":[[:space:]]*\"([A-Za-z0-9_-]{1,64})\" ]] && task=${BASH_REMATCH[1]}
+            [[ $at_out =~ \"kind\":[[:space:]]*\"([a-z+]{1,20})\" ]] && etr_kind=${BASH_REMATCH[1]}
+        else
+            at_why="bad answer"
+        fi
+    elif [ "$at_rc" = 1 ]; then at_why="no open task"
+    elif [ "$at_rc" -ge 128 ]; then at_why="no answer within ${at_s}s"
+    else at_why="exit $at_rc"
+    fi
+fi
+if [ -z "$etr" ] && [ -n "$typed" ]; then etr=$typed etr_src=typed; fi
+[ -n "$etr" ] || usage "no task tracked by agent-time for this tab (agent-time: $at_why) and no --etr given; pass --etr MIN (the minutes left until you hand back to Mack, agent time), e.g. --etr 12"
 
 now=${EPOCHSECONDS:-$(date +%s)}
 val="$pct $now $turn $until"
@@ -188,12 +236,15 @@ agent_self_tm set-option -w -t "$AGENT_SELF_WIN" @agent_progress "$val" \; "${et
 # The label is the only free text (no control characters left): escape \ and ".
 # The other strings are checked down to plain tokens.
 jl=${label//\\/\\\\}; jl=${jl//\"/\\\"}
-case "$sid" in *[!A-Za-z0-9._:-]*) sid="" ;; esac
 case "$harness" in *[!A-Za-z0-9._-]*) harness="" ;; esac
 if [ "$until" = "-" ]; then ju=null; else ju=$until; fi
 je=$etr
-printf -v line '{"ts":%s,"win":"%s","pane":"%s","sid":"%s","harness":"%s","pct":%s,"until":%s,"etr":%s,"label":"%s","via":"cli"}' \
-    "$now" "$AGENT_SELF_WIN" "$AGENT_SELF_PANE" "$sid" "$harness" "$pct" "$ju" "$je" "$jl"
+jt=${typed:-null}
+extra=""
+[ -n "$etr_kind" ] && extra="$extra,\"etr_kind\":\"$etr_kind\""
+[ -n "$task" ] && extra="$extra,\"task\":\"$task\""
+printf -v line '{"ts":%s,"win":"%s","pane":"%s","sid":"%s","harness":"%s","pct":%s,"until":%s,"etr":%s,"etr_typed":%s,"etr_src":"%s"%s,"label":"%s","via":"cli"}' \
+    "$now" "$AGENT_SELF_WIN" "$AGENT_SELF_PANE" "$sid" "$harness" "$pct" "$ju" "$je" "$jt" "$etr_src" "$extra" "$jl"
 log=${AGENT_PROGRESS_LOG:-$HOME/.local/state/agent-progress/log.jsonl}
 umask 077                                   # a new log (and its dir) is 0600 (0700)
 if ! { { [ -d "${log%/*}" ] || mkdir -p "${log%/*}"; } && printf '%s\n' "$line" >>"$log"; } 2>/dev/null; then
@@ -215,6 +266,14 @@ etr_words() {
 msg="progress $pct%"
 [ "$until" != "-" ] && msg="$msg (until $until%)"
 msg="$msg, $(etr_words "$etr")"
+# Which ETR, as the tool says it.
+if [ "$etr_src" = model ]; then
+    src="agent-time${task:+ $task}${etr_kind:+, $etr_kind}"
+    [ -n "$typed" ] && src="$src; you said ~${typed}m"
+    msg="$msg ($src)"
+else
+    msg="$msg (your etr; agent-time: $at_why)"
+fi
 [ -n "$label" ] && msg="$msg: $label"
 printf '%s on %s\n' "$msg" "$AGENT_SELF_WIN"
 exit 0

@@ -174,6 +174,55 @@ fn a_resumed_claude_names_its_old_session() {
     assert!(sessions(&s, &d, &procs).resuming.is_empty());
 }
 
+/// A resumed codex: `codex [flags] resume <id>` as the wrapper execs it
+/// (node + the npm script, `--no-daemon -c model_context_window=N` first;
+/// the native binary under it), the codex process under one of its panes.
+/// Its id comes from `@agent_session_id` as before; the argv only marks the
+/// resume (and an old id, should it differ). A fresh codex, a prompt that
+/// says "resume", `resume` after `--`: none.
+#[test]
+fn a_resumed_codex_is_known_by_its_resume_subcommand() {
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let id = "019b2c3d-1111-7222-8333-123456789abc";
+    assert_eq!(codex_resumed(&a(&["node", "/Users/me/.bun/bin/codex", "--no-daemon", "-c", "model_context_window=1", "resume", id])),
+        Some(vec![id.to_string()]));
+    assert_eq!(codex_resumed(&a(&["/v/codex", "-m", "resume", "resume", "-m", "x", id, "go", "on"])), Some(vec![id.to_string()]));
+    assert_eq!(codex_resumed(&a(&["codex", "resume", "--last"])), Some(vec![]));
+    assert_eq!(codex_resumed(&a(&["codex", "--no-daemon", "fix", "resume", id])), None); // a prompt
+    assert_eq!(codex_resumed(&a(&["codex", "--", "resume", id])), None);
+    assert_eq!(codex_resumed(&a(&["codex"])), None);
+    assert_eq!(codex_resumed(&a(&["claude", "resume", id])), None);
+    assert_eq!(codex_resumed(&a(&["python3", "-c", "codex", "resume", id])), None);
+    // codex only as argv[0], or the script of node / bun / a shell.
+    assert_eq!(codex_resumed(&a(&["grep", "codex", "resume", id])), None);
+    assert_eq!(codex_resumed(&a(&["claude", "codex", "resume", id])), None);
+    assert_eq!(codex_resumed(&a(&["/bin/sh", "/Users/me/.local/bin/codex", "resume", id])), Some(vec![id.to_string()]));
+    // `-i` takes several files: a `resume` among them is an image.
+    assert_eq!(codex_resumed(&a(&["codex", "-i", "a.png", "resume", id])), None);
+    assert_eq!(codex_resumed(&a(&["codex", "-i", "a.png", "b.png", "-m", "x", "resume", id])), Some(vec![id.to_string()]));
+    let s = snap(&[
+        row("main", 1, "@1", &[("state", "idle"), ("kind", "codex"), ("session_id", id), ("pane_flags", "A0%1:100 ")]),
+        row("main", 2, "@2", &[("state", "idle"), ("kind", "codex"), ("session_id", "cdx-new"), ("pane_flags", "A0%2:200 ")]),
+        row("main", 3, "@3", &[("state", "idle"), ("kind", "codex"), ("session_id", "cdx-3"), ("pane_flags", "A0%3:300 ")]),
+        row("main", 4, "@4", &[("state", "idle"), ("pane_flags", "A0%4:400 ")]), // not codex
+    ], "A");
+    let mut procs = Fake::default()
+        .with_argv(100, &["-zsh"])
+        .with_argv(101, &["node", "/Users/me/.bun/bin/codex", "--no-daemon", "-c", "model_context_window=1", "resume", id])
+        .with_argv(102, &["/x/vendor/codex/codex", "--no-daemon", "-c", "model_context_window=1", "resume", id])
+        .with_argv(200, &["-zsh"])
+        .with_argv(201, &["/x/codex", "resume", "cdx-old"])
+        .with_argv(300, &["-zsh"])
+        .with_argv(301, &["node", "/x/codex", "--no-daemon", "please", "resume", "work"])
+        .with_argv(400, &["-zsh"])
+        .with_argv(401, &["/x/codex", "resume", "cdx-4"]);
+    procs.kids = HashMap::from([(100, vec![101]), (101, vec![102]), (200, vec![201]), (300, vec![301]), (400, vec![401])]);
+    let got = sessions(&s, &scratch("codex"), &procs);
+    assert_eq!(got.now, map(&[("@1", id), ("@2", "cdx-new"), ("@3", "cdx-3")]));
+    assert_eq!(got.resuming, HashSet::from(["@1".to_string(), "@2".to_string()]));
+    assert_eq!(got.resumed, HashMap::from([("@2".to_string(), vec!["cdx-old".to_string()])]));
+}
+
 /// Opencode: the `-s <id>` of the opencode process under one of its panes
 /// (the pane's shell's child); none without one.
 #[test]

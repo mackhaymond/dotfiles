@@ -69,6 +69,31 @@ class SaveRepairTests(unittest.TestCase):
         self.assertEqual(report["codex"], 2)
         self.assertTrue(all(s["cli_args"] == "" for s in data["sessions"][1:]))
 
+    def test_codex_rows_carry_the_model_and_effort_the_thread_last_ran_on(self):
+        # The rollout's LAST turn_context (a /model switch included) over the
+        # launch -m; assistant-restore.sh turns them into -m / -c
+        # model_reasoning_effort=. A row whose rollout has none keeps argv's.
+        path = self.codex / "correct.jsonl"
+        meta = json.dumps(dict(type="session_meta", payload=dict(id="correct"))) + "\n"
+        turns = "".join(json.dumps(dict(type="turn_context", payload=dict(model=m, effort=e)),
+                                   separators=(",", ":")) + "\n"
+                        for m, e in (("gpt-6-luna", "low"), ("gpt-6.1-sol", "high")))
+        filler = json.dumps(dict(type="response_item", payload=dict(text="x" * 5000))) + "\n"
+        path.write_text(meta + turns + filler * 30 + '{"type":"respo')     # a torn last line
+        content, *_ = self.repaired(command="codex --no-daemon -m gpt-6-luna")
+        row = json.loads(content)["sessions"][-1]
+        self.assertEqual((row["session_id"], row["model"], row["effort"]), ("correct", "gpt-6.1-sol", "high"))
+        # Read backwards in small blocks: the same answer.
+        self.assertEqual(repair.turn_context(self.codex, "correct", block=100), ("gpt-6.1-sol", "high"))
+        # No turn yet, or an odd name: nothing from the rollout.
+        path.write_text(meta)
+        content, *_ = self.repaired(command="codex --no-daemon -m gpt-6-luna")
+        row = json.loads(content)["sessions"][-1]
+        self.assertEqual((row["model"], "effort" in row), ("gpt-6-luna", False))
+        path.write_text(meta + json.dumps(dict(type="turn_context", payload=dict(model="bad name", effort="High"))))
+        self.assertEqual(repair.turn_context(self.codex, "correct"), ("", ""))
+        self.assertEqual(repair.turn_context(self.codex, "unknown-thread"), ("", ""))
+
     def test_one_unrestorable_bound_command_line_never_aborts_the_repair(self):
         # A bound frontend launched with a prompt used to raise "Positional
         # Codex arguments…" and abort the whole repair, so the plugin's rows

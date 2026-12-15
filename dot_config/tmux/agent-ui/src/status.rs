@@ -76,6 +76,8 @@ fn ui_index(field: &str) -> Option<usize> {
         "@agent_key" => "key",
         "@agent_slot" => "slot",
         "@agent_asleep" => "asleep",
+        // A codex window's rollout: its H status (`records_for`).
+        "@agent_rollout" => "rollout",
         "pane_cmds" => "pane_cmds",
         _ => return None,
     };
@@ -212,24 +214,36 @@ pub fn now() -> i64 {
 }
 
 /// The session files, scanned once per process and re-read only when one
-/// changed (the library's cache: no fork, cached by mtime and size).
-fn harness() -> Vec<HarnessRec> {
+/// changed (the library's cache: no fork, cached by mtime and size), and
+/// the codex records joined to `windows` with their rollout status
+/// (`records_for`, exactly as agent-state's publisher reads them, so the
+/// sidebar and the published state agree on a Codex tab).
+fn harness(windows: &[Window], socket: &std::path::Path) -> Vec<HarnessRec> {
     static CACHE: Mutex<Option<HarnessCache>> = Mutex::new(None);
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.get_or_insert_with(HarnessCache::from_env);
     c.scan();
-    c.records()
+    harness_for(c, windows, socket)
+}
+
+/// `cache`'s records for `windows` of the server at `socket` (the
+/// Claude files, and the codex records joined to them by `records_for`).
+fn harness_for(c: &mut HarnessCache, windows: &[Window], socket: &std::path::Path) -> Vec<HarnessRec> {
+    let raws: Vec<RawRow> = windows.iter().map(|w| w.raw.clone()).collect();
+    c.records_for(&agent_state::input::rows(&raws), socket)
 }
 
 /// [`derive`] with everything the library reads besides the snapshot: the
-/// Claude session files and the pause files (`paused.json`,
-/// `progress.json`), at the clock's now. No fork.
-pub fn derive_live(windows: &mut [Window]) {
+/// Claude session files, the codex records of the server at `socket` and
+/// the pause files (`paused.json`, `progress.json`), at the clock's now.
+/// No fork.
+pub fn derive_live(windows: &mut [Window], socket: &std::path::Path) {
     if windows.is_empty() {
         return;
     }
     let files = agent_state::files::read(&agent_state::files::pause_dir());
-    derive(windows, &harness(), &files, agent_state::clock::now_secs());
+    let h = harness(windows, socket);
+    derive(windows, &h, &files, agent_state::clock::now_secs());
 }
 
 /// Tests: set `@agent_state` of the windows with id `id` to `state` (the
@@ -297,5 +311,72 @@ mod tests {
         // Done with work out: working.
         let held = w(&[("state", "done"), ("workflow", "1")]);
         assert_eq!((held.state.as_str(), held.cat()), ("running", Some(Cat::Working)));
+    }
+
+    /// A CODEX tab reads the same H here as in agent-state's publisher
+    /// (`records_for` over the same rows, `@agent_rollout` riding in the
+    /// row), so the sidebar and the published state agree: a blocked Stop's
+    /// turn going on is working, an open request_user_input needs you.
+    #[test]
+    fn codex_windows_read_the_publishers_h() {
+        use agent_state::harness::{lstart, pid_start};
+        let dir = std::env::temp_dir().join(format!("aui-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Rm(std::path::PathBuf);
+        impl Drop for Rm {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _rm = Rm(dir.clone());
+        let now = now();
+        let iso = |e: i64| {
+            let o = std::process::Command::new("date").args(["-u", "-r", &e.to_string(), "+%Y-%m-%dT%H:%M:%S"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let me = std::process::id();
+        let started = lstart(pid_start(me as i32).unwrap()).unwrap();
+        let sock = dir.join("sock");
+        std::fs::write(&sock, "").unwrap();
+        let roll = dir.join("rollout.jsonl");
+        let rec = format!(
+            r#"{{"session_id":"s1","transcript_path":"{}","tool":"codex","ppid":{me},"timestamp":"{}Z","env":{{"tmux_pane":"%7","tmux_socket":"{}"}},"frontend_start":"{started}"}}"#,
+            dir.join("not-the-rollout.jsonl").display(),
+            iso(now - 60),
+            sock.display()
+        );
+        std::fs::write(dir.join(format!("codex-{me}.json")), rec).unwrap();
+        let mut cache = HarnessCache::with_codex_dirs(vec![], vec![dir.clone()]);
+        cache.scan();
+        let line = |t: i64, body: &str| format!("{{\"timestamp\":\"{}.000Z\",\"ordinal\":1,{body}}}\n", iso(t));
+        let started_l = line(now - 40, r#""type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}"#);
+        let both = |set: &[(&str, &str)], cache: &mut HarnessCache| {
+            let mut ws = vec![Window::parse_row(&row("main", 2, "@3", set)).unwrap()];
+            let h = harness_for(cache, &ws, &sock);
+            derive(&mut ws, &h, &PauseFiles::default(), now);
+            let rows = agent_state::input::rows(&[ws[0].raw.clone()]);
+            let published = agent_state::verdict::derive(&rows, &h, &PauseFiles::default(), now);
+            (ws.remove(0).show(), published[0].v.show.value)
+        };
+        let rp = roll.display().to_string();
+        let (te, since_done) = (format!("{} t1 loud", now - 5), format!("{} done", now - 5));
+        // A blocked Stop (done, its turn end 5 s old) whose turn goes on.
+        std::fs::write(&roll, format!("{started_l}{}", line(now - 1, r#""type":"response_item","payload":{"type":"reasoning"}"#))).unwrap();
+        let done = [("kind", "codex"), ("state", "done"), ("since", since_done.as_str()), ("turn_end", te.as_str()),
+            ("turn_origin", "user t1"), ("turn_start", "100"), ("rollout", rp.as_str()), ("pane_flags", "A0%7:10 "), ("start_time", "1000")];
+        assert_eq!(both(&done, &mut cache), (ShowValue::Working, ShowValue::Working));
+        // Without `@agent_rollout` in the row (the record's own transcript
+        // names no file here): no status, the done it says.
+        let mut bare = done.to_vec();
+        bare.retain(|(k, _)| *k != "rollout");
+        assert_eq!(both(&bare, &mut cache), (ShowValue::Done, ShowValue::Done));
+        // An open request_user_input on a running window: needs you.
+        std::fs::write(&roll, format!("{started_l}{}", line(now - 5,
+            r#""type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{}","call_id":"call_1"}"#))).unwrap();
+        let since_run = format!("{} running", now - 30);
+        let running = [("kind", "codex"), ("state", "running"), ("since", since_run.as_str()), ("turn_origin", "user t1"),
+            ("turn_start", "100"), ("rollout", rp.as_str()), ("pane_flags", "A0%7:10 "), ("start_time", "1000")];
+        assert_eq!(both(&running, &mut cache), (ShowValue::NeedsYou, ShowValue::NeedsYou));
     }
 }

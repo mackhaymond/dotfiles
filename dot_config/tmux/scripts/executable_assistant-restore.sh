@@ -182,8 +182,8 @@ capture_json="$(printf '%s\n' "${capture_env[@]+"${capture_env[@]}"}" | jq -Rsc 
 # prepends a fresh one, and a saved copy later in argv would win and pile up
 # one more per save/restore. Same spellings as context_override() in
 # resurrect-save-repair.py; value-taking flags keep their operand (VALUE_FLAGS
-# there, also mirrored in closed-tabs.sh build_cmd) and nothing after `--` is
-# touched.
+# there, also mirrored in closed-tabs.sh build_cmd); a `--` and everything
+# after it (the launch prompt) is dropped.
 read -r -d '' JQ_PROG <<'JQ'
 def q: "'" + gsub("'"; "'\"'\"'") + "'";
 def nq: if type != "string" or contains("'###") then error("unquotable") else "r###'" + . + "'###" end;
@@ -193,16 +193,43 @@ def vflag: . as $w | any(("-c", "--config", "--enable", "--disable", "-C", "--cd
 def mcw: split("=")[0] == "model_context_window";
 def ctxdrop:
   reduce .[] as $w ({out: [], pend: null, lit: false};
-    if .lit then .out += [$w]
+    if .lit then .
     elif .pend != null then
       (if (.pend == "-c" or .pend == "--config") and ($w | mcw) then .out |= .[:-1] else .out += [$w] end)
       | .pend = null
-    elif $w == "--" then .out += [$w] | .lit = true
+    # After `--` only the launch prompt: never sent again by a resume (and
+    # `resume <sid>` after a `--` would be prompt words). Dropped, with it.
+    elif $w == "--" then .lit = true
     elif ($w | vflag) then .out += [$w] | .pend = $w
     elif ($w | test("^(-c|--config)=")) and ($w | sub("^[^=]*="; "") | mcw) then .
     elif ($w | test("^-c[^-=]")) and ($w[2:] | mcw) then .
     else .out += [$w] end)
   | .out;
+# Codex rows resume on the model and reasoning effort the thread last ran on
+# (resurrect-save-repair.py reads them from its rollout into .model and
+# .effort): any launch -m / --model / -c model= / -c model_reasoning_effort=
+# goes (clap refuses a second -m), and `-m <model> -c
+# model_reasoning_effort=<effort>` is appended, before `resume`. Same rule as
+# build_cmd in closed-tabs.sh.
+def cxkey: split("=")[0] | gsub("^\\s+|\\s+$"; "");
+def cxhit($m; $e): (($m != "") and (cxkey == "model")) or (($e != "") and (cxkey == "model_reasoning_effort"));
+def cxmodel($m; $e):
+  (reduce .[] as $w ({out: [], pend: null, lit: false};
+    if .lit then .out += [$w]
+    elif .pend != null then
+      (if ((.pend == "-m" or .pend == "--model") and $m != "")
+          or ((.pend == "-c" or .pend == "--config") and ($w | cxhit($m; $e)))
+       then . else .out += [.pend, $w] end)
+      | .pend = null
+    elif $w == "--" then .out += [$w] | .lit = true
+    elif ($w | vflag) then .pend = $w
+    elif $m != "" and ($w | test("^--model=|^-m.")) then .
+    elif ($w | test("^(-c|--config)=")) and ($w | sub("^[^=]*="; "") | cxhit($m; $e)) then .
+    elif ($w | test("^-c[^-=]")) and ($w[2:] | cxhit($m; $e)) then .
+    else .out += [$w] end)
+   | .out + (if .pend != null then [.pend] else [] end))
+  + (if $m != "" then ["-m", $m] else [] end)
+  + (if $e != "" then ["-c", "model_reasoning_effort=" + $e] else [] end);
 # Claude rows keep only their leading options (claudecut). ps prints argv
 # space-joined and upstream strips only the binary and the session flags, so a
 # launch prompt (`claude "fix the login bug"`, an Ask Claude space's sentence)
@@ -300,7 +327,8 @@ def agycut:
 (.sessions // [])[]
 | . as $e
 | ((.cli_args // "") | [splits("[ \t\n]+")] | map(select(length > 0))
-   | if $e.tool == "codex" then ctxdrop elif $e.tool == "claude" then claudecut
+   | if $e.tool == "codex" then ctxdrop | cxmodel($e.model // "" | tostring; $e.effort // "" | tostring)
+     elif $e.tool == "claude" then claudecut
      elif $e.tool == "grok" then grokcut elif $e.tool == "copilot" then copilotcut
      elif $e.tool == "agy" then agycut else . end) as $words
 | ($words | map(" " + q) | join("")) as $args

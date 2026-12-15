@@ -1389,5 +1389,114 @@ class ReviewRound1(Base):
         self.assertLess(took, 1.5)
 
 
+class Codex(Base):
+    """Codex tabs: the hooks stamp harness "codex" on their lines (tmux-mcp,
+    codex-progress-hook); a thread the hooks never saw is measured from its
+    rollout. Lines without a harness stay Claude's."""
+    THREAD = "01a23cf1-1748-7341-979b-df9195afa70d"
+
+    def loaded(self, **env):
+        keep = dict(os.environ)
+        os.environ.update({"AGENT_TIME_DIR": self.state, "AGENT_PROGRESS_LOG": self.plog,
+                           "AGENT_PROGRESS_COMPLIANCE": self.clog, "AGENT_TIME_NOW": str(T + 5000),
+                           "AGENT_TIME_SLEEP": "[]", "AGENT_TIME_WINDOWS": "",
+                           "AGENT_TIME_PAUSE_LOG": os.path.join(self.tmp.name, "pause", "log"),
+                           "CODEX_HOME": os.path.join(self.tmp.name, "codex"), **env})
+        try:
+            AT._RJ.clear()
+            AT._CODEX_TURNS.clear()
+            return AT.load_tasks(finalize_budget=0)
+        finally:
+            os.environ.clear()
+            os.environ.update(keep)
+
+    def test_codex_lines_carry_their_harness_old_lines_stay_claude(self):
+        self.hook(ev="auto_open", id="aJ1", ts=0, level="job", sid=self.THREAD, harness="codex")
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid=self.THREAD, agent_id="k1", round=1,
+                  harness="codex")
+        self.hook(ev="auto_open", id="aJ2", ts=0, level="job", sid="S2")
+        self.hook(ev="auto_open", id="aU2", ts=10, level="unit", sid="S2", agent_id="k2", round=1)
+        t = self.loaded()
+        self.assertEqual(t["aJ1"]["features"].get("harness"), "codex")
+        self.assertEqual(t["aU1"]["features"]["harness"], "codex")
+        self.assertNotIn("harness", t["aJ2"]["features"])
+        self.assertEqual(t["aU2"]["features"]["harness"], "claude")
+        self.assertIn("H=codex", AT.task_keys(t["aJ1"]))
+
+    def rollout(self, rows):
+        d = os.path.join(self.tmp.name, "codex", "sessions", "2026", "12", "03")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"rollout-2026-12-03T09-26-02-{self.THREAD}.jsonl"), "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+
+    @staticmethod
+    def iso(at):
+        import datetime
+        return datetime.datetime.fromtimestamp(T + at, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def ev(self, at, kind, **pl):
+        return {"timestamp": self.iso(at), "type": "event_msg", "payload": {"type": kind, **pl}}
+
+    def user(self, at, text):
+        return {"timestamp": self.iso(at), "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+
+    def test_rollout_turns_when_the_hooks_saw_nothing(self):
+        self.rollout([
+            {"timestamp": self.iso(0), "type": "session_meta", "payload": {"id": self.THREAD}},
+            self.ev(0, "task_started", turn_id="u1", turn_attribution={"turn_trigger": "user"}),
+            self.user(1, "<environment_context>x</environment_context>"),
+            self.user(1, "fix the thing"),
+            self.ev(300, "task_complete", turn_id="u1", completed_at=T + 300),
+            self.ev(400, "task_started", turn_id="u2", turn_attribution={"turn_trigger": "queue"}),
+            self.ev(460, "task_complete", turn_id="u2", completed_at=T + 460),
+            self.ev(470, "task_started", turn_id="q2", turn_attribution={"turn_trigger": "queue"}),
+            self.user(471, "[message from @peer] queued"),
+            self.ev(480, "task_complete", turn_id="q2", completed_at=T + 480),
+            self.ev(485, "task_started", turn_id="x2", turn_attribution={"turn_trigger": "exec"}),
+            self.ev(490, "task_complete", turn_id="x2", completed_at=T + 490),
+            self.ev(500, "task_started", turn_id="u3", turn_attribution={"turn_trigger": "user"}),
+            self.user(501, "[message from @peer] hi"),
+            self.ev(520, "turn_aborted", turn_id="u3", reason="interrupted"),
+            self.ev(600, "task_started", turn_id="u4", turn_attribution={"turn_trigger": "user"}),
+            self.user(601, "go on"),
+            self.ev(700, "token_count"),  # interrupted, never closed: ends at its last line
+        ])
+        os.environ["CODEX_HOME"] = os.path.join(self.tmp.name, "codex")
+        try:
+            AT._CODEX_TURNS.clear()
+            AT._RJ.clear()
+            turns = AT.session_turns(self.THREAD)
+        finally:
+            del os.environ["CODEX_HOME"]
+        self.assertEqual([(x["s"] - T, x["e"] - T, x["mack"]) for x in turns],
+                         # a queued turn is Mack's unless its message is a peer's; exec is not his
+                         [(0, 300, True), (400, 460, True), (470, 480, False), (485, 490, False),
+                          (500, 520, False), (600, 700, True)])
+        # a hook-seen thread: the compliance lines win, the rollout is not read
+        self.turn(0, 900, sid=self.THREAD)
+        os.environ.update(CODEX_HOME=os.path.join(self.tmp.name, "codex"), AGENT_PROGRESS_COMPLIANCE=self.clog)
+        try:
+            AT._RJ.clear()
+            self.assertEqual([(x["s"] - T, x["e"] - T) for x in AT.session_turns(self.THREAD)], [(0, 900)])
+            # a Claude (v4) id never looks for a rollout
+            self.assertIsNone(AT.codex_rollout("2f1c7e4a-0b8e-4c1d-9a1e-3b6f5d2c1a00"))
+        finally:
+            del os.environ["CODEX_HOME"], os.environ["AGENT_PROGRESS_COMPLIANCE"]
+
+    def test_codex_job_measured_from_its_rollout(self):
+        self.rollout([
+            self.ev(0, "task_started", turn_id="u1", turn_attribution={"turn_trigger": "user"}),
+            self.user(1, "fix the thing"),
+            self.ev(600, "task_complete", turn_id="u1", completed_at=T + 600),
+        ])
+        self.hook(ev="auto_open", id="aJ1", ts=0, level="job", sid=self.THREAD, harness="codex")
+        self.hook(ev="auto_open", id="aJ2", ts=3600, level="job", sid=self.THREAD, harness="codex")
+        self.run_at("list", "--all", at=3601, extra_env={"CODEX_HOME": os.path.join(self.tmp.name, "codex")})
+        done = [x for x in self.events() if x["ev"] == "done" and x["id"] == "aJ1"][0]
+        self.assertEqual((done["active_s"], done["measure"]), (600, "turns"))
+
+
 if __name__ == "__main__":
     unittest.main()

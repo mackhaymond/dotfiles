@@ -121,7 +121,19 @@ pub struct Launcher {
 impl Launcher {
     /// Claude (agent-launch.sh's first) preselected.
     pub fn new(agents: Vec<Agent>, here: Option<Here>, pick_space: bool) -> Launcher {
-        let sel = agents.iter().position(|a| a.id == "claude").unwrap_or(0);
+        Launcher::with_default(agents, here, pick_space, "")
+    }
+
+    /// `default` (the global `@agent_default`, a harness id as
+    /// `@launch_agents` names them) preselected; claude when it is empty or
+    /// names no installed agent; else the first.
+    pub fn with_default(agents: Vec<Agent>, here: Option<Here>, pick_space: bool, default: &str) -> Launcher {
+        let want = default.trim();
+        let sel = agents
+            .iter()
+            .position(|a| !want.is_empty() && a.id == want)
+            .or_else(|| agents.iter().position(|a| a.id == "claude"))
+            .unwrap_or(0);
         Launcher { agents, here, pick_space, sel, top: 0, flash: None, close_at: None, rows_at: Vec::new() }
     }
 
@@ -481,6 +493,28 @@ mod tests {
         assert_eq!(l.agents[l.sel].id, "claude");
         let mut l = Launcher::new(vec![], notes(), false);
         assert_eq!((l.key(Key::Enter), l.key(Key::Char('c'))), (None, None));
+    }
+
+    /// `@agent_default` preselects that agent (⏎ launches it); empty, blank
+    /// or not installed falls back to claude, then to the first.
+    #[test]
+    fn the_default_agent_is_preselected() {
+        let mut l = Launcher::with_default(all(), notes(), false, "codex");
+        assert_eq!(l.agents[l.sel].id, "codex");
+        assert_eq!(l.key(Key::Enter), Some(Act::Launch('x')));
+        for d in ["", "  ", "cursor-agent", "nope"] {
+            let l = Launcher::with_default(all(), None, false, d);
+            assert_eq!(l.agents[l.sel].id, "claude", "{d:?}");
+        }
+        let l = Launcher::with_default(all(), None, false, " aider\n");
+        assert_eq!(l.agents[l.sel].id, "aider");
+        let no_claude: Vec<Agent> = all().into_iter().filter(|a| a.id != "claude").collect();
+        let l = Launcher::with_default(no_claude, None, false, "gone");
+        assert_eq!(l.sel, 0);
+        // Far down the list: the frame scrolls to it.
+        let mut l = Launcher::with_default(all(), notes(), false, "aider");
+        let f = plain(&frame(&mut l, 46, 8));
+        assert!(f.iter().any(|r| r.contains("Aider")), "{f:#?}");
     }
 
     #[test]

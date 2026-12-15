@@ -97,8 +97,19 @@ bind R new-window -a -c "#{pane_current_path}" \; kill-window -t -
 # `run-shell -C "#{@agent_birth} claude"` (agent-birth.conf) marks the new
 # window as an idle agent in the same command list, so it is never briefly a
 # shell while zsh and claude start up.
+#
+# THE DEFAULT AGENT: these keys start Claude while @agent_default (a global
+# option holding an id of agent-launch.sh's table: claude, codex, ...) is
+# unset, empty or claude; @agent_default_other is 1 when it names another
+# (and, itself unset, a server that loaded only spaces.conf, reads as claude).
+# Set to another (`tmux set -g @agent_default codex`), the keys hand the launch to
+# `agent-launch.sh go-default` instead (the agent in a new tab beside this
+# one, born its own way; --replace for C-k), the one place that resolves it
+# (falls back to claude, with a toast, for an agent with no hooks or not
+# installed). Desk tabs, ⌘⇧R's picker and route follow the same option.
+set -g @agent_default_other '#{&&:#{!=:#{@agent_default},},#{!=:#{@agent_default},claude}}'
 source-file -F "#{d:current_file}/agent-birth.conf"
-bind k new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude \; run-shell -C "#{?@agent_birth,#{@agent_birth} claude,}"
+bind k if -F "#{E:@agent_default_other}" { run-shell -b '#{?@launch_sh,#{@launch_sh},#{HOME}/.config/tmux/scripts/agent-launch.sh} go-default "#{client_name}" "#{pane_id}" >/dev/null 2>&1 || true' } { new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude ; run-shell -C "#{?@agent_birth,#{@agent_birth} claude,}" }
 
 # POPUP POSITION. With the agent sidebar open (⌘B: `agent-ui sidebar`, a
 # WezTerm split beside this tmux client, not a tmux pane) the client is
@@ -139,7 +150,7 @@ set -g @popup_x '#{e|-:#{e|/:#{e|+:#{e|-:#{client_width},1},#{?#{m:* #{client_tt
 bind K display-popup -E -w 80% -h 70% -x '#{E:@popup_x}' -d "#{pane_current_path}" \
   "$HOME/.config/tmux/scripts/claude-dir-picker.sh"
 
-bind C-k new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude \; run-shell -C "#{?@agent_birth,#{@agent_birth} claude,}" \; kill-window -t -
+bind C-k if -F "#{E:@agent_default_other}" { run-shell -b '#{?@launch_sh,#{@launch_sh},#{HOME}/.config/tmux/scripts/agent-launch.sh} go-default --replace "#{client_name}" "#{pane_id}" >/dev/null 2>&1 || true' } { new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude ; run-shell -C "#{?@agent_birth,#{@agent_birth} claude,}" ; kill-window -t - }
 
 # CTRL+CMD+T (wezterm) → new tab running nushell, same cwd. The data tab:
 # JSON/yabai introspection, config surgery, API poking. $SHELL is untouched

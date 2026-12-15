@@ -1859,6 +1859,56 @@ check_unsent_input() {
     has_unsent_input "$@"
 }
 
+# The other harnesses' composers (codex, opencode, grok, copilot, agy): their
+# text dies with the process just as Claude's does, so a park or snooze that
+# closes the tab refuses on it too. Read by agent-refresh.sh's `box` verb
+# (tmux-mcp's per-harness readers, the ones agent sleep uses); its script is
+# beside this one (executable_ in the chezmoi source), else the installed
+# one; AGENT_REFRESH_SH names another. `foreign_box_kind <agent>`: the
+# reader's kind for a pane_scan agent name; nothing for claude and abby
+# (has_unsent_input) and for a harness with no reader.
+foreign_box_kind() {
+    case "$1" in
+        codex|codex.js) printf codex ;;
+        opencode|copilot|agy) printf '%s' "$1" ;;
+        grok|grok-*) printf grok ;;
+    esac
+}
+# foreign_unsent <pane> <agent>: 0 = refuse (FOREIGN_WHY): unsent text, or a
+# composer that cannot be read (never guessed empty, as has_unsent_input);
+# 1 = read empty, or a harness with no reader.
+FOREIGN_WHY=""
+foreign_unsent() {
+    local kind out rc ar d
+    FOREIGN_WHY=""
+    kind=$(foreign_box_kind "$2")
+    [ -n "$kind" ] || return 1
+    [ -n "${1:-}" ] || { FOREIGN_WHY="can't read $kind's composer: no pane"; return 0; }
+    ar=${AGENT_REFRESH_SH:-}
+    if [ -z "$ar" ]; then
+        d="${BASH_SOURCE[0]%/*}"
+        [ "$d" = "${BASH_SOURCE[0]}" ] && d=.
+        for ar in "$d/agent-refresh.sh" "$d/executable_agent-refresh.sh" "$HOME/.config/tmux/scripts/agent-refresh.sh"; do
+            [ -f "$ar" ] && break
+        done
+    fi
+    [ -f "$ar" ] || { FOREIGN_WHY="can't read $kind's composer: agent-refresh.sh is missing"; return 0; }
+    out=$(bash "$ar" box "$1" "$kind" </dev/null 2>/dev/null); rc=$?
+    case "$rc" in
+        0) return 1 ;;
+        3) FOREIGN_WHY="unsent text in the agent's composer" ;;
+        *) FOREIGN_WHY="can't read $kind's composer${out:+: ${out%%$'\n'*}}" ;;
+    esac
+    return 0
+}
+# As check_unsent_input: STASH_CHECK_ALLOW_DRAFT passes it in `check` only
+# (agent-refresh.sh refuses a codex tab with a draft itself).
+check_foreign_unsent() {
+    FOREIGN_WHY=""
+    [ -n "${STASH_DRY:-}" ] && [ "${STASH_CHECK_ALLOW_DRAFT:-}" = 1 ] && return 1
+    foreign_unsent "$@"
+}
+
 # The screen a suspended agent was showing, saved for the picker's preview.
 # Captured BEFORE the kill — afterwards the pane holds a dead shell and the
 # conversation's rendering is gone. The window is first resized to the size
@@ -2212,7 +2262,8 @@ pane_scan() {   # <pane pid> <pane tty>
 # The guards for a one-pane agent tab, before anything happens (classify ran
 # them before the lock): its safe_to_close verdict with the deep scan, then
 # stash's own inputs: claude's and abby's composer (one TUI, so
-# has_unsent_input reads both screens), and, for a registered claude whose tab
+# has_unsent_input reads both screens), every other harness's with a reader
+# (foreign_unsent: codex, opencode, grok, copilot, agy), and, for a registered claude whose tab
 # has no agent record (the watcher is dead or never tagged it, so the verdict
 # has no turn or background work to see): its sessions file saying busy (a
 # turn, or its own workflow or subagent, which die with the kill), or a
@@ -2226,6 +2277,7 @@ agent_guard() {   # <win> <pane> <agent>
     if gate_one "$1" --deep; then GUARD_WHY="$GATE_WHY"; return 0; fi
     case "$3" in
         claude|abby) check_unsent_input "$2" && { GUARD_WHY="unsent text in the agent's composer"; return 0; } ;;
+        *) check_foreign_unsent "$2" "$3" && { GUARD_WHY="$FOREIGN_WHY"; return 0; } ;;
     esac
     while IFS="$SEP" read -r pid sid status w pane cwd; do
         [ "$w" = "$1" ] || continue
@@ -2245,7 +2297,8 @@ agent_guard() {   # <win> <pane> <agent>
 
 # The cheap guards, again, right before `close --pin` kills the agent: the
 # classification ran before the lock (and before every earlier tab of a
-# range). The verdict, read fresh, and claude's and abby's composer; with no
+# range). The verdict, read fresh, and the composer (claude's and abby's,
+# every other harness's with a reader: foreign_unsent); with no
 # agent record, its sessions file's busy (agent_guard).
 # 0 = refuse (RECHECK_WHY).
 RECHECK_WHY=""
@@ -2267,6 +2320,7 @@ pin_recheck() {   # <win> <pane> <agent>
     [ -n "$(tmux show-options -wqv -t "$1" @agent_asleep 2>/dev/null)" ] && ! pane_has_agent "$2" && return 1
     case "$3" in
         claude|abby) has_unsent_input "$2" && { RECHECK_WHY="unsent text in the agent's composer"; return 0; } ;;
+        *) foreign_unsent "$2" "$3" && { RECHECK_WHY="$FOREIGN_WHY"; return 0; } ;;
     esac
     if [ -n "$GATE_NOREC" ] && live_sessions | awk -F"$SEP" -v w="$1" '$4 == w && $3 == "busy" { f = 1 } END { exit !f }'; then
         RECHECK_WHY="$NOREC_BUSY"; return 0

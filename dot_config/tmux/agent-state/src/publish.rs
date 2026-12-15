@@ -81,7 +81,7 @@ pub fn observe(tmux: &Tmux, cache: &mut HarnessCache) -> Result<World, String> {
     let raw = tmux.snapshot().map_err(|e| format!("{UNREACHABLE}{e}"))?;
     let rows = input::rows(&raw);
     cache.scan();
-    let harness = cache.records();
+    let harness = cache.records_for(&rows, &tmux.socket_path());
     let files = files::read(&files::pause_dir());
     let now = clock::now_secs();
     let start_time = rows.iter().find_map(|r| r.start_time);

@@ -3045,6 +3045,33 @@ stop_blocked() {
     esac
     return 1
 }
+#   CODEX (2026-12-14): its Stop hooks run in parallel too, and a blocked
+# Stop writes no record of its own - the turn simply has no turn end yet. So
+# codex_stop_blocked asks the window's rollout (@agent_rollout, which the
+# prompt hook pointed at this thread): the last of its turn markers
+# (event_msg task_started / task_complete / turn_aborted) is a task_started,
+# i.e. the turn this tool call belongs to never ended. A late tool event
+# after a real Stop finds that Stop's task_complete. One show-options and a
+# bounded tail, on a codex tool call in a done/idle window only (the
+# watcher catches a continuation that writes in its first 30 s without one).
+#   A tail with NO turn marker at all is an open turn too, unless it is the
+# file's start (its session_meta line; the first task_started follows within
+# ~22 KB): most real turns write more than the 64 KB tail before their end
+# (624 of 856), so their task_started is long out of it. The tool call that
+# fired this heartbeat is the live evidence.
+codex_stop_blocked() {
+    local rp last
+    rp=$(tmux show-options -wqv -t "$win" @agent_rollout 2>/dev/null || true)
+    [ -n "$rp" ] && [ -f "$rp" ] || return 1
+    last=$(tail -c 65536 "$rp" 2>/dev/null | LC_ALL=C awk '
+        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"") { m = "open" }
+        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"") \
+          || index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"") { m = "end" }
+        index($0, "\"type\":\"session_meta\"") { meta = 1 }
+        NF { any = 1 }
+        END { if (m == "" && any && !meta) m = "open"; print m }' || true)
+    [ "$last" = open ]
+}
 if [ "$mode" = "heartbeat" ]; then
     hb_state=$(window_state "$win")
     hb_blocked=0
@@ -3073,6 +3100,10 @@ if [ "$mode" = "heartbeat" ]; then
                 hb_head=""
                 hb_who
                 if [ "$hb_from" = main ] && stop_blocked; then hb_blocked=1; fi
+            elif [ "$agent" = codex ]; then
+                # (a codex hook here is always the main thread's: a
+                # subagent thread's exited above)
+                if codex_stop_blocked; then hb_blocked=1; fi
             fi
             ;;
     esac
@@ -4059,9 +4090,12 @@ case "$mode" in
             if [ -n "$ctx_h" ] && [ "$ctx_h" != - ]; then ctx_who="@$ctx_h"; else ctx_who="another agent"; fi
             printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' \
                 "This turn was started by a message from $ctx_who, not by Mack. Mack will not be notified when you finish — his tab stays as it was. If your result needs Mack's own attention or a decision from him, call the tmux MCP tool \`notify_user\` with a one-line reason before you finish (fallback: run \`~/.config/tmux/scripts/agent-notify-user.sh \\\"<reason>\\\"\`). Don't use it for routine replies to $ctx_who." >&3 2>/dev/null || true
-        elif [ "$p_mack" = 1 ] && [ "$agent" = claude ]; then
-            # (plain text: Claude adds it to the prompt as hook context; the
-            # JSON above and this line never print together)
+        elif [ "$p_mack" = 1 ] && { [ "$agent" = claude ] || [ "$agent" = codex ]; }; then
+            # (JSON hook context; the JSON above and this line never print
+            # together.) CODEX takes the same hookSpecificOutput
+            # additionalContext from its UserPromptSubmit hook as a developer
+            # message (the origin line above, seen in a 0.171 rollout:
+            # rollout-2026-12-03T09-16-08-01a23ce8…, 2026-12-14).
             ccpage_note || true
         fi
         clear_pending "$win"
@@ -4427,6 +4461,10 @@ case "$mode" in
         # watcher's rollout reconcile stays the backstop for a task_complete
         # written after this hook ran. One show-options and a bounded tail
         # (codex_limit_parse), on codex Stops only.
+        # The same read finds a FAILED codex turn (any other `error` on this
+        # turn's task_complete: server_overloaded, model_not_found, ...):
+        # cx_failed, ended below as the failed mode ends Claude's StopFailure.
+        cx_failed=0
         if [ "$agent" = codex ] && [ "$s_id" != - ]; then
             cx_roll=$(tmux show-options -wqv -t "$win" @agent_rollout 2>/dev/null || true)
             if [ -n "$cx_roll" ]; then
@@ -4437,10 +4475,24 @@ case "$mode" in
                     limit_mark "$win" "$CL_R" codex "$LIM_TXT" "$s_id"
                     exit 0
                 fi
+                [ "$CL_ERR" = 1 ] && [ "$CL_TID" = "$s_id" ] && cx_failed=1
             fi
         fi
         limit_end "$win" "$O_LIMIT" "$O_LIFTED" "$O_PAUSED"
         [ "$LIM_UNPAUSED" = 0 ] || O_PAUSED=""
+        if [ "$cx_failed" = 1 ]; then
+            # The failed mode's write (loud, prior and holds dropped, a
+            # child's result ready), the error's text as the detail
+            # (codex_error_text's charset).
+            turn_result_add "$win" "$s_id" loud failed
+            prior_unset "$win"
+            ss_add set-option -uw -t "$win" @agent_kids_hold     # DELEGATED CHILDREN
+            spawn_ready "$win"                                   # EXTERNAL SUBAGENTS
+            dkind=fail; dtext="${CL_ETXT:-turn failed}"
+            set_state "$win" failed
+            spawn_deliver
+            exit 0
+        fi
         # THE SETTLE VERDICT (@agent_settle): this reply's, set or unset in
         # this Stop's command list, whichever way the Stop goes below (held,
         # quiet, paused or loud: the sidebar gates it on safe_to_close).

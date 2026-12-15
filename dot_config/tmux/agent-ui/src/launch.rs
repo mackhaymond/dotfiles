@@ -1,5 +1,6 @@
 //! `agent-ui launch`: ⌘E / ⌘⇧E, the agent launcher popup. One row per
-//! INSTALLED coding agent (claude first and preselected): its logo, name and
+//! INSTALLED coding agent (claude first; `@agent_default`, else claude,
+//! preselected): its logo, name and
 //! command, its letter as a solid key-cap at the row's right end; ⏎ or the
 //! letter opens it in a new tab.
 //!
@@ -21,8 +22,12 @@
 //!   pick-tab agent with `SPACE_LAUNCH=<id>`, the same list, typed folders
 //!   and ^N). A second popup cannot open while this one is up, so the script
 //!   waits for this process to be gone first.
+//! - **Default**: the global `@agent_default` (a harness id as
+//!   `@launch_agents` names them) is preselected; unset, empty or not
+//!   installed: claude.
 //! - **Data**: ONE tmux call ([`QUERY`]): the client's row (its session,
-//!   its pane, the global `@launch_agents` and `@launch_sh`) and every
+//!   its pane, the global `@launch_agents`, `@launch_sh` and
+//!   `@agent_default`) and every
 //!   session's ⌘N, name, hidden flag and colour (for the header).
 //!   `@launch_agents` is agent-launch.sh's installed set (`refresh`:
 //!   `c:claude:claude u:cursor:cursor-agent …`, its table's order), so the
@@ -101,7 +106,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 pub const QUERY: [&str; 7] = [
     "list-clients",
     "-F",
-    "C\x1f#{client_tty}\x1f#{session_id}\x1f#{pane_id}\x1f#{@launch_agents}\x1f#{@launch_sh}",
+    "C\x1f#{client_tty}\x1f#{session_id}\x1f#{pane_id}\x1f#{@launch_agents}\x1f#{@launch_sh}\x1f#{@agent_default}",
     ";",
     "list-sessions",
     "-F",
@@ -118,6 +123,9 @@ pub struct State {
     pub pane: String,
     /// `@launch_sh`: agent-launch.sh as a command line.
     pub launch_sh: String,
+    /// The global `@agent_default`: the harness id preselected
+    /// ([`Launcher::with_default`]; empty: claude).
+    pub default: String,
 }
 
 /// `@launch_agents` → the agents, in order. Each word is
@@ -163,9 +171,9 @@ pub fn parse_state(text: &str, client: Option<&str>, pane: Option<&str>) -> Stat
         }
     }
     let me = client.and_then(|c| clients.iter().find(|f| f[1] == c)).or(clients.first());
-    let (cur, mine_pane, agents, launch_sh) = match me {
-        Some(f) => (f[2], f[3], f[4], f[5]),
-        None => ("", "", "", ""),
+    let (cur, mine_pane, agents, launch_sh, default) = match me {
+        Some(f) => (f[2], f[3], f[4], f[5], f.get(6).copied().unwrap_or("")),
+        None => ("", "", "", "", ""),
     };
     let here = sessions.iter().find(|f| !cur.is_empty() && f[2] == cur).map(|f| {
         let index = if f[4] == "1" { None } else { f[1].trim().parse::<u32>().ok() };
@@ -176,6 +184,7 @@ pub fn parse_state(text: &str, client: Option<&str>, pane: Option<&str>) -> Stat
         here,
         pane: pane.filter(|p| !p.is_empty()).unwrap_or(mine_pane).into(),
         launch_sh: launch_sh.into(),
+        default: default.trim().into(),
     }
 }
 
@@ -218,7 +227,7 @@ pub fn run(tmux: Tmux, args: &[String]) -> ExitCode {
         _ => String::new(),
     };
     let st = parse_state(&text, a.client.as_deref(), a.pane.as_deref());
-    let mut l = Launcher::new(st.agents.clone(), st.here.clone(), a.pick_space);
+    let mut l = Launcher::with_default(st.agents.clone(), st.here.clone(), a.pick_space, &st.default);
     if let Some((w, h)) = a.once {
         let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
         render(&mut l, &mut buf);
@@ -430,6 +439,21 @@ mod tests {
         assert_eq!(st.here, Some(Here { name: "agents".into(), index: None, color: None }));
         // No server: nothing at all.
         assert_eq!(parse_state("", None, None), State::default());
+    }
+
+    /// `@agent_default`, the client row's last field (an older row without
+    /// it: none), trimmed.
+    #[test]
+    fn the_default_agent_option() {
+        let row = |d: &str| format!("{}\x1f{d}", c("/dev/ttys004", "$3", "%7", "c:claude:claude x:codex:codex"));
+        assert_eq!(parse_state(&row("codex"), None, None).default, "codex");
+        assert_eq!(parse_state(&row(" codex "), None, None).default, "codex");
+        assert_eq!(parse_state(&row(""), None, None).default, "");
+        assert_eq!(parse_state(&c("/dev/ttys004", "$3", "%7", "c:claude:claude"), None, None).default, "");
+        let st = parse_state(&row("codex"), None, None);
+        let l = Launcher::with_default(st.agents, None, false, &st.default);
+        assert_eq!(l.agents[l.sel].id, "codex");
+        assert!(QUERY[2].ends_with("\x1f#{@agent_default}"));
     }
 
     #[test]

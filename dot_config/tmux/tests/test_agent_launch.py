@@ -229,6 +229,11 @@ class Launch(ts.Server):
                 self.stub(os.path.join(self.fake, name))
             self.stub(os.path.join(self.fhome, ".grok", "bin", "grok"))
             self.stub(os.path.join(self.fhome, ".local", "bin", "cursor-agent"))
+            # Codex logged in (agent-launch.sh's readiness check: its auth file).
+            self.codex_home = os.path.join(base, "codex-home")
+            os.makedirs(self.codex_home)
+            Path(self.codex_home, "auth.json").write_text("{}")
+            self.t("set-environment", "-g", "CODEX_HOME", self.codex_home)
             self.t("set-environment", "-g", "LAUNCH_PATH", self.fake)
             self.t("set-environment", "-g", "LAUNCH_HOME", self.fhome)
             self.t("set", "-g", "@launch_sh", f"bash {LAUNCH}")
@@ -278,7 +283,9 @@ class Launch(ts.Server):
         return [l.split("\t")[1:4] for l in Path(log).read_text().splitlines()] if os.path.exists(log) else []
 
     def script(self, *args, env=None):
-        e = dict(self.env, TMUX=f"{self.path},0,0", LAUNCH_HOME=self.fhome, LAUNCH_PATH=self.fake, **(env or {}))
+        e = dict(self.env, TMUX=f"{self.path},0,0", LAUNCH_HOME=self.fhome, LAUNCH_PATH=self.fake,
+                 CODEX_HOME=self.codex_home)
+        e.update(env or {})
         return subprocess.run(["bash", str(LAUNCH), *args], env=e, capture_output=True, text=True, timeout=20)
 
     def go(self, letter):
@@ -456,9 +463,10 @@ class Launch(ts.Server):
             self.assertEqual(self.said()[-1], ["warn", self.client, "launch: not a space · no new tab here"])
             self.assertFalse(os.path.exists(self.ready), "the launcher popup opened")
 
-    def test_go_claude_from_a_desk_tab_is_a_new_desk_tab(self):
+    def test_go_from_a_desk_tab_is_a_new_desk_tab_of_that_agent(self):
         # ⌘E ⏎ on a desk tab (its pane in the desk folder): desk-new.sh
-        # --switch, as ⌘R there; nothing opened beside it here.
+        # --switch --agent ID, as ⌘R there; nothing opened beside it here.
+        # Any agent with hooks (codex too); a hookless one opens beside.
         base = os.path.realpath(self.tmp)       # pane_current_path is the real one
         desk = os.path.join(base, "desk", "2026-12-07-t1")
         os.makedirs(desk)
@@ -472,14 +480,208 @@ class Launch(ts.Server):
         before = self.all_rows()
         r = self.script("go", "c", self.client, pane, env={"DESK_DIR": os.path.join(base, "desk")})
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-        self.assertEqual(Path(log).read_text(), f"--switch --client {self.client}\n")
+        self.assertEqual(Path(log).read_text(), f"--switch --client {self.client} --agent claude\n")
         self.assertEqual(self.all_rows().keys(), before.keys())
-        # Another agent from it: a tab beside it, as before.
-        before = self.rows()
+        # Codex from it: a desk tab too, of codex.
         r = self.script("go", "x", self.client, pane, env={"DESK_DIR": os.path.join(base, "desk")})
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(Path(log).read_text().splitlines()[-1], f"--switch --client {self.client} --agent codex")
+        self.assertEqual(self.all_rows().keys(), before.keys())
+        # A hookless agent (aider) from it: a tab beside it, as before.
+        before = self.rows()
+        r = self.script("go", "d", self.client, pane, env={"DESK_DIR": os.path.join(base, "desk")})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
         self.new_one(before)
-        self.assertEqual(Path(log).read_text().count("\n"), 1)
+        self.assertEqual(Path(log).read_text().count("\n"), 2)
+
+    # -- the DEFAULT agent (@agent_default) ---------------------------------
+    def test_default_resolves_the_option_and_falls_back_to_claude(self):
+        r = self.script("default")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "claude\n", ""))
+        for val, out, err in (("claude", "claude", ""), ("codex", "codex", ""), (" codex ", "codex", ""),
+                              ("abby", "abby", ""), ("", "claude", ""),
+                              ("aider", "claude", "has no hooks"), ("agy", "claude", "is not installed"),
+                              ("bogus", "claude", "is no agent here")):
+            self.t("set", "-g", "@agent_default", val)
+            r = self.script("default")
+            self.assertEqual((r.returncode, r.stdout), (0, out + "\n"), val)
+            if err:
+                self.assertIn(err, r.stderr, val)
+            else:
+                self.assertEqual(r.stderr, "", val)
+
+    def test_autostart_is_the_table_s_line_with_its_prompt_column(self):
+        us = "\x1f"
+        r = self.script("autostart", "codex", '"$(cat f)"')
+        self.assertEqual((r.returncode, r.stdout), (0, f'codex{us}-{us}codex -- "$(cat f)"\n'))
+        r = self.script("autostart", "abby", '"$(cat f)"')
+        self.assertEqual(r.stdout, f'claude{us}abby{us}abby "$(cat f)"\n')
+        r = self.script("autostart", "claude")
+        self.assertEqual(r.stdout, f"claude{us}-{us}claude\n")
+        for bad in ("aider", "nope"):
+            r = self.script("autostart", bad, "x")
+            self.assertEqual((r.returncode, r.stdout), (1, ""), bad)
+
+    def test_go_default_opens_the_default_agent_beside(self):
+        # Unset: claude, as ⌘R's own list.
+        before = self.rows()
+        r = self.script("go-default", self.client, self.pane)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        row = self.new_one(before)
+        self.assert_after_here(row)
+        self.assertEqual(self.autostart(row), "claude")
+        self.t("kill-window", "-t", row["window_id"])
+        # codex: codex, born codex.
+        self.t("set", "-g", "@agent_default", "codex")
+        before = self.rows()
+        self.script("go-default", self.client, self.pane)
+        row = self.new_one(before)
+        self.wait(lambda: self.rows()[row["window_id"]]["@agent_kind"], "codex")
+        self.assert_after_here(row)
+        self.assertEqual(self.autostart(row), "codex")
+        self.t("kill-window", "-t", row["window_id"])
+        # Not installed: a toast says so, and claude opens anyway.
+        self.t("set", "-g", "@agent_default", "agy")
+        before = self.rows()
+        self.script("go-default", self.client, self.pane)
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "claude")
+        self.wait(lambda: any("@agent_default 'agy' is not installed" in s[2] for s in self.said()), True)
+
+    def test_go_default_replace_keeps_a_home(self):
+        self.t("set", "-g", "@agent_default", "codex")
+        # Not a home: the new tab takes this one's place.
+        before = self.rows()
+        r = self.script("go-default", "--replace", self.client, self.pane)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "codex")
+        self.wait(lambda: self.here in self.rows(), False)
+        # A home: only a tab beside it.
+        home = row["window_id"]
+        self.t("set", "-w", "-t", home, "@space_home", "1")
+        pane = self.rows()[home]["pane_id"]
+        before = self.rows()
+        self.script("go-default", "--replace", self.client, pane)
+        self.new_one(before)
+        time.sleep(0.3)
+        self.assertIn(home, self.rows())
+
+    def test_the_keys_follow_the_default(self):
+        # ⌘R (prefix k) and ⌘⌥R (prefix C-k), spaces.conf's on lines, with
+        # tmux.conf's @agent_default_other: claude in tmux while unset, the
+        # default agent through go-default once set.
+        m = re.search(r"^set -g @agent_default_other '(.*)'$", ts.CONF.read_text(), re.M)
+        self.t("set", "-g", "@agent_default_other", m.group(1))
+        before = self.rows()
+        self.key("C-b", "k")
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "claude")
+        self.t("set", "-g", "@agent_default", "codex")
+        self.t("select-window", "-t", self.here)
+        before = self.rows()
+        self.key("C-b", "k")
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "codex")
+        self.wait(lambda: self.rows()[row["window_id"]]["@agent_kind"], "codex")
+        # C-k: replaces the tab it was pressed on.
+        self.t("select-window", "-t", row["window_id"])
+        self.wait(lambda: self.on("#{window_id}"), row["window_id"])
+        before = self.rows()
+        self.key("C-b", "C-k")
+        new = self.new_one(before)
+        self.assertEqual(self.autostart(new), "codex")
+        self.wait(lambda: row["window_id"] in self.rows(), False)
+
+    def test_a_logged_out_codex_is_no_default(self):
+        # Readiness (never running it): codex needs its auth file. Without
+        # one: claude, with the same kind of word, toast and all.
+        self.t("set", "-g", "@agent_default", "codex")
+        nohome = os.path.join(self.tmp, "no-codex")
+        r = self.script("default", env={"CODEX_HOME": nohome})
+        self.assertEqual(r.stdout, "claude\n")
+        self.assertIn("@agent_default 'codex' is not logged in", r.stderr)
+        # Unset CODEX_HOME: ~/.codex (the fake HOME here has none).
+        e = {k: v for k, v in dict(self.env, TMUX=f"{self.path},0,0", LAUNCH_HOME=self.fhome,
+                                   LAUNCH_PATH=self.fake).items() if k != "CODEX_HOME"}
+        r = subprocess.run(["bash", str(LAUNCH), "default"], env=e, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.stdout, "claude\n")
+        os.makedirs(os.path.join(self.fhome, ".codex"))
+        Path(self.fhome, ".codex", "auth.json").write_text("{}")
+        r = subprocess.run(["bash", str(LAUNCH), "default"], env=e, capture_output=True, text=True, timeout=20)
+        self.assertEqual((r.stdout, r.stderr), ("codex\n", ""))
+        # go-default --replace with it logged out: claude replaces the tab
+        # (never a dead codex), and the toast says why.
+        before = self.rows()
+        self.script("go-default", "--replace", self.client, self.pane, env={"CODEX_HOME": nohome})
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "claude")
+        self.wait(lambda: any("'codex' is not logged in" in s[2] for s in self.said()), True)
+
+    def test_the_default_is_read_where_the_key_reads_it(self):
+        # `set @agent_default codex` without -g (this session only): the
+        # binding's format sees it at the pane, and so does go-default; the
+        # global value (no target: start without a space context) does not.
+        self.t("set", "-t", "main", "@agent_default", "codex")
+        self.assertEqual(self.script("default").stdout, "claude\n")
+        self.assertEqual(self.script("default", self.pane).stdout, "codex\n")
+        self.assertEqual(self.t("display", "-p", "-t", self.pane, "#{@agent_default}"), "codex")
+        before = self.rows()
+        self.script("go-default", self.client, self.pane)
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "codex")
+        # start reads it at the space it opens in.
+        before = self.rows()
+        r = self.script("start", "main", self.proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.autostart(self.new_one(before)), "codex")
+
+    def test_go_default_opens_even_in_a_hidden_session(self):
+        # As ⌘⌥R's old list: no hidden-session refusal (spaces.conf's k
+        # refuses before go-default runs). go itself still refuses.
+        self.t("new-session", "-d", "-s", "agents", "-c", self.proj)
+        self.t("set", "-t", "agents", "@space_hidden", "1")
+        pane = self.t("display", "-p", "-t", "=agents:", "#{pane_id}")
+        wid = self.t("display", "-p", "-t", "=agents:", "#{window_id}")
+        self.t("new-window", "-d", "-t", "=agents:")      # not its last window
+        before = self.rows("agents")
+        r = self.script("go-default", "--replace", self.client, pane)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.autostart(self.new_one(before, session="agents")), "claude")
+        self.wait(lambda: wid in self.rows("agents"), False)
+
+    def test_start_opens_a_hookless_agent_unborn(self):
+        # --agent aider (route --agent, desk-new --agent): a marked shell,
+        # as `go` opens one; it takes no launch prompt.
+        before = self.rows()
+        r = self.script("start", "--agent", "aider", "main", self.proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), AIDER_AUTOSTART)
+        time.sleep(0.2)
+        row = self.rows()[row["window_id"]]
+        self.assertEqual((row["@agent_state"], row["@agent_harness"]), ("", "aider"))
+        pf = os.path.join(self.tmp, "ask.txt")
+        Path(pf).write_text("do it")
+        before = self.rows()
+        r = self.script("start", "--agent", "aider", "--prompt-file", pf, "main", self.proj)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("aider takes no launch prompt", r.stderr)
+        self.assertEqual(self.rows().keys(), before.keys())
+
+    def test_start_without_agent_starts_the_default(self):
+        self.t("set", "-g", "@agent_default", "codex")
+        before = self.rows()
+        r = self.script("start", "main", self.proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.new_one(before)
+        self.assertEqual(row["window_id"], r.stdout.strip())
+        self.assertEqual(self.autostart(row), "codex")
+        self.wait(lambda: self.rows()[row["window_id"]]["@agent_kind"], "codex")
+        # --agent still wins.
+        before = self.rows()
+        r = self.script("start", "--agent", "claude", "main", self.proj)
+        self.assertEqual(self.autostart(self.new_one(before)), "claude")
 
     def test_run_shell_paths_always_exit_0_and_say_nothing(self):
         # run-shell -b shows a nonzero exit ("... returned 1") or any output
@@ -506,7 +708,7 @@ class Launch(ts.Server):
         # SPACE_LAUNCH preset): the agent's tab at the END of that space,
         # born its way.
         before = self.rows()
-        env = dict(self.env, TMUX=f"{self.path},0,0", SPACE_LAUNCH="codex")
+        env = dict(self.env, TMUX=f"{self.path},0,0", SPACE_LAUNCH="codex", CODEX_HOME=self.codex_home)
         r = subprocess.run(["bash", str(ts.SCRIPT), "new-tab", "agent", self.sid, self.client], env=env,
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -521,6 +723,13 @@ class Launch(ts.Server):
                        capture_output=True, text=True, timeout=20)
         row = self.new_one(before)
         self.assertEqual((row["@agent_kind"], self.autostart(row)), ("claude", "claude"))
+        # Without SPACE_LAUNCH and @agent_default codex: codex.
+        self.t("set", "-g", "@agent_default", "codex")
+        before = self.rows()
+        subprocess.run(["bash", str(ts.SCRIPT), "new-tab", "agent", self.sid, self.client], env=env,
+                       capture_output=True, text=True, timeout=20)
+        row = self.new_one(before)
+        self.assertEqual((row["@agent_kind"], self.autostart(row)), ("codex", "codex"))
 
     def born_row(self, before, kind, session="main"):
         """The popup's new window, once its birth (same command list, a

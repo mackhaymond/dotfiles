@@ -34,6 +34,7 @@ set -u
 mode=$1
 if [ "$mode" = closed-tabs ]; then
     eval "$(awk '/^channels_q\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$SCRIPTS/executable_closed-tabs.sh")"
+    eval "$(awk '/^codex_turn_context\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$SCRIPTS/executable_closed-tabs.sh")"
     eval "$(awk '/^build_cmd\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$SCRIPTS/executable_closed-tabs.sh")"
     build_cmd "${TOOL:-codex}" s-1 "${CLI_ARGS---no-daemon -c k=v}" "${MODEL-}" "{}"
 else
@@ -75,11 +76,64 @@ class CodexLauncherTests(unittest.TestCase):
                     'RESURRECT_SAVE': str(LIB_DETECT.with_name('save-assistant-sessions.sh'))}
         self.saved('--no-daemon -c k=v')
 
-    def saved(self, cli_args, tool='codex', model=''):
+    def saved(self, cli_args, tool='codex', model='', effort=None):
         """The cli_args both scripts read: the sidecar row and build_cmd's argument."""
-        self.sidecar.write_text(json.dumps({'sessions': [
-            {'pane': 's:1.1', 'tool': tool, 'session_id': 's-1', 'cli_args': cli_args, 'model': model}]}))
+        row = {'pane': 's:1.1', 'tool': tool, 'session_id': 's-1', 'cli_args': cli_args, 'model': model}
+        if effort is not None:
+            row['effort'] = effort
+        self.sidecar.write_text(json.dumps({'sessions': [row]}))
         self.env.update(CLI_ARGS=cli_args, TOOL=tool, MODEL=model)
+
+    def rollout(self, *contexts, archived=False):
+        """Thread s-1's rollout, with one turn_context record per (model, effort)."""
+        d = self.home / '.codex' / ('archived_sessions' if archived else 'sessions/2026/12/01')
+        d.mkdir(parents=True, exist_ok=True)
+        lines = [{'type': 'session_meta', 'payload': {'id': 's-1'}}]
+        for model, effort in contexts:
+            lines.append({'type': 'turn_context', 'payload': {'model': model, 'effort': effort, 'cwd': '/x'}})
+            lines.append({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user'}})
+        (d / 'rollout-2026-12-01T00-00-00-s-1.jsonl').write_text(
+            ''.join(json.dumps(x, separators=(',', ':')) + '\n' for x in lines))
+
+    def test_codex_resumes_on_the_model_and_effort_it_last_ran_on(self):
+        # The thread's last turn_context (a /model switch included) wins over
+        # the launch -m and any -c model= / model_reasoning_effort=; it goes
+        # before `resume`. closed-tabs reads the rollout itself; the restore
+        # takes resurrect-save-repair.py's .model / .effort.
+        self.rollout(('gpt-6-luna', 'low'), ('gpt-6.1-sol', 'high'))
+        cases = (
+            ('--no-daemon', '<--no-daemon><-m><gpt-6.1-sol><-c><model_reasoning_effort=high>'),
+            ('--no-daemon -m gpt-6-luna -c model_reasoning_effort=low -c k=v --model=x -mfoo -c model=y',
+             '<--no-daemon><-c><k=v><-m><gpt-6.1-sol><-c><model_reasoning_effort=high>'),
+            ('-- -m z', '<-m><gpt-6.1-sol><-c><model_reasoning_effort=high>'),
+        )
+        for script in ('closed-tabs', 'assistant-restore'):
+            for cli_args, kept in cases:
+                with self.subTest(script=script, cli_args=cli_args):
+                    self.saved(cli_args, model='gpt-6.1-sol', effort='high')
+                    self.assertEqual(self.resumed_saved(script), f'<{self.wrapper}>{kept}<resume><s-1>')
+
+    def test_codex_without_a_known_turn_keeps_its_launch_options(self):
+        # No rollout (closed-tabs), no .model / .effort (the restore): as before.
+        for script in ('closed-tabs', 'assistant-restore'):
+            with self.subTest(script=script):
+                self.assertEqual(self.resumed(script, '--no-daemon -m gpt-6-luna -c model_reasoning_effort=low'),
+                                 f'<{self.wrapper}><--no-daemon><-m><gpt-6-luna><-c><model_reasoning_effort=low>'
+                                 '<resume><s-1>')
+        # A rollout with an odd model name, or no turn yet: nothing from it.
+        self.rollout(('bad name; rm', 'HIGH'))
+        self.assertEqual(self.resumed('closed-tabs', '--no-daemon'), f'<{self.wrapper}><--no-daemon><resume><s-1>')
+        # Archived threads are found too; effort only.
+        shutil.rmtree(self.home / '.codex')
+        self.rollout(('', 'medium'), archived=True)
+        self.assertEqual(self.resumed('closed-tabs', '-c model_reasoning_effort=low'),
+                         f'<{self.wrapper}><-c><model_reasoning_effort=medium><resume><s-1>')
+
+    def resumed_saved(self, script):
+        line = self.command(script)
+        outputs = {shell: self.run_typed(line, shell) for shell in ('bash', 'zsh')}
+        self.assertEqual(outputs['bash'], outputs['zsh'])
+        return outputs['bash']
 
     @staticmethod
     def write(path, text):
@@ -134,13 +188,17 @@ class CodexLauncherTests(unittest.TestCase):
 
     def test_resume_filter_keeps_every_flag_operand_and_stops_at_double_dash(self):
         # Value-taking flags (VALUE_FLAGS in resurrect-save-repair.py) keep
-        # their operand whatever it looks like; nothing after `--` is touched.
+        # their operand whatever it looks like; a `--` ends them all.
         cases = (
             # A dangling -c takes the next -c as its value: nothing swallows resume.
             ('--no-daemon -c -c model_context_window=1', '<--no-daemon><-c><-c><model_context_window=1>'),
             ('-m -c model_context_window=1 x', '<-m><-c><model_context_window=1><x>'),
             ('--profile -cmodel_context_window=1 -c model_context_window=2', '<--profile><-cmodel_context_window=1>'),
-            ('--no-daemon -- -c model_context_window=1', '<--no-daemon><--><-c><model_context_window=1>'),
+            # After `--` only the launch prompt: dropped, so `resume <sid>`
+            # stays a subcommand and no prompt is sent again.
+            ('--no-daemon -- -c model_context_window=1', '<--no-daemon>'),
+            ('-c k=v -- fix the bug', '<-c><k=v>'),
+            ('-c -- x', '<-c><--><x>'),                            # an operand, not the end of options
             ('-c model_context_window=1 --add-dir --config=model_context_window=2',
              '<--add-dir><--config=model_context_window=2>'),
             ('--no-daemon -c', '<--no-daemon><-c>'),

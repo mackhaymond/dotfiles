@@ -782,13 +782,36 @@ channels_q() {
     printf ' %s' "$(posix_quote "$CLAUDE_CHANNELS_ARG")"
 }
 
+# codex_turn_context <sid>: "<model>US<effort>" of the codex thread's LAST
+# turn_context record in its rollout (what it was actually running on: a
+# /model switch included), nothing when there is no rollout or no such
+# record. Either may be empty; only a well-formed name is printed. A resume
+# gets these (build_cmd) instead of the model it was launched with, or none:
+# a codex resume otherwise comes up on the config default.
+codex_turn_context() {
+    local sid="$1" home="${CODEX_HOME:-$HOME/.codex}" f m e
+    [[ "$sid" =~ ^[0-9A-Za-z_-]+$ ]] || return 0
+    f=$(find "$home/sessions" "$home/archived_sessions" -name "rollout-*$sid.jsonl" 2>/dev/null | head -n 1)
+    [ -r "$f" ] || return 0
+    IFS=$'\x1f' read -r m e < <(grep -F '"type":"turn_context"' "$f" 2>/dev/null | tail -n 1 \
+        | jq -r '.payload | [(.model // "" | tostring), (.effort // "" | tostring)] | join("\u001f")' 2>/dev/null)
+    [[ "$m" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || m=""
+    [[ "$e" =~ ^[a-z]+$ ]] || e=""
+    [ -n "$m$e" ] && printf '%s\x1f%s\n' "$m" "$e"
+    return 0
+}
+
 # The same resume command restore-assistant-sessions.sh builds.
 build_cmd() {
     local tool="$1" sid="$2" cli_args="$3" model="$4" env_json="$5"
     [ -n "$sid" ] || return 0
     # shellcheck source=/dev/null
     source "$(dirname "$RESURRECT_SAVE")/lib-detect.sh" 2>/dev/null || return 0
-    local q_args="" a v i=0 n literal=0 has_model=0 words=()
+    local q_args="" a v i=0 n literal=0 has_model=0 words=() cx_model="" cx_effort=""
+    # Codex: the model and reasoning effort the thread last ran on (its
+    # rollout), which replace any launch -m / -c model= / -c
+    # model_reasoning_effort= (clap refuses a second -m).
+    if [ "$tool" = codex ]; then IFS=$'\x1f' read -r cx_model cx_effort < <(codex_turn_context "$sid") || :; fi
     set -f
     words=($cli_args)
     set +f
@@ -825,12 +848,29 @@ build_cmd() {
         # resurrect-save-repair.py's context_override() drops). The wrapper
         # prepends a fresh one; a saved copy sits later, wins, and each
         # close/reopen used to add another, pinning the old catalog maximum.
-        # A value-taking flag keeps its operand whatever it looks like, and
-        # nothing after `--` is touched. Flag list = VALUE_FLAGS in
+        # A value-taking flag keeps its operand whatever it looks like; a `--`
+        # ends the options and the rest is dropped. Flag list = VALUE_FLAGS in
         # resurrect-save-repair.py (also in assistant-restore.sh's JQ_PROG).
         if [ "$tool" = codex ] && [ "$literal" = 0 ]; then
+            # (The thread's own model / effort replace the launch ones.)
             case "$a" in
-            --) literal=1 ;;
+            -m|--model) [ -n "$cx_model" ] && { i=$((i + 1)); continue; } ;;
+            --model=*|-m?*) [ -n "$cx_model" ] && continue ;;
+            -c|--config)
+                v=""; [ "$i" -lt "$n" ] && v=${words[i]%%=*}
+                if { [ -n "$cx_model" ] && [ "$v" = model ]; } || { [ -n "$cx_effort" ] && [ "$v" = model_reasoning_effort ]; }; then
+                    i=$((i + 1)); continue
+                fi ;;
+            -c=*|--config=*) v=${a#*=}; v=${v%%=*}
+                { [ -n "$cx_model" ] && [ "$v" = model ]; } || { [ -n "$cx_effort" ] && [ "$v" = model_reasoning_effort ]; } && continue ;;
+            -c[!-=]*) v=${a#-c}; v=${v%%=*}
+                { [ -n "$cx_model" ] && [ "$v" = model ]; } || { [ -n "$cx_effort" ] && [ "$v" = model_reasoning_effort ]; } && continue ;;
+            esac
+            case "$a" in
+            # After `--` a codex launch has only its prompt: a resume must not
+            # send it again, and `resume <sid>` (and -m / -c) after a `--`
+            # would be prompt words too. Dropped, with the `--`.
+            --) break ;;
             -c|--config)
                 if [ "$i" -lt "$n" ] && [ "${words[i]%%=*}" = model_context_window ]; then
                     i=$((i + 1))
@@ -947,6 +987,10 @@ build_cmd() {
         # on; name it so a pane PATH with ~/.bun/bin first can't skip it.
         local codex="command codex"
         [ -x "$HOME/.local/bin/codex" ] && codex=$(posix_quote "$HOME/.local/bin/codex")
+        # Before `resume`, with the rest of its options (root options reach a
+        # resume, and `resume <sid>` stays last for codex_tied_sid's argv read).
+        [ -n "$cx_model" ] && q_args+=" -m $(posix_quote "$cx_model")"
+        [ -n "$cx_effort" ] && q_args+=" -c $(posix_quote "model_reasoning_effort=$cx_effort")"
         echo "${env_prefix}${codex}${q_args} resume $(posix_quote "$sid")" ;;
     grok) echo "${env_prefix}$(grok_cmd)${q_args} -r $(posix_quote "$sid")" ;;
     copilot) echo "${env_prefix}command copilot${q_args} --resume $(posix_quote "$sid")" ;;
@@ -2193,6 +2237,32 @@ session_live() {
               if ((x == "--resume" || x == "-r") && j < NF) v = $(j + 1)
               else if (x ~ /^(--resume|-r)=./) { v = x; sub(/^[^=]*=/, "", v) }
               if (v != "" && substr(v, 1, 1) != "-" && v == sid) { print "pid " pid " (" substr(a, 1, 60) ")"; exit }
+          }
+          # Codex: `codex [options] resume [options] SID`, codex being the
+          # command itself, or what an interpreter runs (node / bun on its
+          # npm script, a shell on the wrapper, python on
+          # codex-max-context.py launch): never a word in another command
+          # (`pgrep -f codex resume SID`, `claude codex resume SID`).
+          # agent-spawn codex_args_start / codex_resumed_ids read it the
+          # same way (-i / --image take every word up to the next option).
+          b0 = $2; sub(/.*\//, "", b0); b1 = (NF >= 3) ? $3 : ""; sub(/.*\//, "", b1); st = 0
+          if (b0 == "codex") st = 3
+          else if (b0 ~ /^(node|bun|sh|bash|zsh|dash)$/ && b1 == "codex") st = 4
+          else if (b0 ~ /^[Pp]ython[0-9.]*$/ && b1 == "codex-max-context.py" && NF >= 4 && $4 == "launch") st = 5
+          if (st) {
+              seen = 0; skip = 0; eat = 0
+              for (j = st; j <= NF; j++) {
+                  x = $j
+                  if (skip) { skip = 0; continue }
+                  if (x == "--") break
+                  if (x == "-i" || x == "--image") { eat = 1; continue }
+                  if (x ~ /^(-c|--config|--enable|--disable|-C|--cd|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|--add-dir|--local-provider|--remote|--remote-auth-token-env)$/) { skip = 1; eat = 0; continue }
+                  if (substr(x, 1, 1) == "-") { eat = 0; continue }
+                  if (eat) continue
+                  if (!seen) { if (x != "resume") break; seen = 1; continue }
+                  if (x == sid) { print "pid " pid " (" substr(a, 1, 60) ")"; exit }
+                  break
+              }
           } }')
     [ -n "$out" ] || return 1
     printf '%s\n' "$out"
@@ -2207,13 +2277,13 @@ reopen_one() {
     tsess=$(jq -r '.tmux_session // empty' <<<"$rec")
     tcreated=$(jq -r '.session_created // empty' <<<"$rec")
 
-    # A Claude session that is running already (resumed as an agent-spawn
-    # child, say) is never started twice (session_live). The entry stays in
-    # the history.
+    # A Claude or Codex session that is running already (resumed as an
+    # agent-spawn child, say) is never started twice (session_live). The
+    # entry stays in the history.
     local rsid live
     rsid=$(jq -r '.session_id // empty' <<<"$rec")
-    if [ "$tool" = claude ] && [ -n "$cmd" ] && [ -n "$rsid" ] && live=$(session_live "$rsid"); then
-        msg -k warn "closed-tabs: that Claude session is open already (${live:-running}): not started twice"
+    if { [ "$tool" = claude ] || [ "$tool" = codex ]; } && [ -n "$cmd" ] && [ -n "$rsid" ] && live=$(session_live "$rsid"); then
+        msg -k warn "closed-tabs: that $([ "$tool" = codex ] && echo Codex || echo Claude) session is open already (${live:-running}): not started twice"
         log "reopen refused: session $rsid is live (${live:-?})"
         return 1
     fi

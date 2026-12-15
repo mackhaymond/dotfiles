@@ -32,7 +32,9 @@ Options (before TEXT):
                    $ROUTE_FOLDER_ROOTS or zoxide's); not found: ask Claude
   --new            a new desk tab
   -f, --text-file F   the ask from F (- = stdin), byte for byte
-  --agent ID       the harness of a NEW tab (agent-launch.sh's table; claude)
+  --agent ID       the harness of a NEW tab, a desk tab and a folder ask too
+                   (agent-launch.sh's table; default: the tmux option
+                   @agent_default, unset = claude)
   --client C       the tmux client for receipts (default: tmux's own pick)
   --dry-run        print the decision, act on nothing (also with --undo and
                    --retry)
@@ -1640,7 +1642,8 @@ class Route:
         # A draft's tab starts with no prompt: the text goes into its box.
         pf = ["--prompt-file", self.launch_prompt()] if self.mode != "draft" else []
         if kind == "desk":
-            argv = words("ROUTE_DESK", "@desk_sh", os.path.join(SCRIPTS, "desk-new.sh")) + pf
+            argv = words("ROUTE_DESK", "@desk_sh", os.path.join(SCRIPTS, "desk-new.sh")) + pf + \
+                (["--agent", self.a.agent] if self.a.agent else [])
             if self.client:
                 argv += ["--client", self.client]
         else:
@@ -1850,8 +1853,15 @@ class Route:
         req_text = "%s (route could not find this folder or space) - when it is ready, do the ask in %s" % (place["name"], rel)
         argv = words("ROUTE_SPACE_SH", "@space_sh", os.path.join(SCRIPTS, "space.sh")) + \
             ["ask-claude", "--no-popup", self.client, req_text]
+        # --agent: that harness holds the pending space (ask-claude starts
+        # SPACE_LAUNCH, else the default agent, @agent_default).
+        env = dict(TM.env())
+        if self.a.agent:
+            env["SPACE_LAUNCH"] = self.a.agent
+        else:
+            env.pop("SPACE_LAUNCH", None)
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=TM.env(), stdin=subprocess.DEVNULL)
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as e:
             r = subprocess.CompletedProcess(argv, 1, "", str(e))
         wid = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else ""

@@ -96,6 +96,10 @@ pub struct WindowRow {
     /// tab's agent process to free its memory; the pane shows the sleep
     /// viewer until it is woken (`--resume`). [`WindowRow::asleep`] parses it.
     pub asleep: String,
+    /// `@agent_rollout`: a codex window's thread rollout (JSONL), stamped by
+    /// the indicator on every codex hook; the codex H's status is read from
+    /// it (`harness::HarnessCache::records_for`).
+    pub rollout: String,
     /// `pane_cmds` ([`crate::tmux::PANE_CMDS`]) parsed: every pane's
     /// `(pane_id, pane_current_command)`; empty when the snapshot had none
     /// (an older caller, a test row): then nothing is known from it.
@@ -231,6 +235,7 @@ impl WindowRow {
             "@agent_key" => &mut self.key,
             "@agent_slot" => &mut self.slot,
             "@agent_asleep" => &mut self.asleep,
+            "@agent_rollout" => &mut self.rollout,
             "@agent_show" => &mut self.published.show,
             "@agent_loud" => &mut self.published.loud,
             "@agent_tint" => &mut self.published.tint,

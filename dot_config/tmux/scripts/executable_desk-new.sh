@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# desk-new.sh — a new DESK tab: a Claude tab at the end of space `main`, cwd
+# desk-new.sh — a new DESK tab: an agent tab (the default agent: Claude
+# unless @agent_default says otherwise) at the end of space `main`, cwd
 # ~/desk (made if missing), for Mack's one-off, mostly non-coding asks
 # (~/desk/CLAUDE.md says what desk tabs are and where their outputs go).
 # "Desk" is derived, never stored: a tab is a desk tab because its cwd is
 # ~/desk or under it (the title rule: agent-birth.conf, agent-tab-indicator.sh
 # is_desk_cwd), so restore, park and refresh keep it one for free.
 #
-#   desk-new.sh [--switch] [--client CLIENT] [--prompt-file F]
+#   desk-new.sh [--switch] [--client CLIENT] [--prompt-file F] [--agent ID]
 #
 #   --switch       switch CLIENT (default: tmux's current client) to the new
 #                  tab; without it the tab opens in the BACKGROUND and nothing
 #                  moves (not even main's current window)
+#   --agent        the harness (agent-launch.sh's table: claude, codex, ...);
+#                  without it the DEFAULT agent (@agent_default, unset =
+#                  claude: agent-launch.sh's `start` resolves it). Its
+#                  instructions: ~/desk/CLAUDE.md, and AGENTS.md (a link to
+#                  it) for Codex and the rest
 #   --prompt-file  F's text is the session's first prompt, read from the file
 #                  (agent-launch.sh start: never on a command line, never
 #                  pasted; F may be deleted as soon as this returns)
@@ -31,15 +37,19 @@ DESK_SPACE="${DESK_SPACE:-main}"
 TMUX_BIN="${DESK_TMUX_BIN:-tmux}"
 t() { "$TMUX_BIN" "$@"; }
 
-usage() { echo "usage: desk-new.sh [--switch] [--client CLIENT] [--prompt-file F]" >&2; exit 2; }
+usage() { echo "usage: desk-new.sh [--switch] [--client CLIENT] [--prompt-file F] [--agent ID]" >&2; exit 2; }
 
-switch=0 client="" pfile=""
+switch=0 client="" pfile="" agent=""
 while (($#)); do
   case "$1" in
     --switch) switch=1; shift ;;
-    --client|--prompt-file)
+    --client|--prompt-file|--agent)
       (($# >= 2)) || usage
-      if [[ "$1" == --client ]]; then client="$2"; else pfile="$2"; fi
+      case "$1" in
+        --client) client="$2" ;;
+        --prompt-file) pfile="$2" ;;
+        --agent) agent="$2" ;;
+      esac
       shift 2 ;;
     *) usage ;;
   esac
@@ -74,6 +84,7 @@ args=(start)
 ((switch)) && args+=(--switch)
 [[ -n "$client" ]] && args+=(--client "$client")
 [[ -n "$pfile" ]] && args+=(--prompt-file "$pfile")
+[[ -n "$agent" ]] && args+=(--agent "$agent")
 args+=(-- "$DESK_SPACE" "$DESK_DIR")
 
 err="$(mktemp "${TMPDIR:-/tmp}/desk-new.XXXXXX")" || err=/dev/null
@@ -100,5 +111,11 @@ if [[ -z "$sweep" ]]; then
     [[ -f "$sweep" ]] && break
   done
 fi
-[[ -f "$sweep" ]] && bash "$sweep" arm --born "$wid" </dev/null >/dev/null 2>&1
+# Not a tab known to be unborn (no @agent_state after `start`'s birth): a
+# hookless agent (--agent cursor) is a plain marked shell the sweep never
+# closes. A window that cannot be read is armed, as always (display-message
+# answers for another window when WID is gone: its id is checked).
+if [[ -f "$sweep" && "$(t display-message -p -t "$wid" '#{window_id}:#{?@agent_state,1,0}' 2>/dev/null)" != "$wid:0" ]]; then
+  bash "$sweep" arm --born "$wid" </dev/null >/dev/null 2>&1
+fi
 printf '%s\n' "$wid"

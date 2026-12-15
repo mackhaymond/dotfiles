@@ -77,6 +77,30 @@ codex_reset_epoch() {
     if [[ $d =~ ^[1-9][0-9]{0,11}$ ]]; then CL_R="$d"; fi
     return 0
 }
+# codex_error_text RAW: into CL_ETXT the sidebar line for a failed codex turn,
+# from RAW = the task_complete's text from `"error":{` on (JSON-escaped).
+# The message, or the inner API error's message when the message is itself
+# an escaped JSON error (codex_error_info "other"); else the info key in
+# words ("server overloaded"); else "turn failed". One line of letters,
+# digits, space and ._:/@=+,()?!- only (no quote, '#', ';', '$', '\' or
+# brace: safe inside a single-quoted tmux argument), at most 80 characters.
+# Builtins only; Bash-3-safe.
+codex_error_text() {
+    local raw="$1" m="" LC_ALL=C
+    local re_m='^"error":\{"message":"(([^"\\]|\\.)*)"' re_in='\\"message\\":\\"(([^\\]|\\[^"])*)\\"'
+    local re_i='"codex_error_info":"([a-z_]{1,40})"'
+    if [[ $raw =~ $re_m ]]; then
+        m="${BASH_REMATCH[1]}"
+        if [[ $m == '{\"'* ]] && [[ $m =~ $re_in ]]; then m="${BASH_REMATCH[1]}"; fi
+    fi
+    if [ -z "$m" ] && [[ $raw =~ $re_i ]]; then m="${BASH_REMATCH[1]//_/ }"; fi
+    m="${m//\\n/ }"; m="${m//\\t/ }"; m="${m//\\\"/}"
+    m="${m//[^A-Za-z0-9 ._:\/@=+,()?!-]/}"
+    while [[ $m == *"  "* ]]; do m="${m//  / }"; done
+    m="${m# }"; m="${m% }"
+    if [ "${#m}" -gt 80 ]; then m="${m:0:77}..."; fi
+    CL_ETXT="${m:-turn failed}"
+}
 # codex_limit_parse ROLLOUT NOW: the LAST task_complete in the rollout's tail
 # (256 KB, never the whole file). CL_HIT 1 when it is a usage limit
 # (error.codex_error_info usage_limit_exceeded) - tested on the WHOLE line,
@@ -86,12 +110,21 @@ codex_reset_epoch() {
 # meaning the day of the task_complete's own timestamp, else NOW's), else the
 # last token_count's rate_limits reset - the window at used_percent >= 100,
 # else the later - when still ahead of NOW, else 0. Safe under set -eu.
+#   A FAILED TURN (any other `error` object on that task_complete; a finished
+# turn has none): CL_ERR 1, CL_TID its turn, CL_ETXT the error's text
+# (codex_error_text). Real shapes (2026-10/11 rollouts):
+#   "error":{"message":"Selected model is at capacity. Please try a different
+#    model.","codex_error_info":"server_overloaded"}
+#   "error":{"message":"{\"type\":\"error\",\"status\":400,\"error\":{\"type\":
+#    \"invalid_request_error\",\"message\":\"The 'gpt-6.1-sol' model is not
+#    supported when using Codex with a ChatGPT account.\",\"code\":
+#    \"model_not_found\"}}","codex_error_info":"other"}
 codex_limit_parse() {
     local rp="$1" now="$2" out="" hit="" ts="" tid="" err="" tk="" msg="" ref o obj p pr re ru=0 rmax=0
     local re_tid='^"turn_id":"([A-Za-z0-9_.:-]{1,128})"' re_try='try again at ([A-Za-z0-9 ,:]{1,60})'
     local re_at='"resets_at":([0-9]{1,12})' re_pct='"used_percent":([0-9]+)'
     local re_ts='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$'
-    CL_HIT=0; CL_TID="-"; CL_R=0
+    CL_HIT=0; CL_TID="-"; CL_R=0; CL_ERR=0; CL_ETXT=""
     [ -n "$rp" ] && [ -f "$rp" ] || return 0
     out=$(tail -c 262144 "$rp" 2>/dev/null | awk '
         index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"") { tc = $0 }
@@ -104,7 +137,14 @@ codex_limit_parse() {
             print substr(tk, 1, 8192)
         }' 2>/dev/null) || out=""
     { IFS= read -r hit; IFS= read -r ts; IFS= read -r tid; IFS= read -r err; IFS= read -r tk; } <<<"$out" || true
-    [ "$hit" = 1 ] || return 0
+    if [ "$hit" != 1 ]; then
+        if [[ $err == '"error":{'* ]]; then
+            CL_ERR=1
+            if [[ $tid =~ $re_tid ]]; then CL_TID="${BASH_REMATCH[1]}"; fi
+            codex_error_text "$err"
+        fi
+        return 0
+    fi
     CL_HIT=1
     if [[ $tid =~ $re_tid ]]; then CL_TID="${BASH_REMATCH[1]}"; fi
     if [[ $err =~ $re_try ]]; then msg="${BASH_REMATCH[1]% }"; fi

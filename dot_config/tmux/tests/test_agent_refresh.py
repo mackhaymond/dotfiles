@@ -580,7 +580,9 @@ class Refusals(Base):
         for o, v, why in (
                 ("@agent_state", "done", "state done"), ("@agent_state", "needs-input", "state needs-you"),
                 ("@agent_state", "failed", "state failed"), ("@agent_state", "running", "state working"),
-                ("@agent_state", "paused", "state paused"), ("@agent_kind", "codex", "not Claude Code"),
+                ("@agent_state", "paused", "state paused"), ("@agent_kind", "grok", "not Claude Code or codex"),
+                # (A codex kind is judge_codex's: the window's Claude Code is no codex process.)
+                ("@agent_kind", "codex", "codex"),
                 ("@space_home", "1", "a home tab"), ("@agent_workflow", "1", "state working"),
                 ("@agent_limit", "1 x 2", "state limited"), ("@agent_paused", "1", "state paused"),
                 ("@agent_pending", str(now), "state needs-you"),       # a gate open (seen or not)

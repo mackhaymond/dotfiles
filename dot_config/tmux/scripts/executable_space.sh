@@ -153,6 +153,27 @@ launch_sh() {
   fi
   LAUNCH_TMUX_BIN="$TMUX_BIN" "${cmd[@]}" "$@"
 }
+
+# default_agent: the DEFAULT agent's id (agent-launch.sh default: the tmux
+# option @agent_default, unset = claude), claude when that cannot be asked.
+default_agent() {
+  local a
+  a="$(launch_sh default 2>/dev/null)"
+  a="${a%%$'\n'*}"
+  printf '%s' "${a:-claude}"
+}
+
+# ask_agent: the agent a sentence (^N / ⏎, ask-claude) starts: what a picker
+# resolved once (SPACE_ASK_AGENT, exported by picker_binds for its fzf's
+# children), else SPACE_LAUNCH (⌘⇧E's pick) when that one takes a launch
+# prompt, else the DEFAULT agent.
+ask_agent() {
+  [[ -n "${SPACE_ASK_AGENT:-}" ]] && { printf '%s' "$SPACE_ASK_AGENT"; return 0; }
+  local a="${SPACE_LAUNCH:-}"
+  [[ "$a" == claude ]] && { printf claude; return 0; }
+  if [[ -n "$a" ]] && launch_sh autostart "$a" '""' >/dev/null 2>&1; then printf '%s' "$a"; return 0; fi
+  default_agent
+}
 # msg [-k KIND] TEXT: "space: TEXT" to CLIENT (else tmux's pick), through
 # SPACE_TMUX_BIN's tmux.
 msg() {
@@ -1326,10 +1347,13 @@ cmd_new_tab() {
 
   local -a cmd=(new-window -a -t "$sid:{end}" -c "${spath:-$HOME}" -P -F '#{window_id}')
   [[ "$kind" == agent ]] && cmd+=(-e ZSH_AUTOSTART=claude ";" run-shell -C '#{?@agent_birth,#{@agent_birth} claude,}')
-  # ⌘E ⇧letter (agent-launch.sh pick): another agent than claude, opened by
-  # agent-launch.sh, which knows how each one is started and born.
-  if [[ "$kind" == agent && -n "${SPACE_LAUNCH:-}" && "$SPACE_LAUNCH" != claude ]]; then
-    wid="$(launch_sh open "$SPACE_LAUNCH" "$sid:{end}" "${spath:-$HOME}")"
+  # ⌘E ⇧letter (agent-launch.sh pick), or a DEFAULT agent (@agent_default)
+  # other than claude: opened by agent-launch.sh, which knows how each one
+  # is started and born.
+  local agent=""
+  if [[ "$kind" == agent ]]; then agent="${SPACE_LAUNCH:-}"; [[ -n "$agent" ]] || agent="$(default_agent)"; fi
+  if [[ "$kind" == agent && "$agent" != claude ]]; then
+    wid="$(launch_sh open "$agent" "$sid:{end}" "${spath:-$HOME}")"
   else
     wid="$(t "${cmd[@]}" 2>/dev/null)"
   fi
@@ -1388,6 +1412,10 @@ cmd_pick_tab() {
       l = p; if (l == home) l = "~"; else if (index(l, home "/") == 1) l = "~" substr(l, length(home) + 1)
       print "d:" $0 "\t" l }')
 
+  # The agent tab's agent, resolved ONCE here (⌘⇧E's pick, else the DEFAULT
+  # agent) and exported: the header (new-hint), new-tab and the ask run as
+  # fzf's children and read it from SPACE_LAUNCH, forking nothing.
+  [[ "$kind" == agent && -z "${SPACE_LAUNCH:-}" ]] && export SPACE_LAUNCH="$(default_agent)"
   local what=shell; [[ "$kind" == agent ]] && what="${SPACE_LAUNCH:-claude}"
   local out status query selection target
   picker_binds "$kind" "$client"
@@ -1706,14 +1734,19 @@ cmd_new_hint() {
   local mode="${1:-space}" cat="${2:-on}" q row="${4:-}" m="${FZF_MATCH_COUNT:-0}" l1 l2 what=shell tab=""
   trim "${3:-}"; q="$REPLY"
   [[ "$m" =~ ^[0-9]+$ ]] || m=0
-  [[ "$mode" == agent ]] && what=claude
+  # The agent tab's agent and the one a sentence asks: what the picker
+  # resolved (pick-tab's SPACE_LAUNCH, picker_binds' SPACE_ASK_AGENT; builtins
+  # only, this runs on every keystroke). Claude keeps its capital.
+  [[ "$mode" == agent ]] && what="${SPACE_LAUNCH:-claude}"
+  local ask="${SPACE_ASK_AGENT:-claude}" asker
+  if [[ "$ask" == claude ]]; then ask=Claude asker=claude; else asker="$ask"; fi
   [[ "$mode" == space ]] || tab=" ${H_DIM}· then a new $what tab there${H_0}"
   if [[ -z "$q" ]]; then
     if [[ "$mode" == space ]]; then l1="⏎ open the highlighted folder (its space, made if new)"
     else l1="⏎ a new $what tab in the highlighted space (a folder: its space, made if new)"; fi
     l1="${H_DIM}$l1 · esc cancel${H_0}"
   elif asks_claude "$q" "$row"; then
-    l1="⏎ ${H_MAUVE}Ask Claude${H_0}: ${H_B}$q${H_0}"
+    l1="⏎ ${H_MAUVE}Ask $ask${H_0}: ${H_B}$q${H_0}"
   elif ((m > 0)); then
     if [[ "$mode" == space ]]; then l1="${H_DIM}⏎ open the highlighted folder${H_0}"
     else l1="${H_DIM}⏎ a new $what tab in the highlighted row${H_0}"; fi
@@ -1724,9 +1757,9 @@ cmd_new_hint() {
     l1="⏎ ${H_DIM}no such folder · ^N creates it${H_0}"
   fi
   if [[ -z "$q" ]]; then
-    l2="${H_DIM}^N creates from what you type: a name (in ~/code/projects), a path, a git URL or gh:owner/repo · a sentence asks Claude${H_0}"
+    l2="${H_DIM}^N creates from what you type: a name (in ~/code/projects), a path, a git URL or gh:owner/repo · a sentence asks $ask${H_0}"
   elif is_english "$q"; then
-    l2="^N ${H_MAUVE}Ask Claude${H_0} ${H_DIM}(a claude in a popup, holding the next space number)${H_0}"
+    l2="^N ${H_MAUVE}Ask $ask${H_0} ${H_DIM}(a $asker in a popup, holding the next space number)${H_0}"
     slugify "$q" && l2+=" · ⌥⏎ ${H_GREEN}folder${H_0} ${H_B}$REPLY${H_0}"
   elif ! resolve_new "$q"; then
     l2="^N ${H_RED}Can't create${H_0}: $N_ERR"
@@ -1807,6 +1840,8 @@ picker_binds() {
   # The picker's own pid: ask-claude waits for this popup to be gone before
   # it opens its own.
   export SPACE_PICKER_PID=$$
+  # Who a sentence asks, resolved once for the header and the ask (ask_agent).
+  SPACE_ASK_AGENT="$(ask_agent)"; export SPACE_ASK_AGENT
   PICK_BINDS=(
     --header="$(cmd_new_hint "$mode" "$cat" "")"
     --bind "start,result,focus:transform-header:$s new-hint $mode $cat {q} {}"
@@ -1960,7 +1995,22 @@ cmd_ask_claude() {
   # every reservation.
   n="$({ t list-sessions -F '#{?#{@space_hidden},,#{@space_index}}'; t list-windows -t "=$PEND_SESS" -F '#{@pending_space}' 2>/dev/null; } \
     | awk '$1 + 0 > m { m = $1 + 0 } END { print m + 1 }')"
-  printf -v auto 'claude "$(bash %q pending-prompt)"; [[ -n "$(tmux show -wqv -t "$TMUX_PANE" @pending_space 2>/dev/null)" ]] && exit' "$SELF"
+  # The agent: SPACE_LAUNCH (⌘⇧E's pick, route --agent), else the DEFAULT one
+  # (ask_agent). Claude's line is spelled here as it always was; any other's
+  # comes from agent-launch.sh (its command and prompt column, its kind and
+  # harness for the birth), the one table of agents.
+  local agent kind=claude harness=- line="" pword
+  agent="$(ask_agent)"
+  printf -v pword '"$(bash %q pending-prompt)"' "$SELF"
+  if [[ "$agent" != claude ]]; then
+    IFS="$US" read -r kind harness line <<<"$(launch_sh autostart "$agent" "$pword" 2>/dev/null)"
+    [[ -n "$line" && -n "$kind" ]] || { agent=claude kind=claude harness=- line=""; }
+  fi
+  if [[ -n "$line" ]]; then
+    printf -v auto '%s; [[ -n "$(tmux show -wqv -t "$TMUX_PANE" @pending_space 2>/dev/null)" ]] && exit' "$line"
+  else
+    printf -v auto 'claude "$(bash %q pending-prompt)"; [[ -n "$(tmux show -wqv -t "$TMUX_PANE" @pending_space 2>/dev/null)" ]] && exit' "$SELF"
+  fi
   local -a mk=()
   # A new window becomes its session's current one (set -w below needs it to
   # be); last-window gives a popup already open on another one its view back.
@@ -1969,11 +2019,12 @@ cmd_ask_claude() {
   targ "$text"
   mk+=(-e "ZSH_AUTOSTART=$auto" -P -F '#{window_id}'
     ";" set -w @pending_request "$REPLY" ";" set -w @pending_client "$client" ";" set -w @pending_space "$n"
-    ";" run-shell -C '#{?@agent_birth,#{@agent_birth} claude,}')
+    ";" run-shell -C "#{?@agent_birth,#{@agent_birth} $kind,}")
+  [[ "$harness" != - ]] && mk+=(";" set -w @agent_harness "$harness")
   if ((had)); then mk+=(";" last-window -t "=$PEND_SESS"); else mk+=(";" set -t "=$PEND_SESS" status off); fi
   wid="$(t "${mk[@]}" 2>/dev/null)"
   wid="${wid%%$'\n'*}"
-  [[ "$wid" == @* ]] || { msg -k error "could not start claude"; return 1; }
+  [[ "$wid" == @* ]] || { msg -k error "could not start $agent"; return 1; }
   if reg_lock; then
     reg_load
     R_NAME+=("pending:$wid") R_PATH+=("$HOME") R_COLOR+=("")
@@ -2016,8 +2067,10 @@ cmd_pending_popup() {
       [[ " $(t show -gqv @pending_viewers 2>/dev/null) " == *">$client "* ]] && return 0
     done
   done
-  n="$(t display-message -p -t "$wid" '#{@pending_space}' 2>/dev/null)"
-  NOTIFY_TMUX="${NOTIFY_TMUX:-$TMUX_BIN}" notify_user ${client:+-c "$client"} -k info -- "claude is working on space $n — ⌘$n to open"
+  # The agent by name: its harness mark (abby), else its kind (codex...).
+  local who
+  IFS="$US" read -r n who <<<"$(t display-message -p -t "$wid" "#{@pending_space}${US}#{?@agent_harness,#{@agent_harness},#{@agent_kind}}" 2>/dev/null)"
+  NOTIFY_TMUX="${NOTIFY_TMUX:-$TMUX_BIN}" notify_user ${client:+-c "$client"} -k info -- "${who:-claude} is working on space $n — ⌘$n to open"
 }
 
 # The popups' nested clients, as "NESTED>OUTER" tokens in the global

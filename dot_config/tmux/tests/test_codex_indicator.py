@@ -38,6 +38,11 @@ with p.with_suffix('.lock').open('a') as lock:
   if cmd=='display-message':
    fmt=a[-1]
    if target=='%42': print('@7' if fmt=='#{window_id}' else '/work/project')
+   elif target=='@7' and fmt.startswith('x'):
+    # A multi-field read (origin_read: "x<US>#{@agent_...}..."): rendered.
+    import re
+    w=s['windows'].get(target,{})
+    print(re.sub(r'#\{([^}]*)\}',lambda m:w.get(m.group(1),'') if m.group(1).startswith('@') else '',fmt))
    elif target=='@7': print('0')
    else: sys.exit(1)
   elif cmd=='show-options': print(s['windows'].get(target,{}).get(a[-1],''))
@@ -275,6 +280,63 @@ class IndicatorIntegrationTests(unittest.TestCase):
         self.hook("heartbeat", agent_id="child")
         self.hook("running", sid="desktop")
         self.assertEqual(self.state.read_text(), before)
+
+    def set_rollout(self, text):
+        rp = self.root / "rollout.jsonl"
+        rp.write_text(text)
+        state = json.loads(self.state.read_text())
+        state["windows"]["@7"]["@agent_rollout"] = str(rp)
+        self.state.write_text(json.dumps(state))
+        return rp
+
+    # Real line shapes: a 0.171 task_started, and the failed task_complete of
+    # rollout-2026-10-12T08-42-21-01a130c7… (server_overloaded).
+    STARTED = ('{"timestamp":"2026-12-03T17:26:08.137Z","ordinal":5,"type":"event_msg",'
+               '"payload":{"type":"task_started","turn_id":"t-1","started_at":1796318768}}\n')
+    FAILED = ('{"timestamp":"2026-12-03T17:26:41.501Z","ordinal":9,"type":"event_msg","payload":{"type":"task_complete",'
+              '"root_turn_id":"t-1","turn_id":"t-1","last_agent_message":null,"error":{"message":"Selected model is at '
+              'capacity. Please try a different model.","codex_error_info":"server_overloaded"},"started_at":1,'
+              '"completed_at":2,"duration_ms":951052}}\n')
+    COMPLETE = ('{"timestamp":"2026-12-03T17:26:41.501Z","ordinal":9,"type":"event_msg",'
+                '"payload":{"type":"task_complete","turn_id":"t-1","last_agent_message":"ok"}}\n')
+
+    def test_stop_of_a_turn_that_ended_on_an_error_is_failed(self):
+        self.hook("running")
+        self.set_rollout(self.STARTED + self.FAILED)
+        w = self.hook("done", turn_id="t-1", last_agent_message=None)
+        self.assertEqual((w["@agent_state"], w["@agent_detail_kind"]), ("failed", "fail"))
+        self.assertEqual(w["@agent_detail"], "Selected model is at capacity. Please try a different model.")
+        self.assertRegex(w["@agent_turn_end"], r"^\d+ t-1 failed$")
+        # Another turn's error is not this Stop's: a plain finish.
+        self.hook("running")
+        w = self.hook("done", turn_id="t-2", last_agent_message="All set.")
+        self.assertEqual((w["@agent_state"], w["@agent_detail_kind"]), ("done", "done"))
+
+    def test_tool_call_after_a_blocked_stop_rearms_running(self):
+        # chezmoi-guard's Stop blocked: the indicator's own Stop already
+        # wrote done, the rollout has no task_complete, and the turn's next
+        # tool call (PostToolUse) puts the tab back to running.
+        self.hook("running")
+        self.set_rollout(self.STARTED)
+        self.assertEqual(self.hook("done", turn_id="t-1", last_agent_message="ok")["@agent_state"], "done")
+        w = self.hook("heartbeat")
+        self.assertEqual(w["@agent_state"], "running")
+        self.assertNotIn("@agent_turn_end", w)
+        # A late tool event after a REAL Stop (task_complete written): stays.
+        self.hook("done", turn_id="t-1", last_agent_message="ok")
+        self.set_rollout(self.STARTED + self.COMPLETE)
+        self.assertEqual(self.hook("heartbeat")["@agent_state"], "done")
+        # A long turn: its task_started is beyond the 64 KB tail, no marker
+        # in it at all - open (624 of 856 real turns wrote that much).
+        big = ('{"timestamp":"2026-12-03T17:26:09.000Z","ordinal":7,"type":"response_item",'
+               '"payload":{"type":"message","content":"%s"}}\n' % ("y" * 1000)) * 80
+        self.set_rollout(self.STARTED + big)
+        self.assertEqual(self.hook("heartbeat")["@agent_state"], "running")
+        # A tail that is the file's start (session_meta) with no marker: no
+        # turn to go on (never happens with a tool call, but stays put).
+        self.hook("done", turn_id="t-1", last_agent_message="ok")
+        self.set_rollout('{"timestamp":"2026-12-03T17:26:07.406Z","ordinal":0,"type":"session_meta","payload":{}}\n')
+        self.assertEqual(self.hook("heartbeat")["@agent_state"], "done")
 
     def test_reconcile_preserves_newer_states(self):
         for mode, expected in [("running", "running"), ("needs-approval", "needs-input"), ("done", "done")]:

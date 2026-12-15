@@ -190,13 +190,23 @@ impl Tmux {
     /// [`snapshot_text`](Self::snapshot_text) parsed, every status derived
     /// live, once ([`Snapshot::parse_live`]: the harness and pause files too).
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot::parse_live(&self.snapshot_text())
+        Snapshot::parse_live_on(&self.snapshot_text(), &self.server_socket())
     }
 
     /// [`try_snapshot_text`](Self::try_snapshot_text) parsed and derived
     /// live: None when the call failed (keep the last snapshot).
     pub fn try_snapshot(&self) -> Option<Snapshot> {
-        self.try_snapshot_text().map(|t| Snapshot::parse_live(&t))
+        self.try_snapshot_text().map(|t| Snapshot::parse_live_on(&t, &self.server_socket()))
+    }
+
+    /// This server's socket file: the explicit socket's, else the ambient
+    /// one (`$TMUX`'s, else tmux's default; agent-state's rule). What a
+    /// codex record's `tmux_socket` must name to answer for its windows.
+    pub fn server_socket(&self) -> PathBuf {
+        match &self.socket {
+            Some(s) => s.path(),
+            None => agent_state::tmux::Tmux::with_socket(None).socket_path(),
+        }
     }
 }
 
@@ -1165,8 +1175,14 @@ impl Snapshot {
     /// the Claude session files and the pause files
     /// ([`crate::status::derive_live`]). What every refresh reads.
     pub fn parse_live(text: &str) -> Snapshot {
+        Snapshot::parse_live_on(text, &Tmux::from_env().server_socket())
+    }
+
+    /// [`Snapshot::parse_live`] for the server at `socket` (its codex
+    /// records only).
+    pub fn parse_live_on(text: &str, socket: &std::path::Path) -> Snapshot {
         let mut s = Snapshot::parse_rows(text);
-        crate::status::derive_live(&mut s.windows);
+        crate::status::derive_live(&mut s.windows, socket);
         s
     }
 

@@ -723,7 +723,8 @@ agent of that space). The reservation itself is the registry row
 
 ## Desk tabs: one-off asks
 
-A **desk tab** is an ordinary Claude tab in `main` whose cwd is `~/desk` (or
+A **desk tab** is an ordinary agent tab (Claude, or the `@agent_default`
+harness, or one named with `--agent`) in `main` whose cwd is `~/desk` (or
 a folder under it). Nothing marks it: the cwd is the kind, so restore, park,
 ⌘Z and agent-refresh keep it a desk tab for free. It is where Mack's one-off,
 mostly non-coding asks live instead of a stray Claude in `~`.

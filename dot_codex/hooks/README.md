@@ -13,7 +13,7 @@ nudges the agent to commit/push its chezmoi source changes before stopping.
 |------|------|
 | `~/.codex/hooks/chezmoi-guard.ts` | The dispatcher. Reads stdin JSON, branches on `hook_event_name`. Run via `bun` (node-compatible — uses only `node:*`). |
 | `~/.codex/hooks/README.md` | This file. |
-| `~/.codex/hooks.json` | Hook registration (merged; see below). |
+| `~/.codex/hooks.json` | Hook registration, shared with other tools. chezmoi merges this workspace's groups into it with `dot_codex/modify_hooks.json.tmpl` (see "Hook registration (chezmoi)"). |
 | `~/.codex/.tmp/chezmoi-guard/` | State root (see "State files"). |
 
 ## What it does (four behaviors)
@@ -67,10 +67,11 @@ nudges the agent to commit/push its chezmoi source changes before stopping.
    with `{"decision":"block","reason":"<continuation prompt>"}` telling the
    agent to apply/commit/push, then re-print its final summary. Loop-guarded
    (see below). When clean, resets the guard and allows the stop.
-   The dispatcher also accepts `SubagentStop` (codex 0.148 emits it, same
+   The dispatcher also accepts `SubagentStop` (codex 0.148+ emits it, same
    `decision:block`/`reason` wire) and routes it to the same session-keyed
-   handler, but **no SubagentStop group is registered** in `hooks.json` yet, so
-   a subagent's turn currently ends without the continuation nag.
+   handler, but the guard is deliberately **not registered** on SubagentStop
+   (as on Claude, `dot_claude/hooks/README.md`): the nag would tell a
+   subagent to commit and push, which only the orchestrator does.
 
 UserPromptSubmit and Stop are also where the managed-set cache is refreshed
 (see `managed.json` below) — once per turn, never on the tool-call path.
@@ -114,14 +115,55 @@ session files older than 7 days are unlinked, and the log is rotated as above.
 - Subprocess env is pinned to `PATH=/opt/homebrew/bin:/usr/bin:/bin` and the
   caller's `HOME`. All internal commands run with a 3 s timeout.
 
-## hooks.json registration (already merged)
+## Hook registration (chezmoi)
 
-`~/.codex/hooks.json` is shared with other tooling (cua-notch, tmux agent-tab
-indicator, Bartender, codex-session-track), so **locate the guard's groups by
-their command string, not by index** — the indexes have moved before (the
-OpenIsland entries that used to sit at index 0 are gone; see
-`~/.codex/hooks.json.pre-openisland-delete.bak`). The guard is registered on
-four events, each as one group with **no matcher**:
+`~/.codex/hooks.json` is shared with other tooling (cua-notch, Bartender
+NotchBar, herdr), so chezmoi does not own it whole. The `modify_` script
+`dot_codex/modify_hooks.json.tmpl` gets the live file on stdin at every
+`chezmoi apply` and, for each entry below, checks whether ANY hook of that
+event has a command containing the entry's marker. Present: left exactly as
+it is (timeout, matcher and all). Missing: appended as a new group at the
+END of that event's list. Nothing missing: the file is printed back byte for
+byte. Unparseable JSON: left as it is, with a warning. Running it twice
+changes nothing. Appending (never inserting) matters: Codex keys trust by
+position (`<file>:<event>:<group>:<hook>`), so existing groups keep their
+index and their trust.
+
+| Event | Entries (marker) |
+|---|---|
+| SessionStart (matcher `startup\|resume` for the indicator) | indicator `idle codex`, `codex-session-track` |
+| UserPromptSubmit | chezmoi-guard, indicator `running codex`, `codex-progress-hook` |
+| PreToolUse | chezmoi-guard, `codex-progress-hook` |
+| PermissionRequest | indicator `needs-approval codex` |
+| PostToolUse | chezmoi-guard, indicator `heartbeat codex`, `codex-progress-hook` |
+| Stop | chezmoi-guard (15 s), indicator `done codex`, `codex-progress-hook` |
+| SubagentStop | `codex-progress-hook` (not the guard, see above; not the indicator, see below) |
+| SubagentStart | `codex-progress-hook` |
+| SessionEnd | indicator `clear codex`, `codex-session-track`, `codex-progress-hook` |
+
+Indicator = `bash ~/.config/tmux/scripts/agent-tab-indicator.sh <mode> codex`
+(10 s). Its `subagent-stop` mode is Claude-only today (it exits at once for
+codex), so it is not registered on SubagentStop: agent-spawn's `codex_trust`
+refuses Codex children while any indicator hook is untrusted, and a
+do-nothing group would only block spawns until it was trusted.
+
+`codex-progress-hook <EventName>` (tmux-mcp's progress hooks for Codex,
+`dot_local/bin/executable_codex-progress-hook`) is wrapped so it fails open
+and fast: `p=…/codex-progress-hook; [ -x "$p" ] && "$p" <Event> || true`,
+timeout 3 s. A missing script or any failure exits 0. Its SubagentStart and
+SubagentStop groups go together: the tmux MCP counts a Codex subagent (one
+that holds the tab's job open) only from its SubagentStart to its
+SubagentStop, and ignores subagent tool events no start vouches for.
+SessionEnd closes the tab's open job at once.
+
+Not registered: the DarkWake hold (`~/.claude/hooks/agent-gate.sh pre-tool`).
+That script also runs Claude's weekly-reserve check after the hold and would
+stop Codex with `{"continue":false}` when the Claude main account passes 90%.
+It needs a hold-only mode first; the entry to add is noted in the modify
+script.
+
+The guard itself is registered on four events, each as one group with **no
+matcher**:
 
 - `PreToolUse` (timeout 10 s) and `PostToolUse` (timeout 10 s);
 - `UserPromptSubmit` (timeout 10 s) and `Stop` (timeout 15 s).
@@ -136,9 +178,6 @@ PreToolUse/PostToolUse are intentionally registered with **no matcher** so the
 guard sees every current and future tool (including `exec_command`, which a
 `apply_patch|shell|unified_exec` matcher would miss) and filters internally.
 
-Not registered: `SubagentStop` (the dispatcher handles it; add a group with the
-same command if subagent turns should get the continuation nag too).
-
 If `bun` is ever removed, swap the command to `/path/to/node` (v26 confirmed) —
 the script uses only `node:child_process` / `node:fs` / `node:path` / `node:crypto`.
 
@@ -146,22 +185,39 @@ A backup of the pre-merge file is at `~/.codex/hooks.json.pre-chezmoi-guard.bak`
 
 ## REQUIRED manual trust steps
 
-codex hooks are untrusted until **you** approve them interactively. This script
-does **not** (and must not) write `trusted_hash` into `~/.codex/config.toml` —
-that is your manual step.
+codex hooks are untrusted until **you** approve them interactively. Neither
+the guard nor chezmoi writes `trusted_hash` into `~/.codex/config.toml`
+(`dot_codex/modify_private_config.toml` never touches `[hooks.state]`): that
+is your manual step, once per new or changed group.
 
-1. **Launch `codex` once.** For each guard group (and again whenever
-   `hooks.json`'s entry for it changes) you get a `New hook — review required`
-   prompt. **Approve / trust all four.** Until trusted, none of the guard
-   behaviors run — the guard fails open (a total parity gap, not an error).
+1. **Launch `codex` once** after an apply that added groups. Each new group
+   (and any whose entry changed) shows as `New hook - review required` (or
+   `Modified since last trusted`); open **`/hooks`** to review and trust them.
+   Until trusted, a group does not run: everything here fails open (a parity
+   gap, not an error).
 2. **Or, non-interactively for one session:** launch with
    `codex --dangerously-bypass-hook-trust`.
-3. **Verify** in `~/.codex/config.toml` that each guard group has a
+3. **Verify** in `~/.codex/config.toml` that each group has a
    `[hooks.state."/Users/mackhaymond/.codex/hooks.json:<event>:<group>:<hook>"]`
    table carrying a `trusted_hash = "sha256:..."`. Trust is the only switch —
    there is no `enabled` key. Find the right `<group>` index by matching the
-   command string in `hooks.json` (today: `pre_tool_use:0:0`,
+   command string in `hooks.json` (the guard today: `pre_tool_use:0:0`,
    `post_tool_use:0:0`, `user_prompt_submit:0:0`, `stop:0:0`).
+
+## Other chezmoi-managed Codex files
+
+- `~/.codex/AGENTS.md` is generated from `dot_claude/CLAUDE.md` by
+  `dot_codex/AGENTS.md.tmpl`; every Codex difference is in that template's
+  "CODEX OVERRIDES" block. Do not edit the live file.
+- `~/.codex/config.toml` stays Codex's own file; `dot_codex/modify_private_config.toml`
+  only appends tables that are missing (`[mcp_servers.tmux]`,
+  `[mcp_servers.foxmcp]`, a `[[skills.config]]` turning off the upstream
+  `cua-driver` skill), checked with tomllib, never editing an existing line.
+- Skills: `~/.agents/skills` (Codex reads it, with `~/.codex/skills`) holds
+  the shared skills; `~/.claude/skills` links to them. The cua plugin's
+  drive-app, browse, zen and electron-door are links into
+  `~/code/projects/cua-notch/plugin/skills` (Codex lists them as
+  `cua:drive-app` and so on).
 
 ## Quick sanity check (optional)
 

@@ -30,6 +30,13 @@
 # At most 3 per tick, one after another, longest idle first; none on battery
 # under 40%.
 #
+# A CODEX tab passes the same window rules (row_ok) and is outdated when its
+# process started before the installed codex package was written
+# (codex_installed). It is restarted as a codex sleep woken at once
+# (judge_codex, codex_restart: the sleep's own guards and resume command, no
+# draft carried), not by the journal below; a failure leaves it asleep with
+# its viewer up, recorded and not retried on that version.
+#
 # A RESTART IS: write a journal record, look again, SIGTERM (never -9), wait for
 # the pane's own shell to be at its prompt, type the resume command there (off
 # screen only), wait for the NEW process of that conversation on the new version
@@ -61,7 +68,10 @@
 # carries a draft over on its own idle rule: read the same way before the kill,
 # kept in drafts/ and the sleep record, and pasted back by `_draft_back`, which
 # the sleep's typed line starts right before the resume (on screen too: he just
-# woke it). Other harnesses still refuse a draft.
+# woke it). Other harnesses still refuse a draft: codex too, whose screen
+# cannot prove one whole (a pasted tab shows as a space, trailing blanks and
+# wrapped vs typed line breaks look alike, a tall draft scrolls under its `›`;
+# tests/fixtures/codex-screens).
 #
 # CRASH RECOVERY: the journal is written before the kill and removed once the
 # agent is verified back, so a tick that died (logout, a reboot, a kill) is
@@ -151,6 +161,7 @@ DRAFT_ROWS=200       # hard-wraps it); a line half that wide may be wrapped
 DRAFT_TICKS=${AGENT_REFRESH_DRAFT_TICKS:-40}  # 0.5 s each: 20 s for the new composer
 DRAFT_DAYS=30        # drafts/ files kept
 MIN_INSTALL_AGE=600  # s since the installed binary was written
+CODEX_INSTALL_AGE=${AGENT_REFRESH_CODEX_INSTALL_AGE:-$MIN_INSTALL_AGE}   # the same, codex's package (tests: 0)
 MAX_PER_TICK=3
 MIN_BATTERY=40       # %: below it on battery a tick begins no restart (`once` does)
 EXIT_TICKS=${AGENT_REFRESH_EXIT_TICKS:-120}   # 0.25 s each: 30 s to exit, at a prompt
@@ -165,6 +176,7 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-refresh"
 JOURNAL="$STATE_DIR/journal"
 ARCHIVE="$STATE_DIR/archive"
 FAILED="$STATE_DIR/failed"
+CODEX_INSTALLS="$STATE_DIR/codex-installs"
 LOGFILE="$STATE_DIR/log"
 LOCK="$STATE_DIR/lock"
 TOASTS="$STATE_DIR/toasts"
@@ -185,7 +197,7 @@ SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @a
 SLEEP_OPTS="@agent_state @agent_kind @agent_session_id @agent_kept"
 MODE=refresh   # sleep: row_ok, judge_process and last_look apply sleep's rules
 
-dry=0 force_idle=0 verb="" only="" c_draft="" wait_back=0
+dry=0 force_idle=0 verb="" only="" c_draft="" wait_back=0 box_kind=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run|-n) dry=1 ;;
@@ -193,6 +205,8 @@ while [ $# -gt 0 ]; do
         --wait) wait_back=1 ;;
         check|sweep|restore|list) verb=$1 ;;
         once|sleep|wake|_draft_back) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
+        # `box <pane> <kind>`: stash.sh's park guard (box_read).
+        box) verb=box; only="${2:-}"; box_kind="${3:-}"; [ $# -gt 1 ] && shift $(($# - 1)) ;;
         -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "agent-refresh.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -761,14 +775,30 @@ def cursor(s):
         return None
     return {"x": int(p[0]), "y": int(p[1]), "visible": p[2:3] == ["1"], "inMode": p[3:4] == ["1"]}
 
-def codex_box(plain, allt):
-    # No frame: emptiness needs the dim placeholder, drawn only when the
-    # whole composer is empty.
+def codex_box(plain, allt, c):
+    # No frame: empty is the dim placeholder alone on the last `›` row (drawn
+    # only while the whole composer is empty), the row under it blank, and the
+    # cursor on that row. On real Codex 0.171 screens
+    # (tests/fixtures/codex-screens) the @ and / popups and the update dialog
+    # mark their selected row with `›` too, so only the cursor says that row is
+    # the composer. Anything else with text on the last `›` row: a draft (a
+    # popup row read so only ever refuses).
     for i in range(len(plain) - 1, -1, -1):
         if not re.match(r"^›(\s|$)", plain[i]):
             continue
-        ph = allt[i][1:].strip() != "" and plain[i][1:].strip() == ""
-        return ("empty", "") if ph else ("draft", "")
+        if plain[i][1:].strip() != "":
+            return ("draft", "")
+        if allt[i][1:].strip() == "":
+            return ("unknown", NO_BOX)
+        if not c:
+            return ("unknown", "could not read the cursor")
+        if c["inMode"]:
+            return ("unknown", "the pane is in copy mode")
+        if not c["visible"] or c["y"] != i:
+            return ("unknown", NO_CURSOR)
+        if i + 1 < len(allt) and allt[i + 1].strip() != "":
+            return ("unknown", "its composer is taller than its placeholder row")
+        return ("empty", "")
     return ("unknown", NO_BOX)
 
 OC_BOTTOM = re.compile(r"^( *)╹(▀{4,})")
@@ -971,7 +1001,7 @@ def box(kind, path, cur):
         raw = raw[:-1]
     lines, c = raw.split("\n"), cursor(cur)
     if kind == "codex":
-        st, why = codex_box([undim(l) for l in lines], [strip_ansi(l).replace("\xa0", " ") for l in lines])
+        st, why = codex_box([undim(l) for l in lines], [strip_ansi(l).replace("\xa0", " ") for l in lines], c)
     elif kind == "opencode":
         st, why = opencode_box([strip_ansi(l).replace("\xa0", " ") for l in lines], c)
     elif kind == "grok":
@@ -994,6 +1024,28 @@ sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "pausetick": pauseti
           "box": box}[sys.argv[1]](*sys.argv[2:]) or 0)
 ' "$@"
 }
+
+# `box_read <pane> <kind>`: the composer of a codex, opencode, grok, copilot or
+# agy TUI, read from its screen (helper box). 0 empty, 3 a draft, 2 cannot
+# tell (why on stdout): never guessed empty. Any tmux server (it reads one
+# pane): the `box` verb runs it for stash.sh's park guard before the server
+# rule below.
+box_read() {   # <pane> <kind>
+    local tmp cur out rc
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-sleep-box.XXXXXX") || { echo "its screen could not be read"; return 2; }
+    cur=$(tmux display-message -p -t "$1" '#{cursor_x},#{cursor_y},#{cursor_flag},#{pane_in_mode}' 2>/dev/null) \
+        && tmux capture-pane -e -p -t "$1" >"$tmp" 2>/dev/null || { rm -f "$tmp"; echo "its screen could not be captured"; return 2; }
+    out=$(helper box "$2" "$tmp" "$cur" 2>/dev/null); rc=$?
+    rm -f "$tmp"
+    [ -n "$out" ] && printf '%s\n' "$out"
+    case "$rc" in 0|3) return "$rc" ;; esac
+    return 2
+}
+if [ "$verb" = box ]; then
+    case "$only" in %*[!0-9]*|%|'') echo "agent-refresh.sh: box needs a pane id (%12) and a kind" >&2; exit 2 ;; %*) ;; *) echo "agent-refresh.sh: box needs a pane id (%12) and a kind" >&2; exit 2 ;; esac
+    box_read "$only" "$box_kind"
+    exit $?
+fi
 
 # --- the server ----------------------------------------------------------------
 # Only ever the default server, by exact path (assistant-restore.sh's rule and
@@ -1112,8 +1164,9 @@ row_ok() {
         esac
         case "$r_harness" in ''|claude|abby|"$r_kind") ;; *) no "harness $r_harness"; return 1 ;; esac
     else
-        [ "$r_kind" = claude ] || { no "not Claude Code (${r_kind:-no agent})"; return 1; }
-        case "$r_harness" in ''|claude) ;; *) no "harness $r_harness"; return 1 ;; esac
+        # Claude Code, and codex (judge_codex: a sleep and an at-once wake).
+        case "$r_kind" in claude|codex) ;; *) no "not Claude Code or codex (${r_kind:-no agent})"; return 1 ;; esac
+        case "$r_harness" in ''|"$r_kind") ;; *) no "harness $r_harness"; return 1 ;; esac
         [ -z "$r_family" ] || { no "$r_family"; return 1; }
     fi
     # Asleep (agent-sleep): no process to restart, and nothing to sleep again.
@@ -1308,6 +1361,28 @@ installed() {
     [ $(( $(date +%s) - mt )) -gt "$MIN_INSTALL_AGE" ] || { no "installed ${t##*/} is under $((MIN_INSTALL_AGE / 60)) min old"; return 1; }
     INSTALLED=${t##*/}
 }
+# The installed codex package (bun's global install; AGENT_REFRESH_CODEX_PKG:
+# its package.json, tests) → CODEX_INSTALLED (its version), CODEX_MTIME (when
+# it was written: a codex started before runs an older one); else 1 with
+# CODEX_WHY. Never fatal: Claude Code tabs go on without it.
+codex_installed() {
+    local p=${AGENT_REFRESH_CODEX_PKG:-$HOME/.bun/install/global/node_modules/@openai/codex/package.json} v mt
+    CODEX_INSTALLED="" CODEX_MTIME="" CODEX_WHY=""
+    [ -f "$p" ] || { CODEX_WHY="no installed codex package ($p)"; return 1; }
+    v=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$p" 2>/dev/null | head -n 1)
+    plain_version "$v" || { CODEX_WHY="installed codex version unreadable: ${v:-none}"; return 1; }
+    mt=$(stat -f %m "$p" 2>/dev/null)
+    case "$mt" in ''|*[!0-9]*) CODEX_WHY="installed codex cannot be read"; return 1 ;; esac
+    # Every install seen, "<mtime> <version>" (CODEX_INSTALLS): what a codex
+    # started at a given time runs (judge_codex). Not by a dry run.
+    if [ "$dry" = 0 ] && [ "$(tail -n 1 "$CODEX_INSTALLS" 2>/dev/null)" != "$mt $v" ]; then
+        mkdir -p "$STATE_DIR" && printf '%s %s\n' "$mt" "$v" >>"$CODEX_INSTALLS"
+        [ "$(wc -l <"$CODEX_INSTALLS" | tr -d ' ')" -le 200 ] \
+            || { tail -n 100 "$CODEX_INSTALLS" >"$CODEX_INSTALLS.$$" && mv -f "$CODEX_INSTALLS.$$" "$CODEX_INSTALLS"; }
+    fi
+    [ $(( $(date +%s) - mt )) -ge "$CODEX_INSTALL_AGE" ] || { CODEX_WHY="installed codex $v is under $((CODEX_INSTALL_AGE / 60)) min old"; return 1; }
+    CODEX_INSTALLED=$v CODEX_MTIME=$mt
+}
 
 # --- the tmux channel ------------------------------------------------------------
 # A tab launched before tmux-mcp's channel (claude-channels.sh) is a candidate
@@ -1433,12 +1508,8 @@ has_unsent() {   # <pane>
 # the screen (helper box: tmux-mcp's per-harness readers). 1 = WHY: a draft,
 # or it cannot be told (never guessed empty).
 box_empty() {   # <pane> <kind>
-    local tmp cur out rc
-    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-sleep-box.XXXXXX") || { no "can't read $2's composer"; return 1; }
-    cur=$(tmux display-message -p -t "$1" '#{cursor_x},#{cursor_y},#{cursor_flag},#{pane_in_mode}' 2>/dev/null) \
-        && tmux capture-pane -e -p -t "$1" >"$tmp" 2>/dev/null || { rm -f "$tmp"; no "can't read $2's composer: its screen could not be captured"; return 1; }
-    out=$(helper box "$2" "$tmp" "$cur" 2>/dev/null); rc=$?
-    rm -f "$tmp"
+    local out rc
+    out=$(box_read "$1" "$2"); rc=$?
     case "$rc" in
         0) return 0 ;;
         3) no "unsent text in the agent's composer"; return 1 ;;
@@ -1505,6 +1576,10 @@ judge() {
     s_ver=""
     row_ok; rc=$?
     [ "$rc" = 0 ] || [ "$dry" = 1 ] || return 1
+    if [ "$r_kind" = codex ]; then
+        [ "$rc" = 0 ] || return 1
+        judge_codex; return
+    fi
     local row_why=$WHY
     session_in "$r_win" "$r_ppid"; local srch=$?
     [ "$rc" = 0 ] || { WHY=$row_why; return 1; }
@@ -1535,6 +1610,94 @@ judge() {
         case "$c_cmd" in *"$CHANNEL_ENTRY"*) ;; *) no "its resume would not add the channel"; return 1 ;; esac
     fi
     return 0
+}
+# A codex tab past row_ok's refresh rules (off screen, idle MIN_IDLE, no
+# family, agent-status idle and safe to close): outdated when its process
+# started before the installed codex package was written AND the install it
+# started on (codex_installed's record of every install seen) was another
+# version (codex keeps no version of its own anywhere this can read, and a
+# resume names no version either). Then a codex sleep's whole judge (sleep_judge, MODE=sleep: its
+# composer read empty, its session tied to what is on screen, its own resume
+# command): a draft refuses, as it does a codex sleep. 0 with
+# s_*, c_cmd; 1 = WHY. The restart itself is codex_restart.
+judge_codex() {
+    local st rc m=$MODE started
+    [ -n "$CODEX_INSTALLED" ] || { no "${CODEX_WHY:-no installed codex}"; return 1; }
+    agent_now "$r_win" "$r_pane" "$r_ppid" codex
+    case $? in
+        0) ;;
+        1) no "no codex process in the pane"; return 1 ;;
+        2) no "two codex processes"; return 1 ;;
+        *) no "its process could not be looked up"; return 1 ;;
+    esac
+    [ "$s_tool" = codex ] || { no "no codex found in the pane (${s_tool:-none})"; return 1; }
+    # shellcheck disable=SC2086  # lstart's words
+    st=$(LC_ALL=C date -j -f '%a %b %d %T %Y' "$(echo $s_pstart)" +%s 2>/dev/null)
+    case "$st" in ''|*[!0-9]*) no "its start time is unreadable: ${s_pstart:-none}"; return 1 ;; esac
+    s_ver="started $(date -r "$st" '+%Y-%m-%d %H:%M')"
+    [ "$st" -lt "$CODEX_MTIME" ] || { no "up to date (codex $CODEX_INSTALLED, installed $(date -r "$CODEX_MTIME" '+%Y-%m-%d %H:%M'))"; return 1; }
+    # What it runs: the last install seen (CODEX_INSTALLS) written before it
+    # started. None seen that early: unknown, and never a restart on a guess;
+    # the same version (a reinstall): up to date.
+    started=$(sort -n "$CODEX_INSTALLS" 2>/dev/null | awk -v s="$st" '$1 ~ /^[0-9]+$/ && $1 <= s { v = $2 } END { print v }')
+    [ -n "$started" ] || { no "its codex version is unknown (it started before any codex install agent-refresh has seen)"; return 1; }
+    s_ver="codex $started"
+    [ "$started" != "$CODEX_INSTALLED" ] || { no "up to date (codex $started, reinstalled since it started)"; return 1; }
+    started=$s_ver
+    c_why=version
+    failed_before "$r_win" "$s_sid" "codex-$CODEX_INSTALLED" && { no "failed before on codex $CODEX_INSTALLED (not retried)"; return 1; }
+    [ -e "$(journal_of "$r_win")" ] && { no "a restart is already in flight"; return 1; }
+    [ -n "${SLEEP_MIN:-}" ] || sleep_min
+    MODE=sleep
+    sleep_judge; rc=$?
+    MODE=$m
+    s_ver=$started c_why=version
+    [ "$rc" = 0 ] || return 1
+    [ -z "$c_draft" ] || { no "unsent text in the agent's composer"; return 1; }
+    return 0
+}
+# Restart the judged codex (judge_codex): put to sleep (sleep_one, its record
+# and viewer, the kill, its line typed) and woken at once the way `wake` does
+# it (the viewer signalled; this tick holds the lock, which sleep_wake would
+# let go of), then up to 60 s for the new process of that session. 0 done, 3
+# refused at the last moment (WHY), 1 failed: recorded (not retried on this
+# version) and left asleep, its viewer up, for Mack or the sweep.
+codex_restart() {
+    local rc m=$MODE rec="$SLEEP_DIR/$s_sid.json" sid=$s_sid i=0 old=$s_pid
+    MODE=sleep
+    sleep_one; rc=$?
+    MODE=$m
+    case "$rc" in
+        0) ;;
+        3) return 3 ;;
+        *) record_failed "$r_win" "$sid" "codex-$CODEX_INSTALLED" "its sleep did not settle"
+           say "restart $r_win ($r_title): its sleep did not settle (rc $rc); the sleep sweep has it"
+           return 1 ;;
+    esac
+    x_load "$rec" && viewer_in "$x_pane_pid" "$rec" || {
+        record_failed "$r_win" "$sid" "codex-$CODEX_INSTALLED" "no viewer to wake"
+        say "restart $r_win ($r_title): asleep, but no viewer to wake; the sleep sweep has it"
+        return 1
+    }
+    woke_stamp
+    xset "$rec" woke_seen "$(date +%s)"
+    if ! kill -USR1 -- "-$VPID" 2>/dev/null && ! kill -USR1 "$VPID" 2>/dev/null && kill -0 "$VPID" 2>/dev/null; then
+        record_failed "$r_win" "$sid" "codex-$CODEX_INSTALLED" "its viewer could not be signalled"
+        say "restart $r_win ($r_title): asleep, its viewer could not be signalled"
+        return 1
+    fi
+    while [ "$i" -lt 60 ]; do
+        sleep 1
+        i=$((i + 1))
+        agent_now "$x_window" "$x_pane" "$x_pane_pid" codex || continue
+        [ "$s_pid" != "$old" ] && x_ours || continue
+        unmark; [ -f "$rec" ] && sleep_drop "$rec"
+        say "restarted $x_window ($x_title): codex → $CODEX_INSTALLED, pid $old → $s_pid, session $sid"
+        return 0
+    done
+    record_failed "$r_win" "$sid" "codex-$CODEX_INSTALLED" "not back after 60s"
+    say "restart $x_window ($x_title): woken, not back after 60s; the sleep sweep has it"
+    return 1
 }
 # What a restart and a sleep both judge once the window's one Claude Code is
 # known (s_*): the pane, the process, what only it holds, the resume command
@@ -1579,8 +1742,9 @@ judge_process_() {
     if ! stash_check "$r_win"; then
         # A draft is carried over: by a restart once idle long enough (never
         # --force-idle), by a Claude Code (claude, abby) sleep on its own idle
-        # rule. Every other guard still holds.
-        case "$MODE:$r_skind" in refresh:*|sleep:claude|sleep:abby) ;; *) return 1 ;; esac
+        # rule. Every other guard still holds. (Codex: its screen cannot prove
+        # a draft whole, so a codex sleep or refresh refuses one.)
+        case "$MODE:$r_skind" in refresh:claude|sleep:claude|sleep:abby) ;; *) return 1 ;; esac
         case "$WHY" in *"unsent text in the agent's composer"*) ;; *) return 1 ;; esac
         [ "$MODE" = sleep ] || [ "$r_idle" -ge "$DRAFT_IDLE" ] || return 1
         stash_check "$r_win" draft || return 1
@@ -3428,6 +3592,7 @@ if [ "$dry" = 0 ]; then
     [ "$verb" = check ] && { pending_toasts; recover; }
 fi
 installed || stop "$WHY"
+codex_installed
 paused=$(helper tick 2>/dev/null) || paused="its own checks failed"
 [ -n "$paused" ] && [ "$dry" = 0 ] && stop "$paused"
 # (After `recover`: a tab a restart already took down always comes back.)
@@ -3457,7 +3622,9 @@ if [ "$dry" = 1 ]; then
         [ -n "$row" ] || continue
         parse_row "$row"
         judge; rc=$?
-        printf '%s  %s → %s  idle %s\n' "$(describe)" "${s_ver:-?}" "$INSTALLED" "$(fmt_idle "$r_idle")"
+        to=$INSTALLED
+        [ "$r_kind" = codex ] && to="codex ${CODEX_INSTALLED:-?}"
+        printf '%s  %s → %s  idle %s\n' "$(describe)" "${s_ver:-?}" "$to" "$(fmt_idle "$r_idle")"
         if [ "$rc" = 0 ]; then
             n=$((n + 1))
             if [ "$verb" = check ] && [ "$n" -gt "$MAX_PER_TICK" ]; then printf '    would restart on a later tick (max %s each):\n' "$MAX_PER_TICK"
@@ -3494,7 +3661,7 @@ while IFS= read -r row <&3; do
         down=$(mcp_down); mcp_checked=1
         [ -z "$down" ] || stop "MCP down: $down"
     fi
-    restart; rc=$?
+    if [ "$r_kind" = codex ]; then codex_restart; else restart; fi; rc=$?
     case "$rc" in
         0) done_n=$((done_n + 1)); tried=$((tried + 1)); save_soon ;;
         3) skipped="$skipped; ${row%%"$US"*}: $WHY" ;;

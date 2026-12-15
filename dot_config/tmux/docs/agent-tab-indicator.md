@@ -258,8 +258,16 @@ approved the hooks silently don't fire (even under `codex exec`) and codex
 windows only get watcher-driven `idle` presence. Codex 0.148 hook events:
 PreToolUse, PermissionRequest, PostToolUse, PreCompact, PostCompact,
 SessionStart, SessionEnd, UserPromptSubmit, SubagentStart, SubagentStop,
-Stop — no `Notification`/`StopFailure`, so codex `needs-input` never fires;
-its only blocked state is the red `needs-approval`.
+Stop — no `Notification`/`StopFailure` hooks. The gaps are covered from the
+rollout instead (2026-12-14): a `request_user_input` function_call with no
+`function_call_output` yet raises `needs-input` (detail kind `ask`, the
+question as detail) after two watcher ticks and clears when answered; a
+`task_complete` carrying `"error":{…}` is `failed` (detail = the error
+message; the Stop hook does it at once, the watcher backstops a Stop that
+landed first); a Stop that another hook blocked (no `task_complete`, the
+turn's lines go on) re-arms `running` at the next PostToolUse or watcher
+tick. A UserPromptSubmit hook's `additionalContext` reaches codex as a
+developer message, so the ccpage pane line is given to codex too.
 
 **OpenCode** (`~/.config/opencode/plugins/tmux-agent-state.js`, auto-loaded
 from the plugins directory; OpenCode has no shell hooks). The plugin turns
@@ -2429,6 +2437,55 @@ the whole `task_complete` line (a 9000-character final message once pushed it
 past a cut and wedged the turn at `running`); only the pieces read after it
 are cut. Should a mark still find no limit, the turn ends as the plain
 `complete` it also is.
+
+**Codex failed turns** (2026-12-14). Any other `task_complete` carrying
+`"error":{"message":…,"codex_error_info":…}` (seen on disk: `other`,
+`model_not_found`, `cyber_policy`, `server_overloaded`; there is no separate
+error event) is a FAILED turn. `codex_limit_parse` sets `CL_ERR=1` and
+`CL_ETXT` (`codex_error_text`, agent-core-lib.sh: the message, the inner
+`message` of a JSON-in-a-string API error, else the info with `_` as space;
+charset-filtered, ≤ 80 characters). The Stop for that turn (same `turn_id`)
+writes `failed`, detail kind `fail`, the text as detail, `@agent_turn_result
+<id> loud failed`. The watcher's `codex_tail` marks it `error`: `running`/
+`needs-input` with it after the stamp, or a fresh `done`/`idle` (`cx_recent`,
+the same 30 s / 5 s window as the limit) turn `failed` the same way
+(`@agent_turn_end <now> <id> failed`).
+
+**Codex questions** (2026-12-14). `request_user_input` (a top-level function
+tool in 0.171; real calls seen in rollout-2026-06-01T20-05-45-019e864b…) is
+`function_call` `"name":"request_user_input"`; its answer is the
+`function_call_output` with the same `call_id`. `codex_tail` reports an
+unanswered one as mark `ask` (with the `question` text). On a `running`
+window two ticks in a row raise `needs-input`, detail kind `ask`, the
+question as detail, `@agent_ask_from main` (the agy raise, `ask_dk=ask`);
+the answer (mark back to `started`) clears it to `running` after two ticks,
+only while the detail kind is still `ask` and no `@agent_ask_bg` is set. A
+question the model asks from inside a code-mode `exec` call is not seen.
+
+**Codex blocked Stop** (2026-12-14). A Stop another hook blocked leaves the
+turn open: no `task_complete`. The heartbeat on a `done`/`idle` codex window
+reads the rollout tail (`codex_stop_blocked`: the last turn marker is
+`task_started`) and re-arms `running` the way Claude's `stop_blocked` does.
+The watcher backstops a turn that goes on without a tool call: a fresh
+`done`/`idle` (stamp ≤ 30 s, not paused) whose rollout's last turn marker is
+`task_started` and whose last line is ≥ 2 s after the stamp (`cx_cont`)
+goes back to `running` (not over idle + `@agent_pending`, a gate Mack
+focused; after a quiet turn's Stop it saves the restored state as the
+prior again, as the heartbeat's `prior_save` does). A tail with NO turn
+marker at all counts as an open turn unless it holds the file's start
+(`session_meta`): 624 of 856 real turns wrote more than the 64 KB tail
+between task_started and task_complete. All three readers (watcher
+`codex_tail`, indicator `codex_stop_blocked`, agent-state
+`rollout_status`) use that rule. A failure is written once per turn: the
+watcher skips a turn whose `@agent_turn_end` already says `<id> failed`.
+agent-state's codex H (`codex-<pid>.json` records from
+codex-session-track, the rollout's turn markers) feeds rule A1 the same
+way, and agent-ui reads the same H (`records_for`). A codex record counts
+only for its own server (`env.tmux_socket`), written after that server
+started, and only as proof of life when its pid is alive AND started at
+the record's `frontend_start`; a record that does not prove life is
+"unknown", never "gone" (sleep falls back to the pane's foreground
+command).
 
 **The resume trigger** (watcher, each tick). `#{@agent_limit_due}` rides in the
 tick's one `list-panes` read (a global, resolved through the window), so it

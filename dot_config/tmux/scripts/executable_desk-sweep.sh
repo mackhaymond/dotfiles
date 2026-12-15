@@ -85,8 +85,10 @@
 #   text in the prompt box · no prompt box    the draft guard: the screen's
 #                        Claude box (a `❯` line framed by `─` rules, dim text
 #                        = the placeholder = empty), as tmux-mcp reads it.
-#                        A non-Claude agent under ~/desk has no such box:
-#                        it is never closed.
+#                        Codex, OpenCode, Grok, Copilot, agy (@agent_kind):
+#                        their composer through agent-refresh.sh's `box`
+#                        verb (harness_box); one it cannot read is kept, as
+#                        is any other kind (no box we know).
 #
 # SAFETY. Nothing at all while @desk_idle_close is 0 / not a number (off),
 # tmux is unreachable, or a restart's restore is pending
@@ -278,7 +280,7 @@ restore_pending() {
     [ $((NOW - p)) -lt 900 ]
 }
 
-WFMT="#{window_id}${US}#{@agent_state}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{@space_home}${US}#{@snooze_back}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{@agent_since}${US}#{@agent_seen_at}${US}#{@thread_at}${US}#{@agent_turn_start}${US}#{@agent_turn_end}${US}#{pane_current_path}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}"
+WFMT="#{window_id}${US}#{@agent_state}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{@space_home}${US}#{@snooze_back}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{@agent_since}${US}#{@agent_seen_at}${US}#{@thread_at}${US}#{@agent_turn_start}${US}#{@agent_turn_end}${US}#{@agent_kind}${US}#{pane_current_path}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}"
 
 # windows: main's rows (WFMT). Status 1: tmux unreachable or no main.
 windows() { t list-windows -t "=$DESK_SPACE:" -F "$WFMT" 2>/dev/null; }
@@ -386,7 +388,7 @@ write_record() {
 
 # row_fields ROW: sets W_* from one WFMT row.
 row_fields() {
-    IFS="$US" read -r W_ID W_STATE W_PINNED W_KEPT W_HOME W_BACK W_PANES W_PANE W_PPID W_MODE W_SINCE W_SEEN W_THREAD W_TSTART W_TEND W_PATH W_TITLE <<<"$1"
+    IFS="$US" read -r W_ID W_STATE W_PINNED W_KEPT W_HOME W_BACK W_PANES W_PANE W_PPID W_MODE W_SINCE W_SEEN W_THREAD W_TSTART W_TEND W_KIND W_PATH W_TITLE <<<"$1"
     W_TITLE=$(one_line "$W_TITLE")
 }
 
@@ -483,11 +485,35 @@ for (my $i = $#l - 1; $i >= 1; $i--) {
 print "none\n";
 PL
 
-# box_state PANE: empty / draft / none (also none when it cannot be read).
+# box_state PANE [KIND]: empty / draft / none (also none when it cannot be
+# read). KIND is the window's @agent_kind: claude (abby too: Claude Code's
+# box) is read above; codex, opencode, grok, copilot and agy by agent-refresh's
+# composer readers (harness_box); anything else has no box we know: none.
 box_state() {
     local cap
+    case "${2:-claude}" in
+        claude | abby) ;;
+        codex | opencode | grok | copilot | agy) harness_box "$1" "$2"; return ;;
+        *) echo none; return ;;
+    esac
     cap=$(t capture-pane -p -e -t "$1" 2>/dev/null) || { echo none; return; }
     printf '%s\n' "$cap" | perl -CSD -e "$DRAFT_PL" 2>/dev/null || echo none
+}
+
+# harness_box PANE KIND: a non-Claude TUI's composer through agent-refresh.sh's
+# `box <pane> <kind>` verb (box_read: tmux-mcp's per-harness readers, ported;
+# it reads that one pane and exits before any of that script's server code).
+# Its exits: 0 empty, 3 a draft, 2 (or anything else) cannot tell. Only a
+# definite 0 is empty; a 3 is a draft; ANY other outcome (no such script, a
+# reader that cannot tell, a timeout) is none, so the tab is KEPT.
+# AGENT_REFRESH_SH: tests.
+REFRESH_SH="${AGENT_REFRESH_SH:-$(sibling agent-refresh)}"
+harness_box() {
+    local rc
+    [ -f "$REFRESH_SH" ] || { echo none; return; }
+    with_timeout 30 bash "$REFRESH_SH" box "$1" "$2" </dev/null >/dev/null 2>&1
+    rc=$?
+    case "$rc" in 0) echo empty ;; 3) echo draft ;; *) echo none ;; esac
 }
 
 # judge [deep]: the verdict for the row in W_* (raw_desk true; R_* set).
@@ -578,7 +604,7 @@ judge() {
         J_CLOSE=1 J_WHY="idle $(dur "$J_IDLE")"
         return
     fi
-    case "$(box_state "$W_PANE")" in
+    case "$(box_state "$W_PANE" "$W_KIND")" in
         empty) ;;
         draft) J_WHY="text in the prompt box"; return ;;
         *) J_WHY="no prompt box"; return ;;

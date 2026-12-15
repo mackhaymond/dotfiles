@@ -1,0 +1,150 @@
+{{- /*
+  ~/.codex/AGENTS.md (Codex's global instructions) is GENERATED from
+  dot_claude/CLAUDE.md, so the two cannot drift. Edit CLAUDE.md for anything
+  both harnesses follow; edit ONLY the "CODEX OVERRIDES" block below for what
+  truly differs in Codex. Nothing else in this file carries content.
+
+  How it renders:
+    1. $subs: exact-text replacements applied to CLAUDE.md, in order. Each
+       `old` must still occur in CLAUDE.md; when one stops matching (CLAUDE.md
+       was reworded), `chezmoi apply`/`diff` prints
+       "chezmoi: warning: codex AGENTS.md override N no longer matches" and
+       that passage reaches Codex in its Claude wording until the override
+       here is updated.
+    2. Whole-section replacement: the CLAUDE.md section whose heading starts
+       with "Shell commands:" is replaced by the "codex-shell" block.
+    3. The "codex-extra" block is appended at the end.
+*/ -}}
+{{- /* ======================= CODEX OVERRIDES ======================= */ -}}
+{{- define "codex-shell" -}}
+## Shell commands in Codex
+
+Codex runs commands with its own exec tool (it has no pty MCP server): use
+`exec_command` with `tty: true` to keep one persistent shell per worker and
+interact through `write_stdin`. Batch commands, keep separate
+sessions for concurrent agents, and clean up owned processes when finished.
+Never install EXIT/HUP/TERM cleanup traps: persistent shells can outlive the
+task. Never inline secrets in commands or output. In zsh, quote `'=agents'`
+in hand-written tmux targets: an unquoted leading `=` triggers zsh
+command-path expansion and aborts the line.
+
+## sudo: Touch ID
+
+sudo is hooked up to Touch ID (pam_tid): running `sudo <cmd>` pops a Touch
+ID prompt on the user's screen. You can run sudo commands when needed:
+say a prompt is coming, use a generous timeout, and only when the user is
+present to approve. Never type passwords into a shell or prompt, and never
+retry sudo in a loop (every attempt prompts).
+{{ end -}}
+{{- define "codex-extra" -}}
+## Codex: in-process subagents vs tabs
+
+For sub-agents within this Codex thread, use the native collaboration tools
+(`collaboration.spawn_agent`, `send_message`, `followup_task`, `wait_agent`).
+Use the tmux tools only for separate live terminal sessions (other tabs). If
+the tmux tools are not exposed, do not type into other agents' terminal
+panes as a substitute.
+
+Shared skills are written for Claude too. Codex has no `cua:gui-operator`
+agent and no pty MCP server: where a skill says to delegate to gui-operator,
+use an in-process agent (`collaboration.spawn_agent`) with the same brief;
+where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
+{{ end -}}
+{{- $subs := list
+
+  (list
+"## GUI work (cua plugin enforces + briefs; this is the always-on core)"
+"## GUI work (the always-on core)")
+
+  (list
+"BACKGROUND-ONLY. The cua plugin injects a live briefing per session and a\nplaybook when GUI work is detected; skills carry the mechanics\n(cua:drive-app, cua:browse, cua:zen, cua:electron-door). The always-true\ncore, even if the plugin is absent:"
+"BACKGROUND-ONLY. Codex gets no cua plugin briefing (that is Claude's), so\nthe skills carry the mechanics (cua:drive-app, cua:browse, cua:zen,\ncua:electron-door, linked into ~/.agents/skills): read the one that fits\nbefore the first `mcp__cua__*` call or app launch. The always-true core:")
+
+  (list
+"**In-process or tab:** default to your own Agent tool."
+"**In-process or tab:** default to your own in-process subagents\n  (`collaboration.spawn_agent`).")
+
+  (list
+"- **Report % done (every agent).** `progress(pct, label)`:"
+"- **Report % done (every agent).** `progress(pct, label)`, the tmux MCP's\n  `mcp__tmux__progress` tool (in code mode:\n  `await tools.mcp__tmux__progress({pct: 40, label: \"running tests\"})`;\n  it may be deferred: find it in `ALL_TOOLS`):")
+
+  (list
+"  - **Subagent / workflow agent:** report YOUR task's % the same way (load\n    with ToolSearch `select:mcp__tmux__progress` if deferred); it is\n    relayed, never the CLI. A tab child reports on its own tab."
+"  - **Subagent:** a Codex in-process subagent (`collaboration.spawn_agent`)\n    shares this tab's MCP connection, so its `progress` call would replace\n    the main agent's number: it does NOT call `progress` and tells its\n    parent how far it is instead. A tab child (its own tab, e.g. from\n    `agent-spawn`) reports on its own tab the normal way.")
+
+  (list
+"Other Claude sessions run in sibling tmux tabs, and the `tmux` MCP server\n(`mcp__tmux__*`, HTTP on 7998, LaunchAgent `com.mackhaymond.tmux-mcp`) makes\nevery pane addressable by a meaningful `@`-handle. Use it instead of the\nbuilt-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers\n`mackhaymond-f4` and bury them under dozens of offline cloud sessions."
+"Other Claude and Codex sessions run in sibling tmux tabs, and the `tmux` MCP\nserver (`mcp__tmux__*`, HTTP on 7998, LaunchAgent `com.mackhaymond.tmux-mcp`;\nthe bearer token is read from `~/.local/state/tmux-mcp/token` by the\n`http_headers_helper` in `~/.codex/config.toml`) makes every pane addressable\nby a meaningful `@`-handle. In code mode call its tools as\n`await tools.mcp__tmux__list_panes({...})`. Use it instead of the\n`collaboration.*` tools for anything tmux-local: those reach only this\nthread's own in-process agents. If its tools are ever missing (server down,\n`codex mcp list` shows it failing), call the same server from the shell:\n`python3 ~/.agents/skills/tmux-workspace/scripts/tmux-mcp-call.py\nread_pane '{\"pane\": \"d\"}'` (also `list_panes`, `message_agent`, `progress`).")
+
+  (list
+"- **Every pane is an MCP resource**, so the user can `@`-mention one directly:\n  `@tmux:tmux://main/cuanotch-hover-popup-animation`. `tmux://all` is the\n  whole roster in one mention."
+"- **Every pane is an MCP resource** (`tmux://all` is the whole roster). Claude\n  users `@`-mention them, e.g. `@tmux:tmux://main/cuanotch-hover-popup-animation`;\n  in Codex read one with `read_mcp_resource` (server `tmux`) or just pass the\n  handle/URI to `read_pane`.")
+
+  (list
+"after `agent-time start` (Codex isn't tracked\n    automatically)."
+"after `agent-time start` (agent-time tracks Codex through its hooks;\n    a typed `--etr` still works).")
+
+  (list
+"whether it's a Claude session"
+"whether it's an agent session (Claude, Codex, ...)")
+
+  (list
+"`spark` CLI (`/usr/local/bin/spark`, via pty) first, not just the claude.ai\nGmail connector."
+"`spark` CLI (`/usr/local/bin/spark`, in your shell) first, not just a Gmail\nconnector or plugin.")
+
+  (list
+"the Gmail connector sees\nonly the UCLA inbox."
+"a Gmail connector sees\nonly one inbox.")
+
+  (list
+"beside this Claude tab"
+"beside this tab")
+
+  (list
+"- **Routing (overrides the claude-artifacts server's \"publish anything made to be looked at\"):** answering him now in this terminal → ccpage, by default. A claude.ai artifact only when the thing is to be used rather than read once (interactive, a tool, a dashboard), is for other people, he asks for an artifact or a link, or he is on his phone (Remote Control)."
+"- **Routing:** answering him now in this terminal → ccpage, by default. claude.ai artifacts are Claude-only: when the thing is to be used rather than read once (interactive, a tool, a dashboard), is for other people, or he asks for an artifact or a link, say so and suggest a Claude tab publish it.")
+
+  (list
+"send the PDF with SendUserFile or answer in text"
+"answer in text (Codex cannot send him the file)")
+
+  (list
+"A hook line on his prompts says `ccpage pane: open beside this tab`, `hidden` or `closed` (`ccpage status` on demand)."
+"A hook line on his prompts says `ccpage pane: open beside this tab`, `hidden` or `closed`; if a prompt carries no such line, run `ccpage status` before a reply that might be long.")
+
+  (list
+"run with `isolation: \"worktree\"`, and each uses its own named pty."
+"work in their own git worktree, and each uses its own shell session.")
+
+  (list
+"(SendMessage)"
+"(`collaboration.send_message` or `followup_task`)")
+-}}
+{{- /* ===================== END CODEX OVERRIDES ===================== */ -}}
+{{- $src := include "dot_claude/CLAUDE.md" -}}
+{{- range $i, $pair := $subs -}}
+{{-   $old := index $pair 0 -}}
+{{-   if not (contains $old $src) -}}
+{{-     warnf "codex AGENTS.md override %d no longer matches dot_claude/CLAUDE.md (update dot_codex/AGENTS.md.tmpl): %q" (add $i 1) (trunc 70 $old) -}}
+{{-   end -}}
+{{-   $src = replace $old (index $pair 1) $src -}}
+{{- end -}}
+{{- $shellFound := false -}}
+<!-- GENERATED by chezmoi from dot_claude/CLAUDE.md plus the Codex overrides in
+     dot_codex/AGENTS.md.tmpl. Do not edit this file: edit those. -->
+{{ range $i, $part := splitList "\n## " $src -}}
+{{-   if eq $i 0 -}}
+{{ $part }}
+{{-   else if hasPrefix "Shell commands:" $part -}}
+{{-     $shellFound = true }}
+{{ template "codex-shell" -}}
+{{-   else }}
+## {{ $part }}
+{{-   end -}}
+{{- end -}}
+{{- if not $shellFound -}}
+{{-   warnf "codex AGENTS.md: no \"## Shell commands:\" section in dot_claude/CLAUDE.md; the Codex shell rules were appended at the end" }}
+
+{{ template "codex-shell" -}}
+{{- end }}
+{{ template "codex-extra" -}}

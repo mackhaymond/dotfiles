@@ -78,7 +78,7 @@ spaces.conf's ⌥L / ⌥H bindings.
 | settle (⌥W -; an agent or a shell) | the next returned agent, else tmux lands it | the next returned agent, else the same landing as a close |
 | ⌥L / ⌥H | the next / previous agent (or shell) of this space | the next / previous row of the inbox, across spaces, wrapping; from a tab that is no row (a home), the first / last row |
 | ⌘R (prefix k), both views | | on a desk tab (cwd `~/desk` or under it): a new desk tab, as ⌥W / (`desk-new.sh --switch`); in a hidden session: refused with a toast |
-| ⌘E, both views | | claude (⏎) from a desk tab: a new desk tab, as ⌘R there (`agent-launch.sh go`); in a hidden session: refused with a toast before the launcher opens |
+| ⌘E, both views | | any agent with hooks (⏎ = the default agent) from a desk tab: a new desk tab, as ⌘R there (`agent-launch.sh go`); in a hidden session: refused with a toast before the launcher opens |
 | the double-tap | | unchanged; after a landing it flips between the landing tab and the tab before it |
 
 How it works:

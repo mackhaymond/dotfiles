@@ -5,7 +5,7 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn spawn  [--harness claude|abby|codex|opencode|grok|copilot|agy]
                      [--dir D] [--model M] [--task T] [--notify|--no-notify]
                      [--close-on-done] [--auto] [--space NAME] [--parent PANE]
-                     [--force] [--resume CLAUDE_SESSION_ID] [--json] [-- PROMPT|-]
+                     [--force] [--resume SESSION_ID] [--json] [-- PROMPT|-]
         -> "<id> <pane> <window> <letter>" | {id,pane,window,letter,harness,dir}
   agent-spawn adopt  PANE [--parent PANE] [--task T] [--no-notify] [--force] [--quiet] [--json]
         make an existing agent tab YOUR child, as if you had spawned it
@@ -102,15 +102,19 @@ it, a wait on it ends with `detached` (12), send/cancel/close say detached
 (12), and no later turn wakes the old parent. Unless --quiet (or the child
 detached itself) the tab gets a one-line note that it is standalone again.
 
-spawn --resume ID (Claude only for now): the child tab runs `claude --resume
-ID` in the session's own directory (from its transcript; a different --dir
-is refused) instead of a fresh session. With no PROMPT nothing is sent (no
-task header or footer; turn 1 reads done, "idle: no turn since it was
-resumed"); with one, it goes in as the first new message, wrapped as for any
-child. Refused when no transcript ~/.claude/projects/*/ID.jsonl exists, or
-when that session already runs in a live tab (the session trackers' records
-on a live pane's tty, or a live agent-spawn child resuming it): one session
-never runs twice.
+spawn --resume ID (Claude and Codex): the child tab runs `claude --resume
+ID` (or, with --harness codex, `codex resume ID` through the ~/.local/bin
+wrapper) in the session's own directory (from its transcript; a different
+--dir is refused) instead of a fresh session. Without --harness, the
+session's own harness: a Claude transcript first, else a Codex rollout. With
+no PROMPT nothing is sent (no task header or footer; turn 1 reads done,
+"idle: no turn since it was resumed"); with one, it goes in as the first new
+message, wrapped as for any child. Refused when no transcript exists
+(~/.claude/projects/*/ID.jsonl; codex: a UUID with a rollout
+$CODEX_HOME/sessions/**/rollout-*ID.jsonl), or when that session already
+runs in a live tab (the session trackers' records on a live pane's tty, a
+live agent-spawn child resuming it, or any process started to resume it:
+`--resume ID`, `codex ... resume ID`): one session never runs twice.
 
 Exit codes: 0 done, 10 needs-input, 11 failed, 12 gone/cancelled/detached, 13 refused,
 14 paused (the pause key stopped the child), 75 timeout, 2 usage, 1 error
@@ -207,6 +211,9 @@ AUTO = {"claude": ["--permission-mode", "acceptEdits"], "abby": ["--permission-m
 # directory get the brief's directory added (codex reads anywhere under
 # approval_policy=never; opencode's permission.read/external_directory allow *).
 ADD_DIR = ("claude", "abby", "copilot", "agy", "grok")
+# Harnesses `spawn --resume` can bring back: their session ids, transcripts
+# and working directories are ones agent-spawn can find.
+RESUMABLE = ("claude", "codex")
 # The launch line ends with `<this> _exited ID $?` (the indicator's path).
 SPAWN_BIN = os.environ.get("AGENT_SPAWN_BIN") or os.path.join(HOME, ".local/bin/agent-spawn")
 # Interrupt keys per harness (OpenCode wants Escape twice).
@@ -674,16 +681,22 @@ def exit_tail(sid):
     return "; " + exit_cmd(sid)
 
 
-def launch_line(row, task_path, model="", auto=False, header="", on_exit=None, resume="", prompt=True):
+def launch_line(row, task_path, model="", auto=False, header="", on_exit=None, resume="", prompt=True,
+                effort=""):
     """The ZSH_AUTOSTART line that starts harness ROW with a pointer at the
     task file as its first prompt (ADD_DIR lets it read that file without a
     permission prompt), then, when the harness exits, runs ON_EXIT (the
-    `_exited` record; zsh hands it the harness's $?). RESUME (claude only): a
-    session id, `--resume ID`; with PROMPT false the line has no prompt at
-    all (the resumed session sits at its box). Refuses headless (-p) lines."""
+    `_exited` record; zsh hands it the harness's $?). RESUME (claude, codex):
+    a session id, claude `--resume ID`, codex `resume ID` (the subcommand,
+    after the global flags, as closed-tabs.sh reopens one); with PROMPT false
+    the line has no prompt at all (the resumed session sits at its box).
+    EFFORT (codex): `-c model_reasoning_effort=E`, as closed-tabs.sh's
+    build_cmd passes a resumed thread's. Refuses headless (-p) lines."""
     hid = row["id"]
-    if resume and hid != "claude":
-        raise Fail(EXIT_REFUSED, "--resume is Claude only for now")
+    if effort and hid != "codex":
+        raise Fail(EXIT_REFUSED, "%s takes no reasoning effort" % hid)
+    if resume and hid not in RESUMABLE:
+        raise Fail(EXIT_REFUSED, "--resume is Claude and Codex only for now")
     if not prompt and not resume:
         raise Fail(EXIT_USAGE, "empty prompt")
     pre = ""
@@ -704,10 +717,12 @@ def launch_line(row, task_path, model="", auto=False, header="", on_exit=None, r
         if row["model"] == "-":
             raise Fail(EXIT_REFUSED, "%s takes no --model" % hid)
         args += [row["model"], sq(model)]
+    if effort:
+        args += ["-c", sq("model_reasoning_effort=" + effort)]
     if auto:
         args += AUTO.get(hid, [])
     if resume:
-        args += ["--resume", sq(resume)]
+        args += (["resume"] if hid == "codex" else ["--resume"]) + [sq(resume)]
     ptext = ""
     if prompt:
         if hid in ADD_DIR:
@@ -856,10 +871,166 @@ def session_cwd(path, limit=262144):
     return cwd
 
 
-def resumed_title(path, sid):
+CODEX_SID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+
+
+def codex_session_path(sid):
+    """The rollout of Codex session SID ($CODEX_HOME/sessions/**/
+    rollout-*SID.jsonl, find_session's lookup; the newest when several), or
+    "". Archived sessions are not looked at: `codex resume` skips them."""
+    if not CODEX_SID.fullmatch(sid or ""):
+        return ""
+    hits = glob.glob(os.path.join(glob.escape(codex_home()), "sessions", "**", "rollout-*%s.jsonl" % sid),
+                     recursive=True)
+    return max(hits, key=mtime) if hits else ""
+
+
+def codex_session_cwd(path, limit=262144):
+    """The working directory a Codex rollout records: its session_meta's
+    "cwd", overridden by the last turn_context "cwd" in the file's tail (the
+    one it last ran in), or ""."""
+    cwd = ""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(limit).decode("utf-8", "replace")
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            tail = f.read().decode("utf-8", "replace") if size > limit else ""
+    except OSError:
+        return ""
+    for chunk in (head, tail):
+        for line in chunk.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            p = e.get("payload") if isinstance(e, dict) else None
+            if isinstance(p, dict) and e.get("type") in ("session_meta", "turn_context") \
+                    and isinstance(p.get("cwd"), str) and p["cwd"]:
+                cwd = p["cwd"]
+    return cwd
+
+
+def codex_first_user_text(path, limit=262144):
+    """The text of the first real user message of a Codex rollout (not the
+    environment / instructions context Codex sends first)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(limit)
+    except OSError:
+        return ""
+    for line in head.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        p = e.get("payload") if isinstance(e, dict) else None
+        if not isinstance(p, dict) or e.get("type") != "response_item" or p.get("type") != "message" \
+                or p.get("role") != "user" or not isinstance(p.get("content"), list):
+            continue
+        parts = [c.get("text") for c in p["content"] if isinstance(c, dict) and c.get("type") == "input_text"]
+        parts = [t for t in parts if isinstance(t, str) and t.strip() and not CODEX_CTX.search(t)]
+        if parts:
+            return "\n".join(parts)
+    return ""
+
+
+def codex_archived_path(sid):
+    """The archived rollout of Codex session SID
+    ($CODEX_HOME/archived_sessions/**/rollout-*SID.jsonl), or ""."""
+    if not CODEX_SID.fullmatch(sid or ""):
+        return ""
+    hits = glob.glob(os.path.join(glob.escape(codex_home()), "archived_sessions", "**", "rollout-*%s.jsonl" % sid),
+                     recursive=True)
+    return hits[0] if hits else ""
+
+
+CODEX_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+CODEX_EFFORT = re.compile(r"[a-z]+")
+
+
+def codex_turn_context(path):
+    """(model, effort) of a Codex rollout's LAST turn_context record (what
+    the thread last ran on, a /model switch included), each "" when absent or
+    not a well-formed name: closed-tabs.sh's codex_turn_context, so a resume
+    here comes up on what ⌘Z's would, not on the config default."""
+    last = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"turn_context"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("type") == "turn_context" and isinstance(e.get("payload"), dict):
+                    last = e["payload"]
+    except OSError:
+        return "", ""
+    if not last:
+        return "", ""
+    m, e = last.get("model"), last.get("effort")
+    m = m if isinstance(m, str) and CODEX_MODEL.fullmatch(m) else ""
+    e = e if isinstance(e, str) and CODEX_EFFORT.fullmatch(e) else ""
+    return m, e
+
+
+def archived_note(sid):
+    """", it is archived (...): unarchive it first" when SID's rollout is
+    under archived_sessions, else ""."""
+    p = codex_archived_path(sid)
+    return (" (it is archived: %s; unarchive it first)" % p) if p else ""
+
+
+def resume_harness(sid):
+    """`spawn --resume SID` with no --harness: claude when a Claude
+    transcript has SID, else codex when a Codex rollout does. Neither, for an
+    id Claude could name: a refusal that says so (and when the Codex one is
+    archived); a malformed id is left to resume_target's usage error."""
+    if claude_session_path(sid):
+        return "claude"
+    if codex_session_path(sid):
+        return "codex"
+    if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,80}", sid):
+        raise Fail(EXIT_REFUSED, "neither a Claude session (~/.claude/projects) nor a Codex session "
+                   "(~/.codex/sessions) has id %s%s" % (sid, archived_note(sid)))
+    return "claude"
+
+
+def resume_target(harness, sid):
+    """(transcript, cwd) of session SID of HARNESS (claude or codex) for
+    `spawn --resume`, or a refusal: no such session, or its directory is
+    gone."""
+    if harness == "codex":
+        if not CODEX_SID.fullmatch(sid):
+            raise Fail(EXIT_USAGE, "not a Codex session id (a UUID): %s" % sid)
+        path = codex_session_path(sid)
+        if not path:
+            raise Fail(EXIT_REFUSED, "no Codex session %s under ~/.codex/sessions%s" % (sid, archived_note(sid)))
+        cwd = codex_session_cwd(path)
+    else:
+        if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,80}", sid):
+            raise Fail(EXIT_USAGE, "not a Claude session id: %s" % sid)
+        path = claude_session_path(sid)
+        if not path:
+            raise Fail(EXIT_REFUSED, "no Claude session %s under ~/.claude/projects" % sid)
+        cwd = session_cwd(path)
+    if not cwd or not os.path.isdir(cwd):
+        raise Fail(EXIT_REFUSED, "session %s's directory %s is gone" % (sid, cwd or "(unknown)"))
+    return path, cwd
+
+
+def resumed_title(path, sid, harness="claude"):
     """A title for a resumed session with no prompt: its first prompt's
     first line, else `resumed <id>`."""
-    first = next((l for l in first_user_text(path).splitlines() if l.strip()), "")
+    text = codex_first_user_text(path) if harness == "codex" else first_user_text(path)
+    first = next((l for l in text.splitlines() if l.strip()), "")
     return ("resumed: " + first) if first else "resumed session %s" % sid[:8]
 
 
@@ -880,6 +1051,71 @@ def resumed_ids(argv):
             if eq and k in RESUME_FLAGS and v and not v.startswith("-"):
                 out.append(v)
     return out
+
+
+# Codex options that take a value (codex-terminal-owner.py's OPTION_OPERANDS
+# plus `resume`'s own): the word after one is never the session id.
+CODEX_OPERANDS = ("-c", "--config", "--enable", "--disable", "-C", "--cd", "-m", "--model", "-p", "--profile",
+                  "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image", "--add-dir", "--local-provider",
+                  "--remote", "--remote-auth-token-env")
+
+
+# Programs that really run Codex with its script as their first argument:
+# node / bun (the npm script), a shell (the ~/.local/bin wrapper).
+CODEX_HOSTS = ("node", "bun", "sh", "bash", "zsh", "dash")
+# Codex options that take SEVERAL values (clap `<FILE>...`): every word up to
+# the next option is theirs.
+CODEX_VARIADIC = ("-i", "--image")
+
+
+def codex_args_start(argv):
+    """Where codex's own arguments start in ARGV, or None when ARGV is not a
+    codex: argv[0] is codex (the native binary); argv[0] is node, bun or a
+    shell and argv[1] is codex (the npm script, the wrapper); or argv[0] is
+    python running `codex-max-context.py launch` (the wrapper reading the
+    model catalog). Never codex at argv[1..] of anything else (`grep codex
+    resume ID`, `pgrep -f codex resume ID`, a prompt that starts so)."""
+    base = [os.path.basename(w) for w in argv[:3]]
+    if base[:1] == ["codex"]:
+        return 1
+    if len(base) >= 2 and base[0] in CODEX_HOSTS and base[1] == "codex":
+        return 2
+    if len(base) == 3 and re.fullmatch(r"[Pp]ython[0-9.]*", base[0]) and base[1] == "codex-max-context.py" \
+            and argv[2] == "launch":
+        return 3
+    return None
+
+
+def codex_resumed_ids(argv):
+    """The session id a codex ARGV (whitespace-split) was started to resume:
+    `codex [options] resume [options] ID [PROMPT]`, the first positional after
+    a `resume` that is codex's own first positional (codex_args_start says
+    where codex's arguments begin). `resume --last` and the picker name none;
+    a prompt's words, and an option's values (-i takes several), never count."""
+    start = codex_args_start(argv)
+    if start is None:
+        return []
+    seen_resume, skip, eat = False, False, False
+    for w in argv[start:]:
+        if skip:
+            skip = False
+        elif w == "--":
+            return []
+        elif w in CODEX_VARIADIC:
+            eat = True
+        elif w in CODEX_OPERANDS:
+            skip, eat = True, False
+        elif w.startswith("-"):
+            eat = False
+        elif eat:
+            continue
+        elif not seen_resume:
+            if w != "resume":
+                return []
+            seen_resume = True
+        else:
+            return [w]
+    return []
 
 
 def resuming_process(sid):
@@ -906,13 +1142,13 @@ def resuming_process(sid):
         words = args.split()
         if any(os.path.basename(w) in ("agent-spawn", "executable_agent-spawn") for w in words[:2]):
             continue
-        if sid in resumed_ids(words):
+        if sid in resumed_ids(words) or sid in codex_resumed_ids(words):
             return "pid %d (%s)" % (pid, one_line(args, 60))
     return ""
 
 
 def running_session(tm, sid):
-    """Where Claude session SID is running live ("pane %N, window @W" on
+    """Where session SID (Claude or Codex) is running live ("pane %N, window @W" on
     tm's server, or "pid N (...)" anywhere), or "": the session trackers'
     records whose pid is on that pane's tty (live_sessions, relink's rule),
     every live record of ours already resuming it, and any process started
@@ -959,7 +1195,7 @@ def release_resume():
 
 
 def cmd_session_live(a):
-    """`_session-live SID`: exit 0 and where, when Claude session SID is
+    """`_session-live SID`: exit 0 and where, when session SID is
     running (running_session); 1 when it is not. For scripts that can
     afford Python's start-up; ⌘Z (closed-tabs.sh reopen) has its own shell
     copy, session_live, held to the same answers by test_agent_spawn.py."""
@@ -1078,15 +1314,19 @@ CODEX_CTX = re.compile(r"^\s*<(environment_context|user_instructions|permissions
 def read_codex(path):
     texts, final = [], None
     for e in jsonl(path):
-        p = e.get("payload") or {}
+        p = e.get("payload") if isinstance(e, dict) else None
+        if not isinstance(p, dict):
+            continue
         if e.get("type") == "response_item" and p.get("type") == "message":
-            parts = [c.get("text", "") for c in p.get("content") or [] if isinstance(c, dict)
-                     and c.get("type") in ("input_text", "output_text")]
+            content = p.get("content") if isinstance(p.get("content"), list) else []
+            parts = [c.get("text") for c in content if isinstance(c, dict)
+                     and c.get("type") in ("input_text", "output_text") and isinstance(c.get("text"), str)]
             if p.get("role") == "user" and any(not CODEX_CTX.search(t) for t in parts):
                 texts, final = [], None
             elif p.get("role") == "assistant":
                 texts += [t for t in parts if t.strip()]
-        elif e.get("type") == "event_msg" and p.get("type") == "task_complete" and p.get("last_agent_message"):
+        elif e.get("type") == "event_msg" and p.get("type") == "task_complete" \
+                and isinstance(p.get("last_agent_message"), str) and p["last_agent_message"]:
             final = p["last_agent_message"]
     return final or ("\n\n".join(texts) or None)
 
@@ -1915,6 +2155,11 @@ def flush_outbox(meta):
 # ---------------------------------------------------------------- verbs
 
 def cmd_spawn(a, mode="async"):
+    if not a.harness:
+        # --resume with no --harness: the harness whose session it is
+        # (a Claude transcript first, else a Codex rollout), else claude.
+        r = getattr(a, "resume", None) or ""
+        a.harness = resume_harness(r) if r else "claude"
     if a.harness not in HARNESSES:
         raise Fail(EXIT_REFUSED, "%s has no hooks agent-spawn can follow (hookless or unknown); "
                    "children can be: %s" % (a.harness, ", ".join(HARNESSES)))
@@ -1924,22 +2169,20 @@ def cmd_spawn(a, mode="async"):
     prompt = sys.stdin.read() if words == ["-"] else " ".join(words)
     resume = getattr(a, "resume", None) or ""
     rpath = rcwd = ""
+    model, effort = a.model or "", ""
     if resume:
-        # A closed Claude session, resumed as the child (Claude only for now:
-        # its session id and transcript are the ones agent-spawn can find).
-        if a.harness != "claude":
-            raise Fail(EXIT_REFUSED, "--resume is Claude only for now (not %s)" % a.harness)
-        if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,80}", resume):
-            raise Fail(EXIT_USAGE, "not a Claude session id: %s" % resume)
-        rpath = claude_session_path(resume)
-        if not rpath:
-            raise Fail(EXIT_REFUSED, "no Claude session %s under ~/.claude/projects" % resume)
-        rcwd = session_cwd(rpath)
-        if not rcwd or not os.path.isdir(rcwd):
-            raise Fail(EXIT_REFUSED, "session %s's directory %s is gone" % (resume, rcwd or "(unknown)"))
+        # A closed Claude or Codex session, resumed as the child (RESUMABLE:
+        # their session ids and transcripts are the ones agent-spawn can find).
+        if a.harness not in RESUMABLE:
+            raise Fail(EXIT_REFUSED, "--resume is Claude and Codex only for now (not %s)" % a.harness)
+        rpath, rcwd = resume_target(a.harness, resume)
+        if a.harness == "codex" and not model:
+            # What the thread last ran on, as ⌘Z's resume passes it: a codex
+            # resume otherwise comes up on the config default.
+            model, effort = codex_turn_context(rpath)
         if a.dir and os.path.realpath(a.dir) != os.path.realpath(rcwd):
-            raise Fail(EXIT_USAGE, "--dir %s is not session %s's directory (%s): claude --resume only finds "
-                       "it there" % (a.dir, resume, rcwd))
+            raise Fail(EXIT_USAGE, "--dir %s is not session %s's directory (%s): %s only finds it there"
+                       % (a.dir, resume, rcwd, "codex resume runs" if a.harness == "codex" else "claude --resume"))
     elif not prompt.strip():
         raise Fail(EXIT_USAGE, "empty prompt")
     tm, pwin, ppane = resolve_caller(a.parent)
@@ -2031,7 +2274,7 @@ def cmd_spawn(a, mode="async"):
     handle = palias or pkey or pwin.lstrip("@")
     has_prompt = bool(prompt.strip())
     task = one_line(a.task or next((l for l in prompt.splitlines() if l.strip()), "")
-                    or (resume and resumed_title(rpath, resume)), 80)
+                    or (resume and resumed_title(rpath, resume, a.harness)), 80)
     if has_prompt:
         header = "[task from @%s · agent-spawn %s]" % (handle, sid)
         body = "%s\n\n%s\n\n%s\n" % (header, prompt.strip("\n"), PREAMBLE.format(handle=handle))
@@ -2039,12 +2282,12 @@ def cmd_spawn(a, mode="async"):
         # --resume with no prompt: the session resumes at its box and nothing
         # is sent (no header, no footer: it is not a new task).
         header = ""
-        body = "[Claude session %s resumed as a subagent of @%s · agent-spawn %s; no new prompt]\n" % (
-            resume, handle, sid)
+        body = "[%s session %s resumed as a subagent of @%s · agent-spawn %s; no new prompt]\n" % (
+            "Codex" if a.harness == "codex" else "Claude", resume, handle, sid)
     write_file(reg(sid, "task.md"), body)
-    auto = launch_line(row, reg(sid, "task.md"), a.model or "", a.auto, header=header,
+    auto = launch_line(row, reg(sid, "task.md"), model, a.auto, header=header,
                        on_exit=exit_cmd(sid), resume=resume,
-                       prompt=has_prompt)
+                       prompt=has_prompt, effort=effort)
     t0 = now()
     psess_rec = session_record(ppane, "", ("claude", "codex", "opencode", "grok", "copilot", "agy"))
     meta = {
@@ -2056,7 +2299,7 @@ def cmd_spawn(a, mode="async"):
                    "claude_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or ppty_sid or "",
                    "cua_agent_id": os.environ.get("CUA_AGENT_ID", "")},
         "child": {"pane": "", "window": "", "kind": row["kind"], "harness": a.harness, "letter": "",
-                  "session_id": resume, "transcript": rpath, "model": a.model or "", "auto": bool(a.auto)},
+                  "session_id": resume, "transcript": rpath, "model": model, "auto": bool(a.auto)},
         "turns": [{"n": 1, "sent_at": t0, "turn_start": None, "turn_id": None, "turn_end": None,
                    "status": "pending", "parent_session_id": (psess_rec or {}).get("session_id", "")}],
     }
@@ -3769,7 +4012,7 @@ def parser():
     sub = p.add_subparsers(dest="verb", required=True)
 
     def spawn_flags(s):
-        s.add_argument("--harness", default="claude")
+        s.add_argument("--harness")      # default claude; --resume: the session's own harness
         s.add_argument("--dir")
         s.add_argument("--model")
         s.add_argument("--task")
@@ -3780,7 +4023,7 @@ def parser():
         s.add_argument("--space")
         s.add_argument("--parent")
         s.add_argument("--force", action="store_true")
-        s.add_argument("--resume", metavar="CLAUDE_SESSION_ID")
+        s.add_argument("--resume", metavar="SESSION_ID")
         s.add_argument("--json", action="store_true")
         s.add_argument("prompt", nargs=argparse.REMAINDER)
     spawn_flags(sub.add_parser("spawn"))

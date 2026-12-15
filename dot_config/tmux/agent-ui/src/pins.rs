@@ -26,7 +26,10 @@
 //!   --resume <sid>`, and a resumed claude may report a NEW id (after a
 //!   compaction): an entry kept under the old id still finds its window and
 //!   is re-keyed. (`--continue` names no id: such a resume is not matched.)
-//! - codex: the tab hook's `@agent_session_id` (in the snapshot);
+//! - codex: the tab hook's `@agent_session_id` (in the snapshot); the codex
+//!   process under one of its panes, when its argv is `codex [flags] resume
+//!   <id>` (closed-tabs.sh, agent-sleep's wake, `agent-spawn spawn
+//!   --resume`), marks it resumed ([`codex_resumed`]);
 //! - opencode: the `-s <id>` / `--session <id>` of the opencode process
 //!   under one of the window's panes (libproc's child list, its argv);
 //!   one started without an id has none, and its pin lives as long as its
@@ -479,7 +482,8 @@ pub struct Sessions {
     /// entry kept under the old one still finds its window).
     pub resumed: HashMap<String, Vec<String>>,
     /// The windows whose agent was started to RESUME a session (any id, its
-    /// own included: claude `--resume <id>`, grok `-r <id>`): an old
+    /// own included: claude `--resume <id>`, grok `-r <id>`, codex `resume
+    /// <id>` or `resume --last`): an old
     /// conversation, never a fresh one ([`crate::stamps`]).
     pub resuming: HashSet<String>,
 }
@@ -553,6 +557,23 @@ pub fn sessions_with(snap: &Snapshot, dir: &Path, grok: Option<&GrokSources>, pr
     // Codex (the tab hook sets it only for one): where no claude file spoke.
     for w in snap.windows.iter().filter(|w| !w.session_id.is_empty()) {
         out.now.entry(w.id.clone()).or_insert_with(|| w.session_id.clone());
+    }
+    // A codex started to resume (`codex [flags] resume <id>`, the process
+    // under one of its panes): an old conversation, and the id re-keys an
+    // entry as claude's do (`codex resume` keeps the id, so mostly none).
+    let mut seen = HashSet::new();
+    let codexes: Vec<&Window> = snap.windows.iter().filter(|w| w.kind == "codex" && seen.insert(w.id.as_str())).collect();
+    for w in codexes {
+        let Some(ids) = w.pane_list.iter().filter(|p| !p.dash).filter_map(|p| p.pid).find_map(|pid| codex_resume(procs, pid))
+        else {
+            continue;
+        };
+        out.resuming.insert(w.id.clone());
+        let now = out.now.get(&w.id);
+        let olds: Vec<String> = ids.into_iter().filter(|o| Some(o) != now).collect();
+        if !olds.is_empty() {
+            out.resumed.insert(w.id.clone(), olds);
+        }
     }
     // Opencode: its `-s <id>`, from the process under one of its panes.
     let mut seen = HashSet::new();
@@ -654,6 +675,89 @@ fn opencode_id(procs: &dyn Procs, pid: i32) -> Option<String> {
                     if let Some(id) = resumed_ids(&a, &OPENCODE_SESSION).into_iter().next() {
                         return Some(id);
                     }
+                }
+            }
+            next.extend(procs.children(p));
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    None
+}
+
+/// Codex options that take a value (codex-terminal-owner.py's
+/// OPTION_OPERANDS plus `resume`'s own): the word after one is no positional.
+const CODEX_OPERANDS: [&str; 20] = ["-c", "--config", "--enable", "--disable", "-C", "--cd", "-m", "--model", "-p",
+    "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image", "--add-dir", "--local-provider",
+    "--remote", "--remote-auth-token-env"];
+
+/// A codex argv started to RESUME: `Some(ids)` when codex's own first
+/// positional is `resume` (ids: the positional after it, `[]` for `resume
+/// --last`), None for any other codex or a non-codex argv. argv[0] or
+/// argv[1] (node running the npm script) is `codex`, the real argv the
+/// ~/.local/bin wrapper execs (`--no-daemon -c model_context_window=N` first,
+/// then what it was given): `node …/codex --no-daemon -c … resume <id>`.
+/// Exact words, as agent-spawn's codex_resumed_ids reads them; a prompt's
+/// words never count.
+pub fn codex_resumed(argv: &[String]) -> Option<Vec<String>> {
+    let start = codex_start(argv)?;
+    let mut resume = false;
+    let mut skip = false;
+    // `-i/--image <FILE>...`: every word up to the next option is an image.
+    let mut eat = false;
+    for a in &argv[start..] {
+        if skip {
+            skip = false;
+        } else if a == "--" {
+            break;
+        } else if a == "-i" || a == "--image" {
+            eat = true;
+        } else if CODEX_OPERANDS.contains(&a.as_str()) {
+            skip = true;
+            eat = false;
+        } else if a.starts_with('-') {
+            eat = false;
+        } else if eat {
+            continue;
+        } else if !resume {
+            if a != "resume" {
+                return None;
+            }
+            resume = true;
+        } else {
+            return Some(vec![a.clone()]);
+        }
+    }
+    resume.then(Vec::new)
+}
+
+/// Where codex's own arguments start in `argv`: 1 when argv[0] is codex (the
+/// native binary), 2 when node / bun / a shell runs a codex script (the npm
+/// script, the ~/.local/bin wrapper); None for anything else, codex as an
+/// argument of another program included (`grep codex resume <id>`).
+fn codex_start(argv: &[String]) -> Option<usize> {
+    let base = |i: usize| argv.get(i).map(|a| a.rsplit('/').next().unwrap_or(a));
+    if base(0) == Some("codex") {
+        Some(1)
+    } else if base(0).is_some_and(|b| ["node", "bun", "sh", "bash", "zsh", "dash"].contains(&b)) && base(1) == Some("codex") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The first codex process at or under `pid` (a few levels: the pane's
+/// shell, node, the native binary it spawns): [`codex_resumed`] of its argv.
+fn codex_resume(procs: &dyn Procs, pid: i32) -> Option<Vec<String>> {
+    let mut level = vec![pid];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for p in level {
+            if let Some(a) = procs.argv(p) {
+                if codex_start(&a).is_some() {
+                    return codex_resumed(&a);
                 }
             }
             next.extend(procs.children(p));

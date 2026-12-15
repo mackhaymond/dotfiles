@@ -16,7 +16,7 @@
 #![allow(dead_code)]
 
 use agent_state::family::{kids_of, Graph, MAX_DEPTH};
-use agent_state::harness::HarnessRec;
+use agent_state::harness::{self, HarnessRec};
 use agent_state::input::WindowRow;
 use agent_state::record::{Ask, AskKind, AskRaised, Asleep, HarnessInfo, Kids, Limit, Record, TurnState};
 use agent_state::verdict::{self, safe_to_close_deep, Final, ShowValue, VERDICT_NAMES};
@@ -1180,6 +1180,18 @@ fn pipeline_raised_ask_wake_up_turn() {
     // ...but its own work out (gear) makes it pausable.
     let r = one_h(raised("codex", "agent t2 @7", "300 t1 loud", &[("@agent_workflow", "wf")]), None);
     ck("p codex gear", &r, &[("working", "1"), ("dialog", "0"), ("pausable", "1"), ("stopped_for_pause", "0")]);
+    // ...and with codex's own H (its record + rollout, 2026-12-14): the
+    // wake-up turn running over the ask reads open, exactly as Claude's.
+    let cx = |status: &str| HarnessRec { tool: harness::CODEX.into(), ..hrec("@1", status, 500_000, true) };
+    let r = one_h(raised("codex", "agent t2 @7", "300 t1 loud", &[]), Some(cx("busy")));
+    assert!(r.turn.open);
+    ck("p codex raised+wake", &r, &[("show", "needs-you"), ("working", "1"), ("dialog", "0"), ("pausable", "1"), ("stopped_for_pause", "0")]);
+    let r = one_h(raised("codex", "agent t2 @7", "300 t1 loud", &[]), Some(cx("idle")));
+    assert!(!r.turn.open);
+    ck("p codex raised, idle", &r, &waiting);
+    // A Claude session file never answers for a codex window.
+    let r = one_h(raised("codex", "agent t2 @7", "300 t1 loud", &[]), Some(hrec("@1", "busy", 500_000, true)));
+    assert!(!r.turn.open);
 }
 
 #[test]
@@ -1326,6 +1338,7 @@ fn hrec(id: &str, status: &str, at_ms: i64, alive: bool) -> HarnessRec {
         status_at_ms: Some(at_ms),
         updated_at_ms: Some(at_ms),
         alive,
+        ..HarnessRec::default()
     }
 }
 
@@ -1915,6 +1928,29 @@ fn pipeline_asleep_every_kind() {
         let r = derive_map(vec![kind_row("codex", "", "codex", "agent-ui", extra)], &[]).remove("@1").unwrap();
         ck(&format!("codex-stale {extra:?}"), &r, &ASLEEP);
     }
+}
+
+/// A CODEX record that does not prove its frontend live (a killed codex's
+/// leftover, a reused pid: harness.rs sets `alive` false) never means
+/// "gone": a running codex window is not safe to close on its word, and a
+/// marked tab whose pane runs codex is awake.
+#[test]
+fn pipeline_dead_codex_record_is_unknown() {
+    let dead = HarnessRec { tool: harness::CODEX.into(), ..hrec("@1", "", 800_000, false) };
+    // Running, no marker, the pane running codex: still working.
+    let running = prow("@1", &[("@agent_kind", "codex"), ("@agent_state", "running"), ("@agent_turn_start", "100"),
+        ("@agent_turn_origin", "user t1"), ("@agent_since", "800"), ("panes", "A0%1:4001 "), ("pane_cmds", "%1=node ")]);
+    let r = derive_map(vec![running], std::slice::from_ref(&dead)).remove("@1").unwrap();
+    assert_eq!(r.alive, None);
+    assert!(!r.v.safe_to_close.value, "{}", r.v.safe_to_close.why);
+    assert!(r.v.safe_to_close.why.starts_with("still working"), "{}", r.v.safe_to_close.why);
+    // Marked asleep, but the pane runs codex (woken before its record):
+    // awake, by the foreground command.
+    let r = derive_map(vec![kind_row("codex", "", "codex", "node", &[])], std::slice::from_ref(&dead)).remove("@1").unwrap();
+    ck("dead-record-live-fg", &r, &[("show", "working"), ("safe_to_close", "0"), ("asleep", "")]);
+    // Marked asleep, the viewer in the pane: asleep (as with no record).
+    let r = derive_map(vec![kind_row("codex", "", "codex", "agent-ui", &[])], std::slice::from_ref(&dead)).remove("@1").unwrap();
+    ck("dead-record-viewer", &r, &ASLEEP);
 }
 
 // --- Round 2: families with sleeping members. --------------------------

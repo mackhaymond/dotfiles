@@ -61,8 +61,24 @@ class CcpageNoteTests(OriginHarness):
 
     def test_other_harnesses_get_nothing(self):
         self.used()
-        self.assertEqual(self.prompt("hello", "p1", agent="codex", FAKE_CCPAGE_OUT=LINE), "")
+        self.assertEqual(self.prompt("hello", "p1", agent="opencode", FAKE_CCPAGE_OUT=LINE), "")
         self.assertEqual(self.calls(), [])
+
+    def test_codex_gets_the_line_too(self):
+        # Codex 0.171 injects a UserPromptSubmit hook's additionalContext as
+        # a developer message, as Claude does.
+        from test_codex_indicator import FAKE_OWNER
+        self.used()
+        owners = self.root / "owners.json"
+        owners.write_text(json.dumps({"s1": {"status": "bound", "session_id": "s1",
+            "tmux_socket": self.socket, "pane": self.pane, "token": "tok", "binding_id": "b-s1",
+            "frontend_pid": 1, "frontend_start": "x"}}))
+        write_exe(self.home / ".local/bin/codex-terminal-owner", FAKE_OWNER)
+        env = dict(FAKE_OWNER_STATE=str(owners), FAKE_FRONTEND="1", TMUX="/stale,1,0", TMUX_PANE="%999")
+        self.hook("idle", "codex", payload={"session_id": "s1", "cwd": str(self.root), "source": "startup"}, **env)
+        out = self.prompt("what's the plan", "p1", agent="codex", FAKE_CCPAGE_OUT=LINE, **env)
+        self.assertEqual(self.ctx(out), LINE)
+        self.assertEqual(self.calls(), ["--session s1 status --hook --pane %s" % self.pane])
 
     def test_a_stuck_ccpage_is_stopped(self):
         self.used()

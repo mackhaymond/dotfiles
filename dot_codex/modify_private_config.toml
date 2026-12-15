@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# chezmoi `modify_` script for ~/.codex/config.toml: chezmoi pipes the live
+# file in on stdin and writes whatever this prints. Codex owns this file and
+# rewrites it itself (project trust, [hooks.state] trust hashes, plugins,
+# notices, model picks, desktop settings), so chezmoi manages no whole key.
+# This script only makes sure a few tables exist, and never edits a line:
+#
+#   * each entry below is checked with tomllib; one that is present in ANY
+#     form (Mack's own version, an inline table, enabled = false) is left
+#     exactly as it is;
+#   * a missing one is APPENDED as text at the end of the file, so every
+#     existing byte, comment and ordering stays as it was;
+#   * nothing missing: the input is printed back byte for byte;
+#   * the result must parse (tomllib) and contain every appended entry, else
+#     the input is printed back unchanged with a warning on stderr. No python3
+#     with tomllib (3.11+): unchanged, with a warning. It never breaks
+#     `chezmoi apply`.
+#
+# Idempotent: a second run finds every entry and changes nothing.
+# Never write [hooks.state] trust here: trusting a hook is Mack's call, made
+# in Codex (dot_codex/hooks/README.md, "Hook registration (chezmoi)").
+import sys
+
+# --- entries ---------------------------------------------------------------
+
+def has_mcp(name):
+    return lambda d: name in (d.get("mcp_servers") or {})
+
+
+def has_skill_override(name):
+    def check(d):
+        skills = d.get("skills") or {}
+        for entry in skills.get("config") or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("name") == name or ("/%s/" % name) in str(entry.get("path", "")):
+                return True
+        return False
+    return check
+
+
+ENTRIES = [
+    # tmux MCP (every pane as tools, progress, spawn_subagent, ...). Present on
+    # this machine already; seeded on a fresh one. The bearer token stays in its
+    # 0600 file and the helper reads it at connect time.
+    ("mcp_servers.tmux", has_mcp("tmux"), '''\
+# tmux-mcp (LaunchAgent com.mackhaymond.tmux-mcp): every tmux pane as tools.
+# The bearer token stays in its 0600 file; the helper reads it at connect time
+# so it never sits in this file or in Codex's (or its shells') environment.
+# Seeded by chezmoi (dot_codex/modify_private_config.toml).
+[mcp_servers.tmux]
+url = "http://127.0.0.1:7998/mcp"
+http_headers_helper = \'\'\'printf '{"Authorization":"Bearer %s"}' "$(cat "$HOME/.local/state/tmux-mcp/token")"\'\'\'
+tool_timeout_sec = 600
+'''),
+
+    # FoxMCP: the user's own browser, Zen (the cua:zen skill). Mirrors Claude's
+    # user-scope `foxmcp` server in ~/.claude.json; startup_timeout_sec is
+    # Codex's own (uvx can be slow on a cold cache).
+    ("mcp_servers.foxmcp", has_mcp("foxmcp"), '''\
+# FoxMCP: Mack's Zen browser (cua:zen skill); same server as Claude's.
+# Added by chezmoi (dot_codex/modify_private_config.toml).
+[mcp_servers.foxmcp]
+command = "uvx"
+args = ["foxmcp==1.7.0", "--stdio", "--single-instance", "--disable-tools", "history,bookmarks,requests"]
+startup_timeout_sec = 30
+
+[mcp_servers.foxmcp.env]
+FOXMCP_EXT_SCRIPTS = ""
+'''),
+
+    # The upstream cua-driver skill (~/.agents/skills/cua-driver) is superseded
+    # on this machine by cua:drive-app; Claude demotes it with skillOverrides
+    # (dot_claude/modify_settings.json.tmpl). Codex has no user-invocable-only
+    # level, only off.
+    ("skills.config cua-driver", has_skill_override("cua-driver"), '''\
+# Upstream cua-driver skill: superseded here by cua:drive-app (Claude demotes
+# it too). Added by chezmoi (dot_codex/modify_private_config.toml).
+[[skills.config]]
+name = "cua-driver"
+enabled = false
+'''),
+]
+
+# ---------------------------------------------------------------------------
+
+
+def warn(msg):
+    sys.stderr.write("codex config.toml: %s\n" % msg)
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        out = merged(raw)
+    except Exception as e:  # noqa: BLE001 - any surprise: hands off, never break apply
+        warn("left as it is (%s: %s)" % (type(e).__name__, e))
+        out = raw
+    sys.stdout.write(out)
+
+
+def merged(raw):
+    """The new file text (raw itself when nothing changes)."""
+    try:
+        import tomllib
+    except ImportError:
+        warn("no tomllib (python3 < 3.11); left as it is")
+        return raw
+    try:
+        live = tomllib.loads(raw)
+    except Exception as e:  # noqa: BLE001 - any parse failure: hands off
+        warn("does not parse (%s); left as it is" % e)
+        return raw
+
+    missing = [(label, check, text) for label, check, text in ENTRIES if not check(live)]
+    if not missing:
+        return raw
+
+    out = raw
+    if out and not out.endswith("\n"):
+        out += "\n"
+    for _, _, text in missing:
+        if out:
+            out += "\n"
+        out += text
+
+    try:
+        new = tomllib.loads(out)
+    except Exception as e:  # noqa: BLE001
+        warn("adding %s would not parse (%s); left as it is"
+             % (", ".join(m[0] for m in missing), e))
+        return raw
+    still = [label for label, check, _ in missing if not check(new)]
+    if still:
+        warn("adding %s did not take; left as it is" % ", ".join(still))
+        return raw
+    return out
+
+
+main()

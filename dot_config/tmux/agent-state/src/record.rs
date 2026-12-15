@@ -168,7 +168,8 @@ pub struct HarnessInfo {
     /// `busy|idle|waiting` as written.
     pub status: String,
     pub status_at_ms: Option<i64>,
-    /// Always `"claude-session"` in step 1.
+    /// `"claude-session"` (a Claude session file) or `"codex-rollout"` (a
+    /// codex record, its status from the rollout).
     pub source: String,
 }
 
@@ -411,11 +412,11 @@ fn ms(secs: i64) -> i64 {
 /// identity, `turn`, `ask`, `work` (with `own`/`out` as if no kids: call
 /// [`apply_kids`] after), `pause`, `limit`, bookkeeping, `approx` for A1-A3
 /// (A4 for `alive` null). `kids`, `family` default; `v` default (verdict.rs
-/// fills it). `h` is the window's H (`harness::pick`, claude only); `now` in
+/// fills it). `h` is the window's H (`harness::pick`, claude or codex); `now` in
 /// epoch seconds. `tracked` = `row.has_record()`.
 ///
-/// `H` is used only for `@agent_kind == claude` (section 2.2), so a non-claude
-/// `h` is ignored. `alive` is `H.alive` when H has a pid, else null (+A4).
+/// `H` is used only for its own kind (a Claude session file for `claude`, a
+/// codex record for `codex`, section 2.2); any other `h` is ignored. `alive` is `H.alive` when H has a pid, else null (+A4).
 pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i64) -> Record {
     let marker = row.asleep();
     // A sleeping tab whose every other option was lost keeps the marker's
@@ -427,7 +428,10 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         (k, _) => (k.to_string(), None),
     };
     let claude = kind == "claude";
-    let h = h.filter(|_| claude);
+    // H is the kind's own record: a Claude session file for claude, a
+    // codex record (status from its rollout: busy while the last turn
+    // marker is a task_started, waiting on an open question) for codex.
+    let h = h.filter(|h| if h.is_codex() { kind == crate::harness::CODEX } else { claude });
     let tracked = row.has_record();
     let s = row.state.trim();
     let closed = row.closed();
@@ -452,8 +456,10 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     let seen_gate = s == "idle" && pend.is_some() && !approved && !denied;
     // Claude busy, and not a busy stamped before a Stop that is under 3 s
     // old (no TE: nothing to race against). A1's timing term; work.own's
-    // Claude term uses it too (8.1 case 7).
-    let h_busy_fresh = claude
+    // Claude term uses it too (8.1 case 7). Codex's busy is its rollout's
+    // open turn: a Stop blocked by another Stop hook writes no task_complete,
+    // so 3 s after that Stop it still reads busy (A1: the turn goes on).
+    let h_busy_fresh = h.is_some()
         && hs == "busy"
         && te.as_ref().is_none_or(|te| hat.is_some_and(|a| a > ms(te.epoch)) || now.saturating_sub(te.epoch) >= 3);
     // [A1] a blocked Stop continuing.
@@ -594,7 +600,14 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         .or_else(|| row.panes.iter().find(|p| p.active && !p.dash))
         .or_else(|| row.panes.iter().find(|p| !p.dash));
     let pane_id = pane.map(|p| p.id.clone());
-    let alive = h.and_then(|h| h.pid.map(|_| h.alive));
+    // A CODEX record that does not prove its frontend live (pid gone, or a
+    // reused pid: `harness::frontend_live`) is NOT proof the agent is gone:
+    // records outlive a killed codex (no SessionEnd), and a live codex whose
+    // own record is not written yet (right after a wake, before its
+    // SessionStart) may sit beside a stale one. Unknown, never false: so
+    // `safe_to_close` never says "agent process gone" on its word, and
+    // sleep falls back to the pane's foreground command (`foreign_fg`).
+    let alive = h.and_then(|h| h.pid.map(|_| h.alive)).filter(|a| *a || !h.is_some_and(|h| h.is_codex()));
     let asleep = marker.map(|m| Asleep { since: m.since, kind: m.kind, sid: m.sid });
     if alive.is_none() && tracked {
         approx.push(A4.into());
@@ -603,7 +616,9 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     // - claude (abby too: Claude Code, its session files under
     //   ~/.claude-abby/sessions): H, the session file joined to the window,
     //   its pid alive (`alive`). A sleeping Claude has none alive.
-    // - every other kind (codex, opencode, grok, copilot, agy) has no
+    // - codex: its record's live pid (`alive`) when it has one, else as
+    //   the kinds below.
+    // - every other kind (opencode, grok, copilot, agy) has no
     //   session file here (`alive` is always null): a pane whose foreground
     //   command is neither a shell nor the sleep viewer (`pane_cmds`,
     //   [`WindowRow::foreign_fg`]). Asleep, the pane runs the viewer; woken,
@@ -664,7 +679,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         harness_record: h.map(|h| HarnessInfo {
             status: h.status.clone(),
             status_at_ms: h.status_at_ms,
-            source: "claude-session".into(),
+            source: if h.is_codex() { crate::harness::CODEX_SOURCE.into() } else { "claude-session".into() },
         }),
         legacy_state: row.state.clone(),
         turn,
@@ -723,7 +738,8 @@ pub fn apply_kids(rec: &mut Record, kids: Kids) {
         rec.kids = kids;
         return;
     }
-    let claude_own = rec.kind == "claude" && !rec.turn.open && rec.h_busy_fresh;
+    // (h_busy_fresh is false without the kind's own H: claude or codex.)
+    let claude_own = !rec.turn.open && rec.h_busy_fresh;
     let gear_own = rec.work.gear && kids.running + kids.asking + kids.paused == 0;
     rec.work.own = claude_own || gear_own || rec.settle == Settle::Held;
     rec.work.out = rec.work.own || kids.running > 0 || kids.asking > 0;
@@ -1003,6 +1019,16 @@ mod tests {
         // H is claude-only.
         let r = b(&[("@agent_kind", "codex")], Some(h("busy", 5)));
         assert_eq!((r.pid, r.harness_record.as_ref()), (None, None));
+        // A CODEX record whose frontend is not proven live is unknown, never
+        // "gone" (records outlive a killed codex; a reused pid): alive null,
+        // so safe_to_close never reads "agent process gone" from it.
+        let mut cx = HarnessRec { tool: crate::harness::CODEX.into(), ..h("", 5) };
+        cx.pane_id = "%4".into();
+        cx.alive = false;
+        let cw = [("@agent_kind", "codex"), ("@agent_state", "running")];
+        assert_eq!(b(&cw, Some(cx.clone())).alive, None, "dead codex record: unknown");
+        cx.alive = true;
+        assert_eq!(b(&cw, Some(cx.clone())).alive, Some(true), "a proven-live one counts");
         // H's pane not in the window: the active pane; active is a dashboard: first non-dashboard.
         let mut hh = h("idle", 5);
         hh.pane_id = "%9".into();
@@ -1100,6 +1126,18 @@ mod tests {
         let mut c = p.clone();
         c[0] = ("@agent_kind", "codex");
         assert!(!b(&c, Some(h("busy", 301_000))).turn.open);
+        // CODEX with its own H (a codex record, status from the rollout):
+        // the same A1. A blocked Stop writes no task_complete, so the
+        // turn's task_started (before the Stop) still reads busy 3 s on.
+        let cx = |status: &str, at: i64| HarnessRec { tool: crate::harness::CODEX.into(), ..h(status, at) };
+        let r = b_at(&c, Some(cx("busy", 299_000)), 303);
+        assert!(r.turn.open, "codex blocked Stop");
+        assert_eq!(r.approx, vec![A1]);
+        assert_eq!(r.harness_record.as_ref().map(|x| x.source.as_str()), Some("codex-rollout"));
+        assert!(!b_at(&c, Some(cx("busy", 299_000)), 301).turn.open, "codex Stop race");
+        assert!(!b(&c, Some(cx("idle", 301_000))).turn.open, "codex task_complete");
+        // ...and a codex H never answers for a claude window.
+        assert!(!b(&p, Some(cx("busy", 301_000))).turn.open);
     }
 
     #[test]

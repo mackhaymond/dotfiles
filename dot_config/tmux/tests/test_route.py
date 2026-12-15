@@ -964,6 +964,21 @@ class NewTabs(RouteHarness):
         self.assertEqual(c["argv"][-5:], ["--agent", "codex", "--", sid, str(sub.resolve())])
         self.assertEqual(Path(c["prompt"]).read_text(), "add a filter")
 
+    def test_agent_flag_reaches_the_desk_and_the_folder_ask(self):
+        # The desk path passes --agent to desk-new.sh; no --agent passes none
+        # (desk-new.sh then starts the default agent).
+        self.ok(self.route("--agent", "codex", "--new", "plan my week"))
+        c = self.launches()[-1]
+        self.assertEqual(c["kind"], "desk")
+        self.assertEqual(c["argv"][c["argv"].index("--agent") + 1], "codex")
+        self.ok(self.route("--new", "plan my week"))
+        self.assertNotIn("--agent", self.launches()[-1]["argv"])
+        # An unknown folder's ask: SPACE_LAUNCH for space.sh ask-claude.
+        self.ok(self.route("--agent", "codex", "--in", "brand-new-thing", "make it"))
+        self.assertEqual(self.calls("space")[-1]["env"].get("SPACE_LAUNCH"), "codex")
+        self.ok(self.route("--in", "brand-new-thing-2", "make it"))
+        self.assertNotIn("SPACE_LAUNCH", self.calls("space")[-1]["env"])
+
     def test_closed_space_is_revived_then_launched(self):
         d = self.home / "code/projects/old-proj"
         d.mkdir(parents=True)

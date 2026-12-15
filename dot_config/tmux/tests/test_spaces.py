@@ -2239,8 +2239,8 @@ class Create(Server):
         return subprocess.run(["bash", str(SCRIPT), *args], env=e, cwd=cwd or self.home, capture_output=True,
                               text=True, timeout=30)
 
-    def hint(self, q, mode="space", cat="on", matches="0", cwd=None, row=""):
-        r = self.run_sh("new-hint", mode, cat, q, row, cwd=cwd, FZF_MATCH_COUNT=matches)
+    def hint(self, q, mode="space", cat="on", matches="0", cwd=None, row="", **env):
+        r = self.run_sh("new-hint", mode, cat, q, row, cwd=cwd, FZF_MATCH_COUNT=matches, **env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -2307,6 +2307,13 @@ class Create(Server):
                          "⏎ open the highlighted folder")
         self.assertEqual(plain("zzz", mode="agent")[1], "^N Create a new project zzz in ~/code/projects · git init"
                          " · then a new claude tab there")
+        # The agent the picker resolved (⌘⇧E x's SPACE_LAUNCH, or the
+        # default; picker_binds' SPACE_ASK_AGENT for a sentence): named.
+        self.assertEqual(plain("zzz", mode="agent", SPACE_LAUNCH="codex")[1],
+                         "^N Create a new project zzz in ~/code/projects · git init · then a new codex tab there")
+        self.assertEqual(plain("set up a rust cli", SPACE_ASK_AGENT="codex")[0], "⏎ Ask codex: set up a rust cli")
+        self.assertEqual(plain("make me a todo app", SPACE_ASK_AGENT="codex")[1],
+                         "^N Ask codex (a codex in a popup, holding the next space number) · ⌥⏎ folder make-me-a-todo-app")
         # Colour: the verb bold and green, the name bold, the place dim.
         raw = self.hint("newapp").splitlines()[1]
         self.assertIn("\x1b[1;38;2;166;227;161mCreate\x1b[0m", raw)
@@ -2669,6 +2676,36 @@ class Create(Server):
         self.run_sh("open-dir", other, self.client)
         self.wait(lambda: self.index_of("other"), "4")
         self.assertEqual(self.wopt(wid, "@pending_space"), "3")
+
+    def test_ask_starts_spacelaunch_else_the_default_agent(self):
+        # SPACE_LAUNCH=codex (⌘⇧E x's picker, route --agent): a codex holds
+        # the number, its line from agent-launch.sh's prompt column, born
+        # codex. @agent_default codex does the same with no SPACE_LAUNCH; a
+        # hookless SPACE_LAUNCH (aider) falls back to the default (claude).
+        # (The default must be installed: a codex stub on the PATH.)
+        # agent-launch.sh: this checkout's (spaces.conf's default is the
+        # installed copy).
+        Path(self.bin, "codex").write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.bin, "codex"), 0o755)
+        self.t("set", "-g", "@launch_sh", "bash %s" % (HERE / "scripts" / "executable_agent-launch.sh"))
+        codex_home = os.path.join(self.tmp, "codex-home")       # logged in
+        os.makedirs(codex_home)
+        Path(codex_home, "auth.json").write_text("{}")
+        for env, opt, want in (({"SPACE_LAUNCH": "codex"}, None, "codex"), ({}, "codex", "codex"),
+                               ({"SPACE_LAUNCH": "aider"}, "", "claude")):
+            if opt is not None:
+                self.t("set", "-g", "@agent_default", opt)
+            r = self.run_sh("ask-claude", "--no-popup", self.client, "make me a todo app", CODEX_HOME=codex_home, **env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            wid = r.stdout.strip()
+            auto = self.autostart(wid)
+            if want == "codex":
+                self.assertTrue(auto.startswith('codex -- "$(bash '), auto)
+            else:
+                self.assertTrue(auto.startswith('claude "$(bash '), auto)
+            self.assertIn("pending-prompt", auto)
+            self.assertTrue(auto.endswith("&& exit"), auto)
+            self.wait(lambda: self.wopt(wid, "@agent_kind"), want)
 
     def test_pending_popup_argv_and_hiding_it_keeps_claude(self):
         wid = self.ask()

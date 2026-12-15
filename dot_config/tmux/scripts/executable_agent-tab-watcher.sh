@@ -795,9 +795,32 @@ grok_status() {
 # "ordinal" is absent in older files; the key run from "type":"event_msg" on is
 # the same everywhere. "timestamp" is always the line's first key, and it is
 # used rather than payload.completed_at because 6 of the aborts (some as recent
-# as 2026-10-05) and 21 of the completes carry no completed_at. There is no
-# error event to match: none appears in any rollout here, so a failed turn is
-# not inferred from this stream.
+# as 2026-10-05) and 21 of the completes carry no completed_at.
+#
+# A FAILED TURN (2026-12-14) has no event of its own either: it is a
+# task_complete carrying an `error` object, which a finished turn never has
+# (1893 task_completes on disk: 1849 without the key, 44 with it):
+#   "payload":{"type":"task_complete",...,"last_agent_message":null,
+#    "error":{"message":"Selected model is at capacity. Please try a different
+#    model.","codex_error_info":"server_overloaded"},...}
+# (rollout-2026-10-12T08-42-21-01a130c7…; also other, model_not_found,
+# cyber_policy). usage_limit_exceeded stays the "limit" mark; any other error
+# is "error", ended `failed` (its text: codex_limit_parse's CL_ETXT).
+#
+# A QUESTION TO MACK (request_user_input) writes no event_msg: the call is a
+# response_item function_call, and its answer the function_call_output with
+# the same call_id (rollout-2026-06-01T20-05-45-019e864b…, 03:08:58 the call,
+# 03:10:44 the answer; 0.163+ adds "status"/"id" keys before "name" and
+# "call_id", which the match below does not care about):
+#   "payload":{"type":"function_call","name":"request_user_input",
+#    "arguments":"{\"questions\":[{\"header\":…,\"question\":\"Which …?\",…",
+#    "call_id":"call_CHeX…"}
+# A call with no output and no turn end after it is an open question: the
+# mark is "ask" (cx_ts the call's second, cx_txt its first question, cleaned).
+# (`request_user_input_async` does not hold the turn: not matched.)
+#
+# Two more outputs: cx_last = the last timestamped line's second (a turn
+# still writing after its Stop: A BLOCKED STOP), cx_txt = the ask's text.
 #
 # Bounded tail, never the whole file: rollouts run to 27MB here (p90 791KB).
 # 64KB holds the end of a turn with room to spare: across the 389 rollouts here
@@ -816,21 +839,52 @@ grok_status() {
 CODEX_TAIL_BYTES=65536
 codex_tail() {
     local rp="$1" out
-    cx_mark=""; cx_ts=""
+    cx_mark=""; cx_ts=""; cx_last=""; cx_txt=""
     [ -n "$rp" ] && [ -f "$rp" ] || return 0
-    out=$(tail -c "$CODEX_TAIL_BYTES" "$rp" 2>/dev/null | awk '
+    # LC_ALL=C: the cleaner's class is bytes (a multibyte char is dropped,
+    # never half-kept). Output "mark|ts|last|txt" (txt holds no '|').
+    out=$(tail -c "$CODEX_TAIL_BYTES" "$rp" 2>/dev/null | LC_ALL=C awk '
         function ts(  t) {
             if (substr($0, 1, 14) != "{\"timestamp\":\"") return ""
             t = substr($0, 15, 19)
             return (t ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) ? t : ""
         }
-        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"")  { m = "started";  t = "" }
+        # One line, letters digits and ._:/@=+,()?!- only (safe inside a
+        # single-quoted tmux argument), at most 80 characters.
+        function clean(s) {
+            gsub(/\\[nrt]/, " ", s); gsub(/[^A-Za-z0-9 ._:\/@=+,()?!-]/, "", s)
+            gsub(/  +/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
+            if (length(s) > 80) s = substr(s, 1, 77) "..."
+            return s
+        }
+        { l = ts(); if (l != "") last = l }
+        index($0, "\"type\":\"session_meta\"") { meta = 1 }
+        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"")  { m = "started";  t = ""; ask = "" }
         index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"") {
-            m = (index($0, "\"codex_error_info\":\"usage_limit_exceeded\"") ? "limit" : "complete"); t = ts() }
-        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"")  { m = "aborted";  t = ts() }
-        END { printf "%s %s", m, t }
+            m = (index($0, "\"codex_error_info\":\"usage_limit_exceeded\"") ? "limit" \
+                 : (index($0, "\"error\":{") ? "error" : "complete")); t = ts(); ask = "" }
+        index($0, "\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"")  { m = "aborted";  t = ts(); ask = "" }
+        index($0, "\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",") \
+          && index($0, "\"name\":\"request_user_input\"") && match($0, /"call_id":"[^"]*"/) {
+            ask = substr($0, RSTART + 11, RLENGTH - 12); at = ts(); q = ""
+            p = index($0, "\\\"question\\\":\\\"")
+            if (p) { q = substr($0, p + 15, 600); e = index(q, "\\\""); if (e) q = substr(q, 1, e - 1) }
+            aq = clean(q)
+        }
+        ask != "" && index($0, "\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\"") \
+          && match($0, /"call_id":"[^"]*"/) {
+            # Answered: the turn is live (whatever start fell out of the tail).
+            if (substr($0, RSTART + 11, RLENGTH - 12) == ask) { ask = ""; m = "started"; t = "" }
+        }
+        # NO MARKER AT ALL in a tail that is not the file start (no
+        # session_meta, the first line; the first task_started follows it
+        # within ~22 KB): a turn that has written more than the tail since
+        # it started (624 of 856 real turns wrote > 64 KB) - still open.
+        END { if (ask != "") { m = "ask"; t = at } else aq = ""
+              if (m == "" && !meta && last != "") m = "started"
+              printf "%s|%s|%s|%s", m, t, last, aq }
     ')
-    cx_mark="${out%% *}"; cx_ts="${out#* }"
+    IFS='|' read -r cx_mark cx_ts cx_last cx_txt <<<"$out" || true
     return 0
 }
 # codex_tail for window $1 (rollout $2), re-read only when it can have changed.
@@ -846,19 +900,23 @@ codex_tail() {
 # window's own stamp moves independently). An entry a tick does not touch -
 # the window left running/needs-input, lost its agent, or is gone - is dropped
 # at the end of that tick (CX_USED).
-declare -A CX_PATH=() CX_TICK=() CX_MARK=() CX_TS=() CX_USED=()
+declare -A CX_PATH=() CX_TICK=() CX_MARK=() CX_TS=() CX_LAST=() CX_TXT=() CX_USED=()
 # (A third argument names another reader with codex_tail's contract:
 # copilot_tail, for a copilot window's events.jsonl. A window is one kind at a
-# time, and its path is the cache key, so the two never answer for each other.)
+# time, and its path is the cache key, so the two never answer for each other.
+# cx_last / cx_txt are codex_tail's alone: "" from any other reader.)
 codex_tail_cached() {
     local w="$1" rp="$2" fn="${3:-codex_tail}"
     CX_USED[$w]=1
     if [ "${CX_PATH[$w]:-}" = "$rp" ] && [ -f "$rp" ] \
        && ! changed_since "${CX_TICK[$w]:-}" "$rp"; then
         cx_mark="${CX_MARK[$w]}"; cx_ts="${CX_TS[$w]}"
+        cx_last="${CX_LAST[$w]:-}"; cx_txt="${CX_TXT[$w]:-}"
     else
+        cx_last=""; cx_txt=""
         "$fn" "$rp"
         CX_PATH[$w]="$rp"; CX_MARK[$w]="$cx_mark"; CX_TS[$w]="$cx_ts"
+        CX_LAST[$w]="$cx_last"; CX_TXT[$w]="$cx_txt"
     fi
     CX_TICK[$w]=$tick_no
 }
@@ -878,6 +936,25 @@ cx_after() {
     case "$e" in ''|*[!0-9]*) return 1 ;; esac
     TZ=UTC0 printf -v iso '%(%Y-%m-%dT%H:%M:%S)T' "$e" 2>/dev/null || return 1
     [[ "$cx_ts" > "$iso" ]]
+}
+# A CODEX BLOCKED STOP (2026-12-14): codex runs its Stop hooks in parallel,
+# so when chezmoi-guard's Stop blocks, the indicator's has already written
+# done (or idle, watched) for a turn that goes on - no task_complete, no new
+# prompt event. cx_cont: the rollout says the turn is still OPEN (its last
+# turn marker a task_started, or an open question) AND it wrote a line at
+# least CX_CONT_GAP s after this done/idle state's stamp. A real Stop's
+# task_complete follows it within the same moment; a stale rollout (an
+# earlier thread killed mid-turn) has no line after the stamp. Same stamp
+# rules as cx_after.
+CX_CONT_GAP=2
+cx_cont() {
+    local e iso
+    case "$cx_mark" in started|ask) ;; *) return 1 ;; esac
+    [ -n "$cx_last" ] && [ "${since#* }" = "$state" ] || return 1
+    e="${since%% *}"
+    case "$e" in ''|*[!0-9]*) return 1 ;; esac
+    TZ=UTC0 printf -v iso '%(%Y-%m-%dT%H:%M:%S)T' "$((e + CX_CONT_GAP))" 2>/dev/null || return 1
+    [[ ! "$cx_last" < "$iso" ]]
 }
 
 # COPILOT ESC MID-TURN (docs: "GitHub Copilot CLI"). Copilot fires no hook on
@@ -2841,7 +2918,11 @@ EOF
         fin=""        # the state this agent's own record says, if it disagrees
         cx_full=0     # 1 = a codex turn end after the stamp: the full write
         cx_lim=0      # 1 = that turn end was a usage limit (RATE-LIMITED AGENTS)
-        agy_act=""    # raise | clear: an agy approval wait (AGY'S STEP STORE)
+        cx_err=0      # 1 = a done/idle codex window whose turn ended on an error
+        cx_resume=0   # 1 = a done/idle codex window whose turn goes on (cx_cont)
+        agy_act=""    # raise | clear: an agy approval wait (AGY'S STEP STORE),
+                      # or a codex question (CODEX QUESTIONS, ask_dk ask)
+        ask_dk=perm   # the detail kind agy_act raises / clears
         if [ "$has_agent" = 1 ]; then
             case "$state" in
                 running)
@@ -2893,7 +2974,16 @@ EOF
                         # keeps the older rule - idle, state only - never a
                         # codex "done" it did not have.
                         case "$cx_mark" in
-                            complete|aborted|limit)
+                            ask)
+                                # CODEX QUESTIONS: an open request_user_input
+                                # is Mack's to answer - needs-input with an
+                                # `ask` detail (its first question), raised as
+                                # an agy approval wait is (two ticks, not
+                                # while he is looking at the tab).
+                                if [ "${PID_KIND[$pid]:-}" = codex ]; then
+                                    agy_act=raise; ask_dk=ask; ag_txt="${cx_txt:-question}"
+                                fi ;;
+                            complete|aborted|limit|error)
                                 if [ "$cx_mark" = complete ] && [ -n "${W_KHOLD[$win]:-}" ]; then
                                     # A codex PARENT's Stop held for its
                                     # children (EXTERNAL SUBAGENTS): its own
@@ -2921,8 +3011,16 @@ EOF
                     if [ "${PID_KIND[$pid]:-}" = codex ] && [ -n "${W_ROLL[$win]:-}" ]; then
                         codex_tail_cached "$win" "${W_ROLL[$win]}"
                         case "$cx_mark" in
-                            complete|aborted) cx_after && cx_full=1 ;;
+                            complete|aborted|error) cx_after && cx_full=1 ;;
                             limit) cx_after && cx_lim=1 ;;
+                            started)
+                                # CODEX QUESTIONS: the question this window
+                                # raised (its `ask` detail; not a raised
+                                # ask's, @agent_ask_bg) was answered and the
+                                # turn goes on: back to running.
+                                if [ "${W_DK[$win]:-}" = ask ] && [ -z "${W_ASKBG[$win]:-}" ]; then
+                                    agy_act=clear; ask_dk=ask
+                                fi ;;
                         esac
                     elif [ "${PID_KIND[$pid]:-}" = copilot ]; then
                         case "${W_REC[$win]:-}" in
@@ -2944,12 +3042,22 @@ EOF
                     # LIMIT_FRESH_STAMP s old (the Stop that just landed), so
                     # a SETTLED done/idle window reads no rollout at all; a
                     # cached look (builtin -nt) unless the file moved.
+                    # The same look finds a failed turn the Stop painted
+                    # done (an `error` task_complete written after the hook
+                    # ran: failed, cx_err) and a turn that goes on after a
+                    # blocked Stop (A CODEX BLOCKED STOP: running, cx_resume;
+                    # one still writing past this window is caught by the
+                    # indicator's heartbeat at its next tool call).
                     cx_e="${since%% *}"
                     if [ "${PID_KIND[$pid]:-}" = codex ] && [ -n "${W_ROLL[$win]:-}" ] \
                        && [ "${since#* }" = "$state" ] && [[ $cx_e =~ ^[0-9]{1,12}$ ]] \
                        && [ $((tick_now - 10#$cx_e)) -le "$LIMIT_FRESH_STAMP" ]; then
                         codex_tail_cached "$win" "${W_ROLL[$win]}"
-                        [ "$cx_mark" = limit ] && cx_recent && cx_lim=1
+                        case "$cx_mark" in
+                            limit) cx_recent && cx_lim=1 ;;
+                            error) cx_recent && cx_err=1 ;;
+                            started|ask) [ -z "${W_PAUSED[$win]:-}" ] && cx_cont && cx_resume=1 ;;
+                        esac
                     fi
                     ;;
             esac
@@ -2972,6 +3080,10 @@ EOF
             elif [ "$cx_full" = 1 ]; then
                 fin=idle
                 [ "$cx_mark" = complete ] && fin=done
+                # A turn that ended on an error (codex_tail's "error": a
+                # task_complete with an `error` object) failed: red, with the
+                # error's text, as Claude's StopFailure.
+                [ "$cx_mark" = error ] && fin=failed
                 # EXTERNAL SUBAGENTS: codex has no failure hook, so an
                 # agent-spawn (or delegated) CODEX child's aborted turn - Esc,
                 # or the error that ends a turn - is its failure, best effort:
@@ -2980,6 +3092,60 @@ EOF
                    && [ -n "${W_SPAWN[$win]:-}${W_KCHILD[$win]:-}" ]; then
                     fin=failed
                 fi
+            elif [ "$cx_err" = 1 ]; then
+                # A FAILED CODEX TURN its Stop painted done/idle (see the
+                # done|idle look): failed at once, the error's own text, the
+                # turn end's verdict `failed` (the indicator's failed path:
+                # loud, prior and holds dropped, a child's result ready).
+                codex_limit_parse "${W_ROLL[$win]}" "$tick_now"
+                # Once per turn: a failure already recorded for this turn
+                # (the indicator's Stop, or an earlier tick, then Mack
+                # looked and the tab went idle with a fresh stamp) is not
+                # written, and paged, again.
+                cx_te="${W_TEND[$win]:-}"; cx_te="${cx_te#* }"
+                if [ "$CL_ERR" = 1 ] && [ "$cx_te" != "$CL_TID failed" ]; then
+                    limit_end_cmd "$win"
+                    cx_cmd="set-option -w -t $win @agent_state failed ; set-option -w -t $win @agent_since '$tick_now failed'"
+                    for o in @agent_pending @agent_held_detail @agent_kids_hold @agent_ask_from @agent_ask_bg \
+                             @agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail; do
+                        cx_cmd+=" ; set-option -uw -t $win $o"
+                    done
+                    cx_cmd+=" ; set-option -w -t $win @agent_detail_kind fail ; set-option -w -t $win @agent_detail '${CL_ETXT:-turn failed}'"
+                    cx_cmd+=" ; set-option -w -t $win @agent_turn_result '$CL_TID loud' ; set-option -w -t $win @agent_turn_end '$tick_now $CL_TID failed'"
+                    [ -z "${W_SPAWN[$win]:-}" ] || cx_cmd+=" ; set-option -w -t $win @agent_spawn_result ready"
+                    cx_cmd+="$lim_cmd"
+                    cas_was="$state"
+                    cas_write "$win" "#{==:#{@agent_state},$cas_was}" "$cx_cmd" \
+                        && [ "$state" != "$cas_was" ] && { changed=1; state_moved=1; spawn_wake "$win"; }
+                fi
+            elif [ "$cx_resume" = 1 ] && [ -z "${W_PEND[$win]:-}" ]; then
+                # A CODEX BLOCKED STOP (cx_cont): the turn goes on, so the
+                # tab is running again - the indicator's heartbeat rule for
+                # Claude's: the blocked Stop's turn end and a child's `ready`
+                # are taken back, so the real Stop of the same turn is the
+                # one that counts. Only over the state it was read as, and
+                # never over idle + @agent_pending (a gate Mack focused: its
+                # answer is the heartbeat's to re-arm, pending consumed).
+                # A QUIET turn (`@agent_turn_result "<id> quiet …"`): its
+                # Stop restored the prior; save it again, as the
+                # heartbeat's prior_save does, so the real Stop restores it
+                # once more - copied tmux-side (-F, no user text spliced),
+                # in the same list. Idle after a paused quiet end keeps the
+                # prior it has (or idle, none).
+                cx_tr=$(tmux display-message -p -t "$win" '#{@agent_turn_result}' 2>/dev/null || true)
+                cx_pc=""
+                case "$cx_tr" in
+                    *" quiet "*)
+                        if [ "$state" = idle ] && [[ $cx_tr == *" paused" ]]; then
+                            [ -n "${W_PRIOR[$win]:-}" ] || cx_pc="set-option -w -t $win @agent_prior_state idle ; set-option -uw -t $win @agent_prior_since ; set-option -uw -t $win @agent_prior_detail_kind ; set-option -uw -t $win @agent_prior_detail ; "
+                        else
+                            cx_pc="set-option -F -w -t $win @agent_prior_state '#{@agent_state}' ; set-option -F -w -t $win @agent_prior_since '#{@agent_since}' ; set-option -F -w -t $win @agent_prior_detail_kind '#{@agent_detail_kind}' ; set-option -F -w -t $win @agent_prior_detail '#{@agent_detail}' ; "
+                        fi ;;
+                esac
+                cas_was="$state"
+                cas_write "$win" "#{&&:#{==:#{@agent_state},$cas_was},#{==:#{@agent_pending},}}" \
+                    "${cx_pc}set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running' ; set-option -uw -t $win @agent_turn_end ; set-option -uw -t $win @agent_turn_next ; set-option -uw -t $win @agent_spawn_result" \
+                    && [ "$state" != "$cas_was" ] && { changed=1; state_moved=1; }
             fi
         fi
         if [ -n "$fin" ]; then
@@ -3013,9 +3179,11 @@ EOF
                         "set-option -w -t $win @agent_state paused ; set-option -w -t $win @agent_since '$tick_now paused' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg${lim_cmd}${te_cmd} ; if-shell -F -t $win '#{?#{@agent_paused},0,1}' 'set-option -w -t $win @agent_state idle'" \
                         && [ "$state" != "$cas_was" ] && { changed=1; state_moved=1; }
                     fin="$state"
-                elif [ -n "${W_PRIOR[$win]:-}" ]; then
+                elif [ -n "${W_PRIOR[$win]:-}" ] && ! { [ "$cx_full" = 1 ] && [ "$cx_mark" = error ]; }; then
                     # An agent-originated turn ended here (its work drained, Esc,
                     # a missed Stop, a codex turn end): restore, never tint.
+                    # (Not a codex error: a failure is never quiet, as the
+                    # indicator's failed path drops the prior.)
                     if prior_restore "$win" "$wac" "$state"; then
                         changed=1; state_moved=1; since="$r_since"; fin="$r_state"
                         W_PRIOR[$win]=""
@@ -3033,6 +3201,14 @@ EOF
                     [ "$cx_seen" = 1 ] && cx_cmd+=" ; set-option -w -t $win @agent_seen_at $tick_now"
                     if [ "$cx_mark" = complete ]; then
                         cx_cmd+=" ; set-option -w -t $win @agent_detail_kind done ; set-option -w -t $win @agent_detail 'turn finished'"
+                    elif [ "$cx_mark" = error ]; then
+                        # Its text from the one extractor (agent-core-lib's
+                        # codex_limit_parse), held to a quote-free charset.
+                        codex_limit_parse "${W_ROLL[$win]}" "$tick_now"
+                        cx_cmd+=" ; set-option -w -t $win @agent_detail_kind fail ; set-option -w -t $win @agent_detail '${CL_ETXT:-turn failed}'"
+                        for o in @agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail; do
+                            cx_cmd+=" ; set-option -uw -t $win $o"
+                        done
                     elif [ "$fin" = failed ]; then
                         cx_cmd+=" ; set-option -w -t $win @agent_detail_kind fail ; set-option -w -t $win @agent_detail 'turn aborted'"
                     else
@@ -3091,6 +3267,14 @@ EOF
         # The detail rides in the command string, so ag_txt is held
         # (agy_status) to letters, digits, space and ._/:@=+,()- - no quote,
         # `#`, `;`, `$`, `\` or brace can reach tmux's parser.
+        #   CODEX QUESTIONS (2026-12-14) ride the same two-tick raise/clear:
+        # an open request_user_input in the rollout (codex_tail's "ask") is
+        # a needs-input with an `ask` detail (ask_dk; its first question,
+        # codex_tail's clean() charset, the same as ag_txt's) and asker main,
+        # so the answer's own tool event re-arms it as a Claude
+        # AskUserQuestion's does; the turn going on without one (started,
+        # no question open) clears it. Codex fires no PermissionRequest for
+        # a question, so this is the only way it reaches the tab.
         [ "$agy_act" = raise ] && viewed_now "$wac" && agy_act=""
         if [ -n "$agy_act" ]; then
             n=0
@@ -3102,10 +3286,10 @@ EOF
                 if [ "$agy_act" = raise ]; then
                     ag_d="${ag_txt:-tool approval}"
                     cas_write "$win" "#{==:#{@agent_state},running}" \
-                        "set-option -w -t $win @agent_state needs-input ; set-option -w -t $win @agent_since '$tick_now needs-input' ; set-option -w -t $win @agent_detail_kind perm ; set-option -w -t $win @agent_detail '$ag_d' ; set-option -w -t $win @agent_ask_from main ; set-option -uw -t $win @agent_ask_bg" \
+                        "set-option -w -t $win @agent_state needs-input ; set-option -w -t $win @agent_since '$tick_now needs-input' ; set-option -w -t $win @agent_detail_kind $ask_dk ; set-option -w -t $win @agent_detail '$ag_d' ; set-option -w -t $win @agent_ask_from main ; set-option -uw -t $win @agent_ask_bg" \
                         && [ "$state" = needs-input ] && { changed=1; state_moved=1; }
                 else
-                    cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{==:#{@agent_detail_kind},perm}}" \
+                    cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{==:#{@agent_detail_kind},$ask_dk}}" \
                         "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running' ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg" \
                         && [ "$state" = running ] && { changed=1; state_moved=1; }
                 fi
@@ -3293,7 +3477,7 @@ EOF
     # codex_tail_cached); a window that comes back reads afresh.
     for win in "${!CX_PATH[@]}"; do
         [ -n "${CX_USED[$win]:-}" ] && continue
-        unset 'CX_PATH[$win]' 'CX_TICK[$win]' 'CX_MARK[$win]' 'CX_TS[$win]'
+        unset 'CX_PATH[$win]' 'CX_TICK[$win]' 'CX_MARK[$win]' 'CX_TS[$win]' 'CX_LAST[$win]' 'CX_TXT[$win]'
     done
     CX_USED=()
     # The same for grok_status's per-window events answers.

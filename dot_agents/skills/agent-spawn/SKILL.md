@@ -1,6 +1,6 @@
 ---
 name: agent-spawn
-description: Start another coding agent (Claude, Codex, OpenCode, Grok, Copilot, agy or abby) as a CHILD in its own background tmux tab, then wait for it, read its result, follow up, cancel it, or adopt/detach an existing tab as a child (or resume a closed Claude session as one), with the `agent-spawn` CLI or the tmux MCP tools (spawn_subagent, wait_subagents, subagent_result, send_subagent, list_subagents, cancel_subagent, adopt_subagent, detach_subagent). Load when you want a tab subagent, an external subagent, a child agent, "another harness" or "a codex/opencode/grok/copilot/agy agent" to do a piece of work; when a message starting `[agent-spawn] s-…` arrives (a child finished, asks, or closed); when your prompt starts `[task from @… · agent-spawn s-…]` (you ARE a child); or when Mack says child, kids, ↳ or subagent tab.
+description: Start another coding agent (Claude, Codex, OpenCode, Grok, Copilot, agy or abby) as a CHILD in its own background tmux tab, then wait for it, read its result, follow up, cancel it, or adopt/detach an existing tab as a child (or resume a closed Claude or Codex session as one), with the `agent-spawn` CLI or the tmux MCP tools (spawn_subagent, wait_subagents, subagent_result, send_subagent, list_subagents, cancel_subagent, adopt_subagent, detach_subagent). Load when you want a tab subagent, an external subagent, a child agent, "another harness" or "a codex/opencode/grok/copilot/agy agent" to do a piece of work; when a message starting `[agent-spawn] s-…` arrives (a child finished, asks, or closed); when your prompt starts `[task from @… · agent-spawn s-…]` (you ARE a child); or when Mack says child, kids, ↳ or subagent tab.
 ---
 
 # Tab subagents (agent-spawn)
@@ -89,7 +89,7 @@ through OpenCode.
 | `cancel_subagent {id, close?}` | `agent-spawn cancel ID [--close]`, `agent-spawn close ID` |
 | `adopt_subagent {pane, task?}` | `agent-spawn adopt PANE [--task T] [--force]` |
 | `detach_subagent {id}` | `agent-spawn detach ID\|PANE` |
-| (none: CLI only) | `agent-spawn spawn --resume CLAUDE_SESSION_ID [-- PROMPT]` |
+| (none: CLI only) | `agent-spawn spawn --resume SESSION_ID [--harness codex] [-- PROMPT]` |
 | (whoami also says whose subagent you are) | `agent-spawn whoami` |
 
 `--auto`, `--space` and `--force` exist only on the CLI: `spawn_subagent` has
@@ -259,12 +259,16 @@ there is. Ignore other dirty paths.
   (12); `send`/`cancel`/`close` refuse it.
   Run by the parent, by the child itself (cut yourself loose), or by Mack
   from a shell. Adopting it again makes a new record.
-- **Resume** a closed Claude session as your child (`agent-spawn spawn
-  --resume SESSION_ID [-- PROMPT]`, Claude only, CLI only): the tab runs
-  `claude --resume ID` in the session's own directory. With no prompt
-  nothing is sent (wait returns `done` with the session's last reply); a
-  prompt is wrapped and sent as its first new message. Refused when a live
-  tab already runs that session, or for an unknown id.
+- **Resume** a closed Claude or Codex session as your child (`agent-spawn
+  spawn --resume SESSION_ID [--harness codex] [-- PROMPT]`, CLI only): the
+  tab runs `claude --resume ID` (Codex: `codex resume ID` through the
+  wrapper) in the session's own directory (Codex: the one it last ran in).
+  Without --harness it picks the harness whose transcript has that id
+  (Claude first, then a Codex rollout under ~/.codex/sessions). With no
+  prompt nothing is sent (wait returns `done` with the session's last
+  reply); a prompt is wrapped and sent as its first new message. Refused
+  when a live tab or process already runs that session, for an unknown id,
+  or for any other harness.
 
 ## Limits and refusals (exit 13)
 

@@ -1,0 +1,148 @@
+#!/usr/bin/env -S python3 -I -S
+"""codex-progress-hook: Codex's side of the progress hooks (tmux-mcp,
+src/progress-hooks.ts), the same ones Claude Code reaches over HTTP.
+
+Registered in ~/.codex/hooks.json as `codex-progress-hook <EventName>` on
+UserPromptSubmit, PreToolUse, PostToolUse, Stop, SubagentStart, SubagentStop
+and SessionEnd.
+Reads Codex's hook JSON on stdin, posts it to the tmux MCP server's
+/hooks/progress marked `"harness": "codex"` (the server translates Codex's
+tool names and its per-call PostToolUse), and prints the server's answer
+only when it is something Codex takes from that event:
+
+  PreToolUse        {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                     "permissionDecision": "deny", "permissionDecisionReason": R}}
+                    (one refused call when a progress reminder went unanswered)
+  PostToolUse,      {"hookSpecificOutput": {"hookEventName": E,
+  UserPromptSubmit   "additionalContext": C}}   (the reminder, a subagent relay)
+  anything else     nothing (Stop is never blocked)
+
+FAILS OPEN, always: server down, slow (the whole run is capped at
+DEADLINE_S), an answer that is not one of the above, a bad or oversized
+stdin, any error at all: exit 0 with no output, so Codex goes on as if the
+hook were not there.
+
+Env: CODEX_PROGRESS_HOOK_URL (default http://127.0.0.1:$TMUX_MCP_PORT/hooks/progress,
+port 7998); CODEX_PROGRESS_HOOK_OFF=1 does nothing at all.
+"""
+import json
+import os
+import signal
+import sys
+
+DEADLINE_S = 0.8      # the whole run, connect to answer
+SOCK_S = 0.6          # each socket operation
+BODY_MAX = 1024 * 1024
+EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd", "SubagentStart", "SubagentStop")
+
+
+class Late(Exception):
+    pass
+
+
+def on_alarm(signum, frame):
+    raise Late()
+
+
+def answer_for(ev, out):
+    """What Codex may be given for event ev, from the server's answer, or None."""
+    if not isinstance(out, dict) or set(out) != {"hookSpecificOutput"}:
+        return None
+    h = out["hookSpecificOutput"]
+    if not isinstance(h, dict) or h.get("hookEventName") != ev:
+        return None
+    if ev == "PreToolUse":
+        r = h.get("permissionDecisionReason")
+        if h.get("permissionDecision") == "deny" and isinstance(r, str) and r.strip() and set(h) == {
+                "hookEventName", "permissionDecision", "permissionDecisionReason"}:
+            return {"hookSpecificOutput": {"hookEventName": ev, "permissionDecision": "deny",
+                                           "permissionDecisionReason": r}}
+        return None
+    if ev in ("PostToolUse", "UserPromptSubmit"):
+        c = h.get("additionalContext")
+        if isinstance(c, str) and c.strip() and set(h) == {"hookEventName", "additionalContext"}:
+            return {"hookSpecificOutput": {"hookEventName": ev, "additionalContext": c}}
+    return None
+
+
+def drain(f):
+    """Read stdin to its end (within the deadline), so Codex's write of an
+    oversized payload never meets a closed pipe."""
+    while f.read(65536):
+        pass
+
+
+def main(argv):
+    """The answer to print for this event (bytes), or None."""
+    if os.environ.get("CODEX_PROGRESS_HOOK_OFF") == "1":
+        drain(sys.stdin.buffer)
+        return None
+    raw = sys.stdin.buffer.read(BODY_MAX + 1)
+    if len(raw) > BODY_MAX:
+        drain(sys.stdin.buffer)
+        return None
+    if not raw:
+        return None
+    body = json.loads(raw)
+    if not isinstance(body, dict):
+        return
+    ev = body.get("hook_event_name")
+    if not isinstance(ev, str) or not ev:
+        ev = argv[1] if len(argv) > 1 else ""
+    if ev not in EVENTS:
+        return
+    body["hook_event_name"] = ev
+    body["harness"] = "codex"
+    data = json.dumps(body, separators=(",", ":")).encode()
+    if len(data) > BODY_MAX:
+        return
+    url = os.environ.get("CODEX_PROGRESS_HOOK_URL") or (
+        "http://127.0.0.1:%s/hooks/progress" % (os.environ.get("TMUX_MCP_PORT") or "7998"))
+    from urllib.parse import urlsplit
+    import http.client
+    u = urlsplit(url)
+    if u.scheme != "http" or not u.hostname:
+        return
+    port = u.port or 80
+    conn = http.client.HTTPConnection(u.hostname, port, timeout=SOCK_S)
+    try:
+        # Host must be 127.0.0.1:<port> or localhost:<port> (the server's DNS-rebinding check).
+        conn.request("POST", (u.path or "/") + (("?" + u.query) if u.query else ""), body=data,
+                     headers={"Content-Type": "application/json", "Host": "%s:%d" % (u.hostname, port)})
+        r = conn.getresponse()
+        text = r.read(BODY_MAX + 1) if r.status == 200 else b""
+    finally:
+        conn.close()
+    if not text or len(text) > BODY_MAX:
+        return
+    out = answer_for(ev, json.loads(text))
+    return None if out is None else (json.dumps(out) + "\n").encode()
+
+
+def emit(b):
+    """Write all of b to stdout; called with the alarm cancelled, so the
+    answer goes out whole or (on a write error) not at all past that point."""
+    while b:
+        b = b[os.write(1, b):]
+
+
+if __name__ == "__main__":
+    answer = None
+    try:
+        signal.signal(signal.SIGALRM, on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, DEADLINE_S)
+        answer = main(sys.argv)
+    except BaseException:
+        answer = None
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        except BaseException:
+            answer = None  # can't be sure no alarm is pending: print nothing
+    if answer:
+        try:
+            emit(answer)
+        except BaseException:
+            pass
+    os._exit(0)

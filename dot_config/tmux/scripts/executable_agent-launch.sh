@@ -19,8 +19,9 @@
 #                                           popup: ⏎ / a letter, as ⌘R);
 #                                           refused, with a toast, in a hidden
 #                                           session (@space_hidden), as ⌘R is;
-#                                           claude from a desk tab (pane in
-#                                           ~/desk) is desk-new.sh --switch,
+#                                           any agent with hooks from a desk
+#                                           tab (pane in ~/desk) is
+#                                           desk-new.sh --switch --agent ID,
 #                                           as ⌘R there
 #   agent-launch.sh pick [--print] [--after PID] LETTER CLIENT PANE
 #                                           the same agent, ⌘⇧R's space picker
@@ -36,11 +37,27 @@
 #                                           agent ID, born the agent's way;
 #                                           prints the new window id (space.sh
 #                                           new-tab calls this for SPACE_LAUNCH)
+#   agent-launch.sh default [TARGET]        the DEFAULT agent's id (below), as
+#                                           TARGET (a pane) reads it; none: -g
+#   agent-launch.sh go-default [--replace] CLIENT PANE
+#                                           `go` with the default agent's
+#                                           letter (⌘R / ⌘⌥R when the default
+#                                           is not claude). --replace: then
+#                                           close PANE's window, unless it is
+#                                           a space's home (⌘⌥R: prefix C-k);
+#                                           never through the desk
+#   agent-launch.sh autostart ID [WORD]     "KIND<US>HARNESS<US>LINE": the
+#                                           ZSH_AUTOSTART line that starts
+#                                           agent ID, with the shell word WORD
+#                                           (verbatim, e.g. "$(cmd)") as its
+#                                           first prompt (the prompt column);
+#                                           exit 1 for an agent with no hooks
+#                                           or no prompt (space.sh ask-claude)
 #   agent-launch.sh start [--switch] [--client CLIENT] [--prompt-file F]
 #                         [--agent ID] SPACE DIR
 #                                           THE DETACHED LAUNCH PATH (desk-new.sh,
-#                                           later `route`): agent ID (default
-#                                           claude) in a new tab at the END of
+#                                           later `route`): agent ID (default:
+#                                           the DEFAULT agent) in a new tab at the END of
 #                                           space SPACE (a name or $id; never a
 #                                           hidden session), cwd DIR, in the
 #                                           BACKGROUND: new-window -d, so no
@@ -51,7 +68,9 @@
 #                                           id. Exit 0 ok, 1 failed (said on
 #                                           stderr), 2 usage. Works outside
 #                                           tmux too (the notch): then the
-#                                           default server.
+#                                           default server. A hookless agent
+#                                           opens unborn (a harness-marked
+#                                           shell, as `go`), and no prompt.
 #
 # START'S PROMPT is handed over by FILE, never on a tmux or shell command line
 # and never pasted: F is copied (0600) to PROMPT_DIR (the caller may delete F
@@ -113,6 +132,15 @@
 # rows (agent-ui launch.rs parse_agents). @launch_count: how many, the
 # popup's height (spaces.conf's User27 / User28). Each written only when it
 # changed.
+#
+# THE DEFAULT AGENT: the global tmux option @agent_default, an id of the
+# table (claude, codex, ...), is what every "start the agent" path starts when
+# none is named: ⌘R / ⌘⌥R (spaces.conf, tmux.conf: their in-tmux claude list
+# while @agent_default_claude says so, else `go-default`), ⌘⇧R's picker and
+# its ^N ask (space.sh), desk tabs (desk-new.sh, through `start`) and route.
+# Unset or empty: claude, exactly as before. Resolved HERE only (default_id):
+# an id with no row, no hooks (cursor, aider: nothing could be born or
+# prompted) or not installed falls back to claude, with a word on stderr.
 #
 # Messages go to the client that pressed the key through notify.sh
 # (@notify_sh; tests point it at a stand-in): `launch: agy not installed`
@@ -183,6 +211,46 @@ row_by() {
 installed() {
   local PATH="$DETECT_PATH"
   command -v "${1%% *}" >/dev/null 2>&1
+}
+
+# ready ID: a cheap check that agent ID can work at all, never running it:
+# codex needs its login (auth.json under ${CODEX_HOME:-~/.codex}). Agents with
+# no such check: ready.
+ready() {
+  case "$1" in
+    codex) [[ -f "${CODEX_HOME:-$DETECT_HOME/.codex}/auth.json" ]] ;;
+    *) return 0 ;;
+  esac
+}
+
+# default_id [TARGET]: the DEFAULT agent's id on stdout (the header's THE
+# DEFAULT AGENT), never empty: claude when @agent_default is unset or empty,
+# or names no row, a hookless one, one not installed or one not ready (logged
+# out); those say so on stderr. TARGET (a pane, or `$SID:`): the option as a
+# format there resolves it, pane → window → session → global, exactly as
+# ⌘R's binding reads it; none: the global value only (`set -g`).
+# Run it in $( ): row_by sets the R_* globals.
+default_id() {
+  local want
+  if [[ -n "${1:-}" ]]; then
+    want="$(t display-message -p -t "$1" '#{@agent_default}' 2>/dev/null)"
+  else
+    want="$(t show -gqv @agent_default 2>/dev/null)"
+  fi
+  want="${want//[[:space:]]/}"
+  if [[ -z "$want" || "$want" == claude ]]; then printf 'claude\n'; return 0; fi
+  if ! row_by 1 "$want"; then
+    echo "agent-launch: @agent_default '$want' is no agent here; claude instead" >&2
+  elif [[ "$R_KIND" == - ]]; then
+    echo "agent-launch: @agent_default '$want' has no hooks; claude instead" >&2
+  elif ! installed "$R_CMD"; then
+    echo "agent-launch: @agent_default '$want' is not installed; claude instead" >&2
+  elif ! ready "$R_ID"; then
+    echo "agent-launch: @agent_default '$want' is not logged in; claude instead" >&2
+  else
+    printf '%s\n' "$R_ID"; return 0
+  fi
+  printf 'claude\n'
 }
 
 # The installed set as @launch_agents spells it.
@@ -295,25 +363,54 @@ cmd_go() {
   # A hidden session (@space_hidden: agents, stash, a popup's...) is no
   # space: no tab grows there (⌘R refuses the same, spaces.conf's prefix k;
   # the User27 binding refuses before the popup, this is the backstop).
-  [[ "$hidden" == 1 ]] && { say "$client" warn "not a space · no new tab here"; return 0; }
-  # Claude from a DESK tab (its pane in ~/desk or under it, the desk test;
-  # DESK_DIR in tests, as desk-new.sh's): a new desk tab through
-  # desk-new.sh (@desk_sh), exactly as ⌘R does there.
+  # Not for go-default (GO_DEFAULT): ⌘R / ⌘⌥R's own lists never refused
+  # here (spaces.conf's k refuses before it runs; C-k and the spaces-off
+  # keys never did), and go-default keeps their behaviour.
+  ((GO_DEFAULT == 0)) && [[ "$hidden" == 1 ]] && { say "$client" warn "not a space · no new tab here"; return 0; }
+  # Any agent with hooks from a DESK tab (its pane in ~/desk or under it, the
+  # desk test; DESK_DIR in tests, as desk-new.sh's): a new desk tab of that
+  # agent through desk-new.sh --agent (@desk_sh), exactly as ⌘R does there,
+  # so it is born at the end of main and its desk-sweep timer armed. A
+  # hookless one (cursor, aider: never born, nothing the sweep would close) opens beside, as
+  # anywhere. Not for --replace (⌘⌥R): that one replaces THIS tab in place.
   local desk_dir="${DESK_DIR:-$HOME/desk}" desk
   local -a dcmd
-  if [[ "$R_ID" == claude ]] && [[ "$pcwd" == "$desk_dir" || "$pcwd" == "$desk_dir"/* ]]; then
+  if ((GO_REPLACE == 0)) && [[ "$R_KIND" != - ]] && [[ "$pcwd" == "$desk_dir" || "$pcwd" == "$desk_dir"/* ]]; then
     desk="$(t show -gqv @desk_sh 2>/dev/null)"
     [[ -n "$desk" ]] || desk="$HOME/.config/tmux/scripts/desk-new.sh"
     read -ra dcmd <<<"$desk"
     if [[ ! -x "${dcmd[0]}" && -f "${dcmd[0]}" ]]; then dcmd=(bash "${dcmd[@]}"); fi
-    "${dcmd[@]}" --switch ${client:+--client "$client"} </dev/null >/dev/null 2>&1
+    "${dcmd[@]}" --switch ${client:+--client "$client"} --agent "$R_ID" </dev/null >/dev/null 2>&1
     focus
     return 0
   fi
   [[ -d "$dir" ]] || dir="$HOME"
   new="$(open_window "$wid" "$dir")" || { say "$client" error "could not open $R_ID"; return 0; }
   [[ -n "$client" ]] && t switch-client -c "$client" -t "$new" 2>/dev/null
+  # ⌘⌥R: the new tab takes this one's place; a space's home stays (as
+  # spaces.conf's own C-k list: home only gets a tab beside it).
+  if ((GO_REPLACE)) && [[ "$(t display-message -p -t "$wid" '#{@space_home}' 2>/dev/null)" != 1 ]]; then
+    t kill-window -t "$wid" 2>/dev/null
+  fi
   focus
+}
+GO_REPLACE=0 GO_DEFAULT=0
+
+# go-default [--replace] CLIENT PANE: `go` with the DEFAULT agent's letter,
+# @agent_default read at PANE as the key's binding reads it. A fallback
+# (default_id's word on stderr) is said to CLIENT, then claude opens anyway.
+cmd_go_default() {
+  GO_DEFAULT=1
+  [[ "${1:-}" == --replace ]] && { GO_REPLACE=1; shift; }
+  local client="${1:-}" pane="${2:-}" id why
+  why="$(mktemp "${TMPDIR:-/tmp}/agent-launch-default.XXXXXX" 2>/dev/null)" || why=/dev/null
+  id="$(default_id "$pane" 2>"$why")"
+  if [[ "$why" != /dev/null ]]; then
+    [[ -s "$why" ]] && say "$client" warn "$(sed -n '1s/^agent-launch: //p' "$why")"
+    rm -f -- "$why"
+  fi
+  row_by 1 "$id" || return 0
+  cmd_go "$R_KEY" "$client" "$pane"
 }
 
 # wait_gone PID: until PID has exited (at most 3 s), then a beat for tmux to
@@ -386,9 +483,14 @@ keep_prompt() {
 # PATH as its first prompt (AGENT_ARGS's prompt column). Fails for an agent
 # that takes none.
 prompt_auto() {
-  local pf mf arg
+  prompt_word "\"\$(<$(sq "$1"))\""
+}
+
+# prompt_word WORD: the same, with the shell word WORD (already quoted for
+# the shell, put in verbatim) as the prompt.
+prompt_word() {
+  local pf mf arg="$1"
   read -r pf mf <<<"$(args_of "$R_ID")"
-  arg="\"\$(<$(sq "$1"))\""
   case "$pf" in
     -) return 1 ;;
     --) printf '%s -- %s' "$R_CMD" "$arg" ;;
@@ -397,8 +499,23 @@ prompt_auto() {
   esac
 }
 
+# autostart ID [WORD]: "KIND<US>HARNESS<US>LINE" for agent ID (the header's
+# list). Only an agent with hooks (one a birth can take over); with WORD,
+# only one that takes a launch prompt.
+cmd_autostart() {
+  local id="${1:-}" line
+  row_by 1 "$id" || { echo "agent-launch: no agent '$id'" >&2; return 1; }
+  [[ "$R_KIND" != - ]] || { echo "agent-launch: $id has no hooks" >&2; return 1; }
+  if (($# >= 2)); then
+    line="$(prompt_word "$2")" || { echo "agent-launch: $id takes no launch prompt" >&2; return 1; }
+  else
+    line="$R_CMD"
+  fi
+  printf '%s%s%s%s%s\n' "$R_KIND" "$US" "$R_HARNESS" "$US" "$line"
+}
+
 cmd_start() {
-  local switch=0 client="" pfile="" agent=claude
+  local switch=0 client="" pfile="" agent=""
   while (($#)); do
     case "$1" in
       --switch) switch=1; shift ;;
@@ -418,12 +535,7 @@ cmd_start() {
   done
   (($# == 2)) && [[ -n "$1" && -n "$2" ]] || { start_err "usage: start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR"; return 2; }
   local space="$1" dir="$2"
-  row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
-  # A hookless agent is not born an agent (the table's notes): not this path.
-  [[ "$R_KIND" != - ]] || { start_err "$agent has no hooks"; return 1; }
-  installed "$R_CMD" || { start_err "$agent not installed"; return 1; }
-  # Absolute, not symlink-resolved: the title rule compares it with $HOME/desk.
-  dir="$(cd -- "$dir" 2>/dev/null && pwd)" || { start_err "not a directory: $2"; return 1; }
+  [[ -z "$agent" ]] || row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
 
   local q="$space" sid hid name
   [[ "$q" == \$* ]] || q="=$q"
@@ -431,7 +543,19 @@ cmd_start() {
   [[ "$sid" == \$* ]] || { start_err "no space '$space'"; return 1; }
   [[ "$hid" != 1 ]] || { start_err "'$name' is not a space (hidden session)"; return 1; }
 
+  # No --agent: the DEFAULT agent, as SPACE reads @agent_default (a fallback
+  # says why on stderr, then goes on).
+  [[ -n "$agent" ]] || agent="$(default_id "$sid:")"
+  row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
+  installed "$R_CMD" || { start_err "$agent not installed"; return 1; }
+  # Absolute, not symlink-resolved: the title rule compares it with $HOME/desk.
+  dir="$(cd -- "$dir" 2>/dev/null && pwd)" || { start_err "not a directory: $2"; return 1; }
+
+  # A hookless agent (cursor, aider: the table's notes) is not born an
+  # agent: a shell tab marked with its harness, as `go` opens one (its line
+  # unsets the mark when it exits). Such an agent takes no launch prompt.
   local auto="$R_CMD" kept
+  [[ "$R_KIND" != - ]] || auto="{ $R_CMD; } always { tmux set-option -uw -t \"\$TMUX_PANE\" @agent_harness 2>/dev/null; }"
   if [[ -n "$pfile" ]]; then
     [[ -f "$pfile" && -r "$pfile" ]] || { start_err "cannot read prompt file: $pfile"; return 1; }
     # grep: 0 some text, 1 blank (no prompt), anything else an error (never
@@ -448,8 +572,8 @@ cmd_start() {
   fi
 
   # Call 1: the tab. Call 2 (below): its birth, aimed at its window ID.
-  local birth bf wid
-  birth="$(t show -gqv @agent_birth 2>/dev/null)"
+  local birth="" bf wid
+  [[ "$R_KIND" == - ]] || birth="$(t show -gqv @agent_birth 2>/dev/null)"
   wid="$(t new-window -d -a -t "$sid:{end}" -c "$dir" -e "ZSH_AUTOSTART=$auto" -P -F '#{window_id}' 2>/dev/null)"
   wid="${wid%%$'\n'*}"
   [[ "$wid" == @* ]] || { start_err "could not open a tab in '$name'"; return 1; }
@@ -477,7 +601,7 @@ cmd_start() {
   printf '%s\n' "$wid"
 }
 
-[[ -n "${TMUX:-}${LAUNCH_TMUX_BIN:-}" ]] || [[ "${1:-}" == list || "${1:-}" == table || "${1:-}" == start ]] || {
+[[ -n "${TMUX:-}${LAUNCH_TMUX_BIN:-}" ]] || [[ "${1:-}" == list || "${1:-}" == table || "${1:-}" == start || "${1:-}" == default || "${1:-}" == autostart ]] || {
   echo "agent-launch: not inside tmux" >&2
   exit 1
 }
@@ -489,11 +613,14 @@ case "${1:-}" in
   list) cmd_list ;;
   table) cmd_table ;;
   go) shift; cmd_go "$@"; exit 0 ;;
+  go-default) shift; cmd_go_default "$@"; exit 0 ;;
   pick) shift; cmd_pick "$@"; exit 0 ;;
   open) shift; cmd_open "$@" ;;
+  default) shift; default_id "${1:-}" ;;
+  autostart) shift; cmd_autostart "$@" ;;
   start) shift; cmd_start "$@" ;;
   *)
-    echo "usage: agent-launch.sh refresh | list | table | go LETTER CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR" >&2
+    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR" >&2
     exit 2
     ;;
 esac

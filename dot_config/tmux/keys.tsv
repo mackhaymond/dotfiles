@@ -31,7 +31,7 @@ Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
-Jump	⌥W /	New desk tab: Claude in main, at ~/desk	jump	/	one-off asks, from any space
+Jump	⌥W /	New desk tab: default agent in main, at ~/desk	jump	/	one-off asks, from any space · Claude unless @agent_default
 Jump	⌥W -	Settle this done agent or shell: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, home, kids busy; a kept tab asks first (s: let it go and settle · k: keep), so does a shell running a command (s: settle anyway · k: keep) · nothing returned, inbox view: lands where you came from, else the next row
 Jump	⌥W .	Next returned agent (done, unseen), any space	jump	.	oldest first
 Jump	⌥W ⇥	Overview: every agent, what it's doing, ETR and %	jump	Tab	←→↑↓ ⇥ move · a-z selects · ⏎ jumps · / routes · ⇧X cleans leftovers · esc or ⌥W ⇥ closes · LEFTOVERS and the MACHINE line (cpu · mem · battery) at the bottom
@@ -43,7 +43,7 @@ Jump	⌥W ,	Sleep this agent tab; on a sleeping one, wake it	jump	,	asleep: its 
 Jump	⌘ + ⌘	Appshot: front window into your agent tab's box			unsent; from a shell, the agent tab you were last in; any app (CuaNotch)
 Jump	⇧ + ⌘ + ⌘	Appshot into a new desk tab			unsent; your next ⇧⌥ talks into it and sends (CuaNotch)
 Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels · within 30 min of a ⇧ + ⌘ + ⌘ shot: into that tab, sent with the shot · the window you were on, and any you switch to while holding, go along as screenshots
-Jump	hyper + ␣	New desk tab, and go to it, from any app			Claude at ~/desk in main, like ⌥W /; WezTerm comes forward on it (CuaNotch)
+Jump	hyper + ␣	New desk tab, and go to it, from any app			the default agent at ~/desk in main, like ⌥W /; WezTerm comes forward on it (CuaNotch)
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
 Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 letters
@@ -61,13 +61,13 @@ Move around	⌃S D	Back to where the ⌥S run began	prefix	D
 Move around	hyper ×2	Flip to the previous tab, any space			or right ⇧ ×2 (Karabiner)
 
 Tabs	⌘T	New shell tab, this folder	prefix	c	⌃S c
-Tabs	⌘R	New claude tab, this folder	prefix	k	⌃S k · on a desk tab: a new desk tab (as ⌥W /) · refused in a hidden session
+Tabs	⌘R	New default-agent tab, this folder	prefix	k	⌃S k · claude unless @agent_default (set it with `tmux set -g @agent_default codex`) · on a desk tab: a new desk tab (as ⌥W /) · refused in a hidden session
 Tabs	⌘⇧T	New shell tab in a space… (picker)	prefix	C-t	⌃S ⌃T
-Tabs	⌘⇧R	New claude tab in a space… (picker)	prefix	K	⌃S K
-Tabs	⌘E	New agent tab, this folder… (launcher)	root	User27	⌘E ⏎ = claude, as ⌘R (on a desk tab: a new desk tab) · refused in a hidden session
+Tabs	⌘⇧R	New default-agent tab in a space… (picker)	prefix	K	⌃S K · claude unless @agent_default
+Tabs	⌘E	New agent tab, this folder… (launcher)	root	User27	⌘E ⏎ = the default agent (preselected), as ⌘R (on a desk tab: a new desk tab) · refused in a hidden session
 Tabs	⌘⇧E	New agent tab in a space… (launcher, picker)	root	User28	the agent, then ⌘⇧R's picker
 Tabs	⌘⌥T	Replace this tab with a fresh shell	prefix	R	⌃S R
-Tabs	⌘⌥R	Replace this tab with claude	prefix	C-k	⌃S ⌃K
+Tabs	⌘⌥R	Replace this tab with the default agent	prefix	C-k	⌃S ⌃K · claude unless @agent_default
 Tabs	⌃⌘T	New nushell tab	prefix	N	⌃S N
 Tabs	⌘W	Close tab (y/n; refused on home)	prefix	x	⌃S x · a parent asks: + children / keep / cancel · inbox view: lands where you came from (else the next row), never asks to close the space
 Tabs	⌘⇧W	Close tab, no y/n	prefix	C-l	⌃S ⌃L · a parent still asks about its children · inbox view: lands as ⌘W does

@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -726,6 +727,22 @@ class OnAServer(ServerBase):
         self.assertEqual((e["tool"], e["session_id"]), ("codex", CODEX_SID))
         self.assertIn(f"resume '{CODEX_SID}'", e["cmd"])
 
+    def test_a_codex_pin_resumes_on_the_model_and_effort_it_last_ran_on(self):
+        # Its rollout's last turn_context, not the config default: a pin (a
+        # park, a snooze) brings it back as it was.
+        d = Path(self.tmp, ".codex", "sessions", "2026", "12", "01")
+        d.mkdir(parents=True)
+        (d / f"rollout-2026-12-01T00-00-00-{CODEX_SID}.jsonl").write_text("".join(
+            json.dumps(x, separators=(",", ":")) + "\n" for x in (
+                {"type": "session_meta", "payload": {"id": CODEX_SID}},
+                {"type": "turn_context", "payload": {"model": "gpt-6-luna", "effort": "low"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.1-sol", "effort": "high"}})))
+        pane, pid = self.tab("exec sleep 6003")
+        self.tracker(pid, pane)
+        e = self.pinned(pane)
+        self.assertTrue(e["cmd"].endswith(f" -m 'gpt-6.1-sol' -c 'model_reasoning_effort=high' resume '{CODEX_SID}'"),
+                        e["cmd"])
+
     def test_codex_tied_by_session_tags_or_argv(self):
         tags = Path(self.tmp, ".codex", "session-tags.jsonl")
         tags.parent.mkdir()
@@ -794,6 +811,69 @@ class OnAServer(ServerBase):
         self.assertEqual(len(self.windows()), len(before) + 1)
         self.assertEqual(self.ids(), [])
         self.assertNotIn("_session-live", calls.read_text() if calls.exists() else "")
+
+    def test_reopen_never_starts_a_codex_session_twice(self):
+        # Codex resumes by a positional: `codex [options] resume [options]
+        # SID`, read only where codex is the command (itself, or run by node,
+        # bun, a shell, or python on codex-max-context.py launch), as
+        # agent-spawn's codex_resumed_ids reads it.
+        live = "0e3c1f9a-5555-4222-8333-123456789abc"
+        sleeper = Path(self.tmp, "bin-codex")
+        sleeper.mkdir()
+        for name in ("codex", "codex.js", "codex-max-context.py"):
+            Path(sleeper, name).write_text("import time; time.sleep(60)\n")
+        code = "__import__('time').sleep(60)"
+        cx, mcx = str(Path(sleeper, "codex")), str(Path(sleeper, "codex-max-context.py"))
+        cases = (
+            (("codex", "-c", code, "resume", live), True),          # codex itself (-c takes a value)
+            (("/opt/bin/codex", "-u", "-c", code, "-m", "x", "resume", "--all", live), True),
+            (("node", cx, "resume", live), True),
+            (("node", cx, "-m", "gpt-x", "-i", "a.png", "b.png", "--x", "resume", live, "a", "prompt"), True),
+            (("node", cx, "-i", "a.png", "resume", live), False),   # -i takes every word up to an option
+            (("bun", cx, "resume", live), True),
+            (("sh", cx, "--profile", "p", "resume", live), True),
+            (("python3", mcx, "launch", "resume", live), True),
+            (("pgrep", "-c", code, "-f", "codex", "resume", live), False),
+            (("grep", "-c", code, "codex", "resume", live), False),
+            (("claude", "-c", code, "codex", "resume", live), False),
+            (("node", cx, "exec", "resume", live), False),          # not codex's first positional
+            (("node", cx, "resume", "--last"), False),
+            (("node", cx, "-m", "resume", live), False),            # `resume` is -m's value
+            (("node", cx, "resume", "--", live), False),
+            (("node", cx, "resume", live + "x"), False),
+            (("python3", mcx, "check", "resume", live), False),
+        )
+        for argv, want in cases:
+            with self.subTest(argv=argv):
+                p = subprocess.Popen(list(argv), executable=sys.executable)
+                try:
+                    time.sleep(0.3)
+                    r = subprocess.run(["bash", str(SCRIPT), "session-live", live], env=self.script_env(),
+                                       capture_output=True, text=True, timeout=20)
+                    self.assertEqual(r.returncode, 0 if want else 1, r.stdout + r.stderr)
+                    if want:
+                        self.assertEqual(r.stdout.split()[:2], ["pid", str(p.pid)])
+                finally:
+                    p.kill()
+                    p.wait()
+        # ⌘Z's reopen: refused while it runs, the entry kept. (Its command a
+        # fake: never a real codex.)
+        fake = Path(self.bin, "codex")
+        fake.write_text("#!/bin/sh\nexec sleep 60\n")
+        fake.chmod(0o755)
+        before = self.windows()
+        self.write(entry("x", int(time.time()), cwd=self.tmp, tool="codex", session_id=live,
+                         cmd="'%s' resume '%s'" % (fake, live)))
+        p = subprocess.Popen(["node", cx, "resume", live], executable=sys.executable)
+        try:
+            time.sleep(0.3)
+            self.run_script("reopen", "main", "")
+            self.assertEqual((self.windows(), self.ids()), (before, ["x"]))
+        finally:
+            p.kill()
+            p.wait()
+        self.run_script("reopen", "main", "")
+        self.assertEqual((len(self.windows()), self.ids()), (len(before) + 1, []))
 
     def test_a_window_rows_preview_comes_from_stash_sh(self):
         win = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{window_id}",

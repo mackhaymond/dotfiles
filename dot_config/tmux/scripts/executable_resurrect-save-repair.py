@@ -229,6 +229,62 @@ def persisted_root(codex_home, sid):
         return False
 
 
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+EFFORT_NAME = re.compile(r"[a-z]+")
+
+
+def turn_context(codex_home, sid, block=262144):
+    """(model, effort) of the thread's LAST turn_context record: what it was
+    actually running on, a /model switch included. Read backwards from the
+    rollout's end (rollouts run to tens of MB). Either is "" when unknown or
+    not a well-formed name; a restore passes them as `-m` and `-c
+    model_reasoning_effort=` (assistant-restore.sh), so a resume is not left on
+    the config default (closed-tabs.sh's codex_turn_context is the same read).
+    """
+    try:
+        row = thread_row(codex_home, sid)
+        if not row or not row[3]:
+            return "", ""
+        with open(row[3], "rb") as rollout:
+            rollout.seek(0, os.SEEK_END)
+            end, tail = rollout.tell(), b""
+            while end > 0:
+                start = max(0, end - block)
+                rollout.seek(start)
+                tail = rollout.read(end - start) + tail
+                end = start
+                lines = tail.split(b"\n")
+                # The first piece may be a partial line unless the file starts there.
+                for line in reversed(lines if start == 0 else lines[1:]):
+                    if b'"turn_context"' not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if record.get("type") != "turn_context":
+                        continue
+                    payload = record.get("payload") or {}
+                    model, effort = str(payload.get("model") or ""), str(payload.get("effort") or "")
+                    return (model if MODEL_NAME.fullmatch(model) else "",
+                            effort if EFFORT_NAME.fullmatch(effort) else "")
+                tail = lines[0] if start else b""
+    except (OSError, TypeError, AttributeError, IndexError, sqlite3.Error):
+        pass
+    return "", ""
+
+
+def with_turn(row, codex_home):
+    """A rebuilt Codex row with the thread's own model (over the launch -m) and
+    reasoning effort, when its rollout says."""
+    model, effort = turn_context(codex_home, row["session_id"])
+    if model:
+        row["model"] = model
+    if effort:
+        row["effort"] = effort
+    return row
+
+
 def selected_session(record, sid, resume, codex_home, tracker_dir):
     if persisted_root(codex_home, sid):
         return sid
@@ -448,8 +504,8 @@ def standalone_entry(entry, targets, used, codex_home, owner, panes, socket, tra
         return None, True
     if selected in claimed:
         return None, True
-    return dict(pane=entry["pane"], tool="codex", session_id=selected, cwd=entry.get("cwd", ""),
-                pid=str(entry["pid"]), model=model, cli_args=arguments, env=None), True
+    return with_turn(dict(pane=entry["pane"], tool="codex", session_id=selected, cwd=entry.get("cwd", ""),
+                          pid=str(entry["pid"]), model=model, cli_args=arguments, env=None), codex_home), True
 
 
 def repair(sidecar, layout, records, panes, socket, owner, codex_home, tracker_dir):
@@ -498,8 +554,9 @@ def repair(sidecar, layout, records, panes, socket, owner, codex_home, tracker_d
             raise ValueError("Multiple valid foreground bindings claim one pane")
         used.add(pane["target"])
         fallback += selected != sid
-        rebuilt.append(dict(pane=pane["target"], tool="codex", session_id=selected, cwd=pane["cwd"],
-                            pid=str(record["frontend_pid"]), model=model, cli_args=arguments, env=None))
+        rebuilt.append(with_turn(dict(pane=pane["target"], tool="codex", session_id=selected, cwd=pane["cwd"],
+                                      pid=str(record["frontend_pid"]), model=model, cli_args=arguments, env=None),
+                                 codex_home))
     accepted = {int(entry["pid"]) for entry in rebuilt}
     candidates = [entry for entry in data["sessions"]
                   if entry.get("tool") == "codex" and str(entry.get("pid", "")).isdigit()

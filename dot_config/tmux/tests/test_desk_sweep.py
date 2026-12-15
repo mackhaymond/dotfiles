@@ -515,6 +515,50 @@ class Sweep(Base):
         self.sweep("run")
         self.assertEqual({w for w in tabs.values() if not self.alive(w)}, {tabs["empty"], tabs["placeholder"]})
 
+    def test_a_codex_desk_tab_closes_through_its_own_composer(self):
+        # A non-Claude desk tab (@agent_kind codex): its composer read by
+        # agent-refresh.sh's `helper box codex` (the dim placeholder = empty,
+        # typed text = a draft, no `›` line = cannot tell). Only empty closes;
+        # a kind with no reader, or no agent-refresh.sh at all, is kept.
+        # The strict reader wants the cursor on the placeholder row (as the
+        # real Codex screen has it), so the fake parks it there: up 3, col 3.
+        for name, text in (("cx-empty", "• done.\n\n› \x1b[2mImplement {feature}\x1b[22m\n\n  ? for shortcuts\n\x1b[3A\x1b[3G"),
+                           ("cx-typed", "• done.\n\n› half a thought\n\n  ? for shortcuts\n"),
+                           ("cx-none", "Allow command?\n  1. Yes\n  2. No\n")):
+            Path(self.boxes, name).write_text(text)
+        tabs = {}
+        for box in ("cx-empty", "cx-typed", "cx-none"):
+            tabs[box] = self.desk_tab(box, box=box, agent_kind="codex")
+            self.override(tabs[box], get={})
+        other = self.desk_tab("cursor", box="cx-empty", agent_kind="cursor")
+        self.override(other, get={})
+        rows = self.listing()
+        self.assertEqual(rows[tabs["cx-empty"]][0], "would-close")
+        self.assertEqual(rows[tabs["cx-typed"]][:3:2], ("kept", "text in the prompt box"))
+        self.assertEqual(rows[tabs["cx-none"]][:3:2], ("kept", "no prompt box"))
+        self.assertEqual(rows[other][:3:2], ("kept", "no prompt box"))
+        # agent-refresh.sh's `box <pane> <kind>` verb is what answers: a
+        # stand-in that records its argv and exits RC. Only 0 is empty, 3 a
+        # draft; 2, any other code, or no script at all: kept.
+        stub = Path(self.tmp, "refresh-stub.sh")
+        argv = Path(self.tmp, "refresh-argv")
+        pane = self.t("display", "-p", "-t", tabs["cx-none"], "#{pane_id}")
+
+        def listed(refresh, rc=None):
+            if rc is not None:
+                stub.write_text(f'printf "%s\\n" "$*" >> "{argv}"\nexit {rc}\n')
+            env = self.script_env()
+            env.update(DESK_SWEEP_NOW=str(self.now), AGENT_REFRESH_SH=str(refresh))
+            r = subprocess.run(["bash", str(SWEEP), "list"], env=env, capture_output=True, text=True, timeout=60)
+            row = [l.split("\t") for l in r.stdout.splitlines() if l.startswith(tabs["cx-none"] + "\t")][0]
+            return row[1], row[3]
+        self.assertEqual(listed(stub, 0)[0], "would-close")
+        self.assertIn(f"box {pane} codex", argv.read_text().splitlines())
+        self.assertEqual(listed(stub, 3), ("kept", "text in the prompt box"))
+        for rc in (2, 1, 124):
+            self.assertEqual(listed(stub, rc), ("kept", "no prompt box"), rc)
+        self.assertEqual(listed(os.path.join(self.tmp, "no-such.sh")), ("kept", "no prompt box"))
+
     def test_a_sleeping_desk_tab_skips_the_box(self):
         # AGENT SLEEP: the sleep viewer has no prompt box, and a sleeping tab
         # has no draft by construction: agent-status says asleep (no live

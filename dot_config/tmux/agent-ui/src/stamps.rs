@@ -32,7 +32,8 @@
 //!   was, as old as it was.
 //! - Untouched, NO entry, the store file already there, and its agent was
 //!   started to RESUME a session ([`crate::pins::Sessions::resuming`]: claude
-//!   `--resume <id>`, grok `-r <id>`): an old conversation the store never
+//!   `--resume <id>`, grok `-r <id>`, codex `resume <id>`): an old
+//!   conversation the store never
 //!   saw (or pruned). It lands OLD: a concrete stamp [`KEEP`] before it was
 //!   first met ([`UNKNOWN_AGE`]), remembered in its new entry so it never
 //!   drifts (an unknown stamp would read as FRESH to the idle fold and the
