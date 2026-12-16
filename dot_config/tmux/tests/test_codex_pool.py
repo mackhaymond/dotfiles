@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]   # the chezmoi source
@@ -605,8 +606,12 @@ class LimitTests(unittest.TestCase):
 # `screen` names it and the cursor) and waits on a builtin (no child).
 FAKE_CODEX = r'''#!@BASH@
 sid="${@: -1}"
+# The real one registers at its first PROMPT: `unprompted` beside its log, the
+# sessions whose next start never does.
+if ! grep -qx "$sid" "$FAKE_CODEX_LOG.unprompted" 2>/dev/null; then
 printf '{"session_id":"%s","cwd":"%s","env":{"tmux_pane":"%s"}}' "$sid" "$PWD" "$TMUX_PANE" \
     > "$TMUX_ASSISTANT_RESURRECT_DIR/codex-$$.json"
+fi
 echo "start $$ $*" >> "$FAKE_CODEX_LOG"
 # as Codex 0.177.4 leaves it when SIGTERMed: a raw terminal
 [ -f "$FAKE_CODEX_RAW" ] && /bin/stty raw -echo
@@ -709,6 +714,56 @@ class RestartTests(unittest.TestCase):
             return True
         except OSError:
             return False
+
+    def test_restart_sees_a_resumed_codex_that_has_not_registered(self):
+        """Codex runs its SessionStart hooks at the first prompt, not at launch
+        (0.177.4 and 0.178.0, live): a resumed tab nobody has typed in has no
+        record. Its `resume <sid>` on the pane's terminal is it."""
+        first = self.start()
+        Path(str(self.flog) + ".unprompted").write_text("sess-1\n")
+        t0 = time.time()
+        r = self.run_limit("restart", self.win, "--wait")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(time.time() - t0, 30)
+        starts = self.starts()
+        self.assertEqual((len(starts), starts[1][2:]), (2, ["resume", "sess-1"]))
+        self.assertIn("(pid %d -> %s)" % (first, starts[1][1]), r.stdout)
+
+    def test_resumed_pid_is_the_resume_we_typed_only(self):
+        cl = load(LIMIT, "codex_limit_resumed")
+        info = {"pane": "%9", "tty": "/dev/ttys900"}
+        argv = {11: "codex --no-daemon resume sess-1", 12: "node codex.js resume sess-1", 13: "codex --no-daemon resume sess-10",
+                14: "codex --no-daemon", 15: "codex resume sess-1"}
+        rec = lambda sid, pane="%9": {"session_id": sid, "env": {"tmux_pane": pane}}
+        node, native = (12, "node"), (11, "codex")
+        for procs, recs, old, want in (
+                ([(1, "zsh"), node, native], {}, None, 11),                 # the native child, not its launcher
+                ([(1, "zsh"), node, native], {}, 11, 12),
+                ([native], {}, 11, None),                                   # the old one, not gone yet
+                ([(13, "codex"), (14, "codex")], {}, None, None),           # another session's, or none
+                ([(14, "codex")], {14: rec("sess-1")}, None, 14),           # registered
+                ([native], {11: rec("sess-2")}, None, None),                # has moved on
+                ([native], {11: rec("sess-2", "%3")}, None, 11)):           # (a reused pid's old record)
+            with self.subTest(procs=procs, recs=recs, old=old), \
+                    mock.patch.object(cl.cp, "codex_records", lambda: list(recs.items())), \
+                    mock.patch.object(cl, "tty_procs", lambda tty: procs), \
+                    mock.patch.object(cl.subprocess, "run",
+                                      lambda a, **k: subprocess.CompletedProcess(a, 0, argv[int(a[-1])], "")):
+                self.assertEqual(cl.resumed_pid(info, old, "sess-1"), want)
+
+    def test_a_codex_that_never_comes_back_says_where_the_draft_is(self):
+        cl = load(LIMIT, "codex_limit_kept")
+        d = self.w.root / "kept.txt"
+        d.write_text("mine")
+        said = []
+        with mock.patch.object(cl, "REGISTER_WAIT", 1), mock.patch.object(cl, "resumed_pid", lambda *a: None), \
+                mock.patch.object(cl, "notify", lambda t, k="info": said.append((t, k))), \
+                mock.patch.object(cl, "log", lambda m: None):
+            rc, why = cl.wait_back({"pane": "%9", "tty": "/dev/ttys900"}, 1, "sess-1", "@9", str(d))
+        self.assertEqual((rc, len(said), said[0][1]), (1, 1, "error"))
+        self.assertIn(str(d), said[0][0])
+        self.assertIn("did not come back", why)
+        self.assertTrue(d.exists())
 
     def test_restart_resumes_the_same_session_in_place(self):
         first = self.start()
@@ -996,6 +1051,19 @@ exit 2
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2)
 
+    def test_a_thread_on_screen_its_record_does_not_name_is_refused(self):
+        """A /new or /resume with no prompt yet, by Codex's own log
+        (codex-terminal-owner screen): a restart would bring back the old one."""
+        pid = self.start()
+        home = self.w.root / "h"
+        (home / ".local/bin").mkdir(parents=True)
+        own = home / ".local/bin/codex-terminal-owner"
+        own.write_text('#!/bin/sh\n[ "$1 $2" = "screen %d" ] && echo sess-2\n' % pid)
+        own.chmod(0o755)
+        r = self.run_limit("restart", self.win, "--wait", env=dict(self.env, HOME=str(home)))
+        self.assertEqual((r.returncode, "another thread is on its screen" in r.stdout), (3, True), r.stdout + r.stderr)
+        self.assertTrue(self.alive(pid))
+
     def test_the_sweep_carries_a_draft_too(self):
         """(R4) The idle sweep restarts a tab with a draft the same way."""
         self.start()
@@ -1153,7 +1221,7 @@ class AgentPauseCodexTests(unittest.TestCase):
 STATUS = SCRIPTS / "executable_codexbar-usage-status.sh"
 
 
-def status_functions(names, body, **env):
+def status_functions(names, body, shell=None, **env):
     """Define `names` from the status script (cut with awk), then run body."""
     cut = ''.join("eval \"$(awk '/^%s\\(\\) {/{f=1} f{print} f&&/^}/{exit}' \"$STATUS\")\"\n" % n for n in names)
     script = ('set -euo pipefail\nnow_epoch() { date +%s; }\nopt_or_env_or_default() { v="${!2:-}"; '
@@ -1161,7 +1229,7 @@ def status_functions(names, body, **env):
     full = dict(os.environ, STATUS=str(STATUS), **env)
     full.pop("TMUX", None)
     # the script's own bash (`env bash`: 4+, for printf %()T), not macOS's 3.2
-    return subprocess.run([shutil.which("bash") or "/bin/bash", "-c", script], capture_output=True, text=True,
+    return subprocess.run([shell or shutil.which("bash") or "/bin/bash", "-c", script], capture_output=True, text=True,
                           timeout=20, env=full)
 
 
@@ -1175,14 +1243,39 @@ def status_like(script, names, body, **env):
 
 
 class PublisherTests(unittest.TestCase):
-    def test_codex_polls_on_claudes_clock(self):
+    def test_codex_idle_clock_stays_under_cuanotchs_stale_mark(self):
         r = status_functions(["parse_int_with_default", "codex_stale_after_seconds"],
                              'CODEX_STALE_AFTER_SECONDS=""; codex_stale_after_seconds; echo "$CODEX_STALE_AFTER_SECONDS"')
-        self.assertEqual(r.stdout.strip(), "900", r.stderr)
+        self.assertEqual(r.stdout.strip(), "780", r.stderr)
         r = status_functions(["parse_int_with_default", "codex_stale_after_seconds"],
                              'CODEX_STALE_AFTER_SECONDS=""; codex_stale_after_seconds; echo "$CODEX_STALE_AFTER_SECONDS"',
                              CODEXBAR_CODEX_STALE_AFTER_SECONDS="5")
         self.assertEqual(r.stdout.strip(), "30")
+
+    def test_codex_in_use_polls_on_the_fast_clock(self):
+        """A turn since the last endpoint answer: due at 120 s; none: not
+        before the idle clock. Under macOS's own bash 3.2 too (UsageBar's)."""
+        d = Path(tempfile.mkdtemp(prefix="codex-fast-clock-"))
+        try:
+            body = ('CODEX_STALE_AFTER_SECONDS=""; STALE_AFTER_SECONDS=120; ACTIVE_PROVIDER=claude; CACHE_DIR="$D"\n'
+                    'provider_updated_at() { echo "$AT"; }\n'
+                    'select_provider() { :; }\nread_refresh_backoff() { echo 0 0; }\n'
+                    'provider_refresh_due codex && echo due || echo no')
+            fns = ["parse_int_with_default", "codex_stale_after_seconds", "codex_used_since", "provider_refresh_due"]
+            for shell in (shutil.which("bash"), "/bin/bash"):
+                for used, age, want in ((True, 60, "no"), (True, 130, "due"), (False, 130, "no"),
+                                        (None, 130, "no"), (False, 700, "no"), (False, 790, "due")):
+                    with self.subTest(shell=shell, used=used, age=age):
+                        at = int(time.time()) - age
+                        pool = d / "codex-pool.json"
+                        if used is None:
+                            pool.unlink()
+                        else:
+                            pool.write_text(json.dumps({"last_activity": at + (20.5 if used else -600)}))
+                        r = status_functions(fns, body, shell=shell, D=str(d), AT=str(at))
+                        self.assertEqual((r.stdout.strip(), r.stderr), (want, ""))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
     def test_the_tick_syncs_codex_pool_at_most_once_a_minute(self):
         d = Path(tempfile.mkdtemp(prefix="codex-sync-tick-"))

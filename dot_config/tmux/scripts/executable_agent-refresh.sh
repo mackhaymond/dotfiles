@@ -21,6 +21,10 @@
 #   agent-refresh.sh _codex_draft read|put %P PID FILE
 #                                        (private: codex-limit's restart) a
 #                                        codex's draft out to / back from FILE
+#   agent-refresh.sh _codex_draft send %P PID FILE
+#                                        (private: tmux-mcp) FILE's text sent
+#                                        through a codex's composer that holds
+#                                        a draft, and the draft put back
 #
 # docs/agent-refresh.md has the rules in prose. In short: a visible, one-pane,
 # non-home claude tab (no abby), on neither side of a delegation, that
@@ -216,7 +220,8 @@ while [ $# -gt 0 ]; do
         box) verb=box; only="${2:-}"; box_kind="${3:-}"; [ $# -gt 1 ] && shift $(($# - 1)) ;;
         # `_codex_draft read|put <pane> <codex pid> <file>` (private:
         # codex-limit's restart carries a limited codex's draft over with
-        # codex_read_draft / codex_put_draft; the caller holds the lock).
+        # codex_read_draft / codex_put_draft; the caller holds the lock), and
+        # `_codex_draft send` (tmux-mcp: codex_send; it takes the lock itself).
         _codex_draft) verb=_codex_draft; cdx_op="${2:-}"; cdx_pane="${3:-}"; cdx_pid="${4:-}"; cdx_file="${5:-}"; break ;;
         -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "agent-refresh.sh: unknown argument: $1" >&2; exit 2 ;;
@@ -317,7 +322,7 @@ squote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 # files reach 108 MB.
 helper() {
     bounded 60 python3 -I -c '
-import glob, json, os, re, sys, time
+import glob, json, os, re, sys, tempfile, time
 HOME = os.path.expanduser("~")
 US = "\x1f"
 
@@ -1065,6 +1070,27 @@ def codexsame(path, dump):
         return 0 if row in norm(text) else 1
     return 1
 
+# `codexpop CAPTURE`: 0 = no popup (a / @ or $ menu) over the composer, so Enter
+# submits it; 1 = one is up (Enter would pick from it), or no composer. As
+# tmux-mcp codexPopup reads it (its rows, or its key hint, right above the top
+# rule of the frame, dim text kept); a composer taller than the screen shows none.
+POPUP = [re.compile(r"\besc close\b"), re.compile(r"^[›\s]\s*/[\w-]+\s{2,}\S")]
+def codexpop(path):
+    raw = open(path, encoding="utf-8", errors="replace").read().rstrip("\n").split("\n")
+    allt = [strip_ansi(l).replace("\xa0", " ") for l in raw]
+    for i in range(len(allt) - 1, -1, -1):
+        if not re.match(r"^›(\s|$)", allt[i]):
+            continue
+        if i == 0 or not RULE_RE.match(allt[i - 1].strip()):
+            return 0
+        for k in range(i - 2, max(i - 16, -1), -1):
+            if allt[k].strip() == "":
+                break
+            if any(r.search(allt[k]) for r in POPUP):
+                return 1
+        return 0
+    return 1
+
 # `trimsplit FILE BODY TAIL`: the text of FILE with its trailing whitespace off
 # (BODY: what Codex keeps of an editor file, by the White_Space of Rust trim_end)
 # and that whitespace (TAIL), byte for byte.
@@ -1076,9 +1102,69 @@ def trimsplit(path, body, tail):
     open(body, "wb").write(b.encode("utf-8", "surrogateescape"))
     open(tail, "wb").write(s[len(b):].encode("utf-8", "surrogateescape"))
 
+# `codexlook LOOK MESSAGE`: LOOK is "x,y" (the cursor) and the capture taken
+# with it. Out: that "x,y", then x and the text in the composer. 0 = that text is
+# MESSAGE alone (a tall one: its end, what fits), 4 = a popup is up over it (an
+# Enter would pick from it), 1 = anything else, 2 = no composer. Blanks are not
+# compared, nor a word joiner (codex_send adds one; it shows as nothing).
+def codexlook(path, msg):
+    at, raw = (open(path, encoding="utf-8", errors="replace").read().split("\n", 1) + [""])[:2]
+    rows = raw.rstrip("\n").split("\n")
+    top = next((i for i in range(len(rows) - 1, -1, -1) if re.match(r"^›(\s|$)", strip_ansi(rows[i]))), None)
+    if top is None:
+        return 2
+    end = next((i for i in range(top + 1, len(rows)) if RULE_RE.match(strip_ansi(rows[i]).strip())), None)
+    if end is None:   # no frame: up to the last blank row (the status line is under it)
+        end = next((i for i in range(len(rows) - 1, top, -1) if not strip_ansi(rows[i]).strip()), len(rows))
+    bare = lambda t: re.sub(r"[\s\u2060]+", "", t)
+    text = bare("".join(re.sub(r"\s[↑↓]\s*$", "", undim(l)) for l in rows[top:end])[1:])
+    print(at)
+    print(at.split(",")[0], text)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+        f.write(raw); f.flush()
+        if codexpop(f.name):
+            return 4
+    want = bare(open(msg, encoding="utf-8", errors="replace").read())
+    return 0 if text and want.endswith(text) else 1
+
+# `codexsaid PID ROLLOUT SINCE MESSAGE`: 0 = the session of the codex PID (its
+# codex-session-track record rollout, or ROLLOUT, the window option) has a user
+# message since SINCE that holds MESSAGE. Looks for up to 3 s.
+def codexsaid(pid, rollout, since, msg):
+    d = os.environ.get("TMUX_ASSISTANT_RESURRECT_DIR") or os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or "/tmp", "tmux-assistant-resurrect")
+    files = {rollout}
+    try:
+        files.add(json.load(open(os.path.join(d, "codex-%s.json" % pid))).get("transcript_path"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    want = open(msg, encoding="utf-8", errors="replace").read().strip()
+    for n in range(10):
+        time.sleep(0.3 if n else 0)
+        for f in files:
+            try:
+                with open(f or "", "rb") as h:
+                    h.seek(max(0, os.path.getsize(f) - 2000000))
+                    lines = h.read().decode("utf-8", "replace").split("\n")
+            except OSError:
+                continue
+            for l in lines:
+                try:
+                    j = json.loads(l)
+                    p = j["payload"]
+                    if (epoch(j["timestamp"]) or 0) < float(since):
+                        continue
+                    said = p.get("message") if p.get("type") == "user_message" else \
+                        "\n".join(c.get("text", "") for c in p["content"]) if p.get("role") == "user" else ""
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if want and want in (said or ""):
+                    return 0
+    return 1
+
 sys.exit({"sessions": sessions, "scan": scan, "tick": tick, "pausetick": pausetick, "claudetick": claudetick, "bg": bg,
           "setmodel": setmodel, "jset": jset, "jload": jload, "sset": _guard_sset, "sload": sload,
-          "box": box, "codexsame": codexsame, "trimsplit": trimsplit}[sys.argv[1]](*sys.argv[2:]) or 0)
+          "box": box, "codexsame": codexsame, "codexpop": codexpop, "codexlook": codexlook, "codexsaid": codexsaid, "trimsplit": trimsplit}[sys.argv[1]](*sys.argv[2:]) or 0)
 ' "$@"
 }
 
@@ -1514,8 +1600,9 @@ resume_cmd() {   # <pane>
 # what the agent was LAUNCHED on (argv) or to a record refiled only at a
 # session's start or stop: right for reopening a closed tab, wrong for a tab
 # that will be resumed in place. A sleep needs both to agree.
-#   codex:    codex-session-track's record (resume_cmd's 6th field), which the
-#             tracker rewrites on /new and /resume.
+#   codex:    the thread Codex's own log says is on screen, else
+#             codex-session-track's record (resume_cmd's 6th field), which
+#             follows a /new or /resume from that thread's first prompt on.
 #   grok:     ~/.grok/active_sessions.json's entry for the pid, which grok
 #             itself rewrites on /new and /resume.
 #   copilot:  the CLI's own session-state/<id>/inuse.<pid>.lock, held by a
@@ -2259,6 +2346,7 @@ codex_bg_terms() {   # <pid> <pane tty>
 }
 CODEX_EDITOR_DIR=${CODEX_EDITOR_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-editor}
 CODEX_EDITOR_TICKS=${AGENT_REFRESH_CODEX_EDITOR_TICKS:-50}   # 0.1 s each: 5 s for Ctrl+G to come back
+CODEX_SETTLE_TICKS=${AGENT_REFRESH_CODEX_SETTLE_TICKS:-150}  # 15 s for one that changes the composer, once it is under way
 STTY=${AGENT_REFRESH_STTY:-/bin/stty}   # (type_line's, for a codex's raw terminal)
 case "$STTY" in /*[!/A-Za-z0-9._-]*|'') STTY=/bin/stty ;; /*) ;; *) STTY=/bin/stty ;; esac   # (a tmux command: no blanks, quotes or #)
 # The codex <pid> runs with codex-editor as its $VISUAL (an executable one).
@@ -2284,10 +2372,18 @@ codex_editor_ask() {   # <req> <verb> <path> <pid> <secs>
 # file>. 1 = WHY. A Ctrl+G not pressed takes its request back. One pressed and
 # not answered in time may still land (the codex busy): its request becomes a
 # noop for 30 s, so a late Ctrl+G opens no editor and moves no text, and one
-# codex-editor took too late has its output waited for and dropped. What a
+# codex-editor took too late has its output waited for and dropped (one that
+# changes the composer is waited for longer, and counts; ED_TAKEN=1: it was
+# taken and never answered, so nobody may do it a second time). What a
 # call leaves in CODEX_EDITOR_DIR (outputs, copies) goes after 10 min.
+# A codex just resumed draws its composer up to a second before it takes a
+# Ctrl+G: one pressed then is dropped, never late (0.177.4, measured). So a load
+# (the put-back into a fresh one) still not taken is pressed again every 1.2 s;
+# then a noop, good for 3 s, waits for a press that does land late, which would
+# open Mack's editor.
 codex_editor_call() {   # <pane> <pane pid> <pid> <verb> <path> <wait file>
-    local tty k req i=0 mk="agent-refresh-ctrlg-$$"
+    local tty k req i=0 n=20 again=0 mk="agent-refresh-ctrlg-$$"
+    ED_TAKEN=""
     tty=$(tmux display-message -p -t "$1" "#{pane_tty}" 2>/dev/null)
     k=${tty#/dev/}
     case "$k" in ''|*[!A-Za-z0-9]*) no "its terminal could not be read"; return 1 ;; esac
@@ -2312,25 +2408,33 @@ codex_editor_call() {   # <pane> <pane pid> <pid> <verb> <path> <wait file>
                 rm -f "$req.back.$$"
                 codex_editor_ask "$req" noop / "$3" 30
             else
-                # Taken just now: let it finish, and drop what it left.
-                for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-                    [ -e "$6" ] && break; sleep 0.1
-                done
+                # Taken just now: let it finish, and drop what it left. One
+                # that changes the composer is never dropped: its answer counts.
+                [ "$4" = dump ] || n=$CODEX_SETTLE_TICKS
+                i=0
+                while [ "$i" -lt "$n" ] && [ ! -e "$6" ]; do sleep 0.1; i=$((i + 1)); done
+                if [ "$4" != dump ]; then [ -e "$6" ] && return 0; ED_TAKEN=1; fi
                 rm -f "$6"
             fi
             no "Ctrl+G did not hand its composer over"; return 1
         fi
+        if [ "$4" = load ] && [ $((i % 12)) = 0 ] && [ -e "$req" ]; then
+            again=1
+            tmux if-shell -F -t "$1" "#{&&:#{==:#{pane_pid},$2},#{==:#{pane_in_mode},0}}" "send-keys -t $1 C-g" >/dev/null 2>&1
+        fi
         sleep 0.1
     done
+    [ "$again" = 0 ] || codex_editor_ask "$req" noop / "$3" 3
     return 0
 }
 # After a Ctrl+G codex-editor answered: the codex <pid> back from it (no
 # codex-editor under it any more, bracketed paste on again: Codex turns it off
-# while its editor runs, Codex 0.177.4), twice running, up to 3 s. 1 = WHY.
-codex_editor_back() {   # <pane> <pid>
+# while its editor runs, Codex 0.177.4), twice running, up to 3 s, or <ticks>
+# of 0.1 s. 1 = WHY.
+codex_editor_back() {   # <pane> <pid> [ticks]
     local i=0 ok=0
     while [ "$ok" -lt 2 ]; do
-        [ "$i" -lt 30 ] || { no "its codex did not come back from Ctrl+G"; return 1; }
+        [ "$i" -lt "${3:-30}" ] || { no "its codex did not come back from Ctrl+G"; return 1; }
         if [ "$(tmux display-message -p -t "$1" '#{bracket_paste_flag}' 2>/dev/null)" = 1 ] \
             && ! ps -A -o ppid= -o command= 2>/dev/null | awk -v p="$2" \
                 '$1 == p && /codex-editor/ { f = 1 } END { exit !f }'; then
@@ -2400,22 +2504,31 @@ paste_file() {   # <pane> <pane pid> <file>
 # chip, which expands to the same text). Then the composer must read as a
 # draft. Text typed in since the composer read empty is never written over:
 # codex-editor keeps it (its trailing blanks pasted back here) and this fails
-# with the draft still in <file>. 1 = WHY.
+# with the draft still in <file>. PUT_LOADED=1: it went into the composer, or may
+# have (said even when this fails after it). 1 = WHY.
 codex_put_draft() {   # <pane> <pane pid> <pid> <file>
     local base="$CODEX_EDITOR_DIR/put-$$-$RANDOM" rc
     local body="$base.body" tail="$base.tail" chk="$base.check"
     if codex_editor_on "$3" && ( umask 077; mkdir -p "$CODEX_EDITOR_DIR" ) \
             && helper trimsplit "$4" "$body" "$tail" >/dev/null 2>&1 && [ -s "$body" ]; then
-        if ! { codex_editor_call "$1" "$2" "$3" load "$body" "$body.loaded" && codex_editor_back "$1" "$3"; }; then
-            rm -f "$base".*; return 1
+        if ! codex_editor_call "$1" "$2" "$3" load "$body" "$body.loaded"; then
+            PUT_LOADED=$ED_TAKEN; rm -f "$base".*; return 1
         fi
+        [ -e "$body.busy" ] || PUT_LOADED=1
+        if ! codex_editor_back "$1" "$3" "$CODEX_SETTLE_TICKS"; then rm -f "$base".*; return 1; fi
         if [ -e "$body.busy" ]; then
             if helper trimsplit "$body.busy" "$base.theirs" "$base.theirtail" >/dev/null 2>&1 && [ -s "$base.theirtail" ]; then
                 paste_file "$1" "$2" "$base.theirtail"
             fi
             rm -f "$base".*; no "something was typed in it first"; return 1
         fi
-        if ! { codex_editor_call "$1" "$2" "$3" dump "$chk" "$chk" && codex_editor_back "$1" "$3" && cmp -s "$chk" "$body"; }; then
+        # (A draft that ends in an `@name`, or is a `/command`, has opened its
+        # menu, and no Ctrl+G lands then: seen on the screen instead.)
+        if codex_popup "$1"; then
+            if ! { tmux capture-pane -e -p -t "$1" >"$chk" 2>/dev/null && helper codexsame "$chk" "$body" >/dev/null 2>&1; }; then
+                rm -f "$base".*; no "it did not show in the composer whole"; return 1
+            fi
+        elif ! { codex_editor_call "$1" "$2" "$3" dump "$chk" "$chk" && codex_editor_back "$1" "$3" && cmp -s "$chk" "$body"; }; then
             rm -f "$base".*; no "it did not show in the composer whole"; return 1
         fi
         if [ -s "$tail" ] && ! paste_file "$1" "$2" "$tail"; then
@@ -2432,6 +2545,294 @@ codex_put_draft() {   # <pane> <pane pid> <pid> <file>
         [ $? = 3 ] && return 0
     done
     no "it did not show in the composer"
+}
+
+# --- a message through a composer that holds a draft ---------------------------
+# tmux-mcp delivers to a Codex through its queue or its hook, which leave the
+# composer alone. After an interrupt (Esc) Codex holds its queue until the next
+# prompt is SUBMITTED, so a message can then only go in through the composer,
+# where Mack's half-typed draft is. codex_send takes the draft out and puts the
+# message in (one Ctrl+G, codex-editor `swap`), sees that the composer holds
+# the message and nothing else (`take`: what Mack typed meanwhile joins his
+# draft, bar a key pressed in the 10-20 ms Codex's editor runs, which Codex
+# drops), presses Enter only while its cursor is where it was then (a key typed
+# in between: `take` again), sees it go, and puts the draft back (it works while
+# the turn runs; what he typed since stays after it). The draft waits in
+# drafts/send-<epoch>-<pid>.draft from the moment it leaves the composer until
+# it is back: if it cannot go back, or this ends early (send_over, on exit), it
+# is renamed handed-codex-<epoch>-<pid>.txt and Mack is told where; one left by
+# a kill -9 or a reboot is handed over by the next tick (send_strays).
+SEND_DRAFT=""
+SEND_STRAY=120   # s: a send takes seconds; its file this old has no sender
+# <file.draft> <why>: handed over (SEND_KEPT), and Mack told once. An empty one: gone.
+send_hand() {
+    local n=${1##*/send-}
+    SEND_KEPT=""
+    [ -s "$1" ] || { rm -f "$1"; return 0; }
+    SEND_KEPT="$DRAFTS/handed-codex-${n%.draft}.txt"
+    mv "$1" "$SEND_KEPT" 2>/dev/null || SEND_KEPT=$1
+    touch "$SEND_KEPT" 2>/dev/null
+    say "a codex's draft was not put back after a message ($2); it is in $SEND_KEPT"
+    toast "Codex draft" "A Codex tab's unsent draft could not be put back after a message was delivered ($2). It is in $SEND_KEPT"
+}
+send_over() {
+    [ -n "$SEND_DRAFT" ] || return 0
+    if [ -f "$SEND_DRAFT" ]; then
+        send_hand "$SEND_DRAFT" "it was cut short"
+        [ -z "$SEND_KEPT" ] || printf 'it was cut short; its draft is in %s\n' "$SEND_KEPT" >&9
+    fi
+    rm -f "${SEND_DRAFT%.draft}" "${SEND_DRAFT%.draft}".*
+    SEND_DRAFT=""
+}
+send_strays() {   # (under the lock: no send is running)
+    local f mt
+    for f in "$DRAFTS"/send-*; do
+        [ -f "$f" ] || continue
+        mt=$(stat -f %m "$f" 2>/dev/null) || continue
+        [ $(( $(date +%s) - mt )) -ge "$SEND_STRAY" ] || continue
+        case "$f" in *.draft) send_hand "$f" "its delivery was cut short" ;; *) rm -f "$f" ;; esac
+    done
+    return 0
+}
+# One swap/take/edit and the codex back from it: MARK, its answer. 1 = no
+# answer (WHY). Codex takes no Ctrl+G while a menu is open over its composer
+# (0.177.4: Mack typing an `@name` just now): a blank pasted after it closes it,
+# and is taken off what comes out (unblank).
+codex_edit_call() {   # <pane> <pane pid> <pid> <verb> <path>
+    local sp=""
+    MARK=""
+    if [ "$4" != swap ] && codex_popup "$1"; then
+        printf ' ' >"$5.sp"; paste_file "$1" "$2" "$5.sp" && sp=1; rm -f "$5.sp"; sleep 0.3
+    fi
+    codex_editor_call "$1" "$2" "$3" "$4" "$5" "$5.mark" || return 1
+    IFS= read -r MARK <"$5.mark"
+    rm -f "$5.mark"
+    [ -z "$sp" ] || { unblank "$5.more"; unblank "$5.now"; }
+    codex_editor_back "$1" "$3" "$CODEX_SETTLE_TICKS"
+}
+unblank() {   # <file>: one blank off its end
+    [ "$(tail -c 1 "$1" 2>/dev/null; echo .)" = " ." ] || return 0
+    if [ "$(wc -c <"$1")" -gt 1 ]; then head -c "$(( $(wc -c <"$1") - 1 ))" "$1" >"$1.u" && mv -f "$1.u" "$1"; else : >"$1"; fi
+}
+codex_popup() {   # <pane>: 0 = a popup is up (or the screen could not be read)
+    local tmp rc
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-refresh-pop.XXXXXX") || return 0
+    tmux capture-pane -e -p -t "$1" >"$tmp" 2>/dev/null && helper codexpop "$tmp" >/dev/null 2>&1; rc=$?
+    rm -f "$tmp"
+    [ "$rc" != 0 ]
+}
+# The composer's trailing whitespace back, as <file> (what it held) had it:
+# Codex trims it off whatever its editor hands back.
+codex_tail() {   # <pane> <pane pid> <file>
+    local rc=0
+    helper trimsplit "$3" "$3.b" "$3.t" >/dev/null 2>&1 || rc=1
+    [ "$rc" = 0 ] && [ -s "$3.t" ] && { paste_file "$1" "$2" "$3.t" || rc=1; }
+    rm -f "$3.b" "$3.t"
+    return "$rc"
+}
+# <find file> ("" = in front) in the composer replaced by <text file>, the new
+# text's trailing blanks included, and seen on the screen. 1 = WHY.
+codex_edit() {   # <pane> <pane pid> <pid> <find file> <text file>
+    local b="$CODEX_EDITOR_DIR/put-$$-$RANDOM" rc=1
+    if { [ -z "$4" ] || cp "$4" "$b.find"; } && cp "$5" "$b" \
+            && codex_edit_call "$1" "$2" "$3" edit "$b"; then
+        if [ "$MARK" != ok ]; then
+            codex_tail "$1" "$2" "$b.was"
+            no "${MARK#no }"
+        elif grep -q '[^[:space:]]' "$b.now" \
+                && { ! tmux capture-pane -e -p -t "$1" >"$b.scr" 2>/dev/null || ! helper codexsame "$b.scr" "$b.now" >/dev/null 2>&1; }; then
+            no "it did not show in the composer"
+        elif ! codex_tail "$1" "$2" "$b.now"; then
+            no "its trailing blanks could not be pasted after it"
+        else
+            rc=0
+        fi
+    fi
+    rm -f "$b" "$b".*
+    return "$rc"
+}
+# The draft in <file> back into the composer after a send. Three tries: a
+# dialog (an approval, a question) keeps Ctrl+G from landing. 1 = WHY.
+codex_draft_home() {   # <pane> <pane pid> <pid> <file>
+    local i rc
+    for i in 1 2 3; do
+        [ "$i" = 1 ] || sleep 2
+        box_read "$1" codex >/dev/null; rc=$?
+        case "$rc" in
+            0)  PUT_LOADED=""
+                codex_put_draft "$1" "$2" "$3" "$4" && return 0
+                # It went in, but could not be seen whole: never a second copy.
+                [ -n "$PUT_LOADED" ] && return 1 ;;
+            3)  codex_edit "$1" "$2" "$3" "" "$4" && return 0
+                [ "$MARK" = ok ] || [ -n "$ED_TAKEN" ] && return 1 ;;
+            *)  no "its composer could not be read" ;;
+        esac
+    done
+    return 1
+}
+# What was typed after the message joins the draft.
+send_more() { cat "$1.more" >>"$1.draft"; rm -f "$1.more"; }   # <message file>
+# The composer now, against <message file> (helper codexlook, its codes): LOOK_AT,
+# the cursor, read in one tmux command with the screen; LOOK, what it shows.
+codex_look() {   # <pane> <message file>
+    local out rc
+    LOOK="" LOOK_AT=""
+    tmux display-message -p -t "$1" '#{cursor_x},#{cursor_y}' ';' capture-pane -e -p -t "$1" >"$2.look" 2>/dev/null || return 2
+    out=$(helper codexlook "$2.look" "$2" 2>/dev/null); rc=$?
+    rm -f "$2.look"
+    LOOK_AT=${out%%$'\n'*}
+    case "$LOOK_AT" in *[!0-9,]*|'') return 2 ;; esac
+    LOOK=${out#*$'\n'}
+    return "$rc"
+}
+# <message file> sent through the composer of the codex <pid> in <pane>, whose
+# draft stays Mack's. On stdout as it happens, for a caller that stops waiting:
+# `enter <epoch>` right before the Enter, `sent <epoch>` once it went. 0: sent,
+# the draft back. 4: sent, the draft in SEND_KEPT (WHY). 3: nothing sent, the
+# composer as it was (WHY). 5: not known to be sent (WHY, and `unconfirmed` on
+# stdout when it may have been); the draft is back, or in SEND_KEPT.
+codex_send() {   # <pane> <pane pid> <pid> <message file>
+    local p rc i mk cond t0 last="" why="" gone="" sent=""
+    SEND_KEPT=""
+    codex_editor_on "$3" || return 3
+    [ "$(tmux display-message -p -t "$1" '#{pane_tty}' 2>/dev/null)" = "/dev/$(ps_num tty "$3")" ] \
+        || { no "that codex is not on this pane's terminal"; return 3; }
+    box_read "$1" codex >/dev/null; rc=$?
+    case "$rc" in
+        3) ;;
+        0) no "its composer read empty after all"; return 3 ;;
+        *) no "its composer could not be read"; return 3 ;;
+    esac
+    codex_popup "$1" && { no "a popup is open over its composer"; return 3; }
+    # An image's chip on the screen: refused before any key (one scrolled out
+    # of sight, or a paste that does not expand: codex-editor refuses it).
+    tmux capture-pane -p -t "$1" 2>/dev/null | awk '/^›/ { t = "" } { t = t $0 "\n" } END { exit !(t ~ /\[Image/) }' \
+        && { no "its draft holds an image, which would not come back"; return 3; }
+    p="$DRAFTS/send-$(date +%s)-$$"
+    if ! { ( umask 077; mkdir -p "$DRAFTS" "$CODEX_EDITOR_DIR" ) && helper trimsplit "$4" "$p" "$p.tail" && [ -s "$p" ]; } >/dev/null 2>&1; then
+        rm -f "$p" "$p".*; no "the message could not be read"; return 3
+    fi
+    rm -f "$p.tail"
+    # A menu opens over a composer that is a `/command`, or whose last word
+    # holds an @ or a $ (Enter would pick from it, and no Ctrl+G lands). The
+    # first is refused; after the second goes a blank and a word joiner
+    # (U+2060: no whitespace, so Codex keeps it, and it shows as nothing).
+    case "$(head -c 1 "$p")" in /) rm -f "$p"; no "the message is a slash command"; return 3 ;; esac
+    case "$(tail -c 200 "$p" | tr '\t\r' '\n\n' | tail -n 1 | sed 's/.* //')" in *[@$]*) printf ' \342\201\240' >>"$p" ;; esac
+    SEND_DRAFT="$p.draft"
+    t0=$(date +%s)
+    codex_edit_call "$1" "$2" "$3" swap "$p"
+    case "$MARK" in
+        ok) ;;
+        '') # No answer. Nothing saved: nothing taken out, or ever will be.
+            if [ ! -e "$p.draft" ]; then SEND_DRAFT=""; rm -f "$p" "$p".*; return 3; fi
+            send_hand "$p.draft" "${WHY:-no answer from its editor}"; SEND_DRAFT=""; rm -f "$p" "$p".*; return 5 ;;
+        *)  no "${MARK#no }"
+            [ -f "$p.draft" ] && codex_tail "$1" "$2" "$p.draft"
+            SEND_DRAFT=""; rm -f "$p" "$p".*; return 3 ;;
+    esac
+    # The message and nothing else in the composer (`take`, then its look), then
+    # Enter, only while the cursor has not moved since that look: a key typed in
+    # between is never sent with the message. A look that cannot be matched to
+    # the message counts once it is the same after two takes. The marker buffer
+    # goes with the key: still there = not pressed.
+    mk="agent-refresh-enter-$$"
+    cond="#{&&:#{==:#{pane_pid},$2},#{&&:#{==:#{pane_in_mode},0},#{bracket_paste_flag}}}"
+    rc=1
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+        codex_edit_call "$1" "$2" "$3" take "$p" || break
+        case "$MARK" in
+            ok) ;;
+            more) last=""
+                  if [ -s "$p.more" ]; then no "someone keeps typing in its composer"; else no "a popup is open over the message"; fi
+                  send_more "$p"; continue ;;
+            *) no "its composer does not hold the message"; break ;;
+        esac
+        codex_look "$1" "$p"
+        case $? in
+            0) ;;
+            1) no "its composer does not show the message alone"
+               [ "$LOOK" = "$last" ] || { last=$LOOK; continue; } ;;
+            4) no "a popup is open over the message"; last=""; continue ;;
+            *) no "its screen could not be read"; continue ;;
+        esac
+        printf 'enter %s\n' "$(date +%s)"
+        tmux set-buffer -b "$mk" x ';' \
+            if-shell -F -t "$1" "#{&&:$cond,#{==:#{cursor_x}/#{cursor_y},${LOOK_AT%,*}/${LOOK_AT#*,}}}" \
+            "send-keys -t $1 Enter ; delete-buffer -b $mk" >/dev/null 2>&1
+        if tmux show-buffer -b "$mk" >/dev/null 2>&1; then
+            tmux delete-buffer -b "$mk" >/dev/null 2>&1
+            last=""; no "someone keeps typing in its composer"
+            [ "$(tmux display-message -p -t "$1" "$cond" 2>/dev/null)" = 1 ] && continue
+            no "Enter could not be pressed in it (its tab changed, or its pane is in copy mode)"; break
+        fi
+        rc=0
+        break
+    done
+    if [ "$rc" = 0 ]; then
+        # Gone? An empty composer. Text in it that stays: what Mack typed since,
+        # unless it is still the message (`take` tells).
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            sleep 0.15
+            box_read "$1" codex >/dev/null; rc=$?
+            [ "$rc" = 0 ] && break
+        done
+        if [ "$rc" != 0 ]; then
+            if codex_edit_call "$1" "$2" "$3" take "$p"; then
+                case "$MARK" in
+                    ok|more)
+                        [ "$MARK" = more ] && send_more "$p"
+                        no "Enter did not send it" ;;
+                    no) codex_tail "$1" "$2" "$p.was"; rc=0 ;;
+                    *) no "${MARK#no }" ;;
+                esac
+            else
+                # A dialog took the screen (the turn it started asks something),
+                # or Codex does not answer: sent as far as can be seen.
+                rc=0
+            fi
+        fi
+        [ "$rc" = 0 ] && sent=1
+    elif [ "$MARK" = no ]; then
+        # The message is not in the composer, and no key of ours sent it. An
+        # empty one: Mack's own Enter, or he cleared it (Ctrl+C, Ctrl+U).
+        if grep -q '[^[:space:]]' "$p.was" 2>/dev/null; then codex_tail "$1" "$2" "$p.was"; else gone=1; fi
+    fi
+    if [ -z "$sent$gone" ]; then
+        # Undone: the message out, the draft back in its place. Three tries, as
+        # codex_draft_home: never again once codex-editor answered or took it.
+        why=${WHY:-it could not be sent}
+        for i in 1 2 3; do
+            [ "$i" = 1 ] || sleep 2
+            if codex_edit "$1" "$2" "$3" "$p" "$p.draft"; then
+                SEND_DRAFT=""; rm -f "$p" "$p".*; WHY=$why; return 3
+            fi
+            [ -z "$MARK$ED_TAKEN" ] || break
+        done
+        case "$MARK" in
+            ok) ;;
+            *"is not in it") gone=1 ;;
+            *) gone=2 ;;   # (not known: no second text goes in then)
+        esac
+    fi
+    # Not in the composer, or not known to be: the session says if it went.
+    if [ -n "$gone" ] && helper codexsaid "$3" "$(tmux show-options -wqv -t "$1" @agent_rollout 2>/dev/null)" "$t0" "$p" 2>/dev/null; then
+        sent=1
+    fi
+    [ -n "$sent" ] && printf 'sent %s\n' "$(date +%s)"
+    rc=0
+    if [ -s "$p.draft" ]; then
+        if { [ -n "$sent" ] || [ "$gone" = 1 ]; } && codex_draft_home "$1" "$2" "$3" "$p.draft"; then rm -f "$p.draft"
+        else i=${WHY:-its composer could not be read}; send_hand "$p.draft" "$i"; WHY=$i rc=4
+        fi
+    fi
+    if [ -z "$sent" ]; then
+        rc=5 WHY=${why:-the message left its composer, by an Enter or a clear that was not this one, and its session does not show it}
+        [ -n "$gone" ] && echo unconfirmed
+    fi
+    SEND_DRAFT=""
+    rm -f "$p" "$p".*
+    return "$rc"
 }
 
 # The conversation is back in a new process (s_*): put the options back, close the journal.
@@ -3541,6 +3942,7 @@ sleep_rows() {   # <all_rows output> [all]
 sleep_sweep() {
     local why rows row rc n=0 tried=0 skipped="" mcp_checked=0 down w ppid mk sid
     MODE=sleep LOGFILE=$SLEEP_LOG
+    send_strays
     sleep_tidy
     why=$(helper pausetick 2>/dev/null) || why="its own checks failed"
     [ -n "$why" ] && { say "sweep: skip: $why"; return 0; }
@@ -3908,15 +4310,35 @@ case "$verb" in
     _draft_back) draft_back "$only"; exit 0 ;;
     _codex_draft)
         # 0 done; 3 not (WHY on stdout: the draft stays in the composer, or
-        # in <file> for put); 2 bad arguments.
+        # in <file> for put); 2 bad arguments. send: codex_send's codes and
+        # lines, WHY (and the file its draft is in) the last one.
         case "$cdx_op:$cdx_pane:$cdx_pid" in
-            read:%[0-9]*:[0-9]*|put:%[0-9]*:[0-9]*) ;;
-            *) echo "agent-refresh.sh: _codex_draft read|put <pane> <codex pid> <file>" >&2; exit 2 ;;
+            read:%[0-9]*:[0-9]*|put:%[0-9]*:[0-9]*|send:%[0-9]*:[0-9]*) ;;
+            *) echo "agent-refresh.sh: _codex_draft read|put|send <pane> <codex pid> <file>" >&2; exit 2 ;;
         esac
         case "$cdx_pane$cdx_pid" in *[!%0-9]*) echo "agent-refresh.sh: _codex_draft: bad pane or pid" >&2; exit 2 ;; esac
         [ -n "$cdx_file" ] || exit 2
         cdx_ppid=$(tmux display-message -p -t "$cdx_pane" '#{pane_pid}' 2>/dev/null)
         case "$cdx_ppid" in ''|*[!0-9]*) echo "its pane is gone"; exit 3 ;; esac
+        if [ "$cdx_op" = send ]; then
+            # Its own lock: never while a sleep, a refresh or codex-limit's
+            # restart is at a tab (the lock's other holders), nor on a tab one
+            # of them left half done.
+            lock_wait "${AGENT_REFRESH_SEND_LOCK_WAIT:-5}" || { echo "agent-refresh is at work on a tab (its lock is held)"; exit 3; }
+            exec 9>&1   # (the trap may run inside a call whose stdout goes elsewhere)
+            trap 'send_over; unlock' EXIT
+            cdx_win=$(tmux display-message -p -t "$cdx_pane" '#{window_id}' 2>/dev/null)
+            if [ -e "$(journal_of "${cdx_win:-@none}")" ]; then echo "agent-refresh is restarting it"; exit 3; fi
+            [ -z "$(tmux show-options -wqv -t "$cdx_pane" @agent_asleep 2>/dev/null)" ] || { echo "it is asleep"; exit 3; }
+            codex_send "$cdx_pane" "$cdx_ppid" "$cdx_pid" "$cdx_file"; rc=$?
+            case "$rc" in
+                0) say "send: $cdx_pane: a message sent through its composer, its draft put back" ;;
+                4) printf '%s; its draft is in %s\n' "$WHY" "$SEND_KEPT" ;;
+                *) printf '%s%s\n' "$WHY" "${SEND_KEPT:+; its draft is in $SEND_KEPT}"
+                   say "send: $cdx_pane: not sent ($rc): $WHY" ;;
+            esac
+            exit "$rc"
+        fi
         if [ "$cdx_op" = read ]; then
             codex_read_draft "$cdx_pane" "$cdx_ppid" "$cdx_pid" "$cdx_file" || { printf '%s\n' "$WHY"; exit 3; }
         else
@@ -3935,6 +4357,7 @@ prune_drafts() {
 if [ "$dry" = 0 ]; then
     lock || stop "another agent-refresh is running"
     prune_drafts
+    send_strays
     unsize   # a window a dead tick left resized
     [ "$verb" = check ] && { pending_toasts; recover; }
 fi

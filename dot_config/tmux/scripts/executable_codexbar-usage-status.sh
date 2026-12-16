@@ -227,22 +227,33 @@ claude_stale_after_seconds() {
   return 0
 }
 
-# CODEX POLLS NO FASTER THAN CLAUDE. Its endpoint fetch (CodexBar, below) used
-# to run every @codexbar_stale_after_seconds (120 s) all day, Codex in use or
-# not. Codex's per-turn numbers now come for free: every rollout token_count
-# carries the rate_limits of that response, and codex-pool sync (spawned by
-# --tick at most once a minute, CODEX_POOL_SYNC_EVERY) folds them into
-# codex-pool.json, which the Codex status module reads. The endpoint is left
-# what only it supplies (credits, the reserve window, a reading while Codex is
-# idle) on Claude's 15-minute clock. Lazy, like Claude's.
+# CODEX'S TWO CLOCKS. Its endpoint fetch (CodexBar, below) used to run every
+# @codexbar_stale_after_seconds (120 s) all day, Codex in use or not. Now only
+# while Codex is in USE: a turn since the last fetch (codex_used_since), so the numbers can have moved. Otherwise it waits
+# @codexbar_codex_stale_after_seconds. That idle clock stays under 15 min:
+# CuaNotch calls a block older than 15 min stale (usageStaleAfter), and at
+# 900 s its Codex card dimmed for a moment before every fetch; the fast clock
+# is what its projection needs (3 samples in 30 min). The per-turn numbers in
+# the rollouts' token_counts go to codex-pool.json (codex-pool sync, --tick,
+# at most once a minute), which the Codex status module reads. Lazy, like
+# Claude's.
 CODEX_STALE_AFTER_SECONDS=''
 codex_stale_after_seconds() {
   [[ -n "$CODEX_STALE_AFTER_SECONDS" ]] && return 0
-  CODEX_STALE_AFTER_SECONDS="$(parse_int_with_default "$(opt_or_env_or_default '@codexbar_codex_stale_after_seconds' 'CODEXBAR_CODEX_STALE_AFTER_SECONDS' '900')" 900)"
+  CODEX_STALE_AFTER_SECONDS="$(parse_int_with_default "$(opt_or_env_or_default '@codexbar_codex_stale_after_seconds' 'CODEXBAR_CODEX_STALE_AFTER_SECONDS' '780')" 780)"
   if (( CODEXBAR_USAGE_DEBUG == 0 && CODEX_STALE_AFTER_SECONDS < 30 )); then
     CODEX_STALE_AFTER_SECONDS=30
   fi
   return 0
+}
+# codex_used_since EPOCH: has a Codex turn reported usage since then? codex-pool
+# sync keeps the newest rollout token_count's time (last_activity), resumed old
+# threads included. Nothing bash 4 here: UsageBar runs this script with macOS's
+# bash 3.2, where `printf %()T` plus set -u would end the whole refresh.
+codex_used_since() {
+  local last
+  last="$(jq -r '(.last_activity // 0) | floor' "${CACHE_DIR}/codex-pool.json" 2>/dev/null || true)"
+  [[ "$last" =~ ^[0-9]+$ ]] && (( last > $1 ))
 }
 CODEX_POOL_BIN="${CODEX_POOL_BIN:-$HOME/.local/bin/codex-pool}"
 CODEX_POOL_SYNC_EVERY="${CODEX_POOL_SYNC_EVERY:-60}"
@@ -1200,6 +1211,10 @@ provider_refresh_due() {
 
   ts="$(provider_updated_at "$provider")"
   age=$(( now - ts ))
+  # Codex in use: the fast clock (CODEX'S TWO CLOCKS, above).
+  if [[ "$provider" == 'codex' ]] && (( age < stale_after && age >= STALE_AFTER_SECONDS )) && codex_used_since "$ts"; then
+    stale_after="$STALE_AFTER_SECONDS"
+  fi
   # Claude's numbers are stale the moment they belong to another account,
   # however young (see "Which Claude account").
   local other_account=0
@@ -2990,6 +3005,11 @@ fetch_via_codexbar_codex() {
   fi
   FETCH_SESSION_WINDOW_MINUTES="$(printf '%s' "$session_limit" | jq -er '.windowMinutes // empty | tonumber' 2>/dev/null || true)"
   FETCH_WEEKLY_WINDOW_MINUTES="$(printf '%s' "$weekly_limit" | jq -er '.windowMinutes // empty | tonumber' 2>/dev/null || true)"
+  # The long window is not a week on every plan (free: one day).
+  case "${FETCH_WEEKLY_WINDOW_MINUTES%%.*}" in
+    1440) FETCH_WEEKLY_LABEL='Daily' ;;
+    4320[0-9]|44640) FETCH_WEEKLY_LABEL='Monthly' ;;
+  esac
 
   local iso
   iso="$(printf '%s' "$session_limit" | jq -er -r '.resetsAt // empty | tostring' 2>/dev/null || true)"

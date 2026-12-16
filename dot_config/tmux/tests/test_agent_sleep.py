@@ -114,12 +114,21 @@ static void hook(const char *what, int argc, char **argv) {
     for (i = 1; i < argc; i++) { n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " '%s'", argv[i]); }
     system(cmd);
 }
+/* home/popups: the menu Codex opens over a composer that ends in this text (an
+   `@name`); while it is up no Ctrl+G is taken. */
+static int popup(void) {
+    char p[2048], end[256]; FILE *f; size_t n = 0, d = strlen(draft);
+    home_file(p, sizeof p, "popups");
+    if ((f = fopen(p, "r"))) { n = fread(end, 1, sizeof end - 1, f); fclose(f); }
+    return n > 0 && d >= n && !strncmp(draft + d - n, end, n);
+}
 static void draw(void) {
     const char *d = draft, *s;
     int i, n, w = 40, row = 3, col = 3;
     printf("\033[H\033[2J");
     if (!strcmp(kind, "codex")) {
         printf("hello codex\n\n");
+        if (popup()) { printf("  src/bob.py\n  enter insert \xc2\xb7 esc close\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n"); row += 3; }
         if (!getenv("FAKE_NOBOX")) {
             if (*d) {
                 /* A tall draft scrolls inside the composer, as Codex's: its
@@ -155,15 +164,32 @@ static void put_file(const char *name, const char *data, size_t n, const char *m
 }
 static void composer_changed(void) { put_file("codex-composer", draft, strlen(draft), "w"); draw(); }
 static void add(char c) { size_t n = strlen(draft); if (n + 1 < sizeof draft) { draft[n] = c; draft[n + 1] = 0; } }
+static void editor_run(void);
 /* Ctrl+G, as Codex 0.177.4's: bracketed paste off while $VISUAL runs, and on
    again only a beat after it exits (its file read back first, trailing
    whitespace trimmed). home/ctrl-g-delay: seconds this Ctrl+G is late (a busy
    codex), taken once. */
 static void editor(void) {
+    if (popup()) { put_file("ctrl-g-lost", "x", 1, "a"); return; }
+    editor_run();
+    /* home/ctrl-g-again: this many more were read before the editor ran (a
+       codex busy then): they come right after it. */
+    {
+        char p[2048]; FILE *f; int n = 0;
+        home_file(p, sizeof p, "ctrl-g-again");
+        if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); unlink(p); }
+        while (n-- > 0) { usleep(300000); editor_run(); }
+    }
+}
+static void editor_run(void) {
     char p[2048], cmd[4096]; const char *v = getenv("VISUAL"); int fd, rc, late = 0; FILE *f; size_t n;
     home_file(p, sizeof p, "ctrl-g-delay");
     if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &late) != 1) late = 0; fclose(f); unlink(p); }
     if (late > 0) sleep((unsigned)late);
+    /* home/ctrl-g-drop: this many are dropped (a Codex just resumed). */
+    home_file(p, sizeof p, "ctrl-g-drop"); late = 0;
+    if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &late) != 1) late = 0; fclose(f); }
+    if (late > 0) { if ((f = fopen(p, "w"))) { fprintf(f, "%d", late - 1); fclose(f); } return; }
     put_file("codex-editor.log", "ctrl-g\n", 7, "a");
     if (!v || !*v) return;
     home_file(p, sizeof p, "codex-edit-XXXXXX");
@@ -173,6 +199,7 @@ static void editor(void) {
     printf("\033[?2004l"); fflush(stdout);
     snprintf(cmd, sizeof cmd, "%s '%s'", v, p);
     rc = system(cmd);
+    tcflush(0, TCIFLUSH);   /* (keys typed while its editor ran are dropped) */
     if (rc == 0 && (f = fopen(p, "r"))) {
         n = fread(draft, 1, sizeof draft - 1, f); draft[n] = 0; fclose(f);
         while (n && strchr(" \t\n\r\v\f", draft[n - 1])) draft[--n] = 0;
@@ -186,6 +213,7 @@ static void editor(void) {
    FAKE_RAW_EXIT: as the real Codex 0.177.4, -isig too, and left raw when a
    SIGTERM ends it (C-c is then a literal byte to the shell, no interrupt). */
 static void codex_loop(void) {
+    char p0[2048];
     struct termios t0, t; unsigned char c; int paste = 0; char esc[8]; int ne = 0; ssize_t r;
     int raw_exit = getenv("FAKE_RAW_EXIT") != NULL;
     tcgetattr(0, &t0); t = t0; t.c_lflag &= ~(ICANON | ECHO); t.c_iflag &= ~(ICRNL); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
@@ -209,6 +237,9 @@ static void codex_loop(void) {
         }
         if (paste) { add(c == '\r' ? '\n' : (char)c); continue; }
         if (c == 7) { editor(); continue; }
+        /* home/no-enter: an Enter that sends nothing. */
+        home_file(p0, sizeof p0, "no-enter");
+        if (c == '\r' && access(p0, F_OK) == 0) continue;
         if (c == '\r' || c == '\n' || c == '\t') { put_file("codex-submitted", draft, strlen(draft), "a"); draft[0] = 0; composer_changed(); continue; }
         if (c == 127) { size_t n = strlen(draft); if (n) draft[n - 1] = 0; composer_changed(); continue; }
         add((char)c); composer_changed();
@@ -921,6 +952,22 @@ class Harnesses(SleepBase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn(f"command codex resume '{now}'", r.stdout)
         self.assertNotIn(sid, r.stdout)
+
+    def test_a_codex_thread_not_prompted_yet(self):
+        """A /new or /resume its record does not follow yet, by Codex's own log
+        (codex-terminal-owner screen): refused; the recorded one again, or a
+        log that does not say: slept."""
+        win, sid = self.harness("codex")
+        own = Path(self.env["HOME"]) / ".local/bin/codex-terminal-owner"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: own.unlink(missing_ok=True))
+        other = str(uuid.uuid4())
+        for said, refused in ((other, True), (sid, False), ("", False)):
+            own.write_text(f'#!/bin/sh\n[ "$1" = screen ] && echo "{said}"\n')
+            own.chmod(0o755)
+            with self.subTest(said=said):
+                v = self.verdict(win)
+                self.assertEqual(f"can't tie its codex session to what is on screen ({other}; lookup {sid})" in v, refused, v)
 
     def test_a_kill_that_does_not_end_it(self):
         """Deaf to SIGTERM: undone in place (never -9, never typed, no toast).
@@ -1715,6 +1762,356 @@ class CodexDrafts(SleepBase):
         self.assertEqual((self.composer(), self.ctrl_gs(), self.rec(sid)["draft_done"]), ("mine", 0, "handed"))
         [toast] = self.toasts()
         self.assertIn("proj/My codex: its unsent draft could not be put back (something was typed in it first)", toast[9])
+
+
+class CodexSend(CodexDrafts):
+    """`_codex_draft send` (tmux-mcp's `via codex editor`): a message through a
+    composer that holds a draft. The message alone is submitted; the draft is
+    back byte for byte, or in a file Mack is told of; or nothing was sent and
+    the composer is as it was."""
+
+    def send_cmd(self, win, text, pid=None):
+        f = self.home / "message"
+        f.write_text(text)
+        pane = self.t("display", "-p", "-t", win, "#{pane_id}")
+        return ["/bin/bash", str(tar.REFRESH), "_codex_draft", "send", pane, str(pid or self.fg(win)), str(f)]
+
+    def send(self, win, text, rc=0, env=None):
+        r = subprocess.run(self.send_cmd(win, text), env=dict(self.env, **(env or {})),
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual((r.returncode, r.stderr), (rc, ""), r.stdout)
+        self.assertEqual(list(self.req_dir().glob("*")) if self.req_dir().exists() else [], [])
+        return r.stdout.strip()
+
+    def submitted(self):
+        f = self.home / "codex-submitted"
+        return f.read_text() if f.exists() else ""
+
+    def before_second_ctrl_g(self, hook):
+        self.tmux_seam('cat > "$0" <<\'E\'\n#!/bin/sh\nrm -f "$0"\n' + hook + '\nE\nchmod 755 "$0"\n')
+
+    def test_the_message_goes_alone_and_the_draft_is_back_exact(self):
+        win, _ = self.harness("codex")
+        self.typed(win, NASTY)
+        self.assertRegex(self.send(win, "do this\n  now, please\n"), r"^enter \d{10}\nsent \d{10}$")
+        self.assertEqual((self.submitted(), self.composer()), ("do this\n  now, please", NASTY))
+        self.assertEqual((self.drafts(), self.toasts()), ([], []))
+
+    def test_a_last_word_that_opens_a_menu_is_closed_off(self):
+        win, _ = self.harness("codex")
+        for i, (m, want) in enumerate((("ask @bob", "ask @bob \u2060"), ("pay $5", "pay $5 \u2060"), ("a@b.c now", "a@b.c now"))):
+            with self.subTest(m):
+                if i == 0:
+                    self.typed(win, "mine  ")
+                (self.home / "codex-submitted").unlink(missing_ok=True)
+                self.send(win, m)
+                self.assertEqual((self.submitted(), self.composer()), (want, "mine  "))
+
+    def test_refused_before_a_key(self):
+        win, _ = self.harness("codex")
+        pane = self.t("display", "-p", "-t", win, "#{pane_id}")
+        self.assertIn("read empty", self.send(win, "hi", rc=3))
+        self.typed(win, "look at [Image #1] ")
+        self.assertIn("image", self.send(win, "hi", rc=3))
+        self.t("send-keys", "-t", win, *["BSpace"] * 11)
+        self.until("no image", lambda: self.composer() == "look at ")
+        self.assertIn("slash command", self.send(win, "/clear", rc=3))
+        self.opt(win, "@agent_asleep", "1 x")
+        self.assertIn("asleep", self.send(win, "hi", rc=3))
+        self.t("set-option", "-uw", "-t", win, "@agent_asleep")
+        j = self.state / f"journal/{win.lstrip('@')}.json"
+        j.parent.mkdir(parents=True, exist_ok=True)
+        j.write_text("{}")
+        self.assertIn("restarting it", self.send(win, "hi", rc=3))
+        j.unlink()
+        lock = self.state / "lock"                     # held by a live agent-refresh (or codex-limit)
+        holder = subprocess.Popen(["/bin/bash", "-c", "sleep 60; : agent-refresh.sh"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        lock.mkdir(parents=True)
+        start = subprocess.run(["ps", "-o", "lstart=", "-p", str(holder.pid)], env=dict(os.environ, LC_ALL="C"),
+                               capture_output=True, text=True).stdout.strip()
+        (lock / "pid").write_text(f"{holder.pid}\n{start}\n")
+        self.assertIn("lock is held", self.send(win, "hi", rc=3, env={"AGENT_REFRESH_SEND_LOCK_WAIT": "1"}))
+        self.assertTrue(lock.exists())
+        shutil.rmtree(lock)
+        self.assertEqual((self.ctrl_gs(), self.submitted(), self.composer()), (0, "", "look at "))
+        bare, _ = self.harness("codex", env="VISUAL=")
+        self.assertIn("not started with codex-editor", self.send(bare, "hi", rc=3))
+        self.assertEqual((self.drafts(), self.toasts()), ([], []))
+
+    def test_an_unexpanded_paste_or_a_failed_save_leaves_the_composer(self):
+        win, _ = self.harness("codex")
+        self.typed(win, "see [Pasted Content 2000 chars] \t")
+        self.assertIn("paste", self.send(win, "hi", rc=3))
+        self.assertEqual((self.submitted(), self.composer()), ("", "see [Pasted Content 2000 chars] \t"))
+        self.t("send-keys", "-t", win, *["BSpace"] * 40)
+        self.until("an empty composer", lambda: self.composer() == "")
+        self.typed(win, "mine \t")
+        d = self.state / "drafts"                      # (as a full disk: nothing can be written)
+        self.tmux_seam(f'chmod 500 "{d}"\n')
+        try:
+            r = subprocess.run(self.send_cmd(win, "hi"), env=dict(self.env, AGENT_REFRESH_CODEX_EDITOR_TICKS="15"),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 3, r.stdout)
+        finally:
+            d.chmod(0o700)
+        self.assertEqual((self.submitted(), self.composer()), ("", "mine \t"))
+
+    def test_an_enter_that_sends_nothing_is_undone(self):
+        win, _ = self.harness("codex")
+        self.typed(win, "mine  \n\t")
+        (self.home / "no-enter").write_text("")
+        self.assertIn("Enter did not send it", self.send(win, "hi", rc=3))
+        self.assertEqual((self.submitted(), self.composer(), self.drafts(), self.toasts()), ("", "mine  \n\t", [], []))
+
+    def test_what_is_typed_meanwhile_joins_the_draft(self):
+        win, _ = self.harness("codex")
+        self.typed(win, "mine, ")
+        self.before_second_ctrl_g(f'{tar.TMUX} -f /dev/null send-keys -t {win} -l "and more"; sleep 0.5')
+        self.send(win, "hi")
+        self.assertEqual((self.submitted(), self.composer(), self.drafts()), ("hi", "mine, and more", []))
+
+    def at_enter(self, hook, times=1):
+        """<hook> run right before the Enter is pressed, the first <times>."""
+        (self.home / "at-enter").write_text("x" * times)
+        self.exe(self.home / "enter-hook", "#!/bin/sh\n" + hook + "\n")
+        self.exe(self.home / "bin/tmux", f'''#!/bin/sh
+case "$*" in *" Enter ; delete-buffer"*)
+    if [ -s "$HOME/at-enter" ]; then n=$(cat "$HOME/at-enter"); printf %s "${{n#x}}" > "$HOME/at-enter"; "$HOME/enter-hook"; fi ;;
+esac
+exec {tar.TMUX} "$@"
+''')
+
+    def slow_editor(self, verb, secs, before=False):
+        """codex-editor <secs> slow at <verb>: before its answer, or after it."""
+        t = self.shim.read_text()
+        w = f'[ "$verb" = {verb} ] && {{ : > "$HOME/slow-{verb}"; sleep {secs}; }}\n'
+        a = 'umask 077\n' if before else "# 0 otherwise: Codex reads"
+        self.assertEqual(t.count(a), 1)
+        self.shim.write_text(t.replace(a, w + a))
+
+    def test_a_key_typed_right_before_the_enter_joins_the_draft(self):
+        win, _ = self.harness("codex")
+        self.typed(win, "mine dra")
+        self.at_enter(f'{tar.TMUX} -f /dev/null send-keys -t {win} -l ft; sleep 0.1', times=2)
+        self.send(win, "hi")
+        self.assertEqual((self.submitted(), self.composer(), self.drafts()), ("hi", "mine draftft", []))
+
+    def test_someone_who_never_stops_typing_gets_nothing_sent(self):
+        win, _ = self.harness("codex")
+        self.typed(win, "mine ")
+        self.at_enter(f'{tar.TMUX} -f /dev/null send-keys -t {win} -l z; sleep 0.1', times=50)
+        self.assertIn("keeps typing", self.send(win, "hi", rc=3))
+        self.assertEqual((self.submitted(), self.composer(), self.drafts(), self.toasts()), ("", "mine zzzzzzzz", [], []))
+
+    def test_an_enter_that_cannot_be_pressed_is_undone(self):
+        """The pane went into copy mode: no Enter, and the undo waits it out."""
+        win, _ = self.harness("codex")
+        self.typed(win, "mine\t")
+        t = f"{tar.TMUX} -f /dev/null"
+        self.at_enter(f'{t} copy-mode -t {win}; (sleep 1.5; {t} send-keys -t {win} -X cancel) >/dev/null 2>&1 &')
+        self.assertIn("Enter could not be pressed", self.send(win, "hi", rc=3))
+        self.assertEqual((self.submitted(), self.composer(), self.drafts(), self.toasts()), ("", "mine\t", [], []))
+
+    def test_an_open_menu(self):
+        """No Ctrl+G is taken while a menu is open: refused at the start; one
+        opened while the send runs is closed by a blank, which goes again."""
+        win, _ = self.harness("codex")
+        (self.home / "popups").write_text("@bo")
+        self.typed(win, "see @bo")
+        self.assertIn("a popup is open over its composer", self.send(win, "hi", rc=3))
+        self.assertEqual((self.ctrl_gs(), (self.home / "ctrl-g-lost").exists()), (0, False))
+        self.t("send-keys", "-t", win, "Space", "x")
+        self.until("no menu", lambda: self.composer() == "see @bo x")
+        # (typed as soon as the codex is back from the swap)
+        self.exe(self.home / "bin/tmux", f'''#!/bin/sh
+case "$*" in *bracket_paste_flag*"C-g"*) ;; *"display-message"*bracket_paste_flag*)
+    if [ "$({tar.TMUX} "$@")" = 1 ] && [ ! -e "$HOME/menu-typed" ] && [ "$(cat "$HOME/codex-composer")" = hi ]; then
+        : > "$HOME/menu-typed"; {tar.TMUX} send-keys -t {win} -l "@bo"; sleep 0.2
+    fi ;;
+esac
+exec {tar.TMUX} "$@"
+''')
+        self.send(win, "hi")
+        self.assertTrue((self.home / "menu-typed").exists())
+        self.assertEqual((self.submitted(), self.composer(), self.drafts()), ("hi", "see @bo x@bo", []))
+        self.assertFalse((self.home / "ctrl-g-lost").exists())
+
+    def test_a_menu_over_the_message_itself_gets_no_enter(self):
+        win, _ = self.harness("codex")
+        (self.home / "popups").write_text("hi")
+        self.typed(win, "mine")
+        self.assertIn("a popup is open over the message", self.send(win, "hi", rc=3))
+        self.assertEqual((self.submitted(), self.composer(), self.drafts(), self.toasts()), ("", "mine", [], []))
+
+    def test_macks_own_enter_after_the_swap(self):
+        """It sent the message: the session says so (sent), or does not (not
+        confirmed, as a Ctrl+C or Ctrl+U would leave it). The draft is back."""
+        roll = self.home / "rollout.jsonl"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 1))
+        said = lambda t, at: json.dumps({"timestamp": at, "type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]}}) + "\n"
+        for name, rows, rc in (("sent", said("hi", stamp), 0), ("not said", said("other", stamp), 5),
+                               ("an old one", said("hi", "2026-01-02T03:04:05.000Z"), 5)):
+            with self.subTest(name):
+                win, _ = self.harness("codex")
+                self.opt(win, "@agent_rollout", str(roll))
+                roll.write_text(rows)
+                (self.home / "codex-submitted").unlink(missing_ok=True)
+                self.typed(win, "mine  ")
+                self.before_second_ctrl_g(f'{tar.TMUX} -f /dev/null send-keys -t {win} Enter; sleep 0.3')
+                out = self.send(win, "hi", rc=rc)
+                self.assertRegex(out, r"^sent \d{10}$" if rc == 0 else r"^unconfirmed\nthe message left its composer")
+                self.assertEqual((self.submitted(), self.composer(), self.drafts(), self.toasts()), ("hi", "mine  ", [], []))
+                self.t("kill-window", "-t", win)
+
+    def test_one_killed_after_its_enter_has_said_it_was_sent(self):
+        win, _ = self.harness("codex")
+        self.typed(win, "mine")
+        self.slow_editor("load", 5, before=True)
+        p = subprocess.Popen(self.send_cmd(win, "hi"), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.until("sent, its draft on the way", (self.home / "slow-load").exists, secs=20)
+        p.terminate()
+        out, _ = p.communicate(timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        [f] = self.drafts()
+        self.assertRegex(out, rf"^enter \d{{10}}\nsent \d{{10}}\nit was cut short; its draft is in {re.escape(str(f))}\n$")
+        self.assertEqual(f.read_text(), "mine")
+
+    def test_a_slow_editor_never_puts_the_draft_back_twice(self):
+        # Slow to come back, within 15 s: waited for. Past it (here 1 s): in the
+        # composer already, so never tried again, and in a file too.
+        for env, rc in (({}, 0), ({"AGENT_REFRESH_CODEX_SETTLE_TICKS": "20"}, 4)):
+            with self.subTest(rc):
+                win, _ = self.harness("codex")
+                shutil.copy(EDITOR_SHIM, self.shim)
+                self.slow_editor("load", 5)
+                self.typed(win, "mine")
+                self.send(win, "hi", rc=rc, env=env)
+                self.until("the draft", lambda: self.composer() == "mine")
+                time.sleep(3)
+                self.assertEqual((self.composer(), [f.read_text() for f in self.drafts()]), ("mine", ["mine"] if rc else []))
+                self.t("kill-window", "-t", win)
+
+    def test_an_edit_already_in_is_never_made_again(self):
+        """Text in the composer after the send (typed since): the draft goes in
+        front of it; a codex that does not come back from that: once only."""
+        win, _ = self.harness("codex")
+        self.slow_editor("edit", 5)
+        self.typed(win, "mine ")
+        self.exe(self.home / "bin/tmux", f'''#!/bin/sh
+case "$*" in *cursor_flag*) if [ -s "$HOME/codex-submitted" ] && [ ! -e "$HOME/since" ]; then
+    : > "$HOME/since"; {tar.TMUX} send-keys -t {win} -l "since"; sleep 0.2; fi ;; esac
+exec {tar.TMUX} "$@"
+''')
+        self.send(win, "hi", rc=4, env={"AGENT_REFRESH_CODEX_SETTLE_TICKS": "20"})
+        time.sleep(4)
+        self.assertEqual((self.submitted(), self.composer(), [f.read_text() for f in self.drafts()]), ("hi", "mine since", ["mine "]))
+
+    def test_a_request_taken_late_is_waited_for(self):
+        """codex-editor took the request and answers past Ctrl+G's 5 s (here 1):
+        what it did to the composer counts."""
+        for verb in ("swap", "take", "load"):
+            with self.subTest(verb):
+                win, _ = self.harness("codex")
+                shutil.copy(EDITOR_SHIM, self.shim)
+                self.slow_editor(verb, 4, before=True)
+                (self.home / "codex-submitted").unlink(missing_ok=True)
+                self.typed(win, "mine \t")
+                self.send(win, "hi", env={"AGENT_REFRESH_CODEX_EDITOR_TICKS": "10"})
+                self.assertEqual((self.submitted(), self.composer(), self.drafts()), ("hi", "mine \t", []))
+                self.t("kill-window", "-t", win)
+
+    def test_codexlook_on_real_codex_screens(self):
+        helper = self.home / "helper.py"
+        helper.write_text(Path(tar.REFRESH).read_text().split("python3 -I -c '", 1)[1].split("\n' \"$@\"", 1)[0])
+        fx = Path(__file__).parent / "fixtures/codex-screens"
+        cur = json.loads((fx / "cursors.json").read_text())
+        def look(name, msg):
+            (self.home / "look").write_text(",".join(cur[name].split(",")[:2]) + "\n" + (fx / f"{name}.ansi").read_text())
+            (self.home / "msg").write_text(msg)
+            r = subprocess.run([sys.executable, "-I", str(helper), "codexlook", str(self.home / "look"), str(self.home / "msg")],
+                               capture_output=True, text=True)
+            self.assertEqual(r.stderr, "")
+            return r.returncode, r.stdout.split("\n")[1].split(" ", 1)[1]
+        for name in ("177-normal", "177-multi"):
+            with self.subTest(name):
+                text = look(name, "x")[1]
+                self.assertGreater(len(text), 3)
+                self.assertEqual([look(name, m)[0] for m in (text, "more above it " + text, text + "\u2060", text + "x", text[1:])],
+                                 [0, 0, 0, 1, 1])
+        for name in ("177-atpopup", "177-slash"):
+            self.assertEqual(look(name, look(name, "x")[1])[0], 4)
+        self.assertEqual(look("177-empty", "x")[0], 1)
+
+    def test_cut_short_the_draft_is_in_a_file_and_mack_is_told(self):
+        win, _ = self.harness("codex")
+        self.typed(win, NASTY)
+        self.before_second_ctrl_g(f'echo 5 > "{self.home}/ctrl-g-delay"')
+        p = subprocess.Popen(self.send_cmd(win, "hi"), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.until("the second Ctrl+G", lambda: (self.home / "ctrl-g-delay").exists() or self.composer() == "hi")
+        p.terminate()
+        p.communicate(timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        [f] = self.drafts()
+        self.assertRegex(f.name, r"^handed-codex-\d+-\d+\.txt$")
+        self.assertEqual((f.read_bytes(), self.submitted()), (NASTY.encode(), ""))
+        [toast] = self.toasts()
+        self.assertIn(str(f), " ".join(toast))
+        self.assertFalse((self.state / "lock").exists())
+
+    def test_a_send_killed_outright_is_handed_over_by_the_next_sweep(self):
+        d = self.state / "drafts"
+        d.mkdir(parents=True)
+        for n, age in (("send-100-1.draft", 600), ("send-100-1", 600), ("send-200-2.draft", 1)):
+            (d / n).write_text("mine")
+            os.utime(d / n, (time.time() - age,) * 2)
+        self.sl("sweep")
+        self.assertEqual([f.name for f in self.drafts()], ["handed-codex-100-1.txt", "send-200-2.draft"])
+        [toast] = self.toasts()
+        self.assertIn("handed-codex-100-1.txt", " ".join(toast))
+
+    def test_a_ctrl_g_dropped_by_a_codex_just_resumed_is_pressed_again(self):
+        """Codex 0.177.4 and 0.178.0 draw a resumed composer before they take a
+        Ctrl+G; codex-limit's restart puts its draft back right then."""
+        win, _ = self.harness("codex")
+        (self.home / "ctrl-g-drop").write_text("2")
+        f = self.home / "d.txt"
+        f.write_text("mine  \n\t")
+        cmd = self.send_cmd(win, "x")
+        r = subprocess.run([*cmd[:3], "put", *cmd[4:6], str(f)], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual((self.composer(), self.ctrl_gs()), ("mine  \n\t", 2))
+
+    def test_a_second_press_of_a_load_that_lands_late_opens_no_editor(self):
+        win, _ = self.harness("codex")
+        (self.home / "ctrl-g-delay").write_text("2")
+        (self.home / "ctrl-g-again").write_text("1")
+        f = self.home / "d.txt"
+        f.write_text("mine")
+        cmd = self.send_cmd(win, "x")
+        r = subprocess.run([*cmd[:3], "put", *cmd[4:6], str(f)], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr, self.composer()), (0, "", "", "mine"))
+
+    def test_codexpop_on_real_codex_screens(self):
+        helper = self.home / "helper.py"
+        code = Path(tar.REFRESH).read_text().split("python3 -I -c '", 1)[1].split("\n' \"$@\"", 1)[0]
+        helper.write_text(code)
+        fx = Path(__file__).parent / "fixtures/codex-screens"
+        for name, popup in (("177-empty", 0), ("177-multi", 0), ("177-chip", 0), ("177-normal", 0),
+                            ("177-atpopup", 1), ("177-slash", 1)):
+            with self.subTest(name):
+                r = subprocess.run([sys.executable, "-I", str(helper), "codexpop", str(fx / f"{name}.ansi")],
+                                   capture_output=True, text=True)
+                self.assertEqual((r.returncode != 0, r.stderr), (bool(popup), ""))
+
+
+# (CodexDrafts' own tests run once, there.)
+for _n in [n for n in dir(CodexDrafts) if n.startswith("test_")]:
+    if _n not in CodexSend.__dict__:
+        setattr(CodexSend, _n, None)
+del _n
 
 
 class CodexRefresh(SleepBase):

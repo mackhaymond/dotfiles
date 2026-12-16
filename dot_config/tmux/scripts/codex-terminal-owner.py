@@ -21,6 +21,7 @@ import uuid
 
 ROOT = Path(os.environ.get("CODEX_TERMINAL_OWNER_DIR", str(Path.home() / ".cache/codex-terminal-owners")))
 SID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+THREAD = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 OPTION_OPERANDS = {"-c", "--config", "--enable", "--disable", "-C", "--cd", "-m", "--model", "-p", "--profile",
                    "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image", "--add-dir", "--local-provider"}
 
@@ -139,6 +140,60 @@ def thread_row(home, columns, sid):
         return db.execute(query, (sid,)).fetchone()
 
 
+# A log row of a thread/start, resume or fork request: its spans, then `: ` and
+# the message. The id is a bare field of one of the spans, never in a quoted
+# value or the message.
+THREAD_REQUEST = re.compile(r'\s*app_server\.request\{[^{}]*\brpc\.method="thread/(?:start|resume|fork)"[^{}]*\brpc\.request_id=([^\s{}]+)')
+SPANS = re.compile(r"\s*[\w.]+(?:\{[^{}]*\})?(?::[\w.]+(?:\{[^{}]*\})?)*")
+SPAN_THREAD = re.compile(r"[{ ]thread\.id=([0-9a-fA-F-]{36})(?=[ }])")
+OPENING = 30   # s without a word a resume or fork may take to name its thread
+
+
+def open_log(path):
+    """Codex's log, read-only. As in thread_row: once nobody has it open (an
+    idle frontend) there is no -shm, and only immutable=1 can read it."""
+    quiet = path.exists() and not any(Path(f"{path}-{x}").exists() for x in ("shm", "wal"))
+    return sqlite3.connect(path.as_uri() + ("?mode=ro&immutable=1" if quiet else "?mode=ro"), uri=True, timeout=.3)
+
+
+def screen_thread(pid):
+    """The thread the Codex TUI `pid` has on screen: "" = its log does not say,
+    "?" = another one is being opened, or which one cannot be told.
+
+    By its own log (logs_2.sqlite): its newest thread/start, resume or fork
+    request, and the thread.id in that request's rows (their thread_id column is
+    mostly NULL: 0.177.4). An in-TUI /new or /resume reaches no hook until that
+    thread's first prompt, so codex-session-track's record still names the one
+    before. Not a `temporary-` request: the hidden thread that writes a title.
+    A resume or fork that still names none OPENING s after its last row failed
+    (a thread open in another Codex): the one before it is still on screen.
+    tmux-mcp's codexScreenThread reads it the same way.
+    """
+    home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    said = " OR ".join("feedback_log_body LIKE '%rpc.method=\"thread/" + m + "\"%'" for m in ("start", "resume", "fork"))
+    opened, last = {}, {}   # request id -> its thread, in the order they were made; its newest row
+    try:
+        with contextlib.closing(open_log(home / "logs_2.sqlite")) as db:
+            for ts, column, body in db.execute(
+                    "SELECT ts, thread_id, substr(feedback_log_body, 1, 8000) FROM logs WHERE id > (SELECT COALESCE(MAX(id), 0) - 200000"
+                    f" FROM logs) AND process_uuid GLOB ? AND ({said}) ORDER BY id", (f"pid:{int(pid)}:*",)):
+                request = THREAD_REQUEST.match(body)
+                if not request or request[1].startswith("temporary-"):
+                    continue
+                spans = SPANS.match(re.sub(r'"(?:[^"\\]|\\.)*"', '""', body))
+                named = SPAN_THREAD.search(spans[0]) if spans else None
+                thread = named[1] if named else column if THREAD.fullmatch(column or "") else ""
+                opened[request[1]] = opened.get(request[1]) or thread
+                last[request[1]] = (ts, 'rpc.method="thread/start"' in request[0])
+    except (sqlite3.Error, ValueError):
+        return ""
+    for request, thread in reversed(opened.items()):
+        ts, start = last[request]
+        if thread or start or time.time() - ts < OPENING:
+            return thread or "?"
+    return ""
+
+
 def leading_args(args):
     """(options before the first positional, that positional or None, the rest).
 
@@ -197,6 +252,51 @@ def codex_role(args):
     return "frontend" if interactive_args(args) else None
 
 
+def user_thread(sid):
+    """A root thread a user started, by Codex's state DB."""
+    home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    row = thread_row(home, "thread_source, source, agent_path", sid)
+    return bool(row and row[0] == "user" and row[1] in ("cli", "vscode") and not row[2])
+
+
+def frontend_record(sid, pid):
+    """direct_owner()'s record for the frontend `pid` on $TMUX_PANE's TTY, or None."""
+    record = capture(pid, os.environ.get("TMUX", "").split(",")[0], os.environ.get("TMUX_PANE", ""))
+    if not record:
+        return None
+    token = direct_token(record)
+    return dict(record, session_id=sid, token=token, binding_id=token + ":" + sid, bound_at=0, direct=True)
+
+
+def launched_owner(sid, pid):
+    """direct_owner() from the other end: the frontend that launcher `pid` is,
+    or started (npm's `codex` is a node script that spawns the native one),
+    running `resume <sid>`. None: not there yet. False: never (not a user's
+    thread, or the codex that came up is not on it).
+    """
+    try:
+        if not THREAD.fullmatch(sid or "") or not user_thread(sid):
+            return False
+        kids, argv = {}, {}
+        for line in run(["ps", "-A", "-ww", "-o", "pid=,ppid=,command="]).stdout.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3:
+                kids.setdefault(int(fields[1]), []).append(int(fields[0]))
+                argv[int(fields[0])] = fields[2]
+        level = [int(pid)]
+        for _ in range(4):
+            for p in level:
+                # (ps joins the arguments with blanks: not parsed again, the
+                # launcher read the real ones.)
+                program, _, rest = argv.get(p, "").partition(" ")
+                if os.path.basename(program) == "codex":
+                    return frontend_record(sid, p) if re.search(rf"(^| )resume .*\b{sid}( |$)", rest) else False
+            level = [k for p in level for k in kids.get(p, [])]
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def direct_owner(sid):
     """Bind a hook to the terminal frontend whose own backend ran it.
 
@@ -214,9 +314,7 @@ def direct_owner(sid):
     delayed hook must not rebind an old thread in the shared registry.
     """
     try:
-        home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
-        row = thread_row(home, "thread_source, source, agent_path", sid)
-        if not row or row[0] != "user" or row[1] not in ("cli", "vscode") or row[2]:
+        if not user_thread(sid):
             return None
         pid = os.getppid()
         for _ in range(32):
@@ -232,12 +330,7 @@ def direct_owner(sid):
                 if role is None:
                     return None
                 if role == "frontend":
-                    record = capture(pid, os.environ.get("TMUX", "").split(",")[0], os.environ.get("TMUX_PANE", ""))
-                    if record:
-                        token = direct_token(record)
-                        return dict(record, session_id=sid, token=token, binding_id=token + ":" + sid,
-                                    bound_at=0, direct=True)
-                    return None
+                    return frontend_record(sid, pid)
             if parent <= 1 or parent == pid:
                 break
             pid = parent
@@ -328,8 +421,59 @@ def local_session_args(args):
     return args
 
 
+def resumed_thread(args):
+    """The thread `codex resume <uuid>` names, or None: no id given (the
+    picker, --last), one given by name, or another command (fork too)."""
+    _, positional, rest = leading_args(args)
+    if positional != "resume" or "--last" in rest:
+        return None
+    _, sid, _ = leading_args(rest)
+    return sid if sid and THREAD.fullmatch(sid) else None
+
+
+def register_resume(args):
+    """codex-session-track's record for a resumed thread, from the launch on.
+
+    Codex runs its SessionStart hooks at a session's first PROMPT, so a resumed
+    tab nobody has typed in had no record: agent sleep, codex-limit and
+    tmux-mcp could not tie it to its thread. A detached helper, off the
+    terminal and no child of the codex this process becomes, waits for that
+    codex and writes the record (`codex-session-track launched <pid>`); the
+    real SessionStart replaces it. The thread id goes in the environment: an
+    argv naming it reads as that session running (agent-refresh's sid_live).
+    Costs the launch two forks, and never fails it.
+    """
+    try:
+        sid = resumed_thread(args)
+        track = str(Path.home() / ".local/bin/codex-session-track")
+        if not sid or not os.environ.get("TMUX") or not os.environ.get("TMUX_PANE") or not os.access(track, os.X_OK):
+            return
+        me = os.getpid()
+        child = os.fork()
+        if child:
+            os.waitpid(child, 0)
+            return
+    except OSError:
+        return
+    try:
+        os.setsid()
+        if os.fork() == 0:
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            for i, arg in enumerate(args):   # the session's folder, as its own hook would say
+                where = args[i + 1] if arg in ("-C", "--cd") and args[i + 1:] else arg.partition("--cd=")[2]
+                if where and os.path.isdir(where):
+                    os.chdir(where)
+                    break
+            os.execve(track, [track, "launched", str(me)], dict(os.environ, CODEX_LAUNCHED_THREAD=sid))
+    finally:
+        os._exit(0)
+
+
 def launch(args):
     real = real_codex()
+    register_resume(args)
     os.execv(real, [real] + local_session_args(args))
 
 
@@ -339,6 +483,12 @@ def main():
         launch(args)
     elif mode == "resolve":
         print(json.dumps(resolve(args[0])))
+    elif mode == "screen":
+        print(screen_thread(args[0]))
+    elif mode == "launched":
+        # launched <launcher pid>, the thread in $CODEX_LAUNCHED_THREAD.
+        found = launched_owner(os.environ.get("CODEX_LAUNCHED_THREAD"), int(args[0]))
+        print(json.dumps(found or {"status": "unbound" if found is None else "never"}))
     elif mode == "bind":
         sid, pid, sock, pane = args
         owner = capture(int(pid), sock, pane)

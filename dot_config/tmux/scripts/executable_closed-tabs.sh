@@ -648,6 +648,10 @@ codex_tied_sid() {
                    and (.env.tmux_pane // "") == $pane and (.session_id // "") != "")
             | [.session_id, (.env.tmux_socket // "")] | join("\u001f")' "$rec" 2>/dev/null)
         if [ -n "$sid" ] && [ -n "$sock" ] && [ "$(real_path "$rsock")" = "$sock" ]; then
+            # (tracker, below: the record follows a /new or /resume only from
+            # that thread's first prompt on; Codex's own log names it at once.)
+            [ "${CODEX_TIED_SOURCES:-}" = tracker ] \
+                && start=$("$HOME/.local/bin/codex-terminal-owner" screen "$p" 2>/dev/null) && [ -n "$start" ] && sid=$start
             printf '%s\n' "$sid"
             return 0
         fi

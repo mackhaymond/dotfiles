@@ -318,10 +318,12 @@ built-in `ListAgents`/`SendMessage` for anything tmux-local — those name peers
   or not), a Copilot tab through its tmux-inbox extension when Copilot has
   extensions on (`via copilot inbox`), an agy tab started through the agy
   wrapper through its language server (`via agy rpc`); a draft in its box
-  stays. Anything else (an urgent-messaged Codex, which is interrupted with
-  Esc first, a Codex with a popup up or whose hook has not run this turn,
-  an OpenCode dialog or home screen, other harnesses) gets a bracketed
-  paste into its prompt. Either way it
+  stays. A Codex interrupted with Esc (an urgent message does that first)
+  with a draft in its box gets it through its editor key, and the draft is
+  put back (`via codex editor`; a result saying NOT CONFIRMED may have gone
+  out, so check before resending). Anything else (a Codex with a popup up or
+  whose hook has not run this turn, an OpenCode dialog or home screen, other
+  harnesses) gets a bracketed paste into its prompt. Either way it
   needs no cooperation from the receiver, and a mid-turn agent mostly takes
   it at its next tool call. Pass `wait_ms` to get its reply back. Messages are
   attributed `[message from @your-handle]` automatically.

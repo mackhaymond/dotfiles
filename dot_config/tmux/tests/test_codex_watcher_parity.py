@@ -65,6 +65,10 @@ class CodexParityTests(unittest.TestCase):
         return self.f.read()
 
     def tails(self):
+        """codex_tail's reads (the 64 KB ones)."""
+        return [t for t in self.all_tails() if not t.startswith("-c 262144 ")]
+
+    def all_tails(self):
         return self.tail_log.read_text().splitlines() if self.tail_log.exists() else []
 
     def events(self):
@@ -405,6 +409,8 @@ class CodexParityTests(unittest.TestCase):
                  [{"window": "@1", "tty": CODEX_TTY}])
         s = self.run_ticks(6)
         self.assertEqual(self.tails(), ["-c 65536 " + rp])           # one read over six ticks
+        # ...and at most one for its subagents (the gear, codex_turn_kids).
+        self.assertLessEqual(len(self.all_tails()), 2, self.all_tails())
         self.assertEqual(s["windows"]["@1"]["opts"]["@agent_state"], "needs-input")
         # Mid-run the user Escs the prompt: the append is seen, read once more,
         # and the reconcile acts on it.

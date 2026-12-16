@@ -2047,6 +2047,12 @@ def mcp_call(tool, args, pane_hint=None, timeout=None):
     return text
 
 
+def unconfirmed(e):
+    """message_agent's answer for a Codex that may well have got the message
+    (an error, so that nobody takes it for sent): never resend on it."""
+    return bool(re.search(r"(?m)^NOT CONFIRMED in ", e.msg or ""))
+
+
 # ---------------------------------------------------------------- outbox
 # Wake messages to a parent, batched: every notice is a file under
 # _outbox/<parent>/; whoever holds that parent's lock waits until the oldest
@@ -2135,6 +2141,11 @@ def flush_outbox(meta):
                                            "message": "\n".join(i["text"] for _, i in items)},
                          pane_hint=hint)
             except Fail as e:
+                if unconfirmed(e):
+                    for f, i in items:
+                        os.unlink(f)
+                        log_event(i["id"], "parent probably notified (not confirmed): " + i["text"])
+                    return
                 for f, i in items:
                     i["tries"] = i.get("tries", 0) + 1
                     log_event(i["id"], "notice failed (try %d): %s" % (i["tries"], e.msg))
@@ -2623,8 +2634,13 @@ def cmd_send(a):
     ok = False
     try:
         tm.run("set-option", "-uw", "-t", row["win"], "@agent_spawn_result")
-        text = mcp_call("message_agent", {"pane": row["pane"], "message": msg},
-                        pane_hint=(m.get("parent") or {}).get("pane"))
+        try:
+            text = mcp_call("message_agent", {"pane": row["pane"], "message": msg},
+                            pane_hint=(m.get("parent") or {}).get("pane"))
+        except Fail as e:
+            if not unconfirmed(e):
+                raise
+            text = e.msg   # the child may be on it: its turn stays
         ok = True
     finally:
         if old_term is not None:

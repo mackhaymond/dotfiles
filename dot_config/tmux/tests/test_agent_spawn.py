@@ -1355,6 +1355,16 @@ class Live(unittest.TestCase):
         self.assertEqual(len(self.meta(s)["turns"]), n + 1)
         self.assertEqual(self.meta(s)["turns"][-1]["status"], "pending")
 
+    def test_a_send_that_may_have_landed_keeps_its_turn(self):
+        s, p, w = self.spawn("--", "x")
+        self.start_turn(w, "p1")
+        self.end_turn(w, "p1")
+        n = len(self.meta(s)["turns"])
+        self.mcp.replies.append({"text": "NOT CONFIRMED in @a (m:1.0, pane %1): why. It may have been submitted", "isError": True})
+        r = self.cli("send", s, "more", "--json")
+        self.assertIn("NOT CONFIRMED in", json.loads(r.stdout)["detail"])
+        self.assertEqual(len(self.meta(s)["turns"]), n + 1)
+
     def test_a_woken_harness_that_dies_is_recorded(self):
         # The sleep's own SIGTERM: no .woke, or one from an earlier wake.
         sleep_dir = self.home / ".local/state/agent-sleep"
@@ -1554,6 +1564,14 @@ class Live(unittest.TestCase):
         self.mcp.replies[:] = ["sent to @stash-refusal-toast (could not wait: cannot)"]
         self.cli("_deliver", s3, AGENT_SPAWN_RETRY_S="0.1")
         self.assertEqual(len(self.mcp.calls), 6)                # once
+        self.assertEqual(list((self.state / "_outbox").glob("*/*.json")), [])
+        # Perhaps delivered (a Codex parent): never sent a second time.
+        s4, _, w4 = self.spawn("--", "q")
+        self.start_turn(w4, "p1")
+        self.end_turn(w4, "p1")
+        self.mcp.replies[:] = [{"text": "NOT CONFIRMED in @a (m:1.0, pane %1): why. It may have been submitted", "isError": True}]
+        self.cli("_deliver", s4, AGENT_SPAWN_RETRY_S="0.1")
+        self.assertEqual(len(self.mcp.calls), 7)
         self.assertEqual(list((self.state / "_outbox").glob("*/*.json")), [])
 
     def test_birth_failure_takes_the_window_back(self):

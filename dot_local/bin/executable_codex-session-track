@@ -10,12 +10,17 @@ plugin so its updates can't wipe it — invoked directly from ~/.codex/hooks.jso
 SessionStart: merge the hook payload with verified terminal ownership and
 write codex-<pid>.json, keyed by the terminal frontend pid. The shared daemon
 and its inherited environment do not identify the user's pane.
+`launched <pid>` ($CODEX_LAUNCHED_THREAD): the same record for a `codex resume
+<uuid>`, from its launch: Codex runs SessionStart at the first prompt only. The
+codex wrapper starts it (codex-terminal-owner.py register_resume); it waits for
+that codex, never replaces a record the hook wrote for it, and is replaced by it.
 SessionEnd: remove the record. Removal is best-effort — tmux-mcp ignores
 records whose pid is dead, so a SIGKILL'd session just goes stale harmlessly.
 
 Always exits 0: session tracking must never block the agent.
 """
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -79,7 +84,73 @@ def state_dir():
     return "/tmp/tmux-assistant-resurrect"
 
 
+def owner_says(*args):
+    return json.loads(subprocess.run([os.path.expanduser('~/.local/bin/codex-terminal-owner'), *args],
+                                     capture_output=True, text=True, timeout=3).stdout)
+
+
+def write_record(path, payload, owner, over=True):
+    """The record file, whole or not at all; `over` False: only if there is none."""
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    payload.update({
+        "tool": "codex",
+        "ppid": owner['frontend_pid'],
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "env": {
+            "tmux_pane": owner['pane'],
+            "tmux_socket": owner['tmux_socket'],
+            "shell": os.environ.get("SHELL", ""),
+        },
+        "frontend_start": owner['frontend_start'],
+        "owner_token": owner['token'],
+    })
+    fd, tmp = tempfile.mkstemp(prefix='.codex-', dir=d)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(payload, f)
+        if over:
+            os.replace(tmp, path)
+        else:
+            with contextlib.suppress(FileExistsError):
+                os.link(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+LAUNCH_WAIT = 20   # s for the resumed codex to come up (its launcher first)
+
+
+def launched(launcher):
+    sid = os.environ.get("CODEX_LAUNCHED_THREAD") or ""
+    cwd = os.getcwd()
+    rollout = rollout_path(sid)
+    if not rollout or not os.path.isfile(rollout) or under_codex_home(cwd):
+        return
+    deadline = time.monotonic() + LAUNCH_WAIT
+    owner = {}
+    while owner.get('status') != 'bound':
+        if time.monotonic() > deadline or owner.get('status') == 'never':
+            return
+        time.sleep(0.3)
+        os.kill(launcher, 0)   # gone: raises, done
+        with contextlib.suppress(Exception):
+            owner = owner_says('launched', str(launcher))
+    path = os.path.join(state_dir(), "codex-%d.json" % owner['frontend_pid'])
+    with contextlib.suppress(OSError, ValueError):
+        with open(path) as f:
+            cur = json.load(f)
+        if isinstance(cur, dict) and cur.get("frontend_start") == owner['frontend_start']:
+            return   # its own hook was first
+        os.unlink(path)   # a dead codex's, its pid used again
+    write_record(path, {"session_id": sid, "transcript_path": rollout, "cwd": cwd, "hook_event_name": "SessionStart",
+                        "source": "resume", "registered": "launch"}, owner, over=False)
+
+
 def main():
+    if sys.argv[1:2] == ["launched"]:
+        return launched(int(sys.argv[2]))
     try:
         payload = json.load(sys.stdin)
     except Exception:
@@ -95,9 +166,7 @@ def main():
     # Hooks may be children of a shared daemon. Its pid and TMUX_PANE are not
     # this thread's terminal identity. Use the same verified binding as Notch.
     try:
-        result = subprocess.run([os.path.expanduser('~/.local/bin/codex-terminal-owner'),
-                                 'resolve', sid], capture_output=True, text=True, timeout=3)
-        owner = json.loads(result.stdout)
+        owner = owner_says('resolve', sid)
     except Exception:
         return
     if owner.get('status') != 'bound':
@@ -105,8 +174,7 @@ def main():
     if payload.get('terminal_binding_id') not in (None, owner.get('binding_id')):
         return
     pid = owner['frontend_pid']
-    d = state_dir()
-    path = os.path.join(d, "codex-%d.json" % pid)
+    path = os.path.join(state_dir(), "codex-%d.json" % pid)
     event = payload.get("hook_event_name", "")
 
     try:
@@ -131,11 +199,12 @@ def main():
     # Reconciliation can arrive after the full SessionStart hook. Keep its
     # transcript and metadata instead of replacing them with the smaller
     # bridge payload. On a first binding, recover the rollout from the DB.
+    cur.pop('registered', None)
     if cur.get('session_id') == sid:
         payload = dict(cur, **payload)
     if not payload.get('transcript_path'):
         # NOT `path`: that name holds this pane's record file, which the
-        # os.replace() below writes. Reusing it (11b3dad) made a first binding
+        # os.replace() in write_record writes. Reusing it (11b3dad) made a first binding
         # write the record OVER Codex's own rollout transcript.
         try:
             rollout = rollout_path(sid)
@@ -146,33 +215,12 @@ def main():
     # Resolving a live binding again prevents delayed reconciliation from
     # replacing a record after the terminal has selected another thread.
     try:
-        current = json.loads(subprocess.run([os.path.expanduser('~/.local/bin/codex-terminal-owner'),
-            'resolve', sid], capture_output=True, text=True, timeout=3).stdout)
+        current = owner_says('resolve', sid)
     except Exception:
         return
     if current.get('status') != 'bound' or current.get('binding_id') != owner.get('binding_id'):
         return
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    payload.update({
-        "tool": "codex",
-        "ppid": pid,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "env": {
-            "tmux_pane": owner['pane'],
-            "tmux_socket": owner['tmux_socket'],
-            "shell": os.environ.get("SHELL", ""),
-        },
-        "frontend_start": owner['frontend_start'],
-        "owner_token": owner['token'],
-    })
-    fd, tmp = tempfile.mkstemp(prefix='.codex-', dir=d)
-    try:
-        with os.fdopen(fd, 'w') as f:
-            json.dump(payload, f)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    write_record(path, payload, owner)
 
 
 if __name__ == "__main__":

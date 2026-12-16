@@ -53,6 +53,33 @@ backend in-process. If a daemon is running, the bare frontend attaches to it,
 its hooks run under the daemon, and the thread stays unbound. That is why the
 wrapper forces `--no-daemon`. Unbound is safer than guessing a pane.
 
+## A resumed thread's record
+
+Codex runs its SessionStart hooks at a session's first prompt, not at launch
+(0.177.4), so a `codex resume <uuid>` nobody has typed in had no
+`codex-session-track` record: it could not be slept or restarted again, and a
+message to it was pasted. The wrapper files it instead (`register_resume`, in
+`launch`): a detached helper, `codex-session-track launched <pid>`, waits up to
+20 s for the native codex to come up and writes the same record, marked
+`"registered": "launch"`. Only for a thread named by its uuid, that a user
+started, with its rollout on disk: not `--last`, the picker, a name or `fork`.
+It never replaces a record the hook wrote for that process, and the first
+prompt's SessionStart replaces it. It writes no tmux option.
+
+- agent-status takes nothing from a rollout whose last turn marker is older
+  than the codex's own start (`RolloutScan::since`): a resumed thread's old
+  turn or question is not this process's.
+- `codex-terminal-owner screen PID` prints the thread Codex's log
+  (`logs_2.sqlite`) says is on screen: a /new or /resume not prompted yet,
+  which the record does not follow. It is the `thread.id` in the rows of the
+  newest thread/start, resume or fork request (the rows' `thread_id` column is
+  mostly NULL), never a `temporary-…` request's, the hidden thread that writes
+  a title. `?`: that request names no thread yet. (A resume or
+  fork still nameless 30 s after its last row failed: the one before it counts.) Agent sleep and `codex-limit
+  restart` refuse a tab where it is not the record's.
+  Codex writes that log in batches: for up to some 5-9 s after a /new or
+  /resume it still names the thread before.
+
 ## Consumers
 
 The tmux indicator, CuaNotch hook and `codex-session-track` all consume the

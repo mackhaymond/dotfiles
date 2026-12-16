@@ -42,7 +42,7 @@ closed-tabs.sh's close sends.
 |---|---|---|---|
 | claude | `~/.claude/sessions/<pid>.json` (refresh's `session_in`) | `has_unsent_input` (claude_box) | a new pid registers that session there |
 | abby | the same, in `~/.claude-abby/sessions` | `has_unsent_input` (claude_box) | the same, in abby's dir |
-| codex | codex-session-track's record only (`CODEX_TIED_SOURCES=tracker codex_tied_sid`): it follows /new and /resume | `helper box codex` (tmux-mcp `codexBox`) | closed-tabs.sh's lookup finds codex under a new pid, on that session or with it in its argv |
+| codex | codex-session-track's record only (`CODEX_TIED_SOURCES=tracker codex_tied_sid`), there from a resume's launch; a /new or /resume not prompted yet shows in Codex's log (`codex-terminal-owner screen`) and is refused | `helper box codex` (tmux-mcp `codexBox`) | closed-tabs.sh's lookup finds codex under a new pid, on that session or with it in its argv |
 | grok | `~/.grok/active_sessions.json`'s entry for the pid, which grok rewrites on /new and /resume | `helper box grok` (`grokBox`, the ghost text by colour) | the same, for grok |
 | copilot | the one `session-state/<id>/inuse.<pid>.lock` held by a copilot process on the pane's terminal | `helper box copilot` (`ruledBox`, prompt `❯`) | the same, for copilot |
 | agy | the one `presence/<id>.lock` the agy process holds open (lsof) | `helper box agy` (`ruledBox`, prompt `>`) | the same, for agy |
@@ -189,7 +189,8 @@ trailing whitespace trimmed. The codex wrapper (`~/.local/bin/codex`) makes
 `$VISUAL` `~/.local/bin/codex-editor` and keeps Mack's own editor in
 `CODEX_EDITOR_REAL`. codex-editor runs that editor, unless agent-refresh left
 a request for the pane's terminal in `${XDG_STATE_HOME}/codex-editor/<tty>.req`:
-four lines, the verb (`dump`, `load` or `noop`), a path, the pid of the codex
+four lines, the verb (`dump`, `load` or `noop`; `swap`, `take` and `edit` for
+a message, below), a path, the pid of the codex
 it is for, and the epoch it is good until. One is taken once (renamed first),
 and only while good and when that pid is codex-editor's parent (or its
 parent's parent); anything else is dropped and Mack's editor runs. Then it
@@ -199,7 +200,9 @@ copies the composer out or the file in and exits at once, no editor shown.
   command list that presses Ctrl+G only while the pane is still that shell's
   and not in copy mode. Not pressed: the request is taken back at once. Pressed
   and not answered in 5 s (a busy codex): the request becomes a `noop` good
-  for 30 s, so the Ctrl+G landing late opens no editor and moves no text (it
+  for 30 s (one that changes the composer, a `load`, `swap`, `take` or `edit`, is waited
+  for once codex-editor has taken it, 15 s, and its answer counts; it is never
+  asked a second time, so a draft cannot go in twice), so the Ctrl+G landing late opens no editor and moves no text (it
   can only trim the composer's trailing blanks, as any Ctrl+G does); one that
   codex-editor took just too late has its output waited for and dropped.
   Outputs go to codex-editor's own folder first (`out-*`, `put-*`, gone after
@@ -228,6 +231,36 @@ copies the composer out or the file in and exits at once, no editor shown.
   (Ctrl+G works in both and leaves the mode as it was; a bracketed paste
   inserts as text in both): multi-line, tabs, trailing blanks and tab,
   unicode, a 300-char line, more lines than the composer shows, a pasted chip.
+  A resumed codex draws its composer up to a second before it takes a Ctrl+G;
+  one pressed then is dropped, never late (0.177.4, measured; codex-limit's
+  restart puts its draft back right then). So a `load` not taken is pressed
+  again every 1.2 s. A draft that ends in an `@name` or is a `/command` opens
+  its menu, and Codex takes no Ctrl+G while one is open: it is then checked on
+  the screen instead of by the `dump`.
+- **A message through a composer with a draft** (`_codex_draft send <pane>
+  <pid> <file>`, `codex_send`; tmux-mcp's `via codex editor`). An interrupted
+  Codex holds its queue, so only the composer takes a message. `swap` saves
+  the composer to `drafts/send-<epoch>-<pid>.draft` and puts the message in, in
+  one Ctrl+G; `take` sees that the composer holds the message and nothing else
+  (what was typed meanwhile joins the draft, bar a key pressed in the 10-20 ms
+  Codex's editor runs: Codex drops those); Enter, only while the cursor is where
+  it was when the screen last showed the message alone, else `take` again (16
+  tries, about 10 s of someone typing without a pause); an empty composer (or
+  `take` again) shows it went; the draft goes back, also while the new turn
+  runs, what was typed since after it. If the message is gone with no Enter
+  of its own (Mack pressed Enter, or cleared it with Ctrl+C or Ctrl+U), the
+  session's rollout says whether it was sent; if it does not, `unconfirmed`. It
+  says `enter <epoch>` right before its Enter and `sent <epoch>` once it went,
+  for a caller that stops waiting. It takes agent-refresh's lock (5 s), and
+  refuses before any key on an image chip, an open menu, a slash command, a
+  codex without codex-editor, a sleeping tab or one in the journal (exit 3:
+  nothing sent, the composer as it was). An Enter that sends nothing, or cannot be
+  pressed, is undone (`edit`). A draft that cannot go back, or a send cut short, is kept as
+  `drafts/handed-codex-<epoch>-<pid>.txt` with a toast (exit 4 sent, 5 not
+  known to be sent); one left by a kill -9 is handed over by the next sweep. A
+  message whose last word holds an `@` or a `$` gets a blank and a word joiner
+  (U+2060, invisible) after it, or Enter would pick from the menu. The cursor
+  ends up at the end of the draft. Proven byte-exact on 0.177.4 and 0.178.0.
 - **Its terminal**: Codex 0.177.4 leaves the terminal raw when SIGTERM ends it
   (`-isig -icanon -icrnl`), so the C-c before the sleep line would be a
   literal byte in zsh's line (it ran as `^C'agent-ui' …`, not found).

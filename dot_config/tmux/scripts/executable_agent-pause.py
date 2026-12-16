@@ -907,6 +907,8 @@ def classify(resp):
     text = " ".join(c.get("text", "") for c in res.get("content") or []
                     if isinstance(c, dict) and c.get("type") == "text").strip()
     first = text.split("\n")[0] if text else ""
+    if first.startswith("NOT CONFIRMED in "):   # (isError, but probably submitted)
+        return "unknown", first
     if res.get("isError"):
         return "failed", first or "error"
     if first.startswith("held for"):

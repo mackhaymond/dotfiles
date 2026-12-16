@@ -170,7 +170,8 @@ A **codex** tab is restarted as a codex sleep woken at once (`judge_codex`,
 `codex_restart`: outdated when its process started before the installed
 `@openai/codex` package was written, on another version). Its draft rides the
 same 8 h rule, but is read and put back through Codex's own Ctrl+G and
-`codex-editor`, byte for byte (docs/agent-sleep.md *Drafts*); a codex started
+`codex-editor`, byte for byte (docs/agent-sleep.md *Drafts*, also for `_codex_draft send`,
+tmux-mcp's way past a draft, which takes this script's lock); a codex started
 without codex-editor as its `$VISUAL`, or with a background terminal still
 running, is refused.
 

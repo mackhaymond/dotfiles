@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -290,6 +291,48 @@ class WatcherTests(unittest.TestCase):
 
     def test_a_subagent_holds_the_tab_then_it_finishes_done(self):
         self.check_hold_then_release("subagent-running.jsonl", "subagent-done.jsonl")
+
+    def test_a_live_turns_subagent_lights_the_gear_and_holds_nothing(self):
+        # Mid-turn (no Stop, no @agent_bg_owner), as a Claude's background
+        # subagent does: the gear while the child is out, gone when it ends.
+        # A background terminal alone is not a subagent: no gear mid-turn.
+        for fixture, gear in (("subagent-running.jsonl", True), ("subagent-done.jsonl", False),
+                              ("bg-terminal-running.jsonl", False)):
+            with self.subTest(fixture):
+                now = int(time.time())
+                self.make({}, [])
+                rp = self.rollout("rollout-l.jsonl", task_line(now - 50, "T9", True) + fx(fixture)
+                                  + task_line(now - 20, "T9", True) + cp.line_at(now - 1))
+                self.put({"@1": self.codex_window(1, "running", now - 60, rp, **{"@agent_detail_kind": "run"})},
+                         [{"window": "@1", "tty": cp.CODEX_TTY}])
+                o = self.run_ticks(3)["windows"]["@1"]["opts"]
+                self.assertEqual(o["@agent_state"], "running", o)
+                self.assertEqual(bool(o.get("@agent_workflow")), gear, o)
+                self.assertNotIn("@agent_bg_owner", o)
+                self.f.close()
+
+    def test_the_gears_answer_never_drops_a_later_childs_gate(self):
+        # The live turn was scanned with no child out; then a child is
+        # spawned, its prompt raises the tab, and the parent's turn ends.
+        now = int(time.time())
+        self.make({}, [])
+        tid = codex_tail(str(FIX / "subagent-running.jsonl"))[1]
+        rp = self.rollout("rollout-w.jsonl", task_line(now - 50, "T0", True) + cp.line_at(now - 1))
+        self.put({"@1": self.codex_window(1, "running", now - 60, rp, **{"@agent_detail_kind": "run"})},
+                 [{"window": "@1", "tty": cp.CODEX_TTY}])
+        text, env = fx("subagent-running.jsonl") + complete_line(now - 5, tid), self.f.env()
+
+        def later():
+            time.sleep(1.5)
+            Path(rp).write_text(text)
+            subprocess.run([shutil.which("tmux", path=env["PATH"]), "set-option", "-w", "-t", "@1", "@agent_ask_from", KID, ";",
+                            "set-option", "-w", "-t", "@1", "@agent_since", "%d needs-input" % (now - 30), ";",
+                            "set-option", "-w", "-t", "@1", "@agent_state", "needs-input"], env=env, capture_output=True)
+        t = threading.Thread(target=later)
+        t.start()
+        o = self.run_ticks(12)["windows"]["@1"]["opts"]
+        t.join()
+        self.assertEqual((o["@agent_state"], o.get("@agent_ask_from")), ("needs-input", KID), o)
 
     def test_a_real_exec_cell_question_raises_needs_input(self):
         now = int(time.time())

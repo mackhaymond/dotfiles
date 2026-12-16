@@ -330,7 +330,9 @@ mod tests {
             }
         }
         let _rm = Rm(dir.clone());
-        let now = now();
+        // A minute on, so its turns come after the frontend (this process)
+        // started: an older one is another process's (RolloutScan::since).
+        let now = now() + 60;
         let iso = |e: i64| {
             let o = std::process::Command::new("date").args(["-u", "-r", &e.to_string(), "+%Y-%m-%dT%H:%M:%S"]).output().unwrap();
             String::from_utf8_lossy(&o.stdout).trim().to_string()

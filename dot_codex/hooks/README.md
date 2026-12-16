@@ -141,6 +141,10 @@ index and their trust.
 | SubagentStart | `codex-progress-hook` |
 | SessionEnd | indicator `clear codex`, `codex-session-track`, `codex-progress-hook` |
 
+Codex runs SessionStart at the first prompt, not at launch. For a `codex
+resume <uuid>` the wrapper files `codex-session-track`'s record at the launch
+(~/.config/tmux/docs/codex-terminal-ownership.md, "A resumed thread's record").
+
 Indicator = `bash ~/.config/tmux/scripts/agent-tab-indicator.sh <mode> codex`
 (10 s). It has no SubagentStop group of its own: agent-spawn's
 `codex_trust` refuses Codex children while any indicator hook is untrusted,

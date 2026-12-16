@@ -19,6 +19,22 @@
 #                  <path>.busy first.
 #   noop           nothing (a Ctrl+G agent-refresh pressed and stopped waiting
 #                  for: it must not open an editor when it lands late)
+# and three for a message sent through a composer that holds a draft
+# (agent-refresh.sh codex_send; each answers in <path>.mark, written last, its
+# first word the answer):
+#   swap <path>    the composer's text saved, byte for byte, to <path>.draft,
+#                  and <path>'s text put in its place: `ok`. `no <why>`: the
+#                  composer left as it was (an image or an unexpanded paste in
+#                  it, which would not come back; or its text could not be
+#                  saved, then exit 1: Codex keeps its composer untouched)
+#   take <path>    the composer must hold <path>'s text: `ok`. With more after
+#                  it (typed meanwhile), that goes to <path>.more and out of the
+#                  composer: `more`. Anything else is left: `no`, and copied to
+#                  <path>.was
+#   edit <path>    <path>.find's text in the composer replaced by <path>'s (no
+#                  .find, or an empty one: <path>'s put in front of what is
+#                  there): `ok`, the whole new text in <path>.now; not found:
+#                  `no`, left. Either way the text before it is in <path>.was
 # Then it exits at once: no editor is ever shown. A request is taken once
 # (renamed first); one past its time, or for another codex (not this editor's
 # parent, or its parent's parent: a codex running `sh -c`), is dropped and the
@@ -60,6 +76,18 @@ while [ "$i" -lt 3 ]; do
 done
 [ -n "$ours" ] || real_editor "$@"
 umask 077
+# <path>.mark, whole or not at all (an empty one, a full disk's, reads as no).
+mark() { printf '%s\n' "$1" >"$path.mark.$$" 2>/dev/null && mv -f "$path.mark.$$" "$path.mark" || : >"$path.mark"; }
+# The composer's text to $1, whole.
+save() { cp "$f" "$1.part.$$" 2>/dev/null && cmp -s "$f" "$1.part.$$" && mv -f "$1.part.$$" "$1" || { rm -f "$1.part.$$"; return 1; }; }
+# $1 into the composer. It could not be written whole: mark no, and exit 1, so
+# Codex does not read the file back.
+fill() { cat "$1" >"$f" 2>/dev/null && cmp -s "$1" "$f" || { mark "no the new text could not be written"; exit 1; }; }
+case "$verb" in
+    swap|take|edit)
+        case "$path" in /*) ;; *) exit 0 ;; esac
+        [ -f "$path" ] || { mark "no nothing to put in it"; exit 0; } ;;
+esac
 case "$verb" in
     dump)
         case "$path" in /*) ;; *) exit 0 ;; esac
@@ -73,7 +101,36 @@ case "$verb" in
         elif [ -f "$path" ]; then
             cat "$path" >"$f" && : >"$path.loaded"
         fi ;;
+    swap)
+        save "$path.draft" || { mark "no its draft could not be saved"; exit 1; }
+        if grep -q -e '\[Image' -e '\[Pasted Content' "$f"; then
+            mark "no its draft holds an image or a paste that would not come back"
+        else
+            fill "$path"; mark ok
+        fi ;;
+    take)
+        n=$(wc -c <"$path" | tr -d ' ')
+        if ! head -c "$n" "$f" | cmp -s - "$path"; then
+            save "$path.was"; mark no
+        elif [ "$(wc -c <"$f" | tr -d ' ')" = "$n" ]; then
+            mark ok
+        else
+            tail -c "+$((n + 1))" "$f" >"$path.more.$$" 2>/dev/null && mv -f "$path.more.$$" "$path.more" \
+                || { mark "no what was typed could not be saved"; exit 1; }
+            fill "$path"; mark more
+        fi ;;
+    edit)
+        save "$path.was" || { mark "no its text could not be saved"; exit 1; }
+        [ -f "$path.find" ] || : >"$path.find"
+        if perl -e 'local $/; my @t; for (@ARGV) { open(my $h, "<:raw", $_) or exit 2; push @t, scalar(<$h>) // "" }
+                my $i = index($t[0], $t[1]); exit 3 if $i < 0;
+                substr($t[0], $i, length $t[1]) = $t[2]; binmode STDOUT; print $t[0] or exit 2; close STDOUT or exit 2' \
+                "$f" "$path.find" "$path" >"$path.now" 2>/dev/null; then
+            fill "$path.now"; mark ok
+        else
+            rm -f "$path.now"; mark "no the text to replace is not in it"
+        fi ;;
 esac
-# 0 always: Codex reads the file back (a dump's, a noop's or a refused load's
+# 0 otherwise: Codex reads the file back (a dump's, a noop's or a refused load's
 # unchanged; a load's the text). Nonzero would print "Failed to open editor".
 exit 0

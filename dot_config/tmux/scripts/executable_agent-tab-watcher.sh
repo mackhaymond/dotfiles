@@ -1606,15 +1606,32 @@ case "$CB_RECHECK" in ''|*[!0-9]*|0) CB_RECHECK=15 ;; esac
 # kidgate_live WIN ROLLOUT CHILD: is CHILD (a routed subagent's thread, the
 # asker of WIN's gate) still out? codex_bg_scan's answer, kept per window
 # for CB_RECHECK ticks (KG_TICK/KG_IDS; dropped with the window's entries).
-declare -A KG_TICK=() KG_IDS=()
+declare -A KG_TICK=() KG_IDS=() KG_USED=()
 kidgate_live() {
     local w="$1" rp="$2" kid="$3"
     if [ -z "${KG_TICK[$w]:-}" ] || [ $((tick_no - KG_TICK[$w])) -ge "$CB_RECHECK" ]; then
         codex_bg_scan "$rp"
         KG_TICK[$w]=$tick_no; KG_IDS[$w]="$CB_KID_IDS"
     fi
-    CB_USED[$w]=1
+    KG_USED[$w]=1
     [[ " ${KG_IDS[$w]} " == *" $kid "* ]]
+}
+# codex_turn_kids WIN ROLLOUT: does the LIVE turn have a subagent out? The
+# gear only, as a Claude's background subagent lights it mid-turn. One scan
+# per CB_RECHECK ticks while the rollout moves or a child is out (its end may
+# be in its own rollout only), or on a new rollout (/new). Its own cache, never the gate's: a "none" from before the
+# child was spawned would let kidgate_live drop that child's prompt.
+declare -A TK_TICK=() TK_PATH=() TK_N=() TK_USED=()
+codex_turn_kids() {
+    local w="$1" rp="$2"
+    TK_USED[$w]=1
+    if [ "${TK_PATH[$w]:-}" != "$rp" ] \
+       || { [ $((tick_no - ${TK_TICK[$w]:-0})) -ge "$CB_RECHECK" ] \
+            && { [ "${TK_N[$w]:-0}" -gt 0 ] || changed_since "${TK_TICK[$w]}" "$rp"; }; }; then
+        codex_bg_scan "$rp"
+        TK_PATH[$w]="$rp"; TK_TICK[$w]=$tick_no; TK_N[$w]="$CB_KIDS"
+    fi
+    [ "${TK_N[$w]:-0}" -gt 0 ]
 }
 CODEX_BG_HOLD_MAX="${AGENT_TAB_CODEX_BG_HOLD_MAX:-3600}"
 case "$CODEX_BG_HOLD_MAX" in ''|*[!0-9]*) CODEX_BG_HOLD_MAX=3600 ;; esac
@@ -2937,12 +2954,18 @@ EOF
             # CODEX: a background terminal or a subagent still out (CODEX
             # BACKGROUND WORK HOLDS A TAB TOO), from the thread's rollout -
             # asked only of a window whose Stop was held for its own work
-            # (@agent_bg_owner): a settled or live-turn codex tab reads no
-            # extra rollout tail.
+            # (@agent_bg_owner). A settled codex tab reads no extra rollout
+            # tail; a live turn's is read every CB_RECHECK ticks for its
+            # subagents (codex_turn_kids: the gear, never the hold).
             if [ -n "${W_BGOWN[$win]:-}" ] && [ -n "$pid" ] && [ "${PID_KIND[$pid]:-}" = codex ] \
                && [ -n "${W_ROLL[$win]:-}" ] \
                && codex_bg_cached "$win" "${W_ROLL[$win]}"; then
                 bg_held=1; wf=1; any_workflow=1
+            elif { [ "$state" = running ] || [ "$state" = needs-input ]; } \
+               && [ -z "${W_BGOWN[$win]:-}" ] && [ -n "$pid" ] \
+               && [ "${PID_KIND[$pid]:-}" = codex ] && [ -n "${W_ROLL[$win]:-}" ] \
+               && codex_turn_kids "$win" "${W_ROLL[$win]}"; then
+                wf=1; any_workflow=1
             fi
             # AGY: a Stop held `running` by fullyIdle false (its `done`
             # detail kept) lights the gear while its step store still has
@@ -3697,9 +3720,18 @@ EOF
     # ...and codex_bg_cached's background-work answers.
     for win in "${!CB_PATH[@]}"; do
         [ -n "${CB_USED[$win]:-}" ] && continue
-        unset 'CB_PATH[$win]' 'CB_TICK[$win]' 'CB_V[$win]' 'CB_IDS[$win]' 'CB_KIDN[$win]' 'CB_HOLD[$win]' 'KG_TICK[$win]' 'KG_IDS[$win]'
+        unset 'CB_PATH[$win]' 'CB_TICK[$win]' 'CB_V[$win]' 'CB_IDS[$win]' 'CB_KIDN[$win]' 'CB_HOLD[$win]'
     done
     CB_USED=()
+    # The gate's and the gear's own: a gate's first look is always fresh.
+    for win in "${!KG_TICK[@]}"; do
+        [ -n "${KG_USED[$win]:-}" ] || unset 'KG_TICK[$win]' 'KG_IDS[$win]'
+    done
+    KG_USED=()
+    for win in "${!TK_TICK[@]}"; do
+        [ -n "${TK_USED[$win]:-}" ] || unset 'TK_TICK[$win]' 'TK_PATH[$win]' 'TK_N[$win]'
+    done
+    TK_USED=()
     # The same for grok_status's per-window events answers.
     for win in "${!GK_PATH[@]}"; do
         [ -n "${GK_USED[$win]:-}" ] && continue

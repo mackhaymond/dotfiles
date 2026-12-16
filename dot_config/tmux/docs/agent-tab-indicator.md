@@ -2521,6 +2521,11 @@ finishes a user-owned hold as `done` (the KIDS release, `kids_finish`). An
 agent-owned hold releases to idle as Claude's does. Real fixtures:
 `bg-terminal-*.jsonl`, `subagent-*.jsonl`.
 
+During a LIVE turn (no held Stop) a codex subagent lights the gear too, as a
+Claude's does, and holds nothing (`codex_turn_kids`, one scan per
+`CB_RECHECK` ticks, since a live rollout never stops moving). A background
+terminal alone does not, as a Claude's background shell does not mid-turn.
+
 **Codex: subagents on the parent's tab** (2026-12-14). A codex subagent is
 its own thread (`threads.thread_source = subagent`, `thread_spawn_edges`
 child → parent), and its hooks carry its own thread id, which no terminal

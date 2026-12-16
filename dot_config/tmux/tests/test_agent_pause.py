@@ -2560,6 +2560,7 @@ class Units(unittest.TestCase):
         self.assertEqual(AP.classify(ok("held for @a (m:1.0, pane %1): draft.\nmore"))[0], "held")
         self.assertEqual(AP.classify(ok("refused: a has no agent session"))[0], "failed")
         self.assertEqual(AP.classify(ok("no pane %9", True))[0], "failed")
+        self.assertEqual(AP.classify(ok("NOT CONFIRMED in @a (m:1.0, pane %1): why.", True))[0], "unknown")
         self.assertEqual(AP.classify({"error": {"message": "boom"}}), ("failed", "boom"))
 
     def test_response_parsing(self):

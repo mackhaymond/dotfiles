@@ -287,9 +287,9 @@ set -g @codexbar_reset_key "u"
 set -g @codexbar_reset_view_seconds "3"
 set -g @codexbar_reset_view_scope "both"
 set -g @codexbar_stale_after_seconds "120"
-# Codex's endpoint poll runs on Claude's 15-minute clock: its live numbers come
-# from the rollouts' token_count events (codex-pool sync, once a minute).
-set -g @codexbar_codex_stale_after_seconds "900"
+# Codex's endpoint poll while Codex is NOT in use (in use: the 120 s above).
+# Under 15 min, where CuaNotch calls the reading stale.
+set -g @codexbar_codex_stale_after_seconds "780"
 set -g @codexbar_debug "0"
 set -g @codexbar_web_timeout "2"
 set -g @codexbar_auth_required_color "#cba6f7"

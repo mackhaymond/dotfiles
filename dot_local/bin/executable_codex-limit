@@ -369,6 +369,39 @@ def codex_pid(info):
     return None, {}
 
 
+def screen_thread(pid):
+    """The thread Codex's own log says is on screen (codex-terminal-owner), "?" if
+    it cannot be told, "" if the log does not say."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        return subprocess.run([os.path.expanduser("~/.local/bin/codex-terminal-owner"), "screen", str(pid)],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
+    return ""
+
+
+def resumed_pid(info, old_pid, sid):
+    """The Codex on the pane's terminal that our typed resume started: not
+    old_pid, and registered on `sid`, or, with no record, launched as `resume
+    <sid>`. (The codex wrapper files that record a moment after the launch:
+    Codex's own SessionStart waits for the first prompt. The argv is the
+    safety net, for a launch that did not.) Of a node launcher and its native child,
+    the child (it holds the terminal and runs the editor). None: not (yet)."""
+    recs = {p: r for p, r in cp.codex_records() if (r.get("env") or {}).get("tmux_pane") == info["pane"]}
+    found = None
+    for pid, comm in tty_procs(info["tty"]):
+        if pid == old_pid or comm not in CODEX_COMMS:
+            continue
+        if pid in recs and recs[pid].get("session_id") == sid:
+            return pid
+        if pid in recs and (recs[pid].get("session_id") or "") != "":
+            continue   # moved on to another session
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            argv = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True,
+                                  text=True, timeout=5).stdout
+            if re.search(r"(^|\s)resume\s+%s(\s|$)" % re.escape(sid), argv) and (comm == "codex" or not found):
+                found = pid
+    return found
+
+
 def user_typing(info):
     if not info["on_screen"]:
         return False
@@ -517,18 +550,19 @@ def draft_kept(wid, draft, why):
 
 
 def wait_back(info, old_pid, sid, wid, draft=None):
-    """Until the resumed process registers and draws its composer; then a
+    """Until the resumed process is there (resumed_pid) and draws its composer; then a
     carried draft goes back into it (agent-refresh.sh `_codex_draft put`)."""
     deadline = time.time() + REGISTER_WAIT
     npid = None
     while time.time() < deadline:
         time.sleep(1)
-        p, rec = codex_record(info)
-        if p and p != old_pid and rec.get("session_id") == sid:
-            npid = p
+        npid = resumed_pid(info, old_pid, sid)
+        if npid:
             break
     if not npid:
-        return 1, "typed the resume in %s, but codex did not register within %d s" % (wid, REGISTER_WAIT)
+        if draft and os.path.exists(draft):
+            draft_kept(wid, draft, "codex did not come back")
+        return 1, "typed the resume in %s, but codex did not come back within %d s" % (wid, REGISTER_WAIT)
     journal_drop(wid)
     deadline = time.time() + READY_WAIT
     while time.time() < deadline:
@@ -625,6 +659,9 @@ def restart_locked(info, win, wid, wait, if_stale):
     sid = rec.get("session_id") or ""
     if not sid:
         return 3, "couldn't tie the codex session to %s" % win
+    shown = screen_thread(pid)
+    if shown and shown != sid:
+        return 3, "another thread is on its screen (a /new or /resume with no prompt yet)"
     if info["in_mode"]:
         return 3, "pane in copy mode"
     if user_typing(info):

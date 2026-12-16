@@ -894,8 +894,8 @@ the clock. The pieces:
   with the most room, honouring a reserve like cswap's fork (`--allow-reserve`
   lifts it); with one login it says there is nothing to swap and exits 3.
 - **Usage per login**, with no polling of its own: the publisher's codex block
-  (`usage.json`, the endpoint through CodexBar, now on Claude's 15-min clock,
-  `@codexbar_codex_stale_after_seconds`) and every rollout `token_count`'s
+  (`usage.json`, the endpoint through CodexBar: every 2 min while Codex is in
+  use, else every 13, `@codexbar_codex_stale_after_seconds`) and every rollout `token_count`'s
   `rate_limits` (read incrementally), folded in by `codex-pool sync`, which
   the usage `--tick` spawns at most once a minute, and only when something
   changed (a Codex running, auth.json, the raw codex answer or a rollout
@@ -937,7 +937,12 @@ the clock. The pieces:
   (agent-refresh's `holder_ours` counts a codex-limit holder as live). The
   resume line is journaled before the kill: a restart cut short leaves the
   tab at its shell, and the next one types it. `--wait` returns once the
-  new process registered and drew its composer (0.177 frames it in rules).
+  new process is there and drew its composer (0.177 frames it in rules). There:
+  registered on the session, or, with no record, running `resume <sid>` on the
+  pane's terminal (the codex wrapper files the record at the launch:
+  codex-terminal-ownership.md, "A resumed thread's record"). A tab with another
+  thread on screen than its record's (a /new or /resume with no prompt yet, by
+  Codex's log) is refused.
 - **On a limit**: `codex-limit hit` records the login the tab ran on
   (`tabs[<window>].account` in codex-pool.json, from the history), marks that
   login full until the reset, and, when it is the live one, swaps to the

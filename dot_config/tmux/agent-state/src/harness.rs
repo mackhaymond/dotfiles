@@ -250,6 +250,23 @@ pub struct RolloutScan {
     /// task_started in the tail has one (a codex before 0.177 writes none:
     /// unknown).
     pub attributed: Option<bool>,
+    /// The first time in the tail, epoch ms.
+    pub first: Option<i64>,
+}
+
+impl RolloutScan {
+    /// What the rollout says of a frontend that started at `start_ms`: a
+    /// marker (or, for a turn older than the tail, the tail itself) from
+    /// before it is another process's turn. A `codex resume` has a record
+    /// from its launch and writes no turn until its first prompt, so its
+    /// thread's old open turn, question or end must not read as its own:
+    /// unknown, as with no record.
+    fn since(self, start_ms: i64) -> RolloutScan {
+        match self.at.or(self.first) {
+            Some(t) if t < start_ms && !self.status.is_empty() => RolloutScan { first: self.first, ..RolloutScan::default() },
+            _ => self,
+        }
+    }
 }
 
 /// [`rollout_status`] plus the last turn's id and attribution - the
@@ -303,6 +320,7 @@ pub fn rollout_scan(tail: &str) -> RolloutScan {
     let mut turn_id = String::new();
     let mut attr = false;
     let mut any_attr = false;
+    let first = tail.lines().find_map(line_ms);
     for l in tail.lines() {
         any |= !l.trim().is_empty();
         meta |= l.contains("\"type\":\"session_meta\"");
@@ -333,12 +351,12 @@ pub fn rollout_scan(tail: &str) -> RolloutScan {
     }
     let attributed = any_attr.then_some(attr);
     if let Some((_, t)) = ask {
-        return RolloutScan { status: "waiting".into(), at: t, turn_id, attributed };
+        return RolloutScan { status: "waiting".into(), at: t, turn_id, attributed, first };
     }
     if st.is_empty() && any && !meta {
-        return RolloutScan { status: "busy".into(), at: None, turn_id, attributed };
+        return RolloutScan { status: "busy".into(), at: None, turn_id, attributed, first };
     }
-    RolloutScan { status: st.to_string(), at, turn_id, attributed }
+    RolloutScan { status: st.to_string(), at, turn_id, attributed, first }
 }
 
 /// An exec cell's input as the rollout line holds it (JSON-escaped JS) with
@@ -648,7 +666,8 @@ impl HarnessCache {
     /// record says ([`frontend_live`]: a reused pid is not the frontend) -
     /// and, alive only (a dead frontend's record says nothing about a
     /// turn), `status` / `status_at_ms` from [`rollout_status`] over the
-    /// window's `@agent_rollout`, else the record's transcript. The rollout
+    /// window's `@agent_rollout`, else the record's transcript, of a turn
+    /// since that frontend started ([`RolloutScan::since`]). The rollout
     /// is read only when its (mtime, size) moved since the last call. A
     /// codex record no window holds is left out (no window to answer for).
     /// A codex record's `alive` false is NOT "gone" (records outlive a
@@ -686,6 +705,11 @@ impl HarnessCache {
                                 self.rollouts.insert(rp.clone(), (st, x.clone()));
                                 x
                             }
+                        };
+                        // (Alive: its pid's start is its record's.)
+                        let sc = match r.pid.and_then(pid_start) {
+                            Some(s) => sc.since(s * 1000),
+                            None => sc,
                         };
                         r.status = sc.status;
                         r.status_at_ms = sc.at;
@@ -984,10 +1008,13 @@ mod tests {
         }
         let _rm = Rm(dir.clone());
         let me = std::process::id();
+        // Turns since this process (the frontend here) started.
+        let later = |l: &str| format!("{{\"timestamp\":\"2099-{}", l.split_once('-').unwrap().1);
+        let (started_now, complete_now) = (later(STARTED), later(COMPLETE));
         let roll = dir.join("rollout-a.jsonl");
         let roll2 = dir.join("rollout-b.jsonl");
-        std::fs::write(&roll, format!("{STARTED}\n")).unwrap();
-        std::fs::write(&roll2, format!("{STARTED}\n{COMPLETE}\n")).unwrap();
+        std::fs::write(&roll, format!("{started_now}\n")).unwrap();
+        std::fs::write(&roll2, format!("{started_now}\n{complete_now}\n")).unwrap();
         // This process stands in for the frontend: its real start, as
         // codex-terminal-owner records it (`ps -o lstart=`).
         let started = lstart(pid_start(me as i32).expect("own start")).unwrap();
@@ -1022,8 +1049,19 @@ mod tests {
         // Cached: an unchanged rollout is not re-read (a planted answer stays).
         c.rollouts.get_mut(&roll2).unwrap().1.status = "planted".into();
         assert_eq!(pick(&c.records_for(std::slice::from_ref(&row2), &sock), &row2).unwrap().status, "planted");
-        std::fs::write(&roll2, format!("{STARTED}\n{COMPLETE}\n{STARTED}\n")).unwrap();
+        std::fs::write(&roll2, format!("{started_now}\n{complete_now}\n{started_now}\n")).unwrap();
         assert_eq!(pick(&c.records_for(std::slice::from_ref(&row2), &sock), &row2).unwrap().status, "busy", "moved: re-read");
+        // A RESUMED codex not prompted yet has a record from its launch: its
+        // thread's last turn (open, ended, or a question; or one older than
+        // the tail) was another process's, and says nothing of this one.
+        for old in [format!("{STARTED}\n"), format!("{STARTED}\n{COMPLETE}\n"), "{\"timestamp\":\"2026-01-02T03:04:05.000Z\",\"type\":\"x\"}\n".to_string()] {
+            std::fs::write(&roll, &old).unwrap();
+            let v = c.records_for(std::slice::from_ref(&row), &sock);
+            let h = pick(&v, &row).unwrap();
+            assert_eq!((h.alive, h.status.as_str(), h.status_at_ms, h.turn_id.as_str()), (true, "", None, ""), "{old}");
+        }
+        std::fs::write(&roll, format!("{STARTED}\n{COMPLETE}\n{started_now}\n")).unwrap();
+        assert_eq!(pick(&c.records_for(std::slice::from_ref(&row), &sock), &row).unwrap().status, "busy", "its first turn");
         // Not for a claude window, and a claude file never for a codex one.
         let claude_row = WindowRow::from_pairs(&[("window_id", "@3"), ("@agent_kind", "claude"), ("panes", "A0%7:10")]);
         assert_eq!(pick(&v, &claude_row), None);
