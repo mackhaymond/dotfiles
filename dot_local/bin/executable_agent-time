@@ -1513,7 +1513,21 @@ def training_records(tasks=None):
 
 def fitted(tasks):
     """fit(training_records(tasks)), cached in model-cache.json until a task
-    finishes, the backfill changes, or the hour turns (recency weights)."""
+    finishes, the backfill changes, or the hour turns (recency weights).
+    One answer per loaded task table within a run (kid_etrs asks per child)."""
+    memo = _FITTED.get(id(tasks))
+    if memo is not None and memo[0] is tasks:
+        return memo[1]
+    model = _fitted(tasks)
+    _FITTED.clear()
+    _FITTED[id(tasks)] = (tasks, model)
+    return model
+
+
+_FITTED = {}
+
+
+def _fitted(tasks):
     done = [t for t in tasks.values() if t["status"] == "done" and t["end"]]
     bf = os.path.join(state_dir(), "backfill.jsonl")
     try:
@@ -1866,7 +1880,7 @@ def etr_kind(w, joined, el, kids_won, blend):
     return "prior" if (joined or el < 1) else "model"
 
 
-def kid_etrs(t, tasks, ts):
+def kid_etrs(t, tasks, ts, corr=None):
     """The task's children still out, with their ETR as of now: [{who, rem}].
     Open units of the task (subagents, tab-child tasks, declared units), and
     tab children of the task's session/window in agent-spawn's registry that
@@ -1879,7 +1893,6 @@ def kid_etrs(t, tasks, ts):
     so it does not drop out of its parent's remaining time."""
     plog = read_jsonl(progress_log())
     out, covered = [], set()
-    corr = []
 
     def model_rem(c):
         """A silent child's minutes left from its own estimate, conditioned
@@ -1891,10 +1904,8 @@ def kid_etrs(t, tasks, ts):
             est = ensure_est(c, tasks, record=False)  # a query here writes nothing for the child
             mu, sd = float(est["mu"]), float(est["sigma"])
             el = measure_task(c, tasks, {}, ts)["active_s"] / 60
-            if not corr:
-                corr.append(etr_correction(tasks)[0])
-            return remaining(mu, sd, el, None, corr[0])[0]
-        except (KeyError, TypeError, ValueError, OverflowError):
+            return remaining(mu, sd, el, None, etr_correction(tasks)[0] if corr is None else corr)[0]
+        except Exception:  # never let one child break the parent's answer
             return None
 
     def latest(match, since=0.0):
@@ -1988,7 +1999,7 @@ def cmd_etr(a):
     r, raw, r_model = remaining(est["mu"], est["sigma"], el, a.pct, corr, p0=p0, e0=e0, joined=joined)
     w = pace_weight(a.pct, p0, el, e0)
     own = final = r
-    kids = kid_etrs(t, tasks, ts)
+    kids = kid_etrs(t, tasks, ts, corr)
     if kids:
         # Waiting on children: at least the slowest of them, plus our share after them.
         p = a.pct if a.pct is not None else 0.0
