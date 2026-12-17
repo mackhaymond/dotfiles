@@ -55,6 +55,19 @@ shell_quote() {
   printf '%q' "${1:-}"
 }
 
+# The status line is off while the agent sidebar is open, and the sidebar draws
+# the usage itself: `refresh-client -S` does nothing there, the sidebar's focus
+# notice does. AGENT_FOCUS_NOTICE names it, as in notify.sh (empty: none).
+FOCUS_NOTICE="${AGENT_FOCUS_NOTICE-com.mackhaymond.tmux.focus}"
+# The same as a shell word list, for the run-shell jobs below.
+FOCUS_CMD=":"
+[[ -z "$FOCUS_NOTICE" ]] || printf -v FOCUS_CMD 'notifyutil -p %q </dev/null >/dev/null 2>&1' "$FOCUS_NOTICE"
+
+redraw() {
+  tmux refresh-client -S >/dev/null 2>&1 || true
+  [[ -z "$FOCUS_NOTICE" ]] || { notifyutil -p "$FOCUS_NOTICE" </dev/null >/dev/null 2>&1 & }
+}
+
 refresh_usage_in_background() {
   local status_script="${1:?}" seconds="${2:-0}" nonce="${3:-}"
 
@@ -69,9 +82,9 @@ refresh_usage_in_background() {
   # preview long enough for fresh reset data to be visible. Do not re-open an
   # already-expired preview; that feels like prefix+u fired by itself.
   if (( seconds > 0 )); then
-    tmux run-shell -b "CODEXBAR_USAGE_FORCE_REFRESH=1 bash $status_script_q --refresh >/dev/null 2>&1 || true; n=\$(tmux show-option -gqv @codexbar_reset_preview_nonce 2>/dev/null || true); preview_until=\$(tmux show-option -gqv @codexbar_reset_preview_until 2>/dev/null || echo 0); now=\$(date +%s); if [ \"\$n\" = $nonce_q ] && { [ \"\$preview_until\" = -1 ] || [ \"\${preview_until:-0}\" -gt \"\$now\" ] 2>/dev/null; }; then until=\$(( now + $seconds )); tmux set-option -gq @codexbar_reset_preview_until \"\$until\" >/dev/null 2>&1 || true; bash $status_script_q --publish >/dev/null 2>&1 || true; tmux refresh-client -S >/dev/null 2>&1 || true; fi" >/dev/null 2>&1 || true
+    tmux run-shell -b "CODEXBAR_USAGE_FORCE_REFRESH=1 bash $status_script_q --refresh >/dev/null 2>&1 || true; n=\$(tmux show-option -gqv @codexbar_reset_preview_nonce 2>/dev/null || true); preview_until=\$(tmux show-option -gqv @codexbar_reset_preview_until 2>/dev/null || echo 0); now=\$(date +%s); if [ \"\$n\" = $nonce_q ] && { [ \"\$preview_until\" = -1 ] || [ \"\${preview_until:-0}\" -gt \"\$now\" ] 2>/dev/null; }; then until=\$(( now + $seconds )); tmux set-option -gq @codexbar_reset_preview_until \"\$until\" >/dev/null 2>&1 || true; bash $status_script_q --publish >/dev/null 2>&1 || true; tmux refresh-client -S >/dev/null 2>&1 || true; $FOCUS_CMD || true; fi" >/dev/null 2>&1 || true
   else
-    tmux run-shell -b "CODEXBAR_USAGE_FORCE_REFRESH=1 bash $status_script_q --refresh >/dev/null 2>&1 || true; bash $status_script_q --publish >/dev/null 2>&1 || true; tmux refresh-client -S >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+    tmux run-shell -b "CODEXBAR_USAGE_FORCE_REFRESH=1 bash $status_script_q --refresh >/dev/null 2>&1 || true; bash $status_script_q --publish >/dev/null 2>&1 || true; tmux refresh-client -S >/dev/null 2>&1 || true; $FOCUS_CMD || true" >/dev/null 2>&1 || true
   fi
 }
 
@@ -104,7 +117,7 @@ main() {
     fi
 
     bash "$status_script" --publish >/dev/null 2>&1 || true
-    tmux refresh-client -S >/dev/null 2>&1 || true
+    redraw
     refresh_usage_in_background "$status_script" 0 ""
     return 0
   fi
@@ -118,13 +131,13 @@ main() {
   tmux set-option -gq "@codexbar_reset_preview_nonce" "$nonce" >/dev/null 2>&1 || true
 
   bash "$status_script" --publish >/dev/null 2>&1 || true
-  tmux refresh-client -S >/dev/null 2>&1 || true
+  redraw
   refresh_usage_in_background "$status_script" "$seconds" "$nonce"
 
   local status_script_q nonce_q
   status_script_q="$(shell_quote "$status_script")"
   nonce_q="$(shell_quote "$nonce")"
-  tmux run-shell -b "sleep $seconds; n=\$(tmux show-option -gqv @codexbar_reset_preview_nonce 2>/dev/null); preview_until=\$(tmux show-option -gqv @codexbar_reset_preview_until 2>/dev/null || echo 0); now=\$(date +%s); if [ \"\$n\" = $nonce_q ] && [ \"\${preview_until:-0}\" -le \"\$now\" ] 2>/dev/null; then tmux set-option -gq @codexbar_reset_preview_nonce '' >/dev/null 2>&1 || true; bash $status_script_q --publish >/dev/null 2>&1 || true; tmux refresh-client -S >/dev/null 2>&1; fi; exit 0" >/dev/null 2>&1 || true
+  tmux run-shell -b "sleep $seconds; n=\$(tmux show-option -gqv @codexbar_reset_preview_nonce 2>/dev/null); preview_until=\$(tmux show-option -gqv @codexbar_reset_preview_until 2>/dev/null || echo 0); now=\$(date +%s); if [ \"\$n\" = $nonce_q ] && [ \"\${preview_until:-0}\" -le \"\$now\" ] 2>/dev/null; then tmux set-option -gq @codexbar_reset_preview_nonce '' >/dev/null 2>&1 || true; bash $status_script_q --publish >/dev/null 2>&1 || true; tmux refresh-client -S >/dev/null 2>&1; $FOCUS_CMD; fi; exit 0" >/dev/null 2>&1 || true
 
 }
 

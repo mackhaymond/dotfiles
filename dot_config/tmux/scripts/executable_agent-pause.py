@@ -1067,10 +1067,40 @@ class Progress:
     """Writes progress.json for one press; thread-safe (results land from the
     delivery threads)."""
 
+    # The sidebar reads the file on the STATE NOTICE, so each write posts it:
+    # at once, then at most every NOTICE_EVERY seconds (results can land
+    # together), the last one of a burst by a timer, the final write always.
+    NOTICE_EVERY = 0.15
+
     def __init__(self, press, mode, targets, extra=()):
         self.press, self.mode, self.targets, self.extra = press, mode, targets, list(extra)
         self.lock = threading.Lock()
+        self.notice_lock = threading.Lock()
+        self.noticed, self.notice_timer = 0.0, None
         self.write()
+
+    def notice(self, final=False):
+        with self.notice_lock:
+            wait = self.noticed + self.NOTICE_EVERY - time.monotonic()
+            if not final and wait > 0:
+                if self.notice_timer is None:
+                    self.notice_timer = threading.Timer(wait, self.late_notice)
+                    self.notice_timer.daemon = True
+                    self.notice_timer.start()
+                return
+            if self.notice_timer is not None:
+                self.notice_timer.cancel()
+                self.notice_timer = None
+            self.noticed = time.monotonic()
+        post_state_change()
+
+    def late_notice(self):
+        with self.notice_lock:
+            if self.notice_timer is None:
+                return   # overtaken by the final one
+            self.notice_timer = None
+            self.noticed = time.monotonic()
+        post_state_change()
 
     def write(self, done=False, outcome="", message=""):
         with self.lock:
@@ -1079,7 +1109,8 @@ class Progress:
                                       "outcome": outcome, "message": message,
                                       "targets": self.targets + self.extra})
             except OSError:
-                pass   # display data only: never let it cost a delivery
+                return   # display data only: never let it cost a delivery
+        self.notice(final=done)
 
     def result(self, i, res):
         with self.lock:

@@ -430,6 +430,23 @@ class Launch(ts.Server):
         self.assertLess(time.time() - t0, 3.0)
         self.wait(lambda: len(calls()), 3)
 
+    def test_pick_says_so_when_its_popup_cannot_open(self):
+        # A popup already up on the client: tmux opens no second one, silently.
+        calls = self.recorder()
+        held = subprocess.Popen([TMUX, "-L", self.sock, "-f", "/dev/null", "display-popup", "-c", self.client, "-E", "sleep 30"],
+                                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (held.kill(), held.wait()))
+        time.sleep(0.4)
+        r = self.script("pick", "x", self.client, self.pane)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.wait(lambda: self.said(), [["warn", self.client, "launch: the space picker could not open for codex (another popup or menu is up?)"]])
+        self.assertEqual(calls(), [])
+        # Closed: it opens, and nothing is said.
+        self.t("display-popup", "-c", self.client, "-C")
+        self.script("pick", "x", self.client, self.pane)
+        self.wait(lambda: len(calls()), 1)
+        self.assertEqual(len(self.said()), 1)
+
     def test_a_missing_agent_says_so_and_opens_nothing(self):
         before = self.all_rows()
         self.t("set", "-g", "@launch_agents", "stale")
@@ -678,6 +695,25 @@ class Launch(ts.Server):
         self.wait(lambda: any("was not ready" in s[2] and row["window_id"] in s[2] for s in self.said()), True, 8)
         kept = re.search(r"kept in (\S+)\)", next(s[2] for s in self.said() if "was not ready" in s[2])).group(1)
         self.assertEqual(Path(kept).read_text(), "do it")
+
+    def test_start_says_both_a_failed_birth_and_a_failed_switch(self):
+        # Each failure is its own line, and a failed birth never costs the switch.
+        good = self.t("show", "-gqv", "@agent_birth")
+        here = self.on("#{window_id}")
+        birth = "agent-launch: start: opened %s, but its birth failed: "
+        switch = "agent-launch: start: opened %s, but could not switch /dev/nope to it"
+        for opt, client, want in (
+                (good, "/dev/nope", [switch]),
+                ("set -w not-an-option 1 ; " + good, "/dev/nope", [birth + "invalid option: not-an-option", switch]),
+                ("set -w not-an-option 1 ; " + good, self.client, [birth + "invalid option: not-an-option"]),
+                (good, self.client, [])):
+            self.t("set", "-g", "@agent_birth", opt)
+            r = self.script("start", "--switch", "--client", client, "--agent", "claude", "main", self.proj)
+            wid = r.stdout.strip()
+            self.assertEqual((r.returncode, wid[:1]), (0, "@"), r.stderr)
+            self.assertEqual(r.stderr.splitlines(), [w % wid if "%s" in w else w for w in want])
+            self.assertEqual(self.on("#{window_id}"), wid if client == self.client else here)
+            here = self.on("#{window_id}")
 
     def test_a_typed_launch_prompt_is_one_line_only(self):
         # aider submits each line typed into it: a multi-line ask is refused

@@ -139,6 +139,13 @@ notify_user() {
   fi
   return 0
 }
+# The mark a tab wears while a script works on it (its header is the
+# contract); without the file, no marks.
+busy_mark() { :; }
+busy_clear() { :; }
+BUSY_TMUX="$TMUX_BIN"
+# shellcheck source=/dev/null
+[[ -f "${SELF%/*}/tab-busy-lib.sh" ]] && . "${SELF%/*}/tab-busy-lib.sh"
 # launch_sh ARGS: agent-launch.sh (⌘E: any agent in a new tab), @launch_sh,
 # else beside this script; through SPACE_TMUX_BIN's tmux.
 launch_sh() {
@@ -893,11 +900,20 @@ cmd_close() {
   if [[ "$name" == "main" ]]; then msg -k warn "main is never closed"; return 1; fi
   if [[ "$hid" == "1" ]] || is_hidden_name "$name"; then msg -k warn "not a space (hidden session)"; return 1; fi
 
+  # Said at once, on every tab and in a toast: the lock and the closers below
+  # can take seconds. The closers inherit the mark's owner and stay quiet; it
+  # goes with the tabs, or is cleared on the one way out that keeps them.
+  local -a wins=()
+  local w
+  while IFS= read -r w; do [[ -n "$w" ]] && wins+=("$w"); done < <(t list-windows -t "$sid" -F '#{window_id}' 2>/dev/null)
+  busy_mark closing ${wins[@]+"${wins[@]}"}
+  msg "closing ${name}…"
+
   # Marked first, so no sync re-registers it or gives it a new home while its
   # tabs close; then unregistered under the lock, which is NOT held across the
   # closers (they can take many seconds, past the lock's stale age).
   t set-option -t "$sid" @space_closing 1 2>/dev/null
-  reg_lock || { t set-option -u -t "$sid" @space_closing 2>/dev/null; msg -k warn "registry busy, try again"; return 1; }
+  reg_lock || { t set-option -u -t "$sid" @space_closing 2>/dev/null; busy_clear ${wins[@]+"${wins[@]}"}; msg -k warn "registry busy, try again"; return 1; }
   reg_load
   local ri; ri="$(reg_find "$name")"
   ((ri >= 0)) && { reg_del "$ri"; reg_save; }
@@ -927,7 +943,7 @@ cmd_close() {
   # CMD+Z reopens it), home too, in parallel; then the session.
   local closer="${CLOSER_OPT:-$HOME/.config/tmux/scripts/closed-tabs.sh close}"
   if [[ "$closer" != "none" ]]; then
-    local p w row g o pc
+    local p row g o pc
     while IFS="$US" read -r p w; do
       [[ -n "$p" ]] || continue
       g="" o="" pc=""
@@ -1197,9 +1213,18 @@ open_dir() {
   t new-session -d -s "$name" -c "$dir" -P -F '#{session_id}'
 }
 
+# opening DIR: "opening <name>…" in the popup a picker has just left, blank
+# until the space is up. Only on a terminal: run-shell would show it in a pane.
+opening() {
+  [[ -t 2 ]] || return 0
+  local d="${1%/}"
+  printf 'opening %s…\n' "${d##*/}" >&2
+}
+
 cmd_open_dir() {
   local dir="$1" client="${2:-}" sid
   [[ -d "$dir" ]] || { msg -k warn "not a directory: $dir"; return 1; }
+  opening "$dir"
   # Absolute before the reuse match and before it becomes a session_path: a
   # typed "../foo" or "." is relative to the popup's cwd, not to tmux's. pwd
   # -P: symlinks resolved, so ~/projects/x and ~/code/projects/x are one space.
@@ -1317,6 +1342,7 @@ cmd_new_tab() {
     # Absolute and symlinks resolved, as cmd_open_dir: a typed "../foo" is
     # relative to the popup.
     dir="$(cd -- "$target" 2>/dev/null && pwd -P)" || { msg -k error "cannot enter: $target"; return 1; }
+    opening "$dir"
     sid="$(space_for_dir "$dir")" || { msg -k error "could not open a space for $dir"; return 1; }
     if [[ -z "$sid" ]]; then
       sid="$(open_dir "$dir")"
@@ -1857,7 +1883,7 @@ picker_binds() {
 cmd_create() {
   local force=""
   [[ "${1:-}" == --name ]] && { force=name; shift; }
-  local q="${1:-}" client="${2:-}" mode="${3:-space}" out tmp line l
+  local q="${1:-}" client="${2:-}" mode="${3:-space}" out tmp line l errf
   CLIENT="$client"
   case "$mode" in space | shell | agent) ;; *) msg -k warn "create: space, shell or agent, not '$mode'"; return 1 ;; esac
   resolve_new "$q" $force || { msg -k warn "can't create: $N_ERR"; return 1; }
@@ -1867,14 +1893,21 @@ cmd_create() {
       # complete: a failure removes only its own temp folder, and two clones
       # of one repo at once never share (or delete) a target.
       tmp="${N_DIR%/*}/.${N_DIR##*/}.clone-$$"
+      errf="$(mktemp "${TMPDIR:-/tmp}/space-clone.XXXXXX")" || errf=/dev/null
       # ^C in the popup on a slow clone kills git and this script together:
       # only a clone that returned removed its temp folder, so a partial one
       # stayed in ~/code/projects (2026-10-22). Cleared once it is renamed.
-      trap "rm -rf -- $(printf %q "$tmp")" EXIT   # expanded now: tmp is gone by exit
+      # (expanded now: tmp and errf are gone by exit)
+      trap "rm -rf -- $(printf %q "$tmp"); [ $(printf %q "$errf") = /dev/null ] || rm -f -- $(printf %q "$errf")" EXIT
       trap 'exit 129' HUP; trap 'exit 143' TERM; trap 'exit 130' INT
       printf 'cloning %s into %s ...\n' "$N_SRC" "$N_DIR" >&2
-      if ! out="$(GIT_TERMINAL_PROMPT=0 git clone -q -- "$N_URL" "$tmp" 2>&1)"; then
+      # git's progress goes to the popup's terminal as it comes (--progress:
+      # its stderr is a pipe here), and to errf for the reason of a failure.
+      GIT_TERMINAL_PROMPT=0 git clone --progress -- "$N_URL" "$tmp" 2>&1 >/dev/null | tee -- "$errf" >&2
+      if ((PIPESTATUS[0] != 0)); then
+        out="$(tr '\r' '\n' <"$errf" | grep .)"
         rm -rf -- "$tmp"
+        [[ "$errf" == /dev/null ]] || rm -f -- "$errf"
         trap - EXIT HUP TERM INT
         # git's own reason: its first fatal:/error: line, else its last line.
         line=""
@@ -1888,10 +1921,12 @@ cmd_create() {
       # meanwhile; rename onto a non-empty one fails.
       if ! perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' -- "$tmp" "$N_DIR" 2>/dev/null; then
         rm -rf -- "$tmp"
+        [[ "$errf" == /dev/null ]] || rm -f -- "$errf"
         trap - EXIT HUP TERM INT
         [[ -d "$N_DIR" ]] || { msg -k error "could not move the clone into $N_DIR"; return 1; }
         N_KIND=exists           # another clone got there first: use that one
       fi
+      [[ "$errf" == /dev/null ]] || rm -f -- "$errf"
       trap - EXIT HUP TERM INT ;;
     project | folder)
       mkdir -- "$N_DIR" 2>/dev/null || [[ -d "$N_DIR" ]] || { msg -k error "could not create $N_DIR"; return 1; }

@@ -115,6 +115,33 @@ config.check_for_updates = false      -- brew handles wezterm@nightly updates
 local QUIT_PRESSES = 5
 local QUIT_RESET_SECS = 1.5
 
+-- What a press says: one sidebar toast (notify.sh), "⌘Q 2 of 5 — keep pressing
+-- to quit", up for as long as the count holds. In the background, so the GUI
+-- never waits; a thin PATH (Dock launch), so tmux's is given. $1 the count,
+-- $2 of how many, $3 the seconds, $4 the pane's tty (the tmux client, when it
+-- is one), $5 notify.sh. The card of the press before is taken out of @toast
+-- first, so there is one card that counts, not a stack. No tmux server:
+-- nothing (and none is started).
+local QUIT_TOAST = [[
+PATH="{{ .homebrew_prefix }}/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export PATH
+LC_ALL=en_US.UTF-8; export LC_ALL
+[ -x "$5" ] || exit 0
+c=$(tmux display-message -p -c "$4" -t "$4" '#{client_name}' 2>/dev/null)
+[ -n "$c" ] || tmux display-message -p '' >/dev/null 2>&1 || exit 0
+rs=$(printf '\036')
+tmux set-option -gqF @toast "#{s/[^$rs]*⌘Q [0-9]+ of [0-9]+ [^$rs]*$rs?//:@toast}" >/dev/null 2>&1
+exec "$5" ${c:+-c "$c"} -k warn -t "$3" -- "⌘Q $1 of $2 — keep pressing to quit"
+]]
+
+local function quit_toast(pane, count)
+    local ok, tty = pcall(function() return pane:get_tty_name() end)
+    pcall(wezterm.background_child_process, {
+        "/bin/sh", "-c", QUIT_TOAST, "quit-toast",
+        tostring(count), tostring(QUIT_PRESSES), tostring(QUIT_RESET_SECS),
+        ok and tty or "", wezterm.home_dir .. "/.config/tmux/scripts/notify.sh",
+    })
+end
+
 local quit_guard = wezterm.action_callback(function(window, pane)
     local count = (wezterm.GLOBAL.quit_presses or 0) + 1
 
@@ -135,6 +162,7 @@ local quit_guard = wezterm.action_callback(function(window, pane)
         end
     end)
 
+    quit_toast(pane, count)
     wezterm.log_info(
         ("CMD+Q ignored: %d of %d presses"):format(count, QUIT_PRESSES))
 end)

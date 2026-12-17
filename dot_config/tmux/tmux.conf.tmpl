@@ -14,8 +14,11 @@ setw -g mode-keys vi
 # means editing its keys.tsv row in the same change.
 # tests/test_keys_catalog.py fails when the catalog and the config disagree.
 
+# Reload, and say so: scripts/conf-reload.sh toasts "reloading tmux config…",
+# loads this file from the command line (where tmux says whether it worked)
+# and then says "config reloaded", or the first error.
 unbind r
-bind r source-file ~/.config/tmux/tmux.conf
+bind r run-shell -b "#{HOME}/.config/tmux/scripts/conf-reload.sh '#{client_name}' >/dev/null 2>&1 || true"
 
 unbind C-b
 # The prefix is C-s, armed by a root binding rather than the `prefix` option,
@@ -1150,7 +1153,10 @@ set -g message-format '#{?#{==:#{message},:},#{E:@message-chip-command},#{?#{||:
 # pane, no column shift on blank titles, ~0.25s instead of seconds). continuum
 # runs whatever @resurrect-save-script-path names.
 set -g @resurrect-save-script-path '{{ .chezmoi.homeDir }}/.config/tmux/scripts/resurrect-save.sh'
-bind-key C-s run-shell '{{ .chezmoi.homeDir }}/.config/tmux/scripts/resurrect-save.sh'
+# The key: -b, so the save (1-2 s) does not hold up the keys after it, and
+# silenced, since tmux shows a background job's output or failure in view mode
+# over the pane. The script itself says "saving the layout…", then how it went.
+bind-key C-s run-shell -b '{{ .chezmoi.homeDir }}/.config/tmux/scripts/resurrect-save.sh >/dev/null 2>&1 || true'
 
 # Never saved, so never restored:
 #   agents  tmux-pty-mcp shells. It owns windows by @pty_* window options, which

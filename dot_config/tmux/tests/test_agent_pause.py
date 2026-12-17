@@ -1107,6 +1107,25 @@ class PauseKey(Harness):
         self.run_script("void", "")
         self.assertFalse(log.exists())
 
+    def test_a_press_posts_the_state_notice_at_its_start_and_as_results_land(self):
+        # The sidebar reads progress.json on the notice: a fake notifyutil
+        # records how many targets were still "sending" at each one.
+        for _ in range(3):
+            self.window("running")
+        fake = self.dir / "fakebin"
+        fake.mkdir()
+        log = self.dir / "notices"
+        (fake / "notifyutil").write_text("#!/bin/sh\nset -- $(cat %s/state/progress.json | tr ',{}' '\\n' | "
+                                         "grep -c '\"result\": *\"sending\"')\necho $1 >> %s\n" % (self.dir, log))
+        (fake / "notifyutil").chmod(0o755)
+        self.env["PATH"] = "%s:%s" % (fake, self.env.get("PATH", ""))
+        self.env["AGENT_STATE_NOTICE"] = "com.example.test.ap-notice"
+        self.press()
+        seen = [int(n) for n in log.read_text().split()]
+        self.assertEqual(seen[0], 3, seen)     # the press itself, before any delivery
+        self.assertEqual(seen[-1], 0, seen)    # and the outcome
+        self.assertEqual(seen, sorted(seen, reverse=True))
+
     def limit_mark_on_call(self, pane, e):
         """The stub marks `pane` rate-limited (the indicator's limit_mark) as
         the PAUSE to it arrives, i.e. during the delivery."""

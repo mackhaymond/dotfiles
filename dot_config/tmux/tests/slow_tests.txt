@@ -188,6 +188,7 @@
 4.8	test_spaces.py::Create::test_catalog_sync_toast_follows_the_last_run
 3.1	test_spaces.py::Create::test_option_n_popup_enter_stays_ctrl_n_creates
 3.4	test_spaces.py::Create::test_registry_lock_breaks_a_stale_lock_and_keeps_a_fresh_one
+13.0	test_spaces.py::Spaces::test_a_close_refused_by_a_busy_registry_clears_the_marks_and_never_opens_view_mode
 7.6	test_spaces.py::Spaces::test_shift_tab_popup_picks_a_space_or_a_typed_folder
 7.6	test_stash_keys.py::Keys::test_a_key_missing_in_the_prefix_table_is_still_swallowed
 39.1	test_stash_keys.py::Keys::test_ordinary_typing_never_closes_tabs
@@ -198,6 +199,7 @@
 14.4	test_stash_orphans.py::Orphans::test_with_no_lock_possible_rows_go_to_a_pending_file_then_merge
 3.4	test_stash_shutdown.py::Adoption::test_a_park_before_restore_keeps_every_old_row
 10.9	test_stash_shutdown.py::KillGuard::test_garbage_is_not_a_guard
+12.0	test_tab_busy.py::Snooze::test_an_unsnooze_the_stash_lock_held_up_says_so
 3.6	test_topic_drift.py::DriftHookTests::test_running_hook_drift_end_to_end
 6.4	test_watcher_ask_bg.py::WatcherAskBgTests::test_gc_drops_the_ask_options
 6.2	test_watcher_conditional_writes.py::WatcherConditionalWriteTests::test_gc_unsets_the_summary_key

@@ -83,7 +83,7 @@
 # target (checked on 3.7c: a bare `set -w` after it lands on the session's
 # current window), so #{@agent_birth} is re-targeted: each `set -w`/`set -wF`
 # in it gets `-t '@WID'`, the window id call 1's new-window printed, and a
-# second tmux call runs it (`source-file` of a temp file: no run-shell -C, whose
+# second tmux call runs it (`source-file -`: no run-shell -C, whose
 # format pass would expand the birth's formats against the wrong window). Two
 # calls, not one: `-t '$SID:{end}'` in the same list looked atomic, but
 # source-file WAITs, so another client's new-window at the end of the space
@@ -265,7 +265,12 @@ default_id() {
   else
     want="$(t show -gqv @agent_default 2>/dev/null)"
   fi
-  want="${want//[[:space:]]/}"
+  default_from "$want"
+}
+# default_from WANT: default_id for an option value already read (`start`
+# reads it with the rest of what it needs, in one tmux call).
+default_from() {
+  local want="${1//[[:space:]]/}"
   if [[ -z "$want" || "$want" == claude ]]; then printf 'claude\n'; return 0; fi
   if ! row_by 1 "$want"; then
     echo "agent-launch: @agent_default '$want' is no agent here; claude instead" >&2
@@ -384,9 +389,9 @@ open_window() {
 }
 
 cmd_go() {
-  local letter="${1:-}" client="${2:-}" pane="${3:-}" wid dir hidden pcwd new
+  local letter="${1:-}" client="${2:-}" pane="${3:-}" wid dir hidden pcwd new desk
   resolve "$letter" "$client" || return 0
-  IFS="$US" read -r wid hidden pcwd dir <<<"$(t display-message -p -t "$pane" "#{window_id}${US}#{@space_hidden}${US}#{pane_current_path}${US}#{?@tab_dir,#{E:@tab_dir},#{pane_current_path}}" 2>/dev/null)"
+  IFS="$US" read -r wid hidden pcwd desk dir <<<"$(t display-message -p -t "$pane" "#{window_id}${US}#{@space_hidden}${US}#{pane_current_path}${US}#{@desk_sh}${US}#{?@tab_dir,#{E:@tab_dir},#{pane_current_path}}" 2>/dev/null)"
   [[ "$wid" == @* ]] || { say "$client" warn "no tab to open beside"; return 0; }
   # A hidden session (@space_hidden: agents, stash, a popup's...) is no
   # space: no tab grows there (⌘R refuses the same, spaces.conf's prefix k;
@@ -401,10 +406,9 @@ cmd_go() {
   # so it is born at the end of main and its desk-sweep timer armed. A
   # hookless one (cursor, aider: never born, nothing the sweep would close) opens beside, as
   # anywhere. Not for --replace (⌘⌥R): that one replaces THIS tab in place.
-  local desk_dir="${DESK_DIR:-$HOME/desk}" desk
+  local desk_dir="${DESK_DIR:-$HOME/desk}"
   local -a dcmd
   if ((GO_REPLACE == 0)) && [[ "$R_KIND" != - ]] && [[ "$pcwd" == "$desk_dir" || "$pcwd" == "$desk_dir"/* ]]; then
-    desk="$(t show -gqv @desk_sh 2>/dev/null)"
     [[ -n "$desk" ]] || desk="$HOME/.config/tmux/scripts/desk-new.sh"
     read -ra dcmd <<<"$desk"
     if [[ ! -x "${dcmd[0]}" && -f "${dcmd[0]}" ]]; then dcmd=(bash "${dcmd[@]}"); fi
@@ -437,7 +441,7 @@ cmd_go_default() {
     [[ -s "$why" ]] && say "$client" warn "$(sed -n '1s/^agent-launch: //p' "$why")"
     rm -f -- "$why"
   fi
-  row_by 1 "$id" || return 0
+  row_by 1 "$id" || { say "$client" warn "no agent '$id'"; return 0; }
   cmd_go "$R_KEY" "$client" "$pane"
 }
 
@@ -476,10 +480,20 @@ cmd_pick() {
     "$space_sh pick-tab agent $(printf '%q' "${tty:-$client}")")
   ((dry)) && { printf '%s\n' "${cmd[@]}"; return 0; }
   [[ -n "$after" ]] && wait_gone "$after"
+  # tmux opens no popup over one that is already up (or a menu), and says
+  # nothing: the mark, removed by the popup's own command, tells the two apart.
+  local mark
+  mark="$(mktemp "${TMPDIR:-/tmp}/agent-launch-pick.XXXXXX" 2>/dev/null)" || mark=""
+  [[ -z "$mark" ]] || cmd[${#cmd[@]}-1]="rm -f -- $(printf '%q' "$mark"); ${cmd[${#cmd[@]}-1]}"
   # Never a nonzero exit or a word on stdout/stderr: run-shell -b would show
   # it in the pane's view mode ("... returned 1"), e.g. when the picker
   # itself fails (no fzf, a failed ^N clone) or a popup is still up.
   t "${cmd[@]}" >/dev/null 2>&1
+  if [[ -n "$mark" && -e "$mark" ]]; then
+    sleep 0.1   # a client that left as it opened: its command may be just starting
+    [[ -e "$mark" ]] && say "$client" warn "the space picker could not open for $R_ID (another popup or menu is up?)"
+    rm -f -- "$mark"
+  fi
   return 0
 }
 
@@ -565,15 +579,17 @@ cmd_start() {
   local space="$1" dir="$2"
   [[ -z "$agent" ]] || row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
 
-  local q="$space" sid hid name
+  # One read for all of it (a key is waiting on the switch below): the space,
+  # @agent_default as it reads it, and the birth (last: it may hold anything).
+  local q="$space" sid hid name want birth
   [[ "$q" == \$* ]] || q="=$q"
-  IFS="$US" read -r sid hid name <<<"$(t display-message -p -t "$q:" "#{session_id}${US}#{?#{||:#{==:#{@space_hidden},1},#{m:* #{session_name} *, #{@space_hidden_sessions} }},1,0}${US}#{session_name}" 2>/dev/null)"
+  IFS="$US" read -r sid hid name want birth <<<"$(t display-message -p -t "$q:" "#{session_id}${US}#{?#{||:#{==:#{@space_hidden},1},#{m:* #{session_name} *, #{@space_hidden_sessions} }},1,0}${US}#{session_name}${US}#{@agent_default}${US}#{@agent_birth}" 2>/dev/null)"
   [[ "$sid" == \$* ]] || { start_err "no space '$space'"; return 1; }
   [[ "$hid" != 1 ]] || { start_err "'$name' is not a space (hidden session)"; return 1; }
 
   # No --agent: the DEFAULT agent, as SPACE reads @agent_default (a fallback
   # says why on stderr, then goes on).
-  [[ -n "$agent" ]] || agent="$(default_id "$sid:")"
+  [[ -n "$agent" ]] || agent="$(default_from "$want")"
   row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
   installed "$R_CMD" || { start_err "$agent not installed"; return 1; }
   # Absolute, not symlink-resolved: the title rule compares it with $HOME/desk.
@@ -619,28 +635,25 @@ cmd_start() {
     esac
   fi
 
-  # Call 1: the tab. Call 2 (below): its birth, aimed at its window ID.
-  local birth="" bf wid
-  [[ "$R_KIND" == - ]] || birth="$(t show -gqv @agent_birth 2>/dev/null)"
+  # Call 1: the tab. Call 2 (below): its birth, aimed at its window ID. The
+  # switch is last, so the client lands on a tab already born.
+  local body="" wid
+  [[ "$R_KIND" != - ]] || birth=""
   wid="$(t new-window -d -a -t "$sid:{end}" -c "$dir" -e "ZSH_AUTOSTART=$auto" -P -F '#{window_id}' 2>/dev/null)"
   wid="${wid%%$'\n'*}"
   [[ "$wid" == @* ]] || { start_err "could not open a tab in '$name'"; return 1; }
   if [[ -n "$birth" || "$R_HARNESS" != - ]]; then
     local tgt="'$wid'" berr
-    if bf="$(mktemp "${TMPDIR:-/tmp}/agent-launch-birth.XXXXXX")"; then
-      {
-        if [[ -n "$birth" ]]; then
-          birth="${birth//set -wF /set -wF -t $tgt }"
-          birth="${birth//set -w /set -w -t $tgt }"
-          printf '%s %s\n' "$birth" "$R_KIND"
-        fi
-        [[ "$R_HARNESS" == - ]] || printf 'set-option -w -t %s @agent_harness %s\n' "$tgt" "$R_HARNESS"
-      } >"$bf"
-      berr="$(t source-file "$bf" 2>&1)" || start_err "opened $wid, but its birth failed: ${berr:-?}"
-      rm -f -- "$bf"
-    else
-      start_err "opened $wid, but no temp file for its birth"
+    if [[ -n "$birth" ]]; then
+      birth="${birth//set -wF /set -wF -t $tgt }"
+      birth="${birth//set -w /set -w -t $tgt }"
+      body="$birth $R_KIND"$'\n'
     fi
+    [[ "$R_HARNESS" == - ]] || body+="set-option -w -t $tgt @agent_harness $R_HARNESS"$'\n'
+    # `-`: from stdin, no temp file. The switch is its own call, below: in one
+    # with this, tmux's errors come back in any order, and whose is whose is lost.
+    berr="$(printf '%s' "$body" | t source-file - 2>&1)" ||
+      start_err "opened $wid, but its birth failed: ${berr:-?}"
   fi
   # A typed launch prompt: a detached helper waits for the agent, then types
   # it (it outlives this call; route returns at once, as for any launch).

@@ -367,6 +367,9 @@ fi
 # A trap on a script's own EXIT is fine: this is a short-lived process, not the
 # persistent shell.
 trap 'rm -rf "$LOCK"' EXIT
+# The key (prefix C-s, the one caller with no mode): said as soon as the save
+# is really going ahead, so a refusal or "already running" above is said alone.
+[ -z "$MODE" ] && notify_user -t 3 -- "saving the layout…"
 
 # --- fingerprint fast path ----------------------------------------------------------
 # Built with parameter expansion only (no fork, no pipe): ~20 panes cost well

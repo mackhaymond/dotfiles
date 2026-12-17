@@ -915,6 +915,52 @@ class Spaces(Server):
         self.wait(lambda: [r[0] for r in self.registered()], ["main", "zed"])
         self.wait(self.indexes, "main=1 zed=2")
 
+    def busy(self, session="proj"):
+        return self.t("list-windows", "-t", session, "-F", "|#{@tab_busy}").replace("|", "").split("\n")
+
+    def test_close_marks_every_tab_and_says_so_before_the_work(self):
+        # The closer (a recorder) runs after the marks, inherits their owner,
+        # and finds every tab of the space "closing".
+        seen = os.path.join(self.tmp, "seen")
+        rec = os.path.join(self.tmp, "rec.sh")
+        Path(rec).write_text(f'echo "$TAB_BUSY_OWNED|$(tmux list-windows -t proj -F "#{{@tab_busy}}" | cut -d" " -f1 | tr "\\n" ,)" >> {seen}\n')
+        self.t("set", "-g", "@space_closer", f"bash {rec}")
+        n = len(self.busy())
+        self.assertGreater(n, 1)
+        r = self.script("close", self.sid("proj"), self.client)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(set(Path(seen).read_text().splitlines()), {"1|" + "closing," * n})
+        self.assertEqual([x[2] for x in self.said()][-2:], ["space: closing proj…", "space: closed proj"])
+
+    def test_a_close_refused_by_a_busy_registry_clears_the_marks_and_never_opens_view_mode(self):
+        # A live lock (kept fresh: an old one is taken over).
+        lock = self.registry + ".lock"
+        def take():   # a background sync may hold it for a moment
+            try:
+                os.mkdir(lock)
+                return True
+            except FileExistsError:
+                return False
+        self.wait(take, True)
+        stop = threading.Event()
+
+        def keep():
+            while not stop.wait(1):
+                os.utime(lock)
+        threading.Thread(target=keep, daemon=True).start()
+        self.addCleanup(stop.set)
+        self.t("switch-client", "-c", self.client, "-t", "proj")
+        self.wait(lambda: self.on("#{session_name}"), "proj")
+        self.key("C-b", "Q")
+        time.sleep(0.3)
+        self.key("y")
+        self.wait(lambda: {b.split(" ")[0] for b in self.busy()}, {"closing"})
+        self.wait(lambda: (self.said() or [[""] * 3])[-1][2], "space: registry busy, try again", timeout=25)
+        self.wait(lambda: set(self.busy()), {""})
+        time.sleep(0.3)
+        self.assertEqual(self.t("list-panes", "-a", "-f", "#{pane_in_mode}", "-F", "#{pane_id}"), "")
+        self.assertIn("proj", self.t("list-sessions", "-F", "#{session_name}").split())
+
     def test_close_refuses_main_and_hidden(self):
         sid = self.t("display", "-t", "main", "-p", "#{session_id}")
         self.assertNotEqual(self.script("close", sid, self.client).returncode, 0)
@@ -2455,6 +2501,22 @@ class Create(Server):
         self.wait(lambda: any(k == "warn" and "can't create" in t for k, _, t, *x in self.said()), True)
         self.assertFalse(os.path.exists(self.zlog))
 
+    def test_the_popup_says_opening_while_a_space_is_made(self):
+        d = os.path.join(self.projects, "Foo")
+        os.makedirs(d)
+        for args in (("open-dir", d, self.client), ("new-tab", "shell", d, self.client)):
+            # A terminal for stderr, as the popup's.
+            m, s = pty.openpty()
+            try:
+                r = subprocess.run(["bash", str(SCRIPT), *args], stdout=subprocess.PIPE, stderr=s, timeout=20,
+                                   env=dict(self.script_env(), HOME=self.home, PATH=self.bin + os.pathsep + self.env["PATH"]))
+                self.assertEqual((r.returncode, r.stdout), (0, b""))
+                self.assertIn("opening Foo…", os.read(m, 4096).decode())
+            finally:
+                os.close(m)
+                os.close(s)
+            self.wait(lambda: self.on("#{session_name}"), "Foo")
+
     def test_create_on_an_existing_folder_just_opens_it(self):
         d = os.path.join(self.projects, "Foo")
         os.makedirs(d)
@@ -2482,6 +2544,11 @@ class Create(Server):
         d = os.path.join(self.projects, "remote")
         self.wait(lambda: self.on("#{session_name}|#{session_path}"), f"remote|{d}")
         self.assertEqual(Path(d, "README").read_text(), "hi\n")
+        # git's own progress reaches the popup's terminal, and then nothing
+        # more is said here: "opening" is for a terminal only.
+        self.assertIn("cloning file://", r.stderr)
+        self.assertIn("Cloning into", r.stderr)
+        self.assertNotIn("opening", r.stderr)
         self.assertEqual(Path(self.zlog).read_text().split(), ["add", "--", d])
         r = self.run_sh("create", "file://" + os.path.join(self.tmp, "missing.git"), self.client)
         self.assertNotEqual(r.returncode, 0)
