@@ -4,7 +4,9 @@
 //! - **Auto.** A window that holds a WIDE VIEWER turns compact on by
 //!   itself: any of its panes has the pane option `@pdfpane` (pdfpane.nvim's
 //!   sixel PDF split) or `@sidebar_compact` (any other viewer that opts in)
-//!   set to something true. Every other window is full.
+//!   set to something true. Every other window is full. A viewer hidden
+//!   with ⌥U (`@pdfpane_hidden`) does not count: the sidebar goes full
+//!   while it is hidden and compact again when it comes back.
 //! - **Pin.** The window option [`PIN_OPTION`] (`full` / `compact` /
 //!   `rail`) overrides auto for that window. ⌘⇧B (`agent-ui sidebar-mode
 //!   cycle`) steps the client's window along full → compact → rail → full

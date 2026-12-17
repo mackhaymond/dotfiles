@@ -463,7 +463,13 @@ const PLAIN_FIELDS: [&str; 9] = ["#{window_index}", "#{window_id}", "#{session_l
 /// "0" as true, `off`, `false` and `no` included. Verified live on tmux
 /// 3.7, inside the loop: 1 / on / true / yes / YES / On print `1`; 0 / off
 /// / false / no / "" / unset print nothing.
-pub const WIDE_FORMAT: &str = "#{P:#{?#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}}";
+///
+/// A HIDDEN viewer is no viewer: `@pdfpane` counts only while the window
+/// option `@pdfpane_hidden` (ccpage's ⌥U parks the pane) is off, or the
+/// window is nvim's (`@pdfpane_nvim`, which the hide flag never touches),
+/// so ⌥U turns the sidebar full and ⌥U again compact. `@sidebar_compact`
+/// is not affected. tmux.conf's `@hop_mode` holds the same test.
+pub const WIDE_FORMAT: &str = "#{P:#{?#{&&:#{m/ri:^(1|on|true|yes)$,#{@pdfpane}},#{!:#{&&:#{@pdfpane_hidden},#{!:#{@pdfpane_nvim}}}}},1,}#{?#{m/ri:^(1|on|true|yes)$,#{@sidebar_compact}},1,}}";
 
 /// `#{name}` → `#{s/<LF>/<LF_STANDIN>/:#{s/<US>/<US_STANDIN>/:name}}`.
 /// Verified on tmux 3.7: the `s/` modifier matches raw control bytes.
