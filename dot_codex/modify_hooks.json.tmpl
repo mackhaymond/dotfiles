@@ -41,10 +41,11 @@ PROGRESS = ("p='" + HOME + "/.local/bin/codex-progress-hook'; "
 # tool run (Codex's default on_failure is continue).
 # FAST PATH (Codex runs every hook as `$SHELL -lc '<command>'`; zsh here):
 # the gate (sh + pmset, ~13 ms) runs at most once per GATE_TTL s. After it
-# returns the Mac is awake, so zsh stamps $TMPDIR/agent-gate-awake with
-# $EPOCHSECONDS (builtins only); a call within GATE_TTL s of a stamp exits at
-# once, no fork. A DarkWake only ever comes after a sleep of minutes, so a
-# stamp that young is never from before it. Another shell, no stamp, a stamp
+# returns the Mac is awake (or held up in a DarkWake), so zsh stamps
+# $TMPDIR/agent-gate-awake with $EPOCHSECONDS (builtins only); a call within
+# GATE_TTL s of a stamp exits at once, no fork. A sleep of a few seconds can
+# leave a stamp still young in the DarkWake after it: the calls of that one
+# GATE_TTL window run, the next is held. Another shell, no stamp, a stamp
 # from the future or junk: the gate, as before. Codex ignores the broken pipe
 # of a hook that exits without reading its stdin.
 GATE_TTL = 10

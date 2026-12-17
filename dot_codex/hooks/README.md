@@ -215,9 +215,9 @@ each hook as `$SHELL -lc` (zsh here), which after an awake check stamps
 `$TMPDIR/agent-gate-awake` with `$EPOCHSECONDS` (builtins only); a call
 within 10 s of a stamp exits at once without the gate. Measured: ~0.6 ms
 over the bare shell start every hook group costs anyway, against ~14 ms
-for sh + pmset; three tool calls in a row ran pmset once. A DarkWake only
-comes after minutes asleep, so a stamp that young is never from before it
-(a held tool proven again with the fast path in place). Another shell, an
+for sh + pmset; three tool calls in a row ran pmset once. After a sleep
+of only a few seconds a stamp can still be young in the DarkWake that
+follows: the calls of that one 10 s window run, the next is held. Another shell, an
 old, future or junk stamp: the gate, as before.
 
 The guard itself is registered on four events, each as one group with **no
