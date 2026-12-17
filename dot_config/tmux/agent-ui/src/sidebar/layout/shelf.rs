@@ -221,7 +221,12 @@ fn lines(view: &ViewModel, sh: &Shelf, cx: Cx, lvl: Level, hint: bool) -> Vec<Li
     }
     let n = blocks.len();
     for (i, b) in blocks.into_iter().enumerate() {
-        out.push(b.line(view, sh, cx, if i + 1 == n { last_room } else { inner(w) }));
+        let mut l = b.line(view, sh, cx, if i + 1 == n { last_room } else { inner(w) });
+        // (The hint goes down to its `?` before a title is cut for it.)
+        if hint && i + 1 == n && l.left.iter().any(|s| s.text.ends_with('…')) {
+            l = b.line(view, sh, cx, inner(w).saturating_sub(KEYS_GAP + dwidth(KEYS_HINTS[2].0) + 1));
+        }
+        out.push(l);
     }
     if out.is_empty() {
         out.push(Line::default());
@@ -292,8 +297,9 @@ fn settle_header(view: &ViewModel, sh: &Shelf, cx: Cx, rows: usize, room: usize)
 /// A SETTLE row: its letter's key-cap (its space's colour, quiet), its
 /// title, and on the right what it recommends, coloured by what it means
 /// (`→ settle` green, `→ park` the stash's mauve, `→ snooze till …` the
-/// alarm's peach), shortened as the row narrows, gone before the title is
-/// cut under [`SETTLE_TITLE_MIN`]. A click goes to the agent.
+/// alarm's peach), shortened (a snooze down to its time, `→ tmrw 9:00`) until
+/// the title is whole, gone before the title is cut under
+/// [`SETTLE_TITLE_MIN`]. A click goes to the agent.
 fn settle_row(view: &ViewModel, a: &Agent, r: SettleRec, cx: Cx) -> Line {
     let mut left = vec![seg(" ", "text")];
     if cx.b.on {
@@ -307,22 +313,24 @@ fn settle_row(view: &ViewModel, a: &Agent, r: SettleRec, cx: Cx) -> Line {
         SettleRec::Park => vec![arrow("park".into(), "mauve")],
         SettleRec::Snooze(t) => {
             let when = crate::text::wake(t, cx.now);
-            vec![arrow(format!("snooze till {when}"), "peach"), arrow(format!("snooze {when}"), "peach"), arrow("snooze".into(), "peach")]
+            vec![arrow(format!("snooze till {when}"), "peach"), arrow(format!("snooze {when}"), "peach"), arrow(when, "peach"), arrow("snooze".into(), "peach")]
         }
     };
     let title = short_title(a);
     // (The right side's cell after it, and one between it and the title.)
     let keep = SETTLE_TITLE_MIN.min(inner(cx.w) / 3).min(dwidth(&title));
-    let own = recs.into_iter().find(|rec| lead + keep + 1 + width(rec) + 1 <= inner(cx.w)).unwrap_or_default();
+    // (The richest one beside the WHOLE title, else beside `keep` of it.)
+    let fits = |keep: usize| recs.iter().find(|rec| lead + keep + 1 + width(rec) + 1 <= inner(cx.w)).cloned();
+    let own = fits(dwidth(&title)).or_else(|| fits(keep)).unwrap_or_default();
     let room = inner(cx.w).saturating_sub(lead + if own.is_empty() { 1 } else { width(&own) + 2 });
     left.push(seg(clip(&title, room.max(1)), "text"));
     Line { left, own, spans: Vec::new(), target: Some(Target::Go { win: a.window_id.clone(), session: a.session.clone() }) }
 }
 
-/// `title<sep>age` pairs, ` · ` between them, in `room` cells: the ages
-/// whole, the titles sharing the rest (cut with `…`, none under
-/// [`TITLE_MIN`]: then the pair is its age alone); the pairs past what fits
-/// are dropped.
+/// `title<sep>age` pairs, ` · ` between them, in `room` cells: as many as
+/// fit with their titles WHOLE (Mack, 2026-12-16: a name never ends in `…`).
+/// The first alone, where even it does not fit: its age whole, its title cut
+/// (never under [`TITLE_MIN`]: then the pair is its age alone).
 fn pairs(items: &[(String, String, &'static str)], sep: &str, room: usize) -> Vec<Seg> {
     // (Each pair's fixed cells: its age and the separator before it; ` · `
     // between pairs.)
@@ -332,20 +340,20 @@ fn pairs(items: &[(String, String, &'static str)], sep: &str, room: usize) -> Ve
         if fixed > room {
             continue;
         }
-        let share = (room - fixed) / k;
-        if share < TITLE_MIN && k > 1 {
+        if k > 1 && fixed + its.iter().map(|(t, _, _)| dwidth(t)).sum::<usize>() > room {
             continue;
         }
+        let share = (room - fixed) / k;
         let mut out = Vec::new();
         let mut spare = (room - fixed) - share * k;
         for (i, (t, age, hue)) in its.iter().enumerate() {
             if i > 0 {
                 out.push(seg(" · ", dim(true)));
             }
-            // (A short title leaves its share to the next.)
+            // Two or more: each whole, as checked above.
             let budget = share + spare;
-            let tw = dwidth(t).min(budget);
-            spare = budget - tw;
+            let tw = if k > 1 { dwidth(t) } else { dwidth(t).min(budget) };
+            spare = budget.saturating_sub(tw);
             if tw >= TITLE_MIN.min(dwidth(t)) && tw > 0 {
                 out.push(seg(clip(t, tw), "text"));
                 out.push(seg(sep, dim(true)));
@@ -361,16 +369,18 @@ fn pairs(items: &[(String, String, &'static str)], sep: &str, room: usize) -> Ve
 }
 
 /// ` NEXT    <title> · <when>  +K`: the soonest snoozed tab and when it
-/// wakes (peach, the alarm's colour), `+K` for the rest. A click: the
-/// stash picker.
+/// wakes (peach, the alarm's colour), `+K` for the rest while the title is
+/// whole beside it. A click: the stash picker.
 fn next_line(sh: &Shelf, cx: Cx, room: usize) -> Line {
     let mut left = vec![label("NEXT")];
     let first = sh.next[0];
     let when = first.wake_at.map(|t| crate::text::wake(t, cx.now)).unwrap_or_default();
     let more = sh.next.len() - 1;
     let tail = if more > 0 { format!("  +{more}") } else { String::new() };
-    let avail = room.saturating_sub(width(&left) + dwidth(&tail));
-    left.extend(pairs(&[(short_title(&first.agent), when, "peach")], " · ", avail));
+    let title = short_title(&first.agent);
+    let avail = room.saturating_sub(width(&left));
+    let tail = if dwidth(&title) + dwidth(" · ") + dwidth(&when) + dwidth(&tail) <= avail { tail } else { String::new() };
+    left.extend(pairs(&[(title, when, "peach")], " · ", avail - dwidth(&tail)));
     if !tail.is_empty() {
         left.push(seg(tail, dim(true)));
     }

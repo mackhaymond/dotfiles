@@ -44,7 +44,7 @@ fn full_rows() -> Vec<String> {
     rows
 }
 
-fn full_view() -> ViewModel {
+pub(super) fn full_view() -> ViewModel {
     let mut v = built_of(full_rows(), ("@2", "main"), "all", "inbox");
     v.closed = Some(crate::stashed::Closed { id: "1-1".into(), ts: NOW - 7200, title: "Using rmprint".into() });
     v
@@ -124,8 +124,19 @@ fn a_full_shelf_in_order() {
     // PARKED: the two parked (not the snoozed), newest then oldest.
     let p = line_of(&f, "PARKED");
     assert!(t[p].contains(" 3 "), "{:?}", t[p]);
-    let (roth, ucla) = (t[p].find("Roth IRA"), t[p].find("UCLA"));
-    assert!(roth.is_some() && ucla.is_some() && roth < ucla && t[p].contains("1d") && t[p].contains("11d"), "{:?}", t[p]);
+    // (Both names whole, or the newest alone: a name is never cut for the
+    // other.)
+    assert!(t[p].contains("Roth IRA 1d") && !t[p].contains("UCLA") && !t[p].contains('…'), "{:?}", t[p]);
+    let wide = texts(&layout(&v, 50, 73, &Opts::default()));
+    assert!(wide.iter().any(|l| l.contains("Roth IRA 1d · UCLA Westwood 11d")), "{wide:#?}");
+    // (A long one beside a short one: both whole, not an even share each.)
+    let mut two = full_view();
+    for p in two.parked.iter_mut() {
+        p.agent.short_title = if p.agent.short_title == "Roth IRA" { "Fix sleep pane" } else { "Roth" }.into();
+    }
+    let two = texts(&layout(&two, 44, 73, &Opts::default()));
+    let l = two.iter().find(|l| l.contains("PARKED")).unwrap();
+    assert!(l.contains("Fix sleep pane") && l.contains("Roth") && !l.contains('…'), "{l:?}");
     assert!(!t[p].contains("Westwood apt"), "snoozed tabs are NEXT's: {:?}", t[p]);
     assert_eq!(f.rows[p].target_at(4), Some(&Target::Stash));
     // CLOSED: ⌘Z's last close and its age, a click opens ⌘Z's backlog
@@ -246,8 +257,8 @@ fn shelf_mock() {
 }
 
 /// A wide sidebar says `→ snooze till <when>`; the live width drops `till`
-/// so the title stays whole; a narrow one says `→ snooze`, and under that
-/// the row is its title alone.
+/// so the title stays whole; a narrow one says only when (`→ tmrw 8:46`),
+/// and under that the row is its title alone.
 #[test]
 fn the_recommendation_shortens_with_the_width() {
     let v = full_view();
@@ -259,6 +270,6 @@ fn the_recommendation_shortens_with_the_width() {
     let live = snooze(44);
     assert!(live.contains("Weekly Bus Factor →") || (live.contains("Weekly Bus Factor") && live.contains("→ snooze ") && !live.contains("till")), "{live:?}");
     let narrow = snooze(30);
-    assert!(narrow.contains("→ snooze") && !narrow.contains("till"), "{narrow:?}");
+    assert!(narrow.contains("→ ") && !narrow.contains("till"), "{narrow:?}");
     assert!(!snooze(20).contains("→"), "{:?}", snooze(20));
 }

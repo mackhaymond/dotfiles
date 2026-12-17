@@ -2263,6 +2263,17 @@ exec {real} -f /dev/null "$@"
         self.assertEqual((self.opt(win, "@agent_since"), self.opt(win, "@agent_state"), self.opt(win, "@agent_summary")),
                          ("fresh idle", "", ""))
 
+    def test_put_opts_writes_the_options_as_they_were(self):
+        # A label from $HOME starts with `~/`, which tmux's command parser
+        # expands even in double quotes: five sleeping tabs were renamed
+        # `/Users/…/class planning` (2026-12-16).
+        for label in ("~/class planning", 'p/Costs on $HOME \\ ~/c; {d}'):
+            win, _ = self.agent()
+            self.opt(win, "@agent_summary", label)
+            self.sl("sleep", win)
+            self.until("the viewer", lambda: self.viewer_pid(win))
+            self.assertEqual(self.opt(win, "@agent_summary"), label)
+
     def test_wake_says_it_is_under_way_before_the_lock(self):
         win, sid, _ = self.asleep()
         os.kill(self.viewer_pid(win), signal.SIGTERM)

@@ -4322,9 +4322,9 @@ const FOLD_NAME_MIN: usize = 4;
 /// letter included) goes to that agent ([`Target::Go`], right / middle as
 /// its card), anywhere else on the line opens the menu's Idle tab. It
 /// starts in the key-cap column (with letters; else the title column).
-/// Short of room every LETTER stays: the titles share what is left (each
-/// cut with `…`, none under [`FOLD_NAME_MIN`] cells), and past that the
-/// last ones go to their letter alone.
+/// Short of room every LETTER stays and a title shows WHOLE or not at all
+/// (its letter alone; with no letter it is only counted), the first ones
+/// first. Only where not one fits whole is the first cut with `…`.
 fn fold_row(idle: &[&Agent], cx: Cx, bg: Ink, space: Ink) -> Row {
     let k = idle.len();
     let lead = format!("{}{} {k} idle · ", " ".repeat(fold_indent(cx)), "○".repeat(k.min(4)));
@@ -4338,7 +4338,7 @@ fn fold_indent(cx: Cx) -> usize {
 }
 
 /// [`fold_row`]'s line after its `lead` words: each agent's letter bold in
-/// its own space's key-cap colour (`ink`), its title sharing what is left.
+/// its own space's key-cap colour (`ink`), its title whole or left out.
 fn fold_line(idle: &[&Agent], cx: Cx, bg: Ink, ink: &dyn Fn(&Agent) -> Ink, lead: String) -> Row {
     let k = idle.len();
     let m = margin(cx.w);
@@ -4346,59 +4346,43 @@ fn fold_line(idle: &[&Agent], cx: Cx, bg: Ink, ink: &dyn Fn(&Agent) -> Ink, lead
     let end = m + inner(cx.w).saturating_sub(1);
     let letter = |a: &Agent| a.letter.filter(|_| cx.b.on).map(|l| l.to_string());
     let titles: Vec<String> = idle.iter().map(|a| short_title(a)).collect();
-    // The fixed cells: each letter and its pad, the `, ` between items.
-    let fixed = idle.iter().map(|a| letter(a).map_or(0, |l| dwidth(&l) + 1)).sum::<usize>() + 2 * k.saturating_sub(1);
-    let avail = end.saturating_sub(m + dwidth(&lead));
-    let full = fixed + titles.iter().map(|t| dwidth(t)).sum::<usize>() <= avail;
-    // Each title's cells: whole; else a fair share of the rest (a title
-    // shorter than its share keeps its own width and leaves the others the
-    // difference); a share under FOLD_NAME_MIN: the first ones as much as
-    // is left, the rest none.
-    let rest = avail.saturating_sub(fixed);
-    let want: Vec<usize> = titles.iter().map(|t| dwidth(t)).collect();
-    let mut budgets = want.clone();
-    if !full {
-        let (mut pool, mut open): (usize, Vec<usize>) = (rest, (0..k).collect());
-        while !open.is_empty() {
-            let s = pool / open.len();
-            let (short, long): (Vec<usize>, Vec<usize>) = open.iter().partition(|&&i| want[i] <= s);
-            if short.is_empty() {
-                let extra = pool % open.len();
-                for (j, &i) in open.iter().enumerate() {
-                    budgets[i] = s + usize::from(j < extra);
-                }
-                break;
-            }
-            for i in short {
-                pool -= want[i];
-            }
-            open = long;
-        }
-        if budgets.iter().zip(&want).any(|(b, w)| b < w && *b < FOLD_NAME_MIN) {
-            let mut left_room = rest;
-            for (b, w) in budgets.iter_mut().zip(&want) {
-                *b = if left_room >= FOLD_NAME_MIN { (*w).min(left_room) } else { 0 };
-                left_room -= *b;
-            }
-        }
+    // The fixed cells: each letter and its pad, the `, ` after it.
+    let fixed = idle.iter().map(|a| letter(a).map_or(0, |l| dwidth(&l) + 3)).sum::<usize>();
+    // (The last item has no `, ` after it.)
+    let mut room = (end + 2).saturating_sub(m + dwidth(&lead) + fixed);
+    // Each title's cells: whole, the first ones first, or none.
+    let mut budgets: Vec<usize> = Vec::with_capacity(k);
+    for (a, t) in idle.iter().zip(&titles) {
+        let need = dwidth(t) + if letter(a).is_some() { 0 } else { 2 };
+        let fits = need <= room;
+        budgets.push(if fits { dwidth(t) } else { 0 });
+        room -= if fits { need } else { 0 };
+    }
+    // Not one whole: the first is cut to what is left.
+    if budgets.iter().all(|b| *b == 0) && !idle.is_empty() {
+        let left = room.saturating_sub(if letter(idle[0]).is_some() { 0 } else { 2 });
+        budgets[0] = if left >= FOLD_NAME_MIN { left.min(dwidth(&titles[0])) } else { 0 };
     }
     let mut x = m + dwidth(&lead);
     let mut left = vec![seg(lead, dim(true))];
     let mut spans: Vec<(usize, usize, &Agent)> = Vec::new();
-    for (i, (a, (t, &b))) in idle.iter().zip(titles.iter().zip(&budgets)).enumerate() {
-        if i > 0 {
+    for (a, (t, &b)) in idle.iter().zip(titles.iter().zip(&budgets)) {
+        let l = letter(a);
+        if b == 0 && l.is_none() {
+            continue;
+        }
+        if !spans.is_empty() {
             left.push(seg(", ", dim(true)));
             x += 2;
         }
         let x0 = x;
-        let l = letter(a);
         if let Some(l) = &l {
             let l = if b > 0 { format!("{l} ") } else { l.clone() };
             x += dwidth(&l);
             left.push(bold(l, name_ink(ink(a))));
         }
-        if b > 0 || l.is_none() {
-            let t = clip(t, b.max(1));
+        if b > 0 {
+            let t = clip(t, b);
             x += dwidth(&t);
             left.push(seg(t, "sub"));
         }

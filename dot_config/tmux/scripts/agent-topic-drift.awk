@@ -17,8 +17,9 @@
 # cut that split a character. Cuts here also drop a trailing incomplete UTF-8
 # sequence, so every text this writes stays valid UTF-8.
 #   LC_ALL=C DRIFT_PROMPT=<prompt> DRIFT_TITLE=<current title, seeds a fresh
-#   state> [DRIFT_CUSTOM=<latest custom-title>] [DRIFT_AI=<latest ai-title>]
-#   [DRIFT_LAUNCH=<the transcript's first custom-title; used on a fresh state>]
+#   state> [DRIFT_CUSTOM=<latest /rename title>] [DRIFT_AI=<latest ai-title>]
+#   (DRIFT_CUSTOM: a /rename of Mack's only, never a title Claude Code wrote
+#   by itself) [DRIFT_NO_RENAME=1: the hook looked, there is none]
 #   awk -v now=<epoch> -v state_out=<tmpfile> [-v strikes_needed=3 ...]
 #       -f agent-topic-drift.awk <state|/dev/null>
 # Text comes through ENVIRON, never -v: -v processes backslash escapes.
@@ -50,21 +51,25 @@
 # ("switching gears" & co.), and the prompt is kept as a candidate. Enough
 # strikes, past the first substantive turn and outside the cooldown, fire a
 # retitle: retitle_raw = the candidates joined, the ring restarts from their
-# words.
+# words. And every `check_every` (4) substantive prompts, on topic or not and
+# at most one per cooldown, the REGULAR CHECK fires one too, its retitle_raw the
+# last 6 prompts: overlap with a bag that moves along with the conversation
+# never notices a slow walk away from the label, nor a label that was bad from
+# the start. A tab Mack renamed gets no regular check.
 #
 # State file: line-oriented "key<TAB>value", first line "v<TAB>1". A missing
 # header reads as a fresh state; unparseable lines are dropped.
 #   turns strikes retitle_at          integers
-#   launch_custom                     custom-title present when the state was
-#                                     created (a launcher's, e.g. CuaNotch Tasks
-#                                     slugs: DRIFT_LAUNCH, else DRIFT_CUSTOM) —
-#                                     never changed; not a user rename
-#   seen_custom                       the custom-title last seen (rename check)
+#   drift_at                          when a DRIFT last fired: its cooldown, so
+#                                     a regular check never holds one back
+#   since                             substantive prompts since the last retitle
+#   recent <text>                     the last 6 of them, oldest first
+#   seen_custom                       the /rename title last seen
 #   seen_ai                           the ai-title last seen (the transcript's
 #                                     title lines can fall out of the hook's
 #                                     64KB tail; this is the fallback)
 #   retitle_raw                       prompt-grade text for the condenser
-#   retitle_custom                    custom-title current when retitle fired
+#   retitle_custom                    /rename title in force when it fired
 #   retitle_prev                      label shown when retitle fired; appended
 #                                     by the HOOK after a RETITLE verdict,
 #                                     carried through here, cleared on the next
@@ -182,6 +187,27 @@ function cand_push(w, t,    i) {
     }
 }
 
+# The last 6 substantive prompts, oldest first: what the regular check shows.
+function recent_push(t,    i) {
+    if (t == "") return
+    RT[++NR_] = t
+    while (NR_ > 6) {
+        for (i = 1; i < NR_; i++) RT[i] = RT[i + 1]
+        delete RT[NR_]; NR_--
+    }
+}
+
+# Hand `raw` to the judge. The hook appends the label on screen.
+function retitle(raw) {
+    retitle_raw = raw
+    retitle_at = now
+    # The rename in force now. An empty DRIFT_CUSTOM (its line fell out of
+    # the hook's tail) is not "none".
+    retitle_custom = (custom != "") ? custom : seen_custom
+    retitle_prev = ""
+    since = 0
+}
+
 function int_or0(v) { return (v ~ /^[0-9]+$/) ? v + 0 : 0 }
 
 function oneline(s) { gsub(/[\t\r\n]/, " ", s); return s }
@@ -195,8 +221,9 @@ BEGIN {
     if (cooldown == "") cooldown = 1200
     if (min_turn == "") min_turn = 2
     if (max_chars == "") max_chars = 600
+    if (check_every == "") check_every = 4
     min_words += 0; drift_t += 0; strikes_needed += 0; keep += 0
-    cooldown += 0; min_turn += 0; max_chars += 0; now += 0
+    cooldown += 0; min_turn += 0; max_chars += 0; check_every += 0; now += 0
     if (keep < 1) keep = 1
 
     # Common English function words plus the casual filler prompts are made
@@ -244,11 +271,11 @@ BEGIN {
     NPIV = split(PIVOTS, PIV, /\|/)
 
     ok = 0; bad = 0
-    turns = 0; strikes = 0; retitle_at = 0
-    launch_custom = ""; seen_custom = ""; seen_ai = ""
+    turns = 0; strikes = 0; retitle_at = 0; drift_at = 0; since = 0
+    seen_custom = ""; seen_ai = ""
     retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
     task = ""; task_at = 0
-    NBAG = 0; NC = 0
+    NBAG = 0; NC = 0; NR_ = 0
 }
 
 NR == 1 { if ($0 == "v\t1") ok = 1; else bad = 1; next }
@@ -259,7 +286,9 @@ bad { next }
     if (k == "turns") turns = int_or0(v)
     else if (k == "strikes") strikes = int_or0(v)
     else if (k == "retitle_at") retitle_at = int_or0(v)
-    else if (k == "launch_custom") launch_custom = v
+    else if (k == "drift_at") drift_at = int_or0(v)
+    else if (k == "since") since = int_or0(v)
+    else if (k == "recent") recent_push(v)
     else if (k == "seen_custom") seen_custom = v
     else if (k == "seen_ai") seen_ai = v
     else if (k == "retitle_raw") retitle_raw = v
@@ -279,29 +308,26 @@ bad { next }
 END {
     fresh = !ok
     if (fresh) {
-        turns = 0; strikes = 0; retitle_at = 0
-        launch_custom = ""; seen_custom = ""; seen_ai = ""
+        turns = 0; strikes = 0; retitle_at = 0; drift_at = 0; since = 0
+        seen_custom = ""; seen_ai = ""
         retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
         task = ""; task_at = 0
         split("", BAG); NBAG = 0; cands_reset()
+        split("", RT); NR_ = 0
     }
     while (NBAG > keep) ring_shift()
 
     custom = oneline(ENVIRON["DRIFT_CUSTOM"])
     ai = oneline(ENVIRON["DRIFT_AI"])
     if (ai != "") seen_ai = ai
+    # The hook looked: no /rename was ever made (an empty DRIFT_CUSTOM alone
+    # only says its line is out of the tail).
+    if (ENVIRON["DRIFT_NO_RENAME"] == "1") { custom = ""; seen_custom = "" }
     verdict = ""
 
     if (fresh) {
         ring_reset(words(ENVIRON["DRIFT_TITLE"]))
-        # Whatever custom-title the session already had when we first saw it
-        # was not a rename we watched happen (a launcher's slug, typically).
-        # DRIFT_LAUNCH, when given, is the transcript's FIRST custom-title
-        # (the hook reads the head once, at state creation): a long session's
-        # slug is often outside the tail by then.
-        launch = oneline(ENVIRON["DRIFT_LAUNCH"])
-        launch_custom = (launch != "") ? launch : custom
-        seen_custom = (custom != "") ? custom : launch_custom
+        seen_custom = custom
     } else if (custom != "" && custom != seen_custom) {
         # The user renamed (/rename): anchor to their own naming from here.
         ring_reset(words(custom))
@@ -328,6 +354,8 @@ END {
             verdict = verdict "skip short " nw
         } else {
             turns++
+            since++
+            recent_push(cut(p, 160))
             # Bag = union of the ring.
             split("", inbag)
             for (i = 1; i <= NBAG; i++) {
@@ -351,27 +379,35 @@ END {
                 if (strikes > strikes_needed + 3) strikes = strikes_needed + 3
                 cand_push(W, cut(p, 200))
                 verdict = verdict sprintf("drift %.2f strikes=%d", ov, strikes)
-                if (strikes >= strikes_needed && turns >= min_turn && now - retitle_at >= cooldown) {
+                if (strikes >= strikes_needed && turns >= min_turn && now - drift_at >= cooldown) {
                     raw = ""
-                    for (i = 1; i <= NC; i++) raw = raw (i > 1 ? " / " : "") CT[i]
-                    retitle_raw = cut(raw, 300)
-                    retitle_at = now
-                    # The custom-title in force now. An empty DRIFT_CUSTOM
-                    # (its line fell out of the hook's tail) is not "none".
-                    retitle_custom = (custom != "") ? custom : seen_custom
-                    retitle_prev = ""   # the hook appends the shown label
+                    for (i = 1; i <= NC; i++) raw = raw (i > 1 ? " | " : "") CT[i]
+                    retitle(cut(raw, 620))
+                    drift_at = now
                     split("", BAG); NBAG = 0
                     for (i = 1; i <= NC; i++) ring_push(CW[i])
                     strikes = 0; cands_reset()
                     verdict = verdict " RETITLE"
                 }
             }
+            # THE REGULAR CHECK: a session can walk away from its label one
+            # shared word at a time, or start from a bad one, and never trip
+            # the strikes. So every `check_every` substantive prompts the
+            # judge sees the latest ones and the label, whatever the overlap.
+            # Never over Mack's own /rename: only real drift questions that.
+            if (since >= check_every && turns >= min_turn && now - retitle_at >= cooldown && seen_custom == "") {
+                raw = ""
+                for (i = 1; i <= NR_; i++) raw = raw (i > 1 ? " | " : "") RT[i]
+                retitle(raw)
+                verdict = verdict " RETITLE check"
+            }
         }
     }
 
     if (state_out != "") {
         printf "v\t1\nturns\t%d\nstrikes\t%d\nretitle_at\t%d\n", turns, strikes, retitle_at > state_out
-        if (launch_custom != "") printf "launch_custom\t%s\n", launch_custom > state_out
+        if (drift_at) printf "drift_at\t%d\n", drift_at > state_out
+        if (since) printf "since\t%d\n", since > state_out
         if (seen_custom != "") printf "seen_custom\t%s\n", seen_custom > state_out
         if (seen_ai != "") printf "seen_ai\t%s\n", seen_ai > state_out
         if (retitle_raw != "") printf "retitle_raw\t%s\n", retitle_raw > state_out
@@ -379,6 +415,7 @@ END {
         if (retitle_prev != "") printf "retitle_prev\t%s\n", retitle_prev > state_out
         if (task != "") printf "task\t%s\ntask_at\t%d\n", task, task_at > state_out
         for (i = 1; i <= NBAG; i++) printf "bag\t%s\n", BAG[i] > state_out
+        for (i = 1; i <= NR_; i++) printf "recent\t%s\n", RT[i] > state_out
         for (i = 1; i <= NC; i++) printf "cand\t%s\t%s\n", CW[i], CT[i] > state_out
         close(state_out)
     }

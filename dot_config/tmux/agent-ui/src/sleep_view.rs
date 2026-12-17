@@ -9,12 +9,14 @@
 //! ```
 //!
 //! The pane shows the agent's last screen (the record's `snapshot`, a
-//! `capture-pane -e -p` dump) DIMMED inside a square frame, so it reads as a
-//! preview and never as the live TUI, with a banner row on top (sleep icon,
-//! title, `asleep since 2:02 PM · freed 410 MB · Space Space to wake`) and a
-//! one-line footer hint. The snapshot keeps its BOTTOM-left corner where it
-//! was (Claude Code's composer lives at the bottom) and is cropped at the top
-//! and right when the pane is smaller than the capture.
+//! `capture-pane -e -p` dump) in its OWN colours inside a solid, bright band
+//! ([`BAND`]) all the way round: the border, not a fade, says it is asleep
+//! (Mack, 2026-12-16: not greyed out, "some very obvious border"). The band's
+//! top row is the banner (sleep icon, title, `asleep since 2:02 PM · freed
+//! 410 MB · Space Space to wake`), its bottom row the hint, its sides
+//! [`SIDE`] columns. The snapshot keeps its BOTTOM-left corner where it was
+//! (Claude Code's composer lives at the bottom) and is cropped at the top and
+//! right when the pane is smaller than the capture.
 //!
 //! Keys ([`on_key`], pure): Space twice within [`DOUBLE_SPACE_MS`] or Enter
 //! wake (exit 0). The first Space says "press Space again to wake"; any other
@@ -37,7 +39,7 @@ use crate::sidebar::term::{self, Signals, SIGHUP, SIGTERM, SIGUSR1, SIGWINCH};
 use crate::text;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -55,13 +57,13 @@ pub const ICON: &str = "\u{f04b2}";
 /// The most of a snapshot file read (a pane's screen is a few KB).
 const SNAPSHOT_MAX: u64 = 4 << 20;
 
-/// How far the snapshot's colours go toward the background (percent): the
-/// preview is unmistakably not the live TUI, yet every line still reads.
-const FG_FADE: u32 = 55;
-/// How far its own background colours go toward the pane's base.
-const BG_FADE: u32 = 60;
-/// How much colour the faded text keeps (percent of its saturation).
-const SATURATION: u32 = 60;
+/// The band round a sleeping pane, and the ink of the words on it. Lavender:
+/// no state wears it (blue works, yellow asks, red failed, mauve is parked,
+/// violet paused).
+pub const BAND: &str = "lavender";
+const BAND_INK: &str = "crust";
+/// The band's side columns: two cells are about as wide as one row is tall.
+pub const SIDE: u16 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
@@ -217,94 +219,11 @@ pub fn on_key(st: KeyState, key: Key, now: u64) -> (KeyState, bool) {
 
 // ---------------------------------------------------------------- colour
 
-/// The terminal's own background (catppuccin mocha `base`): a cell with no
-/// background is this.
-fn base() -> (u8, u8, u8) {
-    palette::rgb("base")
-}
-
-/// A cell with no foreground colour: mocha's `text`.
-fn default_fg() -> (u8, u8, u8) {
-    palette::rgb("text")
-}
-
-/// The 16 ANSI colours of the terminal's theme (catppuccin mocha, as WezTerm
-/// is set), then the xterm 6x6x6 cube and grey ramp.
-fn indexed_rgb(n: u8) -> (u8, u8, u8) {
-    const ANSI16: [(u8, u8, u8); 16] = [
-        (0x45, 0x47, 0x5a), (0xf3, 0x8b, 0xa8), (0xa6, 0xe3, 0xa1), (0xf9, 0xe2, 0xaf),
-        (0x89, 0xb4, 0xfa), (0xf5, 0xc2, 0xe7), (0x94, 0xe2, 0xd5), (0xba, 0xc2, 0xde),
-        (0x58, 0x5b, 0x70), (0xf3, 0x8b, 0xa8), (0xa6, 0xe3, 0xa1), (0xf9, 0xe2, 0xaf),
-        (0x89, 0xb4, 0xfa), (0xf5, 0xc2, 0xe7), (0x94, 0xe2, 0xd5), (0xa6, 0xad, 0xc8),
-    ];
-    match n {
-        0..=15 => ANSI16[usize::from(n)],
-        16..=231 => {
-            let i = n - 16;
-            let lv = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
-            (lv(i / 36), lv((i / 6) % 6), lv(i % 6))
-        }
-        _ => {
-            let g = 8 + 10 * (n - 232);
-            (g, g, g)
-        }
-    }
-}
-
-/// A ratatui colour as RGB; None for the terminal's default (Reset).
-fn to_rgb(c: Color) -> Option<(u8, u8, u8)> {
-    Some(match c {
-        Color::Reset => return None,
-        Color::Black => indexed_rgb(0),
-        Color::Red => indexed_rgb(1),
-        Color::Green => indexed_rgb(2),
-        Color::Yellow => indexed_rgb(3),
-        Color::Blue => indexed_rgb(4),
-        Color::Magenta => indexed_rgb(5),
-        Color::Cyan => indexed_rgb(6),
-        Color::Gray => indexed_rgb(7),
-        Color::DarkGray => indexed_rgb(8),
-        Color::LightRed => indexed_rgb(9),
-        Color::LightGreen => indexed_rgb(10),
-        Color::LightYellow => indexed_rgb(11),
-        Color::LightBlue => indexed_rgb(12),
-        Color::LightMagenta => indexed_rgb(13),
-        Color::LightCyan => indexed_rgb(14),
-        Color::White => indexed_rgb(15),
-        Color::Indexed(n) => indexed_rgb(n),
-        Color::Rgb(r, g, b) => (r, g, b),
-    })
-}
-
-/// `a` moved `pct`% of the way to `b`.
-fn toward(a: (u8, u8, u8), b: (u8, u8, u8), pct: u32) -> (u8, u8, u8) {
-    let m = |x: u8, y: u8| ((u32::from(x) * (100 - pct) + u32::from(y) * pct + 50) / 100) as u8;
-    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
-}
-
-/// `c` keeping `keep`% of its saturation (toward its own grey).
-fn desaturate(c: (u8, u8, u8), keep: u32) -> (u8, u8, u8) {
-    let l = ((u32::from(c.0) * 30 + u32::from(c.1) * 59 + u32::from(c.2) * 11) / 100) as u8;
-    toward(c, (l, l, l), 100 - keep)
-}
-
-fn rgb((r, g, b): (u8, u8, u8)) -> Color {
-    Color::Rgb(r, g, b)
-}
-
-/// A snapshot cell's style, dimmed for the preview: reverse video resolved,
-/// its background muted toward `base`, its text faded toward that background
-/// and partly desaturated; blink and dim dropped (the fade is the dim).
-pub fn dim_style(st: Style) -> Style {
-    let reversed = st.add_modifier.contains(Modifier::REVERSED);
-    let (fg, bg) = (st.fg.and_then(to_rgb), st.bg.and_then(to_rgb));
-    let (fg, bg) = if reversed { (bg.unwrap_or(base()), fg.unwrap_or(default_fg())) } else { (fg.unwrap_or(default_fg()), bg.unwrap_or(base())) };
-    let bg = toward(bg, base(), BG_FADE);
-    let fg = if st.add_modifier.contains(Modifier::DIM) { toward(fg, bg, 40) } else { fg };
-    let fg = desaturate(toward(fg, bg, FG_FADE), SATURATION);
-    let keep = st.add_modifier
-        - (Modifier::REVERSED | Modifier::DIM | Modifier::SLOW_BLINK | Modifier::RAPID_BLINK);
-    Style::default().fg(rgb(fg)).bg(rgb(bg)).add_modifier(keep)
+/// A snapshot cell's style as captured, less its blink: nothing in a still
+/// picture moves.
+pub fn still(st: Style) -> Style {
+    let blink = Modifier::SLOW_BLINK | Modifier::RAPID_BLINK;
+    Style { add_modifier: st.add_modifier - blink, ..st }
 }
 
 // ---------------------------------------------------------------- frame
@@ -363,10 +282,9 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
     for y in area.y..area.y + h {
         fill_row(buf, y, canvas);
     }
-    let bar = palette::color("tile_lo");
-    let dim = Style::default().fg(palette::color("overlay2")).bg(bar);
-    let faint = Style::default().fg(palette::color("overlay")).bg(bar);
-    let key = Style::default().fg(palette::color("lavender")).bg(bar).add_modifier(Modifier::BOLD);
+    let bar = palette::color(BAND);
+    let ink = Style::default().fg(palette::color(BAND_INK)).bg(bar);
+    let key = ink.add_modifier(Modifier::BOLD);
 
     // The banner: icon and title on the left, the facts on the right.
     let top = area.y;
@@ -374,13 +292,13 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
     let since = s.rec.slept_at.map(|t| text::when(t, now)).filter(|w| !w.is_empty());
     let mut facts: Vec<Vec<(String, Style)>> = Vec::new();
     if let Some(t) = &since {
-        facts.push(vec![(format!("asleep since {t}"), dim)]);
+        facts.push(vec![(format!("asleep since {t}"), ink)]);
     }
     let freed = freed_words(s.rec.rss_kb);
     if !freed.is_empty() {
-        facts.push(vec![(freed, dim)]);
+        facts.push(vec![(freed, ink)]);
     }
-    facts.push(vec![("Space Space".into(), key), (" to wake".into(), dim)]);
+    facts.push(vec![("Space Space".into(), key), (" to wake".into(), ink)]);
     let width = |v: &[(String, Style)]| v.iter().map(|(t, _)| text::dwidth(t)).sum::<usize>();
     let title = if s.rec.title.is_empty() { "asleep".to_string() } else { s.rec.title.clone() };
     // Drop facts from the left (since, then freed) until the title keeps at
@@ -395,20 +313,21 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
     }
     let right_w: usize = facts.iter().map(|f| width(f)).sum::<usize>() + 3 * facts.len().saturating_sub(1) + 1;
     let x = put(buf, area.x, top, " ", w, Style::default().bg(bar));
-    let x = put(buf, x, top, ICON, w.saturating_sub(x - area.x), Style::default().fg(palette::color("lavender")).bg(bar));
-    // Which harness sleeps here: its one-cell AgentMarks logo in its colour.
+    let x = put(buf, x, top, ICON, w.saturating_sub(x - area.x), key);
+    // Which harness sleeps here: its one-cell AgentMarks logo (in the band's
+    // ink: the brand hues are made for dark ground).
     let hn = crate::model::Harness::named(&s.rec.kind);
     let x = if hn == crate::model::Harness::OTHER { x } else {
-        put(buf, x, top, &format!(" {}", hn.glyph()), w.saturating_sub(x - area.x), Style::default().fg(palette::color(hn.hue())).bg(bar))
+        put(buf, x, top, &format!(" {}", hn.glyph()), w.saturating_sub(x - area.x), ink)
     };
     let x = put(buf, x, top, "  ", w.saturating_sub(x - area.x), Style::default().bg(bar));
     let room = usize::from(w.saturating_sub(x - area.x)).saturating_sub(right_w + 2);
     let t = text::clip(&title, room.max(1));
-    put(buf, x, top, &t, room as u16, Style::default().fg(palette::color("text")).bg(bar).add_modifier(Modifier::BOLD));
+    put(buf, x, top, &t, room as u16, key);
     let mut rx = (area.x + w).saturating_sub(right_w as u16).max(area.x);
     for (i, f) in facts.iter().enumerate() {
         if i > 0 {
-            rx = put(buf, rx, top, " · ", (area.x + w).saturating_sub(rx), faint);
+            rx = put(buf, rx, top, " · ", (area.x + w).saturating_sub(rx), ink);
         }
         for (t, st) in f {
             rx = put(buf, rx, top, t, (area.x + w).saturating_sub(rx), *st);
@@ -422,43 +341,27 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
     let foot = area.y + h - 1;
     fill_row(buf, foot, Style::default().bg(bar));
     let line: Vec<(&str, Style)> = match hint {
-        Hint::Idle => vec![(" ", dim), ("Space Space", key), (" or ", dim), ("Enter", key),
-            (" wakes it and resumes this conversation", dim)],
-        Hint::Again => vec![(" press ", dim), ("Space", key), (" again to wake", dim)],
-        Hint::Asleep => vec![(" asleep: ", Style::default().fg(palette::color("text")).bg(bar)), ("Space Space", key),
-            (" wakes it", dim)],
+        Hint::Idle => vec![(" ", ink), ("Space Space", key), (" or ", ink), ("Enter", key),
+            (" wakes it and resumes this conversation", ink)],
+        Hint::Again => vec![(" press ", ink), ("Space", key), (" again to wake", ink)],
+        Hint::Asleep => vec![(" asleep: ", ink), ("Space Space", key),
+            (" wakes it", ink)],
     };
     let mut fx = area.x;
     for (t, st) in line {
         fx = put(buf, fx, foot, t, (area.x + w).saturating_sub(fx), st);
     }
 
-    if h < 4 || w < 4 {
-        return;
-    }
-    // The frame: square, in the dim colour, with a quiet label.
-    let edge = Style::default().fg(palette::color("surface2")).bg(palette::color("base"));
-    let (fy0, fy1) = (area.y + 1, area.y + h - 2);
-    let (fx0, fx1) = (area.x, area.x + w - 1);
-    for x in fx0..=fx1 {
-        buf[(x, fy0)].set_symbol("─").set_style(edge);
-        buf[(x, fy1)].set_symbol("─").set_style(edge);
-    }
-    for y in fy0..=fy1 {
-        buf[(fx0, y)].set_symbol("│").set_style(edge);
-        buf[(fx1, y)].set_symbol("│").set_style(edge);
-    }
-    buf[(fx0, fy0)].set_symbol("┌");
-    buf[(fx1, fy0)].set_symbol("┐");
-    buf[(fx0, fy1)].set_symbol("└");
-    buf[(fx1, fy1)].set_symbol("┘");
-    let label = Style::default().fg(palette::color("overlay")).bg(palette::color("base"));
-    if w > 20 {
-        put(buf, fx0 + 2, fy0, " last screen ", w - 4, label);
+    // The sides, between the two rows; none on a pane too narrow for them.
+    let side = if w >= 6 * SIDE { SIDE } else { 0 };
+    for y in top + 1..foot {
+        for x in (area.x..area.x + side).chain(area.x + w - side..area.x + w) {
+            buf[(x, y)].set_symbol(" ").set_style(Style::default().bg(bar));
+        }
     }
 
-    // The snapshot, bottom-left anchored inside the frame.
-    let inner = Rect::new(fx0 + 1, fy0 + 1, w - 2, fy1 - fy0 - 1);
+    // The snapshot, bottom-left anchored inside the band.
+    let inner = Rect::new(area.x + side, top + 1, w - 2 * side, foot - top - 1);
     if inner.height == 0 {
         return;
     }
@@ -474,7 +377,7 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
                     if x >= inner.x + inner.width {
                         break;
                     }
-                    x = put(buf, x, y, t, inner.x + inner.width - x, dim_style(*st));
+                    x = put(buf, x, y, t, inner.x + inner.width - x, still(*st));
                 }
                 // Painted backgrounds (a composer box's fill) run to the
                 // capture's width only: past the line, the plain base.
@@ -485,7 +388,7 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
             let mw = text::dwidth(msg) as u16;
             let x = inner.x + inner.width.saturating_sub(mw) / 2;
             let y = inner.y + inner.height / 2;
-            put(buf, x, y, msg, inner.width, label);
+            put(buf, x, y, msg, inner.width, Style::default().fg(palette::color("overlay2")));
         }
     }
 }
@@ -722,6 +625,7 @@ fn up(s: &Sleep, sig: &Signals) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -777,10 +681,10 @@ mod tests {
     }
 
     /// `--once 100x30` on a fixture: the banner says what and since when,
-    /// the snapshot is there, dimmed, and its bottom line sits on the
-    /// frame's bottom row.
+    /// the snapshot is there in its own colours, its bottom line right above
+    /// the band's bottom row, and the band goes all the way round.
     #[test]
-    fn renders_banner_and_dimmed_snapshot() {
+    fn renders_the_band_and_the_snapshot_in_colour() {
         let dir = std::env::temp_dir().join(format!("agent-ui-sleep-{}", std::process::id()));
         let mut snap: Vec<String> = (0..27).map(|i| format!("line {i}")).collect();
         snap.push("\x1b[38;2;250;179;135mwarm text\x1b[0m".into());
@@ -795,20 +699,22 @@ mod tests {
         assert!(p[0].contains(ICON) && p[0].contains("Fix the pin expiry"), "{}", p[0]);
         assert!(p[0].contains("asleep since ") && p[0].contains("freed 410 MB") && p[0].contains("Space Space to wake"), "{}", p[0]);
         assert!(p[29].contains("Space Space or Enter wakes it"), "{}", p[29]);
-        assert!(p[1].starts_with("┌") && p[28].starts_with("└") && p[1].contains("last screen"));
-        // 30 captured rows in a 26-row frame: the bottom 26 shown, the top cropped.
-        assert!(p[27].starts_with("││ > hi │"), "{}", p[27]);
-        assert!(p[2].starts_with("│line 4 "), "{}", p[2]);
-        assert!(!p.iter().any(|l| l.contains("line 3 ")));
-        // Dimmed: the warm line's colour is pulled toward the background.
+        // 30 captured rows between the band's two: the bottom 28 shown.
+        assert!(p[28].starts_with("  │ > hi │"), "{}", p[28]);
+        assert!(p[1].trim_end() == "  line 2", "{}", p[1]);
+        assert!(!p.iter().any(|l| l.contains("line 1 ")));
+        // The band: every cell of the top and bottom rows and of the sides.
+        let band = palette::color(BAND);
+        for y in 0..30 {
+            for x in 0..100 {
+                let edge = y == 0 || y == 29 || x < SIDE || x >= 100 - SIDE;
+                assert_eq!(buf[(x, y)].bg == band, edge, "({x},{y})");
+            }
+        }
+        // Nothing faded: the warm line is as captured, plain text the live ink.
         let row = p.iter().position(|l| l.contains("warm text")).unwrap() as u16;
-        let c = &buf[(1, row)];
-        assert_ne!(c.fg, Color::Rgb(250, 179, 135));
-        let Color::Rgb(r, _, _) = c.fg else { panic!("{:?}", c.fg) };
-        assert!(r < 200 && r > 0x1e, "{r}");
-        // Plain text too: under the live `text` brightness.
-        let Color::Rgb(r, g, b) = buf[(1, 2)].fg else { panic!() };
-        assert!(u32::from(r) + u32::from(g) + u32::from(b) < 0xcd + 0xd6 + 0xf4 - 150);
+        assert_eq!(buf[(SIDE, row)].fg, Color::Rgb(250, 179, 135));
+        assert_eq!(buf[(SIDE, 1)].fg, palette::color("text"));
         // A flash replaces the standing hint.
         render(&s, Hint::Asleep, text::now(), &mut buf);
         assert!(plain(&buf)[29].contains("asleep: Space Space wakes it"));
@@ -847,15 +753,11 @@ mod tests {
     }
 
     #[test]
-    fn dim_style_fades_toward_the_background() {
-        let st = dim_style(Style::default());
-        assert_eq!(st.bg, Some(rgb(base())));
-        let reversed = dim_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::SLOW_BLINK));
-        assert!(!reversed.add_modifier.intersects(Modifier::REVERSED | Modifier::SLOW_BLINK));
-        assert_ne!(reversed.bg, Some(rgb(base())));
-        assert_eq!(indexed_rgb(16), (0, 0, 0));
-        assert_eq!(indexed_rgb(231), (255, 255, 255));
-        assert_eq!(indexed_rgb(232), (8, 8, 8));
+    fn still_keeps_everything_but_the_blink() {
+        let st = Style::default().fg(Color::Indexed(2)).bg(Color::Red)
+            .add_modifier(Modifier::REVERSED | Modifier::DIM | Modifier::SLOW_BLINK | Modifier::RAPID_BLINK);
+        let k = still(st);
+        assert_eq!((k.fg, k.bg, k.add_modifier), (st.fg, st.bg, Modifier::REVERSED | Modifier::DIM));
     }
 
     /// Keys from raw bytes as the loop reads them: X10 stripped, then the

@@ -2,8 +2,9 @@
 
 An agent tab idle for a long time keeps its agent's process in memory for
 nothing. Sleep ends the **process**, not the tab: the window, its place, letter,
-pin and scrollback stay; the pane shows the last screen, dimmed, as a preview
-("Space Space to wake"); waking resumes the same conversation in the same pane.
+pin and scrollback stay; the pane shows the last screen in its own colours
+inside a solid lavender band (no agent state uses that colour; the top row says
+"Space Space to wake"), so it can't pass for a live one; waking resumes the same conversation in the same pane.
 The sidebar shows only a small sleep icon on the row.
 
 | piece | source (chezmoi) |

@@ -3571,10 +3571,13 @@ put_opts() {
     return 0
 }
 # One word for tmux's command parser (a command string, as if-shell takes):
-# double-quoted, its \ " $ escaped (a ; or # inside quotes is plain text).
+# double-quoted, its \ " $ escaped (a ; or # inside quotes is plain text), and
+# a leading ~, which tmux expands even there: put_opts turned the label
+# `~/class planning` into `/Users/…/class planning` (2026-12-16).
 tq() {
     local s=$1
     s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//\$/\\\$}
+    case "$s" in '~'*) s="\\$s" ;; esac
     printf '"%s"' "$s"
 }
 # Given up on the loaded record: the marker goes, the record stays (with its

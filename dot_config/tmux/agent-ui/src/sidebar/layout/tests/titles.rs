@@ -1,4 +1,6 @@
-//! Titles up to 32 characters: a two-line card whose title does not fit its
+//! Titles past the budget (names are at most 20 characters, but a label made
+//! before that, or a tab's raw words, can be longer): a two-line card whose
+//! title does not fit its
 //! first row wraps it at a break between words onto a row of its own (one
 //! background, the harness mark under the letter), the project's line under
 //! that; while the rows are spare. Short of room every title clips on its row
@@ -90,5 +92,33 @@ fn tight_frames_clip_as_before() {
     // And the wraps only ever add rows: never a frame past its height.
     for h in 8u16..=40 {
         assert_eq!(layout(&v, 34, h, &Opts::default()).rows.len(), usize::from(h));
+    }
+}
+
+/// THE TITLE BUDGET's other side (agent-tab-indicator.sh's TITLE_BUDGET, 20):
+/// a name of that length is never cut with `…`, wherever it shows, in the
+/// full sidebar at Mack's 44 columns. A wider budget there, or a row that
+/// takes more room from its title here, fails this.
+#[test]
+fn names_of_the_budget_are_never_cut() {
+    const NAME: &str = "Zebra crossing notes";
+    assert_eq!(NAME.len(), 20);
+    let mut full = super::shelf::full_view();
+    full.closed.as_mut().unwrap().title = NAME.into();
+    let mut many = super::shelf::full_view();
+    many.closed = None;
+    for (name, mut v) in [("full", full), ("parked last", many), ("busy", busy()), ("extreme", extreme()), ("long", long_day())] {
+        let set = |a: &mut crate::view::Agent| a.short_title = NAME.into();
+        v.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).for_each(set);
+        v.desk.iter_mut().for_each(set);
+        v.parked.iter_mut().for_each(|p| set(&mut p.agent));
+        for h in [40u16, 60, 73, 120] {
+            let t = texts(&layout(&v, 44, h, &Opts { now: Some(NOW as f64), ..Opts::default() }));
+            assert!(t.iter().any(|l| l.contains("Zebra")), "{name} {h}: {t:#?}");
+            for l in &t {
+                let cut = (1..NAME.len()).any(|i| l.contains(&format!("{}…", NAME[..i].trim_end())) && l.contains("Z"));
+                assert!(!cut, "{name} at {h} rows: {l:?}\n{t:#?}");
+            }
+        }
     }
 }
