@@ -97,7 +97,8 @@ fn tight_frames_clip_as_before() {
 
 /// THE TITLE BUDGET's other side (agent-tab-indicator.sh's TITLE_BUDGET, 20):
 /// a name of that length is never cut with `…`, wherever it shows, in the
-/// full sidebar at Mack's 44 columns. A wider budget there, or a row that
+/// full sidebar at Mack's 44 columns and in the compact one beside a viewer
+/// (24), every idle agent awake or asleep. A wider budget there, or a row that
 /// takes more room from its title here, fails this.
 #[test]
 fn names_of_the_budget_are_never_cut() {
@@ -112,12 +113,21 @@ fn names_of_the_budget_are_never_cut() {
         v.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).for_each(set);
         v.desk.iter_mut().for_each(set);
         v.parked.iter_mut().for_each(|p| set(&mut p.agent));
-        for h in [40u16, 60, 73, 120] {
-            let t = texts(&layout(&v, 44, h, &Opts { now: Some(NOW as f64), ..Opts::default() }));
-            assert!(t.iter().any(|l| l.contains("Zebra")), "{name} {h}: {t:#?}");
+        v.pinned.iter_mut().for_each(set);
+        let mut slept = v.clone();
+        let nap = |a: &mut crate::view::Agent| a.asleep = a.cat == Some(Cat::Idle);
+        slept.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).for_each(nap);
+        slept.desk.iter_mut().for_each(nap);
+        slept.pinned.iter_mut().for_each(nap);
+        use crate::sidebar::layout::Mode;
+        for (v, w, h, m) in [(&v, 44u16, 40u16, Mode::Full), (&v, 44, 60, Mode::Full), (&v, 44, 73, Mode::Full), (&v, 44, 120, Mode::Full),
+            (&slept, 44, 73, Mode::Full), (&v, 24, 73, Mode::Compact), (&slept, 24, 73, Mode::Compact)]
+        {
+            let t = texts(&layout(v, w, h, &Opts { now: Some(NOW as f64), ..super::inbox::mode(m) }));
+            assert!(t.iter().any(|l| l.contains("Zebra")), "{name} {w}x{h}: {t:#?}");
             for l in &t {
                 let cut = (1..NAME.len()).any(|i| l.contains(&format!("{}…", NAME[..i].trim_end())) && l.contains("Z"));
-                assert!(!cut, "{name} at {h} rows: {l:?}\n{t:#?}");
+                assert!(!cut, "{name} at {w}x{h}: {l:?}\n{t:#?}");
             }
         }
     }

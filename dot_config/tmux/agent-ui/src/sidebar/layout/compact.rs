@@ -607,34 +607,57 @@ const MID_WORD: usize = 5;
 /// the name with no word broken.
 ///
 /// `tail` sits at the right end of its FIRST row (the % done number,
-/// [`pct_tail`]); the name's first line gets what is left.
+/// [`pct_tail`]); the name's first line gets what is left. On ONE line the
+/// name comes first: where the two do not both fit but the name alone does,
+/// it stands whole without its number (still `rough`: given a second row,
+/// the card shows both).
 fn card(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -> Seg, tail: Vec<Seg>) -> Card {
     card_with(w, cap, lead, name, style, tail, None)
 }
 
-/// [`card`], its first rows ending in `over` in place of `tail` when given:
-/// the name wraps exactly as it does with `tail` (the same lines, forms and
-/// cuts), and only each form's first line is cut, where it must, to leave
-/// `over` its cells (an ASLEEP card's sleep icon, [`super::ASLEEP_ICON`]).
-fn card_with(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -> Seg, tail: Vec<Seg>, over: Option<Vec<Seg>>) -> Card {
+/// [`card`] with a mark (`over`: an ASLEEP card's sleep icon,
+/// [`super::ASLEEP_ICON`]) laid over each form's empty cells: the name wraps
+/// exactly as it does without it (the same lines, forms and cuts). It ends
+/// the first line with room for it, a space before it where there is one;
+/// only where no line has a free cell is the first cut for it.
+fn card_with(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(String) -> Seg, tail: Vec<Seg>, over: Option<Seg>) -> Card {
     let mut first = vec![cap.clone()];
     first.extend(lead);
     let room = w.saturating_sub(width(&first) + width(&tail));
     let under = w.saturating_sub(dwidth(&cap.text));
     let rows = |lines: Vec<String>| {
         let mut out = Vec::new();
+        // (`over`'s line and whether a space fits before it.)
+        let mark = over.as_ref().map(|o| {
+            let free = |i: usize, t: &String| w.saturating_sub(if i == 0 { width(&first) } else { dwidth(&cap.text) } + dwidth(t));
+            let n = dwidth(&o.text);
+            let at = lines.iter().enumerate().find(|(i, t)| free(*i, t) >= n).map(|(i, t)| (i, free(i, t) > n));
+            (o.clone(), at.unwrap_or((0, true)))
+        });
         for (i, t) in lines.into_iter().enumerate() {
             let mut segs = if i == 0 { first.clone() } else { vec![seg(" ".repeat(dwidth(&cap.text)), "text")] };
-            let end = if i == 0 { over.clone().unwrap_or_else(|| tail.clone()) } else { Vec::new() };
-            let t = if i == 0 && over.is_some() { clip(&t, w.saturating_sub(width(&first) + width(&end))) } else { t };
+            let end = match &mark {
+                Some((o, (y, space))) if *y == i => if *space { vec![seg(" ", "text"), o.clone()] } else { vec![o.clone()] },
+                None if i == 0 => tail.clone(),
+                _ => Vec::new(),
+            };
+            let t = if mark.is_some() { clip(&t, w.saturating_sub(width(&segs) + width(&end))) } else { t };
             if !t.is_empty() {
                 segs.push(style(t));
             }
-            out.push(if i == 0 { Row::new(fit(w, segs, end, None)) } else { line(w, segs) });
+            out.push(if i == 0 || !end.is_empty() { Row::new(fit(w, segs, end, None)) } else { line(w, segs) });
         }
         out
     };
-    let mut c = Card { forms: vec![rows(vec![name.to_string()])], rough: vec![dwidth(name) > room] };
+    let alone = over.is_none() && dwidth(name) > room && dwidth(name) + width(&first) <= w;
+    let one = if alone {
+        let mut segs = first.clone();
+        segs.push(style(name.to_string()));
+        vec![line(w, segs)]
+    } else {
+        rows(vec![name.to_string()])
+    };
+    let mut c = Card { forms: vec![one], rough: vec![dwidth(name) > room] };
     if !c.rough[0] {
         return c;
     }
@@ -693,9 +716,8 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         // ASLEEP (an idle card only, [`super::ASLEEP_ICON`]): the sleep icon
         // at its first row's right end, where a live card's number goes, in
         // a stale number's quiet ink; nothing else of the card changes. It
-        // always shows: the name wraps as it does without it, and where the
-        // first line has no two free cells it is cut two cells sooner.
-        let over = (a.asleep && hue.is_none() && pct.is_none()).then(|| vec![seg(" ", "text"), seg(super::ASLEEP_ICON, PCT_DIM)]);
+        // always shows, where the name leaves it a cell ([`card_with`]).
+        let over = (a.asleep && hue.is_none() && pct.is_none()).then(|| seg(super::ASLEEP_ICON, PCT_DIM));
         let plain = card_with(w, cap.clone(), Vec::new(), &title, &style, pct_tail(pct), over);
         // Its ETR right before the number: on the first row where that row
         // still keeps the name ETR_NAME_ROOM cells and the card keeps its

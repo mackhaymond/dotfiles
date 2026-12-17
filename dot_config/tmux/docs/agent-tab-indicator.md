@@ -885,7 +885,7 @@ turn. Until the condensation lands (or if `copilot` fails), the tab shows
 **Title budget** (2026-12-16: a flat 20). A label (the part after
 `project/`) is at most `TITLE_BUDGET` = 20 characters and `TITLE_WORDS` = 4
 words: what every sidebar row that shows a label on ONE line has room for at
-Mack's 44 columns, so none of them ends it in `…` (Mack: "MUST be short enough
+Mack's 44 columns (24 beside a viewer), so none of them ends it in `…` (Mack: "MUST be short enough
 to fit without a ..."). agent-ui holds the other side: its rows drop their
 extras (a second pair, `+K`, the keys hint's words) before they cut a name, and
 its test `names_of_the_budget_are_never_cut` fails if one does; change the two
