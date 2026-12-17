@@ -58,6 +58,16 @@ const ALLOW = [
   "ls /Users/mackhaymond/code/projects/mack.link/apps/worker/wrangler.cutover.jsonc 2>&1",
   // regression guards for the 2026-10 hardening: ordinary reads stay allowed
   "echo '$(not run)'",
+  // guards for the 2026-12-17 fix: ordinary expansions and printf stay allowed
+  "printf '%s\\n' ok",
+  'printf "%s\\n" "$HOME"',
+  "echo ${x:-1}",
+  "echo ${#x}",
+  "echo ${x/a=/b}",
+  "echo ${=x}",
+  "echo '${x:=1}'",
+  "test -f a.txt",
+  "[ -n \"$HOME\" ]",
   "echo 'a `b` c'",
   "echo \"$(ls)\"",
   "echo \"`ls`\"",
@@ -153,6 +163,19 @@ const ALLOW = [
 // plus the same-class bypasses found while fixing them. Each passed as
 // read-only before the fix.
 const DENY_FINDINGS = [
+  // 2026-12-17 (harness-trial review): shell state set by forms that read as reads
+  "printf -v 'x[$(touch /tmp/pwn)]' 1",
+  "printf -v PATH x",
+  "printf -vPATH x",
+  ": ${PATH::=x}",
+  "echo ${x:=1}",
+  "echo ${x=1}",
+  'echo "${x:=1}"',
+  "echo ${x::=$(ls)}",
+  "echo ${(U)x:=1}",
+  "echo $[x=3]",
+  "test 'a[$(touch z)]' -eq 0",
+  "[ 'a[$(touch z)]' -eq 0 ]",
   // 1. substitutions inside single quotes flipped the quote context
   "echo '$(echo ' ; touch /tmp/x ; ')'",
   "echo '`echo ' ; touch /tmp/x ; '`'",

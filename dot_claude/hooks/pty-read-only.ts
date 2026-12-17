@@ -760,6 +760,14 @@ function segmentIsReadOnly(segment: string, level: Level = "read", piped = false
       break;
     case "tee": // tee's whole job is writing
       return false;
+    case "printf": // -v NAME assigns in the shell, and a subscript in NAME
+      // (`-v 'x[$(cmd)]'`) is evaluated, running cmd
+      if (args.some((x) => /^-v/.test(x))) return false;
+      break;
+    case "test": case "[": // an arithmetic operand's subscript is evaluated
+      // too (bash), so a quoted `$(…)` here is not inert text
+      if (args.some((x) => x.includes("$(") || x.includes("`"))) return false;
+      break;
     case "sort": // -o writes; --compress-program runs a program
       if (args.some((a) => /^-[a-zA-Z]*o/.test(a) || longOpt(a, "output") || longOpt(a, "compress-program"))) return false;
       break;
@@ -883,8 +891,27 @@ function segmentIsReadOnly(segment: string, level: Level = "read", piped = false
   return true;
 }
 
+// An expansion that changes shell state: `${x=…}`, `${x:=…}`, `${x::=…}`
+// assign (the pty's shell is persistent, so `: ${PATH::=x}` breaks every
+// later command), and `$[…]` is arithmetic, which can assign as well.
+// Nothing expands inside single quotes.
+function expansionAssigns(s: string): boolean {
+  let single = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (single) { if (c === "'") single = false; continue; }
+    if (c === "\\") { i++; continue; }
+    if (c === "'") { single = true; continue; }
+    if (c !== "$") continue;
+    if (s[i + 1] === "[") return true;
+    if (s[i + 1] === "{" && /^(\([^)]*\))?[#^=~+]*\w+(\[[^\]]*\])?:{0,2}=/.test(s.slice(i + 2))) return true;
+  }
+  return false;
+}
+
 function classify(ex: ReturnType<typeof extractSubstitutions>, level: Level): boolean {
   if (!ex) return false;
+  if (expansionAssigns(ex.stripped)) return false;
   // each substitution body is a full command line of its own (fresh quoting,
   // possibly more substitutions inside)
   if (!ex.inner.every((c) => classifyCommand(c, level))) return false;
