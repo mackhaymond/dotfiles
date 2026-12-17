@@ -117,7 +117,7 @@ use super::{
     blink_on, etr_seg, pause_bg, pause_hue, pct_short, sel_row, seg, short_title, space_colour, space_ink, space_list,
     space_num, space_target, split_idle_by, toast_compact, toast_look, until_ms, width, Badge, Bar, Cx, Frame, Hue, Ink, KeptForm, KidForm,
     Mode, Opts, Phase, Row, Seg, Target, Toast, Usage, ARMED, CAP_TINT, CREATING, MINE_BG, MINE_HUE, PANEL, RAIL, RAIL_HEAVY,
-    BACK_HUE, TERM_BG, TOAST_BG,
+    BACK_HUE, BUSY_HUE, TERM_BG, TOAST_BG,
 };
 use crate::actions::watcher_problem;
 use crate::bands::{bands, cards_of, quiet_spaces, space_bands, Band, Card as BandCard, Kind as BandKind, SpaceBand, View};
@@ -397,8 +397,17 @@ fn hit(row: &mut Row, x0: usize, x1: usize, w: usize, t: Target) {
 /// YOU); an idle agent, however fresh its finished turn, is a plain idle
 /// card, as it has left NEEDS YOU (unlike the full layout's `✓ done` word),
 /// unless it is back from a snooze ([`marked`]): PEACH ([`BACK_HUE`]), the
-/// quietest active colour, every louder state keeping its own.
-fn look(a: &Agent) -> Option<Hue> {
+/// quietest active colour, every louder state keeping its own. Being
+/// parked, closed, ... ([`Agent::busy_at`]) beats them all: [`BUSY_HUE`].
+fn look(a: &Agent, now: f64) -> Option<Hue> {
+    if a.busy_at(now).is_some() {
+        return Some(BUSY_HUE);
+    }
+    state_look(a)
+}
+
+/// [`look`], whatever is being done to the tab.
+fn state_look(a: &Agent) -> Option<Hue> {
     if let Some(c @ (Cat::NeedsInput | Cat::Failed)) = a.cat {
         return Some(cat_word(a, c).hue);
     }
@@ -413,12 +422,13 @@ fn look(a: &Agent) -> Option<Hue> {
 }
 
 /// How urgent a row is when rows run short (the higher, the sooner it
-/// gives way): asking, failed, working or the client's 0; any other
+/// gives way): asking, failed, working, busy or the client's 0; any other
 /// state 1 (back from a snooze among them: weak attention, above idle);
 /// idle 2; folded lines, shells and the quiet line 3.
 fn urgency(a: &Agent, k: K) -> u8 {
-    match look(a) {
+    match look(a, k.now) {
         _ if own(a, k.cx) => 0,
+        Some(BUSY_HUE) => 0,
         Some(h) if [cat_hue(Cat::NeedsInput), cat_hue(Cat::Failed), cat_hue(Cat::Working)].contains(&h) => 0,
         Some(_) => 1,
         None => 2,
@@ -491,8 +501,9 @@ fn agent_cap(a: &Agent, k: K, space: Ink, hue: Option<Hue>, mine: bool, off: boo
 /// ([`agent_cap`]). Only the cap turns: the card's tint, its name and its
 /// rows stay put. Its first row is [`Row::anim`], so the frame asks for
 /// the redraws ([`Frame::spin`]: the spinner's clock, no glyph of its own).
-fn working(a: &Agent) -> bool {
-    (a.in_flight || a.cat == Some(Cat::Working)) && !matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed))
+/// So does the cap of a tab being parked, closed, ... (in [`BUSY_HUE`]).
+fn working(a: &Agent, now: f64) -> bool {
+    a.busy_at(now).is_some() || (a.in_flight || a.cat == Some(Cat::Working)) && !matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed))
 }
 
 /// An idle card's letter and name (COMPACT): a step under an active name's
@@ -678,6 +689,19 @@ fn card_with(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(Stri
     c
 }
 
+/// `c` (a card's forms) for a tab being parked, closed, ...: `verb` beside
+/// the cap in the name's place, the name on its second row where it has one.
+/// The same forms, each as tall, so no row moves under the pointer.
+fn busy_card(w: usize, cap: &Seg, verb: &str, name: &str, c: &Card) -> Card {
+    let under = seg(" ".repeat(dwidth(&cap.text)), "text");
+    let row = |y: usize| match y {
+        0 => line(w, vec![cap.clone(), bold(verb, "text")]),
+        1 => line(w, vec![under.clone(), seg(clip(name, w.saturating_sub(dwidth(&cap.text))), IDLE_INK)]),
+        _ => line(w, vec![under.clone()]),
+    };
+    Card { forms: c.forms.iter().map(|f| (0..f.len()).map(row).collect()).collect(), rough: c.rough.clone() }
+}
+
 /// One agent (pinned: `pin`, its ⌥W digit, for the rail's edge). COMPACT a
 /// card: its cap (solid in its state's colour; idle, the bare letter), the
 /// name in every other cell (bold `text`; idle, plain [`IDLE_INK`]), on
@@ -690,12 +714,15 @@ fn card_with(w: usize, cap: Seg, lead: Vec<Seg>, name: &str, style: &dyn Fn(Stri
 fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
     let w = k.w;
     let mine = own(a, k.cx);
-    let hue = look(a);
+    let hue = look(a, k.now);
+    let doing = a.busy_at(k.now);
     let bg = mine.then_some(Ink::Pal(MINE_BG));
     // (⌥W armed: the armed cap, steady.)
-    let turns = working(a) && hue.is_some() && !(k.armed && a.letter.is_some());
+    let turns = working(a, k.now) && hue.is_some() && !(k.armed && a.letter.is_some());
     let cap = agent_cap(a, k, space, hue, mine, turns && !blink_on(k.now));
-    let class = if hue.is_some() { Class::Live } else { Class::Idle };
+    // (The state's own, busy or not: it decides the card's height.)
+    let state = state_look(a);
+    let class = if state.is_some() { Class::Live } else { Class::Idle };
     // (Done: its colour is its done mark, no `✓` beside it.)
     let pct = a.progress_cell(k.now).filter(|c| *c != crate::progress::Cell::Done);
     // A [`stat_card`] ([`It::stat`]).
@@ -708,7 +735,7 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         };
         // (Under a pinned card's digit, its edge cell is blank.)
         let under = if pin.is_some() && !mine { seg(" ", "text") } else { edge.clone() };
-        rail_card(line(w, vec![edge, cap]), under, pct, w)
+        rail_card(line(w, vec![edge, cap]), under, pct, w, doing.is_some())
     } else {
         let loud = hue.is_some() || mine;
         let style = move |t: String| if loud { bold(t, "text") } else { seg(t, IDLE_INK) };
@@ -717,7 +744,7 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
         // at its first row's right end, where a live card's number goes, in
         // a stale number's quiet ink; nothing else of the card changes. It
         // always shows, where the name leaves it a cell ([`card_with`]).
-        let over = (a.asleep && hue.is_none() && pct.is_none()).then(|| seg(super::ASLEEP_ICON, PCT_DIM));
+        let over = (a.asleep && state.is_none() && pct.is_none()).then(|| seg(super::ASLEEP_ICON, PCT_DIM));
         let plain = card_with(w, cap.clone(), Vec::new(), &title, &style, pct_tail(pct), over);
         // Its ETR right before the number: on the first row where that row
         // still keeps the name ETR_NAME_ROOM cells and the card keeps its
@@ -744,9 +771,9 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
                 }
             })
         });
-        match (inline, pct, etr) {
+        let c = match (inline, pct, etr) {
             (Some(with), ..) => with,
-            (None, Some(c), Some(e)) => match stat_card(w, cap, &title, &style, &plain, c, e) {
+            (None, Some(c), Some(e)) => match stat_card(w, cap.clone(), &title, &style, &plain, c, e) {
                 Some(s) => {
                     stat = true;
                     s
@@ -754,6 +781,10 @@ fn agent_item(a: &Agent, k: K, space: Ink, pin: Option<u8>, level: u8) -> It {
                 None => plain,
             },
             _ => plain,
+        };
+        match doing {
+            Some(v) => busy_card(w, &cap, v.word(), &title, &c),
+            None => c,
         }
     };
     let go = Target::Go { win: a.window_id.clone(), session: a.session.clone() };
@@ -856,9 +887,13 @@ fn stat_card(w: usize, cap: Seg, name: &str, style: &dyn Fn(String) -> Seg, plai
 /// there). The rail's cells hold no more than the cap, so the number takes
 /// a row of its own, and only a row the frame has to spare: the one-row
 /// form is the card's (`rough`, so [`fill`] gives the row back first).
-fn rail_card(row: Row, under: Seg, pct: Option<crate::progress::Cell>, w: usize) -> Card {
+/// `blank` (a tab being parked, closed, ...): that row with no number in it,
+/// so nothing below moves.
+fn rail_card(row: Row, under: Seg, pct: Option<crate::progress::Cell>, w: usize, blank: bool) -> Card {
     let Some(c) = pct else { return Card::single(row) };
-    let num = line(w, vec![under, pct_short(c, PCT_DIM, w.saturating_sub(1))]);
+    let mut segs = vec![under];
+    segs.extend((!blank).then(|| pct_short(c, PCT_DIM, w.saturating_sub(1))));
+    let num = line(w, segs);
     Card { forms: vec![vec![row.clone()], vec![row, num]], rough: vec![true, false] }
 }
 
@@ -891,7 +926,9 @@ fn need_item(n: &Need, k: K, ord: usize, level: u8) -> It {
     let w = k.w;
     let a = &n.agent;
     let t = n.target();
-    let hue = a.cat.map_or(cat_hue(Cat::NeedsInput), |c| cat_word(a, c).hue);
+    // (Being answered, parked, ...: its cap pulses, the verb for its name.)
+    let doing = t.busy_at(k.now);
+    let hue = if doing.is_some() { BUSY_HUE } else { a.cat.map_or(cat_hue(Cat::NeedsInput), |c| cat_word(a, c).hue) };
     let bg = k.rail.then(|| Ink::Mix(hue, wait_tint(a.since, k.now)));
     let (text, lettered) = match &n.via {
         Some(kid) if kid.letter.is_some() => (kid.letter.map_or_else(String::new, |l| l.cap()), true),
@@ -904,21 +941,33 @@ fn need_item(n: &Need, k: K, ord: usize, level: u8) -> It {
         }
         None => (cap_text(a, k.rail), a.letter.is_some()),
     };
-    let cap = if lettered && k.armed { block(text, ARMED.0, ARMED.1) } else { block(text, ink_on(Ink::Pal(hue)), hue) };
+    let turns = doing.is_some() && !(lettered && k.armed);
+    let cap = match () {
+        _ if lettered && k.armed => block(text, ARMED.0, ARMED.1),
+        _ if turns && !blink_on(k.now) && k.rail => quiet_cap(text, Ink::Pal(hue), Ink::Canvas),
+        _ if turns && !blink_on(k.now) => bold(text, hue),
+        _ => block(text, ink_on(Ink::Pal(hue)), hue),
+    };
     let style = |t: String| bold(t, "text");
     // Its % done: an asking agent's last number, frozen. (Done: its colour
     // is its done mark, no `✓` beside it.)
     let pct = a.progress_cell(k.now).filter(|c| *c != crate::progress::Cell::Done);
+    let (cap0, name) = (cap.clone(), short_title(a));
     let c = match (&n.via, k.rail) {
-        (Some(_), true) => rail_card(line(w, vec![bold("↳", hue), cap]), seg(" ", "text"), pct, w),
-        (None, true) => rail_card(line(w, vec![seg(RAIL_HEAVY, hue), cap]), seg(RAIL_HEAVY, hue), pct, w),
+        (Some(_), true) => rail_card(line(w, vec![bold("↳", hue), cap]), seg(" ", "text"), pct, w, doing.is_some()),
+        (None, true) => rail_card(line(w, vec![seg(RAIL_HEAVY, hue), cap]), seg(RAIL_HEAVY, hue), pct, w, doing.is_some()),
         (Some(kid), false) => card(w, cap, vec![seg("↳ ", "sub")], &sanitize(kid.kid_title()), &style, pct_tail(pct)),
-        (None, false) => card(w, cap, Vec::new(), &short_title(a), &style, pct_tail(pct)),
+        (None, false) => card(w, cap, Vec::new(), &name, &style, pct_tail(pct)),
+    };
+    let c = match doing.filter(|_| !k.rail) {
+        Some(v) => busy_card(w, &cap0, v.word(), &name, &c),
+        None => c,
     };
     let go = Target::Go { win: t.window_id.clone(), session: t.session.clone() };
     let mut it = It::of(c, Class::Need, 0, &|row: Row| click(row.bg(bg), w, go.clone()));
     it.size = usize::from(!k.rail && level < LAST).min(it.forms.len() - 1);
     it.tint = (!k.rail).then_some((hue, PANEL));
+    it.forms.iter_mut().for_each(|f| f[0].anim = turns);
     it
 }
 
@@ -1048,7 +1097,8 @@ fn space_header(sp: &Space, k: K) -> Card {
 /// A shell's cap (2 cells): the bare letter, quiet ([`IDLE_INK`], no fill);
 /// the client's own solid lavender ("you are here"); ⌥W armed, inverted; in
 /// prefix v's selection solid mauve; back from a snooze ([`marked`]) solid
-/// PEACH ([`BACK_HUE`]), an active card's look in the alarm's colour. The
+/// PEACH ([`BACK_HUE`]), an active card's look in the alarm's colour; being
+/// parked, closed, ... pulsing in [`BUSY_HUE`], as an agent's cap. The
 /// rail's: a 3-cell cap, a quiet tint over the shells' strip.
 fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
     let text = if k.rail { s.letter.map_or_else(|| " · ".to_string(), |l| l.cap()) } else { small_text(s) };
@@ -1056,6 +1106,12 @@ fn shell_cap(s: &Agent, k: K, space: Ink) -> Seg {
         block(text, "crust", "mauve")
     } else if k.armed && s.letter.is_some() {
         block(text, ARMED.0, ARMED.1)
+    } else if s.busy_at(k.now).is_some() {
+        match blink_on(k.now) {
+            true => block(text, ink_on(Ink::Pal(BUSY_HUE)), BUSY_HUE),
+            false if k.rail => quiet_cap(text, Ink::Pal(BUSY_HUE), Ink::Pal(TERM_BG)),
+            false => bold(text, BUSY_HUE),
+        }
     } else if own(s, k.cx) {
         block(text, ink_on(Ink::Pal(MINE_HUE)), MINE_HUE)
     } else if marked(s) {
@@ -1105,10 +1161,17 @@ fn shell_rows(shells: &[&Agent], k: K, space: Ink) -> Vec<Row> {
     let target = |s: &Agent| Target::Shell { win: s.window_id.clone(), session: s.session.clone() };
     if k.rail {
         let term = Some(Ink::Pal(TERM_BG));
-        return shells.iter().map(|s| click(line(k.w, vec![bold("❯", "green"), shell_cap(s, k, space)]).bg(term), k.w, target(s))).collect();
+        let row = |s: &&Agent| click(line(k.w, vec![bold("❯", "green"), shell_cap(s, k, space)]).bg(term), k.w, target(s));
+        return shells.iter().map(|s| pulsing(row(s), &[s], k)).collect();
     }
     let caps = shells.iter().map(|s| (shell_cap(s, k, space), target(s))).collect();
-    vec![caps_row(k.w, seg("❯", QUIET), None, caps, Target::Menu(Some("all")))]
+    vec![pulsing(caps_row(k.w, seg("❯", QUIET), None, caps, Target::Menu(Some("all"))), shells, k)]
+}
+
+/// `row` of `shells`' caps, animated while one of them pulses.
+fn pulsing(mut row: Row, shells: &[&Agent], k: K) -> Row {
+    row.anim = shells.iter().any(|s| s.busy_at(k.now).is_some());
+    row
 }
 
 /// A count row (the rail's folds): `lead` and the count on a dim cap.
@@ -1327,7 +1390,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     // (An idle agent with a fresh finished turn stays out of the fold, as
     // in a space's own split, [`split_idle`]: the same rule for the pins;
     // so does one back from a snooze, [`marked`].)
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a);
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a) && a.busy_at(k.now).is_none();
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED first, then KEPT (the idle ones of each folded like a space's).
@@ -1436,7 +1499,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let shells: Vec<&Agent> = cards_of(&bs, BandKind::Shells).into_iter().map(|c| c.agent).collect();
     let dcards: Vec<BandCard> = cards_of(&bs, BandKind::Desk).into_iter().copied().collect();
     let ink = |a: &Agent| space_ink(view, a);
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a);
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a) && a.busy_at(k.now).is_none();
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED, then KEPT, as in the by-space body.
@@ -1479,7 +1542,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
             out.extend(shells.iter().map(|s| It::new(shell_rows(&[s], k, ink(s)).remove(0).covering([*s]), 3, 1)));
         } else {
             let caps = shells.iter().map(|s| (shell_cap(s, k, ink(s)), target(s))).collect();
-            let row = caps_row(k.w, seg("❯", QUIET), None, caps, Target::Menu(Some("all")));
+            let row = pulsing(caps_row(k.w, seg("❯", QUIET), None, caps, Target::Menu(Some("all"))), &shells, k);
             out.push(It::new(row.covering(shells.iter().copied()), 3, shells.len()));
         }
         blocks.push(std::mem::take(&mut out));
@@ -1535,7 +1598,7 @@ fn desk_block(view: &ViewModel, k: K, level: u8, cards: &[BandCard], label: bool
         }
         it
     };
-    let foldable = |a: &Agent| level >= DESK_FOLDS && !own(a, k.cx);
+    let foldable = |a: &Agent| level >= DESK_FOLDS && !own(a, k.cx) && a.busy_at(k.now).is_none();
     let folds = cards.iter().filter(|c| foldable(c.agent)).count() >= 2;
     out.extend(cards.iter().filter(|c| !(folds && foldable(c.agent))).map(|c| one(c.agent)));
     if folds {

@@ -71,6 +71,8 @@ use feed::Content;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::io::{self, BufWriter, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -213,11 +215,83 @@ struct Live {
     snap: Snapshot,
     /// A route in flight: its outcome arrives here.
     routing: Option<std::sync::mpsc::Receiver<route::Outcome>>,
+    /// ⇧X's cleanup in flight: how it went arrives here, its thread.
+    cleaning: Option<(std::sync::mpsc::Receiver<(render::Tone, String)>, std::thread::JoinHandle<()>)>,
     /// ⇧X killed something: read LEFTOVERS again now.
     reread: bool,
+    /// Wakes the loop when one of those lands (`bell.0` is rung, `bell.1`
+    /// waited on); None: the loop looks every [`TICK`].
+    bell: Option<(UnixStream, UnixStream)>,
+    /// The terminal, and the pictures' surface is on (a press drawn over
+    /// the frame keeps them).
+    term: Option<Term>,
+    with_pics: bool,
+    /// A press was drawn: the next frame is written whole.
+    pressed: bool,
+}
+
+impl Drop for Live {
+    /// A cleanup is never cut in the middle of a pty: the frame stays, saying
+    /// so, until it is done (dropped before the [`TermGuard`]).
+    fn drop(&mut self) {
+        let Some((_, t)) = self.cleaning.take() else { return };
+        if !t.is_finished() {
+            let _ = self.finishing();
+        }
+        let _ = t.join();
+    }
+}
+
+/// The bell's two ends, neither ever blocking.
+fn bell() -> Option<(UnixStream, UnixStream)> {
+    let (a, b) = UnixStream::pair().ok()?;
+    a.set_nonblocking(true).ok()?;
+    b.set_nonblocking(true).ok()?;
+    Some((a, b))
 }
 
 impl Live {
+    /// "finishing the cleanup…" on the last row, over the frame on screen.
+    fn finishing(&mut self) -> io::Result<()> {
+        let Some(term) = self.term.as_mut() else { return Ok(()) };
+        let size = term.size()?;
+        let mut row = Buffer::empty(Rect::new(0, size.height.saturating_sub(1), size.width, size.height.min(1)));
+        render::last_row(&mut row, "finishing the cleanup…");
+        let area = row.area;
+        let cells = row.content.iter().enumerate().map(|(i, c)| (area.x + i as u16, area.y, c));
+        let b = term.backend_mut();
+        ratatui::backend::Backend::draw(b, cells)?;
+        ratatui::backend::Backend::flush(b)
+    }
+
+    /// What a thread calls once its answer is sent.
+    fn ring(&self) -> impl FnOnce() + Send + 'static {
+        let tx = self.bell.as_ref().and_then(|b| b.0.try_clone().ok());
+        move || {
+            if let Some(mut tx) = tx {
+                let _ = tx.write_all(b"!");
+            }
+        }
+    }
+
+    /// Something is out whose landing the loop must notice by looking.
+    fn looking(&self) -> bool {
+        self.bell.is_none() && (self.routing.is_some() || self.cleaning.is_some())
+    }
+
+    /// How the cleanup went, once it is done.
+    fn cleaned(&mut self) -> Option<(render::Tone, String)> {
+        use std::sync::mpsc::TryRecvError;
+        let r = match self.cleaning.as_ref()?.0.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => (render::Tone::Bad, "the cleanup's thread died".into()),
+        };
+        self.cleaning = None;
+        self.reread = true;
+        Some(r)
+    }
+
     /// Route's outcome, once it is back.
     fn routed(&mut self) -> Option<route::Outcome> {
         let rx = self.routing.as_ref()?;
@@ -237,19 +311,50 @@ impl nav::Effects for Live {
             return Err("still routing the last one".into());
         }
         let Some(bin) = route::binary() else { return Err("route not found (~/.local/bin/route)".into()) };
-        self.routing = Some(route::start(bin, Some(self.client.clone()), text.to_string()));
+        self.routing = Some(route::start(bin, Some(self.client.clone()), text.to_string(), self.ring()));
         Ok(())
     }
 
     fn clean(&mut self, items: &[(String, String)]) -> (render::Tone, String) {
-        let (n, skipped) = leftovers::clean(&self.tmux, items, &leftovers::LiveAlive);
-        self.reread = true;
-        let did = format!("cleaned up {n} pty{}", if n == 1 { "" } else { "s" });
-        if skipped.is_empty() {
-            (render::Tone::Good, did)
-        } else {
-            (if n > 0 { render::Tone::Warn } else { render::Tone::Bad }, format!("{did}; left: {}", skipped.join(" · ")))
+        clean_up(&self.tmux, items)
+    }
+
+    fn clean_start(&mut self, items: &[(String, String)]) -> Option<(render::Tone, String)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tmux, items, ring) = (self.tmux.clone(), items.to_vec(), self.ring());
+        let t = std::thread::spawn(move || {
+            let _ = tx.send(clean_up(&tmux, &items));
+            ring();
+        });
+        self.cleaning = Some((rx, t));
+        None
+    }
+
+    fn press(&mut self, f: &render::Frame, hit: Option<&render::Hit>) {
+        let Some(term) = self.term.as_mut() else { return };
+        let mut buf = Buffer::empty(Rect::new(0, 0, f.width, f.height));
+        render::paint(f, &mut buf);
+        if self.with_pics {
+            // (The pressed card's pictures go with its cells: glyphs there,
+            // the rest as it is on screen.)
+            let glyphs = buf.clone();
+            render::paint_pics(f, &mut buf);
+            if let Some(h) = hit {
+                for y in h.y..h.y.saturating_add(h.h).min(f.height) {
+                    for x in h.x..h.x.saturating_add(h.w).min(f.width) {
+                        buf[(x, y)] = glyphs[(x, y)].clone();
+                    }
+                }
+            }
         }
+        render::press(hit, &mut buf);
+        self.pressed = true;
+        let _ = term.draw(|t| {
+            let b = t.buffer_mut();
+            if b.area == buf.area {
+                b.content.clone_from(&buf.content);
+            }
+        });
     }
 
     fn go(&mut self, t: &Target) -> Result<(), String> {
@@ -265,6 +370,17 @@ impl nav::Effects for Live {
             Target::Pending(win) => self.actions.open_pending_after(&self.snap, &self.client, win, me),
             _ => Err("nothing to go to".into()),
         }
+    }
+}
+
+/// ⇧X's cleanup: how it went, in a line.
+fn clean_up(tmux: &Tmux, items: &[(String, String)]) -> (render::Tone, String) {
+    let (n, skipped) = leftovers::clean(tmux, items, &leftovers::LiveAlive);
+    let did = format!("cleaned up {n} pty{}", if n == 1 { "" } else { "s" });
+    if skipped.is_empty() {
+        (render::Tone::Good, did)
+    } else {
+        (if n > 0 { render::Tone::Warn } else { render::Tone::Bad }, format!("{did}; left: {}", skipped.join(" · ")))
     }
 }
 
@@ -436,7 +552,8 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         None => feed.build(),
     };
     let actions = Actions::new(tmux.clone());
-    let mut live = Live { actions, tmux, client, snap: feed.core.snapshot.clone(), routing: None, reread: false };
+    let live = Live { actions, tmux, client, snap: feed.core.snapshot.clone(), routing: None, cleaning: None,
+        reread: false, bell: bell(), term: None, with_pics: false, pressed: false };
     let mut s = Screen::new(view, base);
     feed.content(&s.view, &mut s.content);
     // (The machine's first sample: CPU % from the next. LEFTOVERS are
@@ -452,9 +569,13 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     let sig = term::Signals::install()?;
     let notices = Notices::register(&notice::names());
     let _guard = TermGuard::enter()?;
+    // (Rebound after the guard, so dropped before it: a cleanup still out is
+    // waited for on this screen, not a blank one.)
+    let mut live = live;
     let mut term: Term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(BufWriter::with_capacity(1 << 16, io::stdout())))?;
     s.lay()?;
     s.draw(&mut term)?;
+    live.term = Some(term);
     if let Ok(p) = std::env::var("AGENT_UI_OVERVIEW_TRACE") {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
             let _ = writeln!(f, "first_frame_us {}", t0.elapsed().as_micros());
@@ -469,8 +590,13 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
     loop {
         if relay {
             s.lay()?;
+            if std::mem::take(&mut live.pressed) {
+                s.last = None;
+            }
             if !term::readable(0, Duration::ZERO)? {
-                s.draw(&mut term)?;
+                if let Some(t) = live.term.as_mut() {
+                    s.draw(t)?;
+                }
             }
         }
         let now = Instant::now();
@@ -480,9 +606,9 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         if let Some(w) = walk {
             wake = wake.min(w);
         }
-        // Only while the insight worker holds a snapshot, or a route is out:
-        // its result.
-        if feed.insights.pending() || live.routing.is_some() {
+        // Only while the insight worker holds a snapshot: its result. (A
+        // route or a cleanup rings the bell.)
+        if feed.insights.pending() || live.looking() {
             wake = wake.min(now + TICK);
         }
         wake = wake.min(tick);
@@ -491,7 +617,9 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         if let Some(d) = paste.deadline() {
             wake = wake.min(d);
         }
-        let (has_input, [noticed]) = sig.wait(0, [notices.fd()], wake.saturating_duration_since(now))?;
+        live.with_pics = s.surface.is_some();
+        let rung = live.bell.as_ref().map(|b| b.1.as_raw_fd());
+        let (has_input, [noticed, rang]) = sig.wait(0, [notices.fd(), rung], wake.saturating_duration_since(now))?;
         let fired = sig.take();
         if fired.exit {
             return Ok(());
@@ -500,6 +628,9 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
         if fired.resize && want_pics {
             let (w, h) = crossterm::terminal::size()?;
             s.surface = surface(&feed.core.tmux, &live.client, w, h);
+        }
+        if let Some((_, rx)) = live.bell.as_mut().filter(|_| rang) {
+            let _ = io::Read::read(rx, &mut [0u8; 16]);
         }
         if noticed && notices.drain() > 0 {
             due.get_or_insert(Instant::now() + notice::DEBOUNCE);
@@ -552,6 +683,10 @@ fn interactive(tmux: Tmux, client: String) -> io::Result<()> {
             // A notice (an option set: tmux just redrew this popup) or the
             // fallback tick: restore any picture a redraw dropped.
             s.repics = true;
+        }
+        if let Some((tone, said)) = live.cleaned() {
+            s.nav.cleaned(tone, said);
+            relay = true;
         }
         // The MACHINE line and LEFTOVERS (each on its own clock; right
         // away after a cleanup).

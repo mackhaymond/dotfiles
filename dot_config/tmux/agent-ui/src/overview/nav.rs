@@ -13,8 +13,9 @@
 //! - ⇥ / ⇧⇥: the next / previous card, wrapping.
 //! - ⏎, or a press on a card, a kid's row or an idle chip: close and go there
 //!   ([`Effects::go`]). A press on what only just moved under the pointer
-//!   ([`crate::answer::SETTLE`]) does nothing. A go that fails stays open
-//!   and says why on the header.
+//!   ([`crate::answer::SETTLE`]) does nothing. What is gone to is drawn
+//!   pressed first ([`Effects::press`]); a go that fails stays open and
+//!   says why on the header. ⏎ with nothing selected says so.
 //! - esc, ^C, and ⌥W ⇥ (the key that opened it): close. ⌥W + a letter:
 //!   straight to that agent. Space does nothing.
 //! - A paste (a burst of printable keys) does nothing ([`Nav::handle`]),
@@ -22,13 +23,14 @@
 //! - `/`: a one-line prompt on the bottom row ([`Bottom::Prompt`]): what
 //!   is typed goes to route as is on ⏎ ([`Effects::route`]; ⌫ and ^U
 //!   edit, esc cancels); its answer stays on that row until the next key.
-//!   One route at a time.
+//!   One route at a time (a `/` while one is out says so on the header).
 //! - ⇧X: clean up the leftovers proven orphaned, after a y/n on the bottom
-//!   row ([`Bottom::Confirm`]; anything but y leaves them); nothing proven:
+//!   row ([`Bottom::Confirm`]; anything but y leaves them), "cleaning N
+//!   leftovers…" there until it is done ([`Nav::cleaned`]); nothing proven:
 //!   why not, on that row. (Plain x is agent x's letter: every letter is.)
 
 use super::card::letter_text;
-use super::render::{Bottom, Frame, Slot, Tone};
+use super::render::{Bottom, Frame, Hit, HitKind, Slot, Tone};
 use super::route::Outcome;
 use crate::menu::keys::Key;
 use crate::menu::letters::Letter;
@@ -39,6 +41,10 @@ use std::time::{Duration, Instant};
 
 /// What a key does beyond the selection.
 pub trait Effects {
+    /// Draw `f` (the frame on screen) with `hit` pressed: the go that comes
+    /// next may take a moment. None: what is gone to is not on it.
+    fn press(&mut self, _f: &Frame, _hit: Option<&Hit>) {}
+
     /// Go to `t`; Err says why it could not.
     fn go(&mut self, t: &Target) -> Result<(), String>;
 
@@ -51,6 +57,12 @@ pub trait Effects {
     /// Clean up these leftovers (⇧X, after y): how it went, in a line.
     fn clean(&mut self, _items: &[(String, String)]) -> (Tone, String) {
         (Tone::Bad, "no cleanup here".into())
+    }
+
+    /// Start it: how it went when that is known at once, None when it is on
+    /// its way ([`Nav::cleaned`] then gets the answer).
+    fn clean_start(&mut self, items: &[(String, String)]) -> Option<(Tone, String)> {
+        Some(self.clean(items))
     }
 }
 
@@ -121,7 +133,10 @@ pub struct Nav {
     pub bottom: Bottom,
     /// A route is out: its answer not back yet.
     routing_out: bool,
-    /// Its answer, back while the prompt or a y/n was open.
+    /// ⇧X's cleanup is on its way.
+    cleaning: bool,
+    /// An answer (route's, the cleanup's) back while the prompt or a y/n
+    /// was open.
     held: Option<(Tone, String)>,
 }
 
@@ -344,27 +359,41 @@ impl Nav {
             Outcome::Kept(_) | Outcome::Running(_) => Tone::Warn,
             Outcome::Failed(_) => Tone::Bad,
         };
-        let said = (tone, format!("route: {}", o.text()));
+        self.land(tone, format!("route: {}", o.text()));
+    }
+
+    /// The cleanup is done: how it went, as [`Nav::routed`] says route's.
+    pub fn cleaned(&mut self, tone: Tone, said: String) {
+        self.cleaning = false;
+        self.land(tone, said);
+    }
+
+    fn land(&mut self, tone: Tone, said: String) {
         match self.bottom {
-            Bottom::Prompt(_) | Bottom::Confirm(_) => self.held = Some(said),
-            _ => self.bottom = Bottom::Said(said.0, said.1),
+            Bottom::Prompt(_) | Bottom::Confirm(_) => {
+                self.held = Some(match self.held.take() {
+                    Some((t, s)) => (worse(tone, t), format!("{s} · {said}")),
+                    None => (tone, said),
+                });
+            }
+            _ => self.close(Bottom::Said(tone, said)),
         }
     }
 
     /// The prompt or the y/n closed, to `next`: with a route answer held,
     /// that too (the worse tone).
     fn close(&mut self, next: Bottom) {
+        // (A cleanup's own answer brings what is held along.)
+        if matches!(next, Bottom::Cleaning(_)) {
+            self.bottom = next;
+            return;
+        }
         let Some((ht, hs)) = self.held.take() else {
             self.bottom = next;
             return;
         };
-        let rank = |t: Tone| match t {
-            Tone::Good => 0,
-            Tone::Warn => 1,
-            Tone::Bad => 2,
-        };
         self.bottom = match next {
-            Bottom::Said(t, s) => Bottom::Said(if rank(t) >= rank(ht) { t } else { ht }, format!("{s} · {hs}")),
+            Bottom::Said(t, s) => Bottom::Said(worse(t, ht), format!("{s} · {hs}")),
             Bottom::Routing(t) => Bottom::Routing(t),
             _ => Bottom::Said(ht, hs),
         };
@@ -423,8 +452,14 @@ impl Nav {
                 let items = items.clone();
                 match key {
                     Key::Char('y' | 'Y') => {
-                        let (tone, said) = fx.clean(&items);
-                        self.close(Bottom::Said(tone, said));
+                        let next = match fx.clean_start(&items) {
+                            Some((tone, said)) => Bottom::Said(tone, said),
+                            None => {
+                                self.cleaning = true;
+                                Bottom::Cleaning(items.len())
+                            }
+                        };
+                        self.close(next);
                     }
                     // (A stray click is no answer.)
                     Key::Mouse(_) => {}
@@ -492,12 +527,19 @@ impl Nav {
             // (No bottom row drawn, a popup too small: neither acts.)
             Key::Char('/') if f.has_bottom => {
                 if self.routing_out {
-                    if !matches!(self.bottom, Bottom::Routing(_)) {
-                        self.bottom = Bottom::Said(Tone::Warn, "a route is still out: one at a time".into());
+                    let why = "a route is still out: one at a time";
+                    if matches!(self.bottom, Bottom::Routing(_)) {
+                        self.msg = Some(why.into());
+                    } else {
+                        self.bottom = Bottom::Said(Tone::Warn, why.into());
                     }
                 } else {
                     self.bottom = Bottom::Prompt(String::new());
                 }
+                false
+            }
+            Key::Char('X') if f.has_bottom && self.cleaning => {
+                self.bottom = Bottom::Said(Tone::Warn, "still cleaning up the last ones".into());
                 false
             }
             Key::Char('X') if f.has_bottom => {
@@ -525,7 +567,7 @@ impl Nav {
     /// Straight to the agent holding `l` (the view's, drawn or not).
     fn go_letter(&mut self, l: Letter, f: &Frame, fx: &mut dyn Effects) -> bool {
         match f.letter(l).cloned() {
-            Some(t) => self.enter_target(&t, fx),
+            Some(t) => self.enter_target(&t, f.hits.iter().find(|h| h.target == t), f, fx),
             None => {
                 self.msg = Some(format!("nothing on {}", letter_text(l)));
                 false
@@ -535,14 +577,24 @@ impl Nav {
 
     /// ⏎: the selected card's target.
     fn enter(&mut self, f: &Frame, fx: &mut dyn Effects) -> bool {
-        let t = self.sel.as_deref().and_then(|k| f.hits.iter().find(|h| h.key == k && f.place(&h.key).is_some())).map(|h| h.target.clone());
-        match t {
-            Some(t) => self.enter_target(&t, fx),
-            None => false,
+        // (Its card, not the banner that names it too.)
+        let card = |h: &&Hit| Some(h.key.as_str()) == self.sel.as_deref() && f.place(&h.key).is_some();
+        let at = f.hits.iter().filter(card).find(|h| h.kind == HitKind::Card).or_else(|| f.hits.iter().find(card));
+        if let Some(h) = at {
+            return self.enter_target(&h.target, Some(h), f, fx);
         }
+        let why = if f.order.is_empty() { "no agents to go to" } else { "nothing selected · ←↑↓→ or a letter picks one" };
+        // (Never over a route's or the cleanup's own line.)
+        if f.has_bottom && !matches!(self.bottom, Bottom::Routing(_) | Bottom::Cleaning(_)) {
+            self.bottom = Bottom::Said(Tone::Warn, why.into());
+        } else {
+            self.msg = Some(why.into());
+        }
+        false
     }
 
-    fn enter_target(&mut self, t: &Target, fx: &mut dyn Effects) -> bool {
+    fn enter_target(&mut self, t: &Target, hit: Option<&Hit>, f: &Frame, fx: &mut dyn Effects) -> bool {
+        fx.press(f, hit);
         match fx.go(t) {
             Ok(()) => true,
             Err(e) => {
@@ -558,8 +610,7 @@ impl Nav {
         if f.place(&h.key).is_some() {
             self.sel = Some(h.key.clone());
         }
-        let t = h.target.clone();
-        self.enter_target(&t, fx)
+        self.enter_target(&h.target, Some(h), f, fx)
     }
 
     /// An arrow: the [`neighbour`] that way (none: stay). No selection yet:
@@ -594,6 +645,16 @@ impl Nav {
     }
 }
 
+/// The worse of two tones.
+fn worse(a: Tone, b: Tone) -> Tone {
+    let rank = |t: Tone| match t {
+        Tone::Good => 0,
+        Tone::Warn => 1,
+        Tone::Bad => 2,
+    };
+    if rank(a) >= rank(b) { a } else { b }
+}
+
 /// The card next to `s` going `d`, as the grid is drawn: ← → the one beside
 /// it in its row (none at the row's end); ↑ ↓ in the row above or below
 /// (past its band's edge, the last or first row of the band on that side),
@@ -622,6 +683,146 @@ pub fn neighbour(f: &Frame, s: &Slot, d: Dir) -> Option<String> {
             // (Twice the middle: whole cells.)
             let mid = |o: &Slot| 2 * u32::from(o.x) + u32::from(o.w);
             in_row(lane, row).min_by_key(|o| (mid(o).abs_diff(mid(s)), o.col)).map(|o| o.key.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fx {
+        log: Vec<String>,
+        go_err: bool,
+        /// A cleanup answers later ([`Nav::cleaned`]).
+        later: bool,
+    }
+
+    impl Effects for Fx {
+        fn press(&mut self, _f: &Frame, hit: Option<&Hit>) {
+            self.log.push(format!("press {}", hit.map_or("-", |h| h.key.as_str())));
+        }
+        fn go(&mut self, t: &Target) -> Result<(), String> {
+            let Target::Go { win, .. } = t else { return Err("not an agent".into()) };
+            self.log.push(format!("go {win}"));
+            if self.go_err { Err("nope".into()) } else { Ok(()) }
+        }
+        fn route(&mut self, text: &str) -> Result<(), String> {
+            self.log.push(format!("route {text}"));
+            Ok(())
+        }
+        fn clean(&mut self, items: &[(String, String)]) -> (Tone, String) {
+            (Tone::Good, format!("cleaned {}", items.len()))
+        }
+        fn clean_start(&mut self, items: &[(String, String)]) -> Option<(Tone, String)> {
+            (!self.later).then(|| self.clean(items))
+        }
+    }
+
+    /// Two cards (@1 also the banner's), one leftover to clean.
+    fn frame() -> Frame {
+        let hit = |key: &str, y, kind| Hit { x: 0, y, w: 10, h: 2, target: Target::Go { win: key.into(), session: "main".into() }, key: key.into(), kind };
+        Frame {
+            width: 40, height: 10, has_bottom: true,
+            hits: vec![hit("@1", 0, HitKind::Banner), hit("@1", 2, HitKind::Card), hit("@2", 4, HitKind::Card)],
+            order: vec!["@1".into(), "@2".into()],
+            clean: vec![("@9".into(), "pty-a".into())],
+            ..Frame::default()
+        }
+    }
+
+    fn shown(f: Frame) -> (Shown, Instant) {
+        let t = Instant::now();
+        let mut s = Shown::default();
+        s.show(f, t);
+        (s, t + Duration::from_secs(5))
+    }
+
+    fn said(n: &Nav) -> String {
+        match &n.bottom {
+            Bottom::Said(_, s) => s.clone(),
+            b => format!("{b:?}"),
+        }
+    }
+
+    /// ⏎ draws the card pressed, then goes; a failed go stays, and says why.
+    #[test]
+    fn enter_presses_then_goes() {
+        let (s, t) = shown(frame());
+        let mut n = Nav { sel: Some("@2".into()), ..Nav::default() };
+        let mut fx = Fx::default();
+        assert!(n.act(Key::Enter, &s, t, &mut fx));
+        assert_eq!(fx.log, ["press @2", "go @2"]);
+        let mut fx = Fx { go_err: true, ..Fx::default() };
+        assert!(!n.act(Key::Enter, &s, t, &mut fx));
+        assert_eq!(n.msg.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn enter_on_nothing_says_so() {
+        let (s, t) = shown(frame());
+        let (mut n, mut fx) = (Nav::default(), Fx::default());
+        assert!(!n.act(Key::Enter, &s, t, &mut fx));
+        assert!(said(&n).starts_with("nothing selected"), "{}", said(&n));
+        let (s, t) = shown(Frame { has_bottom: true, ..Frame::default() });
+        n.act(Key::Enter, &s, t, &mut fx);
+        assert_eq!((said(&n).as_str(), fx.log.len()), ("no agents to go to", 0));
+        // Never over a route on its way.
+        n.bottom = Bottom::Routing("x".into());
+        n.act(Key::Enter, &s, t, &mut fx);
+        assert_eq!(n.msg.as_deref(), Some("no agents to go to"));
+        assert!(matches!(n.bottom, Bottom::Routing(_)));
+    }
+
+    /// One route at a time: a `/` meanwhile says why not, until the next key.
+    #[test]
+    fn a_second_route_says_why_not() {
+        let (s, t) = shown(frame());
+        let (mut n, mut fx) = (Nav::default(), Fx::default());
+        for k in [Key::Char('/'), Key::Char('a'), Key::Enter, Key::Char('/')] {
+            n.act(k, &s, t, &mut fx);
+        }
+        assert_eq!((fx.log.join(","), n.bottom.clone()), ("route a".into(), Bottom::Routing("a".into())));
+        assert!(n.msg.as_deref().is_some_and(|m| m.contains("still out")));
+        n.act(Key::Tab, &s, t, &mut fx);
+        assert_eq!(n.msg, None);
+    }
+
+    /// ⇧X y: "cleaning N…" until the answer, which waits for an open prompt;
+    /// a second ⇧X meanwhile starts nothing.
+    #[test]
+    fn a_cleanup_is_said_while_it_runs() {
+        let (s, t) = shown(frame());
+        let mut fx = Fx { later: true, ..Fx::default() };
+        let mut n = Nav::default();
+        let mut key = |n: &mut Nav, c| n.act(Key::Char(c), &s, t, &mut fx);
+        key(&mut n, 'X');
+        key(&mut n, 'y');
+        assert_eq!(n.bottom, Bottom::Cleaning(1));
+        key(&mut n, 'X');
+        assert_eq!(said(&n), "still cleaning up the last ones");
+        key(&mut n, '/');
+        n.cleaned(Tone::Good, "cleaned 1".into());
+        assert!(matches!(n.bottom, Bottom::Prompt(_)));
+        n.act(Key::Esc, &s, t, &mut Fx::default());
+        assert_eq!(said(&n), "cleaned 1");
+    }
+
+    /// The line after the last frame (a cleanup waited for on the way out)
+    /// takes only the last row, in a buffer of that row alone too.
+    #[test]
+    fn the_last_row_is_said_alone() {
+        use super::super::render::{last_row, plain};
+        use ratatui::{buffer::Buffer, layout::Rect};
+        for area in [Rect::new(0, 0, 40, 3), Rect::new(0, 9, 40, 1)] {
+            let mut b = Buffer::filled(area, ratatui::buffer::Cell::new("x"));
+            last_row(&mut b, "finishing the cleanup…");
+            let last: String = (0..40).map(|x| b[(x, area.bottom() - 1)].symbol().to_string()).collect();
+            assert_eq!(last.trim_end(), "   finishing the cleanup…");
+            if area.height > 1 {
+                assert_eq!(plain(&b)[0], "x".repeat(40));
+            }
         }
     }
 }

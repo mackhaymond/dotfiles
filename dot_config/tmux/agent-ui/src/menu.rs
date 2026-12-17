@@ -36,6 +36,11 @@
 //!   differs from the one on screen. A refresh that finds the client moved
 //!   to another window by someone else (CuaNotch's ⌥S) closes the menu
 //!   ([`Menu::moved_away`](state::Menu::moved_away)).
+//!   After an action the snapshots come every [`FAST`] for
+//!   [`state::FAST_FOR`], and a row being parked or closed turns its spinner
+//!   every [`crate::sidebar::SPIN_EVERY`].
+//! - **Before anything that blocks** (a jump, a close, kept.sh) the menu has
+//!   its frame drawn ([`Effects::show`]: [`Live`] holds the terminal).
 //! - **Input** comes from a reader thread over a channel. A read that ends
 //!   inside an escape sequence waits [`keys::ESC_WAIT`] for the rest. Input
 //!   that arrived while refreshing is handled against the frame ON SCREEN
@@ -63,7 +68,7 @@ use self::render::{dump, render};
 use self::letters::{KeyMemo, Write as KeyWrite};
 use self::rows::{Data, Row, Tab};
 use self::state::{Effects, Menu, PeekData, PeekWant};
-use crate::actions::{self, Actions};
+use crate::actions::{self, Actions, Started};
 use crate::tmux::{Snapshot, Window};
 use crate::{text, Core, Tmux};
 use ratatui::buffer::Buffer;
@@ -79,6 +84,9 @@ const USAGE: &str = "usage: agent-ui menu --client <tty> [--tab all|active|needs
 
 /// A snapshot every half second (lib.rs: the steadier pulse).
 pub const REFRESH: Duration = Duration::from_millis(500);
+/// ...and this often just after an action ([`state::FAST_FOR`]): its result
+/// shows when it lands, not up to half a second later.
+pub const FAST: Duration = Duration::from_millis(100);
 /// The preview's capture is refreshed this often...
 pub const PEEK_EVERY: Duration = Duration::from_secs(1);
 /// ...and requested this long after the selection last moved.
@@ -202,9 +210,28 @@ pub struct Live {
     pub actions: Actions,
     pub client: String,
     pub snap: Snapshot,
+    /// The terminal (None in tests: nothing is drawn).
+    pub screen: Option<Screen>,
+}
+
+/// The terminal and the frame on it.
+pub struct Screen {
+    term: Term,
+    last: Option<Buffer>,
+}
+
+impl Screen {
+    fn draw(&mut self, menu: &mut Menu) -> io::Result<()> {
+        draw(&mut self.term, menu, &mut self.last)
+    }
 }
 
 impl Effects for Live {
+    fn show(&mut self, m: &mut Menu) {
+        if let Some(s) = &mut self.screen {
+            let _ = s.draw(m);
+        }
+    }
     fn go(&mut self, win: &str, session: &str) -> Result<(), String> {
         self.actions.go(&self.snap, &self.client, win, session)
     }
@@ -214,10 +241,12 @@ impl Effects for Live {
     fn back(&mut self) -> Result<(), String> {
         self.actions.back(&self.client)
     }
-    fn park(&mut self, win: &str, session: &str) -> Result<String, String> {
-        self.actions.park(&self.snap, win, session)
+    fn park(&mut self, win: &str, session: &str) -> Result<Started, String> {
+        let ing = self.actions.park(&self.snap, win, session)?;
+        let label = self.snap.row_in(win, session).map(|w| w.label.clone()).unwrap_or_default();
+        Ok(Started { ing, done: format!("parked {label} · prefix h brings it back"), pane: None })
     }
-    fn close(&mut self, win: &str, session: &str) -> Result<String, String> {
+    fn close(&mut self, win: &str, session: &str) -> Result<Started, String> {
         self.actions.close(&self.snap, &self.client, win, session)
     }
     fn restart_watcher(&mut self) -> String {
@@ -458,16 +487,16 @@ fn interactive(tmux: Tmux, client: String, tab: Tab) -> io::Result<()> {
     let data = src.load();
     src.core.git.branch_wait = crate::git::BRANCH_WAIT;
     let actions = Actions::new(tmux);
-    let mut live = Live { actions: actions.clone(), client, snap: src.core.snapshot.clone() };
     let mut menu = Menu::new(data, tab);
 
     let _guard = TermGuard::enter()?;
-    let mut term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(BufWriter::with_capacity(
+    let term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(BufWriter::with_capacity(
         1 << 16,
         io::stdout(),
     )))?;
-    let mut last: Option<Buffer> = None;
-    draw(&mut term, &mut menu, &mut last)?;
+    let mut first = Screen { term, last: None };
+    first.draw(&mut menu)?;
+    let mut live = Live { actions: actions.clone(), client, snap: src.core.snapshot.clone(), screen: Some(first) };
     if let Ok(p) = std::env::var("AGENT_UI_MENU_TRACE") {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
             let _ = writeln!(f, "first_frame_us {}", t0.elapsed().as_micros());
@@ -494,6 +523,9 @@ fn interactive(tmux: Tmux, client: String, tab: Tab) -> io::Result<()> {
         let left = menu.msg_until - text::now();
         if left > 0.0 {
             deadline = deadline.min(now + Duration::from_secs_f64(left));
+        }
+        if menu.spinning {
+            deadline = deadline.min(now + crate::sidebar::SPIN_EVERY);
         }
         let msg = match queue.pop_front() {
             Some(m) => Some(m),
@@ -524,6 +556,9 @@ fn interactive(tmux: Tmux, client: String, tab: Tab) -> io::Result<()> {
                 if menu.handle(&keys, &mut live) {
                     return Ok(());
                 }
+                if menu.hurried(text::now()) {
+                    next_refresh = next_refresh.min(Instant::now() + FAST);
+                }
             }
             Some(Msg::Eof) => return Ok(()),
             Some(Msg::Peek(win, session, data)) => menu.peek_result(win, session, data),
@@ -540,7 +575,7 @@ fn interactive(tmux: Tmux, client: String, tab: Tab) -> io::Result<()> {
             } else {
                 src.core.snapshot = live.snap.clone(); // keep the last good frame
             }
-            next_refresh = Instant::now() + REFRESH;
+            next_refresh = Instant::now() + if menu.hurried(text::now()) { FAST } else { REFRESH };
         }
         // Input that arrived meanwhile was typed or clicked against the frame
         // still on screen: handle it before drawing a new one.
@@ -550,7 +585,9 @@ fn interactive(tmux: Tmux, client: String, tab: Tab) -> io::Result<()> {
         if queue.iter().any(|m| matches!(m, Msg::Input(_) | Msg::Eof)) {
             continue;
         }
-        draw(&mut term, &mut menu, &mut last)?;
+        if let Some(s) = &mut live.screen {
+            s.draw(&mut menu)?;
+        }
 
         // What the frame on screen wants captured.
         let w = menu.peek_want();

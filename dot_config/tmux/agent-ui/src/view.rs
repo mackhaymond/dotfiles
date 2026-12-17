@@ -402,6 +402,113 @@ pub struct Agent {
     /// ([`crate::tmux::Window::progress_hooked`]), so a missing report reads
     /// `?%` as on Claude Code ([`crate::progress::enforced`]).
     pub progress_hooked: bool,
+    /// `@tab_busy`: what a script says it is doing to this tab. Read it
+    /// through [`Agent::busy_at`], never alone (it goes stale).
+    pub busy: Option<Busy>,
+    /// What THIS sidebar just started on this tab, shown until the script's
+    /// own mark (or the result) is in. Set by the sidebar, never by a
+    /// snapshot.
+    pub local: Option<Verb>,
+    /// `@agent_born` of a tab whose agent has not shown up yet
+    /// ([`Agent::starting`]); None once anything else is known of it.
+    pub born: Option<i64>,
+}
+
+/// How long a `@tab_busy` mark counts, in seconds: past it the script that
+/// set it died. tab-busy-lib.sh's BUSY_TTL: keep the two the same.
+pub const BUSY_TTL: i64 = 45;
+/// A mark stamped further ahead than this (seconds) is junk, not clock skew.
+const BUSY_AHEAD: i64 = 5;
+/// How long a born tab may wait for its agent (the watcher's BIRTH_GRACE).
+pub const STARTING_FOR: i64 = 30;
+
+/// What is being done to a tab right now. The first eight are `@tab_busy`'s
+/// (tab-busy-lib.sh); the rest are the sidebar's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Parking,
+    Snoozing,
+    Closing,
+    Settling,
+    Sleeping,
+    Waking,
+    Moving,
+    Opening,
+    /// Born an agent, its agent not up yet ([`Agent::starting`]).
+    Starting,
+    /// A permission prompt being answered from its card.
+    Allowing,
+    Denying,
+}
+
+impl Verb {
+    /// The words `@tab_busy` takes.
+    const MARKS: [(&'static str, Verb); 8] = [
+        ("parking", Verb::Parking), ("snoozing", Verb::Snoozing), ("closing", Verb::Closing), ("settling", Verb::Settling),
+        ("sleeping", Verb::Sleeping), ("waking", Verb::Waking), ("moving", Verb::Moving), ("opening", Verb::Opening),
+    ];
+
+    /// As a row says it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Verb::Parking => "parking…",
+            Verb::Snoozing => "snoozing…",
+            Verb::Closing => "closing…",
+            Verb::Settling => "settling…",
+            Verb::Sleeping => "sleeping…",
+            Verb::Waking => "waking…",
+            Verb::Moving => "moving…",
+            Verb::Opening => "opening…",
+            Verb::Starting => "starting…",
+            Verb::Allowing => "allowing…",
+            Verb::Denying => "denying…",
+        }
+    }
+}
+
+/// One `@tab_busy` mark: the verb and when it was set (epoch seconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy {
+    pub verb: Verb,
+    pub at: i64,
+}
+
+impl Busy {
+    /// `"<verb> <epoch>"`; None for anything else (an unknown verb, no
+    /// stamp, words after it).
+    pub fn parse(raw: &str) -> Option<Busy> {
+        let mut f = raw.split_whitespace();
+        let (verb, at) = (f.next()?, f.next()?);
+        if f.next().is_some() || !at.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let verb = Verb::MARKS.iter().find(|(w, _)| *w == verb)?.1;
+        Some(Busy { verb, at: at.parse().ok()? })
+    }
+
+    /// Still counts at `now`: set within [`BUSY_TTL`], not in the future.
+    pub fn live(self, now: f64) -> bool {
+        let age = now.floor() as i64 - self.at;
+        (-BUSY_AHEAD..BUSY_TTL).contains(&age)
+    }
+
+    /// What this mark says is being done at `now`, THE rule (a row's word, a
+    /// park's check): while it is [`Busy::live`], and `waking` only while the
+    /// tab is `asleep` (nobody clears that mark: the agent coming up ends it).
+    pub fn verb_at(self, now: f64, asleep: bool) -> Option<Verb> {
+        (self.live(now) && (self.verb != Verb::Waking || asleep)).then_some(self.verb)
+    }
+}
+
+/// ASLEEP ([`Agent::asleep`]), from the window's own options.
+fn asleep(w: &Window) -> bool {
+    !w.state.is_empty() && agent_state::verdict::asleep_dormant(&w.rec)
+}
+
+/// What a script's own mark says is being done to window `w` at `now`
+/// ([`Busy::verb_at`]), as its row says it.
+pub fn marked(w: &Window, now: f64) -> Option<Verb> {
+    w.tab_busy.and_then(|b| b.verb_at(now, asleep(w)))
 }
 
 /// What an ex-child's card says once its parent's agent is gone
@@ -592,12 +699,31 @@ impl Agent {
             orphan: text::sanitize(&w.kid_orphan),
             away: None,
             back: w.snooze_back.filter(|_| w.child.is_empty()),
-            asleep: !w.state.is_empty() && agent_state::verdict::asleep_dormant(&w.rec),
+            asleep: asleep(w),
             progress: w.progress.clone(),
             turn_start: w.turn_start,
             kids_progress: None,
             progress_hooked: w.progress_hooked,
+            busy: w.tab_busy,
+            local: None,
+            born: w.born.filter(|_| cat == Some(Cat::Idle) && !w.in_flight()),
         }
+    }
+
+    /// What is being done to this tab at `now`, or None: the script's mark
+    /// while it counts ([`Busy::verb_at`]), else what this sidebar just asked
+    /// for, else an agent still [`Agent::starting`]. It beats every state a
+    /// row can show.
+    pub fn busy_at(&self, now: f64) -> Option<Verb> {
+        let mark = self.busy.and_then(|b| b.verb_at(now, self.asleep));
+        mark.or(self.local).or_else(|| self.starting(now).then_some(Verb::Starting))
+    }
+
+    /// Born an agent ([`Agent::born`]) under [`STARTING_FOR`] ago and
+    /// nothing known of it since: idle, not asleep. Any real state wins.
+    pub fn starting(&self, now: f64) -> bool {
+        let fresh = |t: i64| (-BUSY_AHEAD..STARTING_FOR).contains(&(now.floor() as i64 - t));
+        !self.asleep && self.cat == Some(Cat::Idle) && self.born.is_some_and(fresh)
     }
 
     /// Its % done cell at `now` ([`crate::progress::cell`]): by its state,
@@ -2171,6 +2297,52 @@ mod tests {
             "\x1fclient\x1f/dev/ttys999\x1f@2\x1fmain".into(),
         ];
         Snapshot::parse(&rows.join("\n"))
+    }
+
+    /// `@tab_busy`: `<verb> <epoch>` and nothing else, the contract's eight
+    /// verbs, live for [`BUSY_TTL`] (tab-busy-lib.sh's own number).
+    #[test]
+    fn tab_busy_parses_and_expires() {
+        for (raw, verb) in [("parking", Verb::Parking), ("snoozing", Verb::Snoozing), ("closing", Verb::Closing), ("settling", Verb::Settling),
+            ("sleeping", Verb::Sleeping), ("waking", Verb::Waking), ("moving", Verb::Moving), ("opening", Verb::Opening)] {
+            assert_eq!(Busy::parse(&format!("{raw} 1000")), Some(Busy { verb, at: 1000 }));
+            assert_eq!(verb.word(), format!("{raw}…"));
+        }
+        for junk in ["", "parking", "parking soon", "parking -5", "parking 1000 x", "exploding 1000", "starting 1000", "allowing 1000", "1000 parking"] {
+            assert_eq!(Busy::parse(junk), None, "{junk:?}");
+        }
+        let b = Busy::parse("parking 1000").unwrap();
+        for (now, live) in [(1000.0, true), (1044.9, true), (1045.0, false), (9999.0, false), (996.0, true), (990.0, false)] {
+            assert_eq!(b.live(now), live, "{now}");
+        }
+        let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/tab-busy-lib.sh");
+        if let Ok(lib) = std::fs::read_to_string(lib) {
+            assert!(lib.lines().any(|l| l == format!("BUSY_TTL={BUSY_TTL}")), "tab-busy-lib.sh's BUSY_TTL");
+        }
+    }
+
+    /// [`Agent::busy_at`] over every state; `waking` only while asleep;
+    /// STARTING only for an idle tab born under 30 s ago.
+    #[test]
+    fn busy_beats_states_and_starting_yields_to_them() {
+        let agent = |set: &[(&str, &str)]| Agent::from_window(&Window::parse(&row("main", 1, "@1", set)).unwrap(), false, None, 1000.0);
+        for st in ["running", "needs-input", "failed", "done", "idle", ""] {
+            assert_eq!(agent(&[("state", st), ("tab_busy", "closing 999")]).busy_at(1000.0), Some(Verb::Closing), "{st}");
+        }
+        let waking = |set: &[(&str, &str)]| agent(&[&[("state", "idle"), ("kind", "claude"), ("tab_busy", "waking 999")], set].concat());
+        assert_eq!(waking(&[("asleep", "900 claude sid")]).busy_at(1000.0), Some(Verb::Waking));
+        assert_eq!(waking(&[]).busy_at(1000.0), None, "awake: the mark means nothing");
+        let born = |st: &str, at: &str| agent(&[("state", st), ("kind", "claude"), ("born", at)]);
+        assert_eq!(born("idle", "990").busy_at(1000.0), Some(Verb::Starting));
+        assert_eq!(born("idle", "990").busy_at(1020.0), None, "past its grace");
+        assert_eq!((born("idle", "").busy_at(1000.0), born("idle", "junk").busy_at(1000.0)), (None, None));
+        for st in ["running", "needs-input", "failed", "done"] {
+            assert_eq!(born(st, "990").busy_at(1000.0), None, "{st} wins");
+        }
+        // This sidebar's own word: under a script's mark, over nothing.
+        let mut a = agent(&[("state", "idle"), ("tab_busy", "snoozing 999")]);
+        a.local = Some(Verb::Parking);
+        assert_eq!((a.busy_at(1000.0), a.busy_at(1100.0)), (Some(Verb::Snoozing), Some(Verb::Parking)));
     }
 
     fn build(client: Option<&str>) -> ViewModel {

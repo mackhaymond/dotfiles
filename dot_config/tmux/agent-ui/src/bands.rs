@@ -517,6 +517,8 @@ pub fn dormant_eligible(sp: &Space, o: BandOpts) -> bool {
         && unprompted(sp.thread_at, o.now).is_some_and(|q| q >= o.fold_after)
         // (A window back from a snooze wants to be seen: [`listed_back`].)
         && listed_back(sp, o.shells) == 0
+        // (Nor one with a tab being parked, opened, ...: its row says so.)
+        && !sp.agents.iter().chain(&sp.plain).any(|a| a.busy_at(o.now).is_some())
         // (An agent with UNSAVED WORK keeps its card: the layout's `aged`.)
         && !sp.agents.iter().any(|a| a.stale(o.now, o.stale_after) == Some(Stale::Unsaved))
 }

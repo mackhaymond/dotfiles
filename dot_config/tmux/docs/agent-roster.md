@@ -2133,6 +2133,39 @@ desk tab that is asleep is closed by desk-sweep's usual idle rules (its
 prompt-box check is skipped: the viewer has none, and a sleeping tab has no
 draft by construction).
 
+### Instant feedback (`@tab_busy`, `Agent::busy_at`, `App::handle_with`)
+
+What is being done to a tab shows on its row from the next frame on.
+
+- **The mark.** Scripts set the window option `@tab_busy` = `<verb> <epoch>`
+  (`scripts/tab-busy-lib.sh`: parking, snoozing, closing, settling, sleeping,
+  waking, moving, opening) and clear it. The snapshot carries it
+  (`view::Busy`); an unknown verb, a mark 45 s old (`BUSY_TTL`, the library's
+  own number) or one stamped over 5 s ahead is none, so a dead script never
+  sticks. `waking` counts only while `@agent_asleep` is set: nobody clears it.
+- **Starting.** An idle tab with `@agent_born` under 30 s old reads
+  `starting…`; any real state beats it. The watcher unsets the option within
+  a second of the agent's process showing up and posts no notice, so the
+  sidebar refreshes every second while a tab is starting.
+- **Drawing.** Spinner and verb (`⠋ parking…`) in lavender (`BUSY_HUE`) in
+  place of the state word, over every state, on agents, NEEDS YOU cards (no
+  answer chips meanwhile), shells, children and their strip; a desk row shows
+  the glyph alone. Compact puts the verb for the title and its cap pulses, as
+  it does in the rail. No idle, dormant or desk fold holds a busy tab. A mark
+  that lapses needs no notice: the row's own spinner ticks draw that frame.
+- **Presses.** `handle_with` draws one frame before anything that can block:
+  the pressed row lifted or chip inverted (`layout::press`), or `parking…` on
+  a right-clicked row (`App::local`). That row keeps this sidebar's word for
+  1.5 s at most (`PARK_ACK`), then shows stash.sh's own mark; the mark gone
+  with the tab still there is a refusal, and the row is its state again. A
+  right-click on a tab already on its way only says so (`already closing…`);
+  a left click still goes to it.
+- **Answers** run on a thread of their own: the card says `allowing…` /
+  `denying…`, and takes no second answer, until the prompt is gone or the
+  refusal is said. A closing sidebar waits for one still out, 2 s at most
+  (`App::finish_answers`). After a click on the pause banner its files are read on
+  the spinner's ticks until it moves (6 s at most).
+
 ### Dormant spaces (`layout.rs` "Dormant spaces", `sidebar/fold.rs`)
 
 State and recency fold the agents section, not only row pressure

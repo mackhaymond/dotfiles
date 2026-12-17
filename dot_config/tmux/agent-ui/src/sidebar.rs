@@ -486,6 +486,64 @@ pub fn diff_command(tmux: &Tmux, client: Option<&str>, exe: Option<&std::path::P
 /// before the footer stops tracking it.
 const PARK_WATCH: f64 = 15.0;
 
+/// How long a right-clicked row says `parking…` on this sidebar's word alone:
+/// stash.sh marks the tab itself first thing (`@tab_busy`), and from then on
+/// its mark is what shows (and its clearing it a refusal). Longer with no
+/// mark: it refused between two snapshots, or never ran.
+const PARK_ACK: Duration = Duration::from_millis(1500);
+/// How long an answered card keeps `allowing…` once the answer went out, for
+/// the snapshot that takes the card away.
+const ANSWER_SETTLE: Duration = Duration::from_secs(1);
+/// How long a closing sidebar waits for the answers still out
+/// ([`App::finish_answers`]): past a Codex deny's 1.6 s.
+const ANSWER_GRACE: Duration = Duration::from_secs(2);
+/// No answer runs longer (a thread that died never holds its card).
+const ANSWER_MAX: Duration = Duration::from_secs(30);
+/// How long after a resume or void click the banner's files are read again
+/// every [`SPIN_EVERY`] (the script posts no notice).
+const PAUSE_POLL: Duration = Duration::from_secs(6);
+/// The refresh while a tab is `starting…`: its agent showing up posts no
+/// notice (the watcher unsets `@agent_born` within a second of it).
+const STARTING_TICK: Duration = Duration::from_secs(1);
+
+/// A right-click park in flight ([`App::check_park`]).
+#[derive(Debug, Clone)]
+struct Parking {
+    win: String,
+    label: String,
+    /// When it was asked for, and when to stop watching (epoch seconds).
+    asked: f64,
+    until: f64,
+    /// A snapshot showed the script's own mark on the tab.
+    marked: bool,
+}
+
+/// What this sidebar just started on a tab ([`crate::view::Agent::local`]),
+/// shown at once and until `until` at the latest.
+#[derive(Debug, Clone)]
+struct Local {
+    win: String,
+    verb: crate::view::Verb,
+    at: Instant,
+    until: Instant,
+    /// An answer: the prompt it is for ([`crate::answer::prompt_key`]).
+    prompt: Option<String>,
+}
+
+/// The footer for a right-click on a tab that is already on its way.
+fn already(v: crate::view::Verb) -> String {
+    format!("already {}", v.word())
+}
+
+/// How an answer went: its window and prompt ([`Local`]), what to say.
+type Answered = (String, String, Result<String, String>);
+
+/// The targets a press draws a PRESSED frame for, before anything is run:
+/// all but the ones that only change this sidebar's own next frame.
+fn presses(t: &Target) -> bool {
+    !matches!(t, Target::Kids(_) | Target::Void)
+}
+
 /// The click targets a left press trusts only once they have settled
 /// under the pointer ([`crate::answer::Arrivals`]): an answer chip (it
 /// types into an agent), a diff badge (it opens a popup), the pause
@@ -694,9 +752,21 @@ struct App {
     last_act: Option<Target>,
     /// The last right-click park asked for, (window id, session).
     last_park: Option<(String, String)>,
-    /// A park in flight: (window id, label, give up at). Once a snapshot
-    /// shows the window in the stash, the footer says `parked <label>`.
-    parking: Option<(String, String, f64)>,
+    /// A park in flight: once a snapshot shows the window in the stash, the
+    /// footer says `parked <label>`.
+    parking: Option<Parking>,
+    /// What this sidebar just started on which tabs ([`Local`]).
+    local: Vec<Local>,
+    /// The press being acted on and its row: drawn pressed
+    /// ([`layout::press`]) until the act returns.
+    pressed: Option<(Target, u16)>,
+    /// The answers' results, from their threads.
+    answers: (std::sync::mpsc::Sender<Answered>, std::sync::mpsc::Receiver<Answered>),
+    /// How many answers are out.
+    answering: usize,
+    /// A resume or void was clicked: read the pause files until then, or
+    /// until the phase is no longer this one.
+    pause_poll: Option<(Instant, Option<pause::Phase>)>,
     /// Roster.say: the footer message and when it expires.
     msg: Option<(String, f64)>,
     /// display-popup clients, reaped on refresh (Strip.children).
@@ -865,6 +935,11 @@ impl App {
             last_act: None,
             last_park: None,
             parking: None,
+            local: Vec::new(),
+            pressed: None,
+            answers: std::sync::mpsc::channel(),
+            answering: 0,
+            pause_poll: None,
             msg: None,
             children: Vec::new(),
             reader: input::Reader::default(),
@@ -1048,6 +1123,129 @@ impl App {
         }
     }
 
+    /// The banner's click ran `line`: watch the pause files closely for a
+    /// while ([`PAUSE_POLL`]).
+    fn pause_acted(&mut self, line: String) {
+        self.pause_ran = Some(line);
+        self.pause_poll = Some((Instant::now() + PAUSE_POLL, self.pause_phase.clone()));
+    }
+
+    /// When the pause files are due a read after a click on the banner; None
+    /// once the banner moved or [`PAUSE_POLL`] is over.
+    fn pause_due(&mut self, now: Instant) -> Option<Instant> {
+        if self.pause_poll.as_ref().is_some_and(|(until, was)| now >= *until || self.pause_phase != *was) {
+            self.pause_poll = None;
+        }
+        self.pause_poll.as_ref().map(|_| now + SPIN_EVERY)
+    }
+
+    /// Show `verb` on `win` from the next frame on, for `dur` at most.
+    fn mark_local(&mut self, win: &str, verb: crate::view::Verb, dur: Duration, prompt: Option<String>) {
+        let at = Instant::now();
+        self.local.retain(|l| l.win != win);
+        self.local.push(Local { win: win.into(), verb, at, until: at + dur, prompt });
+        self.apply_local();
+    }
+
+    fn unmark_local(&mut self, win: &str) {
+        self.local.retain(|l| l.win != win);
+        self.apply_local();
+    }
+
+    /// The marks still in force, on every row of the view (a lapsed one's
+    /// row goes back to its state: its spinner's ticks draw that frame).
+    fn apply_local(&mut self) {
+        let now = Instant::now();
+        self.local.retain(|l| l.until > now);
+        let local = &self.local;
+        let of = |a: &mut crate::view::Agent, win: &str| a.local = local.iter().find(|l| l.win == win).map(|l| l.verb);
+        for a in self.view.spaces.iter_mut().flat_map(|s| s.agents.iter_mut().chain(s.plain.iter_mut())) {
+            let win = a.window_id.clone();
+            of(a, &win);
+        }
+        for n in &mut self.view.needs {
+            let win = n.target().window_id.clone();
+            of(&mut n.agent, &win);
+            n.via.iter_mut().for_each(|k| of(k, &win));
+        }
+    }
+
+    /// What is already being done to `win`, as its row says it: by a script's
+    /// own mark ([`crate::view::marked`]), else by this sidebar.
+    fn marked_busy(&self, win: &str) -> Option<crate::view::Verb> {
+        let mark = self.core.snapshot.rows(win).next().and_then(|w| crate::view::marked(w, text::now()));
+        mark.or_else(|| self.local.iter().find(|l| l.win == win && l.until > Instant::now()).map(|l| l.verb))
+    }
+
+    /// A perm card's chip: the answer runs on a thread of its own (Codex
+    /// takes up to 1.6 s: its next prompt is waited for), the card saying
+    /// `allowing…` meanwhile; [`App::take_answers`] says how it went. One at
+    /// a time per window. It answers only the prompt the card showed, checked
+    /// again at the send, so a late one never reaches another prompt.
+    fn answer(&mut self, win: &str, allow: bool, prompt: &str) {
+        if self.local.iter().any(|l| l.win == win && l.prompt.is_some()) {
+            return;
+        }
+        let (v, verb) = match allow {
+            true => (crate::answer::Verdict::Allow, crate::view::Verb::Allowing),
+            false => (crate::answer::Verdict::Deny, crate::view::Verb::Denying),
+        };
+        self.mark_local(win, verb, ANSWER_MAX, Some(prompt.into()));
+        self.answering += 1;
+        let (actions, snap, tx) = (self.actions.clone(), self.core.snapshot.clone(), self.answers.0.clone());
+        let (win, prompt) = (win.to_string(), prompt.to_string());
+        std::thread::spawn(move || {
+            // (A panic still reports: an answer never in would keep the loop
+            // on the spinner's ticks for good.)
+            let run = std::panic::AssertUnwindSafe(|| crate::answer::answer(&actions, &snap, &win, v, Some(&prompt)));
+            let r = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("couldn't answer".into()));
+            let _ = tx.send((win, prompt, r));
+        });
+    }
+
+    /// The answers that are in: said, and a refused one's card back as it was
+    /// at once. One that went out keeps its word until a snapshot shows the
+    /// prompt gone ([`App::settle_answers`]), [`ANSWER_SETTLE`] at most.
+    fn take_answers(&mut self) {
+        while let Ok((win, prompt, r)) = self.answers.1.try_recv() {
+            // (That prompt's card only: the tab may be on its next one.)
+            let its = |l: &Local| l.win == win && l.prompt.as_ref() == Some(&prompt);
+            self.answering = self.answering.saturating_sub(1);
+            match r {
+                Ok(m) => {
+                    self.say(m);
+                    let until = Instant::now() + ANSWER_SETTLE;
+                    self.local.iter_mut().filter(|l| its(l)).for_each(|l| l.until = until);
+                }
+                Err(m) => {
+                    self.say(m);
+                    self.local.retain(|l| !its(l));
+                    self.apply_local();
+                }
+            }
+        }
+    }
+
+    /// The sidebar is closing: wait for the answers still out, `max` at most.
+    /// The process ending would cut one short, before its key went or (a
+    /// Codex deny) before the prompt it leaves is dealt with.
+    fn finish_answers(&mut self, max: Duration) {
+        let end = Instant::now() + max;
+        while self.answering > 0 && self.answers.1.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok() {
+            self.answering -= 1;
+        }
+    }
+
+    /// After a snapshot: an answered card whose prompt is gone, or another
+    /// one now, says so itself.
+    fn settle_answers(&mut self) {
+        let view = &self.view;
+        let up = |l: &Local| {
+            view.needs.iter().map(crate::view::Need::target).any(|a| a.window_id == l.win && crate::answer::answerable(a) && Some(crate::answer::prompt_key(a)) == l.prompt)
+        };
+        self.local.retain(|l| l.prompt.is_none() || up(l));
+    }
+
     /// Re-read the pause state (two stats; a file parsed only when it
     /// changed) against the last snapshot's windows.
     fn check_pause(&mut self) {
@@ -1196,6 +1394,8 @@ impl App {
         self.open.reload();
         self.open.apply(&mut view);
         self.view = view;
+        self.settle_answers();
+        self.apply_local();
         if !writes.is_empty() {
             crate::menu::store_keys(&self.core.tmux, writes);
         }
@@ -1339,39 +1539,73 @@ impl App {
     /// A one-pane agent tab is parked by closing it into a stashed entry
     /// (`closed-tabs.sh close --pin`): its window is gone and an entry was
     /// stashed since the park was asked for.
+    ///
+    /// The row itself: `parking…` on this sidebar's word ([`PARK_ACK`]) until
+    /// the script's own mark is in, then on that mark. The tab still there
+    /// with that mark cleared is a refusal: the row is its state again, and
+    /// the `parking …` note goes.
     fn check_park(&mut self) {
-        let Some((win, label, until)) = self.parking.clone() else { return };
-        let asked = until - PARK_WATCH - 1.0;
+        let Some(p) = self.parking.clone() else { return };
+        let row = self.core.snapshot.rows(&p.win).next();
         let stashed = || {
-            self.core.snapshot.rows(&win).next().is_none()
-                && self.core.stashed.cached().iter().any(|e| e.stashed_ts.is_some_and(|t| t as f64 >= asked))
+            row.is_none() && self.core.stashed.cached().iter().any(|e| e.stashed_ts.is_some_and(|t| t as f64 >= p.asked - 1.0))
         };
-        if self.core.snapshot.row_in(&win, HOLD).is_some() || stashed() {
+        if self.core.snapshot.row_in(&p.win, HOLD).is_some() || stashed() {
             self.parking = None;
-            self.say(format!("parked {label}"));
-        } else if text::now() > until {
+            self.unmark_local(&p.win);
+            self.say(format!("parked {}", p.label));
+        } else if row.is_some_and(|w| crate::view::marked(w, text::now()).is_some()) {
+            self.parking = Some(Parking { marked: true, ..p.clone() });
+            self.unmark_local(&p.win);
+        } else if p.marked && row.is_some() {
+            self.parking = None;
+            let note = [format!("parking {}…", p.label), already(crate::view::Verb::Parking)];
+            self.msg = self.msg.take().filter(|(m, _)| !note.contains(m));
+        } else if text::now() > p.until {
             self.parking = None;
         }
+    }
+
+    /// `t`'s row says `parking…` from the next frame on, before anything is
+    /// run; false (and nothing shown) for a tab [`App::park`] refuses itself.
+    fn mark_park(&mut self, t: &Target) -> bool {
+        let Target::Go { win, session } = t else { return false };
+        let ok = |w: &crate::tmux::Window| w.session != HOLD && !w.is_pending() && crate::actions::park_refusal(w, "park").is_ok();
+        if self.marked_busy(win).is_some() || !self.core.snapshot.row_in(win, session).is_some_and(ok) {
+            return false;
+        }
+        self.mark_local(win, crate::view::Verb::Parking, PARK_ACK, None);
+        true
     }
 
     /// A right-click on an agent row or NEEDS YOU card: park that window
     /// (`stash.sh stash <win>`, which records @stash_origin, so unparking
     /// puts it back in its space). The move fires tmux's window-unlinked
-    /// hook, whose agent-state notice redraws every sidebar at once.
-    fn park(&mut self, t: &Target) {
+    /// hook, whose agent-state notice redraws every sidebar at once. A tab
+    /// already being parked, closed, ... (`marked`: not by this very press,
+    /// [`App::mark_park`]) is left to that, and says so.
+    fn park(&mut self, t: &Target, marked: bool) {
         let Target::Go { win, session } = t else { return };
         // A pending space's claude has no space to come back to: nothing.
         if self.core.snapshot.row_in(win, session).is_some_and(crate::tmux::Window::is_pending) {
             return;
         }
         self.last_park = Some((win.clone(), session.clone()));
+        if let Some(v) = self.marked_busy(win).filter(|_| !marked) {
+            self.say(already(v));
+            return;
+        }
         match self.actions.park(&self.core.snapshot, win, session) {
             Ok(m) => {
                 let label = self.core.snapshot.row_in(win, session).map(|w| w.label.clone()).unwrap_or_default();
-                self.parking = Some((win.clone(), label, text::now() + PARK_WATCH));
+                let asked = text::now();
+                self.parking = Some(Parking { win: win.clone(), label, asked, until: asked + PARK_WATCH, marked: false });
                 self.say(m);
             }
-            Err(m) => self.say(m),
+            Err(m) => {
+                self.unmark_local(win);
+                self.say(m);
+            }
         }
     }
 
@@ -1423,7 +1657,11 @@ impl App {
     /// and Option-Shift-V (ESC V: the scope) are the keys the sidebar keeps.
     /// They are never forwarded, but focus still goes back; they act after
     /// that, in the order typed, so their message is the one shown.
-    fn handle(&mut self, data: &[u8]) {
+    ///
+    /// `show` draws a frame: called once, before anything that can block (the
+    /// focus hand-back, a tmux call, a popup), with the press on screen
+    /// ([`App::pressed`], or a right-clicked row's `parking…`).
+    fn handle_with(&mut self, data: &[u8], show: &mut dyn FnMut(&mut App)) {
         let mut inp = self.reader.feed(data);
         let (stray, toggles) = take_scope_keys(&inp.stray);
         inp.stray = stray;
@@ -1443,8 +1681,15 @@ impl App {
             // A row that only just moved under the pointer (the jump, the
             // park and the pin alike): the press was most likely aimed at
             // what was there before.
+            // (The second click of a double on an answer chip: the card has
+            // taken the chip's cells meanwhile, and must not be gone to.)
+            let answered = |t: &Target| {
+                let win = if let Target::Go { win, .. } | Target::Answer { win, .. } = t { win } else { return false };
+                self.local.iter().any(|l| l.win == *win && l.prompt.is_some() && l.at.elapsed() < crate::answer::SETTLE)
+            };
             let moved = |t: &Option<Target>| t.as_ref().is_some_and(|t| navigates(t) && self.moved_here(x, y, t, now));
             match m.b {
+                0 if t.as_ref().is_some_and(answered) => {}
                 // A chip that only just arrived under the pointer: the click
                 // was most likely aimed at what was there before.
                 // (A diff badge too: it opens a popup.)
@@ -1453,7 +1698,7 @@ impl App {
                 }
                 0 if moved(&t) => (act, unsettled) = (None, true),
                 // (An earlier refused press in this read keeps its word.)
-                0 => act = t,
+                0 => act = t.map(|t| (t, y)),
                 // A plain right press (SGR button 2; WezTerm has no right-click
                 // binding of its own, so it reaches a mouse-reporting pane):
                 // park, on an agent row or card only (its diff badge too).
@@ -1474,11 +1719,16 @@ impl App {
                     if m.b == 2 {
                         park = card;
                     } else {
-                        pin = card;
+                        pin = card.map(|t| (t, y));
                     }
                 }
                 _ => {} // a modifier held: focus only
             }
+        }
+        let parks = park.as_ref().is_some_and(|t| self.mark_park(t));
+        self.pressed = act.clone().filter(|(t, _)| presses(t)).or_else(|| pin.clone());
+        if parks || self.pressed.is_some() {
+            show(self);
         }
         if focus {
             self.focus_back(&inp.stray);
@@ -1486,13 +1736,13 @@ impl App {
         if unsettled {
             self.say("that card just moved · click again");
         }
-        if let Some(t) = act {
+        if let Some((t, _)) = act {
             self.click(t);
         }
         if let Some(t) = park {
-            self.park(&t);
+            self.park(&t, parks);
         }
-        if let Some(t) = pin {
+        if let Some((t, _)) = pin {
             self.pin(&t);
         }
         for k in toggles {
@@ -1502,6 +1752,7 @@ impl App {
                 self.toggle_scope();
             }
         }
+        self.pressed = None;
     }
 
     /// Option-V: flip the body's view (inbox ↔ by space) and persist it
@@ -1616,9 +1867,7 @@ impl App {
             // A perm card's chip: answer the prompt it showed, where it is
             // (no move). answer() discharges the window itself
             // (clear-current), whose state notice redraws the card away.
-            let v = if *allow { crate::answer::Verdict::Allow } else { crate::answer::Verdict::Deny };
-            let r = crate::answer::answer(&self.actions, &self.core.snapshot, win, v, Some(prompt));
-            self.say(r.unwrap_or_else(|e| e));
+            self.answer(win, *allow, prompt);
             return;
         }
         if let Target::LimitResume(win) = &t {
@@ -1720,7 +1969,7 @@ impl App {
                 // binding): its popup on this client. `resume` does nothing
                 // when nothing is saved, so a stale banner never pauses.
                 self.void = None;
-                self.pause_ran = Some(self.actions.resume_paused(&client));
+                self.pause_acted(self.actions.resume_paused(&client));
                 self.say("resuming the paused agents…");
                 Ok(false)
             }
@@ -1733,7 +1982,7 @@ impl App {
                     return;
                 }
                 self.void = None;
-                self.pause_ran = Some(self.actions.void_paused(&client));
+                self.pause_acted(self.actions.void_paused(&client));
                 self.say("voiding the pause…");
                 Ok(false)
             }
@@ -1760,10 +2009,13 @@ impl App {
     /// The safety-net poll interval ([`TICK`] / [`FALLBACK`]).
     ///
     /// After a failed snapshot ([`App::stale`]) the fast tick, so the
-    /// sidebar catches up as soon as tmux answers again.
+    /// sidebar catches up as soon as tmux answers again. While a tab is
+    /// `starting…` (30 s at most), [`STARTING_TICK`].
     fn cadence(&self) -> Duration {
         if self.notices.fd().is_none() || self.stale {
             TICK
+        } else if self.view.agents().any(|a| a.starting(text::now())) {
+            STARTING_TICK
         } else {
             FALLBACK
         }
@@ -1802,6 +2054,7 @@ impl App {
     /// buffer is what is on screen.
     fn paint(&mut self, term: &mut Terminal<CrosstermBackend<Stdout>>, width: u16, height: u16) -> io::Result<()> {
         let now = text::now();
+        self.apply_local();
         let msg = self.msg.as_ref().filter(|(_, until)| *until > now).map(|(m, _)| m.clone());
         let spin = self.spin_at(Instant::now());
         // A cell's pixels, for the meters' pictures: the full sidebar only,
@@ -1824,6 +2077,9 @@ impl App {
         let frame = layout(&self.view, width, height, &opts);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         layout::paint(&frame, &mut buf);
+        if let Some((t, y)) = &self.pressed {
+            layout::press(&frame, &mut buf, t, *y);
+        }
         // The meters' pictures ([`meter`]): where they sit (the frame's
         // size and the cell's pixels with it) and what they show. Moved,
         // gone or new: the old pictures' cells are written again (from the
@@ -1963,6 +2219,13 @@ impl App {
             if let Some(i) = self.insights_due(now) {
                 wake = wake.min(i);
             }
+            // Only while an answer is out, or the banner was just clicked.
+            if self.answering > 0 {
+                wake = wake.min(now + SPIN_EVERY);
+            }
+            if let Some(p) = self.pause_due(now) {
+                wake = wake.min(p);
+            }
             let fds = [
                 self.notices.fd(),
                 self.watch.as_ref().map(term::ProcWatch::fd),
@@ -2006,8 +2269,12 @@ impl App {
                         None => return Ok(()),
                     }
                 }
-                self.handle(&data);
+                // (A failed draw fails again below, and ends the loop there.)
+                self.handle_with(&data, &mut |a| {
+                    let _ = a.draw(term);
+                });
             }
+            self.take_answers();
             let now = Instant::now();
             if now >= next || due.is_some_and(|d| now >= d) {
                 self.refresh();
@@ -2018,8 +2285,9 @@ impl App {
                 self.poll_key_table(now);
                 // A press in flight lands only in its files (the script
                 // posts no notice per delivery): re-stat them on the
-                // spinner's ticks until it is done.
-                if self.pause_phase.as_ref().is_some_and(pause::Phase::in_flight) {
+                // spinner's ticks until it is done. (So does a click on the
+                // banner: [`App::pause_due`].)
+                if self.pause_poll.is_some() || self.pause_phase.as_ref().is_some_and(pause::Phase::in_flight) {
                     self.check_pause();
                 }
                 self.take_insights();
@@ -2082,7 +2350,7 @@ fn live(tmux: Tmux, args: &[String]) -> io::Result<()> {
     // In the registry (status line hidden) from here until every exit path
     // drops the guard: a normal return, the never-alone exit, SIGHUP/SIGTERM
     // (the loop returns), an error, or a panic unwinding.
-    let _open = Open::new(Registry::new(&tmux), arg_after(args, "--client"));
+    let open = Open::new(Registry::new(&tmux), arg_after(args, "--client"));
     app.registry = Some(Registry::new(&tmux));
     let mut out = io::stdout();
     out.write_all(wezterm::strip_marker().as_bytes())?;
@@ -2103,6 +2371,10 @@ fn live(tmux: Tmux, args: &[String]) -> io::Result<()> {
     let _ = out.flush();
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = ran; // the pane went away: nothing left to report to
+    // Every way out of the loop comes by here, off the registry and the
+    // screen first.
+    drop(open);
+    app.finish_answers(ANSWER_GRACE);
     Ok(())
 }
 
@@ -2657,6 +2929,13 @@ mod tests {
     /// An App over a tmux socket that does not exist (no command here can
     /// start a server) and no client (so no action runs: click() says "no
     /// tmux client"), showing an empty 34x30 frame.
+    impl App {
+        /// [`App::handle_with`], nothing drawn.
+        fn handle(&mut self, data: &[u8]) {
+            self.handle_with(data, &mut |_| {});
+        }
+    }
+
     fn app() -> App {
         let tmux = Tmux::with_socket(Some(Socket::Name(format!("agentui-u3-none-{}", std::process::id()))));
         let link = WeztermLink::new("/nonexistent/wezterm".into(), None, None, None);
@@ -2886,6 +3165,230 @@ mod tests {
         a.handle(b"\x1b[<2;3;30M\x1b[<2;3;30m");
         a.handle(format!("\x1b[<18;{x};{y1}M").as_bytes());
         assert_eq!((a.focus_backs, a.last_park.clone(), a.last_act.clone()), (3, None, None));
+    }
+
+    /// One idle tab (@1, `more` set) and the client's @2, on screen; the cell
+    /// of @1's row.
+    fn one_tab(a: &mut App, more: &[(&str, &str)]) -> (u16, u16) {
+        set_tab(a, more);
+        a.shown = layout(&a.view, 34, 30, &Opts::default());
+        let y = a.shown.rows.iter().position(|r| r.text().contains("Quiet one")).unwrap();
+        (8, y as u16)
+    }
+
+    /// A snapshot lands: @1 with `more` set.
+    fn set_tab(a: &mut App, more: &[(&str, &str)]) {
+        let set = [&[("state", "idle"), ("summary", "Quiet one")], more].concat();
+        a.core.snapshot = Snapshot::parse(&[row("main", 1, "@1", &set), row("main", 2, "@2", &[]),
+            "\x1fclient\x1f/dev/ttys999\x1f@2\x1fmain".into()].join("\n"));
+        a.view = build_view(&mut a.core, Some("/dev/ttys999"), None).0;
+        a.apply_local();
+        a.check_park();
+    }
+
+    /// What @1's row says it is doing.
+    fn doing(a: &App) -> Option<crate::view::Verb> {
+        a.view.agents().find(|x| x.window_id == "@1").and_then(|x| x.busy_at(text::now()))
+    }
+
+    /// A right press: `parking…` is on screen BEFORE anything is run; a
+    /// second press while it shows runs nothing more.
+    #[test]
+    fn a_park_shows_before_it_runs() {
+        use crate::view::Verb;
+        let mut a = app();
+        let (x, y) = one_tab(&mut a, &[]);
+        let mut seen = Vec::new();
+        a.handle_with(press_at(2, x, y).as_bytes(), &mut |a| {
+            let row = layout(&a.view, 34, 30, &Opts::default()).rows.iter().any(|r| r.text().contains("parking…"));
+            seen.push((doing(a), row, a.focus_backs, a.last_park.is_some(), a.pressed.is_some()));
+        });
+        assert_eq!(seen, [(Some(Verb::Parking), true, 0, false, false)]);
+        assert!(a.parking.is_some() && doing(&a) == Some(Verb::Parking));
+        let asked = a.parking.as_ref().map(|p| p.asked);
+        a.handle(press_at(2, x, y).as_bytes());
+        assert_eq!(a.parking.as_ref().map(|p| p.asked), asked, "already on its way");
+        assert_eq!(a.msg.as_ref().map(|m| m.0.as_str()), Some("already parking…"));
+        // Refused here (it works): said, and the row never claims it.
+        let mut a = app();
+        let (x, y) = one_tab(&mut a, &[("state", "running")]);
+        let mut drawn = 0;
+        a.handle_with(press_at(2, x, y).as_bytes(), &mut |_| drawn += 1);
+        assert_eq!((drawn, doing(&a), a.parking.is_some()), (0, None, false));
+        assert!(a.msg.as_ref().is_some_and(|m| m.0.contains("can't park")), "{:?}", a.msg);
+    }
+
+    /// A wake leaves its mark behind: on the awake tab it means nothing, so a
+    /// right-click parks it. On one still asleep, or one a script is closing,
+    /// nothing is run and it says what is going on.
+    #[test]
+    fn a_stale_waking_mark_never_blocks_a_park() {
+        use crate::view::Verb;
+        let waking = format!("waking {}", text::now() as i64 - 5);
+        let closing = format!("closing {}", text::now() as i64 - 5);
+        let agent = [("kind", "claude"), ("tab_busy", waking.as_str())];
+        let mut a = app();
+        let (x, y) = one_tab(&mut a, &agent);
+        a.handle(press_at(2, x, y).as_bytes());
+        assert!(a.parking.is_some() && doing(&a) == Some(Verb::Parking));
+        // The old mark is not stash.sh's: nothing has taken over yet.
+        set_tab(&mut a, &agent);
+        assert!(a.parking.as_ref().is_some_and(|p| !p.marked) && doing(&a) == Some(Verb::Parking));
+        for (more, said) in [(vec![("kind", "claude"), ("asleep", "900 claude sid"), ("tab_busy", waking.as_str())], "already waking…"),
+            (vec![("kind", "claude"), ("tab_busy", closing.as_str())], "already closing…")] {
+            let mut a = app();
+            let (x, y) = one_tab(&mut a, &more);
+            a.handle(press_at(2, x, y).as_bytes());
+            assert_eq!((a.parking.is_some(), a.msg.as_ref().map(|m| m.0.as_str())), (false, Some(said)));
+        }
+    }
+
+    /// A tab being closed, parked, ... is still gone to by a left click.
+    #[test]
+    fn a_busy_tab_is_still_gone_to() {
+        let mut a = app();
+        let mark = format!("closing {}", text::now() as i64);
+        let (x, y) = one_tab(&mut a, &[("kind", "claude"), ("tab_busy", &mark)]);
+        assert!(a.shown.rows[usize::from(y)].text().contains("closing…"));
+        a.handle(press_at(0, x, y).as_bytes());
+        assert_eq!(a.last_act, Some(Target::Go { win: "@1".into(), session: "main".into() }));
+    }
+
+    /// A closing sidebar waits for the answer still out, not for ever, and
+    /// not at all with none.
+    #[test]
+    fn closing_waits_for_an_answer() {
+        let mut a = app();
+        let t = Instant::now();
+        a.finish_answers(Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_millis(100), "none out");
+        a.answering = 1;
+        let tx = a.answers.0.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = tx.send(("@1".into(), "p".into(), Ok("allowed".into())));
+        });
+        a.finish_answers(Duration::from_secs(5));
+        assert!(a.answering == 0 && (Duration::from_millis(100)..Duration::from_secs(4)).contains(&t.elapsed()));
+        late.join().unwrap();
+        a.answering = 1;
+        let t = Instant::now();
+        a.finish_answers(Duration::from_millis(100));
+        assert!((Duration::from_millis(100)..Duration::from_secs(2)).contains(&t.elapsed()), "bounded");
+    }
+
+    /// stash.sh's own mark takes over, and cleared with the tab still there
+    /// is its refusal: the row is itself again at once, the note gone. With
+    /// no mark ever seen, this sidebar's word lapses by itself.
+    #[test]
+    fn a_refused_park_clears() {
+        use crate::view::Verb;
+        let mut a = app();
+        let (x, y) = one_tab(&mut a, &[]);
+        a.handle(press_at(2, x, y).as_bytes());
+        let mark = format!("parking {}", text::now() as i64);
+        set_tab(&mut a, &[("tab_busy", &mark)]);
+        assert!(a.local.is_empty() && doing(&a) == Some(Verb::Parking), "the script's mark alone");
+        assert!(a.parking.as_ref().is_some_and(|p| p.marked) && a.msg.is_some());
+        set_tab(&mut a, &[]);
+        assert_eq!((doing(&a), a.parking.is_some(), a.msg.clone()), (None, false, None));
+        // No mark: until PARK_ACK, then the row is its state.
+        a.handle(press_at(2, x, y).as_bytes());
+        set_tab(&mut a, &[]);
+        assert_eq!(doing(&a), Some(Verb::Parking));
+        a.local[0].until = Instant::now();
+        a.apply_local();
+        assert_eq!(doing(&a), None);
+    }
+
+    /// Any left press draws its target pressed once, before the focus
+    /// hand-back and the act, and not after.
+    #[test]
+    fn a_press_is_drawn_before_it_acts() {
+        let mut a = app();
+        let (x, y) = one_tab(&mut a, &[]);
+        let t = Target::Go { win: "@1".into(), session: "main".into() };
+        let mut seen = Vec::new();
+        a.handle_with(press_at(0, x, y).as_bytes(), &mut |a| seen.push((a.pressed.clone(), a.focus_backs, a.last_act.clone())));
+        assert_eq!(seen, [(Some((t.clone(), y)), 0, None)]);
+        assert_eq!((a.pressed.clone(), a.last_act.clone()), (None, Some(t)));
+        // Nothing under it, or a family chip (its own next frame): none.
+        let mut drawn = 0;
+        a.handle_with(press_at(0, 0, 200).as_bytes(), &mut |_| drawn += 1);
+        assert_eq!(drawn, 0);
+        assert!(presses(&Target::Stash) && !presses(&Target::Kids("@1".into())));
+    }
+
+    /// An answer runs on its own thread: the card says `allowing…` at once,
+    /// a second click starts no second answer nor jumps to the tab, and a
+    /// refusal (here: no server) is said and gives the card back.
+    #[test]
+    fn an_answer_never_blocks_nor_doubles() {
+        use crate::view::Verb;
+        let mut a = app();
+        let ask = [("state", "needs-input"), ("kind", "claude"), ("detail_kind", "perm"), ("detail", "Bash ls"), ("since", "100 needs-input")];
+        one_tab(&mut a, &ask);
+        let (x, y) = (0..30u16).flat_map(|y| (0..34u16).map(move |x| (x, y)))
+            .find(|&(x, y)| matches!(a.shown.target(x, y), Some(Target::Answer { allow: true, .. }))).expect("a chip");
+        a.arrivals = Default::default();
+        a.show(a.shown.clone(), Instant::now() - Duration::from_secs(2));
+        a.handle(press_at(0, x, y).as_bytes());
+        let card = |a: &App| a.view.needs[0].agent.busy_at(text::now());
+        assert_eq!((a.answering, card(&a)), (1, Some(Verb::Allowing)));
+        a.last_act = None;
+        a.handle(press_at(0, x, y).as_bytes());
+        let after = layout(&a.view, 34, 30, &Opts::default());
+        assert!(matches!(after.target(x, y), Some(Target::Go { .. })), "the chip's cell is the card's now");
+        a.shown = after;
+        a.handle(press_at(0, x, y).as_bytes());
+        assert_eq!((a.answering, a.last_act.clone()), (1, None));
+        for _ in 0..200 {
+            a.take_answers();
+            if a.answering == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!((a.answering, card(&a)), (0, None));
+        assert!(a.msg.is_some());
+        // One that went out: the card waits for the snapshot without it.
+        a.mark_local("@1", Verb::Allowing, ANSWER_MAX, Some("100 Bash ls".into()));
+        a.answers.0.send(("@1".into(), "100 Bash ls".into(), Ok("allowed Quiet one".into()))).unwrap();
+        a.take_answers();
+        a.settle_answers();
+        assert_eq!((card(&a), a.msg.as_ref().map(|m| m.0.as_str())), (Some(Verb::Allowing), Some("allowed Quiet one")));
+        set_tab(&mut a, &[("state", "idle")]);
+        a.settle_answers();
+        assert!(a.local.is_empty());
+    }
+
+    /// After a click on the pause banner its files are read on the
+    /// spinner's ticks until the banner moves ([`PAUSE_POLL`] at most).
+    #[test]
+    fn a_banner_click_is_watched_closely() {
+        let mut a = app();
+        let now = Instant::now();
+        a.pause_phase = Some(pause::Phase::Ready { labels: vec!["One".into()] });
+        assert!(a.pause_due(now).is_none());
+        a.pause_acted("resume".into());
+        assert_eq!(a.pause_due(now), Some(now + SPIN_EVERY));
+        assert!(a.pause_due(now + PAUSE_POLL + Duration::from_secs(1)).is_none(), "not for ever");
+        a.pause_acted("resume".into());
+        a.pause_phase = None;
+        assert!(a.pause_due(now).is_none(), "the banner moved");
+    }
+
+    /// While a tab is starting the refresh is a second away: its agent
+    /// coming up posts no notice.
+    #[test]
+    fn a_starting_tab_is_watched() {
+        let mut a = app();
+        a.notices = Notices::register(&[format!("com.mackhaymond.agent-ui.test.{}.born", std::process::id())]);
+        set_tab(&mut a, &[]);
+        assert_eq!(a.cadence(), FALLBACK);
+        let born = (text::now() as i64 - 2).to_string();
+        set_tab(&mut a, &[("kind", "claude"), ("born", &born)]);
+        assert_eq!((a.cadence(), doing(&a)), (STARTING_TICK, Some(crate::view::Verb::Starting)));
     }
 
     #[test]

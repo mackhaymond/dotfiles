@@ -29,8 +29,10 @@
 //!   working again or not safe to close, worked since the card, pinned
 //!   now: refused, the reason
 //!   over the key bar). A close / park / snooze is recorded only once its
-//!   window has left its session ([`settle`], polled up to [`SETTLE`]);
-//!   still there means its script refused (its toast says why): nothing is
+//!   window has left its session ([`settle`]): the script's `@tab_busy`
+//!   mark on it says it is at work ("still closing…" past [`SETTLE`], for
+//!   [`BUSY_TTL`] at most); the mark gone, or none by [`SETTLE`], with the
+//!   window still there means it refused (its toast says why): nothing is
 //!   recorded and the card stays undecided.
 //!   - `c`: `closed-tabs.sh close <agent pane>` (⌘Z reopens it; no
 //!     `--ask-space`: this popup asks itself, below; in the INBOX view
@@ -67,6 +69,7 @@ use crate::model::{Harness, HIDDEN};
 use crate::proc;
 use crate::text;
 use crate::tmux::{self, Snapshot, Tmux, Window, HOLD, US};
+use crate::view::{marked, BUSY_TTL};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -347,9 +350,10 @@ struct Runner {
     pending: Option<Pending>,
 }
 
-/// How long a close / park / snooze has to take its window out of its
-/// session before the review calls it refused (stash.sh refuses with a
-/// toast: unsent text in the composer, no session id, busy, …).
+/// How long a close / park / snooze whose script never marked the window has
+/// to take it out of its session before the review calls it refused
+/// (stash.sh refuses with a toast: unsent text in the composer, no session
+/// id, busy, …); one at work that long is "still closing…".
 pub const SETTLE: Duration = Duration::from_secs(3);
 
 /// An action out on candidate `i`, recorded as `outcome` / `msg` once its
@@ -362,30 +366,47 @@ struct Pending {
     msg: String,
     ing: &'static str,
     who: &'static str,
-    until: std::time::Instant,
+    at: std::time::Instant,
+    /// The script's mark was seen on the window.
+    marked: bool,
 }
 
 impl Pending {
     fn new(i: usize, outcome: Outcome, msg: String, ing: &'static str, who: &'static str) -> Pending {
-        Pending { i, outcome, msg, ing, who, until: std::time::Instant::now() + SETTLE }
+        Pending { i, outcome, msg, ing, who, at: std::time::Instant::now(), marked: false }
     }
 }
 
-/// A pending action's state, from whether its window has left its session
-/// and whether [`SETTLE`] is over.
+/// A pending action's state ([`settle`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
     Left,
     Waiting,
+    /// Past [`SETTLE`], its script still at work.
+    Still,
     Refused,
+    /// Its script still says it is at work, [`BUSY_TTL`] on: given up.
+    Stuck,
 }
 
-pub fn settle(left: bool, timed_out: bool) -> Settle {
-    match (left, timed_out) {
+/// From whether the window has `left` its session, whether its script marks
+/// it as being worked on (`busy`: now, `marked`: at some point), and how
+/// long ago it was asked.
+pub fn settle(left: bool, busy: bool, marked: bool, age: Duration) -> Settle {
+    match (left, busy) {
         (true, _) => Settle::Left,
+        // (A second early: the mark itself stops counting at BUSY_TTL.)
+        (false, _) if marked && age >= Duration::from_secs(BUSY_TTL as u64 - 1) => Settle::Stuck,
+        (false, true) if age >= SETTLE => Settle::Still,
+        (false, true) => Settle::Waiting,
+        (false, false) if marked || age >= SETTLE => Settle::Refused,
         (false, false) => Settle::Waiting,
-        (false, true) => Settle::Refused,
     }
+}
+
+/// A script marks window `id` as being worked on at `now` (`@tab_busy`).
+pub fn at_work(st: &State, id: &str, now: f64) -> bool {
+    st.snap.rows(id).any(|w| marked(w, now).is_some())
 }
 
 /// The window is no longer in `session` (closed, or moved into the stash).
@@ -481,15 +502,24 @@ impl Runner {
     }
 
     /// The pending action, checked against a fresh snapshot: the window left
-    /// its session → recorded (and the space question); still there past
-    /// [`SETTLE`] → refused, nothing recorded, the card stays undecided.
+    /// its session → recorded (and the space question); refused ([`settle`])
+    /// → nothing recorded, the card stays undecided.
     fn poll(&mut self, r: &mut Review) {
         let Some(p) = self.pending.as_ref() else { return };
         let (id, session) = (self.wins[p.i].id.clone(), self.wins[p.i].session.clone());
-        let timed_out = std::time::Instant::now() >= p.until;
+        let age = p.at.elapsed();
         self.refresh();
-        match settle(left_session(&self.st, &id, &session), timed_out) {
+        let busy = at_work(&self.st, &id, text::now());
+        let Some(p) = self.pending.as_mut() else { return };
+        p.marked |= busy;
+        match settle(left_session(&self.st, &id, &session), busy, p.marked, age) {
             Settle::Waiting => {}
+            Settle::Still => r.flash = Some((format!("still {}… {}s", p.ing, age.as_secs()), false)),
+            Settle::Stuck => {
+                let Some(p) = self.pending.take() else { return };
+                r.busy = false;
+                r.refused(format!("{} is still at it after {}s · go on, its toast will say", p.who, age.as_secs()));
+            }
             Settle::Left => {
                 let Some(p) = self.pending.take() else { return };
                 r.busy = false;
@@ -720,7 +750,9 @@ pub fn run(tmux: Tmux, args: &[String]) -> ExitCode {
             let w = runner.wins[i].clone();
             runner.refresh();
             if let Err(e) = runner.actions.go(&runner.st.snap, &runner.client, &w.id, &w.session) {
+                // (The popup is closed: stderr would go nowhere he sees.)
                 eprintln!("agent-ui review: {e}");
+                crate::diff::notify(&runner.tmux, &runner.client, "warn", &format!("review: {e}"));
             }
             ExitCode::SUCCESS
         }
@@ -800,6 +832,17 @@ fn draw(term: &mut Term, r: &Review, last: &mut Option<Buffer>) -> io::Result<()
     Ok(())
 }
 
+/// What a request is called while it starts (None: done at once).
+fn underway(req: &Req) -> Option<&'static str> {
+    match req {
+        Req::Close(_) | Req::CloseFamily(_) => Some("closing…"),
+        Req::Park(_) => Some("parking…"),
+        Req::Snooze(..) => Some("snoozing…"),
+        Req::Jump(_) => Some("going there…"),
+        Req::Quit | Req::Keep(_) | Req::CloseSpace(_) => None,
+    }
+}
+
 /// Until a key quits or jumps (stdin closed: quit).
 fn interactive(r: &mut Review, runner: &mut Runner) -> io::Result<Flow> {
     let _guard = TermGuard::new()?;
@@ -841,6 +884,12 @@ fn interactive(r: &mut Review, runner: &mut Runner) -> io::Result<Flow> {
             }
         }
         if let Some(req) = r.handle(&keys) {
+            // Said before the checks and scripts that come first.
+            if let Some(ing) = underway(&req) {
+                r.flash = Some((ing.into(), false));
+                draw(&mut term, r, &mut last)?;
+                r.flash = None;
+            }
             match runner.apply(r, req) {
                 Flow::Stay => {}
                 f => return Ok(f),
@@ -1099,18 +1148,26 @@ mod tests {
         assert_eq!(close_refusal(&two), Err(SPLIT_CLOSE.to_string()));
     }
 
-    /// A pending action lands only once its window has left its session;
-    /// still there past SETTLE is a refusal.
+    /// A pending action lands only once its window has left its session. Its
+    /// script's mark says it is at work: past SETTLE that is "still", the
+    /// mark let go with the window there a refusal, as is none by SETTLE.
     #[test]
     fn confirm_removal() {
         let st = state(&[agent("notes", 2, "@2", 9 * H, "idle", &[]), agent("stash", 1, "@3", 9 * H, "idle", &[])], &[]);
         assert!(!left_session(&st, "@2", "notes"));
         assert!(left_session(&st, "@3", "notes")); // parked: in the stash now
         assert!(left_session(&st, "@9", "notes")); // closed: gone
-        assert_eq!(settle(true, false), Settle::Left);
-        assert_eq!(settle(true, true), Settle::Left);
-        assert_eq!(settle(false, false), Settle::Waiting);
-        assert_eq!(settle(false, true), Settle::Refused);
+        let s = Duration::from_secs;
+        for (left, busy, marked, age, want) in [
+            (true, false, false, 0, Settle::Left), (true, true, true, 99, Settle::Left),
+            (false, false, false, 1, Settle::Waiting), (false, false, false, 3, Settle::Refused),
+            (false, true, true, 1, Settle::Waiting), (false, true, true, 10, Settle::Still),
+            (false, false, true, 1, Settle::Refused), (false, true, true, 44, Settle::Stuck), (false, false, true, 46, Settle::Stuck),
+        ] {
+            assert_eq!(settle(left, busy, marked, s(age)), want, "{left} {busy} {marked} {age}");
+        }
+        let st = state(&[agent("notes", 2, "@2", 9 * H, "idle", &[("tab_busy", "closing 1000")])], &[]);
+        assert!(at_work(&st, "@2", 1001.0) && !at_work(&st, "@2", 2000.0) && !at_work(&st, "@3", 1001.0));
     }
 
     fn dry(st: State) -> (Review, Runner) {

@@ -30,6 +30,13 @@
 //! - **⌥W**, in every mode: go to the LAST agent ([`Data::last`]); with none,
 //!   close the menu.
 //!
+//! Nothing is silent (2026-12-17): before anything that can block, the
+//! frame is drawn ([`Effects::show`]) with the row pressed or what is being
+//! done in the footer. A park or close is FOLLOWED ([`Doing`]): its row says
+//! `parking…` / `closing…`, "closed X" comes once the window has left the
+//! list, and a script that let go of the tab (its `@tab_busy` gone, the tab
+//! still there) puts the row back.
+//!
 //! The safety rules:
 //! - Letters resolve against the frame ON SCREEN ([`Menu::drawn`], set by
 //!   the renderer), never a list rebuilt since: each letter maps to the
@@ -55,9 +62,9 @@
 use super::keys::{Key, Mouse};
 use super::letters::{Letter, ALPHABET, OVERFLOW_PREFIX};
 use super::rows::{build_rows, need_of, Data, Row, RowKey, Tab, Target};
-use crate::actions::TAB_MOVED;
+use crate::actions::{Started, TAB_MOVED};
 use crate::ansi::StyledLine;
-use crate::view::Need;
+use crate::view::{Agent, Need, Verb, BUSY_TTL};
 use ratatui::layout::Rect;
 use std::collections::{BTreeMap, HashMap};
 
@@ -87,15 +94,17 @@ impl Drawn {
 /// Everything the menu can do to the outside world. `Err` carries the
 /// footer text.
 pub trait Effects {
+    /// Put `m`'s frame on screen now: a call that may block comes next.
+    fn show(&mut self, _m: &mut Menu) {}
     /// Go to `win` as listed under `session` (a parked row unstashes).
     fn go(&mut self, win: &str, session: &str) -> Result<(), String>;
     /// agent-jump.sh next.
     fn next(&mut self) -> Result<(), String>;
     /// nav.sh back: one step back through the client's history (⌥X).
     fn back(&mut self) -> Result<(), String>;
-    /// After the y: park / close (or discard a parked tab). Ok = footer text.
-    fn park(&mut self, win: &str, session: &str) -> Result<String, String>;
-    fn close(&mut self, win: &str, session: &str) -> Result<String, String>;
+    /// After the y: park / close (or discard a parked tab). Ok: on its way.
+    fn park(&mut self, win: &str, session: &str) -> Result<Started, String>;
+    fn close(&mut self, win: &str, session: &str) -> Result<Started, String>;
     fn restart_watcher(&mut self) -> String;
     /// Space p: pin (`pin`) or unpin window `win` ([`crate::pins::toggle`]).
     /// Ok = footer text.
@@ -129,10 +138,10 @@ impl Effects for NoEffects {
     fn back(&mut self) -> Result<(), String> {
         Err("read-only".into())
     }
-    fn park(&mut self, _: &str, _: &str) -> Result<String, String> {
+    fn park(&mut self, _: &str, _: &str) -> Result<Started, String> {
         Err("read-only".into())
     }
-    fn close(&mut self, _: &str, _: &str) -> Result<String, String> {
+    fn close(&mut self, _: &str, _: &str) -> Result<Started, String> {
         Err("read-only".into())
     }
     fn restart_watcher(&mut self) -> String {
@@ -177,6 +186,23 @@ impl Confirm {
             Action::Close => "close",
         }
     }
+}
+
+/// A park or close handed to its script, followed until it is true
+/// ([`Menu::follow_doing`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doing {
+    pub target: Target,
+    pub verb: Verb,
+    /// What to say once the window has left the list...
+    pub done: String,
+    /// ...or, for a close, this pane of it (the agent's) is gone: a split's
+    /// window stays.
+    pub pane: Option<String>,
+    /// When it was asked for (epoch seconds).
+    pub asked: f64,
+    /// The script's own mark (`@tab_busy`) was seen on the tab.
+    pub marked: bool,
 }
 
 /// What a row can have done to it (⏎, and the Space strip's keys).
@@ -282,6 +308,11 @@ pub struct PeekWant {
 
 /// How long a footer message stays.
 pub const MSG_SECS: f64 = 3.0;
+/// How long a row keeps this menu's own `parking…` / `closing…` while its
+/// script has not marked the tab (the sidebar's PARK_ACK).
+pub const ACK: f64 = 1.5;
+/// How long after an action the list is read again at [`super::FAST`].
+pub const FAST_FOR: f64 = 2.0;
 /// Rows the wheel scrolls per notch.
 pub const WHEEL_ROWS: usize = 3;
 
@@ -289,6 +320,12 @@ pub const WHEEL_ROWS: usize = 3;
 pub fn letter_key(c: char) -> Option<char> {
     let l = c.to_ascii_lowercase();
     ALPHABET.contains(&l).then_some(l)
+}
+
+/// A row's title as the footer names it while something is done to it.
+fn name_of(t: &Target) -> String {
+    let s = crate::text::clip(&crate::text::sanitize(super::render::shown_title(&t.title)), 40);
+    format!("{}…", s.trim_end_matches('…'))
 }
 
 pub struct Menu {
@@ -318,6 +355,14 @@ pub struct Menu {
     pub preview: bool,
     pub msg: String,
     pub msg_until: f64,
+    /// The row being gone to: drawn pressed until the jump is done.
+    pub pressed: Option<Target>,
+    /// The parks and closes on their way.
+    pub doing: Vec<Doing>,
+    /// Read the list again quickly until then (epoch seconds).
+    pub fast_until: f64,
+    /// A row on screen wears a spinner (set by the renderer).
+    pub spinning: bool,
     /// The last frame's rows, letters and last agent (set by the renderer):
     /// keys resolve against this.
     pub drawn: Drawn,
@@ -365,6 +410,10 @@ impl Menu {
             preview: false,
             msg: String::new(),
             msg_until: 0.0,
+            pressed: None,
+            doing: Vec::new(),
+            fast_until: 0.0,
+            spinning: false,
             drawn: Drawn::default(),
             clicks: Vec::new(),
             peeks: HashMap::new(),
@@ -410,6 +459,71 @@ impl Menu {
             self.track_client();
             self.rebuild();
         }
+        self.follow_doing(crate::text::now());
+    }
+
+    /// The parks and closes on their way, against the newest data: gone from
+    /// the list (or the agent's pane gone from a split), it is true and said;
+    /// marked by its script and let go again
+    /// with the tab still there, it was refused (the script's toast says
+    /// why). One never marked is waited for as long as a mark may live.
+    pub fn follow_doing(&mut self, now: f64) {
+        let mut said = None;
+        let data = &self.data;
+        self.doing.retain_mut(|d| {
+            let Some(a) = data.find(&d.target.win, &d.target.session) else {
+                said = Some(std::mem::take(&mut d.done));
+                return false;
+            };
+            if d.pane.as_ref().is_some_and(|p| data.pane_gone(&d.target.win, p)) {
+                said = Some(std::mem::take(&mut d.done));
+                return false;
+            }
+            if a.busy.and_then(|b| b.verb_at(now, a.asleep)).is_some() {
+                d.marked = true;
+            } else if d.marked {
+                let un = if d.verb == Verb::Parking { "parked" } else { "closed" };
+                said = Some(format!("{} was not {un} (see toast)", d.target.title));
+                return false;
+            }
+            now - d.asked < BUSY_TTL as f64
+        });
+        if let Some(m) = said {
+            self.say(m);
+        }
+    }
+
+    /// What is being done to `a`'s tab: what its row says over its state
+    /// ([`Agent::busy_at`]), else what this menu asked for under [`ACK`] ago.
+    pub fn busy(&self, a: &Agent, now: f64) -> Option<Verb> {
+        a.busy_at(now).or_else(|| {
+            let mine = |d: &&Doing| d.target.win == a.window_id && d.target.session == a.session;
+            self.doing.iter().find(mine).filter(|d| !d.marked && now - d.asked < ACK).map(|d| d.verb)
+        })
+    }
+
+    /// The list is due a quick re-read at `now` (an action is landing).
+    pub fn hurried(&self, now: f64) -> bool {
+        now < self.fast_until
+    }
+
+    /// Say `text` and have it on screen before what comes next.
+    fn say_first(&mut self, text: String, fx: &mut dyn Effects) {
+        self.say(text);
+        fx.show(self);
+    }
+
+    /// Something was done: its result shows soon.
+    fn hurry(&mut self) {
+        self.fast_until = crate::text::now() + FAST_FOR;
+    }
+
+    /// `verb` on `t`, as its row and the footer say it from this moment.
+    fn begin(&mut self, t: &Target, verb: Verb, fx: &mut dyn Effects) {
+        let asked = crate::text::now();
+        self.doing.retain(|d| d.target.win != t.win);
+        self.doing.push(Doing { target: t.clone(), verb, done: String::new(), pane: None, asked, marked: false });
+        self.say_first(format!("{} {}", verb.word().trim_end_matches('…'), name_of(t)), fx);
     }
 
     /// The rows for the filter and query, and a selection that survives it.
@@ -513,11 +627,16 @@ impl Menu {
                 self.follow = true;
             }
             Act::Pin => {
+                self.say_first(format!("{} {}", if t.pinned { "unpinning" } else { "pinning" }, name_of(&t)), fx);
                 let r = fx.pin(&t.win, !t.pinned);
+                self.hurry();
                 self.say(r.unwrap_or_else(|e| e));
             }
             Act::Keep => {
+                // (kept.sh may take its 3 s.)
+                self.say_first(format!("{} {}", if t.kept { "letting go of" } else { "keeping" }, name_of(&t)), fx);
                 let r = fx.keep(&t.win);
+                self.hurry();
                 self.say(r.unwrap_or_else(|e| e));
             }
             Act::Park if t.parked() => self.say("already parked"),
@@ -528,7 +647,10 @@ impl Menu {
                 self.say(m);
             }
             Act::Allow | Act::Deny => {
+                self.begin(&t, if act == Act::Allow { Verb::Allowing } else { Verb::Denying }, fx);
                 let r = fx.answer(&t.win, act == Act::Allow, t.perm.as_deref().unwrap_or_default());
+                self.doing.retain(|d| d.target.win != t.win);
+                self.hurry();
                 self.say(r.unwrap_or_else(|e| e));
             }
             // The diff's popup can only open once this one has closed.
@@ -573,7 +695,17 @@ impl Menu {
 
     /// Ok closes the menu; a refusal stays, with why.
     fn go(&mut self, t: &Target, fx: &mut dyn Effects) -> bool {
-        match fx.go(&t.win, &t.session) {
+        // The row pressed, before a jump that can take a while; a row this
+        // frame does not show (another filter's letter) is named instead.
+        self.pressed = Some(t.clone());
+        if self.on_screen(&t.key) {
+            fx.show(self);
+        } else {
+            self.say_first(format!("going to {}", name_of(t)), fx);
+        }
+        let r = fx.go(&t.win, &t.session);
+        self.pressed = None;
+        match r {
             Ok(()) => true,
             Err(e) => {
                 self.say(e);
@@ -582,8 +714,10 @@ impl Menu {
         }
     }
 
-    /// next / back: close once it ran, else say why.
-    fn jump(&mut self, r: Result<(), String>) -> bool {
+    /// next / back (`back`): close once it ran, else say why.
+    fn jump(&mut self, back: bool, fx: &mut dyn Effects) -> bool {
+        self.say_first(if back { "going back…" } else { "going to the next one…" }.into(), fx);
+        let r = if back { fx.back() } else { fx.next() };
         match r {
             Ok(()) => true,
             Err(e) => {
@@ -630,15 +764,28 @@ impl Menu {
     /// The y of a confirm: act on the window as it is now.
     fn run_confirm(&mut self, c: Confirm, fx: &mut dyn Effects) {
         let t = &c.target;
+        // (A row in no list this data has: nothing to follow.)
+        let listed = self.data.find(&t.win, &t.session).is_some();
+        self.begin(t, if c.action == Action::Park { Verb::Parking } else { Verb::Closing }, fx);
         let r = match c.action {
             Action::Park => fx.park(&t.win, &t.session),
             Action::Close => fx.close(&t.win, &t.session),
         };
+        match &r {
+            Ok(s) if listed => {
+                if let Some(d) = self.doing.iter_mut().find(|d| d.target.win == t.win) {
+                    d.done.clone_from(&s.done);
+                    d.pane.clone_from(&s.pane);
+                }
+            }
+            _ => self.doing.retain(|d| d.target.win != t.win),
+        }
+        self.hurry();
         match r {
-            Ok(m) => {
+            Ok(s) => {
                 // Parking or closing the client's own window moves the client.
                 self.acted_on.push(t.win.clone());
-                self.say(m)
+                self.say(s.ing)
             }
             Err(e) if e == TAB_MOVED => {
                 let k = if c.action == Action::Park { "s" } else { "x" };
@@ -719,8 +866,8 @@ impl Menu {
             Key::End => self.move_by(i64::MAX / 2),
             Key::Tab => self.set_tab(self.tab.step(1)),
             Key::BackTab => self.set_tab(self.tab.step(-1)),
-            Key::AltS => return self.jump(fx.next()),
-            Key::AltX => return self.jump(fx.back()),
+            Key::AltS => return self.jump(false, fx),
+            Key::AltX => return self.jump(true, fx),
             _ => return false,
         }
         self.rebuild();
@@ -798,8 +945,8 @@ impl Menu {
             Key::End => self.move_by(i64::MAX / 2),
             Key::Tab => self.set_tab(self.tab.step(1)),
             Key::BackTab => self.set_tab(self.tab.step(-1)),
-            Key::AltS => return self.jump(fx.next()),
-            Key::AltX => return self.jump(fx.back()),
+            Key::AltS => return self.jump(false, fx),
+            Key::AltX => return self.jump(true, fx),
             _ => {}
         }
         false
@@ -876,8 +1023,13 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub struct Rec {
         pub calls: Vec<String>,
+        /// Each frame put on screen first: the footer, the pressed row's
+        /// window, and how many calls had been made by then.
+        pub shown: Vec<(String, Option<String>, usize)>,
         pub go_err: Option<String>,
         pub close_err: Option<String>,
+        /// The pane a close says it closes.
+        pub pane: Option<String>,
     }
 
     impl Effects for Rec {
@@ -893,17 +1045,20 @@ pub(crate) mod tests {
             self.calls.push("back".into());
             Ok(())
         }
-        fn park(&mut self, win: &str, session: &str) -> Result<String, String> {
-            self.calls.push(format!("park {win} {session}"));
-            Ok(format!("parking {win}…"))
+        fn show(&mut self, m: &mut Menu) {
+            self.shown.push((m.msg.clone(), m.pressed.as_ref().map(|t| t.win.clone()), self.calls.len()));
         }
-        fn close(&mut self, win: &str, session: &str) -> Result<String, String> {
+        fn park(&mut self, win: &str, session: &str) -> Result<Started, String> {
+            self.calls.push(format!("park {win} {session}"));
+            Ok(Started { ing: format!("parking {win}…"), done: format!("parked {win}"), pane: None })
+        }
+        fn close(&mut self, win: &str, session: &str) -> Result<Started, String> {
             self.calls.push(format!("close {win} {session}"));
-            self.close_err.clone().map_or_else(|| Ok(format!("closed {win}")), Err)
+            self.close_err.clone().map_or_else(|| Ok(Started { ing: format!("closing {win}…"), done: format!("closed {win}"), pane: self.pane.clone() }), Err)
         }
         fn restart_watcher(&mut self) -> String {
             self.calls.push("watcher".into());
-            "watcher restarted".into()
+            "restarting the watcher…".into()
         }
         fn pin(&mut self, win: &str, pin: bool) -> Result<String, String> {
             self.calls.push(format!("{} {win}", if pin { "pin" } else { "unpin" }));
@@ -1284,7 +1439,7 @@ pub(crate) mod tests {
         assert!(m.confirm.is_none() && fx.calls.len() == 1);
         // r restarts the watcher; ⏎ goes.
         m.handle(&keys(" r"), &mut fx);
-        assert_eq!((fx.calls[1].as_str(), m.msg.as_str()), ("watcher", "watcher restarted"));
+        assert_eq!((fx.calls[1].as_str(), m.msg.as_str()), ("watcher", "restarting the watcher…"));
         m.act(Char(' '), &mut fx);
         assert!(m.act(Enter, &mut fx));
         assert_eq!(fx.calls[2], "go @6 work");
@@ -1728,5 +1883,136 @@ pub(crate) mod tests {
         assert_eq!(m.peek_want().map(|w| (w.target.win, w.n)), Some(("@6".into(), 9)));
         m.preview_rows = 0; // no room for it
         assert_eq!(m.peek_want(), None);
+    }
+
+    /// The menu on the fixture with @6 wearing `mark` ("<verb>", just now).
+    fn marked(mark: Option<Verb>) -> Data {
+        let mut snap = fixture();
+        let at = crate::text::now() as i64;
+        for w in snap.windows.iter_mut().filter(|w| w.id == "@6") {
+            w.tab_busy = mark.map(|verb| crate::view::Busy { verb, at });
+        }
+        data_of(&snap)
+    }
+
+    /// ␣ `key` y on @6, its row's word and the footer right after.
+    fn asked(key: char) -> (Menu, Rec) {
+        asked_on(marked(None), key, Rec::default())
+    }
+
+    fn asked_on(d: Data, key: char, mut fx: Rec) -> (Menu, Rec) {
+        let mut m = menu_of(d);
+        m.sel = Some(RowKey::Agent("work".into(), "@6".into()));
+        draw_all(&mut m);
+        m.handle(&keys(&format!(" {key}")), &mut fx);
+        m.frame_shown();
+        m.handle(&keys("y"), &mut fx);
+        (m, fx)
+    }
+
+    fn word(m: &Menu) -> Option<Verb> {
+        m.busy(m.data.find("@6", "work").unwrap(), crate::text::now())
+    }
+
+    /// A close is "closing…" on its row and in the footer before the script
+    /// is called, and "closed" only once the list no longer has the tab.
+    #[test]
+    fn a_close_is_said_when_it_is_true() {
+        let (mut m, fx) = asked('x');
+        let first = fx.shown.iter().find(|s| s.0.starts_with("closing ")).expect("a frame");
+        assert_eq!(first.2, 0, "drawn before the call");
+        assert_eq!(fx.calls, ["close @6 work"]);
+        assert_eq!((m.msg.as_str(), word(&m)), ("closing @6…", Some(Verb::Closing)));
+        assert!(m.hurried(crate::text::now()));
+        m.set_data(marked(Some(Verb::Closing)));
+        assert_eq!((m.msg.as_str(), word(&m)), ("closing @6…", Some(Verb::Closing)));
+        let mut snap = fixture();
+        snap.windows.retain(|w| w.id != "@6");
+        m.set_data(data_of(&snap));
+        assert_eq!(m.msg, "closed @6");
+    }
+
+    /// The script let go of a tab that is still there: refused, the row is
+    /// its own again. One that never marks it stops being busy after ACK.
+    #[test]
+    fn a_refusal_puts_the_row_back() {
+        let (mut m, _) = asked('s');
+        m.set_data(marked(Some(Verb::Parking)));
+        m.set_data(marked(None));
+        assert!(m.msg.ends_with("was not parked (see toast)"), "{}", m.msg);
+        assert_eq!(word(&m), None);
+        let (m, _) = asked('s');
+        let a = m.data.find("@6", "work").unwrap();
+        let now = crate::text::now();
+        assert_eq!((m.busy(a, now), m.busy(a, now + ACK)), (Some(Verb::Parking), None));
+    }
+
+    /// The agent of a SPLIT closed: its window stays through the other pane
+    /// (a plain shell's row now), the mark gone. Closed all the same; with
+    /// its pane still there, refused.
+    #[test]
+    fn a_split_is_closed_when_the_agents_pane_is_gone() {
+        let split = |mark: Option<Verb>, panes: &[&str], state: &str| {
+            let mut snap = fixture();
+            let at = crate::text::now() as i64;
+            for w in snap.windows.iter_mut().filter(|w| w.id == "@6") {
+                w.tab_busy = mark.map(|verb| crate::view::Busy { verb, at });
+                w.state = state.into();
+                w.panes = panes.len() as u32;
+                w.pane_list = panes.iter().zip(1..)
+                    .map(|(id, index)| crate::tmux::Pane { id: id.to_string(), index, active: index == 1, dash: false, pid: None }).collect();
+            }
+            data_of(&snap)
+        };
+        let start = || {
+            let fx = Rec { pane: Some("%6".into()), ..Rec::default() };
+            let (mut m, _) = asked_on(split(None, &["%6", "%7"], "failed"), 'x', fx);
+            m.set_data(split(Some(Verb::Closing), &["%6", "%7"], "failed"));
+            assert_eq!(m.msg, "closing @6…");
+            m
+        };
+        let mut m = start();
+        m.set_data(split(None, &["%7"], ""));
+        assert!(m.data.find("@6", "work").is_some(), "the window stays");
+        assert_eq!((m.msg.as_str(), word(&m)), ("closed @6", None));
+        // Seen while the script still marks it: closed too.
+        let mut m = start();
+        m.set_data(split(Some(Verb::Closing), &["%7"], ""));
+        assert_eq!(m.msg, "closed @6");
+        let mut m = start();
+        m.set_data(split(None, &["%6", "%7"], "failed"));
+        assert!(m.msg.ends_with("was not closed (see toast)"), "{}", m.msg);
+    }
+
+    /// A finished wake leaves its mark on an awake tab: not the park's own,
+    /// so its going away is no refusal.
+    #[test]
+    fn a_wakes_leftover_is_not_the_parks_mark() {
+        let (mut m, _) = asked('s');
+        m.set_data(marked(Some(Verb::Waking)));
+        assert_eq!(word(&m), Some(Verb::Parking));
+        m.set_data(marked(None));
+        assert_eq!(m.msg, "parking @6…");
+        m.set_data(marked(Some(Verb::Parking)));
+        m.set_data(marked(None));
+        assert!(m.msg.ends_with("was not parked (see toast)"), "{}", m.msg);
+    }
+
+    /// ⏎ draws its row pressed, ␣ k says so, before the call that blocks.
+    #[test]
+    fn a_frame_comes_before_a_blocking_call() {
+        let mut m = menu_of(marked(None));
+        let mut fx = Rec { go_err: Some("nope".into()), ..Rec::default() };
+        m.sel = Some(RowKey::Agent("work".into(), "@6".into()));
+        draw_all(&mut m);
+        m.handle(&[Enter], &mut fx);
+        assert_eq!(fx.calls, ["go @6 work"]);
+        assert!(fx.shown.iter().any(|s| s.1.as_deref() == Some("@6") && s.2 == 0), "{:?}", fx.shown);
+        assert!(m.pressed.is_none() && m.msg.contains("nope"), "let go again: {}", m.msg);
+        let mut fx = Rec::default();
+        draw_all(&mut m);
+        m.handle(&keys(" k"), &mut fx);
+        assert!(fx.shown.iter().any(|s| s.0.starts_with("keeping ") && s.2 == 0), "{:?}", fx.shown);
+        assert_eq!(m.msg, "kept @6");
     }
 }

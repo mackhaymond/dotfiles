@@ -196,3 +196,61 @@ fn a_repo_without_head() {
     assert_eq!(both.matches(&format!("{REPO_MARK}{}\n", d.display())).count(), 2);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// The early popup's words: the neutral title, and the stats the diff then
+/// starts with.
+#[test]
+fn early_words() {
+    assert_eq!(early_title("d", "Fix #3"), " d · Fix ##3 ");
+    assert_eq!(early_title("", "x"), " x ");
+    let st = DiffStat { added: 12, removed: 3, files: 2, ..DiffStat::default() };
+    assert!(stats_line(&st, true).ends_with('\n') && !stats_line(&st, true).contains("unverified"));
+    assert!(stats_line(&st, false).ends_with(" · unverified\n"));
+}
+
+/// The popup's script against a stub pager: it says "reading changes…" while
+/// it waits, pages on the go-ahead (from the repo), closes at once when
+/// there is nothing to show or this process is gone, and leaves no file.
+#[test]
+fn early_script_waits_for_the_gate() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_name(".test");
+    fs::create_dir_all(&dir).unwrap();
+    let dir = fs::canonicalize(&dir).unwrap();
+    let less = dir.join("less");
+    fs::write(&less, "#!/bin/sh\nprintf 'PAGER in %s: ' \"$PWD\"; cat\n").unwrap();
+    fs::set_permissions(&less, fs::Permissions::from_mode(0o755)).unwrap();
+    let pager = Pager::Less(less);
+    let start = |gate: &Gate| {
+        let script = pager.early_script(&gate.fifo(), &gate.file(), &s(&["echo", "CLOSE"]));
+        let child = std::process::Command::new("/bin/sh").args(["-c", &script])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let t0 = std::time::Instant::now();
+        while !gate.ran() {
+            assert!(t0.elapsed().as_secs() < 10, "the script never opened the gate");
+            std::thread::sleep(POLL);
+        }
+        child
+    };
+    let end = |c: std::process::Child| String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+
+    let mut gate = Gate::new().unwrap();
+    let c = start(&gate);
+    gate.go(Some(("+one\n", &dir))).unwrap();
+    let out = end(c);
+    assert!(out.contains("reading changes…"), "{out}");
+    assert!(out.contains(&format!("PAGER in {}: +one\nCLOSE", dir.display())), "{out}");
+    assert!(!gate.file().exists());
+
+    let mut gate = Gate::new().unwrap();
+    let c = start(&gate);
+    gate.go(None).unwrap();
+    let out = end(c);
+    assert!(out.ends_with("CLOSE\n") && !out.contains("PAGER"), "{out}");
+
+    let gate = Gate::new().unwrap();
+    let (c, left) = (start(&gate), gate.dir.clone());
+    drop(gate);
+    assert!(!end(c).contains("PAGER") && !left.exists());
+    let _ = fs::remove_dir_all(&dir);
+}

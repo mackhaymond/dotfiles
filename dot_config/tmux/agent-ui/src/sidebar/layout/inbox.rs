@@ -143,7 +143,7 @@ pub(super) struct Body<'a> {
     keys: Vec<Key<'a>>,
     /// OPEN's cards that may fold, as indices into it in the band's order:
     /// idle, not the client's own, not just answered, not freshly done, not
-    /// back from a snooze ([`super::split_idle_by`]'s rule). The others are
+    /// back from a snooze, not busy ([`super::split_idle_by`]'s rule). The others are
     /// always rows.
     folds: Vec<usize>,
     /// Some pin or working card's family is open.
@@ -169,7 +169,7 @@ impl<'a> Body<'a> {
         let p = parts(view, cx);
         let keys: Vec<Key> = view.pinned.iter().map(key).chain(p.working.iter().map(|c| key(c.agent))).collect();
         let foldable = |a: &Agent| {
-            a.cat == Some(Cat::Idle) && !a.is_current && !super::marked(a)
+            a.cat == Some(Cat::Idle) && !a.is_current && !super::marked(a) && a.busy_at(cx.now).is_none()
         };
         let folds = (0..p.open.len()).filter(|&i| foldable(p.open[i].agent)).collect();
         let fam = view.pinned.iter().chain(p.working.iter().map(|c| c.agent)).any(|a| expanded(a, cx));
@@ -627,7 +627,7 @@ fn open_row(view: &ViewModel, cx: Cx, c: &Card, k: usize) -> Vec<Row> {
     let word = state_word(a, cx);
     let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);
     let age = if back { back_age(a, cx) } else { age_of(a, cx) };
-    let aged = cx.ages() && !age.is_empty() && word.is_some();
+    let aged = cx.ages() && !age.is_empty() && word.as_ref().is_some_and(|x| !x.busy());
     // (Whole: the title's own segment is the full title, the age's is
     // there; by segment, so a tag reading like the title proves nothing.)
     let is = |s: &Seg, t: &str| s.text == t;

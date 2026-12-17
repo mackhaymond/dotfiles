@@ -508,17 +508,13 @@ impl Actions {
     }
 
     /// agent-roster.py `Roster.jump`:`bash agent-jump.sh <mode> <tty> [args]`.
-    /// Ok once it ran (the popup then closes); Err with the footer text on a
-    /// hang or a missing bash.
+    /// Ok once it ran (the popup then closes; a miss is the script's own
+    /// toast, exit 0); Err with the footer text when it could not ([`ran`]).
     pub fn jump(&self, mode: &str, client: &str, rest: &[&str]) -> Result<(), String> {
         let mut c = Command::new("bash");
         c.arg(self.script("agent-jump.sh")).arg(mode).arg(client).args(rest);
         self.tmux.script_env(&mut c);
-        match proc::run(c, None, JUMP_TIMEOUT) {
-            Ok(_) => Ok(()),
-            Err(RunError::Timeout) => Err(format!("agent-jump.sh {mode} timed out")),
-            Err(RunError::Spawn(e)) => Err(format!("agent-jump.sh {mode} failed: {e}")),
-        }
+        ran(&format!("agent-jump.sh {mode}"), proc::run(c, None, JUMP_TIMEOUT))
     }
 
     /// agent-roster.py `Roster.go`: go to window `win` as listed under
@@ -641,11 +637,7 @@ impl Actions {
         let mut c = Command::new("bash");
         c.arg(self.script("nav.sh")).arg("back").arg(client);
         self.tmux.script_env(&mut c);
-        match proc::run(c, None, JUMP_TIMEOUT) {
-            Ok(_) => Ok(()),
-            Err(RunError::Timeout) => Err("nav.sh back timed out".into()),
-            Err(RunError::Spawn(e)) => Err(format!("nav.sh back failed: {e}")),
-        }
+        ran("nav.sh back", proc::run(c, None, JUMP_TIMEOUT))
     }
 
     /// Strip.click on a space (its header in AGENTS, its dock row or chip): goto that
@@ -660,6 +652,31 @@ impl Actions {
         Ok(())
     }
 
+}
+
+/// How a jump script (`what`) ended. They exit 0 on every path that ran,
+/// their misses toasted by themselves: anything else (the script missing, a
+/// usage error, killed) said nothing, so it is said here.
+fn ran(what: &str, r: Result<proc::Output, RunError>) -> Result<(), String> {
+    match r {
+        Ok(o) if o.ok() => Ok(()),
+        Ok(o) => {
+            let why = o.stderr.lines().map(str::trim).find(|l| !l.is_empty()).map(crate::text::sanitize);
+            Err(format!("{what} failed: {}", why.unwrap_or_else(|| o.status.to_string())))
+        }
+        Err(RunError::Timeout) => Err(format!("{what} timed out")),
+        Err(RunError::Spawn(e)) => Err(format!("{what} failed: {e}")),
+    }
+}
+
+/// A close on its way (its script runs on the tmux server): what to say
+/// now, and what once the tab is really gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub ing: String,
+    pub done: String,
+    /// The one pane it closes, if it closes a pane: a split's window stays.
+    pub pane: Option<String>,
 }
 
 /// Where going to `session` lands ([`Actions::goto_session`]): its home
@@ -697,7 +714,7 @@ pub fn park_refusal(w: &Window, verb: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The footer after discarding stash window `w` (`stash.sh kill-many`).
+/// The footer once stash window `w` is discarded (`stash.sh kill-many`).
 /// - A window suspended the OLDER way (`@stash_session`, before the
 ///   migration): kill-many does a plain kill-window (no closed-tabs.sh, so
 ///   nothing in ⌘Z's history); its session id is logged to tmux-stash.log.
@@ -759,25 +776,26 @@ impl Actions {
     /// popup still up, silently (display-menu still returns 0), and no
     /// format tells a client's overlay, so with `wait_pid` (the agents
     /// menu's own process, the popup it runs in):
-    /// 1. wait for that process to go (at most 5 s; tmux has reaped it
-    ///    then), and 0.3 s more for tmux to take its popup down;
+    /// 1. wait for that process to go (at most 5 s; tmux has reaped it then);
     /// 2. PROBE: a borderless 1×1 popup in the corner whose command touches
     ///    a marker file; it only runs once no overlay is left (the one
-    ///    signal tmux gives), so no marker within 0.3 s → wait 0.3 s and
-    ///    probe again (8 tries, about 5 s);
-    /// 3. 0.15 s for the probe's own popup to close, then the menu (opened
+    ///    signal tmux gives). `display-popup` returns when its popup has
+    ///    CLOSED, or at once when tmux refused it: no marker then → probe
+    ///    again 0.05 s later (at most about 5 s);
+    /// 3. the marker there, the probe's popup is down too: the menu (opened
     ///    even if every probe failed: nothing is lost by trying).
+    ///
+    /// No fixed waits (2026-12-17: they were 0.45 s of nothing on screen).
     pub fn snooze_line(&self, client: &str, target: &str, wait_pid: Option<u32>) -> String {
         let menu = self.script_line("snooze.sh", &["menu", client, target]);
         let Some(pid) = wait_pid else { return menu };
         let c = sh_quote(client);
         [
-            format!("n=0; while kill -0 {pid} 2>/dev/null && [ $n -lt 100 ]; do sleep 0.05; n=$((n+1)); done; sleep 0.3"),
+            format!("n=0; while kill -0 {pid} 2>/dev/null && [ $n -lt 250 ]; do sleep 0.02; n=$((n+1)); done"),
             r#"m=$(mktemp -u "${TMPDIR:-/tmp}/agentui-snooze.XXXXXX"); i=0"#.to_string(),
-            format!("while [ $i -lt 8 ]; do tmux display-popup -c {c} -B -w 1 -h 1 -x 0 -y 0 -E \"touch '$m'\" 2>/dev/null; \
-                j=0; while [ ! -e \"$m\" ] && [ $j -lt 6 ]; do sleep 0.05; j=$((j+1)); done; \
-                [ -e \"$m\" ] && break; sleep 0.3; i=$((i+1)); done"),
-            r#"rm -f "$m"; sleep 0.15"#.to_string(),
+            format!("while [ $i -lt 80 ]; do tmux display-popup -c {c} -B -w 1 -h 1 -x 0 -y 0 -E \"touch '$m'\" 2>/dev/null; \
+                [ -e \"$m\" ] && break; sleep 0.05; i=$((i+1)); done"),
+            r#"rm -f "$m""#.to_string(),
             menu,
         ]
         .join("; ")
@@ -829,37 +847,42 @@ impl Actions {
     /// then: [`discard_words`]); anything else closes the agent's pane through
     /// closed-tabs.sh (⌘Z restores it), or is refused when the pane can't be
     /// told, or is a space's home shell pane (as prefix x refuses it; an
-    /// agent in a split of the home window still closes).
-    pub fn close(&self, snap: &Snapshot, client: &str, win: &str, session: &str) -> Result<String, String> {
+    /// agent in a split of the home window still closes). Ok: on its way
+    /// ([`Started`]), not closed yet.
+    pub fn close(&self, snap: &Snapshot, client: &str, win: &str, session: &str) -> Result<Started, String> {
+        let started = |ing: String, done: String| Ok(Started { ing, done, pane: None });
         if let Some(id) = crate::stashed::entry_id(win) {
             self.tmux.run_bg(&self.unpin_line(id));
-            return Ok("discarded · ⌘Z brings it back".into());
+            return started("discarding…".into(), "discarded · ⌘Z brings it back".into());
         }
         let w = self.recheck(snap, win, session)?;
         if w.session == HOLD {
             self.run_bg_script("stash.sh", &["kill-many", &w.id]);
-            return Ok(discard_words(w));
+            return started(format!("discarding {}…", w.label), discard_words(w));
         }
         let (pane, home) = self.agent_pane_row(&w.id, &w.kind)?;
         if home {
             return Err(HOME_CLOSE.into());
         }
+        let done = format!("closed {} · ⌘Z brings it back", w.label);
+        let closing = |ing: String| Ok(Started { ing, done: done.clone(), pane: Some(pane.clone()) });
         let kids = w.kids.map_or(0, |k| k.total);
         if kids > 0 || !w.child.is_empty() {
             // Neutral: close-ask counts the children itself and, with none
             // in this space, closes at once without a box.
             self.tmux.run_bg(&self.close_ask_line(client, &pane));
-            return Ok(format!("closing {} · asks first if its subagents are here", w.label));
+            return closing(format!("closing {} · asks first if its subagents are here", w.label));
         }
         self.tmux.run_bg(&self.close_line(client, &pane));
-        Ok(format!("closed {} · ⌘Z brings it back", w.label))
+        closing(format!("closing {}…", w.label))
     }
 
-    /// `r` / the strip's ⟳: restart the tab watcher on the server.
+    /// `r` / the strip's ⟳: restart the tab watcher on the server (asked
+    /// for, not up yet: the banner goes once it is).
     pub fn restart_watcher(&self) -> String {
         let cmd = format!("bash {}", sh_quote(&self.script("agent-tab-watcher.sh").to_string_lossy()));
         self.tmux.run_bg(&cmd);
-        "watcher restarted".into()
+        "restarting the watcher…".into()
     }
 
     /// agent-roster.py `agent_pane`: pick_agent_pane against the live
@@ -1274,7 +1297,7 @@ mod tests {
         assert_eq!(client_session(&snap, "/dev/ttys005"), "work"); // an old row: its window's session
         assert_eq!(client_session(&snap, "/dev/ttys999"), "");
         assert_eq!(a.go(&snap, "/dev/ttys004", "entry:1790000100-12", "stash"), Ok(()));
-        assert_eq!(a.close(&snap, "/dev/ttys004", "entry:1790000100-12", "stash"), Ok("discarded · ⌘Z brings it back".to_string()));
+        assert_eq!(a.close(&snap, "/dev/ttys004", "entry:1790000100-12", "stash"), Ok(Started { ing: "discarding…".into(), done: "discarded · ⌘Z brings it back".into(), pane: None }));
     }
 
     /// Snooze: snooze.sh's menu on the client for `w:@N` (a tab or a stash
@@ -1289,10 +1312,10 @@ mod tests {
             scripts: PathBuf::from("/s") };
         assert_eq!(a.snooze_line("/dev/ttys004", "w:@5", None), "'/s/snooze.sh' 'menu' '/dev/ttys004' 'w:@5'");
         let waited = a.snooze_line("/dev/ttys004", "p:1-2", Some(4242));
-        assert!(waited.starts_with("n=0; while kill -0 4242 2>/dev/null && [ $n -lt 100 ]; do sleep 0.05;"), "{waited}");
+        assert!(waited.starts_with("n=0; while kill -0 4242 2>/dev/null && [ $n -lt 250 ]; do sleep 0.02;"), "{waited}");
         assert!(waited.ends_with("; '/s/snooze.sh' 'menu' '/dev/ttys004' 'p:1-2'") && !waited.contains('#'), "{waited}");
         // The probe: a 1×1 popup on that client, retried while it can't open.
-        assert!(waited.contains("done; sleep 0.3; m=$(mktemp -u ") && waited.contains("tmux display-popup -c '/dev/ttys004' -B -w 1 -h 1"),
+        assert!(waited.contains("done; m=$(mktemp -u ") && waited.contains("tmux display-popup -c '/dev/ttys004' -B -w 1 -h 1"),
             "{waited}");
         // Valid sh (the line run-shell hands to /bin/sh).
         let o = std::process::Command::new("/bin/sh").args(["-n", "-c", &waited]).output().unwrap();
@@ -1328,10 +1351,12 @@ mod tests {
             row("stash", 4, "@4", &[("stash_label", "Cold vim"), ("stash_cold", "1")]),
         ].join("\n"));
         let a = Actions::new(Tmux::with_socket(Some(crate::tmux::Socket::Name(format!("agentui-discard-none-{}", std::process::id())))));
-        assert_eq!(a.close(&snap, "/dev/x", "@1", "stash"), Ok("discarded Idle sh · ⌘Z brings it back".to_string()));
-        assert_eq!(a.close(&snap, "/dev/x", "@2", "stash"), Ok("discarded Old agent · its session id is in the stash log".to_string()));
-        assert_eq!(a.close(&snap, "/dev/x", "@3", "stash"), Ok("closed Dev server · ⌘Z reopens a shell there".to_string()));
-        assert_eq!(a.close(&snap, "/dev/x", "@4", "stash"), Ok("closed Cold vim · ⌘Z reopens a shell there".to_string()));
+        let done = |win: &str| a.close(&snap, "/dev/x", win, "stash").map(|s| s.done);
+        assert_eq!(a.close(&snap, "/dev/x", "@1", "stash").map(|s| s.ing), Ok("discarding Idle sh…".to_string()));
+        assert_eq!(done("@1"), Ok("discarded Idle sh · ⌘Z brings it back".to_string()));
+        assert_eq!(done("@2"), Ok("discarded Old agent · its session id is in the stash log".to_string()));
+        assert_eq!(done("@3"), Ok("closed Dev server · ⌘Z reopens a shell there".to_string()));
+        assert_eq!(done("@4"), Ok("closed Cold vim · ⌘Z reopens a shell there".to_string()));
     }
 
     /// A rate-limited agent is paused: quiet, so parkable like any paused
@@ -1413,5 +1438,19 @@ mod tests {
         assert_eq!(watcher_problem(None).as_deref(), Some("not running"));
         assert_eq!(watcher_problem(Some(42.7)).as_deref(), Some("stalled 42s"));
         assert_eq!(watcher_problem(Some(3.0)), None);
+    }
+
+    /// A script that could not run is said: only it knows, and its own toast
+    /// never came.
+    #[test]
+    fn a_jump_that_never_ran_is_an_error() {
+        let sh = |line: &str| {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", line]);
+            ran("x.sh goto", proc::run(c, None, Duration::from_secs(5)))
+        };
+        assert_eq!(sh("exit 0"), Ok(()));
+        assert_eq!(sh("echo 'no such file' >&2; exit 127"), Err("x.sh goto failed: no such file".into()));
+        assert!(sh("exit 3").unwrap_err().starts_with("x.sh goto failed: "));
     }
 }

@@ -37,6 +37,7 @@ use super::state::{strip, Drawn, Hit, Menu};
 use crate::actions::watcher_problem;
 use crate::model::Cat;
 use crate::palette::color;
+use crate::sidebar::layout::{BUSY_HUE, SPIN};
 use crate::text::{clip, dwidth, plain, sanitize};
 use crate::view::{tilde, Agent};
 use ratatui::buffer::Buffer;
@@ -174,6 +175,12 @@ pub fn badge_color(a: &Agent) -> &'static str {
     }
 }
 
+/// The spinner's glyph at `now`, the sidebar's own.
+fn spin(now: f64) -> &'static str {
+    let every = crate::sidebar::SPIN_EVERY.as_secs_f64();
+    SPIN[(now / every).max(0.0) as usize % SPIN.len()]
+}
+
 /// Draw the whole frame for `now`; records what is on screen in `m`.
 pub fn render(m: &mut Menu, buf: &mut Buffer, now: f64) {
     let area = buf.area;
@@ -214,7 +221,7 @@ pub fn render(m: &mut Menu, buf: &mut Buffer, now: f64) {
     }
     put(buf, w - 1, h - 1, w, "╯", s1);
 
-    list(m, buf, geo.list);
+    list(m, buf, geo.list, now);
     match geo.preview {
         Some(r) => preview(m, buf, r, w),
         None => m.preview_rows = 0,
@@ -282,7 +289,8 @@ fn header(m: &mut Menu, buf: &mut Buffer, w: u16) {
 }
 
 /// The list: one line per row, the scrollbar in its last column.
-fn list(m: &mut Menu, buf: &mut Buffer, r: Rect) {
+fn list(m: &mut Menu, buf: &mut Buffer, r: Rect, now: f64) {
+    m.spinning = false;
     let mut sel_pos = m.sel.as_ref().and_then(|k| m.rows.iter().position(|r| r.key().as_ref() == Some(k)));
     let hgt = r.height as usize;
     let len = m.rows.len();
@@ -326,7 +334,18 @@ fn list(m: &mut Menu, buf: &mut Buffer, r: Rect) {
         if selected {
             buf.set_style(rect, Style::new().bg(color("surface1")));
         }
-        draw_row(m, buf, r.x, y, cw, &row, selected);
+        // PRESSED: being gone to, a step over the selection.
+        let pressed = m.pressed.as_ref().is_some_and(|t| row.key().as_ref() == Some(&t.key));
+        if pressed {
+            buf.set_style(rect, Style::new().bg(color("surface2")));
+        }
+        let busy = match &row {
+            Row::Need(n) => m.busy(n.target(), now),
+            _ => row.agent().and_then(|a| m.busy(a, now)),
+        };
+        m.spinning |= busy.is_some();
+        let busy = busy.map(|v| (spin(now), v.word()));
+        draw_row(m, buf, r.x, y, cw, &row, selected || pressed, busy);
         if let Some(t) = row.target() {
             drawn.push(t.clone());
             m.clicks.push((rect, Hit::Row(t)));
@@ -351,8 +370,13 @@ fn list(m: &mut Menu, buf: &mut Buffer, r: Rect) {
 /// The letter badge's cells: ` a ` (or blank, keeping titles aligned).
 const BADGE_W: u16 = 3;
 
+/// What is being done to a row's tab ([`Menu::busy`]): the spinner's glyph
+/// and the word, in place of its state.
+type Doing = Option<(&'static str, &'static str)>;
+
 /// One list row.
-fn draw_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, row: &Row, sel: bool) {
+#[allow(clippy::too_many_arguments)]
+fn draw_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, row: &Row, sel: bool, busy: Doing) {
     let ov = fg("overlay");
     let lead = x0 + 1 + BADGE_W + 1; // where the glyph goes
     match row {
@@ -365,15 +389,17 @@ fn draw_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, row: &Row, sel
             let right = [seg(format!(" {} ", toks.join(" ")), ov)];
             line(buf, x0, y, cw, &left, &right, Some(("─", fg("surface0"))));
         }
-        Row::Agent(a) => agent_row(m, buf, x0, y, cw, a, None, sel),
-        Row::Need(n) => agent_row(m, buf, x0, y, cw, &n.agent, Some(&n.agent.session), sel),
+        Row::Agent(a) => agent_row(m, buf, x0, y, cw, a, None, sel, busy),
+        Row::Need(n) => agent_row(m, buf, x0, y, cw, &n.agent, Some(&n.agent.session), sel, busy),
         Row::Parked(p) => {
             let a = &p.agent;
             let end = x0 + cw;
             // A stashed agent (an entry) wears its harness's mark, a kept
             // shell (an entry with no tool) the shell rows' green prompt,
             // the rest the stash's square.
-            let x = if p.entry.is_some() && !p.suspended {
+            let x = if let Some((g, _)) = busy {
+                put(buf, lead, y, end, &format!("{g} "), fg(BUSY_HUE))
+            } else if p.entry.is_some() && !p.suspended {
                 put(buf, lead, y, end, crate::sidebar::layout::PROMPT, bold(fg("green")))
             } else if p.entry.is_some() && a.harness != crate::model::Harness::OTHER {
                 let x = put(buf, lead, y, end, &a.harness.glyph().to_string(), fg(a.harness.hue()));
@@ -390,12 +416,16 @@ fn draw_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, row: &Row, sel
             let snoozed = p.wake_at.is_some();
             right.push_str(&format!("{} ", sanitize(&p.origin)));
             // (`in 54m` / `at 18:00`: a stashed row's `4m` is an age.)
-            let when = if snoozed { crate::text::wake_phrase(&p.wake) } else { format!("{:>4}", p.age) };
+            let when = match busy {
+                Some((_, word)) => word.to_string(),
+                None if snoozed => crate::text::wake_phrase(&p.wake),
+                None => format!("{:>4}", p.age),
+            };
             let rw = cells(&right) + cells(&when);
             let room = end.saturating_sub(x + rw + 2) as usize;
             put(buf, x, y, end, &clip(&sanitize(shown_title(&a.title)), room), if sel { bold(fg("text")) } else { ov });
             let wx = put(buf, end.saturating_sub(rw), y, end, &right, ov);
-            put(buf, wx, y, end, &when, if snoozed { fg("peach") } else { ov });
+            put(buf, wx, y, end, &when, if busy.is_some() { fg(BUSY_HUE) } else if snoozed { fg("peach") } else { ov });
         }
         Row::Fold(k) => {
             put(buf, lead, y, x0 + cw, &format!("▪ {k} parked ⇥"), if sel { bold(fg("text")) } else { ov });
@@ -408,8 +438,9 @@ fn draw_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, row: &Row, sel
 
 /// An agent row: `[badge] glyph Title (flag)  reason …  · here ·  tag  age`.
 /// `place`: a Needs filter row names its session (no group rule above it).
+/// `busy`: the spinner for the glyph, the word where a reason goes.
 #[allow(clippy::too_many_arguments)]
-fn agent_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, a: &Agent, place: Option<&str>, sel: bool) {
+fn agent_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, a: &Agent, place: Option<&str>, sel: bool, busy: Doing) {
     let ov = fg("overlay");
     let end = x0 + cw;
     let mut x = x0 + 1;
@@ -424,7 +455,10 @@ fn agent_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, a: &Agent, pl
     }
     // (An ASLEEP idle agent: the sidebar's sleep icon in its idle `○`'s cell.)
     let glyph = if a.asleep && a.cat == Some(Cat::Idle) { crate::sidebar::layout::ASLEEP_ICON } else { a.glyph };
-    x = put(buf, x, y, end, glyph, fg(a.color.unwrap_or("overlay")));
+    x = match busy {
+        Some((g, _)) => put(buf, x, y, end, g, fg(BUSY_HUE)),
+        None => put(buf, x, y, end, glyph, fg(a.color.unwrap_or("overlay"))),
+    };
     x = put(buf, x, y, end, " ", ov);
 
     let need = m.reason_of_agent(a);
@@ -472,11 +506,12 @@ fn agent_row(m: &Menu, buf: &mut Buffer, x0: u16, y: u16, cw: u16, a: &Agent, pl
     let avail = room(right_w(&tag, here)) as usize;
     // A rate-limited agent (never in NEEDS YOU) says its limit where an
     // asking one says what it asks: `limit  resets Tue 1:00 AM`.
-    let reason = need
-        .map(|n| {
+    let reason = busy
+        .map(|(_, word)| (word.to_string(), BUSY_HUE, String::new()))
+        .or_else(|| need.map(|n| {
             let text = plain(&n.reason);
             (n.reason_word.clone(), reason_color(a, !n.reason.is_empty()), text)
-        })
+        }))
         .or_else(|| {
             a.limit.as_ref().map(|l| {
                 let (word, text) = crate::view::limit_words(l, &a.detail, m.data.view.now);
@@ -1225,5 +1260,27 @@ mod tests {
         let b = t.backend().buffer().clone();
         assert!(dump(&b, false)[2].contains("Application link"));
         assert!(dump(&b, true)[0].contains("\x1b[0;38;2;69;71;90;48;2;30;30;46m╭─ "));
+    }
+
+    /// A tab being worked on says so in place of its state, with a spinner
+    /// that keeps the frames coming; a pressed row stands on surface2.
+    #[test]
+    fn busy_and_pressed_rows() {
+        let mut snap = fixture();
+        for w in snap.windows.iter_mut().filter(|w| w.id == "@6") {
+            w.tab_busy = Some(crate::view::Busy { verb: crate::view::Verb::Parking, at: 999 });
+        }
+        let mut m = Menu::new(data_of(&snap), Tab::All);
+        let f = frame(&mut m, 110, 34);
+        let row = &f[at(&f, "Island resize")];
+        assert!(row.contains("parking…") && SPIN.iter().any(|s| row.contains(s)), "{row}");
+        assert!(m.spinning);
+        let mut m = menu();
+        let y = at(&frame(&mut m, 110, 34), "Commodities") as u16;
+        assert!(!m.spinning);
+        let on = |b: &Buffer| (0..110).filter(|x| b[(*x, y)].bg == crate::palette::color("surface2")).count();
+        let before = on(&buffer(&mut m, 110, 34));
+        m.pressed = m.rows.iter().filter_map(Row::target).find(|t| t.win == "@4");
+        assert!(on(&buffer(&mut m, 110, 34)) > before + 40);
     }
 }

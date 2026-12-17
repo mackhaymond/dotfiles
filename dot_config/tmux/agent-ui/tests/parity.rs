@@ -496,7 +496,7 @@ fn actions_reach_the_test_server_only() {
     actions.go(&snap, "/dev/ttys999", "entry:1790000100-12", "stash").unwrap();
     let log = wait_for(&out, "closed-tabs.sh reopen");
     assert!(log.contains("closed-tabs.sh reopen  /dev/ttys999 1790000100-12"), "{log}");
-    assert_eq!(actions.close(&snap, "/dev/ttys999", "entry:1790000100-12", "stash").unwrap(), "discarded · ⌘Z brings it back");
+    assert_eq!(actions.close(&snap, "/dev/ttys999", "entry:1790000100-12", "stash").unwrap().done, "discarded · ⌘Z brings it back");
     let log = wait_for(&out, "closed-tabs.sh unpin");
     assert!(log.contains("closed-tabs.sh unpin 1790000100-12"), "{log}");
     // Snooze: snooze.sh's menu for a tab (w:@N), once the process it waits

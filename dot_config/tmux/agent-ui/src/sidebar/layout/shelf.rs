@@ -316,6 +316,8 @@ fn settle_row(view: &ViewModel, a: &Agent, r: SettleRec, cx: Cx) -> Line {
             vec![arrow(format!("snooze till {when}"), "peach"), arrow(format!("snooze {when}"), "peach"), arrow(when, "peach"), arrow("snooze".into(), "peach")]
         }
     };
+    // (Being settled, parked, ...: the verb in the recommendation's place.)
+    let recs = super::busy_word(a, cx).map_or(recs, |b| vec![vec![bold(format!("{} {}", b.glyph, b.word), b.hue)], vec![bold(b.glyph, b.hue)]]);
     let title = short_title(a);
     // (The right side's cell after it, and one between it and the title.)
     let keep = SETTLE_TITLE_MIN.min(inner(cx.w) / 3).min(dwidth(&title));

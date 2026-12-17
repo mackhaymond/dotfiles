@@ -50,6 +50,13 @@
 //!   while the pager runs (with `-E` those keys would go to `less`, where a
 //!   bare Esc cannot be told from an arrow key's); `q` quits the pager and
 //!   the script's last step closes the popup (`display-popup -C -c <tty>`).
+//! - **Nothing to look at for long** (2026-12-17: git could take 2 s with no
+//!   sign of life): the work runs on a thread; not done [`GRACE`] after the
+//!   start, the popup opens on "reading changes…" ([`Gate`]) and its script
+//!   waits on a FIFO for the go-ahead, then pages in the same popup. Its
+//!   title is the tab's alone (a popup's title is fixed once open): the
+//!   stats are the diff's first line ([`stats_line`]). A refusal closes the
+//!   popup, then toasts. Esc meanwhile closes it and drops the work.
 //! - **The client** is required: tmux would guess one otherwise (and
 //!   notify.sh needs it). Without it: stderr, exit 2.
 //! - **Blocking**: tmux's `display-popup` client returns when the popup
@@ -72,6 +79,7 @@ use crate::tmux::{Socket, Tmux, Window};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: agent-ui diff WINDOW_ID --client <tty> [--after <pid>] [--print]";
@@ -94,6 +102,11 @@ pub const SKIP_MARK: &str = "# untracked, not shown: ";
 const AFTER_MAX: Duration = Duration::from_secs(3);
 /// ...and, the popup refused once, before the one retry.
 pub const RETRY_AFTER: Duration = Duration::from_millis(300);
+
+/// The work done within this: no "reading changes…" first (no flicker).
+pub const GRACE: Duration = Duration::from_millis(150);
+/// How often the early popup's client is looked at while the work runs.
+const POLL: Duration = Duration::from_millis(20);
 
 /// The command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,10 +383,27 @@ impl Pager {
         }
     }
 
-    /// The popup's shell command: page `file` (opened, then unlinked, so
-    /// an Esc that kills the pager leaves nothing behind), then run `close`
-    /// (the argv that closes the popup) once the pager quits.
+    /// The popup's shell command: [`page`](Self::page) `file`, then run
+    /// `close` (the argv that closes the popup) once the pager quits.
     pub fn script(&self, file: &Path, close: &[String]) -> String {
+        format!("{}; {}", self.page(file), quoted(close))
+    }
+
+    /// The same before the diff is there ([`Gate`]): say so, wait for a line
+    /// on `fifo` (the directory to start in; empty: nothing to show), page
+    /// `file` or not, then `close`. (Opening the FIFO, then unlinking it,
+    /// says the popup is up. No echo: a key typed meanwhile is the pager's.)
+    pub fn early_script(&self, fifo: &Path, file: &Path, close: &[String]) -> String {
+        let f = quote(&fifo.to_string_lossy());
+        let (r, g, b) = crate::palette::rgb("overlay2");
+        format!("exec 3<{f} && rm -f {f}; stty -echo 2>/dev/null; printf '\\033[?25l\\033[38;2;{r};{g};{b}m  reading changes…\\033[m'; \
+            read -r d <&3; exec 3<&-; printf '\\033[H\\033[2J\\033[?25h'; \
+            [ -n \"$d\" ] && {{ cd \"$d\" 2>/dev/null; {}; }}; {}", self.page(file), quoted(close))
+    }
+
+    /// Page `file` (opened, then unlinked, so an Esc that kills the pager
+    /// leaves nothing behind).
+    fn page(&self, file: &Path) -> String {
         let f = quote(&file.to_string_lossy());
         // -c paints from the top: delta's `navigate` makes less search for
         // the first file at start, which on a diff shorter than the popup
@@ -384,18 +414,39 @@ impl Pager {
                 quote(&format!("{} -R -c --mouse", less.to_string_lossy())), quote(&delta.to_string_lossy())),
             Pager::Less(l) => format!("{} -R -c --mouse", quote(&l.to_string_lossy())),
         };
-        let close: Vec<String> = close.iter().map(|a| quote(a)).collect();
-        format!("exec <{f} && rm -f {f}; {page}; {}", close.join(" "))
+        format!("exec <{f} && rm -f {f}; {page}")
     }
+}
+
+/// `argv` as one shell command.
+fn quoted(argv: &[String]) -> String {
+    argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
 }
 
 /// The popup's title: ` d · <title> · +A −R · Nf ` (` · unverified` when
 /// the files are the fallback's; `#` doubled: it is a format).
 pub fn title(letter: &str, label: &str, s: &DiffStat, verified: bool) -> String {
+    format!(" {} · {}{} ", head(letter, label), s.badge(), tail(verified)).replace('#', "##")
+}
+
+/// The title of a popup opened before the stats are known.
+pub fn early_title(letter: &str, label: &str) -> String {
+    format!(" {} ", head(letter, label)).replace('#', "##")
+}
+
+/// ...whose diff starts with them.
+pub fn stats_line(s: &DiffStat, verified: bool) -> String {
+    format!("{}{}\n", s.badge(), tail(verified))
+}
+
+/// `d · <title>`.
+fn head(letter: &str, label: &str) -> String {
     let label = crate::text::clip(&crate::text::sanitize(label), 48);
-    let head = if letter.is_empty() { label } else { format!("{letter} · {label}") };
-    let tail = if verified { "" } else { " · unverified" };
-    format!(" {head} · {}{tail} ", s.badge()).replace('#', "##")
+    if letter.is_empty() { label } else { format!("{letter} · {label}") }
+}
+
+fn tail(verified: bool) -> &'static str {
+    if verified { "" } else { " · unverified" }
 }
 
 /// `display-popup` (after `tmux -u [-L/-S]`) for `script`: on `client`,
@@ -488,7 +539,7 @@ fn files_of(tmux: &Tmux, w: &Window) -> Result<(Files, bool), String> {
 
 /// notify.sh (`$NOTIFY_SH`, else the scripts directory's) on `client`;
 /// `#` doubled, notify.sh expands formats.
-fn notify(tmux: &Tmux, client: &str, kind: &str, text: &str) {
+pub(crate) fn notify(tmux: &Tmux, client: &str, kind: &str, text: &str) {
     let script = std::env::var("NOTIFY_SH").ok().filter(|s| !s.is_empty())
         .map_or_else(|| crate::actions::scripts_dir().join("notify.sh"), PathBuf::from);
     let mut c = Command::new(script);
@@ -507,14 +558,197 @@ fn wait_gone(pid: i32) {
     std::thread::sleep(Duration::from_millis(60));
 }
 
-/// A new private temp file (0600) holding `text`.
-fn temp_file(text: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// A new temp name ending in `ext`.
+fn temp_name(ext: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let p = std::env::temp_dir().join(format!("agent-ui-diff-{}-{nanos}.diff", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
-    f.write_all(text.as_bytes())?;
+    std::env::temp_dir().join(format!("agent-ui-diff-{}-{nanos}{ext}", std::process::id()))
+}
+
+/// `text` in the new private (0600) file `p`.
+fn write_private(p: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)?;
+    f.write_all(text.as_bytes())
+}
+
+/// A new private temp file holding `text`.
+fn temp_file(text: &str) -> std::io::Result<PathBuf> {
+    let p = temp_name(".diff");
+    write_private(&p, text)?;
     Ok(p)
+}
+
+extern "C" {
+    fn mkfifo(path: *const std::os::raw::c_char, mode: std::os::raw::c_uint) -> i32;
+}
+
+/// What an early popup waits at: a private directory with the FIFO its
+/// script reads one line from ([`Pager::early_script`]) and the diff beside
+/// it. Gone on drop.
+struct Gate {
+    dir: PathBuf,
+    /// The FIFO, held open both ways: the line keeps until it is read, and
+    /// this process gone is an end of file (nothing to show).
+    line: std::fs::File,
+}
+
+impl Gate {
+    fn new() -> std::io::Result<Gate> {
+        use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+        let dir = temp_name(".d");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let fifo = dir.join("go");
+        let open = || {
+            let c = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+            // SAFETY: a NUL-terminated path.
+            if unsafe { mkfifo(c.as_ptr(), 0o600) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            std::fs::OpenOptions::new().read(true).write(true).open(&fifo)
+        };
+        match open() {
+            Ok(line) => Ok(Gate { dir, line }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    fn fifo(&self) -> PathBuf {
+        self.dir.join("go")
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.join("diff")
+    }
+
+    /// The popup's script ran (it unlinked the FIFO).
+    fn ran(&self) -> bool {
+        !self.fifo().exists()
+    }
+
+    /// The go-ahead: page `text`, started in `dir`; None: nothing to show.
+    fn go(&mut self, page: Option<(&str, &Path)>) -> std::io::Result<()> {
+        let at = match page {
+            Some((text, dir)) => {
+                write_private(&self.file(), text)?;
+                dir.to_string_lossy().into_owned()
+            }
+            None => String::new(),
+        };
+        self.line.write_all(format!("{at}\n").as_bytes())
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What the work came to: the diff, or the toast (text, kind) in its place.
+type Done = Result<Ready, (String, &'static str)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ready {
+    diff: String,
+    stat: DiffStat,
+    verified: bool,
+    /// Where the pager starts: the first repo.
+    dir: PathBuf,
+    letter: String,
+    label: String,
+}
+
+enum News {
+    /// The tab's letter and label, known early.
+    Tab(String, String),
+    Done(Done),
+}
+
+/// The snapshot, the files and all the git work, for window `win`.
+fn work(tmux: &Tmux, win: &str, tell: &Sender<News>) -> Done {
+    let warn = |m: String| (m, "warn");
+    let snap = tmux.snapshot();
+    let w = snap.rows(win).next().ok_or_else(|| warn(format!("diff: {}", crate::actions::PANE_GONE)))?;
+    let (letter, label) = (w.key.trim().to_string(), w.label.clone());
+    let _ = tell.send(News::Tab(letter.clone(), label.clone()));
+    let (files, verified) = files_of(tmux, w).map_err(warn)?;
+    let diff = all_diffs(&files).map_err(warn)?;
+    let stat = stat(&diff);
+    if stat.files == 0 {
+        return Err((format!("{}: no uncommitted changes", name_of(w)), "info"));
+    }
+    let dir = files.first().map_or_else(|| "/".into(), |(r, _)| r.clone());
+    Ok(Ready { diff, stat, verified, dir, letter, label })
+}
+
+/// The work's news up to `until` (None: until it is done): its result, or
+/// None while it is still out. `tab` takes the tab's name on the way.
+fn news(rx: &Receiver<News>, until: Option<Instant>, tab: &mut Option<(String, String)>) -> Option<Done> {
+    loop {
+        let got = match until {
+            Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match got {
+            Ok(News::Tab(k, l)) => *tab = Some((k, l)),
+            Ok(News::Done(d)) => return Some(d),
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => return Some(Err(("diff: it died reading the changes".into(), "warn"))),
+        }
+    }
+}
+
+/// How an early popup ended.
+enum Early {
+    /// It came up and has closed: with the work's result, or None when he
+    /// closed it before there was one.
+    Shown(Option<Done>),
+    /// tmux never opened it (another popup up): the result, if in.
+    Never(Option<Done>),
+}
+
+/// The popup on "reading changes…" (tried `tries` times), the work's result
+/// handed to it when it lands; returns once it has closed.
+fn early(tmux: &Tmux, client: &str, pager: &Pager, tab: &(String, String), rx: &Receiver<News>, tries: u32) -> Early {
+    let Ok(mut gate) = Gate::new() else { return Early::Never(None) };
+    let script = pager.early_script(&gate.fifo(), &gate.file(), &close_argv(tmux, client));
+    let argv = popup_args(client, &early_title(&tab.0, &tab.1), Path::new("/"), &script);
+    let mut done: Option<Done> = None;
+    for n in 0..tries {
+        if n > 0 {
+            std::thread::sleep(RETRY_AFTER);
+        }
+        let mut c = tmux.command();
+        c.args(&argv);
+        let Ok(mut popup) = c.spawn() else { break };
+        while let Ok(None) = popup.try_wait() {
+            if done.is_some() {
+                let _ = popup.wait();
+                break;
+            }
+            done = news(rx, Some(Instant::now() + POLL), &mut None);
+            match &done {
+                None => {}
+                Some(Ok(r)) => {
+                    let text = stats_line(&r.stat, r.verified) + &r.diff;
+                    if let Err(e) = gate.go(Some((&pager.content(&text), &r.dir))) {
+                        done = Some(Err((format!("diff: {e}"), "warn")));
+                        let _ = gate.go(None);
+                    }
+                }
+                Some(Err(_)) => {
+                    let _ = gate.go(None);
+                }
+            }
+        }
+        if gate.ran() {
+            return Early::Shown(done);
+        }
+    }
+    Early::Never(done)
 }
 
 /// Raise the popup (`argv`) and wait for it to close: true if it ran (its
@@ -543,39 +777,47 @@ pub fn run(tmux: Tmux, args: &[String]) -> ExitCode {
         notify(&tmux, client, kind, &m);
         ExitCode::from(1)
     };
-    let snap = tmux.snapshot();
-    let Some(w) = snap.rows(&a.win).next().cloned() else {
-        return refuse(format!("diff: {}", crate::actions::PANE_GONE), "warn");
-    };
-    let (files, verified) = match files_of(&tmux, &w) {
-        Ok(f) => f,
-        Err(m) => return refuse(m, "warn"),
-    };
-    let diff = match all_diffs(&files) {
-        Ok(d) => d,
-        Err(m) => return refuse(m, "warn"),
-    };
-    let s = stat(&diff);
-    if s.files == 0 {
-        return refuse(format!("{}: no uncommitted changes", name_of(&w)), "info");
+    let (tx, rx) = mpsc::channel();
+    let grace = Instant::now() + GRACE;
+    {
+        let (tmux, win) = (tmux.clone(), a.win.clone());
+        std::thread::spawn(move || {
+            let d = work(&tmux, &win, &tx);
+            let _ = tx.send(News::Done(d));
+        });
+    }
+    if let Some(pid) = a.after.filter(|_| !a.print) {
+        wait_gone(pid);
     }
     let pager = Pager::find();
-    let file = match temp_file(&pager.content(&diff)) {
+    let mut tab = None;
+    let mut done = news(&rx, (!a.print).then_some(grace), &mut tab);
+    if done.is_none() {
+        let tab = tab.take().unwrap_or_else(|| (String::new(), "diff".into()));
+        match early(&tmux, client, &pager, &tab, &rx, if a.after.is_some() { 2 } else { 1 }) {
+            Early::Shown(Some(Err((m, kind)))) => return refuse(m, kind),
+            Early::Shown(_) => return ExitCode::SUCCESS,
+            // (Once more below, when the work is done.)
+            Early::Never(d) => done = d,
+        }
+    }
+    let r = match done.or_else(|| news(&rx, None, &mut tab)) {
+        Some(Ok(r)) => r,
+        Some(Err((m, kind))) => return refuse(m, kind),
+        None => return refuse("diff: no answer".into(), "warn"),
+    };
+    let file = match temp_file(&pager.content(&r.diff)) {
         Ok(f) => f,
         Err(e) => return refuse(format!("diff: {e}"), "warn"),
     };
     let script = pager.script(&file, &close_argv(&tmux, client));
-    let dir = files.first().map(|(r, _)| r.clone()).unwrap_or_else(|| "/".into());
-    let argv = popup_args(client, &title(w.key.trim(), &w.label, &s, verified), &dir, &script);
+    let argv = popup_args(client, &title(&r.letter, &r.label, &r.stat, r.verified), &r.dir, &script);
     if a.print {
         let mut out = std::io::stdout().lock();
         for x in &argv {
             let _ = writeln!(out, "{x}");
         }
         return ExitCode::SUCCESS;
-    }
-    if let Some(pid) = a.after {
-        wait_gone(pid);
     }
     let mut ran = show(&tmux, &argv, &file);
     if !ran && a.after.is_some() {

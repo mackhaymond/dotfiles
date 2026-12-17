@@ -2459,7 +2459,17 @@ fn shell_row_with(s: &Agent, cx: Cx, space: Ink, tag: Option<Vec<Seg>>) -> Row {
     } else {
         left.push(bold(PROMPT, "green"));
     }
-    let mut right = tag.unwrap_or_default();
+    // (Being parked, closed, ...: the spinner and the verb, before its tag.)
+    let doing = busy_word(s, cx);
+    let mut right = Vec::new();
+    if let Some(b) = &doing {
+        // (The glyph alone where the words would leave no label.)
+        let full = format!("{} {}", b.glyph, b.word);
+        let roomy = inner(w) >= width(&left) + dwidth(&full) + 2 + DOING_MIN;
+        right.push(bold(if roomy { full } else { b.glyph.to_string() }, b.hue));
+        right.extend(tag.is_some().then(|| seg(" ", "text")));
+    }
+    right.extend(tag.unwrap_or_default());
     right.push(seg(" ", "text"));
     if mine && cx.seconds() {
         right.push(seg(MINE, MINE_HUE));
@@ -2479,7 +2489,8 @@ fn shell_row_with(s: &Agent, cx: Cx, space: Ink, tag: Option<Vec<Seg>>) -> Row {
         }
         None => left.push(seg(clip_left(&dir, room), if back { BACK_HUE } else if mine { "text" } else { "sub" })),
     }
-    let row = tile_row(w, bg, left, right).click(w, Target::Shell { win: s.window_id.clone(), session: s.session.clone() });
+    let mut row = tile_row(w, bg, left, right).click(w, Target::Shell { win: s.window_id.clone(), session: s.session.clone() });
+    row.anim = doing.is_some();
     if s.selected {
         sel_row(row)
     } else {
@@ -2519,7 +2530,11 @@ fn shells_line_by(shells: &[&Agent], cx: Cx, ink: &dyn Fn(&Agent) -> Ink) -> Row
             pill.push(bold(PROMPT, "green"));
         }
         let ink = if own(s, cx) { "text" } else if marked(s) { BACK_HUE } else { "sub" };
-        pill.push(seg(clip(&sanitize(&s.shell), 14), ink));
+        pill.push(match busy_word(s, cx) {
+            // (The verb in its label's place.)
+            Some(b) => bold(format!("{} {}", b.glyph, b.word), b.hue),
+            None => seg(clip(&sanitize(&s.shell), 14), ink),
+        });
         if s.selected {
             for p in &mut pill {
                 (p.fg, p.bg) = (Ink::Pal(SEL_INK), Some(Ink::Pal(SEL_BG)));
@@ -2546,7 +2561,8 @@ fn shells_line_by(shells: &[&Agent], cx: Cx, ink: &dyn Fn(&Agent) -> Ink) -> Row
         segs.extend(pill);
         targets.push((x0 as u16, (m + x) as u16, Target::Shell { win: s.window_id.clone(), session: s.session.clone() }));
     }
-    Row { targets, ..tile_row(w, Ink::Pal(TERM_BG), segs, vec![]) }
+    let anim = shells.iter().any(|s| busy_word(s, cx).is_some());
+    Row { targets, anim, ..tile_row(w, Ink::Pal(TERM_BG), segs, vec![]) }
 }
 
 // ---------------------------------------------------------------- agents
@@ -2690,6 +2706,23 @@ impl Word {
     fn idle(&self) -> bool {
         self.word.is_empty()
     }
+
+    /// Something is being done to the tab ([`busy_word`]).
+    fn busy(&self) -> bool {
+        self.hue == BUSY_HUE
+    }
+}
+
+/// What a tab being parked, closed, answered, ... is drawn in
+/// ([`busy_word`]): lavender, calm, and no state's own hue.
+pub(crate) const BUSY_HUE: Hue = "lavender";
+
+/// THE BUSY WORD ([`Agent::busy_at`] at the frame's clock): the spinner and
+/// `parking…`, on an agent's row or a shell's, over whatever state it has.
+/// Its row is [`Row::anim`], so a mark that goes stale is dropped within a
+/// spinner tick.
+fn busy_word(a: &Agent, cx: Cx) -> Option<Word> {
+    a.busy_at(cx.now).map(|v| Word { glyph: SPIN[cx.spin % SPIN.len()], word: v.word(), hue: BUSY_HUE })
 }
 
 /// The state word, the library's `show` verdict ([`Agent::cat`]):
@@ -2699,10 +2732,10 @@ impl Word {
 /// whatever its last turn said); idle says nothing ([`Word::idle`]), unless it came back from
 /// a snooze ([`marked`]): then `󰀠 back` (peach), the quietest word there is,
 /// its age the time since it woke ([`back_age`]); every louder state above
-/// keeps its own look over it. None for a
-/// plain shell.
+/// keeps its own look over it. A tab being parked, closed, ... says that
+/// ([`busy_word`]) over any of them. None for a plain shell.
 fn state_word(a: &Agent, cx: Cx) -> Option<Word> {
-    word_at(a, cx.spin)
+    busy_word(a, cx).or_else(|| word_at(a, cx.spin))
 }
 
 /// [`state_word`] at spinner frame `spin` (the overview's cards say their
@@ -3418,6 +3451,9 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // (Its edge from 26 columns, like second lines: narrower, the title.)
     let edged = mine && cx.seconds();
     let busy = word.as_ref().filter(|x| !x.idle()).map(|x| x.hue);
+    // (Being parked, closed, ...: the verb stands for its state, its %, its
+    // ETR and, on one line, its age.)
+    let doing = word.as_ref().is_some_and(Word::busy);
     let back = word.as_ref().is_some_and(|x| x.word == BACK_WORD);
     let bg = agent_bg(a, k, mine, a.cat == Some(Cat::Done) && busy == Some(cat_hue(Cat::Done)), back || cx.kept == KeptForm::Asking);
     let rail = if a.selected {
@@ -3441,11 +3477,11 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     } else {
         age_of(a, cx)
     })
-    .filter(|g| cx.ages() && !g.is_empty() && word.is_some());
+    .filter(|g| cx.ages() && !g.is_empty() && word.is_some() && !(doing && msg.is_none()));
     let asking = cx.kept == KeptForm::Asking;
     // (Its own ask or failure, agent-status's verdict as the view has it,
     // keeps its words: "still need this?" yields to it; the peach rail stays.)
-    let question = asking && !matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed));
+    let question = asking && !doing && !matches!(a.cat, Some(Cat::NeedsInput | Cat::Failed));
     let side = if question && side.is_none() { Some(vec![bold(KEPT_ASK_SHORT, BACK_HUE)]) } else { side };
     // Dim text on a tile needs the surface's dim; the own card's lift
     // needs `sub` (overlay2 is about 3:1 there).
@@ -3454,7 +3490,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     // stat, at the first row's right end; short of room the state word goes
     // to its glyph, then goes, before it does. (A done card's `✓ done` word
     // is its done mark: no second `✓`.)
-    let cell = a.progress_cell(cx.now).filter(|c| *c != Pct::Done);
+    let cell = a.progress_cell(cx.now).filter(|c| *c != Pct::Done && !doing);
     let pct = cell.map(|c| pct_seg(c, dimc));
     // Its ETR beside the number ([`etr_seg`], a working one's only): the
     // FIRST thing to go short of room, before the word, the glyph and the
@@ -3509,7 +3545,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     let lead = cx.b.lead() + if inline { BADGE_W + 1 } else { 0 };
     // A paused card with its second line says `paused` there: the first
     // line keeps just the ⏸ (one word once, not twice).
-    let paused = a.cat == Some(Cat::Paused) && !a.in_flight;
+    let paused = a.cat == Some(Cat::Paused) && !a.in_flight && !doing;
     let word_below = paused && msg.is_some();
     // A one-line card's insight extras ([`extras`]: the diff badge) before
     // its word; a two-line card's go on its second line.
@@ -3739,7 +3775,7 @@ fn agent_rows_with(a: &Agent, cx: Cx, two: bool, k: usize, space: Ink, tag: Opti
     if cw > 0 && chip_x + cw <= margin(cx.w) + inner(cx.w) {
         first.targets.insert(0, (chip_x as u16, (chip_x + cw) as u16, Target::Kids(a.window_id.clone())));
     }
-    first.anim = word.as_ref().is_some_and(Word::working);
+    first.anim = doing || word.as_ref().is_some_and(Word::working);
     let sel = |rows: Vec<Row>| if a.selected { rows.into_iter().map(sel_row).collect() } else { rows };
     let Some(m) = msg else {
         // A one-line card's open family: its rows, or its strip, as the
@@ -3935,8 +3971,12 @@ fn kid_chips(a: &Agent, open: bool) -> Vec<Seg> {
 /// Paused: ⏸ (or the limit's mark). Finished: `✓`, green while its parent
 /// has not collected the result (`@agent_spawn_result` ready, or an unseen
 /// done), dim once read; idle with no finish yet (born, not started): a dim
-/// `○`.
+/// `○`. Being closed, started, ... says that over any of them
+/// ([`busy_word`]).
 fn kid_state(k: &Agent, cx: Cx, dimc: Hue) -> (Seg, bool, bool) {
+    if let Some(b) = busy_word(k, cx) {
+        return (bold(format!("{} {}", b.glyph, b.word), b.hue), true, false);
+    }
     match k.cat {
         Some(c @ (Cat::NeedsInput | Cat::Failed)) => {
             let w = cat_word(k, c);
@@ -3970,7 +4010,7 @@ fn kid_state(k: &Agent, cx: Cx, dimc: Hue) -> (Seg, bool, bool) {
 /// result is in shows the icon before its `✓` (still green while unread:
 /// the result is what its parent needs). Title, cap, age, rail unchanged.
 fn kid_sleep(k: &Agent, state: Seg, dimc: Hue) -> Vec<Seg> {
-    if !(k.asleep && k.cat == Some(Cat::Idle)) {
+    if !(k.asleep && k.cat == Some(Cat::Idle)) || state.fg == Ink::Pal(BUSY_HUE) {
         return vec![state];
     }
     if state.text == "○" {
@@ -3987,7 +4027,7 @@ fn kid_sleep(k: &Agent, state: Seg, dimc: Hue) -> Vec<Seg> {
 fn kid_cap(k: &Agent, cx: Cx, space: Ink, bg: Ink) -> Seg {
     let text = k.letter.map_or_else(|| " ".repeat(BADGE_W), |c| c.cap());
     match k.cat {
-        _ if cx.b.loud => cx.b.seg(k, space, bg, false),
+        _ if cx.b.loud || busy_word(k, cx).is_some() => cx.b.seg(k, space, bg, false),
         Some(c @ (Cat::NeedsInput | Cat::Failed)) => block(text, "crust", cat_hue(c)),
         _ if (k.in_flight || k.cat == Some(Cat::Working)) && blink_on(cx.now) => block(text, "crust", cat_hue(Cat::Working)),
         _ => cx.b.seg(k, space, bg, false),
@@ -4027,8 +4067,13 @@ fn kid_row(k: &Agent, cx: Cx, bg: Ink, space: Ink, rail: Seg, edged: bool, dimc:
     let ink = if bright || k.is_current { "text" } else { dimc };
     left.push(seg(clip(&sanitize(k.kid_title()), room), ink));
     let mut row = tile_row(cx.w, bg, left, right).click(cx.w, Target::Go { win: k.window_id.clone(), session: k.session.clone() });
-    row.anim = k.in_flight || k.cat == Some(Cat::Working);
+    row.anim = kid_moves(k, cx);
     row
+}
+
+/// A child's row or pill draws a spinner: it works, or it is busy.
+fn kid_moves(k: &Agent, cx: Cx) -> bool {
+    k.in_flight || k.cat == Some(Cat::Working) || busy_word(k, cx).is_some()
 }
 
 /// An open family on ONE row (Design B, [`KidForm::Strip`]: the ladder's
@@ -4075,7 +4120,7 @@ fn kid_strip(a: &Agent, cx: Cx, bg: Ink, rail: Seg, edged: bool, dimc: Hue) -> R
         spans.push((x0, m + width(&left), Target::Go { win: k.window_id.clone(), session: k.session.clone() }));
         used += sep + pw;
         shown += 1;
-        working |= k.in_flight || k.cat == Some(Cat::Working);
+        working |= kid_moves(k, cx);
     }
     if shown < kids.len() {
         left.push(seg(if shown == 0 { format!("+{}", kids.len()) } else { more(kids.len() - shown) }, dimc));
@@ -4470,7 +4515,8 @@ fn dormant(sp: &Space, cx: Cx) -> bool {
 /// space, never a fresh one, never with `@space_fold_hours` 0 (that turns
 /// the whole recency fold off, this nudge with it).
 fn stale_space(sp: &Space, cx: Cx) -> Option<String> {
-    let live = [Cat::Working, Cat::NeedsInput, Cat::Failed, Cat::Done].iter().any(|&c| sp.counts.get(c) > 0);
+    let live = [Cat::Working, Cat::NeedsInput, Cat::Failed, Cat::Done].iter().any(|&c| sp.counts.get(c) > 0)
+        || sp.agents.iter().any(|a| a.busy_at(cx.now).is_some());
     if cx.fold_after <= 0 || sp.pending.is_some() || live || listed_back(sp, cx) > 0 || sp.agents.iter().any(|a| a.attention || a.in_flight) {
         return None;
     }
@@ -4501,7 +4547,8 @@ fn aged(a: &Agent, cx: Cx) -> bool {
 /// With `fold` (the ladder's idle-folding steps, row pressure), a space's
 /// idle agents go into its one idle line ([`fold_row`]), when there are 2+
 /// of them (never the client's window, never one back from a snooze:
-/// [`marked`]; a gate Mack has seen but not answered is needs-you, never idle)
+/// [`marked`], nor one being parked, opened, ...; a gate Mack has seen but not
+/// answered is needs-you, never idle)
 /// → (shown in place, folded). Without, none (an agent out of mind is its
 /// own one-line row: [`aged_row`]).
 fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a Agent>) {
@@ -4510,8 +4557,8 @@ fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a
 
 /// [`split_idle`] over any list of `items` holding agents (a space band's
 /// cards, [`crate::bands::Card`]), each `agent(item)`.
-fn split_idle_by<'a, T>(items: &'a [T], agent: impl Fn(&T) -> &Agent, fold: bool, _cx: Cx) -> (Vec<&'a T>, Vec<&'a T>) {
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !marked(a);
+fn split_idle_by<'a, T>(items: &'a [T], agent: impl Fn(&T) -> &Agent, fold: bool, cx: Cx) -> (Vec<&'a T>, Vec<&'a T>) {
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !marked(a) && a.busy_at(cx.now).is_none();
     let (idle, shown): (Vec<&T>, Vec<&T>) = items.iter().partition(|t| foldable(agent(t)));
     if idle.len() >= 2 {
         (shown, idle)
@@ -4575,13 +4622,13 @@ fn partial_rows(sp: &Space, cx: Cx, room: usize) -> Vec<Row> {
 }
 
 /// Which agents a collapsed space keeps first, when its rows run short:
-/// attention, then in flight, then the client's window, then any with a
+/// attention, then in flight (or being parked, opened, ...), then the client's window, then any with a
 /// message (a turn just done among them), then one back from a snooze
 /// (WEAK attention, a tier under done: [`marked`]); ties in list order.
 fn promotion_rank(a: &Agent, now: f64) -> u8 {
     if a.attention {
         0
-    } else if a.in_flight {
+    } else if a.in_flight || a.busy_at(now).is_some() {
         1
     } else if a.is_current {
         2
@@ -5159,8 +5206,12 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     // in for ([`Need::target`]: the prompt is there).
     let t = n.target();
     // (From 26 columns, like an agent card's second line: narrower, no room.)
-    let answering = lines >= 2 && cx.seconds() && crate::answer::answerable(t);
-    let word = a.cat.map(|c| cat_word(a, c));
+    // (Being answered, parked, ...: the verb stands for its state, and no
+    // chip is left to click twice.)
+    let doing = busy_word(t, cx);
+    let answering = lines >= 2 && cx.seconds() && doing.is_none() && crate::answer::answerable(t);
+    let moves = doing.is_some();
+    let word = doing.or_else(|| a.cat.map(|c| cat_word(a, c)));
     let hue = word.as_ref().map_or(a.color.unwrap_or("overlay2"), |x| x.hue);
     let bg = Ink::Mix(hue, NEED_TINT[tint]);
     let go = Target::Go { win: t.window_id.clone(), session: t.session.clone() };
@@ -5173,22 +5224,24 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     // (model::bg_tail): it asks, and the work goes on. (Children still
     // working are such work: `⚙ N`, N of them.)
     let kids = Some(a.kids_running()).filter(|&n| n > 0);
-    let tail = crate::model::bg_tail(a.cat, a.work_out, a.bg_count.or(kids)).unwrap_or_default();
+    let tail = if moves { None } else { crate::model::bg_tail(a.cat, a.work_out, a.bg_count.or(kids)) }.unwrap_or_default();
     let state = |full: bool| match &word {
         Some(x) if full => bold(format!("{} {}{tail}", x.glyph, x.word), hue),
+        Some(x) if moves => bold(x.glyph, hue),
         _ => bold(a.glyph, hue),
     };
     // An asking agent's % done, frozen at its last report ([`pct_seg`]):
     // at the right end, after the word. (Done: the `✓ done` word is its
     // mark, no second one.)
-    let pct = a.progress_cell(cx.now).filter(|c| *c != Pct::Done).map(|c| pct_seg(c, dim(true)));
+    let cell = a.progress_cell(cx.now).filter(|c| *c != Pct::Done && !moves);
+    let pct = cell.map(|c| pct_seg(c, dim(true)));
     // The richest right side that leaves the title room (its whole, or 10
     // cells: the word is worth a clipped title, as on an agent's card):
     // the word, then the glyph alone, then (a one-line card) no age.
     let one = lines < 2 || answering;
     // (Then the number alone, then none: the title, what to answer, is
     // worth more here.)
-    let short = a.progress_cell(cx.now).filter(|c| *c != Pct::Done).map(|c| pct_short(c, dim(true), 0));
+    let short = cell.map(|c| pct_short(c, dim(true), 0));
     let form = |full: bool, aged: bool, p: Option<&Seg>| {
         let mut r = vec![state(full)];
         r.extend(age.clone().filter(|_| aged));
@@ -5225,6 +5278,7 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     }
     first.push(bold(title, "text"));
     let mut rows = vec![card(bg, first, right)];
+    rows[0].anim = moves;
     if lines >= 2 {
         let indent = if cx.b.on { lead - 1 } else { 3 };
         // The harness mark under the solid letter cap ([`mark_lead`]): on
@@ -6158,6 +6212,40 @@ pub fn paint(frame: &Frame, buf: &mut Buffer) {
         put(buf, 0, y, &row.segs, row_bg);
     }
 }
+
+/// The PRESSED look, over `frame` already painted into `buf`: what a click on
+/// row `y` is about to do `t` for, until it is done. A row or card (its
+/// touching rows with that target) is lifted, its ground [`PRESSED_BG`]; a
+/// chip (or anything in the rail, where a cap is the whole row) is inverted.
+pub fn press(frame: &Frame, buf: &mut Buffer, t: &Target, y: u16) {
+    let (area, canvas) = (buf.area, Ink::Canvas.color());
+    let hit = |y: usize| -> Vec<u16> {
+        let Some(r) = frame.rows.get(y) else { return Vec::new() };
+        (0..frame.width.min(area.width)).filter(|&x| r.target_at(x) == Some(t)).collect()
+    };
+    let y = usize::from(y);
+    let chip = frame.width < PRESS_LIFT_MIN || hit(y).len() * 2 < usize::from(frame.width);
+    let touching = |y: &usize| !hit(*y).is_empty();
+    let up = (0..y).rev().take_while(touching);
+    let rows: Vec<usize> = if chip { vec![y] } else { up.chain((y..frame.rows.len()).take_while(touching)).collect() };
+    for y in rows.into_iter().filter(|&y| y < usize::from(area.height)) {
+        let ground = frame.rows[y].bg.map_or(canvas, Ink::color);
+        for x in hit(y) {
+            let c = &mut buf[(area.x + x, area.y + y as u16)];
+            if chip {
+                std::mem::swap(&mut c.fg, &mut c.bg);
+            } else if c.bg == ground {
+                c.bg = palette::color(PRESSED_BG);
+            }
+        }
+    }
+}
+
+/// A pressed row's ground ([`press`]): a step over every tile and the
+/// client's own lift.
+const PRESSED_BG: Hue = "surface2";
+/// Under this many columns (the rail) a pressed row inverts instead.
+const PRESS_LIFT_MIN: u16 = 8;
 
 /// `segs` drawn on row `y` from cell `x0` of the buffer's area, each at the
 /// cells the layout counted (a segment never spills into the next, whatever

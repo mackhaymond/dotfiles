@@ -305,9 +305,13 @@ impl Tmux {
 /// codex), read only by [`crate::status`]. Last of all `progress_hooked`
 /// (`@agent_progress_hooked`: codex-progress-hook's mark that a Codex tab's
 /// progress hooks are live, so its missing report reads `?%`:
-/// [`Window::progress_hooked`], [`crate::progress::enforced`]).
+/// [`Window::progress_hooked`], [`crate::progress::enforced`]). After it,
+/// `tab_busy` (`@tab_busy`, `"<verb> <epoch>"`: scripts/tab-busy-lib.sh's
+/// mark while a script parks, closes, ... the tab, [`crate::view::Busy`])
+/// and `born` (`@agent_born`, agent-birth.conf's: a tab born an agent whose
+/// agent has not shown up yet, [`crate::view::Agent::starting`]).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 76] = [
+pub const FIELDS: [&str; 78] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -317,7 +321,7 @@ pub const FIELDS: [&str; 76] = [
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
     "asleep", "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle", "pane_cmds",
-    "progress_hooked",
+    "progress_hooked", "tab_busy", "born",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -339,7 +343,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 76] = [
+pub const FORMATS: [&str; 78] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -356,6 +360,7 @@ pub const FORMATS: [&str; 76] = [
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
     "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
     "#{@agent_progress_seed}", "#{@agent_settle}", agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}",
+    "#{@tab_busy}", "#{@agent_born}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -502,7 +507,7 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 76, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 78, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
@@ -880,6 +885,13 @@ pub struct Window {
     /// that died without its SessionEnd, the window's agent since replaced)
     /// or of the old format (an epoch alone) counts as none.
     pub progress_hooked: bool,
+    /// `@tab_busy`: the mark a script holds on the tab while it parks,
+    /// closes, ... it (scripts/tab-busy-lib.sh); whether it still counts is
+    /// [`crate::view::Agent::busy_at`]'s call.
+    pub tab_busy: Option<crate::view::Busy>,
+    /// `@agent_born` (agent-birth.conf): born an agent then, its process not
+    /// seen yet; the watcher unsets it on its first tick (1 s) that sees one.
+    pub born: Option<i64>,
     /// `@pending_space`: the space number a pending space's claude holds
     /// (digits, no leading zero; None when unset or junk). Only counts in
     /// the [`PENDING`] session ([`Window::is_pending`]).
@@ -1068,6 +1080,8 @@ impl Window {
             kept_asked: num(p[69].trim()),
             settle: p[73].trim().into(),
             progress_hooked: hooked_by(&p[75], p[35].trim()),
+            tab_busy: crate::view::Busy::parse(p[76]),
+            born: num(p[77].trim()),
             pending_space: parse_slot(p[37].trim()),
             pending_request: p[38].into(),
             pending_color: p[39].trim().into(),
@@ -1404,7 +1418,7 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!((FIELDS[FIELDS.len() - 8], FORMATS[FIELDS.len() - 8]), ("progress_eta", "#{@agent_progress_eta}"));
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
@@ -1412,7 +1426,7 @@ pub(crate) mod tests {
         // Its seed mark, `@agent_progress_seed`, rides last but one (before
         // `@agent_settle`) and on the report too: `1` a seed; anything else
         // (unset) a real report.
-        assert_eq!((FIELDS[FIELDS.len() - 4], FORMATS[FIELDS.len() - 4]), ("progress_seed", "#{@agent_progress_seed}"));
+        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("progress_seed", "#{@agent_progress_seed}"));
         let s = |p: &str, seed: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_seed", seed)])).unwrap().progress;
         assert_eq!(s("0 1000 900 -", "1").map(|r| r.seed), Some(true));
         assert_eq!(s("0 1000 900 -", " 1 ").map(|r| r.seed), Some(true));
@@ -1540,11 +1554,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 76);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 77] {
+        assert_eq!(FIELDS.len(), 78);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 79] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 76].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 78].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1607,6 +1621,20 @@ pub(crate) mod tests {
         assert_eq!((w.state.as_str(), w.snooze_back), ("", Some(1_792_400_000)));
     }
 
+    /// `@tab_busy` and `@agent_born` ride last of all (no extra tmux call),
+    /// guarded, on a shell as on an agent.
+    #[test]
+    fn busy_and_born_fields() {
+        assert_eq!((FIELDS[76], FORMATS[76]), ("tab_busy", "#{@tab_busy}"));
+        assert_eq!((FIELDS[77], FORMATS[77]), ("born", "#{@agent_born}"));
+        assert!(fmt().ends_with(&format!("\x1f{}\x1f{}", guarded("#{@tab_busy}"), guarded("#{@agent_born}"))));
+        let w = Window::parse(&row("main", 1, "@1", &[("tab_busy", "parking 1792400000"), ("born", " 1792400001 ")])).unwrap();
+        assert_eq!(w.tab_busy, Some(crate::view::Busy { verb: crate::view::Verb::Parking, at: 1_792_400_000 }));
+        assert_eq!(w.born, Some(1_792_400_001));
+        let w = Window::parse(&row("main", 1, "@1", &[])).unwrap();
+        assert_eq!((w.tab_busy, w.born), (None, None));
+    }
+
     /// `@space_fold_hours` rides the client row's status tail (field 36;
     /// ⌘E's `@launch_agents` no longer rides it: the launcher popup,
     /// `agent-ui launch`, reads it in its own one call).
@@ -1626,7 +1654,7 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 8], FORMATS[FIELDS.len() - 7]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((FORMATS[FIELDS.len() - 10], FORMATS[FIELDS.len() - 9]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
@@ -1634,9 +1662,9 @@ pub(crate) mod tests {
         // `@agent_settle` rides before `pane_cmds`, trimmed; then, last of
         // all, `@agent_progress_hooked`: true only as "<epoch> <the window's
         // @agent_session_id>".
-        assert_eq!(FORMATS[FIELDS.len() - 3], "#{@agent_settle}");
-        assert_eq!((FIELDS[FIELDS.len() - 2], FORMATS[FIELDS.len() - 2]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
-        assert_eq!((FIELDS[FIELDS.len() - 1], FORMATS[FIELDS.len() - 1]), ("progress_hooked", "#{@agent_progress_hooked}"));
+        assert_eq!(FORMATS[FIELDS.len() - 5], "#{@agent_settle}");
+        assert_eq!((FIELDS[FIELDS.len() - 4], FORMATS[FIELDS.len() - 4]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
+        assert_eq!((FIELDS[FIELDS.len() - 3], FORMATS[FIELDS.len() - 3]), ("progress_hooked", "#{@agent_progress_hooked}"));
         let h = |v: &str, sid: &str| {
             Window::parse(&row("main", 1, "@1", &[("progress_hooked", v), ("session_id", sid)])).unwrap().progress_hooked
         };
@@ -1753,7 +1781,7 @@ pub(crate) mod tests {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
             "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}",
             "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}", "#{@agent_settle}",
-            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}"]
+            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}", "#{@tab_busy}", "#{@agent_born}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

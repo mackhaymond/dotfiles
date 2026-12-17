@@ -408,7 +408,7 @@ fn live_effects_through_the_state_machine() {
     src.core.stashed = agent_ui::stashed::Stash::at(Some(s.history()));
     let mut menu = Menu::new(src.load(), Tab::All);
     let actions = Actions { tmux: tmux.clone(), scripts: s.dir.join("scripts") };
-    let mut live = Live { actions, client: FAKE_TTY.into(), snap: src.core.snapshot.clone() };
+    let mut live = Live { actions, client: FAKE_TTY.into(), snap: src.core.snapshot.clone(), screen: None };
     let mut buf = Buffer::empty(Rect::new(0, 0, 110, 34));
     render(&mut menu, &mut buf, 0.0);
 
@@ -418,7 +418,8 @@ fn live_effects_through_the_state_machine() {
     menu.handle(&[Key::Char(' '), Key::Char('x')], &mut live);
     menu.frame_shown();
     menu.handle(&[Key::Char('y')], &mut live);
-    assert_eq!(menu.msg, "closed Island resize · ⌘Z brings it back");
+    // (The stub closes nothing: it is never called closed.)
+    assert_eq!(menu.msg, "closing Island resize…");
     // Stale confirm: x pressed, the window parked before the y.
     menu.sel = Some(RowKey::Agent("main".into(), ask.clone()));
     render(&mut menu, &mut buf, 0.0);

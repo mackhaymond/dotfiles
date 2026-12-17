@@ -1,6 +1,6 @@
 //! `agent-ui sleep-view`: what a SLEEPING agent tab shows (agent sleep,
 //! contract item 6). agent-sleep.sh ends the agent process and types
-//! ` agent-ui sleep-view --record <sid>.json && touch <sid>.json.woke && clear && cd … && claude
+//! ` agent-ui sleep-view --record <sid>.json && touch <sid>.json.woke && cd … && claude
 //! --resume …` into the pane's shell: this viewer holds the pane until Mack
 //! wakes it, and its exit 0 is the wake (the shell goes on into the resume).
 //!
@@ -24,6 +24,12 @@
 //! Esc do NOT exit: there is no "quit to the shell" (a bare shell in an agent
 //! tab is a stuck tab). SIGUSR1 (agent-sleep.sh `wake`) wakes too; SIGTERM /
 //! SIGHUP exit 1 quietly. Every exit restores the terminal.
+//!
+//! A wake is SAID (2026-12-17): the band reads "waking…" before the alternate
+//! screen goes, the same words stay on the shell's screen until the agent
+//! draws (or the typed line's own `clear`), and the window wears `@tab_busy
+//! waking <epoch>` with the focus notice posted ([`mark_waking`]), so every
+//! sidebar row says it too: Space Space runs no script that would.
 //!
 //! It blocks on poll(2) over stdin and a signal self-pipe with NO timeout
 //! while nothing is shown for a while: the only timed wait is the one that
@@ -175,6 +181,8 @@ pub enum Hint {
     Again,
     /// Some other key: "asleep: Space Space wakes it".
     Asleep,
+    /// Woken: the last frame.
+    Waking,
 }
 
 /// The key state: when the first Space came, and the hint up until when.
@@ -298,7 +306,11 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
     if !freed.is_empty() {
         facts.push(vec![(freed, ink)]);
     }
-    facts.push(vec![("Space Space".into(), key), (" to wake".into(), ink)]);
+    if hint == Hint::Waking {
+        facts = vec![vec![("waking…".into(), key)]];
+    } else {
+        facts.push(vec![("Space Space".into(), key), (" to wake".into(), ink)]);
+    }
     let width = |v: &[(String, Style)]| v.iter().map(|(t, _)| text::dwidth(t)).sum::<usize>();
     let title = if s.rec.title.is_empty() { "asleep".to_string() } else { s.rec.title.clone() };
     // Drop facts from the left (since, then freed) until the title keeps at
@@ -346,6 +358,7 @@ pub fn render(s: &Sleep, hint: Hint, now: f64, buf: &mut Buffer) {
         Hint::Again => vec![(" press ", ink), ("Space", key), (" again to wake", ink)],
         Hint::Asleep => vec![(" asleep: ", ink), ("Space Space", key),
             (" wakes it", ink)],
+        Hint::Waking => vec![(" waking…", key), (" resuming this conversation", ink)],
     };
     let mut fx = area.x;
     for (t, st) in line {
@@ -554,9 +567,57 @@ type Term = ratatui::Terminal<ratatui::backend::CrosstermBackend<BufWriter<io::S
 /// Block on keys and signals until a wake (true) or a SIGTERM / SIGHUP /
 /// a vanished terminal (false). (`sig`: installed first thing, [`run`].)
 fn interactive(s: &Sleep, sig: &Signals) -> Result<bool, Fail> {
-    let _guard = TermGuard::new().map_err(Fail::NoTerm)?;
-    up(s, sig).map_err(Fail::Io)
+    let guard = TermGuard::new().map_err(Fail::NoTerm)?;
+    let woken = up(s, sig).map_err(Fail::Io)?;
+    if woken {
+        mark_waking();
+        drop(guard);
+        // (Best effort: the wake goes on whatever the terminal says.)
+        let mut o = io::stdout().lock();
+        let _ = o.write_all(waking_words(&s.rec).as_bytes());
+        let _ = o.flush();
+    }
+    Ok(woken)
 }
+
+/// The shell's screen between this viewer and the agent's first frame: wiped
+/// (the typed line is on it), "waking <title>…" at the top.
+pub fn waking_words(rec: &Record) -> String {
+    let (r, g, b) = palette::rgb(BAND);
+    let what = text::clip(&text::sanitize(&rec.title), 60);
+    let what = if what.is_empty() { String::new() } else { format!(" {}", what.trim_end_matches('…')) };
+    format!("\x1b[H\x1b[2J\x1b[38;2;{r};{g};{b}m{ICON}  waking{what}…\x1b[0m\r\n")
+}
+
+/// `@tab_busy waking <now>` on this pane's window, then the focus notice
+/// (tab-busy-lib.sh's contract, [`mark_args`]; nobody clears it: it counts
+/// only while the tab is marked asleep). Outside tmux, or no answer within a moment:
+/// nothing, a wake never waits on its row.
+fn mark_waking() {
+    let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|p| p.starts_with('%')) else { return };
+    let mut c = crate::tmux::Tmux::from_env().command();
+    c.args(mark_args(&pane, text::now() as i64));
+    let set = crate::proc::run(c, None, MARK_WAIT).is_ok_and(|o| o.stdout.trim() == "1");
+    // (Set but empty: post nothing, as the library.)
+    if set && std::env::var("AGENT_FOCUS_NOTICE").map_or(true, |n| !n.is_empty()) {
+        crate::sidebar::notice::post(&crate::sidebar::notice::names()[1]);
+    }
+}
+
+/// The tmux command that writes the mark, printing 1 when it did: the
+/// library's own test and write in one call. The newest mark wins, but a live
+/// `waking` stays its first writer's (agent-sleep.sh's, which takes away only
+/// the exact value it wrote).
+pub fn mark_args(pane: &str, now: i64) -> Vec<String> {
+    let since = now - crate::view::BUSY_TTL;
+    let theirs = "#{&&:#{m:waking *,#{@tab_busy}},#{!=:#{@agent_asleep},}}";
+    let fresh = format!("#{{e|>:#{{s/^[a-z]* //:@tab_busy}},{since}}}");
+    ["if-shell", "-F", "-t", pane, &format!("#{{!:#{{&&:{theirs},{fresh}}}}}"),
+        &format!("set-option -w -t {pane} @tab_busy 'waking {now}' ; display-message -p 1")].map(String::from).to_vec()
+}
+
+/// The longest a wake waits for tmux to take its mark.
+const MARK_WAIT: Duration = Duration::from_millis(300);
 
 /// [`interactive`] once the terminal is up: every error here is [`Fail::Io`].
 fn up(s: &Sleep, sig: &Signals) -> io::Result<bool> {
@@ -585,6 +646,7 @@ fn up(s: &Sleep, sig: &Signals) -> io::Result<bool> {
         let (ready, []) = sig.wait(0, [], wait)?;
         let f = sig.take();
         if f.wake {
+            waking(&mut term, s);
             return Ok(true);
         }
         if f.exit {
@@ -615,11 +677,18 @@ fn up(s: &Sleep, sig: &Signals) -> io::Result<bool> {
         for k in keys {
             let (next, wake) = on_key(st, k, ms());
             if wake {
+                waking(&mut term, s);
                 return Ok(true);
             }
             st = next;
         }
     }
+}
+
+/// The last frame: "waking…" in the band (a draw that fails changes nothing:
+/// it wakes).
+fn waking(term: &mut Term, s: &Sleep) {
+    let _ = term.draw(|f| render(s, Hint::Waking, text::now(), f.buffer_mut()));
 }
 
 #[cfg(test)]
@@ -720,6 +789,10 @@ mod tests {
         assert!(plain(&buf)[29].contains("asleep: Space Space wakes it"));
         render(&s, Hint::Again, text::now(), &mut buf);
         assert!(plain(&buf)[29].contains("press Space again to wake"));
+        // Woken: the last frame says so, top and bottom.
+        render(&s, Hint::Waking, text::now(), &mut buf);
+        let p = plain(&buf);
+        assert!(p[0].contains("waking…") && !p[0].contains("to wake") && p[29].contains("waking…"), "{} / {}", p[0], p[29]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -809,5 +882,17 @@ mod tests {
         assert_eq!(exit_code(&Err(Fail::NoTerm(e()))), 0);
         // An EIO / EBADF once the terminal was up: never a wake.
         assert_eq!(exit_code(&Err(Fail::Io(e()))), 1);
+    }
+
+    /// What stays on the shell's screen, and the mark's one tmux call.
+    #[test]
+    fn a_wake_is_said() {
+        let w = waking_words(&Record { title: "Fix\x1b[31m it".into(), ..Record::default() });
+        assert!(w.starts_with("\x1b[H\x1b[2J") && w.contains("waking Fix") && w.contains("it…") && !w.contains("\x1b[31m"), "{w:?}");
+        assert!(waking_words(&Record::default()).contains("waking…"));
+        let a = mark_args("%7", 1000);
+        assert_eq!(&a[..4], ["if-shell", "-F", "-t", "%7"]);
+        assert!(a[4].contains("@agent_asleep") && a[4].contains(",955}"), "{}", a[4]);
+        assert_eq!(a[5], "set-option -w -t %7 @tab_busy 'waking 1000' ; display-message -p 1");
     }
 }

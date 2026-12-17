@@ -266,6 +266,8 @@ pub struct Data {
     /// `@agent_key` writes this frame needs persisted. Taken (and sent) by
     /// the live [`super::Source`]; never sent by `--once` or tests.
     pub key_writes: Vec<Write>,
+    /// window id → its pane ids ([`pane_gone`](Self::pane_gone)).
+    pub panes: HashMap<String, Vec<String>>,
 }
 
 /// ⌥W's target: `@agent_mru_cur` when it is a listed agent other than the
@@ -277,6 +279,19 @@ pub fn last_agent(listed: &HashSet<&str>, cur_win: Option<&str>, mru: (&str, &st
 }
 
 impl Data {
+    /// Window `win` as this data has it under `session` (its row may be
+    /// filtered or folded away); None: closed, parked or moved.
+    pub fn find(&self, win: &str, session: &str) -> Option<&Agent> {
+        let spaces = self.view.spaces.iter().flat_map(|s| s.agents.iter().chain(&s.plain));
+        spaces.chain(self.view.parked.iter().map(|p| &p.agent)).find(|a| a.window_id == win && a.session == session)
+    }
+
+    /// Window `win` is there without `pane` (a split that closed one of its
+    /// panes). Its panes not told: false.
+    pub fn pane_gone(&self, win: &str, pane: &str) -> bool {
+        self.panes.get(win).is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| p == pane))
+    }
+
     /// A one-shot build (`--once`, tests): no slot memory, no key memory.
     pub fn build(snap: &Snapshot, client: Option<&str>, now: f64, coll: &Collator, git: Option<&mut GitCache>,
         watcher_age: Option<f64>) -> Data {
@@ -326,7 +341,8 @@ impl Data {
         let a = letters::of_view(snap, &view, keys);
         let ids: HashSet<&str> = listed(&view).map(|a| a.window_id.as_str()).collect();
         let last = last_agent(&ids, view.cur_win.as_deref(), snap.mru());
-        Data { view, branches, letters: a.letters, last, key_writes: a.writes }
+        let panes = snap.windows.iter().map(|w| (w.id.clone(), w.pane_list.iter().map(|p| p.id.clone()).collect())).collect();
+        Data { view, branches, letters: a.letters, last, key_writes: a.writes, panes }
     }
 
     /// The letter of `win`, if it holds one.

@@ -294,6 +294,8 @@ pub enum Bottom {
     Routing(String),
     /// ⇧X: the ptys it would clean up (window id, name), waiting for y/n.
     Confirm(Vec<(String, String)>),
+    /// ⇧X, y: this many on their way out.
+    Cleaning(usize),
     /// What happened: until the next key.
     Said(Tone, String),
 }
@@ -1104,6 +1106,7 @@ fn bottom(f: &mut Frame, content: &Content, b: &Bottom, x: u16, y: u16, bw: u16)
             let right = vec![bold("y", "blue"), seg(" yes   ", "overlay2"), bold("n", "blue"), seg(" no ", "overlay2")];
             fit(w, vec![bold(" ⇧X ", "yellow"), seg(q, "text")], right, None)
         }
+        Bottom::Cleaning(n) => fit(w, vec![bold(" ⇧X ", DIM), seg(format!("cleaning {n} leftover{}…", if *n == 1 { "" } else { "s" }), "blue")], vec![], None),
         Bottom::Said(tone, s) => {
             let (g, hue) = match tone {
                 Tone::Good => (" ✓ ", "green"),
@@ -1225,6 +1228,39 @@ pub fn paint_pics(f: &Frame, buf: &mut Buffer) {
         }
     }
 }
+
+/// The PRESSED look over `f` already painted into `buf`: what is being gone
+/// to, until it is done. `hit`'s cells get [`PRESSED_BG`] for their ground
+/// (the sidebar's press); with none (a letter with no card here) the bottom
+/// row says it.
+pub fn press(hit: Option<&Hit>, buf: &mut Buffer) {
+    let Some(h) = hit else { return last_row(buf, "going there…") };
+    let cells = |b: &Buffer| -> Vec<(u16, u16)> {
+        (h.y..h.y.saturating_add(h.h).min(b.area.height)).flat_map(|y| (h.x..h.x.saturating_add(h.w).min(b.area.width)).map(move |x| (x, y))).collect()
+    };
+    // (Its ground: what its last cell wears.)
+    let Some(ground) = cells(buf).last().map(|&p| buf[p].bg) else { return };
+    for p in cells(buf) {
+        if buf[p].bg == ground {
+            buf[p].bg = crate::palette::color(PRESSED_BG);
+        }
+    }
+}
+
+/// `text` alone on `buf`'s last row, for what comes after the last frame.
+pub fn last_row(buf: &mut Buffer, text: &str) {
+    let a = buf.area;
+    if a.height == 0 {
+        return;
+    }
+    let (y, w) = (a.bottom() - 1, usize::from(a.width));
+    buf.set_style(ratatui::layout::Rect::new(a.x, y, a.width, 1), Style::reset());
+    buf.set_stringn(a.x, y, format!("{:w$}", format!("   {text}")), w,
+        Style::default().fg(crate::palette::color("blue")).bg(Ink::Canvas.color()));
+}
+
+/// A pressed card's ground.
+const PRESSED_BG: &str = "surface2";
 
 /// A buffer as plain text lines (the cells under a wide glyph skipped, as a
 /// terminal shows them): the frames for review, `--once --plain`.

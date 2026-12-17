@@ -166,11 +166,13 @@ pub fn run(bin: &Path, client: Option<&str>, text: &str, patience: Duration) -> 
     }
 }
 
-/// [`run`] on a thread: its outcome arrives on the receiver.
-pub fn start(bin: PathBuf, client: Option<String>, text: String) -> mpsc::Receiver<Outcome> {
+/// [`run`] on a thread: its outcome arrives on the receiver, then `ring`
+/// is called (it wakes the overview's loop).
+pub fn start(bin: PathBuf, client: Option<String>, text: String, ring: impl FnOnce() + Send + 'static) -> mpsc::Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(run(&bin, client.as_deref(), &text, PATIENCE));
+        ring();
     });
     rx
 }

@@ -32,11 +32,12 @@ use std::cmp::Reverse;
 pub const DESK_KEY: &str = "⌥W /";
 
 /// DESK's cards that may FOLD, most worth a row first (the fold takes them
-/// from the end): never the client's own (it keeps its lift); working ones
+/// from the end): never the client's own (it keeps its lift) nor one being
+/// parked, opened, ...; working ones
 /// first (their % is the row's news), then by return, newest first; ties by
 /// place.
 pub(super) fn rank(cards: &[Card], cx: Cx) -> Vec<usize> {
-    let mut v: Vec<usize> = (0..cards.len()).filter(|&i| !own(cards[i].agent, cx)).collect();
+    let mut v: Vec<usize> = (0..cards.len()).filter(|&i| !own(cards[i].agent, cx) && cards[i].agent.busy_at(cx.now).is_none()).collect();
     let idle = |a: &Agent| !a.in_flight && a.cat == Some(Cat::Idle);
     v.sort_by_key(|&i| {
         let a = cards[i].agent;
