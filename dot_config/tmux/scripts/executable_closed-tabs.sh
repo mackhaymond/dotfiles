@@ -206,6 +206,13 @@ INBOX_LIB="${BASH_SOURCE[0]%/*}/inbox-view-lib.sh"
 # shellcheck source=inbox-view-lib.sh
 . "$INBOX_LIB" 2>/dev/null || { inbox_view() { return 1; }; inbox_land() { return 2; }; inbox_unland() { return 0; }; }
 
+# "parking…" on the tab's row while this works on it (tab-busy-lib.sh: the
+# rules). Without the lib every action works, unmarked.
+BUSY_LIB="${BASH_SOURCE[0]%/*}/tab-busy-lib.sh"
+[ -r "$BUSY_LIB" ] || BUSY_LIB="$HOME/.config/tmux/scripts/tab-busy-lib.sh"
+# shellcheck source=tab-busy-lib.sh
+. "$BUSY_LIB" 2>/dev/null || { busy_mark() { return 0; }; busy_clear() { return 0; }; }
+
 # snooze_sh <args…>: run snooze.sh with this copy, history and stash.sh as
 # its peers; status 1 when there is none.
 snooze_sh() {
@@ -293,9 +300,22 @@ notify_user() {
     fi
     return 0
 }
+# TAB_REOPEN_SAID: the pid posting this action's "reopening …" toast
+# (reopen_said; exported, so it is said once across stash.sh and this).
+# said_wait: let that toast go out first (a failure's follows it, never the
+# other way round; notify.sh's two writes could also lose one). Only a message
+# waits, at most half a second. A poll, not `wait`: the poster may be the
+# child of a script above this one.
+said_wait() {
+    local i=0
+    case "${TAB_REOPEN_SAID:-}" in ''|*[!0-9]*) return 0 ;; esac
+    while [ "$i" -lt 25 ] && kill -0 "$TAB_REOPEN_SAID" 2>/dev/null; do sleep 0.02; i=$((i + 1)); done
+    return 0
+}
 # msg [-k KIND] TEXT: to the client tmux resolves.
 msg() {
     local k=info
+    said_wait
     [ "${1:-}" = -k ] && { k="$2"; shift 2; }
     notify_user -k "$k" -- "$*"
 }
@@ -1109,6 +1129,11 @@ family_rows() {
 #   close [--pin [--wake <epoch>]] [--no-describe] <pane>
 # A family's members also take --group / --group-ord / --parent-window /
 # --parent-closing (FAMILIES above).
+# The tab says "closing…" (a pinned close: "parking…", "snoozing…") from here
+# until its pane is killed, then nothing (a refusal, a split tab that stays):
+# every close gets here only once it is confirmed. CLOSE_MARKED: the window
+# the caller in this script marked already; cleared here all the same.
+CLOSE_MARKED=""
 do_close() {
     local pin="" wake="" nodesc=""
     local group="${CLOSED_TABS_GROUP:-}" gord="${CLOSED_TABS_GROUP_ORD:-}" pwin="" pclosing="${CLOSED_TABS_PARENT_CLOSING:-}"
@@ -1142,7 +1167,13 @@ do_close() {
     local win_id spid sres linkp haskids asleep
     IFS='|' read -r pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor \
         win_id spid sres linkp haskids asleep label <<<"$info"
-    [ -n "$pane_id" ] || return 1
+    [ -n "$pane_id" ] || { busy_clear "$CLOSE_MARKED"; return 1; }
+    if [ "$win_id" != "$CLOSE_MARKED" ]; then
+        local verb=closing
+        [ -n "$pin" ] && verb=parking
+        [ -n "$wake" ] && verb=snoozing
+        busy_mark "$verb" "$win_id"
+    fi
     # AGENT SLEEP (agent-sleep.sh): a sleeping tab (@agent_asleep "<epoch>
     # <kind> <sid>") has no agent process - its pane runs the sleep viewer -
     # so agent_snapshot would find nothing and ⌘Z would reopen a plain shell,
@@ -1228,6 +1259,7 @@ do_close() {
     if [ -n "$pin" ] && { [ -z "$inspace" ] || [[ "$sess" == ptymcp-* ]] \
             || [[ " agents scratch btop-popup pending " == *" $sess "* ]]; }; then
         local hwhy="it's in the hidden session $sess, not a tab"
+        busy_clear "$win_id"
         log "close --pin $sess:$widx refused: $hwhy"
         printf 'closed-tabs: not stashed — %s\n' "$hwhy" >&2
         return 3
@@ -1322,6 +1354,7 @@ do_close() {
             fi
         fi
         if [ -n "$why" ]; then
+            busy_clear "$win_id"
             wait "$cap_pid"
             rm -f "$PREVIEWS/$id.ansi"
             [ -n "$copy" ] && rm -rf "$copy"
@@ -1340,6 +1373,7 @@ do_close() {
         kill -TERM "$apid" 2>/dev/null
     fi
     tmux kill-pane -t "$pane_id" 2>/dev/null
+    busy_clear "$win_id"          # a split, or a kill that failed: still a tab
 
     if [ -n "$tool" ] && [ -z "$resolved" ]; then
         sess_info=$(agent_session "$tool" "$apid" "$args" "$cwd" "$copy")
@@ -1733,6 +1767,8 @@ do_close_ask() {
     if [ $# -ge 2 ]; then shift 2; else set --; fi
     [ -n "$pane" ] && info=$(tmux display-message -p -t "$pane" "#{session_id}${US}#{window_id}${US}#{window_panes}" 2>/dev/null)
     IFS="$US" read -r sid win panes <<<"$info"
+    # (do_close clears it, before ask_space's box waits on him.)
+    [ -n "$win" ] && [ "$win" != "$CLOSE_MARKED" ] && { busy_mark closing "$win"; CLOSE_MARKED="$win"; }
     # The inbox view: a client on the tab moves to its landing BEFORE the kill
     # (the tab goes with its one pane), so tmux never picks one; a client
     # elsewhere is never moved (inbox-nav.sh land). ask_space then asks
@@ -1793,6 +1829,8 @@ do_close_family() {
     [ -n "$pane" ] || { msg -k error "closed-tabs: no pane given"; return 1; }
     win=$(tmux display-message -p -t "$pane" '#{window_id}' 2>/dev/null)
     [ -n "$win" ] || return 1
+    # Its row says "closing…" while its children go first (each marks its own).
+    busy_mark closing "$win"; CLOSE_MARKED="$win"
     rows=$(family_rows "$win")
     # A hand close (--ask-space) in the inbox view: a client on a tab of the
     # family that goes WHOLE (every child's tab: all its panes close; the
@@ -1814,7 +1852,9 @@ do_close_family() {
         while IFS=$'\t' read -r w _ ord par _; do
             [ -n "$w" ] && [ "$w" != "$win" ] || continue
             for p in $(tmux list-panes -t "$w" -F '#{pane_id}' 2>/dev/null); do
-                ( do_close --group "$g" --group-ord "$ord" ${par:+--parent-window "$par"} --parent-closing "$p" \
+                # (CLOSE_MARKED is the PARENT's mark: a child pane already gone
+                # must not clear it.)
+                ( CLOSE_MARKED=""; do_close --group "$g" --group-ord "$ord" ${par:+--parent-window "$par"} --parent-closing "$p" \
                     </dev/null >/dev/null 2>&1 ) &
                 n=$((n + 1))
             done
@@ -2274,7 +2314,7 @@ session_live() {
 
 reopen_one() {
     local rec="$1" client_sess="$2" client_tty="${3:-}" mode="${4:-}" after="${5:-}"
-    local sess tsess tcreated idx cwd cmd tool label
+    local sess tsess tcreated idx cwd cmd tool label moved="" out rc=0
     sess=$(jq -r '.session' <<<"$rec"); idx=$(jq -r '.index' <<<"$rec")
     cwd=$(jq -r '.cwd' <<<"$rec");      cmd=$(jq -r '.cmd // empty' <<<"$rec")
     tool=$(jq -r '.tool // empty' <<<"$rec"); label=$(jq -r '.label // empty' <<<"$rec")
@@ -2289,7 +2329,7 @@ reopen_one() {
     if { [ "$tool" = claude ] || [ "$tool" = codex ]; } && [ -n "$cmd" ] && [ -n "$rsid" ] && live=$(session_live "$rsid"); then
         msg -k warn "closed-tabs: that $([ "$tool" = codex ] && echo Codex || echo Claude) session is open already (${live:-running}): not started twice"
         log "reopen refused: session $rsid is live (${live:-?})"
-        return 1
+        return 2              # said already: do_reopen does not say it again
     fi
 
     # Back in its own session, found by identity first: the tmux id survives a
@@ -2337,7 +2377,7 @@ reopen_one() {
             name=$(fallback_session "$client_sess" "$client_tty") || return 1
             local why=gone
             [ -n "$target" ] && why=$(tmux display-message -p -t "$target" '#{?#{@space_closing},closing,hidden}' 2>/dev/null)
-            msg "closed-tabs: its session is ${why:-gone} — reopened in $name"
+            moved="closed-tabs: its session is ${why:-gone} — reopened in $name"
         fi
     fi
     sess=$name
@@ -2377,8 +2417,55 @@ reopen_one() {
     esac
     # ${a[@]+"${a[@]}"}: macOS's /bin/bash (3.2) calls an empty array unbound
     # under set -u.
-    tmux new-window ${quiet[@]+"${quiet[@]}"} -P -F "#{window_id}${US}#{session_name}" "${where[@]}" -c "$cwd" \
-        ${autostart[@]+"${autostart[@]}"} ${birth[@]+"${birth[@]}"} 2>/dev/null
+    out=$(tmux new-window ${quiet[@]+"${quiet[@]}"} -P -F "#{window_id}${US}#{session_name}" "${where[@]}" -c "$cwd" \
+        ${autostart[@]+"${autostart[@]}"} ${birth[@]+"${birth[@]}"} 2>/dev/null) || rc=$?
+    # Said once the tab is there, and in the background: msg waits for the
+    # "reopening …" toast (said_wait), and a restore never waits for a toast.
+    [ "$rc" = 0 ] && [ -n "$moved" ] && { msg "$moved" </dev/null >/dev/null 2>&1 & }
+    [ -z "$out" ] || printf '%s\n' "$out"
+    return "$rc"
+}
+
+# reopen_said <client tty> <name> [<how many>]: "reopening <name>…" or
+# "reopening N tabs…", the one toast of a reopen: there is no row for the tab
+# yet, so this is the "I heard you". Only a failure's may follow it (through
+# msg, which waits for this one). In the background: the reopen never waits for
+# it. Once per action: TAB_REOPEN_SAID is exported, so the stash.sh a pick
+# also runs says nothing more.
+reopen_said() {
+    [ -z "${TAB_REOPEN_SAID:-}" ] || return 0
+    local tty="$1" what="$2"
+    if [ "${3:-1}" -gt 1 ]; then what="$3 tabs"
+    else
+        [ ${#what} -gt 40 ] && what="${what:0:39}…"
+        what="${what//\#/##}"           # notify.sh expands formats
+    fi
+    notify_user ${tty:+-c "$tty"} -k info -t 3 -- "reopening ${what:-a tab}…" </dev/null >/dev/null 2>&1 &
+    export TAB_REOPEN_SAID=$!
+}
+# reopen_peek [<id…>]: what a reopen of these (none: the newest backlog entry)
+# would bring back, families included: PEEK_N entries, PEEK_NAME the first
+# one's name as the picker titles it. Without the lock (a write replaces the
+# history whole), so it can be said before the wait.
+PEEK_N=0 PEEK_NAME=""
+reopen_peek() {
+    local out label desc tool sess widx cwd
+    PEEK_N=0 PEEK_NAME=""
+    [ -s "$HISTORY" ] || return 0
+    out=$(jq -sr --argjson ids "$(if [ $# -gt 0 ]; then ids_json "$@"; else echo null; fi)" '
+        (if $ids == null then [last(.[] | select(.pinned != true))]
+         else map(select(.id as $i | $ids | index($i))) end | map(select(. != null))) as $e
+        | ([$e[] | .group // empty | select(. != "")] | unique) as $gs
+        | ([$e[].id]) as $want
+        | (map(select((.id as $i | $want | index($i)) or ((.group // "") as $g | $g != "" and ($gs | index($g)))))
+           | length | tostring)
+          + "\u001f" + ($e[0] // {} | [.label, (.desc // ""), .tool, .session, .index, .cwd]
+                        | map(tostring | gsub("[\t\n\u001f]"; " ")) | join("\u001f"))' "$HISTORY" 2>/dev/null)
+    IFS=$'\x1f' read -r PEEK_N label desc tool sess widx cwd <<<"$out"
+    case "$PEEK_N" in ''|*[!0-9]*) PEEK_N=0 ;; esac
+    [ "$PEEK_N" -gt 0 ] || return 0
+    pick_title "$label" "$desc" "$tool" "$sess" "$widx" "$cwd"
+    PEEK_NAME="${REPLY%%$'\x1f'*}"
 }
 
 # Reopen the given entries (default: the newest). Several at once go back
@@ -2389,6 +2476,11 @@ do_reopen() {
     local client_sess="${1:-}" client_tty="${2:-}"
     shift 2 2>/dev/null
     local recs
+    # Said before the history lock (up to 10 s) and the rest.
+    if [ -z "${TAB_REOPEN_SAID:-}" ]; then
+        reopen_peek "$@"
+        [ "$PEEK_N" -gt 0 ] && reopen_said "$client_tty" "$PEEK_NAME" "$PEEK_N"
+    fi
     lock_acquire || { msg -k warn "closed-tabs: history busy"; return 1; }
     if [ "$#" -gt 0 ]; then
         recs=$(jq -c --argjson ids "$(ids_json "$@")" 'select(.id as $i | $ids | index($i))' "$HISTORY" 2>/dev/null)
@@ -2414,14 +2506,15 @@ do_reopen() {
     history_filter --argjson ids "$(ids_json $ids)" 'select(.id as $i | $ids | index($i) | not)'
     lock_release
 
-    local rec win first="" n=0 failed=0 lost=0 rgroup prev_group="" prev_win=""
+    local rec win rc first="" n=0 failed=0 lost=0 rgroup prev_group="" prev_win=""
     while IFS= read -r rec; do
         [ -n "$rec" ] || continue
         # A group's later entries go right after the one before (its root
         # first): their recorded slots were taken with the family around them.
         rgroup=$(jq -r '.group // empty' <<<"$rec")
         [ -n "$rgroup" ] && [ "$rgroup" = "$prev_group" ] || prev_win=""
-        if win=$(reopen_one "$rec" "$client_sess" "$client_tty" "" "$prev_win") && [ -n "$win" ]; then
+        win=$(reopen_one "$rec" "$client_sess" "$client_tty" "" "$prev_win"); rc=$?
+        if [ "$rc" -eq 0 ] && [ -n "$win" ]; then
             win=${win%%"$US"*}
             prev_group="$rgroup" prev_win="$win"
             [ -n "$first" ] || first="$win"
@@ -2429,11 +2522,13 @@ do_reopen() {
             rm -f "$PREVIEWS/$(jq -r '.id' <<<"$rec").ansi"
             log "reopen $(jq -r '"\(.session) cwd=\(.cwd) tool=\(.tool) cmd=\(.cmd)"' <<<"$rec")"
         else
-            # Put it back rather than lose it.
-            failed=$((failed + 1))
+            # Put it back rather than lose it. (2: it is open already, and
+            # reopen_one has said so.)
+            [ "$rc" -eq 2 ] || failed=$((failed + 1))
             if lock_acquire; then
                 printf '%s\n' "$rec" >>"$HISTORY"; lock_release
             else
+                [ "$rc" -eq 2 ] && failed=$((failed + 1))
                 lost=$((lost + 1))
                 log "reopen failed and history busy, dropped: $rec"
             fi
@@ -3063,6 +3158,15 @@ do_pick_act() {
             && notify_user ${client_tty:+-c "$client_tty"} -k info -- "already back on the bar — close it there"
         ;;
     *)
+        # One toast for the whole pick, before anything (reopen_said).
+        local nw=${#wins[@]}
+        [ "$((${#pinned[@]} + ${#backlog[@]}))" -gt 0 ] \
+            && reopen_peek ${pinned[@]+"${pinned[@]}"} ${backlog[@]+"${backlog[@]}"}
+        if [ "$((PEEK_N + nw))" -gt 0 ]; then
+            [ "$PEEK_N" -eq 0 ] && PEEK_NAME=$(tmux display-message -p -t "${wins[0]}" \
+                '#{?#{@stash_label},#{@stash_label},#{?#{@agent_summary},#{@agent_summary},#{window_name}}}' 2>/dev/null)
+            reopen_said "$client_tty" "$PEEK_NAME" "$((PEEK_N + nw))"
+        fi
         if [ "$((${#pinned[@]} + ${#backlog[@]}))" -gt 0 ]; then
             do_reopen "$client_sess" "$client_tty" ${pinned[@]+"${pinned[@]}"} ${backlog[@]+"${backlog[@]}"}
         fi

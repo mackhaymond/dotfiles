@@ -355,6 +355,14 @@ class SnoozeOnAServer(ServerBase):
                 self.t("kill-session", "-t", "=vanished")
                 self.revives.unlink()
 
+    def said(self, text):
+        """A toast posted in the background, once the tab is back."""
+        end = time.time() + 5
+        while text not in self.notes.read_text():
+            if time.time() > end:
+                self.assertIn(text, self.notes.read_text())
+            time.sleep(0.05)
+
     def test_only_a_snoozed_entry_is_revived_by_hand(self):
         for name, kw in (("plain stashed", dict(wake_at=None)), ("backlog", dict(pinned=None, stashed_ts=None, wake_at=None)),
                          ("backlog, stray wake_at", dict(pinned=None, stashed_ts=None)),
@@ -366,7 +374,7 @@ class SnoozeOnAServer(ServerBase):
                 self.run_script("reopen", "main", "", "s")
                 self.assertFalse(self.revives.exists())
                 self.assertEqual(len(self.windows("main")), before + 1)
-                self.assertIn("its session is gone — reopened in main", self.notes.read_text())
+                self.said("its session is gone — reopened in main")
 
     def test_a_hand_revive_that_cannot_work_lands_where_you_are(self):
         for name, mode, kw, why in (("fails", "fail", {}, "gone"), ("hidden result", "hidden", {}, "gone"),
@@ -381,7 +389,7 @@ class SnoozeOnAServer(ServerBase):
                 before = len(self.windows("main"))
                 self.run_script("reopen", "main", "", "s")
                 self.assertEqual(len(self.windows("main")), before + 1)
-                self.assertIn(f"its session is {why} — reopened in main", self.notes.read_text())
+                self.said(f"its session is {why} — reopened in main")
                 self.assertEqual(self.entries(), [])
                 self.assertEqual(self.revives.exists(), name in ("fails", "hidden result"))
                 if name == "hidden result":
@@ -399,7 +407,11 @@ class SnoozeOnAServer(ServerBase):
                 self.run_script("reopen", "main", "", "s")
                 self.assertEqual(self.revives.exists(), revived)
                 self.assertEqual(len(self.windows("main")), before + (not revived))
-                self.assertEqual("is gone — reopened in main" in self.notes.read_text(), not revived)
+                if revived:
+                    time.sleep(0.5)
+                    self.assertNotIn("is gone — reopened in main", self.notes.read_text())
+                else:
+                    self.said("is gone — reopened in main")
                 if revived:
                     self.t("kill-session", "-t", "=vanished")
                     self.revives.unlink()
@@ -417,7 +429,7 @@ class SnoozeOnAServer(ServerBase):
                 # From the closing space itself, too: the fallback skips it.
                 self.run_script("reopen", "=vanished:", "", "s")
                 self.assertEqual(len(self.windows("main")), before + 1)
-                self.assertIn("its session is closing — reopened in main", self.notes.read_text())
+                self.said("its session is closing — reopened in main")
         self.write(self.gone(label="back", wake_at=int(time.time()) - 5))
         self.assertEqual(self.run_script("wake", "s").stdout, "back\tmain\n")
         self.assertEqual(len(self.windows("vanished")), 1)

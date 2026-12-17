@@ -132,6 +132,13 @@ INBOX_LIB="${BASH_SOURCE[0]%/*}/inbox-view-lib.sh"
 # shellcheck source=inbox-view-lib.sh
 . "$INBOX_LIB" 2>/dev/null || { inbox_view() { return 1; }; inbox_land() { return 2; }; inbox_unland() { return 0; }; }
 
+# "parking…" on the tab's row while this works on it (tab-busy-lib.sh: the
+# rules). Without the lib every action works, unmarked.
+BUSY_LIB="${BASH_SOURCE[0]%/*}/tab-busy-lib.sh"
+[ -r "$BUSY_LIB" ] || BUSY_LIB="$HOME/.config/tmux/scripts/tab-busy-lib.sh"
+# shellcheck source=tab-busy-lib.sh
+. "$BUSY_LIB" 2>/dev/null || { busy_mark() { return 0; }; busy_clear() { return 0; }; }
+
 SESS_DIR="$HOME/.claude/sessions"
 TERM_WAIT=12          # seconds to allow for a graceful exit
 RESUME_WAIT=360       # 0.25s ticks => 90s; a big transcript takes a while to replay
@@ -373,9 +380,22 @@ notify_user() {
     fi
     return 0
 }
+# TAB_REOPEN_SAID: the pid posting this action's "reopening …" toast
+# (reopen_said; exported, so it is said once across closed-tabs.sh and this).
+# said_wait: let that toast go out first (a failure's follows it, never the
+# other way round; notify.sh's two writes could also lose one). Only a message
+# waits, at most half a second. A poll, not `wait`: the poster may be the
+# child of a script above this one.
+said_wait() {
+    local i=0
+    case "${TAB_REOPEN_SAID:-}" in ''|*[!0-9]*) return 0 ;; esac
+    while [ "$i" -lt 25 ] && kill -0 "$TAB_REOPEN_SAID" 2>/dev/null; do sleep 0.02; i=$((i + 1)); done
+    return 0
+}
 # msg [-k KIND] TEXT: "stash: TEXT", to the client tmux resolves.
 msg() {
     local k=info
+    said_wait
     [ "${1:-}" = -k ] && { k="$2"; shift 2; }
     # A snooze's refusals are the snooze's, not a park's.
     local who=stash; [ -n "${SNOOZE_WORDS:-}" ] && who=snooze
@@ -3027,6 +3047,9 @@ fam_members() {
 # publish. Looping the single-window path instead would take and drop the lock
 # per window, renumber per window, and let another park interleave halfway
 # through a group the user selected as one unit.
+# FAM_MARKED: the family tabs it marked busy (not for `check`), refused or not:
+# the caller clears them with its own (do_stash).
+FAM_MARKED=""
 do_stash_many() {
     local w s sess="" wins=() total homes=0 seen="" note=""
     stash_words
@@ -3054,6 +3077,12 @@ do_stash_many() {
         fam_ts=$(date +%s)
         # shellcheck disable=SC2046  # window ids: no spaces, no globs
         set -- $(fam_order "$fam_rows" "$@")
+        # The whole family says so now, not each as its turn comes.
+        if [ -z "$STASH_DRY" ]; then
+            FAM_MARKED=$(cut -f1 <<< "$fam_rows")
+            # shellcheck disable=SC2086  # (window ids)
+            busy_mark "$([ -n "$SNOOZE_WORDS" ] && echo snoozing || echo parking)" $FAM_MARKED
+        fi
     fi
 
     # The slow part of the classification FIRST, outside the lock: the deep
@@ -3480,9 +3509,20 @@ stash_report() {   # <pinned> <parked> <homes> <failed> <note> [<why>...]
 # here means that sequence parks the current window and tidies the tint,
 # instead of parking one window that then travels into the holding session
 # still flagged and comes back mauve.
+#
+# The tab says "parking…" (a snooze: "snoozing…") from before all of that to
+# the end: do_stash_many's every way out comes back here, and a tab parked as
+# a window carries the mark into the stash, so it is cleared wherever it is.
+# Not in do_stash_many: `check` runs it too, for every idle tab (agent-refresh).
+# Its subagents' tabs (FAMILIES) are known only in there, which marks them and
+# leaves them in FAM_MARKED for its caller to clear.
 do_stash() {
+    local win; win=$(sel_win "${1:-}")
+    busy_mark "$([ -n "$SNOOZE_WORDS" ] && echo snoozing || echo parking)" "$win"
     do_sel_cancel
-    do_stash_many "$(sel_win "${1:-}")"
+    do_stash_many "$win"
+    # shellcheck disable=SC2086  # window ids: no spaces, no globs
+    busy_clear "$win" $FAM_MARKED
 }
 
 # --- snooze -----------------------------------------------------------------
@@ -3507,11 +3547,13 @@ do_snooze() {
 
 # set-wake <epoch|""> <win…>: set or clear the alarm on windows already
 # parked; anything not in the holding session is skipped (`snooze` parks).
-# Under the park lock, since `wake` reads the same option under it.
+# Under the park lock, since `wake` reads the same option under it. Status 1
+# when no window's alarm was touched (a busy lock, none of them parked any
+# more): the caller, snooze.sh, says so.
 do_set_wake() {
     local when="${1:-}" w n=0; shift
     case "$when" in ''|*[!0-9]*) [ -z "$when" ] || { msg -k error "snooze: bad wake time $when"; return 0; } ;; esac
-    lock_acquire || { msg -k warn "busy — try again"; return 0; }
+    lock_acquire || { log "set-wake $*: the stash lock is busy"; return 1; }
     for w in "$@"; do
         [ "$(tmux display-message -p -t "$w" '#{session_name}' 2>/dev/null)" = "$HOLD" ] || continue
         if [ -n "$when" ]; then
@@ -3523,7 +3565,8 @@ do_set_wake() {
     done
     [ "$n" -gt 0 ] && save_state
     lock_release
-    [ "$n" -gt 0 ] && reschedule_snooze
+    [ "$n" -gt 0 ] || { log "set-wake $*: not parked"; return 1; }
+    reschedule_snooze
     return 0
 }
 
@@ -3972,9 +4015,17 @@ do_sel_commit() {
     # flag is a window option, so it rides along into the holding session and
     # would come back tinted on the next unstash.
     ids=$(sel_ids "$sess")
+    # "parking…" on each before its tint goes, so no row is ever bare while
+    # it waits its turn (do_stash). Not on a home: it stays.
+    local mark=""
+    [ -n "$ids" ] && mark=$(tmux list-windows -t "=$sess" -F '#{?#{@space_home},,#{?#{@stash_sel},#{window_id},}}' 2>/dev/null)
+    # shellcheck disable=SC2086  # window ids: no spaces, no globs
+    busy_mark parking $mark
     do_sel_cancel
     [ -n "$ids" ] || return 0
     do_stash_many $ids
+    # shellcheck disable=SC2086
+    busy_clear $mark $FAM_MARKED
     sel_notice
 }
 
@@ -4174,6 +4225,9 @@ do_sel_kill_go() {
         s=$(tmux display-message -p -t "$w" '#{session_name}' 2>/dev/null) || continue
         [ -n "$s" ] && { sess="$s"; break; }
     done
+    # He said ⇧Y: every row says "closing…" until its tab goes, marked before
+    # its tint does; cleared on the ways out here and after the closes.
+    case "$sess" in ''|"$HOLD"|agents) ;; *) busy_mark closing "$@" ;; esac
     # The selection ends here, like every other way out of it, and the client
     # leaves the `stash` table the binding re-armed.
     do_sel_cancel
@@ -4181,8 +4235,8 @@ do_sel_kill_go() {
     [ -n "$sess" ] || return 0
     case "$sess" in "$HOLD"|agents) return 0 ;; esac
     sel_kill_survey "$sess" "$@"
-    [ "$KILL_N" -gt 0 ] || return 0
-    [ "$KILL_ALL" = 1 ] && { notify_user ${client:+-c "$client"} -k warn -- "closing every tab would end $sess · leave one out"; return 0; }
+    [ "$KILL_N" -gt 0 ] || { busy_clear "$@"; return 0; }
+    [ "$KILL_ALL" = 1 ] && { busy_clear "$@"; notify_user ${client:+-c "$client"} -k warn -- "closing every tab would end $sess · leave one out"; return 0; }
 
     # Where the session lands, picked once instead of letting tmux hop through
     # the ones about to close: what a single close lands on (the last-visited
@@ -4218,8 +4272,10 @@ do_sel_kill_go() {
         # (or a pane the filter kept) leaves it standing.
         [ -n "$(tmux display-message -p -t "$w" '#{window_id}' 2>/dev/null)" ] || n=$((n + 1))
     done
-    # A tab a close left standing: its landed client goes back to it.
+    # A tab a close left standing: its landed client goes back to it, and it
+    # is not closing any more.
     inbox_unland "$landed"
+    busy_clear "$@"
     sel_notice
     local kind=ok what
     s=s; [ "$KILL_N" -eq 1 ] && s=""
@@ -4329,7 +4385,14 @@ do_send_pick() {
     tmux run-shell -b "'$SELF' send-many '$client' $mode '$target' $*"
 }
 
+# The moves, "moving…" on each tab meanwhile (the lock can take 10 s).
 do_send_many() {
+    local client="$1" mode="$2" target="$3"; shift 3
+    busy_mark moving "$@"
+    send_many "$client" "$mode" "$target" "$@"
+    busy_clear "$@"
+}
+send_many() {
     local client="$1" mode="$2" target="$3"; shift 3
     local w s src="" wins=() seen="" created=0 boot="" total homes=0
     # say [-k KIND] [-t SECONDS] TEXT: to $client (a backgrounded run-shell
@@ -4552,6 +4615,24 @@ do_unstash() {
     do_unstash_many ${client:+-c "$client"} "$win"
 }
 
+# reopen_said <client> <win…>: "reopening <name>…" / "reopening N tabs…", the
+# one toast of an unpark (a failure's may follow it, through msg, which waits
+# for this one). In the background: the unpark never waits for it. Not when
+# the ⌘Z picker has said it already for everything picked (TAB_REOPEN_SAID,
+# closed-tabs.sh pick-act).
+reopen_said() {
+    [ -z "${TAB_REOPEN_SAID:-}" ] || return 0
+    local client="$1" what="a tab"; shift
+    if [ "$#" -gt 1 ]; then what="$# tabs"
+    elif [ -n "${1:-}" ]; then
+        what=$(tmux display-message -p -t "$1" '#{?#{@stash_label},#{@stash_label},#{?#{@agent_summary},#{@agent_summary},#{window_name}}}' 2>/dev/null)
+        [ ${#what} -gt 40 ] && what="${what:0:39}…"
+        what="${what//\#/##}"           # notify.sh expands formats
+    fi
+    notify_user ${client:+-c "$client"} -k info -t 3 -- "reopening ${what:-a tab}…" </dev/null >/dev/null 2>&1 &
+    export TAB_REOPEN_SAID=$!
+}
+
 # Bring one or more parked windows back, in a single transaction for the same
 # reasons do_stash_many is one.
 #
@@ -4584,6 +4665,11 @@ do_unstash_many() {
         [ "${#pend[@]}" -gt 0 ] && { resume_pending "$client" "${pend[@]}"; return 0; }
         msg -k warn "nothing is parked"; return 0
     fi
+
+    # There is no row for it yet, and the lock can take 10 s: said first. (All
+    # of them home already, waiting for their resume: the first is selected at
+    # once, which says it.)
+    [ "${#pend[@]}" -gt 0 ] && [ "${#pend[@]}" -ge "$#" ] || reopen_said "$client" "$@"
 
     lock_acquire || { msg -k warn "busy — try again"; return 0; }   # 0: see the note on the refusal below
 
@@ -4820,7 +4906,14 @@ close_parked_window() {   # <win>
     tmux kill-window -t "$win" 2>/dev/null
 }
 
+# "closing…" on each from here (the discard was confirmed before this runs) to
+# the end, the lock's wait included; what could not be closed is cleared.
 do_kill_many() {
+    busy_mark closing "$@"
+    kill_many "$@"
+    busy_clear "$@"
+}
+kill_many() {
     local w win sid cwd lbl pidx apid i killed=0 nsids=0
     hold_exists || { msg -k warn "nothing is parked"; return 0; }
     lock_acquire || { msg -k warn "busy — try again"; return 0; }
@@ -5170,7 +5263,8 @@ case "${1:-}" in
     set-wake) shift; do_set_wake "$@" ;;
     wake)    shift; do_wake "$@" ;;
     unstash) shift; do_unstash "${1:-}" "${2:-}" ;;
-    stash-many)   shift; do_stash_many "$@" ;;
+    # shellcheck disable=SC2086  # window ids: no spaces, no globs
+    stash-many)   shift; busy_mark parking "$@"; do_stash_many "$@"; busy_clear "$@" $FAM_MARKED ;;
     unstash-many) shift; do_unstash_many "$@" ;;
     kill-many)    shift; do_kill_many "$@" ;;
     sel-start)  shift; do_sel_start "${1:-right}" "${2:-}" ;;

@@ -449,6 +449,7 @@ esac
 here="$(dirname "$0")"
 echo "$*" >> "$here/closed-calls"
 if [ "$1" = close ]; then
+    tmux list-windows -a -F '#{window_id} #{@tab_busy}' >> "$here/busy-seen"
     pane="${@: -1}"
     if [ -e "$here/refuse-$pane" ]; then
         echo "closed-tabs: not stashed — no agent in this pane" >&2; exit 3
@@ -494,6 +495,10 @@ class StashFamily(StashBase):
         self.script("stash", p)
         calls = self.closed_calls()
         self.assertEqual([c.split()[-1] for c in calls], [pk2, pk1, pp])
+        # Every row of it says so before the first one goes.
+        seen = Path(self.tmp, "busy-seen").read_text().splitlines()
+        self.assertEqual({l.split()[0] for l in seen if " parking " in l}, {p, k1, k2}, seen)
+        self.assertEqual([w for w in (p, k1, k2) if not any(l.startswith(f"{w} parking ") for l in seen[:5])], [], seen)
         groups = {re.search(r"--group (\S+)", c).group(1) for c in calls}
         self.assertEqual(len(groups), 1, calls)
         self.assertIn(f"--group-ord 2 --parent-window {p} --parent-closing {pk2}", calls[0])
@@ -512,6 +517,7 @@ class StashFamily(StashBase):
         self.assertTrue(calls[0].endswith(pk2), calls)
         for w in (p, k1, k2):
             self.assertEqual(self.session_of(w), "main")
+            self.assertEqual(self.t("show", "-wqv", "-t", w, "@tab_busy"), "")
         self.assertIn(f"refused to hide {k2} — no agent in this pane; its family stays", self.log())
         self.assertIn(f"kept {k1} — its family stays", self.log())
 

@@ -279,6 +279,22 @@ SAVE_SOON_SH="${SAVE_SOON_SH:-$(sibling resurrect-save-soon.sh)}"
 BG_PENDING="${AGENT_BG_PENDING:-$HOME/.local/bin/agent-bg-pending}"
 export STASH_SH CLOSED_TABS_SH
 
+# "parking…" on the tab's row while this works on it (tab-busy-lib.sh: the
+# rules). Without the lib every action works, unmarked.
+BUSY_LIB="$here/tab-busy-lib.sh"
+[ -r "$BUSY_LIB" ] || BUSY_LIB="$HOME/.config/tmux/scripts/tab-busy-lib.sh"
+# shellcheck source=tab-busy-lib.sh
+. "$BUSY_LIB" 2>/dev/null || { busy_mark() { return 0; }; busy_clear() { return 0; }; }
+
+# The sidebar and the notch redraw on this notice (agent-tab-indicator.sh's
+# notify_state posts the same one). In the background: notifyutil lives on for
+# ~110 ms after it has delivered.
+state_notice() {
+    local notice="${AGENT_STATE_NOTICE-com.mackhaymond.tmux.agent-state}"
+    [ -n "$notice" ] && ( notifyutil -p "$notice" </dev/null >/dev/null 2>&1 & )
+    return 0
+}
+
 squote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # --- HELPER -------------------------------------------------------------------
@@ -2852,9 +2868,7 @@ finish() {   # <journal>
         esac
     done
     put_back "$1"
-    # The sidebar and the notch redraw on this notice (agent-tab-indicator.sh).
-    local notice="${AGENT_STATE_NOTICE-com.mackhaymond.tmux.agent-state}"
-    [ -n "$notice" ] && notifyutil -p "$notice" >/dev/null 2>&1
+    state_notice
     # Read here, not with has_channel: a process gone since it registered (it
     # died on startup) is a failure, not a success.
     if [ "$j_why" = channel ]; then
@@ -3263,7 +3277,7 @@ stop() {
 # copilot, agy), each only where its session, composer and return can all be
 # read (agent_now, box_empty). Refresh's first half (judge_process, the record,
 # last_look, SIGTERM, the shell back at its prompt), then one line typed there:
-#   <viewer> sleep-view --record <rec> && clear && cd <cwd> && <resume>
+#   <viewer> sleep-view --record <rec> && touch <rec>.woke && cd <cwd> && <resume>
 # (a subagent's: `&& { <resume>; <agent-spawn's exit tail>; }`). The viewer
 # shows the last screen until Space Space (or `wake`: SIGUSR1), and exits 0:
 # the shell runs the rest, the resume. Window option @agent_asleep = "<epoch>
@@ -3323,6 +3337,7 @@ viewer_ok() {
 # The leading space keeps it out of the shell's history (as resume_line). The
 # viewer exits 0 only for a wake, so `<record>.woke` (its mtime) says one
 # happened: the sweep tells a failed wake from a viewer that died that way.
+# No `clear`: the viewer leaves a clean screen that says "waking <title>…".
 # A subagent's resume carries agent-spawn's exit tail (spawn_tail) in one
 # group with it, `{ <resume>; <tail>; }`: the tail gets the resume's own $?
 # (a woken child that later really exits is recorded), and a viewer that
@@ -3334,7 +3349,7 @@ viewer_ok() {
 # (a subshell's `&`: no job, so no job-control line from zsh or bash; it
 # exits 0 at once, so the resume still runs only after a good cd.)
 sleep_line() {   # <record> <cwd> <resume> [tail] [draft]
-    printf ' %s sleep-view --record %s && touch %s && clear && cd %s && %s%s' "$(squote "$VIEWER")" "$(squote "$1")" \
+    printf ' %s sleep-view --record %s && touch %s && cd %s && %s%s' "$(squote "$VIEWER")" "$(squote "$1")" \
         "$(squote "$1.woke")" "$(squote "$2")" "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}")"
 }
 # `wake` with no viewer up: the sleep line's tail, its `touch <record>.woke`
@@ -3738,6 +3753,7 @@ sleep_one() {
     fi
     # SIGTERM for every harness, as closed-tabs.sh's close sends it (never -9).
     kill -TERM "$pid" 2>/dev/null
+    state_notice      # (its SessionEnd hook posts nothing for a marked tab)
     xset "$rec" phase signalled
     say "sleeping $win ($x_title): $x_kind, pid $pid, session $x_sid, $((rss / 1024)) MB${x_draft_file:+, its draft kept in $x_draft_file}"
     sleep_settle "$rec"
@@ -3799,6 +3815,10 @@ sleep_settle() {   # <record>
         [ "$i" -lt "$vmax" ] || { say "$x_window: its viewer did not show; the sweep looks again"; return 1; }
         sleep 0.25
     done
+    # Asleep to look at: by hand, the row stops saying "sleeping…" now, not
+    # after the repaint below.
+    [ "$verb" = sleep ] && busy_clear "$x_window"
+    state_notice
     # Hooks repaint late (finish()): the options once more.
     sleep 2
     put_opts
@@ -4295,12 +4315,25 @@ draft_handed() {   # <record> <claimed file> <why>
     draft_told "$TAKEN" "$3" "$x_title"
 }
 sleep_main() {
+    local rc
     MODE=sleep LOGFILE=$SLEEP_LOG
     case "$verb" in
         list) sleep_list ;;
-        wake) sleep_wake ;;
+        # By hand, the row says "waking…" / "sleeping…" before anything else
+        # (the lock alone can take seconds). A wake that went through leaves
+        # its mark: the sidebar drops it once @agent_asleep is gone (the
+        # agent's SessionStart), and it expires by itself if it never is.
+        wake)
+            busy_mark waking "$only"
+            sleep_wake; rc=$?
+            [ "$rc" = 0 ] || busy_clear "$only"
+            return "$rc" ;;
         restore) sleep_restore ;;
-        sleep) sleep_hand ;;
+        sleep)
+            [ "$dry" = 1 ] || busy_mark sleeping "$only"
+            sleep_hand; rc=$?
+            [ "$dry" = 1 ] || busy_clear "$only"
+            return "$rc" ;;
         sweep)
             if [ "$dry" = 1 ]; then sleep_sweep_dry; return 0; fi
             lock || { say "sweep: skip: another agent-refresh is running"; return 0; }

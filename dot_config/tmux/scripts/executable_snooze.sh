@@ -288,6 +288,27 @@ notify_user() {
     return 0
 }
 
+# "parking…" on the tab's row while this works on it (tab-busy-lib.sh: the
+# rules). Without the lib every action works, unmarked.
+BUSY_LIB="${BASH_SOURCE[0]%/*}/tab-busy-lib.sh"
+[ -r "$BUSY_LIB" ] || BUSY_LIB="$HOME/.config/tmux/scripts/tab-busy-lib.sh"
+# shellcheck source=tab-busy-lib.sh
+. "$BUSY_LIB" 2>/dev/null || { busy_mark() { return 0; }; busy_clear() { return 0; }; }
+# The windows a verb is about say "snoozing…" (a history entry has no row to
+# mark): once per run, so apply-text's mark covers its apply. BUSY_WINS: what
+# was marked, for snooze_unmark.
+BUSY_WINS=()
+snooze_mark() {   # <target…>
+    [ ${#BUSY_WINS[@]} -eq 0 ] || return 0
+    split_targets "$@"
+    BUSY_WINS=(${T_WINS[@]+"${T_WINS[@]}"})
+    [ ${#BUSY_WINS[@]} -eq 0 ] || busy_mark snoozing "${BUSY_WINS[@]}"
+}
+snooze_unmark() {
+    [ ${#BUSY_WINS[@]} -eq 0 ] || busy_clear "${BUSY_WINS[@]}"
+    BUSY_WINS=()
+}
+
 stash_sh()  { [ -f "$STASH_SH" ] || return 1; bash "$STASH_SH" "$@"; }
 closed_sh() { [ -f "$CLOSED_TABS_SH" ] || return 1; bash "$CLOSED_TABS_SH" "$@"; }
 
@@ -473,28 +494,35 @@ do_apply() {
         unsnooze) ;;
         ''|*[!0-9]*) echo "snooze: apply needs an epoch or unsnooze, got '$when'" >&2; return 1 ;;
     esac
+    # Until every park below has ended (a tab parked as a window carries the
+    # mark into the stash; a refused one stays where it is).
+    [ "$when" = unsnooze ] || snooze_mark "$@"
     describe "$@"
     local ids=(${T_IDS[@]+"${T_IDS[@]}"}) wins=(${T_WINS[@]+"${T_WINS[@]}"})
     local wsess=(${D_WSESS[@]+"${D_WSESS[@]}"})
-    local done_n=0 i w s seen out set_wins=() park_wins=() park_sess=() left=()
+    # missed: targets whose alarm could not be set or dropped (the history or
+    # the stash lock busy, gone meanwhile): told below, as nothing else does.
+    local done_n=0 missed=0 gone=0 i w s seen out set_wins=() park_wins=() park_sess=() left=()
     if [ ${#ids[@]} -gt 0 ]; then
-        if [ "$when" = unsnooze ]; then closed_sh unsnooze "${ids[@]}" >/dev/null
-        else closed_sh snooze "$when" "${ids[@]}" >/dev/null
-        fi && done_n=$((done_n + ${#ids[@]}))
+        if if [ "$when" = unsnooze ]; then closed_sh unsnooze "${ids[@]}" >/dev/null
+           else closed_sh snooze "$when" "${ids[@]}" >/dev/null
+           fi; then done_n=$((done_n + ${#ids[@]}))
+        else missed=$((missed + ${#ids[@]})); fi
     fi
     i=0
     for w in ${wins[@]+"${wins[@]}"}; do
         case "${wsess[$i]:-}" in
-            '') ;;
+            '') gone=$((gone + 1)) ;;
             "$HOLD") set_wins+=("$w") ;;
             *) [ "$when" = unsnooze ] || { park_wins+=("$w"); park_sess+=("${wsess[$i]}"); } ;;
         esac
         i=$((i + 1))
     done
     if [ ${#set_wins[@]} -gt 0 ]; then
-        if [ "$when" = unsnooze ]; then stash_sh set-wake "" "${set_wins[@]}" >/dev/null
-        else stash_sh set-wake "$when" "${set_wins[@]}" >/dev/null
-        fi && done_n=$((done_n + ${#set_wins[@]}))
+        if if [ "$when" = unsnooze ]; then stash_sh set-wake "" "${set_wins[@]}" >/dev/null
+           else stash_sh set-wake "$when" "${set_wins[@]}" >/dev/null
+           fi; then done_n=$((done_n + ${#set_wins[@]}))
+        else missed=$((missed + ${#set_wins[@]})); fi
     fi
     # stash.sh snooze parks one window and prints what got the alarm
     # (p:<id> / w:<win>); nothing printed = refused (it has said why). Each
@@ -516,7 +544,19 @@ do_apply() {
         fi
         i=$((i + 1))
     done
+    snooze_unmark
     log "apply $when ${*:-} → $done_n"
+    if [ "$missed" -gt 0 ]; then
+        local m_label="$missed tabs" m_verb=snooze
+        if [ "$missed" -eq 1 ]; then
+            if [ ${#D_LABELS[@]} -eq 1 ]; then m_label=$(what "${D_LABELS[0]}"); else m_label="1 tab"; fi
+        fi
+        [ "$when" = unsnooze ] && m_verb=unsnooze
+        log "apply $when: $missed not done (history or stash lock busy, or gone)"
+        notify_user ${client:+-c "$client"} -k warn -- "⏰ couldn't $m_verb $m_label — try again"
+    elif [ "$gone" -gt 0 ] && [ "$done_n" -eq 0 ] && [ ${#park_wins[@]} -eq 0 ]; then
+        notify_user ${client:+-c "$client"} -k warn -- "snooze: that tab is gone"
+    fi
     if [ "$done_n" -gt 0 ]; then
         local w_label
         if [ "$done_n" -eq 1 ] && [ ${#D_LABELS[@]} -eq 1 ]; then w_label=$(what "${D_LABELS[0]}")
@@ -547,7 +587,9 @@ do_apply_text() {
     local client="$O_CLIENT" ask="$O_ASK"
     local text="${1:-}" epoch err
     [ $# -gt 0 ] && shift
+    snooze_mark "$@"
     if ! epoch=$(do_parse "$text" 2>/dev/null); then
+        snooze_unmark
         err=$(do_parse "$text" 2>&1 >/dev/null)
         [ -n "$err" ] || err="snooze: can't read '$text'"
         notify_user ${client:+-c "$client"} -k warn -- "$err"
@@ -623,6 +665,9 @@ EOF
 do_menu() {
     local tty="${1:-}"; [ $# -gt 0 ] && shift
     [ -n "$tty" ] || { echo "snooze: menu needs a client tty" >&2; return 0; }
+    # The check below takes half a second: "snoozing…" until the menu is up
+    # (never while it waits on him) or the refusal is said.
+    snooze_mark "$@"
     describe "$@"
     local targets=() t j=0 reason rc refused=()
     for t in ${T_IDS[@]+"${T_IDS[@]}"}; do targets+=("p:$t"); done
@@ -645,6 +690,7 @@ do_menu() {
         esac
         j=$((j + 1))
     done
+    [ ${#targets[@]} -gt 0 ] || snooze_unmark
     if [ ${#refused[@]} -gt 0 ]; then
         reason="${refused[0]}"
         [ ${#refused[@]} -gt 1 ] && reason="$reason (${#refused[@]} tabs refused)"
@@ -653,6 +699,7 @@ do_menu() {
         [ ${#targets[@]} -gt 0 ] && describe "${targets[@]}"
     fi
     if [ ${#targets[@]} -eq 0 ] || [ ${#D_LABELS[@]} -eq 0 ]; then
+        snooze_unmark
         [ ${#refused[@]} -gt 0 ] || notify_user -c "$tty" -k warn -- "snooze: nothing to snooze here"
         return 0
     fi
@@ -700,6 +747,7 @@ do_menu() {
         "Custom…" c "$(item custom --ask-space)"
     )
     [ "$D_SNOOZED" = 1 ] && items+=("" "Unsnooze" u "$(item apply unsnooze)")
+    snooze_unmark
     tmux display-menu -c "$tty" -b rounded -s 'bg=#1e1e2e,fg=#cdd6f4' -S 'fg=#f9e2af' \
         -H 'bg=#45475a,fg=#cdd6f4,bold' -T "$title" ${start[@]+"${start[@]}"} \
         -x "$POPUP_X" -y C "${items[@]}"

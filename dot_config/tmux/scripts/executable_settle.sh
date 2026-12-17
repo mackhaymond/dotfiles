@@ -129,6 +129,13 @@ INBOX_LIB="$HERE/inbox-view-lib.sh"
 # shellcheck source=inbox-view-lib.sh
 . "$INBOX_LIB" 2>/dev/null || { inbox_view() { return 1; }; inbox_land() { return 2; }; inbox_unland() { return 0; }; }
 INBOX_VIEW_TMUX="$TMUX_BIN"
+# "parking…" on the tab's row while this works on it (tab-busy-lib.sh: the
+# rules). Without the lib every action works, unmarked.
+BUSY_LIB="$HERE/tab-busy-lib.sh"
+[ -r "$BUSY_LIB" ] || BUSY_LIB="$HOME/.config/tmux/scripts/tab-busy-lib.sh"
+# shellcheck source=tab-busy-lib.sh
+. "$BUSY_LIB" 2>/dev/null || { busy_mark() { return 0; }; busy_clear() { return 0; }; }
+BUSY_TMUX="$TMUX_BIN"
 
 mode="${1:-}"
 [ $# -gt 0 ] && shift
@@ -289,6 +296,17 @@ shell_kids() {
     [ "$(bash "$CLOSED_TABS_SH" family "$1" 2>/dev/null </dev/null | grep -c '^@[0-9]')" -gt 1 ]
 }
 
+# refuse KIND TEXT: do_settle's way out with the tab still there: its row is
+# not "settling…" any more, the toast, done.
+refuse() {
+    busy_clear "$wid"
+    say "$@"
+    exit 0
+}
+
+# The tab's row says "settling…" from the moment the tab is known (its checks,
+# the last look and the close take a second or two): cleared on every refusal
+# (refuse), before a question is put to him, and at the end.
 do_settle() {
     [ -n "$client" ] || { echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go]" >&2; exit 2; }
     if [ -z "$win" ]; then
@@ -302,6 +320,7 @@ do_settle() {
     if [ -z "$wid" ] || [ "$wid" != "$win" ]; then
         say warn "settle: that tab is gone"; exit 0
     fi
+    busy_mark settling "$wid"
     local why=""
     if [ "$hidden" = 1 ]; then why="not a space"
     elif [ -n "$home" ]; then why="home"
@@ -321,18 +340,17 @@ do_settle() {
             if [ -n "$pinned" ]; then why="pinned · prefix t unpins"
             elif [[ "$panes" =~ ^[0-9]+$ ]] && [ "$panes" -gt 1 ]; then why="split tab · close it the usual way"
             elif [ -n "$kept" ] && [ "$let_go" = 0 ]; then
+                busy_clear "$wid"
                 ask_menu "$wid" "Kept: $label" "Let it go and settle" --let-go && exit 0
                 why="kept · prefix T lets it go"
             elif [ -n "$running" ] && [ "$anyway" = 0 ]; then
+                busy_clear "$wid"
                 ask_menu "$wid" "Running: $running" "Settle anyway" --anyway && exit 0
                 why="running $running · ⌘W closes it"
             fi
         fi
     fi
-    if [ -n "$why" ]; then
-        say warn "settle: $why"
-        exit 0
-    fi
+    [ -z "$why" ] || refuse warn "settle: $why"
 
     # Move on FIRST, while the client is still here, then close the tab it
     # left: the close takes a while (snapshot, session lookup), and a jump
@@ -345,9 +363,7 @@ do_settle() {
     # kept meanwhile (a keep only --let-go, Mack's answer, lets go); nor a
     # shell that started a command meanwhile (only --anyway).
     IFS="$US" read -r now_id now_pinned now_kept now_state now_cmd now_pid <<<"$(t display-message -p -t "$wid" "#{window_id}${US}#{@agent_pinned}${US}#{@agent_kept}${US}#{@agent_state}${US}#{pane_current_command}${US}#{pane_pid}" 2>/dev/null)"
-    if [ "$now_id" != "$wid" ]; then
-        say warn "settle: that tab is gone"; exit 0
-    fi
+    [ "$now_id" = "$wid" ] || refuse warn "settle: that tab is gone"
     why=$(status_why "$wid")
     if [ "$why" = "not an agent tab" ] && [ -z "$now_state" ]; then
         why=""
@@ -362,18 +378,14 @@ do_settle() {
         elif [ -n "$now_kept" ] && [ "$let_go" = 0 ]; then why="kept · prefix T lets it go"
         fi
     fi
-    if [ -n "$why" ]; then
-        say warn "settle: $why · not closed"
-        exit 0
-    fi
+    [ -z "$why" ] || refuse warn "settle: $why · not closed"
     # --let-go: every check passed again, so the keep goes now (kept.sh's
     # own unkeep: pins.json, the notice, tick-next), never before.
     if [ -n "$now_kept" ]; then
         KEPT_TMUX_BIN="${KEPT_TMUX_BIN:-${SETTLE_TMUX_BIN:-}}" \
             bash "$KEPT_SH" unkeep "$wid" --client "$client" --print </dev/null >/dev/null 2>&1
         if [ -n "$(t display-message -p -t "$wid" '#{@agent_kept}' 2>/dev/null)" ]; then
-            say error "settle: couldn't let $label go · not closed"
-            exit 0
+            refuse error "settle: couldn't let $label go · not closed"
         fi
     fi
 
@@ -392,10 +404,8 @@ do_settle() {
     bash "$CLOSED_TABS_SH" close-family "$pane" </dev/null >/dev/null 2>&1
     inbox_unland "$landed"
     if [ -n "$(t display-message -p -t "$wid" '#{window_id}' 2>/dev/null)" ]; then
-        if [ "$moved" = 1 ]; then say error "settle: couldn't close $label · it is still open"
-        else say error "settle: couldn't close $label"
-        fi
-        exit 0
+        [ "$moved" = 1 ] && refuse error "settle: couldn't close $label · it is still open"
+        refuse error "settle: couldn't close $label"
     fi
     say ok "settled $label · ⌘Z undoes"
     notice

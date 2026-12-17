@@ -518,7 +518,7 @@ class Sleep(SleepBase):
         self.assertEqual((r["sid"], r["kind"], r["window"], r["pane"], r["cwd"], r["title"]),
                          (sid, "claude", win, pane, cwd, "proj/My agent"))
         self.assertEqual(r["cmd"], f"command claude --model 'claude-opus-5-5' --resume '{sid}'")
-        self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{f}' && touch '{f}.woke' && clear && cd '{cwd}' && {r['cmd']}")
+        self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{f}' && touch '{f}.woke' && cd '{cwd}' && {r['cmd']}")
         self.assertEqual((r["idle_since"], r["cols"], r["rows"], r["typed"]), (int(since.split()[0]), 100, 30, 1))
         self.assertIsInstance(r["slept_at"], int)
         self.assertGreater(r["rss_kb"], 0)
@@ -543,6 +543,39 @@ class Sleep(SleepBase):
         self.assertEqual(self.verdict(win), "asleep")
         self.sl("sweep")
         self.assertEqual((len(self.viewers()), self.rec(sid)["typed"]), (1, 1))
+
+    def test_the_busy_mark_of_a_second_press_and_of_a_wake(self):
+        """@tab_busy (tab-busy-lib.sh): a second sleep pressed meanwhile keeps
+        the first one's "sleeping", and the sleep's last seconds (asleep to
+        look at, its hooks' late repaint to come) leave a wake's mark alone."""
+        win, sid = self.agent(version=NEW)
+        cmd = ["/bin/bash", str(SLEEP), "sleep", win]
+        press = lambda: subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first = press()
+        self.until("the mark", lambda: self.opt(win, "@tab_busy").startswith("sleeping "))
+        seen, second = {self.opt(win, "@tab_busy")}, press()
+        while mark := self.opt(win, "@tab_busy"):                  # (ends with the first one's clear)
+            seen.add(mark)
+            time.sleep(0.05)
+        self.assertTrue(self.viewer_pid(win))
+        self.assertEqual(len(seen), 1, seen)
+        for p, rc in ((first, 0), (second, 3)):
+            out, _ = p.communicate(timeout=90)
+            self.assertEqual(p.returncode, rc, out)
+        self.assertEqual(self.opt(win, "@tab_busy"), "")
+
+    def test_a_wake_marked_in_a_sleeps_last_seconds_keeps_its_mark(self):
+        win, sid = self.agent(version=NEW)
+        p = subprocess.Popen(["/bin/bash", str(SLEEP), "sleep", win], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.until("the mark", lambda: self.opt(win, "@tab_busy").startswith("sleeping "))
+        self.until("its end", lambda: not self.opt(win, "@tab_busy"))
+        self.assertTrue(self.opt(win, "@agent_asleep"))
+        waking = f"waking {int(time.time())}"
+        self.opt(win, "@tab_busy", waking)
+        self.assertIsNone(p.poll())                                # its last two seconds
+        p.communicate(timeout=90)
+        self.assertEqual((p.returncode, self.opt(win, "@tab_busy")), (0, waking))
 
     def test_refusals(self):
         win, sid = self.agent(version=NEW)
@@ -806,7 +839,7 @@ class Harnesses(SleepBase):
         r = self.rec(sid)
         cwd = str(self.home / "work")
         self.assertEqual((r["kind"], r["cmd"], r["cwd"], r["tail"]), ("codex", f"command codex resume '{sid}'", cwd, ""))
-        self.assertTrue(r["line"].endswith(f" && clear && cd '{cwd}' && command codex resume '{sid}'"), r["line"])
+        self.assertTrue(r["line"].endswith(f" && cd '{cwd}' && command codex resume '{sid}'"), r["line"])
         # Still the same idle codex to everything else (its exit cleared them).
         self.assertEqual((self.opt(win, "@agent_state"), self.opt(win, "@agent_kind"), self.opt(win, "@agent_summary")),
                          ("idle", "codex", "proj/My codex"))
@@ -1247,7 +1280,7 @@ class Drafts(SleepBase):
         self.assertEqual((r["draft"], r["draft_file"], r["draft_done"]), (self.DRAFT, str(f), ""))
         cwd = str(self.home / "work")
         self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{self.rec_path(sid)}' && touch "
-                                    f"'{self.rec_path(sid)}.woke' && clear && cd '{cwd}' && {self.piece(sid)}{r['cmd']}")
+                                    f"'{self.rec_path(sid)}.woke' && cd '{cwd}' && {self.piece(sid)}{r['cmd']}")
         self.assertIn("first line: it", Path(r["snapshot"]).read_text())   # the preview, at its own size
         self.assertIn(f"its draft kept in {f}", self.slog())
         # Space Space: the resume, and the draft pasted once into the new,

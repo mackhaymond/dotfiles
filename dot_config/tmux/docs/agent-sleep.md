@@ -20,7 +20,7 @@ journal, last look, SIGTERM and wait for the shell's prompt. Then one line is
 typed at that prompt:
 
 ```
- <viewer> sleep-view --record <record> && touch <record>.woke && clear && cd <cwd> && <resume>
+ <viewer> sleep-view --record <record> && touch <record>.woke && cd <cwd> && <resume>
 ```
 
 The viewer blocks on the terminal until Space twice, Enter, or SIGUSR1 (`wake`),
@@ -81,7 +81,7 @@ A subagent's typed line carries agent-spawn's exit tail, so a real exit of the
 woken agent is still recorded for its parent:
 
 ```
- <viewer> sleep-view --record <rec> && touch <rec>.woke && clear && cd <cwd> && { <resume>; <tail>; }
+ <viewer> sleep-view --record <rec> && touch <rec>.woke && cd <cwd> && { <resume>; <tail>; }
 ```
 
 The tail is `agent-spawn _tail <spawn-id>`'s answer, or, from an agent-spawn
