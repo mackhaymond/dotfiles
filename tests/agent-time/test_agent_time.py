@@ -985,6 +985,85 @@ class Continuity(Base):
         self.assertEqual([k["who"] for k in e["kids"]], ["aK"])
 
 
+class SilentChildren(Base):
+    """2026-12-17: a subagent that never calls progress() logged no ETR, so it
+    dropped out of its parent's remaining time. An open child with no logged
+    ETR at all now counts by its own model estimate (conditioned on its active
+    time, no pct: model only); children that log one are unchanged."""
+
+    hook = Auto.hook
+    etr = Continuity.etr
+    last_etr_event = Continuity.last_etr_event
+
+    def setUp(self):
+        super().setUp()
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+
+    def unit(self, aid, tid, ts=10):
+        self.hook(ev="auto_open", id=tid, ts=ts, level="unit", sid="S1", agent_id=aid,
+                  agent_type="general-purpose", desc="", round=1)
+
+    def own_model_etr(self, tid, at):
+        # the child's own answer with no pct: what it would say if it reported
+        return self.j("etr", tid, at=at, me={}, log=False)["etr"]
+
+    def test_remaining_with_no_pct_is_the_model_alone(self):
+        for el in (0.0, 3.0, 400.0):
+            r, raw, model = AT.remaining(math.log(10), 0.9, el, None, 1.3)
+            self.assertAlmostEqual(raw, model)
+            self.assertAlmostEqual(model, max(AT.cond_mean_remaining(math.log(10), 0.9, el), 0.05))
+            self.assertAlmostEqual(r, raw * 1.3)
+
+    def test_a_silent_running_subagent_counts_by_its_own_estimate(self):
+        self.unit("k1", "aU1")
+        want = self.own_model_etr("aU1", 600)
+        self.assertGreater(want, 0)
+        n = len(self.events())
+        e = self.etr(40, 600, "--until", "70")
+        [k] = e["kids"]
+        self.assertEqual((k["who"], k.get("model")), ("aU1", True))
+        self.assertAlmostEqual(k["rem"], want, delta=0.11)
+        self.assertAlmostEqual(e["etr"], max(e["own"], k["rem"] + e["own"] * 30 / 60), delta=0.2)
+        ev = self.last_etr_event()
+        self.assertEqual(ev["kids"][0]["model"], True)
+        # the parent's report writes nothing for the child (no label with an est)
+        self.assertEqual([x for x in self.events()[n:] if x.get("id") == "aU1"], [])
+        # a bare query writes nothing at all
+        n = len(self.events())
+        self.run_at("etr", "--pct", "40", "--sid", "S1", at=620, me={}, log=False)
+        self.assertEqual(len(self.events()), n)
+
+    def test_a_child_that_logs_an_etr_is_unchanged(self):
+        self.unit("k1", "aU1")
+        self.unit("k2", "aU2")
+        self.add(self.plog, [{"ts": T + 600, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 20, "relayed": True}])
+        e = self.etr(40, 660, "--until", "70")
+        kids = {k["who"]: k for k in e["kids"]}
+        self.assertEqual(kids["aU1"], {"who": "aU1", "rem": 19.0})  # its own number, run down; no model mark
+        self.assertTrue(kids["aU2"]["model"])                        # the silent one beside it
+
+    def test_a_stale_logged_etr_still_says_nothing(self):
+        self.unit("k1", "aU1")
+        self.add(self.plog, [{"ts": T + 600, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 20, "relayed": True}])
+        e = self.etr(40, 660 + int(2.5 * 3600), "--until", "70")
+        self.assertNotIn("kids", e)  # not replaced by a model guess
+
+    def test_a_finished_child_contributes_nothing(self):
+        self.unit("k1", "aU1")
+        self.assertEqual([k["who"] for k in self.etr(40, 300)["kids"]], ["aU1"])
+        self.hook(ev="auto_close", ts=400, sid="S1", agent_id="k1", calls=20)
+        self.run_at("list", at=401)
+        e = self.etr(40, 600, "--until", "70")
+        self.assertNotIn("kids", e)
+
+    def test_a_silent_child_with_no_usable_estimate_does_not_crash(self):
+        self.unit("k1", "aU1")
+        self.hook(ev="label", id="aU1", ts=11, est={"p50": 5})  # no mu/sigma
+        e = self.etr(40, 600, "--until", "70")
+        self.assertNotIn("kids", e)  # says nothing, as before; the parent still answers
+        self.assertGreater(e["etr"], 0)
+
+
 class Backfill(Base):
     def test_transcripts_and_typed_etr_pairs(self):
         root = os.path.join(self.tmp.name, "projects")

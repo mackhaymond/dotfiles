@@ -1872,10 +1872,30 @@ def kid_etrs(t, tasks, ts):
     tab children of the task's session/window in agent-spawn's registry that
     no unit covers. A child's ETR = its latest logged one (an etr checkpoint,
     or a progress-log line) minus the minutes since, never below 0 (no
-    display floor here); a child with none in KID_FRESH_S says nothing, and
-    one whose tab ended its turn with nothing out (ending) is not out."""
+    display floor here); a child whose latest is older than KID_FRESH_S says
+    nothing, and one whose tab ended its turn with nothing out (ending) is
+    not out. An open unit that never logged an ETR at all (a subagent that
+    never reports) is counted by its own model estimate instead (model_rem),
+    so it does not drop out of its parent's remaining time."""
     plog = read_jsonl(progress_log())
     out, covered = [], set()
+    corr = []
+
+    def model_rem(c):
+        """A silent child's minutes left from its own estimate, conditioned
+        on its active time so far. No pct (it never reported one): remaining
+        then takes the model's conditional mean alone, with no pace and no
+        pace floor. None when no usable estimate can be had: the child then
+        says nothing, as before, rather than failing the parent's report."""
+        try:
+            est = ensure_est(c, tasks, record=False)  # a query here writes nothing for the child
+            mu, sd = float(est["mu"]), float(est["sigma"])
+            el = measure_task(c, tasks, {}, ts)["active_s"] / 60
+            if not corr:
+                corr.append(etr_correction(tasks)[0])
+            return remaining(mu, sd, el, None, corr[0])[0]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
 
     def latest(match, since=0.0):
         best = None
@@ -1914,6 +1934,10 @@ def kid_etrs(t, tasks, ts):
             age = awake_s(best[0], ts, c.get("sid"), c.get("win"))
             if age <= KID_FRESH_S:
                 out.append({"who": c["id"], "rem": max(0.0, best[1] - age / 60)})
+        else:
+            rem = model_rem(c)
+            if rem is not None:
+                out.append({"who": c["id"], "rem": max(0.0, rem), "model": True})
     if not t.get("agent_id"):
         for k in tab_kids(t.get("sid"), t.get("win"), ts):
             if (k["win"] and k["win"] in covered) or (k["sid"] and k["sid"] in covered):
@@ -1979,7 +2003,8 @@ def cmd_etr(a):
         ev["until"] = a.until
     if kids:
         ev["own"] = round(own, 2)
-        ev["kids"] = [{"who": k["who"], "rem": round(k["rem"], 1)} for k in kids[:8]]
+        ev["kids"] = [{"who": k["who"], "rem": round(k["rem"], 1), **({"model": True} if k.get("model") else {})}
+                      for k in kids[:8]]
     if a.typed is not None:
         ev["typed"] = a.typed
         if a.typed > 0 and (final < a.typed / TYPED_X or final > a.typed * TYPED_X):
