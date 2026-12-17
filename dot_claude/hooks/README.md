@@ -333,6 +333,10 @@ broke tabs; removed in 8154d44).
   instead of re-sending a ~450k-token context on every background wake
   (2026-10-11: 29% of a week in 15.6 awake minutes). Releases within ~5 s of a
   real wake.
+  A DarkWake that something is holding up does not wait: `SleepDisabled 1`
+  (Awake's lid protection), or on AC a `PreventSystemSleep` held by Awake or
+  `caffeinate -s`. Without that an agent froze for 11 hours on a Mac that was
+  up and online with the lid shut (2026-12-17).
 - **Weekly reserve**: when this session's account (`.claude.json`
   `oauthAccount`) is mackhaymond@gmail.com and `~/.cache/codexbar-tmux/claude-live.json`
   shows it at >=90% weekly before `resets_at`, return `continue:false`.

@@ -28,11 +28,58 @@ class Gate(unittest.TestCase):
         self.flag = os.path.join(self.d, "dark")
         os.mkdir(os.path.join(self.d, "bin"))
         pm = os.path.join(self.d, "bin", "pmset")
+        # What each `pmset -g …` prints: a file in self.d, so a test can change
+        # it while the gate is waiting. Real output, 2026-12-17.
         with open(pm, "w") as f:
-            f.write('#!/bin/sh\nif [ -e "%s" ]; then echo "Current System Capabilities are: CPU Network Disk"; '
-                    'else echo "Current System Capabilities are: CPU Graphics Audio Network Disk"; fi\n' % self.flag)
+            f.write("""#!/bin/sh
+d="%s"
+case "$*" in
+"-g systemstate")
+	if [ -e "$d/dark" ]; then echo "Current System Capabilities are: CPU Network Disk"
+	else echo "Current System Capabilities are: CPU Graphics Audio Network Disk"; fi ;;
+"-g") cat "$d/settings" ;;
+"-g batt") cat "$d/batt" ;;
+"-g assertions") cat "$d/assertions" ;;
+esac
+""" % self.d)
+        self.say("settings", "System-wide power settings:\n SleepDisabled\t\t0\nCurrently in use:\n sleep 20\n")
+        self.power("Battery Power")
+        self.held()
         os.chmod(pm, 0o755)
         self.env = {"PATH": os.path.join(self.d, "bin") + ":/usr/bin:/bin", "HOME": self.d, "AGENT_GATE_POLL_S": "0.2"}
+
+    def say(self, name, text):
+        with open(os.path.join(self.d, name), "w") as f:
+            f.write(text)
+
+    def power(self, source):
+        self.say("batt", "Now drawing from '%s'\n -InternalBattery-0 (id=1)\t100%%; charged;\n" % source)
+
+    def held(self, *lines):
+        """`pmset -g assertions`, always with the holders that do NOT count."""
+        self.say("assertions", "Assertion status system-wide:\n   PreventSystemSleep             1\n"
+                 "   PreventUserIdleSystemSleep     1\nListed by owning process:\n"
+                 "   pid 398(WindowServer): [0x1] 00:00:02 PreventSystemSleep named: \"com.apple.WindowServer.DMGrace\"  \n"
+                 "   pid 23509(caffeinate): [0x2] 00:01:11 PreventUserIdleSystemSleep named: \"caffeinate command-line tool\"  \n"
+                 + "".join("   pid %s  \n" % l for l in lines))
+
+    AWAKE = '3897(Awake): [0x3] 11:57:57 PreventSystemSleep named: "com.mackhaymond.Awake: Manual hold"'
+    CAFFEINATE = '99(caffeinate): [0x4] 00:57:57 PreventSystemSleep named: "caffeinate command-line tool"'
+
+    def assertHolds(self, mode="pre-tool"):
+        """The gate waits for as long as the DarkWake lasts."""
+        open(self.flag, "w").close()
+        threading.Timer(1.2, os.unlink, [self.flag]).start()
+        r, took = self.gate(mode)
+        self.assertEqual((r.returncode, r.stdout), (0, b""))
+        self.assertGreaterEqual(took, 1.1)
+
+    def assertPasses(self, mode="pre-tool"):
+        """The gate lets the call through although the DarkWake goes on."""
+        open(self.flag, "w").close()
+        r, took = self.gate(mode, timeout=8)
+        self.assertEqual((r.returncode, r.stdout), (0, b""))
+        self.assertLess(took, 2)
 
     def gate(self, mode, stdin=b'{"hook_event_name":"PreToolUse"}', timeout=20):
         t0 = time.monotonic()
@@ -76,6 +123,46 @@ class Gate(unittest.TestCase):
         r, took = self.gate("pre-tool")
         self.assertEqual((r.returncode, r.stdout), (0, b""))
         self.assertGreaterEqual(took, 0.9)
+
+    def test_awake_holding_the_mac_up_on_ac_passes(self):
+        """2026-12-17: lid shut, Awake on, AC, DarkWake for 8 hours."""
+        self.power("AC Power")
+        self.held(self.AWAKE)
+        for mode in ("pre-tool", "wake-hold"):
+            self.assertPasses(mode)
+
+    def test_caffeinate_s_on_ac_passes(self):
+        self.power("AC Power")
+        self.held(self.CAFFEINATE)
+        self.assertPasses()
+
+    def test_the_same_hold_on_battery_still_waits(self):
+        """macOS ignores PreventSystemSleep there: these are 9 s naps."""
+        self.held(self.AWAKE)
+        self.assertHolds()
+
+    def test_ac_without_a_real_hold_still_waits(self):
+        """WindowServer's grace hold and an idle-only caffeinate don't count."""
+        self.power("AC Power")
+        self.assertHolds()
+
+    def test_sleep_disabled_passes_on_battery(self):
+        self.say("settings", "System-wide power settings:\n SleepDisabled\t\t1\nCurrently in use:\n sleep 20\n")
+        self.assertPasses()
+
+    def test_a_hold_that_starts_mid_wait_releases_it(self):
+        open(self.flag, "w").close()
+        self.power("AC Power")
+        threading.Timer(1.0, self.held, [self.AWAKE]).start()
+        r, took = self.gate("pre-tool", timeout=8)
+        self.assertEqual((r.returncode, r.stdout), (0, b""))
+        self.assertGreaterEqual(took, 0.9)
+        self.assertLess(took, 4)
+
+    def test_unreadable_holders_still_wait(self):
+        for name in ("settings", "batt", "assertions"):
+            os.unlink(os.path.join(self.d, name))
+        self.assertHolds()
 
     def test_prompt_mode_never_holds(self):
         open(self.flag, "w").close()

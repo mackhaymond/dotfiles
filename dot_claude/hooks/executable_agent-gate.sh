@@ -17,7 +17,10 @@
 #    context on each one (2026-10-11: 29% of a week in 15 awake minutes).
 #    While the system lacks the Graphics capability (DarkWake), wait here
 #    instead: the agent sleeps with the Mac and resumes on a real wake.
-#    Awake with the display off (lid closed under Awake) keeps Graphics.
+#    Not every DarkWake is a nap: with the lid shut and a hold on, the Mac can
+#    drop to DarkWake and stay there, up and online, all night (2026-12-16: a
+#    call lit the screen, and an agent sat in this loop from 00:09 to 10:59).
+#    So a DarkWake that is being held up (held_up) does not wait.
 # 2. Weekly reserve. Stop work on the main account at RESERVE_PCT weekly so the
 #    rest stays usable from the phone. `touch ~/.claude/reserve-override`
 #    bypasses it until the next weekly reset.
@@ -37,9 +40,21 @@ dark_wake() {
 	return 0
 }
 
+# Is something keeping the Mac up through this DarkWake? Either sleep is off
+# outright (SleepDisabled: Awake's lid protection, Amphetamine's Power
+# Protect), on any power source, or Awake or a `caffeinate -s` holds
+# PreventSystemSleep on AC. On battery macOS ignores that assertion (it stays
+# listed while the Mac naps), so there it counts for nothing. Only those two
+# holders: system ones take it for seconds at a time. Unreadable: not held up.
+held_up() {
+	pmset -g 2>/dev/null | grep -Eq '^[[:space:]]*SleepDisabled[[:space:]]+1[[:space:]]*$' && return 0
+	pmset -g batt 2>/dev/null | grep -q "drawing from 'AC Power'" || return 1
+	pmset -g assertions 2>/dev/null | grep -Eq '^[[:space:]]*pid [0-9]+\((Awake|caffeinate)\):.* PreventSystemSleep named:'
+}
+
 case ${1:-} in
 pre-tool | wake-hold)
-	while dark_wake; do sleep "${AGENT_GATE_POLL_S:-5}"; done
+	while dark_wake && ! held_up; do sleep "${AGENT_GATE_POLL_S:-5}"; done
 	;;
 esac
 [ "${1:-}" != wake-hold ] || exit 0
