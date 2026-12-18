@@ -3,14 +3,21 @@
 # file in on stdin and writes whatever this prints. Codex owns this file and
 # rewrites it itself (project trust, [hooks.state] trust hashes, plugins,
 # notices, model picks, desktop settings), so chezmoi manages no whole key.
-# This script only makes sure a few tables exist, and never edits a line:
+# This script only makes sure a few tables exist and a few retired ones are
+# gone; it never edits any other line:
 #
 #   * each entry below is checked with tomllib; one that is present in ANY
 #     form (Mack's own version, an inline table, enabled = false) is left
 #     exactly as it is;
 #   * a missing one is APPENDED as text at the end of the file, so every
 #     existing byte, comment and ordering stays as it was;
-#   * nothing missing: the input is printed back byte for byte;
+#   * an MCP server named in RETIRED is cut out as text: its
+#     [mcp_servers.NAME] table and every [mcp_servers.NAME.…] sub-table, and
+#     nothing else. The cut is kept only when the result parses and equals the
+#     old data minus that server; otherwise (an inline table, a dotted key)
+#     the file is left as it is, with a warning;
+#   * nothing missing and nothing retired: the input is printed back byte for
+#     byte;
 #   * the result must parse (tomllib) and contain every appended entry, else
 #     the input is printed back unchanged with a warning on stderr. No python3
 #     with tomllib (3.11+): unchanged, with a warning. It never breaks
@@ -82,7 +89,59 @@ enabled = false
 '''),
 ]
 
+# MCP servers removed from this machine: dropped from the live file when found,
+# so a `chezmoi apply` takes them out of Codex too. Never list one that
+# ENTRIES seeds.
+RETIRED = ["codegraph"]
+
 # ---------------------------------------------------------------------------
+
+
+def without_retired(raw, live, tomllib):
+    """raw with every RETIRED server's tables cut out (raw itself when there
+    is nothing to cut, or when the cut cannot be shown to be exact)."""
+    servers = live.get("mcp_servers")
+    gone = [n for n in RETIRED if isinstance(servers, dict) and n in servers]
+    if not gone:
+        return raw
+    import copy
+    import re
+    header = re.compile(r"^\s*\[")
+    names = "|".join(re.escape(n) for n in gone)
+    ours = re.compile(r"^\s*\[\s*mcp_servers\s*\.\s*(?:%s)\s*[.\]]" % names)
+    lines = raw.splitlines(keepends=True)
+    keep = []
+    i = 0
+    while i < len(lines):
+        if not ours.match(lines[i]):
+            keep.append(lines[i])
+            i += 1
+            continue
+        end = i + 1
+        while end < len(lines) and not header.match(lines[end]):
+            end += 1
+        # Comments right above the next table are that table's: the cut stops
+        # after this table's last line and the blank lines under it.
+        last = end
+        while last > i + 1 and (not lines[last - 1].strip()
+                                or lines[last - 1].lstrip().startswith("#")):
+            last -= 1
+        while last < end and not lines[last].strip():
+            last += 1
+        i = last
+    out = "".join(keep)
+    want = copy.deepcopy(live)
+    for n in gone:
+        del want["mcp_servers"][n]
+    try:
+        got = tomllib.loads(out)
+    except Exception as e:  # noqa: BLE001
+        warn("removing %s would not parse (%s); left as it is" % (", ".join(gone), e))
+        return raw
+    if got != want:
+        warn("could not remove %s cleanly; left as it is" % ", ".join(gone))
+        return raw
+    return out
 
 
 def warn(msg):
@@ -111,6 +170,10 @@ def merged(raw):
     except Exception as e:  # noqa: BLE001 - any parse failure: hands off
         warn("does not parse (%s); left as it is" % e)
         return raw
+
+    cut = without_retired(raw, live, tomllib)
+    if cut is not raw:
+        raw, live = cut, tomllib.loads(cut)
 
     missing = [(label, check, text) for label, check, text in ENTRIES if not check(live)]
     if not missing:

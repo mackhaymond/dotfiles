@@ -69,7 +69,7 @@ where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
 "- **Report % done (every agent).** `progress(pct, label)`, the tmux MCP's\n  `mcp__tmux__progress` tool (in code mode:\n  `await tools.mcp__tmux__progress({pct: 40, label: \"running tests\"})`;\n  it may be deferred: find it in `ALL_TOOLS`):")
 
   (list
-"  - **Subagent / workflow agent:** report YOUR task's % the same way (load\n    with ToolSearch `select:mcp__tmux__progress` if deferred); it is\n    relayed, never the CLI. A tab child reports on its own tab."
+"  - **Subagent / workflow agent:** report YOUR task's % the same way; it is\n    relayed, never the CLI. A tab child reports on its own tab."
 "  - **Subagent:** a Codex in-process subagent (`collaboration.spawn_agent`)\n    shares this tab's MCP connection, so its `progress` call would replace\n    the main agent's number: it does NOT call `progress` and tells its\n    parent how far it is instead. A tab child (its own tab, e.g. from\n    `agent-spawn`) reports on its own tab the normal way.")
 
   (list
@@ -113,12 +113,9 @@ where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
 "A hook line on his prompts says `ccpage pane: open beside this tab`, `hidden` or `closed`; if a prompt carries no such line, run `ccpage status` before a reply that might be long.")
 
   (list
-"run with `isolation: \"worktree\"`, and each uses its own named pty."
-"work in their own git worktree, and each uses its own shell session.")
+"run with\n  `isolation: \"worktree\"`, and each uses its own named pty."
+"work in\n  their own git worktree, and each uses its own shell session.")
 
-  (list
-"(SendMessage)"
-"(`collaboration.send_message` or `followup_task`)")
 -}}
 {{- /* ===================== END CODEX OVERRIDES ===================== */ -}}
 {{- $src := include "dot_claude/CLAUDE.md" -}}
