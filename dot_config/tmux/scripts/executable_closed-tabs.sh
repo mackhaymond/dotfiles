@@ -353,6 +353,28 @@ history_filter() {
     jq -c "$@" "$HISTORY" >"$HISTORY.tmp" 2>/dev/null && mv "$HISTORY.tmp" "$HISTORY"
 }
 
+# SUBAGENTS ARE NEVER ITEMS (2026-12-18, Mack: "no subagents individually
+# opened; you can open a parent"). Two jq pieces, used by the picker, its
+# counts, a bare reopen and the cap:
+#   LONE_KID_JQ  a filter: an agent-spawn child that closed on its own (a
+#                spawn_id, no group, not pinned: its parent closed it when it
+#                was done, or it was closed by hand). No row, not ⌘Z's newest,
+#                not counted against MAX_ENTRIES; it ages out like any entry
+#                and `reopen <id>` still takes it.
+#   VISIBLE_JQ   over the slurped history: the entries that get a row, each
+#                with .kids. A family's members (group_ord > 0) fold into
+#                their root's row ("+N subagents") while that root is in the
+#                history; every action on the root takes the group (FAMILIES).
+#                A child stashed by hand (pinned, no group) keeps its row.
+LONE_KID_JQ='((.spawn_id // "") != "" and (.group // "") == "" and .pinned != true)'
+VISIBLE_JQ='
+    (map(select((.group // "") != "" and (.group_ord // 0) == 0) | .group)) as $roots
+    | (reduce (.[] | select((.group // "") != "" and (.group_ord // 0) != 0)) as $e ({}; .[$e.group] += 1)) as $nk
+    | map(. as $e
+        | select('"$LONE_KID_JQ"' | not)
+        | select((($e.group // "") != "" and ($e.group_ord // 0) != 0 and ($roots | index($e.group)) != null) | not)
+        | .kids = (if ($e.group // "") != "" and ($e.group_ord // 0) == 0 then ($nk[$e.group] // 0) else 0 end))'
+
 # ids as a JSON array, for jq --argjson.
 ids_json() { printf '%s\n' "$@" | jq -R . | jq -sc .; }
 
@@ -372,9 +394,9 @@ prune() {
     local n; n=$(wc -l <"$HISTORY" 2>/dev/null | tr -d ' '); n=${n:-0}
     if [ "$n" -gt "$MAX_ENTRIES" ]; then
         history_filter -s --argjson max "$MAX_ENTRIES" '
-            ((map(select(.pinned != true)) | length) - $max) as $drop
+            ((map(select(.pinned != true and ('"$LONE_KID_JQ"' | not))) | length) - $max) as $drop
             | reduce .[] as $e ({k: 0, out: []};
-                if $e.pinned == true then .out += [$e]
+                if $e.pinned == true or ($e | '"$LONE_KID_JQ"') then .out += [$e]
                 elif .k < $drop then .k += 1
                 else .out += [$e] end)
             | .out[]'
@@ -1276,7 +1298,9 @@ do_close() {
     fi
 
     local ts id
-    ts=$(date +%s); id="$ts-$$"
+    # (A family's members close in subshells of one script, so $$ is the same
+    # for all of them: the ord keeps a child's id from being its parent's.)
+    ts=$(date +%s); id="$ts-$$${group:+-$gord}"
 
     local tool="" apid="" args="" copy="" snap
     snap=$(agent_snapshot "$pane_pid" "$pane_tty")
@@ -2453,7 +2477,7 @@ reopen_peek() {
     PEEK_N=0 PEEK_NAME=""
     [ -s "$HISTORY" ] || return 0
     out=$(jq -sr --argjson ids "$(if [ $# -gt 0 ]; then ids_json "$@"; else echo null; fi)" '
-        (if $ids == null then [last(.[] | select(.pinned != true))]
+        (if $ids == null then [last(.[] | select(.pinned != true and ('"$LONE_KID_JQ"' | not)))]
          else map(select(.id as $i | $ids | index($i))) end | map(select(. != null))) as $e
         | ([$e[] | .group // empty | select(. != "")] | unique) as $gs
         | ([$e[].id]) as $want
@@ -2487,7 +2511,8 @@ do_reopen() {
     else
         # Bare ⌘Z: the newest BACKLOG entry. A stashed one only comes back
         # when it is asked for by id.
-        recs=$(jq -c 'select(.pinned != true)' "$HISTORY" 2>/dev/null | tail -n 1)
+        # Never a subagent that closed on its own (LONE_KID_JQ).
+        recs=$(jq -c "select(.pinned != true and ($LONE_KID_JQ | not))" "$HISTORY" 2>/dev/null | tail -n 1)
     fi
     if [ -z "$recs" ]; then
         lock_release
@@ -2922,11 +2947,12 @@ pick_rows() {
             (if .pinned == true then "p" else "b" end), .id,
             (if .tool == "claude" and ((.cmd // "") | test("claude-abby|^command abby ")) then "abby" else .tool end),
             .label, .cwd, (.desc // ""), .session, .index,
-            (if .pinned == true then (.wake_at // "") else "" end)] | map(tostring) | join("\u001f")'
+            (if .pinned == true then (.wake_at // "") else "" end),
+            (if (.kids // 0) > 0 then .kids else "" end)] | map(tostring) | join("\u001f")'
     local shelf snoozed="" stashed="" backlog=""
     if [ -n "$only_stashed" ]; then
         shelf=$( {
-            [ -s "$HISTORY" ] && jq -r "select(.pinned == true) | $entry_jq" "$HISTORY" 2>/dev/null
+            [ -s "$HISTORY" ] && jq -rs "$VISIBLE_JQ | .[] | select(.pinned == true) | $entry_jq" "$HISTORY" 2>/dev/null
             stash_rows | awk -F '\037' -v OFS='\037' '{
                 print ($4 ~ /^[0-9]+$/ ? $4 : 0), ($5 == "pending" ? "r" : "w"), $1, $5, $3, $6, "", $2, "",
                       ($5 != "pending" && $7 ~ /^[0-9]+$/ ? $7 : "") }'
@@ -2934,11 +2960,11 @@ pick_rows() {
         snoozed=$(awk -F '\037' '$10 != ""' <<<"$shelf" | LC_ALL=C sort -t $'\x1f' -k10,10n)
         stashed=$(awk -F '\037' 'NF && $10 == ""' <<<"$shelf" | LC_ALL=C sort -t $'\x1f' -k1,1nr)
     elif [ -s "$HISTORY" ]; then
-        backlog=$(jq -r "select(.pinned != true) | $entry_jq" "$HISTORY" 2>/dev/null | tail -r)
+        backlog=$(jq -rs "$VISIBLE_JQ | .[] | select(.pinned != true) | $entry_jq" "$HISTORY" 2>/dev/null | tail -r)
     fi
     [ -n "$snoozed" ] && when_init "$now"
 
-    local section rows wake
+    local section rows wake nk
     for section in snoozed stashed backlog; do
         case "$section" in
         snoozed)
@@ -2951,8 +2977,10 @@ pick_rows() {
             rows=$backlog ;;
         esac
         [ -n "$rows" ] || continue
-        while IFS=$'\x1f' read -r ts kind id tool label cwd desc sess widx wake; do
+        while IFS=$'\x1f' read -r ts kind id tool label cwd desc sess widx wake nk; do
             [ -n "$id" ] || continue
+            # A family's root: its subagents come back with it, never alone.
+            case "$nk" in ''|0) nk="" ;; 1) nk=" ${sub}+1 subagent${off}" ;; *) nk=" ${sub}+$nk subagents${off}" ;; esac
             local c="$teal" title rest
             if [ "$kind" = w ] || [ "$kind" = r ]; then
                 # The state as stash.sh names it; an unknown one as it comes,
@@ -2973,6 +3001,7 @@ pick_rows() {
                 title=${REPLY%%$'\x1f'*} rest=${REPLY#*$'\x1f'}
             fi
             [ -n "$rest" ] && rest="  ${sub}— ${rest}${off}"
+            title="$title$nk"
             if [ -n "$wake" ]; then when "$wake" "$now"
             elif [ "$ts" -gt 0 ] 2>/dev/null; then ago "$ts" "$now"
             else REPLY="?"; fi
@@ -2993,7 +3022,8 @@ PICK_PROMPT_SHELF='stashed > '
 pick_counts() {
     local nb="" np="" nw
     if [ -s "$HISTORY" ]; then
-        read -r nb np < <(jq -rs '[(map(select(.pinned != true)) | length),
+        # Rows, not entries: no subagent is one (VISIBLE_JQ).
+        read -r nb np < <(jq -rs "$VISIBLE_JQ"' | [(map(select(.pinned != true)) | length),
                                    (map(select(.pinned == true)) | length)] | @tsv' "$HISTORY" 2>/dev/null)
     fi
     nw=$(stash_rows | awk 'END { print NR }')

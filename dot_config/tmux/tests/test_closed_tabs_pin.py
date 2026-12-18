@@ -275,6 +275,44 @@ class Bookkeeping(Base):
         self.assertEqual(self.ids(), ["c"])
         self.assertFalse(pa.exists())
 
+    def test_subagents_are_never_rows(self):
+        """2026-12-18: no subagent is an item. One that closed on its own has
+        no row, is not counted and never fills the cap; a family's members
+        fold into their root's row; a child stashed by hand keeps its row."""
+        n = self.now
+        self.write(entry("par", n - 500, group="g1", group_ord=0),
+                   entry("k1", n - 500, group="g1", group_ord=1, spawn_id="s-aaa1"),
+                   entry("k2", n - 500, group="g1", group_ord=2, spawn_id="s-aaa2"),
+                   entry("lone", n - 300, spawn_id="s-bbb1", parent_sid="sid-x"),
+                   entry("plain", n - 200),
+                   entry("orph", n - 100, group="g2", group_ord=1, spawn_id="s-ccc1"),     # its root is gone
+                   entry("sp", n - 50, pinned=True, stashed_ts=n - 50, group="g3", group_ord=0),
+                   entry("sk", n - 50, pinned=True, stashed_ts=n - 50, group="g3", group_ord=1, spawn_id="s-ddd1"),
+                   entry("hand", n - 40, pinned=True, stashed_ts=n - 40, spawn_id="s-eee1"))
+        rows = self.rows()
+        self.assertEqual([r[0] for r in rows], ["b:orph", "b:plain", "b:par"])
+        self.assertIn("+2 subagents", rows[2][1])
+        self.assertNotIn("subagent", rows[1][1])
+        shelf = self.rows("--tab", "shelf")
+        self.assertEqual([r[0] for r in shelf], ["-", "p:hand", "p:sp"])
+        self.assertIn("+1 subagent", shelf[2][1])
+        self.assertNotIn("+1 subagents", shelf[2][1])
+        # The tab bar counts rows.
+        self.fake_fzf()
+        hdr = self.fzf_call("main", "")["header"]
+        self.assertIn("Backlog 3", hdr)
+        self.assertIn("Snoozed 2", hdr)
+        # The cap: lone subagents neither count nor go.
+        kids = [entry(f"c{i}", n - 5, spawn_id=f"s-k{i}") for i in range(50)]
+        self.write(*kids, *[entry(f"u{i}", n - 5) for i in range(400)])
+        self.prune()
+        self.assertEqual(len(self.ids()), 450)
+        self.write(*kids, *[entry(f"u{i}", n - 5) for i in range(402)])
+        self.prune()
+        ids = self.ids()
+        self.assertEqual(len([i for i in ids if i.startswith("c")]), 50)
+        self.assertEqual([i for i in ids if i.startswith("u")], [f"u{i}" for i in range(2, 402)])
+
     def test_pinned_json(self):
         self.assertEqual(json.loads(self.run_script("pinned-json").stdout), [])
         self.write(entry("a", 1, pinned=True, stashed_ts=self.now - 100), entry("b", 2),
@@ -782,6 +820,18 @@ class OnAServer(ServerBase):
         self.assertEqual(self.ids(), [])
         self.assertEqual(len(self.windows()), len(before) + 2)
         self.stash_calls("publish-count")
+
+    def test_bare_reopen_skips_a_lone_subagent(self):
+        now = int(time.time())
+        self.write(entry("a", now - 100, cwd=self.tmp), entry("kid", now - 10, cwd=self.tmp, spawn_id="s-abc1"))
+        before = self.windows()
+        self.run_script("reopen", "main", "")
+        self.assertEqual(self.ids(), ["kid"])
+        self.assertEqual(len(self.windows()), len(before) + 1)
+        # Only subagents left: nothing to reopen.
+        self.run_script("reopen", "main", "")
+        self.assertEqual(self.ids(), ["kid"])
+        self.assertEqual(len(self.windows()), len(before) + 1)
 
     def test_reopen_never_starts_a_claude_session_twice(self):
         # closed-tabs.sh's own session_live (never agent-spawn's Python: ⌘Z
