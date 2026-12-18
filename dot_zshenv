@@ -45,10 +45,15 @@ export GROK_CLAUDE_HOOKS_ENABLED=0
 # Secrets (chmod 600, gitignored)
 [[ -r "$HOME/.zshenv.private" ]] && source "$HOME/.zshenv.private"
 
-# Keep ANTHROPIC_API_KEY out of interactive shells. Anything started from a
-# terminal inherits this env, and an inherited key silently flips Claude Code
-# from the subscription to pay-per-token API billing. Non-interactive shells
-# (scripts, `zsh -c`, cron, LaunchAgents) keep it — they call the API directly.
-# Unset rather than guarding the export in .zshenv.private, so the encrypted
-# secrets file stays a plain list of secrets.
-[[ -o interactive ]] && unset ANTHROPIC_API_KEY
+# Keep ANTHROPIC_API_KEY out of EVERY shell. Anything that inherits it flips
+# Claude Code from the subscription to pay-per-token API billing, silently:
+# an interactive shell (the 2026 rule here), and also any zsh script that
+# starts `claude` (a launcher, a test harness: found 2026-12-17, "Credit
+# balance is too low"). Nothing on this Mac reads the key from the
+# environment (abby, swan, chezmoi-commit and codexbar strip it), so it is
+# dropped for all shells. A command that really wants it takes it for that
+# one call:  ANTHROPIC_API_KEY="$(anthropic-api-key)" some-command
+# Unset rather than removed from .zshenv.private, so the encrypted secrets
+# file stays a plain list of secrets.
+anthropic-api-key() { ( source "$HOME/.zshenv.private" 2>/dev/null; print -r -- "$ANTHROPIC_API_KEY" ) }
+unset ANTHROPIC_API_KEY
