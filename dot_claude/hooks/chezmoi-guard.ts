@@ -2348,6 +2348,342 @@ function pathsFromBashWriteTargets(cmd: string): string[] {
   return out
 }
 
+// ---------------------------------------------------------------------------
+// The DENY path's write targets (managedWriteHit only; 2026-12-17). What the
+// session is remembered to have written still comes from
+// pathsFromBashWriteTargets above, unchanged.
+//
+// A 14-day audit found ~36 of 46 "X is chezmoi-managed" denials false, all of
+// them text that is not this shell's code being read as commands:
+//   - the script of a sed/awk/perl/grep (`grep 'a\|unlink\|9>' f`, `sed -i ''
+//     's/x \&\& cp/y/' f`): a quoted argument of a pattern command is masked
+//     (see maskData) before operators and command words are looked for;
+//   - a heredoc body that no shell runs (a Python script mentioning `sed` /
+//     `cp` / `=~`): masked the same way;
+//   - an in-place editor's script, `$VAR` operands and option arguments, which
+//     resolved to the cwd or to $HOME: its operands are now its shell words
+//     minus options and the script, and one counts only when it names a
+//     regular file (or a path that doesn't exist yet in an existing
+//     directory) — see editableFileTarget.
+// `mask` is `seg` with that data replaced by MASK_CH, same length: operators
+// and command words are found in `mask`, operands are read from `seg` at the
+// same offsets. With mask === seg and no in-place editor the result equals
+// pathsFromBashWriteTargets(seg).
+// ---------------------------------------------------------------------------
+
+// into: for the LAST operand of cp / ln / install / rsync, the names its
+// sources would get inside it. When that operand is an existing directory
+// (`cp a.go b.go .`, `cp x ~/.config/tmux/`) the files written are
+// <dir>/<name>, and those are checked instead of the directory — which, from
+// a directory that merely holds a managed file, matched every time. Absent
+// (the directory itself stays the target, as before) when a source's name
+// can't be read from the text: an expansion, a glob, a brace list, or a
+// trailing `/` or `.` (rsync / cp then copy the source's CONTENTS in).
+type WriteTarget = { raw: string; inPlace: boolean; into?: string[]; glob?: boolean }
+const MASK_CH = "\u0001"
+
+function copiedNames(sources: ShellWord[]): string[] | undefined {
+  if (sources.length === 0) return undefined
+  const names: string[] = []
+  for (const s of sources) {
+    const t = s.text
+    // `host:file` (rsync / scp): the name it gets here isn't in the text.
+    if (s.dyn || !t || /[$`*?[\]{}'"\\:]/.test(t) || t.endsWith("/")) return undefined
+    const name = t.slice(t.lastIndexOf("/") + 1)
+    if (name === "." || name === ".." || name === "~") return undefined
+    names.push(name)
+  }
+  return names
+}
+
+// glob: an unquoted `*`, `?`, `[` or `{a,b}` in the word.
+type ShellWord = { text: string; dyn: boolean; glob?: boolean }
+
+// The words of one simple command, from `from` to its end (an unquoted `;`,
+// `|`, `&`, `)` or newline, or a `#` comment), quotes removed; redirections
+// (`2>&1`, `> file`, `<<< word`) are skipped. dyn = the word holds an
+// expansion (`$x`, `$(…)`, a backtick) the text can't resolve. null = an
+// unterminated quote (the caller falls back). One loop, no recursion.
+function shellWords(s: string, from: number): ShellWord[] | null {
+  const out: ShellWord[] = []
+  let i = from
+  let cur = ""
+  let has = false
+  let dyn = false
+  let glob = false
+  let skip = false // the next word is a redirection's target
+  const flush = () => {
+    if (has) {
+      if (skip) skip = false
+      else out.push(glob ? { text: cur, dyn, glob } : { text: cur, dyn })
+    }
+    cur = ""
+    has = false
+    dyn = false
+    glob = false
+  }
+  const expands = (j: number) => s[j] === "`" || (s[j] === "$" && /[A-Za-z_{(@*#?!0-9-]/.test(s[j + 1] ?? ""))
+  while (i < s.length) {
+    const c = s[i]
+    if (c === "\\") {
+      if (s[i + 1] !== "\n") {
+        cur += s[i + 1] ?? ""
+        has = true
+      }
+      i += 2
+    } else if (c === "'") {
+      const j = s.indexOf("'", i + 1)
+      if (j < 0) return null
+      cur += s.slice(i + 1, j)
+      has = true
+      i = j + 1
+    } else if (c === '"') {
+      let j = i + 1
+      while (j < s.length && s[j] !== '"') {
+        if (s[j] === "\\") {
+          cur += s[j + 1] ?? ""
+          j += 2
+          continue
+        }
+        if (expands(j)) dyn = true
+        cur += s[j++]
+      }
+      if (j >= s.length) return null
+      has = true
+      i = j + 1
+    } else if (c === "\n" || c === ";" || c === "|" || c === ")" || (c === "&" && s[i + 1] !== ">")) {
+      break
+    } else if (/\s/.test(c)) {
+      flush()
+      i++
+    } else if (c === "#" && !has) {
+      break // a comment
+    } else if (c === "<" || c === ">" || c === "&") {
+      // A redirection: drop a glued fd number, the operator and its target.
+      if (/^\d+$/.test(cur)) {
+        cur = ""
+        has = false
+      }
+      flush()
+      while (i < s.length && /[<>&|!]/.test(s[i])) i++
+      skip = true
+    } else if (c === "$" && s[i + 1] === "(") {
+      let depth = 0
+      let j = i + 1
+      for (; j < s.length; j++) {
+        if (s[j] === "(") depth++
+        else if (s[j] === ")" && --depth === 0) break
+      }
+      if (j >= s.length) return null
+      cur += s.slice(i, j + 1)
+      has = dyn = true
+      i = j + 1
+    } else if (c === "`") {
+      const j = s.indexOf("`", i + 1)
+      if (j < 0) return null
+      cur += s.slice(i, j + 1)
+      has = dyn = true
+      i = j + 1
+    } else {
+      if (expands(i)) dyn = true
+      else if (c === "*" || c === "?" || c === "[" || (c === "{" && s[i + 1] !== "}")) glob = true
+      cur += c
+      has = true
+      i++
+    }
+  }
+  flush()
+  return out
+}
+
+// The file operands of an in-place `sed` / `perl` / `ruby` / `awk`, from its
+// words (shellWords): the words minus options, option arguments and the
+// script. Conservative wherever the grammar is ambiguous (a word that may be
+// a file stays an operand; editableFileTarget then decides):
+//   sed   -e/-f/--expression/--file (also clustered `-Ee`, attached `-es/a/b/`)
+//         take the script, wherever they stand (`sed -i '' f -e s/a/b/`);
+//         with none of them the first operand is the script. The word after a
+//         bare `-i` / `-Ei` is the backup suffix on BSD (`''`) and the script
+//         or a file on GNU: when it isn't empty it stays an operand, and so
+//         does every operand after it.
+//   perl / ruby  only the argument of a recognised `-e` cluster is dropped.
+//   awk   `-i inplace`, -f/-v/-F/-e arguments; otherwise the first operand is
+//         the script.
+// A word holding an unresolved expansion (`$F`, `$D/x.rs`) is never an
+// operand; absolute / ~ path tokens inside it (`$(echo ~/.zshrc)`) still are.
+// A glob operand (`*.conf`, `~/.{zshrc,zprofile}`) is kept as a pattern
+// (glob: true) and matched against the managed paths. placeholder: a `{}`
+// operand (`find … -exec sed -i … {} \;`): the files are find's.
+type InPlaceOperands = { ops: { raw: string; glob?: boolean }[]; placeholder: boolean }
+
+function inPlaceOperands(kind: string, words: ShellWord[]): InPlaceOperands {
+  const ops: { raw: string; glob?: boolean }[] = []
+  let placeholder = false
+  const take = (w: ShellWord) => {
+    if (w.text === "{}") placeholder = true
+    else if (w.dyn) for (const p of pathsFromBashCommand(" " + w.text)) ops.push({ raw: p })
+    else if (w.text) ops.push(w.glob ? { raw: w.text, glob: true } : { raw: w.text })
+  }
+  const SED_SCRIPT_OPT = /^(?:--(?:expression|file)(?:=|$)|-[A-Za-hj-z]*[ef])/
+  const AWK_SCRIPT_OPT = /^(?:--(?:file|source)(?:=|$)|-[fe])/
+  let scriptGiven =
+    kind === "sed" ? words.some((w) => SED_SCRIPT_OPT.test(w.text)) : kind === "awk" ? words.some((w) => AWK_SCRIPT_OPT.test(w.text)) : true
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]
+    const t = w.text
+    const next = words[k + 1]
+    if (!t.startsWith("-") || t === "-") {
+      if (!scriptGiven) scriptGiven = true // the script itself
+      else take(w)
+      continue
+    }
+    if (kind === "sed") {
+      if (t === "--expression" || t === "--file" || /^-[A-Za-hj-z]*[ef]$/.test(t)) k++
+      else if (/^-[A-Za-z]*[iI]$/.test(t) && next && !next.text.startsWith("-")) {
+        k++ // BSD backup suffix (`''`); GNU: the script, or a file
+        if (next.text !== "" || next.dyn) {
+          scriptGiven = true // ambiguous: keep it and every later operand
+          take(next)
+        }
+      }
+    } else if (kind === "perl" || kind === "ruby") {
+      if (/^-[acnplswtTuUWX0-9]*[eE]$/.test(t)) k++
+    } else {
+      if (t === "-f" || t === "--file" || t === "-e" || t === "--source") k++
+      else if (t === "-i" || t === "--include" || t === "-v" || t === "--assign" || t === "-F" || t === "--field-separator") k++
+    }
+  }
+  return { ops, placeholder }
+}
+
+// An in-place editor's operand is a write target only when it names a regular
+// file, or a path that doesn't exist yet whose directory does. Never a
+// directory: `sed -i` can't edit one, so that is script text or the cwd.
+function editableFileTarget(p: string): boolean {
+  try {
+    return statSync(p).isFile()
+  } catch {
+    return isDirectory(dirname(p))
+  }
+}
+
+function pathsFromBashCommandMasked(seg: string, mask: string): string[] {
+  const out: string[] = []
+  const re = new RegExp(PATH_TOKEN_RE.source, "gd")
+  let m: RegExpExecArray | null
+  while ((m = re.exec(mask)) !== null) {
+    const [a, b] = m.indices![2]
+    // `[[ $x =~ ^re ]]`: the `~` of a regex match is not $HOME.
+    if (b - a === 1 && seg[a] === "~" && seg[a - 1] === "=") continue
+    out.push(seg.slice(a, b))
+  }
+  return out
+}
+
+function bashWriteTargetsForDeny(seg: string, mask: string): WriteTarget[] {
+  const out: WriteTarget[] = []
+  const push = (p?: string, into?: string[]) => {
+    const stripped = p?.replace(/^['"]|['"]$/g, "")
+    if (stripped) out.push({ raw: stripped, inPlace: false, into })
+  }
+  const grp = (m: RegExpExecArray, g: number) => {
+    const r = m.indices?.[g]
+    return r ? seg.slice(r[0], r[1]) : undefined
+  }
+
+  const redirectRe = /(?:^|[\s|;&({`])(?:[0-9]*&?>>?|&>>?)(?:\|?|!)?\s*([^\s|;&()<>`]+|['"][^'"]+['"])/dg
+  let m: RegExpExecArray | null
+  while ((m = redirectRe.exec(mask)) !== null) push(grp(m, 1))
+  const gluedRedirectRe = /(?:[0-9]*&?>>?|&>>?)[|!]?\s*(['"]?)([~/][^\s|;&()<>'"`]*)\1/dg
+  while ((m = gluedRedirectRe.exec(mask)) !== null) push(grp(m, 2))
+
+  // A `{}` operand (`find <dirs> … -exec sed -i … {} \;`, `-exec rm {} +`):
+  // the files are whatever find walks; without a find, any path named.
+  const placeholder = (at: number) => {
+    const f = /(?:^|[\s|;&(])find[ \t]+((?:[^-\s(!\\][^\s|;&()]*[ \t]+)*)/.exec(mask.slice(0, at))
+    if (f) for (const d of f[1].split(/[ \t]+/)) push(d)
+    else for (const p of pathsFromBashCommandMasked(seg, mask)) push(p)
+  }
+  const commandTargetRe = /(?:^|[\s|;&({`])(cp|mv|tee|truncate|rm|unlink|install|rsync|ln|sed|perl|ruby|awk)\b([^\n;|&()]*)/dg
+  while ((m = commandTargetRe.exec(mask)) !== null) {
+    const kind = m[1]
+    const editor = kind === "sed" || kind === "perl" || kind === "ruby" || kind === "awk"
+    if (editor && !bashHasInPlaceEdit(m[0])) continue
+    // The command's operands as the shell splits them: redirections (`cp a
+    // ~/.zshrc 2>/dev/null`) and a trailing comment are not operands.
+    const words = shellWords(seg, m.indices![1][1])
+    if (!words) {
+      // Unparseable quoting: the tail's tokens, as pathsFromBashWriteTargets
+      // reads them (from the text, not the mask).
+      const tailAt = m.indices![2][0]
+      const parts = (seg.slice(tailAt, tailAt + m[2].length).match(/(?:['"][^'"]+['"]|\S+)/g) ?? []).filter((p) => !p.startsWith("-"))
+      if (kind === "cp" || kind === "install" || kind === "rsync" || kind === "ln" || kind === "truncate") push(parts.at(-1))
+      else for (const p of parts) push(p)
+      if (editor) for (const p of pathsFromBashCommand(seg.slice(m.index))) push(p)
+      continue
+    }
+    if (editor) {
+      const r = inPlaceOperands(kind, words)
+      for (const op of r.ops) out.push({ raw: op.raw, inPlace: true, glob: op.glob })
+      if (r.placeholder) placeholder(m.index)
+      continue
+    }
+    const ops = words.filter((w) => w.text !== "" && !w.text.startsWith("-"))
+    if (ops.some((w) => w.text === "{}")) placeholder(m.index)
+    if (kind === "cp" || kind === "install" || kind === "rsync" || kind === "ln") push(ops.at(-1)?.text, copiedNames(ops.slice(0, -1)))
+    else if (kind === "truncate") push(ops.at(-1)?.text)
+    else for (const w of ops) push(w.text) // mv, tee (every operand), rm, unlink
+  }
+
+  const ddTargetRe = /(?:^|[\s|;&({`])dd\s+[^|;&]*\bof=([^\s|;&()<>`]+|['"][^'"]+['"])/dg
+  while ((m = ddTargetRe.exec(mask)) !== null) push(grp(m, 1))
+
+  return out
+}
+
+// `*.conf`, `~/.z*`, `~/.{zshrc,zprofile}` as a RegExp over whole paths (`*`
+// and `?` stay inside one path component; a run of `*` is one `*`). null =
+// not compiled: more than GLOB_WILD_CAP wildcard characters (a pattern like
+// `{*,*}{*,*}…` backtracks for seconds, and a hook that times out fails
+// open), unbalanced braces, or a bad `[z-a]` class. The caller then takes the
+// pattern to match everything in its directory.
+const GLOB_WILD_CAP = 16
+
+function globToRegExp(p: string): RegExp | null {
+  if (p.length > 512 || (p.match(/[*?[{]/g)?.length ?? 0) > GLOB_WILD_CAP) return null
+  let re = ""
+  let brace = 0
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i]
+    if (c === "*") {
+      while (p[i + 1] === "*") i++
+      re += "[^/]*"
+    } else if (c === "?") re += "[^/]"
+    else if (c === "[") {
+      const j = p.indexOf("]", i + 2)
+      if (j < 0) re += "\\["
+      else {
+        const body = p.slice(i + 1, j).replace(/\\/g, "\\\\")
+        re += "[" + (body.startsWith("!") ? "^" + body.slice(1) : body) + "]"
+        i = j
+      }
+    } else if (c === "{") {
+      brace++
+      re += "(?:"
+    } else if (c === "}" && brace > 0) {
+      brace--
+      re += ")"
+    } else if (c === "," && brace > 0) re += "|"
+    else re += c.replace(/[.+^$()|\\{}\]]/g, "\\$&")
+  }
+  if (brace !== 0) return null
+  try {
+    return new RegExp("^" + re + "(?:/|$)")
+  } catch {
+    return null
+  }
+}
+
 function splitBashSegments(cmd: string): string[] {
   return cmd
     .split(/(?:;|&&|\|\||\n)/g)
@@ -2443,8 +2779,101 @@ function joinContinuations(cmd: string): string {
   return cmd.replace(/\\\r?\n/g, " ")
 }
 
-function gitHasHazard(cmd: string): boolean {
-  const c = joinContinuations(cmd)
+// Three forms of otherwise-blocked verbs lose nobody's work and are allowed
+// in the source repo (2026-12-17; each was a false deny in the 14-day audit).
+// The WHOLE argument list must fit the grammar; anything else — another
+// option, a quoted word with a space, an expansion, a glob — stays blocked.
+//
+//   unstage named paths (the index entry only; the working tree is untouched):
+//     git restore (--staged | -S) [-q | --quiet]... [--] <path>...
+//     git reset [-q | --quiet]... [HEAD] -- <path>...
+//   <path>: a plain word — not `.` / `..` / anything that normalizes to the
+//   cwd or above it alone, not a `:` pathspec, no glob / expansion / quote
+//   characters. So never `git restore <path>` (no --staged), `--worktree`,
+//   `--source`, `-p`, `git reset` without `--` (`git reset HEAD~1`, bare
+//   `git reset`), `--hard` / `--soft` / `--mixed` / `--merge` / `--keep`, a
+//   tree-ish other than HEAD, or "everything" (`.`).
+//
+//   drop a scratch worktree:
+//     git worktree remove [--force | -f]... <path>
+//   <path>: one absolute path under /private/tmp or /tmp after resolving `..`
+//   and symlinks — literal, or `$VAR` / `$VAR/sub` where the command assigns
+//   VAR a literal path once (cdHints).
+//
+// Redirections after the arguments (`2>&1`, `>/dev/null`) are ignored. The
+// verb of a harmless form is overwritten (same length), so the hazard tests
+// below see everything else in the command unchanged.
+const GIT_HARMLESS_RE = new RegExp(
+  `(${GIT_PREFIX})(restore|reset|worktree\\s+remove)${GIT_B}((?:[0-9]*>&[0-9-]|[^|;&\\n)` + "`" + `])*)`,
+  "g",
+)
+
+function gitPlainPath(t: string): boolean {
+  if (!t || t.startsWith("-") || t.startsWith(":") || /['"\\$`(){}<>*?[\]~!#\x00-\x1f]/.test(t)) return false
+  // `.`, `./`, `..`, `sub/..`, `../..`, `/`: the cwd or above it, i.e. "everything".
+  const kept: string[] = []
+  for (const x of t.split("/")) {
+    if (x === "..") kept.pop()
+    else if (x && x !== ".") kept.push(x)
+  }
+  return kept.length > 0
+}
+
+// at: where the git command stands in the text `vars` was read from (-1 =
+// unknown: no variable is resolved).
+function gitFormIsHarmless(verb: string, tail: string, vars?: LiteralVars, at = -1): boolean {
+  const toks: string[] = []
+  const words = tail.trim().split(/\s+/).filter(Boolean)
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]
+    if (/^[0-9]*(?:>>?|<)$/.test(w)) k++ // `2> file`
+    else if (!/^[0-9]*(?:>>?&?|<)[^<>]+$/.test(w)) toks.push(w) // not `2>/dev/null`, `2>&1`, `</dev/null`
+  }
+  if (verb === "restore") {
+    let staged = false
+    let i = 0
+    for (; i < toks.length && toks[i] !== "--" && toks[i].startsWith("-"); i++) {
+      if (toks[i] === "--staged" || toks[i] === "-S") staged = true
+      else if (toks[i] !== "-q" && toks[i] !== "--quiet") return false
+    }
+    if (toks[i] === "--") i++
+    return staged && i < toks.length && toks.slice(i).every(gitPlainPath)
+  }
+  if (verb === "reset") {
+    let i = 0
+    while (toks[i] === "-q" || toks[i] === "--quiet") i++
+    if (toks[i] === "HEAD") i++
+    if (toks[i] !== "--") return false
+    return i + 1 < toks.length && toks.slice(i + 1).every(gitPlainPath)
+  }
+  // worktree remove
+  const paths = toks.filter((t) => t !== "--force" && t !== "-f")
+  if (paths.length !== 1) return false
+  let p = paths[0]
+  if (p.startsWith("$")) {
+    // Only an assignment BEFORE this command (`git worktree remove $W;
+    // W=/tmp/wt` removes whatever $W was).
+    const v = vars && at >= 0 ? resolveLiteralVar(p, at, vars) : undefined
+    if (!v) return false
+    p = v
+  }
+  if (!p.startsWith("/") || /['"\\$`(){}<>*?[\]~!#]/.test(p)) return false
+  const scratch = (d: string) => d.startsWith("/private/tmp/") || d.startsWith("/tmp/")
+  return scratch(resolve(p)) && scratch(normalizePath(p)) && !isInChezmoiSource(p)
+}
+
+// base: the offset of `cmd` in the text `vars` was read from (-1 = unknown).
+function gitHasHazard(cmd: string, vars?: LiteralVars, base = -1): boolean {
+  let c = joinContinuations(cmd)
+  try {
+    c = c.replace(GIT_HARMLESS_RE, (all: string, pre: string, verb: string, tail: string, off: number) =>
+      gitFormIsHarmless(verb.startsWith("worktree") ? "worktree" : verb, tail, vars, base < 0 ? -1 : base + off)
+        ? pre + "x".repeat(verb.length) + tail
+        : all,
+    )
+  } catch {
+    // judged as written
+  }
   return GIT_HAZARD_RE.test(c) || gitCheckoutRestoresFiles(c)
 }
 
@@ -2470,13 +2899,112 @@ function gitHasHazard(cmd: string): boolean {
 // `<<` starts a heredoc only in command context: not inside quotes, not in
 // `$(( ))` / `(( ))` arithmetic (`1 << n` is a shift). Context checks look at
 // most SCAN_WINDOW characters back, so the pass stays linear in the input.
-type Span = { a: number; b: number; data: boolean; shellArg: boolean }
-type ShellScan = { text: string; code: string; quiet: string; spans: Span[] }
+//   spans[].pat: the quoted argument of a pattern command (grep, sed, awk,
+//          perl, ruby, jq): a regex or a script, never this shell's code.
+//   inert: heredoc bodies no shell runs (`python3 - <<'EOF'`, `cat > f <<EOF`)
+//          — not the body of `bash <<EOF`, of `cat <<EOF | sh`, of a heredoc
+//          inside `bash -c "$(…)"` / `eval`, nor an unquoted one that itself
+//          holds `$(…)` or a backtick. Only the managed-write deny scan reads
+//          `pat` and `inert` (maskData).
+type Span = { a: number; b: number; data: boolean; shellArg: boolean; pat?: string }
+type ShellScan = { text: string; code: string; quiet: string; spans: Span[]; inert: { a: number; b: number; pat?: string }[] }
 
 const SCAN_WINDOW = 200
-const HEREDOC_HEAD = /^<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/
 // The command owning a heredoc is cat/tee/git: its body is input, not code.
 const DATA_HEREDOC_OWNER = /(?:^|[\s;&|(])(?:cat|tee|git)\b[^;&|()]*$/
+// `<<[-]WORD` at the start of `s`: the whole delimiter word, quotes removed
+// (`<<EOF`, `<<'EOF'`, `<<E"O"F`, `<<\EOF`, `<<END-PY`, `<<EOF!`). quoted =
+// any part of it was quoted, so the body expands nothing. null = not a
+// heredoc (`1 << n`, `<<` at the end).
+function parseHeredocHead(s: string): { len: number; strip: boolean; quoted: boolean; delim: string } | null {
+  if (!s.startsWith("<<")) return null
+  let i = 2
+  const strip = s[i] === "-"
+  if (strip) i++
+  while (s[i] === " " || s[i] === "\t") i++
+  if (!/[A-Za-z_'"\\]/.test(s[i] ?? "")) return null
+  let delim = ""
+  let quoted = false
+  while (i < s.length) {
+    const c = s[i]
+    if (c === "'" || c === '"') {
+      const j = s.indexOf(c, i + 1)
+      if (j < 0) return null
+      delim += s.slice(i + 1, j)
+      quoted = true
+      i = j + 1
+    } else if (c === "\\") {
+      if (i + 1 >= s.length) return null
+      delim += s[i + 1]
+      quoted = true
+      i += 2
+    } else if (/[\s;&|<>()`]/.test(c)) break
+    else {
+      delim += c
+      i++
+    }
+  }
+  return delim ? { len: i, strip, quoted, delim } : null
+}
+
+// A heredoc body is skipped by the managed-write scan only when its owner is
+// on this list: programs that read stdin as DATA or as a script in a language
+// of their own. Everything else — a shell, `$SHELL`, a function, `{ …; }`,
+// `( … )`, sudo / env / time / nice / exec wrappers — is scanned as before.
+const INERT_OWNER_NAMES =
+  "cat|tee|python[0-9.]*|node|bun|deno|ruby|perl|php|git|gh|jq|osascript|swift|sqlite3|psql|mysql|curl|wc|[ef]?grep|rg|g?sed|g?awk|typst|tr|cut|sort|head|tail|base64|xxd|column|pbcopy"
+const INERT_HEREDOC_OWNER = new RegExp(String.raw`^\s*(?:(?:do|then|else)\s+)?(?:[A-Za-z_]\w*=\S*\s+)*(?:\\|\/[\w.+/-]*\/)?(${INERT_OWNER_NAMES})(?=\s|$)`)
+// … and nothing on its header line may run the body or what it wrote: a pipe,
+// a shell or a command runner by name, `$SHELL`.
+const HEREDOC_RUNS =
+  /\||\$\{?SHELL\b|(?:^|[\s;&|(/\\"'`])(?:(?:ba|z|da|k|fi|c|tc)?sh|source|eval|exec|xargs|parallel|sudo|su|ssh|env|command|nohup|time|nice|watch)(?=$|[\s;&|)"'`])/
+// When the heredoc is WRITTEN TO A FILE (`cat > f <<EOF`, `tee f <<EOF`,
+// `python3 - <<EOF > f`), the body is skipped only if nothing after it in the
+// command could run a file: a shell or runner word (`bash f`, `source f`,
+// `chmod +x f`, `make`, `xargs`, `env`, `sudo`, `time`, a `for` loop; not
+// `nice`: `nice bash f` has `bash`), `.`
+// or a path (`./f`, `/abs/f`, `~/f`, `$F`) in command position — except an
+// absolute path to one of the allowlisted programs (`/usr/bin/python3 f`) —
+// or an input redirect (`bash < f`). The file's name is not compared: `$F`
+// and `${F}`, `./s.sh` and `s.sh`, `sh ./s*` are the same file.
+const RUNS_LATER = new RegExp(
+  String.raw`(?:^|[\s;&|(])(?:[\w.~/-]*\/)?(?:(?:ba|z|da|k|fi|c|tc)?sh|source|chmod|make|eval|exec|xargs|env|command|sudo|nohup|time|for)(?=$|[\s;&|)])` +
+    String.raw`|(?:^|[;&|(\n]|\b(?:then|do|else)[ \t])[ \t]*(?:[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*(?:\.[ \t]|["']?(?:\.{1,2}\/|\$|[/~](?!(?:[\w.+-]*\/)*(?:${INERT_OWNER_NAMES}|ls|diff|cmp|stat|file|echo|printf|true)(?=$|[\s;&|)]))))` +
+    String.raw`|(?<!<)<(?![<&(])`,
+  "g",
+)
+// Whether RUNS_LATER matches in text[after…]. A command with many heredocs
+// asks once per heredoc, so the last match is remembered: each character is
+// searched once per command, not once per heredoc.
+let runsLaterMemo: { text: string; from: number; at: number } = { text: "", from: 0, at: -1 }
+
+function runsLater(text: string, after: number): boolean {
+  const from = Math.max(0, after - 1) // the newline that ends the body is the boundary
+  if (runsLaterMemo.text === text && (runsLaterMemo.at >= from || (runsLaterMemo.at < 0 && runsLaterMemo.from <= from))) return runsLaterMemo.at >= 0
+  RUNS_LATER.lastIndex = from
+  const m = RUNS_LATER.exec(text)
+  runsLaterMemo = { text, from, at: m ? m.index : -1 }
+  return m !== null
+}
+const INERT_HEREDOC_CAP = 64
+
+// head: the simple command before `<<` (quotes blanked); tail: the rest of
+// the header line; line: both as written; text / after: the whole command
+// and where the body ends. Returns the owner's name when the body is inert.
+function inertHeredoc(head: string, tail: string, line: string, text: string, after: number): string | null {
+  const owner = INERT_HEREDOC_OWNER.exec(head)
+  if (!owner || HEREDOC_RUNS.test(head) || HEREDOC_RUNS.test(tail)) return null
+  let writes = owner[1] === "tee"
+  if (!writes)
+    for (const m of line.matchAll(/>>?[|!]?\s*(['"]?)([^\s'"|;&()<>]+)\1/g))
+      if (!/^\/dev\/(?:null|stdout|stderr|tty)$/.test(m[2])) writes = true
+  if (writes && runsLater(text, after)) return null
+  return owner[1]
+}
+
+// A simple command whose quoted arguments are patterns / scripts of its own.
+const PATTERN_CMD =
+  /^\s*(?:(?:do|then|else|time|sudo|command|xargs)\s+)*(?:[A-Za-z_]\w*=\S*\s+)*(?:\\|\S*\/)?([ef]?grep|rg|ag|g?sed|g?awk|perl|ruby|jq)(?=$|\s)/
 // What precedes `$(`, `<(` or a backtick whose output a shell runs.
 const EXEC_CTX = /(?:^|[\s;&|(])(?:(?:ba|z|da|k|fi)?sh\b[^;&|()]*|eval|source|\.)\s*["']?$/
 // What precedes a quoted argument that is shell code of its own.
@@ -2497,7 +3025,10 @@ function scanShell(cmd: string): ShellScan {
   const stack: Frame[] = []
   const spans: Span[] = []
   const echoSpans: Span[] = []
-  const pending: { strip: boolean; quoted: boolean; delim: string; owner: boolean; exec: boolean; headEnd: number }[] = []
+  const inert: { a: number; b: number; pat?: string }[] = []
+  const pending: { strip: boolean; quoted: boolean; delim: string; owner: boolean; head: string | null; at: number; exec: boolean; sub: boolean; headEnd: number }[] = []
+  let heredocs = 0
+  let whole: string | undefined // the text, for inertHeredoc's "is that file run later" search
   let cmdStart = 0 // start of the current simple command (for context checks)
   const execHere = () => stack.some((f) => f.exec)
   const join = (i: number) => {
@@ -2526,6 +3057,11 @@ function scanShell(cmd: string): ShellScan {
       else if (/(?:^|[\s;&|(])(?:\\|\S*\/)?git\b/.test(head) && /(?:\s-[a-zA-Z]*m|\s--message=?)\s*$/.test(win(quiet, cmdStart, i))) data = true
     }
     const sp: Span = { a: i + 1, b: j, data, shellArg: SHELL_ARG_CTX.test(win(quiet, cmdStart, i)) }
+    // A pattern command's argument — unless it is a redirection's target, or
+    // a "…" that itself runs commands (`grep "$(cp x ~/.zshrc)" f`).
+    const pm = PATTERN_CMD.exec(quiet.slice(cmdStart, Math.min(i, cmdStart + SCAN_WINDOW)).join(""))
+    if (pm && !/[<>][|!&]?\s*$/.test(win(quiet, cmdStart, i)) && !(q === '"' && /(?<!\\)(?:\$\(|`)/.test(t.slice(i + 1, j).join(""))))
+      sp.pat = pm[1]
     if (data) blank(code, i + 1, j)
     blank(quiet, i + 1, j)
     spans.push(sp)
@@ -2539,6 +3075,7 @@ function scanShell(cmd: string): ShellScan {
       const bodyStart = pos
       let end = n
       let after = n
+      let found = false
       while (pos < n) {
         let e = pos
         while (e < n && t[e] !== "\n") e++
@@ -2546,13 +3083,24 @@ function scanShell(cmd: string): ShellScan {
         if ((h.strip ? line.replace(/^\t+/, "") : line).trim() === h.delim) {
           end = pos
           after = e < n ? e + 1 : n
+          found = true
           break
         }
         pos = e + 1
       }
       pos = after
       const tail = t.slice(h.headEnd, from - 1).join("")
-      const data = h.owner && !h.exec && !tail.includes("|") && (h.quoted || !/\$\(|`/.test(t.slice(bodyStart, end).join("")))
+      const body = h.quoted ? "" : t.slice(bodyStart, end).join("")
+      // No terminator line: the delimiter was misread, or the body runs to the
+      // end. Either way nothing after the header is taken for data.
+      const data = found && h.owner && !h.exec && !tail.includes("|") && (h.quoted || !/\$\(|`/.test(body))
+      // Never inside `$( … )` / backticks: what is captured may be run later
+      // (`s=$(cat <<EOF …); eval "$s"`).
+      if (found && !h.exec && !h.sub && h.head !== null && (h.quoted || !/(?<!\\)(?:\$\(|`)/.test(body)) && ++heredocs <= INERT_HEREDOC_CAP) {
+        const owner = inertHeredoc(h.head, tail, t.slice(h.at - h.head.length, from - 1).join(""), (whole ??= t.join("")), after)
+        // A perl / ruby script's own `> "/abs/file"` is still read (scriptWriteTargets).
+        if (owner) inert.push(owner === "perl" || owner === "ruby" ? { a: bodyStart, b: end, pat: owner } : { a: bodyStart, b: end })
+      }
       blank(quiet, bodyStart, end)
       if (data) blank(code, bodyStart, end)
     }
@@ -2619,20 +3167,24 @@ function scanShell(cmd: string): ShellScan {
         i += 3 // here-string
         continue
       }
-      const m = HEREDOC_HEAD.exec(t.slice(i, i + 128).join(""))
+      const m = parseHeredocHead(t.slice(i, i + 128).join(""))
       if (!m) {
         i += 2
         continue
       }
       pending.push({
-        strip: m[1] === "-",
-        quoted: m[2] !== "",
-        delim: m[3],
+        strip: m.strip,
+        quoted: m.quoted,
+        delim: m.delim,
         owner: DATA_HEREDOC_OWNER.test(win(quiet, cmdStart, i)),
+        // the whole simple command before `<<` (null = too long to judge)
+        head: i - cmdStart <= 2 * SCAN_WINDOW ? quiet.slice(cmdStart, i).join("") : null,
+        at: i,
         exec: execHere(),
-        headEnd: i + m[0].length,
+        sub: stack.some((f) => f.kind === "sub" || f.kind === "bt"),
+        headEnd: i + m.len,
       })
-      i += m[0].length
+      i += m.len
     } else if (c === "$" && t[i + 1] === "(" && t[i + 2] === "(") {
       push("arith", i, 2, false, cmdStart)
       i += 3
@@ -2689,7 +3241,61 @@ function scanShell(cmd: string): ShellScan {
       }
     }
   }
-  return { text: t.join(""), code: code.join(""), quiet: quiet.join(""), spans }
+  return { text: t.join(""), code: code.join(""), quiet: quiet.join(""), spans, inert }
+}
+
+// A segment's text with what is not this shell's code replaced by MASK_CH
+// (same length): the quoted arguments of pattern commands (Span.pat) and
+// heredoc bodies no shell runs (ShellScan.inert). Spans that are shell code
+// of their own (`sh -c '…'`) stay, and are walked separately as well.
+function maskData(scan: ShellScan, s: SegCwd): string {
+  let arr: string[] | undefined
+  const fill = (a: number, b: number) => {
+    const x = Math.max(a, s.a)
+    const y = Math.min(b, s.b)
+    if (x >= y) return
+    arr ??= scan.text.slice(s.a, s.b).split("")
+    for (let i = x; i < y; i++) if (arr[i - s.a] !== "\n") arr[i - s.a] = MASK_CH
+  }
+  for (let k = firstEndingAfter(scan.inert, s.a); k < scan.inert.length && scan.inert[k].a < s.b; k++) fill(scan.inert[k].a, scan.inert[k].b)
+  for (let k = firstEndingAfter(scan.spans, s.a); k < scan.spans.length && scan.spans[k].a < s.b; k++) {
+    const sp = scan.spans[k]
+    if (sp.pat && !sp.shellArg) fill(sp.a, sp.b)
+  }
+  return arr ? arr.join("") : s.seg
+}
+
+// Index of the first range (sorted by position) that ends after `at`.
+function firstEndingAfter(ranges: { a: number; b: number }[], at: number): number {
+  let lo = 0
+  let hi = ranges.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (ranges[mid].b <= at) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+// What a pattern command's script may write by itself, read out of its
+// (masked) quoted arguments between `a` and `b`: awk / perl / ruby
+// `> "/abs/file"` and sed's `w /abs/file`. Absolute and ~ paths only.
+const SCRIPT_REDIRECT_RE = />>?\s*\\?["']?([~/][^\s"'\\;|&<>(){}]*)/g
+const SED_WRITE_RE = /(?:^|[;{}/\s])w[ \t]+([~/][^\s'";}]*)/g
+
+function scriptWriteTargets(text: string, spans: { a: number; b: number; pat?: string; shellArg?: boolean }[], a: number, b: number): string[] {
+  const out: string[] = []
+  for (let k = firstEndingAfter(spans, a); k < spans.length && spans[k].a < b && out.length < 64; k++) {
+    const sp = spans[k]
+    if (!sp.pat || sp.shellArg) continue
+    const re = /^(?:g?awk|perl|ruby)$/.test(sp.pat) ? SCRIPT_REDIRECT_RE : /^g?sed$/.test(sp.pat) ? SED_WRITE_RE : null
+    if (!re) continue
+    for (const m of text.slice(sp.a, sp.b).matchAll(re)) {
+      out.push(m[1])
+      if (out.length >= 64) break
+    }
+  }
+  return out
 }
 
 // Command boundaries in `quiet`: newline, `;`, `&&`, `||`, and a single `&`
@@ -2754,7 +3360,173 @@ function repoRoot(dir: string): string | null {
 // backgrounded (`&`) segment or a pipeline moves only that child shell; a cd
 // inside quotes or a heredoc is data (or another shell's business — see
 // cwdHazard), never this shell's.
-function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = scanShell(cmd)): SegCwd[] {
+// What the DENY checks (cwdHazard, managedWriteHit) may read out of a
+// command's own text to follow a `cd` (2026-12-17; the audit's "unfollowable
+// cd" denials were `S=/private/tmp/…; cd $S && git init r && cd r && …`).
+// Attribution walks without it, as before.
+//   vars: NAME -> the literal absolute / ~ path it is assigned, when the
+//         command assigns NAME exactly once, as a command of its own
+//         (`V=/abs/path;`, `V=~/x &&`, `export V=/x`, on its own line), at
+//         the top level (not inside `( … )`, `{ … }`, `$( … )`, quotes, a
+//         heredoc or an if/for/while/case), with no expansion or glob in the
+//         value — and nothing else in the command can set it (`for V in`,
+//         `read V`, `unset V`, `V+=`, a second `V=`).
+//   made: bare names the command itself creates before it may cd into them
+//         (`mkdir -p sources && cd sources`, `git init -q r && cd r`).
+// until: where the assignment stops being certain — the end of its `&&`
+// chain when it follows `&&` (`make && V=/y && use $V; later $V`: only the
+// first use is sure to see it; the later one may see what the pty's shell
+// held before); Infinity otherwise, and when all that precedes it in the
+// chain is one `cd` to an existing absolute directory.
+type LiteralVars = Map<string, { val: string; end: number; until: number; firstUse?: number }>
+type CdHints = { vars: LiteralVars; made: Set<string> }
+// More assignments / mkdirs than this in one command: nothing is resolved.
+const LITERAL_VAR_CAP = 256
+
+// `quiet` = `text` with quoted spans, heredoc bodies and comments blanked.
+// Every pass below is linear in the command's length.
+function literalVars(text: string, quiet: string): LiteralVars {
+  const vars: LiteralVars = new Map()
+  if (!text.includes("=")) return vars
+  // `eval`, `source` and `.` can set anything.
+  if (/(?:^|[;&|({\n]|\b(?:then|do|else)[ \t])[ \t]*(?:[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*(?:eval|source|\.)(?=[ \t])/.test(quiet)) return vars
+  type Cand = { val: string; end: number; until: number }
+  const cands = new Map<string, Cand | null>() // null = seen, but not a usable assignment
+  const re = /(?<![\w$])([A-Za-z_]\w*)=(?:(['"])([~/][^'"$`\\\n]*)\2|([~/][^\s;&|()<>'"$`\\*?[{]*))(?=[ \t]*(?:$|[;&\n]))/g
+  let opens: number[] | undefined
+  let closes: number[] | undefined
+  let oi = 0
+  let ci = 0
+  let pos = 0
+  let paren = 0
+  let brace = 0
+  let seen = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    if (++seen > LITERAL_VAR_CAP) return new Map()
+    const name = m[1]
+    const at = m.index
+    if (quiet.startsWith(name + "=", at) === false) continue // inside quotes / a heredoc / a comment
+    // What precedes it: nothing, `;`, a newline or a single `&` (it always
+    // runs), `&&` (it runs if the chain got this far), optionally through
+    // `export` & co. Anything else (`||`, `|`, `{`, `then`, a command word:
+    // a prefix assignment) is not an assignment this can rely on.
+    let j = at - 1
+    while (j >= 0 && (quiet[j] === " " || quiet[j] === "\t")) j--
+    const kw = /(?:^|[\s;&])(?:export|local|typeset|declare|readonly)$/.exec(quiet.slice(Math.max(0, j - 9), j + 1))
+    if (kw && j < at - 1) {
+      j -= kw[0].replace(/^[\s;&]/, "").length
+      while (j >= 0 && (quiet[j] === " " || quiet[j] === "\t")) j--
+    }
+    const prev = j < 0 ? "" : quiet[j]
+    const chained = prev === "&" && quiet[j - 1] === "&"
+    if (!(prev === "" || prev === ";" || prev === "\n" || prev === "&") || (prev === "&" && !chained && /[<>|]/.test(quiet[j - 1] ?? ""))) {
+      cands.set(name, null)
+      continue
+    }
+    // At the top level: not inside ( … ), { … } or an if / for / while / case.
+    for (; pos < at; pos++) {
+      const c = quiet[pos]
+      if (c === "(") paren++
+      else if (c === ")") paren--
+      else if (c === "{") brace++
+      else if (c === "}") brace--
+    }
+    opens ??= [...quiet.matchAll(/(?:^|[\s;&|(])(?:if|case|for|while|until|select)(?=$|[\s;(])/g)].map((x) => x.index!)
+    closes ??= [...quiet.matchAll(/(?:^|[\s;&|(])(?:fi|esac|done)(?=$|[\s;&|)])/g)].map((x) => x.index!)
+    while (oi < opens.length && opens[oi] < at) oi++
+    while (ci < closes.length && closes[ci] < at) ci++
+    if (paren !== 0 || brace !== 0 || oi !== ci || cands.has(name)) {
+      cands.set(name, null)
+      continue
+    }
+    const end = at + m[0].length
+    let until = Infinity
+    // `cd /existing/dir && V=/x; …`: that cd doesn't fail, so V is set.
+    let sure = false
+    if (chained) {
+      let k = j - 2
+      while (k >= 0 && j - k < 4096 && quiet[k] !== ";" && quiet[k] !== "\n") k--
+      const first = (k < 0 || quiet[k] === ";" || quiet[k] === "\n") && /^\s*cd[ \t]+(['"]?)([~/][^\s'"$`*?[\]{}\\;&|()<>]*)\1\s*$/.exec(text.slice(k + 1, j - 1))
+      sure = !!first && isDirectory(normalizePath(first[2]))
+    }
+    if (chained && !sure) {
+      until = quiet.length
+      for (let k = end; k < quiet.length; k++) {
+        const c = quiet[k]
+        if (c === ";" || c === "\n" || c === ")" || c === "}" || (c === "|" && quiet[k + 1] === "|")) {
+          until = k
+          break
+        }
+        if (c === "&") {
+          if (quiet[k + 1] === "&") k++
+          else if (quiet[k + 1] !== ">" && !"<>|".includes(quiet[k - 1])) {
+            until = k
+            break
+          }
+        }
+      }
+    }
+    cands.set(name, { val: m[3] ?? m[4], end, until })
+  }
+  if (cands.size === 0) return vars
+  // Every other `V=` / `V+=` in the command is a second assignment — a prefix
+  // one too (`V=/x cd $V`) — except re-exporting it to one command unchanged
+  // (`V=$V python3 …`; `V=$V-2`, `V=$V.bak`, `V="$V"x` are new values).
+  const sets = new Map<string, number>()
+  for (const x of quiet.matchAll(/(?<![\w$])([A-Za-z_]\w*)\+?=(?!=)/g)) {
+    const name = x[1]
+    if (!cands.get(name)) continue
+    const v = text.slice(x.index! + x[0].length, x.index! + x[0].length + name.length + 6)
+    const self = ["$" + name, '"$' + name + '"', "${" + name + "}", '"${' + name + '}"'].some(
+      (r) => v.startsWith(r) && /^$|[\s;&|)]/.test(v[r.length] ?? ""),
+    )
+    if (!self) sets.set(name, (sets.get(name) ?? 0) + 1)
+  }
+  // … and so is anything else that binds a name.
+  for (const x of quiet.matchAll(/(?:^|[\s;&|(])(?:for|select)\s+([A-Za-z_]\w*)/g)) if (cands.has(x[1])) cands.set(x[1], null)
+  for (const x of quiet.matchAll(/(?:^|[\s;&|(])(?:read|unset|getopts|printf|mapfile|readarray)(?=[ \t])([^;&|\n]*)/g))
+    for (const w of x[1].slice(0, 4096).split(/[^\w]+/)) if (cands.has(w)) cands.set(w, null)
+  for (const [name, c] of cands) if (c && sets.get(name) === 1) vars.set(name, c)
+  return vars
+}
+
+function cdHints(scan: ShellScan): CdHints {
+  const { text, quiet } = scan
+  const made = new Set<string>()
+  try {
+    const vars = literalVars(text, quiet)
+    const kw = /(?:^|[\s;&|(])(?:mkdir|git[ \t]+(?:init|clone))(?=[ \t])/g
+    const tail = /[^;&|\n()<>]*/y
+    let n = 0
+    while (kw.exec(quiet) !== null) {
+      if (++n > LITERAL_VAR_CAP) {
+        made.clear()
+        break
+      }
+      tail.lastIndex = kw.lastIndex
+      const t = tail.exec(quiet)![0]
+      kw.lastIndex = tail.lastIndex // the next keyword is past this command
+      const next = quiet[tail.lastIndex]
+      if (next !== undefined && !";&\n)".includes(next)) continue
+      const w = /[ \t]([A-Za-z0-9_][\w.-]*)[ \t]*$/.exec(t.slice(-256))
+      if (w) made.add(w[1])
+    }
+    return { vars, made }
+  } catch {
+    return { vars: new Map(), made: new Set() }
+  }
+}
+
+// `$V`, `${V}`, `$V/sub/dir` with V in `vars`, assigned before `at` (and, for
+// an assignment in an `&&` chain, within that chain).
+function resolveLiteralVar(t: string, at: number, vars: LiteralVars): string | undefined {
+  const m = /^\$(?:(\w+)|\{(\w+)\})((?:\/[^\s$`*?[\]{}'"\\]*)?)$/.exec(t)
+  const v = m && vars.get(m[1] ?? m[2])
+  return m && v && v.end <= at && at < v.until ? v.val.replace(/\/+$/, "") + m[3] || "/" : undefined
+}
+
+function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = scanShell(cmd), hints?: CdHints): SegCwd[] {
   const { text, code, quiet, spans } = scan
   const home = normalizePath(process.env.HOME || "/")
   let cur: string[] | null = start && start.length > 0 ? [...new Set(start.map(normalizePath))] : null
@@ -2763,16 +3535,33 @@ function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = 
   // `sep`: what ends the cd's segment. A literal path that doesn't exist (yet)
   // is entered after `&&` (`git worktree add ../wt && cd ../wt`), but after
   // `;` / newline the cd may fail and the old cwd still counts.
-  const hop = (t: string | undefined, sep: string) => {
+  // `{` depth up to the last cd looked at (a cd in a function body is not a
+  // cd this command makes; hops come in order, so one running count).
+  let bracePos = 0
+  let braceDepth = 0
+  const hop = (t: string | undefined, sep: string, at = 0) => {
     let next: string[]
     let literal = true
+    let viaVar: { name: string; v: { end: number; firstUse?: number } } | undefined
+    if (hints && hints.vars.size > 0 && t && t.startsWith("$")) {
+      for (; bracePos < at; bracePos++) {
+        if (quiet[bracePos] === "{") braceDepth++
+        else if (quiet[bracePos] === "}") braceDepth--
+      }
+      const r = braceDepth === 0 ? resolveLiteralVar(t, at, hints.vars) : undefined
+      if (r !== undefined) {
+        const name = /\w+/.exec(t)![0]
+        viaVar = { name, v: hints.vars.get(name)! }
+        t = r
+      }
+    }
     if (t === undefined || t === "" || t.startsWith("#")) next = [home]
     else if (t.startsWith("-") || /[$`*?[]/.test(t) || (t.startsWith("~") && t !== "~" && !t.startsWith("~/"))) {
       cur = null
       return
     } else if (t.startsWith("/") || t.startsWith("~")) next = [normalizePath(t)] // still followed past the cap
     else {
-      literal = t.includes("/") || t === "." || t === ".."
+      literal = t.includes("/") || t === "." || t === ".." || (hints?.made.has(t) ?? false)
       if (all.size >= CWD_SET_CAP) {
         cur = null
         return
@@ -2788,6 +3577,20 @@ function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = 
     }
     for (const d of next) if (all.size < CWD_SET_CAP) all.add(d)
     const dirs = next.filter(isDirectory)
+    if (dirs.length === 0 && viaVar) {
+      // `D=/tmp/new; cd $D && …` with nothing having named $D yet (no
+      // `mkdir -p $D`, `git worktree add $D`): the cd fails, the shell stays.
+      const { name, v } = viaVar
+      if (v.firstUse === undefined) {
+        const x = text.indexOf("$" + name, v.end)
+        const y = text.indexOf("${" + name + "}", v.end)
+        v.firstUse = Math.min(x < 0 ? Infinity : x, y < 0 ? Infinity : y)
+      }
+      if (v.firstUse >= at) {
+        cur = null
+        return
+      }
+    }
     if (dirs.length > 0) cur = dirs
     else if (!literal) cur = null // a bare word that isn't a directory: a zoxide query
     else if (sep === "&&") cur = next
@@ -2856,7 +3659,7 @@ function walkSegmentCwds(cmd: string, start: string[] | null, scan: ShellScan = 
           else {
             CD_TARGET.lastIndex = at
             const tm = CD_TARGET.exec(text)
-            hop(tm ? (tm[1] ?? tm[2] ?? tm[3]) : undefined, sep)
+            hop(tm ? (tm[1] ?? tm[2] ?? tm[3]) : undefined, sep, at)
           }
         }
       }
@@ -2920,11 +3723,12 @@ function walkWithNested(
   cmd: string,
   start: string[] | null,
   depth: number,
-  visit: (s: SegCwd, nested: string[]) => boolean,
+  visit: (s: SegCwd, nested: string[], scan: ShellScan, hints: CdHints) => boolean,
 ): boolean {
   const scan = scanShell(cmd)
+  const hints = cdHints(scan)
   let p = 0
-  for (const s of walkSegmentCwds(cmd, start, scan)) {
+  for (const s of walkSegmentCwds(cmd, start, scan, hints)) {
     const nested: string[] = []
     while (p < scan.spans.length && scan.spans[p].a < s.a) p++
     if (depth < NESTED_MAX_DEPTH) {
@@ -2935,26 +3739,26 @@ function walkWithNested(
         if (sp.shellArg || CD_ISH.test(inner)) nested.push(inner)
       }
     }
-    if (visit(s, nested)) return true
+    if (visit(s, nested, scan, hints)) return true
   }
   return false
 }
 
 function cwdHazard(cmd: string, start: string[] | null, depth = 0): { kind: "src"; dir: string } | { kind: "unknown" } | null {
   let hit: { kind: "src"; dir: string } | { kind: "unknown" } | null = null
-  walkWithNested(cmd, start, depth, (s, nested) => {
+  walkWithNested(cmd, start, depth, (s, nested, _scan, hints) => {
     for (const inner of nested) {
       hit = cwdHazard(inner, s.cur, depth + 1)
       if (hit) return true
     }
-    hit = segHazard(s)
+    hit = segHazard(s, hints)
     return hit !== null
   })
   return hit
 }
 
-function segHazard(s: SegCwd): { kind: "src"; dir: string } | { kind: "unknown" } | null {
-  if (!gitHasHazard(s.code)) return null
+function segHazard(s: SegCwd, hints?: CdHints): { kind: "src"; dir: string } | { kind: "unknown" } | null {
+  if (!gitHasHazard(s.code, hints?.vars, s.a)) return null
   if (EXPLICIT_REPO_RE.test(s.code)) return null
   if (s.cur === null) return { kind: "unknown" }
   const dir = s.cur.find((d) => isInChezmoiSource(d))
@@ -2967,24 +3771,58 @@ function segHazard(s: SegCwd): { kind: "src"; dir: string } | { kind: "unknown" 
 // or every directory it may have reached (`all`) once a hop can't be followed.
 function managedWriteHit(cmd: string, start: string[], managed: string[], depth = 0): string | null {
   let hit: string | null = null
-  walkWithNested(cmd, start, depth, (s, nested) => {
+  walkWithNested(cmd, start, depth, (s, nested, scan) => {
     for (const inner of nested) {
       hit = managedWriteHit(inner, s.cur ?? s.all, managed, depth + 1)
       if (hit) return true
     }
-    const writeTargets = pathsFromBashWriteTargets(s.seg)
+    // Operators and command words are looked for in `mask` (pattern-command
+    // arguments and heredoc bodies no shell runs blanked out), operands read
+    // from the segment itself — see bashWriteTargetsForDeny.
+    let mask = s.seg
+    let writeTargets: WriteTarget[]
+    try {
+      mask = maskData(scan, s)
+      writeTargets = bashWriteTargetsForDeny(s.seg, mask)
+      // … and what a masked awk / perl / sed script writes by itself.
+      for (const raw of scriptWriteTargets(scan.text, scan.spans, s.a, s.b)) writeTargets.push({ raw, inPlace: false })
+      for (const raw of scriptWriteTargets(scan.text, scan.inert, s.a, s.b)) writeTargets.push({ raw, inPlace: false })
+    } catch (e) {
+      // Never fail open: the targets as they were read before 2026-12-17.
+      debugLog("deny-path target parse failed; old reading used", { error: String(e) })
+      mask = s.seg
+      writeTargets = pathsFromBashWriteTargets(s.seg).map((raw) => ({ raw, inPlace: false }))
+    }
     // Only WRITE targets are blocked; a segment that merely reads or names a
     // managed path (e.g. `cat ~/.zshrc`) has no write target -> allowed.
-    if (!bashHasWriteIntent(s.seg) && writeTargets.length === 0) return false
+    if (!bashHasWriteIntent(mask) && writeTargets.length === 0) return false
     // Prefer explicit write targets (incl. glued `cmd>~/x` redirects); fall
     // back to all path tokens only when a write-intent segment produced no
     // parseable target (exotic quoting).
-    const candidatePaths = writeTargets.length > 0 ? writeTargets : pathsFromBashCommand(s.seg)
+    const candidatePaths: WriteTarget[] =
+      writeTargets.length > 0 ? writeTargets : pathsFromBashCommandMasked(s.seg, mask).map((raw) => ({ raw, inPlace: false }))
     const where = s.cur ?? s.all
     const dirs: (string | undefined)[] = where.length > 0 ? where : [undefined]
-    for (const raw of candidatePaths) {
+    for (const { raw, inPlace, into, glob } of candidatePaths) {
       for (const d of dirs) {
-        const p = normalizePath(resolveAgainstWorkdir(raw, d))
+        if (glob) {
+          // `sed -i … *.conf`: the managed files the pattern matches.
+          const g = globTarget(raw, d, managed)
+          if (g) {
+            hit = g
+            return true
+          }
+          continue
+        }
+        let p = normalizePath(resolveAgainstWorkdir(raw, d))
+        // An in-place editor's operand counts only as a file it could edit.
+        if (inPlace && !editableFileTarget(p)) continue
+        // A copy into an existing directory writes <dir>/<source name>.
+        if (into && isDirectory(p)) {
+          const inside = into.map((name) => normalizePath(p + "/" + name)).find((q) => touchesManagedPath(q, managed))
+          if (!inside) continue
+          p = inside
+        }
         if (touchesManagedPath(p, managed)) {
           hit = p
           return true
@@ -2994,6 +3832,41 @@ function managedWriteHit(cmd: string, start: string[], managed: string[], depth 
     return false
   })
   return hit
+}
+
+// The first managed path a glob operand matches. The directory before the
+// first glob character is normalized like any path; the rest is the pattern.
+// A pattern too wild to compile (globToRegExp) matches its whole directory.
+function globTarget(raw: string, workdir: string | undefined, managed: string[]): string | null {
+  const abs = resolveAgainstWorkdir(raw, workdir)
+  const g = abs.search(/[*?[{]/)
+  const cut = g < 0 ? abs.length : abs.lastIndexOf("/", g)
+  if (cut < 0) return null // relative, and nowhere to resolve it against
+  const dir = normalizePath(abs.slice(0, cut) || "/").replace(/\/$/, "")
+  const re = globToRegExp(dir + abs.slice(cut))
+  return (re ? managed.find((m) => re.test(m)) : managed.find((m) => m.startsWith(dir + "/"))) ?? null
+}
+
+// managedWriteHit must never fail open: if the scan itself throws, the whole
+// command is read the plain way (no cwd walk, no masking).
+function managedWriteHitSafe(cmd: string, start: string[], managed: string[]): string | null {
+  try {
+    return managedWriteHit(cmd, start, managed)
+  } catch (e) {
+    debugLog("managed-write scan failed; plain reading used", { error: String(e) })
+    const dirs: (string | undefined)[] = start.length > 0 ? start : [undefined]
+    for (const seg of splitBashSegments(cmd)) {
+      const targets = pathsFromBashWriteTargets(seg)
+      if (!bashHasWriteIntent(seg) && targets.length === 0) continue
+      for (const raw of targets.length > 0 ? targets : pathsFromBashCommand(seg)) {
+        for (const d of dirs) {
+          const q = normalizePath(resolveAgainstWorkdir(raw, d))
+          if (touchesManagedPath(q, managed)) return q
+        }
+      }
+    }
+    return null
+  }
 }
 
 function resolveAgainstWorkdir(raw: string, workdir?: string): string {
@@ -3007,7 +3880,9 @@ function resolveAgainstWorkdir(raw: string, workdir?: string): string {
 // old Pattern A3 "workdir is the source" and Pattern B "cd <src> && …") are
 // cwdHazard's job: it follows each segment's real cwd.
 function bashHazardsChezmoiRepo(cmd: string): boolean {
-  const { text, code } = scanShell(cmd)
+  const scan = scanShell(cmd)
+  const { text, code } = scan
+  const vars = cdHints(scan).vars
   const inSrc = (d: string) => {
     const dir = normalizePath(d.replace(/\/\.git$/, ""))
     return dir === CHEZMOI_SOURCE_DIR || dir.startsWith(CHEZMOI_SOURCE_DIR + "/")
@@ -3017,22 +3892,22 @@ function bashHazardsChezmoiRepo(cmd: string): boolean {
   const chezmoiGitRe = /(?:^|[\s|;&(])chezmoi\s+git\b\s+(?:--\s+)?/g
   let m: RegExpExecArray | null
   while ((m = chezmoiGitRe.exec(code)) !== null) {
-    if (gitHasHazard("git " + code.slice(m.index + m[0].length))) return true
+    if (gitHasHazard("git " + code.slice(m.index + m[0].length), vars, m.index + m[0].length - 4)) return true
   }
   // Pattern A1: explicit `git -C <chezmoi-src>` + write-class git verb.
   const gitDashCRe = new RegExp(`${GIT_WORD}(?:${GIT_OPT}\\s+)*?-C\\s*(['"]?)([^\\s'"|;&]+)\\1`, "g")
   while ((m = gitDashCRe.exec(text)) !== null) {
-    if (inSrc(m[2]) && gitHasHazard(code.slice(m.index))) return true
+    if (inSrc(m[2]) && gitHasHazard(code.slice(m.index), vars, m.index)) return true
   }
   // Pattern A2: `git --git-dir=<chezmoi-src>/.git` (or --work-tree=) + verb.
   const gitDirRe = /(?:^|[\s|;&(])(?:\\|[^\s|;&()<>'"]*\/)?git\s+(?:[^|;&\n]*?\s+)?(?:--git-dir|--work-tree)(?:=|\s+)(['"]?)([^\s'"|;&]+)\1/g
   while ((m = gitDirRe.exec(text)) !== null) {
-    if (inSrc(m[2]) && gitHasHazard(code.slice(m.index))) return true
+    if (inSrc(m[2]) && gitHasHazard(code.slice(m.index), vars, m.index)) return true
   }
   // Pattern A2.5: GIT_DIR / GIT_WORK_TREE env vars in the command preamble.
   const gitEnvRe = /(?:^|[\s|;&(])(?:export\s+)?(?:GIT_DIR|GIT_WORK_TREE)=(['"]?)([^\s'"|;&]+)\1/g
   while ((m = gitEnvRe.exec(text)) !== null) {
-    if (inSrc(m[2]) && gitHasHazard(code.slice(m.index))) return true
+    if (inSrc(m[2]) && gitHasHazard(code.slice(m.index), vars, m.index)) return true
   }
   return false
 }
@@ -3193,7 +4068,7 @@ function handlePreToolUse(input: any): void {
   // directory it may have reached (`all`).
   if (cmd) {
     const managed = loadManaged({ coldSpawnOnly: true })
-    const p = managedWriteHit(cmd, bases, managed)
+    const p = managedWriteHitSafe(cmd, bases, managed)
     if (p) {
       debugLog("deny bash write managed", { session_id: input.session_id, path: p })
       denyPreToolUse(managedPathError(p))

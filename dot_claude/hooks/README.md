@@ -176,6 +176,104 @@ env vars, because bun auto-loads `.env` from the session's project dir.
   pty that cd'd there in an earlier call, are both denied. `tee` checks every
   operand, and a redirect glued to the word before it (`echo hi>~/.zshrc`)
   is a target even beside a parsed harmless one.
+
+  What is not this shell's code is not read as commands (2026-12-17 audit:
+  ~36 of 46 managed-write denials in 14 days were false). These rules apply to
+  the deny decision only; what a session is remembered to have written still
+  uses the old, wider reading. If any of this parsing throws, the segment (or
+  the whole command) is read the old way: it never fails open.
+  - **Operands are shell words** (`shellWords`): quotes removed, and no
+    redirection (`cp x ~/.zshrc 2>/dev/null` writes `~/.zshrc`, not
+    `2>/dev/null`) or trailing `# comment`.
+  - **In-place editors.** The operands of `sed -i` / `perl -i` / `ruby -i` /
+    `awk -i inplace` are those words minus options, option arguments and the
+    script (`sed`: the `-e`/`-f` argument wherever it stands, else the first
+    operand; the word after a bare `-i` is the BSD suffix when empty, and
+    otherwise stays an operand; `perl`/`ruby`: the `-e` argument; `awk`:
+    `-f`/`-v`/`-F`/`-i` arguments, else the first operand). A word holding an
+    unresolved expansion (`$F`, `$D/x.rs`) is never an operand. An operand
+    counts only if it is an existing regular file, or a path that doesn't
+    exist yet in an existing directory; never a directory. So the `\`, `~`
+    and `..` inside `'s/a \&\& b/c/'` are no longer `$PWD`, `$HOME` and its
+    parent. A glob operand (`*.conf`, `~/.z*`, `{a,b}.conf`) is matched
+    against the managed paths (a pattern with more than 16 `*`/`?`/`[`/`{`
+    is not compiled: it matches every managed file in its directory); a `{}`
+    operand (`find <dirs> -exec sed -i … {}
+    \;`, also `-exec rm {}`) means whatever `find` walks, so its start
+    directories are the targets. Quoting that can't be parsed (an
+    unterminated quote) falls back to the old reading.
+  - **Pattern commands.** The quoted arguments of `grep`/`egrep`/`fgrep`/
+    `rg`/`ag`/`sed`/`awk`/`perl`/`ruby`/`jq` are patterns or scripts of that
+    program: `grep 'a\|unlink\|9>' f` has no `unlink` and no redirect. Still
+    read: a quoted redirect target (`> '/path'`), everything outside the
+    quotes, a `"…"` that holds `$(…)` or a backtick (that is shell code:
+    `grep "$(cp x ~/.zshrc)" f`), and what an awk/perl/ruby script writes by
+    itself to an absolute or `~` path (`print > "/abs/file"`) or sed's
+    `w /abs/file`. `[[ x =~ re ]]`: that `~` is not `$HOME`.
+  - **Heredoc bodies** are skipped only when ALL of these hold; otherwise the
+    body is scanned as shell, as before:
+    - the owner — the first word of the simple command before `<<`, after
+      `VAR=x` prefixes and `do`/`then`/`else`, with an optional absolute path
+      — is on an allowlist of programs that read stdin as data or as a script
+      in their own language: `cat`, `tee`, `python*`, `node`, `bun`, `deno`,
+      `ruby`, `perl`, `php`, `git`, `gh`, `jq`, `osascript`, `swift`,
+      `sqlite3`, `psql`, `mysql`, `curl`, `wc`, the grep/sed/awk family,
+      `typst`, `tr`, `cut`, `sort`, `head`, `tail`, `base64`, `xxd`,
+      `column`, `pbcopy`. So not a shell, `"$SHELL"`, a function, `{ bash; }`,
+      `(bash)`, or `sudo`/`env`/`time`/`nice`/`exec`/`command` wrappers;
+    - the header line holds no pipe, no `$SHELL`, and no shell or command
+      runner by name (`sh`/`bash`/`zsh`…, `source`, `eval`, `exec`, `xargs`,
+      `parallel`, `sudo`, `su`, `ssh`, `env`, `command`, `nohup`, `time`,
+      `nice`, `watch`): `cat <<EOF | /bin/bash`, `cat <<EOF > s.sh && bash
+      s.sh`;
+    - if the heredoc is written to a file (a `>`/`>>` target on the header
+      other than `/dev/null`, or the owner is `tee`), nothing after the body
+      could run a file: no `sh`/`bash`/`zsh`/`dash`/`ksh`, `source`, `chmod`,
+      `make`, `eval`, `exec`, `xargs`, `env`, `command`, `sudo`, `nohup`,
+      `time` or `for` word; no `.`, `./x`, `/abs/x`, `~/x`
+      or `$X` in command position (an absolute path to an allowlisted
+      program, `/usr/bin/python3 f`, is fine); no `<` input redirect. The
+      file's name is not compared, so `cat > ${F} <<EOF … EOF⏎bash $F`, `sh
+      ./s*` and `cd /tmp/dir && ./s.sh` are all scanned, while notes followed
+      by `git status` / `wc -l notes.md` / `python3 /tmp/x.py` are not. A
+      heredoc that writes no file (`python3 - <<EOF`) has no such condition;
+    - the heredoc is not inside any `$( )` or backticks (what is captured may
+      be run later: `s=$(cat <<EOF …); eval "$s"`) nor `bash -c "…"`, and is
+      quoted or holds no `$(…)`/backtick itself;
+    - a terminator line exists. The delimiter is the whole word after `<<`
+      with quotes removed (`<<END-PY`, `<<E"O"F`, `<<\EOF`, `<<EOF!`); with
+      no terminator line nothing after the header is taken for data (this
+      also un-hides git hazards after `cat <<E-O-F … E-O-F`).
+
+    The header's own redirect (`cat > ~/.zshrc <<EOF`) and the lines after
+    the body are read as before, and so is what a skipped perl/ruby body
+    writes by itself (`open(F, ">/abs/file")`). Only the first 64 heredocs of
+    a command can be skipped.
+  - **Copies into a directory.** For `cp`/`ln`/`install`/`rsync` whose last
+    operand is an existing directory, the targets are `<dir>/<source name>`
+    for each source, when every name can be read from the text (no
+    expansion, glob, brace list, trailing `/`, or `host:file`). `cp
+    /tmp/proxy.go .` in a directory holding a managed `tmux.conf` passes; `cp
+    /tmp/tmux.conf .`, `cp "$f" .`, `rsync -a new/ ./` and `rsync
+    host:tmux.conf .` do not.
+  - **`cd $VAR`** (and `git worktree remove $VAR`) is resolved when the
+    command assigns `VAR` exactly once, to a literal absolute or `~` path,
+    before the use, as a command of its own at the top level, after nothing,
+    `;`, a newline or `&` (`S=/abs/path;`, `export S=~/x;`). After `&&` the
+    assignment only counts for the rest of that `&&` chain — later, the pty's
+    old `$S` may be what is used — unless all that precedes it in the chain
+    is one `cd` to an existing absolute directory (`cd ~/proj && S=/x; …`).
+    Never resolved: after `||`; a prefix assignment (`S=/x cmd`, which also
+    counts as a second assignment, except `S=$S cmd` exactly — `S=$S-2`,
+    `S=$S.bak`, `S="$S"x` are new values); a second `S=`/`S+=`;
+    inside `( )`/`{ }`/`if`/`for`; `for S in`/`read S`/`unset S`; any command
+    with `eval`, `source` or `.` (also behind prefix assignments: `S=$S eval
+    …`); a `cd $S` inside `{ }` (a function body);
+    more than 256 literal assignments in one command. A resolved directory
+    that doesn't exist counts only if the command named `$S` before the cd
+    (`mkdir -p $S && cd $S`); otherwise the cd is unfollowable. A bare name
+    the command itself creates (`mkdir -p sub && cd sub`, `git init r && cd
+    r`) is a literal directory, not a zoxide query.
 - **Git hazard**: aimed at the chezmoi source repo explicitly (`git -C
   <src>`, `--git-dir=`/`--work-tree=`, `GIT_DIR=` env, `chezmoi git -- ...`),
   or by where the git command runs: each segment is judged by its own cwd
@@ -228,6 +326,29 @@ env vars, because bun auto-loads `.env` from the session's project dir.
   | `branch -d`/`-D`/`-f`/`-m`/`-M`/`-C`/`--delete`/`--force`/`--move` | |
   | `update-ref`, `read-tree`, `filter-branch`, `filter-repo`, `gc`, `prune` (any form) | |
   | `reflog expire`/`delete`, `worktree remove`, `checkout-index -f`/`--force` | |
+
+  Three forms of blocked verbs lose nobody's work and are allowed in the
+  source repo (2026-12-17 audit). The whole argument list must fit; anything
+  else stays blocked:
+
+  ```
+  git restore (--staged | -S) [-q | --quiet]... [--] <path>...
+  git reset [-q | --quiet]... [HEAD] -- <path>...
+  git worktree remove [--force | -f]... <abs-path>
+  ```
+
+  `<path>` is a plain word: no quote, glob, expansion or `:` pathspec, and not
+  `.`/`..`/anything that normalizes to the cwd or above. `git reset` needs the
+  `--` (`git reset HEAD a.txt` and `git reset a.txt` could name a commit).
+  `<abs-path>` is exactly one absolute path that is under `/private/tmp` or
+  `/tmp` after resolving `..` and symlinks, literal or a `$VAR` the command
+  assigns once BEFORE the git command (as for `cd $VAR` above; `git worktree
+  remove $W; W=/tmp/wt` is denied). Trailing redirections (`2>&1`) are
+  ignored. So `git restore <path>`, `--worktree`, `--source`, `-p`,
+  `git reset --hard`, `git reset HEAD~1 -- <path>`, `git restore --staged .`
+  and `git worktree remove ../wt` are all still denied. The Codex and
+  OpenCode ports take the same two unstage forms (their hazard set never held
+  `worktree remove`).
 
   "Path-like" for `checkout` means `.`, `./x`, `~`, anything containing `/`, or
   anything with a file extension — a branch named `feature/x` is therefore

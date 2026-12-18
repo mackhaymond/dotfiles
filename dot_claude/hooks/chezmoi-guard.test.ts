@@ -1466,3 +1466,548 @@ test("C5: the env path (no TMUX_PANE) needs the registry's parent pane alive", (
   childWrote("child-sid-8", envOnly)
   expect(isNormalBlock(stopAs("child-sid-8", envOnly).stdout)).toBe(true)
 })
+
+// ---------------------------------------------------------------------------
+// The 2026-12-17 audit: of 14 days of denials, ~36 of 46 managed-write denies
+// and 10 of 17 git-hazard denies were false. Each test replays the audit's
+// shapes (now allowed) next to the true positives that must stay denied.
+// ---------------------------------------------------------------------------
+
+test("A1: an in-place editor's script, $VAR operands and directories are not write targets", () => {
+  const tmuxDir = join(home, ".config/tmux")
+  writeFileSync(join(home, "notes.txt"), "x\n")
+  mkdirSync(join(tmuxDir, "src"), { recursive: true })
+  writeFileSync(join(tmuxDir, "src/a.rs"), "x\n")
+  const allow = [
+    // the script's `\&\&` / `\(` left a lone `\` operand, which resolved to the cwd
+    `sed -i '' 's/r.credKind == "password" \\&\\& !keeping/true/' notes.txt`,
+    `sed -i '' -E 's/, \\("kids", "[0-9 ]+"\\)//g; s/\\[\\("kids", "[0-9 ]+"\\), /[/g' src/a.rs src/b.rs`,
+    `sed -i '' 's/^exit 0$/[ -f $d\\/fail ] \\&\\& exit 1\\nexit 0/' shim.sh; tail -3 shim.sh`,
+    // an unresolved $VAR operand
+    `D=/tmp/agent-ui/src; sed -i '' -E 's/, \\("kids", "[0-9 ]+"\\)//g' $D/sidebar/tests.rs $D/menu.rs`,
+    `sed -i '' "s/ hint=''\\"\\"$/ hint=''/" $M; grep -n "sysdns hint" $M`,
+    `perl -pi -e 's/if \\[\\[ \\$args == \\*" -I "\\* \\|\\| x/if [[ \\$args == *-sSI* ]]/' $S/curl`,
+    // `~` (awk's match operator) and `..` inside the script were $HOME and its parent
+    `sed -i '' 's|pids=.*|pids=$(ps -t "$t" \\| awk '"'"'{n=$2; if (n ~ /^(claude\\|codex)$/) print $1}'"'"')|' /tmp/live.sh`,
+    `perl -pi -e '\ns/i=\\$\\(netstat -rn/i=\\$(bg_timeout 5 netstat -rn/;\ns/x ~ y/z/;\n' 20-dhcp.sh`,
+    `sed -i '' 's#executable_dir \\.\\. "/wezterm"#executable_dir .. "/kaku"#g' kaku.lua`,
+    // a directory is never an in-place target
+    "sed -i '' 's/a/b/' ~/.config/tmux",
+    "sed -i '' 's/a/b/' .",
+    // BSD backup suffix, option arguments
+    "sed -i .bak 's/a/b/' notes.txt",
+    "awk -i inplace -v n=3 '{ if ($1 ~ /x/) print }' notes.txt",
+  ]
+  for (const c of allow) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "allow"])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: tmuxDir, cwd: tmuxDir })]).toEqual([c, "allow"])
+  }
+  const deny = [
+    "sed -i '' 's/a/b/' ~/.zshrc",
+    "sed -i 's/a/b/' ~/.zshrc", // GNU: no suffix argument
+    "sed -i.bak -e 's/a/b/' ~/.zshrc",
+    "sed -i '' -e's/a/b/' ~/.zshrc",
+    "sed -E -i '' 's/a \\&\\& b/c/' notes.txt ~/.zshrc",
+    `sed -i '' 's/a/b/' "$HOME/.zshrc"`,
+    "sed -i '' 's/a/b/' $(echo ~/.zshrc)",
+    "sed --in-place 's/a/b/' ~/.config/tmux/tmux.conf",
+    "perl -pi -e 's/a/b/' ~/.zshrc",
+    "perl -pi.bak -e 's/a/b/' ~/.zshrc",
+    `ruby -pi -e 'gsub(/a/,"b")' ~/.zshrc`,
+    "awk -i inplace '{print}' ~/.zshrc",
+    "sed -i '' 's/a/b/' .zshrc", // relative, from $HOME
+  ]
+  for (const c of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "deny"])
+  expect(pre("mcp__pty__run", "sed -i '' 's/a \\&\\& b/c/' tmux.conf", { ptyCwd: tmuxDir })).toBe("deny")
+}, 60_000)
+
+test("A2: a pattern command's quoted argument is not shell code", () => {
+  const tmuxDir = join(home, ".config/tmux")
+  const allow = [
+    // `unlink` / `rm` / `9>` inside a grep pattern
+    "grep -n 'SessionEnd\\|unlink\\|remove' $C/dot_local/bin/executable_codex-session-track",
+    "grep -n '&9\\|9>\\|exec 9\\|>&3' scripts/executable_agent-refresh.sh",
+    `grep -n "^def \\|add_parser\\|'page'\\|unlink\\|remove(" bin/pdfpane-attach | head -120`,
+    "grep -n -A12 'solid: (\\|\"|>\"\\|triangle' $F/src/default-marks.typ | head -60",
+    "spark email 3 2>&1 | awk '/^  ID: /{show=0} /From: MACK/{show=1} show' | grep -v '^  >\\|linkedin\\|203-814' | head -30",
+    "rg -n 'cp |mv |rm ' notes.txt",
+    "jq 'select(.n > 1)' x.json",
+    // `[[ x =~ re ]]` in `bash -c`: the `~` is not $HOME
+    `for v in 0 08; do X=$v bash -c 'T=32; if [[ \${X:-} =~ ^[0-9]{1,4}$ ]]; then T=$((10#$X)); fi; echo "$X=>$T"'; done`,
+  ]
+  for (const c of allow) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "allow"])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: tmuxDir, cwd: tmuxDir })]).toEqual([c, "allow"])
+  }
+  const deny = [
+    "grep -v 'a\\|b' notes.txt > ~/.zshrc",
+    "grep -v 'a\\|b' notes.txt >'" + join(home, ".zshrc") + "'",
+    "grep 'x' notes.txt | tee ~/.zshrc",
+    "awk '{print $1 > 2}' f > ~/.config/tmux/tmux.conf",
+    "grep -l 'x' notes.txt; rm ~/.zshrc",
+    "sed 's/a/b/' notes.txt > .zshrc",
+    "bash -c 'grep x f; rm ~/.zshrc'",
+    "echo 'rm ~/.zshrc' | sh",
+  ]
+  for (const c of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "deny"])
+}, 60_000)
+
+test("A3: a heredoc body no shell runs is not scanned; one fed to a shell still is", () => {
+  const tmuxDir = join(home, ".config/tmux")
+  const allow = [
+    // a Python script whose strings mention sed / cp / rm / a redirect
+    `/usr/bin/python3 -I - <<'PY'\nimport re\nrows = [("deny","find ~/.config -name cua-cred -print0 | parallel -0 rm -rf"),("ask","find ~/.config -name '*.orig' | parallel rm")]\nprint(re.sub(r"sed -i|cp ", "", "echo x > ~/.zshrc"))\nPY`,
+    `cat > /tmp/e6.py <<'XEOF'\nimport os\na='''  "echo x > $HOME/.zshrc", 'echo x'''\nassert s.count(a)==1\nXEOF\n/usr/bin/python3 /tmp/e6.py`,
+    `cd /tmp; cat >> overview.rs <<'EOF'\n\n// ---- LEFTOVERS, MACHINE, \`/\`\nfn extras(n: usize) -> Content { if a =~ b { rm . } }\nEOF`,
+    // unquoted delimiter, nothing in the body expands
+    `cat > /tmp/brief.md <<EOF\nGoal: finish step 7. Use cp and rm . and echo x > ~/.zshrc, then \\\`agent-ui overview\\\`.\nEOF`,
+    `python3 - <<-'EOF'\n\tprint("rm ~/.zshrc")\n\tEOF`,
+    `git commit -q -F - <<'EOF'\nfix: rm ~/.zshrc was wrong; cp . too\nEOF`,
+  ]
+  for (const c of allow) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "allow"])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: tmuxDir, cwd: tmuxDir })]).toEqual([c, "allow"])
+  }
+  const deny = [
+    "bash <<'EOF'\nrm ~/.zshrc\nEOF",
+    "bash <<EOF\necho x > ~/.zshrc\nEOF",
+    "sh -s <<EOF\necho x > ~/.zshrc\nEOF",
+    "zsh <<-EOF\n\tcp /tmp/x ~/.zshrc\n\tEOF",
+    "/bin/bash -s arg <<'EOF'\nsed -i '' s/a/b/ ~/.zshrc\nEOF",
+    "cat <<'EOF' | bash\nrm ~/.zshrc\nEOF",
+    "cat <<EOF > /tmp/x\n$(rm ~/.zshrc)\nEOF", // an unquoted body that expands
+    "cat > ~/.zshrc <<'EOF'\nhello\nEOF", // the header's own redirect
+    "python3 - <<'EOF'\nprint(1)\nEOF\nrm ~/.zshrc", // after the body
+    `bash -c "$(cat <<'EOF'\nrm ~/.zshrc\nEOF\n)"`,
+  ]
+  for (const c of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "deny"])
+}, 60_000)
+
+test("A4: a copy into a directory writes <dir>/<name>, not the directory", () => {
+  const tmuxDir = join(home, ".config/tmux")
+  const allow = [
+    "cp /tmp/x/proxy.go .",
+    "cp /tmp/x/MT1_graded.pdf /tmp/x/MT1_graded.txt .",
+    "cp ../kaku-live/fonttest.py .",
+    "rsync -a --exclude .git /tmp/x/cuagrant /tmp/x/proxy .",
+    "ln -sf /tmp/x/tool.sh .",
+    "cp /tmp/a.txt ~/.config/tmux/",
+  ]
+  for (const c of allow) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: home })]).toEqual([c, "allow"])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: tmuxDir, cwd: tmuxDir })]).toEqual([c, "allow"])
+  }
+  for (const c of [
+    "cp /tmp/x/tmux.conf .",
+    'cp "$f" .', // the name can't be read: the directory stays the target
+    "cp /tmp/x/*.conf .",
+    "cp -R /tmp/new/ .", // a trailing slash copies the CONTENTS in
+    "rsync -a /tmp/new/ ./",
+  ])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: tmuxDir, cwd: tmuxDir })]).toEqual([c, "deny"])
+  for (const c of [
+    "cp /tmp/x/tmux.conf ~/.config/tmux/",
+    "cp /tmp/x/tmux.conf ~/.config/tmux",
+    "cp $S/tmux.conf ~/.config/tmux/tmux.conf",
+    "cp /tmp/x/.zshrc ~",
+    "cp -R /tmp/x/tmux ~/.config", // ~/.config/tmux holds a managed file
+    "rm -r ~/.config/tmux",
+    "rm -r ~/.config",
+    "mv /tmp/x/tmux.conf ~/.config/tmux",
+    "echo x > ~/.config/tmux/tmux.conf",
+    "echo x | tee ~/.zshrc",
+  ])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "deny"])
+}, 60_000)
+
+test("A5: `cd $VAR` is followed when the command assigns VAR one literal path", () => {
+  const scratch = join(elsewhere, "ws")
+  mkdirSync(scratch)
+  // was: unfollowable cd -> every directory seen, incl. the session cwd ($HOME)
+  expect(pre("mcp__pty__run", `S=${elsewhere}; cd $S; echo x > .zshrc`, { ptyCwd: home, cwd: home })).toBe("allow")
+  expect(pre("mcp__pty__run", `B=${scratch}\ncd "$B"\necho x > .zshrc; cp ../a .`, { ptyCwd: home, cwd: home })).toBe("allow")
+  mkdirSync(join(elsewhere, "sub"))
+  expect(pre("mcp__pty__run", `export S=${elsewhere} && cd \${S}/sub && rm tmux.conf`, { ptyCwd: join(home, ".config/tmux"), cwd: home })).toBe("allow")
+  // a directory that doesn't exist yet, but the command made it
+  expect(pre("mcp__pty__run", `S=${elsewhere}/new-zz; rm -rf $S; mkdir -p $S && cd $S && echo x > .zshrc`, { ptyCwd: home, cwd: home })).toBe("allow")
+  // assigned in the same && chain the cd is in
+  expect(pre("mcp__pty__run", `true && S=${elsewhere} && cd $S && echo x > .zshrc`, { ptyCwd: home, cwd: home })).toBe("allow")
+  for (const c of [
+    `S=${home}; cd $S; echo x > .zshrc`, // the literal IS the managed directory
+    `S=${elsewhere}; S=${home}; cd $S; echo x > .zshrc`, // set twice
+    `S=${elsewhere} true; cd $S; echo x > .zshrc`, // a prefix assignment sets nothing
+    `if true; then S=${elsewhere}; fi; cd $S; echo x > .zshrc`,
+    `(S=${elsewhere}); cd $S; echo x > .zshrc`,
+    `for S in ${elsewhere} ${home}; do cd $S; echo x > .zshrc; done`,
+    `cd $S; S=${elsewhere}; echo x > .zshrc`, // assigned after the cd
+    `S=${elsewhere}/$X; cd $S; echo x > .zshrc`,
+    `echo 'S=${elsewhere}'; cd $S; echo x > .zshrc`,
+    // review round 1 (H7): an assignment that may not have run, or isn't the only one
+    `false && S=${elsewhere}; cd "$S"; echo x > .zshrc`,
+    `true || S=${elsewhere}; cd "$S"; echo x > .zshrc`,
+    `S=${elsewhere}; S=${home} cd $S; echo x > .zshrc`, // a prefix assignment is a second one
+    `S=${elsewhere}; eval "S=${home}"; cd $S; echo x > .zshrc`,
+    `S=${elsewhere}; source ./env.sh; cd $S; echo x > .zshrc`,
+    `S=${elsewhere}; . ./env.sh; cd $S; echo x > .zshrc`,
+    `S=${elsewhere}; f() { cd $S; }; echo x > .zshrc`, // a cd in a function body nobody calls
+    `S=${elsewhere}; cd $S/nope-zz && true; echo x > .zshrc`, // the cd fails: the shell stays
+  ])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: home, cwd: home })]).toEqual([c, "deny"])
+}, 60_000)
+
+test("B1: unstaging named paths is allowed in the source repo; everything else about reset / restore is not", () => {
+  const allow = [
+    "git restore --staged a.txt",
+    "git restore --staged -- a.txt b.txt",
+    "git restore -S -q dot_config/tmux/x.rs",
+    "git restore --quiet --staged a.txt 2>&1",
+    "clear; git restore --staged src/overview/grid.rs; git status --short | head -8", // audit
+    "git reset -q HEAD -- overview/capture.rs overview/shelf.rs; git status --short . | head", // audit
+    "git reset HEAD -- a.txt",
+    "git reset -- a.txt b.txt",
+    "git reset -q -- a.txt",
+    "git reset --quiet HEAD -- sub/dir/ 2>/dev/null",
+    "(git reset -q -- a.txt)",
+    "git reset -- ../a.txt",
+  ]
+  for (const c of allow) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: src })]).toEqual([c, "allow"])
+    expect([c, pre("Bash", `cd ${src} && ${c}`)]).toEqual([c, "allow"])
+    expect([c, pre("Bash", c.replace(/git /g, `git -C ${src} `))]).toEqual([c, "allow"])
+  }
+  expect(pre("Bash", "chezmoi git -- restore --staged a.txt")).toBe("allow")
+  const deny = [
+    "git restore a.txt",
+    "git restore .",
+    "git restore --staged",
+    "git restore --staged .",
+    "git restore --staged ./",
+    "git restore --staged sub/..",
+    "git restore --staged --worktree a.txt",
+    "git restore -SW a.txt",
+    "git restore --staged -p a.txt",
+    "git restore --source=HEAD~1 --staged a.txt",
+    "git restore --staged '*.txt'",
+    "git restore --staged :/",
+    "git restore --staged $F",
+    "git restore --staged a.txt --worktree",
+    "git reset",
+    "git reset -q",
+    "git reset HEAD",
+    "git reset HEAD a.txt", // no `--`: `git reset <word>` may be a commit
+    "git reset a.txt",
+    "git reset HEAD~1 -- a.txt",
+    "git reset main -- a.txt",
+    "git reset --hard",
+    "git reset --hard -- a.txt",
+    "git reset --soft HEAD -- a.txt",
+    "git reset -p -- a.txt",
+    "git reset -- .",
+    "git reset -- ..",
+    "git reset -- *.txt",
+    "git reset --",
+    "git reset -- a.txt && git reset --hard",
+    "git restore --staged a.txt; git stash",
+    "git restore --staged a.txt; git checkout -- a.txt",
+    "git checkout -- a.txt",
+    "git checkout HEAD -- src/insight/board.rs", // audit: stays denied
+    "git clean -fd",
+    "git stash push -q -- a.txt", // audit: stays denied
+    "git push --force",
+    "git rm -rq dot_config/aerospace", // audit: stays denied
+  ]
+  for (const c of deny) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: src })]).toEqual([c, "deny"])
+    expect([c, pre("Bash", `cd ${src} && ${c}`)]).toEqual([c, "deny"])
+  }
+  expect(pre("Bash", "chezmoi git -- restore a.txt")).toBe("deny")
+  expect(pre("Bash", `git -C ${src} reset --hard`)).toBe("deny")
+}, 60_000)
+
+test("B2: `git worktree remove` of a scratch worktree under /tmp is allowed in the source repo", () => {
+  const allow = [
+    `git -C ${src} worktree list; git -C ${src} worktree remove --force /private/tmp/claude-501/s/1/scratchpad/wt 2>&1; git -C ${src} worktree list`, // audit
+    `cd ${src} && git worktree remove --force /private/tmp/claude-501/s/1/scratchpad/wt && git worktree prune`, // audit
+    `cd ${src} && W=/private/tmp/claude-501/s/2/scratchpad/headwt && rm -rf $W && git worktree add -f --detach $W HEAD >/dev/null 2>&1 && cd $W/dot_config/tmux/tests && ls; cd ${src} && git worktree remove --force $W; git worktree list | wc -l`, // audit
+    `cd ${src} && true && W=/tmp/cg/wt && git worktree remove --force $W`, // assigned in the same && chain
+    `cd ${src} && git worktree remove /tmp/cg-wt`,
+    `cd ${src} && git worktree remove -f /tmp/cg-wt --force`,
+    `W=/tmp/cg/wt; git -C ${src} worktree remove \${W}`,
+  ]
+  for (const c of allow) expect([c, pre("Bash", c)]).toEqual([c, "allow"])
+  const deny = [
+    "git worktree remove --force ../wt",
+    "git worktree remove wt",
+    `git worktree remove ${join(home, "wt")}`,
+    "git worktree remove /tmp/../Users/x/wt",
+    `git worktree remove /tmp/..${src}`,
+    "git worktree remove --force $W",
+    "git worktree remove /tmp/a /tmp/b",
+    "git worktree remove --force",
+    "git worktree remove /tmp",
+    `W=/tmp/a; W=${join(home, "wt")}; git worktree remove $W`,
+    `W=${join(home, "wt")}; git worktree remove $W`,
+    "git worktree remove /tmp/cg-wt; git stash",
+    "git worktree remove /tmp/cg-wt && git reset --hard",
+    "git worktree remove '/tmp/a b'",
+    // review round 1 (H8): only an assignment BEFORE the command counts
+    "git worktree remove --force $W; W=/tmp/wt",
+    "false && W=/tmp/wt; git worktree remove --force $W",
+    'W=/tmp/wt; eval "W=$HOME/wt"; git worktree remove --force $W',
+  ]
+  for (const c of deny) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: src })]).toEqual([c, "deny"])
+    expect([c, pre("Bash", `cd ${src} && ${c}`)]).toEqual([c, "deny"])
+  }
+  // assigned in an `&&` chain that may have stopped short, used after it
+  expect(pre("Bash", `cd ${src} && true && W=/tmp/cg/wt; git worktree remove --force $W`)).toBe("deny")
+  expect(pre("Bash", `cd ${src}/nope-zz && W=/tmp/cg/wt; cd ${src}; git worktree remove --force $W`)).toBe("deny")
+}, 60_000)
+
+test("B3: hazards in another repo reached by `cd $VAR` / `git init r && cd r` are not this guard's business", () => {
+  const verify = join(elsewhere, "verify")
+  mkdirSync(verify, { recursive: true })
+  const allow = [
+    // audit: a scratch copy of another project
+    `V=${verify}; M=~/code/proj; cd $V && git checkout -q -- . && for f in a b; do cp $M/$f $V/$f; done && M=$M V=$V python3 - <<'EOF'\nimport os\nEOF`,
+    `cd ${project} && V=${verify}; (cd $V && git status --short); git add a && git commit -q -F - <<'EOF'\nmsg: git reset --hard was wrong\nEOF\ngit log --oneline -1; cd $V && git checkout -q -- . && git clean -qfd && git checkout -q --detach main`,
+    // audit: a throwaway repo made by the command itself
+    `S=${join(elsewhere, "gitA")}; rm -rf $S; mkdir -p $S && cd $S && git init -q -b main r && cd r && git config user.name t && git stash; git reset -q --hard; git clean -fdq; git checkout -q -- f.txt`,
+    // audit: a worktree of another repo
+    `W=${join(elsewhere, "wt")}; git worktree add -q $W HEAD~1 && (cd $W && bun test 2>&1 | grep -n FAIL); git worktree remove --force $W; git worktree prune`,
+    `mkdir -p sources && cd sources && git stash`,
+  ]
+  for (const c of allow) {
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "allow"])
+    expect([c, pre("Bash", c)]).toEqual([c, "allow"])
+  }
+  const deny = [
+    `V=${src}; cd $V && git checkout -q -- .`,
+    `V=${src}; cd "$V/sub" && git stash`,
+    `V=${verify} true; cd $V && git stash`, // a prefix assignment: V is still unknown
+    `V=${verify}; V=${src}; cd $V && git stash`,
+    `V=$(pwd); cd $V && git stash`,
+    `cd $V && git stash; V=${verify}`,
+    `cd r && git stash`, // a bare name nothing here creates: a zoxide query
+    `echo "git init r"; cd r && git stash`,
+    // review round 1 (H7)
+    `false && V=${verify}; cd "$V"; git reset --hard`,
+    `V=${verify}; V=${src} cd $V; git reset --hard`,
+    `V=${verify}; eval "V=${src}"; cd $V && git reset --hard`,
+    `V=${verify}; source ./env.sh; cd $V && git reset --hard`,
+    `V=${verify}; f() { cd $V; }; git reset --hard`,
+  ]
+  for (const c of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "deny"])
+  // … and the source repo reached the same ways is still protected
+  expect(pre("mcp__pty__run", `mkdir -p sub && cd sub && git stash`, { ptyCwd: src })).toBe("deny")
+  expect(pre("mcp__pty__run", `S=${src}; mkdir -p $S && cd $S && git reset --hard`, { ptyCwd: project })).toBe("deny")
+}, 60_000)
+
+// ---------------------------------------------------------------------------
+// Review round 1 of the 2026-12-17 change: every shape below was denied
+// before it and allowed by its first version, and writes a managed file.
+// ---------------------------------------------------------------------------
+
+test("A6: a heredoc body is skipped only for an allowlisted owner, with nothing on its line that runs it", () => {
+  const deny = [
+    // H1: piped to a shell the old list didn't know
+    ...["/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/env bash", "sudo -u me bash", "command bash", "exec bash", "time bash", "nice bash", '"$SHELL"', "\\bash", "parallel", "bash", "tee /tmp/log | sh"].map(
+      (sh) => `cat <<'EOF' | ${sh}\nrm ~/.zshrc\nEOF`,
+    ),
+    // H2: the owner is a shell the old test missed
+    ...["bash 2>&1 <<'EOF'", "$SHELL -s <<EOF", '"$SHELL" <<EOF', "{ bash; } <<EOF", "(bash) <<EOF", "f() { bash; }; f <<EOF", "env bash <<EOF", "nohup zsh <<'EOF'", "mytool <<'EOF'"].map(
+      (h) => `${h}\nrm ~/.zshrc\nEOF`,
+    ),
+    // the file it writes is run
+    "cat <<'EOF' > /tmp/s.sh && bash /tmp/s.sh\nrm ~/.zshrc\nEOF",
+    "cat > /tmp/fix.sh <<'EOF'\nsed -i '' 's/a/b/' ~/.zshrc\nEOF\nbash /tmp/fix.sh",
+    "cat > /tmp/fix <<'EOF'\nrm ~/.zshrc\nEOF\nchmod +x /tmp/fix; /tmp/fix",
+    'F=/tmp/fix; cat > "$F" <<\'EOF\'\nrm ~/.zshrc\nEOF\nsh "$F"',
+    "bash -c $(cat <<'EOF'\nrm ~/.zshrc\nEOF\n)",
+    // H3: the whole delimiter word is the delimiter
+    ...["END-PY", "E-O-F", "END.PY", "EOF!", "EOF+"].map((d) => `python3 - <<${d}\nprint(1)\n${d}\necho x > ~/.zshrc`),
+    'cat > /tmp/x <<E"O"F\nb\nEOF\nrm ~/.zshrc',
+    "cat > /tmp/x <<\\EOF\nb\nEOF\nrm ~/.zshrc",
+    // no terminator line: nothing after the header is taken for data
+    "cat > /tmp/x <<EOF\nb\nEOF # c\nrm ~/.zshrc",
+    "python3 - <<'PY'\nprint(1)\nrm ~/.zshrc",
+  ]
+  for (const c of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "deny"])
+  const allow = [
+    "python3 - <<'PY'\nprint('rm ~/.zshrc')\nPY",
+    "python3 - <<END-PY\nprint('rm ~/.zshrc')\nEND-PY\necho done",
+    "/usr/bin/python3 -I - <<'PY' > /tmp/out.txt 2>&1\nprint('echo x > ~/.zshrc')\nPY",
+    "cat > /tmp/e6.py <<'XEOF'\ns = 'echo x > ~/.zshrc'\nXEOF\npython3 /tmp/e6.py",
+    "cat > /tmp/brief.md <<EOF\nuse cp a ~/.zshrc\nEOF\nwc -l /tmp/brief.md",
+    "for f in a b; do python3 - <<'PY'\nprint('rm ~/.zshrc')\nPY\ndone",
+    "git commit -q -F - <<'EOF'\nfix: rm ~/.zshrc was wrong\nEOF",
+    "gh pr comment 3 --body-file - <<'EOF'\nran `cp x ~/.zshrc` by hand\nEOF",
+    "M=1 V=2 node - <<'JS'\nconsole.log('rm ~/.zshrc')\nJS",
+  ]
+  for (const c of allow) expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "allow"])
+  // H3 also hid git hazards (before the change too): `E-O-F` was read as `E`,
+  // never found, and everything after the header was the body.
+  for (const c of ["cat <<E-O-F\nx\nE-O-F\ngit reset --hard", "cat <<'END.TXT' > /tmp/x\nx\nEND.TXT\ngit stash"])
+    expect([c, pre("mcp__pty__run", c, { ptyCwd: src })]).toEqual([c, "deny"])
+  expect(pre("mcp__pty__run", "git commit -q -F - <<E-O-F\ngit reset --hard was wrong\nE-O-F", { ptyCwd: src })).toBe("allow")
+}, 60_000)
+
+test("A7: what a pattern command's argument or script can still write", () => {
+  const tmuxDir = join(home, ".config/tmux")
+  writeFileSync(join(tmuxDir, "local.conf"), "x\n")
+  const z = join(home, ".zshrc")
+  const deny: [string, string][] = [
+    // H4: `$( )` / backticks inside "…" are shell code
+    [project, 'grep "$(cp /tmp/x ~/.zshrc)" f'],
+    [project, 'sed "s/a/$(rm ~/.zshrc)/" f'],
+    [project, 'grep "$(cat /tmp/p | tee ~/.zshrc)" f'],
+    [project, 'sed -n "/`rm ~/.zshrc`/p" f'],
+    [project, 'jq ".a = \\"$(cp /tmp/x ~/.zshrc)\\"" f'],
+    [project, 'awk "BEGIN{print \\"$(date > ~/.zshrc)\\"}"'],
+    // H9: the script's own writes
+    [project, `awk '{print > "${z}"}' notes.txt`],
+    [project, `awk '{print >> "${z}"}' f`],
+    [project, `perl -e 'open(F,">${z}");print F "x"'`],
+    [project, `sed -n 'w ${z}' f`],
+    [project, `sed -i '' -e 's/a/b/w ${z}' /tmp/f`],
+    // H6: an in-place editor whose files aren't named one by one
+    [tmuxDir, "find . -name '*.conf' -exec sed -i '' 's/a/b/' {} \\;"],
+    [tmuxDir, "find . -name '*.conf' -exec sed -i '' 's/a/b/' {} +"],
+    [home, "find . -maxdepth 1 -name '.z*' -exec sed -i '' 's/a/b/' {} \\;"],
+    [project, "find ~/.config/tmux -name tmux.conf -exec perl -pi -e 's/a/b/' {} +"],
+    [tmuxDir, "find . -name '*.conf' -exec rm {} \\;"],
+    [project, "grep -rl foo ~/.config/tmux | xargs sed -i '' 's/foo/bar/g'"],
+    [project, "sed -i '' 's/a/b/' ~/.config/tmux/*.conf"],
+    [project, "sed -i '' 's/a/b/' ~/.z*"],
+    [project, "sed -i '' 's/a/b/' ~/.{zshrc,zprofile}"],
+    [tmuxDir, "sed -i '' 's/a/b/' *"],
+    [tmuxDir, "sed -i '' 's/a/b/' ./*.conf"],
+    [tmuxDir, "sed -i '' 's/a/b/' tmux.con?"],
+    [tmuxDir, "sed -i '' 's/a/b/' {tmux,local}.conf"],
+    [tmuxDir, "perl -pi -e 's/a/b/' *.conf"],
+    [project, "cd ~/.config/tmux && sed -i '' 's/x/y/' *.conf"],
+    // the file before -e, and quoting this can't parse
+    [tmuxDir, "sed -i '' tmux.conf -e 's/a/b/'"],
+    [tmuxDir, "sed -i tmux.conf -e 's/a/b/'"],
+    [tmuxDir, "sed -i '' 's/a'b/' tmux.conf"],
+    [tmuxDir, `sed -i '' "s/a/b/ tmux.conf`],
+  ]
+  for (const [cwd, c] of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: cwd })]).toEqual([c, "deny"])
+  const allow: [string, string][] = [
+    [project, "grep '> ~/.zshrc' f"], // grep can't write
+    [project, "grep -n 'cp \\|rm ' ~/.zshrc"],
+    [project, "jq '.a > 1' ~/.zshrc"],
+    [project, `awk '$1 > 3 {print}' ~/.zshrc`],
+    [project, `awk '{print > "/tmp/out.txt"}' ~/.zshrc`],
+    [project, "sed -n 'w /tmp/out.txt' ~/.zshrc"],
+    [tmuxDir, "sed -i '' 's/a/b/' *.txt"],
+    [tmuxDir, "sed -i '' 's/a/b/' local.conf"],
+    [tmuxDir, "sed -i '' 's/a/b/' loc*.conf"],
+    [home, "sed -i '' 's/a/b/' notes*.txt"],
+    [project, "find /tmp/zz -name '*.conf' -exec sed -i '' 's/a/b/' {} +"],
+    [tmuxDir, "sed -i '' 's/a/b/' \\"],
+  ]
+  for (const [cwd, c] of allow) expect([c, pre("mcp__pty__run", c, { ptyCwd: cwd })]).toEqual([c, "allow"])
+}, 60_000)
+
+test("A8: a command's operands are its shell words: no redirection, no comment, no host:file name", () => {
+  // Allowed before the change too: the redirection / comment word was taken
+  // for cp's last operand.
+  const deny = [
+    "cp /tmp/x ~/.zshrc 2>/dev/null",
+    "cp /tmp/x ~/.zshrc 2>&1",
+    "cp /tmp/x ~/.zshrc # install",
+    "cp /tmp/x ~/.zshrc >/dev/null 2>&1 || true",
+    "ln -sf /tmp/x ~/.zshrc 2>/dev/null",
+    "install -m 644 /tmp/x ~/.zshrc 2> /tmp/err",
+    "rsync -a /tmp/t/ ~/.config/tmux/ >/dev/null",
+    "cp /tmp/x/tmux.conf ~/.config/tmux/ 2>/dev/null",
+    "cp /tmp/x/tmux.conf ~/.config/tmux/ # update it",
+    "mv /tmp/x ~/.zshrc 2>/dev/null",
+    "rm -f ~/.zshrc 2>/dev/null",
+    // H5: what `host:file` is called here isn't in the text
+    "rsync -a host:tmux.conf ~/.config/tmux/",
+    "rsync -a -e ssh host:tmux.conf ~/.config/tmux/",
+    "scp host:f ~/.config/tmux/ ; cp host:f ~/.config/tmux/",
+  ]
+  for (const c of deny) expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "deny"])
+  const allow = [
+    "cp /tmp/a /tmp/b ~/.config/tmux/ 2>/dev/null",
+    "cp /tmp/x/notes2.txt ~ # not managed",
+    "cp ~/.zshrc /tmp/zshrc.bak 2>/dev/null",
+    "rsync -a /tmp/src ~/.config/tmux >/dev/null 2>&1",
+    "rm -f /tmp/x 2>/dev/null # ~/.zshrc stays",
+  ]
+  for (const c of allow) expect([c, pre("mcp__pty__run", c, { ptyCwd: project })]).toEqual([c, "allow"])
+}, 60_000)
+
+test("A9: huge and hostile input neither overflows the stack nor fails open", () => {
+  // R1: 40k redirections used to recurse once each (RangeError -> the hook exits 0 = allow).
+  expect(pre("mcp__pty__run", "sed -i '' 's/a/b/' " + "2>&1 ".repeat(40000) + "~/.zshrc", { ptyCwd: project })).toBe("deny")
+  expect(pre("mcp__pty__run", "cp /tmp/x " + ">/dev/null ".repeat(40000) + "~/.zshrc", { ptyCwd: project })).toBe("deny")
+  // R2: these took 18–30 s (quadratic regex work); the limit is the test's.
+  const rep = (x: string) => x.repeat(Math.ceil(200_000 / x.length)).slice(0, 200_000)
+  const t0 = Date.now()
+  expect(pre("mcp__pty__run", "mkdir " + rep("a mkdir ") + " /x/; rm ~/.zshrc", { ptyCwd: project })).toBe("deny")
+  expect(pre("mcp__pty__run", rep("V=/tmp/x; ") + "cd $V && git reset --hard", { ptyCwd: src })).toBe("deny")
+  expect(pre("mcp__pty__run", "V=/tmp; " + rep("cd $V; ") + "rm ~/.zshrc", { ptyCwd: project })).toBe("deny")
+  expect(Date.now() - t0).toBeLessThan(8000)
+}, 60_000)
+
+test("A10: a heredoc written to a file or captured in a substitution is skipped only when nothing can run it", () => {
+  const deny = (c: string, ptyCwd = project) => expect([c, pre("mcp__pty__run", c, { ptyCwd })]).toEqual([c, "deny"])
+  const allow = (c: string, ptyCwd = project) => expect([c, pre("mcp__pty__run", c, { ptyCwd })]).toEqual([c, "allow"])
+  // N1: inside `$( … )` / backticks the body is never data.
+  deny("script=$(cat <<'EOF'\nrm ~/.zshrc\nEOF\n)\nbash -c \"$script\"")
+  deny("script=$(cat <<'EOF'\nrm ~/.zshrc\nEOF\n); eval \"$script\"")
+  deny("script=\"$(cat <<'EOF'\necho x >> ~/.zshrc\nEOF\n)\"\nsh -c \"$script\"")
+  deny("S=`cat <<'EOF'\nrm ~/.zshrc\nEOF\n`; eval \"$S\"")
+  // N2–N4: a body written to a file, then anything that could run a file.
+  const body = "<<'EOF'\nrm ~/.zshrc\nEOF\n"
+  deny(`F=/tmp/s.sh; cat > \${F} ${body}bash $F`)
+  deny(`cat > ./s.sh ${body}bash s.sh`)
+  deny(`cat > /tmp/dir/s.sh ${body}cd /tmp/dir && ./s.sh`)
+  deny(`cat > ~/bin/x ${body}$HOME/bin/x`)
+  deny(`cd /tmp && cat > s.sh ${body}sh ./s*`)
+  deny(`cd /tmp && cat > s.sh ${body}for f in *.sh; do bash "$f"; done`)
+  deny(`tee /tmp/s.sh ${body}bash /tmp/s.sh`)
+  deny(`tee /tmp/s.sh > /dev/null ${body}bash /tmp/s.sh`)
+  deny(`cat > /tmp/env.conf ${body}source /tmp/env.conf`)
+  deny(`cat > /tmp/x.txt ${body}bash < /tmp/x.txt`)
+  deny(`cat > /tmp/x.py ${body}bash /tmp/x.py`)
+  deny(`cat > /tmp/x.json ${body}sh /tmp/x.json`)
+  deny(`cat > /tmp/s.sh ${body}chmod +x /tmp/s.sh`)
+  deny("cat > /tmp/Makefile <<'EOF'\nall:\n\trm ~/.zshrc\nEOF\nmake -C /tmp")
+  // … and notes nobody runs stay data.
+  const notes = "cat > /tmp/notes.md <<'EOF'\nnever rm ~/.zshrc by hand\nEOF\n"
+  allow(notes)
+  allow(notes + "git status")
+  allow(notes + "ls")
+  allow(notes + "wc -l /tmp/notes.md")
+  allow("cat > /tmp/e10.py <<'EOF'\ns = 'echo x > ~/.zshrc'\nEOF\npython3 /tmp/e10.py")
+  allow("cat > /tmp/e10.py <<'EOF'\ns = 'echo x > ~/.zshrc'\nEOF\n/usr/bin/python3 /tmp/e10.py")
+  // A heredoc that writes no file keeps the owner rule, whatever follows.
+  allow("python3 - <<'EOF'\nprint('rm ~/.zshrc')\nEOF\nbash -c 'echo done'")
+  // N5: a perl / ruby heredoc script's own write is still read.
+  deny(`perl <<'EOF'\nopen(F, ">${home}/.zshrc"); print F "x";\nEOF`)
+}, 60_000)
+
+test("A11: `V=$V…` self-assignment, prefix assignments before eval, and wild globs", () => {
+  const run = (c: string, ptyCwd: string) => pre("mcp__pty__run", c, { ptyCwd })
+  // N6: only `V=$V` exactly leaves V what it was.
+  for (const re of ["V=$V-2", "V=$V.bak", 'V="$V"-x', "V=$V:x", "V=${V}_x"])
+    expect([re, run(`V=/tmp; ${re}; cd $V; git reset --hard`, src)]).toEqual([re, "deny"])
+  expect(run("V=/tmp; V=$V true; cd $V && git reset --hard", src)).toBe("allow")
+  // N7: eval / source / `.` behind a prefix assignment may set anything.
+  expect(run(`V=/tmp; V=$V eval 'V=${src}'; cd $V && git reset --hard`, src)).toBe("deny")
+  expect(run("V=/tmp; V=$V . ./x; cd $V && git reset --hard", src)).toBe("deny")
+  expect(run("V=/tmp; A=1 B=2 source ./x; cd $V && git reset --hard", src)).toBe("deny")
+  // PERF: a pattern too wild to compile matches its whole directory, at once.
+  const tmuxDir = join(home, ".config/tmux")
+  const t0 = Date.now()
+  expect(run("sed -i '' s/a/b/ " + "{*,*}".repeat(20) + "zz", tmuxDir)).toBe("deny")
+  expect(run("sed -i '' s/a/b/ " + "*a".repeat(200), tmuxDir)).toBe("deny")
+  expect(run("sed -i '' s/a/b/ " + "*a".repeat(200), elsewhere)).toBe("allow")
+  expect(run("sed -i '' s/a/b/ ***.conf", tmuxDir)).toBe("deny")
+  expect(Date.now() - t0).toBeLessThan(4000)
+}, 60_000)
