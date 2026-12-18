@@ -346,7 +346,7 @@ count_windows() {
 pinned_count() {
     local n=0
     if [ -s "$CLOSED_HISTORY" ] && command -v jq >/dev/null 2>&1; then
-        n=$(jq -R 'fromjson? | select(type == "object" and .pinned == true) | 1' "$CLOSED_HISTORY" 2>/dev/null | wc -l | tr -d ' ')
+        n=$(jq -R 'fromjson? | select(type == "object" and .pinned == true and (((.group // "") != "" and (.group_ord // 0) != 0) | not)) | 1' "$CLOSED_HISTORY" 2>/dev/null | wc -l | tr -d ' ')
         case "$n" in ''|*[!0-9]*) n=0 ;; esac
     fi
     printf '%s' "$n"

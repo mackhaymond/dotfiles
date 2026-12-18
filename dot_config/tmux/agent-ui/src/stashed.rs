@@ -79,6 +79,10 @@ pub struct StashEntry {
     /// `wake_at`: a SNOOZED entry's wake time (epoch seconds); None when it
     /// is only stashed. snooze.sh reopens it then.
     pub wake_at: Option<i64>,
+    /// `group` / `group_ord`: a family that was parked together (closed-tabs.sh
+    /// FAMILIES); "" and 0 outside one. 0 is the family's root.
+    pub group: String,
+    pub group_ord: i64,
 }
 
 impl StashEntry {
@@ -107,6 +111,8 @@ impl StashEntry {
             // A JSON number only, as snooze.sh reads it: anything else is an
             // alarm its timer never fires, so it is not shown as snoozed.
             wake_at: n("wake_at"),
+            group: s("group"),
+            group_ord: n("group_ord").unwrap_or(0),
         })
     }
 
@@ -185,6 +191,10 @@ pub fn parse_pinned(text: &str) -> Vec<StashEntry> {
         out.retain(|o| o.id != e.id);
         out.push(e);
     }
+    // No subagent is an item (closed-tabs.sh VISIBLE_JQ): a family's members
+    // go with their root, so only the root is listed while it is there.
+    let roots: Vec<String> = out.iter().filter(|e| !e.group.is_empty() && e.group_ord == 0).map(|e| e.group.clone()).collect();
+    out.retain(|e| e.group.is_empty() || e.group_ord == 0 || !roots.contains(&e.group));
     out
 }
 
@@ -212,6 +222,11 @@ pub fn last_closed(text: &str) -> Option<Closed> {
         }
         let id = v.get("id").and_then(Value::scalar_string).filter(|id| usable_id(id))?;
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        // A subagent that closed on its own is no item and never what a bare
+        // ⌘Z reopens (closed-tabs.sh LONE_KID_JQ).
+        if !s("spawn_id").is_empty() && s("group").is_empty() {
+            return None;
+        }
         let ts = v.get("ts").and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0).map_or(0, |f| f as i64);
         let index = v.get("index").and_then(Value::as_f64).and_then(|f| u32::try_from(f as i64).ok()).unwrap_or(0);
         let title = pick_title(&s("label"), &s("desc"), &s("tool"), &s("session"), index, &s("cwd")).0;
@@ -382,6 +397,21 @@ pub(crate) mod tests {
         for name in ["2.1.341 notes", "3", "1.", "v", "2024 taxes", "v1.x"] {
             assert_eq!(t(name), name, "{name}");
         }
+    }
+
+    /// No subagent is an item: a lone one is never the last close, and a
+    /// parked family is its root alone (a member whose root is gone stays).
+    #[test]
+    fn subagents_are_no_items() {
+        let text = concat!(
+            r#"{"id":"1-1","ts":1,"label":"proj/Real tab"}"#, "\n",
+            r#"{"id":"2-2","ts":2,"label":"proj/Kid","spawn_id":"s-abc1","parent_sid":"x"}"#, "\n",
+            r#"{"id":"3-3","ts":3,"pinned":true,"group":"g1","group_ord":0}"#, "\n",
+            r#"{"id":"3-3-1","ts":3,"pinned":true,"group":"g1","group_ord":1,"spawn_id":"s-abc2"}"#, "\n",
+            r#"{"id":"4-4","ts":4,"pinned":true,"group":"g2","group_ord":2,"spawn_id":"s-abc3"}"#, "\n",
+        );
+        assert_eq!(last_closed(text).map(|c| c.id), Some("1-1".into()));
+        assert_eq!(parse_pinned(text).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["3-3", "4-4"]);
     }
 
     /// closed-tabs.sh `pick_title`, case by case.
