@@ -424,6 +424,9 @@ FULL=$(cat <<'EOF'
     "cua-driver": "user-invocable-only"
   },
   "disableAgentView": true,
+  "env": {
+    "CLAUDE_CODE_TMUX_TRUECOLOR": "1"
+  },
   "statusLine": {
     "type": "command",
     "command": "{{ .chezmoi.homeDir }}/.claude/statusline.sh",
@@ -445,7 +448,7 @@ FULL=$(cat <<'EOF'
 }
 EOF
 )
-MANAGED='["permissions","autoMode","hooks","statusLine","disableAgentView","skillOverrides"]'
+MANAGED='["permissions","autoMode","hooks","statusLine","disableAgentView","skillOverrides","env"]'
 jq -s --argjson full "$FULL" --argjson managed "$MANAGED" '
   (.[0] // {}) as $live
   | ($full | with_entries(select(.key as $k | $managed | index($k)))) as $m
