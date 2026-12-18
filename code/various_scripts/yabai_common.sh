@@ -67,7 +67,7 @@ YABAI_LABELS="terminal main school todo schedule mail calendar messages ai agent
 # Add an app HERE and every consumer picks it up. Names are yabai's `.app` field
 # (the app's display name), `|`-separated.
 YABAI_AGENT_LABEL="agent"
-YABAI_AGENT_APPS="Conductor|Claudia|OpenChamber|OpenCode|Jean|T3 Code (Alpha)|T3 Code (Beta)|Muse"
+YABAI_AGENT_APPS="Conductor|Claudia|OpenChamber|OpenCode|Jean|T3 Code (Alpha)|T3 Code (Beta)"
 
 # The same list as a yabai `rule --add app=` regex: anchored, with the literal
 # parens of names like "T3 Code (Alpha)" escaped so they aren't read as a group.

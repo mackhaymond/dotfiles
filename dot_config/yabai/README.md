@@ -114,7 +114,7 @@ These apps automatically appear on their designated space when launched. The rul
 | Messages | messages |
 | ChatGPT | ai |
 | Claude | ai (rule also carries `manage=on`; needs the patched yabai) |
-| Conductor, Claudia, OpenChamber, OpenCode, Jean, T3 Code (Alpha), T3 Code (Beta), Muse | agent |
+| Conductor, Claudia, OpenChamber, OpenCode, Jean, T3 Code (Alpha), T3 Code (Beta) | agent |
 
 **`agent` (hyper+esc) — the generic coding-agent view.** Unlike every other label,
 `agent` is not one app's home: it is a *view* that whichever coding-agent GUI is
@@ -307,7 +307,7 @@ Move the focused window to a target space and **follow focus to it** (unless pin
 - Messages → messages
 - ChatGPT → ai
 - Claude → ai
-- Conductor, Claudia, OpenChamber, OpenCode, Jean, T3 Code (Alpha), T3 Code (Beta), Muse → agent
+- Conductor, Claudia, OpenChamber, OpenCode, Jean, T3 Code (Alpha), T3 Code (Beta) → agent
 - Arc → protected on `main`/`school` (any Arc window on either is shielded; rare Little-Arc-on-home included)
 
 #### External Scratch-Work Space (`ext`)
