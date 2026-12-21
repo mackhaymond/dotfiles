@@ -119,14 +119,16 @@ past checkpoints, shrunk toward 1 and kept inside CORR_BAND.
   or tab children in agent-spawn's registry): the ETR is at least the
   largest child ETR (its latest logged ETR minus the time since, floor 0;
   a child that ended its turn is not out) plus the parent's own share
-  after them: with --until U, own x (100-U)/(100-P); without it, the
-  measured TAIL (tail_stats: the median, over finished jobs with children,
-  of the parent's active work after its last child closed, the tail_s
-  every job's done event now carries), capped at own, or own x
-  TAIL_FALLBACK_X with under TAIL_MIN_N such jobs. (Checkpoints taken
-  while children are out never teach the correction, so this did not
-  bump ETR_V.) The answer's kind says where it came from: prior, model,
-  model+pace, pace, children, blend.
+  after them: with --until U, own x (100-U)/(100-P); without it, all of
+  own (an orchestrator's own work mostly comes after its children: scored
+  2026-12-21 on 1139 checkpoints against the next hand-back, slowest child
+  + own was x0.97 per job, the old max(own, child) x1.6 low), and never
+  less than the measured TAIL (tail_stats: the median, over finished jobs
+  with children, of the parent's active work after its last child closed,
+  the tail_s every job's done event carries; used from TAIL_MIN_N jobs).
+  (Checkpoints taken while children are out never teach the correction,
+  so this did not bump ETR_V.) The answer's kind says where it came from:
+  prior, model, model+pace, pace, children, blend.
   OUTPUT. A bare `etr` prints the integer minutes on stdout (scripts feed
   it to --etr) and ONE line on stderr saying what the number is: the task
   (level, id, description, age, active time), what it came from (each
@@ -201,8 +203,8 @@ JOINED_P0 = 15.0                     # a first report past this: the task was jo
 KID_FRESH_S = 2 * 3600               # a child's ETR older than this says nothing
 TAB_KID_MAX_AGE_S = 12 * 3600        # a tab child's turn sent longer ago is not at work
 SPAWN_FINAL = ("done", "failed", "gone", "cancelled", "detached", "paused")
-TAIL_MIN_N = 8                       # finished jobs with children needed to trust the measured tail
-TAIL_FALLBACK_X = 0.25               # ... else the tail is this share of the parent's own remaining
+MILESTONE_TTL_S = 7 * 86400          # an open milestone older than this is not this tab's any more
+TAIL_MIN_N = 8                      # finished jobs with children needed to trust the measured tail
 TAIL_WALL_SKIP = ("next prompt", "next task")  # closes whose wall gap is mostly waiting on Mack
 TYPED_X = 4.0                      # typed etr anchor: outside [typed/X, typed*X] -> geometric mean
 
@@ -555,7 +557,7 @@ def _same_tab(a, b):
     return bool(a.get("win") and a.get("win") == b.get("win"))
 
 
-_FOLD = {"mack": {}, "hooked": set(), "alias": {}}  # filled by load_tasks
+_FOLD = {"mack": {}, "hooked": set(), "alias": {}, "asks": {}}  # filled by load_tasks (asks: sid -> Mack prompt times)
 NOT_MACK = {"prompt", "bg", "parent", "work", "life", "report"}  # auto_reopen whys that are not his prompt
 
 
@@ -716,13 +718,14 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
     A closing task is measured and written as done by finalize()."""
     tasks = _Tasks()
     last_of_sid = {}  # sid -> its newest jobish task (for auto_reopen)
-    _FOLD["mack"], _FOLD["hooked"], _FOLD["alias"] = {}, set(), {}
+    _FOLD["mack"], _FOLD["hooked"], _FOLD["alias"], _FOLD["asks"] = {}, set(), {}, {}
     for ev in read_jsonl(os.path.join(state_dir(), "tasks.jsonl")):
         i, e = ev.get("id"), ev.get("ev")
         if isinstance(e, str) and e.startswith("auto_") and ev.get("sid"):
             _FOLD["hooked"].add(ev["sid"])
             if _is_mack_prompt(ev):
                 _FOLD["mack"][ev["sid"]] = max(float(ev["ts"]), _FOLD["mack"].get(ev["sid"], 0.0))
+                _FOLD["asks"].setdefault(ev["sid"], []).append(float(ev["ts"]))
         if i in _FOLD["alias"] and e not in ("start", "auto_open"):
             i = _FOLD["alias"][i]  # a repeated start's id: the job it relabeled
         if e == "revive":
@@ -2094,12 +2097,24 @@ def tail_stats(tasks):
     return statistics.median(xs), len(xs)
 
 
+def asks_since(t):
+    """Mack's prompts into the task's session after it opened (it was
+    continued while still running), as a list of times. Their work was not
+    known when it opened: 26% of job checkpoints scored 2026-12-21 had one
+    arrive before the next hand-back, and no estimate can see those."""
+    if not t.get("sid") or t.get("agent_id"):
+        return []
+    t0 = float(t["ts"]) + 5  # (its own opening prompt)
+    return [x for x in _FOLD["asks"].get(t["sid"], []) if x > t0]
+
+
 def missing_features(t):
     f = t.get("features") or {}
     return [k for k in ("kind", "size") if not f.get(k)]
 
 
-ETR_FROM = {"prior": "the starting prior (it has no measured history for this yet)",
+ETR_FROM = {"prior": "the median of tasks like it, scaled by how far along it is (it was joined in progress, "
+                     "or is under a minute old)",
             "model": "the measured model for tasks like it", "pace": "your reported pace",
             "model+pace": "the measured model and your reported pace",
             "blend": "a blend with your own typed guess", "children": "its children"}
@@ -2132,23 +2147,260 @@ def etr_basis(t, tasks, ts, el, kind, kids, share, share_src, final):
         more = f" and {len(kids) - 3} more" if len(kids) > 3 else ""
         n = len(kids)
         parts.append(f"waiting on {n} child{'ren' if n > 1 else ''}: " + ", ".join(ks) + more)
-        if share > 0:
+        due = max(k["rem"] for k in kids) < 0.5
+        if share > 0 and (kind in ("children", "blend") or not due):
             parts.append(f"+ ~{fmt_min(share)} of your own work after {'they return' if n > 1 else 'it returns'}"
                          f" ({share_src})")
         if kind == "blend":
             parts.append("then blended with your own typed guess")
+        elif kind != "children" and due:
+            parts.append(f"{'they are' if n > 1 else 'it is'} due now, so the number is this {t['level']}'s own "
+                         f"remaining work, from {ETR_FROM.get(kind, kind)}")
         elif kind != "children":
-            parts.append(f"but this {t['level']}'s own remaining work is longer: the number is that, "
+            parts.append(f"but this {t['level']}'s own remaining work is longer than that, so the number is it, "
                          f"from {ETR_FROM.get(kind, kind)}")
     else:
         parts.append("from " + ETR_FROM.get(kind, kind))
+    asks = [x for x in asks_since(t) if x <= ts]
+    if asks:
+        parts.append(f"Mack added {len(asks)} ask{'s' if len(asks) > 1 else ''} since it opened (the last "
+                     f"{fmt_min(max(0.0, ts - asks[-1]) / 60)} ago): it counts the work known now, not asks to come")
     if missing_features(t):
         parts.append(f"this {t['level']} has no {'/'.join(missing_features(t))}")
+    if not t.get("agent_id"):
+        try:
+            for m in open_milestones(load_milestones(), {"sid": t.get("sid"), "win": t.get("win")}, ts)[:1]:
+                parts.append(f"for milestone {m['name']!r}: agent-time etr --for {shlex_q(m['name'])}")
+        except Exception:  # noqa: BLE001 — a damaged milestone log never costs the answer
+            pass
     return " · ".join(parts), unsized
+
+
+# ── milestones ───────────────────────────────────────────────────────────────
+# A named stretch of a tab's work ("build 11") that Mack asks about, apart
+# from the job: it can span jobs (his prompt after a hand-back opens a new
+# one), and its estimate comes from the tab's earlier milestones of the same
+# series ("build 10", "build 9"), measured like a tab's job (its turns, minus
+# waiting on Mack, sleep and pauses). Its own log, never tasks.jsonl, so
+# nothing that folds or fits tasks sees it.
+
+def milestone_log():
+    return os.path.join(state_dir(), "milestones.jsonl")
+
+
+def series_of(name):
+    """The series a milestone belongs to: its name without numbers and
+    punctuation ("Build 11" and "build #10" are both "build")."""
+    s = " ".join(re.sub(r"[^a-z]+", " ", name.lower()).split())
+    return s or " ".join(name.lower().split())
+
+
+def load_milestones():
+    ms = {}
+    for ev in read_jsonl(milestone_log()):
+        i, e = ev.get("id"), ev.get("ev")
+        if not isinstance(i, str) or not isinstance(ev.get("ts"), (int, float)):
+            continue  # (a damaged row: every reader below may trust these)
+        if e == "m_start" and isinstance(ev.get("name"), str) and isinstance(ev.get("series"), str):
+            ms[i] = {**ev, "status": "open"}
+        elif e in ("m_done", "m_drop") and i in ms and ms[i]["status"] == "open":
+            ms[i]["status"] = "done" if e == "m_done" else "dropped"
+            ms[i]["end"] = ev
+    return ms
+
+
+def _tab_of(m, me):
+    """The milestone is this tab's: the same session when both know one (a
+    window id comes back for another tab after a tmux restart), else the
+    same window."""
+    if m.get("sid") and me.get("sid"):
+        return m["sid"] == me["sid"]
+    return bool(me.get("win") and m.get("win") == me["win"])
+
+
+def open_milestones(ms, me, t_now):
+    """This tab's open milestones (one stale for a week says nothing)."""
+    return [m for m in ms.values() if m["status"] == "open" and _tab_of(m, me)
+            and t_now - float(m["ts"]) <= MILESTONE_TTL_S]
+
+
+def measure_milestone(m, t1, me=None):
+    """As a tab's job is measured: the asker's current turn (no Stop line
+    yet) counts when it is the main agent of the milestone's own tab."""
+    me = me or {}
+    turn = (me.get("turn_start") if me.get("win") and me.get("win") == m.get("win") and not me.get("agent_id")
+            else None)
+    return measure({"ts": m["ts"], "sid": m.get("sid"), "win": m.get("win"), "checks": [], "waits": []}, t1, turn)
+
+
+def took_min(m):
+    """A finished milestone's measured minutes, or None (a row without them)."""
+    a = (m.get("end") or {}).get("active_s")
+    return a / 60 if isinstance(a, (int, float)) else None
+
+
+def milestone_est(ms, m, me):
+    """(mu, sigma, n, scope, sample minutes) from finished milestones of m's
+    series: this tab's when it has two or more, else every tab's. None with
+    no finished one at all."""
+    done = [x for x in ms.values() if x["status"] == "done" and x["series"] == m["series"] and x["id"] != m["id"]
+            and isinstance((x.get("end") or {}).get("active_s"), (int, float))
+            and x["end"]["active_s"] >= TRIVIAL_S]
+    mine = [x for x in done if _tab_of(x, me)]
+    use, scope = (mine, "this tab's") if len(mine) >= 2 else (done, "every tab's")
+    if not use:
+        return None
+    ys = [math.log(max(x["end"]["active_s"] / 60, MIN_MIN)) for x in use]
+    mu = statistics.mean(ys)
+    n = len(ys)
+    s2 = statistics.variance(ys) if n >= 2 else 0.0
+    # few samples: the spread shrinks toward the prior's, as the fit's does
+    sd = math.sqrt(((n - 1) * s2 + SIGMA_N0 * SIGMA0 ** 2) / ((n - 1) + SIGMA_N0))
+    return mu, sd, n, scope, sorted(x["end"]["active_s"] / 60 for x in use)
+
+
+def _close_milestone(m, ts, me, how="m_done"):
+    ev = {"ev": how, "id": m["id"], "ts": round(ts, 1)}
+    if how == "m_done":
+        r = measure_milestone(m, ts, me)
+        ev.update({k: v for k, v in r.items() if k != "iv"})
+    append_milestone(ev)
+    return ev
+
+
+def append_milestone(ev):
+    d = state_dir()
+    os.makedirs(d, exist_ok=True)
+    p = milestone_log()
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(ev) + "\n")
+
+
+def cmd_milestone(a):
+    me = ident(a)
+    ts = now()
+    ms = load_milestones()
+    mine = open_milestones(ms, me, ts)
+    if a.list:
+        rows = sorted((m for m in ms.values() if _tab_of(m, me)), key=lambda m: m["ts"])[-20:]
+        if not rows:
+            print("no milestones for this tab")
+        for m in rows:
+            took = ((f"{fmt_min(took_min(m))} active" if took_min(m) is not None else "done, not measured")
+                    if m["status"] == "done"
+                    else f"{fmt_min(measure_milestone(m, ts, me)['active_s'] / 60)} so far" if m["status"] == "open"
+                    else "dropped")
+            print(f"{m['id']}  {m['status']:7} {m['name'][:50]!r:52} {took}")
+        return
+    if not (a.name or a.done or a.drop):
+        if not mine:
+            print("no open milestone in this tab (start one: agent-time milestone \"<name>\")")
+        for m in mine:
+            print(f"{m['id']} milestone {m['name']!r} open, {fmt_min(measure_milestone(m, ts, me)['active_s'] / 60)} "
+                  f"active so far (agent-time etr --for {shlex_q(m['name'])})")
+        return
+    if me.get("agent_id"):
+        # A subagent shares its tab's window and session: a milestone is the
+        # tab's own, so only the main agent starts and finishes one.
+        die(2, "a subagent cannot start or finish its tab's milestone (agent-time etr --for NAME reads it)")
+    if not (me.get("sid") or me.get("win")):
+        die(2, "no tab to keep a milestone for (no tmux window or session found)")
+    if (a.done or a.drop) and not mine:
+        die(1, "no open milestone in this tab")
+    closed = []
+    for m in mine:
+        if a.done or a.drop or a.name:
+            closed.append((m, _close_milestone(m, ts, me, "m_drop" if a.drop else "m_done")))
+    for m, ev in closed:
+        what = "dropped" if a.drop else f"done: {fmt_min(ev['active_s'] / 60)} active"
+        print(f"milestone {m['name']!r} {what}", file=sys.stderr if a.name else sys.stdout)
+    if not a.name:
+        return
+    name = " ".join(a.name)[:120]
+    m = {"ev": "m_start", "id": "m" + secrets.token_hex(4), "ts": round(ts, 1), "name": name,
+         "series": series_of(a.series or name), "sid": me.get("sid"), "win": me.get("win")}
+    append_milestone(m)
+    m["status"] = "open"
+    e = milestone_est(load_milestones(), m, me)  # (re-read: the one just finished is history now)
+    if e:
+        mu, sd, n, scope, xs = e
+        q = quartiles(xs)
+        print(f"{m['id']} milestone {name!r} (series {m['series']!r}): ~{fmt_min(math.exp(mu))} by {scope} "
+              f"{n} earlier one{'s' if n > 1 else ''} (they took {fmt_min(q[0])}-{fmt_min(q[2])}). "
+              f"Ask with: agent-time etr --for {shlex_q(name)}")
+    else:
+        print(f"{m['id']} milestone {name!r} (series {m['series']!r}): the first of its series, so no measured "
+              f"basis yet; it is measured when you start the next one or run: agent-time milestone --done")
+
+
+def quartiles(xs):
+    """(p25, p50, p75) of the sample, never outside its range (two samples
+    are common: the exclusive method would extrapolate past both)."""
+    if len(xs) < 2:
+        return [xs[0]] * 3
+    return statistics.quantiles(xs, n=4, method="inclusive")
+
+
+def shlex_q(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def find_milestone(ms, me, name, t_now):
+    """The tab's milestone a name means: an open one by name, else by series,
+    else the newest of this tab with that name (it may be done)."""
+    want, ser = " ".join(name.lower().split()), series_of(name)
+    mine = open_milestones(ms, me, t_now)
+    for pick in ([m for m in mine if " ".join(m["name"].lower().split()) == want],
+                 [m for m in mine if m["series"] == ser],
+                 [m for m in ms.values() if m["status"] != "open" and _tab_of(m, me)
+                  and " ".join(m["name"].lower().split()) == want]):
+        if pick:
+            return max(pick, key=lambda m: m["ts"])
+    return None
+
+
+def milestone_etr(a, me):
+    ts = now()
+    ms = load_milestones()
+    m = find_milestone(ms, me, a.for_, ts)
+    if m is None:
+        die(1, f"no milestone {a.for_!r} in this tab: start one with agent-time milestone {shlex_q(a.for_)} "
+               f"(agent-time milestone --list shows this tab's)")
+    if m["status"] != "open":
+        took = f", {fmt_min(took_min(m))} active" if took_min(m) is not None else ""
+        die(1, f"milestone {m['name']!r} is {m['status']}{took}")
+    el = measure_milestone(m, ts, me)["active_s"] / 60
+    e = milestone_est(ms, m, me)
+    if e:
+        mu, sd, n, scope, xs = e
+        rem = cond_mean_remaining(mu, sd, el)
+        q = quartiles(xs)
+        basis = (f"~{max(1, round(rem))} min left · milestone {m['name']!r}, {fmt_min(el)} active so far · "
+                 f"from {scope} {n} earlier {m['series']!r} milestone{'s' if n > 1 else ''} (they took "
+                 f"{fmt_min(q[0])}-{fmt_min(q[2])}, median {fmt_min(q[1])})")
+        if el > q[2]:
+            basis += " · already past most of them, so the estimate grows with the time it takes"
+    else:
+        # no finished one of its series: the median job's, said plainly
+        p = predict(fitted(load_tasks(finalize_budget=0)), keys_for("job", None, None), "job")
+        rem = cond_mean_remaining(p["mu"], p["sigma"], el)
+        n, basis = 0, (f"~{max(1, round(rem))} min left · milestone {m['name']!r}, {fmt_min(el)} active so far · "
+                       f"a guess: no earlier {m['series']!r} milestone has finished, so this is a median job's "
+                       f"time; it is measured from the next one on")
+    if a.json:
+        print(json.dumps({"id": m["id"], "milestone": m["name"], "series": m["series"], "etr": round(rem, 1),
+                          "elapsed": round(el, 1), "n": n, "basis": basis}))
+    else:
+        print(max(1, round(rem)))
+        if not a.quiet:
+            print(f"agent-time: {basis}", file=sys.stderr)
 
 
 def cmd_etr(a):
     me = ident(a)
+    if getattr(a, "for_", None):
+        return milestone_etr(a, me)
     own_sid = me.get("sid") if (a.log and not me.get("agent_id")) else None
     # A bare query writes nothing at all (no finalize either).
     SLEEP_TIMEOUT[0] = ETR_SLEEP_TIMEOUT_S  # the progress tool waits ~450 ms for the whole answer
@@ -2193,14 +2445,16 @@ def cmd_etr(a):
             share = own * (100 - a.until) / max(100 - p, 1.0) if a.until > p else 0.0
             share_src = "from your until"
         else:
-            # No until: the parent's own work after its children return is
-            # what such tails measured in finished jobs (never more than its
-            # own remaining), else a fixed fraction of its own remaining.
+            # No until: the parent's own remaining comes AFTER its children
+            # (scored on 1139 checkpoints against the next hand-back,
+            # 2026-12-21: slowest child + own fit at x0.97 per job, where
+            # max(own, child) ran x1.6 low), and never less than the tail
+            # finished jobs measured after their last child came back.
             med, n = tail_stats(tasks)
-            if n >= TAIL_MIN_N:
-                share, share_src = min(own, med), f"median of {n} finished jobs"
+            if n >= TAIL_MIN_N and med > own:
+                share, share_src = med, f"at least the median tail of {n} finished jobs"
             else:
-                share, share_src = own * TAIL_FALLBACK_X, "a guess: too few finished jobs to measure"
+                share, share_src = own, "its own remaining, which mostly comes after its children"
         final = max(own, max(k["rem"] for k in kids) + share)
     ev = {"ev": "etr", "id": t["id"], "ts": round(ts, 1), "pct": a.pct, "elapsed": round(el, 2),
           "pred": round(final, 2), "raw": round(raw, 2), "model": round(r_model, 2), "corr": round(corr, 3),
@@ -2230,7 +2484,7 @@ def cmd_etr(a):
     if a.json:
         out = {"id": t["id"], "etr": round(final, 1), "elapsed": round(el, 1), "model": round(r_model, 1),
                "corr": round(corr, 3), "corr_n": ncorr, "own": round(own, 1), "kind": ev["kind"],
-               "basis": basis, "unsized": unsized}
+               "basis": basis, "unsized": unsized, "asks": len([x for x in asks_since(t) if x <= ts])}
         if kids:
             out["kids"] = ev["kids"]
             out["after_kids"] = round(share, 1)
@@ -2611,6 +2865,15 @@ def main(argv=None):
                    help="record this as a checkpoint of the task (the progress tool passes it; a bare query does not)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--quiet", action="store_true", help="only the number: no line on stderr saying what it is")
+    p.add_argument("--for", dest="for_", metavar="MILESTONE",
+                   help="minutes left on this tab's milestone of that name (see `milestone`), from earlier ones like it")
+    who(p)
+    p = sub.add_parser("milestone", help="name what this tab is working toward now (\"build 11\"), for etr --for")
+    p.add_argument("name", nargs="*", help="its name; starting one finishes this tab's open one")
+    p.add_argument("--series", help="the series it belongs to (default: the name without numbers)")
+    p.add_argument("--done", action="store_true", help="finish this tab's open milestone (measured)")
+    p.add_argument("--drop", action="store_true", help="drop this tab's open milestone (never measured)")
+    p.add_argument("--list", action="store_true", help="this tab's milestones")
     who(p)
     p = sub.add_parser("done", help="mark done; the time is measured")
     p.add_argument("id", nargs="?")
@@ -2631,7 +2894,7 @@ def main(argv=None):
     if a.cmd == "etr" and a.pct is not None and not 0 <= a.pct <= 99:
         die(2, "--pct must be 0-99")
     {"estimate": cmd_estimate, "start": cmd_start, "etr": cmd_etr, "done": cmd_done, "abandon": cmd_abandon,
-     "list": cmd_list, "stats": cmd_stats, "backfill": cmd_backfill}[a.cmd](a)
+     "list": cmd_list, "stats": cmd_stats, "backfill": cmd_backfill, "milestone": cmd_milestone}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ Numbers come from `agent-time`, never from your head. Every ask from Mack
 opens a job and every subagent run a unit, automatically; the time each took
 is measured (waiting on Mack, laptop sleep and pause-key pauses cut out) and every finished
 task refits the model. The progress tool already takes its ETR from it.
-Agents' own typed ETRs ran ~4.5x long here (Dec 2026).
+Agents' own typed ETRs ran ~2x long here (Dec 2026: actual remaining was
+x0.48 the typed number, median).
 
 ## Describe your task (once, first batch, anything over a few minutes)
 
@@ -34,6 +35,30 @@ agent-time start "<what>" --kind K --size S [--agents N]
   unit (`agent-time done` closes one early, if you want the record now). A
   subagent stopped without a SubagentStop (TaskStop, killed at a pause) is
   dropped from the data once its transcript has been quiet 30 awake minutes.
+
+## "When will X be done?" (minutes left, now)
+
+- **This tab's whole hand-back:** `agent-time etr` prints the minutes on
+  stdout and ONE line on stderr saying what they are: which job (id,
+  description, age, active time), what the number came from (each subagent
+  or tab child out and its minutes left, plus your own remaining work after
+  they return), how many asks Mack added since the job opened (their work is
+  in the number only once you know it; no estimate sees asks to come), and
+  whether the job is undescribed. Read that line before you quote the
+  number; never quote it bare. `--quiet` drops the line, `--json` carries it
+  as `basis`.
+- **A named goal inside a long tab** ("build 11 on the phone", "deploy 3"),
+  above all one you repeat: when you START working toward it, run
+  `agent-time milestone "build 11"`. Starting the next one finishes the last
+  (measured like the tab's job: its turns, minus waiting on Mack, sleep and
+  pauses), `--done` finishes it, `--drop` drops it, `--list` shows the tab's.
+  Then `agent-time etr --for "build 11"` answers from the tab's earlier
+  milestones of the same series ("build 9", "build 10": the name without
+  numbers, or `--series`), else every tab's. The first of a series says it
+  is a guess; it is measured from then on. Milestones span jobs (Mack's
+  prompt after a hand-back opens a new job, not a new milestone). They are
+  the tab's: only its main agent starts or finishes one (a subagent is
+  refused, exit 2); anyone in the tab can read one with `etr --for`.
 
 ## Sizing a plan
 

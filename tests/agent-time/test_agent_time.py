@@ -1618,25 +1618,26 @@ class ExplainedEtr(Base):
         self.assertIn("after_kids", e)
         self.assertAlmostEqual(self.last_etr_event()["after_kids"], e["after_kids"], delta=0.06)
 
-    def test_no_until_and_no_history_adds_a_share_of_our_own_remaining(self):
+    def test_no_until_counts_all_our_own_remaining_after_the_child(self):
         self.child_out()
         e = self.etr(40, 660)
         own = self.P50 * 0.6  # joined at 40%
-        self.assertAlmostEqual(e["after_kids"], own * AT.TAIL_FALLBACK_X, delta=0.2)
-        self.assertAlmostEqual(e["etr"], 19 + own * AT.TAIL_FALLBACK_X, delta=0.2)
-        self.assertIn("too few finished jobs", e["basis"])
+        self.assertAlmostEqual(e["after_kids"], own, delta=0.2)
+        self.assertAlmostEqual(e["etr"], 19 + own, delta=0.2)
+        self.assertEqual(e["kind"], "children")
+        self.assertIn("own remaining, which mostly comes after its children", e["basis"])
 
-    def test_no_until_uses_the_measured_tail_of_finished_jobs(self):
+    def test_the_measured_tail_is_a_floor_under_our_own_remaining(self):
         for i in range(AT.TAIL_MIN_N):
             base = -200000 + i * 5000
             self.hook(ev="auto_open", id=f"aH{i}", ts=base, level="job", sid=f"H{i}")
-            self.hook(ev="done", id=f"aH{i}", ts=base + 900, auto=True, why="stop", active_s=900, trivial=False,
-                      tail_s=120 + i)
+            self.hook(ev="done", id=f"aH{i}", ts=base + 3600, auto=True, why="stop", active_s=3600, trivial=False,
+                      tail_s=1800 + i)
         self.child_out()
-        e = self.etr(40, 660)
-        self.assertAlmostEqual(e["after_kids"], 2.06, delta=0.05)  # median of 120..127 s
-        self.assertAlmostEqual(e["etr"], 19 + 2.06, delta=0.1)
-        self.assertIn(f"median of {AT.TAIL_MIN_N} finished jobs", e["basis"])
+        e = self.etr(40, 660)  # own is 15: the 30 min tail is more
+        self.assertAlmostEqual(e["after_kids"], 30.06, delta=0.05)  # median of 1800..1807 s
+        self.assertAlmostEqual(e["etr"], 19 + 30.06, delta=0.1)
+        self.assertIn(f"median tail of {AT.TAIL_MIN_N} finished jobs", e["basis"])
 
     def test_until_keeps_its_formula(self):
         self.child_out()
@@ -1655,10 +1656,18 @@ class ExplainedEtr(Base):
 
     def test_the_basis_says_when_our_own_remaining_sets_the_number(self):
         self.child_out()
-        self.add(self.plog, [{"ts": T + 650, "sid": "S1", "agent_id": "k1", "pct": 95, "etr": 0.5, "relayed": True}])
-        e = self.etr(5, 660)  # early: our own remaining dwarfs the child's half minute
+        self.add(self.plog, [{"ts": T + 650, "sid": "S1", "agent_id": "k1", "pct": 99, "etr": 0, "relayed": True}])
+        e = self.etr(5, 660)  # the child is about to land: the number is our own remaining
         self.assertNotEqual(e["kind"], "children")
-        self.assertIn("own remaining work is longer", e["basis"])
+        self.assertIn("it is due now, so the number is this job's own remaining work", e["basis"])
+        self.assertNotIn("after it returns", e["basis"])  # (no contradiction: the share is not added)
+
+    def test_with_until_a_child_still_out_is_not_called_due(self):
+        self.child_out()
+        e = self.etr(10, 660, "--until", "90")  # own 22.5, share 2.5: 19 + 2.5 < own
+        self.assertNotEqual(e["kind"], "children")
+        self.assertIn("own remaining work is longer than that", e["basis"])
+        self.assertNotIn("due now", e["basis"])
 
     def test_a_described_task_is_not_unsized(self):
         self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
@@ -1668,6 +1677,140 @@ class ExplainedEtr(Base):
         e = self.etr(20, 120)
         self.assertFalse(e["unsized"])
         self.assertNotIn("has no", e["basis"])
+
+
+    def test_the_basis_counts_macks_asks_since_the_job_opened(self):
+        # his prompts that continued the running job: said, not predicted
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.assertEqual(self.etr(10, 60)["asks"], 0)
+        self.hook(ev="auto_continue", ts=300, sid="S1", why=["working"])
+        self.hook(ev="auto_continue", ts=500, sid="S2", why=["working"])  # another tab's
+        e = self.etr(30, 600)
+        self.assertEqual(e["asks"], 1)
+        self.assertIn("Mack added 1 ask since it opened (the last 5m ago)", e["basis"])
+        self.assertIn("Mack added 1 ask", self.bare(at=600).stderr)
+
+
+class Milestones(Base):
+    """2026-12-21: "when is build 11 on the phone?" A tab names what it is
+    working toward; earlier ones of the series are the measured basis."""
+
+    def ms(self, *args, at=0, me=None, expect=0):
+        return self.run_at("milestone", *args, at=at, me=me, expect=expect)
+
+    def for_(self, name, at, me=None, expect=0):
+        return self.run_at("etr", "--for", name, at=at, me=me, log=False, expect=expect)
+
+    def test_series_drop_numbers_and_punctuation(self):
+        self.assertEqual(AT.series_of("Build 11"), "build")
+        self.assertEqual(AT.series_of("build #10"), "build")
+        self.assertEqual(AT.series_of("phone build 9 (TestFlight)"), "phone build testflight")
+        self.assertEqual(AT.series_of("11"), "11")
+
+    def test_a_series_answers_from_its_earlier_milestones(self):
+        self.ms("build 9", at=0)
+        self.ms("build 10", at=1800)    # finishes build 9: 30 min
+        r = self.ms("build 11", at=4800)  # finishes build 10: 50 min
+        self.assertIn("milestone 'build 10' done: 50m active", r.stderr)
+        self.assertIn("series 'build'", r.stdout)
+        self.assertIn("this tab's 2 earlier ones", r.stdout)
+        j = json.loads(self.run_at("etr", "--for", "build 11", "--json", at=5400, log=False).stdout)
+        self.assertEqual((j["n"], j["elapsed"], j["series"]), (2, 10.0, "build"))
+        mu = (math.log(30) + math.log(50)) / 2
+        self.assertLess(j["etr"], 60)
+        self.assertGreater(j["etr"], math.exp(mu) - 10 - 15)
+        r = self.for_("build 11", at=5400)
+        self.assertRegex(r.stdout, r"^\d+\n$")
+        self.assertIn("from this tab's 2 earlier 'build' milestones", r.stderr)
+        # a series name finds the open one too
+        self.assertEqual(self.for_("build", at=5400).stdout, r.stdout)
+
+    def test_done_drop_list_and_the_first_of_a_series(self):
+        r = self.for_("deploy 1", at=0, expect=1)
+        self.assertIn("no milestone 'deploy 1'", r.stderr)
+        self.ms("deploy 1", at=0)
+        r = self.for_("deploy 1", at=600)
+        self.assertIn("a guess: no earlier 'deploy' milestone has finished", r.stderr)
+        self.assertIn("done: 20m active", self.ms("--done", at=1200).stdout)
+        self.assertIn("is done, 20m active", self.for_("deploy 1", at=1300, expect=1).stderr)
+        self.ms("deploy 2", at=1400)
+        self.assertIn("dropped", self.ms("--drop", at=1500).stdout)
+        self.ms("--done", at=1600, expect=1)  # nothing open
+        out = self.ms("--list", at=1700).stdout
+        self.assertRegex(out, r"done\s+'deploy 1'\s+20m active")
+        self.assertRegex(out, r"dropped\s+'deploy 2'")
+        # a dropped one is no history: deploy 3's basis is deploy 1 alone
+        self.ms("deploy 3", at=1800)
+        self.assertIn("every tab's 1 earlier 'deploy' milestone ", self.for_("deploy 3", at=1900).stderr)
+        self.assertIn("'deploy 3' open", self.ms(at=1950).stdout)
+
+    def test_tabs_keep_their_own_but_share_history(self):
+        other = {"win": "@2", "sid": "S2", "harness": "claude"}
+        self.ms("build 1", at=0)
+        self.ms("build 2", at=1200)
+        self.for_("build 2", at=1300, me=other, expect=1)  # not that tab's
+        r = self.ms("build 1", at=1300, me=other)
+        self.assertIn("every tab's 1 earlier one", r.stdout)
+        self.assertIn("open", self.ms(at=1400).stdout)  # @1's build 2 is still open
+        self.assertIn("'build 2'", self.ms(at=1400).stdout)
+
+    def test_only_the_main_agent_of_a_tab_writes_its_milestones(self):
+        self.ms("build 1", at=0)
+        sub = {**self.me, "agent_id": "k1"}
+        r = self.ms("build 2", at=60, me=sub, expect=2)
+        self.assertIn("a subagent cannot", r.stderr)
+        self.ms("--done", at=60, me=sub, expect=2)
+        self.assertIn("'build 1' open", self.ms(at=70).stdout)  # untouched
+        self.for_("build 1", at=80, me=sub)                    # reading is fine
+        r = self.ms("x 1", at=90, me={"harness": "claude"}, expect=2)
+        self.assertIn("no tab", r.stderr)
+
+    def test_a_week_old_open_milestone_is_not_answered_from(self):
+        self.ms("build 1", at=0)
+        r = self.for_("build 1", at=AT.MILESTONE_TTL_S + 60, expect=1)
+        self.assertIn("no milestone 'build 1'", r.stderr)
+
+    def test_a_restarted_server_reusing_a_window_id_is_another_tab(self):
+        self.ms("build 1", at=0)  # @1, S1
+        new = {"win": "@1", "sid": "S9", "harness": "claude"}
+        self.assertIn("no open milestone", self.ms(at=60, me=new).stdout)
+        self.ms("build 7", at=60, me=new)  # does not finish S1's build 1
+        self.assertIn("'build 1' open", self.ms(at=70).stdout)
+
+    def test_two_samples_quote_their_own_range(self):
+        self.assertEqual(AT.quartiles([20.0, 100.0]), [40.0, 60.0, 80.0])
+        self.assertEqual(AT.quartiles([7.0]), [7.0, 7.0, 7.0])
+
+    def test_a_damaged_milestone_log_never_costs_an_etr(self):
+        Auto.hook(self, ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "milestones.jsonl"), "w") as f:
+            f.write('{"ev": "m_start", "id": [1], "ts": null}\n{"ev": "m_start", "id": "m1", "ts": 5, "name": 3}\n'
+                    'not json\n[1, 2]\n')
+        e = self.j("etr", "--pct", "20", at=300)
+        self.assertIn("job aJ", e["basis"])
+        self.assertIn("no milestones", self.ms("--list", at=300).stdout)
+        # a done row without its measurement (hand-edited) is listed, not a crash
+        with open(os.path.join(self.state, "milestones.jsonl"), "a") as f:
+            f.write(json.dumps({"ev": "m_start", "id": "m2", "ts": T, "name": "b 1", "series": "b",
+                                "sid": "S1", "win": "@1"}) + "\n" + json.dumps({"ev": "m_done", "id": "m2", "ts": T + 9}) + "\n")
+        self.assertIn("done, not measured", self.ms("--list", at=400).stdout)
+        self.assertIn("is done", self.for_("b 1", at=400, expect=1).stderr)
+
+    def test_the_current_turn_counts_toward_a_milestone(self):
+        # turn 1 [0, 300] (Mack's), a 20 min wait, then the current turn from 1500, no Stop yet
+        self.turn(0, 300)
+        self.ms("build 1", at=10)
+        me = {**self.me, "turn_start": T + 1500}
+        r = self.ms("build 2", at=2700, me=me)
+        self.assertIn("'build 1' done: 25m active", r.stderr)  # 290 s + 1200 s, not the wait
+
+    def test_milestones_stay_out_of_the_task_log_and_show_in_a_bare_etr(self):
+        Auto.hook(self, ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.ms("ship it 1", at=10)
+        r = self.run_at("etr", "--pct", "20", at=300, log=False)
+        self.assertIn("for milestone 'ship it 1': agent-time etr --for 'ship it 1'", r.stderr)
+        self.assertFalse(any(x["ev"].startswith("m_") for x in self.events()))
 
 
 class Tails(unittest.TestCase):

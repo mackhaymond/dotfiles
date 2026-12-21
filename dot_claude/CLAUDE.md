@@ -205,6 +205,13 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
     10-30 / 30-80 / 80-150 / 150+). If Mack drops or redirects it:
     `agent-time abandon --reason "<why>"`. Nothing to do at the end. For
     any "how long" or plan, load `agent-time-estimate`.
+  - **Mack asks "when will X be done?"** Answer from `agent-time etr`
+    (its stderr line says which job the minutes cover and what they come
+    from: read it, never quote a bare number). For a named goal in a long
+    tab, above all a repeated one ("build 11"), run `agent-time milestone
+    "build 11"` when you start toward it and answer with `agent-time etr
+    --for "build 11"` (measured from the tab's earlier "build" milestones).
+    Main agent only: a subagent reads a milestone, never starts one.
   - **Main agent:** the % is for the WHOLE task; while subagents or tab
     children are out, pass `until` = where you'll be when they're back.
     Restate the tab's % when a "Subagent progress" note or
