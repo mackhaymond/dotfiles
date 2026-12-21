@@ -183,7 +183,14 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   still out (that finish already notifies him). Main agent only: a
   subagent or workflow agent (a tab child counts as a subagent) never runs
   it; it reports to its orchestrator, which decides.
-- **Report % done (every agent).** `progress(pct, label)`: pct 0-99 (never
+- **% done is automatic.** Every tab's row gets its % and ETR from
+  agent-time by itself (the global window option `@agent_progress_auto 1`);
+  a hook line on Mack's prompt says `This tab reports progress
+  automatically`. With that line, call `progress()` only to correct a
+  number that is clearly wrong; no reminders come, and subagents report
+  nothing. WITHOUT that line (Codex, a tab set to `@agent_progress_auto 0`,
+  no tmux MCP), report by hand as below.
+  By hand: `progress(pct, label)`: pct 0-99 (never
   100), label a few words. You don't type the ETR: agent-time tracks every
   task (Mack's ask opens a job, each subagent run a unit; time is measured,
   not typed) and the tool's reply says which ETR it used. Pass `etr=<min>`

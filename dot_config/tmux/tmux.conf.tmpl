@@ -111,6 +111,12 @@ bind R new-window -a -c "#{pane_current_path}" \; kill-window -t -
 # (falls back to claude, with a toast, for an agent with no hooks or not
 # installed). Desk tabs, ⌘⇧R's picker and route follow the same option.
 set -g @agent_default_other '#{&&:#{!=:#{@agent_default},},#{!=:#{@agent_default},claude}}'
+# AUTOMATIC PROGRESS for every tab: tmux-mcp reads `#{@agent_progress_auto}`
+# per window (server.ts, AUTO_OPT), and a window with no value of its own
+# inherits this one. Such a tab's % and ETR come from agent-time, with no
+# reminders to the agent. One tab back to manual:
+# `tmux set -w -t <window> @agent_progress_auto 0`.
+set -gw @agent_progress_auto 1
 source-file -F "#{d:current_file}/agent-birth.conf"
 bind k if -F "#{E:@agent_default_other}" { run-shell -b '#{?@launch_sh,#{@launch_sh},#{HOME}/.config/tmux/scripts/agent-launch.sh} go-default "#{client_name}" "#{pane_id}" >/dev/null 2>&1 || true' } { new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude ; run-shell -C "#{?@agent_birth,#{@agent_birth} claude,}" }
 
