@@ -23,6 +23,7 @@ A fetch or model failure keeps what that provider had and retries in an hour.
 import datetime as dt
 import hashlib
 import html
+import http.client
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,7 @@ CACHE = HOME / '.cache/codexbar-tmux'
 OUT = CACHE / 'usage-events.json'
 MARKER = CACHE / 'usage-events.synced'
 EVERY, RETRY = 6 * 3600, 3600
+KEEP = 8 * 86400                  # past its end: a week it partly covered is still open
 VERSION = 1                       # bump to have every page read again
 
 HELP = 'https://support.claude.com'
@@ -114,7 +116,9 @@ def claude_pages(known):
     if not listed:
         raise ValueError('the help centre search lists no articles')
     pages = {}
-    for url in sorted({HELP + s for s in slugs} | known)[:8]:
+    # The newest articles (highest ids) when there are too many to read.
+    new = sorted({HELP + s for s in slugs} - known, key=lambda u: int(re.search(r'/(\d+)-', u)[1]), reverse=True)
+    for url in sorted(known) + new[:8]:
         try:
             pages[url] = text_of(fetch(url))[:20000]
         except urllib.error.HTTPError as e:
@@ -200,14 +204,14 @@ def check(event):
 def sync(old, now, log):
     """The new file's content, and whether every provider was read."""
     read = dict(old.get('read') or {})
-    kept = [e for e in old.get('events') or [] if epoch(e['until']) > now]
+    kept = [e for e in old.get('events') or [] if epoch(e['until']) > now - KEEP]
     events, skipped, complete, pages_now = [], [], True, set()
     for provider, (product, pages_of, plan_of) in PROVIDERS.items():
         mine = [e for e in kept if e['provider'] == provider]
         try:
             plan = plan_of()
             found, passed = [], []
-            for url, text in pages_of({e['source'] for e in mine}).items():
+            for url, text in pages_of({e['source'] for e in mine if epoch(e['until']) > now}).items():
                 key = hashlib.sha256(f'{VERSION}\0{plan}\0{text}'.encode()).hexdigest()
                 if (read.get(url) or {}).get('key') != key:
                     answer = extract(product, plan, text) if text.strip() else []
@@ -216,16 +220,22 @@ def sync(old, now, log):
                 pages_now.add(url)
                 for e in read[url]['answer']:
                     cost, why = check(e)
-                    if why != 'unreadable' and epoch(e['until']) <= now:
+                    if why != 'unreadable' and epoch(e['until']) <= now - KEEP:
                         continue
                     row = {'provider': provider, 'from': e.get('from'), 'until': e.get('until'), 'source': url}
                     if why:
                         passed.append(dict(row, why=why))
                     else:
                         found.append(dict(row, cost=cost, label=f"{e['usage_multiplier']:g}× usage"))
+            # One that has ended happened, whatever its page says by now (or if
+            # it is gone), unless the page now gives it other dates.
+            found += [e for e in mine if epoch(e['until']) <= now
+                      and not any(epoch(f['from']) < epoch(e['until']) and epoch(e['from']) < epoch(f['until'])
+                                  for f in found)]
             events += found
             skipped += passed
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                http.client.HTTPException, subprocess.SubprocessError) as e:
             log(f'{provider}: kept as it was: {type(e).__name__}: {str(e)[:200]}')
             events += mine
             pages_now |= set(read)

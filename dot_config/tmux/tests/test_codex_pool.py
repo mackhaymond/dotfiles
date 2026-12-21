@@ -1390,5 +1390,29 @@ show_codex_cli 0
         self.assertIn("\U0010C101", out)
 
 
+class UsageEventPaceTests(unittest.TestCase):
+    """codex-pool's own pace weighs the usage events the publisher lists."""
+
+    def pace(self, usage):
+        code = ("import importlib.machinery, importlib.util, sys\n"
+                "l = importlib.machinery.SourceFileLoader('cp', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('cp', l)); l.exec_module(m)\n"
+                "print(m.pace(40, 10080, 1000000 + 302400, 1000000, m.usage_rates()))")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "usage.json"
+            path.write_text(usage)
+            r = subprocess.run([sys.executable, "-B", "-c", code, str(POOL)], capture_output=True, text=True,
+                               timeout=30, env=dict(os.environ, CODEX_POOL_USAGE=str(path), CODEX_POOL_HOME=d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return int(r.stdout)
+
+    def test_pace(self):
+        def usage(rates):
+            return json.dumps({"providers": {"codex": {"session_pace": None, "weekly_pace": {"rates": rates}}}})
+        self.assertEqual(self.pace(usage([{"from": 1, "until": 1000000, "cost": 0.5}])), 7)
+        for plain in ("", "{}", usage([]), usage(None), usage([{"from": 1}]), usage([3])):
+            self.assertEqual(self.pace(plain), -10, plain)
+
+
 if __name__ == "__main__":
     unittest.main()

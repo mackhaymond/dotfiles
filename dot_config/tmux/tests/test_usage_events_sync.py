@@ -1,4 +1,5 @@
 """usage-events-sync.py: finding one-off usage events. No network, no model."""
+import http.client
 import importlib.util
 import json
 from pathlib import Path
@@ -64,6 +65,7 @@ class SyncTests(unittest.TestCase):
     def test_failures_keep_what_was_known(self):
         new, _ = self.run_sync()
         for attr, broken in (('search', urllib.error.URLError('down')), ('search', '<html>blocked</html>'),
+                             ('search', http.client.IncompleteRead(b'')),
                              ('article', urllib.error.HTTPError(URL, 503, 'x', {}, None))):
             good = getattr(self, attr)
             setattr(self, attr, broken)
@@ -81,7 +83,14 @@ class SyncTests(unittest.TestCase):
         self.article = urllib.error.HTTPError(URL, 404, 'x', {}, None)
         self.assertEqual(self.run_sync(new)[0]['events'], [])
         self.setUp()
-        self.assertEqual(self.run_sync(new, now=sync.epoch(GOOD['until']))[0]['events'], [])
+        # Over, but a week it partly covered is still open: kept 8 days, even
+        # when its page is gone or no longer lists it.
+        end = sync.epoch(GOOD['until'])
+        for article, answer in (('Updated today Usage goes twice as far', [GOOD]), ('offer over', []),
+                                (urllib.error.HTTPError(URL, 404, 'x', {}, None), [])):
+            self.article, self.answer = article, answer
+            self.assertEqual(self.run_sync(new, now=end + 7 * 86400)[0]['events'], new['events'])
+            self.assertEqual(self.run_sync(new, now=end + 8 * 86400)[0]['events'], [])
 
     def test_answers_are_checked(self):
         for change, why in (({'usage_multiplier': 1}, 'not a plausible multiplier'),

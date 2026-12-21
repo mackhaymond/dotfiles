@@ -655,14 +655,36 @@ def free_at(p, key, t):
     return best
 
 
-def pace(used, mins, resets_at, t):
+def usage_rates():
+    """Codex's one-off usage events, as codexbar-usage-status.sh published them
+    (its "One-off usage events" block has the contract): [(from, until, cost)]."""
+    try:
+        with open(USAGE) as f:
+            block = json.load(f)["providers"]["codex"]
+        for fam in ("session", "weekly", "scoped"):
+            rows = (block.get(fam + "_pace") or {}).get("rates")
+            if rows:
+                return [(r["from"], r["until"], r["cost"]) for r in rows
+                        if all(is_num(r[k]) for k in ("from", "until", "cost")) and r["cost"] > 0]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return []
+
+
+def effort(rates, a, b):
+    """[a, b] in seconds of normally priced work: b - a with no event."""
+    return (b - a) + sum((c - 1) * max(0, min(u, b) - max(f, a)) for f, u, c in rates)
+
+
+def pace(used, mins, resets_at, t, rates=()):
     if not (is_num(used) and is_num(mins) and is_num(resets_at)) or mins <= 0:
         return None
     total = mins * 60.0
     left = resets_at - t
     if left <= 0 or left > total:
         return None
-    expected = (total - left) / total * 100.0
+    start = resets_at - total
+    expected = effort(rates, start, t) / effort(rates, start, resets_at) * 100.0
     return int(round(used - expected))
 
 
@@ -703,6 +725,7 @@ def build_view(p, live, t):
     if live_key and live_key not in known_keys:
         rows.append((None, {"key": live_key, "email": live["email"], "plan": live["plan"], "reserve": None}))
     accounts = []
+    rates = usage_rates()
     for name, meta in rows:
         key = meta.get("key")
         r = p["readings"].get(key) or {}
@@ -713,7 +736,7 @@ def build_view(p, live, t):
             wins.append({"window_minutes": int(m), "label": window_label(m), "used": w["used"],
                          "resets_at": w["resets_at"], "reset": w["reset"],
                          "cap": cap_for(meta, m, r.get("windows") or {}),
-                         "pace": pace(w["used"], int(m), w["resets_at"], t)})
+                         "pace": pace(w["used"], int(m), w["resets_at"], t, rates)})
         accounts.append({
             "name": name, "key": key, "email": meta.get("email") or "", "plan": meta.get("plan") or "",
             "active": key == live_key, "saved": name is not None, "reserve": meta.get("reserve"),

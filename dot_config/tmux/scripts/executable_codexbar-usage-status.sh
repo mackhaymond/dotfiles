@@ -5169,6 +5169,9 @@ refresh_cache() {
   # Only now that the endpoint's number is in usage.json (still under the lock).
   retire_overridden_live_readings "$live_overridden" || true
 
+  # The loop above left the LAST provider selected; the reset view projects the
+  # displayed one from its own history and events.
+  select_provider "$DISPLAY_PROVIDER"
   publish_to_tmux_opts || true
 
   if command -v tmux >/dev/null 2>&1; then
