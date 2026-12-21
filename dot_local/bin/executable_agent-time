@@ -203,7 +203,7 @@ JOINED_P0 = 15.0                     # a first report past this: the task was jo
 KID_FRESH_S = 2 * 3600               # a child's ETR older than this says nothing
 TAB_KID_MAX_AGE_S = 12 * 3600        # a tab child's turn sent longer ago is not at work
 SPAWN_FINAL = ("done", "failed", "gone", "cancelled", "detached", "paused")
-REVIVE_WINDOW_S = OPEN_TTL_S         # a unit abandoned as stopped longer ago is not looked at for life again
+REVIVE_WINDOW_S = OPEN_TTL_S         # a unit abandoned as stopped longer ago (awake time) is not looked at for life again
 LOG_SINCE = [None]                   # etr only: the hook logs are read from here (set by load_tasks)
 LOG_SINCE_MARGIN_S = 2 * 3600        # ... this much before the oldest task it may measure
 MILESTONE_TTL_S = 7 * 86400         # an open milestone older than this is not this tab's any more
@@ -853,7 +853,7 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None, recent_logs
         # oldest of those (with a margin), never their whole history.
         t_now = now()
         starts = [float(t["ts"]) for t in tasks.values() if t["status"] in ("open", "closing")]
-        starts += [float(t["ts"]) for t in stopped_units(tasks) if t_now - float(t["end"]["ts"]) <= REVIVE_WINDOW_S]
+        starts += [float(t["ts"]) for t in stopped_units(tasks) if _revivable(t, t_now)]
         # (a tab child known only from agent-spawn's registry counts for
         # TAB_KID_MAX_AGE_S, and its reports age in awake time)
         LOG_SINCE[0] = min(starts + [t_now - TAB_KID_MAX_AGE_S]) - LOG_SINCE_MARGIN_S
@@ -956,6 +956,21 @@ def _abandon_stopped(tasks, t, ts, reason):
     close_children(tasks, t["id"], ts)
 
 
+def _revivable(t, t_now):
+    """A unit abandoned as stopped is still looked at for life again (in
+    finalize; the etr's log cutoff keeps its rows) for REVIVE_WINDOW_S of
+    AWAKE time after its abandon's ts, which is its last sign of life: the
+    quiet that abandoned it was awake time too, so a lid shut across it must
+    not run the window out (the reviewer's weekend: 30 h asleep, then a long
+    nested wait)."""
+    a = float(t["end"]["ts"])
+    if t_now - a <= REVIVE_WINDOW_S:
+        return True
+    # (older than sleep_intervals' week, it would need 6 days asleep: not
+    # asked, as each one older would widen the one mac-vitals call it makes)
+    return t_now - a <= SLEEP_LOOKBACK_S and awake_s(a, t_now) <= REVIVE_WINDOW_S
+
+
 def stopped_units(tasks, agent_id=None):
     """Each subagent's NEWEST unit, where it was abandoned as stopped (an
     older round, abandoned when a newer one opened, stays abandoned)."""
@@ -996,7 +1011,7 @@ def finalize(tasks, budget=None, hold_sid=None, hold_agent=None):
         # Only for a day: one silent longer does not come back, and its
         # SubagentStop, if it ever comes, still revives it (load_tasks);
         # every older one cost each etr a transcript glob and a log scan.
-        if t_now - float(t["end"]["ts"]) > REVIVE_WINDOW_S:
+        if not _revivable(t, t_now):
             continue
         seen = float(t["end"]["ts"])
         mt = transcript_mtime(t)
@@ -1188,6 +1203,7 @@ def mac_vitals_bin():
 _SLEEP = {}  # one mac-vitals call per run: {"lo", "hi", "iv"}, or {"failed": True}
 SLEEP_TIMEOUT = [3.0]  # seconds for the mac-vitals call; cmd_etr (the progress tool's clock) sets ETR_SLEEP_TIMEOUT_S
 ETR_SLEEP_TIMEOUT_S = 0.25
+SLEEP_LOOKBACK_S = 7 * 86400  # one mac-vitals call covers at least this far back
 
 
 def sleep_intervals(t0, t1):
@@ -1206,8 +1222,10 @@ def sleep_intervals(t0, t1):
     if _SLEEP and _SLEEP["lo"] <= t0 and t1 <= _SLEEP["hi"]:
         return _SLEEP["iv"]
     # (a week back at least: one call then covers every task of the run)
-    lo = min(t0, _SLEEP.get("lo", t0), now() - 7 * 86400)
-    hi = max(t1, _SLEEP.get("hi", t1), now())
+    lo = min(t0, _SLEEP.get("lo", t0), now() - SLEEP_LOOKBACK_S)
+    # (a minute ahead: a later ask in this run for "now" must not miss the
+    # cache and call again; no sleep starts and ends inside one run)
+    hi = max(t1, _SLEEP.get("hi", t1), now() + 60)
     exe = mac_vitals_bin()
     try:
         if not exe:
@@ -1366,6 +1384,11 @@ def session_turns(sid):
         except (KeyError, TypeError, ValueError):
             continue
         turns.append({"s": s, "e": e, "mack": bool(r.get("mack")), "bg": int(r.get("bg") or 0)})
+    if not turns and CODEX_SID_RE.fullmatch(sid or "") and LOG_SINCE[0] is not None:
+        # none since the etr's log cutoff is not none ever: an old row keeps
+        # the rollout out, as without the cutoff
+        LOG_SINCE[0] = None
+        return session_turns(sid)
     if not turns and CODEX_SID_RE.fullmatch(sid or ""):
         # A Codex thread the hooks never saw (its hooks untrusted, the server
         # down): its turns from its own rollout.

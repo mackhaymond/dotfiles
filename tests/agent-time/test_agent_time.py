@@ -1138,6 +1138,28 @@ class SleepAndPause(Base):
         self.assertEqual(d["sleep_s"], 9000 - 1000 - AT.SLEEP_LEAD_S)
         self.assertEqual(d["active_s"], 10000 - d["sleep_s"])
 
+    def test_one_etr_asks_mac_vitals_once(self):
+        # A stopped unit two days back (its revive window asks for sleep in
+        # load_tasks), then measure asks again: one call covers both (each
+        # ~55 ms of a 450 ms budget). (The live miss, 2026-12-21, was the
+        # cache ending at the exact now() while the clock moves on; the
+        # frozen test clock cannot show that one: now() + 60 covers it.)
+        self.fake_mac_vitals([(1000, 5000)])
+        p = os.path.join(self.home, ".local", "bin", "mac-vitals")
+        count = os.path.join(self.tmp.name, "mv-calls")
+        with open(p) as f:
+            body = f.read()
+        with open(p, "w") as f:
+            f.write(body.replace("#!/bin/sh\n", f"#!/bin/sh\necho x >> '{count}'\n", 1))
+        D = 2 * 86400
+        self.hook(ev="auto_open", id="aU0", ts=0, level="unit", sid="S0", agent_id="k0", agent_type="x", desc="", round=1)
+        self.hook(ev="abandon", id="aU0", ts=100, reason="stopped: quiet", stopped=True)
+        self.hook(ev="auto_open", id="aJ", ts=D, level="job", sid="S1", win="@1")
+        self.j("etr", "--pct", "40", "--sid", "S1", "--win", "@1", at=D + 300, me={},
+               extra_env={"AGENT_TIME_SLEEP": None, "PATH": "/usr/bin:/bin"})
+        with open(count) as f:
+            self.assertEqual(len(f.read().split()), 1)
+
     def test_a_paused_night_is_not_work(self):
         # A tab child's turn the PAUSE (at 1700) never ended: its turn line
         # runs 0-37700 across the night; mac-vitals saw no sleep (the lid
@@ -1224,6 +1246,21 @@ class StoppedSubagents(Base):
         self.sleep = [[T + 500, T + 500 + 10 * 3600]]
         self.run_at("list", at=500 + 10 * 3600 + 60)
         self.assertEqual(self.ev_of("aU1"), [])
+
+    def test_a_weekend_asleep_does_not_run_out_the_revive_window(self):
+        # Seen last at 320, the lid shut 400 .. 400+30 h, then a long quiet
+        # nested wait: abandoned as stopped (ts 320, >24 h of wall time ago).
+        # When its transcript is written again it is revived, as within a day.
+        z = 400 + 30 * 3600
+        self.transcript("k1", 320)
+        self.sleep = [[T + 400, T + z]]
+        self.run_at("list", at=z + AT.UNIT_QUIET_S + 60)
+        [ab] = self.ev_of("aU1")
+        self.assertEqual((ab["ev"], ab["stopped"], ab["ts"]), ("abandon", True, T + 320))
+        self.transcript("k1", z + AT.UNIT_QUIET_S + 600)
+        self.hook(ev="etr", id="tJ", ts=z + 100, etr=30, pct=40)  # the parent reported after waking
+        self.run_at("etr", "--pct", "50", "--sid", "S1", "--until", "80", at=z + AT.UNIT_QUIET_S + 700, me={})
+        self.assertTrue(any(x["ev"] == "revive" and x["id"] == "aU1" for x in self.events()))
 
     def test_without_a_transcript_the_bound_is_longer(self):
         self.run_at("list", at=300 + AT.UNIT_QUIET_S + 60)
@@ -1562,6 +1599,25 @@ class Codex(Base):
             # a Claude (v4) id never looks for a rollout
             self.assertIsNone(AT.codex_rollout("2f1c7e4a-0b8e-4c1d-9a1e-3b6f5d2c1a00"))
         finally:
+            del os.environ["CODEX_HOME"], os.environ["AGENT_PROGRESS_COMPLIANCE"]
+
+    def test_the_etr_log_cutoff_does_not_turn_the_rollout_on(self):
+        # The hooks saw this thread once, long ago (a compliance row before
+        # the etr's cutoff); since then only its rollout has turns. As
+        # without the cutoff, the compliance row keeps the rollout out.
+        self.rollout([self.ev(60000, "task_started", turn_id="u1", turn_attribution={"turn_trigger": "user"}),
+                      self.user(60001, "go"), self.ev(60600, "task_complete", turn_id="u1", completed_at=T + 60600)])
+        self.turn(0, 100, sid=self.THREAD)
+        os.environ.update(CODEX_HOME=os.path.join(self.tmp.name, "codex"), AGENT_PROGRESS_COMPLIANCE=self.clog)
+        try:
+            AT._RJ.clear()
+            AT._CODEX_TURNS.clear()
+            AT.LOG_SINCE[0] = T + 50000
+            self.assertEqual([(x["s"] - T, x["e"] - T) for x in AT.session_turns(self.THREAD)], [(0, 100)])
+            self.assertIsNone(AT.LOG_SINCE[0])  # read whole from here on
+        finally:
+            AT.LOG_SINCE[0] = None
+            AT._RJ.clear()
             del os.environ["CODEX_HOME"], os.environ["AGENT_PROGRESS_COMPLIANCE"]
 
     def test_codex_job_measured_from_its_rollout(self):
