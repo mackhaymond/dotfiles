@@ -961,6 +961,8 @@ ORIGIN_OPTS=(@agent_turn_origin @agent_turn_result @agent_prior_state @agent_pri
              @agent_settle)
 PRIOR_OPTS=(@agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail)
 INBOUND_TTL=180
+# How long after an agent's send_keys a prompt still counts as typed by it.
+KEYED_TTL=60
 US=$'\x1f'
 
 # ss_add CMD...: one more tmux command for the next set_state's command list.
@@ -1065,9 +1067,11 @@ origin_read() {
     # @agent_turn_end ("<epoch> <id> <verdict>", bare tokens): child_reply's
     # once-per-turn check.
     O_TEND=""
-    out=$(tmux display-message -p -t "$1" "x${US}#{@agent_turn_origin}${US}#{@agent_state}${US}#{@agent_since}${US}#{@agent_detail_kind}${US}#{@agent_prior_state}${US}#{@agent_prior_since}${US}#{@agent_prior_detail_kind}${US}#{@agent_turn_result}${US}#{@agent_bg_owner}${US}#{@agent_paused}${US}#{@agent_turn_start}${US}#{@agent_limit}${US}#{@agent_limit_lifted}${US}#{@agent_pause_voided}${US}#{@agent_turn_end}${US}#{@agent_inbound}${US}#{@agent_inbound_seen}${US}#{@agent_detail}${US}#{@agent_prior_detail}${US}#{@agent_ask_seen}${US}#{@agent_for_user}" 2>/dev/null || true)
+    # @agent_keyed ("<epoch> <from>", bare tokens): tmux-mcp's send_keys.
+    O_KEYED=""
+    out=$(tmux display-message -p -t "$1" "x${US}#{@agent_turn_origin}${US}#{@agent_state}${US}#{@agent_since}${US}#{@agent_detail_kind}${US}#{@agent_prior_state}${US}#{@agent_prior_since}${US}#{@agent_prior_detail_kind}${US}#{@agent_turn_result}${US}#{@agent_bg_owner}${US}#{@agent_paused}${US}#{@agent_turn_start}${US}#{@agent_limit}${US}#{@agent_limit_lifted}${US}#{@agent_pause_voided}${US}#{@agent_turn_end}${US}#{@agent_inbound}${US}#{@agent_inbound_seen}${US}#{@agent_detail}${US}#{@agent_prior_detail}${US}#{@agent_ask_seen}${US}#{@agent_keyed}${US}#{@agent_for_user}" 2>/dev/null || true)
     case "$out" in "x$US"*) ;; *) return 0 ;; esac
-    IFS="$US" read -r x O_ORIGIN O_STATE O_SINCE O_DK O_PSTATE O_PSINCE O_PDK O_RESULT O_BGOWN O_PAUSED O_TSTART O_LIMIT O_LIFTED O_VOIDED O_TEND O_INB O_SEEN O_DT O_PDT O_ASKSEEN O_FORUSER <<<"$out" || true
+    IFS="$US" read -r x O_ORIGIN O_STATE O_SINCE O_DK O_PSTATE O_PSINCE O_PDK O_RESULT O_BGOWN O_PAUSED O_TSTART O_LIMIT O_LIFTED O_VOIDED O_TEND O_INB O_SEEN O_DT O_PDT O_ASKSEEN O_KEYED O_FORUSER <<<"$out" || true
     case "$O_TSTART" in *[!0-9]*) O_TSTART="" ;; esac
     case "$O_BGOWN" in user|agent) ;; *) O_BGOWN="" ;; esac
     O_OKIND=""; O_OTID=""; O_OFROM=""
@@ -4093,6 +4097,21 @@ case "$mode" in
                 [ "$v_for" = user ] || v_for=agent
             fi
         fi
+        # KEYED BY AN AGENT (2026-12-20): tmux-mcp's send_keys typed into this
+        # box within KEYED_TTL (@agent_keyed "<epoch> <from>"). No hash can
+        # follow keys typed one name at a time or over several calls, so any
+        # prompt no stamp matched is that agent's, whatever its text. Used
+        # up here (k_used); a stale one goes too.
+        k_used=0
+        if [ -n "$O_KEYED" ]; then
+            read -r k_ep k_fr _ <<<"$O_KEYED" || true
+            k_used=1
+            if [ "$v_ok" = 0 ] && [ "$t_sys" != sys ] && [[ $k_ep =~ ^[0-9]{1,18}$ ]] \
+               && [ $((t_now - 10#$k_ep)) -le "$KEYED_TTL" ] && [ $((10#$k_ep - t_now)) -le 60 ]; then
+                k_fr="${k_fr//[^A-Za-z0-9_.-]/}"
+                v_ok=1; v_from="${k_fr:--}"; v_for=agent; v_sha=$(prompt_sha1 raw); v_sha="${v_sha:-$(printf '0%.0s' {1..40})}"
+            fi
+        fi
         # Keep every other FRESH entry; the match and anything stale go.
         if [ "${#ents[@]}" -gt 0 ]; then
             for i in "${!ents[@]}"; do
@@ -4257,6 +4276,7 @@ case "$mode" in
                 ss_add set-option -w -t "$win" @agent_inbound_seen "$seen_new"
             fi
         fi
+        [ "$k_used" = 1 ] && ss_add set-option -uw -t "$win" @agent_keyed
         if [ "$inb_changed" = 1 ]; then
             if [ -n "$inb_keep" ]; then ss_add set-option -w -t "$win" @agent_inbound "$inb_keep"
             else ss_add set-option -uw -t "$win" @agent_inbound; fi

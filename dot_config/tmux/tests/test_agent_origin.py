@@ -277,6 +277,34 @@ class OriginTests(OriginHarness):
         self.assertEqual(self.prompt("[message from @peer] hi", "p1"), "")
         self.assertEqual(self.opt("@agent_turn_origin"), "user p1 -")
 
+    # --- KEYED BY AN AGENT: tmux-mcp's send_keys marks @agent_keyed ---
+
+    def test_keyed_prompt_is_the_agents_whatever_its_text(self):
+        # Typed one key at a time: no hash to match, the mark decides.
+        self.set_opt("@agent_state", "idle")
+        self.set_opt("@agent_keyed", "%d typist" % int(time.time()))
+        c = self.ctx(self.prompt("do it", "p1"))
+        self.assertTrue(c.startswith(CTX_START + "typist, not by Mack."), c)
+        self.assertEqual(self.opt("@agent_turn_origin"), "agent p1 typist")
+        self.assertFalse(self.has("@agent_keyed"))            # used up
+        self.stop("p1")
+        self.assertEqual(self.opt("@agent_turn_result"), "p1 quiet idle")
+        # The next prompt, with no new keys, is Mack's again.
+        self.assertEqual(self.prompt("and now mine", "p2"), "")
+        self.assertEqual(self.opt("@agent_turn_origin"), "user p2 -")
+
+    def test_stale_keyed_mark_is_ignored_and_dropped(self):
+        self.set_opt("@agent_keyed", "%d typist" % (int(time.time()) - 61))
+        self.assertEqual(self.prompt("fix the parser", "p1"), "")
+        self.assertEqual(self.opt("@agent_turn_origin"), "user p1 -")
+        self.assertFalse(self.has("@agent_keyed"))
+
+    def test_a_stamp_match_wins_over_the_keyed_mark(self):
+        self.set_opt("@agent_keyed", "%d typist" % int(time.time()))
+        self.prompt(self.deliver("hello"), "p1")
+        self.assertEqual(self.opt("@agent_turn_origin"), "agent p1 peer")
+        self.assertFalse(self.has("@agent_keyed"))
+
     def test_stale_inbound_entry_is_ignored_and_pruned(self):
         text = self.deliver("old news", age=181)
         self.assertEqual(self.prompt(text, "p1"), "")
