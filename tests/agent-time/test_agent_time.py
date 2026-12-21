@@ -1813,6 +1813,74 @@ class Milestones(Base):
         self.assertFalse(any(x["ev"].startswith("m_") for x in self.events()))
 
 
+class EtrLogCutoff(Base):
+    """2026-12-21: the progress tool's etr read the whole progress and
+    compliance logs (~27k rows) and scanned the progress log once per open
+    subagent, and missed its 450 ms (a refused report). It now reads them
+    from LOG_SINCE_MARGIN_S before the oldest task it may measure; the
+    answers must not change."""
+
+    pause = SleepAndPause.pause
+    DAY = 3 * 86400  # the job opens this long after the old rows
+
+    def test_a_pause_from_before_the_cutoff_still_ends_where_it_did(self):
+        # Paused at 0, never resumed; the session worked again at 600-700
+        # (that ends the pause). Days later a job opens and its first turn
+        # is still running: only a report at DAY+500 is in the logs since.
+        # Read from the cutoff alone, the pause would run to DAY+500 and eat
+        # the job's first 500 s.
+        D = self.DAY
+        self.turn(600, 700)
+        self.hook(ev="auto_open", id="aJ", ts=D, level="job", sid="S1", win="@1")
+        self.add(self.plog, [{"ts": T + D + 500, "win": "@1", "sid": "S1", "pct": 20}])
+        base = self.j("etr", "--pct", "50", "--sid", "S1", "--win", "@1", at=D + 600, me={})
+        self.pause(0)
+        e = self.j("etr", "--pct", "50", "--sid", "S1", "--win", "@1", at=D + 600, me={})
+        self.assertAlmostEqual(base["elapsed"], 10.0, delta=0.1)
+        self.assertEqual(e["elapsed"], base["elapsed"])
+
+    def test_old_rows_change_nothing(self):
+        # Rows of a long-finished session, days before the open job: the
+        # answer with them is the answer without them.
+        D = self.DAY
+        self.hook(ev="auto_open", id="aJ", ts=D, level="job", sid="S1", win="@1")
+        self.hook(ev="auto_open", id="aU1", ts=D + 100, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="", round=1)
+        self.add(self.plog, [{"ts": T + D + 300, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 6, "relayed": True}])
+        self.turn(D, D + 400)
+        a = self.j("etr", "--pct", "40", "--sid", "S1", "--win", "@1", at=D + 600, me={}, log=False)
+        self.add(self.clog, [{"ts": T + x, "sid": "OLD", "agent_id": None, "turn_s": 50} for x in range(100, 5000, 100)])
+        self.add(self.plog, [{"ts": T + x, "sid": "OLD", "win": "@9", "pct": 10, "etr": 3} for x in range(100, 5000, 100)])
+        b = self.j("etr", "--pct", "40", "--sid", "S1", "--win", "@1", at=D + 600, me={}, log=False)
+        self.assertEqual({k: v for k, v in a.items() if k != "basis"}, {k: v for k, v in b.items() if k != "basis"})
+        self.assertEqual(len(b["kids"]), 1)
+
+    def test_read_from_skips_only_rows_it_can_date(self):
+        p = os.path.join(self.tmp.name, "x.jsonl")
+        with open(p, "w") as f:
+            f.write('{"ts":100,"a":1}\n{"ts": 200.5, "a":2}\n{"a":3,"ts":50}\nnot json\n{"ts":300}\n')
+        self.assertEqual([r.get("a") for r in AT._read_jsonl(p, since=150)], [2, 3, None])
+        self.assertEqual(len(AT._read_jsonl(p)), 4)
+
+    def test_progress_rows_by_task_match_a_full_scan(self):
+        rows = [{"ts": 10, "win": "@1", "sid": "S1"}, {"ts": 11, "sid": "S1", "relayed": True},
+                {"ts": 12, "sid": "S1", "win": "@2"}, {"ts": 13, "agent_id": "k1", "sid": "S1"},
+                {"ts": "x", "win": "@1"}, {"ts": 14, "win": "@1"}, {"ts": 15, "sid": "S1"}]
+        old = AT.read_jsonl
+        AT.read_jsonl = lambda path: rows
+        AT._PIDX.clear()
+        try:
+            got = lambda task, a=0, b=99: [r["ts"] for r in AT.task_reports(task, a, b)]
+            self.assertEqual(got({"win": "@1", "sid": "S1"}), [10, 12, 14, 15])
+            self.assertEqual(got({"win": "@1"}), [10, 14])
+            self.assertEqual(got({"sid": "S1"}), [10, 12, 15])
+            self.assertEqual(got({"agent_id": "k1", "win": "@1"}), [13])
+            self.assertEqual(got({"win": "@1", "sid": "S1"}, 11, 14), [12, 14])
+        finally:
+            AT.read_jsonl = old
+            AT._PIDX.clear()
+
+
 class Tails(unittest.TestCase):
     def task(self, id_, status="done", level="job", parent=None, **end):
         return {"id": id_, "status": status, "level": level, "parent": parent, "end": end or None}

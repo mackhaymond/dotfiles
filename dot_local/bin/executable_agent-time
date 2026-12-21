@@ -203,7 +203,10 @@ JOINED_P0 = 15.0                     # a first report past this: the task was jo
 KID_FRESH_S = 2 * 3600               # a child's ETR older than this says nothing
 TAB_KID_MAX_AGE_S = 12 * 3600        # a tab child's turn sent longer ago is not at work
 SPAWN_FINAL = ("done", "failed", "gone", "cancelled", "detached", "paused")
-MILESTONE_TTL_S = 7 * 86400          # an open milestone older than this is not this tab's any more
+REVIVE_WINDOW_S = OPEN_TTL_S         # a unit abandoned as stopped longer ago is not looked at for life again
+LOG_SINCE = [None]                   # etr only: the hook logs are read from here (set by load_tasks)
+LOG_SINCE_MARGIN_S = 2 * 3600        # ... this much before the oldest task it may measure
+MILESTONE_TTL_S = 7 * 86400         # an open milestone older than this is not this tab's any more
 TAIL_MIN_N = 8                      # finished jobs with children needed to trust the measured tail
 TAIL_WALL_SKIP = ("next prompt", "next task")  # closes whose wall gap is mostly waiting on Mack
 TYPED_X = 4.0                      # typed etr anchor: outside [typed/X, typed*X] -> geometric mean
@@ -270,22 +273,30 @@ def read_jsonl(path):
     compliance logs (read many times per run, never written here) are cached
     while their size and mtime hold; never tasks.jsonl."""
     cache = not path.endswith("tasks.jsonl")
+    # On the etr clock (LOG_SINCE set by load_tasks) the two hook logs skip
+    # rows older than any task it may still measure.
+    since = LOG_SINCE[0] if path in (progress_log(), compliance_log()) else None
     if cache:
         try:
             st = os.stat(path)
-            sig = (st.st_size, st.st_mtime_ns)
+            sig = (st.st_size, st.st_mtime_ns, since)
         except OSError:
             sig = None
         hit = _RJ.get(path)
         if sig is not None and hit and hit[0] == sig:
             return hit[1]
-    out = _read_jsonl(path)
+    out = _read_jsonl(path, since)
     if cache and sig is not None:
         _RJ[path] = (sig, out)
     return out
 
 
-def _read_jsonl(path):
+_TS_PREFIX = re.compile(r'\{"ts": ?(\d+(?:\.\d+)?)[,}]')
+
+
+def _read_jsonl(path, since=None):
+    """since: skip lines whose leading "ts" is older, without parsing them
+    (both hook logs write ts first); a line without that prefix is parsed."""
     out = []
     try:
         with open(path, errors="replace") as f:
@@ -293,6 +304,10 @@ def _read_jsonl(path):
                 line = line.strip()
                 if not line:
                     continue
+                if since is not None:
+                    m = _TS_PREFIX.match(line)
+                    if m and float(m.group(1)) < since:
+                        continue
                 try:
                     d = json.loads(line)
                 except ValueError:
@@ -680,7 +695,7 @@ def _apply_reopen(tasks, prev, ev):
     return t
 
 
-def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
+def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None, recent_logs=False):
     """Fold tasks.jsonl into {id: task}. A task: its start (or auto_open)
     event, label events folded in, status (open / closing / done / trivial /
     abandoned / stale), checks (etr events) and the done event.
@@ -715,7 +730,11 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
     An explicit `start` of a job either describes its tab's open job again
     (relabel_target; an older log's start id is then an alias of that job)
     or closes it first (_supersede).
-    A closing task is measured and written as done by finalize()."""
+    A closing task is measured and written as done by finalize().
+
+    recent_logs (etr only, on the progress tool's ~450 ms clock): the rest
+    of the run reads the progress and compliance logs from LOG_SINCE on,
+    enough for the open tasks it measures, not their whole history."""
     tasks = _Tasks()
     last_of_sid = {}  # sid -> its newest jobish task (for auto_reopen)
     _FOLD["mack"], _FOLD["hooked"], _FOLD["alias"], _FOLD["asks"] = {}, set(), {}, {}
@@ -826,6 +845,18 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
                     t["features"] = {**(t.get("features") or {}), **ev["features"]}
             elif e == "abandon" and t["status"] in ("open", "closing"):
                 t["status"], t["end"] = "abandoned", ev
+    LOG_SINCE[0] = None
+    if recent_logs:
+        # On the progress tool's clock (etr): every log row it can need is
+        # one of a task still open or closing, or of a stopped unit it may
+        # revive, so the progress and compliance logs are read from the
+        # oldest of those (with a margin), never their whole history.
+        t_now = now()
+        starts = [float(t["ts"]) for t in tasks.values() if t["status"] in ("open", "closing")]
+        starts += [float(t["ts"]) for t in stopped_units(tasks) if t_now - float(t["end"]["ts"]) <= REVIVE_WINDOW_S]
+        # (a tab child known only from agent-spawn's registry counts for
+        # TAB_KID_MAX_AGE_S, and its reports age in awake time)
+        LOG_SINCE[0] = min(starts + [t_now - TAB_KID_MAX_AGE_S]) - LOG_SINCE_MARGIN_S
     if finalize_budget != 0:
         finalize(tasks, finalize_budget, hold_sid, hold_agent)
     t_now = now()
@@ -962,6 +993,11 @@ def finalize(tasks, budget=None, hold_sid=None, hold_agent=None):
     for t in stopped_units(tasks):
         # Abandoned as stopped, but it shows life again (a report, its
         # transcript written): it was only quiet (a long nested wait).
+        # Only for a day: one silent longer does not come back, and its
+        # SubagentStop, if it ever comes, still revives it (load_tasks);
+        # every older one cost each etr a transcript glob and a log scan.
+        if t_now - float(t["end"]["ts"]) > REVIVE_WINDOW_S:
+            continue
         seen = float(t["end"]["ts"])
         mt = transcript_mtime(t)
         if unit_life(t, t_now) > seen + 1 or (mt is not None and mt > seen + 60):
@@ -1267,6 +1303,10 @@ def paused_intervals(sid, win, t0, t1):
         a, b = p["a"], p["b"]
         if a >= t1 or (b is not None and b <= t0):
             continue
+        if LOG_SINCE[0] is not None and p["a"] < LOG_SINCE[0] + PAUSE_WIND_S:
+            # A pause from before the etr's log cutoff: its turn end and
+            # first sign of work may be in the rows skipped, so read all.
+            LOG_SINCE[0] = None
         if sid:
             ends = [x["e"] for x in session_turns(sid) if a <= x["e"] <= a + PAUSE_WIND_S]
             if ends:
@@ -1433,21 +1473,47 @@ def session_kids(sid, t0, t1):
     return merge(iv), ev
 
 
-def task_reports(task, t0, t1):
-    """Progress reports (with etr) by this task's agent between t0 and t1."""
-    out = []
-    for r in read_jsonl(progress_log()):
-        ts = r.get("ts")
-        if not isinstance(ts, (int, float)) or ts < t0 or ts > t1:
+_PIDX = {}  # the progress log's rows as read_jsonl last returned them -> their index
+
+
+def _plog_index():
+    """The progress log's timed rows by whose they are, built once per read
+    (read_jsonl hands back the same list while the file holds): by_agent
+    (a subagent's), by_win and by_sid (a tab's own, not relayed), each in
+    log order as (position, row). finalize asks for every open subagent's
+    last sign of life, and one scan of ~27k rows per unit cost the progress
+    tool's etr half its 450 ms (2026-12-21: 28 units, 0.14 s)."""
+    rows = read_jsonl(progress_log())
+    hit = _PIDX.get("idx")
+    if hit and hit[0] is rows:
+        return hit[1]
+    by_agent, by_win, by_sid = {}, {}, {}
+    for n, r in enumerate(rows):
+        if not isinstance(r.get("ts"), (int, float)):
             continue
-        if task.get("agent_id"):
-            ok = r.get("agent_id") == task["agent_id"]
-        else:
-            ok = not r.get("agent_id") and ((task.get("win") and r.get("win") == task["win"]) or
-                                             (task.get("sid") and r.get("sid") == task["sid"] and not r.get("relayed")))
-        if ok:
-            out.append(r)
-    return out
+        if r.get("agent_id"):
+            by_agent.setdefault(r["agent_id"], []).append((n, r))
+            continue
+        if r.get("win"):
+            by_win.setdefault(r["win"], []).append((n, r))
+        if r.get("sid") and not r.get("relayed"):
+            by_sid.setdefault(r["sid"], []).append((n, r))
+    _PIDX["idx"] = (rows, (by_agent, by_win, by_sid))
+    return _PIDX["idx"][1]
+
+
+def task_reports(task, t0, t1):
+    """Progress reports (with etr) by this task's agent between t0 and t1,
+    in log order: a subagent's by its agent_id; a tab's own (no agent_id)
+    by its window, or by its session when not relayed."""
+    by_agent, by_win, by_sid = _plog_index()
+    if task.get("agent_id"):
+        cand = by_agent.get(task["agent_id"], [])
+    else:
+        w = by_win.get(task["win"], []) if task.get("win") else []
+        s = by_sid.get(task["sid"], []) if task.get("sid") else []
+        cand = sorted({n: r for n, r in w + s}.items()) if (w and s) else (w or s)
+    return [r for _, r in cand if t0 <= r["ts"] <= t1]
 
 
 def measure(task, t1, turn_start=None, child_wins=()):
@@ -2405,7 +2471,7 @@ def cmd_etr(a):
     # A bare query writes nothing at all (no finalize either).
     SLEEP_TIMEOUT[0] = ETR_SLEEP_TIMEOUT_S  # the progress tool waits ~450 ms for the whole answer
     tasks = load_tasks(finalize_budget=ETR_FINALIZE_S if a.log else 0, hold_sid=own_sid,
-                       hold_agent=me.get("agent_id") if a.log else None)
+                       hold_agent=me.get("agent_id") if a.log else None, recent_logs=True)
     if a.log and me.get("agent_id") and not a.id and not any(
             t["status"] == "open" and t.get("agent_id") == me["agent_id"] for t in tasks.values()):
         # A subagent abandoned as stopped is reporting: it was only quiet.
@@ -2416,7 +2482,7 @@ def cmd_etr(a):
         # restarted): this report is the reopen, decided like one.
         append_event({"ev": "auto_reopen", "id": "a" + secrets.token_hex(6), "ts": round(now(), 1),
                       "sid": own_sid, "why": ["report"]})
-        tasks = load_tasks(finalize_budget=0)
+        tasks = load_tasks(finalize_budget=0, recent_logs=True)
     t = find_open(tasks, me, a.id)
     if t["status"] != "open":
         die(1, f"{t['id']} is {t['status']}")
