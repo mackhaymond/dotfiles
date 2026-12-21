@@ -1374,6 +1374,15 @@ def awake_s(a, b, sid=None, win=None):
     return (b - a) - total(merge(cut))
 
 
+def _mentions(path, text):
+    """Does the raw file contain text at all (a byte search, no parse)?"""
+    try:
+        with open(path, "rb") as f:
+            return text.encode() in f.read()
+    except OSError:
+        return False
+
+
 def session_turns(sid):
     turns = []
     for r in read_jsonl(compliance_log()):
@@ -1384,9 +1393,12 @@ def session_turns(sid):
         except (KeyError, TypeError, ValueError):
             continue
         turns.append({"s": s, "e": e, "mack": bool(r.get("mack")), "bg": int(r.get("bg") or 0)})
-    if not turns and CODEX_SID_RE.fullmatch(sid or "") and LOG_SINCE[0] is not None:
+    if (not turns and CODEX_SID_RE.fullmatch(sid or "") and LOG_SINCE[0] is not None
+            and _mentions(compliance_log(), sid)):
         # none since the etr's log cutoff is not none ever: an old row keeps
-        # the rollout out, as without the cutoff
+        # the rollout out, as without the cutoff. (Only when the raw log
+        # names the thread: a new one has no row until its first turn ends,
+        # and must not cost every report of that turn a full read.)
         LOG_SINCE[0] = None
         return session_turns(sid)
     if not turns and CODEX_SID_RE.fullmatch(sid or ""):

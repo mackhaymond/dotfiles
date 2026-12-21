@@ -1615,6 +1615,11 @@ class Codex(Base):
             AT.LOG_SINCE[0] = T + 50000
             self.assertEqual([(x["s"] - T, x["e"] - T) for x in AT.session_turns(self.THREAD)], [(0, 100)])
             self.assertIsNone(AT.LOG_SINCE[0])  # read whole from here on
+            # a new thread the log never named: its rollout, the cutoff kept
+            new = "01a23cf1-1748-7341-979b-000000000000"
+            AT.LOG_SINCE[0] = T + 50000
+            self.assertEqual(AT.session_turns(new), [])  # (no rollout of it either)
+            self.assertEqual(AT.LOG_SINCE[0], T + 50000)
         finally:
             AT.LOG_SINCE[0] = None
             AT._RJ.clear()
