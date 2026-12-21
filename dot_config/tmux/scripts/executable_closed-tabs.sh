@@ -2420,6 +2420,19 @@ reopen_one() {
     else
         where=(-t "=$sess:")
     fi
+    # CATCH-UP (the catch-up skill): a Claude (or abby) tab its snooze brings
+    # back by itself resumes with a first message, so Mack lands on a summary
+    # of where it stands. Not a hand reopen, not a family's non-root member
+    # (group_ord > 0: it is its parent's, woken to take work), not another
+    # harness. build_cmd's resume ends `--resume '<sid>'`, so the prompt is
+    # its positional argument. Off with `tmux set -g @auto_catchup 0`.
+    if [ "$mode" = wake ] && [ "$tool" = claude ] && [ -n "$cmd" ] \
+        && [ "$(tmux show-options -gqv @auto_catchup 2>/dev/null)" != 0 ] \
+        && [ "$(jq -r 'if (.group // "") != "" and ((.group_ord // 0) | tostring) != "0" then 1 else 0 end' <<<"$rec")" = 0 ]; then
+        case "$cmd" in
+            *"--resume "*) cmd="$cmd 'catch me up (sent automatically: this tab just came back from a snooze)'" ;;
+        esac
+    fi
     local -a autostart=() birth=()
     [ -n "$cmd" ] && autostart=(-e "ZSH_AUTOSTART=$cmd")
     # A claude/codex/opencode/grok/copilot/agy tab comes back AS an agent, in the new-window's own

@@ -11,10 +11,12 @@
 #   agent-refresh.sh once @W [--force-idle] [--dry-run]
 #                                        one window by hand; --force-idle skips
 #                                        only the 2 h rule
-#   agent-refresh.sh sleep @W [--force-idle] [--dry-run] | wake @W [--wait]
+#   agent-refresh.sh sleep @W [--force-idle] [--dry-run] | wake @W [--wait] [--catch-up]
 #                    | sweep [--dry-run] | restore | list
 #                                        agent sleep (agent-sleep.sh is these
 #                                        verbs; docs/agent-sleep.md)
+#   agent-refresh.sh _catchup <record>  (private: a woken sleep's line asks
+#                                        it for the catch-up prompt, below)
 #   agent-refresh.sh _draft_back <record>
 #                                        (private: a woken sleep's line runs
 #                                        it) its draft back into the composer
@@ -208,14 +210,15 @@ SAVE_OPTS="@agent_since @agent_summary @agent_summary_cond @agent_summary_key @a
 SLEEP_OPTS="@agent_state @agent_kind @agent_session_id @agent_kept"
 MODE=refresh   # sleep: row_ok, judge_process and last_look apply sleep's rules
 
-dry=0 force_idle=0 verb="" only="" c_draft="" wait_back=0 box_kind=""
+dry=0 force_idle=0 verb="" only="" c_draft="" wait_back=0 box_kind="" catch_up=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run|-n) dry=1 ;;
         --force-idle) force_idle=1 ;;
         --wait) wait_back=1 ;;
+        --catch-up) catch_up=1 ;;
         check|sweep|restore|list) verb=$1 ;;
-        once|sleep|wake|_draft_back) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
+        once|sleep|wake|_draft_back|_catchup) verb=$1; only="${2:-}"; [ $# -gt 1 ] && shift ;;
         # `box <pane> <kind>`: stash.sh's park guard (box_read).
         box) verb=box; only="${2:-}"; box_kind="${3:-}"; [ $# -gt 1 ] && shift $(($# - 1)) ;;
         # `_codex_draft read|put <pane> <codex pid> <file>` (private:
@@ -231,7 +234,7 @@ done
 [ -z "$verb" ] && [ "$dry" = 1 ] && verb=check
 if [ -z "$verb" ]; then
     echo "usage: agent-refresh.sh check | --dry-run | once @W [--force-idle] [--dry-run]" >&2
-    echo "       agent-refresh.sh sleep @W [--force-idle] [--dry-run] | wake @W [--wait] | sweep [--dry-run] | restore | list" >&2
+    echo "       agent-refresh.sh sleep @W [--force-idle] [--dry-run] | wake @W [--wait] [--catch-up] | sweep [--dry-run] | restore | list" >&2
     exit 2
 fi
 case "$verb" in
@@ -3299,7 +3302,7 @@ VIEWER_TICKS=40      # 0.25 s each: the viewer up once its line is typed
 FAILED_DAYS=7        # a given-up record (its resume command) is kept so long
 WAKE_LOCK=${AGENT_SLEEP_WAKE_LOCK:-45}            # s `wake` waits for the lock before typing
 SERVER_SETTLE=${AGENT_SLEEP_SERVER_SETTLE:-600}   # s a new server is given for `restore`
-X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd tail spawn line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at draft draft_file draft_done"
+X_FIELDS="sid kind window pane pane_pid pid pstart server cwd cmd tail spawn line slept_at idle_since rss_kb title cols rows snapshot phase typed told woke_seen failed failed_at draft draft_file draft_done catchup"
 DRAFT_BACK_TICKS=${AGENT_SLEEP_DRAFT_TICKS:-180}  # 0.5 s each: 90 s for a woken composer
 SPAWN_BIN="${AGENT_SPAWN_BIN:-$HOME/.local/bin/agent-spawn}"
 
@@ -3348,22 +3351,55 @@ viewer_ok() {
 #   ... && cd <cwd> && ( /bin/bash <this script> _draft_back <rec> </dev/null >/dev/null 2>&1 & ) && <resume>
 # (a subshell's `&`: no job, so no job-control line from zsh or bash; it
 # exits 0 at once, so the resume still runs only after a good cd.)
-sleep_line() {   # <record> <cwd> <resume> [tail] [draft]
+sleep_line() {   # <record> <cwd> <resume> [tail] [draft] [kind]
     printf ' %s sleep-view --record %s && touch %s && cd %s && %s%s' "$(squote "$VIEWER")" "$(squote "$1")" \
-        "$(squote "$1.woke")" "$(squote "$2")" "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}")"
+        "$(squote "$1.woke")" "$(squote "$2")" "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}" "$1" "${6:-}")"
 }
 # `wake` with no viewer up: the sleep line's tail, its `touch <record>.woke`
 # included (a wake happened: the sweep's grace, agent-spawn's `_exited`).
-wake_line() {   # <record> <cwd> <resume> [tail] [draft]
+wake_line() {   # <record> <cwd> <resume> [tail] [draft] [kind]
     printf ' touch %s && clear && cd %s && %s%s' "$(squote "$1.woke")" "$(squote "$2")" \
-        "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}")"
+        "$(draft_run "$1" "${5:-}")" "$(resume_run "$3" "${4:-}" "$1" "${6:-}")"
 }
 draft_run() {   # <record> [draft]
     [ -n "${2:-}" ] || return 0
     printf '( /bin/bash %s _draft_back %s </dev/null >/dev/null 2>&1 & ) && ' "$(squote "$SELF")" "$(squote "$1")"
 }
-resume_run() {   # <resume> [tail]
-    if [ -n "${2:-}" ]; then printf '{ %s; %s; }' "$1" "$2"; else printf '%s' "$1"; fi
+# CATCH-UP (the catch-up skill): a claude or abby tab Mack woke himself
+# resumes with a first message, `catch me up (…)`. Which wake it was is only
+# known when it happens, so the line asks `_catchup <record>` then, and adds
+# the prompt only when that prints one: `_ar_cu=$(…) && <resume> ${_ar_cu:+"$_ar_cu"}`
+# (one word or none, in zsh and bash; the assignment's status is 0, so the
+# chain is unbroken). Never for a subagent (its line carries a tail: it is
+# woken to take work) or another harness.
+resume_run() {   # <resume> [tail] [record] [kind]
+    if [ -n "${2:-}" ]; then printf '{ %s; %s; }' "$1" "$2"; return 0; fi
+    case "${4:-}" in
+        claude|abby)
+            [ -n "${3:-}" ] || { printf '%s' "$1"; return 0; }
+            printf '_ar_cu=$(/bin/bash %s _catchup %s 2>/dev/null </dev/null || :) && %s ${_ar_cu:+"$_ar_cu"}' \
+                "$(squote "$SELF")" "$(squote "$3")" "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+# `_catchup <record>`: the prompt, when this wake was Mack's own: Space Space
+# or Enter in the viewer (nothing wrote woke_seen), or `wake --catch-up` (his
+# ⌥W ,: catchup 1). Any other `wake` (a message_agent or agent-spawn send to
+# the tab, a restart's sleep-and-wake) writes woke_seen and no catchup, so it
+# resumes with nothing typed. Off with `tmux set -g @auto_catchup 0`.
+CATCHUP_WAKE_PROMPT='catch me up (sent automatically: this tab just woke from sleep)'
+sleep_catchup() {   # <record>
+    [ -f "$1" ] || return 0
+    x_load "$1" || return 0
+    case "$x_kind" in claude|abby) ;; *) return 0 ;; esac
+    [ -z "$x_tail" ] || return 0
+    # A draft carried over to be pasted back: Mack had something of his own
+    # to say, and a turn the catch-up started would make draft_back hand it
+    # over ("it was in use first") instead of pasting it.
+    [ -n "$x_draft_file" ] && [ -z "$x_draft_done" ] && return 0
+    [ "$(tmux show-options -gqv @auto_catchup 2>/dev/null)" = 0 ] && return 0
+    if [ -z "$x_woke_seen" ] || [ "$x_catchup" = 1 ]; then printf '%s' "$CATCHUP_WAKE_PROMPT"; fi
+    return 0
 }
 # The shell snippet agent-spawn's launch line ends with, for spawn <id>
 # (`agent-spawn _tail ID`; one that does not answer, or answers oddly: built
@@ -3702,7 +3738,7 @@ sleep_one() {
     now=$(date +%s)
     if ! { helper sset "$rec" sid "$s_sid" kind "$r_skind" window "$win" pane "$r_pane" pane_pid "$r_ppid" pid "$pid" \
             pstart "$s_pstart" server "$SERVER_START" cwd "$s_cwd" cmd "$c_cmd" tail "$c_tail" spawn "${c_tail:+$r_spawn}" \
-            line "$(sleep_line "$rec" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft")" \
+            line "$(sleep_line "$rec" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft" "$r_skind")" \
             slept_at "$now" idle_since "$r_sepoch" rss_kb "$rss" title "$r_title" cols "${wh% *}" rows "${wh#* }" \
             snapshot "$snap" phase killing typed 0 told "" woke_seen "" failed "" failed_at "" ${kv[@]+"${kv[@]}"} >/dev/null 2>&1 \
             && x_load "$rec"; }; then
@@ -4021,7 +4057,7 @@ sleep_sweep_dry() {
             n=$((n + 1))
             if [ "$n" -gt "$SLEEP_MAX" ]; then printf '    would sleep on a later tick (max %s each):\n' "$SLEEP_MAX"
             else printf '    WOULD SLEEP:\n'; fi
-            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft")"
+            printf '    %s\n' "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft" "$r_skind")"
             [ -n "$c_draft" ] && printf '    and the unsent draft in its composer is carried over\n'
         else
             printf '    skip: %s\n' "$WHY"
@@ -4044,7 +4080,7 @@ sleep_hand() {
     sleep_judge || { say "refused $only: $WHY"; return 3; }
     if [ "$dry" = 1 ]; then
         printf '%s  idle %s\n    WOULD SLEEP:\n    %s\n' "$(describe)" "$(fmt_idle "$r_sidle")" \
-            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft")"
+            "$(sleep_line "$SLEEP_DIR/$s_sid.json" "$s_cwd" "$c_cmd" "$c_tail" "$c_draft" "$r_skind")"
         [ -n "$c_draft" ] && printf '    and the unsent draft in its composer is carried over\n'
         return 0
     fi
@@ -4055,7 +4091,7 @@ sleep_hand() {
     esac
     return 1
 }
-# `wake @W [--wait]`: SIGUSR1 to the viewer in its pane (with none, and the
+# `wake @W [--wait] [--catch-up]`: SIGUSR1 to the viewer in its pane (with none, and the
 # shell at its prompt, the resume itself is typed). --wait: until a NEW process
 # of that conversation registers in the window (never the corpse's pid), up to
 # 90 s. 0 awake (or woken), 3 not asleep, 1 failed.
@@ -4086,6 +4122,11 @@ sleep_wake() {
         lock_wait "$WAKE_LOCK" || { say "$only: busy (another agent-refresh or agent-sleep is running); try again"; return 1; }
         wake_load
     fi
+    # Mack's own wake (⌥W ,): the line's `_catchup` then sends the catch-up.
+    # Any other wake clears a mark an earlier one left.
+    if [ -f "$rec" ]; then
+        if [ "$catch_up" = 1 ]; then xset "$rec" catchup 1; elif [ -n "$x_catchup" ]; then xset "$rec" catchup ""; fi
+    fi
     if viewer_in "$ppid"; then
         woke_stamp
         [ -f "$rec" ] && xset "$rec" woke_seen "$(date +%s)"
@@ -4104,7 +4145,7 @@ sleep_wake() {
         # No viewer (killed, never shown): the resume itself, at its prompt
         # (a subagent's with its exit tail).
         if [ -n "$x_cmd" ] && [ -n "$x_cwd" ] && [ "$rc" = 1 ] && at_prompt "$pane" "$ppid" "$w"; then
-            j_pane=$pane j_pane_pid=$ppid j_line=$(wake_line "$rec" "$x_cwd" "$x_cmd" "$x_tail" "$([ -n "$x_draft_done" ] || printf '%s' "$x_draft_file")")
+            j_pane=$pane j_pane_pid=$ppid j_line=$(wake_line "$rec" "$x_cwd" "$x_cmd" "$x_tail" "$([ -n "$x_draft_done" ] || printf '%s' "$x_draft_file")" "$x_kind")
             woke_stamp
             xset "$rec" woke_seen "$(date +%s)"
             type_line any || { say "$only: its resume could not be typed"; return 1; }
@@ -4344,6 +4385,7 @@ sleep_main() {
 case "$verb" in
     sleep|wake|sweep|restore|list) sleep_main; exit $? ;;
     _draft_back) draft_back "$only"; exit 0 ;;
+    _catchup) sleep_catchup "$only"; exit 0 ;;
     _codex_draft)
         # 0 done; 3 not (WHY on stdout: the draft stays in the composer, or
         # in <file> for put); 2 bad arguments. send: codex_send's codes and

@@ -173,6 +173,27 @@ The indicator's SessionStart unsets the marker; `wake --wait` and the sweep do
 too when they see the agent back. The record and snapshot go once the woken
 agent is seen.
 
+### Catch-up on Mack's own wake
+
+A claude or abby tab Mack wakes himself resumes with a first message, `catch
+me up (sent automatically: this tab just woke from sleep)`, which loads the
+catch-up skill (`~/.agents/skills/catch-up`): what the tab was, whether its work
+landed, and a settle / park / snooze recommendation. His wakes are Space Space
+or Enter in the viewer (nothing writes `woke_seen`) and ⌥W `,` (`wake
+--catch-up`: `catchup 1` in the record). Every other wake (tmux-mcp's
+`message_agent`, `agent-spawn send`, a restart's sleep-and-wake) is a plain
+`wake`: it writes `woke_seen`, clears `catchup`, and the tab resumes with
+nothing typed. Subagents (a line with a tail) and other harnesses never get it.
+
+Which wake it was is known only when it happens, so the typed line asks then:
+`_ar_cu=$(/bin/bash <this script> _catchup <record> … || :) && <resume>
+${_ar_cu:+"$_ar_cu"}` (the prompt as one more word, or no word at all). The
+prompt sits after `--resume <sid>`, where a rebuilt resume (build_cmd,
+assistant-restore) stops at the first bare word, so it is never replayed. A
+snooze that brings a tab back does the same (closed-tabs.sh reopen_one, mode
+wake), with `… came back from a snooze`. `tmux set -g @auto_catchup 0` turns
+both off.
+
 ### Drafts
 
 Text typed in a claude, abby or codex composer and not sent no longer keeps a

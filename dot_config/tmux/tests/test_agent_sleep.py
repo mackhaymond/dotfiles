@@ -28,6 +28,8 @@ import test_agent_refresh as tar
 from test_agent_refresh import Base, HOUR, NEW, OLD, SCRIPTS
 
 SLEEP = SCRIPTS / "executable_agent-sleep.sh"
+# What a claude/abby tab Mack woke himself resumes with (`_catchup`).
+CATCHUP = "catch me up (sent automatically: this tab just woke from sleep)"
 
 VIEWER = r"""#!/usr/bin/env python3
 import os, signal, sys, termios, time
@@ -490,6 +492,18 @@ class SleepBase(Base):
         f = self.home / "spawn.log"
         return f.read_text().splitlines() if f.exists() else []
 
+    def resume(self, sid):
+        """The resume a claude/abby line ends with (resume_run, no tail): it
+        asks `_catchup <record>` when it runs, and adds the prompt only when
+        that prints one."""
+        return (f"_ar_cu=$(/bin/bash '{tar.REFRESH}' _catchup '{self.rec_path(sid)}' 2>/dev/null </dev/null || :) "
+                f"&& {self.rec(sid)['cmd']} ${{_ar_cu:+\"$_ar_cu\"}}")
+
+    def argv(self):
+        """The fake claude's argv, one list per start."""
+        f = self.home / "argv.log"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
 
 class Sleep(SleepBase):
     def test_sleep_by_hand(self):
@@ -518,7 +532,7 @@ class Sleep(SleepBase):
         self.assertEqual((r["sid"], r["kind"], r["window"], r["pane"], r["cwd"], r["title"]),
                          (sid, "claude", win, pane, cwd, "proj/My agent"))
         self.assertEqual(r["cmd"], f"command claude --model 'claude-opus-5-5' --resume '{sid}'")
-        self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{f}' && touch '{f}.woke' && cd '{cwd}' && {r['cmd']}")
+        self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{f}' && touch '{f}.woke' && cd '{cwd}' && {self.resume(sid)}")
         self.assertEqual((r["idle_since"], r["cols"], r["rows"], r["typed"]), (int(since.split()[0]), 100, 30, 1))
         self.assertIsInstance(r["slept_at"], int)
         self.assertGreater(r["rss_kb"], 0)
@@ -651,8 +665,8 @@ class Sleep(SleepBase):
         snap = Path(self.rec(sid)["snapshot"])
         self.t("send-keys", "-t", win, "Space", "Space")
         self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
-        argv = [json.loads(x) for x in (self.home / "argv.log").read_text().splitlines()]
-        self.assertEqual(argv[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        # Mack's own wake: resumed with the catch-up prompt, one argument.
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
         self.assertTrue(self.rec_path(sid).exists())     # until the sweep sees it
         self.assertTrue(Path(f"{self.rec_path(sid)}.woke").exists())   # the line's own wake stamp
         # The fake's SessionStart does not restamp the 3 h old @agent_since
@@ -677,6 +691,8 @@ class Sleep(SleepBase):
         rec = self.records()[sid]
         self.assertNotEqual(rec["pid"], pid)
         self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
+        # A plain wake (message_agent, agent-spawn send): nothing typed for it.
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
         self.assertIn("not asleep", self.sl("wake", win, rc=3))
         # 3 is only ever "not asleep": no such window, or no server, is 1.
         self.assertIn("no window @999", self.sl("wake", "@999", rc=1))
@@ -823,6 +839,162 @@ class Sleep(SleepBase):
         self.assertIn("sweep: 2 asleep", log)
 
 
+class CatchUp(SleepBase):
+    """A claude/abby tab Mack wakes himself (Space Space or Enter in the
+    viewer, or `wake --catch-up`: his ⌥W ,) resumes with the catch-up prompt
+    as its first message; any other wake (message_agent, agent-spawn send, a
+    restart) resumes with nothing typed. The line asks `_catchup <record>`
+    when it runs and passes what that prints as ONE argument, or none."""
+
+    def catchup(self, rec, env=None):
+        r = subprocess.run(["/bin/bash", str(tar.REFRESH), "_catchup", str(rec)], env=dict(self.env, **(env or {})),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        return r.stdout
+
+    def test_catchup_says_when(self):
+        win, sid, _ = self.asleep()
+        rec = self.rec_path(sid)
+        # Asleep, nothing has woken it: a wake now is the viewer's own (Space
+        # Space or Enter: nothing writes woke_seen).
+        self.assertFalse(self.rec(sid)["woke_seen"])          # (null: the helper's empty)
+        self.assertEqual(self.catchup(rec), CATCHUP)
+        # Off with @auto_catchup 0 (any other value: on).
+        self.t("set", "-g", "@auto_catchup", "0")
+        self.assertEqual(self.catchup(rec), "")
+        self.t("set", "-g", "@auto_catchup", "1")
+        self.assertEqual(self.catchup(rec), CATCHUP)
+        self.t("set", "-gu", "@auto_catchup")
+        # claude and abby only; never a subagent (its line has a tail).
+        for kw, want in ((dict(kind="abby"), CATCHUP), (dict(kind="codex"), ""), (dict(kind="grok"), ""),
+                         (dict(kind="claude", tail="command x _exited 's-abc123' $?"), ""),
+                         (dict(kind="claude", tail=""), CATCHUP)):
+            with self.subTest(**kw):
+                self.edit_rec(sid, **kw)
+                self.assertEqual(self.catchup(rec), want)
+        # A draft still to come back: no catch-up (its turn would make
+        # draft_back give the draft up); once it is back, the catch-up.
+        for kw, want in ((dict(draft_file=str(self.home / "d.txt"), draft_done=""), ""),
+                         (dict(draft_file=str(self.home / "d.txt"), draft_done="back"), CATCHUP),
+                         (dict(draft_file="", draft_done=""), CATCHUP)):
+            with self.subTest(**kw):
+                self.edit_rec(sid, **kw)
+                self.assertEqual(self.catchup(rec), want)
+        # A wake already seen (woke_seen) is someone else's, unless it was a
+        # `wake --catch-up` (catchup 1).
+        self.edit_rec(sid, woke_seen=int(time.time()))
+        self.assertEqual(self.catchup(rec), "")
+        self.edit_rec(sid, catchup="1")
+        self.assertEqual(self.catchup(rec), CATCHUP)
+        self.edit_rec(sid, kind="codex")
+        self.assertEqual(self.catchup(rec), "")
+        # No record (gone, never there, no argument): nothing, status 0.
+        for missing in (self.sdir / f"{uuid.uuid4()}.json", self.home / "nope" / "x.json"):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.catchup(missing), "")
+        r = subprocess.run(["/bin/bash", str(tar.REFRESH), "_catchup"], env=self.env, capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_a_plain_wake_resumes_with_nothing_typed(self):
+        win, sid, pid = self.asleep()
+        self.edit_rec(sid, catchup="1")              # left by an earlier ⌥W , that did not take
+        self.sl("wake", win)
+        self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        r = self.rec(sid)
+        self.assertFalse(r.get("catchup"))           # cleared
+        self.assertTrue(r["woke_seen"])
+        self.assertEqual(self.catchup(self.rec_path(sid)), "")
+
+    def test_wake_catch_up_through_the_viewer(self):
+        win, sid, pid = self.asleep()
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))
+        self.assertNotEqual(self.records()[sid]["pid"], pid)
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+
+    def test_wake_catch_up_with_no_viewer(self):
+        """The viewer gone (killed): `wake` types the resume itself, at the
+        prompt (wake_line), the same `_catchup` in it."""
+        win, sid, pid = self.asleep()
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+        # And a plain one the same way: nothing typed for it.
+        win, sid, pid = self.asleep()
+        os.kill(self.viewer_pid(win), signal.SIGTERM)
+        self.until("its prompt", lambda: self.at_prompt(win))
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait"))
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+
+    def test_the_line_passes_one_argument_or_none_in_zsh_and_bash(self):
+        """The record's own resume, `_catchup` and all, run by zsh and by
+        bash with a stub in the resume's place: the prompt is ONE trailing
+        word when `_catchup` prints it, and no word at all (not an empty one)
+        when it prints nothing."""
+        win, sid, _ = self.asleep()
+        r = self.rec(sid)
+        tail = r["line"].split(f" && cd '{r['cwd']}' && ", 1)[1]
+        self.assertEqual(tail, self.resume(sid))
+        stub = self.home / "argv-stub"
+        self.exe(stub, '#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+        self.assertIn(r["cmd"], tail)
+        tail = tail.replace(r["cmd"], f"'{stub}' --resume '{sid}'")
+        shells = [s for s in (["/bin/zsh", "-f"], ["/bin/bash", "--norc"]) if Path(s[0]).exists()]
+        self.assertIn(["/bin/bash", "--norc"], shells)
+        for state, want in (({}, [CATCHUP]), ({"woke_seen": int(time.time())}, []),
+                            ({"catchup": "1"}, [CATCHUP]), ({"kind": "codex"}, [])):
+            self.edit_rec(sid, **state)
+            for sh in shells:
+                with self.subTest(sh=sh[0], state=state):
+                    p = subprocess.run([*sh, "-c", tail + " && echo CHAIN-OK"],
+                                       env=self.env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual((p.returncode, p.stderr), (0, ""), p.stdout)
+                    out = p.stdout.splitlines()
+                    self.assertEqual((json.loads(out[0]), out[1:]), (["--resume", sid, *want], ["CHAIN-OK"]))
+        # `_catchup` failing outright (its script gone) still runs the resume,
+        # with nothing added.
+        broken = tail.replace(f"'{tar.REFRESH}'", f"'{self.home}/no-such-script'")
+        self.assertNotEqual(broken, tail)
+        for sh in shells:
+            with self.subTest(sh=sh[0], broken=True):
+                p = subprocess.run([*sh, "-c", broken], env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual((p.returncode, json.loads(p.stdout)), (0, ["--resume", sid]), p.stderr)
+
+    def zsh_agent(self):
+        """An idle claude in a window whose shell is zsh (`zsh -f`), as Mack's."""
+        sid = str(uuid.uuid4())
+        self.transcript(sid)
+        win = self.t("new-window", "-d", "-t", "main:", "-c", str(self.home / "work"), "-P", "-F", "#{window_id}")
+        self.t("send-keys", "-t", win, " exec /bin/zsh -f", "Enter")
+        time.sleep(0.5)
+        self.t("send-keys", "-t", win, " PS1='%% '; : > $HOME/zsh-up", "Enter")
+        self.until("its zsh", (self.home / "zsh-up").exists)
+        self.start(win, sid, version=NEW)
+        self.opt(win, "@agent_since", f"{int(time.time()) - 3 * HOUR} idle")
+        self.opt(win, "@agent_summary", "proj/My agent")
+        return win, sid
+
+    @unittest.skipUnless(Path("/bin/zsh").exists(), "no zsh")
+    def test_a_zsh_tab_wakes_with_one_argument_or_none(self):
+        win, sid = self.zsh_agent()
+        pid = self.records()[sid]["pid"]
+        self.sl("sleep", win)
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.t("send-keys", "-t", win, "Space", "Space")
+        self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+        # Asleep again, and a plain wake: no argument added.
+        self.sl("sweep")
+        pid = self.records()[sid]["pid"]
+        self.sl("sleep", win, "--force-idle")
+        self.until("the viewer", lambda: self.viewer_pid(win))
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait"))
+        self.assertNotEqual(self.records()[sid]["pid"], pid)
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+
+
 class Harnesses(SleepBase):
     """The other harnesses: tied by closed-tabs.sh's lookup, their composer
     read from the screen (tmux-mcp's readers), back by that lookup again."""
@@ -840,6 +1012,7 @@ class Harnesses(SleepBase):
         cwd = str(self.home / "work")
         self.assertEqual((r["kind"], r["cmd"], r["cwd"], r["tail"]), ("codex", f"command codex resume '{sid}'", cwd, ""))
         self.assertTrue(r["line"].endswith(f" && cd '{cwd}' && command codex resume '{sid}'"), r["line"])
+        self.assertNotIn("_catchup", r["line"])                  # another harness: never a catch-up
         # Still the same idle codex to everything else (its exit cleared them).
         self.assertEqual((self.opt(win, "@agent_state"), self.opt(win, "@agent_kind"), self.opt(win, "@agent_summary")),
                          ("idle", "codex", "proj/My codex"))
@@ -1128,9 +1301,12 @@ class Abby(SleepBase):
         self.assertRegex(self.opt(win, "@agent_asleep"), rf"^\d+ abby {sid}$")
         r = self.rec(sid)
         self.assertEqual((r["kind"], r["cmd"]), ("abby", f"command abby --resume '{sid}'"))
-        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait"))
+        self.assertTrue(r["line"].endswith(f" && cd '{self.home / 'work'}' && {self.resume(sid)}"), r["line"])
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))
         self.assertNotEqual(self.sessions()[sid]["pid"], pid)
         self.assertEqual(self.opt(win, "@agent_asleep"), "")
+        # abby is a Claude Code too: Mack's ⌥W , sends it the catch-up.
+        self.assertEqual(self.argv()[-1], ["--resume", sid, CATCHUP])
 
     def test_abby_rules(self):
         # Its own config dir's settings: a resume that would stop at a dialog.
@@ -1182,6 +1358,7 @@ class Families(SleepBase):
         r = self.rec(cs)
         self.assertEqual((r["tail"], r["spawn"]), (tail, "s-abc123"))
         self.assertTrue(r["line"].endswith(f" && {{ {r['cmd']}; {tail}; }}"), r["line"])
+        self.assertNotIn("_catchup", r["line"])     # woken to take work: never a catch-up
         self.assertIn("_tail s-abc123", self.spawn_log())
         # Its links stay as they were.
         self.assertEqual((self.opt(c, "@agent_child"), self.opt(c, "@agent_spawn_id"), self.opt(p, "@agent_kids")),
@@ -1280,7 +1457,7 @@ class Drafts(SleepBase):
         self.assertEqual((r["draft"], r["draft_file"], r["draft_done"]), (self.DRAFT, str(f), ""))
         cwd = str(self.home / "work")
         self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{self.rec_path(sid)}' && touch "
-                                    f"'{self.rec_path(sid)}.woke' && cd '{cwd}' && {self.piece(sid)}{r['cmd']}")
+                                    f"'{self.rec_path(sid)}.woke' && cd '{cwd}' && {self.piece(sid)}{self.resume(sid)}")
         self.assertIn("first line: it", Path(r["snapshot"]).read_text())   # the preview, at its own size
         self.assertIn(f"its draft kept in {f}", self.slog())
         # Space Space: the resume, and the draft pasted once into the new,
@@ -1289,6 +1466,8 @@ class Drafts(SleepBase):
         self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
         self.until("the draft back", lambda: "draft put back" in self.slog(), secs=30)
         self.assertEqual((self.home / "composer").read_text(), self.DRAFT)
+        # Its draft pending: no catch-up turn to take the composer from it.
+        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
         time.sleep(0.5)
         self.assertEqual((self.home / "input.log").read_bytes(),
                          b"\x1b[200~" + self.DRAFT.replace("\n", "\r").encode() + b"\x1b[201~")

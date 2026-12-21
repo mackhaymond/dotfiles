@@ -4,8 +4,10 @@
 #
 #   agent-sleep.sh sleep @W [--force-idle] [--dry-run]   by hand (a key); may be on screen
 #                                                        exit 0 asleep, 3 refused, 1 failed
-#   agent-sleep.sh wake @W [--wait]                      SIGUSR1 to its viewer; --wait: until
+#   agent-sleep.sh wake @W [--wait] [--catch-up]         SIGUSR1 to its viewer; --wait: until
 #                                                        it is back (90 s). 0 awake, 3 not asleep, 1 failed
+#                                                        --catch-up: Mack's own wake (⌥W ,): a claude/abby
+#                                                        tab resumes with "catch me up" (Space Space too)
 #   agent-sleep.sh sweep [--dry-run]                     the timer's pass (agent-refresh.sh
 #                                                        check runs it too)
 #   agent-sleep.sh restore                               after a tmux-resurrect restore

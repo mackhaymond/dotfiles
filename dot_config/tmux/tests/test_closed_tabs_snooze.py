@@ -308,6 +308,89 @@ class SnoozeOnAServer(ServerBase):
         self.assertEqual(len(new), 3)
         self.assertEqual([bool(self.back(w)) for w in new], [True, False, True])
 
+    # -- the catch-up a snoozed Claude tab comes back with ---------------------
+    CATCHUP = " 'catch me up (sent automatically: this tab just came back from a snooze)'"
+
+    def recorder(self):
+        """New windows record their folder and ZSH_AUTOSTART into
+        autostart/<pane id> and sleep (as test_agent_launch's): no shell, no
+        agent ever runs."""
+        self.auto = Path(self.tmp, "autostart")
+        self.auto.mkdir()
+        self.t("set", "-g", "default-command",
+               f'printf "%s\\n%s" "$PWD" "$ZSH_AUTOSTART" > {self.auto}/"$TMUX_PANE"; exec sleep 600')
+
+    def autostart(self, win):
+        """→ (its folder's name, its ZSH_AUTOSTART)."""
+        f = self.auto / self.t("display", "-p", "-t", win, "#{pane_id}")
+        end = time.time() + 5
+        while not f.exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(f.exists(), win)
+        time.sleep(0.05)
+        where, auto = f.read_text().split("\n", 1)
+        return Path(where).name, auto
+
+    def agent_entry(self, id_, tool="claude", cmd=None, **kw):
+        """A snoozed agent entry, due, in its own folder (named for its id:
+        that is how its new window is told apart)."""
+        now = int(time.time())
+        sid = f"0e3c1f9a-{id_[:4].ljust(4, '0')}-4222-8333-123456789abc"
+        cwd = Path(self.tmp, id_)
+        cwd.mkdir(exist_ok=True)
+        e = dict(session="proj", tmux_session="", cwd=str(cwd), label=id_, pinned=True, stashed_ts=now - 50,
+                 wake_at=now - 5, tool=tool, session_id=sid,
+                 cmd=cmd if cmd is not None else f"command claude --model 'claude-opus-5-5' --resume '{sid}'")
+        e.update(kw)
+        return entry(id_, now - 50, **e)
+
+    def woken(self, *ids, verb=("wake",)):
+        """Run `wake <ids>` (or another verb) → {entry id: its new window's ZSH_AUTOSTART}."""
+        before = {w.split()[0] for w in self.windows("proj")}
+        self.run_script(*verb, *ids)
+        new = [w.split()[0] for w in self.windows("proj") if w.split()[0] not in before]
+        return dict(self.autostart(w) for w in new)
+
+    def test_a_woken_claude_tab_is_sent_the_catch_up(self):
+        self.t("new-session", "-d", "-s", "proj", "sleep 600")
+        self.recorder()
+        cx = "0e3c1f9a-cdx0-4222-8333-123456789abc"
+        es = [self.agent_entry("woke"),
+              self.agent_entry("codex", tool="codex", cmd=f"command codex resume '{cx}'"),
+              self.agent_entry("fresh", cmd="command claude --model 'claude-opus-5-5'")]   # no --resume: no prompt
+        self.write(*es)
+        got = self.woken("woke", "codex", "fresh")
+        self.assertEqual(got, {"woke": es[0]["cmd"] + self.CATCHUP, "codex": es[1]["cmd"], "fresh": es[2]["cmd"]})
+        # By hand (reopen): as it was, nothing added.
+        hand = self.agent_entry("hand", wake_at=int(time.time()) + 3600)
+        self.write(hand)
+        self.assertEqual(self.woken("proj", "", "hand", verb=("reopen",)), {"hand": hand["cmd"]})
+
+    def test_a_family_wake_sends_the_catch_up_to_its_root_only(self):
+        self.t("new-session", "-d", "-s", "proj", "sleep 600")
+        self.recorder()
+        fam = dict(group="g-1")
+        es = [self.agent_entry("root", group_ord=0, **fam), self.agent_entry("kid", group_ord=1, **fam),
+              self.agent_entry("kid2", group_ord="2", **fam),
+              self.agent_entry("solo", group="")]                    # no group: a root of its own
+        self.write(*es)
+        got = self.woken("root", "kid", "kid2", "solo")
+        self.assertEqual(got, {"root": es[0]["cmd"] + self.CATCHUP, "kid": es[1]["cmd"], "kid2": es[2]["cmd"],
+                               "solo": es[3]["cmd"] + self.CATCHUP})
+
+    def test_auto_catchup_0_turns_it_off(self):
+        self.t("new-session", "-d", "-s", "proj", "sleep 600")
+        self.recorder()
+        self.t("set", "-g", "@auto_catchup", "0")
+        e = self.agent_entry("off")
+        self.write(e)
+        self.assertEqual(self.woken("off"), {"off": e["cmd"]})
+        # Any other value: on.
+        self.t("set", "-g", "@auto_catchup", "1")
+        e = self.agent_entry("on")
+        self.write(e)
+        self.assertEqual(self.woken("on"), {"on": e["cmd"] + self.CATCHUP})
+
     # -- reopened by hand before the alarm -------------------------------------
     def fake_space_sh(self):
         """SPACE_SH: `revive` makes the session (or fails / makes a hidden
