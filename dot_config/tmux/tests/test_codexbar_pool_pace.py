@@ -1054,5 +1054,91 @@ class ToggleAndFailureTests(PoolPaceTestCase):
         self.assertIsNone(block['weekly_pace']['members'][0]['slot'])
 
 
+def effort(a, b, events):
+    """The contract, by brute segments: cost-weighted length of [a, b]."""
+    cuts = sorted({a, b} | {t for f, u, _ in events for t in (f, u) if a < t < b})
+    return sum((y - x) * next((c for f, u, c in events if f <= x and y <= u), 1)
+               for x, y in zip(cuts, cuts[1:]))
+
+
+class UsageEventTests(PoolPaceTestCase):
+    """One-off usage events: an even pace is even work, not even time."""
+
+    def events(self, *rows, raw=None):
+        path = self.home.cache / 'usage-events.json'
+        path.write_text(raw if raw is not None else json.dumps({'events': [
+            {'provider': p, 'label': '2x', 'from': iso_z(f), 'until': iso_z(u), 'cost': c}
+            for p, f, u, c in rows]}))
+
+    def expected(self, used, resets, events, window=WEEK_W):
+        start = resets - window
+        return round_away(used - 100 * effort(start, NOW, events) / effort(start, resets, events))
+
+    def test_one_account_across_each_edge(self):
+        for f, u in ((NOW - DAY, NOW + 10 * DAY), (NOW - 10 * DAY, NOW + DAY),
+                     (NOW + DAY, NOW + 2 * DAY), (NOW - HOUR, NOW + HOUR)):
+            with self.subTest(f=f - NOW, u=u - NOW):
+                self.events(('claude', f, u, 0.5))
+                block = self.home.refresh()
+                want = self.expected(27, A2_WEEKLY_RESETS, [(f, u, 0.5)])
+                self.assertEqual(block['weekly_pace']['delta'], want)
+                self.assertEqual(block['weekly_text'], f'27% ({want:+d}%)')
+                self.assertEqual(block['weekly_pace']['rates'],
+                                 [{'from': f, 'until': u, 'cost': 0.5, 'label': '2x'}])
+                self.assertEqual(block['session_pace']['delta'],
+                                 self.expected(12, A2_SESSION_RESETS, [(f, u, 0.5)], SESSION_W))
+
+    def test_pool(self):
+        self.home.cswap()
+        ev = (NOW - DAY, NOW + 5 * DAY, 0.5)
+        self.events(('claude',) + ev)
+        pace = self.home.refresh()['weekly_pace']
+        want = round_away(max(
+            100 * effort(NOW, h['at'], [ev]) / effort(h['at'] - WEEK_W, h['at'], [ev])
+            - 100 * h['avail'] / 200 for h in pace['horizons']))
+        self.assertEqual(pace['delta'], want)
+        self.assertNotEqual(want, 16)
+
+    def test_no_effect(self):
+        self.home.cswap()
+        plain = self.home.refresh()
+        covering = ('claude', NOW - 20 * DAY, NOW + 20 * DAY, 0.5)
+        self.events(covering)
+        self.assertEqual(self.home.refresh()['weekly_pace']['delta'], plain['weekly_pace']['delta'])
+        for raw in ('', '{', '{}', '[]', '{"events": [1, {"provider": "claude"}]}',
+                    json.dumps({'events': [{'provider': 'claude', 'from': 'x', 'until': 'y', 'cost': 0.5}]})):
+            self.events(raw=raw)
+            self.assertEqual(self.home.refresh(), plain, raw)
+        self.events(('codex', NOW - DAY, NOW + DAY, 0.5), ('claude', NOW - 40 * DAY, NOW - 30 * DAY, 0.5),
+                    ('claude', NOW + DAY, NOW - DAY, 0.5), ('claude', NOW - DAY, NOW + DAY, 0))
+        self.assertEqual(self.home.refresh(), plain)
+
+    def eta(self, used, resets):
+        body = (f'. "$0"; select_provider claude; '
+                f'pace_eta_seconds {used} 10080 {resets} {NOW} weekly')
+        out = subprocess.run(['/bin/bash', '-c', body, str(self.lib())], capture_output=True,
+                             text=True, timeout=30, env=self.home.env())
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return int(out.stdout)
+
+    def lib(self):
+        # The script up to (not including) its command dispatch.
+        text = STATUS.read_text()
+        path = self.home.root / 'lib.sh'
+        path.write_text(text[:text.rindex('main "$@"')])
+        return path
+
+    def test_run_out_slows_down_when_work_doubles(self):
+        resets = NOW + 4 * DAY                      # 3 days in
+        self.assertAlmostEqual(self.eta(60, resets), 2 * DAY, delta=2)
+        # Cheap work for the first 3 days and one more, then full price:
+        # 60 points took 1.5 effort-days, so 40 take 1 = a day at 0.5 + 0.5.
+        self.events(('claude', NOW - 5 * DAY, NOW + DAY, 0.5))
+        self.assertAlmostEqual(self.eta(60, resets), 1.5 * DAY, delta=2)
+        # Promotion starts now: 40 points are 2 effort-days, 4 at half price.
+        self.events(('claude', NOW, NOW + 10 * DAY, 0.5))
+        self.assertAlmostEqual(self.eta(60, resets), 4 * DAY, delta=2)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1018,6 +1018,103 @@ color_for_used_percent() {
   fi
 }
 
+# ── One-off usage events ────────────────────────────────────────────────────
+#
+# A provider sometimes changes what work costs for a while ("2x usage until
+# Jan 3": the same work fills the limits half as fast). An even pace is even
+# WORK, so while such an event covers only part of a window the straight line
+# bends: an hour inside it should spend `cost` as many points as an hour
+# outside. Nobody keeps the list: usage-events-sync.py finds the events on the
+# providers' own pages (events_sync_if_due) and writes usage-events.json:
+#
+#   {events: [{provider, label, from, until, cost}]}   from/until ISO UTC ("...Z");
+#   cost: points per unit of work against normal (0.5 = a 2x promotion)
+#
+# Everywhere the pace math took a length of time it takes the EFFORT of that
+# span instead: effort(a,b) = (b - a) + sum of (cost - 1) x overlap. With no
+# event near, or one covering the whole window, every answer is the plain one.
+# Events for one provider must not overlap (a later one that does is dropped),
+# and rows that do not parse are ignored. An event more than 8 days off cannot
+# touch a window open now and is left out, so an old row is harmless.
+#
+# Published as `rates` [{from, until, cost, label}] on each <family>_pace, only
+# when there are any: UsageBar and CuaNotch evaluate the same formula live.
+#
+# load_usage_rates PROVIDER NOW answers in USAGE_RATES_JSON and, for awk,
+# USAGE_RATES ("from:until:cost ...").
+USAGE_EVENTS_FILE="${CODEXBAR_USAGE_EVENTS_FILE:-${CACHE_DIR}/usage-events.json}"
+USAGE_RATES_JSON='[]'
+USAGE_RATES=''
+load_usage_rates() {
+  local provider="$1" now="$2" line
+  USAGE_RATES_JSON='[]'
+  USAGE_RATES=''
+  [[ -f "$USAGE_EVENTS_FILE" && "$now" =~ ^[0-9]+$ ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  line="$(jq -r --arg p "$provider" --argjson now "$now" '
+    [ (if type == "object" then .events else null end) | arrays | .[] | objects | select(.provider == $p)
+      | {from: (.from | fromdateiso8601? // null), until: (.until | fromdateiso8601? // null),
+         cost, label: (.label // "" | tostring)}
+      | select(.from != null and .until != null and (.cost | type) == "number")
+      | select(.from < .until and .cost > 0 and .cost <= 10)
+      | select(.until > $now - 691200 and .from < $now + 691200) ]
+    | sort_by(.from)
+    | reduce .[] as $e ([]; if length > 0 and $e.from < .[-1].until then . else . + [$e] end)
+    | tojson + "\u001f" + (map("\(.from):\(.until):\(.cost)") | join(" "))
+  ' "$USAGE_EVENTS_FILE" 2>/dev/null || true)"
+  [[ "$line" == '['*$'\x1f'* ]] || return 0
+  USAGE_RATES_JSON="${line%%$'\x1f'*}"
+  USAGE_RATES="${line#*$'\x1f'}"
+}
+
+# --tick's share: look for new events every 6 hours, in the background. The
+# marker is touched here first, so a slow run is not started twice; the script
+# back-dates it to retry sooner after a failure.
+USAGE_EVENTS_SYNC_BIN="${HOME}/.config/tmux/scripts/usage-events-sync.py"
+USAGE_EVENTS_SYNC_MARKER="${CACHE_DIR}/usage-events.synced"
+events_sync_if_due() {
+  [[ -x "$USAGE_EVENTS_SYNC_BIN" ]] || return 0
+  local now ts=0
+  now="$(now_epoch)"
+  if [[ -f "$USAGE_EVENTS_SYNC_MARKER" ]]; then
+    ts="$(stat -f %m "$USAGE_EVENTS_SYNC_MARKER" 2>/dev/null || stat -c %Y "$USAGE_EVENTS_SYNC_MARKER" 2>/dev/null || echo 0)"
+  fi
+  (( now - ts >= 21600 || now < ts )) || return 0
+  : >"$USAGE_EVENTS_SYNC_MARKER" 2>/dev/null || return 0
+  ( "$USAGE_EVENTS_SYNC_BIN" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  return 0
+}
+
+# awk: effort(a, b), and advance(t, need): the moment `need` effort after t.
+# Both read -v rates="$USAGE_RATES".
+USAGE_EFFORT_AWK='
+  function rates_load() { if (!rates_ok) { rates_n = split(rates, rates_rows, " "); rates_ok = 1 } }
+  function effort(a, b,   i, x, f, u, e) {
+    rates_load(); e = b - a
+    for (i = 1; i <= rates_n; i++) {
+      split(rates_rows[i], x, ":")
+      f = x[1] + 0; if (f < a) f = a
+      u = x[2] + 0; if (u > b) u = b
+      if (u > f) e += (x[3] - 1) * (u - f)
+    }
+    return e
+  }
+  function advance(t, need,   i, x) {
+    rates_load()
+    for (i = 1; i <= rates_n; i++) {
+      split(rates_rows[i], x, ":")
+      if (x[2] + 0 <= t) continue
+      if (x[1] + 0 > t) {
+        if (need <= x[1] - t) return t + need
+        need -= x[1] - t; t = x[1] + 0
+      }
+      if (need <= (x[2] - t) * x[3]) return t + need / x[3]
+      need -= (x[2] - t) * x[3]; t = x[2] + 0
+    }
+    return t + need
+  }
+'
+
 # Compute signed pacing delta in percentage points: actual_used% - expected_used%
 # at the current point in the window. Positive => over pace, negative => under pace.
 # Prints a signed integer like "+5" or "-3" on success; prints nothing when the
@@ -1053,9 +1150,10 @@ pace_delta() {
     return 0
   fi
 
-  awk -v a="$actual_used_percent" -v e="$elapsed" -v d="$duration" 'BEGIN {
+  awk -v a="$actual_used_percent" -v now="$now" -v reset="$resets_at" -v d="$duration" \
+      -v rates="${USAGE_RATES:-}" "$USAGE_EFFORT_AWK"'BEGIN {
     if (d <= 0) { exit }
-    expected = (e / d) * 100
+    expected = effort(reset - d, now) / effort(reset - d, reset) * 100
     delta = a - expected
     if (delta < 0) { sign = "-"; delta = -delta } else { sign = "+" }
     printf "%s%d", sign, int(delta + 0.5)
@@ -1338,7 +1436,8 @@ append_usage_history() {
 
 # Recent-rate (% per second) from the history file, scoped to the current
 # rolling window. Picks samples with matching resets_at within the last
-# window_seconds, then derives rate = du / dt across the chronological
+# window_seconds, then derives rate = du / effort (see "One-off usage
+# events"; du / dt when no event is near) across the chronological
 # earliest and latest sample in that slice. Requires at least 2 samples
 # spanning at least min_span_seconds (guards against extrapolating from a
 # single message). Empty stdout when not computable (no jq, no history,
@@ -1383,7 +1482,7 @@ pace_recent_rate() {
     "$history_file" 2>/dev/null || true)"
   [[ -n "$samples" ]] || return 0
 
-  awk -v min_span="$min_span_seconds" '
+  awk -v min_span="$min_span_seconds" -v rates="${USAGE_RATES:-}" "$USAGE_EFFORT_AWK"'
     BEGIN { n = 0 }
     {
       line = $0
@@ -1404,7 +1503,7 @@ pace_recent_rate() {
       if (dt <= 0) exit
       if (dt < min_span) exit
       if (du <= 0) exit
-      printf "%.10f", du / dt
+      printf "%.10f", du / effort(min_t, max_t)
     }
   ' <<<"$samples"
 }
@@ -1430,6 +1529,10 @@ pace_eta_seconds() {
   [[ "$window_minutes" =~ ^[0-9]+$ ]] || return 0
   [[ "$resets_at" =~ ^[0-9]+$ ]] || return 0
   [[ "$now" =~ ^[0-9]+$ ]] || return 0
+
+  # Every rate below is points per second of EFFORT ("One-off usage events").
+  # The print path reaches this without a render, so load them here.
+  load_usage_rates "$ACTIVE_PROVIDER" "$now"
 
   local duration time_until_reset elapsed
   duration=$(( window_minutes * 60 ))
@@ -1461,7 +1564,7 @@ pace_eta_seconds() {
       min_elapsed=60
     fi
     if (( elapsed >= min_elapsed )); then
-      rate_long="$(awk -v u="$used" -v e="$elapsed" 'BEGIN { printf "%.10f", u/e }')"
+      rate_long="$(awk -v u="$used" -v e="$elapsed" -v now="$now" -v rates="${USAGE_RATES:-}" "$USAGE_EFFORT_AWK"'BEGIN { printf "%.10f", u/effort(now - e, now) }')"
     fi
 
     rate="$(awk -v r10="${rate10:-0}" -v r30="${rate30:-0}" -v rL="${rate_long:-0}" '
@@ -1482,15 +1585,15 @@ pace_eta_seconds() {
       min_elapsed_fb=60
     fi
     (( elapsed >= min_elapsed_fb )) || return 0
-    rate="$(awk -v u="$used" -v e="$elapsed" 'BEGIN { printf "%.10f", u/e }')"
+    rate="$(awk -v u="$used" -v e="$elapsed" -v now="$now" -v rates="${USAGE_RATES:-}" "$USAGE_EFFORT_AWK"'BEGIN { printf "%.10f", u/effort(now - e, now) }')"
     [[ -n "${rate:-}" ]] || return 0
   fi
 
-  awk -v u="$used" -v r="$rate" 'BEGIN {
+  awk -v u="$used" -v r="$rate" -v now="$now" -v rates="${USAGE_RATES:-}" "$USAGE_EFFORT_AWK"'BEGIN {
     rem = 100 - u
     if (rem <= 0) { printf "%d", 0; exit }
     if (r <= 0) { exit }
-    eta = rem / r
+    eta = advance(now, rem / r) - now
     if (eta < 0) eta = 0
     printf "%d", int(eta + 0.5)
   }'
@@ -3483,11 +3586,14 @@ write_usage_cache() {
                             + {provider: $primary, label: "Claude",
                                raw_file: $primary_raw, history_file: $primary_history})}
          else {} end) as $seed
-      # `*` is a recursive merge, so a status patch updates state/checked_at
-      # and leaves the numbers under it alone. Only configured providers
+      # Merged key by key, so a status patch updates state/checked_at and
+      # leaves the numbers beside it alone. Not `*`: that also merges INSIDE a
+      # <family>_pace, and a field the new one no longer has (rates once the
+      # event is over, a pool of two that became one account) stayed forever.
+      # Only configured providers
       # survive the filter: a provider dropped from @codexbar_providers
       # should stop being drawn, not linger with month-old numbers.
-      | (($seed * $blocks)
+      | (($seed + ($blocks | with_entries(.key as $k | .value |= (($seed[$k] // {}) + .))))
          | with_entries(select(.key as $k | $enabled | index($k)))
          | with_entries(.value |=
              ({updated_at: 0, checked_at: 0, state: "error", breakdown: []} * .))) as $providers
@@ -3571,6 +3677,9 @@ json_int_or_null() {
 #                 (a window that resets before T refills by its CAP, not 100)
 #   delta         max over horizons with 0 < T − now ≤ W of
 #                   100·(T − now)/W − 100·avail(T)/C
+#                 (near a one-off usage event the first term is
+#                 100·effort(now, T)/effort(T − W, T); see "One-off usage
+#                 events")
 #                 rounded half away from zero. Positive = over pace.
 #
 # With every cap 100, C = 100·n, the level is the members' mean and the
@@ -3720,6 +3829,10 @@ POOL_PACE_JQ='
   # no unary minus on an expression.)
   def round_away: if . < 0 then 0 - (((0 - .) + 0.5) | floor) else ((. + 0.5) | floor) end;
   def signed: if . == null then "" elif . >= 0 then "+\(.)" else "\(.)" end;
+  # See "One-off usage events".
+  def effort($a; $b):
+    ($b - $a) + ([ $rates[] | ([.from, $a] | max) as $f | ([.until, $b] | min) as $u
+                   | select($u > $f) | (.cost - 1) * ($u - $f) ] | add // 0);
   # A sequence.json account entry: its weekly cap, 100 minus its
   # weeklyReservePct. Only a whole number in [0, 50] counts as a reserve (cswap
   # accepts no other); absent, null, fractional, out of range or not a number
@@ -3781,7 +3894,7 @@ POOL_PACE_JQ='
                  resets_at: ([ $ms[].resets_at ] | min),
                  horizons: $hz,
                  delta: ([ $hz[] | select(.at - $now > 0 and .at - $now <= $W)
-                           | (100 * (.at - $now) / $W) - (100 * .avail / $C) ]
+                           | (100 * effort($now; .at) / effort(.at - $W; .at)) - (100 * .avail / $C) ]
                          | if length == 0 then null else (max | round_away) end),
                  members: $ms}
             end
@@ -3836,7 +3949,7 @@ pool_pace_read() {
     --rawfile seq "$CSWAP_SEQUENCE_FILE" --rawfile usage "$CSWAP_USAGE_CACHE_FILE" \
     --arg email "$CLAUDE_ACCOUNT_EMAIL" --arg org "$CLAUDE_ACCOUNT_ORG" \
     --arg m "$SCOPED_MODEL_NAME" --argjson now "$now" \
-    --argjson max_age "$POOL_PACE_MAX_AGE_SECONDS" --argjson act "$act" \
+    --argjson max_age "$POOL_PACE_MAX_AGE_SECONDS" --argjson rates "$USAGE_RATES_JSON" --argjson act "$act" \
     "$POOL_PACE_JQ" 2>/dev/null || true)"
   [[ -n "${line:-}" ]] || return 0
 
@@ -3909,6 +4022,7 @@ render_provider_block() {
   local provider="$1" updated_at="$2"
 
   RENDER_BLOCK=''
+  load_usage_rates "$provider" "$updated_at"
   # No session limit means no session numbers, whatever else filled them.
   if [[ "${FETCH_SESSION_LIMIT:-}" == 0 ]]; then
     FETCH_SESSION_USED=''
@@ -4098,11 +4212,13 @@ render_provider_block() {
     --argjson weekly_delta "$(json_int_or_null "$weekly_delta")" \
     --argjson scoped_delta "$(json_int_or_null "$scoped_delta")" \
     --argjson session_limit "$session_limit" \
+    --argjson rates "$USAGE_RATES_JSON" \
     '
      # <family>_pace: the pool object when the pool applies, else this
      # account alone (one horizon, the pace_delta delta). See "Pooled pace".
+     # rates: the one-off usage events its readers must weigh, when any.
      def pace($pool; $used; $win; $resets; $delta):
-       if $pool != null then $pool
+       (if $pool != null then $pool
        elif $used == null then null
        else {scope: "account", accounts: 1, window_minutes: $win, used: $used,
              horizons: (if $resets == null then [] else [{at: $resets, avail: (100 - $used)}] end),
@@ -4110,7 +4226,8 @@ render_provider_block() {
              members: [{slot: (if $pool_slot == "" then null else $pool_slot end),
                         email: (if $account_email == "" then null else $account_email end),
                         used: $used, resets_at: $resets, active: true, as_of: $updated_at}]}
-       end;
+       end)
+       | if type == "object" and ($rates | length) > 0 then . + {rates: $rates} else . end;
      {
        provider: $provider, label: $label, state: "ok",
        account: (if $account == "" then null else $account end),
@@ -5166,6 +5283,7 @@ main() {
       fi
       # Codex's live numbers and account pool (codex-pool.json), once a minute.
       codex_pool_sync_if_due || true
+      events_sync_if_due || true
       if any_provider_refresh_due "$(now_epoch)"; then
         spawn_background_refresh_locked || true
       fi

@@ -25,6 +25,8 @@ def run_functions(names, body, **env):
     """Define `names` from the status script, then run `body` under bash."""
     cut = ''.join(f"eval \"$(awk '/^{n}\\(\\) {{/{{f=1}} f{{print}} f&&/^}}/{{exit}}' \"$STATUS\")\"\n"
                   for n in names)
+    # The awk helpers the pace functions share.
+    cut += "eval \"$(awk \"/^USAGE_EFFORT_AWK='/{f=1} f{print} f&&/^'/{exit}\" \"$STATUS\")\"\n"
     script = 'set -euo pipefail\nlog_warn() { :; }\nlog_info() { :; }\nnow_epoch() { date +%s; }\n' + cut + body
     full = dict(os.environ, STATUS=str(STATUS), **env)
     return subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=20, env=full)
