@@ -1577,5 +1577,143 @@ class Codex(Base):
         self.assertEqual((done["active_s"], done["measure"]), (600, "turns"))
 
 
+class ExplainedEtr(Base):
+    """2026-12-21: a bare `etr` printed "14" and the agent asking could not
+    tell what it was (which task, from what), and the parent's own work
+    after its subagent returned was not in it. Now: the number on stdout,
+    one basis line on stderr, and the measured tail after children."""
+
+    hook = Auto.hook
+    P50 = Continuity.P50
+    etr = Continuity.etr
+    last_etr_event = Continuity.last_etr_event
+
+    def child_out(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.hook(ev="auto_open", id="aU1", ts=10, level="unit", sid="S1", agent_id="k1",
+                  agent_type="general-purpose", desc="Fix the findings", round=1)
+        self.add(self.plog, [{"ts": T + 600, "sid": "S1", "agent_id": "k1", "pct": 30, "etr": 20, "relayed": True}])
+
+    def bare(self, *extra, at=660):
+        return self.run_at("etr", "--pct", "40", "--sid", "S1", "--win", "@1", *extra, at=at, me={}, log=False)
+
+    def test_bare_etr_keeps_the_number_on_stdout_and_says_what_it_is_on_stderr(self):
+        self.child_out()
+        r = self.bare()
+        self.assertRegex(r.stdout, r"^\d+\n$")
+        self.assertIn("agent-time: ~", r.stderr)
+        self.assertIn("job aJ", r.stderr)
+        self.assertIn('"Fix the findings"', r.stderr)
+        self.assertIn("own work after it returns", r.stderr)
+        self.assertIn("no kind/size", r.stderr)
+        self.assertEqual(self.bare("--quiet").stderr, "")
+        self.assertEqual(self.bare("--json").stderr, "")
+        self.assertEqual(self.bare("--log").stderr, "")
+
+    def test_json_carries_the_basis(self):
+        self.child_out()
+        e = self.etr(40, 660)
+        self.assertIn("job aJ", e["basis"])
+        self.assertTrue(e["unsized"])
+        self.assertIn("after_kids", e)
+        self.assertAlmostEqual(self.last_etr_event()["after_kids"], e["after_kids"], delta=0.06)
+
+    def test_no_until_and_no_history_adds_a_share_of_our_own_remaining(self):
+        self.child_out()
+        e = self.etr(40, 660)
+        own = self.P50 * 0.6  # joined at 40%
+        self.assertAlmostEqual(e["after_kids"], own * AT.TAIL_FALLBACK_X, delta=0.2)
+        self.assertAlmostEqual(e["etr"], 19 + own * AT.TAIL_FALLBACK_X, delta=0.2)
+        self.assertIn("too few finished jobs", e["basis"])
+
+    def test_no_until_uses_the_measured_tail_of_finished_jobs(self):
+        for i in range(AT.TAIL_MIN_N):
+            base = -200000 + i * 5000
+            self.hook(ev="auto_open", id=f"aH{i}", ts=base, level="job", sid=f"H{i}")
+            self.hook(ev="done", id=f"aH{i}", ts=base + 900, auto=True, why="stop", active_s=900, trivial=False,
+                      tail_s=120 + i)
+        self.child_out()
+        e = self.etr(40, 660)
+        self.assertAlmostEqual(e["after_kids"], 2.06, delta=0.05)  # median of 120..127 s
+        self.assertAlmostEqual(e["etr"], 19 + 2.06, delta=0.1)
+        self.assertIn(f"median of {AT.TAIL_MIN_N} finished jobs", e["basis"])
+
+    def test_until_keeps_its_formula(self):
+        self.child_out()
+        e = self.etr(40, 660, "--until", "70")
+        own = self.P50 * 0.6
+        self.assertAlmostEqual(e["etr"], 19 + own * 30 / 60, delta=0.2)
+
+    def test_a_described_job_with_a_subagent_out_gets_no_describe_hint(self):
+        self.child_out()
+        self.run_at("start", "the thing", "--kind", "implement", "--size", "S", "--sid", "S1", "--win", "@1",
+                    at=650, me={})
+        r = self.bare()
+        self.assertNotIn("for a sharper number", r.stderr)
+        self.assertNotIn("has no", r.stderr)
+        self.assertFalse(self.etr(40, 670)["unsized"])
+
+    def test_the_basis_says_when_our_own_remaining_sets_the_number(self):
+        self.child_out()
+        self.add(self.plog, [{"ts": T + 650, "sid": "S1", "agent_id": "k1", "pct": 95, "etr": 0.5, "relayed": True}])
+        e = self.etr(5, 660)  # early: our own remaining dwarfs the child's half minute
+        self.assertNotEqual(e["kind"], "children")
+        self.assertIn("own remaining work is longer", e["basis"])
+
+    def test_a_described_task_is_not_unsized(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1")
+        self.assertTrue(self.etr(10, 60)["unsized"])
+        self.run_at("start", "the thing", "--kind", "implement", "--size", "S", "--sid", "S1", "--win", "@1",
+                    at=70, me={})
+        e = self.etr(20, 120)
+        self.assertFalse(e["unsized"])
+        self.assertNotIn("has no", e["basis"])
+
+
+class Tails(unittest.TestCase):
+    def task(self, id_, status="done", level="job", parent=None, **end):
+        return {"id": id_, "status": status, "level": level, "parent": parent, "end": end or None}
+
+    def tasks(self, *ts):
+        return {t["id"]: t for t in ts}
+
+    def test_tail_s_wins_then_the_wall_gap_clipped_and_waits_on_mack_skipped(self):
+        ts = self.tasks(
+            self.task("j1", ts=1000, active_s=600, tail_s=60),
+            self.task("c1", level="unit", parent="j1", ts=500),
+            self.task("j2", ts=1000, active_s=100, why="stop"),        # gap 400 s, clipped to its 100 s active
+            self.task("c2", level="unit", parent="j2", ts=600),
+            self.task("j3", ts=9000, active_s=900, why="next prompt"),  # waiting on Mack: skipped
+            self.task("c3", level="unit", parent="j3", ts=600),
+            self.task("j4", ts=1000, active_s=600, why="stop"),        # no children: not a sample
+        )
+        med, n = AT.tail_stats(ts)
+        self.assertEqual(n, 2)
+        self.assertAlmostEqual(med, (1.0 + 100 / 60) / 2)
+
+    def test_a_child_closing_after_its_parent_is_no_sample(self):
+        ts = self.tasks(self.task("j1", ts=1000, active_s=600, why="stop"),
+                        self.task("c1", level="unit", parent="j1", ts=1200))
+        self.assertEqual(AT.tail_stats(ts), (0.0, 0))
+
+    def test_job_tail_s_is_active_time_after_the_last_child(self):
+        ts = self.tasks(self.task("j1", status="open", end=None),
+                        self.task("c1", level="unit", parent="j1", ts=T + 400),
+                        self.task("c2", level="unit", parent="j1", ts=T + 700))
+        ts["j1"]["end"] = None
+        m = {"active_s": 900.0, "iv": [(T, T + 500), (T + 600, T + 1000)]}
+        self.assertEqual(AT.job_tail_s(ts["j1"], ts, m), 300.0)  # 900 active, 600 of it by T+700
+        self.assertIsNone(AT.job_tail_s(ts["c1"], ts, m))  # a unit has no tail
+
+    def test_a_child_closed_but_not_yet_written_done_counts_at_its_close(self):
+        # finalize measures the parent (opened first) before its child in one pass
+        ts = self.tasks(self.task("j1", status="closing", end=None),
+                        self.task("c1", level="unit", parent="j1", ts=T + 100),
+                        {"id": "c2", "status": "closing", "level": "unit", "parent": "j1", "end": None,
+                         "close": {"ts": T + 700, "why": "stop"}})
+        ts["j1"]["end"] = None
+        self.assertEqual(AT.last_child_end(ts["j1"], ts), T + 700)
+
+
 if __name__ == "__main__":
     unittest.main()

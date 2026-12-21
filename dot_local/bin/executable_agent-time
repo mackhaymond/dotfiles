@@ -119,8 +119,22 @@ past checkpoints, shrunk toward 1 and kept inside CORR_BAND.
   or tab children in agent-spawn's registry): the ETR is at least the
   largest child ETR (its latest logged ETR minus the time since, floor 0;
   a child that ended its turn is not out) plus the parent's own share
-  after them, own x (100-U)/(100-P). The answer's kind says where it came
-  from: prior, model, model+pace, pace, children, blend.
+  after them: with --until U, own x (100-U)/(100-P); without it, the
+  measured TAIL (tail_stats: the median, over finished jobs with children,
+  of the parent's active work after its last child closed, the tail_s
+  every job's done event now carries), capped at own, or own x
+  TAIL_FALLBACK_X with under TAIL_MIN_N such jobs. (Checkpoints taken
+  while children are out never teach the correction, so this did not
+  bump ETR_V.) The answer's kind says where it came from: prior, model,
+  model+pace, pace, children, blend.
+  OUTPUT. A bare `etr` prints the integer minutes on stdout (scripts feed
+  it to --etr) and ONE line on stderr saying what the number is: the task
+  (level, id, description, age, active time), what it came from (each
+  child out, its age and source, the tail after them), and what the task
+  lacks (no kind/size: "unsized"). --quiet drops that line; --log never
+  prints it. --json carries it as "basis", with "unsized" (the task asked
+  about has no kind or no size; a live subagent never has a size until it
+  closes, so children do not count) and "after_kids" (the tail counted).
   The agent's typed etr (--typed) is a sanity anchor: an answer under a
   quarter or over 4x of it becomes their geometric mean (both logged).
 
@@ -147,6 +161,7 @@ import secrets
 import subprocess
 import sys
 import time
+import statistics
 from statistics import NormalDist
 
 KINDS = ("implement", "review", "research", "verify", "gui", "other", "mixed")
@@ -186,7 +201,10 @@ JOINED_P0 = 15.0                     # a first report past this: the task was jo
 KID_FRESH_S = 2 * 3600               # a child's ETR older than this says nothing
 TAB_KID_MAX_AGE_S = 12 * 3600        # a tab child's turn sent longer ago is not at work
 SPAWN_FINAL = ("done", "failed", "gone", "cancelled", "detached", "paused")
-TYPED_X = 4.0                        # typed etr anchor: outside [typed/X, typed*X] -> geometric mean
+TAIL_MIN_N = 8                       # finished jobs with children needed to trust the measured tail
+TAIL_FALLBACK_X = 0.25               # ... else the tail is this share of the parent's own remaining
+TAIL_WALL_SKIP = ("next prompt", "next task")  # closes whose wall gap is mostly waiting on Mack
+TYPED_X = 4.0                      # typed etr anchor: outside [typed/X, typed*X] -> geometric mean
 
 # PRIOR, in log minutes. Units: the skill's calibration (1,228 subagent runs,
 # 2026-10-15..12-04): minutes by tool calls (<20: 2, 20-50: 5.5, 50-100: 11.5,
@@ -1043,6 +1061,9 @@ def finalize(tasks, budget=None, hold_sid=None, hold_agent=None):
         ev = {"ev": "done", "id": t["id"], "ts": round(t1, 1), "auto": True, "why": close.get("why", "closed"),
               **{k: v for k, v in m.items() if k != "iv"}, "trivial": trivial,
               "checks": done_checks(t, m), "reports": done_reports(t, m, t1), "est": est, "features": feats}
+        tail = job_tail_s(t, tasks, m)
+        if tail is not None:
+            ev["tail_s"] = tail
         append_event(ev)
         t["status"], t["end"], t["est"], t["features"] = ("trivial" if trivial else "done"), ev, est, feats
         close_children(tasks, t["id"], t1)
@@ -2011,6 +2032,121 @@ def kid_etrs(t, tasks, ts, corr=None):
     return out
 
 
+def last_child_end(t, tasks):
+    """When the task's last finished child (a unit, or a tab child's job)
+    closed, else None. A child the hooks closed that finalize has not
+    written done yet (closing: the parent, opened first, is measured
+    first in the same pass) counts at its close."""
+    ends = []
+    for c in tasks.values():
+        if c.get("parent") != t["id"]:
+            continue
+        if c["status"] in ("done", "trivial") and c.get("end") and isinstance(c["end"].get("ts"), (int, float)):
+            ends.append(float(c["end"]["ts"]))
+        elif c["status"] == "closing" and isinstance((c.get("close") or {}).get("ts"), (int, float)):
+            ends.append(float(c["close"]["ts"]))
+    return max(ends) if ends else None
+
+
+def job_tail_s(t, tasks, m):
+    """A finished job's active seconds after its last child closed (its own
+    work once the children were back: verify, review, ship), or None when it
+    had no finished child. Written on the done event (tail_s)."""
+    if not _jobish(t):
+        return None
+    lc = last_child_end(t, tasks)
+    if lc is None:
+        return None
+    return round(max(0.0, m["active_s"] - active_until(m["iv"], lc)), 1)
+
+
+def tail_stats(tasks):
+    """(median minutes, n) of the parent's own work after its last child
+    came back, over finished jobs that had children: their tail_s, else (a
+    job closed before tail_s was written) the wall gap from the last child's
+    close to the job's, clipped to the job's active time, and skipped when
+    the job was closed by the next prompt or task (that gap is mostly
+    waiting on Mack). One pass over the tasks: no measuring, so etr stays
+    inside the progress tool's clock."""
+    last = {}
+    for c in tasks.values():
+        p = c.get("parent")
+        if p and c["status"] in ("done", "trivial") and c.get("end"):
+            e = float(c["end"].get("ts", 0))
+            if e > last.get(p, 0.0):
+                last[p] = e
+    xs = []
+    for t in tasks.values():
+        e = t.get("end")
+        if t["status"] != "done" or not e or not _jobish(t):
+            continue
+        if isinstance(e.get("tail_s"), (int, float)):
+            xs.append(float(e["tail_s"]) / 60)
+            continue
+        lc = last.get(t["id"])
+        if lc is None or e.get("why") in TAIL_WALL_SKIP:
+            continue
+        gap = float(e.get("ts", 0)) - lc
+        if gap >= 0:
+            xs.append(min(gap, float(e.get("active_s", 0))) / 60)
+    if not xs:
+        return 0.0, 0
+    return statistics.median(xs), len(xs)
+
+
+def missing_features(t):
+    f = t.get("features") or {}
+    return [k for k in ("kind", "size") if not f.get(k)]
+
+
+ETR_FROM = {"prior": "the starting prior (it has no measured history for this yet)",
+            "model": "the measured model for tasks like it", "pace": "your reported pace",
+            "model+pace": "the measured model and your reported pace",
+            "blend": "a blend with your own typed guess", "children": "its children"}
+
+
+def etr_basis(t, tasks, ts, el, kind, kids, share, share_src, final):
+    """The one line that says what an etr number is: whose task, from what,
+    and what it leaves out. (Plain words: an agent reads it cold.)"""
+    age = max(0.0, ts - float(t["ts"])) / 60
+    desc = (t.get("desc") or "").strip()
+    what = f'"{desc[:60]}"' if desc else "undescribed"
+    parts = [f"~{max(1, round(final))} min left", f"{t['level']} {t['id']} {what}, opened {fmt_min(age)} ago, "
+             f"{fmt_min(el)} active"]
+    unsized = bool(missing_features(t))
+    if kids:
+        ks = []
+        for k in kids[:3]:
+            c = tasks.get(k["who"])
+            if c is None:
+                ks.append(f"tab child {k['who']} (~{fmt_min(k['rem'])} left, from its reports)")
+                continue
+            cd = (c.get("desc") or c.get("agent_type") or "undescribed").strip()[:40]
+            cage = fmt_min(max(0.0, ts - float(c["ts"])) / 60)
+            # (a live subagent never has a size: the hooks learn it at its close,
+            # so "no size" on a child would be noise; a missing kind is not)
+            how = "its own model estimate" if k.get("model") else "its reports"
+            miss = "kind" in missing_features(c)
+            ks.append(f'"{cd}" (started {cage} ago, ~{fmt_min(k["rem"])} left from {how}'
+                      + (", no kind" if miss else "") + ")")
+        more = f" and {len(kids) - 3} more" if len(kids) > 3 else ""
+        n = len(kids)
+        parts.append(f"waiting on {n} child{'ren' if n > 1 else ''}: " + ", ".join(ks) + more)
+        if share > 0:
+            parts.append(f"+ ~{fmt_min(share)} of your own work after {'they return' if n > 1 else 'it returns'}"
+                         f" ({share_src})")
+        if kind == "blend":
+            parts.append("then blended with your own typed guess")
+        elif kind != "children":
+            parts.append(f"but this {t['level']}'s own remaining work is longer: the number is that, "
+                         f"from {ETR_FROM.get(kind, kind)}")
+    else:
+        parts.append("from " + ETR_FROM.get(kind, kind))
+    if missing_features(t):
+        parts.append(f"this {t['level']} has no {'/'.join(missing_features(t))}")
+    return " · ".join(parts), unsized
+
+
 def cmd_etr(a):
     me = ident(a)
     own_sid = me.get("sid") if (a.log and not me.get("agent_id")) else None
@@ -2049,10 +2185,22 @@ def cmd_etr(a):
     w = pace_weight(a.pct, p0, el, e0)
     own = final = r
     kids = kid_etrs(t, tasks, ts, corr)
+    share, share_src = 0.0, ""
     if kids:
         # Waiting on children: at least the slowest of them, plus our share after them.
         p = a.pct if a.pct is not None else 0.0
-        share = own * (100 - a.until) / max(100 - p, 1.0) if a.until is not None and a.until > p else 0.0
+        if a.until is not None:
+            share = own * (100 - a.until) / max(100 - p, 1.0) if a.until > p else 0.0
+            share_src = "from your until"
+        else:
+            # No until: the parent's own work after its children return is
+            # what such tails measured in finished jobs (never more than its
+            # own remaining), else a fixed fraction of its own remaining.
+            med, n = tail_stats(tasks)
+            if n >= TAIL_MIN_N:
+                share, share_src = min(own, med), f"median of {n} finished jobs"
+            else:
+                share, share_src = own * TAIL_FALLBACK_X, "a guess: too few finished jobs to measure"
         final = max(own, max(k["rem"] for k in kids) + share)
     ev = {"ev": "etr", "id": t["id"], "ts": round(ts, 1), "pct": a.pct, "elapsed": round(el, 2),
           "pred": round(final, 2), "raw": round(raw, 2), "model": round(r_model, 2), "corr": round(corr, 3),
@@ -2063,6 +2211,7 @@ def cmd_etr(a):
         ev["until"] = a.until
     if kids:
         ev["own"] = round(own, 2)
+        ev["after_kids"] = round(share, 2)
         ev["kids"] = [{"who": k["who"], "rem": round(k["rem"], 1), **({"model": True} if k.get("model") else {})}
                       for k in kids[:8]]
     if a.typed is not None:
@@ -2077,16 +2226,26 @@ def cmd_etr(a):
     # a shell must not land in the task's record as a report.
     if a.log:
         append_event(ev)
+    basis, unsized = etr_basis(t, tasks, ts, el, ev["kind"], kids, share, share_src, final)
     if a.json:
         out = {"id": t["id"], "etr": round(final, 1), "elapsed": round(el, 1), "model": round(r_model, 1),
-               "corr": round(corr, 3), "corr_n": ncorr, "own": round(own, 1), "kind": ev["kind"]}
+               "corr": round(corr, 3), "corr_n": ncorr, "own": round(own, 1), "kind": ev["kind"],
+               "basis": basis, "unsized": unsized}
         if kids:
             out["kids"] = ev["kids"]
+            out["after_kids"] = round(share, 1)
         if ev.get("blend"):
             out["blend"], out["agent_time"] = True, ev["agent_time"]
         print(json.dumps(out))
     else:
+        # stdout stays the bare number ($(agent-time etr) feeds --etr); what
+        # it means goes to stderr, for the agent reading it.
         print(max(1, round(final)))
+        if not a.quiet and not a.log:
+            # (only for the asker's own task: start re-describes that, never a child)
+            hint = (' · for a sharper number: agent-time start "<what>" --kind K --size XS|S|M|L|XL'
+                    if missing_features(t) else "")
+            print(f"agent-time: {basis}{hint}", file=sys.stderr)
 
 
 def measure_task(t, tasks, me, ts):
@@ -2152,6 +2311,9 @@ def cmd_done(a):
           "trivial": trivial, "checks": done_checks(t, m), "reports": done_reports(t, m, ts)}
     if a.note:
         ev["note"] = a.note[:200]
+    tail = job_tail_s(t, tasks, m)
+    if tail is not None:
+        ev["tail_s"] = tail
     append_event(ev)
     close_children(tasks, t["id"], ts)
     actual = act / 60
@@ -2448,6 +2610,7 @@ def main(argv=None):
     p.add_argument("--log", action="store_true",
                    help="record this as a checkpoint of the task (the progress tool passes it; a bare query does not)")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--quiet", action="store_true", help="only the number: no line on stderr saying what it is")
     who(p)
     p = sub.add_parser("done", help="mark done; the time is measured")
     p.add_argument("id", nargs="?")
