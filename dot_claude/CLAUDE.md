@@ -214,6 +214,15 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   - No tmux MCP: `agent-progress <pct> "<label>" --etr "$(agent-time etr
     --pct <pct>)"` after `agent-time start` (Codex isn't tracked
     automatically).
+- **The last message of a long turn stands alone.** After a turn of real
+  work (many tool calls, subagents, or several of your messages since his
+  last one), assume Mack read none of it: not your progress notes, not a
+  question you asked mid-turn, not a subagent's report. The final message
+  is the summary he reads cold: what you did and its result (committed,
+  installed, verified, or what isn't), anything you found that he should
+  know, and every decision or question still open for him, restated in
+  full rather than "see above" or "as I said". Short and scannable; lead
+  with the outcome. He should never have to ask for the summary.
 - **Say when you're safe to settle.** When your work is fully wrapped, end
   your reply with ONE of these lines, in bold caps, and nothing like it
   otherwise (no line = not safe; never write a "not safe" line):

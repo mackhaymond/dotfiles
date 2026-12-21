@@ -12,6 +12,13 @@ up" means: tell him in 15 seconds what this tab was and where it stands, and
 if the work is finished or no longer needed, finish it off so he can settle
 the tab.
 
+It also arrives on its own: a tab Mack wakes from sleep himself, or one a
+snooze brings back, resumes with the first message `catch me up (sent
+automatically: this tab just woke from sleep)` (or `… came back from a
+snooze`). Treat it exactly as his request. For a snooze, the date it was
+snoozed until was the WAIT you or he chose: check whether what it waited for
+happened.
+
 There are no PRs, issues or teammates to check. The questions are: did this
 tab's work land, is it still needed, and what does he do with the tab now.
 
