@@ -456,9 +456,58 @@ def _jobish(t):
     return t["level"] == "job" or bool(t.get("tab_child"))
 
 
+class _Tasks(dict):
+    """{id: task}, with two indexes kept at every insert so the fold does
+    not scan every task per event (the log is tens of thousands of lines,
+    and `etr` must answer the tmux server within its 450 ms): by_agent
+    (agent_id -> its tasks) and by_sid (sid -> the session's tasks that have
+    no agent_id), both in the dict's own order. A task's sid and agent_id
+    never change after it is inserted, and tasks are never removed."""
+
+    def __init__(self):
+        super().__init__()
+        self.by_agent, self.by_sid = {}, {}
+
+    def _slot(self, t):
+        if t.get("agent_id"):
+            return self.by_agent.setdefault(t["agent_id"], [])
+        return self.by_sid.setdefault(t["sid"], []) if t.get("sid") else None
+
+    def __setitem__(self, i, t):
+        old = self.get(i)
+        super().__setitem__(i, t)
+        new = self._slot(t)
+        if old is not None:
+            was = self._slot(old)
+            if was is not None:
+                k = next((n for n, x in enumerate(was) if x is old), None)
+                if k is not None:
+                    if was is new:
+                        was[k] = t  # replaced in place: the dict keeps the position too
+                        return
+                    del was[k]
+            if new is not None:  # (a replaced id that changed slot: rebuild that slot in dict order)
+                new[:] = [x for x in self.values() if self._slot(x) is new]
+                return
+        if new is not None:
+            new.append(t)
+
+
 def _open_jobs_of(tasks, sid):
-    return [t for t in tasks.values() if t["status"] == "open" and _jobish(t)
-            and not t.get("agent_id") and sid and t.get("sid") == sid]
+    if not sid:
+        return []
+    pool = tasks.by_sid.get(sid, ()) if isinstance(tasks, _Tasks) else tasks.values()
+    return [t for t in pool if t["status"] == "open" and _jobish(t)
+            and not t.get("agent_id") and t.get("sid") == sid]
+
+
+def _tasks_of_agent(tasks, agent_id):
+    """Every task of one agent_id, in the log's order."""
+    if not agent_id:
+        return []
+    if isinstance(tasks, _Tasks):
+        return list(tasks.by_agent.get(agent_id, ()))
+    return [t for t in tasks.values() if t.get("agent_id") == agent_id]
 
 
 def _link_tab_child(t, tasks):
@@ -647,7 +696,7 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
     (relabel_target; an older log's start id is then an alias of that job)
     or closes it first (_supersede).
     A closing task is measured and written as done by finalize()."""
-    tasks = {}
+    tasks = _Tasks()
     last_of_sid = {}  # sid -> its newest jobish task (for auto_reopen)
     _FOLD["mack"], _FOLD["hooked"], _FOLD["alias"] = {}, set(), {}
     for ev in read_jsonl(os.path.join(state_dir(), "tasks.jsonl")):
@@ -664,7 +713,7 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
                 t["status"], t["end"] = "open", None
             continue
         if e == "auto_close":
-            mine = [t for t in tasks.values() if ev.get("agent_id") and t.get("agent_id") == ev["agent_id"]]
+            mine = _tasks_of_agent(tasks, ev.get("agent_id"))
             for t in mine:
                 if t["status"] == "open":
                     t["status"], t["close"] = "closing", ev
@@ -708,8 +757,8 @@ def load_tasks(finalize_budget=None, hold_sid=None, hold_agent=None):
                     if t.get("spawn") or t.get("parent_sid") or t.get("parent_win"):
                         _link_tab_child(t, tasks)
                 else:
-                    for u in tasks.values():  # a previous round that never stopped
-                        if u["status"] == "open" and u.get("agent_id") and u["agent_id"] == t.get("agent_id"):
+                    for u in _tasks_of_agent(tasks, t.get("agent_id")):  # a previous round that never stopped
+                        if u["status"] == "open":
                             u["status"], u["close"] = "closing", {"ts": t["ts"], "why": "resumed"}
                     # (lines from before the hooks named the harness: Claude's)
                     t["features"] = {"kind": classify(t.get("desc"), t.get("agent_type"), 0),
