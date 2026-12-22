@@ -1743,6 +1743,92 @@ class Live(unittest.TestCase):
         self.assertIn("can't tell which agent", refused(dp, TMUX_PANE=sp))
         self.assertIn("home", refused(dp, TMUX_PANE=hp))
 
+    def test_spawn_standalone_is_a_tab_of_its_own(self):
+        r = self.cli("spawn", "--standalone", "--task", "Own work", "--", "do the other thing")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sid, pane, win, _ = r.stdout.split()
+        for _ in range(50):
+            if (self.fake / ("env-" + sid)).exists() or self.opt(win, "@agent_state"):
+                break
+            time.sleep(0.1)
+        # An agent tab, linked to nobody.
+        self.assertEqual((self.opt(win, "@agent_state"), self.opt(win, "@agent_kind")), ("idle", "claude"))
+        for o in AS.CHILD_OPTS:
+            self.assertEqual(self.opt(win, o), "", o)
+        self.assertIn(self.opt(self.pwin, "@agent_kids"), ("", "0 0"))
+        env = self.tm("show-environment", "-t", "main").stdout
+        self.assertNotIn("AGENT_ROLE=child", env)
+        body = (self.state / sid / "task.md").read_text()
+        self.assertTrue(body.startswith("do the other thing\n"))
+        self.assertNotIn("You are a subagent", body)
+        self.assertIn("You are a standalone tab", body)
+        m = self.meta(sid)
+        self.assertEqual((m["standalone"], m["detached_by"], m["notify"]), (True, "parent", False))
+        self.assertTrue(m["detached_at"])
+        self.assertEqual(self.cli("wait", sid, "--timeout", "1").returncode, 12)
+
+    def test_spawn_standalone_refusals(self):
+        # A child makes no free tab, linked or not (its parent closed, it cut itself loose); one its parent cut loose may.
+        sid, pane, win = self.spawn("--", "x")
+        r = self.cli("spawn", "--standalone", "--parent", pane, "--", "y")
+        self.assertEqual(r.returncode, 13, r.stderr)
+        self.assertIn("a subagent can't open a standalone tab", r.stderr)
+        s2, p2, w2 = self.spawn("--", "x")
+        self.tm("set-option", "-uw", "-t", w2, "@agent_parent")
+        self.assertEqual(self.cli("spawn", "--standalone", "--", "y", TMUX_PANE=p2).returncode, 13)
+        s3, p3, w3 = self.spawn("--", "x")
+        self.assertEqual(self.cli("detach", s3, TMUX_PANE=p3).returncode, 0)
+        self.assertEqual(self.cli("spawn", "--standalone", "--", "y", TMUX_PANE=p3).returncode, 13)
+        self.assertEqual(self.cli("detach", sid).returncode, 0)
+        r = self.cli("spawn", "--standalone", "--", "y", TMUX_PANE=pane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for extra in (["--resume", "s"], ["--close-on-done"]):
+            self.assertNotEqual(self.cli("spawn", "--standalone", *extra, "--", "y").returncode, 0)
+        self.assertEqual(self.cli("run", "--standalone", "--", "y").returncode, 2)
+
+    def test_a_child_cannot_pass_for_its_parent_when_it_detaches_itself(self):
+        # Its own pane with --parent naming the parent's; its own environment with no pane at all.
+        s1, p1, w1 = self.spawn("--", "x")
+        self.assertEqual(self.cli("detach", s1, "--parent", self.ppane, TMUX_PANE=p1).returncode, 0)
+        self.assertEqual(self.meta(s1)["detached_by"], "child")
+        # A pane variable that names the parent, typed in the child's own pane: the terminal tells.
+        s2, p2, w2 = self.spawn("--", "x")
+        out = self.tmp / "forged"
+        self.tm("respawn-pane", "-k", "-t", p2, "env TMUX_PANE=%s %s python3 %s detach %s > %s 2>&1; sleep 60" % (
+            self.ppane, " ".join("%s=%s" % (k, AS.sq(v)) for k, v in self.env.items()
+                                 if k.startswith(("AGENT_", "FAKE_", "TMUX_MCP", "TMUX_ASS")) or k in ("HOME", "PATH")),
+            SPAWN, s2, out))
+        for _ in range(100):
+            if self.meta(s2).get("detached_by"):
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.meta(s2).get("detached_by"), "child", out.read_text() if out.exists() else "")
+        # Nor does a child free one of its own.
+        s4, p4, w4 = self.spawn("--", "x")
+        r = self.cli("spawn", "--", "grandchild", TMUX_PANE=p4)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kid = r.stdout.split()[0]
+        self.assertEqual(self.cli("detach", kid, TMUX_PANE=p4).returncode, 0)
+        self.assertEqual(self.meta(kid)["detached_by"], "a held child")
+        # Nor open a standalone tab in its parent's name.
+        s3, p3, w3 = self.spawn("--", "x")
+        self.assertEqual(self.cli("spawn", "--standalone", "--parent", self.ppane, "--", "y", TMUX_PANE=p3).returncode, 13)
+
+    def test_an_adopted_tabs_older_records_point_at_the_new_one(self):
+        s1, p1, w1 = self.spawn("--", "x")
+        self.assertEqual(self.cli("detach", s1, "--quiet").returncode, 0)
+        r = self.cli("adopt", p1, "--quiet")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.meta(s1)["next"], r.stdout.split()[0])
+        # An orphan's record, never marked detached, too.
+        s2, p2, w2 = self.spawn("--", "x")
+        self.setw(w2, **{"@agent_kid_orphan": "1"})
+        self.tm("set-option", "-uw", "-t", w2, "@agent_parent")
+        self.tm("set-option", "-uw", "-t", w2, "@agent_child")
+        r = self.cli("adopt", p2, "--quiet")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.meta(s2)["next"], r.stdout.split()[0])
+
     def test_detach_restores_a_standalone_agent(self):
         s, p, w = self.spawn("--", "middle")
         g, gp, gw = self.spawn("--", "grandchild", TMUX_PANE=p)

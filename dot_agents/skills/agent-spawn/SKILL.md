@@ -29,8 +29,8 @@ of these is true, and say which when you spawn (Mack's rule, 2026-12-08):
 3. **It outlives your turn.** Roughly an L or XL job (`agent-time` sizes):
    you should end your turn and be woken, and its result must survive your
    context being summarized.
-4. **It becomes its own work.** Mack asked for an independent tab, or the job
-   will be detached and report to him, not you.
+4. **It becomes its own work.** Mack asked for an independent tab, or the
+   task has little to do with yours: spawn it `--standalone` (below).
 
 Never a tab for reviews, searches, reads, verification, or any unit where
 only you need the result: reviewers are always in-process. "It is a separate
@@ -122,6 +122,18 @@ Flags (spawn and run; all before `--`):
 - `--space NAME`: open it in that space (needed when you are a space's home
   tab or in a hidden session).
 - `--force`: past the depth/fan-out limits (and Codex's hook-trust check).
+- `--standalone` (`spawn` only): not a child but a tab of its own; see below.
+
+**Standalone, not a child (Mack's rule, 2026-12-22).** Use `spawn
+--standalone` when Mack asks for an agent in its own tab rather than a
+subagent, or when the task has little to do with yours (a bug you hit in
+another project, say). A child is held to the worker mode: it may not commit
+and answers to you. A standalone tab picks an ordinary mode, commits, pushes
+and installs by itself, and reports to Mack; you are never woken and `wait`
+says `detached`. A child can't open one (13): it says so in its report. To
+turn a child you already have into one, `agent-spawn detach ID`: from its next
+prompt on it is no longer a worker. A child that detaches ITSELF stays held to
+the no-commit rule until Mack enters `/mode <name>` in its tab.
 
 `agent-spawn run [same flags] [--timeout S] -- PROMPT` = spawn without a wake,
 then wait, and print the result: the synchronous form. In Claude Code give

@@ -5,8 +5,9 @@ calling agent, wait for it, read its result. Any agent can be the parent.
   agent-spawn spawn  [--harness claude|abby|codex|opencode|grok|copilot|agy]
                      [--dir D] [--model M] [--task T] [--notify|--no-notify]
                      [--close-on-done] [--auto] [--space NAME] [--parent PANE]
-                     [--force] [--resume SESSION_ID] [--json] [-- PROMPT|-]
+                     [--force] [--resume SESSION_ID] [--standalone] [--json] [-- PROMPT|-]
         -> "<id> <pane> <window> <letter>" | {id,pane,window,letter,harness,dir}
+        --standalone: not a child but a tab of its own (see Standalone below)
   agent-spawn adopt  PANE [--parent PANE] [--task T] [--no-notify] [--force] [--quiet] [--json]
         make an existing agent tab YOUR child, as if you had spawned it
         -> "<id> <pane> <window> -" | {id,pane,window,letter,harness,dir,task,
@@ -101,6 +102,15 @@ frozen at the detach) under a `detached` header, list (without --all) drops
 it, a wait on it ends with `detached` (12), send/cancel/close say detached
 (12), and no later turn wakes the old parent. Unless --quiet (or the child
 detached itself) the tab gets a one-line note that it is standalone again.
+
+Standalone (spawn --standalone): a tab for work of its own, which Mack asked
+for as its own tab or which has little to do with the caller's task. It is
+born detached: no AGENT_ROLE, no parent link, no subagent footer; it reports
+to Mack, commits and pushes by the normal rules, picks its own mode, gets a
+letter, and never wakes the caller (wait/result say detached). Depth and
+fan-out limits don't count it. Refused (13) for a caller that is itself a
+child: a worker does not make tabs that are free of a worker's rules; its
+report asks the parent. Not with --resume, --close-on-done or `run`.
 
 spawn --resume ID (Claude and Codex): the child tab runs `claude --resume
 ID` (or, with --harness codex, `codex resume ID` through the ~/.local/bin
@@ -554,6 +564,53 @@ def resolve_caller(parent_arg, required=True):
     return Tmux(sock), win, pane
 
 
+def real_self():
+    """(window, pane) this process truly runs for, whatever --parent or a
+    forged or cleared TMUX_PANE says: the pane that owns our terminal, read
+    through the lib (a pty helper shell maps to its agent); only with no
+    terminal on this tmux server, the environment's answer. None for no agent
+    window (Mack's shell, the tmux-mcp server)."""
+    tty = pid_tty(os.getpid())
+    if tty and not tty.startswith("?"):
+        for line in (Tmux().out("list-panes", "-a", "-F", "#{pane_tty}" + US + "#{pane_id}") or "").splitlines():
+            ptty, pane = (line.split(US) + [""])[:2]
+            if ptty != "/dev/" + tty:
+                continue
+            was = os.environ.get("TMUX_PANE")
+            os.environ["TMUX_PANE"] = pane
+            try:
+                c = resolve_caller(None, required=False)
+            finally:
+                if was is None:
+                    del os.environ["TMUX_PANE"]
+                else:
+                    os.environ["TMUX_PANE"] = was
+            return c[1:] if c else None
+    c = resolve_caller(None, required=False)
+    return c[1:] if c else None
+
+
+def is_released(m):
+    """Cut loose by its parent or by Mack. Following `next`: a tab adopted
+    since stands as its newest record says (harness-modes reads it the same way)."""
+    for _ in range(16):
+        if not m:
+            return False
+        if not m.get("next"):
+            return bool(m.get("detached_at")) and m.get("detached_by") in ("parent", "user")
+        m = load_meta(m["next"])
+    return False
+
+
+def held_pane(pane, srv):
+    """Whether PANE's tab is a child's that is held to a worker's rules: it has
+    records (a link may be gone: its parent closed, or it detached itself),
+    and the newest is not released."""
+    ms = [m for m in map(load_meta, all_ids()) if m and (m.get("child") or {}).get("pane") == pane
+          and (m.get("server") or {}).get("start_time") == (srv or {}).get("start_time")]
+    return bool(ms) and not is_released(max(ms, key=lambda m: (not m.get("next"), m.get("created") or 0)))
+
+
 def live_tm(meta):
     """(Tmux on the record's server, live rows) - rows None when that server
     is gone or is a different (restarted) server."""
@@ -749,6 +806,12 @@ PREAMBLE = """---
 - Never ask Mack (the user) anything and never run agent-needs-you. If you have a question or are blocked, put it in your final reply; your parent decides whether to bring Mack in.
 - Process command lines (yours, your tool shells') can contain text from this task, so never `pkill -f`/`pgrep -f`/`killall` a pattern quoted from it: it can kill you. Stop a process by its PID or by its port (`lsof -ti :PORT | xargs kill`).
 - Optional: `agent-spawn report --status ok|blocked|failed --file F` hands back a structured report."""
+
+
+STANDALONE = """---
+[agent-spawn] You are a standalone tab, not a subagent: @{handle} opened you for work of its own, and you own it end to end.
+- Report to Mack, not to @{handle}. Commit, push and install as his normal rules say; questions go to him.
+- Process command lines (yours, your tool shells') can contain text from this task, so never `pkill -f`/`pgrep -f`/`killall` a pattern quoted from it: it can kill you. Stop a process by its PID or by its port (`lsof -ti :PORT | xargs kill`)."""
 
 
 # ---------------------------------------------------------------- sessions
@@ -2196,6 +2259,10 @@ def cmd_spawn(a, mode="async"):
                        % (a.dir, resume, rcwd, "codex resume runs" if a.harness == "codex" else "claude --resume"))
     elif not prompt.strip():
         raise Fail(EXIT_USAGE, "empty prompt")
+    alone = bool(getattr(a, "standalone", False))
+    if alone and (resume or a.close_on_done or mode != "async"):
+        raise Fail(EXIT_USAGE, "--standalone goes with neither --resume nor --close-on-done, nor with run: "
+                   "nothing waits for a tab of its own")
     tm, pwin, ppane = resolve_caller(a.parent)
     srv = server_of(tm)
     if not srv:
@@ -2233,7 +2300,10 @@ def cmd_spawn(a, mode="async"):
         chain.append(cur)
     root = chain[-1] if chain else pwin
     depth = len(chain) + 1
-    if depth > MAX_DEPTH and not a.force:
+    # By its records too: a child whose parent closed, or that detached itself, has no link and is no less a worker.
+    if alone and (parent_of.get(pwin) or any(held_pane(p, srv) for p in {ppane, (real_self() or ("", ppane))[1]})):
+        raise Fail(EXIT_REFUSED, "a subagent can't open a standalone tab: say in your report that the work needs one")
+    if depth > MAX_DEPTH and not a.force and not alone:
         raise Fail(EXIT_REFUSED, "a child here would be %d deep (limit %d; --force to go past)" % (depth, MAX_DEPTH))
 
     def root_of(w):
@@ -2243,7 +2313,7 @@ def cmd_spawn(a, mode="async"):
             w = parent_of[w]
         return w
     kids = sum(1 for w in parent_of if w != root and parent_of.get(w) and root_of(w) == root)
-    if kids >= MAX_KIDS and not a.force:
+    if kids >= MAX_KIDS and not a.force and not alone:
         raise Fail(EXIT_REFUSED, "%s already has %d live children (limit %d; --force to go past)" % (root, kids, MAX_KIDS))
     table = harness_table()
     row = table.get(a.harness)
@@ -2286,7 +2356,10 @@ def cmd_spawn(a, mode="async"):
     has_prompt = bool(prompt.strip())
     task = one_line(a.task or next((l for l in prompt.splitlines() if l.strip()), "")
                     or (resume and resumed_title(rpath, resume, a.harness)), 80)
-    if has_prompt:
+    if alone:
+        header = ""
+        body = "%s\n\n%s\n" % (prompt.strip("\n"), STANDALONE.format(handle=handle))
+    elif has_prompt:
         header = "[task from @%s · agent-spawn %s]" % (handle, sid)
         body = "%s\n\n%s\n\n%s\n" % (header, prompt.strip("\n"), PREAMBLE.format(handle=handle))
     else:
@@ -2297,12 +2370,12 @@ def cmd_spawn(a, mode="async"):
             "Codex" if a.harness == "codex" else "Claude", resume, handle, sid)
     write_file(reg(sid, "task.md"), body)
     auto = launch_line(row, reg(sid, "task.md"), model, a.auto, header=header,
-                       on_exit=exit_cmd(sid), resume=resume,
+                       on_exit=None if alone else exit_cmd(sid), resume=resume,
                        prompt=has_prompt, effort=effort)
     t0 = now()
     psess_rec = session_record(ppane, "", ("claude", "codex", "opencode", "grok", "copilot", "agy"))
     meta = {
-        "id": sid, "created": t0, "mode": mode, "notify": bool(a.notify and mode == "async"),
+        "id": sid, "created": t0, "mode": mode, "notify": bool(a.notify and mode == "async" and not alone),
         "close_on_done": bool(a.close_on_done), "cwd": d, "task": task, "server": srv,
         "parent": {"window": pwin, "pane": ppane, "kind": pkind, "harness": pharn or pkind,
                    "handle": handle, "key": pkey,
@@ -2318,16 +2391,21 @@ def cmd_spawn(a, mode="async"):
         meta["resume"] = resume
         if not has_prompt:
             meta["turns"][0]["idle_ok"] = True
+    if alone:
+        meta.update(standalone=True, detached_at=t0, detached_by="parent")
+        meta["turns"][0]["notified"] = ["cancelled", "done", "failed", "needs-input"]
     write_file(reg(sid, "meta.json"), json.dumps(meta, indent=1, ensure_ascii=False) + "\n")
     log_event(sid, "spawn %s by %s (%s) in %s%s" % (a.harness, pwin, ppane, d,
                                                    " resuming session %s" % resume if resume else ""))
     # -d: no client's view moves. With -d the rest of new-window's own
     # command list targets the CURRENT window, not the new one, so the birth
     # is a second call with an explicit -t (all of it in that one call).
+    env = [("AGENT_ROLE", "child"), ("AGENT_SPAWN_ID", sid), ("AGENT_PARENT_PANE", ppane), ("AGENT_PARENT_KEY", pkey)]
+    argv = []
+    for k, v in env:
+        argv += ["-e", "%s=%s" % (k, "" if alone else v)]
     r = tm.run("new-window", "-d", "-a", "-t", "%s:%s" % (tsid, after), "-c", d, "-P", "-F",
-               "#{pane_id} #{window_id}", "-e", "ZSH_AUTOSTART=" + auto, "-e", "AGENT_PTY=",
-               "-e", "AGENT_ROLE=child", "-e", "AGENT_SPAWN_ID=" + sid, "-e", "AGENT_PARENT_PANE=" + ppane,
-               "-e", "AGENT_PARENT_KEY=" + pkey)
+               "#{pane_id} #{window_id}", "-e", "ZSH_AUTOSTART=" + auto, "-e", "AGENT_PTY=", *argv)
     out = (r.stdout or "").strip().split()
     if r.returncode != 0 or len(out) < 2 or not out[0].startswith("%"):
         log_event(sid, "new-window failed: " + (r.stderr or r.stdout))
@@ -2342,8 +2420,9 @@ def cmd_spawn(a, mode="async"):
     # A resumed session with no prompt starts no turn: its stamp is old
     # enough that it never counts as starting (KIDS_START_GRACE).
     ks = t1 - KIDS_START_GRACE - 1 if resume and not has_prompt else t1
-    birth += [("@agent_parent", pwin), ("@agent_parent_pane", ppane), ("@agent_kid_since", str(ks)),
-              ("@agent_spawn_id", sid), ("@agent_spawn_task", task or a.harness), ("@agent_spawn_mode", mode)]
+    if not alone:
+        birth += [("@agent_parent", pwin), ("@agent_parent_pane", ppane), ("@agent_kid_since", str(ks)),
+                  ("@agent_spawn_id", sid), ("@agent_spawn_task", task or a.harness), ("@agent_spawn_mode", mode)]
     argv = []
     for k, v in birth:
         argv += (([";"] if argv else []) + ["set-option", "-w", "-t", win, k, v])
@@ -2364,6 +2443,10 @@ def cmd_spawn(a, mode="async"):
     # allocator keys off, exists before anyone draws the tab.
     kids_reconcile(tm)
     log_event(sid, "born %s %s" % (pane, win))
+    if alone:                       # its prompt is a pointer: the tab takes the task's title, as a detached one does
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_title", sid, pane],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
     release_resume()                # its window and record now say it runs
     return {"id": sid, "pane": pane, "window": win, "letter": "-", "harness": a.harness, "dir": d}
 
@@ -3057,6 +3140,13 @@ def cmd_adopt(a):
         update_meta(sid, lambda m: m.update(detached_at=now(), detached_by="adopt failed"))
         raise Fail(EXIT_ERR, "could not mark %s as a child (%s)" % (who, r.stderr.strip()))
     kids_reconcile(tm)
+    # The tab's process keeps the AGENT_SPAWN_ID it was born with: its older
+    # records point at this one, so whoever starts there finds how it stands now.
+    for i in all_ids():
+        x = load_meta(i) or {}
+        if i != sid and not x.get("next") and (x.get("child") or {}).get("pane") == tpane \
+                and (x.get("server") or {}).get("start_time") == srv["start_time"]:
+            update_meta(i, lambda y: y.update(next=sid))
     log_event(sid, "adopted %s %s%s" % (tpane, twin, "; " + moved if moved else ""))
     # Its turn may have ended between the status read and the options: then
     # its Stop saw no spawn id (adopt_gap does what it would have).
@@ -3175,11 +3265,17 @@ def cmd_detach(a):
         raise Fail(EXIT_GONE, "%s's tab is gone" % m["id"])
     caller = caller_of(a)
     by = "user"
-    if caller is not None and caller[1] == row["win"]:
+    # Who really asks, not who --parent names: harness-modes lets a child its
+    # parent or Mack detached commit, and one that detached itself not.
+    me = real_self()
+    if row["win"] in ((caller or ("", ""))[1], (me or ("",))[0]):
         by = "child"
     elif caller is not None:
         owner_ok(m, caller)
         by = "parent"
+    if by != "child" and any(held_pane(p, m.get("server")) for p in {(me or ("", ""))[1], (caller or ("", "", ""))[2]} if p):
+        # A worker can't make a tab that is free of a worker's rules out of its own child.
+        by = "a held child"
     # The record keeps what it knew: the latest turn's status, and its reply
     # frozen if that turn is over (the transcript runs on past this point).
     try:
@@ -4040,6 +4136,7 @@ def parser():
         s.add_argument("--parent")
         s.add_argument("--force", action="store_true")
         s.add_argument("--resume", metavar="SESSION_ID")
+        s.add_argument("--standalone", action="store_true")
         s.add_argument("--json", action="store_true")
         s.add_argument("prompt", nargs=argparse.REMAINDER)
     spawn_flags(sub.add_parser("spawn"))

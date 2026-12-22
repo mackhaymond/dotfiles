@@ -147,7 +147,8 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
      your turn and be woken, and its result must survive your context
      being summarized.
   4. **It becomes its own work.** Mack asked for an independent tab, or
-     the job will be detached and report to him, not you.
+     the task has little to do with yours. Spawn it with `agent-spawn spawn
+     --standalone`: not a child, so it commits and reports to him itself.
 
   Never a tab for reviews, searches, reads, verification, or any unit
   where only you need the result; reviewers are always in-process. On
