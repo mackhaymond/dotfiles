@@ -2559,16 +2559,19 @@ def cmd_etr(a):
     if pct_at is None and not a.log and a.pct is not None:
         # A query (not a report) with the pct the task last reported: that
         # report's reading, from then (tmux-mcp's refresh and seed carry the
-        # agent's last number on; a report, --log, is a reading now).
-        cs = [c for c in t.get("checks", []) if isinstance(c.get("pct"), (int, float))]
-        if cs:
-            last = max(cs, key=lambda c: c["ts"])
-            if abs(float(last["pct"]) - a.pct) < 0.5:
-                # (from when it first stood at that number, in a run of equal reports)
-                for c in sorted(cs, key=lambda c: c["ts"], reverse=True):
-                    if abs(float(c["pct"]) - a.pct) >= 0.5:
-                        break
-                    pct_at = float(c["ts"])
+        # agent's last number on; a report, --log, is a reading now). The
+        # latest such report, as its own --log answer and tmux-mcp's first
+        # refresh (--pct-at, its epoch) read it; from the task's checks and
+        # its reports in the progress log (one whose agent-time timed out
+        # left no check, only its line there).
+        seen = [(float(c["ts"]), float(c["pct"])) for c in t.get("checks", [])
+                if isinstance(c.get("pct"), (int, float)) and isinstance(c.get("ts"), (int, float))]
+        seen += [(float(r["ts"]), float(r["pct"])) for r in task_reports(t, float(t["ts"]), ts)
+                 if isinstance(r.get("pct"), (int, float)) and not isinstance(r.get("pct"), bool)]
+        if seen:
+            at, last = max(seen)
+            if abs(last - a.pct) < 0.5:
+                pct_at = at
     if pct_at is not None and a.pct is not None and pct_at < ts - 60:
         e_at = min(el, active_until(m["iv"], float(pct_at)) / 60)
     p0, e0, joined = pace_baseline(t, m["iv"], a.pct, e_at)

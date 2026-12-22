@@ -1928,6 +1928,19 @@ class StalePct(Base):
             self.assertEqual(self.q(76, at)["etr"], self.q(76, at, pct_at=7200)["etr"])
         self.assertNotEqual(self.q(80, 40000)["etr"], self.q(80, 40000, pct_at=7200)["etr"])
 
+    def test_the_latest_report_of_that_pct_counts_even_one_with_no_check(self):
+        # 76% at 60 min, again at 90 (the reviewer's case): the 90-min one,
+        # as tmux-mcp's first refresh passes it, so the row does not jump
+        self.reports((10, 600), (40, 1800), (76, 3600), (76, 5400))
+        self.assertEqual(self.q(76, 5700)["etr"], self.q(76, 5700, pct_at=5400)["etr"])
+        # a report whose agent-time timed out: its progress-log line only
+        # (etr_src kept), no check; still the reading's time
+        self.add(self.plog, [{"ts": T + 6000, "win": "@1", "sid": "S1", "pct": 85, "etr": 9, "etr_src": "kept"}])
+        self.assertEqual(self.q(85, 30000)["etr"], self.q(85, 30000, pct_at=6000)["etr"])
+        # (long spent by 30000: the model alone, as with no pct)
+        alone = self.j("etr", "--sid", "S1", "--win", "@1", at=30000, me={}, log=False)
+        self.assertEqual(self.q(85, 30000)["etr"], alone["etr"])
+
 
 class EtrLogCutoff(Base):
     """2026-12-21: the progress tool's etr read the whole progress and
