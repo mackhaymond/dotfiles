@@ -3170,6 +3170,7 @@ def cmd_adopt(a):
 
 TITLE_HEAD = 8192       # the tab indicator's launch_custom read: a rename inside it is not trusted
 TITLE_WAIT_S = 180
+TITLE_SETTLE_S = 25
 TITLE_DRIFT_DIR = os.path.join(os.path.expanduser("~"), ".cache", "agent-tab", "drift")
 
 
@@ -3218,16 +3219,22 @@ def keep_task_title(sid, pane, paint=True):
     except OSError:
         return "wait"
     if paint and pane:
-        try:
-            tm = live_tm(m)[0]
-            cur = tm.run("display-message", "-p", "-t", pane, "#{@agent_summary}").stdout.strip()
-            proj = cur.split("/", 1)[0] + "/" if "/" in cur else ""
-            tm.run("set-option", "-w", "-t", pane, "@agent_summary", proj + fit_title(task), ";",
+        paint_title(m, pane, task)
+    return "written"
+
+
+def paint_title(m, pane, task):
+    """TASK as PANE's label, unless it already is (the project in front is kept)."""
+    try:
+        tm = live_tm(m)[0]
+        cur = tm.run("display-message", "-p", "-t", pane, "#{@agent_summary}").stdout.strip()
+        new = (cur.split("/", 1)[0] + "/" if "/" in cur else "") + fit_title(task)
+        if cur != new:
+            tm.run("set-option", "-w", "-t", pane, "@agent_summary", new, ";",
                    "set-option", "-w", "-t", pane, "@agent_summary_cond", "1", ";",
                    "set-option", "-uw", "-t", pane, "@agent_summary_key")
-        except (Fail, OSError):
-            pass
-    return "written"
+    except (Fail, OSError):
+        pass
 
 
 def cmd_title(a):
@@ -3238,6 +3245,12 @@ def cmd_title(a):
         r = keep_task_title(a.id, a.pane)
         if r != "wait" or now() >= end:
             log_event(a.id, "detach title " + (r if r != "wait" else "gave up"))
+            if r == "written":
+                # The pointer prompt's title may still be on its way through the
+                # condenser (up to ~20 s), and would land on top of this one.
+                time.sleep(TITLE_SETTLE_S)
+                m = load_meta(a.id) or {}
+                paint_title(m, a.pane, one_line(m.get("task") or "", 80))
             return 0
         time.sleep(3)
 
