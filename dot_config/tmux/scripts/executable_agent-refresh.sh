@@ -306,7 +306,8 @@ squote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 # line per reason nothing may restart now. `bg`: agent-bg-pending's own
 # detectors, called directly: its exit status cannot say "I failed" (an
 # exception exits 1, "nothing is out"), so here one is exit 2. `setmodel CMD
-# MODEL`: the resume command with exactly that --model ("" keeps its own). `jset FILE k v...`: write/merge a journal
+# MODEL`: the resume command with exactly that --model ("" keeps its own), a
+# versioned Claude id as its tier name (opus, not claude-opus-5-5). `jset FILE k v...`: write/merge a journal
 # record atomically. `jload FILE`: its fields as shell assignments (j_<key>; the
 # saved options are in j_opts, "name US value" RS-separated).
 #
@@ -548,6 +549,11 @@ def scan(path, start, now):
         print(model)
     return 0
 
+def tier(model):
+    # A versioned id as its tier name, which Claude Code resolves to the newest
+    # version it knows: a restart onto a new version must not keep the old model.
+    return re.sub(r"^claude-(opus|sonnet|haiku|fable)-[0-9][0-9-]*(\[1m\])?$", r"\1\2", model)
+
 def setmodel(cmd, model):
     import shlex
     q = lambda w: "\x27" + w.replace("\x27", "\x27\"\x27\"\x27") + "\x27"
@@ -576,7 +582,7 @@ def setmodel(cmd, model):
         print("no model known for its resume")
         return 3
     n = out.index("--resume")
-    print(" ".join(out[:n] + ["--model", q(model or own)] + out[n:]))
+    print(" ".join(out[:n] + ["--model", q(tier(model or own))] + out[n:]))
 
 def bg(prog, path, sid, start):
     from importlib.machinery import SourceFileLoader
@@ -2006,7 +2012,8 @@ judge_process_() {
         *"'-c'"*|*"'--continue'"*|*"'--fork-session'"*|*"'--session-id"*|*"'-w'"*|*"'--worktree"*|*"'--tmux"*|*"'-p'"*|*"'--print'"*|*"'--from-pr"*)
             no "launched with a flag that does not go with --resume: $c_cmd"; return 1 ;;
     esac
-    # Its --model is the one it STARTED on; the resume gets the one it is on.
+    # Its --model is the one it STARTED on; the resume gets the one it is on,
+    # by tier name, so it comes back on that tier's newest version.
     c_cmd=$(helper setmodel "$c_cmd" "$model" 2>/dev/null); rc=$?
     case "$rc" in
         0) ;;

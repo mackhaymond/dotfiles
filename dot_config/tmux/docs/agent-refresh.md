@@ -92,6 +92,13 @@ transcript, if it dates from this process. With none, the command's own
 turn that ran under a skill (the skill may have set its model), a `/model` after
 the last reply, and opusplan.
 
+The command names the *tier*, not the version: `claude-opus-5-5[1m]` resumes as
+`--model 'opus[1m]'` (`tier` in the helper; opus, sonnet, haiku and fable). Claude
+Code maps a tier name to a version by its own version, so a tab restarted onto a
+new Claude Code also gets that tier's newest model. A tab put on an older version
+on purpose moves to the newest one too (Mack, 2026-12-21). `agent sleep` uses the
+same command. Any other model id is passed as it is.
+
 ### The restart
 
 1. A journal record is written (`journal/<window>.json`: pane, session, cwd,

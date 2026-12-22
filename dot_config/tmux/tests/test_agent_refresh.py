@@ -478,7 +478,7 @@ class Restart(Base):
         self.assertEqual((rec["version"], rec["cwd"]), (NEW, str(cwd)))
         self.assertEqual(self.t("display", "-p", "-t", win, "#{pane_id}"), pane)
         argv = [json.loads(x) for x in (self.home / "argv.log").read_text().splitlines()]
-        self.assertEqual(argv[-1], ["--effort", "high", "--model", "claude-opus-5-5[1m]", "--resume", sid])
+        self.assertEqual(argv[-1], ["--effort", "high", "--model", "opus[1m]", "--resume", sid])
         # Its options are what they were, the idle clock above all.
         self.assertEqual(self.opt(win, "@agent_state"), "idle")
         self.assertEqual(self.opt(win, "@agent_since"), since)
@@ -530,10 +530,10 @@ class Restart(Base):
     def test_launched_with_c_comes_back_by_id(self):
         win, sid = self.agent("-c")
         line = self.verdict(win)
-        self.assertEqual(line, f"clear; cd '{self.home}/work' && command claude --model 'claude-opus-5-5' --resume '{sid}'")
+        self.assertEqual(line, f"clear; cd '{self.home}/work' && command claude --model 'opus' --resume '{sid}'")
         self.run_it("once", win)
         argv = [json.loads(x) for x in (self.home / "argv.log").read_text().splitlines()]
-        self.assertEqual(argv, [["-c"], ["--model", "claude-opus-5-5", "--resume", sid]])
+        self.assertEqual(argv, [["-c"], ["--model", "opus", "--resume", sid]])
 
     def test_moved_on_options_are_left_alone(self):
         (self.home / "comes-back-busy").touch()
@@ -800,13 +800,15 @@ class Refusals(Base):
 
     def test_the_resume_gets_the_model_it_is_on(self):
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 600))
-        for flags, own in (("--model 'claude-opus-5-5[1m]' --effort high", "claude-opus-5-5[1m]"),
-                           ("--model=claude-opus-5-5 --effort high", "claude-opus-5-5"), ("--effort high", "claude-opus-5-5")):
+        for flags, own in (("--model 'claude-opus-5-5[1m]' --effort high", "opus[1m]"),
+                           ("--model=claude-opus-5-5 --effort high", "opus"), ("--effort high", "opus"),
+                           ("--model claude-haiku-4-5-20251001 --effort high", "haiku"), ("--model sonnet --effort high", "sonnet"),
+                           ("--model claude-3-opus-20240229 --effort high", "claude-3-opus-20240229")):
             win, sid = self.agent(flags)
             line = lambda m: f"&& command claude '--effort' 'high' --model '{m}' --resume '{sid}'"
             self.assertIn(line(own), self.verdict(win))               # nothing said yet: its own
             self.transcript(sid, records=[said("claude-fable-5-2", stamp)])
-            self.assertIn(line("claude-fable-5-2"), self.verdict(win))
+            self.assertIn(line("fable"), self.verdict(win))
         self.transcript(sid, records=[said("claude-fable-5-2", "2020-01-01T00:00:00.000Z")])
         self.assertIn(line(own), self.verdict(win))                   # an earlier process's
         self.transcript(sid, records=[said("claude-fable-5-2", stamp, attributionSkill="x:y")])
@@ -814,7 +816,7 @@ class Refusals(Base):
         win, sid = self.agent(env="FAKE_MODEL=")
         self.refused(win, "no model known")
         self.transcript(sid, records=[said("claude-fable-5-2", stamp)])
-        self.assertIn("command claude --model 'claude-fable-5-2' --resume", self.verdict(win))
+        self.assertIn("command claude --model 'fable' --resume", self.verdict(win))
         win, sid = self.agent("--model opusplan")
         self.transcript(sid, records=[said("claude-opus-5-5", stamp)])
         self.refused(win, "opusplan")
@@ -1173,7 +1175,7 @@ class Failures(Base):
         self.assertEqual(self.journals(), [])
         [toast] = self.toasts()
         self.assertEqual((toast[7], self.posted()), ("Agent restart failed", []))   # nobody there: it waits
-        self.assertIn(f"Bring it back: cd '{self.home}/work' && command claude --model 'claude-opus-5-5[1m]' --resume '{sid}'", toast[9])
+        self.assertIn(f"Bring it back: cd '{self.home}/work' && command claude --model 'opus[1m]' --resume '{sid}'", toast[9])
         self.assertIn(f"{win} {sid} {NEW} ", (self.state / "failed").read_text())
         self.assertEqual(len(list((self.state / "archive").iterdir())), 1)
         # Brought back by hand, on the old version again: left alone.

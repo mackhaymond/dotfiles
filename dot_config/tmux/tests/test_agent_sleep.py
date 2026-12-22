@@ -531,7 +531,7 @@ class Sleep(SleepBase):
         cwd = str(self.home / "work")
         self.assertEqual((r["sid"], r["kind"], r["window"], r["pane"], r["cwd"], r["title"]),
                          (sid, "claude", win, pane, cwd, "proj/My agent"))
-        self.assertEqual(r["cmd"], f"command claude --model 'claude-opus-5-5' --resume '{sid}'")
+        self.assertEqual(r["cmd"], f"command claude --model 'opus' --resume '{sid}'")
         self.assertEqual(r["line"], f" '{self.viewer}' sleep-view --record '{f}' && touch '{f}.woke' && cd '{cwd}' && {self.resume(sid)}")
         self.assertEqual((r["idle_since"], r["cols"], r["rows"], r["typed"]), (int(since.split()[0]), 100, 30, 1))
         self.assertIsInstance(r["slept_at"], int)
@@ -666,7 +666,7 @@ class Sleep(SleepBase):
         self.t("send-keys", "-t", win, "Space", "Space")
         self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
         # Mack's own wake: resumed with the catch-up prompt, one argument.
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid, CATCHUP])
         self.assertTrue(self.rec_path(sid).exists())     # until the sweep sees it
         self.assertTrue(Path(f"{self.rec_path(sid)}.woke").exists())   # the line's own wake stamp
         # The fake's SessionStart does not restamp the 3 h old @agent_since
@@ -692,7 +692,7 @@ class Sleep(SleepBase):
         self.assertNotEqual(rec["pid"], pid)
         self.assertEqual((self.opt(win, "@agent_asleep"), self.rec_path(sid).exists()), ("", False))
         # A plain wake (message_agent, agent-spawn send): nothing typed for it.
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
         self.assertIn("not asleep", self.sl("wake", win, rc=3))
         # 3 is only ever "not asleep": no such window, or no server, is 1.
         self.assertIn("no window @999", self.sl("wake", "@999", rc=1))
@@ -714,7 +714,7 @@ class Sleep(SleepBase):
         self.sl("sweep")
         [toast] = self.toasts()
         self.assertEqual(toast[7], "Agent wake failed")
-        self.assertIn(f"Bring it back: cd '{self.home}/work' && command claude --model 'claude-opus-5-5' --resume '{sid}'", toast[9])
+        self.assertIn(f"Bring it back: cd '{self.home}/work' && command claude --model 'opus' --resume '{sid}'", toast[9])
         self.assertEqual(self.opt(win, "@agent_asleep"), "")
         self.assertTrue(self.rec(sid)["failed"])  # kept, for its command
         self.assertEqual(len(self.viewers()), 1)   # never put back to sleep
@@ -901,7 +901,7 @@ class CatchUp(SleepBase):
         self.edit_rec(sid, catchup="1")              # left by an earlier ⌥W , that did not take
         self.sl("wake", win)
         self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
         r = self.rec(sid)
         self.assertFalse(r.get("catchup"))           # cleared
         self.assertTrue(r["woke_seen"])
@@ -911,7 +911,7 @@ class CatchUp(SleepBase):
         win, sid, pid = self.asleep()
         self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))
         self.assertNotEqual(self.records()[sid]["pid"], pid)
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid, CATCHUP])
 
     def test_wake_catch_up_with_no_viewer(self):
         """The viewer gone (killed): `wake` types the resume itself, at the
@@ -920,13 +920,13 @@ class CatchUp(SleepBase):
         os.kill(self.viewer_pid(win), signal.SIGTERM)
         self.until("its prompt", lambda: self.at_prompt(win))
         self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid, CATCHUP])
         # And a plain one the same way: nothing typed for it.
         win, sid, pid = self.asleep()
         os.kill(self.viewer_pid(win), signal.SIGTERM)
         self.until("its prompt", lambda: self.at_prompt(win))
         self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait"))
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
 
     def test_the_line_passes_one_argument_or_none_in_zsh_and_bash(self):
         """The record's own resume, `_catchup` and all, run by zsh and by
@@ -984,7 +984,7 @@ class CatchUp(SleepBase):
         self.until("the viewer", lambda: self.viewer_pid(win))
         self.t("send-keys", "-t", win, "Space", "Space")
         self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid, CATCHUP])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid, CATCHUP])
         # Asleep again, and a plain wake: no argument added.
         self.sl("sweep")
         pid = self.records()[sid]["pid"]
@@ -992,7 +992,7 @@ class CatchUp(SleepBase):
         self.until("the viewer", lambda: self.viewer_pid(win))
         self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait"))
         self.assertNotEqual(self.records()[sid]["pid"], pid)
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
 
 
 class Harnesses(SleepBase):
@@ -1467,7 +1467,7 @@ class Drafts(SleepBase):
         self.until("the draft back", lambda: "draft put back" in self.slog(), secs=30)
         self.assertEqual((self.home / "composer").read_text(), self.DRAFT)
         # Its draft pending: no catch-up turn to take the composer from it.
-        self.assertEqual(self.argv()[-1], ["--model", "claude-opus-5-5", "--resume", sid])
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
         time.sleep(0.5)
         self.assertEqual((self.home / "input.log").read_bytes(),
                          b"\x1b[200~" + self.DRAFT.replace("\n", "\r").encode() + b"\x1b[201~")
