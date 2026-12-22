@@ -114,12 +114,12 @@ FULL=$(cat <<'EOF'
         ]
       },
       {
-        "matcher": "AskUserQuestion",
+        "matcher": "AskUserQuestion|ExitPlanMode",
         "hooks": [
           {
             "type": "command",
-            "command": "bash '{{ .chezmoi.homeDir }}/.claude/hooks/agent-question.sh'",
-            "timeout": 600
+            "command": "AGENT_QUESTION_WAIT=86370 bash '{{ .chezmoi.homeDir }}/.claude/hooks/agent-question.sh'",
+            "timeout": 86400
           }
         ]
       }

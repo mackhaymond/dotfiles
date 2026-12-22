@@ -463,66 +463,154 @@ broke tabs; removed in 8154d44).
   shows it at >=90% weekly before `resets_at`, return `continue:false`.
   `touch ~/.claude/reserve-override` bypasses until the next reset.
 
-# agent-question.sh (a question answered from the phone)
+# agent-question.sh (a question or plan answered from the phone)
 
-A `PermissionRequest` hook. It opens Claude's question dialog (AskUserQuestion) or plan dialog
-(ExitPlanMode) to the mobile gateway and waits, while the dialog on the Mac stays live and answerable: the
-first answer wins (verified on Claude Code 2.1.354). It touches no tmux, no screen and no key. Test:
-`bash agent-question.test.sh` (also with `AGENT_QUESTION_BASH=/bin/bash`).
+A Claude Code `PermissionRequest` hook. It opens a question dialog (AskUserQuestion) or a plan dialog
+(ExitPlanMode) to the mobile gateway and waits, while the dialog on the Mac stays live: the first answer
+wins. It touches no tmux, no screen and no key. What the phone and the gateway do is in
+`docs/api-v2.md`, "Questions" and "Signed plans".
 
-**Settings entry** (not registered by itself): one more group in `hooks.PermissionRequest` of
-`dot_claude/modify_settings.json.tmpl`, beside the indicator's and CuaNotch's:
+## Settings entry
+
+One group in `hooks.PermissionRequest` of Claude's `settings.json` (written here for the chezmoi template):
 
 ```json
 {
-  "matcher": "AskUserQuestion",
+  "matcher": "AskUserQuestion|ExitPlanMode",
   "hooks": [
     {
       "type": "command",
-      "command": "bash '{{ .chezmoi.homeDir }}/.claude/hooks/agent-question.sh'",
-      "timeout": 600
+      "command": "AGENT_QUESTION_WAIT=86370 bash '{{ .chezmoi.homeDir }}/.claude/hooks/agent-question.sh'",
+      "timeout": 86400
     }
   ]
 }
 ```
 
-`AskUserQuestion` alone. Never `async`: the answer is its output.
+- Never `async`: the answer is the hook's output.
+- **Two numbers, changed together** (seconds):
+  - `timeout`: when Claude Code kills the hook. Its default is 600.
+  - `AGENT_QUESTION_WAIT`: when the hook ends by itself and cleans up, counted from its start. Keep it 30 below
+    `timeout`. The hook cannot see `timeout`, so it cannot derive it. Unset or not a number of at most 7 digits:
+    570, right for the default `timeout`.
 
-**Before adding ExitPlanMode** (the script handles it, the entry must not name it yet):
-- Any process of this user can write `answer.json`: an agent could approve its own plan. It stays out until
-  answers are signed with a key only the gateway holds, and the hook checks that.
-- The phone sees a plan's paths as their last part, so two different targets can look alike.
-- A hook that matches ExitPlanMode makes `/plan` skip its sidebar.
+  Both are how long the phone can answer. `expires` in `request.json` is the hook's real end, and the phone gets
+  it as `expires_at`. After it, the dialog stays open on the Mac.
+- Naming ExitPlanMode has a side effect in Claude Code: `/plan` enters plan mode without its sidebar.
+- Install the hook and the gateway together. An older gateway sends unsigned plan answers, which are refused.
 
-**Only an interactive session in its own pane.** The first `claude` above the hook (past any `sh -c`) must be in
-the foreground of a terminal (`ps`: a tty, pgid = tpgid), and Claude's own `sessions/<pid>.json` must say
-`"kind":"interactive"` and name this `$TMUX_PANE` in `tmux`. So never `claude -p`, also not one started from an
-agent's shell, which inherits the pane. A Claude that stops writing that file turns the hook off.
+## When it runs
 
-**Fails open.** Another tool or event, a shape it does not know, a subagent's question (`agent_id`: its
-session file is another one), no `$TMUX_PANE`, no `jq`, an unreadable transcript, an unwritable state
-directory: exit 0, no output, no files, and Claude asks as it always did.
+Only for an interactive Claude in its own tmux pane: the first `claude` above the hook is in the foreground of a
+terminal, and `~/.claude/sessions/<pid>.json` says `"kind":"interactive"` and names this `$TMUX_PANE`. Never
+for `claude -p` or a subagent.
 
-**Files.** `${XDG_STATE_HOME:-~/.local/state}/agent-question/<16 hex>/` (0700, files 0600), there only while
-a question is open; it appears complete, by a rename. The gateway must see the same `XDG_STATE_HOME`.
+It fails open: on anything else (another tool, an unknown shape, no `jq`, an unreadable transcript) it
+prints nothing and exits 0, and Claude asks on the Mac as it always did.
 
-- `request.json`: `{v:1, id, pane, session_id, tool_name, tool_input, pid, created, expires,
-  call, transcript, can_answer}`. `call` is the tool call's id, found in the last 4 MB of the transcript; not found:
-  `can_answer: false`, and the phone shows the question without taking an answer. The gateway deletes a
-  directory whose hook is dead, or 60 s after `expires`.
-- `answer.json`, put there atomically by the gateway: `{"answers":[{"question","labels":[…],"other"?}]}` with
-  every question once and only existing labels, or `{"plan":"approve"|"keep_planning","message"?}`.
-- The hook claims it by renaming it to `claimed` (until then the gateway can take it back) and appends
-  `printed` once the decision is out, or `rejected` (then it is deleted and the question stays open). The
-  gateway reads that word through the file it still holds open. No word: the dialog was over first.
-  `printed` is not "taken": the Mac may still have been first, so the gateway reports success only when the
-  call's `tool_result` in the transcript holds the phone's answer.
+## Files
 
-**It ends**, silently and with its directory removed: a `tool_result` for this very call appears in the
-transcript (answered at the Mac; Claude does not stop the hook then), SIGTERM (Esc at the Mac), the
-directory is removed (the gateway cancels), Claude is gone, or 570 s passed (`AGENT_QUESTION_WAIT`, seconds;
-keep it below the entry's `timeout`). After that the question can only be answered at the Mac. While it waits it
-forks nothing: a tick (0.3 s; 1 s under bash 3.2) is a few builtins, and the transcript is read only from where
-it ended when the hook started.
+`${XDG_STATE_HOME:-~/.local/state}/agent-question/<16 hex>/` (0700, files 0600), there only while the dialog
+is open. It appears complete, by a rename.
 
-A multi-select answer goes back as one string, "Ham, Corn, basil", as the Mac's own dialog gives it.
+| File | Written by | What |
+| --- | --- | --- |
+| `request.json` | hook | `{v:1, id, pane, session_id, tool_name, tool_input, pid, pid_start, claude, session_file, created, expires, call, transcript, can_answer, can_skip}`. `pid_start` is when the hook's process started (`ps -o lstart=`, UTC): with another start, that pid is no longer this hook. `can_skip` is true for a question, false for a plan. For the gateway to read; the hook never reads it back |
+| `answer.json` | gateway | the answer, put there by a rename |
+| `claimed` | hook | `answer.json`, renamed. Until then the gateway can take the answer back |
+| `transcript` | hook | a hard link to the transcript, to notice when another file takes its place |
+| `tick` | hook | a pipe nobody writes to; its read timeout is the hook's sleep |
+
+The hook appends one word to `claimed`; the gateway reads it through the file it still holds open.
+
+| Word | Meaning | Gateway |
+| --- | --- | --- |
+| `printed` | the decision went to Claude. The Mac may still have been first | waits for the call's result in the transcript |
+| `rejected` | the answer was not valid. The dialog stays open, on the phone too | 422 `not_answerable` |
+| `changed` | the plan's file holds another text now. The hook ends; only the Mac can answer | 409 `prompt_changed` |
+| none, directory gone | the dialog was over first | 409 `prompt_changed` |
+
+`answer.json` and `claimed` must be regular files. A link, pipe or directory there is never read or written to.
+
+## Answers
+
+A question: `{"answers":[{"question","labels":["…"],"other"?}]}`, every question once, only labels it has.
+Or exactly `{"skip":true}`: Claude is told "The user skipped this question." and goes on. Never for a plan.
+
+A plan: only the request the phone signed.
+
+```json
+{ "plan": "approve",
+  "signed": { "device": "…", "method": "POST", "path": "/v1/agents/%40299/answer", "timestamp": "…",
+              "nonce": "…", "body": "<the exact body>", "confirm_signature": "<base64 DER>" } }
+```
+
+Only `signed` counts. The body is
+`{"prompt_id","plan":"approve"|"keep_planning","message"?,"plan_sha256","plan_source_sha256"}`.
+
+To take either answer, the hook checks that:
+
+1. the confirm signature (P-256, behind Face ID) over
+   `confirm\nPOST\n<path>\n<timestamp>\n<nonce>\n<hex sha256 of body>` is by a paired, not revoked phone of the
+   gateway's `devices.json` (`${MOBILE_GATEWAY_STATE:-~/.local/state/mobile-gateway}`);
+2. it is at most 2 minutes old;
+3. its nonce was in no earlier answer to this dialog, taken or not (kept in the hook's memory);
+4. `prompt_id` is this dialog, and `plan_source_sha256` is the hash of the plan the hook has held in memory
+   since the dialog opened.
+
+To approve, also that:
+
+5. `plan_sha256`, the hash of the text on the phone, is that of the plan itself, with LF line ends and no
+   white space around it. A plan with shortened paths, links or emails fails this;
+6. the plan is at most `plan_max` (24000) UTF-16 units. The number stands in the hook and as `PLAN_MAX` in
+   `gateway/src/adapters/questions.ts`; a test compares them;
+7. Claude named the plan's file (`planFilePath`), and just before the approval that file still holds this
+   plan. Claude reads it again after the hook.
+
+"Keep planning" needs only 1 to 4. Its message is trimmed as JavaScript's `trim()` does, like the gateway; with nothing
+left, Claude gets the default words. The hook never returns `updatedPermissions`: no rule and no mode is ever
+set from the phone.
+
+**What it cannot check:** that he read the plan. The app keeps Approve off until its end was on screen. The hook
+knows only that the phone signed the hash of the whole text.
+
+**What it does not stop:** a process of this user that rewrites `devices.json`, this script or Claude's settings,
+that types into the terminal, or that changes the plan's file between the last check and Claude's own read.
+
+## When it ends
+
+Silently, with its directory removed: the call's result is in the transcript (answered on the Mac), SIGTERM
+(Esc on the Mac), the directory was removed (the gateway cancels), Claude is gone, or its time is up. After
+that only the Mac can answer.
+
+A dialog can close without a result there: a plan approved with a cleared context goes on in a new session. So it
+also ends when, for 3 ticks, Claude's `sessions/<pid>.json` is gone or names another session, or the transcript
+was removed or replaced; in those ticks it takes no answer. The gateway watches the tab as well, and removes the
+directory when the dialog is gone from it (`docs/api-v2.md`, "Questions").
+
+The call it waits for is the last matching `tool_use` without a result, unless another message of Claude's or
+the user's follows it or it is from before this Claude started: such a call was abandoned. With no call found the
+dialog is shown on the phone but not answered there.
+
+It can wait for hours: one tick is a few bash builtins and forks nothing (a test takes the right to fork away
+from it). A tick is 0.3 s in the first 10 minutes, then 1 s; always 1 s under bash 3.2.
+
+## Tests
+
+```sh
+bash agent-question.test.sh
+AGENT_QUESTION_BASH=/bin/bash bash agent-question.test.sh   # macOS's bash 3.2
+```
+
+`bun test` in `gateway/` runs the first one too.
+
+**Source of truth.** This hook is developed and tested in `~/code/projects/mobile/gateway/hooks/` (with the
+gateway that reads its spool); the copy here is what is installed. Change both together.
+
+**A second writer: `agent-ask`** (`~/.local/bin`), the question tool of the harnesses without one (Codex, agy,
+Copilot, Grok). It writes the same `request.json` (`tool_name` AskUserQuestion, one question; its extra
+`other` key is a hint nobody reads yet) and claims `answer.json` the same way. Those harnesses have no
+session file with a `tool_result`, so `transcript` names its own `<state>/agent-ask/<id>.jsonl`, where it writes
+the result line the gateway looks for; kept a day. It also raises the tab to NEEDS YOU while it waits. A change
+to these files' format must be made in both.
+
