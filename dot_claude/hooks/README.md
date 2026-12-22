@@ -462,3 +462,67 @@ broke tabs; removed in 8154d44).
   `oauthAccount`) is mackhaymond@gmail.com and `~/.cache/codexbar-tmux/claude-live.json`
   shows it at >=90% weekly before `resets_at`, return `continue:false`.
   `touch ~/.claude/reserve-override` bypasses until the next reset.
+
+# agent-question.sh (a question answered from the phone)
+
+A `PermissionRequest` hook. It opens Claude's question dialog (AskUserQuestion) or plan dialog
+(ExitPlanMode) to the mobile gateway and waits, while the dialog on the Mac stays live and answerable: the
+first answer wins (verified on Claude Code 2.1.354). It touches no tmux, no screen and no key. Test:
+`bash agent-question.test.sh` (also with `AGENT_QUESTION_BASH=/bin/bash`).
+
+**Settings entry** (not registered by itself): one more group in `hooks.PermissionRequest` of
+`dot_claude/modify_settings.json.tmpl`, beside the indicator's and CuaNotch's:
+
+```json
+{
+  "matcher": "AskUserQuestion",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "bash '{{ .chezmoi.homeDir }}/.claude/hooks/agent-question.sh'",
+      "timeout": 600
+    }
+  ]
+}
+```
+
+`AskUserQuestion` alone. Never `async`: the answer is its output.
+
+**Before adding ExitPlanMode** (the script handles it, the entry must not name it yet):
+- Any process of this user can write `answer.json`: an agent could approve its own plan. It stays out until
+  answers are signed with a key only the gateway holds, and the hook checks that.
+- The phone sees a plan's paths as their last part, so two different targets can look alike.
+- A hook that matches ExitPlanMode makes `/plan` skip its sidebar.
+
+**Only an interactive session in its own pane.** The first `claude` above the hook (past any `sh -c`) must be in
+the foreground of a terminal (`ps`: a tty, pgid = tpgid), and Claude's own `sessions/<pid>.json` must say
+`"kind":"interactive"` and name this `$TMUX_PANE` in `tmux`. So never `claude -p`, also not one started from an
+agent's shell, which inherits the pane. A Claude that stops writing that file turns the hook off.
+
+**Fails open.** Another tool or event, a shape it does not know, a subagent's question (`agent_id`: its
+session file is another one), no `$TMUX_PANE`, no `jq`, an unreadable transcript, an unwritable state
+directory: exit 0, no output, no files, and Claude asks as it always did.
+
+**Files.** `${XDG_STATE_HOME:-~/.local/state}/agent-question/<16 hex>/` (0700, files 0600), there only while
+a question is open; it appears complete, by a rename. The gateway must see the same `XDG_STATE_HOME`.
+
+- `request.json`: `{v:1, id, pane, session_id, tool_name, tool_input, pid, created, expires,
+  call, transcript, can_answer}`. `call` is the tool call's id, found in the last 4 MB of the transcript; not found:
+  `can_answer: false`, and the phone shows the question without taking an answer. The gateway deletes a
+  directory whose hook is dead, or 60 s after `expires`.
+- `answer.json`, put there atomically by the gateway: `{"answers":[{"question","labels":[…],"other"?}]}` with
+  every question once and only existing labels, or `{"plan":"approve"|"keep_planning","message"?}`.
+- The hook claims it by renaming it to `claimed` (until then the gateway can take it back) and appends
+  `printed` once the decision is out, or `rejected` (then it is deleted and the question stays open). The
+  gateway reads that word through the file it still holds open. No word: the dialog was over first.
+  `printed` is not "taken": the Mac may still have been first, so the gateway reports success only when the
+  call's `tool_result` in the transcript holds the phone's answer.
+
+**It ends**, silently and with its directory removed: a `tool_result` for this very call appears in the
+transcript (answered at the Mac; Claude does not stop the hook then), SIGTERM (Esc at the Mac), the
+directory is removed (the gateway cancels), Claude is gone, or 570 s passed (`AGENT_QUESTION_WAIT`, seconds;
+keep it below the entry's `timeout`). After that the question can only be answered at the Mac. While it waits it
+forks nothing: a tick (0.3 s; 1 s under bash 3.2) is a few builtins, and the transcript is read only from where
+it ended when the hook started.
+
+A multi-select answer goes back as one string, "Ham, Corn, basil", as the Mac's own dialog gives it.
