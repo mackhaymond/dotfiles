@@ -761,6 +761,13 @@ pub fn serve(tmux: &Tmux, args: &[String]) -> i32 {
 
     let names: Vec<String> = notice::state_notice_name().into_iter().collect();
     let mut notices = Some(notice::Notices::register(&names));
+    // Claude's status flips, ahead of its hooks (watch.rs). The notice wakes
+    // this loop and every sidebar alike. (Dies with the process or its exec.)
+    if let Some(name) = names.first().cloned() {
+        let _ = std::thread::Builder::new()
+            .name("sessions".into())
+            .spawn(move || crate::watch::run(&crate::harness::session_dirs(), || { notice::post(&name); }));
+    }
     let exe = std::env::current_exe().ok();
     let exe_was = exe.as_deref().and_then(exe_id);
     let mut d =

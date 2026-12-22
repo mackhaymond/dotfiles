@@ -109,13 +109,13 @@ class Desk(ts.Server):
         self.assertEqual(row["pane_start_path"], self.desk)
         return row
 
-    def run_autostart(self, line):
-        """LINE eval'd as .zshrc does (zsh -f), `claude` a stub recording its
+    def run_autostart(self, line, name="claude"):
+        """LINE eval'd as .zshrc does (zsh -f), NAME a stub recording its
         argv: the argv list."""
         stubs = os.path.join(self.base, "stubs")
         os.makedirs(stubs, exist_ok=True)
-        Path(stubs, "claude").write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\0" "$a"; done > "$OUT"\n')
-        os.chmod(os.path.join(stubs, "claude"), 0o755)
+        Path(stubs, name).write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\0" "$a"; done > "$OUT"\n')
+        os.chmod(os.path.join(stubs, name), 0o755)
         out = os.path.join(self.base, "argv")
         env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": self.base, "OUT": out, "AUTO": line}
         r = subprocess.run([ZSH, "-f", "-c", 'eval "$AUTO"'], env=env, capture_output=True, timeout=10)
@@ -250,6 +250,42 @@ class Desk(ts.Server):
         self.assertEqual(r.returncode, 0, r.stderr)
         wid = r.stdout.strip()
         self.assertEqual(self.t("display", "-p", "-t", wid, "#{@agent_state}|#{@agent_harness}"), "|aider")
+
+    @unittest.skipUnless(ZSH, "zsh not installed")
+    def test_model_and_mode_go_through_to_the_agent_or_nothing_opens(self):
+        Path(self.fake, "codex").write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.fake, "codex"), 0o755)
+        pf = os.path.join(self.base, "ask.txt")
+        Path(pf).write_text("find $(me) a scooter")
+        # As the phone's gateway calls it: --prompt-file, --agent, then these.
+        for args, name, want in (
+                (("--prompt-file", pf, "--agent", "claude", "--model", "claude-opus-5-6[1m]", "--mode", "plan"), "claude",
+                 [b"--model", b"claude-opus-5-6[1m]", b"--permission-mode", b"plan", b"--", b"find $(me) a scooter"]),
+                (("--model", "opus"), "claude", [b"--model", b"opus"]),
+                (("--mode", "auto"), "claude", [b"--permission-mode", b"auto"]),
+                (("--agent", "codex", "--model", "gpt-5.6-sol"), "codex", [b"-m", b"gpt-5.6-sol"])):
+            r = self.desk_new(*args)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), args)
+            row = self.rows()[r.stdout.strip()]
+            self.assertEqual(row["pane_start_path"], self.desk)
+            self.assertEqual(self.run_autostart(self.autostart(row), name), want)
+        before = self.window_states()
+        for args, words in (
+                (("--mode", "bypassPermissions"), "it skips the permission checks"),
+                (("--mode", "BYPASS-permissions"), "it skips the permission checks"),
+                (("--mode", "dontAsk"), "it skips the permission checks"),
+                (("--dangerously-skip-permissions",), "usage: desk-new.sh"),
+                (("--agent", "codex", "--mode", "plan"), "codex takes no --mode"),
+                (("--agent", "nope", "--model", "opus"), "no agent 'nope'"),
+                (("--model", "opus; rm -rf x"), "bad --model"), (("--model", "$(id)"), "bad --model"),
+                (("--model", "a b"), "bad --model"), (("--model", "opus\nid"), "bad --model"),
+                (("--model", ""), "bad --model"), (("--mode", ""), "bad --mode"),
+                (("--mode", "plan; rm -rf x"), "bad --mode"), (("--mode", "plan\n"), "bad --mode"),
+                (("--model",), "[--model M] [--mode M]"), (("--help",), "[--model M] [--mode M]")):
+            r = self.desk_new(*args)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (args, r.stderr))
+            self.assertIn(words, r.stderr, args)
+        self.assertEqual(self.window_states(), before)
 
     def test_option_w_slash_opens_a_desk_tab_and_switches(self):
         before = set(self.rows())

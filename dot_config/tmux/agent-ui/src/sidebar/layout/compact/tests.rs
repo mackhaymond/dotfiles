@@ -608,25 +608,18 @@ fn a_kids_ask_keeps_its_parent_listed() {
     }
     let v = view_of_rows(rows, "@2");
     let kids: Vec<&Need> = v.needs.iter().filter(|n| n.via.is_some()).collect();
-    assert_eq!(kids.len(), 2, "{:?}", v.needs.iter().map(|n| &n.agent.window_id).collect::<Vec<_>>());
+    assert_eq!((kids.len(), kids[0].more), (1, 1), "one row a tab");
+    let kid = kids[0].target().window_id.clone();
     for (mode, w) in [(Mode::Compact, 14u16), (Mode::Rail, 4)] {
         let f = layout(&v, w, 40, &opts(mode));
         let t = texts(&f);
         // The parent's own row, in its space.
         assert!(rows_of(&f, "@5").iter().any(|y| f.agents.contains(y)), "{mode:?} {t:#?}");
-        // Each kid's need row, going to the kid, unlike any other row.
-        let mut seen = Vec::new();
-        for kid in ["@6", "@8"] {
-            let ys = rows_of(&f, kid);
-            assert!(!ys.is_empty() && ys.len() <= 3, "{mode:?} {kid} {t:#?}");
-            assert!(ys.iter().all(|y| f.needs.contains(y)));
-            assert!(t[ys[0]].contains('↳'), "{mode:?} {:?}", t[ys[0]]);
-            seen.push(ys.iter().map(|&y| t[y].clone()).collect::<String>());
-        }
-        assert_ne!(seen[0], seen[1], "{mode:?}: two kids' rows look alike");
-        if mode == Mode::Compact {
-            assert!(seen.iter().any(|r| r.contains("Parser")) && seen.iter().any(|r| r.contains("Tests")), "{seen:?}");
-        }
+        // The kid's need row, going to the kid.
+        let ys = rows_of(&f, &kid);
+        assert!(!ys.is_empty() && ys.len() <= 3, "{mode:?} {t:#?}");
+        assert!(ys.iter().all(|y| f.needs.contains(y)));
+        assert!(t[ys[0]].contains('↳'), "{mode:?} {:?}", t[ys[0]]);
     }
 }
 

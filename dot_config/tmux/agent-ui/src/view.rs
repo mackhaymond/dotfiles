@@ -234,6 +234,9 @@ pub struct Agent {
     /// asking while its background work is still out; `bg_count`, how much
     /// of it, when known ([`model::ask_bg_count`]).
     pub ask_bg: bool,
+    /// An ask he has looked at and not answered (the library's `owed`): the
+    /// row keeps its place (working, idle) and the ask's yellow.
+    pub owed: bool,
     pub bg_count: Option<u32>,
     /// Its work is out besides the turn (the library's `work.out`: its own
     /// background work, or working or asking children): the tab's gear.
@@ -657,6 +660,7 @@ impl Agent {
             workflow: !w.workflow.is_empty(),
             cua: !w.cua.is_empty(),
             ask_bg: !w.ask_bg.is_empty(),
+            owed: w.rec.owed && matches!(cat, Some(Cat::Working | Cat::Idle)) && w.child.is_empty(),
             bg_count: model::ask_bg_count(&w.ask_bg),
             work_out: !w.state.is_empty() && w.rec.work.out,
             flag: model::flag(w, blink),
@@ -948,6 +952,9 @@ pub struct Need {
     /// parent with the child's state, stamp and detail; every click, answer
     /// and jump from the card targets this window ([`Need::target`]).
     pub via: Option<Agent>,
+    /// Other asks of the same tab (its subagents') this one row stands for
+    /// ([`one_per_tab`]).
+    pub more: usize,
 }
 
 impl Need {
@@ -969,7 +976,7 @@ impl Need {
                 (s.to_string(), String::new())
             }
         };
-        Need { agent, reason_word: word, reason: text, stamp, via: None }
+        Need { agent, reason_word: word, reason: text, stamp, via: None, more: 0 }
     }
 
     pub fn to_json(&self) -> Value {
@@ -1768,6 +1775,22 @@ pub fn kid_needs<'a>(snap: &'a Snapshot, kids: &HashMap<String, String>, scope: 
         .collect()
 }
 
+/// ONE NEEDS YOU row a tab (Mack, 2026-12-22: @k was listed twice, for its
+/// own ask and for a subagent's): its own ask, else the first of its
+/// subagents', in the first one's place. The rest wait behind it
+/// ([`Need::more`]): the next shows once this one is seen or answered.
+fn one_per_tab(needs: Vec<Need>) -> Vec<Need> {
+    let mut out: Vec<Need> = Vec::with_capacity(needs.len());
+    for n in needs {
+        match out.iter_mut().find(|m| m.agent.window_id == n.agent.window_id) {
+            Some(m) if m.via.is_some() && n.via.is_none() => *m = Need { more: m.more + 1, ..n },
+            Some(m) => m.more += 1,
+            None => out.push(n),
+        }
+    }
+    out
+}
+
 /// Inputs to [`ViewModel::build`] besides the snapshot.
 pub struct BuildArgs<'a> {
     pub client: Option<&'a str>,
@@ -1834,6 +1857,7 @@ impl ViewModel {
                 Some(Need { via: via.map(&agent), ..Need::new(agent(&w), q.stamp) })
             })
             .collect();
+        let needs = one_per_tab(needs);
 
         // (A child is counted in its parent's state, never on its own.)
         let shown = |w: &&Window| !model::HIDDEN.contains(&w.session.as_str()) && w.session != HOLD && !kid(w);

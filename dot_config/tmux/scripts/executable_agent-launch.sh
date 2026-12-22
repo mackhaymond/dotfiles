@@ -54,7 +54,7 @@
 #                                           exit 1 for an agent with no hooks
 #                                           or no prompt (space.sh ask-claude)
 #   agent-launch.sh start [--switch] [--client CLIENT] [--prompt-file F]
-#                         [--agent ID] SPACE DIR
+#                         [--agent ID] [--model M] [--mode M] SPACE DIR
 #                                           THE DETACHED LAUNCH PATH (desk-new.sh,
 #                                           later `route`): agent ID (default:
 #                                           the DEFAULT agent) in a new tab at the END of
@@ -71,6 +71,18 @@
 #                                           default server. A hookless agent
 #                                           opens unborn (a harness-marked
 #                                           shell, as `go`), and no prompt.
+#                                           --model / --mode: START'S MODEL AND
+#                                           MODE, below; refused (2) when ID
+#                                           does not take them.
+#
+# START'S MODEL AND MODE (the phone app picks them, through its gateway, which
+# looks for the two flags in the usage lines here and in desk-new.sh). --model
+# goes to the agent's model flag (AGENT_ARGS), --mode to its permission-mode
+# flag (START_MODES), each value one single-quoted word on the ZSH_AUTOSTART
+# line. A model is letters, digits and . _ : / [ ] - (80 at most, a letter or
+# digit first); a mode is one of the agent's row in START_MODES, spelled so. A
+# mode that skips the permission checks (bypassPermissions, dontAsk,
+# autopilot, ...) is in no row and always refused. Nothing opens on a refusal.
 #
 # START'S PROMPT is handed over by FILE, never on a tmux or shell command line
 # and never pasted: F is copied (0600) to PROMPT_DIR (the caller may delete F
@@ -179,6 +191,19 @@ AGENT_ARGS=(
   "cursor     -         -"
   "copilot    -i        --model"
   "aider      -         -"
+)
+
+# START MODES, per id: the flag `start --mode` uses and the only values it
+# takes. Never a value that skips the permission checks. No row: no --mode
+# (codex has no one flag for it; grok has --permission-mode, but an
+# always-approve in its own config is not overridden by it: it stays armed
+# under plan and wins over auto, so a mode picked here would not restrict).
+#   id        flag               values
+START_MODES=(
+  "claude     --permission-mode  manual acceptEdits plan auto"
+  "abby       --permission-mode  manual acceptEdits plan auto"
+  "agy        --mode             accept-edits plan auto"
+  "copilot    --mode             interactive plan"
 )
 
 # HOOKLESS LAUNCH PROMPTS (`start --prompt-file`, so route --agent and
@@ -556,18 +581,54 @@ cmd_autostart() {
   printf '%s%s%s%s%s\n' "$R_KIND" "$US" "$R_HARNESS" "$US" "$line"
 }
 
+# model_args ID MODEL / mode_args ID MODE: " FLAG 'VALUE'" for agent ID's
+# command line (START'S MODEL AND MODE), or the reason on stderr and exit 1.
+# Quoted because zsh evals the line: a bare [1m] would be a glob.
+model_args() {
+  local LC_ALL=C mf   # C: [A-Za-z] is ASCII only
+  read -r _ mf <<<"$(args_of "$1")"
+  [[ "$mf" != - ]] || { start_err "$1 takes no --model"; return 1; }
+  if [[ "$2" != [A-Za-z0-9]* || "$2" == *[!][A-Za-z0-9._:/-]* ]] || ((${#2} > 80)); then
+    start_err "bad --model $(printf '%q' "$2") (letters, digits and . _ : / [ ] - only, 80 at most)"
+    return 1
+  fi
+  printf ' %s %s' "$mf" "$(sq "$2")"
+}
+mode_args() {
+  local LC_ALL=C r id flag vals v
+  # Said on its own, whoever the agent is; the list below would refuse it too.
+  case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')" in
+    *bypass*|*danger*|*skip*|*dontask*|*neverask*|*yolo*|*autopilot*|*fullaccess*|never)
+      start_err "refused --mode $(printf '%q' "$2"): it skips the permission checks"
+      return 1 ;;
+  esac
+  for r in "${START_MODES[@]}"; do
+    read -r id flag vals <<<"$r"
+    [[ "$id" == "$1" ]] || continue
+    for v in $vals; do
+      [[ "$2" == "$v" ]] && { printf ' %s %s' "$flag" "$(sq "$v")"; return 0; }
+    done
+    start_err "bad --mode $(printf '%q' "$2") ($1 takes: $vals)"
+    return 1
+  done
+  start_err "$1 takes no --mode"
+  return 1
+}
+
 cmd_start() {
-  local switch=0 client="" pfile="" agent=""
+  local switch=0 client="" pfile="" agent="" model="" mode="" has_model=0 has_mode=0 extra
   while (($#)); do
     case "$1" in
       --switch) switch=1; shift ;;
       --detached) shift ;;   # the default; router.md's spelling
-      --client|--prompt-file|--agent)
+      --client|--prompt-file|--agent|--model|--mode)
         (($# >= 2)) || { start_err "$1 needs a value"; return 2; }
         case "$1" in
           --client) client="$2" ;;
           --prompt-file) pfile="$2" ;;
           --agent) agent="$2" ;;
+          --model) model="$2" has_model=1 ;;
+          --mode) mode="$2" has_mode=1 ;;
         esac
         shift 2 ;;
       --) shift; break ;;
@@ -575,7 +636,7 @@ cmd_start() {
       *) break ;;
     esac
   done
-  (($# == 2)) && [[ -n "$1" && -n "$2" ]] || { start_err "usage: start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR"; return 2; }
+  (($# == 2)) && [[ -n "$1" && -n "$2" ]] || { start_err "usage: start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] [--model M] [--mode M] SPACE DIR"; return 2; }
   local space="$1" dir="$2"
   [[ -z "$agent" ]] || row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
 
@@ -592,6 +653,9 @@ cmd_start() {
   [[ -n "$agent" ]] || agent="$(default_from "$want")"
   row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
   installed "$R_CMD" || { start_err "$agent not installed"; return 1; }
+  # On R_CMD: every launch line below is built from it.
+  if ((has_model)); then extra="$(model_args "$agent" "$model")" || return 2; R_CMD+="$extra"; fi
+  if ((has_mode)); then extra="$(mode_args "$agent" "$mode")" || return 2; R_CMD+="$extra"; fi
   # Absolute, not symlink-resolved: the title rule compares it with $HOME/desk.
   dir="$(cd -- "$dir" 2>/dev/null && pwd)" || { start_err "not a directory: $2"; return 1; }
 
@@ -741,7 +805,7 @@ case "${1:-}" in
   start) shift; cmd_start "$@" ;;
   type-when-ready) shift; cmd_type_when_ready "$@" ;;
   *)
-    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] SPACE DIR | type-when-ready [--client C] WID FILE [READY]" >&2
+    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] [--model M] [--mode M] SPACE DIR | type-when-ready [--client C] WID FILE [READY]" >&2
     exit 2
     ;;
 esac

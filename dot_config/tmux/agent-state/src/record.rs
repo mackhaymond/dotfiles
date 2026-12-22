@@ -24,6 +24,10 @@ pub const A1: &str = "A1";
 pub const A2: &str = "A2";
 pub const A3: &str = "A3";
 pub const A4: &str = "A4";
+/// A gate answered: Claude went busy after it, its next hook still to come.
+pub const A5: &str = "A5";
+/// A turn stopped with no Stop (Esc): Claude went idle under `running`.
+pub const A6: &str = "A6";
 
 /// STOP SETTLE (2026-12-08, Mack: a subagent finishes, its hand-back lands
 /// in the chat, the turn ends "for a very brief moment" and the tab flashes
@@ -145,6 +149,11 @@ pub struct Record {
     /// TE, when `H.status_at_ms > TE.epoch*1000`, or when `now - TE.epoch
     /// >= 3`, the same test as [A1].
     pub h_busy_fresh: bool,
+    /// NOT in the JSON: an ask Mack has looked at and not answered
+    /// (`@agent_ask_open`, set by the look that ended it, unset by his next
+    /// prompt). Not an `ask`: the tab is what it is (working, idle), drawn in
+    /// the ask's yellow, never in NEEDS YOU.
+    pub owed: bool,
     /// NOT in the JSON: a STOP SETTLE term holds this record ([`STOP_SETTLE`]).
     pub settle: Settle,
 }
@@ -445,6 +454,17 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     let ask_bg = set(&row.ask_bg);
     let mut approx: Vec<String> = Vec::new();
 
+    // CLAUDE'S OWN STATUS, AHEAD OF ITS HOOKS (2026-12-22). Its session file
+    // flips within ~10 ms; the hook that writes the raw state comes 0.3-1.5 s
+    // later, or (a long approved tool: PostToolUse is its first; Esc: none)
+    // much later. A flip a full second after the raw state was written is
+    // newer than it (`since` has whole seconds).
+    let flipped = !h.is_some_and(|h| h.is_codex()) && matches!((hat, since), (Some(a), Some(s)) if a >= ms(s.saturating_add(1)));
+    // [A5] a gate answered: its dialog is gone and Claude works on.
+    let answered = s == "needs-input" && !ask_bg && hs == "busy" && flipped;
+    // [A6] a turn stopped with no Stop (Esc): Claude sits at its prompt
+    // (`shell`: with a background shell out).
+    let stopped = s == "running" && !closed && matches!(hs, "idle" | "shell") && flipped;
     // --- turn.open (section 2.3) -----------------------------------------
     // Claude's status changed at or after the pending stamp.
     let status_since_pend = matches!((hat, pend), (Some(a), Some(p)) if a >= ms(p));
@@ -511,7 +531,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     } else {
         Settle::None
     };
-    let open = (s == "running" && !closed)
+    let open = (s == "running" && !closed && !stopped)
         || (s == "needs-input" && !ask_bg)
         || raised_ask_turn
         || blocked_stop
@@ -524,6 +544,12 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     if approved || seen_gate {
         approx.push(A2.into());
     }
+    if answered {
+        approx.push(A5.into());
+    }
+    if stopped {
+        approx.push(A6.into());
+    }
 
     // --- turn.state / turn.seen --------------------------------------------
     let verdict = te.as_ref().map_or("", |t| t.verdict.as_str());
@@ -531,6 +557,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         (TurnState::Running, false)
     } else {
         match s {
+            "running" if stopped => (TurnState::Idle, false),
             // closed, held: by TE.verdict.
             "running" => (
                 match verdict {
@@ -571,7 +598,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     if missed_hook {
         approx.push(A3.into());
     }
-    let ask = (s == "needs-input" || seen_gate || missed_hook).then(|| Ask {
+    let ask = ((s == "needs-input" && !answered) || seen_gate || missed_hook).then(|| Ask {
         kind: match row.detail_kind.trim() {
             // `startup`: agent-spawn's NOT STARTED ask (a child held before
             // its first turn by a startup dialog): a plain ask that quotes
@@ -719,6 +746,7 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         v: Verdicts::default(),
         tracked,
         h_busy_fresh,
+        owed: set(&row.ask_open),
         settle,
     }
 }
@@ -1113,6 +1141,30 @@ mod tests {
         assert_eq!(st(&[("@agent_state", "paused")], None), (false, Paused, false));
         assert_eq!(st(&[], None), (false, Idle, false));
         assert_eq!(st(&[("@agent_state", "weird")], None), (false, Idle, false));
+    }
+
+    #[test]
+    fn claudes_own_status_leads_its_hooks() {
+        let p = |st: &'static str| claude(&[("@agent_state", st), ("@agent_since", "300 x"), ("@agent_detail_kind", "perm"), ("@agent_turn_start", "100"), ("@agent_turn_origin", "user t1 -")]);
+        // A gate, then Claude busy again: answered, whatever its tool takes.
+        let r = b(&p("needs-input"), Some(h("busy", 301_000)));
+        assert!(r.ask.is_none() && r.turn.open && r.approx.contains(&A5.to_string()));
+        // Still up; or a busy from the gate's own second or before it.
+        for (st, at) in [("waiting", 301_000), ("busy", 300_900), ("busy", 200_000)] {
+            assert!(b(&p("needs-input"), Some(h(st, at))).ask.is_some(), "{st} {at}");
+        }
+        // A raised ask is not a dialog: busy answers nothing.
+        let mut raised = p("needs-input");
+        raised.push(("@agent_ask_bg", "1"));
+        assert!(b(&raised, Some(h("busy", 301_000))).ask.is_some());
+        // Esc: Claude at its prompt under `running`.
+        for st in ["idle", "shell"] {
+            let r = b(&p("running"), Some(h(st, 301_000)));
+            assert_eq!((r.turn.open, r.turn.state, r.work.out), (false, TurnState::Idle, false), "{st}");
+        }
+        // The idle from BEFORE this turn (its hook just wrote `running`).
+        assert!(b(&p("running"), Some(h("idle", 299_000))).turn.open);
+        assert!(b(&p("running"), Some(h("busy", 301_000))).turn.open);
     }
 
     #[test]

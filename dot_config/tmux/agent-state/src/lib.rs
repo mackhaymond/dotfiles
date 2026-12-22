@@ -17,6 +17,7 @@ pub mod harness;
 pub mod files;
 pub mod record;
 pub mod verdict;
+pub mod watch;
 pub mod family;
 pub mod publish;
 pub mod notice;

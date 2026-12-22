@@ -249,6 +249,7 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
                 self.assertEqual(self.state(), want)
                 self.assertRegex(self.opt("@agent_since"), "^[0-9]+ %s$" % want)
                 self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")
+                self.assertEqual(self.opt("@agent_ask_open"), "1")   # seen, not answered: yellow
                 sn.IndicatorNoticeTests.assert_recent_epoch(self, self.opt("@agent_seen_at"))
                 for gone in ("@agent_ask_bg", "@agent_ask_from", "@agent_pending"):
                     self.assertFalse(self.has_opt(gone), gone)
@@ -279,6 +280,7 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.clear_current()
         self.assertEqual(self.state(), "idle")
         self.assertFalse(self.has_opt("@agent_ask_seen"))
+        self.assertFalse(self.has_opt("@agent_ask_open"))
 
     def test_leaving_needs_input_any_way_drops_ask_bg(self):
         # (The main agent's own tool call no longer leaves it: a raised ask
@@ -314,8 +316,10 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.decider(m_rc=0, m_line="now pick C or D")
         self.stop(prompt_id="p2")
         self.raised("now pick C or D")
+        self.assertFalse(self.has_opt("@agent_ask_open"))   # the new one has not been seen
         self.clear_current()
         self.not_raised()
+        self.assertEqual(self.opt("@agent_ask_open"), "1")
         self.assertEqual(self.opt("@agent_ask_seen"), "now pick C or D")
 
     def test_a_subagent_hand_back_does_not_start_the_asks_turn(self):
@@ -342,8 +346,10 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
                 (lambda: self.raw("running", payload("UserPromptSubmit", prompt="[message from @peer] hi",
                                                      prompt_id="p6")), False)):
             self.set_opt("@agent_ask_seen", "pick A or B")
+            self.set_opt("@agent_ask_open", "1")
             forget()
             self.assertEqual(not self.has_opt("@agent_ask_seen"), gone)
+            self.assertEqual(not self.has_opt("@agent_ask_open"), gone)
 
     def test_a_verified_peer_message_is_not_mack_replying(self):
         self.start_turn()

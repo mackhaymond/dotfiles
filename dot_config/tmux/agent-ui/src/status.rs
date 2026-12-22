@@ -54,6 +54,7 @@ fn ui_index(field: &str) -> Option<usize> {
         "@agent_pending" => "pending",
         "@agent_ask_from" => "ask_from",
         "@agent_ask_bg" => "ask_bg",
+        "@agent_ask_open" => "ask_open",
         "@agent_paused" => "paused",
         "@agent_pause_voided" => "pause_voided",
         "@agent_limit" => "limit",

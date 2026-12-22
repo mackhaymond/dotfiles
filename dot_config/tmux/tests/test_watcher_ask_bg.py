@@ -38,6 +38,7 @@ class WatcherAskBgTests(cw.WatcherConditionalWriteTests):
             self.assertEqual(o["@agent_state"], want, extra)
             self.assertRegex(o["@agent_since"], r"^\d+ %s$" % want)
             self.assertEqual(o["@agent_ask_seen"], "pick A or B")
+            self.assertEqual(o["@agent_ask_open"], "1", extra)   # seen, not answered
             self.assertRegex(o["@agent_seen_at"], r"^\d+$")
             for gone in ("@agent_ask_bg", "@agent_ask_from", "@agent_pending"):
                 self.assertNotIn(gone, o, extra)
@@ -101,14 +102,15 @@ class WatcherAskBgTests(cw.WatcherConditionalWriteTests):
                       viewed=True)
             o = self.ticks(1)
             self.assertNotIn("@agent_ask_seen", o, extra)
+            self.assertNotIn("@agent_ask_open", o, extra)
             self.assertEqual(o["@agent_state"], want, extra)
             self.assertRegex(o["@agent_seen_at"], r"^\d+$")
 
     def test_gc_drops_the_ask_options(self):
-        self.make(dict(ASKED, **{"@agent_ask_seen": "pick A or B", "@agent_turn_start": "123"}),
+        self.make(dict(ASKED, **{"@agent_ask_seen": "pick A or B", "@agent_ask_open": "1", "@agent_turn_start": "123"}),
                   tty="/dev/ttys901")
         o = self.ticks(6)
-        for name in ("@agent_state", "@agent_ask_bg", "@agent_ask_seen", "@agent_turn_start"):
+        for name in ("@agent_state", "@agent_ask_bg", "@agent_ask_seen", "@agent_ask_open", "@agent_turn_start"):
             self.assertNotIn(name, o)
 
 

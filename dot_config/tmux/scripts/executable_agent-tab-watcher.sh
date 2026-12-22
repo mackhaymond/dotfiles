@@ -2884,9 +2884,10 @@ EOF
                         # the state the window is really in - running while
                         # work is out or a turn runs over it, else idle.
                         ask_to=idle; ask_dk=""
+                        [ -z "$aseen" ] || ask_dk=" ; set-option -w -t $win @agent_ask_open 1"
                         if [ -n "${W_WF[$win]:-}${W_BGOWN[$win]:-}" ] \
                            || [ "$("$AS_BIN" get "$win" --field turn.open 2>/dev/null)" = 1 ]; then
-                            ask_to=running; ask_dk=" ; set-option -uw -t $win @agent_detail_kind"
+                            ask_to=running; ask_dk+=" ; set-option -uw -t $win @agent_detail_kind"
                         fi
                         cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{!=:#{@agent_ask_bg},}}" \
                             "${aseen}set-option -w -t $win @agent_state $ask_to ; set-option -w -t $win @agent_since '$tick_now $ask_to' ; set-option -w -t $win @agent_seen_at $tick_now ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg$ask_dk" \
@@ -3641,6 +3642,7 @@ EOF
                      set-option -uw -t "$win" @agent_prompt_input_hash \; \
                      set-option -uw -t "$win" @agent_prompt_open \; \
                      set-option -uw -t "$win" @agent_ask_seen \; \
+                     set-option -uw -t "$win" @agent_ask_open \; \
                      set-option -uw -t "$win" @agent_held_detail 2>/dev/null
                 # The agent-origin bookkeeping goes with the session (one
                 # call), as clear_state drops it.

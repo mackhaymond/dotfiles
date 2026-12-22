@@ -399,7 +399,8 @@ fn tie(a: &Agent) -> (bool, Option<crate::menu::letters::Letter>, u64) {
 ///   so a row never moves while its turn runs; [`turn_began`]: none last),
 ///   ties by letter.
 /// - OPEN: everything else (idle: a seen reply, an answered ask, a fresh
-///   start; the client's own stateless window in the classic view), newest
+///   start; the client's own stateless window in the classic view), an ask
+///   seen and not answered ([`Agent::owed`]) first, then newest
 ///   return first (the state stamp, descending; none last), ties by letter.
 /// - Shells: [`shells_of`] for each space, by space then window index.
 fn inbox<'a>(vm: &'a ViewModel, o: BandOpts) -> (Vec<Card<'a>>, Vec<Card<'a>>, Vec<Card<'a>>) {
@@ -425,7 +426,7 @@ fn inbox<'a>(vm: &'a ViewModel, o: BandOpts) -> (Vec<Card<'a>>, Vec<Card<'a>>, V
         }
     }
     working.sort_by_key(|c| (turn_began(c.agent).is_none(), turn_began(c.agent), tie(c.agent)));
-    open.sort_by_key(|c| (c.agent.since.is_none(), std::cmp::Reverse(c.agent.since), tie(c.agent)));
+    open.sort_by_key(|c| (!c.agent.owed, c.agent.since.is_none(), std::cmp::Reverse(c.agent.since), tie(c.agent)));
     let mut seen = HashSet::new();
     let shells = spaces
         .iter()

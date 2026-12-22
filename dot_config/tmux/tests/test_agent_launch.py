@@ -799,6 +799,111 @@ class Launch(ts.Server):
         r = self.script("start", "--agent", "claude", "main", self.proj)
         self.assertEqual(self.autostart(self.new_one(before)), "claude")
 
+    # -- start --model / --mode ---------------------------------------------
+    def argv(self, line, name):
+        """LINE eval'd as .zshrc does (zsh -f), agent NAME a stub recording
+        its argv: [name, args...]."""
+        stubs = os.path.join(self.tmp, "stubs")
+        os.makedirs(stubs, exist_ok=True)
+        out = os.path.join(self.tmp, "argv")
+        Path(stubs, name).write_text('#!/bin/sh\nfor a in "${0##*/}" "$@"; do printf "%s\\0" "$a"; done > "$OUT"\n')
+        os.chmod(os.path.join(stubs, name), 0o755)
+        if os.path.exists(out):
+            os.unlink(out)
+        r = subprocess.run([ZSH, "-f", "-c", 'eval "$AUTO"'], capture_output=True, timeout=10, cwd=self.tmp,
+                           env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": self.tmp, "OUT": out, "AUTO": line})
+        self.assertEqual((r.returncode, r.stderr), (0, b""), line)
+        return Path(out).read_text().split("\0")[:-1]
+
+    def started(self, *args):
+        """start ARGS main PROJ: the new tab's ZSH_AUTOSTART line."""
+        before = self.rows()
+        r = self.script("start", *args, "--", "main", self.proj)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), args)
+        return self.autostart(self.new_one(before))
+
+    def assert_refused(self, cases):
+        """Each (args, words): exit 2, WORDS in its one line, no tab."""
+        before = self.all_rows()
+        for args, words in cases:
+            r = self.script("start", *args, "--", "main", self.proj)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (args, r.stderr))
+            self.assertIn(words, r.stderr, args)
+            self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+        time.sleep(0.2)
+        self.assertEqual(self.all_rows().keys(), before.keys())
+
+    @unittest.skipUnless(ZSH, "zsh not installed")
+    def test_start_model_and_mode_reach_the_agent_as_its_own_flags(self):
+        # Neither: the plain command, as ever.
+        self.assertEqual(self.started("--agent", "claude"), "claude")
+        self.assertEqual(self.started("--agent", "codex"), "codex")
+        for name in ("agy", "copilot"):
+            self.stub(os.path.join(self.fake, name))
+        pf = os.path.join(self.tmp, "ask.txt")
+        Path(pf).write_text("fix it; $(id)")
+        for args, want in (
+                # [1m]: a glob to the zsh that runs the line, were it bare.
+                (("claude", "--model", "claude-opus-5-6[1m]", "--mode", "plan"),
+                 ["claude", "--model", "claude-opus-5-6[1m]", "--permission-mode", "plan"]),
+                (("claude", "--mode", "acceptEdits", "--model", "opus", "--prompt-file", pf),
+                 ["claude", "--model", "opus", "--permission-mode", "acceptEdits", "--", "fix it; $(id)"]),
+                (("codex", "--model", "gpt-5.6-sol"), ["codex", "-m", "gpt-5.6-sol"]),
+                (("codex", "--model", "gpt-5.6-sol", "--prompt-file", pf),
+                 ["codex", "-m", "gpt-5.6-sol", "--", "fix it; $(id)"]),
+                (("abby", "--mode", "manual"), ["abby", "--permission-mode", "manual"]),
+                (("grok", "--model", "a/b:c_d"), ["grok", "-m", "a/b:c_d"]),
+                (("agy", "--mode", "accept-edits"), ["agy", "--mode", "accept-edits"]),
+                (("copilot", "--mode", "interactive", "--prompt-file", pf),
+                 ["copilot", "--mode", "interactive", "-i", "fix it; $(id)"]),
+                (("claude", "--model", "m" * 80), ["claude", "--model", "m" * 80])):
+            self.assertEqual(self.argv(self.started("--agent", *args), args[0]), want)
+        # No --agent: the DEFAULT agent's flags.
+        self.t("set", "-g", "@agent_default", "codex")
+        self.assertEqual(self.argv(self.started("--model", "gpt-5.6-sol"), "codex"), ["codex", "-m", "gpt-5.6-sol"])
+
+    def test_start_refuses_every_mode_that_skips_the_checks(self):
+        self.stub(os.path.join(self.fake, "copilot"))
+        skips = "it skips the permission checks"
+        self.assert_refused(
+            [(("--agent", "claude", "--mode", m), skips) for m in (
+                "bypassPermissions", "bypasspermissions", "BYPASSPERMISSIONS", "bypass-permissions", "Bypass Permissions",
+                "bypass", "dontAsk", "dontask", "DONT_ASK", "don't ask", "dangerously-skip-permissions",
+                "--dangerously-skip-permissions", "plan --dangerously-skip-permissions", "yolo")]
+            + [(("--agent", "copilot", "--mode", "autopilot"), skips),
+               (("--agent", "codex", "--mode", "danger-full-access"), skips),
+               (("--agent", "grok", "--mode", "bypassPermissions"), skips),
+               # As a flag of its own, or a model.
+               (("--agent", "claude", "--dangerously-skip-permissions"), "unknown option"),
+               (("--agent", "claude", "--model", "--dangerously-skip-permissions"), "bad --model")])
+
+    def test_start_refuses_any_other_model_or_mode(self):
+        bad = ("opus; rm -rf x", "opus;rm", "$(id)", "`id`", "a b", "opus\nid", "opus\n", "\nopus", "a'b", 'a"b', "a|b",
+               "a&b", "a*", "~", "$HOME", "a\\b", "", "-p", "m" * 81, "opus\u00e9")
+        self.assert_refused([(("--agent", a, "--model", v), "bad --model") for a in ("claude", "codex") for v in bad]
+                            + [(("--agent", "claude", "--mode", v), "bad --mode") for v in
+                               ("plan; rm -rf x", "$(id)", "plan auto", "plan\n", "plan\nauto", "", "Plan", "default",
+                                "accept-edits", "pla*")]
+                            # An agent without the flag: refused, never dropped.
+                            + [(("--agent", "codex", "--mode", "plan"), "codex takes no --mode"),
+                               # grok's config-level always-approve outlives its --permission-mode.
+                               (("--agent", "grok", "--mode", "plan"), "grok takes no --mode"),
+                               (("--agent", "grok", "--mode", "default"), "grok takes no --mode"),
+                               (("--agent", "grok", "--model", "a", "--mode", "auto"), "grok takes no --mode"),
+                               (("--agent", "aider", "--model", "opus"), "aider takes no --model"),
+                               (("--agent", "cursor", "--mode", "plan"), "cursor takes no --mode"),
+                               (("--agent", "nope", "--model", "opus"), "no agent 'nope'"),
+                               (("--agent", "nope", "--mode", "plan"), "no agent 'nope'")])
+        r = self.script("start", "--model")
+        self.assertEqual((r.returncode, r.stderr), (2, "agent-launch: start: --model needs a value\n"))
+
+    def test_the_usage_lines_name_both_flags(self):
+        # The phone's gateway reads the scripts for `usage:` ... `[--model M]`.
+        for args in (("--help",), ("start",)):
+            r = self.script(*args)
+            self.assertEqual(r.returncode, 2)
+            self.assertRegex(r.stderr, r"usage:.*\[--model M\] \[--mode M\]")
+
     def test_run_shell_paths_always_exit_0_and_say_nothing(self):
         # run-shell -b shows a nonzero exit ("... returned 1") or any output
         # in the pane's view mode. A tmux stand-in that fails the call each

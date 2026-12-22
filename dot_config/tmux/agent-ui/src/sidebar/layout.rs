@@ -2699,7 +2699,7 @@ pub(crate) struct Word {
 
 impl Word {
     fn working(self: &Word) -> bool {
-        self.word == "working"
+        self.word == "working" || (self.word == OWED_WORD && self.glyph != "◉")
     }
 
     /// Idle: no rail, no word, a regular title.
@@ -2744,12 +2744,18 @@ pub(crate) fn word_at(a: &Agent, spin: usize) -> Option<Word> {
     // Asking or failed wins over working (the library's `show` precedence):
     // such an agent waits on Mack (NEEDS YOU), whatever still runs beside it.
     Some(match a.cat? {
+        // Seen, not answered ([`Agent::owed`]): where it is, in the ask's yellow.
+        Cat::Working if a.owed => Word { glyph: SPIN[spin % SPIN.len()], word: OWED_WORD, hue: cat_hue(Cat::NeedsInput) },
+        Cat::Idle if a.owed => Word { glyph: "◉", word: OWED_WORD, hue: cat_hue(Cat::NeedsInput) },
         Cat::Working => Word { glyph: SPIN[spin % SPIN.len()], word: "working", hue: "blue" },
         Cat::Idle if a.back.is_some() => Word { glyph: BACK_GLYPH, word: BACK_WORD, hue: BACK_HUE },
         Cat::Idle => Word { glyph: "", word: "", hue: "overlay2" },
         c => cat_word(a, c),
     })
 }
+
+/// The word of an ask he has seen and not answered ([`Agent::owed`]).
+pub const OWED_WORD: &str = "asked";
 
 /// The alarm of a tab BACK from a snooze ([`Agent::back`]: `@snooze_back`,
 /// "Back from a snooze" in the module doc): nf-md-alarm (U+F0020), the tmux
@@ -2796,6 +2802,12 @@ fn sleeps(a: &Agent, word: Option<&Word>) -> bool {
 /// `a` is MARKED back from a snooze ([`crate::bands::marked`]).
 fn marked(a: &Agent) -> bool {
     crate::bands::marked(a)
+}
+
+/// Weak attention, so never folded away: back from a snooze, or an ask seen
+/// and not answered.
+fn stays(a: &Agent) -> bool {
+    marked(a) || a.owed
 }
 
 /// How many windows the space's group LISTS back from a snooze
@@ -4538,7 +4550,7 @@ fn aged(a: &Agent, cx: Cx) -> bool {
         && a.cat == Some(Cat::Idle)
         && !a.is_current
         && !a.in_flight
-        && !marked(a)
+        && !stays(a)
         && old(a.since)
         && old(a.prompted_at())
         && a.stale(cx.now, cx.stale_after) != Some(Stale::Unsaved)
@@ -4558,7 +4570,7 @@ fn split_idle<'a>(sp: &'a Space, fold: bool, cx: Cx) -> (Vec<&'a Agent>, Vec<&'a
 /// [`split_idle`] over any list of `items` holding agents (a space band's
 /// cards, [`crate::bands::Card`]), each `agent(item)`.
 fn split_idle_by<'a, T>(items: &'a [T], agent: impl Fn(&T) -> &Agent, fold: bool, cx: Cx) -> (Vec<&'a T>, Vec<&'a T>) {
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !marked(a) && a.busy_at(cx.now).is_none();
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !a.is_current && !stays(a) && a.busy_at(cx.now).is_none();
     let (idle, shown): (Vec<&T>, Vec<&T>) = items.iter().partition(|t| foldable(agent(t)));
     if idle.len() >= 2 {
         (shown, idle)
@@ -4634,7 +4646,7 @@ fn promotion_rank(a: &Agent, now: f64) -> u8 {
         2
     } else if message(a, now).is_some() {
         3
-    } else if marked(a) {
+    } else if stays(a) {
         4
     } else {
         5
@@ -5293,6 +5305,9 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
         if let Some(c) = &n.via {
             let who = c.letter.map_or_else(|| KID_MARK.to_string(), |l| format!("{KID_MARK}{l}: "));
             l2.push(seg(who, "sub"));
+        }
+        if n.more > 0 {
+            l2.push(seg(format!("+{} more ", n.more), "sub"));
         }
         if n.reason.is_empty() {
             l2.push(seg(n.reason_word.clone(), hue));

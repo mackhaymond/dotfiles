@@ -411,6 +411,9 @@ fn state_look(a: &Agent) -> Option<Hue> {
     if let Some(c @ (Cat::NeedsInput | Cat::Failed)) = a.cat {
         return Some(cat_word(a, c).hue);
     }
+    if a.owed {
+        return Some(cat_hue(Cat::NeedsInput));
+    }
     if a.in_flight || a.cat == Some(Cat::Working) {
         return Some(cat_hue(Cat::Working));
     }
@@ -1390,7 +1393,7 @@ fn body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     // (An idle agent with a fresh finished turn stays out of the fold, as
     // in a space's own split, [`split_idle`]: the same rule for the pins;
     // so does one back from a snooze, [`marked`].)
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a) && a.busy_at(k.now).is_none();
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !super::stays(a) && a.busy_at(k.now).is_none();
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED first, then KEPT (the idle ones of each folded like a space's).
@@ -1499,7 +1502,7 @@ fn inbox_body(view: &ViewModel, k: K, level: u8) -> (Vec<It>, Vec<It>) {
     let shells: Vec<&Agent> = cards_of(&bs, BandKind::Shells).into_iter().map(|c| c.agent).collect();
     let dcards: Vec<BandCard> = cards_of(&bs, BandKind::Desk).into_iter().copied().collect();
     let ink = |a: &Agent| space_ink(view, a);
-    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !marked(a) && a.busy_at(k.now).is_none();
+    let foldable = |a: &Agent| fold && a.cat == Some(Cat::Idle) && !own(a, k.cx) && !super::stays(a) && a.busy_at(k.now).is_none();
     let mut blocks: Vec<Vec<It>> = Vec::new();
     let mut out = Vec::new();
     // PINNED, then KEPT, as in the by-space body.

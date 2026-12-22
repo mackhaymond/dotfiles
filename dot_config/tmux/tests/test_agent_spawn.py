@@ -898,6 +898,19 @@ class Live(unittest.TestCase):
         self.assertTrue(calls)
         self.assertEqual({c.split(" ", 2)[2] for c in calls}, {"list --all --json"}, calls)
 
+    def test_list_all_reads_each_server_of_a_socket(self):
+        # A record of an EARLIER server on the same socket, read first: it is
+        # gone, the live child after it is not (2026-12-22: it read "gone").
+        s, _, w = self.spawn("--", "live")
+        self.start_turn(w, "p1")
+        old = self.meta(s)
+        old["id"] = "s-0000000000"
+        old["server"]["start_time"] = "1"
+        (self.state / old["id"]).mkdir()
+        (self.state / old["id"] / "meta.json").write_text(json.dumps(old))
+        r = json.loads(self.cli("list", "--all", "--json").stdout)
+        self.assertEqual({x["id"]: x["status"] for x in r}, {old["id"]: "gone", s: "running"})
+
     def test_startup_dialog_is_needs_input(self):
         (self.fake / "dialog").write_text("Do you trust the files in this folder?\n> 1. Yes, proceed\n")
         s, _, _ = self.spawn("--", "x")

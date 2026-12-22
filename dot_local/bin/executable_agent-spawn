@@ -2584,8 +2584,11 @@ def list_rows(a):
             continue
         if not same and not a.all:
             continue
-        key = (m.get("server") or {}).get("socket", "")
-        if key not in cache:            # one list-panes + one agent-status per server
+        # One list-panes + one agent-status per SERVER, not per socket: a record
+        # of an earlier server on the same socket has no rows, and sharing
+        # that answer made every live child read "gone" under --all.
+        key = tuple((m.get("server") or {}).get(k, "") for k in ("socket", "start_time"))
+        if key not in cache:
             ltm, rows = live_tm(m)
             try:
                 cache[key] = ltm, attach_records(ltm, rows), None

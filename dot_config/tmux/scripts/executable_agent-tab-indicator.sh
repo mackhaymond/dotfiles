@@ -852,6 +852,7 @@ clear_state() {
          set-option -uw -t "$win" @agent_prompt_input_hash \; \
          set-option -uw -t "$win" @agent_prompt_open \; \
          set-option -uw -t "$win" @agent_ask_seen \; \
+         set-option -uw -t "$win" @agent_ask_open \; \
          set-option -uw -t "$win" @agent_progress \; \
          set-option -uw -t "$win" @agent_progress_eta \; \
          set-option -uw -t "$win" @agent_progress_seed \; \
@@ -1448,6 +1449,11 @@ reason_detail() {
 # `ask`), so a later Stop with the same marker does not raise it again,
 # @agent_seen_at, and the state the window is really in: `running` while its
 # work is out or a turn runs over the ask, else idle.
+#   SEEN IS NOT ANSWERED: that look also sets @agent_ask_open 1 (kind `ask`),
+# until his own prompt (a queued one too), a newer raised ask or the session's
+# end. It leaves NEEDS YOU but keeps the ask's yellow in the sidebar and the
+# tab bar (Mack, 2026-12-22: "it doesn't need to yell at me but it should stay
+# colored until i've answered it"). Colour only: no verdict reads it.
 #   EXCEPT agent-ask's (@agent_ask_id): that command is blocked until he
 # answers on the phone, and reads a state that moved as the ask withdrawn. A
 # look only marks it seen, once. @agent_ask_seen is unset by a real prompt (Mack
@@ -1540,6 +1546,7 @@ ask_raise() {
     ss_add set-option -uw -t "$1" @agent_prompt_input_hash
     ss_add set-option -w -t "$1" @agent_ask_from main
     ss_add set-option -w -t "$1" @agent_ask_bg 1
+    ss_add set-option -uw -t "$1" @agent_ask_open
 }
 
 # ------------------------------------------------------ rate-limited agents
@@ -2929,7 +2936,7 @@ if [ "$mode" = "clear-current" ]; then
             exit 0
         fi
         cc_to=idle; cc_cmd=""
-        [ "$cc_dk" != ask ] || cc_cmd="set-option -w -t $win -F @agent_ask_seen '#{@agent_detail}' ; "
+        [ "$cc_dk" != ask ] || cc_cmd="set-option -w -t $win -F @agent_ask_seen '#{@agent_detail}' ; set-option -w -t $win @agent_ask_open 1 ; "
         # Work out: the gear, or the Stop's own hold (the gear is the
         # watcher's, a tick behind). Neither: a woken turn may still be
         # running over the ask, which only agent-status can tell.
@@ -4202,6 +4209,7 @@ case "$mode" in
         # ASKS WHILE WORK IS OUT: a new or resumed session (compact exited
         # above) has seen no ask of its own yet.
         ss_add set-option -uw -t "$win" @agent_ask_seen
+        ss_add set-option -uw -t "$win" @agent_ask_open
         # Nor does an arm to settle the last conversation close this one.
         ss_add set-option -uw -t "$win" @agent_self_tab
         set_state "$win" idle
@@ -4508,7 +4516,10 @@ case "$mode" in
         # otherwise make the open ask he saw read unseen again.
         if [ "$t_sys" != sys ]; then
             ss_add set-option -w -t "$win" @agent_turn_start "$t_now"
-            [ "$p_mack" != 1 ] || ss_add set-option -uw -t "$win" @agent_ask_seen
+            if [ "$p_mack" = 1 ]; then
+                ss_add set-option -uw -t "$win" @agent_ask_seen
+                ss_add set-option -uw -t "$win" @agent_ask_open
+            fi
             # PROGRESS (@agent_progress, "<pct> <epoch> <turn_start> <until>
             # <label>", the agent's own % done toward handing back): Mack's
             # own prompt is a new ask, so the last number goes, in this same
@@ -4975,6 +4986,7 @@ case "$mode" in
             if viewing_now; then
                 seen_op=1
                 ss_add set-option -w -t "$win" @agent_ask_seen "$ask_clean"
+                ss_add set-option -w -t "$win" @agent_ask_open 1
                 if [ "$bg_pending" -eq 1 ]; then set_state "$win" running; else set_state "$win" idle; fi
                 return 0
             fi
@@ -5113,6 +5125,7 @@ case "$mode" in
         if [[ $s_cls == mack* ]]; then
             s_sent="${s_cls#mack}"; s_sent="${s_sent# }"
             s_cls=user
+            ss_add set-option -uw -t "$win" @agent_ask_open
             [[ $s_sent =~ ^[0-9]{10}$ ]] && ss_add set-option -w -t "$win" @thread_at "$s_sent"
             if [ "$ask_open" = 1 ]; then
                 ask_open=0; sd_hold=running; ask_skip=1

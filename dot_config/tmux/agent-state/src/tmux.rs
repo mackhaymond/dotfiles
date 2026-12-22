@@ -428,7 +428,7 @@ pub const DERIVED_OPTIONS: [&str; 6] = ["@agent_show", "@agent_loud", "@agent_ti
 /// `input::WindowRow::set` take. A tmux option keeps its `@` name; a format
 /// variable its bare name; `panes` is [`PANE_FLAGS`], `pane_cmds` (last)
 /// [`PANE_CMDS`].
-pub const FIELDS: [&str; 51] = [
+pub const FIELDS: [&str; 52] = [
     "window_id", "session_name", "window_index", "start_time", "@space_hidden", "@space_home", "panes",
     "@agent_state", "@agent_since", "@agent_kind", "@agent_harness", "@agent_session_id", "@agent_summary",
     "window_name", "@agent_detail_kind", "@agent_detail", "@agent_workflow", "@agent_cua", "@agent_pending",
@@ -437,7 +437,7 @@ pub const FIELDS: [&str; 51] = [
     "@agent_turn_next", "@agent_bg_owner", "@agent_kids_hold", "@agent_child", "@agent_parent", "@agent_kid_orphan",
     "@agent_kid_since", "@agent_spawn_id", "@agent_seen_at", "@agent_progress", "@agent_progress_eta", "@agent_key", "@agent_slot",
     "@agent_asleep", "@agent_show", "@agent_loud", "@agent_tint", "@agent_motion", "@agent_glyph", "@agent_busy",
-    "@agent_rollout", "pane_cmds",
+    "@agent_rollout", "@agent_ask_open", "pane_cmds",
 ];
 
 /// Fields tmux prints as digits / ids only (or sanitized at the source,

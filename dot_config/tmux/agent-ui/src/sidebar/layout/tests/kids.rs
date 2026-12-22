@@ -443,26 +443,23 @@ fn an_asking_child_surfaces_on_its_parent() {
     }
 }
 
-/// The parent asking too: TWO cards, as agent-jump's queue lists them: its
-/// own (acting on it) and the stand-in (its title, `↳`, acting on the
-/// child).
+/// The parent asking too: ONE card, its own ask, with the child's counted on
+/// it (Mack, 2026-12-22: @k was listed twice). Its own ask answered, the
+/// child's stands in.
 #[test]
-fn parent_and_child_asking_are_two_cards() {
+fn parent_and_child_asking_are_one_card() {
     let v = fam("needs-input", Some(ASK));
     let mine: Vec<&crate::view::Need> = v.needs.iter().filter(|n| n.agent.window_id == "@1").collect();
-    assert_eq!(mine.len(), 2, "{:?}", v.needs.iter().map(|n| (&n.agent.window_id, n.via.is_some())).collect::<Vec<_>>());
-    let own = mine.iter().find(|n| n.via.is_none()).unwrap();
-    assert_eq!((own.target().window_id.as_str(), own.reason.as_str()), ("@1", "Which deck?"));
-    let si = mine.iter().find(|n| n.via.is_some()).unwrap();
-    assert_eq!((si.target().window_id.as_str(), si.reason.as_str()), ("@4", "Bash cargo test"));
+    assert_eq!(mine.len(), 1);
+    assert_eq!((mine[0].via.is_none(), mine[0].reason.as_str(), mine[0].more), (true, "Which deck?", 1));
     let f = layout(&v, 42, 60, &Opts::default());
     let t = texts(&f);
     let cards: Vec<usize> = f.needs.clone().filter(|&y| t[y].contains("Abby orchestrator")).collect();
-    assert_eq!(cards.len(), 2, "{t:#?}");
-    let (with, without): (Vec<usize>, Vec<usize>) = cards.into_iter().partition(|&y| t[y + 1].contains(KID_MARK));
-    assert_eq!((with.len(), without.len()), (1, 1), "{t:#?}");
-    assert_eq!(wins(&f.rows[with[0]]), ["@4"]);
-    assert_eq!(wins(&f.rows[without[0]]), ["@1"]);
+    assert_eq!(cards.len(), 1, "{t:#?}");
+    assert!(t[cards[0] + 1].contains("+1 more"), "{t:#?}");
+    assert_eq!(wins(&f.rows[cards[0]]), ["@1"]);
+    let v = fam("idle", Some(ASK));
+    assert_eq!((stand_ins(&v), v.needs.iter().map(|n| n.more).sum::<usize>()), (vec!["@4"], 0));
 }
 
 /// The stand-in takes the child's CURRENT state, whatever `@agent_kids_ask`
@@ -485,18 +482,13 @@ fn the_childs_current_state_decides() {
     agents[3] = a("main", 4, "failed", "Tests kid").with("child", "@1").with("detail_kind", "fail").with("detail", "boom");
     let v = lettered(view(agents, Some("@5")));
     assert_eq!(stand_ins(&v), ["@4"]);
-    // EVERY asking child, not just the one the option names: a second.
+    // Two children: one row for the tab, the first in line, the other counted.
     let mut agents = family("idle", Some(ASK), false);
     agents[1] = a("main", 2, "failed", "Parser kid").with("child", "@1").with("detail_kind", "fail").with("detail", "oops");
     let v2 = lettered(view(agents, Some("@5")));
-    assert_eq!(stand_ins(&v2), ["@2", "@4"]);
-    assert!(v2.needs.iter().filter(|n| n.via.is_some()).all(|n| n.agent.title == "Abby orchestrator"));
-    let f = layout(&v2, 42, 60, &Opts::default());
-    let t = texts(&f);
-    for kid in ["@2", "@4"] {
-        let y = f.needs.clone().find(|&y| wins(&f.rows[y]) == [kid] && t[y].contains("Abby")).expect("a card per kid");
-        assert!(t[y + 1].contains(KID_MARK), "{t:#?}");
-    }
+    assert_eq!(stand_ins(&v2), ["@2"]);
+    let two = v2.needs.iter().find(|n| n.via.is_some()).unwrap();
+    assert_eq!((two.agent.title.as_str(), two.more), ("Abby orchestrator", 1));
     let n = &v.needs[0];
     assert_eq!((n.agent.cat, n.agent.color, n.target().window_id.as_str()), (Some(Cat::Failed), Some("red"), "@4"));
     assert_eq!(n.reason, "boom");
@@ -528,8 +520,10 @@ fn a_grandchild_folds_under_the_root() {
     assert_eq!(v.kids.get("@2").map(String::as_str), Some("@1"));
     let depth = |id: &str| v.agents().find(|a| a.window_id == id).map(|a| a.depth);
     assert_eq!((depth("@1"), depth("@2"), depth("@7")), (Some(0), Some(1), Some(2)));
-    assert_eq!(stand_ins(&v), ["@4", "@7"]);
+    // (One row for the family: the grandchild's, first in line, and @4's.)
+    assert_eq!(stand_ins(&v), ["@7"]);
     let n = need(&v, "@7");
+    assert_eq!(n.more, 1);
     assert_eq!((n.agent.window_id.as_str(), n.agent.title.as_str()), ("@1", "Abby orchestrator"));
     assert!(!needs_ids(&v).contains(&"@7") && !needs_ids(&v).contains(&"@2"));
     let f = layout(&v, 42, 60, &open(&["@1"]));
@@ -790,5 +784,28 @@ fn kids_go_where_their_parent_goes() {
         assert_eq!((stand_ins(&v), needs_ids(&v)), (vec!["@2"], vec![]), "{scope}");
         let main = v.spaces.iter().find(|s| s.name == "main").unwrap();
         assert_eq!(main.counts.total(), 1, "{scope}");
+    }
+}
+
+/// An ask seen and not answered (`@agent_ask_open`): not in NEEDS YOU, its
+/// row in place in the ask's yellow, idle or working, never folded away.
+#[test]
+fn a_seen_ask_stays_yellow_out_of_needs_you() {
+    for (st, glyph) in [("idle", Some("◉")), ("running", None)] {
+        let mut agents = family("idle", None, false);
+        agents[4] = a("main", 5, st, "Seen ask").with("ask_open", "1");
+        let v = lettered(view(agents, Some("@6")));
+        assert!(!needs_ids(&v).contains(&"@5"), "{st}");
+        assert!(v.agents().any(|x| x.window_id == "@5" && x.owed), "{st}");
+        for view_w in [42u16, 30] {
+            let f = layout(&v, view_w, 60, &Opts::default());
+            let y = (0..f.rows.len()).find(|&y| wins(&f.rows[y]).contains(&"@5")).expect("its row");
+            let row = &f.rows[y];
+            assert!(row.segs.iter().any(|s| s.fg == Ink::Pal("yellow")), "{st} {view_w}: {:?}", row.segs);
+            assert!(texts(&f)[y].contains("asked"), "{st} {view_w}: {:?}", texts(&f)[y]);
+            if let Some(g) = glyph {
+                assert!(texts(&f)[y].contains(g));
+            }
+        }
     }
 }
