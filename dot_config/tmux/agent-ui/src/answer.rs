@@ -119,6 +119,22 @@
 //! An unknown flag, or one of these without its value, is a usage error
 //! (exit 2), which older CuaNotch builds take as "fall back".
 //!
+//! `--nonce <value>` names the gate itself: the window's
+//! `@agent_prompt_nonce` (docs/agent-tab-indicator.md) as the caller read it,
+//! which two gates with the same detail never share and a look never moves.
+//! It is read afresh before anything else and is one more value of
+//! [`plan_nonce`]'s guard, so tmux compares it in the command that sends the
+//! keys. Another nonce, or none on the window (it cannot say which prompt is
+//! up), or an empty value: `not the prompt you answered`, exit
+//! [`NONCE_EXIT`], nothing sent. A nonce answers ONCE: the command that
+//! sends the keys first adds it to the window's [`SPENT`] list, and its
+//! condition refuses a nonce already there (`already answered`, the same
+//! exit), so a request sent twice cannot answer the next dialog.
+//! `@agent_prompt_nonce` itself is left alone: the indicator publishes it
+//! from `@agent_prompt_open`, where the gate stays until its tool ends, and
+//! would publish it again. tmux not answering the read is an ordinary
+//! refusal (exit 1). A build without the flag exits 2 on it.
+//!
 //! [`sanitize`]: crate::text::sanitize
 
 use crate::actions::{sh_quote, Actions, PANE_GONE};
@@ -129,7 +145,22 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 const USAGE: &str =
-    "usage: agent-ui answer <window_id> allow|deny [--client <tty>] [--since <raw @agent_since>] [--detail <raw @agent_detail>]";
+    "usage: agent-ui answer <window_id> allow|deny [--client <tty>] [--since <raw @agent_since>] [--detail <raw @agent_detail>] [--nonce <@agent_prompt_nonce>]";
+
+/// The exit status of an answer refused for its `--nonce` (any other
+/// refusal: 1; usage: 2).
+pub const NONCE_EXIT: u8 = 3;
+
+/// Window option, agent-ui's own: the last nonces answered, `.<nonce>.`
+/// each, newest last, at most [`SPENT_MAX`] characters.
+pub const SPENT: &str = "@agent_prompt_nonce_spent";
+const SPENT_MAX: usize = 144;
+
+/// A value that can be a nonce: letters and digits only (16 hex digits as
+/// minted), so it is itself in a tmux format, a glob and a command string.
+fn nonce_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 
 /// Allow (the single-use Yes) or deny (Esc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,6 +776,15 @@ pub struct Asked<'a> {
 /// caught by tmux itself. Copy / view mode is cancelled in the same list;
 /// another mode or synchronized panes are refused.
 pub fn plan(st: &PaneState, d: Dialog, v: Verdict, pane: &str, asked: Asked) -> Result<Vec<String>, &'static str> {
+    plan_nonce(st, d, v, pane, asked, None)
+}
+
+/// [`plan`], whose condition also wants the window's `@agent_prompt_nonce`
+/// to be `nonce`, and not a spent one ([`SPENT`]), when one is given; the
+/// send then spends it in the same list, before the keys. Err for a value
+/// that is no nonce (empty, or not plain letters and digits).
+pub fn plan_nonce(st: &PaneState, d: Dialog, v: Verdict, pane: &str, asked: Asked, nonce: Option<&str>)
+    -> Result<Vec<String>, &'static str> {
     if st.sync {
         return Err("its window has synchronize-panes on");
     }
@@ -755,7 +795,7 @@ pub fn plan(st: &PaneState, d: Dialog, v: Verdict, pane: &str, asked: Asked) -> 
         return Err("can't pin down its prompt");
     };
     let eq = |f: &str, v: String| format!("#{{==:#{{{f}}},{v}}}");
-    let all = [
+    let mut all = vec![
         eq("cursor_y", st.cursor_y.to_string()),
         eq("history_size", st.history.to_string()),
         eq("pane_in_mode", u8::from(st.in_mode).to_string()),
@@ -763,9 +803,20 @@ pub fn plan(st: &PaneState, d: Dialog, v: Verdict, pane: &str, asked: Asked) -> 
         eq("@agent_since", since),
         eq("@agent_detail", detail),
     ];
+    if let Some(n) = nonce {
+        if !nonce_ok(n) {
+            return Err("can't pin down its prompt");
+        }
+        all.push(eq("@agent_prompt_nonce", n.into()));
+        all.push(format!("#{{==:#{{m:*.{n}.*,#{{{SPENT}}}}},0}}"));
+    }
     // `#{&&:a,b}` takes two: nest them right to left.
     let cond = all.into_iter().rev().reduce(|acc, c| format!("#{{&&:{c},{acc}}}")).expect("not empty");
     let mut then = String::new();
+    if let Some(n) = nonce {
+        let keep = SPENT_MAX.saturating_sub(n.len() + 2);
+        then.push_str(&format!("set-option -w -F -t {pane} {SPENT} '#{{=-{keep}:{SPENT}}}.{n}.' ; "));
+    }
     if st.in_mode {
         then.push_str(&format!("send-keys -X -t {pane} cancel ; "));
     }
@@ -790,15 +841,89 @@ pub fn answer(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, prompt:
 /// "that prompt changed" when the window no longer matches `seen`).
 pub fn answer_seen(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, prompt: Option<&str>, seen: Seen)
     -> Result<String, String> {
+    answer_nonce(actions, snap, win, v, prompt, seen, None).map_err(Refused::words)
+}
+
+/// Why an answer was not sent, in the message line's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The window's `@agent_prompt_nonce` is not the one the caller named,
+    /// or that one was answered already.
+    Nonce(String),
+    /// Anything else.
+    Other(String),
+}
+
+impl Refused {
+    pub fn words(self) -> String {
+        match self {
+            Refused::Nonce(s) | Refused::Other(s) => s,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(s: String) -> Refused {
+        Refused::Other(s)
+    }
+}
+
+/// What a window says of a nonce ([`gate_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Its prompt, not answered yet.
+    Open,
+    /// Its prompt, answered from here already.
+    Spent,
+    /// Another prompt's, or none is known.
+    Other,
+    /// tmux did not answer.
+    Unknown,
+}
+
+/// The window's `@agent_prompt_nonce` and [`SPENT`], now, against `nonce`
+/// (a value that is no nonce never matches: an unset option reads empty).
+fn gate_of(tmux: &Tmux, win: &str, nonce: &str) -> Gate {
+    if !nonce_ok(nonce) {
+        return Gate::Other;
+    }
+    let out = match tmux.run(&["display-message", "-p", "-t", win, &format!("#{{@agent_prompt_nonce}}|#{{{SPENT}}}")]) {
+        Ok(o) if o.ok() => o.stdout,
+        _ => return Gate::Unknown,
+    };
+    match out.trim_end_matches('\n').split_once('|') {
+        Some((now, _)) if now != nonce => Gate::Other,
+        Some((_, spent)) if spent.contains(&format!(".{nonce}.")) => Gate::Spent,
+        Some(_) => Gate::Open,
+        None => Gate::Unknown,
+    }
+}
+
+/// [`answer_seen`], also refusing ([`Refused::Nonce`]) unless the window's
+/// `@agent_prompt_nonce` is `nonce` (the command line's `--nonce`): read
+/// afresh first, and compared again by tmux in the send's guard
+/// ([`plan_nonce`]).
+pub fn answer_nonce(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, prompt: Option<&str>, seen: Seen,
+    nonce: Option<&str>) -> Result<String, Refused> {
     let w = snap.rows(win).next().ok_or_else(|| PANE_GONE.to_string())?;
-    let changed = || format!("{}: that prompt changed · look again", w.label);
+    let changed = || Refused::Other(format!("{}: that prompt changed · look again", w.label));
+    let gate = || nonce.map_or(Gate::Open, |n| gate_of(&actions.tmux, &w.id, n));
+    let not_it = |g: Gate| match g {
+        Gate::Open => None,
+        Gate::Spent => Some(Refused::Nonce(format!("{}: that prompt was already answered", w.label))),
+        Gate::Other => Some(Refused::Nonce(format!("{}: not the prompt you answered · look again", w.label))),
+        Gate::Unknown => Some(Refused::Other(format!("{}: can't read which prompt is up", w.label))),
+    };
+    if let Some(why) = not_it(gate()) {
+        return Err(why);
+    }
     // Before the window's own refusal: a prompt that turned into another
     // kind (perm → ask, the same since, a new detail) is "changed" too.
     if !seen.matches(w) {
         return Err(changed());
     }
     if let Some(why) = refuse_window(w) {
-        return Err(why);
+        return Err(why.into());
     }
     if prompt.is_some_and(|p| p != window_prompt(w)) {
         return Err(changed());
@@ -807,13 +932,13 @@ pub fn answer_seen(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, pr
     let tmux = &actions.tmux;
     let out = match tmux.run(&["display-message", "-p", "-t", &pane, STATE_FMT, ";", "capture-pane", "-p", "-t", &pane]) {
         Ok(o) if o.ok() => o.stdout,
-        _ => return Err(PANE_GONE.into()),
+        _ => return Err(PANE_GONE.to_string().into()),
     };
     let (first, screen) = out.split_once('\n').unwrap_or((&out, ""));
     let st = PaneState::parse(first).ok_or_else(|| format!("{}: can't read its pane", w.label))?;
     let d = detect_for(&w.kind, screen, &w.detail).map_err(|r| format!("{}: {}", w.label, r.words()))?;
     let asked = Asked { since: &w.since, detail: &w.detail };
-    let cmd = plan(&st, d, v, &pane, asked).map_err(|e| format!("{}: {e}", w.label))?;
+    let cmd = plan_nonce(&st, d, v, &pane, asked, nonce).map_err(|e| format!("{}: {e}", w.label))?;
     match tmux.run(&cmd) {
         Ok(o) if o.ok() && o.stdout.trim() == "sent" => {
             // Codex queues approvals and draws the next one at once, with no
@@ -831,11 +956,12 @@ pub fn answer_seen(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, pr
         // Refused by the guard: when the caller named its prompt and the
         // window is on another one now, say that (a fresh read, words only;
         // nothing was sent either way).
-        Ok(o) if o.ok() && seen.given() && !tmux.snapshot().rows(win).next().is_some_and(|now| seen.matches(now)) => {
-            Err(changed())
-        }
-        Ok(o) if o.ok() => Err(format!("{}: its screen changed · try again", w.label)),
-        _ => Err(format!("{}: couldn't send the keys", w.label)),
+        Ok(o) if o.ok() => Err(match not_it(gate()) {
+            Some(why) => why,
+            None if seen.given() && !tmux.snapshot().rows(win).next().is_some_and(|now| seen.matches(now)) => changed(),
+            None => format!("{}: its screen changed · try again", w.label).into(),
+        }),
+        _ => Err(format!("{}: couldn't send the keys", w.label).into()),
     }
 }
 
@@ -940,16 +1066,18 @@ pub struct Args {
     pub since: Option<String>,
     /// `--detail`: the raw `@agent_detail` the caller drew.
     pub detail: Option<String>,
+    /// `--nonce`: the `@agent_prompt_nonce` the caller read.
+    pub nonce: Option<String>,
 }
 
 impl Args {
-    /// `<window_id> allow|deny` plus `--client` / `--since` / `--detail`,
+    /// `<window_id> allow|deny` plus `--client` / `--since` / `--detail` / `--nonce`,
     /// each with its value (the next argument, taken whatever it reads: a
     /// raw detail may start with `-`). None (usage, exit 2) for a flag
     /// without its value or given twice, any other `-…` argument, or not
     /// exactly two words: an older caller probes this to fall back.
     pub fn parse(args: &[String]) -> Option<Args> {
-        let (mut client, mut since, mut detail) = (None, None, None);
+        let (mut client, mut since, mut detail, mut nonce) = (None, None, None, None);
         let mut words = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -957,6 +1085,7 @@ impl Args {
                 "--client" => &mut client,
                 "--since" => &mut since,
                 "--detail" => &mut detail,
+                "--nonce" => &mut nonce,
                 s if s.starts_with('-') => return None,
                 _ => {
                     words.push(a.clone());
@@ -968,7 +1097,7 @@ impl Args {
             }
         }
         let [win, v] = <[String; 2]>::try_from(words).ok()?;
-        Some(Args { win, verdict: Verdict::parse(&v)?, client, since, detail })
+        Some(Args { win, verdict: Verdict::parse(&v)?, client, since, detail, nonce })
     }
 }
 
@@ -981,15 +1110,17 @@ pub fn run(tmux: Tmux, args: &[String]) -> ExitCode {
     let client = a.client.clone();
     let seen = Seen { since: a.since.as_deref(), detail: a.detail.as_deref() };
     let actions = Actions::new(tmux.clone());
-    match answer_seen(&actions, &tmux.snapshot(), &a.win, a.verdict, None, seen) {
+    match answer_nonce(&actions, &tmux.snapshot(), &a.win, a.verdict, None, seen, a.nonce.as_deref()) {
         Ok(m) => {
             println!("{m}");
             ExitCode::SUCCESS
         }
-        Err(m) => {
+        Err(e) => {
+            let code = if matches!(e, Refused::Nonce(_)) { NONCE_EXIT } else { 1 };
+            let m = e.words();
             eprintln!("agent-ui answer: {m}");
             notify(&tmux, &actions, client.as_deref(), &m);
-            ExitCode::from(1)
+            ExitCode::from(code)
         }
     }
 }

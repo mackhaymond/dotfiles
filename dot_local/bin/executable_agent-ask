@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""agent-ask: ask Mack one structured question and wait for his choice.
+
+For harnesses with no question tool that reaches his phone (Codex, agy,
+OpenCode, Copilot, Grok); Claude Code has AskUserQuestion.
+
+  agent-ask --question "Which snack?" \\
+      --option "Apple::sweet, in the fridge" --option "Pear::needs a day"
+
+  --question Q   the question, in full
+  --option O     "Label::one-line consequence", twice or more, recommendation
+                 first (the consequence may be left out)
+  --multi        he may choose several
+  --other        he is invited to type an answer of his own. Without it the
+                 phone may still offer the field, and what he types is
+                 printed all the same
+  --header H     a word or two above the question
+  --timeout S    how long to wait (default 570)
+  --json         print {"question", "labels", "other"} instead
+
+Prints each chosen label on its own line, then "other: <text>" if he typed one.
+
+Exit: 0 answered; 1 refused (a subagent or a tab child: only the main agent
+asks Mack, tell your orchestrator) or the request could not be written; 2 usage;
+3 nobody answered in time; 4 skipped: he typed to the agent instead, the
+request was withdrawn, or this was interrupted; 5 not in an agent's tmux tab.
+
+HOW. The files are the ones Claude's question hook writes (agent-question.sh;
+the contract is in ~/.claude/hooks/README.md), so the phone's gateway needs
+nothing of its own: ${XDG_STATE_HOME:-~/.local/state}/agent-question/<16 hex>/
+request.json appears by one rename, answer.json is claimed by renaming it to
+`claimed`, and "printed" or "rejected" is appended there. The gateway believes
+an answer only once the asker's session file has a tool_result for the call.
+Other harnesses' session files have none, so `transcript` names a file of this
+tool's own, .../agent-ask/<id>.jsonl, that holds exactly that line. It outlives
+the question (the gateway reads it afterwards) and goes after a day.
+
+ON THE MAC. The question goes to stderr as it is asked, and the tab is raised
+to NEEDS YOU while it is open: the state agent-tab-indicator.sh's ask_raise
+writes for a main agent that needs Mack with its work still out (needs-input,
+detail kind ask, @agent_ask_from main, @agent_ask_bg 1), which no tool call or
+look of his ends. Not through agent-needs-you: that only leaves a marker for
+the END of a Claude turn, and knows no other harness's session. It can't be
+answered in the pane: he answers on the phone, or types to the agent, which
+ends the question (exit 4).
+
+- Whose it is: @agent_ask_id holds this request's id, written and compared in
+  the same guarded tmux command as the state. A tab that needs him already (a
+  gate, another agent-ask) keeps what it shows; this one is raised after it.
+- Taking it back restores what the raise replaced: `running` again, an
+  idle / done tab as it was (its stamp and detail; a done he looked at
+  meanwhile is idle). A turn that ended on the open ask gets what its Stop
+  would have written: done, paused, the state a quiet (agent-started) turn
+  goes back to, or `running` while its background work is out.
+- A detached child holds a pipe to this process and takes the ask back when
+  it closes, so SIGKILL or a harness's hard timeout leaves nothing raised.
+- Whether he typed is seen in tmux, looked at when agent-status rewrites its
+  snapshot (every state change does; one stat a tick, no fork), else every
+  LOOK_S.
+- Of set_state's other stamps: @agent_kind is a hook's to say and stands
+  already; a missing @agent_slot (only a raise from idle can lack one) and
+  the parent's @agent_kids are the watcher's next tick, as when a hook loses
+  the slot lock.
+
+The tab is found by agent-self-lib.sh, as for agent-progress.
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+ANSWERED, REFUSED, USAGE, TIMEOUT, SKIPPED, NO_TMUX = 0, 1, 2, 3, 4, 5
+TICK_S = 0.3
+KEEP_S = 24 * 3600
+LOOK_S = 10       # without news from agent-status
+LOOK_BLIND_S = 2  # without agent-status
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+stopped = []      # the signals that came: looked at between steps, so no clean-up is ever cut short
+
+# The agent's pane, its session, and its parent when it is a live tab child.
+SELF_SH = r"""
+. "$1" || { echo "cannot load $1" >&2; exit 1; }
+agent_self_window || { echo "$AGENT_SELF_ERR" >&2; exit 1; }
+printf '%s\n' "$AGENT_SELF_PANE" "$AGENT_SELF_WIN" "${AGENT_SELF_SOCKET:-}"
+agent_self_tm display-message -p -t "$AGENT_SELF_PANE" \
+    '#{@agent_session_id}|#{?#{@agent_kid_orphan},,#{@agent_parent}}'
+"""
+
+TM_SH = '. "$1" || exit 1; AGENT_SELF_SOCKET=$2; shift 2; agent_self_tm "$@"'
+
+
+class Skipped(Exception):
+    pass
+
+
+def die(code, why):
+    print("agent-ask: " + why, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def one_line(s):
+    return " ".join(s.split())
+
+
+def detail_line(s):
+    """agent-tab-indicator.sh's DETAIL_JQ `clean`: what may stand in @agent_detail."""
+    def bad(c):
+        n = ord(c)
+        return (n < 32 or 127 <= n < 160 or 8203 <= n <= 8207 or 8232 <= n <= 8238 or 8288 <= n <= 8297
+                or n in (65279, 1564))
+    s = one_line("".join(" " if bad(c) else c for c in s if c not in '"#%')).strip(" ;")
+    return s if len(s) <= 80 else s[:79].rstrip(" ;") + "\u2026"
+
+
+FIELDS = ("state", "since", "detail_kind", "ask_bg", "ask_id", "pending", "paused", "bg_owner", "seen_at",
+          "turn_start", "turn_origin", "turn_end", "turn_result", "prior_state", "prior_since", "prior_detail_kind")
+
+
+def tm_format(s):
+    """`s` as literal text in a tmux format inside single quotes."""
+    return s.replace("#", "##").replace(",", "#,").replace("}", "#}").replace("'", "")
+
+
+def epoch(s):
+    n = s.split(" ")[0]
+    return int(n) if n.isdigit() else 0
+
+
+class Tab:
+    """The agent's window, and this question's NEEDS YOU on it (ON THE MAC, above)."""
+
+    def __init__(self, lib, pane, win, socket, sid):
+        self.lib, self.pane, self.win, self.socket, self.sid = lib, pane, win, socket, sid
+        self.rid = self.line = ""
+        self.was = None         # what the raise replaced (FIELDS), and `ours`: the stamp it wrote
+        self.raised = False
+        self.pipe = None
+        state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        self.snapshot = os.path.join(os.environ.get("AGENT_STATUS_DIR") or os.path.join(state, "agent-status"),
+                                     "snapshot.json")
+        self.stamp, self.looked = None, None
+
+    def tmux(self, *args):
+        """tmux's output, None when it did not answer. In its own session: a ^C here is not for it."""
+        try:
+            r = subprocess.run(["bash", "-c", TM_SH, "agent-ask", self.lib, self.socket] + list(args),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=5, start_new_session=True)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout.decode("utf-8", "replace").rstrip("\n") if r.returncode == 0 else None
+
+    def read(self):
+        """The window's options as they are now; None when tmux did not answer."""
+        out = self.tmux("display-message", "-p", "-t", self.win, "|".join("#{@agent_%s}" % f for f in FIELDS))
+        v = (out or "").split("|")
+        return dict(zip(FIELDS, v)) if len(v) == len(FIELDS) else None
+
+    def write(self, cond, options):
+        """Sets (None: unsets) the window's options in one list, only while `cond` holds."""
+        w = self.win
+        return ["if-shell", "-F", "-t", w, cond, " ; ".join(
+            "set-option -uw -t %s @agent_%s" % (w, k) if v is None
+            else "set-option -w -F -t %s @agent_%s '%s'" % (w, k, v) for k, v in options)]
+
+    def notice(self):
+        """The state notice, as every writer of @agent_state posts it."""
+        name = os.environ.get("AGENT_STATE_NOTICE", "com.mackhaymond.tmux.agent-state")
+        self.tmux("refresh-client", "-S")
+        if name:
+            try:
+                subprocess.run(["notifyutil", "-p", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=5, start_new_session=True)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def ours(self, v):
+        """The window still shows this very ask."""
+        return (v["state"], v["since"], v["detail_kind"], v["ask_bg"], v["ask_id"]) == (
+            "needs-input", self.was["ours"], "ask", "1", self.rid)
+
+    def tend(self):
+        """Raises the tab once it can be, then watches for his typing (Skipped). Mostly one stat."""
+        try:
+            stamp = os.stat(self.snapshot).st_mtime_ns
+        except OSError:
+            stamp = None
+        now = time.monotonic()
+        if self.looked is not None:
+            gone = now - self.looked
+            if gone < 1 or (stamp == self.stamp and gone < (LOOK_BLIND_S if stamp is None else LOOK_S)):
+                return
+        self.stamp, self.looked = stamp, now
+        v = self.read()
+        if v is None:
+            return
+        if self.raised and not self.ours(v):
+            if not v["state"]:
+                raise Skipped("the agent's tab is gone")
+            if v["state"] == "needs-input":
+                return  # a gate took its place: back after it
+            if v["turn_start"] != self.was["turn_start"]:
+                raise Skipped("he typed to you instead")
+            if v["turn_end"] != self.was["turn_end"]:
+                raise Skipped("the turn was ended")
+            self.raised = False
+        if not self.raised and v["state"] in ("running", "idle", "done") and not v["pending"]:
+            self.needs_you(v)
+
+    def needs_you(self, v):
+        self.was = dict(v, epoch=int(time.time()))
+        self.was["ours"] = "%d needs-input" % self.was["epoch"]
+        self.tell(self.was)
+        # The text goes in as an argument and is copied by tmux: no quoting of it in a command string. The
+        # details it replaces stay in tmux too.
+        out = self.tmux(
+            "set-option", "-w", "-t", self.win, "@agent_ask_text", detail_line(self.line) or "needs your input", ";",
+            *self.write("#{&&:#{==:#{@agent_state},%s},#{==:#{@agent_pending},}}" % v["state"], [
+                ("ask_was", "#{@agent_detail}"), ("ask_was_prior", "#{@agent_prior_detail}"), ("ask_id", self.rid),
+                ("state", "needs-input"), ("since", self.was["ours"]), ("detail_kind", "ask"),
+                ("detail", "#{@agent_ask_text}"), ("ask_from", "main"), ("ask_bg", "1"),
+                ("prompt_nonce", None), ("prompt_input_hash", None)]), ";",
+            "set-option", "-uw", "-t", self.win, "@agent_ask_text", ";",
+            "display-message", "-p", "-t", self.win, "#{@agent_state}|#{@agent_ask_id}")
+        self.raised = out == "needs-input|" + self.rid
+        if self.raised:
+            self.notice()
+
+    def after(self, v):
+        """The options that take the ask back, from what the window says now."""
+        was = self.was
+        was_detail = (was["detail_kind"], "#{@agent_ask_was}")
+        now = int(time.time())
+        origin, end = v["turn_origin"].split(" "), v["turn_end"].split(" ")
+        # A turn that started over the ask (a peer's message) and has not ended.
+        new_turn = v["turn_origin"] != was["turn_origin"] and origin[1:2] != end[1:2]
+        ended = v["turn_end"] != was["turn_end"] and not new_turn
+        verdict = v["turn_result"].partition(" ")[2].split(" ")[0]
+        more = []
+        if ended and v["bg_owner"]:  # a Stop held for its background work
+            state, since, (kind, text) = "running", "", was_detail
+            if v["held"]:
+                kind, text = "#{s/\t.*//:@agent_held_detail}", "#{s/^[^\t]*\t//:@agent_held_detail}"
+                more = [("held_detail", None)]
+        elif ended and verdict == "paused":
+            state, since, (kind, text) = "paused" if v["paused"] else "idle", "", was_detail
+        elif ended and verdict == "quiet":
+            state, since = was["prior_state"], was["prior_since"]
+            if state in ("idle", "done", "needs-input", "failed"):
+                kind, text = was["prior_detail_kind"], "#{@agent_ask_was_prior}"
+            else:
+                state, since, (kind, text) = "idle", "", was_detail
+            if state in ("done", "needs-input") and epoch(v["seen_at"]) >= was["epoch"]:
+                state = "idle"
+        elif ended:
+            state, since, kind, text = "done", end[0] + " done", "done", "turn finished"
+            if epoch(v["seen_at"]) >= epoch(v["turn_end"]):
+                state = "idle"
+        elif new_turn or was["state"] == "running":
+            state, since, (kind, text) = "running", "", was_detail
+        else:
+            state, since, (kind, text) = was["state"], was["since"], was_detail
+            if state == "done" and epoch(v["seen_at"]) >= was["epoch"]:
+                state = "idle"
+        if not re.fullmatch(r"\d{1,18} [a-z-]+", since):
+            since = "%d %s" % (now, state)
+        if not (re.fullmatch(r"[a-z-]+", kind) or kind.startswith("#{s/")):
+            kind = text = None
+        return [("state", state), ("since", since), ("detail_kind", kind), ("detail", text), ("ask_from", None),
+                ("ask_bg", None)] + more
+
+    def over(self):
+        """Takes the ask back, if the tab still shows it; its own options go either way."""
+        if self.was is None:
+            return
+        for _ in range(3):  # (a hook that lands in between is read again)
+            v = self.read()
+            if v is None or not self.ours(v):
+                break
+            v["held"] = self.tmux("display-message", "-p", "-t", self.win, "#{!=:#{@agent_held_detail},}") == "1"
+            keys = ("state", "since", "detail_kind", "ask_bg", "ask_id", "turn_end", "turn_origin", "paused")
+            same = "#{==:%s,%s}" % ("|".join("#{@agent_%s}" % k for k in keys),
+                                    "|".join(tm_format(v[k]) for k in keys))
+            self.tmux(*self.write(same, self.after(v)))
+        self.tmux(*self.write("#{==:#{@agent_ask_id},%s}" % self.rid,
+                              [("ask_id", None), ("ask_was", None), ("ask_was_prior", None)]))
+        self.notice()
+
+    # --- the detached child ---
+
+    def tell(self, what):
+        if self.pipe is not None:
+            try:
+                os.write(self.pipe, (json.dumps(what) + "\n").encode())
+            except OSError:
+                pass
+
+    def guard(self, clean):
+        """Forks the child that calls `clean` and over() if this process dies without saying it is done."""
+        r, w = os.pipe()  # (not inherited by what either runs)
+        pid = os.fork()
+        if pid:
+            os.close(r)
+            os.waitpid(pid, 0)
+            self.pipe = w
+            return
+        try:
+            os.setsid()
+            if os.fork():
+                os._exit(0)
+            os.close(w)
+            for s in SIGNALS:
+                signal.signal(s, signal.SIG_IGN)
+            os.chdir("/")
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)  # a harness waits for its command's output to close
+            with os.fdopen(r) as f:
+                for line in f:
+                    self.was = json.loads(line)
+                    if self.was is None:
+                        os._exit(0)
+            clean()
+            self.over()
+            time.sleep(1)  # a raise that was still on its way to tmux
+            self.over()
+        finally:
+            os._exit(0)
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(prog="agent-ask", allow_abbrev=False, description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter, add_help=False,
+                                usage='agent-ask --question Q --option "Label::consequence" --option ... '
+                                      '[--multi] [--other] [--header H] [--timeout S] [--json]')
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--question")
+    p.add_argument("--option", action="append", default=[])
+    p.add_argument("--multi", action="store_true")
+    p.add_argument("--other", action="store_true")
+    p.add_argument("--header", default="")
+    p.add_argument("--timeout", type=int, default=570)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    if a.help:
+        print(__doc__.strip())
+        raise SystemExit(0)
+    a.question = (a.question or "").strip()
+    if not a.question:
+        p.error("--question is needed")
+    options = []
+    for o in a.option:
+        label, _, what = o.partition("::")
+        label, what = one_line(label), one_line(what)
+        if not label:
+            p.error("an --option has no label: %r" % o)
+        options.append({"label": label, "description": what})
+    if len(options) < 2:
+        p.error("give at least two --option")
+    if len({o["label"] for o in options}) != len(options):
+        p.error("two options have the same label")
+    if not 1 <= a.timeout <= 86400:
+        p.error("--timeout must be 1-86400 seconds")
+    a.options, a.header = options, one_line(a.header)
+    return a
+
+
+def codex_subagent(thread, sid):
+    """Is this Codex thread a subagent's (it shares its parent's tab)? As the indicator tells them apart."""
+    if not thread or thread == sid:
+        return False
+    home = os.path.expanduser("~")
+    try:
+        r = subprocess.run([home + "/.local/bin/codex-terminal-owner", "resolve", thread], capture_output=True,
+                           timeout=10)
+        if json.loads(r.stdout).get("status") == "bound":
+            return False
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        pass
+    db = home + "/.codex/state_5.sqlite"
+    if not os.path.isfile(db):
+        return False
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=2)
+        try:
+            return c.execute("select 1 from thread_spawn_edges where child_thread_id=? limit 1",
+                             (thread,)).fetchone() is not None
+        finally:
+            c.close()
+    except sqlite3.Error as e:
+        return "no such table" not in str(e)  # can't tell: not proven to be the main agent
+
+
+def find_self():
+    """This agent's Tab. Exits when this is not a main agent in a tmux tab."""
+    if os.environ.get("AGENT_ROLE") == "child" or os.environ.get("CUA_AGENT_ID"):
+        die(REFUSED, "refused: only the main agent asks Mack. Put the question in your report; your orchestrator decides.")
+    lib = os.environ.get("AGENT_SPAWN_SELF_LIB") or os.path.expanduser("~/.config/tmux/scripts/agent-self-lib.sh")
+    try:
+        r = subprocess.run(["bash", "-c", SELF_SH, "agent-ask", lib], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        die(NO_TMUX, "cannot find this agent's tab: %s" % e)
+    lines = r.stdout.splitlines()
+    if (r.returncode or len(lines) != 4 or not re.fullmatch(r"%\d+", lines[0])
+            or not re.fullmatch(r"@\d+", lines[1])):
+        die(NO_TMUX, "no agent tab to ask from: " + (one_line(r.stderr) or "tmux did not answer"))
+    sid, _, parent = lines[3].partition("|")
+    if parent:
+        die(REFUSED, "refused: this tab is another agent's child. Put the question in your report; your orchestrator decides.")
+    if codex_subagent(os.environ.get("CODEX_THREAD_ID", ""), sid):
+        die(REFUSED, "refused: this Codex thread is a subagent's. Put the question in your report; the main agent decides.")
+    return Tab(lib, lines[0], lines[1], lines[2], sid or os.environ.get("CODEX_THREAD_ID", ""))
+
+
+def read_answer(path, question):
+    """(labels, other) of a claimed answer.json; ValueError on anything not exactly allowed."""
+    with open(path, encoding="utf-8") as f:
+        a = json.load(f)
+    answers = a.get("answers") if isinstance(a, dict) else None
+    if not isinstance(answers, list) or len(answers) != 1 or not isinstance(answers[0], dict):
+        raise ValueError("not one answer")
+    x = answers[0]
+    labels, other = x.get("labels") or [], x.get("other")
+    allowed = [o["label"] for o in question["options"]]
+    if x.get("question") != question["question"] or not isinstance(labels, list):
+        raise ValueError("another question")
+    if any(not isinstance(v, str) or v not in allowed for v in labels) or len(set(labels)) != len(labels):
+        raise ValueError("unknown label")
+    if "other" in x and not (isinstance(other, str) and other.strip()):
+        raise ValueError("empty text")
+    n = len(labels) + (1 if other else 0)
+    if n == 0 or (n > 1 and not question["multiSelect"]):
+        raise ValueError("wrong number of choices")
+    return labels, other
+
+
+def append(path, text):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def record(kind, **block):
+    """One line of a session file, as far as the gateway reads it."""
+    more = block.pop("more", {})
+    role = "assistant" if kind == "tool_use" else "user"
+    line = {"type": role, "message": {"role": role, "content": [dict({"type": kind}, **block)]}}
+    return json.dumps(dict(line, **more), ensure_ascii=False) + "\n"
+
+
+def show(a, labels, other):
+    if a.json:
+        print(json.dumps({"question": a.question, "labels": labels, "other": other}, ensure_ascii=False))
+    else:
+        for v in labels:
+            print(v)
+        if other:
+            print("other: " + other)
+    sys.stdout.flush()
+
+
+def say(a):
+    """The question as the pane shows it."""
+    print("agent-ask: asking Mack (up to %d s)\n%s%s" % (a.timeout, a.header + ": " if a.header else "", a.question),
+          file=sys.stderr)
+    for n, o in enumerate(a.options, 1):
+        print("  %d. %s%s" % (n, o["label"], " - " + o["description"] if o["description"] else ""), file=sys.stderr)
+    sys.stderr.flush()
+
+
+def sweep(own, now):
+    """Old records go. Never this question's problem."""
+    try:
+        names = os.listdir(own)
+    except OSError:
+        return
+    for n in names:
+        try:
+            if n.endswith(".jsonl") and now - os.stat(os.path.join(own, n)).st_mtime > KEEP_S:
+                os.unlink(os.path.join(own, n))
+        except OSError:
+            pass
+
+
+def ask(a, tab):
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    root, own = os.path.join(state, "agent-question"), os.path.join(state, "agent-ask")
+    rid = secrets.token_hex(8)
+    call = "agent-ask-" + rid
+    transcript = os.path.join(own, rid + ".jsonl")
+    question = {"question": a.question, "header": a.header, "options": a.options, "multiSelect": a.multi}
+    # (`other` is this tool's: Claude's questions have no such key, and the gateway does not read it.)
+    tool_input = {"questions": [dict(question, other=a.other)]}
+    now = int(time.time())
+    end = time.monotonic() + a.timeout
+    request = {"v": 1, "id": rid, "pane": tab.pane, "session_id": tab.sid, "tool_name": "AskUserQuestion",
+               "tool_input": tool_input, "pid": os.getpid(), "created": now, "expires": now + a.timeout,
+               "call": call, "transcript": transcript, "can_answer": True}
+    new, final = os.path.join(root, ".%s.new" % rid), os.path.join(root, rid)
+    tab.rid, tab.line = rid, (a.header + ": " if a.header else "") + a.question
+
+    def clean():
+        for d in (new, final):
+            shutil.rmtree(d, ignore_errors=True)
+
+    try:
+        for d in (root, own):
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, 0o700)
+        sweep(own, now)
+        append(transcript, record("tool_use", id=call, name="AskUserQuestion", input=tool_input))
+        tab.guard(clean)
+        # Complete before it is visible: the readers see one rename.
+        os.mkdir(new)
+        append(os.path.join(new, "request.json"), json.dumps(request, ensure_ascii=False) + "\n")
+        os.rename(new, final)
+        say(a)
+        return wait(a, question, final, transcript, call, end, tab)
+    finally:
+        clean()  # first: the phone must not offer it a moment longer
+        tab.over()
+        tab.tell(None)
+
+
+def wait(a, question, final, transcript, call, end, tab):
+    answer, claimed = os.path.join(final, "answer.json"), os.path.join(final, "claimed")
+    while True:
+        if stopped:
+            raise Skipped("interrupted")
+        if not os.path.isdir(final):
+            raise Skipped("the question was withdrawn")
+        try:
+            os.rename(answer, claimed)  # from here the gateway cannot take it back
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                labels, other = read_answer(claimed, question)
+            except ValueError:
+                append(claimed, "\nrejected\n")
+                os.unlink(claimed)  # the question stays open
+            else:
+                show(a, labels, other)
+                said = ", ".join(labels + ([other] if other else []))
+                try:
+                    append(transcript, record("tool_result", tool_use_id=call,
+                                              content='"%s"="%s"' % (a.question, said),
+                                              more={"toolUseResult": {"answers": {a.question: said}}}))
+                    append(claimed, "\nprinted\n")
+                except OSError:
+                    pass  # the agent has it; the phone will say "unsure"
+                return ANSWERED
+        tab.tend()
+        left = end - time.monotonic()
+        if left <= 0:
+            die(TIMEOUT, "no answer in %d s. Don't choose for him: end your turn with the question and its options."
+                % a.timeout)
+        time.sleep(min(TICK_S, left))
+
+
+def main():
+    a = parse(sys.argv[1:])
+    os.umask(0o077)
+
+    for s in SIGNALS:
+        signal.signal(s, lambda n, _: stopped.append(n))
+    try:
+        return ask(a, find_self())
+    except Skipped as e:
+        die(SKIPPED, "skipped: %s" % e)
+    except OSError as e:
+        die(REFUSED, "cannot put the question up: %s" % e)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

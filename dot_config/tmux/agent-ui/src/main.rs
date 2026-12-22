@@ -10,7 +10,7 @@
 //! agent-ui [--socket <name|path>] menu ...      (see menu.rs)
 //! agent-ui [--socket <name|path>] sessions ...  (see sessions.rs; prefix a)
 //! agent-ui [--socket <name|path>] pin [toggle|on|off] [--window <@id>] [--client <tty>]   (pins.rs; prefix t)
-//! agent-ui [--socket <name|path>] answer <@id> allow|deny [--client <tty>] [--since <raw>] [--detail <raw>]  (answer.rs: a permission prompt)
+//! agent-ui [--socket <name|path>] answer <@id> allow|deny [--client <tty>] [--since <raw>] [--detail <raw>] [--nonce <value>]  (answer.rs: a permission prompt)
 //! agent-ui [--socket <name|path>] insight [<@id>] [--json]   (insight.rs: diff, doing, context per agent)
 //! agent-ui [--socket <name|path>] insight-files <@id>        (its dirty files: a repo root, then "\t<file>" lines)
 //! agent-ui [--socket <name|path>] diff <@id> --client <tty>   (diff.rs: those files' diff in a popup; ⌥W ⇧letter)
@@ -36,7 +36,7 @@ const USAGE: &str = "usage: agent-ui [--socket <name|path>] dump [--client <tty>
        agent-ui overview --client <tty> | --once <W>x<H> [--client <tty>] [--plain]
        agent-ui sessions --client <tty> | --once <W>x<H> [--client <tty>] [--query <q>] [--ansi]
        agent-ui pin [toggle|on|off] [--window <@id>] [--client <tty>]
-       agent-ui answer <@id> allow|deny [--client <tty>] [--since <raw @agent_since>] [--detail <raw @agent_detail>]
+       agent-ui answer <@id> allow|deny [--client <tty>] [--since <raw @agent_since>] [--detail <raw @agent_detail>] [--nonce <@agent_prompt_nonce>]
        agent-ui insight [<@id>] [--json]
        agent-ui insight-files <@id>
        agent-ui diff <@id> --client <tty> [--after <pid>] [--print]

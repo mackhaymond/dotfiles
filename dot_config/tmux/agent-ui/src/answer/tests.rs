@@ -159,10 +159,11 @@ fn detail_normalised() {
 #[test]
 fn command_line() {
     let p = |a: &[&str]| Args::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    assert_eq!(p(&["@3", "allow"]), Some(Args { win: "@3".into(), verdict: Verdict::Allow, client: None, since: None, detail: None }));
+    assert_eq!(p(&["@3", "allow"]), Some(Args { win: "@3".into(), verdict: Verdict::Allow, client: None, since: None, detail: None, nonce: None }));
     assert_eq!(p(&["--since", "500 needs-input", "@3", "--detail", "-rf {x}; $y", "deny", "--client", "/dev/ttys004"]),
         Some(Args { win: "@3".into(), verdict: Verdict::Deny, client: Some("/dev/ttys004".into()),
-            since: Some("500 needs-input".into()), detail: Some("-rf {x}; $y".into()) }));
+            since: Some("500 needs-input".into()), detail: Some("-rf {x}; $y".into()), nonce: None }));
+    assert_eq!(p(&["@3", "allow", "--nonce", "00ff"]).and_then(|a| a.nonce).as_deref(), Some("00ff"));
     // Empty values are values.
     assert_eq!(p(&["@3", "allow", "--since", "", "--detail", ""]).map(|a| (a.since, a.detail)),
         Some((Some(String::new()), Some(String::new()))));
@@ -170,6 +171,8 @@ fn command_line() {
         &["@3", "allow", "--since"][..],
         &["@3", "allow", "--detail"],
         &["@3", "allow", "--client"],
+        &["@3", "allow", "--nonce"],
+        &["@3", "allow", "--nonce", "a", "--nonce", "a"],
         &["@3", "allow", "--bogus", "x"],
         &["@3", "allow", "--since=5"],
         &["@3", "allow", "-x"],
@@ -181,6 +184,25 @@ fn command_line() {
     ] {
         assert_eq!(p(bad), None, "{bad:?}");
     }
+}
+
+/// What is no nonce is never planned, whoever calls; tmux not answering the
+/// nonce's read is not "another prompt" (exit 1, not [`NONCE_EXIT`]).
+#[test]
+fn a_nonce_that_cannot_be_checked() {
+    let st = PaneState { cursor_y: 1, history: 0, in_mode: false, mode: String::new(), sync: false };
+    let asked = Asked { since: "500 needs-input", detail: "Bash ls" };
+    let go = |n: &str| plan_nonce(&st, Dialog { yes: 1, no: 3 }, Verdict::Allow, "%7", asked, Some(n));
+    assert!(go("0123456789abcdef").is_ok());
+    for bad in ["", " ", "a b", "a*", "a}", "#{pane_id}", "a'b", "a\n", &"a".repeat(65)] {
+        assert_eq!(go(bad), Err("can't pin down its prompt"), "{bad:?}");
+    }
+    let snap = Snapshot::parse(&row("main", 1, "@1", &[("state", "needs-input"), ("kind", "claude"),
+        ("detail_kind", "perm"), ("summary", "P"), ("detail", "Bash ls"), ("since", "500 needs-input")]));
+    let a = Actions::new(Tmux::with_socket(Some(crate::tmux::Socket::Name(format!("agentui-answer-none4-{}", std::process::id())))));
+    let go = |n: &str| answer_nonce(&a, &snap, "@1", Verdict::Allow, None, Seen::NONE, Some(n));
+    assert_eq!(go("0123456789abcdef"), Err(Refused::Other("P: can't read which prompt is up".into())));
+    assert_eq!(go(""), Err(Refused::Nonce("P: not the prompt you answered · look again".into())));
 }
 
 /// `--since` / `--detail` against the snapshot row, before any pane is

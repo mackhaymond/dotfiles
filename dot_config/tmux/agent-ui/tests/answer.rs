@@ -10,7 +10,7 @@
 //! private HOME and TMPDIR, so the indicator's watcher watchdog finds no
 //! pidfile and "respawns" a stub, never touching the real watcher.
 
-use agent_ui::answer::{answer_seen, plan, Asked, Dialog, PaneState, Seen, Verdict};
+use agent_ui::answer::{answer_seen, plan, plan_nonce, Asked, Dialog, PaneState, Seen, Verdict, SPENT};
 use agent_ui::{Actions, Socket, Tmux};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -342,6 +342,98 @@ fn a_re_ask_after_the_read_is_refused_at_the_send() {
 
     assert_eq!(s.got("race"), "");
     assert_eq!(s.opt(&w, "@agent_state"), "needs-input");
+}
+
+/// `--nonce`: another gate's (the same since and detail), an empty one, or a
+/// window without a nonce is refused with its own exit status and nothing
+/// sent; the gate's own nonce answers. Other refusals keep exit 1.
+#[test]
+fn a_nonce_names_the_gate() {
+    let s = Server::start("n");
+    let w = s.agent("gate", "perm_bash", "claude", "perm");
+    let why = "gate: not the prompt you answered · look again";
+    let refused = |nonce: &str| {
+        let o = s.answer_with(&w, "allow", &["--nonce", nonce, "--since", "1700000000 needs-input"]);
+        assert_eq!(o.status.code(), Some(3), "{nonce:?}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains(why), "{nonce:?}: {o:?}");
+    };
+    refused("0123456789abcdef"); // none on the window
+    refused("");
+    s.tmux(&["set-option", "-w", "-t", &w, "@agent_prompt_nonce", "0123456789abcdef"]);
+    refused("0123456789abcdee");
+    refused("0123456789");
+    refused("");
+    assert!(s.notified().contains(&format!("-k warn -- {why}")), "{}", s.notified());
+    let o = s.answer_with(&w, "allow", &["--nonce", "0123456789abcdef", "--since", "1"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(s.got("gate"), "");
+    assert_eq!(s.opt(&w, "@agent_state"), "needs-input");
+
+    let o = s.answer_with(&w, "allow", &["--nonce", "0123456789abcdef"]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.got("gate"), "31");
+}
+
+/// A nonce answers once. The same request again finds the next dialog on
+/// screen, reading the same, with the gate's nonce still published: refused
+/// before the send, and by tmux in the send itself. The next gate's own
+/// nonce answers, and the spent list stays short.
+#[test]
+fn a_nonce_answers_once() {
+    let s = Server::start("no");
+    let w = s.agent_then("twice", "perm_bash", "perm_bash", "claude", "perm");
+    let set = |k: &str, v: &str| s.tmux(&["set-option", "-w", "-t", &w, k, v]);
+    let n = |i: u32| format!("{i:016x}");
+    set("@agent_prompt_nonce", &n(1));
+    let pane = s.tmux(&["display-message", "-p", "-t", &w, "#{pane_id}"]);
+    let o = s.answer_with(&w, "allow", &["--nonce", &n(1)]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.got("twice"), "31");
+    assert_eq!(s.opt(&w, "@agent_prompt_nonce"), n(1), "the indicator's option is its own");
+    assert_eq!(s.opt(&w, SPENT), format!(".{}.", n(1)));
+
+    set("@agent_state", "needs-input");
+    set("@agent_since", "1700000000 needs-input");
+    let o = s.answer_with(&w, "allow", &["--nonce", &n(1)]);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("twice: that prompt was already answered"), "{o:?}");
+
+    let asked = Asked { since: "1700000000 needs-input", detail: "" };
+    let send = |nonce: &str| {
+        let st = PaneState::parse(&s.tmux(&["display-message", "-p", "-t", &pane, agent_ui::answer::STATE_FMT])).unwrap();
+        let cmd = plan_nonce(&st, Dialog { yes: 1, no: 3 }, Verdict::Allow, &pane, asked, Some(nonce)).unwrap();
+        s.tmux(&cmd.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    assert_eq!(send(&n(1)), "changed");
+    for i in 2..12 {
+        set("@agent_prompt_nonce", &n(i));
+        assert_eq!(send(&n(i)), "sent", "{i}");
+        assert_eq!(send(&n(i)), "changed", "{i}");
+    }
+    let spent = s.opt(&w, SPENT);
+    assert!(spent.len() <= 144 && spent.ends_with(&format!(".{}..{}.", n(10), n(11))), "{spent}");
+}
+
+/// The nonce moves between the check and the send, everything else the
+/// same: tmux itself refuses, in the command that carries the keys.
+#[test]
+fn a_nonce_that_moved_before_the_send_gets_nothing() {
+    let s = Server::start("nm");
+    let w = s.agent("moved", "perm_bash", "claude", "perm");
+    let pane = s.tmux(&["display-message", "-p", "-t", &w, "#{pane_id}"]);
+    let st = PaneState::parse(&s.tmux(&["display-message", "-p", "-t", &pane, agent_ui::answer::STATE_FMT])).unwrap();
+    let asked = Asked { since: "1700000000 needs-input", detail: "" };
+    let cmd = plan_nonce(&st, Dialog { yes: 1, no: 3 }, Verdict::Allow, &pane, asked, Some("aaaaaaaaaaaaaaaa")).unwrap();
+    let send = || s.tmux(&cmd.iter().map(String::as_str).collect::<Vec<_>>());
+    let set = |v: &str| s.tmux(&["set-option", "-w", "-t", &w, "@agent_prompt_nonce", v]);
+    set("bbbbbbbbbbbbbbbb");
+    assert_eq!(send(), "changed");
+    s.tmux(&["set-option", "-uw", "-t", &w, "@agent_prompt_nonce"]);
+    assert_eq!(send(), "changed");
+    assert_eq!(s.got("moved"), "");
+    set("aaaaaaaaaaaaaaaa");
+    assert_eq!(send(), "sent");
+    assert_eq!(s.got("moved"), "31");
 }
 
 /// CuaNotch drew a perm prompt; by the click it is a question (same

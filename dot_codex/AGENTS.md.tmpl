@@ -65,12 +65,20 @@ where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
 "**In-process or tab:** default to your own in-process subagents\n  (`collaboration.spawn_agent`).")
 
   (list
-"ask with the structured question tool (Claude Code:\n  `AskUserQuestion`), never buried in prose:"
-"ask with your structured question tool\n  (`request_user_input` or `request_user_input_async`, whichever is\n  listed), never buried in prose:")
+"decision only he can make, a blocker), run `agent-needs-you \"<what you\n  need, one line>\"` as your LAST tool call before ending the turn. It is\n  the ONLY way to raise NEEDS YOU while work is out: nothing reads your\n  closing text for questions. Don't run it for optional offers (\"want me\n  to also…?\") or status updates, or for a turn that ends with nothing\n  still out (that finish already notifies him)."
+"decision only he can make, a blocker), ask with `agent-ask` (next bullet)\n  before you end the turn: it raises NEEDS YOU while it waits, work out or\n  not, and nothing reads your closing text for questions. (Claude's\n  `agent-needs-you` knows only Claude sessions: don't run it.) Not for\n  optional offers (\"want me to also…?\") or status updates.")
 
   (list
-"- **Report % done (every agent).** `progress(pct, label)`:"
-"- **Report % done (every agent).** `progress(pct, label)`, the tmux MCP's\n  `mcp__tmux__progress` tool (in code mode:\n  `await tools.mcp__tmux__progress({pct: 40, label: \"running tests\"})`;\n  it may be deferred: find it in `ALL_TOOLS`):")
+"ask with the structured question tool (Claude Code:\n  `AskUserQuestion`), never buried in prose:"
+"ask with the `agent-ask` command in your\n  shell (`agent-ask --question \"…\" --option \"Label::consequence\" --option\n  …`; it raises your tab to NEEDS YOU, puts the question on his phone,\n  waits, and prints the label he chose; keep polling the session until it\n  exits: 0 answered, 3 no answer in time, 4 he typed to you\n  instead or it was withdrawn; `--help` has the\n  rest), never buried in prose. On 3,\n  don't pick for him: end your turn with the question and its options. How\n  to ask:")
+
+  (list
+"With work still out, `agent-needs-you` is still required for\n  him to see it."
+"With work still out it is the same command.")
+
+  (list
+"  By hand: `progress(pct, label)`:"
+"  By hand: `progress(pct, label)`, the tmux MCP's\n  `mcp__tmux__progress` tool (in code mode:\n  `await tools.mcp__tmux__progress({pct: 40, label: \"running tests\"})`;\n  it may be deferred: find it in `ALL_TOOLS`):")
 
   (list
 "  - **Subagent / workflow agent:** report YOUR task's % the same way; it is\n    relayed, never the CLI. A tab child reports on its own tab."
