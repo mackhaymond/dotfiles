@@ -366,6 +366,25 @@ class SnoozeOnAServer(ServerBase):
         self.write(hand)
         self.assertEqual(self.woken("proj", "", "hand", verb=("reopen",)), {"hand": hand["cmd"]})
 
+    def test_a_wake_marks_its_own_window_not_the_one_in_front(self):
+        # 2026-12-22: a wake opens its tab with -d, and its birth (`idle`, the
+        # name) landed on the space's current window instead.
+        self.t("new-session", "-d", "-s", "proj", "sleep 600")
+        front = self.windows("proj")[0].split()[0]
+        self.t("source-file", str(Path(__file__).resolve().parents[1] / "agent-birth.conf"))
+        self.recorder()
+        self.t("set-option", "-w", "-t", front, "@agent_state", "running")
+        self.t("set-option", "-w", "-t", front, "@agent_summary", "proj/Mine")
+        self.write(self.agent_entry("woke"))
+        self.run_script("wake", "woke")
+        [new] = {w.split()[0] for w in self.windows("proj")} - {front}
+        opt = lambda w, o: self.t("show", "-wqv", "-t", w, o)
+        self.assertEqual([opt(front, o) for o in ("@agent_state", "@agent_summary", "@agent_kind", "@agent_born")],
+                         ["running", "proj/Mine", "", ""])
+        self.assertEqual([opt(new, o) for o in ("@agent_state", "@agent_summary", "@agent_kind")], ["idle", "woke", "claude"])
+        self.assertRegex(opt(new, "@agent_born"), r"^\d+$")
+        self.assertRegex(opt(new, "@agent_since"), r"^\d+ idle$")
+
     def test_a_family_wake_sends_the_catch_up_to_its_root_only(self):
         self.t("new-session", "-d", "-s", "proj", "sleep 600")
         self.recorder()

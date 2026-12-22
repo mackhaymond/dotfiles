@@ -243,11 +243,11 @@ oc() { opencode "$@"; }
 if [[ -r $HOME/.config/tmux/scripts/claude-channels.sh ]] \
     && source "$HOME/.config/tmux/scripts/claude-channels.sh"; then
   claude() {
-    if claude_channels_wanted "$@"; then command claude "$CLAUDE_CHANNELS_ARG" "$@"
+    if claude_channels_wanted "$@"; then claude_launching; command claude "$CLAUDE_CHANNELS_ARG" "$@"
     else command claude "$@"; fi
   }
   abby() {
-    if claude_channels_wanted "$@"; then command abby "$CLAUDE_CHANNELS_ARG" "$@"
+    if claude_channels_wanted "$@"; then claude_launching; command abby "$CLAUDE_CHANNELS_ARG" "$@"
     else command abby "$@"; fi
   }
 fi

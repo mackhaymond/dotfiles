@@ -2452,10 +2452,23 @@ reopen_one() {
             esac
         fi ;;
     esac
+    # A WAKE opens it with -d, and then the rest of new-window's command list
+    # is about the space's CURRENT window, not the new one: until 2026-12-22 a
+    # snooze coming back stamped its name and `idle` on whatever tab was in
+    # front there. So its birth is a second call that names the window
+    # (`run-shell -C -t` does not hand its target on: a -t in each command).
+    local -a born=()
+    if [ -n "${quiet[*]-}" ] && [ -n "${birth[*]-}" ]; then born=("${birth[@]}"); birth=(); fi
     # ${a[@]+"${a[@]}"}: macOS's /bin/bash (3.2) calls an empty array unbound
     # under set -u.
     out=$(tmux new-window ${quiet[@]+"${quiet[@]}"} -P -F "#{window_id}${US}#{session_name}" "${where[@]}" -c "$cwd" \
         ${autostart[@]+"${autostart[@]}"} ${birth[@]+"${birth[@]}"} 2>/dev/null) || rc=$?
+    if [ -n "${born[*]-}" ] && [[ $out == @* ]]; then
+        local wid="${out%%"$US"*}" b
+        b=$(tmux show-options -gqv @agent_birth 2>/dev/null)
+        [ -z "$b" ] || printf '%s %s\n' "${b//set -w/set -t $wid -w}" "$tool" | tmux source-file - 2>/dev/null
+        case "$label" in ''|-*) ;; *) tmux set-option -w -t "$wid" @agent_summary "$label" 2>/dev/null ;; esac
+    fi
     # Said once the tab is there, and in the background: msg waits for the
     # "reopening …" toast (said_wait), and a restore never waits for a toast.
     [ "$rc" = 0 ] && [ -n "$moved" ] && { msg "$moved" </dev/null >/dev/null 2>&1 & }

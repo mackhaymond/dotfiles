@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""claude-trust [DIR]: Claude Code will not ask "Trust this
+folder?" (or "this repository?") in DIR (default: the current directory).
+
+Mack (2026-12-07, again 2026-12-22): "I want blanket approval everywhere".
+Claude Code has no switch for that (2.1.355). It records trust per folder, in
+~/.claude.json: projects[<folder>].hasTrustDialogAccepted. A trusted parent (`/`
+is) covers a plain folder, but NOT a git repo, which counts by its own root
+(a linked worktree by its MAIN repo's), nor a folder with .claude settings of
+its own. So what starts an interactive claude runs this first: the zsh
+claude() / abby() wrappers (claude-channels.sh's claude_launching), which every
+tab launcher goes through, and agent-spawn. (The reopen scripts don't: a
+session that ran in a folder was trusted there.) It marks the folders Claude may
+key on: DIR, its repo's root, and the main repo's root.
+
+Nothing is written when they are marked already (the usual case, ~40 ms).
+Else under Claude's own lock (proper-lockfile: mkdir FILE.lock), re-read, one
+atomic replace, mode kept. Never blocks or fails a launch: any trouble exits 0
+with a word on stderr, and at worst Claude asks.
+
+FILE: $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json
+(abby copies that one's trust at each launch).
+"""
+import json
+import os
+import sys
+import tempfile
+import time
+
+LOCK_WAIT = 2.0
+
+
+def keys_of(d):
+    """The folders Claude Code may look DIR's trust up under."""
+    d = os.path.realpath(d)
+    out = [d]
+    top = d
+    while not os.path.lexists(os.path.join(top, ".git")):
+        up = os.path.dirname(top)
+        if up == top:
+            return out
+        top = up
+    out.append(top)
+    git = os.path.join(top, ".git")
+    if os.path.isfile(git):     # a linked worktree (or a submodule, its own root)
+        try:
+            with open(git) as f:
+                gd = os.path.join(top, f.read().partition("gitdir:")[2].strip())
+            with open(os.path.join(gd, "commondir")) as f:
+                common = os.path.realpath(os.path.join(gd, f.read().strip()))
+            out.append(os.path.dirname(common) if os.path.basename(common) == ".git" else common)
+        except (OSError, UnicodeDecodeError):
+            pass
+    return list(dict.fromkeys(out))
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.setdefault("projects", {}), dict):
+        raise ValueError("not a Claude config")
+    return data
+
+
+def missing(data, keys):
+    def ok(v):
+        return isinstance(v, dict) and v.get("hasTrustDialogAccepted") is True
+    return [k for k in keys if not ok(data["projects"].get(k))]
+
+
+def trust(path, keys):
+    path = os.path.realpath(path)
+    if not missing(load(path), keys):
+        return
+    lock, end = path + ".lock", time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            if time.monotonic() > end:
+                raise OSError("%s is held" % lock)
+            time.sleep(0.05)
+    tmp = None
+    try:
+        data = load(path)
+        for k in missing(data, keys):
+            p = data["projects"].get(k)
+            data["projects"][k] = dict(p if isinstance(p, dict) else {}, hasTrustDialogAccepted=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude.json.trust-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            os.unlink(tmp)
+        os.rmdir(lock)
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~")
+    path = os.path.join(base, ".claude.json")
+    trust(path, keys_of(argv[0] if argv else os.getcwd()))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as e:      # never in a launch's way
+        print("claude-trust: %s" % e, file=sys.stderr)

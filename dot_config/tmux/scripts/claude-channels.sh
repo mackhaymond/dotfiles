@@ -71,3 +71,10 @@ claude_channels_wanted() {
     done
     return 0
 }
+
+# claude_launching: run just before an interactive claude starts here
+# (claude_channels_wanted said yes): no "Trust this folder?" question, in any
+# folder (claude-trust, whose header says why). Never fails, never prints.
+claude_launching() {
+    command claude-trust >/dev/null 2>&1 || :
+}
