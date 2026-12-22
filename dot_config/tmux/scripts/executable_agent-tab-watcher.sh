@@ -2034,7 +2034,7 @@ declare -A W_ASKFROM=() # @agent_ask_from: who asked (main or a routed codex sub
 declare -A W_KSTARTUP=() # @agent_kid_startup: NOT STARTED's mark (startup_check)
 declare -A W_PAUSED=() # @agent_paused: agent-pause.py's flag (docs/agent-pause.md)
 declare -A W_ASKBG=()  # @agent_ask_bg: the indicator's ASKS WHILE WORK IS OUT raise
-declare -A W_SEENAT=() W_ASKSEEN=() # @agent_seen_at / @agent_ask_seen: a raised ask's look writes once (see the discharge)
+declare -A W_ASKSEEN=() W_ASKID=() # @agent_ask_seen / @agent_ask_id: agent-ask's ask is only marked by a look, once (see the discharge)
 declare -A W_LIMIT=()  # @agent_limit: RATE-LIMITED AGENTS
 declare -A W_REC=()    # @agent_record: copilot's events.jsonl / agy's conversation db (COPILOT AND AGY)
 wins=()
@@ -2060,7 +2060,7 @@ ORIGIN_OPTS=(@agent_turn_origin @agent_turn_result @agent_prior_state @agent_pri
              @agent_prior_detail_kind @agent_prior_detail @agent_inbound @agent_inbound_seen
              @agent_for_user @agent_awaiting @agent_quiet @agent_bg_owner @agent_paused
              @agent_pause_voided @agent_turn_start @agent_limit @agent_limit_lifted
-             @agent_kids_hold @agent_turn_end @agent_reply_at @agent_spawn_result @agent_settle)
+             @agent_kids_hold @agent_turn_end @agent_reply_at @agent_spawn_result @agent_settle @agent_self_tab)
 # (@agent_turn_end / @agent_reply_at / @agent_spawn_result: EXTERNAL
 # SUBAGENTS, the indicator's option table; per session like the rest.
 # @agent_settle: THE SETTLE VERDICT, the indicator's, per turn.)
@@ -2653,7 +2653,7 @@ EOF
     # (kids_row's SHOW: a child the publisher calls needs-you asks).
     # @agent_ask_seen (a sanitized copy of a detail line) rides just before
     # @agent_detail: a raised ask's look writes once (the seen-it discharge).
-    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_asleep}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{@agent_bg_owner}${US}#{@agent_ask_from}${US}#{@agent_prompt_open}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
+    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_asleep}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{@agent_bg_owner}${US}#{@agent_ask_from}${US}#{@agent_prompt_open}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_id}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
         fail_streak=$((fail_streak + 1))
         { [ "$fail_streak" -ge "$FAIL_LIMIT" ] && server_gone; } && exit 0
         sleep "$POLL_SECONDS"
@@ -2677,14 +2677,14 @@ EOF
     # exits, exactly like any other window.
     W_SEEN=(); W_PID=(); W_STATE=(); W_WAC=(); W_SINCE=(); W_WF=(); W_CUA=(); W_ROLL=(); W_REC=(); W_SUM=(); W_DET=()
     W_DK=(); W_DTXT=(); W_SESS=(); W_IDX=(); W_NAME=(); W_AK=()
-    W_PEND=(); W_BORN=(); W_ASLEEP=(); W_PRIOR=(); W_QUIET=(); W_PAUSED=(); W_ASKBG=(); W_SEENAT=(); W_ASKSEEN=(); W_LIMIT=(); W_KHOLD=(); W_KPAR=(); W_KSINCE=(); S_SLOT=(); S_VIS=(); S_ELIG=()
+    W_PEND=(); W_BORN=(); W_ASLEEP=(); W_PRIOR=(); W_QUIET=(); W_PAUSED=(); W_ASKBG=(); W_ASKSEEN=(); W_ASKID=(); W_LIMIT=(); W_KHOLD=(); W_KPAR=(); W_KSINCE=(); S_SLOT=(); S_VIS=(); S_ELIG=()
     W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_BGOWN=(); W_ASKFROM=(); W_GATE=(); W_TSTART=(); W_KSTARTUP=()
     wins=()
     lim_due=""
     any_motion=0   # some window's published @agent_motion: the chip pulses
     as_seen=""     # the global @agent_status_down as read
     kids_reset
-    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born asleep prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend bgown askfrom gopen sess widx wname kask askseen dtxt summary; do
+    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born asleep prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend bgown askfrom gopen sess widx wname kask askid askseen dtxt summary; do
         case "$win" in @*) ;; *) continue ;; esac
         case "$tty" in /dev/?*) ;; *) continue ;; esac
         [ -n "$lim_due" ] || lim_due="$ldue"
@@ -2708,7 +2708,7 @@ EOF
             if [ -n "${state}${since}${wf_opt}${cua_opt}${roll}${rec}${akind}${dkind}${born}${asleep}${prior}${paused}${limit}${summary}${kpar}" ]; then
                 W_ASLEEP[$win]="$asleep"
                 W_PRIOR[$win]="$prior"; W_QUIET[$win]="$quiet"; W_PAUSED[$win]="$paused"
-                W_ASKBG[$win]="$askbg"; W_SEENAT[$win]="$kseen"; W_ASKSEEN[$win]="$askseen"; W_LIMIT[$win]="$limit"
+                W_ASKBG[$win]="$askbg"; W_ASKSEEN[$win]="$askseen"; W_ASKID[$win]="$askid"; W_LIMIT[$win]="$limit"
                 W_STATE[$win]="$state"; W_WAC[$win]="$wac"; W_SINCE[$win]="$since"
                 W_WF[$win]="$wf_opt"; W_CUA[$win]="$cua_opt"; W_ROLL[$win]="$roll"; W_REC[$win]="$rec"
                 W_SUM[$win]="$summary"; W_DET[$win]="${akind}${dkind}"; W_AK[$win]="$akind"
@@ -2854,22 +2854,14 @@ EOF
         # Each discharge is a cas_write (CONDITIONAL WRITES): it lands only
         # while the window still holds the state the tick read.
         pending="${W_PEND[$win]:-}"
-        # A RAISED ASK (needs-input + @agent_ask_bg; Mack's rule, 2026-12-05)
-        # is only MARKED seen by a look, once: ask_look 2 = already seen, as
-        # this tick read it - @agent_ask_seen holds the shown line (kind
-        # `ask`), else @agent_seen_at is at or past @agent_since - so a tab
-        # he sits on costs no viewed_now fork and no write per tick.
+        # A RAISED ASK (needs-input + @agent_ask_bg): a look ends it, below.
+        # agent-ask's own (@agent_ask_id) is only MARKED, once: ask_look 2 =
+        # marked already (@agent_ask_seen holds the shown line), so a tab he
+        # sits on costs no viewed_now fork and no write per tick.
         ask_look=0
-        if [ "$state" = needs-input ] && [ -n "${W_ASKBG[$win]:-}" ]; then
+        if [ "$state" = needs-input ] && [ -n "${W_ASKBG[$win]:-}" ] && [ -n "${W_ASKID[$win]:-}" ]; then
             ask_look=1
-            if [ "${W_DK[$win]:-}" = ask ]; then
-                [ "${W_ASKSEEN[$win]:-}" = "${W_DTXT[$win]:-}" ] && ask_look=2
-            else
-                a_e="${since%% *}"; a_s="${W_SEENAT[$win]:-}"
-                if [[ $a_e =~ ^[0-9]{1,18}$ && $a_s =~ ^[0-9]{1,18}$ ]] && [ "$((10#$a_s))" -ge "$((10#$a_e))" ]; then
-                    ask_look=2
-                fi
-            fi
+            [ "${W_ASKSEEN[$win]:-}" = "${W_DTXT[$win]:-}" ] && ask_look=2
         fi
         case "$state" in
             done|needs-input)
@@ -2881,19 +2873,24 @@ EOF
                     [ -n "${W_ASKBG[$win]:-}" ] && [ "${W_DK[$win]:-}" = ask ] \
                         && aseen="set-option -w -t $win -F @agent_ask_seen '#{@agent_detail}' ; "
                     if [ "$ask_look" = 1 ]; then
-                        # ASKS WHILE WORK IS OUT (the indicator's section;
-                        # clear-current's twin): a raised ask is Mack's to
-                        # answer by typing, work out or not. A look stamps
-                        # the shown line as @agent_ask_seen (copied
-                        # tmux-side) and @agent_seen_at, nothing else: the
-                        # state, its since, detail kind `ask`, @agent_ask_bg
-                        # and @agent_ask_from all stay. Notice posted, no
-                        # redraw. CuaNotch does NOT ack an input row by
-                        # this seen_at (TmuxSeen.swift tmuxTruthAcks acks
-                        # one only on idle/unset, or running for an ask).
-                        cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{!=:#{@agent_ask_bg},}}" \
+                        # agent-ask's: seen, still open (it waits for the
+                        # phone, and takes a moved state as withdrawn).
+                        cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{!=:#{@agent_ask_id},}}" \
                             "${aseen}set-option -w -t $win @agent_seen_at $tick_now" \
                             && state_moved=1
+                    elif [ "$state" = needs-input ] && [ -n "${W_ASKBG[$win]:-}" ]; then
+                        # ASKS WHILE WORK IS OUT (the indicator's section, A
+                        # LOOK; clear-current's twin): seen, so it ends, in
+                        # the state the window is really in - running while
+                        # work is out or a turn runs over it, else idle.
+                        ask_to=idle; ask_dk=""
+                        if [ -n "${W_WF[$win]:-}${W_BGOWN[$win]:-}" ] \
+                           || [ "$("$AS_BIN" get "$win" --field turn.open 2>/dev/null)" = 1 ]; then
+                            ask_to=running; ask_dk=" ; set-option -uw -t $win @agent_detail_kind"
+                        fi
+                        cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{!=:#{@agent_ask_bg},}}" \
+                            "${aseen}set-option -w -t $win @agent_state $ask_to ; set-option -w -t $win @agent_since '$tick_now $ask_to' ; set-option -w -t $win @agent_seen_at $tick_now ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg$ask_dk" \
+                            && [ "$state" = "$ask_to" ] && { changed=1; state_moved=1; }
                     elif [ "$state" = needs-input ]; then
                         # @agent_ask_from (the indicator's ASKER GATE) goes
                         # with the needs-input it described, as in set_state;

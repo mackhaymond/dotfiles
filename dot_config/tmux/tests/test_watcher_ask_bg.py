@@ -2,10 +2,9 @@
 OUT): needs-input + @agent_ask_bg.
 
   - the viewed-discharge (Mack Cmd-Tabs back to the tab) of a raised ask,
-    work out or not, only MARKS it seen (Mack's rule, 2026-12-05): ONE
-    guarded command list, the shown line kept as @agent_ask_seen and
-    @agent_seen_at E; state, since, kind, ask_bg and ask_from stay; later
-    ticks write nothing (no viewed_now fork either);
+    ENDS it (Mack, 2026-12-22) in ONE guarded command list: the shown line
+    kept as @agent_ask_seen, @agent_seen_at E, `running` with work out, else
+    idle. agent-ask's own (@agent_ask_id) is only marked, once;
   - a hook that moved the window first wins (CONDITIONAL WRITES);
   - its gear stays true for a background TASK (agent-bg-pending), which the
     watcher otherwise only asks about for `running`;
@@ -32,7 +31,19 @@ class WatcherAskBgTests(cw.WatcherConditionalWriteTests):
         locals()[_n] = None
     del _n
 
-    def test_seen_only_marks_a_raised_ask_in_one_guarded_write(self):
+    def test_a_look_ends_a_raised_ask(self):
+        for extra, want in (({"@agent_workflow": "1"}, "running"), ({"@agent_bg_owner": "user"}, "running"), ({}, "idle")):
+            self.make(dict(ASKED, **extra), viewed=True)
+            o = self.ticks(1)
+            self.assertEqual(o["@agent_state"], want, extra)
+            self.assertRegex(o["@agent_since"], r"^\d+ %s$" % want)
+            self.assertEqual(o["@agent_ask_seen"], "pick A or B")
+            self.assertRegex(o["@agent_seen_at"], r"^\d+$")
+            for gone in ("@agent_ask_bg", "@agent_ask_from", "@agent_pending"):
+                self.assertNotIn(gone, o, extra)
+
+    def test_a_look_only_marks_agent_asks_own_question_once(self):
+        ASKED = dict(globals()["ASKED"], **{"@agent_ask_id": "00ff"})
         for extra in ({"@agent_workflow": "1"}, {}):
             self.make(dict(ASKED, **extra), viewed=True)
             o = self.ticks(1)
@@ -47,7 +58,7 @@ class WatcherAskBgTests(cw.WatcherConditionalWriteTests):
             calls = [c for c in self.f.read()["calls"] if c[0] == "if-shell" and "@agent_seen_at" in c[-1]]
             self.assertEqual(len(calls), 1, calls)
             body = calls[0][-1]
-            self.assertIn("#{!=:#{@agent_ask_bg},}", calls[0][-2])
+            self.assertIn("#{!=:#{@agent_ask_id},}", calls[0][-2])
             for part in ("-F @agent_ask_seen '#{@agent_detail}'", "@agent_seen_at " + seen):
                 self.assertIn(part, body)
             for never in ("@agent_state", "@agent_since", "-uw"):
@@ -85,14 +96,12 @@ class WatcherAskBgTests(cw.WatcherConditionalWriteTests):
     def test_a_look_copies_only_an_ask(self):
         # @agent_ask_bg still set, but the detail is no longer the ask: the
         # look must not record it as a seen ask, on either branch.
-        # (Still a raised ask: only seen_at is stamped, ask_bg stays.)
-        for extra in ({"@agent_workflow": "1"}, {}):
+        for extra, want in (({"@agent_workflow": "1"}, "running"), ({}, "idle")):
             self.make(dict(ASKED, **{"@agent_detail_kind": "perm", "@agent_detail": "Bash make deploy"}, **extra),
                       viewed=True)
             o = self.ticks(1)
             self.assertNotIn("@agent_ask_seen", o, extra)
-            self.assertEqual(o["@agent_ask_bg"], "1", extra)
-            self.assertEqual(o["@agent_state"], "needs-input", extra)
+            self.assertEqual(o["@agent_state"], want, extra)
             self.assertRegex(o["@agent_seen_at"], r"^\d+$")
 
     def test_gc_drops_the_ask_options(self):

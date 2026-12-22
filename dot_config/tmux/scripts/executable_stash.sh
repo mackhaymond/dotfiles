@@ -3003,6 +3003,32 @@ do_check() {
     return "$DRY_RC"
 }
 
+# do_composer <win…>: is there unsent text in any agent pane of these windows?
+# Only that question (`check` stops at its first refusal, which may be another
+# one). 0 = none; 3 = yes or cannot tell, with the reason printed. For a
+# close that is not a park: settle.sh --stay.
+do_composer() {
+    local w pane pid tty dead ag rows st
+    [ $# -gt 0 ] || { echo "no tab to read"; return 3; }
+    for w in "$@"; do
+        rows=$(tmux list-panes -t "$w" -F "#{pane_id}${SEP}#{pane_pid}${SEP}#{pane_tty}${SEP}#{pane_dead}" 2>/dev/null)
+        [ -n "$rows" ] || { echo "can't read $w's panes"; return 3; }
+        while IFS="$SEP" read -r pane pid tty dead; do
+            [ "$dead" != 1 ] || continue
+            ag=$(pane_scan "$pid" "$tty" | awk -F '\t' '$1 == "agent" { print $2; exit }')
+            case "$ag" in
+                '') # A tab with an agent's state and none found: ps failed, or a
+                    # launcher pane_scan does not know. Asleep: really none.
+                    st=$(tmux display-message -p -t "$w" '#{?#{@agent_asleep},,#{@agent_state}}' 2>/dev/null) || st="?"
+                    [ -z "$st" ] || { echo "can't find the agent to read its composer"; return 3; } ;;
+                claude|abby) has_unsent_input "$pane" && { echo "unsent text in the agent's composer"; return 3; } ;;
+                *) foreign_unsent "$pane" "$ag" && { echo "$FOREIGN_WHY"; return 3; } ;;
+            esac
+        done <<<"$rows"
+    done
+    return 0
+}
+
 # fam_order <family rows> <win…>: the windows to park, in order: each named
 # family's members deepest and last-born first, its root last (so no parent
 # goes while a child of it is still on the bar); a window in no family as it
@@ -5260,6 +5286,7 @@ case "${1:-}" in
     stash)   shift; do_stash "${1:-}" ;;
     snooze)  shift; do_snooze "${1:-}" "${2:-}" ;;
     check)   shift; do_check "$@"; exit $? ;;
+    composer) shift; do_composer "$@"; exit $? ;;
     set-wake) shift; do_set_wake "$@" ;;
     wake)    shift; do_wake "$@" ;;
     unstash) shift; do_unstash "${1:-}" "${2:-}" ;;

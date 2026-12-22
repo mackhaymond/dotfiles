@@ -7,11 +7,10 @@ The contract (cua-notch 547f0e7, the orchestrator's pins):
     SIGTERMed at 300 ms; exit 0 raises at once;
   - EXPLICIT ONLY (2026-10-26): nothing else. No marker = the Stop stays
     `running` and the decider's full (model) mode is never run;
-  - a look at a raised ask (work out or not; Mack's rule, 2026-12-05) only
-    MARKS it seen: ONE guarded command list, the shown line kept as
-    @agent_ask_seen and @agent_seen_at E; state, since, detail kind,
-    @agent_ask_bg and @agent_ask_from stay, and a second look writes
-    nothing. Only Mack's typed prompt or a newer ask ends it;
+  - a look at a raised ask ENDS it (Mack, 2026-12-22): the shown line kept
+    as @agent_ask_seen, @agent_seen_at, and `running` while work is out or a
+    turn runs over it, else idle. agent-ask's own (@agent_ask_id) is only
+    marked seen, once;
   - a later Stop whose line equals @agent_ask_seen raises nothing; a real
     prompt from Mack (not a harness wake-up, not a peer) and a non-compact
     SessionStart unset @agent_ask_seen.
@@ -233,46 +232,45 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
     def look_list(self):
         return [l.split("\x1f") for l in self.argv_log.read_text().splitlines()] if self.argv_log.exists() else []
 
-    def test_a_look_only_marks_a_raised_ask_seen(self):
-        # Mack's rule, 2026-12-05: looking is not answering. Work out or not,
-        # a look (clear-current, as the focus hook calls it) stamps the shown
-        # line and @agent_seen_at in ONE guarded tmux call; the ask stays
-        # needs-input (kind ask, ask_bg, ask_from, since) until he types.
-        for wf in ("1", ""):
-            self.raise_by_marker("pick A or B")
-            if wf:
+    def fake_status(self, turn_open):
+        sn.write_exe(self.root / "agent-status", "#!/bin/sh\necho %d\n" % turn_open)
+        self.env["AGENT_STATUS_BIN"] = str(self.root / "agent-status")
+
+    def test_a_look_ends_a_raised_ask(self):
+        # (gear, the held Stop's owner, a turn running over it) -> the state
+        for wf, owner, turn, want in (("1", "user", 0, "running"), ("", "user", 0, "running"),
+                                      ("", "", 1, "running"), ("", "", 0, "idle")):
+            with self.subTest(wf=wf, owner=owner, turn=turn):
+                self.fake_status(turn)
+                self.raise_by_marker("pick A or B")
                 self.set_opt("@agent_workflow", wf)
-            since = self.opt("@agent_since")
-            if self.argv_log.exists():
-                self.argv_log.unlink()
-            self.env["TMUX_ARGV_LOG"] = str(self.argv_log)
-            self.clear_current()
-            self.raised("pick A or B")
-            self.assertEqual(self.opt("@agent_since"), since, wf)
-            seen = self.opt("@agent_seen_at")
-            sn.IndicatorNoticeTests.assert_recent_epoch(self, seen)
-            self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")
-            self.assertFalse(self.has_opt("@agent_pending"))
-            writes = [a for a in self.look_list() if any("@agent_seen_at" in x for x in a)
-                      and a[0] in ("if-shell", "set-option")]
-            self.assertEqual(len(writes), 1, writes)
-            self.assertEqual(writes[0][:2], ["if-shell", "-F"], writes)
-            for part in ("-F @agent_ask_seen '#{@agent_detail}'", "@agent_seen_at " + seen):
-                self.assertIn(part, writes[0][-1])
-            # A second look writes nothing at all.
-            self.argv_log.unlink()
-            self.clear_current()
-            self.assertEqual([a for a in self.look_list() if a[0] in ("set-option", "if-shell")], [])
-            self.raised("pick A or B")
-            self.assertEqual(self.opt("@agent_seen_at"), seen)
-            # Mack's own prompt answers it.
-            self.env.pop("TMUX_ARGV_LOG")
-            self.raw("running", payload("UserPromptSubmit", prompt="B", prompt_id="u" + wf))
-            self.assertEqual(self.state(), "running")
-            self.assertFalse(self.has_opt("@agent_ask_bg"))
-            self.assertFalse(self.has_opt("@agent_ask_seen"))
-            self.raw("clear", payload("SessionEnd", reason="other"))
-            self.set_opt("@agent_workflow", "")
+                self.set_opt("@agent_bg_owner", owner)
+                self.clear_current()
+                self.assertEqual(self.state(), want)
+                self.assertRegex(self.opt("@agent_since"), "^[0-9]+ %s$" % want)
+                self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")
+                sn.IndicatorNoticeTests.assert_recent_epoch(self, self.opt("@agent_seen_at"))
+                for gone in ("@agent_ask_bg", "@agent_ask_from", "@agent_pending"):
+                    self.assertFalse(self.has_opt(gone), gone)
+                # The same marker at the next Stop does not raise it again.
+                self.bg_pending(True)
+                self.stop(msg="still going", prompt_id="p1")
+                self.assertNotEqual(self.state(), "needs-input")
+                self.raw("clear", payload("SessionEnd", reason="other"))
+
+    def test_a_look_only_marks_agent_asks_own_question(self):
+        self.raise_by_marker("pick A or B")
+        self.set_opt("@agent_ask_id", "00ff")
+        since = self.opt("@agent_since")
+        self.clear_current()
+        self.raised("pick A or B")
+        self.assertEqual(self.opt("@agent_since"), since)
+        self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")
+        self.argv_log.unlink(missing_ok=True)
+        self.env["TMUX_ARGV_LOG"] = str(self.argv_log)
+        self.clear_current()
+        self.env.pop("TMUX_ARGV_LOG")
+        self.assertEqual([c for c in self.look_list() if c[0] in ("set-option", "if-shell")], [])
 
     def test_a_plain_gate_look_is_unchanged(self):
         self.start_turn()
@@ -304,26 +302,20 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.raw("running", payload("UserPromptSubmit", prompt="<task-notification>x</task-notification>",
                                     prompt_id="p2"))
         self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")   # not Mack replying
-        # (Seen is not answered: the open ask stands through all of it.)
-        since = self.opt("@agent_since")
         self.stop(prompt_id="p2")
-        self.raised("pick A or B")
+        self.not_raised()
         self.assertNotIn("full", self.calls())
         # Same text after the sanitiser (a quote, extra spaces): still seen,
-        # nothing re-raised (no new since).
+        # nothing re-raised.
         self.decider(m_rc=0, m_line='pick  "A" or B ')
         self.stop(prompt_id="p2")
-        self.raised("pick A or B")
-        self.assertEqual(self.opt("@agent_since"), since)
-        # A different question replaces it, as a new event (its own since),
-        # and a look marks THAT one seen.
-        time.sleep(1.1)
+        self.not_raised()
+        # A different question is a new one, and a look ends THAT one too.
         self.decider(m_rc=0, m_line="now pick C or D")
         self.stop(prompt_id="p2")
         self.raised("now pick C or D")
-        self.assertNotEqual(self.opt("@agent_since"), since)
         self.clear_current()
-        self.raised("now pick C or D")
+        self.not_raised()
         self.assertEqual(self.opt("@agent_ask_seen"), "now pick C or D")
 
     def test_a_subagent_hand_back_does_not_start_the_asks_turn(self):
@@ -390,8 +382,7 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.set_opt("@agent_detail_kind", "perm")   # not an ask any more
         self.set_opt("@agent_workflow", "1")
         self.clear_current()
-        self.assertEqual(self.state(), "needs-input")
-        self.assertEqual(self.opt("@agent_ask_bg"), "1")
+        self.assertEqual(self.state(), "running")
         self.assertFalse(self.has_opt("@agent_ask_seen"))
         sn.IndicatorNoticeTests.assert_recent_epoch(self, self.opt("@agent_seen_at"))
 
@@ -400,8 +391,8 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.set_opt("@agent_ask_bg", "1 3")
         self.set_opt("@agent_workflow", "1")
         self.clear_current()
-        self.assertEqual(self.state(), "needs-input")
-        self.assertEqual(self.opt("@agent_ask_bg"), "1 3")
+        self.assertEqual(self.state(), "running")
+        self.assertFalse(self.has_opt("@agent_ask_bg"))
         self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")
 
     def test_one_sanitiser_fork_and_no_extra_read_per_stop(self):
@@ -527,9 +518,14 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
             self.assertEqual(self.state(), "running" if out else "done", out)
             self.assertFalse(self.has_opt("@agent_ask_bg"), out)
             self.assertFalse(self.has_opt("@agent_ask_from"), out)
-            self.assertFalse(self.has_opt("@agent_ask_seen"), out)
             self.assertNotEqual(self.opt("@agent_detail_kind"), "ask", out)
             self.assertEqual(self.opt("@agent_turn_result"), "s3 loud")
+            # A NEW question in a turn like that one still raises.
+            self.bg_pending(True)
+            self.decider(m_rc=0, m_line="now pick C or D")
+            self.raw("done", payload("Stop", last_assistant_message="m", prompt_id="s4",
+                                     transcript_path=self.split_transcript("s4", "and?")))
+            self.raised("now pick C or D")
             sn.IndicatorNoticeTests.assert_recent_epoch(self, self.opt("@agent_turn_start"))
             self.raw("clear", payload("SessionEnd", reason="other"))
 
@@ -563,13 +559,11 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
                                input=payload("Stop", last_assistant_message="m", prompt_id="w1"), env=env,
                                timeout=15)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.raised("now pick C or D")
+            self.assertEqual(self.state(), "running" if out else "idle")
+            self.assertFalse(self.has_opt("@agent_ask_bg"), out)
             self.assertEqual(self.opt("@agent_ask_seen"), "now pick C or D", out)
             self.assertFalse(self.has_opt("@agent_held_detail"), out)
             sn.IndicatorNoticeTests.assert_recent_epoch(self, self.opt("@agent_seen_at"))
-            # Seen already: a look writes nothing more.
-            self.clear_current()
-            self.assertEqual(self.opt("@agent_ask_seen"), "now pick C or D")
             self.raw("clear", payload("SessionEnd", reason="other"))
             self.bg_pending(True)
 
@@ -577,22 +571,9 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         for name, prompt in self.WAKEUPS[1:]:
             self.raise_by_marker("pick A or B")
             self.clear_current()
-            self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B")
-            seen = self.opt("@agent_seen_at")
             self.wake(name, prompt, "w1")
-            self.raised("pick A or B")
+            self.assertEqual(self.state(), "running", name)
             self.assertEqual(self.opt("@agent_ask_seen"), "pick A or B", name)
-            # So the next look does not mark the ask seen again. (A verified
-            # peer's turn saved the needs-input as its prior: the look's
-            # own prior downgrade may still stamp seen_at, once.)
-            if self.argv_log.exists():
-                self.argv_log.unlink()
-            self.env["TMUX_ARGV_LOG"] = str(self.argv_log)
-            self.clear_current()
-            self.env.pop("TMUX_ARGV_LOG")
-            self.assertEqual([a for a in self.look_list() if a[0] == "if-shell"
-                              or (a[0] == "set-option" and "@agent_ask_seen" in a)], [], name)
-            self.raised("pick A or B")
             self.raw("clear", payload("SessionEnd", reason="other"))
 
     def test_a_pause_and_resume_keep_the_ask(self):

@@ -37,8 +37,8 @@ CHEZMOI = Path(SOURCE).resolve().parents[3]
 COPILOT_HOOKS = CHEZMOI / "private_dot_copilot/hooks/tmux-agent.json"
 AGY_PLUGIN = CHEZMOI / "dot_gemini/config/plugins/tmux-agent"
 
-# test_codex_indicator's FAKE_PS (FAKE_PS_COMM relabels `ps -axo
-# pid=,ppid=,comm=`), plus the hook's single-pid looks at its own agent:
+# test_codex_indicator's FAKE_PS (FAKE_PS_COMM relabels `ps -o
+# ppid=,comm= -p PID`), plus the hook's single-pid looks at its own agent:
 # FAKE_PS_SELF="pid|tty|args" answers `-o tty=,comm=` and `-o args=` for pid.
 FAKE_PS = r'''#!/usr/bin/env python3
 import os,subprocess,sys
@@ -51,12 +51,12 @@ if me and '-p' in a and '-o' in a:
         fmt=a[a.index('-o')+1]
         if fmt=='tty=,comm=': print(tty, args.split()[0]); sys.exit(0)
         if fmt=='args=': print(args); sys.exit(0)
-if a!=['-axo','pid=,ppid=,comm=']: os.execv('/bin/ps',['ps']+a)
+if a[:3]!=['-o','ppid=,comm=','-p']: os.execv('/bin/ps',['ps']+a)
 relabel=dict(x.split(':',1) for x in os.environ.get('FAKE_PS_COMM','').split(',') if x)
-out=subprocess.run(['/bin/ps']+a,capture_output=True,text=True).stdout
-for line in out.splitlines():
-    pid,ppid,comm=(line.split(None,2)+['',''])[:3]
-    print(pid,ppid,relabel.get(pid,comm))
+r=subprocess.run(['/bin/ps']+a,capture_output=True,text=True)
+if r.returncode: sys.exit(r.returncode)
+ppid,comm=(r.stdout.split(None,1)+[''])[:2]
+print(ppid,relabel.get(a[3],comm.strip()))
 '''
 
 

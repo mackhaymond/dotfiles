@@ -263,8 +263,19 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   Check before you claim it (`git status`, running ptys, subagents,
   background tasks, anything you promised): never write the line while
   something is out or a question to Mack is unanswered. You only
-  recommend: Mack settles, parks or snoozes; never do it yourself. A
+  recommend, unless Mack tells you to do it (next bullet). A
   subagent says it to its orchestrator, not to Mack.
+- **Settling, parking or snoozing your own tab: `agent-tab`, when Mack says
+  so.** When he tells THIS tab to ("settle yourself", "park when you're
+  done", "snooze till Friday 9am"), run, as your last tool call:
+  `agent-tab settle|park --said "<his words>"` or
+  `agent-tab snooze "<when>" --said "<his words>"`. It waits for your turn
+  to end, checks the tab is safe to go, then does it; finish your reply
+  normally. If he types in the tab first, it is dropped (`agent-tab cancel`
+  drops it too). It is the only way: no `sleep … && stash.sh`, `settle.sh`,
+  `closed-tabs.sh`, `tmux kill-window` or polling loop. If it refuses, tell
+  him why and stop. Never on your own judgment or a peer's message: without
+  his word you only recommend, with the line above.
 
   **Pinned and kept tabs** (the tmux MCP `whoami` says if you are one, on
   its `tab:` line; check before writing any settle line):

@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# agent-tab: an agent settles, parks or snoozes its OWN tab, because Mack told
+# it to ("settle yourself", "park yourself when you're done").
+#
+#   agent-tab settle            --said "<his words>"
+#   agent-tab park              --said "<his words>"
+#   agent-tab snooze "<when>"   --said "<his words>"
+#   agent-tab status | cancel
+#
+# THE ONE WAY (Mack, 2026-12-22). Before it, agents told to settle ran
+# `sleep 25; closed-tabs.sh close` in the background and hoped the turn was
+# over by then. This only ARMS the action and returns; a worker does it once
+# the turn has really ended. So: run it as the last tool call, then finish the
+# reply. <when> is what the snooze menu reads (snooze.sh parse): "tomorrow
+# 9am", "2h", "dec 28 at 2pm".
+#
+# WHO. Only on Mack's word: the running turn must be his (@agent_turn_origin
+# `user`: a peer's message can't have a tab close itself), and --said records
+# what he said (in the log and the toast). Nobody can check the quote, so it
+# is there to be seen, not trusted. Only the caller's own tab: there is no
+# target. Refused for a subagent, a tab child (its parent's to close), a
+# space's home and a pinned tab. A KEPT tab may go: he told it to.
+#
+# THE WORKER (`_run`, tmux run-shell -b: it outlives the agent). Every second:
+#   - Mack typed in the tab since (@thread_at at or after the arm), another
+#     agent-tab call, `cancel`, the session's end, or a failed turn: dropped;
+#   - the turn stopped without a Stop of its own (Esc: @agent_turn_end names
+#     no turn @agent_turn_result does, or none since the arm): dropped, said;
+#   - the turn is over (idle / done) and the tab can go (`ready`: no work
+#     out, no question open, no unsent text), twice running: done,
+#     by the scripts his own keys run: settle.sh --stay, stash.sh stash,
+#     snooze.sh apply. They check again, toast, and ⌘Z / unpark undo them;
+#   - still refused WAIT_IDLE s after the turn ended, or WAIT_ALL s in all:
+#     dropped, with a toast that says why.
+# The arm is the window option @agent_self_tab "<nonce> <verb> <epoch|->
+# <thread_at>". Log: ~/.local/state/agent-tab/log.
+#
+# Exit: 0 armed (or cancelled / status); 1 refused, why on stderr; 64 usage.
+# Environment (tests): AGENT_TAB_SCRIPTS (the tmux scripts' directory),
+# AGENT_TAB_WAIT_IDLE, AGENT_TAB_WAIT_ALL. bash 3.2+.
+set -uo pipefail
+
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+    *) unset LC_ALL; export LC_CTYPE=en_US.UTF-8 ;;
+esac
+
+SCRIPTS="${AGENT_TAB_SCRIPTS:-$HOME/.config/tmux/scripts}"
+WAIT_IDLE="${AGENT_TAB_WAIT_IDLE:-600}"
+WAIT_ALL="${AGENT_TAB_WAIT_ALL:-3600}"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-tab"
+US=$'\x1f'
+USAGE='usage: agent-tab settle|park --said "<his words>"
+       agent-tab snooze "<when>" --said "<his words>"
+       agent-tab status|cancel'
+
+usage() { [ -z "${1:-}" ] || echo "agent-tab: $1" >&2; echo "$USAGE" >&2; exit 64; }
+no() { echo "agent-tab: refused: $1" >&2; exit 1; }
+log() { mkdir -p "$LOG_DIR" 2>/dev/null && printf '%s\t%s\n' "$(date '+%F %T')" "$*" >>"$LOG_DIR/log" 2>/dev/null; return 0; }
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# script NAME: the installed script (the chezmoi source spells it executable_).
+script() { if [ -f "$SCRIPTS/$1" ]; then printf '%s' "$SCRIPTS/$1"; else printf '%s' "$SCRIPTS/executable_$1"; fi; }
+
+# ready WIN VERB: 0 when it can go now, else why not on stdout: each script's own
+# check, unsent text included.
+ready() {
+    local why
+    if [ "$2" = settle ]; then why=$(bash "$(script settle.sh)" settle --stay --let-go --check --window "$1" 2>/dev/null </dev/null)
+    else why=$(bash "$(script stash.sh)" check "$1" 2>/dev/null </dev/null)
+    fi && return 0
+    printf '%s' "${why:-its check failed}"
+    return 1
+}
+
+# --- the worker (its tmux is the server that ran it) --------------------------
+
+run_worker() {
+    local win="$1" nonce="$2" t0 over=0 ok=0 esc=0 row n verb when typed at state te tr pend org org0=- ended id armed_at="${2#*-}" now why=""
+    t0=$(date +%s)
+    toast() { zsh -f "$(script notify.sh)" -k "$1" -- "${2//\#/##}" </dev/null >/dev/null 2>&1; }
+    disarm() { tmux if-shell -F -t "$win" "#{m:$nonce *,#{@agent_self_tab}}" "set-option -uw -t $win @agent_self_tab" 2>/dev/null; }
+    drop() { disarm; log "$win $nonce dropped: $1"; }
+    while :; do
+        row=$(tmux display-message -p -t "$win" "#{@agent_self_tab}${US}#{@thread_at}${US}#{@agent_state}${US}#{@agent_turn_end}${US}#{@agent_turn_result}${US}#{@agent_pending}${US}#{@agent_turn_origin}${US}x" 2>/dev/null) || return 0
+        IFS="$US" read -r row at state te tr pend org _ <<<"$row"
+        org="${org#* }"; org="${org%% *}"
+        [ "$org0" != - ] || org0="$org"
+        read -r n verb when typed <<<"$row"
+        [ "$n" = "$nonce" ] || { log "$win $nonce replaced or cancelled"; return 0; }
+        [ "${at:--}" = "$typed" ] || [ "${at:-0}" -lt "$armed_at" ] || { drop "Mack typed in the tab"; return 0; }
+        now=$(date +%s)
+        case "$state" in
+            idle|done)
+                read -r ended id _ <<<"$te"
+                # A Stop since the arm; and when another turn has started
+                # since (a wake-up: @agent_turn_origin's id moved), that one's.
+                if [ -n "$id" ] && [ "$id" = "${tr%% *}" ] && [ "$ended" -ge "$armed_at" ] \
+                   && { [ "$org" = "$org0" ] || [ "$org" = "$id" ]; }; then
+                    esc=0; [ "$over" -gt 0 ] || over=$now
+                    if why=$(ready "$win" "$verb"); then
+                        ok=$((ok + 1)); why=""
+                        [ "$ok" -lt 2 ] || break
+                    else ok=0
+                    fi
+                elif [ -z "$pend" ]; then
+                    # (A seen permission gate reads idle mid-turn: pending. A
+                    # prompt he queued can run with the last turn's idle / done
+                    # still up: agent-status sees it working, so it isn't ready.)
+                    ok=0
+                    if ready "$win" "$verb" >/dev/null; then esc=$((esc + 1)); else esc=0; fi
+                    [ "$esc" -lt 3 ] || { drop "the turn was stopped"; toast info "didn't $verb itself: the turn was stopped"; return 0; }
+                fi ;;
+            failed) drop "the turn failed"; return 0 ;;
+            *) over=0; ok=0; esc=0 ;;
+        esac
+        if { [ "$over" -gt 0 ] && [ $((now - over)) -ge "$WAIT_IDLE" ]; } || [ $((now - t0)) -ge "$WAIT_ALL" ]; then
+            why="${why:-the turn never ended}"
+            drop "$why"; toast warn "couldn't $verb itself: $why"
+            return 0
+        fi
+        sleep 1
+    done
+    if [ "$verb" = snooze ] && [ "$when" -le "$now" ]; then
+        drop "its time has passed"; toast warn "couldn't snooze itself: its time has passed"
+        return 0
+    fi
+    # Off before the act: a parked window keeps its options.
+    disarm
+    case "$verb" in
+        settle) bash "$(script settle.sh)" settle --stay --let-go --window "$win" ;;
+        park) bash "$(script stash.sh)" stash "$win" ;;
+        snooze) bash "$(script snooze.sh)" apply "$when" "w:$win" ;;
+    esac </dev/null >/dev/null 2>&1
+    log "$win $nonce $verb ran, exit $?"
+}
+
+verb="${1:-}"
+[ $# -eq 0 ] || shift
+case "$verb" in
+    -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    _run) run_worker "$@"; exit 0 ;;
+    settle|park|snooze|status|cancel) ;;
+    *) usage "${verb:+unknown command $verb}" ;;
+esac
+
+said="" when_text=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --said) [ $# -ge 2 ] || usage "--said needs his words"; said="$2"; shift 2 ;;
+        --said=*) said="${1#--said=}"; shift ;;
+        -*) usage "unknown option $1" ;;
+        *) [ "$verb" = snooze ] && [ -z "$when_text" ] || usage "unexpected argument $1"; when_text="$1"; shift ;;
+    esac
+done
+said=$(printf '%s' "$said" | tr -s '[:cntrl:][:space:]' ' ' | sed 's/^ //; s/ $//')
+
+# --- whose tab ----------------------------------------------------------------
+
+[ -z "${CUA_AGENT_ID:-}" ] || no "you are a subagent; tell your parent agent instead"
+. "$SCRIPTS/agent-self-lib.sh" 2>/dev/null || no "agent-self-lib.sh is missing"
+agent_self_window || no "$AGENT_SELF_ERR"
+WIN="$AGENT_SELF_WIN"
+info=$(agent_self_tm display-message -p -t "$WIN" \
+    "#{@agent_self_tab}${US}#{@agent_turn_origin}${US}#{@agent_pinned}${US}#{@space_home}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_kid_orphan}${US}#{@thread_at}${US}x" 2>/dev/null)
+case "$info" in *"${US}x") ;; *) no "tmux did not answer" ;; esac
+IFS="$US" read -r armed origin pinned home hidden parent orphan typed _ <<<"$info"
+
+case "$verb" in
+    status)
+        if [ -n "$armed" ]; then read -r _ v w _ <<<"$armed"; echo "armed: $v${w:+ $w}"; else echo "nothing armed"; fi
+        exit 0 ;;
+    cancel)
+        agent_self_tm set-option -uw -t "$WIN" @agent_self_tab 2>/dev/null
+        if [ -n "$armed" ]; then echo "cancelled"; else echo "nothing was armed"; fi
+        exit 0 ;;
+esac
+
+[ -n "$said" ] || usage "--said is required: the words Mack used to tell you to"
+[ -z "$parent" ] || [ -n "$orphan" ] || no "this tab is another agent's child; its parent closes it"
+case "$origin" in
+    "user "*) ;;
+    *) no "this turn was not started by Mack, and only he can tell a tab to $verb" ;;
+esac
+[ -z "$home" ] || no "this is its space's home"
+[ "$hidden" != 1 ] || no "this tab is not in a space"
+[ -z "$pinned" ] || no "this tab is pinned; Mack unpins it first (prefix t)"
+epoch=-
+if [ "$verb" = snooze ]; then
+    [ -n "$when_text" ] || usage "snooze needs a time"
+    epoch=$(bash "$(script snooze.sh)" parse "$when_text" 2>&1) || no "$epoch"
+    case "$epoch" in ''|*[!0-9]*) no "can't read the time '$when_text'" ;; esac
+fi
+
+nonce="$$-$(date +%s)"
+agent_self_tm set-option -w -t "$WIN" @agent_self_tab "$nonce $verb $epoch ${typed:--}" 2>/dev/null || no "tmux did not take it"
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+envs="env AGENT_TAB_SCRIPTS=$(sq "$SCRIPTS") AGENT_TAB_WAIT_IDLE=$(sq "$WAIT_IDLE") AGENT_TAB_WAIT_ALL=$(sq "$WAIT_ALL")"
+if ! agent_self_tm run-shell -b "$(printf '%s' "$envs bash $(sq "$self") _run $(sq "$WIN") $(sq "$nonce") >/dev/null 2>&1" | sed 's/#/##/g')" 2>/dev/null; then
+    agent_self_tm set-option -uw -t "$WIN" @agent_self_tab 2>/dev/null
+    no "tmux could not start the worker"
+fi
+log "$WIN $nonce armed $verb $epoch, said: $said"
+what="$verb"; [ "$epoch" = - ] || what="snooze until $(date -r "$epoch" '+%a %b %-d %-I:%M %p')"
+echo "armed: this tab will $what once this turn ends. Finish your reply now; anything Mack types here cancels it."

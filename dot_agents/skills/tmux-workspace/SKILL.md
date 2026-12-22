@@ -219,7 +219,7 @@ parked. It has no letter, isn't messageable, and isn't listed by
 | "shell 2 in cua-notch", `cua-notch:2` | 2nd non-agent window of cua-notch, home being the 1st (the ordinal form; Mack usually says the letter) | tmux MCP pane `"cua-notch:2"` (`tmux://cua-notch:2/<handle>`); CLI: recipe **shell N** |
 | "my shell", "the shell I'm in" | the window their client shows, if it's a shell | recipe **where is Mack** |
 | "it's in needs-you", "it's waiting on me" | state `needs-input`/`failed`/`done` | `agent-jump.sh list` |
-| "park it", "stash it" | prefix H on that tab (or right-click it in the sidebar) | they do it; you don't, unless asked |
+| "park it", "stash it" | prefix H on that tab (or right-click it in the sidebar) | they do it. When Mack tells YOU to settle, park or snooze your own tab: `agent-tab settle\|park\|snooze "<when>" --said "<his words>"`, nothing else |
 | "unpark", "bring it back" | prefix h (picker), or the sidebar's PARKED section | `stash.sh list` shows what's parked |
 | "it's asleep", "D is sleeping", the 󰒲 on a row | its agent process was ended to save memory; the tab is still agent D (`@agent_asleep` set, state `idle`) | `tmux show -wqv -t <win> @agent_asleep`; `agent-sleep.sh list` lists them all |
 | "sleep it", "put D to sleep" | ⌥W `,` on that tab | when he asks you to: `agent-sleep.sh sleep @W --force-idle` (exit 3 = refused, the reason on stdout) |
@@ -429,6 +429,9 @@ catches tmux drift; WezTerm, Karabiner and menu keys have no check.
   own. That covers `kill-window`, `kill-session`, `rename-session`,
   `move-window`, `stash.sh` and `space.sh close`. Spaces and their homes are
   Mack's, and the registry follows renames.
+- Settle, park or snooze your OWN tab any way but `agent-tab`, and only when
+  Mack told this tab to. A background `sleep` plus `stash.sh`, `settle.sh` or
+  `closed-tabs.sh` guesses when the turn ends and skips the checks.
 - Sleep or wake another agent's tab (`agent-sleep.sh sleep|wake`) unless
   Mack asked for that tab. Never unset `@agent_asleep` or kill a sleep
   viewer by hand: the wake path does both, and a bare unset leaves a tab

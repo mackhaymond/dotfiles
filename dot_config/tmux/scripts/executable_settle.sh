@@ -18,6 +18,14 @@
 #       state is read again right before the close, so an agent that just
 #       took a message is not killed mid-turn. WINDOW_ID defaults to the
 #       client's current window (the binding passes #{window_id}).
+#   settle.sh settle --stay --window WINDOW_ID [--let-go] [--check]
+#       An agent's own tab, settled because Mack told it to (~/.local/bin/
+#       agent-tab). The same checks and close, but no client is moved on to a
+#       returned tab (he may be anywhere) and no menu asks: what would ask is
+#       refused, a kept tab unless --let-go. Unsent text in it, or in a
+#       subagent tab closing with it, refuses too (here he did not press the
+#       key himself). --check only asks: status 3 and the reason on stdout
+#       when it would refuse, silent and 0 when not.
 #   settle.sh next --client CLIENT
 #       ⌥W .: jump to the next RETURNED agent, one that finished and has not
 #       been looked at (state `done`), oldest first: the `done` rows of
@@ -60,7 +68,8 @@
 # kept.sh's own `unkeep` (pins.json sync, the notice, tick-next; its toast
 # silenced by --print), so a refused settle never drops the keep. Only
 # Mack's key in that menu passes --let-go. The menu cannot open (the client
-# is gone): `settle: kept · prefix T lets it go`.
+# is gone): `settle: kept · prefix T lets it go`. (agent-tab passes --let-go
+# too: Mack told that very tab to settle.)
 #
 # A SHELL settles too (Mack, 2026-12-12: "same settle keys should apply to
 # shells as well"): a tab of a space with no @agent_state and no agent-status
@@ -121,6 +130,7 @@ sibling() {
     printf '%s\n' "$HOME/.config/tmux/scripts/$1.sh"
 }
 CLOSED_TABS_SH="${CLOSED_TABS_SH:-$(sibling closed-tabs)}"
+STASH_SH="${STASH_SH:-$(sibling stash)}"
 AGENT_JUMP_SH="${AGENT_JUMP_SH:-$(sibling agent-jump)}"
 KEPT_SH="${KEPT_SH:-$(sibling kept)}"
 # inbox_view / inbox_land (the INBOX view's landing, below).
@@ -139,7 +149,7 @@ BUSY_TMUX="$TMUX_BIN"
 
 mode="${1:-}"
 [ $# -gt 0 ] && shift
-client="" win="" except="" let_go=0 anyway=0
+client="" win="" except="" let_go=0 anyway=0 stay=0 check=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --client) client="${2:-}"; shift 2 || break ;;
@@ -147,6 +157,8 @@ while [ $# -gt 0 ]; do
         --except) except="${2:-}"; shift 2 || break ;;
         --let-go) let_go=1; shift ;;
         --anyway) anyway=1; shift ;;
+        --stay) stay=1; shift ;;
+        --check) check=1; shift ;;
         *) echo "settle.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -240,6 +252,19 @@ $1 safe_to_close") || { echo "agent-status unavailable"; return; }
     fi
 }
 
+# family_ids WIN: WIN and the subagent tabs that close with it.
+family_ids() {
+    printf '%s\n' "$1"
+    bash "$CLOSED_TABS_SH" family "$1" 2>/dev/null </dev/null | awk -F '\t' -v w="$1" '$1 ~ /^@[0-9]+$/ && $1 != w { print $1 }'
+}
+# unsent WIN: why the composers of that family say no (empty: none does).
+unsent() {
+    local out
+    # shellcheck disable=SC2046  # window ids: no spaces, no globs
+    out=$(bash "$STASH_SH" composer $(family_ids "$1") 2>/dev/null </dev/null) && return 0
+    printf '%s\n' "${out:-can't read the agent's composer}"
+}
+
 # sq: one shell word; tq: one double-quoted tmux word (kept.sh's own).
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 tq() {
@@ -308,7 +333,7 @@ refuse() {
 # the last look and the close take a second or two): cleared on every refusal
 # (refuse), before a question is put to him, and at the end.
 do_settle() {
-    [ -n "$client" ] || { echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go]" >&2; exit 2; }
+    [ -n "$client" ] || { [ "$stay" = 1 ] && [ -n "$win" ]; } || { echo "usage: settle.sh settle --client CLIENT [--window WINDOW_ID] [--let-go]" >&2; exit 2; }
     if [ -z "$win" ]; then
         client_where || exit 0
         win="$cur_win"
@@ -320,7 +345,7 @@ do_settle() {
     if [ -z "$wid" ] || [ "$wid" != "$win" ]; then
         say warn "settle: that tab is gone"; exit 0
     fi
-    busy_mark settling "$wid"
+    [ "$check" = 1 ] || busy_mark settling "$wid"
     local why=""
     if [ "$hidden" = 1 ]; then why="not a space"
     elif [ -n "$home" ]; then why="home"
@@ -341,14 +366,20 @@ do_settle() {
             elif [[ "$panes" =~ ^[0-9]+$ ]] && [ "$panes" -gt 1 ]; then why="split tab · close it the usual way"
             elif [ -n "$kept" ] && [ "$let_go" = 0 ]; then
                 busy_clear "$wid"
-                ask_menu "$wid" "Kept: $label" "Let it go and settle" --let-go && exit 0
+                [ "$stay" = 0 ] && ask_menu "$wid" "Kept: $label" "Let it go and settle" --let-go && exit 0
                 why="kept · prefix T lets it go"
             elif [ -n "$running" ] && [ "$anyway" = 0 ]; then
                 busy_clear "$wid"
-                ask_menu "$wid" "Running: $running" "Settle anyway" --anyway && exit 0
+                [ "$stay" = 0 ] && ask_menu "$wid" "Running: $running" "Settle anyway" --anyway && exit 0
                 why="running $running · ⌘W closes it"
             fi
         fi
+    fi
+    [ -n "$why" ] || [ "$stay" = 0 ] || why=$(unsent "$wid")
+    if [ "$check" = 1 ]; then
+        busy_clear "$wid"
+        [ -z "$why" ] || { printf '%s\n' "$why"; exit 3; }
+        exit 0
     fi
     [ -z "$why" ] || refuse warn "settle: $why"
 
@@ -357,7 +388,7 @@ do_settle() {
     # after it could pull the client back from wherever Mack went meanwhile.
     # Nothing returned: close in place and tmux lands the client.
     local moved=0 now_id now_pinned now_kept now_state now_cmd now_pid now_run
-    go_next "$wid" && moved=1
+    [ "$stay" = 0 ] && go_next "$wid" && moved=1
     # The last look: an idle agent that just took a message (or a workflow,
     # a pause, a busy subagent) is not killed mid-turn; nor a tab pinned or
     # kept meanwhile (a keep only --let-go, Mack's answer, lets go); nor a
@@ -378,12 +409,13 @@ do_settle() {
         elif [ -n "$now_kept" ] && [ "$let_go" = 0 ]; then why="kept · prefix T lets it go"
         fi
     fi
+    [ -n "$why" ] || [ "$stay" = 0 ] || why=$(unsent "$wid")
     [ -z "$why" ] || refuse warn "settle: $why · not closed"
     # --let-go: every check passed again, so the keep goes now (kept.sh's
     # own unkeep: pins.json, the notice, tick-next), never before.
     if [ -n "$now_kept" ]; then
         KEPT_TMUX_BIN="${KEPT_TMUX_BIN:-${SETTLE_TMUX_BIN:-}}" \
-            bash "$KEPT_SH" unkeep "$wid" --client "$client" --print </dev/null >/dev/null 2>&1
+            bash "$KEPT_SH" unkeep "$wid" ${client:+--client "$client"} --print </dev/null >/dev/null 2>&1
         if [ -n "$(t display-message -p -t "$wid" '#{@agent_kept}' 2>/dev/null)" ]; then
             refuse error "settle: couldn't let $label go · not closed"
         fi

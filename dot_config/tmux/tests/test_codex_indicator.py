@@ -121,17 +121,18 @@ if r.returncode or not r.stdout.strip(): sys.exit(1)
 open(out,'w').write(r.stdout)
 '''
 # The real ps and stat, logging their argv (one line per call) to
-# $FAKE_FORK_LOG. ps's process-table listing (the nested_agent walk) can
+# $FAKE_FORK_LOG. ps's one-ancestor look (the nested_agent walk) can
 # relabel comms: $FAKE_PS_COMM = "pid:comm,pid:comm".
 FAKE_PS = r'''#!/usr/bin/env python3
 import os,subprocess,sys
-with open(os.environ['FAKE_FORK_LOG'],'a') as f: f.write('ps '+' '.join(sys.argv[1:])+'\n')
-if sys.argv[1:]!=['-axo','pid=,ppid=,comm=']: os.execv('/bin/ps',['ps']+sys.argv[1:])
+a=sys.argv[1:]
+with open(os.environ['FAKE_FORK_LOG'],'a') as f: f.write('ps '+' '.join(a)+'\n')
+if a[:3]!=['-o','ppid=,comm=','-p']: os.execv('/bin/ps',['ps']+a)
 relabel=dict(x.split(':',1) for x in os.environ.get('FAKE_PS_COMM','').split(',') if x)
-out=subprocess.run(['/bin/ps']+sys.argv[1:],capture_output=True,text=True).stdout
-for line in out.splitlines():
- pid,ppid,comm=(line.split(None,2)+['',''])[:3]
- print(pid,ppid,relabel.get(pid,comm))
+r=subprocess.run(['/bin/ps']+a,capture_output=True,text=True)
+if r.returncode: sys.exit(r.returncode)
+ppid,comm=(r.stdout.split(None,1)+[''])[:2]
+print(ppid,relabel.get(a[3],comm.strip()))
 '''
 FAKE_STAT = r'''#!/bin/sh
 echo "stat $*" >> "$FAKE_FORK_LOG"
