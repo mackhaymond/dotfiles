@@ -451,6 +451,33 @@ session_status() {
     [[ $raw =~ \"status\":\"([^\"]+)\" ]] && st="${BASH_REMATCH[1]}"
     return 0
 }
+# gate_status WIN PID: the same into `st`, for A DIALOG GONE only, whatever
+# config dir the session runs with: ~/.claude, abby's ~/.claude-abby (its
+# sessions/ is a link to the first, but need not stay one) or a `cswap run N`
+# profile, ~/.claude-swap-backup/sessions/<N>-<email>. The newest file of that
+# pid (an old one can outlive its process). Found once per window and pid,
+# with builtins, and kept in GATE_SF. (session_status stays as it is: what it
+# answers moves @agent_state.)
+declare -A GATE_SF=()
+gate_status() {
+    local f best="" raw
+    st=""
+    [ -n "$2" ] || return 0
+    best="${GATE_SF[$1]:-}"
+    if [ "${best##*/}" != "$2.json" ] || [ ! -f "$best" ]; then
+        best=""
+        for f in "$HOME/.claude/sessions/$2.json" "$HOME/.claude-abby/sessions/$2.json" \
+                 "$HOME"/.claude-swap-backup/sessions/*/sessions/"$2.json"; do
+            [ -f "$f" ] || continue
+            if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best="$f"; fi
+        done
+        [ -n "$best" ] || return 0
+        GATE_SF[$1]="$best"
+    fi
+    raw="$(<"$best")"
+    [[ $raw =~ \"status\":\"([^\"]+)\" ]] && st="${BASH_REMATCH[1]}"
+    return 0
+}
 
 # OpenCode's answer, from the status file its tmux-agent-state plugin keeps:
 #   ${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent/opencode/<pid>.status
@@ -1303,6 +1330,7 @@ codex_limit_mark() {
     e="$tick_now"
     c=""
     for o in @agent_pending @agent_held_detail @agent_quiet @agent_limit_lifted @agent_ask_from @agent_ask_bg \
+             @agent_prompt_nonce @agent_prompt_input_hash @agent_prompt_open \
              @agent_pause_voided @agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail; do
         c+="set-option -uw -t $win $o ; "
     done
@@ -1994,6 +2022,14 @@ declare -A W_KCHILD=() # @agent_child: a live child finishes SEEN on every path 
 # (whether a turn end here still has to be recorded: turn_end_cmd).
 declare -A W_SPAWN=() W_SPMODE=() W_TEND=() W_TSTART=()
 declare -A W_BGOWN=() # @agent_bg_owner: a Stop held for its own background work (CODEX BACKGROUND WORK)
+declare -A W_GATE=()    # @agent_prompt_open: the gates that may still be open (PROMPT CORE)
+declare -A GATE_GONE=() # per window: " <nonce> ..." of the gates the last tick found with no dialog up
+declare -A GATE_UP=()   # per window: the same, of those listed at the last `waiting`
+GATE_SHOWN=10           # s after which a gate no `waiting` was seen for counts as shown
+# A new watcher's first tick doubts every gate it finds (GATES AT START);
+# AGENT_TAB_WATCHER_GATES_KNOWN=1 (tests) takes them as they are.
+gates_doubt=1
+[ -z "${AGENT_TAB_WATCHER_GATES_KNOWN:-}" ] || gates_doubt=0
 declare -A W_ASKFROM=() # @agent_ask_from: who asked (main or a routed codex subagent thread)
 declare -A W_KSTARTUP=() # @agent_kid_startup: NOT STARTED's mark (startup_check)
 declare -A W_PAUSED=() # @agent_paused: agent-pause.py's flag (docs/agent-pause.md)
@@ -2072,6 +2108,7 @@ prior_restore() {
     c+=" ; set-option -uw -t $win @agent_prior_since ; set-option -uw -t $win @agent_prior_detail_kind"
     c+=" ; set-option -uw -t $win @agent_prior_detail ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold"
     c+=" ; set-option -uw -t $win @agent_ask_bg"   # it only ever describes a needs-input
+    c+=" ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open"   # the gate's identity goes with the gate
     [ "$seen" = 1 ] && c+=" ; set-option -w -t $win @agent_seen_at $tick_now"
     c+=" ; set-option -w -t $win @agent_quiet ${ofrom:--}"
     c+="${lim_cmd:-}"   # RATE-LIMITED AGENTS: a turn end ends the limit (limit_end_cmd)
@@ -2177,7 +2214,7 @@ kids_finish() {
         && { kf=idle; kf_seen=" ; set-option -w -t $win @agent_seen_at $tick_now"; }
     turn_end_cmd "$win" loud
     cas_write "$win" "#{==:#{@agent_state},$was}" \
-        "set-option -w -t $win @agent_state $kf ; set-option -w -t $win @agent_since '$tick_now $kf' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg${kf_seen}${lim_cmd:-}${te_cmd}" \
+        "set-option -w -t $win @agent_state $kf ; set-option -w -t $win @agent_since '$tick_now $kf' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open${kf_seen}${lim_cmd:-}${te_cmd}" \
         && [ "$state" = "$kf" ] && { changed=1; state_moved=1; spawn_wake "$win"; }
     return 0
 }
@@ -2616,7 +2653,7 @@ EOF
     # (kids_row's SHOW: a child the publisher calls needs-you asks).
     # @agent_ask_seen (a sanitized copy of a detail line) rides just before
     # @agent_detail: a raised ask's look writes once (the seen-it discharge).
-    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_asleep}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{@agent_bg_owner}${US}#{@agent_ask_from}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
+    if ! rows=$(tmux list-panes -a -F "#{window_id}${US}#{pane_tty}${US}#{@agent_state}${US}#{window_active_clients}${US}#{@agent_since}${US}#{@agent_workflow}${US}#{@agent_cua}${US}#{@agent_rollout}${US}#{@agent_record}${US}#{@agent_kind}${US}#{@agent_detail_kind}${US}#{@agent_slot}${US}#{@agent_pending}${US}#{@agent_born}${US}#{@agent_asleep}${US}#{@agent_prior_state}${US}#{@agent_quiet}${US}#{@agent_paused}${US}#{@agent_ask_bg}${US}#{@agent_limit}${US}#{@agent_limit_due}${US}#{@space_hidden}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_turn_start}${US}#{@space_home}${US}#{@agent_kids_hold}${US}#{@agent_kid_since}${US}#{@agent_seen_at}${US}#{@agent_kids_sub}${US}#{@agent_key}${US}#{@agent_kids_any}${US}#{@agent_kid_orphan_at}${US}#{@agent_busy}${US}#{@agent_motion}${US}#{@agent_status_down}${US}#{@agent_show}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_kid_startup}${US}#{@agent_turn_end}${US}#{@agent_bg_owner}${US}#{@agent_ask_from}${US}#{@agent_prompt_open}${US}#{session_name}${US}#{window_index}${US}#{window_name}${US}#{@agent_kids_ask}${US}#{@agent_ask_seen}${US}#{@agent_detail}${US}#{@agent_summary}" 2>/dev/null); then
         fail_streak=$((fail_streak + 1))
         { [ "$fail_streak" -ge "$FAIL_LIMIT" ] && server_gone; } && exit 0
         sleep "$POLL_SECONDS"
@@ -2641,13 +2678,13 @@ EOF
     W_SEEN=(); W_PID=(); W_STATE=(); W_WAC=(); W_SINCE=(); W_WF=(); W_CUA=(); W_ROLL=(); W_REC=(); W_SUM=(); W_DET=()
     W_DK=(); W_DTXT=(); W_SESS=(); W_IDX=(); W_NAME=(); W_AK=()
     W_PEND=(); W_BORN=(); W_ASLEEP=(); W_PRIOR=(); W_QUIET=(); W_PAUSED=(); W_ASKBG=(); W_SEENAT=(); W_ASKSEEN=(); W_LIMIT=(); W_KHOLD=(); W_KPAR=(); W_KSINCE=(); S_SLOT=(); S_VIS=(); S_ELIG=()
-    W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_BGOWN=(); W_ASKFROM=(); W_TSTART=(); W_KSTARTUP=()
+    W_KCHILD=(); W_SPAWN=(); W_SPMODE=(); W_TEND=(); W_BGOWN=(); W_ASKFROM=(); W_GATE=(); W_TSTART=(); W_KSTARTUP=()
     wins=()
     lim_due=""
     any_motion=0   # some window's published @agent_motion: the chip pulses
     as_seen=""     # the global @agent_status_down as read
     kids_reset
-    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born asleep prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend bgown askfrom sess widx wname kask askseen dtxt summary; do
+    while IFS="$US" read -r win tty state wac since wf_opt cua_opt roll rec akind dkind slot pend born asleep prior quiet paused askbg limit ldue khid kpar kchild kkids ktstart khome khold kksince kseen ksub kkey kany koat kbusy kmotion asdown kshow spid spmode kstartup tend bgown askfrom gopen sess widx wname kask askseen dtxt summary; do
         case "$win" in @*) ;; *) continue ;; esac
         case "$tty" in /dev/?*) ;; *) continue ;; esac
         [ -n "$lim_due" ] || lim_due="$ldue"
@@ -2680,7 +2717,7 @@ EOF
                 W_PEND[$win]="$pend"; W_BORN[$win]="$born"
                 W_KHOLD[$win]="$khold"; W_KPAR[$win]="$kpar"; W_KSINCE[$win]="$kksince"
                 W_KCHILD[$win]="$kchild"; W_SPAWN[$win]="$spid"; W_SPMODE[$win]="$spmode"
-                W_TEND[$win]="$tend"; W_BGOWN[$win]="$bgown"; W_ASKFROM[$win]="$askfrom"; W_TSTART[$win]="$ktstart"; W_KSTARTUP[$win]="$kstartup"
+                W_TEND[$win]="$tend"; W_BGOWN[$win]="$bgown"; W_ASKFROM[$win]="$askfrom"; W_GATE[$win]="$gopen"; W_TSTART[$win]="$ktstart"; W_KSTARTUP[$win]="$kstartup"
             fi
             # Not part of the fast-path test above: a window holding only a
             # slot (or only a pending stamp) has nothing for the loop to do,
@@ -2708,6 +2745,21 @@ EOF
 
     changed=0
     state_moved=0   # an @agent_state write this tick: post the STATE NOTICE
+    # GATES AT START (PROMPT CORE). While no watcher ran, or one older than
+    # the nonce did, a gate may have ended with nobody clearing its nonce. So
+    # the first tick takes every published nonce back: it adds a `note~` entry
+    # (open, which one is unknown) to each window that lists a gate. The gates
+    # stay listed: one forgotten with its dialog still up would let the next
+    # stand alone. The entry goes as any does (the session file, a turn's
+    # end). No call when none is listed.
+    if [ "$gates_doubt" = 1 ]; then
+        gates_doubt=0
+        for win in "${!W_GATE[@]}"; do
+            [ -n "${W_GATE[$win]}" ] || continue
+            prompt_add "$win" note~-
+            tmux "${PA[@]}" 2>/dev/null && state_moved=1
+        done
+    fi
     any_workflow=0
     any_cua=0
     # DELEGATED CHILDREN (KIDS, agent-session-lib.sh): the derived options
@@ -2846,7 +2898,8 @@ EOF
                         # @agent_ask_from (the indicator's ASKER GATE) goes
                         # with the needs-input it described, as in set_state;
                         # so does @agent_ask_bg, whose line (if it was one)
-                        # is seen now (aseen, above).
+                        # is seen now (aseen, above). @agent_prompt_nonce
+                        # STAYS: the dialog is still up, only looked at.
                         cas_write "$win" "#{==:#{@agent_state},needs-input}" \
                             "${aseen}set-option -w -t $win @agent_state idle ; set-option -w -t $win @agent_pending $tick_now ; set-option -w -t $win @agent_seen_at $tick_now ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg" \
                             && [ "$state" = idle ] && { changed=1; state_moved=1; }
@@ -3320,6 +3373,7 @@ EOF
                     limit_end_cmd "$win"
                     cx_cmd="set-option -w -t $win @agent_state failed ; set-option -w -t $win @agent_since '$tick_now failed'"
                     for o in @agent_pending @agent_held_detail @agent_kids_hold @agent_ask_from @agent_ask_bg \
+                             @agent_prompt_nonce @agent_prompt_input_hash @agent_prompt_open \
                              @agent_prior_state @agent_prior_since @agent_prior_detail_kind @agent_prior_detail; do
                         cx_cmd+=" ; set-option -uw -t $win $o"
                     done
@@ -3390,7 +3444,7 @@ EOF
                     cas_was="$state"
                     turn_end_cmd "$win" paused   # EXTERNAL SUBAGENTS
                     cas_write "$win" "#{==:#{@agent_state},$cas_was}" \
-                        "set-option -w -t $win @agent_state paused ; set-option -w -t $win @agent_since '$tick_now paused' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg${lim_cmd}${te_cmd} ; if-shell -F -t $win '#{?#{@agent_paused},0,1}' 'set-option -w -t $win @agent_state idle'" \
+                        "set-option -w -t $win @agent_state paused ; set-option -w -t $win @agent_since '$tick_now paused' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open${lim_cmd}${te_cmd} ; if-shell -F -t $win '#{?#{@agent_paused},0,1}' 'set-option -w -t $win @agent_state idle'" \
                         && [ "$state" != "$cas_was" ] && { changed=1; state_moved=1; }
                     fin="$state"
                 elif [ -n "${W_PRIOR[$win]:-}" ] && ! { [ "$cx_full" = 1 ] && [ "$cx_mark" = error ]; }; then
@@ -3411,7 +3465,7 @@ EOF
                     cx_seen=0
                     [ "$fin" = done ] && { [ -n "${W_KCHILD[$win]:-}" ] || viewed_now "$wac"; } \
                         && { fin=idle; cx_seen=1; }
-                    cx_cmd="set-option -w -t $win @agent_state $fin ; set-option -w -t $win @agent_since '$tick_now $fin' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_ask_from"
+                    cx_cmd="set-option -w -t $win @agent_state $fin ; set-option -w -t $win @agent_since '$tick_now $fin' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open"
                     [ "$cx_seen" = 1 ] && cx_cmd+=" ; set-option -w -t $win @agent_seen_at $tick_now"
                     if [ "$cx_mark" = complete ]; then
                         cx_cmd+=" ; set-option -w -t $win @agent_detail_kind done ; set-option -w -t $win @agent_detail 'turn finished'"
@@ -3521,12 +3575,23 @@ EOF
             if [ "$n" -ge 2 ]; then
                 if [ "$agy_act" = raise ]; then
                     ag_d="${ag_txt:-tool approval}"
+                    # No hook raised this one, so its nonce is minted here
+                    # (PROMPT CORE); no input is known: its text is hashed.
+                    prompt_add "$win" "main~w$(printf '%s' "$ag_d" | prompt_sha)"
+                    pa_s=""
+                    for o in "${PA[@]}"; do
+                        case "$o" in
+                            ';') pa_s+=" ;" ;;
+                            *[\ \#]*) pa_s+=" \"$o\"" ;;
+                            *) pa_s+=" $o" ;;
+                        esac
+                    done
                     cas_write "$win" "#{==:#{@agent_state},running}" \
-                        "set-option -w -t $win @agent_state needs-input ; set-option -w -t $win @agent_since '$tick_now needs-input' ; set-option -w -t $win @agent_detail_kind $ask_dk ; set-option -w -t $win @agent_detail '$ag_d' ; set-option -w -t $win @agent_ask_from main ; set-option -uw -t $win @agent_ask_bg" \
+                        "set-option -w -t $win @agent_state needs-input ; set-option -w -t $win @agent_since '$tick_now needs-input' ; set-option -w -t $win @agent_detail_kind $ask_dk ; set-option -w -t $win @agent_detail '$ag_d' ; set-option -w -t $win @agent_ask_from main ; set-option -uw -t $win @agent_ask_bg ;$pa_s" \
                         && [ "$state" = needs-input ] && { changed=1; state_moved=1; }
                 else
                     cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{==:#{@agent_detail_kind},$ask_dk}}" \
-                        "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running' ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg" \
+                        "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running' ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open" \
                         && [ "$state" = running ] && { changed=1; state_moved=1; }
                 fi
             else
@@ -3575,6 +3640,9 @@ EOF
                      set-option -uw -t "$win" @agent_born \; \
                      set-option -uw -t "$win" @agent_ask_from \; \
                      set-option -uw -t "$win" @agent_ask_bg \; \
+                     set-option -uw -t "$win" @agent_prompt_nonce \; \
+                     set-option -uw -t "$win" @agent_prompt_input_hash \; \
+                     set-option -uw -t "$win" @agent_prompt_open \; \
                      set-option -uw -t "$win" @agent_ask_seen \; \
                      set-option -uw -t "$win" @agent_held_detail 2>/dev/null
                 # The agent-origin bookkeeping goes with the session (one
@@ -3668,6 +3736,52 @@ EOF
         # have made it; a turn that is over idles it again through the stuck-
         # running reconcile above. Both writes are conditional on the window
         # still holding this idle and this stamp (CONDITIONAL WRITES).
+        #   A DIALOG GONE. Claude's session file says `waiting` while one is
+        # up: an open gate (PROMPT CORE) with any other status for two ticks
+        # running is over, whatever hook never said so (No, Esc, a long
+        # allowed tool), and its nonce goes, long before the stamp. Counted
+        # per GATE, by its nonce, and only from a tick it was already listed
+        # in and older than: a gate minted since has not been seen gone, and
+        # stays. The status can also lag a new dialog (its hooks run first),
+        # so it counts only for a gate that has been up at a `waiting` since
+        # its mint (GATE_UP) or is GATE_SHOWN s old. The @agent_prompt_*
+        # options only; the stamp keeps its own rule. One builtin file read a
+        # tick, only for a window with a gate; no fork but the one write and
+        # its notice, when a gate is found gone.
+        if [ -n "${W_GATE[$win]:-}" ] && [ "$has_agent" = 1 ] && [ "${W_AK[$win]:-}" = claude ]; then
+            gate_status "$win" "$pid"
+            case "$st" in
+                waiting|busy|idle|shell)
+                    gg_seen=" "; gg_re=""; gg_up=" "
+                    for gg_e in ${W_GATE[$win]}; do
+                        gg_e="${gg_e##*.}"
+                        [[ $gg_e =~ ^([0-9a-f]{16})@([0-9]{1,18})$ ]] || continue
+                        [ "${BASH_REMATCH[2]}" -lt "$tick_now" ] || continue
+                        if [ "$st" = waiting ]; then
+                            gg_up+="${BASH_REMATCH[1]} "
+                            continue
+                        fi
+                        [[ ${GATE_UP[$win]:-} == *" ${BASH_REMATCH[1]} "* ]] \
+                            || [ "$((tick_now - BASH_REMATCH[2]))" -ge "$GATE_SHOWN" ] || continue
+                        case "${GATE_GONE[$win]:-}" in
+                            *" ${BASH_REMATCH[1]} "*) gg_re+="|${BASH_REMATCH[1]}" ;;
+                            *) gg_seen+="${BASH_REMATCH[1]} " ;;
+                        esac
+                    done
+                    GATE_GONE[$win]="$gg_seen"
+                    [ "$st" != waiting ] || GATE_UP[$win]="$gg_up"
+                    if [ -n "$gg_re" ]; then
+                        # (Not cas_write: that re-reads state and pending, and
+                        # the rest of this tick is to see what it always saw.
+                        # By nonce, so a gate minted meanwhile is safe.)
+                        prompt_drop "$win" "[^ ]*[.](${gg_re#|})[^ ]*"
+                        tmux "${PD[@]}" 2>/dev/null && state_moved=1
+                    fi ;;
+                *) unset 'GATE_GONE[$win]' ;;
+            esac
+        else
+            unset 'GATE_GONE[$win]' 'GATE_UP[$win]' 'GATE_SF[$win]'
+        fi
         if [ "$state" = idle ] && [ -n "$pending" ] && ! slot_pending_fresh "$pending"; then
             st=""
             if [ "$has_agent" = 1 ] && [ -n "$pid" ]; then
@@ -3684,7 +3798,9 @@ EOF
                 esac
             fi
             if [[ $pending =~ ^[0-9]{1,18}$ ]]; then
-                cas_c="set-option -uw -t $win @agent_pending"
+                # (The gate stays on @agent_prompt_open: nothing here says its
+                # dialog closed, so a new one is not known to be alone.)
+                cas_c="set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash"
                 [ "$st" = busy ] \
                     && cas_c+=" ; set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running'"
                 cas_write "$win" "#{&&:#{==:#{@agent_state},idle},#{==:#{@agent_pending},$pending}}" "$cas_c" \

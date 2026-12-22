@@ -3,6 +3,58 @@
 # hook and the tick can never drift apart. Definitions and constants only.
 # Each script finds it next to itself, else in ~/.config/tmux/scripts.
 
+# PROMPT CORE. Which permission prompt an answer from elsewhere is for
+# (docs/agent-tab-indicator.md, @agent_prompt_nonce).
+#   @agent_prompt_open holds every gate that may still be open, newest first,
+# one " <asker>~<hash>.<nonce>@<mint epoch>" each: dialogs queue, their hooks
+# come in no documented order and name no call id, so with two open nobody can
+# say which is on screen. The nonce is published only while exactly ONE is
+# open. tmux itself edits the list and publishes from it, in one command list,
+# so hooks running at once cannot lose each other's gate. Entries hold only
+# [A-Za-z0-9_~.@-]: safe in a tmux format, a glob and a regex. A ` note~`
+# entry is a dialog only a Notification reported: it counts, and its nonce
+# (which names the entry, for prompt_drop) is never published.
+# prompt_nonce: into PN a fresh 16 hex digits; SRANDOM is the kernel's
+# generator read by bash itself, no fork (bash 5.1+; od for an older one).
+prompt_nonce() {
+    if [ -n "${SRANDOM:-}" ]; then
+        printf -v PN '%08x%08x' "$SRANDOM" "$SRANDOM"
+    else
+        PN=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+    fi
+}
+# prompt_sha: stdin's sha256, first 32 hex digits; nothing for no input.
+prompt_sha() {
+    local h
+    h=$({ /sbin/sha256sum 2>/dev/null || /usr/bin/shasum -a 256 2>/dev/null; } || true)
+    h="${h:0:32}"
+    [ "$h" = e3b0c44298fc1c149afbf4c8996fb924 ] || printf '%s' "$h"
+}
+# prompt_publish WIN: into PP the tmux commands (argv) that set the nonce and
+# hash from the list, or leave them unset. A `w` before a hash (the watcher's
+# own raise) is dropped; a hash of `-` (none known) is not published.
+prompt_publish() {
+    PP=(set-option -uw -t "$1" @agent_prompt_nonce \; set-option -uw -t "$1" @agent_prompt_input_hash \;
+        if-shell -F -t "$1" '#{?#{m:*~*~*,#{@agent_prompt_open}},0,#{?#{m:* note~*,#{@agent_prompt_open}},0,#{?#{@agent_prompt_open},1,0}}}'
+        "set-option -w -F -t $1 @agent_prompt_nonce '#{s/@.*//:#{s/^.*[.]//:@agent_prompt_open}}' ; set-option -w -F -t $1 @agent_prompt_input_hash '#{s/^.*~w*//:#{s/[.].*//:@agent_prompt_open}}'" \;
+        if-shell -F -t "$1" '#{m:*~-.*,#{@agent_prompt_open}}' "set-option -uw -t $1 @agent_prompt_input_hash")
+}
+# prompt_add WIN ASKER~HASH: into PA the commands that open a gate, with a
+# fresh nonce and the time, and publish.
+prompt_add() {
+    local at PN
+    printf -v at '%(%s)T' -1 2>/dev/null || at=$(date +%s)
+    prompt_nonce
+    prompt_publish "$1"
+    PA=(set-option -w -F -t "$1" @agent_prompt_open " $2.$PN@$at#{@agent_prompt_open}" \; "${PP[@]}")
+}
+# prompt_drop WIN RE: into PD the commands that close every gate whose entry
+# (less its leading space) RE matches, and publish.
+prompt_drop() {
+    prompt_publish "$1"
+    PD=(set-option -w -F -t "$1" @agent_prompt_open "#{s/ $2//:@agent_prompt_open}" \; "${PP[@]}")
+}
+
 # LIMIT CORE. Bash-3-safe to define (the indicator may run under /bin/bash).
 # limit_text R TYPE NOW: into LIM_TXT the sidebar line for a limit, e.g.
 # "weekly limit · resets Tue 1:00 AM". The time follows the ONE date rule

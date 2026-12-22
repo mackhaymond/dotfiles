@@ -50,6 +50,19 @@
 #                   gate standing (ASKER GATE, see heartbeat and done).
 #                   Unset while needs-input = no asker: the old rule, any
 #                   tool call re-arms.
+#   @agent_prompt_nonce  16 hex digits: the identity of the ONE open gate,
+#                   minted by the needs-approval event that raised it
+#                   (prompt_mint; never by its Notification twin). A look
+#                   keeps it (the dialog is still up: idle +
+#                   @agent_pending); unset when the gate ends, and while
+#                   more than one is open. An answer sent from elsewhere
+#                   (the phone) names it, so it can't land on another prompt
+#                   with the same text. A reader must also require
+#                   needs-input, or idle + @agent_pending.
+#   @agent_prompt_input_hash  the first 32 hex digits of the sha256 of that
+#                   gate's tool_input (gate_hash); never the input itself.
+#   @agent_prompt_open  the gates that may still be open, newest first
+#                   (agent-core-lib.sh, PROMPT CORE).
 #   @agent_ask_bg   "1": this needs-input is a turn that ENDED asking Mack
 #                   while its background work is still out (ASKS WHILE WORK
 #                   IS OUT, in done). Written with that needs-input (asker
@@ -712,6 +725,29 @@ set_state() {
         [ "$cur" != needs-input ] || cmd+=(\; set-option -uw -t "$win" @agent_ask_from \;
                                           set-option -uw -t "$win" @agent_ask_bg)
     fi
+    # The gate's identity (prompt_mint) goes when the gate does. idle +
+    # @agent_pending is a gate Mack only LOOKED at, its dialog still up: a
+    # look never changes the nonce. A gate's own mint rides in ss_extra,
+    # after this.
+    case "$cur:$new:$po" in
+        *:needs-input:*|*:idle:set) ;;
+        needs-input:*|idle:*)
+            cmd+=(${cmd[0]+\;} set-option -uw -t "$win" @agent_prompt_nonce \;
+                  set-option -uw -t "$win" @agent_prompt_input_hash) ;;
+    esac
+    # ...and a turn that ended or began closes the gates it had open
+    # (gate_drop, set per mode): all of them, or all but a subagent's.
+    case "$gate_drop" in
+        all) cmd+=(${cmd[0]+\;} set-option -uw -t "$win" @agent_prompt_open) ;;
+        main)
+            cmd+=(${cmd[0]+\;} if-shell -F -t "$win" '#{@agent_prompt_open}'
+                  "set-option -w -F -t $win @agent_prompt_open '#{s/ (main|note)~[^ ]*//:@agent_prompt_open}'")
+            if [ "$new" = needs-input ]; then
+                local PP
+                prompt_publish "$win"
+                cmd+=(\; "${PP[@]}")
+            fi ;;
+    esac
     if [ "$dk" = - ]; then
         cmd+=(${cmd[0]+\;} set-option -uw -t "$win" @agent_detail_kind \;
               set-option -uw -t "$win" @agent_detail)
@@ -811,6 +847,9 @@ clear_state() {
          set-option -uw -t "$win" @agent_born \; \
          set-option -uw -t "$win" @agent_ask_from \; \
          set-option -uw -t "$win" @agent_ask_bg \; \
+         set-option -uw -t "$win" @agent_prompt_nonce \; \
+         set-option -uw -t "$win" @agent_prompt_input_hash \; \
+         set-option -uw -t "$win" @agent_prompt_open \; \
          set-option -uw -t "$win" @agent_ask_seen \; \
          set-option -uw -t "$win" @agent_progress \; \
          set-option -uw -t "$win" @agent_progress_eta \; \
@@ -834,7 +873,10 @@ clear_state() {
 }
 
 clear_pending() {
-    tmux set-option -uw -t "$1" @agent_pending 2>/dev/null || true
+    # Its gate goes too, unless one stands (needs-input: a subagent's, held).
+    tmux set-option -uw -t "$1" @agent_pending \; \
+         if-shell -F -t "$1" '#{!=:#{@agent_state},needs-input}' \
+             "set-option -uw -t $1 @agent_prompt_nonce ; set-option -uw -t $1 @agent_prompt_input_hash" 2>/dev/null || true
 }
 
 # HELD DETAIL (ASKER GATE, see done): a main-agent Stop that a subagent's
@@ -964,6 +1006,10 @@ INBOUND_TTL=180
 # How long after an agent's send_keys a prompt still counts as typed by it.
 KEYED_TTL=60
 US=$'\x1f'
+
+# gate_drop: which open gates (PROMPT CORE) set_state closes: none until the
+# mode is final (set after the harness rewrites of it, below).
+gate_drop=""
 
 # ss_add CMD...: one more tmux command for the next set_state's command list.
 ss_add() {
@@ -1478,9 +1524,12 @@ ask_seen_same() {
 }
 
 # ask_raise WIN CLEAN: queue the raise for set_state (the caller writes
-# needs-input next).
+# needs-input next). Not a gate: nothing answers it by key, so a gate's
+# nonce it stands in for goes.
 ask_raise() {
     dkind=ask; dtext="$2"
+    ss_add set-option -uw -t "$1" @agent_prompt_nonce
+    ss_add set-option -uw -t "$1" @agent_prompt_input_hash
     ss_add set-option -w -t "$1" @agent_ask_from main
     ss_add set-option -w -t "$1" @agent_ask_bg 1
 }
@@ -1570,7 +1619,7 @@ limit_mark() {
     printf -v e '%(%s)T' -1 2>/dev/null || e=$(now_epoch)
     cur=$(window_state "$win")
     for o in @agent_pending @agent_held_detail @agent_quiet @agent_limit_lifted @agent_pause_voided \
-             "${PRIOR_OPTS[@]}"; do
+             @agent_prompt_nonce @agent_prompt_input_hash @agent_prompt_open "${PRIOR_OPTS[@]}"; do
         cmd+=(${cmd[0]+\;} set-option -uw -t "$win" "$o")
     done
     [ "$cur" != needs-input ] || cmd+=(\; set-option -uw -t "$win" @agent_ask_from \;
@@ -2737,6 +2786,86 @@ take_detail() {
     [ -n "$dtext" ] || dtext="${3:-}"
 }
 
+# gate_hash < PAYLOAD: the hash naming what a gate asks: the WHOLE tool_input
+# (@agent_detail shows one field of it, cut to 80), less what the tool call
+# that answers it may add or drop: a question's answers, a command's
+# description. Into GH; empty for no input. Three forks (the $( ), one jq, one
+# sha256sum), on gates only.
+GATE_JQ='.tool_input // empty
+  | if type != "object" then . elif (.questions | type) == "array" then {questions}
+    elif has("command") then del(.description) else . end'
+gate_hash() {
+    GH=""
+    [ -n "$JQ" ] && [ -n "$1" ] || return 0
+    if [ -x /sbin/sha256sum ]; then
+        GH=$("$JQ" -cj "$GATE_JQ" 2>/dev/null <<<"$1" | /sbin/sha256sum 2>/dev/null || true)
+    else
+        GH=$("$JQ" -cj "$GATE_JQ" 2>/dev/null <<<"$1" | /usr/bin/shasum -a 256 2>/dev/null || true)
+    fi
+    GH="${GH:0:32}"
+    [ "$GH" != e3b0c44298fc1c149afbf4c8996fb924 ] || GH=""   # of nothing
+}
+# prompt_mint WIN ASKER: queue (ss_add) the gate the caller is about to write
+# (agent-core-lib.sh, PROMPT CORE).
+prompt_mint() {
+    local PA PP GH
+    gate_hash "$payload"
+    prompt_add "$1" "${2//./_}~${GH:--}"
+    ss_add "${PA[@]}"
+}
+# gate_twin LIST KIND DETAIL (the window's @agent_prompt_open and detail): is Claude's permission Notification ($dtext, its tool's name
+# or its whole message) the second half of the newest gate's
+# PermissionRequest? Only soon after it was minted (Claude sends it ~6 s into
+# a dialog; GATE_TWIN_MAX leaves a loaded Mac 4 s more) and only when it does
+# not name something else: a sandbox dialog says "A sandboxed command needs
+# network access", and has no PermissionRequest at all. Else it is a dialog
+# of its own, and nobody can say it is that gate. No fork.
+GATE_TWIN_MAX=10
+gate_twin() {
+    local e="${1# }" kind="$2" det="$3" tool now
+    e="${e%% *}"
+    case "$e" in ""|note~*) return 1 ;; esac
+    printf -v now '%(%s)T' -1 2>/dev/null || now=$(now_epoch)
+    [[ ${e##*@} =~ ^[0-9]{1,18}$ ]] && [ "$((now - ${e##*@}))" -le "$GATE_TWIN_MAX" ] || return 1
+    tool="${det%% *}"
+    [ "$kind" != ask ] || tool=AskUserQuestion
+    case "$dtext" in
+        # Claude's words for a dialog it does not name.
+        ""|"Claude needs your input"|"Claude Code needs your input"|"Claude needs your permission to use") return 0 ;;
+        "Claude Code needs your approval for the plan") [ "$tool" = ExitPlanMode ]; return ;;
+    esac
+    # Its own name for a tool is not always the payload's.
+    case "$tool:$dtext" in
+        "$tool:$tool"|Edit:Update|Edit:Create|MultiEdit:Update|Write:Create|WebFetch:Fetch|"WebSearch:Web Search"|\
+        "NotebookEdit:Edit Notebook"|mcp__*:*"(MCP)") return 0 ;;
+    esac
+    return 1
+}
+# gate_answered WIN ASKER LIST PAYLOAD: ASKER's tool call ended. If it is a
+# gate on LIST (@agent_prompt_open as just read), that one is closed, and a
+# lone one left is published. Found by its hash, the oldest when two are the
+# same; an agent whose heartbeats name no input closes all of its asker's.
+# The watcher's own raise (`w`: no input known) goes with any call of its
+# asker.
+gate_answered() {
+    local w="$1" who="${2//./_}" list="$3" re="" PP PD GH
+    [[ $list == *" $who~"* ]] || return 0
+    case "$agent" in
+        claude|codex)
+            gate_hash "$4"
+            if [ -n "$GH" ] && [[ $list == *" $who~$GH."* ]]; then
+                re="${list##* $who~$GH.}"          # the oldest is the last
+                re="$who~$GH[.]${re%%[!0-9a-f]*}[^ ]*"
+            elif [[ $list == *" $who~w"* ]]; then
+                re="$who~w[^ ]*"
+            fi ;;
+        *) re="$who~[^ ]*" ;;
+    esac
+    [ -n "$re" ] || return 0
+    prompt_drop "$w" "$re"
+    tmux "${PD[@]}" 2>/dev/null || true
+}
+
 # ------------------------------------------------------------ entry modes
 
 # Focus hook: attention discharged for the window the user just selected.
@@ -3313,6 +3442,51 @@ codex_stop_blocked() {
 }
 if [ "$mode" = "heartbeat" ]; then
     hb_state=$(window_state "$win")
+    # The open gates (hb_gate, PROMPT CORE; the line with a leading space)
+    # come with the one option each state where a gate can be up needs anyway
+    # (hb_opt: who asked, or the pending stamp), in one tmux call: with none
+    # listed this hook forks exactly what it did before gates had names, and
+    # stdin is left to the peeks below. A running window's are not looked at
+    # (the hot path): a gate answered while the tab already reads running
+    # stays listed until the watcher or the turn's end.
+    hb_opt=""; hb_gate=""
+    case "$hb_state" in
+        needs-*) hb_opt=@agent_ask_from ;;
+        idle) hb_opt=@agent_pending ;;
+    esac
+    if [ -n "$hb_opt" ]; then
+        hb_opt=$(tmux show-options -wqv -t "$win" "$hb_opt" \; \
+                      show-options -wqv -t "$win" @agent_prompt_open 2>/dev/null || true)
+        case "$hb_opt" in
+            *$'\n'*) hb_gate="${hb_opt#*$'\n'}"; hb_opt="${hb_opt%%$'\n'*}" ;;
+            " "*) hb_gate="$hb_opt"; hb_opt="" ;;
+        esac
+    fi
+    if [ -n "$hb_gate" ]; then
+        # One cat; then, for the asker's own call only, gate_hash's three and
+        # the one tmux write that closes the gate.
+        if [ "$agent" = codex ]; then hb_all="$payload"; else hb_all=$(cat 2>/dev/null || true); fi
+        if [ "$agent" = claude ]; then
+            # hb_who's rule, with no fork: agent_id is in the payload's head.
+            hb_from=main
+            hb_gtop="${hb_all:0:8192}"; hb_gtop="${hb_gtop%%'"hook_event_name"'*}"
+            hb_re='"agent_id"[[:space:]]*:[[:space:]]*"([^"]*)"'
+            if [[ $hb_gtop =~ $hb_re ]]; then
+                hb_from="${BASH_REMATCH[1]//[^A-Za-z0-9_.-]/}"
+                hb_from="${hb_from:-main}"
+            fi
+        else
+            hb_who <<<"$hb_all"
+        fi
+        gate_answered "$win" "$hb_from" "$hb_gate" "$hb_all"
+        # What is read below is a claude payload's head (8 KB at most), any
+        # other's whole.
+        case "$agent" in
+            codex) ;;
+            claude) exec 0<<<"${hb_all:0:8192}" ;;
+            *) exec 0<<<"$hb_all" ;;
+        esac
+    fi
     hb_blocked=0
     hb_ok=1
     # A codex subagent routed here (CODEX SUBAGENTS ON THE PARENT'S TAB): its
@@ -3325,7 +3499,7 @@ if [ "$mode" = "heartbeat" ]; then
     fi
     case "$hb_state" in
         needs-*)
-            hb_ask=$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)
+            hb_ask="$hb_opt"   # @agent_ask_from
             # A RAISED ASK (@agent_ask_bg, asker "main"; see the running
             # arm) is Mack's to answer: no tool call re-arms over it, the
             # main agent's included (a woken turn's own work). One more
@@ -3384,7 +3558,7 @@ if [ "$mode" = "heartbeat" ]; then
             # The consume rides in set_state's command (pend_op): running and
             # the unset land together, so the window's agent slot (held by
             # idle + pending) is never seen free in between.
-            pend=$(tmux show-options -wqv -t "$win" @agent_pending 2>/dev/null || true)
+            pend="$hb_opt"   # @agent_pending
             if [ -n "$pend" ]; then
                 case "$pend" in *[!0-9]*) pend=0 ;; esac
                 if [ "$(( $(now_epoch) - pend ))" -lt 3600 ]; then
@@ -3666,6 +3840,14 @@ if [ "$agent" = grok ] && [ -n "$JQ" ] && [ -n "$payload" ]; then
     fi
 fi
 
+# The mode is final here (Copilot, agy and Grok turn one event into another
+# above). A turn's end closes the main agent's gates (gate_drop); a
+# subagent's own can outlive it.
+case "$mode" in
+    done|failed|settle|running) gate_drop=main ;;   # running: all, for Mack's own prompt
+    idle|interrupt) gate_drop=all ;;
+esac
+
 # subagent-stop (ASKER GATE): the asking subagent ENDING ends its gate, the
 # way its own next tool call would - for the case that fires no heartbeat:
 # it was denied and simply finished (an approved tool that FAILED fires
@@ -3686,7 +3868,16 @@ if [ "$mode" = subagent-stop ]; then
         sa_id=$("$JQ" -r '.agent_id // empty' <<<"$payload" 2>/dev/null || true)
     fi
     sa_id="${sa_id//[^A-Za-z0-9_.-]/}"
-    [ -n "$sa_id" ] && [ "$(window_state "$win")" = needs-input ] || exit 0
+    [ -n "$sa_id" ] || exit 0
+    # Its gates (PROMPT CORE; the line with a leading space) are closed,
+    # whatever the window shows. The state and the list in one tmux call.
+    sa_state=$(tmux show-options -wqv -t "$win" @agent_state \; \
+                    show-options -wqv -t "$win" @agent_prompt_open 2>/dev/null || true)
+    if [[ $sa_state == *" ${sa_id//./_}~"* ]]; then
+        prompt_drop "$win" "${sa_id//./_}~[^ ]*"
+        tmux "${PD[@]}" 2>/dev/null || true
+    fi
+    [ "${sa_state%%$'\n'*}" = needs-input ] || exit 0
     [ "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" = "$sa_id" ] || exit 0
     held_detail_take "$win"
     set_state "$win" running
@@ -4133,6 +4324,7 @@ case "$mode" in
         p_mack=0
         [ "$agent_msg" = 0 ] && [ "$t_sys" != sys ] && [ -z "$t_pre" ] && p_mack=1
         case "$t_src" in loop_wakeup|schedule_wakeup|poll_event) p_mack=0 ;; esac
+        [ "$p_mack" = 0 ] || gate_drop=all   # he typed: no dialog is up
         # @thread_at: when MACK last prompted this window himself (the
         # sidebar's dormant spaces and idle fold, and the Threads spec, read
         # it). Only p_mack's prompt stamps it - a peer's message_agent or a
@@ -4445,12 +4637,30 @@ case "$mode" in
                 ask_from="${ask_from//[^A-Za-z0-9_.-]/}"
                 ask_from="${ask_from:-main}"
             fi
+            prompt_mint "$win" "$ask_from"   # looked at or not
         fi
+        na_note=""
         if [ "$dkind" = note ]; then
+            # The kind, and all gate_twin needs, in one tmux call: a line for
+            # each option that is set. The list's has a leading space; with
+            # no list only the first line (the kind) matters: a state in its
+            # place, the kind unset, reads as no kind.
+            na_o=$(tmux show-options -wqv -t "$win" @agent_detail_kind \; \
+                        show-options -wqv -t "$win" @agent_prompt_open \; \
+                        show-options -wqv -t "$win" @agent_state \; \
+                        show-options -wqv -t "$win" @agent_detail 2>/dev/null || true)
+            na_kind="${na_o%%$'\n'*}"; na_gate=""; na_state=""; na_det=""
+            case "$na_kind" in " "*) na_kind=""; na_o=$'\n'"$na_o" ;; esac
+            case "$na_o" in
+                *$'\n '*)
+                    na_o="${na_o#*$'\n'}"; na_gate="${na_o%%$'\n'*}"
+                    na_o="${na_o#*$'\n'}"; na_state="${na_o%%$'\n'*}"; na_det="${na_o#*$'\n'}" ;;
+            esac
+            [ "$agent" = grok ] || na_note="$na_state+"
             # (A raised ask's `ask` - ASKS WHILE WORK IS OUT - is no twin of
             # this gate: the gate replaces it, detail and asker both; the
             # asker stays unknown until its PermissionRequest lands.)
-            case "$(tmux show-options -wqv -t "$win" @agent_detail_kind 2>/dev/null || true)" in
+            case "$na_kind" in
                 perm) dkind="" ;;
                 ask)
                     dkind=""
@@ -4461,7 +4671,26 @@ case "$mode" in
                 *) dkind=perm ;;
             esac
         fi
-        if viewing_now; then
+        na_view=0
+        if viewing_now; then na_view=1; fi
+        # A Notification that RAISES the gate, not the twin of one standing:
+        # a dialog with no PermissionRequest (a sandbox network request), or
+        # one looked at and left. Which is unknown, so no nonce names it, and
+        # it counts as open (`note~`). On a gate standing, or one Mack is
+        # looking at (idle), its twin changes nothing; one that comes late or
+        # names something else is no twin (gate_twin): the gate may have been
+        # denied, which fires no hook, and this be the next dialog.
+        na_new=0
+        case "$na_note:$na_view" in
+            :*) ;;
+            needs-input+:*|idle+:1) gate_twin "$na_gate" "$na_kind" "$na_det" || na_new=1 ;;
+            *) na_new=1 ;;
+        esac
+        if [ "$na_new" = 1 ]; then
+            prompt_add "$win" note~-
+            ss_add "${PA[@]}"
+        fi
+        if [ "$na_view" = 1 ]; then
             pend_op=set; seen_op=1   # in the state's own command, as clear-current
             # Mack is looking at the window: a done/needs-input saved for an
             # agent turn's quiet restore is seen now too (AGENT-ORIGINATED
