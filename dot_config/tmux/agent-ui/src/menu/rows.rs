@@ -94,9 +94,11 @@ pub fn need_of<'a>(v: &'a ViewModel, a: &Agent) -> Option<&'a Need> {
 
 /// The Active filter's set: in flight (the Working bucket) or needs you
 /// (exactly the Needs you queue, which holds a focused ask too: idle with a
-/// fresh @agent_pending is the library's seen needs-you).
+/// fresh @agent_pending is the library's seen needs-you; and a subagent whose
+/// ask waits behind its tab's one entry: [`Need::more`]).
 pub fn is_active(v: &ViewModel, a: &Agent) -> bool {
-    a.cat == Some(Cat::Working) || need_of(v, a).is_some()
+    let behind = |root: &String| v.needs.iter().any(|n| n.more > 0 && n.agent.window_id == *root);
+    a.cat == Some(Cat::Working) || need_of(v, a).is_some() || (a.attention && v.kids.get(&a.window_id).is_some_and(behind))
 }
 
 /// A selectable row's identity.

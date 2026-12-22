@@ -182,6 +182,7 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.not_raised()
         self.assertEqual(self.opt("@agent_ask_seen"), "which branch")
+        self.assertEqual(self.opt("@agent_ask_open"), "1")
         sn.IndicatorNoticeTests.assert_recent_epoch(self, self.opt("@agent_seen_at"))
 
     # --- the budget ---
@@ -281,6 +282,18 @@ class AsksWhileWorkIsOutTests(af.AskerGateTests):
         self.assertEqual(self.state(), "idle")
         self.assertFalse(self.has_opt("@agent_ask_seen"))
         self.assertFalse(self.has_opt("@agent_ask_open"))
+
+    def test_a_look_at_an_answered_gate_is_running(self):
+        # Approved elsewhere, its tool still running: agent-status says
+        # working. A look must not put it back in NEEDS YOU.
+        sn.write_exe(self.root / "agent-status", "#!/bin/sh\necho working\n")
+        self.env["AGENT_STATUS_BIN"] = str(self.root / "agent-status")
+        self.start_turn()
+        self.raw("needs-approval", af.ask())
+        self.clear_current()
+        self.assertEqual(self.state(), "running")
+        for gone in ("@agent_pending", "@agent_ask_from", "@agent_detail_kind"):
+            self.assertFalse(self.has_opt(gone), gone)
 
     def test_leaving_needs_input_any_way_drops_ask_bg(self):
         # (The main agent's own tool call no longer leaves it: a raised ask

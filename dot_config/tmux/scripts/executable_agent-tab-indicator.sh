@@ -2964,6 +2964,16 @@ if [ "$mode" = "clear-current" ]; then
             # in set_state's own command (pend_op): idle + pending keeps the
             # window's agent slot (for up to 600 s, see SLOT CORE), and must
             # never be seen half-written.
+            #   Answered already (approved from elsewhere, its tool still
+            # running: agent-status sees Claude busy again): it is `running`,
+            # and a pending stamp would put it back in NEEDS YOU.
+            if [ "$("${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" get "$win" --field show 2>/dev/null || true)" = working ]; then
+                cc_now=$(now_epoch)
+                tmux if-shell -F -t "$win" '#{&&:#{==:#{@agent_state},needs-input},#{==:#{@agent_ask_bg},}}' \
+                    "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$cc_now running' ; set-option -w -t $win @agent_seen_at $cc_now ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_detail_kind" 2>/dev/null || true
+                notify_state
+                exit 0
+            fi
             pend_op=set; seen_op=1
             set_state "$win" idle
             [ "$ss_wrote" = 1 ] || tmux set-option -w -t "$win" @agent_pending "$(now_epoch)" 2>/dev/null || true
@@ -4518,7 +4528,8 @@ case "$mode" in
             ss_add set-option -w -t "$win" @agent_turn_start "$t_now"
             if [ "$p_mack" = 1 ]; then
                 ss_add set-option -uw -t "$win" @agent_ask_seen
-                ss_add set-option -uw -t "$win" @agent_ask_open
+                # (Not a native auto-continuation: he typed nothing.)
+                [ "$t_src" = system ] || ss_add set-option -uw -t "$win" @agent_ask_open
             fi
             # PROGRESS (@agent_progress, "<pct> <epoch> <turn_start> <until>
             # <label>", the agent's own % done toward handing back): Mack's
@@ -5273,6 +5284,7 @@ case "$mode" in
                 # In front of his eyes: seen as it lands (still running).
                 seen_op=1
                 ss_add set-option -w -t "$win" @agent_ask_seen "$ask_clean"
+                ss_add set-option -w -t "$win" @agent_ask_open 1
                 set_held
             elif [ "$ask_hit" = 1 ]; then
                 ask_raise "$win" "$ask_clean"

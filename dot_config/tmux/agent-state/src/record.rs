@@ -463,8 +463,12 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     // [A5] a gate answered: its dialog is gone and Claude works on.
     let answered = s == "needs-input" && !ask_bg && hs == "busy" && flipped;
     // [A6] a turn stopped with no Stop (Esc): Claude sits at its prompt
-    // (`shell`: with a background shell out).
-    let stopped = s == "running" && !closed && matches!(hs, "idle" | "shell") && flipped;
+    // (`shell`: maybe with a background shell out; see `esc_unchecked` in
+    // verdict.rs). Any
+    // Stop since the raw `running` (whoever's turn it named) held it there on
+    // purpose, for work still out: not this.
+    let held = matches!((&te, since), (Some(t), Some(s)) if t.epoch > s);
+    let stopped = s == "running" && !closed && !held && matches!(hs, "idle" | "shell") && flipped;
     // --- turn.open (section 2.3) -----------------------------------------
     // Claude's status changed at or after the pending stamp.
     let status_since_pend = matches!((hat, pend), (Some(a), Some(p)) if a >= ms(p));
@@ -1165,6 +1169,13 @@ mod tests {
         // The idle from BEFORE this turn (its hook just wrote `running`).
         assert!(b(&p("running"), Some(h("idle", 299_000))).turn.open);
         assert!(b(&p("running"), Some(h("busy", 301_000))).turn.open);
+        // A Stop (of a turn the origin does not name: a queued prompt's) held
+        // it `running` for work still out: not an Esc.
+        let mut held = p("running");
+        held.push(("@agent_turn_end", "310 t2 loud"));
+        assert!(b(&held, Some(h("shell", 311_000))).turn.open);
+        held.last_mut().unwrap().1 = "299 t0 loud"; // the turn before it
+        assert!(!b(&held, Some(h("shell", 311_000))).turn.open);
     }
 
     #[test]

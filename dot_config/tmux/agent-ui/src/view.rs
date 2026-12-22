@@ -985,6 +985,7 @@ impl Need {
             kv.push(("reason_word".into(), self.reason_word.as_str().into()));
             kv.push(("reason".into(), self.reason.as_str().into()));
             kv.push(("stamp".into(), self.stamp.as_str().into()));
+            kv.push(("more".into(), (self.more as i64).into()));
             kv.push(("via".into(), self.via.as_ref().map(|c| c.window_id.clone()).into()));
         }
         v

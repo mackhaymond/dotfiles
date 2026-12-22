@@ -306,6 +306,9 @@ pub fn clean_why(s: &str) -> String {
     crate::tmux::one_line(s)
 }
 
+/// Why an [A6] record is not closed on yet.
+const ESC_UNCHECKED: &str = "just stopped: what it left running is not checked yet";
+
 /// The whole pipeline: for every row, `record::build` with its H
 /// (`harness::pick`) and the pause files; family links (`family::Graph`);
 /// then, descendants before ancestors, kid counts (`family::kids_of`) ->
@@ -580,11 +583,17 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
 
     // stopped_for_pause: a dialog counts as stopped; a raised ask does only
     // once nothing of its own runs (the mirror of pausable).
-    let stopped_v = dialog_ask.is_some() || (!turn.open && !rec.work.own);
+    // [A6] an Esc read off Claude's status, the watcher's own look at what it
+    // left behind (a background shell, agents) still to come: idle to SHOW,
+    // but nothing is closed or called stopped on it for that tick or three.
+    let esc_unchecked = rec.approx.iter().any(|a| a == crate::record::A6);
+    let stopped_v = dialog_ask.is_some() || (!turn.open && !rec.work.own && !esc_unchecked);
     let stopped_why = if stopped_v && ask.is_some() {
         "waiting on you".to_string()
     } else if stopped_v {
         "turn ended, nothing of its own out".to_string()
+    } else if esc_unchecked && own_terms.is_empty() {
+        ESC_UNCHECKED.to_string()
     } else {
         own_terms.join(", ")
     };
@@ -620,6 +629,8 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
         (false, "paused: prefix P resumes it".into())
     } else if bv == Busy::Starting {
         (false, "just started".into())
+    } else if esc_unchecked {
+        (false, ESC_UNCHECKED.into())
     } else if shell {
         (true, "no record (plain shell)".into())
     } else {

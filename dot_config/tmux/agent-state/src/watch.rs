@@ -124,7 +124,10 @@ pub fn run(dirs: &[PathBuf], mut on_flip: impl FnMut()) {
             }
         }
         // (A write between the look and its watch would be lost: look again.)
-        if !added {
+        if open.is_empty() {
+            // No directory yet (Claude never ran here): nothing to wake us.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        } else if !added {
             // SAFETY: one valid event slot; no timeout (sleep until one comes).
             let mut ev = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
             if unsafe { kevent(kq, std::ptr::null(), 0, &mut ev, 1, std::ptr::null()) } < 0

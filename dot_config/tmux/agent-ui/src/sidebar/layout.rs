@@ -5237,10 +5237,12 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
     // working are such work: `⚙ N`, N of them.)
     let kids = Some(a.kids_running()).filter(|&n| n > 0);
     let tail = if moves { None } else { crate::model::bg_tail(a.cat, a.work_out, a.bg_count.or(kids)) }.unwrap_or_default();
+    // (Other asks of this tab behind it, [`Need::more`]: `◉ asks +1`.)
+    let more = if n.more > 0 && !moves { format!(" +{}", n.more) } else { String::new() };
     let state = |full: bool| match &word {
-        Some(x) if full => bold(format!("{} {}{tail}", x.glyph, x.word), hue),
+        Some(x) if full => bold(format!("{} {}{more}{tail}", x.glyph, x.word), hue),
         Some(x) if moves => bold(x.glyph, hue),
-        _ => bold(a.glyph, hue),
+        _ => bold(format!("{}{more}", a.glyph), hue),
     };
     // An asking agent's % done, frozen at its last report ([`pct_seg`]):
     // at the right end, after the word. (Done: the `✓ done` word is its
@@ -5305,9 +5307,6 @@ fn need_rows(n: &Need, cx: Cx, lines: u8, tint: usize, space: Ink) -> Vec<Row> {
         if let Some(c) = &n.via {
             let who = c.letter.map_or_else(|| KID_MARK.to_string(), |l| format!("{KID_MARK}{l}: "));
             l2.push(seg(who, "sub"));
-        }
-        if n.more > 0 {
-            l2.push(seg(format!("+{} more ", n.more), "sub"));
         }
         if n.reason.is_empty() {
             l2.push(seg(n.reason_word.clone(), hue));

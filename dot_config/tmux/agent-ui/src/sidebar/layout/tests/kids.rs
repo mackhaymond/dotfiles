@@ -456,7 +456,10 @@ fn parent_and_child_asking_are_one_card() {
     let t = texts(&f);
     let cards: Vec<usize> = f.needs.clone().filter(|&y| t[y].contains("Abby orchestrator")).collect();
     assert_eq!(cards.len(), 1, "{t:#?}");
-    assert!(t[cards[0] + 1].contains("+1 more"), "{t:#?}");
+    assert!(t[cards[0]].contains("+1"), "{t:#?}");
+    // The menu's Active filter still lists the child behind it.
+    let kid = v.agents().find(|x| x.window_id == "@4").unwrap();
+    assert!(crate::menu::rows::is_active(&v, kid));
     assert_eq!(wins(&f.rows[cards[0]]), ["@1"]);
     let v = fam("idle", Some(ASK));
     assert_eq!((stand_ins(&v), v.needs.iter().map(|n| n.more).sum::<usize>()), (vec!["@4"], 0));

@@ -620,6 +620,7 @@ fn a_kids_ask_keeps_its_parent_listed() {
         assert!(!ys.is_empty() && ys.len() <= 3, "{mode:?} {t:#?}");
         assert!(ys.iter().all(|y| f.needs.contains(y)));
         assert!(t[ys[0]].contains('↳'), "{mode:?} {:?}", t[ys[0]]);
+        assert!(mode == Mode::Rail || t[ys[0]].contains("+1"), "{t:#?}");
     }
 }
 

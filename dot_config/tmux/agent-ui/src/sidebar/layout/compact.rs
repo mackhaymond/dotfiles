@@ -956,11 +956,17 @@ fn need_item(n: &Need, k: K, ord: usize, level: u8) -> It {
     // is its done mark, no `✓` beside it.)
     let pct = a.progress_cell(k.now).filter(|c| *c != crate::progress::Cell::Done);
     let (cap0, name) = (cap.clone(), short_title(a));
+    // (Other asks of this tab behind it: ` +1`. The rail has no cell for it.)
+    let tail = || {
+        let mut v = if n.more > 0 { vec![bold(format!(" +{}", n.more), hue)] } else { Vec::new() };
+        v.extend(pct_tail(pct));
+        v
+    };
     let c = match (&n.via, k.rail) {
         (Some(_), true) => rail_card(line(w, vec![bold("↳", hue), cap]), seg(" ", "text"), pct, w, doing.is_some()),
         (None, true) => rail_card(line(w, vec![seg(RAIL_HEAVY, hue), cap]), seg(RAIL_HEAVY, hue), pct, w, doing.is_some()),
-        (Some(kid), false) => card(w, cap, vec![seg("↳ ", "sub")], &sanitize(kid.kid_title()), &style, pct_tail(pct)),
-        (None, false) => card(w, cap, Vec::new(), &name, &style, pct_tail(pct)),
+        (Some(kid), false) => card(w, cap, vec![seg("↳ ", "sub")], &sanitize(kid.kid_title()), &style, tail()),
+        (None, false) => card(w, cap, Vec::new(), &name, &style, tail()),
     };
     let c = match doing.filter(|_| !k.rail) {
         Some(v) => busy_card(w, &cap0, v.word(), &name, &c),

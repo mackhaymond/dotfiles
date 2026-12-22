@@ -2892,6 +2892,13 @@ EOF
                         cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{!=:#{@agent_ask_bg},}}" \
                             "${aseen}set-option -w -t $win @agent_state $ask_to ; set-option -w -t $win @agent_since '$tick_now $ask_to' ; set-option -w -t $win @agent_seen_at $tick_now ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_ask_bg$ask_dk" \
                             && [ "$state" = "$ask_to" ] && { changed=1; state_moved=1; }
+                    elif [ "$state" = needs-input ] \
+                        && [ "$("$AS_BIN" get "$win" --field show 2>/dev/null)" = working ]; then
+                        # Answered already, its tool still running (Claude is
+                        # busy again): clear-current's twin.
+                        cas_write "$win" "#{&&:#{==:#{@agent_state},needs-input},#{==:#{@agent_ask_bg},}}" \
+                            "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running' ; set-option -w -t $win @agent_seen_at $tick_now ; set-option -uw -t $win @agent_ask_from ; set-option -uw -t $win @agent_detail_kind" \
+                            && [ "$state" = running ] && { changed=1; state_moved=1; }
                     elif [ "$state" = needs-input ]; then
                         # @agent_ask_from (the indicator's ASKER GATE) goes
                         # with the needs-input it described, as in set_state;
