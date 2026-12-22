@@ -208,6 +208,72 @@ fn answers_only_a_dialog_on_screen() {
     assert_eq!(s.answer(&allow, "maybe").status.code(), Some(2));
 }
 
+/// The dialog that was refused on 2026-12-22 (a subagent's MCP call a hook
+/// asks about, beside a side panel), in a pane its size: allow presses the
+/// plain Yes. In a pane too short for it, neither verdict sends anything,
+/// and the refusal says why.
+#[test]
+fn a_tall_mcp_dialog() {
+    let s = Server::start("mcp");
+    for (name, verdict, key) in [("tall", "allow", "31"), ("tallno", "deny", "1b")] {
+        let w = s.agent(name, "perm_mcp_hook", "claude", "perm");
+        s.tmux(&["resize-window", "-t", &w, "-x", "222", "-y", "80"]);
+        s.tmux(&["set-option", "-w", "-t", &w, "@agent_prompt_nonce", "0123456789abcdef"]);
+        s.tmux(&["set-option", "-w", "-t", &w, "@agent_detail", "mcp__pty__run cp $T/Widget.orig.txt src/widgets/list/Widget.txt; git diff --stat…"]);
+        let o = s.answer_with(&w, verdict, &["--nonce", "0123456789abcdef"]);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(s.got(name), key);
+    }
+
+    let w = s.agent("short", "perm_mcp_hook", "claude", "perm");
+    s.tmux(&["resize-window", "-t", &w, "-x", "222", "-y", "25"]);
+    for verdict in ["allow", "deny"] {
+        let o = s.answer(&w, verdict);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("short: the top of that prompt is off screen · answer it in its tab"), "{o:?}");
+    }
+    assert_eq!(s.got("short"), "");
+    assert_eq!(s.opt(&w, "@agent_state"), "needs-input");
+}
+
+/// Another tool's dialog than the window's detail names (one no hook told
+/// of, drawn over a listed gate). An answer by nonce, which matches, sends
+/// nothing and does not spend it; one without a nonce (the sidebar, the
+/// menu, CuaNotch) presses as it always has.
+#[test]
+fn another_tools_dialog_over_the_gate() {
+    let s = Server::start("over");
+    let nonce = "0123456789abcdef";
+    let gate = |name: &str, detail: &str| {
+        let w = s.agent(name, "perm_bash", "claude", "perm");
+        s.tmux(&["set-option", "-w", "-t", &w, "@agent_prompt_nonce", nonce]);
+        s.tmux(&["set-option", "-w", "-t", &w, "@agent_detail", detail]);
+        w
+    };
+    let detail = "mcp__pty__run git push";
+    let w = gate("phone", detail);
+    for verdict in ["allow", "deny"] {
+        let o = s.answer_with(&w, verdict, &["--nonce", nonce, "--detail", detail]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("phone: its screen shows another prompt · answer it in its tab"), "{o:?}");
+    }
+    assert_eq!(s.got("phone"), "");
+    assert_eq!(s.opt(&w, "@agent_state"), "needs-input");
+    assert_eq!(s.opt(&w, SPENT), "");
+    // The gate's own tool: the same nonce answers.
+    s.tmux(&["set-option", "-w", "-t", &w, "@agent_detail", "Bash git push"]);
+    let o = s.answer_with(&w, "allow", &["--nonce", nonce]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.got("phone"), "31");
+
+    for (name, more) in [("sidebar", &[][..]), ("cuanotch", &["--detail", detail])] {
+        let w = gate(name, detail);
+        let o = s.answer_with(&w, "allow", more);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(s.got(name), "31", "{name}");
+    }
+}
+
 /// A pane left in copy mode captures its live screen but would take the
 /// keys as copy-mode commands: the mode is cancelled in the same command,
 /// then the key lands. Synchronized panes are refused (every pane would

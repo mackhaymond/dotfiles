@@ -1,0 +1,73 @@
+                                                                                                                                                                         │                                                  ✕
+                                                                                                                                                                         │2 running · 14 accepted
+                                                                                                                                                                         │
+                                                                                                                                                                         │● 7 Tidy the parser                            1h02
+                                                                                                                                                                         │  code/projects/example/src/** +1
+                                                                                                                                                                         │
+                                                                                                                                                                         │● 8 Rename the widgets                           12m
+                                                                                                                                                                         │  code/projects/example/ui/**
+                                                                                                                                                                         │
+                                                                                                                                                                         │✓ +3 · 4 Fix the build · 5 Add a test ·
+                                                                                                                                                                         │6 Update the docs
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+                                                                                                                                                                         │
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+ Tool use · from the example-plug:some-agent… agent                                                                                   ctrl+x r to report unwanted prompt │
+ pty — Run shell command Tool: (MCP)                                                                                                                                     │
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+ pty: "work"                                                                                                                                                             │
+ agent: "a0000000000000000"                                                                                                                                              │
+ command:                                                                                                                                                                │
+   │ cp $T/Widget.orig.txt src/widgets/list/Widget.txt; git diff --stat -- src/widgets/list/Widget.txt | cat #xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx                       │
+   │ mkdir -p $T/head && git -C /Users/someone/project archive HEAD src | tar x -C $T/head && cd $T/head/src && make -s config && nice -n 10 #xxxxxxxxxxxx               │
+   │ make -j4 TARGET=example DEST="id=$ID" OUT=$T/build all 2>&1 | grep -E 'error:|BUILD' #xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx                                     │
+   │ for i in 1 2 3 4 5 6; do nice -n 10 make TARGET=example DEST="id=$ID" OUT=$T/build check #xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx                           │
+   │ ONLY=ExampleTests/WidgetTests/testRename 2>&1 | grep -E "^Test Case.*(passed|failed)|error:" | cut -c1-200; done; cd #xxxxxxxxxxxxxxxxxxxx                          │
+   │ /Users/someone/project/srcxxxxxxxxxxxxxxxxx                                                                                                                         │
+ timeout_ms: 298000                                                                                                                                                      │
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+ About the pty — Run shell command Tool:                                                                                                                                 │
+ │ Execute a shell command in this session's persistent PTY (a long-lived zsh inside the shared 'agents' tmux session) and return its output and exit code. State        │
+ │ persists across calls: cwd, env vars, functions, aliases, shell options, background jobs — and traps. Note that a `trap ... EXIT` does NOT fire when your comman…     │
+ (ctrl+o to expand description)                                                                                                                                          │
+                                                                                                                                                                         │
+ │ Hook PreToolUse:mcp__pty__run requires confirmation for this tool:                                                                                                    │
+ │ example.json is a file this machine's own service writes, and it reads a request only with a mark it makes itself, so a command never needs to write, move or #xx     │
+ │ LIVE file (~/Library/Application Support/Example/example.json or its .lock): the service owns it, and a hand-written entry looks like a mistake to it. #xxxxxxxxxxxxx │
+ │ Read it freely (cat, jq, cp it out). If this is a test, point it at a temp dir instead (EXAMPLE_FILE=<tmp>/example.json, or a temp HOME). #xxxxxxxxxxxxxxxxxxxxxx     │
+ │ [plugin:example]                                                                                                                                                      │
+ plugin hooks.json to update hooks                                                                                                                                       │
+                                                                                                                                                                         │
+ Do you want to proceed?                                                                                                                                                 │
+ ❯ 1. Yes                                                                                                                                                                │
+   2. Yes, and don't ask again for pty — Run shell command commands in /Users/someone                                                                                    │
+   3. No                                                                                                                                                                 │
+                                                                                                                                                                         │
+ tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel                                                                                            │
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Example session with a long name ─│

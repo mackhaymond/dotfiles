@@ -20,6 +20,11 @@
 //!  Esc to cancel · Tab to amend
 //! ```
 //!
+//! Newer builds write the footer `tab to amend · … · esc to cancel` and
+//! close the dialog with a rule carrying the session's title; a side panel
+//! may be drawn right of it all. The rule the dialog starts with must be on
+//! screen too: one taller than its pane is refused ([`Refusal::OffScreen`]).
+//!
 //! - allow: the digit of the option that reads exactly `Yes` (the single-use
 //!   yes, never "Yes, and don't ask again"), which Claude's select takes as
 //!   a pick on its own (no ⏎).
@@ -130,6 +135,11 @@
 //! sends the keys first adds it to the window's [`SPENT`] list, and its
 //! condition refuses a nonce already there (`already answered`, the same
 //! exit), so a request sent twice cannot answer the next dialog.
+//! With a nonce, Claude's dialog must also not be another tool's than the
+//! window's `@agent_detail` names ([`claude_matches`], [`Refusal::Mismatch`],
+//! exit 1): the nonce pins the window's options, and Claude can draw a
+//! dialog no hook tells of over the gate they name. An answer without a nonce
+//! (the sidebar, the menu, CuaNotch) is not checked for that.
 //! `@agent_prompt_nonce` itself is left alone: the indicator publishes it
 //! from `@agent_prompt_open`, where the gate stays until its tool ends, and
 //! would publish it again. tmux not answering the read is an ordinary
@@ -208,10 +218,14 @@ pub enum Refusal {
     /// A dialog, but not one this knows how to answer (no plain `Yes`, no
     /// `No` last, options out of order, something under it).
     Unknown,
+    /// The dialog, but its top (the rule it starts with) is not on screen:
+    /// taller than its pane, so what it asks for cannot be seen whole.
+    OffScreen,
     /// The dialog, but the select's `❯` is not on its `Yes` line.
     Pointer,
-    /// Codex's overlay, but for another request than the card's (the
-    /// window's `@agent_detail`): one queued behind it, or a kind not read.
+    /// The dialog, but for another request than the card's (the window's
+    /// `@agent_detail`). Codex: one queued behind it, or a kind not read.
+    /// Claude, for an answer by nonce: another tool's.
     Mismatch,
 }
 
@@ -221,6 +235,7 @@ impl Refusal {
             Refusal::NoDialog => "no permission prompt on screen",
             Refusal::Question => "that's a question, not a permission prompt",
             Refusal::Unknown => "can't read that prompt's options",
+            Refusal::OffScreen => "the top of that prompt is off screen · answer it in its tab",
             Refusal::Pointer => "its cursor is off Yes · answer it in its tab",
             Refusal::Mismatch => "its screen shows another prompt · answer it in its tab",
         }
@@ -247,24 +262,98 @@ fn option(l: &str) -> Option<(u8, &str, bool)> {
     Some((n.parse().ok()?, label.trim(), b.starts_with(POINTER)))
 }
 
-/// Text only AskUserQuestion's picker draws.
-const QUESTION_MARKS: [&str; 3] = ["Type something", "Chat about this", "Enter to select"];
+/// Text only AskUserQuestion's picker draws: its two own rows, and its
+/// footer (whose case differs between builds).
+fn picker_mark(l: &str) -> bool {
+    l.contains("Type something") || l.contains("Chat about this") || l.to_lowercase().contains("enter to select")
+}
 
-/// The footer Claude Code draws under a permission dialog's options.
-const FOOTER: &str = "Esc to cancel";
+/// The part of a permission dialog's footer every version draws.
+const ESC: &str = "esc to cancel";
+
+/// The footer Claude Code draws under a permission dialog's options, its
+/// lines joined when `wrapped`: `Esc to cancel · Tab to amend`, or key hints in
+/// any order with that one among them (`tab to amend · ctrl+x ctrl+k twice
+/// to stop background agents · esc to cancel`).
+fn is_footer(s: &str, wrapped: bool) -> bool {
+    let s = s.to_lowercase();
+    let mut hints = s.split('·').map(str::trim);
+    (!wrapped && s.starts_with(ESC)) || (hints.clone().any(|h| h == ESC) && hints.all(|h| h.contains(" to ")))
+}
+
+/// The rule Claude Code starts a dialog with (or an old-style box's top): a
+/// line of `─` from the first column, to the side panel's `│` when there is
+/// one. Some(that edge's column, None without a panel); None for any other
+/// line (the dialog's own lines are all indented, its inner rules `╌`).
+fn top_rule(l: &str) -> Option<Option<usize>> {
+    let l = l.trim_end();
+    let l = l.strip_prefix('╭').unwrap_or(l);
+    let rest = l.trim_start_matches('─');
+    let n = l.chars().count() - rest.chars().count();
+    match rest.chars().next() {
+        _ if n < 10 => None,
+        None => Some(None),
+        Some('╮') if rest.chars().count() == 1 => Some(None),
+        Some('│') => Some(Some(n)),
+        _ => None,
+    }
+}
+
+/// `l` left of the side panel, whose `│` is at column `edge`. A line without
+/// it there is whole.
+fn left_of(l: &str, edge: Option<usize>) -> &str {
+    let mut col = 0;
+    for (i, c) in l.char_indices() {
+        match edge {
+            Some(e) if col < e => col += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
+            Some(e) if col == e && c == '│' => return &l[..i],
+            _ => break,
+        }
+    }
+    l
+}
+
+/// The rule under a dialog's footer, with the session's title in it.
+fn closing_rule(l: &str) -> bool {
+    l.starts_with("──") && l.trim_end().ends_with('─')
+}
 
 /// Read Claude Code's permission dialog off a `capture-pane -p` of the
 /// visible screen. It must be the LAST thing drawn: the last line starting
 /// "Do you want to", numbered options under it (1, 2, … in order) with one
 /// that reads exactly `Yes` and a `No…` one last, then nothing but blank
-/// lines, a wrapped option's indented continuation, and the `Esc to
-/// cancel` footer. Anything else (the input box back under it, a picker's
-/// marks) is a refusal; so is the select's `❯` anywhere but on `Yes`.
+/// lines, a wrapped option's indented continuation, the footer
+/// ([`is_footer`]) and the rule that closes it. Anything else (the input box
+/// back under it, a picker's marks) is a refusal; so is the select's `❯`
+/// anywhere but on `Yes`, and a dialog whose top ([`top_rule`]) is not on
+/// screen. A side panel right of the dialog is not read ([`left_of`]).
 pub fn detect(capture: &str) -> Result<Dialog, Refusal> {
+    read_claude(capture).map(|(d, _)| d)
+}
+
+/// [`detect`]'s dialog, and its text from under its top rule to its
+/// question, that one included ([`claude_matches`]): each line [`bare`].
+fn read_claude(capture: &str) -> Result<(Dialog, Vec<&str>), Refusal> {
     let lines: Vec<&str> = capture.lines().collect();
-    let q = lines.iter().rposition(|l| bare(l).starts_with("Do you want to ")).ok_or(Refusal::NoDialog)?;
-    let body = &lines[q + 1..];
-    if body.iter().any(|l| QUESTION_MARKS.iter().any(|m| l.contains(m))) {
+    // The question, and its dialog's top: the nearest rule above it.
+    let found = (0..lines.len()).rev().find_map(|q| {
+        // Most lines are not it, panel or no panel.
+        if !lines[q].contains("Do you want to ") {
+            return None;
+        }
+        let top = lines[..q].iter().enumerate().rev().find_map(|(i, l)| top_rule(l).map(|edge| (i, edge)));
+        bare(left_of(lines[q], top.and_then(|t| t.1))).starts_with("Do you want to ").then_some((q, top))
+    });
+    let Some((q, top)) = found else {
+        // Its options and footer alone: even the question is off screen.
+        let picker = lines.iter().any(|l| picker_mark(l));
+        let row = |l: &&str| option(l).is_some_and(|(_, t, pointed)| pointed && t == "Yes");
+        let cut = !picker && lines.iter().any(row) && lines.iter().any(|l| is_footer(bare(l), false));
+        return Err(if cut { Refusal::OffScreen } else { Refusal::NoDialog });
+    };
+    let edge = top.and_then(|t| t.1);
+    let body: Vec<&str> = lines[q + 1..].iter().map(|l| left_of(l, edge)).collect();
+    if body.iter().any(|l| picker_mark(l)) {
         return Err(Refusal::Question);
     }
     let opts: Vec<(usize, u8, &str, bool)> =
@@ -272,28 +361,156 @@ pub fn detect(capture: &str) -> Result<Dialog, Refusal> {
     if opts.is_empty() {
         return Err(Refusal::NoDialog);
     }
+    if top.is_none() && opts[0].2.starts_with("Yes") {
+        return Err(Refusal::OffScreen);
+    }
     if opts.iter().enumerate().any(|(k, o)| usize::from(o.1) != k + 1) {
         return Err(Refusal::Unknown);
     }
     let yes_opt = opts.iter().find(|o| o.2 == "Yes").ok_or(Refusal::Unknown)?;
     let yes = yes_opt.1;
+    // A line under it that is no option: the rest of a longer label.
+    if body.get(yes_opt.0 + 1).is_some_and(|l| !bare(l).is_empty() && option(l).is_none()) {
+        return Err(Refusal::Unknown);
+    }
     let &(last_at, no, label, _) = opts.last().expect("not empty");
     let no_word = label == "No" || label.starts_with("No,") || label.starts_with("No ");
     if !no_word || no <= yes {
         return Err(Refusal::Unknown);
     }
-    // Under the last option: its wrapped tail, blanks, the footer; nothing else.
-    for l in &body[last_at + 1..] {
-        let indented = l.starts_with("    ") && !bare(l).is_empty();
-        let footer = bare(l).starts_with(FOOTER);
-        if !(bare(l).is_empty() || indented || footer) {
+    // Under the last option: its wrapped tail, blanks, the footer (a
+    // paragraph) and its closing rule; nothing else.
+    let mut under = body[last_at + 1..].iter().peekable();
+    let (mut footer, mut closed) = (false, false);
+    while let Some(l) = under.next() {
+        if bare(l).is_empty() || (l.starts_with("    ") && !closed) {
+            continue;
+        }
+        if footer && !closed && closing_rule(l) {
+            closed = true;
+            continue;
+        }
+        let mut para = bare(l).to_string();
+        let mut wrapped = false;
+        // Its wrapped lines have the dialog's one-space indent (the input
+        // box starts at the first column, the status line at the third).
+        // Once it is whole, nothing more belongs to it.
+        while !is_footer(&para, wrapped) {
+            let Some(more) = under.next_if(|l| l.starts_with(' ') && l[1..].starts_with(|c: char| c != ' ' && c != POINTER)) else {
+                break;
+            };
+            wrapped = true;
+            para.push(' ');
+            para.push_str(bare(more));
+        }
+        if footer || !is_footer(&para, wrapped) {
             return Err(Refusal::Unknown);
         }
+        footer = true;
     }
     if !yes_opt.3 {
         return Err(Refusal::Pointer);
     }
-    Ok(Dialog { yes, no })
+    let from = top.map_or(0, |t| t.0 + 1);
+    let head = lines[from..=q].iter().map(|l| bare(left_of(l, edge))).collect();
+    Ok((Dialog { yes, no }, head))
+}
+
+/// What asks, as far as a detail's first word or a dialog's title says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asker {
+    Bash,
+    /// Edit, MultiEdit, Write, NotebookEdit.
+    File,
+    Fetch,
+    /// An MCP tool, by its server ([`server_key`]).
+    Mcp(String),
+    /// A sandboxed command's connection: no tool call, no PermissionRequest.
+    Network,
+    /// Not known here.
+    Unknown,
+}
+
+/// An MCP server as both its tools' names (`mcp__claude_ai_Gmail__…`) and
+/// its dialogs (`claude.ai Gmail — …`) give it.
+fn server_key(s: &str) -> String {
+    s.trim().chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+/// The tool a Claude gate's detail (sanitized) names. None when it names
+/// none: empty, or a Notification's sentence. agent-tab-indicator.sh writes
+/// `<tool_name> <arg>` from a PermissionRequest, else the name in `Claude
+/// needs your permission to use <name>` (`Fetch`, `pty - run (MCP)`), else
+/// the whole message.
+fn claude_ask(d: &str) -> Option<Asker> {
+    let tool = d.split(' ').next().unwrap_or(d);
+    if let Some(rest) = tool.strip_prefix("mcp__") {
+        return Some(Asker::Mcp(server_key(rest.split("__").next().unwrap_or(rest))));
+    }
+    let known = match tool {
+        "Bash" => Some(Asker::Bash),
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Update" | "Create" => Some(Asker::File),
+        "WebFetch" | "Fetch" => Some(Asker::Fetch),
+        _ => None,
+    };
+    let mcp = d.strip_suffix("(MCP)").and_then(|n| n.split_once(" — ").or_else(|| n.split_once(" - ")));
+    match (known, mcp) {
+        // `Bash echo a - b (MCP)` is a command; `Fetch - get (MCP)` a server.
+        (Some(k), Some((server, _))) if server != tool => Some(k),
+        (_, Some((server, _))) => Some(Asker::Mcp(server_key(server))),
+        (Some(k), None) => Some(k),
+        // "Claude needs your input", "A sandboxed command needs network access".
+        (None, None) => {
+            let word = tool.starts_with(|c: char| c.is_ascii_uppercase()) && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (word && !matches!(tool, "Claude" | "A")).then_some(Asker::Unknown)
+        }
+    }
+}
+
+/// Who a dialog's title (its first line, less ` · from the … agent` and a
+/// right-aligned hint) says is asking.
+fn dialog_asker(head: &[&str]) -> Asker {
+    let mut lines = head.iter().filter(|l| !l.is_empty());
+    let title = lines.next().map_or("", |l| l.split(" · ").next().unwrap_or(l).split("   ").next().unwrap_or(l).trim());
+    if title.starts_with("Network request") || head.last().is_some_and(|q| q.starts_with("Do you want to allow this connection")) {
+        return Asker::Network;
+    }
+    if title.starts_with("Bash command") {
+        return Asker::Bash;
+    }
+    if ["Edit file", "Create file", "Overwrite file", "Edit notebook"].iter().any(|t| title.starts_with(t)) {
+        return Asker::File;
+    }
+    if title == "Fetch" {
+        return Asker::Fetch;
+    }
+    if title == "Tool use" {
+        // `pty — Run shell command Tool: (MCP)`, wrapped or not, above the
+        // first inner rule.
+        let name = lines.take_while(|l| !l.starts_with('╌')).copied().collect::<Vec<_>>().join(" ");
+        if let Some((server, _)) = name.split_once(" — ").or_else(|| name.split_once(" - ")).filter(|_| name.contains("(MCP)")) {
+            return Asker::Mcp(server_key(server));
+        }
+    }
+    Asker::Unknown
+}
+
+/// The dialog (`head`, [`read_claude`]'s) can be the one the window's
+/// `@agent_detail` names, by the tool alone: its command, file or address is
+/// not compared. False when both name a known kind of tool and the kinds
+/// differ, or an MCP tool of another server; and for a sandboxed command's
+/// connection under a detail that names any tool, since no hook tells of
+/// that dialog and the detail is then some other gate's. A Bash detail goes
+/// with an edit's dialog too (`sed -i` is drawn as the edit it makes). A tool
+/// or a title not known here, or a detail that names none, is not compared.
+fn claude_matches(head: &[&str], detail: &str) -> bool {
+    let d = crate::text::sanitize(detail);
+    let Some(asker) = claude_ask(d.trim()) else { return true };
+    match (&asker, &dialog_asker(head)) {
+        (_, Asker::Network) => false,
+        (Asker::Unknown, _) | (_, Asker::Unknown) | (Asker::Bash, Asker::File) => true,
+        (a, b) => a == b,
+    }
 }
 
 /// Codex's select pointer.
@@ -576,10 +793,13 @@ pub fn detect_codex(capture: &str) -> Result<Dialog, Refusal> {
 /// ([`read_codex`]) asking what the detail names ([`codex_matches`]; else
 /// [`Refusal::Mismatch`]: Codex queues approvals, so with parallel tool
 /// calls or a subagent's gate the detail, the LATEST request, can name one
-/// the screen does not show yet).
-pub fn detect_for(kind: &str, capture: &str, detail: &str) -> Result<Dialog, Refusal> {
+/// the screen does not show yet). `by_nonce`: the caller named the gate by
+/// its nonce and cannot see the pane (the phone), so Claude's dialog must
+/// not be another tool's than the detail's either ([`claude_matches`]).
+pub fn detect_for(kind: &str, capture: &str, detail: &str, by_nonce: bool) -> Result<Dialog, Refusal> {
     if kind.trim() != "codex" {
-        return detect(capture);
+        let (d, head) = read_claude(capture)?;
+        return if by_nonce && !claude_matches(&head, detail) { Err(Refusal::Mismatch) } else { Ok(d) };
     }
     let o = read_codex(capture)?;
     if codex_matches(&o.ask, detail) { Ok(o.dialog) } else { Err(Refusal::Mismatch) }
@@ -936,7 +1156,7 @@ pub fn answer_nonce(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, p
     };
     let (first, screen) = out.split_once('\n').unwrap_or((&out, ""));
     let st = PaneState::parse(first).ok_or_else(|| format!("{}: can't read its pane", w.label))?;
-    let d = detect_for(&w.kind, screen, &w.detail).map_err(|r| format!("{}: {}", w.label, r.words()))?;
+    let d = detect_for(&w.kind, screen, &w.detail, nonce.is_some()).map_err(|r| format!("{}: {}", w.label, r.words()))?;
     let asked = Asked { since: &w.since, detail: &w.detail };
     let cmd = plan_nonce(&st, d, v, &pane, asked, nonce).map_err(|e| format!("{}: {e}", w.label))?;
     match tmux.run(&cmd) {

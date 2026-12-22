@@ -8,6 +8,16 @@ use crate::tmux::tests::row;
 const BASH: &str = include_str!("fixtures/perm_bash.txt");
 const WRITE: &str = include_str!("fixtures/perm_write.txt");
 const NARROW: &str = include_str!("fixtures/perm_narrow.txt");
+/// Captured live on 2026-12-22 (222 columns) and then anonymised: every row
+/// and column is where it was, but the command, the hook's words, the paths,
+/// the names and all above the dialog are invented. The pty tool's own name
+/// and description are as drawn (public in this repo). A subagent's MCP call
+/// a hook asks about, a side panel right of the dialog's `│` edge, the
+/// `tab to amend · … · esc to cancel` footer and a titled rule under it.
+const MCP_HOOK: &str = include_str!("fixtures/perm_mcp_hook.txt");
+/// Made from [`MCP_HOOK`], not captured: 64 columns, no panel, its options
+/// and footer wrapped.
+const MCP_NARROW: &str = include_str!("fixtures/perm_mcp_narrow.txt");
 const ASK: &str = include_str!("fixtures/ask.txt");
 const ANSWERED: &str = include_str!("fixtures/answered.txt");
 const DENIED: &str = include_str!("fixtures/denied.txt");
@@ -34,12 +44,107 @@ fn claude_permission_dialogs_match() {
     // A 50-column pane: options wrap onto indented lines.
     assert_eq!(detect(NARROW), Ok(Dialog { yes: 1, no: 4 }));
     // Older layouts: the No option's "(esc)" tail, a rounded box.
-    let tell = "x\n Do you want to make this edit to a.rs?\n ❯ 1. Yes\n   2. Yes, and don't ask again this session\n   \
+    let tell = "x\n────────────────\n Do you want to make this edit to a.rs?\n ❯ 1. Yes\n   2. Yes, and don't ask again this session\n   \
                 3. No, and tell Claude what to do differently (esc)\n";
     assert_eq!(detect(tell), Ok(Dialog { yes: 1, no: 3 }));
-    let boxed = "│ Do you want to proceed?                │\n│ ❯ 1. Yes                               │\n\
+    let boxed = "╭────────────────────────────────────────╮\n│ Do you want to proceed?                │\n│ ❯ 1. Yes                               │\n\
                  │   2. No, and tell Claude what to do    │\n";
     assert_eq!(detect(boxed), Ok(Dialog { yes: 1, no: 2 }));
+}
+
+/// Lines of `s` from the one `from` names to the one before `to` names, cut.
+fn without(s: &str, from: &str, to: &str) -> String {
+    let l: Vec<&str> = s.lines().collect();
+    let a = l.iter().rposition(|l| l.contains(from)).expect(from);
+    let b = a + l[a..].iter().position(|l| l.contains(to)).expect(to);
+    [&l[..a], &l[b..]].concat().join("\n")
+}
+
+/// The dialog that was refused on 2026-12-22, and the shapes next to it.
+#[test]
+fn mcp_dialog_a_hook_asks_about() {
+    let ok = Ok(Dialog { yes: 1, no: 3 });
+    assert_eq!(detect(MCP_HOOK), ok);
+    assert_eq!(detect(MCP_NARROW), ok);
+    // The main agent's own call.
+    let main = MCP_HOOK.replace(" · from the example-plug:some-agent… agent", &" ".repeat(42));
+    assert_ne!(main, MCP_HOOK);
+    assert_eq!(detect(&main), ok);
+    for s in [MCP_HOOK, MCP_NARROW, &main] {
+        // No hook block; the tool's description expanded, or not there.
+        assert_eq!(detect(&without(s, "Hook PreToolUse", "Do you want to proceed?")), ok);
+        assert_eq!(detect(&s.replace("(ctrl+o to expand description)", "(ctrl+o to collapse description)")), ok);
+        assert_eq!(detect(&without(s, "About the pty", "Hook PreToolUse")), ok);
+        // The footer without a background agent to stop, and as it was.
+        for foot in [" tab to amend · esc to cancel", " Esc to cancel · Tab to amend", " Esc to cancel · Tab to amend · ctrl+e to explain"] {
+            let l: Vec<&str> = s.lines().collect();
+            let f = l.iter().rposition(|l| l.starts_with(" tab to amend")).unwrap();
+            let rest = &l[f + 1 + usize::from(l[f + 1].starts_with(' '))..];
+            assert_eq!(detect(&[&l[..f], &[foot], rest].concat().join("\n")), ok, "{foot}");
+        }
+    }
+}
+
+/// Side-panel text beside the option rows is not part of them, whatever it
+/// reads; without the panel's edge it is, and nothing matches.
+#[test]
+fn a_side_panel_beside_the_options() {
+    let beside = |panel: &str| -> String {
+        let l: Vec<&str> = MCP_HOOK.lines().collect();
+        let q = l.iter().rposition(|l| l.starts_with(" Do you want to")).unwrap();
+        l.iter().enumerate().map(|(i, l)| if i >= q { format!("{l}{panel}\n") } else { format!("{l}\n") }).collect()
+    };
+    for panel in ["● 8 Rename the widgets   12m", "4. Chat about this", "Enter to select", "❯ 1. No", "Do you want to proceed?"] {
+        assert_eq!(detect(&beside(panel)), Ok(Dialog { yes: 1, no: 3 }), "{panel}");
+    }
+    let no_edge = beside("● 8").replace('│', " ");
+    assert_eq!(detect(&no_edge), Err(Refusal::Unknown));
+}
+
+/// The new layout's own refusals: what is under the footer, the pointer, no
+/// plain Yes (a "don't ask again" one is never picked), a Yes that wraps.
+#[test]
+fn mcp_dialog_still_refused_when_it_is_not_that() {
+    for s in [MCP_HOOK, MCP_NARROW] {
+        assert_eq!(detect(&format!("{s}❯ \n────────────\n")), Err(Refusal::Unknown));
+        assert_eq!(detect(&format!("{s}\n────────────\n")), Err(Refusal::Unknown));
+        let foot = |by: &str| detect(&s.replace("esc to cancel", by));
+        assert_eq!(foot("esc to interrupt"), Err(Refusal::Unknown));
+        assert_eq!(foot("esc to cancel · manual mode on"), Err(Refusal::Unknown));
+        let always = s.replace("❯ 1. Yes ", "❯ 1. Yes, and don't ask again ").replace("❯ 1. Yes\n", "❯ 1. Yes, and don't ask again\n");
+        assert_ne!(always, s);
+        assert_eq!(detect(&always), Err(Refusal::Unknown));
+        let moved = s.replace("❯ 1. Yes", "  1. Yes").replace("  2. Yes, and", "❯ 2. Yes, and");
+        assert_eq!(detect(&moved), Err(Refusal::Pointer));
+        let wrapped = s.replacen("   2. Yes, and don't", "      and don't ask again\n   2. Yes, and don't", 1);
+        assert_eq!(detect(&wrapped), Err(Refusal::Unknown));
+    }
+    // Something right under the footer, no blank line between.
+    for foot in ["Esc to cancel · Tab to amend", "tab to amend · esc to cancel"] {
+        let s = format!("────────────\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n {foot}\n");
+        assert_eq!(detect(&s), Ok(Dialog { yes: 1, no: 2 }));
+        for l in ["❯ go to it", " ❯ go to it", "  ⏸ plan mode on", " Running…", "● esc to cancel"] {
+            assert_eq!(detect(&format!("{s}{l}\n")), Err(Refusal::Unknown), "{foot} / {l}");
+        }
+    }
+    // The rule closes a footer, never stands for one.
+    assert_eq!(detect(&without(MCP_HOOK, " tab to amend", "Example session")), Err(Refusal::Unknown));
+}
+
+/// A dialog taller than its pane: what it asks for is not all on screen, so
+/// it is refused, and says so, wherever the cut falls.
+#[test]
+fn a_dialog_whose_top_is_off_screen() {
+    for s in [BASH, WRITE, NARROW, MCP_HOOK, MCP_NARROW] {
+        let l: Vec<&str> = s.lines().collect();
+        let yes = l.iter().rposition(|l| l.contains("1. Yes")).unwrap();
+        let top = l[..yes].iter().rposition(|l| l.starts_with("────")).unwrap();
+        assert!(detect(&l[top..].join("\n")).is_ok());
+        for cut in top + 1..=yes {
+            assert_eq!(detect(&l[cut..].join("\n")), Err(Refusal::OffScreen), "{cut}: {}", l[cut]);
+        }
+    }
+    assert_eq!(Refusal::OffScreen.words(), "the top of that prompt is off screen · answer it in its tab");
 }
 
 #[test]
@@ -55,18 +160,113 @@ fn questions_and_quiet_screens_do_not() {
     assert_eq!(detect(prose), Err(Refusal::NoDialog));
 }
 
+/// Newer builds write footers in lower case: a question's `esc to cancel`
+/// must not make it a permission dialog.
+#[test]
+fn a_question_with_a_lower_case_footer() {
+    let s = "────────────────\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n enter to select · ↑/↓ to navigate · esc to cancel\n";
+    assert_eq!(detect(s), Err(Refusal::Question));
+    assert_eq!(detect(&s.replace("enter to select · ", "tab to amend · ")), Ok(Dialog { yes: 1, no: 2 }));
+    assert_eq!(detect(&ASK.replace("Enter to select", "enter to select").replace("Esc to", "esc to")), Err(Refusal::Question));
+}
+
+/// A dialog titled `title`, asking `question`.
+fn dialog(title: &str, question: &str) -> String {
+    format!("────────────────\n {title}\n╌╌╌╌╌╌╌╌\n x\n╌╌╌╌╌╌╌╌\n {question}\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n")
+}
+
+const PROCEED: &str = "Do you want to proceed?";
+
+/// By nonce, a dialog answers for a detail naming its kind of tool, whatever
+/// the rest of the detail says, and for one that is not compared.
+#[test]
+fn a_nonces_detail_names_the_dialogs_tool() {
+    let mcp = "mcp__pty__run cp $T/Widget.orig.txt src/widgets/list/Widget.txt; git diff --stat…";
+    for (s, details) in [
+        (BASH, ["Bash touch probe2.txt", "Bash", "Bash echo a - b (MCP)"]),
+        (NARROW, ["Bash touch ~/code/proj/a-rather-long-name-for-wrapping.txt", "Bash", "Bash x"]),
+        (WRITE, ["Write probe3.txt", "Create", "Bash sed -i s/x/y/ probe3.txt"]),
+        (MCP_HOOK, [mcp, "mcp__pty__spawn_pty", "pty - Run shell command (MCP)"]),
+        (MCP_NARROW, [mcp, "mcp__pty__run", "pty — Run shell command (MCP)"]),
+    ] {
+        // Not compared: no tool named, or one not known here.
+        for d in details.into_iter().chain(["", "Claude needs your input", "Claude Code needs your input", "-L", "Monitor the log", "Read a.txt"]) {
+            assert_eq!(detect_for("claude", s, d, true), detect(s), "{d}");
+        }
+        assert!(detect(s).is_ok());
+    }
+    for (title, details) in [
+        ("Bash command · from the x agent", ["Bash ls", "Bash"]),
+        ("Edit file", ["Edit src/a.rs", "MultiEdit a.rs"]),
+        ("Overwrite file", ["Write ~/b/a.rs", "Update"]),
+        ("Edit notebook", ["NotebookEdit n.ipynb", "Edit Notebook"]),
+        ("Fetch", ["WebFetch example.com/docs", "Fetch"]),
+        ("Tool use\n claude.ai Gmail — Search threads Tool: (MCP)", ["mcp__claude_ai_Gmail__search_threads x", "claude.ai Gmail - Search threads (MCP)"]),
+        ("Tool use\n Fetch — Get a page Tool: (MCP)", ["mcp__fetch__get x", "Fetch - Get a page (MCP)"]),
+        // A title, or a tool's line, not known here.
+        ("Something new", ["Bash ls", "mcp__pty__run ls"]),
+        ("Tool use\n Look up the docs", ["mcp__pty__run ls", "Write a.txt"]),
+    ] {
+        for d in details {
+            assert!(detect_for("claude", &dialog(title, PROCEED), d, true).is_ok(), "{title} / {d}");
+        }
+    }
+}
+
+/// By nonce, another tool's dialog is refused; without one it is not looked
+/// at.
+#[test]
+fn a_nonces_detail_names_another_tool() {
+    let fetch = dialog("Fetch", "Do you want to allow Claude to fetch this content?");
+    for (s, details) in [
+        (BASH, ["Write probe2.txt", "WebFetch example.com", "mcp__pty__run touch probe2.txt"]),
+        (NARROW, ["Edit a", "Fetch", "pty - run (MCP)"]),
+        (WRITE, ["WebFetch example.com", "mcp__pty__run ls", "mcp__files__write probe3.txt"]),
+        (MCP_HOOK, ["mcp__tmux__send_keys", "Bash touch hello.txt", "Write a.txt"]),
+        (MCP_NARROW, ["mcp__tmux__send_keys", "Bash touch hello.txt", "WebFetch a.com"]),
+        (&fetch, ["Bash curl example.com", "Edit a", "mcp__pty__run ls"]),
+    ] {
+        for d in details {
+            assert_eq!(detect_for("claude", s, d, true), Err(Refusal::Mismatch), "{d}\n{s}");
+            assert_eq!(detect_for("claude", s, d, false), detect(s), "{d}");
+        }
+        assert!(detect(s).is_ok());
+    }
+}
+
+/// The connection dialog of a sandboxed command has no PermissionRequest:
+/// the window can still name a subagent's gate behind it. Its title and
+/// question are Claude Code 2.1.355's own strings; its layout is made up,
+/// none was captured.
+#[test]
+fn a_sandbox_connection_is_no_tools_prompt() {
+    let s = "────────────────\n Network request outside of sandbox\n\n Host: example.com\n\n Do you want to allow this connection?\n ❯ 1. Yes\n   \
+             2. Yes, and don't ask again for example.com\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel\n";
+    let ok = Ok(Dialog { yes: 1, no: 3 });
+    for d in ["Bash curl example.com", "WebFetch example.com", "mcp__pty__run ls", "Monitor x", "Bash"] {
+        assert_eq!(detect_for("claude", s, d, true), Err(Refusal::Mismatch), "{d}");
+        assert_eq!(detect_for("claude", s, d, false), ok, "{d}");
+        let titled = s.replace("Network request outside of sandbox", "Something else");
+        assert_eq!(detect_for("claude", &titled, d, true), Err(Refusal::Mismatch), "{d}");
+    }
+    // Its own notice names no tool: answerable, as before.
+    for d in ["A sandboxed command needs network access", ""] {
+        assert_eq!(detect_for("claude", s, d, true), ok, "{d}");
+    }
+}
+
 #[test]
 fn unknown_layouts_are_refused() {
     // The dialog is still in the scrollback but the input box is under it.
     let under = format!("{BASH}\n────\n❯ \n────\n");
     assert_eq!(detect(&under), Err(Refusal::Unknown));
     // No plain Yes (only the persistent one): never pick it.
-    let always = " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No\n";
+    let always = "────────────────\n Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No\n";
     assert_eq!(detect(always), Err(Refusal::Unknown));
     // No last option is not a No; options out of order.
-    let no_no = " Do you want to proceed?\n ❯ 1. Yes\n   2. Maybe\n";
+    let no_no = "────────────────\n Do you want to proceed?\n ❯ 1. Yes\n   2. Maybe\n";
     assert_eq!(detect(no_no), Err(Refusal::Unknown));
-    let order = " Do you want to proceed?\n ❯ 1. Yes\n   3. No\n";
+    let order = "────────────────\n Do you want to proceed?\n ❯ 1. Yes\n   3. No\n";
     assert_eq!(detect(order), Err(Refusal::Unknown));
     // A question with no options under it.
     assert_eq!(detect(" Do you want to proceed?\n\n"), Err(Refusal::NoDialog));
@@ -370,9 +570,9 @@ fn codex_screens_without_an_overlay_do_not() {
     assert_eq!(detect_codex(CODEX_QUESTION), Err(Refusal::Question));
     assert_eq!(detect_codex(CODEX_QUESTION_CONFIRM), Err(Refusal::Question));
     // detect_for picks by kind (Codex: against the window's detail).
-    assert_eq!(detect_for("codex", CODEX_EXEC, "Bash touch hello.txt"), Ok(Dialog { yes: 1, no: 3 }));
-    assert_eq!(detect_for("claude", CODEX_EXEC, "Bash touch hello.txt"), Err(Refusal::NoDialog));
-    assert_eq!(detect_for("claude", BASH, "anything"), Ok(Dialog { yes: 1, no: 4 }));
+    assert_eq!(detect_for("codex", CODEX_EXEC, "Bash touch hello.txt", false), Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("claude", CODEX_EXEC, "Bash touch hello.txt", false), Err(Refusal::NoDialog));
+    assert_eq!(detect_for("claude", BASH, "anything", false), Ok(Dialog { yes: 1, no: 4 }));
 }
 
 #[test]
@@ -459,9 +659,9 @@ fn codex_overlay_must_be_the_cards_prompt() {
     // Stdin: never.
     assert!(!codex_matches(&CodexAsk::Stdin, "write_stdin y"));
     // detect_for: a queued request's detail on another overlay is refused.
-    assert_eq!(detect_for("codex", CODEX_EXEC, "Bash rm -rf build"), Err(Refusal::Mismatch));
-    assert_eq!(detect_for("codex", CODEX_NETWORK, "Bash curl example.com"), Ok(Dialog { yes: 1, no: 4 }));
-    assert_eq!(detect_for("codex", CODEX_PERMISSIONS, "request_permissions need workspace access"), Ok(Dialog { yes: 1, no: 4 }));
+    assert_eq!(detect_for("codex", CODEX_EXEC, "Bash rm -rf build", false), Err(Refusal::Mismatch));
+    assert_eq!(detect_for("codex", CODEX_NETWORK, "Bash curl example.com", false), Ok(Dialog { yes: 1, no: 4 }));
+    assert_eq!(detect_for("codex", CODEX_PERMISSIONS, "request_permissions need workspace access", false), Ok(Dialog { yes: 1, no: 4 }));
     assert_eq!(Refusal::Mismatch.words(), "its screen shows another prompt · answer it in its tab");
 }
 
@@ -472,17 +672,17 @@ fn codex_overlay_must_be_the_cards_prompt() {
 fn codex_live_patch_and_queue() {
     assert_eq!(read_codex(CODEX_PATCH),
         Ok(CodexOverlay { dialog: Dialog { yes: 1, no: 3 }, ask: CodexAsk::Edits(vec!["/tmp/w/notes.txt".into()]) }));
-    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: /tmp/w/no…"), Ok(Dialog { yes: 1, no: 3 }));
-    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: notes.txt +hi *** End Patch"),
+    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: /tmp/w/no…", false), Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: notes.txt +hi *** End Patch", false),
         Ok(Dialog { yes: 1, no: 3 }));
-    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: /tmp/w/other.txt"), Err(Refusal::Mismatch));
+    assert_eq!(detect_for("codex", CODEX_PATCH, "apply_patch *** Begin Patch *** Add File: /tmp/w/other.txt", false), Err(Refusal::Mismatch));
     assert_eq!(read_codex(CODEX_QUEUED_FIRST).map(|o| o.ask), Ok(CodexAsk::Run("touch q1.txt".into())));
     assert_eq!(read_codex(CODEX_QUEUED_SECOND).map(|o| o.ask), Ok(CodexAsk::Run("touch q2.txt".into())));
-    assert_eq!(detect_for("codex", CODEX_QUEUED_FIRST, "Bash touch q1.txt"), Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("codex", CODEX_QUEUED_FIRST, "Bash touch q1.txt", false), Ok(Dialog { yes: 1, no: 3 }));
     // The second on screen, the window still naming the first: refused.
-    assert_eq!(detect_for("codex", CODEX_QUEUED_SECOND, "Bash touch q1.txt"), Err(Refusal::Mismatch));
+    assert_eq!(detect_for("codex", CODEX_QUEUED_SECOND, "Bash touch q1.txt", false), Err(Refusal::Mismatch));
     // Renamed for the one on screen ([`codex_run_detail`]): answerable.
-    assert_eq!(detect_for("codex", CODEX_QUEUED_SECOND, &codex_run_detail("touch q2.txt")), Ok(Dialog { yes: 1, no: 3 }));
+    assert_eq!(detect_for("codex", CODEX_QUEUED_SECOND, &codex_run_detail("touch q2.txt"), false), Ok(Dialog { yes: 1, no: 3 }));
 }
 
 /// DETAIL_JQ's shape for a command: `Bash <cmd>`, whitespace collapsed,

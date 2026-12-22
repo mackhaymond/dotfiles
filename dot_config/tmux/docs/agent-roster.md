@@ -2540,7 +2540,10 @@ allowed or denied without going to its tab:
   `n deny` first: Space y / Space n answer at once (no y/n of the menu's
   own; the capture below is the check).
 - **CLI.** `agent-ui answer <@id> allow|deny [--client <tty>] [--since
-  <raw>] [--detail <raw>]`: exit 0 sent, 1 refused (said through
+  <raw>] [--detail <raw>] [--nonce <value>]`: exit 0 sent, 3 the nonce is
+  not the window's `@agent_prompt_nonce` or was already answered with
+  (nothing sent; spent nonces are kept in `@agent_prompt_nonce_spent`), 1
+  refused or a tmux read failed (said through
   notify.sh, warn, to `--client` when given; `$NOTIFY_SH` names another),
   2 usage (an unknown flag, a flag without its value or given twice; older
   CuaNotch builds take exit 2 as "fall back"). `--since` / `--detail` are
@@ -2582,10 +2585,20 @@ Every path runs `answer::answer`, which sends nothing unless it is sure:
    `src/answer/fixtures/`): the last line starting `Do you want to` (`…
    proceed?`, `… create x.txt?`, `… make this edit to …?`), numbered options
    under it in order, one reading exactly `Yes` and a `No…` one last, then
-   only blanks, wrapped option lines and the `Esc to cancel · Tab to
-   amend` footer. An answered prompt (the input box is back), an
+   only blanks, wrapped option lines, the footer (`Esc to cancel · Tab to
+   amend`, or a row of key hints in any order that holds `esc to cancel`,
+   wrapped or not) and at most one closing rule under it (2.1.355 draws
+   one, with the session's title). A side panel beside the dialog is
+   cropped at the `│` where the dialog's own top rule ends. The top rule
+   must be on screen: a dialog taller than the pane is refused (`the top
+   of that prompt is off screen · answer it in its tab`), and so is a
+   `Yes` row that wraps. With `--nonce` (the phone) the dialog's kind of
+   tool (Bash, a file edit, Fetch, an MCP server, the sandbox network
+   dialog) must not contradict the tool `@agent_detail` names (`its screen
+   shows another prompt · answer it in its tab`); chips, the menu and
+   CuaNotch send no nonce and skip that. An answered prompt (the input box is back), an
    AskUserQuestion picker (`Type something.`, `Chat about this`, `Enter to
-   select`) or any other layout is refused, with nothing sent; so is the
+   select` in any case) or any other layout is refused, with nothing sent; so is the
    select's `❯` anywhere but on the `Yes` line (moved onto an editable
    "don't ask again" row, a digit would type into it).
 4. The capture rides in one tmux call with the pane's `cursor_y`,
