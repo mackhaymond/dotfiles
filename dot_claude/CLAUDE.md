@@ -183,6 +183,17 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   still out (that finish already notifies him). Main agent only: a
   subagent or workflow agent (a tab child counts as a subagent) never runs
   it; it reports to its orchestrator, which decides.
+- **Decisions go through the question tool.** When you need a decision from
+  Mack, ask with the structured question tool (Claude Code:
+  `AskUserQuestion`), never buried in prose: one question per decision, 2-4
+  options, your recommendation first, each label ≤5 words with a one-line
+  consequence. He is often on his phone, where options are buttons he can
+  tap; a question in a paragraph is one he has to type an answer to. Free
+  text only when no option set fits. This changes how you ask, not how
+  often. Optional offers ("want me to also…?") are not questions: don't ask
+  them. Subagents and tab children never ask him; they report to their
+  orchestrator. With work still out, `agent-needs-you` is still required for
+  him to see it.
 - **% done is automatic.** Every tab's row gets its % and ETR from
   agent-time by itself (the global window option `@agent_progress_auto 1`);
   a hook line on Mack's prompt says `This tab reports progress

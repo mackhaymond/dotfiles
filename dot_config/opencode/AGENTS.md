@@ -145,6 +145,15 @@ agent, letter, parked tab or NEEDS YOU.
   User-facing messages go through `~/.config/tmux/scripts/notify.sh`, never
   `tmux display-message`. Test tmux only on a private `-L` server
   (`unset TMUX`, `-f /dev/null`).
+- **Decisions go through the question tool.** When you need a decision from
+  Mack, ask with the structured question tool (OpenCode: `question`), never
+  buried in prose: one question per decision, 2-4 options, your
+  recommendation first, each label ≤5 words with a one-line consequence. He
+  is often on his phone, where options are buttons he can tap; a question in
+  a paragraph is one he has to type an answer to. Free text only when no
+  option set fits. This changes how you ask, not how often. Optional offers
+  ("want me to also…?") are not questions: don't ask them. Subagents and tab
+  children never ask him; they report to their orchestrator.
 
 ## Report % done
 

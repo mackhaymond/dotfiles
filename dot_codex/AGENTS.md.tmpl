@@ -65,6 +65,10 @@ where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
 "**In-process or tab:** default to your own in-process subagents\n  (`collaboration.spawn_agent`).")
 
   (list
+"ask with the structured question tool (Claude Code:\n  `AskUserQuestion`), never buried in prose:"
+"ask with your structured question tool\n  (`request_user_input` or `request_user_input_async`, whichever is\n  listed), never buried in prose:")
+
+  (list
 "- **Report % done (every agent).** `progress(pct, label)`:"
 "- **Report % done (every agent).** `progress(pct, label)`, the tmux MCP's\n  `mcp__tmux__progress` tool (in code mode:\n  `await tools.mcp__tmux__progress({pct: 40, label: \"running tests\"})`;\n  it may be deferred: find it in `ALL_TOOLS`):")
 
