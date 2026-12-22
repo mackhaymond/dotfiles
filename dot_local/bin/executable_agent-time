@@ -1853,12 +1853,33 @@ def pace_floor(pct, p0, e, e0):
     return max((e - e0) * (100 - pct) / (pct - p0), 0.01) / PACE_FLOOR_X
 
 
-def remaining(mu, sd, elapsed_min, pct, corr, p0=0.0, e0=0.0, joined=False):
+def pace_now(pct, p0, e, e0, e_at=None):
+    """The pace as it stands now: (weight, minutes left by pace, floor).
+    pct was reported at e_at active minutes (None: now, e). A reading from
+    earlier says what was left THEN; the work done since comes off it, and
+    once that is all gone it says nothing (weight 0, no floor): a % frozen
+    for hours must not grow the ETR with the clock (2026-12-22: tmux-mcp's
+    auto refresh passed a 76% reported 10 h before, and the pace term grew
+    K's ETR to 8h50 while the model said a minute)."""
+    e_at = e if e_at is None else min(max(e_at, 0.0), e)
+    w = pace_weight(pct, p0, e_at, e0)
+    if w <= 0:
+        return 0.0, None, 0.0
+    since = e - e_at
+    r_pace = (e_at - e0) * (100 - pct) / (pct - p0) - since
+    if r_pace <= 0.01 and since > 0:
+        return 0.0, None, 0.0
+    floor = pace_floor(pct, p0, e_at, e0)
+    return w, max(r_pace, 0.01), max(floor - since, 0.0) if floor else 0.0
+
+
+def remaining(mu, sd, elapsed_min, pct, corr, p0=0.0, e0=0.0, joined=False, e_at=None):
     """Minutes left: the model's conditional mean given T > elapsed (joined:
     the median total scaled by (100-pct)/100), blended in log space with the
     pace seen inside the task, (e-e0) x (100-pct)/(pct-p0), weighted by
     pace_weight; from 20% and 2 minutes in never under pace/PACE_FLOOR_X.
-    Times the learned correction. No display floor here."""
+    e_at: when pct was reported (active minutes; pace_now). Times the learned
+    correction. No display floor here."""
     e = max(elapsed_min, 0.0)
     sd = max(sd, 0.05)
     p0 = p0 or 0.0
@@ -1870,10 +1891,8 @@ def remaining(mu, sd, elapsed_min, pct, corr, p0=0.0, e0=0.0, joined=False):
         r_model = cond_mean_remaining(mu, sd, e)
     r_model = max(r_model, 0.05)
     r = r_model
-    w = pace_weight(pct, p0, e, e0)
-    floor = pace_floor(pct, p0, e, e0)
+    w, r_pace, floor = pace_now(pct, p0, e, e0, e_at)
     if w > 0:
-        r_pace = max((e - e0) * (100 - pct) / (pct - p0), 0.01)
         r = max(math.exp((1 - w) * math.log(r_model) + w * math.log(r_pace)), floor)
     # (corrected, uncorrected, model-only): the correction is learned on the
     # uncorrected number, so it never compounds on itself. The floor holds
@@ -2533,9 +2552,28 @@ def cmd_etr(a):
     m = measure_task(t, tasks, me, ts)
     el = m["active_s"] / 60
     corr, ncorr = etr_correction(tasks)
-    p0, e0, joined = pace_baseline(t, m["iv"], a.pct, el)
-    r, raw, r_model = remaining(est["mu"], est["sigma"], el, a.pct, corr, p0=p0, e0=e0, joined=joined)
-    w = pace_weight(a.pct, p0, el, e0)
+    # When the pct was reported: now, unless --pct-at says it is an older
+    # reading (tmux-mcp's auto refresh passes the agent's last report).
+    e_at = el
+    pct_at = getattr(a, "pct_at", None)
+    if pct_at is None and not a.log and a.pct is not None:
+        # A query (not a report) with the pct the task last reported: that
+        # report's reading, from then (tmux-mcp's refresh and seed carry the
+        # agent's last number on; a report, --log, is a reading now).
+        cs = [c for c in t.get("checks", []) if isinstance(c.get("pct"), (int, float))]
+        if cs:
+            last = max(cs, key=lambda c: c["ts"])
+            if abs(float(last["pct"]) - a.pct) < 0.5:
+                # (from when it first stood at that number, in a run of equal reports)
+                for c in sorted(cs, key=lambda c: c["ts"], reverse=True):
+                    if abs(float(c["pct"]) - a.pct) >= 0.5:
+                        break
+                    pct_at = float(c["ts"])
+    if pct_at is not None and a.pct is not None and pct_at < ts - 60:
+        e_at = min(el, active_until(m["iv"], float(pct_at)) / 60)
+    p0, e0, joined = pace_baseline(t, m["iv"], a.pct, e_at)
+    r, raw, r_model = remaining(est["mu"], est["sigma"], el, a.pct, corr, p0=p0, e0=e0, joined=joined, e_at=e_at)
+    w, _, pfloor = pace_now(a.pct, p0, el, e0, e_at)
     own = final = r
     kids = kid_etrs(t, tasks, ts, corr)
     share, share_src = 0.0, ""
@@ -2574,7 +2612,7 @@ def cmd_etr(a):
         if a.typed > 0 and (final < a.typed / TYPED_X or final > a.typed * TYPED_X):
             # Far from the agent's own number: neither is trusted alone.
             ev["agent_time"] = round(final, 2)
-            final = max(math.sqrt(max(final, MIN_MIN) * a.typed), pace_floor(a.pct, p0, el, e0))
+            final = max(math.sqrt(max(final, MIN_MIN) * a.typed), pfloor)
             ev["pred"], ev["blend"] = round(final, 2), True
     ev["kind"] = etr_kind(w, joined, el, bool(kids) and final > own + 1e-9 and not ev.get("blend"), ev.get("blend"))
     # Only the progress tool's reports (--log) are checkpoints: a query from
@@ -2960,6 +2998,8 @@ def main(argv=None):
     p = sub.add_parser("etr", help="minutes left, for progress(etr=...)")
     p.add_argument("id", nargs="?")
     p.add_argument("--pct", type=float, help="how far the task is, 0-99")
+    p.add_argument("--pct-at", type=float, dest="pct_at",
+                   help="when that pct was reported (epoch s; default now): an older reading's pace is aged")
     p.add_argument("--typed", type=float, help="the agent's own guess (logged; a sanity anchor)")
     p.add_argument("--until", type=float, help="the report's until: the %% reached once its children are done")
     p.add_argument("--log", action="store_true",

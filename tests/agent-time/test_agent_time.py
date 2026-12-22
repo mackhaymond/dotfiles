@@ -1874,6 +1874,61 @@ class Milestones(Base):
         self.assertFalse(any(x["ev"].startswith("m_") for x in self.events()))
 
 
+class StalePct(Base):
+    """2026-12-22: tmux-mcp's auto refresh passed K's last reported 76%,
+    made at 15:25, all night; read as current, the pace term grew K's ETR
+    with the clock to 8h50 by 01:00 while the model said a minute. --pct-at
+    says when the pct was reported: its pace is aged by the work since, and
+    a spent one says nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1", win="@1")
+        self.turn(0, 50000)  # one turn line across it all: every second is active
+
+    def reports(self, *rows):
+        """Its own reports, as the progress tool logs them."""
+        for pct, at in rows:
+            self.run_at("etr", "--pct", str(pct), "--sid", "S1", "--win", "@1", at=at, me={})
+
+    def q(self, pct, at, pct_at=None):
+        extra = ("--pct-at", str(T + pct_at)) if pct_at is not None else ()
+        return self.j("etr", "--pct", str(pct), "--sid", "S1", "--win", "@1", *extra, at=at, me={}, log=False)
+
+    def test_a_frozen_pct_no_longer_grows_the_etr_with_the_clock(self):
+        self.reports((10, 600), (40, 3600), (76, 7200))
+        # (as read now: a fresh 76% at each moment grows with the clock)
+        frozen = [self.q(76, at, pct_at=at)["etr"] for at in (20000, 30000, 40000)]
+        self.assertGreater(frozen[2], frozen[0] * 1.5)
+        # the pace (38 min left at 2 h) is long spent: the model alone, as
+        # with no pct at all
+        for at in (20000, 30000, 40000):
+            aged = self.q(76, at, pct_at=7200)
+            alone = self.j("etr", "--sid", "S1", "--win", "@1", at=at, me={}, log=False)
+            self.assertEqual((aged["etr"], aged["kind"]), (alone["etr"], alone["kind"]))
+            self.assertLess(aged["etr"], self.q(76, at, pct_at=at)["etr"])
+
+    def test_a_pace_still_running_is_counted_down_and_a_fresh_one_is_now(self):
+        # 40% at 60 min: 90 min left by pace then; 10 min later, 80 by pace
+        # (not 105, as a 40% read at 70 min would say)
+        self.reports((10, 600), (40, 3600))
+        old = self.q(40, 4200, pct_at=4200)
+        aged = self.q(40, 4200, pct_at=3600)
+        self.assertLess(aged["etr"], old["etr"])
+        self.assertIn(aged["kind"], ("pace", "model+pace"))
+        # a reading under a minute old is a reading now
+        self.assertEqual(self.q(40, 4200, pct_at=4170)["etr"], old["etr"])
+
+    def test_a_query_with_the_last_reported_pct_is_that_reading(self):
+        # tmux-mcp's seed over a report carries the 76% on with no time: the
+        # task's own record says when it was reported. Another pct, or a
+        # report (--log), is a reading now.
+        self.reports((10, 600), (40, 3600), (76, 7200))
+        for at in (20000, 40000):
+            self.assertEqual(self.q(76, at)["etr"], self.q(76, at, pct_at=7200)["etr"])
+        self.assertNotEqual(self.q(80, 40000)["etr"], self.q(80, 40000, pct_at=7200)["etr"])
+
+
 class EtrLogCutoff(Base):
     """2026-12-21: the progress tool's etr read the whole progress and
     compliance logs (~27k rows) and scanned the progress log once per open
