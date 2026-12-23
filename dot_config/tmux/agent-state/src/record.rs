@@ -595,10 +595,18 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
     };
 
     // --- ask -------------------------------------------------------------
-    // [A3] a dialog whose hook never landed.
-    let missed_hook = s == "running"
-        && hs == "waiting"
-        && hat.is_some_and(|a| a >= ms(since.unwrap_or(0)) && now.saturating_sub(a / 1000) >= 2);
+    // [A3] a dialog is up over a raw `running`: its hook never landed, or
+    // (`lost_gate`: Claude has waited since BEFORE that `running`) it did and
+    // something else's hook wrote `running` over it, such as a subagent's
+    // heartbeat over a gate Mack had looked at. `waiting` ends within ~10 ms
+    // of an answer, so one that outlives the `running` by 2 s was not
+    // answered, whichever came first.
+    let waiting_over = s == "running" && hs == "waiting";
+    let lost_gate = waiting_over
+        && h.is_some_and(|h| h.alive)
+        && matches!((hat, since), (Some(a), Some(s)) if a < ms(s) && now.saturating_sub(s) >= 2);
+    let missed_hook = lost_gate
+        || (waiting_over && hat.is_some_and(|a| a >= ms(since.unwrap_or(0)) && now.saturating_sub(a / 1000) >= 2));
     if missed_hook {
         approx.push(A3.into());
     }
@@ -619,8 +627,17 @@ pub fn build(row: &WindowRow, h: Option<&HarnessRec>, files: &PauseFiles, now: i
         } else {
             AskRaised::Gate
         },
-        detail: if missed_hook { "waiting (no hook)".into() } else { row.detail.clone() },
-        seen: seen_gate || matches!((row.seen_at_epoch(), since), (Some(a), Some(s)) if a >= s),
+        // A lost gate's own detail is still on the window (no heartbeat
+        // writes one).
+        detail: if missed_hook && !(lost_gate && matches!(row.detail_kind.trim(), "perm" | "ask")) {
+            "waiting (no hook)".into()
+        } else {
+            row.detail.clone()
+        },
+        // (A lost gate: seen if he looked since the dialog came up; the raw
+        // stamp is the `running` written over it.)
+        seen: seen_gate
+            || matches!((row.seen_at_epoch(), if lost_gate { hat.map(|a| a / 1000) } else { since }), (Some(a), Some(s)) if a >= s),
         since,
     });
 
@@ -1302,10 +1319,38 @@ mod tests {
         assert_eq!((a.raised, a.detail.as_str(), a.seen), (AskRaised::Harness, "waiting (no hook)", false));
         assert_eq!(r.approx, vec![A3]);
         assert!(r.turn.open);
-        // Waiting older than since, or under 2 s old: no ask.
-        assert!(b(&p, Some(h("waiting", 899_000))).ask.is_none());
+        // Under 2 s old: no ask yet (its hook may be on its way).
         assert!(b(&p, Some(h("waiting", 999_000))).ask.is_none());
         assert!(b(&p, Some(h("busy", 905_000))).ask.is_none());
+    }
+
+    #[test]
+    fn a3_lost_gate() {
+        // `running` written over a gate still on screen (a subagent's
+        // heartbeat, 2026-12-22): Claude has been waiting since before it.
+        let p = |seen: &'static str| {
+            claude(&[("@agent_state", "running"), ("@agent_since", "900"), ("@agent_detail_kind", "perm"),
+                     ("@agent_detail", "Bash git push"), ("@agent_seen_at", seen)])
+        };
+        let r = b(&p("895"), Some(h("waiting", 890_000)));
+        let a = r.ask.as_ref().unwrap();
+        assert_eq!((a.kind, a.raised, a.detail.as_str(), a.seen), (AskKind::Perm, AskRaised::Harness, "Bash git push", true));
+        assert_eq!(r.approx, vec![A3]);
+        assert!(r.turn.open);
+        // Last looked at before the dialog came up: not seen.
+        assert!(!b(&p("880"), Some(h("waiting", 890_000))).ask.unwrap().seen);
+        // The detail is something else's: not quoted as the dialog's.
+        let r = b(&claude(&[("@agent_state", "running"), ("@agent_since", "900"), ("@agent_detail_kind", "tool"), ("@agent_detail", "do it")]),
+                  Some(h("waiting", 890_000)));
+        assert_eq!(r.ask.unwrap().detail, "waiting (no hook)");
+        // Answered: Claude is busy again, before or after the hook's write.
+        assert!(b(&p("895"), Some(h("busy", 899_900))).ask.is_none());
+        assert!(b(&p("895"), Some(h("busy", 901_000))).ask.is_none());
+        // `running` under 2 s old: the status may be about to follow it.
+        let fresh = claude(&[("@agent_state", "running"), ("@agent_since", "999")]);
+        assert!(b(&fresh, Some(h("waiting", 990_000))).ask.is_none());
+        // A dead session's file proves no dialog.
+        assert!(b(&p("895"), Some(HarnessRec { alive: false, ..h("waiting", 890_000) })).ask.is_none());
     }
 
     #[test]

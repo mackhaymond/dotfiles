@@ -24,11 +24,11 @@ use std::path::PathBuf;
 /// path -> (inode, status, status_at_ms).
 type Seen = HashMap<PathBuf, (u64, String, Option<i64>)>;
 
-/// The session files of `dirs` now. An unreadable or half-written one keeps
+/// The session files of `dirs` ([`harness::expand`]ed) now. An unreadable or half-written one keeps
 /// what `was` said: its next write says the rest.
 fn look(dirs: &[PathBuf], was: &Seen) -> Seen {
     let mut now = Seen::new();
-    for d in dirs {
+    for d in &harness::expand(dirs) {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -98,9 +98,11 @@ pub fn run(dirs: &[PathBuf], mut on_flip: impl FnMut()) {
     let mut seen = look(dirs, &Seen::new());
     loop {
         let mut added = false;
-        let paths: Vec<(PathBuf, u64)> = dirs
-            .iter()
-            .filter_map(|d| Some((d.clone(), std::fs::metadata(d).ok()?.ino())))
+        // (And where a new `cswap run` profile appears.)
+        let paths: Vec<(PathBuf, u64)> = harness::expand(dirs)
+            .into_iter()
+            .chain(harness::star_roots(dirs))
+            .filter_map(|d| std::fs::metadata(&d).ok().map(|m| (d, m.ino())))
             .chain(seen.iter().map(|(p, (i, ..))| (p.clone(), *i)))
             .collect();
         open.retain(|p, (i, _)| paths.iter().any(|(q, j)| q == p && i == j));
@@ -183,6 +185,27 @@ mod tests {
         while rx.try_recv().is_ok() {}
         std::fs::write(&g, r#"{"pid":8,"status":"busy","statusUpdatedAt":2}"#).unwrap();
         rx.recv_timeout(Duration::from_secs(3)).expect("a flip in the new one");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_swapped_profile_made_later_is_watched() {
+        let d = std::env::temp_dir().join(format!("agent-state-watch-star-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (tx, rx) = channel();
+        let dirs = vec![d.join("*/sessions")];
+        std::thread::spawn(move || run(&dirs, || { let _ = tx.send(()); }));
+        std::thread::sleep(Duration::from_millis(300));
+        // Made whole, then moved in, so one directory event shows all of it.
+        let new = d.with_extension("new");
+        std::fs::create_dir_all(new.join("sessions")).unwrap();
+        std::fs::write(new.join("sessions/7.json"), r#"{"pid":7,"status":"busy","statusUpdatedAt":1}"#).unwrap();
+        std::fs::rename(&new, d.join("2-a_x.com")).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).expect("a new profile's session");
+        std::thread::sleep(Duration::from_millis(100));
+        while rx.try_recv().is_ok() {}
+        std::fs::write(d.join("2-a_x.com/sessions/7.json"), r#"{"pid":7,"status":"waiting","statusUpdatedAt":2}"#).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).expect("a flip in it");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

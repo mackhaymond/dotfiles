@@ -1745,6 +1745,20 @@ fn pipeline_claude_harness_cases() {
     let r = mk(&[("@agent_state", "running"), ("@agent_turn_start", "100"), ("@agent_since", "900")], hrec("@1", "waiting", 905_000, true)).unwrap();
     ck("p33", &r, &[("show", "needs-you")]);
     assert!(r.approx.iter().any(|a| a == "A3"));
+    // 33b: `running` written over a gate still up (a subagent's heartbeat
+    // over the main agent's seen permission prompt): still his to answer,
+    // and still only seen, not loud again.
+    let lost = |status: &str, at: i64| {
+        mk(&[("@agent_state", "running"), ("@agent_turn_start", "100"), ("@agent_since", "900"), ("@agent_seen_at", "895"),
+             ("@agent_detail_kind", "perm"), ("@agent_detail", "Bash git push")], hrec("@1", status, at, true)).unwrap()
+    };
+    let r = lost("waiting", 890_000);
+    assert_eq!(r.ask.as_ref().unwrap().detail, "Bash git push");
+    ck("p33b", &r, &[("show", "needs-you"), ("loud", "0"), ("pausable", "0"), ("busy", "ask"), ("dialog", "1"), ("safe_to_close", "0")]);
+    // 33c: the same window once the gated tool proceeds.
+    let r = lost("busy", 899_900);
+    assert!(r.ask.is_none());
+    ck("p33c", &r, &[("show", "working"), ("dialog", "0")]);
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ uses, so the commands the watcher sent are replayed on a private server too.
 """
 import hashlib
 import json
+import os
 import subprocess
 import threading
 import time
@@ -152,16 +153,15 @@ class PromptNonceTests(sn.IndicatorNoticeTests):
         self.raw("needs-approval", af.notification(), **self.VIEWING)   # still looking at it
         self.assertEqual((self.opt("@agent_state"), self.opt(NONCE)), ("idle", n))
 
-    def test_another_agents_tool_call_keeps_it_until_a_look(self):
+    def test_another_agents_tool_call_keeps_it_looked_at_or_not(self):
         n = self.gate()
         self.raw("heartbeat", af.post_tool_use(agent="sub1"))
         self.assertEqual((self.opt("@agent_state"), self.opt(NONCE)), ("needs-input", n))
-        # Looked at, any agent's call consumes the stamp (the old rule, not
-        # this feature's to change): the nonce goes, the gate stays listed.
+        # Looked at, the dialog is still up: the phone can still answer it.
         self.clear_current()
         self.raw("heartbeat", af.post_tool_use(agent="sub1"))
-        self.assertEqual(self.opt("@agent_state"), "running")
-        self.assert_no_nonce()
+        self.assertEqual((self.opt("@agent_state"), self.opt(NONCE)), ("idle", n))
+        self.assertTrue(self.opt("@agent_pending"))
         self.assertIn(n, self.opt(OPEN))
 
     def test_a_subagents_gate_outlives_the_main_agents_stop(self):
@@ -503,14 +503,195 @@ class WatcherTests(cw.WatcherConditionalWriteTests):
                 self.assertNotIn(HASH, o)
                 self.assertEqual(o["@agent_pending"], was["@agent_pending"])   # the stamp's own rule
 
-    def test_the_expiry_drops_it_with_the_stamp_dialog_up_or_not(self):
-        for status in ("waiting", None):
-            with self.subTest(status=status):
-                self.window("idle", age=700, status=status)
+    def test_a_dialog_still_up_past_the_expiry_is_kept_and_answerable(self):
+        # Its stamp is renewed (every reader counts the 600 s itself), from
+        # half its life on; the state, the nonce and the detail stand.
+        for status, age in (("waiting", 601), ("waiting", 400), ("waiting", 3000)):
+            with self.subTest(status=status, age=age):
+                was = self.window("idle", age=age, status=status)
+                t = int(time.time())
                 o = self.ticks(1)
+                self.assertGreaterEqual(int(o["@agent_pending"]), t)
+                same = [k for k in was if k != "@agent_pending"]
+                self.assertEqual({k: o.get(k) for k in same}, {k: was[k] for k in same})
+
+    def test_a_dialog_gone_expires_with_the_stamp(self):
+        for status, state in (("idle", "idle"), ("shell", "idle"), ("busy", "running")):
+            with self.subTest(status=status):
+                self.window("idle", age=601, status=status)
+                o = self.ticks(1)
+                self.assertEqual(o["@agent_state"], state)
                 self.assertNotIn("@agent_pending", o)
                 self.assertNotIn(NONCE, o)
-                self.assertIn(OPEN, o)   # it may be up: a new gate is not known to be alone
+        # Its agent gone.
+        o = self.window("idle", age=601, status="waiting")
+        self.make(o, status="waiting", tty="/dev/ttys901")
+        self.assertNotIn("@agent_pending", self.ticks(1))
+
+    def test_an_unknown_status_is_bounded(self):
+        # No session file found: nobody can say the dialog is up, so it asks
+        # for 600 s and no longer, and its gate goes too.
+        was = self.window("idle", age=400)
+        self.assertEqual(self.ticks(1)["@agent_pending"], was["@agent_pending"])   # not renewed
+        self.window("idle", age=601)
+        o = self.ticks(3)
+        self.assertEqual(o["@agent_state"], "idle")
+        for k in ("@agent_pending", NONCE, HASH):
+            self.assertNotIn(k, o)
+        def drops():   # (the fake can't edit the list: the write is the evidence)
+            return [c for c in self.f.read()["calls"] if c[0] == "set-option" and OPEN in c and "-F" in c]
+        self.assertTrue(drops())
+        # Under the cap, or one Mack has yet to look at: kept.
+        young = " main~-.%s@%d" % ("a" * 16, int(time.time()) - 500)
+        for state, gates in (("idle", young), ("needs-input", self.GATE[OPEN])):
+            with self.subTest(state=state):
+                self.make(dict(self.window(state), **{OPEN: gates}))
+                self.assertEqual(self.ticks(3)[OPEN], gates)
+                self.assertEqual(drops(), [])
+
+    # --- a main Stop held on a subagent's seen gate, the gate gone ---
+
+    HELD = "done\tMain is done."
+
+    def held(self, status, age=30, gates="", viewed=False, **more):
+        now = int(time.time())
+        o = {"@agent_state": "idle", "@agent_since": f"{now - age} idle", "@agent_kind": "claude",
+             "@agent_pending": str(now - age), "@agent_detail_kind": "perm", "@agent_detail": "Bash ls",
+             "@agent_held_detail": self.HELD, "@agent_bg_owner": "user", "@agent_turn_start": str(now - 900),
+             "@agent_turn_end": f"{now - age} t1 loud", "@agent_turn_result": "t1 loud"}
+        if gates:
+            o[OPEN] = gates
+        o.update(more)
+        self.make(o, status=status, viewed=viewed)
+        return o
+
+    def states_written(self):
+        return [c[-1] for c in self.f.read()["calls"] if c[0] == "set-option" and c[-2:-1] == ["@agent_state"]]
+
+    def assert_delivered(self, o, was, state="done"):
+        self.assertEqual(o["@agent_state"], state)
+        self.assertRegex(o["@agent_since"], r"^\d+ %s$" % state)
+        self.assertEqual((o["@agent_detail_kind"], o["@agent_detail"]), ("done", "Main is done."))
+        for k in ("@agent_held_detail", "@agent_bg_owner", "@agent_pending", NONCE, OPEN):
+            self.assertNotIn(k, o)
+        self.assertEqual(o["@agent_turn_end"], was["@agent_turn_end"])   # that Stop's own
+        self.assertEqual(self.states_written().count(state), 1)
+
+    def notices(self):
+        p = self.f.dir / "notices"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_a_held_stop_is_delivered_once_when_its_gate_is_gone(self):
+        for status in ("idle", "shell"):
+            with self.subTest(status=status):
+                was = self.held(status)
+                sn.write_exe(self.f.bin / "notifyutil", '#!/bin/sh\necho "$2" >> "%s"\n' % (self.f.dir / "notices"))
+                self.assert_delivered(self.ticks(6, AGENT_STATE_NOTICE="t.state"), was)
+                self.assertEqual(len(self.notices()), 1)
+        # In front of Mack's eyes: seen, as that Stop would have been.
+        was = self.held("idle", viewed=True)
+        o = self.ticks(6)
+        self.assert_delivered(o, was, "idle")
+        self.assertIn("@agent_seen_at", o)
+
+    def test_a_held_stop_with_an_unknown_status_is_delivered_at_the_expiry(self):
+        stale = " sub1~-.%s@100" % ("a" * 16)
+        self.held(None, gates=stale)
+        self.assertEqual(self.ticks(1)["@agent_state"], "idle")
+        was = self.held(None, age=601, gates=stale)
+        self.assert_delivered(self.ticks(5), was)
+
+    def test_a_held_quiet_or_paused_stop_ends_as_itself(self):
+        o = self.held("idle", **{"@agent_prior_state": "done", "@agent_prior_since": "50 done",
+                                 "@agent_prior_detail_kind": "done", "@agent_prior_detail": "Mack's result"})
+        o = self.ticks(4)
+        self.assertEqual((o["@agent_state"], o["@agent_since"], o["@agent_detail"]), ("done", "50 done", "Mack's result"))
+        self.assertNotIn("@agent_held_detail", o)
+        self.held("idle", **{"@agent_paused": "123"})
+        o = self.ticks(4)
+        self.assertEqual((o["@agent_state"], o["@agent_detail"]), ("paused", "Main is done."))
+        self.assertNotIn("@agent_held_detail", o)
+
+    def test_a_held_stop_waits_while_the_dialog_or_the_work_is_there(self):
+        gate = " sub1~-.%s@%d" % ("a" * 16, int(time.time()) - 30)
+        for status, gates in (("waiting", gate), ("waiting", ""), ("busy", ""), (None, gate)):
+            with self.subTest(status=status, gates=gates):
+                was = self.held(status, gates=gates)
+                o = self.ticks(4)
+                self.assertEqual({k: o.get(k) for k in was}, was)
+        # Allowed, a long tool: at the expiry the tab is where that Stop
+        # stood, running with its detail, and not finished.
+        self.held("busy", age=601)
+        o = self.ticks(4)
+        self.assertEqual((o["@agent_state"], o["@agent_detail"]), ("running", "Main is done."))
+        self.assertNotIn("@agent_held_detail", o)
+        self.assertEqual(o["@agent_bg_owner"], "user")
+        self.assertNotIn("done", self.states_written())
+
+    def test_a_held_stop_never_lands_over_a_new_turn(self):
+        self.held("idle")
+        o = self.ticks(4, race="@agent_state=running,@agent_since=200 running")
+        self.assertEqual((o["@agent_state"], o["@agent_since"]), ("running", "200 running"))
+        self.assertEqual(o["@agent_held_detail"], self.HELD)
+
+    def test_a_dialog_landing_at_the_expiry_keeps_its_stamp_and_nonce(self):
+        # The tick read an expired stamp; a new dialog's hook then wrote its
+        # own before held_end's write, which finds the window changed. The
+        # plain expiry after it must not take the NEW stamp for the old one.
+        fresh, nonce = str(int(time.time())), "f" * 16
+        for status in ("busy", None):
+            for stash in (self.HELD, None):
+                with self.subTest(status=status, stash=stash):
+                    o = self.held(status, age=700)
+                    if not stash:
+                        del o["@agent_held_detail"]
+                        self.make(o, status=status)
+                    got = self.ticks(1, race=f"@agent_pending={fresh},{NONCE}={nonce},{HASH}={'b' * 32}")
+                    self.assertEqual((got["@agent_state"], got["@agent_pending"], got.get(NONCE), got.get(HASH)),
+                                     ("idle", fresh, nonce, "b" * 32))
+                    self.assertEqual(got.get("@agent_held_detail"), stash)
+
+    def test_a_held_stop_with_no_detail_is_asked_about_once(self):
+        # Nothing stashed: nothing to deliver, and no call every third tick.
+        o = self.held("idle")
+        del o["@agent_held_detail"]
+        self.make(o, status="idle")
+        got = self.ticks(10)
+        self.assertEqual((got["@agent_state"], got["@agent_pending"]), ("idle", o["@agent_pending"]))
+        self.assertEqual(len([c for c in self.f.read()["calls"]
+                              if c[0] == "if-shell" and "@agent_held_detail" in c[-2]]), 1)
+
+    def test_the_held_detail_copy_is_what_real_tmux_makes_of_it(self):
+        # The fake only imitates #{s/…//:…}: the watcher's own commands, on a
+        # private server, with text tmux could trip on.
+        self.held("idle")
+        self.ticks(4)
+        sent = [c for c in self.f.read()["calls"] if "-F" in c and c[0] == "set-option" and "@agent_held_detail" in c[-1]]
+        self.assertEqual(len(sent), 2)
+        sock = "held-detail-test-%d" % os.getpid()
+        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        def t(*a):
+            r = subprocess.run([sn.REAL_TMUX, "-L", sock, "-f", "/dev/null", *a], env=env, text=True,
+                               capture_output=True, timeout=5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.rstrip("\n")
+        try:
+            win = t("new-session", "-d", "-P", "-F", "#{window_id}", "/bin/sleep 60")
+            for text in ("Main is done.", "a, b: {c} é …/x | y; z", ""):
+                t("set-option", "-w", "-t", win, "@agent_held_detail", "done\t" + text)
+                cond = "#{!=:#{@agent_held_detail},}"
+                self.assertEqual(t("display-message", "-p", "-t", win, cond), "1")
+                for c in sent:
+                    t(*[win if a == "@1" else a for a in c])
+                self.assertEqual((t("show-options", "-wqv", "-t", win, "@agent_detail_kind"),
+                                  t("show-options", "-wqv", "-t", win, "@agent_detail")), ("done", text))
+        finally:
+            subprocess.run([sn.REAL_TMUX, "-L", sock, "kill-server"], env=env, capture_output=True)
+
+    def test_another_harness_keeps_the_plain_expiry(self):
+        # Nothing takes its denied gate off the list: listed proves nothing.
+        self.window("idle", age=601, kind="codex")
+        self.assertNotIn("@agent_pending", self.ticks(1))
 
     def test_the_gc_drops_all_of_it(self):
         o = self.window("needs-input")

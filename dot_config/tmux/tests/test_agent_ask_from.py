@@ -243,8 +243,8 @@ class AskerGateTests(sn.IndicatorNoticeTests):
     def test_held_stop_keeps_an_agent_turns_notify_user_reason(self):
         # An agent-originated turn that flagged Mack (notify_user) ends while
         # a subagent's gate stands: its reason is kept for when the gate ends,
-        # also when the gate was seen first (idle + pending, consumed by any
-        # heartbeat).
+        # also when the gate was seen first (idle + pending, consumed by its
+        # answer).
         self.start_turn()
         self.set_opt("@agent_turn_origin", "agent p9 peer")
         self.set_opt("@agent_for_user", "1792600000 Please review the deploy")
@@ -254,7 +254,7 @@ class AskerGateTests(sn.IndicatorNoticeTests):
         self.assertEqual(self.opt("@agent_held_detail"), "done\tPlease review the deploy")
         self.clear_current()
         self.assertEqual(self.state(), "idle")
-        self.raw("heartbeat", post_tool_use("aaaa1111"))
+        self.raw("heartbeat", post_tool_use("aaaa1111", tool_input={"command": "git push"}))
         self.assertEqual(self.state(), "running")
         self.assertEqual(self.opt("@agent_detail"), "Please review the deploy")
         self.assertFalse(self.has_opt("@agent_held_detail"))
@@ -361,12 +361,14 @@ class AskerGateTests(sn.IndicatorNoticeTests):
         self.raw("failed", payload("StopFailure", error="overloaded"))
         self.raw("heartbeat", post_tool_use())
         self.assertEqual(self.state(), "running")
-        # A seen prompt (idle + @agent_pending) re-arms on the next heartbeat,
-        # whoever's: the pending path never reads the payload.
+        # A seen prompt (idle + @agent_pending) no gate is listed for (its
+        # dialog went with no hook, and the watcher took it off) re-arms on
+        # the next heartbeat, whoever's.
         self.raw("needs-approval", ask())
         self.clear_current()
         self.assertEqual(self.state(), "idle")
         self.assertTrue(self.opt("@agent_pending"))
+        self.set_opt("@agent_prompt_open", "")
         self.raw("heartbeat", post_tool_use("ffff6666"))
         self.assertEqual(self.state(), "running")
         self.assertFalse(self.has_opt("@agent_pending"))
@@ -374,6 +376,222 @@ class AskerGateTests(sn.IndicatorNoticeTests):
         self.raw("done", payload("Stop", last_assistant_message="ok"))
         self.raw("heartbeat", post_tool_use())
         self.assertEqual(self.state(), "done")
+
+    # --- a seen gate (idle + @agent_pending) whose dialog is still up ---
+
+    def claude_status(self, status):
+        """What Claude's own session file says, as agent-status reports it."""
+        exe = self.home / "agent-status-stub"
+        sn.write_exe(exe, '#!/bin/sh\n[ "$1 $3 $4" = "get --field harness_record.status" ] && echo %s\n' % status)
+        self.env["AGENT_STATUS_BIN"] = str(exe)
+
+    def seen(self, stdin):
+        self.start_turn()
+        self.raw("needs-approval", stdin)
+        self.clear_current()
+        self.assert_still_asking()
+
+    def assert_still_asking(self):
+        self.assertEqual(self.state(), "idle")
+        self.assertTrue(self.opt("@agent_pending"))
+
+    def assert_resumed(self):
+        self.assertEqual(self.state(), "running")
+        self.assertFalse(self.has_opt("@agent_pending"))
+
+    def test_a_subagents_heartbeat_leaves_mains_seen_gate(self):
+        # 2026-12-22: 2 of 6 permission prompts were cleared unanswered.
+        self.seen(perm())
+        was = {o: self.opt(o) for o in ("@agent_pending", "@agent_since", "@agent_prompt_nonce",
+                                        "@agent_prompt_open", "@agent_detail")}
+        self.raw("heartbeat", post_tool_use("ffff6666", response="x" * 300_000))
+        self.assert_still_asking()
+        self.assertEqual({o: self.opt(o) for o in was}, was)
+        # The gated tool itself proceeds: answered.
+        self.claude_status("waiting")   # (a lagging status can't hold it)
+        self.raw("heartbeat", post_tool_use(tool_input={"command": "git push"}))
+        self.assert_resumed()
+
+    def test_a_subagents_seen_gate_waits_for_its_own_call(self):
+        self.seen(perm("aaaa1111"))
+        self.raw("heartbeat", post_tool_use("bbbb2222", tool_input={"command": "git push"}))
+        self.raw("heartbeat", post_tool_use())
+        self.assert_still_asking()
+        self.raw("heartbeat", post_tool_use("aaaa1111", tool_input={"command": "git push"}))
+        self.assert_resumed()
+
+    def age_gates(self, secs):
+        """Every listed gate minted SECS ago (opt() strips the leading space)."""
+        es = [e.rsplit("@", 1) for e in self.opt("@agent_prompt_open").split()]
+        self.set_opt("@agent_prompt_open", "".join(" %s@%d" % (e, int(at) - secs) for e, at in es))
+
+    def test_a_parallel_call_of_the_asker_leaves_its_seen_gate(self):
+        self.seen(perm())
+        # Just up: Claude's status can lag it, so it is not believed yet.
+        self.claude_status("busy")
+        self.raw("heartbeat", post_tool_use(tool_input={"command": "ls"}))
+        self.assert_still_asking()
+        self.age_gates(30)
+        self.claude_status("waiting")
+        self.raw("heartbeat", post_tool_use(tool_input={"command": "ls"}))
+        self.assert_still_asking()
+        self.assertTrue(self.opt("@agent_prompt_nonce"))
+
+    def test_the_askers_next_call_after_a_denial_resumes(self):
+        # Denied with feedback, or allowed with its input changed on the way:
+        # no call matches the gate, and Claude is not waiting.
+        for status in ("busy", None):
+            with self.subTest(status=status):
+                self.env.pop("AGENT_STATUS_BIN", None)
+                self.seen(perm())
+                self.age_gates(30)
+                if status:
+                    self.claude_status(status)
+                self.raw("heartbeat", post_tool_use(tool_input={"command": "git push --dry-run"}))
+                self.assert_resumed()
+                self.assertEqual(self.opt("@agent_prompt_open"), "")
+                self.assertFalse(self.has_opt("@agent_prompt_nonce"))
+
+    def test_a_denied_gate_of_main_leaves_a_subagents(self):
+        self.start_turn()
+        self.raw("needs-approval", perm("aaaa1111", command="make a"))
+        self.raw("needs-approval", perm(command="make b"))
+        self.clear_current()
+        self.age_gates(30)
+        self.claude_status("busy")
+        self.raw("heartbeat", post_tool_use(tool_input={"command": "ls"}))
+        self.assert_still_asking()
+
+    def test_a_stuck_agent_status_does_not_hold_the_hook(self):
+        self.seen(perm())
+        self.age_gates(30)
+        exe = self.home / "agent-status-stub"
+        pid = self.home / "stub.pid"
+        sn.write_exe(exe, '#!/bin/sh\necho $$ > "%s"\nexec sleep 8\n' % pid)
+        self.env["AGENT_STATUS_BIN"] = str(exe)
+        t = time.monotonic()
+        self.raw("heartbeat", post_tool_use(tool_input={"command": "ls"}))
+        self.assertLess(time.monotonic() - t, 5)
+        self.assert_resumed()
+        # ...and is not left behind.
+        end = time.monotonic() + 2
+        while time.monotonic() < end and subprocess.run(["/bin/kill", "-0", pid.read_text().strip()],
+                                                        capture_output=True).returncode == 0:
+            time.sleep(0.05)
+        self.assertNotEqual(subprocess.run(["/bin/kill", "-0", pid.read_text().strip()],
+                                           capture_output=True).returncode, 0)
+
+    def test_an_old_gate_holds_only_while_claude_says_waiting(self):
+        # Its status unknown, a dismissed dialog must not hold the tab for good.
+        def stop():
+            self.raw("done", payload("Stop", last_assistant_message="ok"))
+        def call():
+            self.raw("heartbeat", post_tool_use())
+        for event, over in ((call, "running"), (stop, "done")):
+            for status, held in (("waiting", True), (None, False), ("busy", False)):
+                with self.subTest(over=over, status=status):
+                    self.env.pop("AGENT_STATUS_BIN", None)
+                    self.raw("idle", payload("SessionStart", source="startup"))
+                    self.seen(perm("aaaa1111"))
+                    self.age_gates(700)
+                    if status:
+                        self.claude_status(status)
+                    event()
+                    if held:
+                        self.assert_still_asking()
+                    else:
+                        self.assertEqual(self.state(), over)
+                        self.assertFalse(self.has_opt("@agent_pending"))
+
+    def test_mains_stop_and_a_wakeup_leave_a_subagents_seen_gate(self):
+        for status in ("waiting", None):
+            with self.subTest(status=status):
+                self.env.pop("AGENT_STATUS_BIN", None)
+                self.seen(perm("aaaa1111", command="make deploy"))
+                if status:
+                    self.claude_status(status)
+                nonce = self.opt("@agent_prompt_nonce")
+                self.raw("running", payload("UserPromptSubmit", prompt_id="w1",
+                                            prompt="<task-notification>\n</task-notification>"))
+                self.assert_still_asking()
+                self.raw("done", payload("Stop", last_assistant_message="Main is done."))
+                self.assert_still_asking()
+                self.assertEqual(self.opt("@agent_prompt_nonce"), nonce)
+                self.assertEqual((self.opt("@agent_detail_kind"), self.opt("@agent_detail")),
+                                 ("perm", "Bash make deploy"))
+                self.assertEqual(self.opt("@agent_held_detail"), "done\tMain is done.")
+                self.assertTrue(self.opt("@agent_bg_owner"))
+                # Answered: where that Stop would have landed.
+                self.raw("heartbeat", post_tool_use("aaaa1111", tool_input={"command": "make deploy"}))
+                self.assert_resumed()
+                self.assertEqual(self.opt("@agent_detail"), "Main is done.")
+
+    def test_mains_stop_publishes_the_seen_subagents_gate_it_leaves_alone(self):
+        self.start_turn()
+        self.raw("needs-approval", perm("aaaa1111", command="make a"))
+        self.raw("needs-approval", perm(command="make b"))
+        self.clear_current()
+        self.assertFalse(self.has_opt("@agent_prompt_nonce"))   # two open
+        self.raw("done", payload("Stop", last_assistant_message="ok"))
+        self.assert_still_asking()
+        self.assertIn(self.opt("@agent_prompt_nonce"), self.opt("@agent_prompt_open"))
+        self.assertTrue(self.opt("@agent_prompt_nonce"))
+
+    def test_a_seen_subagent_gate_that_is_over_holds_no_stop_and_macks_prompt_ends_one(self):
+        self.seen(perm("aaaa1111"))
+        self.claude_status("idle")      # denied; the watcher has not dropped it yet
+        self.raw("done", payload("Stop", last_assistant_message="ok"))
+        self.assertEqual(self.state(), "done")
+        self.claude_status("waiting")
+        self.seen(perm("aaaa1111"))
+        self.raw("running", payload("UserPromptSubmit", prompt="next", prompt_id="p3"))
+        self.assert_resumed()
+
+    def test_one_of_two_seen_gates_answered_leaves_the_other(self):
+        self.start_turn()
+        self.raw("needs-approval", perm("aaaa1111", command="make a"))
+        self.raw("needs-approval", perm(command="make b"))
+        self.clear_current()
+        self.raw("heartbeat", post_tool_use(tool_input={"command": "make b"}))
+        self.assert_still_asking()
+        self.raw("heartbeat", post_tool_use("aaaa1111", tool_input={"command": "make a"}))
+        self.assert_resumed()
+
+    def test_claudes_own_waiting_holds_a_seen_gate_nothing_names(self):
+        self.seen(notification())       # a dialog with no PermissionRequest
+        self.claude_status("waiting")
+        self.raw("heartbeat", post_tool_use("ffff6666"))
+        self.assert_still_asking()
+        self.set_opt("@agent_prompt_open", "")
+        self.raw("heartbeat", post_tool_use("ffff6666"))
+        self.assert_still_asking()
+        self.claude_status("busy")
+        self.raw("heartbeat", post_tool_use("ffff6666"))
+        self.assert_resumed()
+
+    def test_a_blocked_stops_record_does_not_run_over_a_seen_gate(self):
+        t = self.root / "t.jsonl"
+        t.write_text('{"message":{"role":"user","content":"Stop hook feedback:\\nunfinished"}}\n')
+        self.seen(perm())
+        d = dict(json.loads(post_tool_use()), transcript_path=str(t))
+        self.raw("heartbeat", json.dumps(d, separators=(",", ":")))
+        self.assert_still_asking()
+
+    def test_a_harness_with_no_gate_cleanup_keeps_the_askers_rule(self):
+        # Nothing takes a denied gate off another harness's list: a stale one
+        # must not hold the tab, only the newest gate's asker counts.
+        def grok(sub=None):
+            return json.dumps(dict({"toolName": "x"}, **({"subagentType": sub} if sub else {})))
+        now = str(int(time.time()))
+        self.set_opt("@agent_kind", "grok")
+        for who, resumed in ((None, False), ("explore", True)):
+            self.set_opt("@agent_state", "idle")
+            self.set_opt("@agent_pending", now)
+            self.set_opt("@agent_prompt_open", " explore~-.%s@2 main~-.%s@1" % ("a" * 16, "b" * 16))
+            r = subprocess.run(["bash", str(self.script), "heartbeat", "grok"], input=grok(who),
+                               text=True, capture_output=True, env=self.env, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            (self.assert_resumed if resumed else self.assert_still_asking)()
 
     def test_failed_is_rearmed_by_main_only(self):
         # The main turn died (529) while a background subagent works on: its

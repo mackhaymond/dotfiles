@@ -2025,6 +2025,7 @@ declare -A W_BGOWN=() # @agent_bg_owner: a Stop held for its own background work
 declare -A W_GATE=()    # @agent_prompt_open: the gates that may still be open (PROMPT CORE)
 declare -A GATE_GONE=() # per window: " <nonce> ..." of the gates the last tick found with no dialog up
 declare -A GATE_UP=()   # per window: the same, of those listed at the last `waiting`
+declare -A HELD_GONE=() # per window: ticks in a row a held Stop's seen gate has been gone, or "p<stamp>": nothing held under that stamp (held_end)
 GATE_SHOWN=10           # s after which a gate no `waiting` was seen for counts as shown
 # A new watcher's first tick doubts every gate it finds (GATES AT START);
 # AGENT_TAB_WATCHER_GATES_KNOWN=1 (tests) takes them as they are.
@@ -2216,6 +2217,45 @@ kids_finish() {
     cas_write "$win" "#{==:#{@agent_state},$was}" \
         "set-option -w -t $win @agent_state $kf ; set-option -w -t $win @agent_since '$tick_now $kf' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open${kf_seen}${lim_cmd:-}${te_cmd}" \
         && [ "$state" = "$kf" ] && { changed=1; state_moved=1; spawn_wake "$win"; }
+    return 0
+}
+
+# pause_finish WIN WAS: a turn end under the pause key's flag is `paused`
+# (PAUSED, in the tick), only over WAS, with lim_cmd.
+pause_finish() {
+    local win="$1" was="${2//[^a-z-]/}"
+    turn_end_cmd "$win" paused   # EXTERNAL SUBAGENTS
+    cas_write "$win" "#{==:#{@agent_state},$was}" \
+        "set-option -w -t $win @agent_state paused ; set-option -w -t $win @agent_since '$tick_now paused' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open${lim_cmd}${te_cmd} ; if-shell -F -t $win '#{?#{@agent_paused},0,1}' 'set-option -w -t $win @agent_state idle'" \
+        && [ "$state" != "$was" ] && { changed=1; state_moved=1; }
+    return 0
+}
+# held_end WIN WAC PID ST: a main-agent Stop held on a subagent's gate Mack had
+# looked at (idle + @agent_pending + @agent_held_detail: the indicator's
+# seen_sub_gate, or a look at a held needs-input), whose dialog is gone with no
+# tool call to say so (No or Esc and the subagent ended, or was killed). What
+# that gate's answer would have done, then what the drain does: `running` with
+# the Stop's own detail; and with Claude idle (ST) and nothing out, the finish
+# that Stop was held from - paused, the quiet restore, or done (seen: idle).
+# One tick, so one notice. Returns 1, nothing written, when the window is not
+# (or no longer) that, 2 when tmux failed; on 1 state, pending and since are
+# the live window's, no longer the tick's (cas_write). The detail is user text: copied tmux-side.
+held_end() {
+    local win="$1" wac="$2" pid="$3" cs="$4" T=$'\t'
+    cas_write "$win" "#{&&:#{==:#{@agent_state},idle},#{&&:#{==:#{@agent_pending},$pending},#{!=:#{@agent_held_detail},}}}" \
+        "set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -w -t $win -F @agent_detail_kind '#{s/$T.*//:@agent_held_detail}' ; set-option -w -t $win -F @agent_detail '#{s/^[^$T]*$T//:@agent_held_detail}' ; set-option -uw -t $win @agent_held_detail" \
+        || return 2
+    [ "$state" = running ] && [ "$since" = "$tick_now running" ] || return 1
+    changed=1; state_moved=1; blink_active=1
+    if [ "$cs" = busy ] || [ "$bg_held" = 1 ] || bg_task_pending "$pid"; then return 0; fi
+    limit_end_cmd "$win"
+    if [ -n "${W_PAUSED[$win]:-}" ]; then
+        pause_finish "$win" running
+    elif [ -n "${W_PRIOR[$win]:-}" ]; then
+        prior_restore "$win" "$wac" running || true
+    else
+        kids_finish "$win" "$wac" running
+    fi
     return 0
 }
 
@@ -3446,11 +3486,7 @@ EOF
                     # the whole list lands only over the state this was
                     # decided from (CONDITIONAL WRITES, 2026-10-22): a gate
                     # that just landed keeps its yellow, since and pending.
-                    cas_was="$state"
-                    turn_end_cmd "$win" paused   # EXTERNAL SUBAGENTS
-                    cas_write "$win" "#{==:#{@agent_state},$cas_was}" \
-                        "set-option -w -t $win @agent_state paused ; set-option -w -t $win @agent_since '$tick_now paused' ; set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_bg_owner ; set-option -uw -t $win @agent_kids_hold ; set-option -uw -t $win @agent_ask_bg ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash ; set-option -uw -t $win @agent_prompt_open${lim_cmd}${te_cmd} ; if-shell -F -t $win '#{?#{@agent_paused},0,1}' 'set-option -w -t $win @agent_state idle'" \
-                        && [ "$state" != "$cas_was" ] && { changed=1; state_moved=1; }
+                    pause_finish "$win" "$state"
                     fin="$state"
                 elif [ -n "${W_PRIOR[$win]:-}" ] && ! { [ "$cx_full" = 1 ] && [ "$cx_mark" = error ]; }; then
                     # An agent-originated turn ended here (its work drained, Esc,
@@ -3742,6 +3778,13 @@ EOF
         # have made it; a turn that is over idles it again through the stuck-
         # running reconcile above. Both writes are conditional on the window
         # still holding this idle and this stamp (CONDITIONAL WRITES).
+        #   A DIALOG STILL UP (2026-12-22): the ask is Mack's however long he
+        # takes, so its stamp is RENEWED, never expired: once it is half its
+        # life old, so no reader (they all count the 600 s themselves) sees
+        # it lapse first. Only on Claude's own `waiting`: any other status is
+        # no dialog, and an unknown one (no session file found) is bounded by
+        # the plain expiry, or a dismissed dialog would ask for good. The
+        # other harnesses have no such word and keep that expiry too.
         #   A DIALOG GONE. Claude's session file says `waiting` while one is
         # up: an open gate (PROMPT CORE) with any other status for two ticks
         # running is over, whatever hook never said so (No, Esc, a long
@@ -3750,19 +3793,26 @@ EOF
         # in and older than: a gate minted since has not been seen gone, and
         # stays. The status can also lag a new dialog (its hooks run first),
         # so it counts only for a gate that has been up at a `waiting` since
-        # its mint (GATE_UP) or is GATE_SHOWN s old. The @agent_prompt_*
+        # its mint (GATE_UP) or is GATE_SHOWN s old. An UNKNOWN status proves
+        # nothing by itself: then only a gate SLOT_PENDING_TTL s old goes, and
+        # not from a needs-input, which Mack has yet to look at. The @agent_prompt_*
         # options only; the stamp keeps its own rule. One builtin file read a
         # tick, only for a window with a gate; no fork but the one write and
         # its notice, when a gate is found gone.
         if [ -n "${W_GATE[$win]:-}" ] && [ "$has_agent" = 1 ] && [ "${W_AK[$win]:-}" = claude ]; then
             gate_status "$win" "$pid"
+            gg_min=0
+            if [ -z "$st" ] && [ "$state" != needs-input ]; then
+                st=unknown; gg_min="$SLOT_PENDING_TTL"
+            fi
             case "$st" in
-                waiting|busy|idle|shell)
+                waiting|busy|idle|shell|unknown)
                     gg_seen=" "; gg_re=""; gg_up=" "
                     for gg_e in ${W_GATE[$win]}; do
                         gg_e="${gg_e##*.}"
                         [[ $gg_e =~ ^([0-9a-f]{16})@([0-9]{1,18})$ ]] || continue
-                        [ "${BASH_REMATCH[2]}" -lt "$tick_now" ] || continue
+                        [ "${BASH_REMATCH[2]}" -lt "$tick_now" ] \
+                            && [ "$((tick_now - BASH_REMATCH[2]))" -ge "$gg_min" ] || continue
                         if [ "$st" = waiting ]; then
                             gg_up+="${BASH_REMATCH[1]} "
                             continue
@@ -3788,6 +3838,38 @@ EOF
         else
             unset 'GATE_GONE[$win]' 'GATE_UP[$win]' 'GATE_SF[$win]'
         fi
+        if [ "$state" = idle ] && [ "$has_agent" = 1 ] && [ "${W_AK[$win]:-}" = claude ] \
+           && [[ $pending =~ ^[0-9]{1,18}$ ]] && [ "$((tick_now - 10#$pending))" -gt "$((SLOT_PENDING_TTL / 2))" ]; then
+            gate_status "$win" "$pid"
+            if [ "$st" = waiting ]; then
+                # The notice: agent-status is to know before the old one lapses.
+                cas_write "$win" "#{&&:#{==:#{@agent_state},idle},#{==:#{@agent_pending},$pending}}" \
+                    "set-option -w -t $win @agent_pending $tick_now" \
+                    && [ "$pending" = "$tick_now" ] && state_moved=1
+            fi
+        fi
+        # A HELD STOP WHOSE SEEN GATE IS GONE (held_end): no gate listed any
+        # more and Claude at its prompt for three ticks (as the un-stick; the
+        # subagent's hand-back starts a turn of its own meanwhile). Busy is
+        # left to the heartbeat. Its status unknown: at the stamp's expiry,
+        # below. (@agent_bg_owner is set by every held Stop and is in the
+        # tick's read; held_end checks the stash itself, and a "no" stands
+        # for as long as the stamp does: a Stop held later writes its own.)
+        hg_n=0
+        if [ "$state" = idle ] && [ "$has_agent" = 1 ] && [ "${W_AK[$win]:-}" = claude ] \
+           && [ -n "${W_BGOWN[$win]:-}" ] && [ -z "${W_GATE[$win]:-}" ] && [[ $pending =~ ^[0-9]{1,18}$ ]]; then
+            gate_status "$win" "$pid"
+            case "${HELD_GONE[$win]:-0}" in
+                "p$pending") hg_n="p$pending" ;;
+                p*) case "$st" in idle|shell) hg_n=1 ;; esac ;;
+                *) case "$st" in idle|shell) hg_n=$((${HELD_GONE[$win]:-0} + 1)) ;; esac ;;
+            esac
+            if [ "$hg_n" = 3 ]; then
+                hg_n=0; hp="$pending"
+                held_end "$win" "$wac" "$pid" "$st" || { [ "$?" = 1 ] && hg_n="p$hp"; }
+            fi
+        fi
+        if [ "$hg_n" != 0 ]; then HELD_GONE[$win]=$hg_n; else unset 'HELD_GONE[$win]'; fi
         if [ "$state" = idle ] && [ -n "$pending" ] && ! slot_pending_fresh "$pending"; then
             st=""
             if [ "$has_agent" = 1 ] && [ -n "$pid" ]; then
@@ -3803,13 +3885,25 @@ EOF
                     *) session_status "$pid" ;;
                 esac
             fi
-            if [[ $pending =~ ^[0-9]{1,18}$ ]]; then
+            # hp: the stamp this tick found expired. A failed held_end leaves
+            # the LIVE one in pending: a new dialog's is not to be expired.
+            hg_n=0; hp="$pending"
+            if [ "$has_agent" = 1 ] && [ "${W_AK[$win]:-}" = claude ] && [ -n "${W_BGOWN[$win]:-}" ] \
+               && [[ $pending =~ ^[0-9]{1,18}$ ]]; then
+                gate_status "$win" "$pid"
+                held_end "$win" "$wac" "$pid" "$st" && hg_n=1
+            fi
+            if [ "$hg_n" = 1 ]; then
+                :   # the held Stop's own finish, stamp and gate gone with it
+            elif [ "$pending" != "$hp" ]; then
+                :   # a hook wrote it meanwhile: not this tick's to expire
+            elif [[ $pending =~ ^[0-9]{1,18}$ ]]; then
                 # (The gate stays on @agent_prompt_open: nothing here says its
                 # dialog closed, so a new one is not known to be alone.)
                 cas_c="set-option -uw -t $win @agent_pending ; set-option -uw -t $win @agent_prompt_nonce ; set-option -uw -t $win @agent_prompt_input_hash"
                 [ "$st" = busy ] \
                     && cas_c+=" ; set-option -w -t $win @agent_state running ; set-option -w -t $win @agent_since '$tick_now running'"
-                cas_write "$win" "#{&&:#{==:#{@agent_state},idle},#{==:#{@agent_pending},$pending}}" "$cas_c" \
+                cas_write "$win" "#{&&:#{==:#{@agent_state},idle},#{==:#{@agent_pending},$hp}}" "$cas_c" \
                     && [ "$state" = running ] && { changed=1; state_moved=1; blink_active=1; }
             else
                 tmux set-option -uw -t "$win" @agent_pending 2>/dev/null

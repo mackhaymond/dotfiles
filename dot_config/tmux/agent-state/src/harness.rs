@@ -1,7 +1,7 @@
 //! Claude session files -> [`HarnessRec`] (contract section 2.2), with no
 //! fork: every `*.json` in the dirs of `$AGENT_STATUS_CLAUDE_SESSIONS` (colon
-//! list; default `$HOME/.claude/sessions:$HOME/.claude-abby/sessions`), cached
-//! by (path, mtime, size). Also the one `--deep` input (`ps`, section 3
+//! list; default `$HOME/.claude/sessions:$HOME/.claude-abby/sessions` and the
+//! `cswap run` profiles', see [`session_dirs`]), cached by (path, mtime, size). Also the one `--deep` input (`ps`, section 3
 //! `safe_to_close`).
 //!
 //! CODEX (2026-12-14) has an H too: `codex-<pid>.json`, the record
@@ -495,7 +495,10 @@ fn read_tail(path: &Path) -> Option<String> {
 }
 
 /// `$AGENT_STATUS_CLAUDE_SESSIONS` split on `:` (empty parts dropped), else
-/// `$HOME/.claude/sessions` and `$HOME/.claude-abby/sessions`.
+/// `$HOME/.claude/sessions`, `$HOME/.claude-abby/sessions` and every `cswap
+/// run N` profile's (`$HOME/.claude-swap-backup/sessions/<N>-<email>/sessions`,
+/// the dirs the watcher's `gate_status` reads). A `*` component stands for
+/// every directory there: [`expand`] it at each look, profiles come and go.
 /// An empty value counts as unset (`${VAR:-default}`), like the pause dir.
 pub fn session_dirs() -> Vec<PathBuf> {
     if let Ok(v) = std::env::var(SESSIONS_ENV) {
@@ -506,10 +509,38 @@ pub fn session_dirs() -> Vec<PathBuf> {
     match std::env::var("HOME") {
         Ok(h) if !h.is_empty() => {
             let h = PathBuf::from(h);
-            vec![h.join(".claude/sessions"), h.join(".claude-abby/sessions")]
+            vec![h.join(".claude/sessions"), h.join(".claude-abby/sessions"), h.join(".claude-swap-backup/sessions/*/sessions")]
         }
         _ => Vec::new(),
     }
+}
+
+/// `dir` split at its `*` component: (what is before it, what is after).
+fn star(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut it = dir.components();
+    let before: PathBuf = it.by_ref().take_while(|c| c.as_os_str() != "*").collect();
+    (before != dir).then(|| (before, it.as_path().to_path_buf()))
+}
+
+/// `dirs` with each `*` one replaced by the directories it names now, sorted.
+pub fn expand(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for d in dirs {
+        let Some((before, after)) = star(d) else {
+            out.push(d.clone());
+            continue;
+        };
+        let mut hits: Vec<PathBuf> =
+            std::fs::read_dir(before).into_iter().flatten().flatten().map(|e| e.path().join(&after)).filter(|p| p.is_dir()).collect();
+        hits.sort();
+        out.extend(hits);
+    }
+    out
+}
+
+/// Where each `*` dir's matches appear (for watch.rs: a new profile).
+pub fn star_roots(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().filter_map(|d| star(d)).map(|(before, _)| before).collect()
 }
 
 /// A JSON number (or all-digit string) as an i64.
@@ -652,7 +683,7 @@ impl HarnessCache {
     /// and forget removed ones. A missing dir is empty, never an error.
     /// Codex records: `codex-*.json` in the codex dirs.
     pub fn scan(&mut self) {
-        scan_dirs(&self.dirs, "", &mut self.entries, parse);
+        scan_dirs(&expand(&self.dirs), "", &mut self.entries, parse);
         scan_dirs(&self.codex_dirs, "codex-", &mut self.codex, parse_codex);
     }
 
@@ -1109,6 +1140,56 @@ mod tests {
     fn caffeinate_lines() {
         let s = parse_caffeinate("    1 /usr/libexec/x\n  412 /usr/bin/caffeinate\n 99 caffeinate\n 5 notcaffeinate\njunk\n");
         assert_eq!(s, HashSet::from([412, 99]));
+    }
+
+    #[test]
+    fn swapped_profiles_are_read_and_matched_exactly() {
+        let home = std::env::temp_dir().join(format!("as-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let main = home.join(".claude/sessions");
+        let swaps = home.join(".claude-swap-backup/sessions");
+        std::fs::create_dir_all(&main).unwrap();
+        let file = |pid: u32, at: &str, status: &str, up: i64| {
+            format!(r#"{{"pid":{pid},"sessionId":"s{pid}","tmux":"main:{at}","status":"{status}","statusUpdatedAt":{up},"updatedAt":{up}}}"#)
+        };
+        let me = std::process::id();
+        let dirs = vec![main.clone(), home.join("missing/*/sessions"), swaps.join("*/sessions")];
+        let mut c = HarnessCache::with_dirs(dirs.clone());
+        std::fs::write(main.join("9.json"), file(me, "@1.%1", "busy", 5)).unwrap();
+        c.scan();
+        assert_eq!(c.records().len(), 1, "no profile yet");
+        // Profiles made after the cache: two, and one with no sessions/.
+        for (p, at, st) in [("2-a_x.com", "@2.%2", "waiting"), ("3-b_x.com", "@3.%3", "idle")] {
+            std::fs::create_dir_all(swaps.join(p).join("sessions")).unwrap();
+            std::fs::write(swaps.join(p).join("sessions/9.json"), file(me, at, st, 7)).unwrap();
+        }
+        std::fs::create_dir_all(swaps.join("4-c_x.com")).unwrap();
+        assert_eq!(expand(&dirs), vec![main.clone(), swaps.join("2-a_x.com/sessions"), swaps.join("3-b_x.com/sessions")]);
+        assert_eq!(star_roots(&dirs), vec![home.join("missing"), swaps.clone()]);
+        c.scan();
+        let recs = c.records();
+        let row = |w: &str, p: &str| WindowRow {
+            window_id: w.into(),
+            kind: "claude".into(),
+            panes: vec![crate::tmux::Pane { id: p.into(), index: 0, active: true, dash: false, pid: None }],
+            ..WindowRow::default()
+        };
+        // The same file name in three dirs: each window gets its own.
+        let st = |w: &str, p: &str| pick(&recs, &row(w, p)).map(|r| r.status.clone());
+        assert_eq!(st("@1", "%1").as_deref(), Some("busy"));
+        assert_eq!(st("@2", "%2").as_deref(), Some("waiting"));
+        assert_eq!(st("@3", "%3").as_deref(), Some("idle"));
+        assert_eq!(st("@2", "%3"), None, "another window's pane");
+        assert_eq!(st("@4", "%4"), None);
+        // A dead session's leftover in a profile never beats the live one.
+        std::fs::write(swaps.join("2-a_x.com/sessions/8.json"), file(2147483000, "@1.%1", "waiting", 99)).unwrap();
+        c.scan();
+        assert_eq!(pick(&c.records(), &row("@1", "%1")).unwrap().status, "busy");
+        // A removed profile is forgotten.
+        std::fs::remove_dir_all(swaps.join("2-a_x.com")).unwrap();
+        c.scan();
+        assert_eq!(pick(&c.records(), &row("@2", "%2")), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

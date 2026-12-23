@@ -217,8 +217,8 @@
 # focus discharge destroys needs-input before any heartbeat can re-arm from
 # it — so heartbeat's needs-input path alone left the tab idle for the rest
 # of the turn (user-reported desync). The @agent_pending stamp bridges the
-# gap: focus-discharge of needs-input stamps it, the next heartbeat consumes
-# it and restores running.
+# gap: focus-discharge of needs-input stamps it, the next heartbeat that finds
+# the dialog gone consumes it and restores running.
 
 set -euo pipefail
 
@@ -742,7 +742,8 @@ set_state() {
         main)
             cmd+=(${cmd[0]+\;} if-shell -F -t "$win" '#{@agent_prompt_open}'
                   "set-option -w -F -t $win @agent_prompt_open '#{s/ (main|note)~[^ ]*//:@agent_prompt_open}'")
-            if [ "$new" = needs-input ]; then
+            # (A gate that stands through it: needs-input, or a seen one, "set".)
+            if [ "$new" = needs-input ] || [ "$po" = set ]; then
                 local PP
                 prompt_publish "$win"
                 cmd+=(\; "${PP[@]}")
@@ -2862,8 +2863,11 @@ gate_twin() {
 # same; an agent whose heartbeats name no input closes all of its asker's.
 # The watcher's own raise (`w`: no input known) goes with any call of its
 # asker.
+# Into gate_left: LIST without what this call closed; gate_hit=1 if it closed one.
 gate_answered() {
-    local w="$1" who="${2//./_}" list="$3" re="" PP PD GH
+    local w="$1" who="${2//./_}" list="$3" re="" PP PD GH e
+    local -a es
+    gate_left="$list"; gate_hit=0
     [[ $list == *" $who~"* ]] || return 0
     case "$agent" in
         claude|codex)
@@ -2877,8 +2881,111 @@ gate_answered() {
         *) re="$who~[^ ]*" ;;
     esac
     [ -n "$re" ] || return 0
+    gate_left=""; gate_hit=1
+    read -r -a es <<<"$list" || true
+    for e in ${es[@]+"${es[@]}"}; do
+        [[ $e =~ ^$re$ ]] || gate_left+=" $e"
+    done
     prompt_drop "$w" "$re"
     tmux "${PD[@]}" 2>/dev/null || true
+}
+# claude_status WIN: into CS what Claude's own session file says of the window
+# (busy | idle | shell | waiting: a dialog is up), as agent-status reads it;
+# "" when unknown. ~15 ms; given up after 1 s (its own tmux timeout is 5), so a
+# stuck tmux never holds a hook on it. No `timeout` command: macOS has none.
+# Given up, it is killed: a read that timed out returns over 128, and $! is
+# the substitution's own process (exec) in bash 5; an older bash leaves it to
+# its own timeout.
+claude_status() {
+    local rc=0
+    CS=""
+    IFS= read -r -t 1 CS < <(exec "${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}" get "$1" --field harness_record.status </dev/null 2>/dev/null) || rc=$?
+    if [ "$rc" -gt 128 ] && [ "${BASH_VERSINFO[0]}" -ge 5 ]; then kill "$!" 2>/dev/null || true; fi
+}
+# gate_age ENTRY: into GA the seconds since that @agent_prompt_open entry was
+# minted; 0 for one that names no time.
+gate_age() {
+    GA=0
+    [[ ${1##*@} =~ ^[0-9]{1,18}$ ]] || return 0
+    GA=$(( $(now_epoch) - 10#${1##*@} ))
+}
+# seen_gate_up WIN ASKER LIST: ASKER's tool call ended on a window whose gate
+# Mack has looked at (idle + @agent_pending); LIST is @agent_prompt_open before
+# it, gate_left/gate_hit what gate_answered made of it. Is a dialog still up?
+#   CLAUDE. ANOTHER agent's gate still listed is up: this call says nothing
+# about it (the watcher takes one off within two ticks of its dialog going with
+# no hook: No, Esc). For SLOT_PENDING_TTL s, that is: the watcher may not find
+# this Claude's status, so past that only a `waiting` holds. The asker's OWN gate that this call did not close is
+# either still up beside it (parallel tool calls) or over with nothing to
+# match: denied and the turn goes on, or allowed with its input changed on the
+# way. So is a `note~` entry, which names no asker, and a gate no longer
+# listed. Those are for Claude's own status: `waiting` is a dialog; anything
+# else, unknown too, is not, and the asker's gates are closed (ss_add: in the
+# caller's `running` write). Its status can lag a new dialog, whose hooks run
+# first, so a gate under GATE_YOUNG s old is up whatever it says. Not asked
+# when this call closed the last gate: its answer is proof enough.
+#   THE OTHERS: nothing takes a denied gate off their list, so an old one
+# proves nothing: the ASKER GATE's rule instead, only the newest gate's asker.
+GATE_YOUNG=3
+seen_gate_up() {
+    local who="${2//./_}" e mine=0 CS GA PP PD
+    local -a es
+    if [ "$agent" != claude ]; then
+        e="${3# }"; e="${e%% *}"
+        case "$e" in ""|note~*|"$who"~*) return 1 ;; esac
+        return 0
+    fi
+    read -r -a es <<<"$gate_left" || true
+    for e in ${es[@]+"${es[@]}"}; do
+        case "$e" in
+            note~*) ;;
+            "$who"~*)
+                mine=1
+                gate_age "$e"
+                [ "$GA" -ge "$GATE_YOUNG" ] || return 0 ;;
+            *)
+                gate_age "$e"
+                [ "$GA" -ge "$SLOT_PENDING_TTL" ] || return 0 ;;
+        esac
+    done
+    [ "$gate_hit" = 0 ] || [ -n "$gate_left" ] || return 1
+    claude_status "$1"
+    [ "$CS" != waiting ] || return 0
+    if [ "$mine" = 1 ]; then
+        prompt_drop "$1" "$who~[^ ]*"
+        ss_add "${PD[@]}"
+    fi
+    return 1
+}
+# seen_sub_gate WIN: is a SUBAGENT's gate up on this idle window, Mack having
+# looked at it (idle + @agent_pending)? The seen half of the ASKER GATE for the
+# main agent's Stop and for a turn he did not start, which must not end it.
+# Claude only (a denied gate stays on the others' lists). One tmux read; the
+# status only with such a gate listed: a denied one not yet taken off is over,
+# and with the status unknown so is one past SLOT_PENDING_TTL s.
+seen_sub_gate() {
+    local row pend open e sub=0 CS GA
+    local -a es
+    [ "$agent" = claude ] || return 1
+    row=$(tmux display-message -p -t "$1" "#{@agent_pending}${US}#{@agent_prompt_open}" 2>/dev/null || true)
+    pend="${row%%"$US"*}"; open="${row#*"$US"}"
+    slot_pending_fresh "$pend" || return 1
+    read -r -a es <<<"$open" || true
+    for e in ${es[@]+"${es[@]}"}; do
+        case "$e" in
+            main~*|note~*) ;;
+            *)
+                gate_age "$e"
+                if [ "$GA" -lt "$SLOT_PENDING_TTL" ]; then sub=2; elif [ "$sub" = 0 ]; then sub=1; fi ;;
+        esac
+    done
+    [ "$sub" != 0 ] || return 1
+    claude_status "$1"
+    case "$CS" in
+        waiting) return 0 ;;
+        "") [ "$sub" = 2 ] ;;
+        *) return 1 ;;
+    esac
 }
 
 # ------------------------------------------------------------ entry modes
@@ -3474,7 +3581,8 @@ if [ "$mode" = "heartbeat" ]; then
     # stdin is left to the peeks below. A running window's are not looked at
     # (the hot path): a gate answered while the tab already reads running
     # stays listed until the watcher or the turn's end.
-    hb_opt=""; hb_gate=""
+    hb_opt=""; hb_gate=""; hb_from=main
+    gate_left=""; gate_hit=0   # gate_answered's, for seen_gate_up
     case "$hb_state" in
         needs-*) hb_opt=@agent_ask_from ;;
         idle) hb_opt=@agent_pending ;;
@@ -3576,7 +3684,12 @@ if [ "$mode" = "heartbeat" ]; then
                 set_state "$win" running
             fi ;;
         idle)
-            # idle + @agent_pending = an answered permission prompt's turn
+            # idle + @agent_pending = a permission prompt Mack looked at.
+            # Until 2026-12-22 the next tool call, anyone's, was taken for
+            # its answered turn resuming; a subagent's put `running` over a
+            # dialog still on screen, and the phone had nothing to answer.
+            # So the stamp stands while a dialog is up (seen_gate_up), and
+            # hb_blocked with it: this is no blocked Stop. Else the turn is
             # resuming (see clear-current). Single-use and age-gated, so a
             # stray late tool call can't resurrect a tab that merely sat
             # idle; bare idle (no stamp) stays inert as before.
@@ -3586,13 +3699,15 @@ if [ "$mode" = "heartbeat" ]; then
             pend="$hb_opt"   # @agent_pending
             if [ -n "$pend" ]; then
                 case "$pend" in *[!0-9]*) pend=0 ;; esac
-                if [ "$(( $(now_epoch) - pend ))" -lt 3600 ]; then
+                if [ "$(( $(now_epoch) - pend ))" -ge 3600 ]; then
+                    clear_pending "$win"
+                elif seen_gate_up "$win" "$hb_from" "$hb_gate"; then
+                    hb_blocked=0
+                else
                     pend_op=unset
                     held_detail_take "$win"   # a held Stop's, if its gate was seen
                     set_state "$win" running
                     [ "$ss_wrote" = 1 ] || clear_pending "$win"
-                else
-                    clear_pending "$win"
                 fi
             fi
             ;;
@@ -4569,16 +4684,25 @@ case "$mode" in
         # section: ..." to a relay message 5 s after raising it. Only Mack's
         # own prompt (p_mack) or a newer ask ends it (heartbeat and done
         # keep it too). A main PERMISSION gate still goes: that turn moved on.
+        #   A subagent's gate he has LOOKED at stands too (seen_sub_gate), as
+        # the idle + @agent_pending it is, the stamp renewed.
         gate_holds=0
-        if [ "$p_mack" != 1 ] && [ "$(window_state "$win")" = needs-input ]; then
-            case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
-                ''|main) [ -z "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ] \
-                             || gate_holds=1 ;;
-                *) gate_holds=1 ;;
+        if [ "$p_mack" != 1 ]; then
+            case "$(window_state "$win")" in
+                needs-input)
+                    case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
+                        ''|main) [ -z "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ] \
+                                     || gate_holds=1 ;;
+                        *) gate_holds=1 ;;
+                    esac ;;
+                idle) if seen_sub_gate "$win"; then gate_holds=2; fi ;;
             esac
         fi
         if [ "$gate_holds" = 1 ]; then
             set_state "$win" needs-input
+        elif [ "$gate_holds" = 2 ]; then
+            pend_op=set
+            set_state "$win" idle
         else
             take_detail running run
             set_state "$win" running
@@ -4599,7 +4723,7 @@ case "$mode" in
             # rollout-2026-12-03T09-16-08-01a23ce8…, 2026-12-14).
             ccpage_note || true
         fi
-        clear_pending "$win"
+        [ "$gate_holds" = 2 ] || clear_pending "$win"
         # After the state write (it is what the user is waiting to see),
         # before the summary (which reads what the detector just decided).
         drift_update || true
@@ -4964,15 +5088,20 @@ case "$mode" in
         # above, without it the turn ends needs-input with the ask's detail
         # - never done/idle, which would drop Mack's question. Not counted
         # as work out (bg_pending stays the agent's own).
+        #   A subagent's gate he has LOOKED at is held the same way, as the
+        # idle + @agent_pending it is (sd_hold idle, 2026-12-22): exactly what
+        # a look right after a held Stop leaves.
         sd_hold=running
         ask_open=0
-        if [ "$(window_state "$win")" = needs-input ]; then
-            case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
-                ''|main) [ -z "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ] \
-                             || { sd_hold=needs-input; ask_open=1; } ;;
-                *) sd_hold=needs-input; bg_pending=1 ;;
-            esac
-        fi
+        case "$(window_state "$win")" in
+            needs-input)
+                case "$(tmux show-options -wqv -t "$win" @agent_ask_from 2>/dev/null || true)" in
+                    ''|main) [ -z "$(tmux show-options -wqv -t "$win" @agent_ask_bg 2>/dev/null || true)" ] \
+                                 || { sd_hold=needs-input; ask_open=1; } ;;
+                    *) sd_hold=needs-input; bg_pending=1 ;;
+                esac ;;
+            idle) if seen_sub_gate "$win"; then sd_hold=idle; bg_pending=1; fi ;;
+        esac
         # Any stash of an earlier held Stop is this Stop's to replace.
         ss_add set-option -uw -t "$win" @agent_held_detail
         # set_state for a Stop held by background work: `running`, or the
@@ -4984,6 +5113,7 @@ case "$mode" in
                 [ -z "$dkind" ] || ss_add set-option -w -t "$win" @agent_held_detail "$dkind"$'\t'"$dtext"
                 dkind=""; dtext=""
             fi
+            [ "$sd_hold" != idle ] || pend_op=set
             set_state "$win" "$sd_hold"
         }
         # ask_newer: this Stop's marker line (ask_clean) over an OPEN raised
@@ -5243,7 +5373,9 @@ case "$mode" in
                 # Held running for its background work, prior kept: the
                 # watcher restores it when the work drains (or a wake-up
                 # turn's own quiet Stop does).
-                turn_result_add "$win" "$s_id" "quiet $sd_hold"
+                # (A seen gate, sd_hold idle, is recorded as the gate it is:
+                # "quiet idle" would read as finished.)
+                turn_result_add "$win" "$s_id" "quiet ${sd_hold/idle/needs-input}"
                 set_held
             elif [ "$ask_open" = 1 ] || { [ "$s_unseen" = 1 ] && [ -z "$O_PSTATE" ]; }; then
                 # A split-case turn that never went `running`: there is

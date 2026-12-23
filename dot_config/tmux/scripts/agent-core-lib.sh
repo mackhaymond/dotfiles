@@ -356,11 +356,11 @@ slot_cmd=()
 slot_n=""
 SLOT_PENDING_TTL=600
 # slot_pending_fresh STAMP: an epoch (digits only, at most 18 of them) no
-# older than SLOT_PENDING_TTL. Builtin clock, no fork.
+# older than SLOT_PENDING_TTL. Builtin clock, no fork (`date` under bash 3.2).
 slot_pending_fresh() {
     local now
     [[ $1 =~ ^[0-9]{1,18}$ ]] || return 1
-    printf -v now '%(%s)T' -1
+    printf -v now '%(%s)T' -1 2>/dev/null || now=$(date +%s)
     [ $((now - 10#$1)) -le "$SLOT_PENDING_TTL" ]
 }
 # slot_active STATE PENDING WORKFLOW CUA

@@ -47,6 +47,9 @@ def render(fmt, v):
     # Substituted values are never re-expanded (as in tmux), so a label holding #{...} survives.
     v = dict(v, __label=v.get("@agent_summary") or v.get("window_name", ""))
     fmt = fmt.replace("#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}", "#{__label}")
+    # #{s/RE//:@option}: the substitution, to nothing.
+    fmt = re.sub(r"#\{s/([^/]*)//:([@\w]+)\}", lambda m: re.sub(m.group(1), "", str(v.get(m.group(2), ""))), fmt) \
+        if fmt.startswith("#{s/") else fmt
     return re.sub(r"#\{([@\w]+)\}", lambda m: str(v.get(m.group(1), "")), fmt)
 
 def wvars(s, wid):

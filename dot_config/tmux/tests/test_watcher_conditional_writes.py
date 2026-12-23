@@ -149,7 +149,8 @@ class WatcherConditionalWriteTests(unittest.TestCase):
 
     def test_expired_pending_of_a_finished_turn_is_just_dropped(self):
         old = str(int(time.time()) - 700)
-        for status in ("idle", "shell", "waiting", None):
+        # (`waiting`, a dialog still up: test_prompt_nonce's WatcherTests.)
+        for status in ("idle", "shell", None):
             self.make({"@agent_state": "idle", "@agent_since": "100 idle", "@agent_kind": "claude",
                        "@agent_pending": old}, status=status)
             o = self.ticks(1)

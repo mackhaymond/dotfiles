@@ -90,7 +90,8 @@ discharges it on arrival, and the watcher re-checks once a second for the
 other order (tint landed while WezTerm was behind something, then you
 Cmd-Tabbed back without changing tabs, which fires no select hook). A
 discharged `needs-input` stamps `@agent_pending` exactly as `clear-current`
-does, so the heartbeat re-arms `running` when the answered turn resumes.
+does, so the heartbeat re-arms `running` when the answered turn resumes (and
+only then: see **A seen gate** under **Asker gate**).
 Before this, `done` skipped its tint on the watched test alone — a watched
 window in a backgrounded terminal was the one way to miss a finish — and
 `needs-input` was always asserted. Switching away before the prompt lands
@@ -111,7 +112,7 @@ Two per-window tmux user options are the single source of truth:
 - `@agent_kind` — `claude | codex | opencode | grok | copilot | agy`: whose hooks drive the window. Written by any indicator hook that writes state or detail (in the same command list), unset with the state by `clear_state` and the watcher GC. Never written by the focus hook or a no-op heartbeat. Before any hook has fired (Codex's first hook waits for the first prompt), the watcher seeds it from the agent process's own comm; it never overwrites a kind that is already set (see the watcher section).
 - `@agent_harness` — `abby` or unset: the launcher behind `@agent_kind` when it isn't the agent itself. **abby** (`~/.local/bin/abby`, Claude Code on abliteration.ai) execs plain `claude` with `CLAUDE_CONFIG_DIR=~/.claude-abby`, so its hooks arrive as `<mode> claude` and `@agent_kind` reads `claude`. A claude hook whose `CLAUDE_CONFIG_DIR` has the basename `.claude-abby` (trailing `/` stripped; abby sets the absolute `$HOME/.claude-abby`) writes `@agent_harness abby`; every other hook that writes `@agent_kind` (plain claude, a `cswap run N` profile dir, codex, opencode, grok) unsets it, so a window whose pane goes from abby to plain claude is corrected by its next hook. Read from the hook's environment with bash builtins, and written or unset in the SAME command list as every `@agent_kind` write (`kind_add`): no extra tmux call or fork. Unset with `@agent_kind` by `clear_state` and the watcher GC. Neither agent-birth.conf nor the watcher's comm seed writes it (both see only `claude`), so a fresh abby tab reads `claude` until its `SessionStart` hook (1-3 s). Readers' contract (the sidebar's harness logo): harness = `@agent_harness` if non-empty, else `@agent_kind`, else unknown.
 - `@agent_ask_from` — who a `needs-input` is waiting for: the `PermissionRequest` payload's `agent_id` (a subagent's gate) or `main`. Written by `needs-approval` for a `PermissionRequest` (never its `Notification` twin) in the same command list as the state; unset in `set_state`'s command list by any write that *leaves* `needs-input`, by `clear_state`, and by the watcher's viewed discharge and GC. Read by the heartbeat and by `Stop` (see **Asker gate**). Unset while `needs-input` (a gate raised by the `Notification` alone, a window that went yellow before 2026-10-21, a quiet restore) means *no asker*: the old rule, any tool call re-arms.
-- `@agent_prompt_nonce`, `@agent_prompt_input_hash` — **which gate this is** (2026-12-21), for an answer sent from somewhere else (the phone's Allow / Deny): the state's stamp and detail move when Mack looks at the tab, and two gates can show the same 80-character detail. **A reader must require all three**: the nonce, and `needs-input`, or idle with `@agent_pending`. No nonce means "can't say which prompt is up": refuse, never guess. The nonce is 16 hex digits (two `$SRANDOM`, no fork; `od` on `/dev/urandom` under bash < 5.1); the hash is the first 32 hex digits of the sha256 of the gate's `tool_input` (compact jq; less a question's `answers` and a command's `description`, which the answering tool call may add or drop), never the input itself; unset when there is no input. Minted by `prompt_mint` in every `needs-approval` that raises a gate (a `PermissionRequest` of any harness, AskUserQuestion included, and grok's permission `Notification`), and by the watcher for the asks no hook raises (agy's approvals, Codex's questions: the hash is of the detail text). **A look keeps them** (idle + `@agent_pending`, the dialog still up). Unset by any other write that leaves the gate, a raised ask (`ask_raise`), a rate limit, `clear_pending`, `clear_state`, the watcher's turn ends and GC, and, for Claude, once its session file (`~/.claude`, `~/.claude-abby` or a `cswap run` profile) has said anything but `waiting` for two ticks (No, Esc, a long allowed tool); counted per gate, from a tick later than its mint, and only once a `waiting` was seen since that mint or it is 10 s old (the file can lag a new dialog). A `cswap run N` profile is `~/.claude-swap-backup/sessions/<N>-<email>/`, with its own `sessions/<pid>.json` (claude_swap/session.py); the directory exists only once `cswap run` has been used. An expiring or consumed `@agent_pending` takes them with it, the dialog up or not: the nonce follows the existing states and never changes them. **Reader:** `agent-ui answer <@id> allow|deny --nonce <value>` (answer.rs) sends only while the window's nonce is that value: read first, then compared again by tmux in the one `if-shell` that carries the keys, beside `@agent_since` and `@agent_detail`. Another nonce, none on the window, or an empty value: exit 3 (`not the prompt you answered · look again`), nothing sent. **A nonce answers once**: that same command first adds it to `@agent_prompt_nonce_spent` (agent-ui's own window option: the last ~8 answered, `.<nonce>.` each) and refuses one already there (exit 3, `that prompt was already answered`). The nonce itself is not unset: its gate stays in `@agent_prompt_open` until the tool ends, and the next `prompt_publish` would bring it back. Any other refusal (tmux not answering too) is exit 1, usage 2 (a build without the flag also says 2). Without `--nonce` it is not looked at.
+- `@agent_prompt_nonce`, `@agent_prompt_input_hash` — **which gate this is** (2026-12-21), for an answer sent from somewhere else (the phone's Allow / Deny): the state's stamp and detail move when Mack looks at the tab, and two gates can show the same 80-character detail. **A reader must require all three**: the nonce, and `needs-input`, or idle with `@agent_pending`. No nonce means "can't say which prompt is up": refuse, never guess. The nonce is 16 hex digits (two `$SRANDOM`, no fork; `od` on `/dev/urandom` under bash < 5.1); the hash is the first 32 hex digits of the sha256 of the gate's `tool_input` (compact jq; less a question's `answers` and a command's `description`, which the answering tool call may add or drop), never the input itself; unset when there is no input. Minted by `prompt_mint` in every `needs-approval` that raises a gate (a `PermissionRequest` of any harness, AskUserQuestion included, and grok's permission `Notification`), and by the watcher for the asks no hook raises (agy's approvals, Codex's questions: the hash is of the detail text). **A look keeps them** (idle + `@agent_pending`, the dialog still up). Unset by any other write that leaves the gate, a raised ask (`ask_raise`), a rate limit, `clear_pending`, `clear_state`, the watcher's turn ends and GC, and, for Claude, once its session file (`~/.claude`, `~/.claude-abby` or a `cswap run` profile) has said anything but `waiting` for two ticks (No, Esc, a long allowed tool); counted per gate, from a tick later than its mint, and only once a `waiting` was seen since that mint or it is 10 s old (the file can lag a new dialog). A `cswap run N` profile is `~/.claude-swap-backup/sessions/<N>-<email>/`, with its own `sessions/<pid>.json` (claude_swap/session.py); the directory exists only once `cswap run` has been used. An expiring or consumed `@agent_pending` takes them with it (a Claude dialog still up does not expire, its stamp is renewed: see **Agent slots**): the nonce follows the existing states and never changes them. **Reader:** `agent-ui answer <@id> allow|deny --nonce <value>` (answer.rs) sends only while the window's nonce is that value: read first, then compared again by tmux in the one `if-shell` that carries the keys, beside `@agent_since` and `@agent_detail`. Another nonce, none on the window, or an empty value: exit 3 (`not the prompt you answered · look again`), nothing sent. **A nonce answers once**: that same command first adds it to `@agent_prompt_nonce_spent` (agent-ui's own window option: the last ~8 answered, `.<nonce>.` each) and refuses one already there (exit 3, `that prompt was already answered`). The nonce itself is not unset: its gate stays in `@agent_prompt_open` until the tool ends, and the next `prompt_publish` would bring it back. Any other refusal (tmux not answering too) is exit 1, usage 2 (a build without the flag also says 2). Without `--nonce` it is not looked at.
 - `@agent_prompt_open` — every gate that may still be open, newest first, one ` <asker>~<hash>.<nonce>@<mint epoch>` each (PROMPT CORE in agent-core-lib.sh). Dialogs queue (parallel tool calls, a subagent's beside the main agent's), Claude's docs promise no order for their hooks, and a `PermissionRequest` carries no `tool_use_id`; so the nonce is published **only while exactly one gate is open**. tmux edits the list and publishes from it in one command list, so hooks landing at once lose nothing. A gate leaves the list when its asker's tool call with the same input ends (the heartbeat), its subagent stops, the turn ends (the main agent's; a subagent's outlives it), Mack prompts, or the watcher sees no dialog. A gate answered No that lets the turn go on fires no hook: until the watcher's look, the next one has no nonce. A `Notification` that raises a gate itself (a sandbox network request has no `PermissionRequest`; or the twin of a gate Mack looked at and left within 6 s) counts as a `note~` entry: open, never published. Over a gate already open, a `Notification` is that gate's twin only within 10 s of its mint (`GATE_TWIN_MAX`; Claude sends it ~6 s in) and when it names the same tool, or none; else (`gate_twin`) it is a `note~` entry too: the gate may have been denied, which fires no hook, and this be the next dialog. **After applying a change to these scripts, restart the watcher right away**: `tmux run-shell -b "bash ~/.config/tmux/scripts/agent-tab-watcher.sh"` (it ends the old one). A watcher older than the nonce leaves it standing when it moves a window; so a new watcher's first tick takes every published nonce back, by adding a `note~` entry to each window that lists a gate (the gates stay listed, so none of them, and no later one, can be taken for the only one). **Cost:** a hook adds no fork while no gate is listed: a heartbeat, a permission `Notification` and a `SubagentStop` read the list in a tmux call they already made. With one listed, a heartbeat adds a `cat`, and the asker's own call a jq, a sha256sum and at most one tmux write; a `PermissionRequest` adds the jq and the sha256sum; a `Notification` that is no twin adds none (its entry rides in the state's write).
 - `@agent_self_tab` — `"<nonce> <settle|park|snooze> <epoch|-> <thread_at>"`: Mack told this agent to settle, park or snooze its own tab, and `agent-tab` (`~/.local/bin`, 2026-12-22; its header is the contract) armed it. Its worker acts once the turn is over, and drops it when Mack typed since (`@thread_at` at or after the arm), on `agent-tab cancel`, a failed turn, or a turn stopped without a Stop (Esc). Set by agent-tab; also unset by the `interrupt` arm, a non-compact `SessionStart` and the session's end.
 - `@agent_held_detail` — `"<kind>\t<text>"`: the detail a main-agent `Stop` would have written while a subagent's gate held the window at `needs-input`; written back by the heartbeat (or `subagent-stop`) that ends that gate. Unset by the next prompt, Stop, failure, SessionStart, `clear_state` and the watcher GC (see **Asker gate**).
@@ -785,7 +786,7 @@ only *acknowledges* rows, so this fix does not reach the notch.) Now:
   would have written (its reply's first line, or an agent-originated turn's
   `notify_user` reason) is stashed as `"<kind>\t<text>"` in
   `@agent_held_detail`. The heartbeat that ends the gate — the asker's own,
-  or whichever consumes the seen gate's `@agent_pending` — re-arms the
+  or the one that consumes the seen gate's `@agent_pending` — re-arms the
   `running` that Stop would have held *with that detail*, unsetting the
   stash in the same command, and the existing drain takes over (the watcher's
   release, or the wake-up turn's own Stop). The stash is unset by the next
@@ -823,14 +824,53 @@ only *acknowledges* rows, so this fix does not reach the notch.) Now:
   before (one `show-options`, the drain), with no payload read. The
   `needs-input` branch adds one `show-options`, plus one `head` when the gate
   has an asker; ending a held gate adds one more (`@agent_held_detail`), as
-  does consuming a fresh `@agent_pending`. The drain is now
+  does consuming a fresh `@agent_pending` (plus one `agent-status`, median
+  15 ms and 27 ms at worst over 60 runs, given up after 1 s, when Claude's
+  status has to decide). The drain is now
   `( cat <&0 >/dev/null & )` (same forks): without job control bash gives an
   async command `/dev/null` as stdin unless it names one, so the old bare
   `( cat & )` never drained anything and the writer took an EPIPE on any
   payload past the 64 KB pipe buffer.
-- **Unchanged:** `running`/`failed` → `running` from anyone; idle +
-  `@agent_pending` (a prompt already *seen*, so no longer "asks" on any
-  surface) is consumed by the first heartbeat, whoever's, as before. Codex
+- **A seen gate** (idle + `@agent_pending`; 2026-12-22). A look is not an
+  answer: the dialog is still up and the phone can still answer it. The first
+  heartbeat, whoever's, used to consume the stamp, so a subagent's tool call
+  put `running` over an open prompt and the phone had nothing to show. Now
+  (`seen_gate_up`) the stamp stands, nothing written, while a dialog is up.
+  For Claude:
+  - the call that closes the last gate (the gated tool's own `PostToolUse`)
+    re-arms `running` at once;
+  - another agent's gate still on `@agent_prompt_open` holds (past 600 s only
+    while Claude's status says `waiting`);
+  - the asker's own gate the call did not match (a parallel call of its, or
+    the gate was denied and the turn goes on, or the tool ran with a changed
+    input), a `note~` entry, or no gate listed: Claude's own status decides
+    (`claude_status`: `agent-status get --field harness_record.status`).
+    `waiting` holds; anything else, or no answer in 1 s, closes the asker's
+    gates and re-arms. Under `GATE_YOUNG` (3) s old the asker's gate holds
+    regardless: the status can lag a new dialog.
+
+  The main agent's `Stop`, and a turn Mack did not start, leave a subagent's
+  seen gate standing too (`seen_sub_gate`), as they do its unseen one: idle +
+  `@agent_pending`, the stamp renewed, the Stop's detail in
+  `@agent_held_detail`. That gate can also end with no tool call and no new
+  turn (No or Esc and the subagent ended or was killed). The watcher then
+  delivers the held Stop itself (`held_end`): no gate listed and Claude at its
+  prompt for three ticks, or, its status unknown, at the stamp's expiry. It
+  ends as that Stop would have (done, idle and seen, the quiet restore, or
+  paused) with the Stop's own detail; with work still out, or Claude busy at
+  the expiry, it goes back to the held `running`. Known limit: `held_end`
+  knows its write landed by reading back `running` with this second's
+  `@agent_since`, so a hook that writes `running` in that same second is taken
+  for it, and that new turn could be finished as the held Stop. For the other
+  harnesses nothing takes a denied gate off the list, so an old entry proves
+  nothing: only a call by the newest gate's asker consumes the stamp, the same
+  rule as for `needs-input`.
+  The backstop is agent-status: a raw `running`
+  that Claude's `waiting` outlives by 2 s still shows the ask (A3 in
+  `agent-state/src/record.rs`, `lost_gate`), with the gate's own detail, but
+  with no nonce, so it can be seen from the phone and not answered there.
+- **Unchanged:** `running`/`failed` → `running` from anyone (`failed`: the main
+  agent's calls only). Codex
   drops subagent payloads up front and OpenCode sends no `agent_id`, so both
   are always `main` and behave exactly as before. Grok's asker is its
   `subagentType`, read from the whole payload (see **Grok Build** above).
@@ -1547,7 +1587,11 @@ Two writers share one implementation, the **SLOT CORE** in
   The 600 s bound exists because the stamp clears only on the next prompt,
   SessionStart or SessionEnd. An approval answered with No or Esc fires no
   resume hook, so without the bound an idle agent would hold its number
-  indefinitely. Past 600 s, or for a stamp that is not plain digits (at most
+  indefinitely. A Claude dialog still up is the exception: the watcher renews
+  its stamp once it is 300 s old, for as long as Claude's session file says
+  `waiting`, so it stays a seen ask, answerable from the phone. A session file
+  the watcher cannot find renews nothing: the stamp expires, and a gate past
+  600 s is taken off the list (never from an unseen `needs-input`). Past 600 s, or for a stamp that is not plain digits (at most
   18 of them), the window is not Active, and the watcher unsets the stamp
   itself so it does not linger. The heartbeat's own 3600 s re-arm gate is
   unchanged, but the stamp no longer lives that long.
