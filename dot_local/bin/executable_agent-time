@@ -64,6 +64,8 @@ MEASURED TIME = start..done, minus
     Signs of life count only through stretches where each follows the one
     before within WAKE_GAP_MAX_S (a report after a silent night is not a
     night of work).
+  - waiting on Mack inside a turn: a question dialog open with no subagent at
+    work (progress-hooks' `ask` rows in compliance.jsonl; ask_intervals).
   - laptop sleep: mac-vitals "gap" events (no sample for a while), found by
     absolute path (tmux-mcp's PATH has no ~/.local/bin).
   - paused: the pause key's log (agent-pause.py, ~/.local/state/agent-pause/
@@ -1420,10 +1422,28 @@ def _mentions(path, text):
         return False
 
 
+def ask_intervals(sid, t0, t1):
+    """When this session waited on Mack's answer inside a turn (a question
+    dialog open and none of its subagents at work): progress-hooks' `ask` rows
+    in compliance.jsonl, open until answered. Still open: until now."""
+    out, a = [], None
+    for r in read_jsonl(compliance_log()) if sid else []:
+        if r.get("sid") != sid or r.get("agent_id") or not _num(r.get("ts")):
+            continue
+        if r.get("ask") == "open":
+            a = float(r["ts"]) if a is None else a
+        elif a is not None:  # (answered; or a turn line: that turn is over)
+            out.append([a, float(r["ts"])])
+            a = None
+    if a is not None:
+        out.append([a, max(a, t1)])
+    return clip(merge(out), t0, t1)
+
+
 def session_turns(sid):
     turns = []
     for r in read_jsonl(compliance_log()):
-        if r.get("sid") != sid or r.get("agent_id"):
+        if r.get("sid") != sid or r.get("agent_id") or r.get("ask"):
             continue
         try:
             e = float(r["ts"]); s = e - float(r.get("turn_s") or 0)
@@ -1662,7 +1682,9 @@ def measure(task, t1, turn_start=None, child_wins=(), raw=False):
     paused = total(awake) - total(unpaused)
     # Waits on the session's own background task (an auto_reopen why bg
     # continued the task across them): waiting, not work.
-    waits = clip(merge(sorted([list(map(float, w)) for w in task.get("waits") or []])), t0, t1)
+    # So is a question dialog he has not answered yet.
+    asks = [] if raw or task.get("agent_id") else ask_intervals(task.get("sid"), t0, t1)
+    waits = clip(merge(sorted([list(map(float, w)) for w in task.get("waits") or []] + asks)), t0, t1)
     active = merge(subtract(unpaused, waits)) if waits else unpaused
     wait += total(unpaused) - total(active)
     return {"iv": active, "active_s": round(total(active)), "wall_s": round(t1 - t0),
@@ -2747,7 +2769,7 @@ def goal_measure(m, t1, me, live=True, save=False):
         known = sleep_intervals(dark[0][0], dark[-1][1])
         seen["sleep"] += [y for a, b in dark for y in clip(known, a, b)]
     seen["sleep"] = merge(seen["sleep"])
-    at_it = merge(subtract(work, m["ended"]))
+    at_it = merge(subtract(subtract(work, m["ended"]), ask_intervals(sid, t0, t1)))
     awake = merge(subtract(at_it, seen["sleep"]))
     active = merge(subtract(awake, paused_intervals(sid, m.get("win"), t0, t1, goal_turn=turn or 0)))
     if save:
@@ -3597,7 +3619,7 @@ def backfill_etr(since_ts):
     kid_ends = {}
     main_turns = {}
     for c in comp:
-        if not isinstance(c.get("ts"), (int, float)):
+        if not isinstance(c.get("ts"), (int, float)) or c.get("ask"):
             continue
         if c.get("agent_id"):
             kid_ends.setdefault((c.get("sid"), c["agent_id"]), []).append(c["ts"])

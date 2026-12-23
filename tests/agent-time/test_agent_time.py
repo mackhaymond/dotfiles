@@ -2118,6 +2118,29 @@ class Goals(Base):
         self.run_at("goal", "--brief", "--sid", self.me["sid"], at=3000)
         self.assertEqual(files(), before)
 
+    def test_an_open_question_is_not_work(self):
+        self.est("X", 60)
+        def ask(what, at):
+            with open(self.clog, "a") as f:
+                f.write(json.dumps({"ts": T + at, "sid": self.me["sid"], "agent_id": None, "ask": what}) + "\n")
+        ask("open", 600)
+        self.assertEqual(self.q(1200)["etr"], 50.0)  # held while it is open
+        self.assertEqual(self.q(30000)["etr"], 50.0)
+        ask("answered", 30000)
+        self.assertEqual(self.q(30300)["etr"], 45.0)
+        ask("open", 30600)  # its answer never seen: the turn's end closes it
+        with open(self.clog, "a") as f:
+            f.write(json.dumps({"ts": T + 30900, "sid": self.me["sid"], "agent_id": None, "turn_s": 30900, "mack": True}) + "\n")
+        self.assertEqual([x[1] - x[0] for x in self.asks(31000)], [29400, 300])
+
+    def asks(self, at):
+        old = os.environ.get("AGENT_PROGRESS_COMPLIANCE")
+        os.environ["AGENT_PROGRESS_COMPLIANCE"] = self.clog
+        try:
+            return AT.ask_intervals(self.me["sid"], T, T + at)
+        finally:
+            os.environ.pop("AGENT_PROGRESS_COMPLIANCE") if old is None else os.environ.update(AGENT_PROGRESS_COMPLIANCE=old)
+
     def test_keep(self):
         self.assertIn("no estimated goal", self.goal("--keep", "same", expect=3).stderr)
         self.est("X", 20)

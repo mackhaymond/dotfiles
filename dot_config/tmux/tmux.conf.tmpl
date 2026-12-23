@@ -117,6 +117,11 @@ set -g @agent_default_other '#{&&:#{!=:#{@agent_default},},#{!=:#{@agent_default
 # reminders to the agent. One tab back to manual:
 # `tmux set -w -t <window> @agent_progress_auto 0`.
 set -gw @agent_progress_auto 1
+# GOAL ESTIMATES for every tab: the main agent estimates its own current goal
+# (`agent-time goal`), tmux-mcp's hooks ask for it and refuse calls when it is
+# ignored, and the row counts it down. Read per window like the one above; off
+# for one tab: `tmux set -w -t <window> @agent_estimates 0`.
+set -gw @agent_estimates 1
 source-file -F "#{d:current_file}/agent-birth.conf"
 bind k if -F "#{E:@agent_default_other}" { run-shell -b '#{?@launch_sh,#{@launch_sh},#{HOME}/.config/tmux/scripts/agent-launch.sh} go-default "#{client_name}" "#{pane_id}" >/dev/null 2>&1 || true' } { new-window -a -c "#{pane_current_path}" -e ZSH_AUTOSTART=claude ; run-shell -C "#{?@agent_birth,#{@agent_birth} claude,}" }
 

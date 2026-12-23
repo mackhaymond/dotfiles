@@ -203,7 +203,7 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   nothing. WITHOUT that line (Codex, a tab set to `@agent_progress_auto 0`,
   no tmux MCP), report by hand as below.
   By hand: `progress(pct, label)`: pct 0-99 (never
-  100), label a few words. You don't type the ETR: agent-time tracks every
+  100), label a few words. You don't pass the ETR here: agent-time tracks every
   task (Mack's ask opens a job, each subagent run a unit; time is measured,
   not typed) and the tool's reply says which ETR it used. Pass `etr=<min>`
   only when that reply says agent-time could not answer. Put the report
@@ -217,6 +217,17 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
     10-30 / 30-80 / 80-150 / 150+). If Mack drops or redirects it:
     `agent-time abandon --reason "<why>"`. Nothing to do at the end. For
     any "how long" or plan, load `agent-time-estimate`.
+  - **You estimate your own current goal** (main agent only; subagents are
+    never asked). The minutes on your row are yours: when a hook says `Goal
+    estimate due`, put `agent-time goal "<what done means now>" --step
+    "<what>=<min>" … --worst <min>` first in your next batch (the reminder
+    carries the form, your track record and history; ignoring it gets calls
+    refused). Estimate honestly, fix rounds and test runs included: every
+    finished goal is scored. Whenever the work grows, a step overruns or
+    the plan changes, re-estimate at once with the same name and `--why`;
+    `--keep "<why>"` only if the number still holds after what you learned.
+    A new name needs `--last done` (all of it finished), `renamed` (it goes
+    on, reworded or grown) or `dropped`.
   - **Mack asks "when will X be done?"** Answer from `agent-time etr`
     (its stderr line says which job the minutes cover and what they come
     from: read it, never quote a bare number). For a named goal in a long

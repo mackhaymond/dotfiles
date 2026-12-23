@@ -5,12 +5,43 @@ description: Estimate how long agent work takes on Mack's machine with the `agen
 
 # agent-time-estimate
 
-Numbers come from `agent-time`, never from your head. Every ask from Mack
+A tab's minutes left are the main agent's own estimate of its current goal,
+made with the history in front of it (next section); every other number comes
+from `agent-time`, never from your head. Every ask from Mack
 opens a job and every subagent run a unit, automatically; the time each took
 is measured (waiting on Mack, laptop sleep and pause-key pauses cut out) and every finished
-task refits the model. The progress tool already takes its ETR from it.
-Agents' own typed ETRs ran ~2x long here (Dec 2026: actual remaining was
-x0.48 the typed number, median).
+task refits the model.
+
+Who guesses better (Dec 2026, same checkpoints, typical miss): a main agent
+beats the formula at every length (10-30 min left 1.8x against 2.4x, 30-120
+min 2.2x against 3.3x, over 2 h 2.6x against 3.6x); a subagent is worse than it
+(3.5x against 1.7x, and about twice too long), so subagents stay on the formula.
+
+## Your current goal (main agent, every tab)
+
+```sh
+agent-time goal "<what done means now>" --step "<what>=<min>" \
+  --step "+[sub] <alongside it, by a subagent>=<min>" --worst <min> [--why "<reason>"]
+```
+
+- Hooks ask for it about 3 min into a job, after a new ask from Mack, when a
+  wave of subagents is back and when you run past it; ignored, calls are
+  refused. `--brief` prints what they show: the open goal, your last goals
+  estimate->actual, your track record, subagent run times.
+- One goal: the next thing Mack would call done, not all the work after it.
+  Split own steps over an hour. A step that is several subagent runs in
+  sequence is their sum, not one run.
+- Main agents run SHORT on long goals (the first one tried guessed 2 h 50 and
+  was heading for 4 h 45): list the fix round, the full test run, merge
+  conflicts and the install as steps.
+- Changed? Same name again with new steps re-estimates what is LEFT (a raise
+  needs `--why`). `--keep "<why>"` only if the number still holds after what
+  you just learned, not because the goal is the same.
+- A new name must say what became of the open one: `--last done` (every part
+  finished; it is scored), `renamed` (the same goal, reworded or grown; clock
+  and first estimate go on) or `dropped`.
+- Not counted: waiting on Mack (between turns, or a question dialog open),
+  sleep, pauses, waiting only on a timer.
 
 ## Describe your task (once, first batch, anything over a few minutes)
 
