@@ -29,6 +29,10 @@ tests
 # .chezmoiscripts/run_onchange_after_build-yabai-axfocus.sh.tmpl; not deployed.
 .config/yabai/axfocus
 .config/yabai/axfocus/**
+# bind-runner source: built into ~/.local/bin by
+# .chezmoiscripts/run_onchange_after_bind-runner-launchagent.sh.tmpl; not deployed.
+.config/skhd/bind-runner
+.config/skhd/bind-runner/**
 .config/tmux/.git/**
 .config/tmux/.sisyphus/**
 # agent-ui is a Rust crate built FROM the source tree into ~/.local/bin by

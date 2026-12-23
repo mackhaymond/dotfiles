@@ -1,0 +1,115 @@
+#!/bin/bash
+# bind-runner: build ~/.local/bin/bind-runner from dot_config/skhd/bind-runner/
+# in the chezmoi SOURCE tree (that folder is in .chezmoiignore) and run it as the
+# LaunchAgent com.mackhaymond.bind-runner. It runs every hotkey's command at
+# normal priority for Karabiner; see main.swift.
+#
+# It is signed with a fixed identity and identifier so that the Accessibility
+# grant survives a rebuild. If signing fails, the previous binary stays: an
+# unsigned one would lose the grant without a word. A failure exits 1, so that
+# chezmoi runs this again at the next apply.
+# On a new Mac: switch bind-runner on in System Settings > Privacy & Security >
+# Accessibility (`pkill -USR1 -x bind-runner` brings up the request).
+#
+# By hand:
+#   chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_bind-runner-launchagent.sh.tmpl | bash
+{{- $src := joinPath .chezmoi.sourceDir "dot_config/skhd/bind-runner/main.swift" }}
+#
+# main.swift  sha256 {{ include $src | sha256sum }}
+{{- if ne .chezmoi.os "darwin" }}
+echo "[bind-runner] not macOS; nothing to do"
+exit 0
+{{- end }}
+set -uo pipefail
+
+LABEL=com.mackhaymond.bind-runner
+SRC={{ $src | quote }}
+BIN={{ joinPath .chezmoi.homeDir ".local/bin/bind-runner" | quote }}
+PLIST={{ joinPath .chezmoi.homeDir "Library/LaunchAgents/com.mackhaymond.bind-runner.plist" | quote }}
+STATE_DIR={{ joinPath .chezmoi.homeDir ".local/state/bind-runner" | quote }}
+DOMAIN="gui/$(id -u)"
+
+mkdir -p "$STATE_DIR" "$(dirname "$BIN")" "$(dirname "$PLIST")"
+chmod 700 "$STATE_DIR"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/bind-runner.XXXXXX")"
+identity="$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')"
+# Ad hoc ("-") only where there is nothing to lose yet.
+[ -n "$identity" ] || [ -x "$BIN" ] || identity=-
+failed=0
+if ! swiftc -O -o "$work/bind-runner" "$SRC"; then
+    echo "[bind-runner] build FAILED; keeping the previous $BIN if any" >&2
+    failed=1
+elif [ -z "$identity" ] || ! codesign --force --timestamp=none -i "$LABEL" -s "$identity" "$work/bind-runner"; then
+    echo "[bind-runner] signing FAILED (no valid Apple Development identity?); keeping the previous $BIN if any" >&2
+    failed=1
+elif cp "$work/bind-runner" "$BIN.new" && mv -f "$BIN.new" "$BIN"; then
+    echo "[bind-runner] installed $BIN"
+else
+    echo "[bind-runner] could not install $BIN" >&2
+    failed=1
+fi
+rm -rf "$work"
+[ -x "$BIN" ] || exit 1
+
+cat >"$PLIST.new" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.mackhaymond.bind-runner</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{ .chezmoi.homeDir }}/.local/bin/bind-runner</string>
+	</array>
+	<key>Sockets</key>
+	<dict>
+		<key>bind</key>
+		<dict>
+			<key>SockType</key>
+			<string>dgram</string>
+			<key>SockPathName</key>
+			<string>{{ .chezmoi.homeDir }}/.local/state/bind-runner/bind.sock</string>
+			<key>SockPathMode</key>
+			<integer>384</integer>
+		</dict>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/bind-runner/bind-runner.log</string>
+	<key>StandardErrorPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/bind-runner/bind-runner.log</string>
+</dict>
+</plist>
+PLIST_EOF
+plutil -lint "$PLIST.new" >/dev/null || { echo "[bind-runner] plist does not lint" >&2; rm -f "$PLIST.new"; exit 1; }
+
+# Same job, new binary: restart only the process. The socket stays open, so a
+# press in between waits in it.
+if cmp -s "$PLIST.new" "$PLIST" && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    rm -f "$PLIST.new"
+    launchctl kickstart -k "$DOMAIN/$LABEL" || failed=1
+    echo "[bind-runner] restarted $LABEL"
+    exit "$failed"
+fi
+mv -f "$PLIST.new" "$PLIST"
+
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+# bootout returns before the job is gone; bootstrap can fail for a moment.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null; then
+        echo "[bind-runner] loaded $LABEL"
+        exit "$failed"
+    fi
+    sleep 0.5
+done
+echo "[bind-runner] launchctl bootstrap $DOMAIN $PLIST failed" >&2
+exit 1
