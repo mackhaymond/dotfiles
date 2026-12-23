@@ -2095,6 +2095,58 @@ class Goals(Base):
         # raising it still needs its reason
         self.assertIn("more than", self.est("next, more", 60, at=2460, last="renamed", expect=3).stderr)
 
+    def test_renamed_reopens_a_goal_its_turns_end_had_closed(self):
+        ME = {**self.me, "turn_start": T + 3000}
+        self.est("hover fixed", 30)
+        self.turn(0, 600)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 600), at=606, me={})
+        self.assertIn('"hover fixed" was closed as done when its turn ended', self.goal("--brief", at=3000).stdout)
+        n = len(self.rows())
+        # refused (it grew, no reason): nothing reopened
+        self.est("cause found, hover fixed", 90, at=3300, last="renamed", me=ME, expect=3)
+        self.assertEqual(len(self.rows()), n)
+        self.est("cause found, hover fixed", 15, at=3300, last="renamed", me=ME)
+        self.assertEqual([x["ev"] for x in self.rows()[n:]], ["m_reopen", "m_est"])
+        self.assertEqual(self.rows()[n]["ts"], T + 3000)
+        self.assertEqual(self.q(3360, turn=3000)["goal"], "cause found, hover fixed")
+        # scored over both turns, the wait between them not counted
+        self.turn(3000, 3900)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 3900), at=3906, me={})
+        s = self.rows()[-1]["scores"][0]
+        self.assertEqual((s["likely"], s["actual"]), (30, 25.0))
+
+    def test_the_track_record_tells_goals_done_alone_from_those_with_subagents(self):
+        for i in range(3):
+            self.turn(i * 3600, i * 3600 + 600)
+            self.est(f"solo {'abc'[i]}", 20, at=i * 3600)
+            self.goal("--end", "--sid", "S1", "--at", str(T + i * 3600 + 600), at=i * 3600 + 606, me={})
+        self.assertNotIn("done alone", self.goal("--brief", at=10000).stdout)
+        for i in range(3, 6):
+            self.turn(i * 3600, i * 3600 + 900)
+            self.goal(f"wave {'abcdef'[i]}", "--step", "[sub] build it=10", "--worst", "30", "--why", "x", at=i * 3600)
+            self.goal("--end", "--sid", "S1", "--at", str(T + i * 3600 + 900), at=i * 3600 + 906, me={})
+        self.assertIn("goals done alone took x0.50 of the estimate, with subagents x1.50",
+                      self.goal("--brief", at=30000).stdout)
+
+    def test_renamed_in_a_turn_with_no_start_of_its_own_counts_no_wait(self):
+        self.est("X", 30)
+        self.turn(0, 600)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 600), at=606, me={})
+        self.est("X, more", 10, at=7860, last="renamed", me={**self.me, "turn_start": T})
+        self.assertEqual(self.rows()[-2]["ts"], T + 7860)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 7870), at=7900, me={})
+        self.assertLess(self.rows()[-1]["scores"][0]["actual"], 12)
+
+    def test_renamed_does_not_reopen_a_goal_the_agent_finished_or_another_tabs(self):
+        self.est("One", 20)
+        self.goal("--end", "--sid", "S2", "--at", str(T + 600), at=606, me={})
+        self.est("Two", 10, at=900, last="done")
+        self.goal("Three", "--step", "a=5", "--worst", "9", "--last", "dropped", at=1000)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1300), at=1306, me={})
+        self.assertNotIn("was closed as done", self.goal("--brief", at=1400, me={"sid": "S2", "win": "@9"}).stdout)
+        self.est("Four", 10, at=1500)  # says nothing: a goal of its own
+        self.assertEqual([x["ev"] for x in self.rows()][-2:], ["m_start", "m_est"])
+
     def test_an_estimate_can_be_put_on_an_open_milestone(self):
         self.run_at("milestone", "build 3", at=0)
         self.est("Build 3", 20, at=600)

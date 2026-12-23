@@ -234,6 +234,7 @@ GOAL_RISE_MIN, GOAL_RISE_X = 5.0, 0.2  # a re-estimate this much over what was l
 GOAL_OFF_X = 2.0                    # ... and one this far off its series' median
 GOAL_STEP_MAX = 60.0                # ... and a step of its own (not [sub]) longer than this: split it
 GOAL_SCORE_MIN = 1.0                # an estimate with less than this measured after it is not scored
+GOAL_SPLIT_N = 3  # finished goals of each kind before their medians are told apart
 GOAL_OWN_N = 3                      # scored goals of its own before a tab's track record is its own
 GOAL_ENDED_TOL_S = 2.0              # --reopen --ended names a close at most this far off
 CLOCK_BOOT_TOL_S = 30               # two looks at the clocks with boot times further apart: a reboot between
@@ -2833,7 +2834,24 @@ def track_text(ms, me):
     scores, scope = track_record(ms, me)
     if not scores:
         return "track record: none yet"
-    return f"track record ({scope} {len(scores)} scored goal{'s' if len(scores) > 1 else ''}): {track_line(scores)}"
+    return (f"track record ({scope} {len(scores)} scored goal{'s' if len(scores) > 1 else ''}): {track_line(scores)}"
+            + track_split(ms))
+
+
+def track_split(ms):
+    """Every tab's median apart for goals planned alone and with subagents: the
+    first are over-, the second underestimated, and one median hides both."""
+    by = {False: [], True: []}
+    for m in ms.values():
+        if m["status"] == "done" and m["ests"] and goal_scores(m):
+            s = goal_scores(m)[0]
+            est = next((e for e in m["ests"] if e["ts"] == s.get("est_ts")), {})
+            steps = est.get("steps") if isinstance(est.get("steps"), list) else []
+            by[any(isinstance(x, dict) and x.get("sub") for x in steps)].append(s["actual"] / s["likely"])
+    if min(len(v) for v in by.values()) < GOAL_SPLIT_N:
+        return ""
+    return (f"; every tab: goals done alone took x{statistics.median(by[False]):.2f} of the estimate, "
+            f"with subagents x{statistics.median(by[True]):.2f}")
 
 
 def parse_steps(raw):
@@ -2931,6 +2949,10 @@ def goal_brief(ms, me, ts):
                         "a new name needs --last done|renamed|dropped")
         else:
             head.append("open goal: none")
+            last = ended_goal(ms, me, ts)
+            if last:
+                head.append(f'"{last["name"][:80]}" was closed as done when its turn ended; if this goes on with it, '
+                            "add --last renamed")
             plain = open_milestones(ms, me, ts)
             if plain:
                 m = max(plain, key=lambda m: m["ts"])
@@ -2952,7 +2974,8 @@ def goal_brief(ms, me, ts):
     except Exception:  # noqa: BLE001
         pass
     tail.append("rules: a parallel wave takes as long as its slowest; about 2/3 of implementation units need one fix "
-                "round; orchestration 3-5 min per wave; turns ended waiting on Mack do not count")
+                "round; orchestration 3-5 min per wave; your own reads, edits and checks take seconds, not minutes; "
+                "turns ended waiting on Mack do not count")
     while True:
         out = "\n".join(head + (["last goals, estimate->actual: " + ", ".join(past)] if past else [])
                         + (["history to compare with (--series NAME): " + ", ".join(series)] if series else []) + tail)
@@ -3044,6 +3067,15 @@ def goal_reopen(a, me):
         print(f'goal "{last["name"]}" goes on')
 
 
+def ended_goal(ms, me, ts):
+    """This tab's newest goal, if it is one the hooks closed with its job."""
+    last = max((m for m in ms.values() if m["ests"] and _tab_of(m, me)), key=lambda m: m["ts"], default=None)
+    if last and last["status"] == "done" and last["end"].get("why") == JOB_END \
+            and ts - float(last["ts"]) <= MILESTONE_TTL_S:  # (as open_goal)
+        return last
+    return None
+
+
 def goal_keep(a, me):
     ts = now()
     why = " ".join(a.keep.split())
@@ -3090,6 +3122,20 @@ def goal_set(a, me, name):
                    f"it is finished), --last renamed (it goes on, reworded or grown) or --last dropped")
         if a.last == "renamed":
             same, renamed = goal, True
+    # Its turn ended (a question in prose, a test for Mack to run), so the hooks
+    # closed it as done, and now the agent says it goes on.
+    reopen = None
+    if not goal and not same and a.last == "renamed":
+        last = ended_goal(ms, me, ts)
+        if last:
+            t_end = float(last["end"]["ts"])
+            turn = float(me.get("turn_start") or 0)
+            # (a turn a harness note woke has no start of its own: from now, not from the end)
+            at = turn if t_end < turn <= ts else ts
+            reopen = {"ev": "m_reopen", "id": last["id"], "ts": round(at, 1)}
+            same = {**{k: v for k, v in last.items() if k != "end"}, "status": "open", "reopened": reopen["ts"],
+                    "ended": last["ended"] + [[t_end, reopen["ts"]]]}
+            ms[last["id"]], renamed = same, True
     closing, so_far = [], 0.0
     issues = [f'step "{s["what"][:60]}" is {fmt_min(s["min"])}: split it into pieces of an hour or less'
               for s in steps if not s["sub"] and s["min"] > GOAL_STEP_MAX]
@@ -3122,6 +3168,8 @@ def goal_set(a, me, name):
     if renamed:
         est["name"] = name
         m = {**m, "name": name}
+    if reopen:
+        append_milestone(reopen)
     for _, ev in closing:
         append_milestone(ev)
     if not same:
