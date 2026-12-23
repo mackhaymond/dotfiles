@@ -180,6 +180,7 @@ class PromptNonceTests(sn.IndicatorNoticeTests):
         for what, message, age, twin in (
                 ("twin", same, 6, True),
                 ("names no tool", "Claude Code needs your input", 6, True),
+                ("names no tool, 2.1.357", "Claude needs your permission", 6, True),
                 ("a sandbox dialog", "A sandboxed command needs network access", 1, False),
                 ("another tool", "Claude needs your permission to use Fetch", 1, False),
                 ("late", same, 30, False)):

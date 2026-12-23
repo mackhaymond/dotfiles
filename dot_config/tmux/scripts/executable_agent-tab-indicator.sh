@@ -2847,7 +2847,8 @@ gate_twin() {
     [ "$kind" != ask ] || tool=AskUserQuestion
     case "$dtext" in
         # Claude's words for a dialog it does not name.
-        ""|"Claude needs your input"|"Claude Code needs your input"|"Claude needs your permission to use") return 0 ;;
+        # (2.1.357 dropped the "to use X" from the permission one.)
+        ""|"Claude needs your input"|"Claude Code needs your input"|"Claude needs your permission to use"|"Claude needs your permission") return 0 ;;
         "Claude Code needs your approval for the plan") [ "$tool" = ExitPlanMode ]; return ;;
     esac
     # Its own name for a tool is not always the payload's.
