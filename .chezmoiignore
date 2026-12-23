@@ -150,6 +150,7 @@ code/various_scripts/.DS_Store
 .ssh/.DS_Store
 .ssh/mackhaymond-GitHub
 .ssh/guac_key
+.ssh/github_ed25519
 .ssh/mackhaymond-nixbuild
 .config/gh/hosts.yml
 .config/glab-cli/config.yml
