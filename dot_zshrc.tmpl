@@ -949,3 +949,9 @@ export PATH="$PATH:/Users/mackhaymond/.lmstudio/bin"
 # End of LM Studio CLI section
 fi
 
+# The phone's shells (~/code/projects/mobile, docs/api-shell.md): notes when a command starts and ends, so the Agents
+# app can show each with its output. Nothing outside tmux. After ZSH_AUTOSTART: an agent's tab has it only once the
+# agent is gone. Last, so that it sees the finished prompt.
+if [[ -r ~/code/projects/mobile/gateway/shell/mobile-shell.zsh ]]; then
+  source ~/code/projects/mobile/gateway/shell/mobile-shell.zsh
+fi
