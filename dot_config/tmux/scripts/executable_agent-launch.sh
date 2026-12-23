@@ -53,7 +53,7 @@
 #                                           first prompt (the prompt column);
 #                                           exit 1 for an agent with no hooks
 #                                           or no prompt (space.sh ask-claude)
-#   agent-launch.sh start [--switch] [--client CLIENT] [--prompt-file F]
+#   agent-launch.sh start [--switch] [--client CLIENT] [--prompt-file F | --draft-file F]
 #                         [--agent ID] [--model M] [--mode M] SPACE DIR
 #                                           THE DETACHED LAUNCH PATH (desk-new.sh,
 #                                           later `route`): agent ID (default:
@@ -91,6 +91,14 @@
 # tab starts, so it is the session's first prompt (Mack's own words, a user
 # turn, its title), carried only in the agent's argv. An empty or blank F: no
 # prompt. An agent whose prompt column (AGENT_ARGS) is - is refused a prompt.
+# START'S DRAFT (--draft-file F, claude only): F's text, one line of at most
+# DRAFT_MAX bytes, is typed into the new tab the moment it exists, before any
+# client can be on it: the first input claude reads, so it is in the box from
+# its first frame, unsent, and what Mack types meanwhile lands after it (an
+# appshot pasted once the box was up landed inside his words, 2026-12-23).
+# Not claude's --prefill: it drops the prefill when anything was typed before
+# its box was up. DRAFT_MAX: until claude reads it the text waits in the
+# terminal's own line buffer (1024 bytes on macOS), which his words share.
 # Its BIRTH: new-window -d does not make the new window the command list's
 # target (checked on 3.7c: a bare `set -w` after it lands on the session's
 # current window), so #{@agent_birth} is re-targeted: each `set -w`/`set -wF`
@@ -615,17 +623,33 @@ mode_args() {
   return 1
 }
 
+# draft_text FILE: FILE's text when it can be START'S DRAFT for R_ID, else the
+# reason on stderr and exit 1.
+DRAFT_MAX=600
+draft_text() {
+  local text
+  [[ "$R_ID" == claude ]] || { start_err "$R_ID takes no --draft-file"; return 1; }
+  [[ -f "$1" && -r "$1" ]] || { start_err "cannot read draft file: $1"; return 1; }
+  text="$(<"$1")"
+  if (($(wc -c <"$1") > DRAFT_MAX)) || [[ -z "$text" || "$text" == *[[:cntrl:]]* ]]; then
+    start_err "a draft is one line of text, $DRAFT_MAX bytes at most"
+    return 1
+  fi
+  printf '%s' "$text"
+}
+
 cmd_start() {
-  local switch=0 client="" pfile="" agent="" model="" mode="" has_model=0 has_mode=0 extra
+  local switch=0 client="" pfile="" dfile="" draft="" agent="" model="" mode="" has_model=0 has_mode=0 extra
   while (($#)); do
     case "$1" in
       --switch) switch=1; shift ;;
       --detached) shift ;;   # the default; router.md's spelling
-      --client|--prompt-file|--agent|--model|--mode)
+      --client|--prompt-file|--draft-file|--agent|--model|--mode)
         (($# >= 2)) || { start_err "$1 needs a value"; return 2; }
         case "$1" in
           --client) client="$2" ;;
           --prompt-file) pfile="$2" ;;
+          --draft-file) dfile="$2" ;;
           --agent) agent="$2" ;;
           --model) model="$2" has_model=1 ;;
           --mode) mode="$2" has_mode=1 ;;
@@ -636,7 +660,7 @@ cmd_start() {
       *) break ;;
     esac
   done
-  (($# == 2)) && [[ -n "$1" && -n "$2" ]] || { start_err "usage: start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] [--model M] [--mode M] SPACE DIR"; return 2; }
+  (($# == 2)) && [[ -n "$1" && -n "$2" ]] || { start_err "usage: start [--switch] [--client CLIENT] [--prompt-file F | --draft-file F] [--agent ID] [--model M] [--mode M] SPACE DIR"; return 2; }
   local space="$1" dir="$2"
   [[ -z "$agent" ]] || row_by 1 "$agent" || { start_err "no agent '$agent'"; return 2; }
 
@@ -666,6 +690,8 @@ cmd_start() {
   local auto="$R_CMD" kept typed="" ready=""
   local unmark='tmux set-option -uw -t "$TMUX_PANE" @agent_harness 2>/dev/null'
   [[ "$R_KIND" != - ]] || auto="{ $R_CMD; } always { $unmark; }"
+  [[ -z "$pfile" || -z "$dfile" ]] || { start_err "one of --prompt-file, --draft-file"; return 2; }
+  if [[ -n "$dfile" ]]; then draft="$(draft_text "$dfile")" || return 2; fi
   if [[ -n "$pfile" ]]; then
     [[ -f "$pfile" && -r "$pfile" ]] || { start_err "cannot read prompt file: $pfile"; return 1; }
     # grep: 0 some text, 1 blank (no prompt), anything else an error (never
@@ -706,6 +732,8 @@ cmd_start() {
   wid="$(t new-window -d -a -t "$sid:{end}" -c "$dir" -e "ZSH_AUTOSTART=$auto" -P -F '#{window_id}' 2>/dev/null)"
   wid="${wid%%$'\n'*}"
   [[ "$wid" == @* ]] || { start_err "could not open a tab in '$name'"; return 1; }
+  # At once: its input before anyone's (START'S DRAFT). Lost: route pastes it.
+  [[ -z "$draft" ]] || t send-keys -t "$wid" -l -- "$draft " 2>/dev/null || start_err "opened $wid, but its draft was not typed"
   if [[ -n "$birth" || "$R_HARNESS" != - ]]; then
     local tgt="'$wid'" berr
     if [[ -n "$birth" ]]; then
@@ -805,7 +833,7 @@ case "${1:-}" in
   start) shift; cmd_start "$@" ;;
   type-when-ready) shift; cmd_type_when_ready "$@" ;;
   *)
-    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] [--model M] [--mode M] SPACE DIR | type-when-ready [--client C] WID FILE [READY]" >&2
+    echo "usage: agent-launch.sh refresh | list | table | default [TARGET] | go LETTER CLIENT PANE | go-default [--replace] CLIENT PANE | pick [--print] [--after PID] LETTER CLIENT PANE | open ID TARGET DIR | autostart ID [WORD] | start [--switch] [--client CLIENT] [--prompt-file F | --draft-file F] [--agent ID] [--model M] [--mode M] SPACE DIR | type-when-ready [--client C] WID FILE [READY]" >&2
     exit 2
     ;;
 esac

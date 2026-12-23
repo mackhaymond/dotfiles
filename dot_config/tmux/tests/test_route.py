@@ -42,6 +42,8 @@ STUB = r'''#!/usr/bin/env python3
 # Stand-in for route's helpers. Kind = argv[1]. Supports close --no-describe.
 import json, os, shutil, subprocess, sys, time
 kind, args = sys.argv[1], sys.argv[2:]
+if (kind, args) == ("launch", ["default"]):     # a query, not a launch
+    print(os.environ.get("STUB_DEFAULT", "codex")); sys.exit(0)
 d = os.environ["STUB_DIR"]
 tm = [os.environ["STUB_TMUX"]]
 def t(*a):
@@ -53,11 +55,15 @@ if "--prompt-file" in args:
     dst = os.path.join(d, "prompt-%s.bin" % stamp)
     shutil.copyfile(src, dst)
     rec["prompt"] = dst
+if "--draft-file" in args:
+    rec["draft"] = open(args[args.index("--draft-file") + 1]).read()
 os.makedirs(os.path.join(d, "calls"), exist_ok=True)
 with open(os.path.join(d, "calls", stamp + ".json"), "w") as f:
     f.write(json.dumps(rec))
 def agent_window(target, cwd):
     wid = t("new-window", "-d", "-t", target, "-c", cwd, "-P", "-F", "#{window_id}", "/bin/sleep 600")
+    if rec.get("draft") and not os.environ.get("STUB_DRAFT_LOST"):
+        t("send-keys", "-t", wid, "-l", "--", rec["draft"])
     t("set-option", "-w", "-t", wid, "@agent_state", "running")
     t("set-option", "-w", "-t", wid, "@agent_key", os.environ.get("STUB_LETTER", "y"))
     return wid
@@ -1407,6 +1413,34 @@ class Drafts(RouteHarness):
         self.assertNotIn("whoami", (self.state / "route.jsonl").read_text())
         self.assertEqual(self.drafts(), [])
         self.assertTrue(any(n[1].startswith("Started") and "not sent" in n[2] for n in self.notes()), self.notes())
+
+    def test_new_draft_goes_in_at_launch_for_claude_and_is_not_pasted_again(self):
+        png = self.root / "shot.png"
+        png.write_bytes(b"x")
+        self.srv.any_pane = True
+        # The box has text in it as soon as it is up (any pane: the tab is new).
+        self.srv.box_text = type("Any", (), {"__contains__": lambda s, p: True})()
+        r = self.ok(self.route("--new", "--draft", "--json", "--then", "(window text: /a/b.txt)", "-f", "-",
+                               stdin=str(png).encode(), STUB_DEFAULT="claude", ROUTE_DRAFT_POLL_S="0.05"))
+        self.assertEqual(self.js(r)["outcome"], "drafted")
+        [launch] = self.launches()
+        self.assertEqual(launch["draft"], "(picture: %s) (window text: /a/b.txt)" % png)
+        self.assertEqual(self.srv.typed_calls(False), [])
+        self.assertEqual((len(self.records()), self.drafts()), (1, []))   # ⇧⌥ can still go after it
+
+    def test_new_draft_is_pasted_when_the_prefill_did_not_land_or_cannot(self):
+        self.srv.any_pane = True
+        # Text in the box (Mack's own words), but not the draft: it was lost.
+        self.srv.box_text = type("Any", (), {"__contains__": lambda s, p: True})()
+        for text, env, at_launch in ((b"look", {"STUB_DEFAULT": "claude", "STUB_DRAFT_LOST": "1"}, True),
+                                     (b"two\nlines", {"STUB_DEFAULT": "claude"}, False),
+                                     (b"look", {"STUB_DEFAULT": "codex"}, False),
+                                     (b"x" * 5000, {"STUB_DEFAULT": "claude"}, False)):
+            with self.subTest(text=text[:10], env=env):
+                n = len(self.srv.typed_calls(False))
+                self.ok(self.route("--new", "--draft", "--json", "-f", "-", stdin=text, ROUTE_DRAFT_POLL_S="0.05", **env))
+                self.assertEqual("draft" in self.launches()[-1], at_launch)
+                self.assertEqual([b["text"] for b in self.srv.typed_calls(False)[n:]], [text.decode()])
 
     def test_new_draft_box_never_ready_keeps_the_tab_and_the_ask_then_retry_drafts_there(self):
         self.srv.any_pane, self.srv.not_ready = True, 10 ** 6

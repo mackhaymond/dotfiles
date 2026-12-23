@@ -7,8 +7,8 @@
 # ~/desk or under it (the title rule: agent-birth.conf, agent-tab-indicator.sh
 # is_desk_cwd), so restore, park and refresh keep it one for free.
 #
-#   desk-new.sh [--switch] [--client CLIENT] [--prompt-file F] [--agent ID]
-#               [--model M] [--mode M]
+#   desk-new.sh [--switch] [--client CLIENT] [--prompt-file F | --draft-file F]
+#               [--agent ID] [--model M] [--mode M]
 #
 #   --switch       switch CLIENT (default: tmux's current client) to the new
 #                  tab; without it the tab opens in the BACKGROUND and nothing
@@ -21,6 +21,8 @@
 #   --prompt-file  F's text is the session's first prompt, read from the file
 #                  (agent-launch.sh start: never on a command line, never
 #                  pasted; F may be deleted as soon as this returns)
+#   --draft-file   F's text is in the prompt box from the start, unsent
+#                  (agent-launch.sh START'S DRAFT: claude only)
 #   --model, --mode  the model and the permission mode it starts with: handed
 #                  to agent-launch.sh's `start`, which checks them (its header,
 #                  START'S MODEL AND MODE; a mode that skips the permission
@@ -42,19 +44,20 @@ DESK_SPACE="${DESK_SPACE:-main}"
 TMUX_BIN="${DESK_TMUX_BIN:-tmux}"
 t() { "$TMUX_BIN" "$@"; }
 
-usage() { echo "usage: desk-new.sh [--switch] [--client CLIENT] [--prompt-file F] [--agent ID] [--model M] [--mode M]" >&2; exit 2; }
+usage() { echo "usage: desk-new.sh [--switch] [--client CLIENT] [--prompt-file F | --draft-file F] [--agent ID] [--model M] [--mode M]" >&2; exit 2; }
 
 switch=0 client="" pfile="" agent=""
 settings=()   # --model / --mode as given, an empty value too: `start` judges it
 while (($#)); do
   case "$1" in
     --switch) switch=1; shift ;;
-    --client|--prompt-file|--agent|--model|--mode)
+    --client|--prompt-file|--draft-file|--agent|--model|--mode)
       (($# >= 2)) || usage
       case "$1" in
         --model|--mode) settings+=("$1" "$2") ;;
         --client) client="$2" ;;
         --prompt-file) pfile="$2" ;;
+        --draft-file) settings+=("$1" "$2") ;;
         --agent) agent="$2" ;;
       esac
       shift 2 ;;

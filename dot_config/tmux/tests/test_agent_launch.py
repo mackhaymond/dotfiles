@@ -862,6 +862,22 @@ class Launch(ts.Server):
         self.t("set", "-g", "@agent_default", "codex")
         self.assertEqual(self.argv(self.started("--model", "gpt-5.6-sol"), "codex"), ["codex", "-m", "gpt-5.6-sol"])
 
+    def test_start_draft_is_the_new_tab_s_first_input(self):
+        df = os.path.join(self.tmp, "draft.txt")
+        text = "(picture: /a/b.png) it's $(id); -x \u00e9?"
+        Path(df).write_text(text)
+        before = self.rows()
+        r = self.script("start", "--agent", "claude", "--draft-file", df, "main", self.proj)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        row = self.new_one(before)
+        self.assertEqual(self.autostart(row), "claude")       # nothing on its command line
+        self.wait(lambda: text in self.t("capture-pane", "-p", "-J", "-t", row["window_id"]), True, 5)
+        n = len(self.rows())
+        for bad, agent in (("one\ntwo", "claude"), ("x" * 601, "claude"), ("a\x1bb", "claude"), ("", "claude"), ("look", "codex")):
+            Path(df).write_text(bad)
+            r = self.script("start", "--agent", agent, "--draft-file", df, "main", self.proj)
+            self.assertEqual((r.returncode, len(self.rows())), (2, n), r.stderr)
+
     def test_start_refuses_every_mode_that_skips_the_checks(self):
         self.stub(os.path.join(self.fake, "copilot"))
         skips = "it skips the permission checks"

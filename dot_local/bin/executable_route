@@ -1140,6 +1140,7 @@ class Route:
         self.forced_not_mack = forced_not_mack
         self.retry_of = retry_of  # a retry: (draft id, its origin, its drafts/ path)
         self.kept_original = False
+        self.prefill = None       # the draft file a new tab was launched with
 
     @property
     def origin(self):
@@ -1639,8 +1640,13 @@ class Route:
         self.keep_text()
         if kind == "ask":
             return self.ask_claude(place, ptok)
-        # A draft's tab starts with no prompt: the text goes into its box.
-        pf = ["--prompt-file", self.launch_prompt()] if self.mode != "draft" else []
+        # A draft's tab starts with no prompt: the text goes into its box, at
+        # launch when its agent can (prefill), else pasted once the box is up.
+        if self.mode == "draft":
+            self.prefill = self.prefill_file()
+            pf = ["--draft-file", self.prefill] if self.prefill else []
+        else:
+            pf = ["--prompt-file", self.launch_prompt()]
         if kind == "desk":
             argv = words("ROUTE_DESK", "@desk_sh", os.path.join(SCRIPTS, "desk-new.sh")) + pf + \
                 (["--agent", self.a.agent] if self.a.agent else [])
@@ -1790,8 +1796,15 @@ class Route:
             self.keep_draft("stale", "tab", pane, ppid)
             return self.finish("refused", EXIT_REFUSED, "not drafted: %s changed while route waited; %s"
                                % (who, self.kept_hint()), reason="stale")
-        self.draft_sent = True
-        r, err = self.server("tab", pane, ppid, typed, pane, self.text, False, expect_pid=dry.get("pid"), mode="draft")
+        if self.prefill and self.on_screen(pane) and (
+                dry.get("box") == "text" or (pane_info(pane) or {}).get("@agent_state") == "running"):
+            # In the box since its first frame, or Mack has sent it already.
+            # Not seen there (the agent did not take it): pasted, as for any
+            # other agent.
+            r, err = {"outcome": "drafted", "id": dry.get("id")}, None
+        else:
+            self.draft_sent = True
+            r, err = self.server("tab", pane, ppid, typed, pane, self.text, False, expect_pid=dry.get("pid"), mode="draft")
         if err:
             return err
         self.res["server_id"] = r.get("id")
@@ -1820,6 +1833,39 @@ class Route:
                action=self.retry_action())
         return self.finish("failed", EXIT_ERR, "started %s %s, but the draft was not typed: tmux-mcp %s (%s); %s"
                            % (who, where, out, r.get("reason") or "?", self.kept_hint()), reason=r.get("reason") or "error")
+
+    def prefill_file(self):
+        """The file of a new tab's draft when it can go in at launch
+        (agent-launch.sh START'S DRAFT: claude, one line, 600 bytes), else
+        None. The box trims it, so a bare picture path, which Mack's next
+        words would run into, is put in brackets."""
+        text = self.text.strip()
+        if text.startswith("/") and " " not in text and os.path.isfile(text):
+            text = "(picture: %s)" % text
+        if THEN:
+            text += " " + THEN
+        if "\n" in text or "\r" in text or "\t" in text or len(text.encode("utf-8")) > 600:
+            return None
+        agent = self.a.agent
+        if not agent:
+            argv = words("ROUTE_LAUNCH", "@launch_sh", os.path.join(SCRIPTS, "agent-launch.sh")) + ["default"]
+            try:
+                agent = subprocess.run(argv, capture_output=True, text=True, timeout=5, env=TM.env(),
+                                       stdin=subprocess.DEVNULL).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                return None
+        if agent != "claude":
+            return None
+        p = os.path.join(sdir("req"), self.id + ".draft.txt")
+        write_private(p, text)
+        self.prefill_text = text
+        return p
+
+    def on_screen(self, pane):
+        """Whether the draft typed at launch shows in pane (its box wraps it,
+        so blanks are left out of both)."""
+        seen = TM.out("capture-pane", "-p", "-J", "-t", pane) or ""
+        return "".join(self.prefill_text.split()) in "".join(seen.split())
 
     def launch_prompt(self):
         """The file the new tab's first prompt is read from: the ask, or for
