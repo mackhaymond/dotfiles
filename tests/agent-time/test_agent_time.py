@@ -12,6 +12,7 @@ import importlib.util
 import json
 import math
 import os
+import pathlib
 import stat
 import subprocess
 import sys
@@ -1893,10 +1894,11 @@ class Goals(Base):
     def goal(self, *args, at=0, me=None, expect=0, **kw):
         return self.run_at("goal", *args, at=at, me=me, expect=expect, **kw)
 
-    def est(self, name, mins, at=0, worst=None, why=None, **kw):
+    def est(self, name, mins, at=0, worst=None, why=None, last="done", **kw):
         extra = ("--why", why) if why else ()
         parts = [60] * (mins // 60) + ([mins % 60] if mins % 60 else [])  # (an own step over an hour is refused)
-        return self.goal(name, *[x for n in parts for x in ("--step", f"work={n}")], "--worst", str(worst or mins * 2), *extra, at=at, **kw)
+        return self.goal(name, *[x for n in parts for x in ("--step", f"work={n}")], "--worst", str(worst or mins * 2), *extra,
+                         "--last", last, at=at, **kw)
 
     def q(self, at, turn=None, log=False, extra=(), **kw):
         """etr as tmux-mcp asks it."""
@@ -2075,6 +2077,24 @@ class Goals(Base):
         self.assertEqual(self.q(2700)["goal"], "Three")
         self.assertIn("1 scored goal)", self.goal("--brief", at=2700).stdout)  # the dropped one is not
 
+    def test_a_new_name_must_say_what_became_of_the_open_goal(self):
+        self.est("on TestFlight", 20)
+        n = len(self.rows())
+        r = self.goal("bug fixed, on TestFlight", "--step", "a=15", "--worst", "30", "--why", "a bug", at=900, expect=3)
+        self.assertIn("--last renamed", r.stderr)
+        self.assertEqual(len(self.rows()), n)
+        self.est("bug fixed, on TestFlight", 25, at=900, why="a bug", last="renamed")
+        self.assertEqual([x["ev"] for x in self.rows()], ["m_start", "m_est", "m_est"])
+        e = self.q(960)
+        self.assertEqual((e["goal"], e["goal_at"], e["etr"]), ("bug fixed, on TestFlight", T, 24.0))
+        self.est("bug fixed, on TestFlight", 26, at=1000)  # found by its new name
+        # finished: scored over the whole of it, against the first estimate
+        self.est("next", 5, at=2400)
+        d = [x for x in self.rows() if x["ev"] == "m_done"][0]
+        self.assertEqual((d["scores"][0]["likely"], d["scores"][0]["actual"]), (20, 40.0))
+        # raising it still needs its reason
+        self.assertIn("more than", self.est("next, more", 60, at=2460, last="renamed", expect=3).stderr)
+
     def test_an_estimate_can_be_put_on_an_open_milestone(self):
         self.run_at("milestone", "build 3", at=0)
         self.est("Build 3", 20, at=600)
@@ -2086,6 +2106,17 @@ class Goals(Base):
         self.assertEqual(d["active_s"], 1800)
         self.assertEqual(d["scores"], [{"est_ts": T + 600, "likely": 20, "worst": 40, "actual": 20}])
         self.assertIn("no estimated goal open", self.goal(at=1810).stdout)
+
+    def test_an_ask_without_the_turns_start_leaves_no_trace(self):
+        self.est("X", 20)
+        seen = os.path.join(self.state, "goal-seen")
+
+        def files():
+            return {f: pathlib.Path(seen, f).read_text() for f in os.listdir(seen)}
+        before = files()
+        self.run_at("etr", "--json", "--sid", self.me["sid"], at=3000)
+        self.run_at("goal", "--brief", "--sid", self.me["sid"], at=3000)
+        self.assertEqual(files(), before)
 
     def test_keep(self):
         self.assertIn("no estimated goal", self.goal("--keep", "same", expect=3).stderr)
@@ -2133,19 +2164,19 @@ class Goals(Base):
         self.assertEqual(self.rows(), [])
         r = self.goal("X", "--step", "[sub] review the diff=8", "--step", "write it=60", "--worst", "400")
         self.assertIn("history: subagent runs, p10-p90: review ", r.stdout)
-        self.goal("Y", "--step", "[sub] review the diff=300", "--worst", "400", "--why", "the whole repo", at=60)
+        self.goal("Y", "--step", "[sub] review the diff=300", "--worst", "400", "--why", "the whole repo", "--last", "done", at=60)
 
     def test_an_own_step_over_an_hour_must_be_split(self):
         self.est("before", 20)
         n = len(self.rows())
-        lazy = ("build 26 on the phone", "--step", "everything=300", "--step", "test=5", "--worst", "400")
+        lazy = ("build 26 on the phone", "--step", "everything=300", "--step", "test=5", "--worst", "400", "--last", "done")
         r = self.goal(*lazy, at=60, expect=3)
         self.assertIn('step "everything" is 5h: split it', r.stderr)
         self.assertNotIn('step "test"', r.stderr)
         self.assertEqual(len(self.rows()), n)
         self.assertEqual(self.q(60)["goal"], "before")
         self.goal(*lazy, "--why", "one long render", at=60)
-        self.goal("Z", "--step", "a=60", "--worst", "90", at=70)
+        self.goal("Z", "--step", "a=60", "--worst", "90", "--last", "done", at=70)
 
     def test_a_milestone_nobody_estimated_is_no_history_for_a_goal(self):
         self.past("build 12", 888)
@@ -2515,7 +2546,8 @@ class Goals(Base):
                "AGENT_PROGRESS_COMPLIANCE": self.clog, "AGENT_TIME_NOW": str(T), "AGENT_TIME_SLEEP": "",
                "AGENT_TIME_SELF": json.dumps(self.me), "AGENT_TIME_WINDOWS": "",
                "AGENT_TIME_PAUSE_LOG": os.path.join(self.tmp.name, "nolog")}
-        ps = [subprocess.Popen([sys.executable, "-I", BIN, "goal", f"g {'abcdef'[n]}", "--step", "a=5", "--worst", "9"],
+        ps = [subprocess.Popen([sys.executable, "-I", BIN, "goal", f"g {'abcdef'[n]}", "--step", "a=5", "--worst", "9",
+                                "--last", "done"],
                                env=env, stdout=subprocess.DEVNULL) for n in range(6)]
         self.assertEqual([p.wait(60) for p in ps], [0] * 6)
         ev = [x["ev"] for x in self.rows()]

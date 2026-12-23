@@ -236,7 +236,7 @@ GOAL_OWN_N = 3                      # scored goals of its own before a tab's tra
 GOAL_ENDED_TOL_S = 2.0              # --reopen --ended names a close at most this far off
 CLOCK_BOOT_TOL_S = 30               # two looks at the clocks with boot times further apart: a reboot between
 GOAL_UNCLOCKED_S = 60               # a stretch no pair of looks covers, this long, is asked of mac-vitals
-GOAL_BRIEF_MAX = 1200               # characters of `goal --brief`
+GOAL_BRIEF_MAX = 1300               # characters of `goal --brief`
 TYPED_X = 4.0                      # typed etr anchor: outside [typed/X, typed*X] -> geometric mean
 
 # PRIOR, in log minutes. Units: the skill's calibration (1,228 subagent runs,
@@ -1967,7 +1967,8 @@ def ident(a):
         # look it up (a subagent, --agent-id, is found by its own id).
         sid = a.sid or (sid_for_win(a.win) if a.win and not a.agent_id else None)
         return {"win": a.win, "sid": sid, "agent_id": a.agent_id, "harness": getattr(a, "harness", None),
-                "turn_start": int(ts) if ts and str(ts).isdigit() else None, "parent_win": None, "model": None}
+                "turn_start": int(ts) if ts and str(ts).isdigit() else None, "parent_win": None, "model": None,
+                "by_flags": True}
     return whoami()
 
 
@@ -2384,6 +2385,8 @@ def load_milestones():
                 ms[i]["ests"].append(ev)
                 if isinstance(ev.get("series"), str):  # (goal --series on one already open)
                     ms[i]["series"] = ev["series"]
+                if isinstance(ev.get("name"), str):  # (goal --last renamed)
+                    ms[i]["name"] = ev["name"]
         elif e == "m_keep" and i in ms and ms[i]["status"] == "open":
             ms[i]["keep_at"] = ev["ts"]
         elif e == "m_reopen" and i in ms and ms[i]["status"] == "done" and ms[i]["end"].get("why") == JOB_END:
@@ -2757,7 +2760,9 @@ def goal_answer(m, ts, me):
     """What `etr` says for an open goal (the JSON tmux-mcp reads)."""
     e = m["ests"][-1]
     # (a subagent may read it, but its clock is not the tab's)
-    r = goal_measure(m, ts, me, save=not me.get("agent_id"))
+    # (nor is one asked for by hand, --win/--sid and no --turn-start: the wait
+    # before the running turn would read as work, and stay counted)
+    r = goal_measure(m, ts, me, save=bool(not me.get("agent_id") and (me.get("turn_start") or not me.get("by_flags"))))
     act = total(clip(r["iv"], float(e["ts"]), ts)) / 60
     rem = float(e["likely"]) - act
     left, over = max(rem, 0.0), max(-rem, 0.0)
@@ -2900,7 +2905,8 @@ def goal_brief(ms, me, ts):
         g = open_goal(ms, me, ts)
         if g:
             a = goal_answer(g, ts, me)
-            head.append("open " + goal_line({**a, "goal": a["goal"][:120]}) + "; its exact name re-estimates it")
+            head.append("open " + goal_line({**a, "goal": a["goal"][:120]}) + "; its exact name re-estimates it; "
+                        "a new name needs --last done|renamed|dropped")
         else:
             head.append("open goal: none")
             plain = open_milestones(ms, me, ts)
@@ -3051,6 +3057,17 @@ def goal_set(a, me, name):
     ms = load_milestones()
     mine = sorted(open_milestones(ms, me, ts), key=lambda m: m["ts"])
     same = next((m for m in reversed(mine) if norm_name(m["name"]) == norm_name(name)), None)
+    # An unfinished goal under a new name must not be scored as done: the
+    # agent says which it is. Renamed, it is the same goal: its clock and its
+    # first estimate go on.
+    goal = next((m for m in reversed(mine) if m["ests"]), None)
+    renamed = False
+    if goal and not same:
+        if a.last is None:
+            die(3, f'not recorded: goal "{goal["name"]}" is still open. Run it again with --last done (every part of '
+                   f"it is finished), --last renamed (it goes on, reworded or grown) or --last dropped")
+        if a.last == "renamed":
+            same, renamed = goal, True
     closing, so_far = [], 0.0
     issues = [f'step "{s["what"][:60]}" is {fmt_min(s["min"])}: split it into pieces of an hour or less'
               for s in steps if not s["sub"] and s["min"] > GOAL_STEP_MAX]
@@ -3080,6 +3097,9 @@ def goal_set(a, me, name):
         est["why"] = why
     if same and m["series"] != same["series"]:
         est["series"] = m["series"]
+    if renamed:
+        est["name"] = name
+        m = {**m, "name": name}
     for _, ev in closing:
         append_milestone(ev)
     if not same:
@@ -3103,8 +3123,7 @@ def closed_line(m, ev):
     if not est:
         return f'closed "{m["name"]}" as done: {fmt_min(ev["active_s"] / 60)} active, never estimated'
     act = next((s["actual"] for s in ev["scores"] if s["est_ts"] == est["ts"]), 0)
-    return (f'closed "{m["name"]}" as done: estimated {fmt_min(est["likely"])}, took {fmt_min(act)} '
-            f'(only renaming it? keep the exact name next time)')
+    return (f'closed "{m["name"]}" as done: estimated {fmt_min(est["likely"])}, took {fmt_min(act)}')
 
 
 
@@ -3683,7 +3702,8 @@ def main(argv=None):
     p.add_argument("--worst", type=float, help="minutes if it goes badly")
     p.add_argument("--why", help="why it grew, or why history is wrong here")
     p.add_argument("--series", help="the series whose finished goals it is compared with (default: the name without numbers)")
-    p.add_argument("--last", choices=("done", "dropped"), default="done", help="how the goal before it ended")
+    p.add_argument("--last", choices=("done", "renamed", "dropped"),
+                   help="under a new name: what became of the open goal (renamed: the same goal goes on)")
     p.add_argument("--keep", metavar="WHY", help="the open estimate still holds")
     p.add_argument("--brief", action="store_true", help="what to read before estimating")
     p.add_argument("--end", action="store_true", help="(hooks) the job ended: close its estimated goal")
