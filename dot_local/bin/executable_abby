@@ -571,6 +571,9 @@ def ensure_guard():
         "EnvironmentVariables": {"ABBY_GUARD_PORT": str(GUARD_PORT), "ABBY_GUARD_REV": rev},
         "RunAtLoad": True,
         "KeepAlive": True,
+        # Every abby request passes through it: without this launchd runs it at
+        # priority 20, below any build or simulator.
+        "ProcessType": "Interactive",
         "StandardErrorPath": os.path.join(DST, "guard.err"),
     })
     try:
