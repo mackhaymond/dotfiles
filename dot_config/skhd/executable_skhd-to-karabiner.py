@@ -19,6 +19,10 @@ Output = BASE_JSON with
      F13/F14/F18/F19 chords) rewritten to run that bind's command directly -- Karabiner
      never re-processes its own output, so an emitted F18 could only ever reach skhd.
 Unknown modifiers / keys are a hard error: a bind must never be dropped silently.
+
+Every command goes out as `send_user_command` to bind-runner (bind-runner/main.swift),
+not as `shell_command`: Karabiner's own runner is stuck at priority 20, so a loaded Mac
+made each bind take up to a second. bind-runner runs only commands it finds here.
 """
 import json
 import os
@@ -62,7 +66,7 @@ NAMED_KEYS = {
 
 BIND_RE = re.compile(r"^\s*(?:(?P<mods>[a-z]+(?:\s*\+\s*[a-z]+)*)\s*-\s*)?(?P<key>0x[0-9A-Fa-f]+|[a-z0-9]+)\s*:\s*(?P<cmd>.+)$")
 
-# The console-user-server that runs shell_command has launchd's bare environment.
+# bind-runner has launchd's bare environment.
 ENV_PREFIX = (
     'export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"'
     ' HOME="{home}" USER="{user}"; '
@@ -113,13 +117,19 @@ def parse_skhdrc(text):
     return binds
 
 
-def shell_command(cmd):
+def run_command(cmd):
+    """The Karabiner `to` event that runs cmd."""
     # Backgrounded like skhd's fork/exec: a slow script never queues the next bind.
     # From the passwd entry, not $USER/os.getlogin(): chezmoi may run with a bare env
     # (no USER), where getlogin() returns "root" and yabai's socket lookup would break.
     pw = pwd.getpwuid(os.getuid())
     prefix = ENV_PREFIX.format(home=pw.pw_dir, user=pw.pw_name)
-    return f"{prefix}({cmd}) >/dev/null 2>&1 &"
+    return {
+        "send_user_command": {
+            "endpoint": os.path.join(pw.pw_dir, ".local/state/bind-runner/bind.sock"),
+            "payload": {"bind": f"{prefix}({cmd}) >/dev/null 2>&1 &"},
+        }
+    }
 
 
 def main():
@@ -134,7 +144,7 @@ def main():
             "type": "basic",
             # No `optional`: an exact modifier match, like skhd (hyper-z must not also fire on hyper+fn+z).
             "from": {"key_code": key, "modifiers": {"mandatory": mods}},
-            "to": [{"shell_command": shell_command(cmd)}],
+            "to": [run_command(cmd)],
         }
         for mods, key, cmd, src in binds if mods
     ]
@@ -146,17 +156,17 @@ def main():
         rules = profile.setdefault("complex_modifications", {}).setdefault("rules", [])
         for rule in rules:
             for manip in rule["manipulators"]:
-                # Hand-written shell_commands get the same env wrapper as the binds.
+                # Hand-written shell_commands take the same route, with the same env wrapper.
                 delayed = manip.get("to_delayed_action", {})
                 for events in (*(manip.get(k, []) for k in ("to", "to_if_alone", "to_if_held_down", "to_after_key_up")),
                                *delayed.values()):
                     for event in events:
                         if "shell_command" in event:
-                            event["shell_command"] = shell_command(event["shell_command"])
+                            event.update(run_command(event.pop("shell_command")))
                 to = manip.get("to", [])
                 if len(to) == 1 and set(to[0]) == {"key_code"} and to[0]["key_code"] in bare:
                     key = to[0]["key_code"]
-                    manip["to"] = [{"shell_command": shell_command(bare[key])}]
+                    manip["to"] = [run_command(bare[key])]
                     used_bare.add(key)
         rules.insert(0, {"description": GENERATED_DESCRIPTION, "manipulators": manipulators})
 

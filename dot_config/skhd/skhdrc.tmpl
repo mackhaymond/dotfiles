@@ -15,7 +15,8 @@
 # matches the keys at the HID level, below Secure Input and every app. Bare-key binds
 # (f13/f14/f18/f19) must be produced by a chord in .chezmoitemplates/karabiner-base.json;
 # the generator rewires that chord to run the command. Unknown keys/mods fail the apply.
-# Karabiner runs shell commands on key-down only (no key-repeat, unlike skhd).
+# Karabiner fires on key-down only (no key-repeat, unlike skhd). The command itself is run
+# by bind-runner (LaunchAgent, dot_config/skhd/bind-runner/), at normal priority.
 # After editing: chezmoi apply  (Karabiner hot-reloads; no skhd --reload needed).
 # =============================================================================
 

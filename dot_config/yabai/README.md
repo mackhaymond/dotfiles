@@ -393,6 +393,8 @@ Reach apps put into macOS native fullscreen — they live in their own Spaces ou
 
 Karabiner handles keyboard input at the HID level: it creates the hyper modifier and, since 2026-09-23, **fires every skhdrc bind itself**. `skhd-to-karabiner.py` prepends one generated rule (one manipulator per bind, fn-layer binds first) to the hand-written base rules.
 
+**bind-runner runs the commands (since 2026-12-23).** Karabiner matches the key and sends the command with `send_user_command` to the LaunchAgent `com.mackhaymond.bind-runner` (source `dot_config/skhd/bind-runner/`), which runs it. Karabiner's own `shell_command` runs at priority 20, below any build or simulator: under load a bind took 0.7-1 s, through bind-runner about 60 ms. It runs only commands that are in `karabiner.json`, and needs Accessibility (`yabai-axfocus` inherits it). If every bind is dead but remaps work, look at `~/.local/state/bind-runner/bind-runner.log`; restart: `launchctl kickstart -k gui/$UID/com.mackhaymond.bind-runner`.
+
 #### Core Remapping: Caps Lock → Hyper
 
 **From:** `caps_lock` (any modifiers optional)  

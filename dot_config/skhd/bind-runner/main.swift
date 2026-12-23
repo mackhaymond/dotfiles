@@ -40,6 +40,7 @@ func log(_ s: String) {
 
 var allowed = Set<String>()
 var stamp = timespec()
+var ranOne = false
 
 func collect(_ node: Any, into out: inout Set<String>) {
     if let list = node as? [Any] {
@@ -109,6 +110,7 @@ func handle(_ data: Data) {
         return
     }
     run(bind)
+    if !ranOne { ranOne = true; log("first bind since the start ran") }
 }
 
 func receive(_ fd: Int32) -> Data? {
