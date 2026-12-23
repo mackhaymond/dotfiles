@@ -504,3 +504,120 @@ fn print_etr_cards() {
         }
     }
 }
+
+/// The second row of @1's card.
+fn under(f: &Frame) -> String {
+    texts(f)[find(f, " Tm") + 1].clone()
+}
+
+const RUN: [(&str, &str); 2] = [("detail_kind", "run"), ("detail", "Bash cargo test")];
+const GOAL: (&str, &str) = ("goal", "build 26 on the phone");
+
+/// A working card with a goal says it on its second row, after the blue
+/// `›`, where its live detail is without one; ETR, % and age stay put. It
+/// stands over the activity blurb too.
+#[test]
+fn a_goal_takes_the_live_details_place() {
+    let (plain, mut v) = (working_etr(80, 10, 720, &RUN), working_etr(80, 10, 720, &[RUN[0], RUN[1], GOAL]));
+    for blurb in [None, Some("Running cargo test".to_string())] {
+        v.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).for_each(|a| a.blurb = blurb.clone());
+        let (f, p) = (layout(&v, 44, 30, &Opts::default()), layout(&plain, 44, 30, &Opts::default()));
+        let (t, was) = (under(&f), under(&p));
+        assert!(t.contains("› build 26 on the phone ") && t.trim_end().ends_with(" 1m"), "{t:?}");
+        assert!(!t.contains("cargo") && was.contains("Bash cargo test"), "{t:?} / {was:?}");
+        assert_eq!(card_row(&f), card_row(&p));
+        assert!(f.rows[find(&f, " Tm") + 1].segs.contains(&seg("› ", "blue")));
+    }
+}
+
+/// Only a working card: asking, done, idle and failed ones, and one that
+/// owes an answer he has seen, draw exactly what they do without a goal. So
+/// does a working one whose goal is unset or blank.
+#[test]
+fn no_goal_but_on_a_working_card() {
+    let same = |x: &dyn Fn() -> A<'static>, goal: &str, why: &str| {
+        let (v, p) = (lettered(view(vec![x().with("goal", goal)], None)), lettered(view(vec![x()], None)));
+        for w in [16u16, 24, 30, 34, 44, 60] {
+            let (f, p) = (layout(&v, w, 30, &Opts::default()), layout(&p, w, 30, &Opts::default()));
+            assert_eq!(texts(&f), texts(&p), "{why} {w}");
+            assert!(f.rows.iter().zip(&p.rows).all(|(a, b)| a.segs == b.segs), "{why} {w}");
+        }
+    };
+    for (st, kind) in [("needs-input", "ask"), ("done", "done"), ("idle", "done"), ("failed", "fail")] {
+        same(&|| a("main", 1, st, "Tmux Agent Sidebar").with("detail_kind", kind).with("detail", "Which deck?")
+            .with("progress", &report(42, 10, None)), GOAL.1, st);
+    }
+    for goal in ["", "  ", "\t \x1b"] {
+        same(&|| a("main", 1, "running", "Tmux Agent Sidebar").with("detail_kind", "run").with("detail", "Bash cargo test")
+            .with("progress", &report(42, 10, None)).with("progress_eta", &(NOW + 720).to_string()), goal, "blank");
+    }
+    // Left behind: the indicator wiped the report and its ETR for a new ask.
+    assert!(under(&layout(&working(&[RUN[0], RUN[1], GOAL]), 44, 30, &Opts::default())).contains("Bash cargo test"));
+    assert!(under(&layout(&working(&[("progress", &report(42, 10, None)), RUN[0], RUN[1], GOAL]), 44, 30, &Opts::default())).contains("Bash cargo test"));
+    let mut v = working_etr(42, 10, 720, &[RUN[0], RUN[1], GOAL]);
+    v.spaces[0].agents[0].owed = true;
+    assert!(under(&layout(&v, 44, 30, &Opts::default())).contains("Bash cargo test"));
+}
+
+/// Whatever the goal holds (controls, wide characters, any length), every
+/// row is exactly the width at 16 to 60 columns, with no control character.
+#[test]
+fn a_hostile_goal_is_safe_at_every_width() {
+    let long = "very long goal ".repeat(400);
+    let wide = "構築二十六を電話で確認する🫠👩‍👩‍👧".repeat(8);
+    for goal in [GOAL.1, "a\x1b[31m\x07 b\tc\u{9b}2J\x7f #[fg=red]#{q}", long.as_str(), wide.as_str(), "e\u{301}\u{301}\u{200b}\u{200d}x"] {
+        for title in ["Tmux Agent Sidebar", "agent-ui/Tmux Agent Sidebar"] {
+            let set = with_etr(80, 10, -180);
+            let x = a("main", 1, "running", title).with("goal", goal).with(set[0].0, &set[0].1).with(set[1].0, &set[1].1);
+            let v = lettered(view(vec![x], None));
+            for w in 16u16..=60 {
+                let f = layout(&v, w, 30, &Opts::default());
+                fits(&f, w);
+                assert!(!texts(&f).iter().any(|l| l.chars().any(char::is_control)), "{w} {goal:?}");
+            }
+        }
+    }
+}
+
+/// A goal overdue before the report was stamped: `+3m`, in peach; without a
+/// goal such a deadline is still no ETR.
+#[test]
+fn an_overdue_goal_draws_whatever_the_reports_age() {
+    let f = layout(&working_etr(63, 10, -180, &[GOAL]), 44, 30, &Opts::default());
+    assert!(card_row(&f).0.trim_end().ends_with(" +3m  63%"), "{:?}", card_row(&f).0);
+    assert_eq!(etr_of(&f), Some(seg(" +3m", "peach")));
+    let f = layout(&working_etr(63, 10, -180, &[]), 44, 30, &Opts::default());
+    assert_eq!(etr_of(&f), None);
+    assert!(card_row(&f).0.trim_end().ends_with("working  63%"), "{:?}", card_row(&f).0);
+}
+
+/// The overview's working card says it too (its own report's label under it
+/// with room), and an asking one never.
+#[test]
+fn the_overview_says_the_goal() {
+    use crate::overview::card::{body, doing};
+    let v = working_etr(42, 10, 720, &[RUN[0], RUN[1], GOAL]);
+    let x = v.agents().next().unwrap();
+    assert_eq!(doing(x, None), GOAL.1);
+    let t = crate::overview::model::Tile { agent: x, need: None, mood: crate::overview::model::Mood::Working, space: None };
+    let rows: Vec<String> = body(&t, None, 60, 8, 8, NOW as f64).top.iter().map(|p| p.segs.iter().map(|s| s.text.as_str()).collect()).collect();
+    let at = |s: &str| rows.iter().position(|r| r.contains(s));
+    assert!(at(GOAL.1).is_some() && at("› running tests") > at(GOAL.1), "{rows:#?}");
+    let v = working(&[("progress", &report(42, 10, None)), RUN[0], RUN[1]]);
+    assert_eq!(doing(v.agents().next().unwrap(), None), "running tests");
+    let v = view(vec![a("main", 1, "needs-input", "Tmux").with(GOAL.0, GOAL.1)], None);
+    assert_eq!(v.agents().next().unwrap().goal_now(), None);
+}
+
+/// The renders the report quotes (`cargo test print_goal -- --nocapture`).
+#[test]
+fn print_goal_cards() {
+    for w in [44u16, 30] {
+        for (name, more) in [("before", &RUN[..]), ("after", &[RUN[0], RUN[1], GOAL][..])] {
+            let f = layout(&working_etr(80, 10, 720, more), w, 30, &Opts::default());
+            let y = find(&f, " Tm");
+            println!("--- {name} {w}");
+            texts(&f)[y..y + 3].iter().filter(|l| l.contains('▎')).for_each(|l| println!("|{l}|"));
+        }
+    }
+}

@@ -311,9 +311,11 @@ impl Tmux {
 /// and `born` (`@agent_born`, agent-birth.conf's: a tab born an agent whose
 /// agent has not shown up yet, [`crate::view::Agent::starting`]).
 /// Last, `ask_open` (`@agent_ask_open`: an ask he has seen and not answered,
-/// the library's `owed`).
+/// the library's `owed`). After it, `goal` (`@agent_goal`: the name of the
+/// goal agent-time's ETR is for, [`crate::view::Agent::goal_now`]; free
+/// text, so guarded and scrubbed; "" = none).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 79] = [
+pub const FIELDS: [&str; 80] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -323,7 +325,7 @@ pub const FIELDS: [&str; 79] = [
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
     "asleep", "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle", "pane_cmds",
-    "progress_hooked", "tab_busy", "born", "ask_open",
+    "progress_hooked", "tab_busy", "born", "ask_open", "goal",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -345,7 +347,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 79] = [
+pub const FORMATS: [&str; 80] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -362,7 +364,7 @@ pub const FORMATS: [&str; 79] = [
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
     "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
     "#{@agent_progress_seed}", "#{@agent_settle}", agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}",
-    "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}",
+    "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}", "#{@agent_goal}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -515,7 +517,7 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 78, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 80, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
@@ -973,6 +975,10 @@ pub struct Window {
     /// `turn_start` is never compared with the window's (a peer's message
     /// restamps that mid-ask).
     pub progress: Option<crate::progress::Report>,
+    /// `@agent_goal`, one scrubbed line: the goal its ETR is for ("" =
+    /// none). With one, an overdue ETR may lie before its report
+    /// ([`crate::progress::Report::with_goal_eta`]).
+    pub goal: String,
     /// The row as the status library reads it: its `tmux::FIELDS` values
     /// (contract 2.1), restored, in the library's order ([`crate::status`]).
     pub raw: agent_state::tmux::RawRow,
@@ -1044,6 +1050,7 @@ impl Window {
             name
         };
         let raw = crate::status::raw_row(&p);
+        let goal = crate::text::sanitize(p[79]).split_whitespace().collect::<Vec<_>>().join(" ");
         let w = Window {
             index: num(p[1]).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             id: p[2].into(),
@@ -1112,7 +1119,9 @@ impl Window {
             turn_start: num(p[58].trim()),
             // (Its ETR, `@agent_progress_eta`, and its seed mark,
             // `@agent_progress_seed`, ride on the report: none without one.)
-            progress: crate::progress::Report::parse(p[57]).map(|r| r.with_eta(p[70]).with_seed(p[72])),
+            progress: crate::progress::Report::parse(p[57])
+                .map(|r| if goal.is_empty() { r.with_eta(p[70]) } else { r.with_goal_eta(p[70]) }.with_seed(p[72])),
+            goal,
             label: label.into(),
             session,
             raw,
@@ -1426,7 +1435,7 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 9], FORMATS[FIELDS.len() - 9]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!((FIELDS[FIELDS.len() - 10], FORMATS[FIELDS.len() - 10]), ("progress_eta", "#{@agent_progress_eta}"));
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
@@ -1434,7 +1443,7 @@ pub(crate) mod tests {
         // Its seed mark, `@agent_progress_seed`, rides last but one (before
         // `@agent_settle`) and on the report too: `1` a seed; anything else
         // (unset) a real report.
-        assert_eq!((FIELDS[FIELDS.len() - 7], FORMATS[FIELDS.len() - 7]), ("progress_seed", "#{@agent_progress_seed}"));
+        assert_eq!((FIELDS[FIELDS.len() - 8], FORMATS[FIELDS.len() - 8]), ("progress_seed", "#{@agent_progress_seed}"));
         let s = |p: &str, seed: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_seed", seed)])).unwrap().progress;
         assert_eq!(s("0 1000 900 -", "1").map(|r| r.seed), Some(true));
         assert_eq!(s("0 1000 900 -", " 1 ").map(|r| r.seed), Some(true));
@@ -1548,7 +1557,7 @@ pub(crate) mod tests {
         assert_eq!((w.session.as_str(), w.label.as_str()), ("日本", "🫠 x\tz"));
     }
 
-    /// A row from an older format (75 fields, before `progress_hooked`; 71, before `progress_seed`; 70, before `turn_next`; 69, before `progress_eta`; 57,
+    /// A row from an older format (79 fields, before `goal`; 75, before `progress_hooked`; 71, before `progress_seed`; 70, before `turn_next`; 69, before `progress_eta`; 57,
     /// before `progress` and
     /// `turn_start`; 56, before `snooze_back`; 53,
     /// before `spawn_task`,
@@ -1562,11 +1571,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 79);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 80] {
+        assert_eq!(FIELDS.len(), 80);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 81] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 79].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 80].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1629,13 +1638,28 @@ pub(crate) mod tests {
         assert_eq!((w.state.as_str(), w.snooze_back), ("", Some(1_792_400_000)));
     }
 
+    /// `@agent_goal` rides last of all (no extra tmux call), guarded, read as
+    /// one scrubbed line; with one, the ETR's deadline may be past already
+    /// when the report is stamped.
+    #[test]
+    fn goal_field() {
+        assert_eq!((FIELDS[79], FORMATS[79]), ("goal", "#{@agent_goal}"));
+        let w = |g: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("state", "running"), ("goal", g),
+            ("progress", "40 10000 0 - x"), ("progress_eta", eta)])).unwrap();
+        assert_eq!(w("build 26 on the phone", "").goal, "build 26 on the phone");
+        assert_eq!(w(&format!(" a\x1b[31m{LF_STANDIN}\tb\u{9b} "), "").goal, "a [31m b");
+        let eta = |g: &str, e: &str| w(g, e).progress.unwrap().eta;
+        assert_eq!((eta("build 26", "9820"), eta("", "9820"), eta(" \t", "9820")), (Some(9820), None, None));
+        assert_eq!((eta("build 26", "10600"), eta("", "10600")), (Some(10600), Some(10600)));
+    }
+
     /// `@tab_busy` and `@agent_born` ride last of all (no extra tmux call),
     /// guarded, on a shell as on an agent.
     #[test]
     fn busy_and_born_fields() {
         assert_eq!((FIELDS[76], FORMATS[76]), ("tab_busy", "#{@tab_busy}"));
         assert_eq!((FIELDS[77], FORMATS[77]), ("born", "#{@agent_born}"));
-        assert!(fmt().ends_with(&format!("\x1f{}\x1f{}", guarded("#{@agent_born}"), guarded("#{@agent_ask_open}"))));
+        assert!(fmt().ends_with(&format!("\x1f{}\x1f{}\x1f{}", guarded("#{@agent_born}"), guarded("#{@agent_ask_open}"), guarded("#{@agent_goal}"))));
         let w = Window::parse(&row("main", 1, "@1", &[("tab_busy", "parking 1792400000"), ("born", " 1792400001 ")])).unwrap();
         assert_eq!(w.tab_busy, Some(crate::view::Busy { verb: crate::view::Verb::Parking, at: 1_792_400_000 }));
         assert_eq!(w.born, Some(1_792_400_001));
@@ -1662,7 +1686,7 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 11], FORMATS[FIELDS.len() - 10]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((FORMATS[FIELDS.len() - 12], FORMATS[FIELDS.len() - 11]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
@@ -1670,9 +1694,9 @@ pub(crate) mod tests {
         // `@agent_settle` rides before `pane_cmds`, trimmed; then, last of
         // all, `@agent_progress_hooked`: true only as "<epoch> <the window's
         // @agent_session_id>".
-        assert_eq!(FORMATS[FIELDS.len() - 6], "#{@agent_settle}");
-        assert_eq!((FIELDS[FIELDS.len() - 5], FORMATS[FIELDS.len() - 5]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
-        assert_eq!((FIELDS[FIELDS.len() - 4], FORMATS[FIELDS.len() - 4]), ("progress_hooked", "#{@agent_progress_hooked}"));
+        assert_eq!(FORMATS[FIELDS.len() - 7], "#{@agent_settle}");
+        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
+        assert_eq!((FIELDS[FIELDS.len() - 5], FORMATS[FIELDS.len() - 5]), ("progress_hooked", "#{@agent_progress_hooked}"));
         let h = |v: &str, sid: &str| {
             Window::parse(&row("main", 1, "@1", &[("progress_hooked", v), ("session_id", sid)])).unwrap().progress_hooked
         };
@@ -1789,7 +1813,7 @@ pub(crate) mod tests {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
             "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}",
             "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}", "#{@agent_settle}",
-            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}", "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}"]
+            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}", "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}", "#{@agent_goal}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

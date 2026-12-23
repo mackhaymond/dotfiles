@@ -22,7 +22,7 @@
 //!
 //! - WORKING: the meta line (letter, AgentMarks logo, space; its kids summed
 //!   up and its age on the right), the title bright, what it is doing now
-//!   in its own words (dim: its report's label, its activity blurb, its
+//!   in its own words (dim: its goal, its report's label, its activity blurb, its
 //!   transcript's last step), the PROGRESS row (a bar to its %, an even
 //!   pace's tick on the picture, its ETR and %, `--` when not known); then
 //!   its busy children one row each (their own mini bar, ETR, %), the words
@@ -179,23 +179,26 @@ pub fn opening(text: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// What a WORKING agent is doing now, in its own words: its progress label,
-/// else its activity blurb, else its transcript's last step, else its run
+/// What a WORKING agent is doing now, in its own words: its goal
+/// ([`Agent::goal_now`], what its ETR is for), else its progress label, else its activity blurb, else its transcript's last step, else its run
 /// detail.
 pub fn doing(a: &Agent, text: Option<&AgentText>) -> String {
-    label(a)
+    a.goal_now()
+        .map(str::to_string)
+        .or_else(|| label(a))
         .or_else(|| a.blurb.as_deref().map(one_line).filter(|s| !s.is_empty()))
         .or_else(|| text.and_then(|x| x.last_step.as_deref()).map(one_line).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| one_line(&a.detail))
 }
 
 /// A second source of what it is doing, for a card with room: the first of
-/// its activity blurb, its in-progress todo, its transcript's last step that
+/// its progress label (only under a goal, which took its place), its activity blurb, its in-progress todo, its transcript's last step that
 /// says something [`doing`] did not.
 fn also_doing(a: &Agent, text: Option<&AgentText>, first: &str) -> Option<String> {
     let todo = a.insight.as_ref().and_then(|i| i.todo.as_deref());
     let last = text.and_then(|x| x.last_step.as_deref());
-    [a.blurb.as_deref(), todo, last].into_iter().flatten().map(one_line).find(|s| !s.is_empty() && !s.eq_ignore_ascii_case(first))
+    let label = a.goal_now().and(a.progress.as_ref()).map(|r| r.label.as_str());
+    [label, a.blurb.as_deref(), todo, last].into_iter().flatten().map(one_line).find(|s| !s.is_empty() && !s.eq_ignore_ascii_case(first))
 }
 
 /// A card's words by state: working, what it is doing ([`doing`]); asking,

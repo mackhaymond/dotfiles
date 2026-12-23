@@ -3069,7 +3069,7 @@ fn live_blurb(a: &Agent) -> Option<&str> {
 /// What a card's second line says, and so how it reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Says {
-    /// What it does right now (a working agent's in-progress todo, its
+    /// What it does right now (a working agent's goal, in-progress todo, its
     /// live activity blurb): after a blue `›`.
     Now(String),
     /// A message as it is: a reason, a run detail, an outcome.
@@ -3086,6 +3086,7 @@ pub(crate) enum Says {
 pub const PROMPT_MARK: &str = "> ";
 
 /// What a two-line agent row says under its title, first that applies:
+/// a working agent's goal ([`Agent::goal_now`], what its ETR is for);
 /// a working agent's in-progress todo ([`crate::insight::Insight::todo`]),
 /// then its live activity blurb ([`live_blurb`]); else the [`message`] (an
 /// asking agent's question, a working one's run detail, a done one's
@@ -3100,6 +3101,9 @@ pub(crate) fn says(a: &Agent, now: f64) -> Says {
     // (Whitespace runs one space: a todo or blurb may hold newlines, tabs.)
     let some = |s: Option<&str>| s.map(|s| sanitize(s).split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
     if a.cat == Some(Cat::Working) {
+        if let Some(g) = a.goal_now() {
+            return Says::Now(g.to_string());
+        }
         if let Some(t) = some(ins.and_then(|i| i.todo.as_deref())).or_else(|| some(live_blurb(a))) {
             return Says::Now(t);
         }

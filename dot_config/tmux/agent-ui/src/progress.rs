@@ -64,6 +64,14 @@
 //! deadline `+3m` (time over, the warning colour). None for an asking,
 //! idle or done agent, a `?%` / `⋯` cell, or a report without one.
 //!
+//! A GOAL (Mack 2026-12-22): the window option `@agent_goal` names what that
+//! ETR is for (`build 26 on the phone`), written with the deadline and unset
+//! with it. The deadline is then the goal's own, stamped apart from the
+//! report, so it may lie BEFORE the report's epoch (a goal already overdue
+//! when its agent reports): `+3m` is drawn ([`Report::with_goal_eta`]).
+//! Without a goal such a deadline is no ETR, as ever. The card draws the
+//! goal in its live detail's place ([`crate::view::Agent::goal_now`]).
+//!
 //! THE SEED (Mack 2026-12-08: "I want sidebar to always show ETR and % on
 //! it"): when a tab's job opens, tmux-mcp writes a placeholder before the
 //! agent's first report, a 0% `@agent_progress` with no label and agent-time's
@@ -94,8 +102,8 @@ pub const FIRST_REPORT: i64 = 60;
 pub const CAP: u8 = 95;
 /// The cell's width in a full card.
 pub const WIDTH: usize = 4;
-/// The furthest an ETR's deadline may lie past its report (seconds): the
-/// writers' cap, a day.
+/// The furthest an ETR's deadline may lie past its report (seconds; a
+/// goal's, either side of it): the writers' cap, a day.
 pub const ETA_MAX: i64 = 1440 * 60;
 /// The lowest an estimate ([`Cell::Estimate`]) shows: a seeded row says it
 /// has begun.
@@ -158,6 +166,15 @@ impl Report {
     pub fn with_eta(mut self, raw: &str) -> Report {
         let t = raw.trim();
         self.eta = if digits(t) { t.parse::<i64>().ok().filter(|&d| d >= self.at && d - self.at <= ETA_MAX) } else { None };
+        self
+    }
+
+    /// [`Report::with_eta`] for a tab with a goal (`@agent_goal`): the
+    /// deadline is the goal's, so it may be past already when the report is
+    /// stamped. Kept within [`ETA_MAX`] either side of the report.
+    pub fn with_goal_eta(mut self, raw: &str) -> Report {
+        let t = raw.trim();
+        self.eta = if digits(t) { t.parse::<i64>().ok().filter(|&d| d.abs_diff(self.at) <= ETA_MAX as u64) } else { None };
         self
     }
 
@@ -523,6 +540,24 @@ mod tests {
         // An unseeded 0% report is the agent's own 0: ` 0%`, not an estimate.
         let zero = rep(0, 1000, 0, None, "").with_eta("1720");
         assert_eq!(c("running", &zero, 1240.0), Some(Cell::Fresh(0)));
+    }
+
+    /// With a goal the deadline may lie before the report, a day either side:
+    /// over at once, reported or seeded. Junk is still none.
+    #[test]
+    fn a_goals_deadline_may_be_past_already() {
+        let r = rep(80, 100_000, 0, None, "").with_goal_eta(" 99820 ");
+        assert_eq!(r.eta, Some(99_820));
+        assert_eq!(etr(Some(Cell::Fresh(80)), Some(&r), 100_000.0), Some(Etr::Over(180)));
+        let s = rep(0, 100_000, 0, None, "").with_goal_eta("99820").with_seed("1");
+        assert_eq!(cell("running", Some(&s), None, None, 100_000.0, true), Some(Cell::Estimate(95)));
+        let eta = |d: i64| rep(80, 100_000, 0, None, "").with_goal_eta(&d.to_string()).eta;
+        for d in [100_000 - ETA_MAX, 100_000, 100_000 + ETA_MAX] {
+            assert_eq!(eta(d), Some(d));
+        }
+        for raw in ["", "soon", "-5", "0", "999999999999999999", &(100_000 - ETA_MAX - 1).to_string(), &(100_001 + ETA_MAX).to_string()] {
+            assert_eq!(rep(80, 100_000, 0, None, "").with_goal_eta(raw).eta, None, "{raw:?}");
+        }
     }
 
     /// The window row carries the mark; a seeded child counts 0 in its

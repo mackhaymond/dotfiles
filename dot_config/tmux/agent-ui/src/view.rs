@@ -394,6 +394,9 @@ pub struct Agent {
     /// ([`crate::progress::Report::parse`]); None: none (unset by the
     /// indicator when a new ask begins, or malformed).
     pub progress: Option<crate::progress::Report>,
+    /// `@agent_goal`, one scrubbed line: what its ETR is for ("" = none).
+    /// Drawn through [`Agent::goal_now`].
+    pub goal: String,
     /// `@agent_turn_start`: when its current turn began (None: unset).
     pub turn_start: Option<i64>,
     /// A PARENT's tab children's mean progress (0..=1,
@@ -705,6 +708,7 @@ impl Agent {
             back: w.snooze_back.filter(|_| w.child.is_empty()),
             asleep: asleep(w),
             progress: w.progress.clone(),
+            goal: w.goal.clone(),
             turn_start: w.turn_start,
             kids_progress: None,
             progress_hooked: w.progress_hooked,
@@ -744,6 +748,16 @@ impl Agent {
         // work shows theirs on the chip, not a missing report of its own.)
         let state = if self.state == "running" && !self.turn_open && !self.held { "" } else { self.state.as_str() };
         crate::progress::cell(state, self.progress.as_ref(), started, self.kids_progress, now, enforced)
+    }
+
+    /// The goal a WORKING agent is on (`build 26 on the phone`), in the place
+    /// of its live detail; None without one, without its deadline (the
+    /// indicator wipes the report and its ETR on a new ask, not the goal: one
+    /// left behind is an earlier ask's), in any other state, and while
+    /// it owes an answer ([`Agent::owed`]: the question stays).
+    pub fn goal_now(&self) -> Option<&str> {
+        let live = self.progress.as_ref().is_some_and(|r| r.eta.is_some());
+        (self.cat == Some(Cat::Working) && !self.owed && live && !self.goal.is_empty()).then_some(self.goal.as_str())
     }
 
     /// Its ETR at `now` ([`crate::progress::etr`]): beside a WORKING
@@ -928,7 +942,7 @@ impl Agent {
                 ("resets_at", l.resets_at), ("type", &l.kind), ("since", l.since), ("lifted", l.lifted)])),
             ("child_of", self.child_of.clone()),
             ("kids", self.kids.map(|k| obj![("total", k.total), ("running", k.running)])),
-            ("turn_start", self.turn_start),
+            ("turn_start", self.turn_start), ("goal", &self.goal),
             ("progress", self.progress.as_ref().map(|r| obj![
                 ("pct", r.pct), ("at", r.at), ("turn_start", r.turn_start), ("until", r.until), ("label", &r.label),
                 ("eta", r.eta), ("seed", r.seed), ("kids", self.kids_progress)])),
