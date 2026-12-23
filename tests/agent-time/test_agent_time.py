@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 BIN = os.environ.get("AGENT_TIME_BIN") or os.path.join(
@@ -54,6 +55,10 @@ class Base(unittest.TestCase):
     # window; no tmux). None = unset: the CLI runs `tmux` from PATH (only with
     # a fake tmux first on PATH, see extra_env).
     windows = ""
+    # Set (a list of [start, end]): the awake clock is known and stopped in
+    # these naps. None: no such clock (then only mac-vitals knows of sleep).
+    naps = None
+    boot = 0  # when the machine booted, as that clock's other half says
 
     def run_at(self, *args, at=0, me=None, expect=0, log=True, extra_env=None):
         if args and args[0] == "etr" and log:
@@ -66,6 +71,10 @@ class Base(unittest.TestCase):
                "AGENT_TIME_SLEEP": json.dumps(self.sleep),
                "AGENT_TIME_PAUSE_LOG": os.path.join(self.tmp.name, "pause", "log"),
                "AGENT_TIME_PROJECTS": os.path.join(self.tmp.name, "projects")}
+        env["AGENT_TIME_SYNC"] = "1"  # (a report's checkpoint is written before the command returns)
+        if self.naps is not None:
+            up = at - self.boot - sum(min(b, at) - a for a, b in self.naps if self.boot <= a < at)
+            env["AGENT_TIME_AWAKE"] = json.dumps([up, T + self.boot])
         if self.windows is not None:
             env["AGENT_TIME_WINDOWS"] = self.windows
         for k, v in (extra_env or {}).items():
@@ -1872,6 +1881,645 @@ class Milestones(Base):
         r = self.run_at("etr", "--pct", "20", at=300, log=False)
         self.assertIn("for milestone 'ship it 1': agent-time etr --for 'ship it 1'", r.stderr)
         self.assertFalse(any(x["ev"].startswith("m_") for x in self.events()))
+
+
+class Goals(Base):
+    """2026-12-22: the formula read a tab's 11 h job as 6 h more. The main
+    agent estimates its current goal instead; agent-time counts it down,
+    sets it against history and scores it."""
+
+    WHO = ("--sid", "S1", "--win", "@1")
+
+    def goal(self, *args, at=0, me=None, expect=0, **kw):
+        return self.run_at("goal", *args, at=at, me=me, expect=expect, **kw)
+
+    def est(self, name, mins, at=0, worst=None, why=None, **kw):
+        extra = ("--why", why) if why else ()
+        parts = [60] * (mins // 60) + ([mins % 60] if mins % 60 else [])  # (an own step over an hour is refused)
+        return self.goal(name, *[x for n in parts for x in ("--step", f"work={n}")], "--worst", str(worst or mins * 2), *extra, at=at, **kw)
+
+    def q(self, at, turn=None, log=False, extra=(), **kw):
+        """etr as tmux-mcp asks it."""
+        ts = ("--turn-start", str(T + turn)) if turn is not None else ()
+        return self.j("etr", *self.WHO, *ts, *extra, at=at, me={}, log=log, **kw)
+
+    def rows(self):
+        try:
+            with open(os.path.join(self.state, "milestones.jsonl")) as f:
+                return [json.loads(x) for x in f if x.strip()]
+        except FileNotFoundError:
+            return []
+
+    def seed(self, *rows):
+        os.makedirs(self.state, exist_ok=True)
+        self.add(os.path.join(self.state, "milestones.jsonl"), rows)
+
+    def past(self, name, mins, est=None, sid="S1", at=-90000):
+        """A finished goal (est: minutes it was estimated at) or milestone."""
+        i = "m%08x" % (len(self.rows()) + 1)
+        end = {"ev": "m_done", "id": i, "ts": T + at + mins * 60, "active_s": mins * 60}
+        rows = [{"ev": "m_start", "id": i, "ts": T + at, "name": name, "series": AT.series_of(name), "sid": sid,
+                 "win": "@1" if sid == "S1" else "@2"}]
+        if est:
+            rows.append({"ev": "m_est", "id": i, "ts": T + at, "likely": est, "worst": est * 1.5})
+            end["scores"] = [{"est_ts": T + at, "likely": est, "worst": est * 1.5, "actual": mins}]
+        self.seed(*rows, end)
+
+    # ── the form ──
+
+    def test_steps_add_up_and_a_parallel_group_takes_its_longest(self):
+        ps = AT.parse_steps(["a=b=10", "+x=4", "+ [sub] review the diff=12.5", "[sub] c=3"])
+        self.assertEqual([(s["what"], s["min"], s["par"], s["sub"]) for s in ps],
+                         [("a=b", 10, False, False), ("x", 4, True, False), ("review the diff", 12.5, True, True),
+                          ("c", 3, False, True)])
+        self.assertEqual(AT.steps_total(ps), 15.5)
+        self.assertEqual(AT.steps_total(AT.parse_steps(["+a=5", "+b=7"])), 7)  # nothing before it to run beside
+        r = self.goal("X", "--step", "a=30", "--step", "+b=35", "--worst", "60")
+        self.assertIn('goal "X": ~35m left (worst 1h)', r.stdout)
+        self.assertIn("history: ", r.stdout)
+        self.assertIn("track record: none yet", r.stdout)
+
+    def test_a_wrong_form_is_refused_with_the_fix_and_records_nothing(self):
+        for args, say in ((("X",), "at least one step"),
+                          (("X", "--step", "a=5"), "--worst"),
+                          (("X", "--step", "a", "--worst", "5"), "<what>=<minutes>"),
+                          (("X", "--step", "=5", "--worst", "5"), "<what>=<minutes>"),
+                          (("X", "--step", "a=0", "--worst", "5"), "positive"),
+                          (("X", "--step", "a=nan", "--worst", "5"), "positive"),
+                          (("X", "--step", "a=inf", "--worst", "5"), "positive"),
+                          (("X", "--step", "a=10", "--worst", "5"), "raise it to 10"),
+                          (("X", "--step", "a=0.5", "--worst", "5"), "1 to 1440"),
+                          (("X", "--step", "a=1441", "--worst", "1500"), "1 to 1440"),
+                          (("X", "--step", "a=5", "--worst", "nan"), "--worst"),
+                          ((" ", "--step", "a=5", "--worst", "5"), "name the goal"),
+                          (("--step", "a=5", "--worst", "5"), "name the goal"),
+                          (("--keep", " "), "say why")):
+            r = self.goal(*args, expect=2)
+            self.assertIn(say, r.stderr, args)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.rows(), [])
+        self.goal("X", "--step", "a=5", "--worst", "5", me={"harness": "claude"}, expect=2)  # no tab
+        # the name may come last, and an unknown option is still an error
+        self.goal("--step", "a=5", "--worst", "5", "ship", "it")
+        self.assertEqual(self.rows()[0]["name"], "ship it")
+        self.goal("X", "--step", "a=5", "--nope", expect=2)
+        self.run_at("stats", "extra", expect=2)
+
+    def test_a_subagent_reads_the_goal_and_never_writes_it(self):
+        self.est("X", 20)
+        sub = {**self.me, "agent_id": "k1"}
+        before = self.rows()
+        for args in (("Y", "--step", "a=5", "--worst", "9"), ("--keep", "fine"), ("--end",), ("--reopen",)):
+            self.goal(*args, at=60, me=sub, expect=2)
+        self.assertEqual(self.rows(), before)
+        self.assertIn('goal "X": ~19m left', self.goal(at=60, me=sub).stdout)
+
+    # ── the countdown ──
+
+    def test_the_clock_never_raises_it_and_it_goes_over_rather_than_up(self):
+        # Mack's turn [0, 600]; k1 runs [300, 1500]; his ask lands at 1200
+        # (k1 still out: no stop line for the gap before it yet) and its
+        # turn ends at 1320; k1's return wakes a turn [1510, 1800]; k2 runs
+        # [1700, 3100]; an ask at 2400 to 2500; k2 wakes the last turn at 3110.
+        lines = {600: (0, 600, True, None), 1320: (1200, 1320, True, None), 1500: (300, 1500, False, "k1"),
+                 1800: (1510, 1800, False, None), 2500: (2400, 2500, True, None), 3100: (1700, 3100, False, "k2")}
+        starts = [0, 1200, 1510, 2400, 3110]
+        self.est("X", 50, at=60, me={**self.me, "turn_start": T})
+        said = []
+        for at in range(120, 4201, 60):
+            for e in [e for e in sorted(lines) if e <= at]:
+                s, _, mack, kid = lines.pop(e)
+                self.add(self.clog, [{"ts": T + e, "sid": "S1", "agent_id": kid, "mack": mack, "turn_s": e - s}])
+            said.append((at, self.q(at, turn=max(s for s in starts if s <= at))))
+        for (_, a), (at, b) in zip(said, said[1:]):
+            self.assertLessEqual(b["etr"], a["etr"], at)
+            self.assertGreaterEqual(b["over"], a["over"], at)
+        # It was at work throughout, so every minute counts (the one between
+        # the last look and an ask landing only once the subagent in it stops).
+        for at, a in said:
+            left = 50 - (at - 60) / 60
+            self.assertAlmostEqual(a["etr"], max(left, 0), delta=1.1)
+            self.assertAlmostEqual(a["over"], max(-left, 0), delta=1.1)
+            self.assertAlmostEqual(a["deadline"], T + 60 + 3000, delta=62)
+        self.assertAlmostEqual(said[-1][1]["over"], 19.0, delta=0.3)  # (4200 - 60) / 60 - 50: none lost in the end
+        self.assertIn("past your estimate", said[-1][1]["basis"])
+
+    def test_the_answer_has_the_agreed_shape(self):
+        self.est("Ship the fix", 30, at=100, worst=45)
+        e = self.q(700)
+        self.assertEqual(set(e), {"id", "kind", "etr", "deadline", "goal", "goal_at", "est_at", "over", "worst", "basis"})
+        self.assertEqual((e["kind"], e["goal"], e["goal_at"], e["est_at"], e["etr"], e["over"], e["worst"]),
+                         ("goal", "Ship the fix", T + 100, T + 100, 20.0, 0, 45))
+        self.assertEqual((e["id"], e["deadline"]), (self.rows()[0]["id"], T + 1900))
+        self.assertIsInstance(e["deadline"], int)
+        r = self.run_at("etr", at=700, log=False)  # a bare one: the number, and what it is
+        self.assertEqual(r.stdout, "20\n")
+        self.assertIn("left on goal 'Ship the fix'", r.stderr)
+        self.assertEqual(self.run_at("etr", at=9000, log=False).stdout, "1\n")
+        self.assertEqual(json.loads(self.goal("--json", at=700).stdout)["etr"], 20.0)
+
+    def test_waiting_on_mack_sleep_and_pauses_do_not_count(self):
+        self.est("X", 60, at=0)
+        self.turn(0, 600)
+        self.assertEqual(self.q(4200, turn=3600)["etr"], 40.0)  # 10 min + 10 min, not the 50 between
+        # asleep [4800, 40000] in the middle of that turn
+        self.sleep = [[T + 4800, T + 40000]]
+        self.assertEqual(self.q(40600, turn=3600)["etr"], 20.0)
+        # the sleep lookup fails: what was known of it still holds
+        e = self.q(40660, turn=3600, extra_env={"AGENT_TIME_SLEEP": None, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(e["etr"], 19.0)
+
+    def test_a_pause_does_not_count(self):
+        self.est("X", 60, at=0)
+        self.turn(0, 600)
+        SleepAndPause.pause(self, 590)
+        a = self.q(1200)
+        self.assertEqual(a["etr"], 50.0)
+        self.assertEqual(self.q(3000)["etr"], 50.0)
+
+    # ── estimating again ──
+
+    def test_a_re_estimate_that_grows_needs_a_why(self):
+        self.est("Ship it", 30)
+        n = len(self.rows())
+        r = self.est("ship  IT", 40, at=1200, expect=3)  # 10 left
+        self.assertIn("10m left", r.stderr)
+        self.assertIn("--why", r.stderr)
+        self.assertEqual(len(self.rows()), n)
+        self.est("ship it", 40, at=1200, why="   ", expect=3)
+        self.assertEqual(self.q(1200)["etr"], 10.0)
+        self.est("ship it", 15, at=1200)                  # 5 over it: allowed
+        self.est("ship it", 40, at=1200, why="the review found a race")
+        rows = self.rows()
+        self.assertEqual([r["ev"] for r in rows], ["m_start", "m_est", "m_est", "m_est"])
+        self.assertEqual(len({r["id"] for r in rows}), 1)
+        self.assertEqual(rows[-1]["why"], "the review found a race")
+        e = self.q(1260)
+        self.assertEqual((e["etr"], e["goal_at"], e["est_at"]), (39.0, T, T + 1200))
+        # overdue counts as nothing left
+        self.est("ship it", 6, at=9000, expect=3)
+        self.est("ship it", 5, at=9000)
+        # 20% of a long one is more than 5 min
+        self.est("Long", 100, at=9100)
+        self.est("Long", 119, at=9100)
+        self.est("Long", 150, at=9100, expect=3)
+
+    def test_another_name_closes_the_open_goal_and_says_so(self):
+        self.est("One", 20)
+        r = self.est("Two", 10, at=2100)
+        self.assertIn('closed "One" as done: estimated 20m, took 35m', r.stdout)
+        r = self.goal("Three", "--step", "a=5", "--worst", "9", "--last", "dropped", at=2700)
+        self.assertIn('closed "Two" as dropped', r.stdout)
+        self.assertEqual([x["ev"] for x in self.rows()],
+                         ["m_start", "m_est", "m_done", "m_start", "m_est", "m_drop", "m_start", "m_est"])
+        self.assertEqual(self.q(2700)["goal"], "Three")
+        self.assertIn("1 scored goal)", self.goal("--brief", at=2700).stdout)  # the dropped one is not
+
+    def test_an_estimate_can_be_put_on_an_open_milestone(self):
+        self.run_at("milestone", "build 3", at=0)
+        self.est("Build 3", 20, at=600)
+        e = self.q(660)
+        self.assertEqual((e["goal"], e["goal_at"], e["etr"]), ("build 3", T, 19.0))
+        # a plain `milestone` still closes it, and scores it
+        self.run_at("milestone", "build 4", at=1800)
+        d = [x for x in self.rows() if x["ev"] == "m_done"][0]
+        self.assertEqual(d["active_s"], 1800)
+        self.assertEqual(d["scores"], [{"est_ts": T + 600, "likely": 20, "worst": 40, "actual": 20}])
+        self.assertIn("no estimated goal open", self.goal(at=1810).stdout)
+
+    def test_keep(self):
+        self.assertIn("no estimated goal", self.goal("--keep", "same", expect=3).stderr)
+        self.est("X", 20)
+        self.assertIn("~10m left", self.goal("--keep", "one more test", at=600).stdout)
+        e = self.q(660)
+        self.assertEqual((e["etr"], e["est_at"]), (9.0, T + 600))  # affirmed, not restarted
+        self.assertIn("over your estimate", self.goal("--keep", "nearly", at=1500, expect=3).stderr)
+        self.assertEqual([x["ev"] for x in self.rows()], ["m_start", "m_est", "m_keep"])
+
+    # ── history ──
+
+    def test_history_of_the_series_is_shown_and_far_off_it_needs_a_why(self):
+        self.past("build 1", 30, est=30)
+        self.assertIn("no two finished goals", self.est("build 2", 200).stdout)  # one is no history
+        self.goal("other", "--step", "a=5", "--worst", "9", "--last", "dropped", at=1)
+        self.past("build 1", 50, est=30)
+        n = len(self.rows())
+        r = self.est("build 3", 90, at=2, expect=3)
+        self.assertIn("this tab's 2 finished 'build' goals took 35m-45m (median 40m)", r.stderr)
+        self.assertIn("2x above", r.stderr)
+        self.assertIn("2x below", self.est("build 3", 15, at=2, expect=3).stderr)
+        self.assertEqual(len(self.rows()), n)          # nothing recorded ...
+        self.assertEqual(self.q(3)["goal"], "other")   # ... and nothing closed
+        self.assertIn("median 40m", self.est("build 3", 80, at=2).stdout)
+        # what is left late in a goal is judged with the time it already had
+        self.est("build 3", 10, at=2 + 30 * 60)
+        self.est("build 4", 90, at=9000, why="a new target")
+        self.assertEqual(self.rows()[-1]["why"], "a new target")
+
+    def test_the_goal_being_closed_counts_as_history(self):
+        self.past("build 1", 30, est=30)
+        self.est("build 2", 30, at=0)
+        self.assertIn("this tab's 2 finished", self.est("build 3", 200, at=1800, expect=3).stderr)
+        self.assertEqual(self.q(1800)["goal"], "build 2")
+
+    def test_every_tabs_history_when_its_own_is_short(self):
+        self.past("build 1", 30, est=30, sid="S2")
+        self.past("build 2", 30, est=30, sid="S2")
+        self.assertIn("every tab's 2 finished", self.est("build 3", 90, expect=3).stderr)
+
+    def test_subagent_steps_are_checked_against_measured_runs(self):
+        r = self.goal("X", "--step", "[sub] review the diff=300", "--worst", "400", expect=3)
+        self.assertIn('"review the diff" at 5h is outside what review subagents take', r.stderr)
+        self.assertEqual(self.rows(), [])
+        r = self.goal("X", "--step", "[sub] review the diff=8", "--step", "write it=60", "--worst", "400")
+        self.assertIn("history: subagent runs, p10-p90: review ", r.stdout)
+        self.goal("Y", "--step", "[sub] review the diff=300", "--worst", "400", "--why", "the whole repo", at=60)
+
+    def test_an_own_step_over_an_hour_must_be_split(self):
+        self.est("before", 20)
+        n = len(self.rows())
+        lazy = ("build 26 on the phone", "--step", "everything=300", "--step", "test=5", "--worst", "400")
+        r = self.goal(*lazy, at=60, expect=3)
+        self.assertIn('step "everything" is 5h: split it', r.stderr)
+        self.assertNotIn('step "test"', r.stderr)
+        self.assertEqual(len(self.rows()), n)
+        self.assertEqual(self.q(60)["goal"], "before")
+        self.goal(*lazy, "--why", "one long render", at=60)
+        self.goal("Z", "--step", "a=60", "--worst", "90", at=70)
+
+    def test_a_milestone_nobody_estimated_is_no_history_for_a_goal(self):
+        self.past("build 12", 888)
+        self.past("build 26", 540, at=-40000)
+        self.assertIn("no two finished goals", self.est("build 27", 35).stdout)
+        self.assertNotIn("--series NAME", self.goal("--brief").stdout)
+        # (etr --for goes on counting them)
+        self.assertIn("this tab's 2 earlier 'build'", self.run_at("etr", "--for", "build 27", at=60, log=False).stderr)
+        self.past("build 28", 30, est=30)
+        self.past("build 29", 40, est=30)
+        self.assertIn("this tab's 2 finished 'build' goals", self.est("build 30", 200, at=1, expect=3).stderr)
+
+    def test_series_connects_a_goal_to_its_history(self):
+        self.past("build 1", 30, est=30)
+        self.past("build 2", 40, est=30)
+        r = self.goal("26 on the phone", "--series", "Build", "--step", "a=60", "--step", "b=60", "--worst", "200",
+                      expect=3)
+        self.assertIn("2 finished 'build' goals", r.stderr)
+        self.assertIn("no two finished", self.est("26 on the phone", 30).stdout)
+        # on the goal already open it moves that goal to the series
+        self.goal("26 on the phone", "--series", "build", "--step", "a=30", "--worst", "50")
+        self.run_at("milestone", "--done", at=1800)
+        self.assertIn('"build" median 30m of 3', self.goal("--brief", at=1900).stdout)
+
+    def test_the_brief_names_the_open_milestone_and_the_tabs_series(self):
+        self.run_at("milestone", "build 26", at=0)
+        for n, k in enumerate(("deploy", "review", "tests", "docs")):
+            self.past(f"{k} 1", 20 + n, est=20, at=-90000 + n * 5000)
+        self.past("other 1", 20, est=20, sid="S2")
+        b = self.goal("--brief", at=60).stdout
+        self.assertIn('open milestone: "build 26" - use that name to estimate it', b)
+        self.assertIn('(--series NAME): "docs" median 23m of 1, "tests" median 22m of 1, "review" median 21m of 1\n', b)
+        self.assertLessEqual(len(b), AT.GOAL_BRIEF_MAX + 1)
+        self.assertIn("waiting on Mack", b)
+        self.est("build 26", 20, at=60)
+        self.assertNotIn("open milestone", self.goal("--brief", at=70).stdout)
+
+    # ── the job's end ──
+
+    def test_end_closes_an_estimated_goal_at_the_stop_and_reopen_undoes_it(self):
+        self.est("X", 30)
+        self.turn(0, 1200)
+        self.goal("--end", *self.WHO[:2], "--at", str(T + 1200), at=1260, me={})
+        d = self.rows()[-1]
+        self.assertEqual((d["ev"], d["why"], d["ts"], d["active_s"]), ("m_done", "job end", T + 1200, 1200))
+        self.assertEqual(d["scores"][0]["actual"], 20)
+        self.assertIn("no estimated goal", self.goal(at=1300).stdout)
+        n = len(self.rows())
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1200), at=1300, me={})  # twice: nothing
+        self.assertEqual(len(self.rows()), n)
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 1200), at=3000, me={})
+        # the time it was closed is not counted, by a turn of Mack's or without one known
+        self.assertEqual(self.q(3060, turn=3000)["etr"], 9.0)
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 1200), at=3100, me={})  # open already: nothing
+        self.assertEqual(self.rows()[-1]["ev"], "m_reopen")
+        # a late --end for the stop before the reopen closes nothing
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1200), at=3120, me={})
+        self.assertEqual(self.q(3120, turn=3000)["etr"], 8.0)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 3120), at=3130, me={})
+        self.assertEqual(self.rows()[-1]["ev"], "m_done")
+
+    def test_a_wake_shorter_than_the_reopen_took_still_ends_the_goal(self):
+        self.est("X", 30)
+        self.turn(0, 600)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 600), at=606, me={})
+        # woken at 1000, stopped at 1002; the reopen only ran at 1004
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 600), "--at", str(T + 1000), at=1004, me={})
+        self.assertEqual((self.rows()[-1]["ev"], self.rows()[-1]["ts"]), ("m_reopen", T + 1000))
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1002), at=1008, me={})
+        self.assertEqual((self.rows()[-1]["ev"], self.rows()[-1]["ts"]), ("m_done", T + 1002))
+        # never before the end it undoes, nor in the future
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 1002), "--at", str(T + 5), at=1100, me={})
+        self.assertEqual(self.rows()[-1]["ts"], T + 1002)
+
+    def test_end_leaves_plain_milestones_other_tabs_and_later_goals(self):
+        self.run_at("milestone", "build 1", at=0)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 60), at=70, me={})
+        self.assertEqual(len(self.rows()), 1)
+        self.est("X", 30, at=100)
+        n = len(self.rows())
+        self.goal("--end", "--sid", "S2", "--at", str(T + 200), at=210, me={})
+        self.goal("--end", "--sid", "S1", "--at", str(T + 90), at=210, me={})  # it began after that stop
+        self.assertEqual(len(self.rows()), n)
+
+    def test_reopen_only_what_the_job_end_closed_last(self):
+        self.goal("--reopen", "--sid", "S1", me={})
+        self.est("X", 30)
+        self.run_at("milestone", "--done", at=600)
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 600), at=610, me={})  # the agent finished it itself
+        self.assertEqual(self.rows()[-1]["ev"], "m_done")
+        self.est("Y", 30, at=700)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1000), at=1010, me={})
+        self.est("Z", 30, at=1100)
+        self.run_at("milestone", "--drop", at=1200)
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 1000), at=1300, me={})  # Z came after Y
+        self.assertEqual(self.rows()[-1]["ev"], "m_drop")
+
+    def test_reopen_names_the_end_it_undoes(self):
+        # job 1 (goal X) ends at 600; job 2, no goal, ends at 900; a peer reopens job 2
+        self.est("X", 30)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 600.4), at=610, me={})
+        n = len(self.rows())
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 900), at=1000, me={})
+        self.goal("--reopen", "--sid", "S1", at=1000, me={})
+        self.assertEqual(len(self.rows()), n)
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 602), at=1000, me={})
+        self.assertEqual(self.rows()[-1]["ev"], "m_reopen")
+
+    def test_the_time_its_job_was_ended_never_counts(self):
+        self.est("X", 40)
+        self.turn(0, 1200)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1200), at=1210, me={})
+        # a child's return wakes it 5 min later (a gap measure() calls work)
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 1200), at=1500, me={})
+        self.assertEqual(self.q(1560, turn=1500)["etr"], 19.0)
+        self.turn(1500, 1800, mack=False)
+        self.assertEqual(self.q(1860, turn=1500)["etr"], 14.0)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 1800), at=1870, me={})
+        self.assertEqual(self.rows()[-1]["scores"][0]["actual"], 25)
+
+    # ── clocks, turns and pauses the logs know late or not at all ──
+
+    def test_a_turn_that_ended_long_before_the_goal_is_not_still_running(self):
+        # Mack's last prompt at 0; its turn ends at 600; wake-ups carry on to
+        # 3 h and on. @agent_turn_start stays 0 all along.
+        self.turn(0, 600)
+        for s in range(900, 11400, 900):
+            self.turn(s, s + 600, mack=False)
+        self.est("X", 30, at=10800, me={**self.me, "turn_start": T})
+        self.goal("--end", "--sid", "S1", "--at", str(T + 11400), at=11410, me={})
+        self.goal("--reopen", "--sid", "S1", "--ended", str(T + 11400), at=18000, me={})
+        self.assertEqual(self.q(18060, turn=0)["etr"], 19.0)
+
+    def test_sleep_is_known_the_moment_it_wakes(self):
+        # mac-vitals has no sample since the wake: it knows nothing yet
+        self.naps = [[660, 30000]]
+        self.est("X", 60)
+        self.assertEqual(self.q(600, turn=0)["etr"], 50.0)
+        self.assertEqual(self.q(30030, turn=0)["etr"], 48.5)  # 10 min, 60 s before the nap, 30 s after
+        # ... then it does (a little off, as its samples are): not taken twice
+        self.sleep = [[T + 700, T + 30000]]
+        self.assertEqual(self.q(30090, turn=0)["etr"], 47.5)
+        self.turn(0, 30120)
+        self.goal("--end", "--sid", "S1", "--at", str(T + 30120), at=30125, me={})
+        self.assertEqual(self.rows()[-1]["scores"][0]["actual"], 13.0)
+
+    def test_a_nap_before_macks_prompt_does_not_eat_the_turn(self):
+        self.naps = [[1000, 30000]]
+        self.est("X", 60)
+        self.turn(0, 600)
+        self.assertEqual(self.q(600, turn=0)["etr"], 50.0)
+        self.assertEqual(self.q(30600, turn=30300)["etr"], 45.0)  # his prompt at 30300, first look 5 min on
+
+    def test_without_the_pair_of_clocks_mac_vitals_says(self):
+        self.naps, self.sleep = [], [[T + 700, T + 5000]]
+        self.est("X", 60)
+        self.assertEqual(self.q(600, turn=0)["etr"], 50.0)
+        self.boot = 5100  # rebooted: the clock went back
+        self.assertAlmostEqual(self.q(5300, turn=0)["etr"], 60 - 1000 / 60, delta=0.06)
+        self.boot = 6000  # rebooted, and up longer than the last look's clock said
+        self.assertAlmostEqual(self.q(6900, turn=0)["etr"], 60 - 2600 / 60, delta=0.06)
+
+    def test_the_real_clocks_are_read(self):
+        c = AT.awake_clock()
+        if sys.platform == "darwin":
+            self.assertGreater(c[0], 0)
+            self.assertLess(c[1], AT.time.time())
+        old = getattr(AT.time, "CLOCK_UPTIME_RAW", None)
+        if old is not None:
+            del AT.time.CLOCK_UPTIME_RAW
+            try:
+                self.assertIsNone(AT.awake_clock())
+            finally:
+                AT.time.CLOCK_UPTIME_RAW = old
+
+    def test_a_pause_never_resumed_ends_at_the_next_turn(self):
+        self.est("X", 60)
+        self.turn(0, 650)
+        SleepAndPause.pause(self, 600)
+        self.assertAlmostEqual(self.q(3000, turn=0)["etr"], 60 - 650 / 60, delta=0.06)
+        # Mack simply prompts it at 3600, no resume key
+        self.assertAlmostEqual(self.q(4200, turn=3600)["etr"], 60 - 1250 / 60, delta=0.06)
+        self.turn(3600, 4800)
+        self.assertAlmostEqual(self.q(4860, turn=3600)["etr"], 60 - 1910 / 60, delta=0.06)
+
+    def test_a_prompt_soon_after_the_pause_counts_once_it_is_no_pause_reply(self):
+        self.est("X", 60)
+        self.turn(0, 650)
+        SleepAndPause.pause(self, 600)
+        a = [self.q(at, turn=900) for at in range(960, 1500, 60)]
+        self.turn(900, 1500)
+        a += [self.q(at, turn=900) for at in range(1500, 1800, 60)]
+        for x, y in zip(a, a[1:]):
+            self.assertLessEqual(y["etr"], x["etr"])
+        self.assertAlmostEqual(a[5]["etr"], 60 - (650 + 360) / 60, delta=0.06)  # at 1260
+
+    def test_the_clock_never_raises_it_across_a_sleep_a_pause_and_an_end(self):
+        self.naps = [[1230, 9030]]
+        self.est("X", 200, me={**self.me, "turn_start": T})
+        turns = {600: (0, 600, True), 9600: (900, 9600, True), 12600: (11400, 12600, True),
+                 14400: (13800, 14400, False), 16500: (15000, 16500, True)}
+        starts = [0, 900, 11400, 15000]  # (a wake does not restamp it)
+        said = []
+        for at in list(range(60, 1201, 60)) + list(range(9060, 12601, 60)) + list(range(13860, 18001, 60)):
+            for e in [e for e in sorted(turns) if e <= at]:
+                self.turn(*turns.pop(e)[:2], mack=e != 14400)
+            if at == 9300:
+                self.sleep = [[T + 1500, T + 9000]]  # mac-vitals has it only now
+                SleepAndPause.pause(self, 9290)      # paused, never resumed; prompted at 11400
+            said.append((at, self.q(at, turn=max(s for s in starts if s <= at))))
+            if at == 12600:
+                self.goal("--end", "--sid", "S1", "--at", str(T + 12600), at=12606, me={})
+                self.goal("--reopen", "--sid", "S1", "--ended", str(T + 12600), at=13800, me={})
+        for (_, a), (at, b) in zip(said, said[1:]):
+            self.assertLessEqual(b["etr"], a["etr"], at)
+            self.assertGreaterEqual(b["over"], a["over"], at)
+        # 0-1230, 9030-9600, 11400-12600 and 13800-18000 were work (less the
+        # minute between the last look and each of his two prompts)
+        self.assertAlmostEqual(said[-1][1]["etr"], 200 - (1230 + 570 + 1200 + 4200 - 120) / 60, delta=0.2)
+
+    # ── scores ──
+
+    def test_every_estimate_is_scored_and_the_first_one_is_the_record(self):
+        self.est("X", 10)
+        self.est("X", 30, at=600, why="more to it")
+        self.est("X", 5, at=1770)
+        self.run_at("milestone", "--done", at=1800)
+        d = self.rows()[-1]
+        # (the last one was half a minute before the end: not scored)
+        self.assertEqual([(s["likely"], s["actual"]) for s in d["scores"]], [(10, 30), (30, 20)])
+        ms = {d["id"]: {**self.rows()[0], "status": "done", "end": d}}
+        self.assertEqual(AT.track_record(ms, self.me)[0], [d["scores"][0]])
+        out = self.run_at("stats", at=1900).stdout
+        self.assertIn("goal estimates: 1 goals; median actual/estimate x3.00, 0% within 2x, 0% under worst", out)
+
+    def test_the_track_record_is_the_tabs_own_from_three(self):
+        for n in range(2):
+            self.past(f"a {n}", 20, est=10)
+        for n in range(3):
+            self.past(f"b {n}", 10, est=10, sid="S2")
+        self.assertIn("every tab's 5 scored goals): median actual/estimate x1.00, 100% within 2x, 60% under worst",
+                      self.goal("--brief").stdout)
+        self.past("c", 20, est=10)
+        self.assertIn("this tab's 3 scored goals): median actual/estimate x2.00", self.goal("--brief").stdout)
+
+    def test_the_brief_fits_and_says_what_to_do(self):
+        b = self.goal("--brief").stdout
+        for x in ("agent-time goal \"<what", "--worst", "[sub]", "open goal: none", "track record: none yet",
+                  "review ", "2/3", "waiting on Mack"):
+            self.assertIn(x, b)
+        for n in range(7):
+            self.past("a very long goal name that goes on and on " * 2 + str(n), 25, est=20, at=-90000 + n)
+        self.est("the goal " * 13, 25, why="x")
+        b = self.goal("--brief", at=60).stdout
+        self.assertLessEqual(len(b), AT.GOAL_BRIEF_MAX + 1)
+        self.assertIn("20m->25m", b)
+        self.assertIn("~24m left", b)
+        self.assertIn("waiting on Mack", b)
+        self.assertEqual(len([x for x in self.rows() if x["ev"] == "m_start"]), 8)  # a brief writes nothing
+
+    # ── etr with and without one ──
+
+    def test_without_an_estimated_goal_etr_is_as_before(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1", win="@1")
+        a = self.q(600, extra=("--pct", "20"))
+        self.assertEqual((a["id"], a["kind"]), ("aJ", "prior"))
+        self.assertNotIn("goal", a)
+        self.assertEqual(self.q(600, extra=("--pct", "20", "--job")), a)
+        self.run_at("milestone", "build 1", at=0)
+        b = self.q(600, extra=("--pct", "20"))
+        self.assertEqual({k: v for k, v in b.items() if k != "basis"}, {k: v for k, v in a.items() if k != "basis"})
+
+    def test_a_goal_answers_for_the_main_agent_only_and_the_checkpoint_goes_on(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1", win="@1")
+        self.hook(ev="auto_open", id="aU", ts=10, level="unit", sid="S1", agent_id="k1", desc="", round=1)
+        want = self.q(600, extra=("--pct", "20", "--typed", "500"))["etr"]
+        self.est("X", 20)
+        e = self.q(600, extra=("--pct", "20", "--typed", "500"), log=True)
+        self.assertEqual((e["kind"], e["etr"]), ("goal", 10.0))
+        c = [x for x in self.events() if x["ev"] == "etr"]
+        self.assertEqual(len(c), 1)
+        self.assertEqual((c[0]["id"], c[0]["goal"], c[0]["typed"]), ("aJ", e["id"], 500))
+        self.assertAlmostEqual(c[0]["pred"], want, delta=0.06)  # the formula's, never the goal's
+        self.assertEqual(self.q(600, extra=("--job",))["id"], "aJ")
+        self.assertEqual(self.j("etr", "aJ", at=600, log=False)["id"], "aJ")
+        self.assertEqual(self.q(600, extra=("--agent-id", "k1"))["id"], "aU")
+        self.assertEqual(json.loads(self.run_at("etr", "--for", "X", "--json", at=600, log=False).stdout)["kind"],
+                         "milestone")
+
+    def test_a_goal_answers_with_no_job_open(self):
+        self.est("X", 20)
+        r = self.run_at("etr", "--json", *self.WHO, at=60, me={}, log=True)
+        self.assertEqual((json.loads(r.stdout)["etr"], r.stderr), (19.0, ""))
+
+    def test_a_report_is_answered_before_its_checkpoint_is_written(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1", win="@1")
+        self.est("X", 20)
+        e = self.q(60, log=True, extra=("--pct", "20"), extra_env={"AGENT_TIME_SYNC": None})
+        self.assertEqual(e["etr"], 19.0)
+        for _ in range(200):
+            c = [x for x in self.events() if x["ev"] == "etr"]
+            if c:
+                break
+            time.sleep(0.05)
+        self.assertEqual([x.get("goal") for x in c], [e["id"]])
+
+    def test_a_goal_that_cannot_be_measured_says_so(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", win="@1")
+        a = self.j("etr", "--win", "@1", at=60, me={}, log=False)
+        self.assertNotIn("goal_error", a)
+        self.seed({"ev": "m_start", "id": "m1", "ts": T, "name": "b", "series": "b", "sid": 5, "win": "@1"},
+                  {"ev": "m_est", "id": "m1", "ts": T, "likely": 9, "worst": 9})
+        b = self.j("etr", "--win", "@1", at=60, me={}, log=True)
+        self.assertEqual((b["id"], b["goal_error"], b["etr"]), ("aJ", True, a["etr"]))
+        self.assertEqual(len([x for x in self.events() if x["ev"] == "etr"]), 1)
+
+    def test_a_jobs_answer_says_when_it_opened(self):
+        self.hook(ev="auto_open", id="aJ", ts=30, level="job", sid="S1", win="@1")
+        self.hook(ev="auto_open", id="aU", ts=40, level="unit", sid="S1", agent_id="k1", desc="", round=1)
+        self.assertEqual(self.q(600)["job_at"], T + 30)
+        self.assertNotIn("job_at", self.q(600, extra=("--agent-id", "k1")))
+        self.est("X", 20, at=60)
+        self.assertNotIn("job_at", self.q(600))
+
+    def test_a_bare_goal_answer_never_opens_the_task_log(self):
+        self.est("X", 20)
+        os.mkfifo(os.path.join(self.state, "tasks.jsonl"))  # (reading it would hang)
+        self.assertEqual(self.q(60)["etr"], 19.0)
+
+    def test_another_session_on_a_reused_window_has_no_goal(self):
+        self.est("X", 20)
+        self.hook(ev="auto_open", id="aN", ts=0, level="job", sid="S9", win="@1")
+        e = self.j("etr", "--sid", "S9", "--win", "@1", at=60, me={}, log=False)
+        self.assertEqual(e["id"], "aN")
+        # the same session in another window keeps it, its running turn counted
+        self.turn(0, 300)
+        e = self.j("etr", "--sid", "S1", "--win", "@5", "--turn-start", str(T + 900), at=960, me={}, log=False)
+        self.assertEqual(e["etr"], 14.0)
+
+    def test_a_damaged_log_crashes_no_reader_and_loses_no_new_row(self):
+        self.hook(ev="auto_open", id="aJ", ts=0, level="job", sid="S1", win="@1")
+        start = {"ev": "m_start", "id": "m1", "ts": T, "name": "b 1", "series": "b", "sid": "S1", "win": "@1"}
+        self.seed({**start, "id": "../../x", "ts": T - 9}, {"ev": "m_est", "id": "../../x", "ts": T - 9, "likely": 9, "worst": 9},
+                  {"ev": "m_done", "id": "../../x", "ts": T - 8, "active_s": "?", "scores": [3, {"likely": "a"}, {}]},
+                  start, {"ev": "m_est", "id": "m1", "ts": T}, {"ev": "m_est", "id": "m1", "ts": T, "likely": True, "worst": 5},
+                  {"ev": "m_est", "id": "m1", "ts": float("nan"), "likely": 5, "worst": 5},
+                  {"ev": "m_est", "id": "m1", "ts": T, "likely": 10 ** 400, "worst": 5},
+                  {"ev": "m_est", "id": "m9", "ts": T, "likely": 5, "worst": 5}, {"ev": "m_keep", "id": None, "ts": T},
+                  {"ev": "m_reopen", "id": "m1", "ts": T}, {"ev": "m_reopen", "id": "../../x", "ts": T})
+        self.assertEqual(self.q(60)["id"], "aJ")  # no usable estimate: no goal
+        for args in ((), ("--brief",), ("--json",)):
+            self.assertNotIn("Traceback", self.goal(*args, at=60).stderr)
+        self.run_at("stats", at=60)
+        self.run_at("milestone", "--list", at=60)
+        with open(os.path.join(self.state, "milestones.jsonl"), "a") as f:
+            f.write('{"ev": "m_est", "id": "m1", "li')  # cut off mid-write
+        self.est("b 1", 20, at=60)
+        self.assertEqual(self.q(120)["etr"], 19.0)
+        # its record of what was seen is damaged: the logs alone, no crash
+        for text in ("{", "[]", '{"work": [[1]], "sleep": 3}'):
+            with open(os.path.join(self.state, "goal-seen", "m1.json"), "w") as f:
+                f.write(text)
+            self.assertEqual(self.q(180)["etr"], 18.0)
+
+    def test_parallel_commands_leave_one_goal_open(self):
+        env = {**os.environ, "HOME": self.home, "AGENT_TIME_DIR": self.state, "AGENT_PROGRESS_LOG": self.plog,
+               "AGENT_PROGRESS_COMPLIANCE": self.clog, "AGENT_TIME_NOW": str(T), "AGENT_TIME_SLEEP": "",
+               "AGENT_TIME_SELF": json.dumps(self.me), "AGENT_TIME_WINDOWS": "",
+               "AGENT_TIME_PAUSE_LOG": os.path.join(self.tmp.name, "nolog")}
+        ps = [subprocess.Popen([sys.executable, "-I", BIN, "goal", f"g {'abcdef'[n]}", "--step", "a=5", "--worst", "9"],
+                               env=env, stdout=subprocess.DEVNULL) for n in range(6)]
+        self.assertEqual([p.wait(60) for p in ps], [0] * 6)
+        ev = [x["ev"] for x in self.rows()]
+        self.assertEqual((ev.count("m_start"), ev.count("m_est"), ev.count("m_done")), (6, 6, 5))
 
 
 class StalePct(Base):
