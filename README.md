@@ -31,7 +31,7 @@ fork, adapt, and steal patterns. Don't blindly apply this to your machine.
 - **Terminal**: [WezTerm](https://wezfurlong.org/wezterm/) primarily, iTerm2 fallback
 - **Window management** (macOS): [yabai](https://github.com/koekeishiya/yabai) + [Karabiner-Elements](https://karabiner-elements.pqrs.org/) (fires the binds declared in an [skhd](https://github.com/koekeishiya/skhd)-format file) + [Hammerspoon](https://www.hammerspoon.org/)
 - **Secrets**: [age](https://age-encryption.org/) for whole-file encryption, [1Password](https://1password.com/) `op://` templates for rotatable tokens
-- **Git**: [delta](https://github.com/dandavison/delta) pager, SSH commit signing via 1Password agent
+- **Git**: [delta](https://github.com/dandavison/delta) pager, SSH commit signing with a key file of the machine's own
 - **Bootstrap**: `chezmoi init --apply` plus a handful of `run_once_after_*` scripts
 - **Brewfile**: ~400 entries spanning taps, brews, casks, vscode extensions, cargo, and uv. For the live breakdown: `awk '/^(tap|brew|cask|vscode|cargo|uv) /{print $1}' Brewfile.tmpl | sort | uniq -c`
 
@@ -75,9 +75,8 @@ chezmoi init --apply https://github.com/mackhaymond/dotfiles.git
 ```
 
 `chezmoi init` will prompt for: name, email, GitHub username. Answers are
-saved to `~/.config/chezmoi/chezmoi.toml` and reused. The git commit
-signing key is pulled from 1Password automatically (no prompt) — see the
-[Secrets](#secrets) section.
+saved to `~/.config/chezmoi/chezmoi.toml` and reused. Git also
+needs a GitHub key made once per machine — see [GitHub key](#github-key).
 
 `--apply` will:
 - Render all templates and copy files into `~`
@@ -240,7 +239,6 @@ Hybrid approach with two patterns:
 |---|---|
 | `~/.tmate.conf` | `op://Developer/tmate-api-key/credential` |
 | `~/.config/raycast/config.json` | `op://Developer/raycast-access-token/credential` |
-| `~/.gitconfig` (just the `signingkey` field) | `op://Personal/Github SSH Key/public_key` |
 
 Templates contain only `{{ onepasswordRead "..." }}` placeholders — never
 the literal token. Rotation is "edit in 1Password → `chezmoi apply`."
@@ -248,8 +246,22 @@ the literal token. Rotation is "edit in 1Password → `chezmoi apply`."
 The age private key is backed up in 1Password as a Secure Note. Lose the
 key without the backup and every age-encrypted file becomes unrecoverable.
 
-SSH keys are managed by 1Password's SSH agent; the public side is in
-`.gitconfig` for commit signing. No SSH private keys are tracked.
+SSH keys for servers are in 1Password's SSH agent. No SSH private keys are
+tracked.
+
+### GitHub key
+
+Commits are signed, and GitHub is reached, with `~/.ssh/github_ed25519`: a
+file, so neither asks for anything, agents included. It is never tracked
+(`.chezmoiignore`). On a new machine, until it exists, commits fail and
+GitHub is reached through 1Password's agent:
+
+```sh
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/github_ed25519 -C "mackhaymond github $(hostname -s)"
+```
+
+Add the `.pub` at <https://github.com/settings/ssh/new> twice: as an
+Authentication Key and as a Signing Key.
 
 ---
 

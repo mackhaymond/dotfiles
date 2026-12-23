@@ -1,12 +1,7 @@
 [user]
 	email = {{ .email }}
 	name = {{ .name }}
-{{- /* A Mac with its own GitHub key file signs with that, without 1Password. */}}
-{{- if (stat (joinPath .chezmoi.homeDir ".ssh/github_ed25519")) }}
 	signingkey = {{ .chezmoi.homeDir }}/.ssh/github_ed25519.pub
-{{- else }}
-	signingkey = {{ onepasswordRead "op://Developer/Github SSH Key/public_key" }}
-{{- end }}
 {{- if eq .chezmoi.os "darwin" }}
 [difftool "sourcetree"]
 	cmd = opendiff \"$LOCAL\" \"$REMOTE\"
@@ -40,12 +35,6 @@
 [gpg]
 	format = ssh
 [gpg "ssh"]
-{{- if (stat (joinPath .chezmoi.homeDir ".ssh/github_ed25519")) }}
-	program = {{ if eq .chezmoi.os "darwin" }}/usr/bin/ssh-keygen{{ else }}ssh-keygen{{ end }}
-{{- else if eq .chezmoi.os "darwin" }}
-	program = /Applications/1Password.app/Contents/MacOS/op-ssh-sign
-{{- else if eq .chezmoi.os "linux" }}
-	program = /opt/1Password/op-ssh-sign
-{{- end }}
+	program = /usr/bin/ssh-keygen
 [push]
         autoSetupRemote = true

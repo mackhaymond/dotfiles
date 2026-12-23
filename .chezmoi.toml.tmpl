@@ -1,6 +1,6 @@
 {{- /* User identity. promptStringOnce preserves values across re-init. */ -}}
-{{- /* signing_key is NOT prompted - it's pulled from 1Password at apply time
-       in private_dot_gitconfig.tmpl. See OPERATIONS.md for the rationale. */ -}}
+{{- /* The git signing key is NOT prompted - it is ~/.ssh/github_ed25519, made
+       once per machine (README.md, "GitHub key"). */ -}}
 {{- $name := promptStringOnce . "name" "Your full name" -}}
 {{- $email := promptStringOnce . "email" "you@example.com" -}}
 {{- $github := promptStringOnce . "github_username" "your-github-handle" -}}
