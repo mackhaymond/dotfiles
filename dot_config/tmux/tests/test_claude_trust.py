@@ -28,12 +28,12 @@ class ClaudeTrust(unittest.TestCase):
         self.cfg.write_text(json.dumps(data, ensure_ascii=False))
         self.cfg.chmod(0o600)
 
-    def run_in(self, d):
+    def run_in(self, d, what="stderr"):
         r = subprocess.run([str(BIN)], cwd=d, env=dict(os.environ, CLAUDE_CONFIG_DIR=str(self.cfg.parent)),
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(list(self.cfg.parent.glob(".claude.json.trust-*")), [])
-        return r.stderr
+        return getattr(r, what)
 
     def trusted(self):
         p = json.loads(self.cfg.read_text())["projects"]
@@ -49,7 +49,7 @@ class ClaudeTrust(unittest.TestCase):
     def test_a_plain_folder_and_the_rest_of_the_file(self):
         d = self.root / "plain"
         d.mkdir()
-        self.run_in(d)
+        self.assertEqual(self.run_in(d, "stdout"), "marked\n")
         self.assertEqual(self.trusted(), {str(d)})
         data = json.loads(self.cfg.read_text())
         self.assertEqual((data["numStartups"], data["note"], data["projects"]["/old"]), (3, "é", {"allowedTools": ["x"]}))
@@ -75,7 +75,7 @@ class ClaudeTrust(unittest.TestCase):
         a = self.repo("a")
         self.run_in(a)
         before = self.cfg.stat()
-        self.run_in(a)
+        self.assertEqual(self.run_in(a, "stdout"), "")
         self.assertEqual((self.cfg.stat().st_ino, self.cfg.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
 
     def test_a_held_lock_or_a_bad_file_never_fails_or_writes(self):

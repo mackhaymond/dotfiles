@@ -16,7 +16,9 @@ key on: DIR, its repo's root, and the main repo's root.
 Nothing is written when they are marked already (the usual case, ~40 ms).
 Else under Claude's own lock (proper-lockfile: mkdir FILE.lock), re-read, one
 atomic replace, mode kept. Never blocks or fails a launch: any trouble exits 0
-with a word on stderr, and at worst Claude asks.
+with a word on stderr, and at worst Claude asks. Prints "marked" when it wrote:
+a Claude already running reads the file again within about a second (harness-modes
+waits for that before a /cd).
 
 FILE: $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json
 (abby copies that one's trust at each launch).
@@ -93,6 +95,7 @@ def trust(path, keys):
         os.chmod(tmp, os.stat(path).st_mode & 0o777)
         os.replace(tmp, path)
         tmp = None
+        print("marked")
     finally:
         if tmp:
             os.unlink(tmp)
