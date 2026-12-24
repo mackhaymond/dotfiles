@@ -21,11 +21,13 @@ project's memory/ is a link to the one under ~/.claude/projects. Abby
 sessions recorded in ~/.claude/projects before the split move over on
 launch once their process has exited.
 
-Models (from GET /v1/models, 2026-11-09):
-  abliterated-model-large-v2     1M ctx, text only,   $3/$5 per Mtok  (default)
-  abliterated-model-large-flash  1M ctx, text+image,  $1/$2           (haiku/background slot)
-  abliterated-model-large        1M ctx, text only,   $3/$5
-  abliterated-model              256K ctx, text+image, $1/$3
+Models (from GET /v1/models, 2026-12-24):
+  abliterated-model-large-v2        1M ctx, text only,   $3/$5 per Mtok  (default)
+  arlen-1                           1M ctx, text+image,  $3/$10
+  abliterated-model-large-flash-v2  1M ctx, text+image,  $1/$2           (haiku/background slot)
+  abliterated-model                 256K ctx, text+image, $1/$3
+Still served, not in the picker: abliterated-model-large-flash (v2 costs the
+same) and abliterated-model-large (deprecated).
 The 1M ones carry Claude Code's "[1m]" suffix (stripped before sending) so
 it sizes their window right; CLAUDE_CODE_MAX_CONTEXT_TOKENS covers the 256K
 one. Auto-compact defaults to 400K (see AUTO_COMPACT_WINDOW).
@@ -61,7 +63,8 @@ KEY_CMD = ["security", "find-generic-password", "-a", USER,
            "-s", "abliteration-api-key", "-w"]
 
 MAIN = "abliterated-model-large-v2[1m]"
-FAST = "abliterated-model-large-flash[1m]"
+NEWEST = "arlen-1[1m]"
+FAST = "abliterated-model-large-flash-v2[1m]"
 AUTO_COMPACT_WINDOW = 400_000  # 1M models: compact at ~400K, not ~1M
 
 UPSTREAM = "https://api.abliteration.ai"
@@ -92,7 +95,8 @@ GATEWAY_ENV = {
     # mode's check had no usable answer"). Marking these models as accepting
     # disabled thinking makes stage 1 one ~2s call with thinking off (on Large
     # v2 that means low effort, hidden trace). Measured through a proxy.
-    "CLAUDE_CODE_MODEL_CAPABILITIES": "abliterated-model*=-rejects_disabled_thinking",
+    # "a*": abliterated-model… and arlen-… in one pattern.
+    "CLAUDE_CODE_MODEL_CAPABILITIES": "a*=-rejects_disabled_thinking",
     # Z.ai's recommended Claude Code setting for GLM (slow serving at peak).
     "API_TIMEOUT_MS": "3000000",
 }
@@ -247,10 +251,10 @@ PICKER = {
     "options": [
         {"model": MAIN, "label": "Large v2",
          "description": "GLM-5.3 · 1M ctx · text only · $3/$5 per Mtok · best for coding"},
-        {"model": FAST, "label": "Large Flash",
-         "description": "1M ctx · images · $1/$2 · fast and cheap"},
-        {"model": "abliterated-model-large[1m]", "label": "Large",
-         "description": "1M ctx · text only · $3/$5 · previous large"},
+        {"model": NEWEST, "label": "Arlen 1",
+         "description": "Kimi K3.1 Pro · 1M ctx · images · $3/$10 · newest"},
+        {"model": FAST, "label": "Large Flash v2",
+         "description": "DeepSeek V4.1 Flash · 1M ctx · images · $1/$2 · fast and cheap"},
         {"model": "abliterated-model", "label": "Base",
          "description": "256K ctx · images · $1/$3"},
     ],
@@ -297,7 +301,7 @@ def write_text(path, text):
 
 
 def is_ab(model):
-    return isinstance(model, str) and model.startswith("abliterated-model")
+    return isinstance(model, str) and model.startswith(("abliterated-model", "arlen-"))
 
 
 def link_tree():

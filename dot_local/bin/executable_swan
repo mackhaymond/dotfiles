@@ -57,7 +57,7 @@ THINKING = {"thinking", "redacted_thinking"}
 UUID_REFS = ("parentUuid", "logicalParentUuid", "leafUuid", "sourceToolAssistantUUID")
 # Fields naming a model; any abby-backend value among them gets the new id.
 MODEL_KEYS = {"model", "requestedModel", "resolvedModel", "pickedEffortModel", "modelId"}
-ABBY_MODEL = re.compile(r"abliterat|glm", re.I)
+ABBY_MODEL = re.compile(r"abliterat|glm|arlen", re.I)
 FLAG = re.compile(r"abby|obliterated|abliterat|claude-abby", re.I)
 NOTE = re.compile(r"You are powered by the model (?!named )\S+?\.(?=\s|$|<|\")")
 # Base64 payloads (images, files): random letters, never meaningful hits.
