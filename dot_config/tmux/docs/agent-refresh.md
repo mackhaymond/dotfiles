@@ -55,7 +55,7 @@ All of these must hold:
    version, never retried on this version. The log says `(channel)`.
 6. Not on screen on any client.
 7. Nothing lives only in the process: no `ScheduleWakeup` still ahead, no cron
-   from the last 8 days that was not deleted, no running `Monitor`, no artifact
+   from the last 8 days that was not deleted (or that a later `CronList` no longer names), no running `Monitor`, no artifact
    watched for comments since the last 7 days (a resume brings most back, not
    all), and nothing
    out by `agent-bg-pending`'s detectors since the process start. They are

@@ -1647,6 +1647,19 @@ class Scan(unittest.TestCase):
         self.assertIn("cron", self.scan(cron(), tool("CronDelete", {"id": "aaaaaaaa"}, {"id": "aaaaaaaa"}, at(60))))
         self.assertIn("cron", self.scan(cron(), tool("CronDelete", {"id": "e80c30d4"}, None, at(60), error=True)))
         self.assertIn("cron", self.scan(cron(), gone, cron(120)))
+        # A CronList is what the process really holds.
+        listing = lambda jobs, ts=60, **kw: tool("CronList", {}, {"jobs": jobs}, at(ts), **kw)
+        self.assertEqual(self.scan(cron(), listing([])), "")
+        self.assertEqual(self.scan(cron(), listing([{"id": "aaaaaaaa"}])), "")
+        self.assertIn("cron", self.scan(cron(), listing([{"id": "e80c30d4"}])))
+        self.assertIn("cron", self.scan(cron(), listing([], error=True)))
+        self.assertIn("cron", self.scan(cron(), listing(None)))
+        self.assertIn("cron", self.scan(cron(), listing([{"name": "no id"}])))
+        self.assertIn("cron", self.scan(cron(), tool("CronList", {}, None, at(60))))
+        self.assertIn("cron", self.scan(listing([]), cron(120)))
+        # One made beside it, whose result came first, may not have been there yet.
+        [made, made_r], [asked, asked_r] = cron(), listing([])
+        self.assertIn("cron", self.scan([made, asked, made_r, asked_r]))
         # Whoever made it (an earlier process's is restored by --resume), 8 days.
         self.assertIn("cron", self.scan(cron(-5 * 86400)))
         self.assertEqual(self.scan(cron(-9 * 86400)), "")

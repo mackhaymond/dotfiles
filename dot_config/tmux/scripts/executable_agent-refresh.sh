@@ -321,7 +321,9 @@ squote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 #                   that id did not fail. Crons outlive a process (--resume
 #                   brings unexpired ones back), so one counts whoever made
 #                   it, for 8 days (they expire after 7), or while its next
-#                   fire is still ahead;
+#                   fire is still ahead. A resume does not bring all back: one
+#                   made before a CronList (toolUseResult.jobs) that does not
+#                   name it is gone;
 #   Monitor         toolUseResult.taskId, timeoutMs, persistent; over with a
 #                   <task-notification> for that id that carries a <status>
 #                   (one without is an event), a TaskStop of it, or its
@@ -382,9 +384,9 @@ def sessions(root=None):
 
 def scan(path, start, now):
     start, now = float(start), float(now)
-    KEYS = (b"\"ScheduleWakeup\"", b"\"CronCreate\"", b"\"CronDelete\"", b"\"Monitor\"", b"\"TaskStop\"",
+    KEYS = (b"\"ScheduleWakeup\"", b"\"CronCreate\"", b"\"CronDelete\"", b"\"CronList\"", b"\"Monitor\"", b"\"TaskStop\"",
             b"\"KillShell\"", b"\"ArtifactComments\"", b"\"liveSubscription\"", b"Artifact comment monitor for ")
-    NAMES = {"ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "TaskStop", "KillShell", "ArtifactComments"}
+    NAMES = {"ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "Monitor", "TaskStop", "KillShell", "ArtifactComments"}
     watches = {}          # artifact id -> epoch
     art = lambda url: url.rstrip("/").rsplit("/", 1)[-1] if isinstance(url, str) else "?"
     pending = {}          # tool_use id -> (name, input, epoch)
@@ -392,6 +394,7 @@ def scan(path, start, now):
     wake = 0.0
     model, skill, turn, switched = "", False, False, False
     crons, monitors = {}, {}
+    listed = {}           # tool_use id of a CronList -> the crons known when it was called
     notice = re.compile(r"<task-id>([^<]+)</task-id>")
 
     def notices(text):
@@ -409,6 +412,8 @@ def scan(path, start, now):
         if name in NAMES and isinstance(i, str) and i not in pending:
             pending[i] = (name, b.get("input") if isinstance(b.get("input"), dict) else {}, ts)
             pend_b.append(i.encode())
+            if name == "CronList":
+                listed[i] = set(crons)
 
     def result(b, tur):
         nonlocal wake
@@ -417,6 +422,7 @@ def scan(path, start, now):
             return
         name, inp, ts = pending.pop(i)
         pend_b.remove(i.encode())
+        known = listed.pop(i, set())
         if b.get("is_error"):
             return
         tur = tur if isinstance(tur, dict) else {}
@@ -439,6 +445,11 @@ def scan(path, start, now):
             crons[cid] = (ts, fire / 1000 if fire else None)
         elif name == "CronDelete":
             crons.pop(tur.get("id") or inp.get("id"), None)
+        elif name == "CronList":
+            jobs = tur.get("jobs")
+            if isinstance(jobs, list) and all(isinstance(j, dict) and j.get("id") for j in jobs):
+                for cid in known - {j["id"] for j in jobs}:
+                    crons.pop(cid, None)
         elif name == "Monitor":
             tid = tur.get("taskId")
             if not tid:
