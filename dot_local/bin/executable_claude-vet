@@ -12,9 +12,9 @@ WHOSE  A repository made after SINCE that came from an address that is not
        makes here. Whose it is, is noted when first seen.
 WHAT   Every tracked file under a `.claude` folder, and `.mcp.json`, at any
        depth, in any letter case. One that is not plainly harmless makes the
-       repository unread. Only git's index is read, never the files on disk:
-       what a stranger sends comes through git, and links or odd names lead
-       nowhere. Nothing is moved.
+       repository unread. Git's index says which files, so links and odd names
+       lead nowhere; both what git has and what is on disk counts. Nothing is
+       moved.
 THEN   claude-trust (every launch, every /cd) does not mark an unread one as
        trusted, and takes a mark away when a pull brought something new: Claude
        Code then asks, and runs nothing before the answer. A yes there is good
@@ -32,7 +32,8 @@ Not covered: `claude -p`, which runs a folder's hooks with no trust at all; a
 session already open in the repository while it pulls; a skill cloned into a
 project of his (it is only said); a folder that is no repository (a zip), or an
 archive with an old .git inside; a stranger's branch fetched into a repository
-of his; two branches of one open at once (Claude Code trusts them as one); the project's own code,
+of his; two branches of one open at once (Claude Code trusts them as one); one pulled
+into an empty repository whose remote became his before any launch; the project's own code,
 also a script that an allowed hook calls; its CLAUDE.md; other agents' folders.
 """
 import fcntl
@@ -40,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,13 +58,14 @@ SAFE_KEYS = {"$schema", "attribution", "includeCoAuthoredBy", "language"}
 SAFE_HEAD = re.compile(r"(?:name|description|title|version|author|license|argument-hint|globs|paths)[ \t]*:(?:[ \t].*)?$|#.*$|$")
 # The rest of a long value; one that looks like a key of its own is not.
 MORE_HEAD = re.compile(r"[ \t]+(?![\s\"'?{\[&*!]|[^\s:]+[ \t]*:(?:\s|$))")
+BLOCK_HEAD = re.compile(r":[ \t]+[|>][-+]?[ \t]*$")      # description: | and the text below it
 MAX_SHOWN = 500_000
-INLINE = re.compile(r"!\s*`|```+\s*!|~~~+\s*!")
+INLINE = re.compile(r"!\s*`|```\s*!|~~~\s*!")
 
 
 def git(d, *args, ok=(0,), stdin=b"", **env):
     keep = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    r = subprocess.run(["git", "-C", d, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args], input=stdin, capture_output=True, env={**keep, **env}, timeout=30)
+    r = subprocess.run(["git", "-C", d, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args], input=stdin, capture_output=True, env={**keep, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", **env}, timeout=30)
     if r.returncode not in ok:
         raise OSError("git %s: %s" % (args[0], r.stderr.decode(errors="replace").strip()[:200]))
     return r.stdout
@@ -138,7 +141,7 @@ def whose(common, seen=()):
     for url in urls:
         if not is_mine(url, seen):
             return url
-    return "an address git did not keep" if first and not urls else None
+    return "an address git did not keep" if not urls and (first.startswith("initial pull") or "FETCH_HEAD" in first) else None
 
 
 def is_empty(common):
@@ -214,15 +217,23 @@ def header_is_plain(text):
     lines = text.splitlines()
     if lines[0].strip() != "---":
         return False
-    inValue = False
+    inValue = inBlock = False
     for line in lines[1:]:
         if line.rstrip() == "---":
             return True
         if SAFE_HEAD.match(line):
-            inValue = inValue or line[:1].isalpha()
-        elif not (inValue and MORE_HEAD.match(line)):
+            if line[:1].isalpha():
+                inValue, inBlock = True, bool(BLOCK_HEAD.search(line))
+        elif not (inBlock and line[:1] == " ") and not (inValue and MORE_HEAD.match(line)):
             return False
     return False
+
+
+def text_of(body):
+    try:
+        return None if body is None else body.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def why(mode, rel, text):
@@ -236,6 +247,8 @@ def why(mode, rel, text):
         return "MCP servers: programs that Claude Code starts"
     if text is None:
         return "not text"
+    if len(text) > MAX_SHOWN:
+        return "too long to read"
     if name.endswith(".md"):
         if not header_is_plain(text):
             return "its header sets more than a name and a description"
@@ -278,7 +291,9 @@ class Repo:
         if self.came is None:
             return
         # A stranger's skill cloned into some .claude: all of it is what Claude Code reads.
-        inside = ".claude" in [p.casefold() for p in self.top.split("/")]
+        # (Not a worktree that Claude Code made in its own main repository's .claude.)
+        main = os.path.dirname(self.common) if os.path.basename(self.common) == ".git" else self.top
+        inside = ".claude" in [p.casefold() for p in (main if self.top.startswith(main + "/") else self.top).split("/")]
         rows = []
         everything = git(self.top, "ls-files", "-s", "-z")
         for row in everything.split(b"\0"):
@@ -289,16 +304,27 @@ class Repo:
                 parts = [p.casefold() for p in rel.split("/")]
                 if inside or ".claude" in parts or parts[-1] == ".mcp.json":
                     rows.append((mode, sha, rel, row))
-        texts = self.texts([sha for mode, sha, *_ in rows if mode.startswith("100")])
+        blobs = self.blobs([sha for mode, sha, *_ in rows if mode.startswith("100")])
         changed = self.changed([rel for _, _, rel, _ in rows])
-        self.files = [(rel, "not the same on disk as in git (%s in .gitattributes)" % changed[rel] if rel in changed else why(mode, rel, texts.get(sha)), mode, sha) for mode, sha, rel, _ in rows]
+        self.files, self.disk = [], {}
+        for mode, sha, rel, _ in rows:
+            body = blobs.get(sha)
+            reason = why(mode, rel, text_of(body))
+            if mode.startswith("100"):
+                here = self.on_disk(rel)
+                if here is not None and here != body:
+                    self.disk[rel] = here
+                    reason = why(mode, rel, text_of(here)) or reason
+            if rel in changed:
+                reason = "not the same on disk as in git (%s in .gitattributes)" % changed[rel]
+            self.files.append((rel, reason, mode, sha))
         self.risky = [f for f in self.files if f[1]]
         # Behind a link stands some other file of the repository: then any change counts.
         content = everything if any(mode == "120000" for mode, *_ in rows) else b"\0".join(row for *_, row in rows)
-        self.digest = hashlib.sha256(content + repr(sorted(changed.items())).encode("utf-8", "surrogateescape")).hexdigest()
+        self.digest = hashlib.sha256(content + repr((sorted(changed.items()), sorted(self.disk.items()))).encode("utf-8", "surrogateescape")).hexdigest()
 
-    def texts(self, shas):
-        """Blob -> its text, None when it is not text. One git for all."""
+    def blobs(self, shas):
+        """Name -> content. One git for all."""
         found = {}
         if not shas:
             return found
@@ -308,12 +334,17 @@ class Repo:
             _, kind, size = out[at:end].decode().split()
             if kind != "blob":
                 raise OSError("%s is no file" % sha)
-            body, at = out[end + 1:end + 1 + int(size)], end + 2 + int(size)
-            try:
-                found[sha] = body.decode("utf-8")
-            except UnicodeDecodeError:
-                found[sha] = None
+            found[sha], at = out[end + 1:end + 1 + int(size)], end + 2 + int(size)
         return found
+
+    def on_disk(self, rel):
+        """What is there now: an edit, or what git once wrote in another encoding. None when no plain file is."""
+        try:
+            fd = os.open(os.path.join(self.top, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            return f.read(MAX_SHOWN * 4 + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else None
 
     def changed(self, names):
         """The files that git rewrites as it checks them out, and by what."""
@@ -347,6 +378,9 @@ def show(repo):
         if mode == "160000":
             continue
         body = git(repo.top, "cat-file", "blob", sha)
+        if rel in repo.disk:
+            print("  (as it is on disk, which is not what git has: edited here, or written by git in another form)")
+            body = repo.disk[rel]
         if len(body) > MAX_SHOWN:
             whole = False
             print("  too long to read here (%d bytes): git cat-file blob %s" % (len(body), sha))
@@ -363,7 +397,10 @@ def show(repo):
 def drop(repo):
     names = [rel.encode("utf-8", "surrogateescape") for rel, *_ in repo.risky]
     # git's own rm: it does not reach through links, and refuses what was edited here.
-    git(repo.top, "rm", "-q", "-r", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=b"\0".join(names), GIT_LITERAL_PATHSPECS="1")
+    try:
+        git(repo.top, "rm", "-q", "-r", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=b"\0".join(names), GIT_LITERAL_PATHSPECS="1")
+    except OSError as e:
+        raise OSError("nothing was deleted (%s). A file that differs from git's may hold an edit of Mack's: look with claude-vet show. If it holds none, `git restore` it and drop again." % e)
     after = Repo(repo.top)
     print("claude-vet: deleted %d (git rm; `git status` shows them). %s" % (len(names), "Nothing else could run." if after.is_read() else "More is left:\n" + "\n".join(after.lines())))
 

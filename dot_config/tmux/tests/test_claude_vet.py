@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -175,6 +176,48 @@ class Vet(unittest.TestCase):
         c = self.clone(d)
         self.assertIn("not the same on disk", self.said)
         self.assertTrue(self.launch(c)[0])
+        self.sh("git", "rm", "-q", ".gitattributes", cwd=d)     # what it wrote stays
+        self.sh("git", "commit", "-qm", "y", cwd=d)
+        self.assertIn("not trusted", self.sh("git", "pull", "-q", cwd=c).stderr)
+        self.assertTrue(self.launch(c)[0])
+        self.assertIn("hooks: 1", self.vet("show", c).stdout)
+        if self.vet("drop", c, ok=False).returncode:            # git may take it for an edit
+            self.sh("git", "restore", ".claude", cwd=c)
+            self.assertEqual(self.launch(c), (False, ""))
+        else:
+            self.assertEqual(self.launch(c), (False, ""))
+
+    def test_an_edit_of_his_is_never_dropped(self):
+        c = self.clone(self.theirs({".claude/x.sh": "x"}))
+        (c / ".claude/x.sh").write_text("his")
+        r = self.vet("drop", c, ok=False)
+        self.assertEqual((r.returncode, (c / ".claude/x.sh").read_text()), (1, "his"))
+        self.assertIn("nothing was deleted", r.stderr)
+
+    def test_a_slow_file(self):
+        c = self.clone(self.theirs({".claude/a.md": "~" * 200_000 + " " * 200_000, ".claude/b.md": "~~~" + " " * 400_000 + "x", ".claude/c.md": "---\nname: a\n" + " " * 400_000 + "\n---\n"}))
+        t = time.monotonic()
+        self.launch(c)
+        self.assertLess(time.monotonic() - t, 3)
+
+    def test_a_worktree_in_its_own_dot_claude(self):
+        c = self.clone(self.theirs({"a.py": "1"}))
+        self.sh("git", "worktree", "add", "-q", ".claude/worktrees/w", cwd=c)
+        self.assertEqual(self.launch(c / ".claude/worktrees/w"), (False, ""))
+        self.assertTrue(self.marked(c))
+
+    def test_his_with_a_forgotten_beginning(self):
+        mine = self.root / "mine"
+        self.sh("git", "init", "-q", mine)
+        self.put(mine, {".claude/settings.json": HOOK})
+        (mine / ".git/logs/HEAD").write_text("0 1 x <x> 1 +0000\tcommit: later\n")
+        self.assertEqual(self.launch(mine), (False, ""))
+
+    def test_a_broken_abby_file_stops_nothing(self):
+        c = self.clone(self.theirs({".claude/settings.json": HOOK}))
+        (self.home / ".claude-abby").mkdir()
+        (self.home / ".claude-abby/.claude.json").write_text("{")
+        self.assertTrue(self.launch(c)[0])
 
     def test_git_runs_nothing_of_the_repository(self):
         c = self.clone(self.theirs({".claude/settings.json": HOOK}))
@@ -340,7 +383,7 @@ class Vet(unittest.TestCase):
         self.assertEqual(self.launch(new), (False, ""))
         self.put(new, {".claude/settings.json": HOOK})
         self.assertEqual(self.launch(new), (False, ""))
-        c = self.clone(self.theirs({".claude/settings.json": '{"language": "x"}', ".claude/skills/a/SKILL.md": "---\nname: a\ndescription: >\n  hi\n---\nhi"}), to="h")
+        c = self.clone(self.theirs({".claude/settings.json": '{"language": "x"}', ".claude/skills/a/SKILL.md": "---\nname: a\ndescription: >\n  hi\n  Triggers: a, b\n---\nhi"}), to="h")
         self.assertEqual((self.said, self.launch(c)), ("", (False, "")))
         old = self.theirs({".claude/settings.json": HOOK}, "old")
         self.env["CLAUDE_VET_SINCE"] = "99999999999"

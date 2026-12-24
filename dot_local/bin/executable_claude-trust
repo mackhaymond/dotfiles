@@ -95,7 +95,9 @@ def trust(path, keys, isTrusted=True):
         except FileExistsError:
             try:
                 if time.time() - os.stat(lock).st_mtime > 30:
-                    os.rmdir(lock)
+                    old = "%s.dead-%d" % (lock, os.getpid())
+                    os.rename(lock, old)
+                    os.rmdir(old)
                     continue
             except FileNotFoundError:
                 continue
@@ -118,7 +120,10 @@ def trust(path, keys, isTrusted=True):
     finally:
         if tmp:
             os.unlink(tmp)
-        os.rmdir(lock)
+        try:
+            os.rmdir(lock)
+        except FileNotFoundError:
+            pass
 
 
 def vet():
@@ -153,8 +158,10 @@ def main(argv):
     try:
         # abby carries over what its own file trusts.
         for p in {path, os.path.join(home, ".claude.json"), os.path.join(home, ".claude-abby/.claude.json")}:
-            if os.path.exists(p):
+            try:
                 trust(p, keys, False)
+            except (FileNotFoundError, ValueError):
+                pass            # no file, or a broken one: it trusts nothing
     except Exception as e:
         print("claude-trust: Claude must not start here now, its old trust could not be taken away (%s). Try again." % e, file=sys.stderr)
         return 3

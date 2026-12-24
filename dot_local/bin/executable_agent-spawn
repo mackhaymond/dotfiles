@@ -2402,7 +2402,9 @@ def cmd_spawn(a, mode="async"):
             r = subprocess.run([os.path.join(HOME, ".local/bin/claude-trust"), d], stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=10,
                                env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
-        except (OSError, subprocess.SubprocessError):
+        except subprocess.TimeoutExpired:
+            raise Fail(EXIT_ERR, "claude-trust did not answer in 10 s: whether %s is safe to open is not known" % d)
+        except OSError:
             r = None
         if r and r.returncode in (3, 4):    # a stranger's clone nobody has read (claude-vet)
             raise Fail(EXIT_ERR, r.stderr.strip())
