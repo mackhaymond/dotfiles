@@ -152,6 +152,7 @@ Panes & more	⌃S ⌃S	Save the layout now	prefix	C-s	resurrect
 Panes & more	⌃S r	Reload the tmux config	prefix	r
 Panes & more	⌃S ?	This key help	prefix	?	type to filter
 Panes & more	⌃S ⏎	tmux-fzf: commands, windows, panes…			tmux-fzf (⌃S ⌃M)
+Panes & more	?	Ask Claude for a command (empty prompt)			zsh · qmark
 Panes & more	⌘Q	Quit WezTerm: press it 5× quickly			WezTerm · a toast counts the presses
 Panes & more	⌘N	Off: no new WezTerm window			WezTerm
 Panes & more	⌘M	Minimize, but never a pinned window			pinned apps and browsers (Karabiner)

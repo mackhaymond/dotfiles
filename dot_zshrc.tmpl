@@ -192,7 +192,12 @@ ghce() { _load_gh_copilot; ghce "$@"; }
 # AGENT_PTY is set by tmux-pty-mcp on agent shell windows — skip atuin there
 # so agent-run commands never enter shell history.
 . "$HOME/.atuin/bin/env"
-[[ -z "$AGENT_PTY" ]] && zsh-defer eval "$(atuin init zsh)"
+# --disable-ai: Atuin AI is gone from 18.25.0 on; ? is qmark's (below).
+[[ -z "$AGENT_PTY" ]] && zsh-defer eval "$(atuin init zsh --disable-ai)"
+
+# qmark: ? on an empty prompt opens a panel, say what you want, the command lands on the line
+# (~/code/projects/qmark; agent shells returned long before this)
+_cache_init qmark "qmark init zsh"
 
 # broot (defer)
 zsh-defer source "$HOME/.config/broot/launcher/bash/br"
