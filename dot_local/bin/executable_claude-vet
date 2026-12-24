@@ -201,7 +201,7 @@ def note(common, **changes):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = load()
+        data = {k: v for k, v in load().items() if os.path.exists(k)}
         data[common] = {**noted(common), **changes, "born": born(common)}
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE), prefix=".state-")
         with os.fdopen(fd, "w") as f:

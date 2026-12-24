@@ -29,7 +29,7 @@ class ClaudeTrust(unittest.TestCase):
         self.cfg.chmod(0o600)
 
     def run_in(self, d, what="stderr"):
-        r = subprocess.run([str(BIN)], cwd=d, env=dict(os.environ, CLAUDE_CONFIG_DIR=str(self.cfg.parent)),
+        r = subprocess.run([str(BIN)], cwd=d, env=dict(os.environ, HOME=str(self.root), CLAUDE_CONFIG_DIR=str(self.cfg.parent)),
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(list(self.cfg.parent.glob(".claude.json.trust-*")), [])
