@@ -2,8 +2,12 @@
 # Copied by git into every new repository (init.templateDir in ~/.gitconfig).
 # Says when a stranger's repository brings what Claude Code would run: claude-vet
 # --help. After a clone or a new worktree (post-checkout, whose old commit is all
-# zeros) and a pull (post-merge, the same file). Never fails git.
+# zeros), a pull (post-merge) and a rebase (post-rewrite): one file, three names.
+# Never fails git.
 [ -x "$HOME/.local/bin/claude-vet" ] || exit 0
-case "$0:$1" in *post-checkout:*[!0]*) exit 0 ;; esac
+case "$0:$1" in
+*post-checkout:*[!0]*) exit 0 ;;
+*post-rewrite:amend) exit 0 ;;
+esac
 "$HOME/.local/bin/claude-vet" git-hook </dev/null || :
 exit 0

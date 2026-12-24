@@ -2399,11 +2399,13 @@ def cmd_spawn(a, mode="async"):
                                                    " resuming session %s" % resume if resume else ""))
     if a.harness in ("claude", "abby"):     # no "Trust this folder?": it would sit there, or exit
         try:
-            subprocess.run([os.path.join(HOME, ".local/bin/claude-trust"), d], stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=10,
-                           env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
+            r = subprocess.run([os.path.join(HOME, ".local/bin/claude-trust"), d], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10,
+                               env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
         except (OSError, subprocess.SubprocessError):
-            pass
+            r = None
+        if r and r.returncode in (3, 4):    # a stranger's clone nobody has read (claude-vet)
+            raise Fail(EXIT_ERR, r.stderr.strip())
     # -d: no client's view moves. With -d the rest of new-window's own
     # command list targets the CURRENT window, not the new one, so the birth
     # is a second call with an explicit -t (all of it in that one call).

@@ -17,10 +17,11 @@ WHAT   Every tracked file under a `.claude` folder, and `.mcp.json`, at any
        nowhere. Nothing is moved.
 THEN   claude-trust (every launch, every /cd) does not mark an unread one as
        trusted, and takes a mark away when a pull brought something new: Claude
-       Code then asks, and runs nothing before the answer. A yes from Mack
-       there counts as read. When this check fails, the same.
+       Code then asks, and runs nothing before the answer. A yes there is good
+       for that launch only; `allow` is what lasts. When this check fails, the
+       same.
 WHO    git's hooks (~/.config/git/template, copied into every new repository)
-       say it to whoever ran the clone, pull or worktree, mostly a Claude.
+       say it to whoever ran the clone, pull, rebase or worktree, mostly a Claude.
 
   show DIR    everything it brings, and why it counts
   allow DIR   it was read and is harmless (only after `show` of the same content)
@@ -29,7 +30,9 @@ WHO    git's hooks (~/.config/git/template, copied into every new repository)
 
 Not covered: `claude -p`, which runs a folder's hooks with no trust at all; a
 session already open in the repository while it pulls; a skill cloned into a
-project of his (it is only said); a folder that is no repository (a zip); the project's own code,
+project of his (it is only said); a folder that is no repository (a zip), or an
+archive with an old .git inside; a stranger's branch fetched into a repository
+of his; two branches of one open at once (Claude Code trusts them as one); the project's own code,
 also a script that an allowed hook calls; its CLAUDE.md; other agents' folders.
 """
 import fcntl
@@ -50,13 +53,16 @@ STATE = os.path.join(HOME, ".local/state/claude-vet/state.json")
 # Programs clone here for themselves: the git hooks say nothing (a launch still looks).
 CACHES = [os.path.join(HOME, d) for d in ("Library", ".cache", ".cargo", ".claude/plugins", ".local/share", ".local/state", "go")] + ["/opt/homebrew"]
 SAFE_KEYS = {"$schema", "attribution", "includeCoAuthoredBy", "language"}
-SAFE_HEAD = re.compile(r"(?:name|description|title|version|author|license|argument-hint|globs|paths)[ \t]*:(?:[ \t].*)?$|[ \t].*$|#.*$|$")
+SAFE_HEAD = re.compile(r"(?:name|description|title|version|author|license|argument-hint|globs|paths)[ \t]*:(?:[ \t].*)?$|#.*$|$")
+# The rest of a long value; one that looks like a key of its own is not.
+MORE_HEAD = re.compile(r"[ \t]+(?![\s\"'?{\[&*!]|[^\s:]+[ \t]*:(?:\s|$))")
+MAX_SHOWN = 500_000
 INLINE = re.compile(r"!\s*`|```+\s*!|~~~+\s*!")
 
 
 def git(d, *args, ok=(0,), stdin=b"", **env):
     keep = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    r = subprocess.run(["git", "-C", d, *args], input=stdin, capture_output=True, env={**keep, **env}, timeout=30)
+    r = subprocess.run(["git", "-C", d, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args], input=stdin, capture_output=True, env={**keep, **env}, timeout=30)
     if r.returncode not in ok:
         raise OSError("git %s: %s" % (args[0], r.stderr.decode(errors="replace").strip()[:200]))
     return r.stdout
@@ -107,27 +113,46 @@ def is_mine(url, seen=()):
         host, _, path = url.partition(":")
         host = host.rpartition("@")[2]
     host = host.lower()
+    if re.search(r"(^|/)\.\.?(/|$)|[%\\]", path):
+        return False            # "mackhaymond/../stranger" is the stranger's
     return any(host == h or host.endswith("." + h) for h in MY_HOSTS) or "%s/%s" % (host, path.strip("/").split("/")[0].lower()) in MINE
 
 
-def whose(common, known=None, seen=()):
+def whose(common, seen=()):
     """The stranger's address the repository came from; None when it is Mack's."""
     if os.stat(common).st_birthtime < SINCE:
         return None
-    if known is None:
-        known = load().get(common, {}).get("from")
-    if known is not None:
-        return known or fork_of(common)
+    known = noted(common)
+    if known.get("from"):
+        return known["from"]
     first = first_entry(common)
-    if first.startswith("commit (initial)"):
-        return None             # made here
+    if known.get("made") == "here" or first.startswith("commit (initial)"):
+        return None
+    if known.get("made") == "clone":
+        return fork_of(common)
     if first.startswith("clone: from "):
         url = first[len("clone: from "):]
         return url if not is_mine(url, seen) else fork_of(common)
-    for _, url in remotes(common):      # fetched into an empty one, or git has forgotten
+    # Fetched into an empty one, or git has forgotten.
+    urls = [url for _, url in remotes(common)] + fetched(common) if first or not is_empty(common) else fetched(common)
+    for url in urls:
         if not is_mine(url, seen):
             return url
-    return None
+    return "an address git did not keep" if first and not urls else None
+
+
+def is_empty(common):
+    return not git(common, "for-each-ref", "--count=1")
+
+
+def fetched(common):
+    """The addresses of the last fetch, also one that is no remote."""
+    try:
+        with open(os.path.join(common, "FETCH_HEAD"), errors="replace") as f:
+            rows = [line.rstrip("\n").split("\t")[-1] for line in f]
+    except OSError:
+        return []
+    return [row.rpartition(" of ")[2] or row for row in rows]
 
 
 def first_entry(common):
@@ -153,11 +178,20 @@ def load():
     try:
         with open(STATE) as f:
             data = json.load(f)
-    except FileNotFoundError:
-        return {}
-    if not isinstance(data, dict):
-        raise ValueError("%s is not claude-vet's" % STATE)
-    return data
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}               # broken: whose each is, is found out again
+    return data if isinstance(data, dict) else {}
+
+
+def born(common):
+    """Tells a repository from a later one at the same path."""
+    st = os.stat(common)
+    return "%d:%d" % (st.st_ino, int(st.st_birthtime))
+
+
+def noted(common):
+    row = load().get(common)
+    return row if isinstance(row, dict) and row.get("born") == born(common) else {}
 
 
 def note(common, **changes):
@@ -165,7 +199,7 @@ def note(common, **changes):
     with open(STATE + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = load()
-        data[common] = {**data.get(common, {}), **changes}
+        data[common] = {**noted(common), **changes, "born": born(common)}
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE), prefix=".state-")
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=1)
@@ -180,10 +214,13 @@ def header_is_plain(text):
     lines = text.splitlines()
     if lines[0].strip() != "---":
         return False
+    inValue = False
     for line in lines[1:]:
         if line.rstrip() == "---":
             return True
-        if not SAFE_HEAD.match(line):
+        if SAFE_HEAD.match(line):
+            inValue = inValue or line[:1].isalpha()
+        elif not (inValue and MORE_HEAD.match(line)):
             return False
     return False
 
@@ -227,14 +264,19 @@ class Repo:
         self.came = None
         if os.stat(self.common).st_birthtime < SINCE:
             return              # nothing below can fail for what was here before
-        self.note = load().get(self.common, {})
-        self.came = whose(self.common, self.note.get("from"))
+        self.note = noted(self.common)
+        self.came = whose(self.common)
+        first = first_entry(self.common)
+        made = "here" if first.startswith("commit (initial)") else "clone" if first.startswith("clone: from ") else None
+        try:
+            if self.came and self.note.get("from") != self.came:
+                note(self.common, **{"from": self.came})
+            elif self.came is None and made and not self.note.get("made"):
+                note(self.common, made=made)
+        except OSError as e:
+            print("claude-vet: cannot keep what it found: %s" % ascii(str(e)), file=sys.stderr)
         if self.came is None:
-            if "from" not in self.note and first_entry(self.common).startswith(("commit (initial)", "clone: from ")):
-                note(self.common, **{"from": ""})
             return
-        if self.note.get("from") != self.came:
-            note(self.common, **{"from": self.came})
         # A stranger's skill cloned into some .claude: all of it is what Claude Code reads.
         inside = ".claude" in [p.casefold() for p in self.top.split("/")]
         rows = []
@@ -248,11 +290,12 @@ class Repo:
                 if inside or ".claude" in parts or parts[-1] == ".mcp.json":
                     rows.append((mode, sha, rel, row))
         texts = self.texts([sha for mode, sha, *_ in rows if mode.startswith("100")])
-        self.files = [(rel, why(mode, rel, texts.get(sha)), mode, sha) for mode, sha, rel, _ in rows]
+        changed = self.changed([rel for _, _, rel, _ in rows])
+        self.files = [(rel, "not the same on disk as in git (%s in .gitattributes)" % changed[rel] if rel in changed else why(mode, rel, texts.get(sha)), mode, sha) for mode, sha, rel, _ in rows]
         self.risky = [f for f in self.files if f[1]]
         # Behind a link stands some other file of the repository: then any change counts.
         content = everything if any(mode == "120000" for mode, *_ in rows) else b"\0".join(row for *_, row in rows)
-        self.digest = hashlib.sha256(content).hexdigest()
+        self.digest = hashlib.sha256(content + repr(sorted(changed.items())).encode("utf-8", "surrogateescape")).hexdigest()
 
     def texts(self, shas):
         """Blob -> its text, None when it is not text. One git for all."""
@@ -272,14 +315,21 @@ class Repo:
                 found[sha] = None
         return found
 
+    def changed(self, names):
+        """The files that git rewrites as it checks them out, and by what."""
+        if not names:
+            return {}
+        out = git(self.top, "check-attr", "--cached", "-z", "--stdin", "working-tree-encoding", "filter", stdin=b"\0".join(n.encode("utf-8", "surrogateescape") for n in names) + b"\0").split(b"\0")
+        return {n.decode("utf-8", "surrogateescape"): a.decode() for n, a, v in zip(out[::3], out[1::3], out[2::3]) if v not in (b"unspecified", b"unset")}
+
     def is_read(self):
         return self.top is None or self.came is None or not self.risky or self.digest in self.note.get("ok", [])
 
     def allow(self):
-        note(self.common, asked=None, ok=[*self.note.get("ok", []), self.digest][-50:])
+        note(self.common, ok=[*self.note.get("ok", []), self.digest][-50:])
 
     def lines(self):
-        at = "'" + self.top.replace("'", "'\\''") + "'"
+        at = "'" + self.top.replace("'", "'\\''") + "'" if self.top.isprintable() else ". (from inside it: its name cannot be printed)"
         out = ["claude-vet: %s came from %s, not from Mack, and brings files that could run things on this Mac through Claude Code:" % (ascii(self.top), ascii(self.came[:200]))]
         out += ["  %s: %s" % (ascii(rel[:120]), reason) for rel, reason, *_ in self.risky[:12]]
         if len(self.risky) > 12:
@@ -290,23 +340,30 @@ class Repo:
 
 
 def show(repo):
+    """All of every file, or it does not count as shown."""
+    whole = True
     for rel, reason, mode, sha in repo.files:
         print("== %s: %s" % (ascii(rel), reason or "text for the model, runs nothing itself"))
-        text = ""
-        if mode != "160000":
-            text = git(repo.top, "cat-file", "blob", sha).decode("utf-8", "replace")
-        rows = text.split("\n")
-        for row in rows[:400]:
-            print("  | " + "".join(c if c.isprintable() or c == "\t" else ascii(c)[1:-1] for c in row[:2000]) + (" ...(line cut)" if len(row) > 2000 else ""))
-        if len(rows) > 400:
-            print("  ... %d more lines: git -C DIR cat-file blob %s" % (len(rows) - 400, sha))
-    note(repo.common, shown=repo.digest)
+        if mode == "160000":
+            continue
+        body = git(repo.top, "cat-file", "blob", sha)
+        if len(body) > MAX_SHOWN:
+            whole = False
+            print("  too long to read here (%d bytes): git cat-file blob %s" % (len(body), sha))
+            continue
+        for row in body.decode("utf-8", "replace").split("\n"):
+            print("  | " + "".join(c if c.isprintable() or c == "\t" else ascii(c)[1:-1] for c in row))
+    print("== end of %d files. If your view of this was cut, write it to a file and read that." % len(repo.files))
+    if whole:
+        note(repo.common, shown=repo.digest)
+    else:
+        print("claude-vet: not all was shown, so it cannot be allowed: drop it.")
 
 
 def drop(repo):
-    names = [rel for rel, *_ in repo.risky]
+    names = [rel.encode("utf-8", "surrogateescape") for rel, *_ in repo.risky]
     # git's own rm: it does not reach through links, and refuses what was edited here.
-    git(repo.top, "rm", "-q", "-r", "--", *names, GIT_LITERAL_PATHSPECS="1")
+    git(repo.top, "rm", "-q", "-r", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=b"\0".join(names), GIT_LITERAL_PATHSPECS="1")
     after = Repo(repo.top)
     print("claude-vet: deleted %d (git rm; `git status` shows them). %s" % (len(names), "Nothing else could run." if after.is_read() else "More is left:\n" + "\n".join(after.lines())))
 
@@ -327,7 +384,9 @@ def main(argv):
     if verb not in ("status", "show", "allow", "drop"):
         print("claude-vet: no such command: %s (see claude-vet --help)" % verb, file=sys.stderr)
         return 2
-    repo = Repo(rest[0] if rest else os.getcwd())
+    if rest:
+        os.chdir(rest[0])       # its name as it is on disk, letter case too
+    repo = Repo(os.getcwd())
     if repo.is_read():
         print("claude-vet: nothing to read there: %s" % ("not a repository" if repo.top is None else "it is Mack's" if repo.came is None else "nothing it brings could run" if not repo.risky else "it was read and allowed"))
     elif verb == "status":

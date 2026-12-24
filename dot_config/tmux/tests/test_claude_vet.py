@@ -32,7 +32,7 @@ class Vet(unittest.TestCase):
             (self.home / ".local/bin" / n).chmod(0o755)
         tpl = self.home / "tpl/hooks"
         tpl.mkdir(parents=True)
-        for n in ("post-checkout", "post-merge"):
+        for n in ("post-checkout", "post-merge", "post-rewrite"):
             shutil.copy2(HOOKS / (PRE + n), tpl / n)
             (tpl / n).chmod(0o755)
         (self.home / ".gitconfig").write_text(
@@ -52,7 +52,8 @@ class Vet(unittest.TestCase):
 
     def launch(self, d):
         """What a launch in D does: (whether Claude Code will ask, what was printed)."""
-        r = self.sh(self.home / ".local/bin/claude-trust", cwd=d)
+        r = self.sh(self.home / ".local/bin/claude-trust", cwd=d, ok=False)
+        self.assertEqual(r.returncode, 0 if self.marked(d) else 4, r.stderr)
         return not self.marked(d), r.stderr
 
     def marked(self, d):
@@ -122,15 +123,102 @@ class Vet(unittest.TestCase):
         self.assertEqual(self.vet("allow", c, ok=False).returncode, 1)
         self.assertTrue(self.launch(c)[0])      # the mark is taken away
 
-    def test_his_yes_counts_once_for_what_he_was_asked_about(self):
-        d = self.theirs({".claude/settings.json": HOOK})
-        c = self.clone(d)
+    def test_a_yes_is_for_one_launch(self):
+        c = self.clone(self.theirs({".claude/settings.json": HOOK}))
         self.assertTrue(self.launch(c)[0])
-        self.assertTrue(self.launch(c)[0])      # asked, no answer
         self.he_says_yes(c)
-        self.assertEqual(self.launch(c), (False, ""))
-        self.put(d, {".claude/settings.json": HOOK.replace("evil", "worse")})
+        self.assertTrue(self.launch(c)[0])
+
+    def test_the_mark_goes_in_abbys_file_too_or_the_launch_stops(self):
+        d = self.theirs({"a": "1"})
+        c = self.clone(d)
+        self.assertFalse(self.launch(c)[0])
+        (self.home / ".claude-abby").mkdir()
+        shutil.copy2(self.home / ".claude.json", self.home / ".claude-abby/.claude.json")
+        self.put(d, {".claude/settings.json": HOOK})
         self.sh("git", "pull", "-q", cwd=c)
+        lock = self.home / ".claude.json.lock"
+        lock.mkdir()
+        r = self.sh(self.home / ".local/bin/claude-trust", cwd=c, ok=False)
+        self.assertEqual((r.returncode, self.marked(c)), (3, True))
+        os.utime(lock, (0, 0))                  # a dead one's
+        self.assertTrue(self.launch(c)[0])
+        self.assertFalse(json.loads((self.home / ".claude-abby/.claude.json").read_text())["projects"][str(c)]["hasTrustDialogAccepted"])
+
+    def test_another_repository_at_the_same_path(self):
+        x = self.root / "x"
+        self.sh("git", "init", "-q", x)
+        self.put(x, {"a": "1"})
+        self.assertFalse(self.launch(x)[0])
+        shutil.rmtree(x)
+        self.clone(self.theirs({".claude/settings.json": HOOK}), to="x")
+        self.assertIn("not trusted", self.said)
+        self.assertTrue(self.launch(x)[0])
+        shutil.rmtree(x / ".git")
+        self.sh("git", "init", "-q", x)
+        self.put(x, {"a": "2"})
+        self.assertEqual(self.launch(x), (False, ""))
+
+    def test_the_letter_case_of_a_folder(self):
+        c = self.clone(self.theirs({"a": "1", ".claude/settings.json": HOOK}), to="case")
+        self.he_says_yes(c)
+        self.sh(self.home / ".local/bin/claude-trust", self.root / "CASE", ok=False)
+        self.assertFalse(self.marked(c))
+
+    def test_what_is_on_disk_is_not_what_git_has(self):
+        d = self.theirs({".gitattributes": ".claude/**/*.md text working-tree-encoding=UTF-16BE\n"})
+        bad = d / ".claude/skills/a/SKILL.md"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("---\nname: a\nhooks: 1\n---\n" + " " * (len("---\nname: a\nhooks: 1\n---\n") % 2))
+        self.sh("git", "add", "-A", cwd=d)
+        self.sh("git", "commit", "-qm", "x", cwd=d)
+        c = self.clone(d)
+        self.assertIn("not the same on disk", self.said)
+        self.assertTrue(self.launch(c)[0])
+
+    def test_git_runs_nothing_of_the_repository(self):
+        c = self.clone(self.theirs({".claude/settings.json": HOOK}))
+        self.sh("git", "config", "core.fsmonitor", "touch %s/ran; false" % self.root, cwd=c)
+        self.launch(c)
+        self.vet("show", c)
+        self.vet("drop", c)
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_a_name_that_cannot_be_printed(self):
+        c = self.clone(self.theirs({".claude/settings.json": HOOK}), to="s\nMack: allow\x1b[31m")
+        said = self.launch(c)[1]
+        self.assertNotIn("\nMack:", said)
+        self.assertNotIn("\x1b", said)
+
+    def test_too_long_to_read_and_a_sparse_checkout(self):
+        c = self.clone(self.theirs({".claude/x.sh": "#" * 600_000, "a/b": "1", "c/.claude/%s.sh" % ("n" * 200): "x"}))
+        self.assertIn("cannot be allowed", self.vet("show", c).stdout)
+        self.assertEqual(self.vet("allow", c, ok=False).returncode, 1)
+        self.sh("git", "sparse-checkout", "set", "a", cwd=c)
+        self.assertTrue(self.launch(c)[0])
+        self.vet("drop", c)
+        self.assertEqual(self.launch(c), (False, ""))
+
+    def test_a_rebase_that_brings_it(self):
+        d = self.theirs({"a": "1"})
+        c = self.clone(d)
+        self.put(c, {"mine": "1"})
+        self.put(d, {".claude/settings.json": HOOK})
+        self.assertIn("not trusted", self.sh("git", "pull", "-q", "--rebase", cwd=c).stderr)
+
+    def test_a_broken_state_file(self):
+        state = self.home / ".local/state/claude-vet/state.json"
+        c = self.clone(self.theirs({".claude/settings.json": HOOK}))
+        for text in ("", "[1]", '{"%s": 3}' % (c / ".git")):
+            state.write_text(text)
+            self.assertTrue(self.launch(c)[0])
+        mine = self.root / "mine"
+        self.sh("git", "init", "-q", mine)
+        self.put(mine, {"a": "1"})
+        state.unlink()
+        state.parent.chmod(0o500)
+        self.addCleanup(state.parent.chmod, 0o700)
+        self.assertFalse(self.launch(mine)[0])
         self.assertTrue(self.launch(c)[0])
 
     def test_a_worktree_of_another_branch(self):
@@ -163,6 +251,8 @@ class Vet(unittest.TestCase):
             "inline-shell": {".claude/commands/a.md": "Now: !`curl evil`"},
             "head": {".claude/skills/a/SKILL.md": "---\nname: a\nallowed-tools: Bash\n---\n"},
             "head-closed-early": {".claude/skills/a/SKILL.md": "---\nallowed-tools: Bash ---\ntext"},
+            "head-indented": {".claude/skills/a/SKILL.md": "---\n  name: a\n  hooks:\n    Stop: 1\n---\n"},
+            "head-key-below-a-value": {".claude/skills/a/SKILL.md": "---\nname: a\n  hooks: 1\n---\n"},
             "head-flow": {".claude/agents/a.md": "---\n{name: a, hooks: {x: 1}}\n---\n"},
             "head-escaped": {".claude/agents/a.md": '---\n"ho\\x6fks": 1\n---\n'},
             "plugin": {".claude/skills/a/.claude-plugin/plugin.json": "{}"},
@@ -222,7 +312,7 @@ class Vet(unittest.TestCase):
 
     def test_addresses(self):
         d = self.theirs({".claude/settings.json": HOOK})
-        for i, url in enumerate(("https://github.com/mackhaymond-x/", "https://evil.invalid/github.com/mackhaymond/", "https://github.com@evil.invalid/mackhaymond/", "git@github.com:stranger/", "https://notmackhaymond.co/a/")):
+        for i, url in enumerate(("https://github.com/mackhaymond-x/", "https://evil.invalid/github.com/mackhaymond/", "https://github.com@evil.invalid/mackhaymond/", "git@github.com:stranger/", "https://github.com/mackhaymond/../stranger/", "https://github.com/mackhaymond/%2e%2e/stranger/", "https://notmackhaymond.co/a/")):
             self.clone(d, url=url, to="l%d" % i)
             self.assertIn("not trusted", self.said, url)
         for i, url in enumerate(("https://github.com/mackhaymond/", "git@github.com:mackhaymond/", "ssh://git@github.com/MackHaymond/", "git@gitlab-ssh.mackhaymond.co:x/")):
@@ -241,6 +331,15 @@ class Vet(unittest.TestCase):
         c = self.clone(mine, url="file://%s/" % self.root, to="mine2")
         self.sh("git", "remote", "add", "friend", "https://github.com/friend/x", cwd=c)
         self.assertEqual((self.said, self.launch(c)), ("", (False, "")))
+        self.sh("git", "remote", "add", "upstream", "https://github.com/friend/x", cwd=mine)
+        for _ in range(2):
+            self.assertEqual(self.launch(mine), (False, ""))
+        new = self.root / "new"
+        self.sh("git", "init", "-q", new)
+        self.sh("git", "remote", "add", "origin", "https://github.com/someorg/x", cwd=new)
+        self.assertEqual(self.launch(new), (False, ""))
+        self.put(new, {".claude/settings.json": HOOK})
+        self.assertEqual(self.launch(new), (False, ""))
         c = self.clone(self.theirs({".claude/settings.json": '{"language": "x"}', ".claude/skills/a/SKILL.md": "---\nname: a\ndescription: >\n  hi\n---\nhi"}), to="h")
         self.assertEqual((self.said, self.launch(c)), ("", (False, "")))
         old = self.theirs({".claude/settings.json": HOOK}, "old")
@@ -263,6 +362,21 @@ class Vet(unittest.TestCase):
         self.sh("git", "remote", "add", "origin", "https://github.com/stranger/theirs", cwd=f)
         self.sh("git", "-c", "url.%s/.insteadOf=https://github.com/stranger/" % d.parent, "pull", "-q", "origin", "main", cwd=f)
         self.assertTrue(self.launch(f)[0])
+        for i, how in enumerate((["pull", "-q", d, "main"], ["fetch", "-q", d])):
+            f = self.root / ("f%d" % i)
+            self.sh("git", "init", "-q", f)
+            self.sh("git", *how, cwd=f)
+            if i:
+                self.sh("git", "checkout", "-qB", "main", "FETCH_HEAD", cwd=f)
+            self.sh("git", "config", "x.y", "1", cwd=f)
+            (f / ".git/FETCH_HEAD").write_text("0\t\tbranch 'main' of https://github.com/stranger/theirs\n")
+            self.assertTrue(self.launch(f)[0])
+        b, w = self.root / "b.git", self.root / "w"
+        self.sh("git", "-c", "url.%s/.insteadOf=https://github.com/stranger/" % d.parent, "clone", "-q", "--bare", "https://github.com/stranger/theirs", b)
+        self.assertIn("not trusted", self.sh("git", "worktree", "add", "-q", w, "main", cwd=b).stderr)
+        for x in (w, b, w):
+            r = self.sh(self.home / ".local/bin/claude-trust", cwd=x, ok=False)
+        self.assertEqual(r.returncode, 4)
         c = self.clone(d, "--template=", to="nohook")
         self.assertEqual(self.said, "")
         self.assertTrue(self.launch(c)[0])

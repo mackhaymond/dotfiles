@@ -16,11 +16,13 @@ key on: DIR, its repo's root, and the main repo's root.
 One exception, his too (2026-12-24): a repository cloned from a stranger whose
 files could run something through Claude Code is not marked until they have been
 read (claude-vet; its header has the rules), and loses its mark when a pull
-brings new ones or the check fails. Claude then asks, and his yes is kept.
+brings new ones or the check fails. Claude then asks (exit 4). When the mark
+cannot be taken away the launch must stop (exit 3): the only case that does.
 
 Nothing is written when they are marked already (the usual case, ~40 ms).
 Else under Claude's own lock (proper-lockfile: mkdir FILE.lock), re-read, one
-atomic replace, mode kept. Never blocks or fails a launch: any trouble exits 0
+atomic replace, mode kept. A lock untouched for 30 s is a dead
+one's. Never blocks or fails a launch otherwise: any other trouble exits 0
 with a word on stderr, and at worst Claude asks. Prints "marked" when it wrote:
 a Claude already running reads the file again within about a second (harness-modes
 waits for that before a /cd).
@@ -91,6 +93,12 @@ def trust(path, keys, isTrusted=True):
             os.mkdir(lock)
             break
         except FileExistsError:
+            try:
+                if time.time() - os.stat(lock).st_mtime > 30:
+                    os.rmdir(lock)
+                    continue
+            except FileNotFoundError:
+                continue
             if time.monotonic() > end:
                 raise OSError("%s is held" % lock)
             time.sleep(0.05)
@@ -123,44 +131,38 @@ def vet():
     return module
 
 
-def unread(path, d, keys):
-    """Why DIR may not be marked, in lines to print; None when it may."""
-    v = vet()
-    repo = v.Repo(d)
-    if repo.is_read():
-        if repo.top and repo.came and repo.note.get("asked"):
-            v.note(repo.common, asked=None)     # the mark made now is not his yes
-        return None
-    # Marked since it was asked about, and not by this program: he said yes.
-    if repo.note.get("asked") == repo.digest and not missing(load(path), keys[-1:]):
-        repo.allow()
-        return None
-    trust(path, keys, False)
-    v.note(repo.common, asked=repo.digest)
-    return repo.lines()
-
-
 def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
-        return
-    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~")
-    path = os.path.join(base, ".claude.json")
-    d = argv[0] if argv else os.getcwd()
+        return 0
+    home = os.path.expanduser("~")
+    path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or home, ".claude.json")
+    if argv:
+        os.chdir(argv[0])       # its name as it is on disk, letter case too
+    d = os.getcwd()
     keys = keys_of(d)
     try:
-        why = unread(path, d, keys)
+        repo = vet().Repo(d)
+        why = None if repo.is_read() else repo.lines()
     except Exception as e:
         why = ["claude-vet failed, so %s is not trusted: %s" % (ascii(keys[-1]), ascii(str(e)))]
-        trust(path, keys, False)
-    if why:
-        print("\n".join(why), file=sys.stderr)
-        return
-    trust(path, keys)
+    if not why:
+        trust(path, keys)
+        return 0
+    print("\n".join(why), file=sys.stderr)
+    try:
+        # abby carries over what its own file trusts.
+        for p in {path, os.path.join(home, ".claude.json"), os.path.join(home, ".claude-abby/.claude.json")}:
+            if os.path.exists(p):
+                trust(p, keys, False)
+    except Exception as e:
+        print("claude-trust: Claude must not start here now, its old trust could not be taken away (%s). Try again." % e, file=sys.stderr)
+        return 3
+    return 4
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1:])
+        sys.exit(main(sys.argv[1:]))
     except Exception as e:      # never in a launch's way
         print("claude-trust: %s" % e, file=sys.stderr)
