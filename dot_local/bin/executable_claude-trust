@@ -13,9 +13,10 @@ tab launcher goes through, and agent-spawn. (The reopen scripts don't: a
 session that ran in a folder was trusted there.) It marks the folders Claude may
 key on: DIR, its repo's root, and the main repo's root.
 
-Before anything is marked, claude-vet holds back what a stranger's clone would
-run through Claude Code (its header says how). When that check fails nothing is
-marked, and Claude asks.
+One exception, his too (2026-12-24): a repository cloned from a stranger whose
+files could run something through Claude Code is not marked until they have been
+read (claude-vet; its header has the rules), and loses its mark when a pull
+brings new ones or the check fails. Claude then asks, and his yes is kept.
 
 Nothing is written when they are marked already (the usual case, ~40 ms).
 Else under Claude's own lock (proper-lockfile: mkdir FILE.lock), re-read, one
@@ -76,9 +77,13 @@ def missing(data, keys):
     return [k for k in keys if not ok(data["projects"].get(k))]
 
 
-def trust(path, keys):
+def trust(path, keys, isTrusted=True):
     path = os.path.realpath(path)
-    if not missing(load(path), keys):
+
+    def wrong(data):
+        left = missing(data, keys)
+        return left if isTrusted else [k for k in keys if k not in left]
+    if not wrong(load(path)):
         return
     lock, end = path + ".lock", time.monotonic() + LOCK_WAIT
     while True:
@@ -92,9 +97,9 @@ def trust(path, keys):
     tmp = None
     try:
         data = load(path)
-        for k in missing(data, keys):
+        for k in wrong(data):
             p = data["projects"].get(k)
-            data["projects"][k] = dict(p if isinstance(p, dict) else {}, hasTrustDialogAccepted=True)
+            data["projects"][k] = dict(p if isinstance(p, dict) else {}, hasTrustDialogAccepted=isTrusted)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude.json.trust-")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
@@ -108,14 +113,31 @@ def trust(path, keys):
         os.rmdir(lock)
 
 
-def vet(d):
+def vet():
     tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-vet")
     if not os.path.exists(tool):        # the chezmoi source, in the tests
         tool = os.path.join(os.path.dirname(tool), "executable_claude-vet")
     loader = importlib.machinery.SourceFileLoader("claude_vet", tool)
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_vet", loader))
     loader.exec_module(module)
-    module.Vet(d).scan()
+    return module
+
+
+def unread(path, d, keys):
+    """Why DIR may not be marked, in lines to print; None when it may."""
+    v = vet()
+    repo = v.Repo(d)
+    if repo.is_read():
+        if repo.top and repo.came and repo.note.get("asked"):
+            v.note(repo.common, asked=None)     # the mark made now is not his yes
+        return None
+    # Marked since it was asked about, and not by this program: he said yes.
+    if repo.note.get("asked") == repo.digest and not missing(load(path), keys[-1:]):
+        repo.allow()
+        return None
+    trust(path, keys, False)
+    v.note(repo.common, asked=repo.digest)
+    return repo.lines()
 
 
 def main(argv):
@@ -125,8 +147,16 @@ def main(argv):
     base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~")
     path = os.path.join(base, ".claude.json")
     d = argv[0] if argv else os.getcwd()
-    vet(d)
-    trust(path, keys_of(d))
+    keys = keys_of(d)
+    try:
+        why = unread(path, d, keys)
+    except Exception as e:
+        why = ["claude-vet failed, so %s is not trusted: %s" % (ascii(keys[-1]), ascii(str(e)))]
+        trust(path, keys, False)
+    if why:
+        print("\n".join(why), file=sys.stderr)
+        return
+    trust(path, keys)
 
 
 if __name__ == "__main__":

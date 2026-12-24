@@ -74,7 +74,8 @@ claude_channels_wanted() {
 
 # claude_launching: run just before an interactive claude starts here
 # (claude_channels_wanted said yes): no "Trust this folder?" question, in any
-# folder (claude-trust, whose header says why). Never fails, never prints.
+# folder (claude-trust, whose header says why). Never fails; prints only when a
+# stranger's clone is not trusted yet (claude-vet), and why.
 claude_launching() {
-    command claude-trust >/dev/null 2>&1 || :
+    command claude-trust >/dev/null || :
 }

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Copied by git into every new repository (init.templateDir in ~/.gitconfig).
-# A stranger's Claude Code settings are held back as they land: claude-vet --help.
-# Never fails git. post-merge is the same file.
+# Says when a stranger's repository brings what Claude Code would run: claude-vet
+# --help. After a clone or a new worktree (post-checkout, whose old commit is all
+# zeros) and a pull (post-merge, the same file). Never fails git.
 [ -x "$HOME/.local/bin/claude-vet" ] || exit 0
-# A clone (its old commit is all zeros) is always looked at: it is noted whose it is.
-case "$1" in *[!0]*|0|'') git ls-files 2>/dev/null | grep -qiE '(^|[/"])(\.claude("?$|/)|\.mcp\.json"?$)' || exit 0 ;; esac
+case "$0:$1" in *post-checkout:*[!0]*) exit 0 ;; esac
 "$HOME/.local/bin/claude-vet" git-hook </dev/null || :
 exit 0
