@@ -13,6 +13,10 @@ tab launcher goes through, and agent-spawn. (The reopen scripts don't: a
 session that ran in a folder was trusted there.) It marks the folders Claude may
 key on: DIR, its repo's root, and the main repo's root.
 
+Before anything is marked, claude-vet holds back what a stranger's clone would
+run through Claude Code (its header says how). When that check fails nothing is
+marked, and Claude asks.
+
 Nothing is written when they are marked already (the usual case, ~40 ms).
 Else under Claude's own lock (proper-lockfile: mkdir FILE.lock), re-read, one
 atomic replace, mode kept. Never blocks or fails a launch: any trouble exits 0
@@ -23,6 +27,8 @@ waits for that before a /cd).
 FILE: $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json
 (abby copies that one's trust at each launch).
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import sys
@@ -102,13 +108,25 @@ def trust(path, keys):
         os.rmdir(lock)
 
 
+def vet(d):
+    tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-vet")
+    if not os.path.exists(tool):        # the chezmoi source, in the tests
+        tool = os.path.join(os.path.dirname(tool), "executable_claude-vet")
+    loader = importlib.machinery.SourceFileLoader("claude_vet", tool)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_vet", loader))
+    loader.exec_module(module)
+    module.Vet(d).scan()
+
+
 def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
         return
     base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~")
     path = os.path.join(base, ".claude.json")
-    trust(path, keys_of(argv[0] if argv else os.getcwd()))
+    d = argv[0] if argv else os.getcwd()
+    vet(d)
+    trust(path, keys_of(d))
 
 
 if __name__ == "__main__":
