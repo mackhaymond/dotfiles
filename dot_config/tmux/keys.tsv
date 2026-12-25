@@ -79,7 +79,7 @@ Agents	⌃S t	Pin / unpin this agent	prefix	t	⌥W 1-9 reach pins; pinning a kep
 Agents	⌃S T	Keep this agent a while, or let it go	prefix	T	KEPT section; asks after 3 days (then its menu: keep · let go · pin); keeping a pin unpins it
 Agents	⌃S P	Pause working agents; again resumes	prefix	P	asks first: space confirms, any other key cancels
 Agents	⌃S O	Review old agents (idle 8h+), one by one	prefix	O	c close · p park · s snooze · k keep
-Agents	␣ ␣	In a sleeping tab (󰒲): wake it			or ⏎ · ⌥W , too · the same conversation resumes in place and is sent "catch me up" (claude/abby; off: @auto_catchup 0)
+Agents	␣ ␣	In a sleeping tab (󰒲): wake it			or ⏎ · ⌥W , too · the same conversation resumes in place, nothing typed
 
 Park	⌃S H	Park this tab (agent kept, jobs frozen)	prefix	H	refused if it can't be paused · inbox view: lands where you came from, else the next row
 Park	⌃S h	Unpark (⌘Z picker, on its Stashed tab)	prefix	h

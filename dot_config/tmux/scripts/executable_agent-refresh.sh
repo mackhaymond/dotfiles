@@ -3383,7 +3383,8 @@ draft_run() {   # <record> [draft]
     [ -n "${2:-}" ] || return 0
     printf '( /bin/bash %s _draft_back %s </dev/null >/dev/null 2>&1 & ) && ' "$(squote "$SELF")" "$(squote "$1")"
 }
-# CATCH-UP (the catch-up skill): a claude or abby tab Mack woke himself
+# CATCH-UP (the catch-up skill): with `tmux set -g @wake_catchup 1` (off by
+# default: he wants a woken tab quiet) a claude or abby tab Mack woke himself
 # resumes with a first message, `catch me up (…)`. Which wake it was is only
 # known when it happens, so the line asks `_catchup <record>` then, and adds
 # the prompt only when that prints one: `_ar_cu=$(…) && <resume> ${_ar_cu:+"$_ar_cu"}`
@@ -3402,9 +3403,10 @@ resume_run() {   # <resume> [tail] [record] [kind]
 }
 # `_catchup <record>`: the prompt, when this wake was Mack's own: Space Space
 # or Enter in the viewer (nothing wrote woke_seen), or `wake --catch-up` (his
-# ⌥W ,: catchup 1). Any other `wake` (a message_agent or agent-spawn send to
+# ⌥W , and the phone app's Wake: catchup 1). Any other `wake` (a message_agent or agent-spawn send to
 # the tab, a restart's sleep-and-wake) writes woke_seen and no catchup, so it
-# resumes with nothing typed. Off with `tmux set -g @auto_catchup 0`.
+# resumes with nothing typed. Only with @wake_catchup 1, whichever way he woke
+# it; a snooze's own catch-up is closed-tabs.sh's (@auto_catchup).
 CATCHUP_WAKE_PROMPT='catch me up (sent automatically: this tab just woke from sleep)'
 sleep_catchup() {   # <record>
     [ -f "$1" ] || return 0
@@ -3415,7 +3417,7 @@ sleep_catchup() {   # <record>
     # to say, and a turn the catch-up started would make draft_back hand it
     # over ("it was in use first") instead of pasting it.
     [ -n "$x_draft_file" ] && [ -z "$x_draft_done" ] && return 0
-    [ "$(tmux show-options -gqv @auto_catchup 2>/dev/null)" = 0 ] && return 0
+    [ "$(tmux show-options -gqv @wake_catchup 2>/dev/null)" = 1 ] || return 0
     if [ -z "$x_woke_seen" ] || [ "$x_catchup" = 1 ]; then printf '%s' "$CATCHUP_WAKE_PROMPT"; fi
     return 0
 }
@@ -4140,7 +4142,8 @@ sleep_wake() {
         lock_wait "$WAKE_LOCK" || { say "$only: busy (another agent-refresh or agent-sleep is running); try again"; return 1; }
         wake_load
     fi
-    # Mack's own wake (⌥W ,): the line's `_catchup` then sends the catch-up.
+    # Mack's own wake (⌥W , or the phone): the line's `_catchup` then sends the
+    # catch-up, if @wake_catchup is on.
     # Any other wake clears a mark an earlier one left.
     if [ -f "$rec" ]; then
         if [ "$catch_up" = 1 ]; then xset "$rec" catchup 1; elif [ -n "$x_catchup" ]; then xset "$rec" catchup ""; fi

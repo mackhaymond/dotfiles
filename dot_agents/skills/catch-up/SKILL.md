@@ -12,10 +12,10 @@ up" means: tell him in 15 seconds what this tab was and where it stands, and
 if the work is finished or no longer needed, finish it off so he can settle
 the tab.
 
-It also arrives on its own: a tab Mack wakes from sleep himself, or one a
-snooze brings back, resumes with the first message `catch me up (sent
-automatically: this tab just woke from sleep)` (or `… came back from a
-snooze`). Treat it exactly as his request. For a snooze, the date it was
+It also arrives on its own: a tab a snooze brings back resumes with the first
+message `catch me up (sent automatically: this tab just came back from a
+snooze)`. (A tab woken from sleep comes back quiet, unless `@wake_catchup` is
+on: `… just woke from sleep`.) Treat it exactly as his request. For a snooze, the date it was
 snoozed until was the WAIT you or he chose: check whether what it waited for
 happened.
 

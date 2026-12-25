@@ -173,14 +173,15 @@ The indicator's SessionStart unsets the marker; `wake --wait` and the sweep do
 too when they see the agent back. The record and snapshot go once the woken
 agent is seen.
 
-### Catch-up on Mack's own wake
+### Catch-up on Mack's own wake (off by default)
 
-A claude or abby tab Mack wakes himself resumes with a first message, `catch
+Off since 2026-12-25: a tab he wakes comes back quiet. With `tmux set -g
+@wake_catchup 1` a claude or abby tab Mack wakes himself resumes with a first message, `catch
 me up (sent automatically: this tab just woke from sleep)`, which loads the
 catch-up skill (`~/.agents/skills/catch-up`): what the tab was, whether its work
 landed, and a settle / park / snooze recommendation. His wakes are Space Space
-or Enter in the viewer (nothing writes `woke_seen`) and ⌥W `,` (`wake
---catch-up`: `catchup 1` in the record). Every other wake (tmux-mcp's
+or Enter in the viewer (nothing writes `woke_seen`), and ⌥W `,` and the phone
+app's Wake (both `wake --catch-up`: `catchup 1` in the record). Every other wake (tmux-mcp's
 `message_agent`, `agent-spawn send`, a restart's sleep-and-wake) is a plain
 `wake`: it writes `woke_seen`, clears `catchup`, and the tab resumes with
 nothing typed. Subagents (a line with a tail) and other harnesses never get it.
@@ -191,8 +192,8 @@ ${_ar_cu:+"$_ar_cu"}` (the prompt as one more word, or no word at all). The
 prompt sits after `--resume <sid>`, where a rebuilt resume (build_cmd,
 assistant-restore) stops at the first bare word, so it is never replayed. A
 snooze that brings a tab back does the same (closed-tabs.sh reopen_one, mode
-wake), with `… came back from a snooze`. `tmux set -g @auto_catchup 0` turns
-both off.
+wake), with `… came back from a snooze`; that one is on by default and has its
+own switch, `tmux set -g @auto_catchup 0`.
 
 ### Drafts
 

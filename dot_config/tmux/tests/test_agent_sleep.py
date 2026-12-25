@@ -665,8 +665,8 @@ class Sleep(SleepBase):
         snap = Path(self.rec(sid)["snapshot"])
         self.t("send-keys", "-t", win, "Space", "Space")
         self.until("back", lambda: sid in self.records() and self.records()[sid]["pid"] != pid)
-        # Mack's own wake: resumed with the catch-up prompt, one argument.
-        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid, CATCHUP])
+        # Mack's own wake: quiet, @wake_catchup is off by default.
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
         self.assertTrue(self.rec_path(sid).exists())     # until the sweep sees it
         self.assertTrue(Path(f"{self.rec_path(sid)}.woke").exists())   # the line's own wake stamp
         # The fake's SessionStart does not restamp the 3 h old @agent_since
@@ -840,11 +840,24 @@ class Sleep(SleepBase):
 
 
 class CatchUp(SleepBase):
-    """A claude/abby tab Mack wakes himself (Space Space or Enter in the
-    viewer, or `wake --catch-up`: his ⌥W ,) resumes with the catch-up prompt
+    """With @wake_catchup 1 (off by default) a claude/abby tab Mack wakes
+    himself (Space Space or Enter in the viewer, or `wake --catch-up`: his
+    ⌥W , and the phone) resumes with the catch-up prompt
     as its first message; any other wake (message_agent, agent-spawn send, a
     restart) resumes with nothing typed. The line asks `_catchup <record>`
     when it runs and passes what that prints as ONE argument, or none."""
+
+    def setUp(self):
+        super().setUp()
+        self.t("set", "-g", "@wake_catchup", "1")
+
+    def test_off_by_default_every_wake_of_his_is_quiet(self):
+        self.t("set", "-gu", "@wake_catchup")
+        self.t("set", "-g", "@auto_catchup", "1")            # the snooze's switch: not this one
+        win, sid, pid = self.asleep()
+        self.assertEqual(self.catchup(self.rec_path(sid)), "")           # Space Space, Enter
+        self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))   # ⌥W , and the phone
+        self.assertEqual(self.argv()[-1], ["--model", "opus", "--resume", sid])
 
     def catchup(self, rec, env=None):
         r = subprocess.run(["/bin/bash", str(tar.REFRESH), "_catchup", str(rec)], env=dict(self.env, **(env or {})),
@@ -859,12 +872,13 @@ class CatchUp(SleepBase):
         # Space or Enter: nothing writes woke_seen).
         self.assertFalse(self.rec(sid)["woke_seen"])          # (null: the helper's empty)
         self.assertEqual(self.catchup(rec), CATCHUP)
-        # Off with @auto_catchup 0 (any other value: on).
-        self.t("set", "-g", "@auto_catchup", "0")
+        # Only with @wake_catchup 1 (unset or any other value: off).
+        self.t("set", "-g", "@wake_catchup", "0")
         self.assertEqual(self.catchup(rec), "")
-        self.t("set", "-g", "@auto_catchup", "1")
+        self.t("set", "-gu", "@wake_catchup")
+        self.assertEqual(self.catchup(rec), "")
+        self.t("set", "-g", "@wake_catchup", "1")
         self.assertEqual(self.catchup(rec), CATCHUP)
-        self.t("set", "-gu", "@auto_catchup")
         # claude and abby only; never a subagent (its line has a tail).
         for kw, want in ((dict(kind="abby"), CATCHUP), (dict(kind="codex"), ""), (dict(kind="grok"), ""),
                          (dict(kind="claude", tail="command x _exited 's-abc123' $?"), ""),
@@ -1305,8 +1319,7 @@ class Abby(SleepBase):
         self.assertIn(f"{win} is awake", self.sl("wake", win, "--wait", "--catch-up"))
         self.assertNotEqual(self.sessions()[sid]["pid"], pid)
         self.assertEqual(self.opt(win, "@agent_asleep"), "")
-        # abby is a Claude Code too: Mack's ⌥W , sends it the catch-up.
-        self.assertEqual(self.argv()[-1], ["--resume", sid, CATCHUP])
+        self.assertEqual(self.argv()[-1], ["--resume", sid])
 
     def test_abby_rules(self):
         # Its own config dir's settings: a resume that would stop at a dialog.
