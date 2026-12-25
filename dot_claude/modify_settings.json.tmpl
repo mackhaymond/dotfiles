@@ -122,6 +122,16 @@ FULL=$(cat <<'EOF'
             "timeout": 86400
           }
         ]
+      },
+      {
+        "matcher": "^(?!(AskUserQuestion|ExitPlanMode)$)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_PERMISSION_WAIT=86370 bash '{{ .chezmoi.homeDir }}/.claude/hooks/agent-permission.sh'",
+            "timeout": 86400
+          }
+        ]
       }
     ],
     "PostToolUse": [
