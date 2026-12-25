@@ -8,7 +8,8 @@
 #       into the ⌘Z backlog
 #       through closed-tabs.sh's own close (close-family: with idle subagents
 #       under it they go too, as one ⌘Z group; with none it is a plain
-#       close) and a toast says `settled <title> · ⌘Z undoes`. The client
+#       close) and a toast says `settled <title> · ⌘Z undoes` (an agent never
+#       asked anything: `closed <title> · never used, not kept`). The client
 #       moves on FIRST, while still on the tab: to the next returned tab
 #       (below), then the tab it just left is closed, so a close that takes a
 #       while never pulls the client back from wherever Mack went meanwhile.
@@ -433,13 +434,18 @@ do_settle() {
         landed=$(inbox_land ${client:+--client "$client"} "$wid" $(bash "$CLOSED_TABS_SH" family "$wid" 2>/dev/null </dev/null | awk -F '\t' '$1 ~ /^@[0-9]+$/ { print $1 }'))
     fi
 
-    bash "$CLOSED_TABS_SH" close-family "$pane" </dev/null >/dev/null 2>&1
+    # `not-kept`: an agent never asked anything is closed for good, no ⌘Z
+    # entry (closed-tabs.sh NEVER USED).
+    local told
+    told=$(CLOSED_TABS_TELL=1 bash "$CLOSED_TABS_SH" close-family "$pane" </dev/null 2>/dev/null)
     inbox_unland "$landed"
     if [ -n "$(t display-message -p -t "$wid" '#{window_id}' 2>/dev/null)" ]; then
         [ "$moved" = 1 ] && refuse error "settle: couldn't close $label · it is still open"
         refuse error "settle: couldn't close $label"
     fi
-    say ok "settled $label · ⌘Z undoes"
+    if [ "$told" = not-kept ]; then say ok "closed $label · never used, not kept"
+    else say ok "settled $label · ⌘Z undoes"
+    fi
     notice
 }
 

@@ -47,6 +47,9 @@
 # close also takes --group G [--group-ord N] [--parent-window W]
 # [--parent-closing] (or CLOSED_TABS_GROUP / _GROUP_ORD / _PARENT_CLOSING in
 # the environment: space.sh close passes them that way).
+# An agent tab nobody ever asked anything is closed and NOT recorded (NEVER
+# USED below); with CLOSED_TABS_TELL=1 a close / close-family then prints
+# `not-kept` (settle.sh's toast).
 # Exit codes: 0 ok, 3 refused (nothing changed: `close --pin` on a pane with no
 # agent or no session id), 1 error (also: snooze/unsnooze/wake/pin on ids none
 # of which is in the history, or nothing woke).
@@ -1136,6 +1139,59 @@ family_rows() {
         }'
 }
 
+# --- NEVER USED ----------------------------------------------------------------
+#
+# "if I make a new agent and then immediately settle it" it was made in the
+# wrong space or folder by accident, "and so I don't want it in backlog" (Mack,
+# 2026-12-25). An agent tab that was opened and never asked anything has
+# nothing to reopen: it closes with no entry, no snapshot and no describe.
+# Every part must hold, and anything unknown is recorded as before:
+#   - no prompt ever stamped on the window (@agent_turn_start, @agent_turn_end,
+#     @thread_at). Not enough alone: a reopened or restored tab has none.
+#   - its command line starts a NEW conversation (fresh_argv).
+#   - nothing typed and unsent in its composer (stash.sh composer). One that
+#     cannot be read counts as empty only in the agent's first FRESH_SECS,
+#     while it has not drawn its box yet.
+#   - its session, if it has one, has no transcript text (a /resume picked
+#     inside it does). A claude older than FRESH_SECS with no session id at
+#     all: its record is missing, so unknown.
+# Never for --pin, --no-describe (route --undo says ⌘Z brings it back), a
+# sleeping tab, a subagent, a tab with subagents or a family closing together.
+FRESH_SECS=15
+
+# fresh_argv <args>: status 0 when an agent's command line starts a new, empty
+# conversation: options only, none of them a resume / continue / session one,
+# and a bare word only as the value of an option listed here. A prompt, a
+# subcommand (`codex resume`) or an option not known to take a value: 1.
+fresh_argv() {
+    local -a w
+    local i a val=""
+    read -r -a w <<<"$1"
+    for ((i = 1; i < ${#w[@]}; i++)); do
+        a=${w[i]}
+        if [[ "$a" != -* ]]; then
+            [ -n "$val" ] || return 1
+            val=""
+            continue
+        fi
+        val=""
+        case "$a" in
+        --|-r*|--resume*|-c=*|--continue*|-continue*|-s|-s=*|--session*|--conversation*|-conversation*|--from-pr*|--fork*|--connect*|-i|-i=*|--interactive*|--prompt*|-prompt*) return 1 ;;
+        # codex's -c takes a value; every other harness's -c is --continue.
+        -c) [ "${w[0]##*/}" = codex ] || return 1; val=1 ;;
+        -m|--model|--config|--settings|--permission-mode|--effort|--mode|--add-dir) val=1 ;;
+        esac
+    done
+    return 0
+}
+
+# proc_age <pid>: seconds since it started; nothing when it is gone.
+proc_age() {
+    ps -o etime= -p "$1" 2>/dev/null | awk -F '[-:]' '
+        NF { s = 0; n = split($0, a, /[-:]/)
+             s = a[n] + 60 * a[n - 1] + (n > 2 ? 3600 * a[n - 2] : 0) + (n > 3 ? 86400 * a[n - 3] : 0); print s }'
+}
+
 # Ordered for latency: everything that has to be read from the live pane (its
 # screen, its agent's session) comes first, then the pane dies, and only then
 # the bookkeeping — building the resume command, writing and pruning the
@@ -1182,13 +1238,13 @@ do_close() {
 
     local info
     info=$(tmux display-message -p -t "$pane" \
-        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{@agent_asleep}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
+        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{@agent_asleep}|#{@agent_turn_start}#{@agent_turn_end}#{@thread_at}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
     # display-message against a dead target can succeed with an empty
     # expansion — test the expansion, not the exit status.
     local pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor label
-    local win_id spid sres linkp haskids asleep
+    local win_id spid sres linkp haskids asleep prompted
     IFS='|' read -r pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor \
-        win_id spid sres linkp haskids asleep label <<<"$info"
+        win_id spid sres linkp haskids asleep prompted label <<<"$info"
     [ -n "$pane_id" ] || { busy_clear "$CLOSE_MARKED"; return 1; }
     if [ "$win_id" != "$CLOSE_MARKED" ]; then
         local verb=closing
@@ -1389,6 +1445,15 @@ do_close() {
     fi
     wait "$cap_pid"
 
+    # NEVER USED, the half read while the agent lives.
+    local unused="" age="" cwhy=""
+    if [ -n "$tool" ] && [ -z "$pin$nodesc$asleep$prompted$group$spid$haskids" ] && fresh_argv "$args"; then
+        age=$(proc_age "$apid")
+        if cwhy=$(stash_sh composer "$win_id" 2>/dev/null </dev/null); then unused=1
+        elif [[ "$age" =~ ^[0-9]+$ ]] && [ "$age" -lt "$FRESH_SECS" ] && [[ "$cwhy" != "unsent text"* ]]; then unused=1
+        fi
+    fi
+
     # SIGTERM first so the agent starts its own shutdown, then take the pane at
     # once. Waiting for it to exit is ~2.2s (claude reaps every MCP child
     # first) and buys nothing measurable: with and without the SIGTERM, all of
@@ -1408,6 +1473,21 @@ do_close() {
         # A grok session is looked up under its own cwd (a -w worktree one too).
         [ -n "$scwd" ] && [ -d "$scwd" ] && cwd="$scwd"
         cmd=$(build_cmd "$tool" "$sid" "$cli_args" "$model" "$env_json")
+    fi
+
+    # NEVER USED, the other half: its session.
+    if [ -n "$unused" ]; then
+        if [ -z "$sid" ]; then
+            [ "$tool" != claude ] || { [[ "$age" =~ ^[0-9]+$ ]] && [ "$age" -lt "$FRESH_SECS" ]; } || unused=""
+        elif [ -n "$(transcript_digest "$tool" "$sid" </dev/null | head -c 1)" ]; then unused=""
+        fi
+    fi
+    # (A pane that outlived its kill is no closed tab: recorded as ever.)
+    if [ -n "$unused" ] && [ -z "$(tmux display-message -p -t "$pane_id" '#{pane_id}' 2>/dev/null)" ]; then
+        rm -f "$PREVIEWS/$id.ansi"
+        log "close $sess:$widx cwd=$cwd tool=$tool sid=${sid:--} never used: not recorded"
+        [ "${CLOSED_TABS_TELL:-}" = 1 ] && printf 'not-kept\n'
+        return 0
     fi
 
     # The family link, recorded for U11 (FAMILIES): a lone child's parent

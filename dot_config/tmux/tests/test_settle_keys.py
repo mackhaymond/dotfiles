@@ -298,6 +298,18 @@ class Keys(ts.Server):
         p.chmod(0o755)
         return str(p)
 
+    def test_a_never_used_agent_says_it_was_not_kept(self):
+        a = self.agent("main", "idle", "main/New Session")
+        self.job_env["CLOSED_TABS_SH"] = self.stub("closed-tabs-unused.sh",
+            '[ "$1" = close-family ] || exit 0\n'
+            '[ "$CLOSED_TABS_TELL" = 1 ] || exit 1\n'
+            'tmux kill-pane -t "$2" && echo not-kept\n')
+        r = self.run_settle("settle", "--client", self.client, "--window", a)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertFalse(self.alive(a))
+        self.assertIn("closed main/New Session · never used, not kept", self.toasts())
+        self.assertFalse([t for t in self.toasts() if "⌘Z" in t])
+
     def test_a_slow_close_never_pulls_the_client_back(self):
         a = self.agent("main", "idle", "slow one")
         ret = self.agent("main", "done", "returned", since=100)

@@ -385,6 +385,14 @@ the registry or overwrite its folders, since they may run before the
 load-time reconcile. Resurrect saves home windows like any other; they come
 back as shells named `home` and are adopted.
 
+### Never-used agent tabs are not kept
+
+An agent tab that was opened and never asked anything leaves no entry at all
+(Mack, 2026-12-25: a tab made in the wrong space or folder by accident is not
+backlog). `closed-tabs.sh`'s NEVER USED section has the test; anything it is
+unsure of is recorded, and settle's toast then says `closed … · never used, not
+kept` instead of `⌘Z undoes`.
+
 ### Snoozed tabs bring their space back
 
 "It should bring back the space" (Mack, 2026-11-18). A snoozed tab whose

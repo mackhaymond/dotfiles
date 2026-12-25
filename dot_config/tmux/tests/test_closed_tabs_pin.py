@@ -47,7 +47,7 @@ DAY = 86400
 LIB_DETECT = r"""
 detect_tool() {
     case "$1" in
-    *"sleep 6001"*) echo claude ;;
+    *"sleep 6001"*|fakeclaude*) echo claude ;;
     *"sleep 6002"*) echo opencode ;;
     *"sleep 6003"*|*fakecodex*) echo codex ;;
     esac
@@ -101,6 +101,8 @@ class Base(unittest.TestCase):
             f'rows) cat "{self.stash_rows}" 2>/dev/null ;;\n'
             # stash.sh's own preview: the live pane, or nothing for a gone window.
             f'preview) [ -n "$2" ] && tmux capture-pane -ep -t "$2" 2>/dev/null ;;\n'
+            # `composer`: empty, unless the test wrote why it is not.
+            f'composer) [ -s "{self.tmp}/composer.why" ] && {{ cat "{self.tmp}/composer.why"; exit 3; }} ;;\n'
             f'esac\n'
             "exit 0\n")
         # snooze.sh, faked the same way: every call logged with the
@@ -685,6 +687,95 @@ class OnAServer(ServerBase):
         self.assertNotIn("pinned", e)
         time.sleep(0.3)
         self.assertNotIn("publish-count", self.stash_calls())
+
+    # -- never used: an agent nobody asked anything is closed, not kept --------
+    def fresh_tab(self, name="fakeclaude", args="--noprofile --norc"):
+        # A shell waiting at its prompt under an agent's argv: options only.
+        pane = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{pane_id}",
+                      f"exec bash -c 'exec -a {name} bash {args}'")
+        end = time.time() + 5
+        while name not in subprocess.run(["ps", "-o", "args=", "-p", self.t("display", "-p", "-t", pane, "#{pane_pid}")],
+                                         capture_output=True, text=True).stdout.split(" ")[0]:
+            self.assertLess(time.time(), end, "the fake agent never started")
+            time.sleep(0.05)
+        return pane
+
+    def close_told(self, pane, *args):
+        r = subprocess.run(["bash", str(SCRIPT), *(args or ("close",)), pane], capture_output=True, text=True,
+                           env=dict(self.script_env(), CLOSED_TABS_TELL="1"), timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(pane, self.panes())
+        return r.stdout.strip()
+
+    def test_an_agent_never_asked_anything_is_not_recorded(self):
+        for args in (("close",), ("close-family",)):
+            with self.subTest(args=args):
+                self.assertEqual(self.close_told(self.fresh_tab(), *args), "not-kept")
+                self.assertEqual(self.entries(), [])
+                self.assertEqual(list(self.previews.iterdir()), [])
+        # Without CLOSED_TABS_TELL a key binding's close prints nothing.
+        self.assertEqual(self.run_script("close", self.fresh_tab()).stdout, "")
+        self.assertEqual(self.entries(), [])
+
+    def test_an_unused_agent_that_has_not_drawn_its_box_is_not_recorded(self):
+        Path(self.tmp, "composer.why").write_text("can't find the agent to read its composer\n")
+        self.assertEqual(self.close_told(self.fresh_tab()), "not-kept")
+        self.assertEqual(self.entries(), [])
+
+    def test_anything_that_says_it_was_used_is_recorded(self):
+        def stamped(opt):
+            def f(pane):
+                self.t("set", "-w", "-t", pane, opt, "1798241654")
+            return f
+        cases = [("prompted", {}, stamped("@agent_turn_start"), None),
+                 ("his prompt", {}, stamped("@thread_at"), None),
+                 ("a finished turn", {}, stamped("@agent_turn_end"), None),
+                 ("a subagent", {}, lambda p: self.t("set", "-w", "-t", p, "@agent_spawn_id", "s-abc"), None),
+                 ("resumed", {"args": "--noprofile --norc --resume 11111111-2222-3333-4444-555555555555"}, None, None),
+                 ("a launch prompt", {"args": "--noprofile fix"}, None, None),
+                 ("a draft", {}, None, "unsent text in the agent's composer\n")]
+        for n, (what, kw, act, why) in enumerate(cases, 1):
+            with self.subTest(what=what):
+                w = Path(self.tmp, "composer.why")
+                w.write_text(why or "")
+                if "resume" in kw.get("args", "") or "fix" in kw.get("args", ""):
+                    pane = self.argv_tab(kw["args"])
+                else:
+                    pane = self.fresh_tab(**kw)
+                if act:
+                    act(pane)
+                self.assertEqual(self.close_told(pane), "")
+                self.assertEqual(len(self.entries()), n)
+
+    def argv_tab(self, args):
+        # perl keeps running whatever its argv says; $0 is what ps shows.
+        pane = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{pane_id}",
+                      f"exec perl -e '$0 = \"fakeclaude {args}\"; sleep 600'")
+        end = time.time() + 5
+        while not subprocess.run(["ps", "-o", "args=", "-p", self.t("display", "-p", "-t", pane, "#{pane_pid}")],
+                                 capture_output=True, text=True).stdout.startswith("fakeclaude"):
+            self.assertLess(time.time(), end, "the fake agent never started")
+            time.sleep(0.05)
+        return pane
+
+    def test_a_conversation_opened_inside_it_is_recorded(self):
+        # codex's lookup names a thread; with text in its rollout, it was used.
+        self.assertEqual(self.close_told(self.fresh_tab("fakecodex")), "not-kept")
+        roll = Path(self.tmp, ".codex", "sessions", "rollout-1-thread-from-db.jsonl")
+        roll.parent.mkdir(parents=True)
+        roll.write_text(json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}}) + "\n")
+        self.assertEqual(self.close_told(self.fresh_tab("fakecodex")), "")
+        [e] = self.entries()
+        self.assertEqual(e["session_id"], "thread-from-db")
+
+    def test_pin_and_no_describe_always_record(self):
+        pane = self.fresh_tab()
+        pid = self.t("display", "-p", "-t", pane, "#{pane_pid}")
+        Path(self.tmp, "ard", f"claude-{pid}.json").write_text(json.dumps({"session_id": "abc"}))
+        self.run_script("close", "--pin", pane)
+        self.run_script("close", "--no-describe", self.fresh_tab())
+        self.assertEqual(len(self.entries()), 2)
 
     def test_close_pin_refuses_without_an_agent_or_a_session_id(self):
         shell = self.t("new-window", "-d", "-t", "=main:", "-P", "-F", "#{pane_id}", "sleep 600")
