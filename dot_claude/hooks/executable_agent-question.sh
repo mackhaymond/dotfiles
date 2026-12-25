@@ -111,23 +111,23 @@ out=$(printf '%s' "$input" | jq -cr --arg id "$id" --arg pane "$TMUX_PANE" --arg
 [ -n "$out" ] || exit 0
 request=${out%%$'\n'*}
 transcript=${out#*$'\n'}
+case $request in *'"tool_name":"ExitPlanMode"'*) tool=ExitPlanMode ;; *) tool=AskUserQuestion ;; esac
 
 # The transcript from here on. `tail` seeks on the shared fd 8 and leaves it at the end: the fd remembers
 # the offset, and nothing before the last few KB is read (a transcript can be 150 MB). Unreadable = an
 # answer at the Mac could not be noticed, so nothing is offered.
+size=$(/usr/bin/stat -L -f %z "$transcript") # for the gateway, which looks later: the call can be there by then
+case $size in '' | *[!0-9]*) size=null ;; esac
 { exec 8<"$transcript"; } || exit 0
 tail -c 4096 <&8 >/dev/null || exit 0
 
-# This call's id: the last such call without a result, in the last 4 MB (written a moment before the hook
-# runs, or a moment after). Without it an answer at the Mac cannot be told from another result: the phone
-# may show the question, not answer it.
+# The id of this very call in the transcript lines on stdin: the last such one without a result; '' = not there.
 # Not a call that was left without a result (Claude was killed): nothing follows the open call but results
 # and notes, so one with another message of Claude's or the user's after it is not it, nor is one from
 # before this Claude started. (Not by its age: other tools of the same message may have run for long.)
-call=''
-for try in 1 2 3 4; do
-	call=$(tail -c 4000000 "$transcript" | grep -e '"type":"assistant"' -e '"type":"user"' |
-		jq -nrR --argjson r "$request" --argjson from "${claude_start:-0}" '
+call_in() {
+	local id
+	id=$(jq -nrR --argjson r "$request" --argjson from "${claude_start:-0}" '
 		def asked: [.questions[]?.question];
 		def said: if type == "string" then true else any(.[]?; .type? == "text") and all(.[]?; .type? != "tool_result") end;
 		reduce (inputs | fromjson? | objects | select(.isSidechain != true and (.message | type) == "object")) as $m ({open: [], done: []};
@@ -141,16 +141,19 @@ for try in 1 2 3 4; do
 					and ($r.tool_name == "ExitPlanMode" or ($b.input | asked) == ($r.tool_input | asked)) then .open += [$b.id]
 				else . end))
 		| .open - .done | last // empty')
-	case $call in '' | *[!A-Za-z0-9_-]*) call='' ;; *) break ;; esac
-	[ "$try" = 4 ] || sleep 0.2
-done
+	case $id in *[!A-Za-z0-9_-]*) ;; *) printf %s "$id" ;; esac
+}
+
+# Is it there already, in the last 4 MB? Claude Code (2.1.358) may write its message down only when the dialog is
+# over, the call just before its result: `answered_at_mac` finds it then, in what is new.
+call=$(tail -c 4000000 "$transcript" | grep -e '"type":"assistant"' -e '"type":"user"' | call_in)
 
 # Complete before it is visible: the readers see one rename.
 mkdir -p "$root" && chmod 700 "$root" || exit 0
 dir=$root/.$id.new
 mkdir "$dir" || { dir='' && exit 0; }
-printf '%s\n' "$request" | jq -c --arg call "$call" --arg transcript "$transcript" \
-	'. + {call: $call, transcript: $transcript, can_answer: ($call != ""), can_skip: (.tool_name == "AskUserQuestion")}' >"$dir/request.json" && mkfifo "$dir/tick" || finish
+printf '%s\n' "$request" | jq -c --arg call "$call" --arg transcript "$transcript" --argjson size "$size" \
+	'. + {call: $call, transcript: $transcript, transcript_size: $size, can_answer: true, can_skip: (.tool_name == "AskUserQuestion")}' >"$dir/request.json" && mkfifo "$dir/tick" || finish
 exec 9<>"$dir/tick" || finish # nobody writes to it: a read with a timeout is a sleep without a fork
 # A second name for the transcript: the file at its path is still that one while both are the same.
 ln "$transcript" "$dir/transcript"
@@ -168,14 +171,19 @@ belongs() {
 	[ ! -e "$dir/transcript" ] || [ "$transcript" -ef "$dir/transcript" ]
 }
 
-# Was this very call answered at the Mac? Its result in a new line; with no id known, any result ends it.
+# Was this very call answered at the Mac? Its result in a new line; with no id known yet, the call comes before it.
+# One look at a new line is a builtin; only a call of this tool is looked at with jq, and only until it is known.
 part=''
 answered_at_mac() {
 	local line full
 	while IFS= read -r -u 8 line; do
 		full=$part$line
 		part=''
-		case $full in *'"tool_result"'*) case $full in *"$call"*) return 0 ;; esac ;; esac
+		if [ -z "$call" ]; then
+			case $full in *'"type":"assistant"'* | *'"tool_use"'*) case $full in *'"name":"'"$tool"'"'*) call=$(printf '%s\n' "$full" | call_in) ;; esac ;; esac
+		else
+			case $full in *'"tool_result"'*) case $full in *"\"$call\""*) return 0 ;; esac ;; esac
+		fi
 	done
 	part+=$line # a line still being written
 	return 1
@@ -299,7 +307,7 @@ while [ -d "$dir" ]; do # gone: the gateway cancelled it
 	if answered_at_mac; then finish; fi
 	if belongs; then missed=0; else missed=$((missed + 1)); fi
 	[ "$missed" -lt 3 ] || finish
-	if [ "$missed" = 0 ] && [ -n "$call" ] && regular "$dir/answer.json"; then
+	if [ "$missed" = 0 ] && regular "$dir/answer.json"; then
 		if answered_at_mac; then finish; fi
 		# The claim: from here the gateway can no longer take the answer back. The word appended is read
 		# by the gateway through the file it still holds open (README). "printed" is no more than that:

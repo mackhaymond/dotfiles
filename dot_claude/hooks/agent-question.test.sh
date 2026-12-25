@@ -424,16 +424,38 @@ set -- $FAKE_ROW
 echo "$FAKE_CLAUDE 1 $FAKE_CLAUDE $1 $2 $3"
 EOF2
 
-# Its call is not in the transcript: shown, not answerable, and over with the next result.
+# Its call is not in the transcript: Claude Code 2.1.358 may write it down only when the dialog is over. Answered all the same.
 cp "$T" "$tmp/keep"
-call z1 Bash '{}' >"$T"
+{ call z0 AskUserQuestion "$ONE" && result z0 && call z1 Bash '{}'; } >"$T"
 start "$(payload AskUserQuestion "$ONE")"
-check "no call: not answerable" eq "$(jq -c '[.call,.can_answer]' "$dir/request.json")" '["",false]'
-answer '{"answers":[{"question":"Which snack?","labels":["Apple"]}]}'
-sleep 0.8
-check "no call: an answer is not taken" [ -e "$dir/answer.json" ]
+check "no call yet: answerable" eq "$(jq -c '[.call,.can_answer,.can_skip]' "$dir/request.json")" '["",true,true]'
+check "no call yet: how long the file was" eq "$(jq .transcript_size "$dir/request.json")" "$(($(wc -c <"$T")))"
 result z1 >>"$T"
-quiet_end "no call: ends with any result"
+sleep 0.8
+check "no call yet: the result of another one does not end it" running
+answer '{"answers":[{"question":"Which snack?","labels":["Apple"]}]}'
+check "no call yet: ends" ended
+check "no call yet: output" eq "$(decision)" "$(allow "$ONE" '{"Which snack?":"Apple"}')"
+check "no call yet: spool clean" clean
+
+start "$(payload AskUserQuestion "$ONE")"
+{ call z2 AskUserQuestion "$MULTI" && result z2 && call z3 Bash "$ONE" && result z3; } >>"$T"
+sleep 0.8
+check "no call yet: neither another question nor another tool ends it" running
+{ call z4 AskUserQuestion "$ONE" && call z5 Bash '{}' && result z5; } >>"$T"
+sleep 0.8
+check "a late call: open until its own result" running
+result z4 >>"$T"
+quiet_end "a late call, answered at the Mac"
+
+start "$(payload AskUserQuestion "$ONE")"
+{ call z6 AskUserQuestion "$ONE" && result z6; } >>"$T"
+quiet_end "a late call and its result at once"
+
+start "$(payload ExitPlanMode "$PLAN")"
+check "no call yet, a plan: answerable" eq "$(jq -c '[.call,.can_answer,.can_skip]' "$dir/request.json")" '["",true,false]'
+{ call z7 ExitPlanMode "$PLAN" && result z7; } >>"$T"
+quiet_end "a late plan, answered at the Mac"
 
 # Calls that were left without a result are not this dialog's: a message of the user's or of Claude's
 # follows, or they are from before this Claude started. Tools of the same message may take long before it.
