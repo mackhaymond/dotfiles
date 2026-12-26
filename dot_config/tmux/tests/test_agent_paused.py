@@ -301,6 +301,24 @@ exec "%s" "$@"
                 self.assertEqual(self.opt("@agent_state"), "paused")
                 self.assertEqual(self.opt("@agent_turn_result"), "w%d paused" % i)
 
+    def test_a_scheduled_prompt_writes_nothing_while_a_pause_is_saved(self):
+        # agent-gate.sh blocks it (no turn, no Stop), so the tab must not
+        # read running. With no saved pause it is a turn as ever.
+        d = Path(tempfile.mkdtemp(prefix="held-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.env["AGENT_PAUSE_STATE_DIR"] = str(d)
+        self.env["AGENT_GATE_SH"] = str(Path(__file__).resolve().parents[3] / "dot_claude" / "hooks"
+                                        / "executable_agent-gate.sh")
+        self.set_opt("@agent_state", "idle")
+        (d / "paused.json").write_text("{}")
+        (d / "holding").touch()
+        for src in ("loop_wakeup", "schedule_wakeup"):
+            self.prompt_src("daily sync", "h-" + src, src)
+            self.assertEqual(self.opt("@agent_state"), "idle")
+        (d / "holding").unlink()
+        self.prompt_src("daily sync", "h3", "schedule_wakeup")
+        self.assertEqual(self.opt("@agent_state"), "running")
+
     def test_an_unverified_message_from_a_peer_is_not_macks(self):
         # Opens "[message from @x]" but no fresh @agent_inbound entry matches
         # (stale, or never stamped): not verified, and still never Mack's.

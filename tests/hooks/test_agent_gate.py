@@ -170,6 +170,95 @@ esac
         self.assertEqual((r.returncode, r.stdout), (0, b""))
         self.assertLess(took, 2)
 
+    # -- the paused hold ---------------------------------------------------
+    def paused(self):
+        d = os.path.join(self.d, ".local", "state", "agent-pause")
+        os.makedirs(d, exist_ok=True)
+        for name in ("paused.json", "holding"):
+            open(os.path.join(d, name), "w").close()
+        self.env["TMUX_PANE"] = "%7"
+        return os.path.join(d, "held")
+
+    def prompt(self, source, text="Daily sync"):
+        p = json.dumps({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": text,
+                        "source": source}, separators=(",", ":"))
+        return self.gate("prompt", stdin=p.encode())[0], p
+
+    def test_a_scheduled_prompt_is_blocked_and_kept_while_paused(self):
+        for source in ("schedule_wakeup", "loop_wakeup"):
+            held = self.paused()
+            r, p = self.prompt(source, "it's 100% \\n \"quoted\"\nline two")
+            self.assertEqual((r.returncode, json.loads(r.stdout)["decision"]), (0, "block"), r.stderr)
+            (name,) = os.listdir(held)
+            self.assertTrue(name.endswith(".held"))
+            with open(os.path.join(held, name)) as f:
+                head, body = f.read().split("\n", 1)
+            self.assertEqual(head.split()[1], "%7")
+            self.assertEqual(body, p + "\n")          # the payload, byte for byte
+            shutil.rmtree(held)
+
+    LONG = "Daily sync of the tracker, \"quoted\" and\nwrapped. " * 9      # past the record's 200
+
+    def fired(self, prompt, age=0, late=0):
+        """A transcript with the scheduler's record of `prompt`, `age` s old,
+        written `late` s from now. -> the hook payload (no `source`: 2.1.358)."""
+        tp = os.path.join(self.d, "t.jsonl")
+        rec = {"type": "system", "subtype": "scheduled_task_fire", "prompt": prompt[:200], "timestamp":
+               time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - age)) + ".994Z"}
+
+        def write():
+            with open(tp, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        with open(tp, "w") as f:
+            f.write('{"type":"user"}\nnot json\n')
+        threading.Timer(late, write).start() if late else write()
+        return lambda text: json.dumps({"session_id": "s1", "hook_event_name": "UserPromptSubmit",
+                                        "transcript_path": tp, "prompt": text}, separators=(",", ":")).encode()
+
+    def test_a_scheduled_prompt_is_known_by_its_fire_record(self):
+        for late in (0, 0.5):
+            held = self.paused()
+            p = self.fired(self.LONG, late=late)(self.LONG)
+            r, _ = self.gate("prompt", stdin=p)
+            self.assertEqual(json.loads(r.stdout or b"{}").get("decision"), "block", (late, r.stderr))
+            self.assertEqual(len(os.listdir(held)), 1)
+            self.assertEqual(self.gate("scheduled", stdin=p)[0].returncode, 0)
+            shutil.rmtree(held)
+
+    def test_a_typed_prompt_passes_beside_a_fire_record(self):
+        held = self.paused()
+        for payload in (self.fired(self.LONG)("what's next?"), self.fired(self.LONG, age=300)(self.LONG)):
+            r, took = self.gate("prompt", stdin=payload)
+            self.assertEqual((r.returncode, r.stdout), (0, b""))
+            self.assertLess(took, 4)                   # the hook's own timeout is 5 s
+            self.assertEqual(self.gate("scheduled", stdin=payload)[0].returncode, 1)
+        self.assertFalse(os.path.exists(held))
+        os.unlink(os.path.join(os.path.dirname(held), "holding"))
+        p = self.fired(self.LONG)(self.LONG)           # nothing holds: not even looked for
+        self.assertEqual(self.gate("scheduled", stdin=p)[0].returncode, 1)
+        self.assertEqual(self.gate("prompt", stdin=p)[0].stdout, b"")
+
+    def test_every_other_prompt_passes_while_paused(self):
+        held = self.paused()
+        for source, text in (("user", "hi"), ("system", "go on"), ("poll_event", "x"),
+                             ("user", 'say "source":"schedule_wakeup" to me')):
+            r, _ = self.prompt(source, text)
+            self.assertEqual((r.returncode, r.stdout), (0, b""), text)
+        self.assertFalse(os.path.exists(held))
+
+    def test_a_scheduled_prompt_passes_when_it_cannot_be_kept(self):
+        held = self.paused()
+        with open(held, "w"):
+            pass                                       # a file where the folder goes
+        self.assertEqual(self.prompt("schedule_wakeup")[0].stdout, b"")
+
+    def test_a_scheduled_prompt_passes_unpaused_or_outside_tmux(self):
+        self.env["TMUX_PANE"] = "%7"
+        self.assertEqual(self.prompt("schedule_wakeup")[0].stdout, b"")
+        self.paused()
+        del self.env["TMUX_PANE"]
+        self.assertEqual(self.prompt("schedule_wakeup")[0].stdout, b"")
+
     def test_the_codex_registration_fails_open_without_the_script(self):
         """The modify script's command (GATE, rendered): a missing gate exits
         0 and prints nothing, under zsh (Codex's $SHELL here) and sh."""

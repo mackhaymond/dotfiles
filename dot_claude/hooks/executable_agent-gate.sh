@@ -1,6 +1,6 @@
 #!/bin/sh
 # Claude Code gate against unattended usage burn.
-# Usage: agent-gate.sh pre-tool|prompt|wake-hold
+# Usage: agent-gate.sh pre-tool|prompt|wake-hold|scheduled
 #
 # wake-hold: the DarkWake hold (1.) ONLY, then exit 0 with nothing on
 #    stdout. Codex's PreToolUse registers this mode (~/.codex/hooks.json,
@@ -24,9 +24,75 @@
 # 2. Weekly reserve. Stop work on the main account at RESERVE_PCT weekly so the
 #    rest stays usable from the phone. `touch ~/.claude/reserve-override`
 #    bypasses it until the next weekly reset.
+# 3. Paused hold (prompt only). While the pause key holds (paused.json and
+#    holding both there: agent-pause.py's holding()), a prompt the SCHEDULER sends (a cron, a /loop or ScheduleWakeup
+#    wake-up: scheduled(), below) is stopped before it costs anything and kept in
+#    held/; `agent-pause.py` hands it to the agent once Mack resumes or voids
+#    (docs/agent-pause.md, "Scheduled runs and snoozes wait"). 2026-12-26: a
+#    daily run fired in a lid-shut DarkWake of a paused night.
 #
 # Fails OPEN: any unreadable input lets Claude run. Never SIGSTOPs anything.
-cat >/dev/null 2>&1
+PAUSE_DIR=${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}
+holding() {
+	[ -n "${TMUX_PANE:-}" ] && [ -e "$PAUSE_DIR/holding" ] && [ -e "$PAUSE_DIR/paused.json" ]
+}
+
+# Did the scheduler send this prompt ($payload)? The hook's `source` would say
+# (schedule_wakeup | loop_wakeup), but 2.1.358 leaves it out of the payload.
+# What every version does (89 of 89 fires, 2.1.318-2.1.358) is write a
+# scheduled_task_fire record to the transcript ~10 ms earlier, with the
+# prompt's first 200 characters: a fresh one that this prompt starts with is
+# it. The record may reach the disk after we start, so look for ~1.5 s; only
+# prompts sent while a pause holds ever wait that long.
+scheduled() {
+	case $payload in
+	# A quote inside the prompt's own text is escaped, so it can't fake this.
+	*'"source":"schedule_wakeup"'* | *'"source":"loop_wakeup"'* | \
+		*'"source": "schedule_wakeup"'* | *'"source": "loop_wakeup"'*) return 0 ;;
+	esac
+	tp=$(printf '%s\n' "$payload" | jq -r '.transcript_path // empty' 2>/dev/null)
+	[ -n "$tp" ] || return 1
+	n=0
+	while [ $n -lt 10 ]; do
+		[ ! -f "$tp" ] || { printf '%s\n' "$payload" && tail -n 40 "$tp"; } 2>/dev/null | jq -Rne '
+			(input | fromjson | .prompt // "") as $p
+			| [inputs | fromjson? | select(type == "object" and .subtype == "scheduled_task_fire")
+			   | select((.timestamp | sub("[.][0-9]+Z$"; "Z") | fromdateiso8601) > now - 60)
+			   | .prompt // "" | . as $f | select($f != "" and ($p | startswith($f)))]
+			| length > 0' >/dev/null 2>&1 && return 0
+		n=$((n + 1))
+		sleep 0.15
+	done
+	return 1
+}
+
+# For the tab hook, which runs beside this one: exit 0 = `prompt` is holding
+# this very prompt, so no turn starts.
+if [ "${1:-}" = scheduled ]; then
+	payload=$(cat 2>/dev/null)
+	holding && scheduled
+	exit
+fi
+
+if [ "${1:-}" = prompt ] && holding; then
+	payload=$(cat 2>/dev/null)
+	if scheduled; then
+		# Line 1 "<epoch> <pane>", then the payload. Written whole, then named.
+		held=$PAUSE_DIR/held/$(date +%s).$$
+		if mkdir -p "$PAUSE_DIR/held" 2>/dev/null &&
+			(umask 077 && printf '%s %s\n%s\n' "$(date +%s)" "$TMUX_PANE" "$payload" >"$held.tmp") 2>/dev/null &&
+			mv "$held.tmp" "$held.held" 2>/dev/null; then
+			# Resumed in between: the release may have looked already. Whoever
+			# takes the file runs it: we do (rm worked) or the release did.
+			if [ -e "$PAUSE_DIR/holding" ] || ! rm "$held.held" 2>/dev/null; then
+				printf '{"decision":"block","reason":"Agents are paused: this scheduled run is held and starts when Mack resumes."}\n'
+				exit 0
+			fi
+		fi
+	fi
+else
+	cat >/dev/null 2>&1
+fi
 
 MAIN=mackhaymond@gmail.com
 RESERVE_PCT=90
@@ -73,7 +139,7 @@ if [ -f "$OVERRIDE" ] && [ "$(stat -f %m "$OVERRIDE")" -ge $((resets - 604800)) 
 	exit 0
 fi
 
-# 3. An agent-spawn CHILD stopped by the reserve (2026-11-25): nobody is
+# 4. An agent-spawn CHILD stopped by the reserve (2026-11-25): nobody is
 #    watching its tab, so say why on the tab itself - `failed` with the
 #    reason, which agent-spawn wait reports and the parent's ask surfaces
 #    (docs/agent-tab-indicator.md §8). Only a child: its window has the raw

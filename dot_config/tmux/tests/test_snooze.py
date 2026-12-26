@@ -571,6 +571,24 @@ class WakeDue(Base):
                 self.assertEqual(self.calls("closed-tabs.sh"), [["wake", "A"]])
                 self.assertIn(["wake", "@5"], self.calls("stash.sh"))
 
+    def test_a_saved_pause_holds_every_wake_until_it_is_gone(self):
+        # The pause key's paused.json: no tab comes back while agents are
+        # paused; the alarm stays due and the next tick after takes it.
+        d = Path(self.tmp, ".local", "state", "agent-pause")
+        d.mkdir(parents=True)
+        (d / "paused.json").write_text("{}")
+        (d / "holding").touch()
+        self.next_file.write_text(f"{self.now - 5}\n")
+        self.history(entry("A", pinned=True, wake_at=self.now - 5))
+        self.rows(("@5", self.now - 5))
+        self.run_script("wake-due")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.next_file.read_text().strip(), str(self.now - 5))
+        (d / "holding").unlink()      # a resume that missed someone keeps the set
+        self.run_script("wake-due")
+        self.assertEqual(self.calls("closed-tabs.sh"), [["wake", "A"]])
+        self.assertIn(["wake", "@5"], self.calls("stash.sh"))
+
     def test_held_lock_skips(self):
         (self.sdir / "wake.lock").mkdir()
         self.next_file.write_text(f"{self.now - 5}\n")

@@ -984,6 +984,122 @@ class PauseKey(Harness):
     def wopt(self, pane, name):
         return self.t("display", "-p", "-t", pane, "#{%s}" % name).strip()
 
+    # -- scheduled runs held by the pause (agent-gate.sh's held/) ----------
+    def hold(self, sid, prompt="Daily sync", at=1798295880, n=1):
+        d = self.dir / "state" / "held"
+        d.mkdir(exist_ok=True)
+        (d / ("%d.%d.held" % (at, n))).write_text("%d %%99\n%s\n" % (
+            at, json.dumps({"session_id": sid, "prompt": prompt, "source": "schedule_wakeup"})))
+
+    def held(self, want=None):
+        """held/'s files; want: once they are that (the release is a process
+        of its own), or whatever is there after 10 s."""
+        d, end = self.dir / "state" / "held", time.time() + 10
+        while True:
+            now = sorted(p.name for p in d.iterdir())
+            if want is None or now == want or time.time() > end:
+                return now
+            time.sleep(0.05)
+
+    def test_a_resume_hands_over_held_runs_once_each(self):
+        self.env["AGENT_PAUSE_GONE_WAIT"] = "0.1"
+        a = self.window("running")
+        idle = self.window("idle")
+        self.press()
+        self.hold("sid-2", n=1)
+        self.hold("sid-2", at=1798299480, n=2)           # the same one an hour later
+        self.hold("sid-2", "Weekly", n=3)
+        self.hold("sid-gone", n=4)
+        self.press()
+        self.assertEqual(self.held([]), [])
+        to_idle = sorted(c["message"] for c in self.stub.calls if c["pane"] == idle)
+        self.assertEqual(len(to_idle), 2, to_idle)
+        self.assertIn("fired 2 times", to_idle[0])
+        self.assertTrue(to_idle[0].endswith("\n\nDaily sync"))
+        self.assertTrue(to_idle[1].endswith("\n\nWeekly"))
+        self.assertEqual(len([c for c in self.stub.calls if c["pane"] == a]), 2)   # PAUSE, RESUME
+
+    def test_a_void_hands_over_held_runs_too(self):
+        self.window("running")
+        idle = self.window("idle")
+        self.press()
+        self.hold("sid-2")
+        self.run_script("void", "")
+        self.assertEqual(self.held([]), [])
+        self.assertEqual([c["pane"] for c in self.stub.calls][-1:], [idle])
+
+    def test_a_partial_resume_ends_the_hold_and_a_failed_one_does_not(self):
+        a = self.window("running")
+        self.window("idle")
+        self.press()
+        self.hold("sid-2")
+        url, self.env["TMUX_MCP_URL"] = self.env["TMUX_MCP_URL"], "http://127.0.0.1:9/mcp"
+        self.press()                                      # nothing went out
+        self.assertTrue((self.dir / "state" / "holding").exists())
+        self.assertEqual(self.held(), ["1798295880.1.held"])
+        self.env["TMUX_MCP_URL"] = url
+        self.stub.reply[a] = "refuse"
+        self.press()
+        self.assertTrue(self.state())                     # a stays saved
+        self.assertFalse((self.dir / "state" / "holding").exists())
+        self.assertEqual(self.held([]), [])
+
+    def test_a_held_run_not_delivered_is_kept_for_release_held(self):
+        self.window("running")
+        idle = self.window("idle")
+        self.press()
+        self.hold("sid-2")
+        self.assertIn("still paused", self.run_script("release-held").stdout)
+        (self.dir / "state" / "holding").unlink()
+        self.stub.reply[idle] = "refuse"
+        self.assertIn("not delivered", self.run_script("release-held").stdout)
+        self.assertEqual(self.held(), ["1798295880.1.held"])
+        # A release that died mid-delivery leaves a claim: the next takes it up.
+        d = self.dir / "state" / "held"
+        (d / "1798295880.1.held").rename(d / "1798295880.1.taken")
+        del self.stub.reply[idle]
+        self.assertIn("started 1 scheduled run", self.run_script("release-held").stdout)
+        self.assertEqual(self.held(), [])
+
+    def test_a_session_still_coming_up_gets_its_held_run(self):
+        idle = self.window("idle", agent=False)
+        self.hold("sid-late")
+        t = threading.Timer(1.0, self.record, [idle, "sid-late"])
+        t.start()
+        self.addCleanup(t.cancel)
+        self.assertIn("started 1 scheduled run", self.run_script("release-held").stdout)
+        self.assertEqual(self.stub.panes(), [idle])
+
+    def test_a_second_release_waits_for_the_first(self):
+        # The first read held/ already: what came in since is the second's.
+        self.window("idle")
+        self.hold("sid-1", "one", n=1)
+        self.stub.on_call = lambda args: args["message"].endswith("one") and time.sleep(1.5)
+        ps = []
+        for n in (1, 2):
+            ps.append(subprocess.Popen([sys.executable, str(SCRIPT), "release-held", "--toast", ""], env=self.env))
+            time.sleep(0.8)
+            if n == 1:
+                self.hold("sid-1", "two", n=2)
+        for p in ps:
+            p.wait(20)
+        self.assertEqual(self.held(), [])
+        self.assertEqual([c["message"][-3:] for c in self.stub.calls], ["one", "two"])
+
+    def test_a_new_pause_stops_the_release(self):
+        self.window("idle")
+        for n in (1, 2, 3):
+            self.hold("sid-1", "job %d" % n, n=n)
+        st = self.dir / "state"
+
+        def pause_again(_):
+            (st / "paused.json").write_text("{}")
+            (st / "holding").touch()
+        self.stub.on_call = pause_again
+        self.run_script("release-held")
+        self.assertEqual(len(self.stub.calls), 1)
+        self.assertEqual(self.held(), ["1798295880.2.held", "1798295880.3.held"])
+
     def test_void_forgets_the_pause_and_messages_nobody(self):
         # Mack, 2026-10-28: a void cancels the RESUME, not the pause. The
         # agents stay paused (flag and state untouched) and each flag is

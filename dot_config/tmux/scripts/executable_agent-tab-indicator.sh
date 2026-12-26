@@ -4383,6 +4383,14 @@ case "$mode" in
         fi
         t_src=""
         { IFS= read -r t_id; IFS= read -r t_pre; IFS= read -r t_sys; IFS= read -r t_src; } <<<"$tj" || true
+        # A scheduled prompt while a pause is saved: agent-gate.sh (running
+        # beside this hook) blocks it and keeps it for the resume, so no turn
+        # starts and no Stop would ever end a `running` written here.
+        t_pd="${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}"
+        if [ "$agent" = claude ] && [ -e "$t_pd/holding" ] && [ -e "$t_pd/paused.json" ] \
+           && /bin/sh "${AGENT_GATE_SH:-$HOME/.claude/hooks/agent-gate.sh}" scheduled <<<"$payload" 2>/dev/null; then
+            exit 0
+        fi
         [ -n "$t_id" ] || t_id=-
         printf -v t_now '%(%s)T' -1 2>/dev/null || t_now=$(now_epoch)
         # Match the prompt against the pending inbound messages.

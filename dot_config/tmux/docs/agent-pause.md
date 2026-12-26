@@ -362,6 +362,38 @@ as `done` or `idle`, so a tile is right before the hook writes `paused`.
   `message_agent`, so the tab hook may classify that turn as agent-started
   (`agent-tab-indicator.md` §6). `paused` wins over the quiet restore.
 
+## Scheduled runs and snoozes wait
+
+**Incident, 2026-12-26.** A pause was saved at 8:33 PM and the lid shut. In the
+morning's DarkWakes a snoozed tab came back (its catch-up prompt began a turn)
+and an idle agent's daily cron fired. Neither was in the paused set, so nothing
+stopped them: both began a turn, hung in the DarkWake hold, and were running
+when Mack opened the lid. So from the PAUSE until Mack is back (`holding` and
+`paused.json` both exist), nothing starts itself:
+
+- **Snoozes** (`snooze.sh wake-due`): the timer's tick does nothing. The alarms
+  stay due, and the first tick after the hold (under a minute) takes them.
+- **Scheduled prompts** (a cron, a `/loop` or ScheduleWakeup wake-up, known by
+  the `scheduled_task_fire` record Claude writes to the transcript just before:
+  2.1.358's hook payload carries no `source`):
+  `agent-gate.sh prompt` blocks the prompt before any request is made and keeps
+  it in `held/<epoch>.<pid>.held` (line 1 `<epoch> <pane>`, then the payload).
+  The tab hook asks the same script (`agent-gate.sh scheduled`) and writes
+  nothing for it, so the tab stays idle.
+
+`holding` goes at the first resume that got its messages out (even one that
+missed an agent and keeps it saved) or a void. Then `start_release` hands the
+held runs over in a process of its own (`release-held --toast`), so no press,
+popup or notch click waits on it or cuts it short: one message per agent and
+prompt, however many times it fired, found by session id. Each is claimed
+(`.taken`) just before it goes out, a claim a dead release left is taken up by
+the next one, and a new pause stops the rest. A session with no live tab gets
+90 s to come up, then loses its run; an agent that could not be reached keeps it
+for the next press, or `agent-pause.py release-held`. A toast says either.
+
+Only while a set is saved: a lid shut with nobody working saves none, and then
+schedules and snoozes run as ever. Not held: a Claude outside tmux, Codex.
+
 ## Dismiss and void (after the lid opens)
 
 Mack, 2026-10-21: on opening the laptop he may not want everyone back yet, but

@@ -219,6 +219,12 @@ if [ "${1:-}" = wake-due ]; then
             [ "$next" -gt "$now" ] && exit 0
             ;;
     esac
+    # PAUSED (the pause key's holding(), docs/agent-pause.md "Scheduled runs
+    # and snoozes wait"): no tab comes back until Mack resumes or voids. The
+    # alarms stay due, so the first tick after that takes them. 2026-12-26: a
+    # snooze came back in a lid-shut DarkWake and its catch-up began a turn.
+    pause_dir="${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}"
+    [ -e "$pause_dir/holding" ] && [ -e "$pause_dir/paused.json" ] && exit 0
 fi
 
 # A UTF-8 locale, ALWAYS, and exported, as stash.sh does it: a tmux client

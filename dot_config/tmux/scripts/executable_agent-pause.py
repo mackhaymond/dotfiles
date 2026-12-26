@@ -94,6 +94,8 @@ LAST = STATE_DIR / "paused.last.json"
 LOG = STATE_DIR / "log"
 LOCK = STATE_DIR / "lock"
 PROGRESS = STATE_DIR / "progress.json"
+HOLDING = STATE_DIR / "holding"          # nothing starts itself meanwhile (holding())
+HELD_DIR = STATE_DIR / "held"            # scheduled runs agent-gate.sh kept (release_held)
 VIEW = STATE_DIR / "view.pid"            # the open PAUSE popup's watch pid (pause_view_open)
 MCP_URL = os.environ.get("TMUX_MCP_URL") or (
     "http://127.0.0.1:%s/mcp" % (os.environ.get("TMUX_MCP_PORT") or "7998"))
@@ -1201,6 +1203,7 @@ def finish_pause(client, prog, targets, unidentified):
     # paused.json BEFORE the final progress: the popup reads it on "done".
     write_json(STATE, {"version": 1, "paused_at": now_iso(), "targets": ok, "failed": bad,
                        "unidentified": unidentified})
+    HOLDING.touch()
     set_paused_option(len(ok))
     # "pausing": the PAUSE was delivered, nobody has stopped yet (the popup
     # counts the stops, from agent-status's stopped_for_pause).
@@ -1336,6 +1339,7 @@ def finish_resume(client, prog, st, live, gone):
     # one has no pane to flag; a dropped one is no longer paused at all).
     mark_paused([t["resume_pane"] for t in bad if not t.get("dropped")], True, repause=True)
     attempts = int(st.get("resume_attempts") or 0) + 1
+    end_hold()   # Mack is back, whoever this resume missed
     write_json(LAST, dict(st, resumed_at=now_iso(), resume=live + gone,
                           still_paused=len(keep), resume_attempts=attempts))
     if keep:
@@ -1439,6 +1443,7 @@ def toggle(client, resume_only=False, expect=None, plan=None):
     tail = limit_after_press()
     if tail:
         display(client, tail.lstrip(" ·"))
+    start_release(client)
 
 
 # The key asks first (Mack, 2026-11-23): Space goes ahead, any other key
@@ -1640,6 +1645,7 @@ def void_pause(client):
         else:
             n = len({panes[p]["window_id"] for p in where if panes[p]["agent_paused"]})
         write_json(LAST, dict(st, voided_at=now_iso(), still_paused=n))
+        end_hold()
         try:
             STATE.unlink()
         except FileNotFoundError:
@@ -1652,6 +1658,164 @@ def void_pause(client):
              "still_paused": n, "targets": st["targets"]})
         return None if pause_view_open() else msg
     return under_lock(client, run)
+
+
+# ----------------------------------------- scheduled runs held by a pause
+
+# HOLDING: nothing starts itself (docs/agent-pause.md, "Scheduled runs and
+# snoozes wait"). agent-gate.sh, agent-tab-indicator.sh and snooze.sh ask the
+# same two files. On from the PAUSE to the first resume that got its messages
+# out (Mack is back, even if one agent was missed and stays saved) or a void.
+def holding():
+    return HOLDING.exists() and STATE.exists()
+
+
+def end_hold():
+    try:
+        HOLDING.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def start_release(client):
+    """The held runs, handed over by a process of its own: a press never waits
+    on their deliveries, and neither the popup closing nor CuaNotch's deadline
+    on a void can cut them short. It toasts the outcome itself."""
+    try:
+        if holding() or not HELD_DIR.is_dir() or not any(HELD_DIR.glob("*.[ht]*")):
+            return
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "release-held", "--toast", client or ""],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        log({"mode": "warn", "message": "release held: %s: %s" % (type(e).__name__, e)})
+
+
+def read_held():
+    """{(session id, prompt): [run]} of agent-gate.sh's held/*.held: "<epoch>
+    <pane>", then the hook's payload. A .taken is a release that died: back
+    to .held first (held.lock is ours, so nobody is on it). It may have been
+    delivered already: twice beats never. One that cannot be read is put
+    aside as .bad."""
+    for f in HELD_DIR.glob("*.taken"):
+        os.rename(f, f.with_suffix(".held"))
+    runs = {}
+    for f in sorted(HELD_DIR.glob("*.held")):
+        try:
+            head, body = f.read_text().split("\n", 1)
+            d = json.loads(body)
+            run = {"path": f, "at": int(head.split()[0]), "prompt": str(d["prompt"])}
+            runs.setdefault((str(d["session_id"]), run["prompt"]), []).append(run)
+        except FileNotFoundError:
+            pass   # the gate took it back
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+            log({"mode": "warn", "message": "unreadable held run %s: %s" % (f, e)})
+            try:
+                os.rename(f, f.with_suffix(".bad"))
+            except OSError:
+                pass
+    return runs
+
+
+def move_held(group, suffix):
+    """Rename a group's files (None: delete them) -> the runs that were there."""
+    done = []
+    for r in group:
+        try:
+            if suffix:
+                to = r["path"].with_suffix(suffix)
+                os.rename(r["path"], to)
+                r["path"] = to
+            else:
+                r["path"].unlink()
+            done.append(r)
+        except OSError:
+            pass
+    return done
+
+
+def held_message(run, times):
+    when = datetime.fromtimestamp(run["at"]).strftime("%b %-d, %-I:%M %p")
+    return ("[pause key] Your own scheduled prompt fired %s while Mack had the agents paused, "
+            "so it was held. The pause is over: run it now%s. The prompt:\n\n%s"
+            % ("%d times (last %s)" % (times, when) if times > 1 else when,
+               ", once" if times > 1 else "", run["prompt"]))
+
+
+# A session with no live record is given this long to come up (a restore after
+# a restart rewrites the records one by one) before its held run is dropped.
+GONE_WAIT = float(os.environ.get("AGENT_PAUSE_GONE_WAIT") or 90)
+
+
+def release_held(wait=False):
+    """Hand the held runs to their agents, found by session id. The same
+    prompt held several times runs once. Each is claimed (.taken) just before
+    it goes out, and a new pause stops the rest. One that could not be
+    delivered stays for the next press or `release-held`. wait: for a release
+    already running, which read held/ before what this one is for came in.
+    -> the toast's words."""
+    if holding() or not HELD_DIR.is_dir():
+        return ""
+    sent, gone, kept, err, mcp = 0, 0, 0, "", None
+    with open(STATE_DIR / "held.lock", "a") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError:
+            return "another release is running: try again in a minute"
+        runs, deadline = read_held(), time.time() + GONE_WAIT
+        try:
+            while runs and not holding():
+                panes = {r["session_id"]: p for p, r in agent_records().items() if r["kind"] == "claude"}
+                late = time.time() >= deadline
+                for key in [k for k in runs if k[0] in panes or late]:
+                    if holding():
+                        break
+                    group, pane = move_held(runs.pop(key), ".taken"), panes.get(key[0])
+                    if not group:
+                        continue
+                    if not pane:
+                        result, detail = "gone", "no live tab runs this session"
+                    else:
+                        try:
+                            mcp = mcp or open_mcp()
+                            result, detail = deliver(mcp, [(0, pane)], held_message(group[-1], len(group)))[0]
+                        except McpError as e:
+                            result, detail = "failed", str(e)
+                    log({"mode": "release-held", "session_id": key[0], "pane": pane, "times": len(group),
+                         "result": result, "detail": detail, "prompt": key[1][:200]})
+                    if result in REACHED:
+                        sent += 1
+                        move_held(group, None)
+                    elif result == "gone":
+                        gone += 1
+                        move_held(group, None)
+                    else:
+                        kept, err = kept + 1, detail
+                        move_held(group, ".held")
+                if runs and not late:
+                    time.sleep(min(2, max(0.05, deadline - time.time())))
+        finally:
+            if mcp:
+                mcp.close()
+    said = []
+    if sent:
+        said.append("▶ started %d scheduled run%s held by the pause" % (sent, "" if sent == 1 else "s"))
+    if gone:
+        said.append("%d held run%s dropped: its session is gone" % (gone, "" if gone == 1 else "s"))
+    if kept:
+        said.append("%d held run%s not delivered (%s), kept for the next press"
+                    % (kept, "" if kept == 1 else "s", err))
+    return " · ".join(said)
+
+
+def release_toast(client):
+    said = release_held(wait=True)
+    # A toast can hide an open popup's last view (void_pause): let it go first.
+    end = time.time() + 15
+    while said and pause_view_open() and time.time() < end:
+        time.sleep(0.5)
+    if said:
+        display(client, said)
 
 
 # --------------------------------------------------------- rate limits
@@ -3694,6 +3858,7 @@ def locked_resume(wait=3.0):
         msg, popup = do_resume("popup", st)
     finally:
         lf.close()
+    start_release("")
     return popup is not None, msg + limit_after_press()   # outside the lock (RATE LIMITS)
 
 
@@ -3989,6 +4154,17 @@ def main(argv):
                 display(client, msg)
         except Exception:
             pass
+        if cmd == "void":
+            start_release(client)
+        return 0
+    if cmd == "release-held":   # by hand, after a release that could not deliver
+        if argv[2:3] == ["--toast"]:   # start_release
+            try:
+                release_toast(argv[3] if len(argv) > 3 else "")
+            except Exception as e:
+                log({"mode": "error", "message": "release held: %s: %s" % (type(e).__name__, e)})
+        else:
+            print(release_held() or "nothing held (or agents are still paused)")
         return 0
     # The rate-limit commands run from hooks, the watcher and sidebar clicks
     # (run-shell -b), so like the key they never print and never exit
@@ -4045,7 +4221,7 @@ def main(argv):
             select.select([sys.stdin], [], [], 30)
         return 0
     sys.stderr.write("usage: agent-pause.py key|toggle|resume <client_name> | dismiss|void [client_name]"
-                     " | status | dry-run"
+                     " | status | dry-run | release-held"
                      " | watch pause|resume [--demo] [--press <id>]"
                      " | limit-add <window> | limit-tick | limit-auto on|off|toggle"
                      " | limit-resume [--force] <window>\n")
