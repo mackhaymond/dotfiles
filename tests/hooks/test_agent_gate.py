@@ -225,6 +225,15 @@ esac
             self.assertEqual(self.gate("scheduled", stdin=p)[0].returncode, 0)
             shutil.rmtree(held)
 
+    def test_a_typed_prompt_that_starts_like_a_short_schedule_is_not_it(self):
+        self.paused()
+        p = self.fired("check the deploy")
+        self.assertEqual(self.gate("scheduled", stdin=p("check the deploy"))[0].returncode, 0)
+        self.assertEqual(self.gate("scheduled", stdin=p("check the deploy logs too"))[0].returncode, 1)
+        long = "\U0001f680" * 100 + " go"                 # 200 UTF-16 units are its first 100
+        p = self.fired(long[:100])
+        self.assertEqual(self.gate("scheduled", stdin=p(long))[0].returncode, 0)
+
     def test_a_typed_prompt_passes_beside_a_fire_record(self):
         held = self.paused()
         for payload in (self.fired(self.LONG)("what's next?"), self.fired(self.LONG, age=300)(self.LONG)):

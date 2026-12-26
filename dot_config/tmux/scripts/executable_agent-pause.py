@@ -96,7 +96,7 @@ LOG = STATE_DIR / "log"
 LOCK = STATE_DIR / "lock"
 PROGRESS = STATE_DIR / "progress.json"
 HOLDING = STATE_DIR / "holding"          # nothing starts itself meanwhile (holding())
-LID_SEEN = STATE_DIR / "lid-seen"        # hold_tick saw the lid shut since the press
+HOLD_GRACE = 600                         # s a press with nobody working outlasts his typing (hold_tick)
 HELD_DIR = STATE_DIR / "held"            # scheduled runs agent-gate.sh kept (release_held)
 VIEW = STATE_DIR / "view.pid"            # the open PAUSE popup's watch pid (pause_view_open)
 MCP_URL = os.environ.get("TMUX_MCP_URL") or (
@@ -1698,21 +1698,30 @@ def held_alone():
 
 
 def hold_tick():
-    """End a hold with no saved set once Mack is back: the Mac slept (or
-    restarted) after the press and this is no DarkWake; or, kept awake with
-    the lid shut (Awake), a tick saw the lid shut and it is open now."""
+    """End a hold with no saved set once Mack is back at the Mac: he used its
+    keyboard, mouse or trackpad since the last wake, or, if it never slept,
+    HOLD_GRACE after the press. Never "the lid is open" or "a full wake"
+    (plugging in a dock wakes it fully with the lid shut, 2026-12-26
+    16:27:43). Not before tmux is up and restored: a restart's held runs would
+    find no tab."""
     since = held_alone()
-    if not since:
+    idle = hid_idle() if since else None
+    if idle is None:
         return
-    if max(sysctl_time("kern.sleeptime"), sysctl_time("kern.boottime")) >= since:
-        gate = os.environ.get("AGENT_GATE_SH") or os.path.expanduser("~/.claude/hooks/agent-gate.sh")
-        if subprocess.run(["/bin/sh", gate, "dark-wake"], stdin=subprocess.DEVNULL,
-                          capture_output=True, timeout=10).returncode == 0:
+    now, wake = time.time(), sysctl_time("kern.waketime")
+    boot, slept = sysctl_time("kern.boottime"), sysctl_time("kern.sleeptime")
+    if max(wake, boot, slept) >= since:
+        # The idle count may stand still in a sleep, so it is held against
+        # the time awake, never turned into a clock time.
+        if slept > wake or idle >= now - max(wake, boot) - 2:
             return
-    elif lid_shut():
-        LID_SEEN.touch()
+    elif now - idle < since + HOLD_GRACE:
         return
-    elif not LID_SEEN.exists():
+    try:
+        pend = tmux("show-options", "-gqv", "@space_restore_pending").strip()
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return
+    if pend.isdigit() and now - int(pend) < 900:
         return
 
     def run():
@@ -1723,24 +1732,26 @@ def hold_tick():
     start_release("", in_tmux=True)   # launchd kills what its tick leaves behind
 
 
-def lid_shut():
-    """AGENT_PAUSE_LID (shut | open) replaces the look (tests)."""
-    if os.environ.get("AGENT_PAUSE_LID"):
-        return os.environ["AGENT_PAUSE_LID"] == "shut"
+def hid_idle():
+    """Seconds since the last keyboard, mouse or trackpad use; None unknown.
+    AGENT_PAUSE_IDLE replaces the look (tests)."""
+    v = os.environ.get("AGENT_PAUSE_IDLE")
+    if v:
+        return float(v)
     try:
-        out = subprocess.run(["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "1"],
+        out = subprocess.run(["/usr/sbin/ioreg", "-r", "-c", "IOHIDSystem", "-d", "1", "-w", "0"],
                              capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        return False
-    return bool(re.search(r'"AppleClamshellState"\s*=\s*Yes', out))
+        return None
+    m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+    return int(m.group(1)) / 1e9 if m else None
 
 
 def end_hold():
-    for f in (HOLDING, LID_SEEN):
-        try:
-            f.unlink()
-        except FileNotFoundError:
-            pass
+    try:
+        HOLDING.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def start_release(client, in_tmux=False):
@@ -1994,11 +2005,11 @@ def clock():
 
 def sysctl_time(key):
     """A kern.*time value (epoch s), 0 when it cannot be read. Full path: the
-    snooze timer's PATH has no /usr/sbin. AGENT_PAUSE_SLEEPTIME replaces every
-    key (tests)."""
-    v = os.environ.get("AGENT_PAUSE_SLEEPTIME")
+    snooze timer's PATH has no /usr/sbin. AGENT_PAUSE_TIMES, "key=epoch …",
+    replaces them all (tests)."""
+    v = os.environ.get("AGENT_PAUSE_TIMES")
     if v:
-        return float(v)
+        return float(dict(x.split("=") for x in v.split()).get(key, 0))
     try:
         out = subprocess.run(["/usr/sbin/sysctl", "-n", key], capture_output=True, text=True,
                              timeout=5).stdout

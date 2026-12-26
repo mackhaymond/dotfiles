@@ -397,11 +397,12 @@ in it, and any text in it holds without `paused.json`. The rate-limit engine's
 auto-resume waits too. No banner shows such a hold, so it ends without Mack: at
 the next press with nobody working, a `resume` or a void, or by itself once he
 is back. For that `snooze.sh wake-due` runs `agent-pause.py hold-tick` each
-minute of it: the Mac slept after the press and this is a full wake
-(`agent-gate.sh dark-wake`), or, kept awake with the lid shut, a tick saw the
-lid shut (`lid-seen`) and it is open now. Its release goes through `tmux
-run-shell`: launchd kills whatever a tick leaves behind. A press that pauses
-agents takes the hold over.
+minute of it, which asks when the keyboard, mouse or trackpad was last used
+(`HIDIdleTime`): since the last wake, or, if the Mac never slept, over 10 min
+after the press. Not whether the lid is open or the wake a full one: plugging
+in a dock wakes it fully with the lid shut. It waits for tmux and a restart's
+restore. Its release goes through `tmux run-shell`: launchd kills whatever a
+tick leaves behind. A press that pauses agents takes the hold over.
 
 Not held: a Claude outside tmux, Codex.
 

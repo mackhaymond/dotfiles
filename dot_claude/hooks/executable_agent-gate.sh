@@ -1,6 +1,6 @@
 #!/bin/sh
 # Claude Code gate against unattended usage burn.
-# Usage: agent-gate.sh pre-tool|prompt|wake-hold|scheduled [looks]|dark-wake
+# Usage: agent-gate.sh pre-tool|prompt|wake-hold|scheduled [looks]
 #
 # wake-hold: the DarkWake hold (1.) ONLY, then exit 0 with nothing on
 #    stdout. Codex's PreToolUse registers this mode (~/.codex/hooks.json,
@@ -43,8 +43,8 @@ holding() {
 # (schedule_wakeup | loop_wakeup), but 2.1.358 leaves it out of the payload.
 # What every version does (89 of 89 fires, 2.1.318-2.1.358) is write a
 # scheduled_task_fire record to the transcript ~10 ms earlier, with the
-# prompt's first 200 characters: a fresh one that this prompt starts with is
-# it. The record is on disk ~10 ms after we start (measured), later on a busy
+# prompt's first 200 characters (UTF-16 units; all of a shorter one): a fresh
+# one that is this prompt, or a full 200 that it starts with, is it. The record is on disk ~10 ms after we start (measured), later on a busy
 # Mac: $1 = how many looks, 0.15 s apart.
 scheduled() {
 	case $payload in
@@ -60,7 +60,9 @@ scheduled() {
 			(input | fromjson | .prompt // "") as $p
 			| [inputs | fromjson? | select(type == "object" and .subtype == "scheduled_task_fire")
 			   | select((.timestamp | sub("[.][0-9]+Z$"; "Z") | fromdateiso8601) > now - 60)
-			   | .prompt // "" | . as $f | select($f != "" and ($p | startswith($f)))]
+			   | .prompt // "" | . as $f | select($f != "")
+			   | select($p == $f or (([$f | explode[] | if . > 65535 then 2 else 1 end] | add) >= 200
+			                         and ($p | startswith($f | rtrimstr("\ufffd")))))]
 			| length > 0' >/dev/null 2>&1 && return 0
 		n=$((n + 1))
 		[ $n -ge "$1" ] || sleep 0.15
@@ -78,7 +80,10 @@ fi
 
 if [ "${1:-}" = prompt ] && holding; then
 	payload=$(cat 2>/dev/null)
-	if scheduled 10; then
+	# With nobody working the pause may be on while Mack still types.
+	looks=10
+	[ ! -s "$PAUSE_DIR/holding" ] || looks=3
+	if scheduled $looks; then
 		# Line 1 "<epoch> <pane>", then the payload. Written whole, then named.
 		held=$PAUSE_DIR/held/$(date +%s).$$
 		if mkdir -p "$PAUSE_DIR/held" 2>/dev/null &&
@@ -119,12 +124,6 @@ held_up() {
 	pmset -g batt 2>/dev/null | grep -q "drawing from 'AC Power'" || return 1
 	pmset -g assertions 2>/dev/null | grep -Eq '^[[:space:]]*pid [0-9]+\((Awake|caffeinate)\):.* PreventSystemSleep named:'
 }
-
-# For agent-pause.py hold-tick: exit 0 = a DarkWake (the lid is still shut).
-if [ "${1:-}" = dark-wake ]; then
-	dark_wake
-	exit
-fi
 
 case ${1:-} in
 pre-tool | wake-hold)

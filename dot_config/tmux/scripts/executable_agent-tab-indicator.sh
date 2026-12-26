@@ -4340,6 +4340,8 @@ case "$mode" in
         # above) has seen no ask of its own yet.
         ss_add set-option -uw -t "$win" @agent_ask_seen
         ss_add set-option -uw -t "$win" @agent_ask_open
+        # Nor any schedule: the next Stop lists its own.
+        ss_add set-option -uw -t "$win" @agent_sched_next
         # Nor does an arm to settle the last conversation close this one.
         ss_add set-option -uw -t "$win" @agent_self_tab
         set_state "$win" idle
@@ -4401,9 +4403,14 @@ case "$mode" in
         # schedule the last Stop listed is due (@agent_sched_next).
         if [ "$agent" = claude ] && [ -z "$t_src" ] && [ "$t_sys" != sys ] && [ -z "$t_pre" ]; then
             t_look=1
-            [ -z "$O_SCHED" ] || [ "$((t_now0 + 2))" -lt "$O_SCHED" ] || t_look=3
+            if [ -n "$O_SCHED" ] && [ "$((t_now0 + 2))" -ge "$O_SCHED" ]; then
+                t_look=3   # once: the next Stop writes the next one
+                ss_add set-option -uw -t "$win" @agent_sched_next
+            fi
             [ "$t_hold" = 0 ] || t_look=10
-            if [ "$t_look" -gt 1 ] || tail -n 40 "$t_tp" 2>/dev/null | grep -q '"scheduled_task_fire"'; then
+            [ ! -s "$t_pd/holding" ] || t_look=3
+            # (grep -c, not -q: under pipefail a tail cut short is a failure.)
+            if [ "$t_look" -gt 1 ] || tail -n 40 "$t_tp" 2>/dev/null | grep -c '"scheduled_task_fire"' >/dev/null; then
                 /bin/sh "${AGENT_GATE_SH:-$HOME/.claude/hooks/agent-gate.sh}" scheduled "$t_look" \
                     <<<"$payload" 2>/dev/null && t_src=schedule_wakeup
             fi

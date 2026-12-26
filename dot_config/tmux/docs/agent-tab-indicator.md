@@ -2443,8 +2443,8 @@ host. With `resets_at` 0 nothing auto-resumes them either way.
   just before (`agent-gate.sh scheduled`) and takes a match as
   `schedule_wakeup`. One look, so a typed prompt never waits; up to 3, 0.15 s
   apart, once `@agent_sched_next` is due (the epoch of the session's next
-  schedule, from each Stop's `session_crons`; unset with none), and 10 while a
-  pause holds. The `source` is read for this hold
+  schedule, from each Stop's `session_crons`; unset with none, once used, and by
+  a new session), and up to 10 while a pause holds. The `source` is read for this hold
   only; the origin rules (§6) classify by the prompt exactly as before.
 - Otherwise the turn **resumes the limited work**: `running`, with the
   ordinary `run` detail (never a stale `limit`), and **loud**: the origin is

@@ -524,6 +524,7 @@ class LimitReviewTests(LimitHookHarness):
         self.fire("Daily sync", late=0.15)                 # not on disk yet when the hook looks
         self.prompt("Daily sync", "w1")
         self.assertEqual(self.opt("@thread_at"), "1000")
+        self.assertFalse(self.has("@agent_sched_next"))    # used up
         self.prompt("thanks", "u2")
         self.assertNotEqual(self.opt("@thread_at"), "1000")
         stop([])
