@@ -2437,7 +2437,14 @@ host. With `resets_at` 0 nothing auto-resumes them either way.
   a harness wake-up (TURN_JQ's `sys`), not a verified agent message, and not
   a UserPromptSubmit whose `source` (Claude 2.1.311) is `loop_wakeup`,
   `schedule_wakeup` or `poll_event`. Not `system` as a whole: native
-  auto-continuation arrives as `system`. The `source` is read for this hold
+  auto-continuation arrives as `system`. Claude 2.1.358 sends no `source`
+  (found 2026-12-26: a cron passed for Mack typing), so without one the hook
+  looks for the `scheduled_task_fire` record Claude writes to the transcript
+  just before (`agent-gate.sh scheduled`) and takes a match as
+  `schedule_wakeup`. One look, so a typed prompt never waits; up to 3, 0.15 s
+  apart, once `@agent_sched_next` is due (the epoch of the session's next
+  schedule, from each Stop's `session_crons`; unset with none), and 10 while a
+  pause holds. The `source` is read for this hold
   only; the origin rules (§6) classify by the prompt exactly as before.
 - Otherwise the turn **resumes the limited work**: `running`, with the
   ordinary `run` detail (never a stale `limit`), and **loud**: the origin is

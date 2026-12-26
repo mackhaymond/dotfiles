@@ -1120,10 +1120,13 @@ origin_read() {
     O_TEND=""
     # @agent_keyed ("<epoch> <from>", bare tokens): tmux-mcp's send_keys.
     O_KEYED=""
-    out=$(tmux display-message -p -t "$1" "x${US}#{@agent_turn_origin}${US}#{@agent_state}${US}#{@agent_since}${US}#{@agent_detail_kind}${US}#{@agent_prior_state}${US}#{@agent_prior_since}${US}#{@agent_prior_detail_kind}${US}#{@agent_turn_result}${US}#{@agent_bg_owner}${US}#{@agent_paused}${US}#{@agent_turn_start}${US}#{@agent_limit}${US}#{@agent_limit_lifted}${US}#{@agent_pause_voided}${US}#{@agent_turn_end}${US}#{@agent_inbound}${US}#{@agent_inbound_seen}${US}#{@agent_detail}${US}#{@agent_prior_detail}${US}#{@agent_ask_seen}${US}#{@agent_keyed}${US}#{@agent_for_user}" 2>/dev/null || true)
+    # @agent_sched_next (epoch): when this session's next schedule fires.
+    O_SCHED=""
+    out=$(tmux display-message -p -t "$1" "x${US}#{@agent_turn_origin}${US}#{@agent_state}${US}#{@agent_since}${US}#{@agent_detail_kind}${US}#{@agent_prior_state}${US}#{@agent_prior_since}${US}#{@agent_prior_detail_kind}${US}#{@agent_turn_result}${US}#{@agent_bg_owner}${US}#{@agent_paused}${US}#{@agent_turn_start}${US}#{@agent_limit}${US}#{@agent_limit_lifted}${US}#{@agent_pause_voided}${US}#{@agent_turn_end}${US}#{@agent_inbound}${US}#{@agent_inbound_seen}${US}#{@agent_detail}${US}#{@agent_prior_detail}${US}#{@agent_ask_seen}${US}#{@agent_keyed}${US}#{@agent_sched_next}${US}#{@agent_for_user}" 2>/dev/null || true)
     case "$out" in "x$US"*) ;; *) return 0 ;; esac
-    IFS="$US" read -r x O_ORIGIN O_STATE O_SINCE O_DK O_PSTATE O_PSINCE O_PDK O_RESULT O_BGOWN O_PAUSED O_TSTART O_LIMIT O_LIFTED O_VOIDED O_TEND O_INB O_SEEN O_DT O_PDT O_ASKSEEN O_KEYED O_FORUSER <<<"$out" || true
+    IFS="$US" read -r x O_ORIGIN O_STATE O_SINCE O_DK O_PSTATE O_PSINCE O_PDK O_RESULT O_BGOWN O_PAUSED O_TSTART O_LIMIT O_LIFTED O_VOIDED O_TEND O_INB O_SEEN O_DT O_PDT O_ASKSEEN O_KEYED O_SCHED O_FORUSER <<<"$out" || true
     case "$O_TSTART" in *[!0-9]*) O_TSTART="" ;; esac
+    case "$O_SCHED" in *[!0-9]*) O_SCHED="" ;; esac
     case "$O_BGOWN" in user|agent) ;; *) O_BGOWN="" ;; esac
     O_OKIND=""; O_OTID=""; O_OFROM=""
     read -r O_OKIND O_OTID O_OFROM _ <<<"$O_ORIGIN" || true
@@ -1146,7 +1149,7 @@ origin_read() {
 # [a-z_]. Read ONLY by RATE-LIMITED AGENTS' hold (a loop/schedule wake-up or
 # a poll event is not Mack); the origin rules above still classify by the
 # prompt alone, exactly as before. `system` is never a wake-up by itself:
-# native auto-continuation arrives as `system`.
+# native auto-continuation arrives as `system`. Line 5: transcript_path.
 TURN_JQ='
 (.prompt_id // .turn_id // .promptId // "" | tostring | .[0:128]
  | if test("^[A-Za-z0-9_.:-]+$") then . else "-" end),
@@ -1154,7 +1157,8 @@ TURN_JQ='
  | (((unchan | capture("^[ \\t\\r\\n]*\\[message from @(?<h>[^\\]\\s|]{1,64})\\]")) // {h: ""}).h),
    (if test("^[ \\t\\r\\n]*(<task-notification>|(Another Claude session sent a message:\\s*)?<agent-message )")
     then "sys" else "" end)),
-(.source // "" | tostring | .[0:32] | gsub("[^a-z_]"; ""))'
+(.source // "" | tostring | .[0:32] | gsub("[^a-z_]"; "")),
+(.transcript_path // "" | tostring | gsub("[\\r\\n]"; " "))'
 
 # Trim leading/trailing space, tab, CR, LF (the set tmux-mcp trims before it
 # hashes) in LINEAR time: explode + two early-exit scans. A regex rtrim is
@@ -4381,16 +4385,30 @@ case "$mode" in
         else
             tj=""
         fi
-        t_src=""
-        { IFS= read -r t_id; IFS= read -r t_pre; IFS= read -r t_sys; IFS= read -r t_src; } <<<"$tj" || true
+        t_src=""; t_tp=""
+        { IFS= read -r t_id; IFS= read -r t_pre; IFS= read -r t_sys; IFS= read -r t_src; IFS= read -r t_tp; } <<<"$tj" || true
+        printf -v t_now0 '%(%s)T' -1 2>/dev/null || t_now0=$(now_epoch)
         # A scheduled prompt while a pause is saved: agent-gate.sh (running
         # beside this hook) blocks it and keeps it for the resume, so no turn
         # starts and no Stop would ever end a `running` written here.
         t_pd="${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}"
-        if [ "$agent" = claude ] && [ -e "$t_pd/holding" ] && [ -e "$t_pd/paused.json" ] \
-           && /bin/sh "${AGENT_GATE_SH:-$HOME/.claude/hooks/agent-gate.sh}" scheduled <<<"$payload" 2>/dev/null; then
-            exit 0
+        t_hold=0
+        [ -s "$t_pd/holding" ] || { [ -e "$t_pd/holding" ] && [ -e "$t_pd/paused.json" ]; } && t_hold=1
+        # SCHEDULED PROMPTS: 2.1.358 sends no `source`, so a cron or /loop
+        # wake-up would pass for Mack's own prompt (p_mack, below). The gate
+        # knows one by the transcript's fire record. His prompts must not wait
+        # for that: more than one look only while a pause holds, or when a
+        # schedule the last Stop listed is due (@agent_sched_next).
+        if [ "$agent" = claude ] && [ -z "$t_src" ] && [ "$t_sys" != sys ] && [ -z "$t_pre" ]; then
+            t_look=1
+            [ -z "$O_SCHED" ] || [ "$((t_now0 + 2))" -lt "$O_SCHED" ] || t_look=3
+            [ "$t_hold" = 0 ] || t_look=10
+            if [ "$t_look" -gt 1 ] || tail -n 40 "$t_tp" 2>/dev/null | grep -q '"scheduled_task_fire"'; then
+                /bin/sh "${AGENT_GATE_SH:-$HOME/.claude/hooks/agent-gate.sh}" scheduled "$t_look" \
+                    <<<"$payload" 2>/dev/null && t_src=schedule_wakeup
+            fi
         fi
+        case "$t_hold$t_src" in 1loop_wakeup|1schedule_wakeup) [ "$agent" != claude ] || exit 0 ;; esac
         [ -n "$t_id" ] || t_id=-
         printf -v t_now '%(%s)T' -1 2>/dev/null || t_now=$(now_epoch)
         # Match the prompt against the pending inbound messages.
@@ -4997,6 +5015,17 @@ case "$mode" in
             case "$cx_ic" in
                 0) exit 0 ;;
                 2) cx_inbox_defer; exit 0 ;;
+            esac
+        fi
+        # When the session's next schedule fires (0: it did not say), for the
+        # next prompt's SCHEDULED PROMPTS look. In the Stop's own command list.
+        if [ "$agent" = claude ]; then
+            t_sn=""
+            [[ $payload != *'"session_crons"'* || $payload == *'"session_crons":[]'* ]] || [ -z "$JQ" ] \
+                || t_sn=$("$JQ" -r '[.session_crons[] | .next_fire_at // 0] | select(. != []) | min / 1000 | floor' <<<"$payload" 2>/dev/null || true)
+            case "$t_sn" in
+                ''|*[!0-9]*) ss_add set-option -uw -t "$win" @agent_sched_next ;;
+                *) ss_add set-option -w -t "$win" @agent_sched_next "$t_sn" ;;
             esac
         fi
         # A turn that ended WAITING on work it launched has not finished, and

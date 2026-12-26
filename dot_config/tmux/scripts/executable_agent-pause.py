@@ -76,6 +76,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -95,6 +96,7 @@ LOG = STATE_DIR / "log"
 LOCK = STATE_DIR / "lock"
 PROGRESS = STATE_DIR / "progress.json"
 HOLDING = STATE_DIR / "holding"          # nothing starts itself meanwhile (holding())
+LID_SEEN = STATE_DIR / "lid-seen"        # hold_tick saw the lid shut since the press
 HELD_DIR = STATE_DIR / "held"            # scheduled runs agent-gate.sh kept (release_held)
 VIEW = STATE_DIR / "view.pid"            # the open PAUSE popup's watch pid (pause_view_open)
 MCP_URL = os.environ.get("TMUX_MCP_URL") or (
@@ -1203,7 +1205,7 @@ def finish_pause(client, prog, targets, unidentified):
     # paused.json BEFORE the final progress: the popup reads it on "done".
     write_json(STATE, {"version": 1, "paused_at": now_iso(), "targets": ok, "failed": bad,
                        "unidentified": unidentified})
-    HOLDING.touch()
+    HOLDING.write_text("")   # empty: held with the set, not alone
     set_paused_option(len(ok))
     # "pausing": the PAUSE was delivered, nobody has stopped yet (the popup
     # counts the stops, from agent-status's stopped_for_pause).
@@ -1413,6 +1415,9 @@ def toggle(client, resume_only=False, expect=None, plan=None):
             msg = finished(prog, lambda: finish_resume(client, prog, st, live, gone))
         elif resume_only:
             msg = "▶ nothing is paused — nothing to resume"
+            if held_alone():
+                end_hold()
+                msg = "▶ snoozes and scheduled runs are on again"
             log({"mode": "resume", "client": client, "message": msg, "targets": []})
         else:
             targets, unidentified = plan or plan_pause()
@@ -1423,7 +1428,14 @@ def toggle(client, resume_only=False, expect=None, plan=None):
                 msg = "⏸ agents changed while asking — nothing done, press again"
                 log({"mode": "stale", "client": client, "asked": expect, "message": msg})
             elif not targets:
-                msg = "⏸ no agents are working — nothing paused" + noid_text(unidentified)
+                if held_alone():
+                    end_hold()
+                    msg = "▶ snoozes and scheduled runs are on again"
+                else:
+                    HOLDING.write_text("%d\n" % time.time())
+                    msg = ("⏸ no agents are working. Snoozes and scheduled runs wait until you're back"
+                           " (press again to undo)")
+                msg += noid_text(unidentified)
                 log({"mode": "pause", "client": client, "unidentified": unidentified,
                      "message": msg, "targets": []})
             else:
@@ -1613,6 +1625,9 @@ def void_pause(client):
     def run():
         st = load_state()
         if not st or not st["targets"]:
+            if held_alone():
+                end_hold()
+                return "▶ snoozes and scheduled runs are on again"
             return "⏸ nothing is paused — nothing to void"
         try:
             panes, recs = list_panes(), agent_records()
@@ -1667,24 +1682,80 @@ def void_pause(client):
 # same two files. On from the PAUSE to the first resume that got its messages
 # out (Mack is back, even if one agent was missed and stays saved) or a void.
 def holding():
-    return HOLDING.exists() and STATE.exists()
+    return HOLDING.exists() and (STATE.exists() or held_alone())
+
+
+# A press with nobody working saves no set (every reader takes an empty one
+# for "not paused"), but the lid is about to shut all the same: HOLDING holds
+# by itself then, with the press's epoch in it. No banner says it is on, so it
+# must end without Mack: hold_tick, on the snooze timer's minute.
+def held_alone():
+    """The epoch of a press that holds with no saved set, else 0."""
+    try:
+        return int(HOLDING.read_text().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def hold_tick():
+    """End a hold with no saved set once Mack is back: the Mac slept (or
+    restarted) after the press and this is no DarkWake; or, kept awake with
+    the lid shut (Awake), a tick saw the lid shut and it is open now."""
+    since = held_alone()
+    if not since:
+        return
+    if max(sysctl_time("kern.sleeptime"), sysctl_time("kern.boottime")) >= since:
+        gate = os.environ.get("AGENT_GATE_SH") or os.path.expanduser("~/.claude/hooks/agent-gate.sh")
+        if subprocess.run(["/bin/sh", gate, "dark-wake"], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=10).returncode == 0:
+            return
+    elif lid_shut():
+        LID_SEEN.touch()
+        return
+    elif not LID_SEEN.exists():
+        return
+
+    def run():
+        if held_alone() == since:   # not a press's since
+            end_hold()
+            log({"mode": "hold-end", "since": since, "message": "Mack is back"})
+    under_lock("", run)
+    start_release("", in_tmux=True)   # launchd kills what its tick leaves behind
+
+
+def lid_shut():
+    """AGENT_PAUSE_LID (shut | open) replaces the look (tests)."""
+    if os.environ.get("AGENT_PAUSE_LID"):
+        return os.environ["AGENT_PAUSE_LID"] == "shut"
+    try:
+        out = subprocess.run(["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "1"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(r'"AppleClamshellState"\s*=\s*Yes', out))
 
 
 def end_hold():
-    try:
-        HOLDING.unlink()
-    except FileNotFoundError:
-        pass
+    for f in (HOLDING, LID_SEEN):
+        try:
+            f.unlink()
+        except FileNotFoundError:
+            pass
 
 
-def start_release(client):
+def start_release(client, in_tmux=False):
     """The held runs, handed over by a process of its own: a press never waits
     on their deliveries, and neither the popup closing nor CuaNotch's deadline
     on a void can cut them short. It toasts the outcome itself."""
     try:
         if holding() or not HELD_DIR.is_dir() or not any(HELD_DIR.glob("*.[ht]*")):
             return
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "release-held", "--toast", client or ""],
+        cmd = [sys.executable, os.path.abspath(__file__), "release-held", "--toast", client or ""]
+        if in_tmux:
+            tmux("run-shell", "-b", "AGENT_PAUSE_STATE_DIR=%s %s"
+                 % (shlex.quote(str(STATE_DIR)), shlex.join(cmd)))
+            return
+        subprocess.Popen(cmd,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception as e:
@@ -1919,6 +1990,22 @@ def clock():
         return float(os.environ.get("AGENT_PAUSE_NOW") or time.time())
     except ValueError:
         return time.time()
+
+
+def sysctl_time(key):
+    """A kern.*time value (epoch s), 0 when it cannot be read. Full path: the
+    snooze timer's PATH has no /usr/sbin. AGENT_PAUSE_SLEEPTIME replaces every
+    key (tests)."""
+    v = os.environ.get("AGENT_PAUSE_SLEEPTIME")
+    if v:
+        return float(v)
+    try:
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", key], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    m = re.search(r"\bsec\s*=\s*(\d+)", out)
+    return float(m.group(1)) if m else 0.0
 
 
 def last_wake():
@@ -2635,6 +2722,8 @@ def manual_pause_active(allow=None):
         return True
     if allow is True:
         return False
+    if held_alone():
+        return True
     st = load_state()
     return bool(st and st["targets"]) and (allow is None or st.get("paused_at") != allow)
 
@@ -4077,7 +4166,8 @@ def fmt_target(t, extra=""):
 def status():
     st = load_state()
     if not st or not st["targets"]:
-        print("not paused")
+        print("not paused" + (" (snoozes and scheduled runs held since %s)"
+                              % time.strftime("%-I:%M %p", time.localtime(held_alone())) if held_alone() else ""))
     else:
         print("paused since %s: %d agent%s" % (st.get("paused_at"), len(st["targets"]),
                                               "" if len(st["targets"]) == 1 else "s"))
@@ -4197,6 +4287,12 @@ def main(argv):
                 except Exception:
                     pass
         return 0
+    if cmd == "hold-tick":   # snooze.sh wake-due, each minute of such a hold
+        try:
+            hold_tick()
+        except Exception as e:
+            log({"mode": "error", "message": "hold tick: %s: %s" % (type(e).__name__, e)})
+        return 0
     if cmd == "status":
         status()
         return 0
@@ -4221,7 +4317,7 @@ def main(argv):
             select.select([sys.stdin], [], [], 30)
         return 0
     sys.stderr.write("usage: agent-pause.py key|toggle|resume <client_name> | dismiss|void [client_name]"
-                     " | status | dry-run | release-held"
+                     " | status | dry-run | release-held | hold-tick"
                      " | watch pause|resume [--demo] [--press <id>]"
                      " | limit-add <window> | limit-tick | limit-auto on|off|toggle"
                      " | limit-resume [--force] <window>\n")

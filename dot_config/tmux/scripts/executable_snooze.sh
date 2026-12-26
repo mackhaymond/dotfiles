@@ -177,6 +177,13 @@ if [ "${1:-}" = wake-due ]; then
         # stuck one, so a wake is never held up for more than the cap.
         [ -f "$desk_sh" ] && /usr/bin/perl -e 'alarm shift; exec @ARGV' "${DESK_SWEEP_CAP:-90}" /bin/bash "$desk_sh" run </dev/null >/dev/null 2>&1
     fi
+    # A PAUSE WITH NOBODY WORKING ends by itself once Mack is back (text in
+    # `holding`: agent-pause.py hold-tick). A no-op costs one stat.
+    pause_dir="${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}"
+    if [ -s "$pause_dir/holding" ]; then
+        pause_py="${AGENT_PAUSE_PY:-$HOME/.config/tmux/scripts/agent-pause.py}"
+        [ -f "$pause_py" ] && /usr/bin/perl -e 'alarm shift; exec @ARGV' 20 "$pause_py" hold-tick </dev/null >/dev/null 2>&1
+    fi
     # THE KEPT TABS' TICK rides it too (kept.sh's header), the same way:
     # only once ARMED (the directory tmux-kept exists: `kept.sh keep` makes
     # it), its own tick-next read with builtins; due, malformed or missing →
@@ -223,8 +230,8 @@ if [ "${1:-}" = wake-due ]; then
     # and snoozes wait"): no tab comes back until Mack resumes or voids. The
     # alarms stay due, so the first tick after that takes them. 2026-12-26: a
     # snooze came back in a lid-shut DarkWake and its catch-up began a turn.
-    pause_dir="${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}"
     [ -e "$pause_dir/holding" ] && [ -e "$pause_dir/paused.json" ] && exit 0
+    [ -s "$pause_dir/holding" ] && exit 0
 fi
 
 # A UTF-8 locale, ALWAYS, and exported, as stash.sh does it: a tmux client

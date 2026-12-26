@@ -28,6 +28,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -484,6 +485,49 @@ class LimitReviewTests(LimitHookHarness):
                 self.prompt_src("check the CI build again", "w-" + src, src)
                 self.assertEqual(self.opt("@agent_state"), "paused")
                 self.assertEqual({n: self.opt(n) for n in before}, before)
+
+    # Claude 2.1.358 sends no `source`: a scheduled prompt is known by the
+    # fire record in the transcript (agent-gate.sh scheduled).
+    def fire(self, text, late=0):
+        self.env["AGENT_GATE_SH"] = str(Path(__file__).resolve().parents[3] / "dot_claude" / "hooks"
+                                        / "executable_agent-gate.sh")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".994Z"
+        row = {"type": "system", "subtype": "scheduled_task_fire", "timestamp": ts, "prompt": text[:200]}
+        if late:
+            t = threading.Timer(late, self.transcript_rows, (row,))
+            t.start()
+            self.addCleanup(t.join)
+        else:
+            self.transcript_rows(row)
+
+    def test_a_fired_schedule_without_a_source_is_held_and_macks_prompt_is_not(self):
+        self.prompt("build it", "u1")
+        self.mark_week()
+        self.fire("Daily sync")
+        self.prompt("Daily sync", "w1")
+        self.assertEqual(self.opt("@agent_state"), "paused")
+        self.assertTrue(self.has("@agent_paused"))
+        self.prompt("try again anyway", "u2")              # typed right after the fire
+        self.assertEqual(self.opt("@agent_state"), "running")
+        self.assertFalse(self.has("@agent_paused"))
+
+    def test_a_due_schedule_is_looked_for_longer(self):
+        def stop(crons):
+            self.hook("done", "claude", payload={
+                "session_id": "s1", "cwd": str(self.root), "hook_event_name": "Stop", "prompt_id": "u1",
+                "transcript_path": str(self.transcript), "session_crons": crons})
+        self.prompt("build it", "u1")
+        now = time.time()
+        stop([{"id": "a", "next_fire_at": (now + 900) * 1000 + 0.7}, {"id": "b", "next_fire_at": now * 1000 + 0.7}])
+        self.assertEqual(self.opt("@agent_sched_next"), str(int(now)))
+        self.set_opt("@thread_at", "1000")
+        self.fire("Daily sync", late=0.15)                 # not on disk yet when the hook looks
+        self.prompt("Daily sync", "w1")
+        self.assertEqual(self.opt("@thread_at"), "1000")
+        self.prompt("thanks", "u2")
+        self.assertNotEqual(self.opt("@thread_at"), "1000")
+        stop([])
+        self.assertFalse(self.has("@agent_sched_next"))
 
     def test_a_plain_system_prompt_is_not_held(self):
         # Native auto-continuation is source `system`: never treated as a

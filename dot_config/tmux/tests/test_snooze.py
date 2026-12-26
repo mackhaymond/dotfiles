@@ -504,6 +504,23 @@ class WakeDue(Base):
                 self.run_script("wake-due")
                 self.assertEqual(self.calls(), [])
 
+    def test_a_pause_with_nobody_working_is_ticked_and_defers_every_wake(self):
+        pdir = Path(self.tmp, "pause")
+        pdir.mkdir()
+        mark = Path(self.tmp, "ticked")
+        self.env["AGENT_PAUSE_STATE_DIR"] = str(pdir)
+        self.env["AGENT_PAUSE_PY"] = str(self.script("pause.py", f"#!/usr/bin/env python3\nimport sys; open({str(mark)!r}, 'w').write(sys.argv[1])\n"))
+        self.next_file.write_text(f"{self.now - 5}\n")
+        self.history(entry("A", pinned=True, wake_at=self.now - 5))
+        (pdir / "holding").write_text(f"{self.now}\n")
+        self.run_script("wake-due")
+        self.assertEqual(mark.read_text(), "hold-tick")
+        self.assertEqual(self.calls("closed-tabs.sh"), [])
+        (pdir / "holding").unlink()                        # the tick ended it
+        self.rows()
+        self.run_script("wake-due")
+        self.assertEqual(self.calls("closed-tabs.sh"), [["wake", "A"]])
+
     def test_fast_path_starts_no_python(self):
         mark = Path(self.tmp, "python-ran")
         self.env["SNOOZE_WHEN"] = str(self.script("when.py", f"open({str(mark)!r}, 'w')\n"))

@@ -234,9 +234,21 @@ esac
             self.assertEqual(self.gate("scheduled", stdin=payload)[0].returncode, 1)
         self.assertFalse(os.path.exists(held))
         os.unlink(os.path.join(os.path.dirname(held), "holding"))
-        p = self.fired(self.LONG)(self.LONG)           # nothing holds: not even looked for
-        self.assertEqual(self.gate("scheduled", stdin=p)[0].returncode, 1)
+        p = self.fired(self.LONG)(self.LONG)           # nothing holds: it runs
+        self.assertEqual(self.gate("scheduled", stdin=p)[0].returncode, 0)
         self.assertEqual(self.gate("prompt", stdin=p)[0].stdout, b"")
+        self.assertFalse(os.path.exists(held))
+
+    def test_a_pause_with_nobody_working_holds_without_a_saved_set(self):
+        held = self.paused()
+        d = os.path.dirname(held)
+        os.unlink(os.path.join(d, "paused.json"))
+        p = self.fired(self.LONG)(self.LONG)
+        self.assertEqual(self.gate("prompt", stdin=p)[0].stdout, b"")      # a leftover marker holds nothing
+        with open(os.path.join(d, "holding"), "w") as f:
+            f.write("%d\n" % time.time())
+        self.assertEqual(json.loads(self.gate("prompt", stdin=p)[0].stdout)["decision"], "block")
+        self.assertEqual(len(os.listdir(held)), 1)
 
     def test_every_other_prompt_passes_while_paused(self):
         held = self.paused()

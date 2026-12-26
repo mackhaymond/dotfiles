@@ -1086,6 +1086,63 @@ class PauseKey(Harness):
         self.assertEqual(self.held(), [])
         self.assertEqual([c["message"][-3:] for c in self.stub.calls], ["one", "two"])
 
+    # -- a pause with nobody working ----------------------------------------
+    def alone(self):
+        f = self.dir / "state" / "holding"
+        return f.read_text() if f.exists() else None
+
+    def tick(self, **env):
+        self.env.update({"AGENT_PAUSE_SLEEPTIME": "1", "AGENT_PAUSE_LID": "open"}, **env)
+        gate = self.dir / "gate.sh"
+        gate.write_text("exit %s\n" % self.env.pop("DARK", "1"))
+        self.env["AGENT_GATE_SH"] = str(gate)
+        self.assertEqual(self.run_script("hold-tick").returncode, 0)
+        return self.alone()
+
+    def test_nobody_working_still_holds_and_a_second_press_undoes_it(self):
+        self.window("idle")
+        self.assertIn("wait until you're back", self.press()["message"])
+        self.assertAlmostEqual(int(self.alone()), time.time(), delta=5)
+        self.assertIsNone(self.state())                    # no empty set
+        self.assertIn("held since", self.run_script("status").stdout)
+        self.assertIn("on again", self.press()["message"])
+        self.assertIsNone(self.alone())
+        self.assertEqual(self.stub.methods, [])
+
+    def test_a_pause_of_agents_takes_over_such_a_hold(self):
+        self.press()
+        self.window("running")
+        self.press()
+        self.assertEqual(len(self.state()["targets"]), 1)
+        self.assertEqual(self.alone(), "")                 # held with the set now
+        self.assertEqual(self.tick(AGENT_PAUSE_SLEEPTIME=str(time.time() + 60)), "")   # not the tick's to end
+        self.press()
+        self.assertIsNone(self.alone())
+
+    def test_such_a_hold_ends_when_mack_is_back(self):
+        slept = str(time.time() + 60)
+        self.press()
+        self.assertTrue(self.tick())                       # lid open, no sleep yet: he is about to shut it
+        self.assertTrue(self.tick(AGENT_PAUSE_SLEEPTIME=slept, DARK="0"))      # a DarkWake
+        self.assertIsNone(self.tick(AGENT_PAUSE_SLEEPTIME=slept))              # a full wake
+        self.press()
+        self.assertTrue(self.tick(AGENT_PAUSE_LID="shut"))                     # kept awake (Awake), lid shut
+        self.assertIsNone(self.tick())                                         # and open again
+        self.press()
+        self.assertTrue(self.tick())                       # an earlier hold's lid look counts for nothing
+
+    def test_the_tick_hands_held_runs_back(self):
+        self.window("idle")
+        self.press()
+        self.hold("sid-1", "Daily sync")
+        (self.dir / "state" / "holding").write_text("%d\n" % (time.time() - 60))
+        self.assertIsNone(self.tick(AGENT_PAUSE_SLEEPTIME=str(time.time())))
+        end = time.time() + 15
+        while self.held() and time.time() < end:
+            time.sleep(0.1)
+        self.assertEqual(self.held(), [])
+        self.assertEqual([c["message"][-10:] for c in self.stub.calls], ["Daily sync"])
+
     def test_a_new_pause_stops_the_release(self):
         self.window("idle")
         for n in (1, 2, 3):

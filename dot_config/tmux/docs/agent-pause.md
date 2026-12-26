@@ -391,8 +391,19 @@ the next one, and a new pause stops the rest. A session with no live tab gets
 90 s to come up, then loses its run; an agent that could not be reached keeps it
 for the next press, or `agent-pause.py release-held`. A toast says either.
 
-Only while a set is saved: a lid shut with nobody working saves none, and then
-schedules and snoozes run as ever. Not held: a Claude outside tmux, Codex.
+**With nobody working** the press saves no set (every reader takes an empty one
+for "not paused") but holds all the same: `holding` then has the press's epoch
+in it, and any text in it holds without `paused.json`. The rate-limit engine's
+auto-resume waits too. No banner shows such a hold, so it ends without Mack: at
+the next press with nobody working, a `resume` or a void, or by itself once he
+is back. For that `snooze.sh wake-due` runs `agent-pause.py hold-tick` each
+minute of it: the Mac slept after the press and this is a full wake
+(`agent-gate.sh dark-wake`), or, kept awake with the lid shut, a tick saw the
+lid shut (`lid-seen`) and it is open now. Its release goes through `tmux
+run-shell`: launchd kills whatever a tick leaves behind. A press that pauses
+agents takes the hold over.
+
+Not held: a Claude outside tmux, Codex.
 
 ## Dismiss and void (after the lid opens)
 
