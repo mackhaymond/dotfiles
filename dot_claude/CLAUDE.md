@@ -98,6 +98,10 @@ commands with the `pty` MCP server instead (`mcp__pty__*`):
   (idle ones are evicted first), and new ptys are refused with an
   explicit error above 90% of the machine's pty limit — if you hit it,
   kill your idle ptys and tell the user which sessions the error names.
+- **A tmux server you start for a test is yours to end** (`tmux -L <name>
+  kill-server`, inline). It daemonizes, so no pty cleanup reaches it. The pty
+  server ends one with no client and no output for 30 min (10 once the shell
+  that started it is gone); start it with `PTY_MCP_KEEP=1` to keep it.
 - `spawn_pty(..., persist: true)` opts a PTY out of reaping entirely —
   it survives indefinitely until someone kills it. Use it only for
   processes genuinely worth keeping (a dev server mid-debugging), and
