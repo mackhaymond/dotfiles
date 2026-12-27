@@ -1586,6 +1586,14 @@ class Live(unittest.TestCase):
         self.cli("_deliver", s4, AGENT_SPAWN_RETRY_S="0.1")
         self.assertEqual(len(self.mcp.calls), 7)
         self.assertEqual(list((self.state / "_outbox").glob("*/*.json")), [])
+        # Pasted but not submitted: it may sit in the parent's box, so once too.
+        s5, _, w5 = self.spawn("--", "r")
+        self.start_turn(w5, "p1")
+        self.end_turn(w5, "p1")
+        self.mcp.replies[:] = [{"text": "pasted into @a (m:1.0, pane %1) but NOT submitted: why. The text may be sitting in its prompt box.", "isError": True}]
+        self.cli("_deliver", s5, AGENT_SPAWN_RETRY_S="0.1")
+        self.assertEqual(len(self.mcp.calls), 8)
+        self.assertEqual(list((self.state / "_outbox").glob("*/*.json")), [])
 
     def test_birth_failure_takes_the_window_back(self):
         fake = self.tmp / "tmux-fails-birth"

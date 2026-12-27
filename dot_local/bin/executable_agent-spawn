@@ -2204,7 +2204,9 @@ def flush_outbox(meta):
                                            "message": "\n".join(i["text"] for _, i in items)},
                          pane_hint=hint)
             except Fail as e:
-                if unconfirmed(e):
+                # Pasted without its Enter: the notice may sit in the parent's
+                # box, and sent again it could be there twice.
+                if unconfirmed(e) or " but NOT submitted: " in (e.msg or ""):
                     for f, i in items:
                         os.unlink(f)
                         log_event(i["id"], "parent probably notified (not confirmed): " + i["text"])
