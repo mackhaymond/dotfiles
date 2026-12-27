@@ -447,11 +447,14 @@ holds in every tab:
   file, and confirmed bugs are fixed before dependent units build on them.
   About two review/fix rounds per unit, then the orchestrator
   rules or asks the user; always one whole-change review before done.
-- **Then a cleanup pass, always.** Once the bugs are fixed, one agent
-  refactors the code the job touched (duplication, dead code, files grown
-  too big) with behavior unchanged and the same tests green before and
-  after; a fresh reviewer checks that diff. The plan shown to Mack names the
-  reviews and the cleanup pass, so he never has to ask for them.
+- **Then a refactoring pass, always.** Once the bugs are fixed, an agent
+  improves the code the job touched and what it leans on: code quality,
+  structure, organization (module boundaries, abstractions, things in the
+  file they belong in), simpler logic, and cleanup (duplication, dead code).
+  Real improvement, not a tidy-up. Behavior is unchanged, the same tests are
+  green before and after, and a fresh reviewer checks that diff. The plan
+  shown to Mack names the reviews and the refactoring pass, so he never has
+  to ask for them.
 - **Scale it to the task.** A one-liner, a config tweak, or a question
   doesn't need any of this; just do it. Run only as many concurrent agents
   as the work needs (each costs battery and usage limit) and say in the plan
