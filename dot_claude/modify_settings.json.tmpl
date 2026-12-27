@@ -197,6 +197,20 @@ FULL=$(cat <<'EOF'
         ]
       }
     ],
+    "MessageDisplay": [
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7992/hook", "timeout": 1 }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:7992/hook", "timeout": 1 }
+        ]
+      }
+    ],
     "SubagentStart": [
       {
         "hooks": [
