@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code PermissionRequest hook: shows the phone what a permission prompt is for, and lets it be denied
-# with a note, while the dialog on the Mac stays live. First answer wins.
+# with a note. The main agent's dialog on the Mac is live meanwhile, and the first answer wins. A subagent's is drawn
+# only when this hook has ended, so there it ends at once, a process of its own stays with the request, and there is no note.
 # It can ONLY print a deny with a message. It never lets a call through, and never answers with a permission
 # rule, a mode or another input: nothing in this file makes such an answer (tested).
 # Contract, files and the settings entry: README.md beside it (gateway/hooks/README.md in the mobile repo).
@@ -28,8 +29,33 @@ openssl=/usr/bin/openssl # macOS's own, not one from $PATH
 input=$(cat)
 case ${TMUX_PANE:-} in %[0-9]*) ;; *) exit 0 ;; esac
 command -v jq >/dev/null || exit 0
-# Stopgap (2026-12-28): Claude draws a background subagent's dialog only when its hooks have ended. The real fix is in the mobile repo.
-[ -z "$(jq -r '.agent_id // empty' <<<"$input")" ] || exit 0
+
+# A SUBAGENT'S REQUEST. Claude Code (seen in 2.1.358) draws its dialog only when this hook has ended: one that waited for
+# the dialog's answer would wait for ever, and the tab would show nothing. So the hook ends as soon as the request is there, and prints nothing.
+# This script, run once more as `keep <the hook's parent>`, makes the request, waits and cleans up in its place, away from Claude's pipes and
+# in a process group of its own. Nobody hears it, so it takes no note (`can_note`).
+can_note=true above=$PPID
+if [ "${1:-}" = keep ]; then
+	can_note=false above=$2
+	exec </dev/null
+else
+	case $input in *'"agent_id"'*)
+		if printf '%s' "$input" | jq -e '(.agent_id // "") != ""' >/dev/null; then
+			keeper=''
+			trap '[ -z "$keeper" ] || kill "$keeper"; exit 0' TERM INT HUP
+			# Its fd 3 is this pipe: closed once the request is there, or it has ended without one.
+			exec 7< <(
+				set -m # a process group for it
+				"$BASH" "$0" keep "$PPID" <<<"$input" 3>&1 >/dev/null 2>&1 &
+				echo "$!"
+			)
+			read -r -t 2 -u 7 keeper
+			read -r -t 5 -u 7 _ # no longer: the dialog waits for this
+			exit 0
+		fi
+		;;
+	esac
+fi
 
 state=${XDG_STATE_HOME:-}
 if [ -z "$state" ]; then
@@ -56,7 +82,7 @@ fi
 
 # The Claude that runs this hook: the first claude above, past any `sh -c` (its binary may be named by its
 # version). Only one in the foreground of a terminal: what an agent's shell starts has none.
-claude='' pid=$PPID
+claude='' pid=$above
 for _ in 1 2 3 4 5 6; do
 	read -r _ parent pgid tpgid tty name <<<"$(ps -o pid=,ppid=,pgid=,tpgid=,tty=,ucomm= -p "$pid")"
 	case ${name##*/} in
@@ -166,21 +192,22 @@ dir=$root/.$id.new
 mkdir "$dir" || { dir='' && exit 0; }
 printf '%s' "$input" | jq -c --arg id "$id" --arg pane "$TMUX_PANE" --argjson pid "$$" --argjson wait "$wait_s" --argjson ran "$SECONDS" \
 	--argjson claude "$claude" --arg pid_start "$pid_start" --arg session_file "$session_file" --arg call "$call" \
-	--arg transcript "$transcript" --argjson said "$said" --arg hash "$input_hash" '
+	--arg transcript "$transcript" --argjson said "$said" --arg hash "$input_hash" --argjson can_note "$can_note" '
 	def cap: if type == "string" then .[0:20000] elif type == "array" then map(cap) elif type == "object" then map_values(cap) else . end;
 	((now | floor) - $ran) as $now # when this hook started: `expires` is when it ends
 	| {v: 1, id: $id, pane: $pane, session_id: (.session_id // ""), tool_name, tool_input: (.tool_input | cap),
 	   cwd: (.cwd // ""), input_hash: $hash, pid: $pid, pid_start: $pid_start, claude: $claude, session_file: $session_file,
-	   created: $now, expires: ($now + $wait), call: $call, transcript: $transcript, can_note: true}
+	   created: $now, expires: ($now + $wait), call: $call, transcript: $transcript, $can_note}
 	+ (if (.agent_id // "") == "" then {} else {agent_id} end)
 	+ (if any(.tool_input | .. | strings; length > 20000) then {input_cut: true} else {} end)
 	+ (if $said == "" then {} else {said: $said} end)' >"$dir/request.json" && [ -s "$dir/request.json" ] && mkfifo "$dir/tick" || finish
 [ -z "$input_hash" ] || : >"$dir/equal-${TMUX_PANE#%}-$agent-$input_hash" # how others see an equal one, without a fork
-exec 9<>"$dir/tick" || finish # nobody writes to it: a read with a timeout is a sleep without a fork
+exec 9<>"$dir/tick" || finish # a read with a timeout is a sleep without a fork; the gateway ends it with a line once its answer is there
 # A second name for the transcript: the file at its path is still that one while both are the same.
 [ -z "$transcript" ] || ln "$transcript" "$dir/transcript"
 mv "$dir" "$root/$id" || finish
 dir=$root/$id
+[ "$can_note" = true ] || exec 3>&- # the hook of a subagent's request can end now
 
 # Is Claude still in the session, and the transcript in its place, that this dialog belongs to? If not, it
 # was closed in a way that leaves no result there.
@@ -254,7 +281,7 @@ while [ -d "$dir" ]; do # gone: the gateway cancelled it
 				rm -rf -- "$dir/claimed"
 				continue
 			fi
-			if decision=$(decide <"$dir/claimed") && [ -n "$decision" ]; then
+			if [ "$can_note" = true ] && decision=$(decide <"$dir/claimed") && [ -n "$decision" ]; then
 				if answered_at_mac; then finish; fi
 				printf '%s\n' "$decision" && regular "$dir/claimed" && printf '\nprinted\n' >>"$dir/claimed"
 				finish

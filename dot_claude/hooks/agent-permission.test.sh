@@ -84,6 +84,28 @@ quiet_end() { # name
 }
 stop() { kill -TERM "$pid" && ended; }
 field() { jq -c "$1" "$dir/request.json"; }
+# A subagent's request. The hook runs as Claude runs it: until it has exited and nobody holds its stdout or stderr (`cat` ends).
+# `pid` is then the process that stays with the request.
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+kept() { # payload
+	rm -rf "$root"
+	printf '%s\n' "$1" >"$tmp/in"
+	local began
+	began=$(now_ms)
+	"$shell" "$hook" <"$tmp/in" 2>&1 | cat >"$tmp/out"
+	code=${PIPESTATUS[0]} took=$(($(now_ms) - began))
+	dir=$(echo "$root"/[0-9a-f]*)
+	pid=$(jq .pid "$dir/request.json" 2>/dev/null)
+	[ -n "$pid" ] || { no "no request beside the ended hook" && pid=999999; }
+}
+kept_end() { # name
+	local i
+	for i in $(seq 400); do running || break; sleep 0.05; done
+	check "$1: its process ends" eq "$(running && echo runs)" ''
+	check "$1: nothing of it is left" eq "$(pgrep -g "$pid")" ''
+	check "$1: no output" silent
+	check "$1: spool clean" clean
+}
 
 LS='{"command":"ls -la","description":"List the files"}'
 { his "look around"; words "Earlier words."; call t0 Bash '{"command":"pwd"}'; result t0; words "I will list the files."; call t1 Bash "$LS"; } >"$T"
@@ -209,16 +231,66 @@ mkdir -p "$tmp/s1/subagents"
 SUB=$tmp/s1/subagents/agent-a1b2.jsonl
 { words "Sub words."; call k1 Bash "$LS"; } | jq -c '.isSidechain = true' >"$SUB"
 call m1 Task '{"prompt":"x"}' >"$T"
-start "$(payload Bash "$LS" '{"agent_id":"a1b2","agent_type":"general"}')"
+SUBS=$(payload Bash "$LS" '{"agent_id":"a1b2","agent_type":"general"}')
+kept "$SUBS"
+check "subagent: the hook exits with 0" eq "$code" 0
+check "subagent: and at once ($took ms)" [ "$took" -le 3000 ] # some 0.2 s; a busy Mac is slow
+check "subagent: it prints nothing" silent
 check "subagent: its own file" eq "$(jq -c '[.agent_id,.call,.said,.transcript==$t]' --arg t "$SUB" "$dir/request.json")" '["a1b2","k1","Sub words.",true]'
+check "subagent: takes no note" eq "$(field .can_note)" false
+check "subagent: the process that stays is the one it names" eq "$(field .pid_start)" "$(LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p "$pid" | jq -R .)"
+check "subagent: in a process group of its own" eq "$(/bin/ps -o pgid= -p "$pid" | tr -d ' ')" "$pid"
+check "subagent: that is all there is" eq "$(pgrep -g "$pid")" "$pid"
 result m1 >>"$T"
 sleep 0.6
 check "subagent: the main file says nothing of it" running
+# A note that comes all the same is refused, not lost: Claude would never hear of it.
+exec 5<"$(answer '{"deny":true,"message":"no"}'; ls "$dir"/answer.json "$dir"/claimed 2>/dev/null | head -1)"
+for _ in $(seq 100); do [ -e "$dir/answer.json" ] || [ -e "$dir/claimed" ] || break; sleep 0.05; done
+check "subagent: a note is refused" eq "$(tail -n 1 <&5)" rejected
+exec 5<&-
+check "subagent: and the request stays" running
 result k1 >>"$SUB"
-quiet_end "subagent: answered at the Mac"
-start "$(payload Bash "$LS" '{"agent_id":"../../x"}')"
+kept_end "subagent: answered at the Mac"
+kept "$SUBS" # (its call has a result now, so this is the next one, not written down yet)
+{ call k2 Bash "$LS"; result k2; } | jq -c '.isSidechain = true' >>"$SUB"
+kept_end "subagent: a later call, and its result"
+kept "$SUBS"
+rm -rf "$dir"
+kept_end "subagent: cancelled by removing the directory"
+kept "$SUBS"
+kill -TERM "$pid"
+kept_end "subagent: SIGTERM"
+AGENT_PERMISSION_WAIT=3 kept "$SUBS"
+check "subagent: its time" eq "$(field '.expires - .created')" 3
+expires=$(field .expires)
+kept_end "subagent: its own time"
+check "subagent: not before it" [ "$(date +%s)" -ge "$expires" ]
+kept "$(payload Bash "$LS" '{"agent_id":"../../x"}')"
 check "a strange agent id names no file" eq "$(field '[.transcript,.call]')" '["",""]'
+kill -TERM "$pid"
+kept_end "a strange agent id"
+kept "$(payload Bash "$LS" '{"agent_id":7}')"
+check "an agent id that is no text: a subagent's too" eq "$(field .can_note)" false
+kill -TERM "$pid"
+kept_end "an agent id that is no text"
+start "$(payload mcp__x__y '{"agent_id":"a1b2"}')"
+check "an argument of that name makes no subagent" eq "$(field '[.can_note,.pid]')" "[true,$pid]"
 stop
+# Called off while the request is being made: nothing comes of it. (A slow jq holds it up.)
+printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$(command -v jq)" >"$tmp/bin/jq" && chmod +x "$tmp/bin/jq"
+cp "$hook" "$tmp/called-off.sh"
+rm -rf "$root"
+printf '%s\n' "$SUBS" >"$tmp/in"
+"$shell" "$tmp/called-off.sh" <"$tmp/in" >"$tmp/out" &
+pid=$!
+sleep 0.9
+kill -TERM "$pid"
+check "subagent, called off early: exits with 0" ended
+for _ in $(seq 100); do pgrep -f "$tmp/called-off.sh" >/dev/null || break; sleep 0.05; done
+check "subagent, called off early: nothing is left" eq "$(pgrep -f "$tmp/called-off.sh")" ''
+check "subagent, called off early: spool clean" clean
+rm "$tmp/bin/jq"
 
 { his go; call t1 Bash "$LS"; } >"$T"
 start "$(payload Bash "$LS")"
@@ -242,7 +314,10 @@ check "huge: a small file" [ "$(stat -f %z "$dir/request.json" 2>/dev/null || st
 stop
 
 export AGENT_PERMISSION_WAIT=1
-start "$(payload Bash "$LS")"
+rm -rf "$root"
+payload Bash "$LS" >"$tmp/in"
+"$shell" "$hook" <"$tmp/in" >"$tmp/out" &
+pid=$! # (not `start`: on a busy Mac that second is over once the request is made, and it is gone before a look at it)
 quiet_end "timeout"
 AGENT_PERMISSION_WAIT=3
 start "$(payload Bash "$LS")"
@@ -282,6 +357,15 @@ for _ in $(seq 400); do [ "$(cat "$TICKS" 2>/dev/null || echo 0)" -lt 6 ] || bre
 check "waits without a fork" [ "$(cat "$TICKS")" -ge 6 ]
 kill -TERM "$pid"
 quiet_end "a wait of hours, ended"
+rm -f "$TICKS"
+export BASH_ENV=$tmp/nofork
+kept "$SUBS"
+unset BASH_ENV
+for _ in $(seq 400); do [ "$(cat "$TICKS" 2>/dev/null || echo 0)" -lt 6 ] || break; sleep 0.05; done
+check "subagent: waits without a fork" [ "$(cat "$TICKS")" -ge 6 ]
+check "subagent: for hours" eq "$(field '.expires - .created')" 86370
+kill -TERM "$pid"
+kept_end "subagent: a wait of hours, ended"
 unset AGENT_PERMISSION_WAIT TICKS
 
 # Its parent (Claude) dies.
@@ -308,6 +392,14 @@ wait "$gone"
 for _ in $(seq 100); do running || break; sleep 0.05; done
 check "Claude gone: ends" eq "$(running && echo runs)" ""
 check "Claude gone: spool clean" clean
+sleep 3 &
+gone=$!
+echo '{"kind":"interactive","tmux":"main:@1.%7"}' >"$CLAUDE_CONFIG_DIR/sessions/$gone.json"
+GONE=$gone kept "$SUBS"
+check "subagent: Claude is the one above the hook that has ended" eq "$(field .claude)" "$gone"
+check "subagent: Claude there: waits" running
+wait "$gone"
+kept_end "subagent: Claude gone"
 cat >"$tmp/bin/ps" <<'EOF2'
 #!/bin/sh
 for last; do :; done
@@ -363,6 +455,8 @@ refuse "a session that names no pane" "$P"
 rm "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 refuse "no session file" "$P"
 session '{"kind":"interactive","tmux":"main:@1.%7"}'
+FAKE_ROW="0 ?? claude" refuse "a subagent of a claude without a terminal" "$SUBS"
+refuse "a subagent's question" "$(payload AskUserQuestion '{"questions":[]}' '{"agent_id":"a1b2"}')"
 FAKE_ROW="0 ?? claude" refuse "a claude without a terminal" "$P"
 FAKE_ROW="5 ttys001 claude" refuse "a claude in the background" "$P"
 FAKE_ROW="$$ ttys001 zsh" refuse "no claude above" "$P"
@@ -372,6 +466,9 @@ sh=$(command -v "$shell")
 printf '%s' "$P" | PATH=/nonexistent "$sh" "$hook" >"$tmp/out"
 check "nothing on PATH: exit 0" eq "$?" 0
 check "nothing on PATH: no output" silent
+printf '%s' "$SUBS" | PATH=/nonexistent "$sh" "$hook" >"$tmp/out"
+check "nothing on PATH, a subagent: exit 0" eq "$?" 0
+check "nothing on PATH, a subagent: no output" silent
 
 # Two equal calls, two dialogs. Whose hook is whose nobody can tell: neither ends before both are over.
 twins() { # name, the calls are there before
@@ -420,13 +517,13 @@ his go | jq -c '.isSidechain = true' >"$SUB"
 start "$(payload Bash "$LS")"
 main=$pid
 payload Bash "$LS" '{"agent_id":"a1b2"}' >"$tmp/in2"
-"$shell" "$hook" <"$tmp/in2" >"$tmp/out2" &
-pid=$!
-for _ in $(seq 400); do [ "$(cat "$root"/[0-9a-f]*/request.json 2>/dev/null | wc -l)" -eq 2 ] && break; sleep 0.05; done
+"$shell" "$hook" <"$tmp/in2" >"$tmp/out2"
+pid=$(jq 'select(.agent_id).pid' "$root"/[0-9a-f]*/request.json)
 check "a name for each agent" eq "$(cd "$root" && ls -d */equal-* | cut -d/ -f2 | cut -d- -f1-3 | sort | tr '\n' ' ')" "equal-7-a1b2 equal-7-main "
 sleep 1.2
 { call s1 Bash "$LS"; result s1; } | jq -c '.isSidechain = true' >>"$SUB"
-check "a subagent's equal request: its own result ends it" ended
+for _ in $(seq 400); do running || break; sleep 0.05; done
+check "a subagent's equal request: its own result ends it" eq "$(running && echo runs)" ''
 sleep 0.6
 pid=$main
 check "a subagent's equal request: the main one stays" running
