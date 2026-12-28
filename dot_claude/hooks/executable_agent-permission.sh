@@ -28,6 +28,8 @@ openssl=/usr/bin/openssl # macOS's own, not one from $PATH
 input=$(cat)
 case ${TMUX_PANE:-} in %[0-9]*) ;; *) exit 0 ;; esac
 command -v jq >/dev/null || exit 0
+# Stopgap (2026-12-28): Claude draws a background subagent's dialog only when its hooks have ended. The real fix is in the mobile repo.
+[ -z "$(jq -r '.agent_id // empty' <<<"$input")" ] || exit 0
 
 state=${XDG_STATE_HOME:-}
 if [ -z "$state" ]; then
