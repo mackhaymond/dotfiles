@@ -325,7 +325,7 @@ class Bookkeeping(Base):
 
     def rows(self, *args):
         out = self.run_script("pick-rows", *args).stdout
-        return [ANSI.sub("", l).split("\t") for l in out.splitlines()]
+        return [ANSI.sub("", l).split("\t") for l in out.split("\0")[:-1]]
 
     def test_picker_rows_per_tab(self):
         self.write(entry("old", self.now - 7200), entry("pin1", self.now - 3 * DAY, pinned=True,
@@ -348,7 +348,9 @@ class Bookkeeping(Base):
         self.assertIn("dev server", rows[3][1])
         self.assertIn("from proj", rows[3][1])
         self.assertIn("shell in x", rows[2][1])
-        self.assertEqual(rows[3][2], "/tmp/web")
+        # Two lines: when, title and where; then what it is and its description.
+        self.assertEqual([l.split() for l in rows[3][1].split("\n")],
+                         [["1h", "ago", "dev", "server", "/tmp/web"], ["frozen", "from", "proj"]])
         # --stashed is the shelf tab's old name.
         self.assertEqual(self.rows("--stashed"), rows)
         # The backlog tab (the default): unpinned only, newest closed first,
@@ -548,6 +550,44 @@ class Bookkeeping(Base):
                                    capture_output=True, text=True)
                 self.assertEqual(r.stdout.strip(), want)
 
+    @unittest.skipUnless(shutil.which("fzf"), "fzf not installed")
+    def test_the_real_fzf_takes_the_rows_and_flags(self):
+        # The picker's own argv, filtering instead of drawing: every flag and
+        # colour is one this fzf knows, a two-line row is ONE item, the text
+        # of either line finds it, and only its key comes back.
+        self.fake_fzf()
+        self.write(entry("a", self.now, desc="fix the flux capacitor"), entry("b", self.now))
+        argv = self.fzf_call("$1", "")["argv"]
+        rows = self.run_script("pick-rows").stdout
+        for query, want in (("flux", "b:a"), ("tab", "b:b b:a")):
+            r = subprocess.run([shutil.which("fzf"), *argv, "--filter", query], input=rows,
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stderr, "")
+            self.assertEqual(sorted(r.stdout.split()), sorted(want.split()))
+
+    def test_a_wide_screen_is_fitted_to_the_preview(self):
+        bg, off = "\x1b[48;5;237m", "\x1b[0m"
+        self.preview("a", "─" * 200 + "\n" + "── title " + "─" * 191 + "\n" + bg + "> hi" + " " * 196 + off + "\n"
+                     + "word " * 30 + "\nshort   \n\n" + bg + "   " + off + "\n")
+        self.env["FZF_PREVIEW_COLUMNS"] = "80"
+        out = self.run_script("preview", "b:a").stdout.splitlines()
+        self.assertEqual(out[0], "─" * 80)
+        self.assertEqual(out[1], "── title " + "─" * 71)
+        self.assertEqual(out[2], bg + "> hi" + off)             # the padding went, its colour ends
+        self.assertEqual(out[3], ("word " * 30).rstrip())       # words are left to wrap
+        self.assertEqual(out[4:], ["short   "])                 # fits: untouched; blank rows dropped
+        # The agent's scrollbar goes; a table's own border, on few rows, stays;
+        # a status line's wide gap closes just enough to fit.
+        rows = ["row %d" % i for i in range(6)] + ["left" + " " * 80 + "right"]
+        self.preview("s", "".join(r.ljust(99) + "│\n" for r in rows) + "│ a │\n")
+        out = self.run_script("preview", "b:s").stdout.splitlines()
+        self.assertEqual([l.rstrip() for l in out[:6]], rows[:6])
+        self.assertEqual(out[6], "left" + " " * 71 + "right")
+        self.assertEqual(out[7], "│ a │")
+        # No fzf around it: the screen as it is.
+        del self.env["FZF_PREVIEW_COLUMNS"]
+        self.assertEqual(self.run_script("preview", "a").stdout.splitlines()[0], "─" * 200)
+
     def test_the_picker_opens_on_a_tab_with_rows(self):
         self.fake_fzf()
 
@@ -584,7 +624,7 @@ class Bookkeeping(Base):
         [p] = self.popups()
         self.assertIn(" pick '$1' '/dev/ttys999'", p)
         self.assertIn(f"STASH_SH='{self.stash}'", p)
-        self.assertIn("-T  restore ", p)                  # one title: both tabs are in it
+        self.assertIn("-w 100% -h 100%", p)               # the whole client
         self.tmux_log.unlink()
         # A stash window alone is enough, for both.
         self.write()
@@ -592,7 +632,6 @@ class Bookkeeping(Base):
         self.run_script("pick-popup", "$1", "/dev/ttys999", "--stashed")
         [p] = self.popups()
         self.assertIn(" pick --stashed '$1' '/dev/ttys999'", p)
-        self.assertIn("-T  restore ", p)
         # A pinned entry too.
         self.stash_rows.unlink()
         self.tmux_log.unlink()

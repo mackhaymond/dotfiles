@@ -175,11 +175,16 @@ LOGFILE="$STATE_DIR/log"
 RETAIN_DAYS=30
 MAX_ENTRIES=400
 PREVIEW_GRACE=120     # seconds an unreferenced snapshot is left for its close to finish (prune)
-# The preview sits UNDER the list so it gets (nearly) the full client width: a
-# snapshot is as wide as the tab was, and anything wider than the preview is
-# clipped on the right.
-POPUP_W_PCT=94
-POPUP_H_PCT=85
+# The picker covers the client, list on the left at full height and the preview
+# beside it (Mack, 2026-12-30: with the preview UNDER the list, the list got
+# 13 rows of 73). The sidebar costs columns, never rows, so this holds with it
+# open. A snapshot is as wide as the tab was: the preview wraps it (fit_screen).
+# A preview narrower than PREVIEW_MIN_COLS (a phone, a small window) goes under
+# the list instead.
+PREVIEW_MIN_COLS=70
+# The list on the sidebar's canvas, its two-line rows striped; the preview on
+# the terminal's own background (agent-ui's palette.rs: mantle, base, surface1).
+PICK_COLORS='bg:#181825,alt-bg:#1e1e2e,bg+:#45475a,gutter:#181825,preview-bg:#1e1e2e,fg:#cdd6f4,fg+:#cdd6f4,hl:#f9e2af,hl+:#f9e2af,pointer:#b4befe,marker:#a6e3a1,prompt:#b4befe,info:#7f849c,border:#45475a'
 # Centred on the whole WezTerm row while a sidebar sits beside the client
 # (tmux.conf.tmpl's @popup_x); tmux's own centre on a server without it.
 POPUP_X='#{?#{@popup_x},#{E:@popup_x},#{popup_centre_x}}'
@@ -2918,9 +2923,8 @@ do_pick_popup() {
     local -a client=()
     [ -n "$client_tty" ] && client=(-c "$client_tty")
     # Both tabs are there either way; --stashed only picks the first one.
-    local title=' restore '
-    tmux display-popup ${client[@]+"${client[@]}"} -E -w "${POPUP_W_PCT}%" -h "${POPUP_H_PCT}%" -x "$POPUP_X" \
-        -T "$title" "$(reenter) pick ${stashed:+--stashed }'$client_sess' '$client_tty'"
+    tmux display-popup ${client[@]+"${client[@]}"} -E -B -w 100% -h 100% \
+        "$(reenter) pick ${stashed:+--stashed }'$client_sess' '$client_tty'"
 }
 
 # The command line that runs this copy again, with the history and stash.sh
@@ -3009,8 +3013,10 @@ pick_title() {
     esac
 }
 
-# The picker's rows, "<key>\t<when · what · title — more>\t<where>", fzf
-# showing fields 2.. and handing back field 1, the key:
+# The picker's rows, two lines each and NUL-terminated (fzf --read0):
+#   <key>\t<when>  <title>  <where>
+#         <what>  <description>
+# fzf shows everything after the key and hands back the key alone:
 #   p:<id>   a stashed (pinned) entry       b:<id>   a backlog entry
 #   w:<win>  a window parked in the stash (frozen | cold | idle | suspended)
 #   r:<win>  a `pending` one: back on the bar already, its agent's resume
@@ -3036,7 +3042,7 @@ pick_rows() {
         shift
     done
     local kind id ts tool label cwd desc sess widx
-    local dim=$'\e[2m' mauve=$'\e[38;2;203;166;247m' teal=$'\e[38;2;148;226;213m' off=$'\e[0m'
+    local mauve=$'\e[38;2;203;166;247m' teal=$'\e[38;2;148;226;213m' off=$'\e[0m'
     local sub=$'\e[38;2;166;173;200m' green=$'\e[38;2;57;255;20m' peach=$'\e[38;2;250;179;135m'
     local blue=$'\e[38;2;137;180;250m' gray=$'\e[38;2;127;132;156m' bold=$'\e[1m'
     local now; now=$(date +%s)
@@ -3075,10 +3081,10 @@ pick_rows() {
         case "$section" in
         snoozed)
             rows=$snoozed
-            [ -n "$rows" ] && printf -- '-\t%s%s󰀠 Snoozed%s\t\n' "$bold" "$blue" "$off" ;;
+            [ -n "$rows" ] && printf -- '-\t%s%s󰀠 Snoozed%s\0' "$bold" "$blue" "$off" ;;
         stashed)
             rows=$stashed
-            [ -n "$rows" ] && printf -- '-\t%s%s󰒲 Stashed%s\t\n' "$bold" "$peach" "$off" ;;
+            [ -n "$rows" ] && printf -- '-\t%s%s󰒲 Stashed%s\0' "$bold" "$peach" "$off" ;;
         backlog)
             rows=$backlog ;;
         esac
@@ -3106,14 +3112,12 @@ pick_rows() {
                 pick_title "$label" "$desc" "$tool" "$sess" "$widx" "$cwd"
                 title=${REPLY%%$'\x1f'*} rest=${REPLY#*$'\x1f'}
             fi
-            [ -n "$rest" ] && rest="  ${sub}— ${rest}${off}"
-            title="$title$nk"
             if [ -n "$wake" ]; then when "$wake" "$now"
             elif [ "$ts" -gt 0 ] 2>/dev/null; then ago "$ts" "$now"
             else REPLY="?"; fi
-            printf '%s:%s\t%s%-10s%s %s%-9s%s %s%s\t%s%s%s\n' "$kind" "$id" \
-                "$dim" "$REPLY" "$off" "$c" "${tool:-shell}" "$off" "$title" "$rest" \
-                "$dim" "${cwd/#"$HOME"/\~}" "$off"
+            printf '%s:%s\t%s%-10s%s %s%s%s%s  %s%s%s\n%s%-10s%s %s%s%s\0' "$kind" "$id" \
+                "$gray" "$REPLY" "$off" "$bold" "$title" "$off" "$nk" "$gray" "${cwd/#"$HOME"/\~}" "$off" \
+                "$c" "${tool:-shell}" "$off" "$sub" "$rest" "$off"
         done <<<"$rows"
     done
 }
@@ -3216,7 +3220,9 @@ do_pick() {
     [ "$tab" = shelf ] && prompt=$PICK_PROMPT_SHELF
     re=$(reenter)
     out=$(pick_rows --tab "$tab" \
-        | fzf --ansi --delimiter='\t' --with-nth=2.. --reverse --multi \
+        | fzf --ansi --read0 --delimiter='\t' --with-nth=2.. --accept-nth=1 --reverse --multi \
+              --header-first --info=inline-right --no-separator --highlight-line \
+              --color="$PICK_COLORS" \
               --prompt="$prompt" \
               --expect=ctrl-x,ctrl-z \
               --bind 'shift-down:toggle+down,shift-up:toggle+up,ctrl-a:select-all,ctrl-d:deselect-all' \
@@ -3227,10 +3233,11 @@ do_pick() {
               --bind 'change:first' \
               --bind "ctrl-s:execute-silent($re pick-act ctrl-s '' '' {+1})+deselect-all+transform:$re pick-tab same" \
               --preview "$re preview {1}" \
-              --preview-window 'down,72%,border-top,follow' \
+              --preview-window "right,50%,border-left,wrap-word,follow,<$PREVIEW_MIN_COLS(down,45%,border-top,wrap-word,follow)" \
+              --preview-wrap-sign '' \
               --header "$(pick_header "$tab")")
     local key=${out%%$'\n'*}
-    local keys; keys=$(printf '%s\n' "$out" | tail -n +2 | cut -f1 | grep -v '^-$' | tr '\n' ' ')
+    local keys; keys=$(printf '%s\n' "$out" | tail -n +2 | grep -v '^-$' | tr '\n' ' ')
     [ -n "${keys// /}" ] || return 0
     # Hand off so the popup closes the moment you pick. The keys are p:/b:
     # plus <epoch>-<pid> or w: plus a tmux window id, nothing a shell would
@@ -3315,12 +3322,52 @@ do_pick_act() {
     return 0
 }
 
+# A captured screen (stdin) made to read well in fzf's preview: trailing blank
+# rows dropped, so the followed preview lands on real output, and on a screen
+# wider than the preview ($FZF_PREVIEW_COLUMNS) what carries no words gives way
+# before a row wraps: the agent's scrollbar (one bar character closing half the
+# rows or more, all in one column), the padding at a row's end, then its ruled
+# lines and wide gaps, only as far as it takes to fit.
+fit_screen() {
+    perl -CS -e '
+        my $esc = qr/\e\[[0-9;:?]*[A-Za-z]|\e\][^\a\e]*(?:\a|\e\\)/;
+        my $end = qr/(?:$esc| )*$/;
+        my $bar = qr/[\x{2502}\x{2503}\x{2588}\x{2590}\x{2595}]/;
+        my $rule = qr/[ \x{2500}\x{2501}\x{2550}\x{2580}\x{2581}\x{2584}\x{2594}]/;
+        my $w = $ENV{FZF_PREVIEW_COLUMNS} || 0;
+        my $len = sub { (my $t = $_[0]) =~ s/$esc//g; length $t };
+        my $bar_at = sub { $_[0] =~ /^(.*)$bar$end/ ? $len->($1) : -1 };
+        chomp(my @l = <STDIN>);
+        if ($w) {
+            my %n;
+            $n{$bar_at->($_)}++ for @l;
+            delete $n{-1};
+            my ($col) = sort { $n{$b} <=> $n{$a} } keys %n;
+            if (defined $col && $col >= $w && $n{$col} * 2 >= @l) {
+                for (@l) { s/$bar(?=$end)// if $bar_at->($_) == $col }
+            }
+        }
+        while (@l && $l[-1] =~ /^(?:$esc|\s)*$/) { pop @l }
+        for (@l) {
+            if ($w && $len->($_) > $w) {
+                s/ +(?=$end)//g;
+                my $over = $len->($_) - $w;
+                s{(($rule)\2{9,})}{
+                    my $cut = length($1) - 3;
+                    $cut = $over if $cut > $over;
+                    $over -= $cut;
+                    $2 x (length($1) - $cut)
+                }ge if $over > 0;
+            }
+            print "$_\n";
+        }'
+}
+
 # The preview for one picker key: an entry's snapshot from its close, a stash
 # window's screen as `stash.sh preview` shows it (the live pane, or for a
 # legacy suspended window — a dead shell by now — the snapshot taken when its
-# agent was suspended; the live pane when there is no stash.sh), trailing
-# blank rows dropped so the followed preview lands on real output, a heading
-# nothing. A bare id is an entry.
+# agent was suspended; the live pane when there is no stash.sh), through
+# fit_screen, a heading nothing. A bare id is an entry.
 do_preview() {
     local k="${1:-}"
     case "$k" in
@@ -3334,15 +3381,12 @@ do_preview() {
             scr=$(tmux capture-pane -ep -t "$w" 2>/dev/null)
         fi
         [ -n "$scr" ] || { echo "(gone)"; return 0; }
-        printf '%s\n' "$scr" | perl -e '
-            my @l = <STDIN>;
-            while (@l && $l[-1] =~ /^(?:\e\[[0-9;:]*[A-Za-z]|\s)*$/) { pop @l }
-            print @l;'
+        printf '%s\n' "$scr" | fit_screen
         return 0 ;;
     [pb]:*) k=${k#?:} ;;
     esac
     local f="$PREVIEWS/$k.ansi"
-    if [ -s "$f" ]; then cat "$f"; else echo "(no snapshot)"; fi
+    if [ -s "$f" ]; then fit_screen <"$f"; else echo "(no snapshot)"; fi
 }
 
 do_list() {

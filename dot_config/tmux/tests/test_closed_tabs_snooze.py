@@ -102,7 +102,7 @@ class SnoozeBookkeeping(Base):
 
     def rows(self, *args):
         out = self.run_script("pick-rows", *args).stdout
-        return [ANSI.sub("", l).split("\t") for l in out.splitlines()]
+        return [ANSI.sub("", l).split("\t") for l in out.split("\0")[:-1]]
 
     def test_picker_has_a_snoozed_section_soonest_first(self):
         tmrw9, in3d, in10d = local_epoch(1, 9), local_epoch(3, 9), local_epoch(10, 9)

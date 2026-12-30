@@ -149,8 +149,8 @@ ACTIVE_SECS=15        # a transcript written this recently means a turn is in fl
 # numbers feeding both sides, so the snapshot is taken at the width the
 # preview will actually render it at. Snapshots are keyed by session id,
 # which survives a tmux restart; window ids do not.
-# Same popup as closed-tabs.sh's picker, so the two read alike: list on top,
-# preview UNDER it at (nearly) the full width.
+# List on top, preview UNDER it at (nearly) the full width. (Only the fallback
+# picker, for a missing closed-tabs.sh, whose own is laid out side by side.)
 POPUP_W_PCT=94
 POPUP_H_PCT=85
 # Centred on the whole WezTerm row while a sidebar sits beside the client
@@ -5070,9 +5070,8 @@ do_preview() {
 # line for a plain Enter). ⌃x because fzf already means something by most
 # mnemonic keys (⌃k is line-up, ⌃d is deselect-all here) and ⌃x is unbound.
 #
-# Laid out like closed-tabs.sh's picker — "when · what · label — description ·
-# where", newest first, preview underneath at the size snapshot_pane captures
-# at — so the two popups read the same. The description is @stash_desc,
+# "when · what · label — description · where", newest first, preview underneath
+# at the size snapshot_pane captures at. The description is @stash_desc,
 # written by `describe` a few seconds after the park.
 ago() {
     local s=$(( $2 - $1 ))

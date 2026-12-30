@@ -98,7 +98,8 @@ class ConfigShape(unittest.TestCase):
             text = (SCRIPTS / name).read_text()
             calls = re.findall(r"tmux display-popup(?:[^\n]*\\\n)*[^\n]*", text)
             self.assertEqual(len(calls), n, name)
-            self.assertTrue(all(re.search(r'-x "\$(POPUP_X|popup_x)"', c) for c in calls), calls)
+            # (One that covers the client has no place to be put.)
+            self.assertTrue(all(re.search(r'-x "\$(POPUP_X|popup_x)"|-w 100% -h 100%', c) for c in calls), calls)
         self.assertIn('args+=(-x "$POPUP_X" -y C --)', (SCRIPTS / "executable_space.sh").read_text())
         self.assertIn("-x '%s'" % FALLBACK, (SCRIPTS / "codexbar-usage-key.sh").read_text())
 

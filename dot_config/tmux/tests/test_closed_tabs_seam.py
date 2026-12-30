@@ -113,7 +113,7 @@ class Seam(unittest.TestCase):
         return next((l.split()[0] for l in out.splitlines() if needle in l), "")
 
     def rows(self, *args):
-        return {(l.split("\t")[0]): ANSI.sub("", l) for l in self.closed("pick-rows", *args).splitlines()}
+        return {(l.split("\t")[0]): ANSI.sub("", l) for l in self.closed("pick-rows", *args).split("\0")[:-1]}
 
     def stash_rows(self):
         out = self.stash("rows").stdout
