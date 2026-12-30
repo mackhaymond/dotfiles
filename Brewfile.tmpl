@@ -633,7 +633,9 @@ cargo "rustlings"
 cargo "tmux-sessionizer"
 cargo "tree-sitter-cli"
 uv "batrachian-toad"
-uv "claude-swap"
+# claude-swap is NOT here on purpose: the live one is a fork, installed with
+# `uv tool install ~/code/projects/claude-swap`; a uv line would install PyPI's.
+# mac-state-ignore: uv claude-swap
 uv "cmake-init"
 uv "conan"
 uv "cookiecutter"

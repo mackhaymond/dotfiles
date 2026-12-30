@@ -733,8 +733,9 @@ edit to `Brewfile.tmpl` counts after `chezmoi apply`.
 |---|---|
 | installed, not declared | `mac-state snapshot --write`, or `brew uninstall` it |
 | declared, not installed | `brew bundle install --no-upgrade --file=~/Brewfile`, or drop the line |
-| declared differently (options, or another tap's package) | `mac-state snapshot --write`, or reinstall it as declared |
-| `!` go / mas not checked | the Brewfile lists some and they cannot be read: install `mas`; for Go, check by hand |
+| declared differently (options, or a tap's package against Homebrew's own) | `mac-state snapshot --write`, or reinstall it as declared |
+| uv ...: installed from a folder | push that repo, and replace the line with a comment and `# mac-state-ignore: uv NAME` |
+| `!` mas (or another kind) not checked | the Brewfile lists some and they cannot be read: install that tool |
 | a LaunchAgent not in the services list | add a row to `~/.config/mac-state/services.tsv` (`chezmoi edit --apply`), or remove the plist |
 | commits not pushed, no remote | push: the code a service runs exists only on this Mac |
 | a macOS setting that differs | change it back, or edit the defaults script |

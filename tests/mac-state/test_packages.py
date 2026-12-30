@@ -12,8 +12,9 @@ from common import CheckError
 
 
 class Check(unittest.TestCase):
-    def section(self, brewfile, dump, unchecked=()):
+    def section(self, brewfile, dump, unchecked=(), folders=()):
         with mock.patch.object(packages, "read_text", lambda path: brewfile), \
+                mock.patch.object(packages, "uv_tools_from_folders", lambda: list(folders)), \
                 mock.patch.object(packages, "read_installed", lambda declared: installed(dump, (), unchecked)):
             section, = report.run_checks([("Packages", packages.check)])
         return section
@@ -31,6 +32,23 @@ class Check(unittest.TestCase):
         text = report.render([section])
         for line in ("    cask: z", "    brew: y", "    brew x: pin is true, declared not set"):
             self.assertIn(line + "\n", text + "\n")
+
+
+    def test_a_uv_tool_from_a_folder_is_drift_unless_ignored(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home):
+            for tool, source in (("mine", 'directory = "%s/code/mine"' % home), ("public", 'specifier = "==1"')):
+                os.makedirs(os.path.join(home, ".local/share/uv/tools", tool))
+                with open(os.path.join(home, ".local/share/uv/tools", tool, "uv-receipt.toml"), "w") as f:
+                    f.write('[tool]\nrequirements = [{ name = "%s", %s }]\nentrypoints = [\n'
+                            '    { name = "x", install-path = "/bin/x", from = "%s" },\n]\n' % (tool, source, tool))
+            folders = packages.uv_tools_from_folders()
+            self.assertEqual(folders, [("mine", home + "/code/mine")])
+            dump = 'uv "mine"\nuv "public"\n'
+            section = self.section(dump, dump, folders=folders)
+            self.assertEqual(section.drift, {packages.DIFFERENT: [
+                "uv mine: installed from ~/code/mine, which a Brewfile cannot say"]})
+            section = self.section('# mac-state-ignore: uv mine\nuv "public"\n', dump, folders=folders)
+            self.assertEqual(section.drift, {})
 
 
 class ReadInstalled(unittest.TestCase):

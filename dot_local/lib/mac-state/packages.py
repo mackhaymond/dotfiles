@@ -1,7 +1,9 @@
 """Packages: asks Homebrew what is installed, for the check and for `snapshot`.
 What the answers mean is decided in brewfile.py."""
 import difflib
+import glob
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,6 +20,9 @@ BREW_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.cargo/bi
 UNDECLARED = "installed, not declared"
 MISSING = "declared, not installed"
 DIFFERENT = "declared differently"
+
+UV_RECEIPTS = "~/.local/share/uv/tools/*/uv-receipt.toml"
+FROM_FOLDER = re.compile(r'name = "([^"]+)"[^}]*?\b(?:directory|editable|path) = "([^"]+)"')
 
 
 def brew_env():
@@ -48,9 +53,7 @@ def read_installed(declared):
     env = brew_env()
     with tempfile.TemporaryDirectory(prefix="mac-state-") as tmp:
         path = os.path.join(tmp, "Brewfile")
-        # No Go packages: this Mac's Go env has a stale GOROOT, and the dump
-        # fails as a whole when `go` does.
-        brew(["bundle", "dump", "--force", "--no-go", "--file=" + path], 300, env)
+        brew(["bundle", "dump", "--force", "--file=" + path], 300, env)
         dumped, _ = brewfile.parse_brewfile(read_text(path))
     # Asked only when something declared is not in the dump: it takes a while.
     listed = []
@@ -61,6 +64,16 @@ def read_installed(declared):
             listed += [(kind, n) for n in names]
     have_mas = shutil.which("mas", path=env["PATH"]) is not None
     return brewfile.Installed(dumped, listed, brewfile.uncheckable_kinds(declared, dumped, have_mas))
+
+
+def uv_tools_from_folders():
+    """[(tool, folder)]: uv tools built from a folder on this Mac. The dump
+    lists them like any other, so a new Mac would get the public version."""
+    found = []
+    for receipt in sorted(glob.glob(os.path.expanduser(UV_RECEIPTS))):
+        tool = os.path.basename(os.path.dirname(receipt))
+        found += [(name, folder) for name, folder in FROM_FOLDER.findall(read_text(receipt)) if name == tool]
+    return found
 
 
 def check(section):
@@ -78,6 +91,9 @@ def check(section):
         section.add_package(MISSING, package)
     for line in different:
         section.add(DIFFERENT, line)
+    for tool, folder in uv_tools_from_folders():
+        if ("uv", tool) not in ignored:
+            section.add(DIFFERENT, "uv %s: installed from %s, which a Brewfile cannot say" % (tool, tilde(folder)))
 
 
 def replace_unless_changed(path, old, new):

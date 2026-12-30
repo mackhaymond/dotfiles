@@ -19,13 +19,14 @@ IGNORE = re.compile(r"^#\s*mac-state-ignore:(.*)$")
 # The options `brew bundle dump` writes, per kind ("url" is a tap's unnamed
 # second argument). Any other option is the user's own: the dump says nothing
 # about it either way.
-DUMPED_OPTIONS = {"tap": {"url", "trusted"},
+DUMPED_OPTIONS = {"tap": {"url", "trusted", "formulae", "casks", "commands"},
                   "brew": {"args", "restart_service", "link", "pin", "trusted"},
                   "cask": {"args", "pin", "trusted"},
                   "cargo": {"source"}, "uv": {"with", "source"}, "mas": {"id"}}
 # Dumped, but not a difference worth reporting: `trusted` is this Mac's own
-# trust record, `restart_service` whether the service happens to be running.
-NOT_COMPARED = {"trusted", "restart_service"}
+# trust record (for a tap also `formulae`, `casks`, `commands`), and
+# `restart_service` whether the service happens to be running.
+NOT_COMPARED = {"trusted", "formulae", "casks", "commands", "restart_service"}
 
 
 class Installed(NamedTuple):
@@ -165,9 +166,7 @@ def uncheckable_kinds(declared, dumped, have_mas):
     """{kind: why} for the kinds this dump says nothing about. A kind that is
     declared but wholly absent from the dump counts: brew leaves a kind out
     without a word when its tool is not found."""
-    why = {"go": "the dump runs with --no-go"}
-    if not have_mas:
-        why["mas"] = "`mas` is not installed"
+    why = {} if have_mas else {"mas": "`mas` is not installed"}
     for kind in {e.kind for e in declared} - {e.kind for e in dumped} - set(why):
         why[kind] = "the dump has none at all; is its tool installed?"
     return why

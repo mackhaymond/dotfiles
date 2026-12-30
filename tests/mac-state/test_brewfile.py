@@ -78,7 +78,7 @@ class Compare(unittest.TestCase):
 
     def test_uncheckable_kinds(self):
         got = brewfile.uncheckable_kinds(entries('vscode "a.b"\nbrew "c"\n'), entries('brew "c"\n'), have_mas=False)
-        self.assertEqual(set(got), {"go", "mas", "vscode"})
+        self.assertEqual(set(got), {"mas", "vscode"})
         self.assertNotIn("mas", brewfile.uncheckable_kinds([], [], have_mas=True))
 
 
