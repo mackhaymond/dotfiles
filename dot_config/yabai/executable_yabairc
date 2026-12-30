@@ -134,7 +134,7 @@ yabai -m signal --add event=space_changed label=reopen_pin action="$HOME/code/va
 # The case above, prevented: when Claude or Granola quits to install its own update, correct
 # the note it leaves for its next launch, so the new process shows its window in the
 # background instead of starting without one (yabai_relaunch_visible.sh; log
-# ~/Library/Logs/yabai/relaunch.log). A normal quit leaves no such note and costs one stat.
+# ~/Library/Logs/yabai/relaunch.log). A normal quit is left alone.
 YABAI_RELAUNCH_VISIBLE="$HOME/code/various_scripts/yabai_relaunch_visible.sh"
 yabai -m signal --add event=application_terminated label=relaunch_visible_claude  app="^Claude$"  action="'$YABAI_RELAUNCH_VISIBLE' Claude"
 yabai -m signal --add event=application_terminated label=relaunch_visible_granola app="^Granola$" action="'$YABAI_RELAUNCH_VISIBLE' Granola"
