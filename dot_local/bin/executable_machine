@@ -1,0 +1,983 @@
+#!/usr/bin/python3
+"""machine: is this Mac still what the dotfiles repo says it is?
+
+  machine check [--json] [--notify]     report drift; changes nothing
+  machine snapshot [--write]            Brewfile.tmpl as this Mac would have it
+  machine services                      the declared services and their state
+  machine services install LABEL        run one missing service's install command
+  machine services install --missing    the same for every missing one
+
+`check` compares three declarations with the machine:
+  packages  ~/Brewfile             against `brew bundle dump`
+  services  ~/.config/machine/services.tsv (or $MACHINE_SERVICES)
+                                   against ~/Library/LaunchAgents and launchctl
+  settings  the `defaults write` lines of run_once_after_set-macos-defaults.sh.tmpl
+                                   against `defaults read`
+Exit: 0 no drift, 1 drift, 2 a check could not run (it says which; the others
+still report). `--notify` also posts one line when the exit is not 0.
+
+`check` and `snapshot` change nothing on the machine. `services install` runs
+other projects' installers, which may stop, replace or rebuild whatever they
+install, so it refuses, and prints the command to run by hand, when
+  - the service has a plist or is loaded,
+  - its artifact, or that of another service of the same installer, exists
+    (macOS ties an app's permissions to the exact binary),
+  - another service of the same source folder, chezmoi script or command has a
+    plist or is loaded.
+It cannot see what else an installer touches.
+
+services.tsv: tab-separated, `#` comments, five columns (the last may be left out):
+  label     the launchd label
+  source    `chezmoi`, or the source folder (`~/...`)
+  install   a shell command, run in that folder (in ~ for `chezmoi` sources);
+            or `chezmoi`: the one chezmoi script that names the label;
+            or `manual: <what to do>`: never run, only printed
+  remote    the git remote to clone a missing folder from, or `-`
+  artifact  a file or app (`~/...`) that must not be rebuilt once it exists, or `-`
+
+Known exceptions go in the Brewfile as `# machine-ignore: <kind> <name>`: that
+package is not reported at all, and `snapshot` never adds or removes it.
+
+Python 3.9 stdlib only (/usr/bin/python3). Tests: tests/machine in the repo.
+"""
+import argparse
+import difflib
+import glob
+import json
+import os
+import plistlib
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import textwrap
+
+HOME = os.path.expanduser("~")
+BREWFILE = os.path.join(HOME, "Brewfile")
+AGENTS_DIR = os.path.join(HOME, "Library/LaunchAgents")
+AGENT_GLOBS = ("com.mackhaymond.*.plist", "co.mackhaymond.*.plist")
+NOTIFY = os.path.join(HOME, ".config/tmux/scripts/notify.sh")
+DEFAULTS_SCRIPT = ".chezmoiscripts/run_once_after_set-macos-defaults.sh.tmpl"
+
+# Go packages are left out of the dump: this Mac's Go env has a stale GOROOT,
+# and `brew bundle dump` fails as a whole when `go` does.
+NO_GO = "--no-go"
+# `brew bundle` finds each package manager (code, cargo, uv, npm) on PATH, and
+# without `code` it tries `cursor`, which fails the dump. launchd's PATH is
+# short, so the places they live are always added.
+BREW_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.cargo/bin",
+             "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+OWNER_TEMPLATE = "{{ .github_username | lower }}"
+WRAPPER_TOP = '{{ if eq .chezmoi.os "darwin" -}}'
+WRAPPER_END = "{{- end }}"
+
+# `launchctl print` for a label the domain does not have.
+LAUNCHCTL_NOT_FOUND = 113
+
+
+class CheckError(Exception):
+    """A check could not run. The message is what the user reads."""
+
+
+def run(cmd, timeout=60, env=None):
+    """(exit code, stdout, stderr). A command that cannot run is a CheckError."""
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout, env=env)
+    except FileNotFoundError:
+        raise CheckError("%s is not on PATH" % cmd[0])
+    except subprocess.TimeoutExpired:
+        raise CheckError("`%s` took over %d s" % (" ".join(cmd[:3]), timeout))
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise CheckError("cannot read %s: %s" % (tilde(path), e))
+
+
+def tilde(path):
+    return "~" + path[len(HOME):] if path.startswith(HOME + "/") else path
+
+
+def chezmoi_source():
+    code, out, err = run(["chezmoi", "source-path"])
+    if code != 0 or not out.strip():
+        raise CheckError("`chezmoi source-path` failed: " + err.strip())
+    return out.strip()
+
+
+# ── Brewfile ────────────────────────────────────────────────────────────────
+
+ENTRY = re.compile(r"""^([a-z_]+)\s+(["'])(.+?)\2(.*?)(\s+\#.*)?$""")
+IGNORE = re.compile(r"^#\s*machine-ignore:(.*)$")
+
+
+OPTION = re.compile(r"""^(?::?["']?(\w+)["']?\s*=>|(\w+):)\s*(.*)$""", re.S)
+
+# The options `brew bundle dump` writes, per kind ("url" is a tap's unnamed
+# second argument). Any other option is the user's own: the dump says nothing
+# about it either way.
+DUMPED_OPTIONS = {"tap": {"url", "trusted"},
+                  "brew": {"args", "restart_service", "link", "pin", "trusted"},
+                  "cask": {"args", "pin", "trusted"},
+                  "cargo": {"source"}, "uv": {"with"}, "mas": {"id"}}
+# Dumped, but not a difference worth reporting: `trusted` is this Mac's own
+# trust record, `restart_service` whether the service happens to be running.
+NOT_COMPARED = {"trusted", "restart_service"}
+
+
+class Entry:
+    """One Brewfile line, with the comment lines right above it.
+    `options`: {key: (value, the text as written)}."""
+
+    def __init__(self, kind, name, line, options=None, trailing=""):
+        self.kind, self.name, self.line = kind, name, line
+        self.options, self.trailing, self.comments = options or {}, trailing, []
+
+
+def split_options(text):
+    """The comma-separated options after a name; commas inside quotes or
+    brackets do not split."""
+    parts, depth, quote, start = [], 0, None, 0
+    for i, c in enumerate(text):
+        if quote:
+            quote = None if c == quote else quote
+        elif c in "\"'":
+            quote = c
+        elif c in "[{(":
+            depth += 1
+        elif c in "]})":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def parse_entry(line):
+    m = ENTRY.match(line)
+    if not m:
+        return None
+    options = {}
+    for part in split_options(m.group(4)):
+        o = OPTION.match(part)
+        key, value = (o.group(1) or o.group(2), o.group(3)) if o else ("url", part)
+        options[key] = (value, part)
+    trailing = m.group(5) or ""
+    return Entry(m.group(1), m.group(3), line[:len(line) - len(trailing)], options, trailing)
+
+
+def option_value(entry, key):
+    """An option in a form that compares, None when it is not set."""
+    value = entry.options.get(key, (None,))[0]
+    if key == "url":
+        # brew writes a tap's URL only when it is not GitHub's usual one.
+        value = value or '"https://github.com/%s"' % entry.name.replace("/", "/homebrew-", 1)
+        return re.sub(r"(\.git)?/*$", "", value.strip("\"'").lower())
+    if value is None:
+        return None
+    if value.startswith("["):
+        return sorted(re.sub("^--", "", a or b) for a, b in re.findall(r""""([^"]*)"|'([^']*)'""", value))
+    return re.sub(r"\s+", "", value).replace("'", '"')
+
+
+def is_instruction(entry, key):
+    """A symbol (`link: :overwrite`) says how to install, not what is here."""
+    return entry.options.get(key, ("",))[0].startswith(":")
+
+
+def option_drift(declared, dumped, ignored):
+    """One line per option that a package here has and its entry does not say,
+    or the reverse."""
+    out = []
+    for want in declared:
+        have = find_entry(dumped, want)
+        if have is None or has(ignored, want.kind, want.name):
+            continue
+        for key in sorted(DUMPED_OPTIONS.get(want.kind, set()) - NOT_COMPARED):
+            if not is_instruction(want, key) and option_value(want, key) != option_value(have, key):
+                a, b = (e.options.get(key, ("not set",))[0] for e in (want, have))
+                out.append("%s %s: %s is %s, declared %s" % (want.kind, want.name, key, b, a))
+    return out
+
+
+def merged_line(old, new):
+    """`old` brought up to the dump's `new`, with the options kept that the
+    dump would never have written."""
+    options = {k: text for k, (_, text) in new.options.items()}
+    for key, (_, text) in old.options.items():
+        if (key not in DUMPED_OPTIONS.get(old.kind, set()) or key == "restart_service"
+                or is_instruction(old, key)):
+            options[key] = text
+    line = ", ".join(['%s "%s"' % (new.kind, new.name)] + list(options.values()))
+    merged = parse_entry(line)
+    keys = set(old.options) | set(merged.options)
+    if old.name == new.name and all(option_value(old, k) == option_value(merged, k) for k in keys):
+        return old.line
+    return line
+
+
+def parse_ignore(line):
+    """(kind, name) of a machine-ignore line, None for any other line."""
+    m = IGNORE.match(line)
+    if not m:
+        return None
+    parts = m.group(1).split(None, 1)
+    if len(parts) != 2:
+        raise CheckError("bad line in the Brewfile: %r (want `# machine-ignore: <kind> <name>`)" % line)
+    return parts[0], parts[1].strip().strip("\"'")
+
+
+def parse_brewfile(text):
+    """(entries, ignored (kind, name) pairs)."""
+    entries, ignored, comments = [], [], []
+    for line in text.splitlines():
+        if line.startswith("#"):
+            pair = parse_ignore(line)
+            if pair:
+                ignored.append(pair)
+            comments.append(line)
+            continue
+        entry = parse_entry(line)
+        if entry:
+            entry.comments = comments
+            entries.append(entry)
+        comments = []
+    return entries, ignored
+
+
+def same_name(kind, a, b):
+    """Whether two names mean one package. For brew and cask a bare name also
+    matches a full one (skhd = koekeishiya/formulae/skhd); two full names from
+    different taps are different packages."""
+    a, b = a.lower(), b.lower()
+    if a == b:
+        return True
+    if kind not in ("brew", "cask") or ("/" in a) == ("/" in b):
+        return False
+    return a.rsplit("/", 1)[-1] == b.rsplit("/", 1)[-1]
+
+
+def has(pairs, kind, name):
+    return any(k == kind and same_name(kind, n, name) for k, n in pairs)
+
+
+def pairs_of(entries):
+    return [(e.kind, e.name) for e in entries]
+
+
+def find_entry(entries, wanted):
+    """The entry for the same package, one with the very same name first."""
+    same = [e for e in entries if e.kind == wanted.kind and same_name(e.kind, e.name, wanted.name)]
+    return next((e for e in same if e.name == wanted.name), same[0] if same else None)
+
+
+def uncheckable_kinds(declared, dumped, have_mas):
+    """{kind: why} for the kinds this dump says nothing about. A kind that is
+    declared but wholly absent from the dump counts: brew leaves a kind out
+    without a word when its tool is not found."""
+    why = {"go": "the dump runs with " + NO_GO}
+    if not have_mas:
+        why["mas"] = "`mas` is not installed"
+    for kind in {e.kind for e in declared} - {e.kind for e in dumped} - set(why):
+        why[kind] = "the dump has none at all; is its tool installed?"
+    return why
+
+
+def compare_packages(declared, ignored, dumped, installed, skip):
+    """(installed but not declared, declared but not installed) as (kind, name)
+    lists. `installed`: pairs that are here though the dump leaves them out (a
+    declared formula that is only a dependency now)."""
+    want, live = pairs_of(declared), pairs_of(dumped)
+    present = live + list(installed)
+    undeclared = [(k, n) for k, n in live if not has(want, k, n) and not has(ignored, k, n)]
+    missing = [(k, n) for k, n in want
+               if k not in skip and not has(present, k, n) and not has(ignored, k, n)]
+    return undeclared, missing
+
+
+def templated(line, owner):
+    """The user's own tap in a Brewfile line, written as the template has it."""
+    owner = re.escape(owner)
+    line = re.sub(r"""(["'])%s/""" % owner, lambda m: m.group(1) + OWNER_TEMPLATE + "/", line,
+                  flags=re.I)
+    return re.sub(r"(github\.com[/:])%s/" % owner, lambda m: m.group(1) + OWNER_TEMPLATE + "/",
+                  line, flags=re.I)
+
+
+def rewrite_template(template, dumped, owner, installed=(), skip=()):
+    """(new template text, notes): the template with the machine's packages.
+
+    An edit in place, not a fresh dump, so the wrapper, machine-ignore lines
+    and the order stay. Entries no longer installed go, and with them a comment
+    of exactly one line above (brew's description); a longer one was written by
+    hand and stays whole. New entries come in after their predecessor in the
+    dump. Options follow the dump where it has a say (merged_line). Entries of
+    a kind in `skip` are left alone."""
+    lines = template.splitlines()
+    filled = [l.strip() for l in lines if l.strip()]
+    if not filled or filled[0] != WRAPPER_TOP or filled[-1] != WRAPPER_END:
+        raise CheckError("Brewfile.tmpl does not start with `%s` and end with `%s`; not touching it"
+                         % (WRAPPER_TOP, WRAPPER_END))
+
+    # Each row is [line, Entry or None]: a mutable list, found by identity.
+    rows, ignored = [], []
+    for line in lines:
+        rendered = line.replace(OWNER_TEMPLATE, owner)
+        entry = parse_entry(rendered)
+        if entry and "{{" in rendered:
+            raise CheckError("Brewfile.tmpl has a template directive I do not know: " + line)
+        pair = parse_ignore(rendered)
+        if pair:
+            ignored.append(pair)
+        rows.append([line, entry])
+
+    def index(row):
+        return next(i for i, r in enumerate(rows) if r is row)
+
+    def comment_start(i):
+        while i > 0 and rows[i - 1][0].startswith("#"):
+            i -= 1
+        return i
+
+    # What goes is decided on the template as it was, then removed at once: an
+    # earlier removal must not change which comments a later entry has.
+    notes, gone = [], set()
+    present = pairs_of(dumped) + list(installed)
+    for i, (_, entry) in enumerate(rows):
+        if (entry is None or entry.kind in skip or has(present, entry.kind, entry.name)
+                or has(ignored, entry.kind, entry.name)):
+            continue
+        gone.add(i)
+        comments = [r[0] for r in rows[comment_start(i):i]]
+        # A lone ignore line or commented-out entry is not a description.
+        if len(comments) == 1 and not parse_ignore(comments[0]) and not parse_entry(comments[0].lstrip("# ")):
+            gone.add(i - 1)
+        elif comments:
+            notes.append("removed %s %s; kept the comment above it" % (entry.kind, entry.name))
+    rows = [r for i, r in enumerate(rows) if i not in gone]
+
+    previous = {}
+    for e in dumped:
+        matches = [r for r in rows if r[1] and r[1].kind == e.kind and same_name(e.kind, r[1].name, e.name)]
+        for row in matches:
+            line = merged_line(row[1], e)
+            if line != row[1].line:
+                row[0] = templated(line, owner) + row[1].trailing
+        if matches:
+            previous[e.kind] = matches[-1]
+            continue
+        if has(ignored, e.kind, e.name):
+            continue
+        entries = [r for r in rows if r[1]]
+        siblings = [r for r in entries if r[1].kind == e.kind]
+        if e.kind in previous:
+            at = index(previous[e.kind]) + 1
+        elif siblings:
+            at = comment_start(index(siblings[0]))
+        elif entries:
+            at = index(entries[-1]) + 1
+        else:
+            at = next(i for i, r in enumerate(rows) if r[0].strip() == WRAPPER_TOP) + 1
+        row = [templated(e.line, owner), e]
+        rows[at:at] = [[c, None] for c in e.comments] + [row]
+        previous[e.kind] = row
+
+    return "\n".join(r[0] for r in rows) + "\n", notes
+
+
+def brew_env():
+    # HOMEBREW_BUNDLE_* can switch kinds off; the dump must be complete.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HOMEBREW_BUNDLE_")}
+    env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    # brew keeps the trusted taps under XDG_CONFIG_HOME; without it (launchd)
+    # the dump loses every `trusted: true`.
+    env.setdefault("XDG_CONFIG_HOME", os.path.join(HOME, ".config"))
+    path = [p for p in env.get("PATH", "").split(":") if p]
+    path += [p for p in map(os.path.expanduser, BREW_PATH) if p not in path]
+    env["PATH"] = ":".join(path)
+    return env
+
+
+def have_on_path(tool, env):
+    return any(os.access(os.path.join(d, tool), os.X_OK) for d in env["PATH"].split(":"))
+
+
+class Machine:
+    """What Homebrew says is here, seen against `declared`."""
+
+    def __init__(self, declared):
+        env = brew_env()
+        with tempfile.TemporaryDirectory(prefix="machine-") as tmp:
+            path = os.path.join(tmp, "Brewfile")
+            code, _, err = run(["brew", "bundle", "dump", "--force", NO_GO, "--file=" + path],
+                               timeout=300, env=env)
+            if code != 0:
+                raise CheckError("`brew bundle dump` failed: " + last_error(err))
+            self.dumped, _ = parse_brewfile(read_text(path))
+        self.skip = uncheckable_kinds(declared, self.dumped, have_on_path("mas", env))
+        # The dump leaves out formulae that are only dependencies; one that is
+        # also declared is still installed. Asked only when it matters.
+        live = pairs_of(self.dumped)
+        self.installed = []
+        for kind, flag in (("brew", "--formula"), ("cask", "--cask")):
+            if all(has(live, k, n) for k, n in pairs_of(declared) if k == kind):
+                continue
+            code, out, err = run(["brew", "list", flag, "--full-name", "-1"], timeout=120, env=env)
+            if code != 0:
+                raise CheckError("`brew list %s` failed: %s" % (flag, last_error(err)))
+            self.installed += [(kind, n) for n in out.split()]
+
+
+def last_error(err):
+    lines = [l.strip() for l in err.splitlines() if l.strip()]
+    errors = [l for l in lines if l.startswith("Error:")]
+    return (errors or lines or ["no message"])[0 if errors else -1]
+
+
+# ── macOS defaults ──────────────────────────────────────────────────────────
+
+DEFAULTS_TYPES = {"bool": "bool", "boolean": "bool", "int": "number", "integer": "number",
+                  "float": "number", "string": "string"}
+
+
+def parse_defaults(text, home):
+    """({(domain, key): (type, value)}, the lines it could not read)."""
+    wanted, unread = {}, []
+    for line in text.splitlines():
+        line = line.strip()
+        if not re.match(r"defaults\s+write\s", line):
+            continue
+        try:
+            words = shlex.split(line, comments=True)
+        except ValueError:
+            words = []
+        if len(words) == 6 and words[4].lstrip("-") in DEFAULTS_TYPES and words[4].startswith("-"):
+            value = words[5].replace("${HOME}", home).replace("$HOME", home)
+            if "$" not in value and "{{" not in value:
+                wanted[(words[2], words[3])] = (DEFAULTS_TYPES[words[4][1:]], value)
+                continue
+        unread.append(line)
+    return wanted, unread
+
+
+def as_bool(value):
+    return {"1": True, "true": True, "yes": True, "0": False, "false": False, "no": False}.get(
+        value.strip().lower())
+
+
+def setting_matches(kind, want, have, home):
+    """`want` as the script writes it, `have` as `defaults read` prints it."""
+    if kind == "bool":
+        return as_bool(have) is not None and as_bool(have) == as_bool(want)
+    if kind == "number":
+        try:
+            return float(have) == float(want)
+        except ValueError:
+            return False
+    expand = lambda v: home + v[1:] if v.startswith("~/") else v
+    return expand(have) == expand(want)
+
+
+def read_default(domain, key):
+    """The live value as text, None when it is not set."""
+    code, out, err = run(["defaults", "read", domain, key])
+    if code == 0:
+        return out[:-1] if out.endswith("\n") else out
+    if "does not exist" in err:
+        return None
+    raise CheckError("`defaults read %s %s` failed: %s" % (domain, key, err.strip()))
+
+
+# ── services ────────────────────────────────────────────────────────────────
+
+class Service:
+    """A row of services.tsv. `folder`: the source folder, None for `chezmoi`.
+    `artifact`: a path, or None. `manual`: what to do by hand, or None."""
+
+    def __init__(self, label, source, install, remote, artifact="-"):
+        self.label, self.source, self.install, self.remote = label, source, install, remote
+        self.folder = None if source == "chezmoi" else os.path.normpath(os.path.expanduser(source))
+        self.artifact = None if artifact == "-" else os.path.expanduser(artifact)
+        self.manual = install[len("manual:"):].strip() if install.startswith("manual:") else None
+
+
+def services_path():
+    return os.environ.get("MACHINE_SERVICES") or os.path.join(HOME, ".config/machine/services.tsv")
+
+
+def parse_services(text):
+    services = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cols = [c.strip() for c in line.split("\t")]
+        where = "services list, line %d: " % n
+        if len(cols) not in (4, 5) or not all(cols):
+            raise CheckError(where + "want 5 tab-separated columns (or 4), none empty; found %d"
+                             % len([c for c in cols if c]))
+        service = Service(*cols)
+        if service.source != "chezmoi" and not service.source.startswith("~/"):
+            raise CheckError(where + "source must be `chezmoi` or start with ~/")
+        if len(cols) == 5 and cols[4] != "-" and not cols[4].startswith("~/"):
+            raise CheckError(where + "artifact must be `-` or start with ~/")
+        if service.manual == "":
+            raise CheckError(where + "`manual:` needs the instruction after it")
+        if any(s.label == service.label for s in services):
+            raise CheckError(where + service.label + " is listed twice")
+        services.append(service)
+    return services
+
+
+def plist_path(label):
+    return os.path.join(AGENTS_DIR, label + ".plist")
+
+
+def live_labels():
+    found = [p for g in AGENT_GLOBS for p in glob.glob(os.path.join(AGENTS_DIR, g))]
+    return sorted(os.path.basename(p)[:-len(".plist")] for p in found)
+
+
+def is_loaded(label):
+    code, _, err = run(["launchctl", "print", "gui/%d/%s" % (os.getuid(), label)])
+    if code in (0, LAUNCHCTL_NOT_FOUND):
+        return code == 0
+    raise CheckError("`launchctl print` for %s failed (%d): %s" % (label, code, err.strip()))
+
+
+def missing_program(plist):
+    """The program a parsed plist starts, when it is an absolute path to nothing."""
+    program = plist.get("Program") or (plist.get("ProgramArguments") or [""])[0]
+    return program if program.startswith("/") and not os.path.exists(program) else None
+
+
+def plist_issues(label):
+    try:
+        with open(plist_path(label), "rb") as f:
+            missing = missing_program(plistlib.load(f))
+    except Exception as e:  # plistlib raises expat, value and type errors alike
+        return ["unreadable plist: %s" % e]
+    issues = ["its program is gone: " + tilde(missing)] if missing else []
+    return issues if is_loaded(label) else ["not loaded"] + issues
+
+
+def repo_issues(folder):
+    """What would be lost with this Mac. Local refs only, no network."""
+    if not os.path.isdir(folder):
+        return ["source folder missing"]
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    git = ["git", "-C", folder]
+    code, out, _ = run(git + ["remote"], env=env)
+    if code != 0:
+        return ["source is not a git repo"]
+    if not out.strip():
+        return ["source repo has no remote"]
+    code, out, _ = run(git + ["rev-list", "--count", "HEAD", "--not", "--remotes"], env=env)
+    if code != 0:
+        return ["source repo has no commits"]
+    n = int(out)
+    return ["%d commit%s not pushed" % (n, "" if n == 1 else "s")] if n else []
+
+
+def service_states(services):
+    """([(label, source, issues)], errors): one row per listed service, then
+    one per plist that is not in the list."""
+    rows, errors, repos = [], [], {}
+    live = live_labels()
+    for s in services:
+        issues = []
+        try:
+            issues += plist_issues(s.label) if os.path.exists(plist_path(s.label)) else ["no plist"]
+            if s.folder:
+                if s.folder not in repos:
+                    repos[s.folder] = repo_issues(s.folder)
+                issues += repos[s.folder]
+        except CheckError as e:
+            errors.append(str(e))
+        rows.append((s.label, s.source, issues))
+    listed = {s.label for s in services}
+    rows += [(label, "?", ["not in the services list"]) for label in live if label not in listed]
+    return rows, errors
+
+
+def chezmoi_script_for(label, scripts):
+    """The one script of {path: text} that installs `label`, by a mention
+    outside a comment."""
+    word = re.compile(r"(?<![\w.-])%s(?![\w-])" % re.escape(label))
+    hits = [path for path, text in sorted(scripts.items())
+            if any(word.search(l) for l in text.splitlines() if not l.lstrip().startswith("#"))]
+    if len(hits) != 1:
+        raise CheckError("%s: %s chezmoi script names it, so there is nothing to run; if something "
+                         "else installs it, its row should say `manual: ...`"
+                         % (label, "more than one" if hits else "no"))
+    return hits[0]
+
+
+def install_steps(service, script):
+    """The [(command, folder or None)] that install a service. `script`: its
+    chezmoi script, for a row whose install is `chezmoi`."""
+    steps = []
+    if service.folder and not os.path.isdir(service.folder):
+        if service.remote == "-":
+            raise CheckError("%s: %s is missing and has no remote to clone" % (service.label, service.source))
+        steps.append(("git clone -- %s %s" % (shlex.quote(service.remote), shlex.quote(service.folder)), None))
+    if service.install == "chezmoi":
+        # `chezmoi apply` would not re-run an unchanged run_onchange script.
+        return steps + [("set -o pipefail; chezmoi execute-template < %s | bash" % shlex.quote(script), None)]
+    return steps + [(service.install, service.folder)]
+
+
+def by_hand(steps):
+    return " && ".join("(cd %s && %s)" % (shlex.quote(folder), c) if folder else "(%s)" % c
+                       for c, folder in steps)
+
+
+def same_installer(services, scripts):
+    """{label: the other services its installer also handles}: the same source
+    folder, the same chezmoi script or the same command run from ~."""
+    keys = {}
+    for s in services:
+        keys[s.label] = {s.folder, scripts.get(s.label)} - {None}
+        if s.folder is None and s.install != "chezmoi" and s.manual is None:
+            keys[s.label].add(("command", s.install))
+    return {s.label: [o for o in services if o is not s and keys[o.label] & keys[s.label]]
+            for s in services}
+
+
+def is_present(label):
+    return os.path.exists(plist_path(label)) or is_loaded(label)
+
+
+def plan_install(service, siblings, script):
+    """The steps that install a missing service. Raises CheckError, with the
+    reason and the command to run by hand, when it must not be installed."""
+    label = service.label
+    if os.path.exists(plist_path(label)):
+        raise CheckError("%s: already installed (its plist exists); nothing run" % label)
+    if service.manual is not None:
+        raise CheckError("%s: to be done by hand: %s" % (label, service.manual))
+    steps = install_steps(service, script)
+    reason = None
+    if is_loaded(label):
+        reason = "it is running although its plist is gone; installing could restart it"
+    for s in [service] + siblings:
+        if reason is None and s.artifact and os.path.lexists(s.artifact):
+            reason = "%s exists, and rebuilding it could lose its macOS permissions" % tilde(s.artifact)
+    present = [s.label for s in siblings if reason is None and is_present(s.label)]
+    if present:
+        reason = "its installer also handles %s, which could be stopped or replaced" % ", ".join(present)
+    if reason:
+        raise CheckError("%s: not installed: %s. By hand, when that is fine:\n    %s"
+                         % (label, reason, by_hand(steps)))
+    return steps
+
+
+def chezmoi_scripts(services):
+    """({label: script path}, {label: why there is none}) for the services
+    whose install is `chezmoi`."""
+    found, errors = {}, {}
+    wanted = [s.label for s in services if s.install == "chezmoi"]
+    if wanted:
+        paths = glob.glob(os.path.join(chezmoi_source(), ".chezmoiscripts/*"))
+        texts = {p: read_text(p) for p in paths}
+        for label in wanted:
+            try:
+                found[label] = chezmoi_script_for(label, texts)
+            except CheckError as e:
+                errors[label] = e
+    return found, errors
+
+
+# ── the check ───────────────────────────────────────────────────────────────
+
+class Section:
+    """One part of the report. `drift`: {heading: [line, ...]}."""
+
+    def __init__(self, name):
+        self.name, self.drift, self.errors, self.notes = name, {}, [], []
+
+    def add(self, heading, line):
+        self.drift.setdefault(heading, []).append(line)
+
+    @property
+    def count(self):
+        return sum(len(v) for v in self.drift.values())
+
+
+OPTIONS_HEADING = "declared differently"
+
+
+def check_packages(section):
+    declared, ignored = parse_brewfile(read_text(BREWFILE))
+    machine = Machine(declared)
+    declared_kinds = {e.kind for e in declared}
+    for kind, why in sorted(machine.skip.items()):
+        # A gap matters only when the Brewfile has something in it.
+        (section.errors if kind in declared_kinds else section.notes).append(
+            "%s not checked: %s" % (kind, why))
+    undeclared, missing = compare_packages(declared, ignored, machine.dumped, machine.installed,
+                                           machine.skip)
+    for heading, pairs in (("installed, not declared", undeclared), ("declared, not installed", missing)):
+        for kind, name in pairs:
+            section.add(heading, "%s %s" % (kind, name))
+    for line in option_drift(declared, machine.dumped, ignored):
+        section.add(OPTIONS_HEADING, line)
+
+
+def check_services(section):
+    rows, errors = service_states(parse_services(read_text(services_path())))
+    section.errors += errors
+    repos = set()
+    for label, source, issues in rows:
+        for issue in issues:
+            # One repo can hold several services: say its trouble once.
+            if issue.startswith("source ") or issue.endswith("not pushed"):
+                if source not in repos:
+                    section.add("source repos", "%s: %s" % (source, issue))
+            else:
+                section.add("LaunchAgents", "%s: %s" % (label, issue))
+        repos.add(source)
+
+
+def check_settings(section):
+    text = read_text(os.path.join(chezmoi_source(), DEFAULTS_SCRIPT))
+    wanted, unread = parse_defaults(text, HOME)
+    section.errors += ["cannot read this line of the defaults script: " + l for l in unread]
+    if not wanted:
+        raise CheckError("no `defaults write` lines in " + DEFAULTS_SCRIPT)
+    for (domain, key), (kind, want) in wanted.items():
+        try:
+            have = read_default(domain, key)
+        except CheckError as e:
+            section.errors.append(str(e))
+            continue
+        if have is None:
+            section.add("different from the repo", "%s %s: not set, repo says %s" % (domain, key, want))
+        elif not setting_matches(kind, want, have, HOME):
+            section.add("different from the repo", "%s %s: is %s, repo says %s" % (domain, key, have, want))
+
+
+CHECKS = (("Packages", check_packages), ("Services", check_services), ("macOS settings", check_settings))
+
+
+def run_checks(checks=CHECKS):
+    sections = []
+    for name, check in checks:
+        section = Section(name)
+        try:
+            check(section)
+        except CheckError as e:
+            section.errors.append(str(e))
+        except Exception as e:  # a bug in one section must not hide the others
+            section.errors.append("%s: %s" % (type(e).__name__, e))
+        sections.append(section)
+    return sections
+
+
+def exit_code(sections):
+    if any(s.errors for s in sections):
+        return 2
+    return 1 if any(s.count for s in sections) else 0
+
+
+def summary(sections):
+    """One line for the notification: counts, and what could not be checked."""
+    drift = ", ".join("%s %d" % (s.name, s.count) for s in sections if s.count)
+    failed = ", ".join(s.name for s in sections if s.errors)
+    parts = ["Drift from the repo: %s." % drift] if drift else []
+    parts += ["Could not fully check: %s." % failed] if failed else []
+    return " ".join(parts + ["Run `machine check`."])
+
+
+def render(sections):
+    out = []
+    for s in sections:
+        state = "%d drift" % s.count if s.count else "ok" if not s.errors else ""
+        if s.errors:
+            state = (state + ", " if state else "") + "could not check everything"
+        out.append("%s: %s" % (s.name, state))
+        out += ["  ! " + e for e in s.errors]
+        for heading, lines in s.drift.items():
+            out.append("  %s (%d)" % (heading, len(lines)))
+            names_only = s.name == "Packages" and heading != OPTIONS_HEADING
+            out += ["    " + l for l in (by_kind(lines) if names_only else lines)]
+        out += ["  (%s)" % n for n in s.notes]
+    return "\n".join(out)
+
+
+def by_kind(lines):
+    """`kind name` lines as wrapped `kind: a, b, c` ones."""
+    kinds = {}
+    for line in lines:
+        kind, name = line.split(" ", 1)
+        kinds.setdefault(kind, []).append(name)
+    out = []
+    for kind, names in kinds.items():
+        out += textwrap.wrap("%s: %s" % (kind, ", ".join(names)), 96, subsequent_indent="  ",
+                             break_long_words=False, break_on_hyphens=False)
+    return out
+
+
+# ── commands ────────────────────────────────────────────────────────────────
+
+def cmd_check(args):
+    sections = run_checks()
+    code = exit_code(sections)
+    if args.json:
+        print(json.dumps({"exit": code, "sections": [
+            {"name": s.name, "drift": s.drift, "errors": s.errors, "notes": s.notes}
+            for s in sections]}, indent=2))
+    else:
+        print(render(sections))
+    if args.notify and code != 0:
+        try:
+            # An hour is the longest a toast can stay; there is no sticky one.
+            # Without a sidebar tmux freezes the pane under the message: 5 s.
+            run([NOTIFY, "-c", "*", "-k", "warn", "-t", "3600", "-m", "5", "--", summary(sections)])
+        except (CheckError, OSError) as e:
+            print("machine: could not notify: %s" % e, file=sys.stderr)
+    return code
+
+
+def cmd_snapshot(args):
+    path = os.path.join(chezmoi_source(), "Brewfile.tmpl")
+    old = read_text(path)
+    code, owner, err = run(["chezmoi", "execute-template", OWNER_TEMPLATE])
+    if code != 0 or not owner.strip():
+        raise CheckError("cannot render %s: %s" % (OWNER_TEMPLATE, err.strip()))
+    owner = owner.strip()
+    declared, _ = parse_brewfile(old.replace(OWNER_TEMPLATE, owner))
+    machine = Machine(declared)
+    new, notes = rewrite_template(old, machine.dumped, owner, machine.installed, machine.skip)
+    declared_kinds = {e.kind for e in declared}
+    notes += ["%s entries kept as they are: %s" % (k, why)
+              for k, why in sorted(machine.skip.items()) if k in declared_kinds]
+    for note in notes:
+        print("machine: " + note, file=sys.stderr)
+    if new == old:
+        print("Brewfile.tmpl already matches this Mac.")
+        return 0
+    if not args.write:
+        sys.stdout.writelines(difflib.unified_diff(
+            old.splitlines(True), new.splitlines(True), "Brewfile.tmpl", "Brewfile.tmpl (this Mac)"))
+        return 0
+    # A dot name: chezmoi ignores it if it ever looks at this moment.
+    tmp = os.path.join(os.path.dirname(path), ".Brewfile.tmpl.%d" % os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+    print("Wrote %s. Review it with git diff, then commit." % tilde(path))
+    return 0
+
+
+def cmd_services(args):
+    services = parse_services(read_text(services_path()))
+    if args.action == "install":
+        return install(services, args)
+    rows, errors = service_states(services)
+    table = [("LABEL", "SOURCE", "STATE")] + [(l, s, ", ".join(i) or "ok") for l, s, i in rows]
+    widths = [max(len(r[c]) for r in table) for c in (0, 1)]
+    for r in table:
+        print("%-*s  %-*s  %s" % (widths[0], r[0], widths[1], r[1], r[2]))
+    for e in errors:
+        print("machine: " + e, file=sys.stderr)
+    return 2 if errors else 0
+
+
+def install(services, args):
+    if bool(args.label) == args.missing:
+        raise CheckError("name one label, or pass --missing")
+    if args.missing:
+        chosen = [s for s in services if not os.path.exists(plist_path(s.label))]
+    else:
+        chosen = [s for s in services if s.label == args.label]
+        if not chosen:
+            raise CheckError("%s is not in the services list" % args.label)
+    if not chosen:
+        print("Nothing is missing.")
+        return 0
+
+    # Everything is planned before anything runs, so "already here" means here
+    # before this command, not installed by it a moment ago.
+    scripts, no_script = chezmoi_scripts(services)
+    siblings = same_installer(services, scripts)
+    failed, plans = False, []
+    for s in chosen:
+        try:
+            if s.label in no_script:
+                raise no_script[s.label]
+            plans.append((s, plan_install(s, siblings[s.label], scripts.get(s.label))))
+        except CheckError as e:
+            print("machine: %s" % e, file=sys.stderr)
+            failed = True
+    for s, steps in plans:
+        for command, folder in steps:
+            print("%s: %s%s" % (s.label, command, "   (in %s)" % tilde(folder) if folder else ""))
+    sys.stdout.flush()
+
+    # Services that share a folder or an installer share its one run. All the
+    # clones come first: a shared chezmoi script needs every one of them.
+    codes = {}
+
+    def run_once(step):
+        if step not in codes:
+            command, folder = step
+            try:
+                codes[step] = subprocess.run(["/bin/bash", "-c", command], cwd=folder or HOME).returncode
+            except OSError as e:
+                print("machine: %s" % e, file=sys.stderr)
+                codes[step] = 1
+        return codes[step]
+
+    for _, steps in plans:
+        for step in steps[:-1]:
+            run_once(step)
+    for s, steps in plans:
+        bad = next((step for step in steps if run_once(step) != 0), None)
+        if bad:
+            print("machine: %s: `%s` failed (%d)" % (s.label, bad[0], codes[bad]), file=sys.stderr)
+        elif not os.path.exists(plist_path(s.label)):
+            print("machine: %s: the install ran, but there is still no plist" % s.label, file=sys.stderr)
+        else:
+            print("%s: installed" % s.label, flush=True)
+            continue
+        failed = True
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="machine", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("check", help="report drift; changes nothing")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--notify", action="store_true",
+                   help="post one line when there is drift or a check could not run")
+    p.set_defaults(func=cmd_check)
+    p = sub.add_parser("snapshot", help="Brewfile.tmpl as this Mac would have it")
+    p.add_argument("--write", action="store_true", help="rewrite Brewfile.tmpl instead of printing a diff")
+    p.set_defaults(func=cmd_snapshot)
+    p = sub.add_parser("services", help="the declared services and their state")
+    p.set_defaults(func=cmd_services, action=None)
+    actions = p.add_subparsers(dest="action")
+    p = actions.add_parser("install", help="install a service whose plist is missing")
+    p.add_argument("label", nargs="?")
+    p.add_argument("--missing", action="store_true", help="every service whose plist is missing")
+    args = ap.parse_args(argv)
+    try:
+        return args.func(args)
+    except CheckError as e:
+        print("machine: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

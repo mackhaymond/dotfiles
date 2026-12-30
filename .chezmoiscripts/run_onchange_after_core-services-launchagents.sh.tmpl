@@ -1,0 +1,199 @@
+#!/bin/bash
+# core services: install the three LaunchAgents the agent workspace stands on.
+#   com.mackhaymond.cswap-auto     Claude account failover, every 60 s
+#   com.mackhaymond.tmux-mcp       the tmux MCP server
+#   com.mackhaymond.tmux-pty-mcp   the pty MCP server: every agent's shell
+#
+# THIS SCRIPT NEVER STOPS A RUNNING ONE. Restarting tmux-pty-mcp kills the
+# shell of every live agent, so there is no bootout here at all:
+#   loaded, plist the same     nothing
+#   loaded, plist different    the new plist is written (it counts from the
+#                              next login) and the reload is left to a person
+#   not loaded                 the plist is written if it differs, then loaded
+#   not loaded, program gone   skipped: KeepAlive would restart it forever.
+#                              Once it is there, run this script by hand
+#   launchctl cannot say       an error, nothing done
+# "The same" compares the parsed plists, not the bytes.
+#
+# run_onchange: chezmoi re-runs this whenever the rendered text changes, i.e.
+# whenever a plist below (home, Homebrew prefix) does.
+#
+# By hand (same thing):
+#   chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_core-services-launchagents.sh.tmpl | bash
+{{- if ne .chezmoi.os "darwin" }}
+echo "[core-services] not macOS; no LaunchAgents"
+exit 0
+{{- end }}
+set -uo pipefail
+
+HOME_DIR={{ .chezmoi.homeDir | quote }}
+AGENTS="$HOME_DIR/Library/LaunchAgents"
+DOMAIN="gui/$(id -u)"
+failed=0
+
+# A plist (stdin) in one form whatever its key order, spacing or format:
+# plutil parses it and writes it back with sorted keys.
+canonical() { plutil -convert xml1 -o - - 2>/dev/null; }
+
+# ensure LABEL LOG_DIR NEEDED_FILE...   (the wanted plist on stdin)
+ensure() {
+    local label=$1 log_dir=$2 plist="$AGENTS/$1.plist" want need same=0 loaded=0 i
+    shift 2
+    want=$(cat)
+    if ! printf '%s\n' "$want" | plutil -lint - >/dev/null; then
+        echo "[core-services] the plist for $label does not lint" >&2; failed=1; return
+    fi
+
+    [ -f "$plist" ] && [ "$(canonical <"$plist")" = "$(printf '%s\n' "$want" | canonical)" ] && same=1
+    launchctl print "$DOMAIN/$label" >/dev/null 2>&1
+    case $? in
+        0) loaded=1 ;;
+        113) ;;  # no such service
+        *) echo "[core-services] launchctl cannot say whether $label is loaded; left alone" >&2
+           failed=1; return ;;
+    esac
+    if [ "$same" = 1 ] && [ "$loaded" = 1 ]; then
+        echo "[core-services] $label is up to date and loaded"
+        return
+    fi
+
+    if [ "$loaded" = 0 ]; then
+        for need in "$@"; do
+            if [ ! -e "$need" ]; then
+                echo "[core-services] skipped $label: $need is not there yet. Once it is, run this script by hand (its header says how)"
+                return
+            fi
+        done
+    fi
+
+    if [ "$same" = 0 ]; then
+        mkdir -p "$AGENTS" "$log_dir"
+        printf '%s\n' "$want" >"$plist.tmp.$$" && mv -f "$plist.tmp.$$" "$plist" || {
+            echo "[core-services] could not write $plist" >&2; rm -f "$plist.tmp.$$"; failed=1; return; }
+        echo "[core-services] wrote $plist"
+    fi
+    if [ "$loaded" = 1 ]; then
+        echo "[core-services] $label is RUNNING WITH ITS OLD PLIST and was left alone: a manual reload is needed."
+        echo "[core-services]   A reload ends everything it serves (tmux-pty-mcp: every agent's shell). When that is fine:"
+        echo "[core-services]   launchctl bootout $DOMAIN/$label; sleep 2; launchctl bootstrap $DOMAIN '$plist'"
+        return
+    fi
+
+    mkdir -p "$log_dir"
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if launchctl bootstrap "$DOMAIN" "$plist" 2>/dev/null; then
+            echo "[core-services] loaded $label"
+            return
+        fi
+        sleep 0.5
+    done
+    echo "[core-services] launchctl bootstrap $DOMAIN $plist failed" >&2
+    failed=1
+}
+
+ensure com.mackhaymond.cswap-auto "$HOME_DIR/Library/Logs" \
+    "$HOME_DIR/.local/bin/cswap" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>{{ .chezmoi.homeDir }}/.local/bin:{{ .homebrew_prefix }}/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>Label</key>
+	<string>com.mackhaymond.cswap-auto</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>{{ .chezmoi.homeDir }}/.local/bin/cswap auto --once; {{ .chezmoi.homeDir }}/.local/bin/cswap-rc-revive</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>{{ .chezmoi.homeDir }}/Library/Logs/cswap-auto.log</string>
+	<key>StandardOutPath</key>
+	<string>{{ .chezmoi.homeDir }}/Library/Logs/cswap-auto.log</string>
+	<key>StartInterval</key>
+	<integer>60</integer>
+</dict>
+</plist>
+PLIST_EOF
+
+ensure com.mackhaymond.tmux-mcp "$HOME_DIR/.local/state/tmux-mcp" \
+    "$HOME_DIR/.bun/bin/bun" "$HOME_DIR/code/tmux-mcp/src/server.ts" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+		<key>PATH</key>
+		<string>{{ .homebrew_prefix }}/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>TMUX_MCP_HIDE_SESSIONS</key>
+		<string>agents,stash,scratch</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.mackhaymond.tmux-mcp</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{ .chezmoi.homeDir }}/.bun/bin/bun</string>
+		<string>{{ .chezmoi.homeDir }}/code/tmux-mcp/src/server.ts</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/tmux-mcp/server.log</string>
+	<key>StandardOutPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/tmux-mcp/server.log</string>
+</dict>
+</plist>
+PLIST_EOF
+
+ensure com.mackhaymond.tmux-pty-mcp "$HOME_DIR/.local/state/tmux-pty-mcp" \
+    "$HOME_DIR/.bun/bin/bun" "$HOME_DIR/code/tmux-pty-mcp/src/server.ts" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+		<key>PATH</key>
+		<string>{{ .homebrew_prefix }}/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.mackhaymond.tmux-pty-mcp</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{ .chezmoi.homeDir }}/.bun/bin/bun</string>
+		<string>{{ .chezmoi.homeDir }}/code/tmux-pty-mcp/src/server.ts</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/tmux-pty-mcp/server.log</string>
+	<key>StandardOutPath</key>
+	<string>{{ .chezmoi.homeDir }}/.local/state/tmux-pty-mcp/server.log</string>
+</dict>
+</plist>
+PLIST_EOF
+
+exit "$failed"

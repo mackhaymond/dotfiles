@@ -24,15 +24,16 @@ For the public-facing intro and architecture, see [README.md](./README.md).
 13. [Adding a bootstrap script](#adding-a-bootstrap-script)
 14. [Updating the Brewfile](#updating-the-brewfile)
 15. [Updating macOS defaults](#updating-macos-defaults)
-16. [Onboarding a new machine](#onboarding-a-new-machine)
-17. [Selective install (for forks or partial deployments)](#selective-install-for-forks-or-partial-deployments)
-18. [Pulling changes from another machine](#pulling-changes-from-another-machine)
-19. [Resolving merge conflicts](#resolving-merge-conflicts)
-20. [Debugging](#debugging)
-21. [Disaster recovery](#disaster-recovery)
-22. [Decision tree: when to use what](#decision-tree-when-to-use-what)
-23. [Hygiene checklist before tracking new files](#hygiene-checklist-before-tracking-new-files)
-24. [Agent guards and the drift indicator](#agent-guards-and-the-drift-indicator)
+16. [Checking the machine against the repo](#checking-the-machine-against-the-repo)
+17. [Onboarding a new machine](#onboarding-a-new-machine)
+18. [Selective install (for forks or partial deployments)](#selective-install-for-forks-or-partial-deployments)
+19. [Pulling changes from another machine](#pulling-changes-from-another-machine)
+20. [Resolving merge conflicts](#resolving-merge-conflicts)
+21. [Debugging](#debugging)
+22. [Disaster recovery](#disaster-recovery)
+23. [Decision tree: when to use what](#decision-tree-when-to-use-what)
+24. [Hygiene checklist before tracking new files](#hygiene-checklist-before-tracking-new-files)
+25. [Agent guards and the drift indicator](#agent-guards-and-the-drift-indicator)
 
 ---
 
@@ -664,27 +665,29 @@ Always make scripts idempotent — they run repeatedly across machines.
 After installing/uninstalling brew packages on this machine:
 
 ```sh
-# Snapshot current state
-brew bundle dump --describe --force --file=$(chezmoi source-path)/Brewfile.tmpl
-# Re-add the {{ if eq .chezmoi.os "darwin" }} wrapper at top + {{ end }} at bottom
-# (the dump strips the template directives)
+machine snapshot           # diff: what Brewfile.tmpl would become
+machine snapshot --write   # rewrite Brewfile.tmpl in the source dir
 ```
 
-Then commit. The `run_onchange_after_install-brew-packages.sh.tmpl` script
-will detect the content change (via `includeTemplate ... | sha256sum`) and
-re-run `brew bundle install` on each machine on next apply.
+It edits the template in place: the `{{ if eq .chezmoi.os "darwin" -}}`
+wrapper and templated names stay, and so do options brew never dumps
+(`greedy`, `postinstall`, ...). A removed entry takes a one-line comment
+directly above it along; a longer comment stays whole, and it says so. Kinds
+it cannot dump (Go always, the App Store without `mas`) are kept as they are.
+Read the diff before committing.
 
-If the wrapper restoration is annoying, dump to a temp file and use sed:
+Then commit and `chezmoi apply`. The
+`run_onchange_after_install-brew-packages.sh.tmpl` script detects the content
+change (via `includeTemplate ... | sha256sum`) and re-runs
+`brew bundle install --no-upgrade` on each machine on next apply, so an edit
+only installs what is missing. Upgrades are a separate, deliberate
+`brew upgrade`. Removing a line uninstalls nothing: use `brew uninstall`.
 
-```sh
-TMP=$(mktemp)
-brew bundle dump --describe --force --file="$TMP"
-{
-    echo '{{ if eq .chezmoi.os "darwin" -}}'
-    cat "$TMP"
-    echo '{{- end }}'
-} > $(chezmoi source-path)/Brewfile.tmpl
-rm "$TMP"
+A package that is installed on purpose but must not be in the Brewfile gets a
+line in `Brewfile.tmpl`, next to the reason:
+
+```
+# machine-ignore: brew yabai
 ```
 
 ---
@@ -707,6 +710,44 @@ To find a defaults key for something you want to script:
 2. `defaults read > /tmp/before` (before)
 3. `defaults read > /tmp/after` (after)
 4. `diff /tmp/before /tmp/after` — shows what changed
+
+---
+
+## Checking the machine against the repo
+
+`chezmoi diff` covers files. `machine` covers the rest: packages, services
+(LaunchAgents) and macOS defaults.
+
+```sh
+machine check                    # what differs; read-only
+machine services                 # each declared service and its state
+machine services install LABEL   # install one whose plist is missing
+machine services install --missing   # every missing one it safely can (clones absent repos)
+```
+
+`machine check` exits 0 with no drift, 1 with drift, 2 when a check could not
+run. It runs every Sunday at 11:00 and notifies when the exit is not 0 (log:
+`~/.local/state/machine/check.log`). It compares with the applied `~/Brewfile`,
+so an edit to `Brewfile.tmpl` counts after `chezmoi apply`.
+
+| It reports | Do |
+|---|---|
+| installed, not declared | `machine snapshot --write`, or `brew uninstall` it |
+| declared, not installed | `brew bundle install --no-upgrade --file=~/Brewfile`, or drop the line |
+| declared differently | `machine snapshot --write`, or reinstall it with the declared options |
+| go / mas not checked | the Brewfile lists some and they cannot be dumped: install `mas`; for Go, check by hand |
+| a LaunchAgent not in the services list | add a row to `~/.config/machine/services.tsv` (`chezmoi edit --apply`), or remove the plist |
+| commits not pushed, no remote | push: that code exists only on this Mac |
+| a macOS setting that differs | change it back, or edit the defaults script |
+
+`check` and `snapshot` change nothing on the machine (`--write` only edits
+`Brewfile.tmpl`). `services install` runs other projects' installers, and those
+may stop, replace or rebuild what they install. So it refuses, and prints the
+command to run by hand, when the service has a plist or is running, when its
+artifact already exists (macOS ties permissions to the exact binary), or when
+another service of the same installer is already here. It cannot see what else
+an installer touches. The columns of `services.tsv` are described in
+`machine --help`.
 
 ---
 
