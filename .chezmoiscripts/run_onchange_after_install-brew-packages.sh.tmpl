@@ -13,5 +13,8 @@ if ! command -v brew >/dev/null 2>&1; then
 fi
 
 echo "[brew-bundle] Brewfile hash: {{ includeTemplate "Brewfile.tmpl" . | sha256sum }}"
-echo "[brew-bundle] Running 'brew bundle install --file=$HOME/Brewfile'..."
-brew bundle install --file="$HOME/Brewfile"
+# --no-upgrade: this runs on every Brewfile edit, so it must only add what is
+# missing. Without it, adding one package upgraded every outdated one, the live
+# tmux and node included. Upgrades are a separate, deliberate `brew upgrade`.
+echo "[brew-bundle] Running 'brew bundle install --no-upgrade --file=$HOME/Brewfile'..."
+brew bundle install --no-upgrade --file="$HOME/Brewfile"
