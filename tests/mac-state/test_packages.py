@@ -40,7 +40,7 @@ class Check(unittest.TestCase):
                 os.makedirs(os.path.join(home, ".local/share/uv/tools", tool))
                 with open(os.path.join(home, ".local/share/uv/tools", tool, "uv-receipt.toml"), "w") as f:
                     f.write('[tool]\nrequirements = [{ name = "%s", %s }]\nentrypoints = [\n'
-                            '    { name = "x", install-path = "/bin/x", from = "%s" },\n]\n' % (tool, source, tool))
+                            '    { name = "%s", install-path = "/bin/x", from = "%s" },\n]\n' % (tool, source, tool, tool))
             folders = packages.uv_tools_from_folders()
             self.assertEqual(folders, [("mine", home + "/code/mine")])
             dump = 'uv "mine"\nuv "public"\n'

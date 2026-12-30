@@ -22,7 +22,7 @@ MISSING = "declared, not installed"
 DIFFERENT = "declared differently"
 
 UV_RECEIPTS = "~/.local/share/uv/tools/*/uv-receipt.toml"
-FROM_FOLDER = re.compile(r'name = "([^"]+)"[^}]*?\b(?:directory|editable|path) = "([^"]+)"')
+FROM_FOLDER = re.compile(r'name = "([^"]+)"[^}]*?, (?:directory|editable|path) = "([^"]+)"')
 
 
 def brew_env():
