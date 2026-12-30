@@ -546,10 +546,8 @@ fi
 # heal, and terminal_follow treats the displays lock as "hotplug in progress" with no
 # age check at all, so it stayed off until the next dock. Anything older than this
 # yabai's start goes; locks its own handlers took since are newer and kept.
-# etime is [[dd-]hh:]mm:ss. If the age can't be read, clear nothing (started=0).
-yabai_age=$(ps -o etime= -p "$(cat "$LOCK/yabai_pid" 2>/dev/null)" 2>/dev/null | tr -d ' ' \
-  | awk -F'[-:]' 'NF >= 2 { n = NF; t = $n + 60 * $(n - 1); if (n >= 3) t += 3600 * $(n - 2);
-                            if (n >= 4) t += 86400 * $(n - 3); print t }')
+# If the age can't be read, clear nothing (started=0).
+yabai_age=$(yabai_proc_age "$(cat "$LOCK/yabai_pid" 2>/dev/null)")
 case "$yabai_age" in ''|*[!0-9]*) yabai_started=0 ;; *) yabai_started=$(( $(date +%s) - yabai_age )) ;; esac
 for l in "$YABAI_STATE_DIR"/{pin_resolve,heal,float_sweep,float_borders}.lock "${TMPDIR:-/tmp}/yabai_displays.lock"; do
   [ -d "$l" ] || continue

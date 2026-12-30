@@ -184,6 +184,14 @@ yabai_pin_rules_add() {
   return 0
 }
 
+# Seconds since process $1 started; prints nothing when it cannot be read (the process
+# is gone). `ps -o etime=` is [[dd-]hh:]mm:ss.
+yabai_proc_age() {
+  ps -o etime= -p "$1" 2>/dev/null | tr -d ' ' \
+    | awk -F'[-:]' 'NF >= 2 { n = NF; t = $n + 60 * $(n - 1); if (n >= 3) t += 3600 * $(n - 2);
+                              if (n >= 4) t += 86400 * $(n - 3); print t }'
+}
+
 # --- shared state + logs ---------------------------------------------------------
 # One FIXED directory for every lock, marker and memo the yabai_* scripts share.
 # NOT `${TMPDIR:-/tmp}`: the scripts are launched from three different parents

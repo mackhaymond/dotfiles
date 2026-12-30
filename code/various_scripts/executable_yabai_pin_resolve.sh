@@ -115,15 +115,6 @@ echo $$ >"$LOCK/pid"
 owns_lock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; }
 trap 'owns_lock && rm -rf "$LOCK" 2>/dev/null; true' EXIT
 
-# Seconds since process $1 started; prints nothing when it cannot be read (the process
-# is gone). `ps -o etime=` is [[dd-]hh:]mm:ss -- same conversion as the stale-lock
-# sweep in yabai_startup_reconcile.sh.
-proc_age() {
-  ps -o etime= -p "$1" 2>/dev/null | tr -d ' ' \
-    | awk -F'[-:]' 'NF >= 2 { n = NF; t = $n + 60 * $(n - 1); if (n >= 3) t += 3600 * $(n - 2);
-                              if (n >= 4) t += 86400 * $(n - 3); print t }'
-}
-
 # "<seconds> <reason>" for the longest wait the patched yabai is still owed over the
 # windows in $1 (field 4 = owning pid), or nothing when every app and the daemon are
 # past their adoption checks. An age that cannot be read asks for no wait: that
@@ -132,13 +123,13 @@ settle_wait() {
   local id app space pid age w wait=0 reason=""
   while read -r id app space pid; do
     case "$pid" in ''|*[!0-9]*) continue ;; esac
-    age=$(proc_age "$pid")
+    age=$(yabai_proc_age "$pid")
     case "$age" in ''|*[!0-9]*) continue ;; esac
     w=$(( APP_SETTLE - age ))
     if [ "$w" -gt "$wait" ]; then wait=$w; reason="app-young"; fi
   done <<<"$1"
   # -o: the oldest process named yabai is the daemon, not a `yabai -m` client.
-  age=$(proc_age "$(pgrep -x -o yabai 2>/dev/null)")
+  age=$(yabai_proc_age "$(pgrep -x -o yabai 2>/dev/null)")
   case "$age" in ''|*[!0-9]*) age=$YABAI_SETTLE ;; esac
   w=$(( YABAI_SETTLE - age ))
   if [ "$w" -gt "$wait" ]; then wait=$w; reason="yabai-young"; fi

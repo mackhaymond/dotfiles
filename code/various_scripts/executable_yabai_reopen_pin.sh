@@ -14,8 +14,11 @@
 # a window shown while you are on `ai` lands on `ai`. Same for any pinned app whose
 # window was closed (cmd+W) while it kept running: going to its space brings it back.
 #
-# Only the FOCUSED space, only when nothing visible is on it (a space with any window
-# -- ChatGPT on `ai`, say -- is left alone), only apps already running (`tell
+# macOS may bounce you off the empty space at once (see below); if so you are taken back
+# when the window is there, unless you did something else since.
+#
+# Only the space you just switched to, only when nothing visible is on it (a space with
+# any window -- ChatGPT on `ai`, say -- is left alone), only apps already running (`tell
 # application` would otherwise LAUNCH one), and only the first running app of that
 # label in YABAI_PINNED_HOMES order (Claude before ChatGPT). Common path: one query.
 #
@@ -42,8 +45,10 @@ BOUNCE_LABEL=terminal
 LATEST="$YABAI_STATE_DIR/reopen_latest"
 mkdir -p "$YABAI_STATE_DIR" 2>/dev/null
 
-focused_label() {
-  yabai -m query --spaces --space 2>/dev/null | jq -r '.label // ""' 2>/dev/null
+# `=<label>` of a space ($1, default the focused one). The `=` tells an unlabeled space
+# (native fullscreen) from a failed query, which prints nothing.
+space_label() {
+  yabai -m query --spaces --space ${1:+"$1"} 2>/dev/null | jq -r '"=" + (.label // "")' 2>/dev/null
 }
 
 # Number of windows you would actually see on $label (empty when the query fails).
@@ -52,22 +57,19 @@ visible_windows() {
     | jq '[.[] | select((."is-hidden" | not) and (."is-minimized" | not))] | length' 2>/dev/null
 }
 
-# Clock with fractions: the hotkey that got you here was pressed ~0.2s before this ran.
-now_s() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
-
-# Seconds since the last key press (JXA; 9999 when it cannot be read).
-key_idle() {
-  osascript -l JavaScript -e 'ObjC.import("CoreGraphics"); $.CGEventSourceSecondsSinceLastEventType(1, 10)' 2>/dev/null \
-    | grep -E '^[0-9.e-]+$' || echo 9999
+# True if a key was pressed since $started. The hotkey that got you here does not count:
+# it came ~0.2s before this ran. False when it cannot be read.
+key_pressed_since_start() {
+  local at
+  at=$(osascript -l JavaScript -e 'ObjC.import("CoreGraphics");
+    Date.now() / 1000 - $.CGEventSourceSecondsSinceLastEventType(1, 10)' 2>/dev/null)
+  awk -v at="$at" -v t0="$started" 'BEGIN { exit !(at + 0 > t0 + 0) }'
 }
 
 # The space the event is about, not the focused one: the bounce below can already have
 # happened by the time this runs.
-if [ -n "${YABAI_SPACE_INDEX:-}" ]; then
-  label=$(yabai -m query --spaces --space "$YABAI_SPACE_INDEX" 2>/dev/null | jq -r '.label // ""' 2>/dev/null)
-else
-  label=$(focused_label)
-fi
+label=$(space_label "${YABAI_SPACE_INDEX:-}")
+label=${label#=}
 [ -n "$label" ] || exit 0
 
 # Apps whose home is this label, in map order (wezterm-gui is the same app as WezTerm).
@@ -94,11 +96,8 @@ while IFS= read -r app; do
     [ -z "$pid" ] || break
   done
   [ -n "$pid" ] || continue
-  # etime is [[dd-]hh:]mm:ss (same conversion as yabai_startup_reconcile.sh). An age
-  # that cannot be read is treated as old, i.e. the pre-existing behaviour.
-  age=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ' \
-    | awk -F'[-:]' 'NF >= 2 { n = NF; t = $n + 60 * $(n - 1); if (n >= 3) t += 3600 * $(n - 2);
-                              if (n >= 4) t += 86400 * $(n - 3); print t }')
+  # An age that cannot be read is treated as old.
+  age=$(yabai_proc_age "$pid")
   case "$age" in ''|*[!0-9]*) age=$MIN_APP_AGE ;; esac
   [ "$age" -ge "$MIN_APP_AGE" ] || exit 0
   # Where did the switch end up? Landing on an empty space, macOS usually activates WezTerm
@@ -107,10 +106,14 @@ while IFS= read -r app; do
   # space means you were only passing through: leave it alone.
   # (An empty answer is a failed query: reopen, but do not move focus on it.)
   echo $$ >"$LATEST" 2>/dev/null
-  started=$(now_s)
+  started=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
   sleep 0.3
-  now=$(focused_label)
-  case "$now" in "$label"|"$BOUNCE_LABEL"|"") ;; *) exit 0 ;; esac
+  now=$(space_label)
+  case "$now" in
+    "=$label"|"") ;;
+    "=$BOUNCE_LABEL") key_pressed_since_start && exit 0 ;;   # you went there yourself
+    *) exit 0 ;;
+  esac
   # Trim only here, on the one path that appends: the common path stays one query.
   yabai_log_trim reopen
   osascript -e "tell application \"$app\" to reopen" >/dev/null 2>&1 \
@@ -120,13 +123,13 @@ while IFS= read -r app; do
   # `terminal`. Once it is home (up to ~3s) go there -- unless you moved on meanwhile: to
   # another space, to another empty one (a newer run owns $LATEST), or by pressing any key
   # since this run began (typing in WezTerm, or the terminal key itself).
-  [ "$now" = "$BOUNCE_LABEL" ] && [ "$label" != "$BOUNCE_LABEL" ] || exit 0
+  [ "$now" = "=$BOUNCE_LABEL" ] && [ "$label" != "$BOUNCE_LABEL" ] || exit 0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
     sleep 0.2
-    case "$(focused_label)" in "$BOUNCE_LABEL") ;; "") continue ;; *) exit 0 ;; esac
+    case "$(space_label)" in "=$BOUNCE_LABEL") ;; "") continue ;; *) exit 0 ;; esac
     case "$(visible_windows)" in ''|0) continue ;; esac
     [ "$(cat "$LATEST" 2>/dev/null)" = "$$" ] || exit 0
-    awk -v idle="$(key_idle)" -v t0="$started" -v t1="$(now_s)" 'BEGIN { exit !(idle > t1 - t0) }' || exit 0
+    key_pressed_since_start && exit 0
     yabai -m space --focus "$label" >/dev/null 2>&1
     exit 0
   done
