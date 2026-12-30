@@ -131,6 +131,14 @@ yabai -m signal --add event=space_changed action='
 # shows it, on the space you are on. One query and out unless the space is empty.
 yabai -m signal --add event=space_changed label=reopen_pin action="$HOME/code/various_scripts/yabai_reopen_pin.sh"
 
+# The case above, prevented: when Claude or Granola quits to install its own update, correct
+# the note it leaves for its next launch, so the new process shows its window in the
+# background instead of starting without one (yabai_relaunch_visible.sh; log
+# ~/Library/Logs/yabai/relaunch.log). A normal quit leaves no such note and costs one stat.
+YABAI_RELAUNCH_VISIBLE="$HOME/code/various_scripts/yabai_relaunch_visible.sh"
+yabai -m signal --add event=application_terminated label=relaunch_visible_claude  app="^Claude$"  action="'$YABAI_RELAUNCH_VISIBLE' Claude"
+yabai -m signal --add event=application_terminated label=relaunch_visible_granola app="^Granola$" action="'$YABAI_RELAUNCH_VISIBLE' Granola"
+
 # App -> Space pinning. The map lives in yabai_common.sh -- YABAI_PINNED_HOMES
 # (WezTerm->terminal, Todoist->todo, Granola->schedule, Spark Mail->mail, Notion
 # Calendar->calendar, Messages->messages, ChatGPT+Claude->ai) and YABAI_AGENT_APPS

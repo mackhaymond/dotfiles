@@ -36,16 +36,27 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/yabai_common.sh"
 
-label=$(yabai -m query --spaces --space 2>/dev/null | jq -r '.label // ""' 2>/dev/null)
+# WezTerm's home: where macOS puts you when the space you switched to is empty.
+BOUNCE_LABEL=terminal
+
+focused_label() {
+  yabai -m query --spaces --space 2>/dev/null | jq -r '.label // ""' 2>/dev/null
+}
+
+# Number of windows you would actually see on $label (empty when the query fails).
+visible_windows() {
+  yabai -m query --windows --space "$label" 2>/dev/null \
+    | jq '[.[] | select((."is-hidden" | not) and (."is-minimized" | not))] | length' 2>/dev/null
+}
+
+label=$(focused_label)
 [ -n "$label" ] || exit 0
 
 # Apps whose home is this label, in map order (wezterm-gui is the same app as WezTerm).
 apps=$(printf '%s' "$YABAI_PINNED_HOMES" | tr '|' '\n' | awk -F: -v l="$label" '$2 == l && $1 != "wezterm-gui" { print $1 }')
 [ -n "$apps" ] || exit 0
 
-visible=$(yabai -m query --windows --space "$label" 2>/dev/null \
-  | jq '[.[] | select((."is-hidden" | not) and (."is-minimized" | not))] | length' 2>/dev/null)
-[ "$visible" = 0 ] || exit 0
+[ "$(visible_windows)" = 0 ] || exit 0
 
 MIN_APP_AGE=35
 
@@ -72,11 +83,28 @@ while IFS= read -r app; do
                               if (n >= 4) t += 86400 * $(n - 3); print t }')
   case "$age" in ''|*[!0-9]*) age=$MIN_APP_AGE ;; esac
   [ "$age" -ge "$MIN_APP_AGE" ] || exit 0
+  # Where did the switch end up? Landing on an empty space, macOS usually activates WezTerm
+  # and jumps to `terminal` ~0.13s later (Dock: "switching to space N for window ...
+  # ordered on non-visible space", 2026-12-30). That is still a wish to be HERE. Any other
+  # space means you were only passing through: leave it alone.
+  sleep 0.3
+  now=$(focused_label)
+  case "$now" in "$label"|"$BOUNCE_LABEL") ;; *) exit 0 ;; esac
   # Trim only here, on the one path that appends: the common path stays one query.
   yabai_log_trim reopen
   osascript -e "tell application \"$app\" to reopen" >/dev/null 2>&1 \
     && yabai_log reopen "reopen app=\"$app\" label=$label" \
     || yabai_log reopen "reopen-FAILED app=\"$app\" label=$label"
+  # Bounced: the window opened on `terminal` and its rule sends it home, which left you on
+  # `terminal`. Once it is home (up to ~2.5s) go there -- unless you moved on meanwhile.
+  [ "$now" = "$label" ] && exit 0
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    sleep 0.2
+    [ "$(focused_label)" = "$BOUNCE_LABEL" ] || exit 0
+    case "$(visible_windows)" in ''|0) continue ;; esac
+    yabai -m space --focus "$label" >/dev/null 2>&1
+    exit 0
+  done
   exit 0
 done <<<"$apps"
 exit 0
