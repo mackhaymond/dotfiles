@@ -1,7 +1,7 @@
 {{ if eq .chezmoi.os "darwin" -}}
 tap "alexsjones/llmfit", "https://github.com/AlexsJones/homebrew-llmfit"
 # Homebrew's own formulae come from its API; the local clone is only for browsing.
-# machine-ignore: tap homebrew/core
+# mac-state-ignore: tap homebrew/core
 tap "anomalyco/tap", trusted: true
 tap "artginzburg/tap"
 tap "cameroncooke/axe", trusted: true
@@ -375,7 +375,7 @@ brew "charmbracelet/tap/mods"
 # Launcher for Coursier
 brew "coursier/formulas/coursier", trusted: true
 # gwq comes from the cask below; the formula is an old, unlinked copy.
-# machine-ignore: brew d-kuro/tap/gwq
+# mac-state-ignore: brew d-kuro/tap/gwq
 # Real-time CLI tool for watching file changes and visualizing diffs
 brew "deemkeen/tap/diffwatch"
 # A window border system for macOS
@@ -386,7 +386,7 @@ brew "felixkratz/formulae/svim"
 brew "koekeishiya/formulae/skhd"
 # yabai is NOT here on purpose: the live one is a patched keg built by
 # ~/code/various_scripts/yabai_build_patched.sh; a brew line would install stock.
-# machine-ignore: brew yabai
+# mac-state-ignore: brew yabai
 # Fast file synchronization and network forwarding for remote development
 brew "mutagen-io/mutagen/mutagen"
 # Discord Rich Presence Client for the macOS Apple Music app and iTunes

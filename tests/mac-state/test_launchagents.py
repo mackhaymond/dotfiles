@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from support import REPO
+
 LABELS = ["com.mackhaymond." + n for n in ("cswap-auto", "tmux-mcp", "tmux-pty-mcp")]
 NEEDED = (".local/bin/cswap", ".bun/bin/bun", "code/tmux-mcp/src/server.ts", "code/tmux-pty-mcp/src/server.ts")
 FAKE = """#!/bin/bash
@@ -145,16 +146,34 @@ class Scripts(unittest.TestCase):
             if re.search(r"bootout|kickstart|unload|kill", line):
                 self.assertRegex(line, r"^#|^\s*echo ", line)
 
-    def test_machine_check_is_weekly_and_not_at_load(self):
-        name = "run_onchange_after_machine-check-launchagent.sh.tmpl"
-        _, verbs = self.run_script(name)
+    def mac_state(self):
+        return self.run_script("run_onchange_after_mac-state-launchagent.sh.tmpl")
+
+    def test_mac_state_check_is_weekly_and_not_at_load(self):
+        _, verbs = self.mac_state()
         self.assertEqual(verbs, ["bootout", "bootstrap"])
-        with open(self.plist("com.mackhaymond.machine-check"), "rb") as f:
+        with open(self.plist("com.mackhaymond.mac-state-check"), "rb") as f:
             data = plistlib.load(f)
+        self.assertEqual(data["Label"], "com.mackhaymond.mac-state-check")
         self.assertEqual(data["StartCalendarInterval"], {"Weekday": 0, "Hour": 11, "Minute": 0})
         self.assertNotIn("RunAtLoad", data)
-        self.assertEqual(data["ProgramArguments"], [self.home + "/.local/bin/machine", "check", "--notify"])
-        self.assertEqual(self.run_script(name)[1], [])
+        self.assertEqual(data["ProgramArguments"], [self.home + "/.local/bin/mac-state", "check", "--notify"])
+        self.assertEqual(self.mac_state()[1], [])
+
+    def test_mac_state_removes_the_job_of_its_old_name(self):
+        old = "com.mackhaymond.machine-check"
+        self.mac_state()
+        # Even when the new job needs nothing.
+        for has_plist, loaded in ((True, True), (True, False), (False, True)):
+            if has_plist:
+                open(self.plist(old), "w").close()
+            if loaded:
+                open(os.path.join(self.fake, "loaded", old), "w").close()
+            _, verbs = self.mac_state()
+            self.assertEqual(verbs, ["bootout"])
+            self.assertEqual(os.listdir(self.agents), ["com.mackhaymond.mac-state-check.plist"])
+            self.assertEqual(os.listdir(os.path.join(self.fake, "loaded")), ["com.mackhaymond.mac-state-check"])
+        self.assertEqual(self.mac_state()[1], [])
 
 
 if __name__ == "__main__":

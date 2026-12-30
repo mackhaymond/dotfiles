@@ -276,7 +276,7 @@ If you want to use this as a starting point, **fork first**. Then:
    your new key.
 4. **Replace the op:// references** with your own 1Password vault structure.
 5. **Trim the Brewfile** — most of these packages are mine, not yours.
-   Strip what you don't want, or run `machine snapshot --write` to make it
+   Strip what you don't want, or run `mac-state snapshot --write` to make it
    match your own Mac.
 6. **Strip macOS-only configs** if you're on Linux (delete the
    `dot_config/{yabai,skhd,private_karabiner,raycast}/` trees and the

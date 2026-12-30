@@ -1,9 +1,10 @@
 #!/bin/bash
-# machine check: install the LaunchAgent com.mackhaymond.machine-check, which
-# runs `~/.local/bin/machine check --notify` every Sunday at 11:00: a read-only
-# comparison of this Mac with the repo (Brewfile, services, macOS defaults)
-# that posts one line when they differ or a check could not run. A Sunday 11:00
-# spent asleep runs at the next wake; one spent shut down is skipped. Docs: the header of dot_local/bin/executable_machine.
+# mac-state: install the LaunchAgent com.mackhaymond.mac-state-check, which
+# runs `~/.local/bin/mac-state check --notify` every Sunday at 11:00: a
+# read-only comparison of this Mac with the repo (packages, services, macOS
+# settings) that posts one line when they differ or a check could not run. A
+# Sunday 11:00 spent asleep runs at the next wake; one spent shut down is
+# skipped. More: `mac-state --help`.
 #
 # LANG: launchd gives a job no locale, and a tmux client without a UTF-8 one
 # prints \x1f, tabs and non-ASCII as "_" (the notification goes through tmux).
@@ -14,18 +15,28 @@
 # reloaded (bootout + bootstrap). Unchanged but not loaded → loaded.
 #
 # By hand (same thing):
-#   chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_machine-check-launchagent.sh.tmpl | bash
-# Off by hand: launchctl bootout gui/$(id -u)/com.mackhaymond.machine-check
+#   chezmoi execute-template < ~/.local/share/chezmoi/.chezmoiscripts/run_onchange_after_mac-state-launchagent.sh.tmpl | bash
+# Off by hand: launchctl bootout gui/$(id -u)/com.mackhaymond.mac-state-check
 {{- if ne .chezmoi.os "darwin" }}
-echo "[machine-check] not macOS; no LaunchAgent"
+echo "[mac-state] not macOS; no LaunchAgent"
 exit 0
 {{- end }}
 set -uo pipefail
 
-LABEL=com.mackhaymond.machine-check
-PLIST={{ joinPath .chezmoi.homeDir "Library/LaunchAgents/com.mackhaymond.machine-check.plist" | quote }}
-STATE_DIR={{ joinPath .chezmoi.homeDir ".local/state/machine" | quote }}
+LABEL=com.mackhaymond.mac-state-check
+PLIST={{ joinPath .chezmoi.homeDir "Library/LaunchAgents/com.mackhaymond.mac-state-check.plist" | quote }}
+STATE_DIR={{ joinPath .chezmoi.homeDir ".local/state/mac-state" | quote }}
 DOMAIN="gui/$(id -u)"
+
+# The same job under the command's old name, `machine`. It only ran the weekly
+# check, so stopping it loses nothing.
+OLD_LABEL=com.mackhaymond.machine-check
+OLD_PLIST={{ joinPath .chezmoi.homeDir "Library/LaunchAgents/com.mackhaymond.machine-check.plist" | quote }}
+if [ -e "$OLD_PLIST" ] || launchctl print "$DOMAIN/$OLD_LABEL" >/dev/null 2>&1; then
+    launchctl bootout "$DOMAIN/$OLD_LABEL" 2>/dev/null
+    rm -f "$OLD_PLIST"
+    echo "[mac-state] removed the old $OLD_LABEL"
+fi
 
 mkdir -p "$STATE_DIR" "$(dirname "$PLIST")"
 
@@ -35,10 +46,10 @@ want=$(cat <<'PLIST_EOF'
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.mackhaymond.machine-check</string>
+	<string>com.mackhaymond.mac-state-check</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>{{ .chezmoi.homeDir }}/.local/bin/machine</string>
+		<string>{{ .chezmoi.homeDir }}/.local/bin/mac-state</string>
 		<string>check</string>
 		<string>--notify</string>
 	</array>
@@ -63,9 +74,9 @@ want=$(cat <<'PLIST_EOF'
 		<string>en_US.UTF-8</string>
 	</dict>
 	<key>StandardOutPath</key>
-	<string>{{ .chezmoi.homeDir }}/.local/state/machine/check.log</string>
+	<string>{{ .chezmoi.homeDir }}/.local/state/mac-state/check.log</string>
 	<key>StandardErrorPath</key>
-	<string>{{ .chezmoi.homeDir }}/.local/state/machine/check.log</string>
+	<string>{{ .chezmoi.homeDir }}/.local/state/mac-state/check.log</string>
 </dict>
 </plist>
 PLIST_EOF
@@ -74,16 +85,16 @@ PLIST_EOF
 changed=0
 if [ ! -f "$PLIST" ] || [ "$(cat "$PLIST")" != "$want" ]; then
     printf '%s\n' "$want" >"$PLIST.tmp.$$" && mv -f "$PLIST.tmp.$$" "$PLIST" || {
-        echo "[machine-check] could not write $PLIST" >&2; rm -f "$PLIST.tmp.$$"; exit 1; }
-    plutil -lint "$PLIST" >/dev/null || { echo "[machine-check] $PLIST does not lint" >&2; exit 1; }
+        echo "[mac-state] could not write $PLIST" >&2; rm -f "$PLIST.tmp.$$"; exit 1; }
+    plutil -lint "$PLIST" >/dev/null || { echo "[mac-state] $PLIST does not lint" >&2; exit 1; }
     changed=1
-    echo "[machine-check] wrote $PLIST"
+    echo "[mac-state] wrote $PLIST"
 fi
 
 loaded=0
 launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && loaded=1
 if [ "$changed" = 0 ] && [ "$loaded" = 1 ]; then
-    echo "[machine-check] $LABEL is up to date and loaded"
+    echo "[mac-state] $LABEL is up to date and loaded"
     exit 0
 fi
 
@@ -92,10 +103,10 @@ launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
 # "Input/output error" for a moment.
 for i in 1 2 3 4 5 6 7 8 9 10; do
     if launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null; then
-        echo "[machine-check] loaded $LABEL (Sundays at 11:00)"
+        echo "[mac-state] loaded $LABEL (Sundays at 11:00)"
         exit 0
     fi
     sleep 0.5
 done
-echo "[machine-check] launchctl bootstrap $DOMAIN $PLIST failed" >&2
+echo "[mac-state] launchctl bootstrap $DOMAIN $PLIST failed" >&2
 exit 1

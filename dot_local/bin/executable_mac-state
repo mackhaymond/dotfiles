@@ -1,0 +1,129 @@
+#!/usr/bin/python3
+"""mac-state: is this Mac still what the dotfiles repo says it is?
+
+  mac-state check [--json] [--notify]     report drift; changes nothing
+  mac-state snapshot [--write]            Brewfile.tmpl as this Mac would have it
+  mac-state services                      the declared services and their state
+  mac-state services install LABEL        run one missing service's install command
+  mac-state services install --missing    the same for every missing one
+
+`check` compares three declarations with this Mac:
+  packages  ~/Brewfile             against `brew bundle dump`
+  services  ~/.config/mac-state/services.tsv (or $MAC_STATE_SERVICES)
+                                   against ~/Library/LaunchAgents and launchctl
+  settings  the `defaults write` lines of run_once_after_set-macos-defaults.sh.tmpl
+                                   against `defaults read`
+Exit: 0 no drift, 1 drift, 2 a check could not run (it says which; the others
+still report). `--notify` also posts one line when the exit is not 0. Lines in
+(parentheses) are notes and never count: a kind of package that is not checked,
+and work that is only on this Mac (commits on other branches, stashes,
+uncommitted files).
+
+`check` and `snapshot` change nothing on the Mac. `services install` runs
+other projects' installers, which may stop, replace or rebuild whatever they
+install, so it refuses, and prints the command to run by hand, when
+  - the service has a plist or is loaded,
+  - its artifact, or that of another service of the same installer, exists
+    (macOS ties an app's permissions to the exact binary),
+  - another service of the same source folder, chezmoi script or command has a
+    plist or is loaded.
+It cannot see what else an installer touches.
+
+services.tsv: tab-separated, `#` comments, five columns (the last may be left out):
+  label     the launchd label
+  source    `chezmoi`, or the source folder (`~/...`)
+  install   a shell command, run in that folder (in ~ for `chezmoi` sources);
+            or `chezmoi`: the one chezmoi script that names the label;
+            or `manual: <what to do>`: never run, only printed
+  remote    the git remote to clone a missing folder from, or `-`
+  artifact  a file or app (`~/...`) that must not be rebuilt once it exists, or `-`
+
+Known exceptions go in the Brewfile as `# mac-state-ignore: <kind> <name>`: that
+package is not reported at all, and `snapshot` never adds or removes it.
+
+Code: ~/.local/lib/mac-state. Python 3.9 stdlib only (/usr/bin/python3).
+Tests: tests/mac-state in the repo.
+"""
+import argparse
+import json
+import os
+import sys
+
+# The library sits at ../lib/mac-state, installed and in the repo alike.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib/mac-state"))
+
+import installs
+import packages
+import report
+import services
+import settings
+from common import CheckError, run, warn
+
+CHECKS = (("Packages", packages.check), ("Services", services.check), ("macOS settings", settings.check))
+
+
+def notify(message):
+    # An hour is the longest a toast can stay; there is no sticky one.
+    # Without a sidebar tmux freezes the pane under the message: 5 s.
+    script = os.path.expanduser("~/.config/tmux/scripts/notify.sh")
+    try:
+        run([script, "-c", "*", "-k", "warn", "-t", "3600", "-m", "5", "--", message])
+    except (CheckError, OSError) as e:
+        warn("could not notify: %s" % e)
+
+
+def cmd_check(args):
+    sections = report.run_checks(CHECKS)
+    code = report.exit_code(sections)
+    print(json.dumps(report.as_json(sections), indent=2) if args.json else report.render(sections))
+    if args.notify and code != 0:
+        notify(report.summary(sections))
+    return code
+
+
+def cmd_snapshot(args):
+    packages.snapshot(args.write)
+    return 0
+
+
+def cmd_services(args):
+    return 0 if services.print_table() else 2
+
+
+def cmd_install(args):
+    return 0 if installs.install(services.read_services(), args.label) else 1
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(prog="mac-state", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = ap.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("check", help="report drift; changes nothing")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--notify", action="store_true",
+                   help="post one line when there is drift or a check could not run")
+    p.set_defaults(func=cmd_check)
+    p = commands.add_parser("snapshot", help="Brewfile.tmpl as this Mac would have it")
+    p.add_argument("--write", action="store_true", help="rewrite Brewfile.tmpl instead of printing a diff")
+    p.set_defaults(func=cmd_snapshot)
+    p = commands.add_parser("services", help="the declared services and their state")
+    p.set_defaults(func=cmd_services)
+    p = p.add_subparsers(dest="action").add_parser("install", help="install a service whose plist is missing")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("label", nargs="?")
+    which.add_argument("--missing", action="store_true", help="every service whose plist is missing")
+    p.set_defaults(func=cmd_install)
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        return args.func(args)
+    except CheckError as e:
+        warn(e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

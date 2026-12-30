@@ -665,18 +665,17 @@ Always make scripts idempotent — they run repeatedly across machines.
 After installing/uninstalling brew packages on this machine:
 
 ```sh
-machine snapshot           # diff: what Brewfile.tmpl would become
-machine snapshot --write   # rewrite Brewfile.tmpl in the source dir
+mac-state snapshot           # diff: what Brewfile.tmpl would become
+mac-state snapshot --write   # rewrite Brewfile.tmpl in the source dir
 ```
 
-It edits the template in place: the `{{ if eq .chezmoi.os "darwin" -}}`
-wrapper and templated names stay, and so do options brew never dumps
-(`greedy`, `postinstall`, ...). A removed entry takes a one-line comment
-directly above it along; a longer comment stays whole, and it says so. Kinds
-it cannot dump (Go always, the App Store without `mas`) are kept as they are.
-Read the diff before committing.
+`--write` edits the template in place. Your order, your comments and options
+brew never dumps (`greedy`, `postinstall`, ...) stay; only a one-line comment
+right above a removed entry goes with it. Go packages, and App Store apps
+without `mas`, cannot be read and are kept as they are. If the template
+changed while it ran, it writes nothing: run it again.
 
-Then commit and `chezmoi apply`. The
+Read the diff, commit and `chezmoi apply`. The
 `run_onchange_after_install-brew-packages.sh.tmpl` script detects the content
 change (via `includeTemplate ... | sha256sum`) and re-runs
 `brew bundle install --no-upgrade` on each machine on next apply, so an edit
@@ -687,7 +686,7 @@ A package that is installed on purpose but must not be in the Brewfile gets a
 line in `Brewfile.tmpl`, next to the reason:
 
 ```
-# machine-ignore: brew yabai
+# mac-state-ignore: brew yabai
 ```
 
 ---
@@ -715,39 +714,38 @@ To find a defaults key for something you want to script:
 
 ## Checking the machine against the repo
 
-`chezmoi diff` covers files. `machine` covers the rest: packages, services
-(LaunchAgents) and macOS defaults.
+`chezmoi diff` covers files. `mac-state` covers the rest: packages, services
+(LaunchAgents) and macOS settings.
 
 ```sh
-machine check                    # what differs; read-only
-machine services                 # each declared service and its state
-machine services install LABEL   # install one whose plist is missing
-machine services install --missing   # every missing one it safely can (clones absent repos)
+mac-state check                        # what differs; changes nothing
+mac-state services                     # each declared service and its state
+mac-state services install LABEL       # install one whose plist is missing
+mac-state services install --missing   # every missing one it safely can (clones absent repos)
 ```
 
-`machine check` exits 0 with no drift, 1 with drift, 2 when a check could not
-run. It runs every Sunday at 11:00 and notifies when the exit is not 0 (log:
-`~/.local/state/machine/check.log`). It compares with the applied `~/Brewfile`,
-so an edit to `Brewfile.tmpl` counts after `chezmoi apply`.
+`check` exits 0 with no drift, 1 with drift, 2 when a check could not run. It
+runs every Sunday at 11:00 and notifies when the exit is not 0 (log:
+`~/.local/state/mac-state/check.log`). It reads the applied `~/Brewfile`, so an
+edit to `Brewfile.tmpl` counts after `chezmoi apply`.
 
 | It reports | Do |
 |---|---|
-| installed, not declared | `machine snapshot --write`, or `brew uninstall` it |
+| installed, not declared | `mac-state snapshot --write`, or `brew uninstall` it |
 | declared, not installed | `brew bundle install --no-upgrade --file=~/Brewfile`, or drop the line |
-| declared differently | `machine snapshot --write`, or reinstall it with the declared options |
-| go / mas not checked | the Brewfile lists some and they cannot be dumped: install `mas`; for Go, check by hand |
-| a LaunchAgent not in the services list | add a row to `~/.config/machine/services.tsv` (`chezmoi edit --apply`), or remove the plist |
-| commits not pushed, no remote | push: that code exists only on this Mac |
+| declared differently (options, or another tap's package) | `mac-state snapshot --write`, or reinstall it as declared |
+| `!` go / mas not checked | the Brewfile lists some and they cannot be read: install `mas`; for Go, check by hand |
+| a LaunchAgent not in the services list | add a row to `~/.config/mac-state/services.tsv` (`chezmoi edit --apply`), or remove the plist |
+| commits not pushed, no remote | push: the code a service runs exists only on this Mac |
 | a macOS setting that differs | change it back, or edit the defaults script |
+| (only on this Mac: ...) | nothing: work in progress in a service's repo. A note, never drift |
 
-`check` and `snapshot` change nothing on the machine (`--write` only edits
-`Brewfile.tmpl`). `services install` runs other projects' installers, and those
-may stop, replace or rebuild what they install. So it refuses, and prints the
-command to run by hand, when the service has a plist or is running, when its
-artifact already exists (macOS ties permissions to the exact binary), or when
-another service of the same installer is already here. It cannot see what else
-an installer touches. The columns of `services.tsv` are described in
-`machine --help`.
+`services install` runs other projects' installers, which can stop or rebuild
+what they install. So it refuses, and prints the command to run by hand, when
+the service or another one of the same installer is already here, or when its
+app or binary exists (macOS ties permissions to the exact binary). It cannot
+see what else an installer touches. `mac-state --help` has the exact rules and
+the columns of `services.tsv`.
 
 ---
 
