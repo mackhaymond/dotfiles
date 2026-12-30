@@ -5041,8 +5041,8 @@ kill_many() {
 # suspend time if the agent was suspended (the live pane is a dead shell by
 # then), otherwise the pane as it looks right now — an agent left running, or
 # a plain shell, still has a real screen to show. The live capture is NOT
-# resized to fit: fzf clips the right edge, and reflowing a running agent's
-# window once per cursor movement in the picker is worse than a clipped edge.
+# resized to fit: that would reflow a running agent's window once per cursor
+# movement. closed-tabs.sh's picker fits the text instead (fit_screen).
 do_preview() {
     local win="${1:-}" sid pidx pane=""
     [ -n "$win" ] || return 0

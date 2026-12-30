@@ -3335,7 +3335,8 @@ fit_screen() {
         my $bar = qr/[\x{2502}\x{2503}\x{2588}\x{2590}\x{2595}]/;
         my $rule = qr/[ \x{2500}\x{2501}\x{2550}\x{2580}\x{2581}\x{2584}\x{2594}]/;
         my $w = $ENV{FZF_PREVIEW_COLUMNS} || 0;
-        my $len = sub { (my $t = $_[0]) =~ s/$esc//g; length $t };
+        # In columns: an emoji or CJK character takes two.
+        my $len = sub { (my $t = $_[0]) =~ s/$esc//g; length($t) + (() = $t =~ /[\p{Ea=W}\p{Ea=F}]/g) };
         my $bar_at = sub { $_[0] =~ /^(.*)$bar$end/ ? $len->($1) : -1 };
         chomp(my @l = <STDIN>);
         if ($w) {
@@ -3350,7 +3351,7 @@ fit_screen() {
         while (@l && $l[-1] =~ /^(?:$esc|\s)*$/) { pop @l }
         for (@l) {
             if ($w && $len->($_) > $w) {
-                s/ +(?=$end)//g;
+                s/ (?=$end)//g;
                 my $over = $len->($_) - $w;
                 s{(($rule)\2{9,})}{
                     my $cut = length($1) - 3;

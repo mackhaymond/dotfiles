@@ -578,8 +578,8 @@ class Bookkeeping(Base):
         self.assertEqual(out[4:], ["short   "])                 # fits: untouched; blank rows dropped
         # The agent's scrollbar goes; a table's own border, on few rows, stays;
         # a status line's wide gap closes just enough to fit.
-        rows = ["row %d" % i for i in range(6)] + ["left" + " " * 80 + "right"]
-        self.preview("s", "".join(r.ljust(99) + "│\n" for r in rows) + "│ a │\n")
+        rows = ["row %d" % i for i in range(5)] + ["✅ ok"] + ["left" + " " * 80 + "right"]
+        self.preview("s", "".join(r.ljust(99 - r.count("✅")) + "│\n" for r in rows) + "│ a │\n")
         out = self.run_script("preview", "b:s").stdout.splitlines()
         self.assertEqual([l.rstrip() for l in out[:6]], rows[:6])
         self.assertEqual(out[6], "left" + " " * 71 + "right")

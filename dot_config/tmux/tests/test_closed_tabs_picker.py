@@ -18,6 +18,7 @@ hand-off (`tmux run-shell -b … pick-act`) runs on that server with the test's
 history, stash.sh and snooze.sh fakes. The rows are labelled so the two
 "alpha" matches tie on fzf's score and length and rank by list order.
 """
+import re
 import shutil
 import time
 import unittest
@@ -90,22 +91,24 @@ class DrivenPicker(ServerBase):
         # The reloaded tab: aaa, now stashed, has left it; the query stayed
         # and its one match, bbb, is the cursor's row; the counts followed.
         self.wait(lambda: " 1/2 " in self.screen(), "the reloaded Backlog (two rows)")
-        self.assertTrue(self.screen().startswith("backlog > alpha"), self.screen())
-        self.assertIn(" Backlog 2 ", self.screen())
+        self.assertTrue(self.prompt().startswith("backlog > alpha"), self.screen())
+        self.assertIn("Backlog 2 ", self.screen())
         self.assertIn("Snoozed 1\n", self.screen())
         self.key("Enter")
         self.wait(lambda: len(self.entries()) == 2, "the reopen")
         self.assertEqual(self.ids(), ["aaa", "zzz"])
 
     def prompt(self):
-        return self.screen().split("\n", 1)[0]
+        """The prompt and its query: the row under the tab bar and the keys,
+        without the match count at its right end."""
+        return re.sub(r"\s+(\S )?\d+/\d+ \(\d+\)$", "", self.screen().split("\n")[2].rstrip())
 
     def test_tab_switches_tabs_and_drops_the_query_and_the_pick(self):
         es = self.entries()                                     # bbb, aaa, zzz: aaa stashed
         self.write(es[0], dict(es[1], pinned=True, stashed_ts=int(time.time())), es[2])
         self.open_picker()
         self.assertEqual(self.prompt().rstrip(), "backlog >")
-        self.assertIn(" Backlog 2 ", self.screen())
+        self.assertIn("Backlog 2 ", self.screen())
         self.assertIn("󰒲 Stashed · 󰀠 Snoozed 1", self.screen())
         self.assertIn("⌃x forget", self.screen())
         self.type_("beta", 1)
@@ -150,7 +153,7 @@ class DrivenPicker(ServerBase):
         self.write(*(dict(e, pinned=True, stashed_ts=e["ts"]) for e in es))
         self.open_picker()
         self.assertEqual(self.prompt().rstrip(), "stashed >")
-        self.assertIn(" Backlog 0 ", self.screen())
+        self.assertIn("Backlog 0 ", self.screen())
         self.assertIn("Snoozed 3", self.screen())
 
 
