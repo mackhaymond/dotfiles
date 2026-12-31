@@ -44,8 +44,8 @@ Jump	⌘ + ⌘	Appshot: front window into your agent tab's box			unsent; from a 
 Jump	⇧ + ⌘ + ⌘	Appshot into a new desk tab			unsent; your next ⇧⌥ talks into it and sends (CuaNotch)
 Jump	⇧⌥	Hold: dictate into a new desk tab (blue)			right ⇧ + right ⌥, any app (CuaNotch); release starts it · Esc Esc cancels · within 30 min of a ⇧ + ⌘ + ⌘ shot: into that tab, sent with the shot · the window you were on, and any you switch to while holding, go along as screenshots
 Jump	hyper + ␣	New desk tab, and go to it, from any app			the default agent at ~/desk in main, like ⌥W /; WezTerm comes forward on it (CuaNotch)
-Jump	F5	Call all agents (voice)			any app (CuaNotch), once this Mac is paired for calls · during a call F5 or ⇧F5 shows it, and hangs up when it is already in front · does nothing while you dictate
-Jump	⇧F5	Call the agent in the tab in front (voice)			any app (CuaNotch), once this Mac is paired for calls · each tab in the notch has its own call button too
+Jump	F5	Call all agents (voice)			any app (CuaNotch), once this Mac is paired for calls · during a call F5 or ⇧F5 shows it, and hangs up when it is already in front · held half a second: a call that starts quiet, or during one quiet mode on or off · does nothing while you dictate
+Jump	⇧F5	Call the agent in the tab in front (voice)			any app (CuaNotch), once this Mac is paired for calls · held half a second: the call starts quiet · each tab in the notch has its own call button too
 Jump	⌥W ⇧A-Z	That agent's uncommitted diff (popup)	jump	A..Z	Esc / q close it
 Jump	⌥W Esc	Cancel the jump	jump	Escape Enter Space C-c
 Jump	⌥W ; a-z	Jump to an overflow key (;a), any space	jump2	a..z	past the 26 letters
