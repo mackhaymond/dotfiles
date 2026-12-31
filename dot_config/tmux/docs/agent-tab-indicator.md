@@ -888,9 +888,8 @@ are dropped outright — the old active-window fallback let pane-less codex
 contexts (ChatGPT-app threads) paint whatever tab the user was looking at.
 
 **Summary sources** (best first): Claude — a `/rename` title or a topic-drift
-retitle, whichever is more recent (see "Renames and topic drift" below), with
-the agent's own stated task beating a retitle older than it ("Task titles"
-below), then an agent-spawn child's task, then
+retitle, whichever is more recent (see "Renames and topic drift" below), then
+an agent-spawn child's task, then
 the last `ai-title` entry in the transcript tail (`transcript_path` from the
 payload), else `session_title`, else the submitted prompt; any other harness
 in an agent-spawn child — its spawn task, unless the user renamed it; Codex — `threads.name` from
@@ -909,10 +908,21 @@ output `final\t<title>` (the agent's own conversation title),
 exists; kept to 200 chars because it is the condenser's input),
 `custom\t<title>` (a `/rename`: shown as written when it fits the title
 budget, else shortened to fit by the condenser, see "Renames and topic
-drift"), `task\t<what>` (the agent's stated job, the same way: see "Task
-titles"; 200 chars, condenser input) or
-`retitle\t<label>\t<prompts>` (a drift retitle, for the condenser to judge
-against the label on screen when it fired).
+drift"), `task\t<what>` (an agent-spawn child's task, the same way; 200 chars,
+condenser input) or `retitle\t<label>\t<brief>` (the conversation in short, for
+the condenser to judge the label on screen when it fired; the label is empty
+when that was raw words or the placeholder).
+
+**What a label says** (2026-12-31). It is a sign on a door: the one BIG THING
+the tab is for, which stays put while the tab works on it. Mack: the titles
+"change too frequently … they're targeting the wrong thing … I want them to say
+what is the big thing this tab is doing … it should shift only if that big idea
+changes substantially"; his own examples are his renames `voice core`,
+`voice Mac`, `voice mobile`. What a tab does this minute is already in the
+sidebar's second line. Until then the plain prompt asked for the "MOST
+SPECIFIC, distinctive words", every stated job replaced the title, and the
+judge was asked what the session is about "now". All three prompts that name a
+tab from its content now share one definition (the condense mode's PROMPT).
 
 **Tab name format**: `project/short-title`. Project is the basename of the
 hook's `cwd` (`~` for `$HOME`). The raw title is condensed to its 2–4 most
@@ -1085,8 +1095,7 @@ ways out, both read on every event:
   prompt also has a pivot phrase ("switching gears", "unrelated", "new task",
   "on another note"…) — never enough alone. **Three** strikes, past the first
   substantive prompt and at least **1200 s** after the last drift (`drift_at`), fire: the
-  candidate prompts joined (≤620 bytes) become `retitle_raw`, and the bag
-  restarts from their words. An on-topic prompt clears the strikes, so a
+  judge is asked, and the bag restarts from the candidate prompts' words. An on-topic prompt clears the strikes, so a
   tangent never retitles; strikes keep accumulating (capped) through the
   cooldown, so a real shift fires the moment it ends. All of these are `-v`
   tunables with the defaults inside the awk (`drift_t` 0.15, `strikes_needed`
@@ -1104,7 +1113,7 @@ ways out, both read on every event:
   so a session that walks away from its label one shared word at a time, or
   whose label was bad from the start, never strikes. So every 4 substantive
   prompts (`since`), on topic or not and at most once per 1200 s, the judge is
-  asked anyway, with the last 6 prompts (`recent`, 160 bytes each). Never over
+  asked anyway. Never over
   a `/rename` (only real drift questions that), nor over a raw stand-in label
   (the condenser is down: the prompts would only push aside a better title).
 
@@ -1112,23 +1121,44 @@ ways out, both read on every event:
   label on screen (`@agent_summary` minus `project/`, with
   `@agent_summary_cond` in the same tmux call, only then) and, if it is a
   *condensed* label, appends it sanitized to the new state as `retitle_prev`.
-  A raw stand-in is never recorded — "keep it if it's the same work" would
-  lock it in — so it gets the plain condense prompt instead. The condenser then
-  gets a different prompt: here is the current label and the user's latest
-  messages, oldest first (up to 1000 characters; until 2026-12-16 it saw only
-  the first 200, the oldest); if it still names that work (follow-ups, details,
-  sub-steps, feedback, logistics) output the label *exactly*, otherwise (it
-  names something finished, an aside, a sentence fragment) a new one for what
-  the session is about now as a whole. A label over the budget can't be kept as
-  it is, only shortened. The answer is cached under the
-  composed input (label + prompts), so it is one call per trigger and every
-  later event re-displays it for free. "Same" comes back as the old label —
-  accepted as-is (case and a trailing period aside) even when `valid_short`
-  would refuse it as a new answer, such as a 5-word `/rename` display. A new label
-  goes through `valid_short` as usual, and a refused answer leaves the old
-  label up: a retitle never paints raw text, because the likeliest verdict is
-  "keep". No label to judge against (the `New Session` placeholder, or none)
-  → the plain condense prompt.
+  A raw stand-in is never recorded: "keep it" would lock it in. What the judge
+  reads is the **brief** (`retitle_raw`, the awk's `brief()`; ≤ ~2.5 KB on one
+  line, ` || ` between its parts): the first message (300 bytes), the ai-title,
+  the jobs the agent took on (the first and the last 5, 160 bytes each) and the
+  last 6 messages. The latest messages alone, which is all it saw until
+  2026-12-31, can't say whether the big thing changed. It answers in three
+  parts: `FOR:` one phrase for what the tab is for as a whole, `VERDICT:` KEEP or
+  CHANGE of the label against that phrase, then new labels. (Without the phrase
+  first, the small model kept labels that had nothing to do with the
+  conversation.) Features, bugs, reviews, errands and one message about
+  something else are no reason to change; a different subject, a label that
+  names one step, or one too vague to recognize are. It is told when the label
+  is a name Mack gave. A label over the budget can't be kept as it is, only
+  shortened. With no label to keep it just names the tab.
+
+  Three guards around it. **First guess**: the label begins as a guess from the
+  first message, so for the first two judges (`asked`) the brief says so and one
+  vote changes it; that is where most changes happen, minutes in. **Two votes**:
+  after that the label is settled, and a CHANGE is asked again; one "keep" or an
+  unusable answer keeps it. **Rewording** (`reworded`): a new label that shares
+  more than half its words with the old one, both ways, says the same thing
+  ("mobile gateway issue" / "mobile gateway") and never replaces it. Half
+  is enough only against a first guess ("Cloudflare transfer" / "Cloudflare
+  migration"), where one vote decides; for a settled label it is not ("voice
+  core" / "voice Mac"). The answer is cached under the composed input (label +
+  brief), so it is one call per trigger and every later event re-displays it
+  for free. "Same" comes back as the old label — accepted as-is (case and a
+  trailing period aside) even when `valid_short` would refuse it as a new
+  answer. A new label goes through `valid_short` as usual, and a refused answer
+  leaves the old label up: a retitle never paints raw text, because the
+  likeliest verdict is "keep".
+
+  Measured on 2026-12-31 by replaying 26 real conversations (their first 80
+  prompts and jobs) through both versions with the model that answers live
+  (codex `gpt-6-luna`, low): the old rules changed the label 47 times, these 18
+  (no change at all in 13 of the 26). The tab that
+  built the harness (7 jobs) went through ten labels then and has one now,
+  "agent harness".
 
   State lives in `~/.cache/agent-tab/drift/<session_id>` (id validated
   `[0-9a-fA-F-]`, else no state), `key<TAB>value` lines behind a `v 1` header
@@ -1157,19 +1187,16 @@ naming. One blind spot: re-running `/rename` with the *same* name it had
 before a retitle is indistinguishable from no rename, so the retitle keeps the
 tab. Tests: `tests/test_topic_drift.py`.
 
-**Task titles: the agent's own words for its job** (2026-12-08). Everything
-above titles a tab from what the *user* typed, and only at a title event (a
-prompt, a finish). Both failed on the day's real tabs. An agent-spawn child's
-only prompt is a pointer ("[task from @w · agent-spawn s-…] Your task brief is
-in …/task.md"), so Claude named it "Agent-spawn task brief" and nine tabs read
-`<project>/Agent spawn` for their whole run (~20 such rows in titles.tsv that
-day). A long orchestrator session read "CUA Overview Rendering", the judge's
-name for three prompts about overview images and a passing mention of the cua
-system, hours into a day of unrelated work; when Mack's next prompts drifted
-again the judge, seeing only those prompts and that label, kept it. The agent
-states its job in its own words (CLAUDE.md asks every agent to run
-`agent-time start "<what>"` at the start of any task over a few minutes), and
-that is the title material:
+**Jobs: the agent's own words, as evidence** (2026-12-08; evidence only since
+2026-12-31). Everything above reads what the *user* typed, and only at a title
+event (a prompt, a finish). An agent-spawn child's only prompt is a pointer
+("[task from @w · agent-spawn s-…] Your task brief is in …/task.md"), so Claude
+named it "Agent-spawn task brief" and nine tabs read `<project>/Agent spawn` for
+their whole run. The agent states each job in its own words (CLAUDE.md asks
+every agent to run `agent-time start "<what>"` at the start of any task over a
+few minutes). From 2026-12-08 that job BECAME the title, which is why titles
+kept moving: the tab that built the phone app was renamed by each of its seven
+jobs. Now each new job joins the session's jobs and asks the judge.
 
 - **Caught in the heartbeat the call fires.** For a claude window whose
   payload nothing else read (the running state: almost every tool call), the
@@ -1190,28 +1217,31 @@ that is the title material:
   `tool_use_id`, `duration_ms`, so the command sits a few hundred bytes in,
   well inside the peek. PostToolUse fires when the call has returned: a
   check in the same call (`agent-time start …; sleep 25; grep task …`) can
-  never see the result; look from the next call. `<what>` and the time are appended to the session's drift
-  state as `task` / `task_at` (the awk carries them through), and the title is
-  re-composed from a mini payload rebuilt from the head. Measured on the
+  never see the result; look from the next call. `<what>` goes through the same
+  awk as a prompt does (`drift_update PAYLOAD JOB`; a run with no prompt), which
+  adds it to the state's `job` lines and fires a retitle, whatever the cooldown
+  (over a `/rename` it is only noted), and the title is re-composed from a mini
+  payload rebuilt from the head. A state from before 2026-12-31 has one `task`
+  line: it titles the tab as it did until the next prompt or job, which turns
+  it into a job and has the judge look at the label on screen, so the upgrade
+  itself renames nothing. Measured on the
   harness: a plain tool call runs 3 subshells and 3 external commands before
-  and after; an `agent-time start` call pays a title event's forks, once per
-  stated task (the same task restated is a no-op). No state yet means no
+  and after; an `agent-time start` call pays a prompt's title forks, once per
+  job (the same job restated is a no-op). No state yet means no
   prompt yet: nothing to title.
 - **An agent-spawn child's task** (`spawn_task`): with `AGENT_SPAWN_ID` in the
   hook's env (agent-spawn's `new-window -e`; an adopted tab has none, and its
   title is its own), `meta.json`'s `task`, the parent's own name for the job.
   One jq, at title events of spawned children only. Any harness: for copilot,
-  agy, codex, opencode and grok it beats every source except a user rename.
+  agy, codex, opencode and grok it beats every source except a user rename
+  and (codex) the judge's label.
 - **Precedence** (claude): a user's rename (unless a retitle fired after it,
-  as before) > the stated task, unless a drift retitle fired after it (Mack
-  moved the conversation on: the retitle is judged as before until the agent
-  states its next task) > an older retitle > the spawn task > ai-title >
-  `session_title` > prompt. So a long multi-topic session is titled by its
-  current job, and the title changes only when the agent states a different
-  one.
-- **Display**: `custom`'s rules under its own key (`task\n<what>`): shown as
+  as before) > a retitle > the spawn task > ai-title > `session_title` >
+  prompt. For a spawned child the brief starts from its spawn task instead of
+  its first message and ai-title, which are only the pointer.
+- **Display of a spawn task**: `custom`'s rules under its own key (`task\n<what>`): shown as
   written when it fits the title budget (no model call), else one condense
-  ("An AI coding agent describes the job it is working on as: … Name that job
+  ("An AI coding agent was given this job: … Name that job
   in a tab label of at most N characters … never add a name, acronym, or
   product it does not mention"). Over a label already condensed nothing stands
   in while the worker runs (the tab changes once); over a placeholder or raw
@@ -2657,15 +2687,15 @@ child thread (`source: {subagent: review}`). A scan of every 0.177 rollout
 on this machine found no unattributed turn other than compaction (fixture
 `review-parent.jsonl`).
 
-**Codex: topic drift and task titles** (2026-12-14). Codex prompts feed
+**Codex: topic drift and jobs** (2026-12-14). Codex prompts feed
 the same drift detector as Claude's (`drift_update`; `agent_titles` gives
 it `threads.name` as the ai-title, and there is no custom title).
 `task_seen` also reads codex's PostToolUse (tool names `Bash`, `shell`,
 `exec_command`, `local_shell`, `shell_command`, `unified_exec`; key
-`command` or `cmd`). The codex title follows Claude's order: the stated
-task, unless a retitle fired after it, then the retitle, then the spawn
-task, then `threads.name`, then `threads.title`, then the prompt. Before
-this, a codex tab kept `threads.name`, which codex writes once, all day.
+`command` or `cmd`). The codex title follows Claude's order: the
+retitle, then the spawn task, then `threads.name`, then `threads.title`, then
+the prompt. Before this, a codex tab kept `threads.name`, which codex writes
+once, all day.
 Not checked live: whether code mode's nested shell calls reach PostToolUse
 with one of those tool names.
 

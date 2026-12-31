@@ -25,6 +25,7 @@ import test_codex_indicator as ci
 AWK_SOURCE = ci.SOURCE.parent / "agent-topic-drift.awk"
 AWK = "/usr/bin/awk" if os.path.exists("/usr/bin/awk") else "awk"
 TITLE = "Fix websocket reconnect bug"
+GUESS = " || The current label is a first guess, made from the first message alone."
 
 ON_TOPIC = [
     "the websocket reconnect drops messages whenever the server restarts under load",
@@ -50,14 +51,14 @@ class DriftAwkTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def feed(self, prompt, title=TITLE, custom="", ai="", no_rename="", now=None, locale="C", **params):
+    def feed(self, prompt, title=TITLE, custom="", ai="", no_rename="", job="", spawn="", now=None, locale="C", **params):
         out = self.dir / "state.new"
         args = [AWK, "-v", "now=%d" % (self.now if now is None else now), "-v", "state_out=%s" % out]
         for k, v in params.items():
             args += ["-v", "%s=%s" % (k, v)]
         args += ["-f", str(AWK_SOURCE), str(self.state) if self.state.exists() else "/dev/null"]
         env = dict(os.environ, DRIFT_PROMPT=prompt, DRIFT_TITLE=title, DRIFT_CUSTOM=custom, DRIFT_AI=ai,
-                   DRIFT_NO_RENAME=no_rename, LC_ALL=locale)
+                   DRIFT_NO_RENAME=no_rename, DRIFT_JOB=job, DRIFT_SPAWN=spawn, LC_ALL=locale)
         r = subprocess.run(args, env=env, capture_output=True, timeout=10)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, b"")
@@ -112,7 +113,9 @@ class DriftAwkTests(unittest.TestCase):
     def test_three_drifted_prompts_trigger(self):
         self.drift_to_retitle()
         raw = self.get("retitle_raw")
-        self.assertEqual(raw, " | ".join(DRIFT))
+        # The brief: the conversation in short, not only what set it off.
+        self.assertEqual(raw, "First message: " + ON_TOPIC[0]
+                         + " || The user's latest messages, oldest first: " + " | ".join(ON_TOPIC[:1] + DRIFT) + GUESS)
         self.assertEqual(self.get("retitle_at"), str(self.now))
         self.assertEqual(self.get("strikes"), "0")
         self.assertNotIn("cand", self.fields())
@@ -198,7 +201,9 @@ class DriftAwkTests(unittest.TestCase):
         # pointer named nine tabs "Agent spawn").
         self.feed(ON_TOPIC[0])
         before = self.state.read_text()
-        for p in ["[task from @w · agent-spawn s-tpr57he3d1] Your task brief is in "
+        for p in ["[Request interrupted by user for tool use]",
+                  "catch me up (sent automatically: this tab just came back from a snooze)",
+                  "[task from @w · agent-spawn s-tpr57he3d1] Your task brief is in "
                   "/Users/x/.local/state/agent-spawn/s-tpr57he3d1/task.md: read that whole file first",
                   "[agent-spawn] s-tpr3n6e1fz (claude child %789) 'Invoice pdf margins' finished: read its reply",
                   "Another Claude session sent a message: <agent-message from=\"a47f\"> [Subagent hand-back] "
@@ -207,21 +212,82 @@ class DriftAwkTests(unittest.TestCase):
             self.assertEqual(self.feed(p), "skip tag", repr(p))
         self.assertEqual(self.state.read_text(), before)
 
-    def test_task_carried_through(self):
-        # task / task_at are the hook's (task_seen): every later run keeps them.
+    def test_jobs_are_kept_and_judged(self):
+        self.feed(ON_TOPIC[0], ai="Websocket reconnect")
+        turns = self.get("turns")
+        v = self.feed("", job="port the\twatcher to rust")
+        self.assertEqual(v, "job RETITLE")
+        self.assertEqual(self.get("turns"), turns)            # no prompt was counted
+        self.assertEqual(self.get("retitle_raw"),
+                         "First message: " + ON_TOPIC[0] + " || Title given at the start: Websocket reconnect"
+                         " || Jobs the agent took on, oldest first: port the watcher to rust"
+                         " || The user's latest messages, oldest first: " + ON_TOPIC[0] + GUESS)
+        # Said again: nothing. No cooldown for a new one.
+        raw = self.get("retitle_raw")
+        self.assertEqual(self.feed("", job="port the watcher to rust"), "job")
+        self.assertEqual(self.get("retitle_raw"), raw)
+        for i in range(8):
+            self.assertEqual(self.feed("", job="unit %d" % i), "job RETITLE")
+            # The label is a first guess for the first two judges only.
+            self.assertEqual(GUESS in self.get("retitle_raw"), i == 0)
+        # The first job and the last five, through later prompts too.
+        self.feed(ON_TOPIC[1])
+        self.assertEqual(self.fields()["job"], ["port the watcher to rust"] + ["unit %d" % i for i in range(3, 8)])
+
+    def test_job_over_a_rename_is_only_noted(self):
+        self.feed(ON_TOPIC[0], custom="websocket-reconnect")
+        self.assertEqual(self.feed("", job="port the watcher to rust", custom="websocket-reconnect"), "job")
+        self.assertNotIn("retitle_raw", self.fields())
+        self.drift_to_retitle(custom="websocket-reconnect")   # real drift still questions it, and shows the job
+        self.assertIn("port the watcher to rust", self.get("retitle_raw"))
+
+    def test_a_label_judged_before_this_is_settled(self):
+        self.feed(ON_TOPIC[0])
+        self.state.write_text(self.state.read_text().replace("retitle_at\t0", "retitle_at\t500"))
+        self.feed("", job="port the watcher to rust")
+        self.assertNotIn(GUESS, self.get("retitle_raw"))
+
+    def test_task_of_an_older_state_is_a_job(self):
         self.feed(ON_TOPIC[0])
         with self.state.open("a") as f:
-            f.write("task\tport the watcher to rust\ntask_at\t9000\n")
-        self.feed(ON_TOPIC[1])
-        self.drift_to_retitle(check_every=99)
-        self.assertEqual(self.fields()["task"], ["port the watcher to rust"])
-        self.assertEqual(self.fields()["task_at"], ["9000"])
-        # A later append wins (last line), and is what the next run keeps.
-        with self.state.open("a") as f:
-            f.write("task\tinvoice margins\ntask_at\t9500\n")
+            f.write("task\tport the watcher to rust\ntask_at\t9000\ncand\tinvoice pdf\tthe invoice pdf\n")
         self.feed("yes")
-        self.assertEqual(self.fields()["task"], ["invoice margins"])
-        self.assertEqual(self.fields()["task_at"], ["9500"])
+        self.assertEqual(self.fields()["job"], ["port the watcher to rust"])
+        self.assertEqual(self.fields()["cand"], ["invoice pdf"])
+        self.assertNotIn("task", self.fields())
+        self.assertNotIn("task_at", self.fields())
+        # It titled the tab, so its label is judged once, whatever this prompt was.
+        self.assertIn("port the watcher to rust", self.get("retitle_raw"))
+        raw = self.get("retitle_raw")
+        self.assertNotIn(GUESS, raw)          # not a guess from the first message: settled
+        self.assertEqual(self.feed("yes"), "skip short 0")
+        self.assertEqual(self.get("retitle_raw"), raw)
+
+    def test_older_task_under_a_rename(self):
+        base = "v\t1\nturns\t9\nstrikes\t0\nretitle_at\t500\nseen_custom\tgrade-alerts\n"
+        own = "retitle_raw\told prompts\nretitle_custom\tgrade-alerts\n"
+        for body, judged in ((base + "task\tx job\ntask_at\t600\n", False),        # the rename titles it
+                             (base + own + "task\tx job\ntask_at\t600\n", True),   # the task did
+                             (base + own + "task\tx job\ntask_at\t400\n", False)): # the retitle did
+            with self.subTest(body=body):
+                self.state.write_text(body)
+                self.assertEqual("RETITLE" in self.feed("yes", custom="grade-alerts"), judged)
+
+    def test_first_message_is_only_ever_the_first(self):
+        self.feed(ON_TOPIC[0]); self.feed(ON_TOPIC[1])
+        self.assertEqual(self.get("first"), ON_TOPIC[0])
+        # A state from before `first`: a later prompt is not it.
+        self.state.write_text("v\t1\nturns\t40\nstrikes\t0\nretitle_at\t0\n")
+        self.feed(ON_TOPIC[2])
+        self.assertNotIn("first", self.fields())
+
+    def test_spawned_tab_starts_from_its_task(self):
+        # Its first message and its ai-title are agent-spawn's pointer.
+        self.feed("[task from @w · agent-spawn s-abc] Your task brief is in /x/task.md", ai="Agent-spawn task brief",
+                  spawn="Invoice pdf margins")
+        self.feed("", job="footer overlap", ai="Agent-spawn task brief", spawn="Invoice pdf margins")
+        self.assertEqual(self.get("retitle_raw"),
+                         "First message: Invoice pdf margins || Jobs the agent took on, oldest first: footer overlap" + GUESS)
 
     def test_pasted_content_is_cut_before_tokenizing(self):
         self.feed(ON_TOPIC[0])
@@ -270,7 +336,7 @@ class DriftAwkTests(unittest.TestCase):
         self.feed("yes")                       # not substantive: not counted
         bag = self.fields()["bag"]
         self.assertTrue(self.feed(ON_TOPIC[3]).endswith("RETITLE check"))
-        self.assertEqual(self.get("retitle_raw"), " | ".join(ON_TOPIC[:4]))
+        self.assertTrue(self.get("retitle_raw").endswith("oldest first: " + " | ".join(ON_TOPIC[:4]) + GUESS))
         self.assertEqual(self.get("retitle_at"), str(self.now))
         self.assertEqual(self.get("since"), "")
         self.assertEqual(self.fields()["bag"][:len(bag)], bag)   # the detector goes on as it was
@@ -284,7 +350,7 @@ class DriftAwkTests(unittest.TestCase):
             self.assertNotIn("RETITLE", self.feed(p))
         self.now += 1300
         self.assertIn("RETITLE check", self.feed("the websocket reconnect backoff now caps at thirty seconds"))
-        raw = self.get("retitle_raw").split(" | ")
+        raw = self.get("retitle_raw").split("oldest first: ")[1].split(" || ")[0].split(" | ")
         self.assertEqual(len(raw), 6)
         self.assertEqual(raw[-1], "the websocket reconnect backoff now caps at thirty seconds")
 
@@ -334,40 +400,34 @@ class DriftAwkTests(unittest.TestCase):
             self.fail("no retitle")
         self.assertNotIn("retitle_prev", self.fields())
 
-    # Multibyte characters straddling the byte cuts: 200 (candidate text), 300
-    # (retitle_raw) and 600 (the tokenized head). Before the fix, macOS awk
+    # Multibyte characters straddling the byte cuts: 160 (recent), 300 (first,
+    # both shown in retitle_raw) and 600 (the tokenized head). Before the fix, macOS awk
     # exited 2 on such a cut and the prompt was silently dropped; a cut left
     # in retitle_raw broke sanitize_summary's tr ("Illegal byte sequence").
     # No spaces near the cut, so there is no word boundary to back off to.
     CHARS = ("\U0001F680", "—", "é")
 
-    def test_utf8_straddling_200(self):
+    def test_utf8_straddling_recent_and_first(self):
         for ch in self.CHARS:
-            for offset in (197, 198, 199):
-                with self.subTest(ch=ch, offset=offset):
-                    self.state.unlink(missing_ok=True)
-                    self.feed(ON_TOPIC[0])
-                    self.assertIn("drift", self.feed(
-                        "x" * offset + ch * 3 + " invoice pdf export margins footer pages printed"))
-                    text = self.fields()["cand"][0].split("\t", 1)[1]    # strict UTF-8 decode
-                    self.assertLessEqual(len(text.encode()), 200)
-                    self.assertGreaterEqual(len(text.encode()), 196)     # a byte cut, not a back-off
+            for key, cut in (("recent", 160), ("first", 300)):
+                for offset in (cut - 3, cut - 2, cut - 1):
+                    with self.subTest(ch=ch, key=key, offset=offset):
+                        self.state.unlink(missing_ok=True)
+                        self.feed("x" * offset + ch * 3 + " invoice pdf export margins footer pages printed")
+                        text = self.fields()[key][0]                      # strict UTF-8 decode
+                        self.assertLessEqual(len(text.encode()), cut)
+                        self.assertGreaterEqual(len(text.encode()), cut - 4)   # a byte cut, not a back-off
 
-    def test_utf8_straddling_cuts(self):
+    def test_utf8_in_the_brief(self):
         for ch in self.CHARS:
-            for l1 in range(110, 114):   # every alignment of a 2/3/4-byte char against the cuts
-                with self.subTest(ch=ch, l1=l1):
+            for n in range(4):   # every alignment of a 2/3/4-byte char against the cuts
+                with self.subTest(ch=ch, n=n):
                     self.state.unlink(missing_ok=True)
-                    self.feed(ON_TOPIC[0])
-                    p1 = (DRIFT[0] + " " + "q" * 300)[:l1]
-                    p2 = ch * 120 + " invoice pdf export margins footer pages printed"
-                    self.feed(p1)
-                    self.feed(p2)
-                    self.assertIn("RETITLE", self.feed(DRIFT[2]))
-                    raw = self.get("retitle_raw")                        # strict UTF-8 decode
-                    self.assertTrue(raw.startswith(p1 + " | " + ch))
-                    self.assertLessEqual(len(raw.encode()), 620)
-                    self.assertGreaterEqual(len(raw.encode()), 297)
+                    self.feed("q" * n + ch * 100 + " invoice pdf export margins footer pages printed", ai="a" * n + ch * 60)
+                    self.assertIn("RETITLE", self.feed("", job="b" * n + ch * 120))
+                    raw = self.get("retitle_raw")                         # strict UTF-8 decode
+                    self.assertEqual(raw.count(" || "), 4)
+                    self.assertLessEqual(len(raw.encode()), 1000)
 
     def test_utf8_straddling_600(self):
         for ch in self.CHARS:
@@ -395,7 +455,7 @@ class DriftAwkTests(unittest.TestCase):
         self.feed("invoice\tpdf\rexport \x1b[31m margins \\n footer\x07 pages printed wrong")
         self.feed("invoice pdf export margins footer pages printed wrong again today")
         for line in self.state.read_text().split("\n")[:-1]:
-            self.assertEqual(line.count("\t"), 2 if line.startswith("cand\t") else 1, line)
+            self.assertEqual(line.count("\t"), 1, line)
             self.assertFalse(any(ord(c) < 32 and c != "\t" for c in line), line)
 
 
@@ -408,28 +468,39 @@ r=Path(os.environ['FAKE_CONDENSER'])
 p=sys.argv[sys.argv.index('-p')+1] if '-p' in sys.argv else sys.stdin.read()
 def first(t,n): return ' '.join(re.findall(r'[A-Za-z0-9]+',t)[:n])
 m=re.search(r'at most (\d+) characters',p)
-if 'Current tab label: ' in p:
-    kind='judge'
-    prev=p.split('Current tab label: ',1)[1].split('\n',1)[0]
-    msgs=p.split("The user's latest messages: ",1)[1].split('\n',1)[0]
-    entry='JUDGE '+prev+' | '+msgs
-    mode=(r/'judge').read_text().strip() if (r/'judge').exists() else 'same'
-    ans={'same':prev,'same-lower':prev.lower()+'.','bad':'I think this is still the same work.'}.get(mode,'N '+first(msgs,2))
+if 'like a sign on a door' in p:
+    # The judge (a brief, with or without a label to keep) or the plain one.
+    facts=p.split('Folder (shown before the label, so do not repeat it): ',1)[1].split('\n',1)[1]
+    facts,_,rest=facts.partition('\nCurrent tab label: ')
+    prev=rest.split('\n',1)[0]
+    facts=' || '.join(l for l in facts.split('\nGive the tab its label.',1)[0].split('\n') if l)
+    if facts.startswith('First message or title: '):
+        kind='plain'
+        entry=facts.split(': ',1)[1]
+        ans='I cannot label that.' if (r/'plainfail').exists() else 'C '+first(entry,2)
+        if (r/'plainanswer').exists(): ans=(r/'plainanswer').read_text().strip()
+    else:
+        kind='judge'
+        entry='JUDGE '+prev+' | '+facts
+        mode=(r/'judge').read_text().strip() if (r/'judge').exists() else 'same'
+        if not prev: mode='new'
+        ans={'same':prev,'same-lower':prev.lower()+'.','bad':'I think this is still the same work.'}.get(mode,'N '+first(re.split(r': | \| ',facts.split(' || The current label is')[0])[-1],2))
 elif 'The user named this coding session: ' in p:
     kind='custom'
     name=p.split('The user named this coding session: ',1)[1].split('\n',1)[0]
     entry='CUSTOM '+name
     ans='I cannot shorten that.' if (r/'customfail').exists() else 'R '+first(name,2)
-elif 'describes the job it is working on as: ' in p:
+elif 'was given this job: ' in p:
     kind='task'
-    job=p.split('describes the job it is working on as: ',1)[1].split('\n',1)[0]
+    job=p.split('was given this job: ',1)[1].split('\n',1)[0]
     entry='TASK '+job
     ans=(r/'taskanswer').read_text().strip() if (r/'taskanswer').exists() else 'T '+first(job,2)
 else:
-    kind='plain'
-    entry=p.rsplit('Title: ',1)[1]
-    ans='I cannot label that.' if (r/'plainfail').exists() else 'C '+first(entry,2)
-    if (r/'plainanswer').exists(): ans=(r/'plainanswer').read_text().strip()
+    raise SystemExit('unknown prompt')
+if (r/'answers').exists():
+    left=(r/'answers').read_text().split('\0')
+    ans=left[0]
+    (r/'answers').write_text('\0'.join(left[1:] or left))
 with (r/'budgets').open('a') as f: f.write(kind+' '+(m.group(1) if m else '-')+'\n')
 with (r/'calls').open('a') as f: f.write(entry+'\n')
 while (r/'block').exists(): time.sleep(.02)
@@ -493,6 +564,15 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def calls(self):
         p = self.cond / "calls"
         return p.read_text().splitlines() if p.exists() else []
+
+    def wait_for_call(self, *parts):
+        """The last model call, once it holds every one of `parts`."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.calls() and all(p in self.calls()[-1] for p in parts):
+                return
+            time.sleep(.02)
+        self.fail("no call with %r: %r" % (parts, self.calls()))
 
     def judge(self, mode):
         (self.cond / "judge").write_text(mode)
@@ -664,7 +744,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.judge("new")
         self.claude("done")
         self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
-        self.assertEqual(self.budgets(), ["plain 20", "judge 20"])
+        self.assertEqual(self.budgets(), ["plain 20", "judge 20", "judge 20"])   # (a change takes two votes)
 
     def test_budget_env_override_reaches_the_worker(self):
         self.env["AGENT_TAB_TITLE_BUDGET"] = "12"
@@ -751,14 +831,38 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
 
     # --- retitle ------------------------------------------------------------
 
-    def test_retitle_without_prev_uses_plain_condense(self):
+    def test_retitle_without_a_label_to_keep(self):
+        # Raw words or a placeholder were on screen: the judge just names it.
         self.ai("Claude app window space detection")
         self.rename("drift-detector-hook")
-        self.drift_state(retitle_raw="port the watcher to rust", retitle_custom="drift-detector-hook",
+        self.drift_state(retitle_raw="First message: port the watcher to rust", retitle_custom="drift-detector-hook",
                          seen_custom="drift-detector-hook")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/C port the"), "project/C port the")
-        self.assertIn("port the watcher to rust", self.calls())
+        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
+        self.assertEqual(self.calls(), ["JUDGE  | First message: port the watcher to rust"])
+
+    def test_judge_is_told_a_name_mack_gave(self):
+        self.rename("drift-detector-hook")
+        own = " || The user gave the tab its current label himself."
+        self.drift_state(retitle_raw="First message: port the watcher", retitle_custom="drift-detector-hook",
+                         seen_custom="drift-detector-hook", retitle_prev="drift detector hook")
+        self.claude("done")
+        self.wait_for("calls")
+        self.assertEqual(self.calls(), ["JUDGE drift detector hook | First message: port the watcher" + own])
+        # Nor when it was shortened to fit.
+        self.rename("voice-mobile-app-for-iphone")
+        self.drift_state(retitle_raw="First message: port the watcher", retitle_custom="voice-mobile-app-for-iphone",
+                         seen_custom="voice-mobile-app-for-iphone", retitle_prev="voice mobile app")
+        self.claude("done")
+        self.wait_for_call("JUDGE voice mobile app | ", own)
+        self.rename("drift-detector-hook")
+        # Not when the label is another one.
+        (self.cond / "calls").unlink()
+        self.drift_state(retitle_raw="First message: port the watcher", retitle_custom="drift-detector-hook",
+                         seen_custom="drift-detector-hook", retitle_prev="Watcher port")
+        self.claude("done")
+        self.wait_for("calls")
+        self.assertEqual(self.calls(), ["JUDGE Watcher port | First message: port the watcher"])
 
     def test_retitle_judge_keeps_label(self):
         self.ai("Claude app window space detection")
@@ -781,9 +885,49 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.claude("done")
         self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
 
+    def test_settled_label_goes_only_on_two_votes(self):
+        brief = "First message: port the watcher to rust"
+        def verdict(*answers):
+            (self.cond / "answers").write_text("\0".join(answers))
+        change = "FOR: a rust port\nVERDICT: CHANGE\nRust watcher port\nWatcher port\n"
+        keep = "FOR: finding spaces\n**VERDICT: KEEP**\n"
+        for i, (answers, guess, want, asked) in enumerate((
+                ((keep,), "", "Space detection", 1),
+                ((change, keep), "", "Space detection", 2),
+                ((change, "no idea what you mean by that."), "", "Space detection", 2),
+                ((change, change), "", "Rust watcher port", 2),
+                ((change,), GUESS, "Rust watcher port", 1),          # a first guess goes on one
+                (("FOR: x\nVERDICT: CHANGE\nSpace detections\n",), "", "Space detection", 1))):   # a rewording
+            with self.subTest(i=i):
+                (self.cond / "calls").unlink(missing_ok=True)
+                self.set_label("project/Space detection")
+                self.drift_state(retitle_raw="%s %d" % (brief, i) + guess, retitle_prev="Space detection")
+                n = len(self.wait_rows(0))
+                verdict(*answers)
+                self.claude("done")
+                self.assertEqual(self.wait_rows(n + 1)[-1][1], want)
+                self.assertEqual(self.summary_after("project/" + want), "project/" + want)
+                self.assertEqual(len(self.calls()), asked)
+
+    def test_reworded(self):
+        def reworded(old, new, *half):
+            return subprocess.run(["bash", "-c", 'source <(sed -n "/^reworded()/,/^}/p" "$0"); reworded "$@"',
+                                   str(ci.SOURCE), old, new, *half]).returncode == 0
+        self.assertTrue(reworded("Thailand trip", "Thailand beach trip"))
+        self.assertFalse(reworded("voice core", "voice Mac"))           # Mack's own two tabs
+        self.assertTrue(reworded("mobile gateway issue", "Mobile gateways"))
+        self.assertFalse(reworded("voice core", "Phone battery"))
+        self.assertFalse(reworded("harness", "Harness Asks pane"))      # says more than the old one
+        self.assertFalse(reworded("", "x"))
+        self.assertFalse(reworded("", "x", "half"))
+        # Against a first guess half is enough.
+        self.assertTrue(reworded("Cloudflare transfer", "Cloudflare migration", "half"))
+        self.assertFalse(reworded("Claude harness", "Harness asks pane", "half"))
+        self.assertFalse(reworded("vlt services", "Phone battery", "half"))
+
     def test_retitle_judge_keeps_label_valid_short_would_refuse(self):
         # A stored prev is always a CONDENSED label (raw stand-ins are never
-        # recorded, see test_raw_label_gets_plain_condense), but a condensed
+        # recorded, see test_raw_label_is_never_one_to_keep), but a condensed
         # label can still fail valid_short: a 5-word /rename display.
         prev = "port tabs to rust now"[:20]   # 5 words, 20 chars
         self.drift_state(retitle_raw="also bump the tokio version in the watcher crate", retitle_prev=prev)
@@ -818,15 +962,16 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def test_title_claude_code_wrote_itself_is_not_a_rename(self):
         # Live, 2026-12-16 (@l): resumed from sleep, Claude Code wrote Remote
         # Control's session title, made from one aside, as a custom-title. It
-        # outranked the task, the retitle and the ai-title.
+        # outranked the retitle and the ai-title.
         self.ai("vlt and school-sync interactions")
         self.claude("running", prompt="yes")
+        self.judge("new")
         self.heartbeat('agent-time start "School-sync emails"')
-        self.assertEqual(self.summary_after("project/School-sync emails"), "project/School-sync emails")
+        self.assertEqual(self.summary_after("project/N School sync"), "project/N School sync")
         self.custom("Costs on top of my $5")
-        self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/School-sync emails")
+        self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/N School sync")
         self.claude("running", prompt="yes")
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/School-sync emails")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/N School sync")
         f = self.state_fields()
         self.assertEqual(f["rename_for"], "Costs on top of my $5")
         self.assertNotIn("seen_custom", f)
@@ -905,26 +1050,26 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         for p in DRIFT:
             self.claude("running", prompt=p)
         f = self.state_fields()
-        self.assertTrue(f["retitle_raw"].startswith(DRIFT[0]))
+        self.assertTrue(f["retitle_raw"].endswith(DRIFT[2] + GUESS))
         self.assertEqual(f["retitle_prev"], "C Fix websocket")
         deadline = time.monotonic() + 5
         while not any(c.startswith("JUDGE") for c in self.calls()) and time.monotonic() < deadline:
             time.sleep(.02)
-        self.assertTrue(any(c.startswith("JUDGE C Fix websocket | lowk can") for c in self.calls()), self.calls())
+        self.assertTrue(any(c.startswith("JUDGE C Fix websocket | First message: the websocket") for c in self.calls()), self.calls())
         # The old label stays up while the judge is out: no raw flash.
         self.assertEqual(self.window()["@agent_summary"], "project/C Fix websocket")
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
         (self.cond / "block").unlink()
-        self.assertEqual(self.summary_after("project/N lowk can"), "project/N lowk can")
+        self.assertEqual(self.summary_after("project/N invoice footers"), "project/N invoice footers")
         n = len(self.calls())
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/N lowk can")
-        self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/N lowk can")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/N invoice footers")
+        self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/N invoice footers")
         self.assertEqual(len(self.calls()), n)
 
-    def test_raw_label_gets_plain_condense(self):
+    def test_raw_label_is_never_one_to_keep(self):
         # The condenser is failing, so the tab shows a RAW stand-in
         # (@agent_summary_cond unset). A retitle must not hand that to the
-        # judge's "keep it if it's the same work": no retitle_prev, plain prompt.
+        # judge to keep: no retitle_prev, it just names the tab.
         (self.cond / "plainfail").touch()
         self.ai("Fix websocket reconnect bug")
         self.claude("running", prompt=ON_TOPIC[0])
@@ -937,10 +1082,10 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.assertIn("retitle_raw", f)
         self.assertNotIn("retitle_prev", f)
         deadline = time.monotonic() + 20   # detached condenser; generous under a loaded machine
-        while not any(c.startswith("lowk can") for c in self.calls()) and time.monotonic() < deadline:
+        while not any(c.startswith("JUDGE  | First message: ") for c in self.calls()) and time.monotonic() < deadline:
             time.sleep(.02)
-        self.assertTrue(any(c.startswith("lowk can") for c in self.calls()), self.calls())
-        self.assertFalse([c for c in self.calls() if c.startswith("JUDGE")])
+        self.assertTrue(any(c.startswith("JUDGE  | First message: ") for c in self.calls()), self.calls())
+        self.assertFalse([c for c in self.calls() if c.startswith("JUDGE ") and not c.startswith("JUDGE  |")])
 
     def test_retitle_prev_stored_sanitized(self):
         self.ai("Fix websocket reconnect bug")
@@ -1007,74 +1152,92 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
                        tool_response=extra.pop("tool_response", {"stdout": "x" * 20000}), **extra)
         return self.hook("heartbeat", sid=self.SID, agent="claude", _env=_env, **payload)
 
-    def test_stated_task_beats_ai_title_verbatim_when_it_fits(self):
-        self.ai("Agent-spawn task brief s-tpr3n6e1fz")
-        self.drift_state(task="Websocket reconnect", task_at="5")
-        w = self.claude("done")
-        self.assertEqual(w["@agent_summary"], "project/Websocket reconnect")   # 19 chars: stands in
-        rows = self.wait_rows()
-        self.assertEqual([r[1] for r in rows], ["Websocket reconnect"])         # cached as written
+    def test_a_job_never_replaces_the_label_by_itself(self):
+        # Mack, 2026-12-31: "it should shift only if that big idea changes
+        # substantially". Each new job asks the judge; the label is its answer.
+        self.ai("Fix websocket reconnect bug")
+        self.claude("running", prompt=ON_TOPIC[0])
+        self.assertEqual(self.summary_after("project/C Fix websocket"), "project/C Fix websocket")
         time.sleep(.2)
-        self.assertEqual(self.calls(), [])
-        self.assertEqual(self.window()["@agent_summary_cond"], "1")
-
-    def test_long_stated_task_is_condensed_without_a_flash(self):
-        self.set_label("project/Old label")
-        self.drift_state(task="title generation rework (child) + settle-recommendation rule draft", task_at="5")
-        (self.cond / "block").touch()
-        w = self.claude("done")
-        self.assertEqual(w["@agent_summary"], "project/Old label")   # a condensed label stays up
-        self.wait_for("calls")
-        (self.cond / "block").unlink()
-        self.assertEqual(self.summary_after("project/T title generation"), "project/T title generation")
-        self.assertEqual(self.calls(), ["TASK title generation rework (child) + settle-recommendation rule draft"])
-        self.assertEqual(self.budgets(), ["task 20"])
-        # Cached: the next title event repaints it with no call.
-        self.set_label("project/something else")
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/T title generation")
-        self.assertEqual(len(self.calls()), 1)
-
-    def test_task_and_retitle_by_recency(self):
-        # A retitle that fired after the task (Mack moved the conversation on) wins...
-        self.drift_state(task="Websocket reconnect", task_at="100",
-                         retitle_raw="port the watcher to rust", retitle_prev="Websocket reconnect")
-        (self.drift_dir / self.SID).write_text((self.drift_dir / self.SID).read_text()
-                                               .replace("retitle_at\t1\n", "retitle_at\t200\n"))
+        for job in ("Phase 2: replay buffer", "Ship build 60"):
+            self.heartbeat('agent-time start "%s"' % job)
+            self.wait_for_call("JUDGE C Fix websocket | ", job)
+            time.sleep(.3)
+            self.assertEqual(self.window()["@agent_summary"], "project/C Fix websocket")
+        self.assertEqual(self.state_fields()["retitle_prev"], "C Fix websocket")
+        # The judge read the whole of it.
+        self.assertIn("Jobs the agent took on, oldest first: Phase 2: replay buffer | Ship build 60", self.calls()[-1])
+        # The big thing did change: one new label, repainted from the cache after.
         self.judge("new")
-        self.claude("done")
-        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
-        # ...and a task stated after the retitle wins back.
-        with (self.drift_dir / self.SID).open("a") as f:
-            f.write("task\tRust watcher port\ntask_at\t300\n")
-        self.claude("done")
-        self.assertEqual(self.summary_after("project/Rust watcher port"), "project/Rust watcher port")
+        self.heartbeat('agent-time start "Invoice pdf"')
+        self.assertEqual(self.summary_after("project/N the websocket"), "project/N the websocket")
+        n = len(self.calls())
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/N the websocket")
+        self.assertEqual(len(self.calls()), n)
 
-    def test_user_rename_beats_stated_task(self):
-        self.drift_state(task="Websocket reconnect", task_at="999999999999")
+    def test_nothing_is_painted_while_the_judge_is_out(self):
+        self.claude("running", prompt="yes")
+        self.set_label("project/Old label")
+        self.judge("new")
+        (self.cond / "block").touch()
+        self.heartbeat('agent-time start "title generation rework (child) + settle rule draft"')
+        self.wait_for("calls")
+        self.assertEqual(self.window()["@agent_summary"], "project/Old label")
+        (self.cond / "block").unlink()
+        self.assertEqual(self.summary_after("project/N title generation"), "project/N title generation")
+        self.assertEqual(self.budgets()[-1], "judge 20")
+
+    def test_upgrade_renames_nothing(self):
+        # A state of the version that titled a tab by its stated task.
+        self.ai("Fix websocket reconnect bug")
+        self.set_label("project/Ship build 60")
+        self.drift_state(task="Ship build 60", task_at="100")
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/Ship build 60")
+        self.claude("running", prompt="yes")
+        self.wait_for_call("JUDGE Ship build 60 | ", "Ship build 60")
+        time.sleep(.3)
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/Ship build 60")
+        self.assertNotIn("task", self.state_fields())
+        # One a later retitle had replaced did not title it.
+        self.drift_state(task="Ship build 60", task_at="0", retitle_raw="port the watcher", retitle_prev="Watcher port")
+        self.claude("done")
+        self.assertEqual(self.summary_after("project/Watcher port"), "project/Watcher port")
+
+    def test_job_words_stand_in_while_there_is_no_label(self):
+        (self.cond / "plainfail").touch()
+        self.claude("running", prompt=ON_TOPIC[0])
+        self.wait_for("calls")
+        self.judge("bad")
+        (self.cond / "answers").write_text("I cannot label that.")
+        self.heartbeat('agent-time start "Replay buffer"')
+        self.assertEqual(self.summary_after("project/Replay buffer"), "project/Replay buffer")
+        self.assertNotEqual(self.window().get("@agent_summary_cond"), "1")
+
+    def test_a_job_does_not_question_a_rename(self):
         self.rename("invoice-margins")
-        w = self.claude("done")
-        self.assertEqual(w["@agent_summary"], "project/invoice margins")
+        self.claude("running", prompt="yes")
+        self.heartbeat('agent-time start "Websocket reconnect"')
+        self.assertEqual(self.claude("done")["@agent_summary"], "project/invoice margins")
+        self.assertEqual(self.state_fields()["job"], "Websocket reconnect")
+        time.sleep(.3)
+        self.assertEqual(self.calls(), [])
 
     def test_heartbeat_catches_agent_time_start(self):
         self.ai("Agent-spawn task brief")
         self.claude("running", prompt="[task from @w · agent-spawn s-abc] Your task brief is in /x/task.md: read it")
         self.assertIn("v\t1", (self.drift_dir / self.SID).read_text())
-        self.set_label("project/Agent spawn")
         w = self.heartbeat('cd ~/x && agent-time start "Invoice pdf margins" --kind implement --size M')
         self.assertEqual(w["@agent_state"], "running")
-        self.assertEqual(self.summary_after("project/Invoice pdf margins"), "project/Invoice pdf margins")
-        f = self.state_fields()
-        self.assertEqual(f["task"], "Invoice pdf margins")
-        self.assertTrue(f["task_at"].isdigit())
-        # Kept through the next prompt's detector run, and by every title event.
+        self.assertEqual(self.state_fields()["job"], "Invoice pdf margins")
+        self.wait_for_call("JUDGE ", "Invoice pdf margins")
+        # Kept through the next prompt's detector run.
         self.claude("running", prompt="yes")
-        self.assertEqual(self.state_fields()["task"], "Invoice pdf margins")
-        self.assertEqual(self.claude("done")["@agent_summary"], "project/Invoice pdf margins")
-        # A pty run counts too, single quotes too; a new task re-titles.
-        self.claude("running", prompt="yes")
+        self.assertEqual(self.state_fields()["job"], "Invoice pdf margins")
+        # A pty run counts too, single quotes too.
         self.heartbeat(tool="mcp__pty__run",
                        tool_input={"pty": "main", "command": "agent-time start 'Footer overlap' --kind other"})
-        self.assertEqual(self.summary_after("project/Footer overlap"), "project/Footer overlap")
+        self.assertEqual(self.state_fields()["job"], "Footer overlap")
+        self.wait_for_call("JUDGE ", "Invoice pdf margins | Footer overlap")
 
     def test_heartbeat_ignores_what_is_not_the_agents_job(self):
         self.claude("running", prompt=ON_TOPIC[0])
@@ -1121,14 +1284,14 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.real_heartbeat('agent-time start "sweep follow-through: titles, settle rule, sidebar'
                             ' project line" --kind verify --size S 2>&1 | tail -1; sleep 25; tmux'
                             " display -p -t %3 '[#{@agent_summary}]'")
-        self.assertEqual(self.state_fields()["task"],
+        self.assertEqual(self.state_fields()["job"],
                          "sweep follow-through: titles, settle rule, sidebar project line")
         # After a separator, in a subshell, single-quoted, from Bash: all count.
         for cmd, want in (("cd ~/x && agent-time start 'Footer overlap' --kind other", "Footer overlap"),
                           ("(cd ~/x; agent-time start \"Rust watcher port\")", "Rust watcher port"),
                           ("ls\nagent-time start \"Docs pass\" --size S", "Docs pass")):
             self.real_heartbeat(cmd, tool="Bash" if want == "Docs pass" else "mcp__pty__run")
-            self.assertEqual(self.state_fields()["task"], want, cmd)
+            self.assertEqual(self.state_fields()["job"], want, cmd)
 
     def test_quoted_agent_time_start_is_not_a_stated_task(self):
         # Live, 2026-12-08 17:24: the orchestrator spawned a child whose brief,
@@ -1190,9 +1353,13 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
                   prompt="[task from @w · agent-spawn s-abc123] Your task brief is in /x/task.md")
         self.assertEqual(self.summary_after("project/T Sweep invoice"), "project/T Sweep invoice")
         self.assertEqual(self.calls(), ["TASK Sweep: invoice pdf bugs and cleanup"])
-        # The agent's own stated task, later, wins over the spawn's.
+        # The agent's own job, later, is judged against it, told what it was spawned for.
         self.heartbeat('agent-time start "Invoice margins"', _env=env)
-        self.assertEqual(self.summary_after("project/Invoice margins"), "project/Invoice margins")
+        self.wait_for_call("JUDGE T Sweep invoice | First message: Sweep: invoice pdf bugs and cleanup",
+                           "Invoice margins")
+        self.assertNotIn("Agent-spawn", self.calls()[-1])
+        time.sleep(.3)
+        self.assertEqual(self.window()["@agent_summary"], "project/T Sweep invoice")
 
     def test_spawned_child_of_another_harness_uses_its_task(self):
         env = self.spawn_meta("Footer overlap")
@@ -1203,6 +1370,16 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.hook("running", sid="sess-1", agent="copilot", prompt="investigate the websocket reconnect drops",
                   _env={"TMUX": "/fake/owned,12,0", "TMUX_PANE": "%42", "COPILOT_HOOK_DEPTH": "1"})
         self.assertEqual(self.summary_after("project/C investigate the"), "project/C investigate the")
+
+    def test_spawned_codex_child_shows_its_judged_label(self):
+        env = self.spawn_meta("Footer overlap")
+        self.hook("running", prompt="[task from @w] Your task brief is in /x/task.md", _env=env)
+        self.assertEqual(self.summary_after("project/Footer overlap"), "project/Footer overlap")
+        self.drift_state(retitle_raw="First message: port the watcher", retitle_prev="Footer overlap")
+        (self.drift_dir / self.SID).rename(self.drift_dir / "aaaa")
+        self.judge("new")
+        self.hook("done", _env=env)
+        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
 
     def test_invented_words_are_refused(self):
         # The model's label must come from its input: "Kubernetes" was never said.

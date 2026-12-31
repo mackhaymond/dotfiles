@@ -1997,6 +1997,28 @@ grounded() {
     }' 2>/dev/null
 }
 
+# reworded OLD NEW [half]: NEW only says OLD in other words ("Thailand trip" /
+# "Thailand beach trip", "mobile gateway issue" / "mobile gateway"): more than
+# half the words of each are in the other, a plural s aside. Mack finds a tab
+# by its label, so that is never worth a change. Half is not enough ("voice
+# core" and "voice Mac" are two different tabs), except with `half`: while the
+# label is a first guess, one vote changes it, and most of those half matches
+# are synonyms ("Cloudflare transfer" / "Cloudflare migration").
+reworded() {
+    RW_OLD="$1" RW_NEW="$2" RW_HALF="${3:+1}" LC_ALL=C awk '
+    function set(s, a,    i, n, w) {
+        s = tolower(s); gsub(/[^a-z0-9\200-\377]+/, " ", s); n = split(s, w, " "); s = 0
+        for (i = 1; i <= n; i++) { sub(/s$/, "", w[i]); if (w[i] != "" && !(w[i] in a)) { a[w[i]] = 1; s++ } }
+        return s
+    }
+    BEGIN {
+        o = set(ENVIRON["RW_OLD"], A); n = set(ENVIRON["RW_NEW"], B)
+        for (x in A) if (x in B) both++
+        both = both * 2 + ENVIRON["RW_HALF"]
+        exit !(o && n && both > o && both > n)
+    }' 2>/dev/null
+}
+
 agent_cwd() {
     # The hook payload's cwd, falling back to the agent pane's current path,
     # into AGENT_CWD: a variable, not stdout, so a caller pays no subshell of
@@ -2045,27 +2067,24 @@ compose_summary() {
     # this title before; otherwise show "<project>/<raw>" as an interim and
     # condense in a detached child (an LLM call must never block a hook).
     # $2 is extract_summary's tagged "<src>\t<title>" (bare text = final;
-    # retitle is "retitle\t<label>\t<prompts>").
+    # retitle is "retitle\t<label>\t<brief>").
     local win="$1" tagged="$2" payload="$3" proj short src raw prev="" kin
     [ -n "$tagged" ] || return 0
     case "$tagged" in
         *$'\t'*) src="${tagged%%$'\t'*}"; raw="${tagged#*$'\t'}" ;;
         *)       src="final"; raw="$tagged" ;;
     esac
-    # retitle carries "<label on screen when it fired>\t<drifted prompts>".
+    # retitle carries "<label on screen when it fired>\t<the brief>"; no label
+    # when what was on screen was raw words or the placeholder.
     if [ "$src" = retitle ]; then
-        case "$raw" in
-            *$'\t'*) prev="${raw%%$'\t'*}"; raw="${raw#*$'\t'}" ;;
-            *)       src="interim" ;;
-        esac
-        [ -n "$prev" ] || src="interim"
+        prev="${raw%%$'\t'*}"; raw="${raw#*$'\t'}"
     fi
     [ -n "$raw" ] || return 0
     # The condense input, which is also the cache key: a retitle is judged
-    # against the label it may keep, so the same prompts under another label
-    # are a different question.
+    # against the label it may keep, so the same brief under another label is
+    # a different question.
     kin="$raw"
-    [ -z "$prev" ] || kin="retitle"$'\n'"$prev"$'\n'"$raw"
+    [ "$src" != retitle ] || kin="retitle"$'\n'"$prev"$'\n'"$raw"
     [ "$src" != custom ] || kin="custom"$'\n'"$raw"
     [ "$src" != task ] || kin="task"$'\n'"$raw"
     # SUMMARY KEY. The window remembers which condense its label should come
@@ -2099,8 +2118,8 @@ compose_summary() {
         spawn_condense "$win" "$proj" "$raw" "" custom "$key"
         return 0
     fi
-    # A stated task (TASK TITLES: task_seen, spawn_task) is the agent's own
-    # sentence about its job: shown as written when it fits the budget (the
+    # A spawned tab's task (spawn_task) is its parent's own sentence about the
+    # job: shown as written when it fits the budget (the
     # worker checks, no model call), else condensed, keyed apart
     # ("task\n<what>"). Over a label already condensed nothing stands in: the
     # old label stays until the new one is ready, so the tab changes once.
@@ -2131,9 +2150,18 @@ compose_summary() {
     # failing one) the flag never gets set and raw text still shows through.
     # A retitle never paints raw at all: the judge's likeliest answer is "keep
     # the label", which is what is on screen.
-    if [ "$src" != retitle ] &&
+    # Unless there is no label yet and the agent has said what its job is:
+    # those words beat the prompt's first ones if no condenser answers.
+    local stand="$raw"
+    if [ "$src" = retitle ]; then
+        stand=""
+        case "$prev|$raw" in
+            "|"*"$JOBS_ARE"*) stand="${raw#*"$JOBS_ARE"}"; stand="${stand%% || *}"; stand="${stand##* | }" ;;
+        esac
+    fi
+    if [ -n "$stand" ] &&
        [ "$(tmux show-options -wqv -t "$win" @agent_summary_cond 2>/dev/null || true)" != 1 ]; then
-        set_summary "$win" "${proj:+$proj/}$(fit_words "$raw")"
+        set_summary "$win" "${proj:+$proj/}$(fit_words "$stand")"
     fi
     # $src is condensed either way. The agent writes its own title only at the
     # END of the first turn, so gating on `final` meant a whole turn of raw
@@ -2141,11 +2169,12 @@ compose_summary() {
     # from the moment the first message is sent, for one extra call per
     # session (the real title hashes to a different key). The cache read above
     # keeps repeats — and every later turn — free.
-    spawn_condense "$win" "$proj" "$raw" "$prev" "" "$key"
+    [ "$src" = retitle ] || src=""
+    spawn_condense "$win" "$proj" "$raw" "$prev" "$src" "$key"
 }
 
 # spawn_condense WIN PROJ RAW PREV KIND KEY: the detached condense worker (see
-# the condense mode; KIND is "" or custom). KEY (the SUMMARY KEY) is stored
+# the condense mode; KIND is "", custom, task or retitle). KEY (the SUMMARY KEY) is stored
 # on the window in the same tmux call that launches the worker.
 spawn_condense() {
     [ -n "$(ai_exec_bin)" ] || return 0
@@ -2183,10 +2212,10 @@ spawn_condense() {
 #     the prompt's content words with a bag of recent on-topic prompts (pure
 #     lexical, no model call). That is only a PRE-FILTER — same-task
 #     follow-ups often share no words — so when it fires it records the
-#     drifted prompts as `retitle_raw` in ~/.cache/agent-tab/drift/<sid>, the
+#     conversation in short as `retitle_raw` in ~/.cache/agent-tab/drift/<sid>, the
 #     hook records the label then on screen as `retitle_prev`, and the
-#     condenser JUDGES: keep that label, or name the new task (one cached
-#     call per trigger, see the condense mode).
+#     condenser JUDGES: keep that label, or name what the tab is for now (one
+#     cached call per trigger, see the condense mode).
 # The detector is its own file so an offline calibration replay runs the
 # exact same code; its header documents the model and the state format.
 
@@ -2241,8 +2270,8 @@ claude_titles() {
     { IFS= read -r CT_AI; IFS= read -r CT_CUSTOM; IFS= read -r CT_RENAME; } <<<"$out" || true
 }
 
-# agent_titles: claude_titles for claude; for codex (TOPIC DRIFT AND TASK
-# TITLES FOR CODEX, 2026-12-14) CT_AI = threads.name, the model-written
+# agent_titles: claude_titles for claude; for codex (TOPIC DRIFT AND JOBS
+# FOR CODEX, 2026-12-14) CT_AI = threads.name, the model-written
 # thread title (codex writes it once, after the first turn: the ai-title's
 # counterpart), from ~/.codex/state_5.sqlite; CT_CUSTOM stays "" (codex
 # keeps no separate user rename). One sqlite3, memoized the same way.
@@ -2259,21 +2288,24 @@ agent_titles() {
 # drift_read: this session's drift state (format: agent-topic-drift.awk's
 # header) into DR_OK (1 = a state exists), DR_RAW / DR_CUSTOM / DR_PREV
 # (retitle_raw / _custom / _prev), DR_SEEN_CUSTOM, DR_RN_FOR / DR_RN_USER
-# (rename_for / rename_user: user_rename's memo), DR_SEEN_AI, DR_TASK / DR_TASK_AT (task / task_at: the agent's stated job,
-# see task_seen), DR_RT_AT (retitle_at). Builtins only — it runs on every
-# claude event.
+# (rename_for / rename_user: user_rename's memo), DR_SEEN_AI, DR_JOB (the last
+# job the agent said it took on, see task_seen), DR_TASK (a state from before
+# 2026-12-31 only: the `task` that titled the tab, until drift_update's next run
+# turns it into a job). Builtins only — it runs on every claude event.
 drift_read() {
     DR_OK=0; DR_RAW=""; DR_CUSTOM=""; DR_PREV=""; DR_SEEN_CUSTOM=""; DR_SEEN_AI=""
     DR_RN_FOR=""; DR_RN_USER=""
-    DR_TASK=""; DR_TASK_AT=0; DR_RT_AT=0
+    DR_JOB=""; DR_TASK=""
+    local rt_at=0
     { [ -n "$P_SID" ] && [ -f "$DRIFT_DIR/$P_SID" ]; } || return 0
     local k v
     while IFS=$'\t' read -r k v || [ -n "$k" ]; do
         case "$k" in
             v) [ "$v" != 1 ] || DR_OK=1 ;;
-            task) DR_TASK="$v" ;;
-            task_at) if [[ $v =~ ^[0-9]{1,12}$ ]]; then DR_TASK_AT=$((10#$v)); fi ;;
-            retitle_at) if [[ $v =~ ^[0-9]{1,12}$ ]]; then DR_RT_AT=$((10#$v)); fi ;;
+            job) DR_JOB="$v" ;;
+            retitle_at) if [[ $v =~ ^[0-9]{1,12}$ ]]; then rt_at=$((10#$v)); fi ;;
+            task) DR_JOB="$v"; DR_TASK="$v" ;;
+            task_at) if [[ $v =~ ^[0-9]{1,12}$ ]] && [ "$((10#$v))" -lt "$rt_at" ]; then DR_TASK=""; fi ;;
             retitle_raw) DR_RAW="$v" ;;
             retitle_custom) DR_CUSTOM="$v" ;;
             retitle_prev) DR_PREV="$v" ;;
@@ -2329,8 +2361,8 @@ rename_memo() {
     [ -z "$UR_TITLE" ] || printf 'rename_user\t%s\n' "$UR_TITLE"
 }
 
-# drift_update (running, claude): feed this prompt to the detector and replace
-# the session's state atomically (tmp + mv). Cost on top of the hook: the awk
+# drift_update PAYLOAD [JOB]: feed this prompt (running), or the job the agent
+# just took on (task_seen), to the detector and replace the session's state atomically (tmp + mv). Cost on top of the hook: the awk
 # and the mv (claude_fields' jq replaces reads extract_summary made anyway);
 # once per new custom title, user_rename's grep|jq; and only on a prompt that
 # fires a retitle, one tmux call plus
@@ -2343,6 +2375,7 @@ rename_memo() {
 # any failure leaves the old state (or none) in place — never the hook's
 # state write.
 drift_update() {
+    local payload="$1" job="${2:-}" spawn=""
     { [ "$agent" = claude ] || [ "$agent" = codex ]; } || return 0
     { [ -n "$JQ" ] && [ -n "$payload" ] && [ -r "$DRIFT_AWK" ]; } || return 0
     claude_fields "$payload"
@@ -2354,6 +2387,7 @@ drift_update() {
     user_rename
     local f="$DRIFT_DIR/$P_SID" in=/dev/null tmp now verdict="" prev none="" every="" ab=/usr/bin/awk
     [ -n "$UR_TITLE" ] || none=1
+    ! spawn_task || spawn="$SP_TASK"
     [ -x "$ab" ] || ab="awk"
     [ -d "$DRIFT_DIR" ] || mkdir -p "$DRIFT_DIR" 2>/dev/null || return 0
     tmp="$f.tmp.$$"
@@ -2362,11 +2396,12 @@ drift_update() {
     while :; do
         verdict=$(LC_ALL=C DRIFT_PROMPT="$P_PROMPT" DRIFT_TITLE="${UR_TITLE:-${CT_AI:-$P_STITLE}}" \
             DRIFT_CUSTOM="$UR_TITLE" DRIFT_AI="$CT_AI" DRIFT_NO_RENAME="$none" \
+            DRIFT_JOB="$job" DRIFT_SPAWN="$spawn" \
             "$ab" -v now="$now" -v state_out="$tmp" -v check_every="$every" -f "$DRIFT_AWK" "$in" 2>/dev/null) \
             || { verdict=""; rm -f "$tmp" 2>/dev/null || true; }
         # A regular check needs a label to question. With none yet (the
-        # condenser is down: the tab shows raw words) its prompts would only
-        # push aside a better title, so this prompt is counted without one.
+        # condenser is down: the tab shows raw words) it could only push aside
+        # a better title, so this prompt is counted without one.
         [ -z "$every" ] || break
         case "$verdict" in *"RETITLE check"*) ;; *) break ;; esac
         [ "$(tmux show-options -wqv -t "$win" @agent_summary_cond 2>/dev/null || true)" != 1 ] || break
@@ -2402,28 +2437,26 @@ drift_update() {
     fi
 }
 
-# --- task titles: the agent's own words for its job ------------------------
+# --- what the tab is for: jobs and spawn tasks -------------------------------
 #
-# A tab is re-titled only at a title event (a prompt, a finish), and the
-# title is built from what the user typed. Two ways that went wrong
-# (2026-12-08): an agent-spawn child's only prompt is a pointer ("[task from
-# @w · agent-spawn s-…] Your task brief is in …/task.md"), so Claude named
-# it "Agent-spawn task brief" and nine tabs read "<project>/Agent spawn" for
-# their whole run; and a long orchestrator session kept whichever fragment
-# last tripped the drift detector ("CUA Overview Rendering", from three
-# prompts about overview images, hours into a day of unrelated work). The
-# agent says what its job is, in its own words, and that is the title
-# material:
+# The label is a sign on a door: the one BIG THING a tab is for ("voice core",
+# "phone battery"), not the step it is on. Mack, 2026-12-31: the titles
+# "change too frequently" and "they're targeting the wrong thing ... it should
+# shift only if that big idea changes substantially". From 2026-12-08 until
+# then every `agent-time start "<what>"` BECAME the title: a tab that built the
+# phone app for a week was renamed by each of its seven jobs. Now a job is
+# EVIDENCE:
 #   * agent-time start "<what>" — CLAUDE.md asks every agent to describe any
 #     task over a few minutes this way. task_seen catches the call in the
-#     heartbeat (PostToolUse) the call itself fires and records it in the
-#     session's drift state (task, task_at). Claude only (the drift state is).
+#     heartbeat (PostToolUse) the call itself fires and hands it to the
+#     detector, which adds it to the session's jobs and asks the judge
+#     (drift_update, `job`). Claude and codex.
 #   * an agent-spawn child's task (spawn_task): the parent's own name for
-#     the job, in meta.json; any harness.
-# Precedence (extract_summary): a user's rename > the stated task, or a drift
-# retitle that fired after it (Mack moved the conversation on) > an older
-# retitle > the spawn task > the ai-title > the prompt. The title changes
-# only when the agent states a different task: no flicker.
+#     the job, in meta.json; any harness. It titles the child until a job or
+#     a drift asks the judge, and stands for its first message (which is only
+#     agent-spawn's pointer to a brief) in what the judge reads.
+# Precedence (extract_summary): a user's rename > a retitle that fired after it
+# > the spawn task > the ai-title > the prompt.
 
 # spawn_task: SP_TASK = the task agent-spawn gave this child, when this hook
 # runs in one (AGENT_SPAWN_ID in its env, agent-spawn's new-window -e; an
@@ -2451,15 +2484,15 @@ spawn_task() {
 # TASK_PEEK bytes, read by the heartbeat with the read builtin (no fork; ~0.6
 # ms of one-byte reads). A plain tool call ends at the first test below. Only
 # a main-agent Bash / pty run whose command RUNS `agent-time start "<what>"`
-# (or '<what>'; command position, before any heredoc) goes on: <what> becomes the session's task (appended to an
-# existing drift state; none yet = no prompt yet, nothing to title) and the
-# title is re-composed — the forks of any title event, once per stated task.
-# The same task restated changes nothing, unless a retitle fired since (the
-# agent picked its job back up). Values come from the payload's JSON text as
+# (or '<what>'; command position, before any heredoc) goes on: <what> joins the
+# session's jobs (in an existing drift state; none yet = no prompt yet, nothing
+# to title), and the judge is asked whether the label still says what the tab
+# is for — the forks of a prompt's title event, once per job. The same job
+# restated changes nothing. Values come from the payload's JSON text as
 # is: the patterns admit no quote or backslash, so they re-embed safely.
 TASK_PEEK=1536
 task_seen() {
-    local h="$1" pre desc sid tp="" cwd="" now f mini
+    local h="$1" pre desc sid tp="" cwd="" f mini
     # Only what the agent RAN counts: a short command's output (a grep of
     # CLAUDE.md, which quotes `agent-time start "<what>"`) is in the peek too.
     h="${h%%'"tool_response"'*}"
@@ -2498,12 +2531,9 @@ task_seen() {
     P_SID="$sid"
     drift_read
     [ "$DR_OK" = 1 ] || return 0
-    if [ "$DR_TASK" = "$desc" ] && [ "$DR_TASK_AT" -ge "$DR_RT_AT" ]; then
-        return 0
-    fi
-    printf -v now '%(%s)T' -1 2>/dev/null || now=$(now_epoch)
-    printf 'task\t%s\ntask_at\t%s\n' "$desc" "$now" >> "$f" 2>/dev/null || return 0
+    [ "$DR_JOB" != "$desc" ] || return 0
     printf -v mini '{"session_id":"%s","transcript_path":"%s","cwd":"%s"}' "$sid" "$tp" "$cwd"
+    drift_update "$mini" "$desc" || return 0
     compose_summary "$win" "$(extract_summary "$mini")" "$mini"
 }
 
@@ -2513,15 +2543,14 @@ task_seen() {
 # prompt at a longer bound — a user-blessed /rename title (`custom`), which
 # compose_summary shows as written when it fits the title budget and has the
 # condenser shorten when it doesn't, and a drift retitle, emitted as
-# "retitle\t<label on screen when it fired>\t<drifted prompts>" for the
-# condenser to judge. Empty output = no title at all.
+# "retitle\t<label on screen when it fired>\t<the brief>" for the condenser
+# to judge. Empty output = no title at all.
 # A tab is a safe delimiter: sanitize_summary maps tabs to spaces.
 #   claude: Mack's /rename, if there is one, against a drift retitle
 #           by recency: the rename wins unless a retitle fired after it (the
 #           retitle records the custom-title in force when it fired; a
 #           different one now means the user renamed since). Otherwise the
-#           agent's stated task (`task`, TASK TITLES) unless a retitle fired
-#           after it, else the retitle if there is one, else an agent-spawn
+#           retitle if there is one, else an agent-spawn
 #           child's task (`task`), else the latest ai-title, else
 #           session_title, else the turn's prompt. Title lines missing from
 #           the 64KB tail fall back to the drift state's.
@@ -2537,6 +2566,19 @@ task_seen() {
 #           dir; updates.jsonl itself is never read): generated_title, a
 #           user rename (`custom`) when title_is_manual, else the prompt.
 #   copilot, agy: the prompt (COPILOT AND AGY).
+# Pieces of agent-topic-drift.awk's brief.
+JOBS_ARE="Jobs the agent took on, oldest first: "
+FIRST_GUESS="The current label is a first guess"
+# own_label CUSTOM LABEL: LABEL is how compose_summary shows the /rename title
+# CUSTOM: as words, cut to the budget, or shortened by the condenser.
+own_label() {
+    local c w
+    c=$(printf '%s' "$1" | sanitize_summary || true)
+    w=$(custom_words "$c")
+    [ "$w" = "$2" ] || [ "$(fit_words "$w")" = "$2" ] ||
+        [ "$(cached_short_key "$(title_key "custom"$'\n'"$c")")" = "$2" ]
+}
+OWN_LABEL="The user gave the tab its current label himself."
 extract_summary() {
     local payload="$1" title="" src="final" prev=""
     [ -n "$JQ" ] || return 0
@@ -2553,16 +2595,17 @@ extract_summary() {
             local cust="$UR_TITLE" ai="${CT_AI:-$DR_SEEN_AI}"
             if [ -n "$cust" ] && { [ -z "$DR_RAW" ] || [ "$cust" != "$DR_CUSTOM" ]; }; then
                 title="$cust"; src="custom"
-            elif [ -n "$DR_TASK" ] && { [ -z "$DR_RAW" ] || [ "$DR_TASK_AT" -ge "$DR_RT_AT" ]; }; then
-                # The agent's own words for its job, unless Mack moved the
-                # conversation on (a retitle) after the agent said them.
+            elif [ -n "$DR_TASK" ]; then
                 title="$DR_TASK"; src="task"
             elif [ -n "$DR_RAW" ]; then
-                title="$DR_RAW"; src="interim"
+                title="$DR_RAW"; src="retitle"
                 # retitle_prev was sanitized when drift_update stored it; a tab
                 # (only a corrupt file could hold one) would break the format.
                 prev="${DR_PREV//$'\t'/ }"
-                [ -z "$prev" ] || src="retitle"
+                # The judge asks more before it drops a name Mack gave.
+                if [ -n "$cust" ] && [ -n "$prev" ] && own_label "$cust" "$prev"; then
+                    title="$title || $OWN_LABEL"
+                fi
             elif spawn_task; then
                 title="$SP_TASK"; src="task"
             elif [ -n "$ai" ]; then
@@ -2578,9 +2621,8 @@ extract_summary() {
             # is no longer written): threads.name is the model-written thread
             # title (lands after the first turn), threads.title is the first
             # user message — a prompt-grade stand-in, so it condenses like one.
-            # TOPIC DRIFT AND TASK TITLES FOR CODEX (2026-12-14): the same
+            # TOPIC DRIFT AND JOBS FOR CODEX (2026-12-14): the same
             # drift state as claude's (drift_update, task_seen) ranks first -
-            # the agent's stated task unless a retitle fired after it, then
             # the retitle, then a spawned child's task - before the thread's
             # own titles. threads.name is written ONCE (after the first
             # turn), so without this a codex tab kept its first topic all
@@ -2589,12 +2631,11 @@ extract_summary() {
             claude_fields "$payload"
             session_id="$P_SID"
             drift_read
-            if [ -n "$DR_TASK" ] && { [ -z "$DR_RAW" ] || [ "$DR_TASK_AT" -ge "$DR_RT_AT" ]; }; then
+            if [ -n "$DR_TASK" ]; then
                 title="$DR_TASK"; src="task"
             elif [ -n "$DR_RAW" ]; then
-                title="$DR_RAW"; src="interim"
+                title="$DR_RAW"; src="retitle"
                 prev="${DR_PREV//$'\t'/ }"
-                [ -z "$prev" ] || src="retitle"
             elif spawn_task; then
                 title="$SP_TASK"; src="task"
             elif [ -n "$session_id" ] && [ -f "$db" ] && command -v sqlite3 >/dev/null 2>&1; then
@@ -2661,7 +2702,7 @@ extract_summary() {
     # A spawned child of another harness: its prompt, and any title made from
     # it, is agent-spawn's pointer to task.md, never the job. The spawn's task
     # beats all but the user's own rename (claude's chain places it itself).
-    if [ "$agent" != claude ] && [ "$src" != custom ] && spawn_task; then
+    if [ "$agent" != claude ] && [ "$src" != custom ] && [ "$src" != retitle ] && spawn_task; then
         title="$SP_TASK"; src="task"
     fi
 
@@ -2669,11 +2710,10 @@ extract_summary() {
     # condense fails; a prompt is a whole sentence whose first 60 chars can cut
     # off the identifying words the condenser exists to find, so give it room.
     # Display is unaffected — compose_summary trims to the TITLE BUDGET either way.
-    # A task is the agent's sentence about its job: condenser input too.
-    # The judge reads several prompts: all of them (the newest come last, and
-    # say the most), not the first 200 characters.
+    # A task is the parent's sentence about the job: condenser input too.
+    # The judge reads the whole brief (agent-topic-drift.awk caps its parts).
     if [ "$src" = "retitle" ]; then
-        title=$(printf '%s' "$title" | sanitize_summary 1000 || true)
+        title=$(printf '%s' "$title" | sanitize_summary 3000 || true)
     elif [ "$src" = "interim" ] || [ "$src" = "task" ]; then
         title=$(printf '%s' "$title" | sanitize_summary 200 || true)
     else
@@ -3100,13 +3140,12 @@ fi
 
 # Detached condenser (spawned by compose_summary): distill the raw title to
 # its 2-4 identifying words with a one-shot copilot/haiku call, cache it,
-# update the tab. argv: condense <window_id> <project> <raw-title> [<prev>].
-# With <prev> (a topic-drift retitle: <raw-title> is the drifted prompts,
-# <prev> the label on screen when it fired) the model JUDGES instead: the
-# label back unchanged if the prompts are still the same work, a new label
-# only for a clearly different task. The lexical detector fires on plenty of
-# same-task follow-ups that share no words; this call is what rejects them.
-# Cached under the composed input, so it is one call per trigger.
+# update the tab. argv: condense <window_id> <project> <raw-title> <prev> <kind>.
+# <kind> retitle (argv 6): <raw-title> is the brief (the conversation in
+# short, agent-topic-drift.awk's brief()) and <prev> the label on screen when
+# it fired, "" for none worth keeping. The model JUDGES: the label back
+# unchanged unless the big thing the tab is for has been replaced. Cached
+# under the composed input, so it is one call per trigger.
 # <kind> custom (argv 6): a /rename title, shown verbatim when it fits the
 # title budget (no model call), else shortened to fit it. Every new label is
 # held to the budget (TITLE_BUDGET, 32) and to TITLE_WORDS, in the
@@ -3120,9 +3159,9 @@ fi
 if [ "$mode" = "condense" ] || [ "$mode" = "condense-locked" ]; then
     win="${2:-}"; proj="${3:-}"; raw="${4:-}"; prev="${5:-}"; kind="${6:-}"
     { [ -n "$win" ] && [ -n "$raw" ]; } || exit 0
-    case "$kind" in custom|task) prev="" ;; esac
+    [ "$kind" = retitle ] || prev=""
     kin="$raw"   # = compose_summary's
-    [ -z "$prev" ] || kin="retitle"$'\n'"$prev"$'\n'"$raw"
+    [ "$kind" != retitle ] || kin="retitle"$'\n'"$prev"$'\n'"$raw"
     [ "$kind" != custom ] || kin="custom"$'\n'"$raw"
     [ "$kind" != task ] || kin="task"$'\n'"$raw"
     key=$(title_key "$kin")
@@ -3168,7 +3207,7 @@ PYLOCK
             disp="$raw"
             [ "$kind" != custom ] || disp=$(custom_words "$raw")
             if [ "${#disp}" -le "$budget" ]; then
-                # It fits: the user's (or the agent's) own words, no model call.
+                # It fits: the user's (or the parent agent's) own words, no model call.
                 cache_put "$key" "$disp"
                 paint "$disp"
                 exit 0
@@ -3181,28 +3220,51 @@ PYLOCK
             PROMPT="The user named this coding session: $disp
 Shorten it to a tab label of at most $budget characters (1-$TITLE_WORDS words) that keeps its meaning and its most distinctive words. Output 3 options, best first, one per line, each at most $budget characters including spaces - count them, a longer one is thrown away. No numbering, punctuation, quotes, or explanation."
         elif [ "$kind" = task ]; then
-            PROMPT="An AI coding agent describes the job it is working on as: $raw
+            PROMPT="An AI coding agent was given this job: $raw
 Name that job in a tab label of at most $budget characters (2-$TITLE_WORDS words), built from the MOST SPECIFIC, distinctive words of that description: the concrete subject, target, feature, file, or tech. Use its own words or plain short forms of them; never add a name, acronym, or product it does not mention. DROP generic filler (task, work, session, various, stuff, changes, update, improve). Output 3 options, best first, one per line, each at most $budget characters including spaces - count them, a longer one is thrown away. No numbering, punctuation, quotes, or explanation."
-        elif [ -n "$prev" ]; then
-            # A label from a larger budget can't be kept as it is.
-            if [ "${#prev}" -le "$budget" ]; then
-                keep="If it still names the work these messages are about (follow-ups, details, sub-steps, feedback and logistics are the same work), output the label EXACTLY as given and nothing else."
-            else
-                keep="If it still names the work these messages are about, shorten it to at most $budget characters, keeping its most distinctive words."
-            fi
-            PROMPT="Current tab label: $prev
-The user's latest messages: $raw
-
-The messages are oldest first. The user picks this session out of a list by its label. $keep Otherwise (it names something finished or no longer talked about, a passing aside, or a fragment of a sentence), output new 2-$TITLE_WORDS word labels of at most $budget characters for what the session is about now as a whole, not only its last message, built from the MOST SPECIFIC, distinctive words: the concrete subject, target, feature, file, tech, or action unique to it. Keep proper nouns and real names. DROP generic filler (project, code, app, task, session, various, thing, stuff, update, changes, improve, and a bare fix/add/refactor when what it acts on is unnamed). Output 3 options, best first, one per line, each at most $budget characters including spaces - count them, a longer one is thrown away. No numbering, punctuation, quotes, or explanation."
         else
-        PROMPT="From the coding-session title or first message below, output a 2-$TITLE_WORDS word tab label of at most $budget characters, built from the MOST SPECIFIC, distinctive words in it: the concrete subject, target, feature, file, tech, or action unique to THIS task. Keep proper nouns and real names. DROP generic filler (project, code, app, task, session, various, deep, inspection, thing, stuff, update, changes, improve, and a bare fix/add/refactor when what it acts on is unnamed). Someone reading the label should be able to guess the task back. Prefer the unusual identifying word over the category word. Output 3 options, best first, one per line, each at most $budget characters including spaces - count them, a longer one is thrown away. No numbering, punctuation, quotes, or explanation.
+            # A SIGN ON A DOOR. Someone finds a tab among many by its label, so
+            # it names the one big thing the tab is for and stays put; the step
+            # it is on is in the sidebar's second line. Tuned 2026-12-31 on
+            # replayed conversations (docs/agent-tab-indicator.md, "Renames and
+            # topic drift").
+            form="FOR: <what the tab is for, in one phrase>
+and then "
+            if [ "$kind" = retitle ]; then facts="${raw// || /$'\n'}"; else facts="First message or title: $raw"; fi
+            PROMPT="Someone runs many AI agent tabs side by side and finds each one by its label. The label names the BIG THING the tab is for, like a sign on a door: \"invoice export\", \"payroll iPad app\", \"Lisbon trip\", \"kitchen remodel\". It is broad enough to hold the whole conversation, and narrow enough to tell the tab from one on a neighbouring part of the same project. It never names the step, bug, question, request or feature being handled this minute.
 
-Examples of a best option:
-- 'deep inspection of this project docs, I wanna open source it, make sure nothing reads like AI or oddly specific to me' => Open-source docs
-- 'refactor the auth middleware to use JWTs instead of session cookies' => JWT auth refactor
-- 'figure out why the websocket reconnect drops messages under load' => Websocket drops
+Folder (shown before the label, so do not repeat it): ${proj:-none}
+$facts
+"
+            if [ -n "$prev" ]; then
+                PROMPT+="Current tab label: $prev
 
-Title: $raw"
+"
+                # A label from a larger budget can't be kept as it is.
+                if [ "${#prev}" -le "$budget" ]; then
+                    PROMPT+="First say in one phrase what the tab is for as a whole, from its start to now: the first message and the jobs count as much as the latest messages. Then compare the label with that phrase.
+KEEP the label when it names that thing, even if you could word it better: people find the tab by it, so a change costs them. More features, bugs, reviews, releases, follow-ups, questions, errands and side requests under the same big thing are no reason to change it, and neither is one message about something else.
+CHANGE it when it does not name that thing: the tab has moved on to a different subject (a whole new job, or most of the latest messages), or the label names only one step or detail of it, or it is so broad or vague that someone who knows this work would not know which tab it is. If it is said above to be a first guess, also change it when a clearly better name exists. If it is said above that the user gave it himself, change it only for a plainly different subject.
+
+"
+                    form="FOR: <the phrase>
+VERDICT: KEEP or CHANGE
+and then, only after CHANGE, new labels: "
+                else
+                    PROMPT+="If that still names the big thing, shorten it to at most $budget characters, keeping its most distinctive words. Otherwise give it new labels.
+
+"
+                fi
+            else
+                PROMPT+="
+Give the tab its label.
+
+"
+            fi
+            PROMPT+="A label is 2-$TITLE_WORDS words (one only for a name that says it all) and at most $budget characters, uses words from the text above (never a name it does not mention), keeps real names, says the subject rather than the activity, and is still true if the tab goes on with this for a week.
+
+Answer with exactly this, no explanation:
+${form}3 options, best first, one per line, each at most $budget characters including spaces - count them, a longer one is thrown away. No numbering, punctuation or quotes."
         fi
         # ai-exec runs copilot -> codex -> claude (CONDENSE_ORDER) and exits 0
         # if any of them answered; the answer is in -o. The codex flags pass
@@ -3213,9 +3275,12 @@ Title: $raw"
         # and CUA_NOTCH_IGNORE=1 for the same reason. Every leg runs in the
         # empty $WORK, read-only; the prompt goes in on stdin. Capture the exit
         # code explicitly: `|| true` would accept a failed chain.
-        ok=0
         aiexec=$(ai_exec_bin)
-        if [ -n "$aiexec" ] && printf '%s' "$PROMPT" | (
+        # ask: one model call for $PROMPT, the answer into $out.
+        ask() {
+            out=""
+            rm -f "$WORK/out"
+            [ -n "$aiexec" ] && printf '%s' "$PROMPT" | (
                 cd "$WORK" || exit 1
                 unset TMUX TMUX_PANE
                 AI_EXEC_ORDER="$CONDENSE_ORDER" exec ${TO:+"$TO" "$CONDENSE_TIMEOUT"} \
@@ -3223,46 +3288,61 @@ Title: $raw"
                     --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules \
                     --disable hooks -s read-only -o "$WORK/out" \
                     --claude-model "$CONDENSE_CLAUDE_MODEL" --copilot-model "$CONDENSE_MODEL" -
-            ) >/dev/null 2>&1 && [ -s "$WORK/out" ]; then
+            ) >/dev/null 2>&1 && [ -s "$WORK/out" ] || return 1
             out=$(cat "$WORK/out")
-            ok=1
-        fi
-
-        if [ "$ok" = 1 ]; then
-            # `|| true`: with set -e + pipefail, a completion that is empty or
-            # newlines-only makes grep -m1 exit 1 and kills the whole script
-            # here — before the negative cache entry below is written, so
-            # nothing throttles the next attempt and the condenser respawns
-            # in a loop (silently: the child is detached to /dev/null).
-            line=$(printf '%s' "$out" | grep -m1 . | sanitize_summary || true)
-            if [ -n "$prev" ] && [ "${#prev}" -le "$budget" ] && { [ "${line%.}" = "$prev" ] ||
-                [ "$(printf '%s' "${line%.}" | tr '[:upper:]' '[:lower:]')" = \
-                  "$(printf '%s' "$prev" | tr '[:upper:]' '[:lower:]')" ]; }; then
-                # "Same work": keep the label exactly, even one valid_short
-                # would refuse as a new answer (a 5-word raw stand-in) — the
-                # judge kept it, and blanking it would be worse.
-                short="$prev"
-            else
-                # The first option that is a label and fits WHOLE: a cut
-                # label loses the word that said what it was about.
-                short=""
-                while IFS= read -r line; do
-                    [[ ! $line =~ ^([-*•]|[0-9]{1,2}[.\)])[[:space:]]+(.*)$ ]] || line="${BASH_REMATCH[2]}"
-                    if valid_short "$line" "$budget" && grounded "$line" "$prev $raw"; then
-                        short="$line"
-                        break
-                    fi
-                done < <(printf '%s\n' "$out" | grep . | head -6 | sanitize_lines || true)
-                # None does: the first one's words that fit.
-                if [ -z "$short" ]; then
-                    short=$(printf '%s\n' "$out" | grep -m1 . | sanitize_summary | cut -d" " -f1-"$TITLE_WORDS" || true)
-                    short=$(fit_words "$short" "$budget")
-                    valid_short "$short" "$budget" || short=""
-                    [ -z "$short" ] || grounded "$short" "$prev $raw" || short=""
-                fi
-            fi
-        else
+        }
+        # answer: the label $out gives, into $short ("" for none that will do).
+        # `|| true` on every grep: with set -e + pipefail an answer that is
+        # empty or only newlines makes grep exit 1 and kills the script before
+        # the negative cache entry below is written, so nothing throttles the
+        # next attempt and the condenser respawns in a loop (silently: the
+        # child is detached to /dev/null).
+        answer() {
+            local line verdict keepable=""
             short=""
+            [ -z "$prev" ] || [ "${#prev}" -gt "$budget" ] || keepable=1
+            # (A label named from its content opens with FOR: / VERDICT: lines.)
+            verdict=$(printf '%s\n' "$out" | grep -m1 -iE '^[[:space:]*]*VERDICT:' || true)
+            out=$(printf '%s\n' "$out" | grep -viE '^[[:space:]*]*(FOR|VERDICT):' || true)
+            line=$(printf '%s' "$out" | grep -m1 . | sanitize_summary || true)
+            line="${line%.}"
+            if [ -n "$keepable" ] && { [[ ${verdict^^} == *KEEP* ]] || [ "${line,,}" = "${prev,,}" ]; }; then
+                # Keep the label exactly, even one valid_short would refuse
+                # as a new answer (a 5-word /rename).
+                short="$prev"
+                return 0
+            fi
+            # The first option that is a label and fits WHOLE: a cut label
+            # loses the word that said what it was about.
+            while IFS= read -r line; do
+                [[ ! $line =~ ^([-*•]|[0-9]{1,2}[.\)])[[:space:]]+(.*)$ ]] || line="${BASH_REMATCH[2]}"
+                if valid_short "$line" "$budget" && grounded "$line" "$prev $proj $raw"; then
+                    short="$line"
+                    break
+                fi
+            done < <(printf '%s\n' "$out" | grep . | head -6 | sanitize_lines || true)
+            # None does: the first one's words that fit.
+            if [ -z "$short" ]; then
+                short=$(printf '%s\n' "$out" | grep -m1 . | sanitize_summary | cut -d" " -f1-"$TITLE_WORDS" || true)
+                short=$(fit_words "$short" "$budget")
+                valid_short "$short" "$budget" || short=""
+                [ -z "$short" ] || grounded "$short" "$prev $proj $raw" || short=""
+            fi
+            if [ -n "$keepable" ] && [ -n "$short" ] && reworded "$prev" "$short" ${guess:+half}; then short="$prev"; fi
+        }
+        # A SETTLED label (no longer the first guess) goes only on two votes:
+        # the judge is asked again, and one "keep"
+        # (or no usable answer) keeps it. The likeliest verdict costs one call, a
+        # change two.
+        settled=""; guess=""
+        [[ $raw != *"$FIRST_GUESS"* ]] || guess=1
+        [ -z "$prev" ] || [ "${#prev}" -gt "$budget" ] || [ -n "$guess" ] || settled=1
+        short=""
+        ! ask || answer
+        if [ -n "$settled" ] && [ -n "$short" ] && [ "$short" != "$prev" ]; then
+            short=""
+            ! ask || answer
+            [ -n "$short" ] || short="$prev"
         fi
 
         if [ -n "$short" ]; then
@@ -3666,7 +3746,7 @@ if [ "$mode" = "heartbeat" ]; then
             fi
             ;;
     esac
-    # TASK TITLES (task_seen): when nothing above read the payload, peek at
+    # JOBS (task_seen): when nothing above read the payload, peek at
     # its head with the read builtin (no fork) for `agent-time start`.
     if [ "$agent" = claude ] && [ -z "${hb_head+x}" ]; then
         hb_peek=""
@@ -4760,7 +4840,7 @@ case "$mode" in
         [ "$gate_holds" = 2 ] || clear_pending "$win"
         # After the state write (it is what the user is waiting to see),
         # before the summary (which reads what the detector just decided).
-        drift_update || true
+        drift_update "$payload" || true
         compose_summary "$win" "$(extract_summary "$payload")" "$payload"
         ;;
     needs-approval)

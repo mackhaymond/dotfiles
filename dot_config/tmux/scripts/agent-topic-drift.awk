@@ -18,6 +18,8 @@
 # sequence, so every text this writes stays valid UTF-8.
 #   LC_ALL=C DRIFT_PROMPT=<prompt> DRIFT_TITLE=<current title, seeds a fresh
 #   state> [DRIFT_CUSTOM=<latest /rename title>] [DRIFT_AI=<latest ai-title>]
+#   [DRIFT_JOB=<the agent's own words for the job it just took on>]
+#   [DRIFT_SPAWN=<the task agent-spawn gave this tab>]
 #   (DRIFT_CUSTOM: a /rename of Mack's only, never a title Claude Code wrote
 #   by itself) [DRIFT_NO_RENAME=1: the hook looked, there is none]
 #   awk -v now=<epoch> -v state_out=<tmpfile> [-v strikes_needed=3 ...]
@@ -44,18 +46,23 @@
 # previous conversation…'), machine-made turns that are not Mack's goal
 # (agent-spawn task pointers '[task from @…', '[agent-spawn] …' wakes, a
 # subagent's hand-back 'Another Claude session sent a message: …', the
-# harness's 'Stop hook feedback: …'), and anything with fewer than min_words
+# harness's 'Stop hook feedback: …' and '[Request interrupted by user…', the
+# 'catch me up (sent automatically: …' of a tab back from sleep or a snooze), and anything with fewer than min_words
 # content words ("yes", "do it", "lgtm" — most prompts).
 # overlap >= drift_t: on topic — W joins the ring, strikes and candidates
 # reset. Below: a strike, +1 more if the drifted prompt has a pivot phrase
-# ("switching gears" & co.), and the prompt is kept as a candidate. Enough
-# strikes, past the first substantive turn and outside the cooldown, fire a
-# retitle: retitle_raw = the candidates joined, the ring restarts from their
-# words. And every `check_every` (4) substantive prompts, on topic or not and
-# at most one per cooldown, the REGULAR CHECK fires one too, its retitle_raw the
-# last 6 prompts: overlap with a bag that moves along with the conversation
-# never notices a slow walk away from the label, nor a label that was bad from
-# the start. A tab Mack renamed gets no regular check.
+# ("switching gears" & co.), and the prompt's words are kept as a candidate.
+# Enough strikes, past the first substantive turn and outside the cooldown,
+# fire a retitle and the ring restarts from the candidates' words. And every
+# `check_every` (4) substantive prompts, on topic or not and at most one per
+# cooldown, the REGULAR CHECK fires one too: overlap with a bag that moves
+# along with the conversation never notices a slow walk away from the label,
+# nor a label that was bad from the start. A tab Mack renamed gets no regular check. A new job (DRIFT_JOB, a
+# run with no prompt) fires one as well, whatever the cooldown: it is the best
+# evidence there is of what the tab is for. Over a rename it is only noted.
+# Every retitle hands the judge the same BRIEF, the whole conversation in short
+# and not just what set it off: the label names the big thing the tab is for,
+# and the latest messages alone can't say whether that has changed.
 #
 # State file: line-oriented "key<TAB>value", first line "v<TAB>1". A missing
 # header reads as a fresh state; unparseable lines are dropped.
@@ -63,23 +70,30 @@
 #   drift_at                          when a DRIFT last fired: its cooldown, so
 #                                     a regular check never holds one back
 #   since                             substantive prompts since the last retitle
+#   asked                             how often the judge was asked: the
+#                                     label is a first guess for the first two
 #   recent <text>                     the last 6 of them, oldest first
 #   seen_custom                       the /rename title last seen
 #   seen_ai                           the ai-title last seen (the transcript's
 #                                     title lines can fall out of the hook's
 #                                     64KB tail; this is the fallback)
-#   retitle_raw                       prompt-grade text for the condenser
+#   retitle_raw                       THE BRIEF the condenser judges the label
+#                                     by (see brief(): how the conversation
+#                                     began, its jobs, its latest messages)
 #   retitle_custom                    /rename title in force when it fired
 #   retitle_prev                      label shown when retitle fired; appended
 #                                     by the HOOK after a RETITLE verdict,
 #                                     carried through here, cleared on the next
-#   task  task_at                     the agent's own words for its current
-#                                     job (`agent-time start "<what>"`) and
-#                                     when it said them; appended by the
-#                                     HOOK's heartbeat (task_seen), carried
-#                                     through here untouched
+#   first <text>                      the conversation's first substantive
+#                                     prompt (a spawned tab: its spawn task)
+#   job   <text>                      the jobs the agent said it took on
+#                                     (`agent-time start "<what>"`, DRIFT_JOB):
+#                                     the first and the last 5, oldest first.
+#                                     A state from before 2026-12-31 has one
+#                                     `task` instead (and its `task_at`), read
+#                                     as a job and judged at once
 #   bag   <words>                     one per ring slot, oldest first
-#   cand  <words><TAB><text>          drifted prompts since the last on-topic
+#   cand  <words>                     drifted prompts since the last on-topic
 
 function trim(s) {
     gsub(/^[ ]+/, "", s); gsub(/[ ]+$/, "", s)
@@ -176,18 +190,18 @@ function ring_reset(w) {
 }
 
 function cands_reset() {
-    split("", CW); split("", CT); NC = 0
+    split("", CW); NC = 0
 }
 
-function cand_push(w, t,    i) {
-    CW[++NC] = w; CT[NC] = t
+function cand_push(w,    i) {
+    CW[++NC] = w
     while (NC > 3) {
-        for (i = 1; i < NC; i++) { CW[i] = CW[i + 1]; CT[i] = CT[i + 1] }
-        delete CW[NC]; delete CT[NC]; NC--
+        for (i = 1; i < NC; i++) CW[i] = CW[i + 1]
+        delete CW[NC]; NC--
     }
 }
 
-# The last 6 substantive prompts, oldest first: what the regular check shows.
+# The last 6 substantive prompts, oldest first, for the brief.
 function recent_push(t,    i) {
     if (t == "") return
     RT[++NR_] = t
@@ -197,9 +211,43 @@ function recent_push(t,    i) {
     }
 }
 
-# Hand `raw` to the judge. The hook appends the label on screen.
-function retitle(raw) {
-    retitle_raw = raw
+# A job, unless it is the last one said again. Keeps the first and the last 5:
+# what the tab was made for, and what it does now.
+function job_push(t,    i) {
+    if (t == "" || (NJ && JB[NJ] == t)) return 0
+    JB[++NJ] = t
+    while (NJ > 6) {
+        for (i = 2; i < NJ; i++) JB[i] = JB[i + 1]
+        delete JB[NJ]; NJ--
+    }
+    return 1
+}
+
+# The conversation in short, one line: what the judge reads (the condense
+# worker breaks it into lines at " || ").
+function brief(    i, s) {
+    s = ""
+    if (first != "") s = "First message: " cut(first, 300)
+    # (A spawned tab's ai-title is made from agent-spawn's pointer.)
+    if (seen_ai != "" && spawn == "") s = s (s == "" ? "" : " || ") "Title given at the start: " cut(seen_ai, 80)
+    if (NJ) {
+        s = s (s == "" ? "" : " || ") "Jobs the agent took on, oldest first: "
+        for (i = 1; i <= NJ; i++) s = s (i > 1 ? " | " : "") cut(JB[i], 160)
+    }
+    if (NR_) {
+        s = s (s == "" ? "" : " || ") "The user's latest messages, oldest first: "
+        for (i = 1; i <= NR_; i++) s = s (i > 1 ? " | " : "") RT[i]
+    }
+    return s
+}
+
+# Hand the brief to the judge. The hook appends the label on screen.
+function retitle() {
+    retitle_raw = brief()
+    # The label began as a guess from the first message (or the ai-title, made
+    # from it too), so the first two judges may better it freely. After them
+    # it is settled.
+    if (asked++ < 2 && seen_custom == "") retitle_raw = retitle_raw " || The current label is a first guess, made from the first message alone."
     retitle_at = now
     # The rename in force now. An empty DRIFT_CUSTOM (its line fell out of
     # the hook's tail) is not "none".
@@ -271,11 +319,11 @@ BEGIN {
     NPIV = split(PIVOTS, PIV, /\|/)
 
     ok = 0; bad = 0
-    turns = 0; strikes = 0; retitle_at = 0; drift_at = 0; since = 0
+    turns = 0; strikes = 0; retitle_at = 0; drift_at = 0; since = 0; asked = -1
     seen_custom = ""; seen_ai = ""
     retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
-    task = ""; task_at = 0
-    NBAG = 0; NC = 0; NR_ = 0
+    first = ""
+    NBAG = 0; NC = 0; NR_ = 0; NJ = 0
 }
 
 NR == 1 { if ($0 == "v\t1") ok = 1; else bad = 1; next }
@@ -288,37 +336,44 @@ bad { next }
     else if (k == "retitle_at") retitle_at = int_or0(v)
     else if (k == "drift_at") drift_at = int_or0(v)
     else if (k == "since") since = int_or0(v)
+    else if (k == "asked") asked = int_or0(v)
     else if (k == "recent") recent_push(v)
     else if (k == "seen_custom") seen_custom = v
     else if (k == "seen_ai") seen_ai = v
     else if (k == "retitle_raw") retitle_raw = v
     else if (k == "retitle_custom") retitle_custom = v
     else if (k == "retitle_prev") retitle_prev = v
-    else if (k == "task") task = v
-    else if (k == "task_at") task_at = int_or0(v)
+    else if (k == "first") first = v
+    else if (k == "job") job_push(v)
+    else if (k == "task") { job_push(v); oldtask = 1 }
+    else if (k == "task_at") { if (int_or0(v) < retitle_at) oldtask = 0 }
     else if (k == "bag") { if (v ~ /^[a-z0-9 ]+$/) BAG[++NBAG] = v }
     else if (k == "cand") {
-        j = index(v, "\t")
-        if (j > 1 && substr(v, 1, j - 1) ~ /^[a-z0-9 ]+$/ && NC < 3) {
-            CW[++NC] = substr(v, 1, j - 1); CT[NC] = substr(v, j + 1)
-        }
+        sub(/\t.*/, "", v)   # (before 2026-12-31: words, tab, the prompt)
+        if (v ~ /^[a-z0-9 ]+$/ && NC < 3) CW[++NC] = v
     }
 }
 
 END {
     fresh = !ok
     if (fresh) {
-        turns = 0; strikes = 0; retitle_at = 0; drift_at = 0; since = 0
+        turns = 0; strikes = 0; retitle_at = 0; drift_at = 0; since = 0; asked = -1
         seen_custom = ""; seen_ai = ""
         retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
-        task = ""; task_at = 0
+        first = ""
         split("", BAG); NBAG = 0; cands_reset()
+        split("", JB); NJ = 0
         split("", RT); NR_ = 0
     }
     while (NBAG > keep) ring_shift()
+    # (A state from before `asked`: settled if it was ever judged, or titled
+    # by its task: neither label is a guess from the first message.)
+    if (asked < 0) asked = (retitle_at || oldtask) ? 2 : 0
 
     custom = oneline(ENVIRON["DRIFT_CUSTOM"])
     ai = oneline(ENVIRON["DRIFT_AI"])
+    spawn = clean(ENVIRON["DRIFT_SPAWN"])
+    if (spawn != "") first = cut(spawn, 300)
     if (ai != "") seen_ai = ai
     # The hook looked: no /rename was ever made (an empty DRIFT_CUSTOM alone
     # only says its line is out of the tail).
@@ -340,11 +395,19 @@ END {
     sub(/^(\302\240| )+/, "", p)
     head = utf8_trim(substr(p, 1, max_chars))
 
-    if (p == "" || substr(p, 1, 1) == "<" || substr(p, 1, 1) == "/" || index(p, "[message from @") == 1 \
+    if (ENVIRON["DRIFT_JOB"] != "") {
+        verdict = verdict "job"
+        if (job_push(cut(clean(ENVIRON["DRIFT_JOB"]), 200)) && seen_custom == "") {
+            retitle()
+            verdict = verdict " RETITLE"
+        }
+    } else if (p == "" || substr(p, 1, 1) == "<" || substr(p, 1, 1) == "/" || index(p, "[message from @") == 1 \
         || index(p, "[pause key]") == 1 \
         || index(p, "[task from @") == 1 || index(p, "[agent-spawn] ") == 1 \
         || index(p, "Another Claude session sent a message:") == 1 \
         || index(p, "Stop hook feedback:") == 1 \
+        || index(p, "[Request interrupted by user") == 1 \
+        || index(p, "catch me up (sent automatically:") == 1 \
         || index(p, "This session is being continued from a previous conversation") == 1) {
         verdict = verdict "skip tag"
     } else {
@@ -356,6 +419,8 @@ END {
             turns++
             since++
             recent_push(cut(p, 160))
+            # (Not in a state from before `first`: this is not its first.)
+            if (first == "" && turns == 1) first = cut(p, 300)
             # Bag = union of the ring.
             split("", inbag)
             for (i = 1; i <= NBAG; i++) {
@@ -377,12 +442,10 @@ END {
                 low = tolower(head)
                 for (i = 1; i <= NPIV; i++) if (index(low, PIV[i])) { strikes++; break }
                 if (strikes > strikes_needed + 3) strikes = strikes_needed + 3
-                cand_push(W, cut(p, 200))
+                cand_push(W)
                 verdict = verdict sprintf("drift %.2f strikes=%d", ov, strikes)
                 if (strikes >= strikes_needed && turns >= min_turn && now - drift_at >= cooldown) {
-                    raw = ""
-                    for (i = 1; i <= NC; i++) raw = raw (i > 1 ? " | " : "") CT[i]
-                    retitle(cut(raw, 620))
+                    retitle()
                     drift_at = now
                     split("", BAG); NBAG = 0
                     for (i = 1; i <= NC; i++) ring_push(CW[i])
@@ -396,27 +459,37 @@ END {
             # judge sees the latest ones and the label, whatever the overlap.
             # Never over Mack's own /rename: only real drift questions that.
             if (since >= check_every && turns >= min_turn && now - retitle_at >= cooldown && seen_custom == "") {
-                raw = ""
-                for (i = 1; i <= NR_; i++) raw = raw (i > 1 ? " | " : "") RT[i]
-                retitle(raw)
+                retitle()
                 verdict = verdict " RETITLE check"
             }
         }
     }
 
+    # THE UPGRADE: a state from before 2026-12-31 whose `task` was the tab's
+    # title. A task titles nothing now, so without this the tab would fall
+    # back to an older title: the judge gets the label on screen instead.
+    # (Under a /rename it titled the tab only if a retitle had replaced that.)
+    if (oldtask && verdict !~ /RETITLE/ && \
+        (seen_custom == "" || (retitle_raw != "" && retitle_custom == seen_custom))) {
+        retitle()
+        verdict = verdict " RETITLE"
+    }
+
     if (state_out != "") {
         printf "v\t1\nturns\t%d\nstrikes\t%d\nretitle_at\t%d\n", turns, strikes, retitle_at > state_out
         if (drift_at) printf "drift_at\t%d\n", drift_at > state_out
+        if (asked) printf "asked\t%d\n", asked > state_out
         if (since) printf "since\t%d\n", since > state_out
         if (seen_custom != "") printf "seen_custom\t%s\n", seen_custom > state_out
         if (seen_ai != "") printf "seen_ai\t%s\n", seen_ai > state_out
         if (retitle_raw != "") printf "retitle_raw\t%s\n", retitle_raw > state_out
         if (retitle_custom != "") printf "retitle_custom\t%s\n", retitle_custom > state_out
         if (retitle_prev != "") printf "retitle_prev\t%s\n", retitle_prev > state_out
-        if (task != "") printf "task\t%s\ntask_at\t%d\n", task, task_at > state_out
+        if (first != "") printf "first\t%s\n", first > state_out
+        for (i = 1; i <= NJ; i++) printf "job\t%s\n", JB[i] > state_out
         for (i = 1; i <= NBAG; i++) printf "bag\t%s\n", BAG[i] > state_out
         for (i = 1; i <= NR_; i++) printf "recent\t%s\n", RT[i] > state_out
-        for (i = 1; i <= NC; i++) printf "cand\t%s\t%s\n", CW[i], CT[i] > state_out
+        for (i = 1; i <= NC; i++) printf "cand\t%s\n", CW[i] > state_out
         close(state_out)
     }
     print verdict
