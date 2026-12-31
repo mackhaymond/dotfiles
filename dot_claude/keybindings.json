@@ -6,7 +6,16 @@
       "context": "Chat",
       "bindings": {
         "ctrl+x ctrl+s": null,
-        "ctrl+x s": "chat:sendNow"
+        "ctrl+x s": "chat:sendNow",
+        "shift+tab": null,
+        "ctrl+x m": "chat:cycleMode"
+      }
+    },
+    {
+      "context": "Confirmation",
+      "bindings": {
+        "shift+tab": null,
+        "ctrl+x m": "confirm:cycleMode"
       }
     }
   ]
