@@ -44,7 +44,7 @@ the title never changes from "master". `failed` stays, for its own row.
   within 10 s waits for Enter. ⌃C and ⌃D end nothing there, and should the
   session go all the same, `detach-on-destroy off` leaves his client in tmux.
 - After a tmux restore, `@resurrect-hook-post-restore-all` ends with
-  `master.sh ensure`. Without a restore, the first ⌥W ⌥W creates the tab.
+  `master.sh ensure` (the default server only). Without a restore, the first ⌥W ⌥W creates the tab.
 - `~/.local/state/tmux-master/session` holds the conversation's id, written by
   a SessionStart hook (so `/clear` is followed). No transcript for it, or a
   resume claude refuses: a new conversation, and `log` says so (the old id is in
@@ -73,8 +73,8 @@ Closed FILES are held twice: by the `Read(...)` denials, his included, which
 claude matches against the path as text, and by `master.sh guard` (PreToolUse of
 Read, Grep, Glob), which asks which file it really is: a symlink, another case
 or `/System/Volumes/Data/...` is the same file. It takes the plain `~/` ones of
-the same list, refuses a Grep over a folder that holds one, and refuses
-everything when it cannot check. His denials are read at launch: one he adds
+the same list, refuses a Grep over a folder that holds one and a Glob pattern
+that leaves its folder, and refuses everything it cannot check. His denials are read at launch: one he adds
 later counts from the master's next start.
 
 A rule claude does not know in `permissions` is not ignored: it opens a

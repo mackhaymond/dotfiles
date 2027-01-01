@@ -128,13 +128,14 @@ class Master(unittest.TestCase):
             "permissions": {"allow": ["Bash(git:*)"], "deny": ["Read(~/closed/**)", "mcp__closed"]}}))
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("TMUX", "TMUX_PANE", "MASTER_DIR", "MASTER_SCRIPTS", "CLAUDE_CONFIG_DIR")}
-        sockdir = tempfile.mkdtemp(prefix="mt-", dir="/tmp")
+        sockdir = os.path.realpath(tempfile.mkdtemp(prefix="mt-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, sockdir, True)
         self.state = self.home / ".local" / "state" / "tmux-master"
         self.env.update(TMUX_TMPDIR=sockdir, TERM="xterm-256color", HOME=str(self.home), AGENT_STATE_NOTICE="",
                         XDG_STATE_HOME=str(self.home / ".local" / "state"), LC_ALL="en_US.UTF-8",
                         PATH=f"{bin_}:{self.env.get('PATH', '/usr/bin:/bin')}", AGENT_PAUSE_HOME=str(self.home),
                         AGENT_STATUS_DIR=str(self.tmp / "agent-status"),
+                        RESURRECT_SAVE_ALLOW_SOCKET=f"{sockdir}/tmux-{os.getuid()}/{self.sock}",
                         TMPDIR=str(self.tmp))       # the live watcher's pid file is in the real one
         self.conf = self.tmp / "conf"
         self.conf.mkdir()
@@ -421,7 +422,7 @@ class Master(unittest.TestCase):
         self.until(lambda: len(self.launches()) > 1 or "Enter starts it again" in self.screen(), "nothing after quit")
         if len(self.launches()) == 1:
             self.t("send-keys", "-t", "=master:", "Enter")
-        self.ready(1)
+        self.until(lambda: self.screen().count(f"ready {sid}") == 2, "claude never came up again")
         self.assertEqual(self.launches()[-1][-2:], ["--resume", sid])
         self.assertEqual((self.masters(), self.opt(win, "@agent_summary")), ([win], "master"))
         self.until(lambda: self.opt(win, "@agent_state") == "idle", "no state after the restart")
@@ -489,6 +490,20 @@ class Master(unittest.TestCase):
         # And if the tab goes all the same, he is somewhere, not out of tmux.
         self.t("kill-session", "-t", "=master")
         self.until(lambda: self.at(c)[0] in ("main", "other"), "detached")
+
+    def test_enter_works_after_a_claude_killed_in_raw_mode(self):
+        claude = self.home / ".local/bin/claude"
+        real = claude.read_text()
+        self.stub(claude, "#!/bin/sh\nstty raw -echo\nkill -9 $$\n")
+        self.sh("ensure")
+        self.until(lambda: "Enter starts it again" in self.screen(), "no word")
+        self.stub(claude, real)
+        self.t("send-keys", "-t", "=master:", "Enter")
+        self.ready()
+
+    def test_a_restore_on_another_server_makes_none(self):
+        r = self.sh("ensure", RESURRECT_SAVE_ALLOW_SOCKET="")
+        self.assertEqual((r.returncode, self.masters(), self.launches()), (1, [], []))
 
     def test_his_settings_unreadable_says_so_and_recovers(self):
         his = self.home / ".claude" / "settings.json"
@@ -568,11 +583,18 @@ class Master(unittest.TestCase):
             return subprocess.run(["sh", "-c", cmd], input=json.dumps(p), capture_output=True, text=True, env=self.env).returncode
         h = os.path.realpath(self.home)
         for path in (f"{h}/closed/token", "~/closed/token", f"{h}/CLOSED/Token", f"{h}/link/token", "way", "../closed/token",
-                     f"{h}/closed-not/../closed/token", f"/System/Volumes/Data{h}/closed/token", "/.vol/1/2"):
+                     f"{h}/closed-not/../closed/token", f"/System/Volumes/Data{h}/closed/token", "/.vol/1/2",
+                     f"\n{h}/closed/token", f"{h}/closed/token\n", f"\u00a0{h}/closed/token\ufeff", f"{h}/clo\nsed/token",
+                     f"{h}/nothing-here"):
             self.assertEqual(asked("Read", file_path=path), 2, path)
-        for path in (f"{h}/closed-not/token", f"{h}/nothing-here", "~/.claude/projects/x"):
+        (near / "two  words ü").write_text("x")
+        for path in (f"{h}/closed-not/token", f" {h}/closed-not/token ", f"{h}/closed-not/two  words ü", "~/.claude/projects/x"):
             self.assertEqual(asked("Read", file_path=path), 0, path)
-        self.assertEqual([asked("Grep", pattern="x", path=p) for p in (h, "/", f"{h}/closed", f"{h}/closed-not")], [2, 2, 2, 0])
+        self.assertEqual([asked("Grep", pattern="x", path=p) for p in (h, "/", f"{h}/closed", f"\n{h}/closed", "/System/Volumes/Data",
+                                                                    "/System/Volumes", f"/System/Volumes/Data{h}", f"{h}/closed-not")],
+                         [2] * 7 + [0])
+        self.assertEqual([asked("Glob", pattern=p) for p in (f"{h}/closed/*", "~/closed/*", "../closed/*", f"\n{h}/closed/*", "**/*.md")],
+                         [2, 2, 2, 2, 0])
         self.assertEqual((asked("Grep", pattern="x"), asked("Glob", pattern="*", path=h)), (0, 0))
         (self.state / "settings.json").unlink()
         self.assertEqual(asked("Read", file_path=f"{h}/closed-not/token"), 2)       # nothing to check by

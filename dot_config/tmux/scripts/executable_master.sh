@@ -126,6 +126,14 @@ ensure() {
   mkdir -p "$STATE" || return 1
   CREATED="$(/usr/bin/lockf -k -s -t 5 "$STATE/create.lock" bash "$SELF" make)"
 }
+# on_his_server: the default one, as assistant-restore.sh's guard (and its
+# opt-in for tests). A test server that restores his real snapshot by accident
+# must not resume his master a second time.
+on_his_server() {
+  local sock
+  sock="$(/bin/realpath -q "$(tmux display-message -p '#{socket_path}' 2>/dev/null)")" || return 1
+  [[ "$sock" == "/private/tmp/tmux-$UID/default" || "$sock" == "$(/bin/realpath -q "${RESURRECT_SAVE_ALLOW_SOCKET:-/nowhere}")" ]]
+}
 cmd_make() { find_window >/dev/null || { create && echo 1; }; }
 
 # is_new: made, or first shown by the press that made it, less than NEW s ago.
@@ -215,6 +223,7 @@ claude_here() {
   fg_again $?
   rc=$?
   set +m
+  [[ -t 0 ]] && stty sane   # one that was killed leaves raw mode, in which Enter is no newline
   return $rc
 }
 fg_again() {  # RC
@@ -285,18 +294,27 @@ cmd_started() {
 # what a plain `Read(~/...)` or `Read(~/.../**)` denial closes, by WHICH file it
 # is and not by how it is spelled. Claude matches its rules against the path as
 # text, and one file has many (a symlink, another case, /System/Volumes/Data).
-# Grep is refused over a folder that holds a closed one too.
+# Grep is refused over a folder that holds a closed one too. What cannot be
+# checked as it stands is refused: claude trims a path, so blanks around it and
+# control characters would name another file to it than to this.
 cmd_guard() {
-  local got tool dir path real at closed
+  local got tool dir path pattern real at closed
   refuse() { echo "master: $1" >&2; exit 2; }
   got="$(jq -r --slurpfile s "$STATE/settings.json" '
-      .tool_name, .cwd // "/", (.tool_input.file_path // .tool_input.path // "."),
+      def clean: gsub("^[\\s\\p{Z}\\x{feff}]+|[\\s\\p{Z}\\x{feff}]+$"; "") | if test("\\p{Cc}") then error else . end;
+      .tool_name, .cwd // "/", ((.tool_input.file_path // .tool_input.path // "") | clean | if . == "" then "." else . end),
+      (if .tool_name == "Glob" then .tool_input.pattern // "" | clean else "" end),
       ($s[0].permissions.deny[] | capture("^Read\\(~/(?<p>[^*?\\[]+?)(/\\*\\*)?\\)$").p)' 2>/dev/null)" \
     && [[ -n "$got" ]] || refuse "the path could not be checked"
-  { read -r tool; read -r dir; read -r path; } <<<"$got"
+  { read -r tool; read -r dir; IFS= read -r path; IFS= read -r pattern; } <<<"$got"
   case "$path" in "~" | "~/"*) path="$HOME${path#\~}" ;; /*) ;; *) path="$dir/$path" ;; esac
+  case "$pattern" in /* | "~"* | *..*) refuse "give the folder as path, and a pattern inside it" ;; esac
   [[ "$path" == /.vol/* ]] && refuse "not a path to read by"
-  real="$(/bin/realpath -q "$path" 2>/dev/null)" || exit 0    # no such file: nothing to read
+  real="$(/bin/realpath -q "$path" 2>/dev/null)" || refuse "no such file or folder"
+  # The data volume's root is another file than /, and holds all that / does.
+  [[ "$tool" == Grep ]] && case "$real" in
+    /System | /System/Volumes | /System/Volumes/Data) refuse "search a folder inside it" ;;
+  esac
   while read -r closed; do
     closed="$HOME/$closed"
     [[ -e "$closed" ]] || continue
@@ -310,7 +328,7 @@ cmd_guard() {
       closed="${closed%/*}"
       [[ "$real" -ef "${closed:-/}" ]] && refuse "this folder holds files closed to agents: search a folder inside it"
     done
-  done < <(tail -n +4 <<<"$got")
+  done < <(tail -n +5 <<<"$got")
   exit 0
 }
 
@@ -333,7 +351,7 @@ case "$mode" in
     case "$mode" in
       go) cmd_go "${1:-}" ;;
       show) cmd_go "${1:-}" stay ;;
-      ensure) ensure ;;
+      ensure) on_his_server && ensure ;;
       make) cmd_make ;;
       window) find_window ;;
       run) cmd_run ;;
