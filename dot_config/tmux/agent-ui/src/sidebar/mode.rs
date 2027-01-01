@@ -398,7 +398,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         drop(held);
         assert!(waiter.join().unwrap());
-        assert!(lock_at(&path, Duration::ZERO).is_some());
+        // (Not at once: a child that another test starts just then has a copy
+        // of the dropped file, and with it the lock, until its exec.)
+        assert!(lock_at(&path, Duration::from_secs(2)).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

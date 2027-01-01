@@ -370,20 +370,19 @@ pub fn parse_iso(s: &str) -> Option<f64> {
 /// every window, by id, the server's start (its first client row's
 /// `#{start_time}`) and where each window lives. From the RAW snapshot
 /// (before the sidebar blanks its spaces' homes). An ended turn's cua
-/// linger drives nothing: the library ignores it (contract 3.1). The master
-/// is in it only so that it never reads as a window that is gone:
-/// agent-pause.py leaves it alone.
+/// linger drives nothing: the library ignores it (contract 3.1).
+/// (Not the master: agent-pause.py never pauses it, so no pause names it.)
 pub fn windows(snap: &Snapshot) -> Windows {
-    let rows = || snap.windows.iter().chain(&snap.master);
-    let working = rows().filter(|w| !w.state.is_empty() && !w.rec.v.stopped_for_pause.value).map(|w| w.id.clone()).collect();
-    let exists = rows().map(|w| w.id.clone()).collect();
+    let rows = &snap.windows;
+    let working = rows.iter().filter(|w| !w.state.is_empty() && !w.rec.v.stopped_for_pause.value).map(|w| w.id.clone()).collect();
+    let exists = rows.iter().map(|w| w.id.clone()).collect();
     let server_start = snap.clients.first().and_then(|c| c.status.server_start.trim().parse::<f64>().ok()).filter(|&s| s > 0.0);
     // A hidden session (the stash, `agents`) letters nothing: a parked
     // window's stale `@agent_key` may name another window by now. (A
     // pending space's claude is the exception: listed, lettered.)
     let mut places: HashMap<String, (String, Option<crate::menu::letters::Letter>)> = HashMap::new();
     let seen = |w: &&crate::tmux::Window| !w.space_hidden || w.is_pending();
-    for w in rows().filter(seen).chain(rows().filter(|w| !seen(w))) {
+    for w in rows.iter().filter(seen).chain(rows.iter().filter(|w| !seen(w))) {
         let letter = seen(&w).then(|| crate::menu::letters::parse_key(&w.key)).flatten();
         places.entry(w.id.clone()).or_insert((w.session.clone(), letter));
     }
@@ -641,21 +640,6 @@ mod tests {
     /// Windows `exists`, of which `working` work, on a server of unknown start.
     fn wins(working: &[&str], exists: &[&str]) -> Windows {
         Windows { working: set(working), exists: set(exists), ..Windows::default() }
-    }
-
-    /// The master is no row of the snapshot, yet a pause counts it like any
-    /// agent: working, existing and placed, with no letter.
-    #[test]
-    fn a_pause_sees_the_master() {
-        let mut f = vec![String::new(); crate::tmux::FIELDS.len()];
-        for (k, v) in [("session", "master"), ("index", "1"), ("id", "@9"), ("state", "running"), ("key", "z"), ("space_hidden", "1"), ("master", "1")] {
-            f[crate::tmux::FIELDS.iter().position(|n| *n == k).unwrap_or_else(|| panic!("{k}"))] = v.into();
-        }
-        let snap = Snapshot::parse(&f.join("\x1f"));
-        assert!(snap.windows.is_empty() && snap.master.is_some());
-        let w = windows(&snap);
-        assert_eq!((w.working, w.exists), (set(&["@9"]), set(&["@9"])));
-        assert_eq!(w.places.get("@9"), Some(&("master".to_string(), None)));
     }
 
     fn paused(at: &str, targets: &[(&str, &str)]) -> Paused {

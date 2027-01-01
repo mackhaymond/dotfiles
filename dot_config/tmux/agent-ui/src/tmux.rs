@@ -1376,6 +1376,12 @@ pub(crate) mod tests {
         v.join(&US.to_string())
     }
 
+    /// The tmux format that fills field `name`. (By name: a place counted
+    /// from the end moves with every field added.)
+    fn format_of(name: &str) -> &'static str {
+        FORMATS[FIELDS.iter().position(|f| *f == name).unwrap_or_else(|| panic!("no field {name}"))]
+    }
+
     #[test]
     fn formats_line_up() {
         assert_eq!(FIELDS.len(), FORMATS.len());
@@ -1405,11 +1411,10 @@ pub(crate) mod tests {
         assert!(utf8_ctype_env(env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])).is_empty());
     }
 
-    /// `@agent_master` rides last; exactly "1" is the master.
+    /// Exactly "1" in `@agent_master` is the master.
     #[test]
     fn master_field() {
-        let k = FIELDS.len() - 1;
-        assert_eq!((FIELDS[k], FORMATS[k]), ("master", "#{@agent_master}"));
+        assert_eq!(format_of("master"), "#{@agent_master}");
         for (v, want) in [("1", true), (" 1 ", true), ("", false), ("0", false), ("on", false)] {
             assert_eq!(Window::parse(&row("master", 1, "@9", &[("master", v)])).unwrap().master, want, "{v:?}");
         }
@@ -1483,8 +1488,8 @@ pub(crate) mod tests {
     /// unset ends it); a malformed one is none.
     #[test]
     fn progress_rides_in_the_row() {
-        assert_eq!(FORMATS[FIELDS.iter().position(|f| *f == "progress").unwrap()], "#{@agent_progress}");
-        assert_eq!(FORMATS[FIELDS.iter().position(|f| *f == "turn_start").unwrap()], "#{@agent_turn_start}");
+        assert_eq!(format_of("progress"), "#{@agent_progress}");
+        assert_eq!(format_of("turn_start"), "#{@agent_turn_start}");
         assert!(fmt().ends_with(&progress_tail()));
         let w = |p: &str, ts: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("turn_start", ts)])).unwrap();
         let x = w("42 1000 900 - running tests", "900");
@@ -1499,7 +1504,7 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 11], FORMATS[FIELDS.len() - 11]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!(format_of("progress_eta"), "#{@agent_progress_eta}");
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
@@ -1507,7 +1512,7 @@ pub(crate) mod tests {
         // Its seed mark, `@agent_progress_seed`, rides last but one (before
         // `@agent_settle`) and on the report too: `1` a seed; anything else
         // (unset) a real report.
-        assert_eq!((FIELDS[FIELDS.len() - 9], FORMATS[FIELDS.len() - 9]), ("progress_seed", "#{@agent_progress_seed}"));
+        assert_eq!(format_of("progress_seed"), "#{@agent_progress_seed}");
         let s = |p: &str, seed: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_seed", seed)])).unwrap().progress;
         assert_eq!(s("0 1000 900 -", "1").map(|r| r.seed), Some(true));
         assert_eq!(s("0 1000 900 -", " 1 ").map(|r| r.seed), Some(true));
@@ -1750,7 +1755,7 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 13], FORMATS[FIELDS.len() - 12]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((format_of("kept"), format_of("kept_asked")), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
@@ -1758,9 +1763,9 @@ pub(crate) mod tests {
         // `@agent_settle` rides before `pane_cmds`, trimmed; then, last of
         // all, `@agent_progress_hooked`: true only as "<epoch> <the window's
         // @agent_session_id>".
-        assert_eq!(FORMATS[FIELDS.len() - 8], "#{@agent_settle}");
-        assert_eq!((FIELDS[FIELDS.len() - 7], FORMATS[FIELDS.len() - 7]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
-        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("progress_hooked", "#{@agent_progress_hooked}"));
+        assert_eq!(format_of("settle"), "#{@agent_settle}");
+        assert_eq!(format_of("pane_cmds"), agent_state::tmux::PANE_CMDS);
+        assert_eq!(format_of("progress_hooked"), "#{@agent_progress_hooked}");
         let h = |v: &str, sid: &str| {
             Window::parse(&row("main", 1, "@1", &[("progress_hooked", v), ("session_id", sid)])).unwrap().progress_hooked
         };

@@ -70,12 +70,13 @@ is a write; a cloud agent has none of these limits). All of them hold in
 subagents too.
 
 Closed FILES are held twice: by the `Read(...)` denials, his included, which
-claude matches against the path as text, and by `master.sh guard` (PreToolUse of
-Read, Grep, Glob), which asks which file it really is: a symlink, another case
-or `/System/Volumes/Data/...` is the same file. It takes the plain `~/` ones of
-the same list, refuses a Grep over a folder that holds one and a Glob pattern
-that leaves its folder, and refuses everything it cannot check. His denials are read at launch: one he adds
-later counts from the master's next start.
+claude matches against the path as text, and by `scripts/master-guard.sh`
+(PreToolUse of Read, Grep, Glob), which asks which file it really is: a
+symlink, another case or `/System/Volumes/Data/...` is the same file. It takes
+the plain `~/` ones of the same list, refuses a Grep over a folder that holds
+one and a Glob pattern that leaves its folder, and refuses everything it cannot
+check. His denials are read at launch: one he adds later counts from the
+master's next start.
 
 A rule claude does not know in `permissions` is not ignored: it opens a
 "Settings Warning" dialog at every start, and the tab sits at it. Try an edit

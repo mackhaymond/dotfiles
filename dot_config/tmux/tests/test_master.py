@@ -36,7 +36,7 @@ TMUX = shutil.which("tmux")
 JQ = shutil.which("jq")
 AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
     "~/.cache/agent-state/target/release/agent-status")
-SCRIPTS = ("master.sh", "nav.sh", "closed-tabs.sh", "tab-busy-lib.sh", "kept.sh", "stash.sh", "settle.sh",
+SCRIPTS = ("master.sh", "master-guard.sh", "nav.sh", "closed-tabs.sh", "tab-busy-lib.sh", "kept.sh", "stash.sh", "settle.sh",
            "stash-root-keys.conf", "agent-jump.sh", "agent-tab-indicator.sh", "agent-core-lib.sh",
            "agent-session-lib.sh", "agent-topic-drift.awk", "inbox-view-lib.sh", "inbox-nav.sh")
 COLS, ROWS = 120, 30
@@ -644,13 +644,6 @@ class Master(unittest.TestCase):
             self.sh("next", c, script="agent-jump.sh")
             self.arrives(c, "main", self.b)
 
-    def test_an_older_agent_status_does_not_put_it_back(self):
-        stub = self.home / "old-status"
-        self.stub(stub, "#!/bin/sh\nprintf '0\\t1\\tmaster\\t0\\t@8\\tneeds-you\\t1\\t@8\\tmaster\\n"
-                        "0\\t2\\tmain\\t1\\t@9\\tneeds-you\\t1\\t@9\\tx\\n'\n")
-        out = self.sh("list", script="agent-jump.sh", AGENT_STATUS_BIN=str(stub)).stdout
-        self.assertEqual([l.split("\t")[1] for l in out.splitlines()], ["main"])
-
     def test_the_pause_key_leaves_it_out(self):
         m = load_pause()
         row = lambda w, s: {**{f.lstrip("@"): "" for f in m.PANE_FIELDS}, "pane_id": "%" + w, "window_id": "@" + w,
@@ -720,14 +713,36 @@ class Master(unittest.TestCase):
         self.assertTrue(hook.endswith("master.sh' ensure"), hook)
         subprocess.run(["bash", "-n"], input=hook, text=True, check=True)
 
-    def test_every_hidden_list_has_it(self):
+    def test_every_hidden_list_agrees(self):
+        """Literals on purpose: each is read where a tmux call or a fork would
+        be felt, or in another language. tmux.conf's is the one they copy."""
+        def names(f, pat):
+            m = re.search(pat, (SRC / f).read_text(), re.M)
+            self.assertIsNotNone(m, f"{f}: no {pat}")
+            return set(re.findall(r"[a-z][a-z-]+", m.group(1)))
+        full = set(self.t("show", "-gv", "@space_hidden_sessions").split())
+        self.assertIn("master", full)
+        for f, pat in {
+            "executable_kept.sh": r'^HIDDEN="(.*)"',
+            "executable_agent-refresh.sh": r'^HIDDEN=".*#\{session_name\} \*, (.*) #\{@space_hidden_sessions\}',
+            "../agent-ui/src/sessions/rows.rs": r"^pub const EXCLUDE: .* = \[(.*)\];",
+        }.items():
+            self.assertEqual(names(f, pat), full, f)
+        # The stash, which these two name by itself (HOLD; a tab there is parked already).
+        for f, pat in {
+            "executable_stash.sh": r"""printf '%s\\n' "\$HOLD" (.*)$""",
+            "executable_closed-tabs.sh": r'\[\[ " (.*) " == \*" \$sess "\* \]\]',
+        }.items():
+            self.assertEqual(names(f, pat), full - {"stash"}, f)
+        # Where agents are listed: a pending space's claude is one of them.
         for f, pat in {
             "executable_agent-jump.sh": r'^EXCLUDE="(.*)"', "agent-core-lib.sh": r'^SLOT_EXCLUDE="(.*)"',
-            "executable_kept.sh": r'^HIDDEN="(.*)"', "executable_agent-refresh.sh": r'^HIDDEN="(.*)"',
-            "executable_agent-pause.py": r"^EXCLUDE = \{(.*)\}", "../agent-state/src/publish.rs": r'EXCLUDE: &str = "(.*)"',
+            "../agent-state/src/publish.rs": r'^pub const EXCLUDE: &str = "(.*)"',
         }.items():
-            m = re.search(pat, (SRC / f).read_text(), re.M)
-            self.assertRegex(m.group(1), r"\bmaster\b", f)
+            self.assertEqual(names(f, pat), full - {"pending"}, f)
+        self.assertEqual(load_pause().EXCLUDE, full - {"pending"})
+        # (The master is there as its constant.)
+        self.assertEqual(names("../agent-ui/src/model.rs", r"^pub const HIDDEN: .* = \[(.*)\];"), full - {"pending", "stash", "master"})
 
 
 if __name__ == "__main__":

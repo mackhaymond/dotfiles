@@ -34,7 +34,7 @@
       { "matcher": "Agent|Task",
         "hooks": [ { "type": "command", "command": "jq -e '.tool_input.isolation == null' >/dev/null 2>&1 || { echo 'master: a subagent runs here, never in a worktree or the cloud' >&2; exit 2; }" } ] },
       { "matcher": "Read|Grep|Glob",
-        "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" guard || exit 2" } ] }
+        "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master-guard.sh\" || exit 2" } ] }
     ],
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" started" } ] },

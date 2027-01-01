@@ -16,7 +16,9 @@
 #   master.sh window      print its window id, or exit 1
 #   master.sh command     print the claude command line it would run
 #   internal: run (the window's own process), make (create it, under the lock),
-#             started and guard (claude's SessionStart and PreToolUse hooks)
+#             started (claude's SessionStart hook)
+#
+# What it may not read is master-guard.sh's.
 #
 # Needs $TMUX, like space.sh: a plain `tmux` outside one would reach the
 # default server, whichever the caller meant. From outside, use
@@ -126,6 +128,8 @@ ensure() {
   mkdir -p "$STATE" || return 1
   CREATED="$(/usr/bin/lockf -k -s -t 5 "$STATE/create.lock" bash "$SELF" make)"
 }
+cmd_make() { find_window >/dev/null || { create && echo 1; }; }
+
 # on_his_server: the default one, as assistant-restore.sh's guard (and its
 # opt-in for tests). A test server that restores his real snapshot by accident
 # must not resume his master a second time.
@@ -134,7 +138,6 @@ on_his_server() {
   sock="$(/bin/realpath -q "$(tmux display-message -p '#{socket_path}' 2>/dev/null)")" || return 1
   [[ "$sock" == "/private/tmp/tmux-$UID/default" || "$sock" == "$(/bin/realpath -q "${RESURRECT_SAVE_ALLOW_SOCKET:-/nowhere}")" ]]
 }
-cmd_make() { find_window >/dev/null || { create && echo 1; }; }
 
 # is_new: made, or first shown by the press that made it, less than NEW s ago.
 is_new() {
@@ -290,48 +293,6 @@ cmd_started() {
   exit 0
 }
 
-# guard (PreToolUse hook of Read, Grep and Glob, the event on stdin): refuse
-# what a plain `Read(~/...)` or `Read(~/.../**)` denial closes, by WHICH file it
-# is and not by how it is spelled. Claude matches its rules against the path as
-# text, and one file has many (a symlink, another case, /System/Volumes/Data).
-# Grep is refused over a folder that holds a closed one too. What cannot be
-# checked as it stands is refused: claude trims a path, so blanks around it and
-# control characters would name another file to it than to this.
-cmd_guard() {
-  local got tool dir path pattern real at closed
-  refuse() { echo "master: $1" >&2; exit 2; }
-  got="$(jq -r --slurpfile s "$STATE/settings.json" '
-      def clean: gsub("^[\\s\\p{Z}\\x{feff}]+|[\\s\\p{Z}\\x{feff}]+$"; "") | if test("\\p{Cc}") then error else . end;
-      .tool_name, .cwd // "/", ((.tool_input.file_path // .tool_input.path // "") | clean | if . == "" then "." else . end),
-      (if .tool_name == "Glob" then .tool_input.pattern // "" | clean else "" end),
-      ($s[0].permissions.deny[] | capture("^Read\\(~/(?<p>[^*?\\[]+?)(/\\*\\*)?\\)$").p)' 2>/dev/null)" \
-    && [[ -n "$got" ]] || refuse "the path could not be checked"
-  { read -r tool; read -r dir; IFS= read -r path; IFS= read -r pattern; } <<<"$got"
-  case "$path" in "~" | "~/"*) path="$HOME${path#\~}" ;; /*) ;; *) path="$dir/$path" ;; esac
-  case "$pattern" in /* | "~"* | *..*) refuse "give the folder as path, and a pattern inside it" ;; esac
-  [[ "$path" == /.vol/* ]] && refuse "not a path to read by"
-  real="$(/bin/realpath -q "$path" 2>/dev/null)" || refuse "no such file or folder"
-  # The data volume's root is another file than /, and holds all that / does.
-  [[ "$tool" == Grep ]] && case "$real" in
-    /System | /System/Volumes | /System/Volumes/Data) refuse "search a folder inside it" ;;
-  esac
-  while read -r closed; do
-    closed="$HOME/$closed"
-    [[ -e "$closed" ]] || continue
-    at="$real"
-    while [[ "$at" == /?* ]]; do      # the path and every folder above it
-      [[ "$at" -ef "$closed" ]] && refuse "this path is closed to agents"
-      at="${at%/*}"
-    done
-    [[ "$tool" == Grep ]] || continue
-    while [[ "$closed" == /?* ]]; do
-      closed="${closed%/*}"
-      [[ "$real" -ef "${closed:-/}" ]] && refuse "this folder holds files closed to agents: search a folder inside it"
-    done
-  done < <(tail -n +5 <<<"$got")
-  exit 0
-}
-
 cmd_command() {
   claude_args
   which_conversation
@@ -344,7 +305,6 @@ mode="${1:-}"
 (($#)) && shift
 case "$mode" in
   started) cmd_started ;;
-  guard) cmd_guard ;;
   command) cmd_command ;;
   go | show | ensure | make | window | run)
     [[ -n "${TMUX:-}" ]] || { echo "master.sh: not inside tmux" >&2; exit 1; }

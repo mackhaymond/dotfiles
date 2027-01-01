@@ -213,9 +213,8 @@ list_needs() {
     if awk -F '\t' '$8 != "" && $8 != $5 { f = 1 } END { exit !f }' <<<"$rows"; then
         labels=$(tmux list-windows -a -F "#{window_id}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
     fi
-    awk -F '\t' -v OFS='\t' -v us="$US" -v ex="$EXCLUDE" '
+    awk -F '\t' -v OFS='\t' -v us="$US" '
         FILENAME == ARGV[1] { i = index($0, us); if (i && !(substr($0, 1, i - 1) in lab)) lab[substr($0, 1, i - 1)] = substr($0, i + 1); next }
-        index(ex, " " $3 " ") { next }   # an agent-status older than this list
         {
             label = $9
             if ($8 != "" && $8 != $5 && ($8 in lab)) label = lab[$8]

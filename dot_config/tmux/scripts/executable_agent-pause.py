@@ -132,13 +132,13 @@ RESUME_MSG = (
     "steps you noted, and restart any servers, jobs or subagents you stopped if "
     "you still need them.")
 
-# Sessions that only park or mirror windows (agent-jump.sh's EXCLUDE): a
-# window linked into one of these AND a real session is shown by the real one.
-EXCLUDE = {"agents", "stash", "scratch", "btop-popup", "master"}
 # Mack's master agent (docs/master.md) is no worker: it answers him, in its own
 # session alone. A pause never reaches it, nor would he want it to: he may ask
 # it about the paused ones.
 MASTER = "master"
+# Sessions that only park or mirror windows (agent-jump.sh's EXCLUDE): a
+# window linked into one of these AND a real session is shown by the real one.
+EXCLUDE = {"agents", "stash", "scratch", "btop-popup", MASTER}
 # Claude Code's kernel p_comm is its version ("2.1.170"); see the watcher's
 # AGENT_PAT. Only the fallback for a pane with no session record. An
 # `opencode` pane counts only in a window the watcher or plugin marked

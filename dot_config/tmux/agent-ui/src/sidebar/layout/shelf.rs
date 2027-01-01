@@ -199,8 +199,9 @@ fn hint_room(w: usize) -> usize {
 /// The shelf's lines at `lvl`, top to bottom, and which of them the master's
 /// row goes right above: PARKED, else CLOSED, else the last line (which holds
 /// THE CORNER); SETTLE's header when nothing is under SETTLE (never between
-/// its header and its rows). At least one line (a quiet day's empty one). The last one's words leave the keys hint its cells
-/// (`hint`: no message or warning takes the corner).
+/// its header and its rows). At least one line (a quiet day's empty one). The
+/// last one's words leave the keys hint its cells (`hint`: no message or
+/// warning takes the corner).
 fn lines(view: &ViewModel, sh: &Shelf, cx: Cx, lvl: Level, hint: bool) -> (Vec<Line>, usize) {
     let w = cx.w;
     let mut out: Vec<Line> = Vec::new();

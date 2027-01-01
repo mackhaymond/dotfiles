@@ -5819,9 +5819,9 @@ struct Dock {
     /// the last).
     head: Vec<Row>,
     /// Where in `head` the master's row goes: before this row (its length:
-    /// right above `tail`).
+    /// right above `tail`). The row itself is the caller's to put there.
     master: usize,
-    /// How many of `head`'s last rows are spaces.
+    /// How many rows of `head` right above that place are spaces.
     spaces: usize,
     /// PARKED and the bottom cap.
     tail: Vec<Row>,
@@ -6175,8 +6175,11 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     // Never a gap between cards: they stack, in the zebra.
     let used = |n: &[Row], a: &[Row], g: [bool; 2]| top.len() + n.len() + a.len() + g.iter().filter(|x| **x).count();
     let room = h.saturating_sub(used(&needs, &agents, [gap_needs, gap_agents]) + usize::from(master));
-    let dock = if inboxed { shelf::bottom(view, cx, room, opts.msg.as_deref()) } else { bottom(view, w, room, bar.prefix, opts.msg.as_deref()) };
+    let mut dock = if inboxed { shelf::bottom(view, cx, room, opts.msg.as_deref()) } else { bottom(view, w, room, bar.prefix, opts.msg.as_deref()) };
     let mut spare = room.saturating_sub(dock.len());
+    if master {
+        dock.head.insert(dock.master, master::row(view, cx));
+    }
     // 1. The gap above each section header: AGENTS, NEEDS YOU.
     for (gap, there) in [(&mut gap_agents, !agents.is_empty()), (&mut gap_needs, !top.is_empty())] {
         if there && !*gap && spare > 0 {
@@ -6219,20 +6222,17 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     frame.pinned = pinned.first().zip(pinned.last()).map_or(at..at, |(a, b)| *a..b + 1);
     // Spare rows collect here (what spacing could not use); the dock sits
     // at the bottom.
-    while rows.len() + dock.len() + usize::from(master) < h {
+    while rows.len() + dock.len() < h {
         rows.push(Row::blank(w));
     }
-    let Dock { mut head, spaces, master: before, tail } = dock;
+    let Dock { head, spaces, master: before, tail } = dock;
     let at = rows.len();
-    let under = head.split_off(before);
-    rows.extend(head);
+    // The master's row, or where it would be: right under the spaces.
+    let y = at + before;
     frame.dock = at.min(h)..h;
-    frame.spaces = (rows.len() - spaces).min(h)..rows.len().min(h);
-    if master {
-        frame.master = rows.len().min(h)..(rows.len() + 1).min(h);
-        rows.push(master::row(view, cx));
-    }
-    rows.extend(under);
+    frame.spaces = (y - spaces).min(h)..y.min(h);
+    frame.master = y.min(h)..(y + usize::from(master)).min(h);
+    rows.extend(head);
     let at = rows.len();
     rows.extend(tail);
     rows.truncate(h);

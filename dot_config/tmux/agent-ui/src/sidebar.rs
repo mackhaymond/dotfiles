@@ -599,7 +599,8 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
 /// dock row or chip ([`Target::Session`], [`Target::Pending`]); and
 /// PARKED's chip ([`Target::Stash`]: the stash picker; the shelf's CLOSED
 /// line, [`Target::Restore`], and the master's row, [`Target::Master`],
-/// likewise), which reflows with the dock's caps and, under a compact message, moves to the row's start.
+/// likewise), which reflows with the dock's caps and, under a compact
+/// message, moves to the row's start.
 /// A press on one that only just moved under the pointer does nothing
 /// ([`App::moved_here`]). (Tracked here, not with [`guarded`]'s chips: a
 /// row under the message keeps its times, [`Landed`].)
@@ -1915,13 +1916,6 @@ impl App {
             }
             return;
         }
-        // (A pause's held row may name the master, which is no row of the
-        // snapshot: its own way there.)
-        let master = self.core.snapshot.master.as_ref().map(|w| w.id.clone());
-        let t = match t {
-            Target::Held { win, .. } if Some(&win) == master.as_ref() => Target::Master,
-            t => t,
-        };
         let snap = &self.core.snapshot;
         let moved = match t {
             Target::Go { win, session } | Target::Shell { win, session } | Target::Held { win, session } => {
@@ -1982,7 +1976,7 @@ impl App {
                 Ok(child) => {
                     self.children.push(child);
                     // (A start takes seconds; going there shows by itself.)
-                    if master.is_none() {
+                    if self.core.snapshot.master.is_none() {
                         self.say("starting master…");
                     }
                     Ok(false)
