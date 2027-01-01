@@ -13,6 +13,7 @@ Run with pytest or unittest.
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -273,6 +274,45 @@ class DriftAwkTests(unittest.TestCase):
                 self.state.write_text(body)
                 self.assertEqual("RETITLE" in self.feed("yes", custom="grade-alerts"), judged)
 
+    def test_middle_of_a_long_conversation(self):
+        for i in range(60): self.feed(f"please improve number{i:02d} widget{i:02d} gadget{i:02d} now")
+        past = [l.split("\t")[1] for l in self.state.read_text().splitlines() if l.startswith("past\t")]
+        nums = [int(re.search(r"number(\d+)", x)[1]) for x in past]
+        self.assertLessEqual(len(nums), 6); self.assertGreaterEqual(len(nums), 3)
+        gaps = {b - a for a, b in zip(nums, nums[1:])}
+        self.assertEqual(len(gaps), 1, nums)             # evenly
+        self.assertGreater(nums[0], 0)                   # the first has its own line
+        self.assertGreaterEqual(nums[-1], 40)
+        self.feed("please improve number60 widget60 gadget60 now", now=self.now + 99999)
+        self.assertIn("Messages from in between, spread over the conversation: ", self.get("retitle_raw"))
+
+    def test_asked_for(self):
+        self.feed(ON_TOPIC[0], title="Watcher port")
+        old = os.environ.get("DRIFT_FORCE")
+        os.environ["DRIFT_FORCE"] = "1"
+        try:
+            self.assertIn("RETITLE", self.feed(""))
+            # A /rename in force is not questioned; one drifted from is, and named.
+            self.state.write_text("v\t1\nturns\t9\nretitle_at\t5\nseen_custom\tclass-planning\n")
+            self.assertNotIn("RETITLE", self.feed("", custom="class-planning"))
+            self.state.write_text("v\t1\nturns\t9\nretitle_at\t5\nseen_custom\tclass-planning\n"
+                                  "retitle_raw\told\nretitle_custom\tclass-planning\n")
+            self.assertIn("RETITLE", self.feed("", custom="class-planning"))
+            self.assertIn("A name the user once gave this tab: class planning", self.get("retitle_raw"))
+        finally:
+            if old is None: del os.environ["DRIFT_FORCE"]
+
+    def test_opened_by_a_short_question(self):
+        self.assertEqual(self.feed("who's pinning cpu?"), "skip short 2")
+        self.feed(ON_TOPIC[0])
+        self.assertEqual(self.get("first"), "who's pinning cpu?")
+
+    def test_opened_by_a_paste(self):
+        self.assertEqual(self.feed('<pasted_content id="a1">\nbring back the master agent thread\n</pasted_content>'), "skip tag")
+        self.assertEqual(self.get("first"), "bring back the master agent thread")
+        self.feed("<pasted_content>a later log</pasted_content>")
+        self.assertEqual(self.get("first"), "bring back the master agent thread")
+
     def test_first_message_is_only_ever_the_first(self):
         self.feed(ON_TOPIC[0]); self.feed(ON_TOPIC[1])
         self.assertEqual(self.get("first"), ON_TOPIC[0])
@@ -468,9 +508,13 @@ r=Path(os.environ['FAKE_CONDENSER'])
 p=sys.argv[sys.argv.index('-p')+1] if '-p' in sys.argv else sys.stdin.read()
 def first(t,n): return ' '.join(re.findall(r'[A-Za-z0-9]+',t)[:n])
 m=re.search(r'at most (\d+) characters',p)
-if 'like a sign on a door' in p:
+if ' is proposed instead.' in p:
+    kind='confirm'
+    entry='CONFIRM '+' > '.join(re.findall(r'"([^"]*)"',p.split('It has been labelled ',1)[1])[:2])
+    ans='MISLEADS'
+elif 'like a sign on a door' in p:
     # The judge (a brief, with or without a label to keep) or the plain one.
-    facts=p.split('Folder (shown before the label, so do not repeat it): ',1)[1].split('\n',1)[1]
+    facts=p.split('Folder (shown before the label, so do not repeat it; a label that only says the folder again says nothing): ',1)[1].split('\n',1)[1]
     facts,_,rest=facts.partition('\nCurrent tab label: ')
     prev=rest.split('\n',1)[0]
     facts=' || '.join(l for l in facts.split('\nGive the tab its label.',1)[0].split('\n') if l)
@@ -481,7 +525,8 @@ if 'like a sign on a door' in p:
         if (r/'plainanswer').exists(): ans=(r/'plainanswer').read_text().strip()
     else:
         kind='judge'
-        entry='JUDGE '+prev+' | '+facts
+        facts,pin,_=facts.partition(' || The user pinned this tab: ')
+        entry='JUDGE '+prev+' | '+facts+(' [pinned]' if pin else '')
         mode=(r/'judge').read_text().strip() if (r/'judge').exists() else 'same'
         if not prev: mode='new'
         ans={'same':prev,'same-lower':prev.lower()+'.','bad':'I think this is still the same work.'}.get(mode,'N '+first(re.split(r': | \| ',facts.split(' || The current label is')[0])[-1],2))
@@ -744,7 +789,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.judge("new")
         self.claude("done")
         self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
-        self.assertEqual(self.budgets(), ["plain 20", "judge 20", "judge 20"])   # (a change takes two votes)
+        self.assertEqual(self.budgets(), ["plain 20", "judge 20", "confirm -"])   # (a change gets a second look)
 
     def test_budget_env_override_reaches_the_worker(self):
         self.env["AGENT_TAB_TITLE_BUDGET"] = "12"
@@ -885,7 +930,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.claude("done")
         self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
 
-    def test_settled_label_goes_only_on_two_votes(self):
+    def test_settled_label_gets_a_second_look(self):
         brief = "First message: port the watcher to rust"
         def verdict(*answers):
             (self.cond / "answers").write_text("\0".join(answers))
@@ -893,9 +938,10 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         keep = "FOR: finding spaces\n**VERDICT: KEEP**\n"
         for i, (answers, guess, want, asked) in enumerate((
                 ((keep,), "", "Space detection", 1),
-                ((change, keep), "", "Space detection", 2),
+                ((change, "LEADS"), "", "Space detection", 2),
+                ((change, "It no longer MISLEADS."), "", "Space detection", 2),
                 ((change, "no idea what you mean by that."), "", "Space detection", 2),
-                ((change, change), "", "Rust watcher port", 2),
+                ((change, "**misleads**."), "", "Rust watcher port", 2),
                 ((change,), GUESS, "Rust watcher port", 1),          # a first guess goes on one
                 (("FOR: x\nVERDICT: CHANGE\nSpace detections\n",), "", "Space detection", 1))):   # a rewording
             with self.subTest(i=i):
@@ -908,6 +954,17 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
                 self.assertEqual(self.wait_rows(n + 1)[-1][1], want)
                 self.assertEqual(self.summary_after("project/" + want), "project/" + want)
                 self.assertEqual(len(self.calls()), asked)
+
+    def test_label_never_repeats_the_folder(self):
+        self.drift_state(retitle_raw="First message: port the watcher project list")
+        (self.cond / "answers").write_text("FOR: x\nPROJECT\nProject list\n")
+        self.claude("done")
+        self.assertEqual(self.summary_after("project/Project list"), "project/Project list")
+        self.drift_state(retitle_raw="First message: port the watcher project list again", retitle_prev="Watcher port")
+        (self.cond / "answers").write_text("FOR: x\nVERDICT: CHANGE\nPROJECT\na label far too long to be one here\n")
+        n = len(self.wait_rows(1))
+        self.claude("done")
+        self.assertNotEqual(self.wait_rows(n + 1)[-1][1].lower(), "project")
 
     def test_reworded(self):
         def reworded(old, new, *half):
@@ -1186,6 +1243,44 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         (self.cond / "block").unlink()
         self.assertEqual(self.summary_after("project/N title generation"), "project/N title generation")
         self.assertEqual(self.budgets()[-1], "judge 20")
+
+    def test_recheck_judges_now_and_touches_nothing_else(self):
+        self.ai("Fix websocket reconnect bug")
+        self.set_label("project/Hartree Reply")
+        self.drift_state(first="get my fall mentorship workbook done", asked="2")
+        before = {k: v for k, v in self.window().items() if not k.startswith("@agent_summary")}
+        self.judge("new")
+        self.claude("recheck")
+        self.wait_for_call("CONFIRM Hartree Reply > N Fix websocket")
+        self.assertEqual(self.summary_after("project/N Fix websocket"), "project/N Fix websocket")
+        after = {k: v for k, v in self.window().items() if not k.startswith("@agent_summary")}
+        self.assertEqual(after, before)
+        self.assertNotIn("[pinned]", " ".join(self.calls()))
+        # Again: asked again, though nothing was said since.
+        self.judge("same")
+        n = len(self.calls())
+        time.sleep(1.1)
+        self.claude("recheck")
+        self.wait_for_call("JUDGE N Fix websocket | ")
+        self.assertEqual(len(self.calls()), n + 1)
+        self.assertNotIn("by hand", " ".join(self.calls()))
+
+    def test_recheck_with_nothing_to_judge_by(self):
+        self.set_label("project/Hartree Reply")
+        self.claude("recheck")
+        self.assertEqual(self.summary_after(), "project/Hartree Reply")
+        self.drift_state(turns="0")
+        self.claude("recheck")
+        self.assertEqual(self.summary_after(), "project/Hartree Reply")
+        self.assertEqual(self.calls(), [])
+
+    def test_judge_is_told_a_tab_is_pinned(self):
+        self.set_label("project/Hartree Reply")
+        s = json.loads(self.state.read_text()); s["windows"]["@7"]["@agent_pinned"] = "1798000000"
+        self.state.write_text(json.dumps(s))
+        self.drift_state(first="get my fall mentorship workbook done")
+        self.claude("recheck")
+        self.wait_for_call("JUDGE Hartree Reply | ", "[pinned]")
 
     def test_upgrade_renames_nothing(self):
         # A state of the version that titled a tab by its stated task.

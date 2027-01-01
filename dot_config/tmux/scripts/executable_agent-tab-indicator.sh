@@ -205,6 +205,7 @@
 #                                      which are followed by a new SessionStart,
 #                                      and for a window with @agent_asleep: the
 #                                      sleep's kill, the tab stays the agent)
+#   recheck      by hand              → judge a claude tab's label now
 #   clear-current  focus hook        → attention states → idle once seen;
 #                                      needs-input also stamps @agent_pending
 #                                      so the answered turn resumes as running
@@ -2361,7 +2362,7 @@ rename_memo() {
     [ -z "$UR_TITLE" ] || printf 'rename_user\t%s\n' "$UR_TITLE"
 }
 
-# drift_update PAYLOAD [JOB]: feed this prompt (running), or the job the agent
+# drift_update PAYLOAD [JOB [FORCE]]: feed this prompt (running), or the job the agent
 # just took on (task_seen), to the detector and replace the session's state atomically (tmp + mv). Cost on top of the hook: the awk
 # and the mv (claude_fields' jq replaces reads extract_summary made anyway);
 # once per new custom title, user_rename's grep|jq; and only on a prompt that
@@ -2375,7 +2376,7 @@ rename_memo() {
 # any failure leaves the old state (or none) in place — never the hook's
 # state write.
 drift_update() {
-    local payload="$1" job="${2:-}" spawn=""
+    local payload="$1" job="${2:-}" force="${3:-}" spawn=""
     { [ "$agent" = claude ] || [ "$agent" = codex ]; } || return 0
     { [ -n "$JQ" ] && [ -n "$payload" ] && [ -r "$DRIFT_AWK" ]; } || return 0
     claude_fields "$payload"
@@ -2396,7 +2397,7 @@ drift_update() {
     while :; do
         verdict=$(LC_ALL=C DRIFT_PROMPT="$P_PROMPT" DRIFT_TITLE="${UR_TITLE:-${CT_AI:-$P_STITLE}}" \
             DRIFT_CUSTOM="$UR_TITLE" DRIFT_AI="$CT_AI" DRIFT_NO_RENAME="$none" \
-            DRIFT_JOB="$job" DRIFT_SPAWN="$spawn" \
+            DRIFT_JOB="$job" DRIFT_SPAWN="$spawn" DRIFT_FORCE="$force" \
             "$ab" -v now="$now" -v state_out="$tmp" -v check_every="$every" -f "$DRIFT_AWK" "$in" 2>/dev/null) \
             || { verdict=""; rm -f "$tmp" 2>/dev/null || true; }
         # A regular check needs a label to question. With none yet (the
@@ -2713,7 +2714,7 @@ extract_summary() {
     # A task is the parent's sentence about the job: condenser input too.
     # The judge reads the whole brief (agent-topic-drift.awk caps its parts).
     if [ "$src" = "retitle" ]; then
-        title=$(printf '%s' "$title" | sanitize_summary 3000 || true)
+        title=$(printf '%s' "$title" | sanitize_summary 3600 || true)
     elif [ "$src" = "interim" ] || [ "$src" = "task" ]; then
         title=$(printf '%s' "$title" | sanitize_summary 200 || true)
     else
@@ -3202,6 +3203,7 @@ PYLOCK
         # copilot error (not logged in, out of credit) isn't re-run every turn.
         negative_fresh "$key" && exit 0
         budget=$(title_budget)
+        raw="${raw% || Judged by hand at *}"      # (only there for the key)
 
         if [ "$kind" = custom ] || [ "$kind" = task ]; then
             disp="$raw"
@@ -3233,9 +3235,16 @@ and then "
             if [ "$kind" = retitle ]; then facts="${raw// || /$'\n'}"; else facts="First message or title: $raw"; fi
             PROMPT="Someone runs many AI agent tabs side by side and finds each one by its label. The label names the BIG THING the tab is for, like a sign on a door: \"invoice export\", \"payroll iPad app\", \"Lisbon trip\", \"kitchen remodel\". It is broad enough to hold the whole conversation, and narrow enough to tell the tab from one on a neighbouring part of the same project. It never names the step, bug, question, request or feature being handled this minute.
 
-Folder (shown before the label, so do not repeat it): ${proj:-none}
+Folder (shown before the label, so do not repeat it; a label that only says the folder again says nothing): ${proj:-none}
 $facts
 "
+            # A PINNED TAB is one Mack keeps: "pinned because they are some big
+            # thing". (Read here, not in the key: pinning asks nothing new.)
+            pinned=""
+            [ -z "$(tmux show-options -wqv -t "$win" @agent_pinned 2>/dev/null || true)" ] || pinned="
+The user pinned this tab: they keep it for something large and long-running, such as a role they hold, a job search, a term's classes, a trip or a whole product. Name that whole thing. A single email, draft, form, quote, person, company, address or event handled in it is not it, even when the latest messages are all about that, and a label that names one has to change.
+"
+            PROMPT+="$pinned"
             if [ -n "$prev" ]; then
                 PROMPT+="Current tab label: $prev
 
@@ -3261,7 +3270,7 @@ Give the tab its label.
 
 "
             fi
-            PROMPT+="A label is 2-$TITLE_WORDS words (one only for a name that says it all) and at most $budget characters, uses words from the text above (never a name it does not mention), keeps real names, says the subject rather than the activity, and is still true if the tab goes on with this for a week.
+            PROMPT+="A label is 2-$TITLE_WORDS words (one only for a name that says it all) and at most $budget characters, uses words from the text above (never a name it does not mention), keeps real names, is the name the user once gave the tab if one is said above and still fits the whole, says the subject rather than the activity, and is still true if the tab goes on with this for a week.
 
 Answer with exactly this, no explanation:
 ${form}3 options, best first, one per line, each at most $budget characters including spaces - count them, a longer one is thrown away. No numbering, punctuation or quotes."
@@ -3291,6 +3300,11 @@ ${form}3 options, best first, one per line, each at most $budget characters incl
             ) >/dev/null 2>&1 && [ -s "$WORK/out" ] || return 1
             out=$(cat "$WORK/out")
         }
+        # says_folder LABEL: it only repeats the folder name in front of it.
+        says_folder() {
+            local a="${1//[^[:alnum:]]/}" b="${proj//[^[:alnum:]]/}"
+            [ "${a,,}" = "${b,,}" ]
+        }
         # answer: the label $out gives, into $short ("" for none that will do).
         # `|| true` on every grep: with set -e + pipefail an answer that is
         # empty or only newlines makes grep exit 1 and kills the script before
@@ -3316,7 +3330,7 @@ ${form}3 options, best first, one per line, each at most $budget characters incl
             # loses the word that said what it was about.
             while IFS= read -r line; do
                 [[ ! $line =~ ^([-*•]|[0-9]{1,2}[.\)])[[:space:]]+(.*)$ ]] || line="${BASH_REMATCH[2]}"
-                if valid_short "$line" "$budget" && grounded "$line" "$prev $proj $raw"; then
+                if valid_short "$line" "$budget" && grounded "$line" "$prev $proj $raw" && ! says_folder "$line"; then
                     short="$line"
                     break
                 fi
@@ -3327,22 +3341,30 @@ ${form}3 options, best first, one per line, each at most $budget characters incl
                 short=$(fit_words "$short" "$budget")
                 valid_short "$short" "$budget" || short=""
                 [ -z "$short" ] || grounded "$short" "$prev $proj $raw" || short=""
+                [ -z "$short" ] || ! says_folder "$short" || short=""
             fi
             if [ -n "$keepable" ] && [ -n "$short" ] && reworded "$prev" "$short" ${guess:+half}; then short="$prev"; fi
         }
-        # A SETTLED label (no longer the first guess) goes only on two votes:
-        # the judge is asked again, and one "keep"
-        # (or no usable answer) keeps it. The likeliest verdict costs one call, a
-        # change two.
+        # A SETTLED label (no longer the first guess) takes a second look
+        # before it goes, at the two names themselves: the judge alone swapped
+        # "phone battery" for "mobile battery life" on two votes out of two.
+        # Anything but MISLEADS (no answer too) keeps it. The likeliest
+        # verdict costs one call, a change two.
         settled=""; guess=""
         [[ $raw != *"$FIRST_GUESS"* ]] || guess=1
         [ -z "$prev" ] || [ "${#prev}" -gt "$budget" ] || [ -n "$guess" ] || settled=1
         short=""
         ! ask || answer
         if [ -n "$settled" ] && [ -n "$short" ] && [ "$short" != "$prev" ]; then
-            short=""
-            ! ask || answer
-            [ -n "$short" ] || short="$prev"
+            PROMPT="Someone runs many AI agent tabs side by side and finds each one by its label. This is one of them:
+${raw// || /$'\n'}
+$pinned
+It has been labelled \"$prev\" for a while, and the user knows it by that. \"$short\" is proposed instead.
+Answer LEADS when the user, thinking of what this tab is for as a whole, would still find it under \"$prev\": also when \"$short\" is worded better, more exact or more complete.
+Answer MISLEADS when \"$prev\" names a different subject than what the tab is now for, or only one step, errand, person or item within it.
+Answer with that one word."
+            ask || out=""
+            [[ ${out^^} =~ ^[^A-Z]*MISLEADS ]] || short="$prev"
         fi
 
         if [ -n "$short" ]; then
@@ -5578,6 +5600,17 @@ case "$mode" in
         clear_pending "$win"
         compose_summary "$win" "$(extract_summary "$payload")" "$payload"
         ;;
+    recheck)
+        # Judge this tab's label now (by hand, to run the tabs through new
+        # rules, say). Claude tabs, and only one with a drift state: with no
+        # notes on the conversation there is nothing to judge by. stdin: a
+        # payload with session_id, transcript_path and cwd; TMUX_PANE: the
+        # tab's pane. Its state and everything else about it stay as they are.
+        [ "$agent" = claude ] || exit 0
+        [ -z "$KIDS_SPAWN" ] || export AGENT_SPAWN_ID="$KIDS_SPAWN"
+        drift_update "$payload" "" 1 || true
+        compose_summary "$win" "$(extract_summary "$payload")" "$payload"
+        ;;
     clear)
         # SessionEnd reasons clear/resume are immediately followed by a new
         # SessionStart in the same pane — clearing would just flicker.
@@ -5620,7 +5653,7 @@ case "$mode" in
         kids_now
         ;;
     *)
-        echo "Usage: agent-tab-indicator.sh <idle|running|heartbeat|needs-approval|subagent-stop|failed|done|interrupt|settle|reconcile|clear|clear-current> [claude|codex|opencode|grok|copilot|agy]" >&2
+        echo "Usage: agent-tab-indicator.sh <idle|running|heartbeat|needs-approval|subagent-stop|failed|done|interrupt|settle|recheck|reconcile|clear|clear-current> [claude|codex|opencode|grok|copilot|agy]" >&2
         # exit 0, not 1: codex treats a hook's exit status as a GATE (see the
         # header), so a typo'd mode in hooks.json would block every codex
         # event rather than just failing to paint a tab. A silently inert

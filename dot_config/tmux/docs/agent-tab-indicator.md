@@ -1122,10 +1122,13 @@ ways out, both read on every event:
   `@agent_summary_cond` in the same tmux call, only then) and, if it is a
   *condensed* label, appends it sanitized to the new state as `retitle_prev`.
   A raw stand-in is never recorded: "keep it" would lock it in. What the judge
-  reads is the **brief** (`retitle_raw`, the awk's `brief()`; ≤ ~2.5 KB on one
-  line, ` || ` between its parts): the first message (300 bytes), the ai-title,
-  the jobs the agent took on (the first and the last 5, 160 bytes each) and the
-  last 6 messages. The latest messages alone, which is all it saw until
+  reads is the **brief** (`retitle_raw`, the awk's `brief()`; ≤ ~3.4 KB on one
+  line, ` || ` between its parts): the first message (300 bytes; a short question
+  counts, and so does a paste when it is all there was), the ai-title, a `/rename`
+  the tab drifted from, the jobs the agent took on (the first and the last 5, 160
+  bytes each), up to 6 messages from in between (`past`, 100 bytes each, spread
+  evenly: a tab pinned for months is not its last six errands) and the last 6
+  messages. The latest messages alone, which is all it saw until
   2026-12-31, can't say whether the big thing changed. It answers in three
   parts: `FOR:` one phrase for what the tab is for as a whole, `VERDICT:` KEEP or
   CHANGE of the label against that phrase, then new labels. (Without the phrase
@@ -1136,10 +1139,25 @@ ways out, both read on every event:
   is a name Mack gave. A label over the budget can't be kept as it is, only
   shortened. With no label to keep it just names the tab.
 
+  A **pinned** tab (`@agent_pinned`, read by the worker, so pinning alone asks
+  nothing) is said to be one: Mack pins what is "some big thing", so the label is
+  the role, the job search or the term's classes, never the one email or person
+  in the latest messages. The brief also names what he once called the tab
+  (a /rename it drifted from), and that name wins while it still fits. A label
+  that only repeats the folder is passed over.
+
+  By hand: `agent-tab-indicator.sh recheck claude` with `{session_id,
+  transcript_path, cwd}` on stdin and `TMUX_PANE` set to the tab's pane judges
+  that tab now, asked again even if nothing was said since, and touches nothing
+  of it but `@agent_summary*`. A tab with no drift state is left alone.
+
   Three guards around it. **First guess**: the label begins as a guess from the
   first message, so for the first two judges (`asked`) the brief says so and one
-  vote changes it; that is where most changes happen, minutes in. **Two votes**:
-  after that the label is settled, and a CHANGE is asked again; one "keep" or an
+  vote changes it; that is where most changes happen, minutes in. **The two names**:
+  after that the label is settled, and a CHANGE gets a second question, about the
+  names: would Mack still find the tab under the old one (LEADS), or does it name
+  something else or only a step (MISLEADS)? Anything but MISLEADS keeps it. The
+  judge alone had swapped "phone battery" for "mobile battery life". A "keep" or an
   unusable answer keeps it. **Rewording** (`reworded`): a new label that shares
   more than half its words with the old one, both ways, says the same thing
   ("mobile gateway issue" / "mobile gateway") and never replaces it. Half

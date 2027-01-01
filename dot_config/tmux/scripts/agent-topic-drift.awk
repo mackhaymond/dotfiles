@@ -22,6 +22,7 @@
 #   [DRIFT_SPAWN=<the task agent-spawn gave this tab>]
 #   (DRIFT_CUSTOM: a /rename of Mack's only, never a title Claude Code wrote
 #   by itself) [DRIFT_NO_RENAME=1: the hook looked, there is none]
+#   [DRIFT_FORCE=1: judge the label now, whatever the prompt (recheck)]
 #   awk -v now=<epoch> -v state_out=<tmpfile> [-v strikes_needed=3 ...]
 #       -f agent-topic-drift.awk <state|/dev/null>
 # Text comes through ENVIRON, never -v: -v processes backslash escapes.
@@ -73,13 +74,17 @@
 #   asked                             how often the judge was asked: the
 #                                     label is a first guess for the first two
 #   recent <text>                     the last 6 of them, oldest first
+#   past   <text>                     up to 6 more, spread evenly over all that
+#                                     left `recent` (stride, left: every
+#                                     stride-th of the `left` so far)
 #   seen_custom                       the /rename title last seen
 #   seen_ai                           the ai-title last seen (the transcript's
 #                                     title lines can fall out of the hook's
 #                                     64KB tail; this is the fallback)
 #   retitle_raw                       THE BRIEF the condenser judges the label
 #                                     by (see brief(): how the conversation
-#                                     began, its jobs, its latest messages)
+#                                     began, a /rename it left, its jobs, messages
+#                                     from in between, the latest ones)
 #   retitle_custom                    /rename title in force when it fired
 #   retitle_prev                      label shown when retitle fired; appended
 #                                     by the HOOK after a RETITLE verdict,
@@ -201,6 +206,24 @@ function cand_push(w,    i) {
     }
 }
 
+# A long conversation in few lines: of the messages that leave `recent`, every
+# stride-th is kept; at 7, every other one goes and the stride doubles, so the
+# 6 at most always cover the whole of it evenly.
+function past_push(t,    i, n) {
+    if (stride < 1) stride = 1
+    if (left++ % stride) return
+    PT[++NP] = cut(t, 100)
+    if (NP <= 6) return
+    n = 0
+    for (i = 1; i <= NP; i += 2) PT[++n] = PT[i]
+    while (NP > n) delete PT[NP--]
+    stride *= 2
+}
+# A /rename as words (as the hook's custom_words): a slug's - and _ are spaces.
+function custom_words(t) {
+    if (index(t, " ") == 0) gsub(/[-_]+/, " ", t)
+    return t
+}
 # The last 6 substantive prompts, oldest first, for the brief.
 function recent_push(t,    i) {
     if (t == "") return
@@ -230,9 +253,14 @@ function brief(    i, s) {
     if (first != "") s = "First message: " cut(first, 300)
     # (A spawned tab's ai-title is made from agent-spawn's pointer.)
     if (seen_ai != "" && spawn == "") s = s (s == "" ? "" : " || ") "Title given at the start: " cut(seen_ai, 80)
+    if (seen_custom != "") s = s (s == "" ? "" : " || ") "A name the user once gave this tab: " cut(custom_words(seen_custom), 80)
     if (NJ) {
         s = s (s == "" ? "" : " || ") "Jobs the agent took on, oldest first: "
         for (i = 1; i <= NJ; i++) s = s (i > 1 ? " | " : "") cut(JB[i], 160)
+    }
+    if (NP) {
+        s = s (s == "" ? "" : " || ") "Messages from in between, spread over the conversation: "
+        for (i = 1; i <= NP; i++) s = s (i > 1 ? " | " : "") PT[i]
     }
     if (NR_) {
         s = s (s == "" ? "" : " || ") "The user's latest messages, oldest first: "
@@ -323,7 +351,7 @@ BEGIN {
     seen_custom = ""; seen_ai = ""
     retitle_raw = ""; retitle_custom = ""; retitle_prev = ""
     first = ""
-    NBAG = 0; NC = 0; NR_ = 0; NJ = 0
+    NBAG = 0; NC = 0; NR_ = 0; NJ = 0; NP = 0; stride = 1; left = 0
 }
 
 NR == 1 { if ($0 == "v\t1") ok = 1; else bad = 1; next }
@@ -338,6 +366,9 @@ bad { next }
     else if (k == "since") since = int_or0(v)
     else if (k == "asked") asked = int_or0(v)
     else if (k == "recent") recent_push(v)
+    else if (k == "past") PT[++NP] = v
+    else if (k == "stride") stride = int_or0(v)
+    else if (k == "left") left = int_or0(v)
     else if (k == "seen_custom") seen_custom = v
     else if (k == "seen_ai") seen_ai = v
     else if (k == "retitle_raw") retitle_raw = v
@@ -364,6 +395,7 @@ END {
         split("", BAG); NBAG = 0; cands_reset()
         split("", JB); NJ = 0
         split("", RT); NR_ = 0
+        split("", PT); NP = 0; stride = 1; left = 0
     }
     while (NBAG > keep) ring_shift()
     # (A state from before `asked`: settled if it was ever judged, or titled
@@ -410,14 +442,25 @@ END {
         || index(p, "catch me up (sent automatically:") == 1 \
         || index(p, "This session is being continued from a previous conversation") == 1) {
         verdict = verdict "skip tag"
+        # A conversation opened by nothing but a paste (Kite and the voice
+        # agent send Mack's words that way): that is its first message.
+        if (p == "" && first == "" && turns == 0) {
+            p = ENVIRON["DRIFT_PROMPT"]
+            gsub(/<\/?pasted_content[^>]*>/, " ", p)
+            first = cut(clean(p), 300)
+        }
     } else {
         W = words(head)
         nw = NW
         if (nw < min_words) {
             verdict = verdict "skip short " nw
+            # ("who's pinning cpu?" still says what a tab was opened for.)
+            if (first == "" && turns == 0 && nw >= 2) first = cut(p, 300)
         } else {
             turns++
             since++
+            # (The first message has its own line.)
+            if (NR_ == 6 && RT[1] != cut(first, 160)) past_push(RT[1])
             recent_push(cut(p, 160))
             # (Not in a state from before `first`: this is not its first.)
             if (first == "" && turns == 1) first = cut(p, 300)
@@ -474,6 +517,14 @@ END {
         retitle()
         verdict = verdict " RETITLE"
     }
+    # ASKED FOR (the hook's recheck mode): judge the label now. A /rename still in force is never questioned this way.
+    # Marked with the time: the same brief asked again is a new question.
+    if (ENVIRON["DRIFT_FORCE"] == "1" && !fresh && brief() != "" && \
+        (seen_custom == "" || (retitle_raw != "" && retitle_custom == seen_custom))) {
+        retitle()
+        retitle_raw = retitle_raw " || Judged by hand at " now
+        verdict = verdict " RETITLE"
+    }
 
     if (state_out != "") {
         printf "v\t1\nturns\t%d\nstrikes\t%d\nretitle_at\t%d\n", turns, strikes, retitle_at > state_out
@@ -488,6 +539,8 @@ END {
         if (first != "") printf "first\t%s\n", first > state_out
         for (i = 1; i <= NJ; i++) printf "job\t%s\n", JB[i] > state_out
         for (i = 1; i <= NBAG; i++) printf "bag\t%s\n", BAG[i] > state_out
+        for (i = 1; i <= NP; i++) printf "past\t%s\n", PT[i] > state_out
+        if (left) printf "stride\t%d\nleft\t%d\n", stride, left > state_out
         for (i = 1; i <= NR_; i++) printf "recent\t%s\n", RT[i] > state_out
         for (i = 1; i <= NC; i++) printf "cand\t%s\n", CW[i] > state_out
         close(state_out)
