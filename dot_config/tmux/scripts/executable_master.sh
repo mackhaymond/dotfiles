@@ -199,11 +199,16 @@ write_settings() {
 }
 
 # write_told: what it is told with VOICE: the page, how his voice comes in, and the
-# gateway's own rules for it, which have their one source there. Without them (no
-# gateway, or a slow one) the tab starts all the same.
+# gateway's own rules for it, which have their one source there. When it gives none
+# (slow after a reboot, or not there) the last ones it gave. 1: there never were any.
 write_told() {
-  local rules
-  rules="$(within 2 bun "$HANDS/voice-rules.ts" 2>/dev/null </dev/null)" || { rules=; log "no voice rules from $HANDS"; }
+  local rules last="$STATE/voice-rules"
+  if rules="$(within 2 bun "$HANDS/voice-rules.ts" 2>/dev/null </dev/null)" && [[ -n "$rules" ]]; then
+    printf '%s\n' "$rules" >"$last.$$" && mv "$last.$$" "$last"
+  else
+    log "no voice rules from $HANDS"
+    rules="$(cat "$last" 2>/dev/null)" && [[ -n "$rules" ]] || return 1
+  fi
   { cat "$FILES/instructions.md" "$FILES/voice.md" && printf '\n%s\n' "$rules"; } >"$STATE/voice.md"
 }
 
@@ -269,7 +274,7 @@ enter() {
 }
 
 cmd_run() {
-  local began rc fresh=
+  local began rc fresh= asked=$VOICE
   trap : INT QUIT     # not '': claude would inherit that
   mkdir -p "$DIR" "$STATE" && cd "$DIR" || exit 1
   # No "trust this folder?" here (claude-trust's header), and claude runs an
@@ -277,12 +282,15 @@ cmd_run() {
   command -v claude-trust >/dev/null 2>&1 && claude-trust "$DIR" >/dev/null 2>&1
   export MASTER_SCRIPTS="$HERE"   # where settings.json's hooks find these scripts
   while :; do
+    # Without the rules for it, his voice stays out of this start: with no channel
+    # the gateway has its own process answer him.
+    VOICE=$asked
+    ((VOICE)) && { write_told || VOICE=0; }
     if ! write_settings; then
       printf 'master: no settings for claude: %s or ~/.claude/settings.json cannot be read (the line above says which).\nEnter tries again.\n' "$FILES/settings.json"
       enter
       continue
     fi
-    ((VOICE)) && write_told
     claude_args
     which_conversation $fresh
     fresh=

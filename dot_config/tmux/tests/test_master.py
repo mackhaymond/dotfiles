@@ -838,14 +838,20 @@ class Master(unittest.TestCase):
     def test_the_voices_rules_missing_or_slow_hold_up_no_start(self):
         d = self.hands()
         self.t("set-environment", "-g", "MASTER_VOICE", "1")
-        for rules in (None, 'console.log("HALF"); process.exit(1);', 'console.log("HALF"); await Bun.sleep(30_000);'):
+        half = ('console.log("HALF"); process.exit(1);', 'console.log("HALF"); await Bun.sleep(30_000);')
+        for rules, voice in ((None, False), (half[0], False), ('console.log("THE RULES");', True), *((h, True) for h in half)):
             if rules:
                 (d / "voice-rules.ts").write_text(rules)
             began = time.time()
             self.up()
             self.assertLess(time.time() - began, 15)
-            told = (self.state / "voice.md").read_text()
-            self.assertIn('from="mack-voice"', told)
+            argv = self.launches()[-1]
+            # None yet: a start without his voice, which the gateway then answers itself.
+            self.assertEqual(any(a.startswith("--channels") for a in argv), voice, rules)
+            self.assertEqual("--strict-mcp-config" in argv, not voice, rules)
+            self.assertEqual("mcp__kite__*" in (self.state / "settings.json").read_text(), voice, rules)
+            told = Path(argv[argv.index("--append-system-prompt-file") + 1]).read_text()
+            self.assertEqual("THE RULES" in told, voice, rules)      # the last good ones
             self.assertNotIn("HALF", told)
             self.assertNotIn("voice", self.screen())
             self.t("kill-session", "-t", "=master")

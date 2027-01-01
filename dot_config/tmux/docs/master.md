@@ -13,8 +13,8 @@ asks it to. It is a lean Claude Code session, kept by `scripts/master.sh`.
   notification, and never finishes "unseen". If it fails or needs something,
   only its own sidebar row says so.
 - It reads, and on his word it tells a tab something or stops one ("Its hands",
-  below). It cannot start or close a tab, answer a prompt, run a command or edit
-  a file. Its subagents only read.
+  below). It cannot close a tab, answer a prompt, run a command or edit a file, and
+  starts an agent only when he says so in a call. Its subagents only read.
 - `/clear` in the tab starts a new conversation.
 
 ## Where it lives
@@ -95,7 +95,7 @@ tab's hooks report to it, and it does the sending:
 | Who | What |
 |---|---|
 | `master.sh prompt` (UserPromptSubmit) | reports the prompt. The gateway looks whether HE typed it, and if so the turn may act, for two minutes |
-| `master.sh report` (Stop, StopFailure, SessionStart, SessionEnd) | ends that |
+| `master.sh report` (Stop, StopFailure, SessionStart, SessionEnd, and PreCompact with his voice) | ends that |
 | `master.sh permit` (PreToolUse of the hands) | asks for this one call, by the hash of its input. No yes, no call |
 | `master.sh shim` (`master/mcp.json`) | the MCP server: hands the call to the gateway and its answer back |
 
@@ -152,8 +152,9 @@ What `VOICE=1` changes at the launch:
   claude.ai connectors, no artifacts, the tools of `kite`, and compaction at about
   60k tokens, because a small conversation answers faster.
 - The system prompt is `master/instructions.md`, `master/voice.md` and what the
-  gateway's `voice-rules.ts` prints, which is left out when it fails or takes
-  over 2 s (`log` says so).
+  gateway's `voice-rules.ts` prints. When it fails or takes over 2 s (`log` says
+  so), the last it printed (`voice-rules` in the state folder); with none, that
+  start is one without his voice.
 
 What comes in without the strict flag, seen in a real launch on 2.1.358 (`/mcp`
 and `/context all`): the channel and `kite`, nothing more. `--setting-sources ""`
