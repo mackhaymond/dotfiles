@@ -61,6 +61,18 @@ where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
 "BACKGROUND-ONLY. Codex gets no cua plugin briefing (that is Claude's), so\nthe skills carry the mechanics (cua:drive-app, cua:browse, cua:zen,\ncua:electron-door, linked into ~/.agents/skills): read the one that fits\nbefore the first `mcp__cua__*` call or app launch. The always-true core:")
 
   (list
+"Claude Code wakes\n  you only for your own subagents and for MCP calls it moved to the\n  background. For everything else register a wake"
+"Nothing\n  wakes a Codex turn that has ended but a message. To be woken, register a wake")
+
+  (list
+"  - `pty`: a command in one of your ptys ends (exit code and last lines), or\n    prints a line that matches `until`. Never add a trailing `sleep` to keep\n    a window open, and never poll.\n"
+"  - (`pty` is for the pty MCP server, which Codex has not: end a long command\n    with `; agent-wake fire NAME` and wait for that signal.)\n")
+
+  (list
+"  **It is enforced.** A command you leave running gets its wake by itself. A\n  turn that would end with an item on your `asks` list still `working`, or an\n  answer owed, and nothing to wake you, is sent back once with what to do;\n  SAFE TO SETTLE is refused while a wake is open. What slips through gets a\n  message after 3 minutes and NEEDS YOU after 10 more. So keep `working` for\n  what you are really on, and `waiting` for what needs Mack."
+"  Nothing checks this in Codex: register the wake before you end the turn.")
+
+  (list
 "**In-process or tab:** default to your own Agent tool."
 "**In-process or tab:** default to your own in-process subagents\n  (`collaboration.spawn_agent`).")
 
@@ -113,7 +125,7 @@ where it says `mcp__pty__run` / `spawn_pty`, use `exec_command`.
 "beside this tab")
 
   (list
-"- **Routing (overrides the claude-artifacts server's \"publish anything made to be looked at\"):** answering him now in this terminal → ccpage, by default. A claude.ai artifact only when the thing is to be used rather than read once (interactive, a tool, a dashboard), is for other people, he asks for an artifact or a link, or he is on his phone (Remote Control)."
+"- **Routing (overrides the claude-artifacts server's \"publish anything made to be looked at\"):** answering him now in this terminal → ccpage, by default. A claude.ai artifact only when the thing is to be used rather than read once (interactive, a tool, a dashboard), is for other people, or he asks for an artifact or a link."
 "- **Routing:** answering him now in this terminal → ccpage, by default. claude.ai artifacts are Claude-only: when the thing is to be used rather than read once (interactive, a tool, a dashboard), is for other people, or he asks for an artifact or a link, say so and suggest a Claude tab publish it.")
 
   (list

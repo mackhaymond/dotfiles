@@ -60,7 +60,8 @@ commands with the `pty` MCP server instead (`mcp__pty__*`):
   queue, and a busy pty refuses new runs. Never `send_keys` a command line
   into a busy pane.
 - `spawn_pty(name, command?)` — for anything long-lived (dev servers,
-  watchers, REPLs); never `run` a command that doesn't exit. Check on it
+  watchers, REPLs); never `run` a command that doesn't exit. To be told when
+  it ends or prints something: `wake_me` (tmux MCP). Check on it
   with `read_pty`, interact via `send_keys` (tmux key names like `C-c`),
   stop it with `kill_pty`.
 - **Secrets**: command text and ALL pty output are written to plaintext
@@ -138,6 +139,30 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   = 1, not tmux window 2; find "shell e" with the skill's recipe);
   `read_pane` to see what it is doing, `message_agent` to tell it. Never
   send_keys into an agent's pane.
+- **Waiting for something: `wake_me`, then end your turn.** Claude Code wakes
+  you only for your own subagents and for MCP calls it moved to the
+  background. For everything else register a wake with the tmux MCP,
+  `wake_me(on, then)`; `then` is your note to yourself and comes back with
+  the result:
+  - `pty`: a command in one of your ptys ends (exit code and last lines), or
+    prints a line that matches `until`. Never add a trailing `sleep` to keep
+    a window open, and never poll.
+  - `agent`: another tab finishes. `ask`: another agent answers this one
+    question or task, over as many turns as it takes. Use it in place of
+    `message_agent` whenever you need the answer; don't send both.
+  - `signal`: any script says so with `agent-wake fire NAME ["text"]`
+    (`--failed` if it went wrong). `time`: the clock.
+
+  A wake always comes: on success, failure, a closed tab, or its deadline
+  (`within`). `wakes` lists yours and cancels one. Asked something (`[ask
+  w-…]`)? Answer with `wake_done`; ending your turn is not an answer.
+  Subagents can't register one: they report.
+  **It is enforced.** A command you leave running gets its wake by itself. A
+  turn that would end with an item on your `asks` list still `working`, or an
+  answer owed, and nothing to wake you, is sent back once with what to do;
+  SAFE TO SETTLE is refused while a wake is open. What slips through gets a
+  message after 3 minutes and NEEDS YOU after 10 more. So keep `working` for
+  what you are really on, and `waiting` for what needs Mack.
 - **External subagents** (a child agent of any harness in its own tab):
   load the `agent-spawn` skill, also when you are one (`[task from @…]`).
   **In-process or tab:** default to your own Agent tool. Use a tab

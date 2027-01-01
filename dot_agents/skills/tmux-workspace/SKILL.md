@@ -379,6 +379,13 @@ Hidden-ness of a session: `tmux display -p -t '=stash' '#{@space_hidden}'`
 5. Say who you are and what you need in one message, and don't poll. Use
    `wait_ms` if you need the reply.
 
+**Waiting for a peer.** To be told when agent D is done, or to get an answer
+from it, don't message and hope, and don't poll: the tmux MCP's `wake_me` with
+`{"kind": "agent", "pane": "d"}` (it finishes) or `{"kind": "ask", "pane": "d",
+"ask": "…"}` (it gets the question and answers it with `wake_done`), then end
+your turn. `wakes` lists what you wait for and what you owe. In a script:
+`agent-wake`.
+
 ## How Mack drives it (tell them which key to press)
 
 Prefix is **⌃S**. ⌘ chords come from WezTerm.
