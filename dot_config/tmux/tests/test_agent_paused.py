@@ -100,6 +100,17 @@ class PausedHookTests(ao.OriginHarness):
         self.assertEqual(self.opt("@agent_turn_result"), "u1 paused")
         self.assertEqual(self.opt("@agent_bg_owner"), "user")
 
+    def test_only_a_paused_tab_is_asked_about_without_its_wakes(self):
+        # An open wake holds a tab at working, but not one he paused.
+        self.transcript.write_text("{}\n")
+        write_exe(self.home / ".local/bin/agent-bg-pending", '#!/bin/sh\n[ "$AGENT_BG_PAUSED" != 1 ]\n')
+        self.prompt("build it", "u1")
+        self.stop("u1")
+        self.assertEqual(self.opt("@agent_state"), "running")
+        self.pause()
+        self.stop("u1")
+        self.assertEqual(self.opt("@agent_state"), "paused")
+
     def test_needs_input_and_failed_are_unchanged(self):
         self.prompt("build it", "u1")
         self.pause()

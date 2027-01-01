@@ -1588,23 +1588,26 @@ subagent_running() {
 # tab running and lights the gear, as a subagent does. Only on that path, and
 # cached: asked again when the parent transcript moves (the task's
 # notification lands there) or once STAMP_RING ticks pass (its age backstop).
+# A tab he paused (WIN's flag) is asked about without its open wakes: they are
+# held until it goes on, so it has stopped.
 BG_PENDING="$HOME/.local/bin/agent-bg-pending"
 declare -A BG_KEY=() BG_TICK=() BG_V=()
 bg_task_pending() {
-    local pid="$1" tp raw cwd="" v
+    local pid="$1" tp raw cwd="" v key paused="${W_PAUSED[$2]:+1}"
     [ -x "$BG_PENDING" ] || return 1
     resolve_session_bases "$pid" || return 1
     tp="$SESSION_PROJ/${SESSION_BASES[0]}.jsonl"
-    if [ -n "${BG_TICK[$pid]:-}" ] && [ "${BG_KEY[$pid]:-}" = "$tp" ] \
+    key="$paused $tp"
+    if [ -n "${BG_TICK[$pid]:-}" ] && [ "${BG_KEY[$pid]:-}" = "$key" ] \
        && ! changed_since "${BG_TICK[$pid]}" "$tp"; then
         return "${BG_V[$pid]}"
     fi
     raw="$(<"$HOME/.claude/sessions/$pid.json")"
     [[ $raw =~ \"cwd\":\"([^\"]+)\" ]] && cwd="${BASH_REMATCH[1]}"
-    "$BG_PENDING" "$tp" "${SESSION_BASES[0]}" "$cwd" >/dev/null 2>&1
+    AGENT_BG_PAUSED="$paused" "$BG_PENDING" "$tp" "${SESSION_BASES[0]}" "$cwd" >/dev/null 2>&1
     v=$?
     [ "$v" = 0 ] || v=1
-    BG_KEY[$pid]="$tp"; BG_TICK[$pid]=$tick_no; BG_V[$pid]=$v
+    BG_KEY[$pid]="$key"; BG_TICK[$pid]=$tick_no; BG_V[$pid]=$v
     return "$v"
 }
 
@@ -2247,7 +2250,7 @@ held_end() {
         || return 2
     [ "$state" = running ] && [ "$since" = "$tick_now running" ] || return 1
     changed=1; state_moved=1; blink_active=1
-    if [ "$cs" = busy ] || [ "$bg_held" = 1 ] || bg_task_pending "$pid"; then return 0; fi
+    if [ "$cs" = busy ] || [ "$bg_held" = 1 ] || bg_task_pending "$pid" "$win"; then return 0; fi
     limit_end_cmd "$win"
     if [ -n "${W_PAUSED[$win]:-}" ]; then
         pause_finish "$win" running
@@ -3040,7 +3043,7 @@ EOF
                 session_status "$pid"
                 case "$st" in
                     idle|shell)
-                        bg_task_pending "$pid" && { bg_held=1; wf=1; any_workflow=1; } ;;
+                        bg_task_pending "$pid" "$win" && { bg_held=1; wf=1; any_workflow=1; } ;;
                 esac
             fi
             # GROK: a child subagent still out is the gear in any state and

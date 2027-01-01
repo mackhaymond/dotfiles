@@ -5102,7 +5102,9 @@ case "$mode" in
             bg_tp=$("$JQ" -r '.transcript_path // empty' <<<"$payload" 2>/dev/null || true)
             bg_sid=$("$JQ" -r '.session_id // empty' <<<"$payload" 2>/dev/null || true)
             bg_cwd=$("$JQ" -r '.cwd // empty' <<<"$payload" 2>/dev/null || true)
-            if [ -n "$bg_tp" ] && "$BG_PENDING" "$bg_tp" "$bg_sid" "$bg_cwd"; then
+            # A tab he paused waits for him, whatever wakes it has open.
+            bg_paused=$(tmux show-options -wqv -t "$win" @agent_paused 2>/dev/null || true)
+            if [ -n "$bg_tp" ] && AGENT_BG_PAUSED="${bg_paused:+1}" "$BG_PENDING" "$bg_tp" "$bg_sid" "$bg_cwd"; then
                 bg_pending=1
             fi
         fi
