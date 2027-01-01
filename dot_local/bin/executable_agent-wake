@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""agent-wake: wakes from a script, or from a harness without the MCP tools.
+
+A wake is what an agent registers before it ends its turn on something that is
+not over yet: when that happens, fails or runs out of time, tmux-mcp starts
+the agent's turn again (its docs/wakes.md has the whole of it).
+
+  agent-wake fire NAME [TEXT] [--failed]
+  agent-wake add pty NAME     --then "..." [--until REGEX] [--for DURATION]
+  agent-wake add agent PANE   --then "..." [--for DURATION]
+  agent-wake add ask PANE "WHAT" --then "..." [--for DURATION]
+  agent-wake add signal NAME  --then "..." [--for DURATION]
+  agent-wake add at TIME      --then "..."
+  agent-wake list [--json]
+  agent-wake done ID [TEXT] [--failed]
+  agent-wake cancel ID --why "..."
+
+  fire      wakes whoever waits for the signal NAME; any script may, a
+            LaunchAgent with no tmux too
+  add       wakes THIS tab when: the command in its pty NAME ends (or prints a
+            line matching REGEX first); the agent in tab PANE finishes; that
+            agent answers WHAT; NAME is fired; TIME comes
+  done      answers an ask another agent made of this tab
+  PANE      as the tmux MCP takes it: a letter, a handle, %12
+  --then    what you will do once woken; it comes back with the wake
+  DURATION  90s, 20m, 2h, 1h30m, 1d
+  TIME      a DURATION from now, 15:30 or 3:30pm (the next one), or
+            2027-01-02T09:00 (local unless it says a zone)
+  --failed  it is over, but it went wrong
+  --json    print the wakes as the server sent them
+
+A TEXT that starts with a dash goes after `--`.
+
+Exit: 0 ok; 1 refused, why on stderr; 2 usage; 3 no answer from tmux-mcp (not
+running, or one without wakes).
+
+HOW. POST http://127.0.0.1:7998/wakes/<verb> with the bearer token tmux-mcp
+keeps in ~/.local/state/tmux-mcp/token ($TMUX_MCP_STATE_DIR), sent as a header
+from this process: never an argument, never printed. Every answer is
+{ok, text, wake? | wakes?}. The bodies, with times in epoch ms:
+  fire    {name, text?, failed}
+  add     {pane, on, then, deadline?}, `on` being a WakeOn of tmux-mcp's
+          src/wakes/types.ts less what only the server knows:
+          {kind: "pty", pty, until?} | {kind: "agent", pane} |
+          {kind: "ask", pane, ask} | {kind: "signal", name} | {kind: "time", at}
+  list    {pane}
+  done    {pane, id, text?, failed}
+  cancel  {pane, id, why}
+The outer `pane` is the caller's own agent pane, found by agent-self-lib.sh as
+for agent-ask; only `fire` does without one. A subagent may only fire: what it
+waits for it reports to its main agent.
+
+Environment: AGENT_WAKE_URL (tests), a base URL on this machine in place of
+http://127.0.0.1:7998; AGENT_SPAWN_SELF_LIB, as for agent-ask. It runs on
+macOS's own python3 (3.9), which is what a LaunchAgent's bare PATH finds.
+"""
+
+import argparse
+import datetime
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+OK, REFUSED, USAGE, NO_SERVER = 0, 1, 2, 3
+CONNECT_S = 5
+ANSWER_S = 60     # an `ask` is delivered to the other tab first, which may have to be woken
+UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+DURATION_RE = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
+CLOCK_RE = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
+
+SELF_SH = r"""
+. "$1" || { echo "cannot load $1" >&2; exit 1; }
+agent_self_window || { echo "$AGENT_SELF_ERR" >&2; exit 1; }
+printf '%s\n' "$AGENT_SELF_PANE"
+"""
+
+
+def die(code, why):
+    print("agent-wake: " + why, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def seconds(text):
+    """A DURATION in seconds, or None when it is not one (or is nothing)."""
+    m = DURATION_RE.fullmatch(text.strip().lower())
+    if not m:
+        return None
+    return sum(int(n) * UNITS[u] for n, u in zip(m.groups(), "dhms") if n) or None
+
+
+def when(text, now):
+    """A TIME as epoch seconds, or None when it is not one."""
+    after = seconds(text)
+    if after:
+        return now + after
+    text = text.strip()
+    m = CLOCK_RE.fullmatch(text)
+    if m and (m.group(2) or m.group(3)):
+        hour, minute, half = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+        if minute > 59 or (not 1 <= hour <= 12 if half else hour > 23):
+            return None
+        if half:
+            hour = hour % 12 + (12 if half == "pm" else 0)
+        day = datetime.datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if day.timestamp() <= now:
+            day += datetime.timedelta(days=1)
+        return day.timestamp()
+    try:
+        return datetime.datetime.fromisoformat(re.sub(r"[zZ]$", "+00:00", text)).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def parser(verb, usage):
+    return argparse.ArgumentParser(prog="agent-wake " + verb, usage="agent-wake %s %s" % (verb, usage),
+                                   allow_abbrev=False, epilog="agent-wake --help has the rest")
+
+
+def parse(p, argv):
+    """parse_args that takes `fire NAME --failed TEXT` too: plain parse_args
+    has used up an optional TEXT by the time it meets the option."""
+    return p.parse_intermixed_args(argv)
+
+
+def need(p, value, what):
+    if not value.strip():
+        p.error(what + " is empty")
+    return value
+
+
+def add_body(argv):
+    p = parser("add", 'pty NAME|agent PANE|ask PANE "WHAT"|signal NAME|at TIME --then "..." '
+                      "[--until REGEX] [--for DURATION]")
+    p.add_argument("kind", choices=("pty", "agent", "ask", "signal", "at"))
+    p.add_argument("target")
+    p.add_argument("what", nargs="?")
+    p.add_argument("--then", required=True)
+    p.add_argument("--until")
+    p.add_argument("--for", dest="how_long")
+    a = parse(p, argv)
+    need(p, a.target, "what to wait for")
+    need(p, a.then, "--then")
+    if a.kind == "ask":
+        need(p, a.what or "", "WHAT to ask")
+    elif a.what is not None:
+        p.error("unexpected argument %r" % a.what)
+    if a.until is not None and a.kind != "pty":
+        p.error("--until is for a pty only")
+    if a.how_long is not None and a.kind == "at":
+        p.error("--for does not go with a time")
+    now = time.time()
+    if a.kind == "at":
+        at = when(a.target, now)
+        if at is None:
+            p.error("can't read the time %r" % a.target)
+        if at <= now:
+            p.error("%r has passed" % a.target)
+        on = {"kind": "time", "at": int(at * 1000)}
+    else:
+        on = {"kind": a.kind, {"pty": "pty", "signal": "name"}.get(a.kind, "pane"): a.target}
+        if a.kind == "ask":
+            on["ask"] = a.what
+        if a.until is not None:
+            on["until"] = need(p, a.until, "--until")
+    body = {"on": on, "then": a.then}
+    if a.how_long is not None:
+        span = seconds(a.how_long)
+        if span is None:
+            p.error("can't read the duration %r (90s, 20m, 2h, 1h30m)" % a.how_long)
+        body["deadline"] = int((now + span) * 1000)
+    return body, a
+
+
+def report_body(verb, field, name, argv):
+    """`fire` and `done`: what is over, a word about it, and how it went."""
+    p = parser(verb, name + " [TEXT] [--failed]")
+    p.add_argument(field, metavar=name)
+    p.add_argument("text", nargs="?", metavar="TEXT")
+    p.add_argument("--failed", action="store_true")
+    a = parse(p, argv)
+    body = {field: need(p, getattr(a, field), name), "failed": a.failed}
+    if a.text:
+        body["text"] = a.text
+    return body, a
+
+
+def list_body(argv):
+    p = parser("list", "[--json]")
+    p.add_argument("--json", action="store_true")
+    return {}, parse(p, argv)
+
+
+def cancel_body(argv):
+    p = parser("cancel", 'ID --why "..."')
+    p.add_argument("id", metavar="ID")
+    p.add_argument("--why", required=True)
+    a = parse(p, argv)
+    return {"id": need(p, a.id, "ID"), "why": need(p, a.why, "--why")}, a
+
+
+VERBS = {
+    "fire": lambda argv: report_body("fire", "name", "NAME", argv),
+    "done": lambda argv: report_body("done", "id", "ID", argv),
+    "add": add_body,
+    "list": list_body,
+    "cancel": cancel_body,
+}
+
+
+def own_pane():
+    """This agent's pane id. Exits for a subagent, or outside an agent's tab."""
+    if os.environ.get("CUA_AGENT_ID"):
+        die(REFUSED, "refused: you are a subagent. Say in your report what is still to come; your main agent waits for it.")
+    lib = os.environ.get("AGENT_SPAWN_SELF_LIB") or os.path.expanduser("~/.config/tmux/scripts/agent-self-lib.sh")
+    try:
+        r = subprocess.run(["bash", "-c", SELF_SH, "agent-wake", lib], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        die(REFUSED, "refused: cannot find this agent's tab: %s" % e)
+    pane = r.stdout.strip()
+    if r.returncode or not re.fullmatch(r"%\d+", pane):
+        die(REFUSED, "refused: not in an agent's tab: " + (" ".join(r.stderr.split()) or "tmux did not answer"))
+    return pane
+
+
+def server():
+    """(host, port, path prefix) to post to. The token goes there, so never off this machine."""
+    url = os.environ.get("AGENT_WAKE_URL") or "http://127.0.0.1:7998"
+    try:
+        u = urllib.parse.urlsplit(url)
+        host, port = u.hostname, u.port or 80
+    except ValueError:
+        host = None
+    if host not in ("127.0.0.1", "localhost", "::1") or u.scheme != "http":
+        die(USAGE, "AGENT_WAKE_URL is not an http URL on this machine: " + url)
+    return host, port, u.path.rstrip("/")
+
+
+def post(verb, body):
+    """The server's answer, a dict with `ok`. Exits when there is none."""
+    host, port, prefix = server()
+    state = os.environ.get("TMUX_MCP_STATE_DIR") or os.path.expanduser("~/.local/state/tmux-mcp")
+    try:
+        with open(os.path.join(state, "token"), encoding="ascii") as f:
+            token = f.read().strip()
+    except (OSError, ValueError) as e:
+        die(NO_SERVER, "cannot read tmux-mcp's token: %s" % (getattr(e, "strerror", None) or "not text"))
+    # http.client: no proxy settings, and no redirect to carry the token elsewhere.
+    conn = http.client.HTTPConnection(host, port, timeout=CONNECT_S)
+    try:
+        try:
+            conn.connect()
+        except OSError as e:
+            die(NO_SERVER, "tmux-mcp is not reachable at %s:%d: %s" % (host, port, e))
+        conn.sock.settimeout(ANSWER_S)
+        try:
+            conn.request("POST", "%s/wakes/%s" % (prefix, verb), json.dumps(body).encode("utf-8"),
+                         {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            r = conn.getresponse()
+            status, raw = r.status, r.read()
+        except (OSError, http.client.HTTPException) as e:
+            die(NO_SERVER, "tmux-mcp did not answer (%s); it may have taken it, so look before you repeat it"
+                % (e or type(e).__name__))
+    finally:
+        conn.close()
+    try:
+        answer = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool):
+        die(NO_SERVER, "no wakes at %s:%d: it answered HTTP %d" % (host, port, status))
+    return answer
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return OK
+    if not argv or argv[0] not in VERBS:
+        die(USAGE, "%s; one of: %s (--help has the rest)"
+            % ("unknown command %r" % argv[0] if argv else "no command", ", ".join(VERBS)))
+    verb = argv[0]
+    body, args = VERBS[verb](argv[1:])
+    if verb != "fire":
+        body["pane"] = own_pane()
+    answer = post(verb, body)
+    text = str(answer.get("text") or "").rstrip()
+    if not answer["ok"]:
+        die(REFUSED, text or "refused")
+    if getattr(args, "json", False):
+        print(json.dumps(answer.get("wakes") or [], ensure_ascii=False, indent=2))
+    elif text:
+        print(text)
+    return OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
