@@ -338,10 +338,18 @@ hook_ts() { within "$1" bun "$HANDS/hook.ts"; }
 # prompt (UserPromptSubmit): the gateway first, because the indicator takes away
 # the marks by which it sees that another agent wrote this. What both have to say
 # to the model is made one answer: claude reads no more than one.
+# What he spoke (exit 3) goes on at once, because he waits: the gateway has seen all
+# it needs, and of that prompt the indicator has nothing to say. It marks the row beside.
 cmd_prompt() {
-  local event said out="$STATE/said.$$"
+  local event said rc out="$STATE/said.$$"
   event="$(cat)"
-  said="$(hook_ts 0.5 <<<"$event" 2>/dev/null)" || said=
+  said="$(hook_ts 0.5 <<<"$event" 2>/dev/null)"
+  rc=$?
+  if ((VOICE && rc == 3)); then
+    bash "$HERE/agent-tab-indicator.sh" running claude <<<"$event" >/dev/null 2>&1 &
+    exit 0
+  fi
+  ((rc == 0)) || said=
   # To a file: a child that the indicator leaves behind would hold a pipe open.
   mkdir -p "$STATE"
   bash "$HERE/agent-tab-indicator.sh" running claude <<<"$event" >"$out"
@@ -355,11 +363,13 @@ cmd_prompt() {
 cmd_report() { hook_ts 0.5 >/dev/null 2>&1; exit 0; }
 
 # permit (PreToolUse of the hands): exit 2, and no other, refuses a call, so
-# whatever goes wrong here must end in it. A subagent is refused here already.
+# whatever goes wrong here must end in it. A subagent is refused here already. (With
+# VOICE he waits for each call: no jq for an event without that name anywhere. A quote
+# in a text has a backslash before it, so none can hide it or pass for it.)
 cmd_permit() {
   local event why
   event="$(cat)"
-  jq -e '.agent_id == null' <<<"$event" >/dev/null 2>&1 || { echo "master: a subagent only looks things up. Nothing was done." >&2; exit 2; }
+  ((VOICE)) && [[ "$event" == '{'* && "$event" != *'"agent_id"'* ]] || jq -e '.agent_id == null' <<<"$event" >/dev/null 2>&1 || { echo "master: a subagent only looks things up. Nothing was done." >&2; exit 2; }
   why="$(hook_ts 2 <<<"$event" 2>&1 >/dev/null)" && exit 0
   (($? == 2)) && [[ -n "$why" ]] || why="master: the gateway on this Mac could not be asked. Nothing was done."
   echo "$why" >&2

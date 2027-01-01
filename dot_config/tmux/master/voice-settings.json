@@ -4,6 +4,7 @@
   },
   "disableClaudeAiConnectors": true,
   "enableArtifact": false,
+  "promptSuggestionEnabled": false,
   "env": {
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000",
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "75"
@@ -14,6 +15,17 @@
     ]
   },
   "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" heartbeat claude",
+            "async": true
+          }
+        ]
+      }
+    ],
     "PreCompact": [
       {
         "hooks": [

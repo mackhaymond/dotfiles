@@ -775,9 +775,44 @@ class Master(unittest.TestCase):
         self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", given["env"])
         self.assertEqual(given["permissions"]["allow"], mine["permissions"]["allow"] + ["mcp__kite__*"])
         self.assertLessEqual(set(mine["permissions"]["deny"]) | {"mcp__closed"}, set(given["permissions"]["deny"]))
+        # Of the hooks it only adds one and lets one run beside: all that refuse a call stand.
+        [beat], [same] = given["hooks"].pop("PostToolUse"), mine["hooks"].pop("PostToolUse")
+        self.assertIs(beat["hooks"][0].pop("async"), True)
+        self.assertEqual(beat, same)
+        self.assertIn("master.sh\" report", given["hooks"].pop("PreCompact")[0]["hooks"][0]["command"])
         self.assertEqual((given["hooks"], given["crossSessionInbound"]), (mine["hooks"], "refuse"))
+        self.assertIs(given["promptSuggestionEnabled"], False)
         page, voice = ((HERE / "master" / f).read_text() for f in ("instructions.md", "voice.md"))
         self.assertEqual((self.state / "voice.md").read_text(), f"{page}{voice}\nTHE RULES\n")
+
+    def test_what_he_spoke_waits_for_the_gateway_and_for_nothing_else(self):
+        win = self.up()
+        running = lambda: self.opt(win, "@agent_state") == "running"
+        self.env["MASTER_VOICE"] = "1"
+        ui = self.home / ".config/tmux/scripts/agent-tab-indicator.sh"
+        real = ui.read_text()
+        self.stub(ui, real.replace("\n", "\nsleep 2\n", 1))
+        self.hands(exit=3)
+        began = time.time()
+        self.assertEqual(self.hook("UserPromptSubmit", win, prompt="go"), [(0, "", "")])
+        self.assertLess(time.time() - began, 1.5)
+        self.assertFalse(running())
+        self.until(running, "the row was not marked")
+        # Any other: the marks are read before they are gone, and the indicator's text is the model's.
+        self.stub(ui, real)
+        self.tell("stop")
+        self.hands(out="only look")
+        self.assertIn("only look", self.hook("UserPromptSubmit", win, prompt="do it")[0][1])
+        self.assertTrue(running())
+
+    def test_with_his_voice_a_subagents_call_is_still_refused(self):
+        self.env["MASTER_VOICE"] = "1"
+        self.hands()
+        self.assertFalse(self.refused("mcp__kite__tell"))
+        asked = len(self.told())
+        self.assertTrue(self.refused("mcp__kite__tell", agent_id="a1", agent_type="Explore"))
+        self.assertEqual(len(self.told()), asked)
+        self.assertFalse(self.refused("mcp__kite__tell", agent_id=None))
 
     def test_the_voices_rules_missing_or_slow_hold_up_no_start(self):
         d = self.hands()
