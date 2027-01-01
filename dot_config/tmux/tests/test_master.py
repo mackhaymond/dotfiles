@@ -563,12 +563,12 @@ class Master(unittest.TestCase):
         for f in ("--mcp-config", "--append-system-prompt-file"):
             self.assertTrue(Path(arg(f)).is_file(), arg(f))
 
-    def test_read_only_by_its_own_settings(self):
+    def test_only_what_is_on_its_own_list(self):
         s = json.loads((HERE / "master/settings.json").read_text())
         allow, deny = s["permissions"]["allow"], s["permissions"]["deny"]
         reads = {"Read", "Grep", "Glob", "Agent", "mcp__tmux__list_panes", "mcp__tmux__read_pane",
                  "mcp__tmux__whoami", "mcp__tmux__find_turns"}
-        hands = {"mcp__hands__tell", "mcp__hands__stop"}
+        hands = {f"mcp__hands__{t}" for t in ("tell", "stop", "start", "adopt", "detach", "tab")}
         self.assertEqual(set(allow), reads | hands)
         self.assertEqual(s["permissions"]["defaultMode"], "dontAsk")
         # No other Claude session gets a word in, from this Mac or through claude.ai.
@@ -576,14 +576,14 @@ class Master(unittest.TestCase):
                          ["refuse", True, True])
         for tool in ("Bash", "Edit", "Write", "mcp__tmux__message_agent", "mcp__tmux__send_keys",
                      "Read(~/.local/state/tmux-mcp/**)",
-                     "mcp__hands__start", "mcp__hands__answer", "mcp__easel", "mcp__computer-use"):
+                     "mcp__hands__answer", "mcp__easel", "mcp__computer-use"):
             self.assertIn(tool, deny)
         guard, agents, paths, _ = s["hooks"]["PreToolUse"]
         self.assertEqual(paths["matcher"], "Read|Grep|Glob")
         for tool in reads | hands | {"Task", "mcp__kite__tell", "mcp__kite__cancel_order"}:
             self.assertIsNone(re.search(guard["matcher"], tool), tool)
         for tool in ("Bash", "Write", "mcp__tmux__message_agent", "mcp__tmux__list_panes_x", "ReadX", "mcp__new__x",
-                     "mcp__hands__start", "mcp__hands__answer", "mcp__hands__tell_x", "mcp__kite__", "mcp__kitex__tell"):
+                     "mcp__hands__answer", "mcp__hands__tell_x", "mcp__kite__", "mcp__kitex__tell"):
             self.assertIsNotNone(re.search(guard["matcher"], tool), tool)
         run = lambda cmd, p: subprocess.run(["sh", "-c", cmd], input=json.dumps(p), capture_output=True, text=True)
         self.assertEqual(run(guard["hooks"][0]["command"], {}).returncode, 2)
@@ -730,18 +730,19 @@ class Master(unittest.TestCase):
         call = lambda **more: self.hook("PreToolUse", tool_name="mcp__hands__tell", tool_input={"id": "%1", "text": "x"}, **more)
         self.assertEqual(call(), [(0, "", "")])
         self.assertEqual(self.told()[-1]["tool_input"], {"id": "%1", "text": "x"})
-        self.assertFalse(self.refused("mcp__hands__stop"))
+        for tool in ("stop", "start", "adopt", "detach", "tab"):
+            self.assertFalse(self.refused("mcp__hands__" + tool), tool)
         asked = len(self.told())
         # The gateway would say yes to all of these.
-        for tool in ("hands__tell", "hands__stop", "hands__start", "hands__answer", "kite__tell", "kite__answer"):
+        for tool in ("hands__tell", "hands__start", "hands__tab", "hands__answer", "kite__tell", "kite__answer"):
             self.assertTrue(self.refused("mcp__" + tool, agent_id="a1", agent_type="general-purpose"), tool)
         self.assertFalse(self.refused("mcp__kite__answer"))         # the voice's go the same way
-        for tool in ("mcp__hands__start", "mcp__hands__answer", "mcp__tmux__message_agent", "Bash"):
+        for tool in ("mcp__hands__answer", "mcp__tmux__message_agent", "Bash"):
             self.assertTrue(self.refused(tool), tool)
         self.assertEqual([e for e in self.told()[asked:] if e.get("agent_id")], [])
-        self.hands(exit=2, err="Not in a turn of his.")
+        self.hands(exit=2, err="Not in a turn that he spoke.")
         self.assertTrue(self.refused("mcp__kite__answer"))
-        self.assertEqual(call(), [(2, "", "Not in a turn of his.\n")])
+        self.assertEqual(call(), [(2, "", "Not in a turn that he spoke.\n")])
 
     def test_the_server_is_the_gateways_shim(self):
         d = self.hands()

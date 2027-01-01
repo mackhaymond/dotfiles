@@ -1,8 +1,8 @@
 # The master agent
 
 One permanent tab Mack goes to with questions about all his other agents: who
-is doing what, what was decided, what waits for him. It also passes on what he
-asks it to. It is a lean Claude Code session, kept by `scripts/master.sh`.
+is doing what, what was decided, what waits for him. It also does with them what
+he asks. It is a lean Claude Code session, kept by `scripts/master.sh`.
 
 - **⌥W ⌥W** goes there; again (or ⌥X) goes back to the tab you came from.
   Within 3 s of the tab being made, again does nothing: claude is still
@@ -12,9 +12,9 @@ asks it to. It is a lean Claude Code session, kept by `scripts/master.sh`.
 - It never comes to you. It is in no queue, makes no toast, sound or
   notification, and never finishes "unseen". If it fails or needs something,
   only its own sidebar row says so.
-- It reads, and on his word it tells a tab something or stops one ("Its hands",
-  below). It cannot close a tab, answer a prompt, run a command or edit a file, and
-  starts an agent only when he says so in a call. Its subagents only read.
+- It reads, and on his word it does more or less anything with his tabs: tells,
+  stops, starts, puts one under another, parks, closes ("Its hands", below). It
+  cannot answer a prompt, run a command or edit a file. Its subagents only read.
 - `/clear` in the tab starts a new conversation.
 
 ## Where it lives
@@ -84,17 +84,20 @@ A rule claude does not know in `permissions` is not ignored: it opens a
 of `master/settings.json` in a real launch.
 
 To add a tool: the allow list and the hook's pattern in `master/settings.json`
-(`start` and `answer` of its hands also stand in the denials there).
+(`answer`, which is the voice's alone, also stands in the denials there).
 
 ## Its hands
 
-"Tell D to run the tests" becomes a call of `mcp__hands__tell` (`mcp__hands__stop`
-interrupts a tab). The model only proposes. His gateway decides, by what the
-tab's hooks report to it, and it does the sending:
+"Tell D to run the tests" becomes a call of `mcp__hands__tell`. Beside it are `stop`,
+`start` (a new tab), `adopt` and `detach` (by `agent-spawn`), and `tab` (park, unpark,
+snooze, unsnooze, settle, close, sleep, wake, pin, unpin, keep, unkeep). Nothing judges
+what he typed: he gave it to an agent, and what it should do with a message of his stands
+in `master/instructions.md`. His gateway does the act, once and to that very tab, and sees to
+who calls and in whose name a message goes:
 
 | Who | What |
 |---|---|
-| `master.sh prompt` (UserPromptSubmit) | reports the prompt. The gateway looks whether HE typed it, and if so the turn may act, for two minutes |
+| `master.sh prompt` (UserPromptSubmit) | reports the prompt. The gateway looks whether HE typed it, and keeps it for this turn |
 | `master.sh report` (Stop, StopFailure, SessionStart, SessionEnd, and PreCompact with his voice) | ends that |
 | `master.sh permit` (PreToolUse of the hands) | asks for this one call, by the hash of its input. No yes, no call |
 | `master.sh shim` (`master/mcp.json`) | the MCP server: hands the call to the gateway and its answer back |
@@ -105,12 +108,15 @@ in a test), and they talk to it over a unix socket of his own user.
 
 What protects it:
 
-- A turn that he did not type only reads: another agent's message or keys, a
-  subagent that reports back. `prompt` runs the gateway's look BEFORE
-  agent-tab-indicator.sh, in one command, because that script removes the marks
-  (`@agent_inbound`, `@agent_keyed`) the look needs, and hooks of one event run
-  side by side.
-- A subagent's call is refused by `permit` itself, and again by the gateway.
+- A message goes as from him only where its text is, word for word, a piece of what he
+  typed in that turn. Everything else goes too, marked as from his master tab: what the
+  model wrote itself, and all of a turn that he did not type (a subagent that reports
+  back). "As Mack" is worth a yes to a permission, and the master reads what other
+  agents write. `prompt` runs the gateway's look BEFORE agent-tab-indicator.sh, in
+  one command, because that script removes the marks (`@agent_inbound`,
+  `@agent_keyed`) the look needs, and hooks of one event run side by side.
+- A subagent's call is refused by `permit` itself, and again by the gateway. Its main
+  agent may act in any turn but one that he spoke, which has tools of its own.
 - The tab holds no key. A call that gets round the hook has no permit, and the
   gateway refuses it.
 - Only he gets words in. tmux-mcp refuses `message_agent` and `send_keys` to this
@@ -118,18 +124,16 @@ What protects it:
   `master/settings.json` does the same for another Claude session's SendMessage
   (`isolatePeerMachines` and `disableRemoteControl` beside it: nothing from
   another machine or through claude.ai).
-- The gateway, its files or bun missing: his prompt goes through
-  and the tab only reads. `permit` then refuses, whatever it was that failed. A
+- The gateway, its files or bun missing: his prompt goes through, and
+  `permit` refuses each call, whatever it was that failed. A
   hook's exit 2 would also take a prompt away or keep a turn from ending, so
   the other two always end in 0.
-- He waits for the gateway half a second at most per prompt, then the turn only
-  reads. A call's permit has two seconds.
+- He waits for the gateway half a second at most per prompt, then what he typed is
+  not known there, and goes marked. A call's permit has two seconds. After a restart
+  of the gateway calls are refused until a hook has told it of this conversation.
 
 A question about a tab ("get me a status from D") is the master's own to look up,
 never passed on, and what an agent answers to what was passed on stays in its tab.
-
-What goes out as him, and what is marked as from his master tab, is the gateway's
-to decide.
 
 ## His voice
 

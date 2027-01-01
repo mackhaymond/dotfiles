@@ -11,7 +11,8 @@
     "allow": [
       "Read", "Grep", "Glob", "Agent",
       "mcp__tmux__list_panes", "mcp__tmux__read_pane", "mcp__tmux__whoami", "mcp__tmux__find_turns",
-      "mcp__hands__tell", "mcp__hands__stop"
+      "mcp__hands__tell", "mcp__hands__stop", "mcp__hands__start",
+      "mcp__hands__adopt", "mcp__hands__detach", "mcp__hands__tab"
     ],
     "deny": [
       "Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "SendMessage", "AskUserQuestion",
@@ -29,12 +30,12 @@
       "mcp__tmux__spawn_subagent", "mcp__tmux__wait_subagents", "mcp__tmux__subagent_result",
       "mcp__tmux__list_subagents", "mcp__tmux__send_subagent", "mcp__tmux__cancel_subagent",
       "mcp__tmux__adopt_subagent", "mcp__tmux__detach_subagent",
-      "mcp__hands__start", "mcp__hands__answer"
+      "mcp__hands__answer"
     ]
   },
   "hooks": {
     "PreToolUse": [
-      { "matcher": "^(?!(Read|Grep|Glob|Agent|Task|mcp__tmux__(list_panes|read_pane|whoami|find_turns)|mcp__hands__(tell|stop)|mcp__kite__\\w+)$)",
+      { "matcher": "^(?!(Read|Grep|Glob|Agent|Task|mcp__tmux__(list_panes|read_pane|whoami|find_turns)|mcp__hands__(tell|stop|start|adopt|detach|tab)|mcp__kite__\\w+)$)",
         "hooks": [ { "type": "command", "command": "echo 'master: this tool is refused here' >&2; exit 2" } ] },
       { "matcher": "Agent|Task",
         "hooks": [ { "type": "command", "command": "jq -e '.tool_input.isolation == null' >/dev/null 2>&1 || { echo 'master: a subagent runs here, never in a worktree or the cloud' >&2; exit 2; }" } ] },
