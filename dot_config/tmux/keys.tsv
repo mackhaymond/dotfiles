@@ -30,7 +30,7 @@ Spaces	⌥M	Move this tab to another space	root	M-m
 Spaces	⌃S Q	Close this space (y/n; never main)	prefix	Q	⌘Z reopens tabs
 
 Jump	⌥W a-z	Jump to that agent or shell, any space	jump	a..z	the sidebar's letters
-Jump	⌥W ⌥W	The master agent: ask about any; again: back	jump	M-w	it reads every tab, changes none, never pings you · always there: ⌘W and the like refuse on it
+Jump	⌥W ⌥W	The master agent: ask about any; again: back	jump	M-w	it reads every tab, passes on what you tell it to (tell D to …), never pings you · always there: ⌘W and the like refuse on it
 Jump	⌥W 1-9	Jump to pinned agent N	jump	1..9
 Jump	⌥W /	New desk tab: default agent in main, at ~/desk	jump	/	one-off asks, from any space · Claude unless @agent_default
 Jump	⌥W -	Settle this done agent or shell: close, go to next	jump	-	⌘Z undoes; refused if working, pinned, home, kids busy; a kept tab asks first (s: let it go and settle · k: keep), so does a shell running a command (s: settle anyway · k: keep) · nothing returned, inbox view: lands where you came from, else the next row
