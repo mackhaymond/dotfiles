@@ -42,7 +42,7 @@ tmux server (default socket)
 │   │            itself (dashboard pane on top, the home shell pane below; no letter)
 │   ├── shells  = every other window WITHOUT @agent_state "shell E" (⌥W e), cua-notch:2
 │   └── agents  = windows WITH @agent_state               "agent D" (⌥W d)
-└── hidden sessions (@space_hidden=1): agents stash scratch btop-popup pending
+└── hidden sessions (@space_hidden=1): agents stash scratch btop-popup pending master
     (no number, no home, never shown as spaces; `stash` holds parked tabs,
      `agents` holds the pty MCP helper shells)
 ```
@@ -133,6 +133,12 @@ tmux server (default socket)
   `wait` and `result` read it without waking it, `send` and its finish
   notices wake whoever they reach, `cancel` leaves it asleep and
   `cancel --close` closes it (⌘Z-able).
+- **The master** ("the master agent", "ask the master"): Mack's one permanent
+  agent that answers questions about all the others (`@agent_master` 1, alone
+  in the hidden session `master`; `docs/master.md`). Read-only, and it never
+  asks for him: no letter, no NEEDS YOU, in no list or count but its own
+  sidebar row right above PARKED. ⌥W ⌥W goes there and back. Don't message,
+  close, park or sleep it.
 - **Tab / window / pane**: Mack's "tab" is a tmux window. A pane is a split
   inside one. "Window" may also mean a macOS/WezTerm window, so ask yourself
   which they mean.
@@ -410,6 +416,7 @@ catches tmux drift; WezTerm, Karabiner and menu keys have no check.
 | ⌘⇧B | sidebar width for this window: full → compact → rail (pins it; back at auto drops the pin) |
 | prefix q | agent menu (lists agents only; letters jump, a shell's too; Tab filters; Space then y allow / n deny on a permission prompt, s park / x close / p pin / d diff / v preview) |
 | prefix H / prefix h | park this tab / unpark (picker) |
+| ⌥W ⌥W | the master agent, from anywhere; again: back to where he was (a click on its sidebar row only goes there) |
 | ⌥W then `,` | sleep this agent tab (its process ends, the tab stays, 󰒲 on it); on a sleeping tab, wake it. A refusal is a toast. Space Space (or ⏎) in a sleeping tab's pane wakes it too |
 | prefix v | select a range of tabs (h/l extend, H or ⏎ park, m move, x close, ⇧Y confirms, any other key cancels (homes skipped, ⌘Z reopens), Esc) |
 | prefix Q | close this space (y/n; never main) |
