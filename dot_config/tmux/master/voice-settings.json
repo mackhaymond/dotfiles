@@ -1,7 +1,28 @@
 {
-  "enabledPlugins": { "tmux-channel@tmux-mcp": true },
+  "enabledPlugins": {
+    "tmux-channel@tmux-mcp": true
+  },
   "disableClaudeAiConnectors": true,
   "enableArtifact": false,
-  "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "75" },
-  "permissions": { "allow": ["mcp__kite__*"] }
+  "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "75"
+  },
+  "permissions": {
+    "allow": [
+      "mcp__kite__*"
+    ]
+  },
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" report || exit 0"
+          }
+        ]
+      }
+    ]
+  }
 }
