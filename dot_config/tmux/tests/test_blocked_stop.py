@@ -8,7 +8,10 @@ harness's "Stop hook feedback" record: a late tool event after a real end (or
 an interrupt) resurrects nothing. Same private-server harness as
 test_agent_ask_from. Run with unittest.
 """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
+import time
 import unittest
 
 import test_agent_ask_from as af
@@ -117,6 +120,51 @@ class BlockedStopTests(sn.IndicatorNoticeTests):
         self.assertFalse(self.tp.exists())
         self.tool()
         self.assertEqual(self.state(), was)
+
+    # THE TURN-END CHECK: tmux-mcp says whether it sent this very Stop on.
+
+    def verdicts(self, answer, status=200, wait=0):
+        """A server that gives `answer` to every Stop; the list of what it was asked."""
+        asked = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                asked.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+                time.sleep(wait)
+                self.send_response(status)
+                self.end_headers()
+                try:
+                    self.wfile.write(answer.encode())
+                except OSError:
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.env["AGENT_STOP_VERDICT_URL"] = "http://127.0.0.1:%d/hooks/stop-verdict" % server.server_port
+        return asked
+
+    def test_a_stop_the_turn_end_check_sent_on_writes_nothing(self):
+        asked = self.verdicts("blocked", wait=0.3)
+        self.write()
+        self.raw("running", self.hook("UserPromptSubmit", prompt="do it"))
+        self.assertEqual(self.state(), "running")
+        before = self.opt("@agent_since")
+        self.raw("done", self.hook("Stop", last_assistant_message="The last tests run."))
+        self.assertEqual((self.state(), self.opt("@agent_since"), self.opt("@agent_turn_end")), ("running", before, ""))
+        self.assertEqual([a["last_assistant_message"] for a in asked], ["The last tests run."])
+
+    def test_any_other_answer_or_none_ends_the_turn(self):
+        self.write()
+        for answer, status in (("", 200), ("unauthorized", 401)):
+            self.verdicts(answer, status)
+            self.finish()
+        self.env["AGENT_STOP_VERDICT_URL"] = "http://127.0.0.1:1/"
+        self.finish()
 
 
 if __name__ == "__main__":

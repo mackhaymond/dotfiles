@@ -3542,6 +3542,22 @@ stop_blocked() {
     esac
     return 1
 }
+#   THE TURN-END CHECK (2027-01-01). tmux-mcp blocks a Stop that would leave
+# work unfinished with nothing to wake the agent (its docs/wakes.md). That
+# happens often enough, and by design, that the re-arm above is too late: done
+# has gone out by then, to Mack's phone and to a child's parent. So the done
+# mode asks it first. stop_goes_on: 0 when this very Stop was blocked. It waits
+# for the check, 1.5 s at most and mostly 0.2 s; no server, an older one or no
+# answer is no. Claude only. Asked before agent-bg-pending, so a wake the check
+# has just made counts as work out.
+#   Skipped where tmux-mcp has never run (a test's $HOME).
+STOP_VERDICT_URL="${AGENT_STOP_VERDICT_URL:-http://127.0.0.1:7998/hooks/stop-verdict}"
+stop_goes_on() {
+    [ -n "$payload" ] || return 1
+    [ -n "${AGENT_STOP_VERDICT_URL:-}" ] || [ -d "$HOME/.local/state/tmux-mcp" ] || return 1
+    [ "$(curl -s --noproxy '*' --connect-timeout 0.3 --max-time 2.5 -H 'content-type: application/json' \
+              --data-binary @- "$STOP_VERDICT_URL" <<<"$payload" 2>/dev/null || true)" = blocked ]
+}
 #   CODEX (2026-12-14): its Stop hooks run in parallel too, and a blocked
 # Stop writes no record of its own - the turn simply has no turn end yet. So
 # codex_stop_blocked asks the window's rollout (@agent_rollout, which the
@@ -5022,6 +5038,9 @@ case "$mode" in
                 2) cx_inbox_defer; exit 0 ;;
             esac
         fi
+        # The turn goes on (THE TURN-END CHECK): nothing ended, so nothing is
+        # written, and the Stop that ends it does all of this.
+        if [ "$agent" = claude ] && stop_goes_on; then exit 0; fi
         # When the session's next schedule fires (0: it did not say), for the
         # next prompt's SCHEDULED PROMPTS look. In the Stop's own command list.
         if [ "$agent" = claude ]; then

@@ -203,7 +203,7 @@ payload on stdin. Hook processes are children of the agent, so
 | `PermissionRequest`, `Notification` (matcher `permission_prompt`) | `needs-approval` → `needs-input` (yellow: approvals and questions are one state since 2026-08-21) |
 | `SubagentStop` | `subagent-stop` (the asking subagent's end ends its gate; see **Asker gate**) |
 | `StopFailure` | `failed` (red) — except `error` `rate_limit`, which marks the window **rate-limited** (`paused` + `@agent_limit`, §7) |
-| `Stop` | `done` |
+| `Stop` | `done` (claude: asks tmux-mcp first whether its turn-end check sent this very Stop on, `stop_goes_on`; then nothing is written, see **THE TURN-END CHECK** in the script) |
 | `SessionEnd` | `clear` (skips reasons `clear`/`resume` — a new SessionStart follows — and any window carrying `@agent_asleep`: that SessionEnd is the sleep's SIGTERM, so `clear_state`, the parent/spawn unsets and the kids reconcile are all skipped and the tab stays the same idle agent) |
 
 Note: only `permission_prompt` notifications tint the tab — Claude's
