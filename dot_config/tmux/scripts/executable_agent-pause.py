@@ -134,7 +134,11 @@ RESUME_MSG = (
 
 # Sessions that only park or mirror windows (agent-jump.sh's EXCLUDE): a
 # window linked into one of these AND a real session is shown by the real one.
-EXCLUDE = {"agents", "stash", "scratch", "btop-popup"}
+EXCLUDE = {"agents", "stash", "scratch", "btop-popup", "master"}
+# Mack's master agent (docs/master.md) is no worker: it answers him, in its own
+# session alone. A pause never reaches it, nor would he want it to: he may ask
+# it about the paused ones.
+MASTER = "master"
 # Claude Code's kernel p_comm is its version ("2.1.170"); see the watcher's
 # AGENT_PAT. Only the fallback for a pane with no session record. An
 # `opencode` pane counts only in a window the watcher or plugin marked
@@ -702,6 +706,8 @@ def scan(panes, recs, verdicts):
         head = rows[0]
         if wid not in verdicts and not any(r["pane_id"] in recs for r in rows):
             continue   # not an agent window at all
+        if all(r["session_name"] == MASTER for r in rows):
+            continue
         ok, why = verdicts.get(wid, (False, "no agent state"))
         if not ok:
             idle.append({"window_id": wid, "location": head["location"], "state": why,

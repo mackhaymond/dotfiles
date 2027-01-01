@@ -1243,14 +1243,22 @@ do_close() {
 
     local info
     info=$(tmux display-message -p -t "$pane" \
-        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{@agent_asleep}|#{@agent_turn_start}#{@agent_turn_end}#{@thread_at}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
+        '#{pane_id}|#{pane_pid}|#{pane_tty}|#{session_name}|#{session_id}|#{session_created}|#{window_index}|#{pane_current_path}|#{@stash_origin}|#{session_path}|#{@space_color}|#{@space_hidden}|#{@space_hidden_sessions}|#{@stash_origin_dir}|#{@stash_origin_color}|#{window_id}|#{@agent_spawn_id}|#{@agent_spawn_result}|#{?#{@agent_child},#{@agent_child},#{?#{@agent_kid_orphan},,#{@agent_parent}}}|#{?#{||:#{@agent_kids_sub},#{@agent_kids}},1,}|#{@agent_asleep}|#{@agent_turn_start}#{@agent_turn_end}#{@thread_at}|#{@agent_master}|#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}' 2>/dev/null)
     # display-message against a dead target can succeed with an empty
     # expansion — test the expansion, not the exit status.
     local pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor label
-    local win_id spid sres linkp haskids asleep prompted
+    local win_id spid sres linkp haskids asleep prompted master
     IFS='|' read -r pane_id pane_pid pane_tty sess tsess tcreated widx cwd origin spath scolor shid hlist odir ocolor \
-        win_id spid sres linkp haskids asleep prompted label <<<"$info"
+        win_id spid sres linkp haskids asleep prompted master label <<<"$info"
     [ -n "$pane_id" ] || { busy_clear "$CLOSE_MARKED"; return 1; }
+    # Mack's master agent (docs/master.md) is never closed: the keys refuse it
+    # first (spaces.conf); this holds for the agent menu's x and any other caller.
+    if [ -n "$master" ]; then
+        busy_clear "$win_id"
+        log "close $sess:$widx refused: the master agent"
+        msg -k warn "$(tmux show-option -gqv @master_stays 2>/dev/null | grep . || echo 'master: this tab always stays')"
+        return 3
+    fi
     if [ "$win_id" != "$CLOSE_MARKED" ]; then
         local verb=closing
         [ -n "$pin" ] && verb=parking
@@ -1340,7 +1348,7 @@ do_close() {
     # The built-in names are stash.sh hidden_sessions' floor, for a server
     # running without the spaces config.
     if [ -n "$pin" ] && { [ -z "$inspace" ] || [[ "$sess" == ptymcp-* ]] \
-            || [[ " agents scratch btop-popup pending " == *" $sess "* ]]; }; then
+            || [[ " agents scratch btop-popup pending master " == *" $sess "* ]]; }; then
         local hwhy="it's in the hidden session $sess, not a tab"
         busy_clear "$win_id"
         log "close --pin $sess:$widx refused: $hwhy"

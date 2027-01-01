@@ -161,15 +161,15 @@ fn a_message_takes_the_last_lines_corner() {
 }
 
 /// A quiet day: no block has anything; the shelf is its one line, empty
-/// but for the keys hint.
+/// but for the keys hint, under the master's.
 #[test]
 fn a_quiet_day_is_one_line() {
     let rows: Vec<String> = inbox_rows().into_iter().filter(|r| !r.starts_with("stash\x1f")).collect();
     let v = built_of(rows, ("@2", "main"), "all", "inbox");
     let f = layout(&v, 44, 60, &Opts::default());
     let ls = shelf_lines(&f);
-    assert_eq!(ls.len(), 1, "{ls:#?}");
-    assert!(ls[0].trim() == "⌃S ? keys", "{ls:#?}");
+    assert_eq!(ls.len(), 2, "{ls:#?}");
+    assert!(ls[0].trim() == "◆  master" && ls[1].trim() == "⌃S ? keys", "{ls:#?}");
 }
 
 /// Shrinking: every row exactly its width, the shelf never more than the
@@ -201,11 +201,11 @@ fn the_shelf_gives_way_row_by_row() {
     let f = layout(&v, 44, 8, &Opts::default());
     let ls = shelf_lines(&f);
     assert!(ls.last().is_some_and(|l| l.contains("SETTLE")), "{ls:#?}");
-    // With no SETTLE, the one line is NEXT, never an empty line.
+    // With no SETTLE, the one line (under the master's) is NEXT, never an empty line.
     let mut quiet = full_view();
     quiet.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).for_each(|a| a.settle = None);
     let ls = shelf_lines(&layout(&quiet, 44, 8, &Opts::default()));
-    assert!(ls.len() == 1 && ls[0].trim_start().starts_with("NEXT") && ls[0].trim_end().ends_with("⌃S ? keys"), "{ls:#?}");
+    assert!(ls.len() == 2 && ls[1].trim_start().starts_with("NEXT") && ls[1].trim_end().ends_with("⌃S ? keys"), "{ls:#?}");
 }
 
 /// A snooze recommendation whose time has come is a plain settle (never

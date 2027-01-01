@@ -8,7 +8,7 @@
 //!   `list` print). Each entry is the window's row in its record's session
 //!   (a linked window's first non-hidden one), where a jump lands.
 //! - `spaces`: one per tmux session, sorted by name (code point order, the
-//!   Python `sorted()`), minus HIDDEN (agents, scratch, btop-popup;
+//!   Python `sorted()`), minus HIDDEN (agents, scratch, btop-popup, master;
 //!   exact names) and the stash. Each carries its counts, its ACTIVE window's
 //!   cwd and branch, and the repo's ahead/behind/dirty when known.
 //! - `spaces[i].agents`: that session's windows that have an agent state, plus
@@ -1537,6 +1537,10 @@ pub struct ViewModel {
     /// inbox shelf's CLOSED line. None from a build alone; the UIs set it
     /// beside the stashed entries ([`ViewModel::add_closed`]).
     pub closed: Option<crate::stashed::Closed>,
+    /// THE MASTER ([`Snapshot::master`]): the sidebar's one fixed row at the
+    /// bottom, and nothing else (no space, count, NEEDS YOU entry, slot or
+    /// letter: Mack goes to it, it never calls him). None: not running.
+    pub master: Option<Agent>,
 }
 
 /// The sidebar's SCOPE (agent-roster.py `Strip.scope`): `"space"` shows only
@@ -1836,10 +1840,11 @@ impl ViewModel {
             if !c.session.is_empty() {
                 Some(c.session.clone())
             } else {
-                snap.rows(&c.window_id).next().map(|w| w.session.clone())
+                snap.find(&c.window_id).map(|w| w.session.clone())
             }
         });
         let cw = cur_win.as_deref();
+        let master = snap.master.as_ref().map(|w| Agent::from_window(w, blink, cw, now));
         let slots = assign_slots(&snap.windows, now, memo);
         // `@spaces` on (the global option, off this view's client row, else
         // any client's): shells, and the pending spaces, are a thing.
@@ -1944,7 +1949,11 @@ impl ViewModel {
             needs,
             spaces,
             parked,
-            log: log.into_iter().map(|e| LogEntry::new(e, now)).collect(),
+            // (Nor does the log speak of the master.)
+            log: log
+                .into_iter()
+                .filter(|e| e.session != model::MASTER && snap.master.as_ref().is_none_or(|m| m.id != e.window_id))
+                .map(|e| LogEntry::new(e, now)).collect(),
             watcher_age,
             locale: collator.name().to_string(),
             slot_width: hotkeys::slot_width(slots.values().copied().max()),
@@ -1956,6 +1965,7 @@ impl ViewModel {
             desk: Vec::new(),
             kids,
             closed: None,
+            master,
         }
     }
 

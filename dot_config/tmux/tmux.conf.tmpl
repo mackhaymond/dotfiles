@@ -64,8 +64,9 @@ set -g @spaces on
 # status line (agents alone has hundreds of windows). Marked @space_hidden 1
 # whatever @spaces says. The ONE list; spaces.conf and space.sh read it.
 # pending holds the claudes a picker's sentence started, until each has made
-# its space (space.sh: pending spaces).
-set -g @space_hidden_sessions 'agents stash scratch btop-popup pending'
+# its space (space.sh: pending spaces). master is Mack's one master agent
+# (scripts/master.sh, docs/master.md), reached by ⌥W ⌥W alone.
+set -g @space_hidden_sessions 'agents stash scratch btop-popup pending master'
 
 #### end general setup ####
 
@@ -950,7 +951,8 @@ set -g @stash_live '#{W:#{?#{@stash_sel},1,}}'
 # cancels it. It is reachable from inside the mode because tmux takes the
 # prefix key before any table lookup and switches to the prefix table from
 # wherever the client is (checked on 3.7c: in `stash`, C-s v ran this binding).
-bind-key v if -F "#{E:@stash_live}" { run-shell "#{HOME}/.config/tmux/scripts/stash.sh sel-cancel" } { switch-client -T stash ; run-shell "#{HOME}/.config/tmux/scripts/stash.sh sel-start here '#{window_id}'" }
+# On the master agent (docs/master.md; it never parks) it only says so.
+bind-key v if -F "#{@agent_master}" { run-shell -b "#{@notify_sh} -k warn -c '#{client_name}' -- '#{@master_stays}'" } { if -F "#{E:@stash_live}" { run-shell "#{HOME}/.config/tmux/scripts/stash.sh sel-cancel" } { switch-client -T stash ; run-shell "#{HOME}/.config/tmux/scripts/stash.sh sel-start here '#{window_id}'" } }
 
 # NOT run-shell -b: two quick taps backgrounded both read the same cursor and
 # both wrote cursor+1, so the selection stopped growing while the keys kept
@@ -1176,7 +1178,9 @@ bind-key C-s run-shell -b '{{ .chezmoi.homeDir }}/.config/tmux/scripts/resurrect
 #   pending claudes a picker's sentence started (space.sh, pending spaces).
 #           What makes one pending is window options resurrect cannot save,
 #           and a restart frees the space numbers they held anyway.
-set -g @resurrect-exclude-sessions 'agents ptymcp-* pending'
+#   master  the master agent: master.sh keeps its session id and brings it
+#           back itself (the end of the restore hook below, or ⌥W ⌥W).
+set -g @resurrect-exclude-sessions 'agents ptymcp-* pending master'
 
 # After every save:
 #   assistant-save.sh  the plugin's assistant detection with its --help parse
@@ -1204,9 +1208,11 @@ set -g @resurrect-hook-post-save-all "bash '{{ .chezmoi.homeDir }}/.config/tmux/
 #                         sessionId, the only pointer to that conversation.
 #   agent-restore-prune   kills restored `agents` windows. Nothing saves them
 #                         any more; this cleans up after saves made before that.
+#   master.sh ensure      the master agent's tab, resumed in the background
+#                         (after assistant-restore's wait for the MCP servers)
 #   @resurrect_restored / @resurrect_restoring  restore markers: saves hold off
 #                         while a restore is in flight (docs/kill-guard.md)
-set -g @resurrect-hook-post-restore-all "bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/assistant-restore.sh'; [ -f '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-sleep.sh' ] && bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-sleep.sh' restore; bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/stash.sh' restore-state; bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-restore-prune.sh'; tmux set-option -g @resurrect_restored \$(date +%s); tmux set-option -gu @resurrect_restoring"
+set -g @resurrect-hook-post-restore-all "bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/assistant-restore.sh'; [ -f '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-sleep.sh' ] && bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-sleep.sh' restore; bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/stash.sh' restore-state; bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/agent-restore-prune.sh'; tmux set-option -g @resurrect_restored \$(date +%s); tmux set-option -gu @resurrect_restoring; [ -f '{{ .chezmoi.homeDir }}/.config/tmux/scripts/master.sh' ] && bash '{{ .chezmoi.homeDir }}/.config/tmux/scripts/master.sh' ensure"
 
 # Structure changed: a debounced save soon after (resurrect-save-soon.sh), so a
 # crash loses at most about a minute of layout. Detach takes a full save.

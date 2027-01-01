@@ -475,7 +475,7 @@ impl Bar {
         bar.jump = matches!(me.status.key_table.as_str(), "jump" | "jump2");
         bar.jump2 = me.status.key_table == "jump2";
         let session = if me.session.is_empty() {
-            snap.rows(&me.window_id).next().map(|w| w.session.clone()).unwrap_or_default()
+            snap.find(&me.window_id).map(|w| w.session.clone()).unwrap_or_default()
         } else {
             me.session.clone()
         };

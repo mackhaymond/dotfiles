@@ -27,7 +27,7 @@ use crate::tmux::Snapshot;
 
 /// Sessions the picker never lists: tmux.conf's `@space_hidden_sessions`,
 /// which the script reads live (exact names).
-pub const EXCLUDE: [&str; 5] = ["agents", "stash", "scratch", "btop-popup", "pending"];
+pub const EXCLUDE: [&str; 6] = ["agents", "stash", "scratch", "btop-popup", "pending", "master"];
 
 /// A session's agent rollup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

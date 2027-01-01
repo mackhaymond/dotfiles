@@ -1258,7 +1258,7 @@ fi
 # Free text last. No state here: that is agent-status's (status_ok). FAMILY:
 # either side of a delegation (the links, not their state).
 FAMILY="#{?#{||:#{@agent_child},#{@agent_parent}},delegated-child,#{?#{@agent_kids},delegating,}}"
-HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents scratch btop-popup pending #{@space_hidden_sessions} }},1,0}"
+HIDDEN="#{?#{||:#{@space_hidden},#{m:* #{session_name} *, stash agents scratch btop-popup pending master #{@space_hidden_sessions} }},1,0}"
 # Sleep's family sides (docs/agent-sleep.md "Families"): a CHILD has a link
 # up or an agent-spawn id, a PARENT children of its own (or under a child).
 SIDES="#{?#{||:#{@agent_child},#{||:#{@agent_parent},#{@agent_spawn_id}}},1,}${US}#{?#{||:#{@agent_kids},#{@agent_kids_sub}},1,}${US}#{@agent_spawn_id}"

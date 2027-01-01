@@ -11,7 +11,12 @@ use std::collections::HashSet;
 
 /// Sessions never shown as spaces or agents (agent-roster.py `HIDDEN`); the
 /// stash (`HOLD`) is shown separately, as `parked`. Exact name match.
-pub const HIDDEN: [&str; 3] = ["agents", "scratch", "btop-popup"];
+/// (`master`: the master agent's session. Its window is kept apart by its own
+/// option, [`crate::tmux::Snapshot::master`]; this holds for the moment
+/// before that is set.)
+pub const HIDDEN: [&str; 4] = ["agents", "scratch", "btop-popup", MASTER];
+/// The master agent's session (master.sh's).
+pub const MASTER: &str = "master";
 /// What a NEEDS YOU stamp reads when the window has none: the library's
 /// `returned` sort key for a missing `since` (it sorts last in its tier).
 pub const NO_STAMP: &str = "9999999999";

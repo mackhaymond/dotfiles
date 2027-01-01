@@ -64,11 +64,13 @@ is no `jump` table (M-w is tmux.conf's ⌥W menu again).
 
 ## Hidden sessions
 
-`agents stash scratch btop-popup pending` get `@space_hidden 1`: by the
+`agents stash scratch btop-popup pending master` get `@space_hidden 1`: by the
 `session-created[20]` hook (pure tmux, at birth) and by `space.sh sync` (on
 load, on `session-closed[20]`/`session-renamed[20]`). They have no tab, no
 number, no home and no registry entry, and the status formats never loop into
-them — `agents` alone holds hundreds of windows.
+them — `agents` alone holds hundreds of windows. `master` is the master agent's
+(docs/master.md): one tab, reached by ⌥W ⌥W, on which the keys that close,
+replace or add a tab refuse.
 
 ## Home: the space's main shell
 

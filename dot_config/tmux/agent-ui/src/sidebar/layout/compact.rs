@@ -46,6 +46,7 @@
 //!   x Todoist CS…  ▎ x    one line: its name fits, or short of rows
 //!  ❯ j f e         ❯ j    the space's shells: ONE row of 2-cell caps
 //!
+//!   ◆ master        ◆     the MASTER's row, its state its mark's colour
 //!   1 2 3 4 5  P7  ▌ 1    the dock: 2-cell space caps (the client's
 //!                    2    solid), PARKED's count; the rail one a row
 //! ```
@@ -93,6 +94,10 @@
 //!   state's; a pinned agent: its ⌥W digit). The RAIL keeps its own look:
 //!   no blocks, no gaps, no card tint, idle caps a quiet tint of their
 //!   space's colour, a parent's kid count on its cap.
+//! - THE MASTER ([`super::master`]): one fixed row above the dock's caps
+//!   ([`master_row`]), once 3 rows are left under the top. Its mark says its
+//!   state: blue working, yellow waiting for him, red failed; steady, on no
+//!   tint. Dim: not running. He is on it: lifted, as his own card.
 //! - ⌥W armed: every cap inverted (peach on crust, the full layout's
 //!   [`ARMED`]), since the letters are all that matters then.
 //! - An agent in NEEDS YOU is listed there ONLY, at every height (unlike
@@ -203,7 +208,12 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     // ONE row (the client's space and PARKED, or PARKED alone) at any
     // height from 2 free rows; its other rows go only after every need has
     // a row.
+    // (The master's row first, above it: once 3 rows are left, so the body
+    // and the dock keep one each.)
     let left = h.saturating_sub(nt);
+    let master = (left >= 3).then(|| master_row(view, k));
+    let above = usize::from(master.is_some());
+    let left = left - above;
     let budget = match left {
         0 | 1 => 0,
         _ if k.rail => (left / 3).min(left.saturating_sub(view.needs.len())).max(1),
@@ -215,7 +225,7 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     // beneath moves.)
     // (The gap rows under the top and above the dock are the body's to give
     // up: [`choose`].)
-    let Chosen { lead, needs, mid, agents, level } = choose(view, k, body, nt > 0, !dock.rows.is_empty());
+    let Chosen { lead, needs, mid, agents, level } = choose(view, k, body, nt > 0, above > 0 || !dock.rows.is_empty());
 
     let mut rows = top;
     if lead {
@@ -232,11 +242,13 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     frame.agents = at..rows.len();
     let pinned: Vec<usize> = frame.agents.clone().filter(|&y| rows[y].pinned).collect();
     frame.pinned = pinned.first().zip(pinned.last()).map_or(at..at, |(a, b)| *a..b + 1);
-    while rows.len() + dock.rows.len() < h {
+    while rows.len() + above + dock.rows.len() < h {
         rows.push(if k.rail { blank(w) } else { gap(w) });
     }
+    frame.master = rows.len()..rows.len() + above;
+    rows.extend(master);
     let at = rows.len();
-    frame.dock = at..at + dock.rows.len();
+    frame.dock = frame.master.start..at + dock.rows.len();
     frame.spaces = dock.spaces.map_or(at..at, |(a, b)| at + a..at + b);
     frame.parked = dock.parked.map_or(h..h, |y| at + y..at + y + 1);
     rows.extend(dock.rows);
@@ -256,8 +268,9 @@ pub(super) fn layout(view: &ViewModel, width: u16, height: u16, opts: &Opts) -> 
     // The newest live toast over the first blank row between the body and
     // the dock (not the message's); with none, the row under the top (its
     // gap row while the gaps show). Never
-    // the last row: `toast_compact` where it has room, else its glyph
-    // alone.
+    // the last row, nor the master's (the row under the top is above it
+    // wherever it is drawn): `toast_compact` where it has room, else its
+    // glyph alone.
     let live = opts.bar.toasts.iter().filter(|t| t.live(cx.now)).max_by_key(|t| (t.at_ms, t.seq));
     if let Some(t) = live.filter(|_| h >= 2 && w > 0) {
         let pad = (frame.agents.end..frame.dock.start.min(h - 1)).find(|&y| Some(y) != said);
@@ -1947,6 +1960,29 @@ fn toast_row(t: &Toast, w: usize) -> Row {
 }
 
 // ---------------------------------------------------------------- the dock
+
+/// THE MASTER's row: COMPACT ` ◆ master` (the mark in a cap's cells), the
+/// rail an edge cell and the mark's 3-cell cap. The mark in its state's
+/// colour (none: idle), bold while there is one.
+fn master_row(view: &ViewModel, k: K) -> Row {
+    use super::master::{mine, state, up, State, MARK, NAME};
+    let (mine, up) = (mine(view), up(view));
+    let ink = if mine { "text" } else if up { IDLE_INK } else { super::dim(true) };
+    let hue = view.master.as_ref().and_then(|a| match state(a, k.now) {
+        State::Quiet => None,
+        State::Waits if a.cat != Some(Cat::Failed) => Some(cat_hue(Cat::NeedsInput)),
+        _ => a.cat.map(|c| cat_word(a, c).hue),
+    });
+    let cap = format!(" {MARK} ");
+    let cap = hue.map_or_else(|| seg(cap.clone(), ink), |h| bold(cap.clone(), h));
+    let segs = if k.rail {
+        vec![if mine { seg(RAIL_HEAVY, MINE_HUE) } else { seg(" ", "text") }, cap]
+    } else {
+        vec![cap, if mine { bold(NAME, ink) } else { seg(NAME, ink) }]
+    };
+    let bg = if mine { Ink::Pal(MINE_BG) } else { dock_bg(k.rail) };
+    click(line(k.w, segs).bg(Some(bg)), k.w, Target::Master)
+}
 
 /// The dock's rows, where its spaces are, and where PARKED is (row
 /// indices within it).

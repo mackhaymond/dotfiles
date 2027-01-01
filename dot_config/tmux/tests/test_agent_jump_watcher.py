@@ -191,7 +191,7 @@ if os.environ.get("FAKE_AGENT_STATUS_RC"):
 if sys.argv[1:] != ["returned"]:
     sys.exit(2)
 W = json.load(open(os.environ["FAKE_TMUX_STATE"]))["windows"]
-EX = " agents stash scratch btop-popup "
+EX = " agents stash scratch btop-popup master "
 o = lambda w, k: W[w].get("opts", {}).get(k, "")
 on = lambda v: v.strip() not in ("", "0")
 def hidden(w):

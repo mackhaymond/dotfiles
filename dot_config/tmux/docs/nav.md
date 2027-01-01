@@ -22,11 +22,12 @@ to the start of the chain in one step.
   collapse, and back keeps at most 50 entries (`NAV_CAP`).
 - Back and forward skip, and drop, entries whose window is gone or now lives
   only in a hidden session (`@space_hidden`, or a name in
-  `@space_hidden_sessions`: agents stash scratch btop-popup). A parked
+  `@space_hidden_sessions`: agents stash scratch btop-popup master). A parked
   tab is one example. A window moved to another visible space is followed
   there. Crossing spaces is fine. Landing in a hidden session never happens.
 - A client sitting in a hidden session records nothing. Option-X from there
-  returns to the last recorded tab.
+  returns to the last recorded tab. So does a second ⌥W ⌥W on the master agent
+  (docs/master.md; `nav.sh last`): a visit there leaves the history as it was.
 - If there is nothing to move to, a chip says "nothing to go back to" or
   "nothing to go forward to".
 - The sidebar refresh (`notifyutil -p com.mackhaymond.tmux.focus`) comes from

@@ -100,7 +100,7 @@ STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 KDIR="$STATE_HOME/tmux-kept"
 NEXT_FILE="$KDIR/tick-next"
 DAY=86400
-HIDDEN=" agents scratch btop-popup pending stash "
+HIDDEN=" agents scratch btop-popup pending master stash "
 
 if [ -n "${KEPT_NOW:-}" ]; then NOW="$KEPT_NOW"; else NOW=$(date +%s); fi
 

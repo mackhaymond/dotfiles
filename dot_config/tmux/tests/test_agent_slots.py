@@ -77,7 +77,7 @@ for old, new in PATCHES:
 # jw.DEFAULT_PROCS: claude pid 4242 owns this tty, so no window here is ever
 # GC'd and every one of them has a live agent; only its state decides.
 AGENT_TTY = "/dev/ttys900"
-HIDDEN = ("agents", "stash", "scratch", "btop-popup")
+HIDDEN = ("agents", "stash", "scratch", "btop-popup", "master")
 
 
 def A(session, index, state=None, slot=None, **opts):

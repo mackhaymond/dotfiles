@@ -1,0 +1,62 @@
+{
+  "autoMemoryEnabled": false,
+  "includeGitInstructions": false,
+  "env": { "ENABLE_TOOL_SEARCH": "false" },
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Read", "Grep", "Glob", "Agent",
+      "mcp__tmux__list_panes", "mcp__tmux__read_pane", "mcp__tmux__whoami", "mcp__tmux__find_turns"
+    ],
+    "deny": [
+      "Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "SendMessage", "AskUserQuestion",
+      "mcp__claude-in-chrome", "mcp__easel",
+      "Read(~/.local/state/tmux-mcp/**)",
+      "Read(~/.local/state/tmux-pty-mcp/token)",
+      "Read(~/.local/state/cua-cred/**)",
+      "Read(~/.config/cua-cred/**)",
+      "Read(~/.claude.json)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.gnupg/**)",
+      "Read(//**/.env)", "Read(//**/.env.*)",
+      "mcp__tmux__message_agent", "mcp__tmux__send_keys", "mcp__tmux__answer_limit_dialog",
+      "mcp__tmux__name_pane", "mcp__tmux__notify_user", "mcp__tmux__progress",
+      "mcp__tmux__spawn_subagent", "mcp__tmux__wait_subagents", "mcp__tmux__subagent_result",
+      "mcp__tmux__list_subagents", "mcp__tmux__send_subagent", "mcp__tmux__cancel_subagent",
+      "mcp__tmux__adopt_subagent", "mcp__tmux__detach_subagent"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "^(?!(Read|Grep|Glob|Agent|Task|mcp__tmux__(list_panes|read_pane|whoami|find_turns))$)",
+        "hooks": [ { "type": "command", "command": "echo 'master: read-only session, this tool is refused' >&2; exit 2" } ] },
+      { "matcher": "Agent|Task",
+        "hooks": [ { "type": "command", "command": "jq -e '.tool_input.isolation == null' >/dev/null 2>&1 || { echo 'master: a subagent runs here, never in a worktree or the cloud' >&2; exit 2; }" } ] },
+      { "matcher": "Read|Grep|Glob",
+        "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" guard || exit 2" } ] }
+    ],
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" started" } ] },
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" idle claude" } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" running claude" } ] }
+    ],
+    "PostToolUse": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" heartbeat claude" } ] }
+    ],
+    "SubagentStop": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" subagent-stop claude" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" done claude" } ] }
+    ],
+    "StopFailure": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" failed claude" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/agent-tab-indicator.sh\" clear claude" } ] }
+    ]
+  }
+}

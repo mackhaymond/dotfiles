@@ -847,26 +847,26 @@ fn a_toast_takes_a_blank_row() {
     }
 }
 
-/// (6) Short frames: the dock keeps one row and yields the rest to NEEDS
-/// YOU (three needs here).
+/// (6) Short frames: the dock keeps one row under the master's and yields
+/// the rest to NEEDS YOU (three needs here).
 #[test]
 fn the_dock_yields_to_needs() {
     let v = day();
     assert_eq!(v.needs.len(), 3);
     let o = Opts { bar: Bar::default(), ..opts(Mode::Compact) };
     let need_rows = |f: &Frame| need_wins(f).len();
-    let f = layout(&v, 14, 4, &o);
-    assert_eq!(f.dock.len(), 1, "{:#?}", texts(&f));
+    let f = layout(&v, 14, 5, &o);
+    assert_eq!(f.dock.len(), 2, "{:#?}", texts(&f));
     assert_eq!(need_rows(&f), 2, "{:#?}", texts(&f));
     assert!(texts(&f)[f.needs.end - 1].contains('+'), "the rest counted: {:#?}", texts(&f));
-    assert!(texts(&f)[f.dock.start].contains("P1"), "PARKED kept: {:#?}", texts(&f));
-    let f = layout(&v, 14, 3, &o);
-    assert_eq!((f.dock.len(), f.needs.len()), (1, 2), "{:#?}", texts(&f));
+    assert!(texts(&f)[f.spaces.start].contains("P1"), "PARKED kept: {:#?}", texts(&f));
+    let f = layout(&v, 14, 4, &o);
+    assert_eq!((f.dock.len(), f.needs.len()), (2, 2), "{:#?}", texts(&f));
     // Every need has its row: the dock may take its second row back.
-    let f = layout(&v, 14, 6, &o);
-    assert!(need_rows(&f) == 3 && f.dock.len() <= 2, "{:#?}", texts(&f));
-    let f = layout(&v, 4, 5, &Opts { mode: Mode::Rail, ..o });
-    assert_eq!((need_rows(&f), f.dock.len()), (3, 1), "{:#?}", texts(&f));
+    let f = layout(&v, 14, 7, &o);
+    assert!(need_rows(&f) == 3 && f.dock.len() <= 3, "{:#?}", texts(&f));
+    let f = layout(&v, 4, 6, &Opts { mode: Mode::Rail, ..o });
+    assert_eq!((need_rows(&f), f.dock.len()), (3, 2), "{:#?}", texts(&f));
 }
 
 /// (7) A caps row's `+K` and a fold's `○` are targets: the fold's the
@@ -988,9 +988,9 @@ fn the_live_names_read_whole() {
                     assert!(text.contains(word) || text.replace(' ', "").contains(&words.replace(' ', "")), "{asks} {h} {}: {words:?} in {text:?}", a.window_id);
                 }
             }
-            // One dock row: the 5 spaces and PARKED.
-            assert_eq!(f.dock.len(), 1, "{t:#?}");
-            assert_eq!(t[f.dock.start], " 1 2 3 4 5  P7", "{t:#?}");
+            // One dock row under the master's: the 5 spaces and PARKED.
+            assert_eq!(f.dock.len(), 2, "{t:#?}");
+            assert_eq!(t[f.spaces.start], " 1 2 3 4 5  P7", "{t:#?}");
         }
     }
 }
@@ -1448,10 +1448,10 @@ fn the_rail_gives_the_number_a_spare_row() {
     assert_eq!((rows_of(&f, "@8").len(), rows_of(&f, "@9").len()), (1, 1), "{t:#?}");
     // Only spare rows: given back top first (NEEDS YOU's, then the cards);
     // with none, every card one row.
-    let f = layout(&v, 4, 12, &opts(Mode::Rail));
+    let f = layout(&v, 4, 13, &opts(Mode::Rail));
     let n: Vec<usize> = ["@7", "@2", "@3"].iter().map(|w| rows_of(&f, w).len()).collect();
     assert_eq!(n, [2, 2, 1], "{:#?}", texts(&f));
-    let f = layout(&v, 4, 10, &opts(Mode::Rail));
+    let f = layout(&v, 4, 11, &opts(Mode::Rail));
     for win in ["@2", "@3", "@4", "@5", "@6", "@7"] {
         assert!(rows_of(&f, win).len() <= 1, "{win}: {:#?}", texts(&f));
     }

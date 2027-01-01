@@ -125,7 +125,8 @@ impl Activity {
     }
 
     /// Fill in [`crate::view::Agent::blurb`] for every working agent of
-    /// `view` (spaces and NEEDS YOU alike); every other agent's stays None.
+    /// `view` (spaces, NEEDS YOU and the master alike); every other agent's
+    /// stays None.
     pub fn apply(&mut self, view: &mut ViewModel) {
         // What no pass has asked for in a while goes ([`KEEP`]).
         let keep = self.keep;
@@ -135,12 +136,13 @@ impl Activity {
         // or failed agent with a workflow or cua flag, whose own line says
         // what it needs.
         let working = |a: &crate::view::Agent| a.cat == Some(crate::model::Cat::Working);
-        let any = view.spaces.iter().flat_map(|s| s.agents.iter()).any(working);
+        let any = view.spaces.iter().flat_map(|s| s.agents.iter()).chain(&view.master).any(working);
         if !any {
             return;
         }
         self.scan_sessions();
-        for a in view.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).chain(view.needs.iter_mut().map(|n| &mut n.agent)) {
+        let needs = view.needs.iter_mut().map(|n| &mut n.agent);
+        for a in view.spaces.iter_mut().flat_map(|s| s.agents.iter_mut()).chain(needs).chain(&mut view.master) {
             // (Kinds with transcripts of their own, which no Claude reader
             // may parse: no blurb.)
             a.blurb = if !working(a) || crate::insight::OWN_TRANSCRIPT.contains(&a.kind.as_str()) {

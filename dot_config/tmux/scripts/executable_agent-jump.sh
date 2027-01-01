@@ -65,7 +65,8 @@
 #
 # NEVER INTO: agents (pty-MCP shells), stash (the
 # parked-tab holding session — switching there would land you inside the
-# park), scratch, btop-popup (toggle-btop-popup.sh's session). `returned`
+# park), scratch, btop-popup (toggle-btop-popup.sh's session), master (Mack's
+# master agent, docs/master.md: it never asks for him). `returned`
 # drops them (agent-status keeps EXCLUDE byte for byte); go_to refuses them
 # too, because `back`'s origin (or a goto target) can be parked AFTER the
 # chain was recorded.
@@ -138,7 +139,7 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
 esac
 
 US=$'\x1f'
-EXCLUDE=" agents stash scratch btop-popup "
+EXCLUDE=" agents stash scratch btop-popup master "
 AS="${AGENT_STATUS_BIN:-$HOME/.local/bin/agent-status}"
 
 mode="${1:-}"
@@ -212,8 +213,9 @@ list_needs() {
     if awk -F '\t' '$8 != "" && $8 != $5 { f = 1 } END { exit !f }' <<<"$rows"; then
         labels=$(tmux list-windows -a -F "#{window_id}${US}#{?#{n:#{@agent_summary}},#{@agent_summary},#{window_name}}" 2>/dev/null)
     fi
-    awk -F '\t' -v OFS='\t' -v us="$US" '
+    awk -F '\t' -v OFS='\t' -v us="$US" -v ex="$EXCLUDE" '
         FILENAME == ARGV[1] { i = index($0, us); if (i && !(substr($0, 1, i - 1) in lab)) lab[substr($0, 1, i - 1)] = substr($0, i + 1); next }
+        index(ex, " " $3 " ") { next }   # an agent-status older than this list
         {
             label = $9
             if ($8 != "" && $8 != $5 && ($8 in lab)) label = lab[$8]

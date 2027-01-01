@@ -671,7 +671,7 @@ enum News {
 fn work(tmux: &Tmux, win: &str, tell: &Sender<News>) -> Done {
     let warn = |m: String| (m, "warn");
     let snap = tmux.snapshot();
-    let w = snap.rows(win).next().ok_or_else(|| warn(format!("diff: {}", crate::actions::PANE_GONE)))?;
+    let w = snap.find(win).ok_or_else(|| warn(format!("diff: {}", crate::actions::PANE_GONE)))?;
     let (letter, label) = (w.key.trim().to_string(), w.label.clone());
     let _ = tell.send(News::Tab(letter.clone(), label.clone()));
     let (files, verified) = files_of(tmux, w).map_err(warn)?;

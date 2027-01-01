@@ -313,9 +313,12 @@ impl Tmux {
 /// Last, `ask_open` (`@agent_ask_open`: an ask he has seen and not answered,
 /// the library's `owed`). After it, `goal` (`@agent_goal`: the name of the
 /// goal agent-time's ETR is for, [`crate::view::Agent::goal_now`]; free
-/// text, so guarded and scrubbed; "" = none).
+/// text, so guarded and scrubbed; "" = none). Last of all `master`
+/// (`@agent_master` "1": Mack's one permanent master agent, master.sh's
+/// window in the hidden `master` session, which [`Snapshot`] keeps apart
+/// from every other window: [`Snapshot::master`]).
 /// [`Window::raw`] carries every one of them to [`crate::status`].
-pub const FIELDS: [&str; 80] = [
+pub const FIELDS: [&str; 81] = [
     "session", "index", "id", "name", "state", "summary", "workflow", "cua", "since", "last_attached",
     "blink", "stash_label", "stash_session", "stash_ts", "active", "panes", "path", "kind", "detail_kind",
     "detail", "stash_origin", "slot", "pending", "key", "mru_cur", "mru_prev", "home", "space_index",
@@ -325,7 +328,7 @@ pub const FIELDS: [&str; 80] = [
     "parent", "spawn_id", "spawn_task", "spawn_result", "kid_orphan", "snooze_back", "progress", "turn_start",
     "start_time", "turn_end", "turn_result", "turn_origin", "bg_owner", "kids_hold", "kid_since", "seen_at",
     "asleep", "kept", "kept_asked", "progress_eta", "turn_next", "progress_seed", "settle", "pane_cmds",
-    "progress_hooked", "tab_busy", "born", "ask_open", "goal",
+    "progress_hooked", "tab_busy", "born", "ask_open", "goal", "master",
 ];
 
 /// The pane option space.sh sets (to 1) on a space home's dashboard pane
@@ -347,7 +350,7 @@ pub const PANE_FLAGS: &str =
 
 /// The tmux format of each FIELDS entry, in order. (`#{pane_current_path}`
 /// is printed by [`path_format`], dashboard-aware.)
-pub const FORMATS: [&str; 80] = [
+pub const FORMATS: [&str; 81] = [
     "#{session_name}", "#{window_index}", "#{window_id}", "#{window_name}", "#{@agent_state}",
     "#{@agent_summary}", "#{@agent_workflow}", "#{@agent_cua}", "#{@agent_since}", "#{session_last_attached}",
     "#{@agent_blink}", "#{@stash_label}", "#{@stash_session}", "#{@stash_ts}", "#{window_active}",
@@ -364,7 +367,7 @@ pub const FORMATS: [&str; 80] = [
     "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}",
     "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}", "#{@agent_progress_eta}", "#{@agent_turn_next}",
     "#{@agent_progress_seed}", "#{@agent_settle}", agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}",
-    "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}", "#{@agent_goal}",
+    "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}", "#{@agent_goal}", "#{@agent_master}",
 ];
 
 /// Ends each path in the dashboard case of [`path_format`] (a private-use
@@ -517,7 +520,7 @@ pub fn fmt() -> String {
 /// the GLOBAL options the sidebar's status block shows in place of the
 /// hidden status line (usage, the stale-save mark, the open-sidebar count).
 /// Starts with an empty field and has 9 + [`STATUS_FORMATS`] fields where a
-/// window row has [`FIELDS`]' 80, so the two parsers can never take each other's rows.
+/// window row has [`FIELDS`]' 81, so the two parsers can never take each other's rows.
 pub const CLIENT_TAG: &str = "client";
 
 /// The client row's tail, in [`Status`] field order: what the sidebar draws
@@ -855,6 +858,8 @@ pub struct Window {
     /// The window's SESSION's @space_index (1-based, digits only; None when
     /// unset or junk): the space's number, ⌘N.
     pub space_index: Option<u32>,
+    /// `@agent_master` "1": the master agent's window ([`Snapshot::master`]).
+    pub master: bool,
     /// The window's SESSION has @space_hidden "1" (not a space).
     pub space_hidden: bool,
     /// The window's SESSION's @space_color (space.sh's `#rrggbb`), raw.
@@ -1097,6 +1102,7 @@ impl Window {
             progress_hooked: hooked_by(&p[75], p[35].trim()),
             tab_busy: crate::view::Busy::parse(p[76]),
             born: num(p[77].trim()),
+            master: p[80].trim() == "1",
             pending_space: parse_slot(p[37].trim()),
             pending_request: p[38].into(),
             pending_color: p[39].trim().into(),
@@ -1232,9 +1238,16 @@ impl Client {
 /// One refresh's worth of tmux state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
-    /// Every window row, in tmux's order (session by session, index order).
+    /// Every window row, in tmux's order (session by session, index order),
+    /// but the master's.
     pub windows: Vec<Window>,
     pub clients: Vec<Client>,
+    /// THE MASTER (`@agent_master`): taken out of [`windows`](Self::windows)
+    /// once every window is derived, so no list, count, letter, slot, step or
+    /// NEEDS YOU can ever hold it; only what means it by name looks here (its
+    /// own sidebar row, [`Snapshot::find`]). None: not running, and in a
+    /// snapshot not derived yet ([`Snapshot::parse_rows`]).
+    pub master: Option<Window>,
 }
 
 impl Snapshot {
@@ -1265,6 +1278,7 @@ impl Snapshot {
     pub fn parse_live_on(text: &str, socket: &std::path::Path) -> Snapshot {
         let mut s = Snapshot::parse_rows(text);
         crate::status::derive_live(&mut s.windows, socket);
+        s.split_master();
         s
     }
 
@@ -1280,7 +1294,17 @@ impl Snapshot {
     pub fn parse_at(text: &str, now: i64) -> Snapshot {
         let mut s = Snapshot::parse_rows(text);
         crate::status::derive(&mut s.windows, &[], &Default::default(), now);
+        s.split_master();
         s
+    }
+
+    /// Move the master's window (every row of it: it may be linked) out of
+    /// `windows`. After the derivation, never before: the library reads every
+    /// window of the server together (families, the records' places).
+    fn split_master(&mut self) {
+        let (master, rest) = std::mem::take(&mut self.windows).into_iter().partition(|w| w.master);
+        self.windows = rest;
+        self.master = Vec::into_iter(master).next();
     }
 
     /// The client with this tty.
@@ -1296,16 +1320,29 @@ impl Snapshot {
     /// The pulse phase: @agent_blink is a global option, so the first row's
     /// value is everyone's (agent-roster.py `render`).
     pub fn blink(&self) -> bool {
-        self.windows.first().is_some_and(|w| w.blink == "1")
+        self.any_row().is_some_and(|w| w.blink == "1")
     }
 
     /// @agent_mru_cur and @agent_mru_prev (global options, so the first
     /// row's values are everyone's); "" = unset.
     pub fn mru(&self) -> (&str, &str) {
-        self.windows.first().map_or(("", ""), |w| (w.mru_cur.trim(), w.mru_prev.trim()))
+        self.any_row().map_or(("", ""), |w| (w.mru_cur.trim(), w.mru_prev.trim()))
     }
 
-    /// Every row of a window id (one per session it is linked into).
+    /// A row to read the GLOBAL options off (every row carries them); the
+    /// master's when it is the only window.
+    fn any_row(&self) -> Option<&Window> {
+        self.windows.first().or(self.master.as_ref())
+    }
+
+    /// Window `id`'s first row, the MASTER's included: for what a caller
+    /// names by id, whoever it is (an answer, a diff).
+    pub fn find(&self, id: &str) -> Option<&Window> {
+        self.windows.iter().chain(&self.master).find(|w| w.id == id)
+    }
+
+    /// Every row of a window id (one per session it is linked into); none
+    /// for the master ([`Snapshot::find`]).
     pub fn rows<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Window> + 'a {
         self.windows.iter().filter(move |w| w.id == id)
     }
@@ -1366,6 +1403,33 @@ pub(crate) mod tests {
         );
         // An empty LC_ALL is unset, as setlocale sees it.
         assert!(utf8_ctype_env(env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])).is_empty());
+    }
+
+    /// `@agent_master` rides last; exactly "1" is the master.
+    #[test]
+    fn master_field() {
+        let k = FIELDS.len() - 1;
+        assert_eq!((FIELDS[k], FORMATS[k]), ("master", "#{@agent_master}"));
+        for (v, want) in [("1", true), (" 1 ", true), ("", false), ("0", false), ("on", false)] {
+            assert_eq!(Window::parse(&row("master", 1, "@9", &[("master", v)])).unwrap().master, want, "{v:?}");
+        }
+    }
+
+    /// The master is no window of a derived snapshot: every row of it is
+    /// apart (derived like the rest), and only [`Snapshot::find`] knows it.
+    /// The global options are still read when it is the only window.
+    #[test]
+    fn the_master_is_kept_apart() {
+        let m = |s: &str| row(s, 1, "@9", &[("master", "1"), ("state", "running"), ("mru_cur", "@1")]);
+        let s = Snapshot::parse(&[row("main", 1, "@1", &[("state", "idle")]), m("master"), m("work")].join("\n"));
+        assert_eq!(s.windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["@1"]);
+        let w = s.master.as_ref().unwrap();
+        assert_eq!((w.id.as_str(), w.session.as_str(), w.cat()), ("@9", "master", Some(crate::model::Cat::Working)));
+        assert_eq!((s.rows("@9").count(), s.row_in("@9", "master")), (0, None));
+        assert_eq!((s.find("@9").map(|w| w.id.as_str()), s.find("@1").map(|w| w.id.as_str()), s.find("@2")), (Some("@9"), Some("@1"), None));
+        let alone = Snapshot::parse(&m("master"));
+        assert!(alone.windows.is_empty() && alone.blink());
+        assert_eq!(alone.mru(), ("@1", ""));
     }
 
     #[test]
@@ -1435,7 +1499,7 @@ pub(crate) mod tests {
         assert_eq!(w(&format!("5 1000 0 - a{lf}b"), "").progress.unwrap().label, "a b");
         // Its ETR's deadline, `@agent_progress_eta`, rides last and on the
         // report: none without a report.
-        assert_eq!((FIELDS[FIELDS.len() - 10], FORMATS[FIELDS.len() - 10]), ("progress_eta", "#{@agent_progress_eta}"));
+        assert_eq!((FIELDS[FIELDS.len() - 11], FORMATS[FIELDS.len() - 11]), ("progress_eta", "#{@agent_progress_eta}"));
         let e = |p: &str, eta: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_eta", eta)])).unwrap().progress;
         assert_eq!(e("42 1000 900 - x", " 1720 ").and_then(|r| r.eta), Some(1720));
         assert_eq!(e("42 1000 900 - x", "").and_then(|r| r.eta), None);
@@ -1443,7 +1507,7 @@ pub(crate) mod tests {
         // Its seed mark, `@agent_progress_seed`, rides last but one (before
         // `@agent_settle`) and on the report too: `1` a seed; anything else
         // (unset) a real report.
-        assert_eq!((FIELDS[FIELDS.len() - 8], FORMATS[FIELDS.len() - 8]), ("progress_seed", "#{@agent_progress_seed}"));
+        assert_eq!((FIELDS[FIELDS.len() - 9], FORMATS[FIELDS.len() - 9]), ("progress_seed", "#{@agent_progress_seed}"));
         let s = |p: &str, seed: &str| Window::parse(&row("main", 1, "@1", &[("progress", p), ("progress_seed", seed)])).unwrap().progress;
         assert_eq!(s("0 1000 900 -", "1").map(|r| r.seed), Some(true));
         assert_eq!(s("0 1000 900 -", " 1 ").map(|r| r.seed), Some(true));
@@ -1571,11 +1635,11 @@ pub(crate) mod tests {
     /// a field too many is no window: never misread by position.
     #[test]
     fn rows_of_the_wrong_length_are_rejected() {
-        assert_eq!(FIELDS.len(), 80);
-        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 81] {
+        assert_eq!(FIELDS.len(), 81);
+        for n in [34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 82] {
             assert!(Window::parse(&vec!["x"; n].join("\x1f")).is_none(), "{n}");
         }
-        assert!(Window::parse(&vec!["x"; 80].join("\x1f")).is_some());
+        assert!(Window::parse(&vec!["x"; 81].join("\x1f")).is_some());
         assert_ne!(FIELDS.len(), CLIENT_FIELDS);
     }
 
@@ -1659,7 +1723,7 @@ pub(crate) mod tests {
     fn busy_and_born_fields() {
         assert_eq!((FIELDS[76], FORMATS[76]), ("tab_busy", "#{@tab_busy}"));
         assert_eq!((FIELDS[77], FORMATS[77]), ("born", "#{@agent_born}"));
-        assert!(fmt().ends_with(&format!("\x1f{}\x1f{}\x1f{}", guarded("#{@agent_born}"), guarded("#{@agent_ask_open}"), guarded("#{@agent_goal}"))));
+        assert!(fmt().ends_with(&format!("\x1f{}\x1f{}\x1f{}\x1f{}", guarded("#{@agent_born}"), guarded("#{@agent_ask_open}"), guarded("#{@agent_goal}"), guarded("#{@agent_master}"))));
         let w = Window::parse(&row("main", 1, "@1", &[("tab_busy", "parking 1792400000"), ("born", " 1792400001 ")])).unwrap();
         assert_eq!(w.tab_busy, Some(crate::view::Busy { verb: crate::view::Verb::Parking, at: 1_792_400_000 }));
         assert_eq!(w.born, Some(1_792_400_001));
@@ -1686,7 +1750,7 @@ pub(crate) mod tests {
     /// rides last in the client row.
     #[test]
     fn kept_fields() {
-        assert_eq!((FORMATS[FIELDS.len() - 12], FORMATS[FIELDS.len() - 11]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
+        assert_eq!((FORMATS[FIELDS.len() - 13], FORMATS[FIELDS.len() - 12]), ("#{@agent_kept}", "#{@agent_kept_asked}"));
         let a = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept_asked", v)])).unwrap().kept_asked;
         assert_eq!((a(""), a("77"), a("x")), (None, Some(77), None));
         let w = |v: &str| Window::parse(&row("main", 1, "@1", &[("kept", v)])).unwrap().kept;
@@ -1694,9 +1758,9 @@ pub(crate) mod tests {
         // `@agent_settle` rides before `pane_cmds`, trimmed; then, last of
         // all, `@agent_progress_hooked`: true only as "<epoch> <the window's
         // @agent_session_id>".
-        assert_eq!(FORMATS[FIELDS.len() - 7], "#{@agent_settle}");
-        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
-        assert_eq!((FIELDS[FIELDS.len() - 5], FORMATS[FIELDS.len() - 5]), ("progress_hooked", "#{@agent_progress_hooked}"));
+        assert_eq!(FORMATS[FIELDS.len() - 8], "#{@agent_settle}");
+        assert_eq!((FIELDS[FIELDS.len() - 7], FORMATS[FIELDS.len() - 7]), ("pane_cmds", agent_state::tmux::PANE_CMDS));
+        assert_eq!((FIELDS[FIELDS.len() - 6], FORMATS[FIELDS.len() - 6]), ("progress_hooked", "#{@agent_progress_hooked}"));
         let h = |v: &str, sid: &str| {
             Window::parse(&row("main", 1, "@1", &[("progress_hooked", v), ("session_id", sid)])).unwrap().progress_hooked
         };
@@ -1813,7 +1877,7 @@ pub(crate) mod tests {
         let status = ["#{start_time}", "#{@agent_turn_end}", "#{@agent_turn_result}", "#{@agent_turn_origin}",
             "#{@agent_bg_owner}", "#{@agent_kids_hold}", "#{@agent_kid_since}", "#{@agent_seen_at}", "#{@agent_asleep}", "#{@agent_kept}", "#{@agent_kept_asked}",
             "#{@agent_progress_eta}", "#{@agent_turn_next}", "#{@agent_progress_seed}", "#{@agent_settle}",
-            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}", "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}", "#{@agent_goal}"]
+            agent_state::tmux::PANE_CMDS, "#{@agent_progress_hooked}", "#{@tab_busy}", "#{@agent_born}", "#{@agent_ask_open}", "#{@agent_goal}", "#{@agent_master}"]
             .map(guarded)
             .join("\x1f");
         format!("\x1f{}\x1f{}\x1f{status}", guarded("#{@agent_progress}"), guarded("#{@agent_turn_start}"))

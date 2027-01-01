@@ -1125,7 +1125,7 @@ fn gate_of(tmux: &Tmux, win: &str, nonce: &str) -> Gate {
 /// ([`plan_nonce`]).
 pub fn answer_nonce(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, prompt: Option<&str>, seen: Seen,
     nonce: Option<&str>) -> Result<String, Refused> {
-    let w = snap.rows(win).next().ok_or_else(|| PANE_GONE.to_string())?;
+    let w = snap.find(win).ok_or_else(|| PANE_GONE.to_string())?;
     let changed = || Refused::Other(format!("{}: that prompt changed · look again", w.label));
     let gate = || nonce.map_or(Gate::Open, |n| gate_of(&actions.tmux, &w.id, n));
     let not_it = |g: Gate| match g {
@@ -1178,7 +1178,7 @@ pub fn answer_nonce(actions: &Actions, snap: &Snapshot, win: &str, v: Verdict, p
         // nothing was sent either way).
         Ok(o) if o.ok() => Err(match not_it(gate()) {
             Some(why) => why,
-            None if seen.given() && !tmux.snapshot().rows(win).next().is_some_and(|now| seen.matches(now)) => changed(),
+            None if seen.given() && !tmux.snapshot().find(win).is_some_and(|now| seen.matches(now)) => changed(),
             None => format!("{}: its screen changed · try again", w.label).into(),
         }),
         _ => Err(format!("{}: couldn't send the keys", w.label).into()),

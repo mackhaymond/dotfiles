@@ -467,6 +467,19 @@ pub fn restore_command(tmux: &Tmux, client: &str, scripts: &std::path::Path) -> 
     c
 }
 
+/// THE MASTER's row ([`Target::Master`]): `master.sh show <client>`, which
+/// takes that client to the master, starting it when it is not running, and
+/// does nothing when it is there already (⌥W ⌥W's `go` would take it back,
+/// so a double click would end where it began). Foreground, as
+/// [`stash_command`]: the sidebar spawns it detached. Quiet: the script says
+/// its own failures, and a nonzero run-shell would put his pane in view mode.
+pub fn master_command(tmux: &Tmux, client: &str, scripts: &std::path::Path) -> Command {
+    let master = scripts.join("master.sh");
+    let mut c = tmux.command();
+    c.args(["run-shell", &status::quiet(&format!("{} show {}", sh_quote(&master.to_string_lossy()), sh_quote(client)))]);
+    c
+}
+
 /// A card's diff badge ([`Target::Diff`]): `agent-ui [--socket S] diff
 /// <win> [--client <tty>]`, this binary against the same server (it raises
 /// its own popup on the client). None without this binary's path.
@@ -585,14 +598,15 @@ fn guarded_cells(f: &Frame, g: impl Fn(&Target) -> bool) -> Vec<((u16, u16), Tar
 /// ([`Target::Go`]), a shell row ([`Target::Shell`]), a space header or
 /// dock row or chip ([`Target::Session`], [`Target::Pending`]); and
 /// PARKED's chip ([`Target::Stash`]: the stash picker; the shelf's CLOSED
-/// line, [`Target::Restore`], likewise), which reflows with the dock's caps and, under a compact message, moves to the row's start.
+/// line, [`Target::Restore`], and the master's row, [`Target::Master`],
+/// likewise), which reflows with the dock's caps and, under a compact message, moves to the row's start.
 /// A press on one that only just moved under the pointer does nothing
 /// ([`App::moved_here`]). (Tracked here, not with [`guarded`]'s chips: a
 /// row under the message keeps its times, [`Landed`].)
 /// An asking KEPT card's question ([`Target::Kept`]) is a card too: it
 /// moves with its row like any, and a right / middle press parks / pins it.
 fn navigates(t: &Target) -> bool {
-    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::Restore | Target::View
+    matches!(t, Target::Go { .. } | Target::Shell { .. } | Target::Session(_) | Target::Pending(_) | Target::Stash | Target::Restore | Target::Master | Target::View
         | Target::Scope | Target::Kept(_))
 }
 
@@ -1901,6 +1915,13 @@ impl App {
             }
             return;
         }
+        // (A pause's held row may name the master, which is no row of the
+        // snapshot: its own way there.)
+        let master = self.core.snapshot.master.as_ref().map(|w| w.id.clone());
+        let t = match t {
+            Target::Held { win, .. } if Some(&win) == master.as_ref() => Target::Master,
+            t => t,
+        };
         let snap = &self.core.snapshot;
         let moved = match t {
             Target::Go { win, session } | Target::Shell { win, session } | Target::Held { win, session } => {
@@ -1956,6 +1977,17 @@ impl App {
                     Ok(false)
                 }
                 Err(e) => Err(format!("stash failed: {e}")),
+            },
+            Target::Master => match proc::spawn_detached(master_command(&self.core.tmux, &client, &self.actions.scripts)) {
+                Ok(child) => {
+                    self.children.push(child);
+                    // (A start takes seconds; going there shows by itself.)
+                    if master.is_none() {
+                        self.say("starting master…");
+                    }
+                    Ok(false)
+                }
+                Err(e) => Err(format!("master failed: {e}")),
             },
             Target::Restore => match proc::spawn_detached(restore_command(&self.core.tmux, &client, &self.actions.scripts)) {
                 Ok(child) => {
@@ -3130,6 +3162,47 @@ mod tests {
             let bind = conf.lines().find(|l| l.starts_with("bind X ")).expect("prefix X");
             assert!(bind.contains("/closed-tabs.sh pick-popup '#{session_id}' '#{client_tty}'"), "{bind}");
         }
+    }
+
+    /// The master's row runs `master.sh show <client>`, both quoted, quietly.
+    #[test]
+    fn master_click_is_master_sh_show() {
+        let t = Tmux::with_socket(Some(Socket::Name("priv".into())));
+        let c = master_command(&t, "/dev/ttys999", std::path::Path::new("/s"));
+        assert_eq!(args(&c), ["-u", "-L", "priv", "run-shell", &status::quiet("'/s/master.sh' show '/dev/ttys999'")]);
+        let odd = master_command(&t, "a'b; c", std::path::Path::new("/s p"));
+        assert_eq!(args(&odd)[4], status::quiet(&format!("{} show {}", sh_quote("/s p/master.sh"), sh_quote("a'b; c"))));
+    }
+
+    /// A left press on the master's row goes to it, saying so while there is
+    /// none to go to (that starts it); right and middle do nothing; one that
+    /// just moved under the pointer is refused as any row that navigates.
+    #[test]
+    fn the_master_row_acts_on_a_left_press_only() {
+        let press = |b: u8, y: usize| format!("\x1b[<{b};5;{}M\x1b[<{b};5;{}m", y + 1, y + 1);
+        for there in [false, true] {
+            let mut a = app();
+            let mut rows = vec![row("main", 1, "@1", &[("state", "idle"), ("summary", "Quiet one")]), "\x1fclient\x1f/dev/ttys999\x1f@1\x1fmain".into()];
+            if there {
+                rows.insert(1, row("master", 1, "@9", &[("state", "idle"), ("master", "1"), ("space_hidden", "1")]));
+            }
+            a.core.snapshot = Snapshot::parse(&rows.join("\n"));
+            a.view = build_view(&mut a.core, Some("/dev/ttys999"), None).0;
+            let f = layout(&a.view, 34, 30, &Opts::default());
+            let y = f.master.start;
+            a.show(f, Instant::now() - Duration::from_secs(5));
+            a.link.client = Some("/dev/ttys999".into());
+            for b in [1, 2] {
+                a.handle(press(b, y).as_bytes());
+                assert_eq!((a.last_act.clone(), a.last_park.clone(), a.children.len()), (None, None, 0), "button {b}");
+            }
+            // (The press alone: its release hands the focus back to tmux,
+            // which fails here, with a message of its own.)
+            a.handle(format!("\x1b[<0;5;{}M", y + 1).as_bytes());
+            assert_eq!((a.last_act.clone(), a.children.len()), (Some(Target::Master), 1));
+            assert_eq!(a.msg.as_ref().is_some_and(|m| m.0 == "starting master…"), !there);
+        }
+        assert!(navigates(&Target::Master) && presses(&Target::Master) && !guarded(&Target::Master));
     }
 
     /// A plain right press on an agent row parks that window: `stash.sh

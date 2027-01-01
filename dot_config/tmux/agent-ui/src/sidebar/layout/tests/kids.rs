@@ -303,7 +303,7 @@ fn the_plans_family_at_44_columns() {
     ]);
 }
 
-/// Short of rows (44x11), an open family goes to ONE strip row under its
+/// Short of rows (44x12), an open family goes to ONE strip row under its
 /// card (Design B): a pill a child in family order, its harness mark and
 /// state, no letters; a click on a pill goes to that child, on the `↳` folds
 /// the family, anywhere else to the parent. It never vanishes while the
@@ -311,10 +311,10 @@ fn the_plans_family_at_44_columns() {
 #[test]
 fn a_short_frame_draws_the_strip() {
     let v = spawned_view("ready", false);
-    let f = layout(&v, 44, 11, &open(&["@1"]));
+    let f = layout(&v, 44, 12, &open(&["@1"]));
     let t = texts(&f);
     let ys: Vec<usize> = (0..f.rows.len()).filter(|&y| is_strip(&f.rows[y])).collect();
-    assert_eq!(ys.len(), 1, "one strip at 44x11: {t:#?}");
+    assert_eq!(ys.len(), 1, "one strip at 44x12: {t:#?}");
     let y = ys[0];
     assert!(f.agents.contains(&y), "{t:#?}");
     assert_eq!(y, parent_row(&f, &t) + 2, "under its card: {t:#?}");
@@ -335,7 +335,7 @@ fn a_short_frame_draws_the_strip() {
     assert_eq!(f.target(42, y as u16), Some(&Target::Go { win: "@1".into(), session: "main".into() }));
     assert_eq!(dwidth(&f.rows[y].text()), 44);
     // Folded, the same frame has no strip.
-    assert!(!layout(&v, 44, 11, &Opts::default()).rows.iter().any(is_strip));
+    assert!(!layout(&v, 44, 12, &Opts::default()).rows.iter().any(is_strip));
 }
 
 /// A parent whose children run reads as WORKING with the chip saying how

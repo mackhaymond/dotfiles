@@ -43,7 +43,7 @@ CLOSED = HERE / "scripts" / "executable_closed-tabs.sh"
 STASH_ROOT_CONF = HERE / "scripts" / "stash-root-keys.conf"
 WEZTERM =HERE.parent / "wezterm" / "wezterm.lua.tmpl"
 TMUX = shutil.which("tmux")
-HIDDEN = "agents stash scratch btop-popup pending"
+HIDDEN = "agents stash scratch btop-popup pending master"
 COLS, ROWS = 140, 20
 # agent-status's outputs: writing these is not a raw status change.
 PUBLISHED = ("@agent_show", "@agent_loud", "@agent_tint", "@agent_motion", "@agent_glyph", "@agent_busy",
@@ -852,7 +852,9 @@ class Spaces(Server):
         keys = self.t("list-keys", "-T", "prefix").splitlines()
         for k in ("x", "C-l"):
             line = next(l for l in keys if re.match(rf"bind-key +-T prefix +{k} ", l))
-            self.assertTrue(line.split(None, 4)[4].startswith('if-shell -F "#{||:#{@space_home_pane},#{@space_dash_pane}}"'), line)
+            # Behind the master tab's own guard (docs/master.md), the home pane's is the first.
+            self.assertRegex(line, r'prefix +\S+ +if-shell -F "#\{@agent_master\}" \{ [^{}]*(?:#\{[^{}]*\}[^{}]*)* \} '
+                                   r'\{ if-shell -F "#\{\|\|:#\{@space_home_pane\},#\{@space_dash_pane\}\}"')
 
     def test_home_moves_back_in_front_when_a_window_lands_before_it(self):
         w = self.t("new-window", "-d", "-b", "-t", self.M1, "-P", "-F", "#{window_id}")   # as closed-tabs reopens

@@ -641,6 +641,7 @@ window_state() {
 # tint. Mack's ask: a yellow or green that lands while he is sitting on that
 # tab with WezTerm focused clears at once.
 watched=0
+MASTER=""   # THE MASTER: set by the same read
 viewing_now() {
     [ "$watched" -gt 0 ] || return 1
     [ "$(lsappinfo info -only bundleid "$(lsappinfo front 2>/dev/null)" 2>/dev/null)" = \
@@ -1799,6 +1800,7 @@ sanitize_lines() {
 set_summary() {
     local win="$1" summary="$2" cond="${3:-0}" key="${4:-}" cur
     local -a kc=()
+    [ -z "$MASTER" ] || return 0
     owns_window_once "$win" || return 0
     [ -n "$summary" ] || return 0
     case "$key" in
@@ -2070,7 +2072,7 @@ compose_summary() {
     # $2 is extract_summary's tagged "<src>\t<title>" (bare text = final;
     # retitle is "retitle\t<label>\t<brief>").
     local win="$1" tagged="$2" payload="$3" proj short src raw prev="" kin
-    [ -n "$tagged" ] || return 0
+    [ -n "$tagged" ] && [ -z "$MASTER" ] || return 0
     case "$tagged" in
         *$'\t'*) src="${tagged%%$'\t'*}"; raw="${tagged#*$'\t'}" ;;
         *)       src="final"; raw="$tagged" ;;
@@ -2377,6 +2379,7 @@ rename_memo() {
 # state write.
 drift_update() {
     local payload="$1" job="${2:-}" force="${3:-}" spawn=""
+    [ -z "$MASTER" ] || return 0
     { [ "$agent" = claude ] || [ "$agent" = codex ]; } || return 0
     { [ -n "$JQ" ] && [ -n "$payload" ] && [ -r "$DRIFT_AWK" ]; } || return 0
     claude_fields "$payload"
@@ -4213,11 +4216,15 @@ fi
 # parent at any depth: an intermediate's Stop is held for its own subtree),
 # @agent_spawn_id (this window is agent-spawn's child: its Stop writes
 # reply.md) and @agent_spawn_mode (async: its finish wakes the parent).
-watched=$(tmux display-message -p -t "$win" "#{window_active_clients}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_kids_sub}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}" 2>/dev/null || true)
+#   THE MASTER (docs/master.md) too: @agent_master, Mack's one master tab. It
+# never asks for him: a finish there is always a seen one (idle, never done),
+# a usage limit is an ordinary failure (no pause, no resume, no toast), and
+# its name is fixed (compose_summary, set_summary, drift_update do nothing).
+watched=$(tmux display-message -p -t "$win" "#{window_active_clients}${US}#{@agent_parent}${US}#{@agent_child}${US}#{@agent_kids}${US}#{@agent_kids_sub}${US}#{@agent_spawn_id}${US}#{@agent_spawn_mode}${US}#{@agent_master}" 2>/dev/null || true)
 KIDS_PARENT=""; KIDS_CHILD=""; KIDS_KIDS=""; KIDS_SUB=""; KIDS_SPAWN=""; KIDS_SPAWN_MODE=""
 case "$watched" in
     *"$US"*"$US"*"$US"*"$US"*"$US"*"$US"*)
-        IFS="$US" read -r watched KIDS_PARENT KIDS_CHILD KIDS_KIDS KIDS_SUB KIDS_SPAWN KIDS_SPAWN_MODE <<<"$watched" || true ;;
+        IFS="$US" read -r watched KIDS_PARENT KIDS_CHILD KIDS_KIDS KIDS_SUB KIDS_SPAWN KIDS_SPAWN_MODE MASTER <<<"$watched" || true ;;
 esac
 case "$watched" in ''|*[!0-9]*) watched=0 ;; esac
 # The spawn id names a registry dir (~/.local/state/agent-spawn/<id>): held
@@ -5055,7 +5062,7 @@ case "$mode" in
                     limit_mark "$win" 0 grok "Grok limit · resets over 24h" "$s_id"
                     exit 0
                 fi
-            elif [ "$lm_err" = rate_limit ]; then
+            elif [ "$lm_err" = rate_limit ] && [ -z "$MASTER" ]; then
                 lm_lam=""
                 case "$lm_head" in *$'\n'*) lm_lam="${lm_head#*$'\n'}" ;; esac
                 lm_r=0; lm_raw=""; lm_api=""; lm_text=""
@@ -5581,7 +5588,7 @@ case "$mode" in
         # way, as SEEN - idle, @agent_seen_at stamped, its `done` detail
         # kept - never an unseen green and never a finish of its own (the
         # notch acks it like any seen finish): its parent is the one that
-        # finishes, once its last running child stops.
+        # finishes, once its last running child stops. THE MASTER likewise.
         spawn_ready "$win"                                   # EXTERNAL SUBAGENTS
         if [ "$ask_open" = 1 ] && [ "$ask_hit" = 1 ]; then
             ask_newer       # a newer ask from this turn replaces it
@@ -5590,7 +5597,7 @@ case "$mode" in
             # its detail kept.
             dkind=""; dtext=""
             set_state "$win" needs-input
-        elif [ -n "$KIDS_CHILD" ] || viewing_now; then
+        elif [ -n "$KIDS_CHILD$MASTER" ] || viewing_now; then
             seen_op=1
             set_state "$win" idle
         else

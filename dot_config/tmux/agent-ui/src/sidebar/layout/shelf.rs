@@ -11,6 +11,7 @@
 //!   a  Roth IRA research   → park       (oldest idle first, at most 3,
 //!   k  Weekly Bus Factor   → settle      `+K more` on the header)
 //!  NEXT    Westwood apt · tmrw 9:00  +2 the soonest snoozed tab, +the rest
+//!   ◆  master        › Reading 3 tabs   the master's row ([`super::master`])
 //!  PARKED  5  Roth IRA 1d · Westwood 55d  newest, oldest (no snoozed ones)
 //!  CLOSED  Using rmprint · 2h  ⌃S ? keys  ⌘Z's last close; THE CORNER
 //! ```
@@ -36,7 +37,9 @@
 //! THE LADDER, richest first, the first that fits the rows the body left:
 //! the caps go first, then SETTLE's rows one by one (the header says `+K`,
 //! and with none left its letters), then CLOSED, PARKED and NEXT whole; the
-//! gap above the dock last of all. Always at least one line.
+//! gap above the dock last of all. Always at least one line. (The master's
+//! row is no part of the ladder: the frame holds it back and places it where
+//! [`lines`] says, right above PARKED and CLOSED.)
 
 use super::{
     bold, corner_row, dim, inner, module, name_ink, pad_row, short_title, space_ink, tile_row, width, Cx, Dock, Ink, Row, Seg, Target,
@@ -149,7 +152,7 @@ pub(super) fn bottom(view: &ViewModel, cx: Cx, room: usize, msg: Option<&str>) -
     let last = *levels.last().unwrap_or(&Level { settle_rows: 0, dropped: DROP_ORDER.len() });
     forms.push((false, false, last));
     let make = |gap: bool, caps: bool, lvl: Level| -> Dock {
-        let mut lines = lines(view, &sh, cx, lvl, msg.is_none());
+        let (mut lines, before) = lines(view, &sh, cx, lvl, msg.is_none());
         let end = lines.pop().unwrap_or_default().corner(view, cx.w, msg);
         let mut head = if gap { vec![Row::blank(cx.w)] } else { Vec::new() };
         let mut tail = vec![end];
@@ -157,8 +160,9 @@ pub(super) fn bottom(view: &ViewModel, cx: Cx, room: usize, msg: Option<&str>) -
             head.push(pad_row(cx.w, Ink::Pal(PANEL), PAD_TOP));
             tail.push(pad_row(cx.w, Ink::Pal(PANEL), PAD_BOTTOM));
         }
+        let master = head.len() + before;
         head.extend(lines.iter().map(|l| l.row(cx.w)));
-        Dock { head, spaces: 0, tail }
+        Dock { head, spaces: 0, master, tail }
     };
     for &(gap, caps, lvl) in &forms {
         let d = make(gap, caps, lvl);
@@ -173,7 +177,7 @@ pub(super) fn bottom(view: &ViewModel, cx: Cx, room: usize, msg: Option<&str>) -
 /// telling block, holding THE CORNER.
 pub(super) fn line(view: &ViewModel, cx: Cx, msg: Option<&str>) -> Row {
     let sh = Shelf::of(view, cx);
-    let mut ls = lines(view, &sh, cx, Level { settle_rows: 0, dropped: DROP_ORDER.len() }, msg.is_none());
+    let (mut ls, _) = lines(view, &sh, cx, Level { settle_rows: 0, dropped: DROP_ORDER.len() }, msg.is_none());
     ls.pop().unwrap_or_default().corner(view, cx.w, msg)
 }
 
@@ -192,10 +196,12 @@ fn hint_room(w: usize) -> usize {
     KEYS_GAP + dwidth(k) + dwidth(l) + 1
 }
 
-/// The shelf's lines at `lvl`, top to bottom; at least one (a quiet day's
-/// empty line). The last one's words leave the keys hint its cells
+/// The shelf's lines at `lvl`, top to bottom, and which of them the master's
+/// row goes right above: PARKED, else CLOSED, else the last line (which holds
+/// THE CORNER); SETTLE's header when nothing is under SETTLE (never between
+/// its header and its rows). At least one line (a quiet day's empty one). The last one's words leave the keys hint its cells
 /// (`hint`: no message or warning takes the corner).
-fn lines(view: &ViewModel, sh: &Shelf, cx: Cx, lvl: Level, hint: bool) -> Vec<Line> {
+fn lines(view: &ViewModel, sh: &Shelf, cx: Cx, lvl: Level, hint: bool) -> (Vec<Line>, usize) {
     let w = cx.w;
     let mut out: Vec<Line> = Vec::new();
     // The blocks under SETTLE in their order; CLOSED, PARKED, NEXT go
@@ -220,6 +226,7 @@ fn lines(view: &ViewModel, sh: &Shelf, cx: Cx, lvl: Level, hint: bool) -> Vec<Li
         out.extend(sh.settle.iter().take(lvl.settle_rows).map(|&(a, r)| settle_row(view, a, r, cx)));
     }
     let n = blocks.len();
+    let above = blocks.iter().position(|b| *b != Block::Next).or(n.checked_sub(1)).map_or(0, |i| out.len() + i);
     for (i, b) in blocks.into_iter().enumerate() {
         let mut l = b.line(view, sh, cx, if i + 1 == n { last_room } else { inner(w) });
         // (The hint goes down to its `?` before a title is cut for it.)
@@ -231,7 +238,7 @@ fn lines(view: &ViewModel, sh: &Shelf, cx: Cx, lvl: Level, hint: bool) -> Vec<Li
     if out.is_empty() {
         out.push(Line::default());
     }
-    out
+    (out, above)
 }
 
 /// The blocks under SETTLE.

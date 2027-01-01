@@ -262,7 +262,7 @@ hold_exists() { tmux has-session -t "=$HOLD" 2>/dev/null; }
 # whose sweep deletes an untagged window — and switch the client there.
 hidden_sessions() {
     local s
-    printf '%s\n' "$HOLD" agents scratch btop-popup pending
+    printf '%s\n' "$HOLD" agents scratch btop-popup pending master
     # read -a, not an unquoted expansion: no pathname expansion of the names.
     local -a cfg=()
     read -r -a cfg <<< "$(tmux show -gqv @space_hidden_sessions 2>/dev/null)"

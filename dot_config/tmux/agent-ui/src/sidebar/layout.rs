@@ -70,11 +70,12 @@
 //!
 //!  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   the dock: every space a row (⌘N
 //!  ▌ 1  main               ◐2 ○3         order; the client's on its band),
-//!    2  cs35l                 ○1         or chips; PARKED one line, its
-//!   PARKED  4              ⌃S ? keys    count; on the right the keybind
-//!  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   help's hint (a click opens it), a
-//!                                         message or the watcher in its
-//!                                         place; never the parked tabs
+//!    2  cs35l                 ○1         or chips; the MASTER's row, what
+//!    ◆  master      › Reading 3 tabs     it does on its right; PARKED one
+//!   PARKED  4              ⌃S ? keys    line, its count; on the right the
+//!  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   keybind help's hint (a click opens
+//!                                         it), a message or the watcher in
+//!                                         its place; never the parked tabs
 //! ```
 //!
 //! ## Spaces, homes and shells
@@ -121,7 +122,9 @@
 //!
 //! Spaces are listed nowhere else, so the dock's gap and one line of chips
 //! are held back before anything else is laid out ([`spaces_min`]), with
-//! the PARKED line (the old last row). The first steps (with the gaps, and
+//! the PARKED line (the old last row) and THE MASTER's row right above it
+//! ([`master`]: one line in both views, from 3 rows; the title gives way to
+//! it at 3, it gives way to a banner or the key-table marks). The first steps (with the gaps, and
 //! the one right after) also leave the dock its rows ([`spaces_listed`],
 //! [`Step::listed`]: every space a row and its caps); then the dock takes
 //! the rows left over, the richest form that fits ([`bottom`]): every space
@@ -822,6 +825,10 @@ pub enum Target {
     /// PARKED (its one line): the stash picker, exactly prefix h's
     /// `stash.sh unstash '' <client>`.
     Stash,
+    /// THE MASTER's row ([`master`]): `master.sh show <client>`
+    /// ([`crate::sidebar::master_command`]): there, starting it first when it
+    /// is not running.
+    Master,
     /// The inbox shelf's CLOSED line: ⌘Z's backlog picker on this client,
     /// exactly prefix X's `closed-tabs.sh pick-popup <session_id> <client>`
     /// (the client's own session, where a reopened tab lands).
@@ -989,11 +996,14 @@ pub struct Frame {
     /// empty when nothing is pinned.
     pub pinned: Range<usize>,
     /// The dock, through the last row: its gap (when room), its `▄` cap,
-    /// the spaces, PARKED, its `▀` cap.
+    /// the spaces, the master, PARKED, its `▀` cap.
     pub dock: Range<usize>,
     /// The dock's spaces: one row per space (or the client's and the
     /// attention ones and `+K more`), or, short of rows, chips.
     pub spaces: Range<usize>,
+    /// THE MASTER's row ([`master`]), inside `dock`: right above PARKED
+    /// (compact and rail: above the space caps). Empty: no room.
+    pub master: Range<usize>,
     /// The dock's PARKED line (the stash's count, the message or watcher
     /// problem on the right): the last row, or the one above the dock's
     /// bottom cap. Never the parked tabs themselves.
@@ -5805,8 +5815,12 @@ fn corner_row(
 /// when they are folded into it (the caller's), PARKED, its `▀` cap.
 #[derive(Debug, Default)]
 struct Dock {
-    /// The gap, the top cap and the space rows.
+    /// The gap, the top cap and the space rows (the shelf: its lines but
+    /// the last).
     head: Vec<Row>,
+    /// Where in `head` the master's row goes: before this row (its length:
+    /// right above `tail`).
+    master: usize,
     /// How many of `head`'s last rows are spaces.
     spaces: usize,
     /// PARKED and the bottom cap.
@@ -5838,7 +5852,7 @@ fn bottom(view: &ViewModel, w: usize, room: usize, prefix: bool, msg: Option<&st
         }
         let n = spaces.len();
         head.extend(spaces);
-        Dock { head, spaces: n, tail }
+        Dock { master: head.len(), head, spaces: n, tail }
     };
     let list = space_list(view);
     if list.is_empty() {
@@ -5971,9 +5985,10 @@ fn full_layout(view: &ViewModel, width: u16, height: u16, opts: &Opts, wrap: boo
     // They start under the key-table marks and the selection hint, which
     // stay readable while a key press waits on them.
     // Never over PARKED either (the stash, a message, the watcher's
-    // warning): the stack ends above it, whatever the dock's caps put
-    // under it (toast_stack keeps the last row of the height it is given).
-    let limit = if frame.parked.is_empty() { frame.rows.len() } else { frame.parked.start + 1 };
+    // warning), nor the master's row above it: the stack ends above them,
+    // whatever the dock's caps put under them (toast_stack keeps the last
+    // row of the height it is given).
+    let limit = [&frame.master, &frame.parked].into_iter().find(|r| !r.is_empty()).map_or(frame.rows.len(), |r| r.start + 1);
     let (cards, until) = toast_stack(&opts.bar.toasts, w, limit.saturating_sub(keep), cx.now);
     let n = cards.len();
     for (y, card) in (keep..).zip(cards) {
@@ -6038,13 +6053,21 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     let nb = banner.len();
     let Top { rows: top, status, card, keep } = top_rows(view, bar, w, h - nb, cx.now, opts.meter_img);
     let shift = |r: Range<usize>| r.start + nb..r.end + nb;
-    let (status, card, keep) = (shift(status), shift(card), keep + nb);
+    let (mut status, mut card, keep) = (shift(status), shift(card), keep + nb);
     frame.pause = 0..np;
     frame.limit = np..nb;
-    let top = [banner, top].concat();
+    let mut top = [banner, top].concat();
+    // The master's row, held back beside PARKED's while the sections keep a
+    // row. At 3 rows the title gives way to it; a banner or the key-table
+    // marks never do: then it goes.
+    if h == 3 && top.len() == 1 && keep == 0 {
+        top.clear();
+        (status, card) = (0..0, 0..0);
+    }
+    let master = top.len() + 3 <= h;
     // The rows between the top and the PARKED line (held back like the old
     // last row: it carries the stash, the messages and the watcher).
-    let avail = h.saturating_sub(top.len() + 1);
+    let avail = h.saturating_sub(top.len() + 1 + usize::from(master));
     if avail == 0 {
         // No room for sections: one row still counts every agent of the
         // scope, then the parked row. (The inbox: every one it places.)
@@ -6151,7 +6174,7 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     // the agents' shape (and so the ladder's steps) is already settled.
     // Never a gap between cards: they stack, in the zebra.
     let used = |n: &[Row], a: &[Row], g: [bool; 2]| top.len() + n.len() + a.len() + g.iter().filter(|x| **x).count();
-    let room = h.saturating_sub(used(&needs, &agents, [gap_needs, gap_agents]));
+    let room = h.saturating_sub(used(&needs, &agents, [gap_needs, gap_agents]) + usize::from(master));
     let dock = if inboxed { shelf::bottom(view, cx, room, opts.msg.as_deref()) } else { bottom(view, w, room, bar.prefix, opts.msg.as_deref()) };
     let mut spare = room.saturating_sub(dock.len());
     // 1. The gap above each section header: AGENTS, NEEDS YOU.
@@ -6196,14 +6219,20 @@ fn sections(view: &ViewModel, frame: &mut Frame, opts: &Opts, cx: Cx) -> usize {
     frame.pinned = pinned.first().zip(pinned.last()).map_or(at..at, |(a, b)| *a..b + 1);
     // Spare rows collect here (what spacing could not use); the dock sits
     // at the bottom.
-    while rows.len() + dock.len() < h {
+    while rows.len() + dock.len() + usize::from(master) < h {
         rows.push(Row::blank(w));
     }
-    let Dock { head, spaces, tail } = dock;
+    let Dock { mut head, spaces, master: before, tail } = dock;
     let at = rows.len();
+    let under = head.split_off(before);
     rows.extend(head);
     frame.dock = at.min(h)..h;
     frame.spaces = (rows.len() - spaces).min(h)..rows.len().min(h);
+    if master {
+        frame.master = rows.len().min(h)..(rows.len() + 1).min(h);
+        rows.push(master::row(view, cx));
+    }
+    rows.extend(under);
     let at = rows.len();
     rows.extend(tail);
     rows.truncate(h);
@@ -6370,6 +6399,7 @@ pub fn to_ansi(buf: &Buffer) -> String {
 mod compact;
 mod desk;
 mod inbox;
+mod master;
 mod shelf;
 
 #[cfg(test)]

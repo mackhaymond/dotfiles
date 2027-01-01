@@ -395,6 +395,11 @@ fn every_size_fits_and_accounts_for_every_agent() {
                 }
                 check_accounting(name, &v, &f);
                 check_order(&format!("{name} {w}x{h}"), &f);
+                // The master's row: one, from 6 rows always, right above
+                // PARKED, under no toast.
+                let m = f.master.clone();
+                assert!(m.len() <= 1 && (h < 6 || m.len() == 1), "{name} {w}x{h}: {:#?}", texts(&f));
+                assert!(m.clone().all(|y| y + 1 == f.parked.start && !f.toast.contains(&y) && f.rows[y].target_at(0) == Some(&Target::Master)), "{name} {w}x{h}: {:#?}", texts(&f));
                 let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
                 paint(&f, &mut buf);
                 // A toast drawn is a toast clickable (but the blank canvas
@@ -502,12 +507,12 @@ fn spare_rows_buy_spacing_back() {
         }
     }
     assert!(bought > 0, "spacing never bought back");
-    // A frame with just enough (34x40): the dock keeps its caps, nothing
+    // A frame with just enough (34x41): the dock keeps its caps, nothing
     // blank at the bottom; the agents keep their shape (the zebra, no pads).
-    let f = layout(&lettered(quiet()), 34, 40, &with_bar(demo_bar()));
+    let f = layout(&lettered(quiet()), 34, 41, &with_bar(demo_bar()));
     let t = texts(&f);
     assert_eq!(f.agents_step, 0, "{t:#?}");
-    assert!(is_pad(&t[39]) && f.dock.start == f.agents.end, "{t:#?}");
+    assert!(is_pad(&t[40]) && f.dock.start == f.agents.end, "{t:#?}");
     assert!(!t[f.agents.clone()].iter().any(|l| is_pad(l)), "{t:#?}");
 }
 
@@ -704,19 +709,19 @@ fn quiet_is_roomy() {
     // other shade), in ⌘N (here: name) order.
     assert!(t[main - 1].trim().is_empty() && f.rows[main - 2].bg == Some(Ink::Pal("tile_lo")) && bai < main, "{t:#?}");
     // The dock: a gap, its `▄` cap, a row per space in ⌘N (here: name)
-    // order, each with its counts, PARKED (one line, its count, never the
+    // order, each with its counts, the master's, PARKED (one line, its count, never the
     // parked tab itself), its `▀` cap. Spare rows above it.
-    assert_eq!((f.dock.clone(), f.spaces.clone(), f.parked.clone()), (51..58, 53..56, 56..57), "{t:#?}");
-    assert!(t[51].trim().is_empty() && is_pad(&t[52]) && is_pad(&t[57]), "{t:#?}");
-    assert!(t[53].contains(" bai ") && t[53].ends_with("○2  ") && t[55].contains(" schedule "), "{t:#?}");
-    for y in [53, 55, 56] {
+    assert_eq!((f.dock.clone(), f.spaces.clone(), f.parked.clone()), (50..58, 52..55, 56..57), "{t:#?}");
+    assert!(t[50].trim().is_empty() && is_pad(&t[51]) && is_pad(&t[57]), "{t:#?}");
+    assert!(t[52].contains(" bai ") && t[52].ends_with("○2  ") && t[54].contains(" schedule ") && t[55].starts_with("   ◆  master"), "{t:#?}");
+    for y in [52, 54, 55, 56] {
         assert_eq!(f.rows[y].bg, Some(Ink::Pal(PANEL)), "{y}");
     }
     // The client's space: its band, a `▌` at the panel's edge, its name
     // bold.
-    assert!(f.rows[54].segs.contains(&block("   ", "crust", peach)) && f.rows[54].segs.contains(&bold("main", "text")), "{:?}", f.rows[54].segs);
-    assert!(t[54].starts_with(" ▌    main") && t[54].ends_with("◉1 ◐2 ○4  ") && f.rows[54].bg == Some(band(peach)), "{t:#?}");
-    assert!(t[f.agents.end..51].iter().all(|l| l.trim().is_empty()), "{t:#?}");
+    assert!(f.rows[53].segs.contains(&block("   ", "crust", peach)) && f.rows[53].segs.contains(&bold("main", "text")), "{:?}", f.rows[53].segs);
+    assert!(t[53].starts_with(" ▌    main") && t[53].ends_with("◉1 ◐2 ○4  ") && f.rows[53].bg == Some(band(peach)), "{t:#?}");
+    assert!(t[f.agents.end..50].iter().all(|l| l.trim().is_empty()), "{t:#?}");
     assert!(t[56].starts_with(&parked(1)), "{t:#?}");
     assert!(!t.iter().any(|l| l.contains("Parked one") || l.contains('⏸')), "{t:#?}");
     assert!(!f.spin || t.iter().any(|l| l.contains('⠋')));
@@ -2509,7 +2514,7 @@ fn a_last_spare_row_shows_an_agent() {
     let t = texts(&f);
     let hd = head(&f, "main");
     assert!(t[hd + 1].contains("Handy.app"), "{t:#?}");
-    assert_eq!((f.dock.len(), f.spaces.len()), (3, 1), "{t:#?}");
+    assert_eq!((f.dock.len(), f.spaces.len()), (4, 1), "{t:#?}");
     assert!(t[10].starts_with(&parked(0)[..4]), "{t:#?}");
 }
 
@@ -2831,8 +2836,9 @@ fn a_small_sidebar_still_shows_a_toast() {
         assert_eq!((f.rows[y].bg, f.target(0, y as u16)), (Some(Ink::Pal("surface0")), Some(&Target::Toast((2, NOW * 1000 + 2)))));
         assert_eq!(f.toast_until, Some(until_ms(&stack[1])));
     }
-    // Three rows already hold a card (two rows), the frame's last row kept.
-    let f = layout(&v, 34, 3, &with_bar(Bar { toasts: stack.clone(), ..demo_bar() }));
+    // Four rows already hold a card (two rows), the master's and the
+    // frame's last row kept.
+    let f = layout(&v, 34, 4, &with_bar(Bar { toasts: stack.clone(), ..demo_bar() }));
     assert!(f.toast == (0..2) && texts(&f)[0].contains("▲ Warning") && texts(&f)[1].contains("newest"), "{:#?}", texts(&f));
     // One row: nothing (the last row is the parked one).
     assert!(layout(&v, 34, 1, &with_bar(Bar { toasts: stack, ..demo_bar() })).toast.is_empty());
@@ -3585,6 +3591,7 @@ mod insight;
 mod kept;
 mod keys;
 mod kids;
+mod master;
 mod pending;
 mod pinned;
 mod progress;
