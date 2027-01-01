@@ -40,6 +40,12 @@ DRIFT = [
     "the invoice pdf export has wrong margins and footers on every printed page",
     "invoice footers overlap the totals table when the pdf has many line items",
 ]
+THIRD = [
+    "the kubernetes ingress controller rejects grpc traffic over http2 upstreams",
+    "grpc upstream health checks in the kubernetes ingress keep flapping hourly",
+    "kubernetes ingress annotations for grpc timeouts are ignored by nginx",
+    "nginx ingress grpc keepalive settings need tuning for long streams",
+]
 
 
 class DriftAwkTests(unittest.TestCase):
@@ -52,14 +58,14 @@ class DriftAwkTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def feed(self, prompt, title=TITLE, custom="", ai="", no_rename="", job="", spawn="", now=None, locale="C", **params):
+    def feed(self, prompt, title=TITLE, custom="", ai="", no_rename="", job="", spawn="", force="", now=None, **params):
         out = self.dir / "state.new"
         args = [AWK, "-v", "now=%d" % (self.now if now is None else now), "-v", "state_out=%s" % out]
         for k, v in params.items():
             args += ["-v", "%s=%s" % (k, v)]
         args += ["-f", str(AWK_SOURCE), str(self.state) if self.state.exists() else "/dev/null"]
         env = dict(os.environ, DRIFT_PROMPT=prompt, DRIFT_TITLE=title, DRIFT_CUSTOM=custom, DRIFT_AI=ai,
-                   DRIFT_NO_RENAME=no_rename, DRIFT_JOB=job, DRIFT_SPAWN=spawn, LC_ALL=locale)
+                   DRIFT_NO_RENAME=no_rename, DRIFT_JOB=job, DRIFT_SPAWN=spawn, DRIFT_FORCE=force, LC_ALL="C")
         r = subprocess.run(args, env=env, capture_output=True, timeout=10)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, b"")
@@ -149,17 +155,13 @@ class DriftAwkTests(unittest.TestCase):
     def test_cooldown_blocks_then_allows(self):
         self.drift_to_retitle()
         first = self.get("retitle_raw")
-        third = ["the kubernetes ingress controller rejects grpc traffic over http2 upstreams",
-                 "grpc upstream health checks in the kubernetes ingress keep flapping hourly",
-                 "kubernetes ingress annotations for grpc timeouts are ignored by nginx",
-                 "nginx ingress grpc keepalive settings need tuning for long streams"]
-        for p in third[:3]:   # 300 s apart: inside the 1200 s cooldown
+        for p in THIRD[:3]:   # 300 s apart: inside the 1200 s cooldown
             self.now += 300
             self.assertNotIn("RETITLE", self.feed(p))
         self.assertEqual(self.get("retitle_raw"), first)
         self.assertGreaterEqual(int(self.get("strikes")), 3)
         self.now += 400       # 1300 s since the last retitle
-        self.assertIn("RETITLE", self.feed(third[3]))
+        self.assertIn("RETITLE", self.feed(THIRD[3]))
         self.assertIn("kubernetes", self.get("retitle_raw"))
         self.assertEqual(self.get("retitle_at"), str(self.now))
 
@@ -276,8 +278,7 @@ class DriftAwkTests(unittest.TestCase):
 
     def test_middle_of_a_long_conversation(self):
         for i in range(60): self.feed(f"please improve number{i:02d} widget{i:02d} gadget{i:02d} now")
-        past = [l.split("\t")[1] for l in self.state.read_text().splitlines() if l.startswith("past\t")]
-        nums = [int(re.search(r"number(\d+)", x)[1]) for x in past]
+        nums = [int(re.search(r"number(\d+)", x)[1]) for x in self.fields()["past"]]
         self.assertLessEqual(len(nums), 6); self.assertGreaterEqual(len(nums), 3)
         gaps = {b - a for a, b in zip(nums, nums[1:])}
         self.assertEqual(len(gaps), 1, nums)             # evenly
@@ -288,19 +289,14 @@ class DriftAwkTests(unittest.TestCase):
 
     def test_asked_for(self):
         self.feed(ON_TOPIC[0], title="Watcher port")
-        old = os.environ.get("DRIFT_FORCE")
-        os.environ["DRIFT_FORCE"] = "1"
-        try:
-            self.assertIn("RETITLE", self.feed(""))
-            # A /rename in force is not questioned; one drifted from is, and named.
-            self.state.write_text("v\t1\nturns\t9\nretitle_at\t5\nseen_custom\tclass-planning\n")
-            self.assertNotIn("RETITLE", self.feed("", custom="class-planning"))
-            self.state.write_text("v\t1\nturns\t9\nretitle_at\t5\nseen_custom\tclass-planning\n"
-                                  "retitle_raw\told\nretitle_custom\tclass-planning\n")
-            self.assertIn("RETITLE", self.feed("", custom="class-planning"))
-            self.assertIn("A name the user once gave this tab: class planning", self.get("retitle_raw"))
-        finally:
-            if old is None: del os.environ["DRIFT_FORCE"]
+        self.assertIn("RETITLE", self.feed("", force="1"))
+        # A /rename in force is not questioned; one drifted from is, and named.
+        renamed = "v\t1\nturns\t9\nretitle_at\t5\nseen_custom\tclass-planning\n"
+        self.state.write_text(renamed)
+        self.assertNotIn("RETITLE", self.feed("", custom="class-planning", force="1"))
+        self.state.write_text(renamed + "retitle_raw\told\nretitle_custom\tclass-planning\n")
+        self.assertIn("RETITLE", self.feed("", custom="class-planning", force="1"))
+        self.assertIn("A name the user once gave this tab: class planning", self.get("retitle_raw"))
 
     def test_opened_by_a_short_question(self):
         self.assertEqual(self.feed("who's pinning cpu?"), "skip short 2")
@@ -431,9 +427,7 @@ class DriftAwkTests(unittest.TestCase):
         self.feed(ON_TOPIC[0])
         self.assertEqual(self.get("retitle_prev"), "Websocket reconnect")
         self.now += 5000
-        for p in ["kubernetes ingress controller rejects grpc traffic over http2 upstreams",
-                  "grpc upstream health checks in the kubernetes ingress keep flapping hourly",
-                  "kubernetes ingress annotations for grpc timeouts are ignored by nginx"]:
+        for p in THIRD[:3]:
             if "RETITLE" in self.feed(p):
                 break
         else:
@@ -553,6 +547,10 @@ print(ans)
 '''
 
 
+# The pane the fake tmux knows, for a hook run that is not claude's.
+PANE = {"TMUX": "/fake/owned,12,0", "TMUX_PANE": "%42"}
+
+
 class DriftHookTests(ci.IndicatorIntegrationTests):
     SID = "c39610c8-da42-4152-8abd-8e50f3a23b27"
 
@@ -563,6 +561,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.tp = self.root / "t.jsonl"
         self.tp.write_text("")
         self.drift_dir = self.root / ".cache/agent-tab/drift"
+        self.drift_file = self.drift_dir / self.SID
         self.env.pop("AGENT_TAB_GROUND", None)   # this fake's answers come from its input
 
     def lines(self, *objs):
@@ -597,27 +596,39 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def drift_state(self, **kv):
         self.drift_dir.mkdir(parents=True, exist_ok=True)
         body = "v\t1\nturns\t3\nstrikes\t0\nretitle_at\t1\n" + "".join("%s\t%s\n" % i for i in kv.items())
-        (self.drift_dir / self.SID).write_text(body)
+        self.drift_file.write_text(body)
 
     def state_fields(self):
         f = {}
-        for line in (self.drift_dir / self.SID).read_text().splitlines():
+        for line in self.drift_file.read_text().splitlines():
             k, _, v = line.partition("\t")
             f[k] = v
         return f
+
+    def tmux_calls(self):
+        return json.loads(self.state.read_text())["calls"]
+
+    def assert_label(self, label):
+        """The tab comes to read `label`."""
+        self.assertEqual(self.summary_after(label), label)
 
     def calls(self):
         p = self.cond / "calls"
         return p.read_text().splitlines() if p.exists() else []
 
-    def wait_for_call(self, *parts):
-        """The last model call, once it holds every one of `parts`."""
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self.calls() and all(p in self.calls()[-1] for p in parts):
-                return
+    def wait_until(self, done, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not done():
+            if time.monotonic() > deadline:
+                self.fail("timed out; model calls: %r" % self.calls())
             time.sleep(.02)
-        self.fail("no call with %r: %r" % (parts, self.calls()))
+
+    def wait_for_call(self, *parts):
+        """Until the last model call holds every one of `parts`."""
+        self.wait_until(lambda: self.calls() and all(p in self.calls()[-1] for p in parts))
+
+    def wait_for_any_call(self, start, timeout=5):
+        self.wait_until(lambda: any(c.startswith(start) for c in self.calls()), timeout)
 
     def judge(self, mode):
         (self.cond / "judge").write_text(mode)
@@ -641,11 +652,11 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.drift_state()
         self.rename("a-very-long-generated-session-name-here")
         self.assertEqual(self.claude("done")["@agent_summary"], "project/a very long")
-        self.assertEqual(self.summary_after("project/R a very"), "project/R a very")
+        self.assert_label("project/R a very")
         # Has spaces: words as typed, dash and all (40 chars).
         self.rename("Hand typed name with-dash and more words")
         self.assertEqual(self.claude("done")["@agent_summary"], "project/Hand typed name")
-        self.assertEqual(self.summary_after("project/R Hand typed"), "project/R Hand typed")
+        self.assert_label("project/R Hand typed")
         self.rename("snake_case_name")
         self.assertEqual(self.claude("done")["@agent_summary"], "project/snake case name")
 
@@ -658,7 +669,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
 
     def budget(self, width, override=None):
         self.set_width(width)
-        env = dict(self.env, TMUX="/fake/owned,12,0", TMUX_PANE="%42")
+        env = dict(self.env, **PANE)
         env.pop("AGENT_TAB_TITLE_BUDGET", None)
         if override is not None:
             env["AGENT_TAB_TITLE_BUDGET"] = override
@@ -708,7 +719,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.rename("topic-drift-detector-hook-for-tab-titles")
         w = self.claude("done")
         self.assertEqual(w["@agent_summary"], "project/topic drift detector")   # trimmed to 20 at once
-        self.assertEqual(self.summary_after("project/R topic drift"), "project/R topic drift")
+        self.assert_label("project/R topic drift")
         self.assertEqual(self.calls(), ["CUSTOM topic drift detector hook for tab titles"])
         self.assertEqual(self.budgets(), ["custom 20"])
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
@@ -781,14 +792,13 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         (self.cond / "plainanswer").write_text("Websocket reconnect bug client retry loop fix\n")
         self.ai("Fix websocket reconnect bug in the client retry loop")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Websocket reconnect"),
-                         "project/Websocket reconnect")
+        self.assert_label("project/Websocket reconnect")
         self.assertEqual(self.budgets(), ["plain 20"])
         # The judge's new labels are held to it too.
         self.drift_state(retitle_raw="port the watcher to rust", retitle_prev="Space detection")
         self.judge("new")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
+        self.assert_label("project/N port the")
         self.assertEqual(self.budgets(), ["plain 20", "judge 20", "confirm -"])   # (a change gets a second look)
 
     def test_budget_env_override_reaches_the_worker(self):
@@ -796,7 +806,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         (self.cond / "plainanswer").write_text("Websocket reconnect backoff fix\n")
         self.ai("Fix websocket reconnect bug")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Websocket"), "project/Websocket")
+        self.assert_label("project/Websocket")
         self.assertEqual(self.budgets(), ["plain 12"])
 
     def test_rows_of_another_budget_are_condensed_again(self):
@@ -810,7 +820,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         cache.write_text(f"{key}\tOld websocket\t1\n{key}\tTwelve one\t2\tb12\n")
         self.ai(raw)
         self.claude("done")
-        self.assertEqual(self.summary_after("project/C Fix websocket"), "project/C Fix websocket")
+        self.assert_label("project/C Fix websocket")
         self.assertEqual(self.calls(), ["Fix websocket reconnect bug"])
         rows = self.cache_rows()
         self.assertEqual(rows[:2], [[key, "Old websocket", "1"], [key, "Twelve one", "2", "b12"]])
@@ -831,12 +841,12 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.ai("Claude app window space detection")
         self.rename("drift-detector-hook")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/C Claude app"), "project/C Claude app")
+        self.assert_label("project/C Claude app")
 
     def test_ai_title_still_used_without_custom(self):
         self.ai("Claude app window space detection")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/C Claude app"), "project/C Claude app")
+        self.assert_label("project/C Claude app")
 
     def test_tasks_launcher_slug_is_not_a_rename(self):
         # CuaNotch Tasks: launcher slug as custom-title at line 2, no ai-title.
@@ -845,7 +855,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         w = self.claude("idle", source="startup")
         self.assertEqual(w["@agent_summary"], "project/New Session")
         self.claude("running", prompt="check the five variable solutions in the algebra worksheet")
-        self.assertEqual(self.summary_after("project/C check the"), "project/C check the")
+        self.assert_label("project/C check the")
         self.assertEqual(self.state_fields()["rename_for"], "check-five-variable-solu")
         self.assertNotIn("rename_user", self.state_fields())
         self.assertEqual(self.claude("done")["@agent_summary"], "project/C check the")
@@ -864,12 +874,12 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.pad()
         self.assertEqual(self.claude("done")["@agent_summary"], "project/drift detector hook")
         # seen_ai: written by the running hook, read when the tail has no ai-title.
-        (self.drift_dir / self.SID).unlink()
+        self.drift_file.unlink()
         self.tp.write_text("")
         self.ai("Claude app window space detection")
         self.claude("running", prompt="yes")
         self.assertEqual(self.state_fields()["seen_ai"], "Claude app window space detection")
-        self.assertEqual(self.summary_after("project/C Claude app"), "project/C Claude app")
+        self.assert_label("project/C Claude app")
         self.pad()
         self.set_label("project/something else")
         self.assertEqual(self.claude("done")["@agent_summary"], "project/C Claude app")   # cache hit
@@ -883,7 +893,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.drift_state(retitle_raw="First message: port the watcher to rust", retitle_custom="drift-detector-hook",
                          seen_custom="drift-detector-hook")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
+        self.assert_label("project/N port the")
         self.assertEqual(self.calls(), ["JUDGE  | First message: port the watcher to rust"])
 
     def test_judge_is_told_a_name_mack_gave(self):
@@ -918,7 +928,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.wait_for("calls")
         time.sleep(.3)
         self.assertEqual(self.calls(), ["JUDGE Space detection | port the watcher to rust"])
-        self.assertEqual(self.summary_after("project/Space detection"), "project/Space detection")
+        self.assert_label("project/Space detection")
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
         # Cached under the composed input: later events make no new call.
         self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/Space detection")
@@ -928,7 +938,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.drift_state(retitle_raw="port the watcher to rust", retitle_prev="Space detection")
         self.judge("new")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
+        self.assert_label("project/N port the")
 
     def test_settled_label_gets_a_second_look(self):
         brief = "First message: port the watcher to rust"
@@ -952,14 +962,14 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
                 verdict(*answers)
                 self.claude("done")
                 self.assertEqual(self.wait_rows(n + 1)[-1][1], want)
-                self.assertEqual(self.summary_after("project/" + want), "project/" + want)
+                self.assert_label("project/" + want)
                 self.assertEqual(len(self.calls()), asked)
 
     def test_label_never_repeats_the_folder(self):
         self.drift_state(retitle_raw="First message: port the watcher project list")
         (self.cond / "answers").write_text("FOR: x\nPROJECT\nProject list\n")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Project list"), "project/Project list")
+        self.assert_label("project/Project list")
         self.drift_state(retitle_raw="First message: port the watcher project list again", retitle_prev="Watcher port")
         (self.cond / "answers").write_text("FOR: x\nVERDICT: CHANGE\nPROJECT\na label far too long to be one here\n")
         n = len(self.wait_rows(1))
@@ -990,7 +1000,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.drift_state(retitle_raw="also bump the tokio version in the watcher crate", retitle_prev=prev)
         self.judge("same-lower")   # case and a trailing period differ
         self.claude("done")
-        self.assertEqual(self.summary_after("project/" + prev), "project/" + prev)
+        self.assert_label("project/" + prev)
 
     def test_judge_cannot_keep_a_label_over_the_budget(self):
         # One from the old 32-character budget is shortened, never kept whole.
@@ -998,7 +1008,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.drift_state(retitle_raw="the spark email draft loses its line breaks", retitle_prev=prev)
         self.judge("same")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/vlt School-Sync"), "project/vlt School-Sync")
+        self.assert_label("project/vlt School-Sync")
 
     def test_judge_sees_every_prompt_not_the_first_200_characters(self):
         raw = " | ".join(DRIFT + ON_TOPIC[:2])
@@ -1013,7 +1023,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
             "Websocket reconnect retry loop\n2. Kubernetes drops\n- Websocket reconnect\nReconnect bug\n")
         self.ai("Fix websocket reconnect bug in the client retry loop")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Websocket reconnect"), "project/Websocket reconnect")
+        self.assert_label("project/Websocket reconnect")
         self.assertEqual(self.wait_rows()[-1][1], "Websocket reconnect")
 
     def test_title_claude_code_wrote_itself_is_not_a_rename(self):
@@ -1024,7 +1034,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.claude("running", prompt="yes")
         self.judge("new")
         self.heartbeat('agent-time start "School-sync emails"')
-        self.assertEqual(self.summary_after("project/N School sync"), "project/N School sync")
+        self.assert_label("project/N School sync")
         self.custom("Costs on top of my $5")
         self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/N School sync")
         self.claude("running", prompt="yes")
@@ -1100,8 +1110,8 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def test_running_hook_drift_end_to_end(self):
         self.ai("Fix websocket reconnect bug")
         self.claude("running", prompt=ON_TOPIC[0])
-        self.assertEqual(self.summary_after("project/C Fix websocket"), "project/C Fix websocket")
-        self.assertIn("bag\twebsocket reconnect", (self.drift_dir / self.SID).read_text())
+        self.assert_label("project/C Fix websocket")
+        self.assertIn("bag\twebsocket reconnect", self.drift_file.read_text())
         (self.cond / "block").touch()
         self.judge("new")
         for p in DRIFT:
@@ -1109,15 +1119,12 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         f = self.state_fields()
         self.assertTrue(f["retitle_raw"].endswith(DRIFT[2] + GUESS))
         self.assertEqual(f["retitle_prev"], "C Fix websocket")
-        deadline = time.monotonic() + 5
-        while not any(c.startswith("JUDGE") for c in self.calls()) and time.monotonic() < deadline:
-            time.sleep(.02)
-        self.assertTrue(any(c.startswith("JUDGE C Fix websocket | First message: the websocket") for c in self.calls()), self.calls())
+        self.wait_for_any_call("JUDGE C Fix websocket | First message: the websocket")
         # The old label stays up while the judge is out: no raw flash.
         self.assertEqual(self.window()["@agent_summary"], "project/C Fix websocket")
         self.assertEqual(self.window()["@agent_summary_cond"], "1")
         (self.cond / "block").unlink()
-        self.assertEqual(self.summary_after("project/N invoice footers"), "project/N invoice footers")
+        self.assert_label("project/N invoice footers")
         n = len(self.calls())
         self.assertEqual(self.claude("done")["@agent_summary"], "project/N invoice footers")
         self.assertEqual(self.claude("idle", source="resume")["@agent_summary"], "project/N invoice footers")
@@ -1138,10 +1145,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         f = self.state_fields()
         self.assertIn("retitle_raw", f)
         self.assertNotIn("retitle_prev", f)
-        deadline = time.monotonic() + 20   # detached condenser; generous under a loaded machine
-        while not any(c.startswith("JUDGE  | First message: ") for c in self.calls()) and time.monotonic() < deadline:
-            time.sleep(.02)
-        self.assertTrue(any(c.startswith("JUDGE  | First message: ") for c in self.calls()), self.calls())
+        self.wait_for_any_call("JUDGE  | First message: ", timeout=20)   # (generous: a loaded machine)
         self.assertFalse([c for c in self.calls() if c.startswith("JUDGE ") and not c.startswith("JUDGE  |")])
 
     def test_retitle_prev_stored_sanitized(self):
@@ -1183,7 +1187,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.claude("running", prompt=ON_TOPIC[0])
         self.rename("invoice-pdf-margins")
         self.claude("running", prompt="yes")
-        st = (self.drift_dir / self.SID).read_text()
+        st = self.drift_file.read_text()
         self.assertIn("bag\tinvoice pdf margin\n", st)
         self.assertIn("seen_custom\tinvoice-pdf-margins\n", st)
 
@@ -1214,7 +1218,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         # substantially". Each new job asks the judge; the label is its answer.
         self.ai("Fix websocket reconnect bug")
         self.claude("running", prompt=ON_TOPIC[0])
-        self.assertEqual(self.summary_after("project/C Fix websocket"), "project/C Fix websocket")
+        self.assert_label("project/C Fix websocket")
         time.sleep(.2)
         for job in ("Phase 2: replay buffer", "Ship build 60"):
             self.heartbeat('agent-time start "%s"' % job)
@@ -1227,7 +1231,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         # The big thing did change: one new label, repainted from the cache after.
         self.judge("new")
         self.heartbeat('agent-time start "Invoice pdf"')
-        self.assertEqual(self.summary_after("project/N the websocket"), "project/N the websocket")
+        self.assert_label("project/N the websocket")
         n = len(self.calls())
         self.assertEqual(self.claude("done")["@agent_summary"], "project/N the websocket")
         self.assertEqual(len(self.calls()), n)
@@ -1241,7 +1245,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.wait_for("calls")
         self.assertEqual(self.window()["@agent_summary"], "project/Old label")
         (self.cond / "block").unlink()
-        self.assertEqual(self.summary_after("project/N title generation"), "project/N title generation")
+        self.assert_label("project/N title generation")
         self.assertEqual(self.budgets()[-1], "judge 20")
 
     def test_recheck_judges_now_and_touches_nothing_else(self):
@@ -1252,7 +1256,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.judge("new")
         self.claude("recheck")
         self.wait_for_call("CONFIRM Hartree Reply > N Fix websocket")
-        self.assertEqual(self.summary_after("project/N Fix websocket"), "project/N Fix websocket")
+        self.assert_label("project/N Fix websocket")
         after = {k: v for k, v in self.window().items() if not k.startswith("@agent_summary")}
         self.assertEqual(after, before)
         self.assertNotIn("[pinned]", " ".join(self.calls()))
@@ -1296,7 +1300,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         # One a later retitle had replaced did not title it.
         self.drift_state(task="Ship build 60", task_at="0", retitle_raw="port the watcher", retitle_prev="Watcher port")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Watcher port"), "project/Watcher port")
+        self.assert_label("project/Watcher port")
 
     def test_job_words_stand_in_while_there_is_no_label(self):
         (self.cond / "plainfail").touch()
@@ -1305,7 +1309,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.judge("bad")
         (self.cond / "answers").write_text("I cannot label that.")
         self.heartbeat('agent-time start "Replay buffer"')
-        self.assertEqual(self.summary_after("project/Replay buffer"), "project/Replay buffer")
+        self.assert_label("project/Replay buffer")
         self.assertNotEqual(self.window().get("@agent_summary_cond"), "1")
 
     def test_a_job_does_not_question_a_rename(self):
@@ -1320,7 +1324,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def test_heartbeat_catches_agent_time_start(self):
         self.ai("Agent-spawn task brief")
         self.claude("running", prompt="[task from @w · agent-spawn s-abc] Your task brief is in /x/task.md: read it")
-        self.assertIn("v\t1", (self.drift_dir / self.SID).read_text())
+        self.assertIn("v\t1", self.drift_file.read_text())
         w = self.heartbeat('cd ~/x && agent-time start "Invoice pdf margins" --kind implement --size M')
         self.assertEqual(w["@agent_state"], "running")
         self.assertEqual(self.state_fields()["job"], "Invoice pdf margins")
@@ -1334,12 +1338,17 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.assertEqual(self.state_fields()["job"], "Footer overlap")
         self.wait_for_call("JUDGE ", "Invoice pdf margins | Footer overlap")
 
-    def test_heartbeat_ignores_what_is_not_the_agents_job(self):
+    def settled_tab(self, label):
+        """A tab past its first prompt, its worker done painting, that reads
+        `label`. Returns its drift state."""
         self.claude("running", prompt=ON_TOPIC[0])
-        self.summary_after("project/C the websocket")   # its condense is done painting
+        self.assert_label("project/C the websocket")
         time.sleep(.2)
-        self.set_label("project/Websocket")
-        before = (self.drift_dir / self.SID).read_text()
+        self.set_label(label)
+        return self.drift_file.read_text()
+
+    def test_heartbeat_ignores_what_is_not_the_agents_job(self):
+        before = self.settled_tab("project/Websocket")
         self.heartbeat('agent-time start "Subagent unit"', agent_id="a47f31c9")         # a subagent's
         self.heartbeat(tool="Write", tool_input={"file_path": "/x/CLAUDE.md",
                                                  "content": 'run agent-time start "Docs example"'})
@@ -1347,7 +1356,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.heartbeat("grep -n agent-time CLAUDE.md",                                 # its OUTPUT quotes one
                        tool_response={"stdout": 'run `agent-time start "Docs example" --kind other`'})
         self.heartbeat("ls -la")                                                         # plain call
-        self.assertEqual((self.drift_dir / self.SID).read_text(), before)
+        self.assertEqual(self.drift_file.read_text(), before)
         self.assertEqual(self.window()["@agent_summary"], "project/Websocket")
 
     def real_heartbeat(self, command, tool="mcp__pty__run"):
@@ -1363,7 +1372,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
             "tool_response": [{"type": "text", "text": "exit 0\n" + "x" * 20000}],
             "tool_use_id": "toolu_015GWG8V9cXGUk8vynXWWF25", "duration_ms": 27000,
         }
-        env = dict(self.env, TMUX="/fake/owned,12,0", TMUX_PANE="%42")
+        env = dict(self.env, **PANE)
         r = subprocess.run(["bash", str(self.script), "heartbeat", "claude"],
                            input=json.dumps(payload, separators=(",", ":")),
                            text=True, capture_output=True, env=env, cwd=self.root, timeout=10)
@@ -1393,11 +1402,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         # a heredoc in the same pty command, quoted the CLAUDE.md template
         # `agent-time start "<what>"`; the tab read "tmux/<what>". Only a call
         # in command position, before any heredoc, states the agent's task.
-        self.claude("running", prompt=ON_TOPIC[0])
-        self.summary_after("project/C the websocket")
-        time.sleep(.2)
-        self.set_label("project/Websocket")
-        before = (self.drift_dir / self.SID).read_text()
+        before = self.settled_tab("project/Websocket")
         for cmd in (
             "cd ~/x && agent-spawn spawn --parent %3 --task \"Titles\" - <<'EOF'\n"
             "Goal: when the tool call was `agent-time start \"<what>\"` (Bash or\n"
@@ -1407,7 +1412,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
             "printf '%s\\n' 'agent-time start \"<what>\"'",
         ):
             self.real_heartbeat(cmd)
-        self.assertEqual((self.drift_dir / self.SID).read_text(), before)
+        self.assertEqual(self.drift_file.read_text(), before)
         self.assertEqual(self.window()["@agent_summary"], "project/Websocket")
 
     def test_heartbeat_same_task_restated_is_a_no_op(self):
@@ -1417,21 +1422,21 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.wait_rows(2)                                # the task's worker cached it...
         self.summary_after("project/Websocket reconnect")
         time.sleep(.3)                                   # ...and is done painting
-        st = (self.drift_dir / self.SID).read_text()
-        n = len(json.loads(self.state.read_text())["calls"])
+        st = self.drift_file.read_text()
+        n = len(self.tmux_calls())
         self.heartbeat('agent-time start "Websocket reconnect"')
-        self.assertEqual((self.drift_dir / self.SID).read_text(), st)
-        calls = json.loads(self.state.read_text())["calls"][n:]
+        self.assertEqual(self.drift_file.read_text(), st)
+        calls = self.tmux_calls()[n:]
         self.assertFalse([c for c in calls if c[0] == "set-option"], calls)
 
     def test_plain_heartbeat_makes_no_new_tmux_calls(self):
         # The hot path: a plain tool call on a running claude window reads its
         # state and nothing else (the payload peek is the read builtin).
         self.claude("running", prompt=ON_TOPIC[0])
-        n = len(json.loads(self.state.read_text())["calls"])
+        n = len(self.tmux_calls())
         self.heartbeat("ls -la " + "q" * 4000)
         # (the watcher watchdog's run-shell is every hook's, and async here)
-        calls = [c for c in json.loads(self.state.read_text())["calls"][n:]
+        calls = [c for c in self.tmux_calls()[n:]
                  if not (c[0] == "run-shell" and "agent-tab-watcher.sh" in c[-1])]
         self.assertEqual([c[0] for c in calls], ["display-message", "show-options"], calls)
 
@@ -1446,7 +1451,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         self.ai("Agent-spawn task brief s-abc123")
         self.hook("running", sid=self.SID, agent="claude", transcript_path=str(self.tp), _env=env,
                   prompt="[task from @w · agent-spawn s-abc123] Your task brief is in /x/task.md")
-        self.assertEqual(self.summary_after("project/T Sweep invoice"), "project/T Sweep invoice")
+        self.assert_label("project/T Sweep invoice")
         self.assertEqual(self.calls(), ["TASK Sweep: invoice pdf bugs and cleanup"])
         # The agent's own job, later, is judged against it, told what it was spawned for.
         self.heartbeat('agent-time start "Invoice margins"', _env=env)
@@ -1459,22 +1464,22 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
     def test_spawned_child_of_another_harness_uses_its_task(self):
         env = self.spawn_meta("Footer overlap")
         self.hook("running", sid="sess-1", agent="copilot", prompt="[task from @w] Your task brief is in /x/task.md",
-                  _env=dict(env, TMUX="/fake/owned,12,0", TMUX_PANE="%42", COPILOT_HOOK_DEPTH="1"))
-        self.assertEqual(self.summary_after("project/Footer overlap"), "project/Footer overlap")
+                  _env=dict(env, **PANE, COPILOT_HOOK_DEPTH="1"))
+        self.assert_label("project/Footer overlap")
         # No env (an adopted tab, any other tab): the prompt as before.
         self.hook("running", sid="sess-1", agent="copilot", prompt="investigate the websocket reconnect drops",
-                  _env={"TMUX": "/fake/owned,12,0", "TMUX_PANE": "%42", "COPILOT_HOOK_DEPTH": "1"})
-        self.assertEqual(self.summary_after("project/C investigate the"), "project/C investigate the")
+                  _env=dict(PANE, COPILOT_HOOK_DEPTH="1"))
+        self.assert_label("project/C investigate the")
 
     def test_spawned_codex_child_shows_its_judged_label(self):
         env = self.spawn_meta("Footer overlap")
         self.hook("running", prompt="[task from @w] Your task brief is in /x/task.md", _env=env)
-        self.assertEqual(self.summary_after("project/Footer overlap"), "project/Footer overlap")
+        self.assert_label("project/Footer overlap")
         self.drift_state(retitle_raw="First message: port the watcher", retitle_prev="Footer overlap")
-        (self.drift_dir / self.SID).rename(self.drift_dir / "aaaa")
+        self.drift_file.rename(self.drift_dir / "aaaa")
         self.judge("new")
         self.hook("done", _env=env)
-        self.assertEqual(self.summary_after("project/N port the"), "project/N port the")
+        self.assert_label("project/N port the")
 
     def test_invented_words_are_refused(self):
         # The model's label must come from its input: "Kubernetes" was never said.
@@ -1489,7 +1494,7 @@ class DriftHookTests(ci.IndicatorIntegrationTests):
         (self.cond / "plainanswer").write_text("Websocket reconn bug\n")
         self.ai("Fix the websocket reconnect")
         self.claude("done")
-        self.assertEqual(self.summary_after("project/Websocket reconn bug"), "project/Websocket reconn bug")
+        self.assert_label("project/Websocket reconn bug")
 
     def test_grounded_rules(self):
         def grounded(label, src):

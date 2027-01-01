@@ -914,56 +914,46 @@ the condenser to judge the label on screen when it fired; the label is empty
 when that was raw words or the placeholder).
 
 **What a label says** (2026-12-31). It is a sign on a door: the one BIG THING
-the tab is for, which stays put while the tab works on it. Mack: the titles
-"change too frequently … they're targeting the wrong thing … I want them to say
-what is the big thing this tab is doing … it should shift only if that big idea
-changes substantially"; his own examples are his renames `voice core`,
-`voice Mac`, `voice mobile`. What a tab does this minute is already in the
-sidebar's second line. Until then the plain prompt asked for the "MOST
-SPECIFIC, distinctive words", every stated job replaced the title, and the
-judge was asked what the session is about "now". All three prompts that name a
-tab from its content now share one definition (the condense mode's PROMPT).
+the tab is for, which stays put while the tab works on it. Mack: "I want them
+to say what is the big thing this tab is doing … it should shift only if that
+big idea changes substantially"; his own examples are his renames `voice core`,
+`voice Mac`, `voice mobile`. What a tab does this minute is in the sidebar's
+second line. The one prompt that names a tab from its content, with or without
+a label to judge, defines this (`prompt_tab` in the hook).
 
-**Tab name format**: `project/short-title`. Project is the basename of the
-hook's `cwd` (`~` for `$HOME`). The raw title is condensed to its 2–4 most
-identifying words by a detached `copilot -p …` call (answer on stdout, stats
-footer on stderr; a plain text prompt grants no tool permissions) and cached
-in `~/.cache/agent-tab/titles.tsv` keyed by title hash. The model's output is
-**validated** before caching (1–4 words, within the title budget below, no
-colon/sentence punctuation, not an apology/refusal/auth-error) so error
-strings can't poison the cache; a failed/rejected condense writes a negative
-row that backs off retries for `NEG_TTL` (600 s) instead of re-calling every
-turn. Until the condensation lands (or if `copilot` fails), the tab shows
-`project/<raw title>` (word-trimmed to the title budget) as an interim.
+**Tab name format**: `project/label`. Project is the basename of the hook's
+`cwd` (`~` for `$HOME`). A detached worker has a model make the label from the
+raw title (see "Backends") and caches it in `~/.cache/agent-tab/titles.tsv`.
+The answer is **validated** first (1–4 words, within the title budget, no
+colon/sentence punctuation, not an apology/refusal/auth-error, and grounded,
+below), so error strings can't poison the cache. A failed or rejected condense
+writes a negative row, which backs off retries for `NEG_TTL` (600 s) instead of
+asking every turn. Until a first label lands the tab shows
+`project/<raw title>`, trimmed to the budget on a word break; raw text never
+overwrites a condensed label.
 
-**Title budget** (2026-12-16: a flat 20). A label (the part after
-`project/`) is at most `TITLE_BUDGET` = 20 characters and `TITLE_WORDS` = 4
-words: what every sidebar row that shows a label on ONE line has room for at
-Mack's 44 columns (24 beside a viewer), so none of them ends it in `…` (Mack: "MUST be short enough
-to fit without a ..."). agent-ui holds the other side: its rows drop their
-extras (a second pair, `+K`, the keys hint's words) before they cut a name, and
-its test `names_of_the_budget_are_never_cut` fails if one does; change the two
-together. It was 32 from 2026-12-08 (cards wrap, the one-line rows did not),
-and before that derived from `@sidebar_width`. `AGENT_TAB_TITLE_BUDGET` overrides
-it (tests; anything but an integer from 1 to 9999 is ignored). It is plain shell, no
-tmux call, so the hook's stand-ins (`fit_words` with no length) and the
-detached condense worker read the same number. Every NEW label is held to
-it: the prompts ask for three options of at most N characters, one per line,
-and the worker takes the first that is a valid, grounded label and fits WHOLE;
-only when none does is the first one trimmed by `fit_words` (whole words, never
-ending on a connector: not "Costs on top of"). `agent-tab-indicator.sh title-budget` prints the current value; like
-every mode it needs `$TMUX` (run it from inside tmux), and prints nothing
-outside.
+**Title budget** (2026-12-16). A label (the part after `project/`) is at most
+`TITLE_BUDGET` = 20 characters and `TITLE_WORDS` = 4 words: what every sidebar
+row that shows a label on ONE line has room for at Mack's 44 columns (24 beside
+a viewer), so none of them ends it in `…` (Mack: "MUST be short enough to fit
+without a ..."). agent-ui holds the other side: its rows drop their extras (a
+second pair, `+K`, the keys hint's words) before they cut a name, and its test
+`names_of_the_budget_are_never_cut` fails if one does; change the two together.
+`AGENT_TAB_TITLE_BUDGET` overrides it (tests; anything but an integer from 1 to
+9999 is ignored). `agent-tab-indicator.sh title-budget` prints the current
+value; like every mode it needs `$TMUX`, and prints nothing outside tmux.
+
+Every NEW label is held to it. The prompts ask for three options of at most N
+characters, and the worker takes the first that is a valid, grounded label and
+fits WHOLE; only when none does is the first one trimmed by `fit_words` (whole
+words, never ending on a connector: not "Costs on top of").
 
 Cache rows carry the budget they were made for as a 4th column (`b20`), and
-`cached_short_key` reuses only a row of the current budget. So a budget
-change re-condenses each title once, lazily: the next event that shows a
-cached title misses and spawns the worker, while the old label stays on screen
-(a condensed label is never painted over with raw text; a `/rename` shows its
-words trimmed to the new budget until the answer lands). A task or rename
-that now fits is cached as written with no model call. The rows made for the
-old 24 (three columns) were left in `titles.tsv`, never reused; nothing is
-deleted. Negative rows back off whatever their budget.
+`cached_short_key` reuses only a row of the current budget. So a budget change
+re-condenses each title once, lazily: the next event that shows it misses and
+spawns the worker, while the old label stays up. Rows with three columns (from
+before the column) are never reused; nothing is deleted. Negative rows back off
+whatever their budget.
 
 **Condenser lifetime and locking.** Title jobs run through `tmux run-shell -b`,
 so hook process-group cleanup cannot kill them. The launch carries shell-quoted
@@ -973,248 +963,214 @@ For a Codex direct binding that includes the resolved owner record
 frontend's process tree, so `owner_current` has `codex-terminal-owner valid`
 check that record instead (see codex-terminal-ownership.md).
 A per-title `.flock` file uses an OS advisory lock held through the worker’s
-lifetime. The kernel releases it on exit, including SIGKILL; the file remains
-and is never unlinked. Old `.lock` directories are ignored, so an abandoned
-worker cannot permanently block that title. Each worker has a separate temporary
-stderr file for model-error handling.
+lifetime. The kernel releases it on exit, including SIGKILL, so an abandoned
+worker cannot block its title; the file remains and is never unlinked. Each
+worker has its own temporary directory for the model's answer.
 
-**Cache by source text.** Both the interim prompt and the agent's final title
-can be condensed, so the first turn can acquire a short label before the agent
-names the conversation. A changed title has a separate cache key; repeated
-hooks reuse cached labels. Raw text never overwrites an already condensed
-label while a newer title is being shortened.
+**Only the newest condense paints** (2026-10-21). A model call takes seconds,
+so an older worker can finish after a newer title has taken over (a rename to a
+long name, then to a short one). Every title the hook resolves has a condense
+key, which is also its cache key (`condense_key`: a hash of everything the
+model is asked about), and the window remembers the one its label should come
+from in `@agent_summary_key`. It is written in tmux calls made anyway (a cache
+hit: `set_summary`'s flag call; a worker: the `run-shell` call that spawns it),
+so it costs the hook no fork; the `New Session` placeholder and `clear_state`
+unset it. A worker paints only while the key is still its own; otherwise its
+answer is just cached.
 
-**Only the newest condense paints** (2026-10-21). Workers are detached and a
-copilot call takes seconds, so an older one can finish after a newer title
-has taken over: rename to a long name, then to a short one before the first
-call returns, and the long name's shortening used to land on top and stay
-for a turn. Every title the hook resolves has a condense key (the cache key:
-`title_key` of the condense input), and the window remembers the one its
-label should come from in `@agent_summary_key`. It is written with every
-final paint (a cache hit: in `set_summary`'s flag call) and with every worker
-spawn (in the `run-shell`'s own tmux call), so it costs the hook no fork; the
-`New Session` placeholder unsets it, and `clear_state` unsets it with the
-summary. A worker paints only while the key is still its own (one
-`show-options`, in the worker); otherwise its answer is just cached. The same
-holds for plain, judge and rename workers.
+**Backends: one `ai-exec` call** (2026-10-28). The worker pipes its prompt to
+`ai-exec` (the fallback door closed-tabs.sh and chezmoi-commit use) with
+`AI_EXEC_ORDER=copilot,codex,claude` (`$AGENT_TAB_CONDENSE_ORDER`): copilot on
+`auto` (`$AGENT_TAB_CONDENSE_MODEL`; CLI 1.0.102 refuses every named id on this
+account), then codex on `gpt-6-luna` at low effort (`--ephemeral
+--ignore-user-config --disable hooks`, read-only, so it never shows up as an
+agent), then claude `haiku`. Each leg runs only when the one before fails;
+ai-exec skips codex until its usage-limit reset, and logs every fallback to
+`~/.local/state/ai-exec/log`. All legs run in an empty temp dir with the answer
+read from `-o`, under one 120 s timeout for the whole chain. Why a chain: with
+copilot alone, its monthly quota running out failed every condense, and tabs
+sat on raw prompt words for the rest of the month. A quota-dead copilot costs
+each condense ~2 s before the next leg.
 
-**Backends: one `ai-exec` call** (2026-10-28). The condenser no longer calls
-`copilot` itself: the worker pipes the prompt to `ai-exec` (the fallback door
-closed-tabs.sh and chezmoi-commit use) with `AI_EXEC_ORDER=copilot,codex,claude`
-(`$AGENT_TAB_CONDENSE_ORDER`): copilot on `auto` (`$AGENT_TAB_CONDENSE_MODEL`;
-CLI 1.0.102 refuses every named id on this account), then codex on
-`gpt-6-luna` at low effort (`--ephemeral --ignore-user-config --disable hooks`,
-read-only, so it never shows up as an agent), then claude `haiku`. Each leg
-runs only when the one before fails; ai-exec skips codex until its usage-limit
-reset, and logs every fallback to `~/.local/state/ai-exec/log`. All legs run
-in an empty temp dir with the answer read from `-o`, under one 120 s timeout
-for the whole chain. Why: with copilot as the only backend, its monthly quota
-running out ("You have exceeded your monthly quota") failed every condense,
-and tabs sat on raw prompt words for the rest of the month. A quota-dead
-copilot costs each condense ~2 s before the next leg; the worker is detached,
-so no hook waits on it.
-
-**Renames and topic drift** (Claude only; 2026-10-16). Claude writes its
-`{"type":"ai-title"}` line once, at the end of the first turn, and re-appends
-the *same* line every turn after; across ~300 sessions on disk exactly one
-ever changed it. So a tab named "parser fix" on turn one stays "parser fix"
-through the afternoon the session spends porting the watcher to Rust. Two
-ways out, both read on every event:
+**Renames and topic drift** (Claude and, since 2026-12-14, Codex, which has no
+renames; 2026-10-16). Claude writes its `{"type":"ai-title"}` line once, at the
+end of the first turn, and re-appends the *same* line every turn after; across
+~300 sessions on disk exactly one ever changed it. So a tab named "parser fix"
+on turn one stays "parser fix" through the afternoon the session spends porting
+the watcher to Rust. Two things change the label after that: the user's own
+`/rename`, and a **retitle**, when a cheap detector questions the label and a
+model judges it.
 
 - **`/rename`** appends `{"type":"custom-title","customTitle":…}` (with no
-  argument Claude generates a fresh kebab-case name from the conversation).
-  One `tail | grep | jq` over the transcript's last 64 KB takes the last of
-  both title types (three forks, down from the old four). Neither line is
-  reliably in that tail: measured over real sessions, 41 prompts in 10 of 59
-  sessions had their last title line further back (up to 1.5 MB), and reading
-  "not in the tail" as "no title" made the tab flap. So the drift state
-  remembers the last of each it saw (`seen_custom`, `seen_ai`) and an empty
-  tail falls back to those.
-  A custom title is read as words (a space-free name with `-`/`_`:
-  `topic-drift-detector` → `topic drift detector`) and is shown as written
-  when it fits the title budget; Claude's own generated names often don't
-  ("topic-drift-detector-hook-for-tab-titles"), and a rename the sidebar
-  clips mid-word is no better than the title it replaced (Mack, 2026-10-21:
-  "make an AI title that is short enough to actually fit, regardless of what
-  Claude renames it to"). So the custom branch looks up its own cache key
-  (`custom\n<title>`, never shared with the same text as a prompt); on a hit
-  it shows that, on a miss it shows the words trimmed to the budget at once and
-  spawns the worker in custom mode. The worker reads the budget: a title that
-  fits is cached verbatim with no model call; a longer one gets one call ("The
-  user named this coding session: … Shorten it to a tab label of at most N
-  characters (1-4 words) that keeps its meaning and its most distinctive
-  words"), validated at N and cached; a failure writes the negative row and
-  leaves the trimmed title up. Same flock, negative cache and window
-  ownership as every condense. Marked condensed (`@agent_summary_cond 1`)
-  throughout, so no raw stand-in ever repaints over it. A rename cached
-  under one title budget is condensed again under another. **But
-  only a rename the user made counts.** Claude Code writes `custom-title`
-  lines by itself too (seen right after a resume with Remote Control on: one
-  session became "Costs on top of my $5", a piece of a prompt, and kept it),
-  and CuaNotch's Tasks launcher writes its slug as one. A real `/rename` also
-  logs a `system`/`local_command` record, `Session renamed to: <title>`, so
+  argument Claude generates a kebab-case name from the conversation). One
+  `tail | grep | jq` over the transcript's last 64 KB takes the last of both
+  title types. Neither line is reliably in that tail (measured: 41 prompts in
+  10 of 59 sessions had theirs further back, up to 1.5 MB), and reading "not in
+  the tail" as "no title" made the tab flap. So the drift state remembers the
+  last of each it saw (`seen_custom`, `seen_ai`), and an empty tail falls back
+  to those.
+
+  *Display.* A rename is read as words (a space-free name with `-`/`_`:
+  `topic-drift-detector` → `topic drift detector`) and shown as written when it
+  fits the title budget, with no model call. Claude's generated names often
+  don't ("topic-drift-detector-hook-for-tab-titles"; Mack, 2026-10-21: "make an
+  AI title that is short enough to actually fit, regardless of what Claude
+  renames it to"): those show their words trimmed to the budget at once, and a
+  worker has the model shorten them, keeping the meaning and the most
+  distinctive words. If that fails the trimmed words stay. It counts as
+  condensed (`@agent_summary_cond 1`) throughout, so no raw stand-in repaints
+  over it.
+
+  *Only a rename the user made counts.* Claude Code writes `custom-title` lines
+  by itself too (after a resume with Remote Control on, one session became
+  "Costs on top of my $5", a piece of a prompt, and kept it), and CuaNotch's
+  Tasks launcher writes its slug as one. A real `/rename` also logs a
+  `system`/`local_command` record, `Session renamed to: <title>`, so
   `user_rename` looks for the last of those: one `grep | jq` over the whole
   transcript (~1 s on a 128 MB one, the largest on disk) per NEW custom title,
-  remembered in the drift state (`rename_for`, the custom title it was looked
-  up for; `rename_user`, the answer); a record in the 64 KB tail needs no grep
-  and beats that memory. No record: the title is ignored and the
-  ai-title / `session_title` / prompt path names the tab. With no drift state
+  remembered in the drift state (`rename_for`, the custom title it was looked up
+  for; `rename_user`, the answer); a record in the 64 KB tail needs no grep and
+  beats that memory. With no record the title is ignored. With no drift state
   yet (a SessionStart before the first prompt) it is not looked for.
-- **Topic drift**: `UserPromptSubmit` (mode `running`, after the state write)
-  runs `scripts/agent-topic-drift.awk` on the prompt — a lexical
-  **pre-filter**, then a model **judge** on the few prompts it lets through.
-  Calibrated over 117 real sessions, the lexical gate alone fired on ~10 per
-  100 prompts at 2 strikes and ~5 at 3, and many of those were the same task
-  in words that don't overlap (email proofing rounds, "pause before I close my
-  laptop"). Lexical overlap can't tell those apart; the condenser can.
 
-  The gate: `<pasted_content …>…</pasted_content>` blocks are cut out first
-  (an unterminated one runs to the end; a paste is material, not the goal),
-  then the prompt's first 600 bytes become a set of content words —
-  lowercased, split on non-alphanumerics, tokens under 3 characters, numbers
-  and a generous stopword list dropped (English function words *and* the
-  casual filler prompts are made of: lowk, idk, gonna, pls, thing, stuff,
-  actually, want, make, look, fix, add, bug…; a filler word left in matches
-  across unrelated topics and pads drift alike), crude suffix stemming. Most
-  prompts carry no topic at all ("yes", "do it", "lgtm"): fewer than 4
-  content words is skipped, and so is anything that isn't the user's own goal
-  text, checked after a left trim (pasted blocks often start with
-  whitespace): `<…` system tags (`<task-notification>`), `/…` slash commands,
-  `[message from @…` peer agents, `[pause key] …` broadcasts from
-  agent-pause.py (2 of the first 13 live retitles were "PAUSE NOW" /
-  "RESUME"), "This session is being continued from a
-  previous conversation…" compaction continuations, machine-made turns
-  (agent-spawn's `[task from @…` pointer and `[agent-spawn] …` wakes, a
-  subagent hand-back "Another Claude session sent a message: …", the
-  harness's "Stop hook feedback: …"), and a paste with nothing
-  else. The rest is compared with a **bag**: the union of the last 6 on-topic
-  prompts' words, seeded with the title's words the first time a session is
-  seen (an empty bag takes the first prompt as on topic). Overlap = shared
-  words ÷ the prompt's words. At ≥ 0.15 the prompt is on topic and joins the
-  bag; below, it is a strike and a candidate, +1 strike if that drifted
-  prompt also has a pivot phrase ("switching gears", "unrelated", "new task",
-  "on another note"…) — never enough alone. **Three** strikes, past the first
-  substantive prompt and at least **1200 s** after the last drift (`drift_at`), fire: the
-  judge is asked, and the bag restarts from the candidate prompts' words. An on-topic prompt clears the strikes, so a
-  tangent never retitles; strikes keep accumulating (capped) through the
-  cooldown, so a real shift fires the moment it ends. All of these are `-v`
-  tunables with the defaults inside the awk (`drift_t` 0.15, `strikes_needed`
-  3, `keep` 6, `cooldown` 1200, `min_turn` 2, `min_words` 4, `max_chars`
-  600, `check_every` 4). It is its own file, BWK-awk clean (macOS `/usr/bin/awk`, which the
-  hook pins), so an offline replay over old transcripts calibrates the exact
-  code. **It runs under `LC_ALL=C`**: macOS awk slices *bytes* with `substr`
-  but decodes UTF-8 in `tolower`/`match` under a UTF-8 locale, and exits 2 on
-  a cut that split a character — the prompt was silently dropped. Every cut
-  also drops a trailing incomplete UTF-8 sequence, so what it writes is always
-  valid UTF-8 (`sanitize_summary`'s `tr` fails on anything else and the
-  summary came out empty).
+- **The detector** is `scripts/agent-topic-drift.awk`, run on every
+  `UserPromptSubmit` (mode `running`, after the state write). It is a lexical
+  **pre-filter**: calibrated over 117 real sessions, it alone fired on ~10 per
+  100 prompts at 2 strikes and ~5 at 3, and many of those were the same task in
+  words that don't overlap (email proofing rounds, "pause before I close my
+  laptop"). The model can tell those apart; word overlap can't.
 
-  The regular check (2026-12-16): the bag moves along with the conversation,
-  so a session that walks away from its label one shared word at a time, or
-  whose label was bad from the start, never strikes. So every 4 substantive
-  prompts (`since`), on topic or not and at most once per 1200 s, the judge is
-  asked anyway. Never over
-  a `/rename` (only real drift questions that), nor over a raw stand-in label
-  (the condenser is down: the prompts would only push aside a better title).
+  *What counts.* `<pasted_content …>…</pasted_content>` blocks are cut out (an
+  unterminated one runs to the end; a paste is material, not the goal), then the
+  prompt's first 600 bytes become a set of content words: lowercased, split on
+  non-alphanumerics, tokens under 3 characters, numbers and a generous stopword
+  list dropped (English function words *and* the filler prompts are made of:
+  lowk, idk, gonna, pls, thing, want, fix, add, bug…; a filler word left in
+  matches across unrelated topics and pads drift alike), crude suffix stemming.
+  Skipped: fewer than 4 content words ("yes", "do it", "lgtm": most prompts),
+  and text that is not the user's goal, known by how it begins (the awk's
+  `NOGOAL`): system tags, slash commands, `[message from @…` peers, pause-key
+  broadcasts, agent-spawn's pointer and wakes, a subagent's hand-back, Stop-hook
+  feedback, compaction continuations, a paste with nothing else.
 
-  The judge: when the awk's verdict line says `RETITLE`, the hook reads the
-  label on screen (`@agent_summary` minus `project/`, with
-  `@agent_summary_cond` in the same tmux call, only then) and, if it is a
-  *condensed* label, appends it sanitized to the new state as `retitle_prev`.
-  A raw stand-in is never recorded: "keep it" would lock it in. What the judge
-  reads is the **brief** (`retitle_raw`, the awk's `brief()`; ≤ ~3.4 KB on one
-  line, ` || ` between its parts): the first message (300 bytes; a short question
-  counts, and so does a paste when it is all there was), the ai-title, a `/rename`
-  the tab drifted from, the jobs the agent took on (the first and the last 5, 160
-  bytes each), up to 6 messages from in between (`past`, 100 bytes each, spread
-  evenly: a tab pinned for months is not its last six errands) and the last 6
-  messages. The latest messages alone, which is all it saw until
-  2026-12-31, can't say whether the big thing changed. It answers in three
-  parts: `FOR:` one phrase for what the tab is for as a whole, `VERDICT:` KEEP or
-  CHANGE of the label against that phrase, then new labels. (Without the phrase
-  first, the small model kept labels that had nothing to do with the
-  conversation.) Features, bugs, reviews, errands and one message about
-  something else are no reason to change; a different subject, a label that
-  names one step, or one too vague to recognize are. It is told when the label
-  is a name Mack gave. A label over the budget can't be kept as it is, only
-  shortened. With no label to keep it just names the tab.
+  *Drift.* The prompt is compared with a **bag**: the union of the last 6
+  on-topic prompts' words, seeded with the title's words the first time a
+  session is seen (an empty bag takes the first prompt as on topic). Overlap =
+  shared words ÷ the prompt's words. At ≥ 0.15 it is on topic, joins the bag and
+  clears the strikes, so a tangent never retitles. Below, it is a strike and a
+  candidate, +1 strike if it also has a pivot phrase ("switching gears", "new
+  task", "on another note"…), never enough alone. **Three** strikes, past the
+  first substantive prompt and at least **1200 s** after the last drift
+  (`drift_at`), ask the judge, and the bag restarts from the candidates' words.
+  Strikes keep accumulating (capped) through the cooldown, so a real shift fires
+  the moment it ends.
+
+  *The regular check* (2026-12-16). The bag moves along with the conversation, so
+  a session that walks away from its label one shared word at a time, or whose
+  label was bad from the start, never strikes. So every 4 substantive prompts
+  (`since`), on topic or not and at most once per 1200 s, the judge is asked
+  anyway. Never over a `/rename` (only real drift questions that), nor over a raw
+  stand-in (no condenser answers: the prompts would only push aside a better
+  title).
+
+  All numbers are `-v` tunables with their defaults in the awk (`drift_t` 0.15,
+  `strikes_needed` 3, `keep` 6, `cooldown` 1200, `min_turn` 2, `min_words` 4,
+  `max_chars` 600, `check_every` 4). It is its own file, BWK-awk clean (macOS
+  `/usr/bin/awk`, which the hook pins), so an offline replay over old transcripts
+  calibrates the exact code. **It runs under `LC_ALL=C`**: macOS awk slices
+  *bytes* with `substr` but decodes UTF-8 in `tolower`/`match` under a UTF-8
+  locale, and exits 2 on a cut that split a character, which silently dropped
+  the prompt. Every cut also drops a trailing incomplete UTF-8 sequence
+  (`sanitize_summary`'s `tr` fails on one, and the summary came out empty).
+
+- **The judge.** When the awk's verdict line says `RETITLE`, the hook reads the
+  label on screen and, if it is a *condensed* one, adds it to the new state as
+  `retitle_prev` (`label_to_keep`; a raw stand-in is never recorded: "keep it"
+  would lock it in). The worker then asks the model about that label and the
+  **brief** (`retitle_raw`, the awk's `brief()`; ≤ ~3.4 KB on one line, ` || `
+  between its parts): the first message (300 bytes; a short question counts, and
+  so does a paste when it is all there was), the ai-title, a `/rename` the tab
+  drifted from (that name wins while it still fits), the jobs the agent took on
+  (the first and the last 5, 160 bytes each), up to 6 messages from in between
+  (`past`, 100 bytes each, spread evenly: a tab pinned for months is not its last
+  six errands) and the last 6 messages. The latest messages alone can't say
+  whether the big thing changed.
+
+  It answers in three parts: `FOR:` one phrase for what the tab is for as a
+  whole, `VERDICT:` KEEP or CHANGE of the label against that phrase, then new
+  labels. (Without the phrase first, the small model kept labels that had nothing
+  to do with the conversation.) Features, bugs, reviews, errands and one message
+  about something else are no reason to change; a different subject, a label that
+  names one step, or one too vague to recognize are. It is told when the label is
+  a name Mack gave. A label over the budget can't be kept, only shortened. With
+  no label to keep it just names the tab. A label that only repeats the folder is
+  passed over.
 
   A **pinned** tab (`@agent_pinned`, read by the worker, so pinning alone asks
   nothing) is said to be one: Mack pins what is "some big thing", so the label is
   the role, the job search or the term's classes, never the one email or person
-  in the latest messages. The brief also names what he once called the tab
-  (a /rename it drifted from), and that name wins while it still fits. A label
-  that only repeats the folder is passed over.
+  in the latest messages.
 
-  By hand: `agent-tab-indicator.sh recheck claude` with `{session_id,
-  transcript_path, cwd}` on stdin and `TMUX_PANE` set to the tab's pane judges
-  that tab now, asked again even if nothing was said since, and touches nothing
-  of it but `@agent_summary*`. A tab with no drift state is left alone.
+  Three guards keep the label still:
+  - **First guess.** The label begins as a guess from the first message, so for
+    the first two judges (`asked`) the brief says so and one vote changes it; that
+    is where most changes happen, minutes in.
+  - **The two names.** After that the label is settled, and a CHANGE gets a second
+    question, about the names: would Mack still find the tab under the old one
+    (LEADS), or does it name something else or only a step (MISLEADS)? Anything but
+    MISLEADS keeps it. The judge alone had swapped "phone battery" for "mobile
+    battery life".
+  - **Rewording** (`reworded`). A new label that shares more than half its words
+    with the old one, both ways, says the same thing ("mobile gateway issue" /
+    "mobile gateway") and never replaces it. Half is enough only against a first
+    guess ("Cloudflare transfer" / "Cloudflare migration"); for a settled label it
+    is not ("voice core" / "voice Mac").
 
-  Three guards around it. **First guess**: the label begins as a guess from the
-  first message, so for the first two judges (`asked`) the brief says so and one
-  vote changes it; that is where most changes happen, minutes in. **The two names**:
-  after that the label is settled, and a CHANGE gets a second question, about the
-  names: would Mack still find the tab under the old one (LEADS), or does it name
-  something else or only a step (MISLEADS)? Anything but MISLEADS keeps it. The
-  judge alone had swapped "phone battery" for "mobile battery life". A "keep" or an
-  unusable answer keeps it. **Rewording** (`reworded`): a new label that shares
-  more than half its words with the old one, both ways, says the same thing
-  ("mobile gateway issue" / "mobile gateway") and never replaces it. Half
-  is enough only against a first guess ("Cloudflare transfer" / "Cloudflare
-  migration"), where one vote decides; for a settled label it is not ("voice
-  core" / "voice Mac"). The answer is cached under the composed input (label +
-  brief), so it is one call per trigger and every later event re-displays it
-  for free. "Same" comes back as the old label — accepted as-is (case and a
-  trailing period aside) even when `valid_short` would refuse it as a new
-  answer. A new label goes through `valid_short` as usual, and a refused answer
-  leaves the old label up: a retitle never paints raw text, because the
-  likeliest verdict is "keep".
+  The answer is cached under label + brief, so a trigger costs one call (a change
+  of a settled label two) and every later event shows it for free. A kept label
+  comes back exactly, even one `valid_short` would refuse as new. While the judge
+  is out, and if its answer is unusable, the old label stays up: a retitle paints
+  raw text only on a tab with no label yet (the last job's words).
 
   Measured on 2026-12-31 by replaying 26 real conversations (their first 80
-  prompts and jobs) through both versions with the model that answers live
-  (codex `gpt-6-luna`, low): the old rules changed the label 47 times, these 18
-  (no change at all in 13 of the 26). The tab that
-  built the harness (7 jobs) went through ten labels then and has one now,
-  "agent harness".
+  prompts and jobs) with the model that answers live (codex `gpt-6-luna`, low):
+  the rules before that day, when a job replaced the title, changed the label 47
+  times, these 18 (not at all in 13 of the 26). The tab that built the harness (7
+  jobs) went through ten labels then and has one now, "agent harness".
 
-  State lives in `~/.cache/agent-tab/drift/<session_id>` (id validated
-  `[0-9a-fA-F-]`, else no state), `key<TAB>value` lines behind a `v 1` header
-  (format: the awk's header) — a missing header reads as fresh, a bad line is
-  dropped — written to a temp file and `mv`ed into place. `SessionStart`
-  deletes files untouched for 30 days. Added cost per `running` hook: the awk
-  and the `mv` (the one jq that now reads every payload field the title path
-  needs replaces reads `extract_summary` made anyway) — measured +1–7 ms on a
-  ~355 ms hook. Once per new custom title, `user_rename`'s `grep | jq`; on a
-  trigger only, one tmux call and one sanitize
-  for `retitle_prev`. Other events pay nothing beyond a builtin read of the
-  state file. A detector failure (missing file, awk error) leaves the old
-  state, and never costs the hook's state write.
+  *By hand*: `agent-tab-indicator.sh recheck claude` with `{session_id,
+  transcript_path, cwd}` on stdin and `TMUX_PANE` set to the tab's pane judges
+  that tab now, asked again even if nothing was said since, and touches nothing of
+  it but `@agent_summary*`. A tab with no drift state is left alone.
 
-**Which one wins is recency.** When a retitle fires, the custom title in force
-at that moment is recorded beside it (`retitle_custom`; the last one seen if
-its line is out of the tail). At read time a user custom title that differs
-from it means the user renamed *after* the retitle, so it wins; otherwise the
-retitle goes to the judge, and without one the user custom title, then
-ai-title, `session_title`, prompt as before. Because the retitle lives in the
-state file, every later event (`done`, `idle` on resume) picks it up from the
-cache with no new call, and while the judge is out the old label stays up. A
-rename also reseeds the bag from the new name (the detector notices the custom
-title changed since it last looked), so the detector anchors to the user's own
-naming. One blind spot: re-running `/rename` with the *same* name it had
-before a retitle is indistinguishable from no rename, so the retitle keeps the
-tab. Tests: `tests/test_topic_drift.py`.
+- **State and cost.** `~/.cache/agent-tab/drift/<session_id>` (id validated
+  `[0-9a-fA-F-]`, else no state) holds `key<TAB>value` lines behind a `v 1` header
+  (format: the awk's header; a missing header reads as fresh, a bad line is
+  dropped), written to a temp file and `mv`ed into place. `SessionStart` deletes
+  files untouched for 30 days. A `running` hook pays the awk and the `mv`,
+  measured +1–7 ms on a ~355 ms hook; a new custom title `user_rename`'s
+  `grep | jq`; a trigger one tmux call and one sanitize. Other events pay a
+  builtin read of the state file. A detector failure (missing file, awk error)
+  leaves the old state, and never costs the hook's state write.
+
+**Which one wins is recency.** When a retitle fires, the rename in force then is
+recorded beside it (`retitle_custom`; the last one seen if its line is out of the
+tail). A user rename that differs from it was made *after* the retitle, so it
+wins; otherwise the retitle does. A rename also reseeds the bag from the new name,
+so the detector anchors to the user's own naming. One blind spot: re-running
+`/rename` with the *same* name it had before a retitle is indistinguishable from
+no rename, so the retitle keeps the tab.
+
+The whole order, for claude: the user's rename (unless a retitle fired after
+it), the retitle, the spawn task, the ai-title, `session_title`, the prompt.
+Tests: `tests/test_topic_drift.py`.
 
 **Jobs: the agent's own words, as evidence** (2026-12-08; evidence only since
-2026-12-31). Everything above reads what the *user* typed, and only at a title
-event (a prompt, a finish). An agent-spawn child's only prompt is a pointer
-("[task from @w · agent-spawn s-…] Your task brief is in …/task.md"), so Claude
-named it "Agent-spawn task brief" and nine tabs read `<project>/Agent spawn` for
-their whole run. The agent states each job in its own words (CLAUDE.md asks
-every agent to run `agent-time start "<what>"` at the start of any task over a
-few minutes). From 2026-12-08 that job BECAME the title, which is why titles
-kept moving: the tab that built the phone app was renamed by each of its seven
-jobs. Now each new job joins the session's jobs and asks the judge.
+2026-12-31). CLAUDE.md asks every agent to run `agent-time start "<what>"` at the
+start of any task over a few minutes. Each new job joins the session's jobs and
+asks the judge, whatever the cooldown; over a `/rename` it is only noted. It never
+titles the tab by itself: when it did, the tab that built the phone app was
+renamed by each of its seven jobs.
 
 - **Caught in the heartbeat the call fires.** For a claude window whose
   payload nothing else read (the running state: almost every tool call), the
@@ -1226,55 +1182,47 @@ jobs. Now each new job joins the session's jobs and asks the judge.
   command has `agent-time start "<what>"` or `'<what>'` (3–200 chars, no quote
   or backslash) in command position: first in the command or after `;` `&`
   `|` `(` `{` or a newline, before any `<<` (a heredoc body is text), and not
-  a bare `<placeholder>`. Live on 2026-12-08 the first version took any
-  mention: the orchestrator spawned a child with its brief in a heredoc, the
-  brief quoted the CLAUDE.md template, and the tab read `tmux/<what>`. The
-  real payload (Claude Code 2026-12) is compact JSON in the order
-  `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`,
-  `effort`, `hook_event_name`, `tool_name`, `tool_input`, `tool_response`,
-  `tool_use_id`, `duration_ms`, so the command sits a few hundred bytes in,
-  well inside the peek. PostToolUse fires when the call has returned: a
-  check in the same call (`agent-time start …; sleep 25; grep task …`) can
-  never see the result; look from the next call. `<what>` goes through the same
-  awk as a prompt does (`drift_update PAYLOAD JOB`; a run with no prompt), which
-  adds it to the state's `job` lines and fires a retitle, whatever the cooldown
-  (over a `/rename` it is only noted), and the title is re-composed from a mini
-  payload rebuilt from the head. A state from before 2026-12-31 has one `task`
-  line: it titles the tab as it did until the next prompt or job, which turns
-  it into a job and has the judge look at the label on screen, so the upgrade
-  itself renames nothing. Measured on the
-  harness: a plain tool call runs 3 subshells and 3 external commands before
-  and after; an `agent-time start` call pays a prompt's title forks, once per
-  job (the same job restated is a no-op). No state yet means no
+  a bare `<placeholder>`. (Taking any mention, a brief in a heredoc that quoted
+  the CLAUDE.md template titled the tab `tmux/<what>`.) The real payload (Claude
+  Code 2026-12) is compact JSON in the order `session_id`, `transcript_path`,
+  `cwd`, `prompt_id`, `permission_mode`, `effort`, `hook_event_name`,
+  `tool_name`, `tool_input`, `tool_response`, `tool_use_id`, `duration_ms`, so
+  the command sits well inside the peek.
+- **What follows** is a prompt's path without a prompt: `drift_update PAYLOAD
+  JOB`, then the title is composed again from a mini payload rebuilt from the
+  head. PostToolUse fires when the call has returned, so a check in the same call
+  (`agent-time start …; sleep 25; grep job …`) never sees the result; look from
+  the next call. A plain tool call runs the same 3 subshells and 3 external
+  commands as without this; an `agent-time start` call pays a prompt's title
+  forks, once per job (the same job restated is a no-op). No state yet means no
   prompt yet: nothing to title.
-- **An agent-spawn child's task** (`spawn_task`): with `AGENT_SPAWN_ID` in the
-  hook's env (agent-spawn's `new-window -e`; an adopted tab has none, and its
-  title is its own), `meta.json`'s `task`, the parent's own name for the job.
-  One jq, at title events of spawned children only. Any harness: for copilot,
-  agy, codex, opencode and grok it beats every source except a user rename
-  and (codex) the judge's label.
-- **Precedence** (claude): a user's rename (unless a retitle fired after it,
-  as before) > a retitle > the spawn task > ai-title > `session_title` >
-  prompt. For a spawned child the brief starts from its spawn task instead of
-  its first message and ai-title, which are only the pointer.
-- **Display of a spawn task**: `custom`'s rules under its own key (`task\n<what>`): shown as
-  written when it fits the title budget (no model call), else one condense
-  ("An AI coding agent was given this job: … Name that job
-  in a tab label of at most N characters … never add a name, acronym, or
-  product it does not mention"). Over a label already condensed nothing stands
-  in while the worker runs (the tab changes once); over a placeholder or raw
-  text the words trimmed to the budget do.
+- **Old states.** One from before 2026-12-31 has a `task` line: it titles the tab
+  as it did until the next prompt or job, which turns it into a job and has the
+  judge look at the label on screen, so the upgrade itself renames nothing.
 
-**Grounded labels.** Every NEW model label (plain, judge, rename, task; not a
-judge's "keep") must come from its input: each word is an input word, an
-abbreviation of one (its letters in order, same first letter: "Mgmt" from
-"management"), a plural of one, a single character, or one of a short list of
-generic label words a condenser may add (fix, cleanup, review, sweep, prep…,
-`GROUND_GENERIC`). Anything else is the model's invention (a name or acronym
-that would make the tab read as another job): the condense fails (negative
-row, old label stays). One awk in the detached worker, text through
-`ENVIRON`. `AGENT_TAB_GROUND=0` turns it off for test harnesses whose fake
-condenser answers a fixed label; the real `run-shell` never carries it.
+**An agent-spawn child's task** (`spawn_task`). A child's only prompt is a pointer
+("[task from @w · agent-spawn s-…] Your task brief is in …/task.md"), from which
+Claude named nine tabs "Agent spawn". So with `AGENT_SPAWN_ID` in the hook's env
+(agent-spawn's `new-window -e`; an adopted tab has none, and its title is its own)
+the title is `meta.json`'s `task`, the parent's own name for the job, and the brief
+starts from it instead of the first message and the ai-title. One jq, at title
+events of spawned children only. Any harness: for copilot, agy, codex, opencode
+and grok it beats every source except a user rename and (codex) the judge's label.
+
+It is shown as written when it fits the title budget, else condensed (its prompt
+asks for the description's most specific words, and no name it does not mention).
+Over a condensed label nothing stands in while the worker runs (the tab changes
+once); over a placeholder or raw text the words trimmed to the budget do.
+
+**Grounded labels.** Every NEW model label (not a judge's "keep") must come from
+its input: each word is an input word, an abbreviation of one (its letters in
+order, same first letter: "Mgmt" from "management"), a plural of one, a single
+character, or one of a short list of generic label words (fix, cleanup, review,
+sweep, prep…, `GROUND_GENERIC`). Anything else is the model's invention, a name or
+acronym that would make the tab read as another job, and that option is refused.
+One awk in the detached worker, text through `ENVIRON`. `AGENT_TAB_GROUND=0` turns
+it off for test harnesses whose fake condenser answers a fixed label; the real
+`run-shell` never carries it.
 
 ### 2. `scripts/agent-tab-watcher.sh` (presence daemon)
 
@@ -3172,12 +3120,9 @@ Tests: `tests/test_agent_settle.py` (the hook), `tests/test_snooze_recommend.py`
   prompt is used as fallback, the real title appears on later events.
 - **Tabs keep the long raw title (renamer never shortens them)** → the
   condense is failing, not lagging. Check for negative rows piling up:
-  `awk -F'\t' '$2==""' ~/.cache/agent-tab/titles.tsv | tail`. Then run one by
-  hand — it prints copilot's own error:
-  `bash ~/.config/tmux/scripts/agent-tab-indicator.sh condense @1 proj "some test title"`
-  and `copilot -p hi --model "$AGENT_TAB_CONDENSE_MODEL"`. A dead pin
-  self-heals onto the default model (see *Model pin* above); `rm
-  $TMPDIR/agent-tab-model-unavailable.$UID` forces an immediate re-probe.
+  `awk -F'\t' '$2==""' ~/.cache/agent-tab/titles.tsv | tail`, and see which
+  backend failed and why in `~/.local/state/ai-exec/log` (the worker itself
+  prints nothing).
   Purge stale negatives with
   `awk -F'\t' '$2!=""' titles.tsv > t && mv t titles.tsv`.
 - **Wrong/garbled tab title stuck** → a bad condense may be cached. Clear it
