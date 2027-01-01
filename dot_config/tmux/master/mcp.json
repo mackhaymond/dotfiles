@@ -4,6 +4,11 @@
       "type": "http",
       "url": "http://127.0.0.1:7998/mcp",
       "headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(cat \"$HOME/.local/state/tmux-mcp/token\")\""
+    },
+    "hands": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["-c", "exec bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" shim"]
     }
   }
 }

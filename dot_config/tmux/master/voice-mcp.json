@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "kite": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["-c", "exec bash \"${MASTER_SCRIPTS:-$HOME/.config/tmux/scripts}/master.sh\" shim kite"]
+    }
+  }
+}

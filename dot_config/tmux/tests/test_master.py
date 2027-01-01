@@ -9,6 +9,9 @@ resurrect or usage job runs; notify.sh is a stub that logs its arguments. `claud
 behaves as the real one does towards master.sh: it refuses a --resume it
 cannot do, runs the SessionStart hooks out of the --settings file it is given,
 and then obeys one-word commands typed at it (a turn's hooks, quit, ^Z).
+Its hands' other side, the gateway's hook.ts and shim.ts, is a fake in a folder
+of the test's own ($MASTER_HANDS), run by the real bun; where a test sets none
+they are missing, as on a Mac without the gateway.
 Clients attach from pseudo-terminals and keys are the bytes WezTerm sends.
 Run with unittest or pytest.
 """
@@ -34,6 +37,7 @@ HERE = Path(__file__).resolve().parents[1]
 SRC = HERE / "scripts"
 TMUX = shutil.which("tmux")
 JQ = shutil.which("jq")
+BUN = shutil.which("bun")
 AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
     "~/.cache/agent-state/target/release/agent-status")
 SCRIPTS = ("master.sh", "master-guard.sh", "nav.sh", "closed-tabs.sh", "tab-busy-lib.sh", "kept.sh", "stash.sh", "settle.sh",
@@ -84,6 +88,18 @@ for line in sys.stdin:
     print("did " + w, flush=True)
 '''
 
+# It logs what it is told and what tmux showed then, and answers as the file `say` beside it has it.
+FAKE_HOOK = r'''
+const e = await Bun.stdin.json(), dir = import.meta.dir;
+const tmux = Bun.spawnSync(["tmux", "display-message", "-p", "-t", process.env.TMUX_PANE ?? "", "#{@agent_keyed}|#{@agent_state}"]);
+require("fs").appendFileSync(dir + "/log", JSON.stringify({ ...e, tmux: tmux.stdout.toString().trim() }) + "\n");
+const say = await Bun.file(dir + "/say").json();
+if (say.sleep) await Bun.sleep(say.sleep);
+if (say.out) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: e.hook_event_name, additionalContext: say.out } }));
+if (say.err) console.error(say.err);
+process.exit(say.exit ?? 0);
+'''
+
 
 def load_pause():
     spec = importlib.util.spec_from_file_location("agent_pause", SRC / "executable_agent-pause.py")
@@ -127,7 +143,7 @@ class Master(unittest.TestCase):
             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "touch $HOME/HIS-HOOK-RAN"}]}]},
             "permissions": {"allow": ["Bash(git:*)"], "deny": ["Read(~/closed/**)", "mcp__closed"]}}))
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("TMUX", "TMUX_PANE", "MASTER_DIR", "MASTER_SCRIPTS", "CLAUDE_CONFIG_DIR")}
+                    if k not in ("TMUX", "TMUX_PANE", "MASTER_DIR", "MASTER_SCRIPTS", "MASTER_HANDS", "MASTER_VOICE", "CLAUDE_CONFIG_DIR")}
         sockdir = os.path.realpath(tempfile.mkdtemp(prefix="mt-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, sockdir, True)
         self.state = self.home / ".local" / "state" / "tmux-master"
@@ -531,14 +547,16 @@ class Master(unittest.TestCase):
         self.assertEqual(arg("--setting-sources"), "")
         for flag in ("--strict-mcp-config", "--no-chrome"):
             self.assertIn(flag, argv)
-        self.assertNotIn("--channels", " ".join(argv))
+        self.assertNotIn("--channels", " ".join(argv))      # his voice is off
+        self.assertEqual(argv[argv.index("--mcp-config") + 2], "--no-chrome")
         given = json.loads(Path(arg("--settings")).read_text())
         mine = json.loads((HERE / "master/settings.json").read_text())
         # His look and his denials; none of his hooks, allows or model.
         self.assertEqual((given["theme"], given["editorMode"]), ("dark", "vim"))
         self.assertEqual(given["hooks"], mine["hooks"])
         self.assertEqual(given["permissions"]["allow"], mine["permissions"]["allow"])
-        self.assertNotIn("model", given)
+        self.assertEqual(given["env"].keys() - {"CLAUDE_CODE_TMUX_TRUECOLOR"}, mine["env"].keys())
+        self.assertFalse({"model", "enabledPlugins"} & given.keys())
         self.assertEqual(set(given["permissions"]["deny"]),
                          set(mine["permissions"]["deny"]) | {"Read(~/closed/**)", "mcp__closed"})
         for f in ("--mcp-config", "--append-system-prompt-file"):
@@ -549,16 +567,22 @@ class Master(unittest.TestCase):
         allow, deny = s["permissions"]["allow"], s["permissions"]["deny"]
         reads = {"Read", "Grep", "Glob", "Agent", "mcp__tmux__list_panes", "mcp__tmux__read_pane",
                  "mcp__tmux__whoami", "mcp__tmux__find_turns"}
-        self.assertEqual(set(allow), reads)
+        hands = {"mcp__hands__tell", "mcp__hands__stop"}
+        self.assertEqual(set(allow), reads | hands)
         self.assertEqual(s["permissions"]["defaultMode"], "dontAsk")
+        # No other Claude session gets a word in, from this Mac or through claude.ai.
+        self.assertEqual([s[k] for k in ("crossSessionInbound", "isolatePeerMachines", "disableRemoteControl")],
+                         ["refuse", True, True])
         for tool in ("Bash", "Edit", "Write", "mcp__tmux__message_agent", "mcp__tmux__send_keys",
-                     "Read(~/.local/state/tmux-mcp/**)"):
+                     "Read(~/.local/state/tmux-mcp/**)",
+                     "mcp__hands__start", "mcp__hands__answer", "mcp__easel", "mcp__computer-use"):
             self.assertIn(tool, deny)
-        guard, agents, paths = s["hooks"]["PreToolUse"]
+        guard, agents, paths, _ = s["hooks"]["PreToolUse"]
         self.assertEqual(paths["matcher"], "Read|Grep|Glob")
-        for tool in reads | {"Task"}:
+        for tool in reads | hands | {"Task", "mcp__kite__tell", "mcp__kite__cancel_order"}:
             self.assertIsNone(re.search(guard["matcher"], tool), tool)
-        for tool in ("Bash", "Write", "mcp__tmux__message_agent", "mcp__tmux__list_panes_x", "ReadX", "mcp__new__x"):
+        for tool in ("Bash", "Write", "mcp__tmux__message_agent", "mcp__tmux__list_panes_x", "ReadX", "mcp__new__x",
+                     "mcp__hands__start", "mcp__hands__answer", "mcp__hands__tell_x", "mcp__kite__", "mcp__kitex__tell"):
             self.assertIsNotNone(re.search(guard["matcher"], tool), tool)
         run = lambda cmd, p: subprocess.run(["sh", "-c", cmd], input=json.dumps(p), capture_output=True, text=True)
         self.assertEqual(run(guard["hooks"][0]["command"], {}).returncode, 2)
@@ -566,7 +590,7 @@ class Master(unittest.TestCase):
         self.assertEqual(run(cmd, {"tool_input": {"prompt": "x"}}).returncode, 0)
         for where in ("worktree", "remote"):
             self.assertEqual(run(cmd, {"tool_input": {"isolation": where}}).returncode, 2)
-        self.assertLess(len((HERE / "master/instructions.md").read_text().splitlines()), 60)
+        self.assertLess(len((HERE / "master/instructions.md").read_text().splitlines()), 70)
 
     def test_a_closed_file_is_closed_however_it_is_spelled(self):
         self.up()
@@ -598,6 +622,177 @@ class Master(unittest.TestCase):
         self.assertEqual((asked("Grep", pattern="x"), asked("Glob", pattern="*", path=h)), (0, 0))
         (self.state / "settings.json").unlink()
         self.assertEqual(asked("Read", file_path=f"{h}/closed-not/token"), 2)       # nothing to check by
+
+    # -- its hands ---------------------------------------------------------
+    def hands(self, **say):
+        """The gateway's side, and what its hook says."""
+        if not BUN:
+            self.skipTest("needs bun")
+        d = self.tmp / "hands"
+        d.mkdir(exist_ok=True)
+        (d / "hook.ts").write_text(FAKE_HOOK)
+        (d / "shim.ts").write_text('console.log("shim " + import.meta.dir, ...process.argv.slice(2));')
+        (d / "say").write_text(json.dumps(say))
+        self.env["MASTER_HANDS"] = str(d)
+        self.t("set-environment", "-g", "MASTER_HANDS", str(d))
+        return d
+
+    def told(self):
+        log = self.tmp / "hands" / "log"
+        return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+
+    def hook(self, event, win=None, **more):
+        """All the hooks of one event as claude runs them: [(exit, stdout, stderr)]."""
+        e = dict(self.env)
+        if win:
+            e.update(TMUX=f"{self.t('display', '-p', '#{socket_path}')},{self.pid},0",
+                     TMUX_PANE=self.t("display", "-p", "-t", win, "#{pane_id}"))
+        p = json.dumps(dict(session_id="1" * 8, hook_event_name=event, cwd=str(self.home), **more))
+
+        def matches(m):     # claude's rule: plain names are names, all else is a pattern
+            tool = more.get("tool_name", "")
+            return not m or (tool in m.split("|") if re.fullmatch(r"[\w|]+", m) else re.search(m, tool))
+        groups = json.loads((HERE / "master/settings.json").read_text())["hooks"][event]
+        runs = [subprocess.run(["sh", "-c", h["command"]], input=p, text=True, capture_output=True, env=e, timeout=60)
+                for g in groups if matches(g.get("matcher")) for h in g["hooks"]]
+        return [(r.returncode, r.stdout, r.stderr) for r in runs]
+
+    def refused(self, tool, **more):
+        return any(code == 2 for code, _, _ in self.hook("PreToolUse", tool_name=tool, tool_input={"id": "%1"}, **more))
+
+    def test_the_gateway_hears_of_each_turn_before_the_marks_are_gone(self):
+        self.hands()
+        win = self.up()
+        self.t("set", "-w", "-t", win, "@agent_keyed", f"{int(time.time())} peer")
+        self.tell("prompt")
+        self.assertEqual((self.opt(win, "@agent_keyed"), self.opt(win, "@agent_state")), ("", "running"))
+        self.tell("stop")
+        self.tell("fail")
+        self.t("send-keys", "-t", "=master:", "quit", "Enter")
+        self.until(lambda: len(self.told()) >= 5, "the end was not reported")
+        told = self.told()
+        self.assertEqual([e["hook_event_name"] for e in told][:5],
+                         ["SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd"])
+        self.assertEqual({e["session_id"] for e in told}, {self.launches()[0][-1]})
+        self.assertEqual(told[1]["prompt"], "Please look into the billing bug of the web shop")
+        self.assertRegex(told[1]["tmux"], r"^\d+ peer\|idle$")
+
+    def test_what_both_say_to_the_model_is_one_answer(self):
+        self.hands(out="only look")
+        win = self.up()
+        said = lambda: self.hook("UserPromptSubmit", win, prompt="do it")
+        [(code, out, _)] = said()
+        self.assertEqual((code, json.loads(out)["hookSpecificOutput"]),
+                         (0, {"hookEventName": "UserPromptSubmit", "additionalContext": "only look"}))
+        self.tell("stop")
+        self.t("set", "-w", "-t", win, "@agent_keyed", f"{int(time.time())} peer")
+        [(code, out, _)] = said()
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertRegex(text, r"(?s)^This turn was started by a message from @peer.*\n\nonly look$")
+        self.assertEqual([*self.state.glob("said.*")], [])
+
+    def test_without_the_gateway_a_prompt_goes_through_and_a_call_does_not(self):
+        win = self.up()
+        bun = self.home / ".local/bin/bun"
+
+        def check(why):
+            self.t("set", "-w", "-t", win, "@agent_state", "idle")
+            began = time.time()
+            self.assertEqual([r[:2] for r in self.hook("UserPromptSubmit", win, prompt="hello")], [(0, "")], why)
+            took = time.time() - began
+            self.assertEqual(self.opt(win, "@agent_state"), "running", why)
+            for event in ("Stop", "StopFailure", "SessionStart", "SessionEnd"):
+                self.assertEqual({r[0] for r in self.hook(event)}, {0}, (why, event))
+            self.assertTrue(self.refused("mcp__hands__tell"), why)
+            self.assertFalse(self.refused("mcp__tmux__list_panes"), why)
+            return took
+        check("no files")
+        self.stub(bun, "#!/bin/sh\nexit 127\n")
+        self.hands()
+        check("no bun")
+        bun.unlink()
+        for code in (1, 2, 3):      # 2 would take a prompt away, or keep a turn from ending
+            self.hands(exit=code, err="no")
+            check(f"exit {code}")
+        self.hands()
+        quick = min(self.took(win) for _ in range(3))
+        self.hands(sleep=20_000)
+        self.assertLess(check("slow"), quick + 1.5)     # half a second, and a busy Mac's share
+
+    def took(self, win):
+        began = time.time()
+        self.hook("UserPromptSubmit", win, prompt="hello")
+        return time.time() - began
+
+    def test_a_call_needs_the_gateways_yes_and_is_never_a_subagents(self):
+        self.hands()
+        call = lambda **more: self.hook("PreToolUse", tool_name="mcp__hands__tell", tool_input={"id": "%1", "text": "x"}, **more)
+        self.assertEqual(call(), [(0, "", "")])
+        self.assertEqual(self.told()[-1]["tool_input"], {"id": "%1", "text": "x"})
+        self.assertFalse(self.refused("mcp__hands__stop"))
+        asked = len(self.told())
+        # The gateway would say yes to all of these.
+        for tool in ("hands__tell", "hands__stop", "hands__start", "hands__answer", "kite__tell", "kite__answer"):
+            self.assertTrue(self.refused("mcp__" + tool, agent_id="a1", agent_type="general-purpose"), tool)
+        self.assertFalse(self.refused("mcp__kite__answer"))         # the voice's go the same way
+        for tool in ("mcp__hands__start", "mcp__hands__answer", "mcp__tmux__message_agent", "Bash"):
+            self.assertTrue(self.refused(tool), tool)
+        self.assertEqual([e for e in self.told()[asked:] if e.get("agent_id")], [])
+        self.hands(exit=2, err="Not in a turn of his.")
+        self.assertTrue(self.refused("mcp__kite__answer"))
+        self.assertEqual(call(), [(2, "", "Not in a turn of his.\n")])
+
+    def test_the_server_is_the_gateways_shim(self):
+        d = self.hands()
+        s = json.loads((HERE / "master/mcp.json").read_text())["mcpServers"]
+        voice = json.loads((HERE / "master/voice-mcp.json").read_text())["mcpServers"]
+        self.assertEqual((set(s), set(voice)), ({"tmux", "hands"}, {"kite"}))
+        for server, said in ((s["hands"], ""), (voice["kite"], " kite")):
+            for scripts in ("$HOME/.config/tmux/scripts", str(self.home / ".config/tmux/scripts")):      # claude fills in ${NAME:-default}
+                args = [re.sub(r"\$\{MASTER_SCRIPTS:-[^}]*\}", lambda _: scripts, a) for a in server["args"]]
+                r = subprocess.run([server["command"], *args], env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.stdout, f"shim {os.path.realpath(d)}{said}\n", r.stderr)
+
+    # -- his voice (off in master.sh) ----------------------------------------
+    def test_with_his_voice_the_channel_comes_in_and_nothing_else(self):
+        d = self.hands()
+        (d / "voice-rules.ts").write_text('console.log("THE RULES");')
+        self.t("set-environment", "-g", "MASTER_VOICE", "1")
+        self.up()
+        [argv] = self.launches()
+        self.assertNotIn("--strict-mcp-config", argv)       # a strict claude takes no channel
+        self.assertIn("--channels=plugin:tmux-channel@tmux-mcp", argv)
+        for flag, n in (("--mcp-config", 2), ("--append-system-prompt-file", 1)):
+            at = argv.index(flag) + 1
+            self.assertTrue(all(Path(f).is_file() for f in argv[at:at + n]), flag)
+            self.assertTrue(argv[at + n].startswith("--"), flag)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")     # with this his own servers and plugins stay out
+        given = json.loads((self.state / "settings.json").read_text())
+        mine = json.loads((HERE / "master/settings.json").read_text())
+        self.assertEqual(given["enabledPlugins"], {"tmux-channel@tmux-mcp": True})
+        self.assertEqual((given["disableClaudeAiConnectors"], given["enableArtifact"]), (True, False))
+        self.assertEqual(given["env"]["ENABLE_TOOL_SEARCH"], "false")
+        self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", given["env"])
+        self.assertEqual(given["permissions"]["allow"], mine["permissions"]["allow"] + ["mcp__kite__*"])
+        self.assertLessEqual(set(mine["permissions"]["deny"]) | {"mcp__closed"}, set(given["permissions"]["deny"]))
+        self.assertEqual((given["hooks"], given["crossSessionInbound"]), (mine["hooks"], "refuse"))
+        page, voice = ((HERE / "master" / f).read_text() for f in ("instructions.md", "voice.md"))
+        self.assertEqual((self.state / "voice.md").read_text(), f"{page}{voice}\nTHE RULES\n")
+
+    def test_the_voices_rules_missing_or_slow_hold_up_no_start(self):
+        d = self.hands()
+        self.t("set-environment", "-g", "MASTER_VOICE", "1")
+        for rules in (None, 'console.log("HALF"); process.exit(1);', 'console.log("HALF"); await Bun.sleep(30_000);'):
+            if rules:
+                (d / "voice-rules.ts").write_text(rules)
+            began = time.time()
+            self.up()
+            self.assertLess(time.time() - began, 15)
+            told = (self.state / "voice.md").read_text()
+            self.assertIn('from="mack-voice"', told)
+            self.assertNotIn("HALF", told)
+            self.assertNotIn("voice", self.screen())
+            self.t("kill-session", "-t", "=master")
 
     # -- quiet -------------------------------------------------------------
     def test_a_finish_is_never_an_unseen_one(self):

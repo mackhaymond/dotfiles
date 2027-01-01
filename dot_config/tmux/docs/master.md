@@ -1,8 +1,8 @@
 # The master agent
 
 One permanent tab Mack goes to with questions about all his other agents: who
-is doing what, what was decided, what waits for him. It is a lean, read-only
-Claude Code session, kept by `scripts/master.sh`.
+is doing what, what was decided, what waits for him. It also passes on what he
+asks it to. It is a lean Claude Code session, kept by `scripts/master.sh`.
 
 - **⌥W ⌥W** goes there; again (or ⌥X) goes back to the tab you came from.
   Within 3 s of the tab being made, again does nothing: claude is still
@@ -12,8 +12,9 @@ Claude Code session, kept by `scripts/master.sh`.
 - It never comes to you. It is in no queue, makes no toast, sound or
   notification, and never finishes "unseen". If it fails or needs something,
   only its own sidebar row says so.
-- It reads; it changes nothing. It cannot message, start, stop or close a
-  tab, run a command or edit a file. Neither can its subagents.
+- It reads, and on his word it tells a tab something or stops one ("Its hands",
+  below). It cannot start or close a tab, answer a prompt, run a command or edit
+  a file. Its subagents only read.
 - `/clear` in the tab starts a new conversation.
 
 ## Where it lives
@@ -58,12 +59,12 @@ the title never changes from "master". `failed` stays, for its own row.
 | Flag | Why |
 |---|---|
 | `--setting-sources ""`, `--settings …/tmux-master/settings.json` | none of his hooks, plugins, CLAUDE.md, memory or permissions. The file is `master/settings.json` plus his look and his `deny` list, read again at each launch |
-| `--strict-mcp-config --mcp-config master/mcp.json` | the tmux MCP server and no other, no claude.ai connector. Its token is read at connect time, so it is in no file, argument or variable |
+| `--strict-mcp-config --mcp-config master/mcp.json` | the tmux MCP server and its hands, no other, no claude.ai connector. The first one's token is read at connect time, so it is in no file, argument or variable |
 | `--no-chrome` | an interactive claude adds 20 browser tools by itself otherwise (10k tokens) |
 | `--tools Read,Grep,Glob,Agent` | the built-in tools |
 | `--system-prompt-snapshot off` | an edit of `master/instructions.md` counts at the next start, not at the next compaction |
 
-Read-only is held four times over: `--tools`; `dontAsk` with an allow list;
+That it does nothing else is held four times over: `--tools`; `dontAsk` with an allow list;
 named denials; and a PreToolUse hook that refuses whatever is not on the list
 (tools that do not exist yet) and any subagent with an `isolation` (a worktree
 is a write; a cloud agent has none of these limits). All of them hold in
@@ -82,10 +83,88 @@ A rule claude does not know in `permissions` is not ignored: it opens a
 "Settings Warning" dialog at every start, and the tab sits at it. Try an edit
 of `master/settings.json` in a real launch.
 
-To add a tool: the allow list and the hook's pattern in `master/settings.json`.
+To add a tool: the allow list and the hook's pattern in `master/settings.json`
+(`start` and `answer` of its hands also stand in the denials there).
+
+## Its hands
+
+"Tell D to run the tests" becomes a call of `mcp__hands__tell` (`mcp__hands__stop`
+interrupts a tab). The model only proposes. His gateway decides, by what the
+tab's hooks report to it, and it does the sending:
+
+| Who | What |
+|---|---|
+| `master.sh prompt` (UserPromptSubmit) | reports the prompt. The gateway looks whether HE typed it, and if so the turn may act, for two minutes |
+| `master.sh report` (Stop, StopFailure, SessionStart, SessionEnd) | ends that |
+| `master.sh permit` (PreToolUse of the hands) | asks for this one call, by the hash of its input. No yes, no call |
+| `master.sh shim` (`master/mcp.json`) | the MCP server: hands the call to the gateway and its answer back |
+
+The code they run is the gateway's own, `hook.ts` and `shim.ts` in
+`~/code/projects/mobile/gateway/src/master` (`HANDS` in master.sh, `$MASTER_HANDS`
+in a test), and they talk to it over a unix socket of his own user.
+
+What protects it:
+
+- A turn that he did not type only reads: another agent's message or keys, a
+  subagent that reports back. `prompt` runs the gateway's look BEFORE
+  agent-tab-indicator.sh, in one command, because that script removes the marks
+  (`@agent_inbound`, `@agent_keyed`) the look needs, and hooks of one event run
+  side by side.
+- A subagent's call is refused by `permit` itself, and again by the gateway.
+- The tab holds no key. A call that gets round the hook has no permit, and the
+  gateway refuses it.
+- Only he gets words in. tmux-mcp refuses `message_agent` and `send_keys` to this
+  tab for everyone but him, and `crossSessionInbound: refuse` in
+  `master/settings.json` does the same for another Claude session's SendMessage
+  (`isolatePeerMachines` and `disableRemoteControl` beside it: nothing from
+  another machine or through claude.ai).
+- The gateway, its files or bun missing: his prompt goes through
+  and the tab only reads. `permit` then refuses, whatever it was that failed. A
+  hook's exit 2 would also take a prompt away or keep a turn from ending, so
+  the other two always end in 0.
+- He waits for the gateway half a second at most per prompt, then the turn only
+  reads. A call's permit has two seconds.
+
+A question about a tab ("get me a status from D") is the master's own to look up,
+never passed on, and what an agent answers to what was passed on stays in its tab.
+
+What goes out as him, and what is marked as from his master tab, is the gateway's
+to decide.
+
+## His voice
+
+Off: `VOICE` in master.sh. On, what he says to his phone in a call is answered by
+this tab too, in the one conversation. The gateway puts each request in as a
+channel event, `<channel … from="mack-voice">` (tmux-mcp's `message_agent` with
+his grant and `direct_only`; nobody else can send one here). A paste would join a
+draft of his. `master.sh prompt` reports it like any prompt, and the gateway knows
+its own request again. The tab answers with a second set of tools, `mcp__kite__*`
+(`shim.ts kite`), which go through the same `permit`.
+
+What `VOICE=1` changes at the launch:
+
+- `--channels=plugin:tmux-channel@tmux-mcp`, and no `--strict-mcp-config`, with
+  which claude takes no channel. `master/voice-mcp.json` has the server `kite`.
+- `master/voice-settings.json` on top of the settings: that plugin and no other, no
+  claude.ai connectors, no artifacts, the tools of `kite`, and compaction at about
+  60k tokens, because a small conversation answers faster.
+- The system prompt is `master/instructions.md`, `master/voice.md` and what the
+  gateway's `voice-rules.ts` prints, which is left out when it fails or takes
+  over 2 s (`log` says so).
+
+What comes in without the strict flag, seen in a real launch on 2.1.358 (`/mcp`
+and `/context all`): the channel and `kite`, nothing more. `--setting-sources ""`
+keeps out his own MCP servers, a `.mcp.json` in the folder and his plugins. Two
+servers of claude's own are there either way, `easel` and `computer-use`; both are
+denied, and a tool nobody has thought of meets the hook.
+
+To turn it on: `VOICE="${MASTER_VOICE:-1}"`, apply, and make the window anew (`tmux
+kill-session -t =master`, then ⌥W ⌥W): /exit is not enough, the loop around
+claude has read the old value.
 
 ## Tests
 
 `tests/test_master.py`: the real config on a private server, real keys, a fake
-`claude`. What only a real claude can show (its tools, refusals, resume) was
-checked by hand on 2.1.358.
+`claude`. What only a real claude can show (its tools, refusals, resume, a call
+of its hands, the same from a subagent, a spoken request by the channel with a
+draft in the box) was checked by hand on 2.1.358.

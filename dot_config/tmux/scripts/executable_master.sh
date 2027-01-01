@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # master.sh: Mack's one permanent "master" agent tab (docs/master.md).
 #
-# A lean, read-only Claude Code session that knows about all his other agents.
+# A lean Claude Code session that knows about all his other agents. It reads, and
+# passes on what he asks it to, if his gateway agrees ("its hands", below).
 # It lives alone in the hidden tmux session `master`, in one window named
 # "master" that carries @agent_master 1.
 #
@@ -16,7 +17,8 @@
 #   master.sh window      print its window id, or exit 1
 #   master.sh command     print the claude command line it would run
 #   internal: run (the window's own process), make (create it, under the lock),
-#             started (claude's SessionStart hook)
+#             started (claude's SessionStart hook), and its hands: shim, prompt,
+#             report, permit
 #
 # What it may not read is master-guard.sh's.
 #
@@ -32,6 +34,7 @@
 #   settings.json  what claude is given: master/settings.json plus Mack's look
 #                  (theme, vim mode, ...) and his denials, taken from
 #                  ~/.claude/settings.json at each launch
+#   voice.md       with VOICE, what it is told besides master/instructions.md
 #   create.lock    one creation at a time: the kernel's lock (lockf), so a holder
 #                  that dies leaves nothing behind
 #   log            launches and failed resumes
@@ -51,19 +54,25 @@ EFFORT=low
 # the MCP ones, and all of it again for subagents.
 TOOLS=Read,Grep,Glob,Agent
 
+# 1: what he says to his phone comes in here too, as a channel event (docs/master.md,
+# "His voice"). The window has to be made anew after a change: its loop has read this.
+VOICE="${MASTER_VOICE:-0}"
+
 SESS=master
 DIR="${MASTER_DIR:-$HOME/master}"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-master"
 QUICK=10
+# The gateway's side of its hands: shim.ts and hook.ts. Only here, for the hooks and mcp.json alike.
+HANDS="${MASTER_HANDS:-$HOME/code/projects/mobile/gateway/src/master}"
 NEW=3   # s. ⌥W ⌥W again this soon after the tab was made is impatience, not "back"
 
 SELF="${BASH_SOURCE[0]}"
 HERE="$(cd "$(dirname "$SELF")" && pwd)"
 SELF="$HERE/${SELF##*/}"
-PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin"   # a server started bare still finds claude and jq
+PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:$HOME/.bun/bin"   # a server started bare still finds claude, jq and bun
 FILES="$(cd "$HERE/../master" 2>/dev/null && pwd)" || FILES="$HERE/../master"
 
-usage() { sed -n '8,20s/^# \{0,1\}//p' "$SELF" >&2; exit 2; }
+usage() { sed -n '9,22s/^# \{0,1\}//p' "$SELF" >&2; exit 2; }
 log() { mkdir -p "$STATE" && printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$STATE/log"; }
 
 # sibling NAME: a script beside this one, deployed or in the chezmoi source.
@@ -176,24 +185,43 @@ cmd_go() {  # CLIENT [stay]
 # he closes to every agent (a path, a tool) is closed here too:
 # --setting-sources "" drops his settings whole.
 write_settings() {
-  local mine="$FILES/settings.json" his="$HOME/.claude/settings.json" tmp="$STATE/settings.json.$$"
+  local mine="$FILES/settings.json" his="$HOME/.claude/settings.json" tmp="$STATE/settings.json.$$" voice=/dev/null
   mkdir -p "$STATE"
   [[ -r "$his" ]] || his=/dev/null
-  jq -n --slurpfile m "$mine" --slurpfile h "$his" '
-    ($h[0] // {}) as $h | $m[0] as $m
+  ((VOICE)) && voice="$FILES/voice-settings.json"
+  jq -n --slurpfile m "$mine" --slurpfile h "$his" --slurpfile v "$voice" '
+    ($h[0] // {}) as $h | ($v[0] // {}) as $v
+    | ($m[0] * $v | .permissions.allow = $m[0].permissions.allow + [$v.permissions.allow[]?]) as $m
     | ($h | with_entries(select(.key | IN("theme", "tui", "editorMode", "syntaxHighlightingDisabled")))) + $m
     | .env = (($h.env // {} | with_entries(select(.key == "CLAUDE_CODE_TMUX_TRUECOLOR"))) + ($m.env // {}))
     | .permissions.deny = ($m.permissions.deny + [$h.permissions.deny[]?] | unique)
   ' >"$tmp" && mv "$tmp" "$STATE/settings.json" || { rm -f "$tmp"; return 1; }
 }
 
+# write_told: what it is told with VOICE: the page, how his voice comes in, and the
+# gateway's own rules for it, which have their one source there. Without them (no
+# gateway, or a slow one) the tab starts all the same.
+write_told() {
+  local rules
+  rules="$(within 2 bun "$HANDS/voice-rules.ts" 2>/dev/null </dev/null)" || { rules=; log "no voice rules from $HANDS"; }
+  { cat "$FILES/instructions.md" "$FILES/voice.md" && printf '\n%s\n' "$rules"; } >"$STATE/voice.md"
+}
+
 # claude_args: ARGS, everything but which conversation.
 claude_args() {
+  local told="$FILES/instructions.md"
+  local -a mcp=(--strict-mcp-config --mcp-config "$FILES/mcp.json")
+  if ((VOICE)); then
+    told="$STATE/voice.md"
+    # A strict claude takes no channel. What else could come in then is closed in
+    # voice-settings.json.
+    mcp=(--mcp-config "$FILES/mcp.json" "$FILES/voice-mcp.json" --channels=plugin:tmux-channel@tmux-mcp)
+  fi
   ARGS=(--model "$MODEL" --effort "$EFFORT" --name "$SESS"
     --setting-sources "" --settings "$STATE/settings.json"
-    --strict-mcp-config --mcp-config "$FILES/mcp.json" --no-chrome
+    "${mcp[@]}" --no-chrome
     --tools "$TOOLS"
-    --append-system-prompt-file "$FILES/instructions.md" --system-prompt-snapshot off)
+    --append-system-prompt-file "$told" --system-prompt-snapshot off)
 }
 
 saved_sid() {
@@ -254,6 +282,7 @@ cmd_run() {
       enter
       continue
     fi
+    ((VOICE)) && write_told
     claude_args
     which_conversation $fresh
     fresh=
@@ -293,6 +322,50 @@ cmd_started() {
   exit 0
 }
 
+# ── its hands ───────────────────────────────────────────────────────────────
+# The gateway alone decides whether the tab may act, by what these hooks tell
+# it. Without it (or bun, or its files) a prompt goes through as ever and a call
+# is refused.
+
+# within SECONDS COMMAND...: for so long at most. (macOS has no `timeout`. The
+# alarm outlives the exec.)
+within() { /usr/bin/perl -MTime::HiRes=alarm -e 'alarm shift; exec @ARGV; exit 127' "$@"; }
+
+# hook_ts SECONDS: the gateway's hook, the event on stdin. It has a longer limit
+# of its own, and he waits for this one.
+hook_ts() { within "$1" bun "$HANDS/hook.ts"; }
+
+# prompt (UserPromptSubmit): the gateway first, because the indicator takes away
+# the marks by which it sees that another agent wrote this. What both have to say
+# to the model is made one answer: claude reads no more than one.
+cmd_prompt() {
+  local event said out="$STATE/said.$$"
+  event="$(cat)"
+  said="$(hook_ts 0.5 <<<"$event" 2>/dev/null)" || said=
+  # To a file: a child that the indicator leaves behind would hold a pipe open.
+  mkdir -p "$STATE"
+  bash "$HERE/agent-tab-indicator.sh" running claude <<<"$event" >"$out"
+  [[ -n "$said" ]] && printf '%s\n' "$said" >>"$out"
+  jq -cs '.[0] * {hookSpecificOutput: {additionalContext: map(.hookSpecificOutput.additionalContext) | join("\n\n")}}' "$out" 2>/dev/null || cat "$out"
+  rm -f "$out"
+  exit 0
+}
+
+# report: the turn or the session began or ended. Nothing waits for an answer.
+cmd_report() { hook_ts 0.5 >/dev/null 2>&1; exit 0; }
+
+# permit (PreToolUse of the hands): exit 2, and no other, refuses a call, so
+# whatever goes wrong here must end in it. A subagent is refused here already.
+cmd_permit() {
+  local event why
+  event="$(cat)"
+  jq -e '.agent_id == null' <<<"$event" >/dev/null 2>&1 || { echo "master: a subagent only looks things up. Nothing was done." >&2; exit 2; }
+  why="$(hook_ts 2 <<<"$event" 2>&1 >/dev/null)" && exit 0
+  (($? == 2)) && [[ -n "$why" ]] || why="master: the gateway on this Mac could not be asked. Nothing was done."
+  echo "$why" >&2
+  exit 2
+}
+
 cmd_command() {
   claude_args
   which_conversation
@@ -306,6 +379,8 @@ mode="${1:-}"
 case "$mode" in
   started) cmd_started ;;
   command) cmd_command ;;
+  shim) exec bun "$HANDS/shim.ts" "$@" ;;   # the MCP servers in master/mcp.json and voice-mcp.json
+  prompt | report | permit) "cmd_$mode" ;;
   go | show | ensure | make | window | run)
     [[ -n "${TMUX:-}" ]] || { echo "master.sh: not inside tmux" >&2; exit 1; }
     case "$mode" in
