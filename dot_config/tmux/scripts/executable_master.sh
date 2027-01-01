@@ -56,7 +56,7 @@ TOOLS=Read,Grep,Glob,Agent
 
 # 1: what he says to his phone comes in here too, as a channel event (docs/master.md,
 # "His voice"). The window has to be made anew after a change: its loop has read this.
-VOICE="${MASTER_VOICE:-0}"
+VOICE="${MASTER_VOICE:-1}"
 
 SESS=master
 DIR="${MASTER_DIR:-$HOME/master}"

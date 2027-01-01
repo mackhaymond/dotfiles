@@ -149,6 +149,7 @@ class Master(unittest.TestCase):
         self.state = self.home / ".local" / "state" / "tmux-master"
         self.env.update(TMUX_TMPDIR=sockdir, TERM="xterm-256color", HOME=str(self.home), AGENT_STATE_NOTICE="",
                         XDG_STATE_HOME=str(self.home / ".local" / "state"), LC_ALL="en_US.UTF-8",
+                        MASTER_VOICE="0",           # only the tests of it have it on, as it is live
                         PATH=f"{bin_}:{self.env.get('PATH', '/usr/bin:/bin')}", AGENT_PAUSE_HOME=str(self.home),
                         AGENT_STATUS_DIR=str(self.tmp / "agent-status"),
                         RESURRECT_SAVE_ALLOW_SOCKET=f"{sockdir}/tmux-{os.getuid()}/{self.sock}",
@@ -753,7 +754,7 @@ class Master(unittest.TestCase):
                 r = subprocess.run([server["command"], *args], env=self.env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.stdout, f"shim {os.path.realpath(d)}{said}\n", r.stderr)
 
-    # -- his voice (off in master.sh) ----------------------------------------
+    # -- his voice (on in master.sh) -----------------------------------------
     def test_with_his_voice_the_channel_comes_in_and_nothing_else(self):
         d = self.hands()
         (d / "voice-rules.ts").write_text('console.log("THE RULES");')

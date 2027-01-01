@@ -133,8 +133,11 @@ to decide.
 
 ## His voice
 
-Off: `VOICE` in master.sh. On, what he says to his phone in a call is answered by
-this tab too, in the one conversation. The gateway puts each request in as a
+What he says in a call with all his agents, on his phone or this Mac, is answered by
+this tab too, in the one conversation (`VOICE` in master.sh, 1). When it is busy,
+away or too slow, a claude process without a window answers, as before there was a
+tab, and the tab hears of it with its next request; the gateway's log says for each
+who answered. The gateway puts each request in as a
 channel event, `<channel … from="mack-voice">` (tmux-mcp's `message_agent` with
 his grant and `direct_only`; nobody else can send one here). A paste would join a
 draft of his. `master.sh prompt` reports it like any prompt, and the gateway knows
@@ -158,9 +161,11 @@ keeps out his own MCP servers, a `.mcp.json` in the folder and his plugins. Two
 servers of claude's own are there either way, `easel` and `computer-use`; both are
 denied, and a tool nobody has thought of meets the hook.
 
-To turn it on: `VOICE="${MASTER_VOICE:-1}"`, apply, and make the window anew (`tmux
-kill-session -t =master`, then ⌥W ⌥W): /exit is not enough, the loop around
-claude has read the old value.
+To turn it off: `{"orchestrator":{"tab":false}}` in `~/.config/mobile-gateway/config.json`
+(beside what is there), and the next request goes to the process without a window. No
+restart. The tab itself stays as it is; for that, `VOICE="${MASTER_VOICE:-0}"`, apply,
+and make the window anew (`tmux kill-session -t =master`, then ⌥W ⌥W): /exit is not
+enough, the loop around claude has read the old value.
 
 ## Tests
 
