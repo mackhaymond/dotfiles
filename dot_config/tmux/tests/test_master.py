@@ -805,6 +805,26 @@ class Master(unittest.TestCase):
         self.assertIn("only look", self.hook("UserPromptSubmit", win, prompt="do it")[0][1])
         self.assertTrue(running())
 
+    def test_while_agents_are_paused_what_he_spoke_is_not_looked_up_as_a_schedule(self):
+        win = self.up()
+        self.env["MASTER_VOICE"] = "1"
+        paused, looks = self.tmp / "pause", self.tmp / "looks"
+        paused.mkdir()
+        (paused / "holding").touch()
+        (paused / "paused.json").write_text("{}")
+        self.env["AGENT_PAUSE_STATE_DIR"] = str(paused)
+        gate = self.tmp / "gate.sh"
+        self.stub(gate, f'#!/bin/sh\necho "$1 $2" >>"{looks}"\nexit 1\n')
+        self.env["AGENT_GATE_SH"] = str(gate)
+        self.hands(exit=3)
+        self.hook("UserPromptSubmit", win, prompt="go")
+        self.until(lambda: self.opt(win, "@agent_state") == "running", "the row was not marked")
+        self.assertFalse(looks.exists())
+        self.tell("stop")
+        self.hands()
+        self.hook("UserPromptSubmit", win, prompt="go")
+        self.assertEqual(looks.read_text(), "scheduled 10\n")      # any other: as ever
+
     def test_with_his_voice_a_subagents_call_is_still_refused(self):
         self.env["MASTER_VOICE"] = "1"
         self.hands()

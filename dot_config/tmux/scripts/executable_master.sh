@@ -346,7 +346,7 @@ cmd_prompt() {
   said="$(hook_ts 0.5 <<<"$event" 2>/dev/null)"
   rc=$?
   if ((VOICE && rc == 3)); then
-    bash "$HERE/agent-tab-indicator.sh" running claude <<<"$event" >/dev/null 2>&1 &
+    AGENT_TAB_SPOKEN=1 bash "$HERE/agent-tab-indicator.sh" running claude <<<"$event" >/dev/null 2>&1 &
     exit 0
   fi
   ((rc == 0)) || said=

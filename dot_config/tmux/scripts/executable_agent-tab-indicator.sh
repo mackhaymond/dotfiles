@@ -4397,7 +4397,9 @@ case "$mode" in
         # knows one by the transcript's fire record. His prompts must not wait
         # for that: more than one look only while a pause holds, or when a
         # schedule the last Stop listed is due (@agent_sched_next).
-        if [ "$agent" = claude ] && [ -z "$t_src" ] && [ "$t_sys" != sys ] && [ -z "$t_pre" ]; then
+        # (One that Mack spoke, as master.sh knows, is no schedule's. It runs
+        # beside that turn, whose Stop can come before ten looks are over.)
+        if [ "$agent" = claude ] && [ -z "${AGENT_TAB_SPOKEN:-}" ] && [ -z "$t_src" ] && [ "$t_sys" != sys ] && [ -z "$t_pre" ]; then
             t_look=1
             if [ -n "$O_SCHED" ] && [ "$((t_now0 + 2))" -ge "$O_SCHED" ]; then
                 t_look=3   # once: the next Stop writes the next one
