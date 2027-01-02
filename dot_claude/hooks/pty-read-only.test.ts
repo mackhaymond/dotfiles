@@ -652,6 +652,108 @@ const RM_DENY = [
 ];
 // Allowed shapes that still go to the classifier in auto mode because they
 // name a secret-looking path.
+// 2027-01-02: a tmux format that builds `#(cmd)`, which it then runs.
+const TMUX_BUILDS = [
+  "tmux display-message -p '#%(id)'",
+  "tmux list-sessions -F '#{E:#{a:35}(id)}'",
+  "tmux list-windows -F '#{T:@x}'",
+  "tmux list-windows -F '#{=10;E:@x}'",
+  "tmux list-windows -F '#{?#{E:@x},a,b}'",
+  "tmux list-windows -F \"$F\"",
+  "tmux list-windows -F \"$(cat f)\"",
+  "tmux list-windows -t $X kill-server",
+];
+const TMUX_PLAIN = [
+  "tmux list-windows -a -F '#{?#{@agent_state},agent,shell} #{=20:window_name} #{window_id}'",
+  "tmux display-message -p -t \"$TMUX_PANE\" '#{session_name}'",
+  "tmux display -p -t %5 '#{pane_id}'",
+  "tmux list-panes -a -F '#S:#I #{b:pane_current_path} #{s/a/b/:window_name}'",
+];
+
+// 2027-01-02: ways to open a closed file without naming it (closed-files.ts).
+const REACHES_CLOSED = [
+  // filled in by the shell
+  "cat ~/.local/state/tmux-m*/us*",
+  "cat ~/.local/state/tmux-m?p/user-toke?",
+  "cat ~/.local/state/tmux-[m]cp/us*",
+  "cat ~/.local/state/{tmux-mcp,x}/us*",
+  "cat ~/.local/**/us*",
+  "cat /Users/*/.local/state/*/us*",
+  "cat $HOME/.local/state/tmux-m*/us*",
+  "cat /System/Volumes/Data/Users/mackhaymond/.LOCAL/state/tmux-m*/us*",
+  "cat ~/code/../.local/state/tmux-m*/us*",
+  "cat ~/.local/state/tmux-${X}mcp/us*",
+  "cat ~+/us*",
+  "cat $F",
+  "head \"$F\"",
+  "cat $(echo x)",
+  "tr a b < ~/.local/state/tmux-m*/us*",
+  "cat ~/.s?h/id*",
+  "jq . ~/.claude/.cred*",
+  // the shell may still be in that folder from an earlier call
+  "cat us*",
+  "cat tmux-m*/us*",
+  "cat *",
+  "cd ~/.local/state/tmux-m* && cat us*",
+  // another spelling
+  "cat ~/.local/state/tmux-m\\\ncp/user-to\\\nken",
+  "cat ~/.local/state/tmux-mcp/u\u017fer-to\u212aen",
+  "cat /.vol/1/2",
+  "cd ~/.local/state/tmux-pty-mcx && cd pty- '' && cat x",
+  // a search through a folder above it
+  "grep -r '' ~/.local",
+  "grep -1r '' ~/.local/state",
+  "grep -E 'a|.' -r ~/.local/state",
+  "grep --recurs '' ~",
+  "grep -d recurse '' ~/.local/state",
+  "grep -r '' .",
+  "grep -r -A 3 x",
+  "rg '' ~/.local/state",
+  "rg -A 3 ''",
+  "rg -uu x ~",
+  "cd ~/.local/state; rg ''",
+  "cd ~ && grep -r x .",
+  "diff -r /var/empty ~/.local/state",
+  "git diff --no-index /var/empty ~/.local/state",
+  "git -C ~ diff /var/empty ~/.local/state",
+  "git -C ~/.local/state grep --no-index ''",
+  // a cd that fails, is skipped or happens in a pipe says nothing
+  "cd /nowhere-at-all; grep -r '' .",
+  "true || cd /tmp; grep -r '' .",
+  "false && cd /tmp; grep -r '' .",
+  "cd /tmp | grep -r '' .",
+  "cd /tmp & grep -r '' .",
+  // names out of a pipe or a program
+  "find ~/.local/state -name 'user-toke?' -print0 | sort --files0-from=/dev/stdin",
+  "find ~/.local/state -name 'user-toke?' -print0 | sort --fi=-",
+  "awk 'BEGIN{ARGV[1]=\"/Users/mackhaymond/.local/state/tmux\" \"-mcp/us\" \"er\"}1' x",
+  "yq -n 'load_str(\"us\" + \"er\")'",
+  "cat a # ~/.local/state/tmux-m*/us*",
+];
+const REACHES_NONE = [
+  "cat src/*.ts",
+  "wc -l *",
+  "head -5 docs/*.md *.json",
+  "cd /tmp && cat *",
+  "cd /tmp && grep -rn x .",
+  "cd /tmp; rg x",
+  "cd /tmp && cd /usr && rg -A 3 x | head",
+  "rg x src/",
+  "rg -n -A 3 'a|b' src test",
+  "grep -rn 'a.*b' src --include='*.ts'",
+  "grep -rn x ~/code",
+  "grep 'x$' a.txt",
+  "git diff HEAD~1 -- src",
+  "git -C ~/code diff",
+  "git log --oneline -5 -- '*.ts'",
+  "awk '{print $1}' a.txt",
+  "cat a.txt | awk -F: '{s+=$2} END {print s}'",
+  "diff <(ls a) <(ls b)",
+  "echo $X",
+  "ls ~/.local/state/*",
+  "sed -n '1,20p' ~/.config/tmux/scripts/*.sh",
+];
+
 const RM_AUTO_SENSITIVE = [
   "rmk put ~/.ssh/id_ed25519",
   "lp -d reMarkable ~/.aws/credentials",
@@ -696,6 +798,10 @@ for (const c of RM_DENY) {
   check(plan(c) === null, "rm: plan must not allow", c);
   check(!isReadOnlyCommand(c), "rm: should NOT be read-only", c);
 }
+for (const c of TMUX_BUILDS) check(!isReadOnlyCommand(c), "tmux: can run a command", c);
+for (const c of TMUX_PLAIN) check(auto(c) === "allow", "tmux: a plain format", c);
+for (const c of REACHES_CLOSED) check(auto(c) === null, "can open a closed file", c);
+for (const c of REACHES_NONE) check(auto(c) === "allow", "opens no closed file", c);
 for (const c of RM_AUTO_SENSITIVE) check(auto(c) === null, "rm: sensitive path defers to classifier", c);
 // The auto level must not widen anything else: every earlier DENY stays denied in auto mode.
 for (const c of [...DENY, ...DENY_FINDINGS]) check(!isAutoAllowedCommand(c), "auto level must not widen non-reMarkable commands", c);
@@ -703,7 +809,8 @@ check(decide({ permission_mode: "default", tool_input: { command: "rmshare grab"
 
 const total = ALLOW.length + DENY.length + DENY_FINDINGS.length +AUTO_SENSITIVE.length + AUTO_ALLOW.length + 3
   + RM_READ.length * 3 + RM_AUTO.length * 4 + RM_DENY.length * 3 + RM_AUTO_SENSITIVE.length
-  + DENY.length + DENY_FINDINGS.length + 1;
+  + DENY.length + DENY_FINDINGS.length + 1
+  + TMUX_BUILDS.length + TMUX_PLAIN.length + REACHES_CLOSED.length + REACHES_NONE.length;
 console.log(fail ? `\n${fail} FAILURES` : `\nALL PASS (${total} cases)`);
 // Exit only on failure: an unconditional process.exit would end a `bun test`
 // run over the whole directory before the other test files ran.

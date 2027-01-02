@@ -38,6 +38,8 @@
 // The read_pty / list_ptys / spawn_pty / send_keys / kill_pty tools need no
 // hook: they carry honest readOnlyHint annotations in the server itself.
 
+import { opensClosedFile } from "./closed-files.ts";
+
 interface HookInput {
   permission_mode?: string;
   tool_name?: string;
@@ -338,14 +340,17 @@ function tokenize(segment: string): string[] | null {
 // quotes stays in its segment, where it either parses as a normal argument or
 // trips the head check — both safe outcomes.
 // `piped` marks a segment that reads the previous one's output (after `|` or
-// zsh's `|&`, not `||`).
-function splitSegments(command: string): { text: string; piped: boolean }[] | null {
-  const segs: { text: string; piped: boolean }[] = [];
+// zsh's `|&`, not `||`); `op` is the separator before it ("" for the first, ";"
+// also for a new line).
+function splitSegments(command: string): { text: string; piped: boolean; op: string }[] | null {
+  const segs: { text: string; piped: boolean; op: string }[] = [];
+  let op = "";
   let cur = "";
   let quote: string | null = null;
   let pipeNext = false;
-  const push = (text: string, nextPiped: boolean) => {
-    if (text.trim()) segs.push({ text, piped: pipeNext });
+  const push = (text: string, nextPiped: boolean, nextOp = "") => {
+    // (`a &&` with b on the next line: the && stays what is before b)
+    if (text.trim()) { segs.push({ text, piped: pipeNext, op }); op = nextOp; }
     // an empty segment (the `&` of `|&`) keeps a pending pipe
     pipeNext = text.trim() ? nextPiped : pipeNext || nextPiped;
   };
@@ -364,7 +369,7 @@ function splitSegments(command: string): { text: string; piped: boolean }[] | nu
     if (c === ";" || c === "\n" || c === "&" || c === "|") {
       const doubled = (c === "&" || c === "|") && command[i + 1] === c;
       if (doubled) i++; // && ||
-      push(cur, c === "|" && !doubled);
+      push(cur, c === "|" && !doubled, doubled ? c + c : c === "\n" ? ";" : c);
       cur = "";
       continue;
     }
@@ -465,7 +470,7 @@ function extractSubstitutions(
       if (end < 0) return null; // unbalanced or unmodeled — reject
       inner.push(command.slice(i + 2, end));
       i = end;
-      stripped += "SUBST";
+      stripped += c === "<" ? "PROCSUBST" : "SUBST";
       continue;
     }
     if (c === "`") {
@@ -722,6 +727,16 @@ function sedScriptIsSafe(script: string): boolean {
   return true;
 }
 
+// #(…) in a tmux format runs a shell command, and a format can build one that
+// isn't written there: E: and T: expand their result once more, a: makes any
+// character (`#{E:#{a:35}(cmd)}`), and display-message puts the whole through
+// strftime first (`#%(cmd)`). What a variable holds can't be seen at all.
+// (Modifiers stand right after `#{`, or after the `;` of the one before.)
+function tmuxArgIsInert(a: string): boolean {
+  if (a === "$TMUX_PANE") return true;
+  return !(/#\(|[{;][ETa]\W|\$|`|SUBST/.test(a) || (a.includes("#") && a.includes("%")));
+}
+
 function segmentIsReadOnly(segment: string, level: Level = "read", piped = false): boolean {
   if (hasWritingRedirect(segment)) return false;
   const tokens = tokenize(segment);
@@ -800,9 +815,9 @@ function segmentIsReadOnly(segment: string, level: Level = "read", piped = false
       if (positionals(args).length) return false;
       if (args.some((a) => /^-[a-zA-Z]*F/.test(a) || longOpt(a, "file"))) return false;
       break;
-    case "tmux": // #(…) in a format string runs a shell command; an argument
-      // that is or ends in `;` (`\;`, `';'`) chains another tmux command
-      if (args.some((a) => a.includes("#(") || a.endsWith(";"))) return false;
+    case "tmux": // an argument that is or ends in `;` (`\;`, `';'`) chains
+      // another tmux command
+      if (args.some((a) => a.endsWith(";") || !tmuxArgIsInert(a))) return false;
       break;
     case "cd":
       return true;
@@ -949,10 +964,10 @@ const SENSITIVE = new RegExp(
   [
     String.raw`\.ssh\b`, String.raw`\.aws\b`, String.raw`\.gnupg`, String.raw`\.netrc`,
     String.raw`\.npmrc`, String.raw`\.pypirc`, String.raw`\.git-credentials`,
-    String.raw`(^|[\s/'"=])\.(env|envrc|dev\.vars)\b`,String.raw`\.(pem|p12|pfx|key)\b`, String.raw`id_(rsa|ed25519|ecdsa|dsa)`,
+    String.raw`(^|[\s/'"=])\.(env|envrc|dev\.vars)\b`,String.raw`\.(pem|p8|p12|pfx|key)\b`, String.raw`id_(rsa|ed25519|ecdsa|dsa)`,
     String.raw`\.kube/config`, String.raw`\.docker/config`, String.raw`gh/hosts\.yml`,
     String.raw`\.config/op\b`, "1password", "op://", String.raw`\.claude\.json`,
-    "tmux-pty-mcp/", "keychain", "cookies", "login data",
+    "tmux-pty-mcp/", String.raw`state/tmux-mcp\b`, String.raw`apns\.json`, "keychain", "cookies", "login data",
     String.raw`library/(messages|mail)\b`, String.raw`chat\.db`,
     "credential", String.raw`secrets?([^a-z]|$)`, "passw",
     // token-bearing configs and shell history (pasted secrets live there)
@@ -965,11 +980,21 @@ const SENSITIVE = new RegExp(
   "i",
 );
 
+// A closed file that the command can open without naming it (closed-files.ts).
+// A `#` is read as an ordinary word here, as the pty's shell does.
+function reachesClosedFile(command: string): boolean {
+  const ex = extractSubstitutions(command.replace(/\\\n/g, ""), true);
+  const segs = ex && splitSegments(ex.stripped);
+  return !ex || !segs || ex.inner.some(reachesClosedFile) || opensClosedFile(segs);
+}
+
 export function isSensitive(command: string): boolean {
   if (SENSITIVE.test(command)) return true;
   // and with quoting and escapes removed, which the shell does before the
-  // path is opened: `~/.ss''h/id_rsa`, `~/.s\sh/id_rsa`, `.e""nv`
-  if (SENSITIVE.test(command.replace(/['"\\]/g, ""))) return true;
+  // path is opened: `~/.ss''h/id_rsa`, `~/.s\sh/id_rsa`, `.e""nv`, a name on
+  // two lines; and in the letters that the disk takes for the same
+  if (SENSITIVE.test(command.normalize("NFKC").replace(/\\\n|['"\\]/g, ""))) return true;
+  if (reachesClosedFile(command)) return true;
   // DNS lookups carry their argument off the machine: literal names only
   const heads = command.split(/[;&|\n(`]/).map((s) => s.trim().split(/\s+/)[0]?.replace(/^.*\//, ""));
   if (heads.some((h) => h && NETWORK_HEADS.has(h)) && /[$`]/.test(command)) return true;
