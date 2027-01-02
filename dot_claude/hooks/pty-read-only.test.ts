@@ -676,6 +676,7 @@ const CASES: [Verdict, string, string[]][] = [
     "tree ?oX",
     "file *",
     "constructor x",
+    "rmk constructor x",
     "sort $O in",
     "awk \"$P\" x",
     "tmux ls {\\;,kill-server}",

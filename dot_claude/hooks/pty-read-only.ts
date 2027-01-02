@@ -245,7 +245,8 @@ function remarkableAllowed(argv0: string, head: string, args: string[], level: L
   if (sub === undefined) return false; // bare rmapi is an interactive shell
   if (sub === "-h" || sub === "--help") return args.length === 1 && read.has(sub);
   if (read.has(sub)) return true;
-  const check = REMARKABLE_AUTO[head]?.[sub];
+  const auto = REMARKABLE_AUTO[head] ?? {};
+  const check = Object.hasOwn(auto, sub) ? auto[sub] : undefined;
   if (level !== "auto" || !check) return false;
   if (piped && sub === "put") return false;
   return check(args.slice(1));
