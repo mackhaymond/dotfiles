@@ -43,7 +43,7 @@ plain() {
       $text =~ s/[\s|;&<>]/_/g;
       $flat .= $bare // $text;
     }
-    exit 1 if $flat =~ m{tmux-mcp|cua-cred|user-token|/\.vol/}i;
+    exit 1 if $flat =~ m{tmux-mcp|cua-cred|user-token|/\.vol/|apns\.json|\.(?:p8|p12|pfx|pem|key)(?!\w)}i;
 
     my $opens_what_it_names = qr{
         (?:cat|head|tail|wc|ls|stat|file|du|df|ps|pgrep|find|cut|tr|uniq|jq|echo|pwd|date|uptime|basename|dirname|readlink|realpath|which

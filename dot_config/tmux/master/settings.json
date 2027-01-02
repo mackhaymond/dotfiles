@@ -22,6 +22,8 @@
       "Read(~/.local/state/tmux-pty-mcp/token)",
       "Read(~/.local/state/cua-cred/**)",
       "Read(~/.config/cua-cred/**)",
+      "Read(~/.config/mobile-gateway/**)",
+      "Read(//**/*.p8)", "Read(//**/*.p12)", "Read(//**/*.pem)", "Read(//**/*.key)",
       "Read(~/.claude.json)",
       "Read(~/.claude/.credentials.json)",
       "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.gnupg/**)",

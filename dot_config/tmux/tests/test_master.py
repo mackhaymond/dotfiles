@@ -586,6 +586,7 @@ class Master(unittest.TestCase):
         for tool in ("Bash", "Edit", "Write", "mcp__tmux__message_agent", "mcp__tmux__send_keys",
                      "mcp__tmux__wake_me", "mcp__pty__send_keys", "mcp__pty__spawn_pty",
                      "Read(~/.local/state/tmux-mcp/**)",
+                     "Read(~/.config/mobile-gateway/**)", "Read(//**/*.p8)",
                      "mcp__hands__answer", "mcp__easel", "mcp__computer-use"):
             self.assertIn(tool, deny)
         guard, agents, *_ = s["hooks"]["PreToolUse"]
@@ -636,7 +637,8 @@ if (command.startsWith("rmk")) console.log('"reMarkable');
         for why, commands in {
             "a closed name, however it is spelled": (
                 "cat ~/.local/state/tmux-mcp/x", "cat a/tmux-m''cp/x", "cat a/TMUX-MCP/x", "cat a/user\\-token", "cat /.vol/1/2",
-                "cat a/user-to\\\nken", 'cat "a/user-to\\\nken"', "cat a/u\u017fer-token"),
+                "cat a/user-to\\\nken", 'cat "a/user-to\\\nken"', "cat a/u\u017fer-token",
+                "cat a/AuthKey_X.p8", "cat a/x.PEM | head", "cat a/b.key", "cat a/apns.json"),
             "a name that the shell makes up": (
                 "cat a/us*", "cat a/us?r", "cat a/[u]x", "cat a/{u,v}", "cat a/(u|v)", "cat $X", 'cat "$X"', "cat `x`", "cat !!:s/_/-/",
                 "cd tmux-pty-mcp && cd pty- ''"),
