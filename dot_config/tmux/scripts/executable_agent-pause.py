@@ -10,6 +10,8 @@ reach the agents that were paused, not whatever happens to be running now.
     agent-pause.py key <client_name>      the key: ask first (Space = yes), then toggle
     agent-pause.py toggle <client_name>   pause, or resume a saved set, without asking
     agent-pause.py resume <client_name>   resume a saved set, never pause (the sidebar)
+    agent-pause.py stop-kids <window>     run by a paused PARENT: pass the PAUSE on to its
+                                          subagents' tabs (EXTERNAL SUBAGENTS below)
     agent-pause.py dismiss [client_name]  turn off the notch's "all paused" glow; stays paused
     agent-pause.py void [client_name]     forget the pause, message nobody; they stay paused
     agent-pause.py status                 print the saved set, or "not paused"
@@ -32,12 +34,20 @@ WHO IS PAUSED (Mack's correction: idle agents are never messaged) is not
 decided here: `agent-status list --json` (AGENT_STATUS_BIN, the one status
 service; its contract section 3) says, per window, `pausable` and why: a turn
 running (a blocked Stop and an approved gate's tool included) or the agent's
-OWN background work out, and no open ask (a PAUSE would answer it), not
-rate-limited, not held only by busy subagents (they are paused instead, each
-its own target; a parent with work of its own out is paused too). A finished
+OWN background work out or a subagent's tab working, and no open ask (a PAUSE
+would answer it), not rate-limited, not another agent's subagent. A finished
 turn's cua linger is not work. The popup's "stopped ✓" is its
 `stopped_for_pause`. No agent-status, no verdict: a press refuses with a
 reason and the popup claims no stop; nothing falls back to guessing.
+
+EXTERNAL SUBAGENTS (Mack, 2027-01-01: stopping them "is their parent's job")
+are no targets: not in the box's list, the count or the toast. agent-status
+calls one `paused_by_parent` when its parent gets the PAUSE. That PAUSE carries
+the one command that passes it on (stop-kids), and the parent counts as stopped
+only once they have (agent-status reads `kids` for that). They are saved beside
+the targets (`kids`), flagged @agent_paused like them (their turns must end
+`paused`, or a finish would wake the parent), and the RESUME goes to them
+directly.
 
 THE AGENT PANE in a window is the one tmux-mcp itself knows as an agent: a
 live claude-<pid>.json / codex-<pid>.json / opencode-<pid>.json /
@@ -83,6 +93,7 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -131,6 +142,17 @@ RESUME_MSG = (
     "[pause key] RESUME: Mack is back. Pick up where you paused, using the next "
     "steps you noted, and restart any servers, jobs or subagents you stopped if "
     "you still need them.")
+# To a parent with subagents' tabs at work, on top of the above.
+PAUSE_KIDS_MSG = (
+    " You also have external subagents (their own tabs) still working: %s. Stopping "
+    "them is your job, nobody else tells them. Do it first, in one shell command: "
+    "`%s stop-kids %s` (with the pty tool, pty name \"pause\" if your shell is busy). "
+    "It passes this PAUSE on to each and prints who got it; if one FAILED, send it "
+    "the PAUSE with message_agent, urgent. Don't cancel or close them: they are "
+    "resumed when you are.")
+RESUME_KIDS_MSG = (
+    " Your external subagents get this RESUME from the same key press: don't restart "
+    "them. If one stays stopped, tell it to go on.")
 
 # Mack's master agent (docs/master.md) is no worker: it answers him, in its own
 # session alone. A pause never reaches it, nor would he want it to: he may ask
@@ -308,7 +330,7 @@ def cmd_kind(cmd):
 US = "\x1f"
 # @agent_summary is free text, so it goes LAST and the split is bounded.
 # @agent_limit is "<resets_at> <type> <since>" (RATE LIMITS): no separator in it.
-# @agent_child: an external subagent's live parent (for the log).
+# @agent_child: an external subagent's live parent (saved with the target).
 PANE_FIELDS = ("pane_id", "window_id", "session_name", "window_index", "pane_index",
                "pane_pid", "pane_current_command", "pane_active", "@agent_state",
                "@agent_kind", "@agent_paused", "@agent_limit", "@agent_limit_lifted",
@@ -460,6 +482,19 @@ def mark_paused(panes, on, repause=False, stamp=None, unless_limited=False):
     post_state_change()
 
 
+def server_started():
+    """When this tmux server started (epoch seconds)."""
+    return float(tmux("display-message", "-p", "#{start_time}").strip())
+
+
+def pause_flag(target):
+    """What the key did to this window's (or pane's) agent: "on" (paused),
+    "voided" (paused, but no RESUME will come) or ""."""
+    flags = tmux("display-message", "-p", "-t", target, "#{@agent_paused}" + US + "#{@agent_pause_voided}", check=False)
+    flagged, _, voided_at = flags.strip("\n").partition(US)
+    return "voided" if flagged and voided_at else "on" if flagged else ""
+
+
 # ------------------------------------------------------ agent identity
 
 def resurrect_dir():
@@ -595,14 +630,35 @@ def agent_records():
 
 # ------------------------------------------------------------- scanning
 
-def pausable_verdicts():
-    """{window_id: (pausable?, why)} from one `agent-status list --json`."""
+@contextlib.contextmanager
+def readable_list():
+    """A list without the fields asked for is no answer: StatusUnavailable."""
     try:
-        agents = json.loads(agent_status("list", "--json"))["agents"]
-        return {a["window_id"]: (a["v"]["pausable"]["value"] is True, a["v"]["pausable"]["why"])
-                for a in agents}
+        yield
     except (ValueError, KeyError, TypeError) as e:
         raise StatusUnavailable("agent-status gave no readable list (%s)" % e)
+
+
+def status_agents():
+    """{window_id: record} from one `agent-status list --json`."""
+    with readable_list():
+        return {a["window_id"]: a for a in json.loads(agent_status("list", "--json"))["agents"]}
+
+
+def to_stop(agents):
+    """{window_id: why} of every agent with something a PAUSE stops: the key
+    tells it (`pausable`) or its parent does (`paused_by_parent`)."""
+    return {w: v["why"] for w, a in agents.items() for v in (a["v"]["pausable"], a["v"]["paused_by_parent"])
+            if v["value"] is True}
+
+
+def family_line(window_id, agents):
+    """window_id, its parent, its parent's parent, ... (loop-safe)."""
+    line = []
+    while window_id and window_id not in line:
+        line.append(window_id)
+        window_id = agents[window_id]["family"]["parent"] if window_id in agents else None
+    return line
 
 
 def batch_verdicts(targets, verdict):
@@ -634,20 +690,6 @@ def pause_stops(panes):
     return {p: v for p, v in zip(panes, res) if not isinstance(v, str)}
 
 
-def still_pausable(targets):
-    """The box's targets that agent-status still calls pausable, from one
-    batch under the lock: one that finished, started asking or closed while
-    the box was up is dropped, never messaged. The box's count is the upper
-    bound. StatusUnavailable when agent-status cannot answer for one."""
-    if not targets:
-        return []
-    res = batch_verdicts([t["window_id"] for t in targets], "pausable")
-    for v in res:
-        if isinstance(v, str):
-            raise StatusUnavailable("agent-status could not re-check (%s)" % v[len("error: "):])
-    return [t for t, v in zip(targets, res) if v is True]
-
-
 def label_of(row):
     return (row["agent_summary"].strip() or row["pane_current_command"] or row["pane_id"])
 
@@ -666,6 +708,8 @@ def window_rows(panes):
 def pick_agent_pane(rows, recs):
     """The agent pane among one window's rows -> (row, "record" | "command"),
     or (None, "") when there is none we could message (see THE AGENT PANE)."""
+    if not rows:
+        return None, ""
     kind = rows[0]["agent_kind"]
     with_rec = [r for r in rows if r["pane_id"] in recs]
     if with_rec:
@@ -681,7 +725,7 @@ def pick_agent_pane(rows, recs):
 
 
 def agent_target(pick, head, recs):
-    """A saved target's identity (scan, limit-add): enough for locate()."""
+    """A saved target's identity (target_in, limit-add): enough for locate()."""
     rec = recs.get(pick["pane_id"], {})
     return {
         "pane_id": pick["pane_id"],
@@ -696,39 +740,71 @@ def agent_target(pick, head, recs):
     }
 
 
-def scan(panes, recs, verdicts):
-    """-> (targets, idle, unidentified). targets: one dict per pausable agent
-    window (verdicts: pausable_verdicts()); idle: agent windows that are not,
-    with agent-status's why (for dry-run); and unidentified: pausable windows
-    with no pane we could message."""
-    targets, idle, unidentified = [], [], []
-    for wid, rows in window_rows(panes).items():
-        head = rows[0]
-        if wid not in verdicts and not any(r["pane_id"] in recs for r in rows):
-            continue   # not an agent window at all
-        if all(r["session_name"] == MASTER for r in rows):
-            continue
-        ok, why = verdicts.get(wid, (False, "no agent state"))
-        if not ok:
-            idle.append({"window_id": wid, "location": head["location"], "state": why,
-                         "label": label_of(head)})
-            continue
-        pick, how = pick_agent_pane(rows, recs)
-        if pick is None:
-            unidentified.append({"window_id": wid, "location": head["location"],
-                                 "why": why, "label": label_of(head)})
-            continue
-        t = dict(agent_target(pick, head, recs), why=why, found_by=how)
-        if head.get("agent_child"):
-            # An external subagent: paused as itself (alone, or because its
-            # parent's family is paused); its live parent, for the log.
-            t["parent"] = head["agent_child"]
-        if head.get("agent_pause_voided") and head["agent_paused"].isdigit():
-            # Still paused from a voided set (its own work is still out):
-            # a PAUSE this agent does not take must leave it so (finish_pause).
-            t["orphan_flag"] = head["agent_paused"]
-        targets.append(t)
-    return targets, idle, unidentified
+def target_in(rows, recs, why):
+    """The saved target for the agent in one window's rows, or None when no
+    pane there is one we could message."""
+    pick, how = pick_agent_pane(rows, recs)
+    if pick is None:
+        return None
+    head = rows[0]
+    t = dict(agent_target(pick, head, recs), why=why, found_by=how)
+    if head.get("agent_child"):
+        t["parent"] = head["agent_child"]   # an external subagent's live parent
+    if head.get("agent_pause_voided") and head["agent_paused"].isdigit():
+        # Still paused from a voided set (its own work is still out): a PAUSE
+        # this agent does not take must leave it so (unmark_missed).
+        t["orphan_flag"] = head["agent_paused"]
+    return t
+
+
+class Plan(typing.NamedTuple):
+    """Who a PAUSE goes to (plan_pause)."""
+    targets: list        # the key tells them, and counts them
+    kids: list           # subagents the targets stop: saved targets with `parent` and `root`
+    below: list          # {parent, label} of those, and of one with no agent pane yet (pause_text)
+    unidentified: list   # something to stop, but no pane we could message
+    idle: list           # the other agent windows, with agent-status's why (dry-run)
+
+
+def plan_pause(asked=None):
+    """The cheap half of a pause, its one look at tmux, the records and
+    agent-status. The key runs it for the box and again as the PAUSE goes out:
+    meanwhile an agent finished, got a dialog, or started a subagent. asked
+    (the window ids the box stood for) then keeps it to them and the families
+    below them.
+
+    A subagent is its parent's to stop only if that parent is told itself. Else
+    (a dialog, no pane to message) it is a target like any agent."""
+    panes, recs, agents = list_panes(), agent_records(), status_agents()
+    windows, plan = window_rows(panes), Plan([], [], [], [], [])
+    with readable_list():
+        stop, line = to_stop(agents), {w: family_line(w, agents) for w in windows}
+        root = {}   # of each agent that is told: the target at the top of its family
+        for w in sorted(windows, key=lambda w: len(line[w])):   # parents first
+            rows = windows[w]
+            if w not in agents and not any(r["pane_id"] in recs for r in rows):
+                continue   # not an agent window at all
+            if all(r["session_name"] == MASTER for r in rows):
+                continue
+            head = {"window_id": w, "location": rows[0]["location"], "label": label_of(rows[0])}
+            if w not in stop:
+                plan.idle.append(dict(head, state=agents[w]["v"]["pausable"]["why"] if w in agents
+                                      else "no agent state"))
+                continue
+            t, parent = target_in(rows, recs, stop[w]), agents[w]["family"]["parent"]
+            if parent in root and agents[w]["v"]["paused_by_parent"]["value"] is True:
+                plan.below.append({"parent": parent, "label": head["label"]})
+                if t:
+                    root[w] = root[parent]
+                    plan.kids.append(dict(t, parent=parent, root=root[w]))
+            elif asked is not None and set(asked).isdisjoint(line[w]):
+                continue
+            elif t:
+                root[w] = w
+                plan.targets.append(dict(t, result="sending", detail=""))
+            else:
+                plan.unidentified.append(dict(head, why=stop[w]))
+    return plan
 
 
 def locate(t, panes, recs):
@@ -753,7 +829,11 @@ def locate(t, panes, recs):
     lives in it now. A record with no session id (a Claude whose record
     Grok's compat hooks overwrote) identifies nobody else; and a record that
     names the target's own pid (live: records count only while their pid
-    is) IS that agent, with or without a session id by now."""
+    is) IS that agent, with or without a session id by now.
+
+    A subagent is often paused as it starts, before its first record (a Codex
+    writes none until its first prompt). Its tab was made for it alone, so the
+    same shell under the same parent is enough."""
     sid = t.get("session_id") or ""
     pane = t.get("pane_id")
     note = "pane gone"
@@ -764,6 +844,8 @@ def locate(t, panes, recs):
                 return pane, ""   # the same live pid there (a record lives only with it)
             row = panes[pane]
             saved = t.get("pane_pid")
+            if is_kid(t) and saved and row["pane_pid"] == saved and row["agent_child"] == t["parent"]:
+                return pane, ""
             cmd = row.get("pane_current_command") or ""
             kind = cmd_kind(t["pane_cmd"]) if t.get("pane_cmd") else t.get("kind")
             same = (not saved or row.get("pane_pid") == saved) \
@@ -946,8 +1028,9 @@ def held_reason(detail):
 
 
 def deliver(mcp, jobs, msg, on_result=None, urgent=False):
-    """jobs [(key, pane_id)] -> {key: (status, detail)}, concurrently: each
-    delivery spends ~400 ms in tmux-mcp's draft guard. Never raises: every
+    """jobs [(key, pane_id)] -> {key: (status, detail)}, concurrently (each
+    delivery spends ~400 ms in tmux-mcp's draft guard); msg is the text, or a
+    function key -> text. Never raises: every
     job gets a status - sent | held | failed | unknown (see McpUncertain;
     anything unexpected counts as unknown too, since it may have gone out).
     on_result(key, (status, detail)) is called as each one lands (progress).
@@ -956,13 +1039,14 @@ def deliver(mcp, jobs, msg, on_result=None, urgent=False):
     holding it until the box clears; to a Claude it first interrupts a
     running turn and Escapes a menu or dialog, and only one Escape does not
     clear (or the limit dialog, answered here) still holds it."""
-    args = {"raw": True, "message": msg}
+    args = {"raw": True}
     if urgent:
         args["urgent"] = True
 
-    def one(pane):
+    def one(key, pane):
         try:
-            return classify(mcp.call("message_agent", dict(args, pane=pane)))
+            text = msg(key) if callable(msg) else msg
+            return classify(mcp.call("message_agent", dict(args, message=text, pane=pane)))
         except McpUncertain as e:
             return "unknown", str(e)
         except McpError as e:
@@ -972,7 +1056,7 @@ def deliver(mcp, jobs, msg, on_result=None, urgent=False):
     out = {}
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(jobs)))) as ex:
-            futs = {ex.submit(one, pane): key for key, pane in jobs}
+            futs = {ex.submit(one, key, pane): key for key, pane in jobs}
             for f in concurrent.futures.as_completed(futs):
                 out[futs[f]] = f.result()
                 if on_result:
@@ -1019,6 +1103,21 @@ def load_state():
     return d if isinstance(d, dict) and isinstance(d.get("targets"), list) else None
 
 
+def saved_agents(st):
+    """Every agent a saved set holds: its targets and the subagents they stop."""
+    return st["targets"] + (st.get("kids") or [])
+
+
+def is_kid(t):
+    """A saved subagent its parent stops, not a target of the key's own."""
+    return "root" in t
+
+
+def tops(targets):
+    """The ones Mack is told of and counts: all but the parents' subagents."""
+    return [t for t in targets if not is_kid(t)]
+
+
 def write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
@@ -1035,6 +1134,25 @@ def write_json(path, obj):
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def file_lock(path, wait=0):
+    """The flock on path, waiting up to `wait` s for a holder; yields whether
+    it got it."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        deadline = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+            except OSError:
+                held = False
+            if held or time.time() >= deadline:
+                break
+            time.sleep(0.1)
+        yield held
 
 
 def log(entry):
@@ -1057,14 +1175,129 @@ def names(items, n=4):
     return shown + (" +%d" % (len(items) - n) if len(items) > n else "")
 
 
+# -------------------------------------------------- external subagents
+# The PAUSE a parent passes on to its subagents' tabs (EXTERNAL SUBAGENTS in
+# the header; docs/agent-pause.md). plan_pause decides who they are.
+
+def pause_text(window_id, below):
+    """The PAUSE for one agent: with the command that stops its own
+    subagents when it has any among `below`."""
+    mine = [k for k in below if k["parent"] == window_id]
+    if not mine:
+        return PAUSE_MSG
+    return PAUSE_MSG + PAUSE_KIDS_MSG % (names(mine, len(mine)), shlex.quote(os.path.abspath(__file__)),
+                                         shlex.quote(window_id))
+
+
+def tellers(window_id, agents):
+    """{window id of each subagent at work under `window_id`: the window id of
+    who has to tell it}, the nearest agent above it that is told itself. One
+    with a dialog is passed over, so what it left running is not missed. Not
+    those the key tells itself (PROGRESS)."""
+    prog = read_progress() or {}
+    by_key = {t.get("window_id") for t in prog.get("targets") or [] if t.get("result") in ("sending", *REACHED)} \
+        if prog.get("mode") == "pause" else set()
+    stop = to_stop(agents)
+    lines = {w: family_line(w, agents)[1:] for w in stop if w not in by_key}
+    return {w: next(x for x in line if x == window_id or x in stop)
+            for w, line in lines.items() if window_id in line}
+
+
+def kids_to_stop(window_id, agents):
+    """Who works under `window_id` now -> (kids, below): the saved targets it
+    has to tell itself, one we cannot message already `failed`; and everyone
+    below it, for the kids' own PAUSE (pause_text)."""
+    windows, recs = window_rows(list_panes()), agent_records()
+    with readable_list():
+        below = [{"window_id": w, "parent": p, "label": agents[w]["label"] or w}
+                 for w, p in tellers(window_id, agents).items()]
+    return [target_in(windows.get(k["window_id"], []), recs, "") or dict(k, result="failed", detail="no agent pane")
+            for k in below if k["parent"] == window_id], below
+
+
+def stop_kids(window_id):
+    """`stop-kids`, run by the parent in `window_id` as its PAUSE told it to:
+    the PAUSE to each of its subagents still at work, one that started after
+    the press too. After a void as well: the family stays paused then.
+    -> (lines to print, all reached?)."""
+    over = ["this pause is over: nothing sent"], True
+    flag = pause_flag(window_id)
+    if not flag:
+        return over
+    agents = status_agents()
+    kids, below = kids_to_stop(window_id, agents)
+    if not kids:
+        return ["none of your subagents is still working"], True
+    send, error = [k for k in kids if k.get("pane_id")], ""
+    try:
+        mcp = open_mcp()
+    except McpError as e:
+        for k in send:
+            k["result"], k["detail"] = "failed", str(e)
+    else:
+        with contextlib.closing(mcp):
+            # Started after the press, so without its flag. Looked up before the
+            # parent's: a resume in between would make all of them late.
+            late = [k for k in send if pause_flag(k["pane_id"]) != flag]
+            if not pause_flag(window_id):   # resumed while this got ready
+                return over
+            mark_paused([k["pane_id"] for k in late], True)
+            res = deliver(mcp, [(k["window_id"], k["pane_id"]) for k in send],
+                          lambda w: pause_text(w, below), urgent=True)
+            for k in send:
+                k["result"], k["detail"] = res.get(k["window_id"], ("unknown", "no result"))
+            unmark_missed([k for k in late if k["result"] not in REACHED])
+            reached = [k for k in send if k["result"] in REACHED]
+            late = [k for k in late if k["result"] in REACHED]
+            if late or pause_flag(window_id) != flag:
+                error = settle_kids(mcp, family_line(window_id, agents), reached, late)
+    log({"mode": "stop-kids", "window": window_id, "targets": kids, "error": error})
+    lines = ["PAUSE %s: %s" % (k["result"], k["label"]) if k["result"] in REACHED else
+             "PAUSE FAILED: %s (%s, %s)" % (k["label"], k["window_id"], k["detail"]) for k in kids]
+    return lines + ([error] if error else []), not error and all(k["result"] in REACHED for k in kids)
+
+
+# s stop-kids waits for the press that told its parent to finish (one
+# unanswered delivery takes CALL_TIMEOUT).
+SETTLE_WAIT = 90
+
+
+def settle_kids(mcp, line, reached, late):
+    """Bring the subagents stop_kids reached in line with the pause as it is
+    now, under the press lock. It holds: the late ones join the saved set, or
+    no RESUME would find them. It was voided: all stay paused, as orphans. It
+    was resumed: all go on. line: the parent and who is above it
+    (family_line). -> an error, or ""."""
+    window_id = line[0]
+    with file_lock(LOCK, SETTLE_WAIT) as held:
+        if not held:
+            return "NOT SAVED (the pause key is busy): send a RESUME yourself, later, to %s" % names(late or reached)
+        st, flag = load_state(), pause_flag(window_id)
+        if st and flag == "on":
+            # The parent may be late itself and not saved yet: look above it.
+            roots = {t["window_id"]: t.get("root") or t["window_id"] for t in saved_agents(st)}
+            root = next((roots[w] for w in line if w in roots), window_id)
+            for k in late:
+                k.pop("orphan_flag", None)
+            write_json(STATE, dict(st, kids=(st.get("kids") or []) + [dict(k, parent=window_id, root=root) for k in late]))
+            post_state_change()
+        elif flag == "voided":
+            mark_voided([k["pane_id"] for k in reached])
+        else:
+            mark_paused([k["pane_id"] for k in reached], False, unless_limited=True)
+            deliver(mcp, [(k["window_id"], k["pane_id"]) for k in reached], RESUME_MSG)
+    return ""
+
+
 # ---------------------------------------------------------------- modes
 
 # PROGRESS (progress.json): what the press in flight is doing, for the popup
 # that opens BEFORE delivery starts (Mack: it must appear at once, not after
 # the seconds tmux-mcp takes). One record per press, rewritten as each result
 # lands: {press, mode, done, outcome, message, targets[] with "result"}, the
-# result "sending" until that target's delivery returns. It is display data
-# only: paused.json alone still decides the toggle, and is written only once
+# result "sending" until that target's delivery returns. Display data, but for
+# stop-kids, which reads whom the key tells itself (tellers): paused.json
+# alone still decides the toggle, and is written only once
 # a pause has reached someone, so a pause in flight (lock held) or one that
 # reached nobody never reads as "a resumable set exists". outcome, set with
 # done: paused | failed (pause), resumed | not_resumed | failed (resume).
@@ -1113,11 +1346,12 @@ class Progress:
         post_state_change()
 
     def write(self, done=False, outcome="", message=""):
+        everyone = self.targets + self.extra
         with self.lock:
             try:
                 write_json(PROGRESS, {"press": self.press, "mode": self.mode, "done": done,
                                       "outcome": outcome, "message": message,
-                                      "targets": self.targets + self.extra})
+                                      "targets": tops(everyone) or everyone})
             except OSError:
                 return   # display data only: never let it cost a delivery
         self.notice(final=done)
@@ -1142,18 +1376,36 @@ def noid_text(unidentified):
         if unidentified else "")
 
 
-def plan_pause():
-    """The cheap half of a pause, its ONE scan (tmux, records, agent-status):
-    -> (targets, unidentified). The key's box and its toggle share it."""
-    targets, _idle, unidentified = scan(list_panes(), agent_records(), pausable_verdicts())
-    for t in targets:
-        t["result"], t["detail"] = "sending", ""
-    return targets, unidentified
+def unmark_missed(missed):
+    """Undo mark_paused for those a PAUSE did not reach. One marked
+    rate-limited during the delivery keeps the limit's flag (unless_limited:
+    tmux tests it in the same call)."""
+    mark_paused([t["pane_id"] for t in missed if not t.get("orphan_flag")], False, unless_limited=True)
+    # A voided set's agent this PAUSE missed was paused before the press and
+    # stays so: its own flag back, an orphan again (void_pause) - unless it
+    # was marked limited meanwhile, whose <since> must stand (RATE LIMITS).
+    # One call per pane, the test in it, as everywhere.
+    orphans = [t for t in missed if t.get("orphan_flag")]
+    for t in orphans:
+        p = t["pane_id"]
+        try:
+            tmux("if-shell", "-F", "-t", p, "#{?#{@agent_limit},0,1}",
+                 "set-option -w -t %s @agent_paused %d ; set-option -w -t %s @agent_pause_voided %d"
+                 % (p, int(t["orphan_flag"]), p, int(time.time())), check=False)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if orphans:
+        # After mark_paused's notice (and mark_paused([]) posts none): the
+        # put-back flag is a paused verdict again.
+        post_state_change()
 
 
-def finish_pause(client, prog, targets, unidentified):
-    """The slow half: deliver PAUSE, write paused.json (reached targets only)
-    and the final progress. -> (message line, paused?)."""
+def finish_pause(client, prog, plan):
+    """The slow half: deliver PAUSE to the plan's targets, write paused.json
+    (those it reached, and their kids) and the final progress. The kids are
+    flagged with the targets, but told by their parents. -> (message line,
+    paused?)."""
+    targets, kids, unidentified = plan.targets, plan.kids, plan.unidentified
     entry = {"mode": "pause", "client": client, "unidentified": unidentified}
     noid = noid_text(unidentified)
     try:
@@ -1165,9 +1417,10 @@ def finish_pause(client, prog, targets, unidentified):
         prog.write(True, "failed", msg)
         log(dict(entry, message=msg, targets=targets))
         return msg, False
-    mark_paused([t["pane_id"] for t in targets], True)
+    mark_paused([t["pane_id"] for t in [*targets, *kids]], True)
     try:
-        res = deliver(mcp, [(i, t["pane_id"]) for i, t in enumerate(targets)], PAUSE_MSG,
+        res = deliver(mcp, [(i, t["pane_id"]) for i, t in enumerate(targets)],
+                      lambda i: pause_text(targets[i]["window_id"], plan.below),
                       on_result=prog.result, urgent=True)
     finally:
         mcp.close()
@@ -1176,29 +1429,12 @@ def finish_pause(client, prog, targets, unidentified):
         t["result"], t["detail"] = res.get(i, ("unknown", "no result"))
     ok = [t for t in targets if t["result"] in REACHED]
     bad = [t for t in targets if t["result"] not in REACHED]
-    # A miss marked rate-limited during the delivery keeps the limit's flag
-    # (unless_limited: tmux tests it in the same call).
-    mark_paused([t["pane_id"] for t in bad if not t.get("orphan_flag")], False, unless_limited=True)
-    # A voided set's agent this PAUSE missed was paused before the press and
-    # stays so: its own flag back, an orphan again (void_pause) - unless it
-    # was marked limited meanwhile, whose <since> must stand (RATE LIMITS).
-    # One call per pane, the test in it, as everywhere.
-    reflagged = False
-    for t in bad:
-        if t.get("orphan_flag"):
-            p, stamp = t["pane_id"], str(int(t["orphan_flag"]))
-            reflagged = True
-            try:
-                tmux("if-shell", "-F", "-t", p, "#{?#{@agent_limit},0,1}",
-                     "set-option -w -t %s @agent_paused %s ; set-option -w -t %s @agent_pause_voided %d"
-                     % (p, stamp, p, int(time.time())), check=False)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-    if reflagged:
-        # After mark_paused's notice (and mark_paused([]) posts none): the
-        # put-back flag is a paused verdict again.
-        post_state_change()
-    for t in targets:
+    # A parent that was not told stops nobody: its subagents are missed too.
+    reached = {t["window_id"] for t in ok}
+    missed = bad + [k for k in kids if k["root"] not in reached]
+    kids = [k for k in kids if k["root"] in reached]
+    unmark_missed(missed)
+    for t in [*targets, *kids]:
         t.pop("orphan_flag", None)
     held = [t for t in ok if t["result"] == "held"]
     unsure = [t for t in ok if t["result"] == "unknown"]
@@ -1209,8 +1445,8 @@ def finish_pause(client, prog, targets, unidentified):
         log(dict(entry, message=msg, targets=targets))
         return msg, False
     # paused.json BEFORE the final progress: the popup reads it on "done".
-    write_json(STATE, {"version": 1, "paused_at": now_iso(), "targets": ok, "failed": bad,
-                       "unidentified": unidentified})
+    write_json(STATE, {"version": 1, "paused_at": now_iso(), "targets": ok, "kids": kids,
+                       "failed": bad, "unidentified": unidentified})
     HOLDING.write_text("")   # empty: held with the set, not alone
     set_paused_option(len(ok))
     # "pausing": the PAUSE was delivered, nobody has stopped yet (the popup
@@ -1242,16 +1478,17 @@ def finish_pause(client, prog, targets, unidentified):
         msg += " · channel down: %s" % names(down)
     msg += noid
     prog.write(True, "paused", msg)
-    log(dict(entry, message=msg, targets=targets))
+    log(dict(entry, message=msg, targets=targets, kids=kids))
     return msg, True
 
 
 def plan_resume(st):
-    """The cheap half of a resume: where each saved agent is now.
-    -> (live, gone), copies of the saved targets with resume_pane/note."""
+    """The cheap half of a resume: where each saved agent is now, the
+    subagents their parents stopped (is_kid) included. -> (live, gone), copies
+    of the saved targets with resume_pane/note."""
     panes, recs = list_panes(), agent_records()
     live, gone = [], []
-    for t in st["targets"]:
+    for t in saved_agents(st):
         pane, note = locate(t, panes, recs)
         t = dict(t, resume_pane=pane, resume_note=note)
         if pane and limit_handover(panes[pane]):
@@ -1280,6 +1517,30 @@ def do_resume(client, st):
     return msg, ("resume" if reached else None)
 
 
+def resume_line(ok, handed, bad, gone, dropped, keep):
+    """A resume's message line: who was resumed, and what became of the rest. Pure."""
+    if ok:
+        msg = "▶ resumed %d agent%s: %s" % (len(ok), "" if len(ok) == 1 else "s", names(ok))
+    elif handed:
+        msg = "▶ nothing resumed"
+    else:
+        msg = "▶ resume reached no agents"
+    if handed:
+        msg += " · " + "; ".join("%s %s" % (short(t["label"]), t["detail"]) for t in handed[:4])
+    unsure = [t for t in ok if t["result"] == "unknown"]
+    if unsure:
+        msg += " · %d unconfirmed (no reply)" % len(unsure)
+    if gone:
+        msg += " · gone %d: %s" % (len(gone), names(gone))
+    if dropped:
+        msg += " · %d dropped after %d misses" % (len(dropped), max(t["miss_count"] for t in dropped))
+    if bad:
+        msg += " · FAILED %d: %s" % (len(bad), names(bad))
+    if keep:
+        msg += " · %d still paused — press prefix P again to retry" % len(keep)
+    return msg
+
+
 def finish_resume(client, prog, st, live, gone):
     """The slow half of a resume. -> (message line, reached anyone?)."""
     saved = st["targets"]
@@ -1302,15 +1563,22 @@ def finish_resume(client, prog, st, live, gone):
     # another session: /clear, another /resume, a restart). If that pane is
     # still there its flag must go, or every later Stop in it reads paused.
     # The agent itself stays saved for a retry, wherever it turns up.
+    closed = []
     if gone:
         try:
             alive = set(list_panes())
-        except (OSError, RuntimeError, subprocess.SubprocessError):
+            # One whose tab is closed was its parent's to close: nothing to
+            # retry. Not after a restart of tmux, when no old pane is there.
+            if server_started() <= stamp(st.get("paused_at")):
+                closed = [t for t in gone if is_kid(t) and t.get("pane_id") not in alive]
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             alive = set()
         mark_paused([t.get("pane_id") for t in gone if t.get("pane_id") in alive], False)
     if sendable:
         try:
-            res = deliver(mcp, [(i, t["resume_pane"]) for i, t in sendable], RESUME_MSG,
+            parents = {t["parent"] for _, t in sendable if is_kid(t)}
+            res = deliver(mcp, [(i, t["resume_pane"]) for i, t in sendable],
+                          lambda i: RESUME_MSG + (RESUME_KIDS_MSG if live[i]["window_id"] in parents else ""),
                           on_result=prog.result)
         finally:
             mcp.close()
@@ -1334,25 +1602,32 @@ def finish_resume(client, prog, st, live, gone):
     # gone) is kept until it has missed MISS_DROP times AND for MISS_AGE s
     # (see the constants), then dropped so it cannot wedge resume mode.
     now = time.time()
-    for t in bad + gone:
+    # A subagent missed here is one of the key's own from now on: its parent
+    # may be running again.
+    missed = bad + [t for t in gone if t not in closed]
+    for t in missed:
+        t.pop("root", None)
         t["miss_count"] = int(t.get("miss_count") or 0) + 1
         t["first_miss_at"] = float(t.get("first_miss_at") or now)
-    dropped = [t for t in bad + gone
+    dropped = [t for t in missed
                if t["miss_count"] >= MISS_DROP and now - t["first_miss_at"] >= MISS_AGE]
     for t in dropped:
         t["dropped"] = True
         t["detail"] += " (missed %d times: dropped)" % t["miss_count"]
-    keep = [t for t in bad + gone if not t.get("dropped")]
+    keep = [t for t in missed if not t.get("dropped")]
     # A refused RESUME leaves that agent paused: its flag goes back on (a gone
     # one has no pane to flag; a dropped one is no longer paused at all).
     mark_paused([t["resume_pane"] for t in bad if not t.get("dropped")], True, repause=True)
     attempts = int(st.get("resume_attempts") or 0) + 1
     end_hold()   # Mack is back, whoever this resume missed
-    write_json(LAST, dict(st, resumed_at=now_iso(), resume=live + gone,
+    # What Mack is told (LAST is the popup's) leaves out the subagents, their
+    # parents' business, unless only they were reached. The log has everyone.
+    shown = tops if tops(ok + handed) else list
+    write_json(LAST, dict(st, resumed_at=now_iso(), resume=shown(live) + tops(gone),
                           still_paused=len(keep), resume_attempts=attempts))
     if keep:
         strip = ("resume_pane", "resume_note", "result", "detail")
-        write_json(STATE, dict(st, resume_attempts=attempts,
+        write_json(STATE, dict(st, resume_attempts=attempts, kids=[],
                                targets=[{k: v for k, v in t.items() if k not in strip} for t in keep]))
     else:
         try:
@@ -1360,25 +1635,7 @@ def finish_resume(client, prog, st, live, gone):
         except FileNotFoundError:
             pass
     set_paused_option(len(keep))
-    if ok:
-        msg = "▶ resumed %d agent%s: %s" % (len(ok), "" if len(ok) == 1 else "s", names(ok))
-    elif handed:
-        msg = "▶ nothing resumed"
-    else:
-        msg = "▶ resume reached no agents"
-    if handed:
-        msg += " · " + "; ".join("%s %s" % (short(t["label"]), t["detail"]) for t in handed[:4])
-    unsure = [t for t in ok if t["result"] == "unknown"]
-    if unsure:
-        msg += " · %d unconfirmed (no reply)" % len(unsure)
-    if gone:
-        msg += " · gone %d: %s" % (len(gone), names(gone))
-    if dropped:
-        msg += " · %d dropped after %d misses" % (len(dropped), max(t["miss_count"] for t in dropped))
-    if bad:
-        msg += " · FAILED %d: %s" % (len(bad), names(bad))
-    if keep:
-        msg += " · %d still paused — press prefix P again to retry" % len(keep)
+    msg = resume_line(shown(ok), shown(handed), bad, tops(gone), dropped, keep)
     # Nobody reached: the open popup shows NOT RESUMED, never a green claim.
     # A hand-over to limited.json is not a failure: they left the saved set.
     prog.write(True, "resumed" if ok or handed else "not_resumed", msg)
@@ -1386,7 +1643,7 @@ def finish_resume(client, prog, st, live, gone):
     return msg, bool(ok or handed)
 
 
-def toggle(client, resume_only=False, expect=None, plan=None):
+def toggle(client, resume_only=False, expect=None, asked=None):
     """The key. Under the lock: the cheap plan, progress.json, the popup
     (launched, not waited for), then delivery and the final state. A second
     press while this one delivers finds the lock held ("busy"), so it can
@@ -1395,26 +1652,26 @@ def toggle(client, resume_only=False, expect=None, plan=None):
     on a banner that just went stale can never turn into a fresh pause.
     expect ("pause" | "resume" | "none", from press_key): what Mack was asked.
     If the saved set appeared or went meanwhile (another client paused or
-    resumed), nothing is sent, so a yes to PAUSE never RESUMEs. plan: the
-    box's own scan (plan_pause), not scanned again: its targets are only
-    re-checked (still_pausable), so the count can shrink from what Mack said
-    yes to but never grow, and one that went idle meanwhile gets nothing."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lf = open(LOCK, "a")
+    resumed), nothing is sent, so a yes to PAUSE never RESUMEs. asked: the
+    window ids the box stood for. The count can shrink from what Mack said yes
+    to, and one that went idle meanwhile gets nothing; only within a family may
+    the PAUSE move to another agent (plan_pause)."""
     popup = None
-    try:
-        try:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+    with file_lock(LOCK) as held:
+        if not held:
             display(client, "⏸ pause key busy — the last press is still sending", "warn")
             log({"mode": "busy", "client": client})
             return
         st = load_state()
         press = new_press()
-        if expect and (expect == "resume") != bool(st and st["targets"]):
+        saved = bool(st and st["targets"])
+        # Looked at only when a PAUSE could follow.
+        plan = None if saved or resume_only or expect == "resume" else plan_pause(asked)
+        found = "resume" if saved else "pause" if plan and plan.targets else "none"
+        if expect and expect != found:
             msg = "⏸ agents changed while asking — nothing done, press again"
             log({"mode": "stale", "client": client, "asked": expect, "message": msg})
-        elif st and st["targets"]:
+        elif saved:
             live, gone = plan_resume(st)
             prog = Progress(press, "resume", live, gone)
             popup = open_popup(client, "resume", press)
@@ -1425,32 +1682,22 @@ def toggle(client, resume_only=False, expect=None, plan=None):
                 end_hold()
                 msg = "▶ snoozes and scheduled runs are on again"
             log({"mode": "resume", "client": client, "message": msg, "targets": []})
+        elif plan.targets:
+            prog = Progress(press, "pause", plan.targets,
+                            [dict(u, result="unidentified") for u in plan.unidentified])
+            popup = open_popup(client, "pause", press)
+            msg = finished(prog, lambda: finish_pause(client, prog, plan))
         else:
-            targets, unidentified = plan or plan_pause()
-            asked = len(targets) if plan else 0
-            if asked:
-                targets = still_pausable(targets)
-            if asked and not targets:
-                msg = "⏸ agents changed while asking — nothing done, press again"
-                log({"mode": "stale", "client": client, "asked": expect, "message": msg})
-            elif not targets:
-                if held_alone():
-                    end_hold()
-                    msg = "▶ snoozes and scheduled runs are on again"
-                else:
-                    HOLDING.write_text("%d\n" % time.time())
-                    msg = ("⏸ no agents are working. Snoozes and scheduled runs wait until you're back"
-                           " (press again to undo)")
-                msg += noid_text(unidentified)
-                log({"mode": "pause", "client": client, "unidentified": unidentified,
-                     "message": msg, "targets": []})
+            if held_alone():
+                end_hold()
+                msg = "▶ snoozes and scheduled runs are on again"
             else:
-                prog = Progress(press, "pause", targets,
-                                [dict(u, result="unidentified") for u in unidentified])
-                popup = open_popup(client, "pause", press)
-                msg = finished(prog, lambda: finish_pause(client, prog, targets, unidentified))
-    finally:
-        lf.close()   # releases the flock
+                HOLDING.write_text("%d\n" % time.time())
+                msg = ("⏸ no agents are working. Snoozes and scheduled runs wait until you're back"
+                       " (press again to undo)")
+            msg += noid_text(plan.unidentified)
+            log({"mode": "pause", "client": client, "unidentified": plan.unidentified,
+                 "message": msg, "targets": []})
     # The line too whenever the popup is NOT still up: it never opened, or
     # Mack pressed Esc while it was sending - then nothing else would tell him.
     if not popup_still_up(popup):
@@ -1513,14 +1760,15 @@ def ask(client, mode, targets):
 
 def press_key(client):
     """prefix P: ask, then toggle. The lock is NOT held while the box is up,
-    so an unanswered one blocks nothing; toggle re-checks what was asked and
-    pauses the agents the box listed (plan) that are still pausable."""
-    st, plan = load_state(), None
+    so an unanswered one blocks nothing; toggle looks again, at what was asked
+    alone."""
+    st, asked = load_state(), None
     if st and st["targets"]:
         mode, targets = "resume", st["targets"]
     else:
         plan = plan_pause()
-        targets = plan[0]
+        targets = plan.targets
+        asked = [t["window_id"] for t in targets + plan.unidentified]
         mode = "pause" if targets else "none"
     if mode != "none":
         yes, err = ask(client, mode, targets)
@@ -1529,7 +1777,7 @@ def press_key(client):
             if err:
                 display(client, "⏸ could not ask (%s) — nothing done" % err, "warn")
             return
-    toggle(client, expect=mode, plan=plan)
+    toggle(client, expect=mode, asked=asked)
 
 
 def finished(prog, finish):
@@ -1560,13 +1808,8 @@ def finished(prog, finish):
 
 def under_lock(client, fn):
     """fn() under the press lock -> its message, or the "busy" line."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK, "a") as lf:
-        try:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return "⏸ pause key busy — the last press is still sending"
-        return fn()
+    with file_lock(LOCK) as held:
+        return fn() if held else "⏸ pause key busy — the last press is still sending"
 
 
 def post_state_change():
@@ -1637,7 +1880,7 @@ def void_pause(client):
             return "⏸ nothing is paused — nothing to void"
         try:
             panes, recs = list_panes(), agent_records()
-            found = [locate(t, panes, recs) for t in st["targets"]]
+            found = [locate(t, panes, recs) for t in saved_agents(st)]
         except (OSError, RuntimeError, subprocess.SubprocessError):
             panes, found = None, []
         # Where each agent is now, else its old pane while that is still
@@ -1647,9 +1890,9 @@ def void_pause(client):
         # resume clears a gone target's pane, or that unrelated conversation
         # would show paused for good. Never a limited one's: that flag is
         # its own limit's.
-        where, others = [], []
+        where, others, subs = [], [], set()
         if panes is not None:
-            for t, (p, note) in zip(st["targets"], found):
+            for t, (p, note) in zip(saved_agents(st), found):
                 old = t.get("pane_id") if t.get("pane_id") in panes else None
                 if p:
                     where.append(p)
@@ -1657,6 +1900,8 @@ def void_pause(client):
                     others.append(old)
                 elif old:
                     where.append(old)
+                if is_kid(t):
+                    subs.add(p or old)
         mark_paused(others, False, unless_limited=True)
         mark_voided(where)
         # still_paused: the windows still flagged (a limited one too: it
@@ -1664,7 +1909,7 @@ def void_pause(client):
         if panes is None:
             n = len(st["targets"])
         else:
-            n = len({panes[p]["window_id"] for p in where if panes[p]["agent_paused"]})
+            n = len({panes[p]["window_id"] for p in where if panes[p]["agent_paused"] and p not in subs})
         write_json(LAST, dict(st, voided_at=now_iso(), still_paused=n))
         end_hold()
         try:
@@ -2778,27 +3023,10 @@ def set_window_opt(target, opt, val):
         pass
 
 
-@contextlib.contextmanager
 def limit_lock(wait):
     """limit.lock, held for as long as limited.json is read, changed and
     written. Waits up to `wait` s for a holder; yields whether it got it."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lf = open(LIMIT_LOCK, "a")
-    try:
-        deadline = time.time() + wait
-        while True:
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError:
-                if time.time() >= deadline:
-                    held = False
-                    break
-                time.sleep(0.1)
-        yield held
-    finally:
-        lf.close()
+    return file_lock(LIMIT_LOCK, wait)
 
 
 def load_limited():
@@ -3946,24 +4174,13 @@ def dropped_note(last):
 def locked_resume(wait=3.0):
     """Enter in the PAUSE popup: the toggle's own resume, under the same lock
     (waiting up to `wait` s for a press in flight). -> (ok, message)."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lf = open(LOCK, "a")
-    try:
-        deadline = time.time() + wait
-        while True:
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.time() >= deadline:
-                    return False, "pause key busy — press Enter again"
-                time.sleep(0.1)
+    with file_lock(LOCK, wait) as held:
+        if not held:
+            return False, "pause key busy — press Enter again"
         st = load_state()
         if not st or not st["targets"]:
             return True, "already resumed"
         msg, popup = do_resume("popup", st)
-    finally:
-        lf.close()
     start_release("")
     return popup is not None, msg + limit_after_press()   # outside the lock (RATE LIMITS)
 
@@ -4190,6 +4407,8 @@ def status():
                                               "" if len(st["targets"]) == 1 else "s"))
         for t in st["targets"]:
             print(fmt_target(t, "  [%s]" % t.get("result", "")))
+        for t in st.get("kids") or []:
+            print(fmt_target(t, "  [its parent stops it]"))
         for t in st.get("failed") or []:
             print(fmt_target(t, "  [FAILED at pause: %s]" % t.get("detail", "")))
     for line in limited_lines():
@@ -4204,7 +4423,7 @@ def dry_run():
     st = load_state()
     if st and st["targets"]:
         print("mode: RESUME (a saved set from %s)" % st.get("paused_at"))
-        for t in st["targets"]:
+        for t in saved_agents(st):
             pane, note = locate(t, panes, recs)
             if pane and limit_handover(panes[pane]):
                 note = "rate-limited: no RESUME, handed to limited.json"
@@ -4213,17 +4432,21 @@ def dry_run():
             print(line)
         print("nothing sent (dry run)")
         return
-    targets, idle, unidentified = scan(panes, recs, pausable_verdicts())
+    plan = plan_pause()
     print("mode: PAUSE (no saved set)")
-    print("would pause %d:" % len(targets))
-    for t in targets:
+    print("would pause %d:" % len(plan.targets))
+    for t in plan.targets:
         print(fmt_target(t, "" if t["found_by"] == "record" else "  (no session record: tmux-mcp will likely refuse)"))
-    if unidentified:
-        print("working but no agent pane found (%d):" % len(unidentified))
-        for u in unidentified:
+    if plan.kids:
+        print("stopped by their parents (%d):" % len(plan.kids))
+        for t in plan.kids:
+            print(fmt_target(t))
+    if plan.unidentified:
+        print("working but no agent pane found (%d):" % len(plan.unidentified))
+        for u in plan.unidentified:
             print("  %-6s %-22s %-6s %-16s %s" % (u["window_id"], u["location"], "", u["why"], u["label"]))
-    print("skipped, not working (%d):" % len(idle))
-    for u in idle:
+    print("skipped, not working (%d):" % len(plan.idle))
+    for u in plan.idle:
         print("  %-6s %-22s %-6s %-16s %s" % (u["window_id"], u["location"], "", u["state"], u["label"]))
     for line in limited_lines(eligibility=True):
         print(line)
@@ -4264,6 +4487,14 @@ def main(argv):
         if cmd == "void":
             start_release(client)
         return 0
+    if cmd == "stop-kids" and len(argv) == 3:   # a paused parent's own shell: it prints
+        try:
+            lines, ok = stop_kids(argv[2])
+        except Exception as e:
+            log({"mode": "error", "message": "stop-kids: %s: %s" % (type(e).__name__, e)})
+            lines, ok = ["FAILED: %s" % e], False
+        print("\n".join(lines))
+        return 0 if ok else 1
     if cmd == "release-held":   # by hand, after a release that could not deliver
         if argv[2:3] == ["--toast"]:   # start_release
             try:
@@ -4333,7 +4564,7 @@ def main(argv):
             import select
             select.select([sys.stdin], [], [], 30)
         return 0
-    sys.stderr.write("usage: agent-pause.py key|toggle|resume <client_name> | dismiss|void [client_name]"
+    sys.stderr.write("usage: agent-pause.py key|toggle|resume <client_name> | stop-kids <window> | dismiss|void [client_name]"
                      " | status | dry-run | release-held | hold-tick"
                      " | watch pause|resume [--demo] [--press <id>]"
                      " | limit-add <window> | limit-tick | limit-auto on|off|toggle"

@@ -1,6 +1,7 @@
 //! Pause files (contract section 2.2) in
 //! `${AGENT_PAUSE_STATE_DIR:-$HOME/.local/state/agent-pause}`: `paused.json`
-//! (`paused_at` RFC 3339, `targets[].window_id/pane_id`) and `progress.json`
+//! (`paused_at` RFC 3339, `targets[].window_id/pane_id`, `kids[]` with their
+//! `root` too) and `progress.json`
 //! (`press`, `mode`, `done`, and its mtime). Read-only; no forks. A
 //! malformed file reads as absent (section 4).
 //!
@@ -21,6 +22,14 @@ pub struct PausedTarget {
     pub pane_id: Option<String>,
 }
 
+/// One subagent a saved target has to stop (`paused.json`'s `kids`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PausedKid {
+    pub agent: PausedTarget,
+    /// The window id of the target at the top of its family.
+    pub root: String,
+}
+
 /// `paused.json`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PausedFile {
@@ -28,6 +37,8 @@ pub struct PausedFile {
     /// missing or unreadable.
     pub paused_at: Option<f64>,
     pub targets: Vec<PausedTarget>,
+    /// The subagents the targets stop: paused with them, never counted.
+    pub kids: Vec<PausedKid>,
 }
 
 /// `progress.json`.
@@ -74,7 +85,8 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
 /// `paused.json` text -> the file; None unless an object whose `targets` is
 /// a list (entries that are not objects are skipped). `paused_at` is the
 /// RFC 3339 text agent-pause.py writes (an epoch number is also read).
-/// Targets without a `window_id` are skipped (they can match no window).
+/// Entries without a `window_id` are skipped (they can match no window);
+/// `kids` may be missing.
 pub fn parse_paused(text: &str) -> Option<PausedFile> {
     let v = json::parse(text).ok()?;
     let targets = v.get("targets")?.as_array()?;
@@ -83,12 +95,13 @@ pub fn parse_paused(text: &str) -> Option<PausedFile> {
         Some(Value::Num(n)) if n.is_finite() => Some(*n),
         _ => None,
     };
-    let targets = targets
-        .iter()
-        .filter(|t| matches!(t, Value::Obj(_)))
-        .filter_map(|t| Some(PausedTarget { window_id: str_field(t, "window_id")?, pane_id: str_field(t, "pane_id") }))
-        .collect();
-    Some(PausedFile { paused_at, targets })
+    let agent = |t: &Value| Some(PausedTarget { window_id: str_field(t, "window_id")?, pane_id: str_field(t, "pane_id") });
+    let kids = v.get("kids").and_then(Value::as_array).unwrap_or(&[]);
+    Some(PausedFile {
+        paused_at,
+        targets: targets.iter().filter_map(agent).collect(),
+        kids: kids.iter().filter_map(|k| Some(PausedKid { agent: agent(k)?, root: str_field(k, "root").unwrap_or_default() })).collect(),
+    })
 }
 
 /// `progress.json` text (+ its mtime) -> the file; None unless an object
@@ -129,12 +142,15 @@ impl PauseFiles {
     }
 
     /// Section 2.3 `pause.in_saved_set`: "trusted `paused.json` lists this
-    /// window_id (and pane_id when given)". A target's pane_id, when it has
-    /// one, must equal `pane_id`.
+    /// window_id (and pane_id when given)", as a target or as a target's
+    /// subagent. An entry's pane_id, when it has one, must equal `pane_id`.
     pub fn in_saved_set(&self, start_time: Option<i64>, window_id: &str, pane_id: Option<&str>) -> bool {
         let Some(p) = self.trusted_paused(start_time) else { return false };
         !window_id.is_empty()
-            && p.targets.iter().any(|t| t.window_id == window_id && t.pane_id.as_deref().is_none_or(|tp| Some(tp) == pane_id))
+            && p.targets
+                .iter()
+                .chain(p.kids.iter().map(|k| &k.agent))
+                .any(|t| t.window_id == window_id && t.pane_id.as_deref().is_none_or(|tp| Some(tp) == pane_id))
     }
 }
 
@@ -144,7 +160,7 @@ mod tests {
 
     const PAUSED: &str = r#"{"version":1,"paused_at":"2026-10-19T14:03:22-07:00","targets":[
         {"window_id":"@3","pane_id":"%7","label":"a"},{"window_id":"@4"},{"pane_id":"%9"},5,
-        {"window_id":"@5","pane_id":""}],"failed":[]}"#;
+        {"window_id":"@5","pane_id":""}],"kids":[{"window_id":"@8","pane_id":"%8","root":"@3"},{"root":"@3"}],"failed":[]}"#;
 
     #[test]
     fn paused_file() {
@@ -158,6 +174,7 @@ mod tests {
                 PausedTarget { window_id: "@5".into(), pane_id: None },
             ]
         );
+        assert_eq!(p.kids, vec![PausedKid { agent: PausedTarget { window_id: "@8".into(), pane_id: Some("%8".into()) }, root: "@3".into() }]);
         assert_eq!(parse_paused(r#"{"targets":{}}"#), None);
         assert_eq!(parse_paused("junk"), None);
         assert_eq!(parse_paused(r#"{"targets":[]}"#).unwrap().paused_at, None);
@@ -183,6 +200,7 @@ mod tests {
         assert!(!f.in_saved_set(Some(at), "@3", Some("%8")), "pane given and different");
         assert!(!f.in_saved_set(Some(at), "@3", None));
         assert!(f.in_saved_set(Some(at), "@4", Some("%1")), "no pane in the target");
+        assert!(f.in_saved_set(Some(at), "@8", Some("%8")), "a target's subagent");
         assert!(!f.in_saved_set(Some(at), "@6", None));
         assert!(!f.in_saved_set(Some(at + 1), "@4", None), "untrusted");
         assert!(!PauseFiles::default().in_saved_set(Some(0), "@4", None));

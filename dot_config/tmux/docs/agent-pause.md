@@ -31,16 +31,15 @@ that failed to open or lost its client sends nothing. The sidebar's click
 The script does not decide who is working. It asks agent-status
 (`AGENT_STATUS_BIN`, else `~/.local/bin/agent-status`) for two verdicts:
 
-- **`pausable`**: who gets the PAUSE. Read once per press from `agent-status
-  list --json`, then re-checked for the box's targets with one `agent-status
-  batch` after the yes. A window with a dialog on screen (a permission
+- **`pausable`**: who gets the PAUSE. Read from `agent-status list --json` for
+  the box, and again after the yes, for the box's agents and their families. A window with a dialog on screen (a permission
   prompt, a question) is never pausable, because the PAUSE would answer it.
   An ask the agent raised with `agent-needs-you` puts nothing on screen, so
   it does not block a pause, and it stays open through one: needs-you shows
   above paused.
 - **`stopped_for_pause`**: whether a saved target has stopped (the popup's
   `stopped ✓`, the sidebar's stopping/safe phases). A dialog counts as
-  stopped.
+  stopped, unless a child it was to stop still works.
 
 If agent-status is missing or fails, the press refuses (`⏸ nothing paused:
 agent-status …`) and the popup shows `status unknown (agent-status failed)`
@@ -68,14 +67,46 @@ no signal is ever sent.
 
 ### External subagents
 
-A child tab opened by `agent-spawn` is its own pause target; its saved
-target also records `parent` (the live parent's window id) for the log. A
-parent whose only work out is busy children is not pausable (`held only by
-its subagents (they are paused instead)`): the children get the PAUSE, and
-once none is running or asking, agent-status shows the parent paused (its
-held turn Mack's or an agent's; nothing writes the parent's own state). A
-parent with work of its own out is paused too. The RESUME goes to the saved
-set, so a held parent is never messaged.
+Stopping a child tab opened by `agent-spawn` is its parent's job (Mack,
+2027-01-01), so the key neither lists, counts nor messages one whose parent
+gets the PAUSE. agent-status decides which (`family_pause`): the parent is
+`pausable` ("1 subagent to stop") and the child is `paused_by_parent`, at every
+level of a family, a child that is still starting included. A parent that gets
+no PAUSE (a dialog, rate-limited, asleep, gone, in another session, no pane to
+message) stops nobody, so its child is then a target like any agent.
+
+`plan_pause` reads this twice: for the confirm box, and again as the PAUSE goes
+out. The second look keeps to the agents in the box and their families, so a
+child whose parent got a dialog meanwhile is told itself, and nobody outside
+the box is ever paused.
+
+The press flags the children `@agent_paused` with the targets: their turns must
+end `paused`, or a finish would wake the paused parent. They are saved in
+`paused.json` under `kids` (with `parent` and `root`, the target at the top).
+If the PAUSE misses the target, its children are unflagged again.
+
+The parent's PAUSE ends with one command, `agent-pause.py stop-kids <its
+window>`. It sends the PAUSE, urgent, to each of the parent's children still at
+work, and prints who got it. A child with children of its own gets the same
+instruction; one with a dialog is passed over, and what runs below it is told
+directly. A child that started after the press is flagged and added to `kids`.
+Once the pause is over the command sends nothing, and if the pause ends while it
+sends, it sends the RESUME after it. After a void it still sends the PAUSE: the
+family stays paused.
+
+A parent that takes the PAUSE but cannot run a turn (its account's weekly
+reserve is used up, the API is down) never runs the command. The banner then
+stays on "pausing"; its children have to be stopped by hand.
+
+"Safe to close" waits for the children too: a target is `stopped_for_pause`
+only once none of its `kids` works (`hold_for_saved_kids`), also when it got a
+dialog or hit its limit before it could stop them. A child that only waits on
+Mack counts as stopped.
+
+The RESUME goes to the children directly, uncounted, and the parent's RESUME
+says so. A child it misses becomes a target of the next press, with the same
+retries as any other. Only one whose tab was closed is dropped at once: that
+was its parent's business.
 
 ## Messages and delivery
 
@@ -300,9 +331,9 @@ Everything lives in `~/.local/state/agent-pause/` (override:
 
 | file | contents |
 |---|---|
-| `paused.json` | while paused: `paused_at` plus `targets`, one entry per agent the PAUSE reached (`pane_id`, `window_id`, `location`, `label` (= `@agent_summary`), `kind`, `session_id`, `pid`, `pane_pid`, `pane_cmd`, `why` (agent-status's), `result`, `parent` for a child, and after a resume miss `miss_count` and `first_miss_at`). Also `resume_attempts`, plus `failed` and `unidentified` (kept for the record). Written atomically. |
+| `paused.json` | while paused: `paused_at`, `kids` (children their parents stop: the same entry plus `parent` and `root`, see "External subagents") and `targets`, one entry per agent the PAUSE reached (`pane_id`, `window_id`, `location`, `label` (= `@agent_summary`), `kind`, `session_id`, `pid`, `pane_pid`, `pane_cmd`, `why` (agent-status's), `result`, `parent` for a child, and after a resume miss `miss_count` and `first_miss_at`). Also `resume_attempts`, plus `failed` and `unidentified` (kept for the record). Written atomically. |
 | `paused.last.json` | the latest resume attempt: the saved state it started from, plus `resumed_at`, `resume` (every target's result), `still_paused` (how many stayed in `paused.json`) and `resume_attempts` |
-| `progress.json` | the press in flight, or the last one, for the popup: `press`, `mode`, `done`, `outcome` (`paused`/`failed`, or `resumed`/`not_resumed`/`failed`), `message`, and `targets` with `result` (`sending` until it lands). **Display data only**: the toggle never reads it. |
+| `progress.json` | the press in flight, or the last one, for the popup: `press`, `mode`, `done`, `outcome` (`paused`/`failed`, or `resumed`/`not_resumed`/`failed`), `message`, and `targets` with `result` (`sending` until it lands). Display data: the toggle never reads it, only `stop-kids` does (whom the key tells itself). |
 | `log` | one JSON line per press (mode, the message shown, every target and its result), plus a `popup` line with the geometry. Rolled to `log.1` at 1 MB. |
 | `lock` | `flock`ed for the whole press |
 | `view.pid` | the open PAUSE popup's pid, while it is up |
@@ -322,7 +353,7 @@ whole saved set has stopped and kept until the resume.
 
 | piece | writer | meaning |
 |---|---|---|
-| `@agent_paused` (window) = `<epoch>` | agent-pause.py sets it on every target BEFORE the PAUSE goes out (a reply's Stop can land within seconds), then unsets it on the targets the PAUSE did not reach. It unsets it BEFORE the RESUME, and sets it back on a refused RESUME. The watcher GC and `clear_state` drop it with the session. | this agent is in the saved paused set |
+| `@agent_paused` (window) = `<epoch>` | agent-pause.py sets it on every target and its `kids` BEFORE the PAUSE goes out (a reply's Stop can land within seconds), then unsets it on the targets the PAUSE did not reach. It unsets it BEFORE the RESUME, and sets it back on a refused RESUME. The watcher GC and `clear_state` drop it with the session. | this agent is in the saved paused set |
 | `@agent_state` = `paused` | the tab hook: wherever a turn end would write `done` or `idle`, or do a quiet restore, while `@agent_paused` is set. `needs-input` and `failed` are written as always: only Mack can answer, and a failure must show. | the agent has stopped for the pause |
 | `paused` → `idle` | agent-pause.py, when it clears the flag for a resume (the RESUME's prompt then makes it `running`); back to `paused` if that RESUME is refused | |
 

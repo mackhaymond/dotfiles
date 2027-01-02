@@ -8,7 +8,7 @@
 //! OWNER: B.
 
 use crate::family::{self, Graph};
-use crate::files::PauseFiles;
+use crate::files::{PauseFiles, PausedKid};
 use crate::harness::{self, HarnessRec};
 use crate::input::WindowRow;
 use crate::json::Value;
@@ -20,9 +20,10 @@ pub const KIDS_START_GRACE: i64 = 60;
 
 /// The verdict names `check` / `batch` / `get --field` accept (section 4),
 /// besides `show=L1[,L2...]`.
-pub const VERDICT_NAMES: [&str; 10] = [
+pub const VERDICT_NAMES: [&str; 11] = [
     "working",
     "pausable",
+    "paused_by_parent",
     "stopped_for_pause",
     "safe_to_close",
     "family_busy",
@@ -176,10 +177,16 @@ pub struct Verdicts {
     pub show: Show,
     /// `turn.open || work.out || work.cua_live`.
     pub working: Verdict<bool>,
-    /// `!dialog && (turn.open || work.own) && !(limit != null && !turn.open)`
-    /// (an ask the agent raised with agent-needs-you does not block it).
+    /// The pause key messages it: `!dialog && (turn.open || work.own) &&
+    /// !(limit != null && !turn.open)` (an ask the agent raised with
+    /// agent-needs-you does not block it), or it has subagents to stop; and
+    /// not `paused_by_parent` ([`family_pause`]).
     pub pausable: Verdict<bool>,
-    /// `dialog || (!turn.open && !work.own)`.
+    /// It has something to stop, but its parent gets the PAUSE and stopping
+    /// its subagents is the parent's job ([`family_pause`]).
+    pub paused_by_parent: Verdict<bool>,
+    /// `dialog || (!turn.open && !work.own)`, and no subagent left that it
+    /// has to stop ([`family_pause`], [`hold_for_saved_kids`]).
     pub stopped_for_pause: Verdict<bool>,
     pub busy: Verdict<Busy>,
     /// Without `--deep` ([`safe_to_close_deep`] adds the caffeinate input).
@@ -237,6 +244,7 @@ impl Verdicts {
             "show" => text_out(self.show.value.as_str(), show_why),
             "working" => bool_out(&self.working),
             "pausable" => bool_out(&self.pausable),
+            "paused_by_parent" => bool_out(&self.paused_by_parent),
             "stopped_for_pause" => bool_out(&self.stopped_for_pause),
             "safe_to_close" => bool_out(&self.safe_to_close),
             "family_busy" => bool_out(&self.family_busy),
@@ -280,6 +288,7 @@ impl Verdicts {
             ),
             ("working", b(&self.working)),
             ("pausable", b(&self.pausable)),
+            ("paused_by_parent", b(&self.paused_by_parent)),
             ("stopped_for_pause", b(&self.stopped_for_pause)),
             ("busy", crate::obj![("value", self.busy.value.as_str()), ("why", self.busy.why.as_str())]),
             ("safe_to_close", b(&self.safe_to_close)),
@@ -338,8 +347,95 @@ pub fn derive(rows: &[WindowRow], harness: &[HarnessRec], files: &PauseFiles, no
         }
         recs[i] = rec;
     }
+    family_pause(&mut recs);
+    if let Some(saved) = rows.first().and_then(|r| files.trusted_paused(r.start_time)) {
+        hold_for_saved_kids(&mut recs, &saved.kids);
+    }
     recs.sort_by(|a, b| a.session.cmp(&b.session).then(a.window_index.cmp(&b.window_index)));
     recs
+}
+
+/// Who stops whom when the pause key is pressed: the PAUSE goes to the top of
+/// a family and each parent stops its own subagents (Mack, 2027-01-01). So an
+/// agent over one that has something to stop (its own `pausable`, or it just
+/// started and its first turn is about to open) is `pausable` too and has not
+/// stopped before that one has, and the one below is `paused_by_parent`.
+///
+/// A parent that gets no PAUSE (a dialog, rate-limited, asleep, its process
+/// gone) stops nobody: what is below it is the key's, and no business of what
+/// is above it. So is one in another session, whose work the parent's verdicts
+/// leave out (`D(w)`), and one in a parent loop, which has no top.
+pub fn family_pause(recs: &mut [Record]) {
+    let index: HashMap<&str, usize> = recs.iter().enumerate().map(|(i, r)| (r.window_id.as_str(), i)).collect();
+    let takes_pause = |r: &Record| {
+        r.tracked && r.alive != Some(false) && !r.v.asleep.value && !r.v.dialog.value && !limited_closed(r)
+    };
+    // The parent that stops it, if any. Never a cycle: a window in a parent
+    // loop, or below one, is its own root.
+    let stopper: Vec<Option<usize>> = recs
+        .iter()
+        .map(|r| {
+            let &p = index.get(r.family.parent.as_deref()?)?;
+            (r.family.root != r.window_id && recs[p].session == r.session && takes_pause(&recs[p])).then_some(p)
+        })
+        .collect();
+    let starting = |i: usize| stopper[i].is_some() && recs[i].v.busy.value == Busy::Starting;
+    let to_stop: Vec<bool> = (0..recs.len()).map(|i| recs[i].v.pausable.value || starting(i)).collect();
+    let mut below = vec![0u32; recs.len()];
+    for i in (0..recs.len()).filter(|&i| to_stop[i]) {
+        let mut at = i;
+        while let Some(p) = stopper[at] {
+            below[p] += 1;
+            at = p;
+        }
+    }
+    for (i, r) in recs.iter_mut().enumerate() {
+        if !to_stop[i] && below[i] == 0 {
+            continue;
+        }
+        let v = &mut r.v;
+        let mut terms = Vec::new();
+        if v.pausable.value {
+            terms.push(v.pausable.why.clone());
+        } else if to_stop[i] {
+            terms.push(v.busy.why.clone());
+        }
+        if below[i] > 0 {
+            terms.push(format!("{} to stop", plural(below[i], "subagent", "subagents")));
+        }
+        let yes = Verdict { value: true, why: terms.join(", ") };
+        v.stopped_for_pause = Verdict { value: false, why: yes.why.clone() };
+        if stopper[i].is_some() {
+            v.pausable = Verdict { value: false, why: "its parent stops it".to_string() };
+            v.paused_by_parent = yes;
+        } else {
+            v.pausable = yes;
+        }
+    }
+}
+
+/// Stopped by a usage limit, with no turn open: a PAUSE would only spend a
+/// turn on the same error.
+fn limited_closed(r: &Record) -> bool {
+    r.limit.is_some() && !r.turn.open
+}
+
+/// While a pause holds, a target has not stopped before every subagent it was
+/// told to stop has (`paused.json`'s `kids`), even one that [`family_pause`]
+/// no longer calls its own: a parent that got a dialog or hit its limit right
+/// after the PAUSE counts as stopped, and "safe to close" would show over a
+/// subagent nobody told.
+pub fn hold_for_saved_kids(recs: &mut [Record], kids: &[PausedKid]) {
+    let at_work: HashSet<&str> = recs.iter().filter(|r| !r.v.stopped_for_pause.value).map(|r| r.window_id.as_str()).collect();
+    let mut working: HashMap<&str, u32> = HashMap::new();
+    for k in kids.iter().filter(|k| at_work.contains(k.agent.window_id.as_str())) {
+        *working.entry(k.root.as_str()).or_default() += 1;
+    }
+    for r in recs.iter_mut().filter(|r| r.v.stopped_for_pause.value) {
+        if let Some(&n) = working.get(r.window_id.as_str()) {
+            r.v.stopped_for_pause = Verdict { value: false, why: format!("{} still working", plural(n, "subagent", "subagents")) };
+        }
+    }
 }
 
 /// Digits of a verbatim option (trimmed); None when empty or not all digits.
@@ -357,7 +453,8 @@ fn plural(n: u32, one: &str, many: &str) -> String {
 
 /// The `working` terms (section 3): "turn running", "own background work
 /// out", "N subagents busy", "driving an app". `with_kids` false leaves the
-/// subagent term out (pausable / stopped_for_pause exclude kids).
+/// subagent term out (for `pausable` / `stopped_for_pause` [`family_pause`]
+/// counts the kids: a busy one may have nothing a PAUSE could stop).
 fn working_terms(rec: &Record, with_kids: bool) -> Vec<String> {
     let mut t = Vec::new();
     // The STOP SETTLE terms (record.rs) say which Stop verdict holds.
@@ -452,6 +549,7 @@ fn asleep_verdicts(family_busy: Verdict<bool>, asleep: Verdict<bool>) -> Verdict
         show: Show { value: ShowValue::Idle, loud: false, why: why("asleep") },
         working: Verdict { value: false, why: why("asleep: no agent process") },
         pausable: Verdict { value: false, why: why("asleep: nothing running") },
+        paused_by_parent: Verdict { value: false, why: why("asleep: nothing running") },
         stopped_for_pause: Verdict { value: true, why: why("asleep: nothing running") },
         busy: Verdict { value: Busy::None, why: why("asleep") },
         safe_to_close,
@@ -560,9 +658,10 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
     let dialog = Verdict { value: dialog_ask.is_some(), why: clean_why(&dialog_why) };
 
     // pausable: a dialog blocks it (the PAUSE's Escape would answer it); an
-    // ask the agent raised does not (nothing on screen to answer).
+    // ask the agent raised does not (nothing on screen to answer). Of its
+    // own only: family_pause adds its subagents.
     let own_terms = working_terms(rec, false);
-    let limited_closed = rec.limit.is_some() && !turn.open;
+    let limited_closed = limited_closed(rec);
     let pausable_v = dialog_ask.is_none() && (turn.open || rec.work.own) && !limited_closed;
     let pausable_why = if shell {
         "no record (plain shell)".to_string()
@@ -573,13 +672,14 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
     } else if pausable_v {
         own_terms.join(", ")
     } else if rec.kids.running + rec.kids.asking > 0 {
-        "held only by its subagents (they are paused instead)".to_string()
+        "its subagents have nothing it could stop".to_string()
     } else if ask.is_some() {
         "waiting on you, nothing running".to_string()
     } else {
         "nothing running".to_string()
     };
     let pausable = Verdict { value: pausable_v, why: clean_why(&pausable_why) };
+    let paused_by_parent = Verdict { value: false, why: "the pause key's own to tell, or nothing to stop".to_string() };
 
     // stopped_for_pause: a dialog counts as stopped; a raised ask does only
     // once nothing of its own runs (the mirror of pausable).
@@ -741,6 +841,7 @@ pub fn verdicts(rec: &Record, row: &WindowRow, descendants: &[&Record], now: i64
         show,
         working,
         pausable,
+        paused_by_parent,
         stopped_for_pause,
         busy,
         safe_to_close,

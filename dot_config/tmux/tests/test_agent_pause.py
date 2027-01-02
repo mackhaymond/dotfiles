@@ -243,6 +243,9 @@ class Harness(unittest.TestCase):
         lines = (self.dir / "state" / "log").read_text().splitlines()
         return json.loads(lines[-1])
 
+    def wid(self, pane):
+        return self.t("display", "-p", "-t", pane, "#{window_id}")
+
     def record(self, pane, sid, kind="claude", pid=None, **extra):
         pid = pid or int(self.t("display", "-p", "-t", pane, "#{pane_pid}"))
         (self.dir / "rec" / ("%s-%d.json" % (kind, pid))).write_text(json.dumps(dict({
@@ -1437,7 +1440,7 @@ class PauseKey(Harness):
         """A parent with a running child, an asking child and a finished
         one -> (parent pane, parent window id, running child, asking child)."""
         parent = self.window(parent_state, workflow="1")
-        pwin = self.t("display", "-p", "-t", parent, "#{window_id}")
+        pwin = self.wid(parent)
         if held:   # its Stop was held for the children: running, the turn closed
             self.t("set", "-w", "-t", parent, "@agent_turn_start", "100")
             self.t("set", "-w", "-t", parent, "@agent_turn_end", "200 - quiet")
@@ -1448,73 +1451,318 @@ class PauseKey(Harness):
             self.t("set", "-w", "-t", k, "@agent_child", pwin)
         return parent, pwin, run, ask
 
-    def test_a_parent_held_only_by_its_children_pauses_them_not_itself(self):
+    def flag(self, pane):
+        return self.t("display", "-p", "-t", pane, "#{@agent_paused}")
+
+    def sent(self, pane):
+        """The texts tmux-mcp was asked to send to pane, in order."""
+        return [c["message"] for c in self.stub.calls if c["pane"] == pane]
+
+    def test_a_parent_is_told_and_its_children_are_its_to_stop(self):
         parent, pwin, run, ask = self.family("running", held=True)
         r = self.run_script("dry-run")
         self.assertIn("would pause 1:", r.stdout)
-        self.assertIn(run, r.stdout)
-        self.assertIn("held only by its subagents", r.stdout)
-        self.assertEqual(self.stub.methods, [])
+        self.assertIn("stopped by their parents (1):", r.stdout)
         self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])          # never the parent, never the ask
+        # One agent: the parent. The child is in no count, but it is flagged
+        # (its turn must end paused, or its finish would wake the parent).
+        self.assertEqual([c["pane"] for c in self.stub.calls], [parent])
+        text = self.sent(parent)[0]
+        self.assertTrue(text.startswith(AP.PAUSE_MSG))
+        self.assertIn("stop-kids %s" % pwin, text)
         st = self.state()
-        self.assertEqual([(t["pane_id"], t.get("parent")) for t in st["targets"]], [(run, pwin)])
-        self.assertEqual(self.t("display", "-p", "-t", parent, "#{@agent_paused}"), "")
-        # The child's turn ends paused (its Stop under the flag) and the ask
-        # is answered and done: every busy child is paused. Nothing writes the
-        # held parent (its raw state stays `running`, the Stop held for the
-        # children), and agent-status shows it paused (show rule 5; quiet
-        # held turn, this family's `200 - quiet`). Resume mirrors the pause.
-        self.t("set", "-w", "-t", parent, "@agent_kids_hold", "1")
+        self.assertEqual([t["pane_id"] for t in st["targets"]], [parent])
+        self.assertEqual([(k["pane_id"], k["parent"], k["root"]) for k in st["kids"]], [(run, pwin, pwin)])
+        self.assertEqual([t["pane_id"] for t in json.loads((self.dir / "state" / "progress.json").read_text())["targets"]],
+                         [parent])
+        self.assertTrue(self.flag(parent) and self.flag(run))
+        self.assertEqual(self.flag(ask), "")
+        self.assertEqual(self.t("show", "-gqv", "@agents_paused"), "1")
+        # The parent has not stopped while the child works.
+        self.assertEqual(has_stopped(self, parent), False)
+
+        # The parent runs the command it was given: the child gets the PAUSE, urgent.
+        r = self.run_script("stop-kids", pwin)
+        self.assertEqual((r.returncode, len(r.stdout.splitlines())), (0, 1), r.stdout + r.stderr)
+        self.assertEqual(self.sent(run), [AP.PAUSE_MSG])
+        self.assertTrue([c for c in self.stub.calls if c["pane"] == run][0]["urgent"])
+        self.assertEqual(self.sent(ask), [])
         self.t("set", "-w", "-t", run, "@agent_state", "paused")
-        self.t("set", "-w", "-t", ask, "@agent_state", "idle")
-        r = subprocess.run([AGENT_STATUS, "publish"], env=self.env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        shown = [self.t("show", "-wqv", "-t", parent, o) for o in ("@agent_state", "@agent_show", "@agent_busy",
-                                                                    "@agent_glyph")]
-        self.assertEqual(shown, ["running", "paused", "paused", "paused"])
+        self.assertEqual(has_stopped(self, parent), True)
+        # Again: nobody is left to stop.
+        self.assertIn("none of your subagents", self.run_script("stop-kids", pwin).stdout)
+        self.assertEqual(len(self.sent(run)), 1)
+
+        # The RESUME reaches both, counts one.
         self.press()
-        self.assertEqual(self.stub.panes(AP.RESUME_MSG), [run])
+        self.assertEqual(self.sent(parent)[1:], [AP.RESUME_MSG + AP.RESUME_KIDS_MSG])
+        self.assertEqual(self.sent(run)[1:], [AP.RESUME_MSG])
+        self.assertIsNone(self.state())
+        self.assertEqual((self.flag(parent), self.flag(run)), ("", ""))
+        last = self.last_log()
+        self.assertIn("resumed 1 agent:", last["message"])
+
+    def test_each_level_of_a_family_stops_the_next(self):
+        top, mid, low = self.window("idle"), self.window("idle"), self.window("running")
+        win = {p: self.wid(p) for p in (top, mid, low)}
+        self.t("set", "-w", "-t", mid, "@agent_child", win[top])
+        self.t("set", "-w", "-t", low, "@agent_child", win[mid])
+        self.press()
+        self.assertEqual([c["pane"] for c in self.stub.calls], [top])
+        self.assertEqual({k["pane_id"]: k["root"] for k in self.state()["kids"]}, {mid: win[top], low: win[top]})
+        self.run_script("stop-kids", win[top])
+        self.assertEqual(len(self.stub.calls), 2)
+        self.assertIn("stop-kids %s" % win[mid], self.sent(mid)[0])
+        self.run_script("stop-kids", win[mid])
+        self.assertEqual(self.sent(low), [AP.PAUSE_MSG])
+
+    def test_a_parent_the_pause_misses_leaves_its_children_untouched(self):
+        parent, pwin, run, _ = self.family("running", held=True)
+        self.stub.reply[parent] = "refuse"
+        self.press()
+        self.assertIsNone(self.state())
+        self.assertEqual((self.flag(parent), self.flag(run)), ("", ""))
+        self.assertIn("this pause is over", self.run_script("stop-kids", pwin).stdout)
+        self.assertEqual(self.sent(run), [])
+
+    def test_a_child_whose_parent_shows_a_dialog_is_paused_itself(self):
+        parent, _, run, _ = self.family("needs-input", held=False)
+        self.press()
+        self.assertEqual(self.sent(parent), [])
+        self.assertEqual(self.sent(run), [AP.PAUSE_MSG])
+        self.assertEqual([t["pane_id"] for t in self.state()["targets"]], [run])
+
+    def test_stop_kids_says_which_child_it_could_not_reach(self):
+        _, pwin, run, _ = self.family("running", held=True)
+        self.press()
+        self.stub.reply[run] = "refuse"
+        r = self.run_script("stop-kids", pwin)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAILED", r.stdout)
+
+    def test_a_child_that_misses_the_resume_is_retried_as_its_own(self):
+        parent, _, run, _ = self.family("running", held=True)
+        self.press()
+        self.stub.reply[run] = "refuse"
+        self.press()
+        st = self.state()
+        self.assertEqual(([t["pane_id"] for t in st["targets"]], st["kids"]), ([run], []))
+        self.assertTrue(self.flag(run))
+        self.assertEqual(self.flag(parent), "")
+        del self.stub.reply[run]
+        self.press()
+        self.assertIsNone(self.state())
+        self.assertEqual(len(self.sent(parent)), 2)     # its PAUSE and its RESUME, no more
+
+    def test_a_child_not_back_yet_is_retried_not_lost(self):
+        # Its tab is there but another session answers in it: not closed.
+        parent, _, run, _ = self.family("running", held=True)
+        self.press()
+        st = self.state()
+        st["kids"][0]["session_id"] = "not-back-yet"
+        (self.dir / "state" / "paused.json").write_text(json.dumps(st))
+        self.press()
+        self.assertEqual([t["pane_id"] for t in self.state()["targets"]], [run])
+        self.assertNotIn(AP.RESUME_MSG, self.sent(run))
+
+    def test_after_a_tmux_restart_a_missing_child_is_retried(self):
+        parent, _, run, _ = self.family("running", held=True)
+        self.press()
+        st = self.state()
+        st["paused_at"] = "2020-01-01T00:00:00-05:00"   # before this server
+        (self.dir / "state" / "paused.json").write_text(json.dumps(st))
+        self.t("kill-window", "-t", run)
+        self.press()
+        self.assertEqual([t["pane_id"] for t in self.state()["targets"]], [run])
+
+    def test_a_child_that_started_after_the_press_is_stopped_and_resumed(self):
+        parent, pwin, run, _ = self.family("running", held=True)
+        self.press()
+        late = self.window("running")
+        self.t("set", "-w", "-t", late, "@agent_child", pwin)
+        self.run_script("stop-kids", pwin)
+        self.assertEqual(self.sent(late), [AP.PAUSE_MSG])
+        self.assertTrue(self.flag(late))
+        self.assertEqual([(k["pane_id"], k["parent"], k["root"]) for k in self.state()["kids"]],
+                         [(run, pwin, pwin), (late, pwin, pwin)])
+        self.press()
+        self.assertEqual(self.sent(late)[1:], [AP.RESUME_MSG])
+        self.assertEqual(self.flag(late), "")
         self.assertIsNone(self.state())
 
-    def test_a_parent_with_a_turn_of_its_own_is_paused_with_its_children(self):
-        parent, _, run, ask = self.family("running", held=False)
-        self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), sorted([parent, run]))
-        self.press()
-        self.assertEqual(self.stub.panes(AP.RESUME_MSG), sorted([parent, run]))
+    def test_a_pause_that_ends_while_stop_kids_sends_is_taken_back(self):
+        # The resume (or the void) lands between its last look and the PAUSE.
+        for end, texts, flagged in (("toggle", [AP.PAUSE_MSG, AP.RESUME_MSG], False), ("void", [AP.PAUSE_MSG], True)):
+            with self.subTest(end):
+                parent, pwin, run, _ = self.family("running", held=True)
+                self.press()
+                late = self.window("running")
+                self.t("set", "-w", "-t", late, "@agent_child", pwin)
 
-    def test_a_held_parents_cua_linger_is_not_work(self):
-        # Its turn is over, so the cua tail drives nothing (contract 3.1).
+                def over(args):
+                    if args["pane"] == late and len(self.sent(late)) == 1:
+                        self.stub.on_call = None
+                        self.run_script(end, "")
+                self.stub.on_call = over
+                self.run_script("stop-kids", pwin)
+                self.assertEqual((self.sent(late), bool(self.flag(late))), (texts, flagged))
+                self.assertEqual(self.sent(run)[-1], texts[-1])
+                self.assertIsNone(self.state())
+                for p in (parent, run, late):
+                    self.t("kill-window", "-t", p)
+
+    def test_a_child_paused_as_it_started_gets_the_resume(self):
+        # No session record at the press; a Codex writes its first one later.
+        parent, pwin, run, _ = self.family("running", held=True)
+        self.press()
+        st = self.state()
+        st["kids"][0].update(session_id="", pid=None)
+        (self.dir / "state" / "paused.json").write_text(json.dumps(st))
+        self.run_script("stop-kids", pwin)
+        self.press()
+        self.assertEqual(self.sent(run), [AP.PAUSE_MSG, AP.RESUME_MSG])
+        self.assertIsNone(self.state())
+
+    def test_a_late_grandchild_settled_first_still_belongs_to_the_top(self):
+        # Its own parent started after the press too, and is not saved yet.
+        (top,), win = self.chain("running")
+        self.press()
+        mid, low = self.window("running"), self.window("running")
+        self.t("set", "-w", "-t", mid, "@agent_child", win[top])
+        self.t("set", "-w", "-t", low, "@agent_child", self.wid(mid))
+        self.t("set", "-w", "-t", mid, "@agent_paused", "5")     # told, by a stop-kids still sending
+        self.run_script("stop-kids", self.wid(mid))
+        self.assertEqual([(k["pane_id"], k["root"]) for k in self.state()["kids"]], [(low, win[top])])
+
+    def test_a_late_child_that_refuses_keeps_its_voided_flag(self):
+        parent, pwin, run, _ = self.family("running", held=True)
+        self.press()
+        late = self.window("running")
+        for opt, v in (("@agent_child", pwin), ("@agent_paused", "5"), ("@agent_pause_voided", "6")):
+            self.t("set", "-w", "-t", late, opt, v)
+        self.stub.reply[late] = "refuse"
+        self.run_script("stop-kids", pwin)
+        self.assertEqual(self.flag(late), "5")
+        self.assertTrue(self.t("display", "-p", "-t", late, "#{@agent_pause_voided}"))
+        self.assertEqual([k["pane_id"] for k in self.state()["kids"]], [run])
+
+    def test_a_void_before_stop_kids_still_stops_the_children(self):
+        parent, pwin, run, _ = self.family("running", held=True)
+        self.press()
+        self.run_script("void")
+        self.run_script("stop-kids", pwin)
+        self.assertEqual(self.sent(run), [AP.PAUSE_MSG])
+        self.assertTrue(self.t("display", "-p", "-t", run, "#{@agent_pause_voided}"))
+
+    def test_stop_kids_after_the_resume_sends_nothing(self):
+        _, pwin, run, _ = self.family("running", held=True)
+        self.press()
+        self.press()
+        n = len(self.stub.calls)
+        self.assertIn("this pause is over", self.run_script("stop-kids", pwin).stdout)
+        self.assertEqual(len(self.stub.calls), n)
+
+    def test_a_resume_that_reaches_only_a_child_says_so(self):
         parent, _, run, _ = self.family("running", held=True)
-        self.t("set", "-w", "-t", parent, "@agent_cua", "Safari")
         self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])
+        self.t("kill-window", "-t", parent)
+        self.press()
+        self.assertEqual(self.sent(run), [AP.RESUME_MSG])
+        last = self.last_log()
+        self.assertIn("resumed 1 agent:", last["message"])
 
-    def test_a_held_parent_with_work_of_its_own_out_is_paused_too(self):
-        # Held by busy children AND Claude itself busy since (its own
-        # subagent or workflow): it is a target as well (contract 3.1 (d)).
+    def plan_after(self, change):
+        """(targets, kids) as the PAUSE goes out, after `change` happened
+        under the box."""
+        with unittest.mock.patch.dict(os.environ, self.env, clear=True):
+            box = AP.plan_pause()
+            change()
+            plan = AP.plan_pause([t["window_id"] for t in box.targets + box.unidentified])
+        return [t["pane_id"] for t in plan.targets], [k["pane_id"] for k in plan.kids]
+
+    def test_a_dialog_under_the_box_moves_the_pause_to_the_child(self):
         parent, _, run, _ = self.family("running", held=True)
-        self.t("set", "-w", "-t", parent, "@agent_kind", "claude")
-        self.claude_status(parent, "busy")
-        self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), sorted([parent, run]))
-        why = {t["pane_id"]: t["why"] for t in self.state()["targets"]}
-        self.assertEqual(why[parent], "own background work out")
+        self.assertEqual(self.plan_after(lambda: self.t("set", "-w", "-t", parent, "@agent_state", "needs-input")),
+                         ([run], []))
 
-    def test_an_idle_parent_whose_gear_is_its_busy_children_is_not_paused(self):
-        # Idle with the gear lit, and busy children explain the gear: the
-        # PAUSE goes to them, not to it.
-        parent, _, run, _ = self.family("idle", held=False)
-        self.assertIn("held only by its subagents", self.run_script("dry-run").stdout)
-        self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])
+    def test_a_dialog_answered_under_the_box_keeps_the_child_in(self):
+        parent, _, run, _ = self.family("needs-input", held=False)
+        self.assertEqual(self.plan_after(lambda: self.t("set", "-w", "-t", parent, "@agent_state", "running")),
+                         ([run], []))
 
-    def test_pausing_a_child_alone_touches_no_one_else(self):
-        parent, _, run, _ = self.family("idle", held=False)
-        self.t("set", "-wu", "-t", parent, "@agent_workflow")      # nothing of its own out
+    def test_an_agent_that_starts_under_the_box_is_not_paused(self):
+        a, b = self.window("running"), self.window("idle")
+        self.assertEqual(self.plan_after(lambda: self.t("set", "-w", "-t", b, "@agent_state", "running")), ([a], []))
+
+    def chain(self, *states):
+        """A family, each the next one's parent -> their panes, {pane: window id}."""
+        panes = [self.window(s) for s in states]
+        win = {p: self.wid(p) for p in panes}
+        for up, down in zip(panes, panes[1:]):
+            self.t("set", "-w", "-t", down, "@agent_child", win[up])
+        return panes, win
+
+    def test_a_dialog_in_the_middle_under_the_box_makes_the_grandchild_a_target(self):
+        (top, mid, low), _ = self.chain("running", "idle", "running")
+        self.assertEqual(self.plan_after(lambda: self.t("set", "-w", "-t", mid, "@agent_state", "needs-input")),
+                         ([top, low], []))
+
+    def test_a_dialog_in_the_middle_after_the_press_is_passed_over(self):
+        (top, mid, low), win = self.chain("running", "idle", "running")
         self.press()
-        self.assertEqual(self.stub.panes(AP.PAUSE_MSG), [run])
+        self.t("set", "-w", "-t", mid, "@agent_state", "needs-input")
+        self.run_script("stop-kids", win[top])
+        self.assertEqual((self.sent(mid), self.sent(low)), ([], [AP.PAUSE_MSG]))
+
+    def test_a_grandchild_the_key_told_gets_no_second_pause(self):
+        (top, mid, low), win = self.chain("running", "needs-input", "running")
+        self.press()
+        self.assertEqual([c["pane"] for c in self.stub.calls], [top, low])
+        self.assertIn("none of your subagents", self.run_script("stop-kids", win[top]).stdout)
+        self.assertEqual(len(self.sent(low)), 1)
+
+    def test_not_safe_while_a_child_works_under_a_parent_with_a_dialog(self):
+        # The dialog came right after the PAUSE: the parent stops nobody now.
+        parent, _, run, _ = self.family("running", held=True)
+        self.press()
+        self.t("set", "-w", "-t", parent, "@agent_state", "needs-input")
+        self.assertFalse(has_stopped(self, parent))
+        self.t("set", "-w", "-t", run, "@agent_state", "paused")
+        self.assertTrue(has_stopped(self, parent))
+
+    def test_the_child_of_a_parent_with_no_pane_is_in_the_box(self):
+        parent = self.window("running", agent=False)
+        run = self.window("running")
+        self.t("set", "-w", "-t", run, "@agent_child", self.wid(parent))
+        with unittest.mock.patch.dict(os.environ, self.env, clear=True):
+            box = AP.plan_pause()
+        self.assertEqual(([t["pane_id"] for t in box.targets], box.kids, len(box.unidentified)), ([run], [], 1))
+
+    def test_a_child_its_parent_closed_is_not_waited_for(self):
+        parent, _, run, _ = self.family("running", held=True)
+        self.press()
+        self.t("kill-window", "-t", run)
+        self.press()
+        self.assertEqual(self.stub.panes(AP.RESUME_MSG + AP.RESUME_KIDS_MSG) + self.stub.panes(AP.RESUME_MSG), [parent])
+        self.assertIsNone(self.state())
+
+    def test_a_void_keeps_the_children_paused_and_uncounted(self):
+        parent, _, run, _ = self.family("running", held=True)
+        self.press()
+        self.run_script("void")
+        for p in (parent, run):
+            self.assertTrue(self.flag(p))
+            self.assertTrue(self.t("display", "-p", "-t", p, "#{@agent_pause_voided}"))
+        last = self.last_log()
+        self.assertIn("1 agent stays paused", last["message"])
+
+
+def has_stopped(case, pane):
+    """agent-status's stopped_for_pause for pane, on the test's server."""
+    r = subprocess.run([AGENT_STATUS, "check", pane, "stopped_for_pause"], env=case.env, capture_output=True,
+                       text=True, timeout=30)
+    assert r.returncode in (0, 1), r.stderr
+    return r.returncode == 0
 
 
 @unittest.skipUnless(TMUX, "tmux not installed")
@@ -2060,9 +2308,6 @@ class RateLimits(Harness):
 
     def tick(self):
         return self.limit("limit-tick")
-
-    def wid(self, pane):
-        return self.t("display", "-p", "-t", pane, "#{window_id}")
 
     def opt(self, pane, name):
         return self.t("display", "-p", "-t", pane, "#{%s}" % name)
@@ -2981,15 +3226,6 @@ class Units(unittest.TestCase):
         prog = {"mode": "pause", "targets": [{"pane_id": "%%%d" % i, "result": "sent"} for i in range(1, 6)]}
         self.assertEqual([s for _l, _loc, s in AP.progress_items(prog, stops)],
                          [AP.STOPPED, AP.PAUSING, AP.GONE, AP.UNKNOWN, AP.UNKNOWN])
-        # The toggle's re-check: an error line refuses the press, never guesses.
-        with unittest.mock.patch.object(AP, "agent_status", return_value="0\t1\tturn running\n"
-                                        "2\t\tunknown verdict pausable\n"):
-            with self.assertRaises(AP.StatusUnavailable):
-                AP.still_pausable([{"window_id": "@1"}, {"window_id": "@2"}])
-        with unittest.mock.patch.object(AP, "agent_status", return_value="0\t1\tturn running\n"
-                                        "1\t0\tidle\n2\t\tno such window: @3\n"):
-            kept = AP.still_pausable([{"window_id": "@1"}, {"window_id": "@2"}, {"window_id": "@3"}])
-        self.assertEqual(kept, [{"window_id": "@1"}])
 
     def test_keys(self):
         k = AP.on_key

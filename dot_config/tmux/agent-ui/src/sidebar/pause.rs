@@ -365,8 +365,8 @@ pub fn parse_iso(s: &str) -> Option<f64> {
 }
 
 /// The snapshot's [`Windows`]: the ones still WORKING for the pause (not
-/// the library's `stopped_for_pause` verdict: its turn is open or its own
-/// work is out; asking counts as stopped, a busy child is its own target),
+/// the library's `stopped_for_pause` verdict: its turn is open, its own work
+/// is out or a child it has to stop still works; asking counts as stopped),
 /// every window, by id, the server's start (its first client row's
 /// `#{start_time}`) and where each window lives. From the RAW snapshot
 /// (before the sidebar blanks its spaces' homes). An ended turn's cua

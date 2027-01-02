@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(b(&[], None).limit, None);
         // in_saved_set: trusted paused.json lists the window (and its pane).
         let files = PauseFiles {
-            paused: Some(PausedFile { paused_at: Some(500.0), targets: vec![PausedTarget { window_id: "@1".into(), pane_id: Some("%5".into()) }] }),
+            paused: Some(PausedFile { paused_at: Some(500.0), targets: vec![PausedTarget { window_id: "@1".into(), pane_id: Some("%5".into()) }], kids: vec![] }),
             ..PauseFiles::default()
         };
         let row = |st: &str| {

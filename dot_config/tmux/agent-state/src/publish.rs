@@ -944,7 +944,7 @@ mod tests {
 
     #[test]
     fn pause_phases() {
-        let pf = PausedFile { paused_at: Some(1000.0), targets: vec![PausedTarget { window_id: "@1".into(), pane_id: None }] };
+        let pf = PausedFile { paused_at: Some(1000.0), targets: vec![PausedTarget { window_id: "@1".into(), pane_id: None }], kids: vec![] };
         let press = ProgressFile { press: "x".into(), mode: "resume".into(), done: false, mtime: Some(1.0) };
         assert_eq!(pause_phase(Some(&press), Some(&pf), 1, 0, None), "resuming");
         let press = ProgressFile { mode: "pause".into(), ..press };

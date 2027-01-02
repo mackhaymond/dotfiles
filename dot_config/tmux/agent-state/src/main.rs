@@ -30,7 +30,7 @@ const USAGE: &str = "usage: agent-status [-L NAME | -S PATH] [-v] COMMAND
   publish [-v]
   serve
 TARGET: @N, %N, SESSION:INDEX or . ($TMUX_PANE's window)
-VERDICT: working pausable stopped_for_pause safe_to_close family_busy busy returned final_for_spawn dialog asleep
+VERDICT: working pausable paused_by_parent stopped_for_pause safe_to_close family_busy busy returned final_for_spawn dialog asleep
 EXIT: 0 ok/true, 1 false/no record, 2 error (tmux unreachable, usage), 3 no such window";
 
 /// Exit code (and `batch` CODE) for a target that names no window (section 4).

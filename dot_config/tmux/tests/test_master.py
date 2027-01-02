@@ -31,6 +31,7 @@ import termios
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 
 HERE = Path(__file__).resolve().parents[1]
@@ -908,8 +909,14 @@ class Master(unittest.TestCase):
                             "session_name": s, "location": f"{s}:1.1", "pane_current_command": "claude",
                             "agent_state": "running", "agent_kind": "claude", "pane_active": "1", "pane_pid": "1"}
         panes = {"%1": row("1", "main"), "%2": row("2", "master")}
-        found = m.scan(panes, {}, {"@1": (True, "running"), "@2": (True, "running")})
-        self.assertEqual([t["window_id"] for part in found for t in part], ["@1"])
+        rec = {"family": {"parent": None}, "v": {"pausable": {"value": True, "why": "running"},
+                                                 "paused_by_parent": {"value": False, "why": ""}}}
+        with mock.patch.object(m, "list_panes", return_value=panes), \
+                mock.patch.object(m, "agent_records", return_value={}), \
+                mock.patch.object(m, "status_agents", return_value={"@1": rec, "@2": rec}):
+            plan = m.plan_pause()
+        self.assertEqual([t["window_id"] for t in plan.targets], ["@1"])
+        self.assertEqual(plan.idle + plan.unidentified, [])
 
     # -- it stays ------------------------------------------------------------
     def test_every_guarded_key_refuses(self):

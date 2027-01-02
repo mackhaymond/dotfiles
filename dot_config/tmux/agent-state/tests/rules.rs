@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 use agent_state::family::{kids_of, Graph, MAX_DEPTH};
+use agent_state::files::{parse_paused, PauseFiles};
 use agent_state::harness::{self, HarnessRec};
 use agent_state::input::WindowRow;
 use agent_state::record::{Ask, AskKind, AskRaised, Asleep, HarnessInfo, Kids, Limit, Record, TurnState};
@@ -285,7 +286,9 @@ fn fam(bs: Vec<B>) -> HashMap<String, Record> {
         done.insert(w, rec);
     }
     assert_eq!(done.len(), bs.len(), "every window gets a record");
-    done
+    let mut recs: Vec<Record> = done.into_values().collect();
+    verdict::family_pause(&mut recs);
+    recs.into_iter().map(|r| (r.window_id.clone(), r)).collect()
 }
 
 /// Assert `(name, value)` pairs by the CLI's text form (`by_name`: booleans
@@ -471,9 +474,10 @@ fn table_08_held_parent_kid_running() {
     let (p, c) = (&m["@1"], &m["@2"]);
     assert_eq!((p.kids.total, p.kids.running), (1, 1));
     assert!(!p.work.own);
-    ck("8P", p, &[("show", "working"), ("working", "1"), ("pausable", "0"), ("family_busy", "1"), ("glyph", "gear")]);
-    assert_eq!(p.v.pausable.why, "held only by its subagents (they are paused instead)");
-    ck("8C", c, &[("pausable", "1"), ("busy", "run"), ("returned", "")]);
+    ck("8P", p, &[("show", "working"), ("working", "1"), ("pausable", "1"), ("stopped_for_pause", "0"), ("family_busy", "1"), ("glyph", "gear")]);
+    assert_eq!(p.v.pausable.why, "1 subagent to stop");
+    ck("8C", c, &[("pausable", "0"), ("paused_by_parent", "1"), ("busy", "run"), ("returned", "")]);
+    assert_eq!((c.v.pausable.why.as_str(), c.v.paused_by_parent.why.as_str()), ("its parent stops it", "turn running"));
     assert_eq!(c.family.parent.as_deref(), Some("@1"));
     assert_eq!(c.family.root, "@1");
     assert_eq!(p.family.children, vec!["@2".to_string()]);
@@ -516,7 +520,7 @@ fn table_11_unheld_idle_gear_parent() {
         win("@1", "idle").gear().h("idle", 400_000, false),
         win("@2", "running").ts(500).open().parent("@1"),
     ]);
-    ck("11P", &m["@1"], &[("show", "working"), ("working", "1"), ("pausable", "0")]);
+    ck("11P", &m["@1"], &[("show", "working"), ("working", "1"), ("pausable", "1")]);
 }
 
 #[test]
@@ -909,10 +913,86 @@ fn rule_c_blocked_stop() {
 }
 
 #[test]
-fn rule_d_held_parent_kids_pausable_not_parent() {
+fn rule_d_a_parent_stops_its_kids() {
     let m = fam(vec![held_parent("idle"), win("@2", "running").open().parent("@1")]);
-    ck("3.1 d parent", &m["@1"], &[("working", "1"), ("glyph", "gear"), ("pausable", "0")]);
-    ck("3.1 d kid", &m["@2"], &[("pausable", "1")]);
+    ck("3.1 d parent", &m["@1"], &[("working", "1"), ("glyph", "gear"), ("pausable", "1"), ("paused_by_parent", "0")]);
+    ck("3.1 d kid", &m["@2"], &[("pausable", "0"), ("paused_by_parent", "1")]);
+}
+
+#[test]
+fn rule_d_only_the_top_of_a_family_is_the_keys() {
+    // A grandchild works, nobody above it does: the top is told, and each
+    // level stops the next.
+    let m = fam(vec![win("@1", "idle"), win("@2", "idle").parent("@1"), win("@3", "running").ts(500).open().parent("@2")]);
+    ck("top", &m["@1"], &[("pausable", "1"), ("paused_by_parent", "0"), ("stopped_for_pause", "0")]);
+    ck("middle", &m["@2"], &[("pausable", "0"), ("paused_by_parent", "1"), ("stopped_for_pause", "0")]);
+    ck("bottom", &m["@3"], &[("pausable", "0"), ("paused_by_parent", "1")]);
+}
+
+#[test]
+fn rule_d_a_parent_that_gets_no_pause_leaves_its_kid_to_the_key() {
+    // A dialog, a usage limit, asleep: nobody there to stop the kid.
+    let gate = win("@1", "needs-input").ts(100).tid("t1").open().ask(AskKind::Perm, AskRaised::Gate, false);
+    let kid = || win("@2", "running").ts(500).open().parent("@1");
+    let m = fam(vec![gate, kid()]);
+    ck("gate parent", &m["@1"], &[("pausable", "0")]);
+    ck("gate kid", &m["@2"], &[("pausable", "1"), ("paused_by_parent", "0")]);
+    let row = |id: &str, o: &[(&str, &str)]| prow(id, o);
+    let busy = || row("@2", &[("@agent_state", "running"), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_parent", "@1")]);
+    let limited = row("@1", &[("@agent_state", "paused"), ("@agent_kind", "codex"), ("@agent_limit", "500 seven_day 300"), ("@agent_paused", "300")]);
+    let m = derive_map(vec![limited, busy()], &[]);
+    ck("limited parent", &m["@1"], &[("pausable", "0")]);
+    ck("limited kid", &m["@2"], &[("pausable", "1"), ("paused_by_parent", "0")]);
+}
+
+#[test]
+fn rule_d_a_parent_has_stopped_once_no_kid_runs() {
+    // An asking kid has nothing to stop; a parent over only such kids is no target.
+    let asking = win("@2", "needs-input").ts(500).open().ask(AskKind::Perm, AskRaised::Gate, false).parent("@1");
+    let m = fam(vec![win("@1", "idle"), asking]);
+    ck("asking kid", &m["@1"], &[("pausable", "0"), ("stopped_for_pause", "1")]);
+    assert_eq!(m["@1"].v.pausable.why, "its subagents have nothing it could stop");
+    // Nor at depth: the one between is busy only through the asking one.
+    let m = fam(vec![
+        win("@1", "idle"),
+        win("@2", "idle").parent("@1"),
+        win("@3", "needs-input").ts(500).open().ask(AskKind::Perm, AskRaised::Gate, false).parent("@2"),
+    ]);
+    for w in ["@1", "@2"] {
+        ck("over an asking grandkid", &m[w], &[("pausable", "0"), ("paused_by_parent", "0"), ("stopped_for_pause", "1")]);
+    }
+}
+
+#[test]
+fn rule_d_work_under_an_agent_with_a_dialog_is_the_keys() {
+    let gate = win("@2", "needs-input").ts(500).open().ask(AskKind::Perm, AskRaised::Gate, false).parent("@1");
+    let m = fam(vec![win("@1", "idle"), gate, win("@3", "running").ts(500).open().parent("@2")]);
+    ck("top", &m["@1"], &[("pausable", "0"), ("stopped_for_pause", "1")]);
+    ck("gate", &m["@2"], &[("pausable", "0"), ("paused_by_parent", "0"), ("stopped_for_pause", "1")]);
+    ck("below", &m["@3"], &[("pausable", "1"), ("paused_by_parent", "0")]);
+}
+
+#[test]
+fn rule_d_a_kid_that_raised_its_ask_and_works_on_is_not_stopped() {
+    let kid = win("@2", "running").ts(500).open().ask(AskKind::Perm, AskRaised::NeedsYou, false).parent("@1");
+    let m = fam(vec![win("@1", "idle"), kid]);
+    ck("raised kid", &m["@2"], &[("busy", "ask"), ("paused_by_parent", "1"), ("stopped_for_pause", "0")]);
+    ck("its parent", &m["@1"], &[("pausable", "1"), ("stopped_for_pause", "0")]);
+}
+
+#[test]
+fn rule_d_a_kid_just_started_is_its_parents_to_stop() {
+    let m = fam(vec![win("@1", "idle"), win("@2", "").parent("@1").kid_since(NOW - 5)]);
+    ck("starting", &m["@2"], &[("busy", "starting"), ("pausable", "0"), ("paused_by_parent", "1"), ("stopped_for_pause", "0")]);
+    assert_eq!(m["@2"].v.paused_by_parent.why, "just started");
+    ck("its parent", &m["@1"], &[("pausable", "1"), ("stopped_for_pause", "0")]);
+}
+
+#[test]
+fn rule_d_a_parent_loop_has_no_top_so_each_is_the_keys() {
+    let m = fam(vec![win("@1", "running").ts(1).open().parent("@2"), win("@2", "running").ts(1).open().parent("@1")]);
+    ck("loop 1", &m["@1"], &[("pausable", "1"), ("paused_by_parent", "0")]);
+    ck("loop 2", &m["@2"], &[("pausable", "1"), ("paused_by_parent", "0")]);
 }
 
 #[test]
@@ -1547,6 +1627,27 @@ fn pipeline_limit_cua_failed_shell() {
 }
 
 #[test]
+fn pipeline_a_saved_subagent_at_work_holds_its_target() {
+    // The parent got a dialog right after the PAUSE: it stops nobody now, but
+    // the pause is not over while the subagent it was to stop works.
+    let gate = || prow("@1", &[("@agent_state", "needs-input"), ("@agent_kind", "codex"), ("@agent_turn_start", "100"), ("@agent_detail_kind", "perm"), ("@agent_ask_from", "main"), ("@agent_since", "900"), ("start_time", "400")]);
+    let kid = |state: &'static str| prow("@2", &[("@agent_state", state), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_parent", "@1"), ("start_time", "400")]);
+    let files = |at: f64, root: &str| PauseFiles {
+        paused: parse_paused(&format!(r#"{{"paused_at":{at},"targets":[{{"window_id":"@1"}}],"kids":[{{"window_id":"@2","root":"{root}"}}]}}"#)),
+        ..PauseFiles::default()
+    };
+    let start = 400.0;
+    let run = |state, f: PauseFiles| verdict::derive(&[gate(), kid(state)], &[], &f, NOW).into_iter().find(|r| r.window_id == "@1").unwrap();
+    let held = run("running", files(start, "@1"));
+    ck("held", &held, &[("stopped_for_pause", "0"), ("pausable", "0"), ("dialog", "1")]);
+    assert_eq!(held.v.stopped_for_pause.why, "1 subagent still working");
+    ck("the subagent stopped", &run("paused", files(start, "@1")), &[("stopped_for_pause", "1")]);
+    ck("another target's", &run("running", files(start, "@9")), &[("stopped_for_pause", "1")]);
+    ck("no pause", &run("running", PauseFiles::default()), &[("stopped_for_pause", "1")]);
+    ck("another server's pause", &run("running", files(start - 1.0, "@1")), &[("stopped_for_pause", "1")]);
+}
+
+#[test]
 fn pipeline_families() {
     let p = |extra: &[(&'static str, &'static str)]| {
         let mut v = vec![
@@ -1563,8 +1664,8 @@ fn pipeline_families() {
     };
     // 8: held parent, kid running.
     let m = derive_map(vec![p(&[]), prow("@2", &[("@agent_state", "running"), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_parent", "@1")])], &[]);
-    ck("p8P", &m["@1"], &[("show", "working"), ("pausable", "0"), ("family_busy", "1")]);
-    ck("p8C", &m["@2"], &[("pausable", "1")]);
+    ck("p8P", &m["@1"], &[("show", "working"), ("pausable", "1"), ("family_busy", "1")]);
+    ck("p8C", &m["@2"], &[("pausable", "0"), ("paused_by_parent", "1")]);
     // 10: all kids paused.
     let m = derive_map(
         vec![p(&[]), prow("@2", &[("@agent_state", "paused"), ("@agent_kind", "codex"), ("@agent_turn_start", "500"), ("@agent_turn_end", "600 - paused"), ("@agent_parent", "@1")])],

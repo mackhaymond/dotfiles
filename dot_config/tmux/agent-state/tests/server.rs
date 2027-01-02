@@ -423,8 +423,8 @@ fn cli_queries() {
     expect("5", &row("turnover"), &[("show", "working"), ("pausable", "1"), ("returned", "")]);
     expect("12", &row("gate"), &[("show", "needs-you"), ("loud", "1"), ("working", "1"), ("pausable", "0"), ("safe_to_close", "0"), ("busy", "ask"), ("returned", "1"), ("final_for_spawn", "needs-input")]);
     expect("21", &row("flagdone"), &[("show", "paused"), ("returned", ""), ("safe_to_close", "0")]);
-    expect("8 P", &row("parent"), &[("show", "working"), ("pausable", "0"), ("family_busy", "1")]);
-    expect("8 C", &row("child"), &[("show", "working"), ("pausable", "1"), ("family_busy", "0"), ("returned", "")]);
+    expect("8 P", &row("parent"), &[("show", "working"), ("pausable", "1"), ("family_busy", "1")]);
+    expect("8 C", &row("child"), &[("show", "working"), ("pausable", "0"), ("family_busy", "0"), ("returned", "")]);
     expect("16", &row("seengate"), &[("show", "needs-you"), ("loud", "0"), ("busy", "ask"), ("returned", "1")]);
     expect("18", &row("cuatail"), &[("show", "done"), ("loud", "1"), ("pausable", "0"), ("safe_to_close", "1"), ("returned", "2"), ("final_for_spawn", "done")]);
     let (rc, all, _) = s.run(&["list", "--all"]);
