@@ -136,6 +136,9 @@ class AgentWake(unittest.TestCase):
         self.assertEqual(self.added("ask", "d", "is it landed?"),
                          {"on": {"kind": "ask", "pane": "d", "ask": "is it landed?"}})
         self.assertEqual(self.added("signal", "nightly"), {"on": {"kind": "signal", "name": "nightly"}})
+        self.assertEqual(self.added("signal", "mail", "--standby"),
+                         {"on": {"kind": "signal", "name": "mail", "standby": True}})
+        self.assertEqual(self.added("pty", "see", "--standby"), {"on": {"kind": "pty", "pty": "see", "standby": True}})
 
     def test_add_for_and_at_are_epoch_ms(self):
         body = self.added("signal", "nightly", "--for", "1h30m")
@@ -193,7 +196,8 @@ class AgentWake(unittest.TestCase):
                      ("add", "build", "x") + then, ("add", "ask", "d") + then, ("add", "agent", "d", "what") + then,
                      ("add", "agent", "d", "--until", "x") + then, ("add", "at", "20m", "--for", "1h") + then,
                      ("add", "at", "soon") + then, ("add", "at", "2020-01-01T00:00") + then,
-                     ("add", "signal", "x", "--for", "20") + then):
+                     ("add", "signal", "x", "--for", "20") + then, ("add", "agent", "d", "--standby") + then,
+                     ("add", "at", "20m", "--standby") + then):
             with self.subTest(args=args):
                 self.refused(2, *args)
 

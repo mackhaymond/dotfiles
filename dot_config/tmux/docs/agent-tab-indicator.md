@@ -3026,6 +3026,21 @@ A Stop with nothing queued and nothing held is finished at once, as before.
 Tests: `agent-state/tests/rules.rs` `pipeline_stop_settle_no_false_done`,
 `tests/test_stop_settle.py`.
 
+### A tab that only waits for Mack is finished (2027-01-02)
+
+Tab E showed `working` for three hours with nothing running on its side: a
+script of its own followed a log until Mack had opened a chat on his phone,
+and its open wake on that pty (tmux-mcp's `docs/wakes.md`) held every Stop. A
+wake can now say so, `standby: true`: agent-bg-pending counts neither it nor
+its pty's command, so the Stop finishes the tab like any other (`done`, its
+reply as the detail) and the wake still starts the next turn. An open wake
+without it, a busy pty, a subagent or a busy child holds the tab as before.
+Nothing here or in the notch knows of standby: the rule is agent-bg-pending's
+alone (STANDBY WAKES in its header). The sleep sweep still refuses such a tab
+while its pty runs (`agent-refresh.sh` asks `ptys_pending` itself), since a
+slept tab's ptys are reaped; a standby signal does not keep it awake, and its
+wake wakes it.
+
 ### The settle verdict: `@agent_settle` (2026-12-09)
 
 Every agent ends a finished piece of work with one bold line

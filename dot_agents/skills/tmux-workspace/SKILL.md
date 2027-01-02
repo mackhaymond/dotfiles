@@ -383,7 +383,9 @@ Hidden-ness of a session: `tmux display -p -t '=stash' '#{@space_hidden}'`
 from it, don't message and hope, and don't poll: the tmux MCP's `wake_me` with
 `{"kind": "agent", "pane": "d"}` (it finishes) or `{"kind": "ask", "pane": "d",
 "ask": "…"}` (it gets the question and answers it with `wake_done`), then end
-your turn. `wakes` lists what you wait for and what you owe. In a script:
+your turn. `wakes` lists what you wait for and what you owe. A wait that only
+Mack or an outside event can end (kinds `pty`, `signal`) gets `"standby": true`:
+the tab then reads finished, not working. In a script:
 `agent-wake`.
 
 ## How Mack drives it (tell them which key to press)

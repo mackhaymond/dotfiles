@@ -6,10 +6,10 @@ not over yet: when that happens, fails or runs out of time, tmux-mcp starts
 the agent's turn again (its docs/wakes.md has the whole of it).
 
   agent-wake fire NAME [TEXT] [--failed]
-  agent-wake add pty NAME     --then "..." [--until REGEX] [--for DURATION]
+  agent-wake add pty NAME     --then "..." [--until REGEX] [--for DURATION] [--standby]
   agent-wake add agent PANE   --then "..." [--for DURATION]
   agent-wake add ask PANE "WHAT" --then "..." [--for DURATION]
-  agent-wake add signal NAME  --then "..." [--for DURATION]
+  agent-wake add signal NAME  --then "..." [--for DURATION] [--standby]
   agent-wake add at TIME      --then "..."
   agent-wake list [--json]
   agent-wake done ID [TEXT] [--failed]
@@ -26,6 +26,8 @@ the agent's turn again (its docs/wakes.md has the whole of it).
   DURATION  90s, 20m, 2h, 1h30m, 1d
   TIME      a DURATION from now, 15:30 or 3:30pm (the next one), or
             2027-01-02T09:00 (local unless it says a zone)
+  --standby nothing is at work until then: it waits for Mack, or for an event
+            outside. The tab reads finished meanwhile, not working
   --failed  it is over, but it went wrong
   --json    print the wakes as the server sent them
 
@@ -41,8 +43,8 @@ from this process: never an argument, never printed. Every answer is
   fire    {name, text?, failed}
   add     {pane, on, then, deadline?}, `on` being a WakeOn of tmux-mcp's
           src/wakes/types.ts less what only the server knows:
-          {kind: "pty", pty, until?} | {kind: "agent", pane} |
-          {kind: "ask", pane, ask} | {kind: "signal", name} | {kind: "time", at}
+          {kind: "pty", pty, until?, standby?} | {kind: "agent", pane} |
+          {kind: "ask", pane, ask} | {kind: "signal", name, standby?} | {kind: "time", at}
   list    {pane}
   done    {pane, id, text?, failed}
   cancel  {pane, id, why}
@@ -135,13 +137,14 @@ def need(p, value, what):
 
 def add_body(argv):
     p = parser("add", 'pty NAME|agent PANE|ask PANE "WHAT"|signal NAME|at TIME --then "..." '
-                      "[--until REGEX] [--for DURATION]")
+                      "[--until REGEX] [--for DURATION] [--standby]")
     p.add_argument("kind", choices=("pty", "agent", "ask", "signal", "at"))
     p.add_argument("target")
     p.add_argument("what", nargs="?")
     p.add_argument("--then", required=True)
     p.add_argument("--until")
     p.add_argument("--for", dest="how_long")
+    p.add_argument("--standby", action="store_true")
     a = parse(p, argv)
     need(p, a.target, "what to wait for")
     need(p, a.then, "--then")
@@ -151,6 +154,8 @@ def add_body(argv):
         p.error("unexpected argument %r" % a.what)
     if a.until is not None and a.kind != "pty":
         p.error("--until is for a pty only")
+    if a.standby and a.kind not in ("pty", "signal"):
+        p.error("--standby is for a pty or a signal only")
     if a.how_long is not None and a.kind == "at":
         p.error("--for does not go with a time")
     now = time.time()
@@ -167,6 +172,8 @@ def add_body(argv):
             on["ask"] = a.what
         if a.until is not None:
             on["until"] = need(p, a.until, "--until")
+        if a.standby:
+            on["standby"] = True
     body = {"on": on, "then": a.then}
     if a.how_long is not None:
         span = seconds(a.how_long)

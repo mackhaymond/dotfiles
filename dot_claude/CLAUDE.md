@@ -153,6 +153,13 @@ they name a space, shell, agent, letter, parked tab or NEEDS YOU.
   - `signal`: any script says so with `agent-wake fire NAME ["text"]`
     (`--failed` if it went wrong). `time`: the clock.
 
+  An open wake keeps your tab at "working". **If only Mack or an outside event
+  can end the wait** (a `pty` or `signal`: a script that watches for him to
+  open an app, a tunnel), add `standby: true`: the tab reads finished and the
+  wake still comes. Say in your last message what you wait for, and mark the
+  item `waiting`. Never on a build, a test run or other work under way. Start
+  a tunnel or server with `persist: true`.
+
   A wake always comes: on success, failure, a closed tab, or its deadline
   (`within`). `wakes` lists yours and cancels one. Asked something (`[ask
   w-…]`)? Answer with `wake_done`; ending your turn is not an answer.
