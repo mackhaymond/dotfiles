@@ -41,8 +41,8 @@ JQ = shutil.which("jq")
 BUN = shutil.which("bun")
 AGENT_STATUS = os.environ.get("AGENT_STATUS_BIN") or os.path.expanduser(
     "~/.cache/agent-state/target/release/agent-status")
-SCRIPTS = ("master.sh", "master-guard.sh", "nav.sh", "closed-tabs.sh", "tab-busy-lib.sh", "kept.sh", "stash.sh", "settle.sh",
-           "stash-root-keys.conf", "agent-jump.sh", "agent-tab-indicator.sh", "agent-core-lib.sh",
+SCRIPTS = ("master.sh", "master-guard.sh", "master-shell.sh", "nav.sh", "closed-tabs.sh", "tab-busy-lib.sh", "kept.sh",
+           "stash.sh", "settle.sh", "stash-root-keys.conf", "agent-jump.sh", "agent-tab-indicator.sh", "agent-core-lib.sh",
            "agent-session-lib.sh", "agent-topic-drift.awk", "inbox-view-lib.sh", "inbox-nav.sh")
 COLS, ROWS = 120, 30
 META_W = b"\x1bw"
@@ -141,6 +141,7 @@ class Master(unittest.TestCase):
             (bin_ / "agent-status").symlink_to(AGENT_STATUS)
         (self.home / ".claude" / "settings.json").write_text(json.dumps({
             "theme": "dark", "editorMode": "vim", "model": "opus",
+            "autoMode": {"environment": ["$defaults", "his Mac"], "allow": ["his site"], "classifyAllShell": True},
             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "touch $HOME/HIS-HOOK-RAN"}]}]},
             "permissions": {"allow": ["Bash(git:*)"], "deny": ["Read(~/closed/**)", "mcp__closed"]}}))
         self.env = {k: v for k, v in os.environ.items()
@@ -545,7 +546,7 @@ class Master(unittest.TestCase):
         self.up()
         [argv] = self.launches()
         arg = lambda f: argv[argv.index(f) + 1]
-        self.assertEqual(arg("--tools"), "Read,Grep,Glob,Agent")
+        self.assertEqual(arg("--tools"), "Read,Grep,Glob,Agent,WebSearch,WebFetch")
         self.assertEqual(arg("--setting-sources"), "")
         for flag in ("--strict-mcp-config", "--no-chrome"):
             self.assertIn(flag, argv)
@@ -553,12 +554,15 @@ class Master(unittest.TestCase):
         self.assertEqual(argv[argv.index("--mcp-config") + 2], "--no-chrome")
         given = json.loads(Path(arg("--settings")).read_text())
         mine = json.loads((HERE / "master/settings.json").read_text())
-        # His look and his denials; none of his hooks, allows or model.
+        # His look, his denials and what he told auto mode; none of his hooks, allows or model.
+        self.assertEqual(given["autoMode"], {"environment": ["$defaults", "his Mac", *mine["autoMode"]["environment"][1:]],
+                                             "allow": ["his site"], "classifyAllShell": True, "soft_deny": mine["autoMode"]["soft_deny"]})
         self.assertEqual((given["theme"], given["editorMode"]), ("dark", "vim"))
         self.assertEqual(given["hooks"], mine["hooks"])
         self.assertEqual(given["permissions"]["allow"], mine["permissions"]["allow"])
         self.assertEqual(given["env"].keys() - {"CLAUDE_CODE_TMUX_TRUECOLOR"}, mine["env"].keys())
-        self.assertFalse({"model", "enabledPlugins"} & given.keys())
+        self.assertNotIn("model", given)
+        self.assertEqual(given["enabledPlugins"], {"harness-guards@harness": True})     # his rules for mail and the house
         self.assertEqual(set(given["permissions"]["deny"]),
                          set(mine["permissions"]["deny"]) | {"Read(~/closed/**)", "mcp__closed"})
         for f in ("--mcp-config", "--append-system-prompt-file"):
@@ -570,21 +574,24 @@ class Master(unittest.TestCase):
         reads = {"Read", "Grep", "Glob", "Agent", "mcp__tmux__list_panes", "mcp__tmux__read_pane",
                  "mcp__tmux__whoami", "mcp__tmux__find_turns"}
         hands = {f"mcp__hands__{t}" for t in ("tell", "stop", "start", "adopt", "detach", "tab")}
-        self.assertEqual(set(allow), reads | hands)
-        self.assertEqual(s["permissions"]["defaultMode"], "dontAsk")
+        # The shell and the web's pages are on no list: an allow would keep auto mode from looking at them.
+        asked = {"mcp__pty__run", "WebFetch"}
+        self.assertEqual(set(allow), reads | hands | {"WebSearch", "mcp__pty__read_pty"})
+        self.assertEqual(s["permissions"]["defaultMode"], "auto")
+        self.assertFalse(asked & set(deny))
         # No other Claude session gets a word in, from this Mac or through claude.ai.
         self.assertEqual([s[k] for k in ("crossSessionInbound", "isolatePeerMachines", "disableRemoteControl")],
                          ["refuse", True, True])
         for tool in ("Bash", "Edit", "Write", "mcp__tmux__message_agent", "mcp__tmux__send_keys",
+                     "mcp__tmux__wake_me", "mcp__pty__send_keys", "mcp__pty__spawn_pty",
                      "Read(~/.local/state/tmux-mcp/**)",
                      "mcp__hands__answer", "mcp__easel", "mcp__computer-use"):
             self.assertIn(tool, deny)
-        guard, agents, paths, _ = s["hooks"]["PreToolUse"]
-        self.assertEqual(paths["matcher"], "Read|Grep|Glob")
-        for tool in reads | hands | {"Task", "mcp__kite__tell", "mcp__kite__cancel_order"}:
+        guard, agents, *_ = s["hooks"]["PreToolUse"]
+        for tool in set(allow) | asked | {"Task", "mcp__kite__tell", "mcp__kite__cancel_order"}:
             self.assertIsNone(re.search(guard["matcher"], tool), tool)
         for tool in ("Bash", "Write", "mcp__tmux__message_agent", "mcp__tmux__list_panes_x", "ReadX", "mcp__new__x",
-                     "mcp__hands__answer", "mcp__hands__tell_x", "mcp__kite__", "mcp__kitex__tell"):
+                     "mcp__pty__send_keys", "mcp__pty__run_x", "mcp__hands__answer", "mcp__hands__tell_x", "mcp__kite__", "mcp__kitex__tell"):
             self.assertIsNotNone(re.search(guard["matcher"], tool), tool)
         run = lambda cmd, p: subprocess.run(["sh", "-c", cmd], input=json.dumps(p), capture_output=True, text=True)
         self.assertEqual(run(guard["hooks"][0]["command"], {}).returncode, 2)
@@ -592,7 +599,61 @@ class Master(unittest.TestCase):
         self.assertEqual(run(cmd, {"tool_input": {"prompt": "x"}}).returncode, 0)
         for where in ("worktree", "remote"):
             self.assertEqual(run(cmd, {"tool_input": {"isolation": where}}).returncode, 2)
-        self.assertLess(len((HERE / "master/instructions.md").read_text().splitlines()), 70)
+        self.assertLess(len((HERE / "master/instructions.md").read_text().splitlines()), 190)
+
+    def its_hook(self, matcher):
+        """The command of the PreToolUse hook that master/settings.json has under this matcher (the first, if more)."""
+        groups = json.loads((HERE / "master/settings.json").read_text())["hooks"]["PreToolUse"]
+        return next(g["hooks"][0]["command"] for g in groups if g["matcher"] == matcher)
+
+    LOOKED = (0, '"Read-only command LOOKS')
+
+    def shell(self, command, **more):
+        """(exit, stdout) of the shell's hook for a command, with a stand-in for the hook that knows a look."""
+        looks = self.home / ".claude/hooks/pty-read-only.ts"
+        looks.parent.mkdir(exist_ok=True)
+        looks.write_text("""
+const { command } = (await Bun.stdin.json()).tool_input;
+if (/^(ls|cat|cd|ps|tmux|grep|find)/.test(command)) console.log('"Read-only command LOOKS');
+if (command.startsWith("rmk")) console.log('"reMarkable');
+""")
+        p = {"hook_event_name": "PreToolUse", "tool_name": "mcp__pty__run", "tool_input": {"command": command}, **more}
+        r = subprocess.run(["sh", "-c", self.its_hook("mcp__pty__run")], input=json.dumps(p), capture_output=True, text=True, env=self.env)
+        return r.returncode, r.stdout.strip()
+
+    def test_its_shell_looks_freely_and_does_more_only_with_a_permit(self):
+        self.hands(exit=0)      # the gateway: a turn that he typed
+        self.assertEqual([self.shell(c) for c in ("ls", "rm x", "rmk put x.pdf")], [self.LOOKED, (0, ""), (0, "")])
+        self.assertEqual([self.shell(c, agent_id="a") for c in ("ls", "rm x")], [self.LOOKED, (2, "")])
+        for no in (2, 1):       # one that he spoke; no gateway
+            self.hands(exit=no)
+            self.assertEqual([self.shell(c) for c in ("ls", "rm x", "cat a/us*")], [self.LOOKED, (2, ""), (2, "")])
+
+    def test_a_look_in_its_shell_names_what_it_reads(self):
+        self.hands(exit=0)
+        # A subagent gets no permit, so 2 is "no plain look".
+        for why, commands in {
+            "a closed name, however it is spelled": (
+                "cat ~/.local/state/tmux-mcp/x", "cat a/tmux-m''cp/x", "cat a/TMUX-MCP/x", "cat a/user\\-token", "cat /.vol/1/2",
+                "cat a/user-to\\\nken", 'cat "a/user-to\\\nken"', "cat a/u\u017fer-token"),
+            "a name that the shell makes up": (
+                "cat a/us*", "cat a/us?r", "cat a/[u]x", "cat a/{u,v}", "cat a/(u|v)", "cat $X", 'cat "$X"', "cat `x`", "cat !!:s/_/-/",
+                "cd tmux-pty-mcp && cd pty- ''"),
+            "quotes that only seem to be around it": ("""cat "a'" b* "'" """, "cat a # '\ncat b* # '"),
+            "a search through a folder": (
+                "grep -rh . a", "grep -1r x a", "grep --recurs . a", "grep -d recurse . a", 'grep -E "a|." -r a', "grep '' -''r a",
+                "git grep --no-index x a", "git diff a b", "git -C ~ diff a b", "diff -r a b", "ls; rg x"),
+            "a program that gets or builds the name by itself": (
+                'find a -name "user-toke?" -print0 | sort --files0-from=/dev/stdin', """cat a | awk 'BEGIN{ARGV[1]="us" "er"}1'""",
+                "echo x | sed -n -f - a", "ls a | xargs cat", "tmux list-windows -F '#(cat a)'",
+                "tmux display-message -p '#%(cat a)'", "tmux list-sessions -F '#{E:#{a:35}(cat a)}'", "tmux list-windows -F '#{version}##{x}'", "ls\ncat2 a", "X=1 cat a"),
+        }.items():
+            for c in commands:
+                self.assertEqual(self.shell(c, agent_id="a"), (2, ""), (why, c))
+        for c in ("tmux list-windows -a -F '#{window_id} $x | y'", 'tmux list-windows -F "#{window_id}*"', "ps -Aro pid,pcpu,command | head -15 | cut -c1-220",
+                  "grep -n 'a*|b' b", "cat a 2>&1 | head -5; ls b", "find a -name '*.log' 2>/dev/null", "cd ~/a && git log --oneline -5",
+                  "grep -A3 x a | sort -n", "cat a | sed -n '1,20p'", "ls a && echo '---' && git -C ~/a status --short"):
+            self.assertEqual(self.shell(c, agent_id="a"), self.LOOKED, c)
 
     def test_a_closed_file_is_closed_however_it_is_spelled(self):
         self.up()
@@ -602,7 +663,7 @@ class Master(unittest.TestCase):
             (d / "token").write_text("x")
         (self.home / "link").symlink_to(closed)
         (self.home / "master" / "way").symlink_to(closed / "token")
-        cmd = json.loads((HERE / "master/settings.json").read_text())["hooks"]["PreToolUse"][2]["hooks"][0]["command"]
+        cmd = self.its_hook("Read|Grep|Glob")
 
         def asked(tool, **inp):
             p = {"tool_name": tool, "cwd": str(self.home / "master"), "tool_input": inp}
@@ -749,7 +810,7 @@ class Master(unittest.TestCase):
         d = self.hands()
         s = json.loads((HERE / "master/mcp.json").read_text())["mcpServers"]
         voice = json.loads((HERE / "master/voice-mcp.json").read_text())["mcpServers"]
-        self.assertEqual((set(s), set(voice)), ({"tmux", "hands"}, {"kite"}))
+        self.assertEqual((set(s), set(voice)), ({"tmux", "pty", "hands"}, {"kite"}))
         for server, said in ((s["hands"], ""), (voice["kite"], " kite")):
             for scripts in ("$HOME/.config/tmux/scripts", str(self.home / ".config/tmux/scripts")):      # claude fills in ${NAME:-default}
                 args = [re.sub(r"\$\{MASTER_SCRIPTS:-[^}]*\}", lambda _: scripts, a) for a in server["args"]]
@@ -772,7 +833,7 @@ class Master(unittest.TestCase):
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")     # with this his own servers and plugins stay out
         given = json.loads((self.state / "settings.json").read_text())
         mine = json.loads((HERE / "master/settings.json").read_text())
-        self.assertEqual(given["enabledPlugins"], {"tmux-channel@tmux-mcp": True})
+        self.assertEqual(given["enabledPlugins"], {"harness-guards@harness": True, "tmux-channel@tmux-mcp": True})
         self.assertEqual((given["disableClaudeAiConnectors"], given["enableArtifact"]), (True, False))
         self.assertEqual(given["env"]["ENABLE_TOOL_SEARCH"], "false")
         self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", given["env"])

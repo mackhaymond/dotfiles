@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # master.sh: Mack's one permanent "master" agent tab (docs/master.md).
 #
-# A lean Claude Code session that knows about all his other agents. It reads, and
-# passes on what he asks it to, if his gateway agrees ("its hands", below).
+# A lean Claude Code session that knows about all his other agents. It looks
+# things up, acts on his tabs through his gateway ("its hands", below), and hands
+# work to other tabs.
 # It lives alone in the hidden tmux session `master`, in one window named
 # "master" that carries @agent_master 1.
 #
@@ -20,7 +21,7 @@
 #             started (claude's SessionStart hook), and its hands: shim, prompt,
 #             report, permit
 #
-# What it may not read is master-guard.sh's.
+# What it may not read is master-guard.sh's, and its shell master-shell.sh's.
 #
 # Needs $TMUX, like space.sh: a plain `tmux` outside one would reach the
 # default server, whichever the caller meant. From outside, use
@@ -32,8 +33,8 @@
 #   started        touched by that hook: how `run` tells a claude that came up
 #                  from one that did not
 #   settings.json  what claude is given: master/settings.json plus Mack's look
-#                  (theme, vim mode, ...) and his denials, taken from
-#                  ~/.claude/settings.json at each launch
+#                  (theme, vim mode, ...), his denials and what he has told auto
+#                  mode, taken from ~/.claude/settings.json at each launch
 #   voice.md       with VOICE, what it is told besides master/instructions.md
 #   create.lock    one creation at a time: the kernel's lock (lockf), so a holder
 #                  that dies leaves nothing behind
@@ -50,9 +51,9 @@ set -uo pipefail
 
 MODEL=claude-sonnet-5-6
 EFFORT=low
-# The built-in tools. settings.json's allow list and its PreToolUse hook hold
-# the MCP ones, and all of it again for subagents.
-TOOLS=Read,Grep,Glob,Agent
+# The built-in tools. settings.json's PreToolUse hook holds the MCP ones, and all
+# of it again for subagents.
+TOOLS=Read,Grep,Glob,Agent,WebSearch,WebFetch
 
 # 1: what he says to his phone comes in here too, as a channel event (docs/master.md,
 # "His voice"). The window has to be made anew after a change: its loop has read this.
@@ -181,9 +182,10 @@ cmd_go() {  # CLIENT [stay]
 
 # ── the claude inside ───────────────────────────────────────────────────────
 
-# His look and his denials, over ours. The denials are read live so that what
-# he closes to every agent (a path, a tool) is closed here too:
-# --setting-sources "" drops his settings whole.
+# His look, his denials and what he has told auto mode, with ours. Read live, so
+# that what he closes to every agent (a path, a tool) is closed here too, and auto
+# mode judges this shell as it does theirs: --setting-sources "" drops his settings
+# whole.
 write_settings() {
   local mine="$FILES/settings.json" his="$HOME/.claude/settings.json" tmp="$STATE/settings.json.$$" voice=/dev/null
   mkdir -p "$STATE"
@@ -195,6 +197,8 @@ write_settings() {
     | ($h | with_entries(select(.key | IN("theme", "tui", "editorMode", "syntaxHighlightingDisabled")))) + $m
     | .env = (($h.env // {} | with_entries(select(.key == "CLAUDE_CODE_TMUX_TRUECOLOR"))) + ($m.env // {}))
     | .permissions.deny = ($m.permissions.deny + [$h.permissions.deny[]?] | unique)
+    | ($h.autoMode | objects // {}) as $his
+    | .autoMode = $his + ($m.autoMode | with_entries(($his[.key] | arrays // []) as $rules | .value = $rules + (.value - $rules)))
   ' >"$tmp" && mv "$tmp" "$STATE/settings.json" || { rm -f "$tmp"; return 1; }
 }
 
@@ -370,10 +374,11 @@ cmd_prompt() {
 # report: the turn or the session began or ended. Nothing waits for an answer.
 cmd_report() { hook_ts 0.5 >/dev/null 2>&1; exit 0; }
 
-# permit (PreToolUse of the hands): exit 2, and no other, refuses a call, so
-# whatever goes wrong here must end in it. A subagent is refused here already. (With
-# VOICE he waits for each call: no jq for an event without that name anywhere. A quote
-# in a text has a backslash before it, so none can hide it or pass for it.)
+# permit (PreToolUse of the hands, and by master-shell.sh of the shell): exit 2, and no
+# other, refuses a call, so whatever goes wrong here must end in it. A subagent is
+# refused here already. (With VOICE he waits for each call: no jq for an event without
+# that name anywhere. A quote in a text has a backslash before it, so none can hide it
+# or pass for it.)
 cmd_permit() {
   local event why
   event="$(cat)"

@@ -5,6 +5,11 @@
       "url": "http://127.0.0.1:7998/mcp",
       "headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(cat \"$HOME/.local/state/tmux-mcp/token\")\""
     },
+    "pty": {
+      "type": "http",
+      "url": "http://127.0.0.1:7997/mcp",
+      "headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(cat \"$HOME/.local/state/tmux-pty-mcp/token\")\""
+    },
     "hands": {
       "type": "stdio",
       "command": "bash",
