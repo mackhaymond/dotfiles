@@ -8,11 +8,16 @@
 // "yes" costs one classifier call, a wrong "no" a key in a transcript.
 //
 // This is a net, not a wall: what holds for good is a key that lies in no file.
+//
+// The two files import each other, so neither may use the other's while it
+// loads, only inside functions.
 import fs from "node:fs";
 import path from "node:path";
+import { ALL, ONE, OPEN, STAR, type Word } from "./pty-read-only.ts";
 
 const HOME = process.env.HOME ?? "/Users/mackhaymond";
-// A file of any name in a folder that is closed as a whole.
+// A file of any name in a folder that is closed as a whole. (The names that we
+// know are listed too, for `cat id*` in a folder that we don't know.)
 const ANY = "\uE00F";
 const CLOSED = [
   ".local/state/tmux-mcp/user-token", ".local/state/tmux-mcp/token", ".local/state/tmux-pty-mcp/token",
@@ -20,111 +25,75 @@ const CLOSED = [
   `.ssh/${ANY}`, ".ssh/id_rsa", ".ssh/id_ed25519", ".aws/credentials", `.gnupg/${ANY}`, ".config/gh/hosts.yml", ".config/rclone/rclone.conf",
   ".claude.json", ".claude/.credentials.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".zsh_history", ".bash_history",
 ].map((p) => `${HOME}/${p}`);
+const CLOSED_FOLDERS = CLOSED.filter((p) => p.endsWith(ANY)).map((p) => path.dirname(p));
 // A search through any of these comes by a closed file.
-const ABOVE = [...new Set(CLOSED.flatMap((p) => { const up = []; for (let d = path.dirname(p); d !== "/"; d = path.dirname(d)) up.push(d); return [...up, "/"]; }))];
+const foldersAbove = (p: string): string[] => (p === "/" ? [] : [path.dirname(p), ...foldersAbove(path.dirname(p))]);
+const ABOVE = [...new Set(CLOSED.flatMap(foldersAbove))];
 
-// What the shell fills in, as one character each in a word.
-const STAR = "\uE001"; // * : within one folder
-const ONE = "\uE002"; // ?
-const ALL = "\uE003"; // anything, also more folders: a variable, a brace, [ ], ** …
-const LIVE = /[\uE001-\uE003]/;
+/** In the letters that the disk takes for the same. */
+export const asOnDisk = (s: string) => s.normalize("NFKC").replace(/[ßẞ]/g, "ss");
 
-/** The words of a segment as the shell would fill them in, and whether each is read with `<`. null: not understood. */
-function words(segment: string): { text: string; read: boolean }[] | null {
-  const out: { text: string; read: boolean }[] = [];
-  let cur: string | null = null;
-  let read = false;
-  const add = (s: string) => { cur = (cur ?? "") + s; };
-  const end = () => { if (cur !== null) { out.push({ text: cur, read }); cur = null; read = false; } };
-  for (let i = 0; i < segment.length; i++) {
-    const c = segment[i];
-    if (c === "\\") { add(segment[++i] ?? ""); continue; }
-    if (c === "'") {
-      const close = segment.indexOf("'", i + 1);
-      if (close < 0) return null;
-      add(segment.slice(i + 1, close));
-      i = close;
-      continue;
+/** An absolute word with the links in its written part followed, and `..` after them. ALL: it can lead anywhere. */
+function followed(word: string): string {
+  const parts = word.split("/").filter((c) => c && c !== ".");
+  let at = "/";
+  for (const [i, c] of parts.entries()) {
+    if (at === "/" && /^\.(vol|nofollow|resolve)$/i.test(c)) return ALL; // files by number, and the root under another name
+    if (OPEN.test(c)) {
+      const rest = parts.slice(i);
+      return rest.includes("..") || /^\/(Volumes|System\/Volumes)?$/i.test(at) ? ALL : path.posix.join(at, ...rest);
     }
-    if (c === '"') {
-      add("");
-      for (i++; segment[i] !== '"'; i++) {
-        if (i >= segment.length) return null;
-        if (segment[i] === "\\") { add(segment[++i] ?? ""); continue; }
-        const v = expansion(segment, i);
-        if (v) { add(v.text); i = v.last; } else add(segment[i]);
-      }
-      continue;
-    }
-    if (/\s/.test(c)) { end(); continue; }
-    if (c === "<" || c === ">") { end(); read = c === "<"; continue; }
-    const v = expansion(segment, i);
-    if (v) { add(v.text); i = v.last; continue; }
-    if (c === "~" && cur === null) {
-      const own = /^~(?=[\s/]|$)/.test(segment.slice(i));
-      add(own ? HOME : ALL);
-      if (!own) while (i + 1 < segment.length && /[^\s/]/.test(segment[i + 1])) i++;
-      continue;
-    }
-    if (c === "*") { if (segment[i + 1] === "*") { add(ALL); while (segment[i + 1] === "*") i++; if (segment[i + 1] === "/") i++; } else add(STAR); continue; }
-    if (c === "?") { add(ONE); continue; }
-    if (c === "[" && cur === null && /^\[\s/.test(segment.slice(i))) { add(c); continue; }
-    if (c === "[" || c === "{") {
-      // The simple form ends at its own bracket. Any other: the rest of the word is anything.
-      const simple = (c === "[" ? /^\[[^\]\s'"\\]+\]/ : /^\{[^{}\s'"\\]*\}/).exec(segment.slice(i));
-      add(ALL);
-      if (simple) i += simple[0].length - 1;
-      else while (i + 1 < segment.length && /\S/.test(segment[i + 1])) i++;
-      continue;
-    }
-    if (c === "^") { add(ALL); continue; }
-    add(c);
+    if (c === "..") { at = path.posix.dirname(at); continue; }
+    at = path.posix.join(at, c);
+    try { at = fs.realpathSync.native(at); } catch { /* not there: as it is written */ }
   }
-  end();
-  return out;
+  return at.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "") || "/";
 }
 
-/** A variable or a substitution ("SUBST", left by extractSubstitutions) at `i`. */
-function expansion(s: string, i: number): { text: string; last: number } | null {
-  const m = /^(?:\$HOME\b|\$\{HOME\}|PROCSUBST|SUBST|\$\{[^}]*\}|\$\w+|\$[^\s"'/]?)/.exec(s.slice(i));
-  if (!m) return null;
-  const text = m[0] === "$HOME" || m[0] === "${HOME}" ? HOME : m[0] === "PROCSUBST" ? "/dev/fd/0" : ALL;
-  return { text, last: i + m[0].length - 1 };
-}
+/** The paths that a word can stand for, and the folders on the way there. With no folder known, a relative one can begin anywhere. */
+function matcher(word: string, cwd: string | null): { path: RegExp; folders: RegExp[] } {
+  const hasRoot = (p: string) => p.startsWith("/") || p.startsWith(ALL);
+  let p = asOnDisk(word);
+  if (!hasRoot(p) && cwd) p = `${cwd}/${p}`;
+  if (p.startsWith("/")) p = followed(p);
+  else if (p.includes("..") && OPEN.test(p)) p = ALL;
+  else p = path.posix.normalize(p).replace(/^(\.\.(\/|$))+/, "").replace(/\/$/, "") || ".";
 
-/** The paths that a word can stand for. With no folder known, a relative one can begin anywhere. */
-function matcher(word: string, cwd: string | null): RegExp {
-  let p = word.normalize("NFKC");
-  if (!p.startsWith("/") && !p.startsWith(ALL) && cwd) p = `${cwd}/${p}`;
-  if (p.includes(ALL) && p.includes("..")) p = ALL;
-  p = path.posix.normalize(p).replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "").replace(/(.)\/$/, "$1") || "/";
-  if (/^\/\.vol(\/|$)/.test(p)) p = ALL;
-  if (/^(\.\.\/?)+/.test(p)) p = p.replace(/^(\.\.\/?)+/, "") || ".";
-  const body = p === "." ? ".*" : p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/(^|\/)(?=[\uE001\uE002])/g, "$1(?!\\.)")
+  const start = hasRoot(p) ? "" : "(?:.*/)?";
+  const pattern = (q: string) => new RegExp(`^${start}${q === "." ? ".*" : regexBody(q)}$`, "is");
+  const parts = p.split("/");
+  const folders = parts.slice(1).map((_, k) => parts.slice(0, k + 1).join("/")).filter(Boolean);
+  return { path: pattern(p), folders: folders.map(pattern) };
+}
+function regexBody(p: string): string {
+  return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/[\uE001-\uE003]*\uE003[\uE001-\uE003]*/g, ALL) // (a run of them would take the regex for ever)
+    .replace(/\uE001+/g, STAR)
+    .replace(/(^|\/)(?=[\uE001\uE002])/g, "$1(?!\\.)") // (a glob fits no hidden file)
     .replaceAll(STAR, "[^/]*").replaceAll(ONE, "[^/]").replaceAll(ALL, ".*");
-  return new RegExp(`^${p.startsWith("/") || p.startsWith(ALL) ? "" : "(?:.*/)?"}${body}$`, "is");
 }
 
-// Heads that print what is in the files they are given.
-const READERS = new Set([
-  "cat", "bat", "head", "tail", "grep", "rg", "ag", "ack", "awk", "sed", "cut", "sort", "uniq", "tr", "column", "fold", "nl", "rev",
-  "diff", "cmp", "comm", "strings", "base64", "xxd", "od", "jq", "yq", "git",
+// Heads that print names, numbers or what they hold themselves, and nothing of
+// the files they are given. Every other one counts as printing those.
+const SHOWS_NO_CONTENT = new Set([
+  "ls", "echo", "printf", "stat", "find", "file", "tree", "du", "df", "wc", "md5", "md5sum", "shasum", "sha256sum", "locate", "which", "whereis", "type",
+  "basename", "dirname", "realpath", "readlink", "pwd", "true", "false", ":", "seq", "test", "[", "sleep", "uname", "hostname", "whoami", "id",
+  "env", "printenv", "ps", "uptime", "getconf", "sw_vers", "arch", "groups", "locale", "dig", "host", "nslookup",
+  "tmux", "gh", "docker", "brew", "claude", "node", "bun", "python3", "rustc", "swift", "rmk", "rmshare", "rmprint", "rmapi", "lp",
 ]);
-
-const isLong = (arg: string, ...prefixes: string[]) => prefixes.some((p) => arg.startsWith(p));
 
 /** Does it search whole folders? "here": also the one it is in, when it is given none. */
 function searches(head: string, args: string[]): "here" | "given" | null {
+  const has = (...options: string[]) => args.some((a) => options.some((o) => a.startsWith(o)));
   switch (head) {
-    case "rg": case "ag": case "ack":
+    case "rg":
       return "here";
     case "grep":
-      return args.some((a) => /^-[^-]*[rRd]/.test(a) || isLong(a, "--r", "--d")) ? "here" : null;
-    case "diff":
-      return args.some((a) => /^-[^-]*r/.test(a) || isLong(a, "--r")) ? "given" : null;
+      return has("--r", "--d") || args.some((a) => /^-[^-]*[rRd]/.test(a)) ? "here" : null;
+    case "diff": // two folders need no -r
+      return "given";
     case "git": // outside a repository `git diff A B` compares two folders
-      if (args.some((a) => isLong(a, "--no-i"))) return "here";
+      if (has("--no-i", "--unt", "--git-dir", "--work-tree")) return "here";
       return args.includes("diff") ? "given" : null;
   }
   return null;
@@ -138,21 +107,65 @@ function operands(head: string, args: string[]): number {
   return args.filter((a, i) => !a.startsWith("-") && !(i > 0 && (short.test(args[i - 1]) || /^--[^=]+$/.test(args[i - 1])))).length;
 }
 
-/** Reads names out of a file or a pipe, or can build one in its program. */
-function findsNamesItself(head: string, args: string[]): boolean {
-  if (["sort", "wc", "du"].includes(head)) return args.some((a) => isLong(a, "--fi"));
-  if (head === "awk") return args.some((a) => /ARGV|SYMTAB|ENVIRON|@/.test(a));
-  return head === "yq" && args.some((a) => /load/.test(a));
+// What takes names out of a file or a pipe, or can build one in its program.
+const FINDS_NAMES: Record<string, RegExp> = {
+  sort: /^--fi/, wc: /^--f/, du: /^--f/, tree: /^--(from|info)/, file: /^(-[a-zA-Z]*f|--f)/,
+  awk: /ARGV|SYMTAB|ENVIRON|@/, yq: /load|eval\s*\(/,
+  jq: /\b(import|include)\b|\uE003/, // (ALL: a part of the program is not there yet)
+};
+
+/** The folder that `dir` is from `cwd`, if one can go there and that can be known. As the shell names it, links and all. */
+function folder(dir: string, cwd: string | null): string | null {
+  if (OPEN.test(dir) || dir === "-" || (!dir.startsWith("/") && !cwd)) return null;
+  const to = path.posix.resolve(cwd ?? "/", dir);
+  try { fs.accessSync(to, fs.constants.X_OK); return fs.statSync(to).isDirectory() ? to : null; } catch { return null; }
 }
 
-/** The folder that `dir` is from `cwd`, if it is there and that can be known. */
-function folder(dir: string, cwd: string | null): string | null {
-  if (LIVE.test(dir) || dir === "-" || (!dir.startsWith("/") && !cwd)) return null;
-  try { return fs.realpathSync(path.resolve(cwd ?? "/", dir)); } catch { return null; }
+/** Git's folder after its `-C`s, and its other arguments. (Only before its subcommand: later -C is another option.) */
+function gitFolder(args: string[], cwd: string | null): { here: string | null; args: string[] } {
+  const left = [...args];
+  let here = cwd;
+  for (let k = 0; left[k]?.startsWith("-");) {
+    if (left[k] === "-C") here = folder(left.splice(k, 2)[1] ?? "-", here);
+    else k++;
+  }
+  return { here, args: left };
+}
+
+/** The program of a part, its arguments, and the files that it gets with `<`. */
+function commandOf(words: Word[]): { head: string; args: string[]; read: string[] } {
+  const own = [...words];
+  while (own.length && !own[0].read && /^[A-Za-z_]\w*=/.test(own[0].text)) own.shift();
+  const head = own.length && !own[0].read ? own.shift()!.text.replace(/^.*\//, "") : "";
+  const texts = (read: boolean) => own.filter((w) => w.read === read).map((w) => w.text);
+  return { head, args: texts(false), read: texts(true) };
+}
+
+/** What in an argument can be a file: in an option, what is attached to it (`-ix`, `--file=x`). */
+function filesIn(arg: string): string[] {
+  if (!arg.startsWith("-")) return [arg];
+  return arg.includes("=") ? [arg.slice(2), arg.slice(arg.indexOf("=") + 1)] : [arg.slice(2)];
+}
+
+/** Can this command, run in `cwd`, open a closed file? */
+function commandOpens(head: string, given: string[], read: string[], cwd: string | null): boolean {
+  if (given.some((a) => FINDS_NAMES[head]?.test(a))) return true;
+  const { here, args } = head === "git" ? gitFolder(given, cwd) : { here: cwd, args: given };
+  const through = searches(head, args);
+  for (const file of [...read, ...(SHOWS_NO_CONTENT.has(head) ? [] : args.flatMap(filesIn))]) {
+    if (!file) continue;
+    const can = matcher(file, here);
+    if (CLOSED.some((p) => can.path.test(p))) return true;
+    if (can.folders.some((d) => CLOSED_FOLDERS.some((p) => d.test(p)))) return true;
+    if (through && ABOVE.some((p) => can.path.test(p))) return true;
+  }
+  if (through !== "here" || operands(head, args) >= 2) return false;
+  const place = here && followed(here).toLowerCase(); // that it is in, and searches
+  return !place || ABOVE.some((p) => p.toLowerCase() === place);
 }
 
 /** A part of a line, and what stands before it: "" (the first), ";" (also a new line), "&&", "||", "|" or "&". */
-export interface Part { text: string; op: string }
+export interface Part { words: Word[] | null; op: string }
 
 /**
  * Can this line, in its parts and with its substitutions taken out, open a
@@ -162,37 +175,17 @@ export interface Part { text: string; op: string }
 export function opensClosedFile(parts: Part[]): boolean {
   let cwd: string | null = null;
   let chained = false; // by a cd that only holds as long as the && goes on
-  for (const [n, { text, op }] of parts.entries()) {
+  for (const [n, { words, op }] of parts.entries()) {
     if (chained && op !== "&&" && op !== "|") { cwd = null; chained = false; }
-    const all = words(text);
-    if (!all) return true;
-    while (all.length && !all[0].read && /^[A-Za-z_]\w*=/.test(all[0].text)) all.shift();
-    const head = all[0]?.read ? "" : (all.shift()?.text.replace(/^.*\//, "") ?? "");
-    const args = all.filter((w) => !w.read).map((w) => w.text);
-
+    if (!words) return true;
+    const { head, args, read } = commandOf(words);
     if (head === "cd") {
       const to = args.filter((a) => !/^-[a-zA-Z]+$/.test(a));
       if (to.length > 1) return true; // `cd OLD NEW` makes up a folder
       const sure = ["", ";", "&&"].includes(op) && !["|", "&"].includes(parts[n + 1]?.op ?? "");
       cwd = sure ? folder(to[0] ?? HOME, cwd) : null;
       chained = op === "&&";
-      continue;
-    }
-    if (findsNamesItself(head, args)) return true;
-    let here = cwd;
-    if (head === "git") {
-      for (let c; (c = args.indexOf("-C")) >= 0; ) here = folder(args.splice(c, 2)[1] ?? "-", here);
-    }
-    const files = [
-      ...all.filter((w) => w.read).map((w) => w.text),
-      ...(READERS.has(head) ? args.flatMap((a) => (a.startsWith("-") ? (a.includes("=") ? [a.slice(a.indexOf("=") + 1)] : []) : [a])) : []),
-    ].filter((f) => f !== "");
-    const through = searches(head, args);
-    for (const f of files) {
-      const can = matcher(f, here);
-      if (CLOSED.some((p) => can.test(p)) || (through && ABOVE.some((p) => can.test(p)))) return true;
-    }
-    if (through === "here" && operands(head, args) < 2 && (!here || ABOVE.some((p) => p.toLowerCase() === here!.toLowerCase()))) return true;
+    } else if (commandOpens(head, args, read, cwd)) return true;
   }
   return false;
 }

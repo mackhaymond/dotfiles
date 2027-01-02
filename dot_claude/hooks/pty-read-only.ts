@@ -24,10 +24,20 @@
 // Classification failure of any kind falls through, so the failure mode is
 // "the classifier looks at it", never "a write ran unreviewed".
 //
-// Auto mode adds one gate plan mode doesn't need: commands that touch
-// credentials or personal data stores (isSensitive) fall through to the
-// classifier even when they're read-only, because reading a secret is the
-// risk there, not writing.
+// HOW IT DECIDES
+//   1. extractSubstitutions takes out what `$(…)` and backticks run (each is a
+//      command line of its own), splitSegments cuts the rest at ; & | && ||.
+//   2. shellWords reads the words of each part as zsh does, and marks in them
+//      what only the shell will fill in.
+//   3. segmentIsReadOnly looks at the program, its arguments and, for git, gh
+//      and the like, the subcommand.
+// Every part must pass, and what isn't modeled does not.
+//
+// Auto mode adds one gate plan mode doesn't need (isSensitive): a command that
+// touches credentials or personal data stores, or that could open one of the
+// closed files without naming it (closed-files.ts), falls through to the
+// classifier even when it's read-only, because reading a secret is the risk
+// there, not writing.
 //
 // One deliberate exception to "read-only": a short list of reMarkable
 // commands Mack approved for auto mode on 2026-12-09 (see REMARKABLE_AUTO).
@@ -38,7 +48,7 @@
 // The read_pty / list_ptys / spawn_pty / send_keys / kill_pty tools need no
 // hook: they carry honest readOnlyHint annotations in the server itself.
 
-import { opensClosedFile } from "./closed-files.ts";
+import { asOnDisk, opensClosedFile } from "./closed-files.ts";
 
 interface HookInput {
   permission_mode?: string;
@@ -46,17 +56,20 @@ interface HookInput {
   tool_input?: { command?: string };
 }
 
+// Mack's home folder, also as the value of `~` and `$HOME`.
+const HOME = process.env.HOME ?? "/Users/mackhaymond";
+
 // ── read-only command vocabulary ──────────────────────────────────────────
 // Heads that cannot mutate anything on their own. Mirrors Claude Code's own
 // read-only sets (src/utils/shell/readOnlyCommandValidation.ts), plus the
 // obvious inspection tools. Heads whose flags can write or execute are
-// narrowed per-head in segmentIsReadOnly.
+// narrowed per-head in REFUSED_ARGS and segmentIsReadOnly.
 const READ_ONLY_HEADS = new Set([
   // search
-  "find", "grep", "rg", "ag", "ack", "locate", "which", "whereis", "type",
+  "find", "grep", "rg", "locate", "which", "whereis", "type",
   // read / slice / transform on stdout
   "cat", "bat", "head", "tail", "wc", "stat", "file", "strings", "jq", "yq",
-  "awk", "cut", "sort", "uniq", "tr", "column", "fold", "nl", "rev", "tee",
+  "awk", "cut", "sort", "uniq", "tr", "column", "fold", "nl", "rev",
   "diff", "cmp", "comm", "md5", "md5sum", "shasum", "sha256sum", "base64",
   "xxd", "od", "sed",
   // listing / paths
@@ -117,7 +130,6 @@ const REMARKABLE_AUTO: Record<string, Record<string, ArgCheck>> = {
 
 // A head counts only as a bare name or at its known install path: `./rmk` or
 // `/tmp/x/lp` could be any program.
-const HOME = process.env.HOME ?? "/Users/mackhaymond";
 const REMARKABLE_PATHS: Record<string, string[]> = {
   rmk: ["~/.local/bin/rmk", `${HOME}/.local/bin/rmk`],
   rmshare: ["~/.local/bin/rmshare", `${HOME}/.local/bin/rmshare`],
@@ -126,7 +138,7 @@ const REMARKABLE_PATHS: Record<string, string[]> = {
   lp: ["/usr/bin/lp"],
 };
 
-// A file operand, after the tokenizer has removed quoting: literal text only.
+// A file operand, without its quotes (Word.raw): literal text only.
 // Plain quoting ("My Exam.pdf") is fine; anything the shell could still expand
 // (globs, braces, $, a substitution, ~ past the start, history `!`, a leading
 // `=`) is not, and neither is `..` or a secret-looking path.
@@ -224,8 +236,8 @@ type Level = "read" | "auto";
 // null: not a reMarkable head, decide as usual. `piped`: this segment reads
 // the previous one's output (it follows a `|`).
 function remarkableAllowed(argv0: string, head: string, args: string[], level: Level, piped: boolean): boolean | null {
+  if (!Object.hasOwn(REMARKABLE_PATHS, head)) return null;
   const paths = REMARKABLE_PATHS[head];
-  if (!paths) return null;
   if (argv0 !== head && !paths.includes(argv0)) return false;
   if (head === "lp") return level === "auto" && !piped && lpToRemarkable(args);
   const read = REMARKABLE_READ[head];
@@ -243,8 +255,76 @@ function remarkableAllowed(argv0: string, head: string, args: string[], level: L
 // fine; anything expanded into it ($VAR, $(…)) could carry data out.
 const NETWORK_HEADS = new Set(["dig", "host", "nslookup"]);
 
-// Heads reachable only via an explicit read-only subcommand allowlist. Any
-// head listed here but absent from SUBCOMMANDS is rejected outright.
+// ── arguments that write or run something ─────────────────────────────────
+// `--out=x` is `--output=x` to GNU getopt_long and to git, which take any
+// unambiguous start of a long option. True when `arg` is `--full` or can be
+// such a start of it.
+function longOpt(arg: string, full: string): boolean {
+  if (!arg.startsWith("--")) return false;
+  const name = arg.slice(2).split("=")[0];
+  return name.length > 0 && full.startsWith(name);
+}
+
+// What an argument may not look like, and then the long options that it may not
+// be, whole or cut short. `head` looks at all its arguments, `head subcommand`
+// at those after the subcommand. A letter counts anywhere in a cluster: `-do`
+// is `-d -o`. Rules that need more than one argument are in segmentIsReadOnly
+// and gitIsReadOnly. Being in here also means that the arguments of this head
+// may not be made by the shell (isMadeLater).
+type Refused = [RegExp, ...string[]];
+// For the git subcommands that only read as a bare listing: what turns one into
+// a write. (--set, --unset, --edit and --rename are the start of a longer one
+// here, and --no-list undoes a --list.)
+const GIT_WRITES: Refused = [
+  /^-([dDmMfiwcCue]=|[a-zA-Z]*[dDmMfiwcCue][a-zA-Z]*$)/,
+  "force", "delete", "add", "replace-all", "move", "copy", "create", "prune", "in-place", "write", "fix", "set-upstream-to",
+  "unset-upstream", "unset-all", "edit-description", "rename-section", "remove-section", "no-list",
+];
+const REFUSED_ARGS: Record<string, Refused> = {
+  env: [/^/], // runs what it is given
+  arch: [/^/], // the same
+  find: [/^-(exec|execdir|delete|ok|okdir|fprint|fprint0|fprintf|fls)$/],
+  // system(), getline from a command, pipes; and every flag but -F/-v: -f/-E/-i
+  // load program files (gawk -i inplace edits files), -l loads a shared
+  // library, -d/-o/-p write dump/profile files
+  awk: [/^-(?!$|-version$|[Fv])|system|getline|\|/],
+  file: [/^-[a-zA-Z]*C/, "compile"], // writes a compiled magic file
+  sort: [/^-[a-zA-Z]*o/, "output", "compress-program"],
+  tree: [/^-[a-zA-Z]*[oR]/, "output"], // -R re-runs tree with -o 00Tree.html per directory
+  base64: [/^-[a-zA-Z]*o/, "output"],
+  xxd: [/^-[a-zA-Z]*r/], // patches
+  yq: [/^-[a-zA-Z]*[is]|^--(inplace|split)/],
+  rg: [/^--(pre|hostname-bin)/], // run a program on every file, or one for links
+  bat: [/^--pager/],
+  dig: [/^-[a-zA-Z]*[fk]/], // -f asks for every line of a file, -k reads a key
+  date: [/^(?![-+])|^-[a-zA-Z]*s/, "set"], // anything but +FORMAT sets the clock
+  hostname: [/^(?!-)|^-[a-zA-Z]*F/, "file"], // any operand sets the name
+  git: [
+    /^-[^-]*O/, "output", "output-directory", "ext-diff", "open-files-in-pager", "textconv",
+    "exec", "exec-path", "upload-pack", "receive-pack", "config-env",
+  ],
+  "git ls-remote": [/^-[a-zA-Z]*u/], // --upload-pack
+  "git branch": GIT_WRITES, "git tag": GIT_WRITES, "git config": GIT_WRITES, "git remote": GIT_WRITES,
+  "git stash": GIT_WRITES, "git worktree": GIT_WRITES, "git notes": GIT_WRITES, "git bisect": GIT_WRITES,
+  "gh auth": [/^-[a-zA-Z]*t/, "show-token"],
+  // pflag accepts attached short values (-XDELETE, -ftitle=x) and short
+  // clusters (-iXPOST); any -f/-F field also makes gh default to POST
+  "gh api": [/^-(?!-)[^]*[XfF]|^--(method|field|raw-field|input)(=|$)/],
+  // -I forwards stdin into a pane, i.e. types into it
+  "tmux display-message": [/^-[a-zA-Z]*I/], "tmux display": [/^-[a-zA-Z]*I/],
+  go: [/^--?(vettool|toolexec|exec|fix)(=|$)/], // run a program, edit
+  "go env": [/^--?[wu](=|$)/],
+  cargo: [/^--config/], // can name a program
+  kubectl: [/^--kubeconfig/], // the same
+};
+function isRefused(key: string, args: string[]): boolean {
+  const [shape, ...long] = REFUSED_ARGS[key] ?? [];
+  return !!shape && args.some((a) => shape.test(a) || long.some((o) => longOpt(a, o)));
+}
+
+// ── subcommands ───────────────────────────────────────────────────────────
+// Heads reachable only via an explicit read-only subcommand allowlist. One
+// with an empty list is good for a version probe only (isVersionProbe).
 const SUBCOMMANDS: Record<string, Set<string>> = {
   git: new Set([
     "status", "log", "diff", "show", "blame", "branch", "tag", "remote",
@@ -270,80 +350,90 @@ const SUBCOMMANDS: Record<string, Set<string>> = {
   kubectl: new Set(["get", "describe", "logs", "explain", "top", "api-resources", "api-versions", "version", "config"]),
   terraform: new Set(["show", "output", "providers", "validate", "version", "fmt"]),
   claude: new Set(["--version", "-v", "mcp", "config", "doctor"]),
-  // interpreters: a bare `--version`/`-v` probe only (see isVersionProbe)
-  node: new Set(), bun: new Set(), python3: new Set(), rustc: new Set(),
-  swift: new Set(), git_placeholder: new Set(),
+  node: new Set(), bun: new Set(), python3: new Set(), rustc: new Set(), swift: new Set(),
 };
 
-// Subcommands above that are read-only ONLY as a bare listing — any of these
-// flags turns them into a write.
-const WRITE_FLAGS = new Set([
-  "-d", "-D", "-m", "-M", "-f", "--force", "--delete", "--set", "--unset",
-  "--add", "--edit", "--replace-all", "--set-upstream", "--move", "--create",
-  "--prune", "--rename", "-i", "--in-place", "--write", "-w", "--fix",
-  "-c", "-C", "--copy", "-u", "--unset-upstream", "--set-upstream-to",
-  "--edit-description", "-e", "--unset-all", "--rename-section", "--remove-section",
-]);
-const GIT_BARE_ONLY = new Set(["branch", "tag", "config", "stash", "worktree", "notes", "bisect", "remote"]);
-const GIT_SUBSUB_READ = new Set(["list", "show", "get", "get-all", "get-regexp", "-l", "--list", "--get", "-v", "--verbose", "log"]);
-// `git config` reads only as new-style `list`/`get` (the very next word) or
-// legacy `--get`/`-l`/`--list`. A read word anywhere else is just a value:
-// `git config user.name get` sets user.name to "get". Write actions
-// (--add, --unset, -e …) are already refused through WRITE_FLAGS.
-function gitConfigIsRead(rest: string[]): boolean {
-  if (rest[0] === "list" || rest[0] === "get") return true;
-  const verb = positionals(rest)[0];
-  if (verb && ["set", "unset", "rename-section", "remove-section", "edit"].includes(verb)) return false;
-  return rest.some((a) => a === "--get" || a === "-l" || a === "--list");
-}
+// Where a verb decides between read and write: the ones that read. "": also
+// without one. It must come straight after the subcommand: a flag in between
+// may take a separate value and swallow the word we'd check (`gh pr -R list
+// merge 42` runs merge).
+const GIT_READS = ["list", "show", "get", "get-all", "get-regexp", "log"];
+const GH_READS = ["view", "list", "diff", "checks", "status", "ls"]; // of each but `gh api`
+const READ_VERBS: Record<string, string[]> = {
+  "git stash": GIT_READS, "git worktree": GIT_READS, "git notes": GIT_READS, "git bisect": GIT_READS,
+  "git reflog": ["", "show", "list", "exists"], // expire, delete and drop rewrite it
+  "kubectl config": ["view", "get-contexts", "current-context"],
+  "npm config": ["get", "list", "ls"],
+  "npm audit": [""], // `npm audit fix`
+  "terraform providers": ["", "schema"], // lock writes files, mirror a directory
+  "claude mcp": ["list", "get"],
+  "claude config": ["get", "list", "ls"],
+};
 
-// `git branch foo` / `git tag v1` CREATE; with one of these flags a
-// positional is a filter instead.
-const GIT_REF_LIST_FLAGS = new Set([
-  "-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
-]);
-// Any git subcommand: flags that write a file or run a program.
-const GIT_EXEC_OR_WRITE = /^(--output|--ext-diff|--open-files-in-pager|-O|--textconv|--exec|--upload-pack|--receive-pack|--config-env)/;
+// (-v is "verbose" to python3, tmux and rustc, which then go on.)
+const SHORT_VERSION: Record<string, string> = {
+  node: "-v", bun: "-v", git: "-v", npm: "-v", docker: "-v", brew: "-v", claude: "-v", python3: "-V", cargo: "-V", rustc: "-V", tmux: "-V",
+};
+const isVersionProbe = (head: string, args: string[]) =>
+  args.length === 1 && ["--version", "--help", "-h", SHORT_VERSION[head]].includes(args[0]);
 
-function isVersionProbe(argv: string[]): boolean {
-  return argv.length === 2 && ["--version", "-v", "-V", "--help", "-h"].includes(argv[1]);
-}
+// Global flags that may sit between a head and its subcommand. Anything else
+// there could take a separate value and swallow the word we read as the
+// subcommand (`tmux -f ls kill-server`, `git -C status commit`), so it's
+// rejected. `--flag=value` takes nothing and may stay.
+const SAFE_GLOBAL_FLAGS: Record<string, Set<string>> = {
+  git: new Set(["--no-pager", "-P", "--paginate", "-p", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"]),
+  tmux: new Set(["-2", "-u"]),
+  npm: new Set(["-g", "--global"]),
+};
 
-// Tokenize one segment, respecting quotes well enough that quoted separators
-// never masquerade as real ones. Unbalanced quotes → null (reject).
-function tokenize(segment: string): string[] | null {
-  const out: string[] = [];
-  let cur = "";
-  let quote: string | null = null;
-  for (let i = 0; i < segment.length; i++) {
-    const c = segment[i];
-    if (quote) {
-      if (c === "\\" && quote === '"') { cur += segment[++i] ?? ""; continue; }
-      if (c === quote) { quote = null; continue; }
-      cur += c;
-      continue;
-    }
-    if (c === "'" || c === '"') { quote = c; continue; }
-    if (c === "\\") { cur += segment[++i] ?? ""; continue; }
-    // Unquoted parens left after extractSubstitutions are subshells, zsh glob
-    // qualifiers (`*(e:'cmd':)` runs cmd), or `${(e)var}` flags — reject.
-    if (c === "(" || c === ")") return null;
-    if (/\s/.test(c)) { if (cur) { out.push(cur); cur = ""; } continue; }
-    cur += c;
+// Value-taking global flags we understand, consumed as flag+value pairs
+// before looking for the subcommand. tmux `-L name` / `-S path` only pick
+// the server; `-f` loads a config that can run-shell, so only `-f /dev/null`.
+// git `-C dir` (repeatable) only changes directory; `-c k=v` is NOT here
+// (it can set core.pager and friends).
+const GLOBAL_PAIRS: Record<string, (flag: string, value: string | undefined) => boolean> = {
+  tmux: (f, v) => (f === "-L" || f === "-S") ? v !== undefined : f === "-f" && v === "/dev/null",
+  git: (f, v) => f === "-C" && v !== undefined,
+};
+const GLOBAL_ATTACHED: Record<string, RegExp> = {
+  tmux: /^-(L.+|S.+|f\/dev\/null)$/,
+};
+
+// Drop leading global flags (safe ones and understood pairs) so the first
+// remaining word is the subcommand. A `-f` that isn't /dev/null → null.
+function stripGlobalPairs(head: string, args: string[]): string[] | null {
+  const pair = GLOBAL_PAIRS[head];
+  if (!pair) return args;
+  let k = 0;
+  while (k < args.length && args[k].startsWith("-")) {
+    const f = args[k];
+    if (SAFE_GLOBAL_FLAGS[head]?.has(f) || GLOBAL_ATTACHED[head]?.test(f)) { k++; continue; }
+    if (pair(f, args[k + 1])) { k += 2; continue; }
+    if (head === "tmux" && f.startsWith("-f")) return null;
+    break; // leave it for the caller's checks
   }
-  if (quote) return null;
-  if (cur) out.push(cur);
-  return out;
+  return args.slice(k);
 }
 
+// Leading VAR=value assignments that can't point the command at a program
+// (GIT_PAGER, GIT_EXTERNAL_DIFF, DYLD_INSERT_LIBRARIES, LESSOPEN … all can).
+const SAFE_ASSIGNMENT = /^((LC_[A-Z]+|LANG|LANGUAGE|TZ|NO_COLOR|CLICOLOR|FORCE_COLOR|COLUMNS|LINES)=|(GIT_)?PAGER=cat$)/;
+
+const positionals = (args: string[]) => args.filter((a) => !a.startsWith("-"));
+// The same with `-` (stdin or stdout) and all that follows a `--`.
+const operandsOf = (args: string[]) => args.filter((a, k) => a === "-" || !a.startsWith("-") || args.slice(0, k).includes("--"));
+
+// ── the parts of a line ───────────────────────────────────────────────────
+interface Segment { text: string; piped: boolean; op: string }
 // Split on shell separators that are OUTSIDE quotes. Anything hidden inside
 // quotes stays in its segment, where it either parses as a normal argument or
 // trips the head check — both safe outcomes.
 // `piped` marks a segment that reads the previous one's output (after `|` or
 // zsh's `|&`, not `||`); `op` is the separator before it ("" for the first, ";"
 // also for a new line).
-function splitSegments(command: string): { text: string; piped: boolean; op: string }[] | null {
-  const segs: { text: string; piped: boolean; op: string }[] = [];
+function splitSegments(command: string): Segment[] | null {
+  const segs: Segment[] = [];
   let op = "";
   let cur = "";
   let quote: string | null = null;
@@ -385,7 +475,7 @@ function splitSegments(command: string): { text: string; piped: boolean; op: str
 // live `;` ends up looking like argument text, so reject them outright:
 //   $'…'  ANSI-C quoting, where \' does NOT close the string
 //   #     a comment at word start hides its quotes from the shell, not from us
-//         (a trailing one on the LAST line is handled by isReadOnlyCommand)
+//         (a trailing one on the LAST line is handled by classifyCommand)
 //   <<    a heredoc body is data to the shell, commands-and-quotes to us
 //         (`<<<` herestrings are a single word and stay allowed)
 const isCommentStart = (s: string, i: number) => s[i] === "#" && (i === 0 || /[\s;&|()<>]/.test(s[i - 1]));
@@ -461,7 +551,11 @@ function extractSubstitutions(
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     if (quote === "'") { if (c === "'") quote = null; stripped += c; continue; }
-    if (c === "\\") { stripped += c + (command[i + 1] ?? ""); i++; continue; }
+    if (c === "\\") { // (at the end of a line it joins that with the next)
+      if (command[i + 1] !== "\n") stripped += c + (command[i + 1] ?? "");
+      i++;
+      continue;
+    }
     if (!quote && !hashLiteral && isCommentStart(command, i) && !command.includes("\n", i))
       return { stripped, inner, comment: true };
     if (!quote && unmodeled(command, i, hashLiteral)) return null;
@@ -500,60 +594,149 @@ function hasWritingRedirect(segment: string): boolean {
   return />/.test(cleaned);
 }
 
-const positionals = (args: string[]) => args.filter((a) => !a.startsWith("-"));
+// ── the words of a segment ────────────────────────────────────────────────
+// A check on the text of an argument is worth nothing where zsh makes the
+// argument later: `find x {-delete,}`, `sort $O`, `cat ~/.s*/id*`. So a word
+// is read twice: `raw`, as it is written (without its quotes), and `text`, with
+// one character for each thing that is still open in it.
+export const STAR = "\uE001"; // * : within one folder
+export const ONE = "\uE002"; // ? and [abc]
+export const ALL = "\uE003"; // anything, also more folders or nothing: a variable, a substitution, a brace, **
+export const OPEN = /[\uE001-\uE003]/;
+export interface Word {
+  raw: string;
+  text: string;
+  /** A file that is read with `<`: no argument. */
+  read: boolean;
+  /** It can become several words: a live `{…}`, an unquoted `$(…)`, `${=x}`. Its text is open then too. */
+  many: boolean;
+}
+const isOpen = (w: Word) => OPEN.test(w.text);
 
-// `--out=x` is `--output=x` to GNU getopt_long, which takes any unambiguous
-// prefix of a long option. True when `arg` is a (possibly abbreviated) `--full`.
-function longOpt(arg: string, full: string): boolean {
-  if (!arg.startsWith("--")) return false;
-  const name = arg.slice(2).split("=")[0];
-  return name.length > 0 && full.startsWith(name);
+/** A piece of a word. */
+interface Piece {
+  raw: string;
+  /** When that is not what is written. */
+  text?: string;
+  /** What is around it changes with it (`$HOME:h` is another folder), so the whole word can be anything. */
+  any?: boolean;
+  /** It can make several words of the one it is in. */
+  many?: boolean;
 }
 
-// A short-flag cluster: `-dr` is `-d -r`.
-const shortCluster = (a: string) => /^-[a-zA-Z]{2,}$/.test(a);
+// The expansions that only give a value. Every other one is refused: `${x=1}`,
+// `$[…]`, `${x:y}` and `$x[…]` do arithmetic, which can assign (the shell is
+// persistent) and run a `$(…)` that is in a value; `${(e)…}`, `${~x}` and a
+// nested `${…${…}}` can run what is in the value.
+const PLAIN_EXPANSION = new RegExp(String.raw`^\$(?:` + [
+  String.raw`[A-Za-z_]\w*(?!\w|\[)`,
+  String.raw`\d+`,
+  String.raw`[?$!#@*-]`,
+  String.raw`\{[=#^+]?(?:\w+|[@*#?!$-])(?:\[(?:[@*]|-?\d+)(?:,-?\d+)?\])?(?:` + [ // ${x}, ${#x}, ${x[1]}, and of those
+    String.raw`:-?\d+(?::\d+)?`, // ${x:0:8}
+    String.raw`(?::[hrtealuAPqQ])+`, // ${x:t}
+    String.raw`(?::?[-+?]|:[#|*^]|%%?|##?|\/)[^{}$` + "`" + String.raw`'"()]*`, // ${x:-word}, ${x%.ts}, ${x/a/b}
+  ].join("|") + String.raw`)?\}`,
+].join("|") + ")");
 
-// Leading VAR=value assignments that can't point the command at a program
-// (GIT_PAGER, GIT_EXTERNAL_DIFF, DYLD_INSERT_LIBRARIES, LESSOPEN … all can).
-const SAFE_ASSIGNMENT = /^((LC_[A-Z]+|LANG|LANGUAGE|TZ|NO_COLOR|CLICOLOR|FORCE_COLOR|COLUMNS|LINES)=|(GIT_)?PAGER=cat$)/;
+/** The piece that starts at `i` with a `$`, or with what extractSubstitutions left. "odd": not one that we let pass. null: it is ordinary text. */
+function expansion(s: string, i: number, quoted: boolean): Piece | "odd" | null {
+  const sub = /^(?:PROC)?SUBST/.exec(s.slice(i, i + 9))?.[0];
+  if (sub) return sub === "SUBST" ? { raw: sub, text: ALL, any: !quoted, many: !quoted } : { raw: sub, text: "/dev/fd/0" };
+  if (s[i] !== "$") return null;
+  const raw = PLAIN_EXPANSION.exec(s.slice(i, i + 400))?.[0];
+  if (!raw) return /[\w{([=~^+]/.test(s[i + 1] ?? "") ? "odd" : null;
+  const splits = !quoted && raw.startsWith("${=");
+  return { raw, text: /^\$(HOME|\{HOME\})$/.test(raw) ? HOME : ALL, any: splits || s[i + raw.length] === ":", many: splits };
+}
 
-// Global flags that may sit between a head and its subcommand. Anything else
-// there could take a separate value and swallow the word we read as the
-// subcommand (`tmux -f ls kill-server`, `git -C status commit`), so it's
-// rejected. `--flag=value` is self-contained and checked as before.
-const SAFE_GLOBAL_FLAGS: Record<string, Set<string>> = {
-  git: new Set(["--no-pager", "-P", "--paginate", "-p", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"]),
-  tmux: new Set(["-2", "-u"]),
-  npm: new Set(["-g", "--global"]),
-};
-
-// Value-taking global flags we understand, consumed as flag+value pairs
-// before looking for the subcommand. tmux `-L name` / `-S path` only pick
-// the server; `-f` loads a config that can run-shell, so only `-f /dev/null`.
-// git `-C dir` (repeatable) only changes directory; `-c k=v` is NOT here
-// (it can set core.pager and friends).
-const GLOBAL_PAIRS: Record<string, (flag: string, value: string | undefined) => boolean> = {
-  tmux: (f, v) => (f === "-L" || f === "-S") ? v !== undefined : f === "-f" && v === "/dev/null",
-  git: (f, v) => f === "-C" && v !== undefined,
-};
-const GLOBAL_ATTACHED: Record<string, RegExp> = {
-  tmux: /^-(L.+|S.+|f\/dev\/null)$/,
-};
-
-// Drop leading global flags (safe ones and understood pairs) so the first
-// remaining word is the subcommand. A `-f` that isn't /dev/null → null.
-function stripGlobalPairs(head: string, args: string[]): string[] | null {
-  const pair = GLOBAL_PAIRS[head];
-  if (!pair) return args;
-  let k = 0;
-  while (k < args.length && args[k].startsWith("-")) {
-    const f = args[k];
-    if (SAFE_GLOBAL_FLAGS[head]?.has(f) || GLOBAL_ATTACHED[head]?.test(f)) { k++; continue; }
-    if (pair(f, args[k + 1])) { k += 2; continue; }
-    if (head === "tmux" && f.startsWith("-f")) return null;
-    break; // leave it for the caller's checks
+/** The piece that starts at `i`, outside quotes, with a `~`, a glob or a brace. `first`: it begins the word. null: it is ordinary text. */
+function pattern(s: string, i: number, first: boolean): Piece | null {
+  const c = s[i];
+  const match = (re: RegExp) => re.exec(s.slice(i))?.[0];
+  switch (c) {
+    case "~": // (else ~name or ~+)
+      if (!first) return null;
+      return match(/^~(?=[\s/]|$)/) ? { raw: c, text: HOME } : { raw: c, any: true };
+    case "*": {
+      const folders = match(/^\*{2,}\/?/);
+      return folders ? { raw: folders, text: ALL } : { raw: c, text: STAR };
+    }
+    case "?":
+      return { raw: c, text: ONE };
+    case "[": { // (by itself it is a command)
+      const set = match(/^\[(?![!^]?\])[^\][\s'"\\]+\]/);
+      return set ? { raw: set, text: ONE } : { raw: c, any: !first || /\S/.test(s[i + 1] ?? "") };
+    }
+    case "{": { // (`@{u}` and `{}` are no list)
+      const list = match(/^\{[^{}\s'"\\]*\}/);
+      if (!list) return { raw: c, text: ALL, any: true, many: true };
+      return /,|\.\./.test(list) ? { raw: list, text: ALL, many: true } : { raw: list };
+    }
   }
-  return args.slice(k);
+  return null;
+}
+
+/** The words of a segment (its substitutions taken out), without what it writes to. null: something in it is not modeled. */
+export function shellWords(segment: string): Word[] | null {
+  const words: Word[] = [];
+  let i = 0;
+  let pieces: Piece[] = []; // of the word we are in: none between words, an empty one for `''`
+  let redirect: "<" | ">" | null = null; // it stands before that word
+  const take = (p: Piece) => { pieces.push(p); i += p.raw.length; };
+  const written = () => pieces.map((p) => p.raw).join("");
+  const end = () => {
+    if (!pieces.length) return;
+    const raw = written();
+    let text = pieces.map((p) => p.text ?? p.raw).join("");
+    if (pieces.some((p) => p.any)) text = raw.startsWith("-") ? `-${ALL}` : ALL;
+    if (redirect !== ">") words.push({ raw, text, read: redirect === "<", many: pieces.some((p) => p.many) });
+    pieces = [];
+    redirect = null;
+  };
+  while (i < segment.length) {
+    const c = segment[i];
+    if (c === "\\") { i++; take({ raw: segment[i] ?? "" }); continue; }
+    if (c === "'") {
+      const close = segment.indexOf("'", ++i);
+      if (close < 0) return null;
+      take({ raw: segment.slice(i, close) });
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      i++;
+      take({ raw: "" });
+      while (segment[i] !== '"') {
+        if (i >= segment.length) return null;
+        // (Before anything else the backslash stays, and a sed script has it.)
+        if (segment[i] === "\\" && /[$`"\\]/.test(segment[i + 1] ?? "")) { i++; take({ raw: segment[i] }); continue; }
+        const piece = expansion(segment, i, true);
+        if (piece === "odd") return null;
+        take(piece ?? { raw: segment[i] });
+      }
+      i++;
+      continue;
+    }
+    if (/\s/.test(c)) { end(); i++; continue; }
+    // Parens left after extractSubstitutions are subshells or zsh glob
+    // qualifiers (`*(e:'cmd':)` runs cmd).
+    if (c === "(" || c === ")") return null;
+    if (c === "<" || c === ">") {
+      if (c === "<" && segment[i + 1] === "<") { if (segment[i + 2] !== "<") return null; i += 2; } // <<<
+      if (/^(\d+|&)$/.test(written())) pieces = []; // 2>, &>
+      end();
+      redirect = c;
+      i++;
+      continue;
+    }
+    if (c === "$" && /['"]/.test(segment[i + 1] ?? "")) return null; // $'…', $"…"
+    const piece = expansion(segment, i, false) ?? pattern(segment, i, !pieces.length);
+    if (piece === "odd") return null;
+    take(piece ?? { raw: c });
+  }
+  end();
+  return words;
 }
 
 // ── sed ───────────────────────────────────────────────────────────────────
@@ -661,7 +844,7 @@ function sedScriptIsSafe(script: string): boolean {
     ws();
     return i >= s.length || s[i] === "\n" || s[i] === ";" || s[i] === "}" || s[i] === "#";
   };
-  // Only a/i/c text continues past a backslash-newline; after r/R or `#`, BSD
+  // Only a/i/c text continues past a backslash-newline; after `#`, BSD
   // ends the line there and runs the next one as a command.
   const toEol = (cont = false) => { while (i < s.length && s[i] !== "\n") { if (cont && s[i] === "\\") i++; i++; } };
 
@@ -700,9 +883,6 @@ function sedScriptIsSafe(script: string): boolean {
       case "a": case "i": case "c": // text runs to the end of the line, `\`-newline continues it
         toEol(true);
         continue;
-      case "r": case "R": // read a file: the name runs to the end of the line
-        toEol();
-        continue;
       case ":": case "b": case "t": case "T": {
         // Label. BSD runs it to the end of the line, GNU stops at `;`: stop
         // at the earlier one so a command after `;` still gets checked.
@@ -720,13 +900,46 @@ function sedScriptIsSafe(script: string): boolean {
       case "n": case "N": case "p": case "P": case "x": case "z": case "F":
         if (!end()) return false;
         continue;
-      default: // w W e, and anything unknown
+      default: // w W e, r R (a file that no other check sees), and anything unknown
         return false;
     }
   }
   return true;
 }
 
+// ── one segment ───────────────────────────────────────────────────────────
+// Where a program of that name is the one we know. `./test` can be anything.
+const KNOWN_PLACE = new RegExp(String.raw`^(/usr(/local)?|/opt/homebrew(/opt/[\w@.-]+(/libexec/gnu)?)?|${HOME}/\.(bun|cargo|local))?/?s?bin/[^/]+$`);
+
+// Where arguments are judged, none may become a flag only in the shell, and a
+// program among them must be all there.
+const HAS_PROGRAM = new Set(["sed", "awk", "yq"]);
+function isMadeLater(head: string, args: Word[]): boolean {
+  if (head === "tmux") return args.some((a) => a.many); // tmuxArgIsInert has the rest
+  if (!REFUSED_ARGS[head] && !SUBCOMMANDS[head] && !HAS_PROGRAM.has(head)) return false;
+  return args.some((a, k) =>
+    OPEN.test(a.text[0] ?? "") || // (`*` can be a file named -delete; a word that splits is ALL as a whole)
+    (a.text.startsWith("-") && OPEN.test(a.text.split("=")[0])) ||
+    (HAS_PROGRAM.has(head) && a.text.includes(ALL) && !(head === "awk" && /^-[vF]$/.test(args[k - 1]?.raw ?? ""))));
+}
+
+// zsh's printf and [ evaluate a number as arithmetic, which can assign and
+// run a `$(…)` in a subscript.
+const isNumber = (w: Word) => /^[-+]?\d*$/.test(w.text);
+function printfIsSafe(args: Word[]): boolean {
+  const [format, ...values] = args;
+  if (!format || isOpen(format)) return false;
+  if (args.some((a) => a.raw.startsWith("-v"))) return false; // assigns in the shell, also to `x[$(cmd)]`
+  const onlyText = !/%(?!%|[-+ 0#]*\d*(\.\d+)?[sbqc])/.test(format.raw.replace(/%%/g, ""));
+  return onlyText || values.every(isNumber);
+}
+function testIsSafe(args: Word[]): boolean {
+  if (args.some((a) => /\$\(|`/.test(a.raw))) return false; // (quoted, and still run from a subscript)
+  const hasNumbers = args.some((a) => /^-(eq|ne|lt|le|gt|ge|t|v)$/.test(a.raw));
+  return !hasNumbers || args.every((a) => isNumber(a) || /^(-[a-z]+|!|\]|&&|\|\|)$/.test(a.text));
+}
+
+// One that is or ends in `;` (`\;`, `';'`) chains another tmux command.
 // #(…) in a tmux format runs a shell command, and a format can build one that
 // isn't written there: E: and T: expand their result once more, a: makes any
 // character (`#{E:#{a:35}(cmd)}`), and display-message puts the whole through
@@ -734,199 +947,97 @@ function sedScriptIsSafe(script: string): boolean {
 // (Modifiers stand right after `#{`, or after the `;` of the one before.)
 function tmuxArgIsInert(a: string): boolean {
   if (a === "$TMUX_PANE") return true;
-  return !(/#\(|[{;][ETa]\W|\$|`|SUBST/.test(a) || (a.includes("#") && a.includes("%")));
+  return !(a.endsWith(";") || /#\(|[{;][ETa]\W|\$|`|SUBST/.test(a) || (a.includes("#") && a.includes("%")));
 }
 
-function segmentIsReadOnly(segment: string, level: Level = "read", piped = false): boolean {
+function segmentIsReadOnly(segment: string, level: Level, piped: boolean): boolean {
   if (hasWritingRedirect(segment)) return false;
-  const tokens = tokenize(segment);
-  if (!tokens || !tokens.length) return false;
+  const words = shellWords(segment)?.filter((w) => !w.read);
+  if (!words) return false;
+  while (/^[A-Za-z_]\w*=/.test(words[0]?.raw ?? "")) if (!SAFE_ASSIGNMENT.test(words.shift()!.raw)) return false;
+  const [program, ...argWords] = words;
+  if (!program) return false; // bare assignment mutates shell state
+  const argv0 = program.raw;
+  const head = argv0.replace(/^.*\//, ""); // /bin/ls → ls
+  const args = argWords.map((w) => w.raw);
 
-  // drop leading VAR=value assignments — only harmless ones
-  let i = 0;
-  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
-    if (!SAFE_ASSIGNMENT.test(tokens[i])) return false;
-    i++;
-  }
-  const argv = tokens.slice(i);
-  if (!argv.length) return false; // bare assignment mutates shell state
-
-  const head = argv[0].replace(/^.*\//, ""); // /bin/ls → ls
-  const args = argv.slice(1);
-  if (head === "sudo" || head === "doas" || head === "env" && args.length) return false;
-  const rm = remarkableAllowed(argv[0], head, args, level, piped);
-  if (rm !== null) return rm;
+  const approved = remarkableAllowed(argv0, head, args, level, piped);
+  if (approved !== null) return approved && !argWords.some(isOpen); // what is sent stands there
   if (!READ_ONLY_HEADS.has(head)) return false;
-
-  // Heads whose flags write files or run programs.
+  if (argv0 !== head && !KNOWN_PLACE.test(argv0.replace(/^~(?=\/)/, HOME))) return false;
+  if (isMadeLater(head, argWords) || isRefused(head, args)) return false;
   switch (head) {
-    case "find": // can execute, delete, or write its listing to a file
-      if (args.some((a) => /^-(exec|execdir|delete|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a))) return false;
-      break;
-    case "sed": // -i/-I edit in place, -f reads a script we can't see, and
-      // the scripts are parsed command by command (see sedArgsAreSafe)
-      if (!sedArgsAreSafe(args)) return false;
-      break;
-    case "awk": // system(), getline from a command, pipes; and every flag but
-      // -F/-v: -f/-E/-i load program files (gawk -i inplace edits files),
-      // -l loads a shared library, -d/-o/-p write dump/profile files
-      if (args.some((a) => a.startsWith("-") && a !== "-" && a !== "--version" && !/^-[Fv]/.test(a))) return false;
-      if (args.some((a) => /system|getline|\|/.test(a))) return false;
-      break;
-    case "tee": // tee's whole job is writing
-      return false;
-    case "printf": // -v NAME assigns in the shell, and a subscript in NAME
-      // (`-v 'x[$(cmd)]'`) is evaluated, running cmd
-      if (args.some((x) => /^-v/.test(x))) return false;
-      break;
-    case "test": case "[": // an arithmetic operand's subscript is evaluated
-      // too (bash), so a quoted `$(…)` here is not inert text
-      if (args.some((x) => x.includes("$(") || x.includes("`"))) return false;
-      break;
-    case "sort": // -o writes; --compress-program runs a program
-      if (args.some((a) => /^-[a-zA-Z]*o/.test(a) || longOpt(a, "output") || longOpt(a, "compress-program"))) return false;
-      break;
-    case "uniq": // `uniq in out` writes out
-      if (positionals(args).length > 1) return false;
-      break;
-    case "tree": // -o writes; -R re-runs tree with -o 00Tree.html per directory
-      if (args.some((a) => /^-[a-zA-Z]*[oR]/.test(a) || longOpt(a, "output"))) return false;
-      break;
-    case "base64":
-      if (args.some((a) => /^-[a-zA-Z]*o/.test(a) || longOpt(a, "output"))) return false;
-      break;
-    case "xxd": // -r patches; a second positional is an output file
-      if (args.some((a) => /^-[a-zA-Z]*r/.test(a)) || positionals(args).length > 1) return false;
-      break;
-    case "yq":
-      if (args.some((a) => a === "--inplace" || /^-[a-zA-Z]*i/.test(a))) return false;
-      break;
-    case "rg": // --pre runs a program on every file
-      if (args.some((a) => a.startsWith("--pre"))) return false;
-      break;
+    case "sed":
+      return sedArgsAreSafe(args);
+    case "printf":
+      return printfIsSafe(argWords);
+    case "test": case "[":
+      return testIsSafe(argWords);
+    case "uniq": case "xxd": // a second operand is a file that they write
+      return operandsOf(args).length <= 1 && !argWords.some(isOpen);
     case "bat":
-      if (args.some((a) => a.startsWith("--pager"))) return false;
-      break;
-    case "date": // anything but +FORMAT sets the clock, and so does GNU -s/--set
-      if (positionals(args).some((a) => !a.startsWith("+"))) return false;
-      if (args.some((a) => /^-[a-zA-Z]*s/.test(a) || longOpt(a, "set"))) return false;
-      break;
-    case "hostname": // any operand sets the name; GNU -F/--file sets it from a file
-      if (positionals(args).length) return false;
-      if (args.some((a) => /^-[a-zA-Z]*F/.test(a) || longOpt(a, "file"))) return false;
-      break;
-    case "tmux": // an argument that is or ends in `;` (`\;`, `';'`) chains
-      // another tmux command
-      if (args.some((a) => a.endsWith(";") || !tmuxArgIsInert(a))) return false;
-      break;
-    case "cd":
-      return true;
+      return args[0] !== "cache";
+    case "tmux":
+      if (!args.every(tmuxArgIsInert)) return false;
   }
+  return !SUBCOMMANDS[head] || isVersionProbe(head, args) || subcommandIsReadOnly(head, args);
+}
 
-  const subs = SUBCOMMANDS[head];
-  if (!subs) return true; // plain read-only binary, no subcommand grammar
-  if (isVersionProbe(argv)) return true;
-  const cargs = stripGlobalPairs(head, args);
-  if (!cargs) return false;
-  const sub = cargs.find((a) => !a.startsWith("-"));
-  const subOrFlag = sub ?? cargs[0];
-  if (!subOrFlag || !subs.has(subOrFlag)) return false;
-  if (sub && cargs.slice(0, cargs.indexOf(sub)).some((f) => !f.includes("=") && !SAFE_GLOBAL_FLAGS[head]?.has(f)))
-    return false;
-  const rest = cargs.slice(cargs.indexOf(subOrFlag) + 1);
+function subcommandIsReadOnly(head: string, args: string[]): boolean {
+  const own = stripGlobalPairs(head, args);
+  const sub = own?.find((a) => !a.startsWith("-")) ?? own?.[0]; // (`brew --prefix` has only a flag)
+  if (!own || !sub || !SUBCOMMANDS[head].has(sub)) return false;
+  const at = own.indexOf(sub);
+  if (own.slice(0, at).some((f) => !f.includes("=") && !SAFE_GLOBAL_FLAGS[head]?.has(f))) return false;
+  const rest = own.slice(at + 1);
   const verb = rest.find((a) => !a.startsWith("-"));
-  // Where the verb decides read vs write, it must come straight after the
-  // subcommand: a flag in between may take a separate value and swallow the
-  // word we'd check (`gh pr -R list merge 42` runs merge).
-  const verbIs = (ok: string[]) => !!verb && rest[0] === verb && ok.includes(verb);
+  if (isRefused(`${head} ${sub}`, rest)) return false;
+  const reads = READ_VERBS[`${head} ${sub}`] ?? (head === "gh" && sub !== "api" ? GH_READS : null);
+  if (reads && !(verb ? rest[0] === verb && reads.includes(verb) : reads.includes(""))) return false;
+  if (head === "git") return gitIsReadOnly(sub, args, rest, verb);
+  return `${head} ${sub}` !== "terraform fmt" || rest.includes("-check");
+}
 
-  // display-message -I forwards stdin into a pane, i.e. types into it
-  if (head === "tmux" && (subOrFlag === "display-message" || subOrFlag === "display")) {
-    if (rest.some((a) => /^-[a-zA-Z]*I/.test(a))) return false;
-  }
+// `git branch foo` / `git tag v1` CREATE; with one of these flags a
+// positional is a filter instead.
+const GIT_REF_LIST_FLAGS = new Set([
+  "-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+]);
 
-  if (head === "git") {
-    if (args.some((a) => GIT_EXEC_OR_WRITE.test(a))) return false;
-    if (GIT_BARE_ONLY.has(subOrFlag)) {
-      // `--set-upstream-to=x` is `--set-upstream-to`; `-dr` is `-d -r`
-      const writeFlag = (a: string) =>
-        WRITE_FLAGS.has(a.split("=")[0]) || (shortCluster(a) && [...a.slice(1)].some((ch) => WRITE_FLAGS.has(`-${ch}`)));
-      if (rest.some((a) => a.startsWith("-") && writeFlag(a))) return false;
-      if (subOrFlag === "config" && !gitConfigIsRead(rest)) return false;
-      if (["stash", "worktree", "notes", "bisect"].includes(subOrFlag)) {
-        if (!verbIs([...GIT_SUBSUB_READ])) return false;
-      }
-      // `git branch foo` / `git tag v1` create a ref unless a list flag
-      // turns the positional into a pattern. --format/--sort/-F take a
-      // separate value, which can swallow the list flag
-      // (`git branch --format --list newbranch` creates newbranch).
-      if ((subOrFlag === "branch" || subOrFlag === "tag") && verb) {
-        if (!rest.some((a) => GIT_REF_LIST_FLAGS.has(a.split("=")[0]))) return false;
-        if (rest.some((a) => ["--format", "--sort", "-F", "--file"].includes(a))) return false;
-      }
-      // `git remote add/set-url/remove/rename/prune` write
-      if (subOrFlag === "remote" && verb && !["show", "get-url"].includes(verb)) return false;
-    }
-    // `git reflog expire/delete/drop` rewrite the reflog; a bare `git reflog`
-    // (or one led by flags) is `show`
-    if (subOrFlag === "reflog" && verb && !verbIs(["show", "list", "exists"])) return false;
-    // `git symbolic-ref HEAD <ref>` repoints HEAD, -d deletes it; reading
-    // takes exactly one name and no other flags
-    if (subOrFlag === "symbolic-ref") {
-      if (rest.some((a) => a.startsWith("-") && !["-q", "--quiet", "--short", "--no-recurse", "--recurse"].includes(a))) return false;
-      if (positionals(rest).length !== 1) return false;
-    }
-  }
-  if (head === "gh") {
-    if (subOrFlag === "api") {
-      // pflag accepts attached short values (-XDELETE, -ftitle=x) and short
-      // clusters (-iXPOST); any -f/-F field also makes gh default to POST
-      const mutating = (a: string) =>
-        /^--(method|field|raw-field|input)(=|$)/.test(a) || (/^-[^-]/.test(a) && /[XfF]/.test(a));
-      if (rest.some(mutating)) return false;
-    } else if (!verbIs(["view", "list", "diff", "checks", "status", "ls"])) {
-      return false;
-    }
-  }
-  if (head === "kubectl" && subOrFlag === "config") {
-    if (!verbIs(["view", "get-contexts", "current-context"])) return false;
-  }
-  if (head === "npm" && subOrFlag === "config") {
-    if (!verbIs(["get", "list", "ls"])) return false;
-  }
-  if (head === "npm" && subOrFlag === "audit" && verb) return false; // `npm audit fix`
-  if (head === "go" && subOrFlag === "env" && rest.some((a) => /^--?[wu](=|$)/.test(a))) return false;
-  if (head === "terraform" && subOrFlag === "fmt" && !rest.includes("-check")) return false;
-  // `terraform providers lock|mirror` write lock files / a mirror directory
-  if (head === "terraform" && subOrFlag === "providers" && verb && !verbIs(["schema"])) return false;
-  if (head === "claude") {
-    if (subOrFlag === "mcp" && !verbIs(["list", "get"])) return false;
-    if (subOrFlag === "config" && !verbIs(["get", "list", "ls"])) return false;
+/** The rules for git that fit no table. `args` is all of them, `rest` what follows the subcommand. */
+function gitIsReadOnly(sub: string, args: string[], rest: string[], verb: string | undefined): boolean {
+  // (--git-dir and --work-tree are as -C; another one can name a program)
+  if (args.slice(0, args.indexOf(sub)).some((a) => /^--(?!(git-dir|work-tree)=)[^]*=/.test(a))) return false;
+  switch (sub) {
+    case "config":
+      return gitConfigIsRead(rest);
+    case "branch": case "tag":
+      // --format/--sort/-F take a separate value, which can swallow the list
+      // flag (`git branch --format --list newbranch` creates newbranch)
+      return !verb || (rest.some((a) => GIT_REF_LIST_FLAGS.has(a.split("=")[0])) && !rest.some((a) => ["--format", "--sort", "-F", "--file"].includes(a)));
+    case "remote": // add, set-url, remove, rename and prune write
+      return !verb || ["show", "get-url"].includes(verb);
+    case "symbolic-ref": // `git symbolic-ref HEAD <ref>` repoints HEAD, -d deletes
+      // it; reading takes exactly one name and no other flags
+      return positionals(rest).length === 1 && rest.every((a) => !a.startsWith("-") || ["-q", "--quiet", "--short", "--no-recurse", "--recurse"].includes(a));
   }
   return true;
 }
 
-// An expansion that changes shell state: `${x=…}`, `${x:=…}`, `${x::=…}`
-// assign (the pty's shell is persistent, so `: ${PATH::=x}` breaks every
-// later command), and `$[…]` is arithmetic, which can assign as well.
-// Nothing expands inside single quotes.
-function expansionAssigns(s: string): boolean {
-  let single = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (single) { if (c === "'") single = false; continue; }
-    if (c === "\\") { i++; continue; }
-    if (c === "'") { single = true; continue; }
-    if (c !== "$") continue;
-    if (s[i + 1] === "[") return true;
-    if (s[i + 1] === "{" && /^(\([^)]*\))?[#^=~+]*\w+(\[[^\]]*\])?:{0,2}=/.test(s.slice(i + 2))) return true;
-  }
-  return false;
+// `git config` reads only as new-style `list`/`get` (the very next word) or
+// legacy `--get`/`-l`/`--list`. A read word anywhere else is just a value:
+// `git config user.name get` sets user.name to "get". Write actions
+// (--add, --unset, -e …) are already refused through GIT_WRITES.
+function gitConfigIsRead(rest: string[]): boolean {
+  if (rest[0] === "list" || rest[0] === "get") return true;
+  const verb = positionals(rest)[0];
+  if (verb && ["set", "unset", "rename-section", "remove-section", "edit"].includes(verb)) return false;
+  return rest.some((a) => a === "--get" || a === "-l" || a === "--list");
 }
 
+// ── a whole line ──────────────────────────────────────────────────────────
 function classify(ex: ReturnType<typeof extractSubstitutions>, level: Level): boolean {
   if (!ex) return false;
-  if (expansionAssigns(ex.stripped)) return false;
   // each substitution body is a full command line of its own (fresh quoting,
   // possibly more substitutions inside)
   if (!ex.inner.every((c) => classifyCommand(c, level))) return false;
@@ -937,6 +1048,8 @@ function classify(ex: ReturnType<typeof extractSubstitutions>, level: Level): bo
 
 function classifyCommand(command: string, level: Level): boolean {
   if (!command.trim()) return false;
+  // A blank that zsh takes for a letter and another program for a blank.
+  if (/[\x00-\x08\x0b-\x1f\x7f]|[^\S \t\n]/.test(command)) return false;
   const ex = extractSubstitutions(command);
   // A trailing comment is a comment only if the shell has
   // interactive_comments on; otherwise its words are more arguments
@@ -983,9 +1096,9 @@ const SENSITIVE = new RegExp(
 // A closed file that the command can open without naming it (closed-files.ts).
 // A `#` is read as an ordinary word here, as the pty's shell does.
 function reachesClosedFile(command: string): boolean {
-  const ex = extractSubstitutions(command.replace(/\\\n/g, ""), true);
+  const ex = extractSubstitutions(command, true);
   const segs = ex && splitSegments(ex.stripped);
-  return !ex || !segs || ex.inner.some(reachesClosedFile) || opensClosedFile(segs);
+  return !ex || !segs || ex.inner.some(reachesClosedFile) || opensClosedFile(segs.map((s) => ({ words: shellWords(s.text), op: s.op })));
 }
 
 export function isSensitive(command: string): boolean {
@@ -993,7 +1106,7 @@ export function isSensitive(command: string): boolean {
   // and with quoting and escapes removed, which the shell does before the
   // path is opened: `~/.ss''h/id_rsa`, `~/.s\sh/id_rsa`, `.e""nv`, a name on
   // two lines; and in the letters that the disk takes for the same
-  if (SENSITIVE.test(command.normalize("NFKC").replace(/\\\n|['"\\]/g, ""))) return true;
+  if (SENSITIVE.test(asOnDisk(command).replace(/\\\n|['"\\]/g, ""))) return true;
   if (reachesClosedFile(command)) return true;
   // DNS lookups carry their argument off the machine: literal names only
   const heads = command.split(/[;&|\n(`]/).map((s) => s.trim().split(/\s+/)[0]?.replace(/^.*\//, ""));
