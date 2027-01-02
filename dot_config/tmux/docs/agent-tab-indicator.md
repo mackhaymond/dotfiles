@@ -3036,8 +3036,8 @@ its pty's command, so the Stop finishes the tab like any other (`done`, its
 reply as the detail) and the wake still starts the next turn. An open wake
 without it, a busy pty, a subagent or a busy child holds the tab as before.
 Nothing here or in the notch knows of standby: the rule is agent-bg-pending's
-alone (STANDBY WAKES in its header). The sleep sweep still refuses such a tab
-while its pty runs (`agent-refresh.sh` asks `ptys_pending` itself), since a
+alone (STANDBY WAKES in its header). The sleep sweep refuses a tab with an open
+wake on a pty, standby or not (`agent-refresh.sh` asks `pty_wake_open`), since a
 slept tab's ptys are reaped; a standby signal does not keep it awake, and its
 wake wakes it.
 

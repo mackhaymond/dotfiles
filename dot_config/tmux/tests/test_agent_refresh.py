@@ -242,6 +242,8 @@ def workflow_pending(proj, chain, since=0, floor=None):
     return mode() == "workflow"
 def ptys_pending(sids, floor=None, lift=False, proj=None, chain=()):
     return mode() == "ptys"
+def pty_wake_open(sids):
+    return mode() == "wake"
 """
 
 FAKE_NOTIFY = """#!/bin/sh
@@ -773,7 +775,7 @@ class Refusals(Base):
     def test_background_work_fails_closed(self):
         win, sid = self.agent()
         mode = self.home / "bg-mode"
-        for m in ("agents", "tasks", "subagents", "workflow", "ptys"):
+        for m in ("agents", "tasks", "subagents", "workflow", "ptys", "wake"):
             mode.write_text(m)
             self.refused(win, "background work still out")
         for m in ("raise", "late raise", "nochain", "notmux"):

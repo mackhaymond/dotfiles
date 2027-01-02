@@ -614,7 +614,10 @@ def bg(prog, path, sid, start):
             open(os.path.join(proj, c + ".jsonl"), "rb").close()
         out = (m.agents_pending(path, start, True) or m.tasks_pending(path, proj, chain, start, True)
                or m.subagents_pending(proj, chain, start, start) or m.workflow_pending(proj, chain, start, start)
-               or m.ptys_pending(set(chain), start, True, proj, chain))
+               or m.ptys_pending(set(chain), start, True, proj, chain)
+               # What a wake listens to, even where nothing of it is work (a log
+               # follower). (getattr: a CuaNotch from before 2027-01-02.)
+               or getattr(m, "pty_wake_open", lambda sids: False)(set(chain)))
         return 3 if out else 0
     except BaseException:
         return 2
