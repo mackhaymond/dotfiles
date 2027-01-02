@@ -548,6 +548,7 @@ class Master(unittest.TestCase):
         arg = lambda f: argv[argv.index(f) + 1]
         self.assertEqual(arg("--tools"), "Read,Grep,Glob,Agent,WebSearch,WebFetch")
         self.assertEqual(arg("--setting-sources"), "")
+        self.assertEqual(arg("--permission-mode"), "auto")
         for flag in ("--strict-mcp-config", "--no-chrome"):
             self.assertIn(flag, argv)
         self.assertNotIn("--channels", " ".join(argv))      # his voice is off

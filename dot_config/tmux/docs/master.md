@@ -64,6 +64,7 @@ the title never changes from "master". `failed` stays, for its own row.
 |---|---|
 | `--setting-sources ""`, `--settings …/tmux-master/settings.json` | none of his hooks, plugins, CLAUDE.md, memory or permissions. The file is `master/settings.json` plus his look, his `deny` list and his `autoMode` rules, read again at each launch |
 | `--strict-mcp-config --mcp-config master/mcp.json` | the tmux and pty MCP servers and its hands, no other, no claude.ai connector. The tokens of the first two are read at connect time, so they are in no file, argument or variable |
+| `--permission-mode auto` | auto mode also for a resumed conversation, which otherwise keeps the mode that it had |
 | `--no-chrome` | an interactive claude adds 20 browser tools by itself otherwise (10k tokens) |
 | `--tools Read,Grep,Glob,Agent,WebSearch,WebFetch` | the built-in tools |
 | `--system-prompt-snapshot off` | an edit of `master/instructions.md` counts at the next start, not at the next compaction |

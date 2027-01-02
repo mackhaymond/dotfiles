@@ -229,7 +229,7 @@ claude_args() {
   ARGS=(--model "$MODEL" --effort "$EFFORT" --name "$SESS"
     --setting-sources "" --settings "$STATE/settings.json"
     "${mcp[@]}" --no-chrome
-    --tools "$TOOLS"
+    --tools "$TOOLS" --permission-mode auto      # a resumed conversation has the mode it had, whatever the settings say
     --append-system-prompt-file "$told" --system-prompt-snapshot off)
 }
 
